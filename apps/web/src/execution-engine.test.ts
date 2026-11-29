@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveEngineCapabilities } from '@agent-dock/agent-dock-shared';
 import type { Agent, DockEvent, ExecutionEngineOverview } from './api';
+import { DraftHerdrInstallBanner } from './DraftComposer';
 import { ExecutionEnginePanel } from './ExecutionEnginePanel';
 import { SessionUsagePopoverBody } from './SessionAgentUsagePopover';
 import { ActivityPanel, TimelineItem } from './TimelineItems';
@@ -31,7 +32,12 @@ function sampleOverview(): ExecutionEngineOverview {
     herderStatus: {
       checkedAt: '2026-11-28T10:00:00.000Z',
       binaryFound: true,
-      binaryPath: '/usr/local/bin/herdr',
+      binaryPath: 'herdr',
+      resolvedBinaryPath: '/usr/local/bin/herdr',
+      binarySource: 'system',
+      managedBinaryPath: '/Users/dev/.agentdock/bin/herdr',
+      canAutoInstall: true,
+      binaryVersion: 'herdr 0.9.5',
       socketExists: true,
       reachable: true,
       socketPath: '/Users/dev/.config/herdr/herdr.sock',
@@ -340,5 +346,142 @@ describe('Execution Engine timeline & degradation UI', () => {
       expect(rendered).toContain('Audit PASS 5/5');
       expect(rendered).not.toContain('bypass permissions on');
     }
+  });
+
+  it('renders one-click Herdr auto-install UI, managed path badge, progress bar, unsupported notice, and DraftComposer inline banner with zero en-US CJK leaks', () => {
+    // 1. Offline / missing binary -> one-click Auto-Install CTA + collapsible manual commands
+    const missingOverview = sampleOverview();
+    missingOverview.herderStatus = {
+      ...missingOverview.herderStatus,
+      binaryFound: false,
+      resolvedBinaryPath: undefined,
+      binarySource: 'none',
+      binaryVersion: undefined,
+      socketExists: false,
+      reachable: false,
+      serverVersion: undefined,
+      activeAgentCount: undefined,
+      canAutoInstall: true
+    };
+
+    const renderPanel = (locale: 'zh-CN' | 'en-US', overview: ExecutionEngineOverview) => {
+      setLocalePreference(locale);
+      return renderToStaticMarkup(
+        createElement(QueryClientProvider, { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+          createElement(I18nProvider, { locale },
+            createElement(ExecutionEnginePanel, { initialOverview: overview, agents: sampleAgents })
+          )
+        )
+      );
+    };
+
+    const missingZh = renderPanel('zh-CN', missingOverview);
+    expect(missingZh).toContain('一键自动安装 Herdr');
+    expect(missingZh).toContain('herder-auto-install-btn');
+    expect(missingZh).toContain('herder-manual-install-toggle');
+    expect(missingZh).toContain('~/.agentdock/bin/herdr');
+
+    const missingEn = renderPanel('en-US', missingOverview);
+    expect(missingEn).toContain('Auto-Install Herdr');
+    expect(missingEn).toContain('herder-auto-install-btn');
+    expect(missingEn).toContain('~/.agentdock/bin/herdr');
+    expect(CJK_RE.test(missingEn)).toBe(false);
+
+    // 2. Managed binary installed -> AgentDock Managed badge + Reinstall / Check Update button
+    const managedOverview = sampleOverview();
+    managedOverview.herderStatus = {
+      ...managedOverview.herderStatus,
+      binaryFound: true,
+      binarySource: 'managed',
+      resolvedBinaryPath: '/Users/dev/.agentdock/bin/herdr',
+      managedBinaryPath: '/Users/dev/.agentdock/bin/herdr',
+      canAutoInstall: true
+    };
+    const managedZh = renderPanel('zh-CN', managedOverview);
+    expect(managedZh).toContain('AgentDock 托管 · ~/.agentdock/bin/herdr');
+    expect(managedZh).toContain('重新安装 / 检查更新');
+
+    const managedEn = renderPanel('en-US', managedOverview);
+    expect(managedEn).toContain('AgentDock Managed · ~/.agentdock/bin/herdr');
+    expect(managedEn).toContain('Reinstall / Check Update');
+    expect(CJK_RE.test(managedEn)).toBe(false);
+
+    // 3. In-progress downloading state -> live progress bar
+    const installingOverview = sampleOverview();
+    installingOverview.herderStatus = {
+      ...missingOverview.herderStatus,
+      installState: {
+        phase: 'downloading',
+        inProgress: true,
+        progress: 48,
+        downloadedBytes: 5 * 1024 * 1024,
+        totalBytes: 10 * 1024 * 1024,
+        targetVersion: '0.9.5'
+      }
+    };
+    const installingZh = renderPanel('zh-CN', installingOverview);
+    expect(installingZh).toContain('herder-install-progress');
+    expect(installingZh).toContain('正在下载 Herdr v0.9.5');
+    expect(installingZh).toContain('48%');
+
+    const installingEn = renderPanel('en-US', installingOverview);
+    expect(installingEn).toContain('Downloading Herdr v0.9.5');
+    expect(installingEn).toContain('48%');
+    expect(CJK_RE.test(installingEn)).toBe(false);
+
+    // 4. Unsupported platform (Windows) -> clean unsupported notice, no auto-install button
+    const winOverview = sampleOverview();
+    winOverview.herderStatus = {
+      ...missingOverview.herderStatus,
+      canAutoInstall: false,
+      autoInstallReason: 'One-click Herdr installation currently supports macOS and Linux (x64 / arm64).'
+    };
+    const winEn = renderPanel('en-US', winOverview);
+    expect(winEn).toContain('herder-auto-install-unsupported');
+    expect(winEn).not.toContain('herder-auto-install-btn');
+    expect(winEn).toContain('agent-dock herder install');
+    expect(winEn).toContain('brew install herdr');
+    expect(CJK_RE.test(winEn)).toBe(false);
+
+    // 5. DraftHerdrInstallBanner across missing, installing, and ready states in zh-CN & en-US
+    const renderBanner = (
+      locale: 'zh-CN' | 'en-US',
+      props: Partial<Parameters<typeof DraftHerdrInstallBanner>[0]> = {}
+    ) => {
+      setLocalePreference(locale);
+      return renderToStaticMarkup(
+        createElement(I18nProvider, { locale },
+          createElement(DraftHerdrInstallBanner, {
+            herderStatus: missingOverview.herderStatus,
+            isInstalling: false,
+            onInstall: () => {},
+            ...props
+          })
+        )
+      );
+    };
+
+    const bannerMissingZh = renderBanner('zh-CN');
+    expect(bannerMissingZh).toContain('draft-herder-install-btn');
+    expect(bannerMissingZh).toContain('一键安装 Herdr');
+
+    const bannerMissingEn = renderBanner('en-US');
+    expect(bannerMissingEn).toContain('Install Herdr');
+    expect(CJK_RE.test(bannerMissingEn)).toBe(false);
+
+    const bannerInstallingEn = renderBanner('en-US', {
+      isInstalling: true,
+      liveInstallState: { phase: 'verifying', inProgress: true, progress: 92, targetVersion: '0.9.5' }
+    });
+    expect(bannerInstallingEn).toContain('Verifying SHA-256');
+    expect(bannerInstallingEn).toContain('92%');
+    expect(CJK_RE.test(bannerInstallingEn)).toBe(false);
+
+    const bannerReadyZh = renderBanner('zh-CN', { justInstalledVersion: 'herdr 0.9.5' });
+    expect(bannerReadyZh).toContain('已自动安装至托管目录并就绪');
+
+    const bannerReadyEn = renderBanner('en-US', { justInstalledVersion: 'herdr 0.9.5' });
+    expect(bannerReadyEn).toContain('installed and ready');
+    expect(CJK_RE.test(bannerReadyEn)).toBe(false);
   });
 });

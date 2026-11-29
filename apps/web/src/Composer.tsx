@@ -113,7 +113,7 @@ export function QueuedTasks({ tasks, cancellingTaskId, steeringTaskId, editingTa
   </div>;
 }
 
-export function Composer({ sessionId, state, value, references, quotedText, onClearQuote, sending, sendingMode, mode, queuedTasks, cancellingTaskId, steeringTaskId, editingTaskId, skills, models, reasoningEfforts, currentModel, currentReasoningEffort, advertisedCommands, builtinCommands = [], modelReadiness, switchingModel, switchingReasoningEffort, pendingModel, pendingReasoningEffort, modelJustSwitched = false, reasoningJustSwitched = false, refreshingModels, editorRef: externalEditorRef, draft, placeholder, sendLabel: sendLabelOverride, lockedTarget, agents, currentAgentId, onAgentChange, engine, onEngineChange, engineCapabilities, allowCustomModel = false, workspace, onWorkspaceChange, workspaceSuggestion, workspaceOptions, homeDirectory, directoryPickerAvailable, pickingDirectory, onPickDirectory, onAttachFile, aiContext, systemPrompt, onSystemPromptChange, outputPlugins, outputPluginsScope, outputPluginsScopeName, switchingOutputPluginId, outputPluginsJustSwitched = false, onSetOutputPlugin, onResetAllOutputPlugins, onOpenOutputPluginsCenter, askUserQuestionEnabled, askUserQuestionOverride, switchingAskUserQuestion = false, askUserQuestionJustSwitched = false, onToggleAskUserQuestion, onChange, onReferencesChange, onModeChange, onSubmit, onInterrupt, onCancelQueued, onSteerQueued, onEditQueued, onModelChange, onReasoningEffortChange, onRefreshModels }: {
+export function Composer({ sessionId, state, value, references, quotedText, onClearQuote, sending, sendingMode, mode, queuedTasks, cancellingTaskId, steeringTaskId, editingTaskId, skills, models, reasoningEfforts, currentModel, currentReasoningEffort, advertisedCommands, builtinCommands = [], modelReadiness, switchingModel, switchingReasoningEffort, pendingModel, pendingReasoningEffort, modelJustSwitched = false, reasoningJustSwitched = false, refreshingModels, editorRef: externalEditorRef, draft, placeholder, sendLabel: sendLabelOverride, lockedTarget, agents, currentAgentId, onAgentChange, engine, onEngineChange, herderAvailable = true, engineCapabilities, allowCustomModel = false, workspace, onWorkspaceChange, workspaceSuggestion, workspaceOptions, homeDirectory, directoryPickerAvailable, pickingDirectory, onPickDirectory, onAttachFile, aiContext, systemPrompt, onSystemPromptChange, outputPlugins, outputPluginsScope, outputPluginsScopeName, switchingOutputPluginId, outputPluginsJustSwitched = false, onSetOutputPlugin, onResetAllOutputPlugins, onOpenOutputPluginsCenter, askUserQuestionEnabled, askUserQuestionOverride, switchingAskUserQuestion = false, askUserQuestionJustSwitched = false, onToggleAskUserQuestion, onChange, onReferencesChange, onModeChange, onSubmit, onInterrupt, onCancelQueued, onSteerQueued, onEditQueued, onModelChange, onReasoningEffortChange, onRefreshModels }: {
   sessionId: string; state: string; value: string; references: ComposerReference[]; quotedText?: string; onClearQuote?(): void; sending: boolean; sendingMode?: SendMode; mode: SendMode; queuedTasks: QueuedTask[]; cancellingTaskId?: string; steeringTaskId?: string; editingTaskId?: string;
   // 输入框由 CodeMirror 承载（Markdown 实时编辑）；光标位置由编辑器回报，用于 / 命令查询。
   skills: SkillReference[]; models: AgentModel[]; reasoningEfforts: AgentModel[]; currentModel?: string; currentReasoningEffort?: string; context?: ContextStats; sessionUsage?: SessionUsageDetail; liveTps?: LiveStreamTpsResult; advertisedCommands: Array<{ name: string; description: string }>; builtinCommands?: Array<{ name: string; description: string }>; modelReadiness: ModelReadiness; switchingModel: boolean; switchingReasoningEffort: boolean; pendingModel?: string; pendingReasoningEffort?: string; modelJustSwitched?: boolean; reasoningJustSwitched?: boolean; refreshingModels: boolean;
@@ -133,6 +133,8 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
   /** 当前选择的执行引擎（草稿态可切换，会话态锁定）。 */
   engine?: ExecutionEngineId;
   onEngineChange?(engine: ExecutionEngineId): void;
+  /** 本机是否已安装或可连通 Herdr（未安装时在引擎菜单显示轻量提示，选中后由草稿页引导一键安装）。 */
+  herderAvailable?: boolean;
   /** 会话态能力矩阵：驱动模型/思考深度运行中热切等优雅降级。 */
   engineCapabilities?: EngineCapabilities;
   /** 允许在模型搜索框直接输入并应用自定义模型 ID（如 Herdr 直驱模式）。 */
@@ -530,9 +532,14 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
             <button type="button" data-testid="composer-engine-option-herder" onClick={() => { onEngineChange('herder'); setPanel(undefined); }} className="ui-press flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left hover:bg-zinc-100">
               <span className="mt-0.5 w-4 shrink-0 text-emerald-600">{engine === 'herder' && <Check size={13}/>}</span>
               <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-1.5 text-[12.5px] font-semibold text-zinc-900">
+                <span className="flex flex-wrap items-center gap-1.5 text-[12.5px] font-semibold text-zinc-900">
                   <span>Herdr</span>
                   <span className="rounded bg-emerald-50 px-1.5 py-px text-[10px] font-medium text-emerald-700">{L("直驱 CLI · PTY + JSONL", "Direct CLI · PTY + JSONL")}</span>
+                  {!herderAvailable && (
+                    <span className="rounded bg-amber-50 px-1.5 py-px text-[10px] font-medium text-amber-700">
+                      {L("未安装 · 可一键安装", "Not installed · 1-Click")}
+                    </span>
+                  )}
                 </span>
                 <span className="mt-0.5 block text-[11.5px] text-zinc-500">{L("绕过 ACP 直接驱动 25+ 原生 CLI（含 Trae CLI），支持实时终端直连与多 Agent JSONL 旁路。", "Drives 25+ native CLIs (incl. Trae CLI) directly with live PTY attach and multi-agent JSONL sidecars.")}</span>
               </span>

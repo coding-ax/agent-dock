@@ -15,6 +15,7 @@ import {
   defaultCommandExists,
   HerdrAgentDriver,
   lookupHerdrCliDefinition,
+  resolveHerdrBinary,
   resolveHerdrSocketPath,
   type HerdrDriverEvent
 } from '@agent-dock/agent-dock-herder-client';
@@ -104,12 +105,16 @@ export class HerdrExecutionEngine implements ExecutionEngine {
       socketPath: herderSettings.socketPath,
       sessionName: herderSettings.sessionName
     });
-    const herdrAvailable = exists(binaryPath) || existsSync(socketPath);
+    const resolvedBinary = resolveHerdrBinary({
+      binaryPath,
+      commandExists: ctx.commandExists
+    });
+    const herdrAvailable = resolvedBinary.found || existsSync(socketPath);
     if (!herdrAvailable) {
       return {
         protocol: 'pty',
         available: false,
-        detail: `Herdr is unavailable (binary "${binaryPath}" not found and socket "${socketPath}" does not exist). Install with "brew install herdr".`,
+        detail: `Herdr is unavailable (binary "${binaryPath}" not found in PATH or managed path "${resolvedBinary.managedBinaryPath}", and socket "${socketPath}" does not exist). Use Auto-Install in Settings or run "agent-dock herder install".`,
         pause: false,
         resume: true
       };

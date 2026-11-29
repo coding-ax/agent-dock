@@ -13,8 +13,11 @@ import type {
   ExecutionEngineId,
   ExecutionEngineOverview,
   ExecutionEngineSettings,
+  HerdrBinarySource,
   HerdrCliSupportInfo,
   HerdrEngineSettings,
+  HerdrInstallPhase,
+  HerdrInstallState,
   HerdrProbeStatus,
   OutputPluginCatalogItem,
   OutputPluginsCatalogSnapshot,
@@ -77,8 +80,11 @@ export type {
   ExecutionEngineId,
   ExecutionEngineOverview,
   ExecutionEngineSettings,
+  HerdrBinarySource,
   HerdrCliSupportInfo,
   HerdrEngineSettings,
+  HerdrInstallPhase,
+  HerdrInstallState,
   HerdrProbeStatus,
   OutputPluginCatalogItem,
   OutputPluginsCatalogSnapshot,
@@ -1362,6 +1368,33 @@ export const api = {
     json<ExecutionEngineOverview>('/api/execution-engines', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   probeHerder: () =>
     json<{ herderStatus: HerdrProbeStatus; supportedClis: HerdrCliSupportInfo[] }>('/api/execution-engines/herder/probe', { method: 'POST' }),
+  installHerder: (body?: { force?: boolean; startDaemon?: boolean }) =>
+    json<{
+      installState: HerdrInstallState;
+      result: {
+        installedPath: string;
+        version: string;
+        releaseVersion: string;
+        alreadyInstalled: boolean;
+        sha256?: string;
+        verifiedSha256: boolean;
+      };
+      herderStatus: HerdrProbeStatus;
+      supportedClis: HerdrCliSupportInfo[];
+      daemonStarted: boolean;
+      daemonError?: string;
+    }>('/api/execution-engines/herder/install', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body ?? {})
+    }),
+  herderInstallStatus: () =>
+    json<{
+      installState: HerdrInstallState;
+      canAutoInstall: boolean;
+      managedBinaryPath: string;
+      autoInstallReason?: string;
+    }>('/api/execution-engines/herder/install/status', undefined, true),
   sendHerderKeys: (sessionId: string, keys: string[]) =>
     json<{ ok: true; keys: string[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/herder/keys`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ keys }) })
 };

@@ -142,9 +142,48 @@ export interface HerdrCliSupportInfo {
   systemPromptChannel: SystemPromptChannel;
 }
 
+export type HerdrBinarySource = 'configured' | 'system' | 'managed' | 'none';
+
+export type HerdrInstallPhase =
+  | 'idle'
+  | 'resolving'
+  | 'downloading'
+  | 'extracting'
+  | 'verifying'
+  | 'completed'
+  | 'failed';
+
+export interface HerdrInstallState {
+  phase: HerdrInstallPhase;
+  inProgress: boolean;
+  /** Monotonic 0–100 progress indicator when known. */
+  progress?: number;
+  downloadedBytes?: number;
+  totalBytes?: number;
+  targetVersion?: string;
+  installedPath?: string;
+  installedVersion?: string;
+  startedAt?: string;
+  updatedAt?: string;
+  finishedAt?: string;
+  error?: string;
+}
+
 export interface HerdrProbeStatus {
   checkedAt: string;
   binaryPath: string;
+  /** Actual executable path on disk when discovered (e.g. ~/.agentdock/bin/herdr or /opt/homebrew/bin/herdr). */
+  resolvedBinaryPath?: string;
+  /** Where the binary was discovered from. */
+  binarySource: HerdrBinarySource;
+  /** AgentDock-managed binary destination path (e.g. ~/.agentdock/bin/herdr). */
+  managedBinaryPath: string;
+  /** True when one-click automatic installation is supported on this host OS/architecture. */
+  canAutoInstall: boolean;
+  /** Explanation when automatic installation is unavailable on this platform. */
+  autoInstallReason?: string;
+  /** Latest known in-memory installation state (idle / resolving / downloading / extracting / verifying / completed / failed). */
+  installState?: HerdrInstallState;
   binaryFound: boolean;
   binaryVersion?: string;
   socketPath: string;

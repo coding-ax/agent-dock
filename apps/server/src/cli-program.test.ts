@@ -329,4 +329,18 @@ describe('AgentDock CLI', () => {
     expect(larkAvatarDraftSend).toHaveBeenCalledWith('lad_1', expect.objectContaining({ text: '收到' }));
     expect(usageQuota).toHaveBeenCalledWith('codex', expect.objectContaining({ refresh: true, json: true }));
   });
+
+  it('parses herder install & status commands (including herdr alias)', async () => {
+    const herderInstall = vi.fn();
+    const herderStatus = vi.fn();
+    const program = createCliProgram('0.3.33', { herderInstall, herderStatus });
+
+    await program.parseAsync(['node', 'agent-dock', 'herder', 'install', '--force', '--start', '--session', 'work', '--json']);
+    await program.parseAsync(['node', 'agent-dock', 'herdr', 'install', '--manifest-url', 'http://127.0.0.1:9999/latest.json']);
+    await program.parseAsync(['node', 'agent-dock', 'herder', 'status', '--socket', '/tmp/h.sock', '--json']);
+
+    expect(herderInstall).toHaveBeenNthCalledWith(1, expect.objectContaining({ force: true, start: true, session: 'work', json: true }));
+    expect(herderInstall).toHaveBeenNthCalledWith(2, expect.objectContaining({ manifestUrl: 'http://127.0.0.1:9999/latest.json' }));
+    expect(herderStatus).toHaveBeenCalledWith(expect.objectContaining({ socket: '/tmp/h.sock', json: true }));
+  });
 });

@@ -40,6 +40,7 @@ import type {
 import type {
   ThemeApplyCliOptions, ThemeCommonCliOptions, ThemeCreateCliOptions, ThemeExportCliOptions, ThemeImportVsCodeCliOptions
 } from './themes/cli.js';
+import type { HerderInstallCliOptions, HerderStatusCliOptions } from './herder-cli.js';
 
 export interface CliOptions {
   host?: string;
@@ -260,6 +261,8 @@ export interface CliHandlers {
   themeReset?(options: ThemeCommonCliOptions): void | Promise<void>;
   themeDelete?(id: string, options: ThemeCommonCliOptions): void | Promise<void>;
   themeExport?(idOrName: string, options: ThemeExportCliOptions): void | Promise<void>;
+  herderInstall?(options: HerderInstallCliOptions): void | Promise<void>;
+  herderStatus?(options: HerderStatusCliOptions): void | Promise<void>;
 }
 
 const collect = (value: string, previous: string[] = []) => [...previous, value];
@@ -1386,6 +1389,26 @@ Changes take effect immediately; no restart needed.`);
     .option('--json', '输出 JSON（搭配 --output 时输出结构化结果）')
     .action((idOrName, options) => handlers.themeExport?.(idOrName, options));
 
+  const herder = program.command('herder')
+    .alias('herdr')
+    .description('管理 Herdr 直驱 CLI 执行引擎（一键自动安装至 AgentDock 托管路径、查看状态）');
+  herder.command('install')
+    .description('从官方发布源安全下载、校验 SHA-256 并原子安装托管版 herdr 到 ~/.agentdock/bin/herdr')
+    .option('--force', '即使托管路径已存在也强制重新下载/升级')
+    .option('--start', '安装完成后自动拉起后台 herdr server 并验证连通性')
+    .option('--session <name>', '可选命名 Herdr 会话（配合 --start 使用）')
+    .option('--socket <path>', '可选自定义 Socket 路径（配合 --start 使用）')
+    .option('--manifest-url <url>', '可选自定义发布清单 URL（默认 https://herdr.dev/latest.json）')
+    .option('--json', '输出结构化 JSON')
+    .action(options => handlers.herderInstall?.(options));
+  herder.command('status')
+    .description('查看 herdr 二进制探测来源（configured/system/managed/none）、版本与 Socket 状态')
+    .option('--binary-path <path>', '指定探测的 herdr 路径')
+    .option('--session <name>', '指定探测的命名 Herdr 会话')
+    .option('--socket <path>', '指定探测的自定义 Socket 路径')
+    .option('--json', '输出结构化 JSON')
+    .action(options => handlers.herderStatus?.(options));
+
   return program
     .addHelpText('after', `
 Examples:
@@ -1400,6 +1423,8 @@ Examples:
   $ agent-dock stop
   $ agent-dock daemon start --port 4310
   $ agent-dock daemon status
+  $ agent-dock herder install
+  $ agent-dock herder status
   $ agent-dock acpx agents list --json
   $ agent-dock lark send "**任务已完成**"
   $ agent-dock lark update "**最新结果**" --message-id om_xxx

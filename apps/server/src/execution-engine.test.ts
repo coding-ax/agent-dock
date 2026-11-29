@@ -464,4 +464,134 @@ describe('Server execution engine API routes & Herdr integration', () => {
       repos.close();
     }
   });
+
+  it('exposes POST /api/execution-engines/herder/install and GET /install/status with managed discovery, daemon start, and unsupported platform guard', async () => {
+    const repos = createRepositories(':memory:');
+    let installed = false;
+    const managedPath = '/tmp/sandbox-ad-home/bin/herdr';
+    const installHerdr = vi.fn(async opts => {
+      opts?.onProgress?.({ phase: 'downloading', progress: 60, downloadedBytes: 600, totalBytes: 1000, targetVersion: '0.9.5' });
+      installed = true;
+      return {
+        installedPath: managedPath,
+        version: 'herdr 0.9.5',
+        releaseVersion: '0.9.5',
+        alreadyInstalled: false,
+        sha256: 'a'.repeat(64),
+        verifiedSha256: true
+      };
+    });
+    const ensureHerdrServer = vi.fn(async () => ({} as any));
+    const executionEngine = new ExecutionEngineService({
+      config: repos.config,
+      env: { AGENTDOCK_HOME: '/tmp/sandbox-ad-home' },
+      platform: 'darwin',
+      arch: 'arm64',
+      commandExists: cmd => installed && cmd === managedPath,
+      installHerdr,
+      ensureHerdrServer,
+      probeHerdr: async opts => ({
+        checkedAt: '2026-11-29T08:00:00.000Z',
+        binaryPath: opts?.binaryPath ?? 'herdr',
+        ...(installed ? { resolvedBinaryPath: managedPath } : {}),
+        binarySource: installed ? 'managed' : 'none',
+        managedBinaryPath: managedPath,
+        canAutoInstall: true,
+        installState: opts?.installState,
+        binaryFound: installed,
+        ...(installed ? { binaryVersion: 'herdr 0.9.5' } : {}),
+        socketPath: '/tmp/herdr.sock',
+        isolationMode: 'shared',
+        socketExists: installed,
+        reachable: installed,
+        ...(installed ? { serverVersion: '0.9.5' } : {})
+      })
+    });
+
+    const runtime = new AgentDockRuntime(repos, {
+      getExecutionEngineSettings: () => executionEngine.getSettings(),
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true })
+    });
+    await runtime.initialize([makeAgent('kimi')]);
+    const app = await buildApp(runtime, { executionEngine });
+
+    try {
+      const beforeStatus = await app.inject({ method: 'GET', url: '/api/execution-engines/herder/install/status' });
+      expect(beforeStatus.statusCode).toBe(200);
+      expect(beforeStatus.json()).toMatchObject({
+        canAutoInstall: true,
+        managedBinaryPath: managedPath,
+        installState: { phase: 'idle', inProgress: false }
+      });
+
+      const beforeOverview = await app.inject({ method: 'GET', url: '/api/execution-engines' });
+      expect(beforeOverview.statusCode).toBe(200);
+      expect(beforeOverview.json().herderStatus).toMatchObject({
+        binaryFound: false,
+        binarySource: 'none',
+        managedBinaryPath: managedPath,
+        canAutoInstall: true
+      });
+
+      const installRes = await app.inject({
+        method: 'POST',
+        url: '/api/execution-engines/herder/install',
+        payload: { force: false, startDaemon: true }
+      });
+      expect(installRes.statusCode).toBe(200);
+      const installBody = installRes.json();
+      expect(installHerdr).toHaveBeenCalledOnce();
+      expect(ensureHerdrServer).toHaveBeenCalledOnce();
+      expect(installBody).toMatchObject({
+        daemonStarted: true,
+        installState: { phase: 'completed', inProgress: false, progress: 100, installedPath: managedPath },
+        herderStatus: {
+          binaryFound: true,
+          binarySource: 'managed',
+          resolvedBinaryPath: managedPath,
+          reachable: true,
+          serverVersion: '0.9.5'
+        }
+      });
+
+      const afterStatus = await app.inject({ method: 'GET', url: '/api/execution-engines/herder/install/status' });
+      expect(afterStatus.statusCode).toBe(200);
+      expect(afterStatus.json().installState).toMatchObject({
+        phase: 'completed',
+        inProgress: false,
+        installedPath: managedPath
+      });
+    } finally {
+      await app.close();
+      await runtime.shutdown();
+      repos.close();
+    }
+
+    // Unsupported platform (win32) returns HTTP 400 cleanly
+    const winRepos = createRepositories(':memory:');
+    const winEngine = new ExecutionEngineService({
+      config: winRepos.config,
+      platform: 'win32',
+      arch: 'x64'
+    });
+    const winRuntime = new AgentDockRuntime(winRepos, {
+      getExecutionEngineSettings: () => winEngine.getSettings(),
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true })
+    });
+    await winRuntime.initialize([makeAgent('kimi')]);
+    const winApp = await buildApp(winRuntime, { executionEngine: winEngine });
+    try {
+      const statusRes = await winApp.inject({ method: 'GET', url: '/api/execution-engines/herder/install/status' });
+      expect(statusRes.statusCode).toBe(200);
+      expect(statusRes.json().canAutoInstall).toBe(false);
+
+      const postRes = await winApp.inject({ method: 'POST', url: '/api/execution-engines/herder/install', payload: {} });
+      expect(postRes.statusCode).toBe(400);
+      expect(postRes.json().error?.code).toBe('HERDR_AUTO_INSTALL_UNSUPPORTED');
+    } finally {
+      await winApp.close();
+      await winRuntime.shutdown();
+      winRepos.close();
+    }
+  });
 });

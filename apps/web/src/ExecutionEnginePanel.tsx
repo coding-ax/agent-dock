@@ -4,8 +4,11 @@ import { Switch } from 'antd';
 import {
   AlertTriangle,
   Check,
+  ChevronDown,
   Cpu,
+  Download,
   FileCode2,
+  PackageCheck,
   Plug,
   RefreshCw,
   ShieldAlert,
@@ -20,6 +23,13 @@ import {
   type HerdrCliSupportInfo
 } from './api';
 import { AgentIcon } from './AgentIcon';
+import { Disclosure } from './Disclosure';
+import {
+  formatDisplayHerdrPath,
+  formatHerdrBinarySourceLabel,
+  formatHerdrInstallPhaseLabel,
+  useHerdrAutoInstall
+} from './herder-install';
 import { HoverTooltip } from './HoverTooltip';
 import { Spinner } from './Loaders';
 import { useBi } from './i18n';
@@ -61,6 +71,9 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents }: Ex
   const [socketPath, setSocketPath] = useState(overview?.settings.herder.socketPath ?? '');
   const [saveFeedback, setSaveFeedback] = useState<string>();
   const [updatingAgentId, setUpdatingAgentId] = useState<string>();
+  const [manualInstallOpen, setManualInstallOpen] = useState(false);
+
+  const herderInstall = useHerdrAutoInstall(overview?.herderStatus.installState);
 
   useEffect(() => {
     if (!overview) return;
@@ -309,41 +322,246 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents }: Ex
                     : 'border-zinc-200 bg-zinc-50 text-zinc-700'
               }`}
             >
-              <div className="flex flex-wrap items-center gap-2">
-                <span className={`h-2 w-2 shrink-0 rounded-full ${
-                  herderStatus?.reachable ? 'bg-emerald-500' : herderStatus?.binaryFound ? 'bg-amber-500' : 'bg-zinc-400'
-                }`}/>
-                <span className="font-semibold">
-                  {herderStatus?.reachable
-                    ? L(`Herdr 已连接（v${herderStatus.serverVersion ?? '0.9.5'}）`, `Herdr Connected (v${herderStatus.serverVersion ?? '0.9.5'})`)
-                    : herderStatus?.binaryFound
-                      ? L(`已检测到 herdr CLI，但 Socket 未活跃`, `herdr CLI detected, socket not active yet`)
-                      : L('尚未检测到 herdr CLI', 'herdr CLI not installed yet')}
-                </span>
-                <span className="rounded-full border border-zinc-200/80 bg-white/80 px-2 py-px text-[11px] font-medium text-zinc-600">
-                  {herderStatus?.isolationMode === 'custom'
-                    ? L('自定义 Socket', 'Custom Socket')
-                    : herderStatus?.isolationMode === 'isolated'
-                      ? L(`独立会话：${herderStatus.sessionName}`, `Isolated: ${herderStatus.sessionName}`)
-                      : L('共享默认会话', 'Shared Default Socket')}
-                </span>
-                {herderStatus?.reachable && herderStatus.activeAgentCount !== undefined && (
-                  <span className="text-[11.5px] opacity-80">
-                    {L(`活跃 Agent Pane：${herderStatus.activeAgentCount}`, `Active Agent Panes: ${herderStatus.activeAgentCount}`)}
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`h-2 w-2 shrink-0 rounded-full ${
+                    herderStatus?.reachable ? 'bg-emerald-500' : herderStatus?.binaryFound ? 'bg-amber-500' : 'bg-zinc-400'
+                  }`}/>
+                  <span className="font-semibold">
+                    {herderStatus?.reachable
+                      ? L(`Herdr 已连接（v${herderStatus.serverVersion ?? '0.9.5'}）`, `Herdr Connected (v${herderStatus.serverVersion ?? '0.9.5'})`)
+                      : herderStatus?.binaryFound
+                        ? L(`已检测到 herdr CLI，但 Socket 未活跃`, `herdr CLI detected, socket not active yet`)
+                        : L('尚未检测到 herdr CLI', 'herdr CLI not installed yet')}
                   </span>
+                  <span className="rounded-full border border-zinc-200/80 bg-white/80 px-2 py-px text-[11px] font-medium text-zinc-600">
+                    {herderStatus?.isolationMode === 'custom'
+                      ? L('自定义 Socket', 'Custom Socket')
+                      : herderStatus?.isolationMode === 'isolated'
+                        ? L(`独立会话：${herderStatus.sessionName}`, `Isolated: ${herderStatus.sessionName}`)
+                        : L('共享默认会话', 'Shared Default Socket')}
+                  </span>
+                  {herderStatus?.binaryFound && herderStatus.binarySource !== 'none' && (
+                    <HoverTooltip content={herderStatus.resolvedBinaryPath ?? herderStatus.managedBinaryPath}>
+                      <span
+                        data-testid="herder-binary-source-badge"
+                        data-source={herderStatus.binarySource}
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-px text-[11px] font-medium ${
+                          herderStatus.binarySource === 'managed'
+                            ? 'border-emerald-300/90 bg-emerald-100/80 text-emerald-800'
+                            : 'border-zinc-200/80 bg-white/80 text-zinc-700'
+                        }`}
+                      >
+                        {herderStatus.binarySource === 'managed' && <PackageCheck size={11} className="shrink-0"/>}
+                        <span>{formatHerdrBinarySourceLabel(herderStatus, L)}</span>
+                      </span>
+                    </HoverTooltip>
+                  )}
+                  {herderStatus?.reachable && herderStatus.activeAgentCount !== undefined && (
+                    <span className="text-[11.5px] opacity-80">
+                      {L(`活跃 Agent Pane：${herderStatus.activeAgentCount}`, `Active Agent Panes: ${herderStatus.activeAgentCount}`)}
+                    </span>
+                  )}
+                </div>
+
+                {herderStatus?.binaryFound && herderStatus.canAutoInstall && (
+                  <HoverTooltip content={L('检查官方最新版本并原子更新 AgentDock 托管路径下的 herdr 二进制', 'Check latest official release and atomically update the AgentDock-managed herdr binary')}>
+                    <button
+                      type="button"
+                      data-testid="herder-reinstall-btn"
+                      disabled={herderInstall.isInstalling}
+                      onClick={() => herderInstall.install({
+                        force: true,
+                        startDaemon: herderSettings?.autoStartServer ?? true
+                      })}
+                      className="ui-press inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-zinc-200/90 bg-white/90 px-2.5 text-[11.5px] font-medium text-zinc-700 hover:bg-white disabled:opacity-50"
+                    >
+                      {herderInstall.isInstalling
+                        ? <Spinner size={11} className="text-emerald-600"/>
+                        : <Download size={11} className="shrink-0"/>}
+                      <span>{herderInstall.isInstalling ? L('更新中…', 'Updating…') : L('重新安装 / 检查更新', 'Reinstall / Check Update')}</span>
+                    </button>
+                  </HoverTooltip>
                 )}
               </div>
-              <div className="mt-1.5 break-all font-mono text-[11.5px] opacity-80">
-                Socket: {herderStatus?.socketPath ?? '~/.config/herdr/herdr.sock'}
-              </div>
-              {!herderStatus?.reachable && (
-                <div className="mt-2 rounded-lg border border-zinc-200/80 bg-white/90 px-2.5 py-2 text-[11.5px] text-zinc-600">
-                  <div className="font-medium text-zinc-800">{L('快速安装与启动指引：', 'Quick Install & Start:')}</div>
-                  <div className="mt-1 space-y-0.5 font-mono text-[11px] text-zinc-700">
-                    <div>brew install herdr</div>
-                    <div>curl -fsSL https://herdr.dev/install.sh | sh</div>
-                    <div>herdr server</div>
+
+              <div className="mt-1.5 space-y-0.5 break-all font-mono text-[11.5px] opacity-80">
+                {herderStatus?.binaryFound && (herderStatus.resolvedBinaryPath || herderStatus.binaryVersion) && (
+                  <div>
+                    Binary: {herderStatus.resolvedBinaryPath ?? herderStatus.binaryPath}
+                    {herderStatus.binaryVersion ? ` (${herderStatus.binaryVersion})` : ''}
                   </div>
+                )}
+                <div>Socket: {herderStatus?.socketPath ?? '~/.config/herdr/herdr.sock'}</div>
+              </div>
+
+              {/* One-Click Auto-Install Primary Card when herdr is missing */}
+              {!herderStatus?.binaryFound && !herderStatus?.reachable && (
+                <div className="mt-2.5 rounded-xl border border-zinc-200/90 bg-white p-3">
+                  {herderStatus?.canAutoInstall !== false ? (
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 flex-1">
+                        <div className="text-[12.5px] font-semibold text-zinc-900">
+                          {L('一键自动安装 Herdr（推荐）', 'Auto-Install Herdr (Recommended)')}
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] leading-5 text-zinc-500">
+                          {L(
+                            `从 herdr.dev 官方发布源下载并校验 SHA-256，原子安装至托管路径 ${formatDisplayHerdrPath(herderStatus?.managedBinaryPath)}，无需 sudo 且不修改系统 PATH。`,
+                            `Downloads the official binary with SHA-256 verification and installs atomically to ${formatDisplayHerdrPath(herderStatus?.managedBinaryPath)}. No sudo, no PATH changes.`
+                          )}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid="herder-auto-install-btn"
+                        disabled={herderInstall.isInstalling}
+                        onClick={() => herderInstall.install({
+                          force: false,
+                          startDaemon: herderSettings?.autoStartServer ?? true
+                        })}
+                        className="ui-press inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 text-[12.5px] font-medium text-white shadow-sm hover:bg-emerald-700 disabled:cursor-wait disabled:opacity-65"
+                      >
+                        {herderInstall.isInstalling
+                          ? <Spinner size={13} className="text-white"/>
+                          : <Download size={13} className="shrink-0"/>}
+                        <span>
+                          {herderInstall.isInstalling
+                            ? L('正在安装 Herdr…', 'Installing Herdr…')
+                            : herderInstall.errorMessage
+                              ? L('重试自动安装 Herdr', 'Retry Auto-Install Herdr')
+                              : L('一键自动安装 Herdr', 'Auto-Install Herdr')}
+                        </span>
+                      </button>
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="herder-auto-install-unsupported"
+                      className="flex items-start gap-2 text-[12px] text-amber-800"
+                    >
+                      <AlertTriangle size={14} className="mt-0.5 shrink-0 text-amber-600"/>
+                      <div className="min-w-0 leading-5">
+                        <div className="font-medium text-amber-900">
+                          {L('当前平台暂不支持一键自动安装', 'Automatic installation is not available on this platform')}
+                        </div>
+                        <p className="mt-0.5 text-[11.5px] text-amber-800/90">
+                          {herderStatus.autoInstallReason ?? L(
+                            '请使用下方手动安装命令或前往 https://herdr.dev/docs/install/ 下载对应平台二进制。',
+                            'Use the manual install commands below or download the binary from https://herdr.dev/docs/install/.'
+                          )}
+                        </p>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Live Installation Progress */}
+              {herderInstall.isInstalling && (
+                <div
+                  data-testid="herder-install-progress"
+                  className="mt-2.5 rounded-lg border border-emerald-200 bg-white px-3 py-2.5 text-[11.5px] text-zinc-700"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-emerald-800">
+                      <Spinner size={12} className="shrink-0 text-emerald-600"/>
+                      <span className="truncate">{formatHerdrInstallPhaseLabel(herderInstall.liveInstallState, L)}</span>
+                    </span>
+                    <span className="shrink-0 font-mono text-[11px] text-emerald-700">
+                      {Math.max(5, Math.min(100, herderInstall.liveInstallState?.progress ?? 10))}%
+                    </span>
+                  </div>
+                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-200/80">
+                    <div
+                      className="h-full w-full origin-left rounded-full bg-emerald-600 transition-transform duration-200"
+                      style={{
+                        transform: `scaleX(${Math.max(0.05, Math.min(1, (herderInstall.liveInstallState?.progress ?? 10) / 100))})`
+                      }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {/* Install Success Feedback */}
+              {!herderInstall.isInstalling && herderInstall.justInstalledVersion && (
+                <div
+                  data-testid="herder-install-success"
+                  className="mt-2.5 flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-white/95 px-2.5 py-2 text-[11.5px] font-medium text-emerald-800"
+                >
+                  <Check size={13} className="shrink-0 text-emerald-600"/>
+                  <span>
+                    {L(
+                      `Herdr（${herderInstall.justInstalledVersion}）已自动安装并刷新连接状态。`,
+                      `Herdr (${herderInstall.justInstalledVersion}) installed automatically and status refreshed.`
+                    )}
+                  </span>
+                </div>
+              )}
+
+              {/* Install Error Alert */}
+              {!herderInstall.isInstalling && herderInstall.errorMessage && (
+                <div
+                  data-testid="herder-install-error"
+                  className="mt-2.5 flex flex-wrap items-start justify-between gap-2 rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-[11.5px] text-red-700"
+                >
+                  <div className="flex min-w-0 flex-1 items-start gap-1.5">
+                    <AlertTriangle size={13} className="mt-0.5 shrink-0"/>
+                    <span className="break-words">{herderInstall.errorMessage}</span>
+                  </div>
+                  {herderStatus?.canAutoInstall !== false && (
+                    <button
+                      type="button"
+                      onClick={() => herderInstall.install({
+                        force: Boolean(herderStatus?.binaryFound),
+                        startDaemon: herderSettings?.autoStartServer ?? true
+                      })}
+                      className="ui-press shrink-0 rounded-md border border-red-200 bg-white px-2 py-0.5 text-[11px] font-medium text-red-700 hover:bg-red-50"
+                    >
+                      {L('重试', 'Retry')}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {/* Collapsible Manual Install / Start Commands */}
+              {!herderStatus?.reachable && (
+                <div className="mt-2.5">
+                  <button
+                    type="button"
+                    data-testid="herder-manual-install-toggle"
+                    onClick={() => setManualInstallOpen(open => !open)}
+                    className="inline-flex items-center gap-1 text-[11.5px] font-medium text-zinc-600 hover:text-zinc-900"
+                  >
+                    <ChevronDown
+                      size={12}
+                      className={`shrink-0 transition-transform duration-150 ${
+                        manualInstallOpen || herderStatus?.canAutoInstall === false ? 'rotate-180' : ''
+                      }`}
+                    />
+                    <span>
+                      {herderStatus?.binaryFound
+                        ? L('查看手动启动 herdr server 命令', 'Show manual herdr server command')
+                        : L('手动安装命令（Homebrew / Shell / CLI）', 'Manual install commands (Homebrew / Shell / CLI)')}
+                    </span>
+                  </button>
+                  <Disclosure open={manualInstallOpen || herderStatus?.canAutoInstall === false}>
+                    <div className="mt-1.5 rounded-lg border border-zinc-200/80 bg-white/90 px-2.5 py-2 text-[11.5px] text-zinc-600">
+                      <div className="font-medium text-zinc-800">
+                        {herderStatus?.binaryFound
+                          ? L('后台服务未活跃时，创建 Herdr 会话将自动拉起，或手动执行：', 'Auto-start launches herdr server on demand, or run manually:')
+                          : L('快速安装与启动指引：', 'Quick Install & Start:')}
+                      </div>
+                      <div className="mt-1 space-y-0.5 font-mono text-[11px] text-zinc-700">
+                        {!herderStatus?.binaryFound && (
+                          <>
+                            <div>agent-dock herder install</div>
+                            <div>brew install herdr</div>
+                            <div>curl -fsSL https://herdr.dev/install.sh | sh</div>
+                          </>
+                        )}
+                        <div>{herderStatus?.resolvedBinaryPath ? `${herderStatus.resolvedBinaryPath} server` : 'herdr server'}</div>
+                      </div>
+                    </div>
+                  </Disclosure>
                 </div>
               )}
             </div>

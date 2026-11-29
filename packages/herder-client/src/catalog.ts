@@ -3,10 +3,12 @@ import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import {
   type AgentConfig,
   type HerdrCliSupportInfo,
+  type HerdrInstallState,
   type HerdrLaunchMode,
   type HerdrProbeStatus,
   type SystemPromptChannel
 } from '@agent-dock/agent-dock-shared';
+import { getHerdrAutoInstallSupport, resolveHerdrBinary } from './installer.js';
 import { resolveHerdrSocketPath } from './protocol.js';
 import { HerdrSocketClient } from './socket-client.js';
 import { defaultTranscriptReaderRegistry, type TranscriptReaderRegistry } from './transcript-sidecar.js';
@@ -327,6 +329,11 @@ export interface ProbeHerdrHealthOptions {
   socketPath?: string;
   sessionName?: string;
   env?: NodeJS.ProcessEnv;
+  homeDir?: string;
+  platform?: NodeJS.Platform;
+  arch?: string;
+  standardSearchDirs?: readonly string[];
+  installState?: HerdrInstallState;
   commandExists?: (command: string) => boolean;
   readVersion?: (command: string) => string | undefined;
   timeoutMs?: number;
@@ -338,11 +345,26 @@ export async function probeHerdrHealth(options: ProbeHerdrHealthOptions = {}): P
   const socketPath = resolveHerdrSocketPath({
     socketPath: options.socketPath,
     sessionName,
+    homeDir: options.homeDir,
     env: options.env
   });
-  const exists = options.commandExists ?? defaultCommandExists;
-  const binaryFound = exists(binaryPath);
-  const binaryVersion = binaryFound ? (options.readVersion ?? readBinaryVersion)(binaryPath) : undefined;
+  const resolvedBinary = resolveHerdrBinary({
+    binaryPath,
+    env: options.env,
+    homeDir: options.homeDir,
+    platform: options.platform,
+    commandExists: options.commandExists,
+    standardSearchDirs: options.standardSearchDirs
+  });
+  const autoInstallSupport = getHerdrAutoInstallSupport({
+    platform: options.platform,
+    arch: options.arch,
+    env: options.env
+  });
+  const binaryFound = resolvedBinary.found;
+  const binaryVersion = binaryFound && resolvedBinary.resolvedPath
+    ? (options.readVersion ?? readBinaryVersion)(resolvedBinary.resolvedPath)
+    : undefined;
   const socketExists = existsSync(socketPath);
   const isolationMode: 'shared' | 'isolated' | 'custom' = options.socketPath?.trim()
     ? 'custom'
@@ -373,7 +395,7 @@ export async function probeHerdrHealth(options: ProbeHerdrHealthOptions = {}): P
       error = err instanceof Error ? err.message : String(err);
     }
   } else if (!binaryFound) {
-    error = `Herdr binary "${binaryPath}" not found in PATH`;
+    error = `Herdr binary "${binaryPath}" not found in PATH or managed path (${resolvedBinary.managedBinaryPath})`;
   } else {
     error = `Herdr socket not active at ${socketPath} (run "herdr server" or enable auto-start)`;
   }
@@ -381,6 +403,12 @@ export async function probeHerdrHealth(options: ProbeHerdrHealthOptions = {}): P
   return {
     checkedAt: new Date().toISOString(),
     binaryPath,
+    ...(resolvedBinary.resolvedPath ? { resolvedBinaryPath: resolvedBinary.resolvedPath } : {}),
+    binarySource: resolvedBinary.source,
+    managedBinaryPath: resolvedBinary.managedBinaryPath,
+    canAutoInstall: autoInstallSupport.canAutoInstall,
+    ...(autoInstallSupport.reason ? { autoInstallReason: autoInstallSupport.reason } : {}),
+    ...(options.installState ? { installState: options.installState } : {}),
     binaryFound,
     ...(binaryVersion ? { binaryVersion } : {}),
     socketPath,
@@ -402,12 +430,14 @@ export interface EnsureHerdrServerOptions {
   autoStartServer?: boolean;
   waitTimeoutMs?: number;
   env?: NodeJS.ProcessEnv;
+  homeDir?: string;
 }
 
 /**
  * Ensures a Herdr server is reachable on `socketPath`.
  * If unreachable and `autoStartServer` is enabled, spawns detached `herdr [--session <name>] server`
- * and waits briefly for the Unix socket to answer `ping`.
+ * (automatically discovering AgentDock-managed `~/.agentdock/bin/herdr`) and waits briefly for the
+ * Unix socket to answer `ping`.
  */
 export async function ensureHerdrServer(options: EnsureHerdrServerOptions = {}): Promise<HerdrSocketClient> {
   const binaryPath = options.binaryPath?.trim() || 'herdr';
@@ -415,6 +445,7 @@ export async function ensureHerdrServer(options: EnsureHerdrServerOptions = {}):
   const socketPath = resolveHerdrSocketPath({
     socketPath: options.socketPath,
     sessionName,
+    homeDir: options.homeDir,
     env: options.env
   });
   const client = new HerdrSocketClient({ socketPath });
@@ -428,15 +459,22 @@ export async function ensureHerdrServer(options: EnsureHerdrServerOptions = {}):
     }
   }
 
-  if (!defaultCommandExists(binaryPath)) {
-    throw new Error(`Herdr CLI "${binaryPath}" is not installed. Install via "brew install herdr" or "curl -fsSL https://herdr.dev/install.sh | sh".`);
+  const resolvedBinary = resolveHerdrBinary({
+    binaryPath,
+    env: options.env,
+    homeDir: options.homeDir
+  });
+  if (!resolvedBinary.found || !resolvedBinary.resolvedPath) {
+    throw new Error(
+      `Herdr CLI "${binaryPath}" is not installed. Use one-click Auto-Install in Settings -> Execution Engine, run "agent-dock herder install", or install via "curl -fsSL https://herdr.dev/install.sh | sh".`
+    );
   }
 
   const args = [
     ...(sessionName ? ['--session', sessionName] : []),
     'server'
   ];
-  const child = spawn(binaryPath, args, {
+  const child = spawn(resolvedBinary.resolvedPath, args, {
     detached: true,
     stdio: 'ignore',
     env: {

@@ -1,6 +1,6 @@
 import { DockMascot } from './DockMascot';
 import { useEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
-import { PawPrint } from 'lucide-react';
+import { AlertTriangle, Check, Download, PawPrint, Terminal as TerminalIcon } from 'lucide-react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
@@ -9,9 +9,11 @@ import {
   type OutputPluginCatalogItem,
   type OutputPluginsGlobalConfig
 } from '@agent-dock/agent-dock-shared';
-import { api, type Agent, type ExecutionEngineId, type Session } from './api';
+import { api, type Agent, type ExecutionEngineId, type HerdrInstallState, type HerdrProbeStatus, type Session } from './api';
 import { Composer, type ComposerOutputPluginItem } from './Composer';
 import { openAppDialog } from './dialog-store';
+import { formatDisplayHerdrPath, formatHerdrInstallPhaseLabel, useHerdrAutoInstall } from './herder-install';
+import { Spinner } from './Loaders';
 import {
   buildEffectiveGlobalPluginsConfig,
   buildFallbackOutputPluginCatalogItems,
@@ -48,6 +50,116 @@ import { createClientMessageId } from './client-message-id';
 import { clearSessionDraft, getBrowserDraftStorage, MAX_DRAFT_CHARS, saveSessionDraft } from './session-drafts';
 import { useSessionDraftWriter } from './use-session-draft';
 import { useBi, useLocale } from './i18n';
+
+export interface DraftHerdrInstallBannerProps {
+  herderStatus: HerdrProbeStatus;
+  isInstalling: boolean;
+  liveInstallState?: HerdrInstallState;
+  errorMessage?: string;
+  justInstalledVersion?: string;
+  onInstall(): void;
+}
+
+export function DraftHerdrInstallBanner({
+  herderStatus,
+  isInstalling,
+  liveInstallState,
+  errorMessage,
+  justInstalledVersion,
+  onInstall
+}: DraftHerdrInstallBannerProps) {
+  const L = useBi();
+
+  if (!isInstalling && justInstalledVersion) {
+    return (
+      <div
+        data-testid="draft-herder-install-banner"
+        data-state="ready"
+        className="mt-2.5 flex items-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50/80 px-3.5 py-2.5 text-[12px] text-emerald-900"
+      >
+        <Check size={14} className="shrink-0 text-emerald-600"/>
+        <span className="min-w-0 flex-1 font-medium">
+          {L(
+            `Herdr（${justInstalledVersion}）已自动安装至托管目录并就绪，现在可直接发送消息！`,
+            `Herdr (${justInstalledVersion}) is installed and ready — you can send your message now!`
+          )}
+        </span>
+      </div>
+    );
+  }
+
+  if (isInstalling) {
+    const progress = Math.max(5, Math.min(100, liveInstallState?.progress ?? 10));
+    return (
+      <div
+        data-testid="draft-herder-install-banner"
+        data-state="installing"
+        className="mt-2.5 rounded-xl border border-emerald-200 bg-white px-3.5 py-2.5 text-[12px] text-zinc-700 shadow-sm"
+      >
+        <div className="flex items-center justify-between gap-2">
+          <span className="inline-flex min-w-0 items-center gap-1.5 font-medium text-emerald-800">
+            <Spinner size={12} className="shrink-0 text-emerald-600"/>
+            <span className="truncate">{formatHerdrInstallPhaseLabel(liveInstallState, L)}</span>
+          </span>
+          <span className="shrink-0 font-mono text-[11px] text-emerald-700">{progress}%</span>
+        </div>
+        <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-200/80">
+          <div
+            className="h-full w-full origin-left rounded-full bg-emerald-600 transition-transform duration-200"
+            style={{ transform: `scaleX(${Math.max(0.05, progress / 100)})` }}
+          />
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div
+      data-testid="draft-herder-install-banner"
+      data-state="missing"
+      className="mt-2.5 rounded-xl border border-amber-200 bg-amber-50/80 px-3.5 py-2.5 text-[12px] text-amber-900"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2.5">
+        <div className="flex min-w-0 flex-1 items-start gap-2">
+          <TerminalIcon size={14} className="mt-0.5 shrink-0 text-amber-700"/>
+          <div className="min-w-0">
+            <div className="font-medium text-amber-900">
+              {L('当前选择了 Herdr 引擎，但本机尚未安装 herdr CLI', 'Herdr engine selected, but herdr CLI is not installed yet')}
+            </div>
+            <p className="mt-0.5 text-[11.5px] leading-4 text-amber-800/90">
+              {herderStatus.canAutoInstall
+                ? L(
+                    `一键自动下载官方版本至 ${formatDisplayHerdrPath(herderStatus.managedBinaryPath)}，完成后即可立即发送。`,
+                    `Auto-install official binary to ${formatDisplayHerdrPath(herderStatus.managedBinaryPath)} to unlock sending immediately.`
+                  )
+                : (herderStatus.autoInstallReason ?? L(
+                    '当前平台暂不支持一键自动安装，请前往设置中心查看手动安装指引。',
+                    'Auto-install is unavailable on this platform. Open Settings for manual install instructions.'
+                  ))}
+            </p>
+          </div>
+        </div>
+        {herderStatus.canAutoInstall && (
+          <button
+            type="button"
+            data-testid="draft-herder-install-btn"
+            onClick={onInstall}
+            className="ui-press inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-emerald-600 px-3 text-[12px] font-medium text-white shadow-sm hover:bg-emerald-700"
+          >
+            <Download size={12} className="shrink-0"/>
+            <span>{errorMessage ? L('重试安装 Herdr', 'Retry Install Herdr') : L('一键安装 Herdr', 'Install Herdr')}</span>
+          </button>
+        )}
+      </div>
+      {errorMessage && (
+        <div className="mt-2 flex items-start gap-1.5 rounded-lg border border-red-200 bg-red-50 px-2.5 py-1.5 text-[11.5px] text-red-700">
+          <AlertTriangle size={12} className="mt-0.5 shrink-0"/>
+          <span className="break-words">{errorMessage}</span>
+        </div>
+      )}
+    </div>
+  );
+}
 
 /**
  * 空态草稿 Composer：还不存在 Session 时，把输入框、Agent、工作目录、模型、思考强度和
@@ -140,6 +252,18 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
     ?? selectedAgent?.engine
     ?? executionEnginesQuery.data?.settings.defaultEngine
     ?? 'acpx';
+  const herderStatus = executionEnginesQuery.data?.herderStatus;
+  const herderAvailable = !herderStatus || herderStatus.binaryFound || herderStatus.reachable;
+  const herderMissing = !companion && effectiveEngine === 'herder' && Boolean(herderStatus) && !herderAvailable;
+  const herderInstall = useHerdrAutoInstall(herderStatus?.installState);
+  const showDraftHerdrBanner = !companion
+    && effectiveEngine === 'herder'
+    && Boolean(herderStatus)
+    && (herderMissing || herderInstall.isInstalling || Boolean(herderInstall.justInstalledVersion));
+
+  useEffect(() => {
+    if (herderInstall.justInstalledVersion) setError(undefined);
+  }, [herderInstall.justInstalledVersion]);
   const capabilities = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities });
   const projects = useQuery({ queryKey: ['projects'], queryFn: api.projects, staleTime: 30_000 });
   const defaultWorkspace = selectedAgent?.cwd || capabilities.data?.workingDirectory;
@@ -445,6 +569,14 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
     setError(undefined);
     if (companion) { sendToCompanion(companion, submittedValue); return; }
     if (!effectiveAgentId) return;
+    if (effectiveEngine === 'herder' && herderInstall.isInstalling) {
+      setError(L('正在自动安装 Herdr，请稍候完成后再发送…', 'Installing Herdr — please wait for installation to finish before sending…'));
+      return;
+    }
+    if (herderMissing) {
+      setError(L('尚未安装 herdr CLI，请先点击下方「一键安装 Herdr」完成安装。', 'herdr CLI is not installed yet. Click "Install Herdr" below first.'));
+      return;
+    }
     const draftPrompt = submittedValue;
     const draftReferences = references;
     const clientMessageId = createClientMessageId();
@@ -566,6 +698,7 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
       {...(!companion ? {
         engine: effectiveEngine,
         onEngineChange: setSelectedEngineOverride,
+        herderAvailable,
         allowCustomModel: effectiveEngine === 'herder'
       } : {})}
       workspace={effectiveCwd}
@@ -627,6 +760,19 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
       }}
       onRefreshModels={() => refreshModels.mutate()}
     />
+    {showDraftHerdrBanner && herderStatus && (
+      <DraftHerdrInstallBanner
+        herderStatus={herderStatus}
+        isInstalling={herderInstall.isInstalling}
+        liveInstallState={herderInstall.liveInstallState}
+        errorMessage={herderInstall.errorMessage}
+        justInstalledVersion={herderInstall.justInstalledVersion}
+        onInstall={() => herderInstall.install({
+          force: false,
+          startDaemon: executionEnginesQuery.data?.settings.herder.autoStartServer ?? true
+        })}
+      />
+    )}
     </div>
     {!companion && <PromptTemplates onUse={useTemplate}/>}
     {prompt.length > MAX_DRAFT_CHARS && <p role="status" className="mt-2 text-center text-[12px] text-amber-600">{L("草稿超过", "Draft exceeds ")} {MAX_DRAFT_CHARS.toLocaleString()}  {L("字符，超出部分不会保存，刷新后会丢失。", " chars; the excess will not be saved across refresh.")}</p>}

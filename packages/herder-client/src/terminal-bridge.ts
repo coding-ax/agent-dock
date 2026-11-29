@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import readline from 'node:readline';
-import { defaultCommandExists } from './catalog.js';
+import { resolveHerdrBinary } from './installer.js';
 import { resolveHerdrSocketPath } from './protocol.js';
 import { HerdrSocketClient } from './socket-client.js';
 
@@ -50,8 +50,9 @@ export function attachHerdrTerminal(options: HerdrTerminalBridgeOptions): HerdrT
     sessionName
   });
   const mode = options.mode ?? 'control';
+  const resolvedBinary = resolveHerdrBinary({ binaryPath });
 
-  if (!options.client && defaultCommandExists(binaryPath)) {
+  if (!options.client && resolvedBinary.found && resolvedBinary.resolvedPath) {
     const args = [
       ...(sessionName ? ['--session', sessionName] : []),
       'terminal',
@@ -60,7 +61,7 @@ export function attachHerdrTerminal(options: HerdrTerminalBridgeOptions): HerdrT
       options.paneId,
       ...(mode === 'control' ? ['--takeover'] : [])
     ];
-    const child: ChildProcessWithoutNullStreams = spawn(binaryPath, args, {
+    const child: ChildProcessWithoutNullStreams = spawn(resolvedBinary.resolvedPath, args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: {
         ...process.env,

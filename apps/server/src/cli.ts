@@ -28,6 +28,7 @@ import {
 import {
   runThemeApply, runThemeCreate, runThemeDelete, runThemeExport, runThemeImportVsCode, runThemeList, runThemeReset
 } from './themes/cli.js';
+import { runHerderInstall, runHerderStatus } from './herder-cli.js';
 import { acpxPassThroughArgs, runAcpx } from './acpx.js';
 import { AgentGroupToolCliError, runGroupBots, runGroupMembers, runGroupMessage, runGroupMessages, runGroupPeers, runGroupReplyMode, runGroupSelf, runGroupSend, runGroupWait } from './lark/agent-tools-cli.js';
 import { agentDockGroupToolsCommand } from './lark/agent-tools.js';
@@ -330,7 +331,13 @@ async function main() {
     themeApply: async (idOrName, options) => { process.stdout.write(await runThemeApply(idOrName, options)); },
     themeReset: async options => { process.stdout.write(await runThemeReset(options)); },
     themeDelete: async (id, options) => { process.stdout.write(await runThemeDelete(id, options)); },
-    themeExport: async (idOrName, options) => { process.stdout.write(await runThemeExport(idOrName, options)); }
+    themeExport: async (idOrName, options) => { process.stdout.write(await runThemeExport(idOrName, options)); },
+    herderInstall: async options => {
+      process.stdout.write(await runHerderInstall(options, {
+        onProgressLine: line => process.stderr.write(`${line}\n`)
+      }));
+    },
+    herderStatus: async options => { process.stdout.write(await runHerderStatus(options)); }
   });
   await program.parseAsync();
 }
