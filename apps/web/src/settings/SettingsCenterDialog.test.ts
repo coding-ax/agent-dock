@@ -111,6 +111,9 @@ vi.mock('../ThemeStudioDialog', () => ({
 vi.mock('../AgentConfigDialog', () => ({
   AgentsManagePanel: () => createElement('div', { 'data-testid': 'mock-agents-panel' }, 'Agent 管理面板')
 }));
+vi.mock('../ExecutionEnginePanel', () => ({
+  ExecutionEnginePanel: () => createElement('div', { 'data-testid': 'mock-engines-panel' }, '执行引擎面板')
+}));
 vi.mock('../companion/useCompanion', () => ({
   useCompanion: () => ({
     adopted: false,
@@ -209,7 +212,7 @@ describe('settings-registry navigation, routing, and search', () => {
     expect(lark.subTabs.map(t => t.label)).toEqual(['飞书机器人', '群聊正则唤起', 'AI 飞书替身']);
 
     const agent = SETTINGS_CATEGORIES.find(c => c.id === 'agent')!;
-    expect(agent.subTabs.map(t => t.id)).toEqual(['llm', 'agents', 'side-chat', 'output-plugins', 'schedules']);
+    expect(agent.subTabs.map(t => t.id)).toEqual(['llm', 'agents', 'engines', 'side-chat', 'output-plugins', 'schedules']);
   });
 
   it('routes every legacy global settings dialog kind to its exact SettingsCenter category & subTab without regressions', () => {

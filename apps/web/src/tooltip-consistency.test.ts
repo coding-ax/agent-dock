@@ -43,6 +43,7 @@ const files = [
   'SettingsMenu.tsx',
   'LarkConfigPanel.tsx',
   'settings/SettingsCenterDialog.tsx',
+  'ExecutionEnginePanel.tsx',
   'TaskRecoverySettingsDialog.tsx',
   'TaskRecoveryTimeline.tsx',
   'ImageLightbox.tsx',

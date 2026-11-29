@@ -1,4 +1,4 @@
-import { api, type AgentModel, type AgentModelsResult } from './api';
+import { api, type AgentModel, type AgentModelsResult, type ExecutionEngineId } from './api';
 import { bi } from './i18n';
 
 type ModelCacheStorage = Pick<Storage, 'getItem' | 'setItem'>;
@@ -12,7 +12,8 @@ const browserStorage = (): ModelCacheStorage | undefined => {
   catch { return undefined; }
 };
 
-const cacheKey = (agentId: string, model?: string) => `${CACHE_PREFIX}:${encodeURIComponent(agentId)}:${encodeURIComponent(model ?? '')}`;
+const cacheKey = (agentId: string, model?: string, engine?: ExecutionEngineId) =>
+  `${CACHE_PREFIX}:${encodeURIComponent(agentId)}:${encodeURIComponent(model ?? '')}${engine && engine !== 'acpx' ? `:${engine}` : ''}`;
 
 const validOptions = (value: unknown): value is AgentModel[] => Array.isArray(value) && value.every(option => option && typeof option === 'object' && typeof (option as AgentModel).id === 'string' && typeof (option as AgentModel).name === 'string');
 
@@ -26,11 +27,14 @@ const validResult = (value: unknown): value is AgentModelsResult => {
     && (result.source === undefined || result.source === 'acp' || result.source === 'cli' || result.source === 'agent');
 };
 
-export const agentModelsQueryKey = (agentId?: string, model?: string, sshHost?: string) => ['agent-models', agentId ?? '', model ?? '', sshHost ?? 'local'] as const;
+export const agentModelsQueryKey = (agentId?: string, model?: string, sshHost?: string, engine?: ExecutionEngineId) =>
+  engine && engine !== 'acpx'
+    ? (['agent-models', agentId ?? '', model ?? '', sshHost ?? 'local', engine] as const)
+    : (['agent-models', agentId ?? '', model ?? '', sshHost ?? 'local'] as const);
 
-function readCachedEntry(agentId: string, model: string | undefined, storage: ModelCacheStorage, now: number): AgentModelsResult | undefined {
+function readCachedEntry(agentId: string, model: string | undefined, storage: ModelCacheStorage, now: number, engine?: ExecutionEngineId): AgentModelsResult | undefined {
   try {
-    const raw = storage.getItem(cacheKey(agentId, model));
+    const raw = storage.getItem(cacheKey(agentId, model, engine));
     if (!raw) return undefined;
     const cached = JSON.parse(raw) as Partial<CachedAgentModels>;
     if (typeof cached.savedAt !== 'number' || now - cached.savedAt > CACHE_MAX_AGE_MS || !validResult(cached.value)) return undefined;
@@ -38,31 +42,31 @@ function readCachedEntry(agentId: string, model: string | undefined, storage: Mo
   } catch { return undefined; }
 }
 
-export function readCachedAgentModels(agentId: string, model?: string, storage: ModelCacheStorage | undefined = browserStorage(), now = Date.now()): AgentModelsResult | undefined {
+export function readCachedAgentModels(agentId: string, model?: string, storage: ModelCacheStorage | undefined = browserStorage(), now = Date.now(), engine?: ExecutionEngineId): AgentModelsResult | undefined {
   if (!agentId || !storage) return undefined;
-  return readCachedEntry(agentId, model, storage, now);
+  return readCachedEntry(agentId, model, storage, now, engine);
 }
 
 /**
  * 供 React Query `initialData`（SWR 初始占位）读取：精确命中优先，未命中时回落到同 Agent 的基础目录缓存，
  * 让用户在切换新模型或打开草稿时立即展开下拉列表，同时由后台 SWR 静默补刷该模型对应的思考深度。
  */
-export function readInitialAgentModels(agentId: string, model?: string, storage: ModelCacheStorage | undefined = browserStorage(), now = Date.now()): AgentModelsResult | undefined {
+export function readInitialAgentModels(agentId: string, model?: string, storage: ModelCacheStorage | undefined = browserStorage(), now = Date.now(), engine?: ExecutionEngineId): AgentModelsResult | undefined {
   if (!agentId || !storage) return undefined;
-  const exact = readCachedEntry(agentId, model, storage, now);
+  const exact = readCachedEntry(agentId, model, storage, now, engine);
   if (exact) return exact;
-  if (model) return readCachedEntry(agentId, undefined, storage, now);
+  if (model) return readCachedEntry(agentId, undefined, storage, now, engine);
   return undefined;
 }
 
-export function writeCachedAgentModels(agentId: string, model: string | undefined, value: AgentModelsResult, storage: ModelCacheStorage | undefined = browserStorage(), now = Date.now()): void {
+export function writeCachedAgentModels(agentId: string, model: string | undefined, value: AgentModelsResult, storage: ModelCacheStorage | undefined = browserStorage(), now = Date.now(), engine?: ExecutionEngineId): void {
   if (!agentId || !storage || !validResult(value)) return;
   try {
     const payload = JSON.stringify({ savedAt: now, value } satisfies CachedAgentModels);
-    storage.setItem(cacheKey(agentId, model), payload);
+    storage.setItem(cacheKey(agentId, model, engine), payload);
     // 同步维护同 Agent 基础目录缓存，确保草稿切换 Agent 或切往其他模型时可立即命中本地缓存。
-    if (model && value.models.length > 0 && !readCachedEntry(agentId, undefined, storage, now)) {
-      storage.setItem(cacheKey(agentId, undefined), payload);
+    if (model && value.models.length > 0 && !readCachedEntry(agentId, undefined, storage, now, engine)) {
+      storage.setItem(cacheKey(agentId, undefined, engine), payload);
     }
   } catch { /* localStorage may be unavailable or full; the network result remains usable. */ }
 }
@@ -75,16 +79,16 @@ export function reconcileAgentModels(result: AgentModelsResult, cached?: AgentMo
   return result;
 }
 
-export async function loadAgentModels(agentId: string, model?: string, refresh = false, sshHost?: string): Promise<AgentModelsResult> {
+export async function loadAgentModels(agentId: string, model?: string, refresh = false, sshHost?: string, engine?: ExecutionEngineId): Promise<AgentModelsResult> {
   // 远端模型目录取决于那台机器上的 Agent 配置，不能和本机共用 localStorage 缓存。
-  const cached = sshHost ? undefined : readCachedAgentModels(agentId, model);
+  const cached = sshHost ? undefined : readCachedAgentModels(agentId, model, undefined, Date.now(), engine);
   let result: AgentModelsResult;
-  try { result = await api.agentModels(agentId, model, refresh, sshHost); }
+  try { result = await api.agentModels(agentId, model, refresh, sshHost, engine); }
   catch (error) {
     if (cached?.source !== 'acp') throw error;
     return { ...cached, warning: bi("Agent 配置请求失败，正在显示上次成功读取的选项，可重新读取。", "Failed to fetch Agent options; showing last cached options. You can refresh to retry.") };
   }
-  const reconciled = reconcileAgentModels(result, cached);
-  if (!sshHost && !reconciled.warning) writeCachedAgentModels(agentId, model, reconciled);
+  const reconciled = engine === 'herder' ? result : reconcileAgentModels(result, cached);
+  if (!sshHost && !reconciled.warning) writeCachedAgentModels(agentId, model, reconciled, undefined, Date.now(), engine);
   return reconciled;
 }

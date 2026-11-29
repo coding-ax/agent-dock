@@ -1,0 +1,344 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { afterEach, describe, expect, it } from 'vitest';
+import { resolveEngineCapabilities } from '@agent-dock/agent-dock-shared';
+import type { Agent, DockEvent, ExecutionEngineOverview } from './api';
+import { ExecutionEnginePanel } from './ExecutionEnginePanel';
+import { SessionUsagePopoverBody } from './SessionAgentUsagePopover';
+import { ActivityPanel, TimelineItem } from './TimelineItems';
+import { buildActivitySteps, buildTimeline, buildTimelineSections } from './timeline';
+import { I18nProvider, resetLocaleForTest, setLocalePreference } from './i18n';
+
+const CJK_RE = /[\u4e00-\u9fff]/;
+
+function sampleOverview(): ExecutionEngineOverview {
+  return {
+    settings: {
+      defaultEngine: 'acpx',
+      herder: {
+        binaryPath: 'herdr',
+        sessionName: '',
+        socketPath: '',
+        enableTranscriptSidecar: true,
+        autoStartServer: true
+      }
+    },
+    engines: [
+      { id: 'acpx', name: 'ACPX', capabilities: resolveEngineCapabilities('acpx') },
+      { id: 'herder', name: 'Herdr (Direct CLI)', capabilities: resolveEngineCapabilities('herder') }
+    ],
+    herderStatus: {
+      checkedAt: '2026-11-28T10:00:00.000Z',
+      binaryFound: true,
+      binaryPath: '/usr/local/bin/herdr',
+      socketExists: true,
+      reachable: true,
+      socketPath: '/Users/dev/.config/herdr/herdr.sock',
+      isolationMode: 'shared',
+      serverVersion: '0.9.5',
+      activeAgentCount: 2
+    },
+    supportedClis: [
+      { agentId: 'claude', herdrKind: 'claude', cliCommands: ['claude'], displayName: 'Claude Code', installed: true, hasTranscriptSidecar: true, transcriptAdapterId: 'claude-jsonl', transcriptAdapterName: 'Claude Code JSONL', systemPromptChannel: 'cli-flag' },
+      { agentId: 'codex', herdrKind: 'codex', cliCommands: ['codex'], displayName: 'Codex', installed: true, hasTranscriptSidecar: true, transcriptAdapterId: 'codex-jsonl', transcriptAdapterName: 'Codex JSONL', systemPromptChannel: 'first-turn-prefix' },
+      { agentId: 'antigravity', herdrKind: 'antigravity', cliCommands: ['agy'], displayName: 'Antigravity (agy)', installed: true, hasTranscriptSidecar: true, transcriptAdapterId: 'antigravity-jsonl', transcriptAdapterName: 'Antigravity JSONL', systemPromptChannel: 'first-turn-prefix' },
+      { agentId: 'gemini', herdrKind: 'gemini', cliCommands: ['gemini'], displayName: 'Gemini CLI', installed: false, hasTranscriptSidecar: true, transcriptAdapterId: 'gemini-jsonl', transcriptAdapterName: 'Gemini CLI JSONL', systemPromptChannel: 'first-turn-prefix' },
+      { agentId: 'opencode', herdrKind: 'opencode', cliCommands: ['opencode'], displayName: 'OpenCode', installed: false, hasTranscriptSidecar: true, transcriptAdapterId: 'opencode-jsonl', transcriptAdapterName: 'OpenCode JSONL', systemPromptChannel: 'first-turn-prefix' },
+      { agentId: 'trae', herdrKind: 'traecli', cliCommands: ['traecli'], displayName: 'Trae CLI', installed: true, launchMode: 'pane-shell', hasTranscriptSidecar: true, transcriptAdapterId: 'traecli-jsonl', transcriptAdapterName: 'Trae CLI JSONL', systemPromptChannel: 'first-turn-prefix' },
+      { agentId: 'kimi', herdrKind: 'kimi', cliCommands: ['kimi'], displayName: 'Kimi CLI', installed: false, hasTranscriptSidecar: true, transcriptAdapterId: 'kimi-jsonl', transcriptAdapterName: 'Kimi Code JSONL', systemPromptChannel: 'first-turn-prefix' },
+      { agentId: 'muse', herdrKind: 'muse', cliCommands: ['muse'], displayName: 'Muse', installed: false, hasTranscriptSidecar: false, systemPromptChannel: 'first-turn-prefix' }
+    ],
+    transcriptAdapters: [
+      { id: 'claude-jsonl', displayName: 'Claude Code JSONL', agentIds: ['claude'] },
+      { id: 'codex-jsonl', displayName: 'Codex JSONL', agentIds: ['codex'] },
+      { id: 'antigravity-jsonl', displayName: 'Antigravity JSONL', agentIds: ['antigravity', 'agy'] },
+      { id: 'traecli-jsonl', displayName: 'Trae CLI JSONL', agentIds: ['trae', 'traecli'] },
+      { id: 'omp-jsonl', displayName: 'OMP JSONL', agentIds: ['omp'] },
+      { id: 'grok-jsonl', displayName: 'Grok Build JSONL', agentIds: ['grok-build', 'grok'] },
+      { id: 'kimi-jsonl', displayName: 'Kimi Code JSONL', agentIds: ['kimi'] },
+      { id: 'gemini-jsonl', displayName: 'Gemini CLI JSONL', agentIds: ['gemini'] },
+      { id: 'opencode-jsonl', displayName: 'OpenCode JSONL', agentIds: ['opencode'] }
+    ]
+  };
+}
+
+function makeAgent(overrides: Partial<Agent> & Pick<Agent, 'id' | 'name' | 'command'>): Agent {
+  return {
+    args: [],
+    protocol: 'acp',
+    env: {},
+    permissionMode: 'full-trust',
+    timeout: 0,
+    capabilities: { pause: true, resume: true },
+    builtin: true,
+    ...overrides
+  };
+}
+
+const sampleAgents: Agent[] = [
+  makeAgent({ id: 'claude', name: 'Claude Code', command: 'claude' }),
+  makeAgent({ id: 'codex', name: 'Codex', command: 'codex', engine: 'herder' }),
+  makeAgent({ id: 'trae', name: 'Trae', command: 'traecli', engine: 'herder' }),
+  makeAgent({ id: 'antigravity', name: 'Antigravity', command: 'agy' })
+];
+
+afterEach(() => {
+  resetLocaleForTest();
+});
+
+describe('Execution Engine timeline & degradation UI', () => {
+  it('keeps ACPX raw_terminal hidden by default while exposing Herdr raw_terminal as collapsible terminal activity', () => {
+    const events: DockEvent[] = [
+      { id: 'e1', sequence: 1, type: 'text', timestamp: '2026-11-28T10:00:00.000Z', data: { role: 'user', text: 'Run checks', taskId: 't1' } },
+      { id: 'e2', sequence: 2, type: 'raw_terminal', timestamp: '2026-11-28T10:00:01.000Z', data: { text: 'noisy acpx stderr' } },
+      { id: 'e3', sequence: 3, type: 'text', timestamp: '2026-11-28T10:00:02.000Z', data: { text: 'Done!' } }
+    ];
+
+    const acpxTimeline = buildTimeline(events);
+    expect(acpxTimeline.some(item => item.type === 'raw_terminal')).toBe(false);
+
+    const herderEvents: DockEvent[] = [
+      { id: 'h1', sequence: 1, type: 'text', timestamp: '2026-11-28T10:00:00.000Z', data: { role: 'user', text: 'Inspect repo', taskId: 't2' } },
+      { id: 'h2', sequence: 2, type: 'raw_terminal', timestamp: '2026-11-28T10:00:01.000Z', data: { source: 'herder', text: '\u001b[32m$ pnpm test\u001b[0m' } },
+      { id: 'h3', sequence: 3, type: 'raw_terminal', timestamp: '2026-11-28T10:00:02.000Z', data: { source: 'herder', text: 'PASS 12 tests' } },
+      { id: 'h4', sequence: 4, type: 'raw_terminal', timestamp: '2026-11-28T10:00:02.500Z', data: { source: 'herder', text: '{"type":"status","state":"running"}' } },
+      { id: 'h5', sequence: 5, type: 'text', timestamp: '2026-11-28T10:00:03.000Z', data: { text: 'All 12 tests passed.' } }
+    ];
+
+    const herderTimeline = buildTimeline(herderEvents, [], [], { showRawTerminal: true });
+    const rawItems = herderTimeline.filter(item => item.type === 'raw_terminal');
+    expect(rawItems).toHaveLength(1);
+    expect(rawItems[0]!.data.text).toContain('$ pnpm test');
+    expect(rawItems[0]!.data.text).toContain('PASS 12 tests');
+    expect(rawItems[0]!.data.text).not.toContain('"type":"status"');
+
+    const sections = buildTimelineSections(herderTimeline, [{
+      id: 't2', sessionId: 's1', prompt: 'Inspect repo', status: 'completed',
+      createdAt: '2026-11-28T10:00:00.000Z', updatedAt: '2026-11-28T10:00:03.000Z'
+    }]);
+    const activity = sections.find(s => s.kind === 'activity');
+    const finalText = sections.find(s => s.kind === 'event' && s.final);
+    expect(activity).toBeDefined();
+    expect(finalText?.kind === 'event' && finalText.event.data.text).toBe('All 12 tests passed.');
+    if (activity?.kind === 'activity') {
+      const steps = buildActivitySteps(activity.groups);
+      expect(steps).toHaveLength(1);
+      expect(steps[0]!.kind).toBe('terminal');
+    }
+  });
+
+  it('renders RawTerminalStep and Herdr blocked PermissionCard cleanly in both zh-CN and en-US', () => {
+    const rawEvent: DockEvent = {
+      id: 'rt1', sequence: 2, type: 'raw_terminal', timestamp: '2026-11-28T10:00:01.000Z',
+      data: { source: 'herder', text: '\u001b[36mRunning tests...\u001b[0m\nPASS 4/4' }
+    };
+    const blockedEvent: DockEvent = {
+      id: 'perm1', sequence: 3, type: 'permission_request', timestamp: '2026-11-28T10:00:02.000Z',
+      data: { id: 'p1', source: 'herder_blocked', status: 'pending', title: 'Allow running rm -rf dist? [y/N]' }
+    };
+
+    const groups = [{
+      id: 'g1', label: 'Live Terminal Output', labelTitle: 'Live Terminal Output',
+      events: [rawEvent], startedAt: ''
+    }];
+
+    setLocalePreference('zh-CN');
+    const zhHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement('div', null,
+          createElement(ActivityPanel, {
+            groups, ongoing: true, sessionId: 's1', modelLabel: 'Claude',
+            onOpenLiveTerminal: () => {}
+          }),
+          createElement(TimelineItem, {
+            event: blockedEvent, sessionId: 's1',
+            onOpenLiveTerminal: () => {},
+            onSendHerderKeys: () => {}
+          })
+        )
+      )
+    );
+    expect(zhHtml).toContain('实时终端输出');
+    expect(zhHtml).toContain('Herdr PTY');
+    expect(zhHtml).toContain('终端等待交互确认（Herdr）');
+    expect(zhHtml).toContain('Enter');
+    expect(zhHtml).toContain('Ctrl+C');
+    expect(zhHtml).toContain('打开实时终端');
+
+    setLocalePreference('en-US');
+    const enHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' },
+        createElement('div', null,
+          createElement(ActivityPanel, {
+            groups, ongoing: true, sessionId: 's1', modelLabel: 'Claude',
+            onOpenLiveTerminal: () => {}
+          }),
+          createElement(TimelineItem, {
+            event: blockedEvent, sessionId: 's1',
+            onOpenLiveTerminal: () => {},
+            onSendHerderKeys: () => {}
+          })
+        )
+      )
+    );
+    expect(enHtml).toContain('Live Terminal Output');
+    expect(enHtml).toContain('Terminal Awaiting Input (Herdr)');
+    expect(enHtml).toContain('Open Live Terminal');
+    expect(enHtml.match(/[\u4e00-\u9fff]+/g)).toBeNull();
+  });
+
+  it('renders ExecutionEnginePanel with zero CJK leaks in en-US and full controls in zh-CN', () => {
+    const overview = sampleOverview();
+
+    setLocalePreference('zh-CN');
+    const zhQc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const zhHtml = renderToStaticMarkup(
+      createElement(QueryClientProvider, { client: zhQc },
+        createElement(I18nProvider, { locale: 'zh-CN' },
+          createElement(ExecutionEnginePanel, { initialOverview: overview, agents: sampleAgents })
+        )
+      )
+    );
+    expect(zhHtml).toContain('全局默认执行引擎');
+    expect(zhHtml).toContain('ACPX');
+    expect(zhHtml).toContain('Herdr (Direct CLI)');
+    expect(zhHtml).toContain('Herdr 已连接（v0.9.5）');
+    expect(zhHtml).toContain('共享默认会话');
+    expect(zhHtml).toContain('Antigravity');
+    expect(zhHtml).toContain('Trae CLI JSONL');
+    expect(zhHtml).toContain('Herdr PTY 托管');
+
+    setLocalePreference('en-US');
+    const enQc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const enHtml = renderToStaticMarkup(
+      createElement(QueryClientProvider, { client: enQc },
+        createElement(I18nProvider, { locale: 'en-US' },
+          createElement(ExecutionEnginePanel, { initialOverview: overview, agents: sampleAgents })
+        )
+      )
+    );
+    expect(enHtml).toContain('Default Execution Engine');
+    expect(enHtml).toContain('Herdr Connected (v0.9.5)');
+    expect(enHtml).toContain('Shared Default');
+    expect(enHtml).toContain('Antigravity');
+    expect(enHtml).toContain('Trae CLI JSONL');
+    expect(enHtml).toContain('Herdr PTY Hosted');
+    expect(enHtml.match(/[\u4e00-\u9fff]+/g)).toBeNull();
+
+    const customOverview = sampleOverview();
+    customOverview.herderStatus = { ...customOverview.herderStatus, isolationMode: 'custom', socketPath: '/tmp/custom-herdr.sock' };
+    setLocalePreference('zh-CN');
+    const customZhHtml = renderToStaticMarkup(
+      createElement(QueryClientProvider, { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+        createElement(I18nProvider, { locale: 'zh-CN' },
+          createElement(ExecutionEnginePanel, { initialOverview: customOverview, agents: sampleAgents })
+        )
+      )
+    );
+    expect(customZhHtml).toContain('自定义 Socket');
+    const customZhBanner = customZhHtml.match(/data-testid="herder-health-banner"[\s\S]*?<\/div>\s*<\/div>/)?.[0] ?? '';
+    expect(customZhBanner).toContain('自定义 Socket');
+    expect(customZhBanner).not.toContain('共享默认会话');
+
+    setLocalePreference('en-US');
+    const customEnHtml = renderToStaticMarkup(
+      createElement(QueryClientProvider, { client: new QueryClient({ defaultOptions: { queries: { retry: false } } }) },
+        createElement(I18nProvider, { locale: 'en-US' },
+          createElement(ExecutionEnginePanel, { initialOverview: customOverview, agents: sampleAgents })
+        )
+      )
+    );
+    expect(customEnHtml).toContain('Custom Socket');
+    expect(customEnHtml.match(/[\u4e00-\u9fff]+/g)).toBeNull();
+  });
+
+  it('shows honest PTY degradation note in SessionUsagePopoverBody when usageMetrics is false', () => {
+    const ptyCaps = resolveEngineCapabilities('herder', undefined, { agentId: 'kimi' });
+    expect(ptyCaps.usageMetrics).toBe(false);
+
+    setLocalePreference('en-US');
+    const html = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' },
+        createElement(SessionUsagePopoverBody, {
+          agentId: 'kimi',
+          agentName: 'Kimi CLI',
+          context: {},
+          engineCapabilities: ptyCaps,
+          onOpenDashboard: () => {}
+        })
+      )
+    );
+    expect(html).toContain('Herdr PTY mode records turn duration only');
+    expect(CJK_RE.test(html)).toBe(false);
+  });
+
+  it('suppresses raw_terminal in Herdr JSONL turns and strips TUI footer chrome in PTY fallback turns (BUG-19)', () => {
+    // 1. Historical / mixed Herdr JSONL turn: raw_terminal must be stripped so timeline matches ACPX cleanliness
+    const jsonlTurnEvents: DockEvent[] = [
+      { id: 'u1', sequence: 1, type: 'text', timestamp: '2026-11-29T00:00:00.000Z', data: { role: 'user', text: 'Check package.json', taskId: 't_jsonl' } },
+      { id: 'r1', sequence: 2, type: 'raw_terminal', timestamp: '2026-11-29T00:00:01.000Z', data: { source: 'herder', text: '▸▸ bypass permissions on (shift+tab to cycle) · esc to interrupt' } },
+      { id: 'th1', sequence: 3, type: 'thinking', timestamp: '2026-11-29T00:00:02.000Z', data: { text: 'Inspecting package.json fields' } },
+      { id: 'tc1', sequence: 4, type: 'tool_call', timestamp: '2026-11-29T00:00:03.000Z', data: { id: 'tool_1', name: 'Read', input: { path: 'package.json' }, status: 'running' } },
+      { id: 'tr1', sequence: 5, type: 'tool_result', timestamp: '2026-11-29T00:00:04.000Z', data: { id: 'tool_1', name: 'Read', output: '{"name":"demo"}', status: 'completed' } },
+      { id: 'r2', sequence: 6, type: 'raw_terminal', timestamp: '2026-11-29T00:00:05.000Z', data: { source: 'herder', text: 'Read package.json\n▸▸ bypass permissions on (shift+tab to cycle)' } },
+      { id: 'a1', sequence: 7, type: 'text', timestamp: '2026-11-29T00:00:06.000Z', data: { text: 'Package name is demo.' } }
+    ];
+
+    // Even with showRawTerminal: false (new Herdr · JSONL sessions), zero raw_terminal enters timeline
+    const jsonlTimelineOff = buildTimeline(jsonlTurnEvents, [], [], { showRawTerminal: false });
+    expect(jsonlTimelineOff.some(e => e.type === 'raw_terminal')).toBe(false);
+
+    // Even if showRawTerminal: true (historical DB events), buildTimelineSections drops raw_terminal when structured activity exists
+    const jsonlTimelineOn = buildTimeline(jsonlTurnEvents, [], [], { showRawTerminal: true });
+    const jsonlSections = buildTimelineSections(jsonlTimelineOn, [{
+      id: 't_jsonl', sessionId: 's_jsonl', prompt: 'Check package.json', status: 'completed',
+      createdAt: '2026-11-29T00:00:00.000Z', updatedAt: '2026-11-29T00:00:06.000Z'
+    }]);
+    const jsonlActivity = jsonlSections.find(s => s.kind === 'activity');
+    expect(jsonlActivity?.kind).toBe('activity');
+    if (jsonlActivity?.kind === 'activity') {
+      const steps = buildActivitySteps(jsonlActivity.groups);
+      expect(steps.map(s => s.kind)).toEqual(['thinking', 'tools']);
+    }
+
+    // 2. Pure PTY fallback turn: strips pure status-bar chrome, merges scattered chunks into 1 step, and uses meaningful preview subtitle
+    const ptyTurnEvents: DockEvent[] = [
+      { id: 'pu1', sequence: 1, type: 'text', timestamp: '2026-11-29T00:01:00.000Z', data: { role: 'user', text: 'Run audit', taskId: 't_pty' } },
+      { id: 'pr1', sequence: 2, type: 'raw_terminal', timestamp: '2026-11-29T00:01:01.000Z', data: { source: 'herder', text: '▸▸ bypass permissions on (shift+tab to cycle)' } },
+      { id: 'pr2', sequence: 3, type: 'raw_terminal', timestamp: '2026-11-29T00:01:02.000Z', data: { source: 'herder', text: 'Scanning workspace...\n← for agents · ? for shortcuts ⚠ 1 warning · f2 to view' } },
+      { id: 'pr3', sequence: 4, type: 'raw_terminal', timestamp: '2026-11-29T00:01:03.000Z', data: { source: 'herder', text: 'Audit PASS 5/5\n~/workspace/agent-dock-herder · feat/herder-engine' } },
+      { id: 'pa1', sequence: 5, type: 'text', timestamp: '2026-11-29T00:01:04.000Z', data: { text: 'Audit finished: 5/5 passed.' } }
+    ];
+    const ptyTimeline = buildTimeline(ptyTurnEvents, [], [], { showRawTerminal: true });
+    const ptySections = buildTimelineSections(ptyTimeline, [{
+      id: 't_pty', sessionId: 's_pty', prompt: 'Run audit', status: 'completed',
+      createdAt: '2026-11-29T00:01:00.000Z', updatedAt: '2026-11-29T00:01:04.000Z'
+    }]);
+    const ptyActivity = ptySections.find(s => s.kind === 'activity');
+    expect(ptyActivity?.kind).toBe('activity');
+    if (ptyActivity?.kind === 'activity') {
+      const steps = buildActivitySteps(ptyActivity.groups);
+      expect(steps).toHaveLength(1);
+      expect(steps[0]!.kind).toBe('terminal');
+      if (steps[0]!.kind === 'terminal') {
+        const txt = String(steps[0]!.event.data.text);
+        expect(txt).toContain('Scanning workspace...');
+        expect(txt).toContain('Audit PASS 5/5');
+        expect(txt).not.toContain('bypass permissions on');
+        expect(txt).not.toContain('for shortcuts');
+        expect(txt).not.toContain('feat/herder-engine');
+      }
+      setLocalePreference('zh-CN');
+      const rendered = renderToStaticMarkup(
+        createElement(I18nProvider, { locale: 'zh-CN' },
+          createElement(ActivityPanel, {
+            groups: ptyActivity.groups, ongoing: false, forceOpen: true, sessionId: 's_pty', modelLabel: 'Kimi', hasAnswer: true, taskStatus: 'completed'
+          })
+        )
+      );
+      expect(rendered).toContain('Audit PASS 5/5');
+      expect(rendered).not.toContain('bypass permissions on');
+    }
+  });
+});

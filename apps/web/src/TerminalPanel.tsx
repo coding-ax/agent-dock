@@ -4,22 +4,38 @@ import { Terminal } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { RefreshCw, Terminal as TerminalIcon } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
+import type { ExecutionEngineId } from './api';
+import { HoverTooltip } from './HoverTooltip';
 import { useBi } from './i18n';
 
 type ConnState = 'connecting' | 'open' | 'closed' | 'denied';
+type TerminalTargetMode = 'agent' | 'shell';
 
 /**
  * 会话内可交互终端（右侧 tab 面板；移动端全屏覆盖）：连接 /api/sessions/:id/terminal，
- * 同一会话的多个客户端共享服务端同一个 pty。断线做有限次退避重连；
- * 访问门 401/403（全局 'agentdock:web-access-denied' 事件）后停止重连。
+ * 同一会话的多个客户端共享服务端同一个 pty。Herdr 会话且存在运行中 paneId 时，
+ * 默认直接附着到 Herdr Agent 实时 PTY，并支持一键切回普通工作区 Shell。
  */
-export function TerminalPanel({ sessionId, sshHost }: { sessionId: string; sshHost?: string }) {
+export function TerminalPanel({ sessionId, sshHost, engine, herdrPaneId }: { sessionId: string; sshHost?: string; engine?: ExecutionEngineId; herdrPaneId?: string }) {
   const L = useBi();
   const hostRef = useRef<HTMLDivElement>(null);
+  const supportsHerdrAgentPty = engine === 'herder' && Boolean(herdrPaneId);
+  const [mode, setMode] = useState<TerminalTargetMode>(() => (supportsHerdrAgentPty ? 'agent' : 'shell'));
   const [state, setState] = useState<ConnState>('connecting');
   const [attempt, setAttempt] = useState(0);
   // epoch 变化即整体重挂一次连接（点「立即重连」时 +1）。
   const [epoch, setEpoch] = useState(0);
+
+  useEffect(() => {
+    setMode(supportsHerdrAgentPty ? 'agent' : 'shell');
+  }, [sessionId, supportsHerdrAgentPty]);
+
+  const effectiveMode: TerminalTargetMode = supportsHerdrAgentPty ? mode : 'shell';
+  const wsUrl = effectiveMode === 'agent'
+    ? `/api/sessions/${sessionId}/terminal?mode=control`
+    : engine === 'herder'
+      ? `/api/sessions/${sessionId}/terminal?mode=shell`
+      : `/api/sessions/${sessionId}/terminal`;
 
   useEffect(() => {
     const host = hostRef.current;
@@ -61,7 +77,7 @@ export function TerminalPanel({ sessionId, sshHost }: { sessionId: string; sshHo
 
     const connect = () => {
       setState(retries ? 'closed' : 'connecting');
-      const ws = new WebSocket(`/api/sessions/${sessionId}/terminal`);
+      const ws = new WebSocket(wsUrl);
       socket = ws;
       ws.onopen = () => {
         retries = 0;
@@ -102,13 +118,37 @@ export function TerminalPanel({ sessionId, sshHost }: { sessionId: string; sshHo
       try { socket?.close(); } catch { /* ignore */ }
       term.dispose();
     };
-  }, [sessionId, epoch]);
+  }, [sessionId, wsUrl, epoch]);
+
+  const subtitle = effectiveMode === 'agent'
+    ? `Herdr · Agent PTY (${herdrPaneId})`
+    : sshHost
+      ? L(`ssh ${sshHost} · 会话工作目录`, `ssh ${sshHost} · Session Workspace`)
+      : L("$SHELL -l · 会话工作目录", "$SHELL -l · Session Workspace");
 
   return <div className="flex h-full min-h-0 flex-col bg-[#18181b]">
     <div className="flex h-9 shrink-0 items-center gap-2 border-b border-zinc-800 px-3 text-[12px] text-zinc-400">
-      <TerminalIcon size={13} className="text-zinc-300"/>
-      <span className="font-medium text-zinc-300">{L("终端", "Terminal")}</span>
-      <span className="truncate font-mono text-[12px] text-zinc-500">{sshHost ? L(`ssh ${sshHost} · 会话工作目录`, `ssh ${sshHost} · Session Workspace`) : L("$SHELL -l · 会话工作目录", "$SHELL -l · Session Workspace")}</span>
+      <TerminalIcon size={13} className="shrink-0 text-zinc-300"/>
+      <span className="shrink-0 font-medium text-zinc-300">{L("终端", "Terminal")}</span>
+      {supportsHerdrAgentPty && (
+        <div role="group" aria-label={L("终端连接模式", "Terminal mode")} className="flex shrink-0 items-center rounded-md border border-zinc-700 bg-zinc-900 p-0.5 text-[11px]">
+          <button
+            type="button"
+            onClick={() => setMode('agent')}
+            className={`rounded px-1.5 py-0.5 font-medium transition-colors ${effectiveMode === 'agent' ? 'bg-emerald-600 text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
+          >
+            Agent PTY
+          </button>
+          <button
+            type="button"
+            onClick={() => setMode('shell')}
+            className={`rounded px-1.5 py-0.5 font-medium transition-colors ${effectiveMode === 'shell' ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
+          >
+            Shell
+          </button>
+        </div>
+      )}
+      <span className="truncate font-mono text-[12px] text-zinc-500">{subtitle}</span>
       <span className="ml-2 flex shrink-0 items-center gap-1 text-[12px]">
         {state === 'connecting' && <><Spinner size={11} className="text-blue-400"/>{L("连接中…", "Connecting…")}</>}
         {state === 'open' && <><span className="h-1.5 w-1.5 rounded-full bg-emerald-400"/>{L("已连接", "Connected")}</>}
@@ -116,7 +156,11 @@ export function TerminalPanel({ sessionId, sshHost }: { sessionId: string; sshHo
         {state === 'denied' && <><span className="h-1.5 w-1.5 rounded-full bg-red-400"/>{L("访问凭证失效，不再重连", "Access token expired; reconnection stopped")}</>}
       </span>
       <span className="ml-auto flex shrink-0 items-center gap-0.5">
-        {state !== 'open' && state !== 'connecting' && state !== 'denied' && <button type="button" onClick={() => setEpoch(value => value + 1)} aria-label={L("立即重连", "Reconnect Now")} className="grid h-7 w-7 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"><RefreshCw size={13}/></button>}
+        {state !== 'open' && state !== 'connecting' && state !== 'denied' && (
+          <HoverTooltip content={L("立即重连", "Reconnect Now")}>
+            <button type="button" onClick={() => setEpoch(value => value + 1)} aria-label={L("立即重连", "Reconnect Now")} className="grid h-7 w-7 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"><RefreshCw size={13}/></button>
+          </HoverTooltip>
+        )}
       </span>
     </div>
     <div ref={hostRef} className="min-h-0 flex-1 px-2 py-1 [&_.xterm]:h-full"/>

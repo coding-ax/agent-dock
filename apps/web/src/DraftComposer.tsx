@@ -9,7 +9,7 @@ import {
   type OutputPluginCatalogItem,
   type OutputPluginsGlobalConfig
 } from '@agent-dock/agent-dock-shared';
-import { api, type Agent, type Session } from './api';
+import { api, type Agent, type ExecutionEngineId, type Session } from './api';
 import { Composer, type ComposerOutputPluginItem } from './Composer';
 import { openAppDialog } from './dialog-store';
 import {
@@ -129,6 +129,17 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
   const usableAgents = useMemo(() => agents.filter(agent => !agent.disabled), [agents]);
   const effectiveAgentId = resolveEffectiveAgentId(prefs.agentId, usableAgents, sessions);
   const selectedAgent = usableAgents.find(agent => agent.id === effectiveAgentId);
+  const [selectedEngineOverride, setSelectedEngineOverride] = useState<ExecutionEngineId | undefined>(undefined);
+  const executionEnginesQuery = useQuery({
+    queryKey: ['execution-engines'],
+    queryFn: () => api.executionEngines(false),
+    staleTime: 30_000,
+    refetchOnWindowFocus: false
+  });
+  const effectiveEngine: ExecutionEngineId = selectedEngineOverride
+    ?? selectedAgent?.engine
+    ?? executionEnginesQuery.data?.settings.defaultEngine
+    ?? 'acpx';
   const capabilities = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities });
   const projects = useQuery({ queryKey: ['projects'], queryFn: api.projects, staleTime: 30_000 });
   const defaultWorkspace = selectedAgent?.cwd || capabilities.data?.workingDirectory;
@@ -147,26 +158,33 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
   const queryModel = probeKey && rejectedProbeKeys.has(probeKey) ? '' : preferredModel;
 
   const models = useQuery({
-    queryKey: agentModelsQueryKey(effectiveAgentId, queryModel),
-    queryFn: () => loadAgentModels(effectiveAgentId, queryModel || undefined),
+    queryKey: agentModelsQueryKey(effectiveAgentId, queryModel, undefined, effectiveEngine),
+    queryFn: () => loadAgentModels(effectiveAgentId, queryModel || undefined, false, undefined, effectiveEngine),
     enabled: Boolean(effectiveAgentId),
-    initialData: () => readInitialAgentModels(effectiveAgentId, queryModel || undefined),
+    initialData: () => readInitialAgentModels(effectiveAgentId, queryModel || undefined, undefined, Date.now(), effectiveEngine),
     initialDataUpdatedAt: 0,
-    // 同一 Agent 切换模型时沿用上一份目录避免下拉闪空；切换到不同 Agent 时不跨 Agent 复用，立即可见加载态或新 Agent 本地缓存。
-    placeholderData: (previous, previousQuery) => (previousQuery?.queryKey?.[1] === effectiveAgentId ? previous : undefined),
+    // 同一 Agent 且同执行引擎切换模型时沿用上一份目录避免下拉闪空；切 Agent 或切引擎时不跨维度复用，立即可见目标引擎的目录状态。
+    placeholderData: (previous, previousQuery) => (
+      previousQuery?.queryKey?.[1] === effectiveAgentId
+      && previousQuery?.queryKey?.[4] === (effectiveEngine === 'acpx' ? undefined : effectiveEngine)
+        ? previous
+        : undefined
+    ),
     refetchOnMount: true,
     staleTime: 60_000
   });
-  const effectiveModel = resolveEffectiveModel(queryModel, models.data, {
-    isPlaceholderData: models.isPlaceholderData
-  });
+  const effectiveModel = effectiveEngine === 'herder'
+    ? (queryModel || models.data?.defaultModel || '')
+    : resolveEffectiveModel(queryModel, models.data, {
+        isPlaceholderData: models.isPlaceholderData
+      });
   const activeModelForReasoning = effectiveModel || models.data?.defaultModel || '';
   const preferredReasoningEffort = getPreferredAgentReasoningEffort(prefs, effectiveAgentId, activeModelForReasoning || undefined);
   const awaitingExactCatalog = Boolean(
     queryModel
     && models.dataUpdatedAt === 0
     && models.isFetching
-    && !readCachedAgentModels(effectiveAgentId, queryModel)
+    && !readCachedAgentModels(effectiveAgentId, queryModel, undefined, Date.now(), effectiveEngine)
   );
   const effectiveReasoningEffort = resolveEffectiveReasoningEffort(preferredReasoningEffort, models.data, {
     isPlaceholderData: models.isPlaceholderData,
@@ -174,10 +192,10 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
   });
 
   // 服务端模型目录返回后自愈过期偏好：
-  // - 确认已下线的模型从该 Agent 的记忆中清理；
+  // - 确认已下线的模型从该 Agent 的记忆中清理（Herdr 模式允许自由输入自定义模型 ID，不自动清理）；
   // - 若带旧模型探测直接报错或返回空告警目录，则自动不带 model 重试一次，避免卡死。
   useEffect(() => {
-    if (!effectiveAgentId || !preferredModel || models.isFetching || models.isPlaceholderData) return;
+    if (!effectiveAgentId || !preferredModel || models.isFetching || models.isPlaceholderData || effectiveEngine === 'herder') return;
     if (models.data && models.dataUpdatedAt > 0 && !models.data.warning && models.data.models.length > 0) {
       if (!models.data.models.some(item => item.id === preferredModel)) {
         updatePrefs(current => withoutStaleAgentModel(current, effectiveAgentId, preferredModel));
@@ -192,19 +210,19 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
         return next;
       });
     }
-  }, [effectiveAgentId, preferredModel, probeKey, rejectedProbeKeys, models.data, models.dataUpdatedAt, models.isError, models.isFetching, models.isPlaceholderData]);
+  }, [effectiveAgentId, effectiveEngine, preferredModel, probeKey, rejectedProbeKeys, models.data, models.dataUpdatedAt, models.isError, models.isFetching, models.isPlaceholderData]);
 
   useEffect(() => {
-    if (!effectiveAgentId || !preferredReasoningEffort || effectiveReasoningEffort || models.isFetching || models.isPlaceholderData || awaitingExactCatalog) return;
+    if (!effectiveAgentId || !preferredReasoningEffort || effectiveReasoningEffort || models.isFetching || models.isPlaceholderData || awaitingExactCatalog || effectiveEngine === 'herder') return;
     if (models.data && models.dataUpdatedAt > 0 && !models.data.warning) {
       updatePrefs(current => withoutStaleAgentReasoning(current, effectiveAgentId, preferredReasoningEffort, activeModelForReasoning || undefined));
     }
-  }, [effectiveAgentId, preferredReasoningEffort, effectiveReasoningEffort, activeModelForReasoning, awaitingExactCatalog, models.data, models.dataUpdatedAt, models.isFetching, models.isPlaceholderData]);
+  }, [effectiveAgentId, effectiveEngine, preferredReasoningEffort, effectiveReasoningEffort, activeModelForReasoning, awaitingExactCatalog, models.data, models.dataUpdatedAt, models.isFetching, models.isPlaceholderData]);
 
   const skills = useQuery({ queryKey: ['skills', effectiveCwd], queryFn: () => api.skills(effectiveCwd || undefined), staleTime: 60_000 });
   const refreshModels = useMutation({
-    mutationFn: () => loadAgentModels(effectiveAgentId, queryModel || undefined, true),
-    onSuccess: result => qc.setQueryData(agentModelsQueryKey(effectiveAgentId, queryModel || undefined), result),
+    mutationFn: () => loadAgentModels(effectiveAgentId, queryModel || undefined, true, undefined, effectiveEngine),
+    onSuccess: result => qc.setQueryData(agentModelsQueryKey(effectiveAgentId, queryModel || undefined, undefined, effectiveEngine), result),
     onError: err => setError(err instanceof Error ? err.message : String(err))
   });
   const pickDirectory = useMutation({
@@ -448,6 +466,7 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
         const askExplicit = cleanDraftOverrides[BUILTIN_ASK_USER_QUESTION_PLUGIN_ID];
         session = await api.create({
           agentId: effectiveAgentId,
+          engine: effectiveEngine,
           ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
           ...(effectiveModel ? { model: effectiveModel } : {}),
           ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
@@ -540,9 +559,15 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
       currentAgentId={companion?.agentId ?? effectiveAgentId}
       onAgentChange={id => {
         updatePrefs(current => withLastUsedAgent(current, id));
+        setSelectedEngineOverride(undefined);
         setModelJustSwitched(false);
         setReasoningJustSwitched(false);
       }}
+      {...(!companion ? {
+        engine: effectiveEngine,
+        onEngineChange: setSelectedEngineOverride,
+        allowCustomModel: effectiveEngine === 'herder'
+      } : {})}
       workspace={effectiveCwd}
       onWorkspaceChange={next => updatePrefs(current => withLastUsedWorkspace(current, next, effectiveAgentId))}
       workspaceSuggestion={defaultWorkspace}

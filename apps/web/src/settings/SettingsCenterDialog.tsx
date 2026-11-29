@@ -9,6 +9,7 @@ import {
   Bell,
   Bot,
   ChevronRight,
+  Cpu,
   FolderOpen,
   Globe,
   MessagesSquare,
@@ -28,6 +29,7 @@ import {
 } from 'lucide-react';
 import { api, type Agent, type Session, type TaskRecoveryMode } from '../api';
 import { AgentsManagePanel } from '../AgentConfigDialog';
+import { ExecutionEnginePanel } from '../ExecutionEnginePanel';
 import { AssistantSettingsDialog } from '../AssistantSettingsDialog';
 import { AutostartToggle } from '../AutostartToggle';
 import { HoverTooltip } from '../HoverTooltip';
@@ -116,6 +118,7 @@ function searchItemIcon(item: SettingsSearchItem): SettingsIconComponent {
     case 'share-mobile': return Smartphone;
     case 'llm-endpoint': return Plug;
     case 'agents-manage': return Bot;
+    case 'execution-engines': return Cpu;
     case 'side-chat': return MessagesSquare;
     case 'output-plugins': return Puzzle;
     case 'schedules': return AlarmClock;
@@ -135,6 +138,7 @@ function subTabIcon(subTab: SettingsSubTab): SettingsIconComponent {
     case 'theme-studio': return Palette;
     case 'llm': return Plug;
     case 'agents': return Bot;
+    case 'engines': return Cpu;
     case 'side-chat': return MessagesSquare;
     case 'output-plugins': return Puzzle;
     case 'schedules': return AlarmClock;
@@ -666,6 +670,9 @@ export function SettingsCenterDialog({
     if (category === 'agent') {
       if (activeSubTab === 'agents') {
         return <AgentsManagePanel embedded onClose={onClose}/>;
+      }
+      if (activeSubTab === 'engines') {
+        return <ExecutionEnginePanel agents={agents}/>;
       }
       if (activeSubTab === 'side-chat') {
         return <SideChatConfigPanel/>;
