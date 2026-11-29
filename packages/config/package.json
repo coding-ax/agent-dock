@@ -25,6 +25,7 @@
   },
   "dependencies": {
     "@agent-dock/agent-dock-acp-client": "workspace:*",
+    "@agent-dock/agent-dock-herder-client": "workspace:*",
     "@agent-dock/agent-dock-shared": "workspace:*",
     "@agent-dock/agent-dock-transports": "workspace:*",
     "zod": "4.6.7"

@@ -1,0 +1,195 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import { createRepositories } from '@agent-dock/agent-dock-storage';
+import {
+  DEFAULT_HERDR_ENGINE_SETTINGS,
+  EXECUTION_ENGINE_CONFIG_KEY,
+  extractTrailingAskUserQuestion,
+  type AgentConfig,
+  type ExecutionEngineSettings
+} from '@agent-dock/agent-dock-shared';
+import { MockHerdrServer } from '../../herder-client/src/mock-server.js';
+import { AgentDockRuntime } from './index.js';
+
+function makeAgent(id: string, overrides: Partial<AgentConfig> = {}): AgentConfig {
+  return {
+    id,
+    name: id.toUpperCase(),
+    command: 'node',
+    args: [],
+    protocol: 'acp',
+    cwd: process.cwd(),
+    env: {},
+    permissionMode: 'full-trust',
+    timeout: 60,
+    capabilities: { pause: false, resume: true },
+    builtin: false,
+    ...overrides
+  };
+}
+
+describe('ExecutionEngineRegistry dual-engine switching, inheritance & isolation', () => {
+  let mockHerdr: MockHerdrServer | undefined;
+
+  afterEach(async () => {
+    if (mockHerdr) {
+      await mockHerdr.close();
+      mockHerdr = undefined;
+    }
+  });
+
+  it('enforces 3-level engine inheritance (session > agent > global default) and locks engine per session', async () => {
+    mockHerdr = new MockHerdrServer({
+      onPrompt: (pane, text, helpers) => {
+        setTimeout(() => {
+          helpers.appendOutput(pane.pane.pane_id, [
+            `Herdr reply for: ${text}`,
+            '<agentdock-ask-user-question id="rt_q1" title="Continue?">',
+            '  <question id="q1" multi="false">',
+            '    <prompt>Confirm?</prompt>',
+            '    <option value="ok" recommended="true">OK</option>',
+            '    <option value="no">Cancel</option>',
+            '  </question>',
+            '</agentdock-ask-user-question>'
+          ].join('\n'));
+          helpers.setStatus(pane.pane.pane_id, 'done');
+        }, 20);
+      }
+    });
+    const socketPath = await mockHerdr.listen();
+    const repos = createRepositories(':memory:');
+
+    const settings: ExecutionEngineSettings = {
+      defaultEngine: 'acpx',
+      herder: {
+        ...DEFAULT_HERDR_ENGINE_SETTINGS,
+        socketPath,
+        autoStartServer: false,
+        enableTranscriptSidecar: false
+      }
+    };
+    await repos.config.set(EXECUTION_ENGINE_CONFIG_KEY, JSON.stringify(settings));
+
+    const acpxCalls: string[] = [];
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+      driverFactory: (_agent, _protocol, onEvent, _onExit, sessionId) => ({
+        async start() { acpxCalls.push(`start:${sessionId}`); },
+        async send(prompt) {
+          acpxCalls.push(`send:${sessionId}:${prompt}`);
+          onEvent({ type: 'text', data: { text: `ACPX reply: ${prompt}` } });
+          onEvent({ type: 'completed', data: { stopReason: 'end_turn' } });
+        },
+        async interrupt() {},
+        async resume() {},
+        async stop() {}
+      })
+    });
+
+    try {
+      await runtime.initialize([
+        makeAgent('kimi'),
+        makeAgent('qwen', { engine: 'herder' })
+      ]);
+
+      // 1. Default global engine is acpx -> kimi uses acpx
+      const acpxSession = await runtime.start({ agentId: 'kimi' });
+      expect(acpxSession.engine).toBe('acpx');
+      expect(acpxSession.engineCapabilities?.liveModelSwitch).toBe(true);
+      expect(acpxSession.engineCapabilities?.liveTerminalAttach).toBe(false);
+      const acpxTask = await runtime.send(acpxSession.id, 'ping acpx');
+      expect(acpxTask.status).toBe('completed');
+      expect(acpxTask.finalText).toBe('ACPX reply: ping acpx');
+      expect(acpxCalls).toHaveLength(2);
+
+      // 2. Agent-level override (qwen.engine = 'herder') -> qwen uses herder
+      const herderByAgent = await runtime.start({ agentId: 'qwen' });
+      expect(herderByAgent.engine).toBe('herder');
+      expect(herderByAgent.engineCapabilities?.liveTerminalAttach).toBe(true);
+      expect(herderByAgent.engineCapabilities?.liveModelSwitch).toBe(false);
+      expect(herderByAgent.engineMeta?.paneId).toBeDefined();
+
+      // 3. Per-session override on an acpx-default agent -> kimi uses herder
+      const herderBySession = await runtime.start({ agentId: 'kimi', engine: 'herder' });
+      expect(herderBySession.engine).toBe('herder');
+      const herderTask = await runtime.send(herderBySession.id, 'check xml');
+      expect(herderTask.status).toBe('completed');
+      expect(herderTask.finalText).toContain('Herdr reply for: check xml');
+      expect(extractTrailingAskUserQuestion(herderTask.finalText ?? '').spec?.id).toBe('rt_q1');
+
+      // Live model switch is cleanly rejected on an active Herdr session
+      await expect(runtime.setModel(herderBySession.id, 'other-model')).rejects.toMatchObject({
+        code: 'MODEL_SWITCH_UNSUPPORTED',
+        statusCode: 422
+      });
+
+      // sendHerderKeys delivers keys directly to the Herdr pane
+      await runtime.sendHerderKeys(herderBySession.id, ['enter']);
+      const targetPane = mockHerdr.getPane(herderBySession.engineMeta!.paneId!);
+      expect(targetPane?.receivedKeys).toContainEqual(['enter']);
+
+      // Verify sessions stay locked even if global default engine flips later
+      await repos.config.set(EXECUTION_ENGINE_CONFIG_KEY, JSON.stringify({ ...settings, defaultEngine: 'herder' }));
+      const reloadedAcpx = await runtime.getSessionWithTitle(acpxSession.id);
+      expect(reloadedAcpx?.engine).toBe('acpx');
+
+      // Verify concurrent ACPX + Herdr turns run cleanly without interference
+      const [concurrentAcpx, concurrentHerdr] = await Promise.all([
+        runtime.send(acpxSession.id, 'concurrent-acpx'),
+        runtime.send(herderBySession.id, 'concurrent-herdr')
+      ]);
+      expect(concurrentAcpx.status).toBe('completed');
+      expect(concurrentAcpx.finalText).toBe('ACPX reply: concurrent-acpx');
+      expect(concurrentHerdr.status).toBe('completed');
+      expect(concurrentHerdr.finalText).toContain('Herdr reply for: concurrent-herdr');
+    } finally {
+      await runtime.shutdown();
+      repos.close();
+    }
+  });
+
+  it('marks herder_blocked permission as rejected when Esc / Escape / Ctrl+C / C-c is sent via sendHerderKeys', async () => {
+    mockHerdr = new MockHerdrServer({
+      onPrompt: (pane, _text, helpers) => {
+        setTimeout(() => {
+          helpers.setStatus(pane.pane.pane_id, 'blocked', { stateLabels: { blocked: 'Approve dangerous op?' } });
+        }, 15);
+      },
+      onSendKeys: (pane, keys, helpers) => {
+        if (keys.some(k => k.toLowerCase() === 'esc' || k.toLowerCase() === 'escape' || k.toLowerCase() === 'ctrl+c' || k.toLowerCase() === 'c-c')) {
+          helpers.appendOutput(pane.pane.pane_id, 'Cancelled by user');
+          helpers.setStatus(pane.pane.pane_id, 'done');
+        }
+      }
+    });
+    const socketPath = await mockHerdr.listen();
+    const repos = createRepositories(':memory:');
+    await repos.config.set(EXECUTION_ENGINE_CONFIG_KEY, JSON.stringify({
+      defaultEngine: 'herder',
+      herder: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false }
+    }));
+
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true })
+    });
+    try {
+      await runtime.initialize([makeAgent('kimi')]);
+      const session = await runtime.start({ agentId: 'kimi', engine: 'herder' });
+      const permissionStatuses: string[] = [];
+      runtime.subscribe(session.id, evt => {
+        if (evt.type === 'permission_request' && evt.data?.source === 'herder_blocked') {
+          permissionStatuses.push(String(evt.data.status));
+          if (evt.data.status === 'pending') {
+            void runtime.sendHerderKeys(session.id, ['Escape']);
+          }
+        }
+      });
+
+      const task = await runtime.send(session.id, 'trigger blocked');
+      expect(task.status).toBe('completed');
+      expect(permissionStatuses).toEqual(['pending', 'rejected']);
+    } finally {
+      await runtime.shutdown();
+      repos.close();
+    }
+  });
+});

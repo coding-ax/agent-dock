@@ -5,8 +5,9 @@ import { Readable } from 'node:stream';
 import { extname, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes } from 'node:crypto';
-import { RuntimeError, type AgentConfig, type Session } from '@agent-dock/agent-dock-shared';
+import { isExecutionEngineId, resolveEffectiveEngine, RuntimeError, type AgentConfig, type ExecutionEngineId, type Session } from '@agent-dock/agent-dock-shared';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
+import { registerExecutionEngineRoutes, type ExecutionEngineService } from './execution-engine-service.js';
 import { registerLarkRoutes, type LarkRoutesOptions } from './lark/routes.js';
 import { larkKittenAvatarPath } from './lark/kitten-handover.js';
 import { registerLarkAvatarRoutes } from './lark-avatar/routes.js';
@@ -138,6 +139,8 @@ export interface BuildAppOptions {
   larkAvatar?: LarkAvatarService;
   /** 普通会话任务中断自动恢复；不传表示这套路由不挂。 */
   taskRecovery?: TaskRecoveryService;
+  /** 双执行引擎（ACPX / Herdr）配置与状态探测服务。 */
+  executionEngine?: ExecutionEngineService;
 }
 
 // 上传路由接受任意 content-type（浏览器会为 .md/.heic/.zip 等发出五花八门的类型），
@@ -378,6 +381,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     return value;
   });
   await registerSystemRoutes(app, options.system, streams);
+  registerExecutionEngineRoutes(app, options.executionEngine, runtime);
   if (options.shareLinks) registerShareLinkRoutes(app, options.shareLinks, runtime);
   if (options.selfUpdate) registerSelfUpdateRoutes(app, options.selfUpdate);
   if (options.schedules) registerScheduleRoutes(app, options.schedules);
@@ -511,11 +515,20 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     if (typeof request.body?.disabled !== 'boolean') throw new RuntimeError('INVALID_DISABLED', 'disabled 必须是布尔值', 400);
     return runtime.setAgentDisabled(request.params.id, request.body.disabled);
   });
-  app.get<{ Params: { id: string }; Querystring: { model?: string; refresh?: string; sshHost?: string } }>('/api/agents/:id/models', async request => {
+  app.get<{ Params: { id: string }; Querystring: { model?: string; refresh?: string; sshHost?: string; engine?: string } }>('/api/agents/:id/models', async request => {
     const configured = (await runtime.listAgents()).find(item => item.id === request.params.id);
     if (!configured) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${request.params.id}`, 404);
     const agent = request.query.sshHost?.trim() ? remoteAgentFor(configured, request.query.sshHost.trim()) : configured;
-    return discoverAgentModels(agent, request.query.model?.trim() || undefined, request.query.refresh === '1' || request.query.refresh === 'true');
+    const rawEngine = request.query.engine?.trim().toLowerCase();
+    const globalSettings = options.executionEngine ? await options.executionEngine.getSettings() : undefined;
+    const effectiveEngine: ExecutionEngineId = request.query.sshHost?.trim()
+      ? 'acpx'
+      : resolveEffectiveEngine({
+          sessionEngine: isExecutionEngineId(rawEngine) ? rawEngine : undefined,
+          agentEngine: configured.engine,
+          defaultEngine: globalSettings?.defaultEngine
+        });
+    return discoverAgentModels(agent, request.query.model?.trim() || undefined, request.query.refresh === '1' || request.query.refresh === 'true', effectiveEngine);
   });
   // 只读列举某个 Agent 自己记录的会话（ACP session/list），供导入面板选择；不落库、不建会话。
   app.get<{ Params: { id: string }; Querystring: { cursor?: string; cwd?: string; sshHost?: string } }>('/api/agents/:id/external-sessions', async request => {
@@ -557,9 +570,12 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   });
   // 只透传白名单字段：resumeSessionId / importTurns 只能由 /api/sessions/import 生成，
   // import、lark 来源由各自入口建会话，不能被普通建会话请求冒充。
-  app.post<{ Body: { agentId: string; cwd?: string; model?: string; reasoningEffort?: string; systemPrompt?: string; source?: string; sourceId?: string; askUserQuestionEnabled?: boolean | null; outputPlugins?: Record<string, boolean | null> } }>('/api/sessions', async request => {
-    const { agentId, cwd, model, reasoningEffort, systemPrompt, source, sourceId, askUserQuestionEnabled, outputPlugins } = request.body ?? {};
+  app.post<{ Body: { agentId: string; cwd?: string; engine?: string; model?: string; reasoningEffort?: string; systemPrompt?: string; source?: string; sourceId?: string; askUserQuestionEnabled?: boolean | null; outputPlugins?: Record<string, boolean | null> } }>('/api/sessions', async request => {
+    const { agentId, cwd, engine, model, reasoningEffort, systemPrompt, source, sourceId, askUserQuestionEnabled, outputPlugins } = request.body ?? {};
     if (source === 'import' || source === 'lark') throw new RuntimeError('INVALID_SOURCE', `source=${source} 只能由对应入口创建`, 400);
+    if (engine !== undefined && !isExecutionEngineId(engine)) {
+      throw new RuntimeError('INVALID_EXECUTION_ENGINE', `不支持的执行引擎：${String(engine)}（仅支持 acpx 或 herder）`, 400);
+    }
     if (askUserQuestionEnabled !== undefined && askUserQuestionEnabled !== null && typeof askUserQuestionEnabled !== 'boolean') {
       throw new RuntimeError('INVALID_ASK_USER_QUESTION_ENABLED', 'askUserQuestionEnabled 必须是布尔值或 null', 400);
     }
@@ -576,6 +592,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     return runtime.start({
       agentId,
       cwd,
+      ...(engine !== undefined ? { engine } : {}),
       model,
       reasoningEffort,
       systemPrompt,

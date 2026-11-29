@@ -22,6 +22,9 @@ importers:
       '@agent-dock/agent-dock-config':
         specifier: workspace:*
         version: link:packages/config
+      '@agent-dock/agent-dock-herder-client':
+        specifier: workspace:*
+        version: link:packages/herder-client
       '@agent-dock/agent-dock-runtime':
         specifier: workspace:*
         version: link:packages/agent-runtime
@@ -296,6 +299,9 @@ importers:
       '@agent-dock/agent-dock-acp-client':
         specifier: workspace:*
         version: link:../acp-client
+      '@agent-dock/agent-dock-herder-client':
+        specifier: workspace:*
+        version: link:../herder-client
       '@agent-dock/agent-dock-shared':
         specifier: workspace:*
         version: link:../shared
@@ -315,6 +321,9 @@ importers:
       '@agent-dock/agent-dock-acp-client':
         specifier: workspace:*
         version: link:../acp-client
+      '@agent-dock/agent-dock-herder-client':
+        specifier: workspace:*
+        version: link:../herder-client
       '@agent-dock/agent-dock-shared':
         specifier: workspace:*
         version: link:../shared
@@ -328,6 +337,19 @@ importers:
       typescript:
         specifier: 5.9.3
         version: 5.9.3
+
+  packages/herder-client:
+    dependencies:
+      '@agent-dock/agent-dock-shared':
+        specifier: workspace:*
+        version: link:../shared
+    devDependencies:
+      typescript:
+        specifier: 5.9.3
+        version: 5.9.3
+      vitest:
+        specifier: 5.1.0
+        version: 5.1.0(@types/node@26.6.6)(vite@7.3.6(@types/node@26.6.6)(jiti@2.7.0)(tsx@4.23.15)(yaml@2.9.0))
 
   packages/renderer:
     dependencies:
@@ -6143,7 +6165,7 @@ snapshots:
   '@jridgewell/trace-mapping@0.3.31':
     dependencies:
       '@jridgewell/resolve-uri': 3.1.2
-      '@jridgewell/sourcemap-codec': 1.5.5
+      '@jridgewell/sourcemap-codec': 1.6.0
 
   '@larksuiteoapi/node-sdk@1.71.1(patch_hash=44803cb1d5ebb9ece3f9bf69aba016150d0ad60379ecf299e9b688c92bc54664)':
     dependencies:
@@ -9025,7 +9047,7 @@ snapshots:
 
   magic-string@0.30.21:
     dependencies:
-      '@jridgewell/sourcemap-codec': 1.5.5
+      '@jridgewell/sourcemap-codec': 1.6.0
 
   magic-string@1.4.5:
     dependencies:

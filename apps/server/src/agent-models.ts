@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import { createAcpRuntime, createAgentRegistry, createRuntimeStore, type AcpRuntime, type AcpRuntimeEnsureInput, type AcpRuntimeHandle, type AcpRuntimeStatus } from 'acpx/runtime';
-import type { AgentConfig } from '@agent-dock/agent-dock-shared';
+import type { AgentConfig, ExecutionEngineId } from '@agent-dock/agent-dock-shared';
 import { buildAcpxSessionOptions } from '@agent-dock/agent-dock-acp-client';
 
 const run = promisify(execFile);
@@ -132,10 +132,10 @@ async function discoverThroughCli(agentId: string): Promise<AgentModel[]> {
   return definition.parse(stdout);
 }
 
-export function agentModelsCacheKey(agent: AgentConfig, model?: string): string {
+export function agentModelsCacheKey(agent: AgentConfig, model?: string, engine: ExecutionEngineId = 'acpx'): string {
   // Environment values may contain secrets; keep only their digest in cache keys.
   return createHash('sha256').update(JSON.stringify({
-    id: agent.id, command: agent.command, args: agent.args, version: agent.version,
+    id: agent.id, engine, command: agent.command, args: agent.args, version: agent.version,
     cwd: agent.cwd ?? process.cwd(), env: Object.entries(agent.env).sort(([a], [b]) => a.localeCompare(b)),
     configuredModel: agent.model, extraModels: agent.extraModels ?? [], model, permissionMode: agent.permissionMode, timeout: agent.timeout
   })).digest('hex');
@@ -190,8 +190,13 @@ const cache = new Map<string, { expiresAt: number; value: AgentModelsResult }>()
 // 同一个 (agent, model) 的并发探测合流（single-flight），避免连切模型或并发打开页面时
 // 同时拉起多个重复的 oneshot CLI 子进程抢 CPU。
 const inFlight = new Map<string, Promise<AgentModelsResult>>();
-export async function discoverAgentModels(agent: AgentConfig, model?: string, forceRefresh = false): Promise<AgentModelsResult> {
-  const cacheKey = agentModelsCacheKey(agent, model);
+export async function discoverAgentModels(
+  agent: AgentConfig,
+  model?: string,
+  forceRefresh = false,
+  engine: ExecutionEngineId = 'acpx'
+): Promise<AgentModelsResult> {
+  const cacheKey = agentModelsCacheKey(agent, model, engine);
   const cached = cache.get(cacheKey);
   if (!forceRefresh && cached && cached.expiresAt > Date.now()) return cached.value;
 
@@ -202,9 +207,12 @@ export async function discoverAgentModels(agent: AgentConfig, model?: string, fo
   const pending = (async (): Promise<AgentModelsResult> => {
     let value: AgentModelsResult | undefined;
     let warning: string | undefined;
-    try { value = await discoverThroughAcp(agent, model); }
-    catch (error) {
-      warning = agentModelProbeWarning(error);
+    // Herdr 引擎直驱原生 CLI，跳过 ACP 探测：直接走 CLI 探测 + extraModels + 允许自由输入模型 ID。
+    if (engine !== 'herder') {
+      try { value = await discoverThroughAcp(agent, model); }
+      catch (error) {
+        warning = agentModelProbeWarning(error);
+      }
     }
     if (!value?.models.length) {
       try {
