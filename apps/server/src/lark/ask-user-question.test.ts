@@ -28,7 +28,14 @@ import {
   MAX_LARK_SELECT_OPTIONS,
   parseLarkAskUserQuestionAction
 } from './ask-user-question-card.js';
-import { LarkMessageCoordinator, renderLarkCardElements, toLarkCardCallbackResponse, type LarkMessageEvent, type LarkRuntime } from './listener.js';
+import {
+  DEFAULT_POST_CALLBACK_CARD_PATCH_DELAY_MS,
+  LarkMessageCoordinator,
+  renderLarkCardElements,
+  toLarkCardCallbackResponse,
+  type LarkMessageEvent,
+  type LarkRuntime
+} from './listener.js';
 import { buildLarkOriginSourceBadge, LarkServiceError, type LarkCardService } from './service.js';
 import { registerLarkRoutes } from './routes.js';
 import Fastify from 'fastify';
@@ -1283,6 +1290,194 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       expect(JSON.stringify(patched[0]!.card)).toContain('小A同学');
     } finally {
       await app.close();
+    }
+  });
+
+  it('transitions askq_other_form custom answer submission to locked Schema 2.0 card synchronously and runs delayed PATCH retry fallback', async () => {
+    // 确认默认回调后延迟 PATCH 兜底窗口为 800ms
+    expect(DEFAULT_POST_CALLBACK_CARD_PATCH_DELAY_MS).toBe(800);
+
+    const configRepo = createMemoryConfig();
+    await saveLarkConfig(configRepo, undefined, baseBotConfig);
+    const mappings = createMemoryMappings();
+    const session: Session = {
+      id: 'ses_askq_other',
+      agentId: 'codex',
+      state: 'idle',
+      cwd: '/tmp',
+      source: 'lark',
+      sourceId: 'cli_test_bot:oc_other:group',
+      runId: 'run_other',
+      createdAt: '2026-11-28T12:00:00.000Z',
+      updatedAt: '2026-11-28T12:00:00.000Z'
+    };
+
+    const dispatchCalls: Array<{ prompt: string; agentPrompt?: string; origin?: string }> = [];
+    const runtime: LarkRuntime = {
+      start: vi.fn(async () => session),
+      listSessions: vi.fn(async () => [session]),
+      getSession: vi.fn(async () => session),
+      send: vi.fn(async () => undefined),
+      dispatch: vi.fn(async (_sid, prompt, _mode, agentPrompt, _risk, origin) => {
+        dispatchCalls.push({ prompt, agentPrompt, origin });
+        return { id: `task_other_${dispatchCalls.length}`, status: 'queued', queuedAhead: 0 };
+      }),
+      interrupt: vi.fn(async () => undefined),
+      subscribe: vi.fn(() => vi.fn())
+    };
+
+    const sentInteractiveCards: Array<Record<string, unknown>> = [];
+    const patchedCalls: Array<{ messageId: string; card: Record<string, unknown> }> = [];
+    let failFirstPatchTransiently = true;
+    const service = {
+      addReaction: vi.fn(async () => ({ messageId: 'om_1', reactionId: 'r1', emojiType: 'OK' })),
+      deleteReaction: vi.fn(async () => undefined),
+      reply: vi.fn(async () => ({ messageId: 'om_turn_other', chatId: 'oc_other' })),
+      send: vi.fn(async () => ({ messageId: 'om_turn_other', chatId: 'oc_other' })),
+      update: vi.fn(async () => ({ messageId: 'om_turn_other', chatId: 'oc_other' })),
+      replyInteractiveCard: vi.fn(async (input: { card: Record<string, unknown> }) => {
+        sentInteractiveCards.push(input.card);
+        return { messageId: 'om_ask_other_card', chatId: 'oc_other' };
+      }),
+      sendInteractiveCard: vi.fn(async (input: { card: Record<string, unknown> }) => {
+        sentInteractiveCards.push(input.card);
+        return { messageId: 'om_ask_other_card', chatId: 'oc_other' };
+      }),
+      updateInteractiveCard: vi.fn(async (input: { messageId: string; card: Record<string, unknown> }) => {
+        patchedCalls.push(input);
+        if (failFirstPatchTransiently) {
+          failFirstPatchTransiently = false;
+          throw new LarkServiceError('LARK_NETWORK_ERROR', 'transient network reset', 502, { httpStatus: 503 });
+        }
+        return { messageId: input.messageId, chatId: 'oc_other' };
+      }),
+      getUserName: vi.fn(async () => '暮雪离歌'),
+      getChat: vi.fn(async () => ({ chatId: 'oc_other', name: '研发群', userCount: 2 })),
+      listChats: vi.fn(async () => ({ items: [], hasMore: false }))
+    } as unknown as LarkCardService;
+
+    const askService = new AskUserQuestionService({
+      config: configRepo,
+      channelMappings: mappings,
+      runtime: runtime as any
+    });
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const coordinator = new LarkMessageCoordinator(
+      runtime,
+      service,
+      log,
+      () => 0,
+      'ou_bot',
+      undefined,
+      mappings,
+      configRepo,
+      askService,
+      undefined,
+      undefined,
+      undefined,
+      15
+    );
+
+    try {
+      const pushed = await coordinator.pushAskUserQuestionCard({
+        config: baseBotConfig,
+        sessionId: session.id,
+        chatId: 'oc_other',
+        chatType: 'group',
+        spec: singleSelectSpec
+      });
+      expect(pushed).toBeDefined();
+      expect(sentInteractiveCards).toHaveLength(1);
+      const otherForm = (sentInteractiveCards[0] as any).body.elements.find(
+        (el: any) => el.tag === 'form' && el.name === 'askq_other_form'
+      );
+      expect(otherForm).toBeDefined();
+      expect(otherForm.elements.some((el: any) => el.tag === 'input' && el.name === 'other_text')).toBe(true);
+
+      // 1) 提交空白自定义文本：返回校验 warning，不锁定卡片、不派发续跑轮次、不触发 PATCH
+      const emptyRes = await coordinator.handleAction(
+        { action: LARK_ASK_ACTION_OTHER, card_id: pushed!.cardId, question_id: 'q_db' },
+        'ou_user1',
+        { openMessageId: 'om_ask_other_card', openChatId: 'oc_other', formValue: { other_text: '   ' } }
+      );
+      expect(emptyRes.type).toBe('warning');
+      expect(emptyRes.card).toBeUndefined();
+      expect(toLarkCardCallbackResponse(emptyRes)?.card).toBeUndefined();
+      expect(dispatchCalls).toHaveLength(0);
+      expect(patchedCalls).toHaveLength(0);
+
+      // 2) 提交有效自定义回答：同步返回 Schema 2.0 绿色锁定完成态卡片，且回调返回前不抢先 PATCH
+      const customAnswer = 'DuckDB + Parquet 本地分析';
+      const submitRes = await coordinator.handleAction(
+        { action: LARK_ASK_ACTION_OTHER, card_id: pushed!.cardId, question_id: 'q_db' },
+        'ou_user1',
+        {
+          openMessageId: 'om_ask_other_card',
+          openChatId: 'oc_other',
+          formValue: { other_text: customAnswer }
+        }
+      );
+      const cbResp = toLarkCardCallbackResponse(submitRes);
+      expect(cbResp?.toast).toEqual({ type: 'success', content: submitRes.content });
+      expect(cbResp?.card?.type).toBe('raw');
+      const syncCard = cbResp?.card?.data as any;
+      expect(syncCard.schema).toBe('2.0');
+      expect(syncCard.config.update_multi).toBe(true);
+      expect(syncCard.header.template).toBe('green');
+      expect(syncCard.body.elements.some((el: any) => el.tag === 'form' || el.tag === 'button')).toBe(false);
+      expect(syncCard.body.elements.filter((el: any) => el.element_id === 'task_source_badge')).toHaveLength(1);
+      expect(JSON.stringify(syncCard)).toContain(customAnswer);
+      expect(JSON.stringify(syncCard)).toContain('暮雪离歌');
+
+      // 回调返回瞬间尚未发起同步 PATCH，彻底避免与飞书表单回调终态写盘竞态
+      expect(patchedCalls).toHaveLength(0);
+
+      // 续跑轮次携带自定义回答载荷
+      expect(dispatchCalls).toHaveLength(1);
+      expect(dispatchCalls[0]!.origin).toBe(ASK_USER_QUESTION_ANSWER_ORIGIN);
+      expect(parseAskUserQuestionAnswer(dispatchCalls[0]!.prompt)).toMatchObject({
+        questionId: 'ask_db_1',
+        source: 'lark',
+        answeredBy: '暮雪离歌',
+        answers: [{
+          questionId: 'q_db',
+          selectedValues: [],
+          selectedLabels: [],
+          otherText: customAnswer
+        }]
+      });
+
+      // 3) 回调返回后异步 PATCH 兜底执行，遇到瞬态 503 自动退避重试并成功锁定卡片
+      await vi.waitFor(() => {
+        expect(patchedCalls).toHaveLength(2);
+      });
+      expect(patchedCalls[0]!.messageId).toBe('om_ask_other_card');
+      expect(patchedCalls[1]!.messageId).toBe('om_ask_other_card');
+      expect((patchedCalls[1]!.card as any).header.template).toBe('green');
+      expect(JSON.stringify(patchedCalls[1]!.card)).toContain(customAnswer);
+      expect(log.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ messageId: 'om_ask_other_card', attempt: 1 }),
+        expect.stringContaining('准备重试')
+      );
+
+      // 4) 重复提交自定义表单：命中幂等拦截，仍同步返回锁定态卡片，不重复派发第 2 轮
+      const dupRes = await coordinator.handleAction(
+        { action: LARK_ASK_ACTION_OTHER, card_id: pushed!.cardId, question_id: 'q_db' },
+        'ou_user1',
+        {
+          openMessageId: 'om_ask_other_card',
+          openChatId: 'oc_other',
+          formValue: { other_text: '另一个回答' }
+        }
+      );
+      const dupCbResp = toLarkCardCallbackResponse(dupRes);
+      expect(dupCbResp?.toast.type).toBe('info');
+      expect(dupCbResp?.card?.type).toBe('raw');
+      expect((dupCbResp?.card?.data as any)?.header?.template).toBe('green');
+      expect(JSON.stringify(dupCbResp?.card?.data)).toContain(customAnswer);
+      expect(dispatchCalls).toHaveLength(1);
+    } finally {
+      coordinator.stop();
     }
   });
 });
