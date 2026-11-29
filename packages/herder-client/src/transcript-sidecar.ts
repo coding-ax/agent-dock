@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { open, readdir, readFile, stat } from 'node:fs/promises';
 import { homedir, userInfo } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import type { EventType } from '@agent-dock/agent-dock-shared';
 
 export interface TranscriptNormalizedEvent {
@@ -101,9 +102,64 @@ function normalizePathForCompare(value: string): string {
   return value.replace(/[\\/]+$/, '');
 }
 
+/**
+ * Expands a workspace path to include its canonical realpath and macOS `/tmp` <-> `/private/tmp`
+ * (and `/var` <-> `/private/var`) aliases so symlinked directories match local CLI JSONL paths.
+ */
+export function expandCandidateCwds(cwd: string): string[] {
+  const trimmed = cwd.trim();
+  if (!trimmed) return [];
+  const base = normalizePathForCompare(trimmed);
+  const candidates = new Set<string>([base]);
+  try {
+    const resolved = normalizePathForCompare(realpathSync(trimmed));
+    if (resolved) candidates.add(resolved);
+  } catch {
+    // Directory may not exist locally (e.g. unit tests or remote/cleaned paths)
+  }
+  for (const current of [...candidates]) {
+    if (current === '/tmp' || current.startsWith('/tmp/')) {
+      candidates.add(`/private${current}`);
+    } else if (current === '/private/tmp' || current.startsWith('/private/tmp/')) {
+      candidates.add(current.slice('/private'.length));
+    } else if (current === '/var' || current.startsWith('/var/')) {
+      candidates.add(`/private${current}`);
+    } else if (current === '/private/var' || current.startsWith('/private/var/')) {
+      candidates.add(current.slice('/private'.length));
+    }
+  }
+  return [...candidates];
+}
+
 function pathsMatch(a: unknown, b: string): boolean {
   if (typeof a !== 'string' || !a.trim()) return false;
-  return normalizePathForCompare(a.trim()) === normalizePathForCompare(b.trim());
+  const setA = new Set(expandCandidateCwds(a));
+  for (const candB of expandCandidateCwds(b)) {
+    if (setA.has(candB)) return true;
+  }
+  return false;
+}
+
+const UUID_EXACT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const UUID_SUFFIX_RE = /([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+
+/**
+ * Derives a CLI's native resume session ID directly from its discovered JSONL transcript file path
+ * when Herdr's optional CLI hook did not report `agent_session.value` (BUG-24).
+ */
+export function extractNativeSessionIdFromTranscriptPath(adapterId: string, filePath: string): string | undefined {
+  const file = basename(filePath);
+  const stem = file.replace(/\.(?:jsonl|json)$/i, '');
+  if (UUID_EXACT_RE.test(stem)) return stem;
+  if (adapterId === 'codex-jsonl' || adapterId === 'traecli-jsonl' || adapterId === 'omp-jsonl' || adapterId === 'pi-jsonl') {
+    const match = UUID_SUFFIX_RE.exec(stem);
+    if (match?.[1]) return match[1];
+  }
+  if (adapterId === 'copilot-jsonl' || adapterId === 'grok-jsonl' || adapterId === 'kimi-jsonl' || adapterId === 'cursor-jsonl') {
+    const parent = basename(dirname(filePath));
+    if (UUID_EXACT_RE.test(parent)) return parent;
+  }
+  return undefined;
 }
 
 /**
@@ -686,23 +742,31 @@ export const claudeCodeTranscriptAdapter: TranscriptSidecarAdapter = {
   displayName: 'Claude Code JSONL',
   agentIds: ['claude', 'claude-code'],
   async snapshotExistingFiles(ctx) {
-    const out: string[] = [];
+    const out = new Set<string>();
+    const encodedCwds = dedupeStrings(expandCandidateCwds(ctx.cwd).map(encodeSanitizedProjectDir));
     for (const home of resolveCandidateHomes(ctx.homeDir)) {
-      const projectDir = join(home, '.claude', 'projects', encodeSanitizedProjectDir(ctx.cwd));
-      out.push(...await listMatchingFiles(projectDir, name => name.endsWith('.jsonl')));
+      for (const encoded of encodedCwds) {
+        const projectDir = join(home, '.claude', 'projects', encoded);
+        for (const file of await listMatchingFiles(projectDir, name => name.endsWith('.jsonl'))) {
+          out.add(file);
+        }
+      }
     }
-    return out;
+    return [...out];
   },
   async discoverFile(ctx) {
     if (ctx.transcriptPath) return ctx.transcriptPath;
+    const encodedCwds = dedupeStrings(expandCandidateCwds(ctx.cwd).map(encodeSanitizedProjectDir));
     for (const home of resolveCandidateHomes(ctx.homeDir)) {
-      const projectDir = join(home, '.claude', 'projects', encodeSanitizedProjectDir(ctx.cwd));
+      const projectDirsForCwd = encodedCwds.map(encoded => join(home, '.claude', 'projects', encoded));
       if (ctx.nativeSessionId) {
-        const direct = join(projectDir, `${ctx.nativeSessionId}.jsonl`);
-        try {
-          if ((await stat(direct)).isFile()) return direct;
-        } catch {
-          // fall back to scan across ~/.claude/projects
+        for (const projectDir of projectDirsForCwd) {
+          const direct = join(projectDir, `${ctx.nativeSessionId}.jsonl`);
+          try {
+            if ((await stat(direct)).isFile()) return direct;
+          } catch {
+            // try next candidate or fall back to scan across ~/.claude/projects
+          }
         }
         try {
           const projectDirs = await readdir(join(home, '.claude', 'projects'));
@@ -718,8 +782,10 @@ export const claudeCodeTranscriptAdapter: TranscriptSidecarAdapter = {
           // ignore
         }
       }
-      const found = await newestMatchingFile(projectDir, name => name.endsWith('.jsonl'), ctx.startedAtMs, ctx.excludeFiles);
-      if (found) return found;
+      for (const projectDir of projectDirsForCwd) {
+        const found = await newestMatchingFile(projectDir, name => name.endsWith('.jsonl'), ctx.startedAtMs, ctx.excludeFiles);
+        if (found) return found;
+      }
     }
     return undefined;
   },
@@ -909,76 +975,82 @@ export const cursorTranscriptAdapter: TranscriptSidecarAdapter = {
   displayName: 'Cursor Agent JSONL',
   agentIds: ['cursor', 'cursor-agent'],
   async snapshotExistingFiles(ctx) {
-    const existing: string[] = [];
+    const existing = new Set<string>();
+    const encodedCwds = dedupeStrings(expandCandidateCwds(ctx.cwd).map(encodeCursorProjectDir));
     for (const home of resolveCandidateHomes(ctx.homeDir)) {
-      const root = join(home, '.cursor', 'projects', encodeCursorProjectDir(ctx.cwd), 'agent-transcripts');
-      let entries;
-      try {
-        entries = await readdir(root, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const entry of entries) {
-        const full = join(root, entry.name);
-        if (entry.isDirectory()) {
-          existing.push(...await listMatchingFiles(full, name => name.endsWith('.jsonl')));
-        } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-          existing.push(full);
+      for (const encoded of encodedCwds) {
+        const root = join(home, '.cursor', 'projects', encoded, 'agent-transcripts');
+        let entries;
+        try {
+          entries = await readdir(root, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          const full = join(root, entry.name);
+          if (entry.isDirectory()) {
+            for (const file of await listMatchingFiles(full, name => name.endsWith('.jsonl'))) existing.add(file);
+          } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+            existing.add(full);
+          }
         }
       }
     }
-    return existing;
+    return [...existing];
   },
   async discoverFile(ctx) {
     if (ctx.transcriptPath) return ctx.transcriptPath;
     let bestPath: string | undefined;
     let bestMtime = ctx.startedAtMs - 5_000;
+    const encodedCwds = dedupeStrings(expandCandidateCwds(ctx.cwd).map(encodeCursorProjectDir));
     for (const home of resolveCandidateHomes(ctx.homeDir)) {
-      const root = join(home, '.cursor', 'projects', encodeCursorProjectDir(ctx.cwd), 'agent-transcripts');
-      if (ctx.nativeSessionId) {
-        const direct = join(root, ctx.nativeSessionId, `${ctx.nativeSessionId}.jsonl`);
-        try {
-          if ((await stat(direct)).isFile()) return direct;
-        } catch {
-          // continue
+      for (const encoded of encodedCwds) {
+        const root = join(home, '.cursor', 'projects', encoded, 'agent-transcripts');
+        if (ctx.nativeSessionId) {
+          const direct = join(root, ctx.nativeSessionId, `${ctx.nativeSessionId}.jsonl`);
+          try {
+            if ((await stat(direct)).isFile()) return direct;
+          } catch {
+            // continue
+          }
         }
-      }
-      let entries;
-      try {
-        entries = await readdir(root, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-      for (const entry of entries) {
-        if (entry.isDirectory()) {
-          const nested = await newestMatchingFile(
-            join(root, entry.name),
-            name => name.endsWith('.jsonl'),
-            bestMtime + 5_000,
-            ctx.excludeFiles
-          );
-          if (nested) {
+        let entries;
+        try {
+          entries = await readdir(root, { withFileTypes: true });
+        } catch {
+          continue;
+        }
+        for (const entry of entries) {
+          if (entry.isDirectory()) {
+            const nested = await newestMatchingFile(
+              join(root, entry.name),
+              name => name.endsWith('.jsonl'),
+              bestMtime + 5_000,
+              ctx.excludeFiles
+            );
+            if (nested) {
+              try {
+                const info = await stat(nested);
+                if (info.mtimeMs >= bestMtime) {
+                  bestMtime = info.mtimeMs;
+                  bestPath = nested;
+                }
+              } catch {
+                // ignore
+              }
+            }
+          } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
+            const full = join(root, entry.name);
+            if (ctx.excludeFiles?.has(full)) continue;
             try {
-              const info = await stat(nested);
+              const info = await stat(full);
               if (info.mtimeMs >= bestMtime) {
                 bestMtime = info.mtimeMs;
-                bestPath = nested;
+                bestPath = full;
               }
             } catch {
               // ignore
             }
-          }
-        } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
-          const full = join(root, entry.name);
-          if (ctx.excludeFiles?.has(full)) continue;
-          try {
-            const info = await stat(full);
-            if (info.mtimeMs >= bestMtime) {
-              bestMtime = info.mtimeMs;
-              bestPath = full;
-            }
-          } catch {
-            // ignore
           }
         }
       }
@@ -1175,16 +1247,18 @@ export const grokTranscriptAdapter: TranscriptSidecarAdapter = {
   },
   async discoverFile(ctx) {
     if (ctx.transcriptPath) return ctx.transcriptPath;
-    const encodedCwd = encodeURIComponent(ctx.cwd);
+    const encodedCwds = new Set(expandCandidateCwds(ctx.cwd).map(c => encodeURIComponent(c)));
     const candidates: Array<{ path: string; mtimeMs: number; cwdMatch: boolean }> = [];
 
     for (const root of resolveGrokSessionRoots(ctx.homeDir)) {
       if (ctx.nativeSessionId) {
-        const direct = join(root, encodedCwd, ctx.nativeSessionId, 'updates.jsonl');
-        try {
-          if ((await stat(direct)).isFile()) return direct;
-        } catch {
-          // continue
+        for (const encodedCwd of encodedCwds) {
+          const direct = join(root, encodedCwd, ctx.nativeSessionId, 'updates.jsonl');
+          try {
+            if ((await stat(direct)).isFile()) return direct;
+          } catch {
+            // continue
+          }
         }
       }
       let cwdDirs;
@@ -1197,7 +1271,7 @@ export const grokTranscriptAdapter: TranscriptSidecarAdapter = {
         if (!cwdDir.isDirectory()) continue;
         let decodedCwd = cwdDir.name;
         try { decodedCwd = decodeURIComponent(cwdDir.name); } catch { /* keep raw */ }
-        const cwdMatch = cwdDir.name === encodedCwd || pathsMatch(decodedCwd, ctx.cwd);
+        const cwdMatch = encodedCwds.has(cwdDir.name) || pathsMatch(decodedCwd, ctx.cwd);
         const dirPath = join(root, cwdDir.name);
         let sessionDirs;
         try {
@@ -1387,7 +1461,7 @@ export const kimiTranscriptAdapter: TranscriptSidecarAdapter = {
       }
     }
 
-    const cwdMd5 = createHash('md5').update(ctx.cwd, 'utf8').digest('hex');
+    const cwdMd5s = expandCandidateCwds(ctx.cwd).map(c => createHash('md5').update(c, 'utf8').digest('hex'));
     for (const root of legacyRoots) {
       const files = await walkMatchingFiles(root, name => name === 'wire.jsonl', 4);
       for (const full of files) {
@@ -1396,7 +1470,7 @@ export const kimiTranscriptAdapter: TranscriptSidecarAdapter = {
         try {
           const info = await stat(full);
           if (info.mtimeMs >= ctx.startedAtMs - 5_000) {
-            candidates.push({ path: full, mtimeMs: info.mtimeMs, cwdMatch: full.includes(cwdMd5) });
+            candidates.push({ path: full, mtimeMs: info.mtimeMs, cwdMatch: cwdMd5s.some(h => full.includes(h)) });
           }
         } catch {
           // ignore
@@ -1569,14 +1643,17 @@ export const kimiTranscriptAdapter: TranscriptSidecarAdapter = {
  *     `~/.qwen/projects/<sanitizeCwd(cwd)>/chats/<sessionId>.jsonl`
  */
 function resolveQwenChatsDirs(cwd: string, explicitHome?: string): string[] {
-  const sanitized = encodeSanitizedProjectDir(cwd);
+  const sanitizedList = dedupeStrings(expandCandidateCwds(cwd).map(encodeSanitizedProjectDir));
   const qwenDataDir = resolveEnvDirIfNotHermetic(explicitHome, 'QWEN_DATA_DIR');
   const qwenHome = resolveEnvDirIfNotHermetic(explicitHome, 'QWEN_HOME');
-  return dedupeStrings([
-    qwenDataDir ? join(qwenDataDir, sanitized, 'chats') : undefined,
-    qwenHome ? join(qwenHome, 'projects', sanitized, 'chats') : undefined,
-    ...resolveCandidateHomes(explicitHome).map(home => join(home, '.qwen', 'projects', sanitized, 'chats'))
-  ]);
+  const homes = resolveCandidateHomes(explicitHome);
+  return dedupeStrings(
+    sanitizedList.flatMap(sanitized => [
+      qwenDataDir ? join(qwenDataDir, sanitized, 'chats') : undefined,
+      qwenHome ? join(qwenHome, 'projects', sanitized, 'chats') : undefined,
+      ...homes.map(home => join(home, '.qwen', 'projects', sanitized, 'chats'))
+    ])
+  );
 }
 
 export const qwenTranscriptAdapter: TranscriptSidecarAdapter = {
@@ -1918,16 +1995,18 @@ export const droidTranscriptAdapter: TranscriptSidecarAdapter = {
   },
   async discoverFile(ctx) {
     if (ctx.transcriptPath) return ctx.transcriptPath;
-    const encodedCwd = encodeSanitizedProjectDir(ctx.cwd);
+    const encodedCwds = dedupeStrings(expandCandidateCwds(ctx.cwd).map(encodeSanitizedProjectDir));
     const candidates: Array<{ path: string; mtimeMs: number; cwdMatch: boolean }> = [];
 
     for (const root of resolveDroidSessionRoots(ctx.homeDir)) {
       if (ctx.nativeSessionId) {
-        const direct = join(root, encodedCwd, `${ctx.nativeSessionId}.jsonl`);
-        try {
-          if ((await stat(direct)).isFile()) return direct;
-        } catch {
-          // fall through
+        for (const encodedCwd of encodedCwds) {
+          const direct = join(root, encodedCwd, `${ctx.nativeSessionId}.jsonl`);
+          try {
+            if ((await stat(direct)).isFile()) return direct;
+          } catch {
+            // fall through
+          }
         }
       }
       const files = await walkMatchingFiles(root, name => name.endsWith('.jsonl'), 3);
@@ -1939,7 +2018,7 @@ export const droidTranscriptAdapter: TranscriptSidecarAdapter = {
           if (info.mtimeMs >= ctx.startedAtMs - 5_000) {
             const head = await readHeadJsonLines(full, 2);
             const firstCwd = head.find(h => typeof h.cwd === 'string')?.cwd;
-            const cwdMatch = full.includes(encodedCwd) || pathsMatch(firstCwd, ctx.cwd);
+            const cwdMatch = encodedCwds.some(encodedCwd => full.includes(encodedCwd)) || pathsMatch(firstCwd, ctx.cwd);
             candidates.push({ path: full, mtimeMs: info.mtimeMs, cwdMatch });
           }
         } catch {
@@ -2041,12 +2120,15 @@ export const droidTranscriptAdapter: TranscriptSidecarAdapter = {
  *     (`~/.qoder/projects/<encoded-cwd>/<sessionId>.jsonl` and `~/.qoder-cn/projects/...`)
  */
 function resolveQoderProjectDirs(cwd: string, explicitHome?: string): string[] {
-  const encoded = encodeSanitizedProjectDir(cwd);
+  const encodedList = dedupeStrings(expandCandidateCwds(cwd).map(encodeSanitizedProjectDir));
+  const homes = resolveCandidateHomes(explicitHome);
   return dedupeStrings(
-    resolveCandidateHomes(explicitHome).flatMap(home => [
-      join(home, '.qoder', 'projects', encoded),
-      join(home, '.qoder-cn', 'projects', encoded)
-    ])
+    encodedList.flatMap(encoded =>
+      homes.flatMap(home => [
+        join(home, '.qoder', 'projects', encoded),
+        join(home, '.qoder-cn', 'projects', encoded)
+      ])
+    )
   );
 }
 

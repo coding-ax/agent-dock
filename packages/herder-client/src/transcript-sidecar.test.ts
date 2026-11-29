@@ -704,4 +704,92 @@ describe('TranscriptReaderRegistry multi-agent JSONL sidecars & PTY fallback', (
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('discovers Claude, Cursor, Qwen, Qoder, and Codex JSONL transcripts across macOS /tmp -> /private/tmp and symlinked cwds (BUG-20)', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'herdr-symlink-sidecar-'));
+    try {
+      // Simulate macOS: session.cwd is `/tmp/herder-e2e-proj` while real CLI writes under `-private-tmp-herder-e2e-proj`
+      const logicalCwd = '/tmp/herder-e2e-proj';
+      const realCwd = '/private/tmp/herder-e2e-proj';
+      const realSanitized = realCwd.replace(/[^A-Za-z0-9]/g, '-');
+
+      // 1. Claude Code JSONL under /private/tmp encoded folder
+      const claudeDir = join(dir, '.claude', 'projects', realSanitized);
+      mkdirSync(claudeDir, { recursive: true });
+      const claudeFile = join(claudeDir, 'sess-mac-tmp.jsonl');
+      writeFileSync(claudeFile, `${JSON.stringify({
+        type: 'assistant',
+        message: { id: 'm1', content: [{ type: 'text', text: 'Found across /tmp symlink!' }] }
+      })}\n`);
+      const discoveredClaude = await claudeCodeTranscriptAdapter.discoverFile({
+        agentId: 'claude',
+        agentKind: 'claude',
+        cwd: logicalCwd,
+        startedAtMs: Date.now() - 1_000,
+        homeDir: dir
+      });
+      expect(discoveredClaude).toBe(claudeFile);
+      const existingClaude = await claudeCodeTranscriptAdapter.snapshotExistingFiles?.({
+        agentId: 'claude',
+        agentKind: 'claude',
+        cwd: logicalCwd,
+        startedAtMs: Date.now(),
+        homeDir: dir
+      });
+      expect(existingClaude).toContain(claudeFile);
+
+      // 2. Cursor JSONL under private/tmp encoded folder
+      const cursorDir = join(dir, '.cursor', 'projects', 'private-tmp-herder-e2e-proj', 'agent-transcripts', 'cur-mac');
+      mkdirSync(cursorDir, { recursive: true });
+      const cursorFile = join(cursorDir, 'cur-mac.jsonl');
+      writeFileSync(cursorFile, `${JSON.stringify({ role: 'assistant', message: { content: [{ type: 'text', text: 'Cursor ok' }] } })}\n`);
+      expect(await cursorTranscriptAdapter.discoverFile({
+        agentId: 'cursor',
+        agentKind: 'cursor',
+        cwd: logicalCwd,
+        startedAtMs: Date.now() - 1_000,
+        homeDir: dir
+      })).toBe(cursorFile);
+
+      // 3. Qwen + Qoder under realSanitized
+      const qwenDir = join(dir, '.qwen', 'projects', realSanitized, 'chats');
+      mkdirSync(qwenDir, { recursive: true });
+      const qwenFile = join(qwenDir, 'q-mac.jsonl');
+      writeFileSync(qwenFile, `${JSON.stringify({ type: 'assistant', message: { role: 'model', parts: [{ text: 'Qwen ok' }] } })}\n`);
+      expect(await qwenTranscriptAdapter.discoverFile({
+        agentId: 'qwen',
+        agentKind: 'qwen',
+        cwd: logicalCwd,
+        startedAtMs: Date.now() - 1_000,
+        homeDir: dir
+      })).toBe(qwenFile);
+
+      const qoderDir = join(dir, '.qoder', 'projects', realSanitized);
+      mkdirSync(qoderDir, { recursive: true });
+      const qoderFile = join(qoderDir, 'qd-mac.jsonl');
+      writeFileSync(qoderFile, `${JSON.stringify({ type: 'assistant', message: { id: 'q1', content: [{ type: 'text', text: 'Qoder ok' }] } })}\n`);
+      expect(await qoderTranscriptAdapter.discoverFile({
+        agentId: 'qoder',
+        agentKind: 'qodercli',
+        cwd: logicalCwd,
+        startedAtMs: Date.now() - 1_000,
+        homeDir: dir
+      })).toBe(qoderFile);
+
+      // 4. Codex session_meta with `/private/tmp/...` matched against logical `/tmp/...`
+      const codexDir = join(dir, '.codex', 'sessions', '2026', '11', '29');
+      mkdirSync(codexDir, { recursive: true });
+      const codexFile = join(codexDir, 'rollout-mac.jsonl');
+      writeFileSync(codexFile, `${JSON.stringify({ type: 'session_meta', payload: { id: 'cx-mac', cwd: realCwd } })}\n`);
+      expect(await codexTranscriptAdapter.discoverFile({
+        agentId: 'codex',
+        agentKind: 'codex',
+        cwd: logicalCwd,
+        startedAtMs: Date.now() - 1_000,
+        homeDir: dir
+      })).toBe(codexFile);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

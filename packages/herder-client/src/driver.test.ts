@@ -655,4 +655,119 @@ describe('HerdrAgentDriver end-to-end against real UDS mock server', () => {
     expect(events.some(e => e.type === 'turn_usage' && e.data.source === 'herder-sidecar:omp-jsonl' && e.data.totalTokens === 740)).toBe(true);
     await driver.stop({ discardSession: true });
   });
+
+  it('interrupts with Esc first and clears restored TUI prompt line via Ctrl+E/Ctrl+U before the next turn (BUG-23)', async () => {
+    const promptsReceived: string[] = [];
+    let inputLineBuffer = '';
+    server = new MockHerdrServer({
+      onPrompt: (pane, text, helpers) => {
+        const effective = inputLineBuffer ? `${inputLineBuffer}${text}` : text;
+        inputLineBuffer = '';
+        promptsReceived.push(effective);
+        if (effective.includes('sleep 25')) {
+          helpers.setStatus(pane.pane.pane_id, 'working');
+          // Simulate Claude Code restoring the cancelled prompt into its input box when interrupted
+          return;
+        }
+        helpers.setStatus(pane.pane.pane_id, 'working');
+        setTimeout(() => {
+          helpers.appendOutput(pane.pane.pane_id, `CLEAN_FOLLOWUP: ${effective}`);
+          helpers.setStatus(pane.pane.pane_id, 'done');
+        }, 20);
+      },
+      onSendKeys: (pane, keys, helpers) => {
+        if (keys.includes('esc')) {
+          helpers.setStatus(pane.pane.pane_id, 'idle');
+          // Simulate Claude Code putting the cancelled prompt back into `❯` input box 10ms after Esc
+          setTimeout(() => { inputLineBuffer = 'sleep 25 leftover '; }, 10);
+        }
+        if (keys.includes('ctrl+u')) {
+          inputLineBuffer = '';
+        }
+      }
+    });
+
+    const socketPath = await server.listen();
+    const events: HerdrDriverEvent[] = [];
+    const driver = new HerdrAgentDriver(makeAgent('claude'), {
+      sessionId: 'ses_bug23_interrupt',
+      settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false },
+      pollIntervalMs: 30,
+      onEvent: evt => events.push(evt)
+    });
+
+    await driver.start();
+    const firstTurn = driver.send('sleep 25');
+    await new Promise(resolve => setTimeout(resolve, 40));
+    await driver.interrupt();
+    await firstTurn;
+
+    const pane = server.listPanes()[0]!;
+    expect(pane.receivedKeys[0]).toEqual(['esc']);
+    expect(pane.receivedKeys).toContainEqual(['ctrl+e', 'ctrl+u']);
+    expect(pane.receivedKeys.some(seq => seq.includes('ctrl+c'))).toBe(false);
+
+    // Follow-up turn must NOT concatenate leftover Turn 1 text!
+    await driver.send('STOP_RECOVER_OK');
+    expect(promptsReceived).toEqual(['sleep 25', 'STOP_RECOVER_OK']);
+    expect(events.filter(e => e.type === 'text').map(e => String(e.data.text)).join('\n')).toContain('CLEAN_FOLLOWUP: STOP_RECOVER_OK');
+    await driver.stop({ discardSession: true });
+  });
+
+  it('derives nativeSessionId from discovered JSONL transcript filename and passes --resume when pane is recreated (BUG-24)', async () => {
+    tempHome = mkdtempSync(join(tmpdir(), 'herdr-driver-bug24-'));
+    const cwd = '/tmp/work';
+    const realSanitized = '/private/tmp/work'.replace(/[^A-Za-z0-9]/g, '-');
+    const claudeDir = join(tempHome, '.claude', 'projects', realSanitized);
+    mkdirSync(claudeDir, { recursive: true });
+    const nativeUuid = '37b06f82-4369-4d98-beac-764ca3b33473';
+    const transcriptFile = join(claudeDir, `${nativeUuid}.jsonl`);
+
+    const startArgvs: string[][] = [];
+    server = new MockHerdrServer({
+      onPrompt: (pane, _text, helpers) => {
+        helpers.setStatus(pane.pane.pane_id, 'working');
+        setTimeout(() => {
+          writeFileSync(transcriptFile, `${JSON.stringify({
+            type: 'assistant',
+            message: { id: 'm1', content: [{ type: 'text', text: 'BUG-24 tracked!' }] }
+          })}\n`);
+          helpers.setStatus(pane.pane.pane_id, 'done');
+        }, 25);
+      }
+    });
+    const socketPath = await server.listen();
+
+    const driver1 = new HerdrAgentDriver(makeAgent('claude', { cwd }), {
+      sessionId: 'ses_bug24_resume',
+      settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: true },
+      homeDir: tempHome,
+      pollIntervalMs: 30,
+      onEvent: () => undefined
+    });
+    await driver1.start();
+    await driver1.send('hello bug24');
+    const savedMeta = driver1.getEngineMeta();
+    expect(savedMeta.transcriptSource).toBe('claude-jsonl');
+    expect(savedMeta.nativeSessionId).toBe(nativeUuid);
+    // Simulate pane lost (e.g. Herdr server/machine restart)
+    await driver1.stop({ discardSession: true });
+    expect(server.listPanes()).toHaveLength(0);
+
+    // Tier-2 resume: new driver initialized with savedMeta must recreate pane with `--resume <nativeUuid>`
+    const driver2 = new HerdrAgentDriver(makeAgent('claude', { cwd }), {
+      sessionId: 'ses_bug24_resume',
+      initialMeta: savedMeta,
+      settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: true },
+      homeDir: tempHome,
+      pollIntervalMs: 30,
+      onEvent: () => undefined
+    });
+    await driver2.start();
+    const recreatedPane = server.listPanes()[0]!;
+    startArgvs.push(recreatedPane.args);
+    expect(startArgvs[0]).toContain('--resume');
+    expect(startArgvs[0]).toContain(nativeUuid);
+    await driver2.stop({ discardSession: true });
+  });
 });

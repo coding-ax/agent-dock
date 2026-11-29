@@ -192,4 +192,67 @@ describe('ExecutionEngineRegistry dual-engine switching, inheritance & isolation
       repos.close();
     }
   });
+
+  it('keeps herder_blocked pending on navigation keys (down/up) and resolves it when unblocked externally via Live Terminal (BUG-21, BUG-22)', async () => {
+    let blockedPaneId = '';
+    let mockHelpers: { setStatus(id: string, status: 'idle' | 'working' | 'done' | 'blocked', opts?: { stateLabels?: Record<string, string> }): void; appendOutput(id: string, text: string): void } | undefined;
+    mockHerdr = new MockHerdrServer({
+      onPrompt: (pane, _text, helpers) => {
+        blockedPaneId = pane.pane.pane_id;
+        mockHelpers = helpers;
+        helpers.appendOutput(pane.pane.pane_id, '❯ No, exit\n  Yes, I trust this folder\n');
+        setTimeout(() => {
+          helpers.setStatus(pane.pane.pane_id, 'blocked', { stateLabels: { blocked: 'Trust folder check' } });
+        }, 15);
+      },
+      onSendKeys: (pane, keys, helpers) => {
+        if (keys.includes('down')) {
+          helpers.appendOutput(pane.pane.pane_id, '  No, exit\n❯ Yes, I trust this folder\n');
+        }
+      }
+    });
+    const socketPath = await mockHerdr.listen();
+    const repos = createRepositories(':memory:');
+    await repos.config.set(EXECUTION_ENGINE_CONFIG_KEY, JSON.stringify({
+      defaultEngine: 'herder',
+      herder: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false }
+    }));
+
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true })
+    });
+    try {
+      await runtime.initialize([makeAgent('kimi')]);
+      const session = await runtime.start({ agentId: 'kimi', engine: 'herder' });
+      const seenStatuses: string[] = [];
+      let sentDown = false;
+      runtime.subscribe(session.id, evt => {
+        if (evt.type === 'permission_request' && evt.data?.source === 'herder_blocked') {
+          seenStatuses.push(String(evt.data.status));
+          if (evt.data.status === 'pending' && !sentDown) {
+            sentDown = true;
+            void (async () => {
+              // 1. Navigation key ('down') must NOT prematurely resolve the blocked card
+              await runtime.sendHerderKeys(session.id, ['down']);
+              const duringNav = await runtime.getSessionWithTitle(session.id);
+              expect(duringNav?.state).toBe('waiting_for_permission');
+              // 2. External unblock directly in Live Terminal transitions pane -> working -> done
+              mockHelpers?.appendOutput(blockedPaneId, 'Unblocked in Live Terminal!');
+              mockHelpers?.setStatus(blockedPaneId, 'working');
+              setTimeout(() => mockHelpers?.setStatus(blockedPaneId, 'done'), 20);
+            })();
+          }
+        }
+      });
+
+      const task = await runtime.send(session.id, 'trigger trust modal');
+      expect(task.status).toBe('completed');
+      expect(seenStatuses[0]).toBe('pending');
+      expect(seenStatuses.at(-1)).toBe('approved');
+      expect(mockHerdr.getPane(blockedPaneId)?.receivedKeys).toContainEqual(['down']);
+    } finally {
+      await runtime.shutdown();
+      repos.close();
+    }
+  });
 });
