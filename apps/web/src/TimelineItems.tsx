@@ -1,4 +1,4 @@
-import { AlertTriangle, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, MessageCircleQuestion, MessageSquare, Plug, Search, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, Zap } from 'lucide-react';
+import { AlertTriangle, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, MessageCircleQuestion, MessageSquare, Plug, Search, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
 import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import {
@@ -8,6 +8,7 @@ import {
   isAssistantReplyOrigin,
   outputPluginInstanceKey,
   parseAssistantReplyOrigin,
+  summarizeHerderBlockedPrompt,
   TASK_RECOVERY_ORIGIN,
   type AskUserQuestionAnswerItem,
   type AskUserQuestionAnswerPayload,
@@ -30,7 +31,7 @@ import { isSystemRoundOrigin } from './companion/lifecycle-model';
 import { TaskRecoveryNotice } from './TaskRecoveryTimeline';
 import { UserMessageTime } from './SendTimeHint';
 import { Disclosure } from './Disclosure';
-import { useBi } from './i18n';
+import { useBi, useT } from './i18n';
 
 /**
  * 时间线的渲染单元。原先这些组件都藏在 SessionPane 内部，只有它能用；「实际请求」轨迹面板
@@ -406,103 +407,143 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
   && prev.groups.length === next.groups.length
   && prev.groups.every((group, index) => group.id === next.groups[index]!.id && groupRenderSignature(group) === groupRenderSignature(next.groups[index]!)));
 
-const HERDER_QUICK_KEYS: ReadonlyArray<{ label: string; keys: string[]; tone?: 'primary' | 'danger' }> = [
-  { label: '↑', keys: ['up'] },
-  { label: '↓', keys: ['down'] },
-  { label: 'Enter', keys: ['enter'], tone: 'primary' },
-  { label: 'y', keys: ['y', 'enter'] },
-  { label: 'n', keys: ['n', 'enter'] },
-  { label: 'Esc', keys: ['esc'] },
-  { label: 'Ctrl+C', keys: ['ctrl+c'], tone: 'danger' }
-];
-
 const PermissionCard = memo(function PermissionCard({
   event,
   onOpenLiveTerminal,
-  onSendHerderKeys
+  liveTerminalActive = false
 }: {
   event: TimelineEvent;
   onOpenLiveTerminal?(): void;
-  onSendHerderKeys?(keys: string[]): void | Promise<void>;
+  liveTerminalActive?: boolean;
 }) {
   const L = useBi();
-  const [sendingKey, setSendingKey] = useState<string>();
+  const t = useT();
   const isHerderBlocked = event.data.source === 'herder_blocked';
   const isPending = event.data.status === 'pending';
 
   if (isHerderBlocked) {
-    const isApproved = event.data.status === 'approved';
-    const isRejected = event.data.status === 'rejected';
-    const statusLabel = isPending
-      ? L("等待按键", "Waiting for input")
-      : isApproved
-        ? L("已放行", "Approved")
-        : isRejected
-          ? L("已取消", "Cancelled")
+    const isResolved = event.data.status === 'approved';
+    const isCancelled = event.data.status === 'rejected';
+    const summary = summarizeHerderBlockedPrompt({
+      title: typeof event.data.title === 'string' ? event.data.title : undefined,
+      preview: typeof event.data.preview === 'string' ? event.data.preview : undefined,
+      maxPreviewLines: 4
+    });
+    const heading = t(`herder.blocked.title.${summary.kind}`);
+
+    if (!isPending) {
+      const statusLabel = isResolved
+        ? t('herder.blocked.status.resolved')
+        : isCancelled
+          ? t('herder.blocked.status.cancelled')
           : String(event.data.status);
-    const previewText = typeof event.data.preview === 'string' && event.data.preview.trim() ? event.data.preview.trim() : undefined;
-    return <div data-herder-blocked-card="" className={`ui-timeline-item my-4 rounded-xl border px-4 py-3.5 ${
-      isPending ? 'border-amber-200 bg-amber-50/75' : 'border-zinc-200 bg-zinc-50/70'
-    }`}>
-      <div className="flex items-start gap-3">
-        <span className={`mt-0.5 shrink-0 ${isPending ? 'text-amber-700' : 'text-zinc-500'}`}><Terminal size={15}/></span>
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm font-semibold text-zinc-900">{L("终端等待交互确认（Herdr）", "Terminal Awaiting Input (Herdr)")}</span>
-            <span className={`rounded-full border bg-white px-2 py-0.5 text-[11px] font-medium ${
-              isPending
-                ? 'border-amber-200 text-amber-700'
-                : isApproved
-                  ? 'border-emerald-200 text-emerald-700'
-                  : 'border-zinc-200 text-zinc-600'
-            }`}>
-              {statusLabel}
-            </span>
+      return (
+        <div
+          role="status"
+          data-herder-blocked-card=""
+          data-herder-blocked-status={isResolved ? 'resolved' : isCancelled ? 'cancelled' : String(event.data.status)}
+          className={`ui-timeline-item my-4 flex items-center gap-3 rounded-2xl border px-4 py-3 ${
+            isResolved
+              ? 'border-emerald-200/85 bg-emerald-50/45'
+              : 'border-zinc-200 bg-zinc-50/75'
+          }`}
+        >
+          <span
+            className={`grid h-6 w-6 shrink-0 place-items-center rounded-lg border ${
+              isResolved
+                ? 'border-emerald-200 bg-white/85 text-emerald-700'
+                : 'border-zinc-200 bg-white/85 text-zinc-500'
+            }`}
+          >
+            {isResolved ? <Check size={13} className="ui-icon-pop"/> : <X size={13} className="ui-icon-pop"/>}
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13px] font-medium text-zinc-900">{heading}</span>
+              <span
+                className={`rounded-full border bg-white/85 px-2 py-0.5 text-[11px] font-medium ${
+                  isResolved
+                    ? 'border-emerald-200 text-emerald-700'
+                    : 'border-zinc-200 text-zinc-600'
+                }`}
+              >
+                {statusLabel}
+              </span>
+            </div>
+            {isResolved && (
+              <p className="mt-0.5 text-[12px] leading-5 text-zinc-500">
+                {t('herder.blocked.hint.resolved')}
+              </p>
+            )}
           </div>
-          {event.data.title && <p className="mt-1 whitespace-pre-wrap break-words font-mono text-[12.5px] leading-5 text-zinc-700">{event.data.title}</p>}
-          {previewText && (
-            <pre data-herder-blocked-preview="" className="mt-2 max-h-40 overflow-auto rounded-lg border border-zinc-200/80 bg-zinc-900 px-3 py-2 font-mono text-[11.5px] leading-5 text-zinc-100 whitespace-pre-wrap break-words">{previewText}</pre>
-          )}
-          <p className="mt-1.5 text-[12px] leading-5 text-zinc-500">
-            {L("Herdr 终端直驱模式不支持 ACP 前置工具拦截；可点击下方快捷按键直接向 CLI 发送响应，或打开实时终端接管。", "Herdr PTY mode does not intercept tools before execution; send quick keys below or attach to the live terminal to respond.")}
-          </p>
-          {isPending && (onSendHerderKeys || onOpenLiveTerminal) && (
-            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-              {onSendHerderKeys && HERDER_QUICK_KEYS.map(item => (
-                <button
-                  key={item.label}
-                  type="button"
-                  disabled={Boolean(sendingKey)}
-                  onClick={async () => {
-                    setSendingKey(item.label);
-                    try { await onSendHerderKeys(item.keys); } finally { setSendingKey(undefined); }
-                  }}
-                  className={`inline-flex h-7 items-center rounded-md border px-2.5 font-mono text-[12px] font-medium transition-colors disabled:opacity-50 ${
-                    item.tone === 'primary'
-                      ? 'border-amber-300 bg-white text-amber-900 hover:bg-amber-100/60'
-                      : item.tone === 'danger'
-                        ? 'border-red-200 bg-white text-red-700 hover:bg-red-50'
-                        : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
-                  }`}
-                >
-                  {sendingKey === item.label ? '…' : item.label}
-                </button>
-              ))}
+        </div>
+      );
+    }
+
+    const previewText = summary.previewLines.length
+      ? summary.previewLines.join('\n')
+      : summary.specificTitle;
+    const subtitleText = summary.previewLines.length && summary.specificTitle
+      ? summary.specificTitle
+      : undefined;
+
+    return (
+      <div
+        role="status"
+        data-herder-blocked-card=""
+        data-herder-blocked-status="pending"
+        className="ui-timeline-item my-4 overflow-hidden rounded-2xl border border-amber-200/90 bg-amber-50/50 px-4 py-3.5"
+      >
+        <div className="flex items-start gap-3">
+          <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg border border-amber-200/90 bg-white/85 text-amber-700">
+            <Terminal size={14}/>
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[13.5px] font-semibold leading-5 text-zinc-900">{heading}</span>
+              <span className="rounded-full border border-amber-200 bg-white/85 px-2 py-0.5 text-[11px] font-medium text-amber-800">
+                {t('herder.blocked.status.pending')}
+              </span>
+            </div>
+            {subtitleText && (
+              <p className="mt-1 whitespace-pre-wrap break-words text-[12.5px] leading-5 text-zinc-700">
+                {subtitleText}
+              </p>
+            )}
+            {previewText && (
+              <pre
+                data-herder-blocked-preview=""
+                className="mt-2.5 overflow-x-auto rounded-xl border border-zinc-200/85 bg-[rgb(var(--code-bg))] px-3 py-2 font-mono text-[11.5px] leading-[1.55] text-zinc-700 whitespace-pre-wrap break-words"
+              >
+                {previewText}
+              </pre>
+            )}
+            <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
+              <p className="min-w-0 text-[12px] leading-5 text-zinc-500">
+                {liveTerminalActive ? t('herder.blocked.hint.active') : t('herder.blocked.hint.open')}
+              </p>
               {onOpenLiveTerminal && (
                 <button
                   type="button"
+                  data-herder-open-terminal-btn=""
+                  data-live-terminal-active={liveTerminalActive ? 'true' : 'false'}
                   onClick={onOpenLiveTerminal}
-                  className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-300 bg-white px-2.5 text-[12px] font-medium text-zinc-800 transition-colors hover:bg-zinc-50"
+                  className={
+                    liveTerminalActive
+                      ? 'ui-press inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-amber-200 bg-white/90 px-3 text-[12.5px] font-medium text-amber-900 transition-colors hover:bg-amber-100/70'
+                      : 'ui-press inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-3 text-[12.5px] font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.12)] transition-opacity hover:opacity-90'
+                  }
                 >
-                  <Terminal size={12}/>
-                  <span>{L("打开实时终端", "Open Live Terminal")}</span>
+                  {liveTerminalActive && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500"/>}
+                  <Terminal size={13}/>
+                  <span>{liveTerminalActive ? t('herder.blocked.action.focus') : t('herder.blocked.action.open')}</span>
                 </button>
               )}
             </div>
-          )}
+          </div>
         </div>
       </div>
-    </div>;
+    );
   }
 
   return <div className="ui-timeline-item my-4 rounded-xl border border-orange-200 bg-orange-50 px-4 py-3.5">
@@ -646,7 +687,7 @@ export const TimelineItem = memo(function TimelineItem({
   onSubmitAskAnswer,
   onInteractOutputPlugin,
   onOpenLiveTerminal,
-  onSendHerderKeys
+  liveTerminalActive = false
 }: {
   event: TimelineEvent;
   final?: boolean;
@@ -673,12 +714,12 @@ export const TimelineItem = memo(function TimelineItem({
   onSubmitAskAnswer?(spec: AskUserQuestionSpec, answers: AskUserQuestionAnswerItem[]): void | Promise<void>;
   onInteractOutputPlugin?(plugin: OutputPluginMetadata, spec: unknown, input: unknown): void | Promise<void>;
   onOpenLiveTerminal?(): void;
-  onSendHerderKeys?(keys: string[]): void | Promise<void>;
+  liveTerminalActive?: boolean;
 }) {
   const L = useBi();
   if (event.type === 'tool_call' || event.type === 'tool_result') return <ToolCard event={event}/>;
   if (event.type === 'raw_terminal') return <RawTerminalStep event={event} live={streaming} onOpenLiveTerminal={onOpenLiveTerminal}/>;
-  if (event.type === 'permission_request') return <PermissionCard event={event} onOpenLiveTerminal={onOpenLiveTerminal} onSendHerderKeys={onSendHerderKeys}/>;
+  if (event.type === 'permission_request') return <PermissionCard event={event} onOpenLiveTerminal={onOpenLiveTerminal} liveTerminalActive={liveTerminalActive}/>;
   if (event.type === 'warning') return <aside role="status" className="ui-timeline-item my-4 overflow-hidden rounded-xl border border-amber-200 bg-amber-50/60">
     <div className="flex items-start gap-2.5 px-4 py-3"><AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-700"/><div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><div className="text-[13px] font-semibold text-amber-950">{event.data.warningKind === 'skill' ? L("Skill 提示", "Skill Prompt") : L("Agent 警告", "Agent Warning")}</div><div className="mt-1 text-[13px] leading-5 text-amber-800"><MarkdownContent sessionId={sessionId}>{event.data.text ?? ''}</MarkdownContent></div></div></div>
   </aside>;
@@ -838,14 +879,15 @@ export const TimelineItem = memo(function TimelineItem({
   && prev.onSubmitAskAnswer === next.onSubmitAskAnswer
   && prev.onInteractOutputPlugin === next.onInteractOutputPlugin
   && prev.onOpenLiveTerminal === next.onOpenLiveTerminal
-  && prev.onSendHerderKeys === next.onSendHerderKeys
+  && Boolean(prev.liveTerminalActive) === Boolean(next.liveTerminalActive)
   && prev.event.timestamp === next.event.timestamp
   && eventRenderSignature(prev.event) === eventRenderSignature(next.event)
   // error/warning/permission 卡片的 payload 变化也要刷新；text 长度已在签名内。
   && (prev.event.data.origin ?? '') === (next.event.data.origin ?? '')
   && JSON.stringify(prev.event.data.status ?? '') === JSON.stringify(next.event.data.status ?? '')
   && (prev.event.data.message ?? '') === (next.event.data.message ?? '')
-  && (prev.event.data.title ?? '') === (next.event.data.title ?? ''));
+  && (prev.event.data.title ?? '') === (next.event.data.title ?? '')
+  && (prev.event.data.preview ?? '') === (next.event.data.preview ?? ''));
 
 const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg']);
 function stripImageReferenceLines(text: string): string {

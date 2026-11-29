@@ -34,7 +34,11 @@ export interface PaneTab {
   fileEndLine?: number;
   /** 每次点击文件链接递增，用于触发复用 Tab 内的重新选中与滚屏定位。 */
   filePreviewNonce?: number;
+  /** 每次显式请求接管或聚焦实时 Agent PTY 时递增，驱动 TerminalPanel 切到 Agent PTY 并聚焦 xterm。 */
+  terminalFocusNonce?: number;
 }
+
+export type TerminalTargetMode = 'agent' | 'shell';
 
 interface PaneView {
   paneOpen: boolean;
@@ -56,6 +60,8 @@ type Store = {
   activeTabId?: string;
   /** 一次性会话草稿：打开新标签前写入，SessionPane 挂载时取出并聚焦。 */
   sessionDrafts: Record<string, string>;
+  /** 各会话终端面板当前所处的连接模式（Agent PTY / Shell），供阻塞卡片动态切换按钮状态。 */
+  terminalModes: Record<string, TerminalTargetMode>;
   setSession(id?: string): void;
   /** 进入/绑定固定主会话主路由 `/main`；传入 resolvedId 指向当前活跃主会话（未加载或未认领时可为 undefined）。 */
   setMainSession(resolvedId?: string): void;
@@ -67,8 +73,11 @@ type Store = {
   setRoot(): void;
   setSessionDraft(sessionId: string, text: string): void;
   clearSessionDraft(sessionId: string): void;
+  setTerminalMode(sessionId: string, mode: TerminalTargetMode): void;
   /** 开一个标签并激活它。同 id 已存在时只激活，不重复开。 */
   openTab(tab: PaneTab, ownerSessionId?: string): void;
+  /** 打开或聚焦实时终端标签：递增 terminalFocusNonce 驱动 TerminalPanel 切回 Agent PTY 并聚焦 xterm。 */
+  openLiveTerminal(sessionId: string, ownerSessionId?: string): void;
   /** 复用右栏单个文件预览标签打开指定文件与可选行号，避免连续点击导致标签爆炸。 */
   openFilePreview(input: { sessionId: string; filePath: string; startLine?: number; endLine?: number; title?: string }): void;
   closeTab(id: string): void;
@@ -93,6 +102,7 @@ export const useDockStore = create<Store>(set => ({
   paneOpen: false,
   activeTabId: undefined,
   sessionDrafts: {},
+  terminalModes: {},
   setSession: id => set(state => {
     const view = state.paneViews[paneKey(id)] ?? emptyPane;
     return { routeMode: id ? 'session' : 'root', primarySessionId: id, paneOpen: view.paneOpen, activeTabId: view.activeTabId };
@@ -111,12 +121,44 @@ export const useDockStore = create<Store>(set => ({
     delete sessionDrafts[sessionId];
     return { sessionDrafts };
   }),
+  setTerminalMode: (sessionId, mode) => set(state => {
+    if (state.terminalModes[sessionId] === mode) return {};
+    return { terminalModes: { ...state.terminalModes, [sessionId]: mode } };
+  }),
   openTab: (tab, ownerSessionId) => set(state => {
     const owner = ownerSessionId ?? tab.ownerSessionId ?? state.primarySessionId;
     const key = paneKey(owner);
     const ownedTab = { ...tab, ownerSessionId: owner };
     const tabs = state.tabs.some(item => item.id === tab.id) ? state.tabs : [...state.tabs, ownedTab];
     const view: PaneView = { paneOpen: true, activeTabId: tab.id };
+    return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
+  }),
+  openLiveTerminal: (sessionId, ownerSessionId) => set(state => {
+    const owner = ownerSessionId ?? state.primarySessionId ?? sessionId;
+    const key = paneKey(owner);
+    const tabId = `terminal:${owner}`;
+    const existingIndex = state.tabs.findIndex(item => item.id === tabId);
+    let tabs: PaneTab[];
+    if (existingIndex >= 0) {
+      const existing = state.tabs[existingIndex]!;
+      tabs = [...state.tabs];
+      tabs[existingIndex] = {
+        ...existing,
+        ownerSessionId: owner,
+        anchorSessionId: sessionId,
+        terminalFocusNonce: (existing.terminalFocusNonce ?? 0) + 1
+      };
+    } else {
+      tabs = [...state.tabs, {
+        id: tabId,
+        kind: 'terminal',
+        ownerSessionId: owner,
+        anchorSessionId: sessionId,
+        title: bi('终端', 'Terminal'),
+        terminalFocusNonce: 1
+      }];
+    }
+    const view: PaneView = { paneOpen: true, activeTabId: tabId };
     return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
   }),
   openFilePreview: input => set(state => {

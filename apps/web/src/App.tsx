@@ -230,8 +230,9 @@ export default function App() {
   const t = useT();
   const L = useBi();
   const qc = useQueryClient();
-  const { routeMode, primarySessionId, setSession, setMainSession, promoteCurrentToMain, setHome, setRoot, openTab, closeTab, activateTab, renameTab, restoreFromUrl, togglePane } = useDockStore();
+  const { routeMode, primarySessionId, setSession, setMainSession, promoteCurrentToMain, setHome, setRoot, openTab, openLiveTerminal, closeTab, activateTab, renameTab, restoreFromUrl, togglePane } = useDockStore();
   const mountedTabs = useDockStore(state => state.tabs);
+  const terminalModes = useDockStore(state => state.terminalModes);
   const tabs = useMemo(() => mountedTabs.filter(tab => tab.ownerSessionId === primarySessionId), [mountedTabs, primarySessionId]);
   const paneOpen = useDockStore(state => state.paneOpen);
   const activeTabId = useDockStore(state => state.activeTabId);
@@ -574,14 +575,29 @@ export default function App() {
       openRawLog(active?.sessionId ?? active?.anchorSessionId ?? primarySessionId);
       return;
     }
-    if (kind === 'terminal' || kind === 'files') {
-      openTab({ id: `${kind}:${primarySessionId}`, kind, anchorSessionId: primarySessionId, title: kind === 'terminal' ? L('终端', 'Terminal') : L('文件', 'Files') });
+    if (kind === 'terminal') {
+      openLiveTerminal(primarySessionId, primarySessionId);
+      return;
+    }
+    if (kind === 'files') {
+      openTab({ id: `${kind}:${primarySessionId}`, kind, anchorSessionId: primarySessionId, title: L('文件', 'Files') });
       return;
     }
     // 侧边聊天要在右栏新开一个会话，由 mutation 完成（建会话需要请求）。
     if (primarySession) sideChat.mutate({ source: primarySession });
   });
   const openTerminalPane = useMemoizedFn(() => openPaneKind('terminal'));
+  const primaryHasAgentPty = primarySession?.engine === 'herder' && Boolean(primarySession.engineMeta?.paneId);
+  const primaryTerminalMode = primarySession
+    ? (terminalModes[primarySession.id] ?? (primaryHasAgentPty ? 'agent' : 'shell'))
+    : 'shell';
+  const primaryLiveTerminalActive = Boolean(
+    primarySession
+    && paneOpen
+    && activeTabId === `terminal:${primarySession.id}`
+    && primaryHasAgentPty
+    && primaryTerminalMode === 'agent'
+  );
 
   const sideChatConfigQuery = useQuery({
     queryKey: ['side-chat-config'],
@@ -1057,14 +1073,14 @@ export default function App() {
         </div>
       ) : primarySession ? <>
         {/* lg 以下右栏全屏覆盖主区（小屏不并排）；lg 以上并排、宽度可拖拽（PaneHost 负责）。 */}
-        <div className={`flex min-w-0 flex-1 ${paneOpen ? 'max-lg:hidden' : ''}`}><SessionPane key={`primary:${primarySession.id}`} session={primarySession} agent={agents.data?.find(agent => agent.id === primarySession.agentId)} pane="primary" onOpenSidebar={() => setSidebarOpen(true)} paneOpen={paneOpen} onTogglePane={() => { setPaneMenuAnchor(undefined); togglePane(); }} onOpenTerminal={openTerminalPane} btwEnabled={sideChatConfig.btwEnabled} btwTriggerPrefix={sideChatConfig.triggerPrefix} askUserQuestionXmlEnabled={askUserQuestionXmlEnabled} outputPluginItems={outputPluginsCatalog.plugins} outputPluginsGlobalConfig={outputPluginsCatalog.globalConfig} outputPluginRegistry={outputPluginsCatalog.registry} onSideChat={handleSessionSideChat}/></div>
+        <div className={`flex min-w-0 flex-1 ${paneOpen ? 'max-lg:hidden' : ''}`}><SessionPane key={`primary:${primarySession.id}`} session={primarySession} agent={agents.data?.find(agent => agent.id === primarySession.agentId)} pane="primary" onOpenSidebar={() => setSidebarOpen(true)} paneOpen={paneOpen} onTogglePane={() => { setPaneMenuAnchor(undefined); togglePane(); }} onOpenTerminal={openTerminalPane} liveTerminalActive={primaryLiveTerminalActive} btwEnabled={sideChatConfig.btwEnabled} btwTriggerPrefix={sideChatConfig.triggerPrefix} askUserQuestionXmlEnabled={askUserQuestionXmlEnabled} outputPluginItems={outputPluginsCatalog.plugins} outputPluginsGlobalConfig={outputPluginsCatalog.globalConfig} outputPluginRegistry={outputPluginsCatalog.registry} onSideChat={handleSessionSideChat}/></div>
         {(paneOpen || mountedTabs.length > 0) && <PaneHost tabs={tabs} mountedTabs={mountedTabs} activeTabId={activeTabId} visible={paneOpen} shortcuts={shortcuts} acceptsDrop={Boolean(dragItem?.sessionId)} onDropSession={() => { const dropped = dragItem?.sessionId; setDragItem(undefined); setDragOverItem(undefined); if (dropped) openSessionInPane(dropped); }} onActivate={activateTab} onClose={closeTab} onAdd={anchor => setPaneMenuAnchor(anchor)} onPick={openPaneKind} onHide={() => { setPaneMenuAnchor(undefined); togglePane(); }}>
           {Object.fromEntries(mountedTabs.map(tab => [tab.id,
             // 终端与文件锚定主会话；会话类标签用自己的 sessionId。三者都是廉价组件
             // （终端/文件只读会话的 cwd，不启进程），所以可以全部常驻挂载。
             tab.kind === 'terminal' ? (() => {
               const target = sortedSessions.find(item => item.id === tab.anchorSessionId) ?? primarySession;
-              return <TerminalPanel key={tab.id} sessionId={target.id} sshHost={target.sshHost} engine={target.engine} herdrPaneId={target.engineMeta?.paneId}/>;
+              return <TerminalPanel key={tab.id} sessionId={target.id} sshHost={target.sshHost} engine={target.engine} herdrPaneId={target.engineMeta?.paneId} active={paneOpen && tab.id === activeTabId} focusNonce={tab.terminalFocusNonce ?? 0}/>;
             })()
             : tab.kind === 'files' ? <FileExplorerPanel key={tab.id} sessionId={tab.anchorSessionId ?? primarySession.id} cwd={sortedSessions.find(item => item.id === tab.anchorSessionId)?.cwd ?? primarySession.cwd} initialPath={tab.filePath} targetLine={tab.fileLine} targetEndLine={tab.fileEndLine} previewNonce={tab.filePreviewNonce} onClose={() => { setPaneMenuAnchor(undefined); togglePane(); }} disabledReason={(sortedSessions.find(item => item.id === tab.anchorSessionId) ?? primarySession).sshHost ? L(`SSH 远端会话（${(sortedSessions.find(item => item.id === tab.anchorSessionId) ?? primarySession).sshHost}）暂不支持文件浏览；终端面板可以直接连到远端。`, `File explorer is not yet supported for SSH remote sessions (${(sortedSessions.find(item => item.id === tab.anchorSessionId) ?? primarySession).sshHost}); use the Terminal panel to connect directly.`) : undefined}/>
             : tab.kind === 'raw' ? <RawLogPanel key={tab.id} sessionId={tab.anchorSessionId ?? primarySession.id} active={paneOpen && tab.id === activeTabId}/>

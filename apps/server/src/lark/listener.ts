@@ -6,7 +6,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { AgentConfig, AgentEvent, AskUserQuestionAnswerItem, AskUserQuestionAnswerPayload, AskUserQuestionSpec, ConfirmActionInteractionPayload, ConfirmActionSpec, ConfigRepository, ChannelMappingRepository, Locale, PermissionMode, Session, TaskRecord, ToolRiskPolicy } from '@agent-dock/agent-dock-shared';
-import { degradeRichMarkdownForLark, tShared } from '@agent-dock/agent-dock-shared';
+import { degradeRichMarkdownForLark, summarizeHerderBlockedPrompt, tShared } from '@agent-dock/agent-dock-shared';
 import { getActiveServerLocale } from '../locale-service.js';
 import { defaultHighRiskPattern, defaultLarkTraceLimit, readLarkConfig, type StoredLarkConfig } from './config.js';
 import { parseLarkMessageContent, type LarkMessageResource } from './message-content.js';
@@ -1117,6 +1117,42 @@ const groupDescription = (group: TraceGroup, locale: Locale = getActiveServerLoc
   return narrative ? tShared(locale, 'lark.card.thinkingTitle') : tShared(locale, 'lark.card.executionTitle');
 };
 
+function formatLarkHerderBlockedMarkdown(data: Record<string, unknown>, locale: Locale, forCard: boolean): string {
+  const status = String(data.status ?? 'pending');
+  const isPending = status === 'pending';
+  const isResolved = status === 'approved';
+  const isCancelled = status === 'rejected';
+  const summary = summarizeHerderBlockedPrompt({
+    title: typeof data.title === 'string' ? data.title : undefined,
+    preview: typeof data.preview === 'string' ? data.preview : undefined,
+    maxPreviewLines: 4
+  });
+  const heading = tShared(locale, `lark.card.herderBlocked.title.${summary.kind}`);
+  const statusLabel = isPending
+    ? tShared(locale, 'lark.card.herderBlocked.status.pending')
+    : isResolved
+      ? tShared(locale, 'lark.card.herderBlocked.status.resolved')
+      : isCancelled
+        ? tShared(locale, 'lark.card.herderBlocked.status.cancelled')
+        : status;
+  const tagColor = isPending ? 'orange' : isResolved ? 'green' : 'neutral';
+  const headerLine = forCard
+    ? `**${heading}**　<text_tag color='${tagColor}'>${statusLabel}</text_tag>`
+    : `**${heading}** · ${statusLabel}`;
+
+  const parts: string[] = [headerLine];
+  if (isPending) {
+    if (summary.specificTitle) parts.push(truncate(summary.specificTitle, 240));
+    if (summary.previewLines.length) parts.push(`\`\`\`\n${summary.previewLines.join('\n')}\n\`\`\``);
+    parts.push(`*${tShared(locale, 'lark.card.herderBlocked.guide')}*`);
+  } else if (isResolved) {
+    parts.push(`*${tShared(locale, 'lark.card.herderBlocked.resolvedNote')}*`);
+  } else if (summary.specificTitle) {
+    parts.push(truncate(summary.specificTitle, 240));
+  }
+  return parts.join('\n\n');
+}
+
 const groupPanel = (
   group: TraceGroup,
   index: number,
@@ -1142,12 +1178,10 @@ const groupPanel = (
   const actionElements = visibleActions.flatMap((entry, actionIndex): LarkCardElement[] => {
     if (entry.type === 'tool_call' || entry.type === 'tool_result') return [toolPanel(entry, `${index}_${actionIndex}`, locale)];
     if (entry.type === 'permission_request') {
-      const blockedHint = entry.data.source === 'herder_blocked'
-        ? (locale === 'en-US'
-          ? '\n\n*Herdr direct-CLI mode: open the Web Live Terminal or send quick keys (`Enter` / `Esc`) to continue.*'
-          : '\n\n*Herdr 直驱终端模式：请在 Web 端打开「实时终端」或点击快捷按键（Enter / Esc）继续。*')
-        : '';
-      return [{ tag: 'markdown', content: `**${tShared(locale, 'lark.card.permission.title')}**　<text_tag color='orange'>${entry.data.status ?? tShared(locale, 'lark.card.permission.pending')}</text_tag>\n\n${truncate(entry.data.title, 800)}${blockedHint}`, text_size: 'x-small', margin: '0px' }];
+      if (entry.data.source === 'herder_blocked') {
+        return [{ tag: 'markdown', content: formatLarkHerderBlockedMarkdown(entry.data, locale, true), text_size: 'x-small', margin: '0px' }];
+      }
+      return [{ tag: 'markdown', content: `**${tShared(locale, 'lark.card.permission.title')}**　<text_tag color='orange'>${entry.data.status ?? tShared(locale, 'lark.card.permission.pending')}</text_tag>\n\n${truncate(entry.data.title, 800)}`, text_size: 'x-small', margin: '0px' }];
     }
     if (entry.type === 'error') return [{ tag: 'markdown', content: `<text_tag color='yellow'>${tShared(locale, 'lark.card.error.tag')}</text_tag>\n\n${truncate(entry.data.message ?? tShared(locale, 'lark.card.error.fallback'), 1_500)}`, text_size: 'x-small', margin: '0px' }];
     if (entry.type === 'raw_terminal') return [toolPanel({ ...entry, type: 'tool_result', data: { ...entry.data, name: 'terminal', output: entry.data.text, status: 'completed' } }, `${index}_${actionIndex}`, locale)];
@@ -1392,7 +1426,10 @@ export function renderLarkTrace(events: AgentEvent[], config: Pick<StoredLarkCon
     if (entry.type === 'text') return `**Agent**\n\n${degradeRichMarkdownForLark(String(data.text ?? ''), locale)}`;
     if (entry.type === 'thinking') return `**${tShared(locale, 'lark.card.thinkingShort')}**\n\n> ${String(data.text ?? '').replaceAll('\n', '\n> ')}`;
     if (entry.type === 'tool_call' || entry.type === 'tool_result') return `**工具 · ${data.name ?? 'tool'}** · ${data.status ?? (entry.type === 'tool_result' ? 'completed' : 'running')}${fenced(data.output ?? data.input)}`;
-    if (entry.type === 'permission_request') return `**权限请求** · ${data.status ?? 'pending'}\n\n${data.title ?? ''}`;
+    if (entry.type === 'permission_request') {
+      if (data.source === 'herder_blocked') return formatLarkHerderBlockedMarkdown(data, locale, false);
+      return `**${tShared(locale, 'lark.card.permission.title')}** · ${data.status ?? tShared(locale, 'lark.card.permission.pending')}\n\n${data.title ?? ''}`;
+    }
     if (entry.type === 'error') return `**错误**\n\n${data.message ?? 'Agent 执行失败'}`;
     if (entry.type === 'raw_terminal') return `**终端**${fenced(data.text ?? '')}`;
     return '';

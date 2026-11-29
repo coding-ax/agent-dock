@@ -367,7 +367,22 @@ export const webZhCN = {
   'markdown.lightbox.downloadPng': '下载高清 PNG',
   'markdown.lightbox.downloadSvg': '下载 SVG',
   'markdown.lightbox.downloadImage': '下载图片',
-  'markdown.lightbox.close': '关闭（Esc）'
+  'markdown.lightbox.close': '关闭（Esc）',
+
+  // Herdr blocked card (live terminal takeover)
+  'herder.blocked.title.generic': '终端等待交互确认',
+  'herder.blocked.title.login': '终端等待登录认证',
+  'herder.blocked.title.trust': '终端等待目录信任确认',
+  'herder.blocked.title.update': '终端弹出版本更新提示',
+  'herder.blocked.title.approval': '终端等待操作权限确认',
+  'herder.blocked.status.pending': '等待处理',
+  'herder.blocked.status.resolved': '已处理',
+  'herder.blocked.status.cancelled': '已取消',
+  'herder.blocked.hint.open': '打开实时终端查看完整画面，并直接使用键盘完成交互。',
+  'herder.blocked.hint.active': '右侧实时终端已连接，直接敲击键盘即可完成交互。',
+  'herder.blocked.hint.resolved': '已在实时终端中处理，CLI 已恢复运行。',
+  'herder.blocked.action.open': '在实时终端中处理',
+  'herder.blocked.action.focus': '聚焦实时终端'
 } as const;
 
 export type WebMessageKey = keyof typeof webZhCN;
@@ -739,7 +754,22 @@ export const webEnUS: Readonly<Record<WebMessageKey, string>> = {
   'markdown.lightbox.downloadPng': 'Download HD PNG',
   'markdown.lightbox.downloadSvg': 'Download SVG',
   'markdown.lightbox.downloadImage': 'Download image',
-  'markdown.lightbox.close': 'Close (Esc)'
+  'markdown.lightbox.close': 'Close (Esc)',
+
+  // Herdr blocked card (live terminal takeover)
+  'herder.blocked.title.generic': 'Terminal Awaiting Input',
+  'herder.blocked.title.login': 'Terminal Awaiting Sign-In',
+  'herder.blocked.title.trust': 'Terminal Awaiting Workspace Trust',
+  'herder.blocked.title.update': 'CLI Update Prompt in Terminal',
+  'herder.blocked.title.approval': 'Terminal Awaiting Action Approval',
+  'herder.blocked.status.pending': 'Waiting',
+  'herder.blocked.status.resolved': 'Resolved',
+  'herder.blocked.status.cancelled': 'Cancelled',
+  'herder.blocked.hint.open': 'Open the live terminal to view the full prompt and respond with your keyboard.',
+  'herder.blocked.hint.active': 'Live terminal is connected on the right — type directly there to respond.',
+  'herder.blocked.hint.resolved': 'Handled in Live Terminal; CLI resumed.',
+  'herder.blocked.action.open': 'Open Live Terminal',
+  'herder.blocked.action.focus': 'Focus Live Terminal'
 };
 
 export const webMessages: LocaleCatalog<WebMessageKey> = {

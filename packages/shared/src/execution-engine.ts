@@ -322,3 +322,97 @@ export function normalizeExecutionEngineSettings(raw: unknown, fallback: Executi
     }
   };
 }
+
+export type HerdrBlockedKind = 'login' | 'trust' | 'update' | 'approval' | 'generic';
+
+export interface HerdrBlockedSummary {
+  kind: HerdrBlockedKind;
+  /** Compact 2~4 line cleaned tail preview of the real terminal screen (when available). */
+  previewLines: string[];
+  /** Non-generic CLI prompt subtitle if distinct from previewLines. */
+  specificTitle?: string;
+}
+
+// eslint-disable-next-line no-control-regex
+const HERDR_ANSI_ESCAPE_RE = /(?:\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_])/g;
+const HERDR_DECORATIVE_LINE_RE = /^[\s─━═┄┅┈┉╭╮╰╯┌┐└┘├┤┬┴┼│┃\-_=•·*]+$/;
+const HERDR_GENERIC_BLOCKED_TITLE_RE = /^(?:agent\s*等待终端交互|cli\s*等待(?:目录信任|权限审批|y\/n|终端交互)|trae\s*cli\s*等待登录|waiting for interactive terminal|cli requires (?:login|sign-in)|workspace trust confirmation|permission confirmation|interactive confirmation|terminal awaiting)/i;
+
+function stripHerdrAnsi(input: string): string {
+  return input.replace(HERDR_ANSI_ESCAPE_RE, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+export function classifyHerderBlockedKind(title?: string | null, preview?: string | null): HerdrBlockedKind {
+  const combined = `${stripHerdrAnsi(title ?? '')}\n${stripHerdrAnsi(preview ?? '')}`;
+  if (/\b(?:login|log in|sign in|authenticate|oauth|paste your\b.*(?:token|key|code)|api key)\b|登录|认证/i.test(combined)) {
+    return 'login';
+  }
+  if (/\b(?:trust this (?:folder|workspace|directory)|trust the files|trust folder|workspace trust)\b|目录信任|信任(?:此|该)?(?:目录|文件夹|工作区)/i.test(combined)) {
+    return 'trust';
+  }
+  if (/\b(?:update available|new version|upgrade\b|skip update|update now|release notes)\b|更新提示|版本更新|升级/i.test(combined)) {
+    return 'update';
+  }
+  if (/\b(?:approve|allow (?:running|editing|creating|executing|command|tool)|permission|confirm tool|run command)\b|权限审批|权限确认|操作权限|确认执行/i.test(combined)) {
+    return 'approval';
+  }
+  return 'generic';
+}
+
+export function isGenericHerderBlockedTitle(title?: string | null): boolean {
+  const trimmed = stripHerdrAnsi(title ?? '').trim();
+  if (!trimmed) return true;
+  return HERDR_GENERIC_BLOCKED_TITLE_RE.test(trimmed);
+}
+
+/**
+ * Extracts up to `maxLines` (default 4) crisp tail lines from a real CLI blocked screen snapshot,
+ * stripping ANSI codes, box-drawing rules, and shared leading indentation while preserving relative alignment.
+ */
+export function extractHerderBlockedPreviewLines(preview?: string | null, maxLines = 4): string[] {
+  if (!preview) return [];
+  const rawLines = stripHerdrAnsi(preview)
+    .split('\n')
+    .map(line => {
+      const expanded = line.replace(/\t/g, '  ').trimEnd();
+      const boxed = expanded.match(/^\s*[│┃](.*)[│┃]\s*$/);
+      return (boxed ? boxed[1]! : expanded).trimEnd();
+    })
+    .filter(line => {
+      const trimmed = line.trim();
+      return trimmed.length > 0 && !HERDR_DECORATIVE_LINE_RE.test(trimmed);
+    });
+  if (!rawLines.length) return [];
+  const tail = rawLines.slice(-Math.max(1, maxLines));
+  const minIndent = tail.reduce((min, line) => {
+    const match = line.match(/^\s*/);
+    const indent = match ? match[0].length : 0;
+    return Math.min(min, indent);
+  }, Number.POSITIVE_INFINITY);
+  const shift = Number.isFinite(minIndent) ? minIndent : 0;
+  return tail.map(line => {
+    const dedented = shift > 0 ? line.slice(shift) : line;
+    return dedented.length > 160 ? `${dedented.slice(0, 159)}…` : dedented;
+  });
+}
+
+export function summarizeHerderBlockedPrompt(input: {
+  title?: string | null;
+  preview?: string | null;
+  maxPreviewLines?: number;
+}): HerdrBlockedSummary {
+  const kind = classifyHerderBlockedKind(input.title, input.preview);
+  const previewLines = extractHerderBlockedPreviewLines(input.preview, input.maxPreviewLines ?? 4);
+  const cleanedTitle = stripHerdrAnsi(input.title ?? '').replace(/\s+/g, ' ').trim();
+  const isGeneric = isGenericHerderBlockedTitle(cleanedTitle);
+  const previewJoined = previewLines.join('\n').toLowerCase();
+  const duplicateOfPreview = Boolean(cleanedTitle) && previewJoined.includes(cleanedTitle.toLowerCase());
+  const specificTitle = !isGeneric && !duplicateOfPreview
+    ? (cleanedTitle.length > 180 ? `${cleanedTitle.slice(0, 179)}…` : cleanedTitle)
+    : undefined;
+  return {
+    kind,
+    previewLines,
+    ...(specificTitle ? { specificTitle } : {})
+  };
+}

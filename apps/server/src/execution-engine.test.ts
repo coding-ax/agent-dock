@@ -423,21 +423,48 @@ describe('Server execution engine API routes & Herdr integration', () => {
       // Wait briefly for the dispatched answer turn on the Herdr session to settle
       await new Promise(resolve => setTimeout(resolve, 120));
 
-      // 3. Verify herder_blocked renders Lark direct-CLI hint (zh-CN + en-US) and quick keys unblock via HTTP route
+      // 3. Verify herder_blocked renders clean Lark live-terminal guidance (zh-CN + en-US, zero simulated key lists) and preserves backend /herder/keys HTTP route compatibility
       const blockedEvents: AgentEvent[] = [{
         id: 'evt_blocked_1',
         sessionId: session.id,
         sequence: 99,
         type: 'permission_request',
         timestamp: new Date().toISOString(),
-        data: { id: 'perm_h1', title: 'Trust workspace check', status: 'pending', source: 'herder_blocked' }
+        data: {
+          id: 'perm_h1',
+          title: 'Do you trust this workspace?',
+          preview: 'Do you trust this workspace?\n❯ 1. Yes, trust\n  2. No, exit',
+          status: 'pending',
+          source: 'herder_blocked'
+        }
       }];
       const zhEls = JSON.stringify(renderLarkCardElements(blockedEvents, { traceLimit: 10 }, false, false, { locale: 'zh-CN' }));
       const enEls = JSON.stringify(renderLarkCardElements(blockedEvents, { traceLimit: 10 }, false, false, { locale: 'en-US' }));
-      expect(zhEls).toContain('Herdr 直驱终端模式');
+      expect(zhEls).toContain('终端等待目录信任确认');
+      expect(zhEls).toContain('AgentDock Web');
       expect(zhEls).toContain('实时终端');
-      expect(enEls).toContain('Herdr direct-CLI mode');
-      expect(enEls).toContain('Web Live Terminal');
+      expect(zhEls).not.toContain('快捷按键');
+      expect(zhEls).not.toContain('Enter / Esc');
+      expect(enEls).toContain('Terminal Awaiting Workspace Trust');
+      expect(enEls).toContain('Live Terminal');
+      expect(enEls).toContain('AgentDock Web');
+      expect(enEls).not.toContain('quick keys');
+      expect(enEls).not.toContain('Enter` / `Esc');
+      expect(/[\u4e00-\u9fff]/.test(enEls)).toBe(false);
+
+      const resolvedBlockedEvents: AgentEvent[] = [{
+        ...blockedEvents[0]!,
+        id: 'evt_blocked_1_done',
+        sequence: 100,
+        data: { ...blockedEvents[0]!.data, status: 'approved' }
+      }];
+      const zhResolvedEls = JSON.stringify(renderLarkCardElements(resolvedBlockedEvents, { traceLimit: 10 }, false, false, { locale: 'zh-CN' }));
+      const enResolvedEls = JSON.stringify(renderLarkCardElements(resolvedBlockedEvents, { traceLimit: 10 }, false, false, { locale: 'en-US' }));
+      expect(zhResolvedEls).toContain('已处理');
+      expect(zhResolvedEls).toContain("color='green'");
+      expect(enResolvedEls).toContain('Resolved');
+      expect(enResolvedEls).toContain("color='green'");
+      expect(/[\u4e00-\u9fff]/.test(enResolvedEls)).toBe(false);
 
       const blockedTurnPromise = runtime.send(session.id, 'trigger-blocked');
       // Wait for blocked state

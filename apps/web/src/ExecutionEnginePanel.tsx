@@ -748,8 +748,8 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents }: Ex
               <div className="min-w-0 leading-5">
                 <span className="font-semibold">{L('权限与风控降级说明：', 'Permission & Risk Policy Note: ')}</span>
                 {L(
-                  'Herdr 模式直接运行原生 CLI，不支持 ACP 协议级工具调用前正则拦截（ToolRiskPolicy）。当原生 CLI 进入 blocked 等待确认时，AgentDock 会在时间线与飞书弹出快捷按键（Enter / y / Esc）与「打开实时终端」入口供你直接放行。',
-                  'Herdr runs native CLIs directly and does not support ACP pre-tool regex interception (ToolRiskPolicy). When a CLI enters blocked state, AgentDock offers quick keys (Enter / y / Esc) and a one-click Live Terminal attach.'
+                  'Herdr 模式直接运行原生 CLI，不支持 ACP 协议级工具调用前正则拦截（ToolRiskPolicy）。当原生 CLI 等待交互确认时，桌面端会自动展开右侧实时终端供你直接操作，时间线与飞书也会同步提示前往实时终端处理。',
+                  'Herdr runs native CLIs directly and does not support ACP pre-tool regex interception (ToolRiskPolicy). When a CLI awaits interactive input, desktop automatically opens the Live Terminal for direct control, with timeline and Lark prompts guiding you there.'
                 )}
               </div>
             </div>

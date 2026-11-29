@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { BUILTIN_THEMES } from '../themes.js';
 import { larkReactionEmojiOptions } from '../lark-reaction-emoji.js';
+import { summarizeHerderBlockedPrompt } from '../execution-engine.js';
 import {
   extractPlaceholders,
   formatInteractionSourceBadge,
@@ -93,5 +94,62 @@ describe('shared i18n engine & catalog integrity', () => {
     expect(formatInteractionSourceBadge('web', 'en-US')).toBe('Web');
     expect(formatInteractionSourceBadge('lark', 'zh-CN')).toBe('飞书');
     expect(formatInteractionSourceBadge('lark', 'en-US')).toBe('Lark');
+  });
+
+  it('summarizes Herdr blocked prompts cleanly into kind, 2~4 dedented preview lines, and non-generic subtitle', () => {
+    const updateSummary = summarizeHerderBlockedPrompt({
+      title: 'Waiting for interactive terminal confirmation',
+      preview: [
+        '──────────────────────────────',
+        '    ✨ Update available! 0.117.0 -> 0.118.0',
+        '    Release notes: https://example.com',
+        '    › 1. Update now (runs npm install)',
+        '      2. Skip',
+        '      3. Skip until next version',
+        '──────────────────────────────'
+      ].join('\n')
+    });
+    expect(updateSummary.kind).toBe('update');
+    expect(updateSummary.specificTitle).toBeUndefined();
+    expect(updateSummary.previewLines).toEqual([
+      'Release notes: https://example.com',
+      '› 1. Update now (runs npm install)',
+      '  2. Skip',
+      '  3. Skip until next version'
+    ]);
+
+    const trustSummary = summarizeHerderBlockedPrompt({
+      title: 'Do you trust this folder?',
+      preview: [
+        '╭────────────────────────────────────────────────╮',
+        '│  \u001b[33mDo you trust this folder?\u001b[0m                     │',
+        '│  /tmp/demo                                     │',
+        '│  ❯ 1. Yes, proceed                             │',
+        '│    2. No, exit                                 │',
+        '╰────────────────────────────────────────────────╯'
+      ].join('\n')
+    });
+    expect(trustSummary.kind).toBe('trust');
+    expect(trustSummary.specificTitle).toBeUndefined();
+    expect(trustSummary.previewLines).toEqual([
+      'Do you trust this folder?',
+      '/tmp/demo',
+      '❯ 1. Yes, proceed',
+      '  2. No, exit'
+    ]);
+
+    const legacyZhSummary = summarizeHerderBlockedPrompt({
+      title: 'Trae CLI 等待登录认证（可在实时终端完成登录）',
+      preview: 'Login to TRAE CLI\nPress Enter to open browser'
+    });
+    expect(legacyZhSummary.kind).toBe('login');
+    expect(legacyZhSummary.specificTitle).toBeUndefined();
+
+    const approvalSummary = summarizeHerderBlockedPrompt({
+      title: 'Allow running rm -rf dist? [y/N]'
+    });
+    expect(approvalSummary.kind).toBe('approval');
+    expect(approvalSummary.previewLines).toEqual([]);
+    expect(approvalSummary.specificTitle).toBe('Allow running rm -rf dist? [y/N]');
   });
 });

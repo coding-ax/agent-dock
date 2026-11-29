@@ -604,6 +604,48 @@ describe('HerdrAgentDriver end-to-end against real UDS mock server', () => {
     await driver.stop({ discardSession: true });
   });
 
+  it('unblocks pane-shell startup blocked prompt automatically when user clears it directly in Live Terminal without sendKeys', async () => {
+    server = new MockHerdrServer({
+      onPaneInput: (pane, input, helpers) => {
+        if (input.text.startsWith('exec traecli')) {
+          helpers.appendOutput(pane.pane.pane_id, 'Login to TRAE CLI\nPress Enter to sign in');
+          return;
+        }
+        setTimeout(() => {
+          pane.buffer = `› ${input.text}\nTrae answered after Live Terminal sign-in.`;
+          pane.revision += 1;
+        }, 25);
+      }
+    });
+    const socketPath = await server.listen();
+    const events: HerdrDriverEvent[] = [];
+    const driver = new HerdrAgentDriver(makeAgent('trae', { command: 'traecli' }), {
+      sessionId: 'ses_trae_live_unblock',
+      settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false },
+      pollIntervalMs: 30,
+      paneShellSettleMs: 10,
+      paneShellStartupTimeoutMs: 400,
+      onEvent: evt => events.push(evt)
+    });
+
+    await driver.start();
+    expect(driver.getEngineMeta().blocked).toBe(true);
+
+    const sendPromise = driver.send('check repo');
+    await new Promise(resolve => setTimeout(resolve, 160));
+    // Staying blocked before prompt submission must NOT flood engine_meta events on every poll
+    expect(events.filter(e => e.type === 'engine_meta' && e.data?.blocked === true).length).toBeLessThanOrEqual(3);
+    // Simulate real keyboard interaction in Live Terminal PTY clearing the login prompt directly
+    const pane = server.listPanes()[0]!;
+    pane.buffer = 'TRAE CLI signed in\n› ';
+    pane.revision += 1;
+
+    await sendPromise;
+    expect(driver.getEngineMeta().blocked).toBe(false);
+    expect(events.filter(e => e.type === 'text').map(e => String(e.data.text)).join('\n')).toContain('Trae answered after Live Terminal sign-in.');
+    await driver.stop({ discardSession: true });
+  });
+
   it('completes turns cleanly for Herdr-native CLIs whose status stays idle (e.g. omp) when JSONL sidecar emits text + usage', async () => {
     tempHome = mkdtempSync(join(tmpdir(), 'herdr-driver-omp-idle-'));
     const ompDir = join(tempHome, '.omp', 'agent', 'sessions', '-tmp-work');

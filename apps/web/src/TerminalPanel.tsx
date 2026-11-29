@@ -5,20 +5,42 @@ import { FitAddon } from '@xterm/addon-fit';
 import { RefreshCw, Terminal as TerminalIcon } from 'lucide-react';
 import '@xterm/xterm/css/xterm.css';
 import type { ExecutionEngineId } from './api';
+import { getActiveAppDialog } from './dialog-store';
 import { HoverTooltip } from './HoverTooltip';
 import { useBi } from './i18n';
+import { useDockStore, type TerminalTargetMode } from './store';
 
 type ConnState = 'connecting' | 'open' | 'closed' | 'denied';
-type TerminalTargetMode = 'agent' | 'shell';
 
 /**
  * 会话内可交互终端（右侧 tab 面板；移动端全屏覆盖）：连接 /api/sessions/:id/terminal，
  * 同一会话的多个客户端共享服务端同一个 pty。Herdr 会话且存在运行中 paneId 时，
  * 默认直接附着到 Herdr Agent 实时 PTY，并支持一键切回普通工作区 Shell。
  */
-export function TerminalPanel({ sessionId, sshHost, engine, herdrPaneId }: { sessionId: string; sshHost?: string; engine?: ExecutionEngineId; herdrPaneId?: string }) {
+export function TerminalPanel({
+  sessionId,
+  sshHost,
+  engine,
+  herdrPaneId,
+  active = true,
+  focusNonce = 0
+}: {
+  sessionId: string;
+  sshHost?: string;
+  engine?: ExecutionEngineId;
+  herdrPaneId?: string;
+  active?: boolean;
+  focusNonce?: number;
+}) {
   const L = useBi();
   const hostRef = useRef<HTMLDivElement>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const fitRef = useRef<FitAddon | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const focusNonceRef = useRef(focusNonce);
+  focusNonceRef.current = focusNonce;
+  const pendingFocusRef = useRef(focusNonce > 0);
   const supportsHerdrAgentPty = engine === 'herder' && Boolean(herdrPaneId);
   const [mode, setMode] = useState<TerminalTargetMode>(() => (supportsHerdrAgentPty ? 'agent' : 'shell'));
   const [state, setState] = useState<ConnState>('connecting');
@@ -31,6 +53,41 @@ export function TerminalPanel({ sessionId, sshHost, engine, herdrPaneId }: { ses
   }, [sessionId, supportsHerdrAgentPty]);
 
   const effectiveMode: TerminalTargetMode = supportsHerdrAgentPty ? mode : 'shell';
+
+  // 同步当前终端连接模式到 store，供时间轴阻塞卡片感知右侧 Agent PTY 是否已在岗。
+  useEffect(() => {
+    useDockStore.getState().setTerminalMode(sessionId, effectiveMode);
+  }, [sessionId, effectiveMode]);
+
+  // 显式请求接管/聚焦实时终端时：强制切回 Agent PTY（若有）并聚焦 xterm。
+  useEffect(() => {
+    if (focusNonce <= 0) return;
+    if (supportsHerdrAgentPty) setMode('agent');
+    pendingFocusRef.current = true;
+    const raf = requestAnimationFrame(() => {
+      if (!activeRef.current) return;
+      try { fitRef.current?.fit(); } catch { /* ignore */ }
+      if (!getActiveAppDialog()) {
+        termRef.current?.focus();
+        pendingFocusRef.current = false;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [focusNonce, supportsHerdrAgentPty]);
+
+  // 面板从隐藏切回可见时重新 fit，并消费挂起的聚焦请求。
+  useEffect(() => {
+    if (!active) return;
+    const raf = requestAnimationFrame(() => {
+      try { fitRef.current?.fit(); } catch { /* ignore */ }
+      if (pendingFocusRef.current && !getActiveAppDialog()) {
+        termRef.current?.focus();
+        pendingFocusRef.current = false;
+      }
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [active]);
+
   const wsUrl = effectiveMode === 'agent'
     ? `/api/sessions/${sessionId}/terminal?mode=control`
     : engine === 'herder'
@@ -51,8 +108,16 @@ export function TerminalPanel({ sessionId, sshHost, engine, herdrPaneId }: { ses
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
+    termRef.current = term;
+    fitRef.current = fit;
     // 等容器完成布局再 fit；尺寸为 0 时 fitAddon 会抛异常。
-    const initialFit = requestAnimationFrame(() => { try { fit.fit(); } catch { /* 抽屉动画中尺寸可能为 0，ResizeObserver 会再 fit。 */ } });
+    const initialFit = requestAnimationFrame(() => {
+      try { fit.fit(); } catch { /* 抽屉动画中尺寸可能为 0，ResizeObserver 会再 fit。 */ }
+      if (activeRef.current && (pendingFocusRef.current || focusNonceRef.current > 0) && !getActiveAppDialog()) {
+        term.focus();
+        pendingFocusRef.current = false;
+      }
+    });
 
     let socket: WebSocket | undefined;
     let closedByUser = false;
@@ -85,6 +150,10 @@ export function TerminalPanel({ sessionId, sshHost, engine, herdrPaneId }: { ses
         setAttempt(0);
         try { fit.fit(); } catch { /* ignore */ }
         sendResize();
+        if (activeRef.current && (pendingFocusRef.current || focusNonceRef.current > 0) && !getActiveAppDialog()) {
+          term.focus();
+          pendingFocusRef.current = false;
+        }
       };
       ws.onmessage = event => {
         if (typeof event.data !== 'string') return;
@@ -116,6 +185,8 @@ export function TerminalPanel({ sessionId, sshHost, engine, herdrPaneId }: { ses
       resizeObserver.disconnect();
       onDataDisposable.dispose();
       try { socket?.close(); } catch { /* ignore */ }
+      if (termRef.current === term) termRef.current = null;
+      if (fitRef.current === fit) fitRef.current = null;
       term.dispose();
     };
   }, [sessionId, wsUrl, epoch]);
@@ -126,29 +197,33 @@ export function TerminalPanel({ sessionId, sshHost, engine, herdrPaneId }: { ses
       ? L(`ssh ${sshHost} · 会话工作目录`, `ssh ${sshHost} · Session Workspace`)
       : L("$SHELL -l · 会话工作目录", "$SHELL -l · Session Workspace");
 
-  return <div className="flex h-full min-h-0 flex-col bg-[#18181b]">
-    <div className="flex h-9 shrink-0 items-center gap-2 border-b border-zinc-800 px-3 text-[12px] text-zinc-400">
-      <TerminalIcon size={13} className="shrink-0 text-zinc-300"/>
-      <span className="shrink-0 font-medium text-zinc-300">{L("终端", "Terminal")}</span>
+  return <div data-testid="terminal-panel" data-terminal-mode={effectiveMode} className="flex h-full min-h-0 flex-col bg-[#18181b]">
+    <div className="flex h-9 shrink-0 items-center gap-2 border-b border-[#27272a] px-3 text-[12px] text-[#a1a1aa]">
+      <TerminalIcon size={13} className="shrink-0 text-[#d4d4d8]"/>
+      <span className="shrink-0 font-medium text-[#e4e4e7]">{L("终端", "Terminal")}</span>
       {supportsHerdrAgentPty && (
-        <div role="group" aria-label={L("终端连接模式", "Terminal mode")} className="flex shrink-0 items-center rounded-md border border-zinc-700 bg-zinc-900 p-0.5 text-[11px]">
+        <div role="group" aria-label={L("终端连接模式", "Terminal mode")} className="flex shrink-0 items-center rounded-md border border-[#3f3f46] bg-[#09090b] p-0.5 text-[11px]">
           <button
             type="button"
+            data-testid="terminal-mode-agent"
+            aria-pressed={effectiveMode === 'agent'}
             onClick={() => setMode('agent')}
-            className={`rounded px-1.5 py-0.5 font-medium transition-colors ${effectiveMode === 'agent' ? 'bg-emerald-600 text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
+            className={`rounded px-1.5 py-0.5 font-medium transition-colors ${effectiveMode === 'agent' ? 'bg-emerald-600 text-white' : 'text-[#a1a1aa] hover:text-[#e4e4e7]'}`}
           >
             Agent PTY
           </button>
           <button
             type="button"
+            data-testid="terminal-mode-shell"
+            aria-pressed={effectiveMode === 'shell'}
             onClick={() => setMode('shell')}
-            className={`rounded px-1.5 py-0.5 font-medium transition-colors ${effectiveMode === 'shell' ? 'bg-zinc-700 text-white' : 'text-zinc-400 hover:text-zinc-200'}`}
+            className={`rounded px-1.5 py-0.5 font-medium transition-colors ${effectiveMode === 'shell' ? 'bg-[#3f3f46] text-[#ffffff]' : 'text-[#a1a1aa] hover:text-[#e4e4e7]'}`}
           >
             Shell
           </button>
         </div>
       )}
-      <span className="truncate font-mono text-[12px] text-zinc-500">{subtitle}</span>
+      <span className="truncate font-mono text-[12px] text-[#71717a]">{subtitle}</span>
       <span className="ml-2 flex shrink-0 items-center gap-1 text-[12px]">
         {state === 'connecting' && <><Spinner size={11} className="text-blue-400"/>{L("连接中…", "Connecting…")}</>}
         {state === 'open' && <><span className="h-1.5 w-1.5 rounded-full bg-emerald-400"/>{L("已连接", "Connected")}</>}
@@ -158,7 +233,7 @@ export function TerminalPanel({ sessionId, sshHost, engine, herdrPaneId }: { ses
       <span className="ml-auto flex shrink-0 items-center gap-0.5">
         {state !== 'open' && state !== 'connecting' && state !== 'denied' && (
           <HoverTooltip content={L("立即重连", "Reconnect Now")}>
-            <button type="button" onClick={() => setEpoch(value => value + 1)} aria-label={L("立即重连", "Reconnect Now")} className="grid h-7 w-7 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-800 hover:text-zinc-100"><RefreshCw size={13}/></button>
+            <button type="button" onClick={() => setEpoch(value => value + 1)} aria-label={L("立即重连", "Reconnect Now")} className="grid h-7 w-7 place-items-center rounded-md text-[#a1a1aa] transition-colors hover:bg-[#27272a] hover:text-[#f4f4f5]"><RefreshCw size={13}/></button>
           </HoverTooltip>
         )}
       </span>

@@ -70,6 +70,7 @@ import { useElapsedNow } from './useElapsedNow';
 import { SelectionQuotePopover } from './SelectionQuotePopover';
 import { normalizeQuotedText } from './selection-quote';
 import { getSessionStarterPrompts } from './prompt-templates';
+import { evaluateHerderAutoTakeover, herderAutoTakeoverState, isDesktopViewport } from './herder-blocked-ux';
 import { useBi, useLocale } from './i18n';
 
 /** 主会话输入框的占位：单独成组件，小猫改名时只重渲染这一小块，不拖着整条时间线。 */
@@ -219,7 +220,7 @@ function MainSessionMoreMenu({
   return <SessionMenu groups={allGroups} indicator={indicator} tooltip={tooltip}/>;
 }
 
-export const SessionPane = memo(function SessionPane({ session, agent, pane, onOpenSidebar, paneOpen, onTogglePane, onOpenTerminal, onOpenRawLog, btwEnabled = false, btwTriggerPrefix = DEFAULT_SIDE_CHAT_TRIGGER_PREFIX, askUserQuestionXmlEnabled = true, outputPluginItems, outputPluginsGlobalConfig, outputPluginRegistry = defaultOutputPluginRegistry, onSideChat }: {
+export const SessionPane = memo(function SessionPane({ session, agent, pane, onOpenSidebar, paneOpen, onTogglePane, onOpenTerminal, liveTerminalActive = false, onOpenRawLog, btwEnabled = false, btwTriggerPrefix = DEFAULT_SIDE_CHAT_TRIGGER_PREFIX, askUserQuestionXmlEnabled = true, outputPluginItems, outputPluginsGlobalConfig, outputPluginRegistry = defaultOutputPluginRegistry, onSideChat }: {
   session: Session;
   agent?: Agent;
   pane: PaneKind;
@@ -227,6 +228,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   paneOpen?: boolean;
   onTogglePane?(): void;
   onOpenTerminal?(): void;
+  liveTerminalActive?: boolean;
   onOpenRawLog?(sessionId: string): void;
   btwEnabled?: boolean;
   btwTriggerPrefix?: string;
@@ -1317,24 +1319,41 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         ? L(`更多操作（${activeSchedules} 个定时任务启用中）`, `More Actions (${activeSchedules} active schedule(s))`)
         : L("更多操作", "More Actions");
 
-  const [sendingHerderKey, setSendingHerderKey] = useState<string>();
-  const handleSendHerderKeys = useCallback(async (keys: string[]) => {
-    if (session.archivedAt) return;
-    setActionError(undefined);
-    setSendingHerderKey(keys.join('+'));
-    try {
-      await api.sendHerderKeys(session.id, keys);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      setActionError(message);
-      syncToastRef.current.show(L(`发送终端按键失败：${message}`, `Failed to send terminal keys: ${message}`), 'error');
-    } finally {
-      setSendingHerderKey(undefined);
+  const pendingHerderBlockedId = useMemo(() => {
+    for (let index = timeline.length - 1; index >= 0; index -= 1) {
+      const entry = timeline[index]!;
+      if (
+        entry.type === 'permission_request'
+        && entry.data.source === 'herder_blocked'
+        && entry.data.status === 'pending'
+        && typeof entry.data.id === 'string'
+      ) {
+        return entry.data.id;
+      }
     }
-  }, [L, session.archivedAt, session.id]);
+    return undefined;
+  }, [timeline]);
 
-  const herdrBlocked = !session.archivedAt && !mainNeedsRestart && effectiveEngine === 'herder'
+  const herdrLiveBlocked = !secondary
+    && !session.archivedAt
+    && !mainNeedsRestart
+    && effectiveEngine === 'herder'
+    && Boolean(session.engineMeta?.paneId)
     && (session.state === 'waiting_for_permission' || Boolean(session.engineMeta?.blocked));
+
+  // 桌面端活跃 Herdr 会话进入阻塞时，自动滑开右侧实时 Agent PTY 并聚焦接管（同一次阻塞只自动展开一次，不反复重弹）。
+  useEffect(() => {
+    if (secondary || !onOpenTerminal) return;
+    const decision = evaluateHerderAutoTakeover(herderAutoTakeoverState, {
+      sessionId: session.id,
+      blocked: herdrLiveBlocked,
+      blockedEventId: pendingHerderBlockedId,
+      isDesktop: isDesktopViewport()
+    });
+    if (decision === 'open') {
+      onOpenTerminal();
+    }
+  }, [secondary, onOpenTerminal, session.id, herdrLiveBlocked, pendingHerderBlockedId]);
   const engineBadgeTooltip = effectiveEngine === 'herder'
     ? (isHerdrJsonl
         ? L(
@@ -1539,7 +1558,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                           askDisabledReason={session.archivedAt ? L("该会话已归档，无法提交操作", "This session is archived and cannot accept actions") : mainNeedsRestart ? L("请先恢复主会话后再操作", "Please restore the main session first") : undefined}
                           onInteractOutputPlugin={handleInteractOutputPlugin}
                           onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}
-                          onSendHerderKeys={effectiveEngine === 'herder' && !session.archivedAt ? handleSendHerderKeys : undefined}
+                          liveTerminalActive={!secondary && liveTerminalActive}
                         />
                       </div>;
                     }
@@ -1556,50 +1575,6 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
           </>;
         })()}{showFirstOutputPlaceholder && <ActivityPanel groups={[]} sessionId={session.id} ongoing modelLabel={outputLabel} startedAt={timeline[latestUserIndex]?.timestamp}/>}</> : isMain ? <CompanionWelcome onPick={text => { setPrompt(text); requestAnimationFrame(() => composerTextarea.current?.focus()); }}/> : <div className="ui-empty-state flex flex-col items-center justify-center text-center"><div className="grid h-12 w-12 place-items-center rounded-2xl border border-zinc-200/80 bg-white/80 text-zinc-600 shadow-[0_3px_12px_rgba(24,24,27,.05)]"><MessageSquare size={19}/></div><p className="mt-5 text-[12px] font-medium tracking-[.08em] text-zinc-400">{L("工作区已就绪", "Workspace Ready")}</p><h2 className="mt-1.5 text-[18px] font-semibold tracking-tight text-zinc-800">{L("从一个问题开始", "Start with a question")}</h2><p className="mt-2 max-w-xs leading-5 text-xs text-zinc-500">{L("让 Agent 检查代码、实现改动或讲解当前项目。", "Ask the Agent to inspect code, implement changes, or explain this project.")}</p><div className="mt-6 flex max-w-sm flex-wrap justify-center gap-2">{getSessionStarterPrompts(locale).map(suggestion => <button key={suggestion.id} type="button" onClick={() => { if (composerTextarea.current) composerTextarea.current.setValue(suggestion.prompt); else setPrompt(suggestion.prompt); requestAnimationFrame(() => composerTextarea.current?.focus()); }} className="rounded-full border border-zinc-200/90 bg-white/75 px-3 py-1.5 text-[12px] text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-white hover:text-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50">{suggestion.label}</button>)}</div></div>}
         </div></div><ExitGate open={searchOpen} ms={150}><TimelineSearchBar inputRef={searchInputRef} query={searchQuery} hasQuery={Boolean(normalizeSearchQuery(searchQuery))} activeIndex={clampedSearchIndex} total={searchMatches.length} onQueryChange={next => { setSearchQuery(next); setSearchIndex(0); }} onNext={goToNextMatch} onPrev={goToPrevMatch} onClear={() => { setSearchQuery(''); setSearchIndex(0); }} onClose={closeTimelineSearch}/></ExitGate><ExitGate open={showScrollToBottom} ms={150}><div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center"><button type="button" onClick={timelineScroll.scrollToBottom} className="ui-fab-in ui-press pointer-events-auto grid h-8 w-8 place-items-center rounded-full border border-zinc-200 bg-white text-zinc-600 shadow-[0_6px_18px_rgba(0,0,0,.13)] hover:-translate-y-0.5 hover:border-zinc-300 hover:text-zinc-900 active:scale-95" aria-label={L("回到最新消息", "Jump to latest")}><ArrowDown size={15}/></button></div></ExitGate><SelectionQuotePopover containerRef={timelineScroll.containerRef} enabled={!session.archivedAt && !mainNeedsRestart} onQuote={handleQuoteReply}/></div>
-      {herdrBlocked && (
-        <div role="status" data-testid="herder-blocked-banner" className="border-t border-amber-200 bg-amber-50/85 px-4 py-2.5 text-[12px] text-amber-900">
-          <div className="mx-auto flex max-w-[760px] flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1.5 font-medium text-amber-900">
-              <Terminal size={13} className="shrink-0 text-amber-700"/>
-              <span>{L("Herdr 终端等待交互输入", "Herdr terminal awaiting input")}</span>
-            </span>
-            {session.engineMeta?.blockedReason && (
-              <span className="min-w-0 flex-1 truncate font-mono text-[11.5px] text-amber-800">{session.engineMeta.blockedReason}</span>
-            )}
-            <div className="ml-auto flex flex-wrap items-center gap-1">
-              {([
-                { label: '↑', keys: ['up'] },
-                { label: '↓', keys: ['down'] },
-                { label: 'Enter', keys: ['enter'] },
-                { label: 'y', keys: ['y', 'enter'] },
-                { label: 'n', keys: ['n', 'enter'] },
-                { label: 'Esc', keys: ['esc'] },
-                { label: 'Ctrl+C', keys: ['ctrl+c'] }
-              ] as const).map(item => (
-                <button
-                  key={item.label}
-                  type="button"
-                  disabled={Boolean(sendingHerderKey)}
-                  onClick={() => void handleSendHerderKeys([...item.keys])}
-                  className="inline-flex h-6 items-center rounded border border-amber-300 bg-white px-2 font-mono text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-100/70 disabled:opacity-50"
-                >
-                  {item.label}
-                </button>
-              ))}
-              {!secondary && onOpenTerminal && (
-                <button
-                  type="button"
-                  onClick={onOpenTerminal}
-                  className="inline-flex h-6 items-center gap-1 rounded border border-zinc-300 bg-white px-2 text-[11px] font-medium text-zinc-800 transition-colors hover:bg-zinc-50"
-                >
-                  <Terminal size={11}/>
-                  <span>{L("打开实时终端", "Live Terminal")}</span>
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-      )}
       {!session.archivedAt && prompt.length > MAX_DRAFT_CHARS && <div role="status" className="border-t border-amber-200 bg-amber-50 px-4 py-2 text-center text-[12px] text-amber-700">{L("草稿超过", "Draft exceeds ")} {MAX_DRAFT_CHARS.toLocaleString()}  {L("字符，超出部分不会保存，刷新后会丢失。", " chars; the excess will not be saved across refresh.")}</div>}
       {session.archivedAt || mainNeedsRestart
         ? mainNeedsRestart

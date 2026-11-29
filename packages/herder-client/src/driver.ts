@@ -74,6 +74,7 @@ interface ActiveTurnContext {
   lastActivityAtMs: number;
   promptSubmitted: boolean;
   sawWorking: boolean;
+  syncedBlockedMeta?: boolean;
   initialCompletionSeq?: number;
   sidecarEmittedText: boolean;
   openSidecarToolIds: Set<string>;
@@ -110,10 +111,10 @@ function extractBlockedPanePreview(snapshot?: string): string | undefined {
 }
 
 const PANE_SHELL_BLOCKED_PATTERNS: ReadonlyArray<{ re: RegExp; reason: string }> = [
-  { re: /\bLogin to TRAE CLI\b|\bSign in to\b|\bPaste your TRAE\b/i, reason: 'Trae CLI 等待登录认证（可在实时终端完成登录）' },
-  { re: /\bDo you trust this (?:folder|workspace|directory)\b/i, reason: 'CLI 等待目录信任确认（可发送 Enter 放行或打开实时终端）' },
-  { re: /\b(?:Waiting for user confirmation|Approve tool call|Allow (?:running|editing|creating|executing))\b/i, reason: 'CLI 等待权限审批确认（可发送 y / Enter 放行）' },
-  { re: /\[(?:y\/n|Y\/n|y\/N)\]\s*$/m, reason: 'CLI 等待 y/N 交互确认' }
+  { re: /\bLogin to TRAE CLI\b|\bSign in to\b|\bPaste your TRAE\b/i, reason: 'CLI requires sign-in in Live Terminal' },
+  { re: /\bDo you trust this (?:folder|workspace|directory)\b/i, reason: 'Workspace trust confirmation required' },
+  { re: /\b(?:Waiting for user confirmation|Approve tool call|Allow (?:running|editing|creating|executing))\b/i, reason: 'Permission confirmation required' },
+  { re: /\[(?:y\/n|Y\/n|y\/N)\]\s*$/m, reason: 'Interactive confirmation required' }
 ];
 
 function isActiveSpinnerVisible(snapshot: string): boolean {
@@ -177,6 +178,7 @@ export class HerdrAgentDriver {
   private sidecarChain: Promise<void> = Promise.resolve();
   private excludedSidecarFiles?: Set<string>;
   private readonly unblockWaiters = new Set<() => void>();
+  private paneShellBlockedTimer?: ReturnType<typeof setInterval>;
   private systemPromptFilePath?: string;
   private readonly transcriptRegistry: TranscriptReaderRegistry;
   private readonly pollIntervalMs: number;
@@ -851,6 +853,41 @@ export class HerdrAgentDriver {
     turn.idleConfirmTimer.unref?.();
   }
 
+  private clearPaneShellBlockedWatcher(): void {
+    if (this.paneShellBlockedTimer) {
+      clearInterval(this.paneShellBlockedTimer);
+      this.paneShellBlockedTimer = undefined;
+    }
+  }
+
+  private ensurePaneShellBlockedWatcher(): void {
+    if (this.paneShellBlockedTimer || this.stopped || !this.isPaneShellMode()) return;
+    let checking = false;
+    this.paneShellBlockedTimer = setInterval(() => {
+      if (checking || this.stopped || !this.meta.blocked || !this.client || this.activeTurn) {
+        if (this.stopped || !this.meta.blocked) this.clearPaneShellBlockedWatcher();
+        return;
+      }
+      checking = true;
+      void this.readCurrentPaneText()
+        .then(text => {
+          if (this.stopped || !this.meta.blocked) {
+            this.clearPaneShellBlockedWatcher();
+            return;
+          }
+          if (!detectPaneShellBlockedReason(text)) {
+            this.clearPaneShellBlockedWatcher();
+            this.activeBlockedPermissionId = undefined;
+            this.emitMeta({ blocked: false, blockedReason: undefined });
+            this.notifyUnblockWaiters();
+          }
+        })
+        .catch(() => undefined)
+        .finally(() => { checking = false; });
+    }, this.pollIntervalMs);
+    this.paneShellBlockedTimer.unref?.();
+  }
+
   private handleAgentStatusUpdate(status: HerdrAgentStatus, info?: HerdrAgentInfo): void {
     if (info?.agent_session?.value && info.agent_session.value !== this.meta.nativeSessionId) {
       this.emitMeta({ nativeSessionId: info.agent_session.value });
@@ -871,9 +908,12 @@ export class HerdrAgentDriver {
       if (!this.activeBlockedPermissionId && this.lastKeysSentAtMs > 0 && Date.now() - this.lastKeysSentAtMs < 1_500) {
         return;
       }
-      const reason = info?.state_labels?.blocked ?? 'Agent 等待终端交互确认（可在实时终端放行或发送快捷按键）';
+      const reason = info?.state_labels?.blocked ?? 'Waiting for interactive terminal confirmation';
       const wasBlocked = Boolean(this.meta.blocked);
       this.emitMeta({ blocked: true, blockedReason: reason });
+      if (this.isPaneShellMode()) {
+        this.ensurePaneShellBlockedWatcher();
+      }
       if (!this.activeBlockedPermissionId) {
         const permId = `herdr_blocked_${randomUUID().slice(0, 8)}`;
         this.activeBlockedPermissionId = permId;
@@ -883,10 +923,9 @@ export class HerdrAgentDriver {
           status: 'pending',
           source: 'herder_blocked',
           paneId: this.meta.paneId,
-          quickKeys: ['up', 'down', 'enter', 'y', 'n', 'esc'],
           options: [
-            { id: 'approve', label: '发送 Enter 放行', kind: 'allow_once' },
-            { id: 'reject', label: '发送 Esc 取消', kind: 'reject_once' }
+            { id: 'approve', label: 'Approve', kind: 'allow_once' },
+            { id: 'reject', label: 'Cancel', kind: 'reject_once' }
           ]
         };
         const syncPreview = extractBlockedPanePreview(this.activeTurn?.lastPolledSnapshot);
@@ -907,8 +946,9 @@ export class HerdrAgentDriver {
             })
             .catch(() => undefined);
         }
-      } else if (wasBlocked && this.activeTurn && !this.activeTurn.promptSubmitted) {
-        // Re-sync blocked metadata after runTask switched session state to 'thinking'
+      } else if (wasBlocked && this.activeTurn && !this.activeTurn.promptSubmitted && !this.activeTurn.syncedBlockedMeta) {
+        // Re-sync blocked metadata once per turn after runTask switched session state to 'thinking'
+        this.activeTurn.syncedBlockedMeta = true;
         this.options.onEvent({ type: 'engine_meta', data: { ...this.meta, blocked: true, blockedReason: reason } });
       }
       return;
@@ -1100,7 +1140,18 @@ export class HerdrAgentDriver {
         pollBusy = true;
         try {
           if (this.isPaneShellMode()) {
-            if (!turn.promptSubmitted) return;
+            if (!turn.promptSubmitted) {
+              if (this.meta.blocked) {
+                const currentText = await this.readCurrentPaneText();
+                if (!detectPaneShellBlockedReason(currentText)) {
+                  this.clearPaneShellBlockedWatcher();
+                  this.activeBlockedPermissionId = undefined;
+                  this.emitMeta({ blocked: false, blockedReason: undefined });
+                  this.notifyUnblockWaiters();
+                }
+              }
+              return;
+            }
             const sidecarCount = await this.pollSidecar(turn);
             const currentText = await this.readCurrentPaneText();
             const delta = diffTerminalSnapshot(turn.lastPolledSnapshot, currentText);
@@ -1129,8 +1180,10 @@ export class HerdrAgentDriver {
               return;
             }
             if (this.meta.blocked) {
+              this.clearPaneShellBlockedWatcher();
               this.activeBlockedPermissionId = undefined;
               this.emitMeta({ blocked: false, blockedReason: undefined });
+              this.notifyUnblockWaiters();
             }
             const busy = isActiveSpinnerVisible(currentText) || turn.openSidecarToolIds.size > 0;
             if (busy) {
@@ -1198,7 +1251,7 @@ export class HerdrAgentDriver {
           const paneId = this.meta.paneId;
           if (!paneId) throw new Error('Herdr shell pane is not initialized');
           const initialBlocked = this.meta.blocked
-            ? (this.meta.blockedReason ?? 'CLI 等待终端交互确认')
+            ? (this.meta.blockedReason ?? 'Waiting for interactive terminal confirmation')
             : detectPaneShellBlockedReason(turn.baselineSnapshot);
           if (initialBlocked) {
             this.handleAgentStatusUpdate('blocked', {
@@ -1311,7 +1364,7 @@ export class HerdrAgentDriver {
       // Refresh blocked terminal preview after menu navigation (e.g. moving cursor from "No, exit" to "Yes, trust")
       if (this.meta.blocked && this.activeBlockedPermissionId) {
         const permId = this.activeBlockedPermissionId;
-        const reason = this.meta.blockedReason ?? 'Agent 等待终端交互确认（可在实时终端放行或发送快捷按键）';
+        const reason = this.meta.blockedReason ?? 'Waiting for interactive terminal confirmation';
         void new Promise(r => setTimeout(r, 120))
           .then(() => this.readCurrentPaneText())
           .then(text => {
@@ -1326,11 +1379,10 @@ export class HerdrAgentDriver {
                 status: 'pending',
                 source: 'herder_blocked',
                 paneId: this.meta.paneId,
-                quickKeys: ['up', 'down', 'enter', 'y', 'n', 'esc'],
                 preview,
                 options: [
-                  { id: 'approve', label: '发送 Enter 放行', kind: 'allow_once' },
-                  { id: 'reject', label: '发送 Esc 取消', kind: 'reject_once' }
+                  { id: 'approve', label: 'Approve', kind: 'allow_once' },
+                  { id: 'reject', label: 'Cancel', kind: 'reject_once' }
                 ]
               }
             });
@@ -1340,6 +1392,7 @@ export class HerdrAgentDriver {
       return;
     }
     if (this.meta.blocked) {
+      this.clearPaneShellBlockedWatcher();
       this.activeBlockedPermissionId = undefined;
       this.emitMeta({ blocked: false, blockedReason: undefined });
     }
@@ -1434,6 +1487,7 @@ export class HerdrAgentDriver {
   async stop(options?: { discardSession?: boolean }): Promise<void> {
     this.stopped = true;
     this.started = false;
+    this.clearPaneShellBlockedWatcher();
     this.notifyUnblockWaiters();
     if (this.activeTurn) {
       const turn = this.activeTurn;

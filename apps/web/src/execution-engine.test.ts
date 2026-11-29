@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -6,7 +7,9 @@ import { resolveEngineCapabilities } from '@agent-dock/agent-dock-shared';
 import type { Agent, DockEvent, ExecutionEngineOverview } from './api';
 import { DraftHerdrInstallBanner } from './DraftComposer';
 import { ExecutionEnginePanel } from './ExecutionEnginePanel';
+import { createHerderAutoTakeoverState, evaluateHerderAutoTakeover } from './herder-blocked-ux';
 import { SessionUsagePopoverBody } from './SessionAgentUsagePopover';
+import { useDockStore } from './store';
 import { ActivityPanel, TimelineItem } from './TimelineItems';
 import { buildActivitySteps, buildTimeline, buildTimelineSections } from './timeline';
 import { I18nProvider, resetLocaleForTest, setLocalePreference } from './i18n';
@@ -134,14 +137,36 @@ describe('Execution Engine timeline & degradation UI', () => {
     }
   });
 
-  it('renders RawTerminalStep and Herdr blocked PermissionCard cleanly in both zh-CN and en-US', () => {
+  it('renders minimalist Herdr blocked card (zero simulated keys), switches CTA when live terminal is active, and flips to clean green Resolved state in both zh-CN and en-US', () => {
     const rawEvent: DockEvent = {
       id: 'rt1', sequence: 2, type: 'raw_terminal', timestamp: '2026-11-28T10:00:01.000Z',
       data: { source: 'herder', text: '\u001b[36mRunning tests...\u001b[0m\nPASS 4/4' }
     };
     const blockedEvent: DockEvent = {
       id: 'perm1', sequence: 3, type: 'permission_request', timestamp: '2026-11-28T10:00:02.000Z',
-      data: { id: 'p1', source: 'herder_blocked', status: 'pending', title: 'Allow running rm -rf dist? [y/N]' }
+      data: {
+        id: 'p1',
+        source: 'herder_blocked',
+        status: 'pending',
+        title: 'Do you trust this folder?',
+        preview: '──────────────────────\n  Do you trust this folder?\n  /tmp/demo-project\n  ❯ 1. Yes, proceed\n    2. No, exit'
+      }
+    };
+    const resolvedEvent: DockEvent = {
+      ...blockedEvent,
+      id: 'perm1_done',
+      sequence: 4,
+      data: { ...blockedEvent.data, status: 'approved' }
+    };
+    const legacyZhFallbackEvent: DockEvent = {
+      id: 'perm2', sequence: 5, type: 'permission_request', timestamp: '2026-11-28T10:00:05.000Z',
+      data: {
+        id: 'p2',
+        source: 'herder_blocked',
+        status: 'pending',
+        title: 'Agent 等待终端交互确认（可在实时终端放行或发送快捷按键）',
+        preview: '✨ Update available! 0.117.0 -> 0.118.0\n› 1. Update now\n  2. Skip'
+      }
     };
 
     const groups = [{
@@ -149,6 +174,7 @@ describe('Execution Engine timeline & degradation UI', () => {
       events: [rawEvent], startedAt: ''
     }];
 
+    // 1. zh-CN pending (terminal closed -> single primary button "在实时终端中处理", zero simulated keystroke buttons)
     setLocalePreference('zh-CN');
     const zhHtml = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'zh-CN' },
@@ -160,18 +186,56 @@ describe('Execution Engine timeline & degradation UI', () => {
           createElement(TimelineItem, {
             event: blockedEvent, sessionId: 's1',
             onOpenLiveTerminal: () => {},
-            onSendHerderKeys: () => {}
+            liveTerminalActive: false
           })
         )
       )
     );
     expect(zhHtml).toContain('实时终端输出');
     expect(zhHtml).toContain('Herdr PTY');
-    expect(zhHtml).toContain('终端等待交互确认（Herdr）');
-    expect(zhHtml).toContain('Enter');
-    expect(zhHtml).toContain('Ctrl+C');
-    expect(zhHtml).toContain('打开实时终端');
+    expect(zhHtml).toContain('终端等待目录信任确认');
+    expect(zhHtml).toContain('等待处理');
+    expect(zhHtml).toContain('data-herder-blocked-preview=""');
+    expect(zhHtml).toContain('❯ 1. Yes, proceed');
+    expect(zhHtml).toContain('在实时终端中处理');
+    expect(zhHtml).not.toContain('>Ctrl+C<');
+    expect(zhHtml).not.toContain('>Esc<');
+    expect(zhHtml).not.toContain('>Enter<');
+    expect(zhHtml).not.toContain('>↑<');
+    expect(zhHtml).not.toContain('>↓<');
+    expect(zhHtml).not.toContain('快捷按键');
 
+    // 2. zh-CN pending with right Agent PTY already open -> button switches cleanly to "聚焦实时终端"
+    const zhActiveHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TimelineItem, {
+          event: blockedEvent, sessionId: 's1',
+          onOpenLiveTerminal: () => {},
+          liveTerminalActive: true
+        })
+      )
+    );
+    expect(zhActiveHtml).toContain('聚焦实时终端');
+    expect(zhActiveHtml).toContain('data-live-terminal-active="true"');
+    expect(zhActiveHtml).toContain('右侧实时终端已连接');
+
+    // 3. zh-CN resolved -> clean green "已处理", zero amber classes, zero buttons
+    const zhResolvedHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TimelineItem, {
+          event: resolvedEvent, sessionId: 's1',
+          onOpenLiveTerminal: () => {},
+          liveTerminalActive: true
+        })
+      )
+    );
+    expect(zhResolvedHtml).toContain('data-herder-blocked-status="resolved"');
+    expect(zhResolvedHtml).toContain('已处理');
+    expect(zhResolvedHtml).toContain('border-emerald-200');
+    expect(zhResolvedHtml).not.toContain('border-amber-200');
+    expect(zhResolvedHtml).not.toContain('<button');
+
+    // 4. en-US pending, active, resolved, and legacy Chinese fallback title -> zero CJK leaks
     setLocalePreference('en-US');
     const enHtml = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'en-US' },
@@ -183,15 +247,95 @@ describe('Execution Engine timeline & degradation UI', () => {
           createElement(TimelineItem, {
             event: blockedEvent, sessionId: 's1',
             onOpenLiveTerminal: () => {},
-            onSendHerderKeys: () => {}
+            liveTerminalActive: false
+          }),
+          createElement(TimelineItem, {
+            event: legacyZhFallbackEvent, sessionId: 's1',
+            onOpenLiveTerminal: () => {},
+            liveTerminalActive: true
+          }),
+          createElement(TimelineItem, {
+            event: resolvedEvent, sessionId: 's1',
+            onOpenLiveTerminal: () => {},
+            liveTerminalActive: true
           })
         )
       )
     );
     expect(enHtml).toContain('Live Terminal Output');
-    expect(enHtml).toContain('Terminal Awaiting Input (Herdr)');
+    expect(enHtml).toContain('Terminal Awaiting Workspace Trust');
     expect(enHtml).toContain('Open Live Terminal');
+    expect(enHtml).toContain('CLI Update Prompt in Terminal');
+    expect(enHtml).toContain('Focus Live Terminal');
+    expect(enHtml).toContain('Resolved');
+    expect(enHtml).not.toContain('>Ctrl+C<');
+    expect(enHtml).not.toContain('>Enter<');
     expect(enHtml.match(/[\u4e00-\u9fff]+/g)).toBeNull();
+
+    // 5. Source guard: neither SessionPane nor TimelineItems retains simulated keystroke buttons or the duplicate sticky banner
+    const sessionPaneSrc = readFileSync(new URL('./SessionPane.tsx', import.meta.url), 'utf8');
+    const timelineItemsSrc = readFileSync(new URL('./TimelineItems.tsx', import.meta.url), 'utf8');
+    expect(sessionPaneSrc).not.toContain('herder-blocked-banner');
+    expect(sessionPaneSrc).not.toContain('sendHerderKeys');
+    expect(timelineItemsSrc).not.toContain('HERDER_QUICK_KEYS');
+    expect(timelineItemsSrc).not.toContain('onSendHerderKeys');
+  });
+
+  it('auto-opens Live Terminal calmly on desktop once per blocked episode, respects dismissal/mobile, and focuses via store', () => {
+    const state = createHerderAutoTakeoverState();
+
+    // Mobile (< 1024px) never auto-opens
+    expect(evaluateHerderAutoTakeover(state, {
+      sessionId: 's1', blocked: true, blockedEventId: 'p1', isDesktop: false
+    })).toBe('noop');
+
+    // Desktop (>= 1024px) auto-opens once when blocked metadata arrives
+    expect(evaluateHerderAutoTakeover(state, {
+      sessionId: 's1', blocked: true, blockedEventId: undefined, isDesktop: true
+    })).toBe('open');
+
+    // Arriving permission_request ID for the same continuous block does NOT double-open
+    expect(evaluateHerderAutoTakeover(state, {
+      sessionId: 's1', blocked: true, blockedEventId: 'p1', isDesktop: true
+    })).toBe('noop');
+
+    // User manually dismisses terminal / switches away and returns while p1 is still pending -> stays dismissed
+    expect(evaluateHerderAutoTakeover(state, {
+      sessionId: 's1', blocked: true, blockedEventId: 'p1', isDesktop: true
+    })).toBe('noop');
+
+    // Back-to-back strictly new blocked prompt p2 -> auto-opens cleanly
+    expect(evaluateHerderAutoTakeover(state, {
+      sessionId: 's1', blocked: true, blockedEventId: 'p2', isDesktop: true
+    })).toBe('open');
+
+    // Unblock clears active stretch (without forcibly closing user's terminal)
+    expect(evaluateHerderAutoTakeover(state, {
+      sessionId: 's1', blocked: false, blockedEventId: undefined, isDesktop: true
+    })).toBe('noop');
+
+    // Subsequent new blocked prompt p3 after unblock -> auto-opens cleanly again
+    expect(evaluateHerderAutoTakeover(state, {
+      sessionId: 's1', blocked: true, blockedEventId: 'p3', isDesktop: true
+    })).toBe('open');
+
+    // Store openLiveTerminal opens terminal tab, sets paneOpen, and increments terminalFocusNonce on repeat focus
+    useDockStore.setState({ primarySessionId: 's1', tabs: [], paneViews: {}, paneOpen: false, activeTabId: undefined, terminalModes: {} });
+    useDockStore.getState().openLiveTerminal('s1', 's1');
+    let snap = useDockStore.getState();
+    expect(snap.paneOpen).toBe(true);
+    expect(snap.activeTabId).toBe('terminal:s1');
+    expect(snap.tabs.find(t => t.id === 'terminal:s1')?.terminalFocusNonce).toBe(1);
+
+    useDockStore.getState().openLiveTerminal('s1', 's1');
+    snap = useDockStore.getState();
+    expect(snap.tabs.filter(t => t.id === 'terminal:s1')).toHaveLength(1);
+    expect(snap.tabs.find(t => t.id === 'terminal:s1')?.terminalFocusNonce).toBe(2);
+
+    useDockStore.getState().setTerminalMode('s1', 'agent');
+    expect(useDockStore.getState().terminalModes['s1']).toBe('agent');
+    useDockStore.getState().setTerminalMode('s1', 'shell');
+    expect(useDockStore.getState().terminalModes['s1']).toBe('shell');
   });
 
   it('renders ExecutionEnginePanel with zero CJK leaks in en-US and full controls in zh-CN', () => {
