@@ -8,9 +8,18 @@ import type {
   ConfirmActionSpec,
   DeclarativeInteractionField,
   DeclarativeOutputPluginInteractionPayload,
+  EngineCapabilities,
+  ExecutionEngineDescriptor,
+  ExecutionEngineId,
+  ExecutionEngineOverview,
+  ExecutionEngineSettings,
+  HerdrCliSupportInfo,
+  HerdrEngineSettings,
+  HerdrProbeStatus,
   OutputPluginCatalogItem,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
+  SessionEngineMeta,
   BoardActor,
   BoardColumnColor,
   BoardColumnRecord,
@@ -63,9 +72,18 @@ export type {
   ConfirmActionSpec,
   DeclarativeInteractionField,
   DeclarativeOutputPluginInteractionPayload,
+  EngineCapabilities,
+  ExecutionEngineDescriptor,
+  ExecutionEngineId,
+  ExecutionEngineOverview,
+  ExecutionEngineSettings,
+  HerdrCliSupportInfo,
+  HerdrEngineSettings,
+  HerdrProbeStatus,
   OutputPluginCatalogItem,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
+  SessionEngineMeta,
   BoardActor,
   BoardColumnColor,
   BoardColumnRecord,
@@ -154,6 +172,7 @@ export type Agent = {
   command: string;
   args: string[];
   protocol: Protocol;
+  engine?: ExecutionEngineId;
   model?: string;
   extraModels?: string[];
   reasoningEffort?: string;
@@ -402,7 +421,7 @@ export type LarkAvatarLoginState = 'idle' | 'starting' | 'waiting' | 'scanned' |
 export type LarkAvatarLoginSnapshot = { state: LarkAvatarLoginState; message: string; region: LarkAvatarRegion; qrContent?: string; attempt: number; expiresAt?: string };
 export type LarkAvatarInboxItem = { id: string; threadKey: string; chatId: string; chatType: string; chatName?: string; chatAvatarUrl?: string; senderId?: string; senderName?: string; senderAvatarUrl?: string; title: string; summary?: string; tier: 'action' | 'fyi' | 'noise'; state: 'new' | 'handled'; occurredAt: string; receivedAt: string };
 export type LarkAvatarDraft = { id: string; itemId?: string; threadKey?: string; target: string; replyRootId?: string; replyQuote?: boolean; replyThreadChat?: boolean; body: string; state: 'pending' | 'sent' | 'failed' | 'discarded'; sentMessageId?: string; attempts: number; lastError?: string; createdAt: string; updatedAt: string; sentAt?: string };
-export type Session = { id: string; agentId: string; state: string; interruptIntent?: 'user' | 'agent_cancelled' | 'daemon_restart'; error?: string; cwd: string; model?: string; reasoningEffort?: string; permissionMode?: 'full-trust'; source?: string; sourceId?: string; sshHost?: string; archivedAt?: string; runId: string; createdAt: string; updatedAt: string; /** 最后一次对话时间；旧数据为空，排序需回退 updatedAt。 */ lastMessageAt?: string | null; systemPrompt?: string; title?: string; titleSource?: 'user' | 'agent' | 'prompt'; customTitle?: string | null; agentTitle?: string | null; /** 非空即置顶；只影响「时间」视图。 */ pinnedAt?: string | null; /** 会话级 XML 询问卡片覆写：null/undefined = 跟随全局默认（向后兼容）。 */ askUserQuestionEnabled?: boolean | null; /** 会话级纯 XML 交互插件覆写映射：缺失或 null = 跟随全局默认。 */ outputPlugins?: Record<string, boolean | null> };
+export type Session = { id: string; agentId: string; state: string; interruptIntent?: 'user' | 'agent_cancelled' | 'daemon_restart'; error?: string; cwd: string; model?: string; reasoningEffort?: string; permissionMode?: 'full-trust'; source?: string; sourceId?: string; sshHost?: string; archivedAt?: string; protocol?: Exclude<Protocol, 'auto'>; engine?: ExecutionEngineId; engineMeta?: SessionEngineMeta | null; engineCapabilities?: EngineCapabilities; runId: string; createdAt: string; updatedAt: string; /** 最后一次对话时间；旧数据为空，排序需回退 updatedAt。 */ lastMessageAt?: string | null; systemPrompt?: string; title?: string; titleSource?: 'user' | 'agent' | 'prompt'; customTitle?: string | null; agentTitle?: string | null; /** 非空即置顶；只影响「时间」视图。 */ pinnedAt?: string | null; /** 会话级 XML 询问卡片覆写：null/undefined = 跟随全局默认（向后兼容）。 */ askUserQuestionEnabled?: boolean | null; /** 会话级纯 XML 交互插件覆写映射：缺失或 null = 跟随全局默认。 */ outputPlugins?: Record<string, boolean | null> };
 export type Project = { id: string; machineId?: string | null; name: string; cwd: string; pinnedAt?: string | null; exists: boolean; createdAt: string; updatedAt: string };
 export type RegisterProjectResult = { project: Project; created: boolean };
 export type AutostartStatus = { supported: boolean; enabled: boolean; reason?: string; plistPath?: string; entrypoint?: string };
@@ -932,10 +951,12 @@ const buildUsageQuery = (params?: UsageQueryParams, extra?: Record<string, strin
   return s ? `?${s}` : '';
 };
 
-const agentModelsUrl = (id: string, model?: string, refresh = false, sshHost?: string) => {  const query = new URLSearchParams();
+const agentModelsUrl = (id: string, model?: string, refresh = false, sshHost?: string, engine?: ExecutionEngineId) => {
+  const query = new URLSearchParams();
   if (model) query.set('model', model);
   if (refresh) query.set('refresh', '1');
   if (sshHost) query.set('sshHost', sshHost);
+  if (engine) query.set('engine', engine);
   const suffix = query.toString();
   return `/api/agents/${id}/models${suffix ? `?${suffix}` : ''}`;
 };
@@ -1010,7 +1031,7 @@ export const api = {
     })();
     return () => controller.abort();
   },
-  agentModels: (id: string, model?: string, refresh = false, sshHost?: string) => json<AgentModelsResult>(agentModelsUrl(id, model, refresh, sshHost)), sessions: () => json<Session[]>('/api/sessions'), projects: () => json<Project[]>('/api/projects'), importProject: (path: string) => json<RegisterProjectResult>('/api/projects', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path }) }), setProjectPinned: (cwd: string, pinned: boolean) => json<Project>('/api/projects/pin', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cwd, pinned }) }), setSessionPinned: (id: string, pinned: boolean) => json<Session>(`/api/sessions/${id}/pin`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pinned }) }), events: (id: string, after?: number) => json<DockEvent[]>(`/api/sessions/${id}/events?compact=thinking${after ? `&after=${after}` : ''}`), rawEvents: (id: string, before?: number) => json<DockEvent[]>(`/api/sessions/${id}/events?limit=200${before ? `&before=${before}` : ''}`), tasks: (id: string) => json<Task[]>(`/api/sessions/${id}/tasks`), sessionRecord: (id: string) => json<SessionRecord>(`/api/sessions/${id}/record`),
+  agentModels: (id: string, model?: string, refresh = false, sshHost?: string, engine?: ExecutionEngineId) => json<AgentModelsResult>(agentModelsUrl(id, model, refresh, sshHost, engine)), sessions: () => json<Session[]>('/api/sessions'), projects: () => json<Project[]>('/api/projects'), importProject: (path: string) => json<RegisterProjectResult>('/api/projects', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path }) }), setProjectPinned: (cwd: string, pinned: boolean) => json<Project>('/api/projects/pin', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cwd, pinned }) }), setSessionPinned: (id: string, pinned: boolean) => json<Session>(`/api/sessions/${id}/pin`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pinned }) }), events: (id: string, after?: number) => json<DockEvent[]>(`/api/sessions/${id}/events?compact=thinking${after ? `&after=${after}` : ''}`), rawEvents: (id: string, before?: number) => json<DockEvent[]>(`/api/sessions/${id}/events?limit=200${before ? `&before=${before}` : ''}`), tasks: (id: string) => json<Task[]>(`/api/sessions/${id}/tasks`), sessionRecord: (id: string) => json<SessionRecord>(`/api/sessions/${id}/record`),
   /** 轮次锚点图：只回边界与过程条数，不回事件体。面板整个生命周期只请求一次。 */
   sessionTurns: (id: string) => json<{ turns: TurnRange[] }>(`/api/sessions/${id}/turns`),
   /** 单轮事件体（已合并分片）。带上 after/before 可以免掉服务端那一次锚点扫描。 */
@@ -1332,5 +1353,15 @@ export const api = {
     json<{ record: TaskRecoveryRecord; alreadyDecided: boolean; dispatchedTaskId?: string }>(
       `/api/sessions/${encodeURIComponent(id)}/recoveries/${encodeURIComponent(recoveryId)}/decide`,
       { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ decision }) }
-    )
+    ),
+
+  // ---- 双执行引擎（ACPX / Herdr） ----
+  executionEngines: (refresh = false) =>
+    json<ExecutionEngineOverview>(`/api/execution-engines${refresh ? '?refresh=1' : ''}`, undefined, true),
+  updateExecutionEngines: (body: { defaultEngine?: ExecutionEngineId; herder?: Partial<HerdrEngineSettings> }) =>
+    json<ExecutionEngineOverview>('/api/execution-engines', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  probeHerder: () =>
+    json<{ herderStatus: HerdrProbeStatus; supportedClis: HerdrCliSupportInfo[] }>('/api/execution-engines/herder/probe', { method: 'POST' }),
+  sendHerderKeys: (sessionId: string, keys: string[]) =>
+    json<{ ok: true; keys: string[] }>(`/api/sessions/${encodeURIComponent(sessionId)}/herder/keys`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ keys }) })
 };

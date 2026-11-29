@@ -17,7 +17,7 @@ import {
   type TaskRecoveryRecord
 } from '@agent-dock/agent-dock-shared';
 import { Spinner } from './Loaders';
-import { buildActivitySteps, thinkingTitle, EMOJI_TRIGGER_ORIGIN, eventRenderSignature, groupRenderSignature, type ActivityStep, type TimelineActivityGroup, type TimelineEvent } from './timeline';
+import { buildActivitySteps, thinkingTitle, EMOJI_TRIGGER_ORIGIN, eventRenderSignature, groupRenderSignature, sanitizeTerminalPreviewText, type ActivityStep, type TimelineActivityGroup, type TimelineEvent } from './timeline';
 import { extractBubbleInjection, type BubbleInjection } from './bubble-injection';
 import { MarkdownContent } from './MarkdownContent';
 import { AssistantMarkdown, ThinkingMarkdown } from './TypewriterText';
@@ -226,6 +226,69 @@ const ThinkingStep = memo(function ThinkingStep({ event, live, replay, sessionId
   && prev.forceOpen === next.forceOpen && prev.stepId === next.stepId
   && eventRenderSignature(prev.event) === eventRenderSignature(next.event));
 
+const ANSI_ESCAPE_RE = /(?:\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_])/g;
+
+function stripAnsiForPreview(text: string): string {
+  return text.replace(ANSI_ESCAPE_RE, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+const RawTerminalStep = memo(function RawTerminalStep({
+  event,
+  live,
+  forceOpen = false,
+  stepId,
+  onOpenLiveTerminal
+}: {
+  event: TimelineEvent;
+  live: boolean;
+  forceOpen?: boolean;
+  stepId?: string;
+  onOpenLiveTerminal?(): void;
+}) {
+  const L = useBi();
+  const cleanText = useMemo(() => {
+    const raw = typeof event.data.text === 'string' ? event.data.text : '';
+    const sanitized = sanitizeTerminalPreviewText(raw);
+    return sanitized || stripAnsiForPreview(raw).trim();
+  }, [event.data.text]);
+  const lines = useMemo(() => cleanText.split('\n').filter(line => line.trim().length > 0), [cleanText]);
+  const lastLine = lines.at(-1)?.trim();
+  const meta = <>
+    <span>{L(`${lines.length} 行`, `${lines.length} lines`)}</span>
+    {event.data.source === 'herder' && <><span className="mx-1 text-zinc-300">·</span><span>Herdr PTY</span></>}
+  </>;
+  return <StepDisclosure
+    icon={<Terminal size={15}/>}
+    running={live}
+    forceOpen={forceOpen}
+    stepId={stepId}
+    title={live ? L("实时终端输出", "Live Terminal Output") : L("终端输出", "Terminal Output")}
+    subtitle={lastLine}
+    meta={meta}
+  >
+    <div className="space-y-1.5 py-1" data-herder-terminal-step="">
+      <CommandOutput text={cleanText}/>
+      {onOpenLiveTerminal && (
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <span className="text-[11px] text-zinc-400">
+            {L("展示已降级为终端文本；如需完整 TUI 交互请附着实时终端。", "Degraded terminal preview; attach to live terminal for full TUI interaction.")}
+          </span>
+          <button
+            type="button"
+            onClick={onOpenLiveTerminal}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-1 text-[11.5px] font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
+          >
+            <Terminal size={12}/>
+            <span>{L("打开实时终端", "Open Live Terminal")}</span>
+          </button>
+        </div>
+      )}
+    </div>
+  </StepDisclosure>;
+}, (prev, next) => prev.live === next.live && prev.forceOpen === next.forceOpen && prev.stepId === next.stepId
+  && prev.onOpenLiveTerminal === next.onOpenLiveTerminal
+  && eventRenderSignature(prev.event) === eventRenderSignature(next.event));
+
 function resolveEffectivePluginIds(
   enabledOutputPluginIds: ReadonlySet<string> | undefined,
   askUserQuestionXmlEnabled: boolean
@@ -243,7 +306,7 @@ function sameStringSet(a?: ReadonlySet<string>, b?: ReadonlySet<string>): boolea
   return true;
 }
 
-function ActivitySteps({ steps, ongoing, replay, sessionId, activeStepId, askUserQuestionXmlEnabled = true, outputPluginRegistry = defaultOutputPluginRegistry, enabledOutputPluginIds, reservePending = false, pending = false, pendingLabel }: { steps: ActivityStep[]; ongoing: boolean; replay: boolean; sessionId: string | undefined; activeStepId?: string; askUserQuestionXmlEnabled?: boolean; outputPluginRegistry?: OutputPluginRegistry; enabledOutputPluginIds?: ReadonlySet<string>; /** 留出「处理中」这一行的位置，即便此刻不显示。 */ reservePending?: boolean; pending?: boolean; pendingLabel?: string }) {
+function ActivitySteps({ steps, ongoing, replay, sessionId, activeStepId, askUserQuestionXmlEnabled = true, outputPluginRegistry = defaultOutputPluginRegistry, enabledOutputPluginIds, reservePending = false, pending = false, pendingLabel, onOpenLiveTerminal }: { steps: ActivityStep[]; ongoing: boolean; replay: boolean; sessionId: string | undefined; activeStepId?: string; askUserQuestionXmlEnabled?: boolean; outputPluginRegistry?: OutputPluginRegistry; enabledOutputPluginIds?: ReadonlySet<string>; /** 留出「处理中」这一行的位置，即便此刻不显示。 */ reservePending?: boolean; pending?: boolean; pendingLabel?: string; onOpenLiveTerminal?(): void }) {
   const last = steps.at(-1);
   const slot = reservePending || pending;
   const effectiveEnabledIds = resolveEffectivePluginIds(enabledOutputPluginIds, askUserQuestionXmlEnabled);
@@ -255,6 +318,7 @@ function ActivitySteps({ steps, ongoing, replay, sessionId, activeStepId, askUse
       const isLast = step === last;
       if (step.kind === 'thinking') return <ThinkingStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} event={step.event} live={ongoing && isLast} replay={replay} sessionId={sessionId}/>;
       if (step.kind === 'tools') return <ToolsStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} events={step.events}/>;
+      if (step.kind === 'terminal') return <RawTerminalStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} event={step.event} live={ongoing && isLast} onOpenLiveTerminal={onOpenLiveTerminal}/>;
       const streaming = ongoing && isLast;
       const rawText = step.event.data.text ?? '';
       if (effectiveEnabledIds.size > 0 && streaming) {
@@ -279,7 +343,7 @@ function ActivitySteps({ steps, ongoing, replay, sessionId, activeStepId, askUse
   </div>;
 }
 
-export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, replay = false, sessionId, hasAnswer = false, taskStatus = 'running', modelLabel, startedAt, completedAt, forceOpen = false, activeStepId, askUserQuestionXmlEnabled = true, outputPluginRegistry = defaultOutputPluginRegistry, enabledOutputPluginIds }: { groups: TimelineActivityGroup[]; ongoing: boolean; /** 首屏 payload 渲染出来的行：其中的流式文本不做重播动画。 */ replay?: boolean; sessionId: string | undefined; hasAnswer?: boolean; taskStatus?: string; modelLabel: string; startedAt?: string; completedAt?: string; forceOpen?: boolean; activeStepId?: string; askUserQuestionXmlEnabled?: boolean; outputPluginRegistry?: OutputPluginRegistry; enabledOutputPluginIds?: ReadonlySet<string> }) {
+export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, replay = false, sessionId, hasAnswer = false, taskStatus = 'running', modelLabel, startedAt, completedAt, forceOpen = false, activeStepId, askUserQuestionXmlEnabled = true, outputPluginRegistry = defaultOutputPluginRegistry, enabledOutputPluginIds, onOpenLiveTerminal }: { groups: TimelineActivityGroup[]; ongoing: boolean; /** 首屏 payload 渲染出来的行：其中的流式文本不做重播动画。 */ replay?: boolean; sessionId: string | undefined; hasAnswer?: boolean; taskStatus?: string; modelLabel: string; startedAt?: string; completedAt?: string; forceOpen?: boolean; activeStepId?: string; askUserQuestionXmlEnabled?: boolean; outputPluginRegistry?: OutputPluginRegistry; enabledOutputPluginIds?: ReadonlySet<string>; onOpenLiveTerminal?(): void }) {
   const L = useBi();
   const steps = useMemo(() => buildActivitySteps(groups), [groups]);
   const [open, setOpen] = useState(forceOpen);
@@ -305,7 +369,7 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
   if (ongoing) return <section aria-live="polite" aria-label={L(`${modelLabel} 执行过程`, `${modelLabel} trace`)} className="my-3">
     {/* 当前有思考/工具/正文在跑时，「处理中」占位行不显示；耗时挪到过程区右上角，仍然每秒刷新。 */}
     {!idle && elapsed && <div className="mb-1 flex justify-end pr-1 text-[11px] tabular-nums text-zinc-400">{L("已用时", "Elapsed")} {elapsed}</div>}
-    <ActivitySteps steps={steps} ongoing replay={replay} sessionId={sessionId} activeStepId={activeStepId} askUserQuestionXmlEnabled={askUserQuestionXmlEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} reservePending={reservePending} pending={idle} pendingLabel={L(`处理中${elapsed ? ` · ${elapsed}` : ''}`, `Running${elapsed ? ` · ${elapsed}` : ''}`)}/>
+    <ActivitySteps steps={steps} ongoing replay={replay} sessionId={sessionId} activeStepId={activeStepId} askUserQuestionXmlEnabled={askUserQuestionXmlEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} reservePending={reservePending} pending={idle} pendingLabel={L(`处理中${elapsed ? ` · ${elapsed}` : ''}`, `Running${elapsed ? ` · ${elapsed}` : ''}`)} onOpenLiveTerminal={onOpenLiveTerminal}/>
   </section>;
 
   // 结束后：中间过程全部收进一行「已处理 xx」，只留最终输出；点开才看完整过程。
@@ -322,7 +386,7 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
         {statusText && <span className={`text-[12px] ${statusTone}`}>{statusText}</span>}
         <ChevronRight size={13} className={`ml-auto shrink-0 text-zinc-400 transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${open ? 'rotate-90' : ''}`}/>
       </button>
-      <Disclosure open={open}><div className="pb-1 pt-1"><ActivitySteps steps={steps} ongoing={false} replay sessionId={sessionId} activeStepId={activeStepId} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds}/></div></Disclosure>
+      <Disclosure open={open}><div className="pb-1 pt-1"><ActivitySteps steps={steps} ongoing={false} replay sessionId={sessionId} activeStepId={activeStepId} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={onOpenLiveTerminal}/></div></Disclosure>
     </div>}
     {steps.length === 0 && elapsed && <div className="ui-timeline-item my-3 flex min-h-8 items-center gap-2 text-[13px] text-zinc-500">
       <StatusIcon size={14} className={`shrink-0 ${statusTone}`}/>
@@ -337,12 +401,87 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
   && prev.forceOpen === next.forceOpen && prev.activeStepId === next.activeStepId
   && prev.askUserQuestionXmlEnabled === next.askUserQuestionXmlEnabled
   && prev.outputPluginRegistry === next.outputPluginRegistry
+  && prev.onOpenLiveTerminal === next.onOpenLiveTerminal
   && sameStringSet(prev.enabledOutputPluginIds, next.enabledOutputPluginIds)
   && prev.groups.length === next.groups.length
   && prev.groups.every((group, index) => group.id === next.groups[index]!.id && groupRenderSignature(group) === groupRenderSignature(next.groups[index]!)));
 
-const PermissionCard = memo(function PermissionCard({ event }: { event: TimelineEvent }) {
+const HERDER_QUICK_KEYS: ReadonlyArray<{ label: string; keys: string[]; tone?: 'primary' | 'danger' }> = [
+  { label: 'Enter', keys: ['enter'], tone: 'primary' },
+  { label: 'y', keys: ['y', 'enter'] },
+  { label: 'n', keys: ['n', 'enter'] },
+  { label: 'Esc', keys: ['esc'] },
+  { label: 'Ctrl+C', keys: ['ctrl+c'], tone: 'danger' }
+];
+
+const PermissionCard = memo(function PermissionCard({
+  event,
+  onOpenLiveTerminal,
+  onSendHerderKeys
+}: {
+  event: TimelineEvent;
+  onOpenLiveTerminal?(): void;
+  onSendHerderKeys?(keys: string[]): void | Promise<void>;
+}) {
   const L = useBi();
+  const [sendingKey, setSendingKey] = useState<string>();
+  const isHerderBlocked = event.data.source === 'herder_blocked';
+  const isPending = event.data.status === 'pending';
+
+  if (isHerderBlocked) {
+    return <div data-herder-blocked-card="" className="ui-timeline-item my-4 rounded-xl border border-amber-200 bg-amber-50/75 px-4 py-3.5">
+      <div className="flex items-start gap-3">
+        <span className="mt-0.5 shrink-0 text-amber-700"><Terminal size={15}/></span>
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-semibold text-zinc-900">{L("终端等待交互确认（Herdr）", "Terminal Awaiting Input (Herdr)")}</span>
+            <span className="rounded-full border border-amber-200 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-700">
+              {isPending ? L("等待按键", "Waiting for input") : String(event.data.status)}
+            </span>
+          </div>
+          {event.data.title && <p className="mt-1 whitespace-pre-wrap break-words font-mono text-[12.5px] leading-5 text-zinc-700">{event.data.title}</p>}
+          <p className="mt-1.5 text-[12px] leading-5 text-zinc-500">
+            {L("Herdr 终端直驱模式不支持 ACP 前置工具拦截；可点击下方快捷按键直接向 CLI 发送响应，或打开实时终端接管。", "Herdr PTY mode does not intercept tools before execution; send quick keys below or attach to the live terminal to respond.")}
+          </p>
+          {isPending && (onSendHerderKeys || onOpenLiveTerminal) && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+              {onSendHerderKeys && HERDER_QUICK_KEYS.map(item => (
+                <button
+                  key={item.label}
+                  type="button"
+                  disabled={Boolean(sendingKey)}
+                  onClick={async () => {
+                    setSendingKey(item.label);
+                    try { await onSendHerderKeys(item.keys); } finally { setSendingKey(undefined); }
+                  }}
+                  className={`inline-flex h-7 items-center rounded-md border px-2.5 font-mono text-[12px] font-medium transition-colors disabled:opacity-50 ${
+                    item.tone === 'primary'
+                      ? 'border-amber-300 bg-white text-amber-900 hover:bg-amber-100/60'
+                      : item.tone === 'danger'
+                        ? 'border-red-200 bg-white text-red-700 hover:bg-red-50'
+                        : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
+                  }`}
+                >
+                  {sendingKey === item.label ? '…' : item.label}
+                </button>
+              ))}
+              {onOpenLiveTerminal && (
+                <button
+                  type="button"
+                  onClick={onOpenLiveTerminal}
+                  className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-300 bg-white px-2.5 text-[12px] font-medium text-zinc-800 transition-colors hover:bg-zinc-50"
+                >
+                  <Terminal size={12}/>
+                  <span>{L("打开实时终端", "Open Live Terminal")}</span>
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>;
+  }
+
   return <div className="ui-timeline-item my-4 rounded-xl border border-orange-200 bg-orange-50 px-4 py-3.5">
     <div className="flex items-start gap-3"><span className="mt-0.5 shrink-0 text-orange-700"><Square size={14}/></span><div className="min-w-0 flex-1"><div className="text-sm font-semibold text-zinc-900">{L("操作已拦截", "Action Blocked")}</div><p className="mt-1 text-sm leading-6 text-zinc-600">{event.data.title}</p>
       <div className="mt-2 text-xs font-medium text-zinc-500">{event.data.status === 'pending' ? L("历史授权请求已失效；当前版本固定使用完全访问", "Legacy permission request expired; full access is enabled") : event.data.status}</div>
@@ -482,7 +621,9 @@ export const TimelineItem = memo(function TimelineItem({
   askDisabled = false,
   askDisabledReason,
   onSubmitAskAnswer,
-  onInteractOutputPlugin
+  onInteractOutputPlugin,
+  onOpenLiveTerminal,
+  onSendHerderKeys
 }: {
   event: TimelineEvent;
   final?: boolean;
@@ -508,10 +649,13 @@ export const TimelineItem = memo(function TimelineItem({
   askDisabledReason?: string;
   onSubmitAskAnswer?(spec: AskUserQuestionSpec, answers: AskUserQuestionAnswerItem[]): void | Promise<void>;
   onInteractOutputPlugin?(plugin: OutputPluginMetadata, spec: unknown, input: unknown): void | Promise<void>;
+  onOpenLiveTerminal?(): void;
+  onSendHerderKeys?(keys: string[]): void | Promise<void>;
 }) {
   const L = useBi();
   if (event.type === 'tool_call' || event.type === 'tool_result') return <ToolCard event={event}/>;
-  if (event.type === 'permission_request') return <PermissionCard event={event}/>;
+  if (event.type === 'raw_terminal') return <RawTerminalStep event={event} live={streaming} onOpenLiveTerminal={onOpenLiveTerminal}/>;
+  if (event.type === 'permission_request') return <PermissionCard event={event} onOpenLiveTerminal={onOpenLiveTerminal} onSendHerderKeys={onSendHerderKeys}/>;
   if (event.type === 'warning') return <aside role="status" className="ui-timeline-item my-4 overflow-hidden rounded-xl border border-amber-200 bg-amber-50/60">
     <div className="flex items-start gap-2.5 px-4 py-3"><AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-700"/><div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><div className="text-[13px] font-semibold text-amber-950">{event.data.warningKind === 'skill' ? L("Skill 提示", "Skill Prompt") : L("Agent 警告", "Agent Warning")}</div><div className="mt-1 text-[13px] leading-5 text-amber-800"><MarkdownContent sessionId={sessionId}>{event.data.text ?? ''}</MarkdownContent></div></div></div>
   </aside>;
@@ -670,6 +814,8 @@ export const TimelineItem = memo(function TimelineItem({
   && prev.askDisabledReason === next.askDisabledReason
   && prev.onSubmitAskAnswer === next.onSubmitAskAnswer
   && prev.onInteractOutputPlugin === next.onInteractOutputPlugin
+  && prev.onOpenLiveTerminal === next.onOpenLiveTerminal
+  && prev.onSendHerderKeys === next.onSendHerderKeys
   && prev.event.timestamp === next.event.timestamp
   && eventRenderSignature(prev.event) === eventRenderSignature(next.event)
   // error/warning/permission 卡片的 payload 变化也要刷新；text 长度已在签名内。

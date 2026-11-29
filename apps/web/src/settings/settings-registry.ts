@@ -5,7 +5,7 @@ import { getCurrentLocale, tWeb, type WebMessageKey } from '../i18n';
 export type SettingsCategoryId = 'general' | 'agent' | 'automation' | 'lark' | 'notifications';
 
 export type GeneralSubTab = 'overview' | 'theme-studio';
-export type AgentSubTab = 'llm' | 'agents' | 'side-chat' | 'output-plugins' | 'schedules';
+export type AgentSubTab = 'llm' | 'agents' | 'engines' | 'side-chat' | 'output-plugins' | 'schedules';
 export type AutomationSubTab = 'assistant' | 'task-recovery';
 export type LarkSubTab = 'bots' | 'regex' | 'avatar';
 
@@ -67,6 +67,7 @@ const RAW_SETTINGS_CATEGORIES: readonly RawSettingsCategoryMeta[] = [
     subTabs: [
       { id: 'llm', labelKey: 'settings.sub.llm.label', mobileLabelKey: 'settings.sub.llm.mobile' },
       { id: 'agents', labelKey: 'settings.sub.agents.label', mobileLabelKey: 'settings.sub.agents.mobile' },
+      { id: 'engines', labelKey: 'settings.sub.engines.label', mobileLabelKey: 'settings.sub.engines.mobile' },
       { id: 'side-chat', labelKey: 'settings.sub.side-chat.label', mobileLabelKey: 'settings.sub.side-chat.mobile' },
       { id: 'output-plugins', labelKey: 'settings.sub.output-plugins.label', mobileLabelKey: 'settings.sub.output-plugins.mobile' },
       { id: 'schedules', labelKey: 'settings.sub.schedules.label', mobileLabelKey: 'settings.sub.schedules.mobile' }
@@ -267,6 +268,14 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     category: 'agent',
     subTab: 'agents',
     keywords: ['agent', '智能体', '内置', '自定义', '探测', '停用', '启用', 'zhinengti', 'zidingyi', 'tance', 'guanli', 'znt', 'claude', 'codex', 'cursor', 'opencode', 'cli']
+  },
+  {
+    id: 'execution-engines',
+    titleKey: 'settings.search.engines.title',
+    descriptionKey: 'settings.search.engines.desc',
+    category: 'agent',
+    subTab: 'engines',
+    keywords: ['执行引擎', '引擎', 'acpx', 'herdr', 'herder', 'pty', 'jsonl', 'socket', '旁路', '直驱', 'zhixingyinqing', 'yinqing', 'zxyq', 'engine', 'engines', 'direct', 'cli', 'transcript', 'sidecar']
   },
   {
     id: 'side-chat',

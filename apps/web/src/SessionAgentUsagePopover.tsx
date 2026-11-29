@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { BarChart3, ChevronDown, ChevronRight, Zap } from 'lucide-react';
-import type { SessionUsageDetail } from './api';
+import type { EngineCapabilities, SessionUsageDetail } from './api';
 import { AgentIcon } from './AgentIcon';
 import { AgentQuotaSection } from './AgentUsagePanel';
 import { ExitGate } from './ExitGate';
@@ -71,6 +71,7 @@ export interface SessionUsagePopoverBodyProps {
   context: ContextStats;
   sessionUsage?: SessionUsageDetail;
   liveTps?: LiveStreamTpsResult;
+  engineCapabilities?: EngineCapabilities;
   quotaAgentId?: string;
   quotaSlot?: ReactNode;
   onOpenDashboard(): void;
@@ -88,6 +89,7 @@ export function SessionUsagePopoverBody({
   context,
   sessionUsage,
   liveTps,
+  engineCapabilities,
   quotaAgentId,
   quotaSlot,
   onOpenDashboard
@@ -235,8 +237,9 @@ export function SessionUsagePopoverBody({
 
           {!hasAnySessionMetric && (
             <div className="rounded-xl border border-dashed border-zinc-200 bg-zinc-50/50 px-3 py-2.5 text-[12px] leading-5 text-zinc-500">
-              
-              {L("暂无本会话 Token 记录，发送消息后将自动统计。", "No token telemetry yet — stats appear after your first turn.")}
+              {engineCapabilities && !engineCapabilities.usageMetrics
+                ? L("当前 Herdr PTY 终端模式仅记录任务耗时，不含结构化 Token / 上下文用量（开启或命中 JSONL 旁路后将自动升级）。", "Current Herdr PTY mode records turn duration only without structured token or context telemetry (upgrades automatically when JSONL sidecar is active).")
+                : L("暂无本会话 Token 记录，发送消息后将自动统计。", "No token telemetry yet — stats appear after your first turn.")}
             </div>
           )}
         </div>
@@ -282,7 +285,8 @@ export function SessionAgentUsagePopover({
   currentModel,
   context,
   sessionUsage,
-  liveTps
+  liveTps,
+  engineCapabilities
 }: {
   sessionId: string;
   agentId: string;
@@ -291,6 +295,7 @@ export function SessionAgentUsagePopover({
   context: ContextStats;
   sessionUsage?: SessionUsageDetail;
   liveTps?: LiveStreamTpsResult;
+  engineCapabilities?: EngineCapabilities;
 }) {
   const L = useBi();
   const [open, setOpen] = useState(false);
@@ -419,6 +424,7 @@ export function SessionAgentUsagePopover({
           context={context}
           sessionUsage={sessionUsage}
           liveTps={liveTps}
+          engineCapabilities={engineCapabilities}
           quotaAgentId={quotaTarget}
           quotaSlot={quotaTarget ? <AgentQuotaSection agentId={quotaTarget} model={currentModel} sessionId={sessionId} variant="embedded" active={open}/> : undefined}
           onOpenDashboard={() => {

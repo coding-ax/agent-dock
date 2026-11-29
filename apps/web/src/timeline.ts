@@ -236,6 +236,12 @@ type TimelineCacheEntry = TimelineBuildState & {
   events: DockEvent[];
   tasks: Task[] | undefined;
   optimistic: OptimisticMessage[] | undefined;
+  showRawTerminal: boolean;
+};
+
+export type BuildTimelineOptions = {
+  /** 是否在时间线活动流中展示 Herdr 等终端直驱引擎的 raw_terminal 输出。 */
+  showRawTerminal?: boolean;
 };
 
 /**
@@ -265,10 +271,95 @@ function mergeableUserText(previous: TimelineEvent | undefined, current: DockEve
     && previous.data.taskId === current.data.taskId && !current.data?.optimistic;
 }
 
+const TERMINAL_ANSI_RE = /(?:\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_])/g;
+const TERMINAL_CHROME_ONLY_RE = /^[─━═┄┅┈┉┌┐└┘├┤┬┴┼╭╮╰╯│┃\s⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]+$/;
+const TERMINAL_BARE_PROMPT_RE = /^(?:[❯›>$%]\s*|claude>\s*|codex>\s*|agy>\s*)$/i;
+const TERMINAL_TUI_FOOTER_PATTERNS: readonly RegExp[] = [
+  /^\*\s+(?:Crunched|Worked|Cooked|Churned|Baked|Brewed|Cogitated|Sautéed)\s+for\s+\d+[smh]\b/i,
+  /^Worked for \d+[smh]\b/i,
+  /^✔\s*Update installed\b/i,
+  /^[▸►⏵⏸]+\s*(?:bypass permissions|accept edits|plan mode|auto mode)\b/i,
+  /\bbypass permissions on\b/i,
+  /\bshift\+tab to cycle\b/i,
+  /^\?\s*for shortcuts\b/i,
+  /^←\s*for agents\b/i,
+  /\?\s*for shortcuts\b.*\bf2 to view\b/i,
+  /^(?:esc to (?:cancel|interrupt)|ctrl\+o to expand|ctrl\+t to expand)\b/i,
+  /\besc to (?:cancel|interrupt)\b.*\b(?:Gemini|auto|for agents)\b/i,
+  /^→\s*Add a follow-up$/i,
+  /^›\s*Ask Codex to do anything$/i,
+  /^Auto\s*·\s*\d+(?:\.\d+)?%$/i,
+  /^auto\s*·\s*Gemini\b/i,
+  /^~\/[^\n]*·\s*[^\s]+$/
+];
+
+function isTerminalChromeLine(trimmed: string): boolean {
+  if (!trimmed) return true;
+  if (TERMINAL_CHROME_ONLY_RE.test(trimmed)) return true;
+  if (TERMINAL_BARE_PROMPT_RE.test(trimmed)) return true;
+  return TERMINAL_TUI_FOOTER_PATTERNS.some(pattern => pattern.test(trimmed));
+}
+
+/**
+ * Strips ANSI control codes and TUI status-bar / shortcut-footer chrome lines
+ * (such as Claude's `bypass permissions on`, Codex's `? for shortcuts`, Agy's `esc to cancel`,
+ * or Cursor's workspace-branch footer) from Herdr PTY terminal previews.
+ */
+export function sanitizeTerminalPreviewText(text: string): string {
+  if (!text) return '';
+  const stripped = text.replace(TERMINAL_ANSI_RE, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+  const cleaned: string[] = [];
+  for (const rawLine of stripped.split('\n')) {
+    const line = rawLine.replace(/[ \t]+$/g, '');
+    const trimmed = line.trim();
+    if (!trimmed) {
+      if (cleaned.length && cleaned[cleaned.length - 1] !== '') cleaned.push('');
+      continue;
+    }
+    if (isTerminalChromeLine(trimmed)) continue;
+    cleaned.push(line);
+  }
+  while (cleaned.length && cleaned[0] === '') cleaned.shift();
+  while (cleaned.length && cleaned[cleaned.length - 1] === '') cleaned.pop();
+  return cleaned.join('\n').trim();
+}
+
+function cleanRawTerminalText(event: DockEvent, showRawTerminal: boolean): string | undefined {
+  if (event.type !== 'raw_terminal' || !showRawTerminal) return undefined;
+  const text = typeof event.data?.text === 'string' ? event.data.text : '';
+  const trimmed = text.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith('{') && trimmed.endsWith('}') && /"type"\s*:\s*"status"/.test(trimmed)) return undefined;
+  const cleaned = sanitizeTerminalPreviewText(text);
+  return cleaned || undefined;
+}
+
 /** 处理单个事件；完整构建与增量构建共用，避免两份规则漂移。 */
-function applyTimelineEvent(state: TimelineBuildState, event: DockEvent) {
+function applyTimelineEvent(state: TimelineBuildState, event: DockEvent, showRawTerminal = false) {
   const { timeline, toolIndexes, seenWarnings } = state;
-  if (event.type === 'status' || event.type === 'task' || event.type === 'completed' || event.type === 'raw_terminal') return;
+  if (event.type === 'status' || event.type === 'task' || event.type === 'completed') return;
+  if (event.type === 'raw_terminal') {
+    const cleanedText = cleanRawTerminalText(event, showRawTerminal);
+    if (!cleanedText) return;
+    const current = { ...event, data: { ...event.data, text: cleanedText } } as TimelineEvent;
+    const previous = timeline.at(-1);
+    if (previous?.type === 'raw_terminal') {
+      const prevText = typeof previous.data.text === 'string' ? previous.data.text : '';
+      if (prevText === cleanedText || prevText.endsWith(`\n${cleanedText}`)) {
+        previous.sequence = current.sequence;
+        previous.timestamp = current.timestamp;
+        return;
+      }
+      const sep = !prevText || prevText.endsWith('\n') || cleanedText.startsWith('\n') ? '' : '\n';
+      previous.data.text = `${prevText}${sep}${cleanedText}`;
+      previous.sequence = current.sequence;
+      previous.timestamp = current.timestamp;
+      renderSignatureCache.delete(previous);
+      return;
+    }
+    timeline.push(current);
+    return;
+  }
   // 更早轮次起在后台的进程（dev server 之类）在本轮推的进度：这一轮 Agent 没碰它。
   // 放进来只会多出一条无标题、永远「执行中」的 tool call；落在回答中间时还会按首次出现占位，
   // 把回答切成两段，最终输出只剩后半句。原始日志面板里照样看得到。
@@ -335,9 +426,9 @@ function applyTimelineEvent(state: TimelineBuildState, event: DockEvent) {
   timeline.push(current);
 }
 
-function rememberTimeline(events: DockEvent[], tasks: Task[] | undefined, optimistic: OptimisticMessage[] | undefined, state: TimelineBuildState) {
+function rememberTimeline(events: DockEvent[], tasks: Task[] | undefined, optimistic: OptimisticMessage[] | undefined, showRawTerminal: boolean, state: TimelineBuildState) {
   if (!events.length) return;
-  timelineCache.set(events[0]!, { events, tasks, optimistic, ...state });
+  timelineCache.set(events[0]!, { events, tasks, optimistic, showRawTerminal, ...state });
 }
 
 /**
@@ -395,9 +486,10 @@ function hasTaskRowFrom(timeline: TimelineEvent[], from: number) {
   return false;
 }
 
-export function buildTimeline(events: DockEvent[] = [], tasks: Task[] = EMPTY_TASKS, optimisticMessages: OptimisticMessage[] = EMPTY_OPTIMISTIC): TimelineEvent[] {
+export function buildTimeline(events: DockEvent[] = [], tasks: Task[] = EMPTY_TASKS, optimisticMessages: OptimisticMessage[] = EMPTY_OPTIMISTIC, options?: BuildTimelineOptions): TimelineEvent[] {
+  const showRawTerminal = Boolean(options?.showRawTerminal);
   const cached = events.length ? timelineCache.get(events[0]!) : undefined;
-  if (cached && cached.tasks === tasks && cached.optimistic === optimisticMessages && events.length >= cached.events.length) {
+  if (cached && cached.tasks === tasks && cached.optimistic === optimisticMessages && cached.showRawTerminal === showRawTerminal && events.length >= cached.events.length) {
     const unchanged = events.length === cached.events.length
       && cached.events.every((event, index) => event === events[index]);
     if (unchanged) return cached.timeline;
@@ -416,10 +508,10 @@ export function buildTimeline(events: DockEvent[] = [], tasks: Task[] = EMPTY_TA
           seenWarnings: new Set(cached.timeline.slice(0, checkpointIndex)
             .flatMap(item => item.type === 'warning' && typeof item.data.text === 'string' ? [item.data.text.toLocaleLowerCase()] : []))
         };
-        for (let index = start; index < events.length; index++) applyTimelineEvent(state, events[index]!);
+        for (let index = start; index < events.length; index++) applyTimelineEvent(state, events[index]!, showRawTerminal);
         // 乐观气泡在末尾、检查点之后，上面截掉了，接回去。
-        for (const row of pendingOptimisticRows(events, tasks, optimisticMessages)) applyTimelineEvent(state, row);
-        rememberTimeline(events, tasks, optimisticMessages, state);
+        for (const row of pendingOptimisticRows(events, tasks, optimisticMessages)) applyTimelineEvent(state, row, showRawTerminal);
+        rememberTimeline(events, tasks, optimisticMessages, showRawTerminal, state);
         return state.timeline;
       }
     }
@@ -442,9 +534,9 @@ export function buildTimeline(events: DockEvent[] = [], tasks: Task[] = EMPTY_TA
     taskEvents.push({ id: `${TASK_ROW_PREFIX}${task.id}`, sequence: -1, type: 'text', timestamp, data: { text: task.prompt, role: 'user', taskId: task.id, ...(task.origin ? { origin: task.origin } : {}), ...((task.origin === 'injected' || task.origin === 'maintenance' || task.origin === 'handoff' || task.origin === 'recovery') && task.sentPrompt ? { detail: task.sentPrompt } : {}) } });
   }
   const source = sortByTimestampThenSequence([...events, ...taskEvents]);
-  for (const event of source) applyTimelineEvent(state, event);
-  for (const row of pendingOptimisticRows(events, tasks, optimisticMessages)) applyTimelineEvent(state, row);
-  rememberTimeline(events, tasks, optimisticMessages, state);
+  for (const event of source) applyTimelineEvent(state, event, showRawTerminal);
+  for (const row of pendingOptimisticRows(events, tasks, optimisticMessages)) applyTimelineEvent(state, row, showRawTerminal);
+  rememberTimeline(events, tasks, optimisticMessages, showRawTerminal, state);
   return state.timeline;
 }
 
@@ -548,17 +640,20 @@ function activityLabel(events: TimelineEvent[]): { label: string; labelTitle: st
   const tool = events.find(event => event.type === 'tool_call' || event.type === 'tool_result');
   if (tool) { const name = toolDescription(tool.data) ?? toolDisplayName(tool.data); return { label: name, labelTitle: name }; }
   const thinking = [...events].reverse().find(event => event.type === 'thinking');
-  const fallback = thinking ? bi("思考过程", "Thinking") : bi("执行过程", "Execution");
+  if (thinking) { const label = bi("思考过程", "Thinking"); return { label, labelTitle: label }; }
+  const terminal = events.find(event => event.type === 'raw_terminal');
+  const fallback = terminal ? bi("实时终端输出", "Live Terminal Output") : bi("执行过程", "Execution");
   return { label: fallback, labelTitle: fallback };
 }
 
 /**
- * 一轮里按 Agent 实际输出顺序排好的「步骤」：思考、连续的工具调用（合并成一行）、Agent 正文。
+ * 一轮里按 Agent 实际输出顺序排好的「步骤」：思考、连续的工具调用（合并成一行）、实时终端输出、Agent 正文。
  * groups 把正文当成分组标题藏起来；步骤则让每种内容各占一行，原样按时间顺序展示。
  */
 export type ActivityStep =
   | { kind: 'thinking'; id: string; event: TimelineEvent }
   | { kind: 'tools'; id: string; events: TimelineEvent[] }
+  | { kind: 'terminal'; id: string; event: TimelineEvent }
   | { kind: 'text'; id: string; event: TimelineEvent };
 
 /**
@@ -592,6 +687,7 @@ export function buildActivitySteps(groups: TimelineActivityGroup[]): ActivitySte
       if (previous?.kind === 'tools') previous.events.push(event);
       else steps.push({ kind: 'tools', id: `tools-${event.id}`, events: [event] });
     } else if (event.type === 'thinking') steps.push({ kind: 'thinking', id: event.id, event });
+    else if (event.type === 'raw_terminal') steps.push({ kind: 'terminal', id: event.id, event });
     else if (event.type === 'text' && event.data.role !== 'user') steps.push({ kind: 'text', id: event.id, event });
   }
   return steps;
@@ -622,9 +718,40 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
       ...(terminal && sentAt ? { sentAt } : {}),
       ...(completedAt ? { completedAt } : {})
     };
+    // 防御性清洗（兼容历史库与 Herdr 混合读面）：
+    // 1) 当本轮已包含结构化思考/工具调用（Herdr · JSONL）时，隐藏多余的 raw_terminal 快照，保持与 ACPX 同等清爽；
+    // 2) 纯 PTY 兜底轮次则剔除 TUI 底栏噪声并将整轮所有 raw_terminal 合并为单条紧凑预览，避免一轮堆出多条「终端输出」。
+    const hasStructuredActivity = turn.some(event => event.type === 'thinking' || event.type === 'tool_call' || event.type === 'tool_result');
+    let normalizedTurn: TimelineEvent[];
+    if (hasStructuredActivity) {
+      normalizedTurn = turn.filter(event => event.type !== 'raw_terminal');
+    } else {
+      normalizedTurn = [];
+      let mergedTerminal: TimelineEvent | undefined;
+      for (const event of turn) {
+        if (event.type !== 'raw_terminal') {
+          normalizedTurn.push(event);
+          continue;
+        }
+        const cleaned = sanitizeTerminalPreviewText(typeof event.data.text === 'string' ? event.data.text : '');
+        if (!cleaned) continue;
+        if (!mergedTerminal) {
+          mergedTerminal = { ...event, data: { ...event.data, text: cleaned } };
+          normalizedTurn.push(mergedTerminal);
+        } else {
+          const prevText = typeof mergedTerminal.data.text === 'string' ? mergedTerminal.data.text : '';
+          if (prevText !== cleaned && !prevText.endsWith(`\n${cleaned}`)) {
+            mergedTerminal.data = { ...mergedTerminal.data, text: `${prevText}\n${cleaned}` };
+          }
+          mergedTerminal.sequence = event.sequence;
+          mergedTerminal.timestamp = event.timestamp;
+          renderSignatureCache.delete(mergedTerminal);
+        }
+      }
+    }
     // 终态规则与 runtime、飞书卡片共用同一实现（packages/shared/src/turn-outcome.ts）：
     // 最终输出必须是最后一次活动（思考 / 工具调用）之后的最后一条 assistant 文本。
-    const finalEntry = terminal ? pickFinalAssistantEntry(turn) : undefined;
+    const finalEntry = terminal ? pickFinalAssistantEntry(normalizedTurn) : undefined;
     const hasAnswer = !!finalEntry;
     type Piece = { kind: 'event'; event: TimelineEvent; final: boolean } | { kind: 'group'; group: TimelineActivityGroup };
     const pieces: Piece[] = [];
@@ -643,7 +770,7 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
       if (pendingThinking.length) currentEvents.push(...pendingThinking);
       pendingThinking = [];
     };
-    for (const event of turn) {
+    for (const event of normalizedTurn) {
       if (event === finalEntry) { appendPendingThinking(); flushActivity(); pieces.push({ kind: 'event', event, final: true }); continue; }
       if (assistantDescription(event)) {
         flushActivity();
@@ -652,7 +779,7 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
         continue;
       }
       if (event.type === 'thinking') { pendingThinking.push(event); continue; }
-      if (isTurnActivity(event)) { appendPendingThinking(); currentEvents.push(event); continue; }
+      if (isTurnActivity(event) || event.type === 'raw_terminal') { appendPendingThinking(); currentEvents.push(event); continue; }
       appendPendingThinking();
       flushActivity();
       pieces.push({ kind: 'event', event, final: false });
