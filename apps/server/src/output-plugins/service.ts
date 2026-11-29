@@ -437,6 +437,36 @@ export class OutputPluginService {
   }
 
   /**
+   * 为支持独立系统提示词通道（如 Herdr Claude `--append-system-prompt-file`）的会话
+   * 预先提取初始启用的纯 XML 协议说明，并标记为已注入，避免首轮用户消息被终端粘贴包裹为 `<pasted_content>`。
+   */
+  async initialSystemPromptForSession(
+    session: Pick<Session, 'id' | 'source' | 'askUserQuestionEnabled' | 'outputPlugins'>
+  ): Promise<string | undefined> {
+    if (session.source && NON_INTERACTIVE_SESSION_SOURCES.has(session.source)) return undefined;
+    const globalState = await this.globalState();
+    const plugins = this.registry.list();
+    if (!plugins.length) return undefined;
+
+    let sessionMap = this.sessionPluginStates.get(session.id);
+    const blocks: string[] = [];
+    for (const plugin of plugins) {
+      const enabled = resolveOutputPluginEnabled(plugin.id, {
+        defaultEnabled: plugin.defaultEnabled,
+        globalConfig: globalState.config,
+        sessionOverrides: session.outputPlugins,
+        legacySessionAskEnabled: session.askUserQuestionEnabled
+      });
+      if (!enabled) continue;
+      if (!sessionMap) sessionMap = this.ensureSessionStateMap(session.id);
+      sessionMap.set(plugin.id, 'enabled');
+      const guidance = resolvePluginPromptInstruction(plugin).trim();
+      if (guidance) blocks.push(guidance);
+    }
+    return blocks.length ? blocks.join('\n\n') : undefined;
+  }
+
+  /**
    * 按需向交互式会话注入所有已启用插件的纯 XML 协议指导（关闭的插件零 Token 消耗）。
    * 仅作用于实际提交给 Agent 的文本，不改变用户时间线展示内容。
    */

@@ -1,18 +1,21 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
-import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EventType, ImportedTurn, PermissionMode, PermissionRequestData, ProjectRecord, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionInterruptIntent, SessionUsageDetail, StartSessionInput, TaskRecord, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
+import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectRecord, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionInterruptIntent, SessionUsageDetail, StartSessionInput, TaskRecord, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
 import { basename } from 'node:path';
 import { resolveProjectPath } from './project-path.js';
-import { ACPX_DEFERRED_WAIT_CORRECTION_PROMPT, agentConfigSchema, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, isAgentAuthErrorText, isDeferredAsyncWaitText, makeId, mergeSessionOutputPluginsPatch, normalizeSessionOutputPlugins, now, pickFinalAssistantText, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
+import { ACPX_DEFERRED_WAIT_CORRECTION_PROMPT, agentConfigSchema, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, EXECUTION_ENGINE_CONFIG_KEY, isAgentAuthErrorText, isDeferredAsyncWaitText, isExecutionEngineId, makeId, mergeSessionOutputPluginsPatch, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, resolveEffectiveEngine, resolveEngineCapabilities, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
 export type { AgentConfig };
 import { AcpxAdapter, describeAcpError, wrapAgentForSsh, type NormalizedDriverEvent } from '@agent-dock/agent-dock-acp-client';
+import { HerdrSocketClient, resolveHerdrSocketPath } from '@agent-dock/agent-dock-herder-client';
 import { JsonlTransport, PipeTransport, probeAgent, PtyTransport, type ProbeMatrix } from '@agent-dock/agent-dock-transports';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { SESSION_TITLE_MAX_CHARS, resolveSessionTitle } from './session-title.js';
 import { StreamEventCoalescer, isCoalescableStreamDelta } from './stream-coalescer.js';
+import { AcpxExecutionEngine, createDefaultExecutionEngineRegistry, ExecutionEngineRegistry, HerdrExecutionEngine, type ExecutionEngine, type RuntimeDriverEvent } from './execution-engine.js';
 export { SESSION_TITLE_MAX_CHARS } from './session-title.js';
 export { STREAM_COALESCE_MAX_BYTES, STREAM_COALESCE_MAX_DELAY_MS, StreamEventCoalescer, isCoalescableStreamDelta } from './stream-coalescer.js';
+export { AcpxExecutionEngine, createDefaultExecutionEngineRegistry, ExecutionEngineRegistry, HerdrExecutionEngine, type ExecutionEngine, type ExecutionEngineCreateDriverContext, type ExecutionEngineProbeContext, type RuntimeDriverEvent } from './execution-engine.js';
 
 /**
  * 重复提交的去重窗口。手机断网/切网后浏览器会把未收到响应的 POST 原样重放
@@ -76,6 +79,8 @@ export interface AgentDriver {
   resume(): Promise<void>;
   stop(options?: { discardSession?: boolean }): Promise<void>;
   resolvePermission?(id: string, approved: boolean): Promise<boolean>;
+  sendKeys?(keys: string[]): Promise<void>;
+  getEngineMeta?(): SessionEngineMeta;
   setModel?(model: string): Promise<void>;
   setReasoningEffort?(reasoningEffort: string): Promise<void>;
   getConfigOptions?(): Array<Record<string, any>> | undefined;
@@ -83,19 +88,23 @@ export interface AgentDriver {
   setPermissionMode?(mode: PermissionMode): void;
 }
 
-type DriverFactory = (agent: AgentConfig, protocol: 'acp' | 'jsonl' | 'pipe' | 'pty', onEvent: (e: NormalizedDriverEvent) => void, onExit: (code: number | null) => void, sessionId: string, options?: { resumeSessionId?: string }) => AgentDriver;
+type DriverFactory = (agent: AgentConfig, protocol: 'acp' | 'jsonl' | 'pipe' | 'pty', onEvent: (e: RuntimeDriverEvent) => void, onExit: (code: number | null) => void, sessionId: string, options?: { resumeSessionId?: string }) => AgentDriver;
 
 export interface RuntimeOptions {
   acpxCommand?: string;
   driverFactory?: DriverFactory;
   probe?: typeof probeAgent;
+  /** 可插拔执行引擎注册表（默认注册 `acpx` 与 `herder` 双引擎）。 */
+  engineRegistry?: ExecutionEngineRegistry;
+  /** 动态读取当前全局执行引擎配置（默认从 `repos.config` 的 `execution.engine.config` 键读取）。 */
+  getExecutionEngineSettings?: () => Promise<ExecutionEngineSettings> | ExecutionEngineSettings;
   driverIdleTimeoutMs?: number;
   cleanupIntervalMs?: number;
   /** 写入侧流式分片合并阈值；测试可调小，生产默认见 stream-coalescer。 */
   streamCoalesce?: { maxBytes?: number; maxDelayMs?: number };
   sessionEnvironment?: (session: Session) => Record<string, string>;
-  /** 创建会话时确定一次，并作为持久 ACP session 的 system prompt 保存。 */
-  createSystemPrompt?: (session: Session) => string | undefined;
+  /** 创建会话时确定一次，并作为持久 ACP / Herdr session 的 system prompt 保存。 */
+  createSystemPrompt?: (session: Session) => string | undefined | Promise<string | undefined>;
   sessionPrompt?: (session: Session, prompt: string, origin?: string) => string | Promise<string>;
 }
 
@@ -211,7 +220,8 @@ export class AgentDockRuntime {
   private readonly driverEventChains = new Map<string, Promise<void>>();
   private readonly driverEventErrors = new Map<string, unknown>();
   private readonly driverStopReasons = new Map<string, string>();
-  private readonly factory: DriverFactory;
+  private readonly factory?: DriverFactory;
+  private readonly engineRegistry: ExecutionEngineRegistry;
   private readonly streamCoalescer: StreamEventCoalescer;
   private readonly persistChains = new Map<string, Promise<void>>();
   // 按会话串行化模型 / 思考深度配置变更，并配合单调版本号实现 last-write-wins，
@@ -236,12 +246,8 @@ export class AgentDockRuntime {
       maxBytes: options.streamCoalesce?.maxBytes,
       maxDelayMs: options.streamCoalesce?.maxDelayMs
     });
-    this.factory = options.driverFactory ?? ((agent, protocol, onEvent, onExit, sessionId, driverOptions) => {
-      if (protocol === 'acp') return new AcpxAdapter({ ...agent, env: { ...agent.env, agentdock_session_id: sessionId } }, { sessionKey: sessionId, onEvent, ...(driverOptions?.resumeSessionId ? { resumeSessionId: driverOptions.resumeSessionId } : {}) });
-      if (protocol === 'pty') return new PtyTransport(agent, { onEvent, onExit });
-      if (protocol === 'pipe') return new PipeTransport(agent, { onEvent, onExit });
-      return new JsonlTransport(agent, { onEvent, onExit });
-    });
+    this.engineRegistry = options.engineRegistry ?? createDefaultExecutionEngineRegistry();
+    this.factory = options.driverFactory;
     const interval = options.cleanupIntervalMs ?? 5 * 60_000;
     if ((options.driverIdleTimeoutMs ?? 6 * 60 * 60_000) > 0 && interval > 0) {
       // 定时清理是后台任务：任何未预期的异常都不能变成 unhandledRejection 打挂进程。
@@ -273,7 +279,7 @@ export class AgentDockRuntime {
     return Boolean(taskId && origin && origin !== taskId);
   }
   private permissionKey(sessionId: string, permissionId: string) { return `${sessionId}:${permissionId}`; }
-  private enqueueDriverEvent(session: Session, event: NormalizedDriverEvent) {
+  private enqueueDriverEvent(session: Session, event: RuntimeDriverEvent) {
     const previous = this.driverEventChains.get(session.id) ?? Promise.resolve();
     const next = previous.then(() => this.consume(session, event)).catch(error => {
       if (!this.driverEventErrors.has(session.id)) this.driverEventErrors.set(session.id, error);
@@ -346,7 +352,122 @@ export class AgentDockRuntime {
     return { status: 'completed', stopReason, finalText };
   }
   private onDriverEvent(session: Session) {
-    return (event: NormalizedDriverEvent) => this.enqueueDriverEvent(session, event);
+    return (event: RuntimeDriverEvent) => this.enqueueDriverEvent(session, event);
+  }
+
+  getExecutionEngineRegistry(): ExecutionEngineRegistry {
+    return this.engineRegistry;
+  }
+
+  async getExecutionEngineSettings(): Promise<ExecutionEngineSettings> {
+    if (this.options.getExecutionEngineSettings) {
+      return normalizeExecutionEngineSettings(await this.options.getExecutionEngineSettings());
+    }
+    const raw = await this.repos.config.get(EXECUTION_ENGINE_CONFIG_KEY);
+    if (!raw?.trim()) return DEFAULT_EXECUTION_ENGINE_SETTINGS;
+    try {
+      return normalizeExecutionEngineSettings(JSON.parse(raw));
+    } catch {
+      return DEFAULT_EXECUTION_ENGINE_SETTINGS;
+    }
+  }
+
+  private enrichSessionCapabilities(session: Session): Session {
+    const engine: ExecutionEngineId = isExecutionEngineId(session.engine) ? session.engine : DEFAULT_EXECUTION_ENGINE;
+    const engineImpl = this.engineRegistry.get(engine);
+    const engineCapabilities: EngineCapabilities = engineImpl
+      ? engineImpl.resolveCapabilities(session.engineMeta, session.agentId)
+      : resolveEngineCapabilities(engine, session.engineMeta, { agentId: session.agentId });
+    return {
+      ...session,
+      engine,
+      engineCapabilities
+    };
+  }
+
+  private createDriverForSession(
+    agent: AgentConfig,
+    session: Session,
+    protocol: 'acp' | 'jsonl' | 'pipe' | 'pty',
+    settings: ExecutionEngineSettings,
+    onExit: (code: number | null) => void,
+    options?: { resumeSessionId?: string }
+  ): AgentDriver {
+    const engineId: ExecutionEngineId = isExecutionEngineId(session.engine) ? session.engine : DEFAULT_EXECUTION_ENGINE;
+    if (this.factory && engineId === 'acpx') {
+      return this.factory(agent, protocol, this.onDriverEvent(session), onExit, session.id, options);
+    }
+    const engine = this.engineRegistry.require(engineId);
+    return engine.createDriver({
+      agent,
+      session,
+      protocol,
+      settings,
+      onEvent: this.onDriverEvent(session),
+      onExit,
+      resumeSessionId: options?.resumeSessionId
+    });
+  }
+
+  async getSessionHerdrConnection(sessionId: string): Promise<{
+    paneId: string;
+    socketPath: string;
+    sessionName?: string;
+    binaryPath: string;
+  } | undefined> {
+    const session = await this.repos.sessions.get(sessionId);
+    if (!session || session.engine !== 'herder') return undefined;
+    const activeDriver = this.drivers.get(sessionId);
+    const meta = activeDriver?.getEngineMeta?.() ?? session.engineMeta;
+    const paneId = meta?.paneId?.trim();
+    if (!paneId) return undefined;
+    const settings = await this.getExecutionEngineSettings();
+    const socketPath = meta?.socketPath?.trim() || resolveHerdrSocketPath({
+      socketPath: settings.herder.socketPath,
+      sessionName: meta?.herdrSession || settings.herder.sessionName
+    });
+    return {
+      paneId,
+      socketPath,
+      ...(meta?.herdrSession || settings.herder.sessionName ? { sessionName: meta?.herdrSession || settings.herder.sessionName } : {}),
+      binaryPath: settings.herder.binaryPath || 'herdr'
+    };
+  }
+
+  async sendHerderKeys(sessionId: string, keys: string[]): Promise<{ ok: true; keys: string[] }> {
+    const normalizedKeys = keys.map(k => k.trim()).filter(Boolean);
+    if (!normalizedKeys.length) throw new RuntimeError('INVALID_KEYS', 'keys must not be empty', 400);
+    const { session, driver } = await this.active(sessionId);
+    if (session.engine !== 'herder') {
+      throw new RuntimeError('HERDR_ENGINE_REQUIRED', '只有 Herdr 执行引擎的会话支持直接发送终端按键', 409);
+    }
+    if (driver?.sendKeys) {
+      await driver.sendKeys(normalizedKeys);
+    } else {
+      const conn = await this.getSessionHerdrConnection(sessionId);
+      if (!conn) throw new RuntimeError('HERDR_PANE_UNAVAILABLE', '当前 Herdr 会话没有活跃的终端 Pane', 409);
+      const client = new HerdrSocketClient({ socketPath: conn.socketPath });
+      if (session.engineMeta?.launchMode === 'pane-shell') {
+        await client.paneSendKeys(conn.paneId, normalizedKeys);
+      } else {
+        await client.agentSendKeys(session.engineMeta?.agentName ?? conn.paneId, normalizedKeys);
+      }
+    }
+    // Clear any pending herdr_blocked permission card cleanly when user unblocks via quick keys
+    const loweredKeys = normalizedKeys.map(k => k.toLowerCase());
+    for (const [key, perm] of [...this.permissions.entries()]) {
+      if (key.startsWith(`${sessionId}:`) && (perm as PermissionRequestData & { source?: string }).source === 'herder_blocked') {
+        const rejected = loweredKeys.some(k => k === 'esc' || k === 'escape' || k === 'ctrl+c' || k === 'c-c' || k === 'n');
+        perm.status = rejected ? 'rejected' : 'approved';
+        this.permissions.delete(key);
+        await this.repos.artifacts.savePermission(sessionId, perm);
+        await this.emit(sessionId, 'permission_request', perm);
+      }
+    }
+    if (session.state === 'waiting_for_permission') {
+      await this.saveState(session, this.activeTurns.has(sessionId) ? 'thinking' : 'idle');
+    }
+    return { ok: true, keys: normalizedKeys };
   }
   private configureAgentForSession(agent: AgentConfig, session: Session): AgentConfig {
     const configured: AgentConfig = {
@@ -601,8 +722,9 @@ export class AgentDockRuntime {
    * `sessionLabel()` 判的是真值，空串和缺字段在渲染层等价，但空串会污染 JSON 输出。
    */
   private withTitle(session: Session, firstPrompt?: string | null): Session {
-    const resolved = this.composeSessionTitle(session, firstPrompt);
-    return resolved ? { ...session, title: resolved.title, titleSource: resolved.source } : session;
+    const enriched = this.enrichSessionCapabilities(session);
+    const resolved = this.composeSessionTitle(enriched, firstPrompt);
+    return resolved ? { ...enriched, title: resolved.title, titleSource: resolved.source } : enriched;
   }
   /** 变更会话名后要回给调用方与 SSE 的那一份，字段集必须和 listSessions 一致。 */
   private async titledSession(session: Session): Promise<Session> {
@@ -939,8 +1061,28 @@ export class AgentDockRuntime {
     this.emitter.emit('turn', event);
   }
 
-  private async consume(session: Session, event: NormalizedDriverEvent) {
+  private async consume(session: Session, event: RuntimeDriverEvent) {
     this.touch(session.id);
+    if (event.type === 'engine_meta') {
+      const incoming = (event.data && typeof event.data === 'object' ? event.data : {}) as SessionEngineMeta;
+      const merged: SessionEngineMeta = { ...(session.engineMeta ?? {}), ...incoming };
+      session.engineMeta = merged;
+      const engineId: ExecutionEngineId = isExecutionEngineId(session.engine) ? session.engine : DEFAULT_EXECUTION_ENGINE;
+      session.engineCapabilities = resolveEngineCapabilities(engineId, merged, { agentId: session.agentId });
+      await this.repos.sessions.saveEngineMeta?.(session.id, merged, now());
+      if (merged.blocked && session.state === 'thinking') {
+        await this.saveState(session, 'waiting_for_permission');
+      } else if (!merged.blocked && session.state === 'waiting_for_permission') {
+        await this.saveState(session, this.activeTurns.has(session.id) ? 'thinking' : 'idle');
+      }
+      await this.emit(session.id, 'status', {
+        state: session.state,
+        engine: engineId,
+        engineMeta: merged,
+        engineCapabilities: session.engineCapabilities
+      });
+      return;
+    }
     // Driver completion closes its stream; Runtime emits the single canonical
     // completed event after task persistence succeeds. Capture the real ACP
     // stopReason here so runTask can distinguish cancelled / truncated turns
@@ -988,7 +1130,9 @@ export class AgentDockRuntime {
           durationMs,
           generationMs,
           ttftMs,
-          source: 'acp',
+          source: typeof d.source === 'string' && d.source.trim()
+            ? d.source.trim()
+            : session.engine === 'herder' ? 'herder-sidecar' : 'acp',
           createdAt: now()
         });
         await this.emit(session.id, 'status', {
@@ -1089,14 +1233,24 @@ export class AgentDockRuntime {
     const agent = await this.repos.agents.get(input.agentId);
     if (!agent) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${input.agentId}`, 404);
     if (agent.disabled) throw new RuntimeError('AGENT_DISABLED', `Agent 已停用：${input.agentId}`, 409);
-    // systemPrompt 允许按会话覆盖：注入的上下文走 ACP system prompt，不落成用户消息。
+    const engineSettings = await this.getExecutionEngineSettings();
+    // 三级继承：新建会话显式指定 > Agent 级覆写 > 全局默认（SSH 远程导入若未显式指定则固定走 acpx）。
+    const resolvedEngineId: ExecutionEngineId = (input.sshHost || input.resumeSessionId) && !input.engine
+      ? 'acpx'
+      : resolveEffectiveEngine({
+          sessionEngine: input.engine,
+          agentEngine: agent.engine,
+          defaultEngine: engineSettings.defaultEngine
+        });
+    const engine = this.engineRegistry.require(resolvedEngineId);
+    // systemPrompt 允许按会话覆盖：注入的上下文走 ACP system prompt（或 Herdr CLI flag / 首轮前置块），不落成用户消息。
     const configured = { ...agent, cwd: input.cwd ?? agent.cwd ?? process.cwd(), model: input.model ?? agent.model, reasoningEffort: input.reasoningEffort ?? agent.reasoningEffort, systemPrompt: input.systemPrompt ?? agent.systemPrompt, permissionMode: 'full-trust' as const };
-    // A remote import was preceded by an SSH probe (and the remote agent CLI
-    // check); probing the *local* codex/claude executable here would reject a
-    // session that runs perfectly well on the remote host.
-    const capability = input.sshHost
-      ? { protocol: 'acp' as const, available: true, pause: false, resume: true }
-      : (this.options.probe ?? probeAgent)(configured, this.options.acpxCommand);
+    const capability = engine.probe(configured, {
+      acpxCommand: this.options.acpxCommand,
+      settings: engineSettings,
+      sshHost: input.sshHost,
+      customProbe: this.options.probe
+    });
     if (!capability.available) throw new RuntimeError('AGENT_UNAVAILABLE', capability.detail ?? 'Agent unavailable', 503);
     const initialOutputPlugins = normalizeSessionOutputPlugins(input.outputPlugins, input.askUserQuestionEnabled);
     const initialAskEnabled = typeof initialOutputPlugins[BUILTIN_ASK_USER_QUESTION_PLUGIN_ID] === 'boolean'
@@ -1116,13 +1270,15 @@ export class AgentDockRuntime {
       askUserQuestionEnabled: initialAskEnabled,
       ...(Object.keys(initialOutputPlugins).length ? { outputPlugins: initialOutputPlugins } : {}),
       protocol: capability.protocol,
+      engine: resolvedEngineId,
+      engineCapabilities: engine.resolveCapabilities(undefined, agent.id),
       runId: makeId('run'),
       createdAt: now(),
       updatedAt: now(),
       systemPrompt: configured.systemPrompt
     };
     // 显式传入的 systemPrompt 优先：主会话/侧边会话要写自己的提示词，不能被默认种子覆盖。
-    if (!input.systemPrompt && this.options.createSystemPrompt) session.systemPrompt = this.options.createSystemPrompt(session);
+    if (!input.systemPrompt && this.options.createSystemPrompt) session.systemPrompt = await this.options.createSystemPrompt(session);
     await this.repos.projects.ensure(session.cwd);
     await this.repos.sessions.save(session);
     // 导入历史必须先于任何状态事件落库：时间线按 sequence 排序，先写历史才能让「过去」
@@ -1130,9 +1286,24 @@ export class AgentDockRuntime {
     if (input.importTurns?.length) await this.seedImportedTurns(session, input.importTurns);
     await this.saveState(session, 'starting');
     let driver: AgentDriver | undefined;
-    driver = this.factory(this.configureAgentForSession(configured, session), capability.protocol, this.onDriverEvent(session), this.createExitHandler(session, () => driver), session.id, input.resumeSessionId ? { resumeSessionId: input.resumeSessionId } : undefined);
+    driver = this.createDriverForSession(
+      this.configureAgentForSession(configured, session),
+      session,
+      capability.protocol,
+      engineSettings,
+      this.createExitHandler(session, () => driver),
+      input.resumeSessionId ? { resumeSessionId: input.resumeSessionId } : undefined
+    );
     this.drivers.set(session.id, driver);
-    try { await driver.start(); this.touch(session.id); await this.saveState(session, 'idle'); return session; }
+    try {
+      await driver.start();
+      await this.flushDriverEvents(session.id);
+      this.touch(session.id);
+      if (session.state !== 'waiting_for_permission') {
+        await this.saveState(session, 'idle');
+      }
+      return this.enrichSessionCapabilities(session);
+    }
     catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       this.hardInterrupts.add(session.id);
@@ -1178,9 +1349,17 @@ export class AgentDockRuntime {
     if (existing) return existing;
     const agent = await this.repos.agents.get(session.agentId);
     if (!agent) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${session.agentId}`, 404);
+    const engineSettings = await this.getExecutionEngineSettings();
     const configured = this.configureAgentForSession(agent, session);
     let driver: AgentDriver | undefined;
-    driver = this.factory(configured, session.protocol!, this.onDriverEvent(session), this.createExitHandler(session, () => driver), session.id, this.resumeOptions(session));
+    driver = this.createDriverForSession(
+      configured,
+      session,
+      session.protocol ?? (session.engine === 'herder' ? 'pty' : 'acp'),
+      engineSettings,
+      this.createExitHandler(session, () => driver),
+      this.resumeOptions(session)
+    );
     this.drivers.set(session.id, driver);
     try { await this.startDriver(session, driver); this.touch(session.id); return driver; }
     catch (error) { if (this.drivers.get(session.id) === driver) this.drivers.delete(session.id); throw error; }
@@ -1223,7 +1402,10 @@ export class AgentDockRuntime {
         const durationMs = Date.now() - startedAt;
         await this.saveTask(task, 'failed').catch(() => undefined);
         // 队列里的任务走 drainQueue，异常会被吞掉；不记一条 error，用户只能看到一个没有原因的失败。
-        const message = `连接 Agent 失败：${describeAcpError(error)}`;
+        const detail = session.engine === 'herder'
+          ? (error instanceof Error ? error.message : String(error))
+          : describeAcpError(error);
+        const message = `连接 Agent 失败：${detail}`;
         await this.repos.artifacts.saveError(id, message).catch(() => undefined);
         await this.emit(id, 'error', { message, taskId: task.id }).catch(() => undefined);
         // 同步广播带 error 的 status（不强改 session.state，以免干扰 drainQueue 的 failRemainingQueue 行为），
@@ -1822,8 +2004,16 @@ export class AgentDockRuntime {
     if (!agent?.capabilities.resume) throw new RuntimeError('UNSUPPORTED_CAPABILITY', `Agent ${agent?.name ?? session.agentId} does not support resume`, 422);
     let driver = this.drivers.get(id);
     if (!driver) {
+      const engineSettings = await this.getExecutionEngineSettings();
       const configured = this.configureAgentForSession(agent, session);
-      driver = this.factory(configured, session.protocol!, this.onDriverEvent(session), this.createExitHandler(session, () => driver), session.id, this.resumeOptions(session));
+      driver = this.createDriverForSession(
+        configured,
+        session,
+        session.protocol ?? (session.engine === 'herder' ? 'pty' : 'acp'),
+        engineSettings,
+        this.createExitHandler(session, () => driver),
+        this.resumeOptions(session)
+      );
       this.drivers.set(id, driver);
     }
     await driver.resume();
@@ -1864,9 +2054,17 @@ export class AgentDockRuntime {
     if (!agent) throw new RuntimeError('AGENT_NOT_FOUND', 'Agent config was removed', 404);
     session.runId = makeId('run');
     session.error = undefined;
+    const engineSettings = await this.getExecutionEngineSettings();
     const configured = this.configureAgentForSession(agent, session);
     let driver: AgentDriver | undefined;
-    driver = this.factory(configured, session.protocol!, this.onDriverEvent(session), this.createExitHandler(session, () => driver), session.id, this.resumeOptions(session));
+    driver = this.createDriverForSession(
+      configured,
+      session,
+      session.protocol ?? (session.engine === 'herder' ? 'pty' : 'acp'),
+      engineSettings,
+      this.createExitHandler(session, () => driver),
+      this.resumeOptions(session)
+    );
     this.drivers.set(id, driver);
     await this.saveState(session, 'starting');
     try {
@@ -1878,7 +2076,7 @@ export class AgentDockRuntime {
       throw error;
     }
     await this.saveState(session, 'idle');
-    return session;
+    return this.enrichSessionCapabilities(session);
   }
   async setPermissionMode(id: string, mode: PermissionMode) { const { session, driver } = await this.active(id); session.permissionMode = mode; session.updatedAt = now(); driver?.setPermissionMode?.(mode); await this.repos.sessions.save(session); return session; }
   async resolvePermission(sessionId: string, permissionId: string, approved: boolean) { const { session, driver } = await this.active(sessionId); const key = this.permissionKey(sessionId, permissionId); const request = this.permissions.get(key); if (!request) throw new RuntimeError('PERMISSION_NOT_FOUND', `Unknown permission request: ${permissionId}`, 404); const resolved = await driver?.resolvePermission?.(permissionId, approved); if (driver?.resolvePermission && !resolved) throw new RuntimeError('PERMISSION_EXPIRED', `Permission request is no longer active: ${permissionId}`, 409); request.status = approved ? 'approved' : 'rejected'; this.permissions.delete(key); this.touch(sessionId); await this.repos.artifacts.savePermission(sessionId, request); await this.emit(sessionId, 'permission_request', request); await this.saveState(session, 'thinking'); return request; }

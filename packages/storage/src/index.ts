@@ -9,8 +9,11 @@ import { createBoardRepository } from './boards.js';
 import { createTaskRecoveryRepository } from './task-recoveries.js';
 import {
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
+  DEFAULT_EXECUTION_ENGINE,
+  isExecutionEngineId,
   mergeSessionOutputPluginsPatch,
   normalizeSessionOutputPlugins,
+  resolveEngineCapabilities,
   type AgentConfig,
   type AgentEvent,
   type ProjectRecord,
@@ -18,6 +21,7 @@ import {
   type ScheduleRecord,
   type ScheduleRunRecord,
   type Session,
+  type SessionEngineMeta,
   type TaskRecord
 } from '@agent-dock/agent-dock-shared';
 import { agentConfigs, channelMappings, configs, errors, events, machines, permissionRequests, projects, scheduleRuns, schedules, sessions, tasks, toolCalls } from './schema.js';
@@ -96,7 +100,7 @@ export function createRepositories(filename: string, options: { nativeFallback?:
     CREATE TABLE IF NOT EXISTS agent_configs (id TEXT PRIMARY KEY, json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS machines (id TEXT PRIMARY KEY, name TEXT NOT NULL, metadata TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, machine_id TEXT, name TEXT NOT NULL, cwd TEXT NOT NULL, pinned_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, state TEXT NOT NULL, interrupt_intent TEXT, cwd TEXT NOT NULL, model TEXT, reasoning_effort TEXT, system_prompt TEXT, permission_mode TEXT DEFAULT 'full-trust', source TEXT, source_id TEXT, ssh_host TEXT, archived_at TEXT, protocol TEXT, last_message_at TEXT, custom_title TEXT, agent_title TEXT, pinned_at TEXT, ask_user_question_enabled INTEGER, output_plugins TEXT, run_id TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, state TEXT NOT NULL, interrupt_intent TEXT, cwd TEXT NOT NULL, model TEXT, reasoning_effort TEXT, system_prompt TEXT, permission_mode TEXT DEFAULT 'full-trust', source TEXT, source_id TEXT, ssh_host TEXT, archived_at TEXT, protocol TEXT, engine TEXT DEFAULT 'acpx', engine_meta TEXT, last_message_at TEXT, custom_title TEXT, agent_title TEXT, pinned_at TEXT, ask_user_question_enabled INTEGER, output_plugins TEXT, run_id TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, prompt TEXT NOT NULL, sent_prompt TEXT, final_text TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, sequence INTEGER NOT NULL, type TEXT NOT NULL, timestamp TEXT NOT NULL, data TEXT NOT NULL, raw TEXT);
     CREATE UNIQUE INDEX IF NOT EXISTS events_session_seq ON events(session_id, sequence);
@@ -136,6 +140,9 @@ export function createRepositories(filename: string, options: { nativeFallback?:
   if (!sessionColumns.some(column => column.name === 'ask_user_question_enabled')) sqlite.exec('ALTER TABLE sessions ADD COLUMN ask_user_question_enabled INTEGER');
   // 会话级纯 XML 交互插件覆写映射 JSON（Record<pluginId, boolean>）；兼容并与 ask_user_question_enabled 双向同步。
   if (!sessionColumns.some(column => column.name === 'output_plugins')) sqlite.exec('ALTER TABLE sessions ADD COLUMN output_plugins TEXT');
+  // 执行引擎与引擎运行时元数据（默认 'acpx'，存量会话 100% 向后兼容零破坏）。
+  if (!sessionColumns.some(column => column.name === 'engine')) sqlite.exec("ALTER TABLE sessions ADD COLUMN engine TEXT DEFAULT 'acpx'");
+  if (!sessionColumns.some(column => column.name === 'engine_meta')) sqlite.exec('ALTER TABLE sessions ADD COLUMN engine_meta TEXT');
   const projectColumns = sqlite.pragma('table_info(projects)') as Array<{ name: string }>;
   if (!projectColumns.some(column => column.name === 'pinned_at')) sqlite.exec('ALTER TABLE projects ADD COLUMN pinned_at TEXT');
   const taskColumns = sqlite.pragma('table_info(tasks)') as Array<{ name: string }>;
@@ -166,14 +173,29 @@ export function createRepositories(filename: string, options: { nativeFallback?:
     }
     return normalizeSessionOutputPlugins(parsed, legacyAsk);
   };
+  const parseSessionEngineMetaColumn = (raw: string | null | undefined): SessionEngineMeta | null => {
+    if (!raw?.trim()) return null;
+    try {
+      const parsed = JSON.parse(raw);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed as SessionEngineMeta : null;
+    } catch {
+      return null;
+    }
+  };
   const hydrateSessionRow = (row: typeof sessions.$inferSelect): Session => {
     const mergedPlugins = parseSessionOutputPluginsColumn(row.outputPlugins, row.askUserQuestionEnabled);
     const askEnabled = typeof mergedPlugins[BUILTIN_ASK_USER_QUESTION_PLUGIN_ID] === 'boolean'
       ? mergedPlugins[BUILTIN_ASK_USER_QUESTION_PLUGIN_ID]
       : null;
-    const { outputPlugins: _rawPlugins, ...rest } = row;
+    const engine = isExecutionEngineId(row.engine) ? row.engine : DEFAULT_EXECUTION_ENGINE;
+    const engineMeta = parseSessionEngineMetaColumn(row.engineMeta);
+    const engineCapabilities = resolveEngineCapabilities(engine, engineMeta, { agentId: row.agentId });
+    const { outputPlugins: _rawPlugins, engine: _rawEngine, engineMeta: _rawEngineMeta, ...rest } = row;
     return {
       ...(rest as unknown as Session),
+      engine,
+      ...(engineMeta ? { engineMeta } : {}),
+      engineCapabilities,
       askUserQuestionEnabled: askEnabled,
       ...(Object.keys(mergedPlugins).length ? { outputPlugins: mergedPlugins } : {})
     };
@@ -222,6 +244,9 @@ export function createRepositories(filename: string, options: { nativeFallback?:
           pinnedAt: _pinnedAt,
           askUserQuestionEnabled,
           outputPlugins,
+          engine,
+          engineMeta,
+          engineCapabilities: _engineCapabilities,
           ...row
         } = s;
         const persisted = {
@@ -231,8 +256,12 @@ export function createRepositories(filename: string, options: { nativeFallback?:
           archivedAt: row.archivedAt ?? null
         };
         const pluginColumns = serializeSessionPluginColumns(outputPlugins, askUserQuestionEnabled);
+        const normalizedEngine = isExecutionEngineId(engine) ? engine : DEFAULT_EXECUTION_ENGINE;
+        const serializedEngineMeta = engineMeta && typeof engineMeta === 'object' ? JSON.stringify(engineMeta) : null;
         const inserted = {
           ...persisted,
+          engine: normalizedEngine,
+          engineMeta: serializedEngineMeta,
           askUserQuestionEnabled: pluginColumns.askUserQuestionEnabled,
           outputPlugins: pluginColumns.outputPluginsJson
         };
@@ -267,6 +296,13 @@ export function createRepositories(filename: string, options: { nativeFallback?:
         db.update(sessions).set({
           askUserQuestionEnabled: pluginColumns.askUserQuestionEnabled,
           outputPlugins: pluginColumns.outputPluginsJson,
+          updatedAt: updatedAt ?? new Date().toISOString()
+        }).where(eq(sessions.id, id)).run();
+      },
+      async saveEngineMeta(id, engineMeta, updatedAt) {
+        const serialized = engineMeta && typeof engineMeta === 'object' ? JSON.stringify(engineMeta) : null;
+        db.update(sessions).set({
+          engineMeta: serialized,
           updatedAt: updatedAt ?? new Date().toISOString()
         }).where(eq(sessions.id, id)).run();
       }

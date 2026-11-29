@@ -27,6 +27,7 @@ function packageBin(packageName, binName) {
 const aliases = new Map([
   ['acpx/runtime', fileURLToPath(import.meta.resolve('acpx/runtime'))],
   ['@agent-dock/agent-dock-acp-client', 'packages/acp-client/src/index.ts'],
+  ['@agent-dock/agent-dock-herder-client', 'packages/herder-client/src/index.ts'],
   ['@agent-dock/agent-dock-config', 'packages/config/src/index.ts'],
   ['@agent-dock/agent-dock-runtime', 'packages/agent-runtime/src/index.ts'],
   ['@agent-dock/agent-dock-shared', 'packages/shared/src/index.ts'],

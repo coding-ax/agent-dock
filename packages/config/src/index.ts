@@ -1,4 +1,13 @@
-import { agentConfigSchema, antigravityAuthErrorPattern, type AgentConfig } from '@agent-dock/agent-dock-shared';
+import {
+  agentConfigSchema,
+  antigravityAuthErrorPattern,
+  DEFAULT_EXECUTION_ENGINE,
+  DEFAULT_HERDR_ENGINE_SETTINGS,
+  executionEngineSettingsSchema,
+  isExecutionEngineId,
+  type AgentConfig,
+  type ExecutionEngineSettings
+} from '@agent-dock/agent-dock-shared';
 import { listAcpxBuiltinAgents } from '@agent-dock/agent-dock-acp-client';
 import { commandExists } from '@agent-dock/agent-dock-transports';
 import { z } from 'zod';
@@ -12,6 +21,10 @@ export const appConfigSchema = z.object({
   port: z.number().int().positive().default(4310),
   databaseUrl: z.string().default('./.agentdock/agentdock.db'),
   acpxCommand: z.string().default('acpx'),
+  executionEngine: executionEngineSettingsSchema.default({
+    defaultEngine: DEFAULT_EXECUTION_ENGINE,
+    herder: DEFAULT_HERDR_ENGINE_SETTINGS
+  }),
   driverIdleTimeoutMs: z.number().nonnegative().default(6 * 60 * 60_000),
   cleanupIntervalMs: z.number().positive().default(5 * 60_000),
   /** agentdock 自身的根目录。内置 Agent 的默认 cwd、数据库路径、平台借 Agent 跑任务时的默认工作目录都落在这里。 */
@@ -95,11 +108,27 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
     const configured = agentConfigSchema.parse(agent);
     if (commandExists(configured.command)) agents.set(configured.id, { ...configured, cwd: configured.cwd ?? defaultCwd, version: configured.version ?? cliVersion(configured.command) });
   }
+  const envDefaultEngine = env.AGENTDOCK_DEFAULT_ENGINE?.trim().toLowerCase();
+  const executionEngine: ExecutionEngineSettings = {
+    defaultEngine: isExecutionEngineId(envDefaultEngine) ? envDefaultEngine : DEFAULT_EXECUTION_ENGINE,
+    herder: {
+      socketPath: env.AGENTDOCK_HERDR_SOCKET_PATH?.trim() ?? DEFAULT_HERDR_ENGINE_SETTINGS.socketPath,
+      sessionName: env.AGENTDOCK_HERDR_SESSION?.trim() ?? DEFAULT_HERDR_ENGINE_SETTINGS.sessionName,
+      binaryPath: env.AGENTDOCK_HERDR_BINARY?.trim() || DEFAULT_HERDR_ENGINE_SETTINGS.binaryPath,
+      enableTranscriptSidecar: env.AGENTDOCK_HERDR_TRANSCRIPT_SIDECAR !== undefined
+        ? !['0', 'false', 'off'].includes(env.AGENTDOCK_HERDR_TRANSCRIPT_SIDECAR.trim().toLowerCase())
+        : DEFAULT_HERDR_ENGINE_SETTINGS.enableTranscriptSidecar,
+      autoStartServer: env.AGENTDOCK_HERDR_AUTO_START !== undefined
+        ? !['0', 'false', 'off'].includes(env.AGENTDOCK_HERDR_AUTO_START.trim().toLowerCase())
+        : DEFAULT_HERDR_ENGINE_SETTINGS.autoStartServer
+    }
+  };
   return appConfigSchema.parse({
     host: env.AGENTDOCK_LOCAL_ONLY === 'true' ? '127.0.0.1' : env.AGENTDOCK_HOST,
     port: env.AGENTDOCK_PORT ? Number(env.AGENTDOCK_PORT) : undefined,
     databaseUrl: resolve(defaultCwd, env.AGENTDOCK_DATABASE_URL ?? './.agentdock/agentdock.db'),
     acpxCommand: env.AGENTDOCK_ACPX_COMMAND,
+    executionEngine,
     driverIdleTimeoutMs: env.AGENTDOCK_DRIVER_IDLE_TIMEOUT_MS ? Number(env.AGENTDOCK_DRIVER_IDLE_TIMEOUT_MS) : undefined,
     cleanupIntervalMs: env.AGENTDOCK_CLEANUP_INTERVAL_MS ? Number(env.AGENTDOCK_CLEANUP_INTERVAL_MS) : undefined,
     defaultCwd,

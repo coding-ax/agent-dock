@@ -29,4 +29,13 @@ describe('会话初始 system prompt', () => {
     expect(result).not.toContain('TARGET_ID');
     expect(result.split('\n').length).toBeLessThanOrEqual(6);
   });
+
+  it('Herdr 执行引擎下给出精准简洁的 Herdr 运行引导而非 ACPX 约束', () => {
+    const result = buildInitialSystemPrompt({ id: 'ses_herder_1', engine: 'herder' });
+    expect(result).toContain('Herdr');
+    expect(result).toContain('ses_herder_1');
+    expect(result).toContain('agent-dock schedule -h');
+    expect(result).toContain('agent-dock theme -h');
+    expect(result).not.toContain('ACPX 按轮次收口');
+  });
 });

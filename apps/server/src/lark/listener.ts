@@ -1109,7 +1109,14 @@ const groupPanel = (group: TraceGroup, index: number, terminal = false, locale: 
   const thinkingEntries = group.narratives.filter(entry => entry.type === 'thinking' && String(entry.data.text ?? '').trim());
   const actionElements = visibleActions.flatMap((entry, actionIndex): LarkCardElement[] => {
     if (entry.type === 'tool_call' || entry.type === 'tool_result') return [toolPanel(entry, `${index}_${actionIndex}`, locale)];
-    if (entry.type === 'permission_request') return [{ tag: 'markdown', content: `**${tShared(locale, 'lark.card.permission.title')}**　<text_tag color='orange'>${entry.data.status ?? tShared(locale, 'lark.card.permission.pending')}</text_tag>\n\n${truncate(entry.data.title, 800)}`, text_size: 'x-small', margin: '0px' }];
+    if (entry.type === 'permission_request') {
+      const blockedHint = entry.data.source === 'herder_blocked'
+        ? (locale === 'en-US'
+          ? '\n\n*Herdr direct-CLI mode: open the Web Live Terminal or send quick keys (`Enter` / `Esc`) to continue.*'
+          : '\n\n*Herdr 直驱终端模式：请在 Web 端打开「实时终端」或点击快捷按键（Enter / Esc）继续。*')
+        : '';
+      return [{ tag: 'markdown', content: `**${tShared(locale, 'lark.card.permission.title')}**　<text_tag color='orange'>${entry.data.status ?? tShared(locale, 'lark.card.permission.pending')}</text_tag>\n\n${truncate(entry.data.title, 800)}${blockedHint}`, text_size: 'x-small', margin: '0px' }];
+    }
     if (entry.type === 'error') return [{ tag: 'markdown', content: `<text_tag color='yellow'>${tShared(locale, 'lark.card.error.tag')}</text_tag>\n\n${truncate(entry.data.message ?? tShared(locale, 'lark.card.error.fallback'), 1_500)}`, text_size: 'x-small', margin: '0px' }];
     if (entry.type === 'raw_terminal') return [toolPanel({ ...entry, type: 'tool_result', data: { ...entry.data, name: 'terminal', output: entry.data.text, status: 'completed' } }, `${index}_${actionIndex}`, locale)];
     return [];

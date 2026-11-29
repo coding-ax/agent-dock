@@ -29,6 +29,7 @@ import { defaultSessionTokenTtlMs, initWebAccess, issueMasterToken, loadOrCreate
 import { ShareLinkService } from './share-link.js';
 import { TaskRecoveryService } from './task-recovery/service.js';
 import { initServerLocale, LocaleService } from './locale-service.js';
+import { ExecutionEngineService } from './execution-engine-service.js';
 
 export interface StartLocalServerOptions { env?: NodeJS.ProcessEnv; webRoot?: string; groupToolsCommand?: string; /** 当前 CLI 入口，给界面一键升级跑 `agent-dock update`；不传则不挂升级路由。 */ cliEntrypoint?: string }
 export interface LocalServer {
@@ -73,13 +74,26 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
   });
   let outputPlugins: OutputPluginService | undefined;
   let askUserQuestion: AskUserQuestionService | undefined;
+  const executionEngine = new ExecutionEngineService({
+    config: repos.config,
+    defaults: config.executionEngine,
+    env
+  });
   const runtime = new AgentDockRuntime(repos, {
     acpxCommand: config.acpxCommand,
+    getExecutionEngineSettings: () => executionEngine.getSettings(),
     driverIdleTimeoutMs: config.driverIdleTimeoutMs,
     cleanupIntervalMs: config.cleanupIntervalMs,
     // agentdock_database：告诉 Agent 自己跑在哪个 daemon 上，CLI 的自杀保护靠它区分「重启自己」和「操作沙箱」。
     sessionEnvironment: session => ({ agentdock_database: config.databaseUrl, ...capabilities.environmentFor(session) }),
-    createSystemPrompt: buildInitialSystemPrompt,
+    createSystemPrompt: async session => {
+      const base = buildInitialSystemPrompt(session);
+      if (session.engine === 'herder' && session.engineCapabilities?.systemPromptChannel === 'cli-flag' && outputPlugins) {
+        const pluginGuidance = await outputPlugins.initialSystemPromptForSession(session);
+        return [base, pluginGuidance].filter(Boolean).join('\n\n');
+      }
+      return base;
+    },
     // 先串飞书工具提示，再串主会话快照，最后按开关注入所有启用的纯 XML 交互插件协议；均只影响实际发给 Agent 的文本，不改变时间线用户原话。
     sessionPrompt: async (session, prompt, origin) => {
       const withTools = await agentTools.promptForSession(session, prompt);
@@ -214,7 +228,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
         return false;
       }
     });
-    app = await buildApp(runtime, { webRoot, webAuth, shareLinks, schedules, ...(assistant ? { assistant } : {}), ...(selfUpdate ? { selfUpdate } : {}), system: { keepAwake, locale: localeService, ...(autostart ? { autostart } : {}) }, llm: { service: llm }, sideChatConfig, outputPlugins, askUserQuestion, notifications, boards, themes, taskRecovery, lark: { env, config: repos.config, agents: repos.agents, cardMappings: repos.channelMappings, runtime, agentTools, turnTracker: larkTurnTracker, listeningDisabled: env.AGENTDOCK_DISABLE_LARK_LISTENER === 'true' }, larkAvatar });
+    app = await buildApp(runtime, { webRoot, webAuth, shareLinks, schedules, ...(assistant ? { assistant } : {}), ...(selfUpdate ? { selfUpdate } : {}), system: { keepAwake, locale: localeService, ...(autostart ? { autostart } : {}) }, executionEngine, llm: { service: llm }, sideChatConfig, outputPlugins, askUserQuestion, notifications, boards, themes, taskRecovery, lark: { env, config: repos.config, agents: repos.agents, cardMappings: repos.channelMappings, runtime, agentTools, turnTracker: larkTurnTracker, listeningDisabled: env.AGENTDOCK_DISABLE_LARK_LISTENER === 'true' }, larkAvatar });
     await app.listen(listenOptions(config));
     // 听到端口后再开始扫描：启动失败时不会先投递出去一半。
     notifications.start();

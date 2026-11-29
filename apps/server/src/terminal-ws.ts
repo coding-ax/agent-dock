@@ -2,6 +2,7 @@ import type { Server } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { WebSocketServer } from 'ws';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
+import { attachHerdrTerminal } from '@agent-dock/agent-dock-herder-client';
 import { isLocalOwnerRequest, issueMasterToken, parseCookieHeader, sessionTokenAllows, verifyWebToken, webAccessCookieName, webAccessSessionCookieName } from './web-access.js';
 import { TerminalManager, encodeFrame, parseTerminalFrame, type TerminalFrame } from './terminal-manager.js';
 
@@ -61,19 +62,40 @@ export function registerTerminalWebSockets(server: Server, runtime: AgentDockRun
       const session = await runtime.getSession(sessionId);
       if (!session) return reject(socket, 404, '{"error":{"code":"SESSION_NOT_FOUND","message":"Session not found"}}');
 
+      const requestedMode = url.searchParams.get('mode')?.trim().toLowerCase();
+      const herdrConn = requestedMode !== 'shell' && session.engine === 'herder' && typeof runtime.getSessionHerdrConnection === 'function'
+        ? await runtime.getSessionHerdrConnection(sessionId).catch(() => undefined)
+        : undefined;
+
       wss.handleUpgrade(request, socket, head, ws => {
         const client = {
           alive: true,
           send(frame: TerminalFrame) { if (ws.readyState === ws.OPEN) ws.send(encodeFrame(frame)); }
         };
-        let handle: ReturnType<TerminalManager['attach']>;
-        try { handle = manager.attach(sessionId, session.cwd, client, { ...(session.sshHost ? { sshHost: session.sshHost } : {}) }); }
-        catch {
-          ws.close(1011, '终端启动失败');
-          return;
+        let handle: { write(data: string): void; resize(cols: number, rows: number): void; close(): void };
+        if (herdrConn) {
+          try {
+            handle = attachHerdrTerminal({
+              paneId: herdrConn.paneId,
+              binaryPath: herdrConn.binaryPath,
+              socketPath: herdrConn.socketPath,
+              sessionName: herdrConn.sessionName,
+              mode: requestedMode === 'observe' ? 'observe' : 'control',
+              onFrame: frame => client.send(frame)
+            });
+          } catch {
+            ws.close(1011, 'Herdr 实时终端连接失败');
+            return;
+          }
+        } else {
+          try { handle = manager.attach(sessionId, session.cwd, client, { ...(session.sshHost ? { sshHost: session.sshHost } : {}) }); }
+          catch {
+            ws.close(1011, '终端启动失败');
+            return;
+          }
+          // 后加入者从干净屏幕开始，不回补 scrollback（v1 接受）。
+          ws.send(encodeFrame({ type: 'output', data: manager.resetSequence() }));
         }
-        // 后加入者从干净屏幕开始，不回补 scrollback（v1 接受）。
-        ws.send(encodeFrame({ type: 'output', data: manager.resetSequence() }));
         ws.on('message', raw => {
           const frame = parseTerminalFrame(raw.toString('utf8'));
           if (!frame) return;
