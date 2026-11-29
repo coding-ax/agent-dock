@@ -1568,6 +1568,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             )}
             <div className="ml-auto flex flex-wrap items-center gap-1">
               {([
+                { label: '↑', keys: ['up'] },
+                { label: '↓', keys: ['down'] },
                 { label: 'Enter', keys: ['enter'] },
                 { label: 'y', keys: ['y', 'enter'] },
                 { label: 'n', keys: ['n', 'enter'] },

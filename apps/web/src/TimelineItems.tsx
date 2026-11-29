@@ -407,6 +407,8 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
   && prev.groups.every((group, index) => group.id === next.groups[index]!.id && groupRenderSignature(group) === groupRenderSignature(next.groups[index]!)));
 
 const HERDER_QUICK_KEYS: ReadonlyArray<{ label: string; keys: string[]; tone?: 'primary' | 'danger' }> = [
+  { label: '↑', keys: ['up'] },
+  { label: '↓', keys: ['down'] },
   { label: 'Enter', keys: ['enter'], tone: 'primary' },
   { label: 'y', keys: ['y', 'enter'] },
   { label: 'n', keys: ['n', 'enter'] },
@@ -429,17 +431,38 @@ const PermissionCard = memo(function PermissionCard({
   const isPending = event.data.status === 'pending';
 
   if (isHerderBlocked) {
-    return <div data-herder-blocked-card="" className="ui-timeline-item my-4 rounded-xl border border-amber-200 bg-amber-50/75 px-4 py-3.5">
+    const isApproved = event.data.status === 'approved';
+    const isRejected = event.data.status === 'rejected';
+    const statusLabel = isPending
+      ? L("等待按键", "Waiting for input")
+      : isApproved
+        ? L("已放行", "Approved")
+        : isRejected
+          ? L("已取消", "Cancelled")
+          : String(event.data.status);
+    const previewText = typeof event.data.preview === 'string' && event.data.preview.trim() ? event.data.preview.trim() : undefined;
+    return <div data-herder-blocked-card="" className={`ui-timeline-item my-4 rounded-xl border px-4 py-3.5 ${
+      isPending ? 'border-amber-200 bg-amber-50/75' : 'border-zinc-200 bg-zinc-50/70'
+    }`}>
       <div className="flex items-start gap-3">
-        <span className="mt-0.5 shrink-0 text-amber-700"><Terminal size={15}/></span>
+        <span className={`mt-0.5 shrink-0 ${isPending ? 'text-amber-700' : 'text-zinc-500'}`}><Terminal size={15}/></span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-sm font-semibold text-zinc-900">{L("终端等待交互确认（Herdr）", "Terminal Awaiting Input (Herdr)")}</span>
-            <span className="rounded-full border border-amber-200 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-700">
-              {isPending ? L("等待按键", "Waiting for input") : String(event.data.status)}
+            <span className={`rounded-full border bg-white px-2 py-0.5 text-[11px] font-medium ${
+              isPending
+                ? 'border-amber-200 text-amber-700'
+                : isApproved
+                  ? 'border-emerald-200 text-emerald-700'
+                  : 'border-zinc-200 text-zinc-600'
+            }`}>
+              {statusLabel}
             </span>
           </div>
           {event.data.title && <p className="mt-1 whitespace-pre-wrap break-words font-mono text-[12.5px] leading-5 text-zinc-700">{event.data.title}</p>}
+          {previewText && (
+            <pre data-herder-blocked-preview="" className="mt-2 max-h-40 overflow-auto rounded-lg border border-zinc-200/80 bg-zinc-900 px-3 py-2 font-mono text-[11.5px] leading-5 text-zinc-100 whitespace-pre-wrap break-words">{previewText}</pre>
+          )}
           <p className="mt-1.5 text-[12px] leading-5 text-zinc-500">
             {L("Herdr 终端直驱模式不支持 ACP 前置工具拦截；可点击下方快捷按键直接向 CLI 发送响应，或打开实时终端接管。", "Herdr PTY mode does not intercept tools before execution; send quick keys below or attach to the live terminal to respond.")}
           </p>

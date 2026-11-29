@@ -1,10 +1,18 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
-import { DEFAULT_HERDR_ENGINE_SETTINGS, type AgentConfig } from '@agent-dock/agent-dock-shared';
+import { DEFAULT_HERDR_ENGINE_SETTINGS, type AgentConfig, type AgentEvent } from '@agent-dock/agent-dock-shared';
 import { MockHerdrServer } from '../../../packages/herder-client/src/mock-server.js';
 import { buildApp } from './app.js';
 import { ExecutionEngineService } from './execution-engine-service.js';
+import { saveLarkConfig } from './lark/config.js';
+import { larkHandoverChannel } from './lark/handover-binding.js';
+import { LARK_ASK_ACTION_SUBMIT, LARK_ASK_CARD_CHANNEL } from './lark/ask-user-question-card.js';
+import { LarkMessageCoordinator, renderLarkCardElements, toLarkCardCallbackResponse } from './lark/listener.js';
+import type { LarkCardService } from './lark/service.js';
+import { LarkTurnSyncService, type LarkTurnSyncCardPort } from './lark/turn-sync.js';
+import { LarkTurnTracker } from './lark/turn-tracker.js';
+import { AskUserQuestionService } from './ask-user-question.js';
 import { OutputPluginService } from './output-plugins/index.js';
 
 function makeAgent(id: string, overrides: Partial<AgentConfig> = {}): AgentConfig {
@@ -199,6 +207,260 @@ describe('Server execution engine API routes & Herdr integration', () => {
       );
       expect(turn2).toContain('用户询问卡片协议已关闭');
     } finally {
+      repos.close();
+    }
+  });
+
+  it('Scenario 5: verifies Herdr x Lark turn-sync, rich Markdown fallback, source badges, XML card lock, and herder_blocked quick-key flow after v0.3.31', async () => {
+    const richXmlReply = [
+      'Herdr 执行总结：',
+      '',
+      '> [!TIP]',
+      '> Herdr 混合读面与 `v0.3.31` 富文本 ==零冲突共存==，按 <kbd>Esc</kbd> 关闭全屏预览。',
+      '',
+      '```metrics',
+      '引擎: Herdr v0.9.5 | JSONL 旁路',
+      '单测通过: 100% | +0 回归',
+      '```',
+      '',
+      '```mermaid',
+      'flowchart LR',
+      '  A[AgentDock] --> B[Herdr PTY]',
+      '```',
+      '',
+      '<agentdock-ask-user-question id="herdr_lark_q1" title="确认发布策略">',
+      '  <question id="channel" multi="false" allow-other="true">',
+      '    <prompt>选择本次发布渠道？</prompt>',
+      '    <option value="beta" recommended="true" description="先发测试版">发布 @beta</option>',
+      '    <option value="latest" description="直接发正式版">发布 0.3.32 latest</option>',
+      '  </question>',
+      '</agentdock-ask-user-question>'
+    ].join('\n');
+
+    let promptCount = 0;
+    mockHerdr = new MockHerdrServer({
+      onPrompt: (pane, text, helpers) => {
+        promptCount += 1;
+        if (promptCount === 1) {
+          helpers.setStatus(pane.pane.pane_id, 'working');
+          setTimeout(() => {
+            helpers.appendOutput(pane.pane.pane_id, `${richXmlReply}\n`);
+            helpers.setStatus(pane.pane.pane_id, 'done');
+          }, 20);
+          return;
+        }
+        if (text.includes('trigger-blocked')) {
+          helpers.appendOutput(pane.pane.pane_id, '❯ No, exit\n  Yes, I trust this folder\n');
+          setTimeout(() => {
+            helpers.setStatus(pane.pane.pane_id, 'blocked', { stateLabels: { blocked: 'Trust workspace check' } });
+          }, 15);
+          return;
+        }
+        helpers.setStatus(pane.pane.pane_id, 'working');
+        setTimeout(() => {
+          helpers.appendOutput(pane.pane.pane_id, `Received follow-up: ${text.slice(0, 80)}\n`);
+          helpers.setStatus(pane.pane.pane_id, 'done');
+        }, 20);
+      },
+      onSendKeys: (pane, keys, helpers) => {
+        if (keys.includes('enter')) {
+          helpers.appendOutput(pane.pane.pane_id, 'Trust confirmed via quick keys!\n');
+          helpers.setStatus(pane.pane.pane_id, 'done');
+        }
+      }
+    });
+
+    const socketPath = await mockHerdr.listen();
+    const repos = createRepositories(':memory:');
+    const executionEngine = new ExecutionEngineService({
+      config: repos.config,
+      defaults: {
+        defaultEngine: 'herder',
+        herder: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false }
+      },
+      commandExists: cmd => ['kimi', 'herdr'].includes(cmd)
+    });
+    const runtime = new AgentDockRuntime(repos, {
+      getExecutionEngineSettings: () => executionEngine.getSettings(),
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true })
+    });
+    const outputPlugins = new OutputPluginService({ config: repos.config, channelMappings: repos.channelMappings, runtime });
+    const askService = new AskUserQuestionService({ config: repos.config, channelMappings: repos.channelMappings, runtime, outputPlugins });
+    const turnTracker = new LarkTurnTracker();
+
+    const sentCards: Array<Record<string, unknown>> = [];
+    const updatedCards: Array<Record<string, unknown>> = [];
+    const interactiveCards: Array<{ chatId?: string; card: Record<string, unknown> }> = [];
+    let cardSeq = 0;
+    const cardPort = {
+      send: vi.fn(async (input: Record<string, unknown>) => {
+        sentCards.push(input);
+        return { messageId: `om_turn_${++cardSeq}`, chatId: 'oc_herdr_lark' };
+      }),
+      update: vi.fn(async (input: Record<string, unknown>) => {
+        updatedCards.push(input);
+        return { messageId: String(input.messageId), chatId: 'oc_herdr_lark' };
+      }),
+      sendText: vi.fn(async () => ({ messageId: `om_txt_${++cardSeq}`, chatId: 'oc_herdr_lark' })),
+      sendInteractiveCard: vi.fn(async (input: { chatId?: string; card: Record<string, unknown> }) => {
+        interactiveCards.push(input);
+        return { messageId: `om_ask_${++cardSeq}`, chatId: input.chatId ?? 'oc_herdr_lark' };
+      }),
+      updateInteractiveCard: vi.fn(async () => ({ messageId: 'om_ask_1', chatId: 'oc_herdr_lark' })),
+      getUserName: vi.fn(async () => '暮雪离歌'),
+      getChat: vi.fn(async () => ({ chatId: 'oc_herdr_lark', name: 'Herdr QA 群', userCount: 1 }))
+    };
+
+    const app = await buildApp(runtime, { executionEngine });
+    const syncService = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker,
+      outputPlugins,
+      resolveService: async () => cardPort as unknown as LarkTurnSyncCardPort,
+      log: { info: () => undefined, warn: () => undefined, error: () => undefined }
+    });
+
+    try {
+      await runtime.initialize([makeAgent('kimi')]);
+      await saveLarkConfig(repos.config, undefined, {
+        appId: 'cli_herdr_bot',
+        appSecret: 'secret_herdr_bot',
+        name: 'Herdr 测试机器人',
+        defaultAgentId: 'kimi',
+        listening: true,
+        pushIntervalMs: 500
+      });
+
+      const session = await runtime.start({ agentId: 'kimi', engine: 'herder', cwd: process.cwd() });
+      const handoverChannel = larkHandoverChannel('cli_herdr_bot');
+      await repos.channelMappings.save({
+        id: `${handoverChannel}:oc_herdr_lark`,
+        channel: handoverChannel,
+        externalId: 'oc_herdr_lark',
+        sessionId: session.id,
+        extra: JSON.stringify({
+          appId: 'cli_herdr_bot',
+          chatId: 'oc_herdr_lark',
+          sessionId: session.id,
+          name: 'Herdr QA 群',
+          turnSync: { enabled: true, web: true, supervision: true, schedule: true, maintenance: false }
+        }),
+        createdAt: new Date().toISOString()
+      });
+
+      syncService.start();
+
+      // 1. Run Herdr turn containing v0.3.31 rich Markdown + trailing AskUserQuestion XML
+      const turn1 = await runtime.send(session.id, '输出 Herdr 压测总结与发布策略选择');
+      expect(turn1.status).toBe('completed');
+      await syncService.flushPending();
+
+      // Verify turn-sync card pushed with 20-origin sourceBadge + degraded rich Markdown
+      const finalCardPayload = (updatedCards.at(-1) ?? sentCards.at(-1)) as {
+        sourceBadge?: { label: string; color: string };
+        elements?: Array<{ element_id?: string; content?: string }>;
+      } | undefined;
+      expect(finalCardPayload).toBeDefined();
+      expect(finalCardPayload?.sourceBadge).toEqual({ label: '💻 网页同步', color: 'blue' });
+      const finalOutputEl = finalCardPayload?.elements?.find(el => el.element_id === 'final_output');
+      const finalContent = String(finalOutputEl?.content ?? '');
+      expect(finalContent).toContain('💡 **提示**');
+      expect(finalContent).toContain('**零冲突共存**');
+      expect(finalContent).toContain('`Esc`');
+      expect(finalContent).toContain('- **引擎**：**Herdr v0.9.5**（JSONL 旁路）');
+      expect(finalContent).toContain('👇 请在下方交互卡片中确认并作答');
+      expect(finalContent).not.toContain('```metrics');
+      expect(finalContent).not.toContain('<agentdock-ask-user-question');
+
+      // 2. Verify AskUserQuestion XML card dispatched with sourceBadge and locks on Lark callback
+      expect(interactiveCards).toHaveLength(1);
+      const askCardJson = JSON.stringify(interactiveCards[0]!.card);
+      expect(askCardJson).toContain('确认发布策略');
+      expect(askCardJson).toContain('💻 网页同步');
+
+      const askMappings = await repos.channelMappings.list(LARK_ASK_CARD_CHANNEL);
+      expect(askMappings).toHaveLength(1);
+      const persistedCard = JSON.parse(askMappings[0]!.extra!) as { cardId: string; messageId: string };
+
+      const coordinator = new LarkMessageCoordinator(
+        runtime as any,
+        cardPort as unknown as LarkCardService,
+        { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        () => 0,
+        'ou_bot',
+        undefined,
+        repos.channelMappings,
+        repos.config,
+        askService,
+        outputPlugins,
+        undefined,
+        turnTracker,
+        10
+      );
+      const callbackRes = await coordinator.handleAction(
+        { action: LARK_ASK_ACTION_SUBMIT, card_id: persistedCard.cardId },
+        'ou_user_1',
+        {
+          openMessageId: persistedCard.messageId,
+          openChatId: 'oc_herdr_lark',
+          formValue: { q_0_sel: 'beta' }
+        }
+      );
+      // Verify v0.3.31 Schema 2.0 synchronous locked card response
+      const cbResp = toLarkCardCallbackResponse(callbackRes);
+      expect(cbResp?.toast.type).toBe('success');
+      expect(cbResp?.card?.type).toBe('raw');
+      const syncCard = cbResp?.card?.data as { schema?: string; header?: { template?: string }; body?: { elements?: Array<{ tag?: string }> } };
+      expect(syncCard?.schema).toBe('2.0');
+      expect(syncCard?.header?.template).toBe('green');
+      expect(syncCard?.body?.elements?.some(el => el.tag === 'form' || el.tag === 'button')).toBe(false);
+      const lockedCardJson = JSON.stringify(syncCard);
+      expect(lockedCardJson).toContain('发布 @beta');
+      expect(lockedCardJson).not.toContain(LARK_ASK_ACTION_SUBMIT);
+
+      // Wait briefly for the dispatched answer turn on the Herdr session to settle
+      await new Promise(resolve => setTimeout(resolve, 120));
+
+      // 3. Verify herder_blocked renders Lark direct-CLI hint (zh-CN + en-US) and quick keys unblock via HTTP route
+      const blockedEvents: AgentEvent[] = [{
+        id: 'evt_blocked_1',
+        sessionId: session.id,
+        sequence: 99,
+        type: 'permission_request',
+        timestamp: new Date().toISOString(),
+        data: { id: 'perm_h1', title: 'Trust workspace check', status: 'pending', source: 'herder_blocked' }
+      }];
+      const zhEls = JSON.stringify(renderLarkCardElements(blockedEvents, { traceLimit: 10 }, false, false, { locale: 'zh-CN' }));
+      const enEls = JSON.stringify(renderLarkCardElements(blockedEvents, { traceLimit: 10 }, false, false, { locale: 'en-US' }));
+      expect(zhEls).toContain('Herdr 直驱终端模式');
+      expect(zhEls).toContain('实时终端');
+      expect(enEls).toContain('Herdr direct-CLI mode');
+      expect(enEls).toContain('Web Live Terminal');
+
+      const blockedTurnPromise = runtime.send(session.id, 'trigger-blocked');
+      // Wait for blocked state
+      for (let i = 0; i < 40; i++) {
+        const s = await runtime.getSessionWithTitle(session.id);
+        if (s?.state === 'waiting_for_permission' || s?.engineMeta?.blocked) break;
+        await new Promise(r => setTimeout(r, 20));
+      }
+      // Down arrow keeps blocked; Enter unblocks cleanly via HTTP route
+      const downRes = await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/herder/keys`, payload: { keys: ['down'] } });
+      expect(downRes.statusCode).toBe(200);
+      expect((await runtime.getSessionWithTitle(session.id))?.state).toBe('waiting_for_permission');
+
+      const enterRes = await app.inject({ method: 'POST', url: `/api/sessions/${session.id}/herder/keys`, payload: { keys: ['enter'] } });
+      expect(enterRes.statusCode).toBe(200);
+      const blockedTurn = await blockedTurnPromise;
+      expect(blockedTurn.status).toBe('completed');
+      expect(blockedTurn.finalText).toContain('Trust confirmed via quick keys!');
+      coordinator.stop();
+    } finally {
+      syncService.close();
+      await app.close();
+      await runtime.shutdown();
       repos.close();
     }
   });

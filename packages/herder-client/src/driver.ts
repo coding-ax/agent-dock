@@ -31,6 +31,7 @@ import { diffTerminalSnapshot, extractFinalPtyAnswer, sanitizePtyPreviewDelta } 
 import { HerdrRpcError, HerdrSocketClient, type HerdrEventSubscription } from './socket-client.js';
 import {
   defaultTranscriptReaderRegistry,
+  extractNativeSessionIdFromTranscriptPath,
   TranscriptFileTailer,
   type TranscriptReaderRegistry,
   type TranscriptSidecarAdapter
@@ -85,6 +86,28 @@ interface ActiveTurnContext {
 }
 
 const ACTIVE_SPINNER_TAIL_RE = /(?:[•·⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣽⣻⢿⡿⣟⣯⣷]\s*(?:Working|Generating|Thinking|Running|Reading|Searching|Exploring)\b|esc to (?:interrupt|cancel))/i;
+const HERDR_NAVIGATION_ONLY_KEYS = new Set(['up', 'down', 'left', 'right', 'tab', 'shift+tab', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright']);
+const BOX_RULE_LINE_RE = /^[─━═┄┅┈┉\-_=]{4,}$/;
+
+function isNavigationOnlyKeys(keys: string[]): boolean {
+  return keys.length > 0 && keys.every(k => HERDR_NAVIGATION_ONLY_KEYS.has(k.trim().toLowerCase()));
+}
+
+function extractBlockedPanePreview(snapshot?: string): string | undefined {
+  if (!snapshot) return undefined;
+  const lines = snapshot
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .split('\n')
+    .map(l => l.trimEnd())
+    .filter(l => {
+      const trimmed = l.trim();
+      return trimmed.length > 0 && !BOX_RULE_LINE_RE.test(trimmed);
+    });
+  if (!lines.length) return undefined;
+  const tail = lines.slice(-8).join('\n').trim();
+  return tail.length > 480 ? `…\n${tail.slice(-478)}` : tail;
+}
 
 const PANE_SHELL_BLOCKED_PATTERNS: ReadonlyArray<{ re: RegExp; reason: string }> = [
   { re: /\bLogin to TRAE CLI\b|\bSign in to\b|\bPaste your TRAE\b/i, reason: 'Trae CLI 等待登录认证（可在实时终端完成登录）' },
@@ -148,6 +171,7 @@ export class HerdrAgentDriver {
   private activeTurn?: ActiveTurnContext;
   private activeBlockedPermissionId?: string;
   private lastKeysSentAtMs = 0;
+  private needsInputLineClear = false;
   private sidecarAdapter?: TranscriptSidecarAdapter;
   private sidecarTailer?: TranscriptFileTailer;
   private sidecarChain: Promise<void> = Promise.resolve();
@@ -538,8 +562,13 @@ export class HerdrAgentDriver {
         writeFileSync(systemPromptFile, trimmedSystemPrompt, 'utf8');
         this.systemPromptFilePath = systemPromptFile;
       }
+      const effectiveResumeSessionId = this.options.resumeSessionId
+        ?? this.meta.nativeSessionId
+        ?? (this.meta.transcriptPath && this.sidecarAdapter
+          ? extractNativeSessionIdFromTranscriptPath(this.sidecarAdapter.id, this.meta.transcriptPath)
+          : undefined);
       const args = buildHerdrAgentArgs(this.agent, {
-        resumeSessionId: this.options.resumeSessionId ?? this.meta.nativeSessionId,
+        resumeSessionId: effectiveResumeSessionId,
         systemPromptFile
       });
 
@@ -688,9 +717,13 @@ export class HerdrAgentDriver {
     if (seekToEndIfExisting) {
       await this.sidecarTailer.seekToEnd();
     }
+    const derivedNativeSessionId = !this.meta.nativeSessionId
+      ? extractNativeSessionIdFromTranscriptPath(this.sidecarAdapter.id, filePath)
+      : undefined;
     this.emitMeta({
       transcriptSource: this.sidecarAdapter.id,
-      transcriptPath: filePath
+      transcriptPath: filePath,
+      ...(derivedNativeSessionId ? { nativeSessionId: derivedNativeSessionId } : {})
     });
   }
 
@@ -844,21 +877,36 @@ export class HerdrAgentDriver {
       if (!this.activeBlockedPermissionId) {
         const permId = `herdr_blocked_${randomUUID().slice(0, 8)}`;
         this.activeBlockedPermissionId = permId;
+        const basePayload = {
+          id: permId,
+          title: reason,
+          status: 'pending',
+          source: 'herder_blocked',
+          paneId: this.meta.paneId,
+          quickKeys: ['up', 'down', 'enter', 'y', 'n', 'esc'],
+          options: [
+            { id: 'approve', label: '发送 Enter 放行', kind: 'allow_once' },
+            { id: 'reject', label: '发送 Esc 取消', kind: 'reject_once' }
+          ]
+        };
+        const syncPreview = extractBlockedPanePreview(this.activeTurn?.lastPolledSnapshot);
         this.options.onEvent({
           type: 'permission_request',
-          data: {
-            id: permId,
-            title: reason,
-            status: 'pending',
-            source: 'herder_blocked',
-            paneId: this.meta.paneId,
-            quickKeys: ['enter', 'y', 'n', 'esc'],
-            options: [
-              { id: 'approve', label: '发送 Enter 放行', kind: 'allow_once' },
-              { id: 'reject', label: '发送 Esc 取消', kind: 'reject_once' }
-            ]
-          }
+          data: syncPreview ? { ...basePayload, preview: syncPreview } : basePayload
         });
+        if (!syncPreview && this.client && this.meta.paneId) {
+          void this.readCurrentPaneText()
+            .then(text => {
+              if (this.activeBlockedPermissionId !== permId || !this.meta.blocked) return;
+              const preview = extractBlockedPanePreview(text);
+              if (!preview) return;
+              this.options.onEvent({
+                type: 'permission_request',
+                data: { ...basePayload, preview }
+              });
+            })
+            .catch(() => undefined);
+        }
       } else if (wasBlocked && this.activeTurn && !this.activeTurn.promptSubmitted) {
         // Re-sync blocked metadata after runTask switched session state to 'thinking'
         this.options.onEvent({ type: 'engine_meta', data: { ...this.meta, blocked: true, blockedReason: reason } });
@@ -976,6 +1024,14 @@ export class HerdrAgentDriver {
   async send(prompt: string): Promise<void> {
     if (!this.started) await this.start();
     if (!this.client) throw new Error('Herdr client is not connected');
+
+    // After a mid-turn Stop/interrupt, CLIs like Claude Code restore the interrupted prompt
+    // into their TUI input box; wait for idle and clear the input line so the next prompt is never concatenated (BUG-23).
+    if (this.needsInputLineClear) {
+      this.needsInputLineClear = false;
+      await this.waitUntilNotWorking(3_000);
+      await this.clearTuiInputLine();
+    }
 
     let effectivePrompt = prompt;
     const def = lookupHerdrCliDefinition(this.agent.id);
@@ -1244,11 +1300,44 @@ export class HerdrAgentDriver {
 
   async sendKeys(keys: string[]): Promise<void> {
     if (!this.client || !keys.length) return;
-    this.lastKeysSentAtMs = Date.now();
+    const navOnly = isNavigationOnlyKeys(keys);
+    if (!navOnly) this.lastKeysSentAtMs = Date.now();
     if (this.isPaneShellMode() && this.meta.paneId) {
       await this.client.paneSendKeys(this.meta.paneId, keys);
     } else {
       await this.client.agentSendKeys(this.targetName(), keys);
+    }
+    if (navOnly) {
+      // Refresh blocked terminal preview after menu navigation (e.g. moving cursor from "No, exit" to "Yes, trust")
+      if (this.meta.blocked && this.activeBlockedPermissionId) {
+        const permId = this.activeBlockedPermissionId;
+        const reason = this.meta.blockedReason ?? 'Agent 等待终端交互确认（可在实时终端放行或发送快捷按键）';
+        void new Promise(r => setTimeout(r, 120))
+          .then(() => this.readCurrentPaneText())
+          .then(text => {
+            if (this.activeBlockedPermissionId !== permId || !this.meta.blocked) return;
+            const preview = extractBlockedPanePreview(text);
+            if (!preview) return;
+            this.options.onEvent({
+              type: 'permission_request',
+              data: {
+                id: permId,
+                title: reason,
+                status: 'pending',
+                source: 'herder_blocked',
+                paneId: this.meta.paneId,
+                quickKeys: ['up', 'down', 'enter', 'y', 'n', 'esc'],
+                preview,
+                options: [
+                  { id: 'approve', label: '发送 Enter 放行', kind: 'allow_once' },
+                  { id: 'reject', label: '发送 Esc 取消', kind: 'reject_once' }
+                ]
+              }
+            });
+          })
+          .catch(() => undefined);
+      }
+      return;
     }
     if (this.meta.blocked) {
       this.activeBlockedPermissionId = undefined;
@@ -1267,17 +1356,66 @@ export class HerdrAgentDriver {
     return true;
   }
 
+  private async sendControlKeys(keys: string[]): Promise<void> {
+    if (!this.client || !keys.length) return;
+    if (this.isPaneShellMode() && this.meta.paneId) {
+      await this.client.paneSendKeys(this.meta.paneId, keys);
+    } else {
+      await this.client.agentSendKeys(this.targetName(), keys);
+    }
+  }
+
+  private async waitUntilNotWorking(timeoutMs: number): Promise<boolean> {
+    if (!this.client || this.stopped) return true;
+    const deadline = Date.now() + timeoutMs;
+    const stepMs = Math.min(140, Math.max(25, this.pollIntervalMs));
+    while (Date.now() < deadline && !this.stopped) {
+      try {
+        if (this.isPaneShellMode()) {
+          const text = await this.readCurrentPaneText();
+          if (!isActiveSpinnerVisible(text)) return true;
+        } else {
+          const info = await this.client.agentGet(this.targetName());
+          if (info.agent_status !== 'working') return true;
+        }
+      } catch {
+        return true;
+      }
+      await new Promise(resolve => setTimeout(resolve, stepMs));
+    }
+    return false;
+  }
+
+  private async clearTuiInputLine(): Promise<void> {
+    if (!this.client || this.stopped) return;
+    try {
+      await this.sendControlKeys(['ctrl+e', 'ctrl+u']);
+      await new Promise(resolve => setTimeout(resolve, Math.min(120, Math.max(20, this.pollIntervalMs))));
+    } catch {
+      // best effort
+    }
+  }
+
   async interrupt(): Promise<void> {
+    this.needsInputLineClear = true;
     if (this.activeTurn) {
       this.activeTurn.interrupted = true;
     }
     this.notifyUnblockWaiters();
     if (this.client) {
       try {
-        if (this.isPaneShellMode() && this.meta.paneId) {
-          await this.client.paneSendKeys(this.meta.paneId, ['esc', 'ctrl+c']);
-        } else {
-          await this.client.agentSendKeys(this.targetName(), ['esc', 'ctrl+c']);
+        // Send Esc first for clean TUI turn cancellation (avoids killing CLIs that exit on Ctrl+C).
+        await this.sendControlKeys(['esc']);
+        const stoppedByEsc = await this.waitUntilNotWorking(Math.min(900, Math.max(120, this.pollIntervalMs * 3)));
+        if (!stoppedByEsc && !this.stopped) {
+          await this.sendControlKeys(['ctrl+c']);
+          await this.waitUntilNotWorking(Math.min(1_000, Math.max(120, this.pollIntervalMs * 3)));
+        }
+        // Brief settle window so CLIs like Claude Code finish restoring any cancelled prompt into the input line,
+        // then clear the line cleanly with Ctrl+E + Ctrl+U so the next turn starts from an empty prompt (BUG-23).
+        if (!this.stopped) {
+          await new Promise(resolve => setTimeout(resolve, Math.min(200, Math.max(30, this.pollIntervalMs))));
+          await this.clearTuiInputLine();
         }
       } catch {
         // best effort

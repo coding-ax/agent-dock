@@ -455,19 +455,22 @@ export class AgentDockRuntime {
         await client.agentSendKeys(session.engineMeta?.agentName ?? conn.paneId, normalizedKeys);
       }
     }
-    // Clear any pending herdr_blocked permission card cleanly when user unblocks via quick keys
+    // Clear any pending herdr_blocked permission card cleanly when user unblocks via non-navigation quick keys
     const loweredKeys = normalizedKeys.map(k => k.toLowerCase());
-    for (const [key, perm] of [...this.permissions.entries()]) {
-      if (key.startsWith(`${sessionId}:`) && (perm as PermissionRequestData & { source?: string }).source === 'herder_blocked') {
-        const rejected = loweredKeys.some(k => k === 'esc' || k === 'escape' || k === 'ctrl+c' || k === 'c-c' || k === 'n');
-        perm.status = rejected ? 'rejected' : 'approved';
-        this.permissions.delete(key);
-        await this.repos.artifacts.savePermission(sessionId, perm);
-        await this.emit(sessionId, 'permission_request', perm);
+    const navOnly = loweredKeys.every(k => ['up', 'down', 'left', 'right', 'tab', 'shift+tab', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright'].includes(k));
+    if (!navOnly) {
+      for (const [key, perm] of [...this.permissions.entries()]) {
+        if (key.startsWith(`${sessionId}:`) && (perm as PermissionRequestData & { source?: string }).source === 'herder_blocked') {
+          const rejected = loweredKeys.some(k => k === 'esc' || k === 'escape' || k === 'ctrl+c' || k === 'c-c' || k === 'n');
+          perm.status = rejected ? 'rejected' : 'approved';
+          this.permissions.delete(key);
+          await this.repos.artifacts.savePermission(sessionId, perm);
+          await this.emit(sessionId, 'permission_request', perm);
+        }
       }
-    }
-    if (session.state === 'waiting_for_permission') {
-      await this.saveState(session, this.activeTurns.has(sessionId) ? 'thinking' : 'idle');
+      if (session.state === 'waiting_for_permission') {
+        await this.saveState(session, this.activeTurns.has(sessionId) ? 'thinking' : 'idle');
+      }
     }
     return { ok: true, keys: normalizedKeys };
   }
@@ -1075,8 +1078,19 @@ export class AgentDockRuntime {
       await this.repos.sessions.saveEngineMeta?.(session.id, merged, now());
       if (merged.blocked && session.state === 'thinking') {
         await this.saveState(session, 'waiting_for_permission');
-      } else if (!merged.blocked && session.state === 'waiting_for_permission') {
-        await this.saveState(session, this.activeTurns.has(session.id) ? 'thinking' : 'idle');
+      } else if (!merged.blocked) {
+        // Resolve any pending herder_blocked permission card when unblocked externally (e.g. via Live Terminal)
+        for (const [key, perm] of [...this.permissions.entries()]) {
+          if (key.startsWith(`${session.id}:`) && (perm as PermissionRequestData & { source?: string }).source === 'herder_blocked') {
+            perm.status = 'approved';
+            this.permissions.delete(key);
+            await this.repos.artifacts.savePermission(session.id, perm);
+            await this.emit(session.id, 'permission_request', perm);
+          }
+        }
+        if (session.state === 'waiting_for_permission') {
+          await this.saveState(session, this.activeTurns.has(session.id) ? 'thinking' : 'idle');
+        }
       }
       await this.emit(session.id, 'status', {
         state: session.state,
@@ -1185,23 +1199,27 @@ export class AgentDockRuntime {
     } else if (event.type === 'permission_request') {
       data = { ...data, status: data.status ?? 'pending' };
       if (data.status === 'pending') {
-        this.permissions.set(this.permissionKey(session.id, data.id), data);
-        await this.saveState(session, 'waiting_for_permission');
-        const activeTask = this.activeTasks.get(session.id);
-        const title = typeof data.title === 'string' && data.title.trim() ? data.title.trim() : '等待权限确认';
-        this.emitActivity({
-          sessionId: session.id,
-          kind: 'permission_request',
-          state: 'waiting_for_permission',
-          permissionTitle: title,
-          timestamp: now()
-        });
-        await this.emitTurnEvent(session, {
-          kind: 'waiting_approval',
-          taskId: activeTask?.id,
-          taskOrigin: activeTask?.origin ?? undefined,
-          summary: title
-        });
+        const permKey = this.permissionKey(session.id, data.id);
+        const alreadyPending = this.permissions.has(permKey);
+        this.permissions.set(permKey, data);
+        if (!alreadyPending) {
+          await this.saveState(session, 'waiting_for_permission');
+          const activeTask = this.activeTasks.get(session.id);
+          const title = typeof data.title === 'string' && data.title.trim() ? data.title.trim() : '等待权限确认';
+          this.emitActivity({
+            sessionId: session.id,
+            kind: 'permission_request',
+            state: 'waiting_for_permission',
+            permissionTitle: title,
+            timestamp: now()
+          });
+          await this.emitTurnEvent(session, {
+            kind: 'waiting_approval',
+            taskId: activeTask?.id,
+            taskOrigin: activeTask?.origin ?? undefined,
+            summary: title
+          });
+        }
       }
       await this.repos.artifacts.savePermission(session.id, data);
     } else if (event.type === 'error') {
