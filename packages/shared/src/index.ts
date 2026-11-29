@@ -12,8 +12,10 @@ export * from './themes.js';
 export * from './task-recovery.js';
 export * from './rich-markdown.js';
 export * from './i18n/index.js';
+export * from './execution-engine.js';
 import type { BoardRepository } from './boards.js';
 import type { TaskRecoveryRepository } from './task-recovery.js';
+import { executionEngines, type EngineCapabilities, type ExecutionEngineId, type SessionEngineMeta } from './execution-engine.js';
 import { tShared, type Locale } from './i18n/index.js';
 
 export const highRiskPatternMaxLength = 4_096;
@@ -93,6 +95,8 @@ export const agentConfigSchema = z.object({
   command: z.string().min(1),
   args: z.array(z.string()).default([]),
   protocol: z.enum(protocols).default('auto'),
+  /** 可选 Agent 级执行引擎覆写（缺省时继承全局默认引擎）。 */
+  engine: z.enum(executionEngines).optional(),
   model: z.string().optional(),
   extraModels: z.array(z.string()).optional(),
   reasoningEffort: z.string().optional(),
@@ -186,6 +190,12 @@ export interface Session {
   sshHost?: string;
   archivedAt?: string;
   protocol?: Exclude<Protocol, 'auto'>;
+  /** 会话绑定的执行引擎（创建时锁定落库，默认 'acpx'）。 */
+  engine?: ExecutionEngineId;
+  /** 非默认执行引擎的运行时元数据（如 Herdr paneId / workspaceId / nativeSessionId / transcriptSource）。 */
+  engineMeta?: SessionEngineMeta | null;
+  /** 根据 engine + engineMeta 动态派生的能力声明矩阵，用于 Web 与飞书优雅降级。 */
+  engineCapabilities?: EngineCapabilities;
   runId: string;
   createdAt: string;
   updatedAt: string;
@@ -245,6 +255,8 @@ export interface ImportedTurn {
 export interface StartSessionInput {
   agentId: string;
   cwd?: string;
+  /** 可选指定本会话的执行引擎；缺省按 Agent 覆写 → 全局默认继承。 */
+  engine?: ExecutionEngineId;
   /** Only the import path sets this; ordinary session creation stays local. */
   sshHost?: string;
   model?: string;
@@ -304,6 +316,11 @@ export interface SessionRepository {
    * 同步更新 `output_plugins` JSON 与兼容列 `ask_user_question_enabled`，防旧快照整行 save 覆写。
    */
   saveOutputPlugins(id: string, overrides: Record<string, boolean | null>, updatedAt?: string): Promise<void>;
+  /**
+   * 执行引擎元数据窄列写入口（如 Herdr paneId / workspaceId / nativeSessionId / transcriptSource / blocked）。
+   * 与 saveTitles / saveOutputPlugins 同理，避免轮次收尾整行 save 用旧内存快照冲掉最新引擎元数据。
+   */
+  saveEngineMeta?(id: string, engineMeta: SessionEngineMeta | null, updatedAt?: string): Promise<void>;
 }
 export interface TaskRecord { id: string; sessionId: string; prompt: string; /** 实际提交给 ACP Agent 的本轮文本；旧任务或未执行任务为空。 */ sentPrompt?: string | null; /** 本轮最终输出（该轮最后一条 assistant 文本）；未跑完判定流程的轮次为空。 */ finalText?: string | null; status: string; /** 任务来源；`injected` 表示 daemon 注入的督办消息，网页不渲染成用户气泡。 */ origin?: string | null; createdAt: string; updatedAt: string }
 export interface TaskRepository { save(task: TaskRecord): Promise<void>; listBySession(sessionId: string): Promise<TaskRecord[]>; firstPromptBySessions(sessionIds: string[]): Promise<Record<string, string>> }
@@ -375,7 +392,7 @@ export function isMainSessionScheduleTarget(sessionId?: string | null): boolean 
   return sessionId === SCHEDULE_MAIN_SESSION_ID;
 }
 export type ScheduleDelivery = 'append' | 'new_session';
-export interface ScheduleSessionTemplate { agentId: string; cwd: string; model?: string; reasoningEffort?: string }
+export interface ScheduleSessionTemplate { agentId: string; cwd: string; engine?: ExecutionEngineId; model?: string; reasoningEffort?: string }
 export interface ScheduleRecord {
   id: string;
   name: string;
