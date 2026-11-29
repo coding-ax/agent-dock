@@ -23,8 +23,13 @@ describe('AutostartService', () => {
     home = mkdtempSync(join(tmpdir(), 'agentdock-autostart-'));
     entrypoint = join(home, 'cli.js');
     writeFileSync(entrypoint, '');
+    // 测试进程可能运行在 AgentDock 托管会话里，避免继承宿主的 AGENTDOCK_DAEMON_DIR 污染 resolveDaemonDir。
+    vi.stubEnv('AGENTDOCK_DAEMON_DIR', '');
   });
-  afterEach(() => rmSync(home, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    rmSync(home, { recursive: true, force: true });
+  });
 
   const service = (overrides: Partial<ConstructorParameters<typeof AutostartService>[0]> = {}) => {
     const launchctl = vi.fn(async (_args: string[]) => undefined);
@@ -89,9 +94,12 @@ describe('AutostartService', () => {
     mkdirSync(join(home, 'root', '.agentdock', 'daemon'), { recursive: true });
     // 当前目录下若恰好有在运行的 daemon，会优先于记录的根目录；固定 cwd 让测试与运行环境无关。
     const cwd = vi.spyOn(process, 'cwd').mockReturnValue(join(home, 'elsewhere'));
-    const { service: autostart } = service({ workingDirectory: undefined });
-    await autostart.enable();
-    cwd.mockRestore();
-    expect(readFileSync(autostart.plistPath, 'utf8')).toContain(`<key>WorkingDirectory</key>\n  <string>${join(home, 'root')}</string>`);
+    try {
+      const { service: autostart } = service({ workingDirectory: undefined });
+      await autostart.enable();
+      expect(readFileSync(autostart.plistPath, 'utf8')).toContain(`<key>WorkingDirectory</key>\n  <string>${join(home, 'root')}</string>`);
+    } finally {
+      cwd.mockRestore();
+    }
   });
 });

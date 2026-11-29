@@ -14,6 +14,13 @@ import {
 } from './daemon.js';
 import { daemonRestartOptions, daemonStart, daemonStop, daemonStatus, readStartupLog } from './command.js';
 
+function findUnusedPid(start = 99_999_999): number {
+  for (let pid = start; pid < start + 10_000; pid += 1) {
+    if (!pidAlive(pid)) return pid;
+  }
+  throw new Error(`Could not find an unused PID starting at ${start}`);
+}
+
 describe('AgentDock daemon session', () => {
   let tmp: string;
   let cwdSpy: ReturnType<typeof vi.spyOn>;
@@ -41,13 +48,14 @@ describe('AgentDock daemon session', () => {
 
   it('reads a state written by the daemon child', () => {
     const dir = defaultDaemonDir();
-    writeState(dir, { pid: 4242, ready: true, startedAt: '2024-01-01T00:00:00.000Z', cwd: tmp, address: 'http://127.0.0.1:4310' });
-    writePidFile(dir, 4242);
+    const deadPid = findUnusedPid();
+    writeState(dir, { pid: deadPid, ready: true, startedAt: '2024-01-01T00:00:00.000Z', cwd: tmp, address: 'http://127.0.0.1:4310' });
+    writePidFile(dir, deadPid);
     const state = readDaemonStatus(dir);
-    expect(state).toMatchObject({ pid: 4242, ready: true, address: 'http://127.0.0.1:4310' });
+    expect(state).toMatchObject({ pid: deadPid, ready: true, address: 'http://127.0.0.1:4310' });
     expect(daemonPaths(dir).logFile).toBe(join(tmp, '.agentdock', 'daemon', 'agentdock.log'));
-    expect(readFileSync(join(dir, 'agentdock.pid'), 'utf8').trim()).toBe('4242');
-    expect(daemonStatus().running).toBe(false); // 4242 is not an alive process
+    expect(readFileSync(join(dir, 'agentdock.pid'), 'utf8').trim()).toBe(String(deadPid));
+    expect(daemonStatus().running).toBe(false); // deadPid is verified not alive
     clearState(dir);
     expect(readDaemonStatus(dir)).toBeUndefined();
   });
