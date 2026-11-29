@@ -1,0 +1,1322 @@
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type {
+  AgentConfig,
+  EventType,
+  HerdrEngineSettings,
+  HerdrLaunchMode,
+  SessionEngineMeta
+} from '@agent-dock/agent-dock-shared';
+import {
+  buildHerdrAgentArgs,
+  buildPaneShellLaunchCommand,
+  ensureHerdrServer,
+  isShellSafeInlineArg,
+  lookupHerdrCliDefinition,
+  resolveHerdrAgentKind,
+  resolveHerdrLaunchMode
+} from './catalog.js';
+import {
+  resolveHerdrSocketPath,
+  type HerdrAgentInfo,
+  type HerdrAgentStatus,
+  type HerdrEventEnvelope,
+  type HerdrPaneAgentStatusChangedData,
+  type HerdrPaneClosedData,
+  type HerdrPaneExitedData
+} from './protocol.js';
+import { diffTerminalSnapshot, extractFinalPtyAnswer, sanitizePtyPreviewDelta } from './pty-extractor.js';
+import { HerdrRpcError, HerdrSocketClient, type HerdrEventSubscription } from './socket-client.js';
+import {
+  defaultTranscriptReaderRegistry,
+  TranscriptFileTailer,
+  type TranscriptReaderRegistry,
+  type TranscriptSidecarAdapter
+} from './transcript-sidecar.js';
+
+export interface HerdrDriverEvent {
+  type: EventType | 'session_title' | 'turn_usage' | 'engine_meta';
+  data: any;
+  raw?: string;
+}
+
+export interface HerdrAgentDriverOptions {
+  sessionId: string;
+  settings: HerdrEngineSettings;
+  initialMeta?: SessionEngineMeta | null;
+  resumeSessionId?: string;
+  onEvent(event: HerdrDriverEvent): void;
+  onExit?(code: number | null): void;
+  /** Optional custom client injection (mainly for tests). */
+  client?: HerdrSocketClient;
+  /** Optional custom transcript sidecar registry. */
+  transcriptRegistry?: TranscriptReaderRegistry;
+  /** Polling interval in ms during active turns for incremental terminal/sidecar updates. Default 350ms. */
+  pollIntervalMs?: number;
+  /** Optional home directory override for transcript discovery in tests. */
+  homeDir?: string;
+  /** Optional explicit turn timeout in ms (defaults to agent.timeout * 1000). */
+  turnTimeoutMs?: number;
+  /** Optional settle delay in ms before sending CLI command into a fresh `pane-shell` pane. Default 200ms. */
+  paneShellSettleMs?: number;
+  /** Optional startup wait budget in ms for `pane-shell` CLI boot output. Default 2500ms. */
+  paneShellStartupTimeoutMs?: number;
+}
+
+interface ActiveTurnContext {
+  prompt: string;
+  baselineSnapshot: string;
+  lastPolledSnapshot: string;
+  lastEmittedTerminalDelta: string;
+  lastActivityAtMs: number;
+  promptSubmitted: boolean;
+  sawWorking: boolean;
+  initialCompletionSeq?: number;
+  sidecarEmittedText: boolean;
+  openSidecarToolIds: Set<string>;
+  interrupted: boolean;
+  resolve(): void;
+  reject(error: Error): void;
+  pollTimer?: ReturnType<typeof setInterval>;
+  idleConfirmTimer?: ReturnType<typeof setTimeout>;
+  timeoutTimer?: ReturnType<typeof setTimeout>;
+}
+
+const ACTIVE_SPINNER_TAIL_RE = /(?:[•·⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣽⣻⢿⡿⣟⣯⣷]\s*(?:Working|Generating|Thinking|Running|Reading|Searching|Exploring)\b|esc to (?:interrupt|cancel))/i;
+
+const PANE_SHELL_BLOCKED_PATTERNS: ReadonlyArray<{ re: RegExp; reason: string }> = [
+  { re: /\bLogin to TRAE CLI\b|\bSign in to\b|\bPaste your TRAE\b/i, reason: 'Trae CLI 等待登录认证（可在实时终端完成登录）' },
+  { re: /\bDo you trust this (?:folder|workspace|directory)\b/i, reason: 'CLI 等待目录信任确认（可发送 Enter 放行或打开实时终端）' },
+  { re: /\b(?:Waiting for user confirmation|Approve tool call|Allow (?:running|editing|creating|executing))\b/i, reason: 'CLI 等待权限审批确认（可发送 y / Enter 放行）' },
+  { re: /\[(?:y\/n|Y\/n|y\/N)\]\s*$/m, reason: 'CLI 等待 y/N 交互确认' }
+];
+
+function isActiveSpinnerVisible(snapshot: string): boolean {
+  if (!snapshot) return false;
+  const tailLines = snapshot
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(Boolean)
+    .slice(-8);
+  return tailLines.some(line => ACTIVE_SPINNER_TAIL_RE.test(line));
+}
+
+function detectPaneShellBlockedReason(snapshot: string): string | undefined {
+  if (!snapshot) return undefined;
+  const tail = snapshot
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(l => l.trim())
+    .filter(Boolean)
+    .slice(-14)
+    .join('\n');
+  if (!tail) return undefined;
+  for (const item of PANE_SHELL_BLOCKED_PATTERNS) {
+    if (item.re.test(tail)) return item.reason;
+  }
+  return undefined;
+}
+
+function isUnsupportedHerdrKindError(error: unknown): boolean {
+  if (!(error instanceof HerdrRpcError)) return false;
+  return /unknown variant|unsupported.*kind|invalid.*kind/i.test(error.message)
+    || error.code === 'unsupported_agent'
+    || error.code === 'invalid_params';
+}
+
+/**
+ * Herdr Direct-CLI Agent Driver.
+ *
+ * Dual-layer read plane:
+ * 1) Universal control + PTY read plane (`agent.prompt` + `events.subscribe` + `agent.read(recent_unwrapped)`
+ *    + live terminal attach): works out of the box for ALL 23+ Herdr native CLIs.
+ * 2) Pluggable structured JSONL transcript sidecar (`TranscriptReaderRegistry`): automatically upgrades
+ *    Claude Code, Codex, Antigravity (`agy`), Gemini CLI, OpenCode, etc. with full thinking/tools/usage,
+ *    while seamlessly falling back to clean PTY extraction for any CLI without a local JSONL log.
+ */
+export class HerdrAgentDriver {
+  private client?: HerdrSocketClient;
+  private subscription?: HerdrEventSubscription;
+  private meta: SessionEngineMeta;
+  private started = false;
+  private stopped = false;
+  private firstTurnSent = false;
+  private startedAtMs = Date.now();
+  private activeTurn?: ActiveTurnContext;
+  private activeBlockedPermissionId?: string;
+  private lastKeysSentAtMs = 0;
+  private sidecarAdapter?: TranscriptSidecarAdapter;
+  private sidecarTailer?: TranscriptFileTailer;
+  private sidecarChain: Promise<void> = Promise.resolve();
+  private excludedSidecarFiles?: Set<string>;
+  private readonly unblockWaiters = new Set<() => void>();
+  private systemPromptFilePath?: string;
+  private readonly transcriptRegistry: TranscriptReaderRegistry;
+  private readonly pollIntervalMs: number;
+
+  constructor(
+    private readonly agent: AgentConfig,
+    private readonly options: HerdrAgentDriverOptions
+  ) {
+    this.transcriptRegistry = options.transcriptRegistry ?? defaultTranscriptReaderRegistry;
+    this.pollIntervalMs = options.pollIntervalMs ?? 350;
+    const herdrKind = resolveHerdrAgentKind(agent);
+    const launchMode: HerdrLaunchMode = options.initialMeta?.launchMode ?? resolveHerdrLaunchMode(agent);
+    const socketPath = resolveHerdrSocketPath({
+      socketPath: options.settings.socketPath,
+      sessionName: options.settings.sessionName
+    });
+    this.meta = {
+      ...(options.initialMeta ?? {}),
+      agentKind: options.initialMeta?.agentKind ?? herdrKind,
+      launchMode,
+      herdrSession: options.settings.sessionName || undefined,
+      socketPath,
+      transcriptSource: options.initialMeta?.transcriptSource ?? 'pty'
+    };
+    if (options.settings.enableTranscriptSidecar !== false) {
+      this.sidecarAdapter = this.transcriptRegistry.getForAgent(agent.id)
+        ?? this.transcriptRegistry.getForAgent(herdrKind);
+    }
+  }
+
+  private isPaneShellMode(): boolean {
+    return this.meta.launchMode === 'pane-shell';
+  }
+
+  private async readCurrentPaneText(): Promise<string> {
+    if (!this.client) return '';
+    if (this.isPaneShellMode()) {
+      if (!this.meta.paneId) return '';
+      const read = await this.client.paneRead({
+        pane_id: this.meta.paneId,
+        source: 'recent_unwrapped',
+        format: 'text',
+        strip_ansi: true
+      });
+      return read.text;
+    }
+    const read = await this.client.agentRead({
+      target: this.targetName(),
+      source: 'recent_unwrapped',
+      format: 'text',
+      strip_ansi: true
+    });
+    return read.text;
+  }
+
+  getEngineMeta(): SessionEngineMeta {
+    return { ...this.meta };
+  }
+
+  private emitMeta(patch: Partial<SessionEngineMeta>) {
+    let changed = false;
+    const next: SessionEngineMeta = { ...this.meta };
+    for (const [key, value] of Object.entries(patch) as Array<[keyof SessionEngineMeta, unknown]>) {
+      if ((next as Record<string, unknown>)[key] !== value) {
+        (next as Record<string, unknown>)[key] = value;
+        changed = true;
+      }
+    }
+    this.meta = next;
+    if (changed) {
+      this.options.onEvent({ type: 'engine_meta', data: { ...this.meta } });
+    }
+  }
+
+  private targetName(): string {
+    return this.meta.agentName ?? this.meta.paneId ?? `agentdock-${this.options.sessionId.slice(0, 16)}`;
+  }
+
+  private buildLaunchEnv(): Record<string, string> {
+    const merged: Record<string, string> = {};
+    for (const [key, value] of Object.entries(this.agent.env ?? {})) {
+      if (typeof value === 'string') merged[key] = value;
+    }
+    merged.agentdock_session_id = this.options.sessionId;
+    if (!merged.PATH && process.env.PATH) merged.PATH = process.env.PATH;
+    // Wide terminal columns reduce soft/hard wrapping of XML interactive tags in PTY fallback mode.
+    if (!merged.COLUMNS) merged.COLUMNS = '200';
+    return merged;
+  }
+
+  private async startAgentInPaneWithShellRetry(
+    client: HerdrSocketClient,
+    params: { name: string; kind: string; pane_id: string; args: string[]; timeout_ms: number }
+  ): Promise<{ agent: HerdrAgentInfo; argv: string[] }> {
+    const deadline = Date.now() + 12_000;
+    while (true) {
+      try {
+        return await client.agentStart(params);
+      } catch (error) {
+        const isBusy = error instanceof HerdrRpcError && error.code === 'agent_pane_busy';
+        if (!isBusy || Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    }
+  }
+
+  private async waitForAgentInteractiveReady(
+    client: HerdrSocketClient,
+    initial: HerdrAgentInfo,
+    timeoutMs = 25_000
+  ): Promise<HerdrAgentInfo> {
+    if (!initial.launch_pending || initial.interactive_ready) return initial;
+    let latest = initial;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline && !this.stopped) {
+      await new Promise(resolve => setTimeout(resolve, 300));
+      try {
+        latest = await client.agentGet(initial.pane_id);
+        if (
+          latest.interactive_ready
+          || (!latest.launch_pending && (latest.agent_status === 'idle' || latest.agent_status === 'done'))
+          || latest.agent_status === 'blocked'
+        ) {
+          return latest;
+        }
+      } catch {
+        // Keep waiting while Herdr initializes the launched CLI process
+      }
+    }
+    return latest;
+  }
+
+  private notifyUnblockWaiters(): void {
+    if (!this.unblockWaiters.size) return;
+    const waiters = [...this.unblockWaiters];
+    this.unblockWaiters.clear();
+    for (const wake of waiters) wake();
+  }
+
+  private async waitForPaneShellStartup(
+    client: HerdrSocketClient,
+    paneId: string,
+    baselineText: string,
+    launchCmd: string
+  ): Promise<string> {
+    const budgetMs = this.options.paneShellStartupTimeoutMs ?? 5_000;
+    const deadline = Date.now() + budgetMs;
+    let latest = baselineText;
+    let lastRealChangeAt = 0;
+    const trimmedLaunch = launchCmd.trim();
+    const hasRealCliOutput = (text: string): boolean => {
+      const diff = diffTerminalSnapshot(baselineText, text);
+      if (!diff) return false;
+      const meaningfulLines = diff
+        .split('\n')
+        .map(l => l.trim())
+        .filter(Boolean)
+        .filter(line => line !== trimmedLaunch && !line.endsWith(trimmedLaunch));
+      return meaningfulLines.length > 0;
+    };
+
+    while (Date.now() < deadline && !this.stopped) {
+      await new Promise(resolve => setTimeout(resolve, Math.min(180, Math.max(25, this.pollIntervalMs))));
+      if (this.stopped) break;
+      try {
+        const read = await client.paneRead({
+          pane_id: paneId,
+          source: 'recent_unwrapped',
+          format: 'text',
+          strip_ansi: true
+        });
+        const realOutput = hasRealCliOutput(read.text);
+        if (read.text !== latest) {
+          latest = read.text;
+          if (realOutput) lastRealChangeAt = Date.now();
+        }
+        if (detectPaneShellBlockedReason(latest)) return latest;
+        if (realOutput && !isActiveSpinnerVisible(latest) && lastRealChangeAt > 0 && Date.now() - lastRealChangeAt >= 320) {
+          return latest;
+        }
+      } catch {
+        break;
+      }
+    }
+    return latest;
+  }
+
+  private async launchPaneShellCli(
+    client: HerdrSocketClient,
+    paneId: string,
+    args: string[]
+  ): Promise<{ snapshot: string; blockedReason?: string }> {
+    const settleMs = this.options.paneShellSettleMs ?? 200;
+    if (settleMs > 0) {
+      await new Promise(resolve => setTimeout(resolve, settleMs));
+    }
+    let preLaunchText = '';
+    try {
+      const pre = await client.paneRead({
+        pane_id: paneId,
+        source: 'recent_unwrapped',
+        format: 'text',
+        strip_ansi: true
+      });
+      preLaunchText = pre.text;
+    } catch {
+      preLaunchText = '';
+    }
+    const launchCmd = buildPaneShellLaunchCommand(this.agent, args);
+    await client.paneSendInput(paneId, launchCmd, ['enter']);
+    const snapshot = await this.waitForPaneShellStartup(client, paneId, preLaunchText, launchCmd);
+    return {
+      snapshot,
+      blockedReason: detectPaneShellBlockedReason(snapshot)
+    };
+  }
+
+  private async waitUntilUnblocked(turn: ActiveTurnContext): Promise<void> {
+    if (!this.client) return;
+    while (this.activeTurn === turn && !turn.interrupted && !this.stopped) {
+      // Give CLI a short grace window after sending an unblock key so its modal can dismiss cleanly
+      const sinceKeys = Date.now() - this.lastKeysSentAtMs;
+      if (this.lastKeysSentAtMs > 0 && sinceKeys < 350) {
+        await new Promise(resolve => setTimeout(resolve, 350 - sinceKeys));
+      }
+      if (this.activeTurn !== turn || turn.interrupted || this.stopped) return;
+      if (this.isPaneShellMode()) {
+        let text = '';
+        try {
+          text = await this.readCurrentPaneText();
+        } catch {
+          text = '';
+        }
+        const reason = detectPaneShellBlockedReason(text);
+        if (!reason) {
+          if (this.meta.blocked) {
+            this.activeBlockedPermissionId = undefined;
+            this.emitMeta({ blocked: false, blockedReason: undefined });
+          }
+          return;
+        }
+        this.handleAgentStatusUpdate('blocked', {
+          terminal_id: this.meta.paneId ?? '',
+          pane_id: this.meta.paneId ?? '',
+          workspace_id: this.meta.workspaceId ?? '',
+          tab_id: this.meta.tabId ?? '',
+          focused: false,
+          revision: 0,
+          agent_status: 'blocked',
+          state_labels: { blocked: reason }
+        });
+      } else {
+        let status: HerdrAgentStatus | undefined;
+        let info: HerdrAgentInfo | undefined;
+        try {
+          info = await this.client.agentGet(this.targetName());
+          status = info.agent_status;
+        } catch {
+          status = this.meta.blocked ? 'blocked' : 'idle';
+        }
+        if (status !== 'blocked' && (!info?.launch_pending || info.interactive_ready)) {
+          if (this.meta.blocked) {
+            this.activeBlockedPermissionId = undefined;
+            this.emitMeta({ blocked: false, blockedReason: undefined });
+          }
+          return;
+        }
+        if (status === 'blocked') {
+          this.handleAgentStatusUpdate('blocked', info);
+        }
+      }
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(() => {
+          this.unblockWaiters.delete(wake);
+          resolve();
+        }, 350);
+        const wake = () => {
+          clearTimeout(timer);
+          this.unblockWaiters.delete(wake);
+          resolve();
+        };
+        this.unblockWaiters.add(wake);
+      });
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.started && !this.stopped) return;
+    this.stopped = false;
+    this.startedAtMs = Date.now();
+
+    const socketPath = resolveHerdrSocketPath({
+      socketPath: this.options.settings.socketPath,
+      sessionName: this.options.settings.sessionName
+    });
+
+    this.client = this.options.client ?? await ensureHerdrServer({
+      binaryPath: this.options.settings.binaryPath,
+      socketPath: this.options.settings.socketPath,
+      sessionName: this.options.settings.sessionName,
+      autoStartServer: this.options.settings.autoStartServer
+    });
+
+    // Try re-attaching to an existing live Herdr pane (e.g. after an AgentDock daemon restart)
+    let attachedAgent: HerdrAgentInfo | undefined;
+    let attachedShellPane = false;
+    if (this.meta.paneId || this.meta.agentName) {
+      if (this.isPaneShellMode() && this.meta.paneId) {
+        try {
+          const pane = await this.client.paneGet(this.meta.paneId);
+          attachedShellPane = true;
+          this.emitMeta({
+            paneId: pane.pane_id,
+            workspaceId: pane.workspace_id,
+            tabId: pane.tab_id,
+            launchMode: 'pane-shell',
+            socketPath
+          });
+        } catch {
+          attachedShellPane = false;
+        }
+      } else {
+        try {
+          attachedAgent = await this.client.agentGet(this.meta.agentName ?? this.meta.paneId!);
+        } catch {
+          attachedAgent = undefined;
+        }
+      }
+    }
+
+    let startupBlockedAgent: HerdrAgentInfo | undefined;
+    let startupBlockedReason: string | undefined;
+    if (attachedAgent) {
+      this.emitMeta({
+        paneId: attachedAgent.pane_id,
+        workspaceId: attachedAgent.workspace_id,
+        tabId: attachedAgent.tab_id,
+        agentName: attachedAgent.name ?? this.meta.agentName,
+        agentKind: attachedAgent.agent ?? this.meta.agentKind,
+        launchMode: 'herdr-native',
+        nativeSessionId: attachedAgent.agent_session?.value ?? this.meta.nativeSessionId,
+        socketPath,
+        blocked: attachedAgent.agent_status === 'blocked'
+      });
+      if (attachedAgent.agent_status === 'blocked') startupBlockedAgent = attachedAgent;
+    } else if (!attachedShellPane) {
+      const herdrKind = resolveHerdrAgentKind(this.agent);
+      const safeSuffix = this.options.sessionId.replace(/^ses_/i, '').toLowerCase().replace(/[^a-z0-9_-]/g, '').slice(0, 12) || randomUUID().slice(0, 8);
+      const agentName = `ad-${safeSuffix}`;
+      if (
+        !this.options.resumeSessionId
+        && !this.meta.nativeSessionId
+        && !this.meta.transcriptPath
+        && this.sidecarAdapter?.snapshotExistingFiles
+        && this.options.settings.enableTranscriptSidecar !== false
+      ) {
+        try {
+          const existing = await this.sidecarAdapter.snapshotExistingFiles({
+            agentId: this.agent.id,
+            agentKind: herdrKind,
+            cwd: this.agent.cwd ?? process.cwd(),
+            startedAtMs: this.startedAtMs,
+            homeDir: this.options.homeDir
+          });
+          this.excludedSidecarFiles = new Set(existing);
+        } catch {
+          this.excludedSidecarFiles = undefined;
+        }
+      }
+      const created = await this.client.workspaceCreate({
+        cwd: this.agent.cwd ?? process.cwd(),
+        label: `agentdock:${this.agent.id}:${this.options.sessionId.slice(0, 8)}`,
+        focus: false,
+        env: this.buildLaunchEnv()
+      });
+      let systemPromptFile: string | undefined;
+      const def = lookupHerdrCliDefinition(this.agent.id);
+      const trimmedSystemPrompt = this.agent.systemPrompt?.trim();
+      if (def?.systemPromptChannel === 'cli-flag' && trimmedSystemPrompt && !isShellSafeInlineArg(trimmedSystemPrompt)) {
+        const spDir = join(tmpdir(), 'agentdock-herdr-sp');
+        mkdirSync(spDir, { recursive: true });
+        systemPromptFile = join(spDir, `${safeSuffix}-${randomUUID().slice(0, 6)}.txt`);
+        writeFileSync(systemPromptFile, trimmedSystemPrompt, 'utf8');
+        this.systemPromptFilePath = systemPromptFile;
+      }
+      const args = buildHerdrAgentArgs(this.agent, {
+        resumeSessionId: this.options.resumeSessionId ?? this.meta.nativeSessionId,
+        systemPromptFile
+      });
+
+      const launchAsPaneShell = async () => {
+        const launched = await this.launchPaneShellCli(this.client!, created.root_pane.pane_id, args);
+        startupBlockedReason = launched.blockedReason;
+        this.emitMeta({
+          paneId: created.root_pane.pane_id,
+          workspaceId: created.workspace.workspace_id,
+          tabId: created.tab.tab_id,
+          agentName,
+          agentKind: herdrKind,
+          launchMode: 'pane-shell',
+          nativeSessionId: this.options.resumeSessionId ?? this.meta.nativeSessionId,
+          socketPath,
+          blocked: Boolean(launched.blockedReason),
+          ...(launched.blockedReason ? { blockedReason: launched.blockedReason } : {})
+        });
+      };
+
+      if (this.isPaneShellMode()) {
+        try {
+          await launchAsPaneShell();
+        } catch (error) {
+          await this.client.workspaceClose(created.workspace.workspace_id).catch(() => undefined);
+          throw error;
+        }
+      } else {
+        let started: { agent: HerdrAgentInfo; argv: string[] } | undefined;
+        let fellBackToPaneShell = false;
+        try {
+          started = await this.startAgentInPaneWithShellRetry(this.client, {
+            name: agentName,
+            kind: herdrKind,
+            pane_id: created.root_pane.pane_id,
+            args,
+            timeout_ms: 30_000
+          });
+        } catch (error) {
+          const startupBlocked = error instanceof HerdrRpcError
+            && error.code === 'agent_not_ready'
+            && /blocked/i.test(error.message);
+          if (startupBlocked) {
+            try {
+              const blockedInfo = await this.client.agentGet(created.root_pane.pane_id);
+              started = { agent: blockedInfo, argv: [] };
+            } catch {
+              await this.client.workspaceClose(created.workspace.workspace_id).catch(() => undefined);
+              throw error;
+            }
+          } else if (isUnsupportedHerdrKindError(error)) {
+            // Transparent fallback to shell-pane mode when Herdr rejects a non-built-in kind
+            try {
+              await launchAsPaneShell();
+              fellBackToPaneShell = true;
+            } catch (shellErr) {
+              await this.client.workspaceClose(created.workspace.workspace_id).catch(() => undefined);
+              throw shellErr;
+            }
+          } else {
+            await this.client.workspaceClose(created.workspace.workspace_id).catch(() => undefined);
+            throw error;
+          }
+        }
+        if (!fellBackToPaneShell && started) {
+          const readyAgent = await this.waitForAgentInteractiveReady(this.client, started.agent);
+          if (readyAgent.agent_status === 'blocked') startupBlockedAgent = readyAgent;
+          this.emitMeta({
+            paneId: readyAgent.pane_id,
+            workspaceId: readyAgent.workspace_id,
+            tabId: readyAgent.tab_id,
+            agentName: readyAgent.name ?? agentName,
+            agentKind: readyAgent.agent ?? herdrKind,
+            launchMode: 'herdr-native',
+            nativeSessionId: readyAgent.agent_session?.value ?? this.options.resumeSessionId ?? this.meta.nativeSessionId,
+            socketPath,
+            blocked: readyAgent.agent_status === 'blocked'
+          });
+        }
+      }
+    }
+
+    if (attachedAgent || attachedShellPane || this.options.resumeSessionId || this.meta.nativeSessionId || this.meta.transcriptPath) {
+      await this.tryAttachSidecar(true);
+    }
+
+    if (this.meta.paneId) {
+      this.subscription = await this.client.subscribe(
+        [
+          { type: 'pane.agent_status_changed', pane_id: this.meta.paneId },
+          { type: 'pane.agent_detected' },
+          { type: 'pane.exited' },
+          { type: 'pane.closed' }
+        ],
+        {
+          onEvent: event => this.handleHerdrEvent(event),
+          onReconcile: snapshot => {
+            if (this.isPaneShellMode()) return;
+            const pane = snapshot.agents?.find(a => a.pane_id === this.meta.paneId);
+            if (pane) this.handleAgentStatusUpdate(pane.agent_status, pane);
+          },
+          onError: () => {
+            // Transient reconnect noise does not fail an active turn unless reconnect exhausts
+          }
+        }
+      );
+    }
+
+    if (startupBlockedAgent) {
+      this.handleAgentStatusUpdate('blocked', startupBlockedAgent);
+    } else if (startupBlockedReason) {
+      this.handleAgentStatusUpdate('blocked', {
+        terminal_id: this.meta.paneId ?? '',
+        pane_id: this.meta.paneId ?? '',
+        workspace_id: this.meta.workspaceId ?? '',
+        tab_id: this.meta.tabId ?? '',
+        focused: false,
+        revision: 0,
+        agent_status: 'blocked',
+        state_labels: { blocked: startupBlockedReason }
+      });
+    }
+
+    this.started = true;
+  }
+
+  private async tryAttachSidecar(seekToEndIfExisting: boolean): Promise<void> {
+    if (!this.sidecarAdapter || this.options.settings.enableTranscriptSidecar === false) return;
+    if (this.sidecarTailer) return;
+
+    const filePath = await this.sidecarAdapter.discoverFile({
+      agentId: this.agent.id,
+      agentKind: this.meta.agentKind ?? this.agent.id,
+      cwd: this.agent.cwd ?? process.cwd(),
+      nativeSessionId: this.meta.nativeSessionId,
+      transcriptPath: this.meta.transcriptPath,
+      startedAtMs: this.startedAtMs,
+      homeDir: this.options.homeDir,
+      excludeFiles: this.excludedSidecarFiles
+    });
+    if (!filePath) return;
+
+    this.sidecarTailer = new TranscriptFileTailer(filePath, this.sidecarAdapter, {
+      startAtEnd: seekToEndIfExisting
+    });
+    if (seekToEndIfExisting) {
+      await this.sidecarTailer.seekToEnd();
+    }
+    this.emitMeta({
+      transcriptSource: this.sidecarAdapter.id,
+      transcriptPath: filePath
+    });
+  }
+
+  private async pollSidecar(targetTurn?: ActiveTurnContext): Promise<number> {
+    let emittedCount = 0;
+    const next = this.sidecarChain.then(async () => {
+      emittedCount = await this.pollSidecarSerialized(targetTurn);
+    });
+    this.sidecarChain = next.catch(() => undefined);
+    await next;
+    return emittedCount;
+  }
+
+  private async pollSidecarSerialized(targetTurn?: ActiveTurnContext): Promise<number> {
+    if (!this.sidecarAdapter || this.options.settings.enableTranscriptSidecar === false) return 0;
+    if (!this.sidecarTailer) {
+      // Refresh nativeSessionId from Herdr if hook just reported it
+      if (this.client && !this.meta.nativeSessionId && !this.isPaneShellMode()) {
+        try {
+          const info = await this.client.agentGet(this.targetName());
+          if (info.agent_session?.value) {
+            this.emitMeta({ nativeSessionId: info.agent_session.value });
+          }
+        } catch {
+          // ignore
+        }
+      }
+      await this.tryAttachSidecar(false);
+    }
+    if (!this.sidecarTailer) return 0;
+
+    const events = await this.sidecarTailer.poll();
+    const turnRef = targetTurn ?? this.activeTurn;
+    for (const evt of events) {
+      if (turnRef) {
+        if (evt.type === 'text' && typeof evt.data?.text === 'string' && evt.data.text.trim()) {
+          turnRef.sidecarEmittedText = true;
+        } else if (evt.type === 'tool_call' && typeof evt.data?.id === 'string' && evt.data.status !== 'completed' && evt.data.status !== 'failed') {
+          turnRef.openSidecarToolIds.add(evt.data.id);
+        } else if (evt.type === 'tool_result' && typeof evt.data?.id === 'string') {
+          turnRef.openSidecarToolIds.delete(evt.data.id);
+        }
+      }
+      this.options.onEvent(evt);
+    }
+    return events.length;
+  }
+
+  private handleHerdrEvent(envelope: HerdrEventEnvelope): void {
+    const data = envelope.data ?? {};
+    if (envelope.event === 'pane.agent_status_changed' || envelope.event === 'pane_agent_status_changed') {
+      const payload = data as unknown as HerdrPaneAgentStatusChangedData;
+      if (this.meta.paneId && payload.pane_id && payload.pane_id !== this.meta.paneId) return;
+      this.handleAgentStatusUpdate(payload.agent_status);
+      return;
+    }
+    if (
+      envelope.event === 'pane.exited'
+      || envelope.event === 'pane_exited'
+      || envelope.event === 'pane.closed'
+      || envelope.event === 'pane_closed'
+    ) {
+      const payload = data as unknown as HerdrPaneExitedData | HerdrPaneClosedData;
+      if (this.meta.paneId && payload.pane_id && payload.pane_id !== this.meta.paneId) return;
+      if (this.activeTurn) {
+        const turn = this.activeTurn;
+        this.clearTurnTimers(turn);
+        this.activeTurn = undefined;
+        turn.reject(new Error(`Herdr pane ${this.meta.paneId} exited before turn completed`));
+      }
+      if (!this.stopped) {
+        this.options.onExit?.(1);
+      }
+    }
+  }
+
+  private clearIdleConfirmTimer(turn?: ActiveTurnContext): void {
+    if (turn?.idleConfirmTimer) {
+      clearTimeout(turn.idleConfirmTimer);
+      turn.idleConfirmTimer = undefined;
+    }
+  }
+
+  private scheduleIdleFinishConfirm(turn: ActiveTurnContext): void {
+    if (this.activeTurn !== turn || turn.idleConfirmTimer) return;
+    const confirmDelayMs = Math.min(1_800, Math.max(120, this.pollIntervalMs * 5));
+    turn.idleConfirmTimer = setTimeout(() => {
+      turn.idleConfirmTimer = undefined;
+      if (this.activeTurn !== turn || !this.client) return;
+      void (async () => {
+        try {
+          await this.pollSidecar(turn);
+          const [info, read] = await Promise.all([
+            this.client!.agentGet(this.targetName()),
+            this.client!.agentRead({
+              target: this.targetName(),
+              source: 'recent_unwrapped',
+              format: 'text',
+              strip_ansi: true
+            }).catch(() => undefined)
+          ]);
+          if (this.activeTurn !== turn) return;
+          if (read?.text) turn.lastPolledSnapshot = read.text;
+          if (info.agent_status === 'working' || info.agent_status === 'blocked') {
+            this.handleAgentStatusUpdate(info.agent_status, info);
+            return;
+          }
+          // If an active spinner is still drawn or a sidecar tool call is still awaiting its result,
+          // this was a transient TUI redraw flicker rather than a real turn completion.
+          if (
+            info.agent_status !== 'done'
+            && (turn.openSidecarToolIds.size > 0 || isActiveSpinnerVisible(turn.lastPolledSnapshot))
+          ) {
+            this.scheduleIdleFinishConfirm(turn);
+            return;
+          }
+          if (info.agent_status === 'done' || info.agent_status === 'idle') {
+            void this.finishActiveTurn(turn);
+          }
+        } catch {
+          if (this.activeTurn === turn) void this.finishActiveTurn(turn);
+        }
+      })();
+    }, confirmDelayMs);
+    turn.idleConfirmTimer.unref?.();
+  }
+
+  private handleAgentStatusUpdate(status: HerdrAgentStatus, info?: HerdrAgentInfo): void {
+    if (info?.agent_session?.value && info.agent_session.value !== this.meta.nativeSessionId) {
+      this.emitMeta({ nativeSessionId: info.agent_session.value });
+    }
+    if (status === 'working') {
+      this.clearIdleConfirmTimer(this.activeTurn);
+      if (this.activeTurn?.promptSubmitted) this.activeTurn.sawWorking = true;
+      if (this.meta.blocked) {
+        this.activeBlockedPermissionId = undefined;
+        this.emitMeta({ blocked: false, blockedReason: undefined });
+      }
+      this.notifyUnblockWaiters();
+      return;
+    }
+    if (status === 'blocked') {
+      this.clearIdleConfirmTimer(this.activeTurn);
+      // Avoid emitting a duplicate permission card right after user just clicked an unblock key
+      if (!this.activeBlockedPermissionId && this.lastKeysSentAtMs > 0 && Date.now() - this.lastKeysSentAtMs < 1_500) {
+        return;
+      }
+      const reason = info?.state_labels?.blocked ?? 'Agent 等待终端交互确认（可在实时终端放行或发送快捷按键）';
+      const wasBlocked = Boolean(this.meta.blocked);
+      this.emitMeta({ blocked: true, blockedReason: reason });
+      if (!this.activeBlockedPermissionId) {
+        const permId = `herdr_blocked_${randomUUID().slice(0, 8)}`;
+        this.activeBlockedPermissionId = permId;
+        this.options.onEvent({
+          type: 'permission_request',
+          data: {
+            id: permId,
+            title: reason,
+            status: 'pending',
+            source: 'herder_blocked',
+            paneId: this.meta.paneId,
+            quickKeys: ['enter', 'y', 'n', 'esc'],
+            options: [
+              { id: 'approve', label: '发送 Enter 放行', kind: 'allow_once' },
+              { id: 'reject', label: '发送 Esc 取消', kind: 'reject_once' }
+            ]
+          }
+        });
+      } else if (wasBlocked && this.activeTurn && !this.activeTurn.promptSubmitted) {
+        // Re-sync blocked metadata after runTask switched session state to 'thinking'
+        this.options.onEvent({ type: 'engine_meta', data: { ...this.meta, blocked: true, blockedReason: reason } });
+      }
+      return;
+    }
+    if (status === 'done' || status === 'idle') {
+      if (this.meta.blocked) {
+        this.activeBlockedPermissionId = undefined;
+        this.emitMeta({ blocked: false, blockedReason: undefined });
+      }
+      this.notifyUnblockWaiters();
+      const turn = this.activeTurn;
+      if (turn?.promptSubmitted) {
+        const completionAdvanced = info?.completion_seq !== undefined
+          && turn.initialCompletionSeq !== undefined
+          && info.completion_seq > turn.initialCompletionSeq;
+        if (status === 'done' && (turn.sawWorking || completionAdvanced || turn.initialCompletionSeq === undefined)) {
+          this.clearIdleConfirmTimer(turn);
+          void this.finishActiveTurn(turn);
+        } else if (status === 'idle' && (turn.sawWorking || completionAdvanced)) {
+          // Real TUIs (Codex / Agy) can briefly flicker `working -> idle` mid-turn during redraws or tool calls.
+          // Confirm quiescence instead of cutting off the turn early!
+          this.scheduleIdleFinishConfirm(turn);
+        }
+      }
+    }
+  }
+
+  private shouldEmitRawTerminal(): boolean {
+    if (this.sidecarTailer) return false;
+    if (this.sidecarAdapter && this.options.settings.enableTranscriptSidecar !== false) return false;
+    return true;
+  }
+
+  private emitCleanedRawTerminal(turn: ActiveTurnContext, rawDelta: string): void {
+    if (!this.shouldEmitRawTerminal()) return;
+    const cleaned = sanitizePtyPreviewDelta(rawDelta);
+    if (!cleaned || cleaned === turn.lastEmittedTerminalDelta) return;
+    turn.lastEmittedTerminalDelta = cleaned;
+    this.options.onEvent({
+      type: 'raw_terminal',
+      data: { text: cleaned, source: 'herder', display: 'terminal', paneId: this.meta.paneId },
+      raw: cleaned
+    });
+  }
+
+  private clearTurnTimers(turn: ActiveTurnContext): void {
+    if (turn.pollTimer) {
+      clearInterval(turn.pollTimer);
+      turn.pollTimer = undefined;
+    }
+    this.clearIdleConfirmTimer(turn);
+    if (turn.timeoutTimer) {
+      clearTimeout(turn.timeoutTimer);
+      turn.timeoutTimer = undefined;
+    }
+  }
+
+  private async finishActiveTurn(turn: ActiveTurnContext): Promise<void> {
+    if (this.activeTurn !== turn) return;
+    this.activeTurn = undefined;
+    this.clearTurnTimers(turn);
+
+    if (turn.interrupted) {
+      this.options.onEvent({ type: 'completed', data: { stopReason: 'cancelled' } });
+      turn.resolve();
+      return;
+    }
+
+    try {
+      // Final drain of JSONL transcript sidecar (pass `turn` explicitly since `this.activeTurn` is already detached).
+      // Real CLIs (Claude / Codex / Agy / Cursor) may flush the final JSONL row a few hundred ms after going idle.
+      await this.pollSidecar(turn);
+      if (this.sidecarAdapter && !turn.sidecarEmittedText && this.options.settings.enableTranscriptSidecar !== false) {
+        for (let attempt = 0; attempt < 8 && !turn.sidecarEmittedText && !this.stopped; attempt++) {
+          await new Promise(resolve => setTimeout(resolve, 150));
+          await this.pollSidecar(turn);
+        }
+      }
+
+      // Always fetch final recent_unwrapped snapshot
+      let finalSnapshot = turn.lastPolledSnapshot;
+      if (this.client) {
+        try {
+          finalSnapshot = await this.readCurrentPaneText();
+          const tailDelta = diffTerminalSnapshot(turn.lastPolledSnapshot, finalSnapshot);
+          if (tailDelta) {
+            this.emitCleanedRawTerminal(turn, tailDelta);
+          }
+        } catch {
+          // Use last polled snapshot if final read failed
+        }
+      }
+
+      // CRITICAL: Guarantee a normalized `type: 'text'` event at turn completion so
+      // `resolveTaskOutcome()`, kitten supervision, Lark sync, and pure XML output plugins work 100%.
+      if (!turn.sidecarEmittedText) {
+        const finalText = extractFinalPtyAnswer(turn.baselineSnapshot, finalSnapshot, turn.prompt);
+        if (finalText) {
+          this.options.onEvent({
+            type: 'text',
+            data: { text: finalText, source: 'herder-pty' }
+          });
+        }
+      }
+
+      this.options.onEvent({ type: 'completed', data: { stopReason: 'end_turn' } });
+      turn.resolve();
+    } catch (error) {
+      turn.reject(error instanceof Error ? error : new Error(String(error)));
+    }
+  }
+
+  async send(prompt: string): Promise<void> {
+    if (!this.started) await this.start();
+    if (!this.client) throw new Error('Herdr client is not connected');
+
+    let effectivePrompt = prompt;
+    const def = lookupHerdrCliDefinition(this.agent.id);
+    if (
+      !this.firstTurnSent
+      && this.agent.systemPrompt?.trim()
+      && (def?.systemPromptChannel ?? 'first-turn-prefix') === 'first-turn-prefix'
+    ) {
+      effectivePrompt = `${this.agent.systemPrompt.trim()}\n\n${prompt}`;
+    }
+    this.firstTurnSent = true;
+
+    let baselineSnapshot = '';
+    let initialCompletionSeq: number | undefined;
+    if (!this.isPaneShellMode()) {
+      try {
+        const info = await this.client.agentGet(this.targetName());
+        initialCompletionSeq = info.completion_seq;
+        if (info.agent_session?.value && info.agent_session.value !== this.meta.nativeSessionId) {
+          this.emitMeta({ nativeSessionId: info.agent_session.value });
+        }
+      } catch {
+        // best effort
+      }
+    }
+    try {
+      baselineSnapshot = await this.readCurrentPaneText();
+    } catch {
+      baselineSnapshot = '';
+    }
+
+    // Drain any stale sidecar lines before submitting the new turn
+    await this.pollSidecar();
+
+    await new Promise<void>((resolve, reject) => {
+      const turn: ActiveTurnContext = {
+        prompt: effectivePrompt,
+        baselineSnapshot,
+        lastPolledSnapshot: baselineSnapshot,
+        lastEmittedTerminalDelta: '',
+        lastActivityAtMs: Date.now(),
+        promptSubmitted: false,
+        sawWorking: false,
+        initialCompletionSeq,
+        sidecarEmittedText: false,
+        openSidecarToolIds: new Set<string>(),
+        interrupted: false,
+        resolve,
+        reject
+      };
+      this.activeTurn = turn;
+
+      const timeoutMs = this.options.turnTimeoutMs ?? Math.max(30_000, (this.agent.timeout ?? 600) * 1000);
+      turn.timeoutTimer = setTimeout(() => {
+        if (this.activeTurn !== turn) return;
+        this.activeTurn = undefined;
+        this.clearTurnTimers(turn);
+        this.notifyUnblockWaiters();
+        reject(new Error(`Herdr turn timed out after ${timeoutMs}ms`));
+      }, timeoutMs);
+      turn.timeoutTimer.unref?.();
+
+      let pollBusy = false;
+      const runPoll = async () => {
+        if (pollBusy || this.activeTurn !== turn || !this.client) return;
+        pollBusy = true;
+        try {
+          if (this.isPaneShellMode()) {
+            if (!turn.promptSubmitted) return;
+            const sidecarCount = await this.pollSidecar(turn);
+            const currentText = await this.readCurrentPaneText();
+            const delta = diffTerminalSnapshot(turn.lastPolledSnapshot, currentText);
+            if (delta) {
+              turn.lastPolledSnapshot = currentText;
+              turn.lastActivityAtMs = Date.now();
+              turn.sawWorking = true;
+              this.emitCleanedRawTerminal(turn, delta);
+            }
+            if (sidecarCount > 0) {
+              turn.lastActivityAtMs = Date.now();
+              turn.sawWorking = true;
+            }
+            const blockedReason = detectPaneShellBlockedReason(currentText);
+            if (blockedReason) {
+              this.handleAgentStatusUpdate('blocked', {
+                terminal_id: this.meta.paneId ?? '',
+                pane_id: this.meta.paneId ?? '',
+                workspace_id: this.meta.workspaceId ?? '',
+                tab_id: this.meta.tabId ?? '',
+                focused: false,
+                revision: 0,
+                agent_status: 'blocked',
+                state_labels: { blocked: blockedReason }
+              });
+              return;
+            }
+            if (this.meta.blocked) {
+              this.activeBlockedPermissionId = undefined;
+              this.emitMeta({ blocked: false, blockedReason: undefined });
+            }
+            const busy = isActiveSpinnerVisible(currentText) || turn.openSidecarToolIds.size > 0;
+            if (busy) {
+              turn.lastActivityAtMs = Date.now();
+              turn.sawWorking = true;
+              return;
+            }
+            if (turn.sawWorking || turn.sidecarEmittedText) {
+              const quietMs = turn.sidecarEmittedText
+                ? Math.min(800, Math.max(100, this.pollIntervalMs * 2))
+                : Math.min(1_500, Math.max(150, this.pollIntervalMs * 4));
+              if (Date.now() - turn.lastActivityAtMs >= quietMs) {
+                void this.finishActiveTurn(turn);
+              }
+            }
+            return;
+          }
+
+          if (turn.promptSubmitted) {
+            const sidecarCount = await this.pollSidecar(turn);
+            if (sidecarCount > 0) {
+              turn.sawWorking = true;
+              turn.lastActivityAtMs = Date.now();
+            }
+            const text = await this.readCurrentPaneText();
+            const delta = diffTerminalSnapshot(turn.lastPolledSnapshot, text);
+            if (delta) {
+              turn.lastPolledSnapshot = text;
+              this.emitCleanedRawTerminal(turn, delta);
+            }
+          }
+          const info = await this.client.agentGet(this.targetName());
+          this.handleAgentStatusUpdate(info.agent_status, info);
+        } catch {
+          // Poll failures are transient while CLI is spinning up
+        } finally {
+          pollBusy = false;
+        }
+      };
+
+      turn.pollTimer = setInterval(() => void runPoll(), this.pollIntervalMs);
+      turn.pollTimer.unref?.();
+
+      const refreshBaselineBeforeSubmit = async () => {
+        if (!this.client) return;
+        if (!this.isPaneShellMode()) {
+          try {
+            const info = await this.client.agentGet(this.targetName());
+            turn.initialCompletionSeq = info.completion_seq;
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          const text = await this.readCurrentPaneText();
+          turn.baselineSnapshot = text;
+          turn.lastPolledSnapshot = text;
+        } catch {
+          // ignore
+        }
+      };
+
+      const submitPromptWithRetry = async () => {
+        if (this.isPaneShellMode()) {
+          const paneId = this.meta.paneId;
+          if (!paneId) throw new Error('Herdr shell pane is not initialized');
+          const initialBlocked = this.meta.blocked
+            ? (this.meta.blockedReason ?? 'CLI 等待终端交互确认')
+            : detectPaneShellBlockedReason(turn.baselineSnapshot);
+          if (initialBlocked) {
+            this.handleAgentStatusUpdate('blocked', {
+              terminal_id: paneId,
+              pane_id: paneId,
+              workspace_id: this.meta.workspaceId ?? '',
+              tab_id: this.meta.tabId ?? '',
+              focused: false,
+              revision: 0,
+              agent_status: 'blocked',
+              state_labels: { blocked: initialBlocked }
+            });
+            await this.waitUntilUnblocked(turn);
+            if (this.activeTurn !== turn || turn.interrupted || this.stopped) return undefined;
+            await refreshBaselineBeforeSubmit();
+          }
+          turn.promptSubmitted = true;
+          turn.lastActivityAtMs = Date.now();
+          if (effectivePrompt.includes('\n')) {
+            await this.client!.paneSendText(paneId, effectivePrompt);
+            await new Promise(r => setTimeout(r, 60));
+            await this.client!.paneSendKeys(paneId, ['enter']);
+          } else {
+            await this.client!.paneSendInput(paneId, effectivePrompt, ['enter']);
+          }
+          return undefined;
+        }
+
+        // If CLI paused on a startup dialog (Codex update prompt / Agy folder trust), wait for user unblock first!
+        let waitedForUnblock = false;
+        try {
+          const preInfo = await this.client!.agentGet(this.targetName());
+          if (preInfo.agent_status === 'blocked' || this.meta.blocked) {
+            this.handleAgentStatusUpdate('blocked', preInfo);
+            await this.waitUntilUnblocked(turn);
+            waitedForUnblock = true;
+          }
+        } catch {
+          if (this.meta.blocked) {
+            await this.waitUntilUnblocked(turn);
+            waitedForUnblock = true;
+          }
+        }
+        if (this.activeTurn !== turn || turn.interrupted || this.stopped) return undefined;
+        if (waitedForUnblock) {
+          await refreshBaselineBeforeSubmit();
+        }
+
+        const deadline = Date.now() + 8_000;
+        while (this.activeTurn === turn && !turn.interrupted && !this.stopped && this.client) {
+          try {
+            turn.promptSubmitted = true;
+            return await this.client.agentPrompt({
+              target: this.meta.paneId ?? this.targetName(),
+              text: effectivePrompt
+            });
+          } catch (err) {
+            const isBlockedErr = err instanceof HerdrRpcError && (
+              err.code === 'agent_blocked'
+              || /blocked/i.test(err.message)
+            );
+            if (isBlockedErr && this.activeTurn === turn && !turn.interrupted && !this.stopped) {
+              turn.promptSubmitted = false;
+              const info = await this.client.agentGet(this.targetName()).catch(() => undefined);
+              this.handleAgentStatusUpdate('blocked', info);
+              await this.waitUntilUnblocked(turn);
+              if (this.activeTurn !== turn || turn.interrupted || this.stopped) return undefined;
+              await refreshBaselineBeforeSubmit();
+              continue;
+            }
+            const notReady = err instanceof HerdrRpcError && err.code === 'agent_not_ready';
+            if (!notReady || Date.now() >= deadline || this.activeTurn !== turn) {
+              turn.promptSubmitted = false;
+              throw err;
+            }
+            turn.promptSubmitted = false;
+            await new Promise(r => setTimeout(r, 400));
+          }
+        }
+        return undefined;
+      };
+
+      void submitPromptWithRetry()
+        .then(agentInfo => {
+          if (!agentInfo || this.activeTurn !== turn) return;
+          if (agentInfo.agent_status === 'working') {
+            turn.sawWorking = true;
+          }
+          this.handleAgentStatusUpdate(agentInfo.agent_status, agentInfo);
+        })
+        .catch(err => {
+          if (this.activeTurn !== turn) return;
+          this.activeTurn = undefined;
+          this.clearTurnTimers(turn);
+          reject(err instanceof Error ? err : new Error(String(err)));
+        });
+    });
+  }
+
+  async sendKeys(keys: string[]): Promise<void> {
+    if (!this.client || !keys.length) return;
+    this.lastKeysSentAtMs = Date.now();
+    if (this.isPaneShellMode() && this.meta.paneId) {
+      await this.client.paneSendKeys(this.meta.paneId, keys);
+    } else {
+      await this.client.agentSendKeys(this.targetName(), keys);
+    }
+    if (this.meta.blocked) {
+      this.activeBlockedPermissionId = undefined;
+      this.emitMeta({ blocked: false, blockedReason: undefined });
+    }
+    this.notifyUnblockWaiters();
+  }
+
+  async resolvePermission(permissionId: string, approved: boolean): Promise<boolean> {
+    if (!this.client) return false;
+    if (this.activeBlockedPermissionId && this.activeBlockedPermissionId !== permissionId) {
+      return false;
+    }
+    const keys = approved ? ['enter'] : ['esc'];
+    await this.sendKeys(keys);
+    return true;
+  }
+
+  async interrupt(): Promise<void> {
+    if (this.activeTurn) {
+      this.activeTurn.interrupted = true;
+    }
+    this.notifyUnblockWaiters();
+    if (this.client) {
+      try {
+        if (this.isPaneShellMode() && this.meta.paneId) {
+          await this.client.paneSendKeys(this.meta.paneId, ['esc', 'ctrl+c']);
+        } else {
+          await this.client.agentSendKeys(this.targetName(), ['esc', 'ctrl+c']);
+        }
+      } catch {
+        // best effort
+      }
+    }
+    if (this.activeTurn) {
+      const turn = this.activeTurn;
+      await this.finishActiveTurn(turn);
+    }
+  }
+
+  async resume(): Promise<void> {
+    await this.start();
+  }
+
+  async stop(options?: { discardSession?: boolean }): Promise<void> {
+    this.stopped = true;
+    this.started = false;
+    this.notifyUnblockWaiters();
+    if (this.activeTurn) {
+      const turn = this.activeTurn;
+      turn.interrupted = true;
+      this.activeTurn = undefined;
+      this.clearTurnTimers(turn);
+      turn.resolve();
+    }
+    this.subscription?.close();
+    this.subscription = undefined;
+    if (options?.discardSession && this.client) {
+      try {
+        if (this.meta.paneId) await this.client.paneClose(this.meta.paneId);
+        else if (this.meta.workspaceId) await this.client.workspaceClose(this.meta.workspaceId);
+      } catch {
+        // best effort
+      }
+      if (this.systemPromptFilePath) {
+        try { rmSync(this.systemPromptFilePath, { force: true }); } catch { /* ignore */ }
+        this.systemPromptFilePath = undefined;
+      }
+    }
+  }
+}

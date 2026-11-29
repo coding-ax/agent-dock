@@ -32,6 +32,7 @@
   "devDependencies": {
     "@agent-dock/agent-dock-acp-client": "workspace:*",
     "@agent-dock/agent-dock-config": "workspace:*",
+    "@agent-dock/agent-dock-herder-client": "workspace:*",
     "@agent-dock/agent-dock-runtime": "workspace:*",
     "@agent-dock/agent-dock-shared": "workspace:*",
     "@agent-dock/agent-dock-storage": "workspace:*",
