@@ -5,8 +5,10 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it } from 'vitest';
 import { resolveEngineCapabilities } from '@agent-dock/agent-dock-shared';
 import type { Agent, DockEvent, ExecutionEngineOverview } from './api';
-import { DraftHerdrInstallBanner } from './DraftComposer';
+import { Composer } from './Composer';
+import { DraftComposer, DraftHerdrInstallBanner } from './DraftComposer';
 import { ExecutionEnginePanel } from './ExecutionEnginePanel';
+import { TooltipProvider } from './HoverTooltip';
 import { createHerderAutoTakeoverState, evaluateHerderAutoTakeover } from './herder-blocked-ux';
 import { SessionUsagePopoverBody } from './SessionAgentUsagePopover';
 import { useDockStore } from './store';
@@ -741,5 +743,193 @@ describe('Execution Engine timeline & degradation UI', () => {
     const bannerReadyEn = renderBanner('en-US', { justInstalledVersion: 'herdr 0.9.5' });
     expect(bannerReadyEn).toContain('installed and ready');
     expect(CJK_RE.test(bannerReadyEn)).toBe(false);
+  });
+
+  it('places execution engine selector & locked session badge in the Composer top-right corner above editor (never in bottom bar) with zero en-US CJK leaks', () => {
+    const baseProps: Parameters<typeof Composer>[0] = {
+      sessionId: 'sess_engine_pos',
+      state: 'idle',
+      value: '',
+      references: [],
+      sending: false,
+      mode: 'queue',
+      queuedTasks: [],
+      skills: [],
+      models: [{ id: 'claude-sonnet-4-5', name: 'Sonnet 4.5' }],
+      reasoningEfforts: [{ id: 'high', name: 'High' }],
+      currentModel: 'claude-sonnet-4-5',
+      currentReasoningEffort: 'high',
+      advertisedCommands: [],
+      modelReadiness: { kind: 'ready' },
+      switchingModel: false,
+      switchingReasoningEffort: false,
+      refreshingModels: false,
+      agents: sampleAgents,
+      currentAgentId: 'claude',
+      onAgentChange: () => undefined,
+      onChange: () => undefined,
+      onReferencesChange: () => undefined,
+      onModeChange: () => undefined,
+      onSubmit: () => undefined,
+      onInterrupt: () => undefined,
+      onCancelQueued: () => undefined,
+      onSteerQueued: () => undefined,
+      onEditQueued: () => undefined,
+      onModelChange: () => undefined,
+      onReasoningEffortChange: () => undefined,
+      onRefreshModels: () => undefined
+    };
+
+    const renderComposer = (locale: 'zh-CN' | 'en-US', overrides: Partial<Parameters<typeof Composer>[0]> = {}) => {
+      setLocalePreference(locale);
+      return renderToStaticMarkup(
+        createElement(I18nProvider, { locale },
+          createElement(TooltipProvider, null,
+            createElement(Composer, { ...baseProps, ...overrides })
+          )
+        )
+      );
+    };
+
+    // 1. DraftComposer / Draft mode: interactive engine selector lives in composer-top-bar (above editor), NOT in composer-bottom-bar
+    const draftAcpxZh = renderComposer('zh-CN', {
+      draft: true,
+      engine: 'acpx',
+      onEngineChange: () => undefined
+    });
+    const topBarIdx = draftAcpxZh.indexOf('data-testid="composer-top-bar"');
+    const engineTriggerIdx = draftAcpxZh.indexOf('data-testid="composer-engine-trigger"');
+    const editorIdx = draftAcpxZh.indexOf('class="composer-editor"');
+    const bottomBarIdx = draftAcpxZh.indexOf('data-testid="composer-bottom-bar"');
+    expect(topBarIdx).toBeGreaterThan(-1);
+    expect(engineTriggerIdx).toBeGreaterThan(topBarIdx);
+    expect(editorIdx).toBeGreaterThan(engineTriggerIdx);
+    expect(bottomBarIdx).toBeGreaterThan(editorIdx);
+    expect(draftAcpxZh.slice(bottomBarIdx)).not.toContain('composer-engine-trigger');
+    expect(draftAcpxZh).toContain('data-has-top-bar="true"');
+    expect(draftAcpxZh).toContain('data-engine="acpx"');
+    expect(draftAcpxZh).toContain('>ACPX<');
+
+    // 2. Draft mode Herdr available (emerald) vs missing (amber indicator dot) + en-US zero CJK
+    const draftHerdrReadyEn = renderComposer('en-US', {
+      draft: true,
+      engine: 'herder',
+      herderAvailable: true,
+      onEngineChange: () => undefined
+    });
+    expect(draftHerdrReadyEn).toContain('data-testid="composer-engine-trigger"');
+    expect(draftHerdrReadyEn).toContain('data-engine="herder"');
+    expect(draftHerdrReadyEn).toContain('data-herder-available="true"');
+    expect(draftHerdrReadyEn).toContain('border-emerald-200');
+    expect(draftHerdrReadyEn).toContain('>Herdr<');
+    expect(CJK_RE.test(draftHerdrReadyEn)).toBe(false);
+
+    const draftHerdrMissingEn = renderComposer('en-US', {
+      draft: true,
+      engine: 'herder',
+      herderAvailable: false,
+      onEngineChange: () => undefined
+    });
+    expect(draftHerdrMissingEn).toContain('data-herder-available="false"');
+    expect(draftHerdrMissingEn).toContain('border-amber-200');
+    expect(draftHerdrMissingEn).toContain('bg-amber-500');
+    expect(CJK_RE.test(draftHerdrMissingEn)).toBe(false);
+
+    // 3. Draft with quotedText / references keeps top-bar above banners without collapsing editor padding
+    const draftWithQuote = renderComposer('zh-CN', {
+      draft: true,
+      engine: 'acpx',
+      quotedText: '上一条回复的引用内容',
+      onClearQuote: () => undefined,
+      onEngineChange: () => undefined
+    });
+    expect(draftWithQuote.indexOf('data-testid="composer-top-bar"')).toBeLessThan(draftWithQuote.indexOf('data-testid="composer-quote-bar"'));
+    expect(draftWithQuote.indexOf('data-testid="composer-quote-bar"')).toBeLessThan(draftWithQuote.indexOf('class="composer-editor"'));
+    expect(draftWithQuote).not.toContain('data-has-top-bar="true"');
+
+    // 4. Draft with lockedTarget (companion mode) hides top-right engine slot completely
+    const companionLocked = renderComposer('zh-CN', {
+      draft: true,
+      lockedTarget: createElement('span', null, '团子 · 主会话')
+    });
+    expect(companionLocked).not.toContain('data-testid="composer-top-bar"');
+    expect(companionLocked).not.toContain('data-testid="composer-engine-trigger"');
+
+    // 5. Active session Composer (!draft): locked engine badge renders in top-right corner with JSONL / PTY / ACPX labels
+    const sessionHerdrJsonlEn = renderComposer('en-US', {
+      draft: false,
+      engine: 'herder',
+      engineCapabilities: resolveEngineCapabilities('herder', undefined, { agentId: 'claude' }),
+      engineTranscriptSource: 'claude-jsonl'
+    });
+    expect(sessionHerdrJsonlEn.indexOf('data-testid="composer-top-bar"')).toBeLessThan(sessionHerdrJsonlEn.indexOf('data-testid="session-engine-badge"'));
+    expect(sessionHerdrJsonlEn.indexOf('data-testid="session-engine-badge"')).toBeLessThan(sessionHerdrJsonlEn.indexOf('class="composer-editor"'));
+    expect(sessionHerdrJsonlEn).toContain('Herdr · JSONL');
+    expect(sessionHerdrJsonlEn).toContain('border-emerald-200');
+    expect(CJK_RE.test(sessionHerdrJsonlEn)).toBe(false);
+
+    const sessionHerdrPtyEn = renderComposer('en-US', {
+      draft: false,
+      engine: 'herder',
+      engineCapabilities: resolveEngineCapabilities('herder', undefined, { agentId: 'kimi' })
+    });
+    expect(sessionHerdrPtyEn).toContain('data-testid="session-engine-badge"');
+    expect(sessionHerdrPtyEn).toContain('Herdr · PTY');
+    expect(sessionHerdrPtyEn).toContain('border-amber-200');
+    expect(CJK_RE.test(sessionHerdrPtyEn)).toBe(false);
+
+    // Generic PTY transcriptSource is a truthy string but must NOT be mistaken for a JSONL sidecar.
+    const sessionHerdrPtySourceEn = renderComposer('en-US', {
+      draft: false,
+      engine: 'herder',
+      engineCapabilities: resolveEngineCapabilities('herder', undefined, { agentId: 'kimi' }),
+      engineTranscriptSource: 'pty'
+    });
+    expect(sessionHerdrPtySourceEn).toContain('Herdr · PTY');
+    expect(sessionHerdrPtySourceEn).not.toContain('Herdr · JSONL');
+    expect(sessionHerdrPtySourceEn).toContain('border-amber-200');
+
+    const sessionAcpxEn = renderComposer('en-US', {
+      draft: false,
+      engine: 'acpx',
+      engineCapabilities: resolveEngineCapabilities('acpx')
+    });
+    expect(sessionAcpxEn).toContain('data-testid="session-engine-badge"');
+    expect(sessionAcpxEn).toContain('>ACPX<');
+    expect(CJK_RE.test(sessionAcpxEn)).toBe(false);
+
+    // 6. Full DraftComposer SSR check (zh-CN & en-US)
+    const renderDraft = (locale: 'zh-CN' | 'en-US') => {
+      setLocalePreference(locale);
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      qc.setQueryData(['execution-engines'], sampleOverview());
+      return renderToStaticMarkup(
+        createElement(QueryClientProvider, { client: qc },
+          createElement(I18nProvider, { locale },
+            createElement(TooltipProvider, null,
+              createElement(DraftComposer, {
+                agents: sampleAgents,
+                sessions: [],
+                onCreated: () => undefined
+              })
+            )
+          )
+        )
+      );
+    };
+    const draftPageZh = renderDraft('zh-CN');
+    expect(draftPageZh.indexOf('data-testid="composer-top-bar"')).toBeLessThan(draftPageZh.indexOf('class="composer-editor"'));
+    expect(draftPageZh.slice(draftPageZh.indexOf('data-testid="composer-bottom-bar"'))).not.toContain('composer-engine-trigger');
+
+    const draftPageEn = renderDraft('en-US');
+    expect(draftPageEn).toContain('data-testid="composer-engine-trigger"');
+    expect(CJK_RE.test(draftPageEn)).toBe(false);
+
+    // 7. Source guard: right-aligned engine popover & SessionPane header only falls back to engineBadge when archived/stopped
+    const composerSrc = readFileSync(new URL('./Composer.tsx', import.meta.url), 'utf8');
+    const sessionPaneSrc = readFileSync(new URL('./SessionPane.tsx', import.meta.url), 'utf8');
+    expect(composerSrc).toContain("panel === 'engine' ? 'right-0 sm:right-1 sm:w-[392px]'");
+    expect(sessionPaneSrc).toContain('{(session.archivedAt || mainNeedsRestart) && engineBadge}');
+    expect(sessionPaneSrc).toContain('engineTranscriptSource={session.engineMeta?.transcriptSource}');
   });
 });

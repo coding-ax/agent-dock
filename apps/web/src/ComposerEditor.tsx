@@ -63,6 +63,8 @@ interface ComposerEditorProps {
   onKeydown(event: KeyboardEvent): boolean;
   /** 与 Composer.keyboard 共享的输入法组合态。 */
   compositionGuard: CompositionGuard;
+  /** 顶部存在右上角执行引擎顶栏时收紧上内边距，避免顶部留白过厚。 */
+  hasTopBar?: boolean;
   onFiles(files: File[]): void;
 }
 
@@ -304,7 +306,7 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     }
   }), []);
 
-  return <div ref={host} className="composer-editor"
+  return <div ref={host} className="composer-editor" data-has-top-bar={props.hasTopBar ? 'true' : undefined}
     // compositionend 之后浏览器可能再补一个 isComposing=false 的 Enter；
     // 组合态必须在编辑器上记录，键盘处理才能认出这一下。
     onCompositionStartCapture={() => latest.current.compositionGuard.start()}
