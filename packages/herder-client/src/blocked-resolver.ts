@@ -36,7 +36,10 @@ function normalizeScreenLines(screen?: string | null): string[] {
     })
     .filter(line => {
       const trimmed = line.trim();
-      return trimmed.length > 0 && !BOX_RULE_RE.test(trimmed);
+      // 保留空行作为「菜单块与非菜单说明文字」的分隔。若在这里压掉空行，
+      // Claude 这类「先一大段说明、再两行选项」的 TUI 会把整段 prose 误认成菜单项，
+      // 进而算出 up×5 这种反向导航（BUG：点「信任并继续」后原地弹回）。
+      return trimmed.length === 0 || !BOX_RULE_RE.test(trimmed);
     })
     .slice(-28);
 }

@@ -33,6 +33,8 @@ export interface MockHerdrServerOptions {
   launchPendingMs?: number;
   /** Optional flag causing `agent.start` to boot into `blocked` state (simulates Codex update or Agy folder-trust prompt). */
   startBlocked?: boolean;
+  /** Optional initial terminal buffer for newly created panes (simulates a CLI already showing a startup dialog). */
+  initialPaneBuffer?: string;
   /** Optional set of rejected `agent.start` kinds to simulate Herdr's 24-kind enum check. */
   rejectAgentKinds?: ReadonlySet<string>;
 }
@@ -229,7 +231,7 @@ export class MockHerdrServer {
           pane,
           env,
           args: [],
-          buffer: '',
+          buffer: this.options.initialPaneBuffer ?? '',
           revision: 1,
           completionSeq: 0,
           receivedPrompts: [],

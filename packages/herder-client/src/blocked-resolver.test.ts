@@ -117,6 +117,32 @@ describe('planSemanticBlockedKeys (screen-aware Tier A semantic resolution)', ()
       strategy: 'menu_navigate'
     });
 
+    // Claude's real trust screen puts a multi-line safety explanation directly above the
+    // unnumbered options. Blank-line separators must stop the cursor block from swallowing prose.
+    const claudePreambleScreen = [
+      ' Accessing workspace:',
+      '',
+      ' /Users/codeax',
+      '',
+      ' Quick safety check: Is this a project you created or one you trust? (Like your own code, a well-known open source',
+      " project, or work from your team). If not, take a moment to review what's in this folder first.",
+      '',
+      " Claude Code'll be able to read, edit, and execute files here.",
+      '',
+      ' Trusting this folder loads .claude/settings.json (sets environment variables).',
+      ' Security guide',
+      '',
+      ' ❯ No, exit',
+      '   Yes, I trust this folder',
+      '',
+      ' Enter to confirm · Esc to cancel'
+    ].join('\n');
+    expect(planSemanticBlockedKeys({ kind: 'trust_folder', screen: claudePreambleScreen, approved: true })).toEqual({
+      navigationKeys: ['down'],
+      commitKeys: ['enter'],
+      strategy: 'menu_navigate'
+    });
+
     const confirmMenu = [
       'Allow running `git push`?',
       '❯ 1. Yes, allow once',

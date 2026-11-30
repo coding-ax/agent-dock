@@ -329,4 +329,49 @@ describe('ExecutionEngineRegistry dual-engine switching, inheritance & isolation
       repos.close();
     }
   });
+
+  it('records a startup prompt rejection that exits the CLI as interrupted, not an agent error', async () => {
+    mockHerdr = new MockHerdrServer({
+      startBlocked: true,
+      onSendKeys: (pane, keys) => {
+        if (keys.some(key => key === 'enter' || key === 'esc')) pane.agent = undefined;
+      }
+    });
+    const socketPath = await mockHerdr.listen();
+    const repos = createRepositories(':memory:');
+    await repos.config.set(EXECUTION_ENGINE_CONFIG_KEY, JSON.stringify({
+      defaultEngine: 'herder',
+      herder: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false }
+    }));
+
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true })
+    });
+    try {
+      await runtime.initialize([makeAgent('antigravity')]);
+      const session = await runtime.start({ agentId: 'antigravity', engine: 'herder' });
+      expect(session.state).toBe('waiting_for_permission');
+
+      const pane = mockHerdr.getPane(session.engineMeta!.paneId!)!;
+      pane.buffer = 'Do you trust the files in this folder?\n/tmp/reject-exit\n❯ No, exit\n  Yes, I trust this folder\n';
+
+      let bound = false;
+      const liveEvents: Array<{ type: string; data: any }> = [];
+      runtime.subscribe(session.id, evt => {
+        liveEvents.push({ type: evt.type, data: evt.data });
+        if (!bound && evt.type === 'permission_request' && evt.data?.source === 'herder_blocked' && evt.data?.status === 'pending' && evt.data?.taskId) {
+          bound = true;
+          void runtime.resolvePermission(session.id, String(evt.data.id), false);
+        }
+      });
+
+      const task = await runtime.send(session.id, 'check cancellation');
+      expect(task.status).toBe('interrupted');
+      expect(liveEvents.some(e => e.type === 'error')).toBe(false);
+      expect(liveEvents.some(e => e.type === 'permission_request' && e.data?.status === 'rejected')).toBe(true);
+    } finally {
+      await runtime.shutdown();
+      repos.close();
+    }
+  });
 });

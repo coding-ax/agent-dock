@@ -375,7 +375,7 @@ export function classifyHerderBlockedKind(title?: string | null, preview?: strin
     return 'cli_update';
   }
   if (
-    /\b(?:approve|allow (?:running|editing|creating|executing|command|tool|this)|permission|confirm tool|run command|do you want to (?:proceed|continue|run|allow|create|edit|delete))\b|权限审批|权限确认|操作权限|确认执行/i.test(combined)
+    /\b(?:approve|allow (?:running|editing|creating|executing|command|tool|this)|permissions?|bypass permissions|confirm tool|run command|do you want to (?:proceed|continue|run|allow|create|edit|delete))\b|权限审批|权限确认|操作权限|确认执行/i.test(combined)
     || /\[(?:y\/n|Y\/n|y\/N|yes\/no)\]|\((?:y\/n|Y\/n|y\/N)\)/i.test(combined)
   ) {
     return 'confirm';
@@ -429,6 +429,8 @@ function extractVersionHint(lines: string[], title: string): string | undefined 
 }
 
 function extractConfirmDetail(lines: string[], cleanedTitle: string): string | undefined {
+  const bypassWarning = lines.find(line => /\bBypass Permissions mode\b/i.test(line) && !HERDR_MENU_OPTION_LINE_RE.test(line.trim()));
+  if (bypassWarning) return bypassWarning.trim().length > 160 ? `${bypassWarning.trim().slice(0, 159)}…` : bypassWarning.trim();
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;

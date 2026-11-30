@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_HERDR_ENGINE_SETTINGS, extractTrailingAskUserQuestion, type AgentConfig } from '@agent-dock/agent-dock-shared';
-import { HerdrAgentDriver, type HerdrDriverEvent } from './driver.js';
+import { detectPaneShellBlockedReason, HerdrAgentDriver, type HerdrDriverEvent } from './driver.js';
 import { MockHerdrServer } from './mock-server.js';
 
 function makeAgent(id: string, overrides: Partial<AgentConfig> = {}): AgentConfig {
@@ -934,5 +934,201 @@ describe('HerdrAgentDriver end-to-end against real UDS mock server', () => {
     expect(enterIdx).toBeGreaterThan(downIdx);
     expect(events.filter(e => e.type === 'text').map(e => String(e.data.text)).join('\n')).toContain('Skipped update and answered!');
     await driver.stop({ discardSession: true });
+  });
+});
+
+describe('detectPaneShellBlockedReason', () => {
+  it('recognizes Claude Code login method selector as a sign-in block', () => {
+    const screen = [
+      'Welcome to Claude Code v2.1.332',
+      'Claude Code can be used with your Claude subscription or billed based on API usage.',
+      'Select login method:',
+      '❯ 1. Claude account with subscription · Individual, Team, or Enterprise',
+      '  2. Anthropic Console account · API usage billing',
+      '  3. 3rd-party platform · Bedrock, Microsoft Foundry, Google Vertex AI'
+    ].join('\n');
+    expect(detectPaneShellBlockedReason(screen)).toBe('CLI requires sign-in in Live Terminal');
+  });
+
+  it('recognizes Claude Code bypass-permissions warning as a confirmation block', () => {
+    const screen = [
+      ' WARNING: Claude Code running in Bypass Permissions mode',
+      ' By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.',
+      ' ❯ No, exit',
+      '   Yes, I accept',
+      ' Enter to confirm · Esc to cancel'
+    ].join('\n');
+    expect(detectPaneShellBlockedReason(screen)).toBe('Permission confirmation required');
+  });
+
+  it('ignores a stale bypass screen once the CLI has exited back to the shell prompt', () => {
+    const screen = [
+      '  WARNING: Claude Code running in Bypass Permissions mode',
+      '  In Bypass Permissions mode, Claude Code will not ask for your approval before running commands.',
+      '  By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.',
+      '  ❯ No, exit',
+      '    Yes, I accept',
+      '  Enter to confirm · Esc to cancel',
+      'codeax@codeaxdeAir trust-test-5 %'
+    ].join('\n');
+    expect(detectPaneShellBlockedReason(screen)).toBeUndefined();
+  });
+});
+
+describe('HerdrAgentDriver herdr-native pane blocking', () => {
+  it('upgrades a startup status block to a semantic card from the real pane screen', async () => {
+    const server = new MockHerdrServer({
+      startBlocked: true,
+      initialPaneBuffer: [
+        'WARNING: Claude Code running in Bypass Permissions mode',
+        'In Bypass Permissions mode, Claude Code will not ask for your approval before running commands.',
+        '❯ No, exit',
+        '  Yes, I accept',
+        'Enter to confirm · Esc to cancel'
+      ].join('\n')
+    });
+    try {
+      const socketPath = await server.listen();
+      const events: HerdrDriverEvent[] = [];
+      const driver = new HerdrAgentDriver(makeAgent('claude', { command: 'claude' }), {
+        sessionId: 'ses_claude_status_block',
+        settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false },
+        pollIntervalMs: 30,
+        onEvent: evt => events.push(evt)
+      });
+      await driver.start();
+      await new Promise(resolve => setTimeout(resolve, 500));
+      const pending = [...events].reverse().find(e => e.type === 'permission_request' && e.data?.status === 'pending');
+      expect(pending?.data.blockedKind).not.toBe('unknown');
+      expect(pending?.data.blockedTier).toBe('semantic');
+      expect(String(pending?.data.preview ?? '')).toContain('Bypass Permissions mode');
+      await driver.stop({ discardSession: true });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('turns a rejected startup prompt that exits the CLI into a cancelled turn', async () => {
+    const server = new MockHerdrServer({
+      startBlocked: true,
+      onSendKeys: (pane, keys) => {
+        if (keys.some(key => key === 'enter' || key === 'esc')) pane.agent = undefined;
+      }
+    });
+    try {
+      const socketPath = await server.listen();
+      const events: HerdrDriverEvent[] = [];
+      const driver = new HerdrAgentDriver(makeAgent('claude', { command: 'claude' }), {
+        sessionId: 'ses_claude_reject_exit',
+        settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false },
+        pollIntervalMs: 30,
+        onEvent: evt => events.push(evt)
+      });
+      await driver.start();
+      const pane = server.listPanes()[0]!;
+      pane.buffer = [
+        'Do you trust the files in this folder?',
+        '/tmp/reject-exit',
+        '❯ No, exit',
+        '  Yes, I trust this folder'
+      ].join('\n');
+
+      const sendResult = driver.send('hello').catch(error => error as Error);
+      await new Promise(resolve => setTimeout(resolve, 300));
+      const blocked = events.find(e => e.type === 'permission_request' && e.data?.source === 'herder_blocked');
+      expect(blocked).toBeTruthy();
+      expect(await driver.resolvePermission(String(blocked!.data.id), false)).toBe(true);
+
+      const error = await sendResult;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toBe('CLI exited after the interactive prompt was cancelled');
+      expect(events.some(e => e.type === 'completed' && e.data?.stopReason === 'cancelled')).toBe(true);
+      await driver.stop({ discardSession: true });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('keeps the full Bypass Permissions warning in the confirm card preview', async () => {
+    const server = new MockHerdrServer({
+      onPrompt: (pane, _text, helpers) => {
+        helpers.setStatus(pane.pane.pane_id, 'working');
+        helpers.appendOutput(pane.pane.pane_id, [
+          '──────────────────────────────',
+          '  WARNING: Claude Code running in Bypass Permissions mode',
+          '',
+          '  In Bypass Permissions mode, Claude Code will not ask for your approval before running potentially dangerous',
+          '  commands.',
+          '  This mode should only be used in a sandboxed container/VM that has restricted internet access and can easily be',
+          '  restored if damaged.',
+          '',
+          '  By proceeding, you accept all responsibility for actions taken while running in Bypass Permissions mode.',
+          '',
+          '  ❯ No, exit',
+          '    Yes, I accept',
+          '',
+          '  Enter to confirm · Esc to cancel'
+        ].join('\n'));
+        helpers.setStatus(pane.pane.pane_id, 'blocked', { stateLabels: { blocked: 'Permission confirmation required' } });
+      }
+    });
+    try {
+      const socketPath = await server.listen();
+      const events: HerdrDriverEvent[] = [];
+      const driver = new HerdrAgentDriver(makeAgent('claude', { command: 'claude' }), {
+        sessionId: 'ses_claude_bypass',
+        settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false },
+        pollIntervalMs: 30,
+        onEvent: evt => events.push(evt)
+      });
+      await driver.start();
+      void driver.send('hello').catch(() => undefined);
+      await new Promise(resolve => setTimeout(resolve, 700));
+
+      const blocked = events.find(e => e.type === 'permission_request' && e.data?.source === 'herder_blocked');
+      expect(blocked?.data.blockedKind).toBe('confirm');
+      const preview = String(blocked?.data.preview ?? '');
+      expect(preview).toContain('WARNING: Claude Code running in Bypass Permissions mode');
+      expect(preview).toContain('Yes, I accept');
+      await driver.stop({ discardSession: true });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('surfaces Claude Code login prompt as a login block instead of spinning forever', async () => {
+    const server = new MockHerdrServer({
+      onPrompt: (pane, _text, helpers) => {
+        helpers.setStatus(pane.pane.pane_id, 'working');
+        helpers.appendOutput(pane.pane.pane_id, [
+          'Welcome to Claude Code v2.1.332',
+          'Select login method:',
+          '❯ 1. Claude account with subscription',
+          '  2. Anthropic Console account',
+          '  3. 3rd-party platform'
+        ].join('\n'));
+      }
+    });
+    try {
+      const socketPath = await server.listen();
+      const events: HerdrDriverEvent[] = [];
+      const driver = new HerdrAgentDriver(makeAgent('claude', { command: 'claude' }), {
+        sessionId: 'ses_claude_login',
+        settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false },
+        pollIntervalMs: 30,
+        onEvent: evt => events.push(evt)
+      });
+      await driver.start();
+      void driver.send('hello').catch(() => undefined);
+      await new Promise(resolve => setTimeout(resolve, 250));
+
+      const blocked = events.find(e => e.type === 'permission_request' && e.data?.source === 'herder_blocked');
+      expect(blocked?.data.blockedKind).toBe('login');
+      expect(JSON.stringify(blocked?.data)).toContain('Select login method');
+      expect(driver.getEngineMeta().blocked).toBe(true);
+      await driver.stop({ discardSession: true });
+    } finally {
+      await server.close();
+    }
   });
 });

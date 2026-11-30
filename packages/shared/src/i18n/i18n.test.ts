@@ -167,6 +167,19 @@ describe('shared i18n engine & catalog integrity', () => {
     expect(confirmSummary.previewLines).toEqual([]);
     expect(confirmSummary.specificTitle).toBe('Allow running rm -rf dist? [y/N]');
 
+    const bypassSummary = summarizeHerderBlockedPrompt({
+      title: 'Permission confirmation required',
+      preview: [
+        'WARNING: Claude Code running in Bypass Permissions mode',
+        'By proceeding, you accept all responsibility for actions taken.',
+        '❯ No, exit',
+        '  Yes, I accept'
+      ].join('\n')
+    });
+    expect(bypassSummary.kind).toBe('confirm');
+    expect(bypassSummary.tier).toBe('semantic');
+    expect(bypassSummary.confirmDetail).toContain('Bypass Permissions mode');
+
     const unknownSummary = summarizeHerderBlockedPrompt({
       title: 'Waiting for interactive terminal confirmation',
       preview: 'Select your preferred color scheme:\n  Nord\n  Dracula'

@@ -92,6 +92,7 @@ interface ActiveTurnContext {
 const ACTIVE_SPINNER_TAIL_RE = /(?:[•·⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣽⣻⢿⡿⣟⣯⣷]\s*(?:Working|Generating|Thinking|Running|Reading|Searching|Exploring)\b|esc to (?:interrupt|cancel))/i;
 const HERDR_NAVIGATION_ONLY_KEYS = new Set(['up', 'down', 'left', 'right', 'tab', 'shift+tab', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright']);
 const BOX_RULE_LINE_RE = /^[─━═┄┅┈┉\-_=]{4,}$/;
+const SHELL_PROMPT_TAIL_RE = /^(?:[\w.-]+@[\w.-]+(?::?[^\s]*)?|[\w.-]+:[^\s]*)?(?:\s+[^\s%$#]+){0,8}\s*[%$#]$|^[%$#]$/;
 
 function isNavigationOnlyKeys(keys: string[]): boolean {
   return keys.length > 0 && keys.every(k => HERDR_NAVIGATION_ONLY_KEYS.has(k.trim().toLowerCase()));
@@ -109,13 +110,36 @@ function extractBlockedPanePreview(snapshot?: string): string | undefined {
       return trimmed.length > 0 && !BOX_RULE_LINE_RE.test(trimmed);
     });
   if (!lines.length) return undefined;
-  const tail = lines.slice(-8).join('\n').trim();
-  return tail.length > 480 ? `…\n${tail.slice(-478)}` : tail;
+  // 默认只带菜单附近的 8 行，避免把上一轮输出带进卡片。
+  // 但 Claude 的 Bypass Permissions 警告是一整段说明，关键行在菜单上方 7~10 行；
+  // 只截 8 行会从「commands.」这种半句开始，卡片细节就变成一句无意义的 “commands.”。
+  // 这里对这类长警告保留从标题行开始的完整上下文。
+  const warningIndex = lines.slice(-24).findIndex(line => /\bBypass Permissions mode\b/i.test(line));
+  const start = warningIndex >= 0
+    ? Math.max(0, lines.length - 24 + warningIndex - 1)
+    : Math.max(0, lines.length - 8);
+  const tail = lines.slice(start).join('\n').trim();
+  return tail.length > 1200 ? `…\n${tail.slice(-1198)}` : tail;
+}
+
+/**
+ * 归一化终端画面用于「已解决阻塞」比对：忽略行尾空白、空行和光标前缀，
+ * 这样用户在菜单里上下移动光标不会让旧的已解决画面看起来像新画面。
+ */
+function blockedScreenSignature(snapshot?: string): string {
+  if (!snapshot) return '';
+  return snapshot
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map(line => line.trim().replace(/^[>›❯▸]\s*/, ''))
+    .filter(Boolean)
+    .join('\n');
 }
 
 const PANE_SHELL_BLOCKED_PATTERNS: ReadonlyArray<{ re: RegExp; reason: string }> = [
-  { re: /\bLogin to TRAE CLI\b|\bSign in to\b|\bPaste your TRAE\b/i, reason: 'CLI requires sign-in in Live Terminal' },
+  { re: /\bLogin to TRAE CLI\b|\b(?:Sign[ -]?in|Log ?in) (?:to|with)\b|\bSelect (?:a )?login method\b|\bChoose (?:a )?login method\b|\bPaste your\b/i, reason: 'CLI requires sign-in in Live Terminal' },
   { re: /\bDo you trust (?:this (?:folder|workspace|directory)|the files in this folder)\b/i, reason: 'Workspace trust confirmation required' },
+  { re: /\bClaude Code running in Bypass Permissions mode\b|\bBypass Permissions mode\b/i, reason: 'Permission confirmation required' },
   { re: /\b(?:Update available\b|Skip update\b|Continue without updating\b|New version available\b)/i, reason: 'CLI update prompt' },
   { re: /\b(?:Waiting for user confirmation|Approve tool call|Allow (?:running|editing|creating|executing))\b/i, reason: 'Permission confirmation required' },
   { re: /\[(?:y\/n|Y\/n|y\/N)\]\s*$/m, reason: 'Interactive confirmation required' }
@@ -132,15 +156,18 @@ function isActiveSpinnerVisible(snapshot: string): boolean {
   return tailLines.some(line => ACTIVE_SPINNER_TAIL_RE.test(line));
 }
 
-function detectPaneShellBlockedReason(snapshot: string): string | undefined {
+export function detectPaneShellBlockedReason(snapshot: string): string | undefined {
   if (!snapshot) return undefined;
-  const tail = snapshot
+  const tailLines = snapshot
     .replace(/\r\n/g, '\n')
     .split('\n')
     .map(l => l.trim())
     .filter(Boolean)
-    .slice(-14)
-    .join('\n');
+    .slice(-14);
+  // CLI 退出后，旧 TUI 画面还留在 scrollback 里，最后一行已经回到 shell 提示符。
+  // 如果继续按画面文字判定，会把「用户刚取消」的旧弹窗重新当成新阻塞，反复弹卡。
+  if (tailLines.length && SHELL_PROMPT_TAIL_RE.test(tailLines[tailLines.length - 1]!)) return undefined;
+  const tail = tailLines.join('\n');
   if (!tail) return undefined;
   for (const item of PANE_SHELL_BLOCKED_PATTERNS) {
     if (item.re.test(tail)) return item.reason;
@@ -153,6 +180,13 @@ function isUnsupportedHerdrKindError(error: unknown): boolean {
   return /unknown variant|unsupported.*kind|invalid.*kind/i.test(error.message)
     || error.code === 'unsupported_agent'
     || error.code === 'invalid_params';
+}
+
+/** Agent 被用户取消启动弹窗后退出时，Herdr 侧会报 target/pane 不存在。 */
+function isAgentGoneError(error: unknown): boolean {
+  if (!(error instanceof HerdrRpcError)) return false;
+  return ['agent_not_found', 'pane_not_found', 'target_not_found'].includes(error.code)
+    || /agent target .* not found|unknown (?:agent|pane|target)/i.test(error.message);
 }
 
 /**
@@ -176,6 +210,10 @@ export class HerdrAgentDriver {
   private activeTurn?: ActiveTurnContext;
   private activeBlockedPermissionId?: string;
   private lastBlockedPreview?: string;
+  /** 用户通过卡片解决过的阻塞画面签名；终端还没重绘前不要重复弹同一张卡。 */
+  private dismissedBlockedScreen?: string;
+  /** 本轮是否由用户拒绝了启动弹窗（信任/登录/Bypass 等），用于把随后的 CLI 退出收成「已中断」。 */
+  private rejectedBlockedPrompt = false;
   private blockedInspectInFlight = false;
   private lastKeysSentAtMs = 0;
   private needsInputLineClear = false;
@@ -238,6 +276,28 @@ export class HerdrAgentDriver {
       strip_ansi: true
     });
     return read.text;
+  }
+
+  /**
+   * 读取真实终端画面，专门用于拦截检测。
+   *
+   * Herdr-native 的 `agent.read` 只返回 Agent 视角的增量文本；CLI 的登录菜单、目录信任、
+   * 更新提示这类「还没进入对话」的 TUI 画面只存在于 pane 里。只看 agent 文本会把
+   * Claude Code 的 `Select login method:` 误判成「思考中」，让会话无限卡住。
+   */
+  private async readPaneScreenForBlocked(): Promise<string> {
+    if (!this.client || !this.meta.paneId) return '';
+    try {
+      const read = await this.client.paneRead({
+        pane_id: this.meta.paneId,
+        source: 'recent_unwrapped',
+        format: 'text',
+        strip_ansi: true
+      });
+      return read.text;
+    } catch {
+      return '';
+    }
   }
 
   private async readCurrentPaneTextWithTimeout(timeoutMs = 350): Promise<string> {
@@ -426,22 +486,15 @@ export class HerdrAgentDriver {
         await new Promise(resolve => setTimeout(resolve, 350 - sinceKeys));
       }
       if (this.activeTurn !== turn || turn.interrupted || this.stopped) return;
-      if (this.isPaneShellMode()) {
-        let text = '';
-        try {
-          text = await this.readCurrentPaneText();
-        } catch {
-          text = '';
-        }
-        const reason = detectPaneShellBlockedReason(text);
-        if (!reason) {
-          if (this.meta.blocked) {
-            this.activeBlockedPermissionId = undefined;
-            this.lastBlockedPreview = undefined;
-            this.emitMeta({ blocked: false, blockedReason: undefined });
-          }
-          return;
-        }
+      let paneText = '';
+      try {
+        paneText = await this.readPaneScreenForBlocked();
+      } catch {
+        paneText = '';
+      }
+      const detectedReason = detectPaneShellBlockedReason(paneText);
+      const paneReason = detectedReason && !this.isDismissedBlockedScreen(paneText) ? detectedReason : undefined;
+      if (paneReason) {
         this.handleAgentStatusUpdate('blocked', {
           terminal_id: this.meta.paneId ?? '',
           pane_id: this.meta.paneId ?? '',
@@ -450,8 +503,15 @@ export class HerdrAgentDriver {
           focused: false,
           revision: 0,
           agent_status: 'blocked',
-          state_labels: { blocked: reason }
-        }, text);
+          state_labels: { blocked: paneReason }
+        }, paneText);
+      } else if (this.isPaneShellMode()) {
+        if (this.meta.blocked) {
+          this.activeBlockedPermissionId = undefined;
+          this.lastBlockedPreview = undefined;
+          this.emitMeta({ blocked: false, blockedReason: undefined });
+        }
+        return;
       } else {
         let status: HerdrAgentStatus | undefined;
         let info: HerdrAgentInfo | undefined;
@@ -906,7 +966,7 @@ export class HerdrAgentDriver {
   }
 
   private ensurePaneShellBlockedWatcher(): void {
-    if (this.paneShellBlockedTimer || this.stopped || !this.isPaneShellMode()) return;
+    if (this.paneShellBlockedTimer || this.stopped || !this.meta.paneId) return;
     let checking = false;
     this.paneShellBlockedTimer = setInterval(() => {
       if (checking || this.stopped || !this.meta.blocked || !this.client || this.activeTurn) {
@@ -914,7 +974,7 @@ export class HerdrAgentDriver {
         return;
       }
       checking = true;
-      void this.readCurrentPaneText()
+      void this.readPaneScreenForBlocked()
         .then(text => {
           if (this.stopped || !this.meta.blocked) {
             this.clearPaneShellBlockedWatcher();
@@ -951,6 +1011,8 @@ export class HerdrAgentDriver {
     }
     if (status === 'blocked') {
       this.clearIdleConfirmTimer(this.activeTurn);
+      // 用户刚在卡片里解决过这个阻塞，但终端还没重绘完：同一画面不要立刻再弹一张卡。
+      if (snapshot && this.isDismissedBlockedScreen(snapshot)) return;
       // Avoid emitting a duplicate permission card right after user just clicked an unblock key
       if (!this.activeBlockedPermissionId && this.lastKeysSentAtMs > 0 && Date.now() - this.lastKeysSentAtMs < 1_500) {
         return;
@@ -958,9 +1020,7 @@ export class HerdrAgentDriver {
       const reason = info?.state_labels?.blocked ?? 'Waiting for interactive terminal confirmation';
       const wasBlocked = Boolean(this.meta.blocked);
       this.emitMeta({ blocked: true, blockedReason: reason });
-      if (this.isPaneShellMode()) {
-        this.ensurePaneShellBlockedWatcher();
-      }
+      if (this.meta.paneId) this.ensurePaneShellBlockedWatcher();
       if (!this.activeBlockedPermissionId) {
         const permId = `herdr_blocked_${randomUUID().slice(0, 8)}`;
         this.activeBlockedPermissionId = permId;
@@ -991,7 +1051,12 @@ export class HerdrAgentDriver {
           data: syncPreview ? { ...basePayload, preview: syncPreview } : basePayload
         });
         if (needsAsyncPreview) {
-          void this.readCurrentPaneTextWithTimeout(400)
+          // 启动弹窗只存在于真实终端画面里；`agent.read` 是 Agent 视角增量，通常看不到它。
+          // 这里必须优先读 pane，否则卡片会退化成「unknown / terminal」并只剩裸终端提示。
+          void (async () => {
+            const paneText = (await this.readPaneScreenForBlocked()) || (await this.readCurrentPaneTextWithTimeout(400));
+            return paneText;
+          })()
             .then(text => {
               if (this.activeBlockedPermissionId !== permId || !this.meta.blocked) return;
               const preview = extractBlockedPanePreview(text);
@@ -1044,6 +1109,22 @@ export class HerdrAgentDriver {
         }
       }
     }
+  }
+
+  private isDismissedBlockedScreen(snapshot?: string): boolean {
+    if (!this.dismissedBlockedScreen) return false;
+    if (blockedScreenSignature(snapshot) === this.dismissedBlockedScreen) return true;
+    this.dismissedBlockedScreen = undefined;
+    return false;
+  }
+
+  /**
+   * 用户拒绝启动弹窗后 CLI 直接退出（信任/Bypass 里选 No, exit，登录里 Esc）。
+   * 这是明确的用户取消，不是运行故障：先发 cancelled，让 Runtime 收成「已中断」而不是错误。
+   */
+  private cliExitAfterRejectionError(): Error {
+    this.options.onEvent({ type: 'completed', data: { stopReason: 'cancelled' } });
+    return new Error('CLI exited after the interactive prompt was cancelled');
   }
 
   private shouldEmitRawTerminal(): boolean {
@@ -1159,6 +1240,8 @@ export class HerdrAgentDriver {
     if (!this.isPaneShellMode()) {
       try {
         const info = await this.client.agentGet(this.targetName());
+        // Agent 还活着才说明上一轮的「拒绝后退出」已经结束；否则保留标记，让本轮收成取消。
+        this.rejectedBlockedPrompt = false;
         initialCompletionSeq = info.completion_seq;
         if (info.agent_session?.value && info.agent_session.value !== this.meta.nativeSessionId) {
           this.emitMeta({ nativeSessionId: info.agent_session.value });
@@ -1236,7 +1319,10 @@ export class HerdrAgentDriver {
               turn.lastActivityAtMs = Date.now();
               turn.sawWorking = true;
             }
-            const blockedReason = detectPaneShellBlockedReason(currentText);
+            const detectedShellReason = detectPaneShellBlockedReason(currentText);
+            const blockedReason = detectedShellReason && !this.isDismissedBlockedScreen(currentText)
+              ? detectedShellReason
+              : undefined;
             if (blockedReason) {
               this.handleAgentStatusUpdate('blocked', {
                 terminal_id: this.meta.paneId ?? '',
@@ -1274,13 +1360,14 @@ export class HerdrAgentDriver {
             return;
           }
 
+          let text = '';
           if (turn.promptSubmitted) {
             const sidecarCount = await this.pollSidecar(turn);
             if (sidecarCount > 0) {
               turn.sawWorking = true;
               turn.lastActivityAtMs = Date.now();
             }
-            const text = await this.readCurrentPaneText();
+            text = await this.readCurrentPaneText();
             const delta = diffTerminalSnapshot(turn.lastPolledSnapshot, text);
             if (delta) {
               turn.lastPolledSnapshot = text;
@@ -1288,6 +1375,19 @@ export class HerdrAgentDriver {
             }
           }
           const info = await this.client.agentGet(this.targetName());
+          const paneScreen = await this.readPaneScreenForBlocked();
+          const detectedReason = detectPaneShellBlockedReason(paneScreen) ?? detectPaneShellBlockedReason(text);
+          const blockedReason = detectedReason && !this.isDismissedBlockedScreen(paneScreen || text)
+            ? detectedReason
+            : undefined;
+          if (blockedReason) {
+            this.handleAgentStatusUpdate('blocked', {
+              ...info,
+              agent_status: 'blocked',
+              state_labels: { ...(info.state_labels ?? {}), blocked: blockedReason }
+            }, paneScreen || text);
+            return;
+          }
           this.handleAgentStatusUpdate(info.agent_status, info);
         } catch {
           // Poll failures are transient while CLI is spinning up
@@ -1342,21 +1442,37 @@ export class HerdrAgentDriver {
           }
           turn.promptSubmitted = true;
           turn.lastActivityAtMs = Date.now();
-          if (effectivePrompt.includes('\n')) {
-            await this.client!.paneSendText(paneId, effectivePrompt);
-            await new Promise(r => setTimeout(r, 60));
-            await this.client!.paneSendKeys(paneId, ['enter']);
-          } else {
-            await this.client!.paneSendInput(paneId, effectivePrompt, ['enter']);
+          try {
+            if (effectivePrompt.includes('\n')) {
+              await this.client!.paneSendText(paneId, effectivePrompt);
+              await new Promise(r => setTimeout(r, 60));
+              await this.client!.paneSendKeys(paneId, ['enter']);
+            } else {
+              await this.client!.paneSendInput(paneId, effectivePrompt, ['enter']);
+            }
+          } catch (err) {
+            if (this.rejectedBlockedPrompt && isAgentGoneError(err)) throw this.cliExitAfterRejectionError();
+            throw err;
           }
           return undefined;
         }
 
         // If CLI paused on a startup dialog (Codex update prompt / Agy folder trust), wait for user unblock first!
         let waitedForUnblock = false;
+        let preInfo: HerdrAgentInfo | undefined;
         try {
-          const preInfo = await this.client!.agentGet(this.targetName());
-          if (preInfo.agent_status === 'blocked' || this.meta.blocked) {
+          preInfo = await this.client!.agentGet(this.targetName());
+          const paneText = await this.readPaneScreenForBlocked();
+          const paneReason = detectPaneShellBlockedReason(paneText);
+          if (paneReason) {
+            this.handleAgentStatusUpdate('blocked', {
+              ...preInfo,
+              agent_status: 'blocked',
+              state_labels: { ...(preInfo.state_labels ?? {}), blocked: paneReason }
+            }, paneText);
+            await this.waitUntilUnblocked(turn);
+            waitedForUnblock = true;
+          } else if (preInfo.agent_status === 'blocked' || this.meta.blocked) {
             this.handleAgentStatusUpdate('blocked', preInfo);
             await this.waitUntilUnblocked(turn);
             waitedForUnblock = true;
@@ -1381,6 +1497,7 @@ export class HerdrAgentDriver {
               text: effectivePrompt
             });
           } catch (err) {
+            if (this.rejectedBlockedPrompt && isAgentGoneError(err)) throw this.cliExitAfterRejectionError();
             const isBlockedErr = err instanceof HerdrRpcError && (
               err.code === 'agent_blocked'
               || /blocked/i.test(err.message)
@@ -1486,7 +1603,7 @@ export class HerdrAgentDriver {
     if (this.activeBlockedPermissionId && this.activeBlockedPermissionId !== permissionId) {
       return false;
     }
-    const liveScreen = await this.readCurrentPaneTextWithTimeout(400);
+    const liveScreen = (await this.readPaneScreenForBlocked()) || await this.readCurrentPaneTextWithTimeout(400);
     const screen = liveScreen || this.lastBlockedPreview || '';
     const kind = classifyHerderBlockedKind(this.meta.blockedReason, screen);
     const plan = planSemanticBlockedKeys({ kind, screen, approved });
@@ -1495,6 +1612,8 @@ export class HerdrAgentDriver {
       await new Promise(resolve => setTimeout(resolve, 80));
     }
     await this.sendKeys(plan.commitKeys);
+    this.rejectedBlockedPrompt = !approved;
+    this.dismissedBlockedScreen = blockedScreenSignature(screen);
     return true;
   }
 

@@ -6,6 +6,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ASK_USER_QUESTION_ANSWER_ORIGIN,
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
+  classifyHerderBlockedKind,
   defaultOutputPluginRegistry,
   mergeSessionOutputPluginsPatch,
   outputPluginInstanceKey,
@@ -274,6 +275,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   // 主会话被归档，或者恢复时 Agent 没起来留下 stopped/failed，都要能从这里重试；
   // 否则归档标记清掉后横幅就消失，输入框却还是禁用，仍然是个死角。
   const mainNeedsRestart = isMain && (Boolean(session.archivedAt) || session.state === 'stopped' || session.state === 'failed');
+  const herdrBlockedKind = session.engineMeta?.blocked
+    ? classifyHerderBlockedKind(undefined, session.engineMeta.blockedReason)
+    : undefined;
   // 便签上的「问问它」：把便签带进主会话输入框，接着聚焦。
   const mainDraft = useCompanionStore(store => (isMain && !secondary ? store.mainDraft : undefined));
   const injectedDraft = useDockStore(store => store.sessionDrafts[session.id]);
@@ -1534,7 +1538,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             {agentUsageTrigger}
             <span className="shrink-0 text-zinc-300">·</span>
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${stateTone[session.state] ?? 'bg-zinc-400'} ${sessionBusy ? 'ui-live-ring' : ''}`}/>
-            <span className="shrink-0">{sessionStateLabel(session.state, session.interruptIntent)}</span>
+            <span className="shrink-0">{herdrBlockedKind === 'login' ? L('等待登录', 'Sign-in Needed') : sessionStateLabel(session.state, session.interruptIntent)}</span>
             {headerElapsed && <span className="hidden shrink-0 items-center gap-1.5 sm:inline-flex">
               <span className="text-zinc-300">·</span>
               <HoverTooltip content={L("本轮执行耗时；刷新或重连后按服务端时间重新计算", "Current turn duration; recalculated from server timestamps after refresh or reconnect")}><span className="tabular-nums">{headerElapsed}</span></HoverTooltip>
