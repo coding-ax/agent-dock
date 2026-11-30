@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { ArrowRight, ChevronDown, CircleAlert, CircleCheck, Dices, Eye, LoaderCircle, PawPrint, RefreshCw, RotateCcw, Send, X } from 'lucide-react';
-import { api, type Agent, type AgentModel, type HandoffSuccessorConfig, type HandoffView, type LifecycleReason } from '../api';
+import { api, type Agent, type AgentModel, type AssistantState, type HandoffSuccessorConfig, type HandoffView, type LifecycleReason, type Session } from '../api';
 import { CompactSelect } from '../CompactSelect';
 import { agentModelsQueryKey, loadAgentModels, readCachedAgentModels } from '../model-cache';
 import { useModalFocusTrap } from '../useModalFocusTrap';
@@ -89,15 +89,43 @@ function CeremonyDialog({ initialId }: { initialId?: string }) {
     setSuccessor(current => JSON.stringify(current) === JSON.stringify(source) ? current : source);
   }, [customized, handoff?.successorConfig, overview.data?.cat]);
 
-  // 仪式结束：主会话、便签、会话列表与托管群绑定都变了，刷新一遍。
+  // 仪式结束：主会话、便签、会话列表与托管群绑定都变了，先乐观切主会话指针再拉全量刷新，避免 /main 在轮询回来前短暂停在旧代。
   const finalState = isCeremonyFinal(handoff?.state) ? handoff?.state : undefined;
+  const doneToSessionId = finalState === 'done' ? handoff?.toSessionId ?? undefined : undefined;
+  const doneFromSessionId = finalState === 'done' ? handoff?.fromSessionId : undefined;
+  const doneSuccessorName = finalState === 'done' ? handoff?.successorName ?? undefined : undefined;
+  const doneToCat = finalState === 'done' ? handoff?.toCat ?? undefined : undefined;
   useEffect(() => {
     if (!finalState) return;
+    if (doneToSessionId) {
+      const cachedSessions = qc.getQueryData<Session[]>(['sessions']);
+      const nextMain = cachedSessions?.find(item => item.id === doneToSessionId) ?? null;
+      qc.setQueryData<AssistantState>(['assistant-state'], current => {
+        if (!current || current.mainSessionId === doneToSessionId) return current;
+        const ancestors = current.lifecycle?.ancestorSessionIds ?? [];
+        const nextAncestors = doneFromSessionId && !ancestors.includes(doneFromSessionId)
+          ? [...ancestors, doneFromSessionId]
+          : ancestors;
+        return {
+          ...current,
+          mainSessionId: doneToSessionId,
+          mainSession: nextMain,
+          ...(doneSuccessorName ? { companion: { ...(current.companion ?? { adoptedAt: new Date().toISOString() }), name: doneSuccessorName } } : {}),
+          ...(current.lifecycle ? {
+            lifecycle: {
+              ...current.lifecycle,
+              ...(doneToCat ? { cat: doneToCat } : {}),
+              ancestorSessionIds: nextAncestors
+            }
+          } : {})
+        };
+      });
+    }
     void qc.invalidateQueries({ queryKey: ['assistant-state'] });
     void qc.invalidateQueries({ queryKey: ['assistant-lifecycle'] });
     void qc.invalidateQueries({ queryKey: ['sessions'] });
     void qc.invalidateQueries({ queryKey: ['session-handover'] });
-  }, [finalState, qc]);
+  }, [finalState, doneToSessionId, doneFromSessionId, doneSuccessorName, doneToCat, qc]);
 
   const refresh = (view: HandoffView) => {
     setHandoffId(view.id);

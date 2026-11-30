@@ -710,6 +710,13 @@ describe('HTTP API boundary', () => {
     const sessionPage = await app.inject({ method: 'GET', url: '/sessions/s1' });
     expect(sessionPage.body).toContain('AgentDock UI');
     expect(sessionPage.headers['cache-control']).toContain('must-revalidate');
+    for (const spaPath of ['/main', '/main/', '/new', '/boards/default', '/sessions/ses_retired_gen1']) {
+      const page = await app.inject({ method: 'GET', url: spaPath });
+      expect(page.statusCode).toBe(200);
+      expect(page.headers['content-type']).toContain('text/html');
+      expect(page.body).toContain('AgentDock UI');
+      expect(page.headers['cache-control']).toContain('must-revalidate');
+    }
     const api = await app.inject({ method: 'GET', url: '/api/not-real' });
     expect(api.statusCode).toBe(404); expect(api.json().error.code).toBe('NOT_FOUND');
   });
@@ -960,6 +967,23 @@ describe('web access gate', () => {
     // 带 cookie 访问本会话 API 放行；带 token 直接访问 API 也认。
     expect((await app.inject({ method: 'GET', url: '/api/sessions/ses_x/events', headers: { cookie } })).statusCode).not.toBe(401);
     expect((await app.inject({ method: 'GET', url: `/api/sessions/ses_x/events?t=${token}` })).statusCode).not.toBe(401);
+  });
+
+  it('exchanges a master ?t= visit on /main while preserving query params and stripping the token', async () => {
+    const app = await build();
+    const { issueMasterToken } = await import('./web-access.js');
+    const masterToken = issueMasterToken(secret);
+
+    const plainMain = await app.inject({ method: 'GET', url: `/main?t=${masterToken}` });
+    expect([302, 301]).toContain(plainMain.statusCode);
+    expect(plainMain.headers.location).toBe('/main');
+    const cookie = plainMain.headers['set-cookie'] as string;
+    expect(cookie).toContain('agentdock_web=');
+    expect(cookie).toContain('HttpOnly');
+
+    const withRightPane = await app.inject({ method: 'GET', url: `/main?right=terminal&t=${masterToken}` });
+    expect([302, 301]).toContain(withRightPane.statusCode);
+    expect(withRightPane.headers.location).toBe('/main?right=terminal');
   });
 
   it('scopes a session token to its own session and keeps management routes closed', async () => {

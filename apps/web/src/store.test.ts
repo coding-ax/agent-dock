@@ -7,7 +7,7 @@ const tab = (id: string, kind: PaneTab['kind'] = 'session', sessionId = id): Pan
 const state = () => useDockStore.getState();
 
 beforeEach(() => {
-  useDockStore.setState({ primarySessionId: 'main', tabs: [], paneViews: {}, activeTabId: undefined, paneOpen: false });
+  useDockStore.setState({ routeMode: 'session', primarySessionId: 'main', tabs: [], paneViews: {}, activeTabId: undefined, paneOpen: false });
 });
 
 describe('openTab', () => {
@@ -218,5 +218,62 @@ describe('openFilePreview', () => {
       filePreviewNonce: 2,
       title: 'guide.md'
     });
+  });
+});
+
+describe('固定主路由与显式会话路由模式切换', () => {
+  it('setMainSession 绑定固定主路由并在换代时切换主会话实例，同时保留前任会话的副屏标签状态', () => {
+    state().setMainSession('ses_gen1');
+    expect(state().routeMode).toBe('main');
+    expect(state().primarySessionId).toBe('ses_gen1');
+    state().openTab({ id: 'terminal:ses_gen1', kind: 'terminal', anchorSessionId: 'ses_gen1' });
+    expect(state().paneOpen).toBe(true);
+
+    // 换代交接：固定主路由自动切到 ses_gen2
+    state().setMainSession('ses_gen2');
+    expect(state().routeMode).toBe('main');
+    expect(state().primarySessionId).toBe('ses_gen2');
+    expect(state().paneOpen).toBe(false);
+
+    // 显式切回前任会话查看只读历史，原副屏视图仍保留
+    state().setSession('ses_gen1');
+    expect(state().routeMode).toBe('session');
+    expect(state().primarySessionId).toBe('ses_gen1');
+    expect(state().paneOpen).toBe(true);
+    expect(state().activeTabId).toBe('terminal:ses_gen1');
+  });
+
+  it('promoteCurrentToMain 将当前活跃主会话提升为 /main 并保留已打开的右栏标签', () => {
+    state().restoreFromUrl('ses_gen2', { id: 'files:ses_gen2', kind: 'files', anchorSessionId: 'ses_gen2' }, 'session');
+    expect(state().routeMode).toBe('session');
+    expect(state().paneOpen).toBe(true);
+    expect(state().activeTabId).toBe('files:ses_gen2');
+
+    state().promoteCurrentToMain();
+    expect(state().routeMode).toBe('main');
+    expect(state().primarySessionId).toBe('ses_gen2');
+    expect(state().paneOpen).toBe(true);
+    expect(state().activeTabId).toBe('files:ses_gen2');
+  });
+
+  it('setHome / setRoot / setSession(undefined) / restoreFromUrl 准确维护 routeMode', () => {
+    state().setHome();
+    expect(state().routeMode).toBe('home');
+    expect(state().primarySessionId).toBeUndefined();
+    expect(state().paneOpen).toBe(false);
+
+    state().restoreFromUrl(undefined, undefined, 'main');
+    expect(state().routeMode).toBe('main');
+    expect(state().primarySessionId).toBeUndefined();
+
+    state().restoreFromUrl('ses_gen2', sessionPaneTab('ses_gen2', 'ses_side', 'Side'), 'main');
+    expect(state().routeMode).toBe('main');
+    expect(state().primarySessionId).toBe('ses_gen2');
+    expect(state().paneOpen).toBe(true);
+    expect(state().activeTabId).toBe('session:ses_gen2:ses_side');
+
+    state().setSession(undefined);
+    expect(state().routeMode).toBe('root');
+    expect(state().primarySessionId).toBeUndefined();
   });
 });

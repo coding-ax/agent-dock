@@ -22,6 +22,17 @@ export function useMainSessionId(): string | undefined {
   return useQuery({ queryKey: ['assistant-state'], queryFn: api.assistantState, retry: false, staleTime: 5_000, select: selectMainId }).data ?? undefined;
 }
 
+/** 判断某会话是否属于已退休的前任主会话（只订阅布尔值，避免轮询触发整条时间线重渲染）。 */
+export function useIsAncestorMainSession(sessionId: string): boolean {
+  return useQuery({
+    queryKey: ['assistant-state'],
+    queryFn: api.assistantState,
+    retry: false,
+    staleTime: 5_000,
+    select: (state: AssistantState) => Boolean(state.lifecycle?.ancestorSessionIds?.includes(sessionId))
+  }).data ?? false;
+}
+
 /**
  * 主会话的精简标题栏左半边：小猫头像、可直接改的名字、单枚克制徽章，以及 Agent（含 Token/额度聚合入口）与此刻状态。
  * 便签统一归侧栏与便签抽屉承载，退休/交接等低频主会话操作收纳进「更多」菜单，不再在顶栏重复占空。

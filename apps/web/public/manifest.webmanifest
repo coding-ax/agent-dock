@@ -3,7 +3,7 @@
   "name": "AgentDock",
   "short_name": "AgentDock",
   "description": "Local AI Agent Workbench",
-  "start_url": "/",
+  "start_url": "/main",
   "scope": "/",
   "display": "standalone",
   "background_color": "#ffffff",

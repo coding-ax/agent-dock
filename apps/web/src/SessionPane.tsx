@@ -57,8 +57,8 @@ import { useDockStore, type PaneKind } from './store';
 import { createOptimisticMessageId } from './optimistic-message-id';
 import { createClientMessageId } from './client-message-id';
 import { useToast } from './Toast';
-import { CompanionHeader, CompanionWelcome, useMainSessionId } from './companion/CompanionHeader';
-import { useCompanion } from './companion/useCompanion';
+import { CompanionHeader, CompanionWelcome, useIsAncestorMainSession, useMainSessionId } from './companion/CompanionHeader';
+import { useCompanion, useCompanionNav } from './companion/useCompanion';
 import { useCompanionStore } from './companion/companion-store';
 import { openRetireCeremony, retireEntry } from './companion/lifecycle-model';
 import { sessionPaneTab } from './pane-tab';
@@ -263,6 +263,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   // 这个面板是不是主会话（小猫）。只订阅主会话 id，不随便签轮询重渲染。
   const mainSessionId = useMainSessionId();
   const isMain = session.id === mainSessionId;
+  const isAncestorMain = useIsAncestorMainSession(session.id);
+  const companionNav = useCompanionNav();
   // 主会话被归档，或者恢复时 Agent 没起来留下 stopped/failed，都要能从这里重试；
   // 否则归档标记清掉后横幅就消失，输入框却还是禁用，仍然是个死角。
   const mainNeedsRestart = isMain && (Boolean(session.archivedAt) || session.state === 'stopped' || session.state === 'failed');
@@ -1460,7 +1462,14 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               <RotateCcw size={12} className={restoreMain.isPending ? 'animate-spin' : ''}/>{restoreMain.isPending ? L("正在恢复…", "Restoring…") : session.archivedAt ? L("恢复主会话", "Restore Main Session") : L("重新启动", "Restart")}
             </button>
           </div>
-          : <div className="border-t border-zinc-200 bg-white/75 px-4 py-3 text-center text-xs text-zinc-500">{L("该会话已归档，仅支持查看。", "This session is archived and read-only.")}</div>
+          : isAncestorMain && !secondary && Boolean(mainSessionId)
+            ? <div data-testid="retired-main-notice" className="flex flex-wrap items-center justify-center gap-2 border-t border-zinc-200 bg-white/75 px-4 py-3 text-center text-xs text-zinc-500">
+              <span>{L("该会话是已退休的前任主会话，已归档仅支持查看。", "This is a retired predecessor main session (archived, read-only).")}</span>
+              <button type="button" onClick={() => companionNav.openMain()} className="inline-flex h-7 items-center gap-1 rounded-md border border-zinc-300 bg-white px-2.5 text-[12px] font-medium text-zinc-800 transition-colors hover:bg-zinc-100">
+                {L("回到当前主会话", "Go to Current Main Session")}
+              </button>
+            </div>
+            : <div className="border-t border-zinc-200 bg-white/75 px-4 py-3 text-center text-xs text-zinc-500">{L("该会话已归档，仅支持查看。", "This session is archived and read-only.")}</div>
         : <Composer sessionId={session.id} state={session.state} {...(isMain ? { placeholder: <CompanionPlaceholder/> } : {})} homeDirectory={systemCapabilities.data?.homeDirectory} value={prompt} references={composerReferences} quotedText={quotedText} onClearQuote={() => setQuotedText(undefined)} sending={send.isPending} sendingMode={send.isPending ? send.variables?.mode : undefined} mode={sendMode} queuedTasks={queuedTasks} cancellingTaskId={cancelQueued.isPending ? cancelQueued.variables : undefined} steeringTaskId={activeSteeringTaskId} editingTaskId={editQueued.isPending ? editQueued.variables : undefined} skills={skills.data ?? []} models={models.data?.models ?? []} reasoningEfforts={models.data?.reasoningEfforts ?? []} currentModel={session.model ?? models.data?.defaultModel} currentReasoningEffort={session.reasoningEffort ?? models.data?.defaultReasoningEffort} advertisedCommands={advertisedCommands} builtinCommands={btwEnabled && onSideChat ? (sideChatBuiltinCommand(btwTriggerPrefix) ? [sideChatBuiltinCommand(btwTriggerPrefix)!] : []) : []} modelReadiness={modelReadiness} switchingModel={switchingModel} switchingReasoningEffort={switchingReasoningEffort} pendingModel={pendingModel} pendingReasoningEffort={pendingReasoningEffort} modelJustSwitched={modelJustSwitched} reasoningJustSwitched={reasoningJustSwitched} refreshingModels={models.isFetching || refreshModels.isPending} editorRef={composerTextarea} aiContext={buildSessionAiContext} outputPlugins={composerOutputPlugins} outputPluginsScope="session" switchingOutputPluginId={switchingPluginId} outputPluginsJustSwitched={pluginsJustSwitched} onSetOutputPlugin={handleSetOutputPlugin} onResetAllOutputPlugins={handleResetAllOutputPlugins} onOpenOutputPluginsCenter={() => openAppDialog('output-plugins')} onChange={setPrompt} onReferencesChange={setComposerReferences} onModeChange={setSendMode} onSubmit={submit} onInterrupt={() => void act('interrupt')} onCancelQueued={taskId => cancelQueued.mutate(taskId)} onSteerQueued={handleSteerQueued} onEditQueued={task => editQueued.mutate(task.id)} onModelChange={handleModelChange} onReasoningEffortChange={handleReasoningEffortChange} onRefreshModels={() => refreshModels.mutate({ agentId: session.agentId, currentModel: session.model })}/>}
         </div>
       </div>

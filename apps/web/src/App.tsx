@@ -11,8 +11,8 @@ import { memo, useEffect, useMemo, useRef, useState, type DragEvent, type HTMLAt
 import { useMount, useEventListener, useUpdateEffect, useLocalStorageState, useMemoizedFn } from 'ahooks';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, Archive, BarChart3, ChevronRight, Columns3, Folder, FolderPlus, GripVertical, LoaderCircle, Menu, MonitorDown, PanelLeftOpen, Pin, Plus, RefreshCw, RotateCcw, Search, Settings, Smartphone, X } from 'lucide-react';
-import { api, WebAccessDeniedError, type Agent, type AssistantTask, type Project, type Session } from './api';
-import { useDockStore, type PaneTabKind } from './store';
+import { api, WebAccessDeniedError, type Agent, type AssistantState, type AssistantTask, type Project, type Session } from './api';
+import { useDockStore, type PaneTab, type PaneTabKind } from './store';
 import { PaneHost } from './PaneHost';
 import { AgentIcon } from './AgentIcon';
 import { PaneTypeMenu } from './PaneTypeMenu';
@@ -25,7 +25,21 @@ import { sideChatParentId } from './side-chat-link';
 import { ScheduleDialog } from './ScheduleDialog';
 import { SessionRowLeadingIcons, shouldShowSessionRowAgentIcon } from './sidebar-session-icon';
 import { ArchivedSessionsDialog } from './ArchivedSessionsDialog';
-import { boardUrl, parseBoardRoute, parseRightParam, sessionUrl } from './session-url';
+import {
+  appRouteUrl,
+  parseAppRoute,
+  parseBoardRoute,
+  parseRightParam,
+  readPersistedRoute,
+  resolveRouteTransition,
+  sanitizePersistedRoute,
+  syncBrowserHistory,
+  toPersistableRoute,
+  writePersistedRoute,
+  type AppRoute,
+  type HistoryMode,
+  type ParsedRight
+} from './session-url';
 import { useVisualViewportShell } from './useVisualViewportShell';
 import { useDismissOnOutsidePointer } from './useDismissOnOutsidePointer';
 import { SessionFilterSelect } from './SessionFilterSelect';
@@ -215,7 +229,8 @@ export default function App() {
   const locale = useLocale();
   const t = useT();
   const L = useBi();
-  const qc = useQueryClient(); const { primarySessionId, setSession, openTab, closeTab, activateTab, renameTab, restoreFromUrl, togglePane } = useDockStore();
+  const qc = useQueryClient();
+  const { routeMode, primarySessionId, setSession, setMainSession, promoteCurrentToMain, setHome, setRoot, openTab, closeTab, activateTab, renameTab, restoreFromUrl, togglePane } = useDockStore();
   const mountedTabs = useDockStore(state => state.tabs);
   const tabs = useMemo(() => mountedTabs.filter(tab => tab.ownerSessionId === primarySessionId), [mountedTabs, primarySessionId]);
   const paneOpen = useDockStore(state => state.paneOpen);
@@ -233,6 +248,9 @@ export default function App() {
     const parsed = parseBoardRoute(window.location.pathname);
     return parsed ? { active: true, ...(parsed.boardId ? { boardId: parsed.boardId } : {}) } : { active: false };
   });
+  const [urlApplied, setUrlApplied] = useState(false);
+  const historyActionRef = useRef<HistoryMode>('none');
+  const pendingMainRightRef = useRef<ParsedRight | undefined>(undefined);
   const pwa = usePwaInstall();
   // iOS 键盘弹出不缩小 layout viewport，100dvh 仍是全高 → 整页可滚。
   // 根容器的高度与位移由 useVisualViewportShell 直接在事件回调里命令式写入（不走 state，
@@ -246,39 +264,153 @@ export default function App() {
   const agents = useQuery({ queryKey: ['agents'], queryFn: () => api.agents(), enabled: !webDenied }); const sessions = useQuery({ queryKey: ['sessions'], queryFn: api.sessions, enabled: !webDenied, refetchInterval: webDenied ? false : 2_000, refetchIntervalInBackground: true }); const larkConfig = useQuery({ queryKey: ['lark-config'], queryFn: api.larkConfig, enabled: !webDenied, refetchInterval: webDenied ? false : 5_000 }); const systemCapabilities = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities, enabled: !webDenied }); const assistantState = useAssistantState(!webDenied);
   const projects = useQuery({ queryKey: ['projects'], queryFn: api.projects, enabled: !webDenied, refetchInterval: webDenied ? false : 30_000 });
   const taskRecoveryConfigQuery = useQuery({ queryKey: ['task-recovery-config'], queryFn: api.taskRecoveryConfig, enabled: !webDenied, staleTime: 30_000, refetchOnWindowFocus: false });
+  const mainSessionId = assistantState.data?.mainSessionId ?? undefined;
+  const buildRightPaneTab = useMemoizedFn((primary: string, right?: ParsedRight): PaneTab | undefined => {
+    if (!right) return undefined;
+    if (right.kind === 'session') {
+      return right.sessionId && right.sessionId !== primary ? sessionPaneTab(primary, right.sessionId, right.sessionId) : undefined;
+    }
+    return {
+      id: `${right.kind}:${primary}`,
+      kind: right.kind,
+      anchorSessionId: primary,
+      title: right.kind === 'terminal' ? L('终端', 'Terminal') : right.kind === 'files' ? L('文件', 'Files') : L('原始日志', 'Raw Logs')
+    };
+  });
   // 地址栏 → store：首次挂载读一次；浏览器前进/后退再读一次。
-  const applyUrlToStore = () => {
-    const board = parseBoardRoute(window.location.pathname);
-    if (board) {
-      setBoardRoute({ active: true, ...(board.boardId ? { boardId: board.boardId } : {}) });
+  const applyUrlToStore = useMemoizedFn(() => {
+    historyActionRef.current = 'none';
+    const parsed = parseAppRoute(window.location.pathname);
+    if (parsed.kind === 'board') {
+      pendingMainRightRef.current = undefined;
+      setBoardRoute({ active: true, ...(parsed.boardId ? { boardId: parsed.boardId } : {}) });
       return;
     }
     setBoardRoute({ active: false });
-    const match = window.location.pathname.match(/^\/sessions\/([^/]+)$/);
-    const primary = match?.[1] ? decodeURIComponent(match[1]) : undefined;
-    const right = parseRightParam(window.location.search, primary);
-    if (!right || !primary) { restoreFromUrl(primary); return; }
-    if (right.kind === 'session') { if (right.sessionId) restoreFromUrl(primary, sessionPaneTab(primary, right.sessionId, right.sessionId)); return; }
-    restoreFromUrl(primary, { id: `${right.kind}:${primary}`, kind: right.kind, anchorSessionId: primary, title: right.kind === 'terminal' ? L('终端', 'Terminal') : right.kind === 'files' ? L('文件', 'Files') : L('原始日志', 'Raw Logs') });
-  };
-  useMount(applyUrlToStore);
-  useEventListener('popstate', applyUrlToStore);
-  // store → 地址栏：主屏 / 右栏活跃标签 / 看板视图变化时 replaceState 同步，刷新与分享链接可恢复。
-  useUpdateEffect(() => {
-    if (boardRoute.active) {
-      window.history.replaceState(null, '', boardUrl(boardRoute.boardId));
+    if (parsed.kind === 'root') {
+      pendingMainRightRef.current = undefined;
+      restoreFromUrl(undefined, undefined, 'root');
       return;
     }
-    window.history.replaceState(null, '', sessionUrl(primarySessionId, paneOpen ? activeTab : undefined));
-  }, [boardRoute.active, boardRoute.boardId, primarySessionId, activeTabId, tabs, paneOpen]);
+    if (parsed.kind === 'home') {
+      pendingMainRightRef.current = undefined;
+      restoreFromUrl(undefined, undefined, 'home');
+      return;
+    }
+    if (parsed.kind === 'main') {
+      const right = parseRightParam(window.location.search, mainSessionId);
+      if (!mainSessionId) {
+        pendingMainRightRef.current = right;
+        restoreFromUrl(undefined, undefined, 'main');
+        return;
+      }
+      pendingMainRightRef.current = undefined;
+      restoreFromUrl(mainSessionId, buildRightPaneTab(mainSessionId, right), 'main');
+      return;
+    }
+    pendingMainRightRef.current = undefined;
+    const primary = parsed.sessionId;
+    const right = parseRightParam(window.location.search, primary);
+    restoreFromUrl(primary, buildRightPaneTab(primary, right), 'session');
+  });
+  useMount(() => {
+    applyUrlToStore();
+    setUrlApplied(true);
+  });
+  useEventListener('popstate', applyUrlToStore);
+  // 路由收口与换代同步：
+  // - `/` 在已认领主会话时自动进入固定主路由 `/main`；
+  // - `/main` 在加载完成或主会话换代交接（generation + 1）时自动绑定到最新活跃主会话；
+  // - `/sessions/<当前活跃主会话>` 规范化到 `/main`（会话级令牌拿不到 mainSessionId，不受影响）；
+  // - `/sessions/<已退休前任主会话>` 与普通会话完整保留，绝不强行重定向。
+  useEffect(() => {
+    if (!urlApplied) return;
+    const decision = resolveRouteTransition({
+      routeMode,
+      boardActive: boardRoute.active,
+      primarySessionId,
+      mainSessionId,
+      assistantLoaded: assistantState.isSuccess
+    });
+    if (decision.action === 'noop') return;
+    historyActionRef.current = decision.history;
+    if (decision.action === 'enter_main') {
+      pendingMainRightRef.current = undefined;
+      setMainSession(decision.sessionId);
+      return;
+    }
+    if (decision.action === 'bind_main') {
+      const pendingRight = pendingMainRightRef.current;
+      pendingMainRightRef.current = undefined;
+      if (pendingRight) {
+        restoreFromUrl(decision.sessionId, buildRightPaneTab(decision.sessionId, pendingRight), 'main');
+      } else {
+        setMainSession(decision.sessionId);
+      }
+      return;
+    }
+    if (decision.action === 'unbind_main') {
+      pendingMainRightRef.current = undefined;
+      setMainSession(undefined);
+      return;
+    }
+    if (decision.action === 'promote_to_main') {
+      promoteCurrentToMain();
+    }
+  }, [urlApplied, routeMode, boardRoute.active, primarySessionId, mainSessionId, assistantState.isSuccess, setMainSession, restoreFromUrl, promoteCurrentToMain, buildRightPaneTab]);
+  const currentAppRoute = useMemo<AppRoute>(() => {
+    if (boardRoute.active) return { kind: 'board', ...(boardRoute.boardId ? { boardId: boardRoute.boardId } : {}) };
+    if (routeMode === 'main') return { kind: 'main' };
+    if (routeMode === 'home') return { kind: 'home' };
+    if (routeMode === 'session' && primarySessionId) return { kind: 'session', sessionId: primarySessionId };
+    return { kind: 'root' };
+  }, [boardRoute.active, boardRoute.boardId, routeMode, primarySessionId]);
+  // store → 地址栏：显式切换主视图走 pushState 支持浏览器前进/后退；
+  // 自动规范化与右栏面板切换走 replaceState；popstate 还原后不改写历史栈。
+  useEffect(() => {
+    if (!urlApplied) return;
+    if (!boardRoute.active && routeMode === 'main' && !primarySessionId && (assistantState.isPending || Boolean(pendingMainRightRef.current))) {
+      return;
+    }
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    const targetUrl = appRouteUrl(currentAppRoute, {
+      tab: paneOpen ? activeTab : undefined,
+      mainSessionId: primarySessionId ?? mainSessionId
+    });
+    syncBrowserHistory(window.history, currentUrl, targetUrl, historyActionRef.current);
+    historyActionRef.current = 'replace';
+  }, [urlApplied, boardRoute.active, currentAppRoute, routeMode, primarySessionId, mainSessionId, activeTab, paneOpen, assistantState.isPending]);
   // 默认按「最后一次对话时间」倒序。updatedAt 会被状态切换（工具、授权、归档）刷新，
   // 用它排会把「最近动过的」压过「最近聊过的」，所以改用 lastMessageAt，旧数据回退 updatedAt。
   const sortedSessions = useMemo(() => [...(sessions.data ?? [])].sort((left, right) => sessionActivityTime(right).localeCompare(sessionActivityTime(left))), [sessions.data]);
   const visibleSessions = useMemo(() => sortedSessions.filter(session => session.id !== assistantState.data?.mainSessionId && !session.archivedAt && (sessionFilter === 'all' || sessionFilter === 'local' ? sessionFilter === 'all' || session.source !== 'lark' : session.source === 'lark' && session.sourceId?.startsWith(`${sessionFilter}:`))), [sortedSessions, sessionFilter, assistantState.data?.mainSessionId]);
   const archivedSessions = useMemo(() => sortedSessions.filter(session => session.archivedAt), [sortedSessions]);
+  const archivedSessionIdSet = useMemo(() => new Set(archivedSessions.map(session => session.id)), [archivedSessions]);
   const workspaceGroups = useMemo(() => groupSessions(visibleSessions, agents.data ?? []), [visibleSessions, agents.data]);
   const { pinned: pinnedSessions, rest: unpinnedSessions } = useMemo(() => splitPinned(visibleSessions, isSessionPinned), [visibleSessions]);
-  const mainSessionId = assistantState.data?.mainSessionId ?? undefined;
+  // 语义化持久化上次路由：主会话始终记为 `{ kind: 'main' }`，同时自愈任何残留的旧代主会话 / 归档会话记录。
+  useEffect(() => {
+    if (!urlApplied || !assistantState.isSuccess) return;
+    const ancestorSessionIds = assistantState.data?.lifecycle?.ancestorSessionIds;
+    const nextPersistable = toPersistableRoute(currentAppRoute, {
+      mainSessionId,
+      ancestorSessionIds,
+      archivedSessionIds: archivedSessionIdSet
+    });
+    if (nextPersistable) {
+      writePersistedRoute(nextPersistable);
+      return;
+    }
+    const existing = readPersistedRoute();
+    const healed = sanitizePersistedRoute(existing, {
+      mainSessionId,
+      ancestorSessionIds,
+      sessions: sessions.data
+    });
+    if (JSON.stringify(existing) !== JSON.stringify(healed)) {
+      writePersistedRoute(healed);
+    }
+  }, [urlApplied, assistantState.isSuccess, assistantState.data?.lifecycle?.ancestorSessionIds, currentAppRoute, mainSessionId, archivedSessionIdSet, sessions.data]);
   // 工作区 / Agent / 会话 三层的手动排序覆盖，持久化。
   const [itemOrder, setItemOrder] = useLocalStorageState<SidebarItemOrder>('agentdock:sidebar-item-order', { defaultValue: EMPTY_ITEM_ORDER });
   // 手动排序覆盖：没排过的层保持 groupSessions 给的时间默认序，排过的按保存顺序，新项浮到最前。
@@ -314,19 +446,23 @@ export default function App() {
   // 输入框可能本帧才挂载，放到下一帧再聚焦。
   const draftTextareaRef = useRef<ComposerEditorHandle | null>(null);
   const startNewConversation = useMemoizedFn(() => {
-    // 「新建对话」就是新对话：首页的发送目标不能还停在「交给小猫」。
+    // 「新建对话」就是新对话：首页的发送目标不能还停在「交给小猫」，走独立 `/new` 路径避免刷新被主路由重定向。
     useCompanionStore.getState().setHomeTarget('new');
-    setBoardRoute({ active: false });
-    setSession(undefined); setSidebarCollapsed(false); setSidebarOpen(false); setPaneMenuAnchor(undefined);
+    pendingMainRightRef.current = undefined;
+    historyActionRef.current = 'push';
+    setBoardRoute(cur => ({ active: false, ...(cur.boardId ? { boardId: cur.boardId } : {}) }));
+    setHome(); setSidebarCollapsed(false); setSidebarOpen(false); setPaneMenuAnchor(undefined);
     requestAnimationFrame(() => draftTextareaRef.current?.focus());
   });
   const openBoard = useMemoizedFn((boardId?: string) => {
     useCompanionStore.getState().closeDrawer();
+    historyActionRef.current = 'push';
     setBoardRoute(cur => ({ active: true, ...(boardId ? { boardId } : cur.boardId ? { boardId: cur.boardId } : {}) }));
     setSidebarOpen(false);
     setPaneMenuAnchor(undefined);
   });
   const toggleBoard = useMemoizedFn(() => {
+    historyActionRef.current = 'push';
     setBoardRoute(cur => cur.active ? { active: false, ...(cur.boardId ? { boardId: cur.boardId } : {}) } : { active: true, ...(cur.boardId ? { boardId: cur.boardId } : {}) });
     setSidebarOpen(false);
     setPaneMenuAnchor(undefined);
@@ -360,7 +496,11 @@ export default function App() {
     workspacesInitialized.current = true;
     setCollapsedWorkspaces(new Set(workspaceGroups.slice(1).map(workspace => workspace.cwd)));
   }, [workspaceGroups]);
-  const primarySession = sortedSessions.find(session => session.id === primarySessionId);
+  const primarySession = useMemo(() => {
+    if (!primarySessionId) return undefined;
+    return sortedSessions.find(session => session.id === primarySessionId)
+      ?? (assistantState.data?.mainSession?.id === primarySessionId ? assistantState.data.mainSession : undefined);
+  }, [primarySessionId, sortedSessions, assistantState.data?.mainSession]);
   const unreadBySession = useUnreadNotificationsStore(state => state.unreadBySession);
   const [localNotifyPrefs] = useLocalNotificationPrefs();
   const unreadEntries = useMemo(() => Object.values(unreadBySession), [unreadBySession]);
@@ -375,8 +515,15 @@ export default function App() {
   );
   const selectSession = useMemoizedFn((id: string) => {
     useUnreadNotificationsStore.getState().clearSession(id);
+    pendingMainRightRef.current = undefined;
+    historyActionRef.current = 'push';
     setBoardRoute(cur => ({ active: false, ...(cur.boardId ? { boardId: cur.boardId } : {}) }));
-    setSession(id);
+    // 若选中的正是当前活跃主会话（例如搜索、通知或任务卡片），进入固定主路由 `/main`。
+    if (mainSessionId && id === mainSessionId) {
+      setMainSession(id);
+    } else {
+      setSession(id);
+    }
     setSidebarOpen(false);
     setPaneMenuAnchor(undefined);
   });
@@ -573,29 +720,77 @@ export default function App() {
   // ---- 小猫（主会话）的导航：侧栏卡片、右缘、首页、便签都通过它跳转 ----
   const goAdopt = useMemoizedFn(() => {
     useCompanionStore.getState().requestAdoption();
+    pendingMainRightRef.current = undefined;
+    historyActionRef.current = 'push';
     setBoardRoute(cur => ({ active: false, ...(cur.boardId ? { boardId: cur.boardId } : {}) }));
-    setSession(undefined); setSidebarOpen(false); setPaneMenuAnchor(undefined);
+    if (mainSessionId) setHome(); else setRoot();
+    setSidebarOpen(false);
+    setPaneMenuAnchor(undefined);
   });
   const openMain = useMemoizedFn((sessionId?: string) => {
     const id = sessionId ?? mainSessionId;
     if (!id) { goAdopt(); return; }
     useCompanionStore.getState().closeDrawer();
-    if (!boardRoute.active && primarySessionId === id) { setSidebarOpen(false); return; }
-    // 首页 / 侧栏的小猫形变到主会话标题栏的头像位。
-    withViewTransition(() => selectSession(id));
+    useUnreadNotificationsStore.getState().clearSession(id);
+    // 刚认领或刚交接完传入的新主会话 ID：先同步进 React Query 缓存，避免 `/main` 在轮询返回前闪回旧代。
+    if (sessionId && sessionId !== mainSessionId) {
+      const nextMain = sortedSessions.find(item => item.id === sessionId) ?? null;
+      qc.setQueryData<AssistantState>(['assistant-state'], current => current
+        ? { ...current, mainSessionId: sessionId, mainSession: nextMain }
+        : current);
+      void qc.invalidateQueries({ queryKey: ['assistant-state'] });
+    }
+    if (!boardRoute.active && routeMode === 'main' && primarySessionId === id) { setSidebarOpen(false); return; }
+    const needsPush = boardRoute.active || routeMode !== 'main';
+    // 首页 / 侧栏的小猫形变到主会话标题栏的头像位，地址栏固定保持 `/main`。
+    withViewTransition(() => {
+      pendingMainRightRef.current = undefined;
+      historyActionRef.current = needsPush ? 'push' : 'replace';
+      setBoardRoute(cur => ({ active: false, ...(cur.boardId ? { boardId: cur.boardId } : {}) }));
+      setMainSession(id);
+      setSidebarOpen(false);
+      setPaneMenuAnchor(undefined);
+    });
+  });
+  const goBrandHome = useMemoizedFn(() => {
+    if (mainSessionId) {
+      openMain();
+      return;
+    }
+    pendingMainRightRef.current = undefined;
+    historyActionRef.current = 'push';
+    setBoardRoute(cur => ({ active: false, ...(cur.boardId ? { boardId: cur.boardId } : {}) }));
+    setRoot();
+    setSidebarOpen(false);
+    setPaneMenuAnchor(undefined);
   });
   const openTask = useMemoizedFn((task: AssistantTask, where: 'auto' | 'primary' | 'pane' = 'auto') => {
     if (!task.sessionId) { useCompanionStore.getState().openDrawer({ highlight: task.id }); return; }
     const target = sortedSessions.find(item => item.id === task.sessionId);
     // 正在看主会话时，便签对应的侧边会话放进副屏并排看；否则直接切过去。
-    const inPane = where === 'pane' || (where === 'auto' && !boardRoute.active && Boolean(primarySessionId) && primarySessionId === mainSessionId);
+    const viewingMain = !boardRoute.active && (routeMode === 'main' || (Boolean(primarySessionId) && primarySessionId === mainSessionId));
+    const inPane = where === 'pane' || (where === 'auto' && viewingMain);
     if (inPane && primarySessionId && target && task.sessionId !== primarySessionId) { openSessionInPane(task.sessionId); return; }
     selectSession(task.sessionId);
   });
   const openAssistantSettings = useMemoizedFn(() => { setSidebarOpen(false); openAppDialog('assistant'); });
   const openSessionById = useMemoizedFn((id: string) => { useCompanionStore.getState().closeDrawer(); selectSession(id); });
   const companionNav = useMemo<CompanionNav>(() => ({ openMain, openTask, goAdopt, openSettings: openAssistantSettings, openSession: openSessionById, openBoard }), [openMain, openTask, goAdopt, openAssistantSettings, openSessionById, openBoard]);
-  const companionView = boardRoute.active ? 'board' : !primarySession ? 'home' : primarySession.id === mainSessionId ? 'main' : 'session';
+  const companionView = boardRoute.active
+    ? 'board'
+    : (routeMode === 'main' && Boolean(mainSessionId))
+      ? 'main'
+      : !primarySession
+        ? 'home'
+        : primarySession.id === mainSessionId
+          ? 'main'
+          : 'session';
+  const mainRouteResolving = !boardRoute.active && (
+    !urlApplied
+    || ((routeMode === 'root' || routeMode === 'main') && assistantState.isPending)
+    || (routeMode === 'main' && Boolean(mainSessionId) && !primarySession && (assistantState.isFetching || sessions.isPending || sessions.isFetching))
+    || (routeMode === 'session' && Boolean(primarySessionId) && !primarySession && sessions.isPending)
+  );
   const boardRunningCount = useMemo(() => visibleSessions.filter(s => busyStates.has(s.state)).length, [visibleSessions]);
 
   if (webDenied) return <WebAccessDeniedPanel denied={webDenied}/>;
@@ -682,8 +877,8 @@ export default function App() {
       {!sidebarCollapsed && <div onPointerDown={event => { event.preventDefault(); resizeStart.current = { x: event.clientX, width: clampedSidebarWidth }; setResizingSidebar(true); }} title={L('拖拽调整宽度，拖到最窄可收起', 'Drag to resize; drag narrowest to collapse')} className="absolute inset-y-0 right-0 z-20 hidden w-1.5 cursor-col-resize touch-none bg-transparent hover:bg-blue-400/30 md:block"/>}
       <div className={`flex h-full w-full min-w-0 flex-col ${sidebarCollapsed ? 'md:hidden' : ''}`}>
       <div className="flex h-14 w-full min-w-[200px] items-center gap-1 pl-2 pr-2.5">
-        <HoverTooltip content={L('回到首页', 'Back to Home')} side="bottom" align="start" hoverOnly>
-          <button type="button" onClick={() => { setBoardRoute({ active: false }); setSession(undefined); setSidebarOpen(false); setPaneMenuAnchor(undefined); }} aria-label={L('回到首页', 'Back to Home')} className="ui-press flex h-10 min-w-0 flex-1 items-center rounded-lg px-2 text-left hover:bg-zinc-100/70 active:bg-zinc-200/60"><BrandLogo iconSize={28} wordmarkHeight={14}/></button>
+        <HoverTooltip content={mainSessionId ? L('回到主会话', 'Back to Main Session') : L('回到首页', 'Back to Home')} side="bottom" align="start" hoverOnly>
+          <button type="button" onClick={goBrandHome} aria-label={mainSessionId ? L('回到主会话', 'Back to Main Session') : L('回到首页', 'Back to Home')} className="ui-press flex h-10 min-w-0 flex-1 items-center rounded-lg px-2 text-left hover:bg-zinc-100/70 active:bg-zinc-200/60"><BrandLogo iconSize={28} wordmarkHeight={14}/></button>
         </HoverTooltip>
         <SidebarPwaInstallButton pwa={pwa}/>
       </div>
@@ -716,8 +911,8 @@ export default function App() {
           <SessionFilterSelect compact value={sessionFilter} bots={larkConfig.data?.bots ?? []} agents={agents.data ?? []} onChange={setSessionFilter}/>
         </div>
       </div>
-      {/* 小猫（主会话）常驻在会话列表上方：点它进主会话，右边的按钮划出便签。 */}
-      <div className="mt-3 min-w-0 px-2"><CompanionCard active={Boolean(mainSessionId) && primarySessionId === mainSessionId}/></div>
+      {/* 小猫（主会话）常驻在会话列表上方：点它进固定主路由 /main，右边的按钮划出便签。 */}
+      <div className="mt-3 min-w-0 px-2"><CompanionCard active={!boardRoute.active && Boolean(mainSessionId) && (routeMode === 'main' || primarySessionId === mainSessionId)}/></div>
       <div className="mt-3 flex min-w-0 items-center justify-between gap-1.5 pl-3.5 pr-2">
         <span className="truncate whitespace-nowrap text-[12px] font-medium text-zinc-500">{L('会话列表', 'Sessions')}</span>
         <div className="flex shrink-0 items-center gap-1">
@@ -850,7 +1045,11 @@ export default function App() {
             tasks={assistantState.data?.tasks ?? []}
             draggingSidebarSessionId={dragItem?.sessionId}
             onClearSidebarDrag={() => { setDragItem(undefined); setDragOverItem(undefined); }}
-            onBoardRouteChange={boardId => setBoardRoute(cur => (cur.active && cur.boardId === boardId ? cur : { active: true, boardId }))}
+            onBoardRouteChange={boardId => setBoardRoute(cur => {
+              if (cur.active && cur.boardId === boardId) return cur;
+              historyActionRef.current = cur.boardId ? 'push' : 'replace';
+              return { active: true, boardId };
+            })}
             onOpenFullSession={selectSession}
             onOpenSidebar={() => setSidebarOpen(true)}
           />
@@ -873,7 +1072,23 @@ export default function App() {
         {dragItem?.sessionId && !paneOpen && <div onDragOver={event => event.preventDefault()} onDrop={event => { event.preventDefault(); const dropped = dragItem?.sessionId; setDragItem(undefined); setDragOverItem(undefined); if (dropped) openSessionInPane(dropped); }} className="fixed inset-y-0 right-0 z-40 flex w-20 items-center justify-center border-l-2 border-dashed border-zinc-400 bg-zinc-900/5">
           <span className="text-[12px] font-medium text-zinc-600 [writing-mode:vertical-rl]">{L('放到这里，在副屏打开', 'Drop here to open in side pane')}</span>
         </div>}
-      </> : <div className="ui-page relative flex flex-1 justify-center overflow-y-auto px-4 pt-[calc(3.25rem+env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-8 md:py-6"><span className="absolute left-[max(0.75rem,env(safe-area-inset-left))] top-[max(0.75rem,env(safe-area-inset-top))] z-10 md:hidden"><IconButton label={L('打开会话列表', 'Open sidebar')} onClick={() => setSidebarOpen(true)}><Menu size={17}/></IconButton></span><HomeStage editorRef={draftTextareaRef} agents={agents.data ?? []} sessions={sessions.data ?? []} askUserQuestionXmlEnabled={askUserQuestionXmlEnabled} outputPluginItems={outputPluginsCatalog.plugins} outputPluginsGlobalConfig={outputPluginsCatalog.globalConfig} onCreated={session => selectSession(session.id)}/></div>}
+      </> : mainRouteResolving ? (
+        <div data-testid="route-loading-shell" className="ui-page relative flex flex-1 flex-col bg-canvas">
+          <div className="flex h-14 shrink-0 items-center gap-2 border-b border-zinc-200 px-3 sm:px-4">
+            <span className="md:hidden"><IconButton label={L('打开会话列表', 'Open sidebar')} onClick={() => setSidebarOpen(true)}><Menu size={17}/></IconButton></span>
+            <div className="h-7 w-7 ui-skeleton rounded-full bg-zinc-200/70"/>
+            <div className="space-y-1.5">
+              <div className="h-3.5 w-28 ui-skeleton rounded bg-zinc-200/70"/>
+              <div className="h-2.5 w-40 ui-skeleton rounded bg-zinc-200/50"/>
+            </div>
+          </div>
+          <div className="mx-auto flex w-full max-w-[760px] flex-1 flex-col justify-center gap-4 px-4 py-8 sm:px-6">
+            <div className="h-4 w-3/4 ui-skeleton rounded bg-zinc-200/60"/>
+            <div className="h-4 w-1/2 ui-skeleton rounded bg-zinc-200/50"/>
+            <div className="h-24 w-full ui-skeleton rounded-xl bg-zinc-100/80"/>
+          </div>
+        </div>
+      ) : <div className="ui-page relative flex flex-1 justify-center overflow-y-auto px-4 pt-[calc(3.25rem+env(safe-area-inset-top))] pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-8 md:py-6"><span className="absolute left-[max(0.75rem,env(safe-area-inset-left))] top-[max(0.75rem,env(safe-area-inset-top))] z-10 md:hidden"><IconButton label={L('打开会话列表', 'Open sidebar')} onClick={() => setSidebarOpen(true)}><Menu size={17}/></IconButton></span><HomeStage editorRef={draftTextareaRef} agents={agents.data ?? []} sessions={sessions.data ?? []} askUserQuestionXmlEnabled={askUserQuestionXmlEnabled} outputPluginItems={outputPluginsCatalog.plugins} outputPluginsGlobalConfig={outputPluginsCatalog.globalConfig} onCreated={session => selectSession(session.id)}/></div>}
     </main>
     <ExitGate open={Boolean(paneMenuAnchor)} ms={150}>{paneMenuAnchor && <PaneTypeMenu anchor={paneMenuAnchor} shortcuts={shortcuts} onPick={openPaneKind} onClose={() => setPaneMenuAnchor(undefined)}/>}</ExitGate>
     {sessionMenu && (() => {

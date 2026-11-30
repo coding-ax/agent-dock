@@ -1,5 +1,6 @@
 import { create } from 'zustand';
 import { bi } from './i18n';
+import type { RouteMode } from './session-url';
 
 export type PaneKind = 'primary' | 'secondary';
 
@@ -44,6 +45,8 @@ const paneKey = (id?: string) => id ?? '';
 const emptyPane: PaneView = { paneOpen: false };
 
 type Store = {
+  /** 主区当前路由语义：root(`/`) / main(`/main`) / home(`/new`) / session(`/sessions/:id`)。 */
+  routeMode: RouteMode;
   primarySessionId?: string;
   /** 所有会话的右栏标签，保留挂载以维持终端连接。 */
   tabs: PaneTab[];
@@ -54,6 +57,14 @@ type Store = {
   /** 一次性会话草稿：打开新标签前写入，SessionPane 挂载时取出并聚焦。 */
   sessionDrafts: Record<string, string>;
   setSession(id?: string): void;
+  /** 进入/绑定固定主会话主路由 `/main`；传入 resolvedId 指向当前活跃主会话（未加载或未认领时可为 undefined）。 */
+  setMainSession(resolvedId?: string): void;
+  /** 将当前已打开的会话视图原地提升为固定主路由 `/main`，保留右栏标签与开关状态。 */
+  promoteCurrentToMain(): void;
+  /** 进入显式新建对话页 `/new`（刷新不回跳主路由）。 */
+  setHome(): void;
+  /** 回到根路由 `/`。 */
+  setRoot(): void;
   setSessionDraft(sessionId: string, text: string): void;
   clearSessionDraft(sessionId: string): void;
   /** 开一个标签并激活它。同 id 已存在时只激活，不重复开。 */
@@ -71,10 +82,11 @@ type Store = {
   closeAllTabs(): void;
   togglePane(): void;
   /** 地址栏导航只覆盖目标会话的显示状态，不清空其他会话的标签。 */
-  restoreFromUrl(id?: string, tab?: PaneTab): void;
+  restoreFromUrl(id?: string, tab?: PaneTab, mode?: RouteMode): void;
 };
 
 export const useDockStore = create<Store>(set => ({
+  routeMode: 'root',
   primarySessionId: undefined,
   tabs: [],
   paneViews: {},
@@ -83,8 +95,15 @@ export const useDockStore = create<Store>(set => ({
   sessionDrafts: {},
   setSession: id => set(state => {
     const view = state.paneViews[paneKey(id)] ?? emptyPane;
-    return { primarySessionId: id, paneOpen: view.paneOpen, activeTabId: view.activeTabId };
+    return { routeMode: id ? 'session' : 'root', primarySessionId: id, paneOpen: view.paneOpen, activeTabId: view.activeTabId };
   }),
+  setMainSession: resolvedId => set(state => {
+    const view = resolvedId ? (state.paneViews[paneKey(resolvedId)] ?? emptyPane) : emptyPane;
+    return { routeMode: 'main', primarySessionId: resolvedId, paneOpen: view.paneOpen, activeTabId: view.activeTabId };
+  }),
+  promoteCurrentToMain: () => set({ routeMode: 'main' }),
+  setHome: () => set({ routeMode: 'home', primarySessionId: undefined, paneOpen: false, activeTabId: undefined }),
+  setRoot: () => set({ routeMode: 'root', primarySessionId: undefined, paneOpen: false, activeTabId: undefined }),
   setSessionDraft: (sessionId, text) => set(state => ({ sessionDrafts: { ...state.sessionDrafts, [sessionId]: text } })),
   clearSessionDraft: sessionId => set(state => {
     if (!(sessionId in state.sessionDrafts)) return {};
@@ -171,10 +190,14 @@ export const useDockStore = create<Store>(set => ({
     const view = { ...(state.paneViews[paneKey(state.primarySessionId)] ?? emptyPane), paneOpen: !state.paneOpen };
     return { paneOpen: view.paneOpen, paneViews: { ...state.paneViews, [paneKey(state.primarySessionId)]: view } };
   }),
-  restoreFromUrl: (id, tab) => set(state => {
+  restoreFromUrl: (id, tab, mode) => set(state => {
+    const routeMode: RouteMode = mode ?? (id ? 'session' : 'root');
+    if (!id) {
+      return { routeMode, primarySessionId: undefined, paneOpen: false, activeTabId: undefined };
+    }
     const key = paneKey(id);
     const tabs = tab && !state.tabs.some(item => item.id === tab.id) ? [...state.tabs, { ...tab, ownerSessionId: id }] : state.tabs;
     const view: PaneView = { paneOpen: Boolean(tab), activeTabId: tab?.id ?? state.paneViews[key]?.activeTabId };
-    return { primarySessionId: id, tabs, paneViews: { ...state.paneViews, [key]: view }, paneOpen: view.paneOpen, activeTabId: view.activeTabId };
+    return { routeMode, primarySessionId: id, tabs, paneViews: { ...state.paneViews, [key]: view }, paneOpen: view.paneOpen, activeTabId: view.activeTabId };
   })
 }));

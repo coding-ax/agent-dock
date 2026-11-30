@@ -25,7 +25,7 @@ self.addEventListener('fetch', (event) => {
 self.addEventListener('notificationclick', (event) => {
   event.notification.close();
   const sessionId = event.notification.data && event.notification.data.sessionId;
-  const targetUrl = sessionId ? `/sessions/${encodeURIComponent(sessionId)}` : '/';
+  const targetUrl = sessionId ? `/sessions/${encodeURIComponent(sessionId)}` : '/main';
   event.waitUntil((async () => {
     const clientList = await self.clients.matchAll({ type: 'window', includeUncontrolled: true });
     for (const client of clientList) {
