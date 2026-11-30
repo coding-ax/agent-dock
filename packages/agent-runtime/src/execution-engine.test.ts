@@ -255,4 +255,78 @@ describe('ExecutionEngineRegistry dual-engine switching, inheritance & isolation
       repos.close();
     }
   });
+
+  it('re-anchors startup herder_blocked strictly after Turn 1 user_message and resolves semantic decline without race overwrite', async () => {
+    let selectedIdx = 1; // Claude BUG-22: defaults on `2. No, exit`
+    mockHerdr = new MockHerdrServer({
+      startBlocked: true,
+      onSendKeys: (pane, keys, helpers) => {
+        if (keys.includes('up')) selectedIdx = 0;
+        if (keys.includes('enter') || keys.includes('esc')) {
+          if (pane.agent) {
+            pane.agent.launch_pending = false;
+            pane.agent.interactive_ready = true;
+          }
+          helpers.setStatus(pane.pane.pane_id, 'idle');
+        }
+      },
+      onPrompt: (pane, text, helpers) => {
+        setTimeout(() => {
+          helpers.appendOutput(pane.pane.pane_id, `Replied cleanly (${selectedIdx}): ${text}`);
+          helpers.setStatus(pane.pane.pane_id, 'done');
+        }, 20);
+      }
+    });
+    const socketPath = await mockHerdr.listen();
+    const repos = createRepositories(':memory:');
+    await repos.config.set(EXECUTION_ENGINE_CONFIG_KEY, JSON.stringify({
+      defaultEngine: 'herder',
+      herder: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false }
+    }));
+
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true })
+    });
+    try {
+      await runtime.initialize([makeAgent('antigravity')]);
+      const session = await runtime.start({ agentId: 'antigravity', engine: 'herder' });
+      expect(session.state).toBe('waiting_for_permission');
+
+      // Seed the pane screen with Claude-style trust prompt
+      const pane = mockHerdr.getPane(session.engineMeta!.paneId!)!;
+      pane.buffer = 'Do you trust the files in this folder?\n/tmp/order-test\n  1. Yes, proceed\n❯ 2. No, exit\n';
+
+      let boundPermId = '';
+      const liveEvents: Array<{ type: string; data: any }> = [];
+      runtime.subscribe(session.id, evt => {
+        liveEvents.push({ type: evt.type, data: evt.data });
+        if (evt.type === 'permission_request' && evt.data?.source === 'herder_blocked' && evt.data?.taskId && evt.data?.status === 'pending' && !boundPermId) {
+          boundPermId = String(evt.data.id);
+          // Test semantic decline (approved=false) — must remain `rejected` with `resolvedVia: 'semantic'` without race overwrite!
+          void runtime.resolvePermission(session.id, boundPermId, false);
+        }
+      });
+
+      const task = await runtime.send(session.id, 'check workspace order');
+      expect(task.status).toBe('completed');
+
+      const userLiveIdx = liveEvents.findIndex(e => e.type === 'text' && e.data?.role === 'user');
+      const boundPermLiveIdx = liveEvents.findIndex(e => e.type === 'permission_request' && e.data?.taskId === task.id && e.data?.status === 'pending');
+      const resolvedPermLive = [...liveEvents].reverse().find(e => e.type === 'permission_request' && e.data?.id === boundPermId);
+      expect(userLiveIdx).toBeGreaterThanOrEqual(0);
+      expect(boundPermLiveIdx).toBeGreaterThan(userLiveIdx);
+      expect(resolvedPermLive?.data.status).toBe('rejected');
+      expect(resolvedPermLive?.data.resolvedVia).toBe('semantic');
+
+      // Verify persisted DB event order as well
+      const storedEvents = await runtime.getEvents(session.id);
+      const storedUserIdx = storedEvents.findIndex(e => e.type === 'text' && (e.data as any)?.role === 'user');
+      const storedBoundPermIdx = storedEvents.findIndex(e => e.type === 'permission_request' && (e.data as any)?.taskId === task.id);
+      expect(storedUserIdx).toBeGreaterThanOrEqual(0);
+      expect(storedBoundPermIdx).toBeGreaterThan(storedUserIdx);
+    } finally {
+      await runtime.shutdown();
+      repos.close();
+    }
+  });
 });

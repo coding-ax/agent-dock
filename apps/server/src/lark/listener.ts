@@ -106,6 +106,7 @@ export interface LarkRuntime {
   interrupt(id: string): Promise<unknown>;
   cancelQueued?(id: string, taskId: string): Promise<unknown>;
   steerQueued?(id: string, taskId: string): Promise<unknown>;
+  resolvePermission?(sessionId: string, permissionId: string, approved: boolean): Promise<unknown>;
   archive?(id: string): Promise<unknown>;
   setRiskPolicy?(id: string, policy?: ToolRiskPolicy): Promise<unknown>;
   subscribe(sessionId: string, listener: (event: AgentEvent) => void): () => void;
@@ -675,6 +676,7 @@ async function deliverTaskFailure(
 function compactTrace(events: AgentEvent[]): TraceEntry[] {
   const result: TraceEntry[] = [];
   const tools = new Map<string, TraceEntry>();
+  const permissions = new Map<string, TraceEntry>();
   for (const event of events) {
     if (event.type === 'task' || event.type === 'completed' || event.type === 'status') continue;
     // 更早轮次起在后台的进程在本轮推的进度：不属于这一轮，也别让它按首次出现占位、把回答切成两段。
@@ -728,6 +730,19 @@ function compactTrace(events: AgentEvent[]): TraceEntry[] {
     }
     if (event.type === 'text' || event.type === 'thinking') {
       result.push({ type: event.type, data: { ...data, startedAt: data.startedAt ?? event.timestamp }, timestamp: event.timestamp });
+      continue;
+    }
+    if (event.type === 'permission_request' && data.id) {
+      const permId = String(data.id);
+      const existing = permissions.get(permId);
+      if (existing) {
+        existing.data = { ...existing.data, ...data };
+        existing.timestamp = event.timestamp;
+        continue;
+      }
+      const entry = { type: event.type, data: { ...data }, timestamp: event.timestamp };
+      permissions.set(permId, entry);
+      result.push(entry);
       continue;
     }
     result.push({ type: event.type, data: { ...data }, timestamp: event.timestamp });
@@ -1117,7 +1132,32 @@ const groupDescription = (group: TraceGroup, locale: Locale = getActiveServerLoc
   return narrative ? tShared(locale, 'lark.card.thinkingTitle') : tShared(locale, 'lark.card.executionTitle');
 };
 
-function formatLarkHerderBlockedMarkdown(data: Record<string, unknown>, locale: Locale, forCard: boolean): string {
+function larkHerderBlockedResolvedText(
+  summary: ReturnType<typeof summarizeHerderBlockedPrompt>,
+  status: string,
+  resolvedVia: string | undefined,
+  locale: Locale
+): string {
+  const isApproved = status === 'approved';
+  const viaTerminal = resolvedVia === 'terminal' || summary.tier === 'terminal';
+  if (isApproved) {
+    if (viaTerminal) return tShared(locale, 'lark.card.herderBlocked.resolved.terminal');
+    if (summary.kind === 'trust_folder') return tShared(locale, 'lark.card.herderBlocked.resolved.trust_folder');
+    if (summary.kind === 'cli_update') return tShared(locale, 'lark.card.herderBlocked.resolved.cli_update');
+    return tShared(locale, 'lark.card.herderBlocked.resolved.confirm');
+  }
+  if (summary.kind === 'trust_folder') return tShared(locale, 'lark.card.herderBlocked.rejected.trust_folder');
+  if (summary.kind === 'cli_update') return tShared(locale, 'lark.card.herderBlocked.rejected.cli_update');
+  if (summary.kind === 'confirm') return tShared(locale, 'lark.card.herderBlocked.rejected.confirm');
+  return tShared(locale, 'lark.card.herderBlocked.rejected.terminal');
+}
+
+function formatLarkHerderBlockedMarkdown(
+  data: Record<string, unknown>,
+  locale: Locale,
+  forCard: boolean,
+  options?: { interactiveActions?: boolean }
+): string {
   const status = String(data.status ?? 'pending');
   const isPending = status === 'pending';
   const isResolved = status === 'approved';
@@ -1127,7 +1167,6 @@ function formatLarkHerderBlockedMarkdown(data: Record<string, unknown>, locale: 
     preview: typeof data.preview === 'string' ? data.preview : undefined,
     maxPreviewLines: 4
   });
-  const heading = tShared(locale, `lark.card.herderBlocked.title.${summary.kind}`);
   const statusLabel = isPending
     ? tShared(locale, 'lark.card.herderBlocked.status.pending')
     : isResolved
@@ -1135,22 +1174,92 @@ function formatLarkHerderBlockedMarkdown(data: Record<string, unknown>, locale: 
       : isCancelled
         ? tShared(locale, 'lark.card.herderBlocked.status.cancelled')
         : status;
-  const tagColor = isPending ? 'orange' : isResolved ? 'green' : 'neutral';
-  const headerLine = forCard
-    ? `**${heading}**　<text_tag color='${tagColor}'>${statusLabel}</text_tag>`
-    : `**${heading}** · ${statusLabel}`;
 
+  if (!isPending) {
+    const resolvedVia = typeof data.resolvedVia === 'string' ? data.resolvedVia : undefined;
+    const compactText = larkHerderBlockedResolvedText(summary, status, resolvedVia, locale);
+    const tagColor = isResolved ? 'green' : 'neutral';
+    return forCard
+      ? `${isResolved ? '✓' : '×'} **${compactText}**　<text_tag color='${tagColor}'>${statusLabel}</text_tag>`
+      : `${isResolved ? '✓' : '×'} **${compactText}** · ${statusLabel}`;
+  }
+
+  const heading = tShared(locale, `lark.card.herderBlocked.title.${summary.kind}`);
+  const headerLine = forCard
+    ? `**${heading}**　<text_tag color='orange'>${statusLabel}</text_tag>`
+    : `**${heading}** · ${statusLabel}`;
+  const sep = locale === 'en-US' ? ': ' : '：';
   const parts: string[] = [headerLine];
-  if (isPending) {
+
+  if (summary.tier === 'semantic') {
+    if (summary.kind === 'trust_folder' && summary.folderPath) {
+      parts.push(`${tShared(locale, 'lark.card.herderBlocked.detail.folder')}${sep}\`${summary.folderPath}\``);
+    } else if (summary.kind === 'cli_update' && summary.versionHint) {
+      parts.push(`${tShared(locale, 'lark.card.herderBlocked.detail.version')}${sep}\`${summary.versionHint}\``);
+    } else if (summary.kind === 'confirm' && summary.confirmDetail) {
+      parts.push(truncate(summary.confirmDetail, 240));
+    }
+    parts.push(`*${tShared(locale, options?.interactiveActions ? 'lark.card.herderBlocked.guide.semantic' : 'lark.card.herderBlocked.guide.semanticReadOnly')}*`);
+  } else {
     if (summary.specificTitle) parts.push(truncate(summary.specificTitle, 240));
     if (summary.previewLines.length) parts.push(`\`\`\`\n${summary.previewLines.join('\n')}\n\`\`\``);
-    parts.push(`*${tShared(locale, 'lark.card.herderBlocked.guide')}*`);
-  } else if (isResolved) {
-    parts.push(`*${tShared(locale, 'lark.card.herderBlocked.resolvedNote')}*`);
-  } else if (summary.specificTitle) {
-    parts.push(truncate(summary.specificTitle, 240));
+    parts.push(`*${tShared(locale, 'lark.card.herderBlocked.guide.terminal')}*`);
   }
   return parts.join('\n\n');
+}
+
+function buildLarkHerderBlockedActionRow(
+  data: Record<string, unknown>,
+  taskId: string,
+  locale: Locale
+): LarkCardElement | undefined {
+  if (String(data.status ?? 'pending') !== 'pending') return undefined;
+  const permissionId = typeof data.id === 'string' && data.id.trim() ? data.id.trim() : undefined;
+  if (!permissionId) return undefined;
+  const summary = summarizeHerderBlockedPrompt({
+    title: typeof data.title === 'string' ? data.title : undefined,
+    preview: typeof data.preview === 'string' ? data.preview : undefined
+  });
+  if (summary.tier !== 'semantic') return undefined;
+
+  const buttons: Array<{ action: string; label: string; style: 'primary' | 'default'; elementId: string }> =
+    summary.kind === 'trust_folder'
+      ? [
+          { action: 'herder_permission_approve', label: tShared(locale, 'lark.card.herderBlocked.action.trust'), style: 'primary', elementId: 'herder_perm_approve' },
+          { action: 'herder_permission_decline', label: tShared(locale, 'lark.card.herderBlocked.action.decline'), style: 'default', elementId: 'herder_perm_decline' }
+        ]
+      : summary.kind === 'cli_update'
+        ? [
+            { action: 'herder_permission_approve', label: tShared(locale, 'lark.card.herderBlocked.action.skipUpdate'), style: 'primary', elementId: 'herder_perm_approve' }
+          ]
+        : [
+            { action: 'herder_permission_approve', label: tShared(locale, 'lark.card.herderBlocked.action.allow'), style: 'primary', elementId: 'herder_perm_approve' },
+            { action: 'herder_permission_decline', label: tShared(locale, 'lark.card.herderBlocked.action.cancel'), style: 'default', elementId: 'herder_perm_decline' }
+          ];
+
+  return {
+    tag: 'column_set',
+    element_id: 'herder_blocked_actions',
+    flex_mode: 'none',
+    horizontal_spacing: '8px',
+    margin: '6px 0px 0px 0px',
+    columns: buttons.map(btn => ({
+      tag: 'column',
+      width: 'auto',
+      vertical_align: 'center',
+      elements: [{
+        tag: 'button',
+        element_id: btn.elementId,
+        text: { tag: 'plain_text', content: btn.label },
+        type: btn.style,
+        size: 'small',
+        behaviors: [{
+          type: 'callback',
+          value: { action: btn.action, task_id: taskId, permission_id: permissionId }
+        }]
+      }]
+    }))
+  };
 }
 
 const groupPanel = (
@@ -1318,6 +1427,8 @@ export function renderLarkCardElements(
     larkPluginAdapters?: LarkOutputPluginAdapterRegistry;
     locale?: Locale;
     interruptedByRestart?: boolean;
+    taskId?: string;
+    canResolveHerderPermission?: boolean;
   }
 ): LarkCardElement[] {
   const locale = options?.locale ?? getActiveServerLocale();
@@ -1376,6 +1487,25 @@ export function renderLarkCardElements(
       }
     }
   }
+  // 运行中若有待处理的 herder_blocked，将其提升到卡片顶层（不藏在折叠 trace 里），
+  // Tier A 同时挂载语义操作按钮，让用户在飞书内直接放行。
+  let activePendingHerderBlocked: TraceEntry | undefined;
+  if (!completed) {
+    for (let i = activityEntries.length - 1; i >= 0; i -= 1) {
+      const candidate = activityEntries[i]!;
+      if (
+        candidate.type === 'permission_request'
+        && candidate.data.source === 'herder_blocked'
+        && String(candidate.data.status ?? 'pending') === 'pending'
+      ) {
+        activePendingHerderBlocked = candidate;
+        break;
+      }
+    }
+    if (activePendingHerderBlocked) {
+      activityEntries = activityEntries.filter(entry => entry !== activePendingHerderBlocked);
+    }
+  }
   // 先全量分组，再按 group 数量裁剪。
   // 若在 entry 级别切片，滑动窗口可能切断 group 边界，导致 group 数量随新事件到来而跳变。
   // 按 group 级别裁剪后，group 数量单调递增，超过 traceLimit 时才丢弃最旧的 group，计数稳定。
@@ -1396,6 +1526,21 @@ export function renderLarkCardElements(
       text_size: 'notation',
       margin: '0px 0px 8px 0px'
     });
+  }
+  if (activePendingHerderBlocked) {
+    const actionRow = options?.taskId && options?.canResolveHerderPermission
+      ? buildLarkHerderBlockedActionRow(activePendingHerderBlocked.data, options.taskId, locale)
+      : undefined;
+    elements.push({
+      tag: 'markdown',
+      element_id: 'herder_blocked_notice',
+      content: formatLarkHerderBlockedMarkdown(activePendingHerderBlocked.data, locale, true, {
+        interactiveActions: Boolean(actionRow)
+      }),
+      text_size: 'normal_v2',
+      margin: '4px 0px 0px 0px'
+    });
+    if (actionRow) elements.push(actionRow);
   }
   if (finalText) {
     elements.push({ tag: 'markdown', element_id: 'final_output', content: completed ? finalText : `**${tShared(locale, 'lark.card.currentProgress')}**\n\n${finalText}`, text_align: 'left', text_size: 'normal_v2', margin: '0px' });
@@ -2973,6 +3118,41 @@ export class LarkMessageCoordinator {
       return { type: 'success', content: tShared(locale, 'lark.action.success.cancelling') };
     }
 
+    if (action === 'herder_permission_approve' || action === 'herder_permission_decline') {
+      if (!task.sessionId || task.state !== 'running') {
+        return { type: 'warning', content: tShared(locale, 'lark.action.warning.herderPermissionNotRunning') };
+      }
+      if (!this.runtime.resolvePermission) {
+        return { type: 'warning', content: tShared(locale, 'lark.action.warning.herderPermissionUnsupported') };
+      }
+      const permissionId = String((parsed as any).permission_id ?? (parsed as any).permissionId ?? '').trim();
+      if (!permissionId) {
+        return { type: 'warning', content: tShared(locale, 'lark.action.warning.herderPermissionExpired') };
+      }
+      const approved = action === 'herder_permission_approve';
+      try {
+        await this.runtime.resolvePermission(task.sessionId, permissionId, approved);
+      } catch (error) {
+        const code = (error as { code?: string; statusCode?: number } | null)?.code;
+        const statusCode = (error as { statusCode?: number } | null)?.statusCode;
+        if (code === 'PERMISSION_NOT_FOUND' || code === 'PERMISSION_EXPIRED' || statusCode === 404 || statusCode === 409) {
+          return { type: 'warning', content: tShared(locale, 'lark.action.warning.herderPermissionExpired') };
+        }
+        this.log.warn({ error, taskId, sessionId: task.sessionId, permissionId, approved }, '响应飞书 Herdr 终端语义确认失败');
+        return {
+          type: 'error',
+          content: tShared(locale, 'lark.action.error.herderPermissionFailed', {
+            message: error instanceof Error ? error.message : String(error)
+          })
+        };
+      }
+      void task.requestUpdate?.('running', false).catch(() => undefined);
+      return {
+        type: 'success',
+        content: tShared(locale, approved ? 'lark.action.success.herderPermissionApproved' : 'lark.action.success.herderPermissionDeclined')
+      };
+    }
+
     if (action === 'retry') {
       if (task.state !== 'failed' && task.state !== 'interrupted') return { type: 'warning', content: tShared(locale, 'lark.action.warning.onlyFailedOrInterruptedRetry') };
       task.state = 'queued';
@@ -3911,7 +4091,9 @@ export class LarkMessageCoordinator {
             ...(state === 'interrupted' && isDaemonRestartInterruptedEvents(task.events) ? { interruptedByRestart: true } : {}),
             outputPluginRegistry: this.resolvedPluginRegistry,
             enabledOutputPluginIds,
-            larkPluginAdapters: this.larkPluginAdapters
+            larkPluginAdapters: this.larkPluginAdapters,
+            taskId: task.id,
+            canResolveHerderPermission: Boolean(this.runtime.resolvePermission)
           }));
       pendingUpdate = {
         terminal: state !== 'running' && state !== 'queued',
@@ -4212,7 +4394,13 @@ export class LarkMessageCoordinator {
         if (task.events.length > maxBufferedEvents) {
           task.events = task.events.slice(-maxBufferedEvents);
         }
-        if (!settling) scheduleHeartbeat();
+        if (!settling) {
+          if (agentEvent.type === 'permission_request' && (agentEvent.data as any)?.source === 'herder_blocked' && Date.now() >= cardRateLimitedUntil) {
+            void update('running').finally(scheduleHeartbeat);
+          } else {
+            scheduleHeartbeat();
+          }
+        }
       };
       unsubscribe = this.runtime.subscribe(session.id, agentEvent => {
         if (!runtimeTaskId) buffered.push(agentEvent);

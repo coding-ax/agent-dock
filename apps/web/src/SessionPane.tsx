@@ -10,6 +10,7 @@ import {
   mergeSessionOutputPluginsPatch,
   outputPluginInstanceKey,
   resolveEngineCapabilities,
+  summarizeHerderBlockedPrompt,
   TASK_RECOVERY_ORIGIN,
   type AskUserQuestionAnswerItem,
   type DeclarativeInteractionField,
@@ -71,7 +72,7 @@ import { SelectionQuotePopover } from './SelectionQuotePopover';
 import { normalizeQuotedText } from './selection-quote';
 import { getSessionStarterPrompts } from './prompt-templates';
 import { evaluateHerderAutoTakeover, herderAutoTakeoverState, isDesktopViewport } from './herder-blocked-ux';
-import { useBi, useLocale } from './i18n';
+import { useBi, useLocale, useT } from './i18n';
 
 /** 主会话输入框的占位：单独成组件，小猫改名时只重渲染这一小块，不拖着整条时间线。 */
 function CompanionPlaceholder() {
@@ -239,6 +240,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   onSideChat?(source: Session, options?: { initialPrompt?: string; fromBtw?: boolean }): Promise<void> | void;
 }) {
   const L = useBi();
+  const t = useT();
   const locale = useLocale();
   const qc = useQueryClient();
   const { setSession, closeTab } = useDockStore();
@@ -527,7 +529,21 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   }, [outputPluginRegistry]);
   const queuedTasks = useMemo(() => waitingQueuedTasks(tasks.data, sessionBusy, optimisticMessages, hiddenQueueOrigins), [tasks.data, sessionBusy, optimisticMessages, hiddenQueueOrigins]);
   const hasOngoingActivity = timelineSections.some(section => isTurnOngoing(section, sessionBusy));
-  const showFirstOutputPlaceholder = awaitsFirstOutput(timeline[latestUserIndex], tasks.data, sessionBusy, hasOngoingActivity);
+  const pendingHerderBlockedEvent = useMemo(() => {
+    for (let index = timeline.length - 1; index >= 0; index -= 1) {
+      const entry = timeline[index]!;
+      if (
+        entry.type === 'permission_request'
+        && entry.data.source === 'herder_blocked'
+        && entry.data.status === 'pending'
+        && typeof entry.data.id === 'string'
+      ) {
+        return entry;
+      }
+    }
+    return undefined;
+  }, [timeline]);
+  const showFirstOutputPlaceholder = !pendingHerderBlockedEvent && awaitsFirstOutput(timeline[latestUserIndex], tasks.data, sessionBusy, hasOngoingActivity);
   const timelineScroll = useTimelineAutoScroll(session.id, timeline, sessionBusy);
   // 只对「回到底部」按钮的显隐做 120ms 去抖：滞回阈值已经消除边界翻转，
   // 这里再兜一层，避免快速抖动/极窄视口下按钮闪一下又消失。跟随逻辑本身不去抖。
@@ -1319,20 +1335,19 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         ? L(`更多操作（${activeSchedules} 个定时任务启用中）`, `More Actions (${activeSchedules} active schedule(s))`)
         : L("更多操作", "More Actions");
 
-  const pendingHerderBlockedId = useMemo(() => {
-    for (let index = timeline.length - 1; index >= 0; index -= 1) {
-      const entry = timeline[index]!;
-      if (
-        entry.type === 'permission_request'
-        && entry.data.source === 'herder_blocked'
-        && entry.data.status === 'pending'
-        && typeof entry.data.id === 'string'
-      ) {
-        return entry.data.id;
-      }
-    }
-    return undefined;
-  }, [timeline]);
+  const pendingHerderBlockedSummary = useMemo(() => {
+    if (!pendingHerderBlockedEvent) return undefined;
+    return summarizeHerderBlockedPrompt({
+      title: typeof pendingHerderBlockedEvent.data.title === 'string' ? pendingHerderBlockedEvent.data.title : undefined,
+      preview: typeof pendingHerderBlockedEvent.data.preview === 'string' ? pendingHerderBlockedEvent.data.preview : undefined,
+      cwd: session.cwd
+    });
+  }, [pendingHerderBlockedEvent, session.cwd]);
+
+  const pendingHerderBlockedId = typeof pendingHerderBlockedEvent?.data.id === 'string'
+    ? pendingHerderBlockedEvent.data.id
+    : undefined;
+  const pendingHerderPreviewReady = pendingHerderBlockedEvent?.data.previewReady !== false;
 
   const herdrLiveBlocked = !secondary
     && !session.archivedAt
@@ -1341,19 +1356,59 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     && Boolean(session.engineMeta?.paneId)
     && (session.state === 'waiting_for_permission' || Boolean(session.engineMeta?.blocked));
 
-  // 桌面端活跃 Herdr 会话进入阻塞时，自动滑开右侧实时 Agent PTY 并聚焦接管（同一次阻塞只自动展开一次，不反复重弹）。
+  const [resolvingHerderPermissionId, setResolvingHerderPermissionId] = useState<string>();
+  useEffect(() => { setResolvingHerderPermissionId(undefined); }, [session.id]);
+
+  const handleResolveHerderPermission = useCallback(async (permissionId: string, approved: boolean) => {
+    if (session.archivedAt) return;
+    setResolvingHerderPermissionId(permissionId);
+    try {
+      await api.permission(session.id, permissionId, approved);
+      void events.refetch();
+      void qc.invalidateQueries({ queryKey: ['sessions'] });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : t('herder.blocked.error.resolveFailed');
+      syncToastRef.current.show(message, 'error');
+      void events.refetch();
+      void qc.invalidateQueries({ queryKey: ['sessions'] });
+    } finally {
+      setResolvingHerderPermissionId(current => (current === permissionId ? undefined : current));
+    }
+  }, [events, qc, session.archivedAt, session.id, t]);
+
+  // 桌面端仅在 Tier B（login / unknown 等需真实终端的复杂交互）时自动滑开右侧实时 Agent PTY；
+  // Tier A 常见弹窗（目录信任 / 版本更新 / 简单确认）留在时间线原位语义响应，绝不强弹黑框终端。
   useEffect(() => {
     if (secondary || !onOpenTerminal) return;
+    if (!herdrLiveBlocked) {
+      evaluateHerderAutoTakeover(herderAutoTakeoverState, {
+        sessionId: session.id,
+        blocked: false,
+        isDesktop: isDesktopViewport()
+      });
+      return;
+    }
+    if (!pendingHerderBlockedEvent || !pendingHerderPreviewReady || !pendingHerderBlockedSummary) return;
     const decision = evaluateHerderAutoTakeover(herderAutoTakeoverState, {
       sessionId: session.id,
-      blocked: herdrLiveBlocked,
+      blocked: true,
       blockedEventId: pendingHerderBlockedId,
+      tier: pendingHerderBlockedSummary.tier,
       isDesktop: isDesktopViewport()
     });
     if (decision === 'open') {
       onOpenTerminal();
     }
-  }, [secondary, onOpenTerminal, session.id, herdrLiveBlocked, pendingHerderBlockedId]);
+  }, [
+    secondary,
+    onOpenTerminal,
+    session.id,
+    herdrLiveBlocked,
+    pendingHerderBlockedEvent,
+    pendingHerderPreviewReady,
+    pendingHerderBlockedSummary,
+    pendingHerderBlockedId
+  ]);
   const engineBadgeTooltip = effectiveEngine === 'herder'
     ? (isHerdrJsonl
         ? L(
@@ -1557,7 +1612,10 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                           askDisabled={Boolean(session.archivedAt) || mainNeedsRestart}
                           askDisabledReason={session.archivedAt ? L("该会话已归档，无法提交操作", "This session is archived and cannot accept actions") : mainNeedsRestart ? L("请先恢复主会话后再操作", "Please restore the main session first") : undefined}
                           onInteractOutputPlugin={handleInteractOutputPlugin}
+                          sessionCwd={session.cwd}
                           onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}
+                          onResolveHerderPermission={!secondary && !session.archivedAt && !mainNeedsRestart ? handleResolveHerderPermission : undefined}
+                          resolvingHerderPermissionId={resolvingHerderPermissionId}
                           liveTerminalActive={!secondary && liveTerminalActive}
                         />
                       </div>;
@@ -1607,4 +1665,4 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   // 会话数据更新（流式消息、任务轮询）会带着新的 props 渲染本组件。不在这里兜住的话，
   // 长会话会把整条时间线上千个节点全部重新 diff 一遍。弹窗开关已移到 dialog-store，
   // 打开弹窗不再经过 App/SessionPane；这里只兜住父子数据更新。
-}, (prev, next) => prev.session === next.session && prev.agent === next.agent && prev.pane === next.pane && prev.paneOpen === next.paneOpen && prev.btwEnabled === next.btwEnabled && prev.btwTriggerPrefix === next.btwTriggerPrefix && prev.askUserQuestionXmlEnabled === next.askUserQuestionXmlEnabled && prev.outputPluginItems === next.outputPluginItems && prev.outputPluginsGlobalConfig === next.outputPluginsGlobalConfig && prev.outputPluginRegistry === next.outputPluginRegistry);
+}, (prev, next) => prev.session === next.session && prev.agent === next.agent && prev.pane === next.pane && prev.paneOpen === next.paneOpen && Boolean(prev.liveTerminalActive) === Boolean(next.liveTerminalActive) && prev.btwEnabled === next.btwEnabled && prev.btwTriggerPrefix === next.btwTriggerPrefix && prev.askUserQuestionXmlEnabled === next.askUserQuestionXmlEnabled && prev.outputPluginItems === next.outputPluginItems && prev.outputPluginsGlobalConfig === next.outputPluginsGlobalConfig && prev.outputPluginRegistry === next.outputPluginRegistry);

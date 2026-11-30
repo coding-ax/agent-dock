@@ -96,7 +96,7 @@ describe('shared i18n engine & catalog integrity', () => {
     expect(formatInteractionSourceBadge('lark', 'en-US')).toBe('Lark');
   });
 
-  it('summarizes Herdr blocked prompts cleanly into kind, 2~4 dedented preview lines, and non-generic subtitle', () => {
+  it('summarizes Herdr blocked prompts cleanly into Tier A/B kind, structured hints, and dedented preview lines', () => {
     const updateSummary = summarizeHerderBlockedPrompt({
       title: 'Waiting for interactive terminal confirmation',
       preview: [
@@ -109,7 +109,9 @@ describe('shared i18n engine & catalog integrity', () => {
         '──────────────────────────────'
       ].join('\n')
     });
-    expect(updateSummary.kind).toBe('update');
+    expect(updateSummary.kind).toBe('cli_update');
+    expect(updateSummary.tier).toBe('semantic');
+    expect(updateSummary.versionHint).toBe('0.117.0 -> 0.118.0');
     expect(updateSummary.specificTitle).toBeUndefined();
     expect(updateSummary.previewLines).toEqual([
       'Release notes: https://example.com',
@@ -124,32 +126,52 @@ describe('shared i18n engine & catalog integrity', () => {
         '╭────────────────────────────────────────────────╮',
         '│  \u001b[33mDo you trust this folder?\u001b[0m                     │',
         '│  /tmp/demo                                     │',
-        '│  ❯ 1. Yes, proceed                             │',
-        '│    2. No, exit                                 │',
+        '│    1. Yes, proceed                             │',
+        '│  ❯ 2. No, exit                                 │',
         '╰────────────────────────────────────────────────╯'
       ].join('\n')
     });
-    expect(trustSummary.kind).toBe('trust');
+    expect(trustSummary.kind).toBe('trust_folder');
+    expect(trustSummary.tier).toBe('semantic');
+    expect(trustSummary.folderPath).toBe('/tmp/demo');
     expect(trustSummary.specificTitle).toBeUndefined();
     expect(trustSummary.previewLines).toEqual([
       'Do you trust this folder?',
       '/tmp/demo',
-      '❯ 1. Yes, proceed',
-      '  2. No, exit'
+      '  1. Yes, proceed',
+      '❯ 2. No, exit'
     ]);
 
-    const legacyZhSummary = summarizeHerderBlockedPrompt({
+    const trustWithCwdFallback = summarizeHerderBlockedPrompt({
+      title: 'Workspace trust confirmation required',
+      cwd: '/Users/dev/project-x'
+    });
+    expect(trustWithCwdFallback.kind).toBe('trust_folder');
+    expect(trustWithCwdFallback.tier).toBe('semantic');
+    expect(trustWithCwdFallback.folderPath).toBe('/Users/dev/project-x');
+
+    const loginSummary = summarizeHerderBlockedPrompt({
       title: 'Trae CLI 等待登录认证（可在实时终端完成登录）',
       preview: 'Login to TRAE CLI\nPress Enter to open browser'
     });
-    expect(legacyZhSummary.kind).toBe('login');
-    expect(legacyZhSummary.specificTitle).toBeUndefined();
+    expect(loginSummary.kind).toBe('login');
+    expect(loginSummary.tier).toBe('terminal');
+    expect(loginSummary.specificTitle).toBeUndefined();
 
-    const approvalSummary = summarizeHerderBlockedPrompt({
+    const confirmSummary = summarizeHerderBlockedPrompt({
       title: 'Allow running rm -rf dist? [y/N]'
     });
-    expect(approvalSummary.kind).toBe('approval');
-    expect(approvalSummary.previewLines).toEqual([]);
-    expect(approvalSummary.specificTitle).toBe('Allow running rm -rf dist? [y/N]');
+    expect(confirmSummary.kind).toBe('confirm');
+    expect(confirmSummary.tier).toBe('semantic');
+    expect(confirmSummary.confirmDetail).toBe('Allow running rm -rf dist? [y/N]');
+    expect(confirmSummary.previewLines).toEqual([]);
+    expect(confirmSummary.specificTitle).toBe('Allow running rm -rf dist? [y/N]');
+
+    const unknownSummary = summarizeHerderBlockedPrompt({
+      title: 'Waiting for interactive terminal confirmation',
+      preview: 'Select your preferred color scheme:\n  Nord\n  Dracula'
+    });
+    expect(unknownSummary.kind).toBe('unknown');
+    expect(unknownSummary.tier).toBe('terminal');
   });
 });

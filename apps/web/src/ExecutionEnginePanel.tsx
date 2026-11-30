@@ -748,8 +748,8 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents }: Ex
               <div className="min-w-0 leading-5">
                 <span className="font-semibold">{L('权限与风控降级说明：', 'Permission & Risk Policy Note: ')}</span>
                 {L(
-                  'Herdr 模式直接运行原生 CLI，不支持 ACP 协议级工具调用前正则拦截（ToolRiskPolicy）。当原生 CLI 等待交互确认时，桌面端会自动展开右侧实时终端供你直接操作，时间线与飞书也会同步提示前往实时终端处理。',
-                  'Herdr runs native CLIs directly and does not support ACP pre-tool regex interception (ToolRiskPolicy). When a CLI awaits interactive input, desktop automatically opens the Live Terminal for direct control, with timeline and Lark prompts guiding you there.'
+                  'Herdr 模式直接运行原生 CLI，不支持 ACP 协议级工具调用前正则拦截（ToolRiskPolicy）。当原生 CLI 弹出常见确认（目录信任、版本更新、简单操作确认）时，时间线与飞书会直接给出极简语义确认卡片；遇到登录或复杂终端交互时，桌面端才自动展开右侧实时终端供你直接接管。',
+                  'Herdr runs native CLIs directly and does not support ACP pre-tool regex interception (ToolRiskPolicy). Common prompts (workspace trust, CLI updates, simple confirmations) appear as clean semantic cards in the timeline and Lark, while login or complex TUI prompts automatically open Live Terminal on desktop.'
                 )}
               </div>
             </div>

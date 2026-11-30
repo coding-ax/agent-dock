@@ -421,7 +421,28 @@ function applyTimelineEvent(state: TimelineBuildState, event: DockEvent, showRaw
 
   if (current.type === 'permission_request') {
     const existing = timeline.findIndex(item => item.type === 'permission_request' && item.data.id === current.data.id);
-    if (existing >= 0) { timeline[existing] = current; return; }
+    if (existing >= 0) {
+      const prev = timeline[existing]!;
+      const isHerderBlocked = current.data.source === 'herder_blocked' || prev.data.source === 'herder_blocked';
+      const merged: TimelineEvent = {
+        ...current,
+        data: { ...prev.data, ...current.data }
+      };
+      const userAfterExisting = isHerderBlocked && timeline.some(
+        (item, idx) => idx > existing && item.type === 'text' && item.data.role === 'user'
+          && (!merged.data.taskId || item.data.taskId === merged.data.taskId)
+      );
+      if (userAfterExisting) {
+        timeline.splice(existing, 1);
+        for (const [toolId, pos] of toolIndexes.entries()) {
+          if (pos > existing) toolIndexes.set(toolId, pos - 1);
+        }
+        timeline.push(merged);
+      } else {
+        timeline[existing] = merged;
+      }
+      return;
+    }
   }
   timeline.push(current);
 }
@@ -700,6 +721,19 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
     const userMessage = event.type === 'text' && event.data.role === 'user';
     if (userMessage || !turns.length) turns.push([]);
     turns.at(-1)!.push(event);
+  }
+  // If a startup herder_blocked card arrived before the first user message (during session boot or
+  // while the user message was optimistic), fold it into the first user turn immediately AFTER the
+  // user message so a system card never floats above the user prompt that triggered it.
+  if (
+    turns.length >= 2
+    && !turns[0]!.some(event => event.type === 'text' && event.data.role === 'user')
+    && turns[0]!.every(event => event.type === 'permission_request' && event.data.source === 'herder_blocked')
+    && turns[1]![0]?.type === 'text'
+    && turns[1]![0]?.data.role === 'user'
+  ) {
+    const leadingBlocked = turns.shift()!;
+    turns[0]!.splice(1, 0, ...leadingBlocked);
   }
 
   return turns.flatMap((turn, turnIndex) => {

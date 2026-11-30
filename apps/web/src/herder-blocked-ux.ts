@@ -49,6 +49,8 @@ export interface EvaluateHerderAutoTakeoverInput {
   sessionId: string;
   blocked: boolean;
   blockedEventId?: string;
+  /** Only `'terminal'` (Tier B) auto-opens the right Live Terminal; `'semantic'` (Tier A) stays inline. */
+  tier?: 'semantic' | 'terminal';
   isDesktop: boolean;
 }
 
@@ -58,9 +60,13 @@ export function evaluateHerderAutoTakeover(
   state: HerderAutoTakeoverState,
   input: EvaluateHerderAutoTakeoverInput
 ): HerderAutoTakeoverDecision {
-  const { sessionId, blocked, blockedEventId, isDesktop } = input;
+  const { sessionId, blocked, blockedEventId, tier, isDesktop } = input;
   if (!blocked) {
     state.activeBySession.delete(sessionId);
+    return 'noop';
+  }
+
+  if (tier === 'semantic') {
     return 'noop';
   }
 

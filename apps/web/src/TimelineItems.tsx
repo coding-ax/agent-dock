@@ -1,4 +1,4 @@
-import { AlertTriangle, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, MessageCircleQuestion, MessageSquare, Plug, Search, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, MessageCircleQuestion, MessageSquare, Plug, Search, ShieldCheck, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
 import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import {
@@ -409,11 +409,17 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
 
 const PermissionCard = memo(function PermissionCard({
   event,
+  sessionCwd,
   onOpenLiveTerminal,
+  onResolveHerderPermission,
+  resolvingHerderPermissionId,
   liveTerminalActive = false
 }: {
   event: TimelineEvent;
+  sessionCwd?: string;
   onOpenLiveTerminal?(): void;
+  onResolveHerderPermission?(permissionId: string, approved: boolean): void | Promise<void>;
+  resolvingHerderPermissionId?: string;
   liveTerminalActive?: boolean;
 }) {
   const L = useBi();
@@ -424,62 +430,224 @@ const PermissionCard = memo(function PermissionCard({
   if (isHerderBlocked) {
     const isResolved = event.data.status === 'approved';
     const isCancelled = event.data.status === 'rejected';
+    const permissionId = typeof event.data.id === 'string' ? event.data.id : undefined;
+    const isResolving = Boolean(permissionId && resolvingHerderPermissionId === permissionId);
+    const resolvedVia = typeof event.data.resolvedVia === 'string' ? event.data.resolvedVia : undefined;
     const summary = summarizeHerderBlockedPrompt({
       title: typeof event.data.title === 'string' ? event.data.title : undefined,
       preview: typeof event.data.preview === 'string' ? event.data.preview : undefined,
+      cwd: sessionCwd,
       maxPreviewLines: 4
     });
     const heading = t(`herder.blocked.title.${summary.kind}`);
 
+    // 1. Resolved / Cancelled state: ultra-compact single-line status row (matches collapsed tool step weight)
     if (!isPending) {
-      const statusLabel = isResolved
-        ? t('herder.blocked.status.resolved')
+      const viaTerminal = resolvedVia === 'terminal' || summary.tier === 'terminal';
+      const resolvedLabel = isResolved
+        ? viaTerminal
+          ? t('herder.blocked.resolved.terminal')
+          : summary.kind === 'trust_folder'
+            ? t('herder.blocked.resolved.trust_folder')
+            : summary.kind === 'cli_update'
+              ? t('herder.blocked.resolved.cli_update')
+              : t('herder.blocked.resolved.confirm')
         : isCancelled
-          ? t('herder.blocked.status.cancelled')
-          : String(event.data.status);
+          ? summary.kind === 'trust_folder'
+            ? t('herder.blocked.rejected.trust_folder')
+            : summary.kind === 'cli_update'
+              ? t('herder.blocked.rejected.cli_update')
+              : summary.kind === 'confirm'
+                ? t('herder.blocked.rejected.confirm')
+                : t('herder.blocked.rejected.terminal')
+          : t('herder.blocked.status.resolved');
+      const compactDetail = summary.kind === 'trust_folder'
+        ? summary.folderPath
+        : summary.kind === 'cli_update'
+          ? summary.versionHint
+          : undefined;
       return (
         <div
           role="status"
           data-herder-blocked-card=""
+          data-herder-blocked-tier={summary.tier}
+          data-herder-blocked-kind={summary.kind}
           data-herder-blocked-status={isResolved ? 'resolved' : isCancelled ? 'cancelled' : String(event.data.status)}
-          className={`ui-timeline-item my-4 flex items-center gap-3 rounded-2xl border px-4 py-3 ${
-            isResolved
-              ? 'border-emerald-200/85 bg-emerald-50/45'
-              : 'border-zinc-200 bg-zinc-50/75'
-          }`}
+          data-herder-blocked-compact="true"
+          className="ui-timeline-item my-2.5 flex min-h-7 items-center gap-2 py-0.5 text-[12.5px] text-zinc-500"
         >
           <span
-            className={`grid h-6 w-6 shrink-0 place-items-center rounded-lg border ${
+            className={`grid h-4 w-4 shrink-0 place-items-center rounded-full ${
               isResolved
-                ? 'border-emerald-200 bg-white/85 text-emerald-700'
-                : 'border-zinc-200 bg-white/85 text-zinc-500'
+                ? 'bg-emerald-50 text-emerald-600'
+                : 'bg-zinc-100 text-zinc-400'
             }`}
           >
-            {isResolved ? <Check size={13} className="ui-icon-pop"/> : <X size={13} className="ui-icon-pop"/>}
+            {isResolved ? <Check size={11} className="ui-icon-pop"/> : <X size={11} className="ui-icon-pop"/>}
           </span>
-          <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-[13px] font-medium text-zinc-900">{heading}</span>
-              <span
-                className={`rounded-full border bg-white/85 px-2 py-0.5 text-[11px] font-medium ${
-                  isResolved
-                    ? 'border-emerald-200 text-emerald-700'
-                    : 'border-zinc-200 text-zinc-600'
-                }`}
-              >
-                {statusLabel}
+          <span className={isResolved ? 'shrink-0 font-medium text-zinc-600' : 'shrink-0 text-zinc-500'}>
+            {resolvedLabel}
+          </span>
+          {compactDetail && (
+            <>
+              <span aria-hidden="true" className="shrink-0 text-zinc-300">·</span>
+              <span className="min-w-0 truncate font-mono text-[11.5px] text-zinc-400">
+                {compactDetail}
               </span>
+            </>
+          )}
+        </div>
+      );
+    }
+
+    // 2. Tier A (semantic): native clean confirmation card with semantic buttons, ZERO raw terminal dump!
+    if (summary.tier === 'semantic') {
+      const canResolve = Boolean(permissionId && onResolveHerderPermission);
+      const primaryLabel = summary.kind === 'trust_folder'
+        ? t('herder.blocked.action.trust')
+        : summary.kind === 'cli_update'
+          ? t('herder.blocked.action.skipUpdate')
+          : t('herder.blocked.action.allow');
+      const secondaryLabel = summary.kind === 'trust_folder'
+        ? t('herder.blocked.action.decline')
+        : summary.kind === 'confirm'
+          ? t('herder.blocked.action.cancel')
+          : undefined;
+      const SemanticIcon = summary.kind === 'trust_folder'
+        ? FolderOpen
+        : summary.kind === 'cli_update'
+          ? ArrowUpCircle
+          : ShieldCheck;
+      const subtitle = summary.kind === 'confirm'
+        ? (summary.confirmDetail ?? t('herder.blocked.subtitle.confirm'))
+        : summary.kind === 'cli_update'
+          ? t('herder.blocked.subtitle.cli_update')
+          : (!summary.folderPath ? t('herder.blocked.subtitle.trust_folder') : undefined);
+
+      return (
+        <div
+          role="status"
+          data-herder-blocked-card=""
+          data-herder-blocked-tier="semantic"
+          data-herder-blocked-kind={summary.kind}
+          data-herder-blocked-status="pending"
+          className="ui-timeline-item my-3.5 overflow-hidden rounded-2xl border border-zinc-200/90 bg-white px-4 py-3.5 shadow-[0_1px_3px_rgba(24,24,27,.04)]"
+        >
+          <div className="flex items-start gap-3">
+            <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg border border-amber-200/80 bg-amber-50/70 text-amber-700">
+              <SemanticIcon size={14}/>
+            </span>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[13.5px] font-semibold leading-5 text-zinc-900">{heading}</span>
+                {summary.kind === 'cli_update' && summary.versionHint && (
+                  <span
+                    data-herder-version-hint=""
+                    className="rounded-md border border-zinc-200/85 bg-zinc-50 px-2 py-0.5 font-mono text-[11.5px] font-medium text-zinc-600"
+                  >
+                    {summary.versionHint}
+                  </span>
+                )}
+              </div>
+              {summary.kind === 'trust_folder' && summary.folderPath && (
+                <div className="mt-1.5 flex items-center">
+                  <code
+                    data-herder-folder-path=""
+                    className="max-w-full truncate rounded-lg border border-zinc-200/85 bg-zinc-50 px-2.5 py-1 font-mono text-[12px] text-zinc-700"
+                  >
+                    {summary.folderPath}
+                  </code>
+                </div>
+              )}
+              {subtitle && (
+                <p className="mt-1 whitespace-pre-wrap break-words text-[12.5px] leading-5 text-zinc-500">
+                  {subtitle}
+                </p>
+              )}
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                {canResolve && (
+                  <button
+                    type="button"
+                    disabled={isResolving}
+                    data-herder-semantic-action="approve"
+                    onClick={() => void onResolveHerderPermission!(permissionId!, true)}
+                    className="ui-press inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-3 text-[12.5px] font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.12)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {isResolving ? <Spinner size={12}/> : <Check size={13}/>}
+                    <span>{isResolving ? t('herder.blocked.action.submitting') : primaryLabel}</span>
+                  </button>
+                )}
+                {canResolve && secondaryLabel && (
+                  <button
+                    type="button"
+                    disabled={isResolving}
+                    data-herder-semantic-action="decline"
+                    onClick={() => void onResolveHerderPermission!(permissionId!, false)}
+                    className="ui-press inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-[12.5px] font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    <span>{secondaryLabel}</span>
+                  </button>
+                )}
+                {onOpenLiveTerminal && (
+                  <button
+                    type="button"
+                    data-herder-open-terminal-btn=""
+                    data-live-terminal-active={liveTerminalActive ? 'true' : 'false'}
+                    onClick={onOpenLiveTerminal}
+                    className="ml-auto inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
+                  >
+                    <Terminal size={12}/>
+                    <span>
+                      {liveTerminalActive
+                        ? t('herder.blocked.action.focusTerminalShort')
+                        : t('herder.blocked.action.viewTerminal')}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
-            {isResolved && (
-              <p className="mt-0.5 text-[12px] leading-5 text-zinc-500">
-                {t('herder.blocked.hint.resolved')}
-              </p>
-            )}
           </div>
         </div>
       );
     }
 
+    // 3. Tier B (terminal) while right Agent PTY is open & connected: single-line lightweight strip (ZERO duplicated preview!)
+    if (liveTerminalActive) {
+      return (
+        <div
+          role="status"
+          data-herder-blocked-card=""
+          data-herder-blocked-tier="terminal"
+          data-herder-blocked-kind={summary.kind}
+          data-herder-blocked-status="pending"
+          data-herder-terminal-synced="true"
+          className="ui-timeline-item my-3 flex flex-wrap items-center justify-between gap-2.5 rounded-xl border border-amber-200/80 bg-amber-50/45 px-3.5 py-2.5"
+        >
+          <div className="flex min-w-0 items-center gap-2 text-[12.5px] font-medium text-zinc-800">
+            <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-amber-500 ui-live-ring"/>
+            <span className="truncate">
+              {summary.kind === 'login'
+                ? t('herder.blocked.activeStrip.login')
+                : t('herder.blocked.activeStrip.unknown')}
+            </span>
+          </div>
+          {onOpenLiveTerminal && (
+            <button
+              type="button"
+              data-herder-open-terminal-btn=""
+              data-live-terminal-active="true"
+              onClick={onOpenLiveTerminal}
+              className="ui-press inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-amber-200/90 bg-white/90 px-2.5 text-[12px] font-medium text-amber-900 transition-colors hover:bg-amber-100/60"
+            >
+              <Terminal size={12}/>
+              <span>{t('herder.blocked.action.focus')}</span>
+            </button>
+          )}
+        </div>
+      );
+    }
+
+    // 4. Tier B (terminal) when right terminal is closed or on mobile: concise amber card + 2~4 line preview + single CTA
     const previewText = summary.previewLines.length
       ? summary.previewLines.join('\n')
       : summary.specificTitle;
@@ -491,8 +659,10 @@ const PermissionCard = memo(function PermissionCard({
       <div
         role="status"
         data-herder-blocked-card=""
+        data-herder-blocked-tier="terminal"
+        data-herder-blocked-kind={summary.kind}
         data-herder-blocked-status="pending"
-        className="ui-timeline-item my-4 overflow-hidden rounded-2xl border border-amber-200/90 bg-amber-50/50 px-4 py-3.5"
+        className="ui-timeline-item my-3.5 overflow-hidden rounded-2xl border border-amber-200/90 bg-amber-50/50 px-4 py-3.5"
       >
         <div className="flex items-start gap-3">
           <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-lg border border-amber-200/90 bg-white/85 text-amber-700">
@@ -520,23 +690,18 @@ const PermissionCard = memo(function PermissionCard({
             )}
             <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2">
               <p className="min-w-0 text-[12px] leading-5 text-zinc-500">
-                {liveTerminalActive ? t('herder.blocked.hint.active') : t('herder.blocked.hint.open')}
+                {t('herder.blocked.hint.open')}
               </p>
               {onOpenLiveTerminal && (
                 <button
                   type="button"
                   data-herder-open-terminal-btn=""
-                  data-live-terminal-active={liveTerminalActive ? 'true' : 'false'}
+                  data-live-terminal-active="false"
                   onClick={onOpenLiveTerminal}
-                  className={
-                    liveTerminalActive
-                      ? 'ui-press inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg border border-amber-200 bg-white/90 px-3 text-[12.5px] font-medium text-amber-900 transition-colors hover:bg-amber-100/70'
-                      : 'ui-press inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-3 text-[12.5px] font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.12)] transition-opacity hover:opacity-90'
-                  }
+                  className="ui-press inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-3 text-[12.5px] font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.12)] transition-opacity hover:opacity-90"
                 >
-                  {liveTerminalActive && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-emerald-500"/>}
                   <Terminal size={13}/>
-                  <span>{liveTerminalActive ? t('herder.blocked.action.focus') : t('herder.blocked.action.open')}</span>
+                  <span>{t('herder.blocked.action.open')}</span>
                 </button>
               )}
             </div>
@@ -686,7 +851,10 @@ export const TimelineItem = memo(function TimelineItem({
   askDisabledReason,
   onSubmitAskAnswer,
   onInteractOutputPlugin,
+  sessionCwd,
   onOpenLiveTerminal,
+  onResolveHerderPermission,
+  resolvingHerderPermissionId,
   liveTerminalActive = false
 }: {
   event: TimelineEvent;
@@ -713,13 +881,25 @@ export const TimelineItem = memo(function TimelineItem({
   askDisabledReason?: string;
   onSubmitAskAnswer?(spec: AskUserQuestionSpec, answers: AskUserQuestionAnswerItem[]): void | Promise<void>;
   onInteractOutputPlugin?(plugin: OutputPluginMetadata, spec: unknown, input: unknown): void | Promise<void>;
+  sessionCwd?: string;
   onOpenLiveTerminal?(): void;
+  onResolveHerderPermission?(permissionId: string, approved: boolean): void | Promise<void>;
+  resolvingHerderPermissionId?: string;
   liveTerminalActive?: boolean;
 }) {
   const L = useBi();
   if (event.type === 'tool_call' || event.type === 'tool_result') return <ToolCard event={event}/>;
   if (event.type === 'raw_terminal') return <RawTerminalStep event={event} live={streaming} onOpenLiveTerminal={onOpenLiveTerminal}/>;
-  if (event.type === 'permission_request') return <PermissionCard event={event} onOpenLiveTerminal={onOpenLiveTerminal} liveTerminalActive={liveTerminalActive}/>;
+  if (event.type === 'permission_request') return (
+    <PermissionCard
+      event={event}
+      sessionCwd={sessionCwd}
+      onOpenLiveTerminal={onOpenLiveTerminal}
+      onResolveHerderPermission={onResolveHerderPermission}
+      resolvingHerderPermissionId={resolvingHerderPermissionId}
+      liveTerminalActive={liveTerminalActive}
+    />
+  );
   if (event.type === 'warning') return <aside role="status" className="ui-timeline-item my-4 overflow-hidden rounded-xl border border-amber-200 bg-amber-50/60">
     <div className="flex items-start gap-2.5 px-4 py-3"><AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-700"/><div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><div className="text-[13px] font-semibold text-amber-950">{event.data.warningKind === 'skill' ? L("Skill 提示", "Skill Prompt") : L("Agent 警告", "Agent Warning")}</div><div className="mt-1 text-[13px] leading-5 text-amber-800"><MarkdownContent sessionId={sessionId}>{event.data.text ?? ''}</MarkdownContent></div></div></div>
   </aside>;
@@ -878,7 +1058,10 @@ export const TimelineItem = memo(function TimelineItem({
   && prev.askDisabledReason === next.askDisabledReason
   && prev.onSubmitAskAnswer === next.onSubmitAskAnswer
   && prev.onInteractOutputPlugin === next.onInteractOutputPlugin
+  && prev.sessionCwd === next.sessionCwd
   && prev.onOpenLiveTerminal === next.onOpenLiveTerminal
+  && prev.onResolveHerderPermission === next.onResolveHerderPermission
+  && prev.resolvingHerderPermissionId === next.resolvingHerderPermissionId
   && Boolean(prev.liveTerminalActive) === Boolean(next.liveTerminalActive)
   && prev.event.timestamp === next.event.timestamp
   && eventRenderSignature(prev.event) === eventRenderSignature(next.event)
@@ -887,7 +1070,8 @@ export const TimelineItem = memo(function TimelineItem({
   && JSON.stringify(prev.event.data.status ?? '') === JSON.stringify(next.event.data.status ?? '')
   && (prev.event.data.message ?? '') === (next.event.data.message ?? '')
   && (prev.event.data.title ?? '') === (next.event.data.title ?? '')
-  && (prev.event.data.preview ?? '') === (next.event.data.preview ?? ''));
+  && (prev.event.data.preview ?? '') === (next.event.data.preview ?? '')
+  && (prev.event.data.resolvedVia ?? '') === (next.event.data.resolvedVia ?? ''));
 
 const imageExtensions = new Set(['.png', '.jpg', '.jpeg', '.gif', '.webp', '.bmp', '.svg']);
 function stripImageReferenceLines(text: string): string {

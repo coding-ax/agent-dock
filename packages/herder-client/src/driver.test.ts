@@ -812,4 +812,127 @@ describe('HerdrAgentDriver end-to-end against real UDS mock server', () => {
     expect(startArgvs[0]).toContain(nativeUuid);
     await driver2.stop({ discardSession: true });
   });
+
+  it('resolves Tier A trust_folder semantically by reading live pane cursor and navigating up from "2. No, exit" before Enter (BUG-22)', async () => {
+    let selectedIdx = 1; // Starts on `2. No, exit`!
+    server = new MockHerdrServer({
+      onPaneInput: (pane, input, helpers) => {
+        if (input.text.startsWith('exec traecli')) {
+          helpers.appendOutput(pane.pane.pane_id, [
+            'Do you trust the files in this folder?',
+            '/tmp/bug22-workspace',
+            '  1. Yes, proceed',
+            '❯ 2. No, exit'
+          ].join('\n'));
+          return;
+        }
+        setTimeout(() => {
+          pane.buffer = `› ${input.text}\nSemantic trust succeeded!`;
+          pane.revision += 1;
+        }, 25);
+      },
+      onSendKeys: (pane, keys) => {
+        if (keys.includes('up')) {
+          selectedIdx = 0;
+          pane.buffer = [
+            'Do you trust the files in this folder?',
+            '/tmp/bug22-workspace',
+            '❯ 1. Yes, proceed',
+            '  2. No, exit'
+          ].join('\n');
+          pane.revision += 1;
+        } else if (keys.includes('enter') && selectedIdx === 0) {
+          pane.buffer = 'CLI ready\n› ';
+          pane.revision += 1;
+        }
+      }
+    });
+    const socketPath = await server.listen();
+    const events: HerdrDriverEvent[] = [];
+    const driver = new HerdrAgentDriver(makeAgent('trae', { command: 'traecli' }), {
+      sessionId: 'ses_bug22_semantic_trust',
+      settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false },
+      pollIntervalMs: 30,
+      paneShellSettleMs: 10,
+      paneShellStartupTimeoutMs: 400,
+      onEvent: evt => events.push(evt)
+    });
+
+    await driver.start();
+    const blockedEvt = events.find(e => e.type === 'permission_request' && e.data?.source === 'herder_blocked');
+    expect(blockedEvt?.data.blockedKind).toBe('trust_folder');
+    expect(blockedEvt?.data.blockedTier).toBe('semantic');
+    expect(blockedEvt?.data.previewReady).toBe(true);
+
+    const sendPromise = driver.send('check files');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    const ok = await driver.resolvePermission(String(blockedEvt!.data.id), true);
+    expect(ok).toBe(true);
+    await sendPromise;
+
+    const pane = server.listPanes()[0]!;
+    const upIdx = pane.receivedKeys.findIndex(k => k.includes('up'));
+    const enterIdx = pane.receivedKeys.findIndex(k => k.includes('enter'));
+    expect(upIdx).toBeGreaterThanOrEqual(0);
+    expect(enterIdx).toBeGreaterThan(upIdx);
+    expect(events.filter(e => e.type === 'text').map(e => String(e.data.text)).join('\n')).toContain('Semantic trust succeeded!');
+    await driver.stop({ discardSession: true });
+  });
+
+  it('detects pane-shell "Update available! 0.117.0 -> 0.118.0" prompt and semantically navigates down to Skip before Enter', async () => {
+    let selectedIdx = 0; // Starts on `1. Update now`
+    server = new MockHerdrServer({
+      onPaneInput: (pane, input, helpers) => {
+        if (input.text.startsWith('exec traecli')) {
+          helpers.appendOutput(pane.pane.pane_id, [
+            '✨ Update available! 0.117.0 -> 0.118.0',
+            '› 1. Update now',
+            '  2. Skip',
+            '  3. Skip until next version'
+          ].join('\n'));
+          return;
+        }
+        setTimeout(() => {
+          pane.buffer = `› ${input.text}\nSkipped update and answered!`;
+          pane.revision += 1;
+        }, 25);
+      },
+      onSendKeys: (pane, keys) => {
+        if (keys.includes('down')) {
+          selectedIdx = Math.min(2, selectedIdx + 1);
+        } else if (keys.includes('enter') && selectedIdx === 1) {
+          pane.buffer = 'CLI ready\n› ';
+          pane.revision += 1;
+        }
+      }
+    });
+    const socketPath = await server.listen();
+    const events: HerdrDriverEvent[] = [];
+    const driver = new HerdrAgentDriver(makeAgent('trae', { command: 'traecli' }), {
+      sessionId: 'ses_cli_update_semantic',
+      settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false },
+      pollIntervalMs: 30,
+      paneShellSettleMs: 10,
+      paneShellStartupTimeoutMs: 400,
+      onEvent: evt => events.push(evt)
+    });
+
+    await driver.start();
+    const blockedEvt = events.find(e => e.type === 'permission_request' && e.data?.source === 'herder_blocked');
+    expect(blockedEvt?.data.blockedKind).toBe('cli_update');
+    expect(blockedEvt?.data.blockedTier).toBe('semantic');
+
+    const sendPromise = driver.send('check branch');
+    await new Promise(resolve => setTimeout(resolve, 60));
+    expect(await driver.resolvePermission(String(blockedEvt!.data.id), true)).toBe(true);
+    await sendPromise;
+
+    const pane = server.listPanes()[0]!;
+    const downIdx = pane.receivedKeys.findIndex(k => k.includes('down'));
+    const enterIdx = pane.receivedKeys.findIndex(k => k.includes('enter'));
+    expect(downIdx).toBeGreaterThanOrEqual(0);
+    expect(enterIdx).toBeGreaterThan(downIdx);
+    expect(events.filter(e => e.type === 'text').map(e => String(e.data.text)).join('\n')).toContain('Skipped update and answered!');
+    await driver.stop({ discardSession: true });
+  });
 });

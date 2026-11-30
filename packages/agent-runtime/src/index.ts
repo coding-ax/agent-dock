@@ -462,10 +462,10 @@ export class AgentDockRuntime {
       for (const [key, perm] of [...this.permissions.entries()]) {
         if (key.startsWith(`${sessionId}:`) && (perm as PermissionRequestData & { source?: string }).source === 'herder_blocked') {
           const rejected = loweredKeys.some(k => k === 'esc' || k === 'escape' || k === 'ctrl+c' || k === 'c-c' || k === 'n');
-          perm.status = rejected ? 'rejected' : 'approved';
+          const updated: PermissionRequestData = { ...perm, status: rejected ? 'rejected' : 'approved' };
           this.permissions.delete(key);
-          await this.repos.artifacts.savePermission(sessionId, perm);
-          await this.emit(sessionId, 'permission_request', perm);
+          await this.repos.artifacts.savePermission(sessionId, updated);
+          await this.emit(sessionId, 'permission_request', updated);
         }
       }
       if (session.state === 'waiting_for_permission') {
@@ -1082,10 +1082,10 @@ export class AgentDockRuntime {
         // Resolve any pending herder_blocked permission card when unblocked externally (e.g. via Live Terminal)
         for (const [key, perm] of [...this.permissions.entries()]) {
           if (key.startsWith(`${session.id}:`) && (perm as PermissionRequestData & { source?: string }).source === 'herder_blocked') {
-            perm.status = 'approved';
+            const updated = { ...perm, status: 'approved' as const, resolvedVia: 'terminal' };
             this.permissions.delete(key);
-            await this.repos.artifacts.savePermission(session.id, perm);
-            await this.emit(session.id, 'permission_request', perm);
+            await this.repos.artifacts.savePermission(session.id, updated);
+            await this.emit(session.id, 'permission_request', updated);
           }
         }
         if (session.state === 'waiting_for_permission') {
@@ -1197,14 +1197,24 @@ export class AgentDockRuntime {
         timestamp: now()
       });
     } else if (event.type === 'permission_request') {
-      data = { ...data, status: data.status ?? 'pending' };
+      const permKey = this.permissionKey(session.id, data.id);
+      const existingPending = this.permissions.get(permKey);
+      const activeTask = this.activeTasks.get(session.id);
+      const existingTaskId = (existingPending as (PermissionRequestData & { taskId?: string }) | undefined)?.taskId;
+      const resolvedTaskId = typeof data.taskId === 'string' && data.taskId
+        ? data.taskId
+        : (existingTaskId ?? activeTask?.id);
+      data = {
+        ...(existingPending ?? {}),
+        ...data,
+        status: data.status ?? 'pending',
+        ...(resolvedTaskId ? { taskId: resolvedTaskId } : {})
+      };
       if (data.status === 'pending') {
-        const permKey = this.permissionKey(session.id, data.id);
-        const alreadyPending = this.permissions.has(permKey);
+        const alreadyPending = Boolean(existingPending);
         this.permissions.set(permKey, data);
         if (!alreadyPending) {
           await this.saveState(session, 'waiting_for_permission');
-          const activeTask = this.activeTasks.get(session.id);
           const title = typeof data.title === 'string' && data.title.trim() ? data.title.trim() : '等待权限确认';
           this.emitActivity({
             sessionId: session.id,
@@ -1451,6 +1461,22 @@ export class AgentDockRuntime {
         // 用户这一轮提问就是一次对话事件，蹭下面的 saveState 一起落盘，不额外多写一次库。
         session.lastMessageAt = now();
         await this.saveState(session, 'thinking');
+        // 若启动阶段（用户首条消息前）已产生待处理的 herder_blocked 卡片，将其绑定到本轮 taskId
+        // 并在用户消息锚点之后重发一次，保证实时流、刷新重载与飞书轮次切片都严格把用户消息排在上方。
+        let reanchoredHerderBlocked = false;
+        for (const [permKey, perm] of [...this.permissions.entries()]) {
+          const ext = perm as PermissionRequestData & { source?: string; taskId?: string };
+          if (permKey.startsWith(`${id}:`) && perm.status === 'pending' && ext.source === 'herder_blocked' && !ext.taskId) {
+            const bound = { ...perm, taskId: task.id };
+            this.permissions.set(permKey, bound);
+            await this.repos.artifacts.savePermission(id, bound);
+            await this.emit(id, 'permission_request', bound);
+            reanchoredHerderBlocked = true;
+          }
+        }
+        if (reanchoredHerderBlocked) {
+          await this.saveState(session, 'waiting_for_permission');
+        }
         // 若用户在重连期间刚刚切换过会话级交互插件开关，取库内最新覆写值后再决定是否注入 XML 规范。
         const latestSession = await this.repos.sessions.get(id);
         if (latestSession) {
@@ -2108,17 +2134,50 @@ export class AgentDockRuntime {
     await this.saveState(session, 'starting');
     try {
       await driver.start();
+      await this.flushDriverEvents(id);
     } catch (error) {
       if (this.drivers.get(id) === driver) this.drivers.delete(id);
       const message = error instanceof Error ? error.message : String(error);
       await this.saveState(session, 'failed', message).catch(() => undefined);
       throw error;
     }
-    await this.saveState(session, 'idle');
+    if (session.state !== 'waiting_for_permission') {
+      await this.saveState(session, 'idle');
+    }
     return this.enrichSessionCapabilities(session);
   }
   async setPermissionMode(id: string, mode: PermissionMode) { const { session, driver } = await this.active(id); session.permissionMode = mode; session.updatedAt = now(); driver?.setPermissionMode?.(mode); await this.repos.sessions.save(session); return session; }
-  async resolvePermission(sessionId: string, permissionId: string, approved: boolean) { const { session, driver } = await this.active(sessionId); const key = this.permissionKey(sessionId, permissionId); const request = this.permissions.get(key); if (!request) throw new RuntimeError('PERMISSION_NOT_FOUND', `Unknown permission request: ${permissionId}`, 404); const resolved = await driver?.resolvePermission?.(permissionId, approved); if (driver?.resolvePermission && !resolved) throw new RuntimeError('PERMISSION_EXPIRED', `Permission request is no longer active: ${permissionId}`, 409); request.status = approved ? 'approved' : 'rejected'; this.permissions.delete(key); this.touch(sessionId); await this.repos.artifacts.savePermission(sessionId, request); await this.emit(sessionId, 'permission_request', request); await this.saveState(session, 'thinking'); return request; }
+  async resolvePermission(sessionId: string, permissionId: string, approved: boolean) {
+    const { session, driver } = await this.active(sessionId);
+    const key = this.permissionKey(sessionId, permissionId);
+    const request = this.permissions.get(key);
+    if (!request) throw new RuntimeError('PERMISSION_NOT_FOUND', `Unknown permission request: ${permissionId}`, 404);
+    // Delete before invoking driver.resolvePermission so synchronous `engine_meta { blocked: false }`
+    // emitted during sendKeys does not race in consume() and overwrite a `rejected` outcome with `approved`.
+    this.permissions.delete(key);
+    try {
+      const resolved = await driver?.resolvePermission?.(permissionId, approved);
+      if (driver?.resolvePermission && !resolved) {
+        this.permissions.set(key, request);
+        throw new RuntimeError('PERMISSION_EXPIRED', `Permission request is no longer active: ${permissionId}`, 409);
+      }
+    } catch (error) {
+      if (!this.permissions.has(key) && !(error instanceof RuntimeError && error.code === 'PERMISSION_EXPIRED')) {
+        this.permissions.set(key, request);
+      }
+      throw error;
+    }
+    const updated = {
+      ...request,
+      status: (approved ? 'approved' : 'rejected') as 'approved' | 'rejected',
+      resolvedVia: 'semantic'
+    };
+    this.touch(sessionId);
+    await this.repos.artifacts.savePermission(sessionId, updated);
+    await this.emit(sessionId, 'permission_request', updated);
+    await this.saveState(session, this.activeTurns.has(sessionId) ? 'thinking' : 'idle');
+    return updated;
+  }
 
   private releaseSessionMemory(sessionId: string) {
     this.streamCoalescer.discard(sessionId);

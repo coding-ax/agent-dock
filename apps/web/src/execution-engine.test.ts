@@ -137,36 +137,105 @@ describe('Execution Engine timeline & degradation UI', () => {
     }
   });
 
-  it('renders minimalist Herdr blocked card (zero simulated keys), switches CTA when live terminal is active, and flips to clean green Resolved state in both zh-CN and en-US', () => {
+  it('strictly orders user_message above startup herder_blocked across both live SSE re-anchor and historical reload', () => {
+    // 1. Live SSE + DB reload with startup permission before user_message, then re-anchored with taskId after user_message
+    const liveReanchoredEvents: DockEvent[] = [
+      {
+        id: 'e_perm_start', sequence: 2, type: 'permission_request', timestamp: '2026-11-30T01:00:00.000Z',
+        data: { id: 'p_boot', source: 'herder_blocked', status: 'pending', title: 'Do you trust this folder?', preview: '/tmp/repo\n  1. Yes, proceed\n❯ 2. No, exit' }
+      },
+      {
+        id: 'e_user_1', sequence: 4, type: 'text', timestamp: '2026-11-30T01:00:01.000Z',
+        data: { role: 'user', text: 'Inspect this workspace', taskId: 't_boot_1' }
+      },
+      {
+        id: 'e_perm_bound', sequence: 5, type: 'permission_request', timestamp: '2026-11-30T01:00:01.100Z',
+        data: { id: 'p_boot', taskId: 't_boot_1', source: 'herder_blocked', status: 'pending', title: 'Do you trust this folder?', preview: '/tmp/repo\n  1. Yes, proceed\n❯ 2. No, exit' }
+      }
+    ];
+    const timeline1 = buildTimeline(liveReanchoredEvents);
+    const userIdx1 = timeline1.findIndex(e => e.type === 'text' && e.data.role === 'user');
+    const blockedIdx1 = timeline1.findIndex(e => e.type === 'permission_request' && e.data.source === 'herder_blocked');
+    expect(userIdx1).toBe(0);
+    expect(blockedIdx1).toBeGreaterThan(userIdx1);
+
+    const sections1 = buildTimelineSections(timeline1, [{
+      id: 't_boot_1', sessionId: 's1', prompt: 'Inspect this workspace', status: 'running',
+      createdAt: '2026-11-30T01:00:01.000Z', updatedAt: '2026-11-30T01:00:01.000Z'
+    }]);
+    const secUserIdx1 = sections1.findIndex(s => s.kind === 'event' && s.event.data.role === 'user');
+    const secBlockedIdx1 = sections1.findIndex(s => s.kind === 'event' && s.event.type === 'permission_request');
+    expect(secUserIdx1).toBe(0);
+    expect(secBlockedIdx1).toBeGreaterThan(secUserIdx1);
+
+    // 2. Historical DB / optimistic frame where permission still sits before user_message without a re-anchor event
+    const legacyPreUserEvents: DockEvent[] = [
+      {
+        id: 'e_perm_old', sequence: 2, type: 'permission_request', timestamp: '2026-11-30T01:00:00.000Z',
+        data: { id: 'p_old', source: 'herder_blocked', status: 'pending', title: 'Do you trust this folder?' }
+      },
+      {
+        id: 'e_user_old', sequence: 4, type: 'text', timestamp: '2026-11-30T01:00:01.000Z',
+        data: { role: 'user', text: 'First question', taskId: 't_old_1' }
+      }
+    ];
+    const sections2 = buildTimelineSections(buildTimeline(legacyPreUserEvents), [{
+      id: 't_old_1', sessionId: 's2', prompt: 'First question', status: 'running',
+      createdAt: '2026-11-30T01:00:01.000Z', updatedAt: '2026-11-30T01:00:01.000Z'
+    }]);
+    const secUserIdx2 = sections2.findIndex(s => s.kind === 'event' && s.event.data.role === 'user');
+    const secBlockedIdx2 = sections2.findIndex(s => s.kind === 'event' && s.event.type === 'permission_request');
+    expect(secUserIdx2).toBe(0);
+    expect(secBlockedIdx2).toBe(1);
+    expect(sections2[0]!.turnId).toBe(sections2[1]!.turnId);
+  });
+
+  it('renders Tier A semantic cards without terminal dump, Tier B collapsed strip without left/right duplication, and compact 1-line resolved rows in zh-CN and en-US', () => {
     const rawEvent: DockEvent = {
       id: 'rt1', sequence: 2, type: 'raw_terminal', timestamp: '2026-11-28T10:00:01.000Z',
       data: { source: 'herder', text: '\u001b[36mRunning tests...\u001b[0m\nPASS 4/4' }
     };
-    const blockedEvent: DockEvent = {
-      id: 'perm1', sequence: 3, type: 'permission_request', timestamp: '2026-11-28T10:00:02.000Z',
+    const trustEvent: DockEvent = {
+      id: 'perm_trust', sequence: 3, type: 'permission_request', timestamp: '2026-11-28T10:00:02.000Z',
       data: {
-        id: 'p1',
+        id: 'p_trust',
         source: 'herder_blocked',
         status: 'pending',
         title: 'Do you trust this folder?',
-        preview: '──────────────────────\n  Do you trust this folder?\n  /tmp/demo-project\n  ❯ 1. Yes, proceed\n    2. No, exit'
+        preview: '──────────────────────\n  Do you trust this folder?\n  /tmp/demo-project\n    1. Yes, proceed\n  ❯ 2. No, exit'
       }
     };
-    const resolvedEvent: DockEvent = {
-      ...blockedEvent,
-      id: 'perm1_done',
-      sequence: 4,
-      data: { ...blockedEvent.data, status: 'approved' }
-    };
-    const legacyZhFallbackEvent: DockEvent = {
-      id: 'perm2', sequence: 5, type: 'permission_request', timestamp: '2026-11-28T10:00:05.000Z',
+    const updateEvent: DockEvent = {
+      id: 'perm_update', sequence: 4, type: 'permission_request', timestamp: '2026-11-28T10:00:03.000Z',
       data: {
-        id: 'p2',
+        id: 'p_update',
         source: 'herder_blocked',
         status: 'pending',
-        title: 'Agent 等待终端交互确认（可在实时终端放行或发送快捷按键）',
+        title: 'Waiting for interactive terminal confirmation',
         preview: '✨ Update available! 0.117.0 -> 0.118.0\n› 1. Update now\n  2. Skip'
       }
+    };
+    const loginEvent: DockEvent = {
+      id: 'perm_login', sequence: 5, type: 'permission_request', timestamp: '2026-11-28T10:00:04.000Z',
+      data: {
+        id: 'p_login',
+        source: 'herder_blocked',
+        status: 'pending',
+        title: 'CLI requires sign-in in Live Terminal',
+        preview: 'Login to TRAE CLI\nPress Enter to open browser'
+      }
+    };
+    const trustResolvedEvent: DockEvent = {
+      ...trustEvent,
+      id: 'perm_trust_done',
+      sequence: 6,
+      data: { ...trustEvent.data, status: 'approved', resolvedVia: 'semantic' }
+    };
+    const loginResolvedEvent: DockEvent = {
+      ...loginEvent,
+      id: 'perm_login_done',
+      sequence: 7,
+      data: { ...loginEvent.data, status: 'approved', resolvedVia: 'terminal' }
     };
 
     const groups = [{
@@ -174,9 +243,9 @@ describe('Execution Engine timeline & degradation UI', () => {
       events: [rawEvent], startedAt: ''
     }];
 
-    // 1. zh-CN pending (terminal closed -> single primary button "在实时终端中处理", zero simulated keystroke buttons)
+    // 1. zh-CN Tier A trust_folder & cli_update -> semantic buttons, clean path/version, ZERO raw terminal dump, ZERO simulated keys
     setLocalePreference('zh-CN');
-    const zhHtml = renderToStaticMarkup(
+    const zhTierAHtml = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'zh-CN' },
         createElement('div', null,
           createElement(ActivityPanel, {
@@ -184,58 +253,91 @@ describe('Execution Engine timeline & degradation UI', () => {
             onOpenLiveTerminal: () => {}
           }),
           createElement(TimelineItem, {
-            event: blockedEvent, sessionId: 's1',
+            event: trustEvent, sessionId: 's1', sessionCwd: '/tmp/demo-project',
             onOpenLiveTerminal: () => {},
+            onResolveHerderPermission: () => {},
+            liveTerminalActive: false
+          }),
+          createElement(TimelineItem, {
+            event: updateEvent, sessionId: 's1',
+            onOpenLiveTerminal: () => {},
+            onResolveHerderPermission: () => {},
             liveTerminalActive: false
           })
         )
       )
     );
-    expect(zhHtml).toContain('实时终端输出');
-    expect(zhHtml).toContain('Herdr PTY');
-    expect(zhHtml).toContain('终端等待目录信任确认');
-    expect(zhHtml).toContain('等待处理');
-    expect(zhHtml).toContain('data-herder-blocked-preview=""');
-    expect(zhHtml).toContain('❯ 1. Yes, proceed');
-    expect(zhHtml).toContain('在实时终端中处理');
-    expect(zhHtml).not.toContain('>Ctrl+C<');
-    expect(zhHtml).not.toContain('>Esc<');
-    expect(zhHtml).not.toContain('>Enter<');
-    expect(zhHtml).not.toContain('>↑<');
-    expect(zhHtml).not.toContain('>↓<');
-    expect(zhHtml).not.toContain('快捷按键');
+    expect(zhTierAHtml).toContain('实时终端输出');
+    expect(zhTierAHtml).toContain('允许访问此工作目录？');
+    expect(zhTierAHtml).toContain('/tmp/demo-project');
+    expect(zhTierAHtml).toContain('信任并继续');
+    expect(zhTierAHtml).toContain('拒绝');
+    expect(zhTierAHtml).toContain('查看终端');
+    expect(zhTierAHtml).toContain('CLI 有新版本可用');
+    expect(zhTierAHtml).toContain('0.117.0 -&gt; 0.118.0');
+    expect(zhTierAHtml).toContain('跳过更新并继续');
+    expect(zhTierAHtml).not.toContain('data-herder-blocked-preview');
+    expect(zhTierAHtml).not.toContain('>Ctrl+C<');
+    expect(zhTierAHtml).not.toContain('>Esc<');
+    expect(zhTierAHtml).not.toContain('>Enter<');
+    expect(zhTierAHtml).not.toContain('>↑<');
+    expect(zhTierAHtml).not.toContain('>↓<');
 
-    // 2. zh-CN pending with right Agent PTY already open -> button switches cleanly to "聚焦实时终端"
-    const zhActiveHtml = renderToStaticMarkup(
+    // 2. zh-CN Tier B login: terminal closed -> shows 2~4 line preview + "在实时终端中处理"
+    const zhTierBClosedHtml = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'zh-CN' },
         createElement(TimelineItem, {
-          event: blockedEvent, sessionId: 's1',
+          event: loginEvent, sessionId: 's1',
+          onOpenLiveTerminal: () => {},
+          liveTerminalActive: false
+        })
+      )
+    );
+    expect(zhTierBClosedHtml).toContain('终端等待登录认证');
+    expect(zhTierBClosedHtml).toContain('data-herder-blocked-preview=""');
+    expect(zhTierBClosedHtml).toContain('Login to TRAE CLI');
+    expect(zhTierBClosedHtml).toContain('在实时终端中处理');
+
+    // 3. zh-CN Tier B login: right Agent PTY active -> collapses to single-line strip with ZERO duplicated preview!
+    const zhTierBActiveHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TimelineItem, {
+          event: loginEvent, sessionId: 's1',
           onOpenLiveTerminal: () => {},
           liveTerminalActive: true
         })
       )
     );
-    expect(zhActiveHtml).toContain('聚焦实时终端');
-    expect(zhActiveHtml).toContain('data-live-terminal-active="true"');
-    expect(zhActiveHtml).toContain('右侧实时终端已连接');
+    expect(zhTierBActiveHtml).toContain('data-herder-terminal-synced="true"');
+    expect(zhTierBActiveHtml).toContain('正在右侧实时终端等待登录认证');
+    expect(zhTierBActiveHtml).toContain('聚焦终端');
+    expect(zhTierBActiveHtml).not.toContain('data-herder-blocked-preview');
+    expect(zhTierBActiveHtml).not.toContain('Login to TRAE CLI');
 
-    // 3. zh-CN resolved -> clean green "已处理", zero amber classes, zero buttons
+    // 4. zh-CN resolved -> ultra-compact single-line status row (zero amber card, zero buttons)
     const zhResolvedHtml = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'zh-CN' },
-        createElement(TimelineItem, {
-          event: resolvedEvent, sessionId: 's1',
-          onOpenLiveTerminal: () => {},
-          liveTerminalActive: true
-        })
+        createElement('div', null,
+          createElement(TimelineItem, {
+            event: trustResolvedEvent, sessionId: 's1', sessionCwd: '/tmp/demo-project',
+            onOpenLiveTerminal: () => {},
+            liveTerminalActive: false
+          }),
+          createElement(TimelineItem, {
+            event: loginResolvedEvent, sessionId: 's1',
+            onOpenLiveTerminal: () => {},
+            liveTerminalActive: true
+          })
+        )
       )
     );
-    expect(zhResolvedHtml).toContain('data-herder-blocked-status="resolved"');
-    expect(zhResolvedHtml).toContain('已处理');
-    expect(zhResolvedHtml).toContain('border-emerald-200');
+    expect(zhResolvedHtml).toContain('data-herder-blocked-compact="true"');
+    expect(zhResolvedHtml).toContain('已信任工作目录');
+    expect(zhResolvedHtml).toContain('已在实时终端完成处理');
     expect(zhResolvedHtml).not.toContain('border-amber-200');
     expect(zhResolvedHtml).not.toContain('<button');
 
-    // 4. en-US pending, active, resolved, and legacy Chinese fallback title -> zero CJK leaks
+    // 5. en-US Tier A, Tier B (closed & active), and compact resolved -> ZERO CJK leaks
     setLocalePreference('en-US');
     const enHtml = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'en-US' },
@@ -245,34 +347,41 @@ describe('Execution Engine timeline & degradation UI', () => {
             onOpenLiveTerminal: () => {}
           }),
           createElement(TimelineItem, {
-            event: blockedEvent, sessionId: 's1',
+            event: trustEvent, sessionId: 's1', sessionCwd: '/tmp/demo-project',
             onOpenLiveTerminal: () => {},
+            onResolveHerderPermission: () => {},
             liveTerminalActive: false
           }),
           createElement(TimelineItem, {
-            event: legacyZhFallbackEvent, sessionId: 's1',
+            event: updateEvent, sessionId: 's1',
+            onOpenLiveTerminal: () => {},
+            onResolveHerderPermission: () => {},
+            liveTerminalActive: false
+          }),
+          createElement(TimelineItem, {
+            event: loginEvent, sessionId: 's1',
             onOpenLiveTerminal: () => {},
             liveTerminalActive: true
           }),
           createElement(TimelineItem, {
-            event: resolvedEvent, sessionId: 's1',
+            event: trustResolvedEvent, sessionId: 's1', sessionCwd: '/tmp/demo-project',
             onOpenLiveTerminal: () => {},
-            liveTerminalActive: true
+            liveTerminalActive: false
           })
         )
       )
     );
-    expect(enHtml).toContain('Live Terminal Output');
-    expect(enHtml).toContain('Terminal Awaiting Workspace Trust');
-    expect(enHtml).toContain('Open Live Terminal');
-    expect(enHtml).toContain('CLI Update Prompt in Terminal');
-    expect(enHtml).toContain('Focus Live Terminal');
-    expect(enHtml).toContain('Resolved');
-    expect(enHtml).not.toContain('>Ctrl+C<');
-    expect(enHtml).not.toContain('>Enter<');
+    expect(enHtml).toContain('Trust this workspace folder?');
+    expect(enHtml).toContain('Trust &amp; Continue');
+    expect(enHtml).toContain('Decline');
+    expect(enHtml).toContain('CLI update available');
+    expect(enHtml).toContain('Skip &amp; Continue');
+    expect(enHtml).toContain('Waiting for sign-in in Live Terminal on the right');
+    expect(enHtml).toContain('Focus Terminal');
+    expect(enHtml).toContain('Trusted workspace folder');
     expect(enHtml.match(/[\u4e00-\u9fff]+/g)).toBeNull();
 
-    // 5. Source guard: neither SessionPane nor TimelineItems retains simulated keystroke buttons or the duplicate sticky banner
+    // 6. Source guard: neither SessionPane nor TimelineItems retains simulated keystroke buttons or the duplicate sticky banner
     const sessionPaneSrc = readFileSync(new URL('./SessionPane.tsx', import.meta.url), 'utf8');
     const timelineItemsSrc = readFileSync(new URL('./TimelineItems.tsx', import.meta.url), 'utf8');
     expect(sessionPaneSrc).not.toContain('herder-blocked-banner');
@@ -281,32 +390,37 @@ describe('Execution Engine timeline & degradation UI', () => {
     expect(timelineItemsSrc).not.toContain('onSendHerderKeys');
   });
 
-  it('auto-opens Live Terminal calmly on desktop once per blocked episode, respects dismissal/mobile, and focuses via store', () => {
+  it('auto-opens Live Terminal ONLY for Tier B on desktop (never for Tier A semantic prompts or mobile), respects dismissal, and focuses via store', () => {
     const state = createHerderAutoTakeoverState();
 
-    // Mobile (< 1024px) never auto-opens
+    // Tier A (semantic) NEVER auto-opens right black terminal even on desktop!
     expect(evaluateHerderAutoTakeover(state, {
-      sessionId: 's1', blocked: true, blockedEventId: 'p1', isDesktop: false
+      sessionId: 's1', blocked: true, blockedEventId: 'p_trust', tier: 'semantic', isDesktop: true
     })).toBe('noop');
 
-    // Desktop (>= 1024px) auto-opens once when blocked metadata arrives
+    // Mobile (< 1024px) never auto-opens even for Tier B
     expect(evaluateHerderAutoTakeover(state, {
-      sessionId: 's1', blocked: true, blockedEventId: undefined, isDesktop: true
+      sessionId: 's1', blocked: true, blockedEventId: 'p1', tier: 'terminal', isDesktop: false
+    })).toBe('noop');
+
+    // Desktop (>= 1024px) Tier B auto-opens once
+    expect(evaluateHerderAutoTakeover(state, {
+      sessionId: 's1', blocked: true, blockedEventId: undefined, tier: 'terminal', isDesktop: true
     })).toBe('open');
 
     // Arriving permission_request ID for the same continuous block does NOT double-open
     expect(evaluateHerderAutoTakeover(state, {
-      sessionId: 's1', blocked: true, blockedEventId: 'p1', isDesktop: true
+      sessionId: 's1', blocked: true, blockedEventId: 'p1', tier: 'terminal', isDesktop: true
     })).toBe('noop');
 
     // User manually dismisses terminal / switches away and returns while p1 is still pending -> stays dismissed
     expect(evaluateHerderAutoTakeover(state, {
-      sessionId: 's1', blocked: true, blockedEventId: 'p1', isDesktop: true
+      sessionId: 's1', blocked: true, blockedEventId: 'p1', tier: 'terminal', isDesktop: true
     })).toBe('noop');
 
-    // Back-to-back strictly new blocked prompt p2 -> auto-opens cleanly
+    // Back-to-back strictly new Tier B blocked prompt p2 -> auto-opens cleanly
     expect(evaluateHerderAutoTakeover(state, {
-      sessionId: 's1', blocked: true, blockedEventId: 'p2', isDesktop: true
+      sessionId: 's1', blocked: true, blockedEventId: 'p2', tier: 'terminal', isDesktop: true
     })).toBe('open');
 
     // Unblock clears active stretch (without forcibly closing user's terminal)
@@ -314,9 +428,9 @@ describe('Execution Engine timeline & degradation UI', () => {
       sessionId: 's1', blocked: false, blockedEventId: undefined, isDesktop: true
     })).toBe('noop');
 
-    // Subsequent new blocked prompt p3 after unblock -> auto-opens cleanly again
+    // Subsequent new Tier B blocked prompt p3 after unblock -> auto-opens cleanly again
     expect(evaluateHerderAutoTakeover(state, {
-      sessionId: 's1', blocked: true, blockedEventId: 'p3', isDesktop: true
+      sessionId: 's1', blocked: true, blockedEventId: 'p3', tier: 'terminal', isDesktop: true
     })).toBe('open');
 
     // Store openLiveTerminal opens terminal tab, sets paneOpen, and increments terminalFocusNonce on repeat focus

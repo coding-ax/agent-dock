@@ -137,9 +137,9 @@ export class MockHerdrServer {
   private broadcastEvent(event: string, data: Record<string, unknown>, paneId?: string) {
     const line = `${JSON.stringify({ event, data })}\n`;
     for (const sub of this.subscribers) {
-      if (sub.socket.destroyed) continue;
+      if (sub.socket.destroyed || !sub.socket.writable) continue;
       if (paneId && sub.paneIds.size > 0 && !sub.paneIds.has(paneId)) continue;
-      sub.socket.write(line);
+      try { sub.socket.write(line); } catch { /* ignore closed client socket during teardown */ }
     }
   }
 

@@ -323,40 +323,64 @@ export function normalizeExecutionEngineSettings(raw: unknown, fallback: Executi
   };
 }
 
-export type HerdrBlockedKind = 'login' | 'trust' | 'update' | 'approval' | 'generic';
+export type HerdrBlockedKind = 'trust_folder' | 'cli_update' | 'confirm' | 'login' | 'unknown';
+export type HerdrBlockedTier = 'semantic' | 'terminal';
 
 export interface HerdrBlockedSummary {
   kind: HerdrBlockedKind;
+  /** Tier A ('semantic'): native inline semantic confirmation; Tier B ('terminal'): live terminal takeover. */
+  tier: HerdrBlockedTier;
   /** Compact 2~4 line cleaned tail preview of the real terminal screen (when available). */
   previewLines: string[];
   /** Non-generic CLI prompt subtitle if distinct from previewLines. */
   specificTitle?: string;
+  /** Extracted workspace/folder path for `trust_folder` prompts (falls back to session cwd if supplied). */
+  folderPath?: string;
+  /** Extracted compact version summary for `cli_update` prompts (e.g. `0.117.0 -> 0.118.0`). */
+  versionHint?: string;
+  /** Extracted crisp 1-line description for `confirm` prompts without menu/hotkey boilerplate. */
+  confirmDetail?: string;
 }
 
 // eslint-disable-next-line no-control-regex
 const HERDR_ANSI_ESCAPE_RE = /(?:\u001b\[[0-9;?]*[ -/]*[@-~]|\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b[@-Z\\-_])/g;
 const HERDR_DECORATIVE_LINE_RE = /^[\s─━═┄┅┈┉╭╮╰╯┌┐└┘├┤┬┴┼│┃\-_=•·*]+$/;
-const HERDR_GENERIC_BLOCKED_TITLE_RE = /^(?:agent\s*等待终端交互|cli\s*等待(?:目录信任|权限审批|y\/n|终端交互)|trae\s*cli\s*等待登录|waiting for interactive terminal|cli requires (?:login|sign-in)|workspace trust confirmation|permission confirmation|interactive confirmation|terminal awaiting)/i;
+const HERDR_GENERIC_BLOCKED_TITLE_RE = /^(?:agent\s*等待终端交互|cli\s*等待(?:目录信任|权限审批|y\/n|终端交互)|trae\s*cli\s*等待登录|waiting for interactive terminal|cli requires (?:login|sign-in)|workspace trust confirmation|permission confirmation|interactive confirmation|terminal awaiting|cli update prompt)/i;
+const HERDR_MENU_OPTION_LINE_RE = /^\s*(?:[❯›>▸▶●→*]\s*)?\d+[.)]\s+\S/;
+const HERDR_CURSOR_OPTION_LINE_RE = /^\s*[❯›▸▶●→]\s+\S/;
+const HERDR_FOOTER_HINT_LINE_RE = /^(?:enter\s+to\s+(?:confirm|select)|press\s+enter|esc\s+to\s+(?:cancel|exit|skip)|use\s+(?:arrow|↑|↓))/i;
+const HERDR_PATH_RE = /(?:~\/[^\s'"`)\],;]+|\/(?:Users|home|tmp|var|opt|private|Volumes|workspace|root|etc|srv|mnt)\/[^\s'"`)\],;]+|\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)+|[A-Za-z]:\\[^\s'"`)\],;]+)/;
+const HERDR_VERSION_TRANSITION_RE = /(v?\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)\s*(?:->|→|=>|\bto\b)\s*(v?\d+\.\d+(?:\.\d+)?(?:-[A-Za-z0-9.]+)?)/i;
+const HERDR_VERSION_SINGLE_RE = /\b(v?\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)\b/;
 
 function stripHerdrAnsi(input: string): string {
   return input.replace(HERDR_ANSI_ESCAPE_RE, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
 }
 
+export function herderBlockedTierForKind(kind: HerdrBlockedKind): HerdrBlockedTier {
+  return kind === 'trust_folder' || kind === 'cli_update' || kind === 'confirm'
+    ? 'semantic'
+    : 'terminal';
+}
+
 export function classifyHerderBlockedKind(title?: string | null, preview?: string | null): HerdrBlockedKind {
   const combined = `${stripHerdrAnsi(title ?? '')}\n${stripHerdrAnsi(preview ?? '')}`;
-  if (/\b(?:login|log in|sign in|authenticate|oauth|paste your\b.*(?:token|key|code)|api key)\b|登录|认证/i.test(combined)) {
+  if (/\b(?:login|log in|sign in|authenticate|oauth|device code|browser login|paste your\b.*(?:token|key|code)|api key|anthropic_api_key|openai_api_key)\b|登录|认证/i.test(combined)) {
     return 'login';
   }
-  if (/\b(?:trust this (?:folder|workspace|directory)|trust the files|trust folder|workspace trust)\b|目录信任|信任(?:此|该)?(?:目录|文件夹|工作区)/i.test(combined)) {
-    return 'trust';
+  if (/\b(?:trust this (?:folder|workspace|directory)|trust the files|trust folder|workspace trust|safety check|do you trust)\b|目录信任|信任(?:此|该)?(?:目录|文件夹|工作区)/i.test(combined)) {
+    return 'trust_folder';
   }
-  if (/\b(?:update available|new version|upgrade\b|skip update|update now|release notes)\b|更新提示|版本更新|升级/i.test(combined)) {
-    return 'update';
+  if (/\b(?:update available|new version|upgrade\b|skip update|update now|continue without updating|release notes)\b|更新提示|版本更新|新版本可用|升级/i.test(combined)) {
+    return 'cli_update';
   }
-  if (/\b(?:approve|allow (?:running|editing|creating|executing|command|tool)|permission|confirm tool|run command)\b|权限审批|权限确认|操作权限|确认执行/i.test(combined)) {
-    return 'approval';
+  if (
+    /\b(?:approve|allow (?:running|editing|creating|executing|command|tool|this)|permission|confirm tool|run command|do you want to (?:proceed|continue|run|allow|create|edit|delete))\b|权限审批|权限确认|操作权限|确认执行/i.test(combined)
+    || /\[(?:y\/n|Y\/n|y\/N|yes\/no)\]|\((?:y\/n|Y\/n|y\/N)\)/i.test(combined)
+  ) {
+    return 'confirm';
   }
-  return 'generic';
+  return 'unknown';
 }
 
 export function isGenericHerderBlockedTitle(title?: string | null): boolean {
@@ -365,13 +389,9 @@ export function isGenericHerderBlockedTitle(title?: string | null): boolean {
   return HERDR_GENERIC_BLOCKED_TITLE_RE.test(trimmed);
 }
 
-/**
- * Extracts up to `maxLines` (default 4) crisp tail lines from a real CLI blocked screen snapshot,
- * stripping ANSI codes, box-drawing rules, and shared leading indentation while preserving relative alignment.
- */
-export function extractHerderBlockedPreviewLines(preview?: string | null, maxLines = 4): string[] {
-  if (!preview) return [];
-  const rawLines = stripHerdrAnsi(preview)
+function cleanBlockedLines(raw?: string | null): string[] {
+  if (!raw) return [];
+  return stripHerdrAnsi(raw)
     .split('\n')
     .map(line => {
       const expanded = line.replace(/\t/g, '  ').trimEnd();
@@ -382,6 +402,53 @@ export function extractHerderBlockedPreviewLines(preview?: string | null, maxLin
       const trimmed = line.trim();
       return trimmed.length > 0 && !HERDR_DECORATIVE_LINE_RE.test(trimmed);
     });
+}
+
+function extractFolderPathHint(lines: string[], title: string, fallbackCwd?: string | null): string | undefined {
+  for (const candidate of [...lines, title]) {
+    const trimmed = candidate.trim();
+    if (!trimmed || /^https?:\/\//i.test(trimmed)) continue;
+    const withoutUrls = trimmed.replace(/https?:\/\/\S+/gi, ' ');
+    const match = withoutUrls.match(HERDR_PATH_RE);
+    if (match?.[0]) {
+      return match[0].replace(/[.,;:!?]+$/, '');
+    }
+  }
+  const cwd = fallbackCwd?.trim();
+  return cwd || undefined;
+}
+
+function extractVersionHint(lines: string[], title: string): string | undefined {
+  const combined = [...lines, title].join('\n');
+  const transition = combined.match(HERDR_VERSION_TRANSITION_RE);
+  if (transition?.[1] && transition[2]) {
+    return `${transition[1]} -> ${transition[2]}`;
+  }
+  const single = combined.match(HERDR_VERSION_SINGLE_RE);
+  return single?.[1] || undefined;
+}
+
+function extractConfirmDetail(lines: string[], cleanedTitle: string): string | undefined {
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    if (HERDR_MENU_OPTION_LINE_RE.test(trimmed) || HERDR_CURSOR_OPTION_LINE_RE.test(trimmed)) continue;
+    if (HERDR_FOOTER_HINT_LINE_RE.test(trimmed)) continue;
+    if (isGenericHerderBlockedTitle(trimmed)) continue;
+    return trimmed.length > 160 ? `${trimmed.slice(0, 159)}…` : trimmed;
+  }
+  if (cleanedTitle && !isGenericHerderBlockedTitle(cleanedTitle)) {
+    return cleanedTitle.length > 160 ? `${cleanedTitle.slice(0, 159)}…` : cleanedTitle;
+  }
+  return undefined;
+}
+
+/**
+ * Extracts up to `maxLines` (default 4) crisp tail lines from a real CLI blocked screen snapshot,
+ * stripping ANSI codes, box-drawing rules, and shared leading indentation while preserving relative alignment.
+ */
+export function extractHerderBlockedPreviewLines(preview?: string | null, maxLines = 4): string[] {
+  const rawLines = cleanBlockedLines(preview);
   if (!rawLines.length) return [];
   const tail = rawLines.slice(-Math.max(1, maxLines));
   const minIndent = tail.reduce((min, line) => {
@@ -399,9 +466,12 @@ export function extractHerderBlockedPreviewLines(preview?: string | null, maxLin
 export function summarizeHerderBlockedPrompt(input: {
   title?: string | null;
   preview?: string | null;
+  cwd?: string | null;
   maxPreviewLines?: number;
 }): HerdrBlockedSummary {
   const kind = classifyHerderBlockedKind(input.title, input.preview);
+  const tier = herderBlockedTierForKind(kind);
+  const allCleanLines = cleanBlockedLines(input.preview);
   const previewLines = extractHerderBlockedPreviewLines(input.preview, input.maxPreviewLines ?? 4);
   const cleanedTitle = stripHerdrAnsi(input.title ?? '').replace(/\s+/g, ' ').trim();
   const isGeneric = isGenericHerderBlockedTitle(cleanedTitle);
@@ -410,9 +480,22 @@ export function summarizeHerderBlockedPrompt(input: {
   const specificTitle = !isGeneric && !duplicateOfPreview
     ? (cleanedTitle.length > 180 ? `${cleanedTitle.slice(0, 179)}…` : cleanedTitle)
     : undefined;
+  const folderPath = kind === 'trust_folder'
+    ? extractFolderPathHint(allCleanLines, cleanedTitle, input.cwd)
+    : undefined;
+  const versionHint = kind === 'cli_update'
+    ? extractVersionHint(allCleanLines, cleanedTitle)
+    : undefined;
+  const confirmDetail = kind === 'confirm'
+    ? extractConfirmDetail(allCleanLines, cleanedTitle)
+    : undefined;
   return {
     kind,
+    tier,
     previewLines,
-    ...(specificTitle ? { specificTitle } : {})
+    ...(specificTitle ? { specificTitle } : {}),
+    ...(folderPath ? { folderPath } : {}),
+    ...(versionHint ? { versionHint } : {}),
+    ...(confirmDetail ? { confirmDetail } : {})
   };
 }

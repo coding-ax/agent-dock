@@ -2,13 +2,16 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type {
-  AgentConfig,
-  EventType,
-  HerdrEngineSettings,
-  HerdrLaunchMode,
-  SessionEngineMeta
+import {
+  classifyHerderBlockedKind,
+  summarizeHerderBlockedPrompt,
+  type AgentConfig,
+  type EventType,
+  type HerdrEngineSettings,
+  type HerdrLaunchMode,
+  type SessionEngineMeta
 } from '@agent-dock/agent-dock-shared';
+import { planSemanticBlockedKeys } from './blocked-resolver.js';
 import {
   buildHerdrAgentArgs,
   buildPaneShellLaunchCommand,
@@ -112,7 +115,8 @@ function extractBlockedPanePreview(snapshot?: string): string | undefined {
 
 const PANE_SHELL_BLOCKED_PATTERNS: ReadonlyArray<{ re: RegExp; reason: string }> = [
   { re: /\bLogin to TRAE CLI\b|\bSign in to\b|\bPaste your TRAE\b/i, reason: 'CLI requires sign-in in Live Terminal' },
-  { re: /\bDo you trust this (?:folder|workspace|directory)\b/i, reason: 'Workspace trust confirmation required' },
+  { re: /\bDo you trust (?:this (?:folder|workspace|directory)|the files in this folder)\b/i, reason: 'Workspace trust confirmation required' },
+  { re: /\b(?:Update available\b|Skip update\b|Continue without updating\b|New version available\b)/i, reason: 'CLI update prompt' },
   { re: /\b(?:Waiting for user confirmation|Approve tool call|Allow (?:running|editing|creating|executing))\b/i, reason: 'Permission confirmation required' },
   { re: /\[(?:y\/n|Y\/n|y\/N)\]\s*$/m, reason: 'Interactive confirmation required' }
 ];
@@ -171,6 +175,8 @@ export class HerdrAgentDriver {
   private startedAtMs = Date.now();
   private activeTurn?: ActiveTurnContext;
   private activeBlockedPermissionId?: string;
+  private lastBlockedPreview?: string;
+  private blockedInspectInFlight = false;
   private lastKeysSentAtMs = 0;
   private needsInputLineClear = false;
   private sidecarAdapter?: TranscriptSidecarAdapter;
@@ -232,6 +238,21 @@ export class HerdrAgentDriver {
       strip_ansi: true
     });
     return read.text;
+  }
+
+  private async readCurrentPaneTextWithTimeout(timeoutMs = 350): Promise<string> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        this.readCurrentPaneText().catch(() => ''),
+        new Promise<string>(resolve => {
+          timer = setTimeout(() => resolve(''), timeoutMs);
+          timer.unref?.();
+        })
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   getEngineMeta(): SessionEngineMeta {
@@ -416,6 +437,7 @@ export class HerdrAgentDriver {
         if (!reason) {
           if (this.meta.blocked) {
             this.activeBlockedPermissionId = undefined;
+            this.lastBlockedPreview = undefined;
             this.emitMeta({ blocked: false, blockedReason: undefined });
           }
           return;
@@ -429,7 +451,7 @@ export class HerdrAgentDriver {
           revision: 0,
           agent_status: 'blocked',
           state_labels: { blocked: reason }
-        });
+        }, text);
       } else {
         let status: HerdrAgentStatus | undefined;
         let info: HerdrAgentInfo | undefined;
@@ -442,12 +464,14 @@ export class HerdrAgentDriver {
         if (status !== 'blocked' && (!info?.launch_pending || info.interactive_ready)) {
           if (this.meta.blocked) {
             this.activeBlockedPermissionId = undefined;
+            this.lastBlockedPreview = undefined;
             this.emitMeta({ blocked: false, blockedReason: undefined });
           }
           return;
         }
         if (status === 'blocked') {
-          this.handleAgentStatusUpdate('blocked', info);
+          const snapshot = this.activeBlockedPermissionId ? undefined : await this.readCurrentPaneTextWithTimeout(350);
+          this.handleAgentStatusUpdate('blocked', info, snapshot);
         }
       }
       await new Promise<void>(resolve => {
@@ -511,6 +535,7 @@ export class HerdrAgentDriver {
 
     let startupBlockedAgent: HerdrAgentInfo | undefined;
     let startupBlockedReason: string | undefined;
+    let startupBlockedSnapshot: string | undefined;
     if (attachedAgent) {
       this.emitMeta({
         paneId: attachedAgent.pane_id,
@@ -577,6 +602,7 @@ export class HerdrAgentDriver {
       const launchAsPaneShell = async () => {
         const launched = await this.launchPaneShellCli(this.client!, created.root_pane.pane_id, args);
         startupBlockedReason = launched.blockedReason;
+        startupBlockedSnapshot = launched.snapshot;
         this.emitMeta({
           paneId: created.root_pane.pane_id,
           workspaceId: created.workspace.workspace_id,
@@ -680,7 +706,8 @@ export class HerdrAgentDriver {
     }
 
     if (startupBlockedAgent) {
-      this.handleAgentStatusUpdate('blocked', startupBlockedAgent);
+      const snapshot = await this.readCurrentPaneTextWithTimeout(350);
+      this.handleAgentStatusUpdate('blocked', startupBlockedAgent, snapshot);
     } else if (startupBlockedReason) {
       this.handleAgentStatusUpdate('blocked', {
         terminal_id: this.meta.paneId ?? '',
@@ -691,7 +718,7 @@ export class HerdrAgentDriver {
         revision: 0,
         agent_status: 'blocked',
         state_labels: { blocked: startupBlockedReason }
-      });
+      }, startupBlockedSnapshot);
     }
 
     this.started = true;
@@ -779,6 +806,24 @@ export class HerdrAgentDriver {
     if (envelope.event === 'pane.agent_status_changed' || envelope.event === 'pane_agent_status_changed') {
       const payload = data as unknown as HerdrPaneAgentStatusChangedData;
       if (this.meta.paneId && payload.pane_id && payload.pane_id !== this.meta.paneId) return;
+      if (payload.agent_status === 'blocked' && !this.activeBlockedPermissionId && this.client && !this.stopped) {
+        if (this.blockedInspectInFlight) return;
+        this.blockedInspectInFlight = true;
+        void Promise.all([
+          this.client.agentGet(this.targetName()).catch(() => undefined),
+          this.readCurrentPaneTextWithTimeout(250)
+        ])
+          .then(([info, snapshot]) => {
+            if (this.stopped) return;
+            if (info && info.agent_status !== 'blocked') {
+              this.handleAgentStatusUpdate(info.agent_status, info);
+              return;
+            }
+            this.handleAgentStatusUpdate('blocked', info, snapshot);
+          })
+          .finally(() => { this.blockedInspectInFlight = false; });
+        return;
+      }
       this.handleAgentStatusUpdate(payload.agent_status);
       return;
     }
@@ -878,6 +923,7 @@ export class HerdrAgentDriver {
           if (!detectPaneShellBlockedReason(text)) {
             this.clearPaneShellBlockedWatcher();
             this.activeBlockedPermissionId = undefined;
+            this.lastBlockedPreview = undefined;
             this.emitMeta({ blocked: false, blockedReason: undefined });
             this.notifyUnblockWaiters();
           }
@@ -888,7 +934,7 @@ export class HerdrAgentDriver {
     this.paneShellBlockedTimer.unref?.();
   }
 
-  private handleAgentStatusUpdate(status: HerdrAgentStatus, info?: HerdrAgentInfo): void {
+  private handleAgentStatusUpdate(status: HerdrAgentStatus, info?: HerdrAgentInfo, snapshot?: string): void {
     if (info?.agent_session?.value && info.agent_session.value !== this.meta.nativeSessionId) {
       this.emitMeta({ nativeSessionId: info.agent_session.value });
     }
@@ -897,6 +943,7 @@ export class HerdrAgentDriver {
       if (this.activeTurn?.promptSubmitted) this.activeTurn.sawWorking = true;
       if (this.meta.blocked) {
         this.activeBlockedPermissionId = undefined;
+        this.lastBlockedPreview = undefined;
         this.emitMeta({ blocked: false, blockedReason: undefined });
       }
       this.notifyUnblockWaiters();
@@ -917,31 +964,53 @@ export class HerdrAgentDriver {
       if (!this.activeBlockedPermissionId) {
         const permId = `herdr_blocked_${randomUUID().slice(0, 8)}`;
         this.activeBlockedPermissionId = permId;
+        const syncPreview = extractBlockedPanePreview(snapshot ?? this.activeTurn?.lastPolledSnapshot);
+        if (syncPreview) this.lastBlockedPreview = syncPreview;
+        const initialSummary = summarizeHerderBlockedPrompt({
+          title: reason,
+          preview: syncPreview,
+          cwd: this.agent.cwd
+        });
+        const needsAsyncPreview = !syncPreview && snapshot === undefined && Boolean(this.client && this.meta.paneId);
         const basePayload = {
           id: permId,
           title: reason,
           status: 'pending',
           source: 'herder_blocked',
           paneId: this.meta.paneId,
+          blockedKind: initialSummary.kind,
+          blockedTier: initialSummary.tier,
+          previewReady: true,
           options: [
             { id: 'approve', label: 'Approve', kind: 'allow_once' },
             { id: 'reject', label: 'Cancel', kind: 'reject_once' }
           ]
         };
-        const syncPreview = extractBlockedPanePreview(this.activeTurn?.lastPolledSnapshot);
         this.options.onEvent({
           type: 'permission_request',
           data: syncPreview ? { ...basePayload, preview: syncPreview } : basePayload
         });
-        if (!syncPreview && this.client && this.meta.paneId) {
-          void this.readCurrentPaneText()
+        if (needsAsyncPreview) {
+          void this.readCurrentPaneTextWithTimeout(400)
             .then(text => {
               if (this.activeBlockedPermissionId !== permId || !this.meta.blocked) return;
               const preview = extractBlockedPanePreview(text);
               if (!preview) return;
+              this.lastBlockedPreview = preview;
+              const refined = summarizeHerderBlockedPrompt({
+                title: reason,
+                preview,
+                cwd: this.agent.cwd
+              });
               this.options.onEvent({
                 type: 'permission_request',
-                data: { ...basePayload, preview }
+                data: {
+                  ...basePayload,
+                  preview,
+                  blockedKind: refined.kind,
+                  blockedTier: refined.tier,
+                  previewReady: true
+                }
               });
             })
             .catch(() => undefined);
@@ -956,6 +1025,7 @@ export class HerdrAgentDriver {
     if (status === 'done' || status === 'idle') {
       if (this.meta.blocked) {
         this.activeBlockedPermissionId = undefined;
+        this.lastBlockedPreview = undefined;
         this.emitMeta({ blocked: false, blockedReason: undefined });
       }
       this.notifyUnblockWaiters();
@@ -1146,6 +1216,7 @@ export class HerdrAgentDriver {
                 if (!detectPaneShellBlockedReason(currentText)) {
                   this.clearPaneShellBlockedWatcher();
                   this.activeBlockedPermissionId = undefined;
+                  this.lastBlockedPreview = undefined;
                   this.emitMeta({ blocked: false, blockedReason: undefined });
                   this.notifyUnblockWaiters();
                 }
@@ -1176,12 +1247,13 @@ export class HerdrAgentDriver {
                 revision: 0,
                 agent_status: 'blocked',
                 state_labels: { blocked: blockedReason }
-              });
+              }, currentText);
               return;
             }
             if (this.meta.blocked) {
               this.clearPaneShellBlockedWatcher();
               this.activeBlockedPermissionId = undefined;
+              this.lastBlockedPreview = undefined;
               this.emitMeta({ blocked: false, blockedReason: undefined });
               this.notifyUnblockWaiters();
             }
@@ -1263,7 +1335,7 @@ export class HerdrAgentDriver {
               revision: 0,
               agent_status: 'blocked',
               state_labels: { blocked: initialBlocked }
-            });
+            }, turn.baselineSnapshot);
             await this.waitUntilUnblocked(turn);
             if (this.activeTurn !== turn || turn.interrupted || this.stopped) return undefined;
             await refreshBaselineBeforeSubmit();
@@ -1371,6 +1443,12 @@ export class HerdrAgentDriver {
             if (this.activeBlockedPermissionId !== permId || !this.meta.blocked) return;
             const preview = extractBlockedPanePreview(text);
             if (!preview) return;
+            this.lastBlockedPreview = preview;
+            const summary = summarizeHerderBlockedPrompt({
+              title: reason,
+              preview,
+              cwd: this.agent.cwd
+            });
             this.options.onEvent({
               type: 'permission_request',
               data: {
@@ -1380,6 +1458,9 @@ export class HerdrAgentDriver {
                 source: 'herder_blocked',
                 paneId: this.meta.paneId,
                 preview,
+                blockedKind: summary.kind,
+                blockedTier: summary.tier,
+                previewReady: true,
                 options: [
                   { id: 'approve', label: 'Approve', kind: 'allow_once' },
                   { id: 'reject', label: 'Cancel', kind: 'reject_once' }
@@ -1394,6 +1475,7 @@ export class HerdrAgentDriver {
     if (this.meta.blocked) {
       this.clearPaneShellBlockedWatcher();
       this.activeBlockedPermissionId = undefined;
+      this.lastBlockedPreview = undefined;
       this.emitMeta({ blocked: false, blockedReason: undefined });
     }
     this.notifyUnblockWaiters();
@@ -1404,8 +1486,15 @@ export class HerdrAgentDriver {
     if (this.activeBlockedPermissionId && this.activeBlockedPermissionId !== permissionId) {
       return false;
     }
-    const keys = approved ? ['enter'] : ['esc'];
-    await this.sendKeys(keys);
+    const liveScreen = await this.readCurrentPaneTextWithTimeout(400);
+    const screen = liveScreen || this.lastBlockedPreview || '';
+    const kind = classifyHerderBlockedKind(this.meta.blockedReason, screen);
+    const plan = planSemanticBlockedKeys({ kind, screen, approved });
+    for (const navKey of plan.navigationKeys) {
+      await this.sendControlKeys([navKey]);
+      await new Promise(resolve => setTimeout(resolve, 80));
+    }
+    await this.sendKeys(plan.commitKeys);
     return true;
   }
 

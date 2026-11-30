@@ -423,8 +423,8 @@ describe('Server execution engine API routes & Herdr integration', () => {
       // Wait briefly for the dispatched answer turn on the Herdr session to settle
       await new Promise(resolve => setTimeout(resolve, 120));
 
-      // 3. Verify herder_blocked renders clean Lark live-terminal guidance (zh-CN + en-US, zero simulated key lists) and preserves backend /herder/keys HTTP route compatibility
-      const blockedEvents: AgentEvent[] = [{
+      // 3. Verify herder_blocked Tier A semantic card + buttons & Tier B live-terminal guidance (zh-CN + en-US, zero CJK leaks)
+      const trustBlockedEvents: AgentEvent[] = [{
         id: 'evt_blocked_1',
         sessionId: session.id,
         sequence: 99,
@@ -433,38 +433,106 @@ describe('Server execution engine API routes & Herdr integration', () => {
         data: {
           id: 'perm_h1',
           title: 'Do you trust this workspace?',
-          preview: 'Do you trust this workspace?\n❯ 1. Yes, trust\n  2. No, exit',
+          preview: 'Do you trust this workspace?\n/tmp/lark-trust-repo\n  1. Yes, trust\n❯ 2. No, exit',
           status: 'pending',
           source: 'herder_blocked'
         }
       }];
-      const zhEls = JSON.stringify(renderLarkCardElements(blockedEvents, { traceLimit: 10 }, false, false, { locale: 'zh-CN' }));
-      const enEls = JSON.stringify(renderLarkCardElements(blockedEvents, { traceLimit: 10 }, false, false, { locale: 'en-US' }));
-      expect(zhEls).toContain('终端等待目录信任确认');
-      expect(zhEls).toContain('AgentDock Web');
-      expect(zhEls).toContain('实时终端');
-      expect(zhEls).not.toContain('快捷按键');
-      expect(zhEls).not.toContain('Enter / Esc');
-      expect(enEls).toContain('Terminal Awaiting Workspace Trust');
-      expect(enEls).toContain('Live Terminal');
-      expect(enEls).toContain('AgentDock Web');
-      expect(enEls).not.toContain('quick keys');
-      expect(enEls).not.toContain('Enter` / `Esc');
-      expect(/[\u4e00-\u9fff]/.test(enEls)).toBe(false);
+      const zhTrustEls = JSON.stringify(renderLarkCardElements(trustBlockedEvents, { traceLimit: 10 }, false, false, {
+        locale: 'zh-CN',
+        taskId: 'lark_task_1',
+        canResolveHerderPermission: true
+      }));
+      const enTrustEls = JSON.stringify(renderLarkCardElements(trustBlockedEvents, { traceLimit: 10 }, false, false, {
+        locale: 'en-US',
+        taskId: 'lark_task_1',
+        canResolveHerderPermission: true
+      }));
+      expect(zhTrustEls).toContain('允许访问此工作目录？');
+      expect(zhTrustEls).toContain('/tmp/lark-trust-repo');
+      expect(zhTrustEls).toContain('信任并继续');
+      expect(zhTrustEls).toContain('拒绝');
+      expect(zhTrustEls).toContain('herder_permission_approve');
+      expect(zhTrustEls).toContain('herder_permission_decline');
+      expect(zhTrustEls).not.toContain('快捷按键');
+      expect(zhTrustEls).not.toContain('Enter / Esc');
+      expect(enTrustEls).toContain('Trust this workspace folder?');
+      expect(enTrustEls).toContain('Trust & Continue');
+      expect(enTrustEls).toContain('Decline');
+      expect(enTrustEls).not.toContain('quick keys');
+      expect(/[\u4e00-\u9fff]/.test(enTrustEls)).toBe(false);
+
+      // Tier B (login) renders Live Terminal guidance without semantic buttons
+      const loginBlockedEvents: AgentEvent[] = [{
+        id: 'evt_blocked_login',
+        sessionId: session.id,
+        sequence: 101,
+        type: 'permission_request',
+        timestamp: new Date().toISOString(),
+        data: {
+          id: 'perm_h_login',
+          title: 'CLI requires sign-in in Live Terminal',
+          preview: 'Login to TRAE CLI\nPress Enter to open browser',
+          status: 'pending',
+          source: 'herder_blocked'
+        }
+      }];
+      const enLoginEls = JSON.stringify(renderLarkCardElements(loginBlockedEvents, { traceLimit: 10 }, false, false, {
+        locale: 'en-US',
+        taskId: 'lark_task_1',
+        canResolveHerderPermission: true
+      }));
+      expect(enLoginEls).toContain('Terminal Awaiting Sign-In');
+      expect(enLoginEls).toContain('Live Terminal');
+      expect(enLoginEls).not.toContain('herder_permission_approve');
+      expect(/[\u4e00-\u9fff]/.test(enLoginEls)).toBe(false);
 
       const resolvedBlockedEvents: AgentEvent[] = [{
-        ...blockedEvents[0]!,
+        ...trustBlockedEvents[0]!,
         id: 'evt_blocked_1_done',
         sequence: 100,
-        data: { ...blockedEvents[0]!.data, status: 'approved' }
+        data: { ...trustBlockedEvents[0]!.data, status: 'approved', resolvedVia: 'semantic' }
       }];
       const zhResolvedEls = JSON.stringify(renderLarkCardElements(resolvedBlockedEvents, { traceLimit: 10 }, false, false, { locale: 'zh-CN' }));
       const enResolvedEls = JSON.stringify(renderLarkCardElements(resolvedBlockedEvents, { traceLimit: 10 }, false, false, { locale: 'en-US' }));
-      expect(zhResolvedEls).toContain('已处理');
+      expect(zhResolvedEls).toContain('已信任工作目录');
       expect(zhResolvedEls).toContain("color='green'");
-      expect(enResolvedEls).toContain('Resolved');
+      expect(enResolvedEls).toContain('Trusted workspace folder');
       expect(enResolvedEls).toContain("color='green'");
       expect(/[\u4e00-\u9fff]/.test(enResolvedEls)).toBe(false);
+
+      // Verify LarkMessageCoordinator.handleAction resolves herder_permission_approve cleanly through runtime
+      const resolvePermissionSpy = vi.fn(async () => ({ id: 'perm_h1', status: 'approved' }));
+      const larkPermCoord = new LarkMessageCoordinator(
+        { ...(runtime as any), resolvePermission: resolvePermissionSpy },
+        cardPort as unknown as LarkCardService,
+        { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        () => 0,
+        'ou_bot',
+        undefined,
+        repos.channelMappings,
+        repos.config,
+        askService,
+        outputPlugins,
+        undefined,
+        turnTracker,
+        10
+      );
+      (larkPermCoord as any).tasks.set('lark_perm_task_1', {
+        id: 'lark_perm_task_1',
+        state: 'running',
+        sessionId: session.id,
+        config: { appId: 'cli_herdr_bot', appSecret: 'secret_herdr_bot' },
+        event: { chatId: 'oc_herdr_lark', messageId: 'om_1', chatType: 'group', messageType: 'text', content: '{}', mentions: [] },
+        requestUpdate: vi.fn(async () => undefined)
+      });
+      const approveRes = await larkPermCoord.handleAction(
+        { action: 'herder_permission_approve', task_id: 'lark_perm_task_1', permission_id: 'perm_h1' },
+        'ou_user_1'
+      );
+      expect(approveRes.type).toBe('success');
+      expect(resolvePermissionSpy).toHaveBeenCalledWith(session.id, 'perm_h1', true);
+      larkPermCoord.stop();
 
       const blockedTurnPromise = runtime.send(session.id, 'trigger-blocked');
       // Wait for blocked state
