@@ -228,6 +228,8 @@ export class AgentDockRuntime {
   private readonly recentSends = new Map<string, RecentSend>();
   /** 本次 initialize() 在把残留运行任务标记为 interrupted 之前采集到的中断快照，供断点恢复审计使用。 */
   private startupInterruptedTasks: DaemonRestartInterruptedCandidate[] = [];
+  /** 正在执行 shutdown() 优雅停机：避免停机中打断的轮次被误标为 agent_cancelled/failed 或继续排空队列。 */
+  private shuttingDown = false;
 
   constructor(private readonly repos: RepositoryBundle, private readonly options: RuntimeOptions = {}) {
     this.streamCoalescer = new StreamEventCoalescer({
@@ -369,6 +371,7 @@ export class AgentDockRuntime {
   }
 
   async initialize(agents: AgentConfig[]) {
+    this.shuttingDown = false;
     this.startupInterruptedTasks = [];
     // Configuration is the source of truth on every boot and removes built-ins
     // that are no longer discovered from the ACPX registry. Panel edits to
@@ -1284,9 +1287,18 @@ export class AgentDockRuntime {
         session.lastMessageAt = now();
         const durationMs = Date.now() - startedAt;
         if (outcome.status === 'interrupted') {
-          const intent: SessionInterruptIntent = this.interruptedTurns.has(id) ? 'user' : 'agent_cancelled';
+          const intent: SessionInterruptIntent = this.shuttingDown
+            ? 'daemon_restart'
+            : this.interruptedTurns.has(id)
+              ? 'user'
+              : 'agent_cancelled';
+          const restartMessage = intent === 'daemon_restart' ? 'AgentDock 守护进程重启，正在进行的任务已中断' : undefined;
           await this.saveTask(task, 'interrupted');
-          await this.saveState(session, 'interrupted', undefined, intent);
+          if (restartMessage) {
+            await this.repos.artifacts.saveError(id, restartMessage);
+            await this.emit(id, 'error', { message: restartMessage });
+          }
+          await this.saveState(session, 'interrupted', restartMessage, intent);
           await this.emitTurnEvent(session, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, interruptIntent: intent, durationMs });
         }
         else if (outcome.status === 'failed') {
@@ -1306,11 +1318,20 @@ export class AgentDockRuntime {
         const durationMs = Date.now() - startedAt;
         try { await this.flushDriverEvents(id); }
         catch { /* Preserve the driver error while ensuring preceding events finish first. */ }
-        if (this.interruptedTurns.has(id) || this.driverStopReasons.get(id) === 'cancelled') {
-          const intent: SessionInterruptIntent = this.interruptedTurns.has(id) ? 'user' : 'agent_cancelled';
+        if (this.shuttingDown || this.interruptedTurns.has(id) || this.driverStopReasons.get(id) === 'cancelled') {
+          const intent: SessionInterruptIntent = this.shuttingDown
+            ? 'daemon_restart'
+            : this.interruptedTurns.has(id)
+              ? 'user'
+              : 'agent_cancelled';
+          const restartMessage = intent === 'daemon_restart' ? 'AgentDock 守护进程重启，正在进行的任务已中断' : undefined;
           await this.saveTask(task, 'interrupted').catch(() => undefined);
+          if (restartMessage) {
+            await this.repos.artifacts.saveError(id, restartMessage).catch(() => undefined);
+            await this.emit(id, 'error', { message: restartMessage }).catch(() => undefined);
+          }
           if (!this.hardInterrupts.has(id) && session.state !== 'stopped') {
-            await this.saveState(session, 'interrupted', undefined, intent).catch(() => undefined);
+            await this.saveState(session, 'interrupted', restartMessage, intent).catch(() => undefined);
           }
           await this.emitTurnEvent(session, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, interruptIntent: intent, durationMs }).catch(() => undefined);
         } else {
@@ -1337,7 +1358,7 @@ export class AgentDockRuntime {
       this.interruptedTurns.delete(id); this.activeTurns.delete(id); this.activeTasks.delete(id); this.turnStartedAt.delete(id); this.touch(id);
       for (const resolve of this.turnWaiters.get(id) ?? []) resolve();
       this.turnWaiters.delete(id);
-      if (!hardInterrupted) this.scheduleQueue(id);
+      if (!hardInterrupted && !this.shuttingDown) this.scheduleQueue(id);
     }
     return task;
   }
@@ -1945,11 +1966,24 @@ export class AgentDockRuntime {
   }
 
   async shutdown() {
+    this.shuttingDown = true;
     if (this.cleanupTimer) clearInterval(this.cleanupTimer);
     await this.cleanupRun;
     const drivers = [...this.drivers.values()];
     this.drivers.clear();
     await Promise.allSettled(drivers.map(driver => driver.stop()));
+    const activeTurnWaits = [...this.activeTurns].map(sessionId => this.waitForTurn(sessionId));
+    if (activeTurnWaits.length) {
+      let waitTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(activeTurnWaits),
+          new Promise<void>(resolve => { waitTimer = setTimeout(resolve, 2_000); waitTimer.unref?.(); })
+        ]);
+      } finally {
+        if (waitTimer) clearTimeout(waitTimer);
+      }
+    }
     await Promise.allSettled(this.queueRuns.values());
     await Promise.allSettled(this.driverEventChains.values());
     await this.streamCoalescer.flushAll();

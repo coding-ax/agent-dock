@@ -41,6 +41,26 @@ function resourceLabel(type: LarkResourceType, fileName?: string) {
   return type === 'image' ? '图片' : '文件';
 }
 
+const BLOCK_TAGS = new Set([
+  'p', 'paragraph', 'div', 'collapsible_panel', 'column_set',
+  'ul', 'ol', 'list', 'li', 'blockquote', 'code_block',
+  'heading', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6'
+]);
+
+const SKIP_TAGS = new Set(['button', 'hr', 'standard_icon', 'custom_icon', 'icon']);
+
+const sanitizeTraceUrl = (value: string): string =>
+  value.replace(/(https?:\/\/[^\s)]*\/sessions\/[^\s)?#]*\?[^\s)#]*)/gi, rawUrl => {
+    try {
+      const parsedUrl = new URL(rawUrl);
+      if (!parsedUrl.searchParams.has('t')) return rawUrl;
+      parsedUrl.searchParams.delete('t');
+      return parsedUrl.toString();
+    } catch {
+      return rawUrl;
+    }
+  });
+
 export async function parseLarkMessageContent(
   messageType: string,
   content: string,
@@ -62,26 +82,97 @@ export async function parseLarkMessageContent(
   };
 
   const renderNode = (value: unknown): string => {
-    if (typeof value === 'string') return value;
-    if (Array.isArray(value)) return value.map(renderNode).filter(Boolean).join('');
+    if (typeof value === 'string') return sanitizeTraceUrl(value);
+    if (Array.isArray(value)) {
+      let out = '';
+      for (const item of value) {
+        const rendered = renderNode(item);
+        if (!rendered) continue;
+        const itemTag = String(asRecord(item)?.tag ?? '');
+        const isBlock = BLOCK_TAGS.has(itemTag);
+        if (out && isBlock && !out.endsWith('\n')) out += '\n';
+        out += rendered;
+        if (isBlock && !out.endsWith('\n')) out += '\n';
+      }
+      return out;
+    }
     const node = asRecord(value);
     if (!node) return '';
     const tag = String(node.tag ?? '');
+    if (SKIP_TAGS.has(tag)) return '';
     const property = asRecord(node.property);
-    if (tag === 'text' || tag === 'plain_text' || tag === 'markdown' || tag === 'code' || tag === 'code_block') {
-      const content = node.text ?? node.content ?? property?.content ?? property?.text;
-      if (content !== undefined && content !== null && String(content) !== '') return String(content);
+    if (tag === 'collapsible_panel') {
+      const header = asRecord(node.header ?? property?.header);
+      const headerProperty = asRecord(header?.property);
+      const headerTitle = renderNode(headerProperty?.title ?? header?.title).trim();
+      const headerSubtitle = renderNode(headerProperty?.subtitle ?? header?.subtitle).trim();
+      const panelElements = node.elements ?? property?.elements;
+      const body = (Array.isArray(panelElements)
+        ? panelElements.map(renderNode).map(item => item.trim()).filter(Boolean).join('\n')
+        : renderNode(panelElements)).trim();
+      return [headerTitle, headerSubtitle, body].filter(Boolean).join('\n');
+    }
+    if (tag === 'column_set') {
+      const columns = node.columns ?? property?.columns;
+      if (Array.isArray(columns)) {
+        return columns.map(renderNode).map(item => item.trim()).filter(Boolean).join('  ');
+      }
+      return renderNode(columns).trim();
+    }
+    if (tag === 'column') {
+      const columnElements = node.elements ?? property?.elements;
+      if (Array.isArray(columnElements)) {
+        return columnElements.map(renderNode).map(item => item.trim()).filter(Boolean).join('\n');
+      }
+      return renderNode(columnElements).trim();
+    }
+    if (tag === 'div') {
+      const text = renderNode(node.text ?? property?.text).trim();
+      const rawFields = node.fields ?? property?.fields;
+      const fields = Array.isArray(rawFields)
+        ? rawFields.map(field => renderNode(asRecord(field)?.text ?? field).trim()).filter(Boolean)
+        : [];
+      return [text, ...fields].filter(Boolean).join('\n');
+    }
+    if (tag === 'code' || tag === 'code_block') {
+      const direct = node.code ?? property?.code ?? node.text ?? node.content ?? property?.content ?? property?.text;
+      if (typeof direct === 'string' && direct !== '') return sanitizeTraceUrl(direct);
+      if (direct !== undefined && direct !== null) {
+        const rendered = renderNode(direct);
+        if (rendered) return rendered;
+      }
+      return renderNode(
+        node.contents ?? property?.contents ?? node.elements ?? property?.elements ?? node.children ?? property?.children ?? ''
+      );
+    }
+    if (tag === 'text' || tag === 'plain_text' || tag === 'lark_md' || tag === 'markdown') {
+      const direct = node.text ?? node.content ?? property?.content ?? property?.text;
+      if (typeof direct === 'string' && direct !== '') return sanitizeTraceUrl(direct);
+      if (direct !== undefined && direct !== null) {
+        const rendered = renderNode(direct);
+        if (rendered) return rendered;
+      }
+    }
+    if (tag === 'text_tag') {
+      return renderNode(node.text ?? property?.text ?? node.content ?? property?.content ?? node.elements ?? property?.elements ?? '');
+    }
+    if (tag === 'ul' || tag === 'ol' || tag === 'list') {
+      const items = node.items ?? property?.items ?? node.elements ?? property?.elements ?? node.children ?? property?.children;
+      if (Array.isArray(items)) {
+        return items.map(renderNode).map(item => item.trim()).filter(Boolean).join('\n');
+      }
+      return renderNode(items).trim();
     }
     if (tag === 'br') return '\n';
     if (tag === 'a') {
       const text = String(node.text ?? node.href ?? node.url ?? '');
-      const href = String(node.href ?? node.url ?? '');
+      const href = sanitizeTraceUrl(String(node.href ?? node.url ?? ''));
       return href && href !== text ? `${text} (${href})` : text;
     }
     if (tag === 'link') {
       const text = String(node.text ?? node.content ?? property?.content ?? '');
       const url = asRecord(property?.url);
-      const href = String(node.href ?? node.url ?? url?.url ?? '');
+      const href = sanitizeTraceUrl(String(node.href ?? node.url ?? url?.url ?? ''));
       return href && href !== text ? `${text} (${href})` : text;
     }
     if (tag === 'at') return `@${String(node.user_name ?? node.name ?? node.text ?? '')}`;
@@ -90,7 +181,9 @@ export async function parseLarkMessageContent(
       return addResource('file', node.file_key, node.file_name ?? node.name);
     }
     if (tag === 'emotion') return String(node.emoji_type ?? node.text ?? '[表情]');
-    return renderNode(node.children ?? node.elements ?? property?.children ?? property?.elements ?? node.content ?? node.text ?? property?.content ?? '');
+    return renderNode(
+      node.children ?? node.elements ?? property?.children ?? property?.elements ?? node.content ?? node.text ?? property?.content ?? property?.text ?? ''
+    );
   };
 
   if (messageType === 'post' || messageType === 'rich_text') {

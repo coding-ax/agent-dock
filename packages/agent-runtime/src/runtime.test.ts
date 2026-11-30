@@ -1629,4 +1629,54 @@ describe('会话名的三级回退', () => {
     unsubscribe();
     await h.runtime.shutdown(); h.repos.close();
   });
+
+  it('marks an active turn interrupted during shutdown() with interruptIntent daemon_restart instead of agent_cancelled', async () => {
+    const sendStarted = deferred();
+    const releaseSend = deferred();
+    const repos = createRepositories(':memory:');
+    let emit!: (event: any) => void;
+    const driver: AgentDriver = {
+      start: vi.fn(async () => {}),
+      send: vi.fn(async () => {
+        emit({ type: 'thinking', data: { text: '正在执行长任务' } });
+        sendStarted.resolve();
+        await releaseSend.promise;
+        emit({ type: 'completed', data: { stopReason: 'cancelled' } });
+      }),
+      interrupt: vi.fn(async () => {}),
+      resume: vi.fn(async () => {}),
+      stop: vi.fn(async () => { releaseSend.resolve(); }),
+      setModel: vi.fn(async () => {}),
+      setReasoningEffort: vi.fn(async () => {}),
+      setPermissionMode: vi.fn()
+    };
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+      driverFactory: (_configuredAgent, _p, onEvent) => { emit = onEvent; return driver; }
+    });
+    await runtime.initialize([agent]);
+    const session = await runtime.start({ agentId: 'mock' });
+    const turnEvents: any[] = [];
+    const unsubscribeTurn = runtime.onTurnEvent(event => turnEvents.push(event));
+
+    const sendPromise = runtime.send(session.id, '长任务').catch(() => undefined);
+    await sendStarted.promise;
+
+    await runtime.shutdown();
+    await sendPromise;
+    unsubscribeTurn();
+
+    const updatedSession = await runtime.getSession(session.id);
+    expect(updatedSession?.state).toBe('interrupted');
+    expect(updatedSession?.interruptIntent).toBe('daemon_restart');
+    expect(turnEvents).toContainEqual(expect.objectContaining({
+      kind: 'interrupted',
+      sessionId: session.id,
+      interruptIntent: 'daemon_restart'
+    }));
+    const events = await runtime.getEvents(session.id);
+    expect(events.some(e => e.type === 'error' && String((e.data as any)?.message ?? '').includes('守护进程重启'))).toBe(true);
+    expect(events.some(e => e.type === 'status' && (e.data as any)?.interruptIntent === 'daemon_restart')).toBe(true);
+    repos.close();
+  });
 });

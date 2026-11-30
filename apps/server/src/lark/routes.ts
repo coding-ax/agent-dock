@@ -17,13 +17,17 @@ import {
   buildLarkApiSourceBadge,
   buildLarkOriginSourceBadge,
   createLarkCardService,
+  createMainSessionRunningTasksProvider,
   ensureLarkCardUpdateMulti,
   LarkServiceError,
   larkConfigurationStatus,
+  resolveRunningTasksSafely,
   updateInteractiveCardWithRetry,
+  withLarkCardRunningTasks,
   withLarkCardSourceBadge,
   type LarkBotConfigInput,
   type LarkCardService,
+  type LarkRunningTasksProvider,
   type LarkSendInput,
   type LarkUpdateInput
 } from './service.js';
@@ -169,6 +173,8 @@ export interface LarkRoutesOptions {
   taskRecovery?: TaskRecoveryService;
   /** 注册主会话交接/自愈后刷新飞书内存路由缓存的回调。 */
   onHandoverCacheSyncReady?: (sync: (change: { fromSessionIds: readonly string[]; toSessionId: string; chatIds?: readonly string[] }) => void) => void;
+  /** 可选覆盖：主会话飞书卡片在途进行中任务提供者（未传时自动基于 `assistant` 构造）。 */
+  resolveRunningTasks?: LarkRunningTasksProvider;
 }
 
 type ReactionChatInfo = { webChatId?: string; name?: string; type?: 'p2p' | 'group' | 'topic' | 'unknown' };
@@ -296,6 +302,16 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   let service = options.service;
   const lineage = () => options.assistant?.lifecycle.lineage() ?? [];
   const kittenFor = (sessionId: string) => handoverKittenProfile(lineage(), sessionId);
+  const resolveRunningTasks: LarkRunningTasksProvider | undefined = options.resolveRunningTasks
+    ?? (options.assistant
+      ? createMainSessionRunningTasksProvider({
+          listTasks: () => options.assistant!.listTasks(),
+          getMainSessionId: () => options.assistant!.mainSessionId,
+          getSession: sessionId => typeof options.runtime?.getSession === 'function'
+            ? options.runtime.getSession(sessionId)
+            : undefined
+        })
+      : undefined);
   const listeningDisabled = options.listeningDisabled === true;
   const resolvedOutputPlugins = options.outputPlugins ?? options.askUserQuestion?.outputPlugins;
   const resolvedPluginRegistry = resolvedOutputPlugins?.registry ?? defaultOutputPluginRegistry;
@@ -310,6 +326,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
     larkPluginAdapters: resolvedPluginAdapters,
     turnTracker,
     getLineage: lineage,
+    resolveRunningTasks,
     env,
     fetcher,
     peerBotAuthorized: (appId, chatId, senderOpenId) => options.agentTools?.isConfiguredPeer(appId, chatId, senderOpenId) ?? Promise.resolve(false),
@@ -496,11 +513,16 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
           sourceBadge: answerBadge,
           locale
         };
+        const runningTasks = await resolveRunningTasksSafely(resolveRunningTasks, event.sessionId);
+        const rawAnsweredCard = adapter.buildAnsweredCard(cardInput);
+        const answeredCard = runningTasks.length
+          ? withLarkCardRunningTasks(rawAnsweredCard, runningTasks, { webBaseUrl: record.webBaseUrl, locale })
+          : rawAnsweredCard;
         const patchResult = await updateInteractiveCardWithRetry({
           service: botService,
           messageId: record.messageId,
           sourceBadge: answerBadge,
-          card: adapter.buildAnsweredCard(cardInput),
+          card: answeredCard,
           ...(adapter.buildAnsweredFallbackCard
             ? { fallbackCard: () => adapter.buildAnsweredFallbackCard!(cardInput) }
             : {}),
@@ -615,6 +637,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         resolveService: appId => resolveService(undefined, appId),
         log: app.log,
         getLineage: lineage,
+        resolveRunningTasks,
         outputPlugins: resolvedOutputPlugins,
         larkPluginAdapters: resolvedPluginAdapters
       })
@@ -623,7 +646,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
 
   app.addHook('onClose', async () => {
     unsubscribePluginInteraction?.();
-    turnSyncService?.close();
+    await turnSyncService?.close();
     clearFallbackCoordinator();
     listener.stop();
   });
@@ -1040,7 +1063,8 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
             resolvedPluginAdapters,
             turnTracker,
             DEFAULT_POST_CALLBACK_CARD_PATCH_DELAY_MS,
-            lineage
+            lineage,
+            resolveRunningTasks
           );
           fallbackCoordinators.set(botConfig.appId, coordinator);
         }
@@ -1177,7 +1201,14 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   });
   app.post<{ Body: LarkSendRequest }>('/api/lark/send', async (request, reply) => {
     const { bot, botAppId, ...input } = request.body ?? {};
-    try { return await (await resolveService(bot, botAppId)).send({ ...input, sourceBadge: input.sourceBadge ?? buildLarkApiSourceBadge() }); }
+    const runningTasks = input.runningTasks ?? (input.sessionId ? await resolveRunningTasksSafely(resolveRunningTasks, input.sessionId) : []);
+    try {
+      return await (await resolveService(bot, botAppId)).send({
+        ...input,
+        ...(runningTasks.length ? { runningTasks } : {}),
+        sourceBadge: input.sourceBadge ?? buildLarkApiSourceBadge()
+      });
+    }
     catch (error) {
       if (error instanceof LarkServiceError) return reply.code(error.statusCode).send({ error: { code: error.code, message: error.message } });
       throw error;
@@ -1185,7 +1216,14 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   });
   app.post<{ Body: LarkUpdateRequest }>('/api/lark/update', async (request, reply) => {
     const { bot, botAppId, ...input } = request.body ?? ({} as LarkUpdateRequest);
-    try { return await (await resolveService(bot, botAppId)).update({ ...(input as LarkUpdateInput), sourceBadge: input.sourceBadge ?? buildLarkApiSourceBadge() }); }
+    const runningTasks = input.runningTasks ?? (input.sessionId ? await resolveRunningTasksSafely(resolveRunningTasks, input.sessionId) : []);
+    try {
+      return await (await resolveService(bot, botAppId)).update({
+        ...(input as LarkUpdateInput),
+        ...(runningTasks.length ? { runningTasks } : {}),
+        sourceBadge: input.sourceBadge ?? buildLarkApiSourceBadge()
+      });
+    }
     catch (error) {
       if (error instanceof LarkServiceError) return reply.code(error.statusCode).send({ error: { code: error.code, message: error.message } });
       throw error;

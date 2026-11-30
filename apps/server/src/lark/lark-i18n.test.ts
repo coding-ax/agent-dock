@@ -92,6 +92,11 @@ describe('Lark cards & badges bilingual rendering (zh-CN & en-US)', () => {
     expect(json).toContain('1 steps');
     expect(json).toContain('Thinking');
     expect(CJK_RE.test(json), `English Lark Trace card leaked CJK: ${json}`).toBe(false);
+
+    const restartElements = renderLarkCardElements([], { traceLimit: 20 }, false, false, { interruptedByRestart: true });
+    const restartJson = JSON.stringify(buildLarkCard({ state: 'interrupted', taskId: '43', elapsedSeconds: 9, elements: restartElements }));
+    expect(restartJson).toContain('daemon restart');
+    expect(CJK_RE.test(restartJson), `English restart-interrupted card leaked CJK: ${restartJson}`).toBe(false);
   });
 
   it('renders AskUserQuestion, ConfirmAction, Declarative, and TaskRecovery cards cleanly in en-US and zh-CN', () => {
@@ -230,5 +235,31 @@ describe('Lark cards & badges bilingual rendering (zh-CN & en-US)', () => {
     const webTaskNameEn = formatSyncedTaskName('Check build status', webSourceEn, undefined, undefined, [], 'en-US');
     expect(webTaskNameEn).toBe('Q: Check build status');
     expect(CJK_RE.test(webTaskNameEn)).toBe(false);
+
+    // Queued card bilingual buttons: Steer (left) + Cancel (right)
+    const queuedEn: any = buildLarkCard({
+      state: 'queued',
+      taskId: 'q-en',
+      taskName: 'Queued check',
+      markdown: 'Queued, 1 task(s) ahead…',
+      locale: 'en-US'
+    });
+    const queuedEnJson = JSON.stringify(queuedEn);
+    expect(queuedEnJson).toContain('"content":"Steer"');
+    expect(queuedEnJson).toContain('"content":"Cancel"');
+    expect(queuedEnJson.indexOf('"content":"Steer"')).toBeLessThan(queuedEnJson.indexOf('"content":"Cancel"'));
+    expect(CJK_RE.test(queuedEnJson), `English queued card leaked CJK: ${queuedEnJson}`).toBe(false);
+
+    const queuedZh: any = buildLarkCard({
+      state: 'queued',
+      taskId: 'q-zh',
+      taskName: '排队测试',
+      markdown: '正在排队，前面还有 1 个任务…',
+      locale: 'zh-CN'
+    });
+    const queuedZhJson = JSON.stringify(queuedZh);
+    expect(queuedZhJson).toContain('"content":"引导"');
+    expect(queuedZhJson).toContain('"content":"取消"');
+    expect(queuedZhJson.indexOf('"content":"引导"')).toBeLessThan(queuedZhJson.indexOf('"content":"取消"'));
   });
 });

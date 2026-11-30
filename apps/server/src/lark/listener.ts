@@ -13,17 +13,26 @@ import { parseLarkMessageContent, type LarkMessageResource } from './message-con
 import {
   boundLarkCardElements,
   buildInteractionSourceLarkBadge,
+  buildLarkCard,
   buildLarkOriginSourceBadge,
   createLarkCardService,
   ensureLarkCardUpdateMulti,
+  formatLarkFontLines,
   larkIdentityPermissionHelp,
   LarkServiceError,
+  resolveRunningTasksSafely,
+  safeTruncateLarkMarkdown,
   updateInteractiveCardWithRetry,
+  withLarkCardRunningTasks,
   withLarkCardSourceBadge,
   type LarkCardActionButton,
+  type LarkCardInput,
   type LarkCardService,
   type LarkCardSourceBadge,
-  type LarkOriginBadgeVariant
+  type LarkCardState,
+  type LarkOriginBadgeVariant,
+  type LarkRunningTask,
+  type LarkRunningTasksProvider
 } from './service.js';
 import { clearSessionReplyMode, getSessionReplyMode, type AgentReplyMode } from './agent-tools.js';
 import { larkHandoverChannel, resolveInboundHandoverSession, resolveLineageActiveMainSession } from './handover-binding.js';
@@ -96,6 +105,7 @@ export interface LarkRuntime {
   getRecentEvents?(id: string, limit: number): Promise<AgentEvent[]>;
   interrupt(id: string): Promise<unknown>;
   cancelQueued?(id: string, taskId: string): Promise<unknown>;
+  steerQueued?(id: string, taskId: string): Promise<unknown>;
   archive?(id: string): Promise<unknown>;
   setRiskPolicy?(id: string, policy?: ToolRiskPolicy): Promise<unknown>;
   subscribe(sessionId: string, listener: (event: AgentEvent) => void): () => void;
@@ -175,7 +185,7 @@ type TraceEntry = { type: AgentEvent['type']; data: Record<string, any>; timesta
 type TraceGroup = { narratives: TraceEntry[]; actions: TraceEntry[] };
 type LarkCardElement = Record<string, any>;
 type LarkGroup = { sessionId?: string; sessionConfigKey?: string; /** 「托管给机器人」绑定到的目标会话：这个群只驱动它。 */ boundSessionId?: string; /** 会话级静态上下文已注入到哪条会话、内容签名是什么；相同就不再每轮重复注入。 */ staticPrompt?: { sessionId: string; signature: string }; tail: Promise<void> };
-type LarkTaskState = 'queued' | 'running' | 'interrupting' | 'interrupted' | 'completed' | 'failed';
+type LarkTaskState = 'queued' | 'steering' | 'running' | 'interrupting' | 'interrupted' | 'completed' | 'failed';
 type LarkTask = {
   id: string;
   group: LarkGroup;
@@ -187,11 +197,14 @@ type LarkTask = {
   events: AgentEvent[];
   lastSuccessfulElements?: LarkCardElement[];
   sessionId?: string;
+  sessionSource?: string;
   cardMessageId?: string;
   runtimeTaskId?: string;
   startedAt?: number;
   interruptRequested?: boolean;
   requestUpdate?: (state: 'queued' | 'running' | 'completed' | 'failed' | 'interrupted', completed?: boolean) => Promise<void>;
+  clearQueuedTimer?: () => void;
+  requestQueuedUpdate?: () => Promise<void>;
   retryable?: boolean;
   /** 递增的轮次编号，用于防止上一轮的终态回调覆盖重试后的新状态。 */
   turn: number;
@@ -683,6 +696,9 @@ function compactTrace(events: AgentEvent[]): TraceEntry[] {
     const role = data.role ?? 'assistant';
     if ((event.type === 'text' || event.type === 'thinking') && previous?.type === event.type && (previous.data.role ?? 'assistant') === role) {
       previous.data.text = `${previous.data.text ?? ''}${data.text ?? ''}`;
+      previous.data.startedAt = previous.data.startedAt ?? previous.timestamp;
+      previous.data.completedAt = event.timestamp;
+      previous.timestamp = event.timestamp;
       continue;
     }
     if ((event.type === 'tool_call' || event.type === 'tool_result') && data.id) {
@@ -708,6 +724,10 @@ function compactTrace(events: AgentEvent[]): TraceEntry[] {
         ...(/completed|failed|error|cancelled|rejected/.test(String(data.status ?? '').toLowerCase()) || event.type === 'tool_result' ? { completedAt: data.completedAt ?? event.timestamp } : {})
       };
       existing.timestamp = event.timestamp;
+      continue;
+    }
+    if (event.type === 'text' || event.type === 'thinking') {
+      result.push({ type: event.type, data: { ...data, startedAt: data.startedAt ?? event.timestamp }, timestamp: event.timestamp });
       continue;
     }
     result.push({ type: event.type, data: { ...data }, timestamp: event.timestamp });
@@ -1097,18 +1117,27 @@ const groupDescription = (group: TraceGroup, locale: Locale = getActiveServerLoc
   return narrative ? tShared(locale, 'lark.card.thinkingTitle') : tShared(locale, 'lark.card.executionTitle');
 };
 
-const groupPanel = (group: TraceGroup, index: number, terminal = false, locale: Locale = getActiveServerLocale()): LarkCardElement => {
+const groupPanel = (
+  group: TraceGroup,
+  index: number,
+  terminal = false,
+  locale: Locale = getActiveServerLocale(),
+  options: { isLastGroup?: boolean; nextTimestamp?: string } = {}
+): LarkCardElement => {
   const visibleActions = group.actions;
   const tools = visibleActions.filter(entry => entry.type === 'tool_call' || entry.type === 'tool_result');
   const statuses = tools.map(entry => toolPresentation(entry, locale));
   const failedCount = statuses.filter(item => item.statusKind === 'failed').length;
   const succeededCount = statuses.filter(item => item.statusKind === 'completed').length;
+  const hasRunningTool = statuses.some(item => item.statusKind === 'running');
   const hasErrorEvent = visibleActions.some(entry => entry.type === 'error');
+  const isLastGroup = options.isLastGroup !== false;
+  const groupRunning = !hasErrorEvent && failedCount === 0 && (hasRunningTool || (!tools.length && !terminal && isLastGroup));
   const status = hasErrorEvent || (failedCount > 0 && succeededCount > 0)
     ? { label: tShared(locale, 'lark.card.status.partialFailed'), color: 'trace_failure' }
     : failedCount > 0 ? { label: tShared(locale, 'lark.card.status.failed'), color: 'trace_failure' }
-    : statuses.some(item => item.statusKind === 'running') ? { label: tShared(locale, 'lark.card.status.running'), color: 'trace_running' }
-      : tools.length ? { label: tShared(locale, 'lark.card.status.completed'), color: 'green' } : terminal ? { label: tShared(locale, 'lark.card.status.completed'), color: 'green' } : { label: tShared(locale, 'lark.card.status.running'), color: 'trace_running' };
+    : groupRunning ? { label: tShared(locale, 'lark.card.status.running'), color: 'trace_running' }
+      : { label: tShared(locale, 'lark.card.status.completed'), color: 'green' };
   const thinkingEntries = group.narratives.filter(entry => entry.type === 'thinking' && String(entry.data.text ?? '').trim());
   const actionElements = visibleActions.flatMap((entry, actionIndex): LarkCardElement[] => {
     if (entry.type === 'tool_call' || entry.type === 'tool_result') return [toolPanel(entry, `${index}_${actionIndex}`, locale)];
@@ -1120,7 +1149,16 @@ const groupPanel = (group: TraceGroup, index: number, terminal = false, locale: 
   const preview = escapeCardInline(truncateInline(groupDescription(group, locale), 92));
   const first = group.narratives[0] ?? group.actions[0];
   const last = group.actions.at(-1) ?? group.narratives.at(-1);
-  const elapsed = traceElapsed(first?.data.startedAt ?? first?.timestamp, last?.data.completedAt ?? last?.timestamp);
+  const startTimestamp = first?.data.startedAt ?? first?.timestamp;
+  const rawEndTimestamp = last?.data.completedAt ?? last?.timestamp;
+  // 纯思考阶段（单块或已合并块）在完成后优先参考下一阶段/最终回复时间戳计算真实思考时长，
+  // 进行中的最后一个阶段传 undefined 让耗时随心跳实时增长，避免永远卡在 1ms。
+  const endTimestamp = groupRunning
+    ? undefined
+    : (!tools.length && options.nextTimestamp && (!rawEndTimestamp || Date.parse(options.nextTimestamp) > Date.parse(rawEndTimestamp))
+        ? options.nextTimestamp
+        : rawEndTimestamp);
+  const elapsed = traceElapsed(startTimestamp, endTimestamp);
   const elapsedSuffix = elapsed ? `　<font color='grey'>${elapsed}</font>` : '';
   const stateSuffix = `　<font color='${status.color}'>● ${status.label}</font>`;
   const countParts = [thinkingEntries.length ? tShared(locale, 'lark.card.count.thinking', { count: thinkingEntries.length }) : '', tools.length ? tShared(locale, 'lark.card.count.tools', { count: tools.length }) : ''].filter(Boolean);
@@ -1130,7 +1168,12 @@ const groupPanel = (group: TraceGroup, index: number, terminal = false, locale: 
     icon: { tag: 'standard_icon', token: 'setting_outlined', color: 'grey' }
   }] : [];
   const thinkingElements: LarkCardElement[] = thinkingEntries.map(entry => ({
-    tag: 'markdown', content: `**${tShared(locale, 'lark.card.thinkingTitle')}**　<font color='grey'>${truncate(entry.data.text, 500)}</font>`, text_size: 'notation', margin: '0px 0px 2px 20px',
+    tag: 'markdown',
+    content: formatLarkFontLines(truncate(entry.data.text, 500), 'grey', {
+      prefix: `**${tShared(locale, 'lark.card.thinkingTitle')}**　`
+    }),
+    text_size: 'notation',
+    margin: '0px 0px 2px 20px',
     icon: { tag: 'standard_icon', token: 'mindnote_outlined', color: 'grey' }
   }));
   return {
@@ -1161,6 +1204,67 @@ const extractFinalText = (events: AgentEvent[]): string => {
   return finalMessage ? truncate(finalMessage.data.text, 6_000) : '';
 };
 
+export function formatLarkCardTaskName(
+  prompt: string,
+  regexTrigger?: { ruleName: string; messagePreview: string }
+): string {
+  if (regexTrigger) {
+    return `[${regexTrigger.ruleName}] ${regexTrigger.messagePreview}`.replace(/\s+/g, ' ').trim().slice(0, 80);
+  }
+  const currentMarker = '==== 当前消息 ====';
+  const markerIdx = prompt.indexOf(currentMarker);
+  const candidate = markerIdx >= 0
+    ? prompt.slice(markerIdx + currentMarker.length).trim()
+    : prompt.trim();
+  return (candidate || prompt).replace(/\s+/g, ' ').trim().slice(0, 80);
+}
+
+export function isDaemonRestartInterruptedEvents(
+  events: readonly AgentEvent[],
+  session?: Pick<Session, 'state' | 'interruptIntent'>
+): boolean {
+  if (session?.interruptIntent === 'daemon_restart') return true;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]!;
+    const data = event.data && typeof event.data === 'object' ? event.data as Record<string, unknown> : undefined;
+    if (event.type === 'status' && data?.interruptIntent === 'daemon_restart') return true;
+    if (event.type === 'error' && typeof data?.message === 'string' && data.message.includes('守护进程重启')) return true;
+  }
+  return false;
+}
+
+/**
+ * 仅在指定 taskId 所属轮次（包含紧随其终态 task 事件之后、下一轮开始之前的 status/error 事件）内，
+ * 判定该轮是否因 daemon 重启而中断，避免跨轮次误判。
+ */
+export function isTaskInterruptedByDaemonRestart(
+  sessionEvents: readonly AgentEvent[],
+  taskId: string,
+  session?: Pick<Session, 'state' | 'interruptIntent'>
+): boolean {
+  const taskRecord = (event: AgentEvent) => event.type === 'task' ? (event.data as any)?.task : undefined;
+  const promptIndex = sessionEvents.findIndex(event => event.type === 'text' && (event.data as any)?.role === 'user' && (event.data as any)?.taskId === taskId);
+  const anchor = promptIndex >= 0 ? promptIndex : sessionEvents.findIndex(event => taskRecord(event)?.id === taskId);
+  if (anchor < 0) return session?.interruptIntent === 'daemon_restart';
+  let end = sessionEvents.length;
+  for (let i = anchor + 1; i < sessionEvents.length; i++) {
+    const ev = sessionEvents[i]!;
+    if (ev.type === 'text' && (ev.data as any)?.role === 'user' && (ev.data as any)?.taskId && (ev.data as any).taskId !== taskId) {
+      end = i;
+      break;
+    }
+    const rec = taskRecord(ev);
+    if (rec?.id && rec.id !== taskId) {
+      end = i;
+      break;
+    }
+  }
+  const turnSlice = sessionEvents.slice(anchor, end);
+  if (turnSlice.some(ev => ev.type === 'status' && (ev.data as any)?.interruptIntent === 'user')) return false;
+  if (isDaemonRestartInterruptedEvents(turnSlice)) return true;
+  return end === sessionEvents.length && session?.interruptIntent === 'daemon_restart';
+}
+
 export function renderLarkCardElements(
   events: AgentEvent[],
   config: Pick<StoredLarkConfig, 'traceLimit'>,
@@ -1172,6 +1276,7 @@ export function renderLarkCardElements(
     enabledOutputPluginIds?: ReadonlySet<string>;
     larkPluginAdapters?: LarkOutputPluginAdapterRegistry;
     locale?: Locale;
+    interruptedByRestart?: boolean;
   }
 ): LarkCardElement[] {
   const locale = options?.locale ?? getActiveServerLocale();
@@ -1196,12 +1301,12 @@ export function renderLarkCardElements(
         ?? adapter?.trailingHintMarkdown
         ?? `<font color='grey'>${tShared(locale, 'lark.ask.trailingHint')}</font>`;
       finalText = extracted.proseText
-        ? `${truncate(degradeRichMarkdownForLark(extracted.proseText, locale), 5_800)}\n\n${hintMd}`
+        ? `${safeTruncateLarkMarkdown(degradeRichMarkdownForLark(extracted.proseText, locale), 5_800, '\n…（内容过长，已截断）')}\n\n${hintMd}`
         : plugin?.capabilities.interactive === false
           ? tShared(locale, 'lark.declarative.trailingInfoFallback', { name: plugin.name })
           : tShared(locale, 'lark.ask.trailingFallback');
     } else {
-      finalText = truncate(degradeRichMarkdownForLark(rawText, locale), 6_000);
+      finalText = safeTruncateLarkMarkdown(degradeRichMarkdownForLark(rawText, locale), 6_000, '\n…（内容过长，已截断）');
     }
   }
   let activityEntries = finalMessage ? entries.filter(entry => entry !== finalMessage) : entries;
@@ -1242,13 +1347,30 @@ export function renderLarkCardElements(
   if (compensation) {
     elements.push({ tag: 'markdown', content: `<font color='orange'>${tShared(locale, 'lark.card.compensation')}</font>`, text_size: 'notation', margin: '0px 0px 8px 0px' });
   }
+  if (options?.interruptedByRestart) {
+    elements.push({
+      tag: 'markdown',
+      element_id: 'agentdock_restart_interrupted',
+      content: `<font color='orange'>${tShared(locale, 'lark.card.interruptedByRestart')}</font>`,
+      text_size: 'notation',
+      margin: '0px 0px 8px 0px'
+    });
+  }
   if (finalText) {
     elements.push({ tag: 'markdown', element_id: 'final_output', content: completed ? finalText : `**${tShared(locale, 'lark.card.currentProgress')}**\n\n${finalText}`, text_align: 'left', text_size: 'normal_v2', margin: '0px' });
   } else if (completed) {
     elements.push({ tag: 'markdown', content: `<font color='orange'>${tShared(locale, 'lark.card.noFinalOutput')}</font>`, text_size: 'notation', margin: '0px' });
   }
   if (groups.length) {
-    elements.push(...groups.map((group, index) => groupPanel(group, index, completed, locale)));
+    elements.push(...groups.map((group, index) => {
+      const nextGroup = groups[index + 1];
+      const nextEntry = nextGroup ? (nextGroup.narratives[0] ?? nextGroup.actions[0]) : finalMessage;
+      const nextTimestamp = nextEntry?.data.startedAt ?? nextEntry?.timestamp;
+      return groupPanel(group, index, completed || Boolean(options?.interruptedByRestart), locale, {
+        isLastGroup: index === groups.length - 1,
+        ...(nextTimestamp ? { nextTimestamp } : {})
+      });
+    }));
   }
   if (!elements.length) elements.push({ tag: 'markdown', content: tShared(locale, 'lark.card.thinkingPlaceholder'), text_size: 'normal', margin: '0px' });
   return elements;
@@ -1310,8 +1432,17 @@ export class LarkMessageCoordinator {
     private readonly larkPluginAdapters: LarkOutputPluginAdapterRegistry = defaultLarkOutputPluginAdapterRegistry,
     private readonly turnTracker?: LarkTurnTracker,
     private readonly postCallbackCardPatchDelayMs: number = DEFAULT_POST_CALLBACK_CARD_PATCH_DELAY_MS,
-    private readonly getLineage?: () => HandoverCatLike[]
+    private readonly getLineage?: () => HandoverCatLike[],
+    private readonly resolveRunningTasks?: LarkRunningTasksProvider
   ) {}
+
+  private async runningTasksFor(sessionId?: string, sessionSource?: string): Promise<readonly LarkRunningTask[]> {
+    return resolveRunningTasksSafely(
+      this.resolveRunningTasks,
+      sessionId,
+      sessionSource ? { sessionSource } : undefined
+    );
+  }
 
   /**
    * 主会话交接迁移、回滚或存量自愈后同步刷新内存中的托管群路由缓存：
@@ -1448,7 +1579,9 @@ export class LarkMessageCoordinator {
     pluginId: string;
     spec: unknown;
     sourceBadge?: LarkCardSourceBadge;
+    sessionSource?: string;
   }): Promise<PersistedLarkOutputPluginCard | undefined> {
+    const runningTasks = await this.runningTasksFor(input.sessionId, input.sessionSource);
     return dispatchLarkOutputPluginCard({
       pluginRegistry: this.resolvedPluginRegistry,
       larkPluginAdapters: this.larkPluginAdapters,
@@ -1485,7 +1618,8 @@ export class LarkMessageCoordinator {
       webBaseUrl: input.config.webBaseUrl,
       pluginId: input.pluginId,
       spec: input.spec,
-      ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {})
+      ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
+      ...(runningTasks.length ? { runningTasks } : {})
     });
   }
 
@@ -1719,9 +1853,7 @@ export class LarkMessageCoordinator {
 
   private async saveCardTask(task: LarkTask, state = task.state) {
     if (!this.cardMappings || !task.sessionId || !task.cardMessageId || !task.startedAt) return;
-    const cardTaskName = task.regexTrigger
-      ? `[${task.regexTrigger.ruleName}] ${task.regexTrigger.messagePreview}`.slice(0, 80)
-      : task.prompt.slice(0, 80);
+    const cardTaskName = task.taskDisplayName ?? formatLarkCardTaskName(task.prompt, task.regexTrigger);
     const forceMainFromThread = task.regexTrigger?.replyMode === 'main' && Boolean(task.event.threadId?.trim());
     const badgeVariant = this.larkOriginBadgeVariantForTask(task);
     const extra: PersistedLarkCardTask = {
@@ -1775,12 +1907,21 @@ export class LarkMessageCoordinator {
       const events = eventsForRuntimeTask(sessionEvents, runtimeTask.id);
       if (state === 'completed' && hasUnresolvedToolCalls(events)) state = 'failed';
       const completed = state === 'completed';
+      const sessionRecord = state === 'interrupted' && typeof this.runtime.getSession === 'function'
+        ? await this.runtime.getSession(mapping.sessionId).catch(() => undefined)
+        : undefined;
+      const interruptedByRestart = state === 'interrupted'
+        && isTaskInterruptedByDaemonRestart(sessionEvents, runtimeTask.id, sessionRecord);
       const elapsedSeconds = Math.max(0, (Date.parse(runtimeTask.updatedAt) - persisted.started_at) / 1_000);
       let updated = false;
       let lastError: unknown;
       let contentRejected = false;
-      const currentElements = boundLarkCardElements(renderLarkCardElements(events, config, completed));
+      const currentElements = boundLarkCardElements(renderLarkCardElements(events, config, completed, false, {
+        ...(interruptedByRestart ? { interruptedByRestart: true } : {})
+      }));
       const reconcileSourceBadge = buildLarkOriginSourceBadge(undefined, persisted.badge_variant ?? 'default');
+      const reconcileRunningTasks = await this.runningTasksFor(mapping.sessionId, sessionRecord?.source);
+      const reconcileRunningTasksOpt = reconcileRunningTasks.length ? { runningTasks: reconcileRunningTasks } : {};
       let deliveredElements = currentElements;
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
@@ -1793,6 +1934,7 @@ export class LarkMessageCoordinator {
             elapsedSeconds,
             sessionId: mapping.sessionId,
             ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}),
+            ...reconcileRunningTasksOpt,
             elements: currentElements
           });
           updated = true;
@@ -1818,6 +1960,7 @@ export class LarkMessageCoordinator {
             elapsedSeconds,
             sessionId: mapping.sessionId,
             ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}),
+            ...reconcileRunningTasksOpt,
             elements: patchedElements
           });
           updated = true;
@@ -1848,7 +1991,9 @@ export class LarkMessageCoordinator {
         try {
           const replacementElements = contentRejected
             ? patchRejectedCardDelta(persisted.last_successful_elements, currentElements)
-            : boundLarkCardElements(renderLarkCardElements(events, config, completed, true));
+            : boundLarkCardElements(renderLarkCardElements(events, config, completed, true, {
+                ...(interruptedByRestart ? { interruptedByRestart: true } : {})
+              }));
           const replacement = await sendPersistedTaskCard(this.service, persisted, {
             state,
             sourceBadge: reconcileSourceBadge,
@@ -1857,6 +2002,7 @@ export class LarkMessageCoordinator {
             elapsedSeconds,
             sessionId: mapping.sessionId,
             ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}),
+            ...reconcileRunningTasksOpt,
             elements: replacementElements,
             idempotencyKey: `reconcile_${persisted.card_message_id}_${state}`.slice(0, 50)
           }, this.log);
@@ -1874,6 +2020,7 @@ export class LarkMessageCoordinator {
                 elapsedSeconds,
                 sessionId: mapping.sessionId,
                 ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}),
+                ...reconcileRunningTasksOpt,
                 elements: patchedElements,
                 idempotencyKey: `reconcile_safe_${persisted.card_message_id}_${state}`.slice(0, 50)
               }, this.log);
@@ -2434,6 +2581,111 @@ export class LarkMessageCoordinator {
     });
   }
 
+  /**
+   * 校验卡片回调归属：防止跨群、跨消息或跨会话的错配/伪造回调触发排队引导、取消或中断。
+   * 当回调显式携带 openChatId / openMessageId / session_id / chat_id 时，必须与目标任务一致。
+   */
+  private validateTaskActionOwnership(
+    task: LarkTask,
+    parsed: Record<string, unknown>,
+    context?: LarkCardActionContext
+  ): boolean {
+    const openChatId = context?.openChatId?.trim();
+    if (openChatId && task.event.chatId && openChatId !== task.event.chatId) return false;
+    const openMessageId = context?.openMessageId?.trim();
+    if (openMessageId && task.cardMessageId && openMessageId !== task.cardMessageId) return false;
+    const payloadSessionId = String(parsed.session_id ?? parsed.sessionId ?? '').trim();
+    if (payloadSessionId && task.sessionId && payloadSessionId !== task.sessionId) return false;
+    const payloadChatId = String(parsed.chat_id ?? parsed.chatId ?? '').trim();
+    if (payloadChatId && task.event.chatId && payloadChatId !== task.event.chatId) return false;
+    return true;
+  }
+
+  /** 构造任务卡片回调同步返回与异步兜底 PATCH 共用的 Schema 2.0 卡片输入。 */
+  private buildTaskActionCardInput(
+    task: LarkTask,
+    options: {
+      state: LarkCardState;
+      locale: Locale;
+      markdown?: string;
+      elements?: LarkCardElement[];
+      actions?: LarkCardActionButton[];
+      runningTasks?: readonly LarkRunningTask[];
+    }
+  ): LarkCardInput {
+    const taskName = task.taskDisplayName ?? formatLarkCardTaskName(task.prompt, task.regexTrigger);
+    const sourceBadge = buildLarkOriginSourceBadge(options.locale, this.larkOriginBadgeVariantForTask(task));
+    const elapsedSeconds = task.startedAt ? Math.max(0, (Date.now() - task.startedAt) / 1_000) : 0;
+    return {
+      state: options.state,
+      sourceBadge,
+      taskId: task.id,
+      taskName,
+      elapsedSeconds,
+      ...(task.sessionId ? { sessionId: task.sessionId } : {}),
+      ...(task.config.webBaseUrl ? { webBaseUrl: task.config.webBaseUrl } : {}),
+      ...(options.elements?.length ? { elements: options.elements } : options.markdown !== undefined ? { markdown: options.markdown } : {}),
+      ...(options.actions !== undefined ? { actions: options.actions } : {}),
+      ...(task.retryable === false ? { retryable: false } : {}),
+      ...(options.runningTasks?.length ? { runningTasks: options.runningTasks } : {}),
+      locale: options.locale
+    };
+  }
+
+  /**
+   * 卡片回调返回后的延迟兜底 PATCH：
+   * 遵循 Schema 2.0 锁卡规范（先在 card.action.trigger 同步返回锁定卡，延迟后再异步 PATCH 兜底）；
+   * 触发前再次校验任务仍处于预期状态，绝不覆盖已经推进到 running/终态的新卡片。
+   */
+  private schedulePostCallbackTaskCardPatch(
+    task: LarkTask,
+    expectedStates: ReadonlySet<LarkTaskState>,
+    cardInput: LarkCardInput
+  ): void {
+    if (this.stopped || !task.cardMessageId) return;
+    const targetMessageId = task.cardMessageId;
+    const runPatch = async () => {
+      if (this.stopped || !expectedStates.has(task.state) || task.cardMessageId !== targetMessageId) return;
+      if (typeof this.service.updateInteractiveCard === 'function') {
+        const card = ensureLarkCardUpdateMulti(buildLarkCard(cardInput));
+        const patchResult = await updateInteractiveCardWithRetry({
+          service: this.service,
+          messageId: targetMessageId,
+          card,
+          ...(cardInput.sourceBadge ? { sourceBadge: cardInput.sourceBadge } : {}),
+          onRetryWarning: details => {
+            this.log.warn(
+              { ...details, taskId: task.id, sessionId: task.sessionId, messageId: targetMessageId },
+              '飞书任务卡片回调锁定异步兜底 PATCH 遇到瞬态错误，准备重试'
+            );
+          }
+        });
+        if (!patchResult.ok) {
+          this.log.warn(
+            { error: patchResult.error, ...patchResult.telemetry, taskId: task.id, sessionId: task.sessionId, messageId: targetMessageId },
+            '更新飞书任务卡片回调锁定状态失败'
+          );
+        }
+        return;
+      }
+      if (typeof this.service.update === 'function') {
+        try {
+          await this.service.update({ messageId: targetMessageId, ...cardInput });
+        } catch (error) {
+          this.log.warn({ error, taskId: task.id, sessionId: task.sessionId, messageId: targetMessageId }, '更新飞书任务卡片回调锁定状态失败');
+        }
+      }
+    };
+
+    const delayMs = Math.max(0, this.postCallbackCardPatchDelayMs);
+    const timer = setTimeout(() => {
+      this.postCallbackTimers.delete(timer);
+      void runPatch();
+    }, delayMs);
+    timer.unref?.();
+    this.postCallbackTimers.add(timer);
+  }
+
   async handleAction(value: unknown, operatorOpenId?: string, context?: LarkCardActionContext): Promise<LarkCardActionResult> {
     const locale = getActiveServerLocale();
     let parsed = value;
@@ -2450,11 +2702,15 @@ export class LarkMessageCoordinator {
     if (!task) return { type: 'warning', content: tShared(locale, 'lark.action.warning.taskExpired') };
 
     // 访问权限：操作人必须在机器人白名单中，与「谁可以使用 Agent」的配置一致。
-    // 白名单内的成员均可取消 / 中断 / 重试任意任务，不再限制为任务发起人本人，
+    // 白名单内的成员均可引导 / 取消 / 中断 / 重试任意任务，不再限制为任务发起人本人，
     // 避免 AI 协作链（上游 AI 触发下游 AI 任务）中人类无法干预的问题。
     const allowed = await this.isOperatorAllowed(task.config, operatorOpenId, task.event.chatId);
     if (!allowed) {
       return { type: 'warning', content: tShared(locale, 'lark.action.warning.notAllowed') };
+    }
+
+    if (!this.validateTaskActionOwnership(task, parsed as Record<string, unknown>, context)) {
+      return { type: 'warning', content: tShared(locale, 'lark.action.warning.cardMismatch') };
     }
 
     // 会话/ACP 已失效时的自愈出口：归档旧会话并放掉 group 绑定，
@@ -2476,11 +2732,163 @@ export class LarkMessageCoordinator {
       return { type: 'success', content: tShared(locale, 'lark.action.success.archiveReopened') };
     }
 
+    // 排队引导（Steer）：与 Web 端「立即发送」语义一致——将本排队任务置顶并打断当前运行轮次，立即优先执行。
+    if (action === 'steer') {
+      const runningTasks = await this.runningTasksFor(task.sessionId, task.sessionSource);
+      if (task.state === 'steering') {
+        const lockInput = this.buildTaskActionCardInput(task, {
+          state: 'queued',
+          locale,
+          actions: [],
+          markdown: tShared(locale, 'lark.card.steeringInProgress'),
+          runningTasks
+        });
+        return {
+          type: 'info',
+          content: tShared(locale, 'lark.action.info.alreadySteering'),
+          card: ensureLarkCardUpdateMulti(buildLarkCard(lockInput))
+        };
+      }
+      if (task.state === 'running') {
+        const runningInput = this.buildTaskActionCardInput(task, {
+          state: 'running',
+          locale,
+          ...(task.lastSuccessfulElements?.length
+            ? { elements: task.lastSuccessfulElements }
+            : { markdown: tShared(locale, 'lark.card.thinkingPlaceholder') }),
+          runningTasks
+        });
+        return {
+          type: 'info',
+          content: tShared(locale, 'lark.action.info.steerAlreadyRunning'),
+          card: ensureLarkCardUpdateMulti(buildLarkCard(runningInput))
+        };
+      }
+      if (task.state === 'completed') {
+        const completedInput = this.buildTaskActionCardInput(task, {
+          state: 'completed',
+          locale,
+          ...(task.lastSuccessfulElements?.length ? { elements: task.lastSuccessfulElements } : {}),
+          runningTasks
+        });
+        return {
+          type: 'info',
+          content: tShared(locale, 'lark.action.info.steerAlreadyCompleted'),
+          card: ensureLarkCardUpdateMulti(buildLarkCard(completedInput))
+        };
+      }
+      if (task.state === 'interrupting') {
+        const cancellingInput = this.buildTaskActionCardInput(task, {
+          state: 'interrupted',
+          locale,
+          actions: [],
+          markdown: tShared(locale, 'lark.card.cancellingQueuedInProgress'),
+          runningTasks
+        });
+        return {
+          type: 'warning',
+          content: tShared(locale, 'lark.action.warning.notQueued'),
+          card: ensureLarkCardUpdateMulti(buildLarkCard(cancellingInput))
+        };
+      }
+      if (task.state === 'interrupted') {
+        const interruptedInput = this.buildTaskActionCardInput(task, {
+          state: 'interrupted',
+          locale,
+          ...(task.lastSuccessfulElements?.length
+            ? { elements: task.lastSuccessfulElements }
+            : { markdown: tShared(locale, 'lark.action.warning.steerCancelled') }),
+          runningTasks
+        });
+        return {
+          type: 'warning',
+          content: tShared(locale, 'lark.action.warning.steerCancelled'),
+          card: ensureLarkCardUpdateMulti(buildLarkCard(interruptedInput))
+        };
+      }
+      if (task.state !== 'queued') {
+        const reopenActions = this.sessionReopenActions(task, task.state);
+        const failedInput = this.buildTaskActionCardInput(task, {
+          state: 'failed',
+          locale,
+          ...(reopenActions
+            ? { elements: boundLarkCardElements(this.sessionReopenElements(), locale), actions: reopenActions }
+            : task.lastSuccessfulElements?.length
+              ? { elements: task.lastSuccessfulElements }
+              : { markdown: task.failureReason || tShared(locale, 'lark.card.error.fallback') }),
+          runningTasks
+        });
+        return {
+          type: 'warning',
+          content: tShared(locale, 'lark.action.warning.notQueued'),
+          card: ensureLarkCardUpdateMulti(buildLarkCard(failedInput))
+        };
+      }
+      if (!task.sessionId || !task.runtimeTaskId || !this.runtime.steerQueued) {
+        return { type: 'warning', content: tShared(locale, 'lark.action.warning.steerQueuedUnsupported') };
+      }
+
+      task.state = 'steering';
+      task.clearQueuedTimer?.();
+      const sessionId = task.sessionId;
+      const runtimeTaskId = task.runtimeTaskId;
+      const steerQueued = this.runtime.steerQueued.bind(this.runtime);
+      const lockInput = this.buildTaskActionCardInput(task, {
+        state: 'queued',
+        locale,
+        actions: [],
+        markdown: tShared(locale, 'lark.card.steeringInProgress'),
+        runningTasks
+      });
+      const lockCard = ensureLarkCardUpdateMulti(buildLarkCard(lockInput));
+      this.schedulePostCallbackTaskCardPatch(task, new Set(['steering']), lockInput);
+
+      void (async () => {
+        try {
+          await steerQueued(sessionId, runtimeTaskId);
+          // 成功后 runtime.scheduleQueue 会派发该任务并推送 status='running' 事件，
+          // 由 runTurn 订阅回调自动把卡片切换至运行流式态。
+        } catch (error) {
+          // 等待期间若任务已由事件流推进到 running 或终态，绝不回退状态、不覆盖已收口内容。
+          if (task.state !== 'steering') return;
+          const currentRuntimeTask = await this.runtime.getTasks?.(sessionId)
+            .then(list => list.find(item => item.id === runtimeTaskId))
+            .catch(() => undefined);
+          if (task.state !== 'steering') return;
+          if (currentRuntimeTask && currentRuntimeTask.status !== 'queued') {
+            if (currentRuntimeTask.status === 'running') {
+              task.state = 'running';
+              await task.requestUpdate?.('running', false).catch(() => undefined);
+            } else {
+              const terminalState: 'completed' | 'failed' | 'interrupted' = currentRuntimeTask.status === 'completed'
+                ? 'completed'
+                : currentRuntimeTask.status === 'failed'
+                  ? 'failed'
+                  : 'interrupted';
+              task.state = terminalState;
+              await task.requestUpdate?.(terminalState, terminalState === 'completed').catch(() => undefined);
+            }
+            return;
+          }
+          task.state = 'queued';
+          this.log.warn({ error, taskId, sessionId, runtimeTaskId }, '引导飞书排队任务失败');
+          this.pushTaskError(task, tShared(getActiveServerLocale(), 'lark.action.error.steerQueuedFailed', { message: error instanceof Error ? error.message : String(error) }));
+          await task.requestUpdate?.('queued', false).catch(() => undefined);
+        }
+      })();
+      return {
+        type: 'success',
+        content: tShared(locale, 'lark.action.success.steeringQueued'),
+        card: lockCard
+      };
+    }
+
     // 旧版排队卡片会发 interrupt，仍按安全的单轮次取消处理，不中断当前运行任务。
     if (action === 'cancel' || (action === 'interrupt' && task.state === 'queued')) {
       if (task.state !== 'queued') return { type: 'warning', content: tShared(locale, 'lark.action.warning.notQueued') };
       if (!task.sessionId || !task.runtimeTaskId || !this.runtime.cancelQueued) return { type: 'warning', content: tShared(locale, 'lark.action.warning.cancelQueuedUnsupported') };
       task.state = 'interrupting';
+      task.clearQueuedTimer?.();
       const sessionId = task.sessionId;
       const runtimeTaskId = task.runtimeTaskId;
       const cancelQueued = this.runtime.cancelQueued.bind(this.runtime);
@@ -2632,11 +3040,11 @@ export class LarkMessageCoordinator {
     const webBaseUrl = record.webBaseUrl ?? botConfig.webBaseUrl;
     const isAsk = plugin.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID;
 
-    const buildAnsweredCardBundle = (payload: unknown): {
+    const buildAnsweredCardBundle = async (payload: unknown): Promise<{
       card: Record<string, unknown>;
       badge: LarkCardSourceBadge;
       fallbackCard?: () => Record<string, unknown>;
-    } | undefined => {
+    } | undefined> => {
       if (!adapter.buildAnsweredCard) return undefined;
       const p = payload && typeof payload === 'object' ? payload as Record<string, unknown> : undefined;
       const answerSource = p?.source === 'web' || p?.source === 'lark' || p?.source === 'assistant' ? p.source : 'lark';
@@ -2658,9 +3066,13 @@ export class LarkMessageCoordinator {
         sourceBadge: answerBadge,
         locale
       };
-      const card = ensureLarkCardUpdateMulti(
+      const runningTasks = await this.runningTasksFor(record.sessionId);
+      const baseCard = ensureLarkCardUpdateMulti(
         withLarkCardSourceBadge(adapter.buildAnsweredCard(cardInput), answerBadge)
       );
+      const card = runningTasks.length
+        ? withLarkCardRunningTasks(baseCard, runningTasks, { webBaseUrl, locale })
+        : baseCard;
       const fallbackCard = adapter.buildAnsweredFallbackCard
         ? () => ensureLarkCardUpdateMulti(
             withLarkCardSourceBadge(adapter.buildAnsweredFallbackCard!(cardInput), answerBadge)
@@ -2709,7 +3121,7 @@ export class LarkMessageCoordinator {
     // 1) 主路径：由 `card.action.trigger` 回调响应直接返回 `{ toast, card: { type: 'raw', data } }`，
     //    让飞书原子切换卡片至锁定完成态，彻底消除「先 PATCH 再返回仅 toast 被飞书表单提交终态覆盖回原卡片」的时序 Bug；
     // 2) 兜底路径：在回调返回后延迟异步执行 PATCH（带退避重试与极简兜底卡），覆盖 3 秒超时丢弃同步响应以及同题多卡同步锁定场景。
-    const schedulePostCallbackCardPatch = (bundle: ReturnType<typeof buildAnsweredCardBundle>) => {
+    const schedulePostCallbackCardPatch = (bundle: Awaited<ReturnType<typeof buildAnsweredCardBundle>>) => {
       if (!bundle || typeof this.service.updateInteractiveCard !== 'function' || this.stopped) return;
       const runPatch = async () => {
         if (this.stopped) return;
@@ -2842,7 +3254,7 @@ export class LarkMessageCoordinator {
           dispatchTurn: dispatchFollowUp
         });
         if (result.status === 'already_submitted') {
-          const bundle = buildAnsweredCardBundle(result.existing);
+          const bundle = await buildAnsweredCardBundle(result.existing);
           schedulePostCallbackCardPatch(bundle);
           return {
             type: 'info',
@@ -2850,7 +3262,7 @@ export class LarkMessageCoordinator {
             ...(bundle ? { card: bundle.card } : {})
           };
         }
-        const bundle = buildAnsweredCardBundle(result.payload);
+        const bundle = await buildAnsweredCardBundle(result.payload);
         schedulePostCallbackCardPatch(bundle);
         return {
           type: 'success',
@@ -2863,7 +3275,7 @@ export class LarkMessageCoordinator {
       const localKey = `${plugin.id}:${record.sessionId}:${record.instanceId}`;
       const existing = this.localAnsweredPlugins.get(localKey);
       if (existing) {
-        const bundle = buildAnsweredCardBundle(existing);
+        const bundle = await buildAnsweredCardBundle(existing);
         schedulePostCallbackCardPatch(bundle);
         return {
           type: 'info',
@@ -2890,7 +3302,7 @@ export class LarkMessageCoordinator {
           clientMessageId: `askq:${record.sessionId}:${record.instanceId}`,
           payload
         });
-        const bundle = buildAnsweredCardBundle(payload);
+        const bundle = await buildAnsweredCardBundle(payload);
         schedulePostCallbackCardPatch(bundle);
         return {
           type: 'success',
@@ -2927,7 +3339,7 @@ export class LarkMessageCoordinator {
           clientMessageId: `outp:${plugin.id}:${record.sessionId}:${record.instanceId}`,
           payload
         });
-        const bundle = buildAnsweredCardBundle(payload);
+        const bundle = await buildAnsweredCardBundle(payload);
         schedulePostCallbackCardPatch(bundle);
         return {
           type: 'success',
@@ -2958,7 +3370,7 @@ export class LarkMessageCoordinator {
         clientMessageId: `outp:${plugin.id}:${record.sessionId}:${record.instanceId}`,
         payload: fallbackPayload
       });
-      const bundle = buildAnsweredCardBundle(fallbackPayload);
+      const bundle = await buildAnsweredCardBundle(fallbackPayload);
       schedulePostCallbackCardPatch(bundle);
       return {
         type: 'success',
@@ -3162,10 +3574,7 @@ export class LarkMessageCoordinator {
         ? { replyInThread: false, forceMainThread: true }
         : {};
     const prompt = task.prompt;
-    const cardTaskName = task.taskDisplayName
-      ?? (task.regexTrigger
-        ? `[${task.regexTrigger.ruleName}] ${task.regexTrigger.messagePreview}`.slice(0, 80)
-        : prompt.slice(0, 80));
+    const cardTaskName = task.taskDisplayName ?? formatLarkCardTaskName(prompt, task.regexTrigger);
     const larkSourceBadge = () => buildLarkOriginSourceBadge(undefined, this.larkOriginBadgeVariantForTask(task));
     const firstAttempt = !task.cardMessageId;
     const emojiType = acknowledgementEmojis[Math.floor(this.random() * acknowledgementEmojis.length)] ?? acknowledgementEmojis[0];
@@ -3282,7 +3691,10 @@ export class LarkMessageCoordinator {
       return;
     }
     task.sessionId = session.id;
-    task.state = 'running';
+    task.sessionSource = session.source;
+    const sessionAlreadyBusy = Boolean(this.runtime.dispatch)
+      && ['starting', 'thinking', 'running_tool', 'waiting_for_permission', 'interrupting'].includes(session.state);
+    task.state = sessionAlreadyBusy ? 'queued' : 'running';
     task.events = [];
     task.startedAt = Date.now();
     task.interruptRequested = false;
@@ -3291,10 +3703,17 @@ export class LarkMessageCoordinator {
       task.lastSuccessfulElements = [];
     } else {
       const initialElements = boundLarkCardElements(renderLarkCardElements([], config));
+      const initialRunningTasks = await this.runningTasksFor(task.sessionId, session.source);
+      const initialRunningTasksOpt = initialRunningTasks.length ? { runningTasks: initialRunningTasks } : {};
+      const initialCardState = sessionAlreadyBusy ? 'queued' : 'running';
+      const initialCardMarkdown = sessionAlreadyBusy
+        ? tShared(getActiveServerLocale(), 'lark.card.queueingPlaceholder')
+        : tShared(getActiveServerLocale(), 'lark.card.thinkingPlaceholder');
+      const initialActionsOpt = sessionAlreadyBusy ? { actions: [] as LarkCardActionButton[] } : {};
       if (task.cardMessageId) {
-        await this.service.update({ messageId: task.cardMessageId, state: 'running', sourceBadge: larkSourceBadge(), taskId: task.id, taskName: cardTaskName, markdown: '正在思考中…', sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}) });
+        await this.service.update({ messageId: task.cardMessageId, state: initialCardState, sourceBadge: larkSourceBadge(), taskId: task.id, taskName: cardTaskName, markdown: initialCardMarkdown, sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...initialActionsOpt, ...initialRunningTasksOpt });
       } else {
-        const card = await sendTaskCard(this.service, event, { state: 'running', sourceBadge: larkSourceBadge(), taskId: task.id, taskName: cardTaskName, markdown: '正在思考中…', sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...replyDeliveryOpt }, this.log);
+        const card = await sendTaskCard(this.service, event, { state: initialCardState, sourceBadge: larkSourceBadge(), taskId: task.id, taskName: cardTaskName, markdown: initialCardMarkdown, sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...initialActionsOpt, ...initialRunningTasksOpt, ...replyDeliveryOpt }, this.log);
         task.cardMessageId = card.messageId;
       }
       task.lastSuccessfulElements = initialElements;
@@ -3323,13 +3742,16 @@ export class LarkMessageCoordinator {
         while (pendingUpdate) {
           const pending = pendingUpdate;
           pendingUpdate = undefined;
+          const liveRunningTasks = await this.runningTasksFor(pending.input.sessionId ?? task.sessionId, session.source);
+          const runningTasksOpt = liveRunningTasks.length ? { runningTasks: liveRunningTasks } : {};
+          const updateInput = { ...pending.input, ...runningTasksOpt };
           let lastError: unknown;
           let delivered = false;
           let contentRejected = false;
           const attempts = pending.terminal ? 3 : 1;
           for (let attempt = 1; attempt <= attempts; attempt++) {
             try {
-              await this.service.update(pending.input);
+              await this.service.update(updateInput);
               lastError = undefined;
               delivered = true;
               if (pending.input.elements) task.lastSuccessfulElements = pending.input.elements as LarkCardElement[];
@@ -3355,7 +3777,7 @@ export class LarkMessageCoordinator {
           if (lastError && contentRejected && Array.isArray(task.lastSuccessfulElements) && task.lastSuccessfulElements.length) {
             const patchedElements = patchRejectedCardDelta(task.lastSuccessfulElements, pending.input.elements as LarkCardElement[] | undefined);
             try {
-              await this.service.update({ ...pending.input, elements: patchedElements, markdown: undefined });
+              await this.service.update({ ...updateInput, elements: patchedElements, markdown: undefined });
               delivered = true;
               lastError = undefined;
               task.lastSuccessfulElements = patchedElements;
@@ -3385,6 +3807,7 @@ export class LarkMessageCoordinator {
                 elapsedSeconds: pending.input.elapsedSeconds,
                 sessionId: task.sessionId,
                 ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}),
+                ...runningTasksOpt,
                 elements: replacementElements,
                 ...(replacementActions ? { actions: replacementActions } : {}),
                 idempotencyKey: `comp_${pending.input.messageId}_${pending.input.state}`.slice(0, 50),
@@ -3407,6 +3830,7 @@ export class LarkMessageCoordinator {
                     elapsedSeconds: pending.input.elapsedSeconds,
                     sessionId: task.sessionId,
                     ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}),
+                    ...runningTasksOpt,
                     elements: patchedElements,
                     ...(minimalActions ? { actions: minimalActions } : {}),
                     idempotencyKey: `comp_safe_${pending.input.messageId}_${pending.input.state}`.slice(0, 50),
@@ -3440,12 +3864,13 @@ export class LarkMessageCoordinator {
       const elements = actions
         ? boundLarkCardElements(this.sessionReopenElements())
         : boundLarkCardElements(renderLarkCardElements(task.events, config, completed, false, {
+            ...(state === 'interrupted' && isDaemonRestartInterruptedEvents(task.events) ? { interruptedByRestart: true } : {}),
             outputPluginRegistry: this.resolvedPluginRegistry,
             enabledOutputPluginIds,
             larkPluginAdapters: this.larkPluginAdapters
           }));
       pendingUpdate = {
-        terminal: state !== 'running',
+        terminal: state !== 'running' && state !== 'queued',
         completed,
         input: {
           messageId: task.cardMessageId!,
@@ -3515,6 +3940,7 @@ export class LarkMessageCoordinator {
           await this.pushOutputPluginCard({
             config,
             sessionId,
+            sessionSource: session.source,
             taskId: task.runtimeTaskId ?? task.id,
             chatId: event.chatId,
             chatType: event.chatType,
@@ -3553,6 +3979,7 @@ export class LarkMessageCoordinator {
         };
         await flushUpdates();
         const replyActions = this.sessionReopenActions(task, state);
+        const replyRunningTasks = await this.runningTasksFor(task.sessionId, session.source);
         const replacement = await sendTaskCard(this.service, event, {
           state,
           sourceBadge: larkSourceBadge(),
@@ -3561,6 +3988,7 @@ export class LarkMessageCoordinator {
           elapsedSeconds: (Date.now() - task.startedAt!) / 1_000,
           sessionId: task.sessionId,
           ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}),
+          ...(replyRunningTasks.length ? { runningTasks: replyRunningTasks } : {}),
           elements: boundLarkCardElements(renderLarkCardElements(task.events, config, completed, false, {
             outputPluginRegistry: this.resolvedPluginRegistry,
             enabledOutputPluginIds,
@@ -3578,6 +4006,7 @@ export class LarkMessageCoordinator {
         await this.pushOutputPluginCard({
           config,
           sessionId,
+          sessionSource: session.source,
           taskId: task.runtimeTaskId ?? task.id,
           chatId: event.chatId,
           chatType: event.chatType,
@@ -3671,16 +4100,28 @@ export class LarkMessageCoordinator {
       let settled = false;
       let buffered: AgentEvent[] = [];
       let unsubscribe = () => {};
+      let queuedTimer: NodeJS.Timeout | undefined;
+      const clearQueuedTimer = () => {
+        if (queuedTimer) {
+          clearTimeout(queuedTimer);
+          queuedTimer = undefined;
+        }
+      };
+      task.clearQueuedTimer = clearQueuedTimer;
       const cleanup = () => {
         heartbeatActive = false;
+        clearQueuedTimer();
         if (timer) clearTimeout(timer);
         unsubscribe();
         task.requestUpdate = undefined;
+        task.clearQueuedTimer = undefined;
+        task.requestQueuedUpdate = undefined;
       };
       const finish = (state: 'completed' | 'failed' | 'interrupted') => {
         if (settling || settled) return;
         settling = true;
         heartbeatActive = false;
+        clearQueuedTimer();
         void (async () => {
           // 终态卡片仅需最终回复 + 最近 traceLimit 条活动，倒序加载足够原始事件即可，
           // 避免长会话全量加载导致内存峰值。
@@ -3706,10 +4147,15 @@ export class LarkMessageCoordinator {
           const record = (agentEvent.data as any)?.task;
           if (!record || record.id !== runtimeTaskId) return;
           if (record.status === 'running') {
+            clearQueuedTimer();
             active = true;
             heartbeatActive = true;
             task.state = 'running';
             task.startedAt = Date.now();
+            // 清除排队阶段竞态（如即将升格为 running 时点引导/取消）残留的瞬态错误提示，避免污染正式执行流。
+            if (task.events.some(ev => ev.id.startsWith('lark-action-error-'))) {
+              task.events = task.events.filter(ev => !ev.id.startsWith('lark-action-error-'));
+            }
             void update('running').finally(scheduleHeartbeat);
           } else if (record.status === 'completed' || record.status === 'failed' || record.status === 'interrupted' || record.status === 'cancelled') finish(record.status === 'cancelled' ? 'interrupted' : record.status);
           return;
@@ -3739,18 +4185,53 @@ export class LarkMessageCoordinator {
         } finally {
           releaseLarkDispatch?.();
         }
+        // 先同步回放 dispatch 期间缓冲的事件（含可能已抢先到达的 running 事件），再落库状态，
+        // 杜绝 await saveCardTask 间隙新到达事件绕过 buffered 或状态被旧快照覆盖。
         runtimeTaskId = runtimeTask.id;
         task.runtimeTaskId = runtimeTask.id;
-        await this.saveCardTask(task, runtimeTask.status === 'queued' ? 'queued' : task.state);
-        for (const agentEvent of buffered) receive(agentEvent);
+        const pendingBuffered = buffered;
         buffered = [];
+        for (const agentEvent of pendingBuffered) receive(agentEvent);
+        await this.saveCardTask(task, task.state === 'queued' && runtimeTask.status === 'queued' ? 'queued' : task.state);
         if (runtimeTask.status === 'queued' && (runtimeTask.queuedAhead ?? 0) > 0 && task.state === 'queued') {
+          const queuedAhead = runtimeTask.queuedAhead!;
+          const queuedStartedAt = Date.now();
           if (config.quietReply) {
-            await sendQuietFinalReply(this.service, event, `已收到请求，前面还有 ${runtimeTask.queuedAhead} 个任务，完成后我会把结果发到这里。`, this.log, task.forceReplyInThread, forceMainThread);
+            await sendQuietFinalReply(this.service, event, `已收到请求，前面还有 ${queuedAhead} 个任务，完成后我会把结果发到这里。`, this.log, task.forceReplyInThread, forceMainThread);
           } else {
-            await this.service.update({ messageId: task.cardMessageId!, state: 'queued', sourceBadge: larkSourceBadge(), taskId: task.id, taskName: cardTaskName, markdown: `正在排队，前面还有 ${runtimeTask.queuedAhead} 个任务…`, sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}) });
+            const pushQueuedCard = () => {
+              if (this.stopped || active || settled || settling || task.state !== 'queued') return Promise.resolve();
+              pendingUpdate = {
+                terminal: false,
+                completed: false,
+                input: {
+                  messageId: task.cardMessageId!,
+                  state: 'queued',
+                  sourceBadge: larkSourceBadge(),
+                  taskId: task.id,
+                  taskName: cardTaskName,
+                  elapsedSeconds: Math.max(0, (Date.now() - queuedStartedAt) / 1_000),
+                  markdown: tShared(getActiveServerLocale(), 'lark.card.queuedWaiting', { count: queuedAhead }),
+                  sessionId: task.sessionId,
+                  ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {})
+                }
+              };
+              return flushUpdates();
+            };
+            task.requestQueuedUpdate = pushQueuedCard;
+            const scheduleQueuedHeartbeat = () => {
+              if (this.stopped || active || settled || settling || task.state !== 'queued' || queuedTimer) return;
+              queuedTimer = setTimeout(() => {
+                queuedTimer = undefined;
+                if (this.stopped || active || settled || settling || task.state !== 'queued') return;
+                void pushQueuedCard().finally(scheduleQueuedHeartbeat);
+              }, Math.max(config.pushIntervalMs, 5_000));
+              queuedTimer.unref?.();
+            };
+            await pushQueuedCard();
+            scheduleQueuedHeartbeat();
           }
-          await this.saveCardTask(task, 'queued');
+          if (task.state === 'queued') await this.saveCardTask(task, 'queued');
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -3832,6 +4313,8 @@ export interface LarkLongConnectionListenerOptions {
   turnTracker?: LarkTurnTracker;
   /** 主会话血缘提供者：用于托管群入站路由自愈与主会话保护，避免交接后退化成普通群。 */
   getLineage?: () => HandoverCatLike[];
+  /** 主会话在途进行中任务提供者：每次推卡/刷新时程序性附加（普通会话返回空数组，异常静默降级）。 */
+  resolveRunningTasks?: LarkRunningTasksProvider;
   env?: NodeJS.ProcessEnv;
   fetcher?: typeof globalThis.fetch;
   /** 覆盖飞书 OpenAPI 域名（Lark 国际版或私有网关）。 */
@@ -3917,7 +4400,8 @@ export class LarkLongConnectionListener implements LarkListener {
       this.options.larkPluginAdapters,
       this.options.turnTracker,
       DEFAULT_POST_CALLBACK_CARD_PATCH_DELAY_MS,
-      this.options.getLineage
+      this.options.getLineage,
+      this.options.resolveRunningTasks
     ) : undefined;
     try { await coordinator?.startReconciliation(config); }
     catch (error) { this.log.warn({ error, appId: config.appId }, '飞书卡片终态对账启动失败，继续建立消息监听'); }

@@ -93,4 +93,154 @@ describe('parseLarkMessageContent', () => {
     const withoutMessageId = await parseLarkMessageContent('merge_forward', '"Merged and Forwarded Message"', { fetchMessageItems: async () => [] });
     expect(withoutMessageId.text).toContain('合并转发');
   });
+
+  it('extracts progress overview, stage/tool headers, code blocks, lists, and redacted footer links from Trace Card 2.0 raw_card_content', async () => {
+    const jsonCard = JSON.stringify({
+      schema: '2.0',
+      body: {
+        property: {
+          elements: [
+            {
+              tag: 'column_set',
+              property: {
+                columns: [
+                  {
+                    tag: 'column',
+                    property: {
+                      elements: [
+                        { tag: 'div', property: { text: { tag: 'plain_text', property: { content: '暮雪离歌: 这个卡片也没进度' } } } }
+                      ]
+                    }
+                  },
+                  {
+                    tag: 'column',
+                    property: {
+                      elements: [
+                        { tag: 'button', property: { text: { tag: 'plain_text', property: { content: '中断' } } } }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              tag: 'collapsible_panel',
+              property: {
+                header: {
+                  title: {
+                    tag: 'markdown',
+                    property: {
+                      elements: [
+                        { tag: 'plain_text', property: { content: '耗时 24s　● 已完成　2 个阶段' } }
+                      ]
+                    }
+                  }
+                },
+                elements: [
+                  {
+                    tag: 'collapsible_panel',
+                    property: {
+                      header: {
+                        title: {
+                          tag: 'markdown',
+                          property: {
+                            elements: [
+                              { tag: 'plain_text', property: { content: '执行命令 git status　3s　● 已完成' } }
+                            ]
+                          }
+                        }
+                      },
+                      elements: [
+                        {
+                          tag: 'collapsible_panel',
+                          property: {
+                            header: {
+                              title: { tag: 'markdown', property: { content: 'git status' } }
+                            },
+                            elements: [
+                              {
+                                tag: 'markdown',
+                                property: {
+                                  elements: [
+                                    { tag: 'bold', property: { content: '输入' } },
+                                    { tag: 'code_block', property: { code: 'git status -sb' } },
+                                    { tag: 'bold', property: { content: '结果' } },
+                                    { tag: 'code_block', property: { contents: [{ tag: 'plain_text', property: { content: '## main' } }] } }
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              tag: 'markdown',
+              property: {
+                elements: [
+                  { tag: 'p', property: { elements: [{ tag: 'plain_text', property: { content: '排查结论如下：' } }] } },
+                  {
+                    tag: 'ul',
+                    property: {
+                      elements: [
+                        { tag: 'li', property: { elements: [{ tag: 'plain_text', property: { content: '进度条头部正常保留' } }] } },
+                        { tag: 'li', property: { elements: [{ tag: 'plain_text', property: { content: '工具标题与代码块完整可读' } }] } }
+                      ]
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              tag: 'column_set',
+              property: {
+                columns: [
+                  {
+                    tag: 'column',
+                    property: {
+                      elements: [
+                        { tag: 'markdown', property: { content: '任务 task_1 · 耗时 24s' } }
+                      ]
+                    }
+                  },
+                  {
+                    tag: 'column',
+                    property: {
+                      elements: [
+                        {
+                          tag: 'markdown',
+                          property: {
+                            elements: [
+                              { tag: 'link', property: { content: '查看详情', url: { url: 'http://127.0.0.1:4310/sessions/ses_1?t=secret_token_should_not_leak' } } }
+                            ]
+                          }
+                        }
+                      ]
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      }
+    });
+    const content = JSON.stringify({ json_card: jsonCard, card_schema: 2 });
+    const parsed = await parseLarkMessageContent('interactive', content);
+    expect(parsed.text).toContain('暮雪离歌: 这个卡片也没进度');
+    expect(parsed.text).toContain('耗时 24s　● 已完成　2 个阶段');
+    expect(parsed.text).toContain('执行命令 git status　3s　● 已完成');
+    expect(parsed.text).toContain('git status');
+    expect(parsed.text).toContain('git status -sb');
+    expect(parsed.text).toContain('## main');
+    expect(parsed.text).toContain('进度条头部正常保留');
+    expect(parsed.text).toContain('工具标题与代码块完整可读');
+    expect(parsed.text).not.toContain('中断');
+    expect(parsed.text).not.toContain('secret_token_should_not_leak');
+    expect(parsed.text).toContain('http://127.0.0.1:4310/sessions/ses_1');
+  });
 });

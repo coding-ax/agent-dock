@@ -3,7 +3,7 @@ import { saveLarkConfig } from './config.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEvent, Session } from '@agent-dock/agent-dock-shared';
 import type { StoredLarkConfig } from './config.js';
-import { eventsForRuntimeTask, isLarkMessageRateLimit, larkRateLimitBackoffMs, LarkLongConnectionListenerPool, LarkMessageCoordinator, patchRejectedCardDelta, renderLarkCardElements, renderLarkTrace } from './listener.js';
+import { eventsForRuntimeTask, formatLarkCardTaskName, isLarkMessageRateLimit, isTaskInterruptedByDaemonRestart, larkRateLimitBackoffMs, LarkLongConnectionListenerPool, LarkMessageCoordinator, patchRejectedCardDelta, renderLarkCardElements, renderLarkTrace, toLarkCardCallbackResponse } from './listener.js';
 import type { LarkListener, LarkLongConnectionListenerOptions } from './listener.js';
 import { setSessionReplyMode } from './agent-tools.js';
 import { LarkServiceError } from './service.js';
@@ -1219,6 +1219,405 @@ describe('Lark message coordinator', () => {
     coordinator.stop();
   });
 
+  it('steers a queued task from its card with sync Schema 2.0 lock card, triggers runtime.steerQueued, prevents duplicate clicks, and transitions to running', async () => {
+    const listeners = new Set<(event: AgentEvent) => void>();
+    let nextTask = 0;
+    let releaseSteer!: () => void;
+    const steerDone = new Promise<void>(resolve => { releaseSteer = resolve; });
+    const runtime = {
+      start: vi.fn(async () => session), getSession: vi.fn(async () => session),
+      subscribe: vi.fn((_id: string, listener: (event: AgentEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener); }),
+      dispatch: vi.fn(async (_id: string, prompt: string) => {
+        const id = `runtime-${++nextTask}`;
+        const status = nextTask === 1 ? 'running' : 'queued';
+        const task = { id, status, ...(status === 'queued' ? { queuedAhead: 1 } : {}) };
+        for (const listener of listeners) listener(agentEvent(nextTask, 'task', { task: { ...task, prompt } }));
+        return task;
+      }),
+      steerQueued: vi.fn(async (_id: string, taskId: string) => {
+        await steerDone;
+        for (const listener of listeners) {
+          listener(agentEvent(98, 'task', { task: { id: 'runtime-1', status: 'interrupted' } }));
+          listener(agentEvent(99, 'task', { task: { id: taskId, status: 'running' } }));
+        }
+      }),
+      cancelQueued: vi.fn(async () => {}),
+      send: vi.fn(), interrupt: vi.fn(async () => {})
+    };
+    let nextCard = 0;
+    const service = {
+      addReaction: vi.fn(async () => ({ reactionId: 'reaction-1' })),
+      send: vi.fn(async () => ({ messageId: `om_card_${++nextCard}` })),
+      deleteReaction: vi.fn(async () => {}),
+      update: vi.fn(async () => ({ messageId: 'om_card_2' })),
+      updateInteractiveCard: vi.fn(async () => ({ messageId: 'om_card_2' }))
+    };
+    const coordinator = new LarkMessageCoordinator(
+      runtime as any, service as any,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      () => 0, 'ou_bot', undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      20
+    );
+    const message = (messageId: string, text: string) => ({
+      messageId, chatId: 'oc_group', chatType: 'group', messageType: 'text',
+      content: JSON.stringify({ text: `@bot ${text}` }),
+      mentions: [{ key: '@bot', name: 'AgentDock', openId: 'ou_bot' }]
+    });
+    coordinator.handle(message('om_first', '第一条'), config);
+    coordinator.handle(message('om_second', '第二条'), config);
+    await vi.waitFor(() => expect(runtime.dispatch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({ state: 'queued', markdown: '正在排队，前面还有 1 个任务…' })));
+
+    // 点击引导按钮（带 openChatId / openMessageId / session_id 归属校验）
+    const firstResult = await coordinator.handleAction(
+      { action: 'steer', task_id: 'om_second', session_id: 'ses_1' },
+      'ou_user',
+      { openChatId: 'oc_group', openMessageId: 'om_card_2' }
+    );
+    expect(firstResult.type).toBe('success');
+    expect(firstResult.content).toBe('已触发引导，正在打断当前任务并优先执行');
+    expect(firstResult.card).toBeDefined();
+    const callbackResponse = toLarkCardCallbackResponse(firstResult);
+    expect(callbackResponse?.card).toMatchObject({ type: 'raw', data: { schema: '2.0', config: { update_multi: true } } });
+    const lockJson = JSON.stringify(callbackResponse?.card?.data);
+    expect(lockJson).toContain('正在引导执行，打断当前任务并切换中…');
+    expect(lockJson).not.toContain('"element_id":"steer"');
+    expect(lockJson).not.toContain('"element_id":"cancel"');
+    expect(runtime.steerQueued).toHaveBeenCalledOnce();
+    expect(runtime.steerQueued).toHaveBeenCalledWith('ses_1', 'runtime-2');
+
+    // 连续重复点击引导与并发点击取消均幂等拦截，绝不二次触发 runtime
+    const duplicateResult = await coordinator.handleAction(
+      { action: 'steer', task_id: 'om_second', session_id: 'ses_1' },
+      'ou_user',
+      { openChatId: 'oc_group', openMessageId: 'om_card_2' }
+    );
+    expect(duplicateResult.type).toBe('info');
+    expect(duplicateResult.content).toBe('已触发引导，正在切换执行，无需重复点击');
+    expect(JSON.stringify(duplicateResult.card)).not.toContain('"element_id":"steer"');
+    expect(runtime.steerQueued).toHaveBeenCalledOnce();
+
+    const concurrentCancel = await coordinator.handleAction(
+      { action: 'cancel', task_id: 'om_second', session_id: 'ses_1' },
+      'ou_user',
+      { openChatId: 'oc_group', openMessageId: 'om_card_2' }
+    );
+    expect(concurrentCancel).toEqual({ type: 'warning', content: '任务已不在排队中' });
+    expect(runtime.cancelQueued).not.toHaveBeenCalled();
+
+    // 仍在 steering 期间，延迟兜底 PATCH 应触发锁卡更新（且重复点击不触发多次 PATCH）
+    await vi.waitFor(() => expect(service.updateInteractiveCard).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_card_2',
+      card: expect.objectContaining({ schema: '2.0', config: expect.objectContaining({ update_multi: true }) })
+    })));
+    expect(service.updateInteractiveCard).toHaveBeenCalledOnce();
+
+    // runtime 完成打断并升格该任务为 running 后，卡片进入运行态
+    releaseSteer();
+    await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_card_2', state: 'running' })));
+    coordinator.stop();
+  });
+
+  it('skips delayed fallback PATCH when steered task already promotes to running and degrades gracefully when steerQueued is unavailable', async () => {
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const runtime = {
+      start: vi.fn(async () => session), getSession: vi.fn(async () => session),
+      subscribe: vi.fn((_id: string, listener: (event: AgentEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener); }),
+      dispatch: vi.fn(async () => ({ id: 'rt_fast_promote', status: 'queued', queuedAhead: 1 })),
+      steerQueued: vi.fn(async (_id: string, taskId: string) => {
+        // 立即升格为 running，早于延迟兜底 PATCH（60ms）
+        for (const listener of listeners) listener(agentEvent(20, 'task', { task: { id: taskId, status: 'running' } }));
+      }),
+      send: vi.fn(), interrupt: vi.fn(async () => {})
+    };
+    const service = {
+      addReaction: vi.fn(async () => ({ reactionId: 'r1' })),
+      send: vi.fn(async () => ({ messageId: 'om_card_fast' })),
+      deleteReaction: vi.fn(async () => {}),
+      update: vi.fn(async () => ({ messageId: 'om_card_fast' })),
+      updateInteractiveCard: vi.fn(async () => ({ messageId: 'om_card_fast' }))
+    };
+    const coordinator = new LarkMessageCoordinator(
+      runtime as any, service as any,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      () => 0, 'ou_bot', undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      60
+    );
+    coordinator.handle({ messageId: 'om_fast_q', chatId: 'oc_p2p', chatType: 'p2p', messageType: 'text', content: '{"text":"快速升格"}', mentions: [] }, config);
+    await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({ state: 'queued' })));
+
+    const res = await coordinator.handleAction({ action: 'steer', task_id: 'om_fast_q', session_id: 'ses_1' });
+    expect(res.type).toBe('success');
+    await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({ state: 'running' })));
+    // 等延迟兜底计时器到期，验证不会把已进入 running 的卡片倒刷回 steering 锁卡
+    await new Promise(resolve => setTimeout(resolve, 90));
+    expect(service.updateInteractiveCard).not.toHaveBeenCalled();
+    coordinator.stop();
+
+    // 不支持 steerQueued 的精简运行时应返回温和提示，绝不抛错
+    const legacyRuntime = {
+      start: vi.fn(async () => session), getSession: vi.fn(async () => session),
+      subscribe: vi.fn(() => vi.fn()), dispatch: vi.fn(), send: vi.fn(), interrupt: vi.fn(async () => {})
+    };
+    const legacyCoordinator = new LarkMessageCoordinator(legacyRuntime as any, service as any, { info: vi.fn(), warn: vi.fn(), error: vi.fn() }, () => 0, 'ou_bot');
+    (legacyCoordinator as any).tasks.set('om_legacy_q', {
+      id: 'om_legacy_q', group: { tail: Promise.resolve() },
+      event: { messageId: 'om_legacy_q', chatId: 'oc_group', chatType: 'group', messageType: 'text', content: '{}', mentions: [] },
+      prompt: '旧运行时排队', resources: [], config, state: 'queued', events: [],
+      sessionId: 'ses_1', runtimeTaskId: 'rt_legacy', cardMessageId: 'om_card_legacy', turn: 1
+    });
+    await expect(legacyCoordinator.handleAction({ action: 'steer', task_id: 'om_legacy_q' }))
+      .resolves.toEqual({ type: 'warning', content: '排队任务当前不可引导' });
+    legacyCoordinator.stop();
+  });
+
+  it('handles stale steer clicks idempotently across running/completed/cancelled/expired states and enforces allowlist & ownership checks', async () => {
+    const runtime = {
+      start: vi.fn(async () => session), getSession: vi.fn(async () => session),
+      subscribe: vi.fn(() => vi.fn()), dispatch: vi.fn(), send: vi.fn(),
+      steerQueued: vi.fn(async () => {}),
+      interrupt: vi.fn(async () => {})
+    };
+    const service = { update: vi.fn(async () => ({ messageId: 'om_card' })) };
+    const restrictedConfig = { ...config, allowedUsers: [{ openId: 'ou_allowed', name: 'Alice' }] };
+    const coordinator = new LarkMessageCoordinator(runtime as any, service as any, { info: vi.fn(), warn: vi.fn(), error: vi.fn() }, () => 0, 'ou_bot');
+    const makeTask = (id: string, state: string, extra: Record<string, unknown> = {}) => ({
+      id, group: { tail: Promise.resolve() },
+      event: { messageId: id, chatId: 'oc_group', chatType: 'group', messageType: 'text', content: '{}', mentions: [] },
+      prompt: '排队任务', resources: [], config: restrictedConfig, state, events: [],
+      sessionId: 'ses_1', runtimeTaskId: `rt_${id}`, cardMessageId: `om_card_${id}`, startedAt: Date.now() - 5_000,
+      turn: 1,
+      ...extra
+    });
+
+    (coordinator as any).tasks.set('t_queued', makeTask('t_queued', 'queued'));
+    (coordinator as any).tasks.set('t_running', makeTask('t_running', 'running', {
+      lastSuccessfulElements: [{ tag: 'markdown', element_id: 'progress', content: '正在执行第 2 步' }]
+    }));
+    (coordinator as any).tasks.set('t_completed', makeTask('t_completed', 'completed', {
+      lastSuccessfulElements: [{ tag: 'markdown', element_id: 'final_output', content: '最终结论文本' }]
+    }));
+    (coordinator as any).tasks.set('t_interrupted', makeTask('t_interrupted', 'interrupted'));
+
+    // 1) 白名单外操作人被拦截
+    await expect(coordinator.handleAction(
+      { action: 'steer', task_id: 't_queued', session_id: 'ses_1' },
+      'ou_stranger',
+      { openChatId: 'oc_group', openMessageId: 'om_card_t_queued' }
+    )).resolves.toEqual({ type: 'warning', content: '当前账号不在机器人白名单中，无法执行此操作' });
+
+    // 2) chatId / cardMessageId / session_id 错配均被拦截
+    await expect(coordinator.handleAction(
+      { action: 'steer', task_id: 't_queued', session_id: 'ses_1' },
+      'ou_allowed',
+      { openChatId: 'oc_other_group', openMessageId: 'om_card_t_queued' }
+    )).resolves.toEqual({ type: 'warning', content: '当前卡片与会话任务不匹配，无法执行此操作' });
+    await expect(coordinator.handleAction(
+      { action: 'steer', task_id: 't_queued', session_id: 'ses_1' },
+      'ou_allowed',
+      { openChatId: 'oc_group', openMessageId: 'om_card_forged' }
+    )).resolves.toEqual({ type: 'warning', content: '当前卡片与会话任务不匹配，无法执行此操作' });
+    await expect(coordinator.handleAction(
+      { action: 'steer', task_id: 't_queued', session_id: 'ses_other' },
+      'ou_allowed',
+      { openChatId: 'oc_group', openMessageId: 'om_card_t_queued' }
+    )).resolves.toEqual({ type: 'warning', content: '当前卡片与会话任务不匹配，无法执行此操作' });
+
+    // 3) 已开始执行 -> 友好提示 + 返回运行态卡片（保留原进度且无 steer 按钮）
+    const runningRes = await coordinator.handleAction({ action: 'steer', task_id: 't_running' }, 'ou_allowed');
+    expect(runningRes.type).toBe('info');
+    expect(runningRes.content).toBe('该任务已开始执行，无需引导');
+    const runningCardJson = JSON.stringify(runningRes.card);
+    expect(runningCardJson).toContain('正在执行第 2 步');
+    expect(runningCardJson).toContain('"element_id":"interrupt"');
+    expect(runningCardJson).not.toContain('"element_id":"steer"');
+
+    // 4) 已完成 -> 友好提示 + 返回终态卡片（保留最终输出且无任何按钮）
+    const completedRes = await coordinator.handleAction({ action: 'steer', task_id: 't_completed' }, 'ou_allowed');
+    expect(completedRes.type).toBe('info');
+    expect(completedRes.content).toBe('该任务已完成，无需引导');
+    const completedCardJson = JSON.stringify(completedRes.card);
+    expect(completedCardJson).toContain('最终结论文本');
+    expect(completedCardJson).not.toContain('"element_id":"steer"');
+    expect(completedCardJson).not.toContain('"element_id":"cancel"');
+
+    // 5) 已取消 -> 友好提示 + 返回已取消卡片（无 steer 按钮）
+    const cancelledRes = await coordinator.handleAction({ action: 'steer', task_id: 't_interrupted' }, 'ou_allowed');
+    expect(cancelledRes.type).toBe('warning');
+    expect(cancelledRes.content).toBe('该任务已取消，无法引导');
+    expect(JSON.stringify(cancelledRes.card)).not.toContain('"element_id":"steer"');
+
+    // 6) 不存在/已过期任务 -> 友好提示不抛错
+    await expect(coordinator.handleAction({ action: 'steer', task_id: 't_missing' }, 'ou_allowed'))
+      .resolves.toEqual({ type: 'warning', content: '任务已过期，请重新发送消息' });
+
+    expect(runtime.steerQueued).not.toHaveBeenCalled();
+    coordinator.stop();
+  });
+
+  it('reconciles promotion race without spurious error and rolls back to queued on steer failure', async () => {
+    const coordinatorSteerAndAssert = async (coord: LarkMessageCoordinator, taskId: string) => {
+      const res = await coord.handleAction({ action: 'steer', task_id: taskId });
+      expect(res.type).toBe('success');
+      expect(res.content).toBe('已触发引导，正在打断当前任务并优先执行');
+      expect(JSON.stringify(res.card)).not.toContain('"element_id":"steer"');
+    };
+    const requestUpdateRace = vi.fn(async () => {});
+    const runtimeRace = {
+      start: vi.fn(async () => session), getSession: vi.fn(async () => session),
+      subscribe: vi.fn(() => vi.fn()), dispatch: vi.fn(), send: vi.fn(),
+      steerQueued: vi.fn(async () => { throw new Error('Unknown queued task: rt_race'); }),
+      getTasks: vi.fn(async () => [{ id: 'rt_race', sessionId: 'ses_1', prompt: '竞态任务', status: 'running', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }]),
+      interrupt: vi.fn(async () => {})
+    };
+    const logRace = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const coordRace = new LarkMessageCoordinator(runtimeRace as any, { update: vi.fn(async () => ({ messageId: 'om_race' })) } as any, logRace, () => 0, 'ou_bot');
+    const raceTask = {
+      id: 'om_race_task', group: { tail: Promise.resolve() },
+      event: { messageId: 'om_race_task', chatId: 'oc_group', chatType: 'group', messageType: 'text', content: '{}', mentions: [] },
+      prompt: '竞态任务', resources: [], config, state: 'queued', events: [],
+      sessionId: 'ses_1', runtimeTaskId: 'rt_race', cardMessageId: 'om_race', requestUpdate: requestUpdateRace, turn: 1
+    };
+    (coordRace as any).tasks.set(raceTask.id, raceTask);
+
+    await coordinatorSteerAndAssert(coordRace, raceTask.id);
+    await vi.waitFor(() => expect(requestUpdateRace).toHaveBeenCalledWith('running', false));
+    expect(raceTask.state).toBe('running');
+    expect(raceTask.events).toHaveLength(0);
+    expect(logRace.warn).not.toHaveBeenCalled();
+    coordRace.stop();
+
+    // 若引导时任务仍在队列但底层失败，应回退 queued 并恢复可操作态
+    const requestUpdateFail = vi.fn(async () => {});
+    const runtimeFail = {
+      start: vi.fn(async () => session), getSession: vi.fn(async () => session),
+      subscribe: vi.fn(() => vi.fn()), dispatch: vi.fn(), send: vi.fn(),
+      steerQueued: vi.fn(async () => { throw new Error('driver interrupt timeout'); }),
+      getTasks: vi.fn(async () => [{ id: 'rt_fail', sessionId: 'ses_1', prompt: '失败回退任务', status: 'queued', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }]),
+      interrupt: vi.fn(async () => {})
+    };
+    const logFail = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const coordFail = new LarkMessageCoordinator(runtimeFail as any, { update: vi.fn(async () => ({ messageId: 'om_fail' })) } as any, logFail, () => 0, 'ou_bot');
+    const failTask = {
+      id: 'om_fail_task', group: { tail: Promise.resolve() },
+      event: { messageId: 'om_fail_task', chatId: 'oc_group', chatType: 'group', messageType: 'text', content: '{}', mentions: [] },
+      prompt: '失败回退任务', resources: [], config, state: 'queued', events: [],
+      sessionId: 'ses_1', runtimeTaskId: 'rt_fail', cardMessageId: 'om_fail', requestUpdate: requestUpdateFail, turn: 1
+    };
+    (coordFail as any).tasks.set(failTask.id, failTask);
+
+    await coordinatorSteerAndAssert(coordFail, failTask.id);
+    await vi.waitFor(() => expect(requestUpdateFail).toHaveBeenCalledWith('queued', false));
+    expect(failTask.state).toBe('queued');
+    expect(logFail.warn).toHaveBeenCalledWith(expect.objectContaining({ runtimeTaskId: 'rt_fail' }), '引导飞书排队任务失败');
+    coordFail.stop();
+  });
+
+  it('supports steer in hosted main session groups (preserving in-progress tasks block) and P2P chats without flashing interrupt on busy sessions', async () => {
+    const mainSession: Session = { ...session, id: 'ses_main', state: 'thinking', source: 'assistant-main' };
+    const p2pSession: Session = { ...session, id: 'ses_p2p', state: 'thinking', source: 'lark', sourceId: 'lark:cli_test:oc_p2p:p2p' };
+    const listeners = new Map<string, Set<(event: AgentEvent) => void>>();
+    const runtime = {
+      start: vi.fn(async () => p2pSession),
+      listSessions: vi.fn(async () => [mainSession, p2pSession]),
+      getSession: vi.fn(async (id: string) => id === 'ses_main' ? mainSession : p2pSession),
+      subscribe: vi.fn((id: string, listener: (event: AgentEvent) => void) => {
+        const set = listeners.get(id) ?? new Set();
+        set.add(listener);
+        listeners.set(id, set);
+        return () => set.delete(listener);
+      }),
+      dispatch: vi.fn(async (id: string) => ({ id: `rt_${id}_queued`, status: 'queued', queuedAhead: 1 })),
+      steerQueued: vi.fn(async (id: string, taskId: string) => {
+        for (const listener of listeners.get(id) ?? []) {
+          listener(agentEvent(50, 'task', { task: { id: taskId, status: 'running' } }));
+        }
+      }),
+      send: vi.fn(), interrupt: vi.fn(async () => {})
+    };
+    const handoverMapping = {
+      id: 'lark-handover:cli_test:oc_hosted_main',
+      channel: 'lark-handover:cli_test',
+      externalId: 'oc_hosted_main',
+      sessionId: 'ses_main',
+      extra: JSON.stringify({ appId: 'cli_test', chatId: 'oc_hosted_main', name: '小A托管群' }),
+      createdAt: new Date().toISOString()
+    };
+    const cardMappings = {
+      get: vi.fn(async (channel: string, externalId: string) => channel === 'lark-handover:cli_test' && externalId === 'oc_hosted_main' ? handoverMapping : undefined),
+      save: vi.fn(async () => {}),
+      list: vi.fn(async () => [])
+    };
+    let nextCard = 0;
+    const service = {
+      addReaction: vi.fn(async () => ({ reactionId: 'reaction-1' })),
+      send: vi.fn(async () => ({ messageId: `om_card_${++nextCard}` })),
+      reply: vi.fn(async () => ({ messageId: `om_card_${++nextCard}` })),
+      deleteReaction: vi.fn(async () => {}),
+      update: vi.fn(async () => ({ messageId: 'om_card_1' }))
+    };
+    const resolveRunningTasks = vi.fn(async (sessionId?: string, opts?: { sessionSource?: string }) =>
+      sessionId === 'ses_main' || opts?.sessionSource === 'assistant-main'
+        ? [{ id: 'atask_1', title: '并行巡检任务', sessionId: 'ses_side_1' }]
+        : []
+    );
+    const coordinator = new LarkMessageCoordinator(
+      runtime as any, service as any,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      () => 0, 'ou_bot', undefined, cardMappings as any, undefined, undefined, undefined, undefined, undefined,
+      800, undefined, resolveRunningTasks
+    );
+
+    // 1) 主会话托管群忙碌时收到新消息：首帧直接发 queued + 空按钮（不闪现红框中断），随后更新为 queued（带引导+取消）
+    coordinator.handle({
+      messageId: 'om_main_q', chatId: 'oc_hosted_main', chatType: 'group', messageType: 'text',
+      content: JSON.stringify({ text: '@bot 测试一下排队引导按钮' }),
+      mentions: [{ key: '@bot', name: 'AgentDock', openId: 'ou_bot' }]
+    }, { ...config, webBaseUrl: 'http://127.0.0.1:4310' });
+    await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({
+      state: 'queued',
+      markdown: '正在排队，前面还有 1 个任务…'
+    })));
+    expect(service.reply).toHaveBeenCalledWith(expect.objectContaining({
+      state: 'queued',
+      actions: [],
+      markdown: '正在加入队列…'
+    }));
+
+    const mainSteer = await coordinator.handleAction(
+      { action: 'steer', task_id: 'om_main_q', session_id: 'ses_main' },
+      'ou_user',
+      { openChatId: 'oc_hosted_main', openMessageId: 'om_card_1' }
+    );
+    expect(mainSteer.type).toBe('success');
+    expect(runtime.steerQueued).toHaveBeenCalledWith('ses_main', 'rt_ses_main_queued');
+    // 主会话同步锁定卡完整保留在途进行中任务区块，且链接不泄露凭证
+    const mainLockJson = JSON.stringify(mainSteer.card);
+    expect(mainLockJson).toContain('并行巡检任务');
+    expect(mainLockJson).toContain('http://127.0.0.1:4310/sessions/ses_side_1');
+    expect(mainLockJson).not.toContain('secret');
+    expect(mainLockJson).not.toContain('"element_id":"steer"');
+    await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_card_1', state: 'running' })));
+
+    // 2) 私聊（P2P）排队同样支持一键引导
+    coordinator.handle({
+      messageId: 'om_p2p_q', chatId: 'oc_p2p', chatType: 'p2p', messageType: 'text',
+      content: JSON.stringify({ text: '私聊排队引导' }),
+      mentions: []
+    }, config);
+    await vi.waitFor(() => expect(runtime.dispatch).toHaveBeenCalledWith('ses_p2p', '私聊排队引导', 'queue', expect.any(String), expect.any(Object)));
+    await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_card_2', state: 'queued' })));
+
+    const p2pSteer = await coordinator.handleAction(
+      { action: 'steer', task_id: 'om_p2p_q', session_id: 'ses_p2p' },
+      'ou_user',
+      { openChatId: 'oc_p2p', openMessageId: 'om_card_2' }
+    );
+    expect(p2pSteer.type).toBe('success');
+    expect(runtime.steerQueued).toHaveBeenCalledWith('ses_p2p', 'rt_ses_p2p_queued');
+    coordinator.stop();
+  });
+
   it('keeps the original message in history while injecting a hidden soft-gate prompt', async () => {
     let subscriber: ((event: AgentEvent) => void) | undefined;
     const runtime = {
@@ -1586,6 +1985,146 @@ describe('Lark message coordinator', () => {
     expect(service.send).not.toHaveBeenCalled();
     expect(mappings.save).toHaveBeenCalledTimes(1);
     expect(JSON.parse(mappings.save.mock.calls[0]?.[0].extra)).toMatchObject({ state: 'running', reconcile_attempts: 1 });
+  });
+
+  it('reconciles a daemon-restart interrupted card with an explicit restart notice without affecting later user-cancelled turns', async () => {
+    const startedAt = Date.now() - 12_000;
+    const restartTask = { id: 'rt_restart', sessionId: session.id, prompt: '执行巡检', status: 'interrupted', createdAt: new Date(startedAt).toISOString(), updatedAt: new Date(startedAt + 8_000).toISOString() };
+    const userTask = { id: 'rt_user_cancel', sessionId: session.id, prompt: '用户取消任务', status: 'interrupted', createdAt: new Date(startedAt + 9_000).toISOString(), updatedAt: new Date(startedAt + 11_000).toISOString() };
+    const sessionEvents: AgentEvent[] = [
+      agentEvent(1, 'text', { role: 'user', taskId: restartTask.id, text: '执行巡检' }),
+      agentEvent(2, 'thinking', { text: '正在排查日志\n\n准备读取配置' }),
+      agentEvent(3, 'task', { task: restartTask }),
+      agentEvent(4, 'error', { message: 'AgentDock 守护进程重启，正在进行的任务已中断' }),
+      agentEvent(5, 'status', { state: 'interrupted', interruptIntent: 'daemon_restart' }),
+      agentEvent(6, 'text', { role: 'user', taskId: userTask.id, text: '用户取消任务' }),
+      agentEvent(7, 'thinking', { text: '开始执行' }),
+      agentEvent(8, 'task', { task: userTask }),
+      agentEvent(9, 'status', { state: 'interrupted', interruptIntent: 'user' })
+    ];
+    const mappingsList = [
+      {
+        id: 'lark-card:cli_test:om_restart', channel: 'lark-card:cli_test', externalId: 'om_restart', sessionId: session.id, createdAt: new Date(startedAt).toISOString(),
+        extra: JSON.stringify({ app_id: 'cli_test', chat_id: 'oc_group', card_message_id: 'om_card_restart', runtime_task_id: restartTask.id, task_name: '执行巡检', prompt: '执行巡检', state: 'running', started_at: startedAt })
+      },
+      {
+        id: 'lark-card:cli_test:om_user', channel: 'lark-card:cli_test', externalId: 'om_user', sessionId: session.id, createdAt: new Date(startedAt + 9_000).toISOString(),
+        extra: JSON.stringify({ app_id: 'cli_test', chat_id: 'oc_group', card_message_id: 'om_card_user', runtime_task_id: userTask.id, task_name: '用户取消任务', prompt: '用户取消任务', state: 'running', started_at: startedAt + 9_000 })
+      }
+    ];
+    const runtime = {
+      getSession: vi.fn(async () => ({ ...session, state: 'interrupted', interruptIntent: 'user' as const })),
+      getTasks: vi.fn(async () => [restartTask, userTask]),
+      getEvents: vi.fn(async () => sessionEvents)
+    };
+    const service = { update: vi.fn(async (input: any) => ({ messageId: input.messageId })), send: vi.fn() };
+    const mappings = { list: vi.fn(async () => mappingsList), get: vi.fn(), save: vi.fn(async () => {}) };
+    const coordinator = new LarkMessageCoordinator(runtime as any, service as any, { info: vi.fn(), warn: vi.fn(), error: vi.fn() }, Math.random, undefined, undefined, mappings as any);
+
+    await expect(coordinator.reconcile(config)).resolves.toBe(0);
+    expect(service.update).toHaveBeenCalledTimes(2);
+    const restartCall = service.update.mock.calls.find((call: any[]) => call[0].messageId === 'om_card_restart')?.[0];
+    const userCall = service.update.mock.calls.find((call: any[]) => call[0].messageId === 'om_card_user')?.[0];
+    expect(restartCall).toMatchObject({ state: 'interrupted' });
+    expect(JSON.stringify(restartCall.elements)).toContain('agentdock_restart_interrupted');
+    expect(JSON.stringify(restartCall.elements)).toContain('服务重启，本轮执行已中断');
+    expect(userCall).toMatchObject({ state: 'interrupted' });
+    expect(JSON.stringify(userCall.elements)).not.toContain('agentdock_restart_interrupted');
+  });
+
+  it('refreshes queued card elapsed progress periodically while waiting in queue and replays events buffered before saveCardTask', async () => {
+    vi.useFakeTimers();
+    try {
+      // 1) 排队态心跳：queuedAhead > 0 时每 5s 刷新一次 queued 耗时，避免卡片长期僵死在 0s
+      let emitQueued!: (event: AgentEvent) => void;
+      const queuedTask = { id: 'rt_queued_1', sessionId: session.id, prompt: '排队任务', status: 'queued', queuedAhead: 1, createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+      const runtimeQueued = {
+        start: vi.fn(async () => session),
+        getSession: vi.fn(async () => session),
+        subscribe: vi.fn((_sid: string, listener: (event: AgentEvent) => void) => { emitQueued = listener; return vi.fn(); }),
+        dispatch: vi.fn(async () => queuedTask),
+        send: vi.fn(),
+        interrupt: vi.fn()
+      };
+      const serviceQueued = {
+        getUserName: vi.fn(async () => '暮雪'),
+        addReaction: vi.fn(async () => ({})),
+        send: vi.fn(async () => ({ messageId: 'om_queued_card' })),
+        reply: vi.fn(async () => ({ messageId: 'om_queued_card' })),
+        update: vi.fn(async () => ({})),
+        deleteReaction: vi.fn(async () => {})
+      };
+      const mappingsQueued = { list: vi.fn(async () => []), get: vi.fn(async () => undefined), save: vi.fn(async () => {}) };
+      const coordinatorQueued = new LarkMessageCoordinator(runtimeQueued as any, serviceQueued as any, { info: vi.fn(), warn: vi.fn(), error: vi.fn() }, Math.random, 'ou_bot', undefined, mappingsQueued as any);
+      await coordinatorQueued.handle(
+        { messageId: 'om_q_in', chatId: 'oc_group', chatType: 'group', messageType: 'text', content: '{"text":"@bot 排队任务"}', senderOpenId: 'ou_user', mentions: [{ key: '@bot', name: 'Bot', openId: 'ou_bot' }] },
+        { ...config, pushIntervalMs: 1_000 }
+      );
+      await vi.advanceTimersByTimeAsync(5_500);
+      const queuedUpdates = serviceQueued.update.mock.calls.filter((call: any[]) => call[0].state === 'queued');
+      expect(queuedUpdates.length).toBeGreaterThanOrEqual(2);
+      expect(queuedUpdates.at(-1)?.[0].elapsedSeconds).toBeGreaterThanOrEqual(5);
+
+      emitQueued(agentEvent(2, 'task', { task: { ...queuedTask, status: 'running' } }));
+      emitQueued(agentEvent(3, 'text', { text: '排队任务已完成。' }));
+      emitQueued(agentEvent(4, 'task', { task: { ...queuedTask, status: 'completed' } }));
+      await vi.advanceTimersByTimeAsync(100);
+      expect(serviceQueued.update.mock.calls.some((call: any[]) => call[0].state === 'completed')).toBe(true);
+      coordinatorQueued.stop();
+
+      // 2) dispatch 竞态回放：在 dispatch 返回前抢先到达 running + thinking 事件，即使 saveCardTask 挂起也不丢失
+      let emitFast!: (event: AgentEvent) => void;
+      const fastTask = { id: 'rt_fast_1', sessionId: session.id, prompt: '快速任务', status: 'queued', createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() };
+      let resolveSave!: () => void;
+      const saveGate = new Promise<void>(resolve => { resolveSave = resolve; });
+      const runtimeFast = {
+        start: vi.fn(async () => session),
+        getSession: vi.fn(async () => session),
+        subscribe: vi.fn((_sid: string, listener: (event: AgentEvent) => void) => { emitFast = listener; return vi.fn(); }),
+        dispatch: vi.fn(async () => {
+          emitFast(agentEvent(10, 'task', { task: { ...fastTask, status: 'running' } }));
+          emitFast(agentEvent(11, 'thinking', { text: '抢先到达的早期思考事件' }));
+          return fastTask;
+        }),
+        send: vi.fn(),
+        interrupt: vi.fn()
+      };
+      const serviceFast = {
+        getUserName: vi.fn(async () => '暮雪'),
+        addReaction: vi.fn(async () => ({})),
+        send: vi.fn(async () => ({ messageId: 'om_fast_card' })),
+        reply: vi.fn(async () => ({ messageId: 'om_fast_card' })),
+        update: vi.fn(async () => ({})),
+        deleteReaction: vi.fn(async () => {})
+      };
+      const mappingsFast = {
+        list: vi.fn(async () => []),
+        get: vi.fn(async () => undefined),
+        save: vi.fn(async (record: any) => {
+          if (String(record?.extra ?? '').includes('rt_fast_1')) await saveGate;
+        })
+      };
+      const coordinatorFast = new LarkMessageCoordinator(runtimeFast as any, serviceFast as any, { info: vi.fn(), warn: vi.fn(), error: vi.fn() }, Math.random, 'ou_bot', undefined, mappingsFast as any);
+      const fastPromise = coordinatorFast.handle(
+        { messageId: 'om_fast_in', chatId: 'oc_group', chatType: 'group', messageType: 'text', content: '{"text":"@bot 快速任务"}', senderOpenId: 'ou_user', mentions: [{ key: '@bot', name: 'Bot', openId: 'ou_bot' }] },
+        { ...config, pushIntervalMs: 1_000 }
+      );
+      await vi.advanceTimersByTimeAsync(10);
+      expect(runtimeFast.dispatch).toHaveBeenCalledOnce();
+      // saveCardTask 尚未完成前，runtime 已推来正文与完成态
+      emitFast(agentEvent(12, 'text', { text: '快速任务已完成。' }));
+      emitFast(agentEvent(13, 'task', { task: { ...fastTask, status: 'completed' } }));
+      resolveSave();
+      await fastPromise;
+      await vi.advanceTimersByTimeAsync(100);
+      const fastCompleted = serviceFast.update.mock.calls.find((call: any[]) => call[0].state === 'completed')?.[0];
+      expect(fastCompleted).toBeDefined();
+      expect(JSON.stringify(fastCompleted.elements)).toContain('抢先到达的早期思考事件');
+      expect(JSON.stringify(fastCompleted.elements)).toContain('快速任务已完成。');
+      coordinatorFast.stop();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('does not replace the original card for a transient reconciliation failure', async () => {
@@ -2271,6 +2810,77 @@ describe('Lark trace rendering', () => {
     expect(elements.filter(element => String(element.element_id ?? '').startsWith('trace_group_'))).toHaveLength(1);
     expect(JSON.stringify(elements)).not.toContain("<font color='trace_running'>●</font>");
   });
+
+  it('renders multi-paragraph antigravity thinking without leaking orphan </font> tags or breaking on truncation', () => {
+    const longThinking1 = 'First paragraph analyzing the Lark card issue with </font> and <text_tag> literals.\n\n';
+    const longThinking2 = `Second paragraph inspecting trace_group_1.\n\n${'Detail sentence without a terminal update. '.repeat(20)}`;
+    const timed = (sequence: number, type: AgentEvent['type'], data: any, seconds: number): AgentEvent => ({
+      id: `ag-${sequence}`, sessionId: session.id, sequence, type,
+      timestamp: `2026-11-30T09:31:${String(seconds).padStart(2, '0')}.000Z`, data
+    });
+    const elements = renderLarkCardElements([
+      timed(1, 'thinking', { text: longThinking1 }, 10),
+      timed(2, 'thinking', { text: longThinking2 }, 19),
+      timed(3, 'text', { text: '哈哈抓到一个真现场！' }, 22)
+    ], config, true);
+
+    const group: any = elements.find(element => element.element_id === 'trace_group_0');
+    expect(group).toBeDefined();
+    // 合并后的 thinking 阶段耗时应体现真实跨度（12s），而非 1ms
+    expect(groupTitle(group)).toContain('12s');
+    expect(groupTitle(group)).not.toContain('1ms');
+    expect(groupTitle(group)).toContain('● 已完成');
+
+    const thinkingEl = groupElements(group).find((el: any) => el.tag === 'markdown' && String(el.content ?? '').includes('**思考过程**'));
+    const thinkingMd = String(thinkingEl?.content ?? '');
+    const openFonts = (thinkingMd.match(/<font color='grey'>/g) ?? []).length;
+    const closeFonts = (thinkingMd.match(/<\/font>/g) ?? []).length;
+    expect(openFonts).toBeGreaterThanOrEqual(2);
+    expect(openFonts).toBe(closeFonts);
+    // 任何 <font> 标签对内部绝不跨换行，避免飞书 Schema 2.0 提前闭合导致裸露 </font>
+    expect(thinkingMd).not.toMatch(/<font[^>]*>[^<]*\n/);
+    expect(thinkingMd).toContain('&lt;/font&gt;');
+    expect(thinkingMd).toContain('**思考过程**');
+    expect(thinkingMd).not.toContain('**思考过程**\n\n');
+  });
+
+  it('marks earlier thinking-only stages as completed with real duration and ticks the live active thinking stage', () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-11-30T10:00:30.000Z'));
+      const timed = (sequence: number, type: AgentEvent['type'], data: any, iso: string): AgentEvent => ({
+        id: `think-time-${sequence}`, sessionId: session.id, sequence, type, timestamp: iso, data
+      });
+
+      // 运行中纯思考阶段：耗时应按当前时间实时推进，而不是固定 1ms
+      const liveElements = renderLarkCardElements([
+        timed(1, 'thinking', { text: '正在深入排查代码…' }, '2026-11-30T10:00:10.000Z')
+      ], config, false);
+      const liveGroup: any = liveElements.find(el => el.element_id === 'trace_group_0');
+      expect(groupTitle(liveGroup)).toContain('20s');
+      expect(groupTitle(liveGroup)).toContain('● 执行中');
+
+      // 前序阶段仅思考、后续阶段已进入工具调用：前序阶段应标记已完成，耗时取两阶段时间差
+      const multiStage = renderLarkCardElements([
+        timed(1, 'thinking', { text: '第一阶段思考' }, '2026-11-30T10:00:00.000Z'),
+        timed(2, 'tool_call', { id: 't1', name: 'Terminal', input: { command: 'rg lark' }, status: 'completed' }, '2026-11-30T10:00:08.000Z'),
+        timed(3, 'thinking', { text: '第二阶段继续思考' }, '2026-11-30T10:00:22.000Z')
+      ], config, false);
+      const groups = multiStage.filter(el => el.element_id?.startsWith('trace_group_'));
+      expect(groups).toHaveLength(2);
+      expect(groupTitle(groups[0])).toContain('● 已完成');
+      expect(groupTitle(groups[1])).toContain('8s');
+      expect(groupTitle(groups[1])).toContain('● 执行中');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('extracts the actual user question after ==== 当前消息 ==== for quoted-reply card headers', () => {
+    const quotedPrompt = '==== 引用消息 ====\n小A同学: 一段很长的被引用旧卡片内容……\n==== 当前消息 ====\n暮雪离歌: 这个卡片也没进度';
+    expect(formatLarkCardTaskName(quotedPrompt)).toBe('暮雪离歌: 这个卡片也没进度');
+    expect(formatLarkCardTaskName('普通群聊提问')).toBe('普通群聊提问');
+  });
 });
 
 describe('Lark turn event scoping', () => {
@@ -2311,6 +2921,20 @@ describe('Lark turn event scoping', () => {
       taskRecord(5, 't3', 'queued')
     ];
     expect(eventsForRuntimeTask(events, 't2').map(event => event.sequence)).toEqual([3]);
+  });
+
+  it('scopes daemon restart detection strictly to the target turn without cross-turn leakage', () => {
+    const events = [
+      userPrompt(1, 't1', '第一轮'),
+      taskRecord(2, 't1', 'interrupted'),
+      agentEvent(3, 'error', { message: 'AgentDock 守护进程重启，正在进行的任务已中断' }),
+      agentEvent(4, 'status', { state: 'interrupted', interruptIntent: 'daemon_restart' }),
+      userPrompt(5, 't2', '第二轮'),
+      taskRecord(6, 't2', 'interrupted'),
+      agentEvent(7, 'status', { state: 'interrupted', interruptIntent: 'user' })
+    ];
+    expect(isTaskInterruptedByDaemonRestart(events, 't1', { state: 'interrupted', interruptIntent: 'user' })).toBe(true);
+    expect(isTaskInterruptedByDaemonRestart(events, 't2', { state: 'interrupted', interruptIntent: 'user' })).toBe(false);
   });
 });
 

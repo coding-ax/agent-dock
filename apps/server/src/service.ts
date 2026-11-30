@@ -12,7 +12,7 @@ import { createHandoverLookup } from './lark/handover-binding.js';
 import { LarkAgentToolCapabilityRegistry, LarkAgentToolsService, loadOrCreateGroupToolsSigningSecret } from './lark/agent-tools.js';
 import { LarkTurnTracker } from './lark/turn-tracker.js';
 import { readLarkConfigs } from './lark/config.js';
-import { createLarkCardService } from './lark/service.js';
+import { createLarkCardService, createMainSessionRunningTasksProvider } from './lark/service.js';
 import { LlmEndpointService } from './llm/service.js';
 import { SideChatConfigService } from './side-chat-config.js';
 import { AskUserQuestionService } from './ask-user-question.js';
@@ -127,7 +127,12 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
       env,
       cwd: config.defaultCwd,
       isAssistantSubtask: sessionId => assistant?.isTaskSession(sessionId) ?? false,
-      getLineage: () => assistant?.lifecycle.lineage() ?? []
+      getLineage: () => assistant?.lifecycle.lineage() ?? [],
+      resolveRunningTasks: createMainSessionRunningTasksProvider({
+        listTasks: () => assistant?.listTasks() ?? [],
+        getMainSessionId: () => assistant?.mainSessionId,
+        getSession: sessionId => runtime.getSession(sessionId)
+      })
     });
     let larkHandoverRuntimeSync: ((change: { fromSessionIds: readonly string[]; toSessionId: string; chatIds?: readonly string[] }) => void) | undefined;
     // 主会话/事项/watch/督办。旧 sources-router 从 M0 起不再构造，代码留到 M2 删除。

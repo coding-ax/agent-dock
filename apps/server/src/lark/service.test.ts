@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { boundLarkCardElements, buildChoiceResolvedCard, buildLarkCard, buildLarkOriginSourceBadge, createLarkCardService, ensureLarkCardUpdateMulti, larkCardSafeLimits, larkCardSnapshotLimits, larkConfigurationStatus, larkIdentityPermissionHelp, LarkServiceError, loadLarkBotConfig, updateInteractiveCardWithRetry } from './service.js';
+import { boundLarkCardElements, buildChoiceResolvedCard, buildLarkCard, buildLarkOriginSourceBadge, createLarkCardService, ensureLarkCardUpdateMulti, formatLarkFontLines, larkCardSafeLimits, larkCardSnapshotLimits, larkConfigurationStatus, larkIdentityPermissionHelp, LarkServiceError, loadLarkBotConfig, safeTruncateLarkMarkdown, updateInteractiveCardWithRetry } from './service.js';
 
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 const configured = {
@@ -757,5 +757,129 @@ describe('Lark card service', () => {
         httpStatus: 400
       });
     }
+  });
+
+  it('formats multi-paragraph font lines safely without leaking orphan </font> tags across blank lines', () => {
+    const raw = 'First paragraph with </font> & <text_tag> and `odd tick\n\nSecond paragraph with ```fence```\nThird line';
+    const rendered = formatLarkFontLines(raw, 'grey', { prefix: '**思考过程**\n' });
+    const openCount = (rendered.match(/<font color='grey'>/g) ?? []).length;
+    const closeCount = (rendered.match(/<\/font>/g) ?? []).length;
+    expect(openCount).toBe(3);
+    expect(closeCount).toBe(3);
+    // 任意一对 <font>...</font> 内部都不得跨换行
+    expect(rendered).not.toMatch(/<font[^>]*>[^<]*\n/);
+    expect(rendered).toContain('&lt;/font&gt;');
+    expect(rendered).toContain('&lt;text_tag&gt;');
+    expect(rendered).not.toContain('```');
+    expect(rendered.startsWith("**思考过程**\n<font color='grey'>")).toBe(true);
+  });
+
+  it('safely truncates Lark markdown without leaving broken tags, unclosed fonts, or over-trimming normal < operators', () => {
+    // 截断在 <font> 正文中途 -> 自动补齐 </font>
+    const midFont = safeTruncateLarkMarkdown("<font color='grey'>这是一段非常长的灰色思考文本用于测试截断补闭合</font>", 28, '…');
+    expect(midFont.endsWith('…</font>')).toBe(true);
+    expect((midFont.match(/<font\b/g) ?? []).length).toBe((midFont.match(/<\/font>/g) ?? []).length);
+
+    // 截断在开/闭标签中途 -> 裁剪残留标签碎片并补齐闭合
+    const midTag = safeTruncateLarkMarkdown("前缀内容<font color='grey'>正文内容</font>", 12, '…');
+    expect(midTag).toBe('前缀内容…');
+
+    // 正文包含普通 `<` 比较符 -> 不得把比较符后的所有正文误裁掉
+    const comparison = safeTruncateLarkMarkdown(`if (x < 10) { ${'a'.repeat(120)} }`, 80, '…');
+    expect(comparison.length).toBeGreaterThan(70);
+    expect(comparison).toContain('if (x < 10)');
+
+    // 截断在围栏代码块中途 -> 自动闭合围栏
+    const fenced = safeTruncateLarkMarkdown("说明\n```ts\nconst a = 1;\nconst b = 2;\nconst c = 3;\n```", 26, '…');
+    expect((fenced.match(/^```/gm) ?? []).length % 2).toBe(0);
+  });
+
+  it('uses Schema 2.0 neutral text_tag color for queued and interrupted states and reports total stage count when older trace groups are omitted', () => {
+    const queuedCard: any = buildLarkCard({ state: 'queued', taskId: 'q1', elapsedSeconds: 15 });
+    const interruptedCard: any = buildLarkCard({ state: 'interrupted', taskId: 'i1', elapsedSeconds: 30 });
+    expect(JSON.stringify(queuedCard)).toContain("<text_tag color='neutral'>");
+    expect(JSON.stringify(queuedCard)).not.toContain("<text_tag color='grey'>");
+    expect(JSON.stringify(interruptedCard)).toContain("<text_tag color='neutral'>");
+    expect(JSON.stringify(interruptedCard)).not.toContain("<text_tag color='grey'>");
+
+    // 省略旧阶段时，trace_overview 顶部应显示真实总阶段数（可见 + 省略），且不原地修改入参
+    const groups = Array.from({ length: 18 }, (_, index) => ({
+      tag: 'collapsible_panel',
+      element_id: `trace_group_${index}`,
+      expanded: false,
+      header: { title: { tag: 'markdown', content: `阶段 ${index}` } },
+      elements: [{ tag: 'markdown', content: `**思考过程**\n<font color='grey'>${'详情'.repeat(400)}</font>` }]
+    }));
+    const snapshot = JSON.stringify(groups);
+    const bounded = boundLarkCardElements(groups);
+    expect(JSON.stringify(groups)).toBe(snapshot);
+    const card: any = buildLarkCard({ state: 'completed', taskId: 'omitted-1', elapsedSeconds: 65, elements: bounded });
+    const overview = card.body.elements.find((el: any) => el.element_id === 'trace_overview');
+    expect(overview).toBeDefined();
+    expect(overview.header.title.content).toContain('18 个阶段');
+  });
+
+  it('places steer button horizontally to the left of cancel on queued cards and hides steer on non-queued or read-only cards', () => {
+    const queued: any = buildLarkCard({
+      state: 'queued',
+      taskId: 'q-steer',
+      sessionId: 'ses_steer',
+      taskName: '测试排队引导按钮',
+      markdown: '正在排队，前面还有 1 个任务…'
+    });
+    const actionRow: any = byId(queued, 'task_action_row');
+    expect(actionRow).toMatchObject({
+      tag: 'column_set',
+      element_id: 'task_action_row',
+      flex_mode: 'none'
+    });
+    // columns[0] 为摘要，columns[1] 为引导（左），columns[2] 为取消（右），横向并排
+    expect(actionRow.columns).toHaveLength(3);
+    expect(actionRow.columns[1]).toMatchObject({
+      tag: 'column',
+      width: 'auto',
+      elements: [{
+        tag: 'button',
+        element_id: 'steer',
+        type: 'primary',
+        size: 'small',
+        text: { tag: 'plain_text', content: '引导' },
+        behaviors: [{ type: 'callback', value: { action: 'steer', task_id: 'q-steer', session_id: 'ses_steer' } }]
+      }]
+    });
+    expect(actionRow.columns[2]).toMatchObject({
+      tag: 'column',
+      width: 'auto',
+      elements: [{
+        tag: 'button',
+        element_id: 'cancel',
+        type: 'default',
+        size: 'small',
+        text: { tag: 'plain_text', content: '取消' },
+        behaviors: [{ type: 'callback', value: { action: 'cancel', task_id: 'q-steer', session_id: 'ses_steer' } }]
+      }]
+    });
+    expect(byId(queued, 'interrupt')).toBeUndefined();
+
+    // 显式传 actions: []（例如触发引导后的锁卡态）必须清空所有操作按钮
+    const lockedQueued: any = buildLarkCard({
+      state: 'queued',
+      taskId: 'q-steer',
+      sessionId: 'ses_steer',
+      actions: [],
+      markdown: '正在引导执行，打断当前任务并切换中…'
+    });
+    expect(byId(lockedQueued, 'steer')).toBeUndefined();
+    expect(byId(lockedQueued, 'cancel')).toBeUndefined();
+    expect(byId(lockedQueued, 'task_action_row')).toBeUndefined();
+
+    // 非排队态及只读态一律隐藏引导按钮
+    for (const state of ['running', 'completed', 'failed', 'interrupted'] as const) {
+      const card: any = buildLarkCard({ state, taskId: `t-${state}`, sessionId: 'ses_steer' });
+      expect(byId(card, 'steer')).toBeUndefined();
+    }
+    const readOnlyQueued: any = buildLarkCard({ state: 'queued', taskId: 'q-ro', readOnly: true });
+    expect(byId(readOnlyQueued, 'steer')).toBeUndefined();
+    expect(byId(readOnlyQueued, 'cancel')).toBeUndefined();
   });
 });

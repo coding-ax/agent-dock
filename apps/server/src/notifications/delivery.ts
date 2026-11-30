@@ -14,7 +14,9 @@ import {
   buildLarkNotificationSourceBadge,
   buildLarkSourceBadgeElement,
   createLarkCardService,
-  LarkServiceError
+  LarkServiceError,
+  resolveRunningTasksSafely,
+  type LarkRunningTasksProvider
 } from '../lark/service.js';
 import { normalizePublicUrl, publicUrlConfigKey } from '../share-link.js';
 import { webAccessSessionToken } from '../web-access.js';
@@ -496,6 +498,7 @@ export async function deliverLarkNotification(
     configRepo?: ConfigRepository;
     channelMappings?: ChannelMappingRepository;
     getLineage?: () => HandoverCatLike[];
+    resolveRunningTasks?: LarkRunningTasksProvider;
     env?: NodeJS.ProcessEnv;
     fetcher?: typeof globalThis.fetch;
   }
@@ -595,6 +598,17 @@ export async function deliverLarkNotification(
     bodyLines.push(`会话「${payload.sessionTitle}」已${meta.verb}。`);
   }
 
+  const runningTasks = await resolveRunningTasksSafely(
+    deps.resolveRunningTasks,
+    payload.sessionId,
+    payload.sessionSource ? { sessionSource: payload.sessionSource } : undefined
+  );
+  const taskLinkBaseUrl = runningTasks.length
+    ? (targetBot.webBaseUrl?.trim()
+        || normalizePublicUrl(deps.env?.AGENTDOCK_PUBLIC_URL)
+        || normalizePublicUrl(await deps.configRepo?.get(publicUrlConfigKey)))
+    : undefined;
+
   try {
     const result = await sender.sendNotificationCard({
       receiveId,
@@ -606,6 +620,8 @@ export async function deliverLarkNotification(
       template: meta.larkTemplate,
       sourceBadge: buildLarkNotificationSourceBadge(payload.sessionSource),
       ...(actionUrl ? { actionUrl, actionLabel: '在 AgentDock 查看' } : {}),
+      ...(taskLinkBaseUrl ? { webBaseUrl: taskLinkBaseUrl } : {}),
+      ...(runningTasks.length ? { runningTasks } : {}),
       idempotencyKey: `adn-${payload.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 42)}`
     });
     return {

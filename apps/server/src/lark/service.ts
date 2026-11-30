@@ -4,6 +4,27 @@ import { degradeRichMarkdownForLark, formatInteractionSourceBadge, tShared, type
 import { sleep } from '../daemon/time.js';
 import { getActiveServerLocale } from '../locale-service.js';
 import { webAccessSessionToken } from '../web-access.js';
+import {
+  buildLarkRunningTasksElement,
+  withLarkCardRunningTasks,
+  createMainSessionRunningTasksProvider,
+  resolveRunningTasksSafely,
+  LARK_RUNNING_TASKS_ELEMENT_ID,
+  LARK_RUNNING_TASKS_COLLAPSE_THRESHOLD,
+  type LarkRunningTask,
+  type LarkRunningTasksProvider
+} from './running-tasks.js';
+
+export {
+  buildLarkRunningTasksElement,
+  withLarkCardRunningTasks,
+  createMainSessionRunningTasksProvider,
+  resolveRunningTasksSafely,
+  LARK_RUNNING_TASKS_ELEMENT_ID,
+  LARK_RUNNING_TASKS_COLLAPSE_THRESHOLD,
+  type LarkRunningTask,
+  type LarkRunningTasksProvider
+};
 
 export const larkCardStates = ['queued', 'running', 'completed', 'failed', 'interrupted'] as const;
 export type LarkCardState = (typeof larkCardStates)[number];
@@ -351,6 +372,8 @@ export interface LarkCardInput {
   actions?: LarkCardActionButton[];
   /** 可选语言覆盖（未传时读取服务端持久化有效语言）。 */
   locale?: Locale;
+  /** 可选：主会话当前时刻在途进行中的任务快照（纯程序性附加；非主会话或空数组时不渲染）。 */
+  runningTasks?: readonly LarkRunningTask[];
 }
 export interface LarkSendInput extends LarkCardInput { receiveId?: string; receiveIdType?: LarkReceiveIdType; chatId?: string }
 export interface LarkReplyInput extends LarkCardInput { messageId: string; replyInThread?: boolean }
@@ -501,6 +524,95 @@ function isThinkingElementContent(content: unknown): boolean {
   return typeof content === 'string' && (content.includes('思考过程') || content.includes('**Thinking**'));
 }
 
+const escapeLarkMarkdownInline = (value: string) =>
+  value.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+
+const balanceInlineBackticks = (line: string): string => {
+  let count = 0;
+  for (let i = 0; i < line.length; i++) if (line[i] === '`') count++;
+  return count % 2 === 1 ? `${line}\`` : line;
+};
+
+/**
+ * 将多行/多段文本安全渲染为飞书卡片 Schema 2.0 彩色 Markdown 行：
+ * - 飞书 `<font color='...'>...</font>` 是行内段落语法，跨 `\n` / `\n\n` 包裹会在前段隐式闭合，
+ *   导致后续段落末尾裸露孤立 `</font>`；
+ * - 逐非空行转义 `<`/`>`/`&`、中和围栏与奇数反引号后再独立配对 `<font>`，彻底杜绝标签泄漏。
+ */
+export function formatLarkFontLines(
+  rawText: string,
+  color: string,
+  options: { prefix?: string } = {}
+): string {
+  const prefix = options.prefix ?? '';
+  const normalized = rawText.replace(/\r\n?/g, '\n').trim();
+  if (!normalized) return prefix.trimEnd();
+  const lines = normalized.split('\n');
+  let prefixed = false;
+  return lines
+    .map(rawLine => {
+      if (!rawLine.trim()) return '';
+      const safeLine = balanceInlineBackticks(escapeLarkMarkdownInline(rawLine.replaceAll('```', "'''")));
+      const wrapped = `<font color='${color}'>${safeLine}</font>`;
+      if (!prefixed) {
+        prefixed = true;
+        return prefix ? `${prefix}${wrapped}` : wrapped;
+      }
+      return wrapped;
+    })
+    .join('\n');
+}
+
+/**
+ * 安全截断可能包含飞书 `<font>` / `<text_tag>` / 围栏代码块的 Markdown 文本：
+ * - 不切裂 UTF-16 代理对，也不在 `<...` 标签中途腰斩；
+ * - 自动为截断时尚未闭合的 `<font>` / `<text_tag>` 与围栏代码块补齐配对闭合标记。
+ */
+export function safeTruncateLarkMarkdown(text: string, limit: number, suffix = '…'): string {
+  if (!text || text.length <= limit) return text;
+  let cut = Math.max(1, limit);
+  const prevCode = text.charCodeAt(cut - 1);
+  if (prevCode >= 0xd800 && prevCode <= 0xdbff && cut > 1) cut -= 1;
+  let head = text.slice(0, cut);
+  // 仅裁剪末尾被腰斩的 HTML/飞书标签片段（例如 `<font color='gr`、`</fo`），
+  // 避免把正文中的普通比较符（例如 `if (x < 10)`）误当成未闭合标签一并砍掉。
+  head = head.replace(/<\/?(?:[a-zA-Z][^>\n]{0,60})?$/, '');
+  head = head.trimEnd();
+
+  const openStack: Array<'font' | 'text_tag'> = [];
+  const tagRe = /<\/?(font|text_tag)(?:\s[^>]*)?>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(head)) !== null) {
+    const raw = match[0]!;
+    const name = match[1]!.toLowerCase() as 'font' | 'text_tag';
+    if (raw.startsWith('</')) {
+      const idx = openStack.lastIndexOf(name);
+      if (idx >= 0) openStack.splice(idx, 1);
+    } else if (!raw.endsWith('/>')) {
+      openStack.push(name);
+    }
+  }
+  const fenceMatches = head.match(/^[ \t]{0,3}```/gm);
+  const unclosedFence = Boolean(fenceMatches && fenceMatches.length % 2 === 1);
+  const closingTags = [...openStack].reverse().map(tag => `</${tag}>`).join('');
+
+  if (unclosedFence) {
+    return `${head}\n\`\`\`${suffix ? `\n${suffix}` : ''}${closingTags}`;
+  }
+  return `${head}${suffix}${closingTags}`;
+}
+
+function extractOmittedGroupCount(elements: Array<Record<string, unknown>>): number {
+  let total = 0;
+  for (const el of elements) {
+    if (el.element_id !== 'agentdock_snapshot_omission' && el.element_id !== 'agentdock_omission') continue;
+    const content = typeof el.content === 'string' ? el.content : '';
+    const matched = content.match(/\b(\d+)\b/) ?? content.match(/(\d+)/);
+    if (matched) total += Number(matched[1]);
+  }
+  return total;
+}
+
 export function boundLarkCardElements(
   elements: Array<Record<string, unknown>>,
   locale: Locale = getActiveServerLocale()
@@ -522,17 +634,19 @@ export function boundLarkCardElements(
       els.splice(firstGroup < 0 ? els.length : firstGroup, 0, notice);
     }
   };
-  const stripGroupContent = (group: Record<string, unknown>): boolean => {
+  const stripGroupContent = (els: Array<Record<string, unknown>>, idx: number): boolean => {
+    const group = els[idx] as Record<string, unknown>;
     const groupElements = Array.isArray(group.elements) ? group.elements as Array<Record<string, unknown>> : [];
     const thinkingIndex = groupElements.findIndex(el => isThinkingElementContent(el.content));
     if (thinkingIndex >= 0) {
-      group.elements = groupElements.filter((_, i) => i !== thinkingIndex);
+      els[idx] = { ...group, elements: groupElements.filter((_, i) => i !== thinkingIndex) };
       return true;
     }
     const toolIndex = groupElements.findIndex(el => typeof el.element_id === 'string' && el.element_id.startsWith('trace_tool_') && Array.isArray(el.elements) && el.elements.length > 0);
     if (toolIndex >= 0) {
-      const tool = groupElements[toolIndex] as Record<string, unknown>;
-      tool.elements = [];
+      const nextGroupElements = [...groupElements];
+      nextGroupElements[toolIndex] = { ...groupElements[toolIndex], elements: [] };
+      els[idx] = { ...group, elements: nextGroupElements };
       return true;
     }
     return false;
@@ -547,7 +661,7 @@ export function boundLarkCardElements(
       const fallbackText = String((mainElements.find(element => element.element_id === 'final_output') as any)?.content
         ?? (mainElements.find(element => element.tag === 'markdown') as any)?.content ?? tShared(locale, 'lark.card.omission.tooLong'));
       return [
-        { tag: 'markdown', element_id: 'final_output', content: fallbackText.length > 4_000 ? `${fallbackText.slice(0, 3_999)}…` : fallbackText, text_align: 'left', text_size: 'normal_v2', margin: '0px' },
+        { tag: 'markdown', element_id: 'final_output', content: safeTruncateLarkMarkdown(fallbackText, 3_999, '…'), text_align: 'left', text_size: 'normal_v2', margin: '0px' },
         { tag: 'markdown', element_id: 'agentdock_snapshot_omission', content: `<font color='grey'>${tShared(locale, 'lark.card.omission.overflow')}</font>`, text_size: 'x-small', margin: '8px 0px 0px 0px' }
       ];
     }
@@ -556,10 +670,10 @@ export function boundLarkCardElements(
     const remainingGroups = mainElements.filter(element => typeof element.element_id === 'string' && element.element_id.startsWith('trace_group_')).length;
     // 优先从最旧分组中剥离内容（思考过程、工具输入输出），保留分组结构；
     // 仅当分组已无内容可剥离时，才删除整个分组。
-    if (remainingGroups > 1 && stripGroupContent(group)) continue;
+    if (remainingGroups > 1 && stripGroupContent(mainElements, groupIndex)) continue;
     // 只剩一个 trace 分组时，优先从分组内部移除最旧的子元素，保留最近的活动，避免整组被丢弃后用户什么都看不到。
     if (remainingGroups === 1 && groupElements.length > 1) {
-      group.elements = groupElements.slice(1);
+      mainElements[groupIndex] = { ...group, elements: groupElements.slice(1) };
       continue;
     }
     mainElements.splice(groupIndex, 1);
@@ -651,27 +765,43 @@ export function buildLarkCard(input: LarkCardInput = {}) {
   if (!Number.isFinite(elapsedSeconds) || elapsedSeconds < 0) throw new LarkServiceError('INVALID_ELAPSED_SECONDS', 'elapsedSeconds must be a non-negative number', 400);
   const content = input.markdown !== undefined ? String(input.markdown) : state === 'completed' ? tShared(locale, 'lark.card.completedDefault') : '';
   const liveTitle = state === 'running' ? tShared(locale, 'lark.card.state.runningLive') : presentation.title;
-  const defaultActionButton = !input.readOnly && state === 'queued' ? {
-    tag: 'button', text: { tag: 'plain_text', content: tShared(locale, 'lark.card.action.cancel') }, type: 'default', size: 'small',
-    behaviors: [{ type: 'callback', value: { action: 'cancel', task_id: taskId } }],
-    margin: '0px', element_id: 'cancel'
-  } : !input.readOnly && state === 'running' ? {
-    tag: 'button', text: { tag: 'plain_text', content: tShared(locale, 'lark.card.action.interrupt') }, type: 'danger', size: 'small',
-    behaviors: [{ type: 'callback', value: { action: 'interrupt', task_id: taskId } }],
-    margin: '0px', element_id: 'interrupt'
-  } : !input.readOnly && (state === 'failed' || state === 'interrupted') && input.retryable !== false ? {
-    tag: 'button', text: { tag: 'plain_text', content: tShared(locale, 'lark.card.action.retry') }, type: 'primary', size: 'small',
-    behaviors: [{ type: 'callback', value: { action: 'retry', task_id: taskId } }],
-    margin: '0px', element_id: 'retry'
-  } : undefined;
-  // input.actions 一旦传入就以它为准（哪怕是空数组，用来清掉按钮）；否则回退到默认单按钮。
+  const callbackSessionOpt = input.sessionId ? { session_id: input.sessionId } : {};
+  const defaultActionButtons = input.readOnly
+    ? []
+    : state === 'queued'
+      ? [
+          {
+            tag: 'button', text: { tag: 'plain_text', content: tShared(locale, 'lark.card.action.steer') }, type: 'primary', size: 'small',
+            behaviors: [{ type: 'callback', value: { action: 'steer', task_id: taskId, ...callbackSessionOpt } }],
+            margin: '0px', element_id: 'steer'
+          },
+          {
+            tag: 'button', text: { tag: 'plain_text', content: tShared(locale, 'lark.card.action.cancel') }, type: 'default', size: 'small',
+            behaviors: [{ type: 'callback', value: { action: 'cancel', task_id: taskId, ...callbackSessionOpt } }],
+            margin: '0px', element_id: 'cancel'
+          }
+        ]
+      : state === 'running'
+        ? [{
+            tag: 'button', text: { tag: 'plain_text', content: tShared(locale, 'lark.card.action.interrupt') }, type: 'danger', size: 'small',
+            behaviors: [{ type: 'callback', value: { action: 'interrupt', task_id: taskId, ...callbackSessionOpt } }],
+            margin: '0px', element_id: 'interrupt'
+          }]
+        : (state === 'failed' || state === 'interrupted') && input.retryable !== false
+          ? [{
+              tag: 'button', text: { tag: 'plain_text', content: tShared(locale, 'lark.card.action.retry') }, type: 'primary', size: 'small',
+              behaviors: [{ type: 'callback', value: { action: 'retry', task_id: taskId, ...callbackSessionOpt } }],
+              margin: '0px', element_id: 'retry'
+            }]
+          : [];
+  // input.actions 一旦传入就以它为准（哪怕是空数组，用来清掉按钮）；否则回退到按状态生成的默认操作按钮。
   const actionButtons = input.actions !== undefined
     ? input.actions.map(item => ({
         tag: 'button', text: { tag: 'plain_text', content: item.label }, type: item.style ?? 'default', size: 'small',
-        behaviors: [{ type: 'callback', value: { action: item.action, task_id: taskId } }],
+        behaviors: [{ type: 'callback', value: { action: item.action, task_id: taskId, ...callbackSessionOpt } }],
         margin: '0px', element_id: item.elementId ?? item.action
       }))
-    : defaultActionButton ? [defaultActionButton] : [];
+    : defaultActionButtons;
   const footerColumns: any[] = [{
     tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center',
     elements: [{ tag: 'markdown', content: `<font color='grey'>${tShared(locale, 'lark.card.footer.taskElapsed', { taskId, elapsed: elapsedLabel(elapsedSeconds) })}</font>`, text_size: 'x-small', margin: '0px' }]
@@ -702,7 +832,7 @@ export function buildLarkCard(input: LarkCardInput = {}) {
     const finalElements = mainElements.filter(element => element.element_id === 'final_output');
     const traceElements = mainElements.filter(element => typeof element.element_id === 'string' && element.element_id.startsWith('trace_group_'));
     const otherElements = mainElements.filter(element => element.element_id !== 'final_output' && !(typeof element.element_id === 'string' && element.element_id.startsWith('trace_group_')));
-    const statusContent = `<text_tag color='${presentation.color}'>${liveTitle}</text_tag>　${elapsedLabel(elapsedSeconds)}`;
+    const statusContent = `<text_tag color='${normalizeTextTagColor(presentation.color)}'>${liveTitle}</text_tag>　${elapsedLabel(elapsedSeconds)}`;
     const loadingIcon = input.loadingImageKey
       ? { tag: 'custom_icon', img_key: input.loadingImageKey, size: '20px 20px' }
       : { tag: 'standard_icon', token: 'loading_outlined', color: 'grey', size: '14px 14px' };
@@ -714,12 +844,13 @@ export function buildLarkCard(input: LarkCardInput = {}) {
       text: { tag: 'lark_md', content: statusContent, text_size: 'small' },
       ...(state === 'running' ? { icon: loadingIcon } : {})
     };
+    const totalTraceSteps = traceElements.length + extractOmittedGroupCount(mainElements);
     const traceOverview = traceElements.length ? [{
       tag: 'collapsible_panel', element_id: 'trace_overview', expanded: state === 'running',
       direction: 'vertical', vertical_spacing: '2px', padding: '2px 0px 0px 0px', margin: '0px',
       header: {
         title: {
-          tag: 'markdown', content: `${state === 'running' ? tShared(locale, 'lark.card.overview.elapsedRunning') : tShared(locale, 'lark.card.overview.elapsedDone')} ${elapsedLabel(elapsedSeconds)}　<font color='${state === 'running' ? 'trace_running' : state === 'failed' ? 'trace_failure' : presentation.color}'>● ${liveTitle}</font>　<font color='grey'>${tShared(locale, 'lark.card.overview.steps', { count: traceElements.length })}</font>`, text_size: 'notation',
+          tag: 'markdown', content: `${state === 'running' ? tShared(locale, 'lark.card.overview.elapsedRunning') : tShared(locale, 'lark.card.overview.elapsedDone')} ${elapsedLabel(elapsedSeconds)}　<font color='${state === 'running' ? 'trace_running' : state === 'failed' ? 'trace_failure' : presentation.color}'>● ${liveTitle}</font>　<font color='grey'>${tShared(locale, 'lark.card.overview.steps', { count: totalTraceSteps })}</font>`, text_size: 'notation',
           ...(state === 'running' ? { icon: overviewLoadingIcon } : {})
         },
         vertical_align: 'center', icon: { tag: 'standard_icon', token: 'down-small-ccm_outlined', color: 'grey', size: '14px 14px' },
@@ -750,7 +881,7 @@ export function buildLarkCard(input: LarkCardInput = {}) {
       tag: 'column_set', element_id: 'task_action_row', flex_mode: 'none', horizontal_spacing: '8px', vertical_align: 'center', margin: '0px',
       columns: [
         { tag: 'column', width: 'weighted', weight: 1, vertical_align: 'center', elements: [actionSummary] },
-        { tag: 'column', width: 'auto', vertical_align: 'center', elements: actionButtons }
+        ...actionButtons.map(button => ({ tag: 'column', width: 'auto', vertical_align: 'center', elements: [button] }))
       ]
     }] : taskSummary;
     return [...taskHeader, primaryStatus, ...otherElements, ...finals];
@@ -765,7 +896,11 @@ export function buildLarkCard(input: LarkCardInput = {}) {
         const snippet = markdownToPlainPreview(typeof finalRaw === 'string' ? finalRaw : normalizedContent);
         return snippet ? `${summaryBadge}${taskName} · ${liveTitle}${summarySep}${snippet}` : `${summaryBadge}${taskName} · ${liveTitle}`;
       })();
-  const assemble = (mainElements: Array<Record<string, unknown>>) => ({
+  const runningTasksElement = buildLarkRunningTasksElement(input.runningTasks, {
+    webBaseUrl: input.webBaseUrl,
+    locale
+  });
+  const assemble = (mainElements: Array<Record<string, unknown>>, includeRunningTasks = true) => ({
     schema: '2.0',
     config: {
       update_multi: true,
@@ -782,6 +917,7 @@ export function buildLarkCard(input: LarkCardInput = {}) {
       direction: 'vertical', vertical_spacing: '2px', padding: '8px 12px 10px 12px',
       elements: [
         ...arrange(mainElements),
+        ...(includeRunningTasks && runningTasksElement ? [runningTasksElement] : []),
         {
           tag: 'column_set', flex_mode: 'none', horizontal_spacing: '8px', margin: '6px 0px 0px 0px',
           columns: footerColumns
@@ -805,19 +941,21 @@ export function buildLarkCard(input: LarkCardInput = {}) {
       elements.splice(firstGroup < 0 ? elements.length : firstGroup, 0, notice);
     }
   };
-  const stripGroupContent = (group: Record<string, unknown>): boolean => {
+  const stripGroupContent = (els: Array<Record<string, unknown>>, idx: number): boolean => {
+    const group = els[idx] as Record<string, unknown>;
     const groupElements = Array.isArray(group.elements) ? group.elements as Array<Record<string, unknown>> : [];
     // 1. 先移除思考过程元素
     const thinkingIndex = groupElements.findIndex(el => isThinkingElementContent(el.content));
     if (thinkingIndex >= 0) {
-      group.elements = groupElements.filter((_, i) => i !== thinkingIndex);
+      els[idx] = { ...group, elements: groupElements.filter((_, i) => i !== thinkingIndex) };
       return true;
     }
     // 2. 再移除工具的输入/输出内容，仅保留工具标题
     const toolIndex = groupElements.findIndex(el => typeof el.element_id === 'string' && el.element_id.startsWith('trace_tool_') && Array.isArray(el.elements) && el.elements.length > 0);
     if (toolIndex >= 0) {
-      const tool = groupElements[toolIndex] as Record<string, unknown>;
-      tool.elements = [];
+      const nextGroupElements = [...groupElements];
+      nextGroupElements[toolIndex] = { ...groupElements[toolIndex], elements: [] };
+      els[idx] = { ...group, elements: nextGroupElements };
       return true;
     }
     return false;
@@ -833,13 +971,13 @@ export function buildLarkCard(input: LarkCardInput = {}) {
     const remainingGroups = mainElements.filter(element => typeof element.element_id === 'string' && element.element_id.startsWith('trace_group_')).length;
     // 优先从最旧分组中剥离内容（思考过程、工具输入输出），保留分组结构；
     // 仅当分组已无内容可剥离时，才删除整个分组。
-    if (remainingGroups > 1 && stripGroupContent(group)) {
+    if (remainingGroups > 1 && stripGroupContent(mainElements, groupIndex)) {
       card = assemble(mainElements);
       continue;
     }
     // 只剩一个 trace 分组时，优先从分组内部移除最旧的子元素，保留最近的活动。
     if (remainingGroups === 1 && groupElements.length > 1) {
-      group.elements = groupElements.slice(1);
+      mainElements[groupIndex] = { ...group, elements: groupElements.slice(1) };
     } else {
       mainElements.splice(groupIndex, 1);
       omittedGroups++;
@@ -849,10 +987,12 @@ export function buildLarkCard(input: LarkCardInput = {}) {
   }
   if (withinLimits(card)) return card;
   const fallbackText = String((sourceMainElements.find(element => element.element_id === 'final_output') as any)?.content ?? (sourceMainElements.find(element => element.tag === 'markdown') as any)?.content ?? content ?? tShared(locale, 'lark.card.omission.tooLong'));
-  return assemble([
-    { tag: 'markdown', content: fallbackText.length > 4_000 ? `${fallbackText.slice(0, 3_999)}…` : fallbackText, text_align: 'left', text_size: 'normal_v2', margin: '0px' },
+  const fallbackElements = [
+    { tag: 'markdown', element_id: 'final_output', content: safeTruncateLarkMarkdown(fallbackText, 3_999, '…'), text_align: 'left', text_size: 'normal_v2', margin: '0px' },
     { tag: 'markdown', content: `<font color='grey'>${tShared(locale, 'lark.card.omission.overflow')}</font>`, text_size: 'x-small', margin: '8px 0px 0px 0px' }
-  ]);
+  ];
+  const fallbackCard = assemble(fallbackElements, true);
+  return withinLimits(fallbackCard) ? fallbackCard : assemble(fallbackElements, false);
 }
 
 export class LarkServiceError extends Error {
@@ -1139,6 +1279,8 @@ export class LarkCardService {
     sourceBadge?: LarkCardSourceBadge;
     locale?: Locale;
     idempotencyKey?: string;
+    webBaseUrl?: string;
+    runningTasks?: readonly LarkRunningTask[];
   }): Promise<LarkMessageResult> {
     const receiveId = required(input.receiveId, 'receiveId');
     const resolvedType = receiveIdType(input.receiveIdType);
@@ -1146,9 +1288,14 @@ export class LarkCardService {
     const locale = input.locale ?? getActiveServerLocale();
     const resolvedBadge = input.sourceBadge ?? buildLarkNotificationSourceBadge(undefined, locale);
     const badgeEl = buildLarkSourceBadgeElement(resolvedBadge, { margin: '0px 0px 4px 0px' });
+    const runningTasksEl = buildLarkRunningTasksElement(input.runningTasks, {
+      webBaseUrl: input.webBaseUrl,
+      locale
+    });
     const elements: Array<Record<string, unknown>> = [
       ...(badgeEl ? [badgeEl] : []),
-      { tag: 'markdown', content: degradeRichMarkdownForLark(input.markdown, locale), text_align: 'left', text_size: 'normal_v2', margin: '0px' }
+      { tag: 'markdown', content: degradeRichMarkdownForLark(input.markdown, locale), text_align: 'left', text_size: 'normal_v2', margin: '0px' },
+      ...(runningTasksEl ? [runningTasksEl] : [])
     ];
     if (input.actionUrl) {
       elements.push({

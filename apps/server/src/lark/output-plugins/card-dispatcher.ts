@@ -9,7 +9,13 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import { getActiveServerLocale } from '../../locale-service.js';
 import { LARK_ASK_CARD_CHANNEL } from '../ask-user-question-card.js';
-import { LarkServiceError, type LarkCardService, type LarkCardSourceBadge } from '../service.js';
+import {
+  LarkServiceError,
+  withLarkCardRunningTasks,
+  type LarkCardService,
+  type LarkCardSourceBadge,
+  type LarkRunningTask
+} from '../service.js';
 import { LarkTurnTracker, type LarkOutputPluginCardDedupKey } from '../turn-tracker.js';
 import { LARK_OUTPUT_PLUGIN_CARD_CHANNEL } from './declarative-adapter.js';
 import type { LarkOutputPluginAdapterRegistry } from './registry.js';
@@ -46,6 +52,8 @@ export interface DispatchLarkOutputPluginCardInput {
   spec: unknown;
   sourceBadge?: LarkCardSourceBadge;
   locale?: Locale;
+  /** 可选：主会话当前时刻在途进行中的任务快照（仅主会话传入；轻巧附着在交互卡片底部，不破坏表单/按钮布局）。 */
+  runningTasks?: readonly LarkRunningTask[];
 }
 
 export function cardChannelForOutputPlugin(pluginId: string): string {
@@ -172,7 +180,13 @@ export async function dispatchLarkOutputPluginCard(
       ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
       locale: input.locale ?? getActiveServerLocale()
     };
-    const card = adapter.buildCard(cardBuildInput);
+    const rawCard = adapter.buildCard(cardBuildInput);
+    const card = input.runningTasks?.length
+      ? withLarkCardRunningTasks(rawCard, input.runningTasks, {
+          webBaseUrl: input.webBaseUrl,
+          locale: cardBuildInput.locale
+        })
+      : rawCard;
     const idempotencyKey = buildLarkOutputPluginCardIdempotencyKey(dedupKey);
 
     const deliverCard = (payloadCard: Record<string, unknown>, idemKey: string) => (

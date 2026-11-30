@@ -22,12 +22,13 @@ import type { HandoverCatLike } from './kitten-handover.js';
 import { LARK_ASK_CARD_CHANNEL } from './ask-user-question-card.js';
 import { LarkMessageCoordinator } from './listener.js';
 import { registerLarkRoutes } from './routes.js';
-import { buildLarkCard } from './service.js';
+import { buildLarkCard, LarkServiceError } from './service.js';
 import { LarkTurnTracker } from './turn-tracker.js';
 import {
   classifyTurnSource,
   formatSyncedTaskName,
   isSilentScheduledOutput,
+  larkSyncCardChannel,
   LarkTurnSyncService,
   redactSensitiveContent,
   type LarkTurnSyncCardPort,
@@ -1483,5 +1484,209 @@ describe('LarkTurnSyncService', () => {
       readOnly: true,
       sourceBadge: { label: '🕊️ 飞书表情', color: 'turquoise' }
     });
+  });
+
+  it('persists streaming sync cards and finalizes in-flight cards as interrupted-by-restart during graceful close()', async () => {
+    vi.useFakeTimers();
+    try {
+      const repos = createTestRepos();
+      await seedBot(repos, { quietReply: false, pushIntervalMs: 500 });
+      await bindHandover(repos, { sessionId: 'ses_shutdown', chatId: 'oc_shutdown_chat' });
+
+      const runtime = new FakeSyncRuntime();
+      runtime.addSession({ id: 'ses_shutdown' });
+      const cardService = fakeCardService();
+      const service = new LarkTurnSyncService({
+        runtime,
+        configRepository: repos.config,
+        cardMappings: repos.channelMappings,
+        turnTracker: new LarkTurnTracker(),
+        resolveService: async () => cardService,
+        nowMs: () => Date.now(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+      });
+      service.start();
+
+      await service.handleTurnStart({
+        sessionId: 'ses_shutdown',
+        taskId: 'task_shutdown_1',
+        prompt: '📋 督办 · 检查夜间构建',
+        agentId: 'antigravity',
+        taskOrigin: 'injected',
+        timestamp: new Date().toISOString()
+      });
+      runtime.pushSessionEvent('ses_shutdown', {
+        id: 'ev_sd_1',
+        sessionId: 'ses_shutdown',
+        sequence: 1,
+        type: 'thinking',
+        timestamp: new Date().toISOString(),
+        data: { text: '正在检查构建产物\n\n准备汇总结果' }
+      });
+
+      // 首帧建卡并持久化到 lark-sync-card:<appId>
+      await vi.advanceTimersByTimeAsync(550);
+      await service.flushPending();
+      expect(cardService.send).toHaveBeenCalledTimes(1);
+      const runningRows = await repos.channelMappings.list(larkSyncCardChannel('cli_bot'));
+      expect(runningRows).toHaveLength(1);
+      expect(JSON.parse(runningRows[0]!.extra ?? '{}')).toMatchObject({
+        card_message_id: 'om_card_1',
+        task_id: 'task_shutdown_1',
+        state: 'running'
+      });
+
+      // 模拟 daemon 优雅停机（自更新重启）
+      await service.close();
+
+      expect(cardService.update).toHaveBeenCalledTimes(1);
+      const finalCall = cardService.update.mock.calls[0]![0] as { messageId: string; state: string; elements: unknown[] };
+      expect(finalCall).toMatchObject({ messageId: 'om_card_1', state: 'interrupted' });
+      expect(JSON.stringify(finalCall.elements)).toContain('agentdock_restart_interrupted');
+      expect(JSON.stringify(finalCall.elements)).toContain('服务重启，本轮执行已中断');
+      // 确认思考过程多段落不会产生孤立 </font>
+      expect(JSON.stringify(finalCall.elements)).not.toMatch(/<font[^>]*>[^<]*\\n/);
+
+      const closedRows = await repos.channelMappings.list(larkSyncCardChannel('cli_bot'));
+      expect(JSON.parse(closedRows[0]!.extra ?? '{}')).toMatchObject({
+        card_message_id: 'om_card_1',
+        state: 'interrupted'
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reconciles orphaned streaming sync cards on startup after crash/restart and falls back to replacement when unupdatable', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos, { quietReply: false, pushIntervalMs: 500 });
+    await bindHandover(repos, { sessionId: 'ses_orphan', chatId: 'oc_orphan_chat' });
+
+    const startedAt = Date.now() - 25_000;
+    const updatedAt = new Date(startedAt + 12_000).toISOString();
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession({ id: 'ses_orphan', state: 'interrupted', interruptIntent: 'daemon_restart' });
+    runtime.addTask({
+      id: 'task_orphan_ok',
+      sessionId: 'ses_orphan',
+      prompt: '📋 督办 · 重启前中断任务',
+      origin: 'injected',
+      status: 'interrupted',
+      createdAt: new Date(startedAt).toISOString(),
+      updatedAt
+    });
+    runtime.addTask({
+      id: 'task_orphan_expired',
+      sessionId: 'ses_orphan',
+      prompt: '📋 督办 · 不可更新旧卡',
+      origin: 'injected',
+      status: 'interrupted',
+      createdAt: new Date(startedAt).toISOString(),
+      updatedAt
+    });
+    runtime.pushSessionEvent('ses_orphan', {
+      id: 'ev_o1', sessionId: 'ses_orphan', sequence: 1, type: 'text', timestamp: new Date(startedAt).toISOString(),
+      data: { role: 'user', taskId: 'task_orphan_ok', text: '重启前中断任务' }
+    });
+    runtime.pushSessionEvent('ses_orphan', {
+      id: 'ev_o2', sessionId: 'ses_orphan', sequence: 2, type: 'thinking', timestamp: new Date(startedAt + 2_000).toISOString(),
+      data: { text: '正在执行步骤一' }
+    });
+    runtime.pushSessionEvent('ses_orphan', {
+      id: 'ev_o3', sessionId: 'ses_orphan', sequence: 3, type: 'task', timestamp: updatedAt,
+      data: { task: { id: 'task_orphan_ok', status: 'interrupted' } }
+    });
+    runtime.pushSessionEvent('ses_orphan', {
+      id: 'ev_o4', sessionId: 'ses_orphan', sequence: 4, type: 'status', timestamp: updatedAt,
+      data: { state: 'interrupted', interruptIntent: 'daemon_restart' }
+    });
+
+    const channel = larkSyncCardChannel('cli_bot');
+    await repos.channelMappings.save({
+      id: `${channel}:task_orphan_ok`,
+      channel,
+      externalId: 'task_orphan_ok',
+      sessionId: 'ses_orphan',
+      createdAt: new Date(startedAt).toISOString(),
+      extra: JSON.stringify({
+        app_id: 'cli_bot',
+        chat_id: 'oc_orphan_chat',
+        receive_id_type: 'chat_id',
+        chat_type: 'group',
+        card_message_id: 'om_orphan_1',
+        task_id: 'task_orphan_ok',
+        session_id: 'ses_orphan',
+        task_name: '重启前中断任务',
+        source_badge: { label: '🐾 小猫督办', color: 'purple' },
+        state: 'running',
+        started_at: startedAt
+      })
+    });
+    await repos.channelMappings.save({
+      id: `${channel}:task_orphan_expired`,
+      channel,
+      externalId: 'task_orphan_expired',
+      sessionId: 'ses_orphan',
+      createdAt: new Date(startedAt).toISOString(),
+      extra: JSON.stringify({
+        app_id: 'cli_bot',
+        chat_id: 'oc_orphan_chat',
+        receive_id_type: 'chat_id',
+        chat_type: 'group',
+        card_message_id: 'om_orphan_expired',
+        task_id: 'task_orphan_expired',
+        session_id: 'ses_orphan',
+        task_name: '不可更新旧卡',
+        source_badge: { label: '🐾 小猫督办', color: 'purple' },
+        state: 'running',
+        started_at: startedAt
+      })
+    });
+
+    const cardService: LarkTurnSyncCardPort = {
+      send: vi.fn(async input => ({ messageId: 'om_orphan_replacement', chatId: input.chatId })),
+      update: vi.fn(async input => {
+        if (input.messageId === 'om_orphan_expired') {
+          throw new LarkServiceError('LARK_OPENAPI_ERROR', 'message cannot be updated', 502, { upstreamCode: 230012 });
+        }
+        return { messageId: input.messageId };
+      }),
+      sendText: vi.fn(async input => ({ messageId: 'om_txt', chatId: input.chatId }))
+    };
+
+    const service = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: new LarkTurnTracker(),
+      resolveService: async () => cardService,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    });
+    cleanups.push(() => service.close());
+
+    await expect(service.reconcile()).resolves.toBe(0);
+
+    // 1) 可更新原卡：原地 PATCH 为 interrupted + 服务重启中断提示
+    expect(cardService.update).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_orphan_1',
+      state: 'interrupted',
+      readOnly: true
+    }));
+    const okUpdate = (cardService.update as ReturnType<typeof vi.fn>).mock.calls.find(call => call[0].messageId === 'om_orphan_1')?.[0];
+    expect(JSON.stringify(okUpdate.elements)).toContain('agentdock_restart_interrupted');
+    expect(JSON.stringify(okUpdate.elements)).toContain('正在执行步骤一');
+
+    // 2) 不可更新原卡：补发幂等终态卡并更新持久化状态
+    expect(cardService.send).toHaveBeenCalledWith(expect.objectContaining({
+      chatId: 'oc_orphan_chat',
+      state: 'interrupted',
+      readOnly: true,
+      idempotencyKey: expect.stringMatching(/^tsync_rec_/)
+    }));
+
+    const rows = await repos.channelMappings.list(channel);
+    const byTask = new Map(rows.map(row => [row.externalId, JSON.parse(row.extra ?? '{}')]));
+    expect(byTask.get('task_orphan_ok')).toMatchObject({ state: 'interrupted', card_message_id: 'om_orphan_1' });
+    expect(byTask.get('task_orphan_expired')).toMatchObject({ state: 'interrupted', card_message_id: 'om_orphan_replacement' });
   });
 });
