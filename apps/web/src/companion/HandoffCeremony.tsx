@@ -89,13 +89,14 @@ function CeremonyDialog({ initialId }: { initialId?: string }) {
     setSuccessor(current => JSON.stringify(current) === JSON.stringify(source) ? current : source);
   }, [customized, handoff?.successorConfig, overview.data?.cat]);
 
-  // 仪式结束：主会话、便签、会话列表都变了，刷新一遍。
+  // 仪式结束：主会话、便签、会话列表与托管群绑定都变了，刷新一遍。
   const finalState = isCeremonyFinal(handoff?.state) ? handoff?.state : undefined;
   useEffect(() => {
     if (!finalState) return;
     void qc.invalidateQueries({ queryKey: ['assistant-state'] });
     void qc.invalidateQueries({ queryKey: ['assistant-lifecycle'] });
     void qc.invalidateQueries({ queryKey: ['sessions'] });
+    void qc.invalidateQueries({ queryKey: ['session-handover'] });
   }, [finalState, qc]);
 
   const refresh = (view: HandoffView) => {
@@ -126,7 +127,7 @@ function CeremonyDialog({ initialId }: { initialId?: string }) {
   });
   // 换代完成后把飞书机器人名称/头像同步成新猫；不支持时后端会带原因回来，这里原样展示。
   const syncBot = useMutation({
-    mutationFn: () => api.handoverSyncBot(handoff!.fromSessionId),
+    mutationFn: () => api.handoverSyncBot(handoff!.toSessionId ?? handoff!.fromSessionId),
     onSuccess: result => setSyncNotice({ ok: result.ok, message: result.message }),
     onError: value => setSyncNotice({ ok: false, message: errorText(value) })
   });
@@ -262,7 +263,7 @@ function InviteBody({
       <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[12.5px] text-zinc-600">
         <li>{L("旧主会话归档成只读：对话、事件、便签、草稿、watch、文件索引一条不删。", "The previous main session is archived as read-only — all chats, events, notes, drafts, watches, and file indexes stay intact.")}</li>
         <li>{L("新猫默认继承 Agent / 模型 / 思考深度 / 工作目录，也可以在「接班配置」里换；交接说明是系统轮次，不冒充你说话。", "The successor inherits Agent, model, reasoning, and workspace by default (customizable below); the handover brief runs as a system turn.")}</li>
-        <li>{L("没做完的事项、watch、待确认草稿转给新猫；已完成的便签折叠进归档区，随时能取出。", "Active tasks, watches, and pending drafts transfer to the successor; completed notes fold into the archive shelf.")}</li>
+        <li>{L("没做完的事项、watch、待确认草稿与飞书托管群绑定自动转给新猫；已完成的便签折叠进归档区，随时能取出。", "Active tasks, watches, pending drafts, and hosted Lark group bindings transfer automatically to the successor; completed notes fold into the archive shelf.")}</li>
         <li>{L("任何一步失败都会自动回滚，旧主会话不会丢。", "Any failure rolls back automatically with zero data loss.")}</li>
       </ul>
     </section>

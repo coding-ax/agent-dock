@@ -1,7 +1,13 @@
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
-import { makeId, now, RuntimeError, type RepositoryBundle, type Session, type TaskRecord } from '@agent-dock/agent-dock-shared';
+import { makeId, now, RuntimeError, type ChannelMapping, type RepositoryBundle, type Session, type TaskRecord } from '@agent-dock/agent-dock-shared';
 import type { AssistantStore } from './store.js';
 import type { AssistantTask, CompanionProfile } from './types.js';
+import {
+  applyHandoverBindingMigrations,
+  healRetiredMainHandoverBindings,
+  planHandoverBindingMigrations,
+  restoreHandoverBindings
+} from '../lark/handover-binding.js';
 import {
   DEFAULT_LIFECYCLE_CONFIG,
   acknowledgeAll, advanceAge, applyLifecycleConfigPatch, assertTransition, buildHandoffPackage, buildMaintenancePrompt,
@@ -47,6 +53,8 @@ export interface LifecycleHost {
   agentCatalog(agentId: string): Promise<HandoffAgentOption | undefined>;
   /** 主会话交接完成切换、即将归档旧主会话前的钩子（如迁移旧主会话上的存量定时任务）。 */
   onMainSessionHandoff?(fromSessionId: string, toSessionId: string): Promise<void> | void;
+  /** 飞书托管群绑定在交接迁移、失败回滚或启动期存量自愈后变更时的通知钩子（用于刷新内存缓存）。 */
+  onHandoverBindingsChanged?(change: { fromSessionIds: string[]; toSessionId: string; chatIds: string[] }): Promise<void> | void;
 }
 
 export interface AssistantLifecycleOptions {
@@ -99,6 +107,50 @@ export class AssistantLifecycle {
     const run = this.store.activeMaintenanceRun();
     if (run) await this.checkMaintenanceCompletion(true);
     await this.ensureCat();
+    await this.healRetiredHandoverBindings();
+  }
+
+  /**
+   * 存量托管群自愈：仅对明确属于 `assistant_lineage` 血缘、指向已退休主会话且同家族存在未归档在岗继任者的
+   * 飞书托管群绑定，原子迁移到当前在岗主会话；绝不触碰普通会话或普通飞书群。
+   */
+  async healRetiredHandoverBindings() {
+    try {
+      const healed = await healRetiredMainHandoverBindings({
+        mappings: this.repos.channelMappings,
+        configs: this.repos.config,
+        lineage: this.lineage(),
+        getSession: id => this.repos.sessions.get(id),
+        log: {
+          info: (details, message) => this.log.info(`${message ?? '自愈飞书托管群绑定'}：${JSON.stringify(details)}`),
+          warn: (details, message) => this.log.warn(`${message ?? '自愈飞书托管群绑定警告'}：${JSON.stringify(details)}`)
+        }
+      });
+      if (healed.length) {
+        const byTarget = new Map<string, { fromSessionIds: Set<string>; chatIds: Set<string> }>();
+        for (const item of healed) {
+          const bucket = byTarget.get(item.toSessionId) ?? { fromSessionIds: new Set<string>(), chatIds: new Set<string>() };
+          bucket.fromSessionIds.add(item.fromSessionId);
+          bucket.chatIds.add(item.chatId);
+          byTarget.set(item.toSessionId, bucket);
+        }
+        for (const [toSessionId, bucket] of byTarget) {
+          try {
+            await this.host.onHandoverBindingsChanged?.({
+              fromSessionIds: [...bucket.fromSessionIds],
+              toSessionId,
+              chatIds: [...bucket.chatIds]
+            });
+          } catch (error) {
+            this.log.warn(`自愈托管群后刷新飞书内存缓存失败：${errorMessage(error)}`);
+          }
+        }
+      }
+      return healed;
+    } catch (error) {
+      this.log.warn(`启动期自愈主会话飞书托管群绑定失败：${errorMessage(error)}`);
+      return [];
+    }
   }
 
   start() {
@@ -821,10 +873,10 @@ export class AssistantLifecycle {
       await this.host.nameSession(session.id, successorName);
       this.markStep(id, 'spawning', `新主会话 ${session.id}`);
 
-      // ---- transferring：便签交接，每条单独记账；已关闭的折叠进归档区
+      // ---- transferring：便签与飞书托管群交接，每条单独记账；已关闭的折叠进归档区
       current = 'transferring';
       this.advance(id, 'transferring');
-      await this.transferItems(id, session.id);
+      await this.transferItems(id, fromCat, fromSession.id, session.id);
       const batch = closedCount ? this.archiveNotes({ source: 'handoff', handoffId: id, batchId, reason: `交接 ${id}：已完成便签折叠进归档区` }) : undefined;
       if (batch) this.store.saveHandoff({ ...this.store.getHandoff(id)!, archiveBatchId: batch.id });
       const transfers = this.store.listTransfers(id);
@@ -874,7 +926,7 @@ export class AssistantLifecycle {
     await this.deliverBriefing(id);
   }
 
-  private async transferItems(id: string, toSessionId: string) {
+  private async transferItems(id: string, fromCat: CatRecord, fromSessionId: string, toSessionId: string) {
     const watches = this.store.listWatches();
     const sessions = new Map<string, { archivedAt?: string; state: string } | undefined>();
     const tasks = this.store.listTasks();
@@ -904,6 +956,110 @@ export class AssistantLifecycle {
         record.detail = `转交失败：${errorMessage(error)}`;
       }
       this.store.saveTransfer(record);
+    }
+
+    // 迁移飞书托管群绑定与会话级同步覆写（Write-Ahead 记账 + 单事务原子写库 + 刷新内存缓存）。
+    // 任意一步持久化失败都直接抛出，交由外层回滚机制在提交点前整体回滚，杜绝「交接成功但群绑定落空」。
+    const ancestorIds = this.ancestorSessionIds(fromCat);
+    const handoverPlan = await planHandoverBindingMigrations({
+      mappings: this.repos.channelMappings,
+      configs: this.repos.config,
+      fromSessionId,
+      toSessionId,
+      sourceSessionIds: ancestorIds
+    });
+    if (handoverPlan.bindings.length || handoverPlan.turnSyncMigration) {
+      const plannedRecords: TransferRecord[] = [];
+      for (let index = 0; index < handoverPlan.bindings.length; index++) {
+        const binding = handoverPlan.bindings[index]!;
+        const existing = this.store.getTransfer(id, 'lark_handover', binding.previousMapping.id);
+        if (existing && existing.status !== 'failed' && existing.status !== 'reverted') continue;
+        const stamp = now();
+        const previousData: Record<string, unknown> = {
+          mapping: existing?.previous?.mapping ?? binding.previousMapping,
+          appId: binding.appId,
+          chatId: binding.chatId,
+          fromSessionId: binding.fromSessionId,
+          toSessionId: binding.toSessionId,
+          ...(index === 0 && handoverPlan.turnSyncMigration ? {
+            turnSyncRevert: {
+              toSessionId,
+              ...(handoverPlan.turnSyncMigration.previousTargetMapping
+                ? { previousTargetMapping: handoverPlan.turnSyncMigration.previousTargetMapping }
+                : {})
+            }
+          } : {})
+        };
+        const record: TransferRecord = {
+          id: existing?.id ?? makeId('atransfer'),
+          handoffId: id,
+          kind: 'lark_handover',
+          itemId: binding.previousMapping.id,
+          title: binding.name ?? binding.chatId,
+          status: 'transferred',
+          detail: '飞书托管群绑定、入站路由与全轮次同步策略已转交给新猫',
+          previous: previousData,
+          createdAt: existing?.createdAt ?? stamp,
+          updatedAt: stamp
+        };
+        this.store.saveTransfer(record);
+        plannedRecords.push(record);
+      }
+
+      if (!handoverPlan.bindings.length && handoverPlan.turnSyncMigration) {
+        const itemId = handoverPlan.turnSyncMigration.nextMapping.id;
+        const existing = this.store.getTransfer(id, 'lark_handover', itemId);
+        if (!existing || existing.status === 'failed' || existing.status === 'reverted') {
+          const stamp = now();
+          const record: TransferRecord = {
+            id: existing?.id ?? makeId('atransfer'),
+            handoffId: id,
+            kind: 'lark_handover',
+            itemId,
+            title: '飞书同步策略覆写',
+            status: 'transferred',
+            detail: '会话级飞书同步覆写已继承给新猫',
+            previous: {
+              fromSessionId: handoverPlan.turnSyncMigration.fromSessionId,
+              toSessionId,
+              turnSyncRevert: {
+                toSessionId,
+                ...(handoverPlan.turnSyncMigration.previousTargetMapping
+                  ? { previousTargetMapping: handoverPlan.turnSyncMigration.previousTargetMapping }
+                  : {})
+              }
+            },
+            createdAt: existing?.createdAt ?? stamp,
+            updatedAt: stamp
+          };
+          this.store.saveTransfer(record);
+          plannedRecords.push(record);
+        }
+      }
+
+      if (plannedRecords.length) {
+        try {
+          await applyHandoverBindingMigrations(this.repos.channelMappings, handoverPlan);
+        } catch (error) {
+          for (const rec of plannedRecords) {
+            rec.status = 'failed';
+            rec.detail = `飞书托管群迁移失败：${errorMessage(error)}`;
+            this.store.saveTransfer(rec);
+          }
+          throw new Error(`迁移飞书托管群绑定失败：${errorMessage(error)}`);
+        }
+        if (handoverPlan.bindings.length) {
+          try {
+            await this.host.onHandoverBindingsChanged?.({
+              fromSessionIds: [...new Set([fromSessionId, ...handoverPlan.bindings.map(item => item.fromSessionId)])],
+              toSessionId,
+              chatIds: handoverPlan.bindings.map(item => item.chatId)
+            });
+          } catch (error) {
+            this.log.warn(`交接后刷新飞书托管群内存缓存失败（入站消息仍会自动按库解析）：${errorMessage(error)}`);
+          }
+        }
+      }
     }
   }
 
@@ -988,12 +1144,67 @@ export class AssistantLifecycle {
         this.writeAlerts(acknowledgeAll(emptyAlertState(fromCat.id), fromCat.id, record.metrics as LifecycleMetrics, this.getConfig()));
       }
     });
-    await attempt('便签交接', () => {
-      for (const transfer of this.store.listTransfers(id)) {
+    await attempt('便签交接', async () => {
+      const transfers = this.store.listTransfers(id);
+      const handoverTransfers: TransferRecord[] = [];
+      const handoverToRestore: ChannelMapping[] = [];
+      let revertTurnSync: { toSessionId: string; previousTargetMapping?: ChannelMapping } | undefined;
+      const revertedChatsByTarget = new Map<string, { fromSessionIds: Set<string>; chatIds: Set<string> }>();
+
+      for (const transfer of transfers) {
         if (transfer.status === 'reverted') continue;
+        if (transfer.kind === 'lark_handover') {
+          handoverTransfers.push(transfer);
+          const prevMapping = transfer.previous?.mapping as ChannelMapping | undefined;
+          if (
+            prevMapping
+            && typeof prevMapping.id === 'string'
+            && typeof prevMapping.channel === 'string'
+            && typeof prevMapping.externalId === 'string'
+            && typeof prevMapping.sessionId === 'string'
+          ) {
+            handoverToRestore.push(prevMapping);
+            const bucket = revertedChatsByTarget.get(prevMapping.sessionId) ?? { fromSessionIds: new Set<string>(), chatIds: new Set<string>() };
+            if (typeof transfer.previous?.toSessionId === 'string') bucket.fromSessionIds.add(transfer.previous.toSessionId);
+            if (record.toSessionId) bucket.fromSessionIds.add(record.toSessionId);
+            bucket.chatIds.add(prevMapping.externalId);
+            revertedChatsByTarget.set(prevMapping.sessionId, bucket);
+          }
+          const turnSyncRevert = transfer.previous?.turnSyncRevert as { toSessionId?: string; previousTargetMapping?: ChannelMapping } | undefined;
+          if (turnSyncRevert?.toSessionId) {
+            revertTurnSync = {
+              toSessionId: turnSyncRevert.toSessionId,
+              ...(turnSyncRevert.previousTargetMapping ? { previousTargetMapping: turnSyncRevert.previousTargetMapping } : {})
+            };
+          }
+          continue;
+        }
         if (transfer.kind === 'watch' && typeof transfer.previous?.ownerSessionId === 'string') {
           this.store.setWatchOwner(transfer.itemId, transfer.previous.ownerSessionId);
         }
+        transfer.status = 'reverted';
+        transfer.detail = `已回滚${transfer.detail ? `（原：${transfer.detail}）` : ''}`;
+        this.store.saveTransfer(transfer);
+      }
+
+      if (handoverToRestore.length || revertTurnSync) {
+        await restoreHandoverBindings(this.repos.channelMappings, {
+          previousMappings: handoverToRestore,
+          ...(revertTurnSync ? { revertTurnSync } : {})
+        });
+        for (const [restoredSessionId, bucket] of revertedChatsByTarget) {
+          try {
+            await this.host.onHandoverBindingsChanged?.({
+              fromSessionIds: [...bucket.fromSessionIds],
+              toSessionId: restoredSessionId,
+              chatIds: [...bucket.chatIds]
+            });
+          } catch (error) {
+            this.log.warn(`交接回滚后刷新飞书托管群内存缓存失败：${errorMessage(error)}`);
+          }
+        }
+      }
+      for (const transfer of handoverTransfers) {
         transfer.status = 'reverted';
         transfer.detail = `已回滚${transfer.detail ? `（原：${transfer.detail}）` : ''}`;
         this.store.saveTransfer(transfer);

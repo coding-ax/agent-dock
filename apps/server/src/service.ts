@@ -120,14 +120,16 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     schedules = new ScheduleService(repos.schedules, repos.sessions, runtime, {
       resolveMainSessionId: () => assistant?.mainSessionId
     });
-    const legacyLarkNotify = createLarkNotifier(repos, env);
+    const legacyLarkNotify = createLarkNotifier(repos, env, () => assistant?.lifecycle.lineage() ?? []);
     notifications = new NotificationService({
       runtime,
       repos,
       env,
       cwd: config.defaultCwd,
-      isAssistantSubtask: sessionId => assistant?.isTaskSession(sessionId) ?? false
+      isAssistantSubtask: sessionId => assistant?.isTaskSession(sessionId) ?? false,
+      getLineage: () => assistant?.lifecycle.lineage() ?? []
     });
+    let larkHandoverRuntimeSync: ((change: { fromSessionIds: readonly string[]; toSessionId: string; chatIds?: readonly string[] }) => void) | undefined;
     // 主会话/事项/watch/督办。旧 sources-router 从 M0 起不再构造，代码留到 M2 删除。
     assistant = new AssistantService({
       databaseUrl: config.databaseUrl,
@@ -151,6 +153,10 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
       },
       onMainSessionHandoff: async fromSessionId => {
         await schedules?.migrateSessionAppendSchedulesToMain(fromSessionId);
+      },
+      onHandoverBindingsChanged: change => {
+        for (const oldId of change.fromSessionIds) capabilities.evictSession(oldId);
+        larkHandoverRuntimeSync?.(change);
       },
       boardSnapshot: () => boards ? boards.snapshotForMainSession() : Promise.resolve(''),
       onTaskMutated: task => {
@@ -214,7 +220,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
         return false;
       }
     });
-    app = await buildApp(runtime, { webRoot, webAuth, shareLinks, schedules, ...(assistant ? { assistant } : {}), ...(selfUpdate ? { selfUpdate } : {}), system: { keepAwake, locale: localeService, ...(autostart ? { autostart } : {}) }, llm: { service: llm }, sideChatConfig, outputPlugins, askUserQuestion, notifications, boards, themes, taskRecovery, lark: { env, config: repos.config, agents: repos.agents, cardMappings: repos.channelMappings, runtime, agentTools, turnTracker: larkTurnTracker, listeningDisabled: env.AGENTDOCK_DISABLE_LARK_LISTENER === 'true' }, larkAvatar });
+    app = await buildApp(runtime, { webRoot, webAuth, shareLinks, schedules, ...(assistant ? { assistant } : {}), ...(selfUpdate ? { selfUpdate } : {}), system: { keepAwake, locale: localeService, ...(autostart ? { autostart } : {}) }, llm: { service: llm }, sideChatConfig, outputPlugins, askUserQuestion, notifications, boards, themes, taskRecovery, lark: { env, config: repos.config, agents: repos.agents, cardMappings: repos.channelMappings, runtime, agentTools, turnTracker: larkTurnTracker, listeningDisabled: env.AGENTDOCK_DISABLE_LARK_LISTENER === 'true', onHandoverCacheSyncReady: sync => { larkHandoverRuntimeSync = sync; } }, larkAvatar });
     await app.listen(listenOptions(config));
     // 听到端口后再开始扫描：启动失败时不会先投递出去一半。
     notifications.start();

@@ -32,10 +32,11 @@ import { sleep } from '../daemon/time.js';
 import { parseLarkMessageContent } from './message-content.js';
 import { isLarkOperatorAllowed, type OperatorAccessInput } from './access-config.js';
 import { defaultHighRiskPattern, deleteLarkConfig, normalizeLarkTurnSyncConfig, publicLarkConfigs, readLarkConfig, readLarkConfigs, saveLarkConfig, type LarkTurnSyncConfigInput, type SaveLarkConfigInput } from './config.js';
-import { LarkLongConnectionListenerPool, LarkMessageCoordinator, larkHandoverChannel, type LarkListenerPool, type LarkMessageEvent } from './listener.js';
+import { DEFAULT_POST_CALLBACK_CARD_PATCH_DELAY_MS, LarkLongConnectionListenerPool, LarkMessageCoordinator, larkHandoverChannel, type LarkListenerPool, type LarkMessageEvent } from './listener.js';
 import {
   createLarkSessionBindingLookup,
   parseHandoverMappingExtra,
+  rewriteHandoverMappingSession,
   saveSessionTurnSyncOverride
 } from './handover-binding.js';
 import { LarkTurnTracker } from './turn-tracker.js';
@@ -166,6 +167,8 @@ export interface LarkRoutesOptions {
   turnTracker?: LarkTurnTracker;
   /** 普通会话任务中断恢复服务：确认卡模式下负责投递飞书确认卡与处理按钮回调。 */
   taskRecovery?: TaskRecoveryService;
+  /** 注册主会话交接/自愈后刷新飞书内存路由缓存的回调。 */
+  onHandoverCacheSyncReady?: (sync: (change: { fromSessionIds: readonly string[]; toSessionId: string; chatIds?: readonly string[] }) => void) => void;
 }
 
 type ReactionChatInfo = { webChatId?: string; name?: string; type?: 'p2p' | 'group' | 'topic' | 'unknown' };
@@ -306,6 +309,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
     outputPlugins: resolvedOutputPlugins,
     larkPluginAdapters: resolvedPluginAdapters,
     turnTracker,
+    getLineage: lineage,
     env,
     fetcher,
     peerBotAuthorized: (appId, chatId, senderOpenId) => options.agentTools?.isConfiguredPeer(appId, chatId, senderOpenId) ?? Promise.resolve(false),
@@ -431,6 +435,12 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   }
   const chatCache = new LarkBotChatCache(20_000);
   const fallbackCoordinators = new Map<string, LarkMessageCoordinator>();
+  options.onHandoverCacheSyncReady?.(change => {
+    listener.rebindHandoverSession?.(change);
+    for (const coordinator of fallbackCoordinators.values()) {
+      coordinator.rebindHandoverSession(change);
+    }
+  });
   const clearFallbackCoordinator = (appId?: string) => {
     if (!appId) {
       for (const coordinator of fallbackCoordinators.values()) coordinator.stop();
@@ -640,11 +650,15 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
     const appId = request.body?.appId?.trim();
     if (!appId) throw new LarkServiceError('INVALID_HANDOVER', 'appId is required', 400);
     const channel = larkHandoverChannel(appId);
-    // 一个会话只托管到一个群：重复提交（双击、换个机器人再点）不能再建第二个群去驱动同一会话。
+    // 一个会话只托管到一个群：重复提交（双击、换个机器人再点、或主会话换代已继承托管群）不能再建第二个群。
     const appIds = new Set([appId, ...(await readLarkConfigs(options.config)).map(config => config.appId)]);
     for (const id of appIds) {
       const existing = (await options.cardMappings.list(larkHandoverChannel(id))).find(item => item.sessionId === sessionId);
       if (existing) throw new LarkServiceError('SESSION_ALREADY_HANDED_OVER', '该会话已托管到飞书群，请直接打开已有的托管群', 409);
+    }
+    const inherited = sessionBindingLookup ? await sessionBindingLookup(sessionId).catch(() => undefined) : undefined;
+    if (inherited?.kind === 'handover') {
+      throw new LarkServiceError('SESSION_ALREADY_HANDED_OVER', '该会话已托管到飞书群，请直接打开已有的托管群', 409);
     }
     // 主会话托管时用当前小猫的名字（血缘里在岗那只）；普通会话仍走会话标题。
     // 群名兜底也必须清洗：会话标题对附件首发的会话等于一条路径，直接拿来当群名会建出
@@ -760,7 +774,10 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
     const config = await readLarkConfig(options.config, binding.appId);
     const botTurnSync = normalizeLarkTurnSyncConfig(config?.turnSync);
     if (binding.kind === 'handover' && binding.mapping) {
-      const extra = parseHandoverMappingExtra(binding.mapping.extra);
+      const targetMapping = binding.mapping.sessionId !== sessionId
+        ? rewriteHandoverMappingSession(binding.mapping, sessionId)
+        : binding.mapping;
+      const extra = parseHandoverMappingExtra(targetMapping.extra);
       if (body?.turnSync === null) {
         delete extra.turnSync;
       } else if (body?.turnSync && typeof body.turnSync === 'object') {
@@ -768,7 +785,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         extra.turnSync = normalizeLarkTurnSyncConfig(body.turnSync, current);
       }
       await options.cardMappings.save({
-        ...binding.mapping,
+        ...targetMapping,
         extra: JSON.stringify(extra)
       });
     } else if (body?.turnSync === null) {
@@ -1021,7 +1038,9 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
             options.askUserQuestion,
             resolvedOutputPlugins,
             resolvedPluginAdapters,
-            turnTracker
+            turnTracker,
+            DEFAULT_POST_CALLBACK_CARD_PATCH_DELAY_MS,
+            lineage
           );
           fallbackCoordinators.set(botConfig.appId, coordinator);
         }

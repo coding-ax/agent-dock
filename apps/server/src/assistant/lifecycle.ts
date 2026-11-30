@@ -625,7 +625,7 @@ export function recoveryAction(state: HandoffState, options: { predecessorArchiv
   return 'none';
 }
 
-export type TransferKind = 'task' | 'watch' | 'draft';
+export type TransferKind = 'task' | 'watch' | 'draft' | 'lark_handover';
 export type TransferStatus = 'transferred' | 'needs_confirmation' | 'failed' | 'reverted';
 
 export function handoffOutcome(transfers: Array<{ status: TransferStatus }>, briefingDelivered: boolean): HandoffOutcome {

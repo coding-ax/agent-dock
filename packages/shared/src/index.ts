@@ -361,7 +361,13 @@ export interface ChannelMapping { id: string; channel: string; externalId: strin
 export interface ChannelMappingRepository {
   get(channel: string, externalId: string): Promise<ChannelMapping | undefined>;
   list(channel: string): Promise<ChannelMapping[]>;
+  /** 按通道前缀列出映射（如 `lark-handover:` 覆盖所有机器人）。 */
+  listByChannelPrefix?(prefix: string): Promise<ChannelMapping[]>;
   save(mapping: ChannelMapping): Promise<void>;
+  /** 在单事务内原子写入多条映射（用于交接迁移与回滚）。 */
+  saveMany?(mappings: ChannelMapping[]): Promise<void>;
+  /** 删除指定通道映射（用于回滚新建的辅助映射）。 */
+  delete?(channel: string, externalId: string): Promise<void>;
 }
 /**
  * 定时任务：到点把 prompt 投递到会话。

@@ -3,7 +3,7 @@ import type { AssistantLifecycleLight, HandoffState, HandoffSummary, HandoffTran
 import {
   agePercent, ceremonyPhase, ceremonySteps, diffLifecycle, earlyHandoffEntry, formatMetricValue, formatReason, handoffFlagVisible,
   handoffInvite, isCeremonyFinal, isCeremonyRunning, isLineageSource, isSystemRoundOrigin, LIFE_STAGES, lifecycleBubble, nextStage,
-  openRetireCeremony, proposeEarlyHandoff, retireEntry, stageBadge, STAGE_FLOORS, stageCatLabel, systemRoundCopy, transferSummary
+  openRetireCeremony, proposeEarlyHandoff, retireEntry, stageBadge, STAGE_FLOORS, stageCatLabel, systemRoundCopy, transferKindLabel, transferSummary
 } from './lifecycle-model';
 
 const summary = (patch: Partial<HandoffSummary> & { id: string; state: HandoffState }): HandoffSummary => ({
@@ -98,6 +98,7 @@ describe('handoff ceremony', () => {
   it('counts transfers by status for the success / partial / needs-confirmation summary', () => {
     expect(transferSummary([transfer('transferred', 'a'), transfer('transferred', 'b'), transfer('needs_confirmation'), transfer('failed'), transfer('reverted')]))
       .toEqual({ total: 5, transferred: 2, needsConfirmation: 1, failed: 1, reverted: 1 });
+    expect(transferKindLabel.lark_handover).toBe('飞书托管群');
   });
 });
 

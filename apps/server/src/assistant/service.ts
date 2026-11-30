@@ -147,6 +147,8 @@ export interface AssistantServiceOptions {
   postGithubComment?: (input: { owner: string; repo: string; number: number; body: string }) => Promise<void>;
   /** 主会话交接切换完成、即将归档旧主会话前的回调（如迁移存量定时任务）。 */
   onMainSessionHandoff?: (fromSessionId: string, toSessionId: string) => Promise<void> | void;
+  /** 飞书托管群绑定在交接迁移、回滚或启动期自愈后变更时的通知回调（刷新内存缓存）。 */
+  onHandoverBindingsChanged?: (change: { fromSessionIds: string[]; toSessionId: string; chatIds: string[] }) => Promise<void> | void;
   /** 看板摘要提供者：注入主会话 <agentdock-context>，让小猫看见当前活跃看板结构。 */
   boardSnapshot?: () => Promise<string>;
   /** 事项状态变化回调：实时通知看板 SSE 刷新卡片。 */
@@ -227,7 +229,8 @@ export class AssistantService {
         mainSystemPrompt: () => buildMainSystemPrompt(),
         normalizeName: normalizeCompanionName,
         agentCatalog: agentId => this.handoffAgentCatalog(agentId),
-        ...(options.onMainSessionHandoff ? { onMainSessionHandoff: options.onMainSessionHandoff } : {})
+        ...(options.onMainSessionHandoff ? { onMainSessionHandoff: options.onMainSessionHandoff } : {}),
+        ...(options.onHandoverBindingsChanged ? { onHandoverBindingsChanged: options.onHandoverBindingsChanged } : {})
       }
     });
   }

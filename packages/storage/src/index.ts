@@ -440,7 +440,24 @@ export function createRepositories(filename: string, options: { nativeFallback?:
     channelMappings: {
       async get(channel, externalId) { return db.select().from(channelMappings).where(and(eq(channelMappings.channel, channel), eq(channelMappings.externalId, externalId))).get(); },
       async list(channel) { return db.select().from(channelMappings).where(eq(channelMappings.channel, channel)).all(); },
-      async save(mapping) { db.insert(channelMappings).values(mapping).onConflictDoUpdate({ target: channelMappings.id, set: mapping }).run(); }
+      async listByChannelPrefix(prefix) {
+        const escaped = prefix.replace(/[\\%_]/g, '\\$&');
+        return sqlite.prepare(
+          "SELECT id, channel, external_id AS externalId, session_id AS sessionId, extra, created_at AS createdAt FROM channel_mappings WHERE channel LIKE ? ESCAPE '\\' ORDER BY created_at ASC"
+        ).all(`${escaped}%`) as Array<{ id: string; channel: string; externalId: string; sessionId: string; extra: string | null; createdAt: string }>;
+      },
+      async save(mapping) { db.insert(channelMappings).values(mapping).onConflictDoUpdate({ target: channelMappings.id, set: mapping }).run(); },
+      async saveMany(items) {
+        if (!items.length) return;
+        sqlite.transaction(() => {
+          for (const mapping of items) {
+            db.insert(channelMappings).values(mapping).onConflictDoUpdate({ target: channelMappings.id, set: mapping }).run();
+          }
+        })();
+      },
+      async delete(channel, externalId) {
+        db.delete(channelMappings).where(and(eq(channelMappings.channel, channel), eq(channelMappings.externalId, externalId))).run();
+      }
     },
     schedules: {
       async list() { return db.select().from(schedules).orderBy(asc(schedules.createdAt)).all() as ScheduleRecord[]; },

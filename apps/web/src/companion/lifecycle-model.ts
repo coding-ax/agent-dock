@@ -174,8 +174,8 @@ export const transferStatusLabel: Record<HandoffTransfer['status'], string> = lo
   { transferred: 'Transferred', needs_confirmation: 'Pending', failed: 'Failed', reverted: 'Reverted' }
 );
 export const transferKindLabel: Record<HandoffTransfer['kind'], string> = localizedRecord(
-  { task: '事项', watch: 'watch', draft: '草稿' },
-  { task: 'Task', watch: 'Watch', draft: 'Draft' }
+  { task: '事项', watch: 'watch', draft: '草稿', lark_handover: '飞书托管群' },
+  { task: 'Task', watch: 'Watch', draft: 'Draft', lark_handover: 'Lark Group' }
 );
 
 export function transferSummary(transfers: HandoffTransfer[]) {

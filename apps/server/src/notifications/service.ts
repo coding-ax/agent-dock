@@ -18,6 +18,7 @@ import {
   type Session
 } from '@agent-dock/agent-dock-shared';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
+import type { HandoverCatLike } from '../lark/kitten-handover.js';
 import {
   notificationsConfigKey,
   parseAndMergeNotificationConfig,
@@ -124,6 +125,8 @@ export interface NotificationServiceOptions {
   cwd?: string;
   fetcher?: typeof globalThis.fetch;
   isAssistantSubtask?: (sessionId: string) => boolean;
+  /** 主会话血缘提供者：用于智能跟随托管群时兼容多代交接。 */
+  getLineage?: () => HandoverCatLike[];
   log?: { info?(message: string): void; warn(message: string): void };
   /** 便于单测覆写时钟。 */
   nowMs?: () => number;
@@ -391,6 +394,7 @@ export class NotificationService {
         deliverLarkNotification(config.lark, payload, {
           configRepo: this.options.repos.config,
           channelMappings: this.options.repos.channelMappings,
+          ...(this.options.getLineage ? { getLineage: this.options.getLineage } : {}),
           env: this.options.env,
           fetcher: this.options.fetcher
         }).then(result => {

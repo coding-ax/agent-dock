@@ -40,7 +40,7 @@ const FINAL_STATES = new Set<HandoffState>(['done', 'rolled_back', 'cancelled'])
 
 const triggerLabel: Record<string, string> = { user: '用户发起', threshold: '指标到交接档', agent: '主会话提议' };
 const transferStatusLabel: Record<string, string> = { transferred: '已转交', needs_confirmation: '待你确认', failed: '失败', reverted: '已回滚' };
-const transferKindLabel: Record<string, string> = { task: '事项', watch: 'watch', draft: '草稿' };
+const transferKindLabel: Record<string, string> = { task: '事项', watch: 'watch', draft: '草稿', lark_handover: '飞书托管群' };
 const catStateLabel: Record<string, string> = { active: '在岗', retired: '已退休', released: '已休息', aborted: '交接回滚' };
 
 function stepLabel(step: string): string {

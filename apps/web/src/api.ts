@@ -519,7 +519,7 @@ export type HandoffSummary = {
   fromSessionId: string; toSessionId: string | null; successorName: string | null; successorConfig?: HandoffSuccessorConfig | null;
   error: string | null; createdAt: string; confirmedAt: string | null; completedAt: string | null;
 };
-export type HandoffTransfer = { id: string; handoffId: string; kind: 'task' | 'watch' | 'draft'; itemId: string; title: string; status: 'transferred' | 'needs_confirmation' | 'failed' | 'reverted'; detail?: string; createdAt: string; updatedAt: string };
+export type HandoffTransfer = { id: string; handoffId: string; kind: 'task' | 'watch' | 'draft' | 'lark_handover'; itemId: string; title: string; status: 'transferred' | 'needs_confirmation' | 'failed' | 'reverted'; detail?: string; createdAt: string; updatedAt: string };
 export type HandoffStepRecord = { step: string; at: string; ok: boolean; detail?: string };
 export type HandoffPackageView = { successor: { name: string; generation: number }; predecessor: { generation: number; name: string; sessionId: string; lifeStage: LifeStage }; openTasks: Array<{ id: string; title: string }>; watches: Array<{ id: string; name: string }>; pendingDrafts: Array<{ id: string; target: string }>; closedNotes: { archived: number; batchId?: string } };
 export type HandoffView = HandoffSummary & {

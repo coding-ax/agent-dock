@@ -143,6 +143,14 @@ export class LarkAgentToolCapabilityRegistry {
     return binding;
   }
 
+  /** 主会话交接或回滚后清理旧会话的群协作能力缓存，防止过期 token 滞留内存。 */
+  evictSession(sessionId: string) {
+    const existing = this.bySession.get(sessionId);
+    if (!existing) return;
+    this.bySession.delete(sessionId);
+    this.byToken.delete(existing.token);
+  }
+
   close() {
     this.byToken.clear();
     this.bySession.clear();

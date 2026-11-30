@@ -8,6 +8,7 @@ import { spawn } from 'node:child_process';
 import { createHmac } from 'node:crypto';
 import type { ConfigRepository, ChannelMappingRepository } from '@agent-dock/agent-dock-shared';
 import { createHandoverLookup } from '../lark/handover-binding.js';
+import type { HandoverCatLike } from '../lark/kitten-handover.js';
 import { readLarkConfigs } from '../lark/config.js';
 import {
   buildLarkNotificationSourceBadge,
@@ -494,6 +495,7 @@ export async function deliverLarkNotification(
   deps: {
     configRepo?: ConfigRepository;
     channelMappings?: ChannelMappingRepository;
+    getLineage?: () => HandoverCatLike[];
     env?: NodeJS.ProcessEnv;
     fetcher?: typeof globalThis.fetch;
   }
@@ -520,7 +522,7 @@ export async function deliverLarkNotification(
   let usedAppId = bot.appId;
 
   if (larkConfig.mode === 'auto_handover_then_fallback' && deps.configRepo && deps.channelMappings && payload.sessionId) {
-    const handover = await createHandoverLookup(deps.configRepo, deps.channelMappings)(payload.sessionId);
+    const handover = await createHandoverLookup(deps.configRepo, deps.channelMappings, deps.getLineage)(payload.sessionId);
     if (handover) {
       receiveId = handover.chatId;
       receiveIdType = 'chat_id';
