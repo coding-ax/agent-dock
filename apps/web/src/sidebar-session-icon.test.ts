@@ -86,6 +86,7 @@ describe('SessionRowLeadingIcons', () => {
     expect(noteHtml).toContain('data-session-badge="note"');
     expect(noteHtml).toContain('data-active="true"');
     expect(noteHtml).toContain('text-amber-600');
+    expect(noteHtml).toContain('lucide-cat');
     expect(noteHtml).not.toContain('text-amber-600/80');
     expect(noteHtml).toContain('aria-label="小A同学派出的便签"');
 
@@ -96,6 +97,7 @@ describe('SessionRowLeadingIcons', () => {
     expect(sideChatHtml).toContain('h-5 w-5');
     expect(sideChatHtml).toContain('src="/agent-icons/gemini.svg"');
     expect(sideChatHtml).toContain('data-session-badge="side-chat"');
+    expect(sideChatHtml).toContain('lucide-cat');
     expect(sideChatHtml).toContain('aria-label="侧边会话"');
   });
 
@@ -116,6 +118,7 @@ describe('SessionRowLeadingIcons', () => {
     expect(noteHtml).toContain('h-5 w-5');
     expect(noteHtml).toContain('width="13"');
     expect(noteHtml).toContain('text-amber-600');
+    expect(noteHtml).toContain('lucide-cat');
     expect(noteHtml).not.toContain('text-amber-600/80');
     expect(noteHtml).toContain('aria-label="小A同学派出的便签"');
 
@@ -125,6 +128,7 @@ describe('SessionRowLeadingIcons', () => {
     }));
     expect(sideChatHtml).not.toContain('/agent-icons/');
     expect(sideChatHtml).not.toContain('ui-session-badge-cutout');
+    expect(sideChatHtml).toContain('lucide-cat');
     expect(sideChatHtml).toContain('aria-label="侧边会话"');
   });
 

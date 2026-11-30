@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
-import { Folder, MessagesSquare, ScrollText, Terminal as TerminalIcon } from 'lucide-react';
+import { Folder, ScrollText, Terminal as TerminalIcon } from 'lucide-react';
+import { KittenGlyph } from './KittenGlyph';
 import { useDismissOnOutsidePointer } from './useDismissOnOutsidePointer';
 import type { Shortcut } from './useShortcuts';
 import type { PaneTabKind } from './store';
@@ -18,7 +19,7 @@ export const paneTypeOptions = (shortcuts: Shortcut[]): PaneTypeOption[] => [
   { kind: 'raw', label: bi("原始日志", "Raw Logs"), shortcut: undefined }
 ];
 
-const icon = (kind: PaneTabKind) => kind === 'terminal' ? <TerminalIcon size={14}/> : kind === 'side-chat' ? <MessagesSquare size={14}/> : kind === 'raw' ? <ScrollText size={14}/> : <Folder size={14}/>;
+const icon = (kind: PaneTabKind) => kind === 'terminal' ? <TerminalIcon size={14}/> : kind === 'side-chat' ? <KittenGlyph size={14}/> : kind === 'raw' ? <ScrollText size={14}/> : <Folder size={14}/>;
 
 /**
  * 「新建面板」的类型选择菜单。

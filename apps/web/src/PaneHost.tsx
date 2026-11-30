@@ -1,7 +1,8 @@
 import { useRef, useState, type ReactNode } from 'react';
 import { useLocalStorageState, useEventListener } from 'ahooks';
-import { ChevronRight, Folder, MessagesSquare, PanelRight, ScrollText, Terminal as TerminalIcon, X } from 'lucide-react';
+import { ChevronRight, Folder, PanelRight, ScrollText, Terminal as TerminalIcon, X } from 'lucide-react';
 import { HoverTooltip } from './HoverTooltip';
+import { KittenGlyph } from './KittenGlyph';
 import { paneTypeOptions } from './PaneTypeMenu';
 import type { PaneTab } from './store';
 import type { Shortcut } from './useShortcuts';
@@ -25,7 +26,7 @@ const paneDescriptions: Record<PaneTab['kind'], string> = {
 export const paneTabIcon = (kind: PaneTab['kind'], size = 12): ReactNode => {
   if (kind === 'terminal') return <TerminalIcon size={size}/>;
   if (kind === 'files') return <Folder size={size}/>;
-  if (kind === 'side-chat') return <MessagesSquare size={size}/>;
+  if (kind === 'side-chat') return <KittenGlyph size={size}/>;
   if (kind === 'raw') return <ScrollText size={size}/>;
   return null;
 };

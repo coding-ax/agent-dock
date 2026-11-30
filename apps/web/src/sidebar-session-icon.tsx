@@ -1,6 +1,7 @@
-import { AlarmClock, Clock, MessageSquare, StickyNote } from 'lucide-react';
+import { AlarmClock, Clock } from 'lucide-react';
 import type { Agent, Session } from './api';
 import { AgentIcon } from './AgentIcon';
+import { KittenGlyph } from './KittenGlyph';
 import { isScheduledSession } from './schedule-view';
 import { sideChatParentId } from './side-chat-link';
 import { useBi } from './i18n';
@@ -31,7 +32,7 @@ function resolveSessionRowKind(
 /**
  * 侧边栏会话行的行首图标槽位：
  * - 展示 Agent 图标时，统一占固定 20×20（w-5 h-5）单槽位，保证全列表标题严格左对齐；
- *   主体为 14px AgentIcon，特殊会话类型（定时任务 / 小猫便签 / 侧边会话）收敛为右下角
+ *   主体为 14px AgentIcon，特殊会话类型（定时任务 / 主会话派出的会话 / 侧边会话）收敛为右下角
  *   11×11 带 1.5px 镂空切边的精简微角标（加粗描边保证 1x/2x 屏清晰，底色随常态/hover/选中态同步）。
  * - 项目视图中隐藏 Agent 图标的同组特殊会话，则居中展示标准 13px 类型图标。
  * - 不挂原生 title，避免与整行 HoverTooltip 冲突。
@@ -58,8 +59,8 @@ export function SessionRowLeadingIcons({
     const standaloneIcon = kind === 'scheduled'
       ? <AlarmClock size={13} aria-label={L("定时任务会话", "Scheduled Session")} className="shrink-0 text-zinc-400"/>
       : kind === 'note'
-        ? <StickyNote size={13} aria-label={L(`${noteOf}派出的便签`, `Task dispatched by ${noteOf}`)} className="shrink-0 text-amber-600"/>
-        : <MessageSquare size={13} aria-label={L("侧边会话", "Side Session")} className="shrink-0 text-zinc-400"/>;
+        ? <KittenGlyph size={13} label={L(`${noteOf}派出的便签`, `Task dispatched by ${noteOf}`)} className="shrink-0 text-amber-600"/>
+        : <KittenGlyph size={13} label={L("侧边会话", "Side Session")} className="shrink-0 text-zinc-400"/>;
     return <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
       {standaloneIcon}
     </span>;
@@ -81,12 +82,12 @@ export function SessionRowLeadingIcons({
       ? {
           shape: 'rounded-[3px]',
           tone: 'text-amber-600',
-          icon: <StickyNote size={9} strokeWidth={2.4} aria-label={L(`${noteOf}派出的便签`, `Task dispatched by ${noteOf}`)} className="shrink-0"/>,
+          icon: <KittenGlyph size={9} strokeWidth={2.4} label={L(`${noteOf}派出的便签`, `Task dispatched by ${noteOf}`)} className="shrink-0"/>,
         }
       : {
           shape: 'rounded-[3px]',
           tone: 'text-zinc-500',
-          icon: <MessageSquare size={9} strokeWidth={2.4} aria-label={L("侧边会话", "Side Session")} className="shrink-0"/>,
+          icon: <KittenGlyph size={9} strokeWidth={2.4} label={L("侧边会话", "Side Session")} className="shrink-0"/>,
         };
 
   return <span className="relative inline-flex h-5 w-5 shrink-0 items-center justify-center">
