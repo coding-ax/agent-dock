@@ -7,26 +7,116 @@ export type TraceExportScope = 'session' | 'task';
 export type TraceExportFormat = 'md' | 'json';
 export type TraceExportLang = 'zh' | 'en';
 
+export const TRACE_REDACTION_RULE_IDS = ['tokens', 'headers', 'urls', 'fields'] as const;
+export type TraceRedactionRuleId = (typeof TRACE_REDACTION_RULE_IDS)[number];
+
+export interface TraceRedactionRuleSpec {
+  id: TraceRedactionRuleId;
+  title: string;
+  description: string;
+  before: string;
+  after: string;
+}
+
 export const ACTIVE_TASK_STATUSES = new Set(['queued', 'running']);
 
 export function localeToTraceLang(locale: Locale): TraceExportLang {
   return locale === 'en-US' ? 'en' : 'zh';
 }
 
+export function getTraceRedactionRuleSpecs(locale: Locale): TraceRedactionRuleSpec[] {
+  return [
+    {
+      id: 'tokens',
+      title: bi('访问令牌与 API Key', 'Access Tokens & API Keys', locale),
+      description: bi(
+        '替换 Bearer / Basic、v1.*、sk-*、ghp_*、飞书 t-/u-/cli_secret 与 JWT',
+        'Replaces Bearer / Basic, v1.*, sk-*, ghp_*, Lark t-/u-/cli_secret & JWTs',
+        locale
+      ),
+      before: 'Bearer sk-proj-9xK2…',
+      after: 'Bearer [REDACTED]'
+    },
+    {
+      id: 'headers',
+      title: bi('请求头与 Cookie', 'Auth Headers & Cookies', locale),
+      description: bi(
+        '替换 Authorization、Cookie、Set-Cookie、X-API-Key 与 curl -b/-u 凭据',
+        'Replaces Authorization, Cookie, Set-Cookie, X-API-Key & curl -b/-u credentials',
+        locale
+      ),
+      before: 'Cookie: agentdock_web=abc…',
+      after: 'Cookie: [REDACTED]'
+    },
+    {
+      id: 'urls',
+      title: bi('带凭证 URL 与私钥', 'Credentialed URLs & Private Keys', locale),
+      description: bi(
+        '替换 ?t= / ?token= / ?access_token=、user:pass@host 与 PEM 私钥块',
+        'Replaces ?t= / ?token= / ?access_token=, user:pass@host & PEM private keys',
+        locale
+      ),
+      before: 'https://u:pw@host?t=xyz',
+      after: 'https://[REDACTED]@host?t=[REDACTED]'
+    },
+    {
+      id: 'fields',
+      title: bi('敏感字段与配置密钥', 'Sensitive Fields & Configured Secrets', locale),
+      description: bi(
+        '递归替换提示词、工具入参/输出、报错中的 *secret*/*password*/*token* 与本机密钥',
+        'Recursively masks *secret*/*password*/*token* across prompts, tool I/O, errors & local keys',
+        locale
+      ),
+      before: 'LARK_APP_SECRET=sec_98a7…',
+      after: 'LARK_APP_SECRET=[REDACTED]'
+    }
+  ];
+}
+
+export function normalizeSelectedRedactionRules(
+  rules: readonly TraceRedactionRuleId[]
+): TraceRedactionRuleId[] {
+  const set = new Set(rules);
+  return TRACE_REDACTION_RULE_IDS.filter(id => set.has(id));
+}
+
+export function toggleTraceRedactionRule(
+  selected: readonly TraceRedactionRuleId[],
+  ruleId: TraceRedactionRuleId
+): TraceRedactionRuleId[] {
+  const set = new Set(selected);
+  if (set.has(ruleId)) set.delete(ruleId);
+  else set.add(ruleId);
+  return TRACE_REDACTION_RULE_IDS.filter(id => set.has(id));
+}
+
 export function buildTraceExportUrl(input: {
   sessionId: string;
-  scope: TraceExportScope;
+  scope?: TraceExportScope;
   taskId?: string;
   format: TraceExportFormat;
   lang: TraceExportLang;
+  redact?: boolean;
+  redactRules?: readonly TraceRedactionRuleId[];
 }): string {
+  const scope = input.scope ?? 'session';
   const params = new URLSearchParams({
-    scope: input.scope,
+    scope,
     format: input.format,
     lang: input.lang
   });
-  if (input.scope === 'task' && input.taskId) {
+  if (scope === 'task' && input.taskId) {
     params.set('taskId', input.taskId);
+  }
+  if (input.redact === false) {
+    params.set('redact', 'false');
+  } else if (input.redactRules !== undefined) {
+    const normalized = normalizeSelectedRedactionRules(input.redactRules);
+    if (normalized.length === 0) {
+      params.set('redact', 'false');
+    } else if (normalized.length < TRACE_REDACTION_RULE_IDS.length) {
+      params.set('redactRules', normalized.join(','));
+    }
   }
   return `/api/sessions/${encodeURIComponent(input.sessionId)}/trace/export?${params.toString()}`;
 }
@@ -47,77 +137,20 @@ export function parseContentDispositionFilename(header: string | null | undefine
   return fallback;
 }
 
-export interface TraceTaskOption {
-  id: string;
-  index: number;
-  status: string;
-  statusLabel: string;
-  promptPreview: string;
-  createdAt: string;
-  updatedAt: string;
-  inProgress: boolean;
-}
-
-export function traceTaskStatusLabel(status: string, locale: Locale): string {
-  switch (status) {
-    case 'queued': return bi('排队中', 'Queued', locale);
-    case 'running': return bi('执行中', 'Running', locale);
-    case 'completed': return bi('已完成', 'Completed', locale);
-    case 'failed': return bi('失败', 'Failed', locale);
-    case 'interrupted': return bi('已中断', 'Interrupted', locale);
-    case 'cancelled': return bi('已取消', 'Cancelled', locale);
-    default: return status;
-  }
-}
-
-export function buildTraceTaskOptions(tasks: readonly Task[], locale: Locale): TraceTaskOption[] {
-  const chronological = [...tasks].sort((left, right) => {
-    const cmp = left.createdAt.localeCompare(right.createdAt);
-    return cmp || left.id.localeCompare(right.id);
-  });
-  return chronological.map((task, idx) => {
-    const flat = task.prompt.replace(/\s+/g, ' ').trim();
-    const promptPreview = flat.length > 72 ? `${flat.slice(0, 72).trimEnd()}…` : (flat || bi('（无文本提示词）', '(Empty prompt)', locale));
-    return {
-      id: task.id,
-      index: idx + 1,
-      status: task.status,
-      statusLabel: traceTaskStatusLabel(task.status, locale),
-      promptPreview,
-      createdAt: task.createdAt,
-      updatedAt: task.updatedAt,
-      inProgress: ACTIVE_TASK_STATUSES.has(task.status)
-    };
-  });
-}
-
-export function isTraceExportInProgress(input: {
-  session: Pick<Session, 'state'>;
-  scope: TraceExportScope;
-  tasks: readonly TraceTaskOption[];
-  selectedTaskId?: string;
-}): boolean {
-  const sessionBusy = busyStates.has(input.session.state);
-  if (input.scope === 'task') {
-    const selected = input.tasks.find(item => item.id === input.selectedTaskId);
-    if (!selected) return sessionBusy;
-    const isLatest = input.tasks.at(-1)?.id === selected.id;
-    return selected.inProgress || (isLatest && sessionBusy);
-  }
-  return sessionBusy || input.tasks.some(item => item.inProgress);
+export function isSessionTraceInProgress(
+  session: Pick<Session, 'state'>,
+  tasks: readonly Pick<Task, 'status'>[] = []
+): boolean {
+  return busyStates.has(session.state) || tasks.some(item => ACTIVE_TASK_STATUSES.has(item.status));
 }
 
 export function fallbackTraceFilename(input: {
   sessionId: string;
-  scope: TraceExportScope;
-  taskId?: string;
   format: TraceExportFormat;
+  redacted?: boolean;
 }): string {
   const ext = input.format === 'json' ? 'json' : 'md';
   const safeSession = input.sessionId.replace(/[^a-zA-Z0-9._-]+/g, '_');
-  if (input.scope === 'task' && input.taskId) {
-    const safeTask = input.taskId.replace(/[^a-zA-Z0-9._-]+/g, '_');
-    return `agent-dock-trace-${safeSession}-${safeTask}.${ext}`;
-  }
-  return `agent-dock-trace-${safeSession}.${ext}`;
+  const rawSuffix = input.redacted === false ? '-raw' : '';
+  return `agent-dock-trace-${safeSession}${rawSuffix}.${ext}`;
 }

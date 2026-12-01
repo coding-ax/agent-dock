@@ -1386,10 +1386,6 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     maxChars: 20
   }), [buildSessionAiContext]);
 
-  const handleExportTurnTrace = useCallback((taskId: string) => {
-    openAppDialog('export-trace', { sessionId: session.id, taskId });
-  }, [session.id]);
-
   // ⋯ 菜单：统一收纳当前会话级操作（交互插件、定时任务、系统提示词、飞书托管、同步、归档等），
   // 顶栏只保留搜索、副屏与「更多」，零重复、高呼吸感。
   const enabledPluginsCount = enabledOutputPluginIds.size;
@@ -1770,17 +1766,10 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                   turnTaskIds.add(section.event.data.taskId);
                 }
               }
-              const primaryTurnTaskId = turnTaskIds.values().next().value;
-              const turnHasActivity = turn.sections.some(section => section.kind === 'activity');
               const turnRecoveries = visibleRecoveryCards.filter(rec => turnTaskIds.has(rec.interruptedTaskId));
               for (const rec of turnRecoveries) matchedRecoveryIds.add(rec.id);
               return <div key={turn.turnId}>
-                <TimelineTurn
-                  turnId={turn.turnId}
-                  time={time}
-                  exportTaskId={!turnHasActivity ? primaryTurnTaskId : undefined}
-                  onExportTrace={!turnHasActivity && primaryTurnTaskId ? handleExportTurnTrace : undefined}
-                >
+                <TimelineTurn turnId={turn.turnId} time={time}>
                   {turn.sections.map(section => {
                     if (section.kind === 'event') {
                       const itemKey = timelineRowKey(section.event, rowKeys);
@@ -1815,7 +1804,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                     }
                     const isSearchActive = activeSearchMatch?.itemKey === section.id;
                     return <div key={section.id} data-search-item-key={section.id} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
-                      <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={session.id} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined} exportTaskId={primaryTurnTaskId} onExportTrace={primaryTurnTaskId ? handleExportTurnTrace : undefined}/>
+                      <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={session.id} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}/>
                     </div>;
                   })}
                 </TimelineTurn>

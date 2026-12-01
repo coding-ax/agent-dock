@@ -1,11 +1,13 @@
 import type { Session } from '@agent-dock/agent-dock-shared';
-import type { TraceExportLang } from './types.js';
+import type { TraceExportLang, TraceRedactionPolicy, TraceRedactionRuleId } from './types.js';
 
 export interface TraceExportStrings {
   titleSession: string;
   titleTask: string;
   privacyWarning: string;
-  redactionBanner: string;
+  rawPrivacyWarning: string;
+  redactionBanner: (policy: TraceRedactionPolicy, rules: readonly TraceRedactionRuleId[]) => string;
+  redactionStatusValue: (policy: TraceRedactionPolicy, rules: readonly TraceRedactionRuleId[]) => string;
   inProgressCutoffNote: (cutoffAt: string, maxSeq: number) => string;
   sectionMetadata: string;
   sectionUsage: string;
@@ -14,6 +16,7 @@ export interface TraceExportStrings {
   sectionTimeline: string;
   sectionSummary: string;
   fieldScope: string;
+  fieldRedaction: string;
   fieldExportedAt: string;
   fieldCutoffAt: string;
   fieldSchemaVersion: string;
@@ -46,7 +49,7 @@ export interface TraceExportStrings {
   fieldTtftMs: string;
   fieldAvgTps: string;
   fieldTurnCount: string;
-  systemPromptSummary: (chars: number) => string;
+  systemPromptSummary: (chars: number, redacted: boolean) => string;
   noTasks: string;
   noEvents: string;
   taskHeader: (index: number, taskId: string, status: string, statusLabel: string) => string;
@@ -82,16 +85,52 @@ export interface TraceExportStrings {
   summaryToolCalls: string;
   summaryErrors: string;
   summaryRedactions: string;
+  summaryRedactionsUnredacted: string;
   summaryErrorList: string;
   mergedChunksNote: (count: number) => string;
   unanchoredTaskNote: string;
 }
 
+const REDACTION_RULE_LABELS: Record<TraceExportLang, Record<TraceRedactionRuleId, string>> = {
+  zh: {
+    tokens: '访问令牌与 API Key',
+    headers: '请求头与 Cookie',
+    urls: '带凭证 URL 与私钥',
+    fields: '敏感字段与配置密钥'
+  },
+  en: {
+    tokens: 'Access Tokens & API Keys',
+    headers: 'Auth Headers & Cookies',
+    urls: 'Credentialed URLs & Private Keys',
+    fields: 'Sensitive Fields & Configured Secrets'
+  }
+};
+
+export function localizeRedactionRule(rule: TraceRedactionRuleId, lang: TraceExportLang): string {
+  return REDACTION_RULE_LABELS[lang][rule] ?? rule;
+}
+
 const ZH_STRINGS: TraceExportStrings = {
   titleSession: 'AgentDock 执行 Trace（完整会话）',
   titleTask: 'AgentDock 执行 Trace（单轮任务）',
-  privacyWarning: '已默认脱敏常见凭据与密钥；导出文件仅保存在本地，不会自动上传或发送。分享前请自行检查是否包含敏感业务内容。',
-  redactionBanner: '已默认启用严格脱敏（访问令牌、Authorization、Cookie、App Secret、敏感环境变量及带凭证 URL 均已替换）；分享前请仍自行检查业务信息。',
+  privacyWarning: '已按所选规则脱敏凭据与密钥；导出文件仅保存在本地，不会自动上传或发送。分享前请自行检查是否包含敏感业务内容。',
+  rawPrivacyWarning: '本次导出未启用脱敏（RAW），文件内容保留明文凭据与密钥；仅限本机自查排障，切勿直接外发或粘贴到公开 Issue。',
+  redactionBanner: (policy, rules) => {
+    if (policy === 'none' || !rules.length) {
+      return '未脱敏（RAW）：本次导出已关闭自动脱敏，文件内容可能包含明文 Token、Cookie、App Secret、带凭证 URL 或私钥。仅限本机自查，请勿直接外发。';
+    }
+    const labels = rules.map(rule => localizeRedactionRule(rule, 'zh')).join('、');
+    return policy === 'default-strict'
+      ? `已启用自动脱敏（全部规则：${labels}）；分享前请仍自行检查业务信息。`
+      : `已启用自定义脱敏（生效规则：${labels}）；未勾选类别将保留原文，分享前请自行检查。`;
+  },
+  redactionStatusValue: (policy, rules) => {
+    if (policy === 'none' || !rules.length) return '`unredacted`（未脱敏 · RAW）';
+    const labels = rules.map(rule => localizeRedactionRule(rule, 'zh')).join('、');
+    return policy === 'default-strict'
+      ? `\`redacted\`（默认全量：${labels}）`
+      : `\`redacted\`（自定义：${labels}）`;
+  },
   inProgressCutoffNote: (cutoffAt, maxSeq) =>
     `导出截止时间（执行中快照）：${cutoffAt}（当前任务或会话仍在执行中，仅包含截止至序列号 #${maxSeq} 的已持久化记录）`,
   sectionMetadata: '诊断元数据',
@@ -101,6 +140,7 @@ const ZH_STRINGS: TraceExportStrings = {
   sectionTimeline: '执行事件时间线',
   sectionSummary: '诊断摘要',
   fieldScope: '导出范围',
+  fieldRedaction: '脱敏状态',
   fieldExportedAt: '导出时间',
   fieldCutoffAt: '导出截止时间（执行中）',
   fieldSchemaVersion: '格式版本',
@@ -133,7 +173,9 @@ const ZH_STRINGS: TraceExportStrings = {
   fieldTtftMs: '首字延迟（TTFT）',
   fieldAvgTps: '平均速度（TPS）',
   fieldTurnCount: '已采集轮数',
-  systemPromptSummary: chars => `展开查看脱敏后的系统提示词（${chars} 字符）`,
+  systemPromptSummary: (chars, redacted) => redacted
+    ? `展开查看脱敏后的系统提示词（${chars} 字符）`
+    : `展开查看系统提示词原文（${chars} 字符）`,
   noTasks: '当前导出范围内没有任务记录。',
   noEvents: '当前导出范围内没有持久化事件记录。',
   taskHeader: (index, taskId, status, statusLabel) => `第 ${index} 轮 · \`${taskId}\` · \`${status}\`（${statusLabel}）`,
@@ -172,6 +214,7 @@ const ZH_STRINGS: TraceExportStrings = {
   summaryToolCalls: '工具调用事件数',
   summaryErrors: '错误事件数',
   summaryRedactions: '脱敏替换次数',
+  summaryRedactionsUnredacted: '0（未启用脱敏 · RAW）',
   summaryErrorList: '关键错误列表',
   mergedChunksNote: count => `合并 ${count} 条流式分片`,
   unanchoredTaskNote: '该任务尚未产生轮次锚点事件（可能仍在排队、已取消或连接阶段失败），仅导出该任务记录及明确关联的事件。'
@@ -180,8 +223,24 @@ const ZH_STRINGS: TraceExportStrings = {
 const EN_STRINGS: TraceExportStrings = {
   titleSession: 'AgentDock Execution Trace (Full Session)',
   titleTask: 'AgentDock Execution Trace (Single Task)',
-  privacyWarning: 'Sensitive credentials and tokens are redacted by default. The exported file is saved locally only and is never uploaded or sent automatically. Please review for sensitive business content before sharing.',
-  redactionBanner: 'Strict default redaction is active (access tokens, Authorization, Cookie, App Secret, sensitive env vars, and credentialed URLs are replaced). Please review for sensitive business information before sharing.',
+  privacyWarning: 'Credentials matching the selected rules were redacted. The exported file is saved locally only and is never uploaded or sent automatically. Please review for sensitive business content before sharing.',
+  rawPrivacyWarning: 'This export is UNREDACTED (RAW) and retains plaintext credentials and secrets. Keep it local for troubleshooting only — do not share publicly or attach to public issues.',
+  redactionBanner: (policy, rules) => {
+    if (policy === 'none' || !rules.length) {
+      return 'UNREDACTED (RAW): Automatic redaction was turned off for this export. This file may contain plaintext tokens, cookies, App Secrets, credentialed URLs, or private keys. Keep local only and do not share externally.';
+    }
+    const labels = rules.map(rule => localizeRedactionRule(rule, 'en')).join(', ');
+    return policy === 'default-strict'
+      ? `Automatic redaction active (all rules: ${labels}). Please review for sensitive business content before sharing.`
+      : `Custom redaction active (rules: ${labels}). Unchecked categories remain verbatim; please review before sharing.`;
+  },
+  redactionStatusValue: (policy, rules) => {
+    if (policy === 'none' || !rules.length) return '`unredacted` (RAW — unredacted)';
+    const labels = rules.map(rule => localizeRedactionRule(rule, 'en')).join(', ');
+    return policy === 'default-strict'
+      ? `\`redacted\` (Default strict: ${labels})`
+      : `\`redacted\` (Custom: ${labels})`;
+  },
   inProgressCutoffNote: (cutoffAt, maxSeq) =>
     `Export Cutoff (In-Progress Snapshot): ${cutoffAt} (The task or session is still running; includes persisted records up to sequence #${maxSeq} only)`,
   sectionMetadata: 'Diagnostic Metadata',
@@ -191,6 +250,7 @@ const EN_STRINGS: TraceExportStrings = {
   sectionTimeline: 'Execution Event Timeline',
   sectionSummary: 'Diagnostic Summary',
   fieldScope: 'Export Scope',
+  fieldRedaction: 'Redaction',
   fieldExportedAt: 'Exported At',
   fieldCutoffAt: 'Export Cutoff (In Progress)',
   fieldSchemaVersion: 'Schema Version',
@@ -223,7 +283,9 @@ const EN_STRINGS: TraceExportStrings = {
   fieldTtftMs: 'TTFT',
   fieldAvgTps: 'Average TPS',
   fieldTurnCount: 'Recorded Turns',
-  systemPromptSummary: chars => `Expand redacted system prompt (${chars} chars)`,
+  systemPromptSummary: (chars, redacted) => redacted
+    ? `Expand redacted system prompt (${chars} chars)`
+    : `Expand raw system prompt (${chars} chars)`,
   noTasks: 'No task records found within the export scope.',
   noEvents: 'No persisted event records found within the export scope.',
   taskHeader: (index, taskId, status, statusLabel) => `Turn #${index} · \`${taskId}\` · \`${status}\` (${statusLabel})`,
@@ -262,6 +324,7 @@ const EN_STRINGS: TraceExportStrings = {
   summaryToolCalls: 'Tool Call Events',
   summaryErrors: 'Error Events',
   summaryRedactions: 'Redacted Occurrences',
+  summaryRedactionsUnredacted: '0 (Unredacted · RAW)',
   summaryErrorList: 'Recorded Errors',
   mergedChunksNote: count => `merged ${count} streaming chunks`,
   unanchoredTaskNote: 'This task does not have a turn anchor event yet (it may still be queued, cancelled, or failed before dispatch). Only the task record and events explicitly linked to it are exported.'

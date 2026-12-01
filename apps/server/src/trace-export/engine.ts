@@ -10,6 +10,7 @@ import {
 import {
   getTraceExportStrings,
   localizeInterruptIntent,
+  localizeRedactionRule,
   localizeSessionState,
   localizeTaskStatus,
   type TraceExportStrings
@@ -19,7 +20,10 @@ import {
   buildTraceExportFilename,
   normalizeTraceExportFormat,
   normalizeTraceExportLang,
+  normalizeTraceExportRedact,
+  normalizeTraceExportRedactRules,
   normalizeTraceExportScope,
+  resolveEffectiveRedaction,
   TRACE_EXPORT_FORMAT_ID,
   TRACE_EXPORT_SCHEMA_VERSION,
   type PreparedTraceExport,
@@ -558,6 +562,10 @@ async function* streamJsonDocument(params: {
   }
 
   summary.redactionCount = redactor.count;
+  const countsByRule = redactor.countsByRule;
+  if (metadata.redacted && Object.keys(countsByRule).length > 0) {
+    summary.redactionCountsByRule = { ...countsByRule };
+  }
   yield hasEvents ? '\n  ],\n' : '],\n';
   yield `  "summary": ${indentMultiline(JSON.stringify(summary, null, 2), '  ')}\n`;
   yield '}\n';
@@ -742,10 +750,11 @@ async function* streamMarkdownDocument(params: {
   const strings = getTraceExportStrings(metadata.lang);
   const title = metadata.scope === 'task' ? strings.titleTask : strings.titleSession;
 
+  const bannerIcon = metadata.redacted ? '🔒' : '⚠️';
   const headerLines: string[] = [
     `# ${title}`,
     '',
-    `> 🔒 ${strings.redactionBanner}`,
+    `> ${bannerIcon} ${strings.redactionBanner(metadata.redactionPolicy, metadata.redactionRules)}`,
     ''
   ];
 
@@ -759,6 +768,7 @@ async function* streamMarkdownDocument(params: {
     ? strings.scopeTaskLabel(metadata.taskId, taskIndexById.get(metadata.taskId))
     : strings.scopeSessionLabel;
   metaRows.push([strings.fieldScope, scopeDesc]);
+  metaRows.push([strings.fieldRedaction, strings.redactionStatusValue(metadata.redactionPolicy, metadata.redactionRules)]);
   metaRows.push([strings.fieldExportedAt, `\`${metadata.exportedAt}\``]);
   if (metadata.inProgress && metadata.cutoffAt) {
     metaRows.push([strings.fieldCutoffAt, `\`${metadata.cutoffAt}\``]);
@@ -839,7 +849,7 @@ async function* streamMarkdownDocument(params: {
     headerLines.push(
       `## ${strings.sectionSystemPrompt}`,
       '',
-      `<details><summary>${strings.systemPromptSummary(session.systemPrompt.length)}</summary>`,
+      `<details><summary>${strings.systemPromptSummary(session.systemPrompt.length, metadata.redacted)}</summary>`,
       '',
       formatBlock(session.systemPrompt, 'text'),
       '</details>',
@@ -908,9 +918,22 @@ async function* streamMarkdownDocument(params: {
   }
 
   summary.redactionCount = redactor.count;
+  const countsByRule = redactor.countsByRule;
+  const ruleEntries = metadata.redactionRules
+    .map(rule => [rule, countsByRule[rule] ?? 0] as const)
+    .filter(([, value]) => value > 0);
+  if (metadata.redacted && ruleEntries.length > 0) {
+    summary.redactionCountsByRule = Object.fromEntries(ruleEntries);
+  }
   const statusBreakdown = Object.entries(summary.taskStatusCounts)
     .map(([status, count]) => `\`${status}\`: ${count}`)
     .join(', ');
+  const redactionBreakdown = ruleEntries
+    .map(([rule, count]) => `${localizeRedactionRule(rule, metadata.lang)}: ${count}`)
+    .join(', ');
+  const redactionSummaryValue = metadata.redacted
+    ? `${summary.redactionCount}${redactionBreakdown ? ` (${redactionBreakdown})` : ''}`
+    : strings.summaryRedactionsUnredacted;
 
   const footerLines: string[] = [
     `## ${strings.sectionSummary}`,
@@ -920,7 +943,7 @@ async function* streamMarkdownDocument(params: {
     `- **${strings.summaryExportedEvents}**: ${summary.exportedEventCount}`,
     `- **${strings.summaryToolCalls}**: ${summary.toolCallCount}${summary.failedToolCallCount > 0 ? ` (\`failed\`: ${summary.failedToolCallCount})` : ''}`,
     `- **${strings.summaryErrors}**: ${summary.errorCount}`,
-    `- **${strings.summaryRedactions}**: ${summary.redactionCount}`,
+    `- **${strings.summaryRedactions}**: ${redactionSummaryValue}`,
     ''
   ];
 
@@ -935,7 +958,7 @@ async function* streamMarkdownDocument(params: {
     footerLines.push('');
   }
 
-  footerLines.push(`---`, '', `> ${strings.privacyWarning}`, '');
+  footerLines.push(`---`, '', `> ${metadata.warning}`, '');
   yield footerLines.join('\n');
 }
 
@@ -965,14 +988,20 @@ export async function prepareTraceExport(
   const exportedAt = (options.now ?? (() => new Date().toISOString()))();
   const pageSize = Math.max(1, Math.min(5_000, Math.floor(options.pageSize ?? DEFAULT_PAGE_SIZE)));
 
+  const effectiveRedaction = resolveEffectiveRedaction({
+    ...(options.redact !== undefined ? { redact: options.redact } : {}),
+    ...(options.redactRules !== undefined ? { redactRules: options.redactRules } : {})
+  });
+  const needsLiteralSecrets = effectiveRedaction.redacted && effectiveRedaction.rules.includes('fields');
+
   const [rawTasks, turns, snapshotMaxSequence, agent, usageDetail, sourceSecrets, configSecrets] = await Promise.all([
     dataSource.getTasks(sessionId),
     dataSource.getTurns(sessionId),
     dataSource.maxEventSequence(sessionId),
     dataSource.getAgent ? dataSource.getAgent(session.agentId).catch(() => undefined) : Promise.resolve(undefined),
     dataSource.getSessionUsage ? dataSource.getSessionUsage(sessionId).catch(() => undefined) : Promise.resolve(undefined),
-    dataSource.getExtraSecrets ? dataSource.getExtraSecrets().catch(() => []) : Promise.resolve([]),
-    collectKnownConfigSecrets(dataSource.config)
+    needsLiteralSecrets && dataSource.getExtraSecrets ? dataSource.getExtraSecrets().catch(() => []) : Promise.resolve([]),
+    needsLiteralSecrets ? collectKnownConfigSecrets(dataSource.config) : Promise.resolve([])
   ]);
 
   const sortedTasks = [...rawTasks].sort((left, right) => {
@@ -1006,7 +1035,10 @@ export async function prepareTraceExport(
       || sortedTasks.some(task => ACTIVE_TASK_STATUSES.has(task.status));
   }
 
-  const redactor = createTraceRedactor([...sourceSecrets, ...configSecrets]);
+  const redactor = createTraceRedactor(
+    needsLiteralSecrets ? [...sourceSecrets, ...configSecrets] : [],
+    { enabled: effectiveRedaction.redacted, rules: effectiveRedaction.rules }
+  );
   const strings = getTraceExportStrings(lang);
 
   const allowPromptFallbackTitle = scope === 'session' || sortedTasks[0]?.id === taskId;
@@ -1048,9 +1080,10 @@ export async function prepareTraceExport(
       cutoffNote: strings.inProgressCutoffNote(exportedAt, snapshotMaxSequence)
     } : {}),
     snapshotMaxSequence,
-    redacted: true,
-    redactionPolicy: 'default-strict',
-    warning: strings.privacyWarning,
+    redacted: effectiveRedaction.redacted,
+    redactionPolicy: effectiveRedaction.policy,
+    redactionRules: effectiveRedaction.rules,
+    warning: effectiveRedaction.redacted ? strings.privacyWarning : strings.rawPrivacyWarning,
     ...(dataSource.appVersion ? { agentDockVersion: dataSource.appVersion } : {})
   };
 
@@ -1064,7 +1097,8 @@ export async function prepareTraceExport(
     scope,
     ...(scope === 'task' && taskId ? { taskId } : {}),
     format,
-    exportedAt
+    exportedAt,
+    redacted: effectiveRedaction.redacted
   });
   const contentType = format === 'json' ? 'application/json; charset=utf-8' : 'text/markdown; charset=utf-8';
   const unanchoredSingleTask = scope === 'task' && !selectedTurnRange;
@@ -1143,4 +1177,10 @@ export async function exportTraceToString(
   return { prepared, content: chunks.join('') };
 }
 
-export { normalizeTraceExportFormat, normalizeTraceExportLang, normalizeTraceExportScope };
+export {
+  normalizeTraceExportFormat,
+  normalizeTraceExportLang,
+  normalizeTraceExportRedact,
+  normalizeTraceExportRedactRules,
+  normalizeTraceExportScope
+};

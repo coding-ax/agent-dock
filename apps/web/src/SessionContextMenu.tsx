@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Archive, ClipboardList, Fingerprint, Link2, PawPrint, Pencil, Pin, StickyNote, Type, Unlink } from 'lucide-react';
+import { Archive, ClipboardList, FileDown, Fingerprint, Link2, PawPrint, Pencil, Pin, StickyNote, Type, Unlink } from 'lucide-react';
 import type { Session } from './api';
 import { copyText, placeContextMenu, sessionContextMenuEntries, CONTEXT_MENU_HEIGHT, CONTEXT_MENU_WIDTH, type ContextMenuPoint, type SessionContextMenuAdoptState, type SessionContextMenuItem } from './session-context-menu';
 import { useDismissOnOutsidePointer } from './useDismissOnOutsidePointer';
@@ -16,6 +16,7 @@ const icons = {
   'copy-id': Fingerprint,
   'copy-title': Type,
   'copy-info': ClipboardList,
+  'export-trace': FileDown,
   archive: Archive
 } as const;
 
@@ -26,7 +27,7 @@ const icons = {
  * 尺寸算一次，layout effect 量到真实高度后再算一次，保证贴右/贴底时翻转且不闪。
  * 复制失败不关菜单，直接展开一个已选中的只读文本框让用户手动复制。
  */
-export function SessionContextMenu({ session, agentName, point, origin, anchor, adoptState, onClose, onRename, onArchive, onTogglePin, onAdopt, onViewNote, onRelease, onNotice }: {
+export function SessionContextMenu({ session, agentName, point, origin, anchor, adoptState, onClose, onRename, onArchive, onTogglePin, onAdopt, onViewNote, onRelease, onExportTrace, onNotice }: {
   session: Session;
   agentName?: string;
   point: ContextMenuPoint;
@@ -40,6 +41,7 @@ export function SessionContextMenu({ session, agentName, point, origin, anchor, 
   onAdopt?(): void;
   onViewNote?(): void;
   onRelease?(): void;
+  onExportTrace?(): void;
   onNotice(text: string): void;
 }) {
   const L = useBi();
@@ -150,6 +152,11 @@ export function SessionContextMenu({ session, agentName, point, origin, anchor, 
     if (item.action === 'release') {
       close();
       onRelease?.();
+      return;
+    }
+    if (item.action === 'export-trace') {
+      close();
+      onExportTrace?.();
       return;
     }
     void runCopy(item);

@@ -9,12 +9,15 @@ import { formatSessionList, formatTranscript, sessionHeader, writeTranscript } f
 import { assertDelegatedControl, extendedSessionPeerIds } from './sources-router/session-peers.js';
 import {
   createReposTraceDataSource,
+  localizeRedactionRule,
   normalizeTraceExportFormat,
   normalizeTraceExportLang,
+  normalizeTraceExportRedactRules,
   prepareTraceExport,
   resolveStoredTraceLang,
   type TraceExportFormat,
-  type TraceExportLang
+  type TraceExportLang,
+  type TraceRedactionRuleId
 } from './trace-export/index.js';
 
 /**
@@ -59,6 +62,10 @@ export interface SessionExportCliOptions {
   json?: boolean;
   output?: string;
   lang?: string;
+  /** Whether to redact sensitive credentials before export (defaults to true; `--no-redact` sets false). */
+  redact?: boolean;
+  /** Optional comma-separated redaction rule categories (`tokens,headers,urls,fields`). */
+  redactRules?: string;
   /** Optional deterministic export timestamp (tests only). */
   now?: () => string;
 }
@@ -418,6 +425,13 @@ export async function streamSessionExport(
       throw new Error(`不支持的导出语言：${options.lang}（仅支持 zh 或 en）。`);
     }
   }
+  let redactRules: TraceRedactionRuleId[] | undefined;
+  if (options.redactRules !== undefined) {
+    redactRules = normalizeTraceExportRedactRules(options.redactRules);
+    if (redactRules === undefined) {
+      throw new Error(`不支持的脱敏规则：${options.redactRules}（可选值：tokens,headers,urls,fields,all,none）。`);
+    }
+  }
   const filename = resolveDatabasePath(options.database);
   if (!existsSync(filename)) throw new Error(`未找到 AgentDock 数据库：${filename}。daemon 是否启动过？`);
   const repos = createRepositories(filename);
@@ -431,6 +445,8 @@ export async function streamSessionExport(
       ...(taskId ? { taskId } : {}),
       format,
       lang,
+      ...(options.redact !== undefined ? { redact: options.redact } : {}),
+      ...(redactRules !== undefined ? { redactRules } : {}),
       ...(options.now ? { now: options.now } : {})
     });
 
@@ -441,9 +457,15 @@ export async function streamSessionExport(
       const scopeLabel = prepared.scope === 'task' && prepared.taskId
         ? (lang === 'en' ? `task ${prepared.taskId}` : `单轮任务 ${prepared.taskId}`)
         : (lang === 'en' ? 'full session' : '整个会话');
+      if (!prepared.metadata.redacted) {
+        return lang === 'en'
+          ? `Exported UNREDACTED (RAW) ${format.toUpperCase()} trace (${scopeLabel}) to ${target}\nWarning: Automatic redaction was disabled. Keep this file local and do not share it publicly.\n`
+          : `已导出未脱敏（RAW）${format.toUpperCase()} Trace（范围：${scopeLabel}）到 ${target}\n警告：本次导出未启用自动脱敏，文件保留明文凭据与密钥，仅限本地自查，切勿直接外发。\n`;
+      }
+      const ruleNames = prepared.metadata.redactionRules.map(rule => localizeRedactionRule(rule, lang)).join(lang === 'en' ? ', ' : '、');
       return lang === 'en'
-        ? `Exported redacted ${format.toUpperCase()} trace (${scopeLabel}) to ${target}\nNote: Credentials are redacted by default; please review for sensitive business content before sharing.\n`
-        : `已导出脱敏 ${format.toUpperCase()} Trace（范围：${scopeLabel}）到 ${target}\n提示：已默认脱敏常见凭据与密钥，分享前请自行检查是否包含敏感业务内容。\n`;
+        ? `Exported redacted ${format.toUpperCase()} trace (${scopeLabel}; rules: ${ruleNames}) to ${target}\nNote: Credentials matching the selected rules were redacted; please review for sensitive business content before sharing.\n`
+        : `已导出脱敏 ${format.toUpperCase()} Trace（范围：${scopeLabel}；脱敏规则：${ruleNames}）到 ${target}\n提示：已按所选规则脱敏凭据与密钥，分享前请自行检查是否包含敏感业务内容。\n`;
     }
 
     if (write) {

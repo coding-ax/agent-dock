@@ -94,17 +94,24 @@ describe('AgentDock CLI', () => {
     await createCliProgram('0.0.6', { sessionSend }).parseAsync(['node', 'agent-dock', 'session', 'send', 'ses_side', '请检查', '--from', 'ses_main', '--mode', 'interrupt']);
     await createCliProgram('0.0.6', { sessionInterrupt }).parseAsync(['node', 'agent-dock', 'session', 'interrupt', 'ses_side', '--from', 'ses_main']);
     await createCliProgram('0.0.6', { sessionCancel }).parseAsync(['node', 'agent-dock', 'session', 'cancel', 'ses_side', 'task_1', '--from', 'ses_main']);
-    await createCliProgram('0.0.6', { sessionExport }).parseAsync(['node', 'agent-dock', 'session', 'export', 'ses_side', '--task', 'task_2', '--format', 'json', '-o', '/tmp/trace.json', '--lang', 'en', '--database', '/tmp/test.db']);
+    await createCliProgram('0.0.6', { sessionExport }).parseAsync(['node', 'agent-dock', 'session', 'export', 'ses_side', '--task', 'task_2', '--format', 'json', '--redact-rules', 'tokens,urls', '-o', '/tmp/trace.json', '--lang', 'en', '--database', '/tmp/test.db']);
+    await createCliProgram('0.0.6', { sessionExport }).parseAsync(['node', 'agent-dock', 'session', 'export', 'ses_side', '--no-redact', '-o', '/tmp/raw.md']);
     expect(sessionPeers).toHaveBeenCalledWith('ses_main', expect.objectContaining({ json: true }));
     expect(sessionSend).toHaveBeenCalledWith('ses_side', '请检查', expect.objectContaining({ from: 'ses_main', mode: 'interrupt' }));
     expect(sessionInterrupt).toHaveBeenCalledWith('ses_side', expect.objectContaining({ from: 'ses_main' }));
     expect(sessionCancel).toHaveBeenCalledWith('ses_side', 'task_1', expect.objectContaining({ from: 'ses_main' }));
-    expect(sessionExport).toHaveBeenCalledWith('ses_side', expect.objectContaining({
+    expect(sessionExport).toHaveBeenNthCalledWith(1, 'ses_side', expect.objectContaining({
       task: 'task_2',
       format: 'json',
+      redact: true,
+      redactRules: 'tokens,urls',
       output: '/tmp/trace.json',
       lang: 'en',
       database: '/tmp/test.db'
+    }));
+    expect(sessionExport).toHaveBeenNthCalledWith(2, 'ses_side', expect.objectContaining({
+      redact: false,
+      output: '/tmp/raw.md'
     }));
   });
 

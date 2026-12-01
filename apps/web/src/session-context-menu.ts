@@ -12,10 +12,10 @@ import { sessionUrl } from './session-url';
  */
 
 export const CONTEXT_MENU_WIDTH = 240;
-export const CONTEXT_MENU_HEIGHT = 336;
+export const CONTEXT_MENU_HEIGHT = 368;
 const CONTEXT_MENU_GAP = 8;
 
-export type SessionContextMenuAction = 'rename' | 'pin' | 'adopt' | 'view-note' | 'release' | 'copy-link' | 'copy-id' | 'copy-title' | 'copy-info' | 'archive';
+export type SessionContextMenuAction = 'rename' | 'pin' | 'adopt' | 'view-note' | 'release' | 'copy-link' | 'copy-id' | 'copy-title' | 'copy-info' | 'export-trace' | 'archive';
 
 export type SessionContextMenuAdoptState = {
   canAdopt: boolean;
@@ -76,6 +76,7 @@ export function sessionContextMenuEntries(
     { kind: 'item', action: 'copy-id', label: bi('复制会话 ID', 'Copy Session ID', locale), value: session.id },
     { kind: 'item', action: 'copy-title', label: bi('复制会话标题', 'Copy Session Title', locale), value: title },
     { kind: 'item', action: 'copy-info', label: bi('复制会话信息', 'Copy Session Info', locale), value: sessionInfoText(session, options.agentName) },
+    { kind: 'item', action: 'export-trace', label: bi('导出 Trace', 'Export Trace', locale) },
     { kind: 'separator' },
     { kind: 'item', action: 'archive', label: bi('归档会话', 'Archive Session', locale), danger: true }
   ];

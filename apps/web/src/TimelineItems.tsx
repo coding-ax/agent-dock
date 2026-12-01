@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowUpCircle, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FileDown, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, MessageCircleQuestion, MessageSquare, Plug, Search, ShieldCheck, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, MessageCircleQuestion, MessageSquare, Plug, Search, ShieldCheck, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
 import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import {
@@ -31,7 +31,6 @@ import { isSystemRoundOrigin } from './companion/lifecycle-model';
 import { TaskRecoveryNotice } from './TaskRecoveryTimeline';
 import { UserMessageTime } from './SendTimeHint';
 import { Disclosure } from './Disclosure';
-import { HoverTooltip } from './HoverTooltip';
 import { useBi, useT } from './i18n';
 
 /**
@@ -345,7 +344,7 @@ function ActivitySteps({ steps, ongoing, replay, sessionId, activeStepId, askUse
   </div>;
 }
 
-export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, replay = false, sessionId, hasAnswer = false, taskStatus = 'running', modelLabel, startedAt, completedAt, forceOpen = false, activeStepId, askUserQuestionXmlEnabled = true, outputPluginRegistry = defaultOutputPluginRegistry, enabledOutputPluginIds, onOpenLiveTerminal, exportTaskId, onExportTrace }: { groups: TimelineActivityGroup[]; ongoing: boolean; /** 首屏 payload 渲染出来的行：其中的流式文本不做重播动画。 */ replay?: boolean; sessionId: string | undefined; hasAnswer?: boolean; taskStatus?: string; modelLabel: string; startedAt?: string; completedAt?: string; forceOpen?: boolean; activeStepId?: string; askUserQuestionXmlEnabled?: boolean; outputPluginRegistry?: OutputPluginRegistry; enabledOutputPluginIds?: ReadonlySet<string>; onOpenLiveTerminal?(): void; exportTaskId?: string; onExportTrace?(taskId: string): void }) {
+export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, replay = false, sessionId, hasAnswer = false, taskStatus = 'running', modelLabel, startedAt, completedAt, forceOpen = false, activeStepId, askUserQuestionXmlEnabled = true, outputPluginRegistry = defaultOutputPluginRegistry, enabledOutputPluginIds, onOpenLiveTerminal }: { groups: TimelineActivityGroup[]; ongoing: boolean; /** 首屏 payload 渲染出来的行：其中的流式文本不做重播动画。 */ replay?: boolean; sessionId: string | undefined; hasAnswer?: boolean; taskStatus?: string; modelLabel: string; startedAt?: string; completedAt?: string; forceOpen?: boolean; activeStepId?: string; askUserQuestionXmlEnabled?: boolean; outputPluginRegistry?: OutputPluginRegistry; enabledOutputPluginIds?: ReadonlySet<string>; onOpenLiveTerminal?(): void }) {
   const L = useBi();
   const steps = useMemo(() => buildActivitySteps(groups), [groups]);
   const [open, setOpen] = useState(forceOpen);
@@ -366,28 +365,11 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
   // 连续的工具调用会并进同一行，这一行若随每次工具起落增删，整条时间线就跟着上下跳 32px。
   // 最后一步换成思考 / 正文时，新的一行正好顶替它的位置，高度只增不减。
   const reservePending = ongoing && (!last || last.kind === 'tools');
-  const exportButton = exportTaskId && onExportTrace ? (
-    <HoverTooltip content={L("导出本轮脱敏 Trace", "Export redacted trace for this turn")}>
-      <button
-        type="button"
-        data-testid="turn-export-trace-btn"
-        data-task-id={exportTaskId}
-        aria-label={L("导出本轮 Trace", "Export turn trace")}
-        onClick={() => onExportTrace(exportTaskId)}
-        className="ui-press grid h-7 w-7 shrink-0 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
-      >
-        <FileDown size={13}/>
-      </button>
-    </HoverTooltip>
-  ) : null;
 
   // 进行中：不套外壳，每一步按输出顺序平铺，正文正常展示。
   if (ongoing) return <section aria-live="polite" aria-label={L(`${modelLabel} 执行过程`, `${modelLabel} trace`)} className="my-3">
     {/* 当前有思考/工具/正文在跑时，「处理中」占位行不显示；耗时挪到过程区右上角，仍然每秒刷新。 */}
-    {((!idle && elapsed) || exportButton) && <div className="mb-1 flex items-center justify-end gap-1.5 pr-1 text-[11px] tabular-nums text-zinc-400">
-      {!idle && elapsed && <span>{L("已用时", "Elapsed")} {elapsed}</span>}
-      {exportButton}
-    </div>}
+    {!idle && elapsed && <div className="mb-1 flex justify-end pr-1 text-[11px] tabular-nums text-zinc-400">{L("已用时", "Elapsed")} {elapsed}</div>}
     <ActivitySteps steps={steps} ongoing replay={replay} sessionId={sessionId} activeStepId={activeStepId} askUserQuestionXmlEnabled={askUserQuestionXmlEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} reservePending={reservePending} pending={idle} pendingLabel={L(`处理中${elapsed ? ` · ${elapsed}` : ''}`, `Running${elapsed ? ` · ${elapsed}` : ''}`)} onOpenLiveTerminal={onOpenLiveTerminal}/>
   </section>;
 
@@ -397,26 +379,18 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
   const statusText = interrupted ? L("已取消", "Cancelled") : failed ? L("已失败", "Failed") : incomplete ? L("未完成", "Incomplete") : undefined;
   return <>
     {steps.length > 0 && <div className="ui-timeline-item my-3">
-      <div className="flex items-center gap-1">
-        <button type="button" data-timeline-disclosure aria-expanded={open} onClick={() => setOpen(value => !value)} className="flex min-h-8 min-w-0 flex-1 items-center gap-2 py-1 text-left text-[13px] text-zinc-500 transition-colors hover:text-zinc-900">
-          <StatusIcon size={14} className={`shrink-0 ${statusTone}`}/>
-          <span className="whitespace-nowrap">{elapsed ? L(`已处理 ${elapsed}`, `Completed in ${elapsed}`) : L("查看执行过程", "View execution trace")}</span>
-          <span className="text-zinc-300">·</span>
-          <span className="whitespace-nowrap">{steps.length}  {L("步", " steps")}</span>
-          {statusText && <span className={`text-[12px] ${statusTone}`}>{statusText}</span>}
-          <ChevronRight size={13} className={`ml-auto shrink-0 text-zinc-400 transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${open ? 'rotate-90' : ''}`}/>
-        </button>
-        {exportButton}
-      </div>
+      <button type="button" data-timeline-disclosure aria-expanded={open} onClick={() => setOpen(value => !value)} className="flex min-h-8 w-full items-center gap-2 py-1 text-left text-[13px] text-zinc-500 transition-colors hover:text-zinc-900">
+        <StatusIcon size={14} className={`shrink-0 ${statusTone}`}/>
+        <span className="whitespace-nowrap">{elapsed ? L(`已处理 ${elapsed}`, `Completed in ${elapsed}`) : L("查看执行过程", "View execution trace")}</span>
+        <span className="text-zinc-300">·</span>
+        <span className="whitespace-nowrap">{steps.length}  {L("步", " steps")}</span>
+        {statusText && <span className={`text-[12px] ${statusTone}`}>{statusText}</span>}
+        <ChevronRight size={13} className={`ml-auto shrink-0 text-zinc-400 transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${open ? 'rotate-90' : ''}`}/>
+      </button>
       <Disclosure open={open}><div className="pb-1 pt-1"><ActivitySteps steps={steps} ongoing={false} replay sessionId={sessionId} activeStepId={activeStepId} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={onOpenLiveTerminal}/></div></Disclosure>
     </div>}
-    {steps.length === 0 && elapsed && <div className="ui-timeline-item my-3 flex min-h-8 items-center gap-2 text-[13px] text-zinc-500">
-      <StatusIcon size={14} className={`shrink-0 ${statusTone}`}/>
-      <span className="whitespace-nowrap">{L("已处理", "Done")} {elapsed}</span>
-      {statusText && <span className={`text-[12px] ${statusTone}`}>{statusText}</span>}
-      {exportButton && <span className="ml-auto">{exportButton}</span>}
-    </div>}
-    {missingFinal && <div role="status" className="ui-timeline-item my-4 flex items-center gap-2 text-[13px] text-zinc-500">{failed ? <CircleX size={14} className="text-red-500"/> : interrupted ? <CircleStop size={14} className="text-zinc-400"/> : <MessageSquare size={14} className={incomplete ? 'text-amber-500' : 'text-zinc-400'}/>}<span>{missingFinalText}</span>{steps.length === 0 && !elapsed && exportButton && <span className="ml-auto">{exportButton}</span>}</div>}
+    {steps.length === 0 && elapsed && <div className="ui-timeline-item my-3 flex min-h-8 items-center gap-2 text-[13px] text-zinc-500"><StatusIcon size={14} className={`shrink-0 ${statusTone}`}/><span className="whitespace-nowrap">{L("已处理", "Done")} {elapsed}</span>{statusText && <span className={`text-[12px] ${statusTone}`}>{statusText}</span>}</div>}
+    {missingFinal && <div role="status" className="ui-timeline-item my-4 flex items-center gap-2 text-[13px] text-zinc-500">{failed ? <CircleX size={14} className="text-red-500"/> : interrupted ? <CircleStop size={14} className="text-zinc-400"/> : <MessageSquare size={14} className={incomplete ? 'text-amber-500' : 'text-zinc-400'}/>}<span>{missingFinalText}</span></div>}
   </>;
 }, (prev, next) => prev.ongoing === next.ongoing && prev.sessionId === next.sessionId && prev.hasAnswer === next.hasAnswer
   && prev.taskStatus === next.taskStatus && prev.modelLabel === next.modelLabel
@@ -425,8 +399,6 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
   && prev.askUserQuestionXmlEnabled === next.askUserQuestionXmlEnabled
   && prev.outputPluginRegistry === next.outputPluginRegistry
   && prev.onOpenLiveTerminal === next.onOpenLiveTerminal
-  && prev.exportTaskId === next.exportTaskId
-  && prev.onExportTrace === next.onExportTrace
   && sameStringSet(prev.enabledOutputPluginIds, next.enabledOutputPluginIds)
   && prev.groups.length === next.groups.length
   && prev.groups.every((group, index) => group.id === next.groups[index]!.id && groupRenderSignature(group) === groupRenderSignature(next.groups[index]!)));

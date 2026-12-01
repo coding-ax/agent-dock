@@ -1,9 +1,7 @@
 import { Spinner } from './Loaders';
 import { useMemo, useState, type ReactNode } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, FileDown, Sparkles, Wrench } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, Sparkles, Wrench } from 'lucide-react';
 import type { Task, TurnRange } from './api';
-import { openAppDialog } from './dialog-store';
-import { HoverTooltip } from './HoverTooltip';
 import { buildRoundActivity, processSummary, type RequestPayload, type RequestRound, type RequestRoundActivity, type RequestScope, type RequestTrajectory, type RoundActivityGap } from './session-request-log';
 import { ActivityPanel, TimelineItem } from './TimelineItems';
 import { useRoundProcess } from './useRoundProcess';
@@ -105,21 +103,7 @@ function RoundCard({ round, context, modelLabel, wrap }: { round: RequestRound; 
       <span className="tabular-nums text-[12px] text-zinc-400" title={round.createdAt}>{formatClock(round.createdAt)}</span>
       <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[12px] text-zinc-600">{taskStatusLabels[round.status] ?? round.status}</span>
       {payloadBadge(payload)}
-      <span className="ml-auto flex items-center gap-1.5 min-w-0">
-        <span className="truncate font-mono text-[12px] text-zinc-400" title={round.id}>{round.id}</span>
-        <HoverTooltip content={L("导出本轮脱敏 Trace", "Export redacted trace for this turn")}>
-          <button
-            type="button"
-            data-testid="trajectory-round-export-btn"
-            data-task-id={round.id}
-            aria-label={L("导出本轮 Trace", "Export turn trace")}
-            onClick={() => openAppDialog('export-trace', { sessionId: context.sessionId, taskId: round.id })}
-            className="grid h-6 w-6 shrink-0 place-items-center rounded text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
-          >
-            <FileDown size={12}/>
-          </button>
-        </HoverTooltip>
-      </span>
+      <span className="ml-auto truncate font-mono text-[12px] text-zinc-400" title={round.id}>{round.id}</span>
     </div>
     <div className="flex flex-col gap-2 px-2.5 py-2">
       {payload.state === 'sent' && payload.form === 'injected' ? <>

@@ -600,11 +600,13 @@ Routing guidance:
     .option('--database <file>', 'SQLite database path (defaults to the running daemon database)')
     .action((sessionId, options) => handlers.sessionShow?.(sessionId, options));
   session.command('export')
-    .description('Export a redacted execution trace for a full session or single task (Markdown or JSON)')
+    .description('Export an execution trace for a full session or single task (Markdown or JSON; redacted by default)')
     .argument('<session-id>', 'Session ID (ses_*), see: agent-dock session list')
     .option('--task <task-id>', 'Export only a single task turn (strictly isolated from other tasks)')
     .option('--format <format>', 'Output format: md or json (default: md)')
     .option('--json', 'Shorthand for --format json')
+    .option('--no-redact', 'Export raw unredacted trace (keeps plaintext tokens/cookies/secrets; local troubleshooting only)')
+    .option('--redact-rules <rules>', 'Comma-separated redaction rules: tokens,headers,urls,fields (default: all)')
     .option('-o, --output <file>', 'Write output to a local file instead of stdout')
     .option('--lang <lang>', 'Diagnostic summary language: zh or en (defaults to platform locale)')
     .option('--database <file>', 'SQLite database path (defaults to the running daemon database)')
@@ -645,6 +647,8 @@ Workflow:
 
 Other:
   agent-dock session export TARGET_ID -o trace.md                      # export redacted full session trace
+  agent-dock session export TARGET_ID --redact-rules tokens,urls -o trace.md  # custom redaction rules
+  agent-dock session export TARGET_ID --no-redact -o trace-raw.md      # raw unredacted trace (local only)
   agent-dock session export TARGET_ID --task TASK_ID --format json -o trace.json  # single task JSON trace
   agent-dock session interrupt TARGET_ID         # stop its active task only
   agent-dock session cancel TARGET_ID TASK_ID    # drop one queued task (TASK_ID from session show)

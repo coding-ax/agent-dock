@@ -119,7 +119,7 @@ export function RawLogPanel({ sessionId, active = true }: { sessionId: string; a
       <span className="truncate font-mono text-[12px] text-zinc-400" title={sessionId}>{sessionId.slice(0, 16)}…</span>
       <span className="shrink-0 tabular-nums text-[12px] text-zinc-400">{mode === 'events' ? L(`${events.length} 条 · ${lines} 行`, `${events.length} events · ${lines} lines`) : record.data ? L(`${record.data.tasks.length} 任务 · ${record.data.events.length} 事件${record.data.eventsTruncated ? ` / 共 ${record.data.eventTotal ?? '?'}` : ''}`, `${record.data.tasks.length} tasks · ${record.data.events.length} events${record.data.eventsTruncated ? ` / ${record.data.eventTotal ?? '?'} total` : ''}`) : ''}</span>
       <span className="ml-auto flex items-center gap-1">
-        <HoverTooltip content={L("导出脱敏 Trace（支持单轮任务 / 整个会话，Markdown 或 JSON）", "Export redacted trace (single task or full session, Markdown or JSON)")}>
+        <HoverTooltip content={L("导出整个会话的完整执行 Trace（支持 Markdown / JSON 与脱敏控制）", "Export full session execution trace (Markdown / JSON with redaction controls)")}>
           <button
             type="button"
             data-testid="raw-log-export-trace-btn"

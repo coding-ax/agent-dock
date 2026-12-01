@@ -628,9 +628,171 @@ describe('trace export engine, Web API & CLI integration', () => {
       });
       expect(unknownTask.statusCode).toBe(404);
       expect(JSON.parse(unknownTask.body).error.code).toBe('TASK_NOT_FOUND');
+
+      // 6. Configurable redaction via Web HTTP API & CLI: raw unredacted export & per-rule custom redaction
+      expect(webJsonRes.headers['x-agentdock-trace-redacted']).toBe('true');
+      expect(webDoc.export.redacted).toBe(true);
+      expect(webDoc.export.redactionPolicy).toBe('default-strict');
+      expect(webDoc.export.redactionRules).toEqual(['tokens', 'headers', 'urls', 'fields']);
+
+      // 6a. redact=false (RAW) preserves plaintext credentials & marks RAW clearly in header, metadata & filename
+      const rawJsonRes = await app.inject({
+        method: 'GET',
+        url: '/api/sessions/ses_trace_1/trace/export?format=json&lang=zh&redact=false',
+        headers: { cookie }
+      });
+      expect(rawJsonRes.statusCode).toBe(200);
+      expect(rawJsonRes.headers['x-agentdock-trace-redacted']).toBe('false');
+      expect(rawJsonRes.headers['content-disposition']).toMatch(/^attachment; filename="agent-dock-trace-ses_trace_1-raw-.*\.json"$/);
+      const rawDoc = JSON.parse(rawJsonRes.body);
+      expect(rawDoc.export.redacted).toBe(false);
+      expect(rawDoc.export.redactionPolicy).toBe('none');
+      expect(rawDoc.export.redactionRules).toEqual([]);
+      expect(rawDoc.summary.redactionCount).toBe(0);
+      expect(rawJsonRes.body).toContain('sys_secret_12345');
+      expect(rawJsonRes.body).toContain('LarkConfiguredSecret888888');
+      expect(rawJsonRes.body).toContain('ghp_0123456789abcdefghij0123456789');
+
+      const rawMdRes = await app.inject({
+        method: 'GET',
+        url: '/api/sessions/ses_trace_1/trace/export?format=md&lang=zh&redact=false',
+        headers: { cookie }
+      });
+      expect(rawMdRes.statusCode).toBe(200);
+      expect(rawMdRes.body).toContain('未脱敏（RAW）');
+      expect(rawMdRes.body).toContain('`unredacted`（未脱敏 · RAW）');
+      expect(rawMdRes.body).toContain('0（未启用脱敏 · RAW）');
+      expect(rawMdRes.body).toContain('sys_secret_12345');
+
+      // 6b. Custom subset: redactRules=tokens,urls redacts tokens & credentialed URLs while keeping configured secret fields & non-Bearer headers
+      const customMdRes = await app.inject({
+        method: 'GET',
+        url: '/api/sessions/ses_trace_1/trace/export?format=md&lang=en&redactRules=tokens,urls',
+        headers: { cookie }
+      });
+      expect(customMdRes.statusCode).toBe(200);
+      expect(customMdRes.headers['x-agentdock-trace-redacted']).toBe('true');
+      expect(customMdRes.body).toContain('Custom redaction active (rules: Access Tokens & API Keys, Credentialed URLs & Private Keys)');
+      expect(customMdRes.body).toContain('`redacted` (Custom: Access Tokens & API Keys, Credentialed URLs & Private Keys)');
+      expect(customMdRes.body).not.toContain('ghp_0123456789abcdefghij0123456789');
+      expect(customMdRes.body).not.toContain('pw1');
+      // Configured literal secret belongs to `fields` rule, so it remains intact when `fields` is unchecked
+      expect(customMdRes.body).toContain('LarkConfiguredSecret888888');
+
+      // 6c. CLI --no-redact & --redact-rules
+      const rawOutPath = join(dir, 'raw-trace.md');
+      const rawNotice = await streamSessionExport('ses_trace_1', {
+        database,
+        format: 'md',
+        lang: 'zh',
+        redact: false,
+        output: rawOutPath,
+        now: () => FIXED_NOW
+      });
+      expect(rawNotice).toContain('未脱敏（RAW）');
+      const rawFileContent = readFileSync(rawOutPath, 'utf8');
+      expect(rawFileContent).toContain('LarkConfiguredSecret888888');
+      expect(rawFileContent).toContain('未脱敏（RAW）');
+
+      const cliCustomJson = await runSessionExport('ses_trace_1', {
+        database,
+        format: 'json',
+        lang: 'en',
+        redactRules: 'tokens,urls',
+        now: () => FIXED_NOW
+      });
+      const cliCustomDoc = JSON.parse(cliCustomJson);
+      expect(cliCustomDoc.export).toMatchObject({
+        redacted: true,
+        redactionPolicy: 'custom',
+        redactionRules: ['tokens', 'urls']
+      });
+      expect(cliCustomDoc.summary.redactionCount).toBeGreaterThan(0);
+      expect(cliCustomDoc.summary.redactionCountsByRule?.fields).toBeUndefined();
+
+      // 6d. Invalid redact / redactRules query params rejected with 400
+      const badRedact = await app.inject({
+        method: 'GET',
+        url: '/api/sessions/ses_trace_1/trace/export?redact=maybe',
+        headers: { cookie }
+      });
+      expect(badRedact.statusCode).toBe(400);
+      expect(JSON.parse(badRedact.body).error.code).toBe('INVALID_EXPORT_REDACT');
+
+      const badRules = await app.inject({
+        method: 'GET',
+        url: '/api/sessions/ses_trace_1/trace/export?redactRules=tokens,unknown_rule',
+        headers: { cookie }
+      });
+      expect(badRules.statusCode).toBe(400);
+      expect(JSON.parse(badRules.body).error.code).toBe('INVALID_REDACT_RULES');
     } finally {
       await app.close();
       repos.close();
     }
+  });
+});
+
+describe('granular redaction rule isolation', () => {
+  it('enforces each rule category independently and supports disabled pass-through mode', () => {
+    const sample = {
+      tokenLine: 'Token sk-proj-1234567890abcdefghijklmnop and ghp_1234567890abcdefghijklmnop123456',
+      headerLine: 'Cookie: agentdock_web=cookie_val_999',
+      urlLine: 'https://alice:pw_secret@git.internal/repo?access_token=qs_tok_888',
+      fieldLine: 'LARK_APP_SECRET=field_sec_777',
+      bareSecret: 'ConfiguredBareSecret12345',
+      headers: {
+        Cookie: 'sid=obj_cookie_111',
+        'Content-Type': 'application/json'
+      },
+      env: {
+        APP_SECRET: 'obj_env_secret_222',
+        NODE_ENV: 'production'
+      }
+    };
+
+    const raw = createTraceRedactor(['ConfiguredBareSecret12345'], { enabled: false });
+    expect(raw.enabled).toBe(false);
+    expect(raw.activeRules).toEqual([]);
+    expect(raw.redactValue(sample)).toEqual(sample);
+    expect(raw.count).toBe(0);
+
+    const tokensOnly = createTraceRedactor(['ConfiguredBareSecret12345'], { rules: ['tokens'] });
+    const tOut = tokensOnly.redactValue(sample);
+    expect(tOut.tokenLine).not.toContain('sk-proj-1234567890abcdefghijklmnop');
+    expect(tOut.tokenLine).not.toContain('ghp_1234567890abcdefghijklmnop123456');
+    expect(tOut.headerLine).toContain('cookie_val_999');
+    expect(tOut.urlLine).toContain('pw_secret');
+    expect(tOut.fieldLine).toContain('field_sec_777');
+    expect(tOut.bareSecret).toBe('ConfiguredBareSecret12345');
+    expect(tokensOnly.countsByRule.tokens).toBe(2);
+    expect(tokensOnly.countsByRule.headers).toBeUndefined();
+
+    const headersOnly = createTraceRedactor(['ConfiguredBareSecret12345'], { rules: ['headers'] });
+    const hOut = headersOnly.redactValue(sample);
+    expect(hOut.headerLine).not.toContain('cookie_val_999');
+    expect(hOut.headers.Cookie).toBe(REDACTED_VALUE);
+    expect(hOut.headers['Content-Type']).toBe('application/json');
+    expect(hOut.env.APP_SECRET).toBe('obj_env_secret_222');
+    expect(hOut.tokenLine).toContain('sk-proj-1234567890abcdefghijklmnop');
+    expect(headersOnly.countsByRule.headers).toBeGreaterThanOrEqual(2);
+
+    const urlsOnly = createTraceRedactor(['ConfiguredBareSecret12345'], { rules: ['urls'] });
+    const uOut = urlsOnly.redactValue(sample);
+    expect(uOut.urlLine).not.toContain('pw_secret');
+    expect(uOut.urlLine).not.toContain('qs_tok_888');
+    expect(uOut.headerLine).toContain('cookie_val_999');
+    expect(uOut.fieldLine).toContain('field_sec_777');
+    expect(urlsOnly.countsByRule.urls).toBe(2);
+
+    const fieldsOnly = createTraceRedactor(['ConfiguredBareSecret12345'], { rules: ['fields'] });
+    const fOut = fieldsOnly.redactValue(sample);
+    expect(fOut.fieldLine).not.toContain('field_sec_777');
+    expect(fOut.bareSecret).toBe(REDACTED_VALUE);
+    expect(fOut.env.APP_SECRET).toBe(REDACTED_VALUE);
+    expect(fOut.env.NODE_ENV).toBe('production');
+    expect(fOut.headers.Cookie).toBe('sid=obj_cookie_111');
+    expect(fOut.tokenLine).toContain('sk-proj-1234567890abcdefghijklmnop');
+    expect(fieldsOnly.countsByRule.fields).toBeGreaterThanOrEqual(3);
   });
 });

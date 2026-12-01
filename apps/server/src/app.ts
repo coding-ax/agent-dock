@@ -13,8 +13,11 @@ import {
   createRuntimeTraceDataSource,
   normalizeTraceExportFormat,
   normalizeTraceExportLang,
+  normalizeTraceExportRedact,
+  normalizeTraceExportRedactRules,
   normalizeTraceExportScope,
-  prepareTraceExport
+  prepareTraceExport,
+  type TraceRedactionRuleId
 } from './trace-export/index.js';
 import { registerExecutionEngineRoutes, type ExecutionEngineService } from './execution-engine-service.js';
 import { registerLarkRoutes, type LarkRoutesOptions } from './lark/routes.js';
@@ -874,7 +877,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   });
   app.get<{
     Params: { id: string };
-    Querystring: { format?: string; scope?: string; taskId?: string; lang?: string; download?: string };
+    Querystring: { format?: string; scope?: string; taskId?: string; lang?: string; download?: string; redact?: string; redactRules?: string };
   }>('/api/sessions/:id/trace/export', async (request, reply) => {
     const rawFormat = request.query.format;
     const format = rawFormat === undefined || rawFormat === ''
@@ -901,6 +904,26 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     if (!lang) {
       throw new RuntimeError('INVALID_EXPORT_LANG', `Unsupported export language: ${String(rawLang)} (expected zh or en)`, 400);
     }
+    const rawRedact = request.query.redact;
+    let redact: boolean | undefined;
+    if (rawRedact !== undefined && rawRedact !== '') {
+      redact = normalizeTraceExportRedact(rawRedact);
+      if (redact === undefined) {
+        throw new RuntimeError('INVALID_EXPORT_REDACT', `Unsupported redact value: ${String(rawRedact)} (expected true or false)`, 400);
+      }
+    }
+    const rawRedactRules = request.query.redactRules;
+    let redactRules: TraceRedactionRuleId[] | undefined;
+    if (rawRedactRules !== undefined) {
+      redactRules = normalizeTraceExportRedactRules(rawRedactRules);
+      if (redactRules === undefined) {
+        throw new RuntimeError(
+          'INVALID_REDACT_RULES',
+          `Unsupported redactRules value: ${String(rawRedactRules)} (expected comma-separated list of tokens, headers, urls, fields, all, or none)`,
+          400
+        );
+      }
+    }
     const dataSource = createRuntimeTraceDataSource(runtime, {
       config: options.config ?? options.lark?.config
     });
@@ -909,7 +932,9 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       scope,
       ...(scope === 'task' && taskId ? { taskId } : {}),
       format,
-      lang
+      lang,
+      ...(redact !== undefined ? { redact } : {}),
+      ...(redactRules !== undefined ? { redactRules } : {})
     });
     const inline = request.query.download === '0' || request.query.download === 'false';
     reply.header('Content-Type', prepared.contentType);
@@ -917,6 +942,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     reply.header('X-Content-Type-Options', 'nosniff');
     reply.header('Cache-Control', 'no-store');
     reply.header('X-AgentDock-Trace-Schema', prepared.schemaVersion);
+    reply.header('X-AgentDock-Trace-Redacted', String(prepared.metadata.redacted));
     return reply.send(Readable.from(prepared.stream()));
   });
   await registerFsRoutes(app, runtime);

@@ -1048,20 +1048,32 @@ export const api = {
     if (range.limit !== undefined) query.set('limit', String(range.limit));
     return json<TurnEventsPage>(`/api/sessions/${id}/turns/${encodeURIComponent(taskId)}/events?${query}`);
   },
-  /** 下载脱敏的执行 Trace（仅本地下载，绝不自动上传或发送）。 */
+  /** 下载执行 Trace（默认全量脱敏，支持按需选择规则或导出原文；仅本地下载，绝不自动上传或发送）。 */
   downloadSessionTrace: async (input: {
     sessionId: string;
-    scope: 'session' | 'task';
+    scope?: 'session' | 'task';
     taskId?: string;
     format: 'md' | 'json';
     lang: 'zh' | 'en';
-  }): Promise<{ blob: Blob; filename: string; schemaVersion?: string }> => {
+    redact?: boolean;
+    redactRules?: readonly ('tokens' | 'headers' | 'urls' | 'fields')[];
+  }): Promise<{ blob: Blob; filename: string; schemaVersion?: string; redacted: boolean }> => {
+    const scope = input.scope ?? 'session';
     const params = new URLSearchParams({
-      scope: input.scope,
+      scope,
       format: input.format,
       lang: input.lang
     });
-    if (input.scope === 'task' && input.taskId) params.set('taskId', input.taskId);
+    if (scope === 'task' && input.taskId) params.set('taskId', input.taskId);
+    if (input.redact === false) {
+      params.set('redact', 'false');
+    } else if (input.redactRules !== undefined) {
+      if (input.redactRules.length === 0) {
+        params.set('redact', 'false');
+      } else if (input.redactRules.length < 4) {
+        params.set('redactRules', input.redactRules.join(','));
+      }
+    }
     const response = await fetch(`/api/sessions/${encodeURIComponent(input.sessionId)}/trace/export?${params.toString()}`, {
       credentials: 'same-origin'
     });
@@ -1078,9 +1090,10 @@ export const api = {
     const quotedMatch = disposition?.match(/filename\s*=\s*"([^"]+)"/i);
     const bareMatch = disposition?.match(/filename\s*=\s*([^;\s]+)/i);
     const ext = input.format === 'json' ? 'json' : 'md';
-    const fallbackName = input.scope === 'task' && input.taskId
-      ? `agent-dock-trace-${input.sessionId}-${input.taskId}.${ext}`
-      : `agent-dock-trace-${input.sessionId}.${ext}`;
+    const rawSuffix = input.redact === false || input.redactRules?.length === 0 ? '-raw' : '';
+    const fallbackName = scope === 'task' && input.taskId
+      ? `agent-dock-trace-${input.sessionId}-${input.taskId}${rawSuffix}.${ext}`
+      : `agent-dock-trace-${input.sessionId}${rawSuffix}.${ext}`;
     let filename = fallbackName;
     if (starMatch?.[1]) {
       try { filename = decodeURIComponent(starMatch[1].trim()) || fallbackName; } catch { /* ignore */ }
@@ -1091,7 +1104,11 @@ export const api = {
     }
     const blob = await response.blob();
     const schemaVersion = response.headers.get('x-agentdock-trace-schema') ?? undefined;
-    return { blob, filename, ...(schemaVersion ? { schemaVersion } : {}) };
+    const redactedHeader = response.headers.get('x-agentdock-trace-redacted');
+    const redacted = redactedHeader !== null
+      ? redactedHeader !== 'false'
+      : input.redact !== false && (input.redactRules === undefined || input.redactRules.length > 0);
+    return { blob, filename, ...(schemaVersion ? { schemaVersion } : {}), redacted };
   },
   // quietDenied：会话 token 没有升级权限，查不到就不显示入口，不能把整页打成「访问被拒」。
   selfUpdateStatus: (refresh = false) => json<SelfUpdateStatus>(`/api/system/update${refresh ? '?refresh=1' : ''}`, undefined, true),

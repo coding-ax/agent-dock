@@ -1149,6 +1149,7 @@ export default function App() {
         onAdopt={() => { setSessionMenu(undefined); openAppDialog('adopt-session', { sessionId: session.id }); }}
         onViewNote={() => { setSessionMenu(undefined); if (adoptState.task) useCompanionStore.getState().openDrawer({ highlight: adoptState.task.id }); }}
         onRelease={() => { setSessionMenu(undefined); setReleaseTarget({ sessionId: session.id }); }}
+        onExportTrace={() => { setSessionMenu(undefined); openAppDialog('export-trace', { sessionId: session.id }); }}
         onNotice={text => copyToast.show(text, 'success')}
       />;
     })()}
@@ -1217,15 +1218,19 @@ export default function App() {
           const session = sessionId ? sortedSessions.find(item => item.id === sessionId) : undefined;
           return session?.systemPrompt ? <SystemPromptDialog session={session} onClose={closeAppDialog}/> : null;
         },
-        'export-trace': (sessionId, dialogState) => {
+        'export-trace': sessionId => {
           const session = sessionId ? sortedSessions.find(item => item.id === sessionId) : undefined;
           return session ? (
             <TraceExportDialog
               session={session}
               agent={agents.data?.find(item => item.id === session.agentId)}
-              initialTaskId={dialogState?.taskId}
               onClose={closeAppDialog}
-              onDownloaded={filename => copyToast.show(L(`已导出脱敏 Trace：${filename}`, `Exported redacted trace: ${filename}`), 'success')}
+              onDownloaded={(filename, redacted) => copyToast.show(
+                redacted
+                  ? L(`已导出脱敏 Trace：${filename}`, `Exported redacted trace: ${filename}`)
+                  : L(`已导出原文 Trace（未脱敏）：${filename}`, `Exported raw unredacted trace: ${filename}`),
+                'success'
+              )}
             />
           ) : null;
         },
