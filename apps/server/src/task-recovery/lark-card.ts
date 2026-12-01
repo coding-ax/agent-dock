@@ -6,7 +6,11 @@ import {
   type TaskRecoveryRecord
 } from '@agent-dock/agent-dock-shared';
 import { getActiveServerLocale } from '../locale-service.js';
-import { webAccessSessionToken } from '../web-access.js';
+import {
+  buildLarkCompactCardBody,
+  buildLarkCompactCardHeader,
+  buildLarkCompactFooterElements
+} from '../lark/card-layout.js';
 import {
   buildInteractionSourceLarkBadge,
   buildLarkSourceBadgeElement,
@@ -74,20 +78,6 @@ function formatTimestamp(iso: string | null | undefined, locale: Locale): string
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function buildWebSessionFooter(sessionId: string, locale: Locale, webBaseUrl?: string): Array<Record<string, unknown>> {
-  if (!webBaseUrl?.trim()) return [];
-  const base = webBaseUrl.trim().replace(/\/$/, '');
-  let url = `${base}/sessions/${sessionId}`;
-  const token = webAccessSessionToken(sessionId);
-  if (token) url += `?t=${token}`;
-  return [{
-    tag: 'markdown',
-    content: `<font color='grey'>[${tShared(locale, 'lark.card.footer.viewSession')}](${url})</font>`,
-    text_size: 'x-small',
-    margin: '6px 0px 0px 0px'
-  }];
-}
-
 function formatSourceActor(locale: Locale, source?: TaskRecoveryDecisionSource | null, decidedBy?: string | null): string {
   const actor = decidedBy?.trim();
   if (source === 'lark') {
@@ -121,7 +111,7 @@ export function buildTaskRecoveryConfirmCard(input: {
   const colon = locale === 'en-US' ? ': ' : '：';
   const badgeEl = buildLarkSourceBadgeElement(
     input.sourceBadge ?? { label: tShared(locale, 'lark.sync.badge.recovery'), color: 'wathet' },
-    { margin: '0px 0px 4px 0px' }
+    { margin: '0px' }
   );
 
   const elements: Array<Record<string, unknown>> = [
@@ -130,25 +120,26 @@ export function buildTaskRecoveryConfirmCard(input: {
       tag: 'markdown',
       content: `<text_tag color='orange'>${tShared(locale, 'lark.recovery.tagInterrupted')}</text_tag>  ${tShared(locale, 'lark.recovery.bodyPrompt', { time: escapeLarkInlineMd(interruptedLabel) })}`,
       text_size: 'normal_v2',
-      margin: '0px 0px 6px 0px'
+      margin: '2px 0px 0px 0px'
     },
     {
       tag: 'markdown',
       content: `> **${tShared(locale, 'lark.recovery.previousRequest')}**${colon}${escapeLarkInlineMd(excerpt)}`,
       text_size: 'notation',
-      margin: '2px 0px 6px 0px'
+      margin: '2px 0px 0px 0px'
     },
     {
       tag: 'markdown',
       content: `<font color='grey'>${tShared(locale, 'lark.recovery.guardrailHint')}</font>`,
       text_size: 'x-small',
-      margin: '0px 0px 8px 0px'
+      margin: '2px 0px 0px 0px'
     },
     {
       tag: 'button',
       element_id: 'task_recovery_resume',
       text: { tag: 'plain_text', content: tShared(locale, 'lark.recovery.btnResume') },
       type: 'primary',
+      size: 'small',
       width: 'fill',
       margin: '4px 0px 0px 0px',
       behaviors: [{
@@ -166,8 +157,9 @@ export function buildTaskRecoveryConfirmCard(input: {
       element_id: 'task_recovery_dismiss',
       text: { tag: 'plain_text', content: tShared(locale, 'lark.recovery.btnDismiss') },
       type: 'default',
+      size: 'small',
       width: 'fill',
-      margin: '6px 0px 0px 0px',
+      margin: '2px 0px 0px 0px',
       behaviors: [{
         type: 'callback',
         value: {
@@ -178,7 +170,7 @@ export function buildTaskRecoveryConfirmCard(input: {
         }
       }]
     },
-    ...buildWebSessionFooter(record.sessionId, locale, webBaseUrl)
+    ...buildLarkCompactFooterElements({ locale, sessionId: record.sessionId, webBaseUrl })
   ];
 
   return {
@@ -188,17 +180,11 @@ export function buildTaskRecoveryConfirmCard(input: {
       width_mode: 'default',
       summary: { content: truncatePlain(tShared(locale, 'lark.recovery.summaryConfirm', { excerpt }), 110) }
     },
-    header: {
+    header: buildLarkCompactCardHeader({
       template: 'orange',
-      title: { tag: 'plain_text', content: tShared(locale, 'lark.recovery.headerTitle') },
-      subtitle: { tag: 'plain_text', content: tShared(locale, 'lark.recovery.headerSubtitle') }
-    },
-    body: {
-      direction: 'vertical',
-      vertical_spacing: '6px',
-      padding: '12px',
-      elements
-    }
+      title: tShared(locale, 'lark.recovery.headerTitle')
+    }),
+    body: buildLarkCompactCardBody(elements)
   };
 }
 
@@ -218,7 +204,7 @@ export function buildTaskRecoveryResolvedCard(input: {
   const colon = locale === 'en-US' ? ': ' : '：';
   const badgeEl = buildLarkSourceBadgeElement(
     input.sourceBadge ?? buildInteractionSourceLarkBadge(record.decidedSource ?? 'auto', locale),
-    { note: record.decidedBy?.trim() || undefined, margin: '0px 0px 4px 0px' }
+    { note: record.decidedBy?.trim() || undefined, margin: '0px' }
   );
 
   const elements: Array<Record<string, unknown>> = [
@@ -229,21 +215,20 @@ export function buildTaskRecoveryResolvedCard(input: {
         ? `<text_tag color='green'>${tShared(locale, 'lark.recovery.tagResumed')}</text_tag>  ${tShared(locale, 'lark.recovery.bodyResumed', { actor: escapeLarkInlineMd(actor) })}`
         : `<text_tag color='neutral'>${tShared(locale, 'lark.recovery.tagDismissed')}</text_tag>  ${tShared(locale, 'lark.recovery.bodyDismissed', { actor: escapeLarkInlineMd(actor) })}`,
       text_size: 'normal_v2',
-      margin: '0px 0px 6px 0px'
+      margin: '2px 0px 0px 0px'
     },
     {
       tag: 'markdown',
       content: `> **${tShared(locale, 'lark.recovery.originalRequest')}**${colon}${escapeLarkInlineMd(excerpt)}`,
       text_size: 'notation',
-      margin: '2px 0px 4px 0px'
+      margin: '2px 0px 0px 0px'
     },
-    {
-      tag: 'markdown',
-      content: `<font color='grey'>${tShared(locale, 'lark.recovery.handledAt', { time: escapeLarkInlineMd(decidedAt) })}</font>`,
-      text_size: 'x-small',
-      margin: '0px 0px 2px 0px'
-    },
-    ...buildWebSessionFooter(record.sessionId, locale, webBaseUrl)
+    ...buildLarkCompactFooterElements({
+      locale,
+      statusText: tShared(locale, 'lark.recovery.handledAt', { time: escapeLarkInlineMd(decidedAt) }),
+      sessionId: record.sessionId,
+      webBaseUrl
+    })
   ];
 
   const statusTag = resumed ? tShared(locale, 'lark.recovery.tagResumed') : tShared(locale, 'lark.recovery.tagDismissed');
@@ -255,16 +240,10 @@ export function buildTaskRecoveryResolvedCard(input: {
       width_mode: 'default',
       summary: { content: truncatePlain(`${statusTag}${colon}${excerpt}`, 110) }
     },
-    header: {
+    header: buildLarkCompactCardHeader({
       template: resumed ? 'green' : 'grey',
-      title: { tag: 'plain_text', content: resumed ? tShared(locale, 'lark.recovery.resolvedTitleResumed') : tShared(locale, 'lark.recovery.resolvedTitleDismissed') },
-      subtitle: { tag: 'plain_text', content: resumed ? tShared(locale, 'lark.recovery.resolvedSubtitleResumed', { actor }) : tShared(locale, 'lark.recovery.resolvedSubtitleDismissed', { actor }) }
-    },
-    body: {
-      direction: 'vertical',
-      vertical_spacing: '6px',
-      padding: '12px',
-      elements
-    }
+      title: resumed ? tShared(locale, 'lark.recovery.resolvedTitleResumed') : tShared(locale, 'lark.recovery.resolvedTitleDismissed')
+    }),
+    body: buildLarkCompactCardBody(elements)
   };
 }

@@ -20,6 +20,7 @@ import {
   LARK_ASK_ACTION_OTHER,
   LARK_ASK_ACTION_PICK,
   LARK_ASK_ACTION_PREVIEW,
+  LARK_ASK_ACTION_SKIP,
   LARK_ASK_ACTION_SUBMIT,
   LARK_ASK_CARD_CHANNEL,
   MAX_LARK_ASK_CARD_BYTES,
@@ -197,8 +198,13 @@ describe('Lark AskUserQuestion Schema 2.0 cards', () => {
 
     expect(card.schema).toBe('2.0');
     expect(card.header.template).toBe('green');
-    expect(card.header.subtitle.content).toContain('飞书');
-    expect(card.header.subtitle.content).toContain('暮雪离歌');
+    expect(card.header.padding).toBe('6px 10px 6px 10px');
+    expect(card.header.subtitle).toBeUndefined();
+    expect(card.body.padding).toBe('6px 10px 8px 10px');
+    expect(card.body.vertical_spacing).toBe('2px');
+    const sourceBadge = card.body.elements.find((el: any) => el.element_id === 'task_source_badge');
+    expect(sourceBadge?.text?.content).toContain('飞书');
+    expect(sourceBadge?.text?.content).toContain('暮雪离歌');
     expect(card.body.elements.some((el: any) => el.tag === 'button' || el.tag === 'form')).toBe(false);
     const markdown = card.body.elements.map((el: any) => el.content ?? '').join('\n');
     expect(markdown).toContain('采用哪种存储方案？');
@@ -1476,6 +1482,133 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       expect((dupCbResp?.card?.data as any)?.header?.template).toBe('green');
       expect(JSON.stringify(dupCbResp?.card?.data)).toContain(customAnswer);
       expect(dispatchCalls).toHaveLength(1);
+    } finally {
+      coordinator.stop();
+    }
+  });
+
+  it('supports Lark AskUserQuestion skip action and Web-skip sync without triggering any extra Agent turn', async () => {
+    // 1) 待答卡渲染克制的「跳过此询问」次级按钮（在 form 外，避免触发多题表单 required 校验）
+    const zhCard = buildLarkAskUserQuestionCard({ cardId: 'askc_skip_1', spec: multiQuestionSpec, locale: 'zh-CN' }) as any;
+    const skipRow = zhCard.body.elements.find((el: any) => el.element_id === 'askq_skip_row');
+    expect(skipRow).toBeDefined();
+    expect(skipRow.columns[0].elements[0].element_id).toBe('askq_skip');
+    expect(skipRow.columns[0].elements[0].size).toBe('small');
+    expect(skipRow.columns[0].elements[0].behaviors[0].value).toEqual({ action: LARK_ASK_ACTION_SKIP, card_id: 'askc_skip_1' });
+    expect(parseLarkAskUserQuestionAction(multiQuestionSpec, LARK_ASK_ACTION_SKIP, { card_id: 'askc_skip_1' })).toEqual({
+      ok: true,
+      skip: true,
+      answers: []
+    });
+
+    // 2) 已跳过锁定卡（中/英双语）：灰色顶栏、无按钮/无表单、en-US 零中文泄露
+    const skippedPayload = {
+      version: 1 as const,
+      questionId: 'ask_skip_card',
+      title: 'Release Plan',
+      status: 'skipped' as const,
+      skipped: true,
+      source: 'web' as const,
+      answeredAt: '2026-12-01T07:30:00.000Z',
+      answers: []
+    };
+    const skippedZh = buildLarkAskUserQuestionAnsweredCard({ payload: skippedPayload, locale: 'zh-CN' }) as any;
+    expect(skippedZh.header.template).toBe('grey');
+    expect(skippedZh.header.title.content).toContain('已跳过');
+    expect(skippedZh.body.elements.some((el: any) => el.tag === 'button' || el.tag === 'form')).toBe(false);
+    expect(JSON.stringify(skippedZh)).toContain('未触发新的 Agent 执行轮次');
+
+    const skippedEn = buildLarkAskUserQuestionAnsweredCard({ payload: skippedPayload, locale: 'en-US' }) as any;
+    expect(skippedEn.header.template).toBe('grey');
+    expect(skippedEn.header.title.content).toContain('Skipped');
+    expect(/[\u4e00-\u9fff]/.test(JSON.stringify(skippedEn))).toBe(false);
+
+    // 3) 飞书端点击跳过按钮：仅关闭卡片为灰色已跳过态并落库，严格不调用 runtime.dispatch
+    const config = createMemoryConfig();
+    await saveLarkConfig(config, undefined, baseBotConfig);
+    const mappings = createMemoryMappings();
+    const dispatchCalls: unknown[] = [];
+    const session: Session = {
+      id: 'ses_lark_skip',
+      agentId: 'codex',
+      state: 'completed',
+      cwd: '/tmp',
+      runId: 'run_skip',
+      createdAt: '2026-12-01T07:00:00.000Z',
+      updatedAt: '2026-12-01T07:00:00.000Z'
+    };
+    const runtime: LarkRuntime = {
+      start: vi.fn(async () => session),
+      getSession: vi.fn(async id => (id === session.id ? session : undefined)),
+      getTasks: vi.fn(async () => []),
+      dispatch: vi.fn(async (...args: unknown[]) => {
+        dispatchCalls.push(args);
+        throw new Error('dispatch must never be called on skip');
+      }),
+      subscribe: () => () => undefined
+    };
+    const outputPlugins = new OutputPluginService({
+      config,
+      channelMappings: mappings,
+      runtime: runtime as any,
+      disableLocalPlugins: true
+    });
+    const askService = new AskUserQuestionService({ config, channelMappings: mappings, runtime: runtime as any, outputPlugins });
+    const service: LarkCardService = {
+      sendInteractiveCard: vi.fn(async () => ({ messageId: 'om_skip_lark_1', chatId: 'oc_skip' })),
+      replyInteractiveCard: vi.fn(async () => ({ messageId: 'om_skip_lark_1', chatId: 'oc_skip' })),
+      updateInteractiveCard: vi.fn(async () => ({ messageId: 'om_skip_lark_1', chatId: 'oc_skip' })),
+      getUserName: vi.fn(async () => '测试同学'),
+      getChat: vi.fn(async () => ({ chatId: 'oc_skip', name: '跳过测试群', userCount: 2 })),
+      listChats: vi.fn(async () => ({ items: [], hasMore: false }))
+    } as unknown as LarkCardService;
+    const coordinator = new LarkMessageCoordinator(
+      runtime,
+      service,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      () => 0,
+      'ou_bot',
+      undefined,
+      mappings,
+      config,
+      askService,
+      outputPlugins,
+      undefined,
+      undefined,
+      10
+    );
+    try {
+      const pushed = await coordinator.pushAskUserQuestionCard({
+        config: baseBotConfig,
+        chatId: 'oc_skip',
+        chatType: 'group',
+        sessionId: session.id,
+        spec: singleSelectSpec
+      });
+      expect(pushed).toBeDefined();
+
+      const skipRes = await coordinator.handleAction(
+        { action: LARK_ASK_ACTION_SKIP, card_id: pushed!.cardId },
+        'ou_user1',
+        { openMessageId: 'om_skip_lark_1', openChatId: 'oc_skip' }
+      );
+      const cbResp = toLarkCardCallbackResponse(skipRes);
+      expect(cbResp?.toast.type).toBe('success');
+      expect(cbResp?.toast.content).toContain('未触发额外轮次');
+      expect((cbResp?.card?.data as any)?.header?.template).toBe('grey');
+      expect(dispatchCalls).toHaveLength(0);
+      expect(runtime.dispatch).not.toHaveBeenCalled();
+
+      // 重复点击选项或再次跳过命中幂等，仍保持已跳过终态且 0 次派发
+      const dupPick = await coordinator.handleAction(
+        { action: LARK_ASK_ACTION_PICK, card_id: pushed!.cardId, question_id: 'q_db', option_value: 'sqlite' },
+        'ou_user1',
+        { openMessageId: 'om_skip_lark_1', openChatId: 'oc_skip' }
+      );
+      const dupCb = toLarkCardCallbackResponse(dupPick);
+      expect(dupCb?.toast.type).toBe('info');
+      expect((dupCb?.card?.data as any)?.header?.template).toBe('grey');
+      expect(dispatchCalls).toHaveLength(0);
     } finally {
       coordinator.stop();
     }

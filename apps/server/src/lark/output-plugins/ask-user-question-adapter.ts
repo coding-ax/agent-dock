@@ -78,6 +78,14 @@ export const askUserQuestionLarkAdapter: LarkOutputPluginAdapter<
   parseAction(spec, action, value, formValue, locale) {
     const parsed = parseLarkAskUserQuestionAction(spec, action, value, formValue, locale);
     if (!parsed.ok) return parsed;
+    if (parsed.skip) {
+      return {
+        ok: true,
+        interaction: {
+          skip: true
+        }
+      };
+    }
     return {
       ok: true,
       interaction: {

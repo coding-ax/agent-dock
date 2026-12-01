@@ -11,6 +11,10 @@ import { createHandoverLookup } from '../lark/handover-binding.js';
 import type { HandoverCatLike } from '../lark/kitten-handover.js';
 import { readLarkConfigs } from '../lark/config.js';
 import {
+  buildLarkCompactCardBody,
+  buildLarkCompactCardHeader
+} from '../lark/card-layout.js';
+import {
   buildLarkNotificationSourceBadge,
   buildLarkSourceBadgeElement,
   createLarkCardService,
@@ -182,10 +186,10 @@ export function buildWebhookRequest(
   switch (preset) {
     case 'lark_webhook': {
       const sourceBadge = buildLarkNotificationSourceBadge(payload.sessionSource);
-      const badgeEl = buildLarkSourceBadgeElement({ label: sourceBadge.label, color: sourceBadge.color }, { margin: '0px 0px 4px 0px' });
+      const badgeEl = buildLarkSourceBadgeElement({ label: sourceBadge.label, color: sourceBadge.color }, { margin: '0px' });
       const elements: Array<Record<string, unknown>> = [
         ...(badgeEl ? [badgeEl] : []),
-        { tag: 'markdown', content: `${bodyText}${linkLine}` }
+        { tag: 'markdown', content: `${bodyText}${linkLine}`, text_size: 'normal_v2', margin: badgeEl ? '2px 0px 0px 0px' : '0px' }
       ];
       return {
         contentType: 'application/json; charset=utf-8',
@@ -194,14 +198,11 @@ export function buildWebhookRequest(
           card: {
             schema: '2.0',
             config: { wide_screen_mode: true },
-            header: {
+            header: buildLarkCompactCardHeader({
               template: meta.larkTemplate,
-              title: { tag: 'plain_text', content: title }
-            },
-            body: {
-              direction: 'vertical',
-              elements
-            }
+              title
+            }),
+            body: buildLarkCompactCardBody(elements)
           }
         })
       };

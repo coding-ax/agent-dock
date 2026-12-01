@@ -53,6 +53,7 @@ export type ParsedLarkOutputPluginAction =
       /** 透传给 `OutputPluginService.submitInteraction` 的插件特定交互负载。 */
       interaction: {
         answers?: any[];
+        skip?: boolean;
         decision?: 'confirm' | 'cancel';
         decisionLabel?: string;
         risk?: 'low' | 'medium' | 'high';

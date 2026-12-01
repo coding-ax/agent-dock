@@ -1,6 +1,7 @@
 import {
   fnv1aHex,
   formatInteractionSourceBadge,
+  isAskUserQuestionSkipped,
   tShared,
   type AskUserQuestionAnswerItem,
   type AskUserQuestionAnswerPayload,
@@ -9,7 +10,13 @@ import {
   type Locale
 } from '@agent-dock/agent-dock-shared';
 import { getActiveServerLocale } from '../locale-service.js';
-import { webAccessSessionToken } from '../web-access.js';
+import {
+  buildLarkCompactCardBody,
+  buildLarkCompactCardHeader,
+  buildLarkCompactFooterElements,
+  LARK_COMPACT_FORM_VERTICAL_SPACING,
+  LARK_COMPACT_INLINE_FORM_VERTICAL_SPACING
+} from './card-layout.js';
 import {
   buildInteractionSourceLarkBadge,
   buildLarkInteractiveDefaultSourceBadge,
@@ -22,12 +29,14 @@ export const LARK_ASK_CARD_CHANNEL = 'ask-user-question:lark-card';
 export const LARK_ASK_ACTION_PICK = 'ask_user_question_pick';
 export const LARK_ASK_ACTION_OTHER = 'ask_user_question_other';
 export const LARK_ASK_ACTION_SUBMIT = 'ask_user_question_submit';
+export const LARK_ASK_ACTION_SKIP = 'ask_user_question_skip';
 export const LARK_ASK_ACTION_PREVIEW = 'ask_user_question_preview';
 
 export const LARK_ASK_ACTIONS = new Set([
   LARK_ASK_ACTION_PICK,
   LARK_ASK_ACTION_OTHER,
   LARK_ASK_ACTION_SUBMIT,
+  LARK_ASK_ACTION_SKIP,
   LARK_ASK_ACTION_PREVIEW
 ]);
 
@@ -138,20 +147,6 @@ function formatOptionLabel(option: AskUserQuestionOption, locale: Locale): strin
   return truncatePlain(formatted, MAX_LARK_OPTION_LABEL_LENGTH);
 }
 
-function buildWebSessionFooter(locale: Locale, sessionId?: string, webBaseUrl?: string): Array<Record<string, unknown>> {
-  if (!webBaseUrl) return [];
-  const base = webBaseUrl.replace(/\/$/, '');
-  let url = sessionId ? `${base}/sessions/${sessionId}` : `${base}/sessions`;
-  const token = sessionId ? webAccessSessionToken(sessionId) : undefined;
-  if (token) url += `?t=${token}`;
-  return [{
-    tag: 'markdown',
-    content: `<font color='grey'>[${tShared(locale, 'lark.card.footer.viewSession')}](${url})</font>`,
-    text_size: 'x-small',
-    margin: '6px 0px 0px 0px'
-  }];
-}
-
 function buildOptionDescriptionsMarkdown(
   options: AskUserQuestionOption[],
   locale: Locale,
@@ -182,13 +177,6 @@ function renderLarkAskUserQuestionCard(
 
   const baseTitle = spec.title?.trim() || (isSingleQuickPick ? tShared(locale, 'lark.ask.defaultTitleSingle') : tShared(locale, 'lark.ask.defaultTitleMulti'));
   const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
-  const subtitle = previewMode
-    ? tShared(locale, 'lark.ask.subtitlePreview')
-    : isSingleQuickPick
-      ? tShared(locale, 'lark.ask.subtitleSingle')
-      : spec.questions.length > 1
-        ? tShared(locale, 'lark.ask.subtitleMulti', { count: spec.questions.length })
-        : tShared(locale, 'lark.ask.subtitleCustom');
 
   const summarySep = locale === 'en-US' ? ': ' : '：';
   const summary = truncatePlain(
@@ -199,7 +187,7 @@ function renderLarkAskUserQuestionCard(
   const elements: Array<Record<string, unknown>> = [];
   const badgeEl = buildLarkSourceBadgeElement(
     input.sourceBadge ?? buildLarkInteractiveDefaultSourceBadge(locale, Boolean(previewMode)),
-    { margin: '0px 0px 4px 0px' }
+    { margin: '0px' }
   );
   if (badgeEl) elements.push(badgeEl);
 
@@ -208,7 +196,7 @@ function renderLarkAskUserQuestionCard(
       tag: 'markdown',
       content: `<font color='grey'>${escapeLarkInlineMd(truncatePlain(spec.description, limits.maxSpecDesc))}</font>`,
       text_size: 'notation',
-      margin: '0px 0px 4px 0px'
+      margin: '2px 0px 0px 0px'
     });
   }
 
@@ -218,7 +206,7 @@ function renderLarkAskUserQuestionCard(
       tag: 'markdown',
       content: `**${escapeLarkInlineMd(truncatePlain(question.prompt, MAX_LARK_QUESTION_PROMPT_LENGTH))}**`,
       text_size: 'normal_v2',
-      margin: '0px 0px 4px 0px'
+      margin: '2px 0px 0px 0px'
     });
 
     const descMd = limits.omitOptDesc
@@ -229,7 +217,7 @@ function renderLarkAskUserQuestionCard(
         tag: 'markdown',
         content: descMd,
         text_size: 'notation',
-        margin: '0px 0px 8px 0px'
+        margin: '0px 0px 2px 0px'
       });
     }
 
@@ -239,8 +227,9 @@ function renderLarkAskUserQuestionCard(
         element_id: `askq_opt_${optIdx}`,
         text: { tag: 'plain_text', content: formatOptionLabel(option, locale) },
         type: option.recommended ? 'primary' : 'default',
+        size: 'small',
         width: 'fill',
-        margin: optIdx === 0 ? '4px 0px 0px 0px' : '6px 0px 0px 0px',
+        margin: optIdx === 0 ? '4px 0px 0px 0px' : '2px 0px 0px 0px',
         behaviors: [{
           type: 'callback',
           value: {
@@ -254,13 +243,13 @@ function renderLarkAskUserQuestionCard(
     });
 
     if (question.allowOther) {
-      elements.push({ tag: 'hr', margin: '10px 0px 8px 0px' });
+      elements.push({ tag: 'hr', margin: '4px 0px' });
       elements.push({
         tag: 'form',
         name: 'askq_other_form',
         element_id: 'askq_other_form',
         direction: 'vertical',
-        vertical_spacing: '8px',
+        vertical_spacing: LARK_COMPACT_INLINE_FORM_VERTICAL_SPACING,
         elements: [
           {
             tag: 'input',
@@ -279,6 +268,7 @@ function renderLarkAskUserQuestionCard(
             name: 'askq_other_submit',
             form_action_type: 'submit',
             type: 'default',
+            size: 'small',
             width: 'fill',
             text: { tag: 'plain_text', content: tShared(locale, 'lark.ask.otherSubmit') },
             behaviors: [{
@@ -298,7 +288,7 @@ function renderLarkAskUserQuestionCard(
 
     spec.questions.forEach((question, index) => {
       if (index > 0) {
-        formElements.push({ tag: 'hr', margin: '4px 0px' });
+        formElements.push({ tag: 'hr', margin: '2px 0px' });
       }
       const boundedOptions = question.options.slice(0, MAX_LARK_SELECT_OPTIONS);
       const prefix = spec.questions.length > 1 ? `${index + 1}. ` : '';
@@ -386,8 +376,9 @@ function renderLarkAskUserQuestionCard(
       name: 'askq_submit',
       form_action_type: 'submit',
       type: 'primary',
+      size: 'small',
       width: 'fill',
-      margin: '4px 0px 0px 0px',
+      margin: '2px 0px 0px 0px',
       text: { tag: 'plain_text', content: tShared(locale, 'lark.ask.submitButton') },
       behaviors: [{
         type: 'callback',
@@ -403,12 +394,41 @@ function renderLarkAskUserQuestionCard(
       name: 'askq_form',
       element_id: 'askq_form',
       direction: 'vertical',
-      vertical_spacing: '8px',
+      vertical_spacing: LARK_COMPACT_FORM_VERTICAL_SPACING,
+      margin: '2px 0px 0px 0px',
       elements: formElements
     });
   }
 
-  elements.push(...buildWebSessionFooter(locale, sessionId, webBaseUrl));
+  // 次级「跳过」按钮放在表单容器之外（避免触发飞书多题表单 required 校验），点击仅关闭卡片状态、不触发额外轮次。
+  elements.push({
+    tag: 'column_set',
+    element_id: 'askq_skip_row',
+    flex_mode: 'none',
+    horizontal_align: 'right',
+    margin: '4px 0px 0px 0px',
+    columns: [{
+      tag: 'column',
+      width: 'auto',
+      vertical_align: 'center',
+      elements: [{
+        tag: 'button',
+        element_id: 'askq_skip',
+        type: 'text',
+        size: 'small',
+        text: { tag: 'plain_text', content: tShared(locale, 'lark.ask.skipButton') },
+        behaviors: [{
+          type: 'callback',
+          value: {
+            action: previewMode ? LARK_ASK_ACTION_PREVIEW : LARK_ASK_ACTION_SKIP,
+            card_id: cardId
+          }
+        }]
+      }]
+    }]
+  });
+
+  elements.push(...buildLarkCompactFooterElements({ locale, sessionId, webBaseUrl }));
 
   return {
     schema: '2.0',
@@ -417,17 +437,11 @@ function renderLarkAskUserQuestionCard(
       width_mode: 'default',
       summary: { content: summary }
     },
-    header: {
+    header: buildLarkCompactCardHeader({
       template: 'blue',
-      title: { tag: 'plain_text', content: truncatePlain(title, 60) },
-      subtitle: { tag: 'plain_text', content: truncatePlain(subtitle, 80) }
-    },
-    body: {
-      direction: 'vertical',
-      vertical_spacing: '6px',
-      padding: '12px',
-      elements
-    }
+      title: truncatePlain(title, 60)
+    }),
+    body: buildLarkCompactCardBody(elements)
   };
 }
 
@@ -470,14 +484,11 @@ export function buildLarkAskUserQuestionFallbackCard(input: BuildLarkAskCardInpu
   const locale = input.locale ?? getActiveServerLocale();
   const baseTitle = spec.title?.trim() || tShared(locale, 'lark.ask.defaultTitleMulti');
   const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
-  const subtitle = locale === 'en-US'
-    ? 'Reply directly in chat or answer in AgentDock Web'
-    : '请直接在群内回复你的选择，或前往 AgentDock Web 端作答';
 
   const elements: Array<Record<string, unknown>> = [];
   const badgeEl = buildLarkSourceBadgeElement(
     input.sourceBadge ?? buildLarkInteractiveDefaultSourceBadge(locale, Boolean(previewMode)),
-    { margin: '0px 0px 4px 0px' }
+    { margin: '0px' }
   );
   if (badgeEl) elements.push(badgeEl);
 
@@ -503,9 +514,9 @@ export function buildLarkAskUserQuestionFallbackCard(input: BuildLarkAskCardInpu
     tag: 'markdown',
     content: lines.join('\n').slice(0, 4_000),
     text_size: 'notation',
-    margin: '0px'
+    margin: '2px 0px 0px 0px'
   });
-  elements.push(...buildWebSessionFooter(locale, sessionId, webBaseUrl));
+  elements.push(...buildLarkCompactFooterElements({ locale, sessionId, webBaseUrl }));
 
   return {
     schema: '2.0',
@@ -514,17 +525,11 @@ export function buildLarkAskUserQuestionFallbackCard(input: BuildLarkAskCardInpu
       width_mode: 'default',
       summary: { content: truncatePlain(title, 110) }
     },
-    header: {
+    header: buildLarkCompactCardHeader({
       template: 'blue',
-      title: { tag: 'plain_text', content: truncatePlain(title, 60) },
-      subtitle: { tag: 'plain_text', content: truncatePlain(subtitle, 80) }
-    },
-    body: {
-      direction: 'vertical',
-      vertical_spacing: '6px',
-      padding: '12px',
-      elements
-    }
+      title: truncatePlain(title, 60)
+    }),
+    body: buildLarkCompactCardBody(elements)
   };
 }
 
@@ -541,68 +546,78 @@ function renderLarkAskUserQuestionAnsweredCard(
 ): Record<string, unknown> {
   const { payload, sessionId, webBaseUrl, previewBanner } = input;
   const locale = input.locale ?? getActiveServerLocale();
+  const skipped = isAskUserQuestionSkipped(payload);
   const responder = payload.responderName?.trim() || payload.answeredBy?.trim();
   const sourceLabel = formatInteractionSourceBadge(payload.source, locale, { responderName: responder, variant: 'lark' });
-  const actorPart = payload.source === 'assistant'
-    ? ''
-    : (payload.answeredBy?.trim() ? tShared(locale, 'lark.ask.answeredActor', { name: payload.answeredBy.trim() }) : '');
-  const baseTitle = payload.title?.trim()
-    ? tShared(locale, 'lark.ask.answeredTitleWithName', { title: payload.title.trim() })
-    : tShared(locale, 'lark.ask.answeredTitleDefault');
+  const baseTitle = skipped
+    ? (payload.title?.trim()
+        ? tShared(locale, 'lark.ask.skippedTitleWithName', { title: payload.title.trim() })
+        : tShared(locale, 'lark.ask.skippedTitleDefault'))
+    : (payload.title?.trim()
+        ? tShared(locale, 'lark.ask.answeredTitleWithName', { title: payload.title.trim() })
+        : tShared(locale, 'lark.ask.answeredTitleDefault'));
   const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
-  const subtitle = tShared(locale, 'lark.ask.answeredSubtitle', { source: sourceLabel, actor: actorPart });
 
   const elements: Array<Record<string, unknown>> = [];
   const answerBadgeEl = buildLarkSourceBadgeElement(
     input.sourceBadge ?? buildInteractionSourceLarkBadge(payload.source, locale, { responderName: responder }),
     {
       note: payload.source === 'assistant' ? undefined : payload.answeredBy?.trim() || undefined,
-      margin: '0px 0px 4px 0px'
+      margin: '0px'
     }
   );
   if (answerBadgeEl) elements.push(answerBadgeEl);
-  const multiQuestion = payload.answers.length > 1;
-  const colon = locale === 'en-US' ? ':' : '：';
-  const answerLabel = tShared(locale, 'lark.ask.answerLabel');
 
-  payload.answers.forEach((item, index) => {
-    if (index > 0) elements.push({ tag: 'hr', margin: '4px 0px' });
-    const qPrefix = multiQuestion ? `Q${index + 1}` : tShared(locale, 'lark.ask.questionLabel');
-    const tags = item.selectedLabels
-      .map(label => `<text_tag color='green'>${escapeLarkTagText(label, locale)}</text_tag>`)
-      .join(' ');
-    const safePrompt = escapeLarkInlineMd(truncatePlain(item.prompt, limits.maxPromptLen));
-    const safeOtherText = item.otherText?.trim()
-      ? escapeLarkInlineMd(truncatePlain(item.otherText, limits.maxOtherLen))
-      : '';
-    const lines: string[] = [
-      `**${qPrefix}${colon}** ${safePrompt}`
-    ];
-    if (tags && safeOtherText) {
-      lines.push(`**${answerLabel}${colon}** ${tags}`);
-      lines.push(`> ${tShared(locale, 'lark.ask.customSupplement', { text: safeOtherText })}`);
-    } else if (tags) {
-      lines.push(`**${answerLabel}${colon}** ${tags}`);
-    } else if (safeOtherText) {
-      lines.push(`**${answerLabel}${colon}** ${safeOtherText}`);
-    } else {
-      lines.push(`**${answerLabel}${colon}** <font color='grey'>${tShared(locale, 'lark.ask.unanswered')}</font>`);
-    }
+  if (skipped) {
     elements.push({
       tag: 'markdown',
-      content: lines.join('\n'),
-      text_size: 'normal_v2',
-      margin: '0px'
+      content: `<font color='grey'>${tShared(locale, 'lark.ask.skippedNotice')}</font>`,
+      text_size: 'notation',
+      margin: '2px 0px 0px 0px'
     });
-  });
+  } else {
+    const multiQuestion = payload.answers.length > 1;
+    const colon = locale === 'en-US' ? ':' : '：';
+    const answerLabel = tShared(locale, 'lark.ask.answerLabel');
 
-  elements.push({
-    tag: 'markdown',
-    content: `<font color='grey'>${tShared(locale, 'lark.ask.syncedContinue', { time: formatAnsweredTimestamp(payload.answeredAt) })}</font>`,
-    text_size: 'x-small',
-    margin: '6px 0px 0px 0px'
-  });
-  elements.push(...buildWebSessionFooter(locale, sessionId, webBaseUrl));
+    payload.answers.forEach((item, index) => {
+      if (index > 0) elements.push({ tag: 'hr', margin: '2px 0px' });
+      const qPrefix = multiQuestion ? `Q${index + 1}` : tShared(locale, 'lark.ask.questionLabel');
+      const tags = item.selectedLabels
+        .map(label => `<text_tag color='green'>${escapeLarkTagText(label, locale)}</text_tag>`)
+        .join(' ');
+      const safePrompt = escapeLarkInlineMd(truncatePlain(item.prompt, limits.maxPromptLen));
+      const safeOtherText = item.otherText?.trim()
+        ? escapeLarkInlineMd(truncatePlain(item.otherText, limits.maxOtherLen))
+        : '';
+      const lines: string[] = [
+        `<font color='grey'>${qPrefix}${colon}</font> ${safePrompt}`
+      ];
+      if (tags && safeOtherText) {
+        lines.push(`**${answerLabel}${colon}** ${tags}`);
+        lines.push(`> ${tShared(locale, 'lark.ask.customSupplement', { text: safeOtherText })}`);
+      } else if (tags) {
+        lines.push(`**${answerLabel}${colon}** ${tags}`);
+      } else if (safeOtherText) {
+        lines.push(`**${answerLabel}${colon}** ${safeOtherText}`);
+      } else {
+        lines.push(`**${answerLabel}${colon}** <font color='grey'>${tShared(locale, 'lark.ask.unanswered')}</font>`);
+      }
+      elements.push({
+        tag: 'markdown',
+        content: lines.join('\n'),
+        text_size: 'normal_v2',
+        margin: index === 0 ? '2px 0px 0px 0px' : '0px'
+      });
+    });
+  }
+
+  elements.push(...buildLarkCompactFooterElements({
+    locale,
+    statusText: tShared(locale, skipped ? 'lark.ask.skippedClosed' : 'lark.ask.syncedContinue', { time: formatAnsweredTimestamp(payload.answeredAt) }),
+    sessionId,
+    webBaseUrl
+  }));
 
   return {
     schema: '2.0',
@@ -611,17 +626,11 @@ function renderLarkAskUserQuestionAnsweredCard(
       width_mode: 'default',
       summary: { content: truncatePlain(locale === 'en-US' ? `${title} (${sourceLabel})` : `${title}（${sourceLabel}）`, 110) }
     },
-    header: {
-      template: 'green',
-      title: { tag: 'plain_text', content: truncatePlain(title, 60) },
-      subtitle: { tag: 'plain_text', content: truncatePlain(subtitle, 80) }
-    },
-    body: {
-      direction: 'vertical',
-      vertical_spacing: '6px',
-      padding: '12px',
-      elements
-    }
+    header: buildLarkCompactCardHeader({
+      template: skipped ? 'grey' : 'green',
+      title: truncatePlain(title, 60)
+    }),
+    body: buildLarkCompactCardBody(elements)
   };
 }
 
@@ -653,16 +662,17 @@ export function buildLarkAskUserQuestionAnsweredCard(input: BuildLarkAskAnswered
 export function buildLarkAskUserQuestionAnsweredFallbackCard(input: BuildLarkAskAnsweredCardInput): Record<string, unknown> {
   const { payload, sessionId, webBaseUrl, previewBanner } = input;
   const locale = input.locale ?? getActiveServerLocale();
+  const skipped = isAskUserQuestionSkipped(payload);
   const responder = payload.responderName?.trim() || payload.answeredBy?.trim();
   const sourceLabel = formatInteractionSourceBadge(payload.source, locale, { responderName: responder, variant: 'lark' });
-  const actorPart = payload.source === 'assistant'
-    ? ''
-    : (payload.answeredBy?.trim() ? tShared(locale, 'lark.ask.answeredActor', { name: payload.answeredBy.trim() }) : '');
-  const baseTitle = payload.title?.trim()
-    ? tShared(locale, 'lark.ask.answeredTitleWithName', { title: payload.title.trim() })
-    : tShared(locale, 'lark.ask.answeredTitleDefault');
+  const baseTitle = skipped
+    ? (payload.title?.trim()
+        ? tShared(locale, 'lark.ask.skippedTitleWithName', { title: payload.title.trim() })
+        : tShared(locale, 'lark.ask.skippedTitleDefault'))
+    : (payload.title?.trim()
+        ? tShared(locale, 'lark.ask.answeredTitleWithName', { title: payload.title.trim() })
+        : tShared(locale, 'lark.ask.answeredTitleDefault'));
   const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
-  const subtitle = tShared(locale, 'lark.ask.answeredSubtitle', { source: sourceLabel, actor: actorPart });
   const colon = locale === 'en-US' ? ': ' : '：';
 
   const elements: Array<Record<string, unknown>> = [];
@@ -670,32 +680,40 @@ export function buildLarkAskUserQuestionAnsweredFallbackCard(input: BuildLarkAsk
     input.sourceBadge ?? buildInteractionSourceLarkBadge(payload.source, locale, { responderName: responder }),
     {
       note: payload.source === 'assistant' ? undefined : payload.answeredBy?.trim() || undefined,
-      margin: '0px 0px 4px 0px'
+      margin: '0px'
     }
   );
   if (answerBadgeEl) elements.push(answerBadgeEl);
 
-  const lines = payload.answers.slice(0, 8).map((item, idx) => {
-    const labelPart = item.selectedLabels.map(v => truncatePlain(v, 36)).join(' / ');
-    const otherPart = item.otherText?.trim() ? truncatePlain(item.otherText, 80) : '';
-    const joined = [labelPart, otherPart].filter(Boolean).join(' · ') || tShared(locale, 'lark.ask.unanswered');
-    const prefix = payload.answers.length > 1 ? `Q${idx + 1}` : tShared(locale, 'lark.ask.questionLabel');
-    return `${prefix}${colon}${escapeLarkInlineMd(joined)}`;
-  });
+  if (skipped) {
+    elements.push({
+      tag: 'markdown',
+      content: `<font color='grey'>${tShared(locale, 'lark.ask.skippedNotice')}</font>`,
+      text_size: 'notation',
+      margin: '2px 0px 0px 0px'
+    });
+  } else {
+    const lines = payload.answers.slice(0, 8).map((item, idx) => {
+      const labelPart = item.selectedLabels.map(v => truncatePlain(v, 36)).join(' / ');
+      const otherPart = item.otherText?.trim() ? truncatePlain(item.otherText, 80) : '';
+      const joined = [labelPart, otherPart].filter(Boolean).join(' · ') || tShared(locale, 'lark.ask.unanswered');
+      const prefix = payload.answers.length > 1 ? `Q${idx + 1}` : tShared(locale, 'lark.ask.questionLabel');
+      return `${prefix}${colon}${escapeLarkInlineMd(joined)}`;
+    });
 
-  elements.push({
-    tag: 'markdown',
-    content: lines.join('\n').slice(0, 3_000),
-    text_size: 'normal_v2',
-    margin: '0px'
-  });
-  elements.push({
-    tag: 'markdown',
-    content: `<font color='grey'>${tShared(locale, 'lark.ask.syncedContinue', { time: formatAnsweredTimestamp(payload.answeredAt) })}</font>`,
-    text_size: 'x-small',
-    margin: '6px 0px 0px 0px'
-  });
-  elements.push(...buildWebSessionFooter(locale, sessionId, webBaseUrl));
+    elements.push({
+      tag: 'markdown',
+      content: lines.join('\n').slice(0, 3_000),
+      text_size: 'normal_v2',
+      margin: '2px 0px 0px 0px'
+    });
+  }
+  elements.push(...buildLarkCompactFooterElements({
+    locale,
+    statusText: tShared(locale, skipped ? 'lark.ask.skippedClosed' : 'lark.ask.syncedContinue', { time: formatAnsweredTimestamp(payload.answeredAt) }),
+    sessionId,
+    webBaseUrl
+  }));
 
   return {
     schema: '2.0',
@@ -704,17 +722,11 @@ export function buildLarkAskUserQuestionAnsweredFallbackCard(input: BuildLarkAsk
       width_mode: 'default',
       summary: { content: truncatePlain(locale === 'en-US' ? `${title} (${sourceLabel})` : `${title}（${sourceLabel}）`, 110) }
     },
-    header: {
-      template: 'green',
-      title: { tag: 'plain_text', content: truncatePlain(title, 60) },
-      subtitle: { tag: 'plain_text', content: truncatePlain(subtitle, 80) }
-    },
-    body: {
-      direction: 'vertical',
-      vertical_spacing: '6px',
-      padding: '12px',
-      elements
-    }
+    header: buildLarkCompactCardHeader({
+      template: skipped ? 'grey' : 'green',
+      title: truncatePlain(title, 60)
+    }),
+    body: buildLarkCompactCardBody(elements)
   };
 }
 
@@ -737,7 +749,7 @@ function normalizeFormSelectedValues(raw: unknown): string[] {
 }
 
 export type ParsedLarkAskAction =
-  | { ok: true; answers: AskUserQuestionAnswerItem[] }
+  | { ok: true; answers: AskUserQuestionAnswerItem[]; skip?: boolean }
   | { ok: false; error: string };
 
 /**
@@ -750,6 +762,14 @@ export function parseLarkAskUserQuestionAction(
   formValue?: Record<string, unknown>,
   locale: Locale = getActiveServerLocale()
 ): ParsedLarkAskAction {
+  if (action === LARK_ASK_ACTION_SKIP) {
+    return {
+      ok: true,
+      skip: true,
+      answers: []
+    };
+  }
+
   if (action === LARK_ASK_ACTION_PICK) {
     const qId = String(value.question_id ?? '').trim();
     const optVal = String(value.option_value ?? '').trim();

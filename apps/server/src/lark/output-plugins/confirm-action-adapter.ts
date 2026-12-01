@@ -9,7 +9,12 @@ import {
   type Locale
 } from '@agent-dock/agent-dock-shared';
 import { getActiveServerLocale } from '../../locale-service.js';
-import { webAccessSessionToken } from '../../web-access.js';
+import {
+  buildLarkCompactCardBody,
+  buildLarkCompactCardHeader,
+  buildLarkCompactFooterElements,
+  LARK_COMPACT_INLINE_FORM_VERTICAL_SPACING
+} from '../card-layout.js';
 import {
   buildInteractionSourceLarkBadge,
   buildLarkInteractiveDefaultSourceBadge,
@@ -71,20 +76,6 @@ function formatTimestamp(iso: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function buildWebSessionFooter(locale: Locale, sessionId?: string, webBaseUrl?: string): Array<Record<string, unknown>> {
-  if (!webBaseUrl) return [];
-  const base = webBaseUrl.replace(/\/$/, '');
-  let url = sessionId ? `${base}/sessions/${sessionId}` : `${base}/sessions`;
-  const token = sessionId ? webAccessSessionToken(sessionId) : undefined;
-  if (token) url += `?t=${token}`;
-  return [{
-    tag: 'markdown',
-    content: `<font color='grey'>[${tShared(locale, 'lark.card.footer.viewSession')}](${url})</font>`,
-    text_size: 'x-small',
-    margin: '6px 0px 0px 0px'
-  }];
-}
-
 /**
  * 内置插件 #2（`builtin:confirm-action`）的专属飞书 Schema 2.0 适配器：
  * - 根据风险级别（low/medium/high）呈现蓝色/橙色/红色顶栏与风险徽标；
@@ -115,15 +106,12 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
     const baseTitle = spec.title?.trim() || tShared(locale, 'lark.confirm.defaultTitle');
     const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
     const riskMeta = riskTagMeta(spec.risk, locale);
-    const subtitle = previewMode
-      ? tShared(locale, 'lark.confirm.subtitlePreview')
-      : tShared(locale, 'lark.confirm.subtitle', { risk: riskMeta.label });
     const colon = locale === 'en-US' ? ': ' : '：';
 
     const elements: Array<Record<string, unknown>> = [];
     const badgeEl = buildLarkSourceBadgeElement(
       sourceBadge ?? buildLarkInteractiveDefaultSourceBadge(locale, Boolean(previewMode)),
-      { margin: '0px 0px 4px 0px' }
+      { margin: '0px' }
     );
     if (badgeEl) elements.push(badgeEl);
 
@@ -131,7 +119,7 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
       tag: 'markdown',
       content: `<text_tag color='${riskMeta.color}'>${riskMeta.label}</text_tag>${spec.summary ? `  ${escapeLarkInlineMd(spec.summary)}` : ''}`,
       text_size: 'normal_v2',
-      margin: '0px 0px 4px 0px'
+      margin: '2px 0px 0px 0px'
     });
 
     if (spec.details.length > 0) {
@@ -141,7 +129,7 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
           .map(item => `• **${escapeLarkInlineMd(item.label)}**${colon}${escapeLarkInlineMd(item.value)}`)
           .join('\n'),
         text_size: 'notation',
-        margin: '2px 0px 6px 0px'
+        margin: '2px 0px 0px 0px'
       });
     }
 
@@ -150,7 +138,7 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
         tag: 'markdown',
         content: `\`\`\`sh\n${spec.command.trim()}\n\`\`\``,
         text_size: 'notation',
-        margin: '2px 0px 8px 0px'
+        margin: '2px 0px 0px 0px'
       });
     }
 
@@ -159,6 +147,7 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
       element_id: 'confirm_action_ok',
       text: { tag: 'plain_text', content: truncatePlain(spec.confirmLabel, 38) },
       type: spec.risk === 'high' ? 'danger' : 'primary',
+      size: 'small',
       width: 'fill',
       margin: '4px 0px 0px 0px',
       behaviors: [{
@@ -177,8 +166,9 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
       element_id: 'confirm_action_cancel',
       text: { tag: 'plain_text', content: truncatePlain(spec.cancelLabel, 38) },
       type: 'default',
+      size: 'small',
       width: 'fill',
-      margin: '6px 0px 0px 0px',
+      margin: '2px 0px 0px 0px',
       behaviors: [{
         type: 'callback',
         value: {
@@ -191,13 +181,13 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
     });
 
     if (spec.allowComment) {
-      elements.push({ tag: 'hr', margin: '10px 0px 8px 0px' });
+      elements.push({ tag: 'hr', margin: '4px 0px' });
       elements.push({
         tag: 'form',
         name: 'confirm_comment_form',
         element_id: 'confirm_comment_form',
         direction: 'vertical',
-        vertical_spacing: '8px',
+        vertical_spacing: LARK_COMPACT_INLINE_FORM_VERTICAL_SPACING,
         elements: [
           {
             tag: 'select_static',
@@ -228,6 +218,7 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
             name: 'confirm_comment_submit',
             form_action_type: 'submit',
             type: 'default',
+            size: 'small',
             width: 'fill',
             text: { tag: 'plain_text', content: tShared(locale, 'lark.confirm.commentSubmit') },
             behaviors: [{
@@ -243,7 +234,7 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
       });
     }
 
-    elements.push(...buildWebSessionFooter(locale, sessionId, webBaseUrl));
+    elements.push(...buildLarkCompactFooterElements({ locale, sessionId, webBaseUrl }));
 
     return {
       schema: '2.0',
@@ -252,17 +243,11 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
         width_mode: 'default',
         summary: { content: truncatePlain(`${title}${spec.summary ? `${colon}${spec.summary}` : ''}`, 110) }
       },
-      header: {
+      header: buildLarkCompactCardHeader({
         template: riskHeaderTemplate(spec.risk),
-        title: { tag: 'plain_text', content: truncatePlain(title, 60) },
-        subtitle: { tag: 'plain_text', content: truncatePlain(subtitle, 80) }
-      },
-      body: {
-        direction: 'vertical',
-        vertical_spacing: '6px',
-        padding: '12px',
-        elements
-      }
+        title: truncatePlain(title, 60)
+      }),
+      body: buildLarkCompactCardBody(elements)
     };
   },
 
@@ -271,16 +256,12 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
     const confirmed = payload.decision === 'confirm';
     const responder = payload.responderName?.trim() || payload.decidedBy?.trim();
     const sourceLabel = formatInteractionSourceBadge(payload.source, locale, { responderName: responder, variant: 'lark' });
-    const actorPart = payload.source === 'assistant'
-      ? ''
-      : (payload.decidedBy?.trim() ? tShared(locale, 'lark.confirm.answeredActor', { name: payload.decidedBy.trim() }) : '');
     const statusText = confirmed ? tShared(locale, 'lark.confirm.statusConfirmed') : tShared(locale, 'lark.confirm.statusCancelled');
     const icon = confirmed ? '✅' : '⛔';
     const baseTitle = payload.title?.trim()
       ? tShared(locale, 'lark.confirm.answeredTitleWithName', { icon, title: payload.title.trim(), status: statusText })
       : tShared(locale, 'lark.confirm.answeredTitleDefault', { icon, status: statusText });
     const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
-    const subtitle = tShared(locale, 'lark.confirm.answeredSubtitle', { source: sourceLabel, actor: actorPart });
     const colon = locale === 'en-US' ? ':' : '：';
 
     const lines: string[] = [
@@ -294,7 +275,7 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
       sourceBadge ?? buildInteractionSourceLarkBadge(payload.source, locale, { responderName: responder }),
       {
         note: payload.source === 'assistant' ? undefined : payload.decidedBy?.trim() || undefined,
-        margin: '0px 0px 4px 0px'
+        margin: '0px'
       }
     );
 
@@ -304,15 +285,14 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
         tag: 'markdown',
         content: lines.join('\n'),
         text_size: 'normal_v2',
-        margin: '0px'
+        margin: '2px 0px 0px 0px'
       },
-      {
-        tag: 'markdown',
-        content: `<font color='grey'>${tShared(locale, 'lark.confirm.syncedNotify', { time: formatTimestamp(payload.decidedAt) })}</font>`,
-        text_size: 'x-small',
-        margin: '6px 0px 0px 0px'
-      },
-      ...buildWebSessionFooter(locale, sessionId, webBaseUrl)
+      ...buildLarkCompactFooterElements({
+        locale,
+        statusText: tShared(locale, 'lark.confirm.syncedNotify', { time: formatTimestamp(payload.decidedAt) }),
+        sessionId,
+        webBaseUrl
+      })
     ];
 
     return {
@@ -322,17 +302,11 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
         width_mode: 'default',
         summary: { content: truncatePlain(locale === 'en-US' ? `${title} (${sourceLabel})` : `${title}（${sourceLabel}）`, 110) }
       },
-      header: {
+      header: buildLarkCompactCardHeader({
         template: confirmed ? 'green' : 'grey',
-        title: { tag: 'plain_text', content: truncatePlain(title, 60) },
-        subtitle: { tag: 'plain_text', content: truncatePlain(subtitle, 80) }
-      },
-      body: {
-        direction: 'vertical',
-        vertical_spacing: '6px',
-        padding: '12px',
-        elements
-      }
+        title: truncatePlain(title, 60)
+      }),
+      body: buildLarkCompactCardBody(elements)
     };
   },
 

@@ -9,7 +9,13 @@ import {
   type OutputPluginDefinition
 } from '@agent-dock/agent-dock-shared';
 import { getActiveServerLocale } from '../../locale-service.js';
-import { webAccessSessionToken } from '../../web-access.js';
+import {
+  buildLarkCompactCardBody,
+  buildLarkCompactCardHeader,
+  buildLarkCompactFooterElements,
+  LARK_COMPACT_FORM_VERTICAL_SPACING,
+  LARK_COMPACT_INLINE_FORM_VERTICAL_SPACING
+} from '../card-layout.js';
 import {
   buildInteractionSourceLarkBadge,
   buildLarkInteractiveDefaultSourceBadge,
@@ -67,20 +73,6 @@ function formatTimestamp(iso: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
-function buildWebSessionFooter(locale: Locale, sessionId?: string, webBaseUrl?: string): Array<Record<string, unknown>> {
-  if (!webBaseUrl) return [];
-  const base = webBaseUrl.replace(/\/$/, '');
-  let url = sessionId ? `${base}/sessions/${sessionId}` : `${base}/sessions`;
-  const token = sessionId ? webAccessSessionToken(sessionId) : undefined;
-  if (token) url += `?t=${token}`;
-  return [{
-    tag: 'markdown',
-    content: `<font color='grey'>[${tShared(locale, 'lark.card.footer.viewSession')}](${url})</font>`,
-    text_size: 'x-small',
-    margin: '6px 0px 0px 0px'
-  }];
-}
-
 export const declarativeFormFieldKey = (index: number) => `f_${index}`;
 
 /**
@@ -126,19 +118,12 @@ export function createDeclarativeLarkAdapter(
       const locale = explicitLocale ?? getActiveServerLocale();
       const baseTitle = spec.title?.trim() || plugin.name;
       const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
-      const subtitle = previewMode
-        ? tShared(locale, 'lark.declarative.subtitlePreview', { name: plugin.name })
-        : spec.kind === 'info-card'
-          ? `AgentDock · ${plugin.name}`
-          : spec.kind === 'form-card'
-            ? tShared(locale, 'lark.declarative.subtitleForm', { name: plugin.name })
-            : tShared(locale, 'lark.declarative.subtitleAction', { name: plugin.name });
       const colon = locale === 'en-US' ? ': ' : '：';
 
       const elements: Array<Record<string, unknown>> = [];
       const badgeEl = buildLarkSourceBadgeElement(
         sourceBadge ?? buildLarkInteractiveDefaultSourceBadge(locale, Boolean(previewMode)),
-        { margin: '0px 0px 4px 0px' }
+        { margin: '0px' }
       );
       if (badgeEl) elements.push(badgeEl);
 
@@ -147,7 +132,7 @@ export function createDeclarativeLarkAdapter(
           tag: 'markdown',
           content: `<text_tag color='${headerTemplateForTone(spec.tone)}'>${escapeLarkTagText(spec.status, locale)}</text_tag>`,
           text_size: 'notation',
-          margin: '0px 0px 4px 0px'
+          margin: '2px 0px 0px 0px'
         });
       }
 
@@ -156,7 +141,7 @@ export function createDeclarativeLarkAdapter(
           tag: 'markdown',
           content: escapeLarkInlineMd(spec.summary),
           text_size: 'normal_v2',
-          margin: '0px 0px 4px 0px'
+          margin: '2px 0px 0px 0px'
         });
       }
 
@@ -169,7 +154,7 @@ export function createDeclarativeLarkAdapter(
           tag: 'markdown',
           content: lines.join('\n'),
           text_size: 'notation',
-          margin: '2px 0px 6px 0px'
+          margin: '2px 0px 0px 0px'
         });
       }
 
@@ -181,7 +166,7 @@ export function createDeclarativeLarkAdapter(
           tag: 'markdown',
           content: linkMd,
           text_size: 'notation',
-          margin: '2px 0px 6px 0px'
+          margin: '2px 0px 0px 0px'
         });
       }
 
@@ -192,8 +177,9 @@ export function createDeclarativeLarkAdapter(
             element_id: `outp_act_${idx}`,
             text: { tag: 'plain_text', content: truncatePlain(act.label, 40) },
             type: act.style === 'primary' ? 'primary' : act.style === 'danger' ? 'danger' : 'default',
+            size: 'small',
             width: 'fill',
-            margin: idx === 0 ? '4px 0px 0px 0px' : '6px 0px 0px 0px',
+            margin: idx === 0 ? '4px 0px 0px 0px' : '2px 0px 0px 0px',
             behaviors: [{
               type: 'callback',
               value: {
@@ -207,13 +193,13 @@ export function createDeclarativeLarkAdapter(
         });
 
         if (spec.allowNote) {
-          elements.push({ tag: 'hr', margin: '10px 0px 8px 0px' });
+          elements.push({ tag: 'hr', margin: '4px 0px' });
           elements.push({
             tag: 'form',
             name: 'outp_note_form',
             element_id: 'outp_note_form',
             direction: 'vertical',
-            vertical_spacing: '8px',
+            vertical_spacing: LARK_COMPACT_INLINE_FORM_VERTICAL_SPACING,
             elements: [
               {
                 tag: 'select_static',
@@ -244,6 +230,7 @@ export function createDeclarativeLarkAdapter(
                 name: 'outp_note_submit',
                 form_action_type: 'submit',
                 type: 'default',
+                size: 'small',
                 width: 'fill',
                 text: { tag: 'plain_text', content: tShared(locale, 'lark.declarative.noteSubmit') },
                 behaviors: [{
@@ -267,7 +254,7 @@ export function createDeclarativeLarkAdapter(
               tag: 'markdown',
               content: `**${escapeLarkInlineMd(field.label)}**${field.required ? ' *' : ''}`,
               text_size: 'normal_v2',
-              margin: idx === 0 ? '0px' : '4px 0px 0px 0px'
+              margin: idx === 0 ? '0px' : '2px 0px 0px 0px'
             });
             formElements.push({
               tag: 'select_static',
@@ -302,8 +289,9 @@ export function createDeclarativeLarkAdapter(
           name: 'outp_form_submit',
           form_action_type: 'submit',
           type: 'primary',
+          size: 'small',
           width: 'fill',
-          margin: '4px 0px 0px 0px',
+          margin: '2px 0px 0px 0px',
           text: { tag: 'plain_text', content: truncatePlain(spec.submitLabel || tShared(locale, 'lark.declarative.submitDefault'), 40) },
           behaviors: [{
             type: 'callback',
@@ -320,12 +308,13 @@ export function createDeclarativeLarkAdapter(
           name: 'outp_form',
           element_id: 'outp_form',
           direction: 'vertical',
-          vertical_spacing: '8px',
+          vertical_spacing: LARK_COMPACT_FORM_VERTICAL_SPACING,
+          margin: '2px 0px 0px 0px',
           elements: formElements
         });
       }
 
-      elements.push(...buildWebSessionFooter(locale, sessionId, webBaseUrl));
+      elements.push(...buildLarkCompactFooterElements({ locale, sessionId, webBaseUrl }));
 
       return {
         schema: '2.0',
@@ -334,17 +323,11 @@ export function createDeclarativeLarkAdapter(
           width_mode: 'default',
           summary: { content: truncatePlain(`${title}${spec.summary ? `${colon}${spec.summary}` : ''}`, 110) }
         },
-        header: {
+        header: buildLarkCompactCardHeader({
           template: headerTemplateForTone(spec.tone),
-          title: { tag: 'plain_text', content: truncatePlain(title, 60) },
-          subtitle: { tag: 'plain_text', content: truncatePlain(subtitle, 80) }
-        },
-        body: {
-          direction: 'vertical',
-          vertical_spacing: '6px',
-          padding: '12px',
-          elements
-        }
+          title: truncatePlain(title, 60)
+        }),
+        body: buildLarkCompactCardBody(elements)
       };
     },
 
@@ -352,12 +335,8 @@ export function createDeclarativeLarkAdapter(
       const locale = explicitLocale ?? getActiveServerLocale();
       const responder = payload.responderName?.trim() || payload.actedBy?.trim();
       const sourceLabel = formatInteractionSourceBadge(payload.source, locale, { responderName: responder, variant: 'lark' });
-      const actorPart = payload.source === 'assistant'
-        ? ''
-        : (payload.actedBy?.trim() ? tShared(locale, 'lark.confirm.answeredActor', { name: payload.actedBy.trim() }) : '');
       const baseTitle = tShared(locale, 'lark.declarative.answeredTitle', { title: payload.title?.trim() || plugin.name });
       const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
-      const subtitle = tShared(locale, 'lark.confirm.answeredSubtitle', { source: sourceLabel, actor: actorPart });
       const colon = locale === 'en-US' ? ':' : '：';
 
       const elements: Array<Record<string, unknown>> = [];
@@ -365,7 +344,7 @@ export function createDeclarativeLarkAdapter(
         sourceBadge ?? buildInteractionSourceLarkBadge(payload.source, locale, { responderName: responder }),
         {
           note: payload.source === 'assistant' ? undefined : payload.actedBy?.trim() || undefined,
-          margin: '0px 0px 4px 0px'
+          margin: '0px'
         }
       );
       if (answerBadgeEl) elements.push(answerBadgeEl);
@@ -383,15 +362,14 @@ export function createDeclarativeLarkAdapter(
         tag: 'markdown',
         content: (lines.join('\n') || tShared(locale, 'lark.declarative.confirmedFallback')).slice(0, 12_000),
         text_size: 'normal_v2',
-        margin: '0px'
+        margin: '2px 0px 0px 0px'
       });
-      elements.push({
-        tag: 'markdown',
-        content: `<font color='grey'>${tShared(locale, 'lark.ask.syncedContinue', { time: formatTimestamp(payload.actedAt) })}</font>`,
-        text_size: 'x-small',
-        margin: '6px 0px 0px 0px'
-      });
-      elements.push(...buildWebSessionFooter(locale, sessionId, webBaseUrl));
+      elements.push(...buildLarkCompactFooterElements({
+        locale,
+        statusText: tShared(locale, 'lark.ask.syncedContinue', { time: formatTimestamp(payload.actedAt) }),
+        sessionId,
+        webBaseUrl
+      }));
 
       return {
         schema: '2.0',
@@ -400,17 +378,11 @@ export function createDeclarativeLarkAdapter(
           width_mode: 'default',
           summary: { content: truncatePlain(locale === 'en-US' ? `${title} (${sourceLabel})` : `${title}（${sourceLabel}）`, 110) }
         },
-        header: {
+        header: buildLarkCompactCardHeader({
           template: 'green',
-          title: { tag: 'plain_text', content: truncatePlain(title, 60) },
-          subtitle: { tag: 'plain_text', content: truncatePlain(subtitle, 80) }
-        },
-        body: {
-          direction: 'vertical',
-          vertical_spacing: '6px',
-          padding: '12px',
-          elements
-        }
+          title: truncatePlain(title, 60)
+        }),
+        body: buildLarkCompactCardBody(elements)
       };
     },
 

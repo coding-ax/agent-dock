@@ -1,6 +1,7 @@
 import { tShared, type Locale, type Session } from '@agent-dock/agent-dock-shared';
 import type { AssistantTask } from '../assistant/types.js';
 import { getActiveServerLocale } from '../locale-service.js';
+import { LARK_COMPACT_FOOTER_ELEMENT_ID } from './card-layout.js';
 
 export const LARK_RUNNING_TASKS_ELEMENT_ID = 'assistant_running_tasks';
 /** 超过 2 个（>= 3）并行在途任务默认收起，2 个及以下默认展开。 */
@@ -167,8 +168,18 @@ export function buildLarkRunningTasksElement(
 }
 
 function isWebSessionFooterElement(element: Record<string, unknown> | undefined): boolean {
-  if (!element || element.tag !== 'markdown' || element.text_size !== 'x-small') return false;
-  return typeof element.content === 'string' && element.content.includes('/sessions');
+  if (!element) return false;
+  if (element.element_id === LARK_COMPACT_FOOTER_ELEMENT_ID) return true;
+  if (element.tag === 'markdown' && element.text_size === 'x-small') {
+    return typeof element.content === 'string' && element.content.includes('/sessions');
+  }
+  if (element.tag === 'column_set' && Array.isArray(element.columns)) {
+    return element.columns.some(col => {
+      const colRec = col as { elements?: Array<Record<string, unknown>> } | undefined;
+      return Array.isArray(colRec?.elements) && colRec.elements.some(isWebSessionFooterElement);
+    });
+  }
+  return false;
 }
 
 /**
