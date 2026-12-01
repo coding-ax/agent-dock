@@ -63,7 +63,7 @@ interface ComposerEditorProps {
   onKeydown(event: KeyboardEvent): boolean;
   /** 与 Composer.keyboard 共享的输入法组合态。 */
   compositionGuard: CompositionGuard;
-  /** 顶部存在右上角执行引擎顶栏时收紧上内边距，避免顶部留白过厚。 */
+  /** 顶部存在顶栏（左上角交互插件或右上角执行引擎）时收紧上内边距，避免顶部留白过厚。 */
   hasTopBar?: boolean;
   onFiles(files: File[]): void;
 }

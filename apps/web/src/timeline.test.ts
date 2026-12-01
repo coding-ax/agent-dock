@@ -613,4 +613,37 @@ describe('send time on terminal segments', () => {
     expect(turns[0]!.sections).toHaveLength(1);
     expect(turnTimeBadge(turns[0]!)).toBeUndefined();
   });
+
+  it('treats steered tasks as terminal without duplicating user bubbles and follows host targetTask liveness', () => {
+    const hostPrompt = { ...event(1, 'text', { role: 'user', text: '主线排查', taskId: 'task-host' }), timestamp: '2026-11-12T13:50:00.000Z' };
+    const preText = { ...event(2, 'text', { role: 'assistant', text: '先查看日志' }), timestamp: '2026-11-12T13:50:01.000Z' };
+    const steeredPrompt = {
+      ...event(3, 'text', { role: 'user', text: '顺便看权限', steered: true, steeredTaskId: 'task-steered', targetTaskId: 'task-host' }),
+      timestamp: '2026-11-12T13:50:02.000Z'
+    };
+    const postText = { ...event(4, 'text', { role: 'assistant', text: '已补充权限检查' }), timestamp: '2026-11-12T13:50:04.000Z' };
+
+    const runningTasks = [
+      { id: 'task-host', sessionId: 's', prompt: '主线排查', status: 'running', createdAt: '2026-11-12T13:50:00.000Z', updatedAt: '2026-11-12T13:50:02.000Z' },
+      { id: 'task-steered', sessionId: 's', prompt: '顺便看权限', status: 'steered', createdAt: '2026-11-12T13:50:02.000Z', updatedAt: '2026-11-12T13:50:02.000Z' }
+    ];
+    const timelineRunning = buildTimeline([hostPrompt, preText, steeredPrompt, postText], runningTasks);
+    // 绝不因 steered 任务记录生成重复用户气泡
+    expect(timelineRunning.filter(item => item.type === 'text' && item.data.role === 'user').map(item => item.data.text)).toEqual(['主线排查', '顺便看权限']);
+    // 宿主轮次仍在 running 时，轮中引导段的 terminal 跟随宿主保持 false
+    const runningSections = buildTimelineSections(timelineRunning, runningTasks);
+    const steeredSectionRunning = runningSections.find(section => section.turnId === 'turn-task-steered');
+    expect(steeredSectionRunning?.terminal).toBe(false);
+
+    // 宿主轮次完成后，两段均变为终态且不重复气泡
+    const completedTasks = [
+      { ...runningTasks[0]!, status: 'completed', updatedAt: '2026-11-12T13:50:05.000Z' },
+      runningTasks[1]!
+    ];
+    const completedSections = buildTimelineSections(buildTimeline([hostPrompt, preText, steeredPrompt, postText], completedTasks), completedTasks);
+    expect(completedSections.every(section => section.terminal)).toBe(true);
+    // 即使没有显式 steered 事件，纯 steered task 记录也不会被补成冗余气泡
+    const timelineWithoutEvent = buildTimeline([hostPrompt, preText], completedTasks);
+    expect(timelineWithoutEvent.filter(item => item.type === 'text' && item.data.role === 'user').map(item => item.data.text)).toEqual(['主线排查']);
+  });
 });

@@ -17,7 +17,7 @@ export type TimelineEvent = DockEvent & { data: DockEvent['data'] & { role?: 'us
  * settled：任务已开始（或已取消/结束），这条不再渲染；保留下来只为把 id 借给这个任务的用户行做
  * React key（见 timelineRowKey），让气泡从「发送中」到真实事件始终是同一个 DOM 节点。
  */
-export type OptimisticMessage = { id: string; prompt: string; createdAt: string; placement: 'timeline' | 'queue'; interrupting?: boolean; taskId?: string; settled?: boolean };
+export type OptimisticMessage = { id: string; prompt: string; origin?: string; interactionKey?: string; createdAt: string; placement: 'timeline' | 'queue'; interrupting?: boolean; taskId?: string; settled?: boolean };
 /** 「等待发送」面板的一行：服务端已入队的任务；pending 是刚提交、服务端还没确认的消息，不能操作。 */
 export type QueuedTask = Task & { pending?: true };
 export type TimelineActivityGroup = { id: string; label: string; labelTitle: string; events: TimelineEvent[]; startedAt: string; completedAt?: string };
@@ -132,14 +132,39 @@ function warningText(event: TimelineEvent) {
   return text.replace(agentWarningPrefix, '').trim();
 }
 
+function taskInteractionInstanceKey(task: Pick<Task, 'origin' | 'prompt'>): string | undefined {
+  if (!task.origin) return undefined;
+  const trimmed = task.prompt?.trim();
+  if (!trimmed || !trimmed.startsWith('{')) return undefined;
+  try {
+    const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+    const instanceId = typeof parsed.questionId === 'string' && parsed.questionId
+      ? parsed.questionId
+      : typeof parsed.actionId === 'string' && parsed.actionId
+        ? parsed.actionId
+        : typeof parsed.instanceId === 'string' && parsed.instanceId
+          ? parsed.instanceId
+          : undefined;
+    return instanceId ? `${task.origin}:${instanceId}` : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
- * 乐观消息对应的服务端任务：已绑定 taskId 的按 id 找；还没绑定的（send 响应还没回来，SSE 先到）
- * 按「同文本、5 秒内创建、没被别的乐观消息占用」认领。
+ * 乐观消息对应的服务端任务：已绑定 taskId 的按 id 找；还没绑定的（send/interact 响应还没回来，SSE 先到）
+ * 交互卡片按 `interactionKey`（origin + instanceId，无视毫秒级时间戳差异）、普通消息按同文本在 5 秒窗口内认领。
  */
 function matchOptimisticTask(message: OptimisticMessage, tasks: Task[], claimed: ReadonlySet<string>): Task | undefined {
   if (message.taskId) return tasks.find(task => task.id === message.taskId);
-  return tasks.find(task => !claimed.has(task.id) && task.prompt === message.prompt
-    && Math.abs(Date.parse(task.createdAt) - Date.parse(message.createdAt)) < 5_000);
+  return tasks.find(task => {
+    if (claimed.has(task.id)) return false;
+    if (Math.abs(Date.parse(task.createdAt) - Date.parse(message.createdAt)) >= 5_000) return false;
+    if (message.interactionKey) {
+      return taskInteractionInstanceKey(task) === message.interactionKey;
+    }
+    return task.prompt === message.prompt;
+  });
 }
 
 const claimedTaskIds = (messages: OptimisticMessage[]) => new Set(messages.flatMap(message => message.taskId ? [message.taskId] : []));
@@ -210,7 +235,7 @@ export function waitingQueuedTasks(tasks: Task[] | undefined, sessionBusy: boole
   const queued = list.filter(task => task.status === 'queued' && !inTimeline.has(task.id) && !started.has(task.id)).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   const visible = sessionBusy || !queued.length || inPanel.has(queued[0]!.id) ? queued : queued.slice(1);
   const pending = matched.flatMap(({ message, task }): QueuedTask[] => message.placement === 'queue' && !task
-    ? [{ id: message.id, sessionId: '', prompt: message.prompt, status: 'queued', createdAt: message.createdAt, updatedAt: message.createdAt, pending: true }]
+    ? [{ id: message.id, sessionId: '', prompt: message.prompt, ...(message.origin ? { origin: message.origin } : {}), status: 'queued', createdAt: message.createdAt, updatedAt: message.createdAt, pending: true }]
     : []);
   return pending.length ? [...visible, ...pending] : visible;
 }
@@ -493,7 +518,7 @@ function pendingOptimisticRows(events: DockEvent[], tasks: Task[], optimisticMes
     const received = events.some(event => event.type === 'text' && event.data?.role === 'user'
       && ((optimistic.taskId && event.data.taskId === optimistic.taskId) || (event.data.text === optimistic.prompt && event.timestamp >= optimistic.createdAt)));
     if (!received && (!matchingTask || matchingTask.status === 'queued')) {
-      rows.push({ id: optimistic.id, sequence: -1, type: 'text', timestamp: optimistic.createdAt, data: { text: optimistic.prompt, role: 'user', taskId: optimistic.id, optimistic: true, ...(optimistic.interrupting ? { interrupting: true } : {}) } });
+      rows.push({ id: optimistic.id, sequence: -1, type: 'text', timestamp: optimistic.createdAt, data: { text: optimistic.prompt, role: 'user', taskId: optimistic.id, optimistic: true, ...(optimistic.origin ? { origin: optimistic.origin } : {}), ...(optimistic.interrupting ? { interrupting: true } : {}) } });
     }
   }
   return rows;
@@ -539,12 +564,16 @@ export function buildTimeline(events: DockEvent[] = [], tasks: Task[] = EMPTY_TA
   }
 
   const state: TimelineBuildState = { timeline: [], toolIndexes: new Map(), seenWarnings: new Set() };
-  const eventTaskIds = new Set(events.filter(event => event.data?.role === 'user' && event.data?.taskId).map(event => event.data.taskId));
+  const eventTaskIds = new Set(
+    events
+      .filter(event => event.data?.role === 'user' && (event.data?.taskId || event.data?.steeredTaskId))
+      .map(event => event.data.taskId ?? event.data.steeredTaskId)
+  );
   const legacyPrompts = new Map<string, number>();
-  for (const event of events) if (event.data?.role === 'user' && !event.data?.taskId) legacyPrompts.set(event.data.text, (legacyPrompts.get(event.data.text) ?? 0) + 1);
+  for (const event of events) if (event.data?.role === 'user' && !event.data?.taskId && !event.data?.steeredTaskId) legacyPrompts.set(event.data.text, (legacyPrompts.get(event.data.text) ?? 0) + 1);
   const taskEvents: DockEvent[] = [];
   for (const task of tasks) {
-    if (task.status === 'queued' || task.status === 'cancelled') continue;
+    if (task.status === 'queued' || task.status === 'cancelled' || task.status === 'steered') continue;
     if (eventTaskIds.has(task.id)) continue;
     const legacyCount = legacyPrompts.get(task.prompt) ?? 0;
     if (legacyCount > 0) { legacyPrompts.set(task.prompt, legacyCount - 1); continue; }
@@ -561,7 +590,7 @@ export function buildTimeline(events: DockEvent[] = [], tasks: Task[] = EMPTY_TA
   return state.timeline;
 }
 
-const terminalTaskStatuses = new Set(['completed', 'failed', 'interrupted', 'cancelled']);
+const terminalTaskStatuses = new Set(['completed', 'failed', 'interrupted', 'cancelled', 'steered']);
 
 /**
  * 这一轮是否仍在执行。
@@ -738,15 +767,22 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
 
   return turns.flatMap((turn, turnIndex) => {
     const userMessage = turn.find(event => event.type === 'text' && event.data.role === 'user');
-    const task = tasks.find(item => item.id === userMessage?.data.taskId);
-    const terminal = task ? terminalTaskStatuses.has(task.status) : turnIndex < turns.length - 1;
+    const messageTaskId = userMessage?.data.taskId ?? userMessage?.data.steeredTaskId;
+    const task = tasks.find(item => item.id === messageTaskId);
+    // 轮中不中断引导（mid-turn steering）落库状态立即为终态 `steered`，但它附属于正在运行的 targetTask：
+    // 在宿主轮次结束前该段回复仍在持续流式输出，终态判定必须跟随宿主 targetTask。
+    const targetTask = userMessage?.data.steered && typeof userMessage.data.targetTaskId === 'string'
+      ? tasks.find(item => item.id === userMessage.data.targetTaskId)
+      : undefined;
+    const effectiveTask = targetTask ?? task;
+    const terminal = effectiveTask ? terminalTaskStatuses.has(effectiveTask.status) : turnIndex < turns.length - 1;
     // 发送时间取落库的任务创建时间；早期数据没有 task 记录时退回这一轮用户事件的到达时间。
     // 只在终态挂出去，排队/执行中的那一轮不会拿运行时间冒充发送时间。
     const sentAt = task?.createdAt ?? userMessage?.timestamp;
-    const turnId = `turn-${userMessage?.data.taskId ?? userMessage?.id ?? turn[0]!.id}`;
+    const turnId = `turn-${messageTaskId ?? userMessage?.id ?? turn[0]!.id}`;
     // 完成时间取任务落库的 updatedAt；早期没有 task 记录时退回这一轮最后一条事件的时间。
     // 两者都只在终态挂出：进行中的 updatedAt 是心跳，不是完成时刻。
-    const completedAt = terminal ? task?.updatedAt ?? turn.at(-1)?.timestamp : undefined;
+    const completedAt = terminal ? effectiveTask?.updatedAt ?? turn.at(-1)?.timestamp : undefined;
     const meta: TimelineSectionMeta = {
       terminal, turnId,
       ...(terminal && sentAt ? { sentAt } : {}),

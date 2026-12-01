@@ -3,6 +3,7 @@ import {
   formatOutputPluginInteractionSourceLabel,
   type OutputPluginInteractionSource
 } from '@agent-dock/agent-dock-shared';
+import { useLocale } from '../i18n';
 import { LarkIcon } from '../LarkIcon';
 
 /**
@@ -21,7 +22,15 @@ export function InteractionSourceBadge({
   responderName?: string;
   dataAttr?: 'ask' | 'confirm' | 'plugin';
 }) {
-  const label = formatOutputPluginInteractionSourceLabel(source, { actorName, responderName });
+  const locale = useLocale();
+  const actor = responderName?.trim() || actorName?.trim();
+  const label = locale === 'en-US'
+    ? (source === 'assistant'
+        ? (actor ? `${actor} Reply` : 'Kitten Reply')
+        : source === 'lark'
+          ? (actor ? `Lark · ${actor}` : 'Lark')
+          : (actor ? `Web · ${actor}` : 'Web'))
+    : formatOutputPluginInteractionSourceLabel(source, { actorName, responderName });
   const dataProps = dataAttr === 'ask'
     ? { 'data-ask-source': source }
     : dataAttr === 'confirm'

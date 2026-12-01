@@ -41,25 +41,30 @@ export function SessionRowLeadingIcons({
   session,
   agent,
   noteOf,
+  adopted = false,
   showAgentIcon = true,
   active = false,
 }: {
   session: Pick<Session, 'agentId' | 'source' | 'sourceId' | 'systemPrompt'>;
   agent?: Pick<Agent, 'id' | 'name'>;
   noteOf?: string;
+  adopted?: boolean;
   showAgentIcon?: boolean;
   active?: boolean;
 }) {
   const L = useBi();
   const kind = resolveSessionRowKind(session, noteOf);
   if (!showAgentIcon && !kind) return null;
+  const noteAriaLabel = adopted
+    ? L(`${noteOf}接管的会话`, `Adopted by ${noteOf}`)
+    : L(`${noteOf}派出的便签`, `Task dispatched by ${noteOf}`);
 
   // 不带透明度的 text-amber-600 可在暗色模式下命中 index.css 的 .text-amber-600 提亮规则。
   if (!showAgentIcon && kind) {
     const standaloneIcon = kind === 'scheduled'
       ? <AlarmClock size={13} aria-label={L("定时任务会话", "Scheduled Session")} className="shrink-0 text-zinc-400"/>
       : kind === 'note'
-        ? <KittenGlyph size={13} label={L(`${noteOf}派出的便签`, `Task dispatched by ${noteOf}`)} className="shrink-0 text-amber-600"/>
+        ? <KittenGlyph size={13} label={noteAriaLabel} className="shrink-0 text-amber-600"/>
         : <KittenGlyph size={13} label={L("侧边会话", "Side Session")} className="shrink-0 text-zinc-400"/>;
     return <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center">
       {standaloneIcon}
@@ -82,7 +87,7 @@ export function SessionRowLeadingIcons({
       ? {
           shape: 'rounded-[3px]',
           tone: 'text-amber-600',
-          icon: <KittenGlyph size={9} strokeWidth={2.4} label={L(`${noteOf}派出的便签`, `Task dispatched by ${noteOf}`)} className="shrink-0"/>,
+          icon: <KittenGlyph size={9} strokeWidth={2.4} label={noteAriaLabel} className="shrink-0"/>,
         }
       : {
           shape: 'rounded-[3px]',

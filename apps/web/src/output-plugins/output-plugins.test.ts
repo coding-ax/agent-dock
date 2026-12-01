@@ -22,7 +22,7 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import { Composer } from '../Composer';
 import { TooltipProvider } from '../HoverTooltip';
-import { I18nProvider } from '../i18n';
+import { I18nProvider, setLocalePreference } from '../i18n';
 import { ActivityPanel, TimelineItem } from '../TimelineItems';
 import { detectInjectionTags } from '../bubble-injection';
 import {
@@ -758,5 +758,184 @@ describe('Web Output Plugins system', () => {
 
     // 注入标签识别
     expect(detectInjectionTags('[AgentDock 富文本排版块指引]\n...')).toContain('富文本排版块');
+  });
+
+  it('positions the output plugins pill in Composer top-bar left across all four top-bar combinations without duplicating it in the bottom bar', () => {
+    const baseProps = {
+      sessionId: 'ses_top_left_plugins',
+      state: 'idle',
+      value: '',
+      references: [],
+      sending: false,
+      mode: 'queue' as const,
+      queuedTasks: [],
+      skills: [],
+      models: [{ id: 'gpt-5', name: 'GPT-5' }],
+      reasoningEfforts: [{ id: 'medium', name: 'Medium' }],
+      currentModel: 'gpt-5',
+      currentReasoningEffort: 'medium',
+      advertisedCommands: [],
+      modelReadiness: { kind: 'ready' as const },
+      switchingModel: false,
+      switchingReasoningEffort: false,
+      refreshingModels: false,
+      onChange: () => undefined,
+      onReferencesChange: () => undefined,
+      onModeChange: () => undefined,
+      onSubmit: () => undefined,
+      onInterrupt: () => undefined,
+      onCancelQueued: () => undefined,
+      onSteerQueued: () => undefined,
+      onEditQueued: () => undefined,
+      onModelChange: () => undefined,
+      onReasoningEffortChange: () => undefined,
+      onRefreshModels: () => undefined
+    };
+
+    const samplePlugins = [
+      {
+        id: BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
+        name: '询问卡片',
+        description: '选项卡片',
+        icon: 'message-circle-question',
+        tagName: 'agentdock-ask-user-question',
+        builtin: true,
+        enabled: true,
+        globalEnabled: true,
+        override: null
+      },
+      {
+        id: BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
+        name: '确认操作卡片',
+        description: '高风险操作确认',
+        icon: 'shield-alert',
+        tagName: 'agentdock-confirm-action',
+        builtin: true,
+        enabled: true,
+        globalEnabled: false,
+        override: true
+      }
+    ];
+
+    const renderWithLocale = (locale: 'zh-CN' | 'en-US', overrides: Partial<Parameters<typeof Composer>[0]>) => {
+      setLocalePreference(locale);
+      try {
+        return renderToStaticMarkup(
+          createElement(
+            I18nProvider,
+            { locale },
+            createElement(TooltipProvider, null, createElement(Composer, { ...baseProps, ...overrides }))
+          )
+        );
+      } finally {
+        setLocalePreference('zh-CN');
+      }
+    };
+
+    // 1. Both plugins + engine (draft mode, zh-CN & en-US): left plugin pill & right engine pill in top-bar, absent from bottom-bar
+    const draftBothZh = renderWithLocale('zh-CN', {
+      draft: true,
+      engine: 'acpx',
+      onEngineChange: () => undefined,
+      outputPlugins: samplePlugins,
+      onSetOutputPlugin: () => undefined
+    });
+    const topBarIdx = draftBothZh.indexOf('data-testid="composer-top-bar"');
+    const pluginsIdx = draftBothZh.indexOf('data-testid="composer-output-plugins-trigger"');
+    const engineIdx = draftBothZh.indexOf('data-testid="composer-engine-trigger"');
+    const editorIdx = draftBothZh.indexOf('class="composer-editor"');
+    const bottomBarIdx = draftBothZh.indexOf('data-testid="composer-bottom-bar"');
+    expect(topBarIdx).toBeGreaterThan(-1);
+    expect(pluginsIdx).toBeGreaterThan(topBarIdx);
+    expect(engineIdx).toBeGreaterThan(pluginsIdx);
+    expect(editorIdx).toBeGreaterThan(engineIdx);
+    expect(bottomBarIdx).toBeGreaterThan(editorIdx);
+    expect(draftBothZh.slice(bottomBarIdx)).not.toContain('composer-output-plugins-trigger');
+    expect(draftBothZh).toContain('data-has-top-bar="true"');
+    expect(draftBothZh).toContain('data-testid="composer-output-plugins-count"');
+    expect(draftBothZh).toContain('>插件<');
+    expect(draftBothZh).toContain('bg-sky-500');
+    // Both corner pills share the compact h-6 rounded-full capsule geometry
+    expect(draftBothZh.slice(pluginsIdx, engineIdx)).toContain('h-6');
+    expect(draftBothZh.slice(pluginsIdx, engineIdx)).toContain('rounded-full');
+    expect(draftBothZh.slice(engineIdx, editorIdx)).toContain('h-6');
+    expect(draftBothZh.slice(engineIdx, editorIdx)).toContain('rounded-full');
+
+    const draftBothEn = renderWithLocale('en-US', {
+      draft: true,
+      engine: 'acpx',
+      onEngineChange: () => undefined,
+      outputPlugins: samplePlugins,
+      onSetOutputPlugin: () => undefined
+    });
+    expect(draftBothEn).toContain('>Plugins<');
+    expect(/[\u3400-\u9fff]/.test(draftBothEn)).toBe(false);
+
+    // 2. Both plugins + locked engine badge (active session mode)
+    const sessionBoth = renderWithLocale('zh-CN', {
+      draft: false,
+      engine: 'herder',
+      engineTranscriptSource: 'claude-jsonl',
+      outputPlugins: samplePlugins,
+      onSetOutputPlugin: () => undefined
+    });
+    expect(sessionBoth.indexOf('data-testid="composer-top-bar"')).toBeLessThan(sessionBoth.indexOf('data-testid="composer-output-plugins-trigger"'));
+    expect(sessionBoth.indexOf('data-testid="composer-output-plugins-trigger"')).toBeLessThan(sessionBoth.indexOf('data-testid="session-engine-badge"'));
+    expect(sessionBoth.slice(sessionBoth.indexOf('data-testid="composer-bottom-bar"'))).not.toContain('composer-output-plugins-trigger');
+
+    // 3. Plugins only (companion lockedTarget draft without engine selector)
+    const pluginsOnly = renderWithLocale('zh-CN', {
+      draft: true,
+      lockedTarget: createElement('span', null, '团子 · 主会话'),
+      outputPlugins: samplePlugins.map(item => ({ ...item, enabled: false, override: null })),
+      onSetOutputPlugin: () => undefined
+    });
+    expect(pluginsOnly).toContain('data-testid="composer-top-bar"');
+    expect(pluginsOnly).toContain('data-testid="composer-output-plugins-trigger"');
+    expect(pluginsOnly).toContain('data-state="off"');
+    expect(pluginsOnly).not.toContain('data-testid="composer-output-plugins-count"');
+    expect(pluginsOnly).not.toContain('data-testid="composer-engine-trigger"');
+    expect(pluginsOnly).not.toContain('data-testid="session-engine-badge"');
+    expect(pluginsOnly).toContain('data-has-top-bar="true"');
+    expect(pluginsOnly.slice(pluginsOnly.indexOf('data-testid="composer-bottom-bar"'))).not.toContain('composer-output-plugins-trigger');
+
+    // 4. Engine only (no plugins) keeps right-aligned engine via ml-auto
+    const engineOnly = renderWithLocale('zh-CN', {
+      draft: true,
+      engine: 'acpx',
+      onEngineChange: () => undefined
+    });
+    expect(engineOnly).toContain('data-testid="composer-top-bar"');
+    expect(engineOnly).not.toContain('data-testid="composer-output-plugins-trigger"');
+    expect(engineOnly).toContain('data-testid="composer-engine-trigger"');
+    expect(engineOnly.slice(engineOnly.indexOf('data-testid="composer-top-bar"'), engineOnly.indexOf('class="composer-editor"'))).toContain('ml-auto');
+
+    // 5. Neither plugins nor engine: no empty top-bar row rendered
+    const neither = renderWithLocale('zh-CN', {
+      draft: true,
+      lockedTarget: createElement('span', null, '团子 · 主会话')
+    });
+    expect(neither).not.toContain('data-testid="composer-top-bar"');
+    expect(neither).not.toContain('data-has-top-bar="true"');
+
+    // 6. Quote / attachment banner below top-bar preserves normal editor padding
+    const withQuote = renderWithLocale('zh-CN', {
+      draft: false,
+      engine: 'acpx',
+      quotedText: '引用上下文内容',
+      onClearQuote: () => undefined,
+      outputPlugins: samplePlugins,
+      onSetOutputPlugin: () => undefined
+    });
+    expect(withQuote.indexOf('data-testid="composer-top-bar"')).toBeLessThan(withQuote.indexOf('data-testid="composer-quote-bar"'));
+    expect(withQuote.indexOf('data-testid="composer-quote-bar"')).toBeLessThan(withQuote.indexOf('class="composer-editor"'));
+    expect(withQuote).not.toContain('data-has-top-bar="true"');
+
+    // 7. Source guard: left-aligned plugins popover + viewport-safe placement
+    const here = dirname(fileURLToPath(import.meta.url));
+    const composerSource = readFileSync(join(here, '..', 'Composer.tsx'), 'utf8');
+    expect(composerSource).toContain("panel === 'plugins' ? 'left-0 sm:left-1 sm:w-[min(440px,100%)]'");
+    expect(composerSource).toContain('resolveTopLeftPopoverPlacement');
+    expect(composerSource).toContain("isPluginsDown ? 'bottom-start' : 'top-start'");
   });
 });

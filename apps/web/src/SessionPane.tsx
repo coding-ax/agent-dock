@@ -1,19 +1,20 @@
 import { ExitGate } from './ExitGate';
-import { PanelRight, AlarmClock, ArrowDown, BookOpen, Bot, ExternalLink, Menu, MessageSquare, Puzzle, Search, SlidersHorizontal, StickyNote, Sunset, Archive, X, RefreshCw, RotateCcw, ScrollText, MoreHorizontal, Terminal } from 'lucide-react';
+import { PanelRight, AlarmClock, ArrowDown, BookOpen, Bot, ExternalLink, FileDown, Menu, MessageSquare, PawPrint, Puzzle, Search, SlidersHorizontal, StickyNote, Sunset, Archive, Unlink, X, RefreshCw, RotateCcw, ScrollText, MoreHorizontal, Terminal } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useDebounce } from 'ahooks';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
-  ASK_USER_QUESTION_ANSWER_ORIGIN,
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
   classifyHerderBlockedKind,
   defaultOutputPluginRegistry,
+  isAskUserQuestionSkipped,
   mergeSessionOutputPluginsPatch,
   outputPluginInstanceKey,
   resolveEngineCapabilities,
   summarizeHerderBlockedPrompt,
   TASK_RECOVERY_ORIGIN,
   type AskUserQuestionAnswerItem,
+  type AskUserQuestionAnswerPayload,
   type DeclarativeInteractionField,
   type OutputPluginCatalogItem,
   type OutputPluginMetadata,
@@ -24,6 +25,7 @@ import {
 import { api, type Agent, type DockEvent, type EngineCapabilities, type ExecutionEngineId, type LlmAssistContext, type Session, type SessionEngineMeta, type Task } from './api';
 import { AiTextAssistControl, useAiFlash } from './AiTextAssist';
 import { awaitsFirstOutput, bindOptimisticTask, buildTimeline, buildTimelineSections, EMOJI_TRIGGER_ORIGIN, groupTimelineSections, isStreamingSection, isTurnOngoing, optimisticRowKeys, startsImmediately, timelineRowKey, turnTimeBadge, waitingQueuedTasks, type OptimisticMessage } from './timeline';
+import { buildOptimisticInteractionPreview, collectPluginInteractions, type OptimisticPluginInteraction, type PersistedPluginInteraction } from './queued-task-display';
 import { ActivityPanel, SystemPromptBubble, TimelineItem } from './TimelineItems';
 import { shouldRenderRecoveryCard, TaskRecoveryConfirmCard } from './TaskRecoveryTimeline';
 import { TimelineTurn } from './SendTimeHint';
@@ -61,6 +63,9 @@ import { createOptimisticMessageId } from './optimistic-message-id';
 import { createClientMessageId } from './client-message-id';
 import { useToast } from './Toast';
 import { CompanionHeader, CompanionWelcome, useIsAncestorMainSession, useMainSessionId } from './companion/CompanionHeader';
+import { ReleaseSessionDialog } from './companion/AdoptSessionDialog';
+import { useSessionAdoptState } from './companion/adopt-model';
+import { getNoteToneLabel, noteTone } from './companion/companion-model';
 import { useCompanion, useCompanionNav } from './companion/useCompanion';
 import { useCompanionStore } from './companion/companion-store';
 import { openRetireCeremony, retireEntry } from './companion/lifecycle-model';
@@ -83,9 +88,8 @@ function CompanionPlaceholder() {
 }
 
 type SendMode = 'queue' | 'interrupt';
-/** 表情触发的轮次不能出现在「等待发送」面板：它不是用户可编辑的消息。 */
-// 整理轮次、交接说明与问答提交轮次不进「等待发送」编辑面板，避免系统指令或结构化 JSON 暴露成可编辑草稿。
-const BASE_HIDDEN_QUEUE_ORIGINS: ReadonlyArray<string> = [EMOJI_TRIGGER_ORIGIN, 'maintenance', 'handoff', ASK_USER_QUESTION_ANSWER_ORIGIN, TASK_RECOVERY_ORIGIN];
+/** 表情触发、整理轮次、交接说明与断点续跑等系统静默轮次不进「等待发送」面板；交互卡片响应纳入队列条以友好摘要展示。 */
+const HIDDEN_QUEUE_ORIGINS: ReadonlySet<string> = new Set([EMOJI_TRIGGER_ORIGIN, 'maintenance', 'handoff', TASK_RECOVERY_ORIGIN]);
 
 /**
  * 会话标题栏的副屏开关。空副屏里直接展示可打开的面板类型。
@@ -249,7 +253,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   const [prompt, setPrompt] = useState(() => loadSessionDraft(getBrowserDraftStorage(), session.id)); const [composerReferences, setComposerReferences] = useState<ComposerReference[]>([]); const [quotedText, setQuotedText] = useState<string>(); const [sendMode, setSendMode] = useState<SendMode>('queue');
   useEffect(() => { setQuotedText(undefined); }, [session.id]);
   const [optimisticMessages, setOptimisticMessages] = useState<OptimisticMessage[]>([]);
-  const [optimisticPluginInteractions, setOptimisticPluginInteractions] = useState<Record<string, unknown>>({});
+  const [optimisticPluginInteractions, setOptimisticPluginInteractions] = useState<Record<string, OptimisticPluginInteraction>>({});
   const [submittingPluginKey, setSubmittingPluginKey] = useState<string>();
   const [pluginSubmitErrors, setPluginSubmitErrors] = useState<Record<string, string>>({});
   const [heldSteeringTaskId, setHeldSteeringTaskId] = useState<string>();
@@ -261,7 +265,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     setSubmittingPluginKey(undefined);
     setPluginSubmitErrors({});
   }, [session.id]);
-  const [actionError, setActionError] = useState<string>(); const [archiveConfirm, setArchiveConfirm] = useState(false); const [mainArchiveBlocked, setMainArchiveBlocked] = useState(false);
+  const [actionError, setActionError] = useState<string>(); const [archiveConfirm, setArchiveConfirm] = useState(false); const [mainArchiveBlocked, setMainArchiveBlocked] = useState(false); const [releaseConfirm, setReleaseConfirm] = useState(false);
+  useEffect(() => { setReleaseConfirm(false); }, [session.id]);
   const composerTextarea = useRef<ComposerEditorHandle>(null);
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
@@ -271,6 +276,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   const mainSessionId = useMainSessionId();
   const isMain = session.id === mainSessionId;
   const isAncestorMain = useIsAncestorMainSession(session.id);
+  const adoptState = useSessionAdoptState(session);
   const companionNav = useCompanionNav();
   // 主会话被归档，或者恢复时 Agent 没起来留下 stopped/failed，都要能从这里重试；
   // 否则归档标记清掉后横幅就消失，输入框却还是禁用，仍然是个死角。
@@ -502,21 +508,56 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     for (const task of tasks.data ?? []) if (task.sentPrompt) map.set(task.id, task.sentPrompt);
     return map;
   }, [tasks.data]);
-  const pluginInteractionsByKey = useMemo(() => {
-    const map = new Map<string, unknown>();
-    for (const event of timeline) {
-      if (event.type === 'text') {
-        const parsed = outputPluginRegistry.parseInteractionEvent(event.data.origin, event.data.text);
-        if (parsed) {
-          map.set(outputPluginInstanceKey(parsed.plugin.id, parsed.instanceId), parsed.payload);
-        }
-      }
-    }
-    for (const [key, payload] of Object.entries(optimisticPluginInteractions)) {
-      if (!map.has(key)) map.set(key, payload);
-    }
-    return map;
-  }, [timeline, optimisticPluginInteractions, outputPluginRegistry]);
+  const sessionPluginInteractions = useQuery({
+    queryKey: ['session-output-plugin-interactions', session.id],
+    queryFn: () => api.sessionOutputPluginInteractions(session.id),
+    staleTime: 30_000,
+    refetchOnWindowFocus: true
+  });
+  const upsertPersistedPluginInteraction = useCallback((record: PersistedPluginInteraction) => {
+    const targetKey = outputPluginInstanceKey(record.pluginId, record.instanceId);
+    qc.setQueryData<{ items: PersistedPluginInteraction[] }>(['session-output-plugin-interactions', session.id], current => {
+      const list = current?.items ?? [];
+      const exists = list.some(item => outputPluginInstanceKey(item.pluginId, item.instanceId) === targetKey);
+      return {
+        items: exists
+          ? list.map(item => (outputPluginInstanceKey(item.pluginId, item.instanceId) === targetKey ? record : item))
+          : [...list, record]
+      };
+    });
+  }, [qc, session.id]);
+  const pluginInteractionsByKey = useMemo(
+    () => collectPluginInteractions({
+      timeline,
+      tasks: tasks.data,
+      persisted: sessionPluginInteractions.data?.items,
+      optimistic: optimisticPluginInteractions,
+      registry: outputPluginRegistry
+    }),
+    [timeline, tasks.data, sessionPluginInteractions.data?.items, optimisticPluginInteractions, outputPluginRegistry]
+  );
+  const clearOptimisticInteractionForTask = useCallback((task: Task) => {
+    const parsed = outputPluginRegistry.parseInteractionEvent(task.origin, task.prompt);
+    if (!parsed) return;
+    const instanceKey = outputPluginInstanceKey(parsed.plugin.id, parsed.instanceId);
+    setOptimisticPluginInteractions(current => {
+      const entry = current[instanceKey];
+      if (!entry) return current;
+      if (entry.taskId && entry.taskId !== task.id) return current;
+      const next = { ...current };
+      delete next[instanceKey];
+      return next;
+    });
+    qc.setQueryData<{ items: PersistedPluginInteraction[] }>(['session-output-plugin-interactions', session.id], current => {
+      if (!current?.items.length) return current;
+      const filtered = current.items.filter(item => {
+        if (outputPluginInstanceKey(item.pluginId, item.instanceId) !== instanceKey) return true;
+        return item.pluginId === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID
+          && isAskUserQuestionSkipped(item.payload as AskUserQuestionAnswerPayload | undefined);
+      });
+      return filtered.length === current.items.length ? current : { items: filtered };
+    });
+  }, [outputPluginRegistry, qc, session.id]);
   const rowKeys = useMemo(() => optimisticRowKeys(optimisticMessages), [optimisticMessages]);
   let latestUserIndex = -1;
   for (let index = timeline.length - 1; index >= 0; index--) if (timeline[index].type === 'text' && timeline[index].data.role === 'user') { latestUserIndex = index; break; }
@@ -524,14 +565,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   // 为什么不按「第几批 payload」判断：刷新后的 SSE 补发也会把旧内容带回来，按批次判会把
   // 已经显示过的整段当成新内容重播一遍——那正是「每次刷新都重新跑一遍」的来源。
   const mountedAt = useRef(new Date().toISOString()).current;
-  const hiddenQueueOrigins = useMemo(() => {
-    const set = new Set<string>(BASE_HIDDEN_QUEUE_ORIGINS);
-    for (const plugin of outputPluginRegistry.list()) {
-      if (plugin.interactionOrigin) set.add(plugin.interactionOrigin);
-    }
-    return set;
-  }, [outputPluginRegistry]);
-  const queuedTasks = useMemo(() => waitingQueuedTasks(tasks.data, sessionBusy, optimisticMessages, hiddenQueueOrigins), [tasks.data, sessionBusy, optimisticMessages, hiddenQueueOrigins]);
+  const queuedTasks = useMemo(() => waitingQueuedTasks(tasks.data, sessionBusy, optimisticMessages, HIDDEN_QUEUE_ORIGINS), [tasks.data, sessionBusy, optimisticMessages]);
   const hasOngoingActivity = timelineSections.some(section => isTurnOngoing(section, sessionBusy));
   const pendingHerderBlockedEvent = useMemo(() => {
     for (let index = timeline.length - 1; index >= 0; index -= 1) {
@@ -747,8 +781,12 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     onSuccess: result => {
       qc.setQueryData<Task[]>(['tasks', session.id], current => upsertTask(current, result));
       setOptimisticMessages(current => bindOptimisticTask(current, result));
+      clearOptimisticInteractionForTask(result);
     },
-    onError: error => setActionError(error.message)
+    onError: error => {
+      setActionError(error.message);
+      void qc.invalidateQueries({ queryKey: ['tasks', session.id] });
+    }
   });
   const steerQueued = useMutation({
     mutationFn: (taskId: string) => api.steerQueued(session.id, taskId),
@@ -1001,9 +1039,18 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       // 断线期间漏掉的 task/status 事件不会补发：重连后立刻重取任务、会话状态并自愈本轮事件。
       void tasks.refetch();
       void sessionRecoveries.refetch();
+      void sessionPluginInteractions.refetch();
       void qc.invalidateQueries({ queryKey: ['sessions'] });
       healNextFetch.current = true;
       void events.refetch();
+    },
+    onOutputPluginInteraction: record => {
+      if (record.sessionId !== session.id) return;
+      upsertPersistedPluginInteraction({
+        pluginId: record.pluginId,
+        instanceId: record.instanceId,
+        payload: record.payload
+      });
     },
     onRecoveryEvent: record => {
       qc.setQueryData<{ items: TaskRecoveryRecord[] }>(['session-recoveries', session.id], current => {
@@ -1059,6 +1106,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         qc.setQueryData<Task[]>(['tasks', session.id], current => upsertTask(current, task));
         // SSE 可能比 send 响应先到：这里同样认领、并在任务开始后把乐观消息标成 settled。
         setOptimisticMessages(current => bindOptimisticTask(current, task));
+        if (task.status === 'cancelled' || task.status === 'failed') {
+          clearOptimisticInteractionForTask(task);
+        }
       }
     }
   });
@@ -1082,6 +1132,35 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     const title = def?.getTitle?.(spec);
     const key = outputPluginInstanceKey(plugin.id, instanceId);
 
+    const payloadInput = (input ?? {}) as {
+      answers?: AskUserQuestionAnswerItem[];
+      skip?: boolean;
+      decision?: 'confirm' | 'cancel';
+      decisionLabel?: string;
+      risk?: 'low' | 'medium' | 'high';
+      comment?: string;
+      actionValue?: string;
+      actionLabel?: string;
+      fields?: DeclarativeInteractionField[];
+      note?: string;
+    };
+    const isSkip = Boolean(payloadInput.skip);
+
+    const currentTasks = qc.getQueryData<Task[]>(['tasks', session.id]) ?? tasks.data;
+    const shouldQueue = !isSkip && !startsImmediately(session.state, 'queue', currentTasks);
+    const createdAt = new Date().toISOString();
+    const optimisticId = createOptimisticMessageId();
+    const preview = shouldQueue
+      ? buildOptimisticInteractionPreview({
+          plugin,
+          registry: outputPluginRegistry,
+          instanceId,
+          title,
+          createdAt,
+          input: payloadInput
+        })
+      : undefined;
+
     setSubmittingPluginKey(current => (current ? current : key));
     setPluginSubmitErrors(current => {
       if (!(key in current)) return current;
@@ -1089,22 +1168,25 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       delete next[key];
       return next;
     });
+    if (preview) {
+      setOptimisticMessages(current => [
+        ...current,
+        {
+          id: optimisticId,
+          prompt: preview.prompt,
+          origin: preview.origin,
+          interactionKey: preview.interactionKey,
+          createdAt,
+          placement: 'queue'
+        }
+      ]);
+    }
     try {
-      const payloadInput = (input ?? {}) as {
-        answers?: AskUserQuestionAnswerItem[];
-        decision?: 'confirm' | 'cancel';
-        decisionLabel?: string;
-        risk?: 'low' | 'medium' | 'high';
-        comment?: string;
-        actionValue?: string;
-        actionLabel?: string;
-        fields?: DeclarativeInteractionField[];
-        note?: string;
-      };
       const result = await api.interactOutputPlugin(session.id, plugin.id, {
         instanceId,
         ...(title ? { title } : {}),
         ...(payloadInput.answers ? { answers: payloadInput.answers } : {}),
+        ...(isSkip ? { skip: true } : {}),
         ...(payloadInput.decision ? { decision: payloadInput.decision } : {}),
         ...(payloadInput.decisionLabel ? { decisionLabel: payloadInput.decisionLabel } : {}),
         ...(payloadInput.risk ? { risk: payloadInput.risk } : {}),
@@ -1113,27 +1195,71 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         ...(payloadInput.actionLabel ? { actionLabel: payloadInput.actionLabel } : {}),
         ...(payloadInput.fields ? { fields: payloadInput.fields } : {}),
         ...(payloadInput.note ? { note: payloadInput.note } : {}),
-        clientMessageId: createClientMessageId()
+        ...(!isSkip ? { clientMessageId: createClientMessageId() } : {})
       });
       if ('alreadySubmitted' in result) {
-        setOptimisticPluginInteractions(current => ({ ...current, [key]: result.existing }));
-        syncToastRef.current.show(L("该交互卡片已在其他端完成响应，已同步最新结果", "Already responded from another client; synced latest result"), 'info');
+        if (preview) {
+          setOptimisticMessages(current => current.filter(item => item.id !== optimisticId));
+        }
+        setOptimisticPluginInteractions(current => ({ ...current, [key]: { payload: result.existing } }));
+        upsertPersistedPluginInteraction({ pluginId: plugin.id, instanceId, payload: result.existing });
+        syncToastRef.current.show(L("该交互卡片已在其他端完成处理，已同步最新状态", "Already resolved from another client; synced latest state"), 'info');
+        void sessionPluginInteractions.refetch();
         void events.refetch();
         void tasks.refetch();
         return;
       }
-      setOptimisticPluginInteractions(current => ({ ...current, [key]: result.payload }));
-      qc.setQueryData<Task[]>(['tasks', session.id], current => upsertTask(current, result.task));
-      timelineScroll.scrollToBottom();
+      if (isSkip || result.skipped || !result.task) {
+        setOptimisticPluginInteractions(current => ({ ...current, [key]: { payload: result.payload } }));
+        upsertPersistedPluginInteraction({
+          pluginId: result.pluginId,
+          instanceId: result.instanceId,
+          payload: result.payload
+        });
+        return;
+      }
+      const existing = qc.getQueryData<Task[]>(['tasks', session.id])?.find(item => item.id === result.task!.id);
+      const task = existing ? mergeTaskSnapshots([existing], [result.task])[0]! : result.task;
+      setOptimisticPluginInteractions(current => ({ ...current, [key]: { payload: result.payload, taskId: task.id } }));
+      upsertPersistedPluginInteraction({
+        pluginId: result.pluginId,
+        instanceId: result.instanceId,
+        payload: result.payload
+      });
+      qc.setQueryData<Task[]>(['tasks', session.id], current => upsertTask(current, task));
+      const queuedAhead = (result.task as Task & { queuedAhead?: number }).queuedAhead ?? 0;
+      const waits = task.status === 'queued' && (shouldQueue || queuedAhead > 0);
+      if (preview) {
+        setOptimisticMessages(current => {
+          const bound = bindOptimisticTask(current, task, optimisticId);
+          return waits ? bound.map(item => (item.id === optimisticId ? { ...item, placement: 'queue' } : item)) : bound;
+        });
+      } else if (waits) {
+        setOptimisticMessages(current => [
+          ...current,
+          {
+            id: optimisticId,
+            prompt: task.prompt,
+            ...(task.origin ? { origin: task.origin } : {}),
+            createdAt: task.createdAt,
+            placement: 'queue',
+            taskId: task.id
+          }
+        ]);
+      }
+      if (!waits) timelineScroll.scrollToBottom();
       void events.refetch();
       void tasks.refetch();
     } catch (error) {
+      if (preview) {
+        setOptimisticMessages(current => current.filter(item => item.id !== optimisticId));
+      }
       const message = error instanceof Error ? error.message : L("提交操作失败，请重试", "Failed to submit action. Please retry.");
       setPluginSubmitErrors(current => ({ ...current, [key]: message }));
     } finally {
       setSubmittingPluginKey(current => (current === key ? undefined : current));
     }
-  }, [events, outputPluginRegistry, qc, session.archivedAt, session.id, tasks, timelineScroll]);
+  }, [events, outputPluginRegistry, qc, session.archivedAt, session.id, session.state, sessionPluginInteractions, tasks, timelineScroll, upsertPersistedPluginInteraction]);
 
   const submit = (submittedValue: string) => {
     if (modelReadiness.kind === 'blocked' || send.isPending || sendInFlight.current) return;
@@ -1260,6 +1386,10 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     maxChars: 20
   }), [buildSessionAiContext]);
 
+  const handleExportTurnTrace = useCallback((taskId: string) => {
+    openAppDialog('export-trace', { sessionId: session.id, taskId });
+  }, [session.id]);
+
   // ⋯ 菜单：统一收纳当前会话级操作（交互插件、定时任务、系统提示词、飞书托管、同步、归档等），
   // 顶栏只保留搜索、副屏与「更多」，零重复、高呼吸感。
   const enabledPluginsCount = enabledOutputPluginIds.size;
@@ -1303,6 +1433,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         onSelect: () => openAppDialog('schedule', { sessionId: session.id })
       } satisfies SessionMenuItem] : []),
       ...(session.systemPrompt ? [{ id: 'system-prompt', label: L("查看系统提示词", "View System Prompt"), icon: <BookOpen size={16}/>, onSelect: () => openAppDialog('system-prompt', { sessionId: session.id }) } satisfies SessionMenuItem] : []),
+      { id: 'export-trace', label: L("导出 Trace", "Export Trace"), icon: <FileDown size={16}/>, onSelect: () => openAppDialog('export-trace', { sessionId: session.id }) },
       ...(secondary && onOpenRawLog ? [{ id: 'raw-log', label: L("原始日志", "Raw Logs"), icon: <ScrollText size={16}/>, onSelect: () => onOpenRawLog(session.id) } satisfies SessionMenuItem] : [])
     ] },
     { items: [
@@ -1314,7 +1445,28 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       ...(!handoverInfo && larkLink ? [{ id: 'lark-open', label: larkLink.exact ? L("在飞书中打开", "Open in Lark") : L("在飞书中打开该话题", "Open Thread in Lark"), icon: <ExternalLink size={16}/>, onSelect: () => window.open(larkLink.url, '_blank', 'noopener,noreferrer') } satisfies SessionMenuItem] : []),
       ...(!handoverInfo && larkBinding ? [{ id: 'lark-sync-settings', label: L("飞书同步设置", "Lark Sync Settings"), icon: <SlidersHorizontal size={16}/>, ...(larkSyncStatusBadge ? { trailing: larkSyncStatusBadge } : {}), onSelect: () => openAppDialog('handover', { sessionId: session.id }) } satisfies SessionMenuItem] : []),
       ...(!session.archivedAt && session.source === 'import' ? [{ id: 'sync', label: syncExternal.isPending ? L(`正在从 ${externalName} 同步…`, `Syncing from ${externalName}…`) : L(`从 ${externalName} 同步新消息`, `Sync from ${externalName}`), icon: <RefreshCw size={16}/>, disabled: syncExternal.isPending || busyStates.has(session.state), onSelect: () => syncExternal.mutate() } satisfies SessionMenuItem] : [])
-    ] }
+    ] },
+    ...(!isMain && (adoptState.canAdopt || adoptState.task) ? [{ items: [
+      ...(adoptState.canAdopt ? [{
+        id: 'adopt-session',
+        label: L(`交给${adoptState.companionName}接管`, `Hand over to ${adoptState.companionName}`),
+        icon: <PawPrint size={16} className="text-amber-600"/>,
+        onSelect: () => openAppDialog('adopt-session', { sessionId: session.id })
+      } satisfies SessionMenuItem] : []),
+      ...(adoptState.task ? [{
+        id: 'open-task-note',
+        label: L("查看关联便签", "View Sticky Note"),
+        icon: <PawPrint size={16} className="text-amber-600"/>,
+        trailing: <span className="shrink-0 rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[11px] font-medium text-amber-700">{getNoteToneLabel(noteTone(adoptState.task), locale)}</span>,
+        onSelect: () => useCompanionStore.getState().openDrawer({ highlight: adoptState.task!.id })
+      } satisfies SessionMenuItem] : []),
+      ...(adoptState.canRelease ? [{
+        id: 'release-task',
+        label: L("解除小猫接管", "Release from Companion"),
+        icon: <Unlink size={16}/>,
+        onSelect: () => setReleaseConfirm(true)
+      } satisfies SessionMenuItem] : [])
+    ] }] : [])
   ];
   const dangerMenuGroups: SessionMenuGroup[] = !session.archivedAt ? [{ items: [{
     id: 'archive',
@@ -1531,6 +1683,22 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               tooltip={L("AI 根据会话内容生成标题（生成后可一键撤销）", "Generate a title from conversation context (one-click undo)")}
               testId="session-title-ai-assist"
             />
+            {adoptState.task && (
+              <HoverTooltip content={L(
+                `${adoptState.companionName}正在督办此会话（${getNoteToneLabel(noteTone(adoptState.task), locale)}）· 点击直达便签`,
+                `Supervised by ${adoptState.companionName} (${getNoteToneLabel(noteTone(adoptState.task), locale)}) · Click to view note`
+              )}>
+                <button
+                  type="button"
+                  data-testid="session-adopted-badge"
+                  onClick={() => useCompanionStore.getState().openDrawer({ highlight: adoptState.task!.id })}
+                  className="ui-press inline-flex h-[20px] shrink-0 items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-1.5 text-[11px] font-medium leading-none text-amber-700 transition-colors hover:border-amber-300 hover:bg-amber-100"
+                >
+                  <PawPrint size={10} className="shrink-0 text-amber-600"/>
+                  <span className="max-[370px]:hidden">{adoptState.task.adopted ? L("小猫已接管", "Adopted") : L("小猫便签", "Kitten Note")}</span>
+                </button>
+              </HoverTooltip>
+            )}
             {(session.archivedAt || mainNeedsRestart) && engineBadge}
             {session.sshHost && <HoverTooltip content={L(`通过 SSH 在 ${session.sshHost} 上运行`, `Running over SSH on ${session.sshHost}`)}><span className="shrink-0 rounded border border-sky-200 bg-sky-50 px-1 py-px text-[11px] font-medium leading-4 text-sky-700 max-sm:hidden">SSH · {session.sshHost}</span></HoverTooltip>}
           </div>
@@ -1550,6 +1718,20 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
           </div>
         </div>}
         <div className="ml-auto flex shrink-0 items-center gap-0.5">
+          {adoptState.canAdopt && (
+            <HoverTooltip content={L(`交给${adoptState.companionName}接管（无损纳编为便签子会话）`, `Hand over to ${adoptState.companionName} (enroll as sticky note)`)}>
+              <button
+                type="button"
+                data-testid="session-adopt-trigger"
+                aria-label={L(`交给${adoptState.companionName}接管`, `Hand over to ${adoptState.companionName}`)}
+                onClick={() => openAppDialog('adopt-session', { sessionId: session.id })}
+                className="ui-press mr-0.5 inline-flex h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/80 text-[12px] font-medium text-amber-700 transition-colors hover:border-amber-300 hover:bg-amber-100 sm:w-auto sm:px-2.5"
+              >
+                <PawPrint size={14} className="shrink-0 text-amber-600"/>
+                <span className="hidden sm:inline">{L("小猫接管", "Adopt")}</span>
+              </button>
+            </HoverTooltip>
+          )}
           {effectiveCapabilities.liveTerminalAttach && !secondary && onOpenTerminal && (
             <IconButton label={L("打开实时 Agent 终端", "Open Live Agent Terminal")} onClick={onOpenTerminal}>
               <Terminal size={15}/>
@@ -1588,10 +1770,17 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                   turnTaskIds.add(section.event.data.taskId);
                 }
               }
+              const primaryTurnTaskId = turnTaskIds.values().next().value;
+              const turnHasActivity = turn.sections.some(section => section.kind === 'activity');
               const turnRecoveries = visibleRecoveryCards.filter(rec => turnTaskIds.has(rec.interruptedTaskId));
               for (const rec of turnRecoveries) matchedRecoveryIds.add(rec.id);
               return <div key={turn.turnId}>
-                <TimelineTurn turnId={turn.turnId} time={time}>
+                <TimelineTurn
+                  turnId={turn.turnId}
+                  time={time}
+                  exportTaskId={!turnHasActivity ? primaryTurnTaskId : undefined}
+                  onExportTrace={!turnHasActivity && primaryTurnTaskId ? handleExportTurnTrace : undefined}
+                >
                   {turn.sections.map(section => {
                     if (section.kind === 'event') {
                       const itemKey = timelineRowKey(section.event, rowKeys);
@@ -1626,7 +1815,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                     }
                     const isSearchActive = activeSearchMatch?.itemKey === section.id;
                     return <div key={section.id} data-search-item-key={section.id} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
-                      <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={session.id} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}/>
+                      <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={session.id} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined} exportTaskId={primaryTurnTaskId} onExportTrace={primaryTurnTaskId ? handleExportTurnTrace : undefined}/>
                     </div>;
                   })}
                 </TimelineTurn>
@@ -1654,7 +1843,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               </button>
             </div>
             : <div className="border-t border-zinc-200 bg-white/75 px-4 py-3 text-center text-xs text-zinc-500">{L("该会话已归档，仅支持查看。", "This session is archived and read-only.")}</div>
-        : <Composer sessionId={session.id} state={session.state} engine={effectiveEngine} engineCapabilities={effectiveCapabilities} engineTranscriptSource={session.engineMeta?.transcriptSource} {...(isMain ? { placeholder: <CompanionPlaceholder/> } : {})} homeDirectory={systemCapabilities.data?.homeDirectory} value={prompt} references={composerReferences} quotedText={quotedText} onClearQuote={() => setQuotedText(undefined)} sending={send.isPending} sendingMode={send.isPending ? send.variables?.mode : undefined} mode={sendMode} queuedTasks={queuedTasks} cancellingTaskId={cancelQueued.isPending ? cancelQueued.variables : undefined} steeringTaskId={activeSteeringTaskId} editingTaskId={editQueued.isPending ? editQueued.variables : undefined} skills={skills.data ?? []} models={models.data?.models ?? []} reasoningEfforts={models.data?.reasoningEfforts ?? []} currentModel={session.model ?? models.data?.defaultModel} currentReasoningEffort={session.reasoningEffort ?? models.data?.defaultReasoningEffort} advertisedCommands={advertisedCommands} builtinCommands={btwEnabled && onSideChat ? (sideChatBuiltinCommand(btwTriggerPrefix) ? [sideChatBuiltinCommand(btwTriggerPrefix)!] : []) : []} modelReadiness={modelReadiness} switchingModel={switchingModel} switchingReasoningEffort={switchingReasoningEffort} pendingModel={pendingModel} pendingReasoningEffort={pendingReasoningEffort} modelJustSwitched={modelJustSwitched} reasoningJustSwitched={reasoningJustSwitched} refreshingModels={models.isFetching || refreshModels.isPending} editorRef={composerTextarea} aiContext={buildSessionAiContext} outputPlugins={composerOutputPlugins} outputPluginsScope="session" switchingOutputPluginId={switchingPluginId} outputPluginsJustSwitched={pluginsJustSwitched} onSetOutputPlugin={handleSetOutputPlugin} onResetAllOutputPlugins={handleResetAllOutputPlugins} onOpenOutputPluginsCenter={() => openAppDialog('output-plugins')} onChange={setPrompt} onReferencesChange={setComposerReferences} onModeChange={setSendMode} onSubmit={submit} onInterrupt={() => void act('interrupt')} onCancelQueued={taskId => cancelQueued.mutate(taskId)} onSteerQueued={handleSteerQueued} onEditQueued={task => editQueued.mutate(task.id)} onModelChange={handleModelChange} onReasoningEffortChange={handleReasoningEffortChange} onRefreshModels={() => refreshModels.mutate({ agentId: session.agentId, currentModel: session.model })}/>}
+        : <Composer sessionId={session.id} state={session.state} engine={effectiveEngine} engineCapabilities={effectiveCapabilities} engineTranscriptSource={session.engineMeta?.transcriptSource} {...(isMain ? { placeholder: <CompanionPlaceholder/> } : {})} homeDirectory={systemCapabilities.data?.homeDirectory} value={prompt} references={composerReferences} quotedText={quotedText} onClearQuote={() => setQuotedText(undefined)} sending={send.isPending} sendingMode={send.isPending ? send.variables?.mode : undefined} mode={sendMode} queuedTasks={queuedTasks} cancellingTaskId={cancelQueued.isPending ? cancelQueued.variables : undefined} steeringTaskId={activeSteeringTaskId} editingTaskId={editQueued.isPending ? editQueued.variables : undefined} skills={skills.data ?? []} models={models.data?.models ?? []} reasoningEfforts={models.data?.reasoningEfforts ?? []} currentModel={session.model ?? models.data?.defaultModel} currentReasoningEffort={session.reasoningEffort ?? models.data?.defaultReasoningEffort} advertisedCommands={advertisedCommands} builtinCommands={btwEnabled && onSideChat ? (sideChatBuiltinCommand(btwTriggerPrefix) ? [sideChatBuiltinCommand(btwTriggerPrefix)!] : []) : []} modelReadiness={modelReadiness} switchingModel={switchingModel} switchingReasoningEffort={switchingReasoningEffort} pendingModel={pendingModel} pendingReasoningEffort={pendingReasoningEffort} modelJustSwitched={modelJustSwitched} reasoningJustSwitched={reasoningJustSwitched} refreshingModels={models.isFetching || refreshModels.isPending} editorRef={composerTextarea} aiContext={buildSessionAiContext} outputPlugins={composerOutputPlugins} outputPluginRegistry={outputPluginRegistry} outputPluginsScope="session" switchingOutputPluginId={switchingPluginId} outputPluginsJustSwitched={pluginsJustSwitched} onSetOutputPlugin={handleSetOutputPlugin} onResetAllOutputPlugins={handleResetAllOutputPlugins} onOpenOutputPluginsCenter={() => openAppDialog('output-plugins')} onChange={setPrompt} onReferencesChange={setComposerReferences} onModeChange={setSendMode} onSubmit={submit} onInterrupt={() => void act('interrupt')} onCancelQueued={taskId => cancelQueued.mutate(taskId)} onSteerQueued={handleSteerQueued} onEditQueued={task => editQueued.mutate(task.id)} onModelChange={handleModelChange} onReasoningEffortChange={handleReasoningEffortChange} onRefreshModels={() => refreshModels.mutate({ agentId: session.agentId, currentModel: session.model })}/>}
         </div>
       </div>
     </section>
@@ -1665,6 +1854,14 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       confirmLabel={L("去交接 / 退休", "Retire / Hand Over")}
       onCancel={() => setMainArchiveBlocked(false)}
       onConfirm={() => { setMainArchiveBlocked(false); useCompanionStore.getState().openCeremony(); }}/>
+    <ReleaseSessionDialog
+      open={releaseConfirm}
+      task={adoptState.task}
+      sessionTitle={sessionLabel(session, agent?.name)}
+      companionName={adoptState.companionName}
+      onClose={() => setReleaseConfirm(false)}
+      onReleased={() => syncToast.show(L("已解除小猫接管，回归普通会话", "Released from companion — returned to normal session"), 'success')}
+    />
   </div>;
   // 会话数据更新（流式消息、任务轮询）会带着新的 props 渲染本组件。不在这里兜住的话，
   // 长会话会把整条时间线上千个节点全部重新 diff 一遍。弹窗开关已移到 dialog-store，

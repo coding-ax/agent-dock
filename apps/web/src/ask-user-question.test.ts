@@ -11,6 +11,7 @@ import {
 import { Composer } from './Composer';
 import { DraftComposer } from './DraftComposer';
 import { TooltipProvider } from './HoverTooltip';
+import { I18nProvider } from './i18n';
 import { ActivityPanel, TimelineItem } from './TimelineItems';
 import { detectInjectionTags } from './bubble-injection';
 import {
@@ -344,5 +345,115 @@ describe('AskUserQuestion frontend rendering', () => {
       askUserQuestionXmlEnabled: sessionDisabled
     });
     expect(rawHtml).not.toContain('data-ask-card=""');
+  });
+
+  it('renders secondary Skip button on pending card and collapsed read-only skipped state in both zh-CN and en-US with zero CJK leaks', () => {
+    const enAssistantEvent: TimelineEvent = {
+      id: 'a_en_skip',
+      sequence: 10,
+      type: 'text',
+      timestamp: '2026-12-01T07:00:00.000Z',
+      data: {
+        role: 'assistant',
+        text: `Please confirm:\n\n<agentdock-ask-user-question id="ask_en_skip" title="Storage Choice">\n  <question id="q1" multi="false" allow-other="true">\n    <prompt>Which database backend?</prompt>\n    <option value="sqlite" recommended="true" description="Zero-ops local file">SQLite</option>\n    <option value="postgres">PostgreSQL</option>\n  </question>\n</agentdock-ask-user-question>`
+      }
+    } as TimelineEvent;
+
+    // 1) zh-CN 待答态同时提供次级「跳过」按钮与主按钮「提交回答」
+    const pendingZhHtml = renderTimelineItem({
+      event: sampleAssistantEvent,
+      final: true,
+      replay: true,
+      sessionId: 'ses_1',
+      askUserQuestionXmlEnabled: true,
+      onInteractOutputPlugin: () => undefined
+    });
+    expect(pendingZhHtml).toContain('data-ask-card-state="pending"');
+    expect(pendingZhHtml).toContain('data-ask-skip=""');
+    expect(pendingZhHtml).toContain('跳过');
+    expect(pendingZhHtml).toContain('data-ask-submit=""');
+    expect(pendingZhHtml).toContain('提交回答');
+
+    // 2) en-US 待答态零中文泄露
+    const pendingEnHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en-US' },
+        createElement(TooltipProvider, null, createElement(TimelineItem, {
+          event: enAssistantEvent,
+          final: true,
+          replay: true,
+          sessionId: 'ses_1',
+          askUserQuestionXmlEnabled: true,
+          onInteractOutputPlugin: () => undefined
+        }))
+      )
+    );
+    expect(pendingEnHtml).toContain('data-ask-skip=""');
+    expect(pendingEnHtml).toContain('Skip');
+    expect(pendingEnHtml).toContain('Submit Answer');
+    expect(/[\u4e00-\u9fff]/.test(pendingEnHtml)).toBe(false);
+
+    // 3) zh-CN 已跳过终态收口为只读状态，不再出现跳过/提交按钮与选项控件
+    const skippedPayloadZh: AskUserQuestionAnswerPayload = {
+      version: 1,
+      questionId: 'ask_storage',
+      title: '选择存储方案',
+      status: 'skipped',
+      skipped: true,
+      source: 'web',
+      answeredAt: '2026-12-01T07:05:00.000Z',
+      answers: []
+    };
+    const skippedZhHtml = renderTimelineItem({
+      event: sampleAssistantEvent,
+      final: true,
+      replay: true,
+      sessionId: 'ses_1',
+      askUserQuestionXmlEnabled: true,
+      askAnswersByQuestionId: new Map([['ask_storage', skippedPayloadZh]]),
+      onInteractOutputPlugin: () => undefined
+    });
+    expect(skippedZhHtml).toContain('data-ask-card-state="skipped"');
+    expect(skippedZhHtml).toContain('data-ask-skipped-badge=""');
+    expect(skippedZhHtml).toContain('已跳过');
+    expect(skippedZhHtml).toContain('未触发新的回复轮次');
+    expect(skippedZhHtml).not.toContain('data-ask-skip=""');
+    expect(skippedZhHtml).not.toContain('data-ask-submit');
+    expect(skippedZhHtml).not.toContain('data-ask-option');
+
+    // 4) en-US 已跳过终态零中文泄露
+    const skippedPayloadEn: AskUserQuestionAnswerPayload = {
+      version: 1,
+      questionId: 'ask_en_skip',
+      title: 'Storage Choice',
+      status: 'skipped',
+      skipped: true,
+      source: 'web',
+      answeredAt: '2026-12-01T07:05:00.000Z',
+      answers: []
+    };
+    const skippedEnHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en-US' },
+        createElement(TooltipProvider, null, createElement(TimelineItem, {
+          event: enAssistantEvent,
+          final: true,
+          replay: true,
+          sessionId: 'ses_1',
+          askUserQuestionXmlEnabled: true,
+          askAnswersByQuestionId: new Map([['ask_en_skip', skippedPayloadEn]]),
+          onInteractOutputPlugin: () => undefined
+        }))
+      )
+    );
+    expect(skippedEnHtml).toContain('data-ask-card-state="skipped"');
+    expect(skippedEnHtml).toContain('Skipped');
+    expect(skippedEnHtml).toContain('Dismissed without triggering an extra Agent turn');
+    expect(skippedEnHtml).toContain('Web');
+    expect(skippedEnHtml).not.toContain('data-ask-skip=""');
+    expect(skippedEnHtml).not.toContain('data-ask-submit');
+    expect(/[\u4e00-\u9fff]/.test(skippedEnHtml), `en-US skipped card leaked CJK: ${skippedEnHtml}`).toBe(false);
   });
 });

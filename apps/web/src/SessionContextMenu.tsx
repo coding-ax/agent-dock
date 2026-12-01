@@ -1,14 +1,17 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Archive, ClipboardList, Fingerprint, Link2, Pencil, Pin, Type } from 'lucide-react';
+import { Archive, ClipboardList, Fingerprint, Link2, PawPrint, Pencil, Pin, StickyNote, Type, Unlink } from 'lucide-react';
 import type { Session } from './api';
-import { copyText, placeContextMenu, sessionContextMenuEntries, CONTEXT_MENU_HEIGHT, CONTEXT_MENU_WIDTH, type ContextMenuPoint, type SessionContextMenuItem } from './session-context-menu';
+import { copyText, placeContextMenu, sessionContextMenuEntries, CONTEXT_MENU_HEIGHT, CONTEXT_MENU_WIDTH, type ContextMenuPoint, type SessionContextMenuAdoptState, type SessionContextMenuItem } from './session-context-menu';
 import { useDismissOnOutsidePointer } from './useDismissOnOutsidePointer';
-import { useBi } from './i18n';
+import { useBi, useLocale } from './i18n';
 
 const icons = {
   rename: Pencil,
   pin: Pin,
+  adopt: PawPrint,
+  'view-note': StickyNote,
+  release: Unlink,
   'copy-link': Link2,
   'copy-id': Fingerprint,
   'copy-title': Type,
@@ -23,24 +26,29 @@ const icons = {
  * 尺寸算一次，layout effect 量到真实高度后再算一次，保证贴右/贴底时翻转且不闪。
  * 复制失败不关菜单，直接展开一个已选中的只读文本框让用户手动复制。
  */
-export function SessionContextMenu({ session, agentName, point, origin, anchor, onClose, onRename, onArchive, onTogglePin, onNotice }: {
+export function SessionContextMenu({ session, agentName, point, origin, anchor, adoptState, onClose, onRename, onArchive, onTogglePin, onAdopt, onViewNote, onRelease, onNotice }: {
   session: Session;
   agentName?: string;
   point: ContextMenuPoint;
   origin: string;
   anchor?: HTMLElement;
+  adoptState?: SessionContextMenuAdoptState;
   onClose(): void;
   onRename(): void;
   onArchive(): void;
   onTogglePin(): void;
+  onAdopt?(): void;
+  onViewNote?(): void;
+  onRelease?(): void;
   onNotice(text: string): void;
 }) {
   const L = useBi();
+  const locale = useLocale();
   const root = useRef<HTMLDivElement>(null);
   const manualRef = useRef<HTMLTextAreaElement>(null);
   const [manual, setManual] = useState<{ label: string; value: string }>();
   const [position, setPosition] = useState(() => placeContextMenu(point, { width: CONTEXT_MENU_WIDTH, height: CONTEXT_MENU_HEIGHT }, { width: window.innerWidth, height: window.innerHeight }));
-  const entries = sessionContextMenuEntries(session, { agentName, origin });
+  const entries = sessionContextMenuEntries(session, { agentName, origin, locale, ...(adoptState ? { adoptState } : {}) });
 
   const close = (restoreFocus = false) => {
     onClose();
@@ -129,6 +137,21 @@ export function SessionContextMenu({ session, agentName, point, origin, anchor, 
       onTogglePin();
       return;
     }
+    if (item.action === 'adopt') {
+      close();
+      onAdopt?.();
+      return;
+    }
+    if (item.action === 'view-note') {
+      close();
+      onViewNote?.();
+      return;
+    }
+    if (item.action === 'release') {
+      close();
+      onRelease?.();
+      return;
+    }
     void runCopy(item);
   };
 
@@ -158,7 +181,7 @@ export function SessionContextMenu({ session, agentName, point, origin, anchor, 
         onClick={() => choose(entry)}
         className={`ui-press flex h-[32px] w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] transition-colors ${entry.danger ? 'text-red-600 hover:bg-red-50' : 'text-zinc-700 hover:bg-zinc-100'}`}
       >
-        <Icon size={14} className={`shrink-0 ${entry.danger ? 'text-red-500' : 'text-zinc-500'}`}/>
+        <Icon size={14} className={`shrink-0 ${entry.danger ? 'text-red-500' : entry.action === 'adopt' ? 'text-amber-600' : 'text-zinc-500'}`}/>
         <span className="min-w-0 flex-1 truncate">{entry.label}</span>
       </button>;
     })}

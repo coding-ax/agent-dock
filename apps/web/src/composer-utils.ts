@@ -305,3 +305,40 @@ export function resolveActiveSteeringTaskId(
   if (heldTaskId && queuedTasks.some(task => task.id === heldTaskId)) return heldTaskId;
   return undefined;
 }
+
+export interface ComposerPopoverPlacement {
+  direction: 'up' | 'down';
+  maxHeight?: number;
+}
+
+/**
+ * 计算输入框左上角弹层（如交互插件面板）的展开方向与视口安全限高：
+ * - 默认向上展开（贴合输入框整体弹层习惯，会话页在底部时上方空间最充裕）；
+ * - 若输入框靠近视口顶部导致上方不足且下方空间明显更宽裕（如矮视口新建对话页），自动翻转为紧贴顶栏下方展开；
+ * - 无论向上还是向下，都按视口可用高度限高，配合内部滚动避免标题栏或列表被视口裁切。
+ */
+export function resolveTopLeftPopoverPlacement(metrics: {
+  cardTop: number;
+  viewportHeight: number;
+  topBarHeight?: number;
+  minUpSpace?: number;
+  viewportPadding?: number;
+  maxCap?: number;
+}): ComposerPopoverPlacement {
+  const topBarHeight = metrics.topBarHeight ?? 36;
+  const minUpSpace = metrics.minUpSpace ?? 240;
+  const viewportPadding = metrics.viewportPadding ?? 12;
+  const maxCap = metrics.maxCap ?? 420;
+  const spaceAbove = Math.max(0, metrics.cardTop - 8 - viewportPadding);
+  const spaceBelow = Math.max(0, metrics.viewportHeight - (metrics.cardTop + topBarHeight + 6) - viewportPadding);
+  if (spaceAbove < minUpSpace && spaceBelow > spaceAbove + 32) {
+    return {
+      direction: 'down',
+      maxHeight: Math.max(160, Math.min(maxCap, Math.floor(spaceBelow)))
+    };
+  }
+  return {
+    direction: 'up',
+    maxHeight: Math.max(160, Math.min(maxCap, Math.floor(spaceAbove)))
+  };
+}

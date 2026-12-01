@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildPrompt, commandsFromEvents, composerSubmitValue, contextStatsFromEvents, filterAgentModels, getModelReadiness, isHomeDirectory, parsePromptToDraft, queuedImageThumbnailUrl, replaceSlashQuery, shouldDismissComposerPanel, slashQuery, workspaceBasename, workspaceLabel } from './composer-utils';
+import { buildPrompt, commandsFromEvents, composerSubmitValue, contextStatsFromEvents, filterAgentModels, getModelReadiness, isHomeDirectory, parsePromptToDraft, queuedImageThumbnailUrl, replaceSlashQuery, resolveTopLeftPopoverPlacement, shouldDismissComposerPanel, slashQuery, workspaceBasename, workspaceLabel } from './composer-utils';
 
 describe('composer submit snapshot', () => {
   it('prefers the live editor value over the debounced controlled state', () => {
@@ -239,5 +239,35 @@ describe('workspaceLabel', () => {
 
   it('没有 homeDirectory 时保持原样', () => {
     expect(workspaceLabel('/Users/codeax')).toBe('codeax');
+  });
+});
+
+describe('resolveTopLeftPopoverPlacement', () => {
+  it('opens upward with capped max-height when composer sits near the bottom of a session view', () => {
+    expect(resolveTopLeftPopoverPlacement({ cardTop: 640, viewportHeight: 800 })).toEqual({
+      direction: 'up',
+      maxHeight: 420
+    });
+  });
+
+  it('caps upward max-height to viewport space above the composer so tall plugin lists do not clip at the top', () => {
+    expect(resolveTopLeftPopoverPlacement({ cardTop: 310, viewportHeight: 800 })).toEqual({
+      direction: 'up',
+      maxHeight: 290
+    });
+  });
+
+  it('flips downward below the top bar when upward space is tight and downward space is clearly larger', () => {
+    expect(resolveTopLeftPopoverPlacement({ cardTop: 180, viewportHeight: 560 })).toEqual({
+      direction: 'down',
+      maxHeight: 326
+    });
+  });
+
+  it('maintains a usable minimum height floor even in ultra-short viewports', () => {
+    expect(resolveTopLeftPopoverPlacement({ cardTop: 90, viewportHeight: 220 })).toEqual({
+      direction: 'up',
+      maxHeight: 160
+    });
   });
 });

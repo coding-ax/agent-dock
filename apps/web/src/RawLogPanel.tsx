@@ -1,8 +1,9 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ArrowDownToLine, Braces, Download, FileJson, RefreshCw, WrapText } from 'lucide-react';
+import { ArrowDownToLine, Braces, Download, FileDown, FileJson, RefreshCw, WrapText } from 'lucide-react';
 import { Segmented } from 'antd';
 import { api, type DockEvent } from './api';
+import { openAppDialog } from './dialog-store';
 import { HoverTooltip } from './HoverTooltip';
 import { JsonTreeView } from './JsonTreeView';
 import { RequestTrajectoryView, type RequestTrajectoryContext } from './RequestTrajectory';
@@ -118,6 +119,18 @@ export function RawLogPanel({ sessionId, active = true }: { sessionId: string; a
       <span className="truncate font-mono text-[12px] text-zinc-400" title={sessionId}>{sessionId.slice(0, 16)}…</span>
       <span className="shrink-0 tabular-nums text-[12px] text-zinc-400">{mode === 'events' ? L(`${events.length} 条 · ${lines} 行`, `${events.length} events · ${lines} lines`) : record.data ? L(`${record.data.tasks.length} 任务 · ${record.data.events.length} 事件${record.data.eventsTruncated ? ` / 共 ${record.data.eventTotal ?? '?'}` : ''}`, `${record.data.tasks.length} tasks · ${record.data.events.length} events${record.data.eventsTruncated ? ` / ${record.data.eventTotal ?? '?'} total` : ''}`) : ''}</span>
       <span className="ml-auto flex items-center gap-1">
+        <HoverTooltip content={L("导出脱敏 Trace（支持单轮任务 / 整个会话，Markdown 或 JSON）", "Export redacted trace (single task or full session, Markdown or JSON)")}>
+          <button
+            type="button"
+            data-testid="raw-log-export-trace-btn"
+            aria-label={L("导出 Trace", "Export Trace")}
+            onClick={() => openAppDialog('export-trace', { sessionId })}
+            className={`inline-flex h-7 items-center gap-1 rounded-md px-2 text-[12px] font-medium ${toolButtonTone(false)}`}
+          >
+            <FileDown size={13}/>
+            <span className="hidden sm:inline">{L("导出 Trace", "Export Trace")}</span>
+          </button>
+        </HoverTooltip>
         <HoverTooltip content={L("刷新", "Refresh")}><button type="button" aria-label={L("刷新原始日志", "Refresh raw logs")} onClick={() => void (mode === 'events' ? latest.refetch() : record.refetch())} className={`grid h-7 w-7 place-items-center rounded-md ${toolButtonTone(false)}`}><RefreshCw size={13}/></button></HoverTooltip>
         <HoverTooltip content={wrap ? L("关闭自动换行", "Disable word wrap") : L("开启自动换行", "Enable word wrap")}><button type="button" aria-label={L("切换自动换行", "Toggle word wrap")} aria-pressed={wrap} onClick={() => setWrap(value => !value)} className={`grid h-7 w-7 place-items-center rounded-md ${toolButtonTone(wrap)}`}><WrapText size={13}/></button></HoverTooltip>
         {mode === 'record' ? <>

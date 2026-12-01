@@ -31,6 +31,14 @@ export function createReconnectNotifier(notify: () => void): () => void {
  * status / task 事件不进缓冲：它们量很小，且驱动的是会话状态徽标和任务队列，
  * 迟一帧会让「执行中 / 已完成」的翻转看起来发木，所以保持逐条旁路写入。
  */
+export interface OutputPluginInteractionStreamEvent {
+  pluginId: string;
+  instanceId: string;
+  sessionId: string;
+  source: string;
+  payload: unknown;
+}
+
 export function useBufferedEventStream(options: {
   sessionId: string | undefined;
   enabled: boolean;
@@ -39,17 +47,20 @@ export function useBufferedEventStream(options: {
   onSidecarEvent(event: DockEvent): void;
   /** 会话级断点恢复状态变更推送（例如飞书端点击确认/放弃，或错峰自动恢复已触发）。 */
   onRecoveryEvent?(record: TaskRecoveryRecord): void;
+  /** 交互插件卡片状态同步推送（例如其他标签页或飞书端点击「跳过」/「提交」后实时同步）。 */
+  onOutputPluginInteraction?(event: OutputPluginInteractionStreamEvent): void;
   /**
    * 断线后 EventSource 自动重连成功时调用。断线期间漏掉的 task/status 事件不会补发，
    * 调用方需要重取一次任务列表（必要时再自愈本轮事件），不能只等下一次轮询。
    */
   onReconnect?(): void;
 }) {
-  const { sessionId, enabled, runId, queryClient, onSidecarEvent, onRecoveryEvent, onReconnect } = options;
+  const { sessionId, enabled, runId, queryClient, onSidecarEvent, onRecoveryEvent, onOutputPluginInteraction, onReconnect } = options;
   // 回调每次 render 都是新引用，直接进依赖会把 SSE 连接反复重建；
   // useMemoizedFn 给出稳定引用且始终读到最新闭包。
   const sidecar = useMemoizedFn(onSidecarEvent);
   const recoveryHandler = useMemoizedFn(onRecoveryEvent ?? (() => undefined));
+  const pluginInteractionHandler = useMemoizedFn(onOutputPluginInteraction ?? (() => undefined));
   const reconnect = useMemoizedFn(onReconnect ?? (() => undefined));
 
   // 这里保留 useEffect：订阅 EventSource 属于「与 React 外部系统同步」，是 Effect 的
@@ -99,12 +110,26 @@ export function useBufferedEventStream(options: {
       }
     };
 
+    const receiveOutputPluginInteraction = (message: MessageEvent<string>) => {
+      if (typeof message.data !== 'string' || !message.data) return;
+      try {
+        const record = JSON.parse(message.data) as OutputPluginInteractionStreamEvent;
+        if (record && typeof record.pluginId === 'string' && typeof record.instanceId === 'string') {
+          pluginInteractionHandler(record);
+        }
+      } catch {
+        return;
+      }
+    };
+
     for (const name of ['text','thinking','tool_call','tool_result','permission_request','status','task','error','completed','raw_terminal']) stream.addEventListener(name, receive as EventListener);
     stream.addEventListener('recovery', receiveRecovery as EventListener);
+    stream.addEventListener('output_plugin_interaction', receiveOutputPluginInteraction as EventListener);
     return () => {
       window.removeEventListener('agentdock:web-access-denied', closeOnDenied);
       stream.removeEventListener('open', onOpen);
       stream.removeEventListener('recovery', receiveRecovery as EventListener);
+      stream.removeEventListener('output_plugin_interaction', receiveOutputPluginInteraction as EventListener);
       if (frame) cancelAnimationFrame(frame);
       // 收尾时把残余事件写进**本次订阅的** queryKey：sessionId 变化时这个 cleanup
       // 先于新 effect 执行，闭包里的 queryKey 仍指向旧会话，不会串台。

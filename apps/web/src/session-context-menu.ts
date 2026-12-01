@@ -15,7 +15,14 @@ export const CONTEXT_MENU_WIDTH = 240;
 export const CONTEXT_MENU_HEIGHT = 336;
 const CONTEXT_MENU_GAP = 8;
 
-export type SessionContextMenuAction = 'rename' | 'pin' | 'copy-link' | 'copy-id' | 'copy-title' | 'copy-info' | 'archive';
+export type SessionContextMenuAction = 'rename' | 'pin' | 'adopt' | 'view-note' | 'release' | 'copy-link' | 'copy-id' | 'copy-title' | 'copy-info' | 'archive';
+
+export type SessionContextMenuAdoptState = {
+  canAdopt: boolean;
+  canRelease: boolean;
+  companionName?: string;
+  taskId?: string;
+};
 
 export type SessionContextMenuItem = { kind: 'item'; action: SessionContextMenuAction; label: string; value?: string; danger?: boolean };
 export type SessionContextMenuEntry = SessionContextMenuItem | { kind: 'separator' };
@@ -44,18 +51,33 @@ export function sessionInfoText(session: Session, agentName?: string): string {
   ].join('\n');
 }
 
-export function sessionContextMenuEntries(session: Session, options: { agentName?: string; origin: string }): SessionContextMenuEntry[] {
+export function sessionContextMenuEntries(
+  session: Session,
+  options: { agentName?: string; origin: string; locale?: Locale; adoptState?: SessionContextMenuAdoptState }
+): SessionContextMenuEntry[] {
+  const locale = options.locale ?? getCurrentLocale();
   const title = sessionLabel(session, options.agentName);
+  const adopt = options.adoptState;
+  const companionName = adopt?.companionName?.trim() || bi('小猫', 'Companion', locale);
+  const companionItems: SessionContextMenuEntry[] = adopt?.canAdopt
+    ? [{ kind: 'item', action: 'adopt', label: bi(`交给${companionName}接管`, `Hand over to ${companionName}`, locale) }]
+    : adopt?.canRelease
+      ? [
+          { kind: 'item', action: 'view-note', label: bi('查看关联便签', 'View Sticky Note', locale) },
+          { kind: 'item', action: 'release', label: bi('解除小猫接管', 'Release from Companion', locale) }
+        ]
+      : [];
   return [
-    { kind: 'item', action: 'rename', label: '重命名会话' },
-    { kind: 'item', action: 'pin', label: session.pinnedAt ? '取消置顶' : '置顶会话' },
+    { kind: 'item', action: 'rename', label: bi('重命名会话', 'Rename Session', locale) },
+    { kind: 'item', action: 'pin', label: session.pinnedAt ? bi('取消置顶', 'Unpin Session', locale) : bi('置顶会话', 'Pin Session', locale) },
+    ...companionItems,
     { kind: 'separator' },
-    { kind: 'item', action: 'copy-link', label: '复制会话链接', value: sessionLink(session.id, options.origin) },
-    { kind: 'item', action: 'copy-id', label: '复制会话 ID', value: session.id },
-    { kind: 'item', action: 'copy-title', label: '复制会话标题', value: title },
-    { kind: 'item', action: 'copy-info', label: '复制会话信息', value: sessionInfoText(session, options.agentName) },
+    { kind: 'item', action: 'copy-link', label: bi('复制会话链接', 'Copy Session Link', locale), value: sessionLink(session.id, options.origin) },
+    { kind: 'item', action: 'copy-id', label: bi('复制会话 ID', 'Copy Session ID', locale), value: session.id },
+    { kind: 'item', action: 'copy-title', label: bi('复制会话标题', 'Copy Session Title', locale), value: title },
+    { kind: 'item', action: 'copy-info', label: bi('复制会话信息', 'Copy Session Info', locale), value: sessionInfoText(session, options.agentName) },
     { kind: 'separator' },
-    { kind: 'item', action: 'archive', label: '归档会话', danger: true }
+    { kind: 'item', action: 'archive', label: bi('归档会话', 'Archive Session', locale), danger: true }
   ];
 }
 

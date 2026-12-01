@@ -205,7 +205,12 @@ export type BubbleTone = 'info' | 'success' | 'alert' | 'muted';
 export function companionBubble(event: CompanionEvent, locale: Locale = getCurrentLocale()): { text: string; tone: BubbleTone } {
   const title = event.task.title;
   switch (event.kind) {
-    case 'dispatched': return { text: bi(`派出一张便签：${title}`, `Dispatched note: ${title}`, locale), tone: 'info' };
+    case 'dispatched': return {
+      text: event.task.adopted
+        ? bi(`已接管会话：${title}`, `Adopted session: ${title}`, locale)
+        : bi(`派出一张便签：${title}`, `Dispatched note: ${title}`, locale),
+      tone: 'info'
+    };
     case 'planned': return { text: bi(`写了张计划便签「${title}」，你点头就开工`, `Planned "${title}" — approve to start`, locale), tone: 'info' };
     case 'started': return { text: bi(`便签「${title}」开工啦`, `Started note "${title}"`, locale), tone: 'info' };
     case 'review': return { text: bi(`「${title}」做完了，我去验收`, `"${title}" finished — reviewing now`, locale), tone: 'info' };
@@ -361,6 +366,7 @@ const SUPERVISION_KIND_LABELS: Record<string, { zh: string; en: string }> = {
   failed: { zh: '出错了', en: 'Failed' },
   interrupted: { zh: '已打断', en: 'Interrupted' },
   user_stopped: { zh: '用户停止', en: 'Stopped by User' },
+  adopted: { zh: '新接管', en: 'Adopted' },
 };
 
 export function getSupervisionKindLabel(kind: string, locale: Locale = getCurrentLocale()): string {
@@ -371,7 +377,7 @@ export function getSupervisionKindLabel(kind: string, locale: Locale = getCurren
 export const supervisionKindLabel: Record<string, string> = liveLabels(SUPERVISION_KIND_LABELS);
 
 export const supervisionKindTone: Record<string, NoteTone> = {
-  review: 'review', needs_you: 'needs', failed: 'needs', interrupted: 'interrupted', user_stopped: 'cancelled'
+  review: 'review', needs_you: 'needs', failed: 'needs', interrupted: 'interrupted', user_stopped: 'cancelled', adopted: 'review'
 };
 
 /**

@@ -5,13 +5,15 @@ import {
   CheckCircle2,
   MessageCircleQuestion,
   PenLine,
+  SkipForward,
   Sparkles
 } from 'lucide-react';
-import type {
-  AskUserQuestionAnswerItem,
-  AskUserQuestionAnswerPayload,
-  AskUserQuestionItem,
-  AskUserQuestionSpec
+import {
+  isAskUserQuestionSkipped,
+  type AskUserQuestionAnswerItem,
+  type AskUserQuestionAnswerPayload,
+  type AskUserQuestionItem,
+  type AskUserQuestionSpec
 } from '@agent-dock/agent-dock-shared';
 import { Disclosure } from './Disclosure';
 import { Spinner } from './Loaders';
@@ -86,7 +88,7 @@ export const AskUserQuestionStreamingPlaceholder = memo(function AskUserQuestion
   );
 });
 
-/** 助手轮次末尾的交互询问卡片（支持单选 / 多选 / 多题 / 推荐项 / 说明 / 自定义「其他」输入 / 已答锁定态）。 */
+/** 助手轮次末尾的交互询问卡片（支持单选 / 多选 / 多题 / 推荐项 / 说明 / 自定义「其他」输入 / 跳过关闭态 / 已答锁定态）。 */
 export const AskUserQuestionCard = memo(function AskUserQuestionCard({
   spec,
   answered,
@@ -94,7 +96,8 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
   disabledReason,
   submitting = false,
   error,
-  onSubmit
+  onSubmit,
+  onSkip
 }: {
   spec: AskUserQuestionSpec;
   answered?: AskUserQuestionAnswerPayload;
@@ -103,9 +106,11 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
   submitting?: boolean;
   error?: string;
   onSubmit?(answers: AskUserQuestionAnswerItem[]): void | Promise<void>;
+  onSkip?(): void | Promise<void>;
 }) {
   const L = useBi();
   const [drafts, setDrafts] = useState<DraftMap>(() => initialDrafts(spec));
+  const [pendingAction, setPendingAction] = useState<'submit' | 'skip' | null>(null);
 
   const answeredCount = useMemo(
     () => spec.questions.filter(q => isQuestionAnswered(q, drafts[q.id])).length,
@@ -113,6 +118,50 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
   );
   const allAnswered = answeredCount === spec.questions.length && spec.questions.length > 0;
   const multiQuestion = spec.questions.length > 1;
+
+  // 已跳过态：优雅收口为轻量只读关闭卡，不触发任何额外 Agent 执行轮次，彻底禁止重复操作
+  if (answered && isAskUserQuestionSkipped(answered)) {
+    return (
+      <section
+        aria-label={spec.title
+          ? L(`${spec.title}（已跳过）`, `${spec.title} (Skipped)`)
+          : L("询问卡片（已跳过）", "Question Card (Skipped)")}
+        data-ask-card=""
+        data-ask-card-id={spec.id}
+        data-ask-card-state="skipped"
+        data-ask-card-source={answered.source}
+        className="ui-timeline-item my-3 max-w-[78ch] overflow-hidden rounded-2xl border border-zinc-200/85 bg-[rgb(var(--surface))]"
+      >
+        <div className="flex flex-wrap items-center gap-2 bg-zinc-50/75 px-3.5 py-2.5">
+          <span className="grid h-6 w-6 shrink-0 place-items-center rounded-lg border border-zinc-200 bg-zinc-100 text-zinc-500">
+            <SkipForward size={13} className="ui-icon-pop"/>
+          </span>
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <span className="truncate text-[13px] font-semibold text-zinc-700">
+                {spec.title || L("询问已跳过", "Question Skipped")}
+              </span>
+              <span
+                data-ask-skipped-badge=""
+                className="rounded-full border border-zinc-200 bg-zinc-100 px-1.5 py-px text-[11px] font-medium text-zinc-500"
+              >
+                {L("已跳过", "Skipped")}
+              </span>
+            </div>
+            <p className="mb-0 mt-0.5 text-[12px] leading-4 text-zinc-500 [overflow-wrap:anywhere]">
+              {L("已关闭此询问，未触发新的回复轮次", "Dismissed without triggering an extra Agent turn")}
+            </p>
+          </div>
+          <InteractionSourceBadge
+            source={answered.source}
+            actorName={answered.answeredBy}
+            responderName={answered.responderName}
+            dataAttr="ask"
+          />
+        </div>
+      </section>
+    );
+  }
 
   // 已回答态：优雅锁定为只读摘要卡，彻底禁止重复提交
   if (answered) {
@@ -263,7 +312,14 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
 
   const handleSubmit = () => {
     if (disabled || submitting || !allAnswered || !onSubmit) return;
+    setPendingAction('submit');
     void onSubmit(buildSubmittedAnswers(spec, drafts));
+  };
+
+  const handleSkip = () => {
+    if (disabled || submitting || !onSkip) return;
+    setPendingAction('skip');
+    void onSkip();
   };
 
   return (
@@ -466,16 +522,34 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
                 ? L("已选择，点击提交继续对话", "Selected — click submit to continue")
                 : L("请选择或填写后提交", "Select or type an answer to submit")}
         </span>
-        <button
-          type="button"
-          disabled={disabled || submitting || !allAnswered || !onSubmit}
-          data-ask-submit=""
-          onClick={handleSubmit}
-          className="ui-press ml-auto inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
-        >
-          {submitting ? <Spinner size={13} label={L("正在提交", "Submitting")}/> : <Check size={14}/>}
-          <span>{submitting ? L("提交中…", "Submitting…") : L("提交回答", "Submit Answer")}</span>
-        </button>
+        <div className="ml-auto flex shrink-0 flex-wrap items-center justify-end gap-2">
+          {onSkip && (
+            <button
+              type="button"
+              disabled={disabled || submitting}
+              data-ask-skip=""
+              onClick={handleSkip}
+              className="ui-press inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border border-zinc-200 bg-[rgb(var(--surface))] px-3 text-[13px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-45"
+            >
+              {submitting && pendingAction === 'skip'
+                ? <Spinner size={13} label={L("正在跳过", "Skipping")}/>
+                : <SkipForward size={13.5} className="shrink-0"/>}
+              <span>{submitting && pendingAction === 'skip' ? L("跳过中…", "Skipping…") : L("跳过", "Skip")}</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={disabled || submitting || !allAnswered || !onSubmit}
+            data-ask-submit=""
+            onClick={handleSubmit}
+            className="ui-press inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            {submitting && pendingAction !== 'skip'
+              ? <Spinner size={13} label={L("正在提交", "Submitting")}/>
+              : <Check size={14}/>}
+            <span>{submitting && pendingAction !== 'skip' ? L("提交中…", "Submitting…") : L("提交回答", "Submit Answer")}</span>
+          </button>
+        </div>
       </footer>
     </section>
   );

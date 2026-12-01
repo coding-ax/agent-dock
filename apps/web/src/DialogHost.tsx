@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { ExitGate } from './ExitGate';
-import { useActiveAppDialog, type AppDialogKind } from './dialog-store';
+import { useActiveAppDialog, type AppDialogKind, type AppDialogState } from './dialog-store';
 import {
   resolveDialogKindToSettingsTarget,
   type SettingsCategoryId,
@@ -8,8 +8,8 @@ import {
   type SettingsSubTab
 } from './settings/settings-registry';
 
-/** 普通弹窗直接传 ReactNode；定时任务需要「从哪个会话打开」，用渲染函数拿 sessionId。 */
-type DialogSlot = ReactNode | ((sessionId?: string) => ReactNode);
+/** 普通弹窗直接传 ReactNode；定时任务 / 导出 Trace 需要「从哪个会话/任务打开」，用渲染函数拿参数。 */
+type DialogSlot = ReactNode | ((sessionId?: string, state?: AppDialogState) => ReactNode);
 
 /**
  * App 级弹窗的宿主。只订阅 dialog-store，因此打开/关闭弹窗不会重渲染 App 的会话树。
@@ -45,7 +45,7 @@ export function DialogHost({
       const open = !settingsTarget && active?.kind === kind;
       const slot = dialogs[kind];
       // 关闭中的弹窗由 ExitGate 保留上一帧的 children，所以这里只在 open 时求值。
-      const content = open ? (typeof slot === 'function' ? slot(active.sessionId) : slot) : null;
+      const content = open ? (typeof slot === 'function' ? slot(active.sessionId, active) : slot) : null;
       return <ExitGate key={kind} open={open}>{content}</ExitGate>;
     })}
   </>;

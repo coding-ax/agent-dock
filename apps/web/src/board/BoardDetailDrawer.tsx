@@ -12,6 +12,7 @@ import {
   Play,
   RotateCcw,
   Save,
+  Unlink,
   X
 } from 'lucide-react';
 import {
@@ -25,6 +26,8 @@ import {
 import { AgentIcon } from '../AgentIcon';
 import { AiFieldHeader, AiTextAssistControl, useAiFlash } from '../AiTextAssist';
 import { HoverTooltip } from '../HoverTooltip';
+import { ReleaseSessionDialog } from '../companion/AdoptSessionDialog';
+import { useCompanion } from '../companion/useCompanion';
 import { SessionPane } from '../SessionPane';
 import { nextClientMutationId, useBoardStore } from './board-store';
 import {
@@ -69,6 +72,8 @@ export function BoardDetailDrawer({
   const [noteDraft, setNoteDraft] = useState(item.userNote ?? '');
   const [kittenNoteDraft, setKittenNoteDraft] = useState(item.kittenNote ?? '');
   const [savedNotice, setSavedNotice] = useState(false);
+  const [releaseConfirm, setReleaseConfirm] = useState(false);
+  const companion = useCompanion();
   const savedTimerRef = useRef<number | undefined>(undefined);
   const noteFlash = useAiFlash();
   const kittenNoteFlash = useAiFlash();
@@ -273,9 +278,20 @@ export function BoardDetailDrawer({
               <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-zinc-600">
                 <span className="font-medium text-zinc-800">{L("便签状态：", "Note Status: ")}</span>
                 <span>{task?.plan ? L("计划待启动", "Planned") : stateMeta.label}</span>
+                {task?.adopted && <span className="inline-flex items-center gap-0.5 rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700"><PawPrint size={9.5}/>{L("小猫已接管", "Adopted")}</span>}
                 {reworkRounds > 0 ? <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] text-amber-800">{L("返工", "Rework ")} {reworkRounds}  {L("轮", "x")}</span> : null}
               </div>
               <div className="flex items-center gap-1.5">
+                {task && !task.plan && task.sessionId && (
+                  <button
+                    type="button"
+                    onClick={() => setReleaseConfirm(true)}
+                    className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2 text-[12px] font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    <Unlink size={12}/>
+                    {L("解除接管", "Release")}
+                  </button>
+                )}
                 {task?.plan && (
                   <button
                     type="button"
@@ -475,6 +491,17 @@ export function BoardDetailDrawer({
           )}
         </div>
       </aside>
+      <ReleaseSessionDialog
+        open={releaseConfirm}
+        task={task}
+        sessionTitle={item.live.title}
+        companionName={companion.name}
+        onClose={() => setReleaseConfirm(false)}
+        onReleased={() => {
+          onNotice(L("已解除小猫接管，回归普通会话", "Released from companion — returned to normal session"), 'success');
+          onClose();
+        }}
+      />
     </div>
   );
 }

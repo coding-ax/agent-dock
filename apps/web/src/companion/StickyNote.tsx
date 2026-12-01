@@ -1,6 +1,6 @@
 import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, ChevronUp, Clock, ExternalLink, ListChecks, LoaderCircle, MessageCircleHeart, PanelRightOpen, Play, RotateCcw, Trash2 } from 'lucide-react';
+import { Check, ChevronUp, Clock, ExternalLink, ListChecks, LoaderCircle, MessageCircleHeart, PanelRightOpen, PawPrint, Play, RotateCcw, Trash2, Unlink } from 'lucide-react';
 import { api, type Agent, type AssistantReview, type AssistantTask } from '../api';
 import { AgentIcon } from '../AgentIcon';
 import { elapsedText, resolveElapsed } from '../elapsed';
@@ -50,14 +50,18 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
   const tone = noteTone(task);
   const closed = task.state === 'closed';
   const [confirmCancel, setConfirmCancel] = useState(false);
+  const [confirmRelease, setConfirmRelease] = useState(false);
   const [freshStamp, setFreshStamp] = useState(false);
   const previousState = useRef(task.state);
 
   const refresh = () => {
     void qc.invalidateQueries({ queryKey: ['assistant-state'] });
     void qc.invalidateQueries({ queryKey: ['assistant-task', task.id] });
+    void qc.invalidateQueries({ queryKey: ['boards'] });
+    void qc.invalidateQueries({ queryKey: ['board'] });
   };
   const cancel = useMutation({ mutationFn: () => api.assistantCancelTask(task.id, L("用户在便签上取消", "Cancelled from sticky note")), onSuccess: refresh, onSettled: () => setConfirmCancel(false) });
+  const release = useMutation({ mutationFn: () => api.assistantReleaseTask(task.id), onSuccess: refresh, onSettled: () => setConfirmRelease(false) });
   const start = useMutation({ mutationFn: () => api.assistantStartPlanned(task.id), onSuccess: refresh });
   const detail = useQuery({ queryKey: ['assistant-task', task.id, task.updatedAt], queryFn: () => api.assistantTask(task.id), enabled: expanded, staleTime: 10_000 });
   const reviews = detail.data?.reviews ?? [];
@@ -69,6 +73,12 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
     const timer = window.setTimeout(() => setConfirmCancel(false), 3_000);
     return () => window.clearTimeout(timer);
   }, [confirmCancel]);
+
+  useEffect(() => {
+    if (!confirmRelease) return;
+    const timer = window.setTimeout(() => setConfirmRelease(false), 3_000);
+    return () => window.clearTimeout(timer);
+  }, [confirmRelease]);
 
   // 眼看着它被验收：盖章 + 彩纸。打开抽屉之前就已经关掉的便签直接显示章，不重播。
   useEffect(() => {
@@ -123,6 +133,7 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
     {task.sessionId && <button type="button" className="ui-note-action max-lg:hidden" onClick={() => openSession('pane')} aria-label={L(`${actionLabelPrefix}：在副屏打开`, `${actionLabelPrefix}: Open in split pane`)} title={L("在副屏并排打开", "Open in side pane")}><PanelRightOpen size={12}/><span className="ui-note-action-text">{L("副屏", "Split")}</span></button>}
     {task.plan && !closed && <button type="button" className="ui-note-action" data-primary={!task.sessionId || undefined} disabled={start.isPending} onClick={() => start.mutate()} aria-label={L(`${actionLabelPrefix}：开工`, `${actionLabelPrefix}: Start`)} title={L("按计划开工", "Start plan")}>{start.isPending ? <LoaderCircle size={12} className="animate-spin"/> : <Play size={12}/>}<span className="ui-note-action-text">{L("开工", "Start")}</span></button>}
     <button type="button" className="ui-note-action" onClick={ask} aria-label={L(`${actionLabelPrefix}：问问${kittenName}`, `${actionLabelPrefix}: Ask ${kittenName}`)} title={L(`把这张便签带去问${kittenName}`, `Ask ${kittenName} about this note`)}><MessageCircleHeart size={12}/><span className="ui-note-action-text">{L("问问", "Ask ")}{kittenName}</span></button>
+    {task.adopted && task.sessionId && <button type="button" className="ui-note-action" data-danger={confirmRelease ? '' : undefined} data-confirm={confirmRelease || undefined} disabled={release.isPending} onClick={() => { if (confirmRelease) release.mutate(); else setConfirmRelease(true); }} aria-label={confirmRelease ? L(`${actionLabelPrefix}：再点一次确认解除接管`, `${actionLabelPrefix}: Click again to release`) : L(`${actionLabelPrefix}：解除接管`, `${actionLabelPrefix}: Release`)} title={confirmRelease ? L("再点一次确认解除接管（保留对话历史）", "Click again to release (keeps history)") : L("解除小猫接管，回归普通会话", "Release from companion back to normal session")}>{release.isPending ? <LoaderCircle size={12} className="animate-spin"/> : <Unlink size={12}/>}<span className="ui-note-action-text">{confirmRelease ? L("确认解绑？", "Confirm?") : L("解绑", "Release")}</span></button>}
     {!closed && <button type="button" className="ui-note-action" data-danger="" data-confirm={confirmCancel || undefined} disabled={cancel.isPending} onClick={() => { if (confirmCancel) cancel.mutate(); else setConfirmCancel(true); }} aria-label={confirmCancel ? L(`${actionLabelPrefix}：再点一次确认取消`, `${actionLabelPrefix}: Click again to cancel`) : L(`${actionLabelPrefix}：取消`, `${actionLabelPrefix}: Cancel`)} title={confirmCancel ? L("再点一次确认撕掉", "Click again to cancel note") : L("取消这张便签", "Cancel this note")}>{cancel.isPending ? <LoaderCircle size={12} className="animate-spin"/> : <Trash2 size={12}/>}<span className="ui-note-action-text">{confirmCancel ? L("确认撕掉？", "Confirm?") : L("取消", "Cancel")}</span></button>}
   </div>;
 
@@ -141,6 +152,7 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
         <span className="ui-note-title">{task.title}</span>
         {live && <span className="ui-note-progress" aria-hidden="true"/>}
         <span className="ui-note-meta">
+          {task.adopted && <span className="inline-flex items-center gap-0.5 rounded-full border border-amber-200 bg-amber-50 px-1.5 py-px text-[10px] font-medium text-amber-700"><PawPrint size={9}/>{L("已接管", "Adopted")}</span>}
           {task.doneWhen.length > 0 && <span className="inline-flex items-center gap-1"><ListChecks size={11}/>{task.doneWhen.length}  {L("条标准", " criteria")}</span>}
           {task.expectMinutes ? <span className="inline-flex items-center gap-1"><Clock size={11}/>{L("约", "~")} {task.expectMinutes}  {L("分钟", "m")}</span> : null}
           {(agent || task.agentId) && <span className="inline-flex min-w-0 items-center gap-1"><AgentIcon agentId={task.agentId} agentName={agent?.name} size={11}/><span className="truncate">{agent?.name ?? task.agentId}</span></span>}
@@ -165,7 +177,7 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
               {task.cwd && <span title={task.cwd} className="truncate">📁 {workspaceLabel(task.cwd)}</span>}
               {(task.model || task.reasoningEffort) && <span title={L("派活时选定的模型与思考深度", "Model & reasoning selected at dispatch")}>⚙ {[task.model, task.reasoningEffort].filter(Boolean).join(' · ')}</span>}
-              <span>{L("派出于", "Dispatched ")} {sinceLabel(task.createdAt, now) || L("刚刚", "just now")}</span>
+              <span>{task.adopted ? L("接管于", "Adopted ") : L("派出于", "Dispatched ")} {sinceLabel(task.adoptedAt ?? task.createdAt, now) || L("刚刚", "just now")}</span>
               {reviews.length > 1 && <span className="inline-flex items-center gap-1"><RotateCcw size={10}/>{L("验收过", "Reviewed ")} {reviews.length}  {L("次", "x")}</span>}
               <span className="font-mono text-zinc-400">{task.id}</span>
             </div>

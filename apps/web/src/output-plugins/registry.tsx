@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import {
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
   BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
+  isAskUserQuestionSkipped,
   normalizeOutputPluginId,
   type AskUserQuestionAnswerItem,
   type AskUserQuestionAnswerPayload,
@@ -49,6 +50,9 @@ export const askUserQuestionWebRenderer: WebOutputPluginRenderer<
         onSubmit={onInteract
           ? (answers: AskUserQuestionAnswerItem[]) => onInteract({ answers })
           : undefined}
+        onSkip={onInteract
+          ? () => onInteract({ skip: true })
+          : undefined}
       />
     );
   },
@@ -56,6 +60,7 @@ export const askUserQuestionWebRenderer: WebOutputPluginRenderer<
     return <AskUserQuestionStreamingPlaceholder title={title}/>;
   },
   renderInteractionTurn({ payload, timestamp }) {
+    if (isAskUserQuestionSkipped(payload)) return null;
     return <AskUserQuestionAnswerCard payload={payload} timestamp={timestamp}/>;
   }
 };

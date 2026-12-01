@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AlertTriangle, Bot, Check, CheckCircle2, ExternalLink, Eye, EyeOff, FolderOpen, Info, Plus, RefreshCw, Regex, Trash2, Wrench, X } from 'lucide-react';
 import { Input, InputNumber, Switch } from 'antd';
 import { defaultLarkTraceLimit, validateHighRiskPattern } from '@agent-dock/agent-dock-shared';
-import { api, type Agent, type LarkTurnSyncConfig } from './api';
+import { api, type Agent, type LarkQueuedSteerMode, type LarkTurnSyncConfig } from './api';
 import { BotAvatar } from './AgentIcon';
 import { AiFieldHeader, AiTextAssistControl, useAiFlash } from './AiTextAssist';
 import { CompactSelect } from './CompactSelect';
@@ -107,6 +107,8 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
   const [pushIntervalMs, setPushIntervalMs] = useState<number>(DEFAULT_NEW_LARK_BOT_FORM.pushIntervalMs);
   const [traceLimit, setTraceLimit] = useState(String(defaultLarkTraceLimit));
   const [quietReply, setQuietReply] = useState<boolean>(DEFAULT_NEW_LARK_BOT_FORM.quietReply);
+  const [queuedSteerMode, setQueuedSteerMode] = useState<LarkQueuedSteerMode>(DEFAULT_NEW_LARK_BOT_FORM.queuedSteerMode);
+  const [queuedSteerFallbackToInterrupt, setQueuedSteerFallbackToInterrupt] = useState<boolean>(DEFAULT_NEW_LARK_BOT_FORM.queuedSteerFallbackToInterrupt);
   const [turnSync, setTurnSync] = useState<LarkTurnSyncConfig>(DEFAULT_LARK_TURN_SYNC);
 
   const current = config.data?.bots.find(bot => bot.appId === selectedAppId);
@@ -151,14 +153,14 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
     const bot = config.data!.bots.find(item => item.appId === selectedAppId);
     setName(bot?.name ?? ''); setWorkspace(bot?.workspace ?? ''); setWebBaseUrl(bot?.webBaseUrl ?? ''); setAppId(bot?.appId ?? ''); setAppSecret(''); setRestrictUsers(Boolean(bot?.allowedUsers.length || bot?.allowedEmails.length || bot?.allowedUserNames?.length)); setAllowedUserNames(bot?.allowedUserNames?.length ? bot.allowedUserNames : (bot?.allowedUsers ?? []).map(user => user.name)); setAllowedBotNames(bot?.allowedBotNames?.length ? bot.allowedBotNames : (bot?.allowedBots ?? []).map(b => b.name)); setPeerBotsAllowed(bot?.peerBotsAllowed !== false);
     setDefaultAgentId(agents.some(agent => agent.id === bot?.defaultAgentId) ? bot?.defaultAgentId ?? '' : agents[0]?.id ?? '');
-    setDefaultModel(bot?.defaultModel ?? ''); setDefaultReasoningEffort(bot?.defaultReasoningEffort ?? ''); setListening(bot ? bot.listening : DEFAULT_NEW_LARK_BOT_FORM.listening); setPushIntervalMs(bot?.pushIntervalMs ?? DEFAULT_NEW_LARK_BOT_FORM.pushIntervalMs); setTraceLimit((bot?.traceLimit ?? defaultLarkTraceLimit).toString()); setQuietReply(bot ? bot.quietReply : DEFAULT_NEW_LARK_BOT_FORM.quietReply); setTurnSync(bot?.turnSync ? normalizeLarkTurnSyncForm(bot.turnSync) : DEFAULT_LARK_TURN_SYNC);
+    setDefaultModel(bot?.defaultModel ?? ''); setDefaultReasoningEffort(bot?.defaultReasoningEffort ?? ''); setListening(bot ? bot.listening : DEFAULT_NEW_LARK_BOT_FORM.listening); setPushIntervalMs(bot?.pushIntervalMs ?? DEFAULT_NEW_LARK_BOT_FORM.pushIntervalMs); setTraceLimit((bot?.traceLimit ?? defaultLarkTraceLimit).toString()); setQuietReply(bot ? bot.quietReply : DEFAULT_NEW_LARK_BOT_FORM.quietReply); setQueuedSteerMode(bot ? (bot.queuedSteerMode ?? 'interrupt') : DEFAULT_NEW_LARK_BOT_FORM.queuedSteerMode); setQueuedSteerFallbackToInterrupt(bot ? (bot.queuedSteerMode === 'mid-turn' && bot.queuedSteerFallbackToInterrupt === true) : DEFAULT_NEW_LARK_BOT_FORM.queuedSteerFallbackToInterrupt); setTurnSync(bot?.turnSync ? normalizeLarkTurnSyncForm(bot.turnSync) : DEFAULT_LARK_TURN_SYNC);
     setPreInjectPrompt(bot?.preInjectPrompt ?? ''); setGroupToolsEnabled(bot ? bot.groupToolsEnabled : DEFAULT_NEW_LARK_BOT_FORM.groupToolsEnabled); setGroupToolsAllowSend(bot ? bot.groupToolsAllowSend : DEFAULT_NEW_LARK_BOT_FORM.groupToolsAllowSend); setGroupSessionScope(bot ? bot.groupSessionScope : DEFAULT_NEW_LARK_BOT_FORM.groupSessionScope); setHighRiskAllowedUserNames(bot?.highRiskAllowedUserNames?.length ? bot.highRiskAllowedUserNames : (bot?.highRiskAllowedUsers ?? []).map(user => user.name)); setHighRiskPattern(bot?.highRiskPattern ?? ''); setGateEnabled(bot ? bot.gateEnabled : DEFAULT_NEW_LARK_BOT_FORM.gateEnabled); setHardGateEnabled(bot?.hardGateEnabled ?? false); setHookTrustConfirmed(bot?.hookTrustConfirmed ?? false);
   });
 
   const inspect = useMutation({ mutationFn: () => api.inspectLarkBot({ appId: appId.trim(), appSecret: appSecret.trim() }), onSuccess: result => setName(result.appName) });
   const save = useMutation({
     mutationFn: async () => {
-      const larkSaved = await api.saveLarkConfig({ stage: 'lark', ...(current ? { originalAppId: current.appId } : {}), appId: appId.trim(), ...(appSecret.trim() ? { appSecret: appSecret.trim() } : {}), workspace: workspace.trim(), webBaseUrl: webBaseUrl.trim(), allowedUserNames: restrictUsers ? allowedUserNames : [], allowedEmails: [], allowedBotNames: peerBotsAllowed ? [] : allowedBotNames, peerBotsAllowed, listening, pushIntervalMs, traceLimit: Number(traceLimit), quietReply, turnSync });
+      const larkSaved = await api.saveLarkConfig({ stage: 'lark', ...(current ? { originalAppId: current.appId } : {}), appId: appId.trim(), ...(appSecret.trim() ? { appSecret: appSecret.trim() } : {}), workspace: workspace.trim(), webBaseUrl: webBaseUrl.trim(), allowedUserNames: restrictUsers ? allowedUserNames : [], allowedEmails: [], allowedBotNames: peerBotsAllowed ? [] : allowedBotNames, peerBotsAllowed, listening, pushIntervalMs, traceLimit: Number(traceLimit), quietReply, queuedSteerMode, queuedSteerFallbackToInterrupt: queuedSteerMode === 'mid-turn' && queuedSteerFallbackToInterrupt, turnSync });
       qc.setQueryData(['lark-config'], larkSaved);
       return api.saveLarkConfig({ stage: 'agent', originalAppId: appId.trim(), defaultAgentId, defaultModel, defaultReasoningEffort: effectiveDefaultReasoningEffort, preInjectPrompt, groupToolsEnabled, groupToolsAllowSend, groupSessionScope, highRiskAllowedUserNames, highRiskAllowedEmails: [], highRiskPattern, gateEnabled, softGateEnabled: gateEnabled, hardGateEnabled, hookTrustConfirmed });
     },
@@ -298,6 +300,33 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
               <SettingRow title={L("Trace 阶段上限", "Trace Step Limit")} description={L(`默认 ${defaultLarkTraceLimit}；心跳渲染时最多保留最近 N 个执行阶段，超过飞书 24KB / 180 组件限制时仍会自动裁剪较早记录。`, `Default ${defaultLarkTraceLimit}; keeps the last N execution steps while auto-trimming under Lark's 24KB / 180 element limit.`)}>
                 <InputNumber size="middle" min={1} max={200} step={1} precision={0} value={traceLimit === '' ? null : Number(traceLimit)} onChange={value => setTraceLimit(value == null ? '' : String(value))} className="!w-full min-[520px]:!w-40 font-mono"/>
               </SettingRow>
+              <SettingRow
+                title={L("排队卡片「引导」行为", "Queued Card \"Steer\" Behavior")}
+                description={queuedSteerMode === 'mid-turn'
+                  ? L("优先通过 ACP 轮中引导直接向当前执行轮次注入新指引，不打断运行中的任务；底层不支持或工具风险策略不一致时默认安全保持排队。", "Injects queued guidance into the active turn via ACP without interrupting it; safely keeps queued if unsupported or risk policies differ.")
+                  : L("点击「引导」时直接打断当前执行轮次，并立刻将排队消息置顶作为新一轮执行。", "Interrupts the active turn and immediately promotes the queued message into a new turn.")}
+              >
+                <RowSegmented
+                  ariaLabel={L("排队卡片「引导」行为", "Queued Card \"Steer\" Behavior")}
+                  value={queuedSteerMode}
+                  onChange={value => {
+                    const next = value === 'mid-turn' ? 'mid-turn' : 'interrupt';
+                    setQueuedSteerMode(next);
+                    if (next !== 'mid-turn') setQueuedSteerFallbackToInterrupt(false);
+                  }}
+                  options={[
+                    { value: 'mid-turn', label: L("不中断注入", "Mid-turn Inject") },
+                    { value: 'interrupt', label: L("打断切换", "Interrupt & Switch") }
+                  ]}
+                />
+              </SettingRow>
+              {queuedSteerMode === 'mid-turn' && <SettingRow
+                inline
+                title={L("不支持轮中引导时回退打断", "Fallback to Interrupt if Unsupported")}
+                description={L("默认关闭：若底层 Agent 不支持轮中引导或工具风险策略不一致，保持消息继续排队并给出非破坏性提示，绝不意外打断当前执行。", "Off by default: keeps the message queued with a non-destructive notice when unsupported or risk policies mismatch, without interrupting the running turn.")}
+              >
+                <Switch size="small" checked={queuedSteerFallbackToInterrupt} onChange={() => setQueuedSteerFallbackToInterrupt(value => !value)}/>
+              </SettingRow>}
             </>}
           </div>
           <LarkTurnSyncControls value={turnSync} onChange={setTurnSync} variant="settings"/>

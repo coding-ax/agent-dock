@@ -1,7 +1,9 @@
 import { Spinner } from './Loaders';
 import { useMemo, useState, type ReactNode } from 'react';
-import { AlertTriangle, ChevronDown, ChevronRight, Sparkles, Wrench } from 'lucide-react';
+import { AlertTriangle, ChevronDown, ChevronRight, FileDown, Sparkles, Wrench } from 'lucide-react';
 import type { Task, TurnRange } from './api';
+import { openAppDialog } from './dialog-store';
+import { HoverTooltip } from './HoverTooltip';
 import { buildRoundActivity, processSummary, type RequestPayload, type RequestRound, type RequestRoundActivity, type RequestScope, type RequestTrajectory, type RoundActivityGap } from './session-request-log';
 import { ActivityPanel, TimelineItem } from './TimelineItems';
 import { useRoundProcess } from './useRoundProcess';
@@ -25,13 +27,15 @@ const taskStatusLabels: Record<string, string> = {
   get completed() { return bi("已完成", "Completed"); },
   get failed() { return bi("失败", "Failed"); },
   get interrupted() { return bi("已打断", "Interrupted"); },
-  get cancelled() { return bi("已取消", "Cancelled"); }
+  get cancelled() { return bi("已取消", "Cancelled"); },
+  get steered() { return bi("已引导", "Steered"); }
 };
 
 const taskStatusTones: Record<string, string> = {
   completed: 'bg-emerald-500',
   failed: 'bg-red-500',
-  running: 'bg-amber-500'
+  running: 'bg-amber-500',
+  steered: 'bg-sky-500'
 };
 
 /** 每轮实际发送给 Agent 的请求，按轮次排成一条竖向轨迹。 */
@@ -101,7 +105,21 @@ function RoundCard({ round, context, modelLabel, wrap }: { round: RequestRound; 
       <span className="tabular-nums text-[12px] text-zinc-400" title={round.createdAt}>{formatClock(round.createdAt)}</span>
       <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[12px] text-zinc-600">{taskStatusLabels[round.status] ?? round.status}</span>
       {payloadBadge(payload)}
-      <span className="ml-auto truncate font-mono text-[12px] text-zinc-400" title={round.id}>{round.id}</span>
+      <span className="ml-auto flex items-center gap-1.5 min-w-0">
+        <span className="truncate font-mono text-[12px] text-zinc-400" title={round.id}>{round.id}</span>
+        <HoverTooltip content={L("导出本轮脱敏 Trace", "Export redacted trace for this turn")}>
+          <button
+            type="button"
+            data-testid="trajectory-round-export-btn"
+            data-task-id={round.id}
+            aria-label={L("导出本轮 Trace", "Export turn trace")}
+            onClick={() => openAppDialog('export-trace', { sessionId: context.sessionId, taskId: round.id })}
+            className="grid h-6 w-6 shrink-0 place-items-center rounded text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
+          >
+            <FileDown size={12}/>
+          </button>
+        </HoverTooltip>
+      </span>
     </div>
     <div className="flex flex-col gap-2 px-2.5 py-2">
       {payload.state === 'sent' && payload.form === 'injected' ? <>
@@ -153,7 +171,10 @@ function RoundActivity({ round, context, modelLabel }: { round: RequestRound; co
   const finalEvent = useMemo<TimelineEvent | undefined>(() => finalText
     ? { id: `round-final-${round.id}`, sequence: -1, type: 'text', timestamp: round.updatedAt, data: { text: finalText, role: 'assistant' } }
     : undefined, [finalText, round.id, round.updatedAt]);
-  const missingFinal = finalEvent || round.payload.state === 'not-sent'
+  const steeredNotice = round.status === 'steered' && !finalEvent
+    ? L('该消息已不中断注入正在运行的轮次，输出与过程已合入原轮次。', 'Injected mid-turn into the active turn; output and trace continue on the host turn.')
+    : undefined;
+  const missingFinal = finalEvent || steeredNotice || round.payload.state === 'not-sent'
     ? undefined
     : activity.state === 'available' ? L("本轮没有产生最终输出。", "No final output produced in this turn.")
       // 两种缺法分开说：没有最终输出是记录里就没有，过程缺失另有原因，不能混成一句。
@@ -164,7 +185,9 @@ function RoundActivity({ round, context, modelLabel }: { round: RequestRound; co
   return <div className="border-t border-zinc-100 px-2.5 py-2">
     {finalEvent
       ? <TimelineItem event={finalEvent} final sessionId={context.sessionId} assistantLabel={modelLabel}/>
-      : missingFinal && <p className="m-0 text-[12px] text-zinc-500">{missingFinal}</p>}
+      : steeredNotice
+        ? <p className="m-0 text-[12px] text-sky-700">{steeredNotice}</p>
+        : missingFinal && <p className="m-0 text-[12px] text-zinc-500">{missingFinal}</p>}
     {recoveredFinal && <p className="m-0 mt-1 text-[12px] text-zinc-400">{L("最终输出取自本轮过程事件，记录里没有单独保存。", "Final output derived from turn events (not separately persisted).")}</p>}
     {hasProcess && <details open={process.open} className="mt-2 border-t border-zinc-100">
       <summary onClick={event => { event.preventDefault(); process.toggle(); }} className="flex cursor-pointer select-none items-center gap-1.5 py-1.5 text-[12px] font-medium text-zinc-600 outline-none transition-colors hover:text-zinc-800">

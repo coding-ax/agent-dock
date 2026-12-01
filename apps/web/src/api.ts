@@ -286,7 +286,8 @@ export type LarkAllowedUser = { openId: string; name: string };
 export type LarkTurnSyncSources = { supervision: boolean; web: boolean; schedule: boolean; maintenance: boolean };
 export type LarkTurnSyncConfig = { enabled: boolean; sources: LarkTurnSyncSources; filterSilentSchedule: boolean };
 export type LarkTurnSyncConfigInput = { enabled?: boolean; sources?: Partial<LarkTurnSyncSources>; filterSilentSchedule?: boolean };
-export type LarkBotConfig = { configured: true; appId: string; name: string; tabLabel: string; setupComplete: boolean; avatarUrl?: string; workspace?: string; webBaseUrl?: string; defaultAgentId?: string; defaultModel?: string; defaultReasoningEffort?: string; preInjectPrompt: string; listening: boolean; activeListening: boolean; groupToolsEnabled: boolean; groupToolsAllowSend: boolean; groupSessionScope: 'user' | 'chat'; pushIntervalMs: number; traceLimit?: number; hideTraceOnComplete: boolean; quietReply: boolean; turnSync: LarkTurnSyncConfig; allowedUsers: LarkAllowedUser[]; allowedUserNames?: string[]; allowedEmails: string[]; allowedBots: LarkAllowedUser[]; allowedBotNames?: string[]; peerBotsAllowed: boolean; highRiskAllowedUsers: LarkAllowedUser[]; highRiskAllowedUserNames?: string[]; highRiskAllowedEmails: string[]; highRiskPattern: string; gateEnabled: boolean; softGateEnabled: boolean; hardGateEnabled: boolean; hookTrustConfirmed: boolean };
+export type LarkQueuedSteerMode = 'mid-turn' | 'interrupt';
+export type LarkBotConfig = { configured: true; appId: string; name: string; tabLabel: string; setupComplete: boolean; avatarUrl?: string; workspace?: string; webBaseUrl?: string; defaultAgentId?: string; defaultModel?: string; defaultReasoningEffort?: string; preInjectPrompt: string; listening: boolean; activeListening: boolean; groupToolsEnabled: boolean; groupToolsAllowSend: boolean; groupSessionScope: 'user' | 'chat'; pushIntervalMs: number; traceLimit?: number; hideTraceOnComplete: boolean; quietReply: boolean; queuedSteerMode?: LarkQueuedSteerMode; queuedSteerFallbackToInterrupt?: boolean; turnSync: LarkTurnSyncConfig; allowedUsers: LarkAllowedUser[]; allowedUserNames?: string[]; allowedEmails: string[]; allowedBots: LarkAllowedUser[]; allowedBotNames?: string[]; peerBotsAllowed: boolean; highRiskAllowedUsers: LarkAllowedUser[]; highRiskAllowedUserNames?: string[]; highRiskAllowedEmails: string[]; highRiskPattern: string; gateEnabled: boolean; softGateEnabled: boolean; hardGateEnabled: boolean; hookTrustConfirmed: boolean };
 export type LarkConfig = { configured: boolean; bots: LarkBotConfig[]; listeningDisabled: boolean };
 export type LarkHookStatus = { agentId?: string; supported: boolean; installed: boolean; writable: boolean; trustRequired: boolean; hooksPath?: string; reason?: string; trustInstructions?: string };
 export type LarkBotChatItem = { chatId: string; name: string; description?: string; avatar?: string; ownerId?: string; external?: boolean; chatMode?: string; chatStatus?: string };
@@ -486,7 +487,7 @@ export type AssistantTask = {
   id: string; title: string; notes: string; doneWhen: string[]; expectMinutes?: number;
   state: AssistantTaskState; round: number; sessionId?: string; agentId?: string; cwd?: string;
   model?: string; reasoningEffort?: string;
-  plan: boolean; outcome?: 'accepted' | 'cancelled'; createdAt: string; updatedAt: string; closedAt?: string;
+  plan: boolean; adopted?: boolean; adoptedAt?: string; outcome?: 'accepted' | 'cancelled'; createdAt: string; updatedAt: string; closedAt?: string;
   /** 第一次开工 / 当前这一轮开工 / 最近一次执行结束的时间。旧服务端没有这些字段。 */
   startedAt?: string; runStartedAt?: string; completedAt?: string;
   /** 已结束各轮的执行时长之和，不含排队、验收等待和返工间隔。 */
@@ -1047,6 +1048,51 @@ export const api = {
     if (range.limit !== undefined) query.set('limit', String(range.limit));
     return json<TurnEventsPage>(`/api/sessions/${id}/turns/${encodeURIComponent(taskId)}/events?${query}`);
   },
+  /** 下载脱敏的执行 Trace（仅本地下载，绝不自动上传或发送）。 */
+  downloadSessionTrace: async (input: {
+    sessionId: string;
+    scope: 'session' | 'task';
+    taskId?: string;
+    format: 'md' | 'json';
+    lang: 'zh' | 'en';
+  }): Promise<{ blob: Blob; filename: string; schemaVersion?: string }> => {
+    const params = new URLSearchParams({
+      scope: input.scope,
+      format: input.format,
+      lang: input.lang
+    });
+    if (input.scope === 'task' && input.taskId) params.set('taskId', input.taskId);
+    const response = await fetch(`/api/sessions/${encodeURIComponent(input.sessionId)}/trace/export?${params.toString()}`, {
+      credentials: 'same-origin'
+    });
+    if (!response.ok) {
+      let message = `HTTP ${response.status}`;
+      try {
+        const body = await response.json() as { error?: { message?: string } };
+        if (body?.error?.message) message = body.error.message;
+      } catch { /* ignore non-JSON error body */ }
+      throw new Error(message);
+    }
+    const disposition = response.headers.get('content-disposition');
+    const starMatch = disposition?.match(/filename\*\s*=\s*UTF-8''([^;]+)/i);
+    const quotedMatch = disposition?.match(/filename\s*=\s*"([^"]+)"/i);
+    const bareMatch = disposition?.match(/filename\s*=\s*([^;\s]+)/i);
+    const ext = input.format === 'json' ? 'json' : 'md';
+    const fallbackName = input.scope === 'task' && input.taskId
+      ? `agent-dock-trace-${input.sessionId}-${input.taskId}.${ext}`
+      : `agent-dock-trace-${input.sessionId}.${ext}`;
+    let filename = fallbackName;
+    if (starMatch?.[1]) {
+      try { filename = decodeURIComponent(starMatch[1].trim()) || fallbackName; } catch { /* ignore */ }
+    } else if (quotedMatch?.[1]?.trim()) {
+      filename = quotedMatch[1].trim();
+    } else if (bareMatch?.[1]?.trim()) {
+      filename = bareMatch[1].trim();
+    }
+    const blob = await response.blob();
+    const schemaVersion = response.headers.get('x-agentdock-trace-schema') ?? undefined;
+    return { blob, filename, ...(schemaVersion ? { schemaVersion } : {}) };
+  },
   // quietDenied：会话 token 没有升级权限，查不到就不显示入口，不能把整页打成「访问被拒」。
   selfUpdateStatus: (refresh = false) => json<SelfUpdateStatus>(`/api/system/update${refresh ? '?refresh=1' : ''}`, undefined, true),
   startSelfUpdate: () => json<SelfUpdateStatus>('/api/system/update', { method: 'POST' }),
@@ -1069,10 +1115,14 @@ export const api = {
   setSessionTitle: (id: string, title: string | null) => json<Session>(`/api/sessions/${id}/title`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ title }) }),
   cancelQueued: (id: string, taskId: string) => json<Task>(`/api/sessions/${id}/queue/${taskId}`, { method: 'DELETE' }),
   updateQueued: (id: string, taskId: string, prompt: string) => json<Task>(`/api/sessions/${id}/queue/${taskId}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt }) }),
-  steerQueued: (id: string, taskId: string) => json<Task>(`/api/sessions/${id}/queue/${taskId}/steer`, { method: 'POST' }),
+  steerQueued: (id: string, taskId: string, options?: { mode?: 'interrupt' | 'mid-turn'; fallbackToInterrupt?: boolean }) =>
+    json<Task & { steerOutcome?: string }>(
+      `/api/sessions/${id}/queue/${taskId}/steer`,
+      options ? { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(options) } : { method: 'POST' }
+    ),
   larkConfig: () => json<LarkConfig>('/api/lark/config'),
   inspectLarkBot: (body: { appId: string; appSecret: string }) => json<{ appName: string; openId: string; avatarUrl?: string; activateStatus?: number }>('/api/lark/bot/inspect', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  saveLarkConfig: (body: { stage: 'lark' | 'agent'; originalAppId?: string; appId?: string; appSecret?: string; workspace?: string; webBaseUrl?: string; defaultAgentId?: string; defaultModel?: string; defaultReasoningEffort?: string; preInjectPrompt?: string; listening?: boolean; groupToolsEnabled?: boolean; groupToolsAllowSend?: boolean; groupSessionScope?: 'user' | 'chat'; pushIntervalMs?: number; traceLimit?: number | null; quietReply?: boolean; turnSync?: LarkTurnSyncConfigInput; allowedUsers?: LarkAllowedUser[]; allowedUserNames?: string[]; allowedEmails?: string[]; allowedBots?: LarkAllowedUser[]; allowedBotNames?: string[]; peerBotsAllowed?: boolean; highRiskAllowedUsers?: LarkAllowedUser[]; highRiskAllowedUserNames?: string[]; highRiskAllowedEmails?: string[]; highRiskPattern?: string; gateEnabled?: boolean; softGateEnabled?: boolean; hardGateEnabled?: boolean; hookTrustConfirmed?: boolean }) => json<LarkConfig>('/api/lark/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  saveLarkConfig: (body: { stage: 'lark' | 'agent'; originalAppId?: string; appId?: string; appSecret?: string; workspace?: string; webBaseUrl?: string; defaultAgentId?: string; defaultModel?: string; defaultReasoningEffort?: string; preInjectPrompt?: string; listening?: boolean; groupToolsEnabled?: boolean; groupToolsAllowSend?: boolean; groupSessionScope?: 'user' | 'chat'; pushIntervalMs?: number; traceLimit?: number | null; quietReply?: boolean; queuedSteerMode?: LarkQueuedSteerMode; queuedSteerFallbackToInterrupt?: boolean; turnSync?: LarkTurnSyncConfigInput; allowedUsers?: LarkAllowedUser[]; allowedUserNames?: string[]; allowedEmails?: string[]; allowedBots?: LarkAllowedUser[]; allowedBotNames?: string[]; peerBotsAllowed?: boolean; highRiskAllowedUsers?: LarkAllowedUser[]; highRiskAllowedUserNames?: string[]; highRiskAllowedEmails?: string[]; highRiskPattern?: string; gateEnabled?: boolean; softGateEnabled?: boolean; hardGateEnabled?: boolean; hookTrustConfirmed?: boolean }) => json<LarkConfig>('/api/lark/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   deleteLarkConfig: (appId: string) => json<LarkConfig>(`/api/lark/config/${encodeURIComponent(appId)}`, { method: 'DELETE' }),
   larkHookStatus: (appId: string) => json<LarkHookStatus>(`/api/lark/hooks/status?appId=${encodeURIComponent(appId)}`),
   installLarkHook: (appId: string, highRiskPattern: string) => json<LarkHookStatus>('/api/lark/hooks/install', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ appId, highRiskPattern }) }),
@@ -1111,6 +1161,8 @@ export const api = {
   assistantTask: (id: string) => json<{ task: AssistantTask; reviews?: AssistantReview[] }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, undefined, true),
   assistantClearMain: () => json<{ ok: boolean }>('/api/assistant/main', { method: 'DELETE' }),
   assistantStartTask: (body: { title: string; notes?: string; doneWhen: string[]; expectMinutes?: number; agentId?: string; cwd?: string; model?: string; plan?: boolean }) => json<{ task: AssistantTask }>('/api/assistant/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantAdoptSession: (body: { sessionId: string; title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number }) => json<{ task: AssistantTask; session: Session; pendingInteraction?: unknown }>('/api/assistant/tasks/adopt', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantReleaseTask: (id: string) => json<{ released: true; task: AssistantTask; sessionId: string }>(`/api/assistant/tasks/${encodeURIComponent(id)}/release`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   assistantStartPlanned: (id: string) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   assistantReviewTask: (id: string, body: { verdict: 'accepted' | 'rework' | 'needs_user' | 'cancelled'; checks?: Array<{ criterion: string; met: boolean; evidence?: string }>; note?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/review`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantCancelTask: (id: string, reason?: string) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reason }) }),
@@ -1160,6 +1212,8 @@ export const api = {
   outputPlugins: () => json<OutputPluginsCatalogSnapshot>('/api/output-plugins', undefined, true),
   saveOutputPluginsConfig: (plugins: Record<string, boolean>) => json<OutputPluginsCatalogSnapshot>('/api/output-plugins/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ plugins }) }),
   reloadOutputPlugins: () => json<OutputPluginsCatalogSnapshot>('/api/output-plugins/reload', { method: 'POST' }),
+  sessionOutputPluginInteractions: (sessionId: string) =>
+    json<{ items: Array<{ pluginId: string; instanceId: string; payload: unknown }> }>(`/api/sessions/${encodeURIComponent(sessionId)}/output-plugins/interactions`),
   interactOutputPlugin: async (
     sessionId: string,
     pluginId: string,
@@ -1167,6 +1221,7 @@ export const api = {
       instanceId: string;
       title?: string;
       answers?: AskUserQuestionAnswerItem[];
+      skip?: boolean;
       decision?: ConfirmActionDecision;
       decisionLabel?: string;
       risk?: ConfirmActionRisk;
@@ -1179,7 +1234,7 @@ export const api = {
       clientMessageId?: string;
     }
   ): Promise<
-    | { accepted: true; pluginId: string; instanceId: string; payload: unknown; task: Task & { queuedAhead?: number } }
+    | { accepted: true; skipped?: boolean; pluginId: string; instanceId: string; payload: unknown; task?: Task & { queuedAhead?: number } }
     | { alreadySubmitted: true; existing: unknown }
   > => {
     const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/output-plugins/${encodeURIComponent(pluginId)}/interact`, {
@@ -1194,7 +1249,7 @@ export const api = {
     if (!response.ok) {
       throw new Error(data?.error?.message ?? (typeof document !== 'undefined' && document.documentElement.lang === 'en-US' ? `Failed to submit interaction (HTTP ${response.status})` : `交互提交失败（HTTP ${response.status}）`));
     }
-    return data as { accepted: true; pluginId: string; instanceId: string; payload: unknown; task: Task & { queuedAhead?: number } };
+    return data as { accepted: true; skipped?: boolean; pluginId: string; instanceId: string; payload: unknown; task?: Task & { queuedAhead?: number } };
   },
   askUserQuestionConfig: () => json<{ configured: boolean; config: AskUserQuestionConfig }>('/api/ask-user-question/config', undefined, true),
   saveAskUserQuestionConfig: (body: AskUserQuestionConfig) => json<{ configured: boolean; config: AskUserQuestionConfig }>('/api/ask-user-question/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),

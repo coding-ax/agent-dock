@@ -60,6 +60,7 @@ import { HandoverDialog } from './HandoverDialog';
 import { ImportSessionDialog } from './ImportSessionDialog';
 import { ImportProjectDialog } from './ImportProjectDialog';
 import { SystemPromptDialog } from './SystemPromptDialog';
+import { TraceExportDialog } from './TraceExportDialog';
 import { ShareAppDialog } from './ShareAppDialog';
 import { useThemeSync } from './themes';
 import { useBi, useLocale, useLocaleSync, useT } from './i18n';
@@ -79,6 +80,8 @@ import { isContextMenuKeyboardEvent, shouldOpenSessionFromClick } from './sessio
 import { useToast } from './Toast';
 import { CompanionLayer } from './companion/CompanionLayer';
 import { CompanionCard, CompanionStripButton } from './companion/CompanionCard';
+import { AdoptSessionDialog, ReleaseSessionDialog } from './companion/AdoptSessionDialog';
+import { indexTasksBySession, resolveSessionAdoptState } from './companion/adopt-model';
 import { HomeStage } from './companion/HomeStage';
 import { CompanionNavProvider, useAssistantState, type CompanionNav } from './companion/useCompanion';
 import { useCompanionStore } from './companion/companion-store';
@@ -118,7 +121,7 @@ function SessionStateIndicator({ session, size = 12 }: { session: Session; size?
   return <span aria-label={sessionStateLabel(session.state, session.interruptIntent, locale)} className={`h-1.5 w-1.5 shrink-0 rounded-full ${stateTone[session.state] ?? 'bg-zinc-400'}`}/>;
 }
 
-const SessionRow = memo(function SessionRow({ session, agent, botName, parentLabel, active, unread, drag, noteOf, showAgentIcon = true, renameRequest, onSelect, onOpenContextMenu }: { session: Session; agent?: Agent; botName?: string; /** 侧边会话的父会话显示名，供 hover 卡片点出来处。 */ parentLabel?: string; active: boolean; /** 有未查看的新完成/待审批通知时展示柔和轻提示点，点击会话后自动清除。 */ unread?: UnreadSessionNotification; /** 传入即表示这一行可拖拽：项目树里用于排序，时间列表里只用于拖到副屏。 */ drag?: ItemDrag; /** 小猫（主会话）派出的侧边会话：行首叠放便签微角标，悬停提示是谁派的。 */ noteOf?: string; /** 是否在行首展示 Agent 图标（时间视图展示，项目视图同组会话由分组头承载）。 */ showAgentIcon?: boolean; /** 右键菜单发起改名的请求号。 */ renameRequest?: number; onSelect(sessionId: string): void; onOpenContextMenu(sessionId: string, point: { x: number; y: number }, anchor: HTMLElement): void }) {
+const SessionRow = memo(function SessionRow({ session, agent, botName, parentLabel, active, unread, drag, noteOf, adopted = false, showAgentIcon = true, renameRequest, onSelect, onOpenContextMenu }: { session: Session; agent?: Agent; botName?: string; /** 侧边会话的父会话显示名，供 hover 卡片点出来处。 */ parentLabel?: string; active: boolean; /** 有未查看的新完成/待审批通知时展示柔和轻提示点，点击会话后自动清除。 */ unread?: UnreadSessionNotification; /** 传入即表示这一行可拖拽：项目树里用于排序，时间列表里只用于拖到副屏。 */ drag?: ItemDrag; /** 小猫（主会话）派出或接管的便签会话：行首叠放便签微角标。 */ noteOf?: string; /** 是否由普通会话经小猫接管（纳编）绑定。 */ adopted?: boolean; /** 是否在行首展示 Agent 图标（时间视图展示，项目视图同组会话由分组头承载）。 */ showAgentIcon?: boolean; /** 右键菜单发起改名的请求号。 */ renameRequest?: number; onSelect(sessionId: string): void; onOpenContextMenu(sessionId: string, point: { x: number; y: number }, anchor: HTMLElement): void }) {
   const locale = useLocale();
   const L = useBi();
   const agentName = agent?.name ?? session.agentId;
@@ -200,7 +203,7 @@ const SessionRow = memo(function SessionRow({ session, agent, botName, parentLab
     {...(drag?.props ?? {})}
     className={`group relative flex h-[34px] w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-left transition-[color,background-color,opacity] duration-150 ${active ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-700 hover:bg-zinc-100/60'} ${drag?.dragging ? 'opacity-40' : ''} ${drag?.over ? 'ring-1 ring-zinc-300' : ''}`}
   >
-    <SessionRowLeadingIcons session={session} agent={agent} noteOf={noteOf} showAgentIcon={showAgentIcon} active={active}/>
+    <SessionRowLeadingIcons session={session} agent={agent} noteOf={noteOf} adopted={adopted} showAgentIcon={showAgentIcon} active={active}/>
     {/* 行内不再放任何操作图标：重命名和归档都收进右键/长按菜单，避免 hover 时堆一排按钮。 */}
     <SessionTitleEditor session={session} label={primary} nameClassName="min-w-0 flex-1 truncate text-[14px]" editRequest={renameRequest}/>
     {session.pinnedAt && <Pin key="pinned" size={11} aria-label={L('已置顶', 'Pinned')} className="ui-icon-pop shrink-0 fill-current text-amber-500"/>}
@@ -219,6 +222,7 @@ const SessionRow = memo(function SessionRow({ session, agent, botName, parentLab
   && prev.active === next.active
   && prev.unread === next.unread
   && prev.noteOf === next.noteOf
+  && prev.adopted === next.adopted
   && prev.showAgentIcon === next.showAgentIcon
   && prev.renameRequest === next.renameRequest
   && prev.drag?.dragging === next.drag?.dragging
@@ -266,6 +270,8 @@ export default function App() {
   const projects = useQuery({ queryKey: ['projects'], queryFn: api.projects, enabled: !webDenied, refetchInterval: webDenied ? false : 30_000 });
   const taskRecoveryConfigQuery = useQuery({ queryKey: ['task-recovery-config'], queryFn: api.taskRecoveryConfig, enabled: !webDenied, staleTime: 30_000, refetchOnWindowFocus: false });
   const mainSessionId = assistantState.data?.mainSessionId ?? undefined;
+  const taskBySessionId = useMemo(() => indexTasksBySession(assistantState.data?.tasks), [assistantState.data?.tasks]);
+  const [releaseTarget, setReleaseTarget] = useState<{ sessionId: string }>();
   const buildRightPaneTab = useMemoizedFn((primary: string, right?: ParsedRight): PaneTab | undefined => {
     if (!right) return undefined;
     if (right.kind === 'session') {
@@ -875,9 +881,12 @@ export default function App() {
     // 侧边会话的父标题在这儿查好再传下去，卡片自己不去翻会话列表（它只是展示层）。
     // 父会话被归档或不在当前筛选里就查不到，卡片会降级成不带出处。
     const parent = session.sourceId ? sortedSessions.find(item => item.id === session.sourceId) : undefined;
-    // 交接后，前几代小猫派出的侧边会话仍是这只猫家的便签。
-    const noteOf = mainSessionId && isLineageSource(session.sourceId, mainSessionId, assistantState.data?.lifecycle?.ancestorSessionIds) && sideChatParentId(session) ? assistantState.data?.companion?.name ?? L('小猫', 'Kitten') : undefined;
-    return <SessionRow key={session.id} session={session} drag={drag} noteOf={noteOf} showAgentIcon={options?.showAgentIcon ?? true} agent={agents.data?.find(item => item.id === session.agentId)} botName={larkConfig.data?.bots.find(bot => session.sourceId?.startsWith(`${bot.appId}:`))?.name} parentLabel={parent ? sessionLabel(parent, agents.data?.find(item => item.id === parent.agentId)?.name) : undefined} active={primarySessionId === session.id || tabs.some(tab => (tab.kind === 'session' || tab.kind === 'side-chat') && tab.sessionId === session.id)} unread={localNotifyPrefs.sidebarUnreadDot ? unreadBySession[session.id] : undefined} renameRequest={renameRequest?.sessionId === session.id ? renameRequest.nonce : undefined} onSelect={selectSession} onOpenContextMenu={handleSessionContextMenu}/>;
+    // 派出的便签与无损纳编的普通会话统一按 assistant_tasks 识别；交接后前代猫的便签仍留在 tasks 中。
+    const boundTask = taskBySessionId.get(session.id);
+    const noteOf = mainSessionId && (boundTask || (!assistantState.isSuccess && isLineageSource(session.sourceId, mainSessionId, assistantState.data?.lifecycle?.ancestorSessionIds) && sideChatParentId(session)))
+      ? assistantState.data?.companion?.name ?? L('小猫', 'Kitten')
+      : undefined;
+    return <SessionRow key={session.id} session={session} drag={drag} noteOf={noteOf} adopted={Boolean(boundTask?.adopted)} showAgentIcon={options?.showAgentIcon ?? true} agent={agents.data?.find(item => item.id === session.agentId)} botName={larkConfig.data?.bots.find(bot => session.sourceId?.startsWith(`${bot.appId}:`))?.name} parentLabel={parent ? sessionLabel(parent, agents.data?.find(item => item.id === parent.agentId)?.name) : undefined} active={primarySessionId === session.id || tabs.some(tab => (tab.kind === 'session' || tab.kind === 'side-chat') && tab.sessionId === session.id)} unread={localNotifyPrefs.sidebarUnreadDot ? unreadBySession[session.id] : undefined} renameRequest={renameRequest?.sessionId === session.id ? renameRequest.nonce : undefined} onSelect={selectSession} onOpenContextMenu={handleSessionContextMenu}/>;
   };
   // TooltipProvider 必须挂在根部：Radix 用它统一管理「同一时刻只显示一个提示」与交错延迟。
   return <TooltipProvider><CompanionNavProvider value={companionNav}><div ref={shellRef} className="ui-shell relative flex h-full overflow-hidden bg-canvas font-sans text-zinc-900">
@@ -1114,16 +1123,32 @@ export default function App() {
     {sessionMenu && (() => {
       const session = sortedSessions.find(item => item.id === sessionMenu.sessionId);
       if (!session) return null;
+      const adoptState = resolveSessionAdoptState({
+        session,
+        mainSessionId,
+        ancestorSessionIds: assistantState.data?.lifecycle?.ancestorSessionIds,
+        companionName: assistantState.data?.companion?.name,
+        task: taskBySessionId.get(session.id)
+      });
       return <SessionContextMenu
         session={session}
         agentName={agents.data?.find(agent => agent.id === session.agentId)?.name}
         point={sessionMenu.point}
         origin={window.location.origin}
         anchor={sessionMenu.anchor}
+        adoptState={{
+          canAdopt: adoptState.canAdopt,
+          canRelease: adoptState.canRelease,
+          companionName: adoptState.companionName,
+          ...(adoptState.task ? { taskId: adoptState.task.id } : {})
+        }}
         onClose={() => setSessionMenu(undefined)}
         onRename={() => { setSessionMenu(undefined); setRenameRequest(current => ({ sessionId: session.id, nonce: (current?.nonce ?? 0) + 1 })); }}
         onArchive={() => { setSessionMenu(undefined); quickArchiveController.open(session.id); }}
         onTogglePin={() => { setSessionMenu(undefined); toggleSessionPin.mutate({ id: session.id, pinned: !session.pinnedAt }); }}
+        onAdopt={() => { setSessionMenu(undefined); openAppDialog('adopt-session', { sessionId: session.id }); }}
+        onViewNote={() => { setSessionMenu(undefined); if (adoptState.task) useCompanionStore.getState().openDrawer({ highlight: adoptState.task.id }); }}
+        onRelease={() => { setSessionMenu(undefined); setReleaseTarget({ sessionId: session.id }); }}
         onNotice={text => copyToast.show(text, 'success')}
       />;
     })()}
@@ -1174,9 +1199,35 @@ export default function App() {
           const session = sessionId ? sortedSessions.find(item => item.id === sessionId) : undefined;
           return session ? <HandoverDialog session={session} agent={agents.data?.find(item => item.id === session.agentId)} onClose={closeAppDialog}/> : null;
         },
+        'adopt-session': sessionId => {
+          const session = sessionId ? sortedSessions.find(item => item.id === sessionId) : undefined;
+          return session ? (
+            <AdoptSessionDialog
+              session={session}
+              agent={agents.data?.find(item => item.id === session.agentId)}
+              onClose={closeAppDialog}
+              onAdopted={task => {
+                const name = assistantState.data?.companion?.name ?? L('小猫', 'Companion');
+                copyToast.show(L(`已将「${task.title}」交给${name}接管`, `Handed "${task.title}" over to ${name}`), 'success');
+              }}
+            />
+          ) : null;
+        },
         'system-prompt': sessionId => {
           const session = sessionId ? sortedSessions.find(item => item.id === sessionId) : undefined;
           return session?.systemPrompt ? <SystemPromptDialog session={session} onClose={closeAppDialog}/> : null;
+        },
+        'export-trace': (sessionId, dialogState) => {
+          const session = sessionId ? sortedSessions.find(item => item.id === sessionId) : undefined;
+          return session ? (
+            <TraceExportDialog
+              session={session}
+              agent={agents.data?.find(item => item.id === session.agentId)}
+              initialTaskId={dialogState?.taskId}
+              onClose={closeAppDialog}
+              onDownloaded={filename => copyToast.show(L(`已导出脱敏 Trace：${filename}`, `Exported redacted trace: ${filename}`), 'success')}
+            />
+          ) : null;
         },
         share: <ShareAppDialog onClose={closeAppDialog}/>,
         archived: <ArchivedSessionsDialog sessions={archivedSessions} agents={agents.data ?? []} mainSessionId={mainSessionId} onClose={closeAppDialog} onOpenSession={id => { closeAppDialog(); selectSession(id); }}/>,
@@ -1209,6 +1260,21 @@ export default function App() {
         onCancel={() => quickArchiveController.cancel()}
         onConfirm={() => void quickArchiveController.confirm()}
       />;
+    })()}
+    {(() => {
+      const target = releaseTarget ? sortedSessions.find(session => session.id === releaseTarget.sessionId) : undefined;
+      const task = target ? taskBySessionId.get(target.id) : undefined;
+      const targetName = target ? sessionLabel(target, agents.data?.find(agent => agent.id === target.agentId)?.name) : L('该会话', 'this session');
+      return (
+        <ReleaseSessionDialog
+          open={Boolean(releaseTarget && task)}
+          task={task}
+          sessionTitle={targetName}
+          companionName={assistantState.data?.companion?.name ?? L('小猫', 'Companion')}
+          onClose={() => setReleaseTarget(undefined)}
+          onReleased={() => copyToast.show(L('已解除小猫接管，回归普通会话', 'Released from companion — returned to normal session'), 'success')}
+        />
+      );
     })()}
     <ExitGate open={Boolean(agentPicker)} ms={150}>{agentPicker && <AgentPickerMenu cwd={agentPicker.cwd} top={agentPicker.top} left={agentPicker.left} agents={agents.data ?? []} creatingPair={creatingPair} onSelect={agentId => quickCreate.mutate({ agentId, cwd: agentPicker.cwd })} onClose={() => setAgentPicker(null)}/>}</ExitGate>
     <CompanionLayer view={companionView}/>
