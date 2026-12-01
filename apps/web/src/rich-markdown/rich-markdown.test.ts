@@ -104,6 +104,28 @@ describe('inline micro-typography: ==highlight==, <mark>, <kbd>, rounded task ch
     expect(html).toContain('class="ui-md-checkbox" data-checked="true"');
     expect(html).toContain('class="ui-md-checkbox" data-checked="false"');
   });
+
+  it('keeps long <kbd>, callout titles, step titles, and oversized inline math bounded against horizontal overflow', () => {
+    const richCss = readFileSync(join(richDir, 'rich-markdown.css'), 'utf8');
+    const kbdRule = /\.ui-md-kbd\s*\{[^}]*\}/.exec(richCss)?.[0] ?? '';
+    expect(kbdRule).toContain('overflow-wrap: anywhere');
+    expect(kbdRule).toMatch(/max-width:\s*calc\(100%\s*-\s*0\.24em\)/);
+    expect(kbdRule).not.toMatch(/white-space:\s*nowrap/);
+
+    const calloutTitleRule = /\.ui-rich-callout-title\s*\{[^}]*\}/.exec(richCss)?.[0] ?? '';
+    expect(calloutTitleRule).toContain('min-width: 0');
+    expect(calloutTitleRule).toContain('overflow-wrap: anywhere');
+
+    const stepTitleRule = /\.ui-rich-step-title\s*\{[^}]*\}/.exec(richCss)?.[0] ?? '';
+    expect(stepTitleRule).toContain('overflow-wrap: anywhere');
+
+    const mathScrollRule = /\.ui-rich-math-inline\[data-math-scroll="true"\]\s*\{[^}]*\}/.exec(richCss)?.[0] ?? '';
+    expect(mathScrollRule).toContain('max-width: 100%');
+    expect(mathScrollRule).toContain('overflow-x: auto');
+
+    const mathFallbackRule = /\.ui-rich-math-fallback\s*\{[^}]*\}/.exec(richCss)?.[0] ?? '';
+    expect(mathFallbackRule).toContain('overflow-wrap: anywhere');
+  });
 });
 
 describe('metrics KPI bar & steps stepper blocks', () => {
