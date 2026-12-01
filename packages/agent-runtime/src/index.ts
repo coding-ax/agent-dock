@@ -1,11 +1,11 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
-import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectRecord, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionInterruptIntent, SessionUsageDetail, StartSessionInput, TaskRecord, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
+import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectRecord, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionInterruptIntent, SessionUsageDetail, StartSessionInput, SteerQueuedOptions, SteerQueuedOutcome, TaskRecord, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
 import { basename } from 'node:path';
 import { resolveProjectPath } from './project-path.js';
 import { ACPX_DEFERRED_WAIT_CORRECTION_PROMPT, agentConfigSchema, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, EXECUTION_ENGINE_CONFIG_KEY, isAgentAuthErrorText, isDeferredAsyncWaitText, isExecutionEngineId, makeId, mergeSessionOutputPluginsPatch, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, resolveEffectiveEngine, resolveEngineCapabilities, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
 export type { AgentConfig };
-import { AcpxAdapter, describeAcpError, wrapAgentForSsh, type NormalizedDriverEvent } from '@agent-dock/agent-dock-acp-client';
+import { AcpxAdapter, describeAcpError, wrapAgentForSsh, type AcpSteerResult, type NormalizedDriverEvent } from '@agent-dock/agent-dock-acp-client';
 import { HerdrSocketClient, resolveHerdrSocketPath } from '@agent-dock/agent-dock-herder-client';
 import { JsonlTransport, PipeTransport, probeAgent, PtyTransport, type ProbeMatrix } from '@agent-dock/agent-dock-transports';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -72,12 +72,27 @@ export function correlateToolCalls(events: Array<NormalizedDriverEvent | undefin
   return calls;
 }
 
+function sameToolRiskPolicy(a?: ToolRiskPolicy, b?: ToolRiskPolicy): boolean {
+  const aEnabled = Boolean(a?.enabled);
+  const bEnabled = Boolean(b?.enabled);
+  if (!aEnabled && !bEnabled) return true;
+  if (aEnabled !== bEnabled) return false;
+  return (
+    Boolean(a?.authorized) === Boolean(b?.authorized)
+    && (a?.pattern ?? '') === (b?.pattern ?? '')
+    && (a?.actorEmail ?? '') === (b?.actorEmail ?? '')
+  );
+}
+
 export interface AgentDriver {
   start(): Promise<void>;
   send(prompt: string): Promise<void>;
   interrupt(): Promise<void>;
   resume(): Promise<void>;
   stop(options?: { discardSession?: boolean }): Promise<void>;
+  supportsMidTurnSteering?(): boolean | undefined;
+  steerMidTurn?(prompt: string): Promise<AcpSteerResult>;
+  steer?(prompt: string): Promise<boolean>;
   resolvePermission?(id: string, approved: boolean): Promise<boolean>;
   sendKeys?(keys: string[]): Promise<void>;
   getEngineMeta?(): SessionEngineMeta;
@@ -89,6 +104,11 @@ export interface AgentDriver {
 }
 
 type DriverFactory = (agent: AgentConfig, protocol: 'acp' | 'jsonl' | 'pipe' | 'pty', onEvent: (e: RuntimeDriverEvent) => void, onExit: (code: number | null) => void, sessionId: string, options?: { resumeSessionId?: string }) => AgentDriver;
+
+export interface CreateSystemPromptContext {
+  /** 调用方是否在 `runtime.start()` 时显式传入了 `systemPrompt`（如主会话、侧边会话、路由会话）。 */
+  hasExplicitSystemPrompt?: boolean;
+}
 
 export interface RuntimeOptions {
   acpxCommand?: string;
@@ -104,7 +124,7 @@ export interface RuntimeOptions {
   streamCoalesce?: { maxBytes?: number; maxDelayMs?: number };
   sessionEnvironment?: (session: Session) => Record<string, string>;
   /** 创建会话时确定一次，并作为持久 ACP / Herdr session 的 system prompt 保存。 */
-  createSystemPrompt?: (session: Session) => string | undefined | Promise<string | undefined>;
+  createSystemPrompt?: (session: Session, context?: CreateSystemPromptContext) => string | undefined | Promise<string | undefined>;
   sessionPrompt?: (session: Session, prompt: string, origin?: string) => string | Promise<string>;
 }
 
@@ -200,6 +220,7 @@ export class AgentDockRuntime {
   private readonly drivers = new Map<string, AgentDriver>();
   private readonly activeTurns = new Set<string>();
   private readonly activeTasks = new Map<string, TaskRecord>();
+  private readonly activeRiskPolicies = new Map<string, ToolRiskPolicy | undefined>();
   private readonly turnStartedAt = new Map<string, number>();
   private readonly interruptedTurns = new Set<string>();
   private readonly hardInterrupts = new Set<string>();
@@ -207,6 +228,7 @@ export class AgentDockRuntime {
   private readonly queues = new Map<string, TaskRecord[]>();
   private readonly queuedAgentPrompts = new Map<string, string>();
   private readonly queuedRiskPolicies = new Map<string, ToolRiskPolicy>();
+  private readonly inFlightSteers = new Map<string, { sessionId: string; task: TaskRecord; promise: Promise<unknown>; cancelledByStop: boolean; cancel: () => Promise<void> }>();
   private readonly queueRuns = new Map<string, Promise<void>>();
   private readonly syncingSessions = new Set<string>();
   private readonly sequences = new Map<string, number>();
@@ -377,14 +399,29 @@ export class AgentDockRuntime {
   private enrichSessionCapabilities(session: Session): Session {
     const engine: ExecutionEngineId = isExecutionEngineId(session.engine) ? session.engine : DEFAULT_EXECUTION_ENGINE;
     const engineImpl = this.engineRegistry.get(engine);
-    const engineCapabilities: EngineCapabilities = engineImpl
+    const baseCapabilities: EngineCapabilities = engineImpl
       ? engineImpl.resolveCapabilities(session.engineMeta, session.agentId)
       : resolveEngineCapabilities(engine, session.engineMeta, { agentId: session.agentId });
+    const liveMidTurnSteering = engine === 'herder'
+      ? false
+      : this.drivers.get(session.id)?.supportsMidTurnSteering?.();
+    const engineCapabilities: EngineCapabilities = typeof liveMidTurnSteering === 'boolean'
+      ? { ...baseCapabilities, midTurnSteering: liveMidTurnSteering }
+      : baseCapabilities;
     return {
       ...session,
       engine,
       engineCapabilities
     };
+  }
+
+  /** 返回当前会话已加载驱动是否明确支持原生不中断轮中引导（`_session/steering`）。 */
+  supportsMidTurnSteering(id: string): boolean | undefined {
+    const driver = this.drivers.get(id);
+    if (!driver) return undefined;
+    if (typeof driver.supportsMidTurnSteering === 'function') return driver.supportsMidTurnSteering();
+    if (typeof driver.steerMidTurn === 'function' || typeof driver.steer === 'function') return true;
+    return false;
   }
 
   private createDriverForSession(
@@ -1308,8 +1345,13 @@ export class AgentDockRuntime {
       updatedAt: now(),
       systemPrompt: configured.systemPrompt
     };
-    // 显式传入的 systemPrompt 优先：主会话/侧边会话要写自己的提示词，不能被默认种子覆盖。
-    if (!input.systemPrompt && this.options.createSystemPrompt) session.systemPrompt = await this.options.createSystemPrompt(session);
+    // 统一经由 createSystemPrompt 拼装（附带 hasExplicitSystemPrompt 标记）：
+    // 主会话等显式传入 systemPrompt 的交互会话可按需常驻运行时与已启用的输出插件协议，
+    // 非交互专用会话（router / lark-avatar 等）由回调按需返回原值或 undefined 保留调用方提示词。
+    if (this.options.createSystemPrompt) {
+      const resolved = await this.options.createSystemPrompt(session, { hasExplicitSystemPrompt: Boolean(input.systemPrompt) });
+      if (resolved !== undefined) session.systemPrompt = resolved;
+    }
     await this.repos.projects.ensure(session.cwd);
     await this.repos.sessions.save(session);
     // 导入历史必须先于任何状态事件落库：时间线按 sequence 排序，先写历史才能让「过去」
@@ -1423,6 +1465,7 @@ export class AgentDockRuntime {
     if (this.activeTurns.has(id)) throw new RuntimeError('TURN_IN_PROGRESS', 'Wait for the current response to finish', 409);
     this.activeTurns.add(id);
     this.activeTasks.set(id, task);
+    this.activeRiskPolicies.set(id, riskPolicy);
     const startedAt = Date.now();
     this.turnStartedAt.set(id, startedAt);
     this.touch(id);
@@ -1581,7 +1624,7 @@ export class AgentDockRuntime {
       // 删掉只是让晚到的调用退回按锚点精确查边界——多一次扫描，但答案不会错。
       this.turnAnchors.delete(task.id);
       this.driverStopReasons.delete(id);
-      this.interruptedTurns.delete(id); this.activeTurns.delete(id); this.activeTasks.delete(id); this.turnStartedAt.delete(id); this.touch(id);
+      this.interruptedTurns.delete(id); this.activeTurns.delete(id); this.activeTasks.delete(id); this.activeRiskPolicies.delete(id); this.turnStartedAt.delete(id); this.touch(id);
       for (const resolve of this.turnWaiters.get(id) ?? []) resolve();
       this.turnWaiters.delete(id);
       if (!hardInterrupted && !this.shuttingDown) this.scheduleQueue(id);
@@ -1785,9 +1828,11 @@ export class AgentDockRuntime {
     return task;
   }
 
-  async steerQueued(id: string, taskId: string) {
-    const { session } = await this.active(id);
-    if (['stopped', 'failed'].includes(session.state)) throw new RuntimeError('INVALID_STATE', `Cannot steer while session is ${session.state}`, 409);
+  private async promoteQueuedTaskWithInterrupt(
+    id: string,
+    taskId: string,
+    outcome: Extract<SteerQueuedOutcome, 'promoted' | 'fallback_interrupt'> = 'promoted'
+  ): Promise<TaskRecord & { steerOutcome: SteerQueuedOutcome }> {
     const queue = this.queues.get(id) ?? [];
     const index = queue.findIndex(task => task.id === taskId);
     if (index < 0) throw new RuntimeError('QUEUED_TASK_NOT_FOUND', `Unknown queued task: ${taskId}`, 404);
@@ -1799,7 +1844,165 @@ export class AgentDockRuntime {
     } finally {
       this.scheduleQueue(id);
     }
-    return task!;
+    return { ...task!, steerOutcome: outcome };
+  }
+
+  async steerQueued(id: string, taskId: string, options?: SteerQueuedOptions): Promise<TaskRecord & { steerOutcome?: SteerQueuedOutcome }> {
+    const { session, driver } = await this.active(id);
+    if (['stopped', 'failed'].includes(session.state)) throw new RuntimeError('INVALID_STATE', `Cannot steer while session is ${session.state}`, 409);
+    if (this.inFlightSteers.has(taskId)) {
+      throw new RuntimeError('STEERING_IN_PROGRESS', `Task is already being steered: ${taskId}`, 409);
+    }
+    const queue = this.queues.get(id) ?? [];
+    const index = queue.findIndex(task => task.id === taskId);
+    if (index < 0) throw new RuntimeError('QUEUED_TASK_NOT_FOUND', `Unknown queued task: ${taskId}`, 404);
+
+    const mode = options?.mode ?? 'interrupt';
+    if (mode !== 'mid-turn') {
+      return this.promoteQueuedTaskWithInterrupt(id, taskId, 'promoted');
+    }
+
+    const fallbackToInterrupt = options?.fallbackToInterrupt === true;
+    // 当前无运行中轮次（例如原轮次刚结束）：无需打断，直接置顶排空执行即可。
+    if (!this.activeTurns.has(id)) {
+      const [task] = queue.splice(index, 1);
+      queue.unshift(task!);
+      this.queues.set(id, queue);
+      this.scheduleQueue(id);
+      return { ...task!, steerOutcome: 'promoted' };
+    }
+
+    // 工具风险策略守卫：排队任务与当前运行轮次的风控策略不一致时，严禁注入绕过权限门禁。
+    const activePolicy = this.activeRiskPolicies.get(id);
+    const queuedPolicy = this.queuedRiskPolicies.get(taskId);
+    if (!sameToolRiskPolicy(activePolicy, queuedPolicy)) {
+      if (fallbackToInterrupt) return this.promoteQueuedTaskWithInterrupt(id, taskId, 'fallback_interrupt');
+      throw new RuntimeError('STEERING_RISK_POLICY', 'Queued task tool risk policy does not match the active turn', 409);
+    }
+
+    // 能力检查：Herdr 引擎或未实现/明确声明不支持 _session/steering 的驱动安全拒绝，绝不意外打断。
+    const hasSteerFn = Boolean(driver && (typeof driver.steerMidTurn === 'function' || typeof driver.steer === 'function'));
+    const driverSupports = driver?.supportsMidTurnSteering?.();
+    if (session.engine === 'herder' || !hasSteerFn || driverSupports === false) {
+      if (fallbackToInterrupt) return this.promoteQueuedTaskWithInterrupt(id, taskId, 'fallback_interrupt');
+      throw new RuntimeError('STEERING_UNSUPPORTED', 'Current agent or execution engine does not support native mid-turn steering', 409);
+    }
+
+    const [task] = queue.splice(index, 1);
+    if (!queue.length) this.queues.delete(id);
+    const agentPrompt = this.queuedAgentPrompts.get(taskId) ?? task!.prompt;
+    const riskPolicy = this.queuedRiskPolicies.get(taskId);
+    this.queuedAgentPrompts.delete(taskId);
+    this.queuedRiskPolicies.delete(taskId);
+    const activeTaskId = this.activeTasks.get(id)?.id;
+
+    let cancelPromise: Promise<void> | undefined;
+    const steerEntry: {
+      sessionId: string;
+      task: TaskRecord;
+      promise: Promise<unknown>;
+      cancelledByStop: boolean;
+      cancel: () => Promise<void>;
+    } = {
+      sessionId: id,
+      task: task!,
+      promise: Promise.resolve(),
+      cancelledByStop: false,
+      cancel: () => {
+        if (task!.status === 'steered' || task!.status === 'cancelled') return Promise.resolve();
+        if (!cancelPromise) {
+          cancelPromise = this.saveTask(task!, 'cancelled').catch(() => undefined);
+        }
+        return cancelPromise;
+      }
+    };
+
+    const restoreOrCancel = async (position: 'front' | 'original'): Promise<'queued' | 'cancelled'> => {
+      if (this.shuttingDown || steerEntry.cancelledByStop) {
+        await steerEntry.cancel();
+        return 'cancelled';
+      }
+      const latestSession = await this.repos.sessions.get(id).catch(() => undefined);
+      if (!latestSession || latestSession.archivedAt || ['stopped', 'failed'].includes(latestSession.state)) {
+        await steerEntry.cancel();
+        return 'cancelled';
+      }
+      const currentQueue = this.queues.get(id) ?? [];
+      if (position === 'front') currentQueue.unshift(task!);
+      else currentQueue.splice(Math.min(index, currentQueue.length), 0, task!);
+      this.queues.set(id, currentQueue);
+      if (agentPrompt !== task!.prompt) this.queuedAgentPrompts.set(taskId, agentPrompt);
+      if (riskPolicy) this.queuedRiskPolicies.set(taskId, riskPolicy);
+      return 'queued';
+    };
+
+    this.inFlightSteers.set(taskId, steerEntry);
+    const runSteer = (async (): Promise<TaskRecord & { steerOutcome?: SteerQueuedOutcome }> => {
+      let result: AcpSteerResult;
+      try {
+        if (typeof driver!.steerMidTurn === 'function') {
+          result = await driver!.steerMidTurn(agentPrompt);
+        } else {
+          const injected = await driver!.steer!(agentPrompt);
+          result = injected ? { outcome: 'injected' } : { outcome: 'idle' };
+        }
+      } catch (error) {
+        if (steerEntry.cancelledByStop || this.shuttingDown) {
+          await steerEntry.cancel();
+          return { ...task! };
+        }
+        const restored = await restoreOrCancel('original');
+        if (restored === 'queued') this.scheduleQueue(id);
+        throw error;
+      }
+
+      if (steerEntry.cancelledByStop || this.shuttingDown) {
+        await steerEntry.cancel();
+        return { ...task! };
+      }
+
+      if (result.outcome === 'injected') {
+        task!.sentPrompt = agentPrompt;
+        await this.saveTask(task!, 'steered');
+        // 写入不带 taskId 的 user 文本事件（使用 steeredTaskId + targetTaskId）：
+        // 1) 不截断原运行轮次的 SQLite turnRange / listTurns 与飞书 eventsForRuntimeTask；
+        // 2) Web 时间线可直接展示已注入的引导内容，并避免重复生成合成气泡。
+        await this.emit(id, 'text', {
+          text: task!.prompt,
+          role: 'user',
+          steeredTaskId: task!.id,
+          steered: true,
+          ...(activeTaskId ? { targetTaskId: activeTaskId } : {}),
+          ...(task!.origin ? { origin: task!.origin } : {})
+        });
+        return { ...task!, steerOutcome: 'injected' };
+      }
+
+      if (result.outcome === 'unsupported') {
+        const restored = await restoreOrCancel('original');
+        if (restored === 'cancelled') {
+          return { ...task! };
+        }
+        if (fallbackToInterrupt) return this.promoteQueuedTaskWithInterrupt(id, taskId, 'fallback_interrupt');
+        this.scheduleQueue(id);
+        throw new RuntimeError('STEERING_UNSUPPORTED', result.reason || 'Current agent does not support native mid-turn steering', 409);
+      }
+
+      // outcome === 'idle'（注入前原轮次已自然结束或变更）：无损退回队首并立即调度执行，不丢消息。
+      const restored = await restoreOrCancel('front');
+      if (restored === 'cancelled') return { ...task! };
+      this.scheduleQueue(id);
+      return { ...task!, steerOutcome: 'requeued' };
+    })();
+
+    steerEntry.promise = runSteer;
+    try {
+      return await runSteer;
+    } finally {
+      if (this.inFlightSteers.get(taskId) === steerEntry) {
+        this.inFlightSteers.delete(taskId);
+      }
+    }
   }
 
   async updateQueued(id: string, taskId: string, prompt: string, agentPrompt?: string) {
@@ -2044,7 +2247,8 @@ export class AgentDockRuntime {
     try {
       await this.saveState(session, 'interrupting');
       try {
-        await driver.stop({ discardSession: true });
+        // 仅停止当前活跃驱动；重连必须恢复既有持久化会话上下文，不能丢弃会话状态。
+        await driver.stop();
       } catch {
         // 旧驱动可能已退出或会话文件已回收；仍需等当前轮次退出并清掉 hardInterrupts，
         // 否则后续队列会被永久锁死。
@@ -2088,10 +2292,15 @@ export class AgentDockRuntime {
     const { session, driver } = await this.active(id);
     this.hardInterrupts.add(id);
     if (this.activeTurns.has(id)) this.interruptedTurns.add(id);
+    const stoppingSteers = [...this.inFlightSteers.values()].filter(entry => entry.sessionId === id);
+    for (const entry of stoppingSteers) entry.cancelledByStop = true;
     try {
       try { await driver?.stop(); }
       catch { /* 驱动可能已退出或记录已被回收，继续收尾队列与状态。 */ }
       await this.waitForTurn(id);
+      for (const entry of stoppingSteers) {
+        await entry.cancel();
+      }
       await this.cancelSessionQueue(id);
     } finally {
       this.releaseSessionMemory(id);
@@ -2189,6 +2398,7 @@ export class AgentDockRuntime {
     this.sequences.delete(sessionId);
     this.lastActivity.delete(sessionId);
     this.activeTasks.delete(sessionId);
+    this.activeRiskPolicies.delete(sessionId);
     this.turnStartedAt.delete(sessionId);
     this.interruptedTurns.delete(sessionId);
     this.hardInterrupts.delete(sessionId);
@@ -2202,6 +2412,9 @@ export class AgentDockRuntime {
     }
     this.queues.delete(sessionId);
     this.queueRuns.delete(sessionId);
+    for (const [taskId, entry] of this.inFlightSteers.entries()) {
+      if (entry.sessionId === sessionId) this.inFlightSteers.delete(taskId);
+    }
     for (const resolve of this.turnWaiters.get(sessionId) ?? []) resolve();
     this.turnWaiters.delete(sessionId);
     for (const key of this.permissions.keys()) if (key.startsWith(`${sessionId}:`)) this.permissions.delete(key);
@@ -2212,7 +2425,7 @@ export class AgentDockRuntime {
     const defaultTimeout = this.options.driverIdleTimeoutMs ?? 6 * 60 * 60_000;
     const agentsById = new Map((await this.repos.agents.list()).map(agent => [agent.id, agent]));
     for (const [sessionId, driver] of [...this.drivers.entries()]) {
-      if (this.activeTurns.has(sessionId) || this.hasQueuedTasks(sessionId) || this.queueRuns.has(sessionId)) continue;
+      if (this.activeTurns.has(sessionId) || this.hasQueuedTasks(sessionId) || this.queueRuns.has(sessionId) || [...this.inFlightSteers.values()].some(entry => entry.sessionId === sessionId)) continue;
       const session = await this.repos.sessions.get(sessionId);
       if (!session || !['idle', 'completed', 'interrupted'].includes(session.state)) continue;
       const timeout = agentsById.get(session.agentId)?.idleTimeoutMs ?? defaultTimeout;
@@ -2244,26 +2457,31 @@ export class AgentDockRuntime {
     this.shuttingDown = true;
     if (this.cleanupTimer) clearInterval(this.cleanupTimer);
     await this.cleanupRun;
+    const shutdownSteers = [...this.inFlightSteers.values()];
+    for (const entry of shutdownSteers) entry.cancelledByStop = true;
     const drivers = [...this.drivers.values()];
     this.drivers.clear();
     await Promise.allSettled(drivers.map(driver => driver.stop()));
     const activeTurnWaits = [...this.activeTurns].map(sessionId => this.waitForTurn(sessionId));
-    if (activeTurnWaits.length) {
+    const activeSteerWaits = shutdownSteers.map(entry => entry.promise);
+    const pendingShutdownWaits = [...activeTurnWaits, ...activeSteerWaits];
+    if (pendingShutdownWaits.length) {
       let waitTimer: NodeJS.Timeout | undefined;
       try {
         await Promise.race([
-          Promise.allSettled(activeTurnWaits),
+          Promise.allSettled(pendingShutdownWaits),
           new Promise<void>(resolve => { waitTimer = setTimeout(resolve, 2_000); waitTimer.unref?.(); })
         ]);
       } finally {
         if (waitTimer) clearTimeout(waitTimer);
       }
     }
+    await Promise.allSettled(shutdownSteers.map(entry => entry.cancel()));
     await Promise.allSettled(this.queueRuns.values());
     await Promise.allSettled(this.driverEventChains.values());
     await this.streamCoalescer.flushAll();
     await Promise.allSettled(this.persistChains.values());
-    this.sequences.clear(); this.permissions.clear(); this.lastActivity.clear(); this.activeTurns.clear(); this.activeTasks.clear(); this.turnStartedAt.clear(); this.interruptedTurns.clear(); this.hardInterrupts.clear(); this.driverEventChains.clear(); this.driverEventErrors.clear(); this.openToolCalls.clear();
+    this.sequences.clear(); this.permissions.clear(); this.lastActivity.clear(); this.activeTurns.clear(); this.activeTasks.clear(); this.activeRiskPolicies.clear(); this.inFlightSteers.clear(); this.turnStartedAt.clear(); this.interruptedTurns.clear(); this.hardInterrupts.clear(); this.driverEventChains.clear(); this.driverEventErrors.clear(); this.openToolCalls.clear();
     for (const waiters of this.turnWaiters.values()) for (const resolve of waiters) resolve();
     this.turnWaiters.clear(); this.queues.clear(); this.queuedAgentPrompts.clear(); this.queuedRiskPolicies.clear(); this.queueRuns.clear(); this.emitter.removeAllListeners();
   }

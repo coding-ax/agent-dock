@@ -1,12 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import type { AgentConfig, Session } from '@agent-dock/agent-dock-shared';
-import { AgentDockRuntime, type AgentDriver } from './index.js';
+import { AgentDockRuntime, type AgentDriver, type RuntimeOptions } from './index.js';
 import { SESSION_TITLE_MAX_CHARS } from './session-title.js';
 
 const agent: AgentConfig = { id: 'mock', name: 'Mock', command: process.execPath, args: [], protocol: 'acp', cwd: '/tmp', env: {}, permissionMode: 'ask', timeout: 10, capabilities: { pause: false, resume: true }, builtin: false };
 
-function harness(options: { onSend?: (emit: (event: any) => void) => void; exitOnSend?: number; driverIdleTimeoutMs?: number; streamCoalesce?: { maxBytes?: number; maxDelayMs?: number }; sessionEnvironment?: (session: Session) => Record<string, string>; createSystemPrompt?: (session: Session) => string; sessionPrompt?: (session: Session, prompt: string, origin?: string) => string | Promise<string> } = {}) {
+function harness(options: { onSend?: (emit: (event: any) => void) => void; exitOnSend?: number; driverIdleTimeoutMs?: number; streamCoalesce?: { maxBytes?: number; maxDelayMs?: number }; sessionEnvironment?: (session: Session) => Record<string, string>; createSystemPrompt?: RuntimeOptions['createSystemPrompt']; sessionPrompt?: (session: Session, prompt: string, origin?: string) => string | Promise<string> } = {}) {
   const repos = createRepositories(':memory:'); let emit!: (event: any) => void; let exit!: (code: number | null) => void; const configuredAgents: AgentConfig[] = [];
   const driver: AgentDriver = { start: vi.fn(async () => {}), send: vi.fn(async () => { options.onSend?.(emit); if (options.exitOnSend) exit(options.exitOnSend); }), interrupt: vi.fn(async () => {}), resume: vi.fn(async () => {}), stop: vi.fn(async () => {}), setModel: vi.fn(async () => {}), setReasoningEffort: vi.fn(async () => {}), setPermissionMode: vi.fn() };
   const runtime = new AgentDockRuntime(repos, { probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }), driverFactory: (configuredAgent, _p, onEvent, onExit) => { configuredAgents.push(configuredAgent); emit = onEvent; exit = onExit; return driver; }, driverIdleTimeoutMs: options.driverIdleTimeoutMs, streamCoalesce: options.streamCoalesce, sessionEnvironment: options.sessionEnvironment, createSystemPrompt: options.createSystemPrompt, sessionPrompt: options.sessionPrompt });
@@ -498,6 +498,28 @@ describe('runtime lifecycle acceptance', () => {
     expect(h.driver.send).toHaveBeenNthCalledWith(1, '第一轮');
     expect(h.driver.send).toHaveBeenNthCalledWith(2, '第二轮');
     expect(createSystemPrompt).toHaveBeenCalledOnce();
+    h.repos.close();
+  });
+
+  it('invokes createSystemPrompt with hasExplicitSystemPrompt when caller sets systemPrompt and preserves it on undefined return', async () => {
+    const createSystemPrompt = vi.fn((session: Session, context?: { hasExplicitSystemPrompt?: boolean }) => {
+      if (session.source === 'assistant-main' && context?.hasExplicitSystemPrompt) {
+        return `${session.systemPrompt ?? ''}\n\n[插件常驻协议]`;
+      }
+      return undefined;
+    });
+    const h = harness({ createSystemPrompt, onSend: emit => emit({ type: 'text', data: { text: 'answer' } }) });
+    await h.runtime.initialize([{ ...agent, systemPrompt: 'Agent 默认提示词' }]);
+
+    const main = await h.runtime.start({ agentId: 'mock', source: 'assistant-main', systemPrompt: '主会话提示词' });
+    expect(createSystemPrompt).toHaveBeenNthCalledWith(1, expect.objectContaining({ id: main.id, source: 'assistant-main' }), { hasExplicitSystemPrompt: true });
+    expect(main.systemPrompt).toBe('主会话提示词\n\n[插件常驻协议]');
+    expect(h.configuredAgents[0]?.systemPrompt).toBe('主会话提示词\n\n[插件常驻协议]');
+
+    const router = await h.runtime.start({ agentId: 'mock', source: 'router', systemPrompt: '路由专用提示词' });
+    expect(createSystemPrompt).toHaveBeenNthCalledWith(2, expect.objectContaining({ id: router.id, source: 'router' }), { hasExplicitSystemPrompt: true });
+    expect(router.systemPrompt).toBe('路由专用提示词');
+    expect(h.configuredAgents[1]?.systemPrompt).toBe('路由专用提示词');
     h.repos.close();
   });
 
@@ -1678,5 +1700,201 @@ describe('会话名的三级回退', () => {
     expect(events.some(e => e.type === 'error' && String((e.data as any)?.message ?? '').includes('守护进程重启'))).toBe(true);
     expect(events.some(e => e.type === 'status' && (e.data as any)?.interruptIntent === 'daemon_restart')).toBe(true);
     repos.close();
+  });
+
+  describe('native non-interrupting mid-turn steering (Issue #13)', () => {
+    it('injects queued prompt into the active turn without interrupting, transitions task to steered, and keeps turn anchors intact', async () => {
+      const gate = deferred();
+      const steeredPrompts: string[] = [];
+      const h = harness();
+      h.driver.supportsMidTurnSteering = () => true;
+      h.driver.steerMidTurn = vi.fn(async (prompt: string) => {
+        steeredPrompts.push(prompt);
+        return { outcome: 'injected' as const };
+      });
+      h.driver.send = vi.fn(async (prompt: string) => {
+        h.emit({ type: 'text', data: { text: `part1:${prompt}` } });
+        if (prompt === 'first') await gate.promise;
+        h.emit({ type: 'text', data: { text: `|part2:${steeredPrompts.join(',')}` } });
+      });
+
+      await h.runtime.initialize([agent]);
+      const session = await h.runtime.start({ agentId: 'mock' });
+      expect(session.engineCapabilities?.midTurnSteering).toBe(true);
+      expect(h.runtime.supportsMidTurnSteering(session.id)).toBe(true);
+
+      const first = await h.runtime.dispatch(session.id, 'first');
+      await vi.waitFor(() => expect(h.driver.send).toHaveBeenCalledWith('first'));
+      const second = await h.runtime.dispatch(session.id, 'extra guidance', 'queue', 'wrapped: extra guidance');
+
+      const result = await h.runtime.steerQueued(session.id, second.id, { mode: 'mid-turn' });
+      expect(result).toMatchObject({
+        id: second.id,
+        status: 'steered',
+        sentPrompt: 'wrapped: extra guidance',
+        steerOutcome: 'injected'
+      });
+      expect(h.driver.steerMidTurn).toHaveBeenCalledWith('wrapped: extra guidance');
+      expect(h.driver.stop).not.toHaveBeenCalled();
+      expect(h.driver.interrupt).not.toHaveBeenCalled();
+
+      // 释放首轮，确认其在不被打断的情况下完整收尾，且轮次边界不被轮中用户事件截断。
+      gate.resolve();
+      await vi.waitFor(async () => expect((await h.runtime.getTasks(session.id)).find(t => t.id === first.id)?.status).toBe('completed'));
+      expect(h.driver.send).toHaveBeenCalledTimes(1);
+
+      const turns = await h.runtime.getTurns(session.id);
+      expect(turns.map(t => t.taskId)).toEqual([first.id]);
+      const firstTurnText = await h.runtime.getTurnText(session.id, first.id);
+      expect(firstTurnText).toContain('part1:first');
+      expect(firstTurnText).toContain('|part2:wrapped: extra guidance');
+
+      const events = await h.runtime.getEvents(session.id);
+      const steeredUserEvent = events.find(e => e.type === 'text' && (e.data as any).steeredTaskId === second.id);
+      expect(steeredUserEvent).toBeDefined();
+      expect((steeredUserEvent?.data as any)).toMatchObject({
+        role: 'user',
+        text: 'extra guidance',
+        steered: true,
+        steeredTaskId: second.id,
+        targetTaskId: first.id
+      });
+      expect((steeredUserEvent?.data as any).taskId).toBeUndefined();
+
+      await h.runtime.shutdown();
+      h.repos.close();
+    });
+
+    it('gracefully requeues at the front when the active turn finishes before steering lands (promptRequired / idle race)', async () => {
+      const gate = deferred();
+      const h = harness();
+      h.driver.supportsMidTurnSteering = () => true;
+      h.driver.steerMidTurn = vi.fn(async () => ({ outcome: 'idle' as const, reason: 'noRunningTurn' }));
+      h.driver.send = vi.fn(async (prompt: string) => {
+        if (prompt === 'first') await gate.promise;
+        h.emit({ type: 'text', data: { text: `answer:${prompt}` } });
+      });
+
+      await h.runtime.initialize([agent]);
+      const session = await h.runtime.start({ agentId: 'mock' });
+      const first = await h.runtime.dispatch(session.id, 'first');
+      await vi.waitFor(() => expect(h.driver.send).toHaveBeenCalledWith('first'));
+      const second = await h.runtime.dispatch(session.id, 'second');
+      const third = await h.runtime.dispatch(session.id, 'third');
+
+      const steered = await h.runtime.steerQueued(session.id, third.id, { mode: 'mid-turn' });
+      expect(steered).toMatchObject({ id: third.id, status: 'queued', steerOutcome: 'requeued' });
+      expect(h.driver.stop).not.toHaveBeenCalled();
+
+      gate.resolve();
+      await vi.waitFor(async () => expect((await h.runtime.getTasks(session.id)).find(t => t.id === second.id)?.status).toBe('completed'));
+      expect((h.driver.send as ReturnType<typeof vi.fn>).mock.calls.map(c => c[0])).toEqual(['first', 'third', 'second']);
+      expect((await h.runtime.getTasks(session.id)).find(t => t.id === first.id)?.status).toBe('completed');
+      expect((await h.runtime.getTasks(session.id)).find(t => t.id === third.id)?.status).toBe('completed');
+
+      await h.runtime.shutdown();
+      h.repos.close();
+    });
+
+    it('rejects mid-turn steering with STEERING_RISK_POLICY when risk policies diverge and safely keeps the message queued unless fallbackToInterrupt is enabled', async () => {
+      const gate = deferred();
+      const h = harness();
+      h.driver.supportsMidTurnSteering = () => true;
+      h.driver.steerMidTurn = vi.fn(async () => ({ outcome: 'injected' as const }));
+      h.driver.setRiskPolicy = vi.fn();
+      h.driver.send = vi.fn(async (prompt: string) => {
+        if (prompt === 'admin-turn') await gate.promise;
+        h.emit({ type: 'text', data: { text: `done:${prompt}` } });
+      });
+      h.driver.stop = vi.fn(async () => gate.resolve());
+
+      await h.runtime.initialize([agent]);
+      const session = await h.runtime.start({ agentId: 'mock' });
+      const adminPolicy = { enabled: true, authorized: true, pattern: 'rm', actorEmail: 'admin@example.com' };
+      const restrictedPolicy = { enabled: true, authorized: false, pattern: 'rm', actorEmail: 'guest@example.com' };
+
+      const first = await h.runtime.dispatch(session.id, 'admin-turn', 'queue', undefined, adminPolicy);
+      await vi.waitFor(() => expect(h.driver.send).toHaveBeenCalledWith('admin-turn'));
+      const queued = await h.runtime.dispatch(session.id, 'guest-turn', 'queue', undefined, restrictedPolicy);
+
+      // 默认 fallbackToInterrupt=false：严格拒绝，不调用 steerMidTurn，也不打断正在运行的轮次。
+      await expect(h.runtime.steerQueued(session.id, queued.id, { mode: 'mid-turn' }))
+        .rejects.toMatchObject({ code: 'STEERING_RISK_POLICY', statusCode: 409 });
+      expect(h.driver.steerMidTurn).not.toHaveBeenCalled();
+      expect(h.driver.stop).not.toHaveBeenCalled();
+      expect((await h.runtime.getTasks(session.id)).find(t => t.id === queued.id)?.status).toBe('queued');
+
+      // 显式开启 fallbackToInterrupt=true：安全回退为打断当前轮次并按 queued 自身风控策略执行。
+      const promoted = await h.runtime.steerQueued(session.id, queued.id, { mode: 'mid-turn', fallbackToInterrupt: true });
+      expect(promoted).toMatchObject({ id: queued.id, steerOutcome: 'fallback_interrupt' });
+      await vi.waitFor(async () => expect((await h.runtime.getTasks(session.id)).find(t => t.id === queued.id)?.status).toBe('completed'));
+      expect((await h.runtime.getTasks(session.id)).find(t => t.id === first.id)?.status).toBe('interrupted');
+      expect(h.driver.setRiskPolicy).toHaveBeenLastCalledWith(restrictedPolicy);
+
+      await h.runtime.shutdown();
+      h.repos.close();
+    });
+
+    it('rejects mid-turn steering with STEERING_UNSUPPORTED when driver lacks support and safely preserves the queue, or falls back when explicitly opted in', async () => {
+      const gate = deferred();
+      const h = harness();
+      h.driver.supportsMidTurnSteering = () => false;
+      h.driver.send = vi.fn(async (prompt: string) => {
+        if (prompt === 'first') await gate.promise;
+        h.emit({ type: 'text', data: { text: `ok:${prompt}` } });
+      });
+      h.driver.stop = vi.fn(async () => gate.resolve());
+
+      await h.runtime.initialize([agent]);
+      const session = await h.runtime.start({ agentId: 'mock' });
+      expect(session.engineCapabilities?.midTurnSteering).toBe(false);
+      const first = await h.runtime.dispatch(session.id, 'first');
+      await vi.waitFor(() => expect(h.driver.send).toHaveBeenCalledWith('first'));
+      const second = await h.runtime.dispatch(session.id, 'second');
+
+      await expect(h.runtime.steerQueued(session.id, second.id, { mode: 'mid-turn' }))
+        .rejects.toMatchObject({ code: 'STEERING_UNSUPPORTED', statusCode: 409 });
+      expect(h.driver.stop).not.toHaveBeenCalled();
+      expect((await h.runtime.getTasks(session.id)).find(t => t.id === second.id)?.status).toBe('queued');
+
+      const fallback = await h.runtime.steerQueued(session.id, second.id, { mode: 'mid-turn', fallbackToInterrupt: true });
+      expect(fallback).toMatchObject({ id: second.id, steerOutcome: 'fallback_interrupt' });
+      await vi.waitFor(async () => expect((await h.runtime.getTasks(session.id)).find(t => t.id === second.id)?.status).toBe('completed'));
+      expect((await h.runtime.getTasks(session.id)).find(t => t.id === first.id)?.status).toBe('interrupted');
+
+      await h.runtime.shutdown();
+      h.repos.close();
+    });
+
+    it('cancels an in-flight mid-turn steered task cleanly if stop() happens before steering resolves', async () => {
+      const turnGate = deferred();
+      const steerGate = deferred();
+      const h = harness();
+      h.driver.supportsMidTurnSteering = () => true;
+      h.driver.steerMidTurn = vi.fn(async () => {
+        await steerGate.promise;
+        return { outcome: 'idle' as const };
+      });
+      h.driver.send = vi.fn(async () => { await turnGate.promise; });
+      h.driver.stop = vi.fn(async () => { turnGate.resolve(); });
+
+      await h.runtime.initialize([agent]);
+      const session = await h.runtime.start({ agentId: 'mock' });
+      await h.runtime.dispatch(session.id, 'first');
+      await vi.waitFor(() => expect(h.driver.send).toHaveBeenCalledWith('first'));
+      const queued = await h.runtime.dispatch(session.id, 'queued-during-stop');
+
+      const steerPromise = h.runtime.steerQueued(session.id, queued.id, { mode: 'mid-turn' });
+      await vi.waitFor(() => expect(h.driver.steerMidTurn).toHaveBeenCalledOnce());
+
+      await h.runtime.stop(session.id);
+      steerGate.resolve();
+      const settled = await steerPromise;
+      expect(settled.status).toBe('cancelled');
+      expect((await h.runtime.getTasks(session.id)).find(t => t.id === queued.id)?.status).toBe('cancelled');
+
+      await h.runtime.shutdown();
+      h.repos.close();
+    });
   });
 });

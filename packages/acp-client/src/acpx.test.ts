@@ -396,6 +396,106 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       type: 'text', data: { text: '排查一下 Error: RetriableError: WritableIterable is closed' }
     });
   });
+
+  it('supports native ACP _session/steering without interrupting an active turn', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-acp-steer-ok-')); dirs.push(cwd);
+    const fixture = resolve(process.cwd(), 'tests/fixtures/mock-acp-agent.mjs');
+    const events: any[] = [];
+    const adapter = new AcpxAdapter({
+      id: 'mock', name: 'Mock', command: process.execPath, args: [fixture],
+      protocol: 'acp', cwd,
+      env: { mock_acp_steering: 'injected', mock_acp_hold_prompt_ms: '4000' },
+      permissionMode: 'full-trust', timeout: 10, capabilities: { pause: false, resume: true }, builtin: false
+    }, { onEvent: event => events.push(event) });
+    try {
+      await adapter.start();
+      expect(adapter.supportsMidTurnSteering()).toBe(true);
+      // 空闲时调用 steerMidTurn 应返回 idle，绝不误报 injected。
+      expect(await adapter.steerMidTurn('before turn')).toEqual({ outcome: 'idle', reason: 'no_active_turn' });
+
+      const activeTurn = adapter.send('hold-for-steer initial goal');
+      await expect.poll(() => events.some(event => event.type === 'thinking' && String(event.data?.text ?? '').includes('Holding turn'))).toBe(true);
+      const steerResult = await adapter.steerMidTurn('focus on security checks');
+      expect(steerResult).toEqual({ outcome: 'injected' });
+      await expect(activeTurn).resolves.toBeUndefined();
+
+      const textOutput = events.filter(event => event.type === 'text').map(event => event.data.text).join('');
+      expect(textOutput).toContain('Mock reply: hold-for-steer initial goal | steered: focus on security checks');
+      expect(events.some(event => event.type === 'completed' && event.data?.stopReason === 'end_turn')).toBe(true);
+      expect(events.some(event => event.type === 'completed' && event.data?.stopReason === 'cancelled')).toBe(false);
+    } finally {
+      await adapter.stop();
+    }
+  });
+
+  it('reports idle outcome when agent responds with promptRequired during mid-turn steering', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-acp-steer-idle-')); dirs.push(cwd);
+    const fixture = resolve(process.cwd(), 'tests/fixtures/mock-acp-agent.mjs');
+    const events: any[] = [];
+    const adapter = new AcpxAdapter({
+      id: 'mock', name: 'Mock', command: process.execPath, args: [fixture],
+      protocol: 'acp', cwd,
+      env: { mock_acp_steering: 'idle', mock_acp_hold_prompt_ms: '400' },
+      permissionMode: 'full-trust', timeout: 10, capabilities: { pause: false, resume: true }, builtin: false
+    }, { onEvent: event => events.push(event) });
+    try {
+      await adapter.start();
+      expect(adapter.supportsMidTurnSteering()).toBe(true);
+      const activeTurn = adapter.send('hold-for-steer race turn');
+      await expect.poll(() => events.some(event => event.type === 'thinking')).toBe(true);
+      expect(await adapter.steerMidTurn('late guidance')).toEqual({ outcome: 'idle', reason: 'noRunningTurn' });
+      expect(await adapter.steer('late guidance 2')).toBe(false);
+      await expect(activeTurn).resolves.toBeUndefined();
+    } finally {
+      await adapter.stop();
+    }
+  });
+
+  it('detects unadvertised and method-not-found mid-turn steering as unsupported without interrupting', async () => {
+    const cwd1 = await mkdtemp(join(tmpdir(), 'agentdock-acp-steer-unadv-')); dirs.push(cwd1);
+    const fixture = resolve(process.cwd(), 'tests/fixtures/mock-acp-agent.mjs');
+    const events1: any[] = [];
+    const unadvertised = new AcpxAdapter({
+      id: 'mock', name: 'Mock', command: process.execPath, args: [fixture],
+      protocol: 'acp', cwd: cwd1,
+      env: { mock_acp_steering: 'unadvertised', mock_acp_hold_prompt_ms: '300' },
+      permissionMode: 'full-trust', timeout: 10, capabilities: { pause: false, resume: true }, builtin: false
+    }, { onEvent: event => events1.push(event) });
+    try {
+      await unadvertised.start();
+      expect(unadvertised.supportsMidTurnSteering()).toBe(false);
+      expect(await unadvertised.steerMidTurn('should reject')).toMatchObject({ outcome: 'unsupported' });
+      const activeTurn1 = unadvertised.send('hold-for-steer unadvertised active');
+      await expect.poll(() => events1.some(event => event.type === 'thinking')).toBe(true);
+      expect(await unadvertised.steerMidTurn('should reject during turn')).toMatchObject({ outcome: 'unsupported' });
+      await expect(activeTurn1).resolves.toBeUndefined();
+      expect(events1.some(event => event.type === 'completed' && event.data?.stopReason === 'end_turn')).toBe(true);
+      expect(events1.some(event => event.type === 'completed' && event.data?.stopReason === 'cancelled')).toBe(false);
+    } finally {
+      await unadvertised.stop();
+    }
+
+    const cwd2 = await mkdtemp(join(tmpdir(), 'agentdock-acp-steer-32601-')); dirs.push(cwd2);
+    const events2: any[] = [];
+    const methodMissing = new AcpxAdapter({
+      id: 'mock', name: 'Mock', command: process.execPath, args: [fixture],
+      protocol: 'acp', cwd: cwd2,
+      env: { mock_acp_steering: 'unsupported', mock_acp_hold_prompt_ms: '400' },
+      permissionMode: 'full-trust', timeout: 10, capabilities: { pause: false, resume: true }, builtin: false
+    }, { onEvent: event => events2.push(event) });
+    try {
+      await methodMissing.start();
+      expect(methodMissing.supportsMidTurnSteering()).toBe(true);
+      const activeTurn = methodMissing.send('hold-for-steer unsupported rpc');
+      await expect.poll(() => events2.some(event => event.type === 'thinking')).toBe(true);
+      expect(await methodMissing.steerMidTurn('try rpc')).toMatchObject({ outcome: 'unsupported' });
+      expect(methodMissing.supportsMidTurnSteering()).toBe(false);
+      await expect(activeTurn).resolves.toBeUndefined();
+      expect(events2.some(event => event.type === 'completed' && event.data?.stopReason === 'end_turn')).toBe(true);
+    } finally {
+      await methodMissing.stop();
+    }
+  });
 });
 
 function agentConfig() {

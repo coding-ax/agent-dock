@@ -279,6 +279,22 @@ export interface StartSessionInput {
   outputPlugins?: Record<string, boolean | null>;
 }
 export interface SendInput { prompt: string }
+export const steerQueuedModes = ['interrupt', 'mid-turn'] as const;
+export type SteerQueuedMode = (typeof steerQueuedModes)[number];
+export interface SteerQueuedOptions {
+  /**
+   * `interrupt`（默认，保持既有向后兼容）：打断当前运行轮次并将排队任务置顶立即执行；
+   * `mid-turn`：优先通过底层原生 ACP `_session/steering` 将排队消息不中断注入当前运行轮次。
+   */
+  mode?: SteerQueuedMode;
+  /**
+   * 仅在 `mode === 'mid-turn'` 且底层不支持原生 mid-turn steering 或工具风险策略不一致时生效：
+   * 默认 `false`（安全保持排队并拒绝，绝不意外打断当前执行轮次）；
+   * 设为 `true` 时显式降级为打断并置顶执行。
+   */
+  fallbackToInterrupt?: boolean;
+}
+export type SteerQueuedOutcome = 'injected' | 'promoted' | 'requeued' | 'fallback_interrupt';
 export interface AgentCapabilities { protocol: Exclude<Protocol, 'auto'>; available: boolean; detail?: string; pause: boolean; resume: boolean }
 
 export class RuntimeError extends Error {
@@ -378,6 +394,8 @@ export interface ChannelMapping { id: string; channel: string; externalId: strin
 export interface ChannelMappingRepository {
   get(channel: string, externalId: string): Promise<ChannelMapping | undefined>;
   list(channel: string): Promise<ChannelMapping[]>;
+  /** 按会话 ID 列出映射（用于高效查询单会话已持久化交互状态）。 */
+  listBySession?(sessionId: string): Promise<ChannelMapping[]>;
   /** 按通道前缀列出映射（如 `lark-handover:` 覆盖所有机器人）。 */
   listByChannelPrefix?(prefix: string): Promise<ChannelMapping[]>;
   save(mapping: ChannelMapping): Promise<void>;

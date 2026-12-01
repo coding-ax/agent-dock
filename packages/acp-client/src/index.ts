@@ -169,6 +169,45 @@ export function buildAcpxSessionOptions(agent: AgentConfig) {
   };
 }
 
+export const ACP_SESSION_STEERING_METHOD = '_session/steering';
+export type AcpSteerOutcome = 'injected' | 'idle' | 'unsupported';
+export interface AcpSteerResult {
+  outcome: AcpSteerOutcome;
+  reason?: string;
+}
+
+function extractSteeringSupported(initResult: unknown): boolean | undefined {
+  if (!initResult || typeof initResult !== 'object') return undefined;
+  const meta = (initResult as { _meta?: unknown })._meta;
+  if (meta && typeof meta === 'object') {
+    const steering = (meta as { steering?: unknown }).steering;
+    if (steering && typeof steering === 'object' && typeof (steering as { supported?: unknown }).supported === 'boolean') {
+      return (steering as { supported: boolean }).supported;
+    }
+  }
+  // Completed ACP initialize handshake without advertising `_meta.steering.supported: true`.
+  return false;
+}
+
+function isAcpMethodUnsupportedError(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    if (typeof current === 'object' && current !== null) {
+      const rec = current as { code?: unknown; acp?: { code?: unknown; message?: unknown }; message?: unknown };
+      if (rec.code === -32601 || rec.acp?.code === -32601 || rec.code === 'ACP_BACKEND_UNSUPPORTED_CONTROL') return true;
+      const msg = typeof rec.message === 'string'
+        ? rec.message
+        : typeof rec.acp?.message === 'string'
+          ? rec.acp.message
+          : '';
+      if (/method not found|unsupported method|not implemented|does not support.*steering|steering.*not supported/i.test(msg)) return true;
+    } else if (typeof current === 'string' && /method not found|unsupported method|not implemented/i.test(current)) {
+      return true;
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return false;
+}
+
 export interface AcpxAdapterOptions { sessionKey?: string; onEvent(event: NormalizedDriverEvent): void; onExit?(code: number | null, signal: NodeJS.Signals | null): void; /** 接管外部 ACP 会话：首次 ensureSession 时用 session/resume 或 session/load 恢复它。 */ resumeSessionId?: string }
 type SessionAgentConfig = AgentConfig & { reasoningEffort?: string };
 
@@ -330,6 +369,7 @@ export class AcpxAdapter {
   private riskPolicy?: ToolRiskPolicy;
   private permissionMode: PermissionMode;
   private cachedConfigOptions?: Array<Record<string, any>>;
+  private steeringSupported?: boolean;
 
   constructor(readonly agent: SessionAgentConfig, private readonly options: AcpxAdapterOptions) {
     const cwd = agent.cwd ?? process.cwd(); this.sessionKey = options.sessionKey ?? `agentdock-${agent.id}`;
@@ -522,9 +562,150 @@ export class AcpxAdapter {
     if (!this.cachedConfigOptions?.length) {
       await this.loadConfigOptions(true).catch(() => undefined);
     }
+    // 探测底层 ACP Agent 在 initialize._meta.steering.supported 声明的轮中引导能力。
+    await this.inspectSteeringClient().catch(() => undefined);
     // 老会话的标题回填：新建的会话这里记录里还是 null，读了等于没读；
     // 之前跑过、Agent 推过标题的会话，这一次打开就能把名字补上。
     await this.reportAgentTitle();
+  }
+  private async inspectSteeringClient(): Promise<{ client?: any; activeClient?: any; supported?: boolean }> {
+    const runtimeAny = this.runtime as unknown as { getManager?: () => Promise<any> };
+    if (typeof runtimeAny.getManager !== 'function') return { supported: this.steeringSupported };
+    const manager = await runtimeAny.getManager();
+    const candidates: any[] = [];
+    if (manager?.liveClients && typeof manager.liveClients[Symbol.iterator] === 'function') {
+      for (const item of manager.liveClients) candidates.push(item);
+    }
+    if (manager?.retainedSessionOwners instanceof Map) {
+      for (const owner of manager.retainedSessionOwners.values()) {
+        if (owner?.client && !candidates.includes(owner.client)) candidates.push(owner.client);
+      }
+    }
+    let activeClient: any;
+    let latestClient: any;
+    for (const candidate of candidates) {
+      if (!candidate) continue;
+      latestClient = candidate;
+      if (typeof candidate.hasActivePrompt === 'function' && candidate.hasActivePrompt()) {
+        activeClient = candidate;
+      }
+    }
+    const target = activeClient ?? latestClient;
+    if (target?.initializeResult) {
+      const supported = extractSteeringSupported(target.initializeResult);
+      if (supported !== undefined) this.steeringSupported = supported;
+    }
+    return { client: target, activeClient, supported: this.steeringSupported };
+  }
+  /** 探测当前会话底层 ACP Agent 是否支持原生不中断轮中引导（`_session/steering`）。 */
+  supportsMidTurnSteering(): boolean | undefined {
+    const runtimeAny = this.runtime as unknown as { steer?: unknown };
+    if (typeof runtimeAny.steer === 'function') return this.steeringSupported ?? true;
+    return this.steeringSupported;
+  }
+  /**
+   * 通过 ACP `_session/steering`（带 `idleBehavior: 'promptRequired'`）将引导消息直接注入当前运行轮次，
+   * 不打断正在执行的工具或推理；等待 `turn.promptStarted` 以避免冷启动竞态，并核验活跃轮次未变更。
+   */
+  async steerMidTurn(prompt: string): Promise<AcpSteerResult> {
+    if (this.steeringSupported === false) {
+      return { outcome: 'unsupported', reason: 'Agent did not advertise ACP _session/steering support' };
+    }
+    const turn = this.turn;
+    const handle = this.handle;
+    if (!turn || !handle) return { outcome: 'idle', reason: 'no_active_turn' };
+    try {
+      await turn.promptStarted;
+    } catch {
+      return { outcome: 'idle', reason: 'turn_ended_before_prompt_started' };
+    }
+    if (this.turn !== turn || !this.handle) {
+      return { outcome: 'idle', reason: 'turn_changed' };
+    }
+
+    const runtimeAny = this.runtime as unknown as {
+      steer?: (input: {
+        handle: AcpRuntimeHandle;
+        text: string;
+        idleBehavior?: 'promptRequired';
+      }) => Promise<{ outcome?: string; reason?: string } | boolean>;
+    };
+    if (typeof runtimeAny.steer === 'function') {
+      try {
+        const res = await runtimeAny.steer({ handle: this.handle, text: prompt, idleBehavior: 'promptRequired' });
+        if (res === true) return { outcome: 'injected' };
+        if (res === false) return { outcome: 'idle', reason: 'not_injected' };
+        if (res && typeof res === 'object') {
+          if (res.outcome === 'injected') return { outcome: 'injected' };
+          if (res.outcome === 'unsupported') {
+            this.steeringSupported = false;
+            return { outcome: 'unsupported', ...(res.reason ? { reason: res.reason } : {}) };
+          }
+          return { outcome: 'idle', ...(res.reason ? { reason: res.reason } : {}) };
+        }
+        return { outcome: 'idle' };
+      } catch (error) {
+        if (isAcpMethodUnsupportedError(error)) {
+          this.steeringSupported = false;
+          return { outcome: 'unsupported', reason: error instanceof Error ? error.message : String(error) };
+        }
+        if (this.turn !== turn) return { outcome: 'idle', reason: 'turn_finished_during_steer' };
+        throw error;
+      }
+    }
+
+    const { activeClient, client, supported } = await this.inspectSteeringClient();
+    const target = activeClient ?? client;
+    if (!target) return { outcome: 'idle', reason: 'no_live_client' };
+    if (supported === false) {
+      return { outcome: 'unsupported', reason: 'Agent did not advertise ACP _session/steering support' };
+    }
+    const activeSessionId: string | undefined = target.activePrompt?.sessionId;
+    if (!activeSessionId || (typeof target.hasActivePrompt === 'function' && !target.hasActivePrompt(activeSessionId))) {
+      return { outcome: 'idle', reason: 'no_active_prompt' };
+    }
+    if (this.turn !== turn) return { outcome: 'idle', reason: 'turn_changed' };
+    const connection = typeof target.getConnection === 'function' ? target.getConnection() : target.connection;
+    if (!connection?.agent?.request) {
+      return { outcome: 'unsupported', reason: 'ACP connection does not support extension requests' };
+    }
+    const normalizedPrompt = typeof target.normalizePromptForAgent === 'function'
+      ? target.normalizePromptForAgent(prompt)
+      : [{ type: 'text', text: prompt }];
+    const sendRequest = () => connection.agent.request(ACP_SESSION_STEERING_METHOD, {
+      sessionId: activeSessionId,
+      prompt: normalizedPrompt,
+      _meta: { steering: { idleBehavior: 'promptRequired' } }
+    });
+    try {
+      const response = typeof target.runConnectionRequest === 'function'
+        ? await target.runConnectionRequest(sendRequest)
+        : await sendRequest();
+      const outcome = response && typeof response === 'object' ? (response as { outcome?: unknown }).outcome : undefined;
+      const reason = response && typeof response === 'object' && typeof (response as { reason?: unknown }).reason === 'string'
+        ? (response as { reason: string }).reason
+        : undefined;
+      if (outcome === 'injected') return { outcome: 'injected' };
+      if (outcome === 'unsupported') {
+        this.steeringSupported = false;
+        return { outcome: 'unsupported', ...(reason ? { reason } : {}) };
+      }
+      if (outcome === 'promptRequired' || outcome === 'idle') {
+        return { outcome: 'idle', reason: reason ?? 'noRunningTurn' };
+      }
+      return { outcome: 'idle', reason: typeof outcome === 'string' ? outcome : 'unexpected_steering_outcome' };
+    } catch (error) {
+      if (isAcpMethodUnsupportedError(error)) {
+        this.steeringSupported = false;
+        return { outcome: 'unsupported', reason: error instanceof Error ? error.message : String(error) };
+      }
+      if (this.turn !== turn) return { outcome: 'idle', reason: 'turn_finished_during_steer' };
+      throw error;
+    }
+  }
+  async steer(prompt: string): Promise<boolean> {
+    const result = await this.steerMidTurn(prompt);
+    return result.outcome === 'injected';
   }
   /**
    * 上报 Agent 给这个会话起的名字。
@@ -697,6 +878,7 @@ export class AcpxAdapter {
     const handle = this.handle;
     this.handle = undefined;
     this.cachedConfigOptions = undefined;
+    this.steeringSupported = undefined;
     if (handle) await this.runtime.close({ handle, reason: 'AgentDock stop' });
     if (options.discardSession) await this.resetPersistentState();
   }

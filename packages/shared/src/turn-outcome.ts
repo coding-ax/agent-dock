@@ -227,8 +227,9 @@ function foldAssistantText(entries: TurnOutcomeEntry[]): FoldedEntry[] {
       continue;
     }
     if (isTurnActivity(entry) || !isAssistantText(entry)) {
-      // 活动与用户消息原样留下当分隔符；其余类型（status / raw_terminal / error …）直接丢掉。
-      if (isTurnActivity(entry) || entry.data?.role === 'user') folded.push(entry);
+      // 活动与新一轮用户消息原样留下当分隔符；轮中不中断引导（`steered: true`）附属于当前运行轮次，
+      // 不截断宿主轮次的流式正文合并；其余类型（status / raw_terminal / error …）直接丢掉。
+      if (isTurnActivity(entry) || (entry.data?.role === 'user' && entry.data?.steered !== true)) folded.push(entry);
       continue;
     }
     const text = typeof entry.data?.text === 'string' ? entry.data.text : '';

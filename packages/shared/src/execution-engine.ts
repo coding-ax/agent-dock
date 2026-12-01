@@ -77,6 +77,8 @@ export interface EngineCapabilities {
   sessionResume: boolean;
   /** Mid-turn interrupt support (ACP cancel or Herdr send_keys esc/ctrl+c). */
   midTurnInterrupt: boolean;
+  /** Native non-interrupting mid-turn steering (e.g. ACP `_session/steering`). Undefined until probed on ACP. */
+  midTurnSteering?: boolean;
   externalSessionImport: ExternalSessionImportMode;
   systemPromptChannel: SystemPromptChannel;
   /** True when a Herdr session is enhanced by a structured JSONL transcript sidecar. */
@@ -264,6 +266,7 @@ export function resolveEngineCapabilities(
     liveTerminalAttach: true,
     sessionResume: true,
     midTurnInterrupt: true,
+    midTurnSteering: false,
     externalSessionImport: 'herder-pane',
     systemPromptChannel,
     transcriptSidecarActive: sidecarActive,
