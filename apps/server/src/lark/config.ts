@@ -1,7 +1,11 @@
 import { randomUUID } from 'node:crypto';
-import { defaultLarkTraceLimit, validateHighRiskPattern, type AgentRepository, type ConfigRepository } from '@agent-dock/agent-dock-shared';
+import { defaultLarkTraceLimit, validateHighRiskPattern, type AgentRepository, type ConfigRepository, type SteerQueuedMode } from '@agent-dock/agent-dock-shared';
 import { isAbsolute } from 'node:path';
 import { LarkServiceError } from './service.js';
+
+export type LarkQueuedSteerMode = SteerQueuedMode;
+export const defaultLarkQueuedSteerMode: LarkQueuedSteerMode = 'mid-turn';
+export const defaultLarkQueuedSteerFallbackToInterrupt = false;
 
 export const larkBotsConfigKey = 'lark.bots';
 export const larkCredentialsConfigKey = 'lark.credentials';
@@ -103,6 +107,10 @@ export interface StoredLarkConfig {
   hideTraceOnComplete: boolean;
   /** 静默模式：不展示 trace 卡片，最终回复由服务自动以文本消息发送到会话。 */
   quietReply: boolean;
+  /** 飞书排队卡片「引导（Steer）」按钮语义：`mid-turn` 优先不中断注入当前轮次，`interrupt` 打断并立即切换。 */
+  queuedSteerMode?: LarkQueuedSteerMode;
+  /** 仅 `queuedSteerMode === 'mid-turn'` 生效：底层不支持或风控策略不一致时是否回退打断当前轮次（默认 false，安全保持排队）。 */
+  queuedSteerFallbackToInterrupt?: boolean;
   /** 绑定飞书群全轮次实时同步策略（系统督办 / Web 对话 / 定时任务 / 整理维护）。 */
   turnSync?: LarkTurnSyncConfig;
   allowedUsers: LarkAllowedUser[];
@@ -142,6 +150,8 @@ export interface SaveLarkConfigInput {
   traceLimit?: number | null;
   hideTraceOnComplete?: boolean;
   quietReply?: boolean;
+  queuedSteerMode?: LarkQueuedSteerMode;
+  queuedSteerFallbackToInterrupt?: boolean;
   turnSync?: LarkTurnSyncConfigInput;
   allowedUsers?: LarkAllowedUser[];
   allowedUserNames?: string[];
@@ -183,6 +193,10 @@ export interface PublicLarkConfig {
   hideTraceOnComplete: boolean;
   /** 静默模式：不展示 trace 卡片，最终回复由服务自动以文本消息发送到会话。 */
   quietReply: boolean;
+  /** 飞书排队卡片「引导（Steer）」按钮语义：`mid-turn` 优先不中断注入当前轮次，`interrupt` 打断并立即切换。 */
+  queuedSteerMode: LarkQueuedSteerMode;
+  /** 仅 `queuedSteerMode === 'mid-turn'` 生效：不支持或风控不一致时是否回退打断（默认 false，安全保持排队）。 */
+  queuedSteerFallbackToInterrupt: boolean;
   /** 绑定飞书群全轮次实时同步策略（系统督办 / Web 对话 / 定时任务 / 整理维护）。 */
   turnSync: LarkTurnSyncConfig;
   allowedUsers: LarkAllowedUser[];
@@ -269,6 +283,8 @@ function normalizeStoredConfig(parsed: Partial<StoredLarkConfig>): StoredLarkCon
     traceLimit,
     hideTraceOnComplete: parsed.hideTraceOnComplete !== false,
     quietReply: parsed.quietReply === true,
+    queuedSteerMode: parsed.queuedSteerMode === 'mid-turn' ? 'mid-turn' : 'interrupt',
+    queuedSteerFallbackToInterrupt: parsed.queuedSteerMode === 'mid-turn' && parsed.queuedSteerFallbackToInterrupt === true,
     turnSync: normalizeLarkTurnSyncConfig(parsed.turnSync),
     allowedUsers: normalizeAllowedUsers(parsed.allowedUsers),
     allowedUserNames: normalizeNames(parsed.allowedUserNames),
@@ -344,6 +360,8 @@ export const publicLarkConfig = (config: StoredLarkConfig, activeAppIds: Readonl
   traceLimit: config.traceLimit ?? defaultLarkTraceLimit,
   hideTraceOnComplete: config.hideTraceOnComplete,
   quietReply: config.quietReply === true,
+  queuedSteerMode: config.queuedSteerMode === 'mid-turn' ? 'mid-turn' : 'interrupt',
+  queuedSteerFallbackToInterrupt: config.queuedSteerMode === 'mid-turn' && config.queuedSteerFallbackToInterrupt === true,
   turnSync: normalizeLarkTurnSyncConfig(config.turnSync),
   allowedUsers: config.allowedUsers,
   allowedUserNames: config.allowedUserNames ?? [],
@@ -422,6 +440,11 @@ async function saveLarkConfigAttempt(repository: ConfigRepository | undefined, a
   const traceLimit = input.traceLimit === undefined ? current?.traceLimit ?? defaultLarkTraceLimit : input.traceLimit ?? defaultLarkTraceLimit;
   const hideTraceOnComplete = input.hideTraceOnComplete ?? current?.hideTraceOnComplete ?? true;
   const quietReply = input.quietReply ?? current?.quietReply ?? false;
+  const queuedSteerMode: LarkQueuedSteerMode = input.queuedSteerMode === 'mid-turn' || input.queuedSteerMode === 'interrupt'
+    ? input.queuedSteerMode
+    : (current?.queuedSteerMode ?? defaultLarkQueuedSteerMode);
+  const queuedSteerFallbackToInterrupt = queuedSteerMode === 'mid-turn'
+    && (input.queuedSteerFallbackToInterrupt ?? current?.queuedSteerFallbackToInterrupt ?? defaultLarkQueuedSteerFallbackToInterrupt);
   const turnSync = normalizeLarkTurnSyncConfig(input.turnSync, normalizeLarkTurnSyncConfig(current?.turnSync));
   const defaultModel = input.defaultModel === undefined ? current?.defaultModel : input.defaultModel.trim() || undefined;
   const defaultReasoningEffort = input.defaultReasoningEffort === undefined ? current?.defaultReasoningEffort : input.defaultReasoningEffort.trim() || undefined;
@@ -470,6 +493,8 @@ async function saveLarkConfigAttempt(repository: ConfigRepository | undefined, a
     traceLimit,
     hideTraceOnComplete,
     quietReply,
+    queuedSteerMode,
+    queuedSteerFallbackToInterrupt,
     turnSync,
     allowedUsers,
     allowedUserNames,

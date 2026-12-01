@@ -3,7 +3,7 @@ import { saveLarkConfig } from './config.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AgentEvent, Session } from '@agent-dock/agent-dock-shared';
 import type { StoredLarkConfig } from './config.js';
-import { eventsForRuntimeTask, formatLarkCardTaskName, isLarkMessageRateLimit, isTaskInterruptedByDaemonRestart, larkRateLimitBackoffMs, LarkLongConnectionListenerPool, LarkMessageCoordinator, patchRejectedCardDelta, renderLarkCardElements, renderLarkTrace, toLarkCardCallbackResponse } from './listener.js';
+import { eventsForRuntimeTask, formatLarkCardTaskName, isLarkMessageRateLimit, isTaskInterruptedByDaemonRestart, LARK_THREAD_ROOT_MAX_CHARS, larkHandoverChannel, larkRateLimitBackoffMs, LarkLongConnectionListenerPool, LarkMessageCoordinator, patchRejectedCardDelta, renderLarkCardElements, renderLarkTrace, toLarkCardCallbackResponse } from './listener.js';
 import type { LarkListener, LarkLongConnectionListenerOptions } from './listener.js';
 import { setSessionReplyMode } from './agent-tools.js';
 import { LarkServiceError } from './service.js';
@@ -1618,6 +1618,240 @@ describe('Lark message coordinator', () => {
     coordinator.stop();
   });
 
+  it('supports non-interrupting mid-turn steering (Issue #20): sync lock card, terminal steered state, runningTasks, idempotency, and active turn stays uninterrupted', async () => {
+    const listeners = new Set<(event: AgentEvent) => void>();
+    let nextTask = 0;
+    let releaseSteer!: () => void;
+    const steerDone = new Promise<void>(resolve => { releaseSteer = resolve; });
+    const mainSession: Session = { ...session, id: 'ses_mid_1', source: 'assistant-main' };
+    const runtime = {
+      start: vi.fn(async () => mainSession),
+      getSession: vi.fn(async () => mainSession),
+      subscribe: vi.fn((_id: string, listener: (event: AgentEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener); }),
+      dispatch: vi.fn(async (_id: string, prompt: string) => {
+        const id = `rt_mid_${++nextTask}`;
+        const status = nextTask === 1 ? 'running' : 'queued';
+        const task = { id, status, ...(status === 'queued' ? { queuedAhead: 1 } : {}) };
+        for (const listener of listeners) listener(agentEvent(nextTask, 'task', { task: { ...task, prompt } }));
+        return task;
+      }),
+      steerQueued: vi.fn(async (_id: string, taskId: string) => {
+        await steerDone;
+        for (const listener of listeners) {
+          listener(agentEvent(99, 'task', { task: { id: taskId, status: 'steered' } }));
+        }
+        return { id: taskId, status: 'steered', steerOutcome: 'injected' };
+      }),
+      cancelQueued: vi.fn(async () => {}),
+      send: vi.fn(),
+      interrupt: vi.fn(async () => {})
+    };
+    let nextCard = 0;
+    const service = {
+      addReaction: vi.fn(async () => ({ reactionId: 'reaction-1' })),
+      send: vi.fn(async () => ({ messageId: `om_mid_card_${++nextCard}` })),
+      deleteReaction: vi.fn(async () => {}),
+      update: vi.fn(async () => ({ messageId: 'om_mid_card_2' })),
+      updateInteractiveCard: vi.fn(async () => ({ messageId: 'om_mid_card_2' }))
+    };
+    const runningTasksProvider = vi.fn(async () => [{ id: 'atask_9', title: '并行审计任务', sessionId: 'ses_side_9' }]);
+    const midTurnConfig: StoredLarkConfig = {
+      ...config,
+      queuedSteerMode: 'mid-turn',
+      queuedSteerFallbackToInterrupt: false,
+      allowedUsers: [{ openId: 'ou_allowed', name: 'Alice' }]
+    };
+    const coordinator = new LarkMessageCoordinator(
+      runtime as any, service as any,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      () => 0, 'ou_bot', undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      20, undefined, runningTasksProvider
+    );
+    const message = (messageId: string, text: string) => ({
+      messageId, chatId: 'oc_mid_group', chatType: 'group', messageType: 'text',
+      senderOpenId: 'ou_allowed',
+      content: JSON.stringify({ text: `@bot ${text}` }),
+      mentions: [{ key: '@bot', name: 'AgentDock', openId: 'ou_bot' }]
+    });
+    coordinator.handle(message('om_mid_1', '主线任务'), midTurnConfig);
+    coordinator.handle(message('om_mid_2', '轮中补充约束'), midTurnConfig);
+    await vi.waitFor(() => expect(runtime.dispatch).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_mid_card_2', state: 'queued' })));
+
+    // 白名单与归属校验同样生效
+    await expect(coordinator.handleAction(
+      { action: 'steer', task_id: 'om_mid_2', session_id: 'ses_mid_1' },
+      'ou_stranger',
+      { openChatId: 'oc_mid_group', openMessageId: 'om_mid_card_2' }
+    )).resolves.toMatchObject({ type: 'warning' });
+    await expect(coordinator.handleAction(
+      { action: 'steer', task_id: 'om_mid_2', session_id: 'ses_wrong' },
+      'ou_allowed',
+      { openChatId: 'oc_mid_group', openMessageId: 'om_mid_card_2' }
+    )).resolves.toMatchObject({ type: 'warning' });
+    expect(runtime.steerQueued).not.toHaveBeenCalled();
+
+    // 正常点击引导 -> 返回 Schema 2.0 同步锁定卡并带 mid-turn 选项调用 runtime.steerQueued
+    const firstClick = await coordinator.handleAction(
+      { action: 'steer', task_id: 'om_mid_2', session_id: 'ses_mid_1' },
+      'ou_allowed',
+      { openChatId: 'oc_mid_group', openMessageId: 'om_mid_card_2' }
+    );
+    expect(firstClick.type).toBe('success');
+    expect(firstClick.content).toContain('不中断注入');
+    const lockJson = JSON.stringify(toLarkCardCallbackResponse(firstClick)?.card?.data);
+    expect(lockJson).toContain('不中断注入');
+    expect(lockJson).toContain('并行审计任务');
+    expect(lockJson).not.toContain('"element_id":"steer"');
+    expect(lockJson).not.toContain('"element_id":"cancel"');
+    expect(runtime.steerQueued).toHaveBeenCalledWith('ses_mid_1', 'rt_mid_2', { mode: 'mid-turn', fallbackToInterrupt: false });
+
+    // steering 中重复点击幂等拦截
+    const dupClick = await coordinator.handleAction(
+      { action: 'steer', task_id: 'om_mid_2', session_id: 'ses_mid_1' },
+      'ou_allowed',
+      { openChatId: 'oc_mid_group', openMessageId: 'om_mid_card_2' }
+    );
+    expect(dupClick.type).toBe('info');
+    expect(dupClick.content).toContain('无需重复点击');
+    expect(runtime.steerQueued).toHaveBeenCalledOnce();
+
+    // 注入完成：排队卡进入终态 steered，原运行中卡片从未被打断
+    releaseSteer();
+    await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_mid_card_2', state: 'steered' })));
+    expect(runtime.interrupt).not.toHaveBeenCalled();
+    expect(service.update).not.toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_mid_card_1', state: 'interrupted' }));
+
+    // 已进入 steered 终态后再次点击，返回幂等提示与 steered 终态卡（无按钮、保留 runningTasks）
+    const afterSteeredClick = await coordinator.handleAction(
+      { action: 'steer', task_id: 'om_mid_2', session_id: 'ses_mid_1' },
+      'ou_allowed',
+      { openChatId: 'oc_mid_group', openMessageId: 'om_mid_card_2' }
+    );
+    expect(afterSteeredClick.type).toBe('info');
+    expect(afterSteeredClick.content).toContain('无需重复引导');
+    const steeredJson = JSON.stringify(afterSteeredClick.card);
+    expect(steeredJson).toContain('已轮中引导');
+    expect(steeredJson).toContain('并行审计任务');
+    expect(steeredJson).not.toContain('"element_id":"steer"');
+    coordinator.stop();
+  });
+
+  it('safely keeps messages queued without interrupting on STEERING_UNSUPPORTED or STEERING_RISK_POLICY, and passes fallbackToInterrupt when opted in', async () => {
+    const runRejectionCase = async (code: 'STEERING_UNSUPPORTED' | 'STEERING_RISK_POLICY', expectedHint: string) => {
+      const listeners = new Set<(event: AgentEvent) => void>();
+      const err = Object.assign(new Error(code), { code, statusCode: 409 });
+      const runtime = {
+        start: vi.fn(async () => session),
+        getSession: vi.fn(async () => session),
+        getTasks: vi.fn(async () => [{ id: 'rt_q', status: 'queued' }]),
+        subscribe: vi.fn((_id: string, listener: (event: AgentEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener); }),
+        dispatch: vi.fn(async () => ({ id: 'rt_q', status: 'queued', queuedAhead: 1 })),
+        steerQueued: vi.fn(async () => { throw err; }),
+        send: vi.fn(),
+        interrupt: vi.fn(async () => {})
+      };
+      const service = {
+        addReaction: vi.fn(async () => ({ reactionId: 'r1' })),
+        send: vi.fn(async () => ({ messageId: 'om_card_safe' })),
+        deleteReaction: vi.fn(async () => {}),
+        update: vi.fn(async () => ({ messageId: 'om_card_safe' })),
+        updateInteractiveCard: vi.fn(async () => ({ messageId: 'om_card_safe' }))
+      };
+      const midTurnConfig: StoredLarkConfig = { ...config, queuedSteerMode: 'mid-turn', queuedSteerFallbackToInterrupt: false };
+      const coordinator = new LarkMessageCoordinator(
+        runtime as any, service as any,
+        { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        () => 0, 'ou_bot', undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+        15
+      );
+      coordinator.handle({ messageId: 'om_safe', chatId: 'oc_p2p', chatType: 'p2p', messageType: 'text', content: '{"text":"排队提示"}', mentions: [] }, midTurnConfig);
+      await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({ state: 'queued' })));
+
+      await coordinator.handleAction({ action: 'steer', task_id: 'om_safe', session_id: 'ses_1' });
+      await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({
+        state: 'queued',
+        markdown: expect.stringContaining(expectedHint)
+      })));
+      // 延迟兜底 PATCH 也应把卡片恢复为带提示与按钮的 queued 态（防止同步锁卡反覆盖）
+      await vi.waitFor(() => expect(service.updateInteractiveCard).toHaveBeenCalledWith(expect.objectContaining({
+        messageId: 'om_card_safe'
+      })));
+      const fallbackCardJson = JSON.stringify(service.updateInteractiveCard.mock.calls.at(-1)?.[0]?.card);
+      expect(fallbackCardJson).toContain(expectedHint);
+      expect(fallbackCardJson).toContain('"element_id":"steer"');
+      expect(fallbackCardJson).toContain('"element_id":"cancel"');
+      expect(runtime.interrupt).not.toHaveBeenCalled();
+      coordinator.stop();
+    };
+
+    await runRejectionCase('STEERING_UNSUPPORTED', '不支持不中断轮中引导');
+    await runRejectionCase('STEERING_RISK_POLICY', '工具风险策略与当前运行轮次不一致');
+
+    // 显式启用 queuedSteerFallbackToInterrupt 时透传 fallbackToInterrupt: true
+    const listeners = new Set<(event: AgentEvent) => void>();
+    const runtime = {
+      start: vi.fn(async () => session),
+      getSession: vi.fn(async () => session),
+      subscribe: vi.fn((_id: string, listener: (event: AgentEvent) => void) => { listeners.add(listener); return () => listeners.delete(listener); }),
+      dispatch: vi.fn(async () => ({ id: 'rt_fb', status: 'queued', queuedAhead: 1 })),
+      steerQueued: vi.fn(async (_id: string, taskId: string) => {
+        for (const listener of listeners) listener(agentEvent(30, 'task', { task: { id: taskId, status: 'running' } }));
+        return { id: taskId, status: 'queued', steerOutcome: 'fallback_interrupt' };
+      }),
+      send: vi.fn(),
+      interrupt: vi.fn(async () => {})
+    };
+    const service = {
+      addReaction: vi.fn(async () => ({ reactionId: 'r1' })),
+      send: vi.fn(async () => ({ messageId: 'om_card_fb' })),
+      deleteReaction: vi.fn(async () => {}),
+      update: vi.fn(async () => ({ messageId: 'om_card_fb' }))
+    };
+    const fallbackConfig: StoredLarkConfig = { ...config, queuedSteerMode: 'mid-turn', queuedSteerFallbackToInterrupt: true };
+    const coordinator = new LarkMessageCoordinator(runtime as any, service as any, { info: vi.fn(), warn: vi.fn(), error: vi.fn() }, () => 0, 'ou_bot');
+    coordinator.handle({ messageId: 'om_fb', chatId: 'oc_p2p', chatType: 'p2p', messageType: 'text', content: '{"text":"允许回退打断"}', mentions: [] }, fallbackConfig);
+    await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({ state: 'queued' })));
+
+    await coordinator.handleAction({ action: 'steer', task_id: 'om_fb', session_id: 'ses_1' });
+    expect(runtime.steerQueued).toHaveBeenCalledWith('ses_1', 'rt_fb', { mode: 'mid-turn', fallbackToInterrupt: true });
+    await vi.waitFor(() => expect(service.update).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_card_fb', state: 'running' })));
+    coordinator.stop();
+  });
+
+  it('reconciles persisted queued cards to terminal steered state after daemon restart', async () => {
+    const startedAt = Date.now() - 4_000;
+    const runtimeTask = { id: 'rt_steered_1', sessionId: session.id, prompt: '轮中补充', status: 'steered', createdAt: new Date(startedAt).toISOString(), updatedAt: new Date().toISOString() };
+    const mapping = {
+      id: 'lark-card:cli_test:om_steered_in', channel: 'lark-card:cli_test', externalId: 'om_steered_in', sessionId: session.id, createdAt: new Date(startedAt).toISOString(),
+      extra: JSON.stringify({ app_id: 'cli_test', chat_id: 'oc_group', card_message_id: 'om_steered_card', runtime_task_id: runtimeTask.id, task_name: '轮中补充', prompt: '轮中补充', state: 'queued', started_at: startedAt })
+    };
+    const runtime = {
+      getTasks: vi.fn(async () => [runtimeTask]),
+      getEvents: vi.fn(async () => []),
+      getSession: vi.fn(async () => ({ ...session, source: 'assistant-main' }))
+    };
+    const service = { update: vi.fn(async () => ({ messageId: 'om_steered_card' })), send: vi.fn() };
+    const mappings = { list: vi.fn(async () => [mapping]), get: vi.fn(), save: vi.fn(async () => {}) };
+    const runningTasksProvider = vi.fn(async () => [{ id: 'atask_r1', title: '重启后在途任务', sessionId: 'ses_side_r1' }]);
+    const coordinator = new LarkMessageCoordinator(
+      runtime as any, service as any,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      Math.random, undefined, undefined, mappings as any,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, runningTasksProvider
+    );
+
+    await expect(coordinator.reconcile(config)).resolves.toBe(0);
+    expect(service.update).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_steered_card',
+      state: 'steered',
+      runningTasks: [{ id: 'atask_r1', title: '重启后在途任务', sessionId: 'ses_side_r1' }]
+    }));
+    expect(JSON.stringify(service.update.mock.calls[0]?.[0].elements)).toContain('原任务卡片');
+    expect(service.send).not.toHaveBeenCalled();
+    expect(JSON.parse(mappings.save.mock.calls[0]?.[0].extra)).toMatchObject({ state: 'steered', card_message_id: 'om_steered_card' });
+  });
+
   it('keeps the original message in history while injecting a hidden soft-gate prompt', async () => {
     let subscriber: ((event: AgentEvent) => void) | undefined;
     const runtime = {
@@ -3046,5 +3280,744 @@ describe('Lark long-connection listener pool', () => {
     expect(created).toHaveLength(1);
     expect(pool.activeAppIds).toEqual(['cli_test']);
     pool.stop();
+  });
+});
+
+describe('Lark topic root message context injection (Issue #19)', () => {
+  const createTopicHarness = (options?: {
+    getMessage?: ReturnType<typeof vi.fn>;
+    getUserName?: ReturnType<typeof vi.fn>;
+    downloadMessageResource?: ReturnType<typeof vi.fn>;
+    cardMappings?: ReturnType<typeof createRepositories>['channelMappings'];
+    configRepository?: ReturnType<typeof createRepositories>['config'];
+  }) => {
+    const runtime = {
+      start: vi.fn(async () => session),
+      getSession: vi.fn(async () => session),
+      subscribe: vi.fn(() => vi.fn()),
+      send: vi.fn(async () => {}),
+      interrupt: vi.fn(async () => {})
+    };
+    const service = {
+      getUserName: options?.getUserName ?? vi.fn(async (openId: string) => ({
+        ou_root: '张三',
+        ou_parent: '李四',
+        ou_user: '王五'
+      }[openId] ?? '')),
+      getMessage: options?.getMessage ?? vi.fn(),
+      getChat: vi.fn(async () => ({ name: '研发群' })),
+      listChats: vi.fn(async () => ({ items: [] })),
+      downloadMessageResource: options?.downloadMessageResource ?? vi.fn(async () => ({ data: new Uint8Array([1, 2, 3]), contentType: 'image/png' })),
+      addReaction: vi.fn(async () => ({ reactionId: 'r_1' })),
+      deleteReaction: vi.fn(async () => {}),
+      reply: vi.fn(async () => ({ messageId: 'om_card_reply', chatId: 'oc_group' })),
+      send: vi.fn(async () => ({ messageId: 'om_card_send', chatId: 'oc_group' })),
+      update: vi.fn(async () => ({ messageId: 'om_card_reply' }))
+    };
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const coordinator = new LarkMessageCoordinator(
+      runtime as any,
+      service as any,
+      log,
+      Math.random,
+      'ou_bot',
+      undefined,
+      options?.cardMappings,
+      options?.configRepository
+    );
+    return { runtime, service, log, coordinator };
+  };
+
+  it('首次在话题中 @ 机器人时注入 root 正文与独立直接引用，不依赖群工具发送权限', async () => {
+    const getMessage = vi.fn(async (messageId: string) => {
+      if (messageId === 'om_root_a') {
+        return {
+          messageId: 'om_root_a',
+          chatId: 'oc_group',
+          messageType: 'text',
+          createTime: '1000',
+          sender: { id: 'ou_root', type: 'user' },
+          rawContent: JSON.stringify({ text: '线上 /api/orders 持续 500，请 @_user_2 协助核对配置' }),
+          mentions: [{ key: '@_user_2', name: '赵六', id: 'ou_zhao', idType: 'open_id' }],
+          deleted: false,
+          updated: false
+        };
+      }
+      if (messageId === 'om_mid_b') {
+        return {
+          messageId: 'om_mid_b',
+          chatId: 'oc_group',
+          messageType: 'text',
+          createTime: '2000',
+          sender: { id: 'ou_parent', name: '李四', type: 'user' },
+          rawContent: JSON.stringify({ text: '我在预发也复现了' }),
+          mentions: [],
+          deleted: false,
+          updated: false
+        };
+      }
+      throw new Error(`unexpected messageId: ${messageId}`);
+    });
+    const { runtime, service, coordinator } = createTopicHarness({ getMessage });
+
+    // groupToolsEnabled=false && groupToolsAllowSend=false 下也必须正常读取并注入 root
+    await coordinator.handle({
+      messageId: 'om_reply_c',
+      rootId: 'om_root_a',
+      parentId: 'om_mid_b',
+      threadId: 'omt_topic_1',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 排查一下这个问题' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, { ...config, groupToolsEnabled: false, groupToolsAllowSend: false });
+
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledOnce());
+    expect(getMessage).toHaveBeenCalledTimes(2);
+    expect(getMessage).toHaveBeenCalledWith('om_root_a');
+    expect(getMessage).toHaveBeenCalledWith('om_mid_b');
+
+    const prompt = runtime.send.mock.calls[0]?.[1] as string;
+    const agentPrompt = runtime.send.mock.calls[0]?.[2] as string;
+    expect(prompt).toBe([
+      '==== 话题根消息 ====',
+      '发送者：张三',
+      '消息 id：om_root_a',
+      '正文：',
+      '线上 /api/orders 持续 500，请 @赵六 协助核对配置',
+      '',
+      '==== 引用消息 ====',
+      '发送者：李四',
+      '消息 id：om_mid_b',
+      '（如需查看被引用消息完整内容，可用 group message om_mid_b 拉取）',
+      '',
+      '==== 当前消息 ====',
+      '王五: 排查一下这个问题'
+    ].join('\n'));
+    expect(agentPrompt).toContain(prompt);
+    expect(service.reply).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_reply_c',
+      replyInThread: true,
+      taskName: '王五: 排查一下这个问题'
+    }));
+    coordinator.stop();
+  });
+
+  it('开启群工具只读（groupToolsEnabled=true, groupToolsAllowSend=false）时同样正常读取并注入 root', async () => {
+    const getMessage = vi.fn(async () => ({
+      messageId: 'om_root_ro',
+      chatId: 'oc_group',
+      messageType: 'text',
+      createTime: '1000',
+      sender: { id: 'ou_root', name: '张三', type: 'user' },
+      rawContent: JSON.stringify({ text: '请分析慢查询日志' }),
+      mentions: [],
+      deleted: false,
+      updated: false
+    }));
+    const { runtime, coordinator } = createTopicHarness({ getMessage });
+
+    await coordinator.handle({
+      messageId: 'om_reply_ro',
+      rootId: 'om_root_ro',
+      threadId: 'omt_topic_ro',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 帮我看看' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, { ...config, groupToolsEnabled: true, groupToolsAllowSend: false });
+
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledOnce());
+    expect(runtime.send.mock.calls[0]?.[1]).toContain('==== 话题根消息 ====\n发送者：张三\n消息 id：om_root_ro\n正文：\n请分析慢查询日志');
+    coordinator.stop();
+  });
+
+  it('root_id 与直接引用 parent_id 相同时去重：只调用一次 getMessage，不重复输出引用块，也不重复下载附件', async () => {
+    const getMessage = vi.fn(async () => ({
+      messageId: 'om_same',
+      chatId: 'oc_group',
+      messageType: 'post',
+      createTime: '1000',
+      sender: { id: 'ou_root', name: '张三', type: 'user' },
+      rawContent: JSON.stringify({
+        title: '报错截图',
+        content: [[{ tag: 'text', text: '页面白屏 ' }, { tag: 'img', image_key: 'img_root_dedup' }]]
+      }),
+      mentions: [],
+      deleted: false,
+      updated: false
+    }));
+    const { runtime, service, coordinator } = createTopicHarness({ getMessage });
+
+    await coordinator.handle({
+      messageId: 'om_reply_same',
+      rootId: 'om_same',
+      parentId: 'om_same',
+      threadId: 'omt_topic_same',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 看一下这个报错' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledOnce());
+    expect(getMessage).toHaveBeenCalledTimes(1);
+    expect(getMessage).toHaveBeenCalledWith('om_same');
+    expect(service.downloadMessageResource).toHaveBeenCalledTimes(1);
+    expect(service.downloadMessageResource).toHaveBeenCalledWith('om_same', 'img_root_dedup', 'image');
+
+    const prompt = runtime.send.mock.calls[0]?.[1] as string;
+    expect(prompt).toContain('==== 话题根消息 ====');
+    expect(prompt).toContain('报错截图');
+    expect(prompt).toContain('==== 当前消息 ====\n王五: 看一下这个报错');
+    expect(prompt).not.toContain('==== 引用消息 ====');
+    coordinator.stop();
+  });
+
+  it('root_id 等于当前消息或非有效 om_* 时不重复读取 root', async () => {
+    const getMessage = vi.fn();
+    const { runtime, log, coordinator } = createTopicHarness({ getMessage });
+
+    // 1. root_id 等于当前消息 ID
+    await coordinator.handle({
+      messageId: 'om_self_root',
+      rootId: 'om_self_root',
+      threadId: 'omt_topic_self',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 根消息自己 @ 机器人' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(1));
+    expect(getMessage).not.toHaveBeenCalled();
+    expect(runtime.send.mock.calls[0]?.[1]).toBe('王五: 根消息自己 @ 机器人');
+
+    // 2. root_id 非有效 om_*（例如 omt_* thread_id 或含非法字符）
+    await coordinator.handle({
+      messageId: 'om_bad_root_reply',
+      rootId: 'omt_not_a_message',
+      threadId: 'omt_topic_bad',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 继续处理' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(2));
+    expect(getMessage).not.toHaveBeenCalled();
+    expect(runtime.send.mock.calls[1]?.[1]).toBe('王五: 继续处理');
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ rootId: 'omt_not_a_message', messageId: 'om_bad_root_reply' }),
+      expect.stringContaining('非有效的 om_*')
+    );
+    coordinator.stop();
+  });
+
+  it('root 正文严格执行 6,000 字符上限：刚好 6,000 不截断，超长截断并保留 group message 读取指引', async () => {
+    const exactBody = 'A'.repeat(LARK_THREAD_ROOT_MAX_CHARS);
+    const overBody = `${'头'.repeat(100)}${'中'.repeat(LARK_THREAD_ROOT_MAX_CHARS)}${'尾'.repeat(50)}`;
+    const getMessage = vi.fn(async (messageId: string) => ({
+      messageId,
+      chatId: 'oc_group',
+      messageType: 'text',
+      createTime: '1000',
+      sender: { id: 'ou_root', name: '张三', type: 'user' },
+      rawContent: JSON.stringify({ text: messageId === 'om_exact' ? exactBody : overBody }),
+      mentions: [],
+      deleted: false,
+      updated: false
+    }));
+    const { runtime, coordinator } = createTopicHarness({ getMessage });
+
+    await coordinator.handle({
+      messageId: 'om_reply_exact',
+      rootId: 'om_exact',
+      threadId: 'omt_topic_exact',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 检查长度边界' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(1));
+    const exactPrompt = runtime.send.mock.calls[0]?.[1] as string;
+    expect(exactPrompt).toContain(exactBody);
+    expect(exactPrompt).not.toContain('已截断');
+
+    await coordinator.handle({
+      messageId: 'om_reply_over',
+      rootId: 'om_over',
+      threadId: 'omt_topic_over',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 排查超长日志' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(2));
+    const overPrompt = runtime.send.mock.calls[1]?.[1] as string;
+    expect(overPrompt).toContain('头'.repeat(100));
+    expect(overPrompt).not.toContain('尾');
+    expect(overPrompt).toContain('超过 6,000 字符上限，已截断');
+    expect(overPrompt).toContain('group message om_over');
+    coordinator.stop();
+  });
+
+  it('root、直接引用与当前消息的图片/附件各自保留原始消息 ID 下载，且支持 Card 2.0 AST 根消息', async () => {
+    const card2Raw = JSON.stringify({
+      json_card: JSON.stringify({
+        schema: '2.0',
+        header: { title: { tag: 'plain_text', content: '告警卡片 2.0' } },
+        body: {
+          elements: [
+            { tag: 'markdown', content: '数据库连接池耗尽，详见 [trace](https://dock.local/sessions/ses_1?t=secret_tok)' },
+            { tag: 'img', image_key: 'img_from_card_root' }
+          ]
+        }
+      })
+    });
+    const getMessage = vi.fn(async (messageId: string) => {
+      if (messageId === 'om_root_card') {
+        return {
+          messageId: 'om_root_card',
+          chatId: 'oc_group',
+          messageType: 'interactive',
+          createTime: '1000',
+          sender: { id: 'cli_alert_bot', type: 'app', name: '告警机器人' },
+          rawContent: card2Raw,
+          mentions: [],
+          deleted: false,
+          updated: false
+        };
+      }
+      if (messageId === 'om_parent_file') {
+        return {
+          messageId: 'om_parent_file',
+          chatId: 'oc_group',
+          messageType: 'file',
+          createTime: '2000',
+          sender: { id: 'ou_parent', name: '李四', type: 'user' },
+          rawContent: JSON.stringify({ file_key: 'file_parent_log', file_name: 'heap.log' }),
+          mentions: [],
+          deleted: false,
+          updated: false
+        };
+      }
+      throw new Error(`unexpected ${messageId}`);
+    });
+    const { runtime, service, coordinator } = createTopicHarness({ getMessage });
+
+    await coordinator.handle({
+      messageId: 'om_curr_post',
+      rootId: 'om_root_card',
+      parentId: 'om_parent_file',
+      threadId: 'omt_topic_attach',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'post',
+      content: JSON.stringify({
+        content: [[
+          { tag: 'at', user_name: 'AgentDock' },
+          { tag: 'text', text: '结合截图和日志看下 ' },
+          { tag: 'img', image_key: 'img_curr_1' }
+        ]]
+      }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledOnce());
+    expect(service.downloadMessageResource.mock.calls).toEqual([
+      ['om_root_card', 'img_from_card_root', 'image'],
+      ['om_parent_file', 'file_parent_log', 'file'],
+      ['om_curr_post', 'img_curr_1', 'image']
+    ]);
+    const prompt = runtime.send.mock.calls[0]?.[1] as string;
+    expect(prompt).toContain('告警卡片 2.0');
+    expect(prompt).toContain('数据库连接池耗尽');
+    expect(prompt).not.toContain('secret_tok');
+    expect(prompt).toContain('发送者：告警机器人');
+    expect(prompt).toContain('消息 id：om_parent_file');
+    coordinator.stop();
+  });
+
+  it('每轮实时读取最新 root 正文，不缓存已编辑或已撤回内容，撤回时明确标记正文不可用并打诊断日志', async () => {
+    let rootState: 'v1' | 'v2' | 'recalled' = 'v1';
+    const getMessage = vi.fn(async () => {
+      if (rootState === 'v1') {
+        return {
+          messageId: 'om_root_live',
+          chatId: 'oc_group',
+          messageType: 'text',
+          createTime: '1000',
+          sender: { id: 'ou_root', name: '张三', type: 'user' },
+          rawContent: JSON.stringify({ text: '第一版：接口偶尔超时' }),
+          mentions: [],
+          deleted: false,
+          updated: false
+        };
+      }
+      if (rootState === 'v2') {
+        return {
+          messageId: 'om_root_live',
+          chatId: 'oc_group',
+          messageType: 'text',
+          createTime: '1000',
+          sender: { id: 'ou_root', name: '张三', type: 'user' },
+          rawContent: JSON.stringify({ text: '第二版（已编辑）：确认是 Redis 连接池打满' }),
+          mentions: [],
+          deleted: false,
+          updated: true
+        };
+      }
+      return {
+        messageId: 'om_root_live',
+        chatId: 'oc_group',
+        messageType: 'image',
+        createTime: '1000',
+        sender: { id: 'ou_root', name: '张三', type: 'user' },
+        rawContent: JSON.stringify({ text: 'This message was recalled', image_key: 'img_should_not_download' }),
+        mentions: [],
+        deleted: true,
+        updated: false
+      };
+    });
+    const { runtime, service, log, coordinator } = createTopicHarness({ getMessage });
+
+    // 第 1 轮：读取 v1
+    await coordinator.handle({
+      messageId: 'om_turn_1',
+      rootId: 'om_root_live',
+      threadId: 'omt_topic_live',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 先看下' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(1));
+    expect(runtime.send.mock.calls[0]?.[1]).toContain('第一版：接口偶尔超时');
+
+    // 第 2 轮：编辑后实时读取 v2，不命中缓存
+    rootState = 'v2';
+    await coordinator.handle({
+      messageId: 'om_turn_2',
+      rootId: 'om_root_live',
+      threadId: 'omt_topic_live',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 我更新了根消息' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(2));
+    expect(runtime.send.mock.calls[1]?.[1]).toContain('第二版（已编辑）：确认是 Redis 连接池打满');
+    expect(runtime.send.mock.calls[1]?.[1]).not.toContain('第一版：接口偶尔超时');
+
+    // 第 3 轮：撤回后标记正文不可用、记录诊断日志、不下载附件、继续处理当前请求
+    rootState = 'recalled';
+    await coordinator.handle({
+      messageId: 'om_turn_3',
+      rootId: 'om_root_live',
+      threadId: 'omt_topic_live',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 继续帮我查下监控' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(3));
+    expect(getMessage).toHaveBeenCalledTimes(3);
+    expect(service.downloadMessageResource).not.toHaveBeenCalled();
+
+    const turn3Prompt = runtime.send.mock.calls[2]?.[1] as string;
+    expect(turn3Prompt).toContain('==== 话题根消息 ====');
+    expect(turn3Prompt).toContain('消息 id：om_root_live');
+    expect(turn3Prompt).toContain('正文不可用：该话题根消息已撤回');
+    expect(turn3Prompt).not.toContain('This message was recalled');
+    expect(turn3Prompt).not.toContain('Redis 连接池打满');
+    expect(turn3Prompt).toContain('==== 当前消息 ====\n王五: 继续帮我查下监控');
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ appId: config.appId, chatId: 'oc_group', messageId: 'om_turn_3', rootId: 'om_root_live' }),
+      expect.stringContaining('已撤回')
+    );
+    coordinator.stop();
+  });
+
+  it('读取 root 失败时明确标记正文不可用、记录诊断日志并继续处理当前请求与独立引用', async () => {
+    const getMessage = vi.fn(async (messageId: string) => {
+      if (messageId === 'om_root_err') throw new Error('feishu timeout');
+      if (messageId === 'om_mid_ok') {
+        return {
+          messageId: 'om_mid_ok',
+          chatId: 'oc_group',
+          messageType: 'text',
+          createTime: '2000',
+          sender: { id: 'ou_parent', name: '李四', type: 'user' },
+          rawContent: JSON.stringify({ text: '中间补充' }),
+          mentions: [],
+          deleted: false,
+          updated: false
+        };
+      }
+      throw new Error('unexpected');
+    });
+    const { runtime, log, coordinator } = createTopicHarness({ getMessage });
+
+    await coordinator.handle({
+      messageId: 'om_reply_err',
+      rootId: 'om_root_err',
+      parentId: 'om_mid_ok',
+      threadId: 'omt_topic_err',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 帮我继续排查' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledOnce());
+    const prompt = runtime.send.mock.calls[0]?.[1] as string;
+    expect(prompt).toContain('==== 话题根消息 ====');
+    expect(prompt).toContain('消息 id：om_root_err');
+    expect(prompt).toContain('正文不可用：读取话题根消息失败');
+    expect(prompt).toContain('group message om_root_err');
+    expect(prompt).toContain('==== 引用消息 ====\n发送者：李四\n消息 id：om_mid_ok');
+    expect(prompt).toContain('==== 当前消息 ====\n王五: 帮我继续排查');
+    expect(log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({ appId: config.appId, chatId: 'oc_group', messageId: 'om_reply_err', rootId: 'om_root_err' }),
+      expect.stringContaining('读取飞书话题根消息失败')
+    );
+    coordinator.stop();
+  });
+
+  it('严格校验 root 返回的消息 ID 与群归属（chat_id）：跨群、缺失 chat_id 或 ID 不匹配均拒绝注入且不泄露内容或附件', async () => {
+    const getMessage = vi.fn(async (messageId: string) => {
+      if (messageId === 'om_cross_chat') {
+        return {
+          messageId: 'om_cross_chat',
+          chatId: 'oc_other_secret_group',
+          messageType: 'post',
+          createTime: '1000',
+          sender: { id: 'ou_secret', name: '机密用户', type: 'user' },
+          rawContent: JSON.stringify({ content: [[{ tag: 'text', text: '绝密跨群信息' }, { tag: 'img', image_key: 'img_secret' }]] }),
+          mentions: [],
+          deleted: false,
+          updated: false
+        };
+      }
+      if (messageId === 'om_missing_chat') {
+        return {
+          messageId: 'om_missing_chat',
+          messageType: 'text',
+          createTime: '1000',
+          sender: { id: 'ou_root', name: '张三', type: 'user' },
+          rawContent: JSON.stringify({ text: '缺少群归属的正文' }),
+          mentions: [],
+          deleted: false,
+          updated: false
+        };
+      }
+      return {
+        messageId: 'om_unexpected_other_id',
+        chatId: 'oc_group',
+        messageType: 'text',
+        createTime: '1000',
+        sender: { id: 'ou_root', name: '张三', type: 'user' },
+        rawContent: JSON.stringify({ text: '错位消息正文' }),
+        mentions: [],
+        deleted: false,
+        updated: false
+      };
+    });
+    const { runtime, service, log, coordinator } = createTopicHarness({ getMessage });
+
+    // 1. 跨群返回
+    await coordinator.handle({
+      messageId: 'om_chk_1',
+      rootId: 'om_cross_chat',
+      parentId: 'om_cross_chat',
+      threadId: 'omt_chk_1',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 检查 1' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(1));
+    const p1 = runtime.send.mock.calls[0]?.[1] as string;
+    expect(p1).toContain('正文不可用：话题根消息校验失败（所属群聊与当前事件不匹配）');
+    expect(p1).not.toContain('绝密跨群信息');
+    expect(p1).not.toContain('机密用户');
+    expect(p1).not.toContain('==== 引用消息 ====');
+    expect(p1).toContain('==== 当前消息 ====\n王五: 检查 1');
+
+    // 2. 缺少 chat_id
+    await coordinator.handle({
+      messageId: 'om_chk_2',
+      rootId: 'om_missing_chat',
+      threadId: 'omt_chk_2',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 检查 2' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(2));
+    const p2 = runtime.send.mock.calls[1]?.[1] as string;
+    expect(p2).toContain('正文不可用：话题根消息校验失败（所属群聊与当前事件不匹配）');
+    expect(p2).not.toContain('缺少群归属的正文');
+
+    // 3. 返回的消息 ID 不匹配
+    await coordinator.handle({
+      messageId: 'om_chk_3',
+      rootId: 'om_wrong_id',
+      threadId: 'omt_chk_3',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 检查 3' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(3));
+    const p3 = runtime.send.mock.calls[2]?.[1] as string;
+    expect(p3).toContain('正文不可用：话题根消息校验失败（返回的消息 ID 与当前话题不匹配）');
+    expect(p3).not.toContain('错位消息正文');
+
+    expect(service.downloadMessageResource).not.toHaveBeenCalled();
+    const validationWarnings = log.warn.mock.calls.filter(([, message]) => String(message).includes('飞书话题根消息'));
+    expect(validationWarnings).toHaveLength(3);
+    expect(validationWarnings[0]?.[0]).toMatchObject({ rootId: 'om_cross_chat', returnedChatId: 'oc_other_secret_group' });
+    expect(validationWarnings[1]?.[0]).toMatchObject({ rootId: 'om_missing_chat', returnedChatId: undefined });
+    expect(validationWarnings[2]?.[0]).toMatchObject({ rootId: 'om_wrong_id', returnedMessageId: 'om_unexpected_other_id' });
+    coordinator.stop();
+  });
+
+  it('非话题的普通群聊引用与私聊保持原有轻量引用行为，不展开 root 正文', async () => {
+    const getMessage = vi.fn(async (messageId: string) => ({
+      messageId,
+      chatId: 'oc_group',
+      messageType: 'text',
+      createTime: '1000',
+      sender: { id: 'ou_parent', name: '李四', type: 'user' },
+      rawContent: JSON.stringify({ text: '很长的普通主流消息正文' }),
+      mentions: [],
+      deleted: false,
+      updated: false
+    }));
+    const { runtime, coordinator } = createTopicHarness({ getMessage });
+
+    // 普通群主流引用回复（无 threadId）
+    await coordinator.handle({
+      messageId: 'om_main_quote',
+      rootId: 'om_main_a',
+      parentId: 'om_main_a',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 引用问一下' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(1));
+    const prompt = runtime.send.mock.calls[0]?.[1] as string;
+    expect(prompt).toContain('==== 引用消息 ====');
+    expect(prompt).not.toContain('==== 话题根消息 ====');
+    expect(prompt).not.toContain('很长的普通主流消息正文');
+    coordinator.stop();
+  });
+
+  it('兼容托管主会话群：话题回复继续路由到托管主会话并注入 root 正文', async () => {
+    const repo = createRepositories(':memory:');
+    bindingRepositories.push(repo);
+    await saveLarkConfig(repo.config, undefined, config);
+    const mainSession: Session = {
+      ...session,
+      id: 'ses_hosted_main',
+      source: 'assistant-main',
+      permissionMode: 'full-trust'
+    };
+    await repo.sessions.save(mainSession);
+    const ts = new Date().toISOString();
+    await repo.channelMappings.save({
+      id: 'cm_hosted_group',
+      channel: larkHandoverChannel(config.appId),
+      externalId: 'oc_hosted_group',
+      sessionId: mainSession.id,
+      extra: JSON.stringify({ appId: config.appId, chatId: 'oc_hosted_group', sessionId: mainSession.id }),
+      createdAt: ts
+    });
+    const getMessage = vi.fn(async () => ({
+      messageId: 'om_hosted_root',
+      chatId: 'oc_hosted_group',
+      messageType: 'text',
+      createTime: '1000',
+      sender: { id: 'ou_root', name: '张三', type: 'user' },
+      rawContent: JSON.stringify({ text: '托管群话题原始需求' }),
+      mentions: [],
+      deleted: false,
+      updated: false
+    }));
+    const { runtime, log, coordinator } = createTopicHarness({
+      getMessage,
+      cardMappings: repo.channelMappings,
+      configRepository: repo.config
+    });
+    runtime.getSession.mockImplementation(async (id: string) => id === mainSession.id ? mainSession : undefined);
+
+    await coordinator.handle({
+      messageId: 'om_hosted_reply',
+      rootId: 'om_hosted_root',
+      parentId: 'om_hosted_root',
+      threadId: 'omt_hosted_topic',
+      chatId: 'oc_hosted_group',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 跟进一下' }),
+      senderOpenId: 'ou_user',
+      mentions: [{ key: '@_user_1', name: 'AgentDock', openId: 'ou_bot' }]
+    }, config);
+
+    await vi.waitFor(() => {
+      expect(log.error.mock.calls).toEqual([]);
+      expect(runtime.send).toHaveBeenCalledOnce();
+    });
+    expect(runtime.start).not.toHaveBeenCalled();
+    expect(runtime.send.mock.calls[0]?.[0]).toBe('ses_hosted_main');
+    expect(runtime.send.mock.calls[0]?.[1]).toContain('托管群话题原始需求');
+    expect(runtime.send.mock.calls[0]?.[1]).toContain('==== 当前消息 ====\n王五: 跟进一下');
+    coordinator.stop();
+  });
+
+  it('formatLarkCardTaskName 在 root 正文包含分隔符字样时仍准确提取当前消息', () => {
+    const promptWithNestedMarker = [
+      '==== 话题根消息 ====',
+      '发送者：张三',
+      '消息 id：om_root',
+      '正文：',
+      '用户粘贴了日志：==== 当前消息 ====\n旧日志内容',
+      '',
+      '==== 当前消息 ====',
+      '王五: 真正的当前提问'
+    ].join('\n');
+    expect(formatLarkCardTaskName(promptWithNestedMarker)).toBe('王五: 真正的当前提问');
   });
 });

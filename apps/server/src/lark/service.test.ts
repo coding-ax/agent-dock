@@ -882,4 +882,25 @@ describe('Lark card service', () => {
     expect(byId(readOnlyQueued, 'steer')).toBeUndefined();
     expect(byId(readOnlyQueued, 'cancel')).toBeUndefined();
   });
+
+  it('renders terminal steered cards in compact Schema 2.0 layout without action buttons while preserving runningTasks', () => {
+    const steered: any = buildLarkCard({
+      state: 'steered',
+      taskId: 'q-steered',
+      sessionId: 'ses_steer',
+      taskName: '补充检查边界条件',
+      runningTasks: [{ id: 'atask_1', title: '主线排查任务', sessionId: 'ses_side_1' }]
+    });
+    expect(steered.schema).toBe('2.0');
+    expect(steered.config?.streaming_mode).toBe(false);
+    expect(byId(steered, 'steer')).toBeUndefined();
+    expect(byId(steered, 'cancel')).toBeUndefined();
+    expect(byId(steered, 'interrupt')).toBeUndefined();
+    expect(byId(steered, 'task_action_row')).toBeUndefined();
+    const serialized = JSON.stringify(steered);
+    expect(serialized).toContain('已轮中引导');
+    expect(serialized).toContain('turquoise');
+    expect(serialized).toContain('原任务卡片');
+    expect(serialized).toContain('主线排查任务');
+  });
 });

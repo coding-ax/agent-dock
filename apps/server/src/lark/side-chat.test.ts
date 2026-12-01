@@ -76,6 +76,17 @@ function createFakeRuntime() {
 function createFakeLarkService() {
   return {
     getUserName: vi.fn(async () => '小明'),
+    getMessage: vi.fn(async (messageId: string) => ({
+      messageId,
+      chatId: 'oc_group_1',
+      messageType: 'text',
+      createTime: '1000',
+      sender: { id: 'ou_user_1', name: '小明', type: 'user' },
+      rawContent: JSON.stringify({ text: '/btw remind 灰度是什么，是本次新增的吗' }),
+      mentions: [],
+      deleted: false,
+      updated: false
+    })),
     getChat: vi.fn(async () => ({ name: '研发群' })),
     listChats: vi.fn(async () => ({ items: [] })),
     addReaction: vi.fn(async () => ({ reactionId: 'r1' })),
@@ -179,6 +190,8 @@ describe('飞书机器人侧边对话（/btw 与话题续聊）', () => {
     expect(runtime.start).toHaveBeenCalledTimes(2); // 没有新建第三个会话
     expect(runtime.send.mock.calls[2]?.[0]).toBe(sideSessionId);
     expect(runtime.send.mock.calls[2]?.[1]).toBe('小明: 那它的配置开关在哪里？');
+    // 侧边对话 /btw 已有自己的首轮与历史上下文，绝不应重复读取/注入其触发 root。
+    expect(service.getMessage).not.toHaveBeenCalled();
     expect(service.reply).toHaveBeenLastCalledWith(expect.objectContaining({
       messageId: 'om_btw_followup',
       replyInThread: true,

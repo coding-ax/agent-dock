@@ -5,6 +5,10 @@ import { sleep } from '../daemon/time.js';
 import { getActiveServerLocale } from '../locale-service.js';
 import { webAccessSessionToken } from '../web-access.js';
 import {
+  buildLarkCompactCardBody,
+  buildLarkCompactCardHeader
+} from './card-layout.js';
+import {
   buildLarkRunningTasksElement,
   withLarkCardRunningTasks,
   createMainSessionRunningTasksProvider,
@@ -26,7 +30,7 @@ export {
   type LarkRunningTasksProvider
 };
 
-export const larkCardStates = ['queued', 'running', 'completed', 'failed', 'interrupted'] as const;
+export const larkCardStates = ['queued', 'running', 'completed', 'failed', 'interrupted', 'steered'] as const;
 export type LarkCardState = (typeof larkCardStates)[number];
 export const larkReceiveIdTypes = ['open_id', 'union_id', 'user_id', 'email', 'chat_id'] as const;
 export type LarkReceiveIdType = (typeof larkReceiveIdTypes)[number];
@@ -205,7 +209,7 @@ export function withLarkCardSourceBadge(
   const body = card.body as { elements?: Array<Record<string, unknown>> } | undefined;
   if (!body || !Array.isArray(body.elements)) return card;
   if (body.elements.some(el => el?.element_id === 'task_source_badge')) return card;
-  const el = buildLarkSourceBadgeElement(badge, { note: options.note, margin: '0px 0px 6px 0px' });
+  const el = buildLarkSourceBadgeElement(badge, { note: options.note, margin: '0px' });
   if (!el) return card;
   return {
     ...card,
@@ -494,7 +498,8 @@ const statePresentationColor = {
   running: 'wathet',
   completed: 'green',
   failed: 'yellow',
-  interrupted: 'grey'
+  interrupted: 'grey',
+  steered: 'turquoise'
 } as const;
 
 function getStatePresentation(state: LarkCardState, locale: Locale) {
@@ -763,7 +768,13 @@ export function buildLarkCard(input: LarkCardInput = {}) {
   const taskId = String(input.taskId ?? Date.now()).trim();
   const elapsedSeconds = Number(input.elapsedSeconds ?? 0);
   if (!Number.isFinite(elapsedSeconds) || elapsedSeconds < 0) throw new LarkServiceError('INVALID_ELAPSED_SECONDS', 'elapsedSeconds must be a non-negative number', 400);
-  const content = input.markdown !== undefined ? String(input.markdown) : state === 'completed' ? tShared(locale, 'lark.card.completedDefault') : '';
+  const content = input.markdown !== undefined
+    ? String(input.markdown)
+    : state === 'completed'
+      ? tShared(locale, 'lark.card.completedDefault')
+      : state === 'steered'
+        ? tShared(locale, 'lark.card.steeredDefault')
+        : '';
   const liveTitle = state === 'running' ? tShared(locale, 'lark.card.state.runningLive') : presentation.title;
   const callbackSessionOpt = input.sessionId ? { session_id: input.sessionId } : {};
   const defaultActionButtons = input.readOnly
@@ -1024,52 +1035,48 @@ export type LarkChoiceCardInput = {
 
 /** 卡片 2.0 的纯正文 + 按钮卡片；单独导出，便于用飞书 CardKit 做结构校验。 */
 export function buildChoiceCard(input: LarkChoiceCardInput) {
-  const badgeEl = input.sourceBadge ? buildLarkSourceBadgeElement(input.sourceBadge, { margin: '0px 0px 4px 0px' }) : undefined;
+  const badgeEl = input.sourceBadge ? buildLarkSourceBadgeElement(input.sourceBadge, { margin: '0px' }) : undefined;
   const summaryBadge = input.sourceBadge?.label?.trim() ? `[${input.sourceBadge.label.trim()}] ` : '';
   return {
     schema: '2.0',
     config: { update_multi: true, width_mode: 'default', summary: { content: `${summaryBadge}${input.title}` } },
-    header: { template: 'blue', title: { tag: 'plain_text', content: input.title } },
-    body: {
-      direction: 'vertical',
-      elements: [
-        ...(badgeEl ? [badgeEl] : []),
-        { tag: 'markdown', content: input.markdown },
-        // 卡片 2.0 没有 1.0 的 action 容器；按钮必须直接放进 body 或 column_set。
-        // 之前套了 action 容器，飞书返回 230099「Failed to create card content」，询问卡片全部发不出去。
-        ...(input.buttons.length ? [{
-          tag: 'column_set',
-          flex_mode: 'none',
-          horizontal_spacing: '8px',
-          columns: input.buttons.map(button => ({
-            tag: 'column',
-            width: 'auto',
-            elements: [{
-              tag: 'button',
-              text: { tag: 'plain_text', content: button.label },
-              type: button.style ?? 'default',
-              behaviors: [{ type: 'callback', value: { action: button.action, ...(button.value ?? {}) } }]
-            }]
-          }))
-        }] : [])
-      ]
-    }
+    header: buildLarkCompactCardHeader({ template: 'blue', title: input.title }),
+    body: buildLarkCompactCardBody([
+      ...(badgeEl ? [badgeEl] : []),
+      { tag: 'markdown', content: input.markdown, text_size: 'normal_v2', margin: badgeEl ? '2px 0px 0px 0px' : '0px' },
+      // 卡片 2.0 没有 1.0 的 action 容器；按钮必须直接放进 body 或 column_set。
+      // 之前套了 action 容器，飞书返回 230099「Failed to create card content」，询问卡片全部发不出去。
+      ...(input.buttons.length ? [{
+        tag: 'column_set',
+        flex_mode: 'none',
+        horizontal_spacing: '8px',
+        margin: '4px 0px 0px 0px',
+        columns: input.buttons.map(button => ({
+          tag: 'column',
+          width: 'auto',
+          elements: [{
+            tag: 'button',
+            text: { tag: 'plain_text', content: button.label },
+            type: button.style ?? 'default',
+            size: 'small',
+            behaviors: [{ type: 'callback', value: { action: button.action, ...(button.value ?? {}) } }]
+          }]
+        }))
+      }] : [])
+    ])
   };
 }
 
 /** 轻量选择卡片的锁定结果态（同步回调返回与异步 PATCH 兜底共用）。 */
 export function buildChoiceResolvedCard(input: { text: string; sourceBadge?: LarkCardSourceBadge }): Record<string, unknown> {
-  const badgeEl = input.sourceBadge ? buildLarkSourceBadgeElement(input.sourceBadge, { margin: '0px 0px 4px 0px' }) : undefined;
+  const badgeEl = input.sourceBadge ? buildLarkSourceBadgeElement(input.sourceBadge, { margin: '0px' }) : undefined;
   return {
     schema: '2.0',
     config: { update_multi: true },
-    body: {
-      direction: 'vertical',
-      elements: [
-        ...(badgeEl ? [badgeEl] : []),
-        { tag: 'markdown', content: input.text }
-      ]
-    }
+    body: buildLarkCompactCardBody([
+      ...(badgeEl ? [badgeEl] : []),
+      { tag: 'markdown', content: input.text, text_size: 'normal_v2', margin: badgeEl ? '2px 0px 0px 0px' : '0px' }
+    ])
   };
 }
 
@@ -1287,14 +1294,14 @@ export class LarkCardService {
     const idempotencyKey = input.idempotencyKey?.trim().slice(0, 50);
     const locale = input.locale ?? getActiveServerLocale();
     const resolvedBadge = input.sourceBadge ?? buildLarkNotificationSourceBadge(undefined, locale);
-    const badgeEl = buildLarkSourceBadgeElement(resolvedBadge, { margin: '0px 0px 4px 0px' });
+    const badgeEl = buildLarkSourceBadgeElement(resolvedBadge, { margin: '0px' });
     const runningTasksEl = buildLarkRunningTasksElement(input.runningTasks, {
       webBaseUrl: input.webBaseUrl,
       locale
     });
     const elements: Array<Record<string, unknown>> = [
       ...(badgeEl ? [badgeEl] : []),
-      { tag: 'markdown', content: degradeRichMarkdownForLark(input.markdown, locale), text_align: 'left', text_size: 'normal_v2', margin: '0px' },
+      { tag: 'markdown', content: degradeRichMarkdownForLark(input.markdown, locale), text_align: 'left', text_size: 'normal_v2', margin: badgeEl ? '2px 0px 0px 0px' : '0px' },
       ...(runningTasksEl ? [runningTasksEl] : [])
     ];
     if (input.actionUrl) {
@@ -1304,7 +1311,7 @@ export class LarkCardService {
         type: 'primary_text',
         size: 'small',
         behaviors: [{ type: 'open_url', default_url: input.actionUrl }],
-        margin: '8px 0px 0px 0px'
+        margin: '4px 0px 0px 0px'
       });
     }
     const summaryBadge = resolvedBadge?.label?.trim() ? `[${resolvedBadge.label.trim()}] ` : '';
@@ -1314,12 +1321,12 @@ export class LarkCardService {
         wide_screen_mode: true,
         ...(input.summary ? { summary: { content: `${summaryBadge}${input.summary}`.slice(0, 120) } } : {})
       },
-      header: {
+      header: buildLarkCompactCardHeader({
         template: input.template ?? 'blue',
-        title: { tag: 'plain_text', content: input.title },
-        ...(input.subtitle ? { subtitle: { tag: 'plain_text', content: input.subtitle } } : {})
-      },
-      body: { direction: 'vertical', elements }
+        title: input.title,
+        ...(input.subtitle ? { subtitle: input.subtitle } : {})
+      }),
+      body: buildLarkCompactCardBody(elements)
     };
     const payload = await this.request(`/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(resolvedType)}`, {
       body: {

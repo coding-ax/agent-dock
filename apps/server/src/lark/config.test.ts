@@ -122,3 +122,46 @@ describe('Lark bot turnSync defaults & persistence', () => {
     });
   });
 });
+
+describe('Lark bot queuedSteerMode defaults & persistence', () => {
+  it('defaults newly created bots to mid-turn steering with fallback disabled, while keeping legacy records backward-compatible as interrupt', async () => {
+    const repo = repository();
+    const created = await configured(repo);
+    expect(created.queuedSteerMode).toBe('mid-turn');
+    expect(created.queuedSteerFallbackToInterrupt).toBe(false);
+
+    const { bots: createdPublic } = publicLarkConfigs([created]);
+    expect(createdPublic[0]).toMatchObject({
+      queuedSteerMode: 'mid-turn',
+      queuedSteerFallbackToInterrupt: false
+    });
+
+    await repo.set('lark.bots', JSON.stringify([{ appId: 'cli_legacy_steer', appSecret: 'secret' }]));
+    const legacy = await readLarkConfig(repo, 'cli_legacy_steer');
+    expect(legacy?.queuedSteerMode).toBe('interrupt');
+    expect(legacy?.queuedSteerFallbackToInterrupt).toBe(false);
+  });
+
+  it('persists explicit queuedSteerMode and fallbackToInterrupt updates and resets fallback when switched to interrupt', async () => {
+    const repo = repository();
+    await configured(repo, { queuedSteerMode: 'mid-turn', queuedSteerFallbackToInterrupt: true });
+    expect(await readLarkConfig(repo, 'cli_test')).toMatchObject({
+      queuedSteerMode: 'mid-turn',
+      queuedSteerFallbackToInterrupt: true
+    });
+
+    // 无关保存应保留现有配置
+    await configured(repo, { originalAppId: 'cli_test', preInjectPrompt: 'hello' });
+    expect(await readLarkConfig(repo, 'cli_test')).toMatchObject({
+      queuedSteerMode: 'mid-turn',
+      queuedSteerFallbackToInterrupt: true
+    });
+
+    // 切回 interrupt 时自动关闭 fallbackToInterrupt
+    await configured(repo, { originalAppId: 'cli_test', queuedSteerMode: 'interrupt' });
+    expect(await readLarkConfig(repo, 'cli_test')).toMatchObject({
+      queuedSteerMode: 'interrupt',
+      queuedSteerFallbackToInterrupt: false
+    });
+  });
+});
