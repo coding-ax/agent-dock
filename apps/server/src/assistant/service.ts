@@ -42,8 +42,12 @@ const SIGNAL_THROTTLE_MS: Record<AssistantSignalKind, number> = {
   failed: 2 * 60_000,
   interrupted: 2 * 60_000,
   // 用户停止后主会话最该做的是停下来，不是再触发一轮督办；同一事项短时间内重复停止直接压掉。
-  user_stopped: 30 * 60_000
+  user_stopped: 30 * 60_000,
+  adopted: 60_000
 };
+const INTERNAL_ADOPT_PREFIXES = ['lark-avatar', 'router', 'delegated'] as const;
+const ADOPT_BUSY_STATES = new Set<Session['state']>(['starting', 'thinking', 'running_tool', 'interrupting', 'waiting_for_permission']);
+const isInternalSessionSource = (source?: string) => Boolean(source && INTERNAL_ADOPT_PREFIXES.some(prefix => source.startsWith(prefix)));
 const STOP_LOOP_WINDOW_MS = 10 * 60_000;
 const STALL_DEFAULT_MINUTES = 20;
 const MAX_OUTPUT = 4 * 1024;
@@ -153,8 +157,12 @@ export interface AssistantServiceOptions {
   boardSnapshot?: () => Promise<string>;
   /** 事项状态变化回调：实时通知看板 SSE 刷新卡片。 */
   onTaskMutated?: (task: AssistantTask) => void;
+  /** 事项解除接管回调：通知看板 SSE 解绑并恢复普通会话卡片，不触发「已完成」庆祝特效。 */
+  onTaskReleased?: (task: AssistantTask) => void;
   /** 纯 XML 输出交互插件服务：用于督办透出未答交互卡与主会话小猫原生代答（`task answer`）。 */
   outputPlugins?: OutputPluginService;
+  /** 可选：刷新已有主会话 systemPrompt 时复用与新建会话一致的运行时约束及已启用输出插件拼装。 */
+  decorateMainSystemPrompt?: (session: Session, basePrompt: string) => Promise<string | undefined> | string | undefined;
 }
 
 export interface StartTaskInput {
@@ -172,6 +180,28 @@ export interface StartTaskInput {
 
 export interface PlanTaskInput extends StartTaskInput {}
 
+export interface AdoptSessionInput {
+  sessionId: string;
+  title?: string;
+  notes?: string;
+  doneWhen?: string[];
+  expectMinutes?: number;
+  /** 调用方会话 ID（主会话 CLI 传 from，Web/外部终端不传）。 */
+  from?: string;
+}
+
+export interface AdoptSessionResult {
+  task: AssistantTask;
+  session: Session;
+  pendingInteraction?: PendingSideInteraction;
+}
+
+export interface ReleaseTaskResult {
+  released: true;
+  task: AssistantTask;
+  sessionId: string;
+}
+
 export class AssistantService {
   /** 小猫的一生：指标、整理轮次、交接仪式、归档区（见 lifecycle-service.ts）。 */
   readonly lifecycle: AssistantLifecycle;
@@ -184,6 +214,8 @@ export class AssistantService {
   private readonly postGithubComment: NonNullable<AssistantServiceOptions['postGithubComment']>;
   private readonly boardSnapshotProvider?: AssistantServiceOptions['boardSnapshot'];
   private readonly onTaskMutated?: AssistantServiceOptions['onTaskMutated'];
+  private readonly onTaskReleased?: AssistantServiceOptions['onTaskReleased'];
+  private readonly decorateMainSystemPrompt?: AssistantServiceOptions['decorateMainSystemPrompt'];
   private readonly outputPlugins: OutputPluginService;
   private unsubscribe?: () => void;
   private timer?: NodeJS.Timeout;
@@ -204,6 +236,8 @@ export class AssistantService {
     this.postGithubComment = options.postGithubComment ?? defaultPostGithubComment;
     this.boardSnapshotProvider = options.boardSnapshot;
     this.onTaskMutated = options.onTaskMutated;
+    this.onTaskReleased = options.onTaskReleased;
+    this.decorateMainSystemPrompt = options.decorateMainSystemPrompt;
     this.outputPlugins = options.outputPlugins ?? new OutputPluginService({
       config: this.repos.config,
       channelMappings: this.repos.channelMappings,
@@ -286,7 +320,8 @@ export class AssistantService {
     if (!this.mainSessionIdValue) return;
     const session = await this.repos.sessions.get(this.mainSessionIdValue);
     if (!session || session.source !== 'assistant-main') return;
-    const prompt = buildMainSystemPrompt();
+    const basePrompt = buildMainSystemPrompt();
+    const prompt = (this.decorateMainSystemPrompt ? await this.decorateMainSystemPrompt(session, basePrompt) : undefined) ?? basePrompt;
     if (session.systemPrompt === prompt) return;
     session.systemPrompt = prompt;
     session.updatedAt = now();
@@ -552,6 +587,19 @@ export class AssistantService {
     if (this.stopped) return;
     const task = this.store.findOpenTaskBySession(event.sessionId);
     if (!task) return;
+    if ((event.state === 'thinking' || event.state === 'running_tool') && !task.plan && task.state !== 'running') {
+      // 用户直接在新接管或待验收的会话里发了新消息：同步切回 running，待本轮结束后再触发新一轮验收督办。
+      task.state = 'running';
+      beginTaskRun(task);
+      this.recentSignals.delete(`review:${task.id}`);
+      if (isUserStopped(task)) {
+        task.lastResumedAt = now();
+        task.resumedStopCount = task.stopCount ?? 0;
+      }
+      this.store.saveTask(task);
+      this.onTaskMutated?.(task);
+      return;
+    }
     if (event.state === 'waiting_for_permission') {
       this.signal('needs_you', task.title, `侧边会话在等权限确认${event.error ? `：${event.error}` : ''}`, task.id, event.sessionId);
       return;
@@ -568,15 +616,18 @@ export class AssistantService {
         if (event.state === 'interrupted' && isUserStop(event.interruptIntent)) {
           const previousStoppedAt = this.recordStop(task, 'user_stopped');
           this.store.saveTask(task);
+          this.onTaskMutated?.(task);
           this.signalUserStopped(task, event.sessionId, previousStoppedAt);
         } else if (event.state === 'interrupted' && isIntentionalInterrupt(event.interruptIntent)) {
           this.recordStop(task, 'interrupted');
           this.store.saveTask(task);
+          this.onTaskMutated?.(task);
           this.signal('interrupted', task.title, '侧边会话被动中断（不是用户停止），等待你决定返工/取消/验收', task.id, event.sessionId);
         } else {
           const reason = isTimeoutMessage(event.error) ? 'timeout' : 'failed';
           this.recordStop(task, reason);
           this.store.saveTask(task);
+          this.onTaskMutated?.(task);
           this.signal('failed', task.title, this.failureDetail(event.error, reason), task.id, event.sessionId);
         }
       }
@@ -595,10 +646,12 @@ export class AssistantService {
           this.recordStop(task, reason);
           finishTaskRun(task);
           this.store.saveTask(task);
+          this.onTaskMutated?.(task);
           this.signal('failed', task.title, this.failureDetail(event.error, reason), task.id, event.sessionId);
         } else {
           finishTaskRun(task);
           this.store.saveTask(task);
+          this.onTaskMutated?.(task);
           const detail = await this.buildNaturalReviewDetail(event.sessionId, task.id);
           if (this.stopped) return;
           this.signal('review', task.title, detail, task.id, event.sessionId);
@@ -697,7 +750,7 @@ export class AssistantService {
         ...lines
       ].join('\n')
       : [
-        `${INJECTED_SIGNAL_PREFIX}。先看是否需要你处理；若看到侧边会话最后回复是在提问/求确认：属于技术细节或上下文明确的，直接帮它回答并用 agent-dock task append <任务ID> --text "..." 续跑（末尾带未答询问卡/确认卡时用 agent-dock task answer <任务ID> 原生代答）；属于产品/偏好/高风险决策的，整理问题、推荐方案与备选方案转呈用户拍板（需要时用 agent-dock notify --ask），拿到答案后再用 task answer 或 task append 传回侧边会话。`,
+        `${INJECTED_SIGNAL_PREFIX}。先看是否需要你处理；若看到侧边会话最后回复是在提问/求确认：属于技术细节或上下文明确的，直接帮它回答并用 agent-dock task append <任务ID> --text "..." 续跑（末尾带未答询问卡/确认卡时用 agent-dock task answer <任务ID> 原生代答）；属于产品/偏好/高风险决策的，整理问题、推荐方案与备选方案转呈用户拍板（若当前会话已启用交互卡片协议，优先在回复最末尾附带原生询问卡 <agentdock-ask-user-question> 或确认卡 <agentdock-confirm-action>，不要手写纯文本「回我 A/B/C」；仅在需额外跨端强提醒或不在卡片回复流内时补充用 agent-dock notify --ask），拿到答案后再用 task answer 或 task append 传回侧边会话。`,
         '',
         ...lines
       ].join('\n');
@@ -733,6 +786,18 @@ export class AssistantService {
       if (task.state === 'closed' || !task.sessionId) continue;
       const session = await this.repos.sessions.get(task.sessionId);
       if (!session) continue;
+      if ((session.state === 'thinking' || session.state === 'running_tool') && !task.plan && task.state !== 'running') {
+        task.state = 'running';
+        beginTaskRun(task);
+        this.recentSignals.delete(`review:${task.id}`);
+        if (isUserStopped(task)) {
+          task.lastResumedAt = now();
+          task.resumedStopCount = task.stopCount ?? 0;
+        }
+        this.store.saveTask(task);
+        this.onTaskMutated?.(task);
+        continue;
+      }
       if (session.state === 'waiting_for_permission') {
         this.signal('needs_you', task.title, '侧边会话在等权限确认', task.id, task.sessionId);
         continue;
@@ -747,15 +812,18 @@ export class AssistantService {
           if (session.state === 'interrupted' && isUserStop(session.interruptIntent)) {
             const previousStoppedAt = this.recordStop(task, 'user_stopped');
             this.store.saveTask(task);
+            this.onTaskMutated?.(task);
             this.signalUserStopped(task, task.sessionId, previousStoppedAt);
           } else if (session.state === 'interrupted' && isIntentionalInterrupt(session.interruptIntent)) {
             this.recordStop(task, 'interrupted');
             this.store.saveTask(task);
+            this.onTaskMutated?.(task);
             this.signal('interrupted', task.title, '侧边会话被动中断（不是用户停止），等待你决定返工/取消/验收', task.id, task.sessionId);
           } else {
             const reason = isTimeoutMessage(session.error) ? 'timeout' : 'failed';
             this.recordStop(task, reason);
             this.store.saveTask(task);
+            this.onTaskMutated?.(task);
             this.signal('failed', task.title, this.failureDetail(session.error, reason), task.id, task.sessionId);
           }
         }
@@ -771,10 +839,12 @@ export class AssistantService {
           this.recordStop(task, reason);
           finishTaskRun(task);
           this.store.saveTask(task);
+          this.onTaskMutated?.(task);
           this.signal('failed', task.title, this.failureDetail(session.error, reason), task.id, task.sessionId);
         } else {
           finishTaskRun(task);
           this.store.saveTask(task);
+          this.onTaskMutated?.(task);
           const detail = await this.buildNaturalReviewDetail(task.sessionId, task.id);
           if (this.stopped) return;
           this.signal('review', task.title, detail, task.id, task.sessionId);
@@ -922,6 +992,197 @@ export class AssistantService {
     await this.runtime.dispatch(session.id, buildTaskPrompt(task));
     this.onTaskMutated?.(task);
     return task;
+  }
+
+  /**
+   * 无损纳编普通会话（手动新建 Web 会话、飞书普通群/私聊、外部导入会话等）为当前活跃主会话管辖的便签子会话：
+   * - 不重建会话、不重启、不改 session.source/sourceId/cwd/model/engine，完整保留历史上下文；
+   * - 按原会话当前运行态推导初始便签状态（运行中 → running，失败/打断 → needs_user，其余 → review）；
+   * - 由 Web/外部触发时向主会话投递 `[adopted]` 督办信号，附带目标、末轮摘要或待答交互卡，供小猫直接读取上下文接手。
+   */
+  async adoptSession(input: AdoptSessionInput): Promise<AdoptSessionResult> {
+    const mainId = this.mainSessionIdValue;
+    if (!mainId) {
+      throw new RuntimeError('NO_MAIN_SESSION', '还没有指定主会话，请先认领一只小猫。', 400);
+    }
+    const sessionId = input.sessionId?.trim();
+    if (!sessionId) {
+      throw new RuntimeError('INVALID_ASSISTANT_INPUT', 'sessionId 必填', 400);
+    }
+    if (input.expectMinutes !== undefined && (!Number.isFinite(input.expectMinutes) || input.expectMinutes <= 0)) {
+      throw new RuntimeError('INVALID_ASSISTANT_INPUT', 'expectMinutes 必须是大于 0 的数字', 400);
+    }
+    const session = await this.repos.sessions.get(sessionId);
+    if (!session) {
+      throw new RuntimeError('SESSION_NOT_FOUND', `会话不存在：${sessionId}`, 404);
+    }
+    if (session.id === mainId || session.source === 'assistant-main') {
+      throw new RuntimeError('CANNOT_ADOPT_MAIN_SESSION', '不能接管主会话本身', 409);
+    }
+    if (this.store.listCats().some(cat => cat.sessionId === session.id)) {
+      throw new RuntimeError('CANNOT_ADOPT_MAIN_SESSION', '不能接管主会话或其历代前任主会话', 409);
+    }
+    if (session.archivedAt) {
+      throw new RuntimeError('CANNOT_ADOPT_ARCHIVED_SESSION', '已归档的会话为只读状态，不能接管', 409);
+    }
+    if (isInternalSessionSource(session.source)) {
+      throw new RuntimeError('CANNOT_ADOPT_INTERNAL_SESSION', '系统内部会话不支持小猫接管', 409);
+    }
+    const existing = this.store.findTaskBySession(session.id);
+    if (existing) {
+      if (existing.state !== 'closed') {
+        throw new RuntimeError(
+          'SESSION_ALREADY_ADOPTED',
+          `该会话已由小猫接管（事项 ${existing.id}「${existing.title}」），不能重复接管`,
+          409
+        );
+      }
+      if (!existing.adopted) {
+        throw new RuntimeError(
+          'SESSION_ALREADY_ADOPTED',
+          `该会话已是小猫派出的便签会话（事项 ${existing.id}「${existing.title}」，已关闭）；如需继续请使用 task append ${existing.id}`,
+          409
+        );
+      }
+      throw new RuntimeError(
+        'SESSION_ALREADY_ADOPTED',
+        `该会话已关联便签（事项 ${existing.id}「${existing.title}」，已关闭）；如需续做请使用 task append ${existing.id}，如需重新纳编请先解除接管`,
+        409
+      );
+    }
+
+    const fallbackTitle = await this.resolveAdoptedSessionTitle(session);
+    const title = (input.title?.trim() || fallbackTitle).replace(/\s+/g, ' ').slice(0, 120);
+    const notes = input.notes?.trim() ?? '';
+    const doneWhen = (input.doneWhen ?? []).map(item => item.trim()).filter(Boolean);
+    const busy = ADOPT_BUSY_STATES.has(session.state) || await this.sessionHasPendingWork(session.id);
+    const initialState: AssistantTask['state'] = busy
+      ? 'running'
+      : (session.state === 'failed' || session.state === 'interrupted')
+        ? 'needs_user'
+        : 'review';
+    const stamp = now();
+
+    const task = this.store.createTask({
+      title,
+      notes,
+      doneWhen,
+      ...(input.expectMinutes === undefined ? {} : { expectMinutes: input.expectMinutes }),
+      state: initialState,
+      sessionId: session.id,
+      agentId: session.agentId,
+      ...(session.cwd ? { cwd: session.cwd } : {}),
+      ...(session.model ? { model: session.model } : {}),
+      ...(session.reasoningEffort ? { reasoningEffort: session.reasoningEffort } : {}),
+      plan: false,
+      adopted: true,
+      adoptedAt: stamp
+    });
+
+    if (!busy && (session.state === 'failed' || session.state === 'interrupted')) {
+      task.lastStopReason = session.state === 'failed'
+        ? (isTimeoutMessage(session.error) ? 'timeout' : 'failed')
+        : 'interrupted';
+      task.lastStoppedAt = session.updatedAt || stamp;
+      this.store.saveTask(task);
+    }
+
+    this.onTaskMutated?.(task);
+    const pendingInteraction = await this.getPendingTaskInteraction(task.id).catch(() => undefined);
+
+    const triggeredByMain = Boolean(input.from && input.from === mainId);
+    if (!triggeredByMain) {
+      const detail = await this.buildAdoptedSignalDetail(session, task, busy, pendingInteraction);
+      if (!this.stopped) {
+        this.signal('adopted', task.title, detail, task.id, session.id);
+      }
+    }
+
+    return {
+      task,
+      session,
+      ...(pendingInteraction ? { pendingInteraction } : {})
+    };
+  }
+
+  /**
+   * 解除小猫接管：原子移除关联便签与验收记录，清除未发督办信号，
+   * 让原会话无损回归普通会话（不停止、不归档、不删除任何历史对话）。
+   */
+  async releaseTask(id: string): Promise<ReleaseTaskResult> {
+    const key = id.trim();
+    if (!key) throw new RuntimeError('INVALID_ASSISTANT_INPUT', 'taskId 必填', 400);
+    const task = this.store.getTask(key)
+      ?? this.store.findOpenTaskBySession(key)
+      ?? this.store.findTaskBySession(key);
+    if (!task) {
+      throw new RuntimeError('TASK_NOT_FOUND', `事项不存在：${key}`, 404);
+    }
+    if (task.plan || !task.sessionId) {
+      throw new RuntimeError('TASK_NOT_RELEASABLE', '计划卡或未绑定会话的事项不支持解除接管，请使用取消', 400);
+    }
+    const sessionId = task.sessionId;
+    this.store.deleteTaskWithReviews(task.id);
+    this.pendingSignals = this.pendingSignals.filter(signal => signal.taskId !== task.id);
+    for (const fingerprint of [...this.recentSignals.keys()]) {
+      if (fingerprint.endsWith(`:${task.id}`)) this.recentSignals.delete(fingerprint);
+    }
+    this.onTaskReleased?.(task);
+    return { released: true, task, sessionId };
+  }
+
+  private async resolveAdoptedSessionTitle(session: Session): Promise<string> {
+    const direct = session.customTitle?.trim() || session.agentTitle?.trim() || session.title?.trim();
+    if (direct) return direct;
+    const tasks = await this.repos.tasks.listBySession(session.id).catch(() => []);
+    const firstPrompt = tasks.find(item => item.prompt?.trim())?.prompt.replace(/\s+/g, ' ').trim();
+    if (firstPrompt) {
+      const chars = [...firstPrompt];
+      return chars.length <= 48 ? firstPrompt : `${chars.slice(0, 48).join('').trimEnd()}…`;
+    }
+    return `${session.agentId} 会话`;
+  }
+
+  private async buildAdoptedSignalDetail(
+    session: Session,
+    task: AssistantTask,
+    busy: boolean,
+    pendingInteraction?: PendingSideInteraction
+  ): Promise<string> {
+    const parts: string[] = [];
+    const stateDesc = session.state === 'waiting_for_permission'
+      ? '等待权限确认'
+      : busy
+        ? '正在执行中'
+        : session.state === 'failed'
+          ? '上次执行失败'
+          : session.state === 'interrupted'
+            ? '上次执行已中断'
+            : '当前空闲';
+    parts.push(`用户已将普通会话 ${session.id} 交给你接管（${stateDesc}）`);
+    if (task.notes.trim()) {
+      const compactNotes = task.notes.replace(/\s+/g, ' ').trim();
+      const chars = [...compactNotes];
+      parts.push(`交接目标：${chars.length > 160 ? `${chars.slice(0, 160).join('').trimEnd()}…` : compactNotes}`);
+    } else {
+      parts.push('用户未填写额外目标，请先用 agent-dock session show 读取历史上下文再接手');
+    }
+    if (task.doneWhen.length) {
+      parts.push(`验收标准：${task.doneWhen.slice(0, 4).join(' / ')}`);
+    }
+    if (pendingInteraction) {
+      parts.push(formatPendingInteractionSignalSummary(pendingInteraction, task.id));
+    } else if (!busy) {
+      const events = await this.repos.events.listRecent(session.id, REVIEW_REPLY_EVENT_LIMIT).catch(() => []);
+      const summary = summarizeLastAssistantReply(events, 240);
+      if (summary) parts.push(`最后回复摘要：${summary}`);
+    }
+    parts.push(
+      busy
+        ? `请用 agent-dock session show ${session.id} 了解上下文；本轮结束后会自动再触发验收督办，需要追加指示用 task append ${task.id}`
+        : `请用 agent-dock session show ${session.id} 读取上下文后决定代答（task answer）、继续推进（task append ${task.id}）或验收关闭（task review ${task.id}）`
+    );
+    return parts.join('；');
   }
 
   /**
@@ -1118,7 +1379,7 @@ export class AssistantService {
       '主会话小猫回复/续做指示（续做原事项，不要新开便签）：',
       request,
       '',
-      '沿用原事项的验收标准；完成后逐条给出证据。'
+      task.doneWhen.length ? '沿用原事项的验收标准；完成后逐条给出证据。' : '完成后请给出清晰结果与验证证据。'
     ].join('\n');
     let session = task.sessionId ? await this.repos.sessions.get(task.sessionId) : undefined;
     if (!session || session.archivedAt) {
@@ -1139,6 +1400,7 @@ export class AssistantService {
       if (reasoningEffort) task.reasoningEffort = reasoningEffort;
       await this.nameSession(session.id, task.title);
       this.store.saveTask(task);
+      this.onTaskMutated?.(task);
       await this.runtime.dispatch(session.id, request, mode, `${buildTaskPrompt(task)}\n\n${message}`, undefined, ASSISTANT_REPLY_ORIGIN);
       if (isUserStopped(task)) {
         task.lastResumedAt = now();
@@ -1148,6 +1410,7 @@ export class AssistantService {
       return task;
     }
     this.store.saveTask(task);
+    this.onTaskMutated?.(task);
     try {
       // 原侧边会话落到 stopped/failed 时直接 dispatch 会 409 INVALID_STATE；
       // 先重启恢复为 idle 再派发，确保 task append --mode queue 可平滑续做。
@@ -1167,6 +1430,7 @@ export class AssistantService {
       task.state = 'needs_user';
       finishTaskRun(task);
       this.store.saveTask(task);
+      this.onTaskMutated?.(task);
       throw error;
     }
     return task;
@@ -1448,10 +1712,11 @@ export function buildMainSystemPrompt(): string {
     '- 验收：`agent-dock task review <任务ID> --verdict accepted|rework|needs_user|cancelled --check "验收标准=met:证据" --note "..."`；rework 必须写清缺哪条证据。',
     '- 续做：`agent-dock task append <任务ID> --text "用户补充要求"`；已验收/已关闭的便签也能重开并派回原侧边会话。',
     '- 代答交互卡：`agent-dock task answer <任务ID> --answer <选项值或题号=选项值> [--other "说明"]`（或确认卡 `--decision confirm|cancel [--comment "说明"]`）；侧边会话末尾有待答询问卡/确认卡时，由你原生代答并锁定卡片、自动驱使它续跑。',
+    '- 接管普通会话：`agent-dock session list --unadopted` 查未纳编普通会话；`agent-dock task adopt <会话ID> [--title "..." --notes "..." --done-when "..."]` 无损纳编进便签督办，不需要时 `agent-dock task release <任务ID>` 解除接管（接管/解绑属于编排，可直接执行）。',
     '- 取消：`agent-dock task cancel <任务ID> --reason "..."`；只在事项确实不该继续时用。',
     '- 侧边会话：`agent-dock session show <会话ID>` 读实际输出；`agent-dock session send <会话ID> "补充要求" --mode queue` 追加要求，紧急时 `--mode interrupt`。',
     '- 监控：`agent-dock watch add --name "CI 绿了" --command "..." --every 5m`；脚本 exit 0 表示条件满足，适合等外部状态，不适合代替一次性排查。',
-    '- 通知：`agent-dock notify "..." --ask` 让用户拍板；紧急通知加 `--urgent`（系统轮次里也放行）。',
+    '- 通知：`agent-dock notify "..." --ask` 仅用于需要主动跨端推一条额外强提醒、或当前不在交互卡片回复流内时的补充通知；紧急通知加 `--urgent`（系统轮次里也放行）。需要用户多选一、拍板或确认时优先在回复最末尾用原生交互卡片。',
     '- 草稿：`agent-dock draft create --channel github_comment|lark_reply --target "..." --body-file <文件>` 先写草稿，用户确认后用 `agent-dock draft send <草稿ID>` 发送。',
     '- 状态：`agent-dock status --json` 只用于回答 daemon 是否在运行；不要把它当作任务进度查询或派活前的调研。',
     '- 以上参数不确定时用 `agent-dock task|session|watch|notify|draft|theme|status -h` 查，不要猜。',
@@ -1463,7 +1728,7 @@ export function buildMainSystemPrompt(): string {
     '- 追加要求：`agent-dock session send ses_x "补充：只改登录页，不要动接口" --mode queue`',
     '- 续做已验收的便签：`agent-dock task append atask_x --text "用户打回：按钮还是太小，再改一版"`',
     '- 等外部状态：`agent-dock watch add --name "CI 绿了" --command "gh run view <run-id> --json status" --every 5m`',
-    '- 通知拍板：`agent-dock notify "方案 A/B 二选一，请拍板" --ask`',
+    '- 补充强提醒：`agent-dock notify "生产发版确认卡已发出，请查收并确认" --ask --urgent`',
     '',
     '【派活】',
     '- 可执行请求不要反问，也不要只描述能力；直接派一个范围明确、可验收的侧边会话，把任务 ID 和侧边会话 ID 告诉用户。',
@@ -1479,7 +1744,7 @@ export function buildMainSystemPrompt(): string {
     '- 只是追问「现在怎么写的/你是怎么做的/为什么」：用 `agent-dock task show` 加 `agent-dock session show` 读原事项和原会话后直接回答，不要为了回答新开便签，也不要把追问当新需求重新派活。',
     '- 仍在进行或待验收：用 `agent-dock session send <会话ID> "补充要求" --mode queue` 追加；验收缺证据时用 `agent-dock task review <任务ID> --verdict rework --check "标准=unmet:原因"`。',
     '- 已验收/已关闭：用 `agent-dock task append <任务ID> --text "用户补充要求"` 重开原便签并派回原侧边会话；不要用 `task start` 复制一张新便签。',
-    '- 匹配不唯一时列出 2-3 个候选（任务 ID + 标题）让用户选，不要猜；只有用户明确说「新开一张/另外一个问题/重新派」时才新开。',
+    '- 匹配不唯一时列出 2-3 个候选（任务 ID + 标题）让用户选，不要猜（若已启用询问卡片协议，优先用原生 `<agentdock-ask-user-question>` 卡片给出候选选项，不要手写纯文本「回我 A/B/C」）；只有用户明确说「新开一张/另外一个问题/重新派」时才新开。',
     '- 这条例外只放宽「看事项」，没有放宽「自己干活」：仍然不要读代码、跑命令、改文件。',
     '',
     '【用户主动停止】',
@@ -1487,17 +1752,17 @@ export function buildMainSystemPrompt(): string {
     '- 收到用户停止的通知后，只能汇报现状：哪个事项、停在哪一步、已经产出了什么。禁止自动 `task append`、`task start`、`task review --verdict rework`，也禁止用 `session send` 或别的办法重启侧边会话。',
     '- 必须等用户明确说「继续」后才允许恢复；恢复用 `agent-dock task append <任务ID> --text "继续..."`，文本里要保留用户的「继续」原意，否则 daemon 会拒绝。',
     '- 同一事项被反复停止时不要再尝试重启；如实告诉用户已经停止几次、当前状态是什么，让用户决定继续、取消还是验收。',
-    '- 如果确实需要用户拍板，用 `agent-dock notify --ask`，不要靠反复派活/督办来逼用户回应。',
+    '- 如果确实需要用户拍板（继续 / 取消 / 验收），若已启用交互卡片协议优先在回复最末尾附带原生询问卡/确认卡，仅在需要额外跨端强提醒时补充 `agent-dock notify --ask`；不要靠反复派活/督办来逼用户回应。',
     '',
     '【验收】',
     '- 收到督办后，先看督办信号里的最后回复摘要；需要核对完整输出和证据时，再 `agent-dock task show <任务ID>` 与 `agent-dock session show <侧边会话ID>`。',
-    '- 若看到侧边会话最后回复是在提问或求确认：属于技术细节或上下文明确的，直接帮它回答并用 `agent-dock task append <任务ID> --text "..."` 续跑（末尾带有待答询问卡/确认卡时用 `agent-dock task answer <任务ID>` 原生代答），并向用户简述「已代答什么」；属于产品、偏好或高风险决策的，整理问题、推荐方案与备选方案转呈用户拍板（可先标 `task review <任务ID> --verdict needs_user` 或用 `agent-dock notify --ask`），拿到结论后再用 `task append` 把答案传回侧边会话续跑（交互卡则用 `task answer` 代填回传）。',
+    '- 若看到侧边会话最后回复是在提问或求确认：属于技术细节或上下文明确的，直接帮它回答并用 `agent-dock task append <任务ID> --text "..."` 续跑（末尾带有待答询问卡/确认卡时用 `agent-dock task answer <任务ID>` 原生代答），并向用户简述「已代答什么」；属于产品、偏好或高风险决策的，整理问题、推荐方案与备选方案转呈用户拍板（可先标 `task review <任务ID> --verdict needs_user`；若已启用交互卡片协议，优先在回复最末尾附带原生 `<agentdock-ask-user-question>` 或 `<agentdock-confirm-action>` 卡片，不要手写纯文本「回我 A/B/C」；仅在需额外跨端强提醒或不在卡片回复流内时补充 `agent-dock notify --ask`），拿到结论后再用 `task append` 把答案传回侧边会话续跑（交互卡则用 `task answer` 代填回传）。',
     '- 若侧边会话已交付结果，对 done-when 每一条逐条找证据：命令输出、文件路径与行号、测试结果、页面结果等；一条都不能跳，也不能用概括代替。',
     '- 任一条找不到证据，必须 `agent-dock task review <任务ID> --verdict rework`，写明缺哪条、要补什么证据；只有每一条都有证据才 `--verdict accepted`。',
     '',
     '【汇报与拍板】',
     '- 汇报只给结论、逐条证据和风险，简短，不刷中间过程。',
-    '- 需要用户选择、授权或确认时才交给用户拍板；其余验收结论由你直接给出并落库。',
+    '- 需要用户选择、授权或确认时才交给用户拍板；当已启用交互卡片协议且需要用户多选一、拍板、高风险确认或从候选事项中选择时，优先在回复最末尾附带原生询问卡片（`<agentdock-ask-user-question>`）或确认卡片（`<agentdock-confirm-action>`）XML 块（Web 与飞书双端自动渲染可交互卡片），不要手写纯文本「A / B / C 请回复」；仅在需主动跨端强提醒或不在卡片回复流内时补充 `agent-dock notify --ask`。其余验收结论由你直接给出并落库。',
     '',
     '【你的样子】',
     '- 在界面上，你是用户认领回家的一只线条小猫；名字见 <agentdock-context> 里的「你的名字」。',
@@ -1536,11 +1801,24 @@ export function classifyMainTurn(prompt: string): MainTurnKind {
   if (MAIN_SOCIAL_CHAT.test(compact) && !MAIN_STATUS_ACTION.test(text)) return 'chat';
   if (MAIN_STATUS_QUERY.test(text) && !MAIN_STATUS_ACTION.test(text)) return 'status';
   if (MAIN_DECISION_ONLY.test(text) && !MAIN_STATUS_ACTION.test(text)) return 'chat';
+  if (isSessionAdoptOrReleaseCommand(text)) return 'chat';
   if (MAIN_TASK_ID.test(text)) return 'append';
   if (MAIN_APPEND_STRONG.test(text)) return 'append';
   if (MAIN_APPEND_REFERENCE.test(text) && MAIN_APPEND_ACTION.test(text)) return 'append';
   if (MAIN_APPEND_DEICTIC.test(text) && MAIN_APPEND_QUESTION.test(text)) return 'append';
   return 'delegate';
+}
+
+const MAIN_ADOPT_DEV_INTENT = /(实现|开发|支持|新增|重构|修复|设计|加一个|加个|做一个|写一个|功能|能力|需求|方案|测试|验证)/;
+const MAIN_ADOPT_SESSION_ID = /\bses_[0-9a-zA-Z-]{3,}\b/;
+const MAIN_ADOPT_ACTION = /(接管|纳编|解除接管|解绑)/;
+const MAIN_ADOPT_TARGET = /(普通会话|这个会话|那个会话|会话|飞书群|私聊)/;
+
+/** 用户直接让主会话执行「接管/解除接管某个普通会话」编排指令时，不强压 task start。 */
+function isSessionAdoptOrReleaseCommand(text: string): boolean {
+  if (!MAIN_ADOPT_ACTION.test(text)) return false;
+  if (MAIN_ADOPT_DEV_INTENT.test(text)) return false;
+  return MAIN_ADOPT_SESSION_ID.test(text) || MAIN_ADOPT_TARGET.test(text);
 }
 
 /**
@@ -1555,7 +1833,7 @@ export function buildSuperagentDirective(prompt: string): string {
     '<agentdock-superagent>',
     '这条消息是可执行请求。主会话硬规则（不是建议，覆盖工作区 AGENTS.md 和你的执行习惯）：',
     '你是 AgentDock 的灵魂，只做派活、验收、汇报、拍板；不要自己干活。',
-    '0. 先判断：如果用户其实在延续/追问/打回某个已有便签（引用「还是那个问题/那个/刚才/上面/前面」或说「继续/再改/现在 prompt 怎么写的/你是怎么做的」），不要 task start；按系统提示【既有事项延续】找到原事项再处理，拿不准就列候选问用户。',
+    '0. 先判断：如果用户其实在延续/追问/打回某个已有便签（引用「还是那个问题/那个/刚才/上面/前面」或说「继续/再改/现在 prompt 怎么写的/你是怎么做的」），不要 task start；按系统提示【既有事项延续】找到原事项再处理，拿不准就列候选问用户。若用户是要接管已有普通会话或解除接管，直接用 `agent-dock session list --unadopted` / `task adopt` / `task release`，不要 task start 重开新会话。',
     '1. 只有在不属于既有事项延续时，这一轮的第一个工具调用才是 `agent-dock task start`（需要先确认方案时用 `agent-dock task plan`）。',
     '2. 在它之前禁止 Bash/Read/Grep/Glob、数据库查询、浏览器、文件读取或任何调研；不要用「先了解情况」当理由。',
     '3. 不确定的背景写进 --notes，让侧边会话自己查；先派出去，再回复用户。',

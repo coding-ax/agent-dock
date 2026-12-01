@@ -148,6 +148,34 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
     return body.plan === true ? { task: assistant.planTask(input) } : { task: await assistant.startTask(input) };
   });
 
+  app.post<{ Body: { sessionId?: string; title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number; from?: string } }>('/api/assistant/tasks/adopt', async request => {
+    assertMain(assistant, request.body?.from);
+    await assistant.lifecycle.assertNoSystemRound(request.body?.from, '接管普通会话');
+    const body = request.body ?? {};
+    const sessionId = body.sessionId?.trim();
+    if (!sessionId) throw bad('sessionId 必填');
+    if (body.expectMinutes !== undefined && (!Number.isFinite(body.expectMinutes) || body.expectMinutes <= 0)) {
+      throw bad('expectMinutes 必须是大于 0 的数字');
+    }
+    const doneWhen = Array.isArray(body.doneWhen)
+      ? body.doneWhen.filter((item): item is string => typeof item === 'string').map(item => item.trim()).filter(Boolean)
+      : undefined;
+    return await assistant.adoptSession({
+      sessionId,
+      ...(body.title?.trim() ? { title: body.title.trim() } : {}),
+      ...(body.notes?.trim() ? { notes: body.notes.trim() } : {}),
+      ...(doneWhen ? { doneWhen } : {}),
+      ...(body.expectMinutes === undefined ? {} : { expectMinutes: body.expectMinutes }),
+      ...(body.from?.trim() ? { from: body.from.trim() } : {})
+    });
+  });
+
+  app.post<{ Params: { id: string }; Body: { from?: string } }>('/api/assistant/tasks/:id/release', async request => {
+    assertMain(assistant, request.body?.from);
+    await assistant.lifecycle.assertNoSystemRound(request.body?.from, '解除会话接管');
+    return await assistant.releaseTask(request.params.id);
+  });
+
   app.post<{ Params: { id: string }; Body: { from?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string } }>('/api/assistant/tasks/:id/start', async request => {
     assertMain(assistant, request.body?.from);
     await assistant.lifecycle.assertNoSystemRound(request.body?.from, '让计划卡开工');

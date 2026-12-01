@@ -6,7 +6,7 @@ import type {
 } from './sources-router/cli.js';
 import type {
   AssistantCliOptions, DraftCreateCliOptions, MainCliOptions, NotifyCliOptions,
-  TaskAnswerCliOptions, TaskAppendCliOptions, TaskReportCliOptions, TaskReviewCliOptions, TaskStartCliOptions, WatchAddCliOptions
+  TaskAdoptCliOptions, TaskAnswerCliOptions, TaskAppendCliOptions, TaskReportCliOptions, TaskReviewCliOptions, TaskStartCliOptions, WatchAddCliOptions
 } from './assistant/cli.js';
 import type {
   LarkMessageListenCliOptions, LarkMessageReadCliOptions, LarkMessageSendCliOptions
@@ -97,11 +97,23 @@ export interface StatusCliOptions {
 export interface SessionCliOptions {
   database?: string;
   json?: boolean;
+  unadopted?: boolean;
+  adopted?: boolean;
+  active?: boolean;
 }
 
 export interface SessionControlCliOptions {
   from?: string;
   mode?: 'queue' | 'interrupt';
+}
+
+export interface SessionExportCliOptions {
+  database?: string;
+  task?: string;
+  format?: string;
+  json?: boolean;
+  output?: string;
+  lang?: string;
 }
 
 export interface ScheduleAddCliOptions { cron?: string; every?: string; at?: string; tz?: string; name?: string; delivery?: string; session?: string; main?: boolean; from?: string; json?: boolean }
@@ -139,6 +151,7 @@ export interface CliHandlers {
   groupReplyMode?(mode: string): void | Promise<void>;
   sessionList?(options: SessionCliOptions): void | Promise<void>;
   sessionShow?(sessionId: string, options: SessionCliOptions): void | Promise<void>;
+  sessionExport?(sessionId: string, options: SessionExportCliOptions): void | Promise<void>;
   sessionPeers?(sessionId: string | undefined, options: SessionCliOptions): void | Promise<void>;
   sessionSend?(targetId: string, message: string, options: SessionControlCliOptions): void | Promise<void>;
   sessionInterrupt?(targetId: string, options: SessionControlCliOptions): void | Promise<void>;
@@ -175,6 +188,8 @@ export interface CliHandlers {
   routerDryRun?(fixture: string | undefined, options: SourceRouterCliOptions & { source?: string }): void | Promise<void>;
   taskStart?(taskId: string | undefined, options: TaskStartCliOptions): void | Promise<void>;
   taskPlan?(options: TaskStartCliOptions): void | Promise<void>;
+  taskAdopt?(sessionId: string, options: TaskAdoptCliOptions): void | Promise<void>;
+  taskRelease?(id: string, options: AssistantCliOptions): void | Promise<void>;
   taskList?(options: AssistantCliOptions): void | Promise<void>;
   taskShow?(id: string, options: AssistantCliOptions): void | Promise<void>;
   taskReview?(id: string, options: TaskReviewCliOptions): void | Promise<void>;
@@ -571,8 +586,11 @@ Routing guidance:
 
   const session = program.command('session').description('Read sessions and communicate between linked main/side sessions');
   session.command('list')
-    .description('List all sessions')
-    .option('--json', 'Output raw session rows as JSON')
+    .description('List sessions (supports filtering adoptable unadopted ordinary sessions)')
+    .option('--unadopted', 'Only list ordinary sessions available for companion adoption')
+    .option('--adopted', 'Only list sessions currently enrolled under companion tasks')
+    .option('--active', 'Exclude archived sessions')
+    .option('--json', 'Output enriched session rows as JSON (includes adopted/taskId/adoptable)')
     .option('--database <file>', 'SQLite database path (defaults to the running daemon database)')
     .action(options => handlers.sessionList?.(options));
   session.command('show')
@@ -581,6 +599,16 @@ Routing guidance:
     .option('--json', 'Output raw session/tasks/events as JSON')
     .option('--database <file>', 'SQLite database path (defaults to the running daemon database)')
     .action((sessionId, options) => handlers.sessionShow?.(sessionId, options));
+  session.command('export')
+    .description('Export a redacted execution trace for a full session or single task (Markdown or JSON)')
+    .argument('<session-id>', 'Session ID (ses_*), see: agent-dock session list')
+    .option('--task <task-id>', 'Export only a single task turn (strictly isolated from other tasks)')
+    .option('--format <format>', 'Output format: md or json (default: md)')
+    .option('--json', 'Shorthand for --format json')
+    .option('-o, --output <file>', 'Write output to a local file instead of stdout')
+    .option('--lang <lang>', 'Diagnostic summary language: zh or en (defaults to platform locale)')
+    .option('--database <file>', 'SQLite database path (defaults to the running daemon database)')
+    .action((sessionId, options) => handlers.sessionExport?.(sessionId, options));
   session.command('peers')
     .description('List the current session’s linked main/side sessions')
     .argument('[session-id]', 'Defaults to agentdock_session_id in the current Agent environment')
@@ -616,6 +644,8 @@ Workflow:
   4. agent-dock session show TARGET_ID           # "queued" only means enqueued; confirm it ran
 
 Other:
+  agent-dock session export TARGET_ID -o trace.md                      # export redacted full session trace
+  agent-dock session export TARGET_ID --task TASK_ID --format json -o trace.json  # single task JSON trace
   agent-dock session interrupt TARGET_ID         # stop its active task only
   agent-dock session cancel TARGET_ID TASK_ID    # drop one queued task (TASK_ID from session show)
   agent-dock session list                        # all sessions; add --json for raw rows
@@ -645,6 +675,23 @@ Notes:
   addTaskOptions(task.command('plan')
     .description('登记一张计划卡，等用户确认后再开工'))
     .action(options => handlers.taskPlan?.(options));
+  task.command('adopt')
+    .description('无损接管（纳编）一个普通会话为主会话管辖的便签子会话，保留原会话历史与运行态')
+    .argument('<session-id>', '普通会话 ID（可用 agent-dock session list --unadopted 查询）')
+    .option('--title <title>', '便签标题；不传默认沿用原会话标题')
+    .option('--notes <text>', '交接目标或说明（选填）')
+    .option('--notes-file <file>', '从文件读交接说明；- 表示 stdin')
+    .option('--done-when <criterion>', '验收标准，可重复（选填）', collect, [])
+    .option('--expect-minutes <n>', '预计时长（分钟，选填）')
+    .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
+    .option('--json', '输出 JSON')
+    .action((sessionId, options) => handlers.taskAdopt?.(sessionId, options));
+  task.command('release')
+    .description('解除小猫接管：解绑关联便签，让会话无损回归普通会话（不删历史对话）')
+    .argument('<task-id>', '事项 ID（或已绑定会话 ID）')
+    .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
+    .option('--json', '输出 JSON')
+    .action((id, options) => handlers.taskRelease?.(id, options));
   task.command('list')
     .description('列出事项')
     .option('--json', '输出 JSON')

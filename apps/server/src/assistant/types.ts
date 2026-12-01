@@ -4,7 +4,7 @@ export type AssistantTaskState = (typeof assistantTaskStates)[number];
 export const assistantTaskOutcomes = ['accepted', 'cancelled'] as const;
 export type AssistantTaskOutcome = (typeof assistantTaskOutcomes)[number];
 
-export const assistantSignalKinds = ['review', 'needs_you', 'failed', 'interrupted', 'user_stopped'] as const;
+export const assistantSignalKinds = ['review', 'needs_you', 'failed', 'interrupted', 'user_stopped', 'adopted'] as const;
 export type AssistantSignalKind = (typeof assistantSignalKinds)[number];
 
 /**
@@ -45,6 +45,10 @@ export interface AssistantTask {
   reasoningEffort?: string;
   /** `plan` 为 true 且 state=review 时表示计划卡还没开工。 */
   plan: boolean;
+  /** 是否由普通会话经「小猫接管（纳编）」无损绑定（区别于主会话 task start 新派的侧边会话）。 */
+  adopted?: boolean;
+  /** 普通会话纳编接管的时间（ISO）。 */
+  adoptedAt?: string;
   outcome?: AssistantTaskOutcome;
   createdAt: string;
   updatedAt: string;

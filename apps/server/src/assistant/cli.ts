@@ -8,6 +8,10 @@ export interface TaskStartCliOptions extends AssistantCliOptions {
   title?: string; notes?: string; notesFile?: string; doneWhen?: string[];
   expectMinutes?: string; agent?: string; cwd?: string; model?: string; reasoningEffort?: string; plan?: boolean;
 }
+export interface TaskAdoptCliOptions extends AssistantCliOptions {
+  title?: string; notes?: string; notesFile?: string; doneWhen?: string[];
+  expectMinutes?: string;
+}
 export interface TaskReviewCliOptions extends AssistantCliOptions {
   verdict?: string; check?: string[]; note?: string;
 }
@@ -61,12 +65,20 @@ function formatHuman(value: unknown): string {
   if (Array.isArray(record.tasks)) return formatTasks(record.tasks as Array<Record<string, unknown>>);
   if (Array.isArray(record.watches)) return formatWatches(record.watches as Array<Record<string, unknown>>);
   if (Array.isArray(record.drafts)) return formatDrafts(record.drafts as Array<Record<string, unknown>>);
+  if (record.released === true && record.task && typeof record.task === 'object') {
+    const task = record.task as Record<string, unknown>;
+    return `已解除接管：事项 ${String(task.id ?? '')}「${String(task.title ?? '')}」已解绑，会话 ${String(record.sessionId ?? task.sessionId ?? '')} 回归普通会话（历史对话完整保留）`;
+  }
   if (record.accepted === true && record.instanceId && record.task && typeof record.task === 'object') {
     const task = record.task as Record<string, unknown>;
     return `🐾 已代答交互卡 ${String(record.instanceId)}（${String(record.pluginId ?? '')}）并驱动事项 ${String(task.id ?? '')}「${String(task.title ?? '')}」继续执行`;
   }
   if (record.task && typeof record.task === 'object') {
-    const base = formatTask(record.task as Record<string, unknown>);
+    const task = record.task as Record<string, unknown>;
+    const header = record.session && typeof record.session === 'object' && task.adopted
+      ? `🐾 已接管会话 ${String((record.session as Record<string, unknown>).id ?? task.sessionId ?? '')} → ${String(task.id ?? '')}「${String(task.title ?? '')}」\n`
+      : '';
+    const base = `${header}${formatTask(task)}`;
     if (record.pendingInteraction && typeof record.pendingInteraction === 'object') {
       const pending = record.pendingInteraction as Record<string, unknown>;
       return `${base}\n待答交互卡：widgetId=${String(pending.widgetId ?? '')}（${String(pending.pluginId ?? '')}${pending.title ? ` · ${String(pending.title)}` : ''}）`;
@@ -90,12 +102,14 @@ function formatTask(task: Record<string, unknown>): string {
     ...(task.model ? [`模型：${task.model}`] : []),
     ...(task.reasoningEffort ? [`思考深度：${task.reasoningEffort}`] : [])
   ].join('  ');
+  const doneWhenList = Array.isArray(task.doneWhen) ? (task.doneWhen as string[]) : [];
   const lines = [
     `${task.id}  ${task.title}`,
     `状态：${state}  返工：${task.round} 轮${task.sessionId ? `  会话：${task.sessionId}` : ''}`,
+    task.adopted ? `来源：小猫接管${task.adoptedAt ? `（纳编于 ${String(task.adoptedAt)}）` : ''}` : '',
     userStopped ? `停止：用户主动停止 ${task.stopCount ?? 0} 次${task.lastStoppedAt ? ` · ${task.lastStoppedAt}` : ''}（等用户明确说「继续」）` : '',
     execution,
-    `验收标准：${Array.isArray(task.doneWhen) ? (task.doneWhen as string[]).map((item, index) => `\n  ${index + 1}. ${item}`).join('') : ''}`,
+    `验收标准：${doneWhenList.length ? doneWhenList.map((item, index) => `\n  ${index + 1}. ${item}`).join('') : '（未填写）'}`,
     task.notes ? `说明：${task.notes}` : ''
   ];
   return lines.filter(Boolean).join('\n');
@@ -106,7 +120,7 @@ function formatTasks(tasks: Array<Record<string, unknown>>): string {
   return tasks.map(task => {
     const userStopped = task.lastStopReason === 'user_stopped'
       && Number(task.stopCount ?? 0) > Number(task.resumedStopCount ?? 0);
-    return `${task.id}  [${task.plan ? 'plan' : userStopped ? '用户已停止' : task.state}]${task.archivedAt ? '  [已归档]' : ''}  ${task.title}${task.sessionId ? `  ${task.sessionId}` : ''}`;
+    return `${task.id}  [${task.plan ? 'plan' : userStopped ? '用户已停止' : task.state}]${task.adopted ? '  [接管]' : ''}${task.archivedAt ? '  [已归档]' : ''}  ${task.title}${task.sessionId ? `  ${task.sessionId}` : ''}`;
   }).join('\n');
 }
 
@@ -157,6 +171,12 @@ function parseCheck(value: string): TaskCheck {
   return { criterion, met: status === 'met', ...(evidence ? { evidence } : {}) };
 }
 
+function readNotesOption(notes?: string, notesFile?: string): string | undefined {
+  if (notesFile === '-') return readFileSync(0, 'utf8');
+  if (notesFile?.trim()) return readFileSync(notesFile.trim(), 'utf8');
+  return notes;
+}
+
 export async function runTaskStart(taskId: string | undefined, options: TaskStartCliOptions): Promise<string> {
   const cwd = options.cwd ? resolveCwdArgument(options.cwd) : undefined;
   if (taskId) {
@@ -174,7 +194,7 @@ export async function runTaskStart(taskId: string | undefined, options: TaskStar
   if (!title) throw new Error('--title 必填');
   const doneWhen = (options.doneWhen ?? []).map(item => item.trim()).filter(Boolean);
   if (!doneWhen.length) throw new Error('至少用 --done-when 写一条验收标准');
-  const notes = options.notesFile === '-' ? readFileSync(0, 'utf8') : options.notes;
+  const notes = readNotesOption(options.notes, options.notesFile);
   const result = await callDaemon(daemon(), '/api/assistant/tasks', 'POST', {
     title, ...(notes ? { notes } : {}), doneWhen,
     ...(options.expectMinutes ? { expectMinutes: Number(options.expectMinutes) } : {}),
@@ -183,6 +203,35 @@ export async function runTaskStart(taskId: string | undefined, options: TaskStar
     ...(options.model ? { model: options.model } : {}),
     ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
     plan: options.plan === true,
+    ...fromFields(options.from)
+  });
+  return print(result, options.json);
+}
+
+export async function runTaskAdopt(sessionId: string, options: TaskAdoptCliOptions): Promise<string> {
+  const target = sessionId?.trim();
+  if (!target) throw new Error('session-id 必填');
+  const expectMinutes = options.expectMinutes === undefined ? undefined : Number(options.expectMinutes);
+  if (expectMinutes !== undefined && (!Number.isFinite(expectMinutes) || expectMinutes <= 0)) {
+    throw new Error('--expect-minutes 必须是大于 0 的数字');
+  }
+  const doneWhen = (options.doneWhen ?? []).map(item => item.trim()).filter(Boolean);
+  const notes = readNotesOption(options.notes, options.notesFile);
+  const result = await callDaemon(daemon(), '/api/assistant/tasks/adopt', 'POST', {
+    sessionId: target,
+    ...(options.title?.trim() ? { title: options.title.trim() } : {}),
+    ...(notes?.trim() ? { notes: notes.trim() } : {}),
+    ...(doneWhen.length ? { doneWhen } : {}),
+    ...(expectMinutes === undefined ? {} : { expectMinutes }),
+    ...fromFields(options.from)
+  });
+  return print(result, options.json);
+}
+
+export async function runTaskRelease(id: string, options: AssistantCliOptions): Promise<string> {
+  const target = id?.trim();
+  if (!target) throw new Error('task-id 必填');
+  const result = await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(target)}/release`, 'POST', {
     ...fromFields(options.from)
   });
   return print(result, options.json);

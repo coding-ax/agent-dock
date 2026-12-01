@@ -19,7 +19,7 @@ export const ASSISTANT_SCHEMA = `
     done_when TEXT NOT NULL DEFAULT '[]', expect_minutes INTEGER,
     state TEXT NOT NULL, round INTEGER NOT NULL DEFAULT 0,
     session_id TEXT, agent_id TEXT, cwd TEXT, model TEXT, reasoning_effort TEXT,
-    plan INTEGER NOT NULL DEFAULT 0, outcome TEXT,
+    plan INTEGER NOT NULL DEFAULT 0, adopted INTEGER NOT NULL DEFAULT 0, adopted_at TEXT, outcome TEXT,
     stop_count INTEGER NOT NULL DEFAULT 0, last_stop_reason TEXT, last_stopped_at TEXT, last_resumed_at TEXT, resumed_stop_count INTEGER,
     started_at TEXT, run_started_at TEXT, completed_at TEXT, active_ms INTEGER,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
@@ -99,7 +99,7 @@ type TaskRow = {
   id: string; title: string; notes: string; done_when: string; expect_minutes: number | null;
   state: string; round: number; session_id: string | null; agent_id: string | null; cwd: string | null;
   model: string | null; reasoning_effort: string | null;
-  plan: number; outcome: string | null; created_at: string; updated_at: string; closed_at: string | null;
+  plan: number; adopted?: number | null; adopted_at?: string | null; outcome: string | null; created_at: string; updated_at: string; closed_at: string | null;
   started_at?: string | null; run_started_at?: string | null; completed_at?: string | null; active_ms?: number | null;
   archived_at?: string | null; archive_batch_id?: string | null; restored_at?: string | null;
   stop_count?: number | null; last_stop_reason?: string | null; last_stopped_at?: string | null; last_resumed_at?: string | null;
@@ -117,6 +117,8 @@ const taskFromRow = (row: TaskRow): AssistantTask => ({
   ...(row.model ? { model: row.model } : {}),
   ...(row.reasoning_effort ? { reasoningEffort: row.reasoning_effort } : {}),
   plan: row.plan === 1,
+  ...(row.adopted === 1 ? { adopted: true } : {}),
+  ...(row.adopted_at ? { adoptedAt: row.adopted_at } : {}),
   ...(row.outcome ? { outcome: row.outcome as AssistantTaskOutcome } : {}),
   createdAt: row.created_at, updatedAt: row.updated_at,
   ...(row.started_at ? { startedAt: row.started_at } : {}),
@@ -209,6 +211,9 @@ export class AssistantStore {
     if (!columns.has('run_started_at')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN run_started_at TEXT');
     if (!columns.has('completed_at')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN completed_at TEXT');
     if (!columns.has('active_ms')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN active_ms INTEGER');
+    // 普通会话纳编（小猫接管）：旧库补列，历史便签保持 adopted=0。
+    if (!columns.has('adopted')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN adopted INTEGER NOT NULL DEFAULT 0');
+    if (!columns.has('adopted_at')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN adopted_at TEXT');
     // lark_reply 草稿要记住 chat/replyTo/inThread/at：旧库补一列 JSON，github 草稿不受影响。
     const draftColumns = new Set((this.sqlite.prepare('PRAGMA table_info(assistant_drafts)').all() as Array<{ name: string }>).map(column => column.name));
     if (!draftColumns.has('payload')) this.sqlite.exec('ALTER TABLE assistant_drafts ADD COLUMN payload TEXT');
@@ -258,7 +263,7 @@ export class AssistantStore {
   createTask(input: {
     title: string; notes?: string; doneWhen?: string[]; expectMinutes?: number;
     state?: AssistantTaskState; sessionId?: string; agentId?: string; cwd?: string;
-    model?: string; reasoningEffort?: string; plan?: boolean;
+    model?: string; reasoningEffort?: string; plan?: boolean; adopted?: boolean; adoptedAt?: string;
   }): AssistantTask {
     const stamp = now();
     const state = input.state ?? 'running';
@@ -272,7 +277,9 @@ export class AssistantStore {
       ...(input.cwd ? { cwd: input.cwd } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
-      plan: input.plan ?? false, stopCount: 0,
+      plan: input.plan ?? false,
+      ...(input.adopted ? { adopted: true, adoptedAt: input.adoptedAt ?? stamp } : {}),
+      stopCount: 0,
       createdAt: stamp, updatedAt: stamp,
       ...(state === 'running' ? { startedAt: stamp, runStartedAt: stamp, activeMs: 0 } : {})
     };
@@ -283,10 +290,10 @@ export class AssistantStore {
   saveTask(task: AssistantTask) {
     task.updatedAt = now();
     this.sqlite.prepare(`INSERT INTO assistant_tasks
-      (id, title, notes, done_when, expect_minutes, state, round, session_id, agent_id, cwd, model, reasoning_effort, plan, outcome,
+      (id, title, notes, done_when, expect_minutes, state, round, session_id, agent_id, cwd, model, reasoning_effort, plan, adopted, adopted_at, outcome,
        stop_count, last_stop_reason, last_stopped_at, last_resumed_at, resumed_stop_count,
        started_at, run_started_at, completed_at, active_ms, created_at, updated_at, closed_at)
-      VALUES (@id, @title, @notes, @doneWhen, @expectMinutes, @state, @round, @sessionId, @agentId, @cwd, @model, @reasoningEffort, @plan, @outcome,
+      VALUES (@id, @title, @notes, @doneWhen, @expectMinutes, @state, @round, @sessionId, @agentId, @cwd, @model, @reasoningEffort, @plan, @adopted, @adoptedAt, @outcome,
        @stopCount, @lastStopReason, @lastStoppedAt, @lastResumedAt, @resumedStopCount,
        @startedAt, @runStartedAt, @completedAt, @activeMs, @createdAt, @updatedAt, @closedAt)
       ON CONFLICT(id) DO UPDATE SET
@@ -294,7 +301,7 @@ export class AssistantStore {
         expect_minutes = excluded.expect_minutes, state = excluded.state, round = excluded.round,
         session_id = excluded.session_id, agent_id = excluded.agent_id, cwd = excluded.cwd,
         model = excluded.model, reasoning_effort = excluded.reasoning_effort,
-        plan = excluded.plan, outcome = excluded.outcome,
+        plan = excluded.plan, adopted = excluded.adopted, adopted_at = excluded.adopted_at, outcome = excluded.outcome,
         stop_count = excluded.stop_count, last_stop_reason = excluded.last_stop_reason,
         last_stopped_at = excluded.last_stopped_at, last_resumed_at = excluded.last_resumed_at,
         resumed_stop_count = excluded.resumed_stop_count,
@@ -306,7 +313,7 @@ export class AssistantStore {
       expectMinutes: task.expectMinutes ?? null, state: task.state, round: task.round,
       sessionId: task.sessionId ?? null, agentId: task.agentId ?? null, cwd: task.cwd ?? null,
       model: task.model ?? null, reasoningEffort: task.reasoningEffort ?? null,
-      plan: task.plan ? 1 : 0, outcome: task.outcome ?? null,
+      plan: task.plan ? 1 : 0, adopted: task.adopted ? 1 : 0, adoptedAt: task.adoptedAt ?? null, outcome: task.outcome ?? null,
       stopCount: task.stopCount ?? 0, lastStopReason: task.lastStopReason ?? null,
       lastStoppedAt: task.lastStoppedAt ?? null, lastResumedAt: task.lastResumedAt ?? null,
       resumedStopCount: task.resumedStopCount ?? null,
@@ -317,6 +324,14 @@ export class AssistantStore {
   }
 
   deleteTask(id: string) { this.sqlite.prepare('DELETE FROM assistant_tasks WHERE id = ?').run(id); }
+
+  /** 解除接管时原子移除便签及其验收记录（绝不触碰原会话数据）。 */
+  deleteTaskWithReviews(id: string): boolean {
+    return this.transaction(() => {
+      this.sqlite.prepare('DELETE FROM assistant_reviews WHERE task_id = ?').run(id);
+      return this.sqlite.prepare('DELETE FROM assistant_tasks WHERE id = ?').run(id).changes > 0;
+    });
+  }
 
   addReview(taskId: string, verdict: TaskReviewRecord['verdict'], checks: TaskCheck[], note?: string): TaskReviewRecord {
     const record: TaskReviewRecord = {

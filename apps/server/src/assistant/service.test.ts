@@ -1070,4 +1070,52 @@ describe('AssistantService', () => {
     ]);
     expect(summary).toBe('');
   });
+
+  it('aligns main session prompt and supervision signals with native AskUserQuestion/ConfirmAction cards instead of plain-text A/B prompts', async () => {
+    const prompt = buildMainSystemPrompt();
+    expect(prompt).not.toContain('方案 A/B 二选一，请拍板');
+    expect(prompt).toContain('<agentdock-ask-user-question>');
+    expect(prompt).toContain('<agentdock-confirm-action>');
+    expect(prompt).toContain('不要手写纯文本「A / B / C 请回复」');
+    expect(prompt).toContain('仅用于需要主动跨端推一条额外强提醒、或当前不在交互卡片回复流内时的补充通知');
+
+    // 验证督办注入文本同样明确优先附带原生交互卡片，并验证 refreshMainSystemPrompt 支持 decorateMainSystemPrompt
+    const dir = tempDir('agentdock-assistant-cards-');
+    const repos = createRepositories(join(dir, 'dock.db'));
+    const runtime = {
+      start: vi.fn(async () => ({ id: 'ses_side', agentId: 'claude', state: 'idle', cwd: dir, runId: 'run_s', createdAt: now(), updatedAt: now() })),
+      dispatch: vi.fn(async () => ({ id: 't_1', sessionId: 'ses_main', prompt: '', status: 'queued', createdAt: now(), updatedAt: now() })),
+      getTasks: vi.fn(async () => []),
+      updateQueued: vi.fn(async () => undefined),
+      onStatus: vi.fn(() => () => undefined),
+      listAgents: vi.fn(async () => [])
+    } as any;
+    const service = new AssistantService({
+      databaseUrl: join(dir, 'dock.db'),
+      runtime,
+      repos,
+      decorateMainSystemPrompt: async (session, basePrompt) => `${basePrompt}\n\n[DECORATED:${session.id}]`
+    });
+    try {
+      await repos.sessions.save({
+        id: 'ses_main', agentId: 'claude', state: 'idle', cwd: dir, runId: 'run_m',
+        source: 'assistant-main', systemPrompt: '旧主会话提示词', createdAt: now(), updatedAt: now()
+      });
+      await repos.config.set('assistant.main', 'ses_main');
+      await service.initialize();
+
+      expect((await repos.sessions.get('ses_main'))?.systemPrompt).toBe(`${buildMainSystemPrompt()}\n\n[DECORATED:ses_main]`);
+
+      const task = await service.startTask({ title: '确认方案', doneWhen: ['完成'], agentId: 'claude' });
+      await service.handleStatus({ sessionId: task.sessionId!, state: 'completed' });
+      await service.flushNow();
+      const signalFull = runtime.dispatch.mock.calls.at(-1)![3] as string;
+      expect(signalFull).toContain('<agentdock-ask-user-question>');
+      expect(signalFull).toContain('<agentdock-confirm-action>');
+      expect(signalFull).toContain('不要手写纯文本「回我 A/B/C」');
+    } finally {
+      await service.close();
+      repos.close();
+    }
+  });
 });

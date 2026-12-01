@@ -39,7 +39,7 @@ import { sleep } from './daemon/time.js';
 import { resolveDaemonDir } from './daemon/daemon.js';
 import { selfRestartBlockReason, targetDaemonDatabase, type SelfRestartAction } from './daemon/self-guard.js';
 import { runNpmForAgentDockUpdate, updateAgentDock } from './update.js';
-import { runSessionCancel, runSessionInterrupt, runSessionList, runSessionPeers, runSessionSend, runSessionShow, streamSessionShow } from './session-cli.js';
+import { runSessionCancel, runSessionInterrupt, runSessionList, runSessionPeers, runSessionSend, runSessionShow, streamSessionExport, streamSessionShow } from './session-cli.js';
 import { devDown, devEnv, devRun, devUp } from './dev-sandbox.js';
 import { runPasswordClear, runPasswordSet, runPasswordStatus } from './password-cli.js';
 import { webPasswordEnabled } from './web-password.js';
@@ -47,8 +47,8 @@ import { runScheduleAdd, runScheduleList, runSchedulePause, runScheduleRemove, r
 import { runUsageBreakdown, runUsageQuota, runUsageSession, runUsageSummary } from './usage-cli.js';
 import {
   runDraftCreate, runDraftDiscard, runDraftList, runDraftSend, runMainClear, runMainGet, runMainRestore, runMainSet,
-  runNotify, runTaskAnswer, runTaskCancel, runTaskList, runTaskPlan,
-  runTaskAppend, runTaskReport, runTaskReview, runTaskShow, runTaskStart, runWatchAdd, runWatchControl,
+  runNotify, runTaskAdopt, runTaskAnswer, runTaskCancel, runTaskList, runTaskPlan,
+  runTaskAppend, runTaskRelease, runTaskReport, runTaskReview, runTaskShow, runTaskStart, runWatchAdd, runWatchControl,
   runWatchList, runWatchRemove, runWatchShow
 } from './assistant/cli.js';
 import {
@@ -81,7 +81,17 @@ async function serve(options: CliOptions, onReady?: (info?: DaemonReadyInfo) => 
   if (token && !webPasswordEnabled()) process.stdout.write('提示：可运行 agent-dock password set 设置访问密码，之后在登录页输入密码也能进入控制台。\n');
   // 凭证链接只在启动时主动打印；此后可通过 `agent-dock status` / `restart` 输出里的
   // webConsoleUrl / webAccessUrls 随时取回（daemon state 文件按 0600 落盘）。
-  onReady?.({ ...(webConsoleUrl ? { webConsoleUrl } : {}), webAccessUrls: urls });
+  const displayHost = service.config.host === '0.0.0.0' || service.config.host === '::' ? '127.0.0.1' : service.config.host;
+  const address = `http://${displayHost.includes(':') ? `[${displayHost}]` : displayHost}:${service.config.port}`;
+  onReady?.({
+    host: service.config.host,
+    port: service.config.port,
+    address,
+    ...(service.boundAddress ? { boundAddress: service.boundAddress } : {}),
+    instanceId: service.instanceId,
+    ...(webConsoleUrl ? { webConsoleUrl } : {}),
+    webAccessUrls: urls
+  });
   let closing = false;
   let hardStop: NodeJS.Timeout | undefined;
   const shutdown = async (signal: NodeJS.Signals) => {
@@ -223,6 +233,15 @@ async function main() {
       if (options.json) { process.stdout.write(await runSessionShow(sessionId, options)); return; }
       await streamSessionShow(sessionId, options, chunk => { process.stdout.write(chunk); });
     },
+    sessionExport: async (sessionId, options) => {
+      const writeStdout = async (chunk: string) => {
+        if (!process.stdout.write(chunk)) {
+          await new Promise<void>(resolve => { process.stdout.once('drain', resolve); });
+        }
+      };
+      const notice = await streamSessionExport(sessionId, options, writeStdout);
+      if (notice) process.stdout.write(notice);
+    },
     sessionPeers: async (sessionId, options) => { process.stdout.write(await runSessionPeers(sessionId, options)); },
     sessionSend: async (targetId, message, options) => { process.stdout.write(await runSessionSend(targetId, message, options)); },
     sessionInterrupt: async (targetId, options) => { process.stdout.write(await runSessionInterrupt(targetId, options)); },
@@ -259,6 +278,8 @@ async function main() {
     routerDryRun: (fixture, options) => { process.stdout.write(runRouterDryRun(fixture, options)); },
     taskStart: async (taskId, options) => { process.stdout.write(await runTaskStart(taskId, options)); },
     taskPlan: async options => { process.stdout.write(await runTaskPlan(options)); },
+    taskAdopt: async (sessionId, options) => { process.stdout.write(await runTaskAdopt(sessionId, options)); },
+    taskRelease: async (id, options) => { process.stdout.write(await runTaskRelease(id, options)); },
     taskList: async options => { process.stdout.write(await runTaskList(options)); },
     taskShow: async (id, options) => { process.stdout.write(await runTaskShow(id, options)); },
     taskReview: async (id, options) => { process.stdout.write(await runTaskReview(id, options)); },
@@ -349,10 +370,25 @@ process.stdout.on('error', error => {
   throw error;
 });
 
+function formatCliError(error: unknown): string {
+  if (error instanceof AggregateError) {
+    const details = error.errors
+      .map(entry => (entry instanceof Error ? entry.message : String(entry)))
+      .filter(Boolean);
+    if (details.length) {
+      const unique = [...new Set(details)];
+      return error.message && !unique.some(item => error.message.includes(item))
+        ? `${error.message}: ${unique.join('; ')}`
+        : unique.join('; ');
+    }
+  }
+  return error instanceof Error ? error.message : String(error);
+}
+
 try {
   await main();
 } catch (error) {
   if (error instanceof AgentGroupToolCliError) process.stderr.write(`${JSON.stringify({ ok: false, error: error.error })}\n`);
-  else process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+  else process.stderr.write(`${formatCliError(error)}\n`);
   process.exit(1);
 }

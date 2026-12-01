@@ -4,9 +4,18 @@ import { readFile, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { Readable } from 'node:stream';
 import { extname, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
-import { randomBytes } from 'node:crypto';
-import { isExecutionEngineId, resolveEffectiveEngine, RuntimeError, type AgentConfig, type ExecutionEngineId, type Session } from '@agent-dock/agent-dock-shared';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { INSTANCE_HEADER } from './port-ownership.js';
+import { isExecutionEngineId, resolveEffectiveEngine, RuntimeError, steerQueuedModes, type AgentConfig, type ConfigRepository, type ExecutionEngineId, type Session, type SteerQueuedMode, type SteerQueuedOptions } from '@agent-dock/agent-dock-shared';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
+import { getActiveServerLocale } from './locale-service.js';
+import {
+  createRuntimeTraceDataSource,
+  normalizeTraceExportFormat,
+  normalizeTraceExportLang,
+  normalizeTraceExportScope,
+  prepareTraceExport
+} from './trace-export/index.js';
 import { registerExecutionEngineRoutes, type ExecutionEngineService } from './execution-engine-service.js';
 import { registerLarkRoutes, type LarkRoutesOptions } from './lark/routes.js';
 import { larkKittenAvatarPath } from './lark/kitten-handover.js';
@@ -141,6 +150,10 @@ export interface BuildAppOptions {
   taskRecovery?: TaskRecoveryService;
   /** 双执行引擎（ACPX / Herdr）配置与状态探测服务。 */
   executionEngine?: ExecutionEngineService;
+  /** 本次启动生成的唯一实例标识，用于 /health 回环归属自检（非敏感凭证）。 */
+  instanceId?: string;
+  /** 共享配置仓库（可选，用于 Trace 导出时补全已知配置密钥的兜底脱敏）。 */
+  config?: ConfigRepository;
 }
 
 // 上传路由接受任意 content-type（浏览器会为 .md/.heic/.zip 等发出五花八门的类型），
@@ -352,7 +365,12 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     reply.code(500).send({ error: { code: 'INTERNAL_ERROR', message: error instanceof Error ? error.message : String(error) } });
   });
 
-  app.get('/health', async () => ({ ok: true }));
+  const instanceId = options.instanceId?.trim() || randomUUID();
+  app.get('/health', { logLevel: 'silent' }, async (_request, reply) => {
+    reply.header(INSTANCE_HEADER, instanceId);
+    reply.header('cache-control', 'no-store');
+    return { ok: true };
+  });
   // Desktop shell ownership probe. A loopback port can already have a listener
   // (another AgentDock daemon on *:4310 accepts 127.0.0.1 too), so "GET /health
   // succeeded" does not prove the process we just spawned owns the port. The
@@ -741,13 +759,32 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     }
     return updated;
   });
-  app.delete<{ Params: { id: string; taskId: string } }>('/api/sessions/:id/queue/:taskId', async request => runtime.cancelQueued(request.params.id, request.params.taskId));
+  app.delete<{ Params: { id: string; taskId: string } }>('/api/sessions/:id/queue/:taskId', async request => {
+    const cancelled = await runtime.cancelQueued(request.params.id, request.params.taskId);
+    if (cancelled && options.outputPlugins) {
+      await options.outputPlugins.revokeSubmittedInteractionByTask(request.params.id, cancelled).catch(() => undefined);
+    }
+    return cancelled;
+  });
   app.patch<{ Params: { id: string; taskId: string }; Body: { prompt: string } }>('/api/sessions/:id/queue/:taskId', async request => {
     const prompt = request.body?.prompt?.trim();
     if (!prompt) throw new RuntimeError('INVALID_PROMPT', 'Prompt must not be empty', 400);
     return runtime.updateQueued(request.params.id, request.params.taskId, prompt);
   });
-  app.post<{ Params: { id: string; taskId: string } }>('/api/sessions/:id/queue/:taskId/steer', async request => runtime.steerQueued(request.params.id, request.params.taskId));
+  app.post<{ Params: { id: string; taskId: string }; Body?: { mode?: SteerQueuedMode; fallbackToInterrupt?: boolean } }>('/api/sessions/:id/queue/:taskId/steer', async request => {
+    const body = request.body;
+    if (body && typeof body === 'object' && (body.mode !== undefined || body.fallbackToInterrupt !== undefined)) {
+      if (body.mode !== undefined && !(steerQueuedModes as readonly string[]).includes(body.mode)) {
+        throw new RuntimeError('INVALID_STEER_MODE', `Invalid steer mode: ${String(body.mode)}`, 400);
+      }
+      const steerOptions: SteerQueuedOptions = {
+        ...(body.mode ? { mode: body.mode } : {}),
+        ...(typeof body.fallbackToInterrupt === 'boolean' ? { fallbackToInterrupt: body.fallbackToInterrupt } : {})
+      };
+      return runtime.steerQueued(request.params.id, request.params.taskId, steerOptions);
+    }
+    return runtime.steerQueued(request.params.id, request.params.taskId);
+  });
   for (const action of ['interrupt', 'pause', 'resume', 'stop', 'restart'] as const) {
     app.post<{ Params: { id: string } }>(`/api/sessions/:id/${action}`, async request => { const result = await runtime[action](request.params.id); return result ?? { ok: true }; });
   }
@@ -834,6 +871,53 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     // 事件是分片推的，LIMIT 截在原始行上，这里必须把「只给了这一段」说出来。
     const lastSequence = events.at(-1)?.sequence;
     return { taskId: request.params.taskId, after, before, events, nextAfter: lastSequence ?? after, truncated: lastSequence !== undefined && lastSequence < before - 1 };
+  });
+  app.get<{
+    Params: { id: string };
+    Querystring: { format?: string; scope?: string; taskId?: string; lang?: string; download?: string };
+  }>('/api/sessions/:id/trace/export', async (request, reply) => {
+    const rawFormat = request.query.format;
+    const format = rawFormat === undefined || rawFormat === ''
+      ? 'md'
+      : normalizeTraceExportFormat(rawFormat);
+    if (!format) {
+      throw new RuntimeError('INVALID_EXPORT_FORMAT', `Unsupported export format: ${String(rawFormat)} (expected md or json)`, 400);
+    }
+    const rawScope = request.query.scope;
+    const taskId = request.query.taskId?.trim() || undefined;
+    const scope = rawScope === undefined || rawScope === ''
+      ? (taskId ? 'task' : 'session')
+      : normalizeTraceExportScope(rawScope);
+    if (!scope) {
+      throw new RuntimeError('INVALID_EXPORT_SCOPE', `Unsupported export scope: ${String(rawScope)} (expected session or task)`, 400);
+    }
+    if (scope === 'task' && !taskId) {
+      throw new RuntimeError('TASK_ID_REQUIRED', 'taskId is required when scope=task', 400);
+    }
+    const rawLang = request.query.lang;
+    const lang = rawLang === undefined || rawLang === ''
+      ? (normalizeTraceExportLang(getActiveServerLocale()) ?? 'zh')
+      : normalizeTraceExportLang(rawLang);
+    if (!lang) {
+      throw new RuntimeError('INVALID_EXPORT_LANG', `Unsupported export language: ${String(rawLang)} (expected zh or en)`, 400);
+    }
+    const dataSource = createRuntimeTraceDataSource(runtime, {
+      config: options.config ?? options.lark?.config
+    });
+    const prepared = await prepareTraceExport(dataSource, {
+      sessionId: request.params.id,
+      scope,
+      ...(scope === 'task' && taskId ? { taskId } : {}),
+      format,
+      lang
+    });
+    const inline = request.query.download === '0' || request.query.download === 'false';
+    reply.header('Content-Type', prepared.contentType);
+    reply.header('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename="${prepared.filename}"`);
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Cache-Control', 'no-store');
+    reply.header('X-AgentDock-Trace-Schema', prepared.schemaVersion);
+    return reply.send(Readable.from(prepared.stream()));
   });
   await registerFsRoutes(app, runtime);
   await registerLlmRoutes(app, options.llm);
@@ -1004,6 +1088,11 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (record.sessionId !== request.params.id || closed || request.raw.destroyed) return;
       reply.raw.write(`event: recovery\ndata: ${JSON.stringify(record)}\n\n`);
     });
+    const outputPluginEvents = options.outputPlugins ?? options.askUserQuestion?.outputPlugins;
+    const unsubscribeOutputPlugin = outputPluginEvents?.onInteraction(event => {
+      if (event.sessionId !== request.params.id || closed || request.raw.destroyed) return;
+      reply.raw.write(`event: output_plugin_interaction\ndata: ${JSON.stringify(event)}\n\n`);
+    });
     const heartbeat = setInterval(() => reply.raw.write(': heartbeat\n\n'), 15_000);
     let closed = false;
     const cleanup = () => {
@@ -1012,6 +1101,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       clearInterval(heartbeat);
       unsubscribe();
       unsubscribeRecovery?.();
+      unsubscribeOutputPlugin?.();
       streams.delete(reply.raw);
     };
     request.raw.once('close', cleanup);

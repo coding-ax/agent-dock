@@ -89,13 +89,31 @@ export interface SessionSummary {
   cwd: string;
   updatedAt: string;
   interruptIntent?: Session['interruptIntent'];
+  title?: string;
+  source?: string;
+  archived?: boolean;
+  isMain?: boolean;
+  adopted?: boolean;
+  taskId?: string;
+  taskState?: string;
 }
 
 export function formatSessionList(sessions: SessionSummary[]): string {
   if (!sessions.length) return '暂无会话。\n';
-  return sessions.map(session =>
-    `${session.id}  [${sessionStateText(session.state, session.interruptIntent)}]  agent=${session.agentId}  cwd=${session.cwd}  updated=${session.updatedAt}`
-  ).join('\n') + '\n';
+  return sessions.map(session => {
+    const base = `${session.id}  [${sessionStateText(session.state, session.interruptIntent)}]  agent=${session.agentId}  cwd=${session.cwd}  updated=${session.updatedAt}`;
+    const extras: string[] = [];
+    if (session.isMain) extras.push('[主会话]');
+    else if (session.taskId) extras.push(`[已纳编 task=${session.taskId}${session.taskState ? `/${session.taskState}` : ''}]`);
+    if (session.archived) extras.push('[已归档]');
+    if (session.source && session.source !== 'assistant-main') extras.push(`source=${session.source}`);
+    if (session.title) {
+      const compact = session.title.replace(/\s+/g, ' ').trim();
+      const chars = [...compact];
+      extras.push(`title=${chars.length > 48 ? `${chars.slice(0, 48).join('').trimEnd()}…` : compact}`);
+    }
+    return extras.length ? `${base}  ${extras.join('  ')}` : base;
+  }).join('\n') + '\n';
 }
 
 function sessionStateText(state: string, interruptIntent?: Session['interruptIntent']) {

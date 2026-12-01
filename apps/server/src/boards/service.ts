@@ -952,7 +952,7 @@ export class BoardService {
         ? `用户在看板「${hydrated.board.name}」（${hydrated.board.id}）中选中/拖入了 ${matched.length} 张卡片交给你处理：`
         : `用户在看板「${hydrated.board.name}」（${hydrated.board.id}）底部指令框向你发出了指令：`,
       ...cardContextLines,
-      '提示：你可以用 `agent-dock board` 系列命令帮用户建列、挪卡、置顶、写批注（`card update --kitten-note`），也可以对便签执行 `task review` / `task append` / `task start`。',
+      '提示：你可以用 `agent-dock board` 系列命令帮用户建列、挪卡、置顶、写批注（`card update --kitten-note`），也可以对便签执行 `task review` / `task append` / `task start`，对普通会话执行 `task adopt` 无损纳编。',
       '</agentdock-board-action>',
       '',
       prompt
@@ -1044,6 +1044,7 @@ export class BoardService {
           taskId: task.id,
           taskState: task.state,
           plan: task.plan,
+          ...(task.adopted ? { adopted: true } : {}),
           ...(task.outcome ? { outcome: task.outcome } : {}),
           round: task.round,
           isUserStopped: userStopped,

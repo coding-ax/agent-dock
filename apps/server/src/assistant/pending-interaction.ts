@@ -2,11 +2,13 @@ import {
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
   BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
   defaultOutputPluginRegistry,
+  isAskUserQuestionSkipped,
   normalizeOutputPluginId,
   pickFinalAssistantText,
   RuntimeError,
   type AgentEvent,
   type AskUserQuestionAnswerItem,
+  type AskUserQuestionAnswerPayload,
   type AskUserQuestionItem,
   type AskUserQuestionSpec,
   type ConfirmActionDecision,
@@ -17,7 +19,12 @@ import {
   type OutputPluginDefinition,
   type RepositoryBundle
 } from '@agent-dock/agent-dock-shared';
-import type { OutputPluginService, SubmitOutputPluginInteractionInput } from '../output-plugins/service.js';
+import {
+  interactionMappingChannel,
+  interactionMappingKey,
+  type OutputPluginService,
+  type SubmitOutputPluginInteractionInput
+} from '../output-plugins/service.js';
 
 export interface PendingSideInteraction {
   pluginId: string;
@@ -129,6 +136,20 @@ export async function findPendingSessionInteraction(options: {
     const submitted = await outputPlugins.getSubmittedInteraction(plugin.id, sessionId, widgetId).catch(() => undefined);
     if (submitted) return undefined;
   } else {
+    if (repos.channelMappings) {
+      const mapping = await repos.channelMappings
+        .get(interactionMappingChannel(plugin.id), interactionMappingKey(sessionId, widgetId))
+        .catch(() => undefined);
+      if (mapping?.extra && plugin.parseInteraction) {
+        const persisted = plugin.parseInteraction(mapping.extra);
+        if (
+          plugin.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID
+          && isAskUserQuestionSkipped(persisted as AskUserQuestionAnswerPayload | undefined)
+        ) {
+          return undefined;
+        }
+      }
+    }
     const tasks = await repos.tasks.listBySession(sessionId).catch(() => []);
     if (plugin.interactionOrigin && plugin.parseInteraction && plugin.getInteractionInstanceId) {
       for (let index = tasks.length - 1; index >= 0; index -= 1) {

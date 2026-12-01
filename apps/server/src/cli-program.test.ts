@@ -89,15 +89,23 @@ describe('AgentDock CLI', () => {
   });
 
   it('parses linked session discovery and control commands', async () => {
-    const sessionPeers = vi.fn(); const sessionSend = vi.fn(); const sessionInterrupt = vi.fn(); const sessionCancel = vi.fn();
+    const sessionPeers = vi.fn(); const sessionSend = vi.fn(); const sessionInterrupt = vi.fn(); const sessionCancel = vi.fn(); const sessionExport = vi.fn();
     await createCliProgram('0.0.6', { sessionPeers }).parseAsync(['node', 'agent-dock', 'session', 'peers', 'ses_main', '--json']);
     await createCliProgram('0.0.6', { sessionSend }).parseAsync(['node', 'agent-dock', 'session', 'send', 'ses_side', '请检查', '--from', 'ses_main', '--mode', 'interrupt']);
     await createCliProgram('0.0.6', { sessionInterrupt }).parseAsync(['node', 'agent-dock', 'session', 'interrupt', 'ses_side', '--from', 'ses_main']);
     await createCliProgram('0.0.6', { sessionCancel }).parseAsync(['node', 'agent-dock', 'session', 'cancel', 'ses_side', 'task_1', '--from', 'ses_main']);
+    await createCliProgram('0.0.6', { sessionExport }).parseAsync(['node', 'agent-dock', 'session', 'export', 'ses_side', '--task', 'task_2', '--format', 'json', '-o', '/tmp/trace.json', '--lang', 'en', '--database', '/tmp/test.db']);
     expect(sessionPeers).toHaveBeenCalledWith('ses_main', expect.objectContaining({ json: true }));
     expect(sessionSend).toHaveBeenCalledWith('ses_side', '请检查', expect.objectContaining({ from: 'ses_main', mode: 'interrupt' }));
     expect(sessionInterrupt).toHaveBeenCalledWith('ses_side', expect.objectContaining({ from: 'ses_main' }));
     expect(sessionCancel).toHaveBeenCalledWith('ses_side', 'task_1', expect.objectContaining({ from: 'ses_main' }));
+    expect(sessionExport).toHaveBeenCalledWith('ses_side', expect.objectContaining({
+      task: 'task_2',
+      format: 'json',
+      output: '/tmp/trace.json',
+      lang: 'en',
+      database: '/tmp/test.db'
+    }));
   });
 
   it('parses a group chat recipient for lark send', async () => {
@@ -342,5 +350,33 @@ describe('AgentDock CLI', () => {
     expect(herderInstall).toHaveBeenNthCalledWith(1, expect.objectContaining({ force: true, start: true, session: 'work', json: true }));
     expect(herderInstall).toHaveBeenNthCalledWith(2, expect.objectContaining({ manifestUrl: 'http://127.0.0.1:9999/latest.json' }));
     expect(herderStatus).toHaveBeenCalledWith(expect.objectContaining({ socket: '/tmp/h.sock', json: true }));
+  });
+
+  it('parses task adopt, task release, and session list adoption filters', async () => {
+    const taskAdopt = vi.fn();
+    const taskRelease = vi.fn();
+    const sessionList = vi.fn();
+    const program = createCliProgram('0.3.34', { taskAdopt, taskRelease, sessionList });
+
+    await program.parseAsync([
+      'node', 'agent-dock', 'task', 'adopt', 'ses_ordinary_1',
+      '--title', '接管排查', '--notes', '跟进问题', '--notes-file', '/tmp/n.md',
+      '--done-when', '单测绿灯', '--done-when', '沙箱验证通过',
+      '--expect-minutes', '20', '--from', 'ses_main', '--json'
+    ]);
+    await program.parseAsync(['node', 'agent-dock', 'task', 'release', 'atask_1', '--from', 'ses_main', '--json']);
+    await program.parseAsync(['node', 'agent-dock', 'session', 'list', '--unadopted', '--active', '--json']);
+
+    expect(taskAdopt).toHaveBeenCalledWith('ses_ordinary_1', expect.objectContaining({
+      title: '接管排查',
+      notes: '跟进问题',
+      notesFile: '/tmp/n.md',
+      doneWhen: ['单测绿灯', '沙箱验证通过'],
+      expectMinutes: '20',
+      from: 'ses_main',
+      json: true
+    }));
+    expect(taskRelease).toHaveBeenCalledWith('atask_1', expect.objectContaining({ from: 'ses_main', json: true }));
+    expect(sessionList).toHaveBeenCalledWith(expect.objectContaining({ unadopted: true, active: true, json: true }));
   });
 });

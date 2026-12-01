@@ -4,8 +4,17 @@ import { KeepAwakeService } from './daemon/keep-awake.js';
 import { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { loadConfig, type AppConfig } from '@agent-dock/agent-dock-config';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
+import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {
+  assertPortsFreeBeforeListen,
+  assertServerPortOwnership,
+  extractBoundAddress,
+  isAddrInUseError,
+  portConflictErrorForListen
+} from './port-ownership.js';
 import { SelfUpdateService } from './self-update.js';
 import { buildApp } from './app.js';
 import { createHandoverLookup } from './lark/handover-binding.js';
@@ -21,7 +30,7 @@ import { NotificationService } from './notifications/service.js';
 import { BoardService } from './boards/service.js';
 import { ThemeService } from './themes/service.js';
 import { LarkAvatarService } from './lark-avatar/service.js';
-import { buildInitialSystemPrompt } from './initial-system-prompt.js';
+import { composeSessionSystemPrompt } from './initial-system-prompt.js';
 import { ScheduleService } from './schedules/service.js';
 import { AssistantService } from './assistant/service.js';
 import { createLarkNotifier } from './assistant/notify.js';
@@ -31,10 +40,22 @@ import { TaskRecoveryService } from './task-recovery/service.js';
 import { initServerLocale, LocaleService } from './locale-service.js';
 import { ExecutionEngineService } from './execution-engine-service.js';
 
-export interface StartLocalServerOptions { env?: NodeJS.ProcessEnv; webRoot?: string; groupToolsCommand?: string; /** 当前 CLI 入口，给界面一键升级跑 `agent-dock update`；不传则不挂升级路由。 */ cliEntrypoint?: string }
+export interface StartLocalServerOptions {
+  env?: NodeJS.ProcessEnv;
+  webRoot?: string;
+  groupToolsCommand?: string;
+  /** 当前 CLI 入口，给界面一键升级跑 `agent-dock update`；不传则不挂升级路由。 */
+  cliEntrypoint?: string;
+  /** 仅测试用：跳过 listen 前的 TCP 占口预检，直接演练 listen 后的 /health 归属自检。 */
+  skipPreflightPortProbe?: boolean;
+}
 export interface LocalServer {
   config: AppConfig;
   runtime: AgentDockRuntime;
+  /** 本次启动生成的唯一实例标识，用于 /health 归属自检（非敏感凭证）。 */
+  instanceId: string;
+  /** 实际绑定的监听地址（来自 server.address().address），用于精确归属自检。 */
+  boundAddress?: string;
   /** 本机管理入口（master token，全权，一年有效）；防护关闭时 enabled=false。 */
   webAccess: { enabled: boolean; adminToken?: string };
   close(): Promise<void>;
@@ -42,9 +63,9 @@ export interface LocalServer {
 
 export function listenOptions(config: Pick<AppConfig, 'host' | 'port'>) {
   if (config.host === '0.0.0.0') {
-    return { host: '::', port: config.port, ipv6Only: false } as const;
+    return { host: '::', port: config.port, ipv6Only: false, exclusive: true } as const;
   }
-  return { host: config.host, port: config.port };
+  return { host: config.host, port: config.port, exclusive: true };
 }
 
 function localApiBaseUrl(config: Pick<AppConfig, 'host' | 'port'>) {
@@ -52,11 +73,35 @@ function localApiBaseUrl(config: Pick<AppConfig, 'host' | 'port'>) {
   return `http://${host.includes(':') ? `[${host}]` : host}:${config.port}`;
 }
 
+function resolveEarlyServerTarget(env: NodeJS.ProcessEnv): { host: string; port: number; databaseUrl: string } {
+  const defaultCwd = resolve(env.AGENTDOCK_DEFAULT_CWD ?? process.cwd());
+  const host = env.AGENTDOCK_LOCAL_ONLY === 'true' ? '127.0.0.1' : (env.AGENTDOCK_HOST ?? '0.0.0.0');
+  const parsedPort = env.AGENTDOCK_PORT ? Number(env.AGENTDOCK_PORT) : 4310;
+  const port = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : 4310;
+  const databaseUrl = resolve(defaultCwd, env.AGENTDOCK_DATABASE_URL ?? './.agentdock/agentdock.db');
+  return { host, port, databaseUrl };
+}
+
 export async function startLocalServer(options: StartLocalServerOptions = {}): Promise<LocalServer> {
-  const config = loadConfig(options.env ?? process.env);
   const env = options.env ?? process.env;
-  // 先独占数据库服务锁，再打开库与运行 runtime.initialize()：杜绝重复起服在 listen 失败前破坏在线会话。
-  const dbLock = acquireDatabaseServerLock(config.databaseUrl, { home: env.HOME });
+  const early = resolveEarlyServerTarget(env);
+  // 先独占数据库服务锁，再做端口占口预检与耗时较长的 loadConfig / runtime.initialize()：
+  // 杜绝重复起服破坏在线会话，也让端口被占时毫秒级报错而不是卡在内置 Agent CLI 探测上。
+  const dbLock = acquireDatabaseServerLock(early.databaseUrl, { home: env.HOME });
+  if (!options.skipPreflightPortProbe) {
+    try {
+      await assertPortsFreeBeforeListen({ host: early.host, port: early.port });
+    } catch (error) {
+      dbLock.release();
+      throw error;
+    }
+  }
+  let config: AppConfig;
+  try { config = loadConfig(env); }
+  catch (error) { dbLock.release(); throw error; }
+  const instanceId = randomUUID();
+  let actualPort = config.port;
+  let boundAddress: string | undefined;
   let repos: ReturnType<typeof createRepositories>;
   try { repos = createRepositories(config.databaseUrl); }
   catch (error) { dbLock.release(); throw error; }
@@ -86,14 +131,10 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     cleanupIntervalMs: config.cleanupIntervalMs,
     // agentdock_database：告诉 Agent 自己跑在哪个 daemon 上，CLI 的自杀保护靠它区分「重启自己」和「操作沙箱」。
     sessionEnvironment: session => ({ agentdock_database: config.databaseUrl, ...capabilities.environmentFor(session) }),
-    createSystemPrompt: async session => {
-      const base = buildInitialSystemPrompt(session);
-      if (session.engine === 'herder' && session.engineCapabilities?.systemPromptChannel === 'cli-flag' && outputPlugins) {
-        const pluginGuidance = await outputPlugins.initialSystemPromptForSession(session);
-        return [base, pluginGuidance].filter(Boolean).join('\n\n');
-      }
-      return base;
-    },
+    createSystemPrompt: async (session, context) => composeSessionSystemPrompt(session, {
+      hasExplicitSystemPrompt: context?.hasExplicitSystemPrompt,
+      getPluginGuidance: target => outputPlugins?.initialSystemPromptForSession(target, { markInjected: true })
+    }),
     // 先串飞书工具提示，再串主会话快照，最后按开关注入所有启用的纯 XML 交互插件协议；均只影响实际发给 Agent 的文本，不改变时间线用户原话。
     sessionPrompt: async (session, prompt, origin) => {
       const withTools = await agentTools.promptForSession(session, prompt);
@@ -184,7 +225,21 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
           data: { taskId: task.id, sessionId: task.sessionId, state: task.state, timestamp: task.updatedAt }
         });
       },
-      outputPlugins
+      onTaskReleased: task => {
+        boards?.hub.broadcast({
+          event: 'task.updated',
+          data: { taskId: task.id, sessionId: task.sessionId, state: 'released', timestamp: new Date().toISOString() }
+        });
+      },
+      outputPlugins,
+      decorateMainSystemPrompt: (session, basePrompt) => composeSessionSystemPrompt(
+        { ...session, systemPrompt: basePrompt },
+        {
+          hasExplicitSystemPrompt: true,
+          // 启动/刷新已有主会话落库提示词时不预写内存态，避免旧 ACP 线程在 daemon 重启后跳过首轮协议重注。
+          getPluginGuidance: target => outputPlugins?.initialSystemPromptForSession(target, { markInjected: false })
+        }
+      )
     });
     await assistant.initialize();
     boards = new BoardService({ repos, runtime, assistant });
@@ -239,9 +294,40 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
         return false;
       }
     });
-    app = await buildApp(runtime, { webRoot, webAuth, shareLinks, schedules, ...(assistant ? { assistant } : {}), ...(selfUpdate ? { selfUpdate } : {}), system: { keepAwake, locale: localeService, ...(autostart ? { autostart } : {}) }, executionEngine, llm: { service: llm }, sideChatConfig, outputPlugins, askUserQuestion, notifications, boards, themes, taskRecovery, lark: { env, config: repos.config, agents: repos.agents, cardMappings: repos.channelMappings, runtime, agentTools, turnTracker: larkTurnTracker, listeningDisabled: env.AGENTDOCK_DISABLE_LARK_LISTENER === 'true', onHandoverCacheSyncReady: sync => { larkHandoverRuntimeSync = sync; } }, larkAvatar });
-    await app.listen(listenOptions(config));
-    // 听到端口后再开始扫描：启动失败时不会先投递出去一半。
+    app = await buildApp(runtime, { webRoot, webAuth, shareLinks, schedules, instanceId, config: repos.config, ...(assistant ? { assistant } : {}), ...(selfUpdate ? { selfUpdate } : {}), system: { keepAwake, locale: localeService, ...(autostart ? { autostart } : {}) }, executionEngine, llm: { service: llm }, sideChatConfig, outputPlugins, askUserQuestion, notifications, boards, themes, taskRecovery, lark: { env, config: repos.config, agents: repos.agents, cardMappings: repos.channelMappings, runtime, agentTools, turnTracker: larkTurnTracker, listeningDisabled: env.AGENTDOCK_DISABLE_LARK_LISTENER === 'true', onHandoverCacheSyncReady: sync => { larkHandoverRuntimeSync = sync; } }, larkAvatar });
+    // 先静默 Fastify 在 listen 回调里自动打印的 "Server listening at ..."，
+    // 待回环 /health 实例归属自检真正通过后再恢复日志并输出，杜绝任何假成功日志。
+    const previousLogLevel = typeof app.log.level === 'string' ? app.log.level : undefined;
+    if (previousLogLevel) app.log.level = 'silent';
+    let listeningAddress: string;
+    try {
+      listeningAddress = await app.listen(listenOptions(config));
+    } catch (error) {
+      if (previousLogLevel) app.log.level = previousLogLevel;
+      if (isAddrInUseError(error)) {
+        throw portConflictErrorForListen(config.host, config.port, error);
+      }
+      throw error;
+    }
+    // Windows / macOS 下当其他进程绑定 127.0.0.1:<port> 时，通配双栈 :: 仍可能 listen 成功；
+    // 在宣称就绪和启动后台调度前，必须通过回环 /health 自检确认对外地址确实指向本实例。
+    const bound = extractBoundAddress(app.server.address());
+    boundAddress = bound.address;
+    actualPort = bound.port ?? config.port;
+    try {
+      await assertServerPortOwnership({
+        configuredHost: config.host,
+        boundAddress,
+        port: actualPort,
+        instanceId
+      });
+    } finally {
+      if (previousLogLevel) app.log.level = previousLogLevel;
+    }
+    if (previousLogLevel && previousLogLevel !== 'silent') {
+      app.log.info(`Server listening at ${listeningAddress}`);
+    }
+    // 听到端口且确认归属本实例后再开始扫描：启动失败时不会先投递出去一半。
     notifications.start();
     boards.start();
     schedules.start();
@@ -266,11 +352,16 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     repos.close();
     dbLock.release();
     const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected').map(result => result.reason);
-    throw new AggregateError([error, ...failures], 'AgentDock 启动失败');
+    if (failures.length === 0) throw error;
+    const primary = error instanceof Error ? error.message : String(error);
+    throw new AggregateError([error, ...failures], `AgentDock 启动失败: ${primary}`);
   }
+  const effectiveConfig = actualPort === config.port ? config : { ...config, port: actualPort };
   return {
-    config,
+    config: effectiveConfig,
     runtime,
+    instanceId,
+    ...(boundAddress ? { boundAddress } : {}),
     webAccess: webAuth.enabled && webAuth.secret ? { enabled: true, adminToken: issueMasterToken(webAuth.secret) } : { enabled: false },
     async close() {
       if (closed) return;

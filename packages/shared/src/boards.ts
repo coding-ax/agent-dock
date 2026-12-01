@@ -126,6 +126,8 @@ export interface BoardItemLiveDigest {
   taskId?: string;
   taskState?: 'running' | 'review' | 'needs_user' | 'closed';
   plan?: boolean;
+  /** 是否为普通会话经「小猫接管（纳编）」绑定的便签。 */
+  adopted?: boolean;
   outcome?: 'accepted' | 'cancelled';
   round?: number;
   isUserStopped?: boolean;

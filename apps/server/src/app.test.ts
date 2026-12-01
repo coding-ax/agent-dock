@@ -450,6 +450,30 @@ describe('HTTP API boundary', () => {
     expect(runtime.start).toHaveBeenCalledWith({ agentId: 'mock', model: 'model-selected-in-web', reasoningEffort: 'high' }); expect(runtime.dispatch).toHaveBeenCalledWith('s1', 'hello', 'queue'); expect(runtime.setModel).toHaveBeenCalledWith('s1', 'model-b'); expect(runtime.setReasoningEffort).toHaveBeenCalledWith('s1', 'high'); expect(runtime.cancelQueued).toHaveBeenCalledWith('s1', 't1'); expect(runtime.updateQueued).toHaveBeenCalledWith('s1', 't1', 'edited'); expect(runtime.steerQueued).toHaveBeenCalledWith('s1', 't1'); expect(runtime.stop).toHaveBeenCalledOnce();
   });
 
+  it('forwards mid-turn steer options and validates steer mode on POST /api/sessions/:id/queue/:taskId/steer', async () => {
+    const task = { id: 't2', sessionId: 's1', prompt: 'hint', status: 'steered', steerOutcome: 'injected', createdAt: '', updatedAt: '' };
+    const runtime: any = {
+      steerQueued: vi.fn(async () => task)
+    };
+    const app = await buildApp(runtime); apps.push(app);
+    const midRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/s1/queue/t2/steer',
+      payload: { mode: 'mid-turn', fallbackToInterrupt: false }
+    });
+    expect(midRes.statusCode).toBe(200);
+    expect(midRes.json()).toMatchObject({ id: 't2', status: 'steered', steerOutcome: 'injected' });
+    expect(runtime.steerQueued).toHaveBeenCalledWith('s1', 't2', { mode: 'mid-turn', fallbackToInterrupt: false });
+
+    const invalidRes = await app.inject({
+      method: 'POST',
+      url: '/api/sessions/s1/queue/t2/steer',
+      payload: { mode: 'unsupported-mode' }
+    });
+    expect(invalidRes.statusCode).toBe(400);
+    expect(invalidRes.json()).toMatchObject({ error: { code: 'INVALID_STEER_MODE' } });
+  });
+
   it('returns inline discoveredModels from active ACP configOptions on PATCH /api/sessions/:id/config', async () => {
     const agent = { id: 'mock', name: 'Mock', command: '/nonexistent', args: [], protocol: 'acp', cwd: '/tmp', env: {}, permissionMode: 'full-trust', timeout: 10, capabilities: { pause: false, resume: true }, builtin: false };
     const session = { id: 's_live', agentId: 'mock', state: 'idle', cwd: '/tmp', model: 'model-a', permissionMode: 'full-trust', runId: 'r1', createdAt: '', updatedAt: '' };
