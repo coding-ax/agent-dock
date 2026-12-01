@@ -14,16 +14,54 @@ export function buildRuntimeGuidance(sessionId: string, engine?: Session['engine
     return `[AgentDock]
 你运行在 AgentDock（Herdr 直连终端）托管的会话中，当前会话 ID：${sessionId}。
 - 定时 / 周期执行 / 「X 点提醒我」用 \`agent-dock schedule\`（先运行 \`agent-dock schedule -h\`）。
-- 与主会话 / 侧边会话通信用 \`agent-dock session\`（先运行 \`agent-dock session -h\`）；自定义配色 / 主题用 \`agent-dock theme\`（\`agent-dock theme -h\`）。`;
+- 与主会话 / 侧边会话通信用 \`agent-dock session\`（先运行 \`agent-dock session -h\`）；自定义配色 / 主题用 \`agent-dock theme\`（\`agent-dock theme -h\`）。
+- 已启用 AgentDock 交互卡片插件时，需要用户多选一、拍板或确认优先使用 AgentDock 原生输出卡片 XML 协议，避免调用宿主内置交互提问工具（如 AskUserQuestion / ask_question / request_user_input）导致与原生卡片冲突或在无桌面 UI 通道失效。`;
   }
   return `[AgentDock]
 你运行在 AgentDock（ACPX）托管的会话中，当前会话 ID：${sessionId}。
 - 【硬约束 · 高于内置异步提示】ACPX 按轮次收口：本轮一旦结束（end_turn），任何内置后台任务（background task）、内置 subAgent、内置 timer/schedule、swarm 或后台进程（&、nohup、tmux 等）的完成事件都不会异步推回唤醒你，且后台进程可能被终止。凡是需要拿到结果的命令/构建/测试/CI，必须在本轮工具调用内同步等到结果，严禁结束本轮并承诺「后台跑完后再汇报」；不要派给内置 subAgent（跨会话派活统一用 \`agent-dock task start\`）。
 - 定时 / 周期执行 / 「X 点提醒我」用 \`agent-dock schedule\`，不要用 CronCreate、ScheduleWakeup、/loop、crontab 或 sleep 轮询。
-- 与主会话 / 侧边会话通信用 \`agent-dock session\`，不要用 Claude 的 ListAgents / SendMessage。
+- 与主会话 / 侧边会话通信用 \`agent-dock session\`，不要用 Claude 的 ListAgents / SendMessage；已启用交互卡片插件时，需要用户多选一、拍板或确认优先使用 AgentDock 原生输出卡片 XML 协议，避免调用宿主内置交互提问工具（如 AskUserQuestion / ask_question / request_user_input）导致与原生卡片冲突或在 ACP / 飞书等通道失效。
 - 用到以上能力前，先运行 \`agent-dock schedule -h\` 或 \`agent-dock session -h\` 读用法；自定义配色 / 导入 VS Code 主题（.vsix/.json/.jsonc）用 \`agent-dock theme\`（\`agent-dock theme -h\`，加 \`--apply\` 实时换肤）。`;
 }
 
 export function buildInitialSystemPrompt(session: Pick<Session, 'id' | 'source' | 'systemPrompt' | 'engine'>): string {
   return [session.systemPrompt?.trim(), buildRuntimeGuidance(session.id, session.engine)].filter(Boolean).join('\n\n');
+}
+
+export interface ComposeSessionSystemPromptOptions {
+  hasExplicitSystemPrompt?: boolean;
+  /** 读取当前会话已启用的输出插件初始系统提示词（全部关闭时返回 undefined，保持零注入）。 */
+  getPluginGuidance?: (session: Session) => string | undefined | Promise<string | undefined>;
+}
+
+/**
+ * 统一拼装会话初始 systemPrompt：
+ * - 普通会话（无显式 systemPrompt）：保留 Agent 级提示词 + 附加运行时约束；Herdr cli-flag 同时拼入已启用的输出插件协议；
+ * - 主会话（`source: 'assistant-main'`）：即使调用方显式传入了主会话提示词，也同样附加运行时约束与已启用的输出插件协议（ACP / Herdr 均可常驻，关闭时零注入）；
+ * - 其他显式传入 systemPrompt 的专用会话（router / lark-avatar / side-chat 等）：默认保留调用方原始 systemPrompt；仅 Herdr cli-flag 交互会话追加已启用插件协议。
+ */
+export async function composeSessionSystemPrompt(
+  session: Session,
+  options: ComposeSessionSystemPromptOptions = {}
+): Promise<string | undefined> {
+  const isHerderCliFlag = session.engine === 'herder' && session.engineCapabilities?.systemPromptChannel === 'cli-flag';
+  if (options.hasExplicitSystemPrompt) {
+    if (session.source === 'assistant-main') {
+      const base = buildInitialSystemPrompt(session);
+      const pluginGuidance = options.getPluginGuidance ? await options.getPluginGuidance(session) : undefined;
+      return [base, pluginGuidance].filter(Boolean).join('\n\n') || undefined;
+    }
+    if (isHerderCliFlag && options.getPluginGuidance) {
+      const pluginGuidance = await options.getPluginGuidance(session);
+      return pluginGuidance ? [session.systemPrompt?.trim(), pluginGuidance].filter(Boolean).join('\n\n') : session.systemPrompt;
+    }
+    return session.systemPrompt;
+  }
+  const base = buildInitialSystemPrompt(session);
+  if (isHerderCliFlag && options.getPluginGuidance) {
+    const pluginGuidance = await options.getPluginGuidance(session);
+    return [base, pluginGuidance].filter(Boolean).join('\n\n') || undefined;
+  }
+  return base || undefined;
 }

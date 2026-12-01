@@ -81,6 +81,9 @@ export type StreamingAskUserQuestionSplit =
 export const askUserQuestionSources = ['web', 'lark', 'assistant'] as const;
 export type AskUserQuestionSource = (typeof askUserQuestionSources)[number];
 
+export const askUserQuestionStatuses = ['answered', 'skipped'] as const;
+export type AskUserQuestionStatus = (typeof askUserQuestionStatuses)[number];
+
 export const askUserQuestionAnswerItemSchema = z.object({
   questionId: z.string().min(1).max(120),
   prompt: z.string().min(1).max(2_000),
@@ -95,15 +98,45 @@ export const askUserQuestionAnswerPayloadSchema = z.object({
   version: z.literal(1),
   questionId: z.string().min(1).max(200),
   title: z.string().max(300).optional(),
+  /** 交互终态：缺省或 `answered` 表示已作答并派发续跑；`skipped` 表示仅关闭卡片状态，绝不触发额外 Agent 轮次。 */
+  status: z.enum(askUserQuestionStatuses).optional(),
+  /** 便捷跳过标记（与 `status === 'skipped'` 等价）。 */
+  skipped: z.boolean().optional(),
   source: z.enum(askUserQuestionSources),
   answeredBy: z.string().max(200).optional(),
   responderName: z.string().trim().max(200).optional(),
   responderSessionId: z.string().trim().max(200).optional(),
   answeredAt: z.string().min(1),
-  answers: z.array(askUserQuestionAnswerItemSchema).min(1)
+  answers: z.array(askUserQuestionAnswerItemSchema)
+}).superRefine((value, ctx) => {
+  const isSkipped = value.status === 'skipped' || value.skipped === true;
+  if (isSkipped) {
+    if (value.status === 'answered' && value.skipped === true) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['status'],
+        message: 'status cannot be answered when skipped is true'
+      });
+    }
+    return;
+  }
+  if (value.answers.length < 1) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['answers'],
+      message: 'Array must contain at least 1 element(s)'
+    });
+  }
 });
 
 export type AskUserQuestionAnswerPayload = z.infer<typeof askUserQuestionAnswerPayloadSchema>;
+
+/** 判断一条 AskUserQuestion 持久化响应记录是否属于「已跳过（仅关闭卡片，不触发额外轮次）」终态。 */
+export function isAskUserQuestionSkipped(
+  payload: Pick<AskUserQuestionAnswerPayload, 'status' | 'skipped'> | null | undefined
+): boolean {
+  return Boolean(payload && (payload.status === 'skipped' || payload.skipped === true));
+}
 
 /** 简明 XML 协议提示词：仅在真正需要用户拍板/多选一/确认偏好时才在回答最末尾输出。 */
 export function buildAskUserQuestionPromptGuidance(): string {
@@ -485,6 +518,9 @@ export function formatAskUserQuestionAnswerForAgent(payload: AskUserQuestionAnsw
 }
 
 export function summarizeAskUserQuestionAnswer(payload: AskUserQuestionAnswerPayload): string {
+  if (isAskUserQuestionSkipped(payload)) {
+    return payload.title?.trim() ? `已跳过「${payload.title.trim()}」` : '已跳过询问';
+  }
   const snippets = payload.answers.map(item => {
     const parts = [
       ...item.selectedLabels,
@@ -517,10 +553,12 @@ export function extractAskUserQuestionSearchText(spec: AskUserQuestionSpec): str
 }
 
 export function extractAskUserQuestionAnswerSearchText(payload: AskUserQuestionAnswerPayload): string {
+  const skipped = isAskUserQuestionSkipped(payload);
   const parts: string[] = [
-    payload.source === 'assistant' ? '小猫代答' : '已回复询问',
+    skipped ? '已跳过' : (payload.source === 'assistant' ? '小猫代答' : '已回复询问'),
     payload.source === 'assistant' ? '小猫代答' : payload.source === 'lark' ? '飞书' : '网页端'
   ];
+  if (skipped) parts.push('Skipped');
   if (payload.title) parts.push(payload.title);
   if (payload.responderName) parts.push(payload.responderName, `${payload.responderName}代答`);
   if (payload.answeredBy && payload.answeredBy !== payload.responderName) parts.push(payload.answeredBy);

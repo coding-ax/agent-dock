@@ -20,6 +20,7 @@ import {
   createDefaultOutputPluginRegistry,
   declarativeInteractionFieldSchema,
   DEFAULT_ASK_USER_QUESTION_CONFIG,
+  isAskUserQuestionSkipped,
   normalizeGlobalOutputPluginsConfig,
   normalizeOutputPluginId,
   now,
@@ -66,8 +67,9 @@ const NON_INTERACTIVE_SESSION_SOURCES = new Set([
   'lark-avatar-reaction'
 ]);
 
+// 仅跳过真正不应向用户出卡的内部维护与交接轮次；
+// `injected`（主会话督办信号）是主会话向用户转呈决策与出卡的高频入口，必须保留压缩检测与协议注入。
 const NON_INTERACTIVE_TURN_ORIGINS = new Set([
-  'injected',
   'maintenance',
   'handoff'
 ]);
@@ -115,6 +117,8 @@ export interface SubmitOutputPluginInteractionInput {
   responderSessionId?: string;
   /** `builtin:ask-user-question` 专用作答列表。 */
   answers?: AskUserQuestionAnswerItem[];
+  /** `builtin:ask-user-question` 专用跳过标记：仅关闭/流转卡片状态，绝不触发额外 Agent 轮次。 */
+  skip?: boolean;
   /** `builtin:confirm-action` 专用决策字段。 */
   decision?: ConfirmActionDecision;
   decisionLabel?: string;
@@ -140,6 +144,12 @@ export type SubmitOutputPluginInteractionResult<TPayload = unknown> =
   | { status: 'submitted'; pluginId: string; instanceId: string; payload: TPayload; task?: unknown }
   | { status: 'already_submitted'; pluginId: string; instanceId: string; existing: TPayload };
 
+export interface SessionOutputPluginInteractionRecord {
+  pluginId: string;
+  instanceId: string;
+  payload: unknown;
+}
+
 export type OutputPluginInteractionListener = (event: {
   pluginId: string;
   instanceId: string;
@@ -162,6 +172,7 @@ const webInteractBodySchema = z.object({
   responderName: z.string().trim().max(200).optional(),
   responderSessionId: z.string().trim().max(200).optional(),
   answers: z.array(askUserQuestionAnswerItemSchema).optional(),
+  skip: z.boolean().optional(),
   decision: z.enum(confirmActionDecisions).optional(),
   decisionLabel: z.string().trim().max(120).optional(),
   risk: z.enum(confirmActionRisks).optional(),
@@ -232,12 +243,34 @@ export async function readOutputPluginsGlobalConfig(
 const CONTEXT_COMPACTION_MIN_PEAK_TOKENS = 16_000;
 const CONTEXT_COMPACTION_DROP_RATIO = 0.55;
 const RECENT_USAGE_SCAN_LIMIT = 80;
+const LONG_SESSION_REMINDER_TURN_INTERVAL = 8;
+const MAIN_SESSION_REMINDER_TURN_INTERVAL = 6;
+const MAIN_INJECTED_REMINDER_TURN_INTERVAL = 3;
+const LONG_SESSION_REMINDER_TOKEN_GROWTH = 60_000;
+const MAIN_INJECTED_REMINDER_TOKEN_GROWTH = 30_000;
+
+function buildInteractivePluginsReminder(plugins: ReadonlyArray<OutputPluginDefinition>): string | undefined {
+  if (!plugins.length) return undefined;
+  const parts: string[] = [];
+  for (const plugin of plugins) {
+    if (plugin.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID) {
+      parts.push(`多选一/拍板/候选消歧用 <${plugin.tagName} id="..." title="..."><question id="q1" multi="false" allow-other="true"><prompt>...</prompt><option value="..." recommended="true">...</option></question></${plugin.tagName}>`);
+    } else if (plugin.id === BUILTIN_CONFIRM_ACTION_PLUGIN_ID) {
+      parts.push(`高风险/关键操作确认用 <${plugin.tagName} id="..." title="..." risk="low|medium|high"><summary>...</summary></${plugin.tagName}>`);
+    } else {
+      parts.push(`「${plugin.name}」用 <${plugin.tagName} ...>`);
+    }
+  }
+  return `[AgentDock 交互卡片提醒] 本轮若需用户拍板、多选一或确认，请在回复最末尾直接附带对应原生 XML 块（不要放进代码块，不要手写纯文本 A/B/C）：${parts.join('；')}；无需决策时不要输出。`;
+}
 
 export class OutputPluginService {
   readonly registry: OutputPluginRegistry;
   private readonly sessionPluginStates = new Map<string, Map<string, 'enabled' | 'disabled'>>();
-  private readonly sessionContextUsage = new Map<string, { peakUsed: number; lastSeenSeq: number }>();
+  private readonly sessionContextUsage = new Map<string, { peakUsed: number; lastUsed: number; lastSeenSeq: number }>();
+  private readonly sessionReminderState = new Map<string, { turnsSinceActivePrompt: number; baselineUsedTokens: number }>();
   private readonly inFlightInteractions = new Set<string>();
+  private readonly localSkippedInteractions = new Map<string, SessionOutputPluginInteractionRecord>();
   private readonly interactionListeners = new Set<OutputPluginInteractionListener>();
   private localDir = '';
   private localDirExists = false;
@@ -380,6 +413,7 @@ export class OutputPluginService {
    * 仅清理 `'enabled'` 记录，保留 `'disabled'` 状态避免误发停用提醒。
    */
   invalidateSessionProtocol(sessionId: string): void {
+    this.sessionReminderState.delete(sessionId);
     const stateMap = this.sessionPluginStates.get(sessionId);
     if (!stateMap) return;
     for (const [pluginId, state] of [...stateMap.entries()]) {
@@ -390,8 +424,10 @@ export class OutputPluginService {
   }
 
   /**
-   * 通过最近上下文用量事件（`status:usage`）识别底层 Agent CLI 发生的上下文压缩（如 520K → 21K 骤降）：
-   * 压缩发生后会冲掉早期注入的 XML 协议范例，若不重注，模型易漂移为自创格式（如 XML 包 JSON）。
+   * 通过最近状态事件识别底层 Agent CLI 发生的上下文压缩：
+   * 1. 标准化的 `status:compaction`（`phase === 'completed'`）；
+   * 2. 上下文用量事件 `status:usage` 的 token 骤降（如 520K → 21K）。
+   * 压缩发生后会冲掉早期注入的 XML 协议范例，若不重注，模型易漂移为纯文本或自创格式。
    */
   private async detectAndResetOnCompaction(sessionId: string): Promise<boolean> {
     if (!this.options.runtime?.getRecentEvents) return false;
@@ -400,6 +436,7 @@ export class OutputPluginService {
 
     const prev = this.sessionContextUsage.get(sessionId);
     let runningPeak = prev?.peakUsed ?? 0;
+    let lastUsed = prev?.lastUsed ?? 0;
     let lastSeenSeq = prev?.lastSeenSeq ?? -1;
     let compacted = false;
 
@@ -409,9 +446,18 @@ export class OutputPluginService {
       if (seq > lastSeenSeq) lastSeenSeq = seq;
       if (event.type !== 'status') continue;
       const data = event.data as Record<string, unknown> | undefined;
-      if (!data || data.state !== 'usage') continue;
+      if (!data) continue;
+      if (data.state === 'compaction') {
+        if (data.phase === 'completed') {
+          compacted = true;
+          runningPeak = 0;
+        }
+        continue;
+      }
+      if (data.state !== 'usage') continue;
       const used = Number(data.used);
       if (!Number.isFinite(used) || used <= 0) continue;
+      lastUsed = used;
 
       if (runningPeak >= CONTEXT_COMPACTION_MIN_PEAK_TOKENS && used < runningPeak * CONTEXT_COMPACTION_DROP_RATIO) {
         compacted = true;
@@ -421,8 +467,8 @@ export class OutputPluginService {
       }
     }
 
-    if (runningPeak > 0 || lastSeenSeq >= 0) {
-      this.sessionContextUsage.set(sessionId, { peakUsed: runningPeak, lastSeenSeq });
+    if (runningPeak > 0 || lastUsed > 0 || lastSeenSeq >= 0) {
+      this.sessionContextUsage.set(sessionId, { peakUsed: runningPeak, lastUsed, lastSeenSeq });
       if (this.sessionContextUsage.size > 5_000) {
         const oldest = this.sessionContextUsage.keys().next().value;
         if (oldest) this.sessionContextUsage.delete(oldest);
@@ -437,18 +483,23 @@ export class OutputPluginService {
   }
 
   /**
-   * 为支持独立系统提示词通道（如 Herdr Claude `--append-system-prompt-file`）的会话
-   * 预先提取初始启用的纯 XML 协议说明，并标记为已注入，避免首轮用户消息被终端粘贴包裹为 `<pasted_content>`。
+   * 为支持持久化系统提示词通道的会话（如 Herdr Claude `--append-system-prompt-file` 或 `assistant-main` 主会话）
+   * 预先提取初始启用的纯 XML 协议说明（关闭的插件零注入）；默认标记为已注入，避免首轮重复粘贴或漏发停用提醒。
+   * 当 `markInjected: false`（如 daemon 启动刷新已有主会话落库提示词）时，仅返回协议文本而不预写内存态，
+   * 以便旧 ACP 线程在重启后的首轮交互/督办仍能按需重注。
    */
   async initialSystemPromptForSession(
-    session: Pick<Session, 'id' | 'source' | 'askUserQuestionEnabled' | 'outputPlugins'>
+    session: Pick<Session, 'id' | 'source' | 'askUserQuestionEnabled' | 'outputPlugins'>,
+    options?: { markInjected?: boolean }
   ): Promise<string | undefined> {
     if (session.source && NON_INTERACTIVE_SESSION_SOURCES.has(session.source)) return undefined;
     const globalState = await this.globalState();
     const plugins = this.registry.list();
     if (!plugins.length) return undefined;
 
-    let sessionMap = this.sessionPluginStates.get(session.id);
+    const markInjected = options?.markInjected !== false;
+    let sessionMap = markInjected ? this.sessionPluginStates.get(session.id) : undefined;
+    let markedInteractive = false;
     const blocks: string[] = [];
     for (const plugin of plugins) {
       const enabled = resolveOutputPluginEnabled(plugin.id, {
@@ -458,10 +509,16 @@ export class OutputPluginService {
         legacySessionAskEnabled: session.askUserQuestionEnabled
       });
       if (!enabled) continue;
-      if (!sessionMap) sessionMap = this.ensureSessionStateMap(session.id);
-      sessionMap.set(plugin.id, 'enabled');
+      if (markInjected) {
+        if (!sessionMap) sessionMap = this.ensureSessionStateMap(session.id);
+        sessionMap.set(plugin.id, 'enabled');
+        if (plugin.capabilities.interactive) markedInteractive = true;
+      }
       const guidance = resolvePluginPromptInstruction(plugin).trim();
       if (guidance) blocks.push(guidance);
+    }
+    if (markInjected && markedInteractive) {
+      this.setSessionReminderState(session.id, { turnsSinceActivePrompt: 0, baselineUsedTokens: 0 });
     }
     return blocks.length ? blocks.join('\n\n') : undefined;
   }
@@ -486,6 +543,8 @@ export class OutputPluginService {
 
     let sessionMap = this.sessionPluginStates.get(session.id);
     const prefixes: string[] = [];
+    const enabledInteractivePlugins: OutputPluginDefinition[] = [];
+    let injectedFullInteractive = false;
 
     for (const plugin of plugins) {
       const enabled = resolveOutputPluginEnabled(plugin.id, {
@@ -497,13 +556,19 @@ export class OutputPluginService {
       const previous = sessionMap?.get(plugin.id);
 
       if (enabled) {
+        if (plugin.capabilities.interactive) {
+          enabledInteractivePlugins.push(plugin);
+        }
         if (previous === 'enabled') continue;
         if (!sessionMap) {
           sessionMap = this.ensureSessionStateMap(session.id);
         }
         sessionMap.set(plugin.id, 'enabled');
         const guidance = resolvePluginPromptInstruction(plugin).trim();
-        if (guidance) prefixes.push(guidance);
+        if (guidance) {
+          prefixes.push(guidance);
+          if (plugin.capabilities.interactive) injectedFullInteractive = true;
+        }
       } else if (previous === 'enabled') {
         sessionMap!.set(plugin.id, 'disabled');
         const notice = resolvePluginDisabledNotice(plugin).trim();
@@ -511,8 +576,65 @@ export class OutputPluginService {
       }
     }
 
+    const latestUsedTokens = this.sessionContextUsage.get(session.id)?.lastUsed ?? 0;
+    if (enabledInteractivePlugins.length) {
+      if (injectedFullInteractive) {
+        this.setSessionReminderState(session.id, {
+          turnsSinceActivePrompt: 0,
+          baselineUsedTokens: latestUsedTokens
+        });
+      } else {
+        const current = this.sessionReminderState.get(session.id) ?? {
+          turnsSinceActivePrompt: 0,
+          baselineUsedTokens: latestUsedTokens
+        };
+        const nextTurns = current.turnsSinceActivePrompt + 1;
+        const baselineUsedTokens = current.baselineUsedTokens > 0 ? current.baselineUsedTokens : latestUsedTokens;
+        const tokenGrowth = baselineUsedTokens > 0 && latestUsedTokens > baselineUsedTokens
+          ? latestUsedTokens - baselineUsedTokens
+          : 0;
+        const isMain = session.source === 'assistant-main';
+        const isMainInjected = isMain && origin === 'injected';
+        const turnThreshold = isMainInjected
+          ? MAIN_INJECTED_REMINDER_TURN_INTERVAL
+          : isMain
+            ? MAIN_SESSION_REMINDER_TURN_INTERVAL
+            : LONG_SESSION_REMINDER_TURN_INTERVAL;
+        const tokenThreshold = isMainInjected
+          ? MAIN_INJECTED_REMINDER_TOKEN_GROWTH
+          : LONG_SESSION_REMINDER_TOKEN_GROWTH;
+
+        if (nextTurns >= turnThreshold || tokenGrowth >= tokenThreshold) {
+          const reminder = buildInteractivePluginsReminder(enabledInteractivePlugins);
+          if (reminder) prefixes.push(reminder);
+          this.setSessionReminderState(session.id, {
+            turnsSinceActivePrompt: 0,
+            baselineUsedTokens: latestUsedTokens
+          });
+        } else {
+          this.setSessionReminderState(session.id, {
+            turnsSinceActivePrompt: nextTurns,
+            baselineUsedTokens
+          });
+        }
+      }
+    } else {
+      this.sessionReminderState.delete(session.id);
+    }
+
     if (!prefixes.length) return prompt;
     return `${prefixes.join('\n\n')}\n\n${prompt}`;
+  }
+
+  private setSessionReminderState(
+    sessionId: string,
+    state: { turnsSinceActivePrompt: number; baselineUsedTokens: number }
+  ): void {
+    this.sessionReminderState.set(sessionId, state);
+    if (this.sessionReminderState.size > 5_000) {
+      const oldest = this.sessionReminderState.keys().next().value;
+      if (oldest) this.sessionReminderState.delete(oldest);
+    }
   }
 
   private ensureSessionStateMap(sessionId: string): Map<string, 'enabled' | 'disabled'> {
@@ -534,6 +656,150 @@ export class OutputPluginService {
     };
   }
 
+  async revokeSubmittedInteraction(
+    pluginId: string,
+    sessionId: string,
+    instanceId: string
+  ): Promise<boolean> {
+    const canonicalId = normalizeOutputPluginId(pluginId);
+    const trimmedSessionId = sessionId.trim();
+    const trimmedInstanceId = instanceId.trim();
+    if (!canonicalId || !trimmedSessionId || !trimmedInstanceId) return false;
+    if (!this.options.channelMappings?.delete) return false;
+    const channel = interactionMappingChannel(canonicalId);
+    const key = interactionMappingKey(trimmedSessionId, trimmedInstanceId);
+    const existing = await this.options.channelMappings.get(channel, key).catch(() => undefined);
+    if (!existing) return false;
+    await this.options.channelMappings.delete(channel, key);
+    return true;
+  }
+
+  /**
+   * 排队中的交互卡片任务被取消时，同步释放对应的 `channelMappings` 幂等锁，
+   * 使原卡片可立即解锁并允许用户重新作答/确认，避免取消后再次提交触发 409 死锁。
+   */
+  async revokeSubmittedInteractionByTask(
+    sessionId: string,
+    task: Pick<TaskRecord, 'origin' | 'prompt'> | null | undefined
+  ): Promise<boolean> {
+    if (!task?.origin || !task.prompt) return false;
+    const parsed = this.registry.parseInteractionEvent(task.origin, task.prompt);
+    if (!parsed) return false;
+    return this.revokeSubmittedInteraction(parsed.plugin.id, sessionId, parsed.instanceId);
+  }
+
+  private parseMappedPayload(canonicalId: string, raw: string): unknown | undefined {
+    const plugin = this.registry.get(canonicalId);
+    const parsed = plugin?.parseInteraction
+      ? plugin.parseInteraction(raw)
+      : canonicalId === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID
+        ? parseAskUserQuestionAnswer(raw)
+        : canonicalId === BUILTIN_CONFIRM_ACTION_PLUGIN_ID
+          ? parseConfirmActionInteraction(raw)
+          : parseDeclarativeInteraction(raw);
+    return parsed ?? undefined;
+  }
+
+  private resolveInteractionChannelPluginId(channel: string): string | undefined {
+    if (channel === ASK_USER_QUESTION_ANSWERED_CHANNEL) {
+      return BUILTIN_ASK_USER_QUESTION_PLUGIN_ID;
+    }
+    if (channel.startsWith(OUTPUT_PLUGIN_INTERACTION_CHANNEL_PREFIX)) {
+      const rest = channel.slice(OUTPUT_PLUGIN_INTERACTION_CHANNEL_PREFIX.length);
+      return rest ? normalizeOutputPluginId(rest) : undefined;
+    }
+    return undefined;
+  }
+
+  /**
+   * 列出某会话下所有已持久化且有效的交互卡片响应记录（含不产生 task/气泡的「已跳过」终态）。
+   * 供 Web 首屏加载与刷新恢复终态使用，自动过滤对应任务全部已取消/失败的残留非跳过记录。
+   */
+  async listSessionInteractions(sessionId: string): Promise<SessionOutputPluginInteractionRecord[]> {
+    const trimmedSessionId = sessionId.trim();
+    if (!trimmedSessionId) return [];
+
+    const candidates = new Map<string, SessionOutputPluginInteractionRecord>();
+    const prefix = `${trimmedSessionId}:`;
+
+    if (this.options.channelMappings) {
+      let rows: Array<{ channel: string; externalId: string; sessionId: string; extra?: string | null }> = [];
+      if (this.options.channelMappings.listBySession) {
+        rows = await this.options.channelMappings.listBySession(trimmedSessionId).catch(() => []);
+      } else {
+        const channels = new Set<string>([ASK_USER_QUESTION_ANSWERED_CHANNEL]);
+        for (const plugin of this.registry.list()) {
+          if (plugin.capabilities.interactive) {
+            channels.add(interactionMappingChannel(plugin.id));
+          }
+        }
+        const lists = await Promise.all([...channels].map(ch => this.options.channelMappings!.list(ch).catch(() => [])));
+        rows = lists.flat().filter(row => row.sessionId === trimmedSessionId);
+      }
+
+      for (const row of rows) {
+        if (row.sessionId !== trimmedSessionId || !row.extra) continue;
+        const pluginId = this.resolveInteractionChannelPluginId(row.channel);
+        if (!pluginId) continue;
+        const payload = this.parseMappedPayload(pluginId, row.extra);
+        if (!payload) continue;
+        const plugin = this.registry.get(pluginId);
+        const instanceId = plugin?.getInteractionInstanceId?.(payload)
+          || (row.externalId.startsWith(prefix) ? row.externalId.slice(prefix.length) : '');
+        if (!instanceId) continue;
+        candidates.set(`${pluginId}:${instanceId}`, { pluginId, instanceId, payload });
+      }
+    } else {
+      for (const [key, entry] of this.localSkippedInteractions.entries()) {
+        if (key.includes(`:${trimmedSessionId}:`)) {
+          candidates.set(`${entry.pluginId}:${entry.instanceId}`, entry);
+        }
+      }
+    }
+
+    if (!candidates.size) return [];
+
+    const hasNonSkipped = [...candidates.values()].some(item => !(
+      item.pluginId === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID
+      && isAskUserQuestionSkipped(item.payload as AskUserQuestionAnswerPayload | undefined)
+    ));
+    let tasks: TaskRecord[] | undefined;
+    if (hasNonSkipped && this.options.runtime?.getTasks) {
+      tasks = await this.options.runtime.getTasks(trimmedSessionId).catch(() => []);
+    }
+
+    const result: SessionOutputPluginInteractionRecord[] = [];
+    for (const item of candidates.values()) {
+      const isSkippedAsk = item.pluginId === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID
+        && isAskUserQuestionSkipped(item.payload as AskUserQuestionAnswerPayload | undefined);
+      if (isSkippedAsk || !tasks) {
+        result.push(item);
+        continue;
+      }
+      const plugin = this.registry.get(item.pluginId);
+      if (!plugin?.interactionOrigin || !plugin.parseInteraction || !plugin.getInteractionInstanceId) {
+        result.push(item);
+        continue;
+      }
+      let matchedCount = 0;
+      let hasActive = false;
+      for (const task of tasks) {
+        if (task.origin !== plugin.interactionOrigin) continue;
+        const parsed = plugin.parseInteraction(task.prompt);
+        if (!parsed || plugin.getInteractionInstanceId(parsed) !== item.instanceId) continue;
+        matchedCount += 1;
+        if (task.status !== 'cancelled' && task.status !== 'failed') {
+          hasActive = true;
+          break;
+        }
+      }
+      if (matchedCount === 0 || hasActive) {
+        result.push(item);
+      }
+    }
+    return result;
+  }
+
   async getSubmittedInteraction(
     pluginId: string,
     sessionId: string,
@@ -544,43 +810,97 @@ export class OutputPluginService {
     const channel = interactionMappingChannel(canonicalId);
     const key = interactionMappingKey(sessionId, instanceId);
 
+    let mappedPayload: unknown | undefined;
     if (this.options.channelMappings) {
       const mapping = await this.options.channelMappings.get(channel, key);
       if (mapping?.extra) {
-        const parsed = plugin?.parseInteraction
-          ? plugin.parseInteraction(mapping.extra)
-          : canonicalId === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID
-            ? parseAskUserQuestionAnswer(mapping.extra)
-            : canonicalId === BUILTIN_CONFIRM_ACTION_PLUGIN_ID
-              ? parseConfirmActionInteraction(mapping.extra)
-              : parseDeclarativeInteraction(mapping.extra);
-        if (parsed) return parsed;
+        mappedPayload = this.parseMappedPayload(canonicalId, mapping.extra);
       }
+    } else {
+      mappedPayload = this.localSkippedInteractions.get(`${canonicalId}:${key}`)?.payload;
+    }
+
+    // 「已跳过」终态本身绝不创建 runtime task：不能被此前可能已取消/失败的旧排队任务误判失效并清理。
+    if (
+      canonicalId === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID
+      && isAskUserQuestionSkipped(mappedPayload as AskUserQuestionAnswerPayload | undefined)
+    ) {
+      return mappedPayload;
     }
 
     if (this.options.runtime?.getTasks && plugin?.interactionOrigin && plugin.parseInteraction && plugin.getInteractionInstanceId) {
       const tasks = await this.options.runtime.getTasks(sessionId).catch(() => []);
+      let matchedCount = 0;
       for (let i = tasks.length - 1; i >= 0; i--) {
         const task = tasks[i]!;
         if (task.origin !== plugin.interactionOrigin) continue;
-        if (task.status === 'cancelled' || task.status === 'failed') continue;
         const parsed = plugin.parseInteraction(task.prompt);
-        if (parsed && plugin.getInteractionInstanceId(parsed) === instanceId) return parsed;
+        if (!parsed || plugin.getInteractionInstanceId(parsed) !== instanceId) continue;
+        matchedCount += 1;
+        if (task.status !== 'cancelled' && task.status !== 'failed') {
+          return parsed;
+        }
+      }
+      // 存在该卡片的提交任务且全部已取消或失败（例如在队列中被取消、或会话 stop/清空队列）：
+      // 清理残留幂等映射并返回 undefined，保证卡片解锁无死锁。
+      if (matchedCount > 0) {
+        if (mappedPayload && this.options.channelMappings?.delete) {
+          await this.options.channelMappings.delete(channel, key).catch(() => undefined);
+        }
+        return undefined;
       }
     }
-    return undefined;
+
+    return mappedPayload ?? undefined;
   }
 
   private buildPayload(
     plugin: OutputPluginDefinition,
     input: SubmitOutputPluginInteractionInput,
     instanceId: string
-  ): { payload: unknown; serializedPrompt: string; agentPrompt: string; origin: string; defaultClientMessageId: string } {
+  ): {
+    payload: unknown;
+    serializedPrompt: string;
+    agentPrompt: string;
+    origin: string;
+    defaultClientMessageId: string;
+    skipDispatch?: boolean;
+  } {
     if (!plugin.capabilities.interactive || !plugin.interactionOrigin || !plugin.serializeInteraction || !plugin.formatInteractionForAgent) {
       throw new RuntimeError('OUTPUT_PLUGIN_NOT_INTERACTIVE', `插件「${plugin.name}」为只读展示卡，不支持交互提交`, 400);
     }
 
+    if (input.skip && plugin.id !== BUILTIN_ASK_USER_QUESTION_PLUGIN_ID) {
+      throw new RuntimeError('OUTPUT_PLUGIN_SKIP_UNSUPPORTED', `插件「${plugin.name}」暂不支持跳过关闭操作`, 400);
+    }
+
     if (plugin.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID) {
+      const responderName = input.responderName?.trim() || undefined;
+      const responderSessionId = input.responderSessionId?.trim() || undefined;
+      const answeredBy = input.actedBy?.trim() || responderName;
+      if (input.skip) {
+        const payload: AskUserQuestionAnswerPayload = {
+          version: 1,
+          questionId: instanceId,
+          ...(input.title?.trim() ? { title: input.title.trim() } : {}),
+          status: 'skipped',
+          skipped: true,
+          source: input.source,
+          ...(answeredBy ? { answeredBy } : {}),
+          ...(responderName ? { responderName } : {}),
+          ...(responderSessionId ? { responderSessionId } : {}),
+          answeredAt: now(),
+          answers: []
+        };
+        return {
+          payload,
+          serializedPrompt: plugin.serializeInteraction(payload),
+          agentPrompt: '',
+          origin: ASK_USER_QUESTION_ANSWER_ORIGIN,
+          defaultClientMessageId: `askq:${input.sessionId.trim()}:${instanceId}`,
+          skipDispatch: true
+        };
+      }
       const rawAnswers = input.answers ?? [];
       const normalizedAnswers: AskUserQuestionAnswerItem[] = rawAnswers.map(item => {
         const otherText = item.otherText?.trim() || undefined;
@@ -598,9 +918,6 @@ export class OutputPluginService {
       if (!normalizedAnswers.length || !hasAnyAnswer) {
         throw new RuntimeError('EMPTY_ASK_USER_QUESTION_ANSWER', '请至少选择或填写一项回答后再提交', 400);
       }
-      const responderName = input.responderName?.trim() || undefined;
-      const responderSessionId = input.responderSessionId?.trim() || undefined;
-      const answeredBy = input.actedBy?.trim() || responderName;
       const payload: AskUserQuestionAnswerPayload = {
         version: 1,
         questionId: instanceId,
@@ -750,26 +1067,28 @@ export class OutputPluginService {
 
       const clientMessageId = input.clientMessageId?.trim() || prepared.defaultClientMessageId;
       let task: unknown;
-      if (input.dispatchTurn) {
-        task = await input.dispatchTurn({
-          prompt: prepared.serializedPrompt,
-          agentPrompt: prepared.agentPrompt,
-          origin: prepared.origin,
-          clientMessageId,
-          payload: prepared.payload
-        });
-      } else if (this.options.runtime) {
-        task = await this.options.runtime.dispatch(
-          sessionId,
-          prepared.serializedPrompt,
-          input.mode ?? 'queue',
-          prepared.agentPrompt,
-          undefined,
-          prepared.origin,
-          clientMessageId
-        );
-      } else {
-        throw new RuntimeError('RUNTIME_UNAVAILABLE', 'AgentDock runtime 尚未就绪', 503);
+      if (!prepared.skipDispatch) {
+        if (input.dispatchTurn) {
+          task = await input.dispatchTurn({
+            prompt: prepared.serializedPrompt,
+            agentPrompt: prepared.agentPrompt,
+            origin: prepared.origin,
+            clientMessageId,
+            payload: prepared.payload
+          });
+        } else if (this.options.runtime) {
+          task = await this.options.runtime.dispatch(
+            sessionId,
+            prepared.serializedPrompt,
+            input.mode ?? 'queue',
+            prepared.agentPrompt,
+            undefined,
+            prepared.origin,
+            clientMessageId
+          );
+        } else {
+          throw new RuntimeError('RUNTIME_UNAVAILABLE', 'AgentDock runtime 尚未就绪', 503);
+        }
       }
 
       if (this.options.channelMappings) {
@@ -781,6 +1100,12 @@ export class OutputPluginService {
           sessionId,
           extra: prepared.serializedPrompt,
           createdAt: now()
+        });
+      } else if (prepared.skipDispatch) {
+        this.localSkippedInteractions.set(`${canonicalId}:${key}`, {
+          pluginId: canonicalId,
+          instanceId,
+          payload: prepared.payload
         });
       }
 
@@ -799,7 +1124,7 @@ export class OutputPluginService {
         pluginId: canonicalId,
         instanceId,
         payload: prepared.payload,
-        task
+        ...(task !== undefined ? { task } : {})
       };
     } finally {
       this.inFlightInteractions.delete(lockKey);
@@ -811,6 +1136,13 @@ export function registerOutputPluginRoutes(app: FastifyInstance, service: Output
   app.get('/api/output-plugins', async () => service.catalog());
   app.put('/api/output-plugins/config', async request => service.saveGlobalConfig(request.body));
   app.post('/api/output-plugins/reload', async () => service.reloadAndCatalog());
+
+  app.get<{ Params: { id: string } }>(
+    '/api/sessions/:id/output-plugins/interactions',
+    async request => ({
+      items: await service.listSessionInteractions(request.params.id)
+    })
+  );
 
   app.post<{ Params: { id: string; pluginId: string } }>(
     '/api/sessions/:id/output-plugins/:pluginId/interact',
@@ -837,6 +1169,7 @@ export function registerOutputPluginRoutes(app: FastifyInstance, service: Output
         responderName: parsed.data.responderName,
         responderSessionId: parsed.data.responderSessionId,
         answers: parsed.data.answers,
+        skip: parsed.data.skip,
         decision: parsed.data.decision,
         decisionLabel: parsed.data.decisionLabel,
         risk: parsed.data.risk,
@@ -850,14 +1183,26 @@ export function registerOutputPluginRoutes(app: FastifyInstance, service: Output
       });
 
       if (result.status === 'already_submitted') {
+        const alreadySkipped = result.pluginId === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID
+          && isAskUserQuestionSkipped(result.existing as AskUserQuestionAnswerPayload | undefined);
         return reply.code(409).send({
           error: {
             code: 'OUTPUT_PLUGIN_ALREADY_SUBMITTED',
-            message: '该交互卡片已完成响应，无需重复提交'
+            message: alreadySkipped ? '该询问卡片已跳过，无需重复操作' : '该交互卡片已完成响应，无需重复提交'
           },
           alreadySubmitted: true,
           alreadyAnswered: true,
           existing: result.existing
+        });
+      }
+
+      if (parsed.data.skip) {
+        return reply.code(200).send({
+          accepted: true,
+          skipped: true,
+          pluginId: result.pluginId,
+          instanceId: result.instanceId,
+          payload: result.payload
         });
       }
 

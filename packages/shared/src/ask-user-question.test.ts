@@ -5,6 +5,7 @@ import {
   extractAskUserQuestionAnswerSearchText,
   extractTrailingAskUserQuestion,
   formatAskUserQuestionAnswerForAgent,
+  isAskUserQuestionSkipped,
   maskProtectedMarkdown,
   parseAskUserQuestionAnswer,
   resolveAskUserQuestionEnabled,
@@ -360,5 +361,47 @@ describe('ask-user-question XML protocol', () => {
     expect(extractTrailingAskUserQuestion(fencedCodeExample)).toBeNull();
     const midProseJson = `<agentdock-ask-user-question>\n{"id":"mid","questions":[{"id":"q1","question":"Q","options":["A"]}]}\n</agentdock-ask-user-question>\n\n后续说明`;
     expect(extractTrailingAskUserQuestion(midProseJson)).toBeNull();
+  });
+
+  it('validates, serializes, and summarizes skipped AskUserQuestion payloads while still rejecting empty non-skipped answers', () => {
+    const skippedPayload = {
+      version: 1 as const,
+      questionId: 'skip_q1',
+      title: '发布策略确认',
+      status: 'skipped' as const,
+      skipped: true,
+      source: 'web' as const,
+      answeredAt: '2026-12-01T07:00:00.000Z',
+      answers: []
+    };
+    const serialized = serializeAskUserQuestionAnswer(skippedPayload);
+    const parsed = parseAskUserQuestionAnswer(serialized);
+    expect(parsed).toEqual(skippedPayload);
+    expect(isAskUserQuestionSkipped(parsed)).toBe(true);
+    expect(summarizeAskUserQuestionAnswer(skippedPayload)).toBe('已跳过「发布策略确认」');
+    expect(extractAskUserQuestionAnswerSearchText(skippedPayload)).toContain('已跳过');
+    expect(extractAskUserQuestionAnswerSearchText(skippedPayload)).toContain('Skipped');
+
+    // 非跳过记录依然严格要求至少 1 条答案
+    const invalidEmpty = JSON.stringify({
+      version: 1,
+      questionId: 'empty_q',
+      source: 'web',
+      answeredAt: '2026-12-01T07:00:00.000Z',
+      answers: []
+    });
+    expect(parseAskUserQuestionAnswer(invalidEmpty)).toBeNull();
+
+    // 矛盾状态（status=answered 且 skipped=true）被拒绝
+    const contradictory = JSON.stringify({
+      version: 1,
+      questionId: 'bad_q',
+      status: 'answered',
+      skipped: true,
+      source: 'web',
+      answeredAt: '2026-12-01T07:00:00.000Z',
+      answers: []
+    });
+    expect(parseAskUserQuestionAnswer(contradictory)).toBeNull();
   });
 });

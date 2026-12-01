@@ -476,6 +476,7 @@ export function createRepositories(filename: string, options: { nativeFallback?:
     channelMappings: {
       async get(channel, externalId) { return db.select().from(channelMappings).where(and(eq(channelMappings.channel, channel), eq(channelMappings.externalId, externalId))).get(); },
       async list(channel) { return db.select().from(channelMappings).where(eq(channelMappings.channel, channel)).all(); },
+      async listBySession(sessionId) { return db.select().from(channelMappings).where(eq(channelMappings.sessionId, sessionId)).all(); },
       async listByChannelPrefix(prefix) {
         const escaped = prefix.replace(/[\\%_]/g, '\\$&');
         return sqlite.prepare(

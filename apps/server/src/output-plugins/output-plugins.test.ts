@@ -6,6 +6,7 @@ import { describe, expect, it, vi } from 'vitest';
 import { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import {
+  ASK_USER_QUESTION_ANSWER_ORIGIN,
   ASK_USER_QUESTION_CONFIG_KEY,
   ASK_USER_QUESTION_XML_TAG,
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
@@ -14,8 +15,12 @@ import {
   CONFIRM_ACTION_INTERACTION_ORIGIN,
   CONFIRM_ACTION_XML_TAG,
   declarativePluginInteractionOrigin,
+  isAskUserQuestionSkipped,
+  parseAskUserQuestionAnswer,
   parseConfirmActionInteraction,
   parseDeclarativeInteraction,
+  RuntimeError,
+  type AskUserQuestionAnswerPayload,
   type ChannelMapping,
   type ChannelMappingRepository,
   type ConfigRepository,
@@ -24,6 +29,7 @@ import {
   type TaskRecord
 } from '@agent-dock/agent-dock-shared';
 import { AskUserQuestionService, registerAskUserQuestionRoutes } from '../ask-user-question.js';
+import { findPendingSessionInteraction } from '../assistant/pending-interaction.js';
 import { buildApp } from '../app.js';
 import { sessionTokenAllows } from '../web-access.js';
 import { OutputPluginService, registerOutputPluginRoutes } from './service.js';
@@ -630,5 +636,520 @@ describe('OutputPluginService & local declarative plugin loader', () => {
     const t5 = await service.promptForSession(disabledSession, '普通闲聊');
     expect(t5).toContain('富文本排版块插件（metrics / steps）已关闭');
     expect(await service.promptForSession(disabledSession, '再聊一句')).toBe('再聊一句');
+  });
+
+  it('queues busy-session AskUserQuestion/ConfirmAction responses, revokes lock on queue cancel without deadlock, and preserves lock on race 404', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdock-outp-queue-cancel-'));
+    const repos = createRepositories(join(dir, 'dock.db'));
+    try {
+      const busySession = makeSession({ id: 'ses_busy', state: 'thinking' });
+      const tasks: TaskRecord[] = [
+        {
+          id: 'task_running_1',
+          sessionId: 'ses_busy',
+          prompt: '正在执行中的上一轮任务',
+          status: 'running',
+          createdAt: '2026-12-01T00:00:00.000Z',
+          updatedAt: '2026-12-01T00:00:00.000Z'
+        }
+      ];
+      let seq = 1;
+      const runtime: any = {
+        getSession: vi.fn(async (id: string) => (id === 'ses_busy' ? busySession : undefined)),
+        getTasks: vi.fn(async () => tasks),
+        dispatch: vi.fn(async (sessionId: string, prompt: string, _mode?: string, agentPrompt?: string, _risk?: unknown, origin?: string) => {
+          const rec: TaskRecord = {
+            id: `task_q_${++seq}`,
+            sessionId,
+            prompt,
+            sentPrompt: agentPrompt,
+            status: 'queued',
+            origin: origin ?? null,
+            createdAt: `2026-12-01T00:00:0${seq}.000Z`,
+            updatedAt: `2026-12-01T00:00:0${seq}.000Z`
+          };
+          tasks.push(rec);
+          return { ...rec, queuedAhead: tasks.filter(item => item.status === 'running' || item.status === 'queued').length - 1 };
+        }),
+        cancelQueued: vi.fn(async (_sessionId: string, taskId: string) => {
+          const target = tasks.find(item => item.id === taskId && item.status === 'queued');
+          if (!target) throw new RuntimeError('QUEUED_TASK_NOT_FOUND', `Unknown queued task: ${taskId}`, 404);
+          target.status = 'cancelled';
+          target.updatedAt = '2026-12-01T00:00:20.000Z';
+          return { ...target };
+        })
+      };
+
+      const outputPlugins = new OutputPluginService({
+        config: repos.config,
+        channelMappings: repos.channelMappings,
+        runtime,
+        disableLocalPlugins: true
+      });
+      const askUserQuestion = new AskUserQuestionService({
+        config: repos.config,
+        channelMappings: repos.channelMappings,
+        runtime,
+        outputPlugins
+      });
+      const app = await buildApp(runtime, { outputPlugins, askUserQuestion });
+      try {
+        // 1. 会话忙态提交 AskUserQuestion -> 入队（status=queued, queuedAhead>=1）并锁定
+        const askSubmit = await app.inject({
+          method: 'POST',
+          url: '/api/sessions/ses_busy/output-plugins/ask-user-question/interact',
+          payload: {
+            instanceId: 'q_db',
+            title: '选择数据库',
+            answers: [{
+              questionId: 'q1',
+              prompt: '数据库方案？',
+              selectedValues: ['sqlite'],
+              selectedLabels: ['SQLite']
+            }]
+          }
+        });
+        expect(askSubmit.statusCode).toBe(202);
+        const askTask = askSubmit.json().task as TaskRecord & { queuedAhead: number };
+        expect(askTask.status).toBe('queued');
+        expect(askTask.origin).toBe(ASK_USER_QUESTION_ANSWER_ORIGIN);
+        expect(askTask.queuedAhead).toBeGreaterThanOrEqual(1);
+
+        // 排队期间重复提交仍触发 409 防重
+        const askDup = await app.inject({
+          method: 'POST',
+          url: '/api/sessions/ses_busy/output-plugins/ask-user-question/interact',
+          payload: {
+            instanceId: 'q_db',
+            answers: [{
+              questionId: 'q1',
+              prompt: '数据库方案？',
+              selectedValues: ['pg'],
+              selectedLabels: ['PostgreSQL']
+            }]
+          }
+        });
+        expect(askDup.statusCode).toBe(409);
+
+        // 2. 通过队列 DELETE 接口取消排队任务 -> 释放 channelMappings 幂等锁
+        const cancelAsk = await app.inject({
+          method: 'DELETE',
+          url: `/api/sessions/ses_busy/queue/${askTask.id}`
+        });
+        expect(cancelAsk.statusCode).toBe(200);
+        expect(cancelAsk.json().status).toBe('cancelled');
+        expect(await outputPlugins.getSubmittedInteraction(BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, 'ses_busy', 'q_db')).toBeUndefined();
+
+        // 3. 取消后允许改选重新提交（绝不出现 409 死锁）
+        const askResubmit = await app.inject({
+          method: 'POST',
+          url: '/api/sessions/ses_busy/output-plugins/ask-user-question/interact',
+          payload: {
+            instanceId: 'q_db',
+            title: '选择数据库',
+            answers: [{
+              questionId: 'q1',
+              prompt: '数据库方案？',
+              selectedValues: ['pg'],
+              selectedLabels: ['PostgreSQL']
+            }]
+          }
+        });
+        expect(askResubmit.statusCode).toBe(202);
+        const resubmitTask = askResubmit.json().task as TaskRecord;
+        expect(parseAskUserQuestionAnswer(resubmitTask.prompt)?.answers[0]?.selectedLabels).toEqual(['PostgreSQL']);
+
+        // 4. 竞态保护：任务已出队进入 running 时，DELETE 返回 404，不误删幂等锁
+        tasks.find(item => item.id === resubmitTask.id)!.status = 'running';
+        const cancelRunning = await app.inject({
+          method: 'DELETE',
+          url: `/api/sessions/ses_busy/queue/${resubmitTask.id}`
+        });
+        expect(cancelRunning.statusCode).toBe(404);
+        expect(await outputPlugins.getSubmittedInteraction(BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, 'ses_busy', 'q_db')).toBeDefined();
+
+        // 5. ConfirmAction 忙态提交 -> 绕过 HTTP DELETE 直接被底层标记为 failed/cancelled -> getSubmittedInteraction 自动兜底解锁
+        const confirmSubmit = await app.inject({
+          method: 'POST',
+          url: '/api/sessions/ses_busy/output-plugins/confirm-action/interact',
+          payload: {
+            instanceId: 'confirm_release',
+            title: '发布生产版本',
+            risk: 'high',
+            decision: 'confirm',
+            decisionLabel: '确认执行',
+            comment: '灰度验证通过'
+          }
+        });
+        expect(confirmSubmit.statusCode).toBe(202);
+        const confirmTask = confirmSubmit.json().task as TaskRecord;
+        expect(confirmTask.origin).toBe(CONFIRM_ACTION_INTERACTION_ORIGIN);
+        expect(confirmTask.status).toBe('queued');
+
+        // 模拟 session stop / failRemainingQueue 直接把任务改 cancelled（未经过 HTTP DELETE 路由）
+        tasks.find(item => item.id === confirmTask.id)!.status = 'cancelled';
+        expect(await outputPlugins.getSubmittedInteraction(BUILTIN_CONFIRM_ACTION_PLUGIN_ID, 'ses_busy', 'confirm_release')).toBeUndefined();
+
+        // 再次提交同一确认卡成功放行
+        const confirmResubmit = await app.inject({
+          method: 'POST',
+          url: '/api/sessions/ses_busy/output-plugins/confirm-action/interact',
+          payload: {
+            instanceId: 'confirm_release',
+            title: '发布生产版本',
+            risk: 'high',
+            decision: 'cancel',
+            decisionLabel: '取消'
+          }
+        });
+        expect(confirmResubmit.statusCode).toBe(202);
+        expect(parseConfirmActionInteraction(confirmResubmit.json().task.prompt)?.decision).toBe('cancel');
+      } finally {
+        await app.close();
+      }
+    } finally {
+      repos.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('injects and re-injects protocols on origin="injected" supervision turns and status:compaction completed events while skipping maintenance/handoff', async () => {
+    const config = createMemoryConfig();
+    const recentEvents: Array<{ id: string; sessionId: string; sequence: number; type: 'status'; timestamp: string; data: Record<string, unknown> }> = [];
+    const service = new OutputPluginService({
+      config,
+      disableLocalPlugins: true,
+      runtime: {
+        getSession: async () => makeSession({ id: 'ses_main', source: 'assistant-main' }),
+        getRecentEvents: async () => [...recentEvents],
+        dispatch: vi.fn() as any
+      }
+    });
+    const mainSession = makeSession({
+      id: 'ses_main',
+      source: 'assistant-main',
+      outputPlugins: { [BUILTIN_CONFIRM_ACTION_PLUGIN_ID]: false }
+    });
+
+    // maintenance / handoff 内部轮次仍然跳过，不注入协议
+    expect(await service.promptForSession(mainSession, '整理便签', 'maintenance')).toBe('整理便签');
+    expect(await service.promptForSession(mainSession, '交接说明', 'handoff')).toBe('交接说明');
+
+    // daemon 重启或首次进入督办轮次（origin='injected'）必须正常注入已启用协议，且关闭的插件零注入
+    const injectedTurn1 = await service.promptForSession(mainSession, '督办信号 #1', 'injected');
+    expect(injectedTurn1).toContain(`<${ASK_USER_QUESTION_XML_TAG}`);
+    expect(injectedTurn1).not.toContain(`<${CONFIRM_ACTION_XML_TAG}`);
+    expect(injectedTurn1.endsWith('督办信号 #1')).toBe(true);
+
+    // 紧接着的常规轮次不重复刷屏
+    expect(await service.promptForSession(mainSession, '常规对话 #2', 'user')).toBe('常规对话 #2');
+
+    // 非 completed 的 compaction 阶段（start / summary / failed / cancelled）不误触发重注
+    recentEvents.push(
+      { id: 'c1', sessionId: 'ses_main', sequence: 10, type: 'status', timestamp: '2026-12-01T07:00:00Z', data: { state: 'compaction', phase: 'start' } },
+      { id: 'c2', sessionId: 'ses_main', sequence: 11, type: 'status', timestamp: '2026-12-01T07:00:01Z', data: { state: 'compaction', phase: 'summary' } },
+      { id: 'c3', sessionId: 'ses_main', sequence: 12, type: 'status', timestamp: '2026-12-01T07:00:02Z', data: { state: 'compaction', phase: 'failed' } },
+      { id: 'c4', sessionId: 'ses_main', sequence: 13, type: 'status', timestamp: '2026-12-01T07:00:03Z', data: { state: 'compaction', phase: 'cancelled' } }
+    );
+    expect(await service.promptForSession(mainSession, '未完成压缩后的轮次', 'user')).toBe('未完成压缩后的轮次');
+
+    // status:compaction (phase='completed') 即使没有伴随 status:usage 骤降，也能触发下一次督办轮次重注
+    recentEvents.push(
+      { id: 'c5', sessionId: 'ses_main', sequence: 14, type: 'status', timestamp: '2026-12-01T07:01:00Z', data: { state: 'compaction', phase: 'completed' } }
+    );
+    const afterCompactionInjected = await service.promptForSession(mainSession, '压缩后督办信号', 'injected');
+    expect(afterCompactionInjected).toContain(`<${ASK_USER_QUESTION_XML_TAG}`);
+    expect(afterCompactionInjected).not.toContain(`<${CONFIRM_ACTION_XML_TAG}`);
+    expect(afterCompactionInjected).not.toContain('操作确认卡片协议已关闭');
+    expect(afterCompactionInjected.endsWith('压缩后督办信号')).toBe(true);
+
+    // 之后再次来常规消息不再重复全量注入
+    expect(await service.promptForSession(mainSession, '压缩后再下一轮', 'user')).toBe('压缩后再下一轮');
+
+    // 会话中途关闭 ask-user-question：下发一次性停用提醒后彻底归零注入
+    const disabledMain = makeSession({
+      id: 'ses_main',
+      source: 'assistant-main',
+      outputPlugins: {
+        [BUILTIN_ASK_USER_QUESTION_PLUGIN_ID]: false,
+        [BUILTIN_CONFIRM_ACTION_PLUGIN_ID]: false
+      }
+    });
+    const disableTurn = await service.promptForSession(disabledMain, '关闭卡片后的督办', 'injected');
+    expect(disableTurn).toContain('用户询问卡片协议已关闭');
+    expect(disableTurn).not.toContain('[AgentDock 交互卡片提醒]');
+    expect(await service.promptForSession(disabledMain, '完全关闭后下一轮', 'injected')).toBe('完全关闭后下一轮');
+  });
+
+  it('emits concise anti-decay reminders for long sessions and respects disabled switches and initialSystemPromptForSession markInjected semantics', async () => {
+    const config = createMemoryConfig();
+    const recentEvents: Array<{ id: string; sessionId: string; sequence: number; type: 'status'; timestamp: string; data: Record<string, unknown> }> = [];
+    const service = new OutputPluginService({
+      config,
+      disableLocalPlugins: true,
+      runtime: {
+        getSession: async () => makeSession({ id: 'ses_long_main', source: 'assistant-main' }),
+        getRecentEvents: async () => [...recentEvents],
+        dispatch: vi.fn() as any
+      }
+    });
+
+    // 1. 新建主会话通过 initialSystemPromptForSession（默认 markInjected=true）常驻协议
+    const mainSession = makeSession({
+      id: 'ses_long_main',
+      source: 'assistant-main',
+      outputPlugins: { [BUILTIN_CONFIRM_ACTION_PLUGIN_ID]: false }
+    });
+    const initialPrompt = await service.initialSystemPromptForSession(mainSession);
+    expect(initialPrompt).toContain(`<${ASK_USER_QUESTION_XML_TAG}`);
+    expect(initialPrompt).not.toContain(`<${CONFIRM_ACTION_XML_TAG}`);
+
+    // 前 2 轮常规消息不重复注入（首轮上报基线 65K token 也不误报为上下文增量）
+    recentEvents.push({ id: 'u1', sessionId: 'ses_long_main', sequence: 1, type: 'status', timestamp: '2026-12-01T07:10:00Z', data: { state: 'usage', used: 65_000, size: 1_048_576 } });
+    expect(await service.promptForSession(mainSession, '普通对话 1', 'user')).toBe('普通对话 1');
+    expect(await service.promptForSession(mainSession, '普通对话 2', 'user')).toBe('普通对话 2');
+
+    // 第 3 轮进入主会话督办（origin='injected'）触发一行轻量防衰减提醒，且仅包含已启用的 ask-user-question
+    const turn3Injected = await service.promptForSession(mainSession, '督办信号：侧边会话请求确认', 'injected');
+    expect(turn3Injected).toContain('[AgentDock 交互卡片提醒]');
+    expect(turn3Injected).toContain(`<${ASK_USER_QUESTION_XML_TAG}`);
+    expect(turn3Injected).not.toContain(`<${CONFIRM_ACTION_XML_TAG}`);
+    expect(turn3Injected.endsWith('督办信号：侧边会话请求确认')).toBe(true);
+
+    // 提醒后计数归零：连续几轮小增量不刷屏，直到上下文显著增长（+65K >= 60K）触发防衰减提醒
+    expect(await service.promptForSession(mainSession, '继续聊 1', 'user')).toBe('继续聊 1');
+    recentEvents.push({ id: 'u2', sessionId: 'ses_long_main', sequence: 2, type: 'status', timestamp: '2026-12-01T07:15:00Z', data: { state: 'usage', used: 130_000, size: 1_048_576 } });
+    const afterGrowth = await service.promptForSession(mainSession, '上下文膨胀后的选择', 'user');
+    expect(afterGrowth).toContain('[AgentDock 交互卡片提醒]');
+    expect(afterGrowth).toContain(`<${ASK_USER_QUESTION_XML_TAG}`);
+    expect(afterGrowth).not.toContain(`<${CONFIRM_ACTION_XML_TAG}`);
+
+    // 2. markInjected=false（如 daemon 启动刷新旧主会话 systemPrompt）仅返回协议文本，不阻塞重启后首轮全量注入
+    const restartedSession = makeSession({ id: 'ses_restarted_main', source: 'assistant-main' });
+    const refreshed = await service.initialSystemPromptForSession(restartedSession, { markInjected: false });
+    expect(refreshed).toContain(`<${ASK_USER_QUESTION_XML_TAG}`);
+    expect(refreshed).toContain(`<${CONFIRM_ACTION_XML_TAG}`);
+    const firstTurnAfterRestart = await service.promptForSession(restartedSession, '重启后首轮督办', 'injected');
+    expect(firstTurnAfterRestart).toContain('[AgentDock 用户询问卡片协议]');
+    expect(firstTurnAfterRestart).toContain('[AgentDock 操作确认卡片协议]');
+
+    // 3. 初始全关会话：initialSystemPromptForSession 返回 undefined，连续 10 轮都保持零 Token 注入
+    const allOff = makeSession({
+      id: 'ses_all_off',
+      source: 'assistant-main',
+      outputPlugins: {
+        [BUILTIN_ASK_USER_QUESTION_PLUGIN_ID]: false,
+        [BUILTIN_CONFIRM_ACTION_PLUGIN_ID]: false
+      }
+    });
+    expect(await service.initialSystemPromptForSession(allOff)).toBeUndefined();
+    for (let i = 1; i <= 10; i++) {
+      expect(await service.promptForSession(allOff, `全关第 ${i} 轮`, i % 2 === 0 ? 'injected' : 'user')).toBe(`全关第 ${i} 轮`);
+    }
+  });
+
+  it('persists AskUserQuestion skip in SQLite without dispatching any turn, survives prior cancelled tasks, clears pendingInteraction, and broadcasts SSE', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdock-ask-skip-'));
+    const repos = createRepositories(join(dir, 'dock.db'));
+    try {
+      const session = makeSession({ id: 'ses_skip_sql' });
+      await repos.sessions.save(session);
+      await repos.events.append({
+        id: 'ev_ask_1',
+        sessionId: session.id,
+        sequence: 1,
+        type: 'text',
+        timestamp: '2026-12-01T07:00:00.000Z',
+        data: {
+          role: 'assistant',
+          text: `请确认：\n\n<agentdock-ask-user-question id="q_skip_sql" title="上线节奏">\n  <question id="q1"><prompt>今天发布吗？</prompt><option value="yes">发布</option><option value="no">延后</option></question>\n</agentdock-ask-user-question>`
+        }
+      });
+
+      const tasks: TaskRecord[] = [];
+      const runtime: any = {
+        getSession: vi.fn(async (id: string) => (id === session.id ? session : undefined)),
+        getTasks: vi.fn(async () => tasks),
+        getEventPage: vi.fn(async () => []),
+        subscribe: vi.fn(() => () => undefined),
+        dispatch: vi.fn(async (
+          sid: string,
+          prompt: string,
+          _mode?: 'queue' | 'interrupt',
+          agentPrompt?: string,
+          _risk?: unknown,
+          origin?: string
+        ) => {
+          const rec: TaskRecord = {
+            id: `task_${tasks.length + 1}`,
+            sessionId: sid,
+            prompt,
+            sentPrompt: agentPrompt ?? null,
+            status: 'queued',
+            origin: origin ?? null,
+            createdAt: '2026-12-01T07:01:00.000Z',
+            updatedAt: '2026-12-01T07:01:00.000Z'
+          };
+          tasks.push(rec);
+          return { ...rec, queuedAhead: 0 };
+        }),
+        cancelQueued: vi.fn(async (_sid: string, taskId: string) => {
+          const target = tasks.find(t => t.id === taskId && t.status === 'queued');
+          if (!target) throw new RuntimeError('QUEUED_TASK_NOT_FOUND', `Unknown queued task: ${taskId}`, 404);
+          target.status = 'cancelled';
+          return { ...target };
+        })
+      };
+
+      const outputPlugins = new OutputPluginService({
+        config: repos.config,
+        channelMappings: repos.channelMappings,
+        runtime,
+        disableLocalPlugins: true
+      });
+      const app = await buildApp(runtime, { outputPlugins });
+      try {
+        // 1) 跳过前存在 pendingInteraction
+        const pendingBefore = await findPendingSessionInteraction({ sessionId: session.id, repos, outputPlugins });
+        expect(pendingBefore?.widgetId).toBe('q_skip_sql');
+
+        // 2) 先模拟一次忙态提交再取消（遗留 cancelled task），验证随后点击跳过不会被旧 cancelled task 误删
+        const queuedAnswer = await app.inject({
+          method: 'POST',
+          url: `/api/sessions/${session.id}/output-plugins/ask-user-question/interact`,
+          payload: {
+            instanceId: 'q_skip_sql',
+            title: '上线节奏',
+            answers: [{ questionId: 'q1', prompt: '今天发布吗？', selectedValues: ['yes'], selectedLabels: ['发布'] }]
+          }
+        });
+        expect(queuedAnswer.statusCode).toBe(202);
+        const cancelledTaskId = queuedAnswer.json().task.id as string;
+        const cancelRes = await app.inject({ method: 'DELETE', url: `/api/sessions/${session.id}/queue/${cancelledTaskId}` });
+        expect(cancelRes.statusCode).toBe(200);
+        expect(runtime.dispatch).toHaveBeenCalledTimes(1);
+
+        // 3) 订阅 interaction 监听（与 SSE /stream 同一事件源），再调用 interact({ skip: true })
+        const liveEvents: Array<{ sessionId: string; pluginId: string; instanceId: string; payload: unknown }> = [];
+        const off = outputPlugins.onInteraction(ev => {
+          liveEvents.push({ sessionId: ev.sessionId, pluginId: ev.pluginId, instanceId: ev.instanceId, payload: ev.payload });
+        });
+
+        const skipRes = await app.inject({
+          method: 'POST',
+          url: `/api/sessions/${session.id}/output-plugins/ask-user-question/interact`,
+          payload: { instanceId: 'q_skip_sql', title: '上线节奏', skip: true }
+        });
+        off();
+
+        expect(skipRes.statusCode).toBe(200);
+        expect(skipRes.json()).toMatchObject({
+          accepted: true,
+          skipped: true,
+          pluginId: BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
+          instanceId: 'q_skip_sql',
+          payload: {
+            version: 1,
+            questionId: 'q_skip_sql',
+            title: '上线节奏',
+            status: 'skipped',
+            skipped: true,
+            source: 'web',
+            answers: []
+          }
+        });
+        expect(skipRes.json().task).toBeUndefined();
+        // 硬要求：跳过绝不增加 runtime.dispatch 次数或任务数
+        expect(runtime.dispatch).toHaveBeenCalledTimes(1);
+        expect(tasks).toHaveLength(1);
+        expect(liveEvents).toHaveLength(1);
+        expect(isAskUserQuestionSkipped(liveEvents[0]!.payload as AskUserQuestionAnswerPayload)).toBe(true);
+
+        // 4) 刷新读取 GET /api/sessions/:id/output-plugins/interactions 仍稳定返回已跳过终态（不被旧 cancelled task 清掉）
+        const listRes = await app.inject({
+          method: 'GET',
+          url: `/api/sessions/${session.id}/output-plugins/interactions`
+        });
+        expect(listRes.statusCode).toBe(200);
+        expect(listRes.json().items).toEqual([
+          expect.objectContaining({
+            pluginId: BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
+            instanceId: 'q_skip_sql',
+            payload: expect.objectContaining({ status: 'skipped', skipped: true, answers: [] })
+          })
+        ]);
+
+        // 5) 跳过后 pendingInteraction 彻底消除（有/无 outputPlugins 两条路径都为 undefined）
+        expect(await findPendingSessionInteraction({ sessionId: session.id, repos, outputPlugins })).toBeUndefined();
+        expect(await findPendingSessionInteraction({ sessionId: session.id, repos })).toBeUndefined();
+
+        // 6) 重建 OutputPluginService（模拟服务重启）后仍保持幂等终态，再次提交回答或再次跳过均返回 409
+        const restartedService = new OutputPluginService({
+          config: repos.config,
+          channelMappings: repos.channelMappings,
+          runtime,
+          disableLocalPlugins: true
+        });
+        expect(isAskUserQuestionSkipped(
+          await restartedService.getSubmittedInteraction(BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, session.id, 'q_skip_sql') as AskUserQuestionAnswerPayload
+        )).toBe(true);
+
+        const retryAnswer = await app.inject({
+          method: 'POST',
+          url: `/api/sessions/${session.id}/output-plugins/ask-user-question/interact`,
+          payload: {
+            instanceId: 'q_skip_sql',
+            answers: [{ questionId: 'q1', prompt: '今天发布吗？', selectedValues: ['no'], selectedLabels: ['延后'] }]
+          }
+        });
+        expect(retryAnswer.statusCode).toBe(409);
+        expect(isAskUserQuestionSkipped(retryAnswer.json().existing)).toBe(true);
+        expect(runtime.dispatch).toHaveBeenCalledTimes(1);
+
+        // 7) 非 AskUserQuestion 插件不支持 skip: true -> 400
+        const unsupportedSkip = await app.inject({
+          method: 'POST',
+          url: `/api/sessions/${session.id}/output-plugins/confirm-action/interact`,
+          payload: { instanceId: 'c_1', skip: true }
+        });
+        expect(unsupportedSkip.statusCode).toBe(400);
+
+        // 8) SSE /stream 实时接收新卡片的 output_plugin_interaction 事件
+        const address = await app.listen({ host: '127.0.0.1', port: 0 });
+        const controller = new AbortController();
+        const streamPromise = fetch(`${address}/api/sessions/${session.id}/stream`, { signal: controller.signal });
+        const streamRes = await streamPromise;
+        const reader = streamRes.body!.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        const readUntil = async (needle: string) => {
+          const deadline = Date.now() + 5_000;
+          while (!buffer.includes(needle) && Date.now() < deadline) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+          }
+          return buffer;
+        };
+        await readUntil(': connected');
+
+        const skipSecond = await app.inject({
+          method: 'POST',
+          url: `/api/sessions/${session.id}/output-plugins/ask-user-question/interact`,
+          payload: { instanceId: 'q_skip_sse', title: 'SSE 同步验证', skip: true }
+        });
+        expect(skipSecond.statusCode).toBe(200);
+        const sseChunk = await readUntil('q_skip_sse');
+        controller.abort();
+        expect(sseChunk).toContain('event: output_plugin_interaction');
+        expect(sseChunk).toContain('"skipped":true');
+        expect(runtime.dispatch).toHaveBeenCalledTimes(1);
+      } finally {
+        await app.close();
+      }
+    } finally {
+      repos.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

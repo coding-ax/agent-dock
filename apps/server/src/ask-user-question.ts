@@ -12,6 +12,7 @@ import {
   askUserQuestionOutputPlugin,
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
   DEFAULT_ASK_USER_QUESTION_CONFIG,
+  isAskUserQuestionSkipped,
   OutputPluginRegistry,
   resolveOutputPluginEnabled,
   RuntimeError,
@@ -86,6 +87,20 @@ export type SubmitAskUserQuestionAnswerResult =
   | { status: 'answered'; payload: AskUserQuestionAnswerPayload; task?: unknown }
   | { status: 'already_answered'; existing: AskUserQuestionAnswerPayload };
 
+export interface SkipAskUserQuestionInput {
+  sessionId: string;
+  questionId: string;
+  title?: string;
+  source: AskUserQuestionSource;
+  answeredBy?: string;
+  responderName?: string;
+  responderSessionId?: string;
+}
+
+export type SkipAskUserQuestionResult =
+  | { status: 'skipped'; payload: AskUserQuestionAnswerPayload }
+  | { status: 'already_answered'; existing: AskUserQuestionAnswerPayload };
+
 export type AskUserQuestionAnsweredListener = (
   sessionId: string,
   payload: AskUserQuestionAnswerPayload
@@ -101,6 +116,15 @@ const webAnswerBodySchema = z.object({
   answers: z.array(askUserQuestionAnswerItemSchema).min(1),
   mode: z.enum(['queue', 'interrupt']).optional(),
   clientMessageId: z.string().trim().min(1).max(200).optional()
+});
+
+const webSkipBodySchema = z.object({
+  questionId: z.string().trim().min(1).max(200),
+  title: z.string().trim().max(300).optional(),
+  source: z.enum(['web', 'assistant']).optional(),
+  answeredBy: z.string().trim().max(200).optional(),
+  responderName: z.string().trim().max(200).optional(),
+  responderSessionId: z.string().trim().max(200).optional()
 });
 
 /** 从 ConfigRepository 读取 AskUserQuestion 全局配置（优先合并 `output_plugins.config` 与历史键）。 */
@@ -239,6 +263,35 @@ export class AskUserQuestionService {
       task: result.task
     };
   }
+
+  async skipQuestion(input: SkipAskUserQuestionInput): Promise<SkipAskUserQuestionResult> {
+    const sessionId = input.sessionId.trim();
+    const questionId = input.questionId.trim();
+    if (!sessionId || !questionId) {
+      throw new RuntimeError('INVALID_ASK_USER_QUESTION_ANSWER', 'sessionId 和 questionId 不能为空', 400);
+    }
+    const result = await this.outputPlugins.submitInteraction({
+      pluginId: BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
+      sessionId,
+      instanceId: questionId,
+      title: input.title,
+      source: input.source,
+      actedBy: input.answeredBy,
+      responderName: input.responderName,
+      responderSessionId: input.responderSessionId,
+      skip: true
+    });
+    if (result.status === 'already_submitted') {
+      return {
+        status: 'already_answered',
+        existing: result.existing as AskUserQuestionAnswerPayload
+      };
+    }
+    return {
+      status: 'skipped',
+      payload: result.payload as AskUserQuestionAnswerPayload
+    };
+  }
 }
 
 export function registerAskUserQuestionRoutes(app: FastifyInstance, service: AskUserQuestionService): void {
@@ -266,10 +319,11 @@ export function registerAskUserQuestionRoutes(app: FastifyInstance, service: Ask
       clientMessageId: parsed.data.clientMessageId
     });
     if (result.status === 'already_answered') {
+      const skipped = isAskUserQuestionSkipped(result.existing);
       return reply.code(409).send({
         error: {
           code: 'ASK_USER_QUESTION_ALREADY_ANSWERED',
-          message: '该询问已完成作答，无需重复提交'
+          message: skipped ? '该询问卡片已跳过，无需重复提交' : '该询问已完成作答，无需重复提交'
         },
         alreadyAnswered: true,
         existing: result.existing
@@ -279,6 +333,43 @@ export function registerAskUserQuestionRoutes(app: FastifyInstance, service: Ask
       accepted: true,
       payload: result.payload,
       task: result.task
+    });
+  });
+
+  app.post<{ Params: { id: string } }>('/api/sessions/:id/ask-user-question/skip', async (request, reply) => {
+    const parsed = webSkipBodySchema.safeParse(request.body);
+    if (!parsed.success) {
+      throw new RuntimeError(
+        'INVALID_ASK_USER_QUESTION_ANSWER',
+        `跳过参数不合法：${parsed.error.issues.map(issue => `${issue.path.join('.') || 'body'} ${issue.message}`).join('；')}`,
+        400
+      );
+    }
+    const result = await service.skipQuestion({
+      sessionId: request.params.id,
+      questionId: parsed.data.questionId,
+      title: parsed.data.title,
+      source: parsed.data.source ?? 'web',
+      answeredBy: parsed.data.answeredBy,
+      responderName: parsed.data.responderName,
+      responderSessionId: parsed.data.responderSessionId
+    });
+    if (result.status === 'already_answered') {
+      const skipped = isAskUserQuestionSkipped(result.existing);
+      return reply.code(409).send({
+        error: {
+          code: 'ASK_USER_QUESTION_ALREADY_ANSWERED',
+          message: skipped ? '该询问卡片已跳过，无需重复操作' : '该询问已完成作答，无需重复操作'
+        },
+        alreadyAnswered: true,
+        alreadySubmitted: true,
+        existing: result.existing
+      });
+    }
+    return reply.code(200).send({
+      accepted: true,
+      skipped: true,
+      payload: result.payload
     });
   });
 }
