@@ -1,6 +1,6 @@
 import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
-import { chmodSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
+import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { spawn, type ChildProcess } from 'node:child_process';
 import type { AccessUrl } from '../access-urls.js';
 
@@ -40,6 +40,10 @@ export interface DaemonState {
   host?: string;
   port?: number;
   address?: string;
+  /** 实际绑定的监听地址（来自 server.address().address），用于精确归属复核。 */
+  boundAddress?: string;
+  /** 本次启动的实例标识，供父进程在等待就绪时复核 /health 归属。 */
+  instanceId?: string;
   /**
    * 本机控制台完整访问地址（含 master 凭证 query 参数）。
    * 仅在 web access 门开启时写入；凭证只在启动时打印一次，status/restart
@@ -234,19 +238,27 @@ export function daemonize(options: DaemonizeOptions = {}): DaemonizeResult {
   const fd = openLogFd(logFile);
 
   const entrypoint = process.argv[1];
-  if (!entrypoint) throw new Error('Cannot daemonize: process.argv[1] is missing.');
-  const child: ChildProcess = spawn(process.execPath, [entrypoint, ...process.argv.slice(2)], {
-    cwd,
-    stdio: ['ignore', fd, fd],
-    detached: true,
-    env: {
-      ...(options.env ?? process.env),
-      [DAEMON_ENV_FLAG]: '1',
-      [DAEMON_CWD_ENV]: cwd,
-      [DAEMON_STARTED_AT_ENV]: options.startedAt ?? new Date().toISOString(),
-      [DAEMON_DIR_ENV]: daemonDir
-    }
-  });
+  if (!entrypoint) {
+    closeSync(fd);
+    throw new Error('Cannot daemonize: process.argv[1] is missing.');
+  }
+  let child: ChildProcess;
+  try {
+    child = spawn(process.execPath, [entrypoint, ...process.argv.slice(2)], {
+      cwd,
+      stdio: ['ignore', fd, fd],
+      detached: true,
+      env: {
+        ...(options.env ?? process.env),
+        [DAEMON_ENV_FLAG]: '1',
+        [DAEMON_CWD_ENV]: cwd,
+        [DAEMON_STARTED_AT_ENV]: options.startedAt ?? new Date().toISOString(),
+        [DAEMON_DIR_ENV]: daemonDir
+      }
+    });
+  } finally {
+    closeSync(fd);
+  }
   child.unref();
   return { child, logFile, startOffset };
 }

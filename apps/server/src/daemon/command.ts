@@ -17,6 +17,7 @@ import {
 } from './daemon.js';
 import type { CliOptions } from '../cli-program.js';
 import type { AccessUrl } from '../access-urls.js';
+import { assertPortsFreeBeforeListen, assertServerPortOwnership } from '../port-ownership.js';
 import { sleep } from './time.js';
 import { resolve } from 'node:path';
 
@@ -47,6 +48,14 @@ const RESTART_CWD_ENV = 'AGENTDOCK_DAEMON_RESTART_CWD';
 const RESTART_DATABASE_ENV = 'AGENTDOCK_DAEMON_RESTART_DATABASE';
 
 export interface DaemonReadyInfo {
+  /** 实际生效的监听 host / port / 可访问地址，由 serve 在启动完成后回传。 */
+  host?: string;
+  port?: number;
+  address?: string;
+  /** 实际绑定的监听地址（来自 server.address().address），用于精确归属复核。 */
+  boundAddress?: string;
+  /** 本次启动生成的实例标识，供父进程在等待就绪时复核 /health 归属。 */
+  instanceId?: string;
   /** 含 master 凭证的完整控制台地址，由 serve 在服务启动后回传。 */
   webConsoleUrl?: string;
   /** 本机与局域网的全部入口，由 serve 在服务启动后回传。 */
@@ -68,7 +77,7 @@ export function daemonRestartOptions(options: CliOptions, previousState?: Daemon
 }
 
 /** Mark the running daemon as ready and refresh its live metadata. */
-export function markDaemonReady(dir: string, patch: Partial<Pick<DaemonState, 'host' | 'port' | 'address' | 'database' | 'webConsoleUrl' | 'webAccessUrls'>> = {}): void {
+export function markDaemonReady(dir: string, patch: Partial<Pick<DaemonState, 'host' | 'port' | 'address' | 'boundAddress' | 'database' | 'instanceId' | 'webConsoleUrl' | 'webAccessUrls'>> = {}): void {
   const previous = readDaemonStatus(dir);
   writeState(dir, {
     pid: process.pid,
@@ -103,12 +112,22 @@ export async function daemonStart(options: CliOptions, handlers: DaemonCommandHa
       ...addressFromCli(options)
     });
     writeLastDaemonDir(dir, env.HOME);
-    await handlers.serve({ ...options, database }, info => markDaemonReady(dir, {
-      ...addressFromCli(options),
-      database,
-      ...(info?.webConsoleUrl ? { webConsoleUrl: info.webConsoleUrl } : {}),
-      ...(info?.webAccessUrls?.length ? { webAccessUrls: info.webAccessUrls } : {})
-    }));
+    try {
+      await handlers.serve({ ...options, database }, info => markDaemonReady(dir, {
+        ...addressFromCli(options),
+        ...(info?.host ? { host: info.host } : {}),
+        ...(info?.port ? { port: info.port } : {}),
+        ...(info?.address ? { address: info.address } : {}),
+        ...(info?.boundAddress ? { boundAddress: info.boundAddress } : {}),
+        ...(info?.instanceId ? { instanceId: info.instanceId } : {}),
+        database,
+        ...(info?.webConsoleUrl ? { webConsoleUrl: info.webConsoleUrl } : {}),
+        ...(info?.webAccessUrls?.length ? { webAccessUrls: info.webAccessUrls } : {})
+      }));
+    } catch (error) {
+      clearState(dir);
+      throw error;
+    }
     // restart 的结果 JSON 由这个 daemonized child 自己打出（父进程已被
     // daemonize 退出），凭证链接要从 ready 后的 state 里取回，不能漏。
     return { ok: true, action: 'start', running: true, pid: process.pid, webConsoleUrl: readDaemonStatus(dir)?.webConsoleUrl, webAccessUrls: readDaemonStatus(dir)?.webAccessUrls };
@@ -121,12 +140,35 @@ export async function daemonStart(options: CliOptions, handlers: DaemonCommandHa
     return { ok: false, action: 'start', running: true, pid: current.pid, state: 'already-running', webConsoleUrl: current.webConsoleUrl, webAccessUrls: current.webAccessUrls, error: `AgentDock is already running (pid ${current.pid}). Use 'agent-dock status' or 'agent-dock restart'.` };
   }
 
+  // 在派生后台子进程之前先做轻量占口预检：若目标端口已被他进程（如 Windows 上的 QQ.exe）占用，
+  // 立即清晰报错退出，既避免拉起注定失败的后台子进程，也不让用户干等子进程初始化超时。
+  const target = addressFromCli(options, env);
+  if (target.host && target.port && target.port > 0) {
+    try {
+      await assertPortsFreeBeforeListen({ host: target.host, port: target.port });
+    } catch (error) {
+      return {
+        ok: false,
+        action: 'start',
+        running: false,
+        state: 'not-running',
+        error: error instanceof Error ? error.message : String(error)
+      };
+    }
+  }
+
   const startedAt = new Date().toISOString();
   clearState(dir);
   const spawned = daemonize({ cwd, startedAt, env });
+  let childExited = false;
+  spawned.child.once('exit', () => { childExited = true; });
+  spawned.child.once('error', () => { childExited = true; });
 
   // 父进程保持存活：轮询 daemon 就绪，随后把本次启动日志回显给用户终端。
-  return waitUntilReady(dir, spawned.logFile, spawned.startOffset);
+  return waitUntilReady(dir, spawned.logFile, spawned.startOffset, {
+    expectedPid: spawned.child.pid,
+    hasExited: () => childExited
+  });
 }
 
 /** 读取日志文件从 startOffset 起的新增内容，封顶 STARTUP_LOG_MAX_BYTES。 */
@@ -142,22 +184,81 @@ export function readStartupLog(logFile: string, startOffset: number, maxBytes = 
   return buf.slice(begin).trim();
 }
 
-async function waitUntilReady(dir: string, logFile: string, startOffset: number): Promise<DaemonCommandResult> {
-  const deadline = Date.now() + READY_TIMEOUT_MS;
+function extractStartupErrorLine(startupLog: string): string | undefined {
+  const lines = startupLog.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  const conflict = lines.find(line => /already in use|EADDRINUSE|重复启动服务/i.test(line));
+  if (conflict) return conflict;
+  return lines.at(-1);
+}
+
+interface WaitUntilReadyOptions {
+  expectedPid?: number;
+  hasExited?: () => boolean;
+  timeoutMs?: number;
+}
+
+export async function waitUntilReady(
+  dir: string,
+  logFile: string,
+  startOffset: number,
+  options: WaitUntilReadyOptions = {}
+): Promise<DaemonCommandResult> {
+  const expectedPid = options.expectedPid;
+  const deadline = Date.now() + (options.timeoutMs ?? READY_TIMEOUT_MS);
   while (Date.now() < deadline) {
     const state = readDaemonStatus(dir);
-    if (state && state.pid > 0 && pidAlive(state.pid) && state.ready) {
+    const pidMatches = !expectedPid || state?.pid === expectedPid;
+    if (state && state.pid > 0 && pidMatches && pidAlive(state.pid) && state.ready) {
+      if (state.instanceId && state.port && state.port > 0) {
+        try {
+          await assertServerPortOwnership({
+            configuredHost: state.host ?? '0.0.0.0',
+            boundAddress: state.boundAddress,
+            port: state.port,
+            instanceId: state.instanceId
+          });
+        } catch (error) {
+          try { process.kill(state.pid, 'SIGTERM'); } catch { /* already gone */ }
+          clearState(dir);
+          const startupLog = readStartupLog(logFile, startOffset);
+          return {
+            ok: false,
+            action: 'start',
+            running: false,
+            state: 'not-running',
+            logFile,
+            startupLog,
+            error: error instanceof Error ? error.message : String(error)
+          };
+        }
+      }
       return { ok: true, action: 'start', running: true, pid: state.pid, address: state.address, logFile, state: 'started', webConsoleUrl: state.webConsoleUrl, webAccessUrls: state.webAccessUrls, startupLog: readStartupLog(logFile, startOffset) };
+    }
+    const childDead = Boolean(options.hasExited?.() || (expectedPid && !pidAlive(expectedPid)));
+    if (childDead) {
+      // 给子进程临终写入日志一点缓冲时间，再立即失败返回而非干等 15 秒超时。
+      await sleep(50);
+      if (expectedPid && readDaemonStatus(dir)?.pid === expectedPid) clearState(dir);
+      const startupLog = readStartupLog(logFile, startOffset);
+      return {
+        ok: false,
+        action: 'start',
+        running: false,
+        state: 'not-running',
+        logFile,
+        startupLog,
+        error: extractStartupErrorLine(startupLog) ?? 'Daemon process exited before becoming ready. See the startup log below for details.'
+      };
     }
     await sleep(200);
   }
   const state = readDaemonStatus(dir);
   const pid = pidFromState(state);
   const startupLog = readStartupLog(logFile, startOffset);
-  if (pid > 0 && pidAlive(pid)) {
+  if (pid > 0 && (!expectedPid || pid === expectedPid) && pidAlive(pid)) {
     return { ok: true, action: 'start', running: true, pid, address: state?.address, logFile, state: 'started', webConsoleUrl: state?.webConsoleUrl, webAccessUrls: state?.webAccessUrls, startupLog, error: 'Daemon started but did not report ready within the timeout.' };
   }
-  return { ok: false, action: 'start', running: false, state: 'not-running', logFile, startupLog, error: 'Daemon failed to start within the timeout. See the startup log below for details.' };
+  return { ok: false, action: 'start', running: false, state: 'not-running', logFile, startupLog, error: extractStartupErrorLine(startupLog) ?? 'Daemon failed to start within the timeout. See the startup log below for details.' };
 }
 
 /** `agent-dock stop`: SIGTERM the daemon and clear its state. */
@@ -218,7 +319,15 @@ export async function daemonRestart(options: CliOptions, handlers: DaemonCommand
   const started = await daemonStart(restartOptions, handlers, restartEnv);
   return started.running
     ? { ...started, action: 'restart' as const, state: 'restarted' as const }
-    : { ok: false, action: 'restart' as const, running: false, state: 'not-running' as const, error: started.error };
+    : {
+      ok: false,
+      action: 'restart' as const,
+      running: false,
+      state: 'not-running' as const,
+      ...(started.logFile ? { logFile: started.logFile } : {}),
+      ...(started.startupLog ? { startupLog: started.startupLog } : {}),
+      error: started.error
+    };
 }
 
 export interface DaemonStatusInfo {
@@ -251,9 +360,11 @@ export function daemonStatus(): DaemonStatusInfo {
   };
 }
 
-function addressFromCli(options: CliOptions): { host?: string; port?: number; address?: string } {
-  const host = options.host ?? (options.localOnly ? '127.0.0.1' : '0.0.0.0');
-  const port = Number(options.port ?? 4310);
-  const displayHost = host === '0.0.0.0' ? '127.0.0.1' : host;
+function addressFromCli(options: CliOptions, env: NodeJS.ProcessEnv = {}): { host?: string; port?: number; address?: string } {
+  const host = options.localOnly
+    ? '127.0.0.1'
+    : (options.host ?? (env.AGENTDOCK_LOCAL_ONLY === 'true' ? '127.0.0.1' : (env.AGENTDOCK_HOST ?? '0.0.0.0')));
+  const port = Number(options.port ?? env.AGENTDOCK_PORT ?? 4310);
+  const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
   return { host, port, address: `http://${displayHost.includes(':') ? `[${displayHost}]` : displayHost}:${port}` };
 }

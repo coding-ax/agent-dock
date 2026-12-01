@@ -12,7 +12,7 @@ import {
   isDaemonRunning,
   daemonPaths
 } from './daemon.js';
-import { daemonRestartOptions, daemonStart, daemonStop, daemonStatus, readStartupLog } from './command.js';
+import { daemonRestartOptions, daemonStart, daemonStop, daemonStatus, readStartupLog, waitUntilReady } from './command.js';
 
 function findUnusedPid(start = 99_999_999): number {
   for (let pid = start; pid < start + 10_000; pid += 1) {
@@ -173,5 +173,94 @@ describe('AgentDock daemon session', () => {
       AGENTDOCK_DAEMON_RESTART_HOST: '127.0.0.1',
       AGENTDOCK_DAEMON_RESTART_PORT: '4600'
     })).toMatchObject({ cwd: tmp, database: join(tmp, '.agentdock', 'agentdock.db'), host: '127.0.0.1', port: '4600' });
+  });
+
+  it('daemonStart child clears state when serve throws (e.g. port conflict)', async () => {
+    const serve = vi.fn().mockRejectedValue(new Error('Port 4310 on 127.0.0.1 is already in use'));
+    const env = { HOME: tmp, AGENTDOCK_DAEMONIZED: '1', AGENTDOCK_DAEMON_CWD: tmp, AGENTDOCK_DAEMON_STARTED_AT: '2024-01-01T00:00:00.000Z' } as NodeJS.ProcessEnv;
+    await expect(daemonStart({ port: '4310' }, { serve }, env)).rejects.toThrow(/already in use/);
+    expect(readDaemonStatus(defaultDaemonDir())).toBeUndefined();
+  });
+
+  it('daemonStart parent refuses immediately when 127.0.0.1:<port> is occupied by another process', async () => {
+    const { createServer } = await import('node:net');
+    const sockets = new Set<import('node:net').Socket>();
+    const blocker = createServer(sock => {
+      sockets.add(sock);
+      sock.once('close', () => sockets.delete(sock));
+      sock.on('error', () => undefined);
+      sock.end(Buffer.alloc(168, 0xaa));
+    });
+    await new Promise<void>(resolve => blocker.listen(0, '127.0.0.1', () => resolve()));
+    const port = (blocker.address() as import('node:net').AddressInfo).port;
+    try {
+      const startedAt = Date.now();
+      const result = await daemonStart({ port: String(port) }, { serve: vi.fn() }, { HOME: tmp } as NodeJS.ProcessEnv);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(result.ok).toBe(false);
+      expect(result.running).toBe(false);
+      expect(result.error).toContain(`Port ${port} on 127.0.0.1 is already in use`);
+      expect(result.error).toContain(`agent-dock start --port ${port + 1}`);
+    } finally {
+      for (const s of sockets) s.destroy();
+      await new Promise<void>(resolve => blocker.close(() => resolve()));
+    }
+  });
+
+  it('waitUntilReady fails fast when the daemon child exits before becoming ready', async () => {
+    const dir = defaultDaemonDir();
+    const logFile = daemonPaths(dir).logFile;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(logFile, 'Port 4310 on 127.0.0.1 is already in use by another process. Try another port with: agent-dock start --port 4311\n');
+    const deadPid = findUnusedPid();
+    writeState(dir, { pid: deadPid, ready: false, startedAt: '2024-01-01T00:00:00.000Z', cwd: tmp, address: 'http://127.0.0.1:4310' });
+
+    const startedAt = Date.now();
+    const result = await waitUntilReady(dir, logFile, 0, { expectedPid: deadPid, timeoutMs: 10_000 });
+    expect(Date.now() - startedAt).toBeLessThan(2_000);
+    expect(result.ok).toBe(false);
+    expect(result.running).toBe(false);
+    expect(result.error).toContain('Port 4310 on 127.0.0.1 is already in use');
+    expect(result.error).toContain('--port 4311');
+    expect(readDaemonStatus(dir)).toBeUndefined();
+  });
+
+  it('waitUntilReady refuses false-positive readiness when another process answers 200 on the port', async () => {
+    const { createServer } = await import('node:http');
+    const { spawn } = await import('node:child_process');
+    const foreign = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+    await new Promise<void>(resolve => foreign.listen(0, '127.0.0.1', () => resolve()));
+    const port = (foreign.address() as import('node:net').AddressInfo).port;
+    const child = spawn(process.execPath, ['-e', 'setTimeout(()=>{},10000)'], { stdio: 'ignore' });
+    const exited = new Promise(resolve => child.once('exit', resolve));
+    try {
+      const dir = defaultDaemonDir();
+      const logFile = daemonPaths(dir).logFile;
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(logFile, '');
+      writeState(dir, {
+        pid: child.pid!,
+        ready: true,
+        startedAt: '2024-01-01T00:00:00.000Z',
+        cwd: tmp,
+        host: '127.0.0.1',
+        port,
+        address: `http://127.0.0.1:${port}`,
+        instanceId: 'expected-daemon-instance'
+      });
+
+      const result = await waitUntilReady(dir, logFile, 0, { expectedPid: child.pid, timeoutMs: 5_000 });
+      await exited;
+      expect(result.ok).toBe(false);
+      expect(result.running).toBe(false);
+      expect(result.error).toContain(`Port ${port} on 127.0.0.1 is already in use`);
+      expect(readDaemonStatus(dir)).toBeUndefined();
+    } finally {
+      try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      await new Promise<void>(resolve => foreign.close(() => resolve()));
+    }
   });
 });
