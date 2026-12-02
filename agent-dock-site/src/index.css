@@ -167,7 +167,10 @@
 .float-a { animation: float-a var(--dur, 7s) ease-in-out infinite; animation-delay: var(--delay, 0s); }
 .marquee-left { animation: marquee-left var(--dur, 48s) linear infinite; }
 .marquee-right { animation: marquee-right var(--dur, 52s) linear infinite; }
-.marquee:hover .marquee-left, .marquee:hover .marquee-right { animation-play-state: paused; }
+.marquee:hover .marquee-left,
+.marquee:hover .marquee-right,
+.marquee:focus-within .marquee-left,
+.marquee:focus-within .marquee-right { animation-play-state: paused; }
 .spin { animation: spin .9s linear infinite; }
 .twinkle { animation: twinkle var(--dur, 3s) ease-in-out infinite; animation-delay: var(--delay, 0s); }
 .flow-dash { stroke-dasharray: 4 10; animation: flow-dash 1.1s linear infinite; }

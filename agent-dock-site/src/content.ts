@@ -199,7 +199,9 @@ const zh = {
       { title: '接入任意 Agent', body: '用 AGENTDOCK_AGENTS_JSON 声明自定义 ACP 服务，命令可用时自动纳入。' },
       { title: '默认全允许', body: '会话默认 full-trust（全允许）以无阻塞执行；高危命令可通过正则门禁拦截，并配成员白名单控制。' }
     ],
-    more: '以及任何讲 ACP 的 Agent'
+    more: '以及任何讲 ACP 的 Agent',
+    visitOfficial: (name: string) => `访问 ${name} 官网（新标签页打开）`,
+    acpLinkLabel: '访问 ACP（Agent Client Protocol）官网（新标签页打开）'
   },
   kitten: {
     kicker: '小猫伴侣',
@@ -575,7 +577,9 @@ const en: Content = {
       { title: 'Plug in anything', body: 'Declare custom ACP services in AGENTDOCK_AGENTS_JSON. They show up once the command exists.' },
       { title: 'Full trust + gates', body: 'Sessions default to full-trust (approve-all) for unblocked execution; risky commands can be blocked by regex gates alongside member allowlists.' }
     ],
-    more: 'and any agent that speaks ACP'
+    more: 'and any agent that speaks ACP',
+    visitOfficial: (name: string) => `Visit ${name} official site (opens in a new tab)`,
+    acpLinkLabel: 'Visit the Agent Client Protocol (ACP) official site (opens in a new tab)'
   },
   kitten: {
     kicker: 'Kitten companion',

@@ -52,6 +52,14 @@ const agentsSource = readFileSync(join(projectRoot, 'src/lib/agents.ts'), 'utf8'
 for (const match of agentsSource.matchAll(/icon\('([^']+)'\)/g)) {
   if (!present.has(`/agent-icons/${match[1]}`)) errors.push(`缺少 Agent 图标 /agent-icons/${match[1]}`);
 }
+const agentEntries = [...agentsSource.matchAll(/^\s+[a-z0-9]+:\s*\{([^}]+)\}/gm)];
+if (!agentEntries.length) errors.push('src/lib/agents.ts 未解析到 Agent 列表');
+for (const entry of agentEntries) {
+  const urlMatch = entry[1].match(/url:\s*'([^']+)'/);
+  if (!urlMatch || !/^https:\/\/[^/\s]+/.test(urlMatch[1])) {
+    errors.push(`Agent 缺少合法官方 https 链接：${entry[0].trim()}`);
+  }
+}
 
 // 4. 打包产物里写死的站内资源路径
 const textFiles = files.filter(path => /\.(?:js|css|html|webmanifest|xml|txt)$/.test(path));
