@@ -8,6 +8,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import { INSTANCE_HEADER } from './port-ownership.js';
 import { isExecutionEngineId, resolveEffectiveEngine, RuntimeError, steerQueuedModes, type AgentConfig, type ConfigRepository, type ExecutionEngineId, type Session, type SteerQueuedMode, type SteerQueuedOptions } from '@agent-dock/agent-dock-shared';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
+import { builtinAgents } from '@agent-dock/agent-dock-config';
 import { getActiveServerLocale } from './locale-service.js';
 import {
   createRuntimeTraceDataSource,
@@ -157,6 +158,8 @@ export interface BuildAppOptions {
   instanceId?: string;
   /** 共享配置仓库（可选，用于 Trace 导出时补全已知配置密钥的兜底脱敏）。 */
   config?: ConfigRepository;
+  /** 热重扫内置 CLI Agent 的发现回调；不传则按当前进程 cwd 与 PATH 现场扫描。 */
+  discoverBuiltinAgents?: () => AgentConfig[] | Promise<AgentConfig[]>;
 }
 
 // 上传路由接受任意 content-type（浏览器会为 .md/.heic/.zip 等发出五花八门的类型），
@@ -526,6 +529,12 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   app.get<{ Params: { id: string } }>('/api/sessions/:id/usage', async request => {
     await usageBackfiller.sync();
     return runtime.getSessionUsage(request.params.id);
+  });
+  app.post('/api/agents/rescan', async () => {
+    const discovered = options.discoverBuiltinAgents
+      ? await options.discoverBuiltinAgents()
+      : builtinAgents(process.cwd(), { refresh: true });
+    return runtime.rescanBuiltinAgents(discovered);
   });
   app.post('/api/agents', async request => runtime.createAgent((request as { body: unknown }).body));
   app.put<{ Params: { id: string } }>('/api/agents/:id', async request => runtime.updateAgent(request.params.id, request.body));

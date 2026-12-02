@@ -1,12 +1,23 @@
 import { Spinner } from './Loaders';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Bot, MessagesSquare, Plug, Plus, Puzzle, RefreshCw, X } from 'lucide-react';
+import { AlertTriangle, Bot, CheckCircle2, MessagesSquare, Plug, Plus, Puzzle, RefreshCw, Search, X } from 'lucide-react';
 import { Input, Segmented } from 'antd';
-import { api, type Agent } from './api';
+import { api, type Agent, type RescanAgentsResult } from './api';
 import { ConfirmDialog } from './ui-controls';
 import { useModalFocusTrap } from './useModalFocusTrap';
-import { agentToDraft, canSave, draftToPayload, newAgentDraft, uniqueAgentId, validateDraft, type AgentFormDraft, type FormError } from './agent-config-form';
+import {
+  agentToDraft,
+  canSave,
+  detectKnownCliLaunchHint,
+  draftToPayload,
+  newAgentDraft,
+  uniqueAgentId,
+  validateDraft,
+  type AgentFormDraft,
+  type FormError,
+  type KnownCliLaunchHint
+} from './agent-config-form';
 import { LlmEndpointPanel } from './LlmEndpointPanel';
 import { SideChatConfigPanel } from './SideChatConfigPanel';
 import { OutputPluginsCenterPanel } from './output-plugins/OutputPluginsCenterPanel';
@@ -31,6 +42,117 @@ function ReadOnlyField({ label, value, mono = false, hint }: { label: string; va
   </div>;
 }
 
+/** 展示热重扫本机内置 CLI 的结果摘要（新增 / 更新 / 同 ID 自定义冲突 / daemon PATH 说明）。 */
+function RescanResultBanner({
+  result,
+  error,
+  onDismiss,
+  onSelectAgent
+}: {
+  result?: RescanAgentsResult;
+  error?: string;
+  onDismiss(): void;
+  onSelectAgent(id: string): void;
+}) {
+  const L = useBi();
+  if (error) {
+    return <div className="mb-3 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] leading-5 text-red-700">
+      <AlertTriangle size={13} className="mt-0.5 shrink-0"/>
+      <span className="min-w-0 flex-1">{error}</span>
+      <button type="button" onClick={onDismiss} aria-label={L("关闭提示", "Dismiss")} className="shrink-0 text-red-400 hover:text-red-700"><X size={13}/></button>
+    </div>;
+  }
+  if (!result) return null;
+  const hasAdded = result.added.length > 0;
+  const hasUpdated = result.updated.length > 0;
+  const hasConflicts = result.conflicts.length > 0;
+  const toneClass = hasConflicts
+    ? 'border-amber-200 bg-amber-50/80 text-amber-900'
+    : hasAdded || hasUpdated
+      ? 'border-emerald-200 bg-emerald-50/80 text-emerald-900'
+      : 'border-zinc-200 bg-zinc-50 text-zinc-700';
+
+  return <div data-testid="agents-rescan-banner" className={`mb-3 space-y-1.5 rounded-lg border px-3 py-2.5 text-[12px] leading-5 ${toneClass}`}>
+    <div className="flex items-start gap-2">
+      {hasConflicts
+        ? <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber-600"/>
+        : <CheckCircle2 size={13} className={`mt-0.5 shrink-0 ${hasAdded || hasUpdated ? 'text-emerald-600' : 'text-zinc-500'}`}/>}
+      <div className="min-w-0 flex-1 space-y-1">
+        <div>
+          {hasAdded || hasUpdated
+            ? L(
+                `扫描完成：${hasAdded ? `新增 ${result.added.length} 个内置 Agent（${result.added.map(a => a.name).join('、')}）` : ''}${hasAdded && hasUpdated ? '，' : ''}${hasUpdated ? `更新 ${result.updated.length} 个（${result.updated.map(a => a.name).join('、')}）` : ''}。`,
+                `Scan complete: ${hasAdded ? `added ${result.added.length} built-in Agent(s) (${result.added.map(a => a.name).join(', ')})` : ''}${hasAdded && hasUpdated ? ', ' : ''}${hasUpdated ? `updated ${result.updated.length} (${result.updated.map(a => a.name).join(', ')})` : ''}.`
+              )
+            : L("扫描完成：未发现新的内置 CLI。", "Scan complete: no new built-in CLIs found.")}
+        </div>
+        {hasAdded && <div className="flex flex-wrap gap-1.5 pt-0.5">
+          {result.added.map(agent => <button key={agent.id} type="button" onClick={() => onSelectAgent(agent.id)} className="inline-flex items-center gap-1 rounded-md border border-emerald-300/80 bg-white px-2 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-50">
+            <AgentIcon agentId={agent.id} agentName={agent.name} size={11}/>{agent.name}
+          </button>)}
+        </div>}
+        {hasConflicts && <ul className="space-y-1 pt-0.5 text-[11.5px] text-amber-800">
+          {result.conflicts.map(conflict => <li key={conflict.id}>• {conflict.reason}</li>)}
+        </ul>}
+        {!hasAdded && <p className="text-[11px] text-zinc-500">
+          {L(
+            "扫描依赖当前 daemon 进程的 PATH；若刚安装 CLI 并改过 shell PATH，请确认可执行文件位于标准 PATH 目录或重启 daemon 后再扫。",
+            "Scanning uses the running daemon's PATH. If you just updated shell PATH after installing a CLI, place it in a standard PATH directory or restart the daemon."
+          )}
+        </p>}
+      </div>
+      <button type="button" onClick={onDismiss} aria-label={L("关闭提示", "Dismiss")} className="shrink-0 opacity-60 hover:opacity-100"><X size={13}/></button>
+    </div>
+  </div>;
+}
+
+/** 自定义表单识别到已知内置 CLI（如裸 `agy` 漏填 `acp`）时的实时防坑提醒。 */
+function KnownCliHintBanner({
+  hint,
+  rescanning,
+  onRescan,
+  onApplySuggestion
+}: {
+  hint?: KnownCliLaunchHint;
+  rescanning: boolean;
+  onRescan(): void;
+  onApplySuggestion(patch: Partial<AgentFormDraft>): void;
+}) {
+  const L = useBi();
+  if (!hint) return null;
+  return <div data-testid="known-cli-launch-hint" className="rounded-lg border border-amber-200 bg-amber-50/80 px-3 py-2.5 text-[12px] leading-5 text-amber-900">
+    <div className="flex items-start gap-2">
+      <AlertTriangle size={13} className="mt-0.5 shrink-0 text-amber-600"/>
+      <div className="min-w-0 flex-1 space-y-2">
+        <p>{hint.message}</p>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={rescanning}
+            onClick={onRescan}
+            className="inline-flex h-7 items-center gap-1.5 rounded-md border border-amber-300 bg-white px-2.5 text-[11.5px] font-medium text-amber-900 hover:bg-amber-100/60 disabled:opacity-50"
+          >
+            {rescanning ? <Spinner size={11}/> : <Search size={11}/>}
+            {L("重新扫描本机 CLI", "Rescan local CLIs")}
+          </button>
+          {hint.suggestedArgs && <button
+            type="button"
+            onClick={() => onApplySuggestion({
+              ...(hint.suggestedCommand ? { command: hint.suggestedCommand } : {}),
+              args: hint.suggestedArgs
+            })}
+            className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-300 bg-amber-100/70 px-2.5 font-mono text-[11.5px] font-medium text-amber-950 hover:bg-amber-200/70"
+          >
+            {hint.suggestedCommand
+              ? L(`拆分为 ${hint.suggestedCommand} + ${hint.suggestedArgs}`, `Split to ${hint.suggestedCommand} + ${hint.suggestedArgs}`)
+              : L(`补全参数 ${hint.suggestedArgs}`, `Add args: ${hint.suggestedArgs}`)}
+          </button>}
+        </div>
+      </div>
+    </div>
+  </div>;
+}
+
 type SettingsTab = 'llm' | 'agents' | 'side-chat' | 'output-plugins';
 
 /**
@@ -47,6 +169,8 @@ export function AgentsManagePanel({ onClose, embedded = false }: { onClose?(): v
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [probeResult, setProbeResult] = useState<string>();
   const [probeOk, setProbeOk] = useState(false);
+  const [rescanResult, setRescanResult] = useState<RescanAgentsResult>();
+  const [rescanError, setRescanError] = useState<string>();
 
   const sorted = useMemo(() => {
     const list = agents.data ?? [];
@@ -63,6 +187,7 @@ export function AgentsManagePanel({ onClose, embedded = false }: { onClose?(): v
   const errors = useMemo(() => dirty ? validateDraft(draft) : [], [draft, dirty]);
   const errorByField = useMemo(() => new Map<FormError['field'], string>(errors.map(error => [error.field, error.message])), [errors]);
   const valid = canSave(draft);
+  const cliLaunchHint = useMemo(() => readOnly ? undefined : detectKnownCliLaunchHint(draft.command, draft.args), [readOnly, draft.command, draft.args]);
 
   const patch = (partial: Partial<AgentFormDraft>) => { setDraft(current => ({ ...current, ...partial })); setDirty(true); setProbeResult(undefined); };
   const resolveNewId = () => uniqueAgentId(draft.name, (agents.data ?? []).map(agent => agent.id));
@@ -117,6 +242,24 @@ export function AgentsManagePanel({ onClose, embedded = false }: { onClose?(): v
       void queryClient.invalidateQueries({ queryKey: ['agents'] });
     }
   });
+  const rescan = useMutation({
+    mutationFn: () => api.rescanAgents(),
+    onMutate: () => { setRescanError(undefined); },
+    onSuccess: data => {
+      setRescanResult(data);
+      setRescanError(undefined);
+      if (data.added.length === 1 && (isNew || !selectedId)) {
+        setIsNew(false);
+        setSelectedId(data.added[0]!.id);
+      }
+      void queryClient.invalidateQueries({ queryKey: ['agents-admin'] });
+      void queryClient.invalidateQueries({ queryKey: ['agents'] });
+    },
+    onError: error => {
+      setRescanResult(undefined);
+      setRescanError(error instanceof Error ? error.message : L("重新扫描失败", "Rescan failed"));
+    }
+  });
 
   const builtins = sorted.filter(agent => agent.builtin);
   const customs = sorted.filter(agent => !agent.builtin);
@@ -124,6 +267,7 @@ export function AgentsManagePanel({ onClose, embedded = false }: { onClose?(): v
   return <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
     <div className="flex min-h-0 flex-1 flex-col md:grid md:grid-cols-[200px_1fr] lg:grid-cols-[220px_1fr]">
       <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-zinc-100 bg-zinc-50/60 px-3 py-2 no-scrollbar md:hidden">
+        <button type="button" disabled={rescan.isPending} onClick={() => rescan.mutate()} data-testid="rescan-agents-mobile-btn" className="flex h-8 shrink-0 items-center gap-1 rounded-full border border-zinc-300 bg-white px-3 text-[12px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50">{rescan.isPending ? <Spinner size={12}/> : <Search size={12}/>}{L("重扫 CLI", "Rescan")}</button>
         <button type="button" onClick={() => { setIsNew(true); setSelectedId(null); }} className={`flex h-8 shrink-0 items-center gap-1 rounded-full border border-dashed px-3 text-[12px] font-medium transition-colors ${isNew ? 'border-zinc-900 bg-zinc-900 text-white' : 'border-zinc-300 bg-white text-zinc-600'}`}><Plus size={13}/>{L("自定义", "Custom")}</button>
         {sorted.map(agent => {
           const active = !isNew && selectedId === agent.id;
@@ -136,6 +280,7 @@ export function AgentsManagePanel({ onClose, embedded = false }: { onClose?(): v
         {agents.isLoading && <span className="flex shrink-0 items-center gap-1.5 px-2 text-[12px] text-zinc-400"><Spinner size={12}/>{L("读取中…", "Loading…")}</span>}
       </div>
       <div className="hidden overflow-y-auto border-r border-zinc-100 bg-zinc-50/60 p-2 md:block">
+        <button type="button" disabled={rescan.isPending} onClick={() => rescan.mutate()} data-testid="rescan-agents-btn" className="mb-1.5 flex h-9 w-full items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 text-[12px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50">{rescan.isPending ? <Spinner size={13}/> : <Search size={13}/>}{rescan.isPending ? L("扫描中…", "Scanning…") : L("重新扫描本机 CLI", "Rescan local CLIs")}</button>
         <button type="button" onClick={() => { setIsNew(true); setSelectedId(null); }} className={`mb-2 flex h-9 w-full items-center gap-2 rounded-lg border border-dashed border-zinc-300 px-3 text-[12px] font-medium ${isNew ? 'border-zinc-800 bg-zinc-900 text-white' : 'text-zinc-600 hover:bg-white'}`}><Plus size={14}/>{L("自定义 Agent", "Custom Agent")}</button>
         <AgentGroup label={L("内置", "Built-in")} agents={builtins} selectedId={isNew ? null : selectedId} onSelect={id => { setIsNew(false); setSelectedId(id); }}/>
         <AgentGroup label={L("自定义", "Custom")} agents={customs} selectedId={isNew ? null : selectedId} onSelect={id => { setIsNew(false); setSelectedId(id); }}/>
@@ -144,6 +289,7 @@ export function AgentsManagePanel({ onClose, embedded = false }: { onClose?(): v
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-4 sm:px-4 md:px-5">
         {agents.error && <div className="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-600 md:hidden">{agents.error instanceof Error ? agents.error.message : L("读取失败（会话链接无权打开 Agent 设置，请用 master 地址）", "Failed to load (session link cannot access Agent settings — use the admin console URL)")}</div>}
+        <RescanResultBanner result={rescanResult} error={rescanError} onDismiss={() => { setRescanResult(undefined); setRescanError(undefined); }} onSelectAgent={id => { setIsNew(false); setSelectedId(id); }}/>
         {(isNew || selected) ? <div className="space-y-4">
           {readOnly
             ? <>
@@ -151,13 +297,15 @@ export function AgentsManagePanel({ onClose, embedded = false }: { onClose?(): v
               <ReadOnlyField label={L("启动命令", "Command")} value={[selected!.command, ...(selected!.args ?? [])].join(' ')} mono/>
               <ReadOnlyField label={L("工作目录", "Workspace")} value={selected!.cwd} mono hint={L("跟随会话", "Follow Session")}/>
               {['codex', 'claude', 'cursor', 'antigravity', 'omp', 'opencode'].includes(selected!.id) && <AgentUsagePanel agentId={selected!.id}/>}
-              <p className="text-[12px] leading-5 text-zinc-400">{L("内置 Agent 的参数由扫描得出（命令、参数、协议、版本），不需要也不能在这里修改；升级客户端后会自动刷新。你只能停用或重新启用它。", "Built-in Agent parameters are auto-detected and refreshed after upgrades. You can disable or re-enable it here.")}</p>
+              <p className="text-[12px] leading-5 text-zinc-400">{L("内置 Agent 的参数由扫描得出（命令、参数、协议、版本），不需要也不能在这里修改；新安装或升级 CLI 后可点击「重新扫描本机 CLI」刷新。你只能停用或重新启用它。", "Built-in Agent parameters are auto-detected. Click \"Rescan local CLIs\" after installing or upgrading CLIs. You can disable or re-enable it here.")}</p>
             </>
             : <>
               <div><span className={labelClass}>{L("名称", "Name")}</span><Input size="large" className="mt-1 text-[12px]" value={draft.name} placeholder={L("例如 DeepSeek Harness", "e.g., DeepSeek Harness")} onChange={event => patch({ name: event.target.value })}/><FieldError message={errorByField.get('name')}/></div>
               <div><span className={labelClass}>{L("启动命令", "Command")}</span><Input size="large" className="mt-1 font-mono text-[12px]" value={draft.command} placeholder={L("例如 /usr/local/bin/dsh", "e.g., /usr/local/bin/dsh")} onChange={event => patch({ command: event.target.value })}/><FieldError message={errorByField.get('command')}/></div>
+              <div><span className={labelClass}>{L("启动参数（可选）", "Launch Args (Optional)")}</span><Input size="large" className="mt-1 font-mono text-[12px]" value={draft.args ?? ''} placeholder={L("例如 acp 或 --acp（留空则不传参数）", "e.g., acp or --acp (optional)")} onChange={event => patch({ args: event.target.value })}/></div>
+              <KnownCliHintBanner hint={cliLaunchHint} rescanning={rescan.isPending} onRescan={() => rescan.mutate()} onApplySuggestion={next => patch(next)}/>
               <div><span className={labelClass}>{L("工作目录（可选）", "Workspace (Optional)")}</span><Input size="large" className="mt-1 font-mono text-[12px]" value={draft.cwd} placeholder={L("留空跟随会话", "Leave blank to follow session")} onChange={event => patch({ cwd: event.target.value })}/></div>
-              <p className="text-[12px] leading-5 text-zinc-400">{L("协议、超时、参数、环境变量、模型等由 Agent 自己或运行时决定，不需要在这里配置。模型可在新建会话时选择。", "Protocol, timeouts, args, env vars, and models are discovered automatically by the runtime.")}</p>
+              <p className="text-[12px] leading-5 text-zinc-400">{L("若新安装了内置支持的 CLI（如 agy / claude / codex / gemini），请优先点击「重新扫描本机 CLI」自动发现。其余字段（协议、超时、环境变量、模型）由运行时自动管理。", "For built-in CLIs (e.g., agy / claude / codex / gemini), click \"Rescan local CLIs\" first. Protocol, timeouts, env vars, and models are managed automatically.")}</p>
             </>}
           {probeResult && <div className={`flex items-start gap-2 rounded-md border px-3 py-2 text-[12px] leading-5 ${probeOk ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-red-200 bg-red-50 text-red-700'}`}><AlertTriangle size={13} className="mt-0.5 shrink-0"/>{probeResult}</div>}
           {save.error && <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">{save.error instanceof Error ? save.error.message : L("保存失败", "Save failed")}</div>}
@@ -202,6 +350,8 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
   const [deleteConfirm, setDeleteConfirm] = useState(false);
   const [probeResult, setProbeResult] = useState<string>();
   const [probeOk, setProbeOk] = useState(false);
+  const [rescanResult, setRescanResult] = useState<RescanAgentsResult>();
+  const [rescanError, setRescanError] = useState<string>();
 
   const sorted = useMemo(() => {
     const list = agents.data ?? [];
@@ -222,6 +372,7 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
   const errors = useMemo(() => dirty ? validateDraft(draft) : [], [draft, dirty]);
   const errorByField = useMemo(() => new Map<FormError['field'], string>(errors.map(error => [error.field, error.message])), [errors]);
   const valid = canSave(draft);
+  const cliLaunchHint = useMemo(() => readOnly ? undefined : detectKnownCliLaunchHint(draft.command, draft.args), [readOnly, draft.command, draft.args]);
 
   const patch = (partial: Partial<AgentFormDraft>) => { setDraft(current => ({ ...current, ...partial })); setDirty(true); setProbeResult(undefined); };
 
@@ -283,6 +434,24 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
       void queryClient.invalidateQueries({ queryKey: ['agents'] });
     }
   });
+  const rescan = useMutation({
+    mutationFn: () => api.rescanAgents(),
+    onMutate: () => { setRescanError(undefined); },
+    onSuccess: data => {
+      setRescanResult(data);
+      setRescanError(undefined);
+      if (data.added.length === 1 && (isNew || !selectedId)) {
+        setIsNew(false);
+        setSelectedId(data.added[0]!.id);
+      }
+      void queryClient.invalidateQueries({ queryKey: ['agents-admin'] });
+      void queryClient.invalidateQueries({ queryKey: ['agents'] });
+    },
+    onError: error => {
+      setRescanResult(undefined);
+      setRescanError(error instanceof Error ? error.message : L("重新扫描失败", "Rescan failed"));
+    }
+  });
 
   function requestClose() {
     if ((dirty || save.isPending || toggleDisabled.isPending) && !closeConfirm) { setCloseConfirm(true); return; }
@@ -312,6 +481,7 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
         : <div className="flex min-h-0 flex-1 flex-col md:grid md:grid-cols-[220px_1fr]">
           {/* 移动端使用横向胶囊条切换 Agent，避免列表占满上半屏挤压表单；md 以上恢复左侧栏。 */}
           <div className="flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-zinc-100 bg-zinc-50/60 px-3 py-2 md:hidden">
+            <button type="button" disabled={rescan.isPending} onClick={() => rescan.mutate()} data-testid="rescan-agents-mobile-btn" className="flex h-8 shrink-0 items-center gap-1 rounded-full border border-zinc-300 bg-white px-3 text-[12px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50">{rescan.isPending ? <Spinner size={12}/> : <Search size={12}/>}{L("重扫 CLI", "Rescan")}</button>
             <button type="button" onClick={() => { setIsNew(true); setSelectedId(null); }} className={`flex h-8 shrink-0 items-center gap-1 rounded-full border border-dashed px-3 text-[12px] font-medium transition-colors ${isNew ? 'border-zinc-900 bg-zinc-900 text-white' : 'border-zinc-300 bg-white text-zinc-600'}`}><Plus size={13}/>{L("自定义", "Custom")}</button>
             {sorted.map(agent => {
               const active = !isNew && selectedId === agent.id;
@@ -324,6 +494,7 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
             {agents.isLoading && <span className="flex shrink-0 items-center gap-1.5 px-2 text-[12px] text-zinc-400"><Spinner size={12}/>{L("读取中…", "Loading…")}</span>}
           </div>
           <div className="hidden overflow-y-auto border-r border-zinc-100 bg-zinc-50/60 p-2 md:block">
+            <button type="button" disabled={rescan.isPending} onClick={() => rescan.mutate()} data-testid="rescan-agents-btn" className="mb-1.5 flex h-9 w-full items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 text-[12px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50">{rescan.isPending ? <Spinner size={13}/> : <Search size={13}/>}{rescan.isPending ? L("扫描中…", "Scanning…") : L("重新扫描本机 CLI", "Rescan local CLIs")}</button>
             <button type="button" onClick={() => { setIsNew(true); setSelectedId(null); }} className={`mb-2 flex h-9 w-full items-center gap-2 rounded-lg border border-dashed border-zinc-300 px-3 text-[12px] font-medium ${isNew ? 'border-zinc-800 bg-zinc-900 text-white' : 'text-zinc-600 hover:bg-white'}`}><Plus size={14}/>{L("自定义 Agent", "Custom Agent")}</button>
             <AgentGroup label={L("内置", "Built-in")} agents={builtins} selectedId={isNew ? null : selectedId} onSelect={id => { setIsNew(false); setSelectedId(id); }}/>
             <AgentGroup label={L("自定义", "Custom")} agents={customs} selectedId={isNew ? null : selectedId} onSelect={id => { setIsNew(false); setSelectedId(id); }}/>
@@ -332,6 +503,7 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
           </div>
           <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-4 sm:px-4 md:px-5">
             {agents.error && <div className="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-600 md:hidden">{agents.error instanceof Error ? agents.error.message : L("读取失败（会话链接无权打开 Agent 设置，请用 master 地址）", "Failed to load (session link cannot access Agent settings — use the admin console URL)")}</div>}
+            <RescanResultBanner result={rescanResult} error={rescanError} onDismiss={() => { setRescanResult(undefined); setRescanError(undefined); }} onSelectAgent={id => { setIsNew(false); setSelectedId(id); }}/>
             {(isNew || selected) ? <div className="space-y-4">
               {readOnly
                 ? <>
@@ -339,13 +511,15 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
                   <ReadOnlyField label={L("启动命令", "Command")} value={[selected!.command, ...(selected!.args ?? [])].join(' ')} mono/>
                   <ReadOnlyField label={L("工作目录", "Workspace")} value={selected!.cwd} mono hint={L("跟随会话", "Follow Session")}/>
                   {['codex', 'claude', 'cursor', 'antigravity', 'omp', 'opencode'].includes(selected!.id) && <AgentUsagePanel agentId={selected!.id}/>}
-                  <p className="text-[12px] leading-5 text-zinc-400">{L("内置 Agent 的参数由扫描得出（命令、参数、协议、版本），不需要也不能在这里修改；升级客户端后会自动刷新。你只能停用或重新启用它。", "Built-in Agent parameters are auto-detected and refreshed after upgrades. You can disable or re-enable it here.")}</p>
+                  <p className="text-[12px] leading-5 text-zinc-400">{L("内置 Agent 的参数由扫描得出（命令、参数、协议、版本），不需要也不能在这里修改；新安装或升级 CLI 后可点击「重新扫描本机 CLI」刷新。你只能停用或重新启用它。", "Built-in Agent parameters are auto-detected. Click \"Rescan local CLIs\" after installing or upgrading CLIs. You can disable or re-enable it here.")}</p>
                 </>
                 : <>
                   <div><span className={labelClass}>{L("名称", "Name")}</span><Input size="large" className="mt-1 text-[12px]" value={draft.name} placeholder={L("例如 DeepSeek Harness", "e.g., DeepSeek Harness")} onChange={event => patch({ name: event.target.value })}/><FieldError message={errorByField.get('name')}/></div>
                   <div><span className={labelClass}>{L("启动命令", "Command")}</span><Input size="large" className="mt-1 font-mono text-[12px]" value={draft.command} placeholder={L("例如 /usr/local/bin/dsh", "e.g., /usr/local/bin/dsh")} onChange={event => patch({ command: event.target.value })}/><FieldError message={errorByField.get('command')}/></div>
+                  <div><span className={labelClass}>{L("启动参数（可选）", "Launch Args (Optional)")}</span><Input size="large" className="mt-1 font-mono text-[12px]" value={draft.args ?? ''} placeholder={L("例如 acp 或 --acp（留空则不传参数）", "e.g., acp or --acp (optional)")} onChange={event => patch({ args: event.target.value })}/></div>
+                  <KnownCliHintBanner hint={cliLaunchHint} rescanning={rescan.isPending} onRescan={() => rescan.mutate()} onApplySuggestion={next => patch(next)}/>
                   <div><span className={labelClass}>{L("工作目录（可选）", "Workspace (Optional)")}</span><Input size="large" className="mt-1 font-mono text-[12px]" value={draft.cwd} placeholder={L("留空跟随会话", "Leave blank to follow session")} onChange={event => patch({ cwd: event.target.value })}/></div>
-                  <p className="text-[12px] leading-5 text-zinc-400">{L("协议、超时、参数、环境变量、模型等由 Agent 自己或运行时决定，不需要在这里配置。模型可在新建会话时选择。", "Protocol, timeouts, args, env vars, and models are discovered automatically by the runtime.")}</p>
+                  <p className="text-[12px] leading-5 text-zinc-400">{L("若新安装了内置支持的 CLI（如 agy / claude / codex / gemini），请优先点击「重新扫描本机 CLI」自动发现。其余字段（协议、超时、环境变量、模型）由运行时自动管理。", "For built-in CLIs (e.g., agy / claude / codex / gemini), click \"Rescan local CLIs\" first. Protocol, timeouts, env vars, and models are managed automatically.")}</p>
                 </>}
               {probeResult && <div className={`flex items-start gap-2 rounded-md border px-3 py-2 text-[12px] leading-5 ${probeOk ? 'border-emerald-200 bg-emerald-50 text-emerald-800' : 'border-red-200 bg-red-50 text-red-700'}`}><AlertTriangle size={13} className="mt-0.5 shrink-0"/>{probeResult}</div>}
               {save.error && <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">{save.error instanceof Error ? save.error.message : L("保存失败", "Save failed")}</div>}

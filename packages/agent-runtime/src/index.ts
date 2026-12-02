@@ -56,6 +56,20 @@ export function selectProtocol(probes: ProbeMatrix): 'acp' | 'jsonl' | 'pipe' | 
  * 用户在面板对内置 agent 的编辑重启不丢；version 永远用新探测值；
  * disabled 以库内为准（删内置 = 置 disabled，重启不复活）；permissionMode 固定完全访问。
  */
+export interface RescanBuiltinAgentConflict {
+  id: string;
+  builtinName: string;
+  existingName: string;
+  reason: string;
+}
+
+export interface RescanBuiltinAgentsResult {
+  agents: AgentConfig[];
+  added: AgentConfig[];
+  updated: AgentConfig[];
+  conflicts: RescanBuiltinAgentConflict[];
+}
+
 export function mergeDiscoveredAgent(stored: AgentConfig | undefined, discovered: AgentConfig): AgentConfig {
   if (!stored) return { ...discovered, permissionMode: 'full-trust', disabled: discovered.disabled ?? false };
   return { ...discovered, ...stored, version: discovered.version, permissionMode: 'full-trust', builtin: true, disabled: stored.disabled ?? false };
@@ -630,6 +644,55 @@ export class AgentDockRuntime {
   async listAgents(includeDisabled = false) {
     const agents = await this.repos.agents.list();
     return includeDisabled ? agents : agents.filter(agent => !agent.disabled);
+  }
+  /**
+   * 运行中热重扫内置 Agent（幂等）：
+   * - 新发现的内置 CLI 自动以 `builtin: true` 写入数据库；
+   * - 已有内置项复用 mergeDiscoveredAgent 刷新版本等发现字段，保留 disabled 与既有编辑；
+   * - 若同 ID 已被用户自建为自定义 Agent（`builtin: false`），绝不静默覆盖，而是写入 `conflicts` 明示；
+   * - 不删除未在本次扫描中出现的既有项，避免临时 PATH 波动影响运行中会话。
+   */
+  async rescanBuiltinAgents(discovered: AgentConfig[]): Promise<RescanBuiltinAgentsResult> {
+    const existingRows = await this.repos.agents.list();
+    const storedById = new Map(existingRows.map(row => [row.id, row]));
+    const added: AgentConfig[] = [];
+    const updated: AgentConfig[] = [];
+    const conflicts: RescanBuiltinAgentConflict[] = [];
+
+    for (const candidate of discovered) {
+      const existing = storedById.get(candidate.id);
+      if (!existing) {
+        const merged = mergeDiscoveredAgent(undefined, candidate);
+        await this.repos.agents.save(merged);
+        storedById.set(merged.id, merged);
+        added.push(merged);
+        continue;
+      }
+      if (!existing.builtin) {
+        conflicts.push({
+          id: candidate.id,
+          builtinName: candidate.name,
+          existingName: existing.name,
+          reason: `已存在同 ID 的自定义 Agent「${existing.name}」（${existing.id}），已保留未覆盖；如需切换为内置「${candidate.name}」，请先删除该自定义项后再重新扫描。`
+        });
+        continue;
+      }
+      const merged = mergeDiscoveredAgent(existing, candidate);
+      const changed = merged.version !== existing.version
+        || merged.command !== existing.command
+        || JSON.stringify(merged.args ?? []) !== JSON.stringify(existing.args ?? [])
+        || merged.idleTimeoutMs !== existing.idleTimeoutMs
+        || merged.authErrorPattern !== existing.authErrorPattern
+        || merged.permissionMode !== existing.permissionMode;
+      if (changed) {
+        await this.repos.agents.save(merged);
+        storedById.set(merged.id, merged);
+        updated.push(merged);
+      }
+    }
+
+    const agents = await this.listAgents(true);
+    return { agents, added, updated, conflicts };
   }
   /** 面板创建自定义 agent：id 冲突 409，内置 id 禁止占用。 */
   async createAgent(input: unknown): Promise<AgentConfig> {

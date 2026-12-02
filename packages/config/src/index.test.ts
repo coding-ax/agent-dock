@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { builtinAgents, discoverBuiltinAgents, loadConfig } from './index.js';
+import { builtinAgents, discoverBuiltinAgents, loadConfig, resetBuiltinAgentsCache } from './index.js';
 
 describe('built-in Agent discovery', () => {
   it('discovers Antigravity through the agy ACP launcher', () => {
@@ -28,6 +28,30 @@ describe('built-in Agent discovery', () => {
       [{ id: 'antigravity', argv: ['agy_acp_server.par'] }],
       { commandExists: () => false }
     )).toEqual([]);
+  });
+
+  it('refreshes cached built-in agents when refresh=true (#33)', () => {
+    try {
+      let agyInstalled = false;
+      const deps = {
+        commandExists: (command: string) => command === 'codex' || (agyInstalled && (command === 'agy' || command.endsWith('/agy'))),
+        cliVersion: () => '1.0.0'
+      };
+      const first = builtinAgents('/tmp/p1', { refresh: true, dependencies: deps });
+      expect(first.some(a => a.id === 'antigravity')).toBe(false);
+
+      // 不带 refresh 且不传 dependencies 时继续命中缓存
+      agyInstalled = true;
+      const cached = builtinAgents('/tmp/p1');
+      expect(cached.some(a => a.id === 'antigravity')).toBe(false);
+
+      // 带 refresh=true 重新探测即可发现新安装的 agy
+      const refreshed = builtinAgents('/tmp/p1', { refresh: true, dependencies: deps });
+      expect(refreshed.some(a => a.id === 'antigravity')).toBe(true);
+      expect(builtinAgents('/tmp/p2').find(a => a.id === 'antigravity')?.cwd).toBe('/tmp/p2');
+    } finally {
+      resetBuiltinAgentsCache();
+    }
   });
 });
 

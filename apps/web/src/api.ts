@@ -976,6 +976,20 @@ const buildQuotaQuery = (params: UsageQuotaParams) => {
   if (params.refresh) qs.set('refresh', '1');
   return `?${qs.toString()}`;
 };
+export interface RescanAgentConflict {
+  id: string;
+  builtinName: string;
+  existingName: string;
+  reason: string;
+}
+
+export interface RescanAgentsResult {
+  agents: Agent[];
+  added: Agent[];
+  updated: Agent[];
+  conflicts: RescanAgentConflict[];
+}
+
 export const api = {
   codexUsage: (refresh = false) => json<CodexUsage>(`/api/codex/usage${refresh ? '?refresh=1' : ''}`, undefined, true),
   claudeUsage: (refresh = false) => json<AgentUsage>(`/api/claude/usage${refresh ? '?refresh=1' : ''}`, undefined, true),
@@ -986,6 +1000,7 @@ export const api = {
   usageBreakdown: (groupBy: UsageBreakdownGroup, params?: UsageQueryParams) => json<UsageBreakdown>(`/api/usage/breakdown${buildUsageQuery(params, { groupBy })}`, undefined, true),
   sessionUsage: (sessionId: string) => json<SessionUsageDetail>(`/api/sessions/${encodeURIComponent(sessionId)}/usage`, undefined, true),
   agents: (includeDisabled = false) => json<Agent[]>(`/api/agents${includeDisabled ? '?includeDisabled=1' : ''}`),
+  rescanAgents: () => json<RescanAgentsResult>('/api/agents/rescan', { method: 'POST' }, true),
   createAgent: (body: unknown) => json<Agent>('/api/agents', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   updateAgent: (id: string, body: unknown) => json<Agent>(`/api/agents/${encodeURIComponent(id)}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   deleteAgent: (id: string) => json<{ disabled: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),

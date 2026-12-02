@@ -1,14 +1,25 @@
 import { describe, expect, it } from 'vitest';
-import { agentToDraft, canSave, draftToPayload, nameToId, newAgentDraft, uniqueAgentId, validateDraft } from './agent-config-form.js';
+import {
+  agentToDraft,
+  canSave,
+  detectKnownCliLaunchHint,
+  draftToPayload,
+  formatAgentArgs,
+  nameToId,
+  newAgentDraft,
+  parseAgentArgs,
+  uniqueAgentId,
+  validateDraft
+} from './agent-config-form.js';
 
 describe('agentToDraft / newAgentDraft', () => {
-  it('空模板三项都为空', () => {
-    expect(newAgentDraft()).toEqual({ name: '', command: '', cwd: '' });
+  it('空模板四项都为空', () => {
+    expect(newAgentDraft()).toEqual({ name: '', command: '', args: '', cwd: '' });
   });
 
-  it('只回填仍然可编辑的三个字段', () => {
-    const draft = agentToDraft({ id: 'x', name: 'X', command: '/bin/x', cwd: '/tmp/work', args: ['-v'], protocol: 'acp', env: { A: '1' }, permissionMode: 'full-trust', timeout: 42, capabilities: { pause: true, resume: false }, builtin: true, extraModels: ['m1'] });
-    expect(draft).toEqual({ name: 'X', command: '/bin/x', cwd: '/tmp/work' });
+  it('回填可编辑的四个字段（含启动参数）', () => {
+    const draft = agentToDraft({ id: 'x', name: 'X', command: '/bin/x', cwd: '/tmp/work', args: ['acp', '--flag', 'a b'], protocol: 'acp', env: { A: '1' }, permissionMode: 'full-trust', timeout: 42, capabilities: { pause: true, resume: false }, builtin: true, extraModels: ['m1'] });
+    expect(draft).toEqual({ name: 'X', command: '/bin/x', args: 'acp --flag "a b"', cwd: '/tmp/work' });
   });
 });
 
@@ -76,11 +87,47 @@ describe('draftToPayload', () => {
     expect(draftToPayload({ name: 'B', command: 'b', cwd: ' /tmp/w ' })).toEqual({ name: 'B', command: 'b', cwd: '/tmp/w' });
   });
 
-  it('不再下发已从表单移除的字段', () => {
-    const payload = draftToPayload({ name: 'B', command: 'b', cwd: '' }) as any;
-    // 这些字段现在一律走服务端 schema 的默认值。
+  it('不再下发已从表单移除的字段；args 留空时省略，填写时按数组下发', () => {
+    const payload = draftToPayload({ name: 'B', command: 'b', args: '   ', cwd: '' }) as any;
+    // 未填 args 时省略该键，走服务端 schema 默认值。
     for (const key of ['args', 'protocol', 'env', 'systemPrompt', 'timeout', 'permissionMode', 'extraModels', 'model', 'reasoningEffort', 'capabilities']) {
       expect(key in payload).toBe(false);
     }
+
+    const withArgs = draftToPayload({ name: 'Agy', command: 'agy', args: 'acp --profile "my work"', cwd: '' });
+    expect(withArgs).toEqual({ name: 'Agy', command: 'agy', args: ['acp', '--profile', 'my work'] });
+  });
+});
+
+describe('parseAgentArgs / formatAgentArgs & 已知内置 CLI 引导（#33）', () => {
+  it('按空白与引号往返解析启动参数', () => {
+    expect(parseAgentArgs('')).toEqual([]);
+    expect(parseAgentArgs('acp --model "sonnet 4" --flag \'x y\'')).toEqual(['acp', '--model', 'sonnet 4', '--flag', 'x y']);
+    expect(formatAgentArgs(['acp', '--dir', '/my dir'])).toBe('acp --dir "/my dir"');
+  });
+
+  it('识别裸 agy / gemini / 整行粘贴命令并给出重扫与一键补全参数建议', () => {
+    const bareAgy = detectKnownCliLaunchHint('/opt/homebrew/bin/agy', '');
+    expect(bareAgy).toMatchObject({ builtinId: 'antigravity', suggestedArgs: 'acp' });
+    expect(bareAgy?.message).toContain('重新扫描本机 CLI');
+
+    // 已补全 acp 后不再告警
+    expect(detectKnownCliLaunchHint('agy', 'acp')).toBeUndefined();
+
+    // 整行把参数粘进启动命令时给出拆分建议
+    const pasted = detectKnownCliLaunchHint('agy acp', '');
+    expect(pasted).toMatchObject({ builtinId: 'antigravity', suggestedCommand: 'agy', suggestedArgs: 'acp' });
+
+    // gemini 缺少 --acp 时提示补全 --acp；已有 --experimental-acp 时放行
+    expect(detectKnownCliLaunchHint('gemini', '')).toMatchObject({ builtinId: 'gemini', suggestedArgs: '--acp' });
+    expect(detectKnownCliLaunchHint('gemini', '--experimental-acp')).toBeUndefined();
+
+    // claude / codex 依赖内置桥接，不给裸参数建议，强制引导重扫
+    const claudeHint = detectKnownCliLaunchHint('claude', '');
+    expect(claudeHint?.builtinId).toBe('claude');
+    expect(claudeHint?.suggestedArgs).toBeUndefined();
+
+    // 未知自定义 CLI 不误报
+    expect(detectKnownCliLaunchHint('/usr/local/bin/my-custom-agent', '')).toBeUndefined();
   });
 });

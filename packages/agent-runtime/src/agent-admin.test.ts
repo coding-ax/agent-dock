@@ -80,4 +80,72 @@ describe('agent admin CRUD', () => {
     await expect(rt.start({ agentId: 'claude' })).rejects.toMatchObject({ code: 'AGENT_DISABLED' });
     repos.close();
   });
+
+  it('rescanBuiltinAgents 幂等新增内置 Agent、刷新版本且保留停用与自定义项，不静默覆盖同 ID 自定义项 (#33)', async () => {
+    const { repos, rt } = runtime();
+    const antigravity: AgentConfig = {
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      command: '/opt/homebrew/bin/agy',
+      args: ['acp'],
+      protocol: 'acp',
+      env: {},
+      permissionMode: 'full-trust',
+      timeout: 600,
+      capabilities: { pause: false, resume: true },
+      builtin: true,
+      version: '1.5.17'
+    };
+    const kimi: AgentConfig = {
+      id: 'kimi',
+      name: 'Kimi',
+      command: 'kimi',
+      args: ['acp'],
+      protocol: 'acp',
+      env: {},
+      permissionMode: 'full-trust',
+      timeout: 600,
+      capabilities: { pause: false, resume: true },
+      builtin: true,
+      version: '0.9.0'
+    };
+
+    await rt.initialize([{ ...baseAgent, version: '1.0' }]);
+    await rt.deleteAgent('claude'); // 停用内置 claude
+    await rt.createAgent({ id: 'kimi', name: 'My Custom Kimi', command: '/usr/local/bin/kimi-custom', args: ['--custom'] });
+
+    // 首次热重扫：发现新安装的 antigravity、刷新 claude 版本但保持停用、报告 kimi 自定义冲突且不覆盖
+    const first = await rt.rescanBuiltinAgents([
+      { ...baseAgent, version: '2.0' },
+      antigravity,
+      kimi
+    ]);
+    expect(first.added.map(a => a.id)).toEqual(['antigravity']);
+    expect(first.updated.map(a => a.id)).toEqual(['claude']);
+    expect(first.conflicts).toHaveLength(1);
+    expect(first.conflicts[0]).toMatchObject({
+      id: 'kimi',
+      builtinName: 'Kimi',
+      existingName: 'My Custom Kimi'
+    });
+
+    // 验证数据库状态
+    const savedAgy = await repos.agents.get('antigravity');
+    expect(savedAgy).toMatchObject({ id: 'antigravity', builtin: true, disabled: false, args: ['acp'] });
+    const savedClaude = await repos.agents.get('claude');
+    expect(savedClaude).toMatchObject({ id: 'claude', version: '2.0', disabled: true });
+    const savedKimi = await repos.agents.get('kimi');
+    expect(savedKimi).toMatchObject({ id: 'kimi', name: 'My Custom Kimi', builtin: false, command: '/usr/local/bin/kimi-custom' });
+
+    // 幂等二次扫描：无重复新增或更新
+    const second = await rt.rescanBuiltinAgents([
+      { ...baseAgent, version: '2.0' },
+      antigravity,
+      kimi
+    ]);
+    expect(second.added).toEqual([]);
+    expect(second.updated).toEqual([]);
+    expect(second.conflicts).toHaveLength(1);
+    repos.close();
+  });
 });

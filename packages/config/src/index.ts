@@ -65,6 +65,16 @@ export interface BuiltinAgentDiscoveryDependencies {
   cliVersion?: (command: string, prefixArgs?: string[]) => string | undefined;
 }
 
+export interface BuiltinAgentsOptions {
+  /** 设为 true 时绕过进程级缓存，按当前 daemon 进程的 PATH 重新探测已安装的内置 CLI。 */
+  refresh?: boolean;
+  dependencies?: BuiltinAgentDiscoveryDependencies;
+}
+
+export function resetBuiltinAgentsCache(): void {
+  scannedBuiltinAgents = undefined;
+}
+
 export function discoverBuiltinAgents(
   entries = listAcpxBuiltinAgents(),
   dependencies: BuiltinAgentDiscoveryDependencies = {}
@@ -95,8 +105,19 @@ export function discoverBuiltinAgents(
   });
 }
 
-const scanBuiltinAgents = () => scannedBuiltinAgents ??= discoverBuiltinAgents();
-export const builtinAgents = (cwd = process.cwd()): AgentConfig[] => scanBuiltinAgents().map(agent => ({ ...agent, cwd }));
+const scanBuiltinAgents = (options: BuiltinAgentsOptions = {}) => {
+  if (options.dependencies) {
+    const discovered = discoverBuiltinAgents(undefined, options.dependencies);
+    if (options.refresh) scannedBuiltinAgents = discovered;
+    return discovered;
+  }
+  if (options.refresh || !scannedBuiltinAgents) {
+    scannedBuiltinAgents = discoverBuiltinAgents();
+  }
+  return scannedBuiltinAgents;
+};
+export const builtinAgents = (cwd = process.cwd(), options: BuiltinAgentsOptions = {}): AgentConfig[] =>
+  scanBuiltinAgents(options).map(agent => ({ ...agent, cwd }));
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
   const extra = env.AGENTDOCK_AGENTS_JSON ? JSON.parse(env.AGENTDOCK_AGENTS_JSON) : [];

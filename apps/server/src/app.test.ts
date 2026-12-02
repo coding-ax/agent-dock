@@ -865,6 +865,57 @@ describe('agent enable/disable route', () => {
     }
     expect(runtime.setAgentDisabled).not.toHaveBeenCalled();
   });
+
+  it('rescans newly installed built-in CLIs via POST /api/agents/rescan and restricts it to master tokens (#33)', async () => {
+    const discovered = [{
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      command: '/opt/homebrew/bin/agy',
+      args: ['acp'],
+      protocol: 'acp' as const,
+      env: {},
+      permissionMode: 'full-trust' as const,
+      timeout: 600,
+      capabilities: { pause: false, resume: true },
+      builtin: true,
+      version: '1.5.17'
+    }];
+    const rescanBuiltinAgents = vi.fn(async (items: typeof discovered) => ({
+      agents: items,
+      added: items,
+      updated: [],
+      conflicts: []
+    }));
+    const secret = 'rescan-gate-secret-0123456789abcdef';
+    const app = await buildApp(
+      { listAgents: vi.fn(async () => []), rescanBuiltinAgents } as any,
+      {
+        discoverBuiltinAgents: () => discovered,
+        webAuth: { enabled: true, secret }
+      }
+    );
+    apps.push(app);
+
+    const { issueMasterToken, issueSessionToken } = await import('./web-access.js');
+    const remote = { remoteAddress: '192.168.1.9', headers: { host: '192.168.1.9:4310' } };
+
+    // 会话级 token 无权触发热重扫
+    const sessionToken = issueSessionToken('ses_x', secret);
+    const forbidden = await app.inject({ method: 'POST', url: `/api/agents/rescan?t=${sessionToken}`, ...remote });
+    expect(forbidden.statusCode).toBe(403);
+    expect(rescanBuiltinAgents).not.toHaveBeenCalled();
+
+    // master token 允许触发热重扫并返回扫描摘要
+    const masterToken = issueMasterToken(secret);
+    const ok = await app.inject({ method: 'POST', url: `/api/agents/rescan?t=${masterToken}`, ...remote });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({
+      added: [{ id: 'antigravity', command: '/opt/homebrew/bin/agy', args: ['acp'] }],
+      updated: [],
+      conflicts: []
+    });
+    expect(rescanBuiltinAgents).toHaveBeenCalledWith(discovered);
+  });
 });
 
 describe('web access gate', () => {
