@@ -1,6 +1,17 @@
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { userInfo } from 'node:os';
 import { percent, resetSeconds, unavailableUsage, type AgentUsage, type AgentUsageWindow } from './agent-usage.js';
+
+/** 单次调用 `agy` 查询额度的同步超时上限（原 15s 会把页面首屏/切换卡住过久）。 */
+export const ANTIGRAVITY_USAGE_TIMEOUT_MS = 4_500;
+/** 成功结果的内存新鲜期（5 分钟内直接命中缓存，不重复拉起 CLI）。 */
+export const ANTIGRAVITY_CACHE_FRESH_MS = 5 * 60_000;
+/** 失败/不可用结果的负缓存时间（2 分钟内避免高频重探引发风暴）。 */
+export const ANTIGRAVITY_CACHE_NEGATIVE_MS = 2 * 60_000;
+/** 陈旧可用快照的 SWR 宽限期（30 分钟内立即返回旧值并后台单飞刷新）。 */
+export const ANTIGRAVITY_CACHE_STALE_MS = 30 * 60_000;
+/** `SIGTERM` 后升级 `SIGKILL` 清理进程组的宽限期。 */
+export const ANTIGRAVITY_KILL_GRACE_MS = 400;
 
 export type AntigravityUsageBucket = {
   id?: string;
@@ -35,8 +46,29 @@ export type AntigravityUsagePayload = {
   };
 };
 
-type ExecOptions = { timeout: number; maxBuffer: number; windowsHide: boolean; env: NodeJS.ProcessEnv };
+type ExecOptions = {
+  timeout: number;
+  maxBuffer: number;
+  windowsHide: boolean;
+  env: NodeJS.ProcessEnv;
+  killGraceMs?: number;
+};
 type ExecRunner = (command: string, args: string[], options: ExecOptions) => Promise<{ stdout: string; stderr: string }>;
+
+export interface ReadAntigravityUsageOptions {
+  timeoutMs?: number;
+  killGraceMs?: number;
+  candidates?: string[];
+  env?: NodeJS.ProcessEnv;
+}
+
+export interface GetAntigravityUsageOptions {
+  reader?: () => Promise<AgentUsage>;
+  now?: () => number;
+  freshTtlMs?: number;
+  negativeTtlMs?: number;
+  staleTtlMs?: number;
+}
 
 const SOURCE = 'Antigravity CLI';
 const AUTH_ERROR_RE = /unauthenticated|authentication required|authentication failed|not logged in|please log in|sign in|\b401\b/i;
@@ -120,18 +152,78 @@ function parseJsonOutput(stdout: string): AntigravityUsagePayload | undefined {
   }
 }
 
-function spawnAntigravity(command: string, args: string[], options: ExecOptions): Promise<{ stdout: string; stderr: string }> {
+function signalProcessGroup(pid: number, signal: NodeJS.Signals | 0): boolean {
+  try {
+    process.kill(-pid, signal);
+    return true;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === 'ESRCH') return false;
+    return false;
+  }
+}
+
+/**
+ * 终止子进程及其整个 POSIX 进程组：
+ * 1) 先向 `-pid` 发 `SIGTERM`（失败时退回 `child.kill('SIGTERM')`）；
+ * 2) 若宽限期后进程组仍有残余子/孙进程，升级 `SIGKILL` 彻底兜底，杜绝孤儿 CLI 进程残留。
+ */
+export function terminateAntigravityProcessTree(child: ChildProcess | undefined, graceMs = ANTIGRAVITY_KILL_GRACE_MS): void {
+  if (!child) return;
+  const pid = child.pid;
+  const isPosix = process.platform !== 'win32';
+
+  if (isPosix && typeof pid === 'number' && pid > 0) {
+    const signaledGroup = signalProcessGroup(pid, 'SIGTERM');
+    if (!signaledGroup && !child.killed) {
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+    }
+    const forceKill = setTimeout(() => {
+      const killedGroup = signalProcessGroup(pid, 'SIGKILL');
+      if (!killedGroup && child.exitCode === null && child.signalCode === null) {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      }
+    }, Math.max(20, graceMs));
+    forceKill.unref();
+
+    // 若直接子进程已退出且整个进程组也无残余成员，立刻清理定时器。
+    child.once('close', () => {
+      if (!signalProcessGroup(pid, 0)) clearTimeout(forceKill);
+    });
+    return;
+  }
+
+  try { child.kill('SIGTERM'); } catch { /* ignore */ }
+  const forceKill = setTimeout(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill('SIGKILL'); } catch { /* ignore */ }
+    }
+  }, Math.max(20, graceMs));
+  forceKill.unref();
+  child.once('close', () => clearTimeout(forceKill));
+}
+
+export function spawnAntigravity(command: string, args: string[], options: ExecOptions): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     let settled = false;
+    let terminated = false;
     let stdout = '';
     let stderr = '';
-    let child: ReturnType<typeof spawn>;
+    let child: ChildProcess | undefined;
+
+    const killTreeOnce = () => {
+      if (terminated) return;
+      terminated = true;
+      terminateAntigravityProcessTree(child, options.killGraceMs ?? ANTIGRAVITY_KILL_GRACE_MS);
+    };
 
     const finish = (err?: NodeJS.ErrnoException & { killed?: boolean; stdout?: string; stderr?: string }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (err) {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
         err.stdout = stdout;
         err.stderr = stderr;
         reject(err);
@@ -141,7 +233,7 @@ function spawnAntigravity(command: string, args: string[], options: ExecOptions)
     };
 
     const timer = setTimeout(() => {
-      child?.kill();
+      killTreeOnce();
       const err = new Error('Antigravity CLI timed out') as NodeJS.ErrnoException & { killed?: boolean };
       err.killed = true;
       err.code = 'ETIMEDOUT';
@@ -150,7 +242,13 @@ function spawnAntigravity(command: string, args: string[], options: ExecOptions)
     timer.unref();
 
     try {
-      child = spawn(command, args, { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: options.windowsHide, env: options.env });
+      child = spawn(command, args, {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        // POSIX 下放入独立进程组，超时/中止时按 `-pid` 一次性回收整棵子进程树。
+        detached: process.platform !== 'win32',
+        windowsHide: options.windowsHide,
+        env: options.env
+      });
     } catch (error) {
       finish(error as NodeJS.ErrnoException);
       return;
@@ -160,7 +258,7 @@ function spawnAntigravity(command: string, args: string[], options: ExecOptions)
     child.stdout?.on('data', (chunk: Buffer) => {
       stdout += chunk.toString('utf8');
       if (stdout.length > options.maxBuffer) {
-        child.kill();
+        killTreeOnce();
         finish(new Error('Antigravity CLI output exceeded buffer limit'));
       }
     });
@@ -168,7 +266,7 @@ function spawnAntigravity(command: string, args: string[], options: ExecOptions)
       stderr += chunk.toString('utf8');
       // 未登录时 agy 会打印 OAuth 提示并等待 60s，命中鉴权提示后立即中止避免无谓阻塞。
       if (AUTH_ERROR_RE.test(stderr)) {
-        child.kill();
+        killTreeOnce();
         finish(new Error('Authentication required'));
         return;
       }
@@ -231,19 +329,29 @@ export function normalizeAntigravityUsage(raw: AntigravityUsagePayload, checkedA
   return { status: 'available', ...(plan ? { plan } : {}), windows, source: SOURCE, checkedAt };
 }
 
-export async function readAntigravityUsage(runner: ExecRunner = spawnAntigravity): Promise<AgentUsage> {
+export async function readAntigravityUsage(
+  runner: ExecRunner = spawnAntigravity,
+  options: ReadAntigravityUsageOptions = {}
+): Promise<AgentUsage> {
   const configured = process.env.AGY_PATH?.trim();
-  const candidates = configured ? [configured] : ['agy', 'antigravity'];
+  const candidates = options.candidates?.length
+    ? options.candidates
+    : configured
+      ? [configured]
+      : ['agy', 'antigravity'];
 
-  const env = antigravitySpawnEnv();
+  const env = options.env ?? antigravitySpawnEnv();
+  const timeout = options.timeoutMs ?? ANTIGRAVITY_USAGE_TIMEOUT_MS;
+  const killGraceMs = options.killGraceMs ?? ANTIGRAVITY_KILL_GRACE_MS;
 
   for (const command of candidates) {
     try {
       const { stdout } = await runner(command, ['-p', '/usage', '--output-format', 'json'], {
-        timeout: 15_000,
+        timeout,
         maxBuffer: 256 * 1024,
         windowsHide: true,
-        env
+        env,
+        killGraceMs
       });
       const parsed = parseJsonOutput(stdout);
       if (!parsed) return unavailableUsage('Antigravity CLI 返回了无效数据。', SOURCE);
@@ -270,10 +378,65 @@ export async function readAntigravityUsage(runner: ExecRunner = spawnAntigravity
 }
 
 let cached: AgentUsage | undefined;
+let lastAvailable: AgentUsage | undefined;
 let inFlight: Promise<AgentUsage> | undefined;
 
-export async function getAntigravityUsage(refresh = false): Promise<AgentUsage> {
-  if (!refresh && cached && Date.now() - cached.checkedAt < 60_000) return cached;
-  if (!inFlight) inFlight = readAntigravityUsage().then(result => { cached = result; return result; }).finally(() => { inFlight = undefined; });
-  return inFlight;
+export function resetAntigravityUsageCache(): void {
+  cached = undefined;
+  lastAvailable = undefined;
+  inFlight = undefined;
+}
+
+/**
+ * 读取 Antigravity 账号额度（带单飞去重 + SWR 缓存）：
+ * - 成功快照 5 分钟新鲜期内直接返回；
+ * - 失败/不可用快照 2 分钟负缓存，避免故障期间重复拉起 CLI；
+ * - 非强制刷新且存在 30 分钟内的历史可用快照时，立即返回 `stale: true` 快照并在后台单飞刷新；
+ * - 强制刷新（`refresh=true`）或无可用缓存时同步等待单飞任务完成。
+ */
+export async function getAntigravityUsage(
+  refresh = false,
+  options: GetAntigravityUsageOptions = {}
+): Promise<AgentUsage> {
+  const now = options.now ?? Date.now;
+  const freshTtlMs = options.freshTtlMs ?? ANTIGRAVITY_CACHE_FRESH_MS;
+  const negativeTtlMs = options.negativeTtlMs ?? ANTIGRAVITY_CACHE_NEGATIVE_MS;
+  const staleTtlMs = options.staleTtlMs ?? ANTIGRAVITY_CACHE_STALE_MS;
+  const reader = options.reader ?? (() => readAntigravityUsage());
+
+  const startSingleFlight = (): Promise<AgentUsage> => {
+    if (!inFlight) {
+      inFlight = Promise.resolve()
+        .then(() => reader())
+        .then(result => {
+          cached = result;
+          if (result.status === 'available') {
+            lastAvailable = { ...result, stale: false };
+          }
+          return result;
+        })
+        .finally(() => {
+          inFlight = undefined;
+        });
+    }
+    return inFlight;
+  };
+
+  if (!refresh) {
+    const currentNow = now();
+    if (cached) {
+      const ttl = cached.status === 'available' ? freshTtlMs : negativeTtlMs;
+      if (currentNow - cached.checkedAt < ttl) {
+        return cached;
+      }
+    }
+
+    if (lastAvailable && currentNow - lastAvailable.checkedAt < staleTtlMs) {
+      // 触发后台单飞刷新但不阻塞当前 HTTP 请求，避免主界面卡顿。
+      void startSingleFlight().catch(() => undefined);
+      return { ...lastAvailable, stale: true };
+    }
+  }
+
+  return startSingleFlight();
 }

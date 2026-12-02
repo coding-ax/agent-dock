@@ -1,5 +1,40 @@
-import { describe, expect, it } from 'vitest';
-import { antigravitySpawnEnv, normalizeAntigravityUsage, readAntigravityUsage } from './antigravity-usage.js';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  ANTIGRAVITY_CACHE_FRESH_MS,
+  ANTIGRAVITY_CACHE_NEGATIVE_MS,
+  ANTIGRAVITY_USAGE_TIMEOUT_MS,
+  antigravitySpawnEnv,
+  getAntigravityUsage,
+  normalizeAntigravityUsage,
+  readAntigravityUsage,
+  resetAntigravityUsageCache,
+  spawnAntigravity
+} from './antigravity-usage.js';
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ESRCH';
+  }
+}
+
+async function waitForPidDead(pid: number, maxWaitMs = 2_000): Promise<boolean> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(pid)) return true;
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  return !isProcessAlive(pid);
+}
+
+afterEach(() => {
+  resetAntigravityUsageCache();
+});
 
 describe('Antigravity 账号额度', () => {
   it('归一化多模型组额度，按 5 小时 -> 7 天排序并计算已用百分比与重置时间', () => {
@@ -139,5 +174,176 @@ describe('Antigravity 账号额度', () => {
     expect(capturedEnv?.BROWSER).toBe('true');
     expect(capturedEnv?.NO_BROWSER).toBe('1');
     expect(capturedEnv?.HOME).toBeTruthy();
+  });
+
+  it('默认同步超时收敛到 4.5s（不再同步阻塞 15s）', async () => {
+    let capturedTimeout: number | undefined;
+    await readAntigravityUsage(async (_cmd, _args, options) => {
+      capturedTimeout = options.timeout;
+      return {
+        stdout: JSON.stringify({
+          status: 'SUCCESS',
+          command: { data: { groups: [{ name: 'Gemini Models', buckets: [{ window: '5h', remaining_fraction: 0.8 }] }] } }
+        }),
+        stderr: ''
+      };
+    });
+    expect(ANTIGRAVITY_USAGE_TIMEOUT_MS).toBe(4_500);
+    expect(capturedTimeout).toBe(4_500);
+  });
+
+  it('超时与鉴权中止均按独立进程组清理整棵子进程树（含忽略 SIGTERM 的孙进程）', async () => {
+    if (process.platform === 'win32') return;
+    const dir = await mkdtemp(join(tmpdir(), 'agy-pgid-test-'));
+    try {
+      const pidFile = join(dir, 'pids.txt');
+      const hangingScript = join(dir, 'fake-agy-hang.sh');
+      await writeFile(
+        hangingScript,
+        [
+          '#!/bin/sh',
+          "trap '' TERM",
+          '/bin/sh -c \'trap "" TERM; sleep 30\' &',
+          'GRANDCHILD=$!',
+          `printf "%s %s\\n" "$$" "$GRANDCHILD" > "${pidFile}"`,
+          'wait'
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      await chmod(hangingScript, 0o755);
+
+      const startedAt = Date.now();
+      const usage = await readAntigravityUsage(spawnAntigravity, {
+        candidates: [hangingScript],
+        timeoutMs: 900,
+        killGraceMs: 100
+      });
+      const elapsed = Date.now() - startedAt;
+
+      expect(usage.status).toBe('unavailable');
+      expect(usage.reason).toContain('超时');
+      expect(elapsed).toBeLessThan(3_000);
+
+      const rawPids = (await readFile(pidFile, 'utf8')).trim().split(/\s+/).map(Number);
+      expect(rawPids).toHaveLength(2);
+      const [childPid, grandchildPid] = rawPids as [number, number];
+      expect(await waitForPidDead(childPid, 2_000)).toBe(true);
+      expect(await waitForPidDead(grandchildPid, 2_000)).toBe(true);
+
+      // 鉴权失败提前中止也必须清理孙进程，且不等待超时
+      const authPidFile = join(dir, 'auth-pids.txt');
+      const authScript = join(dir, 'fake-agy-auth.sh');
+      await writeFile(
+        authScript,
+        [
+          '#!/bin/sh',
+          'sleep 30 &',
+          'GRANDCHILD=$!',
+          `printf "%s %s\\n" "$$" "$GRANDCHILD" > "${authPidFile}"`,
+          'echo "Authentication required: please log in" >&2',
+          'sleep 30'
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      await chmod(authScript, 0o755);
+
+      const authStart = Date.now();
+      const authUsage = await readAntigravityUsage(spawnAntigravity, {
+        candidates: [authScript],
+        timeoutMs: 4_000,
+        killGraceMs: 100
+      });
+      expect(authUsage.status).toBe('unavailable');
+      expect(authUsage.reason).toContain('尚未登录');
+      expect(Date.now() - authStart).toBeLessThan(2_000);
+
+      const [authChild, authGrandchild] = (await readFile(authPidFile, 'utf8')).trim().split(/\s+/).map(Number) as [number, number];
+      expect(await waitForPidDead(authChild, 2_000)).toBe(true);
+      expect(await waitForPidDead(authGrandchild, 2_000)).toBe(true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('支持 SWR 陈旧快照即时返回、单飞并发去重与负缓存防风暴', async () => {
+    let clock = 1_000_000;
+    let callCount = 0;
+    let resolveBg!: (value: ReturnType<typeof normalizeAntigravityUsage>) => void;
+
+    const makeAvailable = (used: number, at: number) => ({
+      status: 'available' as const,
+      source: 'Antigravity CLI',
+      checkedAt: at,
+      windows: [{ label: 'Gemini · 5 小时', usedPercent: used }]
+    });
+
+    const reader = vi.fn(async () => {
+      callCount += 1;
+      if (callCount === 1) return makeAvailable(12, clock);
+      return await new Promise<ReturnType<typeof makeAvailable>>(resolve => {
+        resolveBg = resolve;
+      });
+    });
+
+    // 1. 冷启动：并发请求共享单飞，只调用一次 CLI
+    const [firstA, firstB] = await Promise.all([
+      getAntigravityUsage(false, { reader, now: () => clock }),
+      getAntigravityUsage(false, { reader, now: () => clock })
+    ]);
+    expect(callCount).toBe(1);
+    expect(firstA.status).toBe('available');
+    expect(firstA.stale).toBeUndefined();
+    expect(firstB).toEqual(firstA);
+
+    // 2. 新鲜期（< 5 分钟）直接命中缓存，不拉起 CLI
+    clock += ANTIGRAVITY_CACHE_FRESH_MS - 1_000;
+    const freshHit = await getAntigravityUsage(false, { reader, now: () => clock });
+    expect(callCount).toBe(1);
+    expect(freshHit.windows[0]?.usedPercent).toBe(12);
+
+    // 3. 超过新鲜期但在 30 分钟宽限内：立刻返回 stale=true 旧快照并后台单飞刷新
+    clock += 10_000;
+    const [staleA, staleB] = await Promise.all([
+      getAntigravityUsage(false, { reader, now: () => clock }),
+      getAntigravityUsage(false, { reader, now: () => clock })
+    ]);
+    expect(callCount).toBe(2);
+    expect(staleA.stale).toBe(true);
+    expect(staleA.windows[0]?.usedPercent).toBe(12);
+    expect(staleB.stale).toBe(true);
+
+    // 4. 后台单飞完成后，下一次读取拿到最新快照
+    resolveBg(makeAvailable(35, clock + 50));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const refreshed = await getAntigravityUsage(false, { reader, now: () => clock + 100 });
+    expect(callCount).toBe(2);
+    expect(refreshed.stale).toBeUndefined();
+    expect(refreshed.windows[0]?.usedPercent).toBe(35);
+
+    // 5. 失败结果负缓存 2 分钟，期间不再重复拉起 CLI；refresh=true 绕过缓存强制刷新
+    resetAntigravityUsageCache();
+    let failCount = 0;
+    const failReader = vi.fn(async () => {
+      failCount += 1;
+      return {
+        status: 'unavailable' as const,
+        reason: 'Antigravity 额度查询超时。',
+        source: 'Antigravity CLI',
+        windows: [],
+        checkedAt: clock
+      };
+    });
+
+    const fail1 = await getAntigravityUsage(false, { reader: failReader, now: () => clock });
+    expect(fail1.status).toBe('unavailable');
+    expect(failCount).toBe(1);
+
+    clock += ANTIGRAVITY_CACHE_NEGATIVE_MS - 1_000;
+    const failCached = await getAntigravityUsage(false, { reader: failReader, now: () => clock });
+    expect(failCached.status).toBe('unavailable');
+    expect(failCount).toBe(1);
+
+    await getAntigravityUsage(true, { reader: failReader, now: () => clock });
+    expect(failCount).toBe(2);
   });
 });
