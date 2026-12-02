@@ -102,6 +102,7 @@ export function createRepositories(filename: string, options: { nativeFallback?:
     CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, machine_id TEXT, name TEXT NOT NULL, cwd TEXT NOT NULL, pinned_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, state TEXT NOT NULL, interrupt_intent TEXT, cwd TEXT NOT NULL, model TEXT, reasoning_effort TEXT, fast_mode INTEGER, system_prompt TEXT, permission_mode TEXT DEFAULT 'full-trust', source TEXT, source_id TEXT, ssh_host TEXT, archived_at TEXT, protocol TEXT, engine TEXT DEFAULT 'acpx', engine_meta TEXT, last_message_at TEXT, custom_title TEXT, agent_title TEXT, pinned_at TEXT, ask_user_question_enabled INTEGER, output_plugins TEXT, run_id TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, prompt TEXT NOT NULL, sent_prompt TEXT, final_text TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS tasks_session_created ON tasks(session_id, created_at);
     CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, sequence INTEGER NOT NULL, type TEXT NOT NULL, timestamp TEXT NOT NULL, data TEXT NOT NULL, raw TEXT);
     CREATE UNIQUE INDEX IF NOT EXISTS events_session_seq ON events(session_id, sequence);
     CREATE TABLE IF NOT EXISTS tool_calls (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, data TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -315,20 +316,32 @@ export function createRepositories(filename: string, options: { nativeFallback?:
     tasks: {
       async save(t) { db.insert(tasks).values(t).onConflictDoUpdate({ target: tasks.id, set: t }).run(); },
       async listBySession(sessionId) { return db.select().from(tasks).where(eq(tasks.sessionId, sessionId)).all() as TaskRecord[]; },
-      // 列表标题用：每个会话取创建时间最早的一条 task 的 prompt。一次查询、内存归并，
-      // 避免按会话 N+1；同刻钟多条取 id 更小者保证稳定。
+      // 列表标题用：每个会话取创建时间最早的一条 task 的 prompt 前 512 字符（#26）。
+      // 走 tasks_session_created 索引 + 分批 SQLite 窗口函数，避免全表扫描与将数万行完整 prompt 拉入 JS 堆。
       async firstPromptBySessions(sessionIds) {
-        if (!sessionIds.length) return {};
-        const rows = db.select({ sessionId: tasks.sessionId, prompt: tasks.prompt, createdAt: tasks.createdAt, id: tasks.id })
-          .from(tasks).where(inArray(tasks.sessionId, sessionIds)).all();
-        const earliest = new Map<string, { prompt: string; createdAt: string; id: string }>();
-        for (const row of rows) {
-          const cur = earliest.get(row.sessionId);
-          if (!cur || row.createdAt < cur.createdAt || (row.createdAt === cur.createdAt && row.id < cur.id)) {
-            earliest.set(row.sessionId, { prompt: row.prompt, createdAt: row.createdAt, id: row.id });
+        const uniqueIds = [...new Set(sessionIds.filter(Boolean))];
+        if (!uniqueIds.length) return {};
+        const CHUNK_SIZE = 200;
+        const result: Record<string, string> = {};
+        for (let offset = 0; offset < uniqueIds.length; offset += CHUNK_SIZE) {
+          const chunk = uniqueIds.slice(offset, offset + CHUNK_SIZE);
+          const placeholders = chunk.map(() => '?').join(', ');
+          const rows = sqlite.prepare(
+            `WITH ranked AS (
+               SELECT
+                 session_id,
+                 substr(prompt, 1, 512) AS prompt,
+                 ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY created_at ASC, id ASC) AS rn
+               FROM tasks
+               WHERE session_id IN (${placeholders})
+             )
+             SELECT session_id, prompt FROM ranked WHERE rn = 1`
+          ).all(...chunk) as Array<{ session_id: string; prompt: string }>;
+          for (const row of rows) {
+            result[row.session_id] = row.prompt;
           }
         }
-        return Object.fromEntries([...earliest].map(([sessionId, row]) => [sessionId, row.prompt]));
+        return result;
       }
     },
     events: {

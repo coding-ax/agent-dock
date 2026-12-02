@@ -1,0 +1,94 @@
+import Database from 'better-sqlite3';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+import { createRepositories } from './index.js';
+
+describe('tasks_session_created index and firstPromptBySessions (#26)', () => {
+  it('creates tasks_session_created on fresh and legacy databases and uses the index in EXPLAIN QUERY PLAN', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdock-tasks-index-'));
+    const file = join(dir, 'agentdock.db');
+    try {
+      // Simulate a legacy DB without tasks_session_created index
+      const legacy = new Database(file);
+      legacy.exec(`
+        CREATE TABLE tasks (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, prompt TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        INSERT INTO tasks (id, session_id, prompt, status, created_at, updated_at) VALUES
+          ('t_late', 's1', 'later prompt', 'completed', '2026-10-01T00:02:00.000Z', '2026-10-01T00:02:00.000Z'),
+          ('t_early_b', 's1', 'tie b', 'completed', '2026-10-01T00:01:00.000Z', '2026-10-01T00:01:00.000Z'),
+          ('t_early_a', 's1', 'tie a', 'completed', '2026-10-01T00:01:00.000Z', '2026-10-01T00:01:00.000Z');
+      `);
+      legacy.close();
+
+      const repos = createRepositories(file);
+      try {
+        const result = await repos.tasks.firstPromptBySessions(['s1']);
+        expect(result).toEqual({ s1: 'tie a' });
+      } finally {
+        repos.close();
+      }
+
+      // Inspect index existence and query plan on the migrated DB
+      const check = new Database(file, { readonly: true });
+      try {
+        const indexes = check.pragma('index_list(tasks)') as Array<{ name: string }>;
+        expect(indexes.some(idx => idx.name === 'tasks_session_created')).toBe(true);
+
+        const planRows = check.prepare(
+          `EXPLAIN QUERY PLAN
+           WITH ranked AS (
+             SELECT session_id, substr(prompt, 1, 512) AS prompt,
+                    ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY created_at ASC, id ASC) AS rn
+             FROM tasks WHERE session_id IN (?, ?)
+           )
+           SELECT session_id, prompt FROM ranked WHERE rn = 1`
+        ).all('s1', 's2') as Array<{ detail: string }>;
+        const planText = planRows.map(r => r.detail).join('\n');
+        expect(planText).toContain('tasks_session_created');
+        expect(planText).not.toMatch(/SCAN\s+tasks\b/i);
+      } finally {
+        check.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('chunks large session lists (>200) and truncates oversized prompts to 512 chars', async () => {
+    const repos = createRepositories(':memory:');
+    try {
+      const sessionIds: string[] = [];
+      const hugePrompt = 'X'.repeat(2_000);
+      for (let i = 0; i < 245; i++) {
+        const sid = `ses_${String(i).padStart(3, '0')}`;
+        sessionIds.push(sid);
+        await repos.tasks.save({
+          id: `t_${i}_2`,
+          sessionId: sid,
+          prompt: `second-${i}`,
+          status: 'completed',
+          createdAt: '2026-10-02T00:00:00.000Z',
+          updatedAt: '2026-10-02T00:00:00.000Z'
+        });
+        await repos.tasks.save({
+          id: `t_${i}_1`,
+          sessionId: sid,
+          prompt: i === 0 ? hugePrompt : `first-${i}`,
+          status: 'completed',
+          createdAt: '2026-10-01T00:00:00.000Z',
+          updatedAt: '2026-10-01T00:00:00.000Z'
+        });
+      }
+
+      const prompts = await repos.tasks.firstPromptBySessions([...sessionIds, 'ses_000']);
+      expect(Object.keys(prompts)).toHaveLength(245);
+      expect(prompts.ses_000).toHaveLength(512);
+      expect(prompts.ses_000).toBe('X'.repeat(512));
+      expect(prompts.ses_120).toBe('first-120');
+      expect(prompts.ses_244).toBe('first-244');
+    } finally {
+      repos.close();
+    }
+  });
+});
