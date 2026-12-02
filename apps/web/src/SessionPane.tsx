@@ -22,7 +22,7 @@ import {
   type OutputPluginsGlobalConfig,
   type TaskRecoveryRecord
 } from '@agent-dock/agent-dock-shared';
-import { api, type Agent, type DockEvent, type EngineCapabilities, type ExecutionEngineId, type LlmAssistContext, type Session, type SessionEngineMeta, type Task } from './api';
+import { api, type Agent, type AgentModelsResult, type DockEvent, type EngineCapabilities, type ExecutionEngineId, type LlmAssistContext, type Session, type SessionEngineMeta, type Task } from './api';
 import { AiTextAssistControl, useAiFlash } from './AiTextAssist';
 import { awaitsFirstOutput, bindOptimisticTask, buildTimeline, buildTimelineSections, EMOJI_TRIGGER_ORIGIN, groupTimelineSections, isStreamingSection, isTurnOngoing, optimisticRowKeys, startsImmediately, timelineRowKey, turnTimeBadge, waitingQueuedTasks, type OptimisticMessage } from './timeline';
 import { buildOptimisticInteractionPreview, collectPluginInteractions, type OptimisticPluginInteraction, type PersistedPluginInteraction } from './queued-task-display';
@@ -43,7 +43,7 @@ import { useTimelineAutoScroll } from './useTimelineAutoScroll';
 import { useHealOnFocus } from './useHealOnFocus';
 import { useBufferedEventStream } from './useBufferedEventStream';
 import { healBoundary, mergeEventBatch, replaceEventTail } from './event-buffer';
-import { agentModelsQueryKey, loadAgentModels, readInitialAgentModels, writeCachedAgentModels } from './model-cache';
+import { agentModelsQueryKey, clearCachedAgentModels, loadAgentModels, readInitialAgentModels, writeCachedAgentModels } from './model-cache';
 import { createSessionConfigSwitchLane } from './session-config-switch';
 import { sessionStateLabel, stateLabels, stateTone, busyStates } from './session-states';
 import { ConfirmDialog, IconButton } from './ui-controls';
@@ -61,6 +61,7 @@ import { useDismissOnOutsidePointer } from './useDismissOnOutsidePointer';
 import { useDockStore, type PaneKind } from './store';
 import { createOptimisticMessageId } from './optimistic-message-id';
 import { createClientMessageId } from './client-message-id';
+import { mergePendingOptimisticMessages, shouldShowTimelineSkeleton } from './new-session-handoff';
 import { useToast } from './Toast';
 import { CompanionHeader, CompanionWelcome, useIsAncestorMainSession, useMainSessionId } from './companion/CompanionHeader';
 import { ReleaseSessionDialog } from './companion/AdoptSessionDialog';
@@ -252,7 +253,15 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   const secondary = pane === 'secondary';
   const [prompt, setPrompt] = useState(() => loadSessionDraft(getBrowserDraftStorage(), session.id)); const [composerReferences, setComposerReferences] = useState<ComposerReference[]>([]); const [quotedText, setQuotedText] = useState<string>(); const [sendMode, setSendMode] = useState<SendMode>('queue');
   useEffect(() => { setQuotedText(undefined); }, [session.id]);
-  const [optimisticMessages, setOptimisticMessages] = useState<OptimisticMessage[]>([]);
+  const [optimisticMessages, setOptimisticMessages] = useState<OptimisticMessage[]>(() => [
+    ...(useDockStore.getState().pendingSessionMessages[session.id] ?? [])
+  ]);
+  const pendingSessionMessages = useDockStore(store => store.pendingSessionMessages[session.id]);
+  useEffect(() => {
+    if (!pendingSessionMessages?.length) return;
+    setOptimisticMessages(current => mergePendingOptimisticMessages(current, pendingSessionMessages));
+    useDockStore.getState().clearPendingSessionMessages(session.id);
+  }, [pendingSessionMessages, session.id]);
   const [optimisticPluginInteractions, setOptimisticPluginInteractions] = useState<Record<string, OptimisticPluginInteraction>>({});
   const [submittingPluginKey, setSubmittingPluginKey] = useState<string>();
   const [pluginSubmitErrors, setPluginSubmitErrors] = useState<Record<string, string>>({});
@@ -862,6 +871,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     },
     onError: error => setActionError(error.message)
   });
+  const refreshModelsRef = useRef(refreshModels);
+  refreshModelsRef.current = refreshModels;
 
   useEffect(() => {
     // 切换会话时重置本会话的切换态与计时器。
@@ -902,7 +913,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         qc.setQueryData<Session[]>(['sessions'], current => current?.map(item => item.id === session.id ? { ...item, model: target } : item));
       },
       onSuccess: result => {
-        const { discoveredModels, ...updatedSession } = result;
+        const { discoveredModels, sessionRebuilt, ...updatedSession } = result;
         if (discoveredModels) {
           qc.setQueryData(agentModelsQueryKey(session.agentId, updatedSession.model, session.sshHost, effectiveEngine), discoveredModels);
           if (!session.sshHost && !discoveredModels.warning) {
@@ -917,10 +928,28 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         } : item));
         setModelJustSwitched(true);
         modelSavedTimerRef.current = window.setTimeout(() => setModelJustSwitched(false), 1200);
+        if (sessionRebuilt) {
+          syncToastRef.current.show(
+            L(`已切换至 ${updatedSession.model ?? nextModel}（底层会话已自动重建，下一轮将衔接历史上下文）`, `Switched to ${updatedSession.model ?? nextModel} (provider session rebuilt; history will carry over)`),
+            'info'
+          );
+        }
       },
-      onRollback: (previousValue, message) => {
+      onRollback: (previousValue, message, error) => {
         setPendingModel(undefined);
         qc.setQueryData<Session[]>(['sessions'], current => current?.map(item => item.id === session.id ? { ...item, model: previousValue } : item));
+        const freshModels = (error as { discoveredModels?: AgentModelsResult } | undefined)?.discoveredModels;
+        if (freshModels) {
+          if (!session.sshHost) clearCachedAgentModels(session.agentId);
+          qc.setQueryData(agentModelsQueryKey(session.agentId, previousValue, session.sshHost, effectiveEngine), freshModels);
+          if (!session.sshHost && !freshModels.warning) {
+            writeCachedAgentModels(session.agentId, previousValue, freshModels, undefined, Date.now(), effectiveEngine);
+          }
+        } else if (!refreshModelsRef.current.isPending) {
+          // 切模型失败多半源于外部网关已切换导致目录陈旧：静默强制刷新最新可用模型列表。
+          if (!session.sshHost) clearCachedAgentModels(session.agentId);
+          refreshModelsRef.current.mutate({ agentId: session.agentId, currentModel: previousValue });
+        }
         setActionError(message);
         syncToastRef.current.show(L(`切换模型失败：${message}`, `Failed to switch model: ${message}`), 'error');
       }
@@ -1074,6 +1103,26 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
           ...(event.data.engineMeta && typeof event.data.engineMeta === 'object' ? { engineMeta: event.data.engineMeta as SessionEngineMeta } : {}),
           ...(event.data.engineCapabilities && typeof event.data.engineCapabilities === 'object' ? { engineCapabilities: event.data.engineCapabilities as EngineCapabilities } : {})
         } : item));
+      }
+      if (event.type === 'status' && event.data.state === 'model_fallback') {
+        const nextModel = typeof event.data.model === 'string' && event.data.model.trim() ? event.data.model.trim() : undefined;
+        if (!modelSwitchLaneRef.current.pending) {
+          qc.setQueryData<Session[]>(['sessions'], current => current?.map(item => item.id === session.id ? { ...item, model: nextModel } : item));
+        }
+        if (!session.sshHost) clearCachedAgentModels(session.agentId);
+        void qc.invalidateQueries({ queryKey: ['agent-models', session.agentId] });
+        if (typeof event.data.message === 'string' && event.data.message.trim()) {
+          syncToastRef.current.show(event.data.message.trim(), 'info');
+        }
+      }
+      if (event.type === 'status' && event.data.state === 'session_rebuilt') {
+        const nextModel = typeof event.data.model === 'string' && event.data.model.trim() ? event.data.model.trim() : undefined;
+        if (nextModel && !modelSwitchLaneRef.current.pending) {
+          qc.setQueryData<Session[]>(['sessions'], current => current?.map(item => item.id === session.id ? { ...item, model: nextModel } : item));
+        }
+        if (typeof event.data.message === 'string' && event.data.message.trim() && !modelSwitchLaneRef.current.pending) {
+          syncToastRef.current.show(event.data.message.trim(), 'info');
+        }
       }
       if (event.type === 'status' && Object.hasOwn(stateLabels, event.data.state)) qc.setQueryData<Session[]>(['sessions'], current => current?.map(item => item.id === session.id ? {
         ...item,
@@ -1744,7 +1793,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
       <div className="relative min-h-0 flex-1"><div ref={timelineScroll.containerRef} onScroll={timelineScroll.onScroll} onClickCapture={event => { if (event.target instanceof Element && event.target.closest('[data-timeline-disclosure]')) timelineScroll.pauseFollowing(); }} className="absolute inset-0 overscroll-contain overflow-y-auto [overflow-anchor:none]"><div ref={timelineScroll.contentRef} className={`ui-view-fade mx-auto w-full max-w-[760px] px-4 py-6 sm:px-6 sm:py-8 ${!events.isLoading && !timeline.length ? 'flex min-h-full flex-col justify-center' : ''}`}>
-        {events.isLoading ? <div className="space-y-5"><div className="h-4 w-3/4 ui-skeleton rounded bg-zinc-200"/><div className="h-4 w-1/2 ui-skeleton rounded bg-zinc-200"/><div className="h-20 ui-skeleton rounded-xl bg-zinc-100"/></div> : (timeline.length || visibleRecoveryCards.length > 0) ? <>{session.systemPrompt?.trim() && <div data-search-item-key={SYSTEM_PROMPT_SEARCH_KEY} data-search-active={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'true' : undefined} className={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'ui-search-active-item' : undefined}><SystemPromptBubble prompt={session.systemPrompt.trim()} forceOpen={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY}/></div>}{(() => {
+        {shouldShowTimelineSkeleton(events.isLoading, timeline.length) ? <div className="space-y-5"><div className="h-4 w-3/4 ui-skeleton rounded bg-zinc-200"/><div className="h-4 w-1/2 ui-skeleton rounded bg-zinc-200"/><div className="h-20 ui-skeleton rounded-xl bg-zinc-100"/></div> : (timeline.length || visibleRecoveryCards.length > 0) ? <>{session.systemPrompt?.trim() && <div data-search-item-key={SYSTEM_PROMPT_SEARCH_KEY} data-search-active={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'true' : undefined} className={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'ui-search-active-item' : undefined}><SystemPromptBubble prompt={session.systemPrompt.trim()} forceOpen={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY}/></div>}{(() => {
           const matchedRecoveryIds = new Set<string>();
           const renderRecoveryCard = (rec: TaskRecoveryRecord) => (
             <TaskRecoveryConfirmCard
@@ -1813,7 +1862,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             })}
             {visibleRecoveryCards.filter(rec => !matchedRecoveryIds.has(rec.id)).map(renderRecoveryCard)}
           </>;
-        })()}{showFirstOutputPlaceholder && <ActivityPanel groups={[]} sessionId={session.id} ongoing modelLabel={outputLabel} startedAt={timeline[latestUserIndex]?.timestamp}/>}</> : isMain ? <CompanionWelcome onPick={text => { setPrompt(text); requestAnimationFrame(() => composerTextarea.current?.focus()); }}/> : <div className="ui-empty-state flex flex-col items-center justify-center text-center"><div className="grid h-12 w-12 place-items-center rounded-2xl border border-zinc-200/80 bg-white/80 text-zinc-600 shadow-[0_3px_12px_rgba(24,24,27,.05)]"><MessageSquare size={19}/></div><p className="mt-5 text-[12px] font-medium tracking-[.08em] text-zinc-400">{L("工作区已就绪", "Workspace Ready")}</p><h2 className="mt-1.5 text-[18px] font-semibold tracking-tight text-zinc-800">{L("从一个问题开始", "Start with a question")}</h2><p className="mt-2 max-w-xs leading-5 text-xs text-zinc-500">{L("让 Agent 检查代码、实现改动或讲解当前项目。", "Ask the Agent to inspect code, implement changes, or explain this project.")}</p><div className="mt-6 flex max-w-sm flex-wrap justify-center gap-2">{getSessionStarterPrompts(locale).map(suggestion => <button key={suggestion.id} type="button" onClick={() => { if (composerTextarea.current) composerTextarea.current.setValue(suggestion.prompt); else setPrompt(suggestion.prompt); requestAnimationFrame(() => composerTextarea.current?.focus()); }} className="rounded-full border border-zinc-200/90 bg-white/75 px-3 py-1.5 text-[12px] text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-white hover:text-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50">{suggestion.label}</button>)}</div></div>}
+        })()}{showFirstOutputPlaceholder && <ActivityPanel groups={[]} sessionId={session.id} ongoing sessionState={session.state} modelLabel={outputLabel} startedAt={timeline[latestUserIndex]?.timestamp}/>}</> : isMain ? <CompanionWelcome onPick={text => { setPrompt(text); requestAnimationFrame(() => composerTextarea.current?.focus()); }}/> : <div className="ui-empty-state flex flex-col items-center justify-center text-center"><div className="grid h-12 w-12 place-items-center rounded-2xl border border-zinc-200/80 bg-white/80 text-zinc-600 shadow-[0_3px_12px_rgba(24,24,27,.05)]"><MessageSquare size={19}/></div><p className="mt-5 text-[12px] font-medium tracking-[.08em] text-zinc-400">{L("工作区已就绪", "Workspace Ready")}</p><h2 className="mt-1.5 text-[18px] font-semibold tracking-tight text-zinc-800">{L("从一个问题开始", "Start with a question")}</h2><p className="mt-2 max-w-xs leading-5 text-xs text-zinc-500">{L("让 Agent 检查代码、实现改动或讲解当前项目。", "Ask the Agent to inspect code, implement changes, or explain this project.")}</p><div className="mt-6 flex max-w-sm flex-wrap justify-center gap-2">{getSessionStarterPrompts(locale).map(suggestion => <button key={suggestion.id} type="button" onClick={() => { if (composerTextarea.current) composerTextarea.current.setValue(suggestion.prompt); else setPrompt(suggestion.prompt); requestAnimationFrame(() => composerTextarea.current?.focus()); }} className="rounded-full border border-zinc-200/90 bg-white/75 px-3 py-1.5 text-[12px] text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-white hover:text-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50">{suggestion.label}</button>)}</div></div>}
         </div></div><ExitGate open={searchOpen} ms={150}><TimelineSearchBar inputRef={searchInputRef} query={searchQuery} hasQuery={Boolean(normalizeSearchQuery(searchQuery))} activeIndex={clampedSearchIndex} total={searchMatches.length} onQueryChange={next => { setSearchQuery(next); setSearchIndex(0); }} onNext={goToNextMatch} onPrev={goToPrevMatch} onClear={() => { setSearchQuery(''); setSearchIndex(0); }} onClose={closeTimelineSearch}/></ExitGate><ExitGate open={showScrollToBottom} ms={150}><div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center"><button type="button" onClick={timelineScroll.scrollToBottom} className="ui-fab-in ui-press pointer-events-auto grid h-8 w-8 place-items-center rounded-full border border-zinc-200 bg-white text-zinc-600 shadow-[0_6px_18px_rgba(0,0,0,.13)] hover:-translate-y-0.5 hover:border-zinc-300 hover:text-zinc-900 active:scale-95" aria-label={L("回到最新消息", "Jump to latest")}><ArrowDown size={15}/></button></div></ExitGate><SelectionQuotePopover containerRef={timelineScroll.containerRef} enabled={!session.archivedAt && !mainNeedsRestart} onQuote={handleQuoteReply}/></div>
       {!session.archivedAt && prompt.length > MAX_DRAFT_CHARS && <div role="status" className="border-t border-amber-200 bg-amber-50 px-4 py-2 text-center text-[12px] text-amber-700">{L("草稿超过", "Draft exceeds ")} {MAX_DRAFT_CHARS.toLocaleString()}  {L("字符，超出部分不会保存，刷新后会丢失。", " chars; the excess will not be saved across refresh.")}</div>}
       {session.archivedAt || mainNeedsRestart

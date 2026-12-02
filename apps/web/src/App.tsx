@@ -90,6 +90,7 @@ import { isLineageSource } from './companion/lifecycle-model';
 import { withViewTransition } from './companion/effects';
 import { BrandLogo } from './BrandLogo';
 import { BoardWorkspace } from './board/BoardWorkspace';
+import { upsertSessionSnapshot } from './new-session-handoff';
 
 /** 工作区行「+」弹出的 agent 快速选择菜单；fixed 定位避免被列表的 overflow 裁切。 */
 function AgentPickerMenu({ cwd, top, left, agents, creatingPair, onSelect, onClose }: { cwd: string; top: number; left: number; agents: Agent[]; creatingPair?: { agentId: string; cwd: string }; onSelect(agentId: string): void; onClose(): void }) {
@@ -721,6 +722,7 @@ export default function App() {
     mutationFn: ({ agentId, cwd }: { agentId: string; cwd: string }) => api.create(resolveQuickCreateSessionOptions(agentId, cwd)),
     onMutate: pair => setCreatingPair(pair),
     onSuccess: session => {
+      qc.setQueryData<Session[]>(['sessions'], current => upsertSessionSnapshot(current, session));
       void qc.invalidateQueries({ queryKey: ['sessions'] });
       setCreatingPair(undefined);
       setAgentPicker(null);

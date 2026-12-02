@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { bi } from './i18n';
 import type { RouteMode } from './session-url';
+import type { OptimisticMessage } from './timeline';
 
 export type PaneKind = 'primary' | 'secondary';
 
@@ -60,6 +61,8 @@ type Store = {
   activeTabId?: string;
   /** 一次性会话草稿：打开新标签前写入，SessionPane 挂载时取出并聚焦。 */
   sessionDrafts: Record<string, string>;
+  /** 跨页交接的首条乐观消息：DraftComposer 提交后写入，SessionPane 首帧直接渲染避免切换空白。 */
+  pendingSessionMessages: Record<string, OptimisticMessage[]>;
   /** 各会话终端面板当前所处的连接模式（Agent PTY / Shell），供阻塞卡片动态切换按钮状态。 */
   terminalModes: Record<string, TerminalTargetMode>;
   setSession(id?: string): void;
@@ -73,6 +76,8 @@ type Store = {
   setRoot(): void;
   setSessionDraft(sessionId: string, text: string): void;
   clearSessionDraft(sessionId: string): void;
+  addPendingSessionMessage(sessionId: string, message: OptimisticMessage): void;
+  clearPendingSessionMessages(sessionId: string): void;
   setTerminalMode(sessionId: string, mode: TerminalTargetMode): void;
   /** 开一个标签并激活它。同 id 已存在时只激活，不重复开。 */
   openTab(tab: PaneTab, ownerSessionId?: string): void;
@@ -102,6 +107,7 @@ export const useDockStore = create<Store>(set => ({
   paneOpen: false,
   activeTabId: undefined,
   sessionDrafts: {},
+  pendingSessionMessages: {},
   terminalModes: {},
   setSession: id => set(state => {
     const view = state.paneViews[paneKey(id)] ?? emptyPane;
@@ -120,6 +126,24 @@ export const useDockStore = create<Store>(set => ({
     const sessionDrafts = { ...state.sessionDrafts };
     delete sessionDrafts[sessionId];
     return { sessionDrafts };
+  }),
+  addPendingSessionMessage: (sessionId, message) => set(state => {
+    const existing = state.pendingSessionMessages[sessionId] ?? [];
+    if (existing.some(item => item.id === message.id || (message.taskId && item.taskId === message.taskId))) {
+      return {};
+    }
+    return {
+      pendingSessionMessages: {
+        ...state.pendingSessionMessages,
+        [sessionId]: [...existing, message]
+      }
+    };
+  }),
+  clearPendingSessionMessages: sessionId => set(state => {
+    if (!(sessionId in state.pendingSessionMessages)) return {};
+    const pendingSessionMessages = { ...state.pendingSessionMessages };
+    delete pendingSessionMessages[sessionId];
+    return { pendingSessionMessages };
   }),
   setTerminalMode: (sessionId, mode) => set(state => {
     if (state.terminalModes[sessionId] === mode) return {};

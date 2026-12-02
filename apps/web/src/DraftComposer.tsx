@@ -9,7 +9,7 @@ import {
   type OutputPluginCatalogItem,
   type OutputPluginsGlobalConfig
 } from '@agent-dock/agent-dock-shared';
-import { api, type Agent, type ExecutionEngineId, type HerdrInstallState, type HerdrProbeStatus, type Session } from './api';
+import { api, type Agent, type DockEvent, type ExecutionEngineId, type HerdrInstallState, type HerdrProbeStatus, type Session, type Task } from './api';
 import { Composer, type ComposerOutputPluginItem } from './Composer';
 import { openAppDialog } from './dialog-store';
 import { formatDisplayHerdrPath, formatHerdrInstallPhaseLabel, useHerdrAutoInstall } from './herder-install';
@@ -47,7 +47,12 @@ import {
   type DraftComposerPrefs
 } from './last-used-prefs';
 import { createClientMessageId } from './client-message-id';
+import { createOptimisticMessageId } from './optimistic-message-id';
+import { resolveDraftSubmitLabel, upsertSessionSnapshot, type DraftSubmitPhase } from './new-session-handoff';
 import { clearSessionDraft, getBrowserDraftStorage, MAX_DRAFT_CHARS, saveSessionDraft } from './session-drafts';
+import { useDockStore } from './store';
+import { upsertTask } from './task-snapshots';
+import { startsImmediately } from './timeline';
 import { useSessionDraftWriter } from './use-session-draft';
 import { useBi, useLocale } from './i18n';
 
@@ -213,6 +218,9 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
   const [systemPrompt, setSystemPrompt] = useState('');
   const [error, setError] = useState<string>();
   const [creating, setCreating] = useState(false);
+  const [submitPhase, setSubmitPhase] = useState<DraftSubmitPhase>();
+  // 同步单飞锁：React 批处理生效前，同一帧里的 Enter + 点击或连点会被立刻挡住，绝不建出重复会话。
+  const submittingRef = useRef(false);
   useEffect(() => () => {
     window.clearTimeout(modelSavedTimerRef.current);
     window.clearTimeout(reasoningSavedTimerRef.current);
@@ -399,6 +407,7 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
   }, [locale]);
 
   const useTemplate = (text: string) => {
+    if (submittingRef.current || creating) return;
     if (editorRef?.current) {
       editorRef.current.setValue(text);
       lastTemplateInsertRef.current = { raw: text, editorText: editorRef.current.getValue() };
@@ -412,7 +421,10 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
 
   const sendToCompanion = (target: NonNullable<typeof companion>, draftPrompt: string) => {
     const draftReferences = references;
+    const hasStashedFiles = draftReferences.some(reference => stashed.current.has(reference.id));
     const clientMessageId = createClientMessageId();
+    submittingRef.current = true;
+    setSubmitPhase(hasStashedFiles ? 'uploading' : 'sending');
     setCreating(true);
     void (async () => {
       try {
@@ -423,7 +435,22 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
           return referenceFromUpload(result, file.type.startsWith('image/'));
         }));
         const message = buildPrompt(draftPrompt, uploaded);
-        if (message) await api.send(target.sessionId, message, 'queue', undefined, clientMessageId);
+        if (message) {
+          setSubmitPhase('sending');
+          const sent = await api.send(target.sessionId, message, 'queue', undefined, clientMessageId);
+          const existingTasks = qc.getQueryData<Task[]>(['tasks', target.sessionId]);
+          const shouldShowInTimeline = startsImmediately(companionSession?.state ?? 'idle', 'queue', existingTasks);
+          qc.setQueryData<Task[]>(['tasks', target.sessionId], current => upsertTask(current, sent.task));
+          if (shouldShowInTimeline) {
+            useDockStore.getState().addPendingSessionMessage(target.sessionId, {
+              id: createOptimisticMessageId(),
+              prompt: message,
+              createdAt: sent.task.createdAt,
+              placement: 'timeline',
+              taskId: sent.task.id
+            });
+          }
+        }
         void qc.invalidateQueries({ queryKey: ['sessions'] });
         void qc.invalidateQueries({ queryKey: ['tasks', target.sessionId] });
         // 组件可能紧接着卸载：先让 pending 写入失效，别让卸载时的 flush 把已发送内容写回来。
@@ -446,7 +473,9 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
       } finally {
+        submittingRef.current = false;
         setCreating(false);
+        setSubmitPhase(undefined);
       }
     })();
   };
@@ -565,7 +594,7 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
   };
 
   const submit = (submittedValue: string) => {
-    if (creating) return;
+    if (submittingRef.current || creating) return;
     setError(undefined);
     if (companion) { sendToCompanion(companion, submittedValue); return; }
     if (!effectiveAgentId) return;
@@ -579,6 +608,7 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
     }
     const draftPrompt = submittedValue;
     const draftReferences = references;
+    const hasStashedFiles = draftReferences.some(reference => stashed.current.has(reference.id));
     const clientMessageId = createClientMessageId();
     // 提交时同步巩固本次生效的草稿配置，确保即使沿用推断出的 Agent 或刚恢复的配置也被可靠记住。
     updatePrefs(current => withConfirmedDraftSubmission(current, {
@@ -587,6 +617,8 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
       model: effectiveModel,
       reasoningEffort: effectiveReasoningEffort
     }));
+    submittingRef.current = true;
+    setSubmitPhase('creating');
     setCreating(true);
     void (async () => {
       let session: Session | undefined;
@@ -596,29 +628,70 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
           if (typeof v === 'boolean') cleanDraftOverrides[k] = v;
         }
         const askExplicit = cleanDraftOverrides[BUILTIN_ASK_USER_QUESTION_PLUGIN_ID];
-        session = await api.create({
+        const createPayload = {
           agentId: effectiveAgentId,
           engine: effectiveEngine,
+          deferStart: true,
           ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
           ...(effectiveModel ? { model: effectiveModel } : {}),
           ...(effectiveReasoningEffort ? { reasoningEffort: effectiveReasoningEffort } : {}),
           ...(systemPrompt.trim() ? { systemPrompt: systemPrompt.trim() } : {}),
           ...(Object.keys(cleanDraftOverrides).length ? { outputPlugins: cleanDraftOverrides } : {}),
           ...(typeof askExplicit === 'boolean' ? { askUserQuestionEnabled: askExplicit } : {})
-        });
-        // create 后立刻按真实 sessionId 落草稿：后续上传/发送失败切进会话时还能恢复输入。
-        if (draftPrompt) saveSessionDraft(getBrowserDraftStorage(), session.id, draftPrompt);
-        // create 之后附件才有归属会话：逐件上传，把占位 value 换成真实路径。
-        const uploaded = await Promise.all(draftReferences.map(async reference => {
-          const file = stashed.current.get(reference.id);
-          if (!file) return reference;
-          const result = await uploadSessionFile(session!.id, file);
-          return referenceFromUpload(result, file.type.startsWith('image/'));
-        }));
-        const message = buildPrompt(draftPrompt, uploaded);
-        if (message) await api.send(session.id, message, 'queue', undefined, clientMessageId);
+        };
+        let message = '';
+        let initialTask: Task | undefined;
+        if (!hasStashedFiles) {
+          // 无本地待上传附件（绝大多数场景）：合并建会话 + 首条入队为单次请求，
+          // 服务端 deferStart 异步预热 driver 并在 ~10ms 内返回，彻底消除串行握手与二次往返延迟。
+          message = buildPrompt(draftPrompt, draftReferences);
+          const created = await api.create({
+            ...createPayload,
+            ...(message ? { initialPrompt: message, clientMessageId } : {})
+          });
+          const { initialTask: serverTask, ...createdSession } = created;
+          session = createdSession;
+          initialTask = serverTask;
+        } else {
+          // 携带本地暂存附件：先用 deferStart 极速拿 sessionId（同时后台预热 driver），
+          // 并行上传附件后再调用 /send，避免附件上传被 CLI 冷启动阻塞。
+          const created = await api.create(createPayload);
+          const { initialTask: _unused, ...createdSession } = created;
+          session = createdSession;
+          // create 后立刻按真实 sessionId 落草稿：后续上传/发送失败切进会话时还能恢复输入。
+          if (draftPrompt) saveSessionDraft(getBrowserDraftStorage(), session.id, draftPrompt);
+          setSubmitPhase('uploading');
+          const uploaded = await Promise.all(draftReferences.map(async reference => {
+            const file = stashed.current.get(reference.id);
+            if (!file) return reference;
+            const result = await uploadSessionFile(session!.id, file);
+            return referenceFromUpload(result, file.type.startsWith('image/'));
+          }));
+          message = buildPrompt(draftPrompt, uploaded);
+          if (message) {
+            setSubmitPhase('sending');
+            const sent = await api.send(session.id, message, 'queue', undefined, clientMessageId);
+            initialTask = sent.task;
+          }
+        }
+        // 同步写入列表 / 事件 / 任务缓存并交接首条乐观消息：
+        // 切进 SessionPane 的第一帧即呈现完整用户气泡 + 启动/处理态，零空白、零骨架屏、零重复气泡。
+        qc.setQueryData<Session[]>(['sessions'], current => upsertSessionSnapshot(current, session!));
+        qc.setQueryData<DockEvent[]>(['events', session.id], current => current ?? []);
+        if (initialTask) {
+          qc.setQueryData<Task[]>(['tasks', session.id], current => upsertTask(current, initialTask!));
+          if (message) {
+            useDockStore.getState().addPendingSessionMessage(session.id, {
+              id: createOptimisticMessageId(),
+              prompt: message,
+              createdAt: initialTask.createdAt,
+              placement: 'timeline',
+              taskId: initialTask.id
+            });
+          }
+        }
         void qc.invalidateQueries({ queryKey: ['sessions'] });
-        void qc.invalidateQueries({ queryKey: ['tasks', session.id] });
+        if (!initialTask) void qc.invalidateQueries({ queryKey: ['tasks', session.id] });
         draftWriter.cancel();
         const draftStorage = getBrowserDraftStorage();
         const liveDraft = readLiveDraft();
@@ -637,15 +710,17 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
         onCreated(session);
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err));
-        // 会话已建好但上传/发送失败：先切过去，避免用户丢掉草稿又看不到会话。
+        // 会话已建好但上传/发送失败：先同步进 sessions 缓存再切过去，避免用户丢掉草稿又卡在空白首页。
         if (session) {
-          // 失败保留草稿；用户在请求期间又改了输入，就保存最新内容。
           saveSessionDraft(getBrowserDraftStorage(), session.id, readLiveDraft());
+          qc.setQueryData<Session[]>(['sessions'], current => upsertSessionSnapshot(current, session!));
           void qc.invalidateQueries({ queryKey: ['sessions'] });
           onCreated(session);
         }
       } finally {
+        submittingRef.current = false;
         setCreating(false);
+        setSubmitPhase(undefined);
       }
     })();
   };
@@ -672,6 +747,7 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
       value={prompt}
       references={references}
       sending={creating}
+      sendingLabel={creating ? resolveDraftSubmitLabel(submitPhase, Boolean(companion), locale) : undefined}
       mode="queue"
       queuedTasks={[]}
       skills={skills.data ?? []}
