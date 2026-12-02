@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRuntimeStore } from 'acpx/runtime';
-import { AcpxAdapter, TurnTimingTracker, buildAcpxSessionOptions, normalizeAcpxEvent, normalizeAcpxUsageEntry, renderAgentCommand, resolveTurnTimeouts } from './index.js';
+import { AcpxAdapter, TurnTimingTracker, buildAcpxSessionOptions, normalizeAcpxEvent, normalizeAcpxUsageEntry, parseUnadvertisedModelFallback, renderAgentCommand, resolveTurnTimeouts } from './index.js';
 
 const dirs: string[] = [];
 afterEach(async () => Promise.all(dirs.splice(0).map(path => rm(path, { recursive: true, force: true }))));
@@ -621,5 +621,140 @@ describe('TPS 计时与用量归一化', () => {
     const result = tracker.finish(5000, 5000);
     expect(result.ttftMs).toBe(1000);
     expect(result.generationMs).toBe(2000);
+  });
+});
+
+describe('休眠 ACP 会话失效模型自愈（#27）', () => {
+  it('parseUnadvertisedModelFallback 从 replay 错误中提取被拒模型并优先回退到同系列基础名', () => {
+    const mapped = parseUnadvertisedModelFallback(
+      new Error('Cannot replay saved model "sonnet[1m]": the ACP agent did not advertise that model. Available models: default, opus, sonnet, haiku.')
+    );
+    expect(mapped).toEqual({
+      rejectedModel: 'sonnet[1m]',
+      availableModels: ['default', 'opus', 'sonnet', 'haiku'],
+      fallbackModel: 'sonnet'
+    });
+
+    const cleared = parseUnadvertisedModelFallback(
+      new Error('Cannot replay saved model "legacy-removed": the ACP agent did not advertise that model. Available models: default, opus, sonnet, haiku.')
+    );
+    expect(cleared).toEqual({
+      rejectedModel: 'legacy-removed',
+      availableModels: ['default', 'opus', 'sonnet', 'haiku'],
+      fallbackModel: undefined
+    });
+  });
+
+  it('休眠会话唤醒后已保存的 sonnet[1m] 被 CLI 移除时，在 send() 阶段自动回退到 sonnet 并写清 acpx 持久化记录', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-dormant-model-')); dirs.push(cwd);
+    const fixture = resolve(process.cwd(), 'tests/fixtures/mock-acp-agent.mjs');
+    const modelsFile = join(cwd, 'advertised-models.txt');
+    await writeFile(modelsFile, 'default,opus,sonnet[1m],sonnet,haiku', 'utf8');
+    const sessionKey = `dormant-sonnet-${crypto.randomUUID()}`;
+
+    // 1. 升级前：Agent 支持 sonnet[1m]，会话正常落盘该模型并进入休眠
+    const beforeUpgrade = new AcpxAdapter(
+      {
+        id: 'mock', name: 'Mock', command: process.execPath, args: [fixture],
+        protocol: 'acp', cwd, env: { mock_acp_models_file: modelsFile },
+        model: 'sonnet[1m]', permissionMode: 'deny-all', timeout: 15,
+        capabilities: { pause: false, resume: true }, builtin: false
+      },
+      { sessionKey, onEvent() {} }
+    );
+    await beforeUpgrade.start();
+    await beforeUpgrade.send('inspect current model');
+    await beforeUpgrade.stop();
+
+    const store = createRuntimeStore({ stateDir: join(cwd, '.agentdock', 'acpx') });
+    expect((await store.load(sessionKey))?.acpx?.session_options?.model).toBe('sonnet[1m]');
+
+    // 2. CLI 升级后移除 sonnet[1m]，休眠会话重新唤醒并发送消息：start() 复用记录，send() 重放触发自愈
+    await writeFile(modelsFile, 'default,opus,sonnet,haiku', 'utf8');
+    const eventsAfterUpgrade: any[] = [];
+    const afterUpgrade = new AcpxAdapter(
+      {
+        id: 'mock', name: 'Mock', command: process.execPath, args: [fixture],
+        protocol: 'acp', cwd, env: { mock_acp_models_file: modelsFile },
+        model: 'sonnet[1m]', permissionMode: 'deny-all', timeout: 15,
+        capabilities: { pause: false, resume: true }, builtin: false
+      },
+      { sessionKey, onEvent: event => eventsAfterUpgrade.push(event) }
+    );
+    await afterUpgrade.start();
+    await afterUpgrade.send('inspect current model');
+    await afterUpgrade.stop();
+
+    const fallback = eventsAfterUpgrade.find(e => e.type === 'status' && e.data?.state === 'model_fallback');
+    expect(fallback?.data).toMatchObject({
+      rejectedModel: 'sonnet[1m]',
+      fallbackModel: 'sonnet'
+    });
+    const reply = eventsAfterUpgrade.filter(e => e.type === 'text').map(e => e.data.text).join('');
+    expect(reply).toContain('model:sonnet');
+    expect((await store.load(sessionKey))?.acpx?.session_options?.model).toBe('sonnet');
+
+    // 3. 再次唤醒后不再触发 model_fallback，彻底解卡
+    const eventsThird: any[] = [];
+    const third = new AcpxAdapter(
+      {
+        id: 'mock', name: 'Mock', command: process.execPath, args: [fixture],
+        protocol: 'acp', cwd, env: { mock_acp_models_file: modelsFile },
+        model: 'sonnet', permissionMode: 'deny-all', timeout: 15,
+        capabilities: { pause: false, resume: true }, builtin: false
+      },
+      { sessionKey, onEvent: event => eventsThird.push(event) }
+    );
+    await third.start();
+    await third.send('inspect current model');
+    await third.stop();
+    expect(eventsThird.some(e => e.type === 'status' && e.data?.state === 'model_fallback')).toBe(false);
+    expect(eventsThird.filter(e => e.type === 'text').map(e => e.data.text).join('')).toContain('model:sonnet');
+  });
+
+  it('休眠会话旧模型无同系列替代时，自动清掉持久化模型并退回 Agent 默认模型', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-dormant-clear-')); dirs.push(cwd);
+    const fixture = resolve(process.cwd(), 'tests/fixtures/mock-acp-agent.mjs');
+    const modelsFile = join(cwd, 'advertised-models.txt');
+    await writeFile(modelsFile, 'default,legacy-preview-x,opus', 'utf8');
+    const sessionKey = `dormant-clear-${crypto.randomUUID()}`;
+
+    const first = new AcpxAdapter(
+      {
+        id: 'mock', name: 'Mock', command: process.execPath, args: [fixture],
+        protocol: 'acp', cwd, env: { mock_acp_models_file: modelsFile },
+        model: 'legacy-preview-x', permissionMode: 'deny-all', timeout: 15,
+        capabilities: { pause: false, resume: true }, builtin: false
+      },
+      { sessionKey, onEvent() {} }
+    );
+    await first.start();
+    await first.send('inspect current model');
+    await first.stop();
+
+    await writeFile(modelsFile, 'default,opus,sonnet', 'utf8');
+    const events: any[] = [];
+    const second = new AcpxAdapter(
+      {
+        id: 'mock', name: 'Mock', command: process.execPath, args: [fixture],
+        protocol: 'acp', cwd, env: { mock_acp_models_file: modelsFile },
+        model: 'legacy-preview-x', permissionMode: 'deny-all', timeout: 15,
+        capabilities: { pause: false, resume: true }, builtin: false
+      },
+      { sessionKey, onEvent: event => events.push(event) }
+    );
+    await second.start();
+    await second.send('inspect current model');
+    await second.stop();
+
+    const fallback = events.find(e => e.type === 'status' && e.data?.state === 'model_fallback');
+    expect(fallback?.data).toMatchObject({
+      rejectedModel: 'legacy-preview-x',
+      fallbackModel: null
+    });
+    expect(events.filter(e => e.type === 'text').map(e => e.data.text).join('')).toContain('model:default');
+
+    const store = createRuntimeStore({ stateDir: join(cwd, '.agentdock', 'acpx') });
+    expect((await store.load(sessionKey))?.acpx?.session_options?.model).toBeUndefined();
   });
 });

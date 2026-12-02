@@ -357,6 +357,51 @@ export class TurnTimingTracker {
   }
 }
 
+export interface UnadvertisedModelFallback {
+  rejectedModel?: string;
+  availableModels: string[];
+  fallbackModel?: string;
+}
+
+/**
+ * 解析 acpx 抛出的未声明模型错误（如 `Cannot replay saved model "sonnet[1m]"... Available models: default, opus, sonnet, haiku.`）：
+ * - 若被拒模型带方括号后缀（如 `sonnet[1m]`）且基础名（`sonnet`）仍在可用列表中，优先回退到基础名；
+ * - 否则回退为 `undefined`（交由 Agent 默认模型处理）。
+ */
+export function parseUnadvertisedModelFallback(error: unknown, requestedModel?: string): UnadvertisedModelFallback {
+  let rejectedModel = requestedModel?.trim() || undefined;
+  const availableModels: string[] = [];
+  const seen = new Set<string>();
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    const message = current instanceof Error ? current.message : String(current);
+    if (!rejectedModel) {
+      const match = message.match(/Cannot (?:replay saved model|apply --model)\s+"([^"]+)"/i);
+      if (match?.[1]?.trim()) rejectedModel = match[1].trim();
+    }
+    const availMatch = message.match(/Available models:\s*([^\n.]+)/i);
+    if (availMatch?.[1]) {
+      for (const token of availMatch[1].split(',')) {
+        const trimmed = token.trim();
+        if (!trimmed || /^none advertised$/i.test(trimmed) || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        availableModels.push(trimmed);
+      }
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+
+  let fallbackModel: string | undefined;
+  if (rejectedModel && availableModels.length > 0) {
+    const bracketMatch = rejectedModel.match(/^(.+?)\[[^\]]+\]$/);
+    const baseCandidate = bracketMatch?.[1]?.trim();
+    if (baseCandidate) {
+      fallbackModel = availableModels.find(id => id === baseCandidate)
+        ?? availableModels.find(id => id.toLowerCase() === baseCandidate.toLowerCase());
+    }
+  }
+  return { rejectedModel, availableModels, fallbackModel };
+}
+
 export class AcpxAdapter {
   private readonly runtime: AcpRuntime;
   private readonly sessionStore: AcpSessionStore;
@@ -513,13 +558,111 @@ export class AcpxAdapter {
   }
   private isUnadvertisedModelError(error: unknown): boolean {
     for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
-      const reason = (current as { reason?: unknown }).reason;
-      if (reason === 'unadvertised-model' || reason === 'missing-capability') return true;
+      const record = current as { reason?: unknown; code?: unknown };
+      if (record.reason === 'unadvertised-model' || record.reason === 'missing-capability') return true;
+      if (record.code === 'ACP_MODEL_UNSUPPORTED') return true;
       const message = current instanceof Error ? current.message : String(current);
       if (/did not advertise (that model|model support)/i.test(message)) return true;
+      if (/cannot replay saved model\b/i.test(message)) return true;
       current = current instanceof Error ? current.cause : undefined;
     }
     return false;
+  }
+  private isSavedModelReplayError(error: unknown): boolean {
+    for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+      const message = current instanceof Error ? current.message : String(current);
+      if (/cannot replay saved model\b/i.test(message)) return true;
+      current = current instanceof Error ? current.cause : undefined;
+    }
+    return false;
+  }
+  private canRecoverUnadvertisedModel(error: unknown, phase: 'start' | 'send'): boolean {
+    if (!this.isUnadvertisedModelError(error)) return false;
+    // 休眠会话重放已落盘的旧模型失败时，无论何种 Agent（含 Codex）都必须自愈解卡；
+    // 新建 Codex 会话显式传入不支持的 --model 时仍按既有约定直接报错。
+    if (this.isSavedModelReplayError(error)) return true;
+    if (isCodexAgent(this.agent)) return false;
+    return phase === 'send' || Boolean(this.agent.model);
+  }
+  private async scrubPersistedModel(fallbackModel?: string) {
+    const record = await this.sessionStore.load(this.sessionKey);
+    if (!record) return;
+    const acpxState: Record<string, any> = { ...(record.acpx ?? {}) };
+
+    if (acpxState.session_options && typeof acpxState.session_options === 'object') {
+      const nextSessionOptions: Record<string, any> = { ...acpxState.session_options };
+      if (fallbackModel) nextSessionOptions.model = fallbackModel;
+      else delete nextSessionOptions.model;
+      if (isCodexAgent(this.agent) && nextSessionOptions.env && typeof nextSessionOptions.env === 'object') {
+        const nextEnv: Record<string, any> = { ...nextSessionOptions.env };
+        if (fallbackModel) nextEnv.agentdock_codex_model = fallbackModel;
+        else delete nextEnv.agentdock_codex_model;
+        nextSessionOptions.env = nextEnv;
+      }
+      acpxState.session_options = nextSessionOptions;
+    }
+
+    if (fallbackModel) {
+      acpxState.current_model_id = fallbackModel;
+      if ('desired_model_id' in acpxState) acpxState.desired_model_id = fallbackModel;
+    } else {
+      delete acpxState.current_model_id;
+      delete acpxState.desired_model_id;
+    }
+
+    if (acpxState.desired_config_options && typeof acpxState.desired_config_options === 'object') {
+      const nextDesired: Record<string, any> = { ...acpxState.desired_config_options };
+      const modelKeys = new Set<string>(['model']);
+      const storedOptions = Array.isArray(acpxState.config_options) ? acpxState.config_options as Array<Record<string, any>> : [];
+      for (const option of storedOptions) {
+        if ((option?.category === 'model' || option?.id === 'model') && typeof option?.id === 'string') {
+          modelKeys.add(option.id);
+        }
+      }
+      for (const key of modelKeys) {
+        if (!Object.hasOwn(nextDesired, key)) continue;
+        if (fallbackModel) nextDesired[key] = fallbackModel;
+        else delete nextDesired[key];
+      }
+      if (Object.keys(nextDesired).length > 0) acpxState.desired_config_options = nextDesired;
+      else delete acpxState.desired_config_options;
+    }
+
+    record.acpx = acpxState as typeof record.acpx;
+    await this.sessionStore.save(record);
+  }
+  private async recoverUnadvertisedModel(error: unknown) {
+    const { rejectedModel, fallbackModel } = parseUnadvertisedModelFallback(error, this.agent.model);
+    const rejected = rejectedModel ?? this.agent.model ?? '(unknown)';
+    const detail = error instanceof Error ? error.message : String(error);
+    this.agent.model = fallbackModel;
+    this.cachedConfigOptions = undefined;
+    await this.scrubPersistedModel(fallbackModel);
+    const message = fallbackModel
+      ? `已将无法使用的模型「${rejected}」自动回退为「${fallbackModel}」，会话已继续执行。`
+      : `已忽略无法使用的默认模型「${rejected}」，本次改用 Agent 默认模型。请在配置里改为该 Agent 实际支持的模型 ID。`;
+    // 用 status 事件而非 error：本轮并未失败（已退回可用模型继续跑），
+    // 发 error 会把飞书卡片染红、也会让 Web 时间线显示成运行失败。
+    this.options.onEvent({
+      type: 'status',
+      data: {
+        state: 'model_fallback',
+        rejectedModel: rejected,
+        fallbackModel: fallbackModel ?? null,
+        detail,
+        message
+      }
+    });
+  }
+  private async ensureSessionWithModelRecovery() {
+    try { this.handle = await this.runtime.ensureSession(this.sessionInput()); }
+    catch (error) {
+      // 配置或历史会话里存了一个该 Agent 并不支持/已被 CLI 升级移除的模型时，
+      // acpx 会直接拒绝建会话或重放，用户会被锁死在无法发送也改不了配置的状态。
+      if (!this.canRecoverUnadvertisedModel(error, 'start')) throw error;
+      await this.recoverUnadvertisedModel(error);
+      this.handle = await this.runtime.ensureSession(this.sessionInput());
+    }
   }
   private async applyCodexPermissionMode() {
     if (!this.handle || !isCodexAgent(this.agent)) return;
@@ -533,24 +676,7 @@ export class AcpxAdapter {
   async start() {
     await this.resetWhenScopedEnvironmentChanged();
     const syncedDormantReasoning = await this.syncDesiredOptionsBeforeEnsure();
-    try { this.handle = await this.runtime.ensureSession(this.sessionInput()); }
-    catch (error) {
-      // 配置里存了一个该 Agent 并不支持的模型时，acpx 会直接拒绝建会话，整个 Session
-      // 起不来——而模型列表本身也要靠这个 Agent 才能查，用户会被锁死在「改不了配置」里。
-      // 一个过期或写错的模型配置不应让机器人彻底不可用：丢掉 model 退回 Agent 默认模型重试，
-      // 并通过 warning 事件把原因和修复方式告诉用户。
-      if (!this.isUnadvertisedModelError(error) || !this.agent.model || isCodexAgent(this.agent)) throw error;
-      const rejected = this.agent.model;
-      const detail = error instanceof Error ? error.message : String(error);
-      // 用 status 事件而非 error：本轮并未失败（已退回默认模型继续跑），
-      // 发 error 会把飞书卡片染红、也会让 Web 时间线显示成运行失败。
-      this.options.onEvent({
-        type: 'status',
-        data: { state: 'model_fallback', rejectedModel: rejected, detail, message: `已忽略无法使用的默认模型「${rejected}」，本次改用 Agent 默认模型。请在配置里改为该 Agent 实际支持的模型 ID。` }
-      });
-      this.agent.model = undefined;
-      this.handle = await this.runtime.ensureSession(this.sessionInput());
-    }
+    await this.ensureSessionWithModelRecovery();
     try {
       await this.applyCodexPermissionMode();
       await this.applyReasoningEffort(syncedDormantReasoning);
@@ -853,13 +979,27 @@ export class AcpxAdapter {
     }
   }
   async send(prompt: string) {
-    try { await this.sendTurn(prompt); }
-    catch (error) {
-      if (!this.isMissingPersistentSession(error)) throw error;
-      await this.resetPersistentState();
-      this.handle = await this.runtime.ensureSession(this.sessionInput());
-      await this.applyReasoningEffort();
-      await this.sendTurn(prompt);
+    let recoveredModel = false;
+    let recoveredMissingSession = false;
+    while (true) {
+      try {
+        await this.sendTurn(prompt);
+        return;
+      } catch (error) {
+        if (!recoveredModel && this.canRecoverUnadvertisedModel(error, 'send')) {
+          recoveredModel = true;
+          await this.recoverUnadvertisedModel(error);
+          continue;
+        }
+        if (!recoveredMissingSession && this.isMissingPersistentSession(error)) {
+          recoveredMissingSession = true;
+          await this.resetPersistentState();
+          await this.ensureSessionWithModelRecovery();
+          await this.applyReasoningEffort();
+          continue;
+        }
+        throw error;
+      }
     }
   }
   async interrupt() { if (this.turn) await this.turn.cancel({ reason: 'AgentDock interrupt' }); else if (this.handle) await this.runtime.cancel({ handle: this.handle, reason: 'AgentDock interrupt' }); }

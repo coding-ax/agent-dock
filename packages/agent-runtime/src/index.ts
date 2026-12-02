@@ -845,6 +845,12 @@ export class AgentDockRuntime {
 
   private async saveState(session: Session, state: Session['state'], error?: string, interruptIntent?: SessionInterruptIntent) {
     this.touch(session.id);
+    // 防止旧内存快照（例如 runTask 开头读出的 session）覆盖轮次中通过 setModel / model_fallback 更新后的模型与思考深度。
+    const latest = await this.repos.sessions.get(session.id);
+    if (latest) {
+      session.model = latest.model;
+      session.reasoningEffort = latest.reasoningEffort;
+    }
     session.state = state; session.updatedAt = now(); session.error = error;
     session.interruptIntent = state === 'interrupted' ? interruptIntent : undefined;
     await this.repos.sessions.save(session);
@@ -1269,6 +1275,25 @@ export class AgentDockRuntime {
         }
       }
       await this.repos.artifacts.savePermission(session.id, data);
+    } else if (event.type === 'status' && data?.state === 'model_fallback') {
+      const nextModel = typeof data.fallbackModel === 'string' && data.fallbackModel.trim()
+        ? data.fallbackModel.trim()
+        : undefined;
+      const latest = (await this.repos.sessions.get(session.id)) ?? session;
+      latest.model = nextModel;
+      latest.updatedAt = now();
+      session.model = nextModel;
+      session.updatedAt = latest.updatedAt;
+      await this.repos.sessions.save(latest);
+      data = { ...data, model: nextModel ?? null };
+    } else if (event.type === 'status' && data?.state === 'reasoning_effort_fallback') {
+      const latest = (await this.repos.sessions.get(session.id)) ?? session;
+      latest.reasoningEffort = undefined;
+      latest.updatedAt = now();
+      session.reasoningEffort = undefined;
+      session.updatedAt = latest.updatedAt;
+      await this.repos.sessions.save(latest);
+      data = { ...data, reasoningEffort: null };
     } else if (event.type === 'error') {
       await this.repos.artifacts.saveError(session.id, data.message, data.detail);
       // Error events emitted during a turn describe that task. runTask owns the

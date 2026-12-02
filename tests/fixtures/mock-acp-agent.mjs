@@ -1,4 +1,4 @@
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, readFileSync } from 'node:fs';
 import readline from 'node:readline';
 
 const rl = readline.createInterface({ input: process.stdin });
@@ -6,7 +6,15 @@ const send = message => process.stdout.write(`${JSON.stringify(message)}\n`);
 const sessions = new Set();
 const activeHeldTurns = new Map();
 let currentModeId = 'agent';
+const rawModels = process.env.mock_acp_models_file
+  ? readFileSync(process.env.mock_acp_models_file, 'utf8')
+  : (process.env.mock_acp_models || '');
+const advertisedModelIds = rawModels.split(/[,\r\n]+/).map(s => s.trim()).filter(Boolean);
+let currentModelId = advertisedModelIds[0];
 const modes = () => ({ currentModeId, availableModes: ['agent', 'read-only', 'agent-full-access'].map(id => ({ id, name: id })) });
+const models = () => advertisedModelIds.length
+  ? { currentModelId: currentModelId || advertisedModelIds[0], availableModels: advertisedModelIds.map(id => ({ modelId: id, name: id })) }
+  : undefined;
 const pending = new Map();
 const request = (method, params) => new Promise(resolve => { const id = `mock-request-${Date.now()}`; pending.set(id, resolve); send({ jsonrpc: '2.0', id, method, params }); });
 
@@ -33,11 +41,18 @@ rl.on('line', async line => {
   }
   if (method === 'session/new') {
     const sessionId = `mock-${Date.now()}`; sessions.add(sessionId);
-    return send({ jsonrpc: '2.0', id, result: { sessionId, modes: modes() } });
+    const modelState = models();
+    return send({ jsonrpc: '2.0', id, result: { sessionId, modes: modes(), ...(modelState ? { models: modelState } : {}) } });
   }
   if (method === 'session/load' || method === 'session/resume') {
     if (process.env.mock_acp_reject_unknown_load === '1' && !sessions.has(params.sessionId)) return send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Resource not found: ${params.sessionId}` } });
-    sessions.add(params.sessionId); return send({ jsonrpc: '2.0', id, result: { modes: modes() } });
+    sessions.add(params.sessionId);
+    const modelState = models();
+    return send({ jsonrpc: '2.0', id, result: { modes: modes(), ...(modelState ? { models: modelState } : {}) } });
+  }
+  if (method === 'session/set_model') {
+    if (typeof params.modelId === 'string' && params.modelId.trim()) currentModelId = params.modelId.trim();
+    return send({ jsonrpc: '2.0', id, result: {} });
   }
   if (method === 'session/set_mode') {
     if (process.env.mock_reject_mode === '1') return send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Mode rejected' } });
@@ -68,6 +83,10 @@ rl.on('line', async line => {
     // acpx 会把它落进会话记录，但不会放进运行时事件，所以链路只能这样验。
     if (process.env.mock_acp_session_title) {
       send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'session_info_update', title: process.env.mock_acp_session_title } } });
+    }
+    if (prompt.trim().endsWith('inspect current model')) {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: `model:${currentModelId ?? 'none'}` } } } });
+      return send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
     }
     if (prompt === 'inspect test environment') {
       const keys = ['AGENTDOCK_TEST_UPPER', 'AgentDock_Test_Mixed', 'agentdock_test_lower'];

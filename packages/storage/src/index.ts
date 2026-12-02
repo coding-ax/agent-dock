@@ -251,6 +251,8 @@ export function createRepositories(filename: string, options: { nativeFallback?:
         } = s;
         const persisted = {
           ...row,
+          model: row.model ?? null,
+          reasoningEffort: row.reasoningEffort ?? null,
           error: row.error ?? null,
           interruptIntent: row.interruptIntent ?? null,
           archivedAt: row.archivedAt ?? null

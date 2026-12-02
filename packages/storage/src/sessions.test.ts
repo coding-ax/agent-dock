@@ -143,4 +143,22 @@ describe('session last_message_at', () => {
       expect(afterLegacyClear?.outputPlugins).toEqual({ 'local:deploy-approval': true });
     } finally { repos.close(); rmSync(dir, { recursive: true, force: true }); }
   });
+
+  it('clears persisted model and reasoningEffort back to null when save() passes undefined (#27)', async () => {
+    const repos = createRepositories(':memory:');
+    try {
+      await repos.sessions.save(session({ id: 'ses_model', model: 'sonnet[1m]', reasoningEffort: 'high' }));
+      expect(await repos.sessions.get('ses_model')).toMatchObject({ model: 'sonnet[1m]', reasoningEffort: 'high' });
+
+      await repos.sessions.save(session({ id: 'ses_model', model: 'sonnet', reasoningEffort: undefined }));
+      const mapped = await repos.sessions.get('ses_model');
+      expect(mapped?.model).toBe('sonnet');
+      expect(mapped?.reasoningEffort ?? null).toBeNull();
+
+      await repos.sessions.save(session({ id: 'ses_model', model: undefined, reasoningEffort: undefined }));
+      const cleared = await repos.sessions.get('ses_model');
+      expect(cleared?.model ?? null).toBeNull();
+      expect(cleared?.reasoningEffort ?? null).toBeNull();
+    } finally { repos.close(); }
+  });
 });

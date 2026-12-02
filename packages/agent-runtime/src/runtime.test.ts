@@ -1897,4 +1897,40 @@ describe('会话名的三级回退', () => {
       h.repos.close();
     });
   });
+
+  it('persists model_fallback updates/clears to SQLite without being overwritten by turn completion saveState (#27)', async () => {
+    const h = harness();
+    await h.runtime.initialize([agent]);
+    const session = await h.runtime.start({ agentId: 'mock', model: 'sonnet[1m]' });
+    expect((await h.repos.sessions.get(session.id))?.model).toBe('sonnet[1m]');
+
+    // 模拟休眠后唤醒发消息，driver 在 send() 期间触发 model_fallback -> sonnet
+    h.driver.send = vi.fn(async () => {
+      h.emit({
+        type: 'status',
+        data: { state: 'model_fallback', rejectedModel: 'sonnet[1m]', fallbackModel: 'sonnet', message: 'fallback to sonnet' }
+      });
+      h.emit({ type: 'text', data: { text: 'recovered answer' } });
+      h.emit({ type: 'completed', data: { stopReason: 'end_turn' } });
+    });
+    const task1 = await h.runtime.dispatch(session.id, 'first after upgrade');
+    await vi.waitFor(async () => expect((await h.runtime.getTasks(session.id)).find(t => t.id === task1.id)?.status).toBe('completed'));
+    expect((await h.repos.sessions.get(session.id))?.model).toBe('sonnet');
+
+    // 再测试无同系列回退模型（fallbackModel: null）时，SQLite model 被清空为 null/undefined
+    h.driver.send = vi.fn(async () => {
+      h.emit({
+        type: 'status',
+        data: { state: 'model_fallback', rejectedModel: 'sonnet', fallbackModel: null, message: 'fallback to default' }
+      });
+      h.emit({ type: 'text', data: { text: 'default model answer' } });
+      h.emit({ type: 'completed', data: { stopReason: 'end_turn' } });
+    });
+    const task2 = await h.runtime.dispatch(session.id, 'second fallback to default');
+    await vi.waitFor(async () => expect((await h.runtime.getTasks(session.id)).find(t => t.id === task2.id)?.status).toBe('completed'));
+    expect((await h.repos.sessions.get(session.id))?.model ?? null).toBeNull();
+
+    await h.runtime.shutdown();
+    h.repos.close();
+  });
 });
