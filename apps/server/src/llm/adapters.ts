@@ -114,9 +114,16 @@ const openAiChat: LlmFormatAdapter = {
     return openAiContent(asRecord(choice?.message)?.content);
   },
   readTruncated: payload => asRecord(asArray(asRecord(payload)?.choices)[0])?.finish_reason === 'length',
+  readFinishReason: payload => str(asRecord(asArray(asRecord(payload)?.choices)[0])?.finish_reason),
   readDelta: payload => {
     const choice = asRecord(asArray(asRecord(payload)?.choices)[0]);
     return openAiContent(asRecord(choice?.delta)?.content);
+  },
+  readReasoningDelta: payload => {
+    const choice = asRecord(asArray(asRecord(payload)?.choices)[0]);
+    const delta = asRecord(choice?.delta);
+    if (!delta) return undefined;
+    return openAiContent(delta.reasoning_content) ?? openAiContent(delta.reasoning);
   },
   // OpenAI 用哨兵字符串 `data: [DONE]` 结束，不是结构化事件；client 会在解析前先认它，
   // 这里兜一个结构化形态以防某些网关改用事件表示。
@@ -166,12 +173,30 @@ const openAiResponses: LlmFormatAdapter = {
       .join('');
     return text || undefined;
   },
-  readTruncated: payload => asRecord(payload)?.status === 'incomplete',
+  readTruncated: payload => {
+    const record = asRecord(payload);
+    if (record?.status === 'incomplete' || record?.type === 'response.incomplete') return true;
+    return asRecord(record?.response)?.status === 'incomplete';
+  },
+  readFinishReason: payload => {
+    const record = asRecord(payload);
+    const resp = asRecord(record?.response);
+    const incompleteReason = str(asRecord(resp?.incomplete_details)?.reason) ?? str(asRecord(record?.incomplete_details)?.reason);
+    if (incompleteReason) return incompleteReason;
+    return str(resp?.status) ?? str(record?.status);
+  },
   // 只认 delta 事件。response.output_text.done 带的是整段文本而非增量，
   // 当成增量处理会把回答重复计入。
   readDelta: payload => {
     const record = asRecord(payload);
     return record?.type === 'response.output_text.delta' ? str(record.delta) : undefined;
+  },
+  readReasoningDelta: payload => {
+    const record = asRecord(payload);
+    if (record?.type === 'response.reasoning_summary_text.delta' || record?.type === 'response.reasoning_text.delta') {
+      return str(record.delta);
+    }
+    return undefined;
   },
   isTerminal: payload => {
     const type = asRecord(payload)?.type;
@@ -226,7 +251,14 @@ const anthropicMessages: LlmFormatAdapter = {
       .join('');
     return text || undefined;
   },
-  readTruncated: payload => asRecord(payload)?.stop_reason === 'max_tokens',
+  readTruncated: payload => {
+    const record = asRecord(payload);
+    return record?.stop_reason === 'max_tokens' || asRecord(record?.delta)?.stop_reason === 'max_tokens';
+  },
+  readFinishReason: payload => {
+    const record = asRecord(payload);
+    return str(asRecord(record?.delta)?.stop_reason) ?? str(record?.stop_reason);
+  },
   readDelta: payload => {
     const record = asRecord(payload);
     if (record?.type !== 'content_block_delta') return undefined;
@@ -234,6 +266,12 @@ const anthropicMessages: LlmFormatAdapter = {
     // input_json_delta（工具调用）与 thinking_delta 也走 content_block_delta，
     // 不按 delta.type 收窄会把它们当正文拼进去。
     return delta?.type === 'text_delta' ? str(delta.text) : undefined;
+  },
+  readReasoningDelta: payload => {
+    const record = asRecord(payload);
+    if (record?.type !== 'content_block_delta') return undefined;
+    const delta = asRecord(record.delta);
+    return delta?.type === 'thinking_delta' ? str(delta.thinking) : undefined;
   },
   isTerminal: payload => asRecord(payload)?.type === 'message_stop',
   readStreamError,

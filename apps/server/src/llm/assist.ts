@@ -322,7 +322,9 @@ export function buildLlmAssistPrompt(input: LlmAssistInput): BuiltAssistPrompt {
         '3. 不要输出多个候选，也不要附带任何解释。'
       ].join('\n');
       temperature = 0.3;
-      maxTokens = 96;
+      // 为带隐式/显式思考过程的推理模型（如方舟 DeepSeek-V4.1-Flash）留出充足 token 预算，
+      // 避免思考链吃光 96 token 后因 finish_reason=length 截断而产生空正文。
+      maxTokens = 512;
       break;
     }
 

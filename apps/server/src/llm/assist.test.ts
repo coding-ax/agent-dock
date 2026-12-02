@@ -100,7 +100,7 @@ describe('LLM 文本辅助提示词与上下文注入', () => {
     });
     expect(built.systemPrompt).toContain('只输出唯一一行纯标题文本');
     expect(built.systemPrompt).toContain('18 个字符');
-    expect(built.maxTokens).toBe(96);
+    expect(built.maxTokens).toBe(512);
     expect(built.prompt).toContain('全站输入框都接上 AI 辅助写作');
   });
 
@@ -294,8 +294,21 @@ describe('POST /api/llm/assist 路由', () => {
     });
   });
 
-  it('title_generate 返回单行干净标题', async () => {
-    const { service } = createHarness('《修复飞书群聊正则监听》');
+  it('title_generate 返回单行干净标题，且首包空流式响应自动重试后恢复', async () => {
+    const repos = createRepositories(':memory:');
+    repositories.push(repos);
+    let calls = 0;
+    const fetcher = vi.fn<Fetch>(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response(
+          `data: ${JSON.stringify({ id: 'ark-req-1', choices: [{ delta: { content: '' } }] })}\n\ndata: [DONE]\n\n`,
+          { status: 200, headers: { 'content-type': 'text/event-stream', 'x-tt-logid': 'logid-ark-001' } }
+        );
+      }
+      return sseJsonResponse('《修复飞书群聊正则监听》');
+    });
+    const service = new LlmEndpointService({ config: repos.config, fetcher });
     const app = await mount(service);
     await app.inject({ method: 'PUT', url: '/api/llm', payload: validEndpoint });
 
@@ -311,5 +324,8 @@ describe('POST /api/llm/assist 路由', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json().text).toBe('修复飞书群聊正则监听');
+    expect(calls).toBe(2);
+    const body = JSON.parse((fetcher.mock.calls[0]![1] as RequestInit).body as string);
+    expect(body.max_tokens).toBe(512);
   });
 });

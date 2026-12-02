@@ -99,6 +99,10 @@ export interface LlmFormatAdapter {
   readTruncated(payload: unknown): boolean;
   /** 一条 SSE 事件负载里的增量文本；非正文事件返回 undefined。 */
   readDelta(payload: unknown): string | undefined;
+  /** 一条 SSE 事件负载里的思考/推理增量（仅用于诊断，绝不拼入最终正文）。 */
+  readReasoningDelta?(payload: unknown): string | undefined;
+  /** 读取结束原因（如 stop / length / max_tokens / incomplete），用于空流诊断。 */
+  readFinishReason?(payload: unknown): string | undefined;
   /** 这条事件是否表示流结束。 */
   isTerminal(payload: unknown): boolean;
   /** 上游在流中途报错时的消息；不是错误事件返回 undefined。 */

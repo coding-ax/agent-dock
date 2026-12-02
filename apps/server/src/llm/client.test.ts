@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { RuntimeError } from '@agent-dock/agent-dock-shared';
-import { LlmClient, defaultLlmTimeoutMs, type Fetch } from './client.js';
+import { LlmClient, defaultLlmTimeoutMs, type Fetch, type LlmEmptyStreamDiagnostics } from './client.js';
 import type { LlmEndpoint } from './types.js';
 
 const endpoint = (overrides: Partial<LlmEndpoint> = {}): LlmEndpoint => ({
@@ -232,5 +232,173 @@ describe('请求构造', () => {
     await client(fetcher).complete(endpoint({ systemPrompt: '端点提示词' }), { prompt: 'x', systemPrompt: '调用提示词' });
     const body = JSON.parse((fetcher.mock.calls[0]![1] as RequestInit).body as string);
     expect(body.messages[0].content).toBe('调用提示词');
+  });
+});
+
+describe('空流式响应精准诊断与安全重试（#30）', () => {
+  it('偶发空流式响应在未输出任何正文时自动重试一次并成功返回', async () => {
+    const diagnostics: LlmEmptyStreamDiagnostics[] = [];
+    const deltas: string[] = [];
+    let calls = 0;
+    const fetcher = vi.fn<Fetch>(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return response(
+          sse([{ id: 'chatcmpl-empty-1', choices: [{ delta: { role: 'assistant', content: '' }, finish_reason: 'stop' }] }]),
+          { headers: { 'x-request-id': 'req-empty-1' } }
+        );
+      }
+      return response(sse([
+        { choices: [{ delta: { content: '重试后的' } }] },
+        { choices: [{ delta: { content: '标题' }, finish_reason: 'stop' }] }
+      ]));
+    });
+
+    const llm = new LlmClient({ fetcher, retryDelayMs: 5, onDiagnostic: d => diagnostics.push(d) });
+    const result = await llm.complete(endpoint({ model: 'deepseek-v4-1-flash' }), {
+      prompt: '生成标题',
+      onDelta: text => deltas.push(text)
+    });
+
+    expect(calls).toBe(2);
+    expect(result.text).toBe('重试后的标题');
+    expect(deltas).toEqual(['重试后的', '标题']);
+    expect(diagnostics).toHaveLength(1);
+    expect(diagnostics[0]).toMatchObject({
+      reason: 'empty_stream',
+      attempt: 1,
+      maxAttempts: 2,
+      sawDone: true,
+      sawReasoning: false,
+      finishReason: 'stop',
+      requestId: 'req-empty-1'
+    });
+  });
+
+  it('区分 reasoning_truncated（仅思考且 length 截断），不盲目重试且绝不将思考文本冒充正文', async () => {
+    const diagnostics: LlmEmptyStreamDiagnostics[] = [];
+    const deltas: string[] = [];
+    const fetcher = vi.fn<Fetch>(async () => response(
+      sse([
+        { id: 'chatcmpl-r1', choices: [{ delta: { reasoning_content: '让我仔细思考一下标题应该怎么起……' } }] },
+        { id: 'chatcmpl-r1', choices: [{ delta: {}, finish_reason: 'length' }] },
+        // 模拟方舟/OpenAI 尾包 usage chunk，确保之前的 finish_reason=length 不被覆盖
+        { id: 'chatcmpl-r1', choices: [], usage: { prompt_tokens: 100, completion_tokens: 96 } }
+      ]),
+      { headers: { 'x-tt-logid': 'ark-trace-999' } }
+    ));
+
+    const llm = new LlmClient({ fetcher, retryDelayMs: 5, onDiagnostic: d => diagnostics.push(d) });
+    const err = await llm.complete(endpoint({ model: 'deepseek-v4-1-flash' }), {
+      prompt: '生成标题',
+      onDelta: text => deltas.push(text)
+    }).catch(e => e as RuntimeError);
+
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(deltas).toEqual([]);
+    expect(err).toBeInstanceOf(RuntimeError);
+    expect(err.code).toBe('LLM_EMPTY_REPLY');
+    expect(err.message).toContain('思考过程');
+    expect(err.message).toContain('长度上限');
+    expect(err.message).toContain('ark-trace-999');
+    expect(err.message).not.toContain('sk-secret-value');
+    expect(diagnostics[0]).toMatchObject({
+      reason: 'reasoning_truncated',
+      sawReasoning: true,
+      truncated: true,
+      finishReason: 'length',
+      requestId: 'ark-trace-999'
+    });
+  });
+
+  it('区分 reasoning_only 与 stream_interrupted，均受限重试最多一次', async () => {
+    const reasoningDiag: LlmEmptyStreamDiagnostics[] = [];
+    const reasoningFetcher = vi.fn<Fetch>(async () => response(
+      sse([{ id: 'r-only', choices: [{ delta: { reasoning_content: '只在思考' }, finish_reason: 'stop' }] }])
+    ));
+    const llm1 = new LlmClient({ fetcher: reasoningFetcher, retryDelayMs: 1, onDiagnostic: d => reasoningDiag.push(d) });
+    const err1 = await llm1.complete(endpoint(), { prompt: 'x' }).catch(e => e as RuntimeError);
+    expect(reasoningFetcher).toHaveBeenCalledTimes(2);
+    expect(err1.code).toBe('LLM_EMPTY_REPLY');
+    expect(err1.message).toContain('仅输出了思考过程');
+    expect(reasoningDiag.map(d => d.reason)).toEqual(['reasoning_only', 'reasoning_only']);
+
+    const interruptedDiag: LlmEmptyStreamDiagnostics[] = [];
+    const interruptedFetcher = vi.fn<Fetch>(async () => response([
+      'data: {"id":"cut-1","choices":[{"delta":{"role":"assistant"}}]}\n\n'
+    ]));
+    const llm2 = new LlmClient({ fetcher: interruptedFetcher, retryDelayMs: 1, onDiagnostic: d => interruptedDiag.push(d) });
+    const err2 = await llm2.complete(endpoint(), { prompt: 'x' }).catch(e => e as RuntimeError);
+    expect(interruptedFetcher).toHaveBeenCalledTimes(2);
+    expect(err2.code).toBe('LLM_EMPTY_REPLY');
+    expect(err2.message).toContain('结束前中断');
+    expect(err2.message).toContain('cut-1');
+    expect(interruptedDiag[0]).toMatchObject({
+      reason: 'stream_interrupted',
+      sawDone: false,
+      sawTerminal: false,
+      eventCount: 1,
+      requestId: 'cut-1'
+    });
+  });
+
+  it('401/429 与流内错误事件绝不自动重试', async () => {
+    const f401 = vi.fn<Fetch>(async () => response(JSON.stringify({ error: { message: 'bad key' } }), { status: 401 }));
+    await expect(new LlmClient({ fetcher: f401, retryDelayMs: 1 }).complete(endpoint(), { prompt: 'x' }))
+      .rejects.toMatchObject({ code: 'LLM_UNAUTHORIZED' });
+    expect(f401).toHaveBeenCalledTimes(1);
+
+    const f429 = vi.fn<Fetch>(async () => response(JSON.stringify({ error: { message: 'rate limit' } }), { status: 429 }));
+    await expect(new LlmClient({ fetcher: f429, retryDelayMs: 1 }).complete(endpoint(), { prompt: 'x' }))
+      .rejects.toMatchObject({ code: 'LLM_RATE_LIMITED' });
+    expect(f429).toHaveBeenCalledTimes(1);
+
+    const fStreamErr = vi.fn<Fetch>(async () => response(['data: {"type":"error","error":{"message":"overloaded"}}\n\n']));
+    await expect(new LlmClient({ fetcher: fStreamErr, retryDelayMs: 1 }).complete(endpoint({ format: 'anthropic-messages' }), { prompt: 'x' }))
+      .rejects.toMatchObject({ code: 'LLM_UPSTREAM_ERROR' });
+    expect(fStreamErr).toHaveBeenCalledTimes(1);
+  });
+
+  it('Anthropic thinking_delta 与 OpenAI Responses reasoning 截断也能准确识别', async () => {
+    const anthropicDiag: LlmEmptyStreamDiagnostics[] = [];
+    const fAnthropic = vi.fn<Fetch>(async () => response(sse([
+      { type: 'content_block_delta', delta: { type: 'thinking_delta', thinking: 'thinking...' } },
+      { type: 'message_delta', delta: { stop_reason: 'max_tokens' } },
+      { type: 'message_stop' }
+    ], '')));
+    await expect(
+      new LlmClient({ fetcher: fAnthropic, retryDelayMs: 1, onDiagnostic: d => anthropicDiag.push(d) })
+        .complete(endpoint({ format: 'anthropic-messages' }), { prompt: 'x' })
+    ).rejects.toMatchObject({ code: 'LLM_EMPTY_REPLY' });
+    expect(fAnthropic).toHaveBeenCalledTimes(1);
+    expect(anthropicDiag[0]?.reason).toBe('reasoning_truncated');
+
+    const responsesDiag: LlmEmptyStreamDiagnostics[] = [];
+    const fResponses = vi.fn<Fetch>(async () => response(sse([
+      { type: 'response.reasoning_summary_text.delta', delta: 'step 1' },
+      { type: 'response.incomplete', response: { status: 'incomplete', incomplete_details: { reason: 'max_output_tokens' } } }
+    ], '')));
+    await expect(
+      new LlmClient({ fetcher: fResponses, retryDelayMs: 1, onDiagnostic: d => responsesDiag.push(d) })
+        .complete(endpoint({ format: 'openai-responses' }), { prompt: 'x' })
+    ).rejects.toMatchObject({ code: 'LLM_EMPTY_REPLY' });
+    expect(fResponses).toHaveBeenCalledTimes(1);
+    expect(responsesDiag[0]?.reason).toBe('reasoning_truncated');
+  });
+
+  it('重试退避共享总 timeoutMs 预算且超时后清理定时器', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetcher = vi.fn<Fetch>(async () => response(['data: [DONE]\n\n']));
+      const llm = new LlmClient({ fetcher, maxEmptyStreamRetries: 1, retryDelayMs: 1_000 });
+      const pending = llm.complete(endpoint({ timeoutMs: 200 }), { prompt: 'x' });
+      const assertion = expect(pending).rejects.toMatchObject({ code: 'LLM_TIMEOUT' });
+      await vi.advanceTimersByTimeAsync(250);
+      await assertion;
+      expect(fetcher).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
