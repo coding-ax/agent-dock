@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useMemoizedFn } from 'ahooks';
 import { api, type NotificationStreamPayload } from './api';
+import { subscribeGlobalChannel } from './global-event-stream';
 import {
   claimNotificationDelivery,
   desktopNotificationsApi,
@@ -167,18 +168,12 @@ export function useNotificationCenter(options: {
     };
   }, [enabled]);
 
-  // 订阅轻量全局通知 SSE
+  // 订阅多路复用全局 SSE 的 notifications 通道（单连接 / 跨标签页共享）
   useEffect(() => {
-    if (!enabled || typeof EventSource === 'undefined') return;
-    const stream = new EventSource('/api/notifications/stream');
-    const closeOnDenied = () => stream.close();
-    window.addEventListener('agentdock:web-access-denied', closeOnDenied);
+    if (!enabled) return;
 
-    const handleNotification = async (rawEvent: MessageEvent<string>) => {
-      if (typeof rawEvent.data !== 'string' || !rawEvent.data) return;
-      let payload: NotificationStreamPayload;
-      try { payload = JSON.parse(rawEvent.data) as NotificationStreamPayload; }
-      catch { return; }
+    const handleNotification = async (payload: NotificationStreamPayload) => {
+      if (!payload || typeof payload !== 'object' || typeof payload.id !== 'string') return;
 
       const prefs = readLocalNotificationPrefs();
       const desktop = desktopNotificationsApi();
@@ -261,11 +256,9 @@ export function useNotificationCenter(options: {
       }
     };
 
-    stream.addEventListener('notification', handleNotification as unknown as EventListener);
-    return () => {
-      window.removeEventListener('agentdock:web-access-denied', closeOnDenied);
-      stream.removeEventListener('notification', handleNotification as unknown as EventListener);
-      stream.close();
-    };
+    return subscribeGlobalChannel('notifications', frame => {
+      if (frame.event !== 'notification') return;
+      void handleNotification(frame.data as NotificationStreamPayload);
+    });
   }, [enabled, navigate]);
 }

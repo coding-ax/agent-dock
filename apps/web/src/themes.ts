@@ -13,6 +13,7 @@ import {
   type ThemesStateSnapshot
 } from '@agent-dock/agent-dock-shared';
 import { api } from './api';
+import { subscribeGlobalChannel } from './global-event-stream';
 
 export type ThemeMode = ThemePreferenceMode;
 export type ResolvedTheme = CustomThemeMode;
@@ -298,7 +299,7 @@ export const useThemeMode = (): ThemeMode => useThemesState().preferences.modePr
 export const useResolvedTheme = (): ResolvedTheme => useThemesState().resolvedMode;
 
 /**
- * 挂载在 App 根部：首屏拉取服务端持久化主题并订阅 `/api/themes/stream` SSE，
+ * 挂载在 App 根部：首屏拉取服务端持久化主题并订阅多路复用全局 SSE（themes 通道），
  * 确保 CLI（`agent-dock theme create/import-vscode/apply`）或其他标签页改主题时零刷新瞬时热切换。
  */
 export function useThemeSync(options: { enabled?: boolean } = {}): void {
@@ -315,55 +316,36 @@ export function useThemeSync(options: { enabled?: boolean } = {}): void {
     };
     refresh();
 
-    let stream: EventSource | null = null;
-    const closeStream = () => {
-      stream?.close();
-      stream = null;
+    const onThemeUpdated = (rawPayload: unknown) => {
+      if (disposed || !rawPayload || typeof rawPayload !== 'object') return;
+      const payload = rawPayload as {
+        themes?: CustomTheme[];
+        preferences?: ThemePreferences;
+        revision?: number;
+        timestamp?: string;
+      };
+      if (Array.isArray(payload.themes) && payload.preferences) {
+        // 外部 SSE 推来新主题切换时结束临时预览，立刻展示真实生效主题
+        previewThemeState = null;
+        syncThemesSnapshot({
+          themes: payload.themes,
+          preferences: payload.preferences,
+          revision: payload.revision ?? revisionState + 1,
+          updatedAt: payload.timestamp ?? new Date().toISOString()
+        });
+      } else {
+        refresh();
+      }
     };
 
-    if (typeof EventSource !== 'undefined') {
-      stream = new EventSource('/api/themes/stream');
-      const onThemeUpdated = (event: MessageEvent<string>) => {
-        if (disposed || typeof event.data !== 'string' || !event.data) return;
-        try {
-          const payload = JSON.parse(event.data) as {
-            themes?: CustomTheme[];
-            preferences?: ThemePreferences;
-            revision?: number;
-            timestamp?: string;
-          };
-          if (Array.isArray(payload.themes) && payload.preferences) {
-            // 外部 SSE 推来新主题切换时结束临时预览，立刻展示真实生效主题
-            previewThemeState = null;
-            syncThemesSnapshot({
-              themes: payload.themes,
-              preferences: payload.preferences,
-              revision: payload.revision ?? revisionState + 1,
-              updatedAt: payload.timestamp ?? new Date().toISOString()
-            });
-          } else {
-            refresh();
-          }
-        } catch {
-          refresh();
-        }
-      };
-      stream.addEventListener('theme.updated', onThemeUpdated as unknown as EventListener);
-      window.addEventListener('agentdock:web-access-denied', closeStream);
-      window.addEventListener('focus', refresh);
-      return () => {
-        disposed = true;
-        window.removeEventListener('agentdock:web-access-denied', closeStream);
-        window.removeEventListener('focus', refresh);
-        stream?.removeEventListener('theme.updated', onThemeUpdated as unknown as EventListener);
-        closeStream();
-      };
-    }
-
+    const unsubscribe = subscribeGlobalChannel('themes', frame => {
+      if (frame.event === 'theme.updated') onThemeUpdated(frame.data);
+    });
     window.addEventListener('focus', refresh);
     return () => {
       disposed = true;
       window.removeEventListener('focus', refresh);
+      unsubscribe();
     };
   }, [enabled]);
 }

@@ -3,6 +3,8 @@ import { useMemoizedFn } from 'ahooks';
 import type { QueryClient } from '@tanstack/react-query';
 import type { DockEvent, TaskRecoveryRecord } from './api';
 import { mergeEventBatch } from './event-buffer';
+import { trackExternalEventSource } from './global-event-stream';
+import { createVisibilitySuspendController } from './visibility-suspend';
 
 /**
  * 把 EventSource 的 open 回调折成「只在重连时通知」：第一次 open 是正常建连，
@@ -66,17 +68,13 @@ export function useBufferedEventStream(options: {
   // 这里保留 useEffect：订阅 EventSource 属于「与 React 外部系统同步」，是 Effect 的
   // 正当用途，ahooks 没有语义更贴切的封装（useRequest / useMount 都不匹配长连接生命周期）。
   useEffect(() => {
-    if (!sessionId || !enabled) return;
+    if (!sessionId || !enabled || typeof EventSource === 'undefined') return;
     const queryKey = ['events', sessionId];
     const cached = queryClient.getQueryData<DockEvent[]>(queryKey) ?? [];
-    const after = cached.reduce((sequence, event) => Math.max(sequence, event.sequence), 0);
-    const stream = new EventSource(`/api/sessions/${sessionId}/stream?after=${after}`);
-    const onOpen = createReconnectNotifier(reconnect);
-    stream.addEventListener('open', onOpen);
-    // 访问门拒绝（401/403）后立刻断开：否则 EventSource 会按浏览器内置退避无限重连，
-    // 凭证不会凭空恢复，重连只是持续制造 401。拒绝事件由 api 层 fetch 统一派发。
-    const closeOnDenied = () => stream.close();
-    window.addEventListener('agentdock:web-access-denied', closeOnDenied);
+    let lastSequence = cached.reduce((sequence, event) => Math.max(sequence, event.sequence), 0);
+    let stream: EventSource | null = null;
+    let disposed = false;
+    let denied = false;
 
     let pending: DockEvent[] = [];
     let frame = 0;
@@ -95,6 +93,9 @@ export function useBufferedEventStream(options: {
       let event: DockEvent;
       try { event = JSON.parse(message.data) as DockEvent; }
       catch { return; }
+      if (typeof event.sequence === 'number' && event.sequence > lastSequence) {
+        lastSequence = event.sequence;
+      }
       pending.push(event);
       if (!frame) frame = requestAnimationFrame(flush);
       sidecar(event);
@@ -122,19 +123,78 @@ export function useBufferedEventStream(options: {
       }
     };
 
-    for (const name of ['text','thinking','tool_call','tool_result','permission_request','status','task','error','completed','raw_terminal']) stream.addEventListener(name, receive as EventListener);
-    stream.addEventListener('recovery', receiveRecovery as EventListener);
-    stream.addEventListener('output_plugin_interaction', receiveOutputPluginInteraction as EventListener);
+    const eventNames = ['text', 'thinking', 'tool_call', 'tool_result', 'permission_request', 'status', 'task', 'error', 'completed', 'raw_terminal'] as const;
+    let activeOnOpen: (() => void) | null = null;
+
+    const closeStream = () => {
+      if (!stream) return;
+      const current = stream;
+      stream = null;
+      if (activeOnOpen) {
+        current.removeEventListener('open', activeOnOpen);
+        activeOnOpen = null;
+      }
+      for (const name of eventNames) current.removeEventListener(name, receive as EventListener);
+      current.removeEventListener('recovery', receiveRecovery as EventListener);
+      current.removeEventListener('output_plugin_interaction', receiveOutputPluginInteraction as EventListener);
+      current.close();
+      trackExternalEventSource('session', -1);
+    };
+
+    const openStream = () => {
+      if (disposed || denied || stream) return;
+      const latestCached = queryClient.getQueryData<DockEvent[]>(queryKey) ?? [];
+      for (const event of latestCached) {
+        if (typeof event.sequence === 'number' && event.sequence > lastSequence) {
+          lastSequence = event.sequence;
+        }
+      }
+      const nextStream = new EventSource(`/api/sessions/${sessionId}/stream?after=${lastSequence}`);
+      stream = nextStream;
+      trackExternalEventSource('session', 1);
+      activeOnOpen = createReconnectNotifier(reconnect);
+      nextStream.addEventListener('open', activeOnOpen);
+      for (const name of eventNames) nextStream.addEventListener(name, receive as EventListener);
+      nextStream.addEventListener('recovery', receiveRecovery as EventListener);
+      nextStream.addEventListener('output_plugin_interaction', receiveOutputPluginInteraction as EventListener);
+    };
+
+    // 访问门拒绝（401/403）后立刻断开：否则 EventSource 会按浏览器内置退避无限重连，
+    // 凭证不会凭空恢复，重连只是持续制造 401。拒绝事件由 api 层 fetch 统一派发。
+    const closeOnDenied = () => {
+      denied = true;
+      closeStream();
+    };
+    window.addEventListener('agentdock:web-access-denied', closeOnDenied);
+
+    // 后台标签页停留超过宽限期后主动释放会话 SSE 槽位，回到前台后带最新 after 增量续连并刷新任务态（#25）。
+    const visibility = createVisibilitySuspendController({
+      onSuspend: () => {
+        if (frame) {
+          cancelAnimationFrame(frame);
+          frame = 0;
+        }
+        flush();
+        closeStream();
+      },
+      onResume: () => {
+        if (disposed || denied) return;
+        openStream();
+        reconnect();
+      }
+    });
+
+    openStream();
+
     return () => {
+      disposed = true;
+      visibility.dispose();
       window.removeEventListener('agentdock:web-access-denied', closeOnDenied);
-      stream.removeEventListener('open', onOpen);
-      stream.removeEventListener('recovery', receiveRecovery as EventListener);
-      stream.removeEventListener('output_plugin_interaction', receiveOutputPluginInteraction as EventListener);
       if (frame) cancelAnimationFrame(frame);
       // 收尾时把残余事件写进**本次订阅的** queryKey：sessionId 变化时这个 cleanup
       // 先于新 effect 执行，闭包里的 queryKey 仍指向旧会话，不会串台。
       flush();
-      stream.close();
+      closeStream();
     };
   }, [sessionId, enabled, runId, queryClient]);
 }

@@ -135,9 +135,19 @@ class FakeEventSource {
   }
 
   emitNotification(payload: NotificationStreamPayload) {
-    const event = { data: JSON.stringify(payload) } as MessageEvent<string>;
+    const muxFrame = {
+      channel: 'notifications',
+      event: 'notification',
+      id: payload.id,
+      data: payload
+    };
+    const muxEvent = { data: JSON.stringify(muxFrame) } as MessageEvent<string>;
+    for (const listener of this.listeners.get('mux') ?? []) {
+      listener(muxEvent);
+    }
+    const legacyEvent = { data: JSON.stringify(payload) } as MessageEvent<string>;
     for (const listener of this.listeners.get('notification') ?? []) {
-      listener(event);
+      listener(legacyEvent);
     }
   }
 
@@ -303,10 +313,11 @@ describe('useNotificationCenter + useDocumentTitle: 解耦页签标题提醒、�
 
     const activeIds = new Set(['ses-a', 'ses-b', 'ses-c', 'ses-d']);
     renderApp({ primarySessionId: 'ses-a', sessionName: '会话 A', activeSessionIds: activeIds });
+    await flushMicrotasks();
     expect(env.doc.title).toBe('会话 A - AgentDock');
 
     const sse = FakeEventSource.instances[0]!;
-    expect(sse.url).toBe('/api/notifications/stream');
+    expect(sse.url).toBe('/api/events/stream?channels=notifications,themes,locale');
 
     // 1. 切到后台标签页，此时没有后台通知 → 标题保持清爽
     env.setBackgroundTab();
@@ -379,6 +390,7 @@ describe('useNotificationCenter + useDocumentTitle: 解耦页签标题提醒、�
     };
 
     renderApp();
+    await flushMicrotasks();
     const sse = FakeEventSource.instances[0]!;
     env.setBackgroundTab();
 
@@ -412,6 +424,7 @@ describe('useNotificationCenter + useDocumentTitle: 解耦页签标题提醒、�
 
     // 前台停留在首页（无 primarySessionId）
     renderApp(undefined);
+    await flushMicrotasks();
     const sse = FakeEventSource.instances[0]!;
     expect(env.doc.title).toBe('AgentDock');
 
@@ -526,6 +539,7 @@ describe('useNotificationCenter + useDocumentTitle: 解耦页签标题提醒、�
     // 场景 A：关闭侧边栏红点，仅开启标签页标题角标
     updateLocalNotificationPrefs({ sidebarUnreadDot: false, tabTitleBadge: true, soundEnabled: false, systemPopup: false });
     renderApp(true);
+    await flushMicrotasks();
     const sse = FakeEventSource.instances[0]!;
     env.setBackgroundTab();
 

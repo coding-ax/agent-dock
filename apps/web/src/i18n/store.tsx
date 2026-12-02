@@ -23,6 +23,7 @@ import {
   type TranslationParams
 } from '@agent-dock/agent-dock-shared';
 import { api } from '../api';
+import { subscribeGlobalChannel } from '../global-event-stream';
 import { webMessages, type WebMessageKey } from './messages';
 
 export const LOCALE_PREF_STORAGE_KEY = 'agentdock:locale';
@@ -412,8 +413,8 @@ export function useI18n() {
 }
 
 /**
- * Mount in App root: fetches persisted server locale and subscribes to `/api/system/locale/stream`
- * so multi-tab / remote switches propagate seamlessly.
+ * Mount in App root: fetches persisted server locale and subscribes to the multiplexed
+ * global SSE (`locale` channel) so multi-tab / remote switches propagate seamlessly.
  */
 export function useLocaleSync(options: { enabled?: boolean } = {}): void {
   const enabled = options.enabled !== false;
@@ -431,39 +432,19 @@ export function useLocaleSync(options: { enabled?: boolean } = {}): void {
     const onFocus = () => refresh('focus');
     refresh('initial');
 
-    let stream: EventSource | null = null;
-    const closeStream = () => {
-      stream?.close();
-      stream = null;
-    };
-
-    if (typeof EventSource !== 'undefined') {
-      stream = new EventSource('/api/system/locale/stream');
-      const onLocaleUpdated = (event: MessageEvent<string>) => {
-        if (disposed || typeof event.data !== 'string' || !event.data) return;
-        try {
-          const payload = JSON.parse(event.data) as LocaleStateSnapshot;
-          syncLocaleSnapshot(payload, { source: 'sse' });
-        } catch {
-          refresh('focus');
-        }
-      };
-      stream.addEventListener('locale.updated', onLocaleUpdated as unknown as EventListener);
-      window.addEventListener('agentdock:web-access-denied', closeStream);
-      window.addEventListener('focus', onFocus);
-      return () => {
-        disposed = true;
-        window.removeEventListener('agentdock:web-access-denied', closeStream);
-        window.removeEventListener('focus', onFocus);
-        stream?.removeEventListener('locale.updated', onLocaleUpdated as unknown as EventListener);
-        closeStream();
-      };
-    }
-
+    const unsubscribe = subscribeGlobalChannel('locale', frame => {
+      if (disposed || frame.event !== 'locale.updated') return;
+      if (frame.data && typeof frame.data === 'object') {
+        syncLocaleSnapshot(frame.data as LocaleStateSnapshot, { source: 'sse' });
+      } else {
+        refresh('focus');
+      }
+    });
     window.addEventListener('focus', onFocus);
     return () => {
       disposed = true;
       window.removeEventListener('focus', onFocus);
+      unsubscribe();
     };
   }, [enabled]);
 }

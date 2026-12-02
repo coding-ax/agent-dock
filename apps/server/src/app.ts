@@ -53,6 +53,7 @@ import { registerBoardRoutes } from './boards/routes.js';
 import type { BoardService } from './boards/service.js';
 import { registerThemeRoutes } from './themes/routes.js';
 import type { ThemeService } from './themes/service.js';
+import { registerGlobalEventsStreamRoute } from './events-stream.js';
 import { registerTaskRecoveryRoutes } from './task-recovery/routes.js';
 import type { TaskRecoveryService } from './task-recovery/service.js';
 import { registerJsonCompression } from './json-compression.js';
@@ -975,6 +976,11 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   if (options.notifications) registerNotificationRoutes(app, options.notifications, streams);
   if (options.boards) registerBoardRoutes(app, options.boards, streams);
   if (options.themes) registerThemeRoutes(app, options.themes, streams);
+  registerGlobalEventsStreamRoute(app, {
+    notifications: options.notifications,
+    themes: options.themes,
+    locale: options.system?.locale
+  }, streams);
 
   const mimeToExt: Record<string, string> = {
     'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp',

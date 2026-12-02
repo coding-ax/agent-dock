@@ -182,5 +182,6 @@ export function sessionTokenAllows(method: string, pathname: string, sessionId: 
     || pathname === '/api/themes'
     || pathname === '/api/themes/stream'
     || pathname === '/api/notifications/stream'
+    || pathname === '/api/events/stream'
     || pathname === '/api/task-recovery/config';
 }

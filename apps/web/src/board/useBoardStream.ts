@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import type { BoardItemLiveDigest, HydratedBoard } from '../api';
+import { trackExternalEventSource } from '../global-event-stream';
 import { bi } from '../i18n';
+import { createVisibilitySuspendController } from '../visibility-suspend';
 import { useBoardStore } from './board-store';
 
 export type BoardStreamStatus = 'connecting' | 'live' | 'reconnecting';
@@ -52,24 +54,47 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
   activeIdRef.current = activeBoardId;
 
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || typeof EventSource === 'undefined') return;
     let closed = false;
+    let denied = false;
+    let suspended = false;
+    let lastEventId: string | undefined;
     let source: EventSource | null = null;
     let reconnectTimer: number | undefined;
 
-    const connect = () => {
-      if (closed) return;
-      setStatus(prev => (prev === 'live' ? 'live' : 'connecting'));
-      source = new EventSource('/api/boards/stream');
+    const recordLastEventId = (event: Event) => {
+      const id = (event as MessageEvent).lastEventId;
+      if (typeof id === 'string' && id) lastEventId = id;
+    };
 
-      source.addEventListener('ready', () => {
+    const closeSource = () => {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = undefined;
+      if (!source) return;
+      const current = source;
+      source = null;
+      current.close();
+      trackExternalEventSource('board', -1);
+    };
+
+    const connect = () => {
+      if (closed || denied || suspended || source) return;
+      setStatus(prev => (prev === 'live' ? 'live' : 'connecting'));
+      const url = lastEventId ? `/api/boards/stream?after=${encodeURIComponent(lastEventId)}` : '/api/boards/stream';
+      const nextSource = new EventSource(url);
+      source = nextSource;
+      trackExternalEventSource('board', 1);
+
+      nextSource.addEventListener('ready', event => {
+        recordLastEventId(event);
         if (!closed) setStatus('live');
       });
-      source.onopen = () => {
+      nextSource.onopen = () => {
         if (!closed) setStatus('live');
       };
 
-      source.addEventListener('card.progress', event => {
+      nextSource.addEventListener('card.progress', event => {
+        recordLastEventId(event);
         const boardKeyId = activeIdRef.current;
         if (!boardKeyId) return;
         try {
@@ -110,7 +135,8 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
         }
       });
 
-      source.addEventListener('board.mutated', event => {
+      nextSource.addEventListener('board.mutated', event => {
+        recordLastEventId(event);
         try {
           const payload = JSON.parse((event as MessageEvent<string>).data) as BoardMutatedEvent;
           const store = useBoardStore.getState();
@@ -133,7 +159,8 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
         }
       });
 
-      source.addEventListener('task.updated', event => {
+      nextSource.addEventListener('task.updated', event => {
+        recordLastEventId(event);
         try {
           const payload = JSON.parse((event as MessageEvent<string>).data) as BoardTaskUpdatedEvent;
           const curId = activeIdRef.current;
@@ -148,7 +175,8 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
         }
       });
 
-      source.addEventListener('kitten.state', event => {
+      nextSource.addEventListener('kitten.state', event => {
+        recordLastEventId(event);
         try {
           const payload = JSON.parse((event as MessageEvent<string>).data) as BoardKittenStateEvent;
           if (payload.mood) {
@@ -159,21 +187,42 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
         }
       });
 
-      source.onerror = () => {
-        if (closed) return;
+      nextSource.onerror = () => {
+        if (closed || denied || suspended) return;
         setStatus('reconnecting');
-        source?.close();
-        source = null;
-        window.clearTimeout(reconnectTimer);
+        closeSource();
         reconnectTimer = window.setTimeout(connect, 2_200);
       };
     };
 
+    const closeOnDenied = () => {
+      denied = true;
+      closeSource();
+    };
+    window.addEventListener('agentdock:web-access-denied', closeOnDenied);
+
+    // 后台标签页挂起看板 SSE 释放连接槽位，切回前台时带 after 增量续连并刷新看板快照（#25）。
+    const visibility = createVisibilitySuspendController({
+      onSuspend: () => {
+        suspended = true;
+        closeSource();
+      },
+      onResume: () => {
+        suspended = false;
+        if (closed || denied) return;
+        connect();
+        void qc.invalidateQueries({ queryKey: ['boards'] });
+        const curId = activeIdRef.current;
+        if (curId) void qc.invalidateQueries({ queryKey: ['board', curId] });
+      }
+    });
+
     connect();
     return () => {
       closed = true;
-      window.clearTimeout(reconnectTimer);
-      source?.close();
+      visibility.dispose();
+      window.removeEventListener('agentdock:web-access-denied', closeOnDenied);
+      closeSource();
     };
   }, [enabled, qc]);
 
