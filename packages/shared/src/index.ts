@@ -100,6 +100,7 @@ export const agentConfigSchema = z.object({
   model: z.string().optional(),
   extraModels: z.array(z.string()).optional(),
   reasoningEffort: z.string().optional(),
+  fastMode: z.boolean().optional(),
   version: z.string().optional(),
   cwd: z.string().optional(),
   env: z.record(z.string(), z.string()).default({}),
@@ -179,6 +180,8 @@ export interface Session {
   cwd: string;
   model?: string;
   reasoningEffort?: string;
+  /** Codex ACP fast 模式状态（持久化在 sessions 表，休眠唤醒或重连后自动恢复）。 */
+  fastMode?: boolean;
   permissionMode?: PermissionMode;
   source?: string;
   sourceId?: string;
@@ -241,6 +244,14 @@ export interface Session {
   outputPlugins?: Record<string, boolean | null>;
 }
 
+export interface SessionFastModeStatus {
+  supported: boolean;
+  enabled: boolean;
+  agentId: string;
+  model?: string;
+  reason?: string;
+}
+
 /**
  * 从外部 ACP 会话导入历史时的一轮：一轮用户提问 + 它之后的事件。
  * 只服务于「导入外部会话」，正常运行的任务不经过这个结构。
@@ -261,6 +272,7 @@ export interface StartSessionInput {
   sshHost?: string;
   model?: string;
   reasoningEffort?: string;
+  fastMode?: boolean;
   permissionMode?: PermissionMode;
   source?: string;
   sourceId?: string;

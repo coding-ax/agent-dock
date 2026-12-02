@@ -719,9 +719,19 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   // 改名字是纯本地元数据，混在一起会让「切模型失败」和「改名失败」共用同一套错误路径。
   // 空串/null = 恢复自动命名（回落到 Agent 名 / 首条 prompt 摘要），不是存一个空标题。
   app.patch<{ Params: { id: string }; Body: { title?: string | null } }>('/api/sessions/:id/title', async request => runtime.setSessionTitle(request.params.id, request.body?.title ?? null));
-  app.patch<{ Params: { id: string }; Body: { model?: string; reasoningEffort?: string; askUserQuestionEnabled?: boolean | null; outputPlugins?: Record<string, boolean | null> } }>('/api/sessions/:id/config', async request => {
+  app.get<{ Params: { id: string }; Querystring: { probe?: string } }>('/api/sessions/:id/fast-mode', async request => {
+    const probe = request.query?.probe === '1' || request.query?.probe === 'true';
+    return runtime.getFastModeStatus(request.params.id, { probe });
+  });
+  app.patch<{ Params: { id: string }; Body: { model?: string; reasoningEffort?: string; fastMode?: boolean; askUserQuestionEnabled?: boolean | null; outputPlugins?: Record<string, boolean | null> } }>('/api/sessions/:id/config', async request => {
     const model = request.body?.model?.trim();
     const reasoningEffort = request.body?.reasoningEffort?.trim();
+    const hasFastMode = request.body !== undefined
+      && Object.prototype.hasOwnProperty.call(request.body, 'fastMode')
+      && request.body.fastMode !== undefined;
+    if (hasFastMode && typeof request.body.fastMode !== 'boolean') {
+      throw new RuntimeError('INVALID_SESSION_CONFIG', 'fastMode must be a boolean', 400);
+    }
     const hasAskOverride = request.body !== undefined
       && Object.prototype.hasOwnProperty.call(request.body, 'askUserQuestionEnabled')
       && request.body.askUserQuestionEnabled !== undefined;
@@ -742,12 +752,15 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
         }
       }
     }
-    if (!model && !reasoningEffort && !hasAskOverride && !hasOutputPluginsOverride) {
-      throw new RuntimeError('INVALID_SESSION_CONFIG', 'Model, reasoning effort, outputPlugins, or askUserQuestionEnabled is required', 400);
+    if (!model && !reasoningEffort && !hasFastMode && !hasAskOverride && !hasOutputPluginsOverride) {
+      throw new RuntimeError('INVALID_SESSION_CONFIG', 'Model, reasoning effort, fastMode, outputPlugins, or askUserQuestionEnabled is required', 400);
     }
     let updated = model ? await runtime.setModel(request.params.id, model) : undefined;
     if (reasoningEffort) {
       updated = await runtime.setReasoningEffort(request.params.id, reasoningEffort);
+    }
+    if (hasFastMode) {
+      updated = await runtime.setFastMode(request.params.id, request.body.fastMode!);
     }
     if (hasOutputPluginsOverride) {
       updated = await runtime.setOutputPlugins(request.params.id, request.body.outputPlugins!);

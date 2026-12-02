@@ -100,7 +100,7 @@ export function createRepositories(filename: string, options: { nativeFallback?:
     CREATE TABLE IF NOT EXISTS agent_configs (id TEXT PRIMARY KEY, json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS machines (id TEXT PRIMARY KEY, name TEXT NOT NULL, metadata TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, machine_id TEXT, name TEXT NOT NULL, cwd TEXT NOT NULL, pinned_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
-    CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, state TEXT NOT NULL, interrupt_intent TEXT, cwd TEXT NOT NULL, model TEXT, reasoning_effort TEXT, system_prompt TEXT, permission_mode TEXT DEFAULT 'full-trust', source TEXT, source_id TEXT, ssh_host TEXT, archived_at TEXT, protocol TEXT, engine TEXT DEFAULT 'acpx', engine_meta TEXT, last_message_at TEXT, custom_title TEXT, agent_title TEXT, pinned_at TEXT, ask_user_question_enabled INTEGER, output_plugins TEXT, run_id TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, agent_id TEXT NOT NULL, state TEXT NOT NULL, interrupt_intent TEXT, cwd TEXT NOT NULL, model TEXT, reasoning_effort TEXT, fast_mode INTEGER, system_prompt TEXT, permission_mode TEXT DEFAULT 'full-trust', source TEXT, source_id TEXT, ssh_host TEXT, archived_at TEXT, protocol TEXT, engine TEXT DEFAULT 'acpx', engine_meta TEXT, last_message_at TEXT, custom_title TEXT, agent_title TEXT, pinned_at TEXT, ask_user_question_enabled INTEGER, output_plugins TEXT, run_id TEXT NOT NULL, error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, prompt TEXT NOT NULL, sent_prompt TEXT, final_text TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, sequence INTEGER NOT NULL, type TEXT NOT NULL, timestamp TEXT NOT NULL, data TEXT NOT NULL, raw TEXT);
     CREATE UNIQUE INDEX IF NOT EXISTS events_session_seq ON events(session_id, sequence);
@@ -119,6 +119,7 @@ export function createRepositories(filename: string, options: { nativeFallback?:
   // 中断意图：区分用户主动打断与 daemon 重启等意外中断。旧库补 ALTER，历史行保持 NULL。
   if (!sessionColumns.some(column => column.name === 'interrupt_intent')) sqlite.exec('ALTER TABLE sessions ADD COLUMN interrupt_intent TEXT');
   if (!sessionColumns.some(column => column.name === 'reasoning_effort')) sqlite.exec('ALTER TABLE sessions ADD COLUMN reasoning_effort TEXT');
+  if (!sessionColumns.some(column => column.name === 'fast_mode')) sqlite.exec('ALTER TABLE sessions ADD COLUMN fast_mode INTEGER');
   if (!sessionColumns.some(column => column.name === 'system_prompt')) sqlite.exec('ALTER TABLE sessions ADD COLUMN system_prompt TEXT');
   if (!sessionColumns.some(column => column.name === 'permission_mode')) sqlite.exec("ALTER TABLE sessions ADD COLUMN permission_mode TEXT DEFAULT 'full-trust'");
   if (!sessionColumns.some(column => column.name === 'source')) sqlite.exec('ALTER TABLE sessions ADD COLUMN source TEXT');
@@ -190,9 +191,10 @@ export function createRepositories(filename: string, options: { nativeFallback?:
     const engine = isExecutionEngineId(row.engine) ? row.engine : DEFAULT_EXECUTION_ENGINE;
     const engineMeta = parseSessionEngineMetaColumn(row.engineMeta);
     const engineCapabilities = resolveEngineCapabilities(engine, engineMeta, { agentId: row.agentId });
-    const { outputPlugins: _rawPlugins, engine: _rawEngine, engineMeta: _rawEngineMeta, ...rest } = row;
+    const { outputPlugins: _rawPlugins, engine: _rawEngine, engineMeta: _rawEngineMeta, fastMode: rawFastMode, ...rest } = row;
     return {
       ...(rest as unknown as Session),
+      ...(typeof rawFastMode === 'boolean' ? { fastMode: rawFastMode } : {}),
       engine,
       ...(engineMeta ? { engineMeta } : {}),
       engineCapabilities,
@@ -253,6 +255,7 @@ export function createRepositories(filename: string, options: { nativeFallback?:
           ...row,
           model: row.model ?? null,
           reasoningEffort: row.reasoningEffort ?? null,
+          fastMode: typeof row.fastMode === 'boolean' ? row.fastMode : null,
           error: row.error ?? null,
           interruptIntent: row.interruptIntent ?? null,
           archivedAt: row.archivedAt ?? null

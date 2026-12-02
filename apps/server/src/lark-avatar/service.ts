@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { pickFinalAssistantText, RuntimeError, type AgentEvent } from '@agent-dock/agent-dock-shared';
+import { pickFinalAssistantText, RuntimeError, type AgentEvent, type SessionFastModeStatus } from '@agent-dock/agent-dock-shared';
+import { executeFastModeCommand, parseFastModeCommand } from '../lark/fast-mode-command.js';
 import {
   DEFAULT_INBOX_CLEANUP_WARN_THRESHOLD,
   DEFAULT_INBOX_MAX_ITEMS,
@@ -68,6 +69,7 @@ type RuntimeSession = {
   cwd?: string;
   model?: string;
   reasoningEffort?: string;
+  fastMode?: boolean;
 };
 type LarkReplyTarget = {
   rootId?: string;
@@ -114,6 +116,8 @@ export interface LarkAvatarRuntime {
     clientMessageId?: string
   ): Promise<{ id: string; status: string }>;
   getTasks?(id: string): Promise<Array<{ id: string; prompt: string; status: string }>>;
+  setFastMode?(id: string, enabled: boolean): Promise<RuntimeSession>;
+  getFastModeStatus?(id: string, options?: { probe?: boolean }): Promise<SessionFastModeStatus>;
   subscribe?(id: string, listener: (event: AgentEvent) => void): () => void;
 }
 
@@ -1365,6 +1369,53 @@ export class LarkAvatarService {
       return;
     }
 
+    const replyForwardMode = state.config.replyForwardMode;
+
+    // Codex fast 模式控制命令（#31）：在拉取群上下文与拼接 buildAgentPrompt 之前拦截 `/ai /fast ...`，
+    // 直接作用于底层 ACP `fast-mode` 配置项并返回清晰反馈，绝不把 `/fast` 当普通消息发给模型。
+    let effectivePrompt = input.prompt;
+    const fastCmd = parseFastModeCommand(input.prompt);
+    if (fastCmd) {
+      try {
+        const sessionId = await this.sessionForThread(input.item);
+        const session = await this.runtime.getSession(sessionId);
+        const fastResult = await executeFastModeCommand(
+          this.runtime,
+          {
+            id: sessionId,
+            agentId: session?.agentId || state.config.agentId || this.agentId,
+            ...(session?.model || state.config.model ? { model: session?.model || state.config.model } : {}),
+            ...(typeof session?.fastMode === 'boolean' ? { fastMode: session.fastMode } : {})
+          },
+          fastCmd,
+          { entryPrefix: state.config.triggerPrefix || '/ai' }
+        );
+        if (!fastResult.ok || !fastResult.followUpPrompt) {
+          if (replyForwardMode !== 'none') {
+            await this.sendAgentText({
+              item: input.item,
+              text: fastResult.plainText,
+              ...(input.replyTarget ? { replyTarget: input.replyTarget } : {})
+            });
+          }
+          this.store.setInboxState(input.item.id, 'handled');
+          return;
+        }
+        effectivePrompt = fastResult.followUpPrompt;
+      } catch (error) {
+        this.log.warn(`飞书替身 /fast 命令处理失败：${error instanceof Error ? error.message : String(error)}`);
+        if (replyForwardMode !== 'none') {
+          await this.sendAgentText({
+            item: input.item,
+            text: `Codex fast 模式切换失败：${error instanceof Error ? error.message : String(error)}`,
+            ...(input.replyTarget ? { replyTarget: input.replyTarget } : {})
+          }).catch(() => undefined);
+        }
+        this.store.setInboxState(input.item.id, 'handled');
+        return;
+      }
+    }
+
     let context: LarkIncomingMessage[] = [];
     try {
       let position = input.message.position;
@@ -1381,12 +1432,11 @@ export class LarkAvatarService {
     }
     if (!context.length) context = [input.message];
 
-    const replyForwardMode = state.config.replyForwardMode;
     const contextLookup = await this.lookupContext(input.item.chatId, context);
     const agentPrompt = this.buildAgentPrompt({
       item: input.item,
       message: input.message,
-      prompt: input.prompt,
+      prompt: effectivePrompt,
       context,
       chat: contextLookup.chat,
       chatters: contextLookup.chatters,
@@ -1399,7 +1449,7 @@ export class LarkAvatarService {
       const sessionId = await this.sessionForThread(input.item, contextLookup.chat?.name);
       await this.streamAgentTurn({
         sessionId,
-        prompt: input.prompt,
+        prompt: effectivePrompt,
         agentPrompt,
         item: input.item,
         replyForwardMode,

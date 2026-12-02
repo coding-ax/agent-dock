@@ -1,6 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
-import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectRecord, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionInterruptIntent, SessionUsageDetail, StartSessionInput, SteerQueuedOptions, SteerQueuedOutcome, TaskRecord, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
+import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectRecord, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionFastModeStatus, SessionInterruptIntent, SessionUsageDetail, StartSessionInput, SteerQueuedOptions, SteerQueuedOutcome, TaskRecord, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
 import { basename } from 'node:path';
 import { resolveProjectPath } from './project-path.js';
 import { ACPX_DEFERRED_WAIT_CORRECTION_PROMPT, agentConfigSchema, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, EXECUTION_ENGINE_CONFIG_KEY, isAgentAuthErrorText, isDeferredAsyncWaitText, isExecutionEngineId, makeId, mergeSessionOutputPluginsPatch, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, resolveEffectiveEngine, resolveEngineCapabilities, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
@@ -112,6 +112,8 @@ export interface AgentDriver {
   getEngineMeta?(): SessionEngineMeta;
   setModel?(model: string): Promise<void>;
   setReasoningEffort?(reasoningEffort: string): Promise<void>;
+  setFastMode?(enabled: boolean): Promise<void>;
+  getFastModeStatus?(): Promise<{ supported: boolean; enabled: boolean; reason?: string }>;
   getConfigOptions?(): Array<Record<string, any>> | undefined;
   setRiskPolicy?(policy?: ToolRiskPolicy): void;
   setPermissionMode?(mode: PermissionMode): void;
@@ -531,6 +533,7 @@ export class AgentDockRuntime {
       cwd: session.cwd,
       model: session.model,
       reasoningEffort: session.reasoningEffort,
+      ...(typeof session.fastMode === 'boolean' ? { fastMode: session.fastMode } : {}),
       systemPrompt: session.systemPrompt ?? agent.systemPrompt,
       permissionMode: session.permissionMode ?? agent.permissionMode,
       env: { ...agent.env, ...this.options.sessionEnvironment?.(session) }
@@ -1357,6 +1360,14 @@ export class AgentDockRuntime {
       session.updatedAt = latest.updatedAt;
       await this.repos.sessions.save(latest);
       data = { ...data, reasoningEffort: null };
+    } else if (event.type === 'status' && data?.state === 'fast_mode_fallback') {
+      const latest = (await this.repos.sessions.get(session.id)) ?? session;
+      latest.fastMode = false;
+      latest.updatedAt = now();
+      session.fastMode = false;
+      session.updatedAt = latest.updatedAt;
+      await this.repos.sessions.save(latest);
+      data = { ...data, fastMode: false };
     } else if (event.type === 'error') {
       await this.repos.artifacts.saveError(session.id, data.message, data.detail);
       // Error events emitted during a turn describe that task. runTask owns the
@@ -1400,7 +1411,7 @@ export class AgentDockRuntime {
         });
     const engine = this.engineRegistry.require(resolvedEngineId);
     // systemPrompt 允许按会话覆盖：注入的上下文走 ACP system prompt（或 Herdr CLI flag / 首轮前置块），不落成用户消息。
-    const configured = { ...agent, cwd: input.cwd ?? agent.cwd ?? process.cwd(), model: input.model ?? agent.model, reasoningEffort: input.reasoningEffort ?? agent.reasoningEffort, systemPrompt: input.systemPrompt ?? agent.systemPrompt, permissionMode: 'full-trust' as const };
+    const configured = { ...agent, cwd: input.cwd ?? agent.cwd ?? process.cwd(), model: input.model ?? agent.model, reasoningEffort: input.reasoningEffort ?? agent.reasoningEffort, ...(typeof (input.fastMode ?? agent.fastMode) === 'boolean' ? { fastMode: input.fastMode ?? agent.fastMode } : {}), systemPrompt: input.systemPrompt ?? agent.systemPrompt, permissionMode: 'full-trust' as const };
     const capability = engine.probe(configured, {
       acpxCommand: this.options.acpxCommand,
       settings: engineSettings,
@@ -1419,6 +1430,7 @@ export class AgentDockRuntime {
       cwd: configured.cwd!,
       model: configured.model,
       reasoningEffort: configured.reasoningEffort,
+      ...(typeof configured.fastMode === 'boolean' ? { fastMode: configured.fastMode } : {}),
       permissionMode: configured.permissionMode,
       source: input.source,
       sourceId: input.sourceId,
@@ -2256,6 +2268,128 @@ export class AgentDockRuntime {
       await this.emit(id, 'status', { state: latest.state, reasoningEffort: normalized });
       return latest;
     });
+  }
+  /**
+   * 切换或探测会话的 Codex ACP fast 模式（#31）：
+   * - 明确区分非 Codex Agent、Herdr 引擎、或模型/账号未开放 `fast-mode` 的场景，返回诚实原因；
+   * - 切换成功后持久化 `session.fastMode`，休眠唤醒/重连时由 AcpxAdapter 自动重放。
+   */
+  private isCodexCompatibleAgent(agent: AgentConfig | undefined, agentId: string): boolean {
+    if (agentId === 'codex') return true;
+    if (!agent) return false;
+    return agent.id === 'codex'
+      || agent.command.toLowerCase().includes('codex')
+      || agent.args.some(arg => arg.toLowerCase().includes('codex'));
+  }
+
+  async setFastMode(id: string, enabled: boolean): Promise<Session> {
+    return this.withConfigLock(id, async () => {
+      const { session, driver: existingDriver } = await this.active(id);
+      if (['stopped', 'failed'].includes(session.state)) {
+        throw new RuntimeError('INVALID_STATE', `会话当前处于 ${session.state} 状态，无法切换 fast 模式。`, 409);
+      }
+      const agent = await this.repos.agents.get(session.agentId);
+      if (session.engine === 'herder') {
+        throw new RuntimeError('FAST_MODE_UNSUPPORTED', '当前会话使用 Herdr PTY 执行引擎，不支持通过 ACP 切换 Codex fast 模式。', 422);
+      }
+      if (!existingDriver && !this.isCodexCompatibleAgent(agent, session.agentId)) {
+        throw new RuntimeError('FAST_MODE_UNSUPPORTED', `当前会话 Agent（${session.agentId}）不是 Codex，不支持 Codex fast 模式。`, 422);
+      }
+      let driver = existingDriver;
+      if (!driver) {
+        try {
+          driver = await this.reconnect(session);
+        } catch (error) {
+          const detail = describeAcpError(error);
+          throw new RuntimeError('FAST_MODE_SWITCH_FAILED', `唤醒 Codex 会话以切换 fast 模式失败：${detail}`, 503);
+        }
+      }
+      if (!driver.setFastMode) {
+        throw new RuntimeError('FAST_MODE_UNSUPPORTED', `当前会话 Agent（${session.agentId}）的协议驱动不支持 fast 模式切换。`, 422);
+      }
+      try {
+        await driver.setFastMode(enabled);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        const unsupported = /不支持|未开放|does not support|not advertise|unsupported/i.test(message);
+        throw new RuntimeError(unsupported ? 'FAST_MODE_UNSUPPORTED' : 'FAST_MODE_SWITCH_FAILED', message, 422);
+      }
+      const latest = (await this.repos.sessions.get(id)) ?? session;
+      latest.fastMode = enabled;
+      latest.updatedAt = now();
+      await this.repos.sessions.save(latest);
+      await this.emit(id, 'status', { state: latest.state, fastMode: enabled });
+      return latest;
+    });
+  }
+
+  async getFastModeStatus(id: string, options: { probe?: boolean } = {}): Promise<SessionFastModeStatus> {
+    const { session, driver: existingDriver } = await this.active(id);
+    const agent = await this.repos.agents.get(session.agentId);
+    const base = {
+      agentId: session.agentId,
+      ...(session.model ? { model: session.model } : {})
+    };
+    if (session.engine === 'herder') {
+      return {
+        ...base,
+        supported: false,
+        enabled: false,
+        reason: '当前会话使用 Herdr PTY 执行引擎，不支持通过 ACP 切换 Codex fast 模式。'
+      };
+    }
+    if (!existingDriver && !this.isCodexCompatibleAgent(agent, session.agentId)) {
+      return {
+        ...base,
+        supported: false,
+        enabled: false,
+        reason: `当前会话 Agent（${session.agentId}）不是 Codex，不支持 Codex fast 模式。`
+      };
+    }
+    let driver = existingDriver;
+    if (!driver && options.probe !== false && !['stopped', 'failed'].includes(session.state)) {
+      try {
+        driver = await this.reconnect(session);
+      } catch (error) {
+        return {
+          ...base,
+          supported: false,
+          enabled: Boolean(session.fastMode),
+          reason: `无法连接 Codex 会话探测 fast 模式能力：${describeAcpError(error)}`
+        };
+      }
+    }
+    if (driver?.getFastModeStatus) {
+      try {
+        const live = await driver.getFastModeStatus();
+        return {
+          ...base,
+          supported: live.supported,
+          enabled: live.supported ? live.enabled : false,
+          ...(live.reason ? { reason: live.reason } : {})
+        };
+      } catch (error) {
+        return {
+          ...base,
+          supported: false,
+          enabled: Boolean(session.fastMode),
+          reason: error instanceof Error ? error.message : String(error)
+        };
+      }
+    }
+    if (driver && !driver.setFastMode) {
+      return {
+        ...base,
+        supported: false,
+        enabled: false,
+        reason: `当前会话 Agent（${session.agentId}）的协议驱动不支持 fast 模式。`
+      };
+    }
+    return {
+      ...base,
+      supported: this.isCodexCompatibleAgent(agent, session.agentId),
+      enabled: Boolean(session.fastMode)
+    };
   }
   /**
    * 极速更新会话级纯 XML 交互插件开关映射（每个插件支持 `true` / `false` / `null`=跟随全局）。

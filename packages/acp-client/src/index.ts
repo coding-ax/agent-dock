@@ -402,6 +402,33 @@ export function parseUnadvertisedModelFallback(error: unknown, requestedModel?: 
   return { rejectedModel, availableModels, fallbackModel };
 }
 
+export function findFastModeConfigOption(options: readonly Record<string, any>[]): Record<string, any> | undefined {
+  return options.find(option => option?.id === 'fast-mode' || option?.id === 'fast_mode');
+}
+
+export function parseFastModeOptionValue(option: Record<string, any> | undefined): boolean | undefined {
+  if (!option) return undefined;
+  const current = option.currentValue;
+  if (typeof current === 'boolean') return current;
+  if (typeof current === 'string') {
+    const normalized = current.trim().toLowerCase();
+    if (normalized === 'on' || normalized === 'fast' || normalized === 'true' || normalized === 'enabled') return true;
+    if (normalized === 'off' || normalized === 'default' || normalized === 'normal' || normalized === 'false' || normalized === 'disabled') return false;
+  }
+  return undefined;
+}
+
+export function resolveFastModeTargetValue(option: Record<string, any>, enabled: boolean): string {
+  const candidates = enabled ? ['on', 'fast', 'true', 'enabled'] : ['off', 'default', 'normal', 'false', 'disabled'];
+  if (Array.isArray(option.options)) {
+    for (const candidate of candidates) {
+      const hit = option.options.find((item: any) => typeof item?.value === 'string' && item.value.toLowerCase() === candidate);
+      if (hit?.value) return hit.value;
+    }
+  }
+  return enabled ? 'on' : 'off';
+}
+
 export class AcpxAdapter {
   private readonly runtime: AcpRuntime;
   private readonly sessionStore: AcpSessionStore;
@@ -476,9 +503,9 @@ export class AcpxAdapter {
     record.acpx = { ...record.acpx, reset_on_next_ensure: true };
     await this.sessionStore.save(record);
   }
-  private async syncDesiredOptionsBeforeEnsure(): Promise<boolean> {
+  private async syncDesiredOptionsBeforeEnsure(): Promise<{ syncedReasoning: boolean; syncedFastMode: boolean }> {
     const record = await this.sessionStore.load(this.sessionKey);
-    if (!record) return false;
+    if (!record) return { syncedReasoning: false, syncedFastMode: false };
     const acpxState: Record<string, any> = { ...(record.acpx ?? {}) };
     let changed = false;
 
@@ -507,11 +534,25 @@ export class AcpxAdapter {
       }
     }
 
+    let syncedFastMode = false;
+    if (typeof this.agent.fastMode === 'boolean' && storedOptions.length) {
+      const fastOption = findFastModeConfigOption(storedOptions);
+      if (fastOption && typeof fastOption.id === 'string') {
+        const targetValue = resolveFastModeTargetValue(fastOption, this.agent.fastMode);
+        const currentDesired = acpxState.desired_config_options?.[fastOption.id];
+        if (currentDesired !== targetValue) {
+          acpxState.desired_config_options = { ...(acpxState.desired_config_options ?? {}), [fastOption.id]: targetValue };
+          changed = true;
+        }
+        syncedFastMode = true;
+      }
+    }
+
     if (changed) {
       record.acpx = acpxState as typeof record.acpx;
       await this.sessionStore.save(record);
     }
-    return syncedReasoning;
+    return { syncedReasoning, syncedFastMode };
   }
   private async loadConfigOptions(force = false): Promise<Array<Record<string, any>>> {
     if (!force && this.cachedConfigOptions?.length) return this.cachedConfigOptions;
@@ -552,6 +593,40 @@ export class AcpxAdapter {
     // 避免在 start() 阶段额外拉起一次 control CLI，由随后同轮连接一并重放。
     if (reasoning!.currentValue === requested || skipWhenSyncedOnDormantRecord) return;
     const response = await this.runtime.setConfigOption?.({ handle: this.handle, key: reasoning!.id, value: requested });
+    if (response && Array.isArray((response as { configOptions?: unknown }).configOptions)) {
+      this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
+    }
+  }
+  /**
+   * 启动阶段应用已持久化的 Codex fast 模式配置。
+   * 若会话重启或切到不支持 fast 的模型，优雅回落为关闭并发出提示事件，避免卡死整个会话启动。
+   */
+  private async applyFastMode(skipWhenSyncedOnDormantRecord = false) {
+    if (!this.handle || typeof this.agent.fastMode !== 'boolean') return;
+    const requested = this.agent.fastMode;
+    const options = await this.loadConfigOptions(false);
+    let fastOption = findFastModeConfigOption(options);
+    if (!fastOption) {
+      fastOption = findFastModeConfigOption(await this.loadConfigOptions(true));
+    }
+    if (!fastOption || typeof fastOption.id !== 'string') {
+      if (requested) {
+        this.agent.fastMode = false;
+        this.options.onEvent({
+          type: 'status',
+          data: {
+            state: 'fast_mode_fallback',
+            fastMode: false,
+            message: `当前会话（Agent: ${this.agent.id}${this.agent.model ? `，模型: ${this.agent.model}` : ''}）未开放 fast 模式，已自动回退为标准速度。`
+          }
+        });
+      }
+      return;
+    }
+    const current = parseFastModeOptionValue(fastOption);
+    if (current === requested || skipWhenSyncedOnDormantRecord) return;
+    const targetValue = resolveFastModeTargetValue(fastOption, requested);
+    const response = await this.runtime.setConfigOption?.({ handle: this.handle, key: fastOption.id, value: targetValue });
     if (response && Array.isArray((response as { configOptions?: unknown }).configOptions)) {
       this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
     }
@@ -675,11 +750,12 @@ export class AcpxAdapter {
   }
   async start() {
     await this.resetWhenScopedEnvironmentChanged();
-    const syncedDormantReasoning = await this.syncDesiredOptionsBeforeEnsure();
+    const { syncedReasoning, syncedFastMode } = await this.syncDesiredOptionsBeforeEnsure();
     await this.ensureSessionWithModelRecovery();
     try {
       await this.applyCodexPermissionMode();
-      await this.applyReasoningEffort(syncedDormantReasoning);
+      await this.applyReasoningEffort(syncedReasoning);
+      await this.applyFastMode(syncedFastMode);
     } catch (error) {
       await this.stop().catch(() => undefined);
       throw error;
@@ -1062,6 +1138,49 @@ export class AcpxAdapter {
       this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
     }
     this.agent.reasoningEffort = reasoningEffort;
+  }
+  async setFastMode(enabled: boolean) {
+    if (!this.handle) await this.start();
+    let options = await this.loadConfigOptions(false);
+    let fastOption = findFastModeConfigOption(options);
+    if (!fastOption || typeof fastOption.id !== 'string') {
+      options = await this.loadConfigOptions(true);
+      fastOption = findFastModeConfigOption(options);
+    }
+    if (!fastOption || typeof fastOption.id !== 'string') {
+      const reason = isCodexAgent(this.agent)
+        ? `当前 Codex 会话（模型：${this.agent.model ?? '默认'}）未开放 fast-mode 配置项，可能是当前模型、账号套餐或上游代理未支持 fast speed tier。`
+        : `当前 Agent（${this.agent.id}）不支持 Codex fast 模式。`;
+      throw new Error(reason);
+    }
+    const targetValue = resolveFastModeTargetValue(fastOption, enabled);
+    const response = await this.runtime.setConfigOption?.({ handle: this.handle!, key: fastOption.id, value: targetValue });
+    if (response && Array.isArray((response as { configOptions?: unknown }).configOptions)) {
+      this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
+    } else {
+      this.cachedConfigOptions = undefined;
+    }
+    this.agent.fastMode = enabled;
+  }
+  async getFastModeStatus(): Promise<{ supported: boolean; enabled: boolean; reason?: string }> {
+    if (!this.handle) await this.start();
+    let options = await this.loadConfigOptions(false);
+    let fastOption = findFastModeConfigOption(options);
+    if (!fastOption) {
+      options = await this.loadConfigOptions(true);
+      fastOption = findFastModeConfigOption(options);
+    }
+    if (!fastOption || typeof fastOption.id !== 'string') {
+      const reason = isCodexAgent(this.agent)
+        ? `当前 Codex 会话（模型：${this.agent.model ?? '默认'}）未开放 fast-mode 配置项，可能是当前模型、账号套餐或上游代理未支持 fast speed tier。`
+        : `当前 Agent（${this.agent.id}）不支持 Codex fast 模式。`;
+      return { supported: false, enabled: false, reason };
+    }
+    const current = parseFastModeOptionValue(fastOption);
+    return {
+      supported: true,
+      enabled: current ?? Boolean(this.agent.fastMode)
+    };
   }
   setRiskPolicy(policy?: ToolRiskPolicy) { this.riskPolicy = policy; }
   setPermissionMode(mode: PermissionMode) { this.permissionMode = mode; }

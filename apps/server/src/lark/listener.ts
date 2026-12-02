@@ -70,6 +70,10 @@ import {
   type LarkRegexTriggerHitType
 } from './regex-triggers.js';
 import {
+  executeFastModeCommand,
+  parseFastModeCommand
+} from './fast-mode-command.js';
+import {
   ASK_USER_QUESTION_ANSWER_ORIGIN,
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
   BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
@@ -91,6 +95,7 @@ import {
   stripAgentStreamErrorSuffix,
   summarizeAskUserQuestionAnswer,
   type OutputPluginRegistry,
+  type SessionFastModeStatus,
   type SteerQueuedMode,
   type SteerQueuedOptions,
   unresolvedToolCallsAfterAnswer
@@ -110,6 +115,8 @@ export interface LarkRuntime {
   stop?(id: string): Promise<unknown>;
   restart?(id: string): Promise<Session>;
   setPermissionMode?(id: string, mode: PermissionMode): Promise<Session>;
+  setFastMode?(id: string, enabled: boolean): Promise<Session>;
+  getFastModeStatus?(id: string, options?: { probe?: boolean }): Promise<SessionFastModeStatus>;
   send(id: string, prompt: string, agentPrompt?: string): Promise<unknown>;
   dispatch?(id: string, prompt: string, mode?: 'queue' | 'interrupt', agentPrompt?: string, riskPolicy?: ToolRiskPolicy, origin?: string, clientMessageId?: string): Promise<{ id: string; status: string; queuedAhead?: number }>;
   getTasks?(id: string): Promise<TaskRecord[]>;
@@ -258,6 +265,8 @@ type LarkTask = {
   };
   /** 任务来源（例如 AskUserQuestion 作答轮次为 ask-user-question-answer）。 */
   origin?: string;
+  /** 剥离机器人 @ 提及、尚未拼接发送人姓名与话题/引用上下文前的原始用户文本（用于 `/fast` 等控制命令精准识别）。 */
+  rawUserText?: string;
   /** 覆盖发给 Agent 的自然语言正文（当 task.prompt 承载结构化载荷时使用）。 */
   agentPromptOverride?: string;
   /** 客户端幂等键，用于防重派发。 */
@@ -640,7 +649,7 @@ async function parsePrompt(
   const prompt = contextBlocks.length
     ? `${contextBlocks.join('\n\n')}\n\n==== 当前消息 ====\n${current}`
     : current;
-  return { prompt, resources: [...rootResources, ...quotedResources, ...parsed.resources] };
+  return { prompt, rawText: text, resources: [...rootResources, ...quotedResources, ...parsed.resources] };
 }
 
 const resourceExtensions: Record<string, string> = {
@@ -2856,6 +2865,7 @@ export class LarkMessageCoordinator {
         });
       } else {
         task.prompt = parsed.prompt;
+        task.rawUserText = parsed.rawText;
       }
       task.resources = parsed.resources;
       await this.runTurn(task);
@@ -4182,8 +4192,8 @@ export class LarkMessageCoordinator {
       : forceMainThread
         ? { replyInThread: false, forceMainThread: true }
         : {};
-    const prompt = task.prompt;
-    const cardTaskName = task.taskDisplayName ?? formatLarkCardTaskName(prompt, task.regexTrigger);
+    let prompt = task.prompt;
+    let cardTaskName = task.taskDisplayName ?? formatLarkCardTaskName(prompt, task.regexTrigger);
     const larkSourceBadge = () => buildLarkOriginSourceBadge(undefined, this.larkOriginBadgeVariantForTask(task));
     const explicitInitiator = (event.senderType !== 'app' && event.senderType !== 'bot')
       ? normalizeLarkMentionOpenId(event.senderOpenId, { excludeOpenId: this.botOpenId })
@@ -4347,6 +4357,43 @@ export class LarkMessageCoordinator {
         lineage: this.getLineage?.(),
         service: this.service
       });
+    }
+
+    // Codex fast 模式控制命令（#31）：必须在任何预注入 Prompt / `[用户请求]` 上下文包装之前拦截，
+    // 直接作用于底层 ACP `fast-mode` 配置项并回传清晰的成功/状态/不支持反馈，绝不误把命令当普通文本发给模型。
+    if (!task.regexTrigger && !task.origin) {
+      const commandSource = task.rawUserText ?? prompt;
+      const fastCmd = parseFastModeCommand(commandSource);
+      if (fastCmd) {
+        const fastResult = await executeFastModeCommand(this.runtime, session, fastCmd);
+        if (!fastResult.ok || !fastResult.followUpPrompt) {
+          task.state = fastResult.ok ? 'completed' : 'failed';
+          task.startedAt = Date.now();
+          if (!fastResult.ok) task.failureReason = fastResult.title;
+          const card = await deliverTaskFailure(this.service, event, config, {
+            state: fastResult.ok ? 'completed' : 'failed',
+            retryable: false,
+            sourceBadge: larkSourceBadge(),
+            ...mentionOpt(),
+            taskId: task.id,
+            taskName: fastResult.title,
+            markdown: fastResult.markdown,
+            sessionId: session.id,
+            ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}),
+            ...replyDeliveryOpt
+          }, this.log);
+          if (card.messageId) task.cardMessageId = card.messageId;
+          if (reactionId && !config.quietReply) await this.service.deleteReaction(event.messageId, reactionId).catch(() => undefined);
+          return;
+        }
+        const strippedPrompt = commandSource && prompt.endsWith(commandSource)
+          ? `${prompt.slice(0, prompt.length - commandSource.length)}${fastResult.followUpPrompt}`
+          : fastResult.followUpPrompt;
+        prompt = strippedPrompt;
+        task.prompt = strippedPrompt;
+        task.rawUserText = fastResult.followUpPrompt;
+        cardTaskName = task.taskDisplayName ?? formatLarkCardTaskName(fastResult.followUpPrompt, task.regexTrigger);
+      }
     }
 
     const sessionAlreadyBusy = Boolean(this.runtime.dispatch)
