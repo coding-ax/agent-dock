@@ -1241,6 +1241,9 @@ export class LarkCardService {
     idempotencyKey?: string;
   }): Promise<LarkMessageResult> {
     const messageId = required(input.messageId, 'messageId');
+    if (messageId.startsWith('omt_')) {
+      throw new LarkServiceError('INVALID_MESSAGE_ID', 'messageId must be an om_* message ID, not an omt_* thread ID', 400);
+    }
     const idempotencyKey = input.idempotencyKey?.trim().slice(0, 50);
     const card = input.sourceBadge ? withLarkCardSourceBadge(input.card, input.sourceBadge) : input.card;
     const payload = await this.request(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
@@ -1344,6 +1347,9 @@ export class LarkCardService {
 
   async reply(input: LarkReplyInput): Promise<LarkMessageResult> {
     const messageId = required(input.messageId, 'messageId');
+    if (messageId.startsWith('omt_')) {
+      throw new LarkServiceError('INVALID_MESSAGE_ID', 'messageId must be an om_* message ID, not an omt_* thread ID', 400);
+    }
     const cardInput = await this.cardInput(input);
     // messageId 必须是 om_* 消息 ID；话题回复通过 reply_in_thread 显式声明，不能把 omt_* thread_id 当成 messageId。
     const payload = await this.request(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
@@ -1642,6 +1648,9 @@ export class LarkCardService {
 
   async replyText(input: LarkReplyTextInput): Promise<LarkMessageResult> {
     const messageId = required(input.messageId, 'messageId');
+    if (messageId.startsWith('omt_')) {
+      throw new LarkServiceError('INVALID_MESSAGE_ID', 'messageId must be an om_* message ID, not an omt_* thread ID', 400);
+    }
     const payload = await this.request(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
       body: {
         msg_type: 'text', content: JSON.stringify({ text: required(input.text, 'text') }),

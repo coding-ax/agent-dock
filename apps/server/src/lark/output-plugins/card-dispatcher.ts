@@ -45,6 +45,8 @@ export interface DispatchLarkOutputPluginCardInput {
   replyToMessageId?: string;
   replyInThread?: boolean;
   forceMainThread?: boolean;
+  /** 严格要求通过 replyInteractiveCard 回复（例如话题绑定同步）；不可回复时直接报错，绝不回退群主消息流。 */
+  requireReply?: boolean;
   threadId?: string;
   rootId?: string;
   webBaseUrl?: string;
@@ -141,11 +143,20 @@ export async function dispatchLarkOutputPluginCard(
   const taskId = input.taskId?.trim() || undefined;
   if (!widgetId || !sessionId || !targetChatId) return undefined;
 
+  const replyToMessageId = input.replyToMessageId?.trim();
   const canReply = !input.forceMainThread
-    && Boolean(input.replyToMessageId?.trim())
-    && !input.replyToMessageId!.startsWith('askq-reply-')
-    && !input.replyToMessageId!.startsWith('outp-reply-')
+    && Boolean(replyToMessageId)
+    && !replyToMessageId!.startsWith('askq-reply-')
+    && !replyToMessageId!.startsWith('outp-reply-')
+    && !replyToMessageId!.startsWith('omt_')
     && typeof input.service.replyInteractiveCard === 'function';
+  if (input.requireReply && !canReply) {
+    throw new LarkServiceError(
+      'LARK_THREAD_REPLY_REQUIRED',
+      'Thread-scoped interactive card requires a valid om_* replyToMessageId and replyInteractiveCard support',
+      400
+    );
+  }
   if (!canReply && typeof input.service.sendInteractiveCard !== 'function') {
     return undefined;
   }
@@ -192,7 +203,7 @@ export async function dispatchLarkOutputPluginCard(
     const deliverCard = (payloadCard: Record<string, unknown>, idemKey: string) => (
       canReply
         ? input.service.replyInteractiveCard!({
-            messageId: input.replyToMessageId!,
+            messageId: replyToMessageId!,
             card: payloadCard,
             ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
             replyInThread: Boolean(input.replyInThread),
@@ -237,7 +248,7 @@ export async function dispatchLarkOutputPluginCard(
       ...(input.receiveIdType === 'open_id' ? { receiveId: targetChatId } : {}),
       chatType: input.chatType,
       messageId: sent.messageId,
-      ...(input.replyToMessageId ? { replyToMessageId: input.replyToMessageId } : {}),
+      ...(replyToMessageId ? { replyToMessageId } : {}),
       ...(input.replyInThread ? { replyInThread: true } : {}),
       ...(input.threadId ? { threadId: input.threadId } : {}),
       ...(input.rootId ? { rootId: input.rootId } : {}),

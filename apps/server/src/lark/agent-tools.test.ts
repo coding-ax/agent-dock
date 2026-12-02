@@ -447,6 +447,13 @@ describe('Agent group collaboration domain service', () => {
     expect(current.replyText).not.toHaveBeenCalled();
   });
 
+  it('describes topic-scoped vs unscoped group turn-sync routing accurately in promptForSession', async () => {
+    const { tools } = await setup({ cli_current: fakeClient() });
+    const prompt = await tools.promptForSession(session({ sourceId: 'cli_current:oc_group:group:thread:omt_topic_1' }), '继续处理');
+    expect(prompt).toContain('绑定到飞书话题的会话会自动回复回原话题');
+    expect(prompt).toContain('无话题范围的普通群/托管群绑定同步至群主线程');
+  });
+
   it('can deliberately reply inside a topic or start an independent group message', async () => {    const current = fakeClient();
     const { tools, token } = await setup({ cli_current: current });
     await expect(tools.send(token, { content: '话题内结论', replyTo: 'om_topic_root', inThread: true, idempotencyKey: 'thread-1' })).resolves.toEqual({ messageId: 'om_reply', chatId: 'oc_group' });

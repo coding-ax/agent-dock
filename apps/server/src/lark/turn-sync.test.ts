@@ -11,7 +11,7 @@ import type {
   TaskRecord
 } from '@agent-dock/agent-dock-shared';
 import { saveLarkConfig, type SaveLarkConfigInput } from './config.js';
-import { LarkAgentToolCapabilityRegistry, LarkAgentToolsService } from './agent-tools.js';
+import { LarkAgentToolCapabilityRegistry, LarkAgentToolsService, larkGroupToolsPrompt } from './agent-tools.js';
 import {
   createHandoverLookup,
   larkHandoverChannel,
@@ -20,9 +20,10 @@ import {
 } from './handover-binding.js';
 import type { HandoverCatLike } from './kitten-handover.js';
 import { LARK_ASK_CARD_CHANNEL } from './ask-user-question-card.js';
+import { LARK_OUTPUT_PLUGIN_CARD_CHANNEL } from './output-plugins/index.js';
 import { LarkMessageCoordinator } from './listener.js';
 import { registerLarkRoutes } from './routes.js';
-import { buildLarkCard, LarkServiceError } from './service.js';
+import { buildLarkCard, createLarkCardService, LarkServiceError, type LarkChatMessage } from './service.js';
 import { LarkTurnTracker } from './turn-tracker.js';
 import {
   classifyTurnSource,
@@ -30,6 +31,7 @@ import {
   isSilentScheduledOutput,
   larkSyncCardChannel,
   LarkTurnSyncService,
+  parseLarkThreadScope,
   redactSensitiveContent,
   type LarkTurnSyncCardPort,
   type LarkTurnSyncRuntime
@@ -39,6 +41,7 @@ const bundles: RepositoryBundle[] = [];
 const cleanups: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
+  vi.useRealTimers();
   while (cleanups.length) {
     const fn = cleanups.pop()!;
     await fn();
@@ -145,13 +148,46 @@ class FakeSyncRuntime implements LarkTurnSyncRuntime {
   }
 }
 
-function fakeCardService() {
+function fakeCardService(options: {
+  threadMessages?: Record<string, LarkChatMessage[]>;
+} = {}) {
   let seq = 0;
   const send = vi.fn(async (input?: { chatId?: string; receiveId?: string }) => ({ messageId: `om_card_${++seq}`, chatId: input?.chatId ?? input?.receiveId ?? 'oc_handover_group' }));
+  const reply = vi.fn(async (_input: { messageId: string; replyInThread?: boolean; idempotencyKey?: string }) => ({ messageId: `om_reply_card_${++seq}`, chatId: 'oc_handover_group' }));
   const update = vi.fn(async (input: { messageId: string }) => ({ messageId: input.messageId, chatId: 'oc_handover_group' }));
   const sendText = vi.fn(async (input?: { chatId?: string; receiveId?: string }) => ({ messageId: `om_text_${++seq}`, chatId: input?.chatId ?? input?.receiveId ?? 'oc_handover_group' }));
+  const replyText = vi.fn(async (_input: { messageId: string; text: string; replyInThread?: boolean; idempotencyKey?: string }) => ({ messageId: `om_reply_text_${++seq}`, chatId: 'oc_handover_group' }));
   const sendInteractiveCard = vi.fn(async (input?: { chatId?: string; receiveId?: string }) => ({ messageId: `om_plugin_${++seq}`, chatId: input?.chatId ?? input?.receiveId ?? 'oc_handover_group' }));
-  return { send, update, sendText, sendInteractiveCard } satisfies LarkTurnSyncCardPort;
+  const replyInteractiveCard = vi.fn(async (_input: { messageId: string; card: Record<string, unknown>; replyInThread?: boolean; idempotencyKey?: string }) => ({ messageId: `om_reply_plugin_${++seq}`, chatId: 'oc_handover_group' }));
+  const listChatMessages = vi.fn(async (input: { threadId?: string; chatId?: string; order?: 'asc' | 'desc'; pageSize?: number; pageToken?: string }) => ({
+    items: (input.threadId ? options.threadMessages?.[input.threadId] : undefined) ?? [],
+    hasMore: false
+  }));
+  return {
+    send,
+    reply,
+    update,
+    sendText,
+    replyText,
+    sendInteractiveCard,
+    replyInteractiveCard,
+    listChatMessages
+  } satisfies LarkTurnSyncCardPort;
+}
+
+function makeLarkThreadMessage(overrides: Partial<LarkChatMessage> & { messageId: string }): LarkChatMessage {
+  return {
+    chatId: 'oc_normal_grp',
+    threadId: 'omt_topic_1',
+    messageType: 'text',
+    createTime: '1700000000000',
+    sender: { id: 'ou_user_1', type: 'user', name: '测试用户' },
+    rawContent: JSON.stringify({ text: '话题消息' }),
+    mentions: [],
+    deleted: false,
+    updated: false,
+    ...overrides
+  };
 }
 
 describe('turn sync classification & safety helpers', () => {
@@ -1151,11 +1187,17 @@ describe('LarkTurnSyncService', () => {
     expect(skippedWeb).toEqual({ action: 'skipped', reason: 'category_disabled:web' });
   });
 
-  it('syncs ordinary Feishu group chat sessions (including thread-scoped) directly to group main thread and honors per-session overrides', async () => {
+  it('syncs unscoped ordinary Feishu group chat sessions to group main thread, keeps thread-scoped sessions inside their topic, and honors per-session overrides', async () => {
     const repos = createTestRepos();
     await seedBot(repos, { quietReply: false });
 
     const runtime = new FakeSyncRuntime();
+    runtime.addSession({
+      id: 'ses_grp_unscoped',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_normal_grp:group:user:ou_alice',
+      title: '项目群主线程会话'
+    });
     runtime.addSession({
       id: 'ses_grp_thread',
       source: 'lark',
@@ -1163,18 +1205,53 @@ describe('LarkTurnSyncService', () => {
       title: '项目群话题会话'
     });
 
-    const cardService = fakeCardService();
+    const cardService = fakeCardService({
+      threadMessages: {
+        omt_topic_1: [
+          makeLarkThreadMessage({ messageId: 'om_deleted_first', deleted: true }),
+          makeLarkThreadMessage({ messageId: 'om_wrong_chat', chatId: 'oc_other_grp', threadId: 'omt_topic_1' }),
+          makeLarkThreadMessage({ messageId: 'om_wrong_thread', chatId: 'oc_normal_grp', threadId: 'omt_other_topic' }),
+          makeLarkThreadMessage({ messageId: 'omt_topic_1', chatId: 'oc_normal_grp', threadId: 'omt_topic_1' }),
+          makeLarkThreadMessage({ messageId: 'om_topic_anchor_1', chatId: 'oc_normal_grp', threadId: 'omt_topic_1' })
+        ]
+      }
+    });
+    const tracker = new LarkTurnTracker();
     const syncService = new LarkTurnSyncService({
       runtime,
       configRepository: repos.config,
       cardMappings: repos.channelMappings,
-      turnTracker: new LarkTurnTracker(),
+      turnTracker: tracker,
       resolveService: async () => cardService,
       log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
     });
     syncService.start();
     cleanups.push(() => syncService.close());
 
+    // 1) 无范围普通群（group:user:...）维持直发群主线程
+    const unscopedRes = await syncService.handleTurnEvent({
+      id: 'tevt_grp_unscoped',
+      kind: 'completed',
+      sessionId: 'ses_grp_unscoped',
+      taskId: 'task_grp_unscoped',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_normal_grp:group:user:ou_alice',
+      summary: '普通群主线程同步。',
+      timestamp: new Date().toISOString()
+    });
+    expect(unscopedRes).toMatchObject({
+      action: 'synced_card',
+      category: 'web',
+      chatId: 'oc_normal_grp',
+      chatType: 'group',
+      bindingKind: 'lark-group'
+    });
+    expect(cardService.send).toHaveBeenCalledTimes(1);
+    expect(cardService.send.mock.calls[0]![0]).toMatchObject({ chatId: 'oc_normal_grp' });
+    expect(cardService.reply).not.toHaveBeenCalled();
+
+    // 2) 话题绑定会话（group:thread:omt_topic_1）严格解析非删除同群同话题 om_* 锚点并在话题内回复
     runtime.addTask({
       id: 'task_grp_1',
       sessionId: 'ses_grp_thread',
@@ -1199,15 +1276,26 @@ describe('LarkTurnSyncService', () => {
       category: 'web',
       chatId: 'oc_normal_grp',
       chatType: 'group',
-      bindingKind: 'lark-group'
+      bindingKind: 'lark-group',
+      threadId: 'omt_topic_1'
     });
-    // 始终直发群主线程，不带 replyTo / replyInThread
-    const sendArg = cardService.send.mock.calls[0]![0] as Record<string, unknown>;
-    expect(sendArg.chatId).toBe('oc_normal_grp');
-    expect(sendArg.replyTo).toBeUndefined();
-    expect(sendArg.replyInThread).toBeUndefined();
+    expect(cardService.listChatMessages).toHaveBeenCalledWith({
+      threadId: 'omt_topic_1',
+      order: 'desc',
+      pageSize: 50
+    });
+    expect(cardService.send).toHaveBeenCalledTimes(1); // 仍只有上面无范围群的 1 次
+    expect(cardService.reply).toHaveBeenCalledTimes(1);
+    expect(cardService.reply.mock.calls[0]![0]).toMatchObject({
+      messageId: 'om_topic_anchor_1',
+      replyInThread: true,
+      state: 'completed',
+      readOnly: true,
+      idempotencyKey: 'tsync_task_grp_1_completed'
+    });
+    expect(tracker.isOutboundMessage('om_reply_card_2')).toBe(true);
 
-    // 单会话覆写关闭该普通飞书群会话的总开关
+    // 3) 单会话覆写关闭该普通飞书群话题会话的总开关
     await saveSessionTurnSyncOverride(repos.channelMappings, 'ses_grp_thread', { enabled: false });
     const skipped = await syncService.handleTurnEvent({
       id: 'tevt_grp_2',
@@ -1688,5 +1776,951 @@ describe('LarkTurnSyncService', () => {
     const byTask = new Map(rows.map(row => [row.externalId, JSON.parse(row.extra ?? '{}')]));
     expect(byTask.get('task_orphan_ok')).toMatchObject({ state: 'interrupted', card_message_id: 'om_orphan_1' });
     expect(byTask.get('task_orphan_expired')).toMatchObject({ state: 'interrupted', card_message_id: 'om_orphan_replacement' });
+  });
+
+  it('parses thread:<omt_*> and regex-thread:<om_*> scopes strictly while leaving unscoped groups unchanged', () => {
+    expect(parseLarkThreadScope('thread:omt_topic_123')).toEqual({ threadId: 'omt_topic_123' });
+    expect(parseLarkThreadScope('regex-thread:om_trigger_456')).toEqual({ replyMessageId: 'om_trigger_456' });
+    expect(parseLarkThreadScope('')).toEqual({});
+    expect(parseLarkThreadScope('chat')).toEqual({});
+    expect(parseLarkThreadScope('user:ou_alice')).toEqual({});
+    expect(parseLarkThreadScope('message:om_root')).toEqual({});
+    expect(parseLarkThreadScope('thread:om_not_thread')).toEqual({ invalidThreadScope: 'thread:om_not_thread' });
+    expect(parseLarkThreadScope('regex-thread:omt_not_msg')).toEqual({ invalidThreadScope: 'regex-thread:omt_not_msg' });
+  });
+
+  it('keeps quiet final text and trailing interactive plugin cards strictly inside the bound topic', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos, { quietReply: true });
+
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession({
+      id: 'ses_topic_quiet',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_topic_grp:group:thread:omt_quiet_1',
+      title: '静默话题会话'
+    });
+
+    const cardService = fakeCardService({
+      threadMessages: {
+        omt_quiet_1: [
+          makeLarkThreadMessage({ messageId: 'om_quiet_anchor', chatId: 'oc_topic_grp', threadId: 'omt_quiet_1' })
+        ]
+      }
+    });
+    const tracker = new LarkTurnTracker();
+    const syncService = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: tracker,
+      resolveService: async () => cardService,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    });
+    syncService.start();
+    cleanups.push(() => syncService.close());
+
+    // 1) 静默文本 + 尾部 AskUserQuestion 交互卡：均严格在原话题内 replyInThread: true，且锚点同轮复用只查一次
+    const quietXmlReply = [
+      '请拍板接下来的发布窗口：',
+      '<agentdock-ask-user-question id="q_topic_quiet_1" title="话题内确认">',
+      '  <question id="slot">',
+      '    <prompt>选择发布窗口</prompt>',
+      '    <option value="now" recommended="true">立刻发布</option>',
+      '    <option value="tonight">今晚发布</option>',
+      '  </question>',
+      '</agentdock-ask-user-question>'
+    ].join('\n');
+    const quietRes = await syncService.handleTurnEvent({
+      id: 'tevt_tq_1',
+      kind: 'completed',
+      sessionId: 'ses_topic_quiet',
+      taskId: 'task_tq_1',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_topic_grp:group:thread:omt_quiet_1',
+      summary: quietXmlReply,
+      timestamp: new Date().toISOString()
+    });
+    expect(quietRes).toMatchObject({
+      action: 'synced_text',
+      chatId: 'oc_topic_grp',
+      chatType: 'group',
+      bindingKind: 'lark-group',
+      threadId: 'omt_quiet_1'
+    });
+    expect(cardService.listChatMessages).toHaveBeenCalledTimes(1);
+    expect(cardService.sendText).not.toHaveBeenCalled();
+    expect(cardService.sendInteractiveCard).not.toHaveBeenCalled();
+    expect(cardService.replyText).toHaveBeenCalledTimes(1);
+    expect(cardService.replyText.mock.calls[0]![0]).toMatchObject({
+      messageId: 'om_quiet_anchor',
+      replyInThread: true,
+      idempotencyKey: 'tsync_q_task_tq_1_completed'
+    });
+    expect(cardService.replyInteractiveCard).toHaveBeenCalledTimes(1);
+    expect(cardService.replyInteractiveCard.mock.calls[0]![0]).toMatchObject({
+      messageId: 'om_quiet_anchor',
+      replyInThread: true
+    });
+    expect(tracker.isOutboundMessage('om_reply_text_1')).toBe(true);
+    expect(tracker.isOutboundMessage('om_reply_plugin_2')).toBe(true);
+    const askRows = await repos.channelMappings.list(LARK_ASK_CARD_CHANNEL);
+    expect(askRows).toHaveLength(1);
+    expect(JSON.parse(askRows[0]!.extra!)).toMatchObject({
+      replyToMessageId: 'om_quiet_anchor',
+      replyInThread: true,
+      threadId: 'omt_quiet_1'
+    });
+
+    // 2) 纯交互卡（无正文）静默模式：同样严格走 replyInteractiveCard + replyInThread: true
+    const onlyConfirmXml = [
+      '<agentdock-confirm-action id="cfm_topic_only_1" title="确认重启沙箱" risk="medium">',
+      '  <summary>仅操作隔离沙箱</summary>',
+      '</agentdock-confirm-action>'
+    ].join('\n');
+    const cardOnlyRes = await syncService.handleTurnEvent({
+      id: 'tevt_tq_2',
+      kind: 'completed',
+      sessionId: 'ses_topic_quiet',
+      taskId: 'task_tq_2',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_topic_grp:group:thread:omt_quiet_1',
+      summary: onlyConfirmXml,
+      timestamp: new Date().toISOString()
+    });
+    expect(cardOnlyRes).toMatchObject({
+      action: 'synced_card',
+      chatId: 'oc_topic_grp',
+      threadId: 'omt_quiet_1'
+    });
+    expect(cardService.sendText).not.toHaveBeenCalled();
+    expect(cardService.sendInteractiveCard).not.toHaveBeenCalled();
+    expect(cardService.replyInteractiveCard).toHaveBeenCalledTimes(2);
+    expect(cardService.replyInteractiveCard.mock.calls[1]![0]).toMatchObject({
+      messageId: 'om_quiet_anchor',
+      replyInThread: true
+    });
+    const confirmRows = await repos.channelMappings.list(LARK_OUTPUT_PLUGIN_CARD_CHANNEL);
+    expect(confirmRows).toHaveLength(1);
+    expect(JSON.parse(confirmRows[0]!.extra!)).toMatchObject({
+      replyToMessageId: 'om_quiet_anchor',
+      replyInThread: true,
+      threadId: 'omt_quiet_1'
+    });
+  });
+
+  it('streams cards inside bound topic, persists thread_id & reply_message_id, and replaces expired cards in the same topic', async () => {
+    vi.useFakeTimers();
+    try {
+      const repos = createTestRepos();
+      await seedBot(repos, { quietReply: false, pushIntervalMs: 500 });
+
+      const runtime = new FakeSyncRuntime();
+      runtime.addSession({
+        id: 'ses_topic_stream',
+        source: 'lark',
+        sourceId: 'cli_bot:oc_stream_topic_grp:group:thread:omt_stream_1'
+      });
+
+      const cardService = fakeCardService({
+        threadMessages: {
+          omt_stream_1: [
+            makeLarkThreadMessage({
+              messageId: 'om_stream_anchor_1',
+              chatId: 'oc_stream_topic_grp',
+              threadId: 'omt_stream_1'
+            })
+          ]
+        }
+      });
+      let updateCount = 0;
+      cardService.update.mockImplementation(async (input: { messageId: string }) => {
+        updateCount += 1;
+        if (updateCount >= 2) {
+          throw new LarkServiceError('LARK_OPENAPI_ERROR', 'message cannot be updated', 502, { upstreamCode: 230012 });
+        }
+        return { messageId: input.messageId, chatId: 'oc_stream_topic_grp' };
+      });
+
+      const tracker = new LarkTurnTracker();
+      const service = new LarkTurnSyncService({
+        runtime,
+        configRepository: repos.config,
+        cardMappings: repos.channelMappings,
+        turnTracker: tracker,
+        resolveService: async () => cardService,
+        nowMs: () => Date.now(),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+      });
+      service.start();
+      cleanups.push(() => service.close());
+
+      await service.handleTurnStart({
+        sessionId: 'ses_topic_stream',
+        taskId: 'task_ts_1',
+        prompt: '排查话题里的构建报错',
+        agentId: 'claude',
+        sessionSource: 'lark',
+        sessionSourceId: 'cli_bot:oc_stream_topic_grp:group:thread:omt_stream_1',
+        timestamp: new Date().toISOString()
+      });
+
+      runtime.pushSessionEvent('ses_topic_stream', {
+        id: 'ev_ts_1',
+        sessionId: 'ses_topic_stream',
+        sequence: 1,
+        type: 'tool_call',
+        timestamp: new Date().toISOString(),
+        data: { id: 'tc_ts_1', name: 'run_command', input: { command: 'pnpm test' }, status: 'running' }
+      });
+
+      // 首帧心跳：通过 reply(replyInThread: true) 在话题内建卡并落盘 thread_id & reply_message_id
+      await vi.advanceTimersByTimeAsync(550);
+      await service.flushPending();
+      expect(cardService.send).not.toHaveBeenCalled();
+      expect(cardService.reply).toHaveBeenCalledTimes(1);
+      expect(cardService.reply.mock.calls[0]![0]).toMatchObject({
+        messageId: 'om_stream_anchor_1',
+        replyInThread: true,
+        state: 'running',
+        idempotencyKey: 'tsync_task_ts_1'
+      });
+
+      const runningRows = await repos.channelMappings.list(larkSyncCardChannel('cli_bot'));
+      expect(runningRows).toHaveLength(1);
+      expect(JSON.parse(runningRows[0]!.extra!)).toMatchObject({
+        card_message_id: 'om_reply_card_1',
+        thread_id: 'omt_stream_1',
+        reply_message_id: 'om_stream_anchor_1',
+        state: 'running'
+      });
+
+      // 第二次心跳：原地 update
+      runtime.pushSessionEvent('ses_topic_stream', {
+        id: 'ev_ts_2',
+        sessionId: 'ses_topic_stream',
+        sequence: 2,
+        type: 'thinking',
+        timestamp: new Date().toISOString(),
+        data: { text: '正在定位错误堆栈' }
+      });
+      await vi.advanceTimersByTimeAsync(550);
+      await service.flushPending();
+      expect(cardService.update).toHaveBeenCalledTimes(1);
+
+      // 终态更新遇到 230012（卡片过期不可更新）+ 末尾交互卡：替换卡与交互卡均留在原话题，且复用已解析锚点
+      const terminalReply = [
+        '已定位构建错误，请确认是否自动修复。',
+        '<agentdock-ask-user-question id="q_stream_topic_1" title="确认修复">',
+        '  <question id="fix"><prompt>是否自动应用修复？</prompt><option value="yes">应用</option></question>',
+        '</agentdock-ask-user-question>'
+      ].join('\n');
+      const outcome = await service.handleTurnEvent({
+        id: 'tevt_ts_1',
+        kind: 'completed',
+        sessionId: 'ses_topic_stream',
+        taskId: 'task_ts_1',
+        agentId: 'claude',
+        sessionSource: 'lark',
+        sessionSourceId: 'cli_bot:oc_stream_topic_grp:group:thread:omt_stream_1',
+        summary: terminalReply,
+        timestamp: new Date().toISOString()
+      });
+      expect(outcome).toMatchObject({
+        action: 'synced_card',
+        messageId: 'om_reply_card_2',
+        chatId: 'oc_stream_topic_grp',
+        threadId: 'omt_stream_1'
+      });
+      expect(cardService.send).not.toHaveBeenCalled();
+      expect(cardService.sendInteractiveCard).not.toHaveBeenCalled();
+      expect(cardService.listChatMessages).toHaveBeenCalledTimes(1);
+      expect(cardService.reply).toHaveBeenCalledTimes(2);
+      expect(cardService.reply.mock.calls[1]![0]).toMatchObject({
+        messageId: 'om_stream_anchor_1',
+        replyInThread: true,
+        state: 'completed',
+        idempotencyKey: 'tsync_c_task_ts_1_completed'
+      });
+      expect(cardService.replyInteractiveCard).toHaveBeenCalledTimes(1);
+      expect(cardService.replyInteractiveCard.mock.calls[0]![0]).toMatchObject({
+        messageId: 'om_stream_anchor_1',
+        replyInThread: true
+      });
+      expect(tracker.isOutboundMessage('om_reply_card_2')).toBe(true);
+      expect(tracker.isOutboundMessage('om_reply_plugin_3')).toBe(true);
+
+      const completedRows = await repos.channelMappings.list(larkSyncCardChannel('cli_bot'));
+      expect(JSON.parse(completedRows[0]!.extra!)).toMatchObject({
+        card_message_id: 'om_reply_card_2',
+        thread_id: 'omt_stream_1',
+        reply_message_id: 'om_stream_anchor_1',
+        state: 'completed'
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves persisted thread routing on restart reconcile over changed session source and infers legacy records from session source', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos, { quietReply: false, pushIntervalMs: 500 });
+
+    const startedAt = Date.now() - 20_000;
+    const updatedAt = new Date(startedAt + 10_000).toISOString();
+    const runtime = new FakeSyncRuntime();
+    // 1) 已持久化路由的会话，其 source 后续被改为了无范围群聊/另一话题 -> 必须优先使用已持久化路由
+    runtime.addSession({
+      id: 'ses_persisted_wins',
+      state: 'interrupted',
+      interruptIntent: 'daemon_restart',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_rec_grp:group:thread:omt_mutated_other'
+    });
+    // 2) 已持久化 thread_id（无 reply_message_id），其 source 后续被改为了普通群聊 -> 必须用持久化 thread_id 查锚点，忽略变更后的 source
+    runtime.addSession({
+      id: 'ses_persisted_thread_only',
+      state: 'interrupted',
+      interruptIntent: 'daemon_restart',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_rec_grp:group:chat'
+    });
+    // 3) 旧记录缺少 thread_id/reply_message_id，按会话 source 推断 thread:<omt_*>
+    runtime.addSession({
+      id: 'ses_legacy_thread',
+      state: 'interrupted',
+      interruptIntent: 'daemon_restart',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_rec_grp:group:thread:omt_legacy_1'
+    });
+    // 4) 旧记录缺少 thread_id/reply_message_id，按会话 source 推断 regex-thread:<om_*>
+    runtime.addSession({
+      id: 'ses_legacy_regex',
+      state: 'interrupted',
+      interruptIntent: 'daemon_restart',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_rec_grp:group:regex-thread:om_legacy_regex_1'
+    });
+
+    for (const [sessionId, taskId] of [
+      ['ses_persisted_wins', 'task_rec_persisted'],
+      ['ses_persisted_thread_only', 'task_rec_persisted_thread_only'],
+      ['ses_legacy_thread', 'task_rec_legacy_thread'],
+      ['ses_legacy_regex', 'task_rec_legacy_regex']
+    ] as const) {
+      runtime.addTask({
+        id: taskId,
+        sessionId,
+        prompt: '重启前任务',
+        status: 'interrupted',
+        createdAt: new Date(startedAt).toISOString(),
+        updatedAt
+      });
+    }
+
+    const channel = larkSyncCardChannel('cli_bot');
+    await repos.channelMappings.save({
+      id: `${channel}:task_rec_persisted`,
+      channel,
+      externalId: 'task_rec_persisted',
+      sessionId: 'ses_persisted_wins',
+      createdAt: new Date(startedAt).toISOString(),
+      extra: JSON.stringify({
+        app_id: 'cli_bot',
+        chat_id: 'oc_rec_grp',
+        receive_id_type: 'chat_id',
+        chat_type: 'group',
+        thread_id: 'omt_original_persisted',
+        reply_message_id: 'om_original_persisted_anchor',
+        card_message_id: 'om_exp_persisted',
+        task_id: 'task_rec_persisted',
+        session_id: 'ses_persisted_wins',
+        task_name: '持久化路由优先任务',
+        state: 'running',
+        started_at: startedAt
+      })
+    });
+    await repos.channelMappings.save({
+      id: `${channel}:task_rec_persisted_thread_only`,
+      channel,
+      externalId: 'task_rec_persisted_thread_only',
+      sessionId: 'ses_persisted_thread_only',
+      createdAt: new Date(startedAt).toISOString(),
+      extra: JSON.stringify({
+        app_id: 'cli_bot',
+        chat_id: 'oc_rec_grp',
+        receive_id_type: 'chat_id',
+        chat_type: 'group',
+        thread_id: 'omt_persisted_only',
+        card_message_id: 'om_exp_persisted_thread_only',
+        task_id: 'task_rec_persisted_thread_only',
+        session_id: 'ses_persisted_thread_only',
+        task_name: '仅持久化 thread_id 优先任务',
+        state: 'running',
+        started_at: startedAt
+      })
+    });
+    await repos.channelMappings.save({
+      id: `${channel}:task_rec_legacy_thread`,
+      channel,
+      externalId: 'task_rec_legacy_thread',
+      sessionId: 'ses_legacy_thread',
+      createdAt: new Date(startedAt).toISOString(),
+      extra: JSON.stringify({
+        app_id: 'cli_bot',
+        chat_id: 'oc_rec_grp',
+        receive_id_type: 'chat_id',
+        chat_type: 'group',
+        card_message_id: 'om_exp_legacy_thread',
+        task_id: 'task_rec_legacy_thread',
+        session_id: 'ses_legacy_thread',
+        task_name: '旧记录推断话题任务',
+        state: 'running',
+        started_at: startedAt
+      })
+    });
+    await repos.channelMappings.save({
+      id: `${channel}:task_rec_legacy_regex`,
+      channel,
+      externalId: 'task_rec_legacy_regex',
+      sessionId: 'ses_legacy_regex',
+      createdAt: new Date(startedAt).toISOString(),
+      extra: JSON.stringify({
+        app_id: 'cli_bot',
+        chat_id: 'oc_rec_grp',
+        receive_id_type: 'chat_id',
+        chat_type: 'group',
+        card_message_id: 'om_exp_legacy_regex',
+        task_id: 'task_rec_legacy_regex',
+        session_id: 'ses_legacy_regex',
+        task_name: '旧记录推断正则话题任务',
+        state: 'running',
+        started_at: startedAt
+      })
+    });
+
+    const cardService = fakeCardService({
+      threadMessages: {
+        omt_persisted_only: [
+          makeLarkThreadMessage({ messageId: 'om_persisted_only_resolved', chatId: 'oc_rec_grp', threadId: 'omt_persisted_only' })
+        ],
+        omt_legacy_1: [
+          makeLarkThreadMessage({ messageId: 'om_legacy_anchor_resolved', chatId: 'oc_rec_grp', threadId: 'omt_legacy_1' })
+        ]
+      }
+    });
+    cardService.update.mockRejectedValue(
+      new LarkServiceError('LARK_OPENAPI_ERROR', 'message cannot be updated', 502, { upstreamCode: 230012 })
+    );
+
+    const service = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: new LarkTurnTracker(),
+      resolveService: async () => cardService,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    });
+    cleanups.push(() => service.close());
+
+    await expect(service.reconcile()).resolves.toBe(0);
+
+    // 全部走 reply(replyInThread: true)，零 group-stream send
+    expect(cardService.send).not.toHaveBeenCalled();
+    expect(cardService.reply).toHaveBeenCalledTimes(4);
+    // 仅为无 reply_message_id 的两个 thread 任务查 listChatMessages，绝未查询变更后的 omt_mutated_other
+    expect(cardService.listChatMessages).toHaveBeenCalledTimes(2);
+    expect(cardService.listChatMessages).toHaveBeenCalledWith({
+      threadId: 'omt_persisted_only',
+      order: 'desc',
+      pageSize: 50
+    });
+    expect(cardService.listChatMessages).toHaveBeenCalledWith({
+      threadId: 'omt_legacy_1',
+      order: 'desc',
+      pageSize: 50
+    });
+
+    const replyByTask = new Map(cardService.reply.mock.calls.map(call => [call[0].taskId, call[0]]));
+    expect(replyByTask.get('task_rec_persisted')).toMatchObject({
+      messageId: 'om_original_persisted_anchor',
+      replyInThread: true,
+      idempotencyKey: 'tsync_rec_om_exp_persisted_interrupted'
+    });
+    expect(replyByTask.get('task_rec_persisted_thread_only')).toMatchObject({
+      messageId: 'om_persisted_only_resolved',
+      replyInThread: true,
+      idempotencyKey: 'tsync_rec_om_exp_persisted_thread_only_interrupted'.slice(0, 50)
+    });
+    expect(replyByTask.get('task_rec_legacy_thread')).toMatchObject({
+      messageId: 'om_legacy_anchor_resolved',
+      replyInThread: true,
+      idempotencyKey: 'tsync_rec_om_exp_legacy_thread_interrupted'
+    });
+    expect(replyByTask.get('task_rec_legacy_regex')).toMatchObject({
+      messageId: 'om_legacy_regex_1',
+      replyInThread: true,
+      idempotencyKey: 'tsync_rec_om_exp_legacy_regex_interrupted'
+    });
+
+    const savedRows = await repos.channelMappings.list(channel);
+    const savedByTask = new Map(savedRows.map(row => [row.externalId, JSON.parse(row.extra!)]));
+    expect(savedByTask.get('task_rec_persisted')).toMatchObject({
+      thread_id: 'omt_original_persisted',
+      reply_message_id: 'om_original_persisted_anchor',
+      state: 'interrupted'
+    });
+    expect(savedByTask.get('task_rec_persisted_thread_only')).toMatchObject({
+      thread_id: 'omt_persisted_only',
+      reply_message_id: 'om_persisted_only_resolved',
+      state: 'interrupted'
+    });
+    expect(savedByTask.get('task_rec_legacy_thread')).toMatchObject({
+      thread_id: 'omt_legacy_1',
+      reply_message_id: 'om_legacy_anchor_resolved',
+      state: 'interrupted'
+    });
+    expect(savedByTask.get('task_rec_legacy_regex')).toMatchObject({
+      reply_message_id: 'om_legacy_regex_1',
+      state: 'interrupted'
+    });
+  });
+
+  it('routes regex-thread:<om_*> sessions directly to the trigger message with replyInThread: true without listChatMessages', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos, { quietReply: false });
+
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession({
+      id: 'ses_regex_topic',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_regex_grp:group:regex-thread:om_regex_root_1'
+    });
+
+    const cardService = fakeCardService();
+    const tracker = new LarkTurnTracker();
+    const service = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: tracker,
+      resolveService: async () => cardService,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    });
+    service.start();
+    cleanups.push(() => service.close());
+
+    const xmlSummary = [
+      '正则话题告警已分析完毕。',
+      '<agentdock-ask-user-question id="q_regex_1" title="处理方式">',
+      '  <question id="act"><prompt>是否自动回滚？</prompt><option value="rollback">回滚</option></question>',
+      '</agentdock-ask-user-question>'
+    ].join('\n');
+
+    const cardRes = await service.handleTurnEvent({
+      id: 'tevt_rx_1',
+      kind: 'completed',
+      sessionId: 'ses_regex_topic',
+      taskId: 'task_rx_1',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_regex_grp:group:regex-thread:om_regex_root_1',
+      summary: xmlSummary,
+      timestamp: new Date().toISOString()
+    });
+    expect(cardRes).toMatchObject({ action: 'synced_card', chatId: 'oc_regex_grp', bindingKind: 'lark-group' });
+    expect(cardService.listChatMessages).not.toHaveBeenCalled();
+    expect(cardService.send).not.toHaveBeenCalled();
+    expect(cardService.sendInteractiveCard).not.toHaveBeenCalled();
+    expect(cardService.reply).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_regex_root_1',
+      replyInThread: true,
+      idempotencyKey: 'tsync_task_rx_1_completed'
+    }));
+    expect(cardService.replyInteractiveCard).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_regex_root_1',
+      replyInThread: true
+    }));
+
+    // 静默文本模式同样直接 replyText 到 om_regex_root_1
+    await seedBot(repos, { originalAppId: 'cli_bot', quietReply: true });
+    const textRes = await service.handleTurnEvent({
+      id: 'tevt_rx_2',
+      kind: 'completed',
+      sessionId: 'ses_regex_topic',
+      taskId: 'task_rx_2',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_regex_grp:group:regex-thread:om_regex_root_1',
+      summary: '回滚已完成。',
+      timestamp: new Date().toISOString()
+    });
+    expect(textRes).toMatchObject({ action: 'synced_text', chatId: 'oc_regex_grp' });
+    expect(cardService.listChatMessages).not.toHaveBeenCalled();
+    expect(cardService.sendText).not.toHaveBeenCalled();
+    expect(cardService.replyText).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_regex_root_1',
+      replyInThread: true,
+      idempotencyKey: 'tsync_q_task_rx_2_completed'
+    }));
+  });
+
+  it('fails explicitly without ever falling back to the group main stream when anchor lookup or reply fails', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos, { quietReply: false });
+
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession({
+      id: 'ses_fail_topic',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_fail_grp:group:thread:omt_fail_1'
+    });
+    runtime.addSession({
+      id: 'ses_malformed_regex',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_fail_grp:group:regex-thread:omt_wrong_prefix'
+    });
+
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+
+    // 1) listChatMessages 只返回已删除或不匹配消息 -> 报 LARK_THREAD_ANCHOR_NOT_FOUND，零 send
+    const noAnchorService = fakeCardService({
+      threadMessages: {
+        omt_fail_1: [
+          makeLarkThreadMessage({ messageId: 'om_del', chatId: 'oc_fail_grp', threadId: 'omt_fail_1', deleted: true }),
+          makeLarkThreadMessage({ messageId: 'om_other_chat', chatId: 'oc_other', threadId: 'omt_fail_1' }),
+          makeLarkThreadMessage({ messageId: 'om_other_thread', chatId: 'oc_fail_grp', threadId: 'omt_other' })
+        ]
+      }
+    });
+    const service1 = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: new LarkTurnTracker(),
+      resolveService: async () => noAnchorService,
+      log
+    });
+    cleanups.push(() => service1.close());
+
+    await expect(service1.handleTurnEvent({
+      id: 'tevt_fail_1',
+      kind: 'completed',
+      sessionId: 'ses_fail_topic',
+      taskId: 'task_fail_1',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_fail_grp:group:thread:omt_fail_1',
+      summary: '绝不能泄漏到群主流',
+      timestamp: new Date().toISOString()
+    })).rejects.toMatchObject({ code: 'LARK_THREAD_ANCHOR_NOT_FOUND' });
+    expect(noAnchorService.send).not.toHaveBeenCalled();
+    expect(noAnchorService.reply).not.toHaveBeenCalled();
+
+    // 2) listChatMessages 抛错 -> 向上报错，零 send
+    noAnchorService.listChatMessages.mockRejectedValueOnce(
+      new LarkServiceError('LARK_OPENAPI_ERROR', 'permission denied', 403, { upstreamCode: 99991672 })
+    );
+    await expect(service1.handleTurnEvent({
+      id: 'tevt_fail_2',
+      kind: 'completed',
+      sessionId: 'ses_fail_topic',
+      taskId: 'task_fail_2',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_fail_grp:group:thread:omt_fail_1',
+      summary: '拉取失败也不能回退群主流',
+      timestamp: new Date().toISOString()
+    })).rejects.toMatchObject({ code: 'LARK_OPENAPI_ERROR' });
+    expect(noAnchorService.send).not.toHaveBeenCalled();
+
+    // 3) 非法 regex-thread:omt_* -> 报 INVALID_LARK_THREAD_SCOPE，绝不传 omt_* 给 reply，零 send
+    await expect(service1.handleTurnEvent({
+      id: 'tevt_fail_bad_scope',
+      kind: 'completed',
+      sessionId: 'ses_malformed_regex',
+      taskId: 'task_fail_bad_scope',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_fail_grp:group:regex-thread:omt_wrong_prefix',
+      summary: '非法 scope 不应回退群主流',
+      timestamp: new Date().toISOString()
+    })).rejects.toMatchObject({ code: 'INVALID_LARK_THREAD_SCOPE' });
+    expect(noAnchorService.reply).not.toHaveBeenCalled();
+    expect(noAnchorService.send).not.toHaveBeenCalled();
+
+    // 4) reply() 投递失败 -> 向上报错，零 send；静默模式 replyText() / replyInteractiveCard() 失败 -> 零 sendText / sendInteractiveCard
+    const replyFailService = fakeCardService({
+      threadMessages: {
+        omt_fail_1: [
+          makeLarkThreadMessage({ messageId: 'om_fail_anchor', chatId: 'oc_fail_grp', threadId: 'omt_fail_1' })
+        ]
+      }
+    });
+    replyFailService.reply.mockRejectedValue(new LarkServiceError('LARK_OPENAPI_ERROR', 'reply failed', 502));
+    replyFailService.replyText.mockRejectedValue(new LarkServiceError('LARK_OPENAPI_ERROR', 'replyText failed', 502));
+    replyFailService.replyInteractiveCard.mockRejectedValue(new LarkServiceError('LARK_OPENAPI_ERROR', 'replyInteractiveCard failed', 502));
+
+    const service2 = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: new LarkTurnTracker(),
+      resolveService: async () => replyFailService,
+      log
+    });
+    cleanups.push(() => service2.close());
+
+    await expect(service2.handleTurnEvent({
+      id: 'tevt_fail_3',
+      kind: 'completed',
+      sessionId: 'ses_fail_topic',
+      taskId: 'task_fail_3',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_fail_grp:group:thread:omt_fail_1',
+      summary: '卡片 reply 失败不能回退群主流',
+      timestamp: new Date().toISOString()
+    })).rejects.toThrow('reply failed');
+    expect(replyFailService.send).not.toHaveBeenCalled();
+
+    // 静默文本模式：纯交互卡失败 -> 报错且零 sendInteractiveCard
+    await seedBot(repos, { originalAppId: 'cli_bot', quietReply: true });
+    await expect(service2.handleTurnEvent({
+      id: 'tevt_fail_4',
+      kind: 'completed',
+      sessionId: 'ses_fail_topic',
+      taskId: 'task_fail_4',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_fail_grp:group:thread:omt_fail_1',
+      summary: '<agentdock-confirm-action id="cfm_fail_1" title="失败测试"><summary>不应逃逸</summary></agentdock-confirm-action>',
+      timestamp: new Date().toISOString()
+    })).rejects.toThrow('replyInteractiveCard failed');
+    expect(replyFailService.sendInteractiveCard).not.toHaveBeenCalled();
+
+    // 静默文本模式：replyText 失败 -> 报错且零 sendText（用 fake timers 跳过重试退避等待）
+    vi.useFakeTimers();
+    try {
+      const quietFailPromise = service2.handleTurnEvent({
+        id: 'tevt_fail_5',
+        kind: 'completed',
+        sessionId: 'ses_fail_topic',
+        taskId: 'task_fail_5',
+        agentId: 'claude',
+        sessionSource: 'lark',
+        sessionSourceId: 'cli_bot:oc_fail_grp:group:thread:omt_fail_1',
+        summary: '纯文本 reply 失败不能回退群主流',
+        timestamp: new Date().toISOString()
+      });
+      const assertion = expect(quietFailPromise).rejects.toThrow('replyText failed');
+      await vi.advanceTimersByTimeAsync(5_000);
+      await assertion;
+      expect(replyFailService.sendText).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    // 5) 重启对账期间替换卡 reply 失败 -> unresolved=1，零 send
+    const startedAt = Date.now() - 10_000;
+    runtime.addTask({
+      id: 'task_rec_fail',
+      sessionId: 'ses_fail_topic',
+      prompt: '重启替换失败测试',
+      status: 'interrupted',
+      createdAt: new Date(startedAt).toISOString(),
+      updatedAt: new Date().toISOString()
+    });
+    const channel = larkSyncCardChannel('cli_bot');
+    await repos.channelMappings.save({
+      id: `${channel}:task_rec_fail`,
+      channel,
+      externalId: 'task_rec_fail',
+      sessionId: 'ses_fail_topic',
+      createdAt: new Date(startedAt).toISOString(),
+      extra: JSON.stringify({
+        app_id: 'cli_bot',
+        chat_id: 'oc_fail_grp',
+        receive_id_type: 'chat_id',
+        chat_type: 'group',
+        thread_id: 'omt_fail_1',
+        reply_message_id: 'om_fail_anchor',
+        card_message_id: 'om_exp_fail',
+        task_id: 'task_rec_fail',
+        session_id: 'ses_fail_topic',
+        task_name: '重启替换失败测试',
+        state: 'running',
+        started_at: startedAt
+      })
+    });
+    replyFailService.update.mockRejectedValueOnce(
+      new LarkServiceError('LARK_OPENAPI_ERROR', 'unupdatable', 502, { upstreamCode: 230012 })
+    );
+    await expect(service2.reconcile()).resolves.toBe(1);
+    expect(replyFailService.send).not.toHaveBeenCalled();
+  });
+
+  it('sends exact Feishu HTTP reply_in_thread requests (never omt_* in path and zero group-stream POSTs), exposes topic URL, and documents topic sync in agent tools prompt', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos, { quietReply: false });
+
+    const requests: Array<{ method: string; url: string; body?: Record<string, unknown> }> = [];
+    let msgSeq = 0;
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? 'GET').toUpperCase();
+      const body = typeof init?.body === 'string' ? JSON.parse(init.body) as Record<string, unknown> : undefined;
+      requests.push({ method, url, ...(body ? { body } : {}) });
+      if (url.includes('/auth/v3/tenant_access_token/internal')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: 'tok_http', expire: 7200 }));
+      }
+      if (method === 'GET' && url.includes('/open-apis/im/v1/messages?')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: {
+            has_more: false,
+            items: [
+              {
+                message_id: 'om_http_deleted',
+                chat_id: 'oc_http_grp',
+                thread_id: 'omt_http_topic',
+                msg_type: 'text',
+                create_time: '2000',
+                deleted: true,
+                body: { content: '{"text":"deleted"}' }
+              },
+              {
+                message_id: 'om_http_anchor',
+                chat_id: 'oc_http_grp',
+                thread_id: 'omt_http_topic',
+                msg_type: 'text',
+                create_time: '1000',
+                deleted: false,
+                body: { content: '{"text":"topic root"}' }
+              }
+            ]
+          }
+        }));
+      }
+      if (method === 'POST' && url.includes('/reply')) {
+        return new Response(JSON.stringify({
+          code: 0,
+          data: { message_id: `om_http_sent_${++msgSeq}`, chat_id: 'oc_http_grp' }
+        }));
+      }
+      return new Response(JSON.stringify({ code: 0, data: {} }));
+    });
+
+    const realCardService = createLarkCardService(
+      { LARK_OPEN_API_BASE_URL: 'http://fake-feishu.local' },
+      fetcher as typeof globalThis.fetch,
+      { appId: 'cli_bot', appSecret: 'super-secret-value-999' }
+    );
+
+    // 底层 LarkCardService 亦拒绝把 omt_* 传给 reply 接口
+    await expect(realCardService.reply({ messageId: 'omt_http_topic', state: 'completed', markdown: 'bad' }))
+      .rejects.toMatchObject({ code: 'INVALID_MESSAGE_ID' });
+    await expect(realCardService.replyText({ messageId: 'omt_http_topic', text: 'bad' }))
+      .rejects.toMatchObject({ code: 'INVALID_MESSAGE_ID' });
+    await expect(realCardService.replyInteractiveCard({ messageId: 'omt_http_topic', card: {} }))
+      .rejects.toMatchObject({ code: 'INVALID_MESSAGE_ID' });
+
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession({
+      id: 'ses_http_topic',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_http_grp:group:thread:omt_http_topic',
+      title: 'HTTP 校验话题会话'
+    });
+
+    const syncService = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: new LarkTurnTracker(),
+      resolveService: async () => realCardService,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    });
+    cleanups.push(() => syncService.close());
+
+    // 1) Trace 卡片 + 尾部交互卡
+    await syncService.handleTurnEvent({
+      id: 'tevt_http_1',
+      kind: 'completed',
+      sessionId: 'ses_http_topic',
+      taskId: 'task_http_1',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_http_grp:group:thread:omt_http_topic',
+      summary: [
+        '话题同步卡片正文。',
+        '<agentdock-ask-user-question id="q_http_1" title="HTTP 确认">',
+        '  <question id="ok"><prompt>继续？</prompt><option value="yes">继续</option></question>',
+        '</agentdock-ask-user-question>'
+      ].join('\n'),
+      timestamp: new Date().toISOString()
+    });
+
+    // 2) 静默纯文本
+    await seedBot(repos, { originalAppId: 'cli_bot', quietReply: true });
+    await syncService.handleTurnEvent({
+      id: 'tevt_http_2',
+      kind: 'completed',
+      sessionId: 'ses_http_topic',
+      taskId: 'task_http_2',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_http_grp:group:thread:omt_http_topic',
+      summary: '话题静默纯文本回复。',
+      timestamp: new Date().toISOString()
+    });
+
+    // 校验 HTTP 请求路径与参数：
+    const listReqs = requests.filter(r => r.method === 'GET' && r.url.includes('/open-apis/im/v1/messages?'));
+    expect(listReqs.length).toBeGreaterThanOrEqual(1);
+    const listUrl = new URL(listReqs[0]!.url);
+    expect(listUrl.searchParams.get('container_id_type')).toBe('thread');
+    expect(listUrl.searchParams.get('container_id')).toBe('omt_http_topic');
+    expect(listUrl.searchParams.get('page_size')).toBe('50');
+    expect(listUrl.searchParams.get('sort_type')).toBe('ByCreateTimeDesc');
+
+    const groupStreamPosts = requests.filter(r => r.method === 'POST' && r.url.includes('/open-apis/im/v1/messages?'));
+    expect(groupStreamPosts).toHaveLength(0);
+
+    const omtReplyPosts = requests.filter(r => r.url.includes('/messages/omt_'));
+    expect(omtReplyPosts).toHaveLength(0);
+
+    const replyPosts = requests.filter(r => r.method === 'POST' && r.url.includes('/open-apis/im/v1/messages/om_http_anchor/reply'));
+    expect(replyPosts).toHaveLength(3); // 主卡片 + 尾部交互卡 + 静默纯文本
+    for (const req of replyPosts) {
+      expect(req.body?.reply_in_thread).toBe(true);
+      expect(typeof req.body?.uuid).toBe('string');
+      expect((req.body?.uuid as string).length).toBeGreaterThan(0);
+    }
+    expect(replyPosts.map(r => r.body?.msg_type)).toEqual(['interactive', 'interactive', 'text']);
+
+    // 3) GET /api/sessions/:id/lark-binding 返回包含话题 ID 的飞书链接
+    const app = Fastify();
+    cleanups.push(() => app.close());
+    await registerLarkRoutes(app, {
+      config: repos.config,
+      cardMappings: repos.channelMappings,
+      runtime: runtime as any,
+      listeningDisabled: true
+    });
+    const bindingRes = await app.inject({ method: 'GET', url: '/api/sessions/ses_http_topic/lark-binding' });
+    expect(bindingRes.statusCode).toBe(200);
+    expect(bindingRes.json().larkBinding).toMatchObject({
+      kind: 'lark-group',
+      chatId: 'oc_http_grp',
+      url: 'https://applink.feishu.cn/client/chat/open?openChatId=oc_http_grp&threadId=omt_http_topic'
+    });
+
+    // 4) agent-tools 提示词准确说明话题绑定回原话题、无范围群绑定同步群主线程
+    const prompt = larkGroupToolsPrompt(true, 'agent-dock', true);
+    expect(prompt).toContain('绑定到飞书话题的会话会自动回复回原话题');
+    expect(prompt).toContain('无话题范围的普通群/托管群绑定同步至群主线程');
   });
 });

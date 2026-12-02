@@ -751,9 +751,10 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
     const displayName = binding.kind === 'handover'
       ? (binding.name ?? fallbackLabel)
       : (cleanChatName(binding.name) || fallbackLabel);
-    const threadId = binding.kind === 'lark-group' && binding.scope?.startsWith('thread:')
+    const rawThreadId = binding.kind === 'lark-group' && binding.scope?.startsWith('thread:')
       ? binding.scope.slice('thread:'.length).trim()
       : undefined;
+    const threadId = rawThreadId?.startsWith('omt_') ? rawThreadId : undefined;
     const url = binding.chatId.startsWith('oc_')
       ? `https://applink.feishu.cn/client/chat/open?openChatId=${encodeURIComponent(binding.chatId)}${threadId ? `&threadId=${encodeURIComponent(threadId)}` : ''}`
       : undefined;

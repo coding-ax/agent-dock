@@ -35,6 +35,7 @@ import {
 } from './config.js';
 import {
   createLarkSessionBindingLookup,
+  parseLarkSessionSourceBinding,
   type LarkSessionBindingKind
 } from './handover-binding.js';
 import type { HandoverCatLike } from './kitten-handover.js';
@@ -50,10 +51,13 @@ import {
 } from './listener.js';
 import {
   boundLarkCardElements,
+  LarkServiceError,
   resolveRunningTasksSafely,
+  type LarkCardInput,
   type LarkCardService,
   type LarkCardSourceBadge,
   type LarkCardSourceBadgeColor,
+  type LarkMessageResult,
   type LarkRunningTask,
   type LarkRunningTasksProvider
 } from './service.js';
@@ -498,7 +502,8 @@ export interface LarkTurnSyncRuntime {
   onTurnEvent(listener: (event: RuntimeTurnEvent) => void): () => void;
 }
 
-export type LarkTurnSyncCardPort = Pick<LarkCardService, 'send' | 'update' | 'sendText'> & Partial<Pick<LarkCardService, 'sendInteractiveCard'>>;
+export type LarkTurnSyncCardPort = Pick<LarkCardService, 'send' | 'update' | 'sendText'>
+  & Partial<Pick<LarkCardService, 'reply' | 'replyText' | 'sendInteractiveCard' | 'replyInteractiveCard' | 'listChatMessages'>>;
 
 export interface LarkTurnSyncServiceOptions {
   runtime: LarkTurnSyncRuntime;
@@ -523,11 +528,69 @@ export const larkSyncCardChannel = (appId: string) => `lark-sync-card:${appId}`;
 
 type PersistedLarkSyncCardState = 'running' | 'completed' | 'failed' | 'interrupted';
 
+export interface ParsedLarkThreadScope {
+  threadId?: string;
+  replyMessageId?: string;
+  invalidThreadScope?: string;
+}
+
+function isValidLarkReplyMessageId(value: string | undefined | null): value is string {
+  const trimmed = value?.trim();
+  return Boolean(trimmed && trimmed.startsWith('om_'));
+}
+
+function isValidLarkThreadId(value: string | undefined | null): value is string {
+  const trimmed = value?.trim();
+  return Boolean(trimmed && trimmed.startsWith('omt_'));
+}
+
+/**
+ * 解析飞书群聊会话 `scope` 中的话题路由信息：
+ * - `thread:<omt_*>` -> 保留真实话题 ID（投递时通过 `listChatMessages` 解析真实 `om_*` 锚点并 `reply_in_thread: true`）；
+ * - `regex-thread:<om_*>` -> 保留触发消息 `om_*` 作为 reply 锚点并 `reply_in_thread: true`；
+ * - 无范围普通群（空、`chat`、`user:*`、`message:*`）返回空对象，维持群主线程投递。
+ */
+export function parseLarkThreadScope(scope?: string | null): ParsedLarkThreadScope {
+  const trimmed = scope?.trim();
+  if (!trimmed) return {};
+  if (trimmed.startsWith('thread:')) {
+    const threadId = trimmed.slice('thread:'.length).trim();
+    return isValidLarkThreadId(threadId)
+      ? { threadId }
+      : { invalidThreadScope: trimmed };
+  }
+  if (trimmed.startsWith('regex-thread:')) {
+    const replyMessageId = trimmed.slice('regex-thread:'.length).trim();
+    return isValidLarkReplyMessageId(replyMessageId)
+      ? { replyMessageId }
+      : { invalidThreadScope: trimmed };
+  }
+  return {};
+}
+
+interface SyncDeliveryTarget {
+  appId: string;
+  chatId: string;
+  receiveIdType: 'chat_id' | 'open_id';
+  chatType: 'group' | 'p2p';
+  threadId?: string;
+  replyMessageId?: string;
+  invalidThreadScope?: string;
+}
+
+function isThreadScopedTarget(
+  target: Pick<SyncDeliveryTarget, 'threadId' | 'replyMessageId' | 'invalidThreadScope'>
+): boolean {
+  return Boolean(target.threadId || target.replyMessageId || target.invalidThreadScope);
+}
+
 interface PersistedLarkSyncCard {
   app_id: string;
   chat_id: string;
   receive_id_type: 'chat_id' | 'open_id';
   chat_type: 'group' | 'p2p';
+  thread_id?: string;
+  reply_message_id?: string;
   card_message_id: string;
   task_id: string;
   session_id: string;
@@ -559,10 +622,15 @@ function parsePersistedSyncCard(raw?: string | null): PersistedLarkSyncCard | un
     ) {
       return undefined;
     }
+    const { thread_id: rawThreadId, reply_message_id: rawReplyMessageId, ...rest } = parsed;
+    const threadId = isValidLarkThreadId(rawThreadId) ? rawThreadId.trim() : undefined;
+    const replyMessageId = isValidLarkReplyMessageId(rawReplyMessageId) ? rawReplyMessageId.trim() : undefined;
     return {
-      ...parsed,
+      ...rest,
       receive_id_type: parsed.receive_id_type === 'open_id' ? 'open_id' : 'chat_id',
       chat_type: parsed.chat_type === 'p2p' ? 'p2p' : 'group',
+      ...(threadId ? { thread_id: threadId } : {}),
+      ...(replyMessageId ? { reply_message_id: replyMessageId } : {}),
       task_name: typeof parsed.task_name === 'string' && parsed.task_name.trim() ? parsed.task_name : 'AgentDock'
     } as PersistedLarkSyncCard;
   } catch {
@@ -570,18 +638,53 @@ function parsePersistedSyncCard(raw?: string | null): PersistedLarkSyncCard | un
   }
 }
 
+/**
+ * 解析持久化流式同步卡片的重试/替换路由：
+ * - 若记录中已持久化 `thread_id` 或 `reply_message_id`，严格优先使用已持久化路由（不受后续会话 source 变更影响）；
+ * - 若为缺少路由字段的旧记录，则仅在会话当前 source 绑定指向同一机器人与同一群聊时推断话题范围。
+ */
+function resolvePersistedCardRouting(
+  persisted: PersistedLarkSyncCard,
+  session: Pick<Session, 'source' | 'sourceId'> | undefined
+): SyncDeliveryTarget {
+  if (persisted.thread_id || persisted.reply_message_id) {
+    return {
+      appId: persisted.app_id,
+      chatId: persisted.chat_id,
+      receiveIdType: persisted.receive_id_type,
+      chatType: persisted.chat_type,
+      ...(persisted.thread_id ? { threadId: persisted.thread_id } : {}),
+      ...(persisted.reply_message_id ? { replyMessageId: persisted.reply_message_id } : {})
+    };
+  }
+  const parsed = parseLarkSessionSourceBinding(session?.source, session?.sourceId);
+  const inferredScope = parsed
+    && parsed.appId === persisted.app_id
+    && parsed.chatId === persisted.chat_id
+    && parsed.chatType === 'group'
+    && persisted.chat_type === 'group'
+    ? parseLarkThreadScope(parsed.scope)
+    : undefined;
+  return {
+    appId: persisted.app_id,
+    chatId: persisted.chat_id,
+    receiveIdType: persisted.receive_id_type,
+    chatType: persisted.chat_type,
+    ...(inferredScope?.threadId ? { threadId: inferredScope.threadId } : {}),
+    ...(inferredScope?.replyMessageId ? { replyMessageId: inferredScope.replyMessageId } : {}),
+    ...(inferredScope?.invalidThreadScope ? { invalidThreadScope: inferredScope.invalidThreadScope } : {})
+  };
+}
+
 export type LarkTurnSyncOutcome =
-  | { action: 'synced_card'; messageId: string; category: LarkSyncTurnCategory; chatId: string; appId: string; chatType?: 'group' | 'p2p'; bindingKind?: LarkSessionBindingKind }
-  | { action: 'synced_text'; messageId: string; category: LarkSyncTurnCategory; chatId: string; appId: string; chatType?: 'group' | 'p2p'; bindingKind?: LarkSessionBindingKind }
-  | { action: 'finalized_deduped_card'; messageId: string; category: LarkSyncTurnCategory; chatId: string; appId: string; chatType?: 'group' | 'p2p'; bindingKind?: LarkSessionBindingKind }
+  | { action: 'synced_card'; messageId: string; category: LarkSyncTurnCategory; chatId: string; appId: string; chatType?: 'group' | 'p2p'; bindingKind?: LarkSessionBindingKind; threadId?: string }
+  | { action: 'synced_text'; messageId: string; category: LarkSyncTurnCategory; chatId: string; appId: string; chatType?: 'group' | 'p2p'; bindingKind?: LarkSessionBindingKind; threadId?: string }
+  | { action: 'finalized_deduped_card'; messageId: string; category: LarkSyncTurnCategory; chatId: string; appId: string; chatType?: 'group' | 'p2p'; bindingKind?: LarkSessionBindingKind; threadId?: string }
   | { action: 'skipped'; reason: string };
 
-interface ResolvedSyncTarget {
-  appId: string;
-  chatId: string;
-  receiveIdType: 'chat_id' | 'open_id';
-  chatType: 'group' | 'p2p';
+interface ResolvedSyncTarget extends SyncDeliveryTarget {
   kind: LarkSessionBindingKind;
+  scope?: string;
   turnSyncOverride?: LarkTurnSyncConfigInput;
 }
 
@@ -626,8 +729,8 @@ const MAX_SYNCED_TERMINAL_TASKS = 5_000;
  * 绑定飞书会话全轮次实时同步服务。
  *
  * 将非飞书入站触发的轮次（系统督办、Web/桌面对话、定时任务、可选整理维护）自动实时同步至
- * 会话绑定的飞书群主线程或飞书私聊：
- * - 覆盖全部绑定形态：普通托管群、主小猫托管群（含换代交接血缘继承）、普通飞书群聊会话、普通飞书私聊会话；
+ * 会话绑定的飞书位置（绑定话题的群会话严格回复回原话题，无话题范围的普通群/托管群发至群主线程，私聊发至原私聊）：
+ * - 覆盖全部绑定形态：普通托管群、主小猫托管群（含换代交接血缘继承）、飞书话题会话、普通飞书群聊会话、普通飞书私聊会话；
  * - 支持机器人默认策略 + 会话/托管群级覆盖策略；
  * - 复用机器人的 Trace 流式卡片 / 静默文本回复策略、推送间隔与阶段上限；
  * - 自动追踪同轮 `group send` 主动发送并去重，杜绝双倍消息与机器人自激循环；
@@ -731,6 +834,8 @@ export class LarkTurnSyncService {
       chat_id: turn.target.chatId,
       receive_id_type: turn.target.receiveIdType,
       chat_type: turn.target.chatType,
+      ...(isValidLarkThreadId(turn.target.threadId) ? { thread_id: turn.target.threadId.trim() } : {}),
+      ...(isValidLarkReplyMessageId(turn.target.replyMessageId) ? { reply_message_id: turn.target.replyMessageId.trim() } : {}),
       card_message_id: turn.cardMessageId,
       task_id: turn.taskId,
       session_id: turn.sessionId,
@@ -967,6 +1072,9 @@ export class LarkTurnSyncService {
               contentRejected = true;
               break;
             }
+            if (isLarkMessageUnupdatable(error)) {
+              break;
+            }
             if (attempt < 3) {
               const delay = isLarkMessageRateLimit(error) ? larkRateLimitBackoffMs(attempt) : attempt * 300;
               await new Promise(resolve => setTimeout(resolve, Math.min(delay, 5_000)));
@@ -998,6 +1106,7 @@ export class LarkTurnSyncService {
         }
 
         let cardMessageId = persisted.card_message_id;
+        const reconcileTarget = resolvePersistedCardRouting(persisted, session);
         if (!updated) {
           if (!isLarkMessageUnupdatable(lastError)) {
             const attempts = (persisted.reconcile_attempts ?? 0) + 1;
@@ -1020,25 +1129,37 @@ export class LarkTurnSyncService {
                   enabledOutputPluginIds,
                   larkPluginAdapters: this.larkPluginAdapters
                 }));
-            const sent = await service.send({
-              ...this.recipientFor({ chatId: persisted.chat_id, receiveIdType: persisted.receive_id_type }),
-              state,
-              readOnly: true,
-              ...(persisted.source_badge ? { sourceBadge: persisted.source_badge } : {}),
-              taskId: persisted.task_id,
-              taskName: persisted.task_name,
-              elapsedSeconds,
-              sessionId: mapping.sessionId,
-              ...(botConfig.webBaseUrl ? { webBaseUrl: botConfig.webBaseUrl } : {}),
-              ...reconcileRunningTasksOpt,
-              elements: replacementElements,
+            const sent = await this.deliverCard({
+              service,
+              target: reconcileTarget,
+              card: {
+                state,
+                readOnly: true,
+                ...(persisted.source_badge ? { sourceBadge: persisted.source_badge } : {}),
+                taskId: persisted.task_id,
+                taskName: persisted.task_name,
+                elapsedSeconds,
+                sessionId: mapping.sessionId,
+                ...(botConfig.webBaseUrl ? { webBaseUrl: botConfig.webBaseUrl } : {}),
+                ...reconcileRunningTasksOpt,
+                elements: replacementElements
+              },
               idempotencyKey: `tsync_rec_${persisted.card_message_id}_${state}`.slice(0, 50)
             });
             cardMessageId = sent.messageId;
             deliveredElements = replacementElements;
             this.options.turnTracker.markOutboundMessage(sent.messageId);
           } catch (error) {
-            this.options.log.error({ error, updateError: lastError, messageId: persisted.card_message_id }, '飞书同步卡片重启对账补发终态卡失败');
+            this.options.log.error(
+              {
+                error,
+                updateError: lastError,
+                messageId: persisted.card_message_id,
+                ...(reconcileTarget.threadId ? { threadId: reconcileTarget.threadId } : {}),
+                ...(reconcileTarget.replyMessageId ? { replyMessageId: reconcileTarget.replyMessageId } : {})
+              },
+              '飞书同步卡片重启对账补发终态卡失败'
+            );
             unresolved++;
             continue;
           }
@@ -1048,6 +1169,8 @@ export class LarkTurnSyncService {
           ...mapping,
           extra: JSON.stringify({
             ...persisted,
+            ...(isValidLarkThreadId(reconcileTarget.threadId) ? { thread_id: reconcileTarget.threadId.trim() } : {}),
+            ...(isValidLarkReplyMessageId(reconcileTarget.replyMessageId) ? { reply_message_id: reconcileTarget.replyMessageId.trim() } : {}),
             card_message_id: cardMessageId,
             state,
             last_successful_elements: deliveredElements,
@@ -1109,14 +1232,153 @@ export class LarkTurnSyncService {
   ): Promise<ResolvedSyncTarget | undefined> {
     const binding = await this.bindingLookup(sessionId, hint).catch(() => undefined);
     if (!binding) return undefined;
+    const threadScope = binding.kind === 'lark-group' ? parseLarkThreadScope(binding.scope) : undefined;
     return {
       appId: binding.appId,
       chatId: binding.chatId,
       receiveIdType: binding.receiveIdType,
       chatType: binding.chatType,
       kind: binding.kind,
+      ...(binding.scope ? { scope: binding.scope } : {}),
+      ...(threadScope?.threadId ? { threadId: threadScope.threadId } : {}),
+      ...(threadScope?.replyMessageId ? { replyMessageId: threadScope.replyMessageId } : {}),
+      ...(threadScope?.invalidThreadScope ? { invalidThreadScope: threadScope.invalidThreadScope } : {}),
       ...(binding.turnSync ? { turnSyncOverride: binding.turnSync } : {})
     };
+  }
+
+  /**
+   * 为话题绑定会话解析真实的非删除同群同话题 `om_*` reply 锚点：
+   * - 绝不把 `omt_*` threadId 直接传给飞书 message reply 接口；
+   * - 若已有合法 `om_*`（如 `regex-thread:<om_*>`、已缓存锚点或已持久化 `reply_message_id`）直接复用；
+   * - 否则通过 `listChatMessages({ threadId, order: 'desc', pageSize: 50 })` 查找，过滤已删除及不匹配的 `chatId`/`threadId`；
+   * - 查找失败直接抛出错误，绝不静默降级回退到群主消息流。
+   */
+  private async resolveReplyAnchor(
+    service: LarkTurnSyncCardPort,
+    target: SyncDeliveryTarget
+  ): Promise<string> {
+    if (target.invalidThreadScope) {
+      throw new LarkServiceError(
+        'INVALID_LARK_THREAD_SCOPE',
+        `Invalid Lark topic scope "${target.invalidThreadScope}" for chat ${target.chatId}; refusing to fall back to group main stream`,
+        400,
+        { appId: target.appId, chatId: target.chatId, scope: target.invalidThreadScope }
+      );
+    }
+    if (isValidLarkReplyMessageId(target.replyMessageId)) {
+      return target.replyMessageId.trim();
+    }
+    const threadId = target.threadId?.trim();
+    if (!isValidLarkThreadId(threadId)) {
+      throw new LarkServiceError(
+        'INVALID_LARK_THREAD_SCOPE',
+        `Missing valid omt_* threadId or om_* reply anchor for chat ${target.chatId}; refusing to fall back to group main stream`,
+        400,
+        { appId: target.appId, chatId: target.chatId }
+      );
+    }
+    if (typeof service.listChatMessages !== 'function') {
+      throw new LarkServiceError(
+        'LARK_THREAD_ANCHOR_UNAVAILABLE',
+        `Lark service for ${target.appId} does not support listChatMessages to resolve thread ${threadId}`,
+        500,
+        { appId: target.appId, chatId: target.chatId, threadId }
+      );
+    }
+    let pageToken: string | undefined;
+    for (let page = 0; page < 5; page++) {
+      const result = await service.listChatMessages({
+        threadId,
+        order: 'desc',
+        pageSize: 50,
+        ...(pageToken ? { pageToken } : {})
+      });
+      const items = Array.isArray(result?.items) ? result.items : [];
+      const candidate = items.find(item => {
+        if (!item || item.deleted) return false;
+        const messageId = item.messageId?.trim();
+        if (!isValidLarkReplyMessageId(messageId)) return false;
+        const itemChatId = item.chatId?.trim();
+        if (itemChatId && itemChatId !== target.chatId) return false;
+        const itemThreadId = item.threadId?.trim();
+        if (itemThreadId && itemThreadId !== threadId) return false;
+        return true;
+      });
+      if (candidate) {
+        const anchorId = candidate.messageId.trim();
+        target.replyMessageId = anchorId;
+        return anchorId;
+      }
+      if (!result?.hasMore || !result.pageToken) break;
+      pageToken = result.pageToken;
+    }
+    throw new LarkServiceError(
+      'LARK_THREAD_ANCHOR_NOT_FOUND',
+      `No non-deleted om_* anchor message found in thread ${threadId} for chat ${target.chatId}; refusing to fall back to group main stream`,
+      404,
+      { appId: target.appId, chatId: target.chatId, threadId }
+    );
+  }
+
+  private async deliverCard(input: {
+    service: LarkTurnSyncCardPort;
+    target: SyncDeliveryTarget;
+    card: Omit<LarkCardInput, 'idempotencyKey'>;
+    idempotencyKey: string;
+  }): Promise<LarkMessageResult> {
+    if (isThreadScopedTarget(input.target)) {
+      if (typeof input.service.reply !== 'function') {
+        throw new LarkServiceError(
+          'LARK_THREAD_REPLY_UNSUPPORTED',
+          `Lark service for ${input.target.appId} does not support reply() for thread-scoped card sync`,
+          500,
+          { appId: input.target.appId, chatId: input.target.chatId, ...(input.target.threadId ? { threadId: input.target.threadId } : {}) }
+        );
+      }
+      const replyMessageId = await this.resolveReplyAnchor(input.service, input.target);
+      return input.service.reply({
+        ...input.card,
+        messageId: replyMessageId,
+        replyInThread: true,
+        idempotencyKey: input.idempotencyKey
+      });
+    }
+    return input.service.send({
+      ...this.recipientFor(input.target),
+      ...input.card,
+      idempotencyKey: input.idempotencyKey
+    });
+  }
+
+  private async deliverText(input: {
+    service: LarkTurnSyncCardPort;
+    target: SyncDeliveryTarget;
+    text: string;
+    idempotencyKey: string;
+  }): Promise<LarkMessageResult> {
+    if (isThreadScopedTarget(input.target)) {
+      if (typeof input.service.replyText !== 'function') {
+        throw new LarkServiceError(
+          'LARK_THREAD_REPLY_UNSUPPORTED',
+          `Lark service for ${input.target.appId} does not support replyText() for thread-scoped text sync`,
+          500,
+          { appId: input.target.appId, chatId: input.target.chatId, ...(input.target.threadId ? { threadId: input.target.threadId } : {}) }
+        );
+      }
+      const replyMessageId = await this.resolveReplyAnchor(input.service, input.target);
+      return input.service.replyText({
+        messageId: replyMessageId,
+        text: input.text,
+        replyInThread: true,
+        idempotencyKey: input.idempotencyKey
+      });
+    }
+    return input.service.sendText({
+      ...this.recipientFor(input.target),
+      text: input.text,
+      idempotencyKey: input.idempotencyKey
+    });
   }
 
   private async resolveEnabledOutputPluginIds(sessionId: string): Promise<Set<string>> {
@@ -1152,6 +1414,23 @@ export class LarkTurnSyncService {
     pluginId: string;
     spec: unknown;
   }): Promise<string | undefined> {
+    const threadScoped = isThreadScopedTarget(input.turn.target);
+    let replyToMessageId: string | undefined;
+    if (threadScoped) {
+      if (typeof input.service.replyInteractiveCard !== 'function') {
+        throw new LarkServiceError(
+          'LARK_THREAD_REPLY_UNSUPPORTED',
+          `Lark service for ${input.turn.target.appId} does not support replyInteractiveCard() for thread-scoped plugin card sync`,
+          500,
+          {
+            appId: input.turn.target.appId,
+            chatId: input.turn.target.chatId,
+            ...(input.turn.target.threadId ? { threadId: input.turn.target.threadId } : {})
+          }
+        );
+      }
+      replyToMessageId = await this.resolveReplyAnchor(input.service, input.turn.target);
+    }
     const runningTasks = await this.runningTasksFor(input.turn.sessionId, input.turn.sessionSource);
     const dispatched = await dispatchLarkOutputPluginCard({
       pluginRegistry: this.pluginRegistry,
@@ -1165,6 +1444,12 @@ export class LarkTurnSyncService {
       chatId: input.turn.target.chatId,
       receiveIdType: input.turn.target.receiveIdType,
       chatType: input.turn.target.chatType,
+      ...(threadScoped ? {
+        replyToMessageId,
+        replyInThread: true,
+        requireReply: true,
+        ...(input.turn.target.threadId ? { threadId: input.turn.target.threadId } : {})
+      } : {}),
       webBaseUrl: input.turn.botConfig.webBaseUrl,
       pluginId: input.pluginId,
       spec: input.spec,
@@ -1236,18 +1521,21 @@ export class LarkTurnSyncService {
       }
       const sendOp = (async () => {
         const runningTasks = await this.runningTasksFor(turn.sessionId, turn.sessionSource);
-        const sent = await service.send({
-          ...this.recipientFor(turn.target),
-          state: 'running',
-          readOnly: true,
-          sourceBadge: sourceBadgeOf(turn.source),
-          taskId: turn.taskId,
-          taskName: turn.taskName,
-          elapsedSeconds,
-          sessionId: turn.sessionId,
-          ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
-          ...(runningTasks.length ? { runningTasks } : {}),
-          elements,
+        const sent = await this.deliverCard({
+          service,
+          target: turn.target,
+          card: {
+            state: 'running',
+            readOnly: true,
+            sourceBadge: sourceBadgeOf(turn.source),
+            taskId: turn.taskId,
+            taskName: turn.taskName,
+            elapsedSeconds,
+            sessionId: turn.sessionId,
+            ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
+            ...(runningTasks.length ? { runningTasks } : {}),
+            elements
+          },
           idempotencyKey: `tsync_${turn.taskId}`.slice(0, 50)
         });
         turn.cardMessageId = sent.messageId;
@@ -1309,6 +1597,9 @@ export class LarkTurnSyncService {
               contentRejected = true;
               break;
             }
+            if (isLarkMessageUnupdatable(error)) {
+              break;
+            }
             if (isLarkMessageRateLimit(error)) {
               turn.cardRateLimitFailures += 1;
               turn.cardRateLimitedUntil = this.nowMs() + larkRateLimitBackoffMs(turn.cardRateLimitFailures);
@@ -1340,18 +1631,21 @@ export class LarkTurnSyncService {
             const replacementElements = contentRejected
               ? patchRejectedCardDelta(turn.lastSuccessfulElements, pending.input.elements)
               : pending.input.elements;
-            const sent = await service.send({
-              ...this.recipientFor(turn.target),
-              state: pending.input.state,
-              readOnly: true,
-              sourceBadge: pending.input.sourceBadge,
-              taskId: pending.input.taskId,
-              taskName: pending.input.taskName,
-              elapsedSeconds: pending.input.elapsedSeconds,
-              sessionId: pending.input.sessionId,
-              ...(pending.input.webBaseUrl ? { webBaseUrl: pending.input.webBaseUrl } : {}),
-              ...runningTasksOpt,
-              elements: replacementElements,
+            const sent = await this.deliverCard({
+              service,
+              target: turn.target,
+              card: {
+                state: pending.input.state,
+                readOnly: true,
+                sourceBadge: pending.input.sourceBadge,
+                taskId: pending.input.taskId,
+                taskName: pending.input.taskName,
+                elapsedSeconds: pending.input.elapsedSeconds,
+                sessionId: pending.input.sessionId,
+                ...(pending.input.webBaseUrl ? { webBaseUrl: pending.input.webBaseUrl } : {}),
+                ...runningTasksOpt,
+                elements: replacementElements
+              },
               idempotencyKey: `tsync_c_${turn.taskId}_${pending.input.state}`.slice(0, 50)
             });
             turn.cardMessageId = sent.messageId;
@@ -1609,318 +1903,345 @@ export class LarkTurnSyncService {
       }
     }
 
-    // 等待正在进行的流式首帧建卡与更新完成，确保 cardMessageId 状态稳定后再收口终态。
-    if (turn.streamingSendPromise) {
-      await turn.streamingSendPromise.catch(() => undefined);
-    }
-    if (turn.updateChain) {
-      await turn.updateChain.catch(() => undefined);
-    }
+    try {
+      // 等待正在进行的流式首帧建卡与更新完成，确保 cardMessageId 状态稳定后再收口终态。
+      if (turn.streamingSendPromise) {
+        await turn.streamingSendPromise.catch(() => undefined);
+      }
+      if (turn.updateChain) {
+        await turn.updateChain.catch(() => undefined);
+      }
 
-    const state: 'completed' | 'failed' | 'interrupted' = event.kind === 'completed'
-      ? 'completed'
-      : event.kind === 'failed'
-        ? 'failed'
-        : 'interrupted';
+      const state: 'completed' | 'failed' | 'interrupted' = event.kind === 'completed'
+        ? 'completed'
+        : event.kind === 'failed'
+          ? 'failed'
+          : 'interrupted';
 
-    // 用户主动取消且尚未发过流式卡片：静默退出。
-    if (state === 'interrupted' && event.interruptIntent === 'user' && !turn.cardMessageId) {
-      this.cleanupTurn(turn);
-      this.markTerminalSynced(taskId);
-      return { action: 'skipped', reason: 'user_interrupted' };
-    }
+      // 用户主动取消且尚未发过流式卡片：静默退出。
+      if (state === 'interrupted' && event.interruptIntent === 'user' && !turn.cardMessageId) {
+        this.cleanupTurn(turn);
+        this.markTerminalSynced(taskId);
+        return { action: 'skipped', reason: 'user_interrupted' };
+      }
 
-    const secrets = this.secretsFor(turn.botConfig);
-    const reloaded = await this.reloadTurnEvents(turn.sessionId, turn.botConfig, turn.events, taskId);
-    turn.events = reloaded;
+      const secrets = this.secretsFor(turn.botConfig);
+      const reloaded = await this.reloadTurnEvents(turn.sessionId, turn.botConfig, turn.events, taskId);
+      turn.events = reloaded;
 
-    const rawFinalFromEvents = pickFinalAssistantText(turn.events);
-    const rawFinalText = rawFinalFromEvents || event.summary || taskRecord?.finalText || '';
-    const redactedFinalText = redactSensitiveContent(rawFinalText, secrets);
-    const redactedError = event.error ? redactSensitiveContent(event.error, secrets) : undefined;
+      const rawFinalFromEvents = pickFinalAssistantText(turn.events);
+      const rawFinalText = rawFinalFromEvents || event.summary || taskRecord?.finalText || '';
+      const redactedFinalText = redactSensitiveContent(rawFinalText, secrets);
+      const redactedError = event.error ? redactSensitiveContent(event.error, secrets) : undefined;
+      const threadOutcomeOpt = turn.target.threadId ? { threadId: turn.target.threadId } : {};
 
-    // 1. 同轮 group send 智能去重
-    const sentViaGroup = this.isGroupSentForTurn(turn);
-    if (sentViaGroup) {
-      this.options.turnTracker.consumeGroupSends(turn.sessionId, turn.target.chatId, this.nowMs());
-      const dedupEnabledOutputPluginIds = state === 'completed'
-        ? (turn.enabledOutputPluginIds ?? await this.resolveEnabledOutputPluginIds(turn.sessionId))
-        : undefined;
-      const dedupExtractedPlugin = state === 'completed' && dedupEnabledOutputPluginIds && dedupEnabledOutputPluginIds.size > 0
-        ? this.pluginRegistry.parseTrailingOutput(redactedFinalText, dedupEnabledOutputPluginIds)
-        : null;
-      if (!turn.cardMessageId) {
-        // group send 仅能发文本/富文本，无法发 Schema 2.0 交互插件卡片；若本轮末尾携带已启用交互插件，仍须补推一次交互卡片。
+      // 1. 同轮 group send 智能去重
+      const sentViaGroup = this.isGroupSentForTurn(turn);
+      if (sentViaGroup) {
+        this.options.turnTracker.consumeGroupSends(turn.sessionId, turn.target.chatId, this.nowMs());
+        const dedupEnabledOutputPluginIds = state === 'completed'
+          ? (turn.enabledOutputPluginIds ?? await this.resolveEnabledOutputPluginIds(turn.sessionId))
+          : undefined;
+        const dedupExtractedPlugin = state === 'completed' && dedupEnabledOutputPluginIds && dedupEnabledOutputPluginIds.size > 0
+          ? this.pluginRegistry.parseTrailingOutput(redactedFinalText, dedupEnabledOutputPluginIds)
+          : null;
+        if (!turn.cardMessageId) {
+          // group send 仅能发文本/富文本，无法发 Schema 2.0 交互插件卡片；若本轮末尾携带已启用交互插件，仍须补推一次交互卡片。
+          if (dedupExtractedPlugin) {
+            const service = await this.options.resolveService(turn.target.appId);
+            await this.pushTrailingOutputPluginCard({
+              service,
+              turn,
+              pluginId: dedupExtractedPlugin.pluginId,
+              spec: dedupExtractedPlugin.spec
+            }).catch(error => {
+              this.options.log.warn({ error, sessionId: turn.sessionId, pluginId: dedupExtractedPlugin.pluginId, ...threadOutcomeOpt }, 'group send 去重轮次附加推送飞书交互插件卡片失败');
+            });
+          }
+          this.options.log.info(
+            { sessionId: turn.sessionId, taskId: turn.taskId, chatId: turn.target.chatId, category: turn.source.category, ...threadOutcomeOpt },
+            '本轮已通过 group send 主动向绑定群发送消息，跳过重复同步'
+          );
+          this.cleanupTurn(turn);
+          this.markTerminalSynced(taskId);
+          return { action: 'skipped', reason: 'group_send_deduped' };
+        }
+        // 已建流式卡片但同轮又调用了 group send：原地收口为精简去重态（不重复正文，也不遗留运行中卡片）。
+        const service = await this.options.resolveService(turn.target.appId);
+        const elapsedSeconds = event.durationMs !== undefined
+          ? Math.max(0, event.durationMs / 1_000)
+          : Math.max(0, (this.nowMs() - turn.startedAt) / 1_000);
+        const dedupLocale = getActiveServerLocale();
+        const dedupElements = boundLarkCardElements([
+          {
+            tag: 'markdown',
+            element_id: 'final_output',
+            content: turn.target.chatType === 'p2p'
+              ? `<font color='grey'>${tShared(dedupLocale, 'lark.sync.dedup.p2p')}</font>`
+              : `<font color='grey'>${tShared(dedupLocale, 'lark.sync.dedup.group')}</font>`,
+            text_size: 'notation',
+            margin: '0px'
+          }
+        ]);
+        turn.pendingUpdate = {
+          terminal: true,
+          completed: state === 'completed',
+          input: {
+            messageId: turn.cardMessageId,
+            state,
+            readOnly: true,
+            sourceBadge: sourceBadgeOf(turn.source),
+            taskId: turn.taskId,
+            taskName: turn.taskName,
+            elapsedSeconds,
+            sessionId: turn.sessionId,
+            ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
+            elements: dedupElements
+          }
+        };
+        await this.flushCardUpdates(turn, service);
         if (dedupExtractedPlugin) {
-          const service = await this.options.resolveService(turn.target.appId);
           await this.pushTrailingOutputPluginCard({
             service,
             turn,
             pluginId: dedupExtractedPlugin.pluginId,
             spec: dedupExtractedPlugin.spec
           }).catch(error => {
-            this.options.log.warn({ error, sessionId: turn.sessionId, pluginId: dedupExtractedPlugin.pluginId }, 'group send 去重轮次附加推送飞书交互插件卡片失败');
+            this.options.log.warn({ error, sessionId: turn.sessionId, pluginId: dedupExtractedPlugin.pluginId, ...threadOutcomeOpt }, '去重收口轮次附加推送飞书交互插件卡片失败');
           });
         }
+        const messageId = turn.cardMessageId;
+        this.cleanupTurn(turn);
+        this.markTerminalSynced(taskId);
+        return {
+          action: 'finalized_deduped_card',
+          messageId,
+          category: turn.source.category,
+          chatId: turn.target.chatId,
+          appId: turn.target.appId,
+          chatType: turn.target.chatType,
+          bindingKind: turn.target.kind,
+          ...threadOutcomeOpt
+        };
+      }
+
+      // 2. 静默无动作定时任务过滤
+      if (
+        turn.source.category === 'schedule'
+        && turn.syncConfig.filterSilentSchedule
+        && isSilentScheduledOutput(redactedFinalText, state)
+        && !turn.cardMessageId
+      ) {
         this.options.log.info(
-          { sessionId: turn.sessionId, taskId: turn.taskId, chatId: turn.target.chatId, category: turn.source.category },
-          '本轮已通过 group send 主动向绑定群发送消息，跳过重复同步'
+          { sessionId: turn.sessionId, taskId: turn.taskId, chatId: turn.target.chatId, ...threadOutcomeOpt },
+          '定时任务本轮无实质输出，按静默过滤策略跳过同步'
         );
         this.cleanupTurn(turn);
         this.markTerminalSynced(taskId);
-        return { action: 'skipped', reason: 'group_send_deduped' };
+        return { action: 'skipped', reason: 'silent_schedule' };
       }
-      // 已建流式卡片但同轮又调用了 group send：原地收口为精简去重态（不重复正文，也不遗留运行中卡片）。
+
+      const enabledOutputPluginIds = turn.enabledOutputPluginIds ?? await this.resolveEnabledOutputPluginIds(turn.sessionId);
+      const extractedPlugin = state === 'completed' && enabledOutputPluginIds.size > 0
+        ? this.pluginRegistry.parseTrailingOutput(redactedFinalText, enabledOutputPluginIds)
+        : null;
+
       const service = await this.options.resolveService(turn.target.appId);
       const elapsedSeconds = event.durationMs !== undefined
         ? Math.max(0, event.durationMs / 1_000)
         : Math.max(0, (this.nowMs() - turn.startedAt) / 1_000);
-      const dedupLocale = getActiveServerLocale();
-      const dedupElements = boundLarkCardElements([
-        {
-          tag: 'markdown',
-          element_id: 'final_output',
-          content: turn.target.chatType === 'p2p'
-            ? `<font color='grey'>${tShared(dedupLocale, 'lark.sync.dedup.p2p')}</font>`
-            : `<font color='grey'>${tShared(dedupLocale, 'lark.sync.dedup.group')}</font>`,
-          text_size: 'notation',
-          margin: '0px'
+
+      // 3. 静默回复模式（quietReply: true）：仅最终回复以纯文本直发原绑定位置（话题绑定则回复回原话题）
+      if (turn.botConfig.quietReply) {
+        const prose = extractedPlugin ? extractedPlugin.proseText : redactedFinalText;
+        if (!prose.trim() && extractedPlugin && state === 'completed') {
+          let pluginMsgId: string | undefined;
+          try {
+            pluginMsgId = await this.pushTrailingOutputPluginCard({
+              service,
+              turn,
+              pluginId: extractedPlugin.pluginId,
+              spec: extractedPlugin.spec
+            });
+          } catch (error) {
+            this.options.log.warn({ error, sessionId: turn.sessionId, pluginId: extractedPlugin.pluginId, ...threadOutcomeOpt }, '静默同步推送飞书交互插件卡片失败');
+            if (isThreadScopedTarget(turn.target)) throw error;
+            pluginMsgId = undefined;
+          }
+          this.cleanupTurn(turn);
+          this.markTerminalSynced(taskId);
+          return pluginMsgId
+            ? { action: 'synced_card', messageId: pluginMsgId, category: turn.source.category, chatId: turn.target.chatId, appId: turn.target.appId, chatType: turn.target.chatType, bindingKind: turn.target.kind, ...threadOutcomeOpt }
+            : { action: 'skipped', reason: 'plugin_card_only' };
         }
-      ]);
-      turn.pendingUpdate = {
-        terminal: true,
-        completed: state === 'completed',
-        input: {
-          messageId: turn.cardMessageId,
-          state,
-          readOnly: true,
-          sourceBadge: sourceBadgeOf(turn.source),
-          taskId: turn.taskId,
+        const text = this.formatQuietText({
+          source: turn.source,
           taskName: turn.taskName,
-          elapsedSeconds,
-          sessionId: turn.sessionId,
-          ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
-          elements: dedupElements
+          body: prose.length > 6_000 ? `${prose.slice(0, 5_999)}…` : prose,
+          state,
+          ...(redactedError ? { error: redactedError } : {})
+        });
+        const idempotencyKey = `tsync_q_${turn.taskId}_${state}`.slice(0, 50);
+        if (isThreadScopedTarget(turn.target)) {
+          if (typeof service.replyText !== 'function') {
+            throw new LarkServiceError(
+              'LARK_THREAD_REPLY_UNSUPPORTED',
+              `Lark service for ${turn.target.appId} does not support replyText() for thread-scoped text sync`,
+              500,
+              { appId: turn.target.appId, chatId: turn.target.chatId, ...threadOutcomeOpt }
+            );
+          }
+          await this.resolveReplyAnchor(service, turn.target);
         }
-      };
-      await this.flushCardUpdates(turn, service);
-      if (dedupExtractedPlugin) {
-        await this.pushTrailingOutputPluginCard({
-          service,
-          turn,
-          pluginId: dedupExtractedPlugin.pluginId,
-          spec: dedupExtractedPlugin.spec
-        }).catch(error => {
-          this.options.log.warn({ error, sessionId: turn.sessionId, pluginId: dedupExtractedPlugin.pluginId }, '去重收口轮次附加推送飞书交互插件卡片失败');
-        });
-      }
-      const messageId = turn.cardMessageId;
-      this.cleanupTurn(turn);
-      this.markTerminalSynced(taskId);
-      return {
-        action: 'finalized_deduped_card',
-        messageId,
-        category: turn.source.category,
-        chatId: turn.target.chatId,
-        appId: turn.target.appId,
-        chatType: turn.target.chatType,
-        bindingKind: turn.target.kind
-      };
-    }
-
-    // 2. 静默无动作定时任务过滤
-    if (
-      turn.source.category === 'schedule'
-      && turn.syncConfig.filterSilentSchedule
-      && isSilentScheduledOutput(redactedFinalText, state)
-      && !turn.cardMessageId
-    ) {
-      this.options.log.info(
-        { sessionId: turn.sessionId, taskId: turn.taskId, chatId: turn.target.chatId },
-        '定时任务本轮无实质输出，按静默过滤策略跳过同步'
-      );
-      this.cleanupTurn(turn);
-      this.markTerminalSynced(taskId);
-      return { action: 'skipped', reason: 'silent_schedule' };
-    }
-
-    const enabledOutputPluginIds = turn.enabledOutputPluginIds ?? await this.resolveEnabledOutputPluginIds(turn.sessionId);
-    const extractedPlugin = state === 'completed' && enabledOutputPluginIds.size > 0
-      ? this.pluginRegistry.parseTrailingOutput(redactedFinalText, enabledOutputPluginIds)
-      : null;
-
-    const service = await this.options.resolveService(turn.target.appId);
-    const elapsedSeconds = event.durationMs !== undefined
-      ? Math.max(0, event.durationMs / 1_000)
-      : Math.max(0, (this.nowMs() - turn.startedAt) / 1_000);
-
-    // 3. 静默回复模式（quietReply: true）：仅最终回复以纯文本直发群主线程
-    if (turn.botConfig.quietReply) {
-      const prose = extractedPlugin ? extractedPlugin.proseText : redactedFinalText;
-      if (!prose.trim() && extractedPlugin && state === 'completed') {
-        const pluginMsgId = await this.pushTrailingOutputPluginCard({
-          service,
-          turn,
-          pluginId: extractedPlugin.pluginId,
-          spec: extractedPlugin.spec
-        }).catch(error => {
-          this.options.log.warn({ error, sessionId: turn.sessionId, pluginId: extractedPlugin.pluginId }, '静默同步推送飞书交互插件卡片失败');
-          return undefined;
-        });
-        this.cleanupTurn(turn);
-        this.markTerminalSynced(taskId);
-        return pluginMsgId
-          ? { action: 'synced_card', messageId: pluginMsgId, category: turn.source.category, chatId: turn.target.chatId, appId: turn.target.appId, chatType: turn.target.chatType, bindingKind: turn.target.kind }
-          : { action: 'skipped', reason: 'plugin_card_only' };
-      }
-      const text = this.formatQuietText({
-        source: turn.source,
-        taskName: turn.taskName,
-        body: prose.length > 6_000 ? `${prose.slice(0, 5_999)}…` : prose,
-        state,
-        ...(redactedError ? { error: redactedError } : {})
-      });
-      const idempotencyKey = `tsync_q_${turn.taskId}_${state}`.slice(0, 50);
-      let sentMessageId = '';
-      let lastError: unknown;
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        try {
-          const sent = await service.sendText({ ...this.recipientFor(turn.target), text, idempotencyKey });
-          sentMessageId = sent.messageId;
-          this.options.turnTracker.markOutboundMessage(sent.messageId);
-          lastError = undefined;
-          break;
-        } catch (error) {
-          lastError = error;
-          if (attempt < 3) {
-            const delay = isLarkMessageRateLimit(error) ? larkRateLimitBackoffMs(attempt) : attempt * 500;
-            await new Promise(resolve => setTimeout(resolve, Math.min(delay, 5_000)));
+        let sentMessageId = '';
+        let lastError: unknown;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            const sent = await this.deliverText({ service, target: turn.target, text, idempotencyKey });
+            sentMessageId = sent.messageId;
+            this.options.turnTracker.markOutboundMessage(sent.messageId);
+            lastError = undefined;
+            break;
+          } catch (error) {
+            lastError = error;
+            if (attempt < 3) {
+              const delay = isLarkMessageRateLimit(error) ? larkRateLimitBackoffMs(attempt) : attempt * 500;
+              await new Promise(resolve => setTimeout(resolve, Math.min(delay, 5_000)));
+            }
           }
         }
+        if (lastError !== undefined) throw lastError;
+        if (extractedPlugin) {
+          await this.pushTrailingOutputPluginCard({
+            service,
+            turn,
+            pluginId: extractedPlugin.pluginId,
+            spec: extractedPlugin.spec
+          }).catch(error => {
+            this.options.log.warn({ error, sessionId: turn.sessionId, pluginId: extractedPlugin.pluginId, ...threadOutcomeOpt }, '静默同步附加推送飞书交互插件卡片失败');
+          });
+        }
+        this.cleanupTurn(turn);
+        this.markTerminalSynced(taskId);
+        return {
+          action: 'synced_text',
+          messageId: sentMessageId,
+          category: turn.source.category,
+          chatId: turn.target.chatId,
+          appId: turn.target.appId,
+          chatType: turn.target.chatType,
+          bindingKind: turn.target.kind,
+          ...threadOutcomeOpt
+        };
       }
-      if (lastError === undefined && extractedPlugin) {
+
+      // 4. Trace 卡片模式（quietReply: false）：复用机器人既有卡片样式发往/更新原绑定位置（话题绑定则严格回复回原话题）
+      let renderEvents = turn.events.map(item => sanitizeEventForSync(item, secrets));
+      const hasAssistantTextInEvents = Boolean(pickFinalAssistantText(renderEvents));
+      if (!hasAssistantTextInEvents && redactedFinalText.trim()) {
+        renderEvents = [
+          ...renderEvents,
+          {
+            id: `tsync-text-${turn.taskId}`,
+            sessionId: turn.sessionId,
+            sequence: Number.MAX_SAFE_INTEGER - 1,
+            type: 'text',
+            timestamp: event.timestamp,
+            data: { role: 'assistant', text: redactedFinalText }
+          }
+        ];
+      }
+      if (state === 'failed' && redactedError && !renderEvents.some(item => item.type === 'error')) {
+        renderEvents = [
+          ...renderEvents,
+          {
+            id: `tsync-err-${turn.taskId}`,
+            sessionId: turn.sessionId,
+            sequence: Number.MAX_SAFE_INTEGER,
+            type: 'error',
+            timestamp: event.timestamp,
+            data: { message: redactedError }
+          }
+        ];
+      }
+
+      const interruptedByRestart = state === 'interrupted' && event.interruptIntent === 'daemon_restart';
+      const elements = boundLarkCardElements(renderLarkCardElements(renderEvents, turn.botConfig, state === 'completed', false, {
+        ...(interruptedByRestart ? { interruptedByRestart: true } : {}),
+        outputPluginRegistry: this.pluginRegistry,
+        enabledOutputPluginIds,
+        larkPluginAdapters: this.larkPluginAdapters
+      }));
+
+      let finalMessageId: string;
+      if (turn.cardMessageId) {
+        turn.pendingUpdate = {
+          terminal: true,
+          completed: state === 'completed',
+          input: {
+            messageId: turn.cardMessageId,
+            state,
+            readOnly: true,
+            sourceBadge: sourceBadgeOf(turn.source),
+            taskId: turn.taskId,
+            taskName: turn.taskName,
+            elapsedSeconds,
+            sessionId: turn.sessionId,
+            ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
+            elements
+          }
+        };
+        await this.flushCardUpdates(turn, service);
+        finalMessageId = turn.cardMessageId;
+      } else {
+        const terminalRunningTasks = await this.runningTasksFor(turn.sessionId, turn.sessionSource ?? event.sessionSource);
+        const sent = await this.deliverCard({
+          service,
+          target: turn.target,
+          card: {
+            state,
+            readOnly: true,
+            sourceBadge: sourceBadgeOf(turn.source),
+            taskId: turn.taskId,
+            taskName: turn.taskName,
+            elapsedSeconds,
+            sessionId: turn.sessionId,
+            ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
+            ...(terminalRunningTasks.length ? { runningTasks: terminalRunningTasks } : {}),
+            elements
+          },
+          idempotencyKey: `tsync_${turn.taskId}_${state}`.slice(0, 50)
+        });
+        finalMessageId = sent.messageId;
+        this.options.turnTracker.markOutboundMessage(sent.messageId);
+      }
+
+      if (extractedPlugin) {
         await this.pushTrailingOutputPluginCard({
           service,
           turn,
           pluginId: extractedPlugin.pluginId,
           spec: extractedPlugin.spec
         }).catch(error => {
-          this.options.log.warn({ error, sessionId: turn.sessionId, pluginId: extractedPlugin.pluginId }, '静默同步附加推送飞书交互插件卡片失败');
+          this.options.log.warn({ error, sessionId: turn.sessionId, pluginId: extractedPlugin.pluginId, ...threadOutcomeOpt }, '同步轮次附加推送飞书交互插件卡片失败');
         });
       }
+
       this.cleanupTurn(turn);
       this.markTerminalSynced(taskId);
-      if (lastError !== undefined) throw lastError;
       return {
-        action: 'synced_text',
-        messageId: sentMessageId,
+        action: 'synced_card',
+        messageId: finalMessageId,
         category: turn.source.category,
         chatId: turn.target.chatId,
         appId: turn.target.appId,
         chatType: turn.target.chatType,
-        bindingKind: turn.target.kind
+        bindingKind: turn.target.kind,
+        ...threadOutcomeOpt
       };
+    } catch (error) {
+      this.cleanupTurn(turn);
+      throw error;
     }
-
-    // 4. Trace 卡片模式（quietReply: false）：复用机器人既有卡片样式直发/更新群主线程
-    let renderEvents = turn.events.map(item => sanitizeEventForSync(item, secrets));
-    const hasAssistantTextInEvents = Boolean(pickFinalAssistantText(renderEvents));
-    if (!hasAssistantTextInEvents && redactedFinalText.trim()) {
-      renderEvents = [
-        ...renderEvents,
-        {
-          id: `tsync-text-${turn.taskId}`,
-          sessionId: turn.sessionId,
-          sequence: Number.MAX_SAFE_INTEGER - 1,
-          type: 'text',
-          timestamp: event.timestamp,
-          data: { role: 'assistant', text: redactedFinalText }
-        }
-      ];
-    }
-    if (state === 'failed' && redactedError && !renderEvents.some(item => item.type === 'error')) {
-      renderEvents = [
-        ...renderEvents,
-        {
-          id: `tsync-err-${turn.taskId}`,
-          sessionId: turn.sessionId,
-          sequence: Number.MAX_SAFE_INTEGER,
-          type: 'error',
-          timestamp: event.timestamp,
-          data: { message: redactedError }
-        }
-      ];
-    }
-
-    const interruptedByRestart = state === 'interrupted' && event.interruptIntent === 'daemon_restart';
-    const elements = boundLarkCardElements(renderLarkCardElements(renderEvents, turn.botConfig, state === 'completed', false, {
-      ...(interruptedByRestart ? { interruptedByRestart: true } : {}),
-      outputPluginRegistry: this.pluginRegistry,
-      enabledOutputPluginIds,
-      larkPluginAdapters: this.larkPluginAdapters
-    }));
-
-    let finalMessageId: string;
-    if (turn.cardMessageId) {
-      turn.pendingUpdate = {
-        terminal: true,
-        completed: state === 'completed',
-        input: {
-          messageId: turn.cardMessageId,
-          state,
-          readOnly: true,
-          sourceBadge: sourceBadgeOf(turn.source),
-          taskId: turn.taskId,
-          taskName: turn.taskName,
-          elapsedSeconds,
-          sessionId: turn.sessionId,
-          ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
-          elements
-        }
-      };
-      await this.flushCardUpdates(turn, service);
-      finalMessageId = turn.cardMessageId;
-    } else {
-      const terminalRunningTasks = await this.runningTasksFor(turn.sessionId, turn.sessionSource ?? event.sessionSource);
-      const sent = await service.send({
-        ...this.recipientFor(turn.target),
-        state,
-        readOnly: true,
-        sourceBadge: sourceBadgeOf(turn.source),
-        taskId: turn.taskId,
-        taskName: turn.taskName,
-        elapsedSeconds,
-        sessionId: turn.sessionId,
-        ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
-        ...(terminalRunningTasks.length ? { runningTasks: terminalRunningTasks } : {}),
-        elements,
-        idempotencyKey: `tsync_${turn.taskId}_${state}`.slice(0, 50)
-      });
-      finalMessageId = sent.messageId;
-      this.options.turnTracker.markOutboundMessage(sent.messageId);
-    }
-
-    if (extractedPlugin) {
-      await this.pushTrailingOutputPluginCard({
-        service,
-        turn,
-        pluginId: extractedPlugin.pluginId,
-        spec: extractedPlugin.spec
-      }).catch(error => {
-        this.options.log.warn({ error, sessionId: turn.sessionId, pluginId: extractedPlugin.pluginId }, '同步轮次附加推送飞书交互插件卡片失败');
-      });
-    }
-
-    this.cleanupTurn(turn);
-    this.markTerminalSynced(taskId);
-    return {
-      action: 'synced_card',
-      messageId: finalMessageId,
-      category: turn.source.category,
-      chatId: turn.target.chatId,
-      appId: turn.target.appId,
-      chatType: turn.target.chatType,
-      bindingKind: turn.target.kind
-    };
   }
 }
