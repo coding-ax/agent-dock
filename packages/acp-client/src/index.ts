@@ -5,9 +5,11 @@ import { createAcpRuntime, createAgentRegistry, createRuntimeStore, type AcpPerm
 import { isAgentStreamErrorText, type AgentConfig, type EventType, type PermissionMode, type ToolRiskPolicy } from '@agent-dock/agent-dock-shared';
 import { testRegexWithTimeout } from './regex-timeout.js';
 import { readCodexThreadName } from './codex-thread-name.js';
+import { computeAgentRuntimeFingerprint } from './gateway-fingerprint.js';
 
 export * from './external-sessions.js';
 export * from './ssh-agent.js';
+export * from './gateway-fingerprint.js';
 
 /**
  * `type` 除了共享的事件词汇，还有一条 acpx 适配层私有的 `session_title`：
@@ -208,7 +210,55 @@ function isAcpMethodUnsupportedError(error: unknown): boolean {
   return false;
 }
 
-export interface AcpxAdapterOptions { sessionKey?: string; onEvent(event: NormalizedDriverEvent): void; onExit?(code: number | null, signal: NodeJS.Signals | null): void; /** 接管外部 ACP 会话：首次 ensureSession 时用 session/resume 或 session/load 恢复它。 */ resumeSessionId?: string }
+export const ACP_CONTROL_TIMEOUT_MS = 20_000;
+
+export class AcpControlTimeoutError extends Error {
+  readonly code = 'ACP_CONTROL_TIMEOUT';
+  constructor(readonly operation: string, readonly timeoutMs: number) {
+    super(`ACP control operation "${operation}" timed out after ${timeoutMs}ms`);
+    this.name = 'AcpControlTimeoutError';
+  }
+}
+
+export interface AcpSetModelResult {
+  outcome: 'switched' | 'recycled' | 'rebuilt';
+  model: string;
+  configOptions?: Array<Record<string, any>>;
+}
+
+export class AcpModelSwitchError extends Error {
+  readonly code: string;
+  readonly availableModels?: string[];
+  readonly configOptions?: Array<Record<string, any>>;
+
+  constructor(
+    message: string,
+    options: {
+      code?: string;
+      availableModels?: string[];
+      configOptions?: Array<Record<string, any>>;
+      cause?: unknown;
+    } = {}
+  ) {
+    super(message, options.cause !== undefined ? { cause: options.cause } : undefined);
+    this.name = 'AcpModelSwitchError';
+    this.code = options.code ?? 'MODEL_UNAVAILABLE_ON_GATEWAY';
+    this.availableModels = options.availableModels;
+    this.configOptions = options.configOptions;
+  }
+}
+
+export interface AcpxAdapterOptions {
+  sessionKey?: string;
+  onEvent(event: NormalizedDriverEvent): void;
+  onExit?(code: number | null, signal: NodeJS.Signals | null): void;
+  /** 接管外部 ACP 会话：首次 ensureSession 时用 session/resume 或 session/load 恢复它。 */
+  resumeSessionId?: string;
+  /** ACP 控制面调用（setModel / setReasoningEffort / setFastMode / setMode / getStatus）硬超时，默认上限 20s。 */
+  controlTimeoutMs?: number;
+  /** 当 Agent 配置中的 env 发生显式编辑（含删除旧网关变量）时，覆盖持久化记录里的 session_options.env。 */
+  replaceSessionEnv?: boolean;
+}
 type SessionAgentConfig = AgentConfig & { reasoningEffort?: string };
 
 // 存在未完成工具调用时的空闲超时下限。工具执行期间 Agent 只是在等待结果，
@@ -442,10 +492,19 @@ export class AcpxAdapter {
   private permissionMode: PermissionMode;
   private cachedConfigOptions?: Array<Record<string, any>>;
   private steeringSupported?: boolean;
+  private readonly controlTimeoutMs: number;
+  private startedConfigFingerprint?: string;
+  private resumeSessionDisabled = false;
+  private sessionRebuiltOnLastStart = false;
+  private lastModelSwitchOutcome?: AcpSetModelResult['outcome'];
+  private hadExistingRecordOnStart = false;
+  private replaceSessionEnvPending: boolean;
 
   constructor(readonly agent: SessionAgentConfig, private readonly options: AcpxAdapterOptions) {
     const cwd = agent.cwd ?? process.cwd(); this.sessionKey = options.sessionKey ?? `agentdock-${agent.id}`;
     this.permissionMode = agent.permissionMode;
+    this.replaceSessionEnvPending = Boolean(options.replaceSessionEnv);
+    this.controlTimeoutMs = options.controlTimeoutMs ?? Math.min(Math.max(1_000, agent.timeout * 1000), ACP_CONTROL_TIMEOUT_MS);
     this.sessionStore = createRuntimeStore({ stateDir: join(cwd, '.agentdock', 'acpx') });
     this.runtime = createAcpRuntime({
       cwd,
@@ -477,7 +536,17 @@ export class AcpxAdapter {
     });
   }
 
-  private sessionInput() { return { sessionKey: this.sessionKey, agent: this.agent.id, mode: 'persistent' as const, cwd: this.agent.cwd, ...(this.options.resumeSessionId ? { resumeSessionId: this.options.resumeSessionId } : {}), sessionOptions: buildAcpxSessionOptions(this.agent) }; }
+  private sessionInput() {
+    const resumeSessionId = !this.resumeSessionDisabled ? this.options.resumeSessionId : undefined;
+    return {
+      sessionKey: this.sessionKey,
+      agent: this.agent.id,
+      mode: 'persistent' as const,
+      cwd: this.agent.cwd,
+      ...(resumeSessionId ? { resumeSessionId } : {}),
+      sessionOptions: buildAcpxSessionOptions(this.agent)
+    };
+  }
   private isMissingPersistentSession(error: unknown): boolean {
     for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
       const message = current instanceof Error ? current.message : String(current);
@@ -485,6 +554,49 @@ export class AcpxAdapter {
       current = current instanceof Error ? current.cause : undefined;
     }
     return false;
+  }
+  private isSessionLoadIncompatibleError(error: unknown): boolean {
+    if (this.isMissingPersistentSession(error)) return true;
+    for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+      const message = current instanceof Error ? current.message : String(current);
+      if (/(?:thread|session)\s+[^\n]*not found|no rollout found|session has ended|query closed|query stream[^\n]*ended|model_provider[^\n]*mismatch|provider[^\n]*mismatch/i.test(message)) {
+        return true;
+      }
+      current = current instanceof Error ? current.cause : undefined;
+    }
+    return false;
+  }
+  private isRecoverableSetModelError(error: unknown): boolean {
+    if (error instanceof AcpControlTimeoutError) return false;
+    if (this.isUnadvertisedModelError(error) || this.isSessionLoadIncompatibleError(error)) return true;
+    for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+      const record = current as { code?: unknown };
+      if (record.code === 'ACP_BACKEND_UNSUPPORTED_CONTROL' || record.code === -32602) return true;
+      const message = current instanceof Error ? current.message : String(current);
+      if (/invalid value for config option|invalid params|unsupported model|unknown model|does not advertise|does not support runtime model switching|session has ended|query closed|model[^\n]*(?:not found|not supported|unavailable)/i.test(message)) {
+        return true;
+      }
+      current = current instanceof Error ? current.cause : undefined;
+    }
+    return false;
+  }
+  getConfigFingerprint(): string | undefined {
+    return this.startedConfigFingerprint;
+  }
+  async hasConfigChanged(): Promise<boolean> {
+    if (!this.startedConfigFingerprint) return false;
+    const current = await computeAgentRuntimeFingerprint(this.agent).catch(() => undefined);
+    return Boolean(current && current !== this.startedConfigFingerprint);
+  }
+  consumeSessionRebuilt(): boolean {
+    const rebuilt = this.sessionRebuiltOnLastStart;
+    this.sessionRebuiltOnLastStart = false;
+    return rebuilt;
+  }
+  consumeLastModelSwitchOutcome(): AcpSetModelResult['outcome'] | undefined {
+    const outcome = this.lastModelSwitchOutcome;
+    this.lastModelSwitchOutcome = undefined;
+    return outcome;
   }
   private async resetPersistentState() {
     const record = await this.sessionStore.load(this.sessionKey);
@@ -505,17 +617,71 @@ export class AcpxAdapter {
   }
   private async syncDesiredOptionsBeforeEnsure(): Promise<{ syncedReasoning: boolean; syncedFastMode: boolean }> {
     const record = await this.sessionStore.load(this.sessionKey);
-    if (!record) return { syncedReasoning: false, syncedFastMode: false };
+    if (!record) {
+      this.replaceSessionEnvPending = false;
+      return { syncedReasoning: false, syncedFastMode: false };
+    }
     const acpxState: Record<string, any> = { ...(record.acpx ?? {}) };
     let changed = false;
 
-    if (this.agent.model && acpxState.session_options?.model !== this.agent.model) {
-      const nextSessionOptions: Record<string, any> = { ...(acpxState.session_options ?? {}), model: this.agent.model };
-      if (isCodexAgent(this.agent)) {
+    const desiredSessionOptions = buildAcpxSessionOptions(this.agent);
+    const desiredEnv = desiredSessionOptions.env ?? {};
+    const storedEnv: Record<string, string> = acpxState.session_options?.env && typeof acpxState.session_options.env === 'object'
+      ? { ...acpxState.session_options.env }
+      : {};
+    let nextEnv: Record<string, string> | undefined;
+    if (this.replaceSessionEnvPending) {
+      this.replaceSessionEnvPending = false;
+      const desiredKeys = Object.keys(desiredEnv).sort();
+      const storedKeys = Object.keys(storedEnv).sort();
+      const envDiffers = desiredKeys.length !== storedKeys.length
+        || desiredKeys.some((k, idx) => k !== storedKeys[idx] || desiredEnv[k] !== storedEnv[k]);
+      if (envDiffers) {
+        nextEnv = { ...desiredEnv };
+      }
+    } else {
+      let envChanged = false;
+      const mergedEnv: Record<string, string> = { ...storedEnv };
+      for (const [key, value] of Object.entries(desiredEnv)) {
+        if (typeof value === 'string' && mergedEnv[key] !== value) {
+          mergedEnv[key] = value;
+          envChanged = true;
+        }
+      }
+      if (envChanged) nextEnv = mergedEnv;
+    }
+
+    const modelDiffers = Boolean(this.agent.model && acpxState.session_options?.model !== this.agent.model);
+    if (modelDiffers || nextEnv !== undefined) {
+      const nextSessionOptions: Record<string, any> = { ...(acpxState.session_options ?? {}) };
+      if (this.agent.model) {
+        nextSessionOptions.model = this.agent.model;
+      }
+      if (nextEnv !== undefined) {
+        if (Object.keys(nextEnv).length > 0) nextSessionOptions.env = nextEnv;
+        else delete nextSessionOptions.env;
+      }
+      if (isCodexAgent(this.agent) && this.agent.model) {
         nextSessionOptions.env = { ...(nextSessionOptions.env ?? {}), agentdock_codex_model: this.agent.model };
       }
       acpxState.session_options = nextSessionOptions;
       changed = true;
+    }
+
+    if (modelDiffers && acpxState.desired_config_options && typeof acpxState.desired_config_options === 'object') {
+      const nextDesired: Record<string, any> = { ...acpxState.desired_config_options };
+      let desiredChanged = false;
+      for (const key of Object.keys(nextDesired)) {
+        if (key === 'model') {
+          delete nextDesired[key];
+          desiredChanged = true;
+        }
+      }
+      if (desiredChanged) {
+        if (Object.keys(nextDesired).length > 0) acpxState.desired_config_options = nextDesired;
+        else delete acpxState.desired_config_options;
+        changed = true;
+      }
     }
 
     const storedOptions = Array.isArray(acpxState.config_options) ? acpxState.config_options as Array<Record<string, any>> : [];
@@ -554,10 +720,35 @@ export class AcpxAdapter {
     }
     return { syncedReasoning, syncedFastMode };
   }
+  /**
+   * 为 ACP 配置控制调用（getStatus / setConfigOption / setMode）设置独立硬超时（默认上限 20s），
+   * 与长轮次 prompt 的 agent.timeout（常为 600s）彻底解耦，避免单次控制面卡死拖垮 PATCH /config（#26）。
+   */
+  private async withControlTimeout<T>(operation: string, task: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const timeoutMs = this.controlTimeoutMs;
+    const controller = new AbortController();
+    let timer: NodeJS.Timeout | undefined;
+    const timeoutPromise = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => {
+        const err = new AcpControlTimeoutError(operation, timeoutMs);
+        controller.abort(err);
+        reject(err);
+      }, timeoutMs);
+    });
+    const execution = Promise.resolve().then(() => task(controller.signal));
+    // 防止超时后底层 Promise 晚到拒绝触发 UnhandledPromiseRejection
+    void execution.catch(() => undefined);
+    try {
+      return await Promise.race([execution, timeoutPromise]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
   private async loadConfigOptions(force = false): Promise<Array<Record<string, any>>> {
     if (!force && this.cachedConfigOptions?.length) return this.cachedConfigOptions;
-    if (!this.handle) return [];
-    const status = await this.runtime.getStatus?.({ handle: this.handle });
+    if (!this.handle || !this.runtime.getStatus) return [];
+    const handle = this.handle;
+    const status = await this.withControlTimeout('getStatus', signal => Promise.resolve(this.runtime.getStatus!({ handle, signal })));
     const options = Array.isArray(status?.details?.configOptions) ? status.details.configOptions as Array<Record<string, any>> : [];
     if (options.length) this.cachedConfigOptions = options;
     return options;
@@ -592,7 +783,11 @@ export class AcpxAdapter {
     // 休眠会话重新唤醒且已把 desired_config_options 同步进持久化记录，或者当前值已一致时，
     // 避免在 start() 阶段额外拉起一次 control CLI，由随后同轮连接一并重放。
     if (reasoning!.currentValue === requested || skipWhenSyncedOnDormantRecord) return;
-    const response = await this.runtime.setConfigOption?.({ handle: this.handle, key: reasoning!.id, value: requested });
+    if (!this.runtime.setConfigOption) return;
+    const handle = this.handle;
+    const response = await this.withControlTimeout('setConfigOption', signal =>
+      Promise.resolve(this.runtime.setConfigOption!({ handle, key: reasoning!.id, value: requested, signal }))
+    );
     if (response && Array.isArray((response as { configOptions?: unknown }).configOptions)) {
       this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
     }
@@ -625,8 +820,12 @@ export class AcpxAdapter {
     }
     const current = parseFastModeOptionValue(fastOption);
     if (current === requested || skipWhenSyncedOnDormantRecord) return;
+    if (!this.runtime.setConfigOption) return;
     const targetValue = resolveFastModeTargetValue(fastOption, requested);
-    const response = await this.runtime.setConfigOption?.({ handle: this.handle, key: fastOption.id, value: targetValue });
+    const handle = this.handle;
+    const response = await this.withControlTimeout('setConfigOption', signal =>
+      Promise.resolve(this.runtime.setConfigOption!({ handle, key: fastOption.id, value: targetValue, signal }))
+    );
     if (response && Array.isArray((response as { configOptions?: unknown }).configOptions)) {
       this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
     }
@@ -653,10 +852,11 @@ export class AcpxAdapter {
   }
   private canRecoverUnadvertisedModel(error: unknown, phase: 'start' | 'send'): boolean {
     if (!this.isUnadvertisedModelError(error)) return false;
-    // 休眠会话重放已落盘的旧模型失败时，无论何种 Agent（含 Codex）都必须自愈解卡；
-    // 新建 Codex 会话显式传入不支持的 --model 时仍按既有约定直接报错。
+    // 休眠会话重放已落盘的旧模型，或已有历史持久化记录在网关切换后重新唤醒时，
+    // 无论何种 Agent（含 Codex）都必须自愈解卡；
+    // 仅在全新建 Codex 会话显式传入不支持的 --model 时仍按既有约定直接报错。
     if (this.isSavedModelReplayError(error)) return true;
-    if (isCodexAgent(this.agent)) return false;
+    if (isCodexAgent(this.agent)) return this.hadExistingRecordOnStart || phase === 'send';
     return phase === 'send' || Boolean(this.agent.model);
   }
   private async scrubPersistedModel(fallbackModel?: string) {
@@ -745,21 +945,66 @@ export class AcpxAdapter {
     // 每次发送前重申模式，恢复旧会话或收回 full-trust 后也不能沿用旧授权。
     const mode = this.permissionMode === 'full-trust' ? 'agent-full-access' : 'read-only';
     if (!this.runtime.setMode) throw new Error('当前 ACPX 不支持配置 Codex 权限模式，已停止执行。');
-    try { await this.runtime.setMode({ handle: this.handle, mode }); }
+    const handle = this.handle;
+    try {
+      await this.withControlTimeout('setMode', signal =>
+        Promise.resolve(this.runtime.setMode!({ handle, mode, signal }))
+      );
+    }
     catch (cause) { throw new Error(`无法将 Codex 权限模式设为 ${mode}，已停止执行。`, { cause }); }
   }
   async start() {
+    this.sessionRebuiltOnLastStart = false;
+    this.hadExistingRecordOnStart = Boolean(await this.sessionStore.load(this.sessionKey).catch(() => undefined));
     await this.resetWhenScopedEnvironmentChanged();
-    const { syncedReasoning, syncedFastMode } = await this.syncDesiredOptionsBeforeEnsure();
+    let { syncedReasoning, syncedFastMode } = await this.syncDesiredOptionsBeforeEnsure();
     await this.ensureSessionWithModelRecovery();
-    try {
-      await this.applyCodexPermissionMode();
-      await this.applyReasoningEffort(syncedReasoning);
-      await this.applyFastMode(syncedFastMode);
-    } catch (error) {
-      await this.stop().catch(() => undefined);
-      throw error;
+    let rebuiltSession = false;
+    let recoveredModel = false;
+    while (true) {
+      try {
+        await this.applyCodexPermissionMode();
+        await this.applyReasoningEffort(syncedReasoning);
+        await this.applyFastMode(syncedFastMode);
+        break;
+      } catch (error) {
+        if (!rebuiltSession && this.isSessionLoadIncompatibleError(error)) {
+          rebuiltSession = true;
+          this.sessionRebuiltOnLastStart = true;
+          this.resumeSessionDisabled = true;
+          await this.stop({ discardSession: true }).catch(() => undefined);
+          await this.resetPersistentState();
+          await this.ensureSessionWithModelRecovery();
+          syncedReasoning = false;
+          syncedFastMode = false;
+          continue;
+        }
+        if (!recoveredModel && this.canRecoverUnadvertisedModel(error, 'start')) {
+          if (!rebuiltSession && this.hadExistingRecordOnStart) {
+            // 先保留用户目标模型并重建干净底层会话重试（应对旧会话目录/网关不兼容但新网关支持该模型的情况）。
+            rebuiltSession = true;
+            this.sessionRebuiltOnLastStart = true;
+            this.resumeSessionDisabled = true;
+            await this.stop({ discardSession: true }).catch(() => undefined);
+            await this.resetPersistentState();
+            await this.ensureSessionWithModelRecovery();
+            syncedReasoning = false;
+            syncedFastMode = false;
+            continue;
+          }
+          recoveredModel = true;
+          await this.stop().catch(() => undefined);
+          await this.recoverUnadvertisedModel(error);
+          await this.ensureSessionWithModelRecovery();
+          syncedReasoning = false;
+          syncedFastMode = false;
+          continue;
+        }
+        await this.stop().catch(() => undefined);
+        throw error;
+      }
     }
+    this.startedConfigFingerprint = await computeAgentRuntimeFingerprint(this.agent).catch(() => undefined);
     // 预热 configOptions 内存缓存，后续切模型/思考深度免一次 getStatus 往返。
     if (!this.cachedConfigOptions?.length) {
       await this.loadConfigOptions(true).catch(() => undefined);
@@ -1067,11 +1312,16 @@ export class AcpxAdapter {
           await this.recoverUnadvertisedModel(error);
           continue;
         }
-        if (!recoveredMissingSession && this.isMissingPersistentSession(error)) {
+        if (!recoveredMissingSession && this.isSessionLoadIncompatibleError(error)) {
           recoveredMissingSession = true;
+          this.sessionRebuiltOnLastStart = true;
+          this.resumeSessionDisabled = true;
+          await this.stop({ discardSession: true }).catch(() => undefined);
           await this.resetPersistentState();
           await this.ensureSessionWithModelRecovery();
+          await this.applyCodexPermissionMode();
           await this.applyReasoningEffort();
+          await this.applyFastMode();
           continue;
         }
         throw error;
@@ -1099,26 +1349,175 @@ export class AcpxAdapter {
     if (options.discardSession) await this.resetPersistentState();
   }
   async resolvePermission(id: string, approved: boolean) { const resolve = this.pendingPermissions.get(id); if (!resolve) return false; this.pendingPermissions.delete(id); this.activeTiming?.onPermissionResolved(id, Date.now()); resolve({ outcome: approved ? 'allow_once' : 'reject_once' }); return true; }
-  async setModel(model: string) {
-    if (!this.handle) await this.start();
-    let options = await this.loadConfigOptions(false);
-    let modelOption = options.find(option => option.id === 'model' || option.category === 'model');
-    if (!modelOption || typeof modelOption.id !== 'string') {
-      options = await this.loadConfigOptions(true);
-      modelOption = options.find(option => option.id === 'model' || option.category === 'model');
+  private async applyModelOnLiveHandle(
+    model: string,
+    preferredOptionId?: string
+  ): Promise<{ applied: true; configOptions?: Array<Record<string, any>> }> {
+    const handle = this.handle!;
+    let modelOptionId = preferredOptionId;
+    if (!modelOptionId) {
+      let options = await this.loadConfigOptions(false);
+      let modelOption = options.find(option => option.id === 'model' || option.category === 'model');
+      if (!modelOption || typeof modelOption.id !== 'string') {
+        options = await this.loadConfigOptions(true);
+        modelOption = options.find(option => option.id === 'model' || option.category === 'model');
+      }
+      if (modelOption && typeof modelOption.id === 'string') {
+        modelOptionId = modelOption.id;
+      }
     }
-    if (!modelOption || typeof modelOption.id !== 'string') throw new Error(`Agent ${this.agent.id} does not support runtime model switching`);
-    // getStatus reads the persisted option snapshot. A long-lived session can
-    // have an older model catalog than the fresh ACP connection used by
-    // setConfigOption; let the agent validate the requested value there.
-    const response = await this.runtime.setConfigOption?.({ handle: this.handle!, key: modelOption.id, value: model });
-    if (response && Array.isArray((response as { configOptions?: unknown }).configOptions)) {
-      this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
-    } else {
-      // 换模型可能改变该模型支持的思考深度集合，没有随响应回传时主动失效缓存。
-      this.cachedConfigOptions = undefined;
+
+    if (modelOptionId) {
+      const response = this.runtime.setConfigOption
+        ? await this.withControlTimeout('setConfigOption', signal =>
+            Promise.resolve(this.runtime.setConfigOption!({ handle, key: modelOptionId!, value: model, signal }))
+          )
+        : undefined;
+      const configOptions = response && Array.isArray((response as { configOptions?: unknown }).configOptions)
+        ? (response as { configOptions: Array<Record<string, any>> }).configOptions
+        : undefined;
+      this.cachedConfigOptions = configOptions;
+      return { applied: true, configOptions };
     }
-    this.agent.model = model;
+
+    if (typeof this.runtime.setModel === 'function') {
+      const status = this.runtime.getStatus
+        ? await this.withControlTimeout('getStatus', signal => Promise.resolve(this.runtime.getStatus!({ handle, signal }))).catch(() => undefined)
+        : undefined;
+      if (status?.models?.availableModelIds?.length || status?.models?.currentModelId) {
+        await this.withControlTimeout('setModel', signal =>
+          Promise.resolve(this.runtime.setModel!({ handle, model, signal }))
+        );
+        this.cachedConfigOptions = undefined;
+        return { applied: true };
+      }
+    }
+
+    throw new Error(`Agent ${this.agent.id} does not support runtime model switching`);
+  }
+
+  private async tryRefreshCatalogAfterRejectedModel(previousModel: string | undefined, availableModels: string[]): Promise<void> {
+    const safeModel = previousModel && (availableModels.length === 0 || availableModels.includes(previousModel))
+      ? previousModel
+      : undefined;
+    this.agent.model = safeModel;
+    try {
+      await this.stop({ discardSession: true }).catch(() => undefined);
+      await this.resetPersistentState();
+      this.handle = await this.runtime.ensureSession(this.sessionInput());
+      await this.applyCodexPermissionMode().catch(() => undefined);
+      await this.loadConfigOptions(true).catch(() => undefined);
+      this.startedConfigFingerprint = await computeAgentRuntimeFingerprint(this.agent).catch(() => undefined);
+    } catch {
+      this.agent.model = previousModel;
+    }
+  }
+
+  async setModel(model: string): Promise<void> {
+    this.lastModelSwitchOutcome = undefined;
+    const previousModel = this.agent.model;
+    const configChanged = this.handle ? await this.hasConfigChanged() : false;
+    let knownModelOptionId: string | undefined;
+
+    // 阶段 1：外部网关/配置未变化时优先原地热切换（毫秒级，零中断）。
+    if (!configChanged) {
+      if (!this.handle) await this.start();
+      const cached = this.cachedConfigOptions?.find(option => option.id === 'model' || option.category === 'model');
+      if (cached && typeof cached.id === 'string') knownModelOptionId = cached.id;
+      try {
+        await this.applyModelOnLiveHandle(model);
+        this.agent.model = model;
+        this.lastModelSwitchOutcome = 'switched';
+        return;
+      } catch (stage1Error) {
+        if (stage1Error instanceof AcpControlTimeoutError) throw stage1Error;
+        if (!this.isRecoverableSetModelError(stage1Error)) throw stage1Error;
+        if (typeof this.runtime.close !== 'function' || typeof this.runtime.ensureSession !== 'function') {
+          throw stage1Error;
+        }
+      }
+    }
+
+    // 阶段 2：回收陈旧 ACP 进程但保留底层原生会话（适用于切换 Magpie 网关、更新插件新增模型、Claude queryClosed 等）。
+    if (typeof this.runtime.close === 'function' && typeof this.runtime.ensureSession === 'function') {
+      try {
+        await this.stop().catch(() => undefined);
+        this.agent.model = model;
+        await this.syncDesiredOptionsBeforeEnsure();
+        this.handle = await this.runtime.ensureSession(this.sessionInput());
+        await this.applyModelOnLiveHandle(model, knownModelOptionId);
+        await this.applyCodexPermissionMode();
+        await this.applyReasoningEffort();
+        await this.applyFastMode();
+        if (!this.cachedConfigOptions?.length) {
+          await this.loadConfigOptions(true).catch(() => undefined);
+        }
+        this.startedConfigFingerprint = await computeAgentRuntimeFingerprint(this.agent).catch(() => undefined);
+        this.lastModelSwitchOutcome = 'recycled';
+        return;
+      } catch (stage2Error) {
+        if (stage2Error instanceof AcpControlTimeoutError) {
+          this.agent.model = previousModel;
+          throw stage2Error;
+        }
+        // 继续降级到阶段 3：底层原生会话本身可能与新网关/新模型不兼容，重建干净底层会话。
+      }
+
+      // 阶段 3：干净重建底层 provider session（AgentDock 会话 ID 与界面历史完整保留，由 runtime 自动衔接上下文）。
+      try {
+        await this.stop({ discardSession: true }).catch(() => undefined);
+        await this.resetPersistentState();
+        this.resumeSessionDisabled = true;
+        this.agent.model = model;
+        this.handle = await this.runtime.ensureSession(this.sessionInput());
+        const freshOptions = await this.loadConfigOptions(true).catch(() => []);
+        const freshModelOption = freshOptions.find(option => option.id === 'model' || option.category === 'model');
+        if (freshModelOption && freshModelOption.currentValue !== model) {
+          await this.applyModelOnLiveHandle(model, typeof freshModelOption.id === 'string' ? freshModelOption.id : knownModelOptionId);
+        }
+        await this.applyCodexPermissionMode();
+        await this.applyReasoningEffort();
+        await this.applyFastMode();
+        if (!this.cachedConfigOptions?.length) {
+          await this.loadConfigOptions(true).catch(() => undefined);
+        }
+        this.startedConfigFingerprint = await computeAgentRuntimeFingerprint(this.agent).catch(() => undefined);
+        this.lastModelSwitchOutcome = 'rebuilt';
+        return;
+      } catch (stage3Error) {
+        if (stage3Error instanceof AcpControlTimeoutError) {
+          this.agent.model = previousModel;
+          throw stage3Error;
+        }
+        const stage3Msg = stage3Error instanceof Error ? stage3Error.message : String(stage3Error);
+        if (this.isUnadvertisedModelError(stage3Error) || /invalid value for config option ['"]?model/i.test(stage3Msg)) {
+          let { availableModels } = parseUnadvertisedModelFallback(stage3Error, model);
+          await this.tryRefreshCatalogAfterRejectedModel(previousModel, availableModels);
+          if (availableModels.length === 0 && this.cachedConfigOptions?.length) {
+            const opt = this.cachedConfigOptions.find(o => o.id === 'model' || o.category === 'model');
+            if (opt && Array.isArray(opt.options)) {
+              availableModels = opt.options
+                .map((item: any) => (typeof item?.value === 'string' ? item.value.trim() : ''))
+                .filter(Boolean);
+            }
+          }
+          const summary = availableModels.length > 0
+            ? `模型「${model}」不在当前网关/Agent 的最新可用列表内（共刷新 ${availableModels.length} 个可用模型），请重新选择。`
+            : `模型「${model}」不被当前网关/Agent 支持，请刷新模型列表后重新选择。`;
+          throw new AcpModelSwitchError(summary, {
+            code: 'MODEL_UNAVAILABLE_ON_GATEWAY',
+            availableModels,
+            configOptions: this.cachedConfigOptions,
+            cause: stage3Error
+          });
+        }
+        this.agent.model = previousModel;
+        await this.stop().catch(() => undefined);
+        throw stage3Error;
+      }
+    }
+
+    throw new Error(`Agent ${this.agent.id} does not support runtime model switching`);
   }
   async setReasoningEffort(reasoningEffort: string) {
     if (!this.handle) await this.start();
@@ -1133,7 +1532,12 @@ export class AcpxAdapter {
     }
     if (!reasoning || typeof reasoning.id !== 'string') throw new Error(`Agent ${this.agent.id} does not support runtime reasoning effort switching`);
     if (!allowed) throw new Error(`Reasoning effort ${reasoningEffort} is not supported by model ${this.agent.model ?? '(default)'}`);
-    const response = await this.runtime.setConfigOption?.({ handle: this.handle!, key: reasoning.id, value: reasoningEffort });
+    const handle = this.handle!;
+    const response = this.runtime.setConfigOption
+      ? await this.withControlTimeout('setConfigOption', signal =>
+          Promise.resolve(this.runtime.setConfigOption!({ handle, key: reasoning.id, value: reasoningEffort, signal }))
+        )
+      : undefined;
     if (response && Array.isArray((response as { configOptions?: unknown }).configOptions)) {
       this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
     }
@@ -1154,7 +1558,12 @@ export class AcpxAdapter {
       throw new Error(reason);
     }
     const targetValue = resolveFastModeTargetValue(fastOption, enabled);
-    const response = await this.runtime.setConfigOption?.({ handle: this.handle!, key: fastOption.id, value: targetValue });
+    const handle = this.handle!;
+    const response = this.runtime.setConfigOption
+      ? await this.withControlTimeout('setConfigOption', signal =>
+          Promise.resolve(this.runtime.setConfigOption!({ handle, key: fastOption.id, value: targetValue, signal }))
+        )
+      : undefined;
     if (response && Array.isArray((response as { configOptions?: unknown }).configOptions)) {
       this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
     } else {

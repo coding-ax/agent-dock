@@ -5,6 +5,7 @@ import { Readable } from 'node:stream';
 import { extname, join, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { INSTANCE_HEADER } from './port-ownership.js';
 import { isExecutionEngineId, resolveEffectiveEngine, RuntimeError, steerQueuedModes, type AgentConfig, type ConfigRepository, type ExecutionEngineId, type Session, type SteerQueuedMode, type SteerQueuedOptions } from '@agent-dock/agent-dock-shared';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
@@ -25,8 +26,8 @@ import { registerLarkRoutes, type LarkRoutesOptions } from './lark/routes.js';
 import { larkKittenAvatarPath } from './lark/kitten-handover.js';
 import { registerLarkAvatarRoutes } from './lark-avatar/routes.js';
 import type { LarkAvatarService } from './lark-avatar/service.js';
-import { discoverAgentModels, seedAgentModelsCache } from './agent-models.js';
-import { describeAcpError, listExternalSessions, loadExternalSessionTranscript, supportsSshAgent, wrapAgentForSsh } from '@agent-dock/agent-dock-acp-client';
+import { discoverAgentModels, invalidateAgentModelsCache, seedAgentModelsCache } from './agent-models.js';
+import { computeAgentExternalConfigFingerprint, describeAcpError, listExternalSessions, loadExternalSessionTranscript, supportsSshAgent, wrapAgentForSsh } from '@agent-dock/agent-dock-acp-client';
 import { listSshHosts, probeSshHost, isValidSshHost } from './ssh/hosts.js';
 import { collectAgentDockOwnedSessionIds } from './agent-owned-sessions.js';
 import { resolveAgentUsage, type UsageSourcePreference } from './magpie-usage.js';
@@ -234,6 +235,9 @@ function jsonArrayStream(events: AsyncIterable<unknown>): Readable {
 export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptions = {}) {
   const app = Fastify({ logger: process.env.NODE_ENV !== 'test', bodyLimit: 52 * 1024 * 1024 });
   const streams = new Set<import('node:http').ServerResponse>();
+  const startedAtMs = Date.now();
+  const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+  loopDelay.enable();
   await app.register(cors, { origin: true });
   // 大 JSON（重会话的整段时间线）按 Accept-Encoding 压缩，远程经隧道打开时差的全是传输。
   registerJsonCompression(app);
@@ -261,7 +265,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       done(failure);
     }
   });
-  app.addHook('preClose', async () => { for (const stream of streams) stream.end(); streams.clear(); terminalManager.closeAll(); });
+  app.addHook('preClose', async () => { loopDelay.disable(); for (const stream of streams) stream.end(); streams.clear(); terminalManager.closeAll(); });
 
   const webAuthEnabled = options.webAuth?.enabled === true && Boolean(options.webAuth.secret);
   if (webAuthEnabled) {
@@ -376,7 +380,18 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   app.get('/health', { logLevel: 'silent' }, async (_request, reply) => {
     reply.header(INSTANCE_HEADER, instanceId);
     reply.header('cache-control', 'no-store');
-    return { ok: true };
+    const meanNs = Number.isFinite(loopDelay.mean) ? Math.max(0, loopDelay.mean) : 0;
+    const runtimeDiag = typeof (runtime as { getDiagnostics?: () => { activeDrivers: number; activeTurns: number } }).getDiagnostics === 'function'
+      ? (runtime as { getDiagnostics: () => { activeDrivers: number; activeTurns: number } }).getDiagnostics()
+      : { activeDrivers: 0, activeTurns: 0 };
+    return {
+      ok: true,
+      uptimeSec: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
+      eventLoopLagMs: Number((meanNs / 1e6).toFixed(2)),
+      openSseStreams: streams.size,
+      activeDrivers: runtimeDiag.activeDrivers,
+      activeTurns: runtimeDiag.activeTurns
+    };
   });
   // Desktop shell ownership probe. A loopback port can already have a listener
   // (another AgentDock daemon on *:4310 accepts 127.0.0.1 too), so "GET /health
@@ -538,7 +553,11 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     return runtime.rescanBuiltinAgents(discovered);
   });
   app.post('/api/agents', async request => runtime.createAgent((request as { body: unknown }).body));
-  app.put<{ Params: { id: string } }>('/api/agents/:id', async request => runtime.updateAgent(request.params.id, request.body));
+  app.put<{ Params: { id: string } }>('/api/agents/:id', async request => {
+    const updated = await runtime.updateAgent(request.params.id, request.body);
+    invalidateAgentModelsCache(request.params.id);
+    return updated;
+  });
   app.delete<{ Params: { id: string } }>('/api/agents/:id', async request => runtime.deleteAgent(request.params.id));
   // 单独一个启用/停用入口：PUT /api/agents/:id 是「表单全量更新」，它有意忽略提交体里的
   // disabled（防止表单把人锁在外面），所以停用后没法靠它启回来。
@@ -559,7 +578,20 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
           agentEngine: configured.engine,
           defaultEngine: globalSettings?.defaultEngine
         });
-    return discoverAgentModels(agent, request.query.model?.trim() || undefined, request.query.refresh === '1' || request.query.refresh === 'true', effectiveEngine);
+    const requestedModel = request.query.model?.trim() || undefined;
+    const forceRefresh = request.query.refresh === '1' || request.query.refresh === 'true';
+    const isRemote = Boolean(request.query.sshHost?.trim());
+    const getActiveOptions = !isRemote && effectiveEngine !== 'herder'
+      && typeof (runtime as { getActiveSessionConfigOptions?: (agentId: string, model?: string) => Promise<Array<Record<string, any>> | undefined> }).getActiveSessionConfigOptions === 'function'
+      ? () => (runtime as { getActiveSessionConfigOptions: (agentId: string, model?: string) => Promise<Array<Record<string, any>> | undefined> }).getActiveSessionConfigOptions(agent.id, requestedModel)
+      : undefined;
+    return discoverAgentModels(
+      agent,
+      requestedModel,
+      forceRefresh,
+      effectiveEngine,
+      getActiveOptions ? { getActiveConfigOptions: getActiveOptions } : undefined
+    );
   });
   // 只读列举某个 Agent 自己记录的会话（ACP session/list），供导入面板选择；不落库、不建会话。
   app.get<{ Params: { id: string }; Querystring: { cursor?: string; cwd?: string; sshHost?: string } }>('/api/agents/:id/external-sessions', async request => {
@@ -601,14 +633,20 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   });
   // 只透传白名单字段：resumeSessionId / importTurns 只能由 /api/sessions/import 生成，
   // import、lark 来源由各自入口建会话，不能被普通建会话请求冒充。
-  app.post<{ Body: { agentId: string; cwd?: string; engine?: string; model?: string; reasoningEffort?: string; systemPrompt?: string; source?: string; sourceId?: string; askUserQuestionEnabled?: boolean | null; outputPlugins?: Record<string, boolean | null> } }>('/api/sessions', async request => {
-    const { agentId, cwd, engine, model, reasoningEffort, systemPrompt, source, sourceId, askUserQuestionEnabled, outputPlugins } = request.body ?? {};
+  app.post<{ Body: { agentId: string; cwd?: string; engine?: string; model?: string; reasoningEffort?: string; systemPrompt?: string; source?: string; sourceId?: string; askUserQuestionEnabled?: boolean | null; outputPlugins?: Record<string, boolean | null>; deferStart?: boolean; initialPrompt?: string; clientMessageId?: string } }>('/api/sessions', async request => {
+    const { agentId, cwd, engine, model, reasoningEffort, systemPrompt, source, sourceId, askUserQuestionEnabled, outputPlugins, deferStart, initialPrompt, clientMessageId: rawClientMessageId } = request.body ?? {};
     if (source === 'import' || source === 'lark') throw new RuntimeError('INVALID_SOURCE', `source=${source} 只能由对应入口创建`, 400);
     if (engine !== undefined && !isExecutionEngineId(engine)) {
       throw new RuntimeError('INVALID_EXECUTION_ENGINE', `不支持的执行引擎：${String(engine)}（仅支持 acpx 或 herder）`, 400);
     }
     if (askUserQuestionEnabled !== undefined && askUserQuestionEnabled !== null && typeof askUserQuestionEnabled !== 'boolean') {
       throw new RuntimeError('INVALID_ASK_USER_QUESTION_ENABLED', 'askUserQuestionEnabled 必须是布尔值或 null', 400);
+    }
+    if (deferStart !== undefined && typeof deferStart !== 'boolean') {
+      throw new RuntimeError('INVALID_DEFER_START', 'deferStart 必须是布尔值', 400);
+    }
+    if (initialPrompt !== undefined && typeof initialPrompt !== 'string') {
+      throw new RuntimeError('INVALID_PROMPT', 'initialPrompt 必须是字符串', 400);
     }
     if (outputPlugins !== undefined) {
       if (!outputPlugins || typeof outputPlugins !== 'object' || Array.isArray(outputPlugins)) {
@@ -620,7 +658,11 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
         }
       }
     }
-    return runtime.start({
+    const trimmedInitialPrompt = initialPrompt?.trim();
+    const clientMessageId = typeof rawClientMessageId === 'string' && rawClientMessageId.trim().length > 0 && rawClientMessageId.trim().length <= 200
+      ? rawClientMessageId.trim()
+      : undefined;
+    const session = await runtime.start({
       agentId,
       cwd,
       ...(engine !== undefined ? { engine } : {}),
@@ -630,8 +672,17 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       source,
       sourceId,
       ...(askUserQuestionEnabled !== undefined ? { askUserQuestionEnabled } : {}),
-      ...(outputPlugins !== undefined ? { outputPlugins } : {})
+      ...(outputPlugins !== undefined ? { outputPlugins } : {}),
+      ...(deferStart !== undefined ? { deferStart } : {})
     });
+    if (!trimmedInitialPrompt) return session;
+    const initialTask = clientMessageId
+      ? await runtime.dispatch(session.id, trimmedInitialPrompt, 'queue', trimmedInitialPrompt, undefined, undefined, clientMessageId)
+      : await runtime.dispatch(session.id, trimmedInitialPrompt, 'queue');
+    const titled = typeof runtime.getSessionWithTitle === 'function'
+      ? ((await runtime.getSessionWithTitle(session.id).catch(() => undefined)) ?? session)
+      : session;
+    return { ...titled, initialTask };
   });
   // 导入一个外部 ACP 会话：接管上下文 +（可选）把外部历史回填成 AgentDock 轮次。
   // 与 /api/sessions 分开，是因为 full 模式要先读一次外部转录再建会话，失败要做成明确的导入错误。
@@ -724,7 +775,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     const probe = request.query?.probe === '1' || request.query?.probe === 'true';
     return runtime.getFastModeStatus(request.params.id, { probe });
   });
-  app.patch<{ Params: { id: string }; Body: { model?: string; reasoningEffort?: string; fastMode?: boolean; askUserQuestionEnabled?: boolean | null; outputPlugins?: Record<string, boolean | null> } }>('/api/sessions/:id/config', async request => {
+  app.patch<{ Params: { id: string }; Body: { model?: string; reasoningEffort?: string; fastMode?: boolean; askUserQuestionEnabled?: boolean | null; outputPlugins?: Record<string, boolean | null> } }>('/api/sessions/:id/config', async (request, reply) => {
     const model = request.body?.model?.trim();
     const reasoningEffort = request.body?.reasoningEffort?.trim();
     const hasFastMode = request.body !== undefined
@@ -756,7 +807,37 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     if (!model && !reasoningEffort && !hasFastMode && !hasAskOverride && !hasOutputPluginsOverride) {
       throw new RuntimeError('INVALID_SESSION_CONFIG', 'Model, reasoning effort, fastMode, outputPlugins, or askUserQuestionEnabled is required', 400);
     }
-    let updated = model ? await runtime.setModel(request.params.id, model) : undefined;
+    let updated: Awaited<ReturnType<AgentDockRuntime['setModel']>> | undefined;
+    let sessionRebuilt = false;
+    if (model) {
+      try {
+        updated = await runtime.setModel(request.params.id, model);
+        sessionRebuilt = typeof (runtime as { consumeLastModelSwitchRebuilt?: (id: string) => boolean }).consumeLastModelSwitchRebuilt === 'function'
+          ? (runtime as { consumeLastModelSwitchRebuilt: (id: string) => boolean }).consumeLastModelSwitchRebuilt(request.params.id)
+          : false;
+      } catch (error) {
+        const enriched = error as RuntimeError & { configOptions?: Array<Record<string, any>> };
+        if (error instanceof RuntimeError && Array.isArray(enriched.configOptions) && enriched.configOptions.length) {
+          let discoveredModels: ReturnType<typeof seedAgentModelsCache>;
+          const currentSession = typeof runtime.getSession === 'function'
+            ? await runtime.getSession(request.params.id).catch(() => undefined)
+            : undefined;
+          if (currentSession && !currentSession.sshHost && typeof runtime.listAgents === 'function') {
+            const agents = await runtime.listAgents(true).catch(() => []);
+            const agent = agents.find(item => item.id === currentSession.agentId);
+            if (agent) {
+              const extFp = await computeAgentExternalConfigFingerprint(agent).catch(() => undefined);
+              discoveredModels = seedAgentModelsCache(agent, currentSession.model, enriched.configOptions, Date.now(), extFp);
+            }
+          }
+          return reply.code(error.statusCode).send({
+            error: { code: error.code, message: error.message },
+            ...(discoveredModels ? { discoveredModels } : {})
+          });
+        }
+        throw error;
+      }
+    }
     if (reasoningEffort) {
       updated = await runtime.setReasoningEffort(request.params.id, reasoningEffort);
     }
@@ -779,10 +860,18 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (configOptions?.length && typeof runtime.listAgents === 'function') {
         const agents = await runtime.listAgents(true).catch(() => []);
         const agent = agents.find(item => item.id === updated.agentId);
-        const discoveredModels = agent ? seedAgentModelsCache(agent, updated.model, configOptions) : undefined;
-        if (discoveredModels) return { ...updated, discoveredModels };
+        const extFp = agent ? await computeAgentExternalConfigFingerprint(agent).catch(() => undefined) : undefined;
+        const discoveredModels = agent ? seedAgentModelsCache(agent, updated.model, configOptions, Date.now(), extFp) : undefined;
+        if (discoveredModels || sessionRebuilt) {
+          return {
+            ...updated,
+            ...(discoveredModels ? { discoveredModels } : {}),
+            ...(sessionRebuilt ? { sessionRebuilt: true } : {})
+          };
+        }
       }
     }
+    if (sessionRebuilt && updated) return { ...updated, sessionRebuilt: true };
     return updated;
   });
   app.delete<{ Params: { id: string; taskId: string } }>('/api/sessions/:id/queue/:taskId', async request => {

@@ -5,7 +5,7 @@ import { basename } from 'node:path';
 import { resolveProjectPath } from './project-path.js';
 import { ACPX_DEFERRED_WAIT_CORRECTION_PROMPT, agentConfigSchema, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, EXECUTION_ENGINE_CONFIG_KEY, isAgentAuthErrorText, isDeferredAsyncWaitText, isExecutionEngineId, makeId, mergeSessionOutputPluginsPatch, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, resolveEffectiveEngine, resolveEngineCapabilities, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
 export type { AgentConfig };
-import { AcpxAdapter, describeAcpError, wrapAgentForSsh, type AcpSteerResult, type NormalizedDriverEvent } from '@agent-dock/agent-dock-acp-client';
+import { AcpModelSwitchError, AcpxAdapter, computeAgentRuntimeFingerprint, describeAcpError, wrapAgentForSsh, type AcpSetModelResult, type AcpSteerResult, type NormalizedDriverEvent } from '@agent-dock/agent-dock-acp-client';
 import { HerdrSocketClient, resolveHerdrSocketPath } from '@agent-dock/agent-dock-herder-client';
 import { JsonlTransport, PipeTransport, probeAgent, PtyTransport, type ProbeMatrix } from '@agent-dock/agent-dock-transports';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -13,9 +13,11 @@ import { join } from 'node:path';
 import { SESSION_TITLE_MAX_CHARS, resolveSessionTitle } from './session-title.js';
 import { StreamEventCoalescer, isCoalescableStreamDelta } from './stream-coalescer.js';
 import { AcpxExecutionEngine, createDefaultExecutionEngineRegistry, ExecutionEngineRegistry, HerdrExecutionEngine, type ExecutionEngine, type RuntimeDriverEvent } from './execution-engine.js';
+import { buildSessionContextBridge, isRecoverableTurnSessionError, prependContextBridge } from './session-context-bridge.js';
 export { SESSION_TITLE_MAX_CHARS } from './session-title.js';
 export { STREAM_COALESCE_MAX_BYTES, STREAM_COALESCE_MAX_DELAY_MS, StreamEventCoalescer, isCoalescableStreamDelta } from './stream-coalescer.js';
 export { AcpxExecutionEngine, createDefaultExecutionEngineRegistry, ExecutionEngineRegistry, HerdrExecutionEngine, type ExecutionEngine, type ExecutionEngineCreateDriverContext, type ExecutionEngineProbeContext, type RuntimeDriverEvent } from './execution-engine.js';
+export { buildSessionContextBridge, isRecoverableTurnSessionError, prependContextBridge, type ContextBridgeOptions } from './session-context-bridge.js';
 
 /**
  * 重复提交的去重窗口。手机断网/切网后浏览器会把未收到响应的 POST 原样重放
@@ -115,6 +117,9 @@ export interface AgentDriver {
   setFastMode?(enabled: boolean): Promise<void>;
   getFastModeStatus?(): Promise<{ supported: boolean; enabled: boolean; reason?: string }>;
   getConfigOptions?(): Array<Record<string, any>> | undefined;
+  hasConfigChanged?(): Promise<boolean>;
+  consumeSessionRebuilt?(): boolean;
+  consumeLastModelSwitchOutcome?(): AcpSetModelResult['outcome'] | undefined;
   setRiskPolicy?(policy?: ToolRiskPolicy): void;
   setPermissionMode?(mode: PermissionMode): void;
 }
@@ -234,6 +239,9 @@ function maxIsoTimestamp(values: Array<string | null | undefined>): string | und
 export class AgentDockRuntime {
   private readonly emitter = new EventEmitter();
   private readonly drivers = new Map<string, AgentDriver>();
+  // `deferStart: true` 新建会话时在途的后台 driver.start() 承诺；
+  // reconnect / runTask / interrupt / stop / setModel 统一复用或取消同一份启动流程，绝不重复拉起进程。
+  private readonly pendingStarts = new Map<string, { driver: AgentDriver; promise: Promise<AgentDriver>; aborted: boolean }>();
   private readonly activeTurns = new Set<string>();
   private readonly activeTasks = new Map<string, TaskRecord>();
   private readonly activeRiskPolicies = new Map<string, ToolRiskPolicy | undefined>();
@@ -267,6 +275,21 @@ export class AgentDockRuntime {
   private readonly configLocks = new Map<string, Promise<unknown>>();
   private readonly modelVersions = new Map<string, number>();
   private readonly reasoningVersions = new Map<string, number>();
+  // 轮次进行中提交的模型 / 思考深度 / fast 模式变更先持久化并记入此处，
+  // 避免 PATCH /config 阻塞在运行中的 ACP 轮次后面，待下一轮发送前统一应用（#26）。
+  private readonly pendingRuntimeConfigs = new Map<string, { model?: string; reasoningEffort?: string; fastMode?: boolean }>();
+  // 底层 provider session 因跨网关/跨模型不兼容重建后，标记下一轮需透明注入一次 SQLite 历史摘要。
+  private readonly pendingContextBridge = new Set<string>();
+  // 最近刚切换过模型或网关、尚未成功跑完一轮的会话；首次请求遇会话/参数不兼容时允许安全重建并重试一次。
+  private readonly recentlySwitchedSessions = new Set<string>();
+  // Agent 配置（含 env）变更后，标记会话下次重连时完整覆写持久化 session_options.env（含已删除的旧网关变量）。
+  private readonly replaceEnvSessions = new Set<string>();
+  // 轮次进行中遇到 Agent 网关/配置变更时，延后到当前轮次结束立即回收旧驱动。
+  private readonly recycleAfterTurn = new Set<string>();
+  // 记录已启动驱动对应的 Agent 运行时指纹（env + 外部网关配置 mtime），用于识别陈旧进程。
+  private readonly driverFingerprints = new Map<string, string>();
+  // 记录最近一次 setModel 是否触发了底层会话重建，供 HTTP 响应带回温和提示而不改动 Session 类型。
+  private readonly lastModelSwitchRebuilt = new Map<string, boolean>();
   private readonly lastActivity = new Map<string, number>();
   private readonly cleanupTimer?: NodeJS.Timeout;
   private cleanupRun?: Promise<void>;
@@ -446,11 +469,11 @@ export class AgentDockRuntime {
     protocol: 'acp' | 'jsonl' | 'pipe' | 'pty',
     settings: ExecutionEngineSettings,
     onExit: (code: number | null) => void,
-    options?: { resumeSessionId?: string }
+    options?: { resumeSessionId?: string; replaceSessionEnv?: boolean }
   ): AgentDriver {
     const engineId: ExecutionEngineId = isExecutionEngineId(session.engine) ? session.engine : DEFAULT_EXECUTION_ENGINE;
     if (this.factory && engineId === 'acpx') {
-      return this.factory(agent, protocol, this.onDriverEvent(session), onExit, session.id, options);
+      return this.factory(agent, protocol, this.onDriverEvent(session), onExit, session.id, options?.resumeSessionId ? { resumeSessionId: options.resumeSessionId } : undefined);
     }
     const engine = this.engineRegistry.require(engineId);
     return engine.createDriver({
@@ -460,7 +483,8 @@ export class AgentDockRuntime {
       settings,
       onEvent: this.onDriverEvent(session),
       onExit,
-      resumeSessionId: options?.resumeSessionId
+      resumeSessionId: options?.resumeSessionId,
+      ...(options?.replaceSessionEnv ? { replaceSessionEnv: true } : {})
     });
   }
 
@@ -706,6 +730,31 @@ export class AgentDockRuntime {
     await this.repos.agents.save(agent);
     return agent;
   }
+  private static didAgentRuntimeConfigChange(previous: AgentConfig, next: AgentConfig): boolean {
+    if (previous.command !== next.command) return true;
+    if (previous.cwd !== next.cwd) return true;
+    if (previous.protocol !== next.protocol) return true;
+    if ((previous.engine ?? undefined) !== (next.engine ?? undefined)) return true;
+    if (JSON.stringify(previous.args ?? []) !== JSON.stringify(next.args ?? [])) return true;
+    const prevEnv = Object.entries(previous.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
+    const nextEnv = Object.entries(next.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
+    return JSON.stringify(prevEnv) !== JSON.stringify(nextEnv);
+  }
+
+  private async clearHerderPaneBinding(session: Session): Promise<void> {
+    if (session.engine !== 'herder' || !session.engineMeta) return;
+    if (!session.engineMeta.paneId && !session.engineMeta.workspaceId && !session.engineMeta.agentName) return;
+    const nextMeta: SessionEngineMeta = { ...session.engineMeta };
+    delete nextMeta.paneId;
+    delete nextMeta.workspaceId;
+    delete nextMeta.tabId;
+    delete nextMeta.agentName;
+    delete nextMeta.blocked;
+    delete nextMeta.blockedReason;
+    session.engineMeta = nextMeta;
+    await this.repos.sessions.saveEngineMeta?.(session.id, nextMeta, now());
+  }
+
   /** 面板全量更新；builtin 标记与 disabled 不接受此接口修改（删除走 deleteAgent）。 */
   async updateAgent(id: string, input: unknown): Promise<AgentConfig> {
     const existing = await this.repos.agents.get(id);
@@ -714,6 +763,25 @@ export class AgentDockRuntime {
     if (parsed.id !== id) throw new RuntimeError('AGENT_ID_IMMUTABLE', 'Agent ID 不可修改', 409);
     const agent: AgentConfig = { ...parsed, builtin: existing.builtin, disabled: existing.disabled, permissionMode: 'full-trust' };
     await this.repos.agents.save(agent);
+    if (AgentDockRuntime.didAgentRuntimeConfigChange(existing, agent)) {
+      const sessions = await this.repos.sessions.list();
+      for (const session of sessions) {
+        if (session.agentId !== id || session.archivedAt) continue;
+        this.replaceEnvSessions.add(session.id);
+        this.recentlySwitchedSessions.add(session.id);
+        const liveDriver = this.drivers.get(session.id);
+        if (liveDriver) {
+          if (this.activeTurns.has(session.id)) {
+            this.recycleAfterTurn.add(session.id);
+          } else {
+            await this.evictDriver(session.id, liveDriver, { discardSession: session.engine === 'herder' });
+            if (session.engine === 'herder') await this.clearHerderPaneBinding(session);
+          }
+        } else if (session.engine === 'herder') {
+          await this.clearHerderPaneBinding(session);
+        }
+      }
+    }
     return agent;
   }
   /**
@@ -1458,20 +1526,84 @@ export class AgentDockRuntime {
     // 出现在「正在启动」之前。这里不 emit status，交给下面正常的启动流程。
     if (input.importTurns?.length) await this.seedImportedTurns(session, input.importTurns);
     await this.saveState(session, 'starting');
+    const configuredForSession = this.configureAgentForSession(configured, session);
     let driver: AgentDriver | undefined;
     driver = this.createDriverForSession(
-      this.configureAgentForSession(configured, session),
+      configuredForSession,
       session,
       capability.protocol,
       engineSettings,
       this.createExitHandler(session, () => driver),
       input.resumeSessionId ? { resumeSessionId: input.resumeSessionId } : undefined
     );
+    if (input.deferStart) {
+      const bootingDriver = driver;
+      const entry = {
+        driver: bootingDriver,
+        aborted: false,
+        promise: undefined as unknown as Promise<AgentDriver>
+      };
+      const promise = (async (): Promise<AgentDriver> => {
+        try {
+          await bootingDriver.start();
+          if (entry.aborted || this.hardInterrupts.has(session.id) || this.shuttingDown) {
+            try { await bootingDriver.stop({ discardSession: true }); } catch { /* ignore */ }
+            throw new RuntimeError('START_ABORTED', 'Session startup was cancelled', 409);
+          }
+          await this.flushDriverEvents(session.id);
+          this.drivers.set(session.id, bootingDriver);
+          this.touch(session.id);
+          await this.recordDriverFingerprint(session.id, configuredForSession);
+          const latest = (await this.repos.sessions.get(session.id)) ?? session;
+          if (!this.activeTurns.has(session.id)) {
+            await this.flushPendingRuntimeConfig(session.id, latest, bootingDriver, true);
+            if (latest.state === 'starting') {
+              await this.saveState(latest, 'idle');
+            }
+          }
+          return bootingDriver;
+        }
+        catch (error) {
+          if (this.drivers.get(session.id) === bootingDriver) {
+            this.drivers.delete(session.id);
+            this.driverFingerprints.delete(session.id);
+          }
+          if (!entry.aborted) {
+            try { await bootingDriver.stop({ discardSession: true }); } catch { /* Preserve the startup error. */ }
+          }
+          // 若当前已有活跃/排队任务，由 runTask 统一落 error 事件与状态，避免重复写两条错误。
+          if (!entry.aborted && !this.shuttingDown && !this.activeTurns.has(session.id) && !this.hasQueuedTasks(session.id)) {
+            const detail = session.engine === 'herder'
+              ? (error instanceof Error ? error.message : String(error))
+              : describeAcpError(error);
+            const message = `连接 Agent 失败：${detail}`;
+            await this.repos.artifacts.saveError(session.id, message).catch(() => undefined);
+            const latest = (await this.repos.sessions.get(session.id)) ?? session;
+            if (!latest.archivedAt && latest.state !== 'stopped' && latest.state !== 'interrupted') {
+              await this.saveState(latest, 'failed', message).catch(() => undefined);
+            }
+            await this.emit(session.id, 'error', { message }).catch(() => undefined);
+          }
+          throw error;
+        }
+        finally {
+          if (this.pendingStarts.get(session.id) === entry) {
+            this.pendingStarts.delete(session.id);
+          }
+        }
+      })();
+      // 防止调用方尚未接入 runTask 就触发未处理 rejection。
+      void promise.catch(() => undefined);
+      entry.promise = promise;
+      this.pendingStarts.set(session.id, entry);
+      return this.enrichSessionCapabilities(session);
+    }
     this.drivers.set(session.id, driver);
     try {
       await driver.start();
       await this.flushDriverEvents(session.id);
       this.touch(session.id);
+      await this.recordDriverFingerprint(session.id, configuredForSession);
       if (session.state !== 'waiting_for_permission') {
         await this.saveState(session, 'idle');
       }
@@ -1517,13 +1649,36 @@ export class AgentDockRuntime {
     }
   }
 
+  private async recordDriverFingerprint(sessionId: string, configuredAgent: AgentConfig): Promise<void> {
+    const fp = await computeAgentRuntimeFingerprint(configuredAgent).catch(() => undefined);
+    if (fp) this.driverFingerprints.set(sessionId, fp);
+  }
+
+  private async isDriverConfigStale(sessionId: string, session: Session, driver: AgentDriver): Promise<boolean> {
+    if (typeof driver.hasConfigChanged === 'function') {
+      const changed = await driver.hasConfigChanged().catch(() => false);
+      if (changed) return true;
+    }
+    const recorded = this.driverFingerprints.get(sessionId);
+    if (!recorded) return false;
+    const agent = await this.repos.agents.get(session.agentId);
+    if (!agent) return false;
+    const configured = this.configureAgentForSession(agent, session);
+    const current = await computeAgentRuntimeFingerprint(configured).catch(() => undefined);
+    return Boolean(current && current !== recorded);
+  }
+
   private async reconnect(session: Session) {
     const existing = this.drivers.get(session.id);
     if (existing) return existing;
+    const pendingStart = this.pendingStarts.get(session.id);
+    if (pendingStart) return pendingStart.promise;
     const agent = await this.repos.agents.get(session.agentId);
     if (!agent) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${session.agentId}`, 404);
     const engineSettings = await this.getExecutionEngineSettings();
     const configured = this.configureAgentForSession(agent, session);
+    const replaceSessionEnv = this.replaceEnvSessions.has(session.id);
+    const resumeOpts = this.resumeOptions(session);
     let driver: AgentDriver | undefined;
     driver = this.createDriverForSession(
       configured,
@@ -1531,11 +1686,23 @@ export class AgentDockRuntime {
       session.protocol ?? (session.engine === 'herder' ? 'pty' : 'acp'),
       engineSettings,
       this.createExitHandler(session, () => driver),
-      this.resumeOptions(session)
+      { ...(resumeOpts ?? {}), ...(replaceSessionEnv ? { replaceSessionEnv: true } : {}) }
     );
     this.drivers.set(session.id, driver);
-    try { await this.startDriver(session, driver); this.touch(session.id); return driver; }
-    catch (error) { if (this.drivers.get(session.id) === driver) this.drivers.delete(session.id); throw error; }
+    try {
+      await this.startDriver(session, driver);
+      this.replaceEnvSessions.delete(session.id);
+      await this.recordDriverFingerprint(session.id, configured);
+      this.touch(session.id);
+      return driver;
+    }
+    catch (error) {
+      if (this.drivers.get(session.id) === driver) {
+        this.drivers.delete(session.id);
+        this.driverFingerprints.delete(session.id);
+      }
+      throw error;
+    }
   }
 
   private async applyRiskPolicy(session: Session, driver: AgentDriver | undefined, policy?: ToolRiskPolicy) {
@@ -1545,10 +1712,37 @@ export class AgentDockRuntime {
     await writeFile(join(directory, `${session.id}.json`), JSON.stringify(policy ?? { enabled: false }), { mode: 0o600 });
   }
 
-  private async evictDriver(sessionId: string, driver: AgentDriver) {
-    try { await driver.stop(); }
+  private async evictDriver(sessionId: string, driver: AgentDriver, options?: { discardSession?: boolean }) {
+    try { await driver.stop(options); }
     catch { /* 旧驱动可能已退出或记录已被清理，继续释放映射以便重连。 */ }
-    finally { if (this.drivers.get(sessionId) === driver) this.drivers.delete(sessionId); }
+    finally {
+      if (this.drivers.get(sessionId) === driver) {
+        this.drivers.delete(sessionId);
+        this.driverFingerprints.delete(sessionId);
+      }
+    }
+  }
+
+  private async buildPromptWithOptionalContextBridge(sessionId: string, taskId: string, basePrompt: string): Promise<string> {
+    if (!this.pendingContextBridge.has(sessionId)) return basePrompt;
+    const history = await this.repos.tasks.listBySession(sessionId).catch(() => []);
+    const bridge = buildSessionContextBridge(history, { excludeTaskId: taskId });
+    return prependContextBridge(basePrompt, bridge);
+  }
+
+  private async inspectAttemptEvents(sessionId: string, afterSequence: number): Promise<{ hasToolCalls: boolean; lastError?: string }> {
+    const upper = (await this.repos.events.maxSequence(sessionId)) + 1;
+    if (upper <= afterSequence + 1) return { hasToolCalls: false };
+    const slice = await this.repos.events.listRange(sessionId, { after: afterSequence, before: upper });
+    let hasToolCalls = false;
+    let lastError: string | undefined;
+    for (const evt of slice) {
+      if (evt.type === 'tool_call') hasToolCalls = true;
+      if (evt.type === 'error' && typeof (evt.data as { message?: unknown })?.message === 'string') {
+        lastError = (evt.data as { message: string }).message;
+      }
+    }
+    return { hasToolCalls, lastError };
   }
 
   private async executeTurnAndResolve(id: string, session: Session, task: TaskRecord, driver: AgentDriver, prompt: string, afterSequence?: number) {
@@ -1570,10 +1764,37 @@ export class AgentDockRuntime {
     this.turnStartedAt.set(id, startedAt);
     this.touch(id);
     try {
+      let hadLiveDriver = this.drivers.has(id);
+      const awaitedPendingStart = !hadLiveDriver && this.pendingStarts.has(id);
       let driver: AgentDriver;
-      try { driver = await this.reconnect(session); }
+      try {
+        driver = await this.reconnect(session);
+        if (awaitedPendingStart) hadLiveDriver = true;
+        if (hadLiveDriver && await this.isDriverConfigStale(id, session, driver)) {
+          await this.evictDriver(id, driver, { discardSession: session.engine === 'herder' });
+          if (session.engine === 'herder') await this.clearHerderPaneBinding(session);
+          this.recentlySwitchedSessions.add(id);
+          driver = await this.reconnect(session);
+          hadLiveDriver = false;
+        }
+        if (driver.consumeSessionRebuilt?.()) {
+          this.pendingContextBridge.add(id);
+        }
+      }
       catch (error) {
         const durationMs = Date.now() - startedAt;
+        const startAborted = (error instanceof RuntimeError && error.code === 'START_ABORTED')
+          || this.interruptedTurns.has(id)
+          || this.hardInterrupts.has(id);
+        if (startAborted) {
+          await this.saveTask(task, 'interrupted').catch(() => undefined);
+          const latest = (await this.repos.sessions.get(id)) ?? session;
+          if (latest.state === 'starting') {
+            await this.saveState(latest, 'interrupted', undefined, 'user').catch(() => undefined);
+          }
+          await this.emitTurnEvent(latest, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, durationMs }).catch(() => undefined);
+          throw error;
+        }
         await this.saveTask(task, 'failed').catch(() => undefined);
         // 队列里的任务走 drainQueue，异常会被吞掉；不记一条 error，用户只能看到一个没有原因的失败。
         const detail = session.engine === 'herder'
@@ -1582,8 +1803,13 @@ export class AgentDockRuntime {
         const message = `连接 Agent 失败：${detail}`;
         await this.repos.artifacts.saveError(id, message).catch(() => undefined);
         await this.emit(id, 'error', { message, taskId: task.id }).catch(() => undefined);
-        // 同步广播带 error 的 status（不强改 session.state，以免干扰 drainQueue 的 failRemainingQueue 行为），
-        // 并发出失败轮次事件，避免督办器与通知系统漏掉重连失败。
+        // 同步广播带 error 的 status（已有会话不强改 session.state，以免干扰 drainQueue 的 failRemainingQueue 行为；
+        // 但 deferStart 首次启动失败时必须退出 starting，回到 idle 并清理后续排队任务，既不卡死在「启动中」也允许用户直接重试/换模型）。
+        const wasStarting = session.state === 'starting';
+        if (wasStarting) {
+          session.state = 'idle';
+          await this.failRemainingQueue(id).catch(() => undefined);
+        }
         session.error = message;
         session.updatedAt = now();
         await this.repos.sessions.save(session).catch(() => undefined);
@@ -1593,6 +1819,7 @@ export class AgentDockRuntime {
         throw error;
       }
       try {
+        await this.flushPendingRuntimeConfig(id, session, driver, hadLiveDriver);
         if (riskPolicy) await this.applyRiskPolicy(session, driver, riskPolicy);
         await this.saveTask(task, 'running');
         // 这一条就是轮次锚点：它是本会话唯一可靠的「这一轮从哪开始」的标记，
@@ -1627,9 +1854,61 @@ export class AgentDockRuntime {
           session.outputPlugins = latestSession.outputPlugins;
         }
         const resolvedAgentPrompt = await this.options.sessionPrompt?.(session, agentPrompt, task.origin ?? undefined) ?? agentPrompt;
-        task.sentPrompt = resolvedAgentPrompt;
+        const promptForAttempt = await this.buildPromptWithOptionalContextBridge(id, task.id, resolvedAgentPrompt);
+        task.sentPrompt = promptForAttempt;
         await this.repos.tasks.save(task);
-        let outcome = await this.executeTurnAndResolve(id, session, task, driver, resolvedAgentPrompt);
+        const attemptStartSeq = this.sequences.get(id) ?? anchor.sequence;
+        let outcome!: Awaited<ReturnType<AgentDockRuntime['executeTurnAndResolve']>>;
+        let turnAttemptError: unknown;
+        try {
+          outcome = await this.executeTurnAndResolve(id, session, task, driver, promptForAttempt);
+        } catch (error) {
+          turnAttemptError = error;
+          try { await this.flushDriverEvents(id); } catch { /* ignore */ }
+          try { await this.flushStream(id); } catch { /* ignore */ }
+        }
+        const canAttemptSessionRebuild = !this.shuttingDown
+          && !this.interruptedTurns.has(id)
+          && this.driverStopReasons.get(id) !== 'cancelled'
+          && (Boolean(turnAttemptError) || (outcome.status === 'failed' && !outcome.authError));
+        if (canAttemptSessionRebuild) {
+          const inspected = await this.inspectAttemptEvents(id, attemptStartSeq).catch(() => ({ hasToolCalls: true, lastError: undefined }));
+          const candidateMsg = turnAttemptError
+            ? (turnAttemptError instanceof Error ? turnAttemptError.message : String(turnAttemptError))
+            : (inspected.lastError ?? outcome.message);
+          if (
+            !inspected.hasToolCalls
+            && isRecoverableTurnSessionError(candidateMsg, { recentlySwitched: this.recentlySwitchedSessions.has(id) })
+          ) {
+            await this.evictDriver(id, driver, { discardSession: true });
+            if (session.engine === 'herder') await this.clearHerderPaneBinding(session);
+            this.pendingContextBridge.add(id);
+            const rebuildNotice = '检测到原底层会话与当前网关/模型不兼容，已自动重建底层会话并衔接历史上下文，正在继续本轮请求。';
+            await this.emit(id, 'status', {
+              state: 'session_rebuilt',
+              model: session.model ?? null,
+              message: rebuildNotice
+            });
+            // 若旧进程异常退出期间把会话状态短暂拨成 failed，重建前恢复为 thinking。
+            const currentSession = (await this.repos.sessions.get(id)) ?? session;
+            if (currentSession.state === 'failed') {
+              currentSession.state = 'thinking';
+              currentSession.error = undefined;
+              await this.repos.sessions.save(currentSession);
+              session.state = 'thinking';
+              session.error = undefined;
+            }
+            driver = await this.reconnect(session);
+            if (riskPolicy) await this.applyRiskPolicy(session, driver, riskPolicy);
+            const retryAfterSequence = this.sequences.get(id) ?? attemptStartSeq;
+            const retryPrompt = await this.buildPromptWithOptionalContextBridge(id, task.id, resolvedAgentPrompt);
+            task.sentPrompt = retryPrompt;
+            await this.repos.tasks.save(task);
+            turnAttemptError = undefined;
+            outcome = await this.executeTurnAndResolve(id, session, task, driver, retryPrompt, retryAfterSequence);
+          }
+        }
+        if (turnAttemptError) throw turnAttemptError;
         // antigravity 长驻 agy acp 子进程偶尔在 OAuth token 过期后不自刷新而吐 401；
         // 仅对 antigravity 尝试驱逐旧驱动并重连重试一次，仍失败则判 failed 交给用户处理。
         if (outcome.status === 'failed' && outcome.authError) {
@@ -1637,7 +1916,7 @@ export class AgentDockRuntime {
           await this.evictDriver(id, driver);
           driver = await this.reconnect(session);
           if (riskPolicy) await this.applyRiskPolicy(session, driver, riskPolicy);
-          outcome = await this.executeTurnAndResolve(id, session, task, driver, resolvedAgentPrompt, retryAfterSequence);
+          outcome = await this.executeTurnAndResolve(id, session, task, driver, promptForAttempt, retryAfterSequence);
         }
         // ACPX 按轮次收口，end_turn 后不会把内置后台任务/subAgent/定时器的完成事件异步推回唤醒会话。
         // 若非主会话给出了「后台在跑、等完成后再汇报」的挂起回复，自动注入一次纠偏续跑（每轮最多 1 次）。
@@ -1678,6 +1957,8 @@ export class AgentDockRuntime {
           await this.recoverSessionAfterTask(session, failureMessage);
           await this.emitTurnEvent(session, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, durationMs, error: failureMessage, summary: outcome.finalText });
         } else {
+          this.pendingContextBridge.delete(id);
+          this.recentlySwitchedSessions.delete(id);
           await this.saveTask(task, 'completed');
           await this.saveState(session, 'completed');
           await this.emit(id, 'completed', { stopReason: outcome.stopReason ?? 'end_turn' });
@@ -1718,6 +1999,15 @@ export class AgentDockRuntime {
       // 都必须释放 activeTurns 锁并唤醒等待者，绝不能把会话永久锁死在队列外。
       await this.flushStream(id).catch(() => undefined);
       const hardInterrupted = this.hardInterrupts.has(id);
+      if (this.recycleAfterTurn.delete(id)) {
+        const live = this.drivers.get(id);
+        if (live) {
+          await this.evictDriver(id, live, { discardSession: session.engine === 'herder' }).catch(() => undefined);
+        }
+        if (session.engine === 'herder') {
+          await this.clearHerderPaneBinding(session).catch(() => undefined);
+        }
+      }
       // 锚点只在本轮存续期间有效：`anchor` 那条捷径的上界是「会话当前最大序号 +1」，
       // 只因为「本轮就是最后一轮」才成立。留到下一轮开始之后，同一个 taskId 再被问到
       // （getTurnText 会被飞书对账之类的晚到调用重新用到）就会把后面几轮的文本算成本轮的。
@@ -2133,6 +2423,20 @@ export class AgentDockRuntime {
   async interrupt(id: string) {
     const { session, driver } = await this.active(id);
     if (!driver) {
+      const pendingStart = this.pendingStarts.get(id);
+      if (pendingStart) {
+        pendingStart.aborted = true;
+        this.pendingStarts.delete(id);
+        this.interruptedTurns.add(id);
+        await this.saveState(session, 'interrupting');
+        try { await pendingStart.driver.stop({ discardSession: true }); } catch { /* ignore */ }
+        await this.cancelSessionQueue(id);
+        const latest = (await this.repos.sessions.get(id)) ?? session;
+        if (latest.state !== 'interrupted' && latest.state !== 'stopped') {
+          await this.saveState(latest, 'interrupted', undefined, 'user');
+        }
+        return;
+      }
       // 若会话无活跃驱动和轮次、却因异常/外部写入残留了忙碌状态，允许用户点停止将其归位并继续排空队列。
       if (!this.activeTurns.has(id) && ['starting', 'thinking', 'running_tool', 'waiting_for_permission', 'interrupting'].includes(session.state)) {
         await this.saveState(session, 'interrupted', undefined, 'user');
@@ -2171,8 +2475,96 @@ export class AgentDockRuntime {
     try { return await next; }
     finally { if (this.configLocks.get(id) === tail) this.configLocks.delete(id); }
   }
+  private queuePendingRuntimeConfig(id: string, patch: { model?: string; reasoningEffort?: string; fastMode?: boolean }) {
+    const existing = this.pendingRuntimeConfigs.get(id) ?? {};
+    this.pendingRuntimeConfigs.set(id, { ...existing, ...patch });
+  }
+  private clearPendingRuntimeConfigField(id: string, field: 'model' | 'reasoningEffort' | 'fastMode') {
+    const existing = this.pendingRuntimeConfigs.get(id);
+    if (!existing) return;
+    delete existing[field];
+    if (existing.model === undefined && existing.reasoningEffort === undefined && existing.fastMode === undefined) {
+      this.pendingRuntimeConfigs.delete(id);
+    }
+  }
+  private async flushPendingRuntimeConfig(id: string, session: Session, driver: AgentDriver, hadLiveDriver: boolean) {
+    const pending = this.pendingRuntimeConfigs.get(id);
+    if (!pending) return;
+    this.pendingRuntimeConfigs.delete(id);
+    // 若刚才重新拉起了新 driver，它启动时已从 SQLite 读入最新配置，无需二次重放。
+    if (!hadLiveDriver) return;
+    const latest = (await this.repos.sessions.get(id)) ?? session;
+    if (pending.model !== undefined && driver.setModel) {
+      try {
+        await driver.setModel(pending.model);
+        session.model = pending.model;
+        const outcome = driver.consumeLastModelSwitchOutcome?.();
+        if (outcome === 'rebuilt') {
+          this.pendingContextBridge.add(id);
+          await this.emit(id, 'status', {
+            state: 'session_rebuilt',
+            model: pending.model,
+            message: `底层会话已随当前网关/模型配置自动重建，本轮将自动衔接历史上下文（当前模型：${pending.model}）。`
+          }).catch(() => undefined);
+        } else {
+          this.recentlySwitchedSessions.add(id);
+        }
+        const agent = await this.repos.agents.get(session.agentId).catch(() => undefined);
+        if (agent) await this.recordDriverFingerprint(id, this.configureAgentForSession(agent, { ...session, model: pending.model }));
+      } catch (error) {
+        const message = `应用待生效模型「${pending.model}」失败，将继续使用当前模型：${error instanceof Error ? error.message : String(error)}`;
+        await this.emit(id, 'status', { state: latest.state, warning: message }).catch(() => undefined);
+      }
+    }
+    if (pending.reasoningEffort !== undefined && driver.setReasoningEffort) {
+      try {
+        await driver.setReasoningEffort(pending.reasoningEffort);
+        session.reasoningEffort = pending.reasoningEffort;
+      } catch (error) {
+        const message = `应用待生效思考深度「${pending.reasoningEffort}」失败，将继续使用当前配置：${error instanceof Error ? error.message : String(error)}`;
+        await this.emit(id, 'status', { state: latest.state, warning: message }).catch(() => undefined);
+      }
+    }
+    if (pending.fastMode !== undefined && driver.setFastMode) {
+      try {
+        await driver.setFastMode(pending.fastMode);
+        session.fastMode = pending.fastMode;
+      } catch (error) {
+        const message = `应用待生效 fast 模式失败，将继续使用当前配置：${error instanceof Error ? error.message : String(error)}`;
+        await this.emit(id, 'status', { state: latest.state, warning: message }).catch(() => undefined);
+      }
+    }
+  }
+  getDiagnostics(): { activeDrivers: number; activeTurns: number } {
+    return {
+      activeDrivers: this.drivers.size,
+      activeTurns: this.activeTurns.size
+    };
+  }
   getSessionConfigOptions(id: string): Array<Record<string, any>> | undefined {
     return this.drivers.get(id)?.getConfigOptions?.();
+  }
+  consumeLastModelSwitchRebuilt(id: string): boolean {
+    const rebuilt = this.lastModelSwitchRebuilt.get(id) === true;
+    this.lastModelSwitchRebuilt.delete(id);
+    return rebuilt;
+  }
+  /**
+   * 复用同 Agent 活跃会话内存中已缓存的 ACP configOptions，避免模型探测频繁冷启动子进程（#26）。
+   * 优先匹配相同 model 的本地活跃会话；忽略 SSH 远端会话与外部网关已变化的陈旧驱动，防止返回过期模型目录。
+   */
+  async getActiveSessionConfigOptions(agentId: string, model?: string): Promise<Array<Record<string, any>> | undefined> {
+    let fallback: Array<Record<string, any>> | undefined;
+    for (const [sessionId, driver] of this.drivers.entries()) {
+      const options = driver.getConfigOptions?.();
+      if (!Array.isArray(options) || !options.length) continue;
+      const session = await this.repos.sessions.get(sessionId);
+      if (!session || session.agentId !== agentId || session.sshHost || session.engine === 'herder') continue;
+      if (await this.isDriverConfigStale(sessionId, session, driver)) continue;
+      if (!model || session.model === model) return options;
+      if (!fallback) fallback = options;
+    }
+    return fallback;
   }
   async setModel(id: string, model: string) {
     const normalized = model.trim();
@@ -2183,25 +2575,78 @@ export class AgentDockRuntime {
       const { session, driver } = await this.active(id);
       // 排队期间已有更新的模型选择入队：跳过过时的慢速 ACP 切换，直接返回最新快照。
       if (this.modelVersions.get(id) !== version) return session;
-      if (session.model === normalized) return session;
+      if (session.model === normalized && session.state !== 'failed') {
+        // 即使模型名相同，若外部网关配置已变更且存在陈旧驱动，回收旧驱动让下一轮切到新网关。
+        if (driver && !this.activeTurns.has(id) && await this.isDriverConfigStale(id, session, driver)) {
+          await this.evictDriver(id, driver, { discardSession: session.engine === 'herder' });
+          if (session.engine === 'herder') await this.clearHerderPaneBinding(session);
+          this.recentlySwitchedSessions.add(id);
+        }
+        return session;
+      }
+      let sessionRebuilt = false;
       // 休眠会话（无活跃 ACP runtime）：禁止为一次下拉点击冷启动 CLI 进程；
       // 极速落库 SQLite 并通知前端，下次真正发消息唤醒 runtime 时会自动携带新模型。
+      // 若后台 deferStart 正在启动中，同步记入 pendingRuntimeConfigs，待启动就绪后自动应用。
       if (!driver) {
         const agent = await this.repos.agents.get(session.agentId);
         if (!agent) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${session.agentId}`, 404);
+        if (this.pendingStarts.has(id)) {
+          this.queuePendingRuntimeConfig(id, { model: normalized });
+        } else {
+          this.clearPendingRuntimeConfigField(id, 'model');
+        }
+        if (session.engine === 'herder') await this.clearHerderPaneBinding(session);
+        this.recentlySwitchedSessions.add(id);
+        this.lastModelSwitchRebuilt.delete(id);
+      } else if (this.activeTurns.has(id)) {
+        // 轮次执行中切模型：禁止把 PATCH /config 堵在长耗时轮次后面；立即落库并延迟到下一轮发送前应用（#26）。
+        if (!driver.setModel) throw new RuntimeError('MODEL_SWITCH_UNSUPPORTED', `Agent ${session.agentId} does not support runtime model switching`, 422);
+        this.queuePendingRuntimeConfig(id, { model: normalized });
+        this.recentlySwitchedSessions.add(id);
+        this.lastModelSwitchRebuilt.delete(id);
       } else {
         if (!driver.setModel) throw new RuntimeError('MODEL_SWITCH_UNSUPPORTED', `Agent ${session.agentId} does not support runtime model switching`, 422);
         try { await driver.setModel(normalized); }
         catch (error) {
           if (this.modelVersions.get(id) !== version) return (await this.repos.sessions.get(id)) ?? session;
-          throw new RuntimeError('MODEL_SWITCH_FAILED', error instanceof Error ? error.message : String(error), 422);
+          const wrapped = new RuntimeError('MODEL_SWITCH_FAILED', error instanceof Error ? error.message : String(error), 422);
+          if (error instanceof AcpModelSwitchError) {
+            (wrapped as RuntimeError & { configOptions?: Array<Record<string, any>>; availableModels?: string[] }).configOptions = error.configOptions;
+            (wrapped as RuntimeError & { configOptions?: Array<Record<string, any>>; availableModels?: string[] }).availableModels = error.availableModels;
+          }
+          throw wrapped;
         }
         if (this.modelVersions.get(id) !== version) return (await this.repos.sessions.get(id)) ?? session;
+        this.clearPendingRuntimeConfigField(id, 'model');
+        const outcome = driver.consumeLastModelSwitchOutcome?.();
+        if (outcome === 'rebuilt') {
+          sessionRebuilt = true;
+          this.pendingContextBridge.add(id);
+          this.lastModelSwitchRebuilt.set(id, true);
+        } else {
+          this.recentlySwitchedSessions.add(id);
+          this.lastModelSwitchRebuilt.delete(id);
+        }
+        const agent = await this.repos.agents.get(session.agentId).catch(() => undefined);
+        if (agent) await this.recordDriverFingerprint(id, this.configureAgentForSession(agent, { ...session, model: normalized }));
       }
       const latest = (await this.repos.sessions.get(id)) ?? session;
       latest.model = normalized;
+      if (latest.state === 'failed') {
+        // 用户在失败会话上切换备用模型时自动复活为 idle，避免会话被永久锁死在 failed 终态。
+        latest.state = 'idle';
+        latest.error = undefined;
+      }
       latest.updatedAt = now();
       await this.repos.sessions.save(latest);
+      if (sessionRebuilt) {
+        await this.emit(id, 'status', {
+          state: 'session_rebuilt',
+          model: normalized,
+          message: `底层会话已随当前网关/模型配置自动重建，下一轮将自动衔接历史上下文（当前模型：${normalized}）。`
+        });
+      }
       await this.emit(id, 'status', { state: latest.state, model: normalized });
       return latest;
     });
@@ -2249,9 +2694,19 @@ export class AgentDockRuntime {
       if (this.reasoningVersions.get(id) !== version) return session;
       if (session.reasoningEffort === normalized) return session;
       // 休眠会话（无活跃 ACP runtime）：直接持久化并立即返回，不为切思考深度冷启 CLI。
+      // 若后台 deferStart 正在启动中，记入 pendingRuntimeConfigs 待启动就绪后应用。
       if (!driver) {
         const agent = await this.repos.agents.get(session.agentId);
         if (!agent) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${session.agentId}`, 404);
+        if (this.pendingStarts.has(id)) {
+          this.queuePendingRuntimeConfig(id, { reasoningEffort: normalized });
+        } else {
+          this.clearPendingRuntimeConfigField(id, 'reasoningEffort');
+        }
+      } else if (this.activeTurns.has(id)) {
+        // 轮次执行中切思考深度：立即落库并延迟到下一轮发送前应用，避免阻塞 PATCH /config（#26）。
+        if (!driver.setReasoningEffort) throw new RuntimeError('REASONING_SWITCH_UNSUPPORTED', `Agent ${session.agentId} does not support runtime reasoning effort switching`, 422);
+        this.queuePendingRuntimeConfig(id, { reasoningEffort: normalized });
       } else {
         if (!driver.setReasoningEffort) throw new RuntimeError('REASONING_SWITCH_UNSUPPORTED', `Agent ${session.agentId} does not support runtime reasoning effort switching`, 422);
         try { await driver.setReasoningEffort(normalized); }
@@ -2260,6 +2715,7 @@ export class AgentDockRuntime {
           throw new RuntimeError('REASONING_SWITCH_FAILED', error instanceof Error ? error.message : String(error), 422);
         }
         if (this.reasoningVersions.get(id) !== version) return (await this.repos.sessions.get(id)) ?? session;
+        this.clearPendingRuntimeConfigField(id, 'reasoningEffort');
       }
       const latest = (await this.repos.sessions.get(id)) ?? session;
       latest.reasoningEffort = normalized;
@@ -2295,24 +2751,33 @@ export class AgentDockRuntime {
       if (!existingDriver && !this.isCodexCompatibleAgent(agent, session.agentId)) {
         throw new RuntimeError('FAST_MODE_UNSUPPORTED', `当前会话 Agent（${session.agentId}）不是 Codex，不支持 Codex fast 模式。`, 422);
       }
-      let driver = existingDriver;
-      if (!driver) {
-        try {
-          driver = await this.reconnect(session);
-        } catch (error) {
-          const detail = describeAcpError(error);
-          throw new RuntimeError('FAST_MODE_SWITCH_FAILED', `唤醒 Codex 会话以切换 fast 模式失败：${detail}`, 503);
+      if ((existingDriver && this.activeTurns.has(id)) || this.pendingStarts.has(id)) {
+        const targetDriver = existingDriver ?? this.pendingStarts.get(id)?.driver;
+        if (targetDriver && !targetDriver.setFastMode) {
+          throw new RuntimeError('FAST_MODE_UNSUPPORTED', `当前会话 Agent（${session.agentId}）的协议驱动不支持 fast 模式切换。`, 422);
         }
-      }
-      if (!driver.setFastMode) {
-        throw new RuntimeError('FAST_MODE_UNSUPPORTED', `当前会话 Agent（${session.agentId}）的协议驱动不支持 fast 模式切换。`, 422);
-      }
-      try {
-        await driver.setFastMode(enabled);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        const unsupported = /不支持|未开放|does not support|not advertise|unsupported/i.test(message);
-        throw new RuntimeError(unsupported ? 'FAST_MODE_UNSUPPORTED' : 'FAST_MODE_SWITCH_FAILED', message, 422);
+        this.queuePendingRuntimeConfig(id, { fastMode: enabled });
+      } else {
+        let driver = existingDriver;
+        if (!driver) {
+          try {
+            driver = await this.reconnect(session);
+          } catch (error) {
+            const detail = describeAcpError(error);
+            throw new RuntimeError('FAST_MODE_SWITCH_FAILED', `唤醒 Codex 会话以切换 fast 模式失败：${detail}`, 503);
+          }
+        }
+        if (!driver.setFastMode) {
+          throw new RuntimeError('FAST_MODE_UNSUPPORTED', `当前会话 Agent（${session.agentId}）的协议驱动不支持 fast 模式切换。`, 422);
+        }
+        try {
+          await driver.setFastMode(enabled);
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          const unsupported = /不支持|未开放|does not support|not advertise|unsupported/i.test(message);
+          throw new RuntimeError(unsupported ? 'FAST_MODE_UNSUPPORTED' : 'FAST_MODE_SWITCH_FAILED', message, 422);
+        }
+        this.clearPendingRuntimeConfigField(id, 'fastMode');
       }
       const latest = (await this.repos.sessions.get(id)) ?? session;
       latest.fastMode = enabled;
@@ -2512,12 +2977,17 @@ export class AgentDockRuntime {
   }
   async stop(id: string) {
     const { session, driver } = await this.active(id);
+    const pendingStart = this.pendingStarts.get(id);
+    if (pendingStart) {
+      pendingStart.aborted = true;
+      this.pendingStarts.delete(id);
+    }
     this.hardInterrupts.add(id);
     if (this.activeTurns.has(id)) this.interruptedTurns.add(id);
     const stoppingSteers = [...this.inFlightSteers.values()].filter(entry => entry.sessionId === id);
     for (const entry of stoppingSteers) entry.cancelledByStop = true;
     try {
-      try { await driver?.stop(); }
+      try { await (driver ?? pendingStart?.driver)?.stop(pendingStart && !driver ? { discardSession: true } : undefined); }
       catch { /* 驱动可能已退出或记录已被回收，继续收尾队列与状态。 */ }
       await this.waitForTurn(id);
       for (const entry of stoppingSteers) {
@@ -2544,14 +3014,22 @@ export class AgentDockRuntime {
     return stopped;
   }
   async restart(id: string) {
-    const { session } = await this.active(id);
+    const { session, driver: existingDriver } = await this.active(id);
+    if (session.engine === 'herder' && existingDriver) {
+      await this.evictDriver(id, existingDriver, { discardSession: true });
+      await this.clearHerderPaneBinding(session);
+    }
     await this.stop(id);
+    if (session.engine === 'herder') {
+      await this.clearHerderPaneBinding(session);
+    }
     const agent = await this.repos.agents.get(session.agentId);
     if (!agent) throw new RuntimeError('AGENT_NOT_FOUND', 'Agent config was removed', 404);
     session.runId = makeId('run');
     session.error = undefined;
     const engineSettings = await this.getExecutionEngineSettings();
     const configured = this.configureAgentForSession(agent, session);
+    const replaceSessionEnv = this.replaceEnvSessions.has(id);
     let driver: AgentDriver | undefined;
     driver = this.createDriverForSession(
       configured,
@@ -2559,15 +3037,20 @@ export class AgentDockRuntime {
       session.protocol ?? (session.engine === 'herder' ? 'pty' : 'acp'),
       engineSettings,
       this.createExitHandler(session, () => driver),
-      this.resumeOptions(session)
+      { ...(this.resumeOptions(session) ?? {}), ...(replaceSessionEnv ? { replaceSessionEnv: true } : {}) }
     );
     this.drivers.set(id, driver);
     await this.saveState(session, 'starting');
     try {
       await driver.start();
       await this.flushDriverEvents(id);
+      this.replaceEnvSessions.delete(id);
+      await this.recordDriverFingerprint(id, configured);
     } catch (error) {
-      if (this.drivers.get(id) === driver) this.drivers.delete(id);
+      if (this.drivers.get(id) === driver) {
+        this.drivers.delete(id);
+        this.driverFingerprints.delete(id);
+      }
       const message = error instanceof Error ? error.message : String(error);
       await this.saveState(session, 'failed', message).catch(() => undefined);
       throw error;
@@ -2616,7 +3099,15 @@ export class AgentDockRuntime {
     this.configLocks.delete(sessionId);
     this.modelVersions.delete(sessionId);
     this.reasoningVersions.delete(sessionId);
+    const pendingStart = this.pendingStarts.get(sessionId);
+    if (pendingStart) {
+      pendingStart.aborted = true;
+      this.pendingStarts.delete(sessionId);
+    }
     this.drivers.delete(sessionId);
+    this.driverFingerprints.delete(sessionId);
+    this.recycleAfterTurn.delete(sessionId);
+    this.lastModelSwitchRebuilt.delete(sessionId);
     this.sequences.delete(sessionId);
     this.lastActivity.delete(sessionId);
     this.activeTasks.delete(sessionId);
@@ -2647,7 +3138,7 @@ export class AgentDockRuntime {
     const defaultTimeout = this.options.driverIdleTimeoutMs ?? 6 * 60 * 60_000;
     const agentsById = new Map((await this.repos.agents.list()).map(agent => [agent.id, agent]));
     for (const [sessionId, driver] of [...this.drivers.entries()]) {
-      if (this.activeTurns.has(sessionId) || this.hasQueuedTasks(sessionId) || this.queueRuns.has(sessionId) || [...this.inFlightSteers.values()].some(entry => entry.sessionId === sessionId)) continue;
+      if (this.pendingStarts.has(sessionId) || this.activeTurns.has(sessionId) || this.hasQueuedTasks(sessionId) || this.queueRuns.has(sessionId) || [...this.inFlightSteers.values()].some(entry => entry.sessionId === sessionId)) continue;
       const session = await this.repos.sessions.get(sessionId);
       if (!session || !['idle', 'completed', 'interrupted'].includes(session.state)) continue;
       const timeout = agentsById.get(session.agentId)?.idleTimeoutMs ?? defaultTimeout;
@@ -2681,7 +3172,10 @@ export class AgentDockRuntime {
     await this.cleanupRun;
     const shutdownSteers = [...this.inFlightSteers.values()];
     for (const entry of shutdownSteers) entry.cancelledByStop = true;
-    const drivers = [...this.drivers.values()];
+    const pendingStarts = [...this.pendingStarts.values()];
+    this.pendingStarts.clear();
+    for (const entry of pendingStarts) entry.aborted = true;
+    const drivers = [...this.drivers.values(), ...pendingStarts.map(entry => entry.driver)];
     this.drivers.clear();
     await Promise.allSettled(drivers.map(driver => driver.stop()));
     const activeTurnWaits = [...this.activeTurns].map(sessionId => this.waitForTurn(sessionId));
@@ -2703,7 +3197,7 @@ export class AgentDockRuntime {
     await Promise.allSettled(this.driverEventChains.values());
     await this.streamCoalescer.flushAll();
     await Promise.allSettled(this.persistChains.values());
-    this.sequences.clear(); this.permissions.clear(); this.lastActivity.clear(); this.activeTurns.clear(); this.activeTasks.clear(); this.activeRiskPolicies.clear(); this.inFlightSteers.clear(); this.turnStartedAt.clear(); this.interruptedTurns.clear(); this.hardInterrupts.clear(); this.driverEventChains.clear(); this.driverEventErrors.clear(); this.openToolCalls.clear();
+    this.sequences.clear(); this.permissions.clear(); this.lastActivity.clear(); this.activeTurns.clear(); this.activeTasks.clear(); this.activeRiskPolicies.clear(); this.inFlightSteers.clear(); this.turnStartedAt.clear(); this.interruptedTurns.clear(); this.hardInterrupts.clear(); this.driverEventChains.clear(); this.driverEventErrors.clear(); this.openToolCalls.clear(); this.pendingRuntimeConfigs.clear(); this.pendingContextBridge.clear(); this.recentlySwitchedSessions.clear(); this.replaceEnvSessions.clear(); this.recycleAfterTurn.clear(); this.driverFingerprints.clear(); this.lastModelSwitchRebuilt.clear();
     for (const waiters of this.turnWaiters.values()) for (const resolve of waiters) resolve();
     this.turnWaiters.clear(); this.queues.clear(); this.queuedAgentPrompts.clear(); this.queuedRiskPolicies.clear(); this.queueRuns.clear(); this.emitter.removeAllListeners();
   }

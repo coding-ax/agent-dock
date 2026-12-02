@@ -1,7 +1,7 @@
 import { api, type AgentModel, type AgentModelsResult, type ExecutionEngineId } from './api';
 import { bi } from './i18n';
 
-type ModelCacheStorage = Pick<Storage, 'getItem' | 'setItem'>;
+type ModelCacheStorage = Pick<Storage, 'getItem' | 'setItem'> & Partial<Pick<Storage, 'removeItem' | 'key' | 'length'>>;
 type CachedAgentModels = { savedAt: number; value: AgentModelsResult };
 
 const CACHE_PREFIX = 'agentdock.agent_models.v1';
@@ -69,6 +69,24 @@ export function writeCachedAgentModels(agentId: string, model: string | undefine
       storage.setItem(cacheKey(agentId, undefined, engine), payload);
     }
   } catch { /* localStorage may be unavailable or full; the network result remains usable. */ }
+}
+
+/** 清理指定 Agent 在浏览器本地缓存的所有模型目录（用于修改网关配置或探测到目录已变更后）。 */
+export function clearCachedAgentModels(agentId: string, storage: ModelCacheStorage | undefined = browserStorage()): void {
+  if (!agentId || !storage || typeof storage.removeItem !== 'function') return;
+  const prefix = `${CACHE_PREFIX}:${encodeURIComponent(agentId)}:`;
+  try {
+    if (typeof storage.length === 'number' && typeof storage.key === 'function') {
+      const toRemove: string[] = [];
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (key && key.startsWith(prefix)) toRemove.push(key);
+      }
+      for (const key of toRemove) storage.removeItem(key);
+    } else {
+      storage.removeItem(cacheKey(agentId, undefined));
+    }
+  } catch { /* ignore storage cleanup errors */ }
 }
 
 /** 降级信息不能覆盖上次成功的 ACP 能力；缓存内容也必须明确标记。 */

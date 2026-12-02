@@ -24,6 +24,7 @@ import { OutputPluginsCenterPanel } from './output-plugins/OutputPluginsCenterPa
 import { DeferredMount, DeferredSkeleton } from './DeferredMount';
 import { AgentIcon } from './AgentIcon';
 import { AgentUsagePanel } from './AgentUsagePanel';
+import { clearCachedAgentModels } from './model-cache';
 import { useBi } from './i18n';
 
 const labelClass = 'text-[12px] font-medium text-zinc-700';
@@ -200,8 +201,10 @@ export function AgentsManagePanel({ onClose, embedded = false }: { onClose?(): v
       setDirty(false);
       setIsNew(false);
       setSelectedId(agent.id);
+      clearCachedAgentModels(agent.id);
       void queryClient.invalidateQueries({ queryKey: ['agents-admin'] });
       void queryClient.invalidateQueries({ queryKey: ['agents'] });
+      void queryClient.invalidateQueries({ queryKey: ['agent-models', agent.id] });
     }
   });
   const remove = useMutation({
@@ -229,8 +232,10 @@ export function AgentsManagePanel({ onClose, embedded = false }: { onClose?(): v
       setDirty(false);
       setIsNew(false);
       setSelectedId(saved.id);
+      clearCachedAgentModels(saved.id);
       void queryClient.invalidateQueries({ queryKey: ['agents-admin'] });
       void queryClient.invalidateQueries({ queryKey: ['agents'] });
+      void queryClient.invalidateQueries({ queryKey: ['agent-models', saved.id] });
     },
     onError: error => { setProbeOk(false); setProbeResult(error instanceof Error ? error.message : String(error)); }
   });
@@ -387,8 +392,10 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
       setDirty(false);
       setIsNew(false);
       setSelectedId(agent.id);
+      clearCachedAgentModels(agent.id);
       void queryClient.invalidateQueries({ queryKey: ['agents-admin'] });
       void queryClient.invalidateQueries({ queryKey: ['agents'] });
+      void queryClient.invalidateQueries({ queryKey: ['agent-models', agent.id] });
     }
   });
   const remove = useMutation({
@@ -419,8 +426,10 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
       setDirty(false);
       setIsNew(false);
       setSelectedId(saved.id);
+      clearCachedAgentModels(saved.id);
       void queryClient.invalidateQueries({ queryKey: ['agents-admin'] });
       void queryClient.invalidateQueries({ queryKey: ['agents'] });
+      void queryClient.invalidateQueries({ queryKey: ['agent-models', saved.id] });
     },
     onError: error => { setProbeOk(false); setProbeResult(error instanceof Error ? error.message : String(error)); }
   });

@@ -1,11 +1,14 @@
 import { describe, expect, it, vi } from 'vitest';
-import { readCachedAgentModels, readInitialAgentModels, writeCachedAgentModels, reconcileAgentModels } from './model-cache';
+import { clearCachedAgentModels, readCachedAgentModels, readInitialAgentModels, writeCachedAgentModels, reconcileAgentModels } from './model-cache';
 
 const memoryStorage = () => {
   const values = new Map<string, string>();
   return {
+    get length() { return values.size; },
+    key: vi.fn((index: number) => [...values.keys()][index] ?? null),
     getItem: vi.fn((key: string) => values.get(key) ?? null),
-    setItem: vi.fn((key: string, value: string) => { values.set(key, value); })
+    setItem: vi.fn((key: string, value: string) => { values.set(key, value); }),
+    removeItem: vi.fn((key: string) => { values.delete(key); })
   };
 };
 
@@ -39,6 +42,16 @@ describe('agent model cache', () => {
   it('does not fail when browser storage rejects writes', () => {
     const storage = { getItem: () => null, setItem: () => { throw new Error('quota'); } };
     expect(() => writeCachedAgentModels('claude', 'opus', result, storage)).not.toThrow();
+  });
+
+  it('clears only the targeted agent entries via clearCachedAgentModels', () => {
+    const storage = memoryStorage();
+    writeCachedAgentModels('codex', 'llmbox/gpt-6.1-sol', result, storage, 1_000);
+    writeCachedAgentModels('claude', 'opus', result, storage, 1_000);
+    clearCachedAgentModels('codex', storage);
+    expect(readCachedAgentModels('codex', 'llmbox/gpt-6.1-sol', storage, 2_000)).toBeUndefined();
+    expect(readCachedAgentModels('codex', undefined, storage, 2_000)).toBeUndefined();
+    expect(readCachedAgentModels('claude', 'opus', storage, 2_000)).toEqual(result);
   });
 });
 

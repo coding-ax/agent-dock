@@ -289,6 +289,12 @@ export interface StartSessionInput {
   askUserQuestionEnabled?: boolean | null;
   /** 可选的会话级纯 XML 交互插件覆写映射；缺省或 null 表示跟随全局默认。 */
   outputPlugins?: Record<string, boolean | null>;
+  /**
+   * 若为 true，会话持久化并进入 starting 状态后立即返回，底层 driver.start() 在后台异步启动；
+   * 首个任务与配置变更会自动复用/衔接此次启动，避免前端新建会话阻塞等待 CLI 冷启动握手。
+   * 默认 false（保持既有同步启动语义）。
+   */
+  deferStart?: boolean;
 }
 export interface SendInput { prompt: string }
 export const steerQueuedModes = ['interrupt', 'mid-turn'] as const;

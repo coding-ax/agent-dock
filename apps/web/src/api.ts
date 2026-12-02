@@ -671,12 +671,62 @@ export type DetectedLlmEndpoint = {
   auth?: LlmAuthType;
   keySet: boolean;
 };
+/** 普通控制与列表接口默认超时（30s），避免后端卡死时前端无限挂起（#26）。 */
+export const DEFAULT_API_TIMEOUT_MS = 30_000;
+/** 明确耗时较长的交互式选择器 / 主题生成 / 外部探测接口超时上限。 */
+export const LONG_API_TIMEOUT_MS = 120_000;
+
+export type ApiRequestInit = RequestInit & { timeoutMs?: number };
+
+export class ApiRequestTimeoutError extends Error {
+  readonly code = 'REQUEST_TIMEOUT';
+  constructor(readonly timeoutMs: number, url: string) {
+    super(`Request timed out after ${Math.max(1, Math.round(timeoutMs / 1000))}s (${url})`);
+    this.name = 'ApiRequestTimeoutError';
+  }
+}
+
 /** 本地 Web 访问门拒绝（401 凭证缺失/过期、403 会话 token 越权）。 */
 export class WebAccessDeniedError extends Error {
   constructor(public readonly status: number, message: string) { super(message); this.name = 'WebAccessDeniedError'; }
 }
-const json = async <T,>(url: string, init?: RequestInit, quietDenied = false): Promise<T> => {
-  const response = await fetch(url, init);
+
+export const json = async <T,>(url: string, init?: ApiRequestInit, quietDenied = false): Promise<T> => {
+  const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: callerSignal, ...restInit } = init ?? {};
+  let controller: AbortController | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  let onCallerAbort: (() => void) | undefined;
+
+  if (timeoutMs > 0 && typeof AbortController !== 'undefined') {
+    controller = new AbortController();
+    if (callerSignal) {
+      if (callerSignal.aborted) {
+        controller.abort(callerSignal.reason);
+      } else {
+        onCallerAbort = () => controller?.abort(callerSignal.reason);
+        callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+      }
+    }
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller?.abort();
+    }, timeoutMs);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      ...restInit,
+      ...(controller ? { signal: controller.signal } : callerSignal ? { signal: callerSignal } : {})
+    });
+  } catch (error) {
+    if (timedOut) throw new ApiRequestTimeoutError(timeoutMs, url);
+    throw error;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (callerSignal && onCallerAbort) callerSignal.removeEventListener('abort', onCallerAbort);
+  }
   const data = await response.json();
   if (response.status === 401 || response.status === 403) {
     const denied = new WebAccessDeniedError(response.status, data.error?.message ?? response.statusText);
@@ -684,9 +734,14 @@ const json = async <T,>(url: string, init?: RequestInit, quietDenied = false): P
     if (!quietDenied && typeof window !== 'undefined') window.dispatchEvent(new CustomEvent('agentdock:web-access-denied', { detail: denied }));
     throw denied;
   }
-  // 带上状态码：调用方需要区分「接口不存在（服务端版本旧）」和普通失败，
-  // 不能只靠错误文案猜。
-  if (!response.ok) throw Object.assign(new Error(data.error?.message ?? response.statusText), { status: response.status });
+  // 带上状态码与可能附带的最新模型目录：调用方需要区分接口错误、模型切换失败并同步刷新陈旧目录。
+  if (!response.ok) {
+    throw Object.assign(new Error(data.error?.message ?? response.statusText), {
+      status: response.status,
+      ...(typeof data.error?.code === 'string' ? { code: data.error.code } : {}),
+      ...(data.discoveredModels ? { discoveredModels: data.discoveredModels as AgentModelsResult } : {})
+    });
+  }
   return data;
 };
 /**
@@ -1013,9 +1068,9 @@ export const api = {
   deleteAgent: (id: string) => json<{ disabled: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   /** 启用/停用。不能走 updateAgent——那条接口有意忽略 disabled，停用了就启不回来。 */
   setAgentDisabled: (id: string, disabled: boolean) => json<Agent>(`/api/agents/${encodeURIComponent(id)}/disabled`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ disabled }) }),
-  externalSessions: (agentId: string, options: { cursor?: string; cwd?: string; sshHost?: string } = {}) => { const query = new URLSearchParams(); if (options.cursor) query.set('cursor', options.cursor); if (options.cwd) query.set('cwd', options.cwd); if (options.sshHost) query.set('sshHost', options.sshHost); const suffix = query.size ? `?${query.toString()}` : ''; return json<ExternalSessionsResult>(`/api/agents/${encodeURIComponent(agentId)}/external-sessions${suffix}`); },
+  externalSessions: (agentId: string, options: { cursor?: string; cwd?: string; sshHost?: string } = {}) => { const query = new URLSearchParams(); if (options.cursor) query.set('cursor', options.cursor); if (options.cwd) query.set('cwd', options.cwd); if (options.sshHost) query.set('sshHost', options.sshHost); const suffix = query.size ? `?${query.toString()}` : ''; return json<ExternalSessionsResult>(`/api/agents/${encodeURIComponent(agentId)}/external-sessions${suffix}`, { timeoutMs: 45_000 }); },
   sshHosts: () => json<SshHostsResult>('/api/ssh/hosts'),
-  probeSshHost: (host: string) => json<SshProbeResult>('/api/ssh/probe', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ host }) }),
+  probeSshHost: (host: string) => json<SshProbeResult>('/api/ssh/probe', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ host }), timeoutMs: 45_000 }),
   llm: () => json<LlmEndpointState>('/api/llm'),
   /** apiKey 留空表示沿用已存的那把——只改模型名时不必重新粘贴密钥。 */
   saveLlm: (body: { format: LlmFormat; baseUrl: string; model: string; apiKey?: string; auth?: LlmAuthType; systemPrompt?: string; maxTokens?: number; timeoutMs?: number }) => json<LlmEndpointState>('/api/llm', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
@@ -1060,7 +1115,7 @@ export const api = {
     })();
     return () => controller.abort();
   },
-  agentModels: (id: string, model?: string, refresh = false, sshHost?: string, engine?: ExecutionEngineId) => json<AgentModelsResult>(agentModelsUrl(id, model, refresh, sshHost, engine)), sessions: () => json<Session[]>('/api/sessions'), projects: () => json<Project[]>('/api/projects'), importProject: (path: string) => json<RegisterProjectResult>('/api/projects', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path }) }), setProjectPinned: (cwd: string, pinned: boolean) => json<Project>('/api/projects/pin', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cwd, pinned }) }), setSessionPinned: (id: string, pinned: boolean) => json<Session>(`/api/sessions/${id}/pin`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pinned }) }), events: (id: string, after?: number) => json<DockEvent[]>(`/api/sessions/${id}/events?compact=thinking${after ? `&after=${after}` : ''}`), rawEvents: (id: string, before?: number) => json<DockEvent[]>(`/api/sessions/${id}/events?limit=200${before ? `&before=${before}` : ''}`), tasks: (id: string) => json<Task[]>(`/api/sessions/${id}/tasks`), sessionRecord: (id: string) => json<SessionRecord>(`/api/sessions/${id}/record`),
+  agentModels: (id: string, model?: string, refresh = false, sshHost?: string, engine?: ExecutionEngineId) => json<AgentModelsResult>(agentModelsUrl(id, model, refresh, sshHost, engine), { timeoutMs: 45_000 }), sessions: () => json<Session[]>('/api/sessions'), projects: () => json<Project[]>('/api/projects'), importProject: (path: string) => json<RegisterProjectResult>('/api/projects', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ path }) }), setProjectPinned: (cwd: string, pinned: boolean) => json<Project>('/api/projects/pin', { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ cwd, pinned }) }), setSessionPinned: (id: string, pinned: boolean) => json<Session>(`/api/sessions/${id}/pin`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ pinned }) }), events: (id: string, after?: number) => json<DockEvent[]>(`/api/sessions/${id}/events?compact=thinking${after ? `&after=${after}` : ''}`), rawEvents: (id: string, before?: number) => json<DockEvent[]>(`/api/sessions/${id}/events?limit=200${before ? `&before=${before}` : ''}`), tasks: (id: string) => json<Task[]>(`/api/sessions/${id}/tasks`), sessionRecord: (id: string) => json<SessionRecord>(`/api/sessions/${id}/record`),
   /** 轮次锚点图：只回边界与过程条数，不回事件体。面板整个生命周期只请求一次。 */
   sessionTurns: (id: string) => json<{ turns: TurnRange[] }>(`/api/sessions/${id}/turns`),
   /** 单轮事件体（已合并分片）。带上 after/before 可以免掉服务端那一次锚点扫描。 */
@@ -1138,14 +1193,14 @@ export const api = {
   /** 扫码链接（控制台级）。quietDenied：普通会话令牌没有生成新令牌的权限，不能把整页打成「访问被拒」。 */
   shareLink: (sessionId?: string) => json<ShareLinkResult>(`/api/system/share-link${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`, undefined, true),
   saveShareSettings: (publicUrl: string) => json<ShareSettings>('/api/system/share-settings', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ publicUrl }) }),
-  create: (body: any) => json<Session>('/api/sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  create: (body: any) => json<Session & { initialTask?: Task }>('/api/sessions', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   importSession: (body: { agentId: string; externalSessionId: string; cwd?: string; mode?: 'full' | 'session'; model?: string; reasoningEffort?: string; sshHost?: string }) => json<Session>('/api/sessions/import', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   /**
    * clientMessageId 由「一次用户提交」生成，不在重试时换新：网络层把 POST 原样重放时
    * 服务端凭它认出是同一轮，返回同一个 task，而不是再跑一轮。
    */
   send: (id: string, prompt: string, mode: 'queue' | 'interrupt' = 'queue', origin?: string, clientMessageId?: string) => json<{ accepted: true; task: Task }>(`/api/sessions/${id}/send`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt, mode, ...(origin ? { origin } : {}), ...(clientMessageId ? { clientMessageId } : {}) }) }),
-  setSessionModel: (id: string, model: string) => json<Session & { discoveredModels?: AgentModelsResult }>(`/api/sessions/${id}/config`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }),
+  setSessionModel: (id: string, model: string) => json<Session & { discoveredModels?: AgentModelsResult; sessionRebuilt?: boolean }>(`/api/sessions/${id}/config`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }),
   setSessionReasoningEffort: (id: string, reasoningEffort: string) => json<Session & { discoveredModels?: AgentModelsResult }>(`/api/sessions/${id}/config`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reasoningEffort }) }),
   // 传 null 表示恢复跟随全局默认；纯元数据极速切换，不触发 CLI 冷启动。
   setSessionAskUserQuestionEnabled: (id: string, askUserQuestionEnabled: boolean | null) => json<Session>(`/api/sessions/${id}/config`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ askUserQuestionEnabled }) }),
@@ -1349,8 +1404,8 @@ export const api = {
     json<LarkRegexBackfillResponse>('/api/lark/regex-triggers/backfill', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   systemCapabilities: () => json<{ platform: string; directoryPicker: boolean; filePicker: boolean; workingDirectory: string; homeDirectory: string }>('/api/system/capabilities'),
   skills: (cwd?: string) => json<SkillReference[]>(`/api/system/skills${cwd ? `?cwd=${encodeURIComponent(cwd)}` : ''}`),
-  selectDirectory: () => json<{ path: string }>('/api/system/select-directory', { method: 'POST' }),
-  selectFile: () => json<{ path: string }>('/api/system/select-file', { method: 'POST' }),
+  selectDirectory: () => json<{ path: string }>('/api/system/select-directory', { method: 'POST', timeoutMs: LONG_API_TIMEOUT_MS }),
+  selectFile: () => json<{ path: string }>('/api/system/select-file', { method: 'POST', timeoutMs: LONG_API_TIMEOUT_MS }),
   archive: (id: string) => json<Session>(`/api/sessions/${id}/archive`, { method: 'POST' }),
   schedules: (sessionId?: string) => json<Schedule[]>(`/api/schedules${sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''}`),
   scheduleRuns: (id: string) => json<ScheduleRun[]>(`/api/schedules/${encodeURIComponent(id)}/runs?limit=20`),
@@ -1431,9 +1486,9 @@ export const api = {
   activateTheme: (body: { themeId?: string; modePreference?: ThemePreferenceMode; preserveModePreference?: boolean; reset?: boolean }) =>
     json<ThemesStateSnapshot>('/api/themes/active', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   generateTheme: (body: { prompt: string; mode?: 'auto' | CustomThemeMode; save?: boolean; apply?: boolean; timeoutMs?: number }, options: { signal?: AbortSignal } = {}) =>
-    json<GenerateThemeResponse>('/api/themes/generate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), ...(options.signal ? { signal: options.signal } : {}) }, true),
+    json<GenerateThemeResponse>('/api/themes/generate', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: Math.max(LONG_API_TIMEOUT_MS, (body.timeoutMs ?? 0) + 5_000), ...(options.signal ? { signal: options.signal } : {}) }, true),
   importVsCodeTheme: (body: { source?: string; fileBase64?: string; fileName?: string; jsonText?: string; variant?: string; all?: boolean; previewOnly?: boolean; apply?: boolean }) =>
-    json<ImportVsCodeThemeResponse>('/api/themes/import-vscode', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, true),
+    json<ImportVsCodeThemeResponse>('/api/themes/import-vscode', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: LONG_API_TIMEOUT_MS }, true),
 
   // ---- 普通会话任务中断自动恢复 ----
   taskRecoveryConfig: () => json<{ config: TaskRecoveryConfig }>('/api/task-recovery/config', undefined, true),

@@ -40,6 +40,7 @@ export interface ExecutionEngineCreateDriverContext {
   onEvent(event: RuntimeDriverEvent): void;
   onExit(code: number | null): void;
   resumeSessionId?: string;
+  replaceSessionEnv?: boolean;
 }
 
 export interface ExecutionEngine {
@@ -70,11 +71,16 @@ export class AcpxExecutionEngine implements ExecutionEngine {
   }
 
   createDriver(ctx: ExecutionEngineCreateDriverContext): AgentDriver {
-    const { agent, session, protocol, onEvent, onExit, resumeSessionId } = ctx;
+    const { agent, session, protocol, onEvent, onExit, resumeSessionId, replaceSessionEnv } = ctx;
     if (protocol === 'acp') {
       return new AcpxAdapter(
         { ...agent, env: { ...agent.env, agentdock_session_id: session.id } },
-        { sessionKey: session.id, onEvent, ...(resumeSessionId ? { resumeSessionId } : {}) }
+        {
+          sessionKey: session.id,
+          onEvent,
+          ...(resumeSessionId ? { resumeSessionId } : {}),
+          ...(replaceSessionEnv ? { replaceSessionEnv: true } : {})
+        }
       );
     }
     if (protocol === 'pty') return new PtyTransport(agent, { onEvent, onExit });

@@ -11,7 +11,7 @@ export interface SessionConfigSwitchCallbacks<TResult> {
   request: (target: string) => Promise<TResult>;
   onOptimistic: (target: string) => void;
   onSuccess: (result: TResult) => void;
-  onRollback: (previousValue: string | undefined, message: string) => void;
+  onRollback: (previousValue: string | undefined, message: string, error?: unknown) => void;
 }
 
 export type SessionConfigSwitchOutcome = 'skipped' | 'stale' | 'applied' | 'rolled_back';
@@ -61,7 +61,7 @@ export function createSessionConfigSwitchLane(): SessionConfigSwitchLane {
         pending = undefined;
         rollback = { captured: false, value: undefined };
         const message = error instanceof Error ? error.message : String(error);
-        callbacks.onRollback(previousValue, message);
+        callbacks.onRollback(previousValue, message, error);
         return 'rolled_back';
       }
     }

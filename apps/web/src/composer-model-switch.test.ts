@@ -251,4 +251,20 @@ describe('session config switch lane (optimistic + last-write-wins + rollback)',
     expect(onSuccess).not.toHaveBeenCalled();
     expect(onRollback).not.toHaveBeenCalled();
   });
+
+  it('forwards the raw rejection error (including discoveredModels) to onRollback', async () => {
+    const lane = createSessionConfigSwitchLane();
+    const freshModels = { models: [{ id: 'gw-b/neon', name: 'Neon' }], reasoningEfforts: [], source: 'acp' as const };
+    const apiErr = Object.assign(new Error('模型不在当前网关列表内'), { status: 422, discoveredModels: freshModels });
+    let receivedError: unknown;
+    const outcome = await lane.submit('gw-a/stale', {
+      currentValue: 'gw-a/old',
+      request: async () => { throw apiErr; },
+      onOptimistic: () => undefined,
+      onSuccess: () => undefined,
+      onRollback: (_prev, _msg, err) => { receivedError = err; }
+    });
+    expect(outcome).toBe('rolled_back');
+    expect(receivedError).toBe(apiErr);
+  });
 });
