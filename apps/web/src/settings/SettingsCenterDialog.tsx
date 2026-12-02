@@ -225,22 +225,9 @@ function GeneralFlatPanel({
   const pwa = usePwaInstall();
   const [showPwaGuide, setShowPwaGuide] = useState(false);
 
-  const autostartQuery = useQuery({
-    queryKey: ['autostart'],
-    queryFn: api.autostartStatus,
-    enabled: !webDenied,
-    retry: false,
-    refetchOnWindowFocus: false
-  });
-  const keepAwakeQuery = useQuery({
-    queryKey: ['keep-awake'],
-    queryFn: api.keepAwakeStatus,
-    enabled: !webDenied,
-    retry: false,
-    refetchOnWindowFocus: false
-  });
-
-  const showPowerSection = Boolean(autostartQuery.data?.supported || keepAwakeQuery.data?.supported);
+  // 「系统与电源」卡片始终在非拒绝态展示（#32）：即使在非 macOS 或状态探测失败时也明确展示永不休眠状态与原因，
+  // 保证用户无论点选还是搜索「永不休眠」都能稳定定位到可见入口。
+  const showPowerSection = !webDenied;
   const showPwaRow = !desktopUpdate.api && pwa.visible;
 
   const handlePwaInstall = async () => {

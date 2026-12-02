@@ -65,7 +65,7 @@ vi.mock('./Toast', () => ({ useToast: () => ({ toast: null, show: () => undefine
 
 import { AutostartToggle } from './AutostartToggle';
 import { TooltipProvider } from './HoverTooltip';
-import { KeepAwakeToggle } from './KeepAwakeToggle';
+import { KeepAwakeMenuButton, KeepAwakeToggle, summarizeKeepAwakeState } from './KeepAwakeToggle';
 import { LarkQuickTriggerButton, summarizeLarkQuickEntry } from './LarkIcon';
 import { SettingsMenu, settingsCenterTooltipLabel } from './SettingsMenu';
 import { QuickThemeToggleButton, quickThemeTooltipLabel, ThemeSegmented } from './ThemeToggle';
@@ -157,6 +157,8 @@ describe('SettingsMenu, Lark quick shortcut & Tooltip alignment', () => {
 
     expect(html).toContain('data-testid="settings-footer-bar"');
     expect(html).toContain('data-testid="settings-center-trigger"');
+    expect(html).toContain('data-testid="settings-keep-awake-trigger"');
+    expect(html).toContain('data-keep-awake-status="on"');
     expect(html).toContain('data-testid="settings-lark-trigger"');
     expect(html).toContain('data-lark-status="online"');
     expect(html).toContain('aria-label="飞书与协同设置"');
@@ -262,12 +264,14 @@ describe('SettingsMenu, Lark quick shortcut & Tooltip alignment', () => {
 
     // 底栏全部控件包裹 HoverTooltip 且文案走 i18n 词条
     expect(settingsMenuSource).toContain('<HoverTooltip content={settingsTooltip}');
+    expect(settingsMenuSource).toContain('<KeepAwakeMenuButton');
     expect(settingsMenuSource).toContain('<LarkQuickTriggerButton');
     expect(settingsMenuSource).toContain('<QuickThemeToggleButton');
     expect(settingsMenuSource).toContain("t('settings.menu.shareTooltip')");
 
-    // 收起态细条全部右侧 HoverTooltip
+    // 收起态细条全部右侧 HoverTooltip（含永不休眠常驻入口）
     expect(appSource).toContain('data-testid="collapsed-sidebar-strip"');
+    expect(appSource).toContain('testId="collapsed-keep-awake-trigger"');
     expect(appSource).toContain('<QuickThemeToggleButton compact side="right"/>');
     expect(appSource).toContain("t('settings.menu.tooltipDefault')");
 
@@ -292,6 +296,22 @@ describe('SettingsMenu, Lark quick shortcut & Tooltip alignment', () => {
     const offHtml = render(createElement(KeepAwakeToggle, { enabled: true }));
     expect(offHtml).toContain('opacity-50');
     expect(offHtml).not.toContain('pl-4');
+
+    // #32: 不支持环境也绝不静默返回 null，明确展示原因与常驻入口按钮
+    queryValues.set('keep-awake', { supported: false, enabled: false, keepDisplay: false, reason: '当前为 Linux 环境，缺少 caffeinate' });
+    const unsupportedToggleHtml = render(createElement(KeepAwakeToggle, { enabled: true }));
+    expect(unsupportedToggleHtml).toContain('永不休眠');
+    expect(unsupportedToggleHtml).toContain('暂不支持');
+    expect(unsupportedToggleHtml).toContain('当前为 Linux 环境，缺少 caffeinate');
+
+    const unsupportedBtnHtml = render(createElement(KeepAwakeMenuButton, { enabled: true, compact: true, side: 'right', testId: 'collapsed-keep-awake-trigger' }));
+    expect(unsupportedBtnHtml).toContain('data-testid="collapsed-keep-awake-trigger"');
+    expect(unsupportedBtnHtml).toContain('data-keep-awake-status="unsupported"');
+    expect(unsupportedBtnHtml).not.toContain('title=');
+
+    expect(summarizeKeepAwakeState({ enabled: true, data: { supported: true, enabled: true, keepDisplay: true } }).tooltip).toContain('屏幕常亮');
+    expect(summarizeKeepAwakeState({ enabled: true, isError: true }).state).toBe('error');
+
     queryValues.set('keep-awake', { supported: true, enabled: true, keepDisplay: false });
   });
 });

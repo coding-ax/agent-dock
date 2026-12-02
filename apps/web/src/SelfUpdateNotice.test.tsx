@@ -40,7 +40,7 @@ vi.mock('./desktop-update', async importOriginal => ({
 }));
 vi.mock('./DesktopUpdateNotice', () => ({ DesktopUpdateNotice: () => null }));
 vi.mock('./AutostartToggle', () => ({ AutostartToggle: () => null }));
-vi.mock('./KeepAwakeToggle', () => ({ KeepAwakeToggle: () => null }));
+vi.mock('./KeepAwakeToggle', () => ({ KeepAwakeToggle: () => null, KeepAwakeMenuButton: () => null }));
 vi.mock('./ThemeToggle', () => ({ ThemeSegmented: () => null, QuickThemeToggleButton: () => null }));
 
 import { SelfUpdateNotice } from './SelfUpdateNotice';

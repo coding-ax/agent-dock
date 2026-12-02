@@ -5,6 +5,7 @@ import { api, type LarkConfig } from './api';
 import { resolveDesktopUpdateBadge, useDesktopUpdate } from './desktop-update';
 import { HoverTooltip } from './HoverTooltip';
 import { getCurrentLocale, tWeb, useLocale, useT } from './i18n';
+import { KeepAwakeMenuButton } from './KeepAwakeToggle';
 import { LarkQuickTriggerButton } from './LarkIcon';
 import { Spinner } from './Loaders';
 import { SelfUpdateWatcher } from './SelfUpdateNotice';
@@ -59,12 +60,15 @@ export function SettingsMenu({ webDenied, larkConfig, onOpenSettings, onOpenLark
   const updateBadge = desktopUpdate.api
     ? resolveDesktopUpdateBadge(desktopUpdate.state, desktopUpdate.installing)
     : resolveServerUpdateBadge(update.data, selfUpdateClient);
-  const settingsTooltip = settingsCenterTooltipLabel(updateBadge, locale);
+  const currentVersion = desktopUpdate.api ? desktopUpdate.state?.currentVersion : update.data?.currentVersion;
+  const settingsTooltip = currentVersion && !updateBadge
+    ? `${settingsCenterTooltipLabel(updateBadge, locale)} · v${currentVersion}`
+    : settingsCenterTooltipLabel(updateBadge, locale);
 
   return (
     <div
       data-testid="settings-footer-bar"
-      className="flex w-full min-w-0 items-center gap-1 border-t border-zinc-200 p-2 md:gap-0.5"
+      className="flex w-full min-w-0 items-center gap-0.5 border-t border-zinc-200 p-2"
     >
       <SelfUpdateWatcher enabled={!webDenied}/>
       <HoverTooltip content={settingsTooltip} side="top" align="start">
@@ -78,19 +82,28 @@ export function SettingsMenu({ webDenied, larkConfig, onOpenSettings, onOpenLark
           <Settings size={16} className="shrink-0"/>
           <span className="truncate whitespace-nowrap">{t('settings.menu.label')}</span>
           {updateBadge === 'updating' && (
-            <span className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-[11.5px] font-normal text-zinc-500">
-              <Spinner size={12} label={t('settings.menu.updatingAria')} className="text-zinc-500"/>
+            <span className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-[11px] font-normal text-zinc-500">
+              <Spinner size={11} label={t('settings.menu.updatingAria')} className="text-zinc-500"/>
               <span className="truncate">{t('settings.menu.updating')}</span>
             </span>
           )}
           {updateBadge === 'available' && (
-            <span className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap text-[11.5px] font-normal text-emerald-600">
+            <span className="ml-auto flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium text-emerald-700">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 ui-status-pulse"/>
               {t('settings.menu.updateAvailable')}
             </span>
           )}
+          {!updateBadge && currentVersion && (
+            <span
+              data-testid="settings-version-pill"
+              className="ml-auto hidden truncate font-mono text-[10.5px] font-normal text-zinc-400 xl:inline"
+            >
+              v{currentVersion}
+            </span>
+          )}
         </button>
       </HoverTooltip>
+      <KeepAwakeMenuButton enabled={!webDenied} side="top" testId="settings-keep-awake-trigger"/>
       <LarkQuickTriggerButton larkConfig={larkConfig} onClick={onOpenLark} side="top" testId="settings-lark-trigger"/>
       <QuickThemeToggleButton side="top"/>
       <HoverTooltip content={t('settings.menu.shareTooltip')} side="top">

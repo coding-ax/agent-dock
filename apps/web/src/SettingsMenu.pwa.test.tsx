@@ -47,7 +47,7 @@ vi.mock('./pwa-install', async importOriginal => ({
 }));
 vi.mock('./SelfUpdateNotice', () => ({ SelfUpdateNotice: () => null, SelfUpdateWatcher: () => null }));
 vi.mock('./AutostartToggle', () => ({ AutostartToggle: () => null }));
-vi.mock('./KeepAwakeToggle', () => ({ KeepAwakeToggle: () => null }));
+vi.mock('./KeepAwakeToggle', () => ({ KeepAwakeToggle: () => null, KeepAwakeMenuButton: () => null }));
 vi.mock('./ThemeToggle', () => ({ ThemeSegmented: () => null, QuickThemeToggleButton: () => null }));
 vi.mock('./useModalFocusTrap', () => ({ useModalFocusTrap: () => undefined }));
 vi.mock('./theme', () => ({
