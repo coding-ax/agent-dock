@@ -61,8 +61,11 @@ import {
 } from './output-plugins/index.js';
 import {
   buildRegexTriggerPrompt,
-  findMatchingRealtimeRegexTrigger,
+  claimRealtimeLarkRegexTrigger,
+  finalizeLarkRegexThreadClaim,
+  findLarkRegexThreadClaim,
   recordLarkRegexTriggerHit,
+  releaseLarkRegexThreadClaim,
   type LarkRegexReplyMode,
   type LarkRegexTriggerHitType
 } from './regex-triggers.js';
@@ -241,6 +244,8 @@ type LarkTask = {
     triggerType: LarkRegexTriggerHitType;
     allowBotSender?: boolean;
     backfillByAdmin?: boolean;
+    claimId?: string;
+    rootMessageId?: string;
   };
   /** 记录本轮预检或启动阶段的失败原因，便于历史补偿 API 回传精准报错。 */
   failureReason?: string;
@@ -2613,7 +2618,7 @@ export class LarkMessageCoordinator {
 
     // 群聊正则自动唤起：当消息未直接 @ 本机器人时，匹配对应 botId + chatId 的已启用正则规则。
     // 若同一消息已经 @ 了本机器人（shouldWake 已为 true），直接走常规 @ 路径且只触发一轮，避免重复唤起。
-    let matchedRegex: Awaited<ReturnType<typeof findMatchingRealtimeRegexTrigger>>;
+    let matchedRegex: Awaited<ReturnType<typeof claimRealtimeLarkRegexTrigger>>;
     let regexParsedText = '';
     if (
       !shouldWake
@@ -2627,12 +2632,15 @@ export class LarkMessageCoordinator {
         try {
           const quickParsed = await parseLarkMessageContent(event.messageType, event.content, { messageId: event.messageId });
           regexParsedText = renderPromptMentions(quickParsed.text, event.mentions, mention => this.isSelfMention(config, mention)).trim();
-          matchedRegex = await findMatchingRealtimeRegexTrigger(this.configRepository, {
+          matchedRegex = await claimRealtimeLarkRegexTrigger(this.configRepository, {
             botId: config.appId,
             chatId: event.chatId,
             messageId: event.messageId,
             messageText: regexParsedText,
+            ...(event.senderOpenId ? { senderOpenId: event.senderOpenId } : {}),
             ...(event.senderType ? { senderType: event.senderType } : {}),
+            ...(event.threadId ? { threadId: event.threadId } : {}),
+            ...(event.rootId ? { rootId: event.rootId } : {}),
             isSelfBot
           });
           if (matchedRegex) {
@@ -2666,7 +2674,17 @@ export class LarkMessageCoordinator {
       // 有 @ 却没命中本机器人：多数是正常的（@ 的是别人），但也是「@ 不醒」类问题的第一现场。
       this.log.info({ messageId: event.messageId, chatId: event.chatId, appId: config.appId, botOpenId: this.botOpenId, mentions: event.mentions }, '飞书消息含 @ 但未命中本机器人，跳过');
     }
-    if (this.stopped || !shouldWake || this.handledMessages.has(event.messageId)) return;
+    if (this.stopped || !shouldWake || this.handledMessages.has(event.messageId)) {
+      if (matchedRegex?.claim && matchedRegex.claim.status === 'pending') {
+        void releaseLarkRegexThreadClaim(this.configRepository, {
+          botId: config.appId,
+          chatId: event.chatId,
+          claimId: matchedRegex.claim.id,
+          triggerMessageId: event.messageId
+        });
+      }
+      return;
+    }
     // 先标记已处理，避免异步解析期间同一条消息被重复入队。
     this.handledMessages.add(event.messageId);
     if (this.handledMessages.size > 5_000) this.handledMessages.delete(this.handledMessages.values().next().value!);
@@ -2687,11 +2705,36 @@ export class LarkMessageCoordinator {
 
     const triggerRootId = event.rootId?.trim() || event.messageId;
     const isSideChat = !matchedRegex && (Boolean(existingSideThread) || matchedNewSideChat);
+
+    // 显式 @ 续聊桥接（#35）：当用户在正则首次自动唤起的话题内显式 @ 机器人追问时，
+    // 按 rootId / threadId 查回持久化话题归属，复用同一会话并继续在话题内回复（重启后也生效）。
+    const existingRegexThread = !isSideChat
+      && !matchedRegex
+      && event.chatType === 'group'
+      && mentionsBot
+      && this.configRepository
+      && (event.threadId?.trim() || event.rootId?.trim())
+      ? await findLarkRegexThreadClaim(this.configRepository, {
+          botId: config.appId,
+          chatId: event.chatId,
+          ...(event.threadId?.trim() ? { threadId: event.threadId.trim() } : {}),
+          ...(event.rootId?.trim() ? { rootId: event.rootId.trim() } : {}),
+          includePending: true,
+          backfillThreadId: true
+        })
+      : undefined;
+    const continueRegexThread = existingRegexThread?.replyMode === 'thread' ? existingRegexThread : undefined;
+
+    const matchedRegexRootId = matchedRegex
+      ? (matchedRegex.claim?.rootMessageId || event.rootId?.trim() || event.messageId)
+      : undefined;
     const regexGroupKey = matchedRegex
       ? (matchedRegex.rule.replyMode === 'thread'
-          ? `${event.chatId}:${event.threadId?.trim() ? `thread:${event.threadId.trim()}` : `regex-thread:${event.messageId}`}`
+          ? `${event.chatId}:regex-thread:${matchedRegexRootId}`
           : mainGroupKey)
-      : undefined;
+      : continueRegexThread
+        ? `${event.chatId}:regex-thread:${continueRegexThread.rootMessageId}`
+        : undefined;
     const groupKey = isSideChat
       ? `side-chat:${event.chatId}:${existingSideThread ? existingSideThread.key : triggerRootId}`
       : (regexGroupKey ?? mainGroupKey);
@@ -2702,7 +2745,11 @@ export class LarkMessageCoordinator {
       if (event.threadId?.trim()) {
         void this.saveSideChatThread(config.appId, [existingSideThread.key, event.threadId.trim()], existingSideThread.sessionId);
       }
-    } else if (!isSideChat && !matchedRegex && this.cardMappings) {
+    } else if (continueRegexThread?.sessionId) {
+      group.boundSessionId = continueRegexThread.sessionId;
+    } else if (matchedRegex?.existingSessionId && matchedRegex.rule.replyMode === 'thread') {
+      group.boundSessionId = matchedRegex.existingSessionId;
+    } else if (!isSideChat && !matchedRegex && !continueRegexThread && this.cardMappings) {
       // 「托管给机器人」：每次入站均核对最新绑定（含主会话血缘自愈），
       // 避免内存缓存停留在已退休旧主会话导致该群静默退化成普通群。
       try {
@@ -2739,7 +2786,7 @@ export class LarkMessageCoordinator {
       state: 'queued',
       events: [],
       turn: 0,
-      ...(isSideChat || matchedRegex?.rule.replyMode === 'thread' ? { forceReplyInThread: true } : {}),
+      ...(isSideChat || matchedRegex?.rule.replyMode === 'thread' || Boolean(continueRegexThread) ? { forceReplyInThread: true } : {}),
       ...(matchedRegex ? {
         regexTrigger: {
           ruleId: matchedRegex.rule.id,
@@ -2752,7 +2799,9 @@ export class LarkMessageCoordinator {
           matchedText: matchedRegex.matchedText,
           messagePreview: regexParsedText.slice(0, 120),
           triggerType: 'realtime',
-          allowBotSender: !matchedRegex.rule.ignoreBotMessages
+          allowBotSender: !matchedRegex.rule.ignoreBotMessages,
+          ...(matchedRegex.claim?.id ? { claimId: matchedRegex.claim.id } : {}),
+          ...(matchedRegexRootId ? { rootMessageId: matchedRegexRootId } : {})
         }
       } : {}),
       ...(matchedNewSideChat ? {
@@ -2811,6 +2860,28 @@ export class LarkMessageCoordinator {
       task.resources = parsed.resources;
       await this.runTurn(task);
       if (task.regexTrigger) {
+        const failedBeforeSession = task.state === 'failed' && !task.sessionId;
+        if (failedBeforeSession && task.regexTrigger.claimId) {
+          await releaseLarkRegexThreadClaim(this.configRepository, {
+            botId: config.appId,
+            chatId: event.chatId,
+            claimId: task.regexTrigger.claimId,
+            triggerMessageId: event.messageId
+          });
+        } else {
+          await finalizeLarkRegexThreadClaim(this.configRepository, {
+            ...(task.regexTrigger.claimId ? { claimId: task.regexTrigger.claimId } : {}),
+            ruleId: task.regexTrigger.ruleId,
+            botId: config.appId,
+            chatId: event.chatId,
+            replyMode: task.regexTrigger.replyMode,
+            rootMessageId: task.regexTrigger.rootMessageId || event.rootId?.trim() || event.messageId,
+            ...(event.threadId?.trim() ? { threadId: event.threadId.trim() } : {}),
+            triggerMessageId: event.messageId,
+            ...(task.sessionId ? { sessionId: task.sessionId } : {}),
+            ...(task.cardMessageId ? { cardMessageId: task.cardMessageId } : {})
+          });
+        }
         await recordLarkRegexTriggerHit(this.configRepository, {
           ruleId: task.regexTrigger.ruleId,
           botId: config.appId,
@@ -2827,6 +2898,14 @@ export class LarkMessageCoordinator {
         });
       }
     }).catch(error => {
+      if (task.regexTrigger?.claimId && !task.sessionId) {
+        void releaseLarkRegexThreadClaim(this.configRepository, {
+          botId: config.appId,
+          chatId: event.chatId,
+          claimId: task.regexTrigger.claimId,
+          triggerMessageId: event.messageId
+        });
+      }
       this.log.error({ error, chatId: event.chatId, messageId: event.messageId }, '处理飞书唤醒消息失败');
     });
     this.groups.set(groupKey, group);
@@ -2856,8 +2935,9 @@ export class LarkMessageCoordinator {
     const { event, config, rule } = input;
     const triggerType = input.triggerType ?? 'backfill';
     const mainGroupKey = larkGroupKey(event, config.groupSessionScope);
+    const backfillRootId = event.rootId?.trim() || event.messageId;
     const groupKey = rule.replyMode === 'thread'
-      ? `${event.chatId}:${event.threadId?.trim() ? `thread:${event.threadId.trim()}` : `regex-thread:${event.messageId}`}`
+      ? `${event.chatId}:regex-thread:${backfillRootId}`
       : mainGroupKey;
     const group = this.groups.get(groupKey) ?? { tail: Promise.resolve() };
     this.groups.set(groupKey, group);
@@ -2907,7 +2987,8 @@ export class LarkMessageCoordinator {
         ...(input.senderName ? { senderName: input.senderName } : {}),
         triggerType,
         allowBotSender: true,
-        backfillByAdmin: triggerType === 'backfill'
+        backfillByAdmin: triggerType === 'backfill',
+        rootMessageId: backfillRootId
       }
     };
     this.tasks.set(task.id, task);
@@ -4210,7 +4291,7 @@ export class LarkMessageCoordinator {
       reason: '当前飞书发送人不在高危操作允许名单中'
     };
     const regexScopeId = task.regexTrigger?.replyMode === 'thread'
-      ? (event.threadId?.trim() ? `thread:${event.threadId.trim()}` : `regex-thread:${event.messageId}`)
+      ? `regex-thread:${task.regexTrigger.rootMessageId || event.rootId?.trim() || event.messageId}`
       : undefined;
     let session: Session;
     try {
@@ -4229,6 +4310,19 @@ export class LarkMessageCoordinator {
     }
     task.sessionId = session.id;
     task.sessionSource = session.source;
+    if (task.regexTrigger && this.configRepository) {
+      void finalizeLarkRegexThreadClaim(this.configRepository, {
+        ...(task.regexTrigger.claimId ? { claimId: task.regexTrigger.claimId } : {}),
+        ruleId: task.regexTrigger.ruleId,
+        botId: config.appId,
+        chatId: event.chatId,
+        replyMode: task.regexTrigger.replyMode,
+        rootMessageId: task.regexTrigger.rootMessageId || event.rootId?.trim() || event.messageId,
+        ...(event.threadId?.trim() ? { threadId: event.threadId.trim() } : {}),
+        triggerMessageId: event.messageId,
+        sessionId: session.id
+      }).catch(() => undefined);
+    }
     if (explicitInitiator) {
       void recordLarkSessionInitiator({
         sessionId: session.id,
@@ -4254,6 +4348,7 @@ export class LarkMessageCoordinator {
         service: this.service
       });
     }
+
     const sessionAlreadyBusy = Boolean(this.runtime.dispatch)
       && ['starting', 'thinking', 'running_tool', 'waiting_for_permission', 'interrupting'].includes(session.state);
     task.state = sessionAlreadyBusy ? 'queued' : 'running';

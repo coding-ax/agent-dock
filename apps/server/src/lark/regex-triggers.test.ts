@@ -783,4 +783,366 @@ describe('Lark group regex triggers', () => {
       expect(permErr.body).not.toContain('sec_super_secret');
     });
   });
+
+  describe('#35 same-thread first-only policy, atomic concurrency lock, and explicit @ session continuation', () => {
+    it('suppresses unmentioned follow-up messages in the same thread by default while letting explicit @bot continue the exact same session across restarts', async () => {
+      const repos = createRepositories(':memory:');
+      repositories.push(repos);
+      const botConfig = makeBotConfig();
+      await repos.config.set('lark.bots', JSON.stringify([botConfig]));
+      const rule = await createLarkRegexTriggerRule(repos.config, [botConfig], {
+        name: 'P0 告警首次唤起',
+        botId: botConfig.appId,
+        chatId: 'oc_ops',
+        chatName: '线上运维群',
+        pattern: 'P0|OOM',
+        flags: 'i',
+        replyMode: 'thread'
+      });
+      expect(rule.threadTriggerPolicy).toBe('first_only');
+
+      const { runtime, starts, dispatches } = createFakeRuntime();
+      const reply = vi.fn(async () => ({ messageId: 'om_card_1', chatId: 'oc_ops' }));
+      const service = {
+        reply,
+        send: vi.fn(async () => ({ messageId: 'om_send_1', chatId: 'oc_ops' })),
+        update: vi.fn(async () => ({ messageId: 'om_card_1', chatId: 'oc_ops' })),
+        addReaction: vi.fn(async () => ({ messageId: 'om_1', reactionId: 'r1', emojiType: 'OK' })),
+        deleteReaction: vi.fn(async () => undefined),
+        getUserName: vi.fn(async () => '张三'),
+        getChat: vi.fn(async () => ({ chatId: 'oc_ops', name: '线上运维群', userCount: 5 })),
+        listChats: vi.fn(async () => ({ items: [], hasMore: false }))
+      } as any;
+
+      const coordinator = new LarkMessageCoordinator(runtime, service, noopLog, () => 0, 'ou_self_bot', undefined, createMemoryCardMappings() as any, repos.config);
+
+      // 1. 根消息（无 threadId、无 rootId）命中正则 -> 首次自动唤起，创建 sess_1
+      await coordinator.handle({
+        messageId: 'om_root_1',
+        chatId: 'oc_ops',
+        chatType: 'group',
+        messageType: 'text',
+        content: JSON.stringify({ text: 'P0 告警：交易服务 OOM' }),
+        senderOpenId: 'ou_zhangsan',
+        senderType: 'user',
+        mentions: []
+      }, botConfig);
+      await vi.waitFor(() => expect(dispatches).toHaveLength(1));
+      expect(starts).toHaveLength(1);
+      expect(dispatches[0].id).toBe('sess_1');
+
+      // 2. 同话题后续未 @ 消息（仍包含 P0 / OOM）-> 不应再次自动触发，同时应静默回填 threadId
+      await coordinator.handle({
+        messageId: 'om_reply_unmentioned',
+        chatId: 'oc_ops',
+        chatType: 'group',
+        rootId: 'om_root_1',
+        threadId: 'omt_thread_1',
+        messageType: 'text',
+        content: JSON.stringify({ text: '补充日志：还是 P0 OOM 报错' }),
+        senderOpenId: 'ou_lisi',
+        senderType: 'user',
+        mentions: []
+      }, botConfig);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(dispatches).toHaveLength(1);
+
+      // 3. 模拟 daemon 重启后（全新 coordinator 实例），用户在同话题内显式 @ 机器人追问 -> 必须复用 sess_1 且话题内回复
+      const restartedCoordinator = new LarkMessageCoordinator(runtime, service, noopLog, () => 0, 'ou_self_bot', undefined, createMemoryCardMappings() as any, repos.config);
+      await restartedCoordinator.handle({
+        messageId: 'om_reply_explicit_at',
+        chatId: 'oc_ops',
+        chatType: 'group',
+        rootId: 'om_root_1',
+        threadId: 'omt_thread_1',
+        messageType: 'text',
+        content: JSON.stringify({ text: '@_user_1 请继续帮我看堆内存堆栈' }),
+        senderOpenId: 'ou_zhangsan',
+        senderType: 'user',
+        mentions: [{ key: '@_user_1', name: '值班运维机器人', openId: 'ou_self_bot' }]
+      }, botConfig);
+      await vi.waitFor(() => expect(dispatches).toHaveLength(2));
+      expect(starts).toHaveLength(1); // 绝未新建会话
+      expect(dispatches[1].id).toBe('sess_1');
+      expect(reply).toHaveBeenLastCalledWith(expect.objectContaining({
+        messageId: 'om_reply_explicit_at',
+        replyInThread: true
+      }));
+
+      // 4. 另一个全新根消息 -> 属于独立话题，仍然正常自动唤起
+      await restartedCoordinator.handle({
+        messageId: 'om_root_2',
+        chatId: 'oc_ops',
+        chatType: 'group',
+        messageType: 'text',
+        content: JSON.stringify({ text: '另一条独立 P0 告警' }),
+        senderOpenId: 'ou_wangwu',
+        senderType: 'user',
+        mentions: []
+      }, botConfig);
+      await vi.waitFor(() => expect(dispatches).toHaveLength(3));
+      expect(starts).toHaveLength(2);
+      expect(dispatches[2].id).toBe('sess_2');
+    });
+
+    it('uses atomic thread claim to prevent duplicate auto-triggers under concurrent messages and releases pending claim on pre-session failure', async () => {
+      const repos = createRepositories(':memory:');
+      repositories.push(repos);
+      const botConfig = makeBotConfig();
+      await repos.config.set('lark.bots', JSON.stringify([botConfig]));
+      await createLarkRegexTriggerRule(repos.config, [botConfig], {
+        name: '并发防重规则',
+        botId: botConfig.appId,
+        chatId: 'oc_ops',
+        chatName: '线上运维群',
+        pattern: 'ERROR',
+        replyMode: 'thread'
+      });
+
+      const { runtime, dispatches } = createFakeRuntime();
+      const service = {
+        reply: vi.fn(async () => ({ messageId: 'om_card', chatId: 'oc_ops' })),
+        send: vi.fn(async () => ({ messageId: 'om_card', chatId: 'oc_ops' })),
+        update: vi.fn(async () => ({ messageId: 'om_card', chatId: 'oc_ops' })),
+        addReaction: vi.fn(async () => ({ messageId: 'om_x', reactionId: 'r1', emojiType: 'OK' })),
+        deleteReaction: vi.fn(async () => undefined),
+        getUserName: vi.fn(async () => '成员'),
+        getChat: vi.fn(async () => ({ chatId: 'oc_ops', name: '线上运维群', userCount: 5 })),
+        listChats: vi.fn(async () => ({ items: [], hasMore: false }))
+      } as any;
+
+      const coordinator = new LarkMessageCoordinator(runtime, service, noopLog, () => 0, 'ou_self_bot', undefined, createMemoryCardMappings() as any, repos.config);
+
+      // 并发到达同话题的两条首触发消息，只有一条能赢得占位
+      await Promise.all([
+        coordinator.handle({
+          messageId: 'om_race_1',
+          chatId: 'oc_ops',
+          chatType: 'group',
+          rootId: 'om_race_root',
+          threadId: 'omt_race',
+          messageType: 'text',
+          content: JSON.stringify({ text: 'ERROR #1' }),
+          senderOpenId: 'ou_a',
+          senderType: 'user',
+          mentions: []
+        }, botConfig),
+        coordinator.handle({
+          messageId: 'om_race_2',
+          chatId: 'oc_ops',
+          chatType: 'group',
+          rootId: 'om_race_root',
+          threadId: 'omt_race',
+          messageType: 'text',
+          content: JSON.stringify({ text: 'ERROR #2' }),
+          senderOpenId: 'ou_b',
+          senderType: 'user',
+          mentions: []
+        }, botConfig)
+      ]);
+      await vi.waitFor(() => expect(dispatches).toHaveLength(1));
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(dispatches).toHaveLength(1);
+
+      // 若首次唤起在启动会话前失败，pending 占位应自动释放，允许后续消息重试成功
+      let failOnce = true;
+      const flakyRuntime: LarkRuntime = {
+        ...runtime,
+        async start(input) {
+          if (failOnce) {
+            failOnce = false;
+            throw new Error('temporary agent startup error');
+          }
+          return runtime.start(input);
+        }
+      };
+      const flakyCoordinator = new LarkMessageCoordinator(flakyRuntime, service, noopLog, () => 0, 'ou_self_bot', undefined, createMemoryCardMappings() as any, repos.config);
+      await flakyCoordinator.handle({
+        messageId: 'om_fail_1',
+        chatId: 'oc_ops',
+        chatType: 'group',
+        rootId: 'om_flaky_root',
+        threadId: 'omt_flaky',
+        messageType: 'text',
+        content: JSON.stringify({ text: 'ERROR first attempt' }),
+        senderOpenId: 'ou_a',
+        senderType: 'user',
+        mentions: []
+      }, botConfig);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(dispatches).toHaveLength(1);
+
+      await flakyCoordinator.handle({
+        messageId: 'om_fail_2',
+        chatId: 'oc_ops',
+        chatType: 'group',
+        rootId: 'om_flaky_root',
+        threadId: 'omt_flaky',
+        messageType: 'text',
+        content: JSON.stringify({ text: 'ERROR second attempt' }),
+        senderOpenId: 'ou_a',
+        senderType: 'user',
+        mentions: []
+      }, botConfig);
+      await vi.waitFor(() => expect(dispatches).toHaveLength(2));
+    });
+
+    it('allows repeated auto-triggers in the same thread when threadTriggerPolicy is explicitly set to every_match', async () => {
+      const repos = createRepositories(':memory:');
+      repositories.push(repos);
+      const botConfig = makeBotConfig();
+      await repos.config.set('lark.bots', JSON.stringify([botConfig]));
+      await createLarkRegexTriggerRule(repos.config, [botConfig], {
+        name: '每条都触发',
+        botId: botConfig.appId,
+        chatId: 'oc_ops',
+        chatName: '线上运维群',
+        pattern: 'PING',
+        replyMode: 'thread',
+        threadTriggerPolicy: 'every_match'
+      });
+
+      const { runtime, starts, dispatches } = createFakeRuntime();
+      const service = {
+        reply: vi.fn(async () => ({ messageId: 'om_card', chatId: 'oc_ops' })),
+        send: vi.fn(async () => ({ messageId: 'om_card', chatId: 'oc_ops' })),
+        update: vi.fn(async () => ({ messageId: 'om_card', chatId: 'oc_ops' })),
+        addReaction: vi.fn(async () => ({ messageId: 'om_x', reactionId: 'r1', emojiType: 'OK' })),
+        deleteReaction: vi.fn(async () => undefined),
+        getUserName: vi.fn(async () => '张三'),
+        getChat: vi.fn(async () => ({ chatId: 'oc_ops', name: '线上运维群', userCount: 5 })),
+        listChats: vi.fn(async () => ({ items: [], hasMore: false }))
+      } as any;
+
+      const coordinator = new LarkMessageCoordinator(runtime, service, noopLog, () => 0, 'ou_self_bot', undefined, createMemoryCardMappings() as any, repos.config);
+      await coordinator.handle({
+        messageId: 'om_em_1',
+        chatId: 'oc_ops',
+        chatType: 'group',
+        messageType: 'text',
+        content: JSON.stringify({ text: 'PING 1' }),
+        senderOpenId: 'ou_a',
+        senderType: 'user',
+        mentions: []
+      }, botConfig);
+      await vi.waitFor(() => expect(dispatches).toHaveLength(1));
+
+      await coordinator.handle({
+        messageId: 'om_em_2',
+        chatId: 'oc_ops',
+        chatType: 'group',
+        rootId: 'om_em_1',
+        threadId: 'omt_em_1',
+        messageType: 'text',
+        content: JSON.stringify({ text: 'PING 2' }),
+        senderOpenId: 'ou_b',
+        senderType: 'user',
+        mentions: []
+      }, botConfig);
+      await vi.waitFor(() => expect(dispatches).toHaveLength(2));
+      expect(starts).toHaveLength(1);
+      expect(dispatches[1].id).toBe('sess_1');
+    });
+  });
+
+  describe('#34 ignoredSenderIds filtering in realtime trigger, preview, backfill, and rule persistence', () => {
+    it('skips ignored senders in realtime trigger, preview, and backfill while preserving rule CRUD persistence', async () => {
+      const repos = createRepositories(':memory:');
+      repositories.push(repos);
+      const botConfig = makeBotConfig();
+      await repos.config.set('lark.bots', JSON.stringify([botConfig]));
+
+      const rule = await createLarkRegexTriggerRule(repos.config, [botConfig], {
+        name: '忽略测试账号告警',
+        botId: botConfig.appId,
+        chatId: 'oc_ops',
+        chatName: '线上运维群',
+        pattern: 'ALERT',
+        replyMode: 'thread',
+        ignoredSenderIds: ['ou_noisy_tester', 'ou_noisy_tester', '  '],
+        ignoredSenderNames: { ou_noisy_tester: '压测账号', ou_unknown: '应被过滤' }
+      });
+      expect(rule.ignoredSenderIds).toEqual(['ou_noisy_tester']);
+      expect(rule.ignoredSenderNames).toEqual({ ou_noisy_tester: '压测账号' });
+
+      // 预览匹配标记 skippedIgnoredSender
+      const preview = matchLarkTriggerMessages(
+        'ALERT',
+        'i',
+        [
+          { messageId: 'm_ignored', text: 'ALERT from tester', senderId: 'ou_noisy_tester', senderType: 'user' },
+          { messageId: 'm_normal', text: 'ALERT from oncall', senderId: 'ou_oncall', senderType: 'user' }
+        ],
+        { ignoredSenderIds: rule.ignoredSenderIds }
+      );
+      expect(preview.matchedCount).toBe(1);
+      expect(preview.results[0]).toEqual({ messageId: 'm_ignored', matched: false, skippedIgnoredSender: true, matches: [] });
+      expect(preview.results[1]).toMatchObject({ messageId: 'm_normal', matched: true });
+
+      // 实时监听跳过被忽略成员，放行正常成员
+      const { runtime, dispatches } = createFakeRuntime();
+      const service = {
+        reply: vi.fn(async () => ({ messageId: 'om_card', chatId: 'oc_ops' })),
+        send: vi.fn(async () => ({ messageId: 'om_card', chatId: 'oc_ops' })),
+        update: vi.fn(async () => ({ messageId: 'om_card', chatId: 'oc_ops' })),
+        addReaction: vi.fn(async () => ({ messageId: 'om_x', reactionId: 'r1', emojiType: 'OK' })),
+        deleteReaction: vi.fn(async () => undefined),
+        getUserName: vi.fn(async () => '值班同学'),
+        getChat: vi.fn(async () => ({ chatId: 'oc_ops', name: '线上运维群', userCount: 5 })),
+        listChats: vi.fn(async () => ({ items: [], hasMore: false }))
+      } as any;
+      const coordinator = new LarkMessageCoordinator(runtime, service, noopLog, () => 0, 'ou_self_bot', undefined, createMemoryCardMappings() as any, repos.config);
+
+      await coordinator.handle({
+        messageId: 'om_ignored_1',
+        chatId: 'oc_ops',
+        chatType: 'group',
+        messageType: 'text',
+        content: JSON.stringify({ text: 'ALERT 压测噪音' }),
+        senderOpenId: 'ou_noisy_tester',
+        senderType: 'user',
+        mentions: []
+      }, botConfig);
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(dispatches).toHaveLength(0);
+
+      await coordinator.handle({
+        messageId: 'om_normal_1',
+        chatId: 'oc_ops',
+        chatType: 'group',
+        messageType: 'text',
+        content: JSON.stringify({ text: 'ALERT 真实告警' }),
+        senderOpenId: 'ou_oncall',
+        senderType: 'user',
+        mentions: []
+      }, botConfig);
+      await vi.waitFor(() => expect(dispatches).toHaveLength(1));
+
+      // Backfill API 也尊重 ignoredSenderIds（非 force 时跳过）
+      const app = await buildApp(runtime as any, {
+        lark: {
+          env: {},
+          config: repos.config,
+          listener: stubListenerPool(),
+          listeningDisabled: true
+        }
+      });
+      apps.push(app);
+      const bf = await app.inject({
+        method: 'POST',
+        url: '/api/lark/regex-triggers/backfill',
+        payload: {
+          ruleId: rule.id,
+          botId: botConfig.appId,
+          chatId: 'oc_ops',
+          pattern: 'ALERT',
+          replyMode: 'thread',
+          messages: [{ messageId: 'om_bf_ignored', text: 'ALERT 压测历史消息', senderId: 'ou_noisy_tester', senderType: 'user' }]
+        }
+      });
+      expect(bf.statusCode).toBe(200);
+      expect(bf.json().skippedCount).toBe(1);
+      expect(bf.json().triggeredCount).toBe(0);
+    });
+  });
 });

@@ -9,17 +9,21 @@ import { LarkServiceError, type LarkCardService, type LarkChat, type LarkChatMes
 
 export const larkRegexTriggersConfigKey = 'lark.regex_triggers.rules';
 export const larkRegexTriggerHitsConfigKey = 'lark.regex_triggers.hits';
+export const larkRegexTriggerThreadClaimsConfigKey = 'lark.regex_triggers.thread_claims';
 
 export const LARK_REGEX_MAX_PATTERN_LENGTH = 1_024;
 export const LARK_REGEX_MAX_TEXT_LENGTH = 8_000;
 export const LARK_REGEX_MAX_MATCHES_PER_MESSAGE = 50;
 export const LARK_REGEX_MAX_HITS_LEDGER = 2_000;
+export const LARK_REGEX_MAX_THREAD_CLAIMS = 2_000;
 export const LARK_REGEX_MAX_BACKFILL_BATCH = 20;
 export const LARK_REGEX_DEFAULT_FLAGS = 'i';
+const LARK_REGEX_PENDING_CLAIM_TTL_MS = 5 * 60_000;
 const allowedRegexFlags = new Set(['i', 'm', 's', 'u']);
 const flagOrder = ['i', 'm', 's', 'u'] as const;
 
 export type LarkRegexReplyMode = 'thread' | 'main';
+export type LarkRegexThreadTriggerPolicy = 'first_only' | 'every_match';
 export type LarkRegexTriggerHitType = 'realtime' | 'backfill';
 
 export interface LarkRegexTriggerRule {
@@ -32,10 +36,29 @@ export interface LarkRegexTriggerRule {
   pattern: string;
   flags: string;
   replyMode: LarkRegexReplyMode;
+  threadTriggerPolicy: LarkRegexThreadTriggerPolicy;
   promptTemplate: string;
   presetId?: string;
   ignoreBotMessages: boolean;
+  ignoredSenderIds: string[];
+  ignoredSenderNames?: Record<string, string>;
   createdAt: string;
+  updatedAt: string;
+}
+
+export interface LarkRegexThreadClaim {
+  id: string;
+  ruleId: string;
+  botId: string;
+  chatId: string;
+  replyMode: LarkRegexReplyMode;
+  rootMessageId: string;
+  threadId?: string;
+  triggerMessageId: string;
+  sessionId?: string;
+  cardMessageId?: string;
+  status: 'pending' | 'triggered';
+  claimedAt: string;
   updatedAt: string;
 }
 
@@ -285,6 +308,7 @@ export function validateLarkTriggerRegex(pattern: string, rawFlags = LARK_REGEX_
 export interface LarkRegexPreviewMessageInput {
   messageId: string;
   text: string;
+  senderId?: string;
   senderType?: string;
 }
 
@@ -292,6 +316,7 @@ export interface LarkRegexPreviewItemResult {
   messageId: string;
   matched: boolean;
   skippedBot?: boolean;
+  skippedIgnoredSender?: boolean;
   matches: LarkRegexMatchSpan[];
   timedOut?: boolean;
 }
@@ -347,7 +372,7 @@ export function matchLarkTriggerMessages(
   pattern: string,
   flags: string,
   messages: readonly LarkRegexPreviewMessageInput[],
-  options: { ignoreBotMessages?: boolean; timeoutMs?: number; maxMatchesPerMessage?: number } = {}
+  options: { ignoreBotMessages?: boolean; ignoredSenderIds?: readonly string[]; timeoutMs?: number; maxMatchesPerMessage?: number } = {}
 ): LarkRegexPreviewResult {
   const validation = validateLarkTriggerRegex(pattern, flags);
   if (!validation.valid) {
@@ -361,11 +386,17 @@ export function matchLarkTriggerMessages(
     };
   }
   const ignoreBots = options.ignoreBotMessages === true;
+  const ignoredSenderSet = new Set(normalizeIgnoredSenderIds(options.ignoredSenderIds));
   const maxMatches = Math.min(LARK_REGEX_MAX_MATCHES_PER_MESSAGE, Math.max(1, options.maxMatchesPerMessage ?? LARK_REGEX_MAX_MATCHES_PER_MESSAGE));
   const timeoutMs = Math.min(500, Math.max(20, options.timeoutMs ?? 150));
   const scanFlags = validation.normalizedFlags.includes('g') ? validation.normalizedFlags : `${validation.normalizedFlags}g`;
-  const skippedFlags = messages.map(item => ignoreBots && (item.senderType === 'app' || item.senderType === 'bot'));
-  const texts = messages.map((item, index) => (skippedFlags[index] ? null : String(item.text ?? '')));
+  const skippedReasons = messages.map((item): 'bot' | 'ignored_sender' | undefined => {
+    if (ignoreBots && (item.senderType === 'app' || item.senderType === 'bot')) return 'bot';
+    const senderId = item.senderId?.trim();
+    if (senderId && ignoredSenderSet.has(senderId)) return 'ignored_sender';
+    return undefined;
+  });
+  const texts = messages.map((item, index) => (skippedReasons[index] ? null : String(item.text ?? '')));
 
   try {
     const context = vm.createContext({
@@ -381,8 +412,12 @@ export function matchLarkTriggerMessages(
     }>;
     let matchedCount = 0;
     const results: LarkRegexPreviewItemResult[] = messages.map((item, index) => {
-      if (skippedFlags[index]) {
+      const skipped = skippedReasons[index];
+      if (skipped === 'bot') {
         return { messageId: item.messageId, matched: false, skippedBot: true, matches: [] };
+      }
+      if (skipped === 'ignored_sender') {
+        return { messageId: item.messageId, matched: false, skippedIgnoredSender: true, matches: [] };
       }
       const entry = rawResults[index] ?? { matched: false, matches: [] };
       if (entry.matched) matchedCount += 1;
@@ -551,6 +586,40 @@ export function buildRegexTriggerPrompt(input: BuildRegexTriggerPromptInput): st
   return renderedTemplate ? `${renderedTemplate}\n\n${baseContextBlock}` : baseContextBlock;
 }
 
+function normalizeThreadTriggerPolicy(raw: unknown): LarkRegexThreadTriggerPolicy {
+  return raw === 'every_match' ? 'every_match' : 'first_only';
+}
+
+export function normalizeIgnoredSenderIds(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const id = String(item ?? '').trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push(id);
+    if (out.length >= 200) break;
+  }
+  return out;
+}
+
+function normalizeIgnoredSenderNames(raw: unknown, allowedIds: readonly string[]): Record<string, string> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || !allowedIds.length) return undefined;
+  const allowed = new Set(allowedIds);
+  const out: Record<string, string> = {};
+  let count = 0;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    const id = key.trim();
+    if (!allowed.has(id)) continue;
+    const name = String(value ?? '').trim();
+    if (!name) continue;
+    out[id] = name;
+    count += 1;
+  }
+  return count > 0 ? out : undefined;
+}
+
 function normalizeRule(raw: unknown): LarkRegexTriggerRule | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const item = raw as Partial<LarkRegexTriggerRule>;
@@ -560,7 +629,10 @@ function normalizeRule(raw: unknown): LarkRegexTriggerRule | undefined {
   const pattern = String(item.pattern ?? '');
   if (!id || !botId || !chatId.startsWith('oc_') || !pattern.trim()) return undefined;
   const replyMode: LarkRegexReplyMode = item.replyMode === 'main' ? 'main' : 'thread';
+  const threadTriggerPolicy = normalizeThreadTriggerPolicy(item.threadTriggerPolicy);
   const flags = typeof item.flags === 'string' ? item.flags : LARK_REGEX_DEFAULT_FLAGS;
+  const ignoredSenderIds = normalizeIgnoredSenderIds(item.ignoredSenderIds);
+  const ignoredSenderNames = normalizeIgnoredSenderNames(item.ignoredSenderNames, ignoredSenderIds);
   const now = new Date().toISOString();
   return {
     id,
@@ -572,10 +644,40 @@ function normalizeRule(raw: unknown): LarkRegexTriggerRule | undefined {
     pattern,
     flags,
     replyMode,
+    threadTriggerPolicy,
     promptTemplate: String(item.promptTemplate ?? ''),
     ...(item.presetId ? { presetId: String(item.presetId).trim() } : {}),
     ignoreBotMessages: item.ignoreBotMessages !== false,
+    ignoredSenderIds,
+    ...(ignoredSenderNames ? { ignoredSenderNames } : {}),
     createdAt: String(item.createdAt ?? now),
+    updatedAt: String(item.updatedAt ?? now)
+  };
+}
+
+function normalizeThreadClaim(raw: unknown): LarkRegexThreadClaim | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const item = raw as Partial<LarkRegexThreadClaim>;
+  const ruleId = String(item.ruleId ?? '').trim();
+  const botId = String(item.botId ?? '').trim();
+  const chatId = String(item.chatId ?? '').trim();
+  const rootMessageId = String(item.rootMessageId ?? '').trim();
+  const triggerMessageId = String(item.triggerMessageId ?? '').trim();
+  if (!ruleId || !botId || !chatId || !rootMessageId || !triggerMessageId) return undefined;
+  const now = new Date().toISOString();
+  return {
+    id: String(item.id ?? `${botId}:${chatId}:${rootMessageId}`).trim() || `${botId}:${chatId}:${rootMessageId}`,
+    ruleId,
+    botId,
+    chatId,
+    replyMode: item.replyMode === 'main' ? 'main' : 'thread',
+    rootMessageId,
+    ...(item.threadId ? { threadId: String(item.threadId).trim() } : {}),
+    triggerMessageId,
+    ...(item.sessionId ? { sessionId: String(item.sessionId).trim() } : {}),
+    ...(item.cardMessageId ? { cardMessageId: String(item.cardMessageId).trim() } : {}),
+    status: item.status === 'pending' ? 'pending' : 'triggered',
+    claimedAt: String(item.claimedAt ?? now),
     updatedAt: String(item.updatedAt ?? now)
   };
 }
@@ -651,6 +753,199 @@ async function writeHitsState(repository: ConfigRepository, raw: string | undefi
   return true;
 }
 
+async function readThreadClaimsState(repository?: ConfigRepository): Promise<{ raw: string | undefined; claims: LarkRegexThreadClaim[] }> {
+  const raw = await repository?.get(larkRegexTriggerThreadClaimsConfigKey);
+  if (!raw) return { raw, claims: [] };
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return { raw, claims: [] };
+    return {
+      raw,
+      claims: parsed.map(normalizeThreadClaim).filter((item): item is LarkRegexThreadClaim => Boolean(item))
+    };
+  } catch {
+    return { raw, claims: [] };
+  }
+}
+
+async function writeThreadClaimsState(repository: ConfigRepository, raw: string | undefined, claims: LarkRegexThreadClaim[]): Promise<boolean> {
+  const bounded = claims.length > LARK_REGEX_MAX_THREAD_CLAIMS ? claims.slice(-LARK_REGEX_MAX_THREAD_CLAIMS) : claims;
+  const serialized = JSON.stringify(bounded);
+  if (repository.compareAndSet) return repository.compareAndSet(larkRegexTriggerThreadClaimsConfigKey, raw, serialized);
+  await repository.set(larkRegexTriggerThreadClaimsConfigKey, serialized);
+  return true;
+}
+
+export async function readLarkRegexThreadClaims(repository?: ConfigRepository): Promise<LarkRegexThreadClaim[]> {
+  return (await readThreadClaimsState(repository)).claims;
+}
+
+function isThreadClaimActive(claim: LarkRegexThreadClaim, nowMs: number): boolean {
+  if (claim.status === 'triggered') return true;
+  const updatedMs = Date.parse(claim.updatedAt || claim.claimedAt);
+  if (!Number.isFinite(updatedMs)) return true;
+  return nowMs - updatedMs < LARK_REGEX_PENDING_CLAIM_TTL_MS;
+}
+
+function claimMatchesThread(
+  claim: LarkRegexThreadClaim,
+  query: { botId: string; chatId: string; threadId?: string; rootId?: string; messageId?: string }
+): boolean {
+  if (claim.botId !== query.botId || claim.chatId !== query.chatId) return false;
+  const threadId = query.threadId?.trim();
+  const rootId = query.rootId?.trim();
+  const messageId = query.messageId?.trim();
+  if (threadId && claim.threadId && claim.threadId === threadId) return true;
+  if (rootId && (claim.rootMessageId === rootId || claim.triggerMessageId === rootId)) return true;
+  if (messageId && (claim.rootMessageId === messageId || claim.triggerMessageId === messageId)) return true;
+  return false;
+}
+
+/**
+ * 进程内按 (botId, chatId) 串行化并发首触发抢锁，叠加 ConfigRepository.compareAndSet，
+ * 确保即使两条同话题消息在同一毫秒到达，也只有一个请求赢得首次自动唤起权。
+ */
+const threadClaimQueues = new Map<string, Promise<unknown>>();
+function runWithThreadClaimLock<T>(lockKey: string, task: () => Promise<T>): Promise<T> {
+  const prev = threadClaimQueues.get(lockKey) ?? Promise.resolve();
+  const next = prev.catch(() => undefined).then(task);
+  const settled = next.finally(() => {
+    if (threadClaimQueues.get(lockKey) === settled) threadClaimQueues.delete(lockKey);
+  });
+  threadClaimQueues.set(lockKey, settled);
+  return next;
+}
+
+export async function findLarkRegexThreadClaim(
+  repository: ConfigRepository | undefined,
+  query: {
+    botId: string;
+    chatId: string;
+    threadId?: string;
+    rootId?: string;
+    messageId?: string;
+    includePending?: boolean;
+    backfillThreadId?: boolean;
+  }
+): Promise<LarkRegexThreadClaim | undefined> {
+  if (!repository) return undefined;
+  const threadId = query.threadId?.trim();
+  const rootId = query.rootId?.trim();
+  const messageId = query.messageId?.trim();
+  if (!threadId && !rootId && !messageId) return undefined;
+
+  const findInList = (claims: readonly LarkRegexThreadClaim[]) => {
+    const nowMs = Date.now();
+    for (let i = claims.length - 1; i >= 0; i--) {
+      const claim = claims[i]!;
+      if (!query.includePending && claim.status !== 'triggered') continue;
+      if (query.includePending && !isThreadClaimActive(claim, nowMs)) continue;
+      if (claimMatchesThread(claim, query)) return { claim, index: i };
+    }
+    return undefined;
+  };
+
+  if (query.backfillThreadId && threadId) {
+    return runWithThreadClaimLock(`${query.botId}:${query.chatId}`, async () => {
+      for (let attempt = 0; attempt < 5; attempt++) {
+        const { raw, claims } = await readThreadClaimsState(repository);
+        const found = findInList(claims);
+        if (!found) return undefined;
+        if (found.claim.threadId === threadId) return found.claim;
+        const updated: LarkRegexThreadClaim = {
+          ...found.claim,
+          threadId,
+          updatedAt: new Date().toISOString()
+        };
+        const next = [...claims];
+        next[found.index] = updated;
+        if (await writeThreadClaimsState(repository, raw, next)) return updated;
+      }
+      const { claims } = await readThreadClaimsState(repository);
+      return findInList(claims)?.claim;
+    });
+  }
+
+  const { claims } = await readThreadClaimsState(repository);
+  return findInList(claims)?.claim;
+}
+
+export async function finalizeLarkRegexThreadClaim(
+  repository: ConfigRepository | undefined,
+  input: {
+    claimId?: string;
+    ruleId: string;
+    botId: string;
+    chatId: string;
+    replyMode: LarkRegexReplyMode;
+    rootMessageId: string;
+    threadId?: string;
+    triggerMessageId: string;
+    sessionId?: string;
+    cardMessageId?: string;
+  }
+): Promise<LarkRegexThreadClaim | undefined> {
+  if (!repository) return undefined;
+  const rootMessageId = input.rootMessageId.trim() || input.triggerMessageId.trim();
+  const threadId = input.threadId?.trim() || undefined;
+  const claimId = input.claimId?.trim() || `${input.botId}:${input.chatId}:${rootMessageId}`;
+  return runWithThreadClaimLock(`${input.botId}:${input.chatId}`, async () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { raw, claims } = await readThreadClaimsState(repository);
+      const now = new Date().toISOString();
+      const index = claims.findIndex(item =>
+        item.id === claimId
+        || claimMatchesThread(item, {
+          botId: input.botId,
+          chatId: input.chatId,
+          ...(threadId ? { threadId } : {}),
+          rootId: rootMessageId,
+          messageId: input.triggerMessageId
+        })
+      );
+      const existing = index >= 0 ? claims[index]! : undefined;
+      const finalized: LarkRegexThreadClaim = {
+        id: existing?.id ?? claimId,
+        ruleId: existing?.ruleId ?? input.ruleId,
+        botId: input.botId,
+        chatId: input.chatId,
+        replyMode: input.replyMode,
+        rootMessageId: existing?.rootMessageId ?? rootMessageId,
+        ...((threadId || existing?.threadId) ? { threadId: threadId || existing?.threadId } : {}),
+        triggerMessageId: existing?.triggerMessageId ?? input.triggerMessageId,
+        ...((input.sessionId || existing?.sessionId) ? { sessionId: input.sessionId || existing?.sessionId } : {}),
+        ...((input.cardMessageId || existing?.cardMessageId) ? { cardMessageId: input.cardMessageId || existing?.cardMessageId } : {}),
+        status: 'triggered',
+        claimedAt: existing?.claimedAt ?? now,
+        updatedAt: now
+      };
+      const next = index >= 0
+        ? claims.map((item, i) => (i === index ? finalized : item))
+        : [...claims, finalized];
+      if (await writeThreadClaimsState(repository, raw, next)) return finalized;
+    }
+    return undefined;
+  });
+}
+
+export async function releaseLarkRegexThreadClaim(
+  repository: ConfigRepository | undefined,
+  input: { botId: string; chatId: string; claimId: string; triggerMessageId: string }
+): Promise<boolean> {
+  if (!repository) return false;
+  return runWithThreadClaimLock(`${input.botId}:${input.chatId}`, async () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { raw, claims } = await readThreadClaimsState(repository);
+      const target = claims.find(item => item.id === input.claimId && item.triggerMessageId === input.triggerMessageId);
+      // 绝不删除已经终态确认（triggered）的记录
+      if (!target || target.status !== 'pending') return false;
+      const next = claims.filter(item => !(item.id === input.claimId && item.triggerMessageId === input.triggerMessageId && item.status === 'pending'));
+      if (await writeThreadClaimsState(repository, raw, next)) return true;
+    }
+    return false;
+  });
+}
+
 export async function readLarkRegexTriggerRules(repository?: ConfigRepository): Promise<LarkRegexTriggerRule[]> {
   return (await readRulesState(repository)).rules;
 }
@@ -690,9 +985,12 @@ export interface SaveLarkRegexTriggerInput {
   pattern?: string;
   flags?: string;
   replyMode?: LarkRegexReplyMode;
+  threadTriggerPolicy?: LarkRegexThreadTriggerPolicy;
   promptTemplate?: string;
   presetId?: string | null;
   ignoreBotMessages?: boolean;
+  ignoredSenderIds?: string[];
+  ignoredSenderNames?: Record<string, string>;
 }
 
 export async function createLarkRegexTriggerRule(
@@ -713,6 +1011,13 @@ export async function createLarkRegexTriggerRule(
   const replyMode: LarkRegexReplyMode = input.replyMode === 'main' ? 'main' : input.replyMode === 'thread' || input.replyMode === undefined ? 'thread' : (() => {
     throw new LarkServiceError('INVALID_REPLY_MODE', '唤起模式仅支持 thread（话题）或 main（主线程）', 400);
   })();
+  const threadTriggerPolicy: LarkRegexThreadTriggerPolicy = input.threadTriggerPolicy === 'every_match'
+    ? 'every_match'
+    : input.threadTriggerPolicy === 'first_only' || input.threadTriggerPolicy === undefined
+      ? 'first_only'
+      : (() => {
+          throw new LarkServiceError('INVALID_THREAD_TRIGGER_POLICY', '同话题触发策略仅支持 first_only 或 every_match', 400);
+        })();
   const pattern = String(input.pattern ?? '');
   const validation = validateLarkTriggerRegex(pattern, input.flags ?? LARK_REGEX_DEFAULT_FLAGS);
   if (!validation.valid) {
@@ -720,6 +1025,8 @@ export async function createLarkRegexTriggerRule(
   }
   const chatName = String(input.chatName ?? '').trim() || chatId;
   const name = String(input.name ?? '').trim() || `${chatName} 正则唤起`;
+  const ignoredSenderIds = normalizeIgnoredSenderIds(input.ignoredSenderIds);
+  const ignoredSenderNames = normalizeIgnoredSenderNames(input.ignoredSenderNames, ignoredSenderIds);
   const now = new Date().toISOString();
   const rule: LarkRegexTriggerRule = {
     id: `lrt_${randomUUID().slice(0, 12)}`,
@@ -731,9 +1038,12 @@ export async function createLarkRegexTriggerRule(
     pattern,
     flags: validation.normalizedFlags,
     replyMode,
+    threadTriggerPolicy,
     promptTemplate: String(input.promptTemplate ?? ''),
     ...(input.presetId ? { presetId: String(input.presetId).trim() } : {}),
     ignoreBotMessages: input.ignoreBotMessages !== false,
+    ignoredSenderIds,
+    ...(ignoredSenderNames ? { ignoredSenderNames } : {}),
     createdAt: now,
     updatedAt: now
   };
@@ -772,6 +1082,13 @@ export async function updateLarkRegexTriggerRule(
       }
       replyMode = patch.replyMode;
     }
+    let threadTriggerPolicy: LarkRegexThreadTriggerPolicy = current.threadTriggerPolicy;
+    if (patch.threadTriggerPolicy !== undefined) {
+      if (patch.threadTriggerPolicy !== 'first_only' && patch.threadTriggerPolicy !== 'every_match') {
+        throw new LarkServiceError('INVALID_THREAD_TRIGGER_POLICY', '同话题触发策略仅支持 first_only 或 every_match', 400);
+      }
+      threadTriggerPolicy = patch.threadTriggerPolicy;
+    }
     const pattern = patch.pattern === undefined ? current.pattern : String(patch.pattern);
     const rawFlags = patch.flags === undefined ? current.flags : String(patch.flags);
     const validation = validateLarkTriggerRegex(pattern, rawFlags);
@@ -783,6 +1100,12 @@ export async function updateLarkRegexTriggerRule(
       : patch.presetId
         ? String(patch.presetId).trim()
         : undefined;
+    const ignoredSenderIds = patch.ignoredSenderIds === undefined
+      ? current.ignoredSenderIds
+      : normalizeIgnoredSenderIds(patch.ignoredSenderIds);
+    const ignoredSenderNames = patch.ignoredSenderNames !== undefined
+      ? normalizeIgnoredSenderNames(patch.ignoredSenderNames, ignoredSenderIds)
+      : normalizeIgnoredSenderNames(current.ignoredSenderNames, ignoredSenderIds);
     const updated: LarkRegexTriggerRule = {
       ...current,
       name: patch.name === undefined ? current.name : (String(patch.name).trim() || current.name),
@@ -793,12 +1116,16 @@ export async function updateLarkRegexTriggerRule(
       pattern,
       flags: validation.normalizedFlags,
       replyMode,
+      threadTriggerPolicy,
       promptTemplate: patch.promptTemplate === undefined ? current.promptTemplate : String(patch.promptTemplate),
       ...(presetId ? { presetId } : {}),
       ignoreBotMessages: patch.ignoreBotMessages === undefined ? current.ignoreBotMessages : Boolean(patch.ignoreBotMessages),
+      ignoredSenderIds,
+      ...(ignoredSenderNames ? { ignoredSenderNames } : {}),
       updatedAt: new Date().toISOString()
     };
     if (!presetId) delete updated.presetId;
+    if (!ignoredSenderNames) delete updated.ignoredSenderNames;
     const next = [...rules];
     next[index] = updated;
     if (await writeRulesState(repository, raw, next)) return updated;
@@ -856,24 +1183,33 @@ export interface RealtimeRegexMatchOutcome {
   rule: LarkRegexTriggerRule;
   matchedText: string;
   matches: LarkRegexMatchSpan[];
+  claim?: LarkRegexThreadClaim;
+  existingSessionId?: string;
+}
+
+export interface RealtimeRegexMatchInput {
+  botId: string;
+  chatId: string;
+  messageId: string;
+  messageText: string;
+  senderOpenId?: string;
+  senderType?: string;
+  threadId?: string;
+  rootId?: string;
+  isSelfBot?: boolean;
 }
 
 /**
- * 实时消息监听路径上的正则命中判定。
+ * 实时消息监听路径上的正则命中判定（只读版本，便于单测或预览判断）。
  * - 硬性忽略机器人自己发出的消息（isSelfBot=true）防止自激死循环；
  * - 按规则 ignoreBotMessages 过滤其他机器人消息；
+ * - 按规则 ignoredSenderIds 过滤指定忽略成员；
+ * - 按规则 threadTriggerPolicy（默认 first_only）抑制同话题已唤起后的后续未 @ 消息；
  * - 对同一 ruleId + messageId 查重避免重连/补推重复唤起。
  */
 export async function findMatchingRealtimeRegexTrigger(
   repository: ConfigRepository | undefined,
-  input: {
-    botId: string;
-    chatId: string;
-    messageId: string;
-    messageText: string;
-    senderType?: string;
-    isSelfBot?: boolean;
-  }
+  input: RealtimeRegexMatchInput
 ): Promise<RealtimeRegexMatchOutcome | undefined> {
   if (!repository || input.isSelfBot) return undefined;
   const rules = await readLarkRegexTriggerRules(repository);
@@ -881,24 +1217,173 @@ export async function findMatchingRealtimeRegexTrigger(
   if (!candidates.length) return undefined;
 
   const isBotSender = input.senderType === 'app' || input.senderType === 'bot';
-  const hits = await readLarkRegexTriggerHits(repository);
+  const senderOpenId = input.senderOpenId?.trim() || '';
+  const [hits, claims] = await Promise.all([
+    readLarkRegexTriggerHits(repository),
+    readLarkRegexThreadClaims(repository)
+  ]);
   const triggeredKeys = new Set(
     hits.filter(hit => hit.status === 'triggered' && hit.messageId === input.messageId).map(hit => hit.ruleId)
   );
+  const nowMs = Date.now();
+  let existingThreadClaim: LarkRegexThreadClaim | undefined;
+  for (let i = claims.length - 1; i >= 0; i--) {
+    const claim = claims[i]!;
+    if (
+      isThreadClaimActive(claim, nowMs)
+      && claimMatchesThread(claim, {
+        botId: input.botId,
+        chatId: input.chatId,
+        ...(input.threadId ? { threadId: input.threadId } : {}),
+        ...(input.rootId ? { rootId: input.rootId } : {}),
+        messageId: input.messageId
+      })
+    ) {
+      existingThreadClaim = claim;
+      break;
+    }
+  }
 
   for (const rule of candidates) {
     if (rule.ignoreBotMessages && isBotSender) continue;
+    if (senderOpenId && rule.ignoredSenderIds.includes(senderOpenId)) continue;
     if (triggeredKeys.has(rule.id)) continue;
+    if (rule.threadTriggerPolicy !== 'every_match' && existingThreadClaim) continue;
     const match = matchLarkTriggerText(rule.pattern, rule.flags, input.messageText, { timeoutMs: 50 });
     if (match.valid && match.matched) {
       return {
         rule,
         matchedText: match.matchedText,
-        matches: match.matches
+        matches: match.matches,
+        ...(existingThreadClaim?.sessionId ? { existingSessionId: existingThreadClaim.sessionId } : {})
       };
     }
   }
   return undefined;
+}
+
+/**
+ * 实时消息监听路径上的原子抢锁 + 正则命中判定（#35）：
+ * 在派发 Agent 轮次前先通过持久化 `thread_claims` 账本 + 进程内串行锁完成原子占位（status='pending'），
+ * 杜绝同话题多条并发消息重复自动唤起，并在检测到已有同话题 claim 时顺带回填 threadId。
+ */
+export async function claimRealtimeLarkRegexTrigger(
+  repository: ConfigRepository | undefined,
+  input: RealtimeRegexMatchInput
+): Promise<RealtimeRegexMatchOutcome | undefined> {
+  if (!repository || input.isSelfBot) return undefined;
+  const rules = await readLarkRegexTriggerRules(repository);
+  const candidates = rules.filter(rule => rule.enabled && rule.botId === input.botId && rule.chatId === input.chatId);
+  if (!candidates.length) return undefined;
+
+  const isBotSender = input.senderType === 'app' || input.senderType === 'bot';
+  const senderOpenId = input.senderOpenId?.trim() || '';
+  const hits = await readLarkRegexTriggerHits(repository);
+  const triggeredKeys = new Set(
+    hits.filter(hit => hit.status === 'triggered' && hit.messageId === input.messageId).map(hit => hit.ruleId)
+  );
+
+  // 先在锁外做纯过滤与正则匹配，避免长正则阻塞锁；但只在锁内根据最新账本决定放行或占位。
+  const matchedCandidates: Array<{ rule: LarkRegexTriggerRule; matchedText: string; matches: LarkRegexMatchSpan[] }> = [];
+  for (const rule of candidates) {
+    if (rule.ignoreBotMessages && isBotSender) continue;
+    if (senderOpenId && rule.ignoredSenderIds.includes(senderOpenId)) continue;
+    if (triggeredKeys.has(rule.id)) continue;
+    const match = matchLarkTriggerText(rule.pattern, rule.flags, input.messageText, { timeoutMs: 50 });
+    if (match.valid && match.matched) {
+      matchedCandidates.push({ rule, matchedText: match.matchedText, matches: match.matches });
+    }
+  }
+  if (!matchedCandidates.length) return undefined;
+
+  const threadId = input.threadId?.trim() || undefined;
+  const rootId = input.rootId?.trim() || undefined;
+  const rootMessageId = rootId || input.messageId;
+
+  return runWithThreadClaimLock(`${input.botId}:${input.chatId}`, async () => {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const { raw, claims } = await readThreadClaimsState(repository);
+      const nowMs = Date.now();
+      const nowIso = new Date(nowMs).toISOString();
+      let existingIndex = -1;
+      for (let i = claims.length - 1; i >= 0; i--) {
+        const claim = claims[i]!;
+        if (
+          isThreadClaimActive(claim, nowMs)
+          && claimMatchesThread(claim, {
+            botId: input.botId,
+            chatId: input.chatId,
+            ...(threadId ? { threadId } : {}),
+            ...(rootId ? { rootId } : {}),
+            messageId: input.messageId
+          })
+        ) {
+          existingIndex = i;
+          break;
+        }
+      }
+      const existingClaim = existingIndex >= 0 ? claims[existingIndex]! : undefined;
+
+      // 如果已有同话题记录且此前未记录 threadId（首条根消息无 threadId，后续回复带了 threadId），顺便回填
+      const needThreadBackfill = Boolean(existingClaim && threadId && !existingClaim.threadId);
+
+      // 按规则顺序找第一条允许触发的规则
+      const chosen = matchedCandidates.find(item =>
+        item.rule.threadTriggerPolicy === 'every_match' || !existingClaim
+      );
+
+      if (!chosen) {
+        if (needThreadBackfill && existingClaim) {
+          const next = [...claims];
+          next[existingIndex] = { ...existingClaim, threadId, updatedAt: nowIso };
+          await writeThreadClaimsState(repository, raw, next);
+        }
+        return undefined;
+      }
+
+      if (existingClaim) {
+        let updatedClaim = existingClaim;
+        if (needThreadBackfill) {
+          updatedClaim = { ...existingClaim, threadId, updatedAt: nowIso };
+          const next = [...claims];
+          next[existingIndex] = updatedClaim;
+          if (!(await writeThreadClaimsState(repository, raw, next))) continue;
+        }
+        return {
+          rule: chosen.rule,
+          matchedText: chosen.matchedText,
+          matches: chosen.matches,
+          claim: updatedClaim,
+          ...(updatedClaim.sessionId ? { existingSessionId: updatedClaim.sessionId } : {})
+        };
+      }
+
+      const claim: LarkRegexThreadClaim = {
+        id: `${input.botId}:${input.chatId}:${rootMessageId}`,
+        ruleId: chosen.rule.id,
+        botId: input.botId,
+        chatId: input.chatId,
+        replyMode: chosen.rule.replyMode,
+        rootMessageId,
+        ...(threadId ? { threadId } : {}),
+        triggerMessageId: input.messageId,
+        status: 'pending',
+        claimedAt: nowIso,
+        updatedAt: nowIso
+      };
+      // 清理同 id 已过期的 pending 残余记录后写入新占位
+      const cleaned = claims.filter(item => item.id !== claim.id || isThreadClaimActive(item, nowMs));
+      if (await writeThreadClaimsState(repository, raw, [...cleaned, claim])) {
+        return {
+          rule: chosen.rule,
+          matchedText: chosen.matchedText,
+          matches: chosen.matches,
+          claim
+        };
+      }
+    }
+    return undefined;
+  });
 }
 
 /** 脱敏并转译飞书 OpenAPI 常见错误，严禁暴露 appSecret 或 tenant_access_token。 */
@@ -1143,6 +1628,7 @@ export interface LarkRegexBackfillRequest {
   replyMode?: LarkRegexReplyMode;
   promptTemplate?: string;
   ignoreBotMessages?: boolean;
+  ignoredSenderIds?: string[];
   force?: boolean;
   messages: LarkRegexBackfillMessageInput[];
 }
@@ -1275,6 +1761,7 @@ export function registerLarkRegexTriggerRoutes(app: FastifyInstance, deps: LarkR
       pattern?: string;
       flags?: string;
       ignoreBotMessages?: boolean;
+      ignoredSenderIds?: string[];
       messages?: LarkRegexPreviewMessageInput[];
       botId?: string;
       chatId?: string;
@@ -1285,6 +1772,7 @@ export function registerLarkRegexTriggerRoutes(app: FastifyInstance, deps: LarkR
     const pattern = String(body.pattern ?? '');
     const flags = typeof body.flags === 'string' ? body.flags : LARK_REGEX_DEFAULT_FLAGS;
     const ignoreBotMessages = body.ignoreBotMessages === true;
+    const ignoredSenderIds = normalizeIgnoredSenderIds(body.ignoredSenderIds);
 
     let messages = Array.isArray(body.messages) ? body.messages : undefined;
     let fetchedMessages: LarkPreviewChatMessage[] | undefined;
@@ -1306,11 +1794,12 @@ export function registerLarkRegexTriggerRoutes(app: FastifyInstance, deps: LarkR
       messages = fetched.items.map(item => ({
         messageId: item.messageId,
         text: item.text,
+        ...(item.senderId ? { senderId: item.senderId } : {}),
         senderType: item.senderType
       }));
     }
 
-    const preview = matchLarkTriggerMessages(pattern, flags, messages, { ignoreBotMessages });
+    const preview = matchLarkTriggerMessages(pattern, flags, messages, { ignoreBotMessages, ignoredSenderIds });
     return {
       ...preview,
       ...(fetchedMessages ? { messages: fetchedMessages } : {})
@@ -1356,6 +1845,11 @@ export function registerLarkRegexTriggerRoutes(app: FastifyInstance, deps: LarkR
     const effectivePromptTemplate = body.promptTemplate !== undefined
       ? String(body.promptTemplate)
       : (savedRule?.promptTemplate ?? '');
+    const effectiveIgnoredSenderSet = new Set(
+      body.ignoredSenderIds !== undefined
+        ? normalizeIgnoredSenderIds(body.ignoredSenderIds)
+        : (savedRule?.ignoredSenderIds ?? [])
+    );
     const force = body.force === true;
 
     const results: LarkRegexBackfillItemResult[] = [];
@@ -1368,6 +1862,17 @@ export function registerLarkRegexTriggerRoutes(app: FastifyInstance, deps: LarkR
       if (!messageId) {
         failedCount += 1;
         results.push({ messageId: '', status: 'failed', reason: '缺少有效的 messageId' });
+        continue;
+      }
+
+      const senderId = message.senderId?.trim();
+      if (!force && senderId && effectiveIgnoredSenderSet.has(senderId)) {
+        skippedCount += 1;
+        results.push({
+          messageId,
+          status: 'skipped',
+          reason: '该消息发送人已在规则忽略名单中，已跳过'
+        });
         continue;
       }
 
@@ -1442,6 +1947,17 @@ export function registerLarkRegexTriggerRoutes(app: FastifyInstance, deps: LarkR
           messagePreview: text.slice(0, 120),
           triggerType: 'backfill',
           status: 'triggered'
+        });
+        await finalizeLarkRegexThreadClaim(deps.config, {
+          ruleId: effectiveRuleId,
+          botId,
+          chatId,
+          replyMode,
+          rootMessageId: message.rootId?.trim() || messageId,
+          ...(message.threadId?.trim() ? { threadId: message.threadId.trim() } : {}),
+          triggerMessageId: messageId,
+          ...(dispatched.sessionId ? { sessionId: dispatched.sessionId } : {}),
+          ...(dispatched.cardMessageId ? { cardMessageId: dispatched.cardMessageId } : {})
         });
 
         triggeredCount += 1;

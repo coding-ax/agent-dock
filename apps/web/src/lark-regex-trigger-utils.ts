@@ -115,7 +115,7 @@ export interface BackfillSelectionStats {
 
 export function computeBackfillSelectionStats(
   messages: readonly LarkPreviewChatMessage[],
-  matchById: ReadonlyMap<string, { matched: boolean; matches: LarkRegexMatchSpan[]; skippedBot?: boolean }>,
+  matchById: ReadonlyMap<string, { matched: boolean; matches: LarkRegexMatchSpan[]; skippedBot?: boolean; skippedIgnoredSender?: boolean }>,
   hitsByMessageId: Record<string, LarkRegexTriggerHit[]>,
   localTriggeredIds: ReadonlySet<string>,
   selectedIds: ReadonlySet<string>

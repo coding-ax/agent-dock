@@ -125,5 +125,10 @@ describe('LarkRegexTriggerDialog utils & UI consistency', () => {
     expect(cssSource).toContain('html[data-theme="dark"] .ui-regex-mark');
     expect(cssSource).toContain('html[data-theme="dark"] .ui-regex-bubble[data-matched="true"]');
     expect(cssSource).toContain('prefers-reduced-motion: reduce');
+    // #34 + #35 布局优化、忽略指定成员选择器、放大 Prompt 编辑弹窗与同话题策略入口就绪
+    expect(dialogSource).toContain('data-testid="lark-regex-ignored-members"');
+    expect(dialogSource).toContain('data-testid="lark-regex-expand-prompt"');
+    expect(dialogSource).toContain('data-testid="lark-regex-toggle-preview"');
+    expect(dialogSource).toContain('threadTriggerPolicy');
   });
 });
