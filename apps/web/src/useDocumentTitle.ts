@@ -1,66 +1,44 @@
 import { useEffect } from 'react';
-import { bi } from './i18n';
 
-const BASE_TITLE = 'AgentDock';
+export const BASE_DOCUMENT_TITLE = 'AgentDock';
 
 export interface DocumentTitleUnreadOptions {
   unreadCount?: number;
-  hasUrgent?: boolean;
+  badgeEnabled?: boolean;
+  /** @deprecated Alias for `badgeEnabled`. */
   flashEnabled?: boolean;
+}
+
+export function formatDocumentTitle(sessionLabel?: string, unread?: DocumentTitleUnreadOptions): string {
+  const base = sessionLabel ? `${sessionLabel} - ${BASE_DOCUMENT_TITLE}` : BASE_DOCUMENT_TITLE;
+  const enabled = unread?.badgeEnabled ?? unread?.flashEnabled ?? false;
+  const rawCount = unread?.unreadCount ?? 0;
+  const count = Number.isFinite(rawCount) ? Math.max(0, Math.floor(rawCount)) : 0;
+  if (!enabled || count <= 0) return base;
+  return `(${count}) ${base}`;
 }
 
 /**
  * 把浏览器标签页标题跟着当前会话走：`<会话名> - AgentDock`，没有选中会话时回到 `AgentDock`。
  *
- * 当存在未读完成/待审批会话且启用了页签提醒时：
- * - 页面在后台时显示 `(N) <会话名> - AgentDock`，并在未开启减少动效时温和交替提示；
- * - 回到前台或清空未读后立刻恢复原标题，绝不残留闪烁。
+ * 当存在未确认的后台页签提醒且启用了标题角标时：
+ * - 静态稳定显示 `(N) <会话名> - AgentDock`，不再用定时器交替闪烁；
+ * - 切回标签页确认或清空提醒后立即恢复原标题；
+ * - 依赖变更时直接写入新标题，不在 effect cleanup 中闪回 base，仅在真正卸载时按需恢复。
  */
 export function useDocumentTitle(sessionLabel?: string, unread?: DocumentTitleUnreadOptions) {
-  const unreadCount = unread?.unreadCount ?? 0;
-  const hasUrgent = unread?.hasUrgent === true;
-  const flashEnabled = unread?.flashEnabled === true;
+  const title = formatDocumentTitle(sessionLabel, unread);
 
   useEffect(() => {
-    const base = sessionLabel ? `${sessionLabel} - ${BASE_TITLE}` : BASE_TITLE;
-    if (!flashEnabled || unreadCount <= 0) {
-      document.title = base;
-      return;
+    if (typeof document === 'undefined') return;
+    if (document.title !== title) {
+      document.title = title;
     }
+  }, [title]);
 
-    const withCount = `(${unreadCount}) ${base}`;
-    const alertBanner = hasUrgent
-      ? bi(`(${unreadCount}) 需要你处理 - ${BASE_TITLE}`, `(${unreadCount}) Action Needed - ${BASE_TITLE}`)
-      : bi(`(${unreadCount}) 任务已完成 - ${BASE_TITLE}`, `(${unreadCount}) Task Completed - ${BASE_TITLE}`);
-    const reducedMotion = typeof window !== 'undefined'
-      && typeof window.matchMedia === 'function'
-      && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-
-    let showBanner = false;
-    let timer: number | undefined;
-
-    const sync = () => {
-      const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
-      if (!hidden) {
-        if (timer !== undefined) { window.clearInterval(timer); timer = undefined; }
-        document.title = withCount;
-        return;
-      }
-      document.title = showBanner ? alertBanner : withCount;
-      if (!reducedMotion && timer === undefined) {
-        timer = window.setInterval(() => {
-          showBanner = !showBanner;
-          document.title = showBanner ? alertBanner : withCount;
-        }, 1_600);
-      }
-    };
-
-    sync();
-    document.addEventListener('visibilitychange', sync);
-    return () => {
-      document.removeEventListener('visibilitychange', sync);
-      if (timer !== undefined) window.clearInterval(timer);
-      document.title = base;
-    };
-  }, [sessionLabel, unreadCount, hasUrgent, flashEnabled]);
+  useEffect(() => () => {
+    if (typeof document !== 'undefined' && document.title !== BASE_DOCUMENT_TITLE) {
+      document.title = BASE_DOCUMENT_TITLE;
+    }
+  }, []);
 }

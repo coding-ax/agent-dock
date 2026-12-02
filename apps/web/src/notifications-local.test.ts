@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  collectActiveSessionIds,
   defaultLocalNotificationPrefs,
   detectBrowserNotificationEnv,
   evaluateLocalDelivery,
@@ -100,13 +101,29 @@ describe('notifications-local: 本机偏好、降级检测与防打扰矩阵', (
       canShowPopup: true
     })).toEqual({ markUnread: true, playSound: true, showPopup: false, updateTabTitle: false });
 
-    // 窗口在后台 → 全套提醒（弹窗 + 声音 + 页签闪烁 + 未读点）
+    // 窗口在后台 → 全套提醒（弹窗 + 声音 + 标签页静态角标 + 未读点）
     expect(evaluateLocalDelivery({
       windowFocused: false,
       viewingSession: true,
       prefs: { ...prefs, popupWhen: 'background_only' },
       canShowPopup: true
     })).toEqual({ markUnread: true, playSound: true, showPopup: true, updateTabTitle: true });
+
+    // 关闭侧边栏红点但开启页签角标 → 后台仍只更新页签角标
+    expect(evaluateLocalDelivery({
+      windowFocused: false,
+      viewingSession: false,
+      prefs: { ...prefs, sidebarUnreadDot: false, tabTitleBadge: true },
+      canShowPopup: true
+    })).toEqual({ markUnread: false, playSound: true, showPopup: true, updateTabTitle: true });
+
+    // 开启侧边栏红点但关闭页签角标 → 后台只标侧边栏红点，不改页签标题
+    expect(evaluateLocalDelivery({
+      windowFocused: false,
+      viewingSession: false,
+      prefs: { ...prefs, sidebarUnreadDot: true, tabTitleBadge: false },
+      canShowPopup: true
+    })).toEqual({ markUnread: true, playSound: true, showPopup: true, updateTabTitle: false });
   });
 
   it('未读状态存储与通知文案格式化正确工作', () => {
@@ -114,6 +131,17 @@ describe('notifications-local: 本机偏好、降级检测与防打扰矩阵', (
     store.markUnread({ sessionId: 's1', kind: 'completed', at: '2026-11-27T00:00:00.000Z' });
     store.markUnread({ sessionId: 's2', kind: 'waiting_approval', at: '2026-11-27T00:00:01.000Z' });
     expect(Object.keys(useUnreadNotificationsStore.getState().unreadBySession)).toEqual(['s1', 's2']);
+    expect(useUnreadNotificationsStore.getState().tabTitleAlerts).toEqual({});
+
+    store.markTabTitleAlert({ key: 's1', sessionId: 's1', kind: 'completed', at: '2026-11-27T00:00:00.000Z' });
+    store.markTabTitleAlert({ key: 's2', sessionId: 's2', kind: 'waiting_approval', at: '2026-11-27T00:00:01.000Z' });
+    expect(Object.keys(useUnreadNotificationsStore.getState().tabTitleAlerts)).toEqual(['s1', 's2']);
+
+    // 切回前台仅确认标签页标题提醒，必须完整保留侧边栏单会话红点
+    store.clearTabTitleAlerts();
+    expect(useUnreadNotificationsStore.getState().tabTitleAlerts).toEqual({});
+    expect(Object.keys(useUnreadNotificationsStore.getState().unreadBySession)).toEqual(['s1', 's2']);
+
     store.clearSession('s1');
     expect(Object.keys(useUnreadNotificationsStore.getState().unreadBySession)).toEqual(['s2']);
 
@@ -131,6 +159,43 @@ describe('notifications-local: 本机偏好、降级检测与防打扰矩阵', (
     expect(formatted.title).toContain('生产部署');
     expect(formatted.title).toContain('请你拍板');
     expect(formatted.body).toContain('12s');
+  });
+
+  it('pruneSessions 自动裁剪已归档/已删除会话，并保留活跃会话与无会话系统提醒', () => {
+    const store = useUnreadNotificationsStore.getState();
+    store.markUnread({ sessionId: 'active-1', kind: 'completed', at: '2026-12-02T00:00:00.000Z' });
+    store.markUnread({ sessionId: 'archived-1', kind: 'completed', at: '2026-12-02T00:00:01.000Z' });
+    store.markUnread({ sessionId: 'deleted-1', kind: 'failed', at: '2026-12-02T00:00:02.000Z' });
+    store.markTabTitleAlert({ key: 'active-1', sessionId: 'active-1', kind: 'completed', at: '2026-12-02T00:00:00.000Z' });
+    store.markTabTitleAlert({ key: 'archived-1', sessionId: 'archived-1', kind: 'completed', at: '2026-12-02T00:00:01.000Z' });
+    store.markTabTitleAlert({ key: 'evt-global', kind: 'notify', at: '2026-12-02T00:00:03.000Z' });
+
+    const activeIds = collectActiveSessionIds([
+      { id: 'active-1', archivedAt: null },
+      { id: 'archived-1', archivedAt: '2026-12-02T00:01:00.000Z' }
+    ]);
+    expect(activeIds).toEqual(new Set(['active-1']));
+
+    store.pruneSessions(activeIds!);
+    expect(Object.keys(useUnreadNotificationsStore.getState().unreadBySession)).toEqual(['active-1']);
+    expect(Object.keys(useUnreadNotificationsStore.getState().tabTitleAlerts)).toEqual(['active-1', 'evt-global']);
+
+    // 再次以同一活跃集裁剪不应触发无意义状态引用变更
+    const snapshotBefore = useUnreadNotificationsStore.getState();
+    store.pruneSessions(activeIds!);
+    expect(useUnreadNotificationsStore.getState()).toBe(snapshotBefore);
+  });
+
+  it('collectActiveSessionIds 在会话未加载时返回 undefined，且主会话若已在列表中归档不会被旧缓存复活', () => {
+    expect(collectActiveSessionIds(undefined)).toBeUndefined();
+    expect(collectActiveSessionIds(
+      [{ id: 's1', archivedAt: null }],
+      { id: 'main-1', archivedAt: null }
+    )).toEqual(new Set(['s1', 'main-1']));
+    expect(collectActiveSessionIds(
+      [{ id: 'main-1', archivedAt: '2026-12-02T00:00:00.000Z' }],
+      { id: 'main-1', archivedAt: null }
+    )).toEqual(new Set());
   });
 
   it('NotificationSettingsDialog 遵守提示一致性（图标按钮不挂原生 title）', () => {

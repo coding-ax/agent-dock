@@ -55,7 +55,7 @@ import { SessionSearchDialog } from './SessionSearchDialog';
 import { WebAccessDeniedPanel, shouldCancelOnAccessDenied } from './WebAccessDeniedPanel';
 import { UsageDashboardDialog } from './UsageDashboardDialog';
 import { useNotificationCenter } from './useNotificationCenter';
-import { useLocalNotificationPrefs, useUnreadNotificationsStore, type UnreadSessionNotification } from './notifications-local';
+import { collectActiveSessionIds, useLocalNotificationPrefs, useUnreadNotificationsStore, type UnreadSessionNotification } from './notifications-local';
 import { HandoverDialog } from './HandoverDialog';
 import { ImportSessionDialog } from './ImportSessionDialog';
 import { ImportProjectDialog } from './ImportProjectDialog';
@@ -509,15 +509,19 @@ export default function App() {
       ?? (assistantState.data?.mainSession?.id === primarySessionId ? assistantState.data.mainSession : undefined);
   }, [primarySessionId, sortedSessions, assistantState.data?.mainSession]);
   const unreadBySession = useUnreadNotificationsStore(state => state.unreadBySession);
+  const tabTitleAlerts = useUnreadNotificationsStore(state => state.tabTitleAlerts);
   const [localNotifyPrefs] = useLocalNotificationPrefs();
-  const unreadEntries = useMemo(() => Object.values(unreadBySession), [unreadBySession]);
-  // 标签页标题跟主会话走，并在后台存在未读完成/审批会话时温和交替提示。
+  const activeSessionIds = useMemo(
+    () => collectActiveSessionIds(sessions.data, assistantState.data?.mainSession),
+    [sessions.data, assistantState.data?.mainSession]
+  );
+  const tabTitleAlertCount = Object.keys(tabTitleAlerts).length;
+  // 标签页标题跟主会话走；仅在后台收到未确认提醒时静态显示 `(N)` 角标，不再定时器闪烁。
   useDocumentTitle(
     primarySession ? sessionLabel(primarySession, agents.data?.find(agent => agent.id === primarySession.agentId)?.name) : undefined,
     {
-      unreadCount: unreadEntries.length,
-      hasUrgent: unreadEntries.some(entry => entry.kind === 'waiting_approval' || entry.kind === 'failed'),
-      flashEnabled: localNotifyPrefs.tabTitleBadge
+      unreadCount: tabTitleAlertCount,
+      badgeEnabled: localNotifyPrefs.tabTitleBadge
     }
   );
   const selectSession = useMemoizedFn((id: string) => {
@@ -539,8 +543,9 @@ export default function App() {
   });
   useNotificationCenter({
     enabled: !webDenied,
-    primarySessionId,
-    secondaryActiveSessionId: paneOpen ? activeTab?.sessionId : undefined,
+    primarySessionId: boardRoute.active ? undefined : primarySessionId,
+    secondaryActiveSessionId: !boardRoute.active && paneOpen ? activeTab?.sessionId : undefined,
+    activeSessionIds,
     onNavigateSession: id => selectSession(id)
   });
   useThemeSync({ enabled: !webDenied });

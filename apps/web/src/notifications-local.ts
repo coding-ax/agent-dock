@@ -233,8 +233,8 @@ export interface LocalDeliveryDecision {
 /**
  * 客户端本机防打扰决策：
  * - 窗口聚焦 且 正在查看该会话 → 全静默（不弹窗、不响铃、不留未读点）
- * - 窗口聚焦 但 正在看别的会话 → 留未读点 + 按 popupWhen 决定是否弹窗 + 可响提示音
- * - 窗口在后台 / 最小化 → 全套提醒（弹窗 + 声音 + 页签闪烁 + 未读点）
+ * - 窗口聚焦 但 正在看别的会话 → 留未读点 + 按 popupWhen 决定是否弹窗 + 可响提示音（不改标签页标题）
+ * - 窗口在后台 / 最小化 → 全套提醒（弹窗 + 声音 + 标签页静态角标 + 未读点）
  */
 export function evaluateLocalDelivery(input: {
   windowFocused: boolean;
@@ -400,25 +400,112 @@ export interface UnreadSessionNotification {
   summary?: string;
 }
 
+export interface TabTitleAlertItem {
+  /** 去重键：关联会话时为 sessionId，无会话系统提醒回退事件 id。 */
+  key: string;
+  sessionId?: string;
+  kind: NotificationEventKind;
+  at: string;
+}
+
+export function collectActiveSessionIds(
+  sessions: ReadonlyArray<{ id: string; archivedAt?: string | null }> | undefined,
+  mainSession?: { id: string; archivedAt?: string | null } | null
+): Set<string> | undefined {
+  if (!sessions) return undefined;
+  const active = new Set<string>();
+  const known = new Set<string>();
+  for (const session of sessions) {
+    known.add(session.id);
+    if (!session.archivedAt) active.add(session.id);
+  }
+  if (mainSession && !known.has(mainSession.id) && !mainSession.archivedAt) {
+    active.add(mainSession.id);
+  }
+  return active;
+}
+
 interface UnreadStore {
+  /** 侧边栏单会话未读红点：仅在点开对应会话或会话归档/删除时清除。 */
   unreadBySession: Record<string, UnreadSessionNotification>;
+  /** 后台标签页标题提醒：仅在失焦且允许 updateTabTitle 时累计；切回标签页即清零，不影响侧边栏红点。 */
+  tabTitleAlerts: Record<string, TabTitleAlertItem>;
   markUnread(item: UnreadSessionNotification): void;
+  markTabTitleAlert(item: TabTitleAlertItem): void;
   clearSession(sessionId: string): void;
+  clearTabTitleAlerts(): void;
+  pruneSessions(activeSessionIds: Iterable<string>): void;
   clearAll(): void;
 }
 
 export const useUnreadNotificationsStore = create<UnreadStore>(set => ({
   unreadBySession: {},
+  tabTitleAlerts: {},
   markUnread: item => set(state => ({
     unreadBySession: { ...state.unreadBySession, [item.sessionId]: item }
   })),
+  markTabTitleAlert: item => set(state => ({
+    tabTitleAlerts: { ...state.tabTitleAlerts, [item.key]: item }
+  })),
   clearSession: sessionId => set(state => {
-    if (!(sessionId in state.unreadBySession)) return {};
-    const next = { ...state.unreadBySession };
-    delete next[sessionId];
-    return { unreadBySession: next };
+    const hasUnread = sessionId in state.unreadBySession;
+    const matchedAlertKeys = Object.entries(state.tabTitleAlerts)
+      .filter(([key, entry]) => key === sessionId || entry.sessionId === sessionId)
+      .map(([key]) => key);
+    if (!hasUnread && matchedAlertKeys.length === 0) return state;
+    const next: Partial<UnreadStore> = {};
+    if (hasUnread) {
+      const unreadBySession = { ...state.unreadBySession };
+      delete unreadBySession[sessionId];
+      next.unreadBySession = unreadBySession;
+    }
+    if (matchedAlertKeys.length > 0) {
+      const tabTitleAlerts = { ...state.tabTitleAlerts };
+      for (const key of matchedAlertKeys) delete tabTitleAlerts[key];
+      next.tabTitleAlerts = tabTitleAlerts;
+    }
+    return next;
   }),
-  clearAll: () => set({ unreadBySession: {} })
+  clearTabTitleAlerts: () => set(state => (
+    Object.keys(state.tabTitleAlerts).length === 0
+      ? state
+      : { tabTitleAlerts: {} }
+  )),
+  pruneSessions: activeSessionIds => set(state => {
+    const activeSet = activeSessionIds instanceof Set ? activeSessionIds : new Set(activeSessionIds);
+    let unreadChanged = false;
+    let nextUnread: Record<string, UnreadSessionNotification> | undefined;
+    for (const sessionId of Object.keys(state.unreadBySession)) {
+      if (!activeSet.has(sessionId)) {
+        if (!unreadChanged) {
+          unreadChanged = true;
+          nextUnread = { ...state.unreadBySession };
+        }
+        delete nextUnread![sessionId];
+      }
+    }
+    let alertsChanged = false;
+    let nextAlerts: Record<string, TabTitleAlertItem> | undefined;
+    for (const [key, entry] of Object.entries(state.tabTitleAlerts)) {
+      if (entry.sessionId && !activeSet.has(entry.sessionId)) {
+        if (!alertsChanged) {
+          alertsChanged = true;
+          nextAlerts = { ...state.tabTitleAlerts };
+        }
+        delete nextAlerts![key];
+      }
+    }
+    if (!unreadChanged && !alertsChanged) return state;
+    return {
+      ...(unreadChanged ? { unreadBySession: nextUnread! } : {}),
+      ...(alertsChanged ? { tabTitleAlerts: nextAlerts! } : {})
+    };
+  }),
+  clearAll: () => set(state => (
+    Object.keys(state.unreadBySession).length === 0 && Object.keys(state.tabTitleAlerts).length === 0
+      ? state
+      : { unreadBySession: {}, tabTitleAlerts: {} }
+  ))
 }));
 
 export function formatClientNotificationText(payload: NotificationStreamPayload): { title: string; body: string } {

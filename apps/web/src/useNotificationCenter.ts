@@ -38,32 +38,56 @@ export function useNotificationCenter(options: {
   enabled: boolean;
   primarySessionId?: string;
   secondaryActiveSessionId?: string;
+  activeSessionIds?: ReadonlySet<string>;
   onNavigateSession(sessionId: string): void;
 }) {
-  const { enabled, primarySessionId, secondaryActiveSessionId, onNavigateSession } = options;
+  const { enabled, primarySessionId, secondaryActiveSessionId, activeSessionIds, onNavigateSession } = options;
   const navigate = useMemoizedFn(onNavigateSession);
   const desktopFocusedRef = useRef<boolean | undefined>(undefined);
   const viewRef = useRef({ primarySessionId, secondaryActiveSessionId });
   viewRef.current = { primarySessionId, secondaryActiveSessionId };
 
-  // 查看会话或回到窗口时，立刻清除该会话的未读红点与 Dock 角标
+  // 自动裁剪已归档或已删除会话在未读红点与标题提醒中的残留记录，杜绝幽灵未读计数
   useEffect(() => {
+    if (!activeSessionIds) return;
+    const prevCount = Object.keys(useUnreadNotificationsStore.getState().unreadBySession).length;
+    useUnreadNotificationsStore.getState().pruneSessions(activeSessionIds);
+    const nextCount = Object.keys(useUnreadNotificationsStore.getState().unreadBySession).length;
+    if (nextCount !== prevCount) {
+      void desktopNotificationsApi()?.setBadge(nextCount).catch(() => undefined);
+    }
+  }, [activeSessionIds]);
+
+  // 查看会话或回到窗口/标签页时，立即确认并清零页签标题提醒，同时清除当前可见会话的未读红点与 Dock 角标
+  useEffect(() => {
+    const syncDesktopBadge = () => {
+      const remaining = Object.keys(useUnreadNotificationsStore.getState().unreadBySession).length;
+      void desktopNotificationsApi()?.setBadge(remaining).catch(() => undefined);
+    };
     const clearVisible = () => {
       const visible = typeof document !== 'undefined' && document.visibilityState === 'visible' && document.hasFocus();
       const desktopFocused = desktopFocusedRef.current;
       if (desktopFocused === false || (!desktopFocused && !visible)) return;
       const store = useUnreadNotificationsStore.getState();
+      store.clearTabTitleAlerts();
       if (viewRef.current.primarySessionId) store.clearSession(viewRef.current.primarySessionId);
       if (viewRef.current.secondaryActiveSessionId) store.clearSession(viewRef.current.secondaryActiveSessionId);
-      const remaining = Object.keys(useUnreadNotificationsStore.getState().unreadBySession).length;
-      void desktopNotificationsApi()?.setBadge(remaining).catch(() => undefined);
+      syncDesktopBadge();
+    };
+    const onVisibilityChange = () => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'visible') return;
+      // 切回浏览器标签页时即便焦点仍在地址栏或 DevTools、或 focus 事件稍晚到达，也立即清除页签标题角标；侧边栏未读红点继续保留。
+      if (desktopFocusedRef.current !== false) {
+        useUnreadNotificationsStore.getState().clearTabTitleAlerts();
+      }
+      clearVisible();
     };
     clearVisible();
     window.addEventListener('focus', clearVisible);
-    document.addEventListener('visibilitychange', clearVisible);
+    document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       window.removeEventListener('focus', clearVisible);
-      document.removeEventListener('visibilitychange', clearVisible);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
     };
   }, [primarySessionId, secondaryActiveSessionId]);
 
@@ -75,8 +99,10 @@ export function useNotificationCenter(options: {
     if (desktop) {
       void desktop.isWindowFocused().then(focused => { desktopFocusedRef.current = focused; }).catch(() => undefined);
       clickId = desktop.onClick(payload => {
+        const store = useUnreadNotificationsStore.getState();
+        store.clearTabTitleAlerts();
         if (payload.sessionId) {
-          useUnreadNotificationsStore.getState().clearSession(payload.sessionId);
+          store.clearSession(payload.sessionId);
           navigate(payload.sessionId);
         }
       });
@@ -84,6 +110,7 @@ export function useNotificationCenter(options: {
         desktopFocusedRef.current = payload.focused;
         if (payload.focused) {
           const store = useUnreadNotificationsStore.getState();
+          store.clearTabTitleAlerts();
           if (viewRef.current.primarySessionId) store.clearSession(viewRef.current.primarySessionId);
           if (viewRef.current.secondaryActiveSessionId) store.clearSession(viewRef.current.secondaryActiveSessionId);
           const remaining = Object.keys(useUnreadNotificationsStore.getState().unreadBySession).length;
@@ -94,7 +121,9 @@ export function useNotificationCenter(options: {
 
     const onSwMessage = (event: MessageEvent) => {
       if (event.data?.type === 'agentdock:notification-click' && typeof event.data.sessionId === 'string') {
-        useUnreadNotificationsStore.getState().clearSession(event.data.sessionId);
+        const store = useUnreadNotificationsStore.getState();
+        store.clearTabTitleAlerts();
+        store.clearSession(event.data.sessionId);
         navigate(event.data.sessionId);
       }
     };
@@ -162,14 +191,24 @@ export function useNotificationCenter(options: {
       const env = detectBrowserNotificationEnv();
       const canShowPopup = env.status === 'desktop' || env.status === 'granted';
       const decision = evaluateLocalDelivery({ windowFocused, viewingSession, prefs, canShowPopup });
+      const store = useUnreadNotificationsStore.getState();
 
       if (decision.markUnread && payload.sessionId) {
-        useUnreadNotificationsStore.getState().markUnread({
+        store.markUnread({
           sessionId: payload.sessionId,
           kind: payload.kind,
           at: payload.timestamp,
           title: payload.sessionTitle,
           summary: payload.error || payload.summary
+        });
+      }
+
+      if (decision.updateTabTitle) {
+        store.markTabTitleAlert({
+          key: payload.sessionId || payload.id || 'global',
+          ...(payload.sessionId ? { sessionId: payload.sessionId } : {}),
+          kind: payload.kind,
+          at: payload.timestamp
         });
       }
 
@@ -210,8 +249,10 @@ export function useNotificationCenter(options: {
             notification.onclick = () => {
               window.focus();
               notification.close();
+              const currentStore = useUnreadNotificationsStore.getState();
+              currentStore.clearTabTitleAlerts();
               if (payload.sessionId) {
-                useUnreadNotificationsStore.getState().clearSession(payload.sessionId);
+                currentStore.clearSession(payload.sessionId);
                 navigate(payload.sessionId);
               }
             };

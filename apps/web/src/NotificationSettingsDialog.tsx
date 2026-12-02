@@ -917,7 +917,7 @@ export function NotificationSettingsDialog({
                           <p className="mt-0.5">
                             
                             {L("受浏览器安全策略限制，", "Due to browser security rules, ")}<code className="rounded bg-white/70 px-1 font-mono text-[11px]">{envState.origin || 'http://'}</code>  {L("下无法调用 Web Notification API。", " cannot invoke Web Notification API.")}
-                            <strong>{L("提示音、页签标题闪烁与侧边栏未读圆点已自动降级接管", "Sound chimes, tab title flashes, and sidebar unread dots work automatically instead")}</strong>{L("；如需原生系统弹窗，可使用 AgentDock 桌面客户端、通过 HTTPS 访问，或在「飞书推送」中开启手机提醒。", "; for native popups, use the desktop app, HTTPS, or Lark Push.")}
+                            <strong>{L("提示音、页签标题角标与侧边栏未读圆点已自动降级接管", "Sound chimes, tab title badges, and sidebar unread dots work automatically instead")}</strong>{L("；如需原生系统弹窗，可使用 AgentDock 桌面客户端、通过 HTTPS 访问，或在「飞书推送」中开启手机提醒。", "; for native popups, use the desktop app, HTTPS, or Lark Push.")}
                           </p>
                         </div>
                       </div>
@@ -1121,7 +1121,7 @@ export function NotificationSettingsDialog({
                       </CompactSwitchRow>
                       <CompactSwitchRow
                         title={L("浏览器标签页标题提醒", "Browser Tab Title Alert")}
-                        description={L("标签页处于后台时显示 (N) 未读计数并温和交替提示，切回页面即恢复。", "Displays (N) unread count in the tab title while in the background.")}
+                        description={L("标签页处于后台时在标题前稳定显示 (N) 未读计数，切回页面即恢复。", "Displays a static (N) unread count in the tab title while in the background, clearing when you return.")}
                       >
                         <Switch
                           size="small"
