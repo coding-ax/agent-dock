@@ -68,6 +68,7 @@ import {
 } from './output-plugins/index.js';
 import { readAskUserQuestionConfig } from '../ask-user-question.js';
 import { readOutputPluginsGlobalConfig, type OutputPluginService } from '../output-plugins/service.js';
+import { normalizeLarkMentionOpenId, resolveLarkMentionOpenId } from './mention.js';
 import type { LarkTurnTracker } from './turn-tracker.js';
 
 export type LarkSyncTurnCategory = 'supervision' | 'web' | 'schedule' | 'maintenance';
@@ -503,7 +504,7 @@ export interface LarkTurnSyncRuntime {
 }
 
 export type LarkTurnSyncCardPort = Pick<LarkCardService, 'send' | 'update' | 'sendText'>
-  & Partial<Pick<LarkCardService, 'reply' | 'replyText' | 'sendInteractiveCard' | 'replyInteractiveCard' | 'listChatMessages'>>;
+  & Partial<Pick<LarkCardService, 'reply' | 'replyText' | 'sendInteractiveCard' | 'replyInteractiveCard' | 'listChatMessages' | 'listChatMembers'>>;
 
 export interface LarkTurnSyncServiceOptions {
   runtime: LarkTurnSyncRuntime;
@@ -596,6 +597,7 @@ interface PersistedLarkSyncCard {
   session_id: string;
   task_name: string;
   source_badge?: LarkCardSourceBadge;
+  mention_open_id?: string;
   state: PersistedLarkSyncCardState;
   started_at: number;
   last_successful_elements?: Record<string, unknown>[];
@@ -622,15 +624,17 @@ function parsePersistedSyncCard(raw?: string | null): PersistedLarkSyncCard | un
     ) {
       return undefined;
     }
-    const { thread_id: rawThreadId, reply_message_id: rawReplyMessageId, ...rest } = parsed;
+    const { thread_id: rawThreadId, reply_message_id: rawReplyMessageId, mention_open_id: rawMentionOpenId, ...rest } = parsed;
     const threadId = isValidLarkThreadId(rawThreadId) ? rawThreadId.trim() : undefined;
     const replyMessageId = isValidLarkReplyMessageId(rawReplyMessageId) ? rawReplyMessageId.trim() : undefined;
+    const mentionOpenId = normalizeLarkMentionOpenId(rawMentionOpenId);
     return {
       ...rest,
       receive_id_type: parsed.receive_id_type === 'open_id' ? 'open_id' : 'chat_id',
       chat_type: parsed.chat_type === 'p2p' ? 'p2p' : 'group',
       ...(threadId ? { thread_id: threadId } : {}),
       ...(replyMessageId ? { reply_message_id: replyMessageId } : {}),
+      ...(mentionOpenId ? { mention_open_id: mentionOpenId } : {}),
       task_name: typeof parsed.task_name === 'string' && parsed.task_name.trim() ? parsed.task_name : 'AgentDock'
     } as PersistedLarkSyncCard;
   } catch {
@@ -685,6 +689,8 @@ export type LarkTurnSyncOutcome =
 interface ResolvedSyncTarget extends SyncDeliveryTarget {
   kind: LarkSessionBindingKind;
   scope?: string;
+  ownerOpenId?: string;
+  memberOpenIds?: string[];
   turnSyncOverride?: LarkTurnSyncConfigInput;
 }
 
@@ -697,6 +703,7 @@ type PendingCardUpdate = {
 interface ActiveSyncedTurn {
   sessionId: string;
   sessionSource?: string;
+  sessionSourceId?: string;
   taskId: string;
   target: ResolvedSyncTarget;
   botConfig: StoredLarkConfig;
@@ -708,6 +715,8 @@ interface ActiveSyncedTurn {
   startedAt: number;
   events: AgentEvent[];
   cardMessageId?: string;
+  mentionOpenId?: string;
+  mentionResolved?: boolean;
   lastSuccessfulElements?: Record<string, unknown>[];
   sentViaGroupTool: boolean;
   settling: boolean;
@@ -841,6 +850,7 @@ export class LarkTurnSyncService {
       session_id: turn.sessionId,
       task_name: turn.taskName,
       source_badge: sourceBadgeOf(turn.source),
+      ...(turn.mentionOpenId ? { mention_open_id: turn.mentionOpenId } : {}),
       state,
       started_at: turn.startedAt,
       ...(turn.lastSuccessfulElements?.length ? { last_successful_elements: turn.lastSuccessfulElements } : {})
@@ -885,6 +895,7 @@ export class LarkTurnSyncService {
         state: 'interrupted',
         readOnly: true,
         sourceBadge: sourceBadgeOf(turn.source),
+        ...(turn.mentionOpenId ? { mentionOpenId: turn.mentionOpenId } : {}),
         taskId: turn.taskId,
         taskName: turn.taskName,
         elapsedSeconds,
@@ -1046,6 +1057,22 @@ export class LarkTurnSyncService {
         let lastError: unknown;
         let contentRejected = false;
         let deliveredElements = currentElements;
+        const reconcileMentionOpenId = normalizeLarkMentionOpenId(persisted.mention_open_id)
+          ?? await resolveLarkMentionOpenId({
+            taskId: persisted.task_id,
+            sessionId: mapping.sessionId,
+            sessionSource: session?.source,
+            sessionSourceId: session?.sourceId,
+            appId: persisted.app_id,
+            chatId: persisted.chat_id,
+            receiveIdType: persisted.receive_id_type,
+            chatType: persisted.chat_type,
+            turnTracker: this.options.turnTracker,
+            cardMappings: this.options.cardMappings,
+            lineage: this.options.getLineage?.(),
+            service
+          });
+        const reconcileMentionOpt = reconcileMentionOpenId ? { mentionOpenId: reconcileMentionOpenId } : {};
         const reconcileRunningTasks = await this.runningTasksFor(mapping.sessionId, session?.source);
         const reconcileRunningTasksOpt = reconcileRunningTasks.length ? { runningTasks: reconcileRunningTasks } : {};
         for (let attempt = 1; attempt <= 3; attempt++) {
@@ -1055,6 +1082,7 @@ export class LarkTurnSyncService {
               state,
               readOnly: true,
               ...(persisted.source_badge ? { sourceBadge: persisted.source_badge } : {}),
+              ...reconcileMentionOpt,
               taskId: persisted.task_id,
               taskName: persisted.task_name,
               elapsedSeconds,
@@ -1089,6 +1117,7 @@ export class LarkTurnSyncService {
               state,
               readOnly: true,
               ...(persisted.source_badge ? { sourceBadge: persisted.source_badge } : {}),
+              ...reconcileMentionOpt,
               taskId: persisted.task_id,
               taskName: persisted.task_name,
               elapsedSeconds,
@@ -1136,6 +1165,7 @@ export class LarkTurnSyncService {
                 state,
                 readOnly: true,
                 ...(persisted.source_badge ? { sourceBadge: persisted.source_badge } : {}),
+                ...reconcileMentionOpt,
                 taskId: persisted.task_id,
                 taskName: persisted.task_name,
                 elapsedSeconds,
@@ -1169,6 +1199,7 @@ export class LarkTurnSyncService {
           ...mapping,
           extra: JSON.stringify({
             ...persisted,
+            ...(reconcileMentionOpenId ? { mention_open_id: reconcileMentionOpenId } : {}),
             ...(isValidLarkThreadId(reconcileTarget.threadId) ? { thread_id: reconcileTarget.threadId.trim() } : {}),
             ...(isValidLarkReplyMessageId(reconcileTarget.replyMessageId) ? { reply_message_id: reconcileTarget.replyMessageId.trim() } : {}),
             card_message_id: cardMessageId,
@@ -1240,11 +1271,34 @@ export class LarkTurnSyncService {
       chatType: binding.chatType,
       kind: binding.kind,
       ...(binding.scope ? { scope: binding.scope } : {}),
+      ...(binding.ownerOpenId ? { ownerOpenId: binding.ownerOpenId } : {}),
+      ...(binding.memberOpenIds?.length ? { memberOpenIds: binding.memberOpenIds } : {}),
       ...(threadScope?.threadId ? { threadId: threadScope.threadId } : {}),
       ...(threadScope?.replyMessageId ? { replyMessageId: threadScope.replyMessageId } : {}),
       ...(threadScope?.invalidThreadScope ? { invalidThreadScope: threadScope.invalidThreadScope } : {}),
       ...(binding.turnSync ? { turnSyncOverride: binding.turnSync } : {})
     };
+  }
+
+  private async resolveMentionForTurn(
+    turn: ActiveSyncedTurn,
+    service?: LarkTurnSyncCardPort
+  ): Promise<string | undefined> {
+    if (turn.mentionResolved) return turn.mentionOpenId;
+    const mentionOpenId = await resolveLarkMentionOpenId({
+      taskId: turn.taskId,
+      sessionId: turn.sessionId,
+      sessionSource: turn.sessionSource,
+      sessionSourceId: turn.sessionSourceId,
+      binding: turn.target,
+      turnTracker: this.options.turnTracker,
+      cardMappings: this.options.cardMappings,
+      lineage: this.options.getLineage?.(),
+      service
+    });
+    turn.mentionOpenId = mentionOpenId;
+    turn.mentionResolved = true;
+    return mentionOpenId;
   }
 
   /**
@@ -1432,6 +1486,7 @@ export class LarkTurnSyncService {
       replyToMessageId = await this.resolveReplyAnchor(input.service, input.turn.target);
     }
     const runningTasks = await this.runningTasksFor(input.turn.sessionId, input.turn.sessionSource);
+    const mentionOpenId = await this.resolveMentionForTurn(input.turn, input.service);
     const dispatched = await dispatchLarkOutputPluginCard({
       pluginRegistry: this.pluginRegistry,
       larkPluginAdapters: this.larkPluginAdapters,
@@ -1454,6 +1509,7 @@ export class LarkTurnSyncService {
       pluginId: input.pluginId,
       spec: input.spec,
       sourceBadge: sourceBadgeOf(input.turn.source),
+      ...(mentionOpenId ? { mentionOpenId } : {}),
       ...(runningTasks.length ? { runningTasks } : {})
     });
     return dispatched?.messageId;
@@ -1511,6 +1567,8 @@ export class LarkTurnSyncService {
     }));
     const elapsedSeconds = Math.max(0, (this.nowMs() - turn.startedAt) / 1_000);
     const service = await this.options.resolveService(turn.target.appId);
+    const mentionOpenId = await this.resolveMentionForTurn(turn, service);
+    const mentionOpt = mentionOpenId ? { mentionOpenId } : {};
 
     if (!turn.cardMessageId) {
       // 发送前再次确认，避免异步解析期间刚好结束或调用了 group send。
@@ -1528,6 +1586,7 @@ export class LarkTurnSyncService {
             state: 'running',
             readOnly: true,
             sourceBadge: sourceBadgeOf(turn.source),
+            ...mentionOpt,
             taskId: turn.taskId,
             taskName: turn.taskName,
             elapsedSeconds,
@@ -1560,6 +1619,7 @@ export class LarkTurnSyncService {
         state: 'running',
         readOnly: true,
         sourceBadge: sourceBadgeOf(turn.source),
+        ...mentionOpt,
         taskId: turn.taskId,
         taskName: turn.taskName,
         elapsedSeconds,
@@ -1638,6 +1698,7 @@ export class LarkTurnSyncService {
                 state: pending.input.state,
                 readOnly: true,
                 sourceBadge: pending.input.sourceBadge,
+                ...(pending.input.mentionOpenId ? { mentionOpenId: pending.input.mentionOpenId } : turn.mentionOpenId ? { mentionOpenId: turn.mentionOpenId } : {}),
                 taskId: pending.input.taskId,
                 taskName: pending.input.taskName,
                 elapsedSeconds: pending.input.elapsedSeconds,
@@ -1701,6 +1762,7 @@ export class LarkTurnSyncService {
     const turn: ActiveSyncedTurn = {
       sessionId: event.sessionId,
       ...(event.sessionSource ? { sessionSource: event.sessionSource } : {}),
+      ...(event.sessionSourceId ? { sessionSourceId: event.sessionSourceId } : {}),
       taskId: event.taskId,
       target,
       botConfig,
@@ -1862,6 +1924,7 @@ export class LarkTurnSyncService {
       turn = {
         sessionId: event.sessionId,
         ...(event.sessionSource ? { sessionSource: event.sessionSource } : {}),
+        ...(event.sessionSourceId ? { sessionSourceId: event.sessionSourceId } : {}),
         taskId: taskId ?? `sync_${event.id}`,
         target,
         botConfig,
@@ -1983,6 +2046,7 @@ export class LarkTurnSyncService {
             margin: '0px'
           }
         ]);
+        const dedupMentionOpenId = await this.resolveMentionForTurn(turn, service);
         turn.pendingUpdate = {
           terminal: true,
           completed: state === 'completed',
@@ -1991,6 +2055,7 @@ export class LarkTurnSyncService {
             state,
             readOnly: true,
             sourceBadge: sourceBadgeOf(turn.source),
+            ...(dedupMentionOpenId ? { mentionOpenId: dedupMentionOpenId } : {}),
             taskId: turn.taskId,
             taskName: turn.taskName,
             elapsedSeconds,
@@ -2173,6 +2238,9 @@ export class LarkTurnSyncService {
         larkPluginAdapters: this.larkPluginAdapters
       }));
 
+      const mentionOpenId = await this.resolveMentionForTurn(turn, service);
+      const mentionOpt = mentionOpenId ? { mentionOpenId } : {};
+
       let finalMessageId: string;
       if (turn.cardMessageId) {
         turn.pendingUpdate = {
@@ -2183,6 +2251,7 @@ export class LarkTurnSyncService {
             state,
             readOnly: true,
             sourceBadge: sourceBadgeOf(turn.source),
+            ...mentionOpt,
             taskId: turn.taskId,
             taskName: turn.taskName,
             elapsedSeconds,
@@ -2202,6 +2271,7 @@ export class LarkTurnSyncService {
             state,
             readOnly: true,
             sourceBadge: sourceBadgeOf(turn.source),
+            ...mentionOpt,
             taskId: turn.taskId,
             taskName: turn.taskName,
             elapsedSeconds,

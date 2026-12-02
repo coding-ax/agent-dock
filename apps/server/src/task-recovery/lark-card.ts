@@ -13,6 +13,7 @@ import {
 } from '../lark/card-layout.js';
 import {
   buildInteractionSourceLarkBadge,
+  buildLarkMentionElement,
   buildLarkSourceBadgeElement,
   type LarkCardSourceBadge
 } from '../lark/service.js';
@@ -102,6 +103,7 @@ export function buildTaskRecoveryConfirmCard(input: {
   cardId: string;
   webBaseUrl?: string;
   sourceBadge?: LarkCardSourceBadge;
+  mentionOpenId?: string;
   locale?: Locale;
 }): Record<string, unknown> {
   const { record, cardId, webBaseUrl } = input;
@@ -113,9 +115,11 @@ export function buildTaskRecoveryConfirmCard(input: {
     input.sourceBadge ?? { label: tShared(locale, 'lark.sync.badge.recovery'), color: 'wathet' },
     { margin: '0px' }
   );
+  const mentionEl = buildLarkMentionElement(input.mentionOpenId, { margin: '0px' });
 
   const elements: Array<Record<string, unknown>> = [
     ...(badgeEl ? [badgeEl] : []),
+    ...(mentionEl ? [mentionEl] : []),
     {
       tag: 'markdown',
       content: `<text_tag color='orange'>${tShared(locale, 'lark.recovery.tagInterrupted')}</text_tag>  ${tShared(locale, 'lark.recovery.bodyPrompt', { time: escapeLarkInlineMd(interruptedLabel) })}`,
@@ -193,6 +197,7 @@ export function buildTaskRecoveryResolvedCard(input: {
   record: TaskRecoveryRecord;
   webBaseUrl?: string;
   sourceBadge?: LarkCardSourceBadge;
+  mentionOpenId?: string;
   locale?: Locale;
 }): Record<string, unknown> {
   const { record, webBaseUrl } = input;
@@ -206,9 +211,11 @@ export function buildTaskRecoveryResolvedCard(input: {
     input.sourceBadge ?? buildInteractionSourceLarkBadge(record.decidedSource ?? 'auto', locale),
     { note: record.decidedBy?.trim() || undefined, margin: '0px' }
   );
+  const mentionEl = buildLarkMentionElement(input.mentionOpenId, { margin: '0px' });
 
   const elements: Array<Record<string, unknown>> = [
     ...(badgeEl ? [badgeEl] : []),
+    ...(mentionEl ? [mentionEl] : []),
     {
       tag: 'markdown',
       content: resumed

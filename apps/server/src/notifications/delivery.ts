@@ -15,6 +15,11 @@ import {
   buildLarkCompactCardHeader
 } from '../lark/card-layout.js';
 import {
+  buildLarkMentionElement,
+  normalizeLarkMentionOpenId,
+  resolveLarkMentionOpenId
+} from '../lark/mention.js';
+import {
   buildLarkNotificationSourceBadge,
   buildLarkSourceBadgeElement,
   createLarkCardService,
@@ -47,6 +52,8 @@ export interface NotificationPayload {
   ask?: boolean;
   batchCount?: number;
   sessionUrl?: string;
+  /** 飞书通知卡片顶部 `@用户` 的人类 open_id（`ou_*`）。 */
+  mentionOpenId?: string;
   timestamp: string;
 }
 
@@ -187,9 +194,11 @@ export function buildWebhookRequest(
     case 'lark_webhook': {
       const sourceBadge = buildLarkNotificationSourceBadge(payload.sessionSource);
       const badgeEl = buildLarkSourceBadgeElement({ label: sourceBadge.label, color: sourceBadge.color }, { margin: '0px' });
+      const mentionEl = buildLarkMentionElement(payload.mentionOpenId, { margin: '0px' });
       const elements: Array<Record<string, unknown>> = [
         ...(badgeEl ? [badgeEl] : []),
-        { tag: 'markdown', content: `${bodyText}${linkLine}`, text_size: 'normal_v2', margin: badgeEl ? '2px 0px 0px 0px' : '0px' }
+        ...(mentionEl ? [mentionEl] : []),
+        { tag: 'markdown', content: `${bodyText}${linkLine}`, text_size: 'normal_v2', margin: badgeEl || mentionEl ? '2px 0px 0px 0px' : '0px' }
       ];
       return {
         contentType: 'application/json; charset=utf-8',
@@ -524,9 +533,10 @@ export async function deliverLarkNotification(
   let receiveId: string | undefined;
   let receiveIdType: 'open_id' | 'chat_id' = larkConfig.fallbackReceiveIdType;
   let usedAppId = bot.appId;
+  let handover: Awaited<ReturnType<ReturnType<typeof createHandoverLookup>>> | undefined;
 
   if (larkConfig.mode === 'auto_handover_then_fallback' && deps.configRepo && deps.channelMappings && payload.sessionId) {
-    const handover = await createHandoverLookup(deps.configRepo, deps.channelMappings, deps.getLineage)(payload.sessionId);
+    handover = await createHandoverLookup(deps.configRepo, deps.channelMappings, deps.getLineage)(payload.sessionId);
     if (handover) {
       receiveId = handover.chatId;
       receiveIdType = 'chat_id';
@@ -610,6 +620,30 @@ export async function deliverLarkNotification(
         || normalizePublicUrl(await deps.configRepo?.get(publicUrlConfigKey)))
     : undefined;
 
+  const mentionOpenId = normalizeLarkMentionOpenId(payload.mentionOpenId)
+    ?? await resolveLarkMentionOpenId({
+      explicitOpenId: receiveIdType === 'open_id' ? receiveId : undefined,
+      sessionId: payload.sessionId,
+      sessionSource: payload.sessionSource,
+      sessionSourceId: payload.sessionSourceId,
+      ...(handover ? {
+        binding: {
+          appId: handover.appId,
+          chatId: handover.chatId,
+          receiveIdType: 'chat_id' as const,
+          chatType: 'group' as const,
+          ...(handover.ownerOpenId ? { ownerOpenId: handover.ownerOpenId } : {}),
+          ...(handover.memberOpenIds?.length ? { memberOpenIds: handover.memberOpenIds } : {})
+        }
+      } : {}),
+      appId: targetBot.appId,
+      chatId: receiveId,
+      receiveIdType,
+      cardMappings: deps.channelMappings,
+      lineage: deps.getLineage?.(),
+      service: sender
+    });
+
   try {
     const result = await sender.sendNotificationCard({
       receiveId,
@@ -620,6 +654,7 @@ export async function deliverLarkNotification(
       summary: `${buildNotificationHeading(payload)}：${summarizeNotificationText(payload.error || payload.summary, 80)}`,
       template: meta.larkTemplate,
       sourceBadge: buildLarkNotificationSourceBadge(payload.sessionSource),
+      ...(mentionOpenId ? { mentionOpenId } : {}),
       ...(actionUrl ? { actionUrl, actionLabel: '在 AgentDock 查看' } : {}),
       ...(taskLinkBaseUrl ? { webBaseUrl: taskLinkBaseUrl } : {}),
       ...(runningTasks.length ? { runningTasks } : {}),

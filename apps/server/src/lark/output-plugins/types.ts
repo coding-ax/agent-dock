@@ -22,6 +22,8 @@ export interface PersistedLarkOutputPluginCard<TSpec = unknown> {
   questionId?: string;
   spec: TSpec;
   webBaseUrl?: string;
+  /** 卡片关联的飞书人类 @提及目标 open_id（ou_*），供跨端锁定更新沿用。 */
+  mentionOpenId?: string;
   createdAt: string;
 }
 
@@ -34,6 +36,8 @@ export interface LarkOutputPluginCardBuildInput<TSpec = unknown> {
   previewBanner?: string;
   previewMode?: boolean;
   sourceBadge?: LarkCardSourceBadge;
+  /** 可选：卡片顶部要精确 @ 的人类用户 open_id（ou_*）。 */
+  mentionOpenId?: string;
   locale?: Locale;
 }
 
@@ -44,6 +48,8 @@ export interface LarkOutputPluginAnsweredCardBuildInput<TInteraction = unknown> 
   webBaseUrl?: string;
   previewBanner?: string;
   sourceBadge?: LarkCardSourceBadge;
+  /** 可选：保留卡片对应的 @用户 open_id（ou_*）。 */
+  mentionOpenId?: string;
   locale?: Locale;
 }
 

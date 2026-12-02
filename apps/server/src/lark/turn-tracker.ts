@@ -66,6 +66,46 @@ export class LarkTurnTracker {
   private readonly groupSendListeners = new Set<(record: LarkGroupSendRecord) => void>();
   private readonly inFlightPluginCards = new Set<string>();
   private readonly sentPluginCards = new Set<string>();
+  private readonly sessionInitiators = new Map<string, string>();
+  private readonly taskInitiators = new Map<string, string>();
+
+  recordSessionInitiator(sessionId: string | undefined, openId: string | undefined): void {
+    const sid = sessionId?.trim();
+    const uid = openId?.trim();
+    if (!sid || !uid || !uid.startsWith('ou_')) return;
+    if (this.sessionInitiators.has(sid)) {
+      this.sessionInitiators.delete(sid);
+    }
+    this.sessionInitiators.set(sid, uid);
+    if (this.sessionInitiators.size > MAX_TRACKED_SESSIONS) {
+      const oldest = this.sessionInitiators.keys().next().value;
+      if (oldest) this.sessionInitiators.delete(oldest);
+    }
+  }
+
+  getSessionInitiator(sessionId: string | undefined): string | undefined {
+    const sid = sessionId?.trim();
+    return sid ? this.sessionInitiators.get(sid) : undefined;
+  }
+
+  recordTaskInitiator(taskId: string | undefined, openId: string | undefined): void {
+    const tid = taskId?.trim();
+    const uid = openId?.trim();
+    if (!tid || !uid || !uid.startsWith('ou_')) return;
+    if (this.taskInitiators.has(tid)) {
+      this.taskInitiators.delete(tid);
+    }
+    this.taskInitiators.set(tid, uid);
+    if (this.taskInitiators.size > MAX_OWNED_TASKS) {
+      const oldest = this.taskInitiators.keys().next().value;
+      if (oldest) this.taskInitiators.delete(oldest);
+    }
+  }
+
+  getTaskInitiator(taskId: string | undefined): string | undefined {
+    const tid = taskId?.trim();
+    return tid ? this.taskInitiators.get(tid) : undefined;
+  }
 
   beginLarkDispatch(sessionId: string): () => void {
     let release!: () => void;
@@ -255,5 +295,7 @@ export class LarkTurnTracker {
     this.groupSendListeners.clear();
     this.inFlightPluginCards.clear();
     this.sentPluginCards.clear();
+    this.sessionInitiators.clear();
+    this.taskInitiators.clear();
   }
 }

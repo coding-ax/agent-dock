@@ -154,8 +154,9 @@ export interface LarkReactionPort {
     triggerId: string;
     emoji: string;
     summary: string;
+    mentionOpenId?: string;
   }): Promise<{ messageId: string }>;
-  updateAskCard?(input: { messageId: string; text: string; ok: boolean }): Promise<void>;
+  updateAskCard?(input: { messageId: string; text: string; ok: boolean; mentionOpenId?: string }): Promise<void>;
 }
 
 export type LarkReactionHandleResult = {
@@ -1953,13 +1954,17 @@ export class LarkAvatarService {
         });
       }
       // 卡片发送失败要和 Agent 派发失败分开：让排障卡片指向正确的环节。
+      const mentionOpenId = event.operatorType === 'user' && event.operatorId?.trim().startsWith('ou_')
+        ? event.operatorId.trim()
+        : undefined;
       try {
         const card = await port.sendAskCard({
           chatId: message.chatId,
           replyTo: message.messageId,
           triggerId: decision.key,
           emoji: decision.emoji,
-          summary: reactionSummary(message)
+          summary: reactionSummary(message),
+          ...(mentionOpenId ? { mentionOpenId } : {})
         });
         this.store.updateReactionTrigger(decision.key, {
           state: 'awaiting_route',
@@ -1967,6 +1972,7 @@ export class LarkAvatarService {
             message,
             context,
             askCardMessageId: card.messageId,
+            ...(mentionOpenId ? { mentionOpenId } : {}),
             ...(options.appId ? { appId: options.appId } : {}),
             ...(contextWarning ? { contextWarning } : {})
           },
@@ -2065,6 +2071,10 @@ export class LarkAvatarService {
     const appId = typeof trigger.payload.appId === 'string' ? trigger.payload.appId : '';
     const port = (appId ? this.reactionPorts.get(appId) : undefined) ?? this.reactionPort;
     const askCardMessageIdEarly = typeof trigger.payload.askCardMessageId === 'string' ? trigger.payload.askCardMessageId : '';
+    const storedMentionOpenId = typeof trigger.payload.mentionOpenId === 'string' && trigger.payload.mentionOpenId.trim().startsWith('ou_')
+      ? trigger.payload.mentionOpenId.trim()
+      : undefined;
+    const resolvedMentionOpenId = (input.operatorId?.trim().startsWith('ou_') ? input.operatorId.trim() : undefined) ?? storedMentionOpenId;
     try {
       const dispatched = await this.dispatchReaction({ route, emoji: trigger.emoji, message, context, triggerKey: triggerId });
       this.store.updateReactionTrigger(triggerId, {
@@ -2079,7 +2089,8 @@ export class LarkAvatarService {
         void port?.updateAskCard?.({
           messageId: askCardMessageId,
           text: route === 'main' ? '已发到主会话处理。' : '已单独处理。',
-          ok: true
+          ok: true,
+          ...(resolvedMentionOpenId ? { mentionOpenId: resolvedMentionOpenId } : {})
         }).catch(error => this.log.warn(`飞书表情询问卡片更新失败（${askCardMessageId}）：${errorText(error)}`));
       }
       if (this.lastReactionEvent) {
@@ -2099,8 +2110,12 @@ export class LarkAvatarService {
         updatedAt: this.clock().toISOString()
       });
       if (askCardMessageIdEarly) {
-        void port?.updateAskCard?.({ messageId: askCardMessageIdEarly, text: `处理失败：${detail}`, ok: false })
-          .catch(updateError => this.log.warn(`飞书表情询问卡片更新失败（${askCardMessageIdEarly}）：${errorText(updateError)}`));
+        void port?.updateAskCard?.({
+          messageId: askCardMessageIdEarly,
+          text: `处理失败：${detail}`,
+          ok: false,
+          ...(resolvedMentionOpenId ? { mentionOpenId: resolvedMentionOpenId } : {})
+        }).catch(updateError => this.log.warn(`飞书表情询问卡片更新失败（${askCardMessageIdEarly}）：${errorText(updateError)}`));
       }
       if (this.lastReactionEvent) {
         this.lastReactionEvent = { ...this.lastReactionEvent, outcome: 'route:failed', detail };

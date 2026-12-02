@@ -23,6 +23,10 @@ export interface LarkHandoverExtra {
   chatId?: string;
   sessionId?: string;
   name?: string;
+  /** 托管群明确归属人 open_id（ou_*），供非飞书轮次同步回群时精确 @。 */
+  ownerOpenId?: string;
+  /** 建群时邀请的人类成员 open_id 列表（ou_*）。 */
+  memberOpenIds?: string[];
   /** 托管群级别的全轮次同步覆盖策略；缺省时继承所属机器人的 turnSync 配置。 */
   turnSync?: LarkTurnSyncConfigInput;
 }
@@ -31,6 +35,8 @@ export interface LarkHandoverBinding {
   appId: string;
   chatId: string;
   name?: string;
+  ownerOpenId?: string;
+  memberOpenIds?: string[];
   turnSync?: LarkTurnSyncConfigInput;
   /** 原始映射记录（用于按需更新 extra，如修改群同步开关）。 */
   mapping?: ChannelMapping;
@@ -54,6 +60,8 @@ export interface LarkSessionBinding {
   chatType: 'group' | 'p2p';
   name?: string;
   scope?: string;
+  ownerOpenId?: string;
+  memberOpenIds?: string[];
   turnSync?: LarkTurnSyncConfigInput;
   /** 托管群映射记录（仅 kind === 'handover' 时存在）。 */
   mapping?: ChannelMapping;
@@ -147,12 +155,28 @@ export async function saveSessionTurnSyncOverride(
   });
 }
 
+function normalizeHandoverOpenIds(raw?: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const ids = [...new Set(
+    raw
+      .map(item => (typeof item === 'string' ? item.trim() : ''))
+      .filter(id => id.startsWith('ou_'))
+  )];
+  return ids.length ? ids : undefined;
+}
+
 function toHandoverBinding(appId: string, mapping: ChannelMapping): LarkHandoverBinding {
   const extra = parseHandoverMappingExtra(mapping.extra);
+  const ownerOpenId = typeof extra.ownerOpenId === 'string' && extra.ownerOpenId.trim().startsWith('ou_')
+    ? extra.ownerOpenId.trim()
+    : undefined;
+  const memberOpenIds = normalizeHandoverOpenIds(extra.memberOpenIds);
   return {
     appId,
     chatId: mapping.externalId,
     ...(extra.name?.trim() ? { name: extra.name.trim() } : {}),
+    ...(ownerOpenId ? { ownerOpenId } : {}),
+    ...(memberOpenIds ? { memberOpenIds } : {}),
     ...(extra.turnSync && typeof extra.turnSync === 'object' ? { turnSync: extra.turnSync } : {}),
     mapping
   };
@@ -676,6 +700,8 @@ export function createLarkSessionBindingLookup(
         receiveIdType: 'chat_id',
         chatType: 'group',
         ...(handover.name ? { name: handover.name } : {}),
+        ...(handover.ownerOpenId ? { ownerOpenId: handover.ownerOpenId } : {}),
+        ...(handover.memberOpenIds ? { memberOpenIds: handover.memberOpenIds } : {}),
         ...(handover.turnSync ? { turnSync: handover.turnSync } : {}),
         ...(handover.mapping ? { mapping: handover.mapping } : {})
       };

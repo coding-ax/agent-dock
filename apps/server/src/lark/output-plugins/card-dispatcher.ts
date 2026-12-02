@@ -11,6 +11,8 @@ import { getActiveServerLocale } from '../../locale-service.js';
 import { LARK_ASK_CARD_CHANNEL } from '../ask-user-question-card.js';
 import {
   LarkServiceError,
+  normalizeLarkMentionOpenId,
+  withLarkCardMention,
   withLarkCardRunningTasks,
   type LarkCardService,
   type LarkCardSourceBadge,
@@ -53,6 +55,8 @@ export interface DispatchLarkOutputPluginCardInput {
   pluginId: string;
   spec: unknown;
   sourceBadge?: LarkCardSourceBadge;
+  /** 可选：卡片顶部要精确 @ 的人类用户 open_id（ou_*），并持久化以供跨端锁定同步复用。 */
+  mentionOpenId?: string;
   locale?: Locale;
   /** 可选：主会话当前时刻在途进行中的任务快照（仅主会话传入；轻巧附着在交互卡片底部，不破坏表单/按钮布局）。 */
   runningTasks?: readonly LarkRunningTask[];
@@ -182,6 +186,7 @@ export async function dispatchLarkOutputPluginCard(
 
     const isAsk = canonicalId === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID;
     const cardId = `${isAsk ? 'askc' : 'outpc'}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const mentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId);
     const cardBuildInput = {
       cardId,
       plugin,
@@ -189,9 +194,10 @@ export async function dispatchLarkOutputPluginCard(
       sessionId,
       webBaseUrl: input.webBaseUrl,
       ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
+      ...(mentionOpenId ? { mentionOpenId } : {}),
       locale: input.locale ?? getActiveServerLocale()
     };
-    const rawCard = adapter.buildCard(cardBuildInput);
+    const rawCard = withLarkCardMention(adapter.buildCard(cardBuildInput), mentionOpenId);
     const card = input.runningTasks?.length
       ? withLarkCardRunningTasks(rawCard, input.runningTasks, {
           webBaseUrl: input.webBaseUrl,
@@ -206,6 +212,7 @@ export async function dispatchLarkOutputPluginCard(
             messageId: replyToMessageId!,
             card: payloadCard,
             ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
+            ...(mentionOpenId ? { mentionOpenId } : {}),
             replyInThread: Boolean(input.replyInThread),
             idempotencyKey: idemKey
           })
@@ -215,6 +222,7 @@ export async function dispatchLarkOutputPluginCard(
               : { chatId: targetChatId }),
             card: payloadCard,
             ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
+            ...(mentionOpenId ? { mentionOpenId } : {}),
             idempotencyKey: idemKey
           })
     );
@@ -224,7 +232,7 @@ export async function dispatchLarkOutputPluginCard(
       sent = await deliverCard(card, idempotencyKey);
     } catch (error) {
       if (isLarkInteractiveCardSchemaRejected(error) && adapter.buildFallbackCard) {
-        const fallbackCard = adapter.buildFallbackCard(cardBuildInput);
+        const fallbackCard = withLarkCardMention(adapter.buildFallbackCard(cardBuildInput), mentionOpenId);
         const fallbackIdem = `${idempotencyKey.slice(0, 47)}-fb`;
         sent = await deliverCard(fallbackCard, fallbackIdem);
       } else {
@@ -258,6 +266,7 @@ export async function dispatchLarkOutputPluginCard(
       ...(isAsk ? { questionId: widgetId } : {}),
       spec: input.spec,
       ...(input.webBaseUrl ? { webBaseUrl: input.webBaseUrl } : {}),
+      ...(mentionOpenId ? { mentionOpenId } : {}),
       createdAt: now()
     };
 

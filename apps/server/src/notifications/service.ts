@@ -19,6 +19,8 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import type { HandoverCatLike } from '../lark/kitten-handover.js';
+import { createHandoverLookup } from '../lark/handover-binding.js';
+import { resolveLarkMentionOpenId } from '../lark/mention.js';
 import type { LarkRunningTasksProvider } from '../lark/service.js';
 import {
   notificationsConfigKey,
@@ -409,11 +411,42 @@ export class NotificationService {
       );
     }
 
+    const hasLarkWebhook = config.webhooks.some(hook => hook.enabled && hook.preset === 'lark_webhook');
+    let larkWebhookPayload = payload;
+    if (hasLarkWebhook && !payload.mentionOpenId && payload.sessionId) {
+      const handover = await createHandoverLookup(
+        this.options.repos.config,
+        this.options.repos.channelMappings,
+        this.options.getLineage
+      )(payload.sessionId).catch(() => undefined);
+      const webhookMentionOpenId = await resolveLarkMentionOpenId({
+        sessionId: payload.sessionId,
+        sessionSource: payload.sessionSource,
+        sessionSourceId: payload.sessionSourceId,
+        ...(handover ? {
+          binding: {
+            appId: handover.appId,
+            chatId: handover.chatId,
+            receiveIdType: 'chat_id' as const,
+            chatType: 'group' as const,
+            ...(handover.ownerOpenId ? { ownerOpenId: handover.ownerOpenId } : {}),
+            ...(handover.memberOpenIds?.length ? { memberOpenIds: handover.memberOpenIds } : {})
+          }
+        } : {}),
+        cardMappings: this.options.repos.channelMappings,
+        lineage: this.options.getLineage?.()
+      }).catch(() => undefined);
+      if (webhookMentionOpenId) {
+        larkWebhookPayload = { ...payload, mentionOpenId: webhookMentionOpenId };
+      }
+    }
+
     for (const hook of config.webhooks) {
       if (!hook.enabled) continue;
       if (hook.events?.length && payload.kind !== 'notify' && !hook.events.includes(payload.kind)) continue;
+      const effectivePayload = hook.preset === 'lark_webhook' ? larkWebhookPayload : payload;
       tasks.push(
-        deliverWebhookNotification(hook, payload, { fetcher: this.options.fetcher }).then(result => {
+        deliverWebhookNotification(hook, effectivePayload, { fetcher: this.options.fetcher }).then(result => {
           this.recordDelivery(`webhook:${hook.id}`, result);
           if (!result.ok) this.log.warn(`Webhook(${hook.name}) 投递失败：${result.error}`);
           return result;

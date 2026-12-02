@@ -737,6 +737,7 @@ export class TaskRecoveryService {
           buildTaskRecoveryResolvedCard({
             record: result.record,
             sourceBadge: resolvedBadge,
+            ...(input.operatorOpenId ? { mentionOpenId: input.operatorOpenId } : {}),
             locale,
             ...(input.webBaseUrl ? { webBaseUrl: input.webBaseUrl } : {})
           }),

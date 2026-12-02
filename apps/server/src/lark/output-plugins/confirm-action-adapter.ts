@@ -18,6 +18,7 @@ import {
 import {
   buildInteractionSourceLarkBadge,
   buildLarkInteractiveDefaultSourceBadge,
+  buildLarkMentionElement,
   buildLarkSourceBadgeElement
 } from '../service.js';
 import type { LarkOutputPluginAdapter } from './types.js';
@@ -101,7 +102,7 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
     return action === LARK_CONFIRM_ACTION_PREVIEW;
   },
 
-  buildCard({ cardId, spec, sessionId, webBaseUrl, previewBanner, previewMode, sourceBadge, locale: explicitLocale }) {
+  buildCard({ cardId, spec, sessionId, webBaseUrl, previewBanner, previewMode, sourceBadge, mentionOpenId, locale: explicitLocale }) {
     const locale = explicitLocale ?? getActiveServerLocale();
     const baseTitle = spec.title?.trim() || tShared(locale, 'lark.confirm.defaultTitle');
     const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
@@ -114,6 +115,8 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
       { margin: '0px' }
     );
     if (badgeEl) elements.push(badgeEl);
+    const mentionEl = buildLarkMentionElement(mentionOpenId, { margin: '0px' });
+    if (mentionEl) elements.push(mentionEl);
 
     elements.push({
       tag: 'markdown',
@@ -251,7 +254,7 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
     };
   },
 
-  buildAnsweredCard({ payload, sessionId, webBaseUrl, previewBanner, sourceBadge, locale: explicitLocale }) {
+  buildAnsweredCard({ payload, sessionId, webBaseUrl, previewBanner, sourceBadge, mentionOpenId, locale: explicitLocale }) {
     const locale = explicitLocale ?? getActiveServerLocale();
     const confirmed = payload.decision === 'confirm';
     const responder = payload.responderName?.trim() || payload.decidedBy?.trim();
@@ -278,9 +281,11 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
         margin: '0px'
       }
     );
+    const mentionEl = buildLarkMentionElement(mentionOpenId, { margin: '0px' });
 
     const elements: Array<Record<string, unknown>> = [
       ...(answerBadgeEl ? [answerBadgeEl] : []),
+      ...(mentionEl ? [mentionEl] : []),
       {
         tag: 'markdown',
         content: lines.join('\n'),

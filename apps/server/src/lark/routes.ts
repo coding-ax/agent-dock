@@ -43,6 +43,12 @@ import {
   rewriteHandoverMappingSession,
   saveSessionTurnSyncOverride
 } from './handover-binding.js';
+import {
+  normalizeLarkMentionOpenId,
+  readLarkSessionInitiator,
+  resolveLarkMentionOpenId,
+  withLarkCardMention
+} from './mention.js';
 import { LarkTurnTracker } from './turn-tracker.js';
 import { LarkTurnSyncService } from './turn-sync.js';
 import { LARK_ASK_CARD_CHANNEL } from './ask-user-question-card.js';
@@ -270,6 +276,7 @@ const avatarReactionPort = (
       replyTo: input.replyTo,
       title: 'AI 替身 · 表情触发',
       sourceBadge: buildLarkOriginSourceBadge(undefined, 'emoji'),
+      ...(input.mentionOpenId ? { mentionOpenId: input.mentionOpenId } : {}),
       markdown: [
         `你在一条消息上添加了「${input.emoji}」。`,
         '',
@@ -290,7 +297,8 @@ const avatarReactionPort = (
     await service.updateChoiceCard({
       messageId: input.messageId,
       text: input.ok ? `✅ ${input.text}` : `⚠️ ${input.text}`,
-      sourceBadge: buildLarkOriginSourceBadge(undefined, 'emoji')
+      sourceBadge: buildLarkOriginSourceBadge(undefined, 'emoji'),
+      ...(input.mentionOpenId ? { mentionOpenId: input.mentionOpenId } : {})
     });
   }
   };
@@ -394,7 +402,8 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
           ...routed,
           card: buildChoiceResolvedCard({
             text,
-            sourceBadge: buildLarkOriginSourceBadge(undefined, 'emoji')
+            sourceBadge: buildLarkOriginSourceBadge(undefined, 'emoji'),
+            ...(operatorOpenId ? { mentionOpenId: operatorOpenId } : {})
           })
         };
       }
@@ -505,16 +514,18 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
                 ? payloadObj.actedBy.trim()
                 : undefined;
         const answerBadge = buildInteractionSourceLarkBadge(answerSource, locale, { responderName });
+        const mentionOpenId = normalizeLarkMentionOpenId(record.mentionOpenId);
         const cardInput = {
           plugin,
           payload: event.payload,
           sessionId: event.sessionId,
           webBaseUrl: record.webBaseUrl,
           sourceBadge: answerBadge,
+          ...(mentionOpenId ? { mentionOpenId } : {}),
           locale
         };
         const runningTasks = await resolveRunningTasksSafely(resolveRunningTasks, event.sessionId);
-        const rawAnsweredCard = adapter.buildAnsweredCard(cardInput);
+        const rawAnsweredCard = withLarkCardMention(adapter.buildAnsweredCard(cardInput), mentionOpenId);
         const answeredCard = runningTasks.length
           ? withLarkCardRunningTasks(rawAnsweredCard, runningTasks, { webBaseUrl: record.webBaseUrl, locale })
           : rawAnsweredCard;
@@ -522,9 +533,10 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
           service: botService,
           messageId: record.messageId,
           sourceBadge: answerBadge,
+          ...(mentionOpenId ? { mentionOpenId } : {}),
           card: answeredCard,
           ...(adapter.buildAnsweredFallbackCard
-            ? { fallbackCard: () => adapter.buildAnsweredFallbackCard!(cardInput) }
+            ? { fallbackCard: () => withLarkCardMention(adapter.buildAnsweredFallbackCard!(cardInput), mentionOpenId) }
             : {}),
           onRetryWarning: details => {
             app.log.warn(
@@ -564,6 +576,45 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
       )
     : undefined;
   if (options.taskRecovery && !listeningDisabled && sessionBindingLookup && options.config) {
+    const resolveRecoveryMentionOpenId = async (input: {
+      sessionId: string;
+      interruptedTaskId?: string;
+      appId?: string;
+      chatId?: string;
+      binding?: Awaited<ReturnType<typeof sessionBindingLookup>>;
+      service: LarkCardService;
+    }): Promise<string | undefined> => {
+      const targetAppId = input.binding?.appId ?? input.appId;
+      if (options.cardMappings && targetAppId && input.interruptedTaskId) {
+        const cardMappings = await options.cardMappings.list(`lark-card:${targetAppId}`).catch(() => []);
+        for (const item of cardMappings) {
+          if (item.sessionId !== input.sessionId || !item.extra) continue;
+          try {
+            const parsed = JSON.parse(item.extra) as { runtime_task_id?: string; mention_open_id?: string };
+            if (parsed.runtime_task_id === input.interruptedTaskId) {
+              const found = normalizeLarkMentionOpenId(parsed.mention_open_id);
+              if (found) return found;
+            }
+          } catch { /* ignore malformed */ }
+        }
+      }
+      const sessionRecord = typeof options.runtime?.getSession === 'function'
+        ? await options.runtime.getSession(input.sessionId).catch(() => undefined)
+        : undefined;
+      return resolveLarkMentionOpenId({
+        taskId: input.interruptedTaskId,
+        sessionId: input.sessionId,
+        sessionSource: sessionRecord?.source,
+        sessionSourceId: sessionRecord?.sourceId,
+        binding: input.binding,
+        appId: targetAppId,
+        chatId: input.binding?.chatId ?? input.chatId,
+        turnTracker,
+        cardMappings: options.cardMappings,
+        lineage: lineage(),
+        service: input.service
+      });
+    };
     options.taskRecovery.setLarkPort({
       async sendConfirmCard(record) {
         const binding = await sessionBindingLookup(record.sessionId).catch(() => undefined);
@@ -571,10 +622,17 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         const botConfig = await readLarkConfig(options.config!, binding.appId);
         if (!botConfig) return undefined;
         const botService = await resolveService(undefined, binding.appId);
+        const mentionOpenId = await resolveRecoveryMentionOpenId({
+          sessionId: record.sessionId,
+          interruptedTaskId: record.interruptedTaskId,
+          binding,
+          service: botService
+        });
         const cardId = createTaskRecoveryLarkCardId();
         const card = buildTaskRecoveryConfirmCard({
           record,
           cardId,
+          ...(mentionOpenId ? { mentionOpenId } : {}),
           ...(botConfig.webBaseUrl ? { webBaseUrl: botConfig.webBaseUrl } : {})
         });
         const recipient = binding.receiveIdType === 'open_id'
@@ -583,6 +641,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         const sent = await botService.sendInteractiveCard({
           ...recipient,
           card,
+          ...(mentionOpenId ? { mentionOpenId } : {}),
           idempotencyKey: `trec-${cardId}`.slice(0, 50)
         });
         turnTracker.markOutboundMessage(sent.messageId);
@@ -597,23 +656,37 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         if (!record.larkAppId || !record.larkMessageId) return;
         const botConfig = await readLarkConfig(options.config!, record.larkAppId);
         const botService = await resolveService(undefined, record.larkAppId);
+        const binding = await sessionBindingLookup(record.sessionId).catch(() => undefined);
+        const mentionOpenId = await resolveRecoveryMentionOpenId({
+          sessionId: record.sessionId,
+          interruptedTaskId: record.interruptedTaskId,
+          appId: record.larkAppId,
+          ...(record.larkChatId ? { chatId: record.larkChatId } : {}),
+          binding,
+          service: botService
+        });
         const locale = getActiveServerLocale();
         const resolvedBadge = buildInteractionSourceLarkBadge(record.decidedSource ?? 'auto', locale);
         const card = ensureLarkCardUpdateMulti(
-          withLarkCardSourceBadge(
-            buildTaskRecoveryResolvedCard({
-              record,
-              sourceBadge: resolvedBadge,
-              locale,
-              ...(botConfig?.webBaseUrl ? { webBaseUrl: botConfig.webBaseUrl } : {})
-            }),
-            resolvedBadge
+          withLarkCardMention(
+            withLarkCardSourceBadge(
+              buildTaskRecoveryResolvedCard({
+                record,
+                sourceBadge: resolvedBadge,
+                ...(mentionOpenId ? { mentionOpenId } : {}),
+                locale,
+                ...(botConfig?.webBaseUrl ? { webBaseUrl: botConfig.webBaseUrl } : {})
+              }),
+              resolvedBadge
+            ),
+            mentionOpenId
           )
         );
         const patchResult = await updateInteractiveCardWithRetry({
           service: botService,
           messageId: record.larkMessageId,
           sourceBadge: resolvedBadge,
+          ...(mentionOpenId ? { mentionOpenId } : {}),
           card,
           onRetryWarning: details => {
             app.log.warn({ ...details, recoveryId: record.id }, '更新断点恢复飞书锁定卡片遇到瞬态错误，准备重试');
@@ -708,6 +781,8 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         chatId: chat.chatId,
         sessionId,
         name,
+        ...(memberOpenIds.length ? { memberOpenIds } : {}),
+        ...(memberOpenIds.length === 1 ? { ownerOpenId: memberOpenIds[0] } : {}),
         ...(groupTurnSync ? { turnSync: groupTurnSync } : {})
       }),
       createdAt: new Date().toISOString()
@@ -1203,9 +1278,20 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   app.post<{ Body: LarkSendRequest }>('/api/lark/send', async (request, reply) => {
     const { bot, botAppId, ...input } = request.body ?? {};
     const runningTasks = input.runningTasks ?? (input.sessionId ? await resolveRunningTasksSafely(resolveRunningTasks, input.sessionId) : []);
+    const mentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId)
+      ?? (input.receiveIdType === 'open_id' ? normalizeLarkMentionOpenId(input.receiveId) : undefined)
+      ?? (input.sessionId
+        ? await readLarkSessionInitiator({
+            sessionId: input.sessionId,
+            turnTracker,
+            cardMappings: options.cardMappings,
+            lineage: lineage()
+          })
+        : undefined);
     try {
       return await (await resolveService(bot, botAppId)).send({
         ...input,
+        ...(mentionOpenId ? { mentionOpenId } : {}),
         ...(runningTasks.length ? { runningTasks } : {}),
         sourceBadge: input.sourceBadge ?? buildLarkApiSourceBadge()
       });
@@ -1218,9 +1304,19 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   app.post<{ Body: LarkUpdateRequest }>('/api/lark/update', async (request, reply) => {
     const { bot, botAppId, ...input } = request.body ?? ({} as LarkUpdateRequest);
     const runningTasks = input.runningTasks ?? (input.sessionId ? await resolveRunningTasksSafely(resolveRunningTasks, input.sessionId) : []);
+    const mentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId)
+      ?? (input.sessionId
+        ? await readLarkSessionInitiator({
+            sessionId: input.sessionId,
+            turnTracker,
+            cardMappings: options.cardMappings,
+            lineage: lineage()
+          })
+        : undefined);
     try {
       return await (await resolveService(bot, botAppId)).update({
         ...(input as LarkUpdateInput),
+        ...(mentionOpenId ? { mentionOpenId } : {}),
         ...(runningTasks.length ? { runningTasks } : {}),
         sourceBadge: input.sourceBadge ?? buildLarkApiSourceBadge()
       });

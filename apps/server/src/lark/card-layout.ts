@@ -14,10 +14,21 @@ export const LARK_COMPACT_FORM_VERTICAL_SPACING = '6px';
 export const LARK_COMPACT_INLINE_FORM_VERTICAL_SPACING = '4px';
 export const LARK_COMPACT_FOOTER_ELEMENT_ID = 'card_footer';
 
+export interface LarkCompactHeaderTag {
+  content: string;
+  color?: string;
+}
+
+function normalizeHeaderTagColor(color: string | undefined): string {
+  if (!color || color === 'grey') return 'neutral';
+  return color;
+}
+
 export function buildLarkCompactCardHeader(input: {
   template: string;
   title: string;
   subtitle?: string;
+  tags?: readonly LarkCompactHeaderTag[];
 }): Record<string, unknown> {
   const header: Record<string, unknown> = {
     template: input.template,
@@ -27,6 +38,22 @@ export function buildLarkCompactCardHeader(input: {
   const subtitle = input.subtitle?.trim();
   if (subtitle) {
     header.subtitle = { tag: 'plain_text', content: subtitle };
+  }
+  if (input.tags?.length) {
+    const validTags = input.tags
+      .map(item => ({
+        content: item.content.replace(/\s+/g, ' ').trim().slice(0, 24),
+        color: normalizeHeaderTagColor(item.color)
+      }))
+      .filter(item => item.content.length > 0)
+      .slice(0, 3);
+    if (validTags.length > 0) {
+      header.text_tag_list = validTags.map(item => ({
+        tag: 'text_tag',
+        text: { tag: 'plain_text', content: item.content },
+        color: item.color
+      }));
+    }
   }
   return header;
 }

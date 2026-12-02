@@ -19,6 +19,7 @@ import {
 import {
   buildInteractionSourceLarkBadge,
   buildLarkInteractiveDefaultSourceBadge,
+  buildLarkMentionElement,
   buildLarkSourceBadgeElement
 } from '../service.js';
 import type { LarkOutputPluginAdapter } from './types.js';
@@ -114,7 +115,7 @@ export function createDeclarativeLarkAdapter(
       return action === LARK_OUTPUT_PLUGIN_ACTION_PREVIEW;
     },
 
-    buildCard({ cardId, spec, sessionId, webBaseUrl, previewBanner, previewMode, sourceBadge, locale: explicitLocale }) {
+    buildCard({ cardId, spec, sessionId, webBaseUrl, previewBanner, previewMode, sourceBadge, mentionOpenId, locale: explicitLocale }) {
       const locale = explicitLocale ?? getActiveServerLocale();
       const baseTitle = spec.title?.trim() || plugin.name;
       const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
@@ -126,6 +127,8 @@ export function createDeclarativeLarkAdapter(
         { margin: '0px' }
       );
       if (badgeEl) elements.push(badgeEl);
+      const mentionEl = buildLarkMentionElement(mentionOpenId, { margin: '0px' });
+      if (mentionEl) elements.push(mentionEl);
 
       if (spec.status?.trim()) {
         elements.push({
@@ -331,7 +334,7 @@ export function createDeclarativeLarkAdapter(
       };
     },
 
-    buildAnsweredCard({ payload, sessionId, webBaseUrl, previewBanner, sourceBadge, locale: explicitLocale }) {
+    buildAnsweredCard({ payload, sessionId, webBaseUrl, previewBanner, sourceBadge, mentionOpenId, locale: explicitLocale }) {
       const locale = explicitLocale ?? getActiveServerLocale();
       const responder = payload.responderName?.trim() || payload.actedBy?.trim();
       const sourceLabel = formatInteractionSourceBadge(payload.source, locale, { responderName: responder, variant: 'lark' });
@@ -348,6 +351,8 @@ export function createDeclarativeLarkAdapter(
         }
       );
       if (answerBadgeEl) elements.push(answerBadgeEl);
+      const mentionEl = buildLarkMentionElement(mentionOpenId, { margin: '0px' });
+      if (mentionEl) elements.push(mentionEl);
       const lines: string[] = [];
       if (payload.actionLabel || payload.actionValue) {
         lines.push(`**${tShared(locale, 'lark.declarative.actionLabel')}${colon}** <text_tag color='green'>${escapeLarkTagText(payload.actionLabel || payload.actionValue!, locale)}</text_tag>`);

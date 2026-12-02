@@ -9,6 +9,13 @@ import {
   buildLarkCompactCardHeader
 } from './card-layout.js';
 import {
+  buildLarkMentionElement,
+  cardHasLarkMention,
+  LARK_CARD_MENTION_ELEMENT_ID,
+  normalizeLarkMentionOpenId,
+  withLarkCardMention
+} from './mention.js';
+import {
   buildLarkRunningTasksElement,
   withLarkCardRunningTasks,
   createMainSessionRunningTasksProvider,
@@ -20,6 +27,11 @@ import {
 } from './running-tasks.js';
 
 export {
+  buildLarkMentionElement,
+  cardHasLarkMention,
+  LARK_CARD_MENTION_ELEMENT_ID,
+  normalizeLarkMentionOpenId,
+  withLarkCardMention,
   buildLarkRunningTasksElement,
   withLarkCardRunningTasks,
   createMainSessionRunningTasksProvider,
@@ -277,6 +289,7 @@ export async function updateInteractiveCardWithRetry(input: {
   messageId: string;
   card: Record<string, unknown>;
   sourceBadge?: LarkCardSourceBadge;
+  mentionOpenId?: string;
   fallbackCard?: () => Record<string, unknown>;
   maxAttempts?: number;
   baseDelayMs?: number;
@@ -284,9 +297,12 @@ export async function updateInteractiveCardWithRetry(input: {
 }): Promise<{ ok: true; usedFallback: boolean } | { ok: false; error: unknown; telemetry: Record<string, unknown> }> {
   const maxAttempts = Math.max(1, input.maxAttempts ?? 3);
   const baseDelayMs = Math.max(0, input.baseDelayMs ?? 300);
-  const preparedCard = ensureLarkCardUpdateMulti(
-    input.sourceBadge ? withLarkCardSourceBadge(input.card, input.sourceBadge) : input.card
-  );
+  const prepareCard = (raw: Record<string, unknown>) => {
+    const withBadge = input.sourceBadge ? withLarkCardSourceBadge(raw, input.sourceBadge) : raw;
+    const withMention = input.mentionOpenId ? withLarkCardMention(withBadge, input.mentionOpenId) : withBadge;
+    return ensureLarkCardUpdateMulti(withMention);
+  };
+  const preparedCard = prepareCard(input.card);
 
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
@@ -294,7 +310,8 @@ export async function updateInteractiveCardWithRetry(input: {
       await input.service.updateInteractiveCard({
         messageId: input.messageId,
         card: preparedCard,
-        ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {})
+        ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
+        ...(input.mentionOpenId ? { mentionOpenId: input.mentionOpenId } : {})
       });
       return { ok: true, usedFallback: false };
     } catch (error) {
@@ -308,13 +325,12 @@ export async function updateInteractiveCardWithRetry(input: {
         if (input.fallbackCard) {
           try {
             const rawFallback = input.fallbackCard();
-            const fallbackPrepared = ensureLarkCardUpdateMulti(
-              input.sourceBadge ? withLarkCardSourceBadge(rawFallback, input.sourceBadge) : rawFallback
-            );
+            const fallbackPrepared = prepareCard(rawFallback);
             await input.service.updateInteractiveCard({
               messageId: input.messageId,
               card: fallbackPrepared,
-              ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {})
+              ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
+              ...(input.mentionOpenId ? { mentionOpenId: input.mentionOpenId } : {})
             });
             return { ok: true, usedFallback: true };
           } catch (fallbackError) {
@@ -362,6 +378,8 @@ export interface LarkCardInput {
   taskName?: string;
   /** 可选轻巧来源徽标（如「🐾 小猫督办」「💻 网页同步」「⏰ 定时任务」），用于绑定群同步卡片顶部标注。 */
   sourceBadge?: LarkCardSourceBadge;
+  /** 可选：卡片顶部要精确 @ 提醒的人类用户 open_id（ou_*），流式更新全程保持唯一不重复堆叠。 */
+  mentionOpenId?: string;
   taskId?: string;
   sessionId?: string;
   webBaseUrl?: string;
@@ -839,10 +857,12 @@ export function buildLarkCard(input: LarkCardInput = {}) {
           : element
       )
     : [{ tag: 'markdown', content: normalizedContent, text_align: 'left', text_size: 'normal_v2', margin: '0px' }];
+  const mentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId);
   const arrange = (mainElements: Array<Record<string, unknown>>) => {
-    const finalElements = mainElements.filter(element => element.element_id === 'final_output');
-    const traceElements = mainElements.filter(element => typeof element.element_id === 'string' && element.element_id.startsWith('trace_group_'));
-    const otherElements = mainElements.filter(element => element.element_id !== 'final_output' && !(typeof element.element_id === 'string' && element.element_id.startsWith('trace_group_')));
+    const filteredMain = mainElements.filter(element => element.element_id !== LARK_CARD_MENTION_ELEMENT_ID);
+    const finalElements = filteredMain.filter(element => element.element_id === 'final_output');
+    const traceElements = filteredMain.filter(element => typeof element.element_id === 'string' && element.element_id.startsWith('trace_group_'));
+    const otherElements = filteredMain.filter(element => element.element_id !== 'final_output' && !(typeof element.element_id === 'string' && element.element_id.startsWith('trace_group_')));
     const statusContent = `<text_tag color='${normalizeTextTagColor(presentation.color)}'>${liveTitle}</text_tag>　${elapsedLabel(elapsedSeconds)}`;
     const loadingIcon = input.loadingImageKey
       ? { tag: 'custom_icon', img_key: input.loadingImageKey, size: '20px 20px' }
@@ -855,7 +875,7 @@ export function buildLarkCard(input: LarkCardInput = {}) {
       text: { tag: 'lark_md', content: statusContent, text_size: 'small' },
       ...(state === 'running' ? { icon: loadingIcon } : {})
     };
-    const totalTraceSteps = traceElements.length + extractOmittedGroupCount(mainElements);
+    const totalTraceSteps = traceElements.length + extractOmittedGroupCount(filteredMain);
     const traceOverview = traceElements.length ? [{
       tag: 'collapsible_panel', element_id: 'trace_overview', expanded: state === 'running',
       direction: 'vertical', vertical_spacing: '2px', padding: '2px 0px 0px 0px', margin: '0px',
@@ -873,13 +893,13 @@ export function buildLarkCard(input: LarkCardInput = {}) {
     const badgeElement = input.sourceBadge
       ? buildLarkSourceBadgeElement(input.sourceBadge, {
           note: compactTaskName && compactTaskName !== 'AgentDock' ? compactTaskName : undefined,
-          margin: '0px 0px 4px 0px'
+          margin: mentionOpenId ? '0px' : '0px 0px 4px 0px'
         })
       : undefined;
     const taskSummary = badgeElement
       ? [badgeElement]
       : taskName === 'AgentDock' ? [] : [{
-          tag: 'div', width: 'fill', margin: '0px 0px 4px 0px',
+          tag: 'div', width: 'fill', margin: mentionOpenId ? '0px' : '0px 0px 4px 0px',
           text: { tag: 'plain_text', content: compactTaskName, text_size: 'notation', text_color: 'grey', lines: 1 }
         }];
     const finals = finalElements.map(element => ({ ...element, margin: traceElements.length || otherElements.length ? '10px 0px 0px 0px' : '8px 0px 0px 0px' }));
@@ -895,7 +915,13 @@ export function buildLarkCard(input: LarkCardInput = {}) {
         ...actionButtons.map(button => ({ tag: 'column', width: 'auto', vertical_align: 'center', elements: [button] }))
       ]
     }] : taskSummary;
-    return [...taskHeader, primaryStatus, ...otherElements, ...finals];
+    const alreadyMentionsTarget = mentionOpenId
+      ? cardHasLarkMention({ body: { elements: [...otherElements, ...finals] } })
+      : false;
+    const mentionElement = mentionOpenId && !alreadyMentionsTarget
+      ? buildLarkMentionElement(mentionOpenId, { margin: '0px 0px 2px 0px' })
+      : undefined;
+    return [...taskHeader, ...(mentionElement ? [mentionElement] : []), primaryStatus, ...otherElements, ...finals];
   };
   // 终态摘要优先取已降级的 final_output 元素文本；没有时（如纯状态卡片）回落到降级后的 markdown 正文。
   const finalRaw = sourceMainElements.find(element => element.element_id === 'final_output')?.content;
@@ -1025,6 +1051,7 @@ export type LarkChoiceCardInput = {
   title: string;
   markdown: string;
   sourceBadge?: LarkCardSourceBadge;
+  mentionOpenId?: string;
   buttons: Array<{
     action: string;
     label: string;
@@ -1036,6 +1063,7 @@ export type LarkChoiceCardInput = {
 /** 卡片 2.0 的纯正文 + 按钮卡片；单独导出，便于用飞书 CardKit 做结构校验。 */
 export function buildChoiceCard(input: LarkChoiceCardInput) {
   const badgeEl = input.sourceBadge ? buildLarkSourceBadgeElement(input.sourceBadge, { margin: '0px' }) : undefined;
+  const mentionEl = buildLarkMentionElement(input.mentionOpenId, { margin: '0px' });
   const summaryBadge = input.sourceBadge?.label?.trim() ? `[${input.sourceBadge.label.trim()}] ` : '';
   return {
     schema: '2.0',
@@ -1043,7 +1071,8 @@ export function buildChoiceCard(input: LarkChoiceCardInput) {
     header: buildLarkCompactCardHeader({ template: 'blue', title: input.title }),
     body: buildLarkCompactCardBody([
       ...(badgeEl ? [badgeEl] : []),
-      { tag: 'markdown', content: input.markdown, text_size: 'normal_v2', margin: badgeEl ? '2px 0px 0px 0px' : '0px' },
+      ...(mentionEl ? [mentionEl] : []),
+      { tag: 'markdown', content: input.markdown, text_size: 'normal_v2', margin: badgeEl || mentionEl ? '2px 0px 0px 0px' : '0px' },
       // 卡片 2.0 没有 1.0 的 action 容器；按钮必须直接放进 body 或 column_set。
       // 之前套了 action 容器，飞书返回 230099「Failed to create card content」，询问卡片全部发不出去。
       ...(input.buttons.length ? [{
@@ -1068,14 +1097,16 @@ export function buildChoiceCard(input: LarkChoiceCardInput) {
 }
 
 /** 轻量选择卡片的锁定结果态（同步回调返回与异步 PATCH 兜底共用）。 */
-export function buildChoiceResolvedCard(input: { text: string; sourceBadge?: LarkCardSourceBadge }): Record<string, unknown> {
+export function buildChoiceResolvedCard(input: { text: string; sourceBadge?: LarkCardSourceBadge; mentionOpenId?: string }): Record<string, unknown> {
   const badgeEl = input.sourceBadge ? buildLarkSourceBadgeElement(input.sourceBadge, { margin: '0px' }) : undefined;
+  const mentionEl = buildLarkMentionElement(input.mentionOpenId, { margin: '0px' });
   return {
     schema: '2.0',
     config: { update_multi: true },
     body: buildLarkCompactCardBody([
       ...(badgeEl ? [badgeEl] : []),
-      { tag: 'markdown', content: input.text, text_size: 'normal_v2', margin: badgeEl ? '2px 0px 0px 0px' : '0px' }
+      ...(mentionEl ? [mentionEl] : []),
+      { tag: 'markdown', content: input.text, text_size: 'normal_v2', margin: badgeEl || mentionEl ? '2px 0px 0px 0px' : '0px' }
     ])
   };
 }
@@ -1184,11 +1215,12 @@ export class LarkCardService {
   }
 
   /** 选择完成后把询问卡片改成结果态，避免用户重复点击。 */
-  async updateChoiceCard(input: { messageId: string; text: string; sourceBadge?: LarkCardSourceBadge }): Promise<LarkMessageResult> {
+  async updateChoiceCard(input: { messageId: string; text: string; sourceBadge?: LarkCardSourceBadge; mentionOpenId?: string }): Promise<LarkMessageResult> {
     const messageId = required(input.messageId, 'messageId');
     const card = buildChoiceResolvedCard({
       text: input.text,
-      ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {})
+      ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
+      ...(input.mentionOpenId ? { mentionOpenId: input.mentionOpenId } : {})
     });
     const payload = await this.request(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
       method: 'PATCH',
@@ -1204,6 +1236,7 @@ export class LarkCardService {
     receiveIdType?: LarkReceiveIdType;
     card: Record<string, unknown>;
     sourceBadge?: LarkCardSourceBadge;
+    mentionOpenId?: string;
     idempotencyKey?: string;
   }): Promise<LarkMessageResult> {
     if (input.chatId && input.receiveId) {
@@ -1216,7 +1249,8 @@ export class LarkCardService {
     const receiveId = required(chatId ?? input.receiveId ?? this.config.defaultReceiveId, 'chatId or receiveId');
     const resolvedType = receiveIdType(chatId ? 'chat_id' : input.receiveIdType ?? this.config.defaultReceiveIdType);
     const idempotencyKey = input.idempotencyKey?.trim().slice(0, 50);
-    const card = input.sourceBadge ? withLarkCardSourceBadge(input.card, input.sourceBadge) : input.card;
+    const withBadge = input.sourceBadge ? withLarkCardSourceBadge(input.card, input.sourceBadge) : input.card;
+    const card = input.mentionOpenId ? withLarkCardMention(withBadge, input.mentionOpenId) : withBadge;
     const payload = await this.request(`/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(resolvedType)}`, {
       body: {
         receive_id: receiveId,
@@ -1237,6 +1271,7 @@ export class LarkCardService {
     messageId: string;
     card: Record<string, unknown>;
     sourceBadge?: LarkCardSourceBadge;
+    mentionOpenId?: string;
     replyInThread?: boolean;
     idempotencyKey?: string;
   }): Promise<LarkMessageResult> {
@@ -1245,7 +1280,8 @@ export class LarkCardService {
       throw new LarkServiceError('INVALID_MESSAGE_ID', 'messageId must be an om_* message ID, not an omt_* thread ID', 400);
     }
     const idempotencyKey = input.idempotencyKey?.trim().slice(0, 50);
-    const card = input.sourceBadge ? withLarkCardSourceBadge(input.card, input.sourceBadge) : input.card;
+    const withBadge = input.sourceBadge ? withLarkCardSourceBadge(input.card, input.sourceBadge) : input.card;
+    const card = input.mentionOpenId ? withLarkCardMention(withBadge, input.mentionOpenId) : withBadge;
     const payload = await this.request(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
       body: {
         msg_type: 'interactive',
@@ -1262,9 +1298,10 @@ export class LarkCardService {
   }
 
   /** 原地更新已发送的自定义 Schema 2.0 交互卡片（如切换为「✅ 已回答」锁定态）。 */
-  async updateInteractiveCard(input: { messageId: string; card: Record<string, unknown>; sourceBadge?: LarkCardSourceBadge }): Promise<LarkMessageResult> {
+  async updateInteractiveCard(input: { messageId: string; card: Record<string, unknown>; sourceBadge?: LarkCardSourceBadge; mentionOpenId?: string }): Promise<LarkMessageResult> {
     const messageId = required(input.messageId, 'messageId');
-    const card = input.sourceBadge ? withLarkCardSourceBadge(input.card, input.sourceBadge) : input.card;
+    const withBadge = input.sourceBadge ? withLarkCardSourceBadge(input.card, input.sourceBadge) : input.card;
+    const card = input.mentionOpenId ? withLarkCardMention(withBadge, input.mentionOpenId) : withBadge;
     const payload = await this.request(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}`, {
       method: 'PATCH',
       body: { content: JSON.stringify(card) }
@@ -1287,6 +1324,7 @@ export class LarkCardService {
     actionUrl?: string;
     actionLabel?: string;
     sourceBadge?: LarkCardSourceBadge;
+    mentionOpenId?: string;
     locale?: Locale;
     idempotencyKey?: string;
     webBaseUrl?: string;
@@ -1298,13 +1336,15 @@ export class LarkCardService {
     const locale = input.locale ?? getActiveServerLocale();
     const resolvedBadge = input.sourceBadge ?? buildLarkNotificationSourceBadge(undefined, locale);
     const badgeEl = buildLarkSourceBadgeElement(resolvedBadge, { margin: '0px' });
+    const mentionEl = buildLarkMentionElement(input.mentionOpenId, { margin: '0px' });
     const runningTasksEl = buildLarkRunningTasksElement(input.runningTasks, {
       webBaseUrl: input.webBaseUrl,
       locale
     });
     const elements: Array<Record<string, unknown>> = [
       ...(badgeEl ? [badgeEl] : []),
-      { tag: 'markdown', content: degradeRichMarkdownForLark(input.markdown, locale), text_align: 'left', text_size: 'normal_v2', margin: badgeEl ? '2px 0px 0px 0px' : '0px' },
+      ...(mentionEl ? [mentionEl] : []),
+      { tag: 'markdown', content: degradeRichMarkdownForLark(input.markdown, locale), text_align: 'left', text_size: 'normal_v2', margin: badgeEl || mentionEl ? '2px 0px 0px 0px' : '0px' },
       ...(runningTasksEl ? [runningTasksEl] : [])
     ];
     if (input.actionUrl) {
