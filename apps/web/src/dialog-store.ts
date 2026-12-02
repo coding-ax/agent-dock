@@ -9,9 +9,10 @@ export interface AppDialogState {
   sessionId?: string;
   /** 导出 Trace 等弹窗可直接锁定某轮任务 ID。 */
   taskId?: string;
-  /** 统一设置中心目标主分类与子 Tab（用于跨入口深链跳转）。 */
+  /** 统一设置中心目标一级分类、区块锚点或兼容历史子 Tab（用于跨入口深链跳转）。 */
   settingsCategory?: string;
   settingsSubTab?: string;
+  settingsSection?: string;
 }
 
 /**
@@ -35,7 +36,7 @@ const getSnapshot = () => active;
 
 export function openAppDialog(
   kind: AppDialogKind,
-  options?: { sessionId?: string; taskId?: string; settingsCategory?: string; settingsSubTab?: string }
+  options?: { sessionId?: string; taskId?: string; settingsCategory?: string; settingsSubTab?: string; settingsSection?: string }
 ) {
   if (
     active?.kind === kind
@@ -43,6 +44,7 @@ export function openAppDialog(
     && active.taskId === options?.taskId
     && active.settingsCategory === options?.settingsCategory
     && active.settingsSubTab === options?.settingsSubTab
+    && active.settingsSection === options?.settingsSection
   ) return;
   // 每次打开都换新对象；订阅者用 useSyncExternalStore，引用变化即重渲染。
   active = {
@@ -50,7 +52,8 @@ export function openAppDialog(
     ...(options?.sessionId ? { sessionId: options.sessionId } : {}),
     ...(options?.taskId ? { taskId: options.taskId } : {}),
     ...(options?.settingsCategory ? { settingsCategory: options.settingsCategory } : {}),
-    ...(options?.settingsSubTab ? { settingsSubTab: options.settingsSubTab } : {})
+    ...(options?.settingsSubTab ? { settingsSubTab: options.settingsSubTab } : {}),
+    ...(options?.settingsSection ? { settingsSection: options.settingsSection } : {})
   };
   for (const listener of listeners) listener();
 }

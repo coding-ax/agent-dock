@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { localizeThemeDisplay } from '@agent-dock/agent-dock-shared';
 import {
@@ -17,6 +17,7 @@ import {
   Palette,
   PawPrint,
   Plug,
+  Power,
   Puzzle,
   Regex,
   RotateCcw,
@@ -25,6 +26,7 @@ import {
   SlidersHorizontal,
   Smartphone,
   Sparkles,
+  UserRound,
   X
 } from 'lucide-react';
 import { api, type Agent, type Session, type TaskRecoveryMode } from '../api';
@@ -56,25 +58,33 @@ import {
   resolveServerUpdateBadge,
   SELF_UPDATE_QUERY_KEY,
   SELF_UPDATE_REFETCH_INTERVAL_MS,
-  useSelfUpdateClientState
+  useSelfUpdateClientState,
+  type UpdateBadgeState
 } from '../self-update-progress';
 import { useActiveTheme, useThemesState } from '../theme';
 import { useModalFocusTrap } from '../useModalFocusTrap';
 import {
   getSettingsCategories,
   getSettingsCategoryMap,
+  getSettingsGroups,
   getSuggestedSearchTags,
   normalizeSettingsTarget,
   searchSettingsItems,
+  type LegacySettingsCategoryId,
   type SettingsCategoryId,
   type SettingsQuickActionId,
   type SettingsSearchItem,
+  type SettingsSectionId,
   type SettingsSubTab
 } from './settings-registry';
 
 export interface SettingsCenterDialogProps {
-  initialCategory?: SettingsCategoryId;
-  initialSubTab?: SettingsSubTab;
+  initialCategory?: SettingsCategoryId | LegacySettingsCategoryId | string;
+  initialSection?: SettingsSectionId;
+  /** 兼容历史外部调用传入的二级 Tab key，自动映射到单层扁平分类与平铺区块。 */
+  initialSubTab?: SettingsSubTab | string;
+  /** 兼容历史外部调用传入的 initialTab key。 */
+  initialTab?: SettingsCategoryId | SettingsSubTab | string;
   webDenied: boolean;
   agents: Agent[];
   sessions: Session[];
@@ -97,9 +107,15 @@ type SettingsIconComponent = ComponentType<{ size?: number; className?: string }
 
 const CATEGORY_ICON: Record<SettingsCategoryId, SettingsIconComponent> = {
   general: SlidersHorizontal,
-  agent: Bot,
+  'theme-studio': Palette,
+  'models-engines': Cpu,
+  agents: Bot,
+  capabilities: Puzzle,
   automation: PawPrint,
+  schedules: AlarmClock,
   lark: LarkIcon,
+  'lark-regex': Regex,
+  'lark-avatar': UserRound,
   notifications: Bell
 };
 
@@ -109,7 +125,7 @@ function searchItemIcon(item: SettingsSearchItem): SettingsIconComponent {
     case 'appearance-mode': return SlidersHorizontal;
     case 'theme-studio': return Palette;
     case 'autostart':
-    case 'keep-awake': return SlidersHorizontal;
+    case 'keep-awake': return Power;
     case 'pwa-install': return MonitorDown;
     case 'version-update': return Sparkles;
     case 'usage-dashboard': return BarChart3;
@@ -126,39 +142,75 @@ function searchItemIcon(item: SettingsSearchItem): SettingsIconComponent {
     case 'task-recovery': return RotateCcw;
     case 'lark-bots': return LarkIcon;
     case 'lark-regex': return Regex;
-    case 'lark-avatar': return Bot;
+    case 'lark-avatar': return UserRound;
     case 'notifications': return Bell;
     default: return Settings;
   }
 }
 
-function subTabIcon(subTab: SettingsSubTab): SettingsIconComponent {
-  switch (subTab) {
-    case 'overview': return SlidersHorizontal;
-    case 'theme-studio': return Palette;
-    case 'llm': return Plug;
-    case 'agents': return Bot;
-    case 'engines': return Cpu;
-    case 'side-chat': return MessagesSquare;
-    case 'output-plugins': return Puzzle;
-    case 'schedules': return AlarmClock;
-    case 'assistant': return PawPrint;
-    case 'task-recovery': return RotateCcw;
-    case 'bots': return LarkIcon;
-    case 'regex': return Regex;
-    case 'avatar': return Bot;
-    default: return Settings;
-  }
+/** 统一平铺区块外壳：精致小节标题、轻量图标、状态徽标与锚点高亮。 */
+function SettingsFlatSection({
+  sectionId,
+  title,
+  description,
+  icon: Icon,
+  badge,
+  divided = false,
+  highlighted = false,
+  testId,
+  children
+}: {
+  sectionId: SettingsSectionId;
+  title: string;
+  description?: string;
+  icon?: SettingsIconComponent;
+  badge?: ReactNode;
+  divided?: boolean;
+  highlighted?: boolean;
+  testId?: string;
+  children: ReactNode;
+}) {
+  return (
+    <section
+      data-settings-section={sectionId}
+      data-testid={testId}
+      className={`scroll-mt-4 ${divided ? 'border-t border-zinc-200/75 pt-6' : ''}`}
+    >
+      <div className="mb-2.5 flex items-start justify-between gap-2 px-0.5">
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2">
+            {Icon && <Icon size={14} className="shrink-0 text-accent"/>}
+            <h4 className="text-[13.5px] font-semibold tracking-[-.01em] text-zinc-900">{title}</h4>
+            {badge}
+          </div>
+          {description && (
+            <p className="mt-0.5 text-[12px] leading-[1.45] text-zinc-500">{description}</p>
+          )}
+        </div>
+      </div>
+      <div
+        className={`rounded-2xl transition-shadow duration-300 ${
+          highlighted ? 'ring-2 ring-accent/35 ring-offset-2 ring-offset-white' : ''
+        }`}
+      >
+        {children}
+      </div>
+    </section>
+  );
 }
 
-function GeneralOverviewPanel({
+function GeneralFlatPanel({
   webDenied,
   archivedCount,
+  updateBadge,
+  highlightedSection,
   onOpenThemeStudio,
   onQuickAction
 }: {
   webDenied: boolean;
   archivedCount: number;
+  updateBadge: UpdateBadgeState | null;
+  highlightedSection: SettingsSectionId | null;
   onOpenThemeStudio(): void;
   onQuickAction(action: SettingsQuickActionId): void;
 }) {
@@ -215,19 +267,109 @@ function GeneralOverviewPanel({
 
   const resolvedLocaleLabel = locale === 'en-US' ? t('locale.resolved.en-US') : t('locale.resolved.zh-CN');
 
+  const versionBadge = updateBadge === 'available' ? (
+    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700">
+      <span className="h-1.5 w-1.5 rounded-full bg-emerald-500 ui-status-pulse"/>
+      {t('settings.menu.updateAvailable')}
+    </span>
+  ) : updateBadge === 'updating' ? (
+    <span className="inline-flex items-center gap-1 rounded-full border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[10.5px] font-medium text-zinc-600">
+      <Spinner size={10} label={t('settings.menu.updatingAria')} className="text-zinc-500"/>
+      {t('settings.menu.updating')}
+    </span>
+  ) : null;
+
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-5">
-      <div className="mx-auto max-w-2xl space-y-4">
-        {/* 1. 语言与地区 / Language & Region */}
-        <section className="overflow-hidden rounded-2xl border border-zinc-200 bg-white" data-testid="settings-language-section">
-          <div className="border-b border-zinc-100 px-4 py-3">
-            <h3 className="flex items-center gap-1.5 text-[13.5px] font-semibold text-zinc-900">
-              <Globe size={14} className="shrink-0 text-accent"/>
-              <span>{t('locale.section.title')}</span>
-            </h3>
-            <p className="mt-0.5 text-[12px] text-zinc-500">{t('locale.section.subtitle')}</p>
+    <div className="mx-auto max-w-3xl space-y-5">
+      {/* 1. 系统与电源（开机自启 / 永不休眠 / 屏幕常亮 — 首屏最醒目位置） */}
+      {showPowerSection && (
+        <SettingsFlatSection
+          sectionId="power"
+          testId="settings-power-section"
+          icon={Power}
+          title={t('settings.general.power.title')}
+          description={t('settings.general.power.desc')}
+          highlighted={highlightedSection === 'power'}
+        >
+          <div className="overflow-hidden rounded-2xl border border-zinc-200 bg-white">
+            <div className="divide-y divide-zinc-100 px-4 py-1 text-[12px] text-zinc-700">
+              <AutostartToggle enabled={!webDenied}/>
+              <KeepAwakeToggle enabled={!webDenied}/>
+            </div>
           </div>
-          <div className="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+        </SettingsFlatSection>
+      )}
+
+      {/* 2. 版本与更新 + 应用安装（首屏直见，不再深藏） */}
+      <SettingsFlatSection
+        sectionId="app"
+        testId="settings-app-version-section"
+        icon={Sparkles}
+        title={t('settings.general.app.title')}
+        description={t('settings.general.app.desc')}
+        badge={versionBadge}
+        highlighted={highlightedSection === 'app'}
+      >
+        <div className="overflow-hidden rounded-2xl border border-zinc-200 bg-white divide-y divide-zinc-100">
+          <div className="px-4 py-3 text-[12px] text-zinc-500 empty:hidden">
+            <SelfUpdateNotice enabled={!webDenied}/>
+          </div>
+
+          {showPwaRow && (
+            <div className="px-4 py-3" data-testid="settings-pwa-install-row">
+              <div className="flex items-center justify-between gap-3">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-zinc-200 bg-zinc-50 text-zinc-600">
+                    {pwa.installing
+                      ? <Spinner size={14} label={L('正在打开安装弹窗', 'Opening install prompt')} className="text-zinc-500"/>
+                      : <MonitorDown size={15}/>}
+                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[13px] font-medium text-zinc-900">
+                        {pwa.installing ? L('等待确认安装…', 'Waiting for install confirmation…') : t('settings.general.app.pwaTitle')}
+                      </span>
+                      {pwa.canPrompt && (
+                        <span className="shrink-0 whitespace-nowrap rounded bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-500">
+                          PWA
+                        </span>
+                      )}
+                    </div>
+                    <div className="mt-0.5 truncate text-[12px] text-zinc-500">{t('settings.general.app.pwaDesc')}</div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  disabled={pwa.installing}
+                  onClick={() => void handlePwaInstall()}
+                  className="ui-press h-8 shrink-0 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-3 text-[12px] font-medium text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+                >
+                  {pwa.canPrompt ? t('settings.general.app.pwaInstallBtn') : showPwaGuide ? t('settings.general.app.pwaGuideHide') : t('settings.general.app.pwaGuideBtn')}
+                </button>
+              </div>
+              {showPwaGuide && !pwa.canPrompt && Boolean(pwa.manualHint) && (
+                <div className="mt-2.5 rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-[12px] leading-5 text-zinc-600">
+                  {pwa.manualHint}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </SettingsFlatSection>
+
+      {/* 3. 语言与外观（合并语言、深浅模式与主题工坊快捷入口为一张紧凑卡片） */}
+      <SettingsFlatSection
+        sectionId="appearance"
+        icon={Globe}
+        title={t('settings.section.langAppearance.title')}
+        description={t('settings.section.langAppearance.desc')}
+        highlighted={highlightedSection === 'appearance'}
+      >
+        <div className="overflow-hidden rounded-2xl border border-zinc-200 bg-white divide-y divide-zinc-100">
+          <div
+            data-testid="settings-language-section"
+            className="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+          >
             <div className="min-w-0">
               <div className="text-[13px] font-medium text-zinc-900">{t('locale.row.title')}</div>
               <div className="mt-0.5 text-[12px] text-zinc-500">
@@ -240,132 +382,61 @@ function GeneralOverviewPanel({
               <LanguageSegmented/>
             </div>
           </div>
-        </section>
 
-        {/* 2. 外观与主题 */}
-        <section className="overflow-hidden rounded-2xl border border-zinc-200 bg-white">
-          <div className="border-b border-zinc-100 px-4 py-3">
-            <h3 className="text-[13.5px] font-semibold text-zinc-900">{t('settings.general.appearance.title')}</h3>
-            <p className="mt-0.5 text-[12px] text-zinc-500">{t('settings.general.appearance.desc')}</p>
+          <div className="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="min-w-0">
+              <div className="text-[13px] font-medium text-zinc-900">{t('settings.general.appearance.modeLabel')}</div>
+              <div className="mt-0.5 text-[12px] text-zinc-500">{t('settings.general.appearance.modeDesc')}</div>
+            </div>
+            <div className="w-full sm:w-[244px] sm:shrink-0">
+              <ThemeSegmented/>
+            </div>
           </div>
-          <div className="divide-y divide-zinc-100">
-            <div className="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+
+          <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 items-center gap-3">
+              <div className="flex shrink-0 items-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 p-1.5" aria-hidden="true">
+                <span className="h-4 w-4 rounded-md ring-1 ring-zinc-300/80" style={{ backgroundColor: activeTheme.tokens.bgCanvas }}/>
+                <span className="h-4 w-4 rounded-md ring-1 ring-zinc-300/80" style={{ backgroundColor: activeTheme.tokens.bgSidebar }}/>
+                <span className="h-4 w-4 rounded-md ring-1 ring-zinc-300/80" style={{ backgroundColor: activeTheme.tokens.accent }}/>
+              </div>
               <div className="min-w-0">
-                <div className="text-[13px] font-medium text-zinc-900">{t('settings.general.appearance.modeLabel')}</div>
-                <div className="mt-0.5 text-[12px] text-zinc-500">{t('settings.general.appearance.modeDesc')}</div>
-              </div>
-              <div className="w-full sm:w-[244px] sm:shrink-0">
-                <ThemeSegmented/>
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="flex min-w-0 items-center gap-3">
-                <div className="flex shrink-0 items-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 p-1.5" aria-hidden="true">
-                  <span className="h-4 w-4 rounded-md ring-1 ring-zinc-300/80" style={{ backgroundColor: activeTheme.tokens.bgCanvas }}/>
-                  <span className="h-4 w-4 rounded-md ring-1 ring-zinc-300/80" style={{ backgroundColor: activeTheme.tokens.bgSidebar }}/>
-                  <span className="h-4 w-4 rounded-md ring-1 ring-zinc-300/80" style={{ backgroundColor: activeTheme.tokens.accent }}/>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span className="truncate text-[13px] font-medium text-zinc-900">{localizedActiveTheme.name}</span>
+                  <span className="rounded-full border border-zinc-200 bg-zinc-50 px-1.5 py-px text-[10.5px] tabular-nums text-zinc-500">
+                    {t('settings.general.appearance.themeCount', { count: themes.length })}
+                  </span>
                 </div>
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="truncate text-[13px] font-medium text-zinc-900">{localizedActiveTheme.name}</span>
-                    <span className="rounded-full border border-zinc-200 bg-zinc-50 px-1.5 py-px text-[10.5px] tabular-nums text-zinc-500">
-                      {t('settings.general.appearance.themeCount', { count: themes.length })}
-                    </span>
-                  </div>
-                  <div className="mt-0.5 text-[12px] leading-[1.45] text-zinc-500">
-                    {t('settings.general.appearance.studioDesc')}
-                  </div>
+                <div className="mt-0.5 text-[12px] leading-[1.45] text-zinc-500">
+                  {t('settings.general.appearance.studioDesc')}
                 </div>
               </div>
-              <button
-                type="button"
-                data-testid="settings-open-theme-studio"
-                onClick={onOpenThemeStudio}
-                className="ui-press inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-3 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900"
-              >
-                <Palette size={13} className="text-accent"/>
-                <span>{t('settings.general.appearance.openStudio')}</span>
-                <ChevronRight size={13} className="text-zinc-400"/>
-              </button>
             </div>
+            <button
+              type="button"
+              data-testid="settings-open-theme-studio"
+              onClick={onOpenThemeStudio}
+              className="ui-press inline-flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-3 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900"
+            >
+              <Palette size={13} className="text-accent"/>
+              <span>{t('settings.general.appearance.openStudio')}</span>
+              <ChevronRight size={13} className="text-zinc-400"/>
+            </button>
           </div>
-        </section>
+        </div>
+      </SettingsFlatSection>
 
-        {/* 3. 系统与电源（仅在支持开机自启或防休眠的平台展示） */}
-        {showPowerSection && (
-          <section className="overflow-hidden rounded-2xl border border-zinc-200 bg-white" data-testid="settings-power-section">
-            <div className="border-b border-zinc-100 px-4 py-3">
-              <h3 className="text-[13.5px] font-semibold text-zinc-900">{t('settings.general.power.title')}</h3>
-              <p className="mt-0.5 text-[12px] text-zinc-500">{t('settings.general.power.desc')}</p>
-            </div>
-            <div className="divide-y divide-zinc-100 px-4 py-1 text-[12px] text-zinc-700">
-              <AutostartToggle enabled={!webDenied}/>
-              <KeepAwakeToggle enabled={!webDenied}/>
-            </div>
-          </section>
-        )}
-
-        {/* 4. 应用安装与版本 */}
-        <section className="overflow-hidden rounded-2xl border border-zinc-200 bg-white" data-testid="settings-app-version-section">
-          <div className="border-b border-zinc-100 px-4 py-3">
-            <h3 className="text-[13.5px] font-semibold text-zinc-900">{t('settings.general.app.title')}</h3>
-            <p className="mt-0.5 text-[12px] text-zinc-500">{t('settings.general.app.desc')}</p>
-          </div>
-          <div className="divide-y divide-zinc-100">
-            {showPwaRow && (
-              <div className="px-4 py-3" data-testid="settings-pwa-install-row">
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-zinc-200 bg-zinc-50 text-zinc-600">
-                      {pwa.installing
-                        ? <Spinner size={14} label={L('正在打开安装弹窗', 'Opening install prompt')} className="text-zinc-500"/>
-                        : <MonitorDown size={15}/>}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="truncate text-[13px] font-medium text-zinc-900">
-                          {pwa.installing ? L('等待确认安装…', 'Waiting for install confirmation…') : t('settings.general.app.pwaTitle')}
-                        </span>
-                        {pwa.canPrompt && (
-                          <span className="shrink-0 whitespace-nowrap rounded bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-500">
-                            PWA
-                          </span>
-                        )}
-                      </div>
-                      <div className="mt-0.5 truncate text-[12px] text-zinc-500">{t('settings.general.app.pwaDesc')}</div>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    disabled={pwa.installing}
-                    onClick={() => void handlePwaInstall()}
-                    className="ui-press h-8 shrink-0 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-3 text-[12px] font-medium text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
-                  >
-                    {pwa.canPrompt ? t('settings.general.app.pwaInstallBtn') : showPwaGuide ? t('settings.general.app.pwaGuideHide') : t('settings.general.app.pwaGuideBtn')}
-                  </button>
-                </div>
-                {showPwaGuide && !pwa.canPrompt && Boolean(pwa.manualHint) && (
-                  <div className="mt-2.5 rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2 text-[12px] leading-5 text-zinc-600">
-                    {pwa.manualHint}
-                  </div>
-                )}
-              </div>
-            )}
-
-            <div className="px-4 py-3 text-[12px] text-zinc-500 empty:hidden">
-              <SelfUpdateNotice enabled={!webDenied}/>
-            </div>
-          </div>
-        </section>
-
-        {/* 5. 工作区与数据工具 */}
-        <section className="overflow-hidden rounded-2xl border border-zinc-200 bg-white" data-testid="settings-workspace-tools">
-          <div className="border-b border-zinc-100 px-4 py-3">
-            <h3 className="text-[13.5px] font-semibold text-zinc-900">{t('settings.general.tools.title')}</h3>
-            <p className="mt-0.5 text-[12px] text-zinc-500">{t('settings.general.tools.desc')}</p>
-          </div>
-          <div className="grid grid-cols-1 gap-2.5 p-3.5 sm:grid-cols-2">
+      {/* 4. 工作区与数据工具 */}
+      <SettingsFlatSection
+        sectionId="tools"
+        testId="settings-workspace-tools"
+        icon={FolderOpen}
+        title={t('settings.general.tools.title')}
+        description={t('settings.general.tools.desc')}
+        highlighted={highlightedSection === 'tools'}
+      >
+        <div className="overflow-hidden rounded-2xl border border-zinc-200 bg-white p-3.5">
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {quickTools.map(tool => {
               const Icon = tool.icon;
               return (
@@ -395,20 +466,24 @@ function GeneralOverviewPanel({
               );
             })}
           </div>
-        </section>
-      </div>
+        </div>
+      </SettingsFlatSection>
     </div>
   );
 }
 
 /**
- * AgentDock 统一设置中心（方案 A）：
- * 左侧 5 大类导航 + 顶部即时搜索过滤 + 右侧内嵌面板；
- * 桌面（1440×900）与平板横屏（1280×800）采用左右分栏，移动端（390×844）自适应顶部横向分类 Tabs，零横向溢出。
+ * AgentDock 统一设置中心（扁平单层平铺版）：
+ * - 彻底移除「一级导航 + 二级 Tab」嵌套结构；
+ * - 桌面端左侧按 4 个轻量分组标题陈列 11 个单层平级分类，一键直达；
+ * - 移动端自适应单层横向紧凑分类栏，390px 零横向溢出；
+ * - 右侧将所属配置模块按精致小节标题与分隔线直接垂直平铺展示，支持跨分类搜索与历史深链锚点平滑滚动。
  */
 export function SettingsCenterDialog({
-  initialCategory = 'general',
+  initialCategory,
+  initialSection,
   initialSubTab,
+  initialTab,
   webDenied,
   agents,
   sessions,
@@ -430,23 +505,25 @@ export function SettingsCenterDialog({
   const t = useT();
   const L = useBi();
   const categories = useMemo(() => getSettingsCategories(locale), [locale]);
+  const groups = useMemo(() => getSettingsGroups(locale), [locale]);
   const categoryMap = useMemo(() => getSettingsCategoryMap(locale), [locale]);
   const suggestedTags = useMemo(() => getSuggestedSearchTags(locale), [locale]);
-  const initialTarget = normalizeSettingsTarget(initialCategory, initialSubTab);
+
+  const initialTarget = normalizeSettingsTarget(
+    initialCategory ?? initialTab ?? 'general',
+    initialSection ?? initialSubTab
+  );
   const [category, setCategory] = useState<SettingsCategoryId>(initialTarget.category);
-  const [subTabByCategory, setSubTabByCategory] = useState<Record<SettingsCategoryId, SettingsSubTab>>({
-    general: initialTarget.category === 'general' ? initialTarget.subTab : 'overview',
-    agent: initialTarget.category === 'agent' ? initialTarget.subTab : 'llm',
-    automation: initialTarget.category === 'automation' ? initialTarget.subTab : 'assistant',
-    lark: initialTarget.category === 'lark' ? initialTarget.subTab : 'bots',
-    notifications: 'main'
-  });
+  const [scrollRequest, setScrollRequest] = useState<{ section: SettingsSectionId; nonce: number } | null>(
+    initialTarget.section ? { section: initialTarget.section, nonce: 1 } : null
+  );
+  const [highlightedSection, setHighlightedSection] = useState<SettingsSectionId | null>(null);
   const [searchQuery, setSearchQuery] = useState('');
   const [activeResultIdx, setActiveResultIdx] = useState(0);
 
   const panelRef = useRef<HTMLDivElement>(null);
+  const contentScrollRef = useRef<HTMLDivElement>(null);
   const mobileTabsRef = useRef<HTMLDivElement>(null);
-  const subTabsRef = useRef<HTMLDivElement>(null);
   const activeTheme = useActiveTheme();
   const companion = useCompanion();
   const desktopUpdate = useDesktopUpdate();
@@ -465,13 +542,47 @@ export function SettingsCenterDialog({
     : resolveServerUpdateBadge(updateQuery.data, selfUpdateClient);
   const showPwaInstall = !desktopUpdate.api && pwa.visible;
 
-  // 同步外部深链切换（如通知设置中点击「前往飞书设置」或其他组件打开特定设置子项）
+  // 同步外部深链切换（如点击飞书快捷入口、通知页「前往飞书设置」、或外部传入历史二级 tab）
   useEffect(() => {
-    const next = normalizeSettingsTarget(initialCategory, initialSubTab);
+    const next = normalizeSettingsTarget(
+      initialCategory ?? initialTab ?? 'general',
+      initialSection ?? initialSubTab
+    );
     setCategory(next.category);
-    setSubTabByCategory(prev => ({ ...prev, [next.category]: next.subTab }));
     setSearchQuery('');
-  }, [initialCategory, initialSubTab]);
+    if (next.section) {
+      setScrollRequest(prev => ({ section: next.section!, nonce: (prev?.nonce ?? 0) + 1 }));
+    } else {
+      setScrollRequest(null);
+    }
+  }, [initialCategory, initialSection, initialSubTab, initialTab]);
+
+  // 定位到指定平铺区块并给予短暂高亮反馈
+  useEffect(() => {
+    if (!scrollRequest) return;
+    let highlightTimer: number | undefined;
+    const raf = window.requestAnimationFrame(() => {
+      const targetEl = panelRef.current?.querySelector<HTMLElement>(`[data-settings-section="${scrollRequest.section}"]`);
+      if (targetEl) {
+        targetEl.scrollIntoView?.({ behavior: 'smooth', block: 'start' });
+        setHighlightedSection(scrollRequest.section);
+        highlightTimer = window.setTimeout(() => {
+          setHighlightedSection(current => (current === scrollRequest.section ? null : current));
+        }, 1_400);
+      }
+    });
+    return () => {
+      window.cancelAnimationFrame(raf);
+      if (highlightTimer !== undefined) window.clearTimeout(highlightTimer);
+    };
+  }, [category, scrollRequest]);
+
+  // 切换分类且未指定区块锚点时回到顶部
+  useEffect(() => {
+    if (!scrollRequest && contentScrollRef.current) {
+      contentScrollRef.current.scrollTop = 0;
+    }
+  }, [category, scrollRequest]);
 
   useModalFocusTrap({
     panel: panelRef,
@@ -486,11 +597,15 @@ export function SettingsCenterDialog({
     }
   });
 
-  const navigate = (nextCategory: SettingsCategoryId, nextSubTab?: SettingsSubTab) => {
-    const normalized = normalizeSettingsTarget(nextCategory, nextSubTab ?? subTabByCategory[nextCategory]);
-    setCategory(normalized.category);
-    setSubTabByCategory(prev => ({ ...prev, [normalized.category]: normalized.subTab }));
+  const navigate = (nextCategory: SettingsCategoryId, nextSection?: SettingsSectionId) => {
+    setCategory(nextCategory);
     setSearchQuery('');
+    if (nextSection) {
+      setScrollRequest(prev => ({ section: nextSection, nonce: (prev?.nonce ?? 0) + 1 }));
+    } else {
+      setScrollRequest(null);
+      setHighlightedSection(null);
+    }
   };
 
   const triggerQuickAction = (action: SettingsQuickActionId) => {
@@ -511,13 +626,11 @@ export function SettingsCenterDialog({
     setActiveResultIdx(0);
   }, [searchQuery]);
 
-  // 移动端切换分类或经由搜索跳转时，自动将当前激活的分类/子 Tab 滚入可视区，避免选中项卡在边缘
+  // 移动端切换分类或经由搜索跳转时，自动将当前激活的分类滚入可视区
   useEffect(() => {
     const activeMobileTab = mobileTabsRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
     activeMobileTab?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
-    const activeSub = subTabsRef.current?.querySelector<HTMLElement>('[aria-selected="true"]');
-    activeSub?.scrollIntoView?.({ inline: 'nearest', block: 'nearest' });
-  }, [category, subTabByCategory]);
+  }, [category]);
 
   const handleSelectSearchItem = (item: SettingsSearchItem) => {
     if (item.quickAction) {
@@ -525,7 +638,7 @@ export function SettingsCenterDialog({
       triggerQuickAction(item.quickAction);
       return;
     }
-    navigate(item.category, item.subTab);
+    navigate(item.category, item.section);
   };
 
   const handleSearchKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
@@ -550,12 +663,9 @@ export function SettingsCenterDialog({
   };
 
   const activeCategoryMeta = categoryMap[category];
-  const activeSubTab = subTabByCategory[category] ?? activeCategoryMeta.defaultSubTab;
   const searching = searchQuery.trim().length > 0;
   const companionAttention = companion.counts.needsUser + companion.counts.planned + companion.pendingDrafts;
 
-  const formatRecoveryBadge = (mode: TaskRecoveryMode) =>
-    mode === 'confirm' ? t('recovery.mode.confirm') : mode === 'off' ? t('recovery.mode.off') : t('recovery.mode.auto');
   const formatRecoveryNavBadge = (mode: TaskRecoveryMode) =>
     mode === 'confirm' ? L('确认', 'Confirm') : mode === 'off' ? L('关闭', 'Off') : L('自动', 'Auto');
 
@@ -567,6 +677,9 @@ export function SettingsCenterDialog({
       if (updateBadge === 'updating') {
         return <Spinner size={11} label={t('settings.menu.updatingAria')} className="shrink-0 text-zinc-500"/>;
       }
+      return null;
+    }
+    if (id === 'theme-studio') {
       return (
         <span
           aria-hidden="true"
@@ -575,7 +688,7 @@ export function SettingsCenterDialog({
         />
       );
     }
-    if (id === 'agent' && outputPluginsTotalCount !== undefined && outputPluginsTotalCount > 0) {
+    if (id === 'capabilities' && outputPluginsTotalCount !== undefined && outputPluginsTotalCount > 0) {
       return (
         <span className={`shrink-0 rounded-full px-1.5 py-px text-[10.5px] font-normal tabular-nums ${
           active
@@ -602,153 +715,198 @@ export function SettingsCenterDialog({
         );
       }
     }
-    if (id === 'lark') {
-      return (
-        <span className="hidden shrink-0 whitespace-nowrap rounded-full border border-zinc-200/80 bg-zinc-50 px-1.5 py-px text-[10px] font-normal text-zinc-500 lg:inline">
-          {L('3合1', '3-in-1')}
-        </span>
-      );
-    }
     return null;
   };
 
-  const renderSubTabBadge = (subTab: SettingsSubTab) => {
-    if (subTab === 'theme-studio') {
-      return (
-        <span
-          aria-hidden="true"
-          className="h-2 w-2 shrink-0 rounded-full ring-1 ring-zinc-300"
-          style={{ backgroundColor: activeTheme.tokens.accent }}
-        />
-      );
-    }
-    if (subTab === 'output-plugins' && outputPluginsTotalCount !== undefined && outputPluginsTotalCount > 0) {
-      return (
-        <span className="rounded-full border border-zinc-200 bg-zinc-50 px-1.5 py-px text-[10.5px] font-normal tabular-nums text-zinc-500">
-          {outputPluginsEnabledCount ?? 0}/{outputPluginsTotalCount}
-        </span>
-      );
-    }
-    if (subTab === 'task-recovery' && taskRecoveryMode) {
-      return (
-        <span className="rounded-full border border-zinc-200 bg-zinc-50 px-1.5 py-px text-[10.5px] font-normal text-zinc-500">
-          {formatRecoveryBadge(taskRecoveryMode)}
-        </span>
-      );
-    }
-    if (subTab === 'assistant' && companionAttention > 0) {
-      return (
-        <span className="rounded-full bg-amber-100 px-1.5 py-px text-[10.5px] font-medium tabular-nums text-amber-800">
-          {companionAttention}
-        </span>
-      );
-    }
-    return null;
-  };
+  const renderFlatScrollPane = (content: ReactNode) => (
+    <div
+      ref={contentScrollRef}
+      className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-5"
+    >
+      {content}
+    </div>
+  );
 
   const renderActivePanel = () => {
     if (category === 'general') {
-      if (activeSubTab === 'theme-studio') {
-        return (
-          <ThemeStudioDialog
-            embedded
-            onClose={onClose}
-            onOpenLlmSettings={() => navigate('agent', 'llm')}
-          />
-        );
-      }
-      return (
-        <GeneralOverviewPanel
+      return renderFlatScrollPane(
+        <GeneralFlatPanel
           webDenied={webDenied}
           archivedCount={archivedCount}
-          onOpenThemeStudio={() => navigate('general', 'theme-studio')}
+          updateBadge={updateBadge}
+          highlightedSection={highlightedSection}
+          onOpenThemeStudio={() => navigate('theme-studio')}
           onQuickAction={triggerQuickAction}
         />
       );
     }
 
-    if (category === 'agent') {
-      if (activeSubTab === 'agents') {
-        return <AgentsManagePanel embedded onClose={onClose}/>;
-      }
-      if (activeSubTab === 'engines') {
-        return <ExecutionEnginePanel agents={agents}/>;
-      }
-      if (activeSubTab === 'side-chat') {
-        return <SideChatConfigPanel/>;
-      }
-      if (activeSubTab === 'output-plugins') {
-        return <OutputPluginsCenterPanel/>;
-      }
-      if (activeSubTab === 'schedules') {
-        return (
-          <ScheduleDialog
-            embedded
-            sessions={sessions}
-            {...(mainSessionId ? { mainSessionId } : {})}
-            onClose={onClose}
-            onOpenSession={onOpenSession}
-          />
-        );
-      }
-      return <LlmEndpointPanel/>;
+    if (category === 'theme-studio') {
+      return (
+        <ThemeStudioDialog
+          embedded
+          onClose={onClose}
+          onOpenLlmSettings={() => navigate('models-engines', 'llm')}
+        />
+      );
+    }
+
+    if (category === 'models-engines') {
+      return renderFlatScrollPane(
+        <div className="mx-auto max-w-3xl space-y-6">
+          <SettingsFlatSection
+            sectionId="llm"
+            icon={Plug}
+            title={t('settings.section.llm.title')}
+            description={t('settings.section.llm.desc')}
+            highlighted={highlightedSection === 'llm'}
+          >
+            <LlmEndpointPanel flat/>
+          </SettingsFlatSection>
+
+          <SettingsFlatSection
+            sectionId="engines"
+            icon={Cpu}
+            title={t('settings.section.engines.title')}
+            description={t('settings.section.engines.desc')}
+            divided
+            highlighted={highlightedSection === 'engines'}
+          >
+            <ExecutionEnginePanel agents={agents} flat/>
+          </SettingsFlatSection>
+        </div>
+      );
+    }
+
+    if (category === 'agents') {
+      return <AgentsManagePanel embedded onClose={onClose}/>;
+    }
+
+    if (category === 'capabilities') {
+      return renderFlatScrollPane(
+        <div className="mx-auto max-w-3xl space-y-6">
+          <SettingsFlatSection
+            sectionId="side-chat"
+            icon={MessagesSquare}
+            title={t('settings.section.sideChat.title')}
+            description={t('settings.section.sideChat.desc')}
+            highlighted={highlightedSection === 'side-chat'}
+          >
+            <SideChatConfigPanel flat/>
+          </SettingsFlatSection>
+
+          <SettingsFlatSection
+            sectionId="output-plugins"
+            icon={Puzzle}
+            title={t('settings.section.outputPlugins.title')}
+            description={t('settings.section.outputPlugins.desc')}
+            divided
+            badge={outputPluginsTotalCount !== undefined && outputPluginsTotalCount > 0 ? (
+              <span className="rounded-full border border-zinc-200 bg-zinc-50 px-2 py-0.5 text-[10.5px] font-medium tabular-nums text-zinc-600">
+                {outputPluginsEnabledCount ?? 0}/{outputPluginsTotalCount}
+              </span>
+            ) : undefined}
+            highlighted={highlightedSection === 'output-plugins'}
+          >
+            <OutputPluginsCenterPanel flat/>
+          </SettingsFlatSection>
+        </div>
+      );
     }
 
     if (category === 'automation') {
-      if (activeSubTab === 'task-recovery') {
-        return (
-          <TaskRecoverySettingsDialog
-            embedded
-            onClose={onClose}
-            onOpenSession={id => { onClose(); onOpenSession(id); }}
-          />
-        );
-      }
+      return renderFlatScrollPane(
+        <div className="mx-auto max-w-3xl space-y-6">
+          <SettingsFlatSection
+            sectionId="assistant"
+            icon={PawPrint}
+            title={t('settings.section.assistant.title')}
+            description={t('settings.section.assistant.desc')}
+            badge={companionAttention > 0 ? (
+              <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10.5px] font-medium tabular-nums text-amber-800">
+                {companionAttention}
+              </span>
+            ) : undefined}
+            highlighted={highlightedSection === 'assistant'}
+          >
+            <AssistantSettingsDialog
+              embedded
+              flat
+              onClose={onClose}
+              onOpenMain={onOpenMain}
+              onAdopt={onAdopt}
+              onOpenSession={id => { onClose(); onOpenSession(id); }}
+            />
+          </SettingsFlatSection>
+
+          <SettingsFlatSection
+            sectionId="task-recovery"
+            icon={RotateCcw}
+            title={t('settings.section.taskRecovery.title')}
+            description={t('settings.section.taskRecovery.desc')}
+            divided
+            highlighted={highlightedSection === 'task-recovery'}
+          >
+            <TaskRecoverySettingsDialog
+              embedded
+              flat
+              onClose={onClose}
+              onOpenSession={id => { onClose(); onOpenSession(id); }}
+            />
+          </SettingsFlatSection>
+        </div>
+      );
+    }
+
+    if (category === 'schedules') {
       return (
-        <AssistantSettingsDialog
+        <ScheduleDialog
           embedded
+          sessions={sessions}
+          {...(mainSessionId ? { mainSessionId } : {})}
           onClose={onClose}
-          onOpenMain={onOpenMain}
-          onAdopt={onAdopt}
-          onOpenSession={id => { onClose(); onOpenSession(id); }}
+          onOpenSession={onOpenSession}
         />
       );
     }
 
     if (category === 'lark') {
-      if (activeSubTab === 'regex') {
-        return (
-          <LarkRegexTriggerDialog
-            embedded
-            onClose={onClose}
-            onOpenSession={id => { onClose(); onOpenSession(id); }}
-            onOpenLarkSettings={() => navigate('lark', 'bots')}
-            onOpenLlmSettings={() => navigate('agent', 'llm')}
-          />
-        );
-      }
-      if (activeSubTab === 'avatar') {
-        return (
-          <div className="min-h-0 flex-1 overflow-hidden">
-            <LarkAvatarPanel/>
-          </div>
-        );
-      }
       return (
         <LarkConfigPanel
           embedded
           agents={agents}
           onClose={onClose}
-          onOpenRegexTriggers={() => navigate('lark', 'regex')}
+          onOpenRegexTriggers={() => navigate('lark-regex')}
         />
+      );
+    }
+
+    if (category === 'lark-regex') {
+      return (
+        <LarkRegexTriggerDialog
+          embedded
+          onClose={onClose}
+          onOpenSession={id => { onClose(); onOpenSession(id); }}
+          onOpenLarkSettings={() => navigate('lark')}
+          onOpenLlmSettings={() => navigate('models-engines', 'llm')}
+        />
+      );
+    }
+
+    if (category === 'lark-avatar') {
+      return (
+        <div className="min-h-0 flex-1 overflow-hidden">
+          <LarkAvatarPanel/>
+        </div>
       );
     }
 
     return (
       <NotificationSettingsDialog
         embedded
+        flat
         onClose={onClose}
-        onOpenLarkSettings={() => navigate('lark', 'bots')}
+        onOpenLarkSettings={() => navigate('lark')}
       />
     );
   };
@@ -765,14 +923,14 @@ export function SettingsCenterDialog({
         aria-modal="true"
         aria-labelledby="settings-center-title"
         data-testid="settings-center-dialog"
-        className="ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white text-zinc-900 shadow-[0_28px_90px_rgba(0,0,0,.28)] outline-none md:h-[min(800px,calc(100dvh-2rem))] md:w-[min(1140px,calc(100vw-2rem))] md:flex-row md:rounded-2xl md:border"
+        className="ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white text-zinc-900 shadow-[0_28px_90px_rgba(0,0,0,.28)] outline-none md:h-[min(820px,calc(100dvh-2rem))] md:w-[min(1160px,calc(100vw-2rem))] md:flex-row md:rounded-2xl md:border"
       >
-        {/* ==================== 桌面 / 平板横屏：左侧导航栏 ==================== */}
+        {/* ==================== 桌面 / 平板横屏：左侧单层扁平导航栏 ==================== */}
         <aside
           aria-label={L('设置导航', 'Settings Navigation')}
-          className="hidden w-[256px] shrink-0 flex-col border-r border-zinc-200/80 bg-rail md:flex lg:w-[292px]"
+          className="hidden w-[248px] shrink-0 flex-col border-r border-zinc-200/80 bg-rail md:flex lg:w-[272px]"
         >
-          <div className="flex items-center gap-2.5 px-4 pb-3 pt-4">
+          <div className="flex items-center gap-2.5 px-4 pb-2.5 pt-3.5">
             <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-accent-soft text-accent ring-1 ring-inset ring-zinc-200/70">
               <Settings size={16}/>
             </span>
@@ -780,12 +938,12 @@ export function SettingsCenterDialog({
               <h2 id="settings-center-title" className="truncate text-[15px] font-semibold tracking-[-.01em] text-zinc-900">
                 {t('settings.center.title')}
               </h2>
-              <p className="truncate text-[11px] text-zinc-500">{L('5 大分类 · 全局配置', '5 Categories · Global Config')}</p>
+              <p className="truncate text-[11px] text-zinc-500">{t('settings.center.subtitle')}</p>
             </div>
           </div>
 
           {/* 顶部关键字搜索 */}
-          <div className="px-3 pb-3">
+          <div className="px-3 pb-2.5">
             <div className="ui-field-within relative flex h-8 items-center rounded-lg border border-zinc-200/90 bg-white px-2.5">
               <Search size={13} className="shrink-0 text-zinc-400"/>
               <input
@@ -813,42 +971,51 @@ export function SettingsCenterDialog({
             </div>
           </div>
 
-          {/* 5 大类主导航 */}
+          {/* 轻分组单层平级导航（点击即直达，无二级 Tab） */}
           <nav
             role="tablist"
             aria-label={t('settings.center.navAria')}
             aria-orientation="vertical"
-            className="min-h-0 flex-1 space-y-1 overflow-y-auto px-2.5 pb-3"
+            className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3"
           >
-            {categories.map(cat => {
-              const Icon = CATEGORY_ICON[cat.id];
-              const active = !searching && category === cat.id;
-              return (
-                <button
-                  key={cat.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={active}
-                  data-testid={`settings-nav-${cat.id}`}
-                  onClick={() => navigate(cat.id)}
-                  className={`ui-press relative flex h-10 w-full min-w-0 items-center gap-2 rounded-xl px-2.5 text-left text-[12.5px] transition-colors ${
-                    active
-                      ? 'bg-white font-semibold text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.05)] ring-1 ring-zinc-200/90'
-                      : 'font-medium text-zinc-600 hover:bg-white/70 hover:text-zinc-900'
-                  }`}
-                >
-                  {active && (
-                    <span
-                      aria-hidden="true"
-                      className="absolute left-1 top-1/2 h-4 w-[3px] -translate-y-1/2 rounded-full bg-accent"
-                    />
-                  )}
-                  <Icon size={15} className={`shrink-0 ${active ? 'text-accent' : 'text-zinc-400'}`}/>
-                  <span className="min-w-0 flex-1 truncate">{cat.label}</span>
-                  {renderCategoryBadge(cat.id, active)}
-                </button>
-              );
-            })}
+            {groups.map((group, groupIdx) => (
+              <div key={group.id} className={groupIdx > 0 ? 'mt-3' : 'mt-0.5'} data-testid={`settings-nav-group-${group.id}`}>
+                <div className="px-2.5 pb-1 text-[10.5px] font-semibold tracking-[.04em] text-zinc-400">
+                  {group.label}
+                </div>
+                <div className="space-y-0.5">
+                  {group.categories.map(cat => {
+                    const Icon = CATEGORY_ICON[cat.id];
+                    const active = !searching && category === cat.id;
+                    return (
+                      <button
+                        key={cat.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={active}
+                        data-testid={`settings-nav-${cat.id}`}
+                        onClick={() => navigate(cat.id)}
+                        className={`ui-press relative flex h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors ${
+                          active
+                            ? 'bg-white font-semibold text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.05)] ring-1 ring-zinc-200/90'
+                            : 'font-medium text-zinc-600 hover:bg-white/70 hover:text-zinc-900'
+                        }`}
+                      >
+                        {active && (
+                          <span
+                            aria-hidden="true"
+                            className="absolute left-1 top-1/2 h-3.5 w-[2.5px] -translate-y-1/2 rounded-full bg-accent"
+                          />
+                        )}
+                        <Icon size={14} className={`shrink-0 ${active ? 'text-accent' : 'text-zinc-400'}`}/>
+                        <span className="min-w-0 flex-1 truncate">{cat.label}</span>
+                        {renderCategoryBadge(cat.id, active)}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
           </nav>
 
           {/* 侧栏底部快捷工具 */}
@@ -883,7 +1050,7 @@ export function SettingsCenterDialog({
           </div>
         </aside>
 
-        {/* ==================== 移动端：顶部标题 + 搜索 + 横向分类 Tabs ==================== */}
+        {/* ==================== 移动端：顶部标题 + 搜索 + 单层紧凑横向分类栏 ==================== */}
         <div className="flex shrink-0 flex-col border-b border-zinc-200/80 bg-rail pt-[env(safe-area-inset-top,0px)] md:hidden">
           <div className="flex items-center justify-between gap-2 px-3.5 pb-2 pt-2.5">
             <div className="flex min-w-0 items-center gap-2">
@@ -963,7 +1130,7 @@ export function SettingsCenterDialog({
           </div>
         </div>
 
-        {/* ==================== 右侧内容区 ==================== */}
+        {/* ==================== 右侧内容区（彻底无二级 Tab 条，直接平铺渲染） ==================== */}
         <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-white">
           {/* 桌面 / 平板横屏内容顶栏 */}
           <header className="hidden shrink-0 items-center justify-between gap-3 border-b border-zinc-100 px-5 py-3 md:flex">
@@ -974,7 +1141,7 @@ export function SettingsCenterDialog({
                     {L(`搜索结果：${searchQuery.trim()}`, `Search Results: ${searchQuery.trim()}`)}
                   </h3>
                   <p className="mt-0.5 truncate text-[12px] text-zinc-500">
-                    {L(`找到 ${searchResults.length} 项匹配设置，回车或点击直达对应面板`, `Found ${searchResults.length} matching setting(s) — press Enter or click to jump`)}
+                    {L(`找到 ${searchResults.length} 项匹配设置，回车或点击直达对应区块`, `Found ${searchResults.length} matching setting(s) — press Enter or click to jump`)}
                   </p>
                 </>
               ) : (
@@ -1000,43 +1167,7 @@ export function SettingsCenterDialog({
             </HoverTooltip>
           </header>
 
-          {/* 分类内子 Tab 条（非搜索态且包含多个子面板时展示） */}
-          {!searching && activeCategoryMeta.subTabs.length > 1 && (
-            <div
-              ref={subTabsRef}
-              role="tablist"
-              aria-label={L(`${activeCategoryMeta.label}子分类`, `${activeCategoryMeta.label} sub-tabs`)}
-              data-testid={`settings-subtabs-${category}`}
-              className="flex min-w-0 max-w-full shrink-0 items-center gap-1 overflow-x-auto border-b border-zinc-100 bg-zinc-50/65 px-3 py-2 no-scrollbar md:px-5"
-            >
-              {activeCategoryMeta.subTabs.map(tab => {
-                const Icon = subTabIcon(tab.id);
-                const active = activeSubTab === tab.id;
-                return (
-                  <button
-                    key={tab.id}
-                    type="button"
-                    role="tab"
-                    aria-selected={active}
-                    data-testid={`settings-subtab-${tab.id}`}
-                    onClick={() => navigate(category, tab.id)}
-                    className={`ui-press flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[12px] font-medium transition-all md:px-3 md:text-[12.5px] ${
-                      active
-                        ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.06)] ring-1 ring-zinc-200/90'
-                        : 'text-zinc-500 hover:bg-white/65 hover:text-zinc-800'
-                    }`}
-                  >
-                    <Icon size={13} className={`shrink-0 ${active ? 'text-accent' : 'text-zinc-400'}`}/>
-                    <span className="sm:hidden">{tab.mobileLabel ?? tab.label}</span>
-                    <span className="hidden sm:inline">{tab.label}</span>
-                    {renderSubTabBadge(tab.id)}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {/* 主面板区域：搜索结果 OR 对应分类内嵌面板 */}
+          {/* 主面板区域：搜索结果 OR 单层分类直接平铺内容 */}
           {searching ? (
             <div
               data-testid="settings-search-results"
@@ -1121,7 +1252,7 @@ export function SettingsCenterDialog({
               </div>
             </div>
           ) : (
-            <div key={`${category}:${activeSubTab}`} className="ui-view-fade flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
+            <div key={category} className="ui-view-fade flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
               {renderActivePanel()}
             </div>
           )}

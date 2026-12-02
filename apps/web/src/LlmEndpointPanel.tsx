@@ -32,7 +32,7 @@ const emptyDraft: EndpointDraft = { format: 'openai-chat', baseUrl: '', apiKey: 
  * 一个 Base URL + 一把 Key + 一种线格式 + 一个模型名，一次 HTTP 往返——不再为了用一次
  * 模型去冷启动一个完整 Agent 进程。格式的选项与 Base URL 示例由服务端下发，前端不抄一份。
  */
-export function LlmEndpointPanel() {
+export function LlmEndpointPanel({ flat = false }: { flat?: boolean } = {}) {
   const L = useBi();
   const queryClient = useQueryClient();
   const state = useQuery({ queryKey: ['llm'], queryFn: api.llm, refetchOnWindowFocus: false });
@@ -127,7 +127,7 @@ export function LlmEndpointPanel() {
 
   const canSave = Boolean(draft.baseUrl.trim() && draft.model.trim() && draft.format);
 
-  return <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-5">
+  return <div className={flat ? 'rounded-2xl border border-zinc-200 bg-white px-4 py-4 sm:px-5' : 'min-h-0 flex-1 overflow-y-auto px-3.5 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-5'}>
     <div className="flex items-center gap-2">
       <span className="text-[13px] font-semibold text-zinc-800">{L("模型端点", "Model Endpoint")}</span>
       {saved?.configured

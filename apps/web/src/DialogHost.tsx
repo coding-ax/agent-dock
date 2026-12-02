@@ -3,9 +3,7 @@ import { ExitGate } from './ExitGate';
 import { useActiveAppDialog, type AppDialogKind, type AppDialogState } from './dialog-store';
 import {
   resolveDialogKindToSettingsTarget,
-  type SettingsCategoryId,
-  type SettingsNavigationTarget,
-  type SettingsSubTab
+  type SettingsNavigationTarget
 } from './settings/settings-registry';
 
 /** 普通弹窗直接传 ReactNode；定时任务 / 导出 Trace 需要「从哪个会话/任务打开」，用渲染函数拿参数。 */
@@ -30,8 +28,9 @@ export function DialogHost({
   const settingsTarget = settingsCenter && active
     ? resolveDialogKindToSettingsTarget(active.kind, {
         sessionId: active.sessionId,
-        settingsCategory: active.settingsCategory as SettingsCategoryId | undefined,
-        settingsSubTab: active.settingsSubTab as SettingsSubTab | undefined
+        settingsCategory: active.settingsCategory,
+        settingsSubTab: active.settingsSubTab,
+        settingsSection: active.settingsSection
       })
     : null;
 

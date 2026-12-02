@@ -255,10 +255,10 @@ describe('SettingsMenu, Lark quick shortcut & Tooltip alignment', () => {
     const settingsMenuSource = readFileSync(join(sourceDir, 'SettingsMenu.tsx'), 'utf8');
     const settingsDialogSource = readFileSync(join(sourceDir, 'settings', 'SettingsCenterDialog.tsx'), 'utf8');
 
-    // 展开态与收起态均直达 openAppDialog('lark') -> SettingsCenterDialog('lark', 'bots')
+    // 展开态与收起态均直达 openAppDialog('lark') -> SettingsCenterDialog('lark')
     expect(appSource).toContain("onOpenLark={() => { setSidebarOpen(false); openAppDialog('lark'); }}");
     expect(appSource).toContain("onClick={() => openAppDialog('lark')} testId=\"collapsed-lark-trigger\"");
-    expect(resolveDialogKindToSettingsTarget('lark')).toEqual({ category: 'lark', subTab: 'bots' });
+    expect(resolveDialogKindToSettingsTarget('lark')).toEqual({ category: 'lark' });
 
     // 底栏全部控件包裹 HoverTooltip 且文案走 i18n 词条
     expect(settingsMenuSource).toContain('<HoverTooltip content={settingsTooltip}');

@@ -214,7 +214,7 @@ function PluginCatalogCard({
 }
 
 /** Agent 设置弹窗内的「交互插件中心」面板（管理所有内置与本地声明式交互/富文本输出插件）。 */
-export function OutputPluginsCenterPanel() {
+export function OutputPluginsCenterPanel({ flat = false }: { flat?: boolean } = {}) {
   const L = useBi();
   const locale = useLocale();
   const qc = useQueryClient();
@@ -267,9 +267,9 @@ export function OutputPluginsCenterPanel() {
   });
 
   return (
-    <div data-testid="output-plugins-center" className="flex min-h-0 flex-1 flex-col">
-      <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-4 sm:px-5">
-        <div className="mx-auto max-w-2xl space-y-4">
+    <div data-testid="output-plugins-center" className={flat ? 'space-y-4' : 'flex min-h-0 flex-1 flex-col'}>
+      <div className={flat ? '' : 'min-h-0 flex-1 overflow-y-auto px-3.5 py-4 sm:px-5'}>
+        <div className={flat ? 'space-y-4' : 'mx-auto max-w-2xl space-y-4'}>
           <div className="rounded-xl border border-zinc-200 bg-zinc-50/75 px-4 py-3">
             <div className="flex flex-wrap items-center gap-2">
               <div className="flex flex-wrap items-center gap-2 text-[13.5px] font-semibold text-zinc-900">

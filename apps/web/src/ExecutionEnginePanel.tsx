@@ -38,9 +38,11 @@ export interface ExecutionEnginePanelProps {
   /** Optional static snapshot for tests or SSR rendering. */
   initialOverview?: ExecutionEngineOverview;
   agents?: Agent[];
+  /** 嵌入垂直平铺设置页时关闭独立滚动容器，由外层统一滚动。 */
+  flat?: boolean;
 }
 
-export function ExecutionEnginePanel({ initialOverview, agents: propAgents }: ExecutionEnginePanelProps) {
+export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat = false }: ExecutionEnginePanelProps) {
   const L = useBi();
   const qc = useQueryClient();
 
@@ -154,7 +156,7 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents }: Ex
 
   if (overviewQuery.isPending && !overview) {
     return (
-      <div className="flex flex-1 items-center justify-center p-8 text-[13px] text-zinc-500">
+      <div className={flat ? 'flex items-center justify-center rounded-2xl border border-zinc-200 bg-white p-8 text-[13px] text-zinc-500' : 'flex flex-1 items-center justify-center p-8 text-[13px] text-zinc-500'}>
         <Spinner size={15} className="mr-2 text-zinc-400"/>
         <span>{L('正在加载执行引擎配置…', 'Loading execution engine settings…')}</span>
       </div>
@@ -164,9 +166,9 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents }: Ex
   return (
     <div
       data-testid="execution-engine-panel"
-      className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-5"
+      className={flat ? 'space-y-4' : 'min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-5'}
     >
-      <div className="mx-auto max-w-3xl space-y-4">
+      <div className={flat ? 'space-y-4' : 'mx-auto max-w-3xl space-y-4'}>
         {/* 1. 全局默认执行引擎 */}
         <section className="overflow-hidden rounded-2xl border border-zinc-200 bg-white">
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-100 px-4 py-3">

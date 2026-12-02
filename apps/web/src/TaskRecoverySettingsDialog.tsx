@@ -122,11 +122,13 @@ function formatRecordTime(iso: string): string {
 export function TaskRecoverySettingsDialog({
   onClose,
   onOpenSession,
-  embedded = false
+  embedded = false,
+  flat = false
 }: {
   onClose(): void;
   onOpenSession?(sessionId: string): void;
   embedded?: boolean;
+  flat?: boolean;
 }) {
   const L = useBi();
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -194,49 +196,62 @@ export function TaskRecoverySettingsDialog({
       aria-labelledby={embedded ? undefined : 'task-recovery-dialog-title'}
       data-testid="task-recovery-settings-dialog"
       className={embedded
-        ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
+        ? (flat ? 'flex flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white' : 'flex min-h-0 flex-1 flex-col overflow-hidden')
         : 'flex max-h-[90dvh] w-full max-w-[580px] flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-[rgb(var(--surface))] shadow-[0_24px_60px_rgba(12,13,16,.24)]'}
     >
-      <header className={`flex items-start gap-3 border-b ${embedded ? 'border-zinc-100 px-4 py-3 sm:px-5' : 'border-zinc-200 px-4 py-3.5 sm:px-5'}`}>
-        {!embedded && (
-          <span className="mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-sky-200 bg-sky-50 text-sky-700 dark:text-sky-300">
-            <RotateCcw size={16}/>
-          </span>
-        )}
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2">
-            <h2 id={embedded ? undefined : 'task-recovery-dialog-title'} className={embedded ? 'text-[14px] font-semibold text-zinc-900' : 'text-[15px] font-semibold text-zinc-900'}>
-              
-              {L("普通会话中断自动恢复", "Interrupted Task Auto-Recovery")}
-            </h2>
-            {saveMutation.isPending && (
-              <span className="inline-flex items-center gap-1 text-[11.5px] text-zinc-500">
-                <Spinner size={11} label={L("正在保存", "Saving")} className="text-zinc-500"/>
-                
-                {L("保存中…", "Saving…")}
-              </span>
-            )}
-            {justSaved && !saveMutation.isPending && (
-              <span data-testid="task-recovery-saved-badge" className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
-                <CheckCircle2 size={11}/>
-                
-                {L("已保存", "Saved")}
-              </span>
-            )}
+      {!flat ? (
+        <header className={`flex items-start gap-3 border-b ${embedded ? 'border-zinc-100 px-4 py-3 sm:px-5' : 'border-zinc-200 px-4 py-3.5 sm:px-5'}`}>
+          {!embedded && (
+            <span className="mt-0.5 grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-sky-200 bg-sky-50 text-sky-700 dark:text-sky-300">
+              <RotateCcw size={16}/>
+            </span>
+          )}
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 id={embedded ? undefined : 'task-recovery-dialog-title'} className={embedded ? 'text-[14px] font-semibold text-zinc-900' : 'text-[15px] font-semibold text-zinc-900'}>
+                {L("普通会话中断自动恢复", "Interrupted Task Auto-Recovery")}
+              </h2>
+              {saveMutation.isPending && (
+                <span className="inline-flex items-center gap-1 text-[11.5px] text-zinc-500">
+                  <Spinner size={11} label={L("正在保存", "Saving")} className="text-zinc-500"/>
+                  {L("保存中…", "Saving…")}
+                </span>
+              )}
+              {justSaved && !saveMutation.isPending && (
+                <span data-testid="task-recovery-saved-badge" className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+                  <CheckCircle2 size={11}/>
+                  {L("已保存", "Saved")}
+                </span>
+              )}
+            </div>
+            <p className="mt-0.5 text-[12px] leading-5 text-zinc-500">
+              {L("覆盖 Web 端、飞书群聊/私聊、普通托管群及非小猫定时任务；守护进程重启导致被动中断时按护栏安全恢复。", "Covers Web, Lark group/DM, hosted groups, and non-companion schedules when passively interrupted by daemon restarts.")}
+            </p>
           </div>
-          <p className="mt-0.5 text-[12px] leading-5 text-zinc-500">
-            
-            {L("覆盖 Web 端、飞书群聊/私聊、普通托管群及非小猫定时任务；守护进程重启导致被动中断时按护栏安全恢复。", "Covers Web, Lark group/DM, hosted groups, and non-companion schedules when passively interrupted by daemon restarts.")}
-          </p>
+          {!embedded && (
+            <IconButton label={L("关闭中断恢复设置", "Close recovery settings")} onClick={onClose}>
+              <X size={16}/>
+            </IconButton>
+          )}
+        </header>
+      ) : (saveMutation.isPending || justSaved) ? (
+        <div className="flex items-center justify-end gap-2 border-b border-zinc-100 px-4 py-2 sm:px-5">
+          {saveMutation.isPending && (
+            <span className="inline-flex items-center gap-1 text-[11.5px] text-zinc-500">
+              <Spinner size={11} label={L("正在保存", "Saving")} className="text-zinc-500"/>
+              {L("保存中…", "Saving…")}
+            </span>
+          )}
+          {justSaved && !saveMutation.isPending && (
+            <span data-testid="task-recovery-saved-badge" className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+              <CheckCircle2 size={11}/>
+              {L("已保存", "Saved")}
+            </span>
+          )}
         </div>
-        {!embedded && (
-          <IconButton label={L("关闭中断恢复设置", "Close recovery settings")} onClick={onClose}>
-            <X size={16}/>
-          </IconButton>
-        )}
-      </header>
+      ) : null}
 
-      <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5">
+      <div className={flat ? 'space-y-4 px-4 py-4 sm:px-5' : 'min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5'}>
           {saveMutation.isError && (
             <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">
               

@@ -295,11 +295,13 @@ function formatRecentDeliveryLabel(status?: NotificationChannelDeliveryStatus): 
 export function NotificationSettingsDialog({
   onClose,
   onOpenLarkSettings,
-  embedded = false
+  embedded = false,
+  flat = false
 }: {
   onClose(): void;
   onOpenLarkSettings(): void;
   embedded?: boolean;
+  flat?: boolean;
 }) {
   const L = useBi();
   const panelRef = useRef<HTMLDivElement>(null);
@@ -365,7 +367,7 @@ export function NotificationSettingsDialog({
   const larkChatsQuery = useQuery({
     queryKey: ['lark-bot-chats', effectiveLarkAppId],
     queryFn: () => api.larkBotChats(effectiveLarkAppId),
-    enabled: Boolean(effectiveLarkAppId && tab === 'lark'),
+    enabled: Boolean(effectiveLarkAppId && (flat || tab === 'lark')),
     staleTime: 60_000,
     refetchOnWindowFocus: false
   });
@@ -373,7 +375,7 @@ export function NotificationSettingsDialog({
   const larkOwnerQuery = useQuery({
     queryKey: ['lark-app-owner', effectiveLarkAppId],
     queryFn: () => api.larkAppOwner(effectiveLarkAppId),
-    enabled: Boolean(effectiveLarkAppId && tab === 'lark'),
+    enabled: Boolean(effectiveLarkAppId && (flat || tab === 'lark')),
     staleTime: 60_000,
     refetchOnWindowFocus: false
   });
@@ -653,51 +655,53 @@ export function NotificationSettingsDialog({
           </div>
         </div>
 
-        {/* 导航分区栏 */}
-        <div
-          role="tablist"
-          aria-label={L("通知设置分区", "Notification sections")}
-          className="grid shrink-0 grid-cols-4 gap-1 border-b border-zinc-100 bg-zinc-50/70 px-2.5 py-2 sm:flex sm:items-center sm:gap-1 sm:px-5"
-        >
-          {tabItems.map(item => {
-            const active = tab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                role="tab"
-                aria-selected={active}
-                onClick={() => setTab(item.id)}
-                className={`flex h-8 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-[11.5px] font-medium transition-all sm:shrink-0 sm:justify-start sm:gap-1.5 sm:px-3 sm:text-[12.5px] ${
-                  active
-                    ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.06)] ring-1 ring-zinc-200/90 dark:bg-zinc-100 dark:ring-zinc-300/75'
-                    : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-800 dark:hover:bg-zinc-100/50'
-                }`}
-              >
-                <span className={`shrink-0 max-[360px]:hidden ${active ? 'text-zinc-800' : 'text-zinc-400'}`}>{item.icon}</span>
-                <span className="truncate sm:hidden">{item.mobileLabel}</span>
-                <span className="hidden sm:inline">{item.label}</span>
-                {item.dot && (
-                  <span
-                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                      item.dot === 'emerald' ? 'bg-emerald-500' : 'bg-amber-500'
-                    }`}
-                  />
-                )}
-              </button>
-            );
-          })}
-        </div>
+        {/* 导航分区栏（独立弹窗保留；嵌入平铺设置中心时直接垂直平铺全部 4 组，彻底消除二级 Tab） */}
+        {!flat && (
+          <div
+            role="tablist"
+            aria-label={L("通知设置分区", "Notification sections")}
+            className="grid shrink-0 grid-cols-4 gap-1 border-b border-zinc-100 bg-zinc-50/70 px-2.5 py-2 sm:flex sm:items-center sm:gap-1 sm:px-5"
+          >
+            {tabItems.map(item => {
+              const active = tab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setTab(item.id)}
+                  className={`flex h-8 min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1.5 text-[11.5px] font-medium transition-all sm:shrink-0 sm:justify-start sm:gap-1.5 sm:px-3 sm:text-[12.5px] ${
+                    active
+                      ? 'bg-white text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.06)] ring-1 ring-zinc-200/90 dark:bg-zinc-100 dark:ring-zinc-300/75'
+                      : 'text-zinc-500 hover:bg-white/60 hover:text-zinc-800 dark:hover:bg-zinc-100/50'
+                  }`}
+                >
+                  <span className={`shrink-0 max-[360px]:hidden ${active ? 'text-zinc-800' : 'text-zinc-400'}`}>{item.icon}</span>
+                  <span className="truncate sm:hidden">{item.mobileLabel}</span>
+                  <span className="hidden sm:inline">{item.label}</span>
+                  {item.dot && (
+                    <span
+                      className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                        item.dot === 'emerald' ? 'bg-emerald-500' : 'bg-amber-500'
+                      }`}
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
 
         {/* 主体滚动区 */}
         <DeferredMount placeholder={<div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5"><DeferredSkeleton/></div>}>
-          <div className="min-h-0 flex-1 overflow-y-auto bg-zinc-50/40 px-3.5 py-4 sm:px-5">
+          <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden bg-zinc-50/40 px-3.5 py-4 sm:px-5">
             {configQuery.isLoading ? (
               <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-zinc-400">
                 <Spinner size={14}/>{L("正在加载通知设置…", "Loading notification settings…")}
               </div>
             ) : (
-              <div className="space-y-4">
+              <div className={flat ? 'mx-auto max-w-3xl space-y-6' : 'space-y-4'}>
                 {!draft.enabled && (
                   <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-[12px] leading-5 text-amber-800">
                     <PauseCircle size={15} className="mt-0.5 shrink-0 text-amber-600"/>
@@ -705,9 +709,16 @@ export function NotificationSettingsDialog({
                   </div>
                 )}
 
-                {/* ==================== TAB 1: 触发与降噪 ==================== */}
-                {tab === 'rules' && (
-                  <>
+                {/* ==================== GROUP 1: 触发与降噪 ==================== */}
+                {(flat || tab === 'rules') && (
+                  <div data-settings-section="notifications-rules" className="scroll-mt-4 space-y-3.5">
+                    {flat && (
+                      <div className="flex items-center gap-2 px-0.5">
+                        <SlidersHorizontal size={13} className="shrink-0 text-accent"/>
+                        <span className="text-[12.5px] font-semibold text-zinc-800">{L("触发与降噪", "Triggers & Noise Control")}</span>
+                        <span className="h-px flex-1 bg-zinc-200/80"/>
+                      </div>
+                    )}
                     <SectionCard
                       title={L("触发事件", "Trigger Events")}
                       description={L("选择哪些运行状态变化需要通知；用户手动点击「停止 / 中断」永远不会触发打扰。", "Choose which state changes notify you; manual stops never trigger alerts.")}
@@ -902,12 +913,19 @@ export function NotificationSettingsDialog({
                         />
                       </SettingRow>
                     </SectionCard>
-                  </>
+                  </div>
                 )}
 
-                {/* ==================== TAB 2: 本机提醒 ==================== */}
-                {tab === 'local' && (
-                  <>
+                {/* ==================== GROUP 2: 本机提醒 ==================== */}
+                {(flat || tab === 'local') && (
+                  <div data-settings-section="notifications-local" className="scroll-mt-4 space-y-3.5">
+                    {flat && (
+                      <div className="flex items-center gap-2 px-0.5">
+                        <BellRing size={13} className="shrink-0 text-accent"/>
+                        <span className="text-[12.5px] font-semibold text-zinc-800">{L("本机提醒", "Local Alerts")}</span>
+                        <span className="h-px flex-1 bg-zinc-200/80"/>
+                      </div>
+                    )}
                     {/* 非 HTTPS 局域网降级提示 */}
                     {envState.status === 'insecure_http' && (
                       <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-[12px] leading-5 text-amber-800">
@@ -1131,13 +1149,21 @@ export function NotificationSettingsDialog({
                         />
                       </CompactSwitchRow>
                     </SectionCard>
-                  </>
+                  </div>
                 )}
 
-                {/* ==================== TAB 3: 飞书机器人推送 ==================== */}
-                {tab === 'lark' && (
-                  <SectionCard
-                    title={L("飞书机器人主动推送", "Lark Bot Push Notifications")}
+                {/* ==================== GROUP 3: 飞书机器人推送 ==================== */}
+                {(flat || tab === 'lark') && (
+                  <div data-settings-section="notifications-lark" className="scroll-mt-4 space-y-3.5">
+                    {flat && (
+                      <div className="flex items-center gap-2 px-0.5">
+                        <Send size={13} className="shrink-0 text-accent"/>
+                        <span className="text-[12.5px] font-semibold text-zinc-800">{L("飞书机器人推送", "Lark Bot Push")}</span>
+                        <span className="h-px flex-1 bg-zinc-200/80"/>
+                      </div>
+                    )}
+                    <SectionCard
+                      title={L("飞书机器人主动推送", "Lark Bot Push Notifications")}
                     description={L("复用已绑定的飞书自建机器人，向本人私聊、指定群或当前托管群发送状态卡片与会话直达链接，离开电脑也能用手机掌握进度。", "Uses a configured Lark bot to push status cards and direct session links to your DM or group.")}
                     icon={<Send size={14}/>}
                     stackActionOnMobile
@@ -1196,7 +1222,13 @@ export function NotificationSettingsDialog({
                             </button>
                             <button
                               type="button"
-                              onClick={() => setTab('extensions')}
+                              onClick={() => {
+                                if (flat) {
+                                  panelRef.current?.querySelector<HTMLElement>('[data-settings-section="notifications-extensions"]')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                                } else {
+                                  setTab('extensions');
+                                }
+                              }}
                               className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900"
                             >
                               <Webhook size={12}/>
@@ -1384,12 +1416,20 @@ export function NotificationSettingsDialog({
                         )}
                       </>
                     )}
-                  </SectionCard>
+                    </SectionCard>
+                  </div>
                 )}
 
-                {/* ==================== TAB 4: Webhook 与本地 Hook ==================== */}
-                {tab === 'extensions' && (
-                  <>
+                {/* ==================== GROUP 4: Webhook 与本地 Hook ==================== */}
+                {(flat || tab === 'extensions') && (
+                  <div data-settings-section="notifications-extensions" className="scroll-mt-4 space-y-3.5">
+                    {flat && (
+                      <div className="flex items-center gap-2 px-0.5">
+                        <Webhook size={13} className="shrink-0 text-accent"/>
+                        <span className="text-[12.5px] font-semibold text-zinc-800">{L("Webhook 与本地 Hook", "Webhooks & Local Hooks")}</span>
+                        <span className="h-px flex-1 bg-zinc-200/80"/>
+                      </div>
+                    )}
                     <SectionCard
                       title={L("通用 Webhook", "Universal Webhooks")}
                       description={L("一键适配飞书群机器人、钉钉、企微、Bark、ntfy、Slack、Discord 或自建接口；所有密钥在后端加密/脱敏管理，绝不回显明文。", "Presets for Lark, DingTalk, WeCom, Bark, ntfy, Slack, Discord, or custom JSON endpoints. Secrets stay masked server-side.")}
@@ -1762,7 +1802,7 @@ export function NotificationSettingsDialog({
                         <InlineTestFeedback result={commandTestResult}/>
                       </div>
                     </SectionCard>
-                  </>
+                  </div>
                 )}
 
                 {saveNotice && (

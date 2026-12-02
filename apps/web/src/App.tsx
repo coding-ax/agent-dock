@@ -1165,7 +1165,7 @@ export default function App() {
       settingsCenter={target => (
         <SettingsCenterDialog
           initialCategory={target.category}
-          initialSubTab={target.subTab}
+          initialSection={target.section}
           webDenied={Boolean(webDenied)}
           agents={agents.data ?? []}
           sessions={sortedSessions}

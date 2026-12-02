@@ -19,7 +19,7 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : b
  * 小猫与督办设置。小猫就是主会话：唯一能派活、验收、配置 watch 的会话。
  * 认领在首页完成（这里没认领时只给一个「去认领」）；认领后可以改名、打开、让它休息（解除主会话）。
  */
-export function AssistantSettingsDialog({ onClose, onOpenMain, onAdopt, onOpenSession, embedded = false }: { onClose(): void; onOpenMain(): void; onAdopt(): void; onOpenSession?(id: string): void; embedded?: boolean }) {
+export function AssistantSettingsDialog({ onClose, onOpenMain, onAdopt, onOpenSession, embedded = false, flat = false }: { onClose(): void; onOpenMain(): void; onAdopt(): void; onOpenSession?(id: string): void; embedded?: boolean; flat?: boolean }) {
   const L = useBi();
   const queryClient = useQueryClient();
   const panelRef = useRef<HTMLDivElement>(null);
@@ -48,7 +48,7 @@ export function AssistantSettingsDialog({ onClose, onOpenMain, onAdopt, onOpenSe
   const trimmed = name.trim();
 
   const body = (
-    <div className="min-h-0 flex-1 overflow-y-auto pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+    <div className={flat ? '' : 'min-h-0 flex-1 overflow-y-auto pb-[max(0.75rem,env(safe-area-inset-bottom))]'}>
       {info.adopted && main ? <div className="flex flex-col gap-3 border-b border-zinc-100 px-4 py-4 sm:flex-row sm:items-center sm:gap-4 sm:px-5">
         <div className="flex min-w-0 flex-1 items-center gap-3.5 sm:gap-4">
           <HoverTooltip content={`${info.moodMeta.label} · ${info.moodMeta.hint}`} hoverOnly>
@@ -98,11 +98,11 @@ export function AssistantSettingsDialog({ onClose, onOpenMain, onAdopt, onOpenSe
   const confirmDialog = <ConfirmDialog open={confirmRelease} tone="warning" title={L(`让${info.name}休息？`, `Put ${info.name} to rest?`)} description={L("解除后它不再是主会话：不会再收到督办信号，也不能派活和验收。会话本身和已有的便签都会保留，之后可以在首页重新认领一只。", "Releasing removes its main-session role without deleting the session or existing sticky notes. You can adopt again anytime.")} confirmLabel={L("让它休息", "Put to Rest")} busy={release.isPending} onCancel={() => { if (!release.isPending) setConfirmRelease(false); }} onConfirm={() => release.mutate()}/>;
 
   if (embedded) {
-    return <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+    return <div className={flat ? 'flex flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white' : 'flex min-h-0 flex-1 flex-col overflow-hidden'}>
       {attention > 0 && <div className="flex shrink-0 items-center gap-2 border-b border-zinc-100 px-4 py-2 sm:px-5">
         <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-medium leading-none text-amber-700">{attention}  {L("项待你处理", " need attention")}</span>
       </div>}
-      <DeferredMount placeholder={<div className="min-h-0 flex-1 overflow-y-auto px-4 py-3"><DeferredSkeleton/></div>}>
+      <DeferredMount placeholder={<div className={flat ? 'px-4 py-3' : 'min-h-0 flex-1 overflow-y-auto px-4 py-3'}><DeferredSkeleton/></div>}>
         {body}
       </DeferredMount>
       {confirmDialog}

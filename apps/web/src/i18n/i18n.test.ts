@@ -24,6 +24,7 @@ import { AntdScope } from '../AntdScope';
 import { TooltipProvider } from '../HoverTooltip';
 import {
   getSettingsCategories,
+  getSettingsGroups,
   searchSettingsItems
 } from '../settings/settings-registry';
 import { quickThemeTooltipLabel, ThemeSegmented } from '../ThemeToggle';
@@ -149,23 +150,35 @@ describe('Web i18n catalog integrity, AntD/dayjs sync & bilingual Settings searc
     const enInZhLark = searchSettingsItems('lark', { locale: 'zh-CN' });
     expect(enInZhLark.some(item => item.id === 'lark-bots')).toBe(true);
 
-    // Categories localized completely in en-US
+    // Flat categories & visual groups localized completely in en-US
     const enCats = getSettingsCategories('en-US');
     expect(enCats.map(c => c.label)).toEqual([
-      'General & Appearance',
-      'Agents & Capabilities',
-      'Companion & Automation',
-      'Lark & Collaboration',
+      'General & System',
+      'Theme Studio',
+      'Models & Engines',
+      'Agent Management',
+      'Chat & Plugins',
+      'Companion & Recovery',
+      'Scheduled Tasks',
+      'Lark Bots',
+      'Group Regex',
+      'AI Lark Avatar',
       'Notifications'
     ]);
     for (const cat of enCats) {
       expect(CJK_RE.test(cat.label)).toBe(false);
       expect(CJK_RE.test(cat.mobileLabel)).toBe(false);
       expect(CJK_RE.test(cat.description)).toBe(false);
-      for (const sub of cat.subTabs) {
-        expect(CJK_RE.test(sub.label)).toBe(false);
-        expect(sub.mobileLabel && CJK_RE.test(sub.mobileLabel)).toBe(false);
-      }
+    }
+    const enGroups = getSettingsGroups('en-US');
+    expect(enGroups.map(g => g.label)).toEqual([
+      'General & Appearance',
+      'Models & Agents',
+      'Automation',
+      'Lark & Alerts'
+    ]);
+    for (const group of enGroups) {
+      expect(CJK_RE.test(group.label)).toBe(false);
     }
   });
 

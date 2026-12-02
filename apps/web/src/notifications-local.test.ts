@@ -204,4 +204,14 @@ describe('notifications-local: 本机偏好、降级检测与防打扰矩阵', (
     const buttonTitlePattern = /<(?:button|span)[^>]*\b(?:role="button"|aria-label=)[^>]*\btitle="/g;
     expect([...source.matchAll(buttonTitlePattern)]).toEqual([]);
   });
+
+  it('NotificationSettingsDialog 在 flat 模式移除二级分区 tablist 并垂直平铺 4 组区块', () => {
+    const dir = dirname(fileURLToPath(import.meta.url));
+    const source = readFileSync(join(dir, 'NotificationSettingsDialog.tsx'), 'utf8');
+    expect(source).toContain('{!flat && (');
+    expect(source).toContain('data-settings-section="notifications-rules"');
+    expect(source).toContain('data-settings-section="notifications-local"');
+    expect(source).toContain('data-settings-section="notifications-lark"');
+    expect(source).toContain('data-settings-section="notifications-extensions"');
+  });
 });
