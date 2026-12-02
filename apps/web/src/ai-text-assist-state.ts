@@ -138,7 +138,7 @@ export function getAiModeMeta(mode: LlmAssistMode, locale: Locale = getCurrentLo
         emptyButtonLabel: bi('AI 生成标题', 'AI Title', locale),
         filledButtonLabel: bi('AI 重生成标题', 'Regenerate Title', locale),
         placeholder: bi('可选：指定风格或重点，例如：偏技术排查、突出版本…', 'Optional: style or focus, e.g. technical triage, highlight version…', locale),
-        busyText: bi('正在提炼精准标题…', 'Generating title…', locale),
+        busyText: bi('标题生成中…', 'Generating title…', locale),
         allowEmptyRun: true
       };
     case 'regex_generate':
@@ -258,4 +258,82 @@ export function placeAiPopover(
   const left = Math.max(margin, Math.min(rawLeft, Math.max(margin, viewport.width - maxWidth - margin)));
 
   return { top, left, side, maxWidth };
+}
+
+/**
+ * 解析请求进行中的状态胶囊文案。
+ * 只允许使用显式传入的进行中文案或对应模式的 `busyText`，绝不把完成态 `resultLabel`（如「已生成标题」）提前展示给用户。
+ */
+export function resolveAiBusyLabel(
+  mode: LlmAssistMode,
+  explicitBusyLabel?: string,
+  locale: Locale = getCurrentLocale()
+): string {
+  const trimmed = explicitBusyLabel?.trim();
+  return trimmed ? trimmed : getAiModeMeta(mode, locale).busyText;
+}
+
+export interface AiAssistExecutionCallbacks<TResult> {
+  request: (signal: AbortSignal) => Promise<TResult>;
+  extractText: (result: TResult) => string;
+  manualApply: boolean;
+  previousValue: string;
+  busyLabel: string;
+  resultLabel: string;
+  signal: AbortSignal;
+  onBusyStart: (busyLabel: string) => void;
+  onApplyText: (nextText: string, options: { previousValue: string; label: string; skipOnChange: boolean }) => void;
+  onResult?: (result: TResult, previousValue: string) => void | Promise<void>;
+  onSuccess?: (result: TResult) => void;
+}
+
+/**
+ * 统一调度 AI 文本辅助请求、结果落盘与撤销栈记录：
+ * - 进行中只展示进行态 `busyLabel`；
+ * - `manualApply`（如会话标题生成后异步调用保存接口）必须等 `onResult` 真正成功后再写入完成态 `resultLabel` 与撤销快照，
+ *   防止保存尚未完成或保存失败时提前出现「已生成标题」/撤销胶囊。
+ */
+export async function executeAiAssistFlow<TResult>(
+  callbacks: AiAssistExecutionCallbacks<TResult>
+): Promise<boolean> {
+  const {
+    request,
+    extractText,
+    manualApply,
+    previousValue,
+    busyLabel,
+    resultLabel,
+    signal,
+    onBusyStart,
+    onApplyText,
+    onResult,
+    onSuccess
+  } = callbacks;
+
+  onBusyStart(busyLabel);
+
+  const result = await request(signal);
+  if (signal.aborted) return false;
+
+  const appliedText = extractText(result);
+  if (manualApply) {
+    await onResult?.(result, previousValue);
+    if (signal.aborted) return false;
+    onApplyText(appliedText, {
+      previousValue,
+      label: resultLabel,
+      skipOnChange: true
+    });
+  } else {
+    onApplyText(appliedText, {
+      previousValue,
+      label: resultLabel,
+      skipOnChange: false
+    });
+    await onResult?.(result, previousValue);
+    if (signal.aborted) return false;
+  }
+
+  onSuccess?.(result);
+  return true;
 }

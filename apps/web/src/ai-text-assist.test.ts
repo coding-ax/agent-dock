@@ -42,11 +42,13 @@ import {
   AiUndoCapsule,
   LLM_UNCONFIGURED_TOOLTIP,
   createAiTextUndoState,
+  executeAiAssistFlow,
   getAiAssistPresets,
   getAiModeMeta,
   placeAiPopover,
   popAiTextSnapshot,
-  pushAiTextSnapshot
+  pushAiTextSnapshot,
+  resolveAiBusyLabel
 } from './AiTextAssist';
 import { MAX_AI_UNDO_STEPS } from './ai-text-assist-state';
 import { TooltipProvider } from './HoverTooltip';
@@ -246,5 +248,112 @@ describe('全站输入框接入覆盖守卫', () => {
       expect(source, `${file} 是只读视图，不应挂载 AiTextAssistControl`).not.toContain('AiTextAssistControl');
       expect(source, `${file} 是只读视图，不应挂载 AiTextAssistButton`).not.toContain('AiTextAssistButton');
     }
+  });
+});
+
+describe('AI 标题生成与进行中文案回归（#29）', () => {
+  it('title_generate 进行中文案在中英文下均为进行态，绝不提前展示「已生成标题」', () => {
+    expect(resolveAiBusyLabel('title_generate', undefined, 'zh-CN')).toBe('标题生成中…');
+    expect(resolveAiBusyLabel('title_generate', undefined, 'en-US')).toBe('Generating title…');
+    expect(resolveAiBusyLabel('title_generate', '  ', 'zh-CN')).toBe('标题生成中…');
+    expect(resolveAiBusyLabel('title_generate', '正在保存标题…', 'zh-CN')).toBe('正在保存标题…');
+    // 全模式 busyText 都应为进行态，不含完成态「已生成」
+    const modes = ['prompt_write', 'prompt_optimize', 'message_polish', 'title_generate', 'regex_generate', 'description_polish'] as const;
+    for (const mode of modes) {
+      expect(resolveAiBusyLabel(mode, undefined, 'zh-CN')).not.toContain('已生成');
+      expect(resolveAiBusyLabel(mode, undefined, 'en-US')).not.toContain('Title generated');
+    }
+  });
+
+  it('AiTextAssist.tsx 不再将完成态 resultLabel 误传给 setBusyLabel', () => {
+    const here = dirname(fileURLToPath(import.meta.url));
+    const source = readFileSync(join(here, 'AiTextAssist.tsx'), 'utf8');
+    expect(source).not.toContain('setBusyLabel(params.resultLabel');
+    expect(source).toContain('resolveAiBusyLabel(resolvedMode, params.busyLabel, locale)');
+  });
+
+  it('manualApply（会话标题保存）仅在请求与 onResult 保存均完成后才写入「已生成标题」撤销态', async () => {
+    const timeline: string[] = [];
+    let resolveRequest!: (value: { text: string }) => void;
+    let resolveSave!: () => void;
+    const controller = new AbortController();
+
+    const run = executeAiAssistFlow<{ text: string }>({
+      request: () => new Promise(resolve => { resolveRequest = resolve; }),
+      extractText: r => r.text,
+      manualApply: true,
+      previousValue: '旧标题',
+      busyLabel: resolveAiBusyLabel('title_generate', undefined, 'zh-CN'),
+      resultLabel: '已生成标题',
+      signal: controller.signal,
+      onBusyStart: label => timeline.push(`busy:${label}`),
+      onApplyText: (nextText, opts) => timeline.push(`apply:${nextText}:${opts.label}:skip=${opts.skipOnChange}`),
+      onResult: async r => {
+        timeline.push(`save-start:${r.text}`);
+        await new Promise<void>(resolve => { resolveSave = resolve; });
+        timeline.push(`save-done:${r.text}`);
+      },
+      onSuccess: () => timeline.push('success')
+    });
+
+    // 请求挂起期间只看到进行态，绝无 apply 或已生成标题
+    expect(timeline).toEqual(['busy:标题生成中…']);
+
+    resolveRequest({ text: '排查网关超时与重连策略' });
+    await Promise.resolve();
+    await Promise.resolve();
+    // 标题生成返回但服务端保存未完成时，仍未触发 applyAiText / 「已生成标题」
+    expect(timeline).toEqual(['busy:标题生成中…', 'save-start:排查网关超时与重连策略']);
+
+    resolveSave();
+    const ok = await run;
+    expect(ok).toBe(true);
+    expect(timeline).toEqual([
+      'busy:标题生成中…',
+      'save-start:排查网关超时与重连策略',
+      'save-done:排查网关超时与重连策略',
+      'apply:排查网关超时与重连策略:已生成标题:skip=true',
+      'success'
+    ]);
+  });
+
+  it('manualApply 下保存失败或中途取消时绝不误写入「已生成标题」', async () => {
+    const applied: string[] = [];
+    const controller = new AbortController();
+
+    await expect(
+      executeAiAssistFlow<{ text: string }>({
+        request: async () => ({ text: '新标题' }),
+        extractText: r => r.text,
+        manualApply: true,
+        previousValue: '旧标题',
+        busyLabel: resolveAiBusyLabel('title_generate', undefined, 'zh-CN'),
+        resultLabel: '已生成标题',
+        signal: controller.signal,
+        onBusyStart: () => undefined,
+        onApplyText: (_text, opts) => applied.push(opts.label),
+        onResult: async () => { throw new Error('保存标题失败'); }
+      })
+    ).rejects.toThrow('保存标题失败');
+    expect(applied).toEqual([]);
+
+    const abortController = new AbortController();
+    const cancelled = await executeAiAssistFlow<{ text: string }>({
+      request: async () => {
+        abortController.abort();
+        return { text: '被取消的新标题' };
+      },
+      extractText: r => r.text,
+      manualApply: true,
+      previousValue: '旧标题',
+      busyLabel: resolveAiBusyLabel('title_generate', undefined, 'en-US'),
+      resultLabel: 'Title generated',
+      signal: abortController.signal,
+      onBusyStart: () => undefined,
+      onApplyText: (_text, opts) => applied.push(opts.label),
+      onResult: async () => { applied.push('should-not-run'); }
+    });
+    expect(cancelled).toBe(false);
+    expect(applied).toEqual([]);
   });
 });

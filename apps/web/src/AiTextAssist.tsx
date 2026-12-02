@@ -28,24 +28,28 @@ import { SlidingSegmented } from './ui-controls';
 import {
   LLM_UNCONFIGURED_TOOLTIP,
   createAiTextUndoState,
+  executeAiAssistFlow,
   getAiAssistPresets,
   getAiModeMeta,
   placeAiPopover,
   popAiTextSnapshot,
   pushAiTextSnapshot,
+  resolveAiBusyLabel,
   type AiTextUndoEntry,
   type AiTextUndoState
 } from './ai-text-assist-state';
-import { useBi } from './i18n';
+import { useBi, useLocale } from './i18n';
 
 export {
   LLM_UNCONFIGURED_TOOLTIP,
   createAiTextUndoState,
+  executeAiAssistFlow,
   getAiAssistPresets,
   getAiModeMeta,
   placeAiPopover,
   popAiTextSnapshot,
   pushAiTextSnapshot,
+  resolveAiBusyLabel,
   type AiAssistPreset,
   type AiTextUndoEntry,
   type AiTextUndoState
@@ -394,6 +398,7 @@ export function AiTextAssistControl({
   testId
 }: AiTextAssistProps) {
   const L = useBi();
+  const locale = useLocale();
   const availability = useLlmAvailability();
   const [open, setOpen] = useState(false);
   const [activeMode, setActiveMode] = useState<LlmAssistMode>(mode);
@@ -408,6 +413,7 @@ export function AiTextAssistControl({
   const popoverRef = useRef<HTMLDivElement>(null);
   const instructionInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const busyRef = useRef(false);
 
   const undoable = useUndoableAiText({
     value,
@@ -425,6 +431,7 @@ export function AiTextAssistControl({
     return () => {
       abortRef.current?.abort();
       abortRef.current = null;
+      busyRef.current = false;
     };
   }, []);
 
@@ -447,8 +454,8 @@ export function AiTextAssistControl({
 
   const liveText = getValue ? getValue() : value;
   const hasText = liveText.trim().length > 0;
-  const modeMeta = useMemo(() => getAiModeMeta(activeMode), [activeMode]);
-  const presets = useMemo(() => getAiAssistPresets(activeMode, hasText), [activeMode, hasText]);
+  const modeMeta = useMemo(() => getAiModeMeta(activeMode, locale), [activeMode, locale]);
+  const presets = useMemo(() => getAiAssistPresets(activeMode, hasText, locale), [activeMode, hasText, locale]);
 
   const resolvedButtonLabel = label ?? (hasText ? modeMeta.filledButtonLabel : modeMeta.emptyButtonLabel);
   const resolvedAriaLabel = ariaLabel ?? resolvedButtonLabel;
@@ -518,6 +525,7 @@ export function AiTextAssistControl({
   const cancel = useCallback(() => {
     abortRef.current?.abort();
     abortRef.current = null;
+    busyRef.current = false;
     setBusy(false);
     setBusyLabel(undefined);
   }, []);
@@ -526,52 +534,59 @@ export function AiTextAssistControl({
     runMode?: LlmAssistMode;
     action?: LlmAssistAction;
     customInstruction?: string;
+    busyLabel?: string;
     resultLabel?: string;
   }) => {
-    if (!availability.configured || disabled) return;
+    if (!availability.configured || disabled || busyRef.current) return;
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    busyRef.current = true;
 
     const currentText = getValue ? getValue() : value;
     const resolvedMode = params.runMode ?? activeMode;
     const resolvedInstruction = (params.customInstruction ?? instruction).trim();
     const resolvedContext = typeof context === 'function' ? context() : context;
+    const resolvedBusyLabel = resolveAiBusyLabel(resolvedMode, params.busyLabel, locale);
+    const resolvedResultLabel = params.resultLabel || L("已生成", "Generated");
 
-    setBusy(true);
-    setBusyLabel(params.resultLabel ?? getAiModeMeta(resolvedMode).busyText);
     setError(undefined);
     setRegexHint(undefined);
 
     try {
-      const result = await api.assistLlm({
-        mode: resolvedMode,
-        text: currentText,
-        ...(resolvedInstruction ? { instruction: resolvedInstruction } : {}),
-        ...(params.action ? { action: params.action } : {}),
-        ...(resolvedContext ? { context: resolvedContext } : {}),
-        timeoutMs: DEFAULT_ASSIST_TIMEOUT_MS
-      }, { signal: controller.signal });
-
-      if (controller.signal.aborted) return;
-
-      const appliedText = resolvedMode === 'regex_generate'
-        ? (result.pattern ?? result.text)
-        : result.text;
-
-      undoable.applyAiText(appliedText, {
+      await executeAiAssistFlow({
+        request: signal => api.assistLlm({
+          mode: resolvedMode,
+          text: currentText,
+          ...(resolvedInstruction ? { instruction: resolvedInstruction } : {}),
+          ...(params.action ? { action: params.action } : {}),
+          ...(resolvedContext ? { context: resolvedContext } : {}),
+          timeoutMs: DEFAULT_ASSIST_TIMEOUT_MS
+        }, { signal }),
+        extractText: result => (resolvedMode === 'regex_generate' ? (result.pattern ?? result.text) : result.text),
+        manualApply,
         previousValue: currentText,
-        label: params.resultLabel || L("已生成", "Generated"),
-        skipOnChange: manualApply
+        busyLabel: resolvedBusyLabel,
+        resultLabel: resolvedResultLabel,
+        signal: controller.signal,
+        onBusyStart: nextBusyLabel => {
+          setBusy(true);
+          setBusyLabel(nextBusyLabel);
+        },
+        onApplyText: (appliedText, options) => {
+          undoable.applyAiText(appliedText, options);
+        },
+        onResult,
+        onSuccess: result => {
+          onFlash?.();
+          setInstruction('');
+          if (resolvedMode === 'regex_generate' && result.explanation) {
+            setRegexHint(result.explanation);
+          } else {
+            setOpen(false);
+          }
+        }
       });
-      await onResult?.(result, currentText);
-      onFlash?.();
-      setInstruction('');
-      if (resolvedMode === 'regex_generate' && result.explanation) {
-        setRegexHint(result.explanation);
-      } else {
-        setOpen(false);
-      }
     } catch (err) {
       if (controller.signal.aborted) return;
       const message = err instanceof Error ? err.message : String(err);
@@ -580,6 +595,7 @@ export function AiTextAssistControl({
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
+        busyRef.current = false;
         setBusy(false);
         setBusyLabel(undefined);
       }
@@ -592,6 +608,8 @@ export function AiTextAssistControl({
     activeMode,
     instruction,
     context,
+    locale,
+    L,
     undoable,
     manualApply,
     onResult,
@@ -603,7 +621,7 @@ export function AiTextAssistControl({
     event.preventDefault();
     event.stopPropagation();
     if (!availability.configured || disabled) return;
-    if (busy) return;
+    if (busy || busyRef.current) return;
     if (interaction === 'instant') {
       void executeAssist({
         runMode: mode,
@@ -831,7 +849,7 @@ export function AiTextAssistControl({
                         onClick={() => void executeAssist({
                           runMode: preset.mode,
                           action: preset.action,
-                          resultLabel: L(`已${preset.label.replace(/^按上下文/, '').replace(/^按场景/, '')}`, `Applied: ${preset.label}`)
+                          resultLabel: preset.resultLabel
                         })}
                         className="ui-press inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-200/90 bg-zinc-50/70 px-2.5 text-[11.5px] font-medium text-zinc-700 hover:border-amber-200 hover:bg-amber-50/80 hover:text-amber-800 disabled:opacity-45"
                       >
