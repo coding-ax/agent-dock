@@ -55,7 +55,7 @@ function renderWithProviders(node: ReturnType<typeof createElement>) {
 }
 
 describe('顶栏 Agent「Token 用量 + 账号额度」聚合面板与设置额度卡片', () => {
-  it('AgentQuotaView（设置卡片 & 顶栏嵌入）统一采用卡片 + 细进度条 + 重置倒计时 + 5 分钟缓存，彻底无丑表格', () => {
+  it('AgentQuotaView（设置卡片 & 顶栏嵌入）统一采用 SVG 圆环展示已用比例 + 重置倒计时 + 5 分钟缓存，彻底无丑表格', () => {
     for (const variant of ['card', 'embedded'] as const) {
       const html = renderWithProviders(
         createElement(AgentQuotaView, {
@@ -73,13 +73,18 @@ describe('顶栏 Agent「Token 用量 + 账号额度」聚合面板与设置额�
       expect(html).not.toContain('<tr');
       expect(html).not.toContain('title="');
       expect(html).toContain('Max');
+      expect(html).toContain('data-quota-ring-grid=""');
+      expect(html).toContain('data-quota-ring=""');
       expect(html).toContain('Gemini · 5 小时');
-      expect(html).toContain('剩余 68%');
-      expect(html).toContain('已用 32%');
+      expect(html).toContain('data-used-percent="32"');
+      expect(html).toContain('32%');
+      expect(html).toContain('已用');
+      expect(html).toContain('stroke-emerald-500');
       expect(html).toContain('3 小时 25 分后重置');
       expect(html).toContain('Claude / GPT · 7 天');
-      expect(html).toContain('剩余 14%');
-      expect(html).toContain('bg-amber-500');
+      expect(html).toContain('data-used-percent="86"');
+      expect(html).toContain('86%');
+      expect(html).toContain('stroke-amber-500');
       expect(html).toContain('2 天 5 小时后重置');
       expect(html).toContain('2 分钟前 · 01:58');
       expect(html).toContain('自动缓存 5 分钟');
@@ -121,9 +126,10 @@ describe('顶栏 Agent「Token 用量 + 账号额度」聚合面板与设置额�
     expect(html).toContain('97k');
     expect(html).toContain('$0.3420');
     expect(html).toContain('51.8 t/s');
-    // 第二层：账号额度
+    // 第二层：账号额度（圆环展示已用比例）
     expect(html).toContain('账号额度');
-    expect(html).toContain('剩余 68%');
+    expect(html).toContain('data-used-percent="32"');
+    expect(html).toContain('32%');
     expect(html).toContain('消耗看板');
   });
 

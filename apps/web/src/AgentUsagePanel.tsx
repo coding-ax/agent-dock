@@ -28,11 +28,102 @@ const barToneClass: Record<QuotaTone, string> = {
   danger: 'bg-red-500'
 };
 
+const ringStrokeToneClass: Record<QuotaTone, string> = {
+  normal: 'stroke-emerald-500',
+  warning: 'stroke-amber-500',
+  danger: 'stroke-red-500'
+};
+
+const ringValueToneClass: Record<QuotaTone, string> = {
+  normal: 'text-zinc-900',
+  warning: 'text-amber-600',
+  danger: 'text-red-600'
+};
+
 const remainingToneClass: Record<QuotaTone, string> = {
   normal: 'text-emerald-600',
   warning: 'text-amber-600',
   danger: 'text-red-600'
 };
+
+function QuotaRingGauge({
+  label,
+  usedPercent,
+  tone,
+  size,
+  display,
+  usedLabel,
+  remainingLabel
+}: {
+  label: string;
+  usedPercent: number;
+  tone: QuotaTone;
+  size: number;
+  display?: string;
+  usedLabel: string;
+  remainingLabel: string;
+}) {
+  const used = clampPercent(usedPercent);
+  const usedRounded = Math.round(used);
+  const remainingRounded = Math.max(0, 100 - usedRounded);
+  const strokeWidth = size >= 74 ? 6.5 : 6;
+  const radius = (size - strokeWidth) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const visiblePercent = used > 0 ? Math.max(2, used) : 0;
+  const dashOffset = circumference * (1 - visiblePercent / 100);
+  const tooltipText = `${label} · ${usedLabel} ${usedRounded}% · ${remainingLabel} ${remainingRounded}%${display ? ` (${display})` : ''}`;
+
+  return (
+    <HoverTooltip content={tooltipText}>
+      <div
+        data-quota-ring=""
+        data-used-percent={usedRounded}
+        role="img"
+        aria-label={tooltipText}
+        className="relative inline-flex shrink-0 items-center justify-center select-none"
+        style={{ width: size, height: size }}
+      >
+        <svg
+          width={size}
+          height={size}
+          viewBox={`0 0 ${size} ${size}`}
+          className="-rotate-90"
+          aria-hidden="true"
+        >
+          <circle
+            cx={size / 2}
+            cy={size / 2}
+            r={radius}
+            fill="none"
+            strokeWidth={strokeWidth}
+            className="stroke-zinc-200"
+          />
+          {visiblePercent > 0 && (
+            <circle
+              cx={size / 2}
+              cy={size / 2}
+              r={radius}
+              fill="none"
+              strokeWidth={strokeWidth}
+              strokeLinecap="round"
+              strokeDasharray={circumference}
+              strokeDashoffset={dashOffset}
+              className={`${ringStrokeToneClass[tone]} transition-[stroke-dashoffset] duration-300 ease-out`}
+            />
+          )}
+        </svg>
+        <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center leading-none">
+          <span className={`${size >= 74 ? 'text-[15px]' : 'text-[13.5px]'} font-semibold tabular-nums tracking-tight ${ringValueToneClass[tone]}`}>
+            {usedRounded}%
+          </span>
+          <span className="mt-0.5 text-[9.5px] font-medium text-zinc-400">
+            {usedLabel}
+          </span>
+        </div>
+      </div>
+    </HoverTooltip>
+  );
+}
 
 function defaultQuotaSourceLabel(agentId: string): string {
   switch (agentId.trim().toLowerCase()) {
@@ -228,11 +319,6 @@ export function AgentQuotaView({
   const windows: AgentUsageWindow[] = data?.windows ?? [];
   const accounts = data?.accounts ?? [];
   const hasMultipleAccounts = accounts.length > 1;
-  const gridClass = !embedded && windows.length > 1
-    ? 'grid grid-cols-1 gap-2 sm:grid-cols-2'
-    : embedded
-      ? 'space-y-1.5'
-      : 'space-y-2';
 
   const alternate = data?.alternateSources?.[0];
   const canSwitchSource = Boolean(onSourceChange && (alternate || sourcePreference !== 'auto'));
@@ -384,14 +470,23 @@ export function AgentQuotaView({
           </div>
         )}
 
-        {/* A 类订阅/积分窗口卡片 */}
+        {/* A 类订阅/积分窗口圆环卡片（#36：统一以圆环展示已用比例与重置倒计时） */}
         {windows.length > 0 && (
-          <div className={gridClass}>
+          <div
+            data-quota-ring-grid=""
+            className={
+              embedded
+                ? (windows.length === 1 ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-2 gap-2')
+                : (windows.length === 1
+                    ? 'grid grid-cols-1 gap-2.5 sm:grid-cols-2'
+                    : windows.length >= 3
+                      ? 'grid grid-cols-2 gap-2.5 sm:grid-cols-3'
+                      : 'grid grid-cols-2 gap-2.5')
+            }
+          >
             {windows.map(window => {
               const used = clampPercent(window.usedPercent);
-              const remaining = Math.round(100 - used);
               const tone = window.status === 'cooldown' ? 'warning' : quotaUsageTone(used);
-              const width = used > 0 ? Math.max(2, used) : 0;
               const countdown = formatQuotaResetCountdown(window.resetsAt, now);
               const exactClock = formatQuotaResetClock(window.resetsAt);
               const runsOut = formatQuotaRunsOutCountdown(window.runsOutAt, now);
@@ -400,51 +495,55 @@ export function AgentQuotaView({
                 <div
                   key={window.label}
                   data-quota-window={window.label}
-                  className={`rounded-xl border border-zinc-200/80 ${cardSurface} ${cardPad}`}
+                  className={`flex flex-col items-center rounded-xl border border-zinc-200/80 text-center ${cardSurface} ${embedded ? 'px-2.5 py-2.5' : 'px-3 py-3'}`}
                 >
-                  <div className="flex items-baseline justify-between gap-2">
-                    <div className="flex min-w-0 items-center gap-1.5">
-                      <span className="min-w-0 truncate text-[12px] font-medium text-zinc-800">{window.label}</span>
+                  <QuotaRingGauge
+                    label={window.label}
+                    usedPercent={used}
+                    tone={tone}
+                    size={embedded ? 64 : 76}
+                    display={window.display}
+                    usedLabel={L("已用", "Used")}
+                    remainingLabel={L("剩余", "Left")}
+                  />
+                  <div className="mt-2 flex max-w-full items-center justify-center gap-1">
+                    <HoverTooltipText
+                      content={window.label}
+                      className="max-w-full truncate text-[12px] font-medium text-zinc-800"
+                    >
+                      {window.label}
+                    </HoverTooltipText>
+                  </div>
+                  {(window.status === 'cooldown' || (window.aggregated && sourceMeta?.accountCount && sourceMeta.accountCount > 1)) && (
+                    <div className="mt-1 flex flex-wrap items-center justify-center gap-1">
                       {window.aggregated && sourceMeta?.accountCount && sourceMeta.accountCount > 1 && (
-                        <span className="shrink-0 rounded bg-zinc-200/70 px-1 py-px text-[10px] font-medium text-zinc-600">
+                        <span className="shrink-0 rounded bg-zinc-200/70 px-1.5 py-px text-[10px] font-medium text-zinc-600">
                           {L(`${sourceMeta.accountCount} 账号汇总`, `${sourceMeta.accountCount} accounts`)}
                         </span>
                       )}
                       {window.status === 'cooldown' && (
-                        <span className="shrink-0 rounded bg-amber-100 px-1 py-px text-[10px] font-medium text-amber-700">
-                          
+                        <span className="shrink-0 rounded bg-amber-100 px-1.5 py-px text-[10px] font-medium text-amber-700">
                           {L("冷却中", "Cooldown")}
                         </span>
                       )}
                     </div>
-                    <span className={`shrink-0 text-[12px] font-semibold tabular-nums ${remainingToneClass[tone]}`}>
-                      
-                      {L("剩余", "left")} {remaining}%
-                    </span>
-                  </div>
-                  <div className={`${embedded ? 'mt-1.5' : 'mt-2'} h-1.5 w-full overflow-hidden rounded-full bg-zinc-200`}>
-                    <div
-                      className={`h-full rounded-full transition-[width] duration-300 ease-out ${barToneClass[tone]}`}
-                      style={{ width: `${width}%` }}
-                    />
-                  </div>
-                  <div className={`${embedded ? 'mt-1' : 'mt-1.5'} flex items-center justify-between gap-2 text-[11px] tabular-nums text-zinc-500`}>
-                    <span className="min-w-0 truncate">
-                      
-                      {L("已用", "Used")} {Math.round(used)}%{window.display ? ` · ${window.display}` : ''}
-                    </span>
-                    {countdown && (
-                      <HoverTooltipText
-                        content={exactClock ? L(`将于 ${exactClock} 重置`, `Resets at ${exactClock}`) : undefined}
-                        className="inline-flex shrink-0 items-center gap-1 text-zinc-400"
-                      >
-                        <Clock size={10} className="shrink-0"/>
-                        <span>{countdown}</span>
-                      </HoverTooltipText>
-                    )}
-                  </div>
+                  )}
+                  {window.display && (
+                    <div className="mt-0.5 max-w-full truncate text-[10.5px] tabular-nums text-zinc-500">
+                      {window.display}
+                    </div>
+                  )}
+                  {countdown && (
+                    <HoverTooltipText
+                      content={exactClock ? L(`将于 ${exactClock} 重置`, `Resets at ${exactClock}`) : undefined}
+                      className="mt-1 inline-flex max-w-full items-center justify-center gap-1 text-[10.5px] tabular-nums text-zinc-400"
+                    >
+                      <Clock size={10} className="shrink-0"/>
+                      <span className="truncate">{countdown}</span>
+                    </HoverTooltipText>
+                  )}
                   {runsOut && (
-                    <div className="mt-1 flex items-center gap-1 text-[10.5px] tabular-nums text-amber-600">
+                    <div className="mt-1 flex max-w-full items-center justify-center gap-1 text-[10px] tabular-nums text-amber-600">
                       <AlertTriangle size={10} className="shrink-0"/>
                       <HoverTooltipText
                         content={runsOutClock ? L(`按当前速率预计 ${runsOutClock} 耗尽`, `Est. depletion at ${runsOutClock}`) : undefined}
