@@ -266,6 +266,15 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
       openChatLookup,
       mainSession: {
         id: () => assistant?.mainSessionId,
+        resolve: async () => {
+          const session = await assistant?.getMainSession();
+          if (!session) return undefined;
+          return {
+            id: session.id,
+            state: session.state,
+            ...(session.archivedAt ? { archivedAt: session.archivedAt } : {})
+          };
+        },
         dispatch: async input => {
           const sessionId = assistant?.mainSessionId;
           if (!sessionId) throw new Error('还没有指定主会话');

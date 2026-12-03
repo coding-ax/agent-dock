@@ -24,6 +24,7 @@ const baseConfig = (overrides: Partial<LarkAvatarConfig> = {}): LarkAvatarConfig
   replyMode: 'direct',
   replyForwardMode: 'all',
   emojiReactions: false,
+  messageRoute: 'avatar',
   reactionTriggerEnabled: true,
   reactionTriggerEmoji: 'THUMBSUP',
   reactionTriggerRoute: 'main',

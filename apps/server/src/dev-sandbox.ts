@@ -65,6 +65,7 @@ export function sandboxEnv(sandbox: DevSandbox, base: NodeJS.ProcessEnv = proces
     // SANDBOX 标记是硬前置：只带 ALLOW_REACTION_TEST 的正式实例不会注册这两个端点。
     AGENTDOCK_DEV_SANDBOX: 'true',
     AGENTDOCK_ALLOW_REACTION_TEST: 'true',
+    AGENTDOCK_ALLOW_MESSAGE_TEST: 'true',
     agentdock_database: sandbox.database
   };
   const pathKey = process.platform === 'win32'

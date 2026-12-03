@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openDatabase } from '@agent-dock/agent-dock-storage';
 import protobuf from 'protobufjs';
 import type { AgentEvent } from '@agent-dock/agent-dock-shared';
-import { LarkAvatarService, type LarkAvatarRuntime } from './service.js';
+import { LarkAvatarService, type LarkAvatarMainSession, type LarkAvatarRuntime } from './service.js';
 import { LarkAvatarStore, MAX_INBOX_ITEMS } from './store.js';
 import type { LarkProtocolClientHandlers, LarkProtocolClientLike } from './protocol/client.js';
 import { encodePutMessageRequest, type LarkIncomingMessage } from './protocol/proto.js';
@@ -82,7 +82,7 @@ const message = (input: Partial<LarkIncomingMessage> = {}): LarkIncomingMessage 
 const fakeRuntime = () => {
   const sessions = new Map<string, { id: string }>();
   const listeners = new Map<string, Set<(event: AgentEvent) => void>>();
-  const dispatched: Array<{ sessionId: string; prompt: string; agentPrompt?: string }> = [];
+  const dispatched: Array<{ sessionId: string; prompt: string; agentPrompt?: string; mode?: 'queue' | 'interrupt'; clientMessageId?: string }> = [];
   const started: Array<{ agentId: string; cwd?: string; model?: string; reasoningEffort?: string; source?: string; sourceId?: string; systemPrompt?: string }> = [];
   let sequence = 0;
   const emit = (sessionId: string, type: AgentEvent['type'], data: unknown) => {
@@ -104,9 +104,15 @@ const fakeRuntime = () => {
       sessions.set(session.id, session);
       return session;
     },
-    async dispatch(id, prompt, _mode, agentPrompt) {
+    async dispatch(id, prompt, mode, agentPrompt, _risk, _origin, clientMessageId) {
       const taskId = `task_${++sequence}`;
-      dispatched.push({ sessionId: id, prompt, ...(agentPrompt ? { agentPrompt } : {}) });
+      dispatched.push({
+        sessionId: id,
+        prompt,
+        ...(agentPrompt ? { agentPrompt } : {}),
+        ...(mode ? { mode } : {}),
+        ...(clientMessageId ? { clientMessageId } : {})
+      });
       queueMicrotask(() => {
         emit(id, 'task', { task: { id: taskId, status: 'running' } });
         emit(id, 'text', { text: '第一段' });
@@ -208,6 +214,7 @@ const createService = (input: {
   runtime?: LarkAvatarRuntime;
   llm?: { run(input: { prompt: string }): Promise<{ text: string }> };
   existingStore?: LarkAvatarStore;
+  mainSession?: LarkAvatarMainSession;
 } = {}) => {
   const store = input.existingStore ?? new LarkAvatarStore(':memory:');
   if (!input.existingStore) stores.push(store);
@@ -218,7 +225,8 @@ const createService = (input: {
     fetcher: input.fetcher ?? authFetcher() as unknown as typeof fetch,
     clientFactory: () => input.client ?? fakeClient().client,
     clock: () => new Date('2026-01-01T00:00:00.000Z'),
-    llm: input.llm
+    llm: input.llm,
+    ...(input.mainSession ? { mainSession: input.mainSession } : {})
   });
   services.push(service);
   return service;
@@ -230,7 +238,7 @@ describe('Lark avatar service', () => {
     await service.saveConfig({
       region: 'feishu', triggerPrefix: '!ai', contextMessages: 6,
       contextScope: 'chat', replyInTopic: false, replyMode: 'quote',
-      emojiReactions: true, replySignature: '—— AI 替身', agentTimeoutSeconds: 900,
+      emojiReactions: true, messageRoute: 'main', replySignature: '—— AI 替身', agentTimeoutSeconds: 900,
       listenChats: ['oc_1'],
       agentId: 'claude', model: 'opus', reasoningEffort: 'high', workspace: '/tmp/avatar-work'
     });
@@ -238,7 +246,7 @@ describe('Lark avatar service', () => {
     expect(service.publicState()?.config).toMatchObject({
       region: 'feishu', triggerPrefix: '!ai', contextMessages: 6,
       contextScope: 'chat', replyInTopic: false, replyMode: 'quote',
-      emojiReactions: true, replySignature: '—— AI 替身', agentTimeoutSeconds: 900,
+      emojiReactions: true, messageRoute: 'main', replySignature: '—— AI 替身', agentTimeoutSeconds: 900,
       listenChats: ['oc_1'],
       agentId: 'claude', model: 'opus', reasoningEffort: 'high', workspace: '/tmp/avatar-work'
     });
@@ -585,6 +593,94 @@ describe('Lark avatar service', () => {
     await vi.waitFor(() => expect(fake.sent).toHaveLength(1));
     expect(fake.sent[0]?.text).toContain('@自己');
     expect(runtime.dispatched).toHaveLength(0);
+  });
+
+  it('routes a triggered message into the main session and queues while it is busy', async () => {
+    const fake = fakeClient();
+    const runtime = fakeRuntime();
+    const mainSession: LarkAvatarMainSession = {
+      id: () => 'ses_main',
+      resolve: async () => ({ id: 'ses_main', state: 'thinking' }),
+      dispatch: async () => ({ id: 'task_main', status: 'queued' })
+    };
+    const service = createService({ client: fake.client, runtime: runtime.runtime, mainSession });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    await service.saveConfig({ messageRoute: 'main' });
+
+    await fake.emit({ messageId: 'om_main_route', fromId: '42', chatId: 'oc_chat', content: '/ai 整理发布说明' });
+
+    await vi.waitFor(() => expect(runtime.dispatched).toHaveLength(1));
+    expect(runtime.dispatched[0]).toMatchObject({
+      sessionId: 'ses_main',
+      prompt: '整理发布说明',
+      mode: 'queue',
+      clientMessageId: 'lark-avatar:om_main_route'
+    });
+    expect(runtime.started).toHaveLength(0);
+    await vi.waitFor(() => expect(fake.sent).toHaveLength(1));
+    expect(fake.sent[0]).toMatchObject({ chatId: 'oc_chat', text: '第一段，第二段' });
+  });
+
+  it('falls back to an avatar session with a notice when no main session exists', async () => {
+    const fake = fakeClient();
+    const runtime = fakeRuntime();
+    const mainSession: LarkAvatarMainSession = {
+      id: () => undefined,
+      resolve: async () => undefined,
+      dispatch: async () => ({ id: 'task_main', status: 'queued' })
+    };
+    const service = createService({ client: fake.client, runtime: runtime.runtime, mainSession });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    await service.saveConfig({ messageRoute: 'main' });
+
+    await fake.emit({ messageId: 'om_main_missing', fromId: '42', chatId: 'oc_chat', content: '/ai 没有主会话' });
+
+    await vi.waitFor(() => expect(runtime.dispatched).toHaveLength(1));
+    expect(runtime.started[0]).toMatchObject({ source: 'lark-avatar' });
+    expect(runtime.dispatched[0]).toMatchObject({ sessionId: 'ses_1', prompt: '没有主会话' });
+    expect(fake.sent[0]?.text).toContain('还没有主会话');
+  });
+
+  it('falls back to an avatar session with an archived notice when the main session is archived', async () => {
+    const fake = fakeClient();
+    const runtime = fakeRuntime();
+    const mainSession: LarkAvatarMainSession = {
+      id: () => 'ses_main',
+      resolve: async () => ({ id: 'ses_main', archivedAt: '2026-01-01T00:00:00.000Z' }),
+      dispatch: async () => ({ id: 'task_main', status: 'queued' })
+    };
+    const service = createService({ client: fake.client, runtime: runtime.runtime, mainSession });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    await service.saveConfig({ messageRoute: 'main' });
+
+    await fake.emit({ messageId: 'om_main_archived', fromId: '42', chatId: 'oc_chat', content: '/ai 主会话归档了' });
+
+    await vi.waitFor(() => expect(runtime.dispatched).toHaveLength(1));
+    expect(runtime.started).toHaveLength(1);
+    expect(fake.sent[0]?.text).toContain('已归档');
+  });
+
+  it('dedupes replayed messages and ignores the agent reply echoed back as a self message', async () => {
+    const fake = fakeClient();
+    const runtime = fakeRuntime();
+    const mainSession: LarkAvatarMainSession = {
+      id: () => 'ses_main',
+      resolve: async () => ({ id: 'ses_main' }),
+      dispatch: async () => ({ id: 'task_main', status: 'queued' })
+    };
+    const service = createService({ client: fake.client, runtime: runtime.runtime, mainSession });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    await service.saveConfig({ messageRoute: 'main' });
+    const trigger = { messageId: 'om_main_dedupe', fromId: '42', chatId: 'oc_chat', content: '/ai 只投递一次' };
+
+    await fake.emit(trigger);
+    await fake.emit(trigger);
+    await vi.waitFor(() => expect(fake.sent).toHaveLength(1));
+    expect(runtime.dispatched).toHaveLength(1);
+
+    // 替身自己发回飞书的正文作为本人消息回声时，不能再触发一轮。
+    await fake.emit({ messageId: 'om_echo', fromId: '42', chatId: 'oc_chat', content: '第一段，第二段' });
+    expect(runtime.dispatched).toHaveLength(1);
   });
 
   it('adds 2–3 distinct random reactions to the trigger message when enabled', async () => {

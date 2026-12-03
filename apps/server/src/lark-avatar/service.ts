@@ -48,6 +48,7 @@ import type {
   LarkAvatarCredentials,
   LarkAvatarDraft,
   LarkAvatarInboxItem,
+  LarkAvatarMessageRoute,
   LarkAvatarReactionTrigger,
   LarkAvatarLoginSnapshot,
   LarkAvatarContextScope,
@@ -142,6 +143,8 @@ export interface LarkAvatarOptions {
 
 export interface LarkAvatarMainSession {
   id(): string | undefined;
+  /** 路由前解析主会话；缺省时退回 id()。已归档的主会话由归档字段标记。 */
+  resolve?(): Promise<{ id: string; state?: string; archivedAt?: string } | undefined>;
   dispatch(input: { prompt: string; agentPrompt: string; origin?: string; clientMessageId?: string }): Promise<{ id: string; status: string }>;
 }
 
@@ -288,6 +291,9 @@ const normalizeReplyMode = (value: string | undefined): LarkAvatarReplyMode =>
 const parseReplyForwardMode = (value: unknown): LarkAvatarReplyForwardMode | undefined =>
   value === 'all' || value === 'final_only' || value === 'none' ? value : undefined;
 
+const normalizeMessageRoute = (value: unknown): LarkAvatarMessageRoute | undefined =>
+  value === 'main' || value === 'avatar' ? value : undefined;
+
 const normalizeContextScope = (value: string | undefined): LarkAvatarContextScope =>
   value === 'chat' ? 'chat' : 'anchor';
 
@@ -404,6 +410,8 @@ export class LarkAvatarService {
   private loginAttempt = 0;
   private loginRun?: Promise<LarkAvatarLoginSnapshot>;
   private readonly turnQueues = new Map<string, Promise<void>>();
+  /** 主会话路由缺主/已归档时，每个聊天每种原因只提示一次，避免每条消息都刷屏。 */
+  private readonly mainRouteNoticed = new Set<string>();
   private readonly recentSentIds = new Map<string, number>();
   private readonly recentSentTexts = new Map<string, number>();
   /**
@@ -499,6 +507,7 @@ export class LarkAvatarService {
         replyMode: state.config.replyMode,
         replyForwardMode: state.config.replyForwardMode,
         emojiReactions: state.config.emojiReactions,
+        messageRoute: state.config.messageRoute,
         reactionTriggerEnabled: state.config.reactionTriggerEnabled,
         reactionTriggerEmoji: state.config.reactionTriggerEmoji,
         reactionTriggerRoute: state.config.reactionTriggerRoute,
@@ -672,6 +681,12 @@ export class LarkAvatarService {
       emojiReactions: typeof input.emojiReactions === 'boolean'
         ? input.emojiReactions
         : current?.config.emojiReactions ?? false,
+      messageRoute: (() => {
+        if (input.messageRoute === undefined) return current?.config.messageRoute ?? 'avatar';
+        const route = normalizeMessageRoute(input.messageRoute);
+        if (!route) throw new RuntimeError('INVALID_MESSAGE_ROUTE', '消息路由只能是 avatar 或 main', 400);
+        return route;
+      })(),
       reactionTriggerEnabled: typeof input.reactionTriggerEnabled === 'boolean'
         ? input.reactionTriggerEnabled
         : current?.config.reactionTriggerEnabled ?? false,
@@ -862,6 +877,44 @@ export class LarkAvatarService {
     }
   }
 
+  /**
+   * 仅隔离沙箱：安装内存 mock 协议客户端并伪造本人身份，
+   * 让 message-test 走完整的 inbound → 触发 → 路由链路，同时不访问飞书网络。
+   */
+  attachTestClient(client: LarkProtocolClientLike, account: LarkAvatarAccount): void {
+    const state = this.store.getState();
+    const now = this.clock().toISOString();
+    this.credentials = {
+      region: 'feishu',
+      cookies: { session: 'sandbox-message-test' },
+      savedAt: Date.now(),
+      deviceId: 'sandbox',
+      appKey: '',
+      userId: account.userId,
+      csrfToken: '',
+      webAppId: ''
+    };
+    this.client = client;
+    this.store.saveState({
+      id: state?.id ?? `avatar_${randomUUID()}`,
+      config: state?.config ?? this.defaultConfig('feishu'),
+      account,
+      state: 'connected',
+      createdAt: state?.createdAt ?? now,
+      updatedAt: now
+    });
+    this.chatCache.clear();
+    this.chatterCache.clear();
+    this.idResolver.clear();
+  }
+
+  /** 仅隔离沙箱：注入一条模拟飞书推送，并等待该聊天的触发队列跑完。 */
+  async ingestTestMessage(message: LarkIncomingMessage): Promise<boolean> {
+    const handled = await this.handleIncomingMessage(message, false);
+    await this.turnQueues.get(message.chatId)?.catch(() => undefined);
+    return handled;
+  }
+
   cancelQrLogin(): LarkAvatarLoginSnapshot {
     this.login?.cancel();
     this.login = undefined;
@@ -875,31 +928,7 @@ export class LarkAvatarService {
     const now = this.clock().toISOString();
     const config: LarkAvatarConfig = current?.config
       ? { ...current.config, region: credentials.region }
-      : {
-          region: credentials.region,
-          triggerPrefix: defaultTriggerPrefix,
-          contextMessages: defaultContextMessages,
-          contextScope: 'anchor',
-          replyInTopic: true,
-          replyMode: 'direct',
-          replyForwardMode: DEFAULT_REPLY_FORWARD_MODE,
-          emojiReactions: false,
-          reactionTriggerEnabled: false,
-          reactionTriggerEmoji: '',
-          reactionTriggerRoute: 'main',
-          reactionTriggerIgnoreBots: true,
-          replySignature: '',
-          agentTimeoutSeconds: 7_200,
-          listening: true,
-          listenChats: [],
-          inboxMaxItems: DEFAULT_INBOX_MAX_ITEMS,
-          inboxCleanupWarnThreshold: DEFAULT_INBOX_CLEANUP_WARN_THRESHOLD,
-          allowedSenders: [],
-          agentId: this.agentId,
-          model: '',
-          reasoningEffort: '',
-          workspace: ''
-        };
+      : this.defaultConfig(credentials.region);
     this.store.saveState({
       id: current?.id ?? `avatar_${randomUUID()}`,
       config,
@@ -913,6 +942,35 @@ export class LarkAvatarService {
     this.chatterCache.clear();
     this.idResolver.clear();
     if (config.listening !== false) this.startClient(credentials);
+  }
+
+  private defaultConfig(region: LarkRegionName): LarkAvatarConfig {
+    return {
+      region,
+      triggerPrefix: defaultTriggerPrefix,
+      contextMessages: defaultContextMessages,
+      contextScope: 'anchor',
+      replyInTopic: true,
+      replyMode: 'direct',
+      replyForwardMode: DEFAULT_REPLY_FORWARD_MODE,
+      emojiReactions: false,
+      messageRoute: 'avatar',
+      reactionTriggerEnabled: false,
+      reactionTriggerEmoji: '',
+      reactionTriggerRoute: 'main',
+      reactionTriggerIgnoreBots: true,
+      replySignature: '',
+      agentTimeoutSeconds: 7_200,
+      listening: true,
+      listenChats: [],
+      inboxMaxItems: DEFAULT_INBOX_MAX_ITEMS,
+      inboxCleanupWarnThreshold: DEFAULT_INBOX_CLEANUP_WARN_THRESHOLD,
+      allowedSenders: [],
+      agentId: this.agentId,
+      model: '',
+      reasoningEffort: '',
+      workspace: ''
+    };
   }
 
   disconnect(): void {
@@ -1396,6 +1454,17 @@ export class LarkAvatarService {
     }
 
     const replyForwardMode = state.config.replyForwardMode;
+    // 路由只解析一次：主会话模式在忙时由 runtime 的 queue 语义排队，
+    // 缺主会话/主会话已归档时回退独立替身会话并提示一次。
+    const route = await this.resolveMessageRoute(input.item, input.item.chatName);
+    if (route.fallback) {
+      const noticeKey = `${input.item.chatId}\u0000${route.fallback}`;
+      if (!this.mainRouteNoticed.has(noticeKey)) {
+        this.mainRouteNoticed.add(noticeKey);
+        await this.notifyMainRouteFallback(input.item, route.fallback, input.replyTarget);
+      }
+    }
+    const sessionId = route.sessionId ?? await this.sessionForThread(input.item, input.item.chatName);
 
     // Codex fast 模式控制命令（#31）：在拉取群上下文与拼接 buildAgentPrompt 之前拦截 `/ai /fast ...`，
     // 直接作用于底层 ACP `fast-mode` 配置项并返回清晰反馈，绝不把 `/fast` 当普通消息发给模型。
@@ -1403,7 +1472,6 @@ export class LarkAvatarService {
     const fastCmd = parseFastModeCommand(input.prompt);
     if (fastCmd) {
       try {
-        const sessionId = await this.sessionForThread(input.item);
         const session = await this.runtime.getSession(sessionId);
         const fastResult = await executeFastModeCommand(
           this.runtime,
@@ -1472,13 +1540,13 @@ export class LarkAvatarService {
     });
 
     try {
-      const sessionId = await this.sessionForThread(input.item, contextLookup.chat?.name);
       await this.streamAgentTurn({
         sessionId,
         prompt: effectivePrompt,
         agentPrompt,
         item: input.item,
         replyForwardMode,
+        ...(route.routedToMain ? { clientMessageId: `lark-avatar:${input.item.messageId}` } : {}),
         ...(input.replyTarget ? { replyTarget: input.replyTarget } : {}),
         timeoutMs: state.config.agentTimeoutSeconds * 1000
       });
@@ -1578,6 +1646,8 @@ export class LarkAvatarService {
     item: LarkAvatarInboxItem;
     replyForwardMode?: LarkAvatarReplyForwardMode;
     replyTarget?: LarkReplyTarget;
+    /** 主会话路由的幂等键：网络/重启重放不会重复投递同一轮。 */
+    clientMessageId?: string;
     timeoutMs?: number;
   }): Promise<void> {
     const replyForwardMode = input.replyForwardMode ?? DEFAULT_REPLY_FORWARD_MODE;
@@ -1692,7 +1762,15 @@ export class LarkAvatarService {
     const unsubscribe = this.runtime.subscribe(input.sessionId, handle);
     let timeout: NodeJS.Timeout | undefined;
     try {
-      const task = await this.runtime.dispatch(input.sessionId, input.prompt, 'queue', input.agentPrompt);
+      const task = await this.runtime.dispatch(
+        input.sessionId,
+        input.prompt,
+        'queue',
+        input.agentPrompt,
+        undefined,
+        undefined,
+        input.clientMessageId
+      );
       taskId = task.id;
       const pending = buffered.splice(0);
       for (const event of pending) handle(event);
@@ -1818,6 +1896,54 @@ export class LarkAvatarService {
     } catch (error) {
       this.log.warn(`飞书替身 Agent 生成回复失败：${error instanceof Error ? error.message : String(error)}`);
       return '';
+    }
+  }
+
+  /**
+   * 触发消息的路由。`messageRoute=main` 时优先当前主会话，复用其上下文；
+   * 主会话缺失或已归档则回退到独立替身会话，并通过 fallback 让调用方提示用户。
+   * 返回的 sessionId 只解析一次，fast 命令与正常轮次共用同一个会话。
+   */
+  private async resolveMessageRoute(
+    item: LarkAvatarInboxItem,
+    chatName?: string
+  ): Promise<{ sessionId?: string; routedToMain: boolean; fallback?: 'missing' | 'archived' }> {
+    const config = this.store.getState()?.config;
+    if (config?.messageRoute !== 'main') {
+      return { sessionId: await this.sessionForThread(item, chatName), routedToMain: false };
+    }
+    const port = this.mainSession;
+    let resolved: { id: string; state?: string; archivedAt?: string } | undefined;
+    try {
+      resolved = port
+        ? (port.resolve ? await port.resolve() : (port.id() ? { id: port.id()! } : undefined))
+        : undefined;
+    } catch (error) {
+      this.log.warn(`飞书替身解析主会话失败：${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (resolved && !resolved.archivedAt) {
+      this.mainRouteNoticed.clear();
+      return { sessionId: resolved.id, routedToMain: true };
+    }
+    // 先返回回退原因，让调用方发出提示后再创建独立会话：创建会话本身也可能失败
+    // （例如 Agent 未登录），不能让提示一起被吞掉。
+    return { routedToMain: false, fallback: resolved?.archivedAt ? 'archived' : 'missing' };
+  }
+
+  private async notifyMainRouteFallback(
+    item: LarkAvatarInboxItem,
+    reason: 'missing' | 'archived',
+    replyTarget?: LarkReplyTarget
+  ): Promise<void> {
+    const mode = this.store.getState()?.config.replyForwardMode;
+    if (mode === 'none') return;
+    const text = reason === 'archived'
+      ? '主会话已归档，这条消息先由独立替身会话处理。恢复或重新认领主会话后，可在设置里把消息路由切回「主会话」。'
+      : '还没有主会话，这条消息先由独立替身会话处理。认领主会话后，可在设置里把消息路由切回「主会话」。';
+    try {
+      await this.sendAgentText({ item, text, ...(replyTarget ? { replyTarget } : {}) });
+    } catch (error) {
+      this.log.warn(`飞书替身发送主会话回退提示失败：${error instanceof Error ? error.message : String(error)}`);
     }
   }
 

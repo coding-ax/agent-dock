@@ -209,6 +209,7 @@ export interface LarkAvatarConfigSetCliOptions extends LarkAvatarCommonCliOption
   contextScope?: string;
   emojiReactions?: boolean;
   noEmojiReactions?: boolean;
+  messageRoute?: string;
   reactionTrigger?: string;
   reactionEmoji?: string;
   reactionRoute?: string;
@@ -283,6 +284,7 @@ export async function runLarkAvatarConfigShow(options: LarkAvatarCommonCliOption
     `区域：${String(cfg.region ?? 'feishu')}  状态：${String(record.state ?? 'disconnected')}  监听：${cfg.listening ? '开启' : '暂停'}`,
     `回复转发策略：${REPLY_FORWARD_LABELS[String(cfg.replyForwardMode ?? 'final_only')] ?? String(cfg.replyForwardMode)}`,
     `回复方式：${String(cfg.replyMode ?? 'quote')}  话题内回复：${cfg.replyInTopic ? '开' : '关'}  触发前缀：${String(cfg.triggerPrefix ?? '/ai')}`,
+    `消息路由：${cfg.messageRoute === 'main' ? '主会话' : '独立替身会话'}`,
     `上下文：最近 ${String(cfg.contextMessages ?? 12)} 条（范围=${String(cfg.contextScope ?? 'anchor')}）`,
     `记录保留：上限 ${Number(cfg.inboxMaxItems ?? 60) === 0 ? '不限制' : `${String(cfg.inboxMaxItems)} 条`} · 提醒阈值 ${Number(cfg.inboxCleanupWarnThreshold ?? 200) === 0 ? '关闭' : `${String(cfg.inboxCleanupWarnThreshold)} 条`}`,
     `表情触发：${cfg.reactionTriggerEnabled ? `开启（emoji=${String(cfg.reactionTriggerEmoji ?? 'OK')} · 路由=${String(cfg.reactionTriggerRoute ?? 'main')}）` : '关闭'}`,
@@ -317,6 +319,10 @@ export async function runLarkAvatarConfigSet(options: LarkAvatarConfigSetCliOpti
   }
   if (options.emojiReactions) patch.emojiReactions = true;
   if (options.noEmojiReactions) patch.emojiReactions = false;
+  if (options.messageRoute !== undefined) {
+    if (options.messageRoute !== 'avatar' && options.messageRoute !== 'main') throw new Error('--message-route 必须是 avatar 或 main');
+    patch.messageRoute = options.messageRoute;
+  }
   if (options.reactionTrigger !== undefined) {
     const v = options.reactionTrigger.trim().toLowerCase();
     if (v !== 'on' && v !== 'off' && v !== 'true' && v !== 'false') throw new Error('--reaction-trigger 必须是 on 或 off');

@@ -367,6 +367,7 @@ export function LarkAvatarPanel() {
   const [replyMode, setReplyMode] = useState<'direct' | 'quote' | 'thread'>('direct');
   const [replyForwardMode, setReplyForwardMode] = useState<LarkAvatarReplyForwardMode>(DEFAULT_LARK_AVATAR_REPLY_FORWARD_MODE);
   const [emojiReactions, setEmojiReactions] = useState(false);
+  const [messageRoute, setMessageRoute] = useState<'avatar' | 'main'>('avatar');
   const [reactionTriggerEnabled, setReactionTriggerEnabled] = useState(false);
   const [reactionTriggerEmoji, setReactionTriggerEmoji] = useState('');
   const [reactionTriggerRoute, setReactionTriggerRoute] = useState<LarkAvatarReactionRoute>('main');
@@ -455,6 +456,7 @@ export function LarkAvatarPanel() {
     setReplyMode(config.data.config.replyMode);
     setReplyForwardMode(normalizeLarkAvatarReplyForwardMode(config.data.config.replyForwardMode));
     setEmojiReactions(config.data.config.emojiReactions);
+    setMessageRoute(config.data.config.messageRoute === 'main' ? 'main' : 'avatar');
     setReactionTriggerEnabled(config.data.config.reactionTriggerEnabled ?? false);
     setReactionTriggerEmoji(config.data.config.reactionTriggerEmoji ?? '');
     setReactionTriggerRoute(normalizeLarkAvatarReactionRoute(config.data.config.reactionTriggerRoute));
@@ -518,6 +520,7 @@ export function LarkAvatarPanel() {
         replyMode,
         replyForwardMode,
         emojiReactions,
+        messageRoute,
         reactionTriggerEnabled,
         ...reactionEmojiPayload(reactionTriggerEmoji),
         reactionTriggerRoute,
@@ -1419,6 +1422,25 @@ export function LarkAvatarPanel() {
                   <input className={`${input} tabular-nums`} type="number" min={1} max={50} value={contextMessages} onChange={event => setContextMessages(Number(event.target.value) || 10)}/>
                   <p className="mt-1.5 text-[11px] leading-4 text-zinc-400">{L("每次触发时，附上最近 N 条文字消息（含本条触发消息）给 Agent；不是 Agent 的记忆条数，也不影响最近消息面板的保留上限。", "Includes the last N text messages as context on each trigger.")}</p>
                 </label>
+              </div>
+              <div className="mt-3 rounded-xl border border-zinc-200 px-3.5 py-3">
+                <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+                  <div className="min-w-0">
+                    <p className="text-[13px] font-medium text-zinc-900">{L("消息路由", "Message Route")}</p>
+                    <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">{L("独立替身：按聊天/话题复用替身会话；主会话：直接复用主会话上下文，主会话忙时自动排队，不另起会话。", "Avatar: reuse a per-chat avatar session; Main: reuse the companion context and queue when it is busy.")}</p>
+                  </div>
+                  <div className="w-full shrink-0 sm:w-[240px]">
+                    <Segmented<'avatar' | 'main'>
+                      ariaLabel={L("消息路由", "Message route")}
+                      value={messageRoute}
+                      onChange={setMessageRoute}
+                      options={[
+                        { value: 'avatar', label: L("独立替身", "Avatar") },
+                        { value: 'main', label: L("主会话", "Main") }
+                      ]}
+                    />
+                  </div>
+                </div>
               </div>
               <div className="mt-3 rounded-xl bg-zinc-50 px-3.5 py-2.5 text-[11px] leading-5 text-zinc-500">{L("你发送", "Sending ")} <code className="rounded bg-white px-1 py-0.5 font-mono text-zinc-700">{triggerPrefix}  {L("你的问题", "your question")}</code> {L("或", "or")} <code className="rounded bg-white px-1 py-0.5 font-mono text-zinc-700">@自己  {L("你的问题", "your question")}</code> {L("即触发；", "triggers; ")}{activeReplyForwardMeta.shortHint}。</div>
             </section>
