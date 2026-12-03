@@ -10,6 +10,7 @@ import { z } from 'zod';
 import type { AssistantService } from './service.js';
 import type { DraftRecord, TaskCheck } from './types.js';
 import { registerLifecycleRoutes } from './lifecycle-routes.js';
+import { CodexPetPackageError } from './codex-pet-package.js';
 
 const assistantQuickAnswerSchema = z.object({
   questionId: z.string().trim().min(1).max(120).optional(),
@@ -44,6 +45,9 @@ type TaskBody = {
 };
 
 const bad = (message: string) => new RuntimeError('INVALID_ASSISTANT_INPUT', message, 400);
+const badPet = (error: unknown) => error instanceof CodexPetPackageError
+  ? new RuntimeError('INVALID_PET_PACKAGE', error.message, 400)
+  : error;
 
 /** CLI 传了 from 就必须是主会话；网页调用不带 from，由本地 Web 凭证保护。 */
 function assertMain(assistant: AssistantService, from?: string) {
@@ -107,12 +111,62 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
     mainSessionId: assistant.mainSessionId ?? null,
     mainSession: (await assistant.getMainSession()) ?? null,
     companion: (await assistant.getCompanion()) ?? null,
+    pet: await assistant.getCompanionPet(),
     tasks: assistant.listTasks(),
     watches: assistant.listWatches(),
     drafts: assistant.listDrafts(),
     // 小猫的代数、阶段、交接提议、进行中的整理：网页不用再多轮询一个接口。
     lifecycle: await assistant.lifecycle.light()
   }));
+
+  // 主会话形象：内置小猫 + Codex Pets ZIP 导入。素材存本地目录，DB 只存选中 id。
+  app.get('/api/assistant/companion/pets', async () => assistant.listCompanionPets());
+
+  app.post('/api/assistant/companion/pets', async (request, reply) => {
+    const buffer = request.body;
+    if (!Buffer.isBuffer(buffer) || !buffer.length) {
+      throw new RuntimeError('INVALID_PET_PACKAGE', '请以二进制 ZIP 方式上传宠物包', 400);
+    }
+    const headerName = request.headers['x-upload-filename'];
+    const rawName = Array.isArray(headerName) ? headerName[0] : headerName;
+    let originalFilename: string | undefined;
+    try { originalFilename = rawName ? decodeURIComponent(rawName) : undefined; } catch { originalFilename = rawName; }
+    try {
+      const result = await assistant.importCompanionPet(buffer, originalFilename);
+      return reply.code(201).send(result);
+    } catch (error) {
+      throw badPet(error);
+    }
+  });
+
+  app.put<{ Body: { id?: string | null } }>('/api/assistant/companion/pets/active', async request => {
+    try {
+      return await assistant.activateCompanionPet(request.body?.id ?? null);
+    } catch (error) {
+      throw badPet(error);
+    }
+  });
+
+  app.delete<{ Params: { id: string } }>('/api/assistant/companion/pets/:id', async request => {
+    if (request.params.id === 'builtin') throw bad('内置小猫不能删除');
+    try {
+      return await assistant.removeCompanionPet(request.params.id);
+    } catch (error) {
+      throw badPet(error);
+    }
+  });
+
+  for (const kind of ['spritesheet', 'preview'] as const) {
+    app.get<{ Params: { id: string } }>(`/api/assistant/companion/pets/:id/${kind}`, async (request, reply) => {
+      const asset = await assistant.companionPetAsset(request.params.id, kind);
+      if (!asset) throw new RuntimeError('PET_ASSET_NOT_FOUND', '这个形象没有对应的素材', 404);
+      return reply
+        .header('Content-Type', asset.mime)
+        .header('Cache-Control', 'public, max-age=31536000, immutable')
+        .header('X-Content-Type-Options', 'nosniff')
+        .send(asset.data);
+    });
+  }
 
   app.get('/api/assistant/tasks', async () => ({ tasks: assistant.listTasks() }));
 

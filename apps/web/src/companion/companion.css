@@ -69,6 +69,33 @@ html[data-theme="dark"] .ui-cat-blush { fill: rgb(244 114 182 / .3); }
 .ui-cat-typing .ui-cat-sprite { transform: translateY(3%) rotate(0deg); }
 .ui-kitten-face .ui-cat-sprite-box { overflow: hidden; border-radius: 28%; }
 .ui-kitten-face .ui-cat-sprite { inset: auto; left: -2%; top: -2%; width: 124%; height: 124%; object-position: 50% 0; }
+/* Codex Pets：8×9 精灵图按行播放，列从 0% 到 100% 用 steps(N) 采样。 */
+.ui-cat-pet-sprite {
+  position: absolute;
+  inset: 0;
+  display: block;
+  background-repeat: no-repeat;
+  background-size: 800% 900%;
+  background-position-x: 0%;
+  background-position-y: calc(var(--pet-row, 0) * 12.5%);
+  image-rendering: pixelated;
+  pointer-events: none;
+  user-select: none;
+  transform: translate(calc(var(--mx) * 3%), calc(var(--my) * 2%)) rotate(calc(var(--mx) * 4deg));
+  transform-origin: 50% 100%;
+  transition: transform .12s linear;
+}
+.ui-kitten-face .ui-cat-pet-sprite { inset: auto; left: -6%; top: -5%; width: 112%; height: 112%; border-radius: 24%; }
+.ui-cat-typing .ui-cat-pet-sprite { transform: translateY(3%) rotate(0deg); }
+@keyframes ui-cat-pet-play { from { background-position-x: 0%; } to { background-position-x: 100%; } }
+.ui-cat-pet-frames-1 { animation: ui-cat-pet-play 1.1s steps(1, end) infinite; }
+.ui-cat-pet-frames-4 { animation: ui-cat-pet-play 0.92s steps(4, end) infinite; }
+.ui-cat-pet-frames-5 { animation: ui-cat-pet-play 0.94s steps(5, end) infinite; }
+.ui-cat-pet-frames-6 { animation: ui-cat-pet-play 1.1s steps(6, end) infinite; }
+.ui-cat-pet-frames-8 { animation: ui-cat-pet-play 1s steps(8, end) infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .ui-cat-pet-sprite { animation: none !important; }
+}
 .ui-cat-twitching-a .ui-cat-sprite-box { animation: ui-cat-wiggle .3s ease-in-out; }
 .ui-cat-twitching-b .ui-cat-sprite-box { animation: ui-cat-wiggle-alt .3s ease-in-out; }
 @keyframes ui-cat-wiggle { 0%, 100% { rotate: 0deg; } 30% { rotate: -3deg; } 65% { rotate: 2deg; } }

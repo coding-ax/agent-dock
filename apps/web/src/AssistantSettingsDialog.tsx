@@ -8,6 +8,7 @@ import { ConfirmDialog } from './ui-controls';
 import { HoverTooltip } from './HoverTooltip';
 import { Kitten } from './companion/Kitten';
 import { CatProfile } from './companion/CatProfile';
+import { CompanionPetPicker } from './companion/CompanionPetPicker';
 import { pickKittenName, sinceLabel } from './companion/companion-model';
 import { useCompanion } from './companion/useCompanion';
 import { useCompanionStore } from './companion/companion-store';
@@ -81,6 +82,8 @@ export function AssistantSettingsDialog({ onClose, onOpenMain, onAdopt, onOpenSe
         </div>
         <button type="button" onClick={onAdopt} className="inline-flex h-9 w-full shrink-0 items-center justify-center gap-1.5 rounded-full bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-700 sm:w-auto"><PawPrint size={14}/>{L("去认领", "Adopt")}</button>
       </div>}
+
+      {info.adopted && main && <CompanionPetPicker activeFallback={info.pet}/>}
 
       {info.adopted && main && <CatProfile
         onOpenSession={id => onOpenSession?.(id)}

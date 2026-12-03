@@ -518,12 +518,26 @@ export type AssistantDraft = {
 };
 /** 主会话在界面上的形象：认领回家的小猫。旧服务端没有这个字段。 */
 export type AssistantCompanion = { name: string; adoptedAt: string };
+export type AssistantCompanionPet = {
+  id: string;
+  name: string;
+  source: 'builtin' | 'custom';
+  description?: string;
+  spriteUrl?: string;
+  previewUrl?: string;
+  columns: number;
+  rows: number;
+  frameCounts: number[];
+  importedAt?: string;
+};
 export type AssistantReview = {
   id: string; taskId: string; verdict: 'accepted' | 'rework' | 'needs_user' | 'cancelled';
   checks: Array<{ criterion: string; met: boolean; evidence?: string }>; note?: string; createdAt: string;
 };
 export type AssistantState = {
   mainSessionId: string | null; mainSession: Session | null; companion?: AssistantCompanion | null;
+  /** 当前主会话形象；旧服务端没有该字段时回退内置小猫。 */
+  pet?: AssistantCompanionPet | null;
   tasks: AssistantTask[]; watches: AssistantWatch[]; drafts: AssistantDraft[];
   /** 小猫的一生（代数、阶段、交接提议、整理轮次）。旧服务端没有这个字段。 */
   lifecycle?: AssistantLifecycleLight | null;
@@ -1252,6 +1266,18 @@ export const api = {
   assistantState: () => json<AssistantState>('/api/assistant/state', undefined, true),
   assistantSetMain: (body: { sessionId?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string; name?: string }) => json<{ session: Session; companion?: AssistantCompanion | null }>('/api/assistant/main', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantRenameCompanion: (name: string) => json<{ companion: AssistantCompanion }>('/api/assistant/companion', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }) }),
+  assistantCompanionPets: () => json<{ active: AssistantCompanionPet; pets: AssistantCompanionPet[] }>('/api/assistant/companion/pets'),
+  assistantImportCompanionPet: (file: Blob) => json<{ active: AssistantCompanionPet; pet: AssistantCompanionPet; warnings: string[] }>('/api/assistant/companion/pets', {
+    method: 'POST',
+    headers: { 'content-type': 'application/zip', 'x-upload-filename': encodeURIComponent((file as File).name || 'pet.zip') },
+    body: file
+  }),
+  assistantActivateCompanionPet: (id: string | null) => json<{ active: AssistantCompanionPet; pets: AssistantCompanionPet[] }>('/api/assistant/companion/pets/active', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ id })
+  }),
+  assistantRemoveCompanionPet: (id: string) => json<{ active: AssistantCompanionPet; pets: AssistantCompanionPet[]; removed: boolean }>(`/api/assistant/companion/pets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   assistantTask: (id: string) => json<{ task: AssistantTask; reviews?: AssistantReview[] }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, undefined, true),
   assistantClearMain: () => json<{ ok: boolean }>('/api/assistant/main', { method: 'DELETE' }),
   assistantStartTask: (body: { title: string; notes?: string; doneWhen: string[]; expectMinutes?: number; agentId?: string; cwd?: string; model?: string; plan?: boolean }) => json<{ task: AssistantTask }>('/api/assistant/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),

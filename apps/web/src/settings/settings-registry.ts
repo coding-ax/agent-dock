@@ -383,7 +383,7 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     descriptionKey: 'settings.search.assistant.desc',
     category: 'automation',
     section: 'assistant',
-    keywords: ['小猫', '督办', '主会话', '认领', '改名', '便签', '交接', '退休', '生命周期', 'xiaomao', 'duban', 'xiaomaoyuduban', 'zhuhuihua', 'renling', 'bianqian', 'jiaojie', 'xm', 'db', 'xmdb', 'assistant', 'companion', 'cat', 'kitten', 'supervision']
+    keywords: ['小猫', '督办', '主会话', '认领', '改名', '形象', '宠物', '换形象', '导入', 'codex pets', 'codexpets', '精灵图', '便签', '交接', '退休', '生命周期', 'xiaomao', 'duban', 'xiaomaoyuduban', 'zhuhuihua', 'renling', 'xingxiang', 'chongwu', 'daoru', 'bianqian', 'jiaojie', 'xm', 'db', 'xmdb', 'assistant', 'companion', 'cat', 'kitten', 'pet', 'pets', 'avatar', 'sprite', 'supervision']
   },
   {
     id: 'task-recovery',
