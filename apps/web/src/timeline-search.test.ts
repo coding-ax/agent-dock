@@ -158,7 +158,7 @@ describe('searchTimeline', () => {
     expect(searchTimeline({ turns, query: '   ' })).toEqual([]);
   });
 
-  it('finds matches across multiple interleaved assistant prose paragraphs and separate collapsible activity blocks in visual order (#37)', () => {
+  it('finds matches across intermediate prose collected into one activity block and the final answer in visual order', () => {
     const tasks: Task[] = [
       {
         id: 'task-1',
@@ -179,14 +179,12 @@ describe('searchTimeline', () => {
 
     const turns = groupTimelineSections(buildTimelineSections(buildTimeline(events, tasks, []), tasks));
     const matches = searchTimeline({ turns, query: 'alpha-step' });
-    // 去重按命中项视觉顺序校验：思考块 1 -> 正文段 1 -> 工具块 2 -> 最终正文段 2
+    // 去重按命中项视觉顺序校验：过程块（思考/中间正文/工具） -> 最终回答正文
     const orderedKeys = matches
       .map(m => ({ kind: m.sectionKind, itemKey: m.itemKey, hasStep: Boolean(m.stepId) }))
       .filter((item, index, list) => index === 0 || list[index - 1]!.itemKey !== item.itemKey);
     expect(orderedKeys).toEqual([
       { kind: 'activity', itemKey: 'activity-group-ev-2', hasStep: true },
-      { kind: 'event', itemKey: 'ev-3', hasStep: false },
-      { kind: 'activity', itemKey: 'activity-group-ev-4', hasStep: true },
       { kind: 'event', itemKey: 'ev-5', hasStep: false }
     ]);
   });
