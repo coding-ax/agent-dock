@@ -112,6 +112,24 @@ describe('AskUserQuestion frontend rendering', () => {
     expect(html).toContain('飞书 · 暮雪离歌');
     expect(html).toContain('PostgreSQL');
     expect(html).not.toContain('data-ask-submit');
+    // 回答后仍保留完整原始选项：未选项也要在 DOM 中，仅通过 data-selected 区分
+    expect(html).toContain('data-ask-toggle-original=""');
+    expect(html).toContain('查看原始');
+    expect(html).toContain('data-ask-original=""');
+    expect(html).toMatch(/data-ask-original-option="sqlite"[^>]*data-selected="false"/);
+    expect(html).toMatch(/data-ask-original-option="postgres"[^>]*data-selected="true"/);
+
+    const webAnsweredMap = new Map([['ask_storage', sampleWebAnswerPayload]]);
+    const webHtml = renderTimelineItem({
+      event: sampleAssistantEvent,
+      final: true,
+      replay: true,
+      sessionId: 'ses_1',
+      askUserQuestionXmlEnabled: true,
+      askAnswersByQuestionId: webAnsweredMap
+    });
+    expect(webHtml).toMatch(/data-ask-original-other="q1" data-selected="true"/);
+    expect(webHtml).toContain('开启 WAL 模式');
   });
 
   it('renders bespoke Q&A answer turn cards distinguishing Web and Lark sources', () => {
