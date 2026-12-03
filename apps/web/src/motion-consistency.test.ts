@@ -208,4 +208,14 @@ describe('core motion primitives rendering', () => {
     expect(kittenTsx).toContain('ui-cat-typing');
     expect(companionCss).toContain('.ui-cat-typing .ui-cat-sprite');
   });
+
+  it('renders first-paint content statically after the timeline skeleton', () => {
+    // 骨架屏刚撤掉时，内容不能从 opacity: 0 再淡入，否则骨架与内容之间会露出 2~3 帧空屏。
+    const sessionPane = read('./SessionPane.tsx');
+    const motionCss = read('./motion.css');
+    expect(sessionPane).toContain('enteredWhileEventsLoading');
+    expect(sessionPane).toContain("enteredWhileEventsLoading ? '' : 'ui-view-fade'");
+    expect(sessionPane).toContain('data-enter-static');
+    expect(motionCss).toMatch(/\[data-enter-static\]\s+\.ui-empty-state\s*\{\s*animation:\s*none\s*!important/);
+  });
 });

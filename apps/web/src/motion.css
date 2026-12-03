@@ -124,6 +124,8 @@
   from { opacity: 0; transform: translateY(3px); }
   to { opacity: 1; transform: translateY(0); }
 }
+/* 骨架屏刚撤掉时内容直接静态上屏：入场动画从 opacity 0 开始会和已消失的骨架之间露出空帧。 */
+[data-enter-static] .ui-empty-state { animation: none !important; }
 @keyframes ui-disclosure-in {
   from { opacity: 0; transform: translateY(-3px); }
   to { opacity: 1; transform: translateY(0); }
