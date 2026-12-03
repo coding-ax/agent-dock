@@ -119,6 +119,7 @@ const stateFromRow = (row: StateRow): LarkAvatarState => {
         ? parsed.replyForwardMode
         : DEFAULT_REPLY_FORWARD_MODE,
       emojiReactions: parsed.emojiReactions === true,
+      messageRoute: parsed.messageRoute === 'main' ? 'main' : 'avatar',
       reactionTriggerEnabled: parsed.reactionTriggerEnabled === true,
       reactionTriggerEmoji: normalizeReactionEmoji(parsed.reactionTriggerEmoji) ?? '',
       // 历史配置可能残留已下线的 private_chat 等路由，读库时平滑降级为安全的 main。

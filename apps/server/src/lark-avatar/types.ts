@@ -21,6 +21,10 @@ export type LarkAvatarReplyMode = (typeof replyModes)[number];
 export const replyForwardModes = ['all', 'final_only', 'none'] as const;
 export type LarkAvatarReplyForwardMode = (typeof replyForwardModes)[number];
 
+export const messageRoutes = ['avatar', 'main'] as const;
+/** avatar：按聊天/话题复用独立替身会话；main：直接投递到当前主会话。 */
+export type LarkAvatarMessageRoute = (typeof messageRoutes)[number];
+
 export const contextScopes = ['anchor', 'chat'] as const;
 export type LarkAvatarContextScope = (typeof contextScopes)[number];
 
@@ -73,6 +77,8 @@ export interface LarkAvatarConfig {
   replyForwardMode: LarkAvatarReplyForwardMode;
   /** 触发后先在原消息上加 2–3 个随机飞书表情回应。 */
   emojiReactions: boolean;
+  /** 消息路由：独立替身会话，或直接进入当前主会话（忙时排队）。 */
+  messageRoute: LarkAvatarMessageRoute;
   /** 用飞书 reaction 触发 Agent 轮次（与 emojiReactions 的出站反馈是两件事）。 */
   reactionTriggerEnabled: boolean;
   /** 触发用的单个飞书 emoji_type，例如 THUMBSUP。 */
@@ -124,6 +130,7 @@ export interface PublicLarkAvatarConfig {
   replyMode: LarkAvatarReplyMode;
   replyForwardMode: LarkAvatarReplyForwardMode;
   emojiReactions: boolean;
+  messageRoute: LarkAvatarMessageRoute;
   reactionTriggerEnabled: boolean;
   reactionTriggerEmoji: string;
   reactionTriggerRoute: LarkReactionRoute;

@@ -428,6 +428,7 @@ Examples:
     .option('--context-scope <scope>', '上下文范围：anchor 或 chat')
     .option('--emoji-reactions', '开启自动表情回应')
     .option('--no-emoji-reactions', '关闭自动表情回应')
+    .option('--message-route <route>', '消息路由：avatar（独立替身会话）或 main（主会话，忙时排队）')
     .option('--reaction-trigger <on|off>', '开关表情触发 Agent 轮次')
     .option('--reaction-emoji <emoji>', '触发用飞书 emoji_type，如 OK / THUMBSUP')
     .option('--reaction-route <route>', '表情触发路由：main / independent / ask')

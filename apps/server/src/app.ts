@@ -434,7 +434,10 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       // fake reaction 注入口只给隔离沙箱（dev up 会同时设置 SANDBOX + ALLOW_REACTION_TEST）。
       // 只认 ALLOW_REACTION_TEST 会让正式实例在外层环境意外带上变量时暴露伪造触发入口。
       allowReactionTest: process.env.AGENTDOCK_DEV_SANDBOX === 'true'
-        && process.env.AGENTDOCK_ALLOW_REACTION_TEST === 'true'
+        && process.env.AGENTDOCK_ALLOW_REACTION_TEST === 'true',
+      // message-test 用 mock 客户端注入模拟推送，同样只认沙箱硬前置 + 独立开关。
+      allowMessageTest: process.env.AGENTDOCK_DEV_SANDBOX === 'true'
+        && process.env.AGENTDOCK_ALLOW_MESSAGE_TEST === 'true'
     });
   }
   await registerLarkRoutes(app, { ...options.lark, streams, assistant: options.lark?.assistant ?? options.assistant, runtime: options.lark?.runtime ?? runtime, ...(options.outputPlugins ? { outputPlugins: options.lark?.outputPlugins ?? options.outputPlugins } : {}), ...(options.askUserQuestion ? { askUserQuestion: options.lark?.askUserQuestion ?? options.askUserQuestion } : {}), ...(options.larkAvatar ? { larkAvatar: options.larkAvatar } : {}), ...(options.taskRecovery ? { taskRecovery: options.lark?.taskRecovery ?? options.taskRecovery } : {}) });

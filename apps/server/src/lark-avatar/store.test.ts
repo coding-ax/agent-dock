@@ -262,6 +262,7 @@ describe('Lark avatar store', () => {
       replyMode: 'direct',
       replyForwardMode: DEFAULT_REPLY_FORWARD_MODE,
       emojiReactions: false,
+      messageRoute: 'avatar',
       reactionTriggerEnabled: false,
       reactionTriggerEmoji: '',
       reactionTriggerRoute: 'main',
