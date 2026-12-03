@@ -1175,7 +1175,7 @@ export function LarkRegexTriggerDialog({
                   : 'shrink-0 lg:w-[54%] lg:min-w-[500px] lg:max-w-[700px] lg:border-r'
             }`}
           >
-            <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-3.5 sm:px-5 sm:py-4">
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 py-3.5 sm:px-5 sm:py-4">
               <div className={`space-y-4 ${previewCollapsed ? 'mx-auto max-w-[820px]' : ''}`}>
               {/* 若尚未配置任何飞书机器人 */}
               {!larkConfig.isLoading && bots.length === 0 ? (
@@ -2202,7 +2202,7 @@ export function LarkRegexTriggerDialog({
             {/* 聊天记录消息流（借鉴 LarkAvatarPanel 对话流视觉语言） */}
             <div
               ref={messagesScrollRef}
-              className="min-h-0 flex-1 overflow-y-auto bg-zinc-50/45 px-3.5 py-3.5 sm:px-5 sm:py-4"
+              className="min-h-0 flex-1 overflow-y-auto overscroll-contain bg-zinc-50/45 px-3.5 py-3.5 sm:px-5 sm:py-4"
             >
               {!botId || !chatId ? (
                 <div className="grid h-full place-items-center py-10 text-center">
@@ -2334,7 +2334,7 @@ export function LarkRegexTriggerDialog({
       role="dialog"
       aria-modal="true"
       aria-label={L("放大编辑预输入 Prompt 模板", "Expanded Prompt Template Editor")}
-      className="ui-overlay fixed inset-0 z-[70] grid place-items-center bg-zinc-950/45 p-3 sm:p-6"
+      className="ui-overlay fixed inset-0 z-[70] grid place-items-center bg-scrim/45 p-3 sm:p-6"
       onMouseDown={event => { if (event.currentTarget === event.target) setPromptModalOpen(false); }}
     >
       <div className="ui-dialog flex h-[min(700px,calc(100dvh-2rem))] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_64px_rgba(12,13,16,.28)]">
@@ -2422,7 +2422,7 @@ export function LarkRegexTriggerDialog({
 
   return (
     <div
-      className="ui-overlay ui-overlay-sheet fixed inset-0 z-50 grid place-items-center bg-zinc-950/35 p-0 sm:p-4"
+      className="ui-overlay ui-overlay-sheet fixed inset-0 z-50 grid place-items-center bg-scrim/35 p-0 sm:p-4"
       onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}
     >
       {panelContent}

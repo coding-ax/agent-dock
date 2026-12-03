@@ -154,7 +154,7 @@ function ConfirmDialogPanel({ title, description, confirmLabel, tone = 'warning'
   const cancelRef = useRef<HTMLButtonElement>(null);
   useModalFocusTrap({ panel: panelRef, initial: cancelRef, dismissible: !busy, onDismiss: onCancel });
   const danger = tone === 'danger';
-  return <div className="ui-overlay fixed inset-0 z-50 grid place-items-center bg-zinc-950/35 p-4" onMouseDown={event => { if (!busy && event.currentTarget === event.target) onCancel(); }}>
+  return <div className="ui-overlay fixed inset-0 z-50 grid place-items-center bg-scrim/35 p-4" onMouseDown={event => { if (!busy && event.currentTarget === event.target) onCancel(); }}>
     <div ref={panelRef} role="alertdialog" aria-modal="true" aria-labelledby="confirm-dialog-title" aria-describedby="confirm-dialog-description" className="ui-dialog w-full max-w-[420px] overflow-hidden rounded-[14px] border border-zinc-200 bg-white shadow-[0_28px_90px_rgba(24,24,27,.24)]">
       <div className="flex gap-3.5 px-5 pb-4 pt-5">
         <div className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${danger ? 'bg-red-50 text-red-600 ring-1 ring-red-100' : 'bg-amber-50 text-amber-700 ring-1 ring-amber-100'}`}><AlertTriangle size={19} strokeWidth={1.8}/></div>

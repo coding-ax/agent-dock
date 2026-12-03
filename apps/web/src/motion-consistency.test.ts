@@ -116,6 +116,31 @@ describe('unified motion design system', () => {
     );
     expect(html).toContain('按钮');
   });
+
+  it('keeps dialog content outside the backdrop-filter surface and uses a theme-stable scrim', () => {
+    const motionCss = read('./motion.css');
+    const overlayRule = motionCss.match(/\.ui-overlay\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(overlayRule).not.toContain('backdrop-filter');
+    // isolation 会建立 backdrop root，令伪元素无法采样页面背景，磨砂直接失效
+    expect(overlayRule).not.toContain('isolation: isolate');
+
+    const backdropRule = motionCss.match(/\.ui-overlay::before\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(backdropRule).toContain('-webkit-backdrop-filter: blur(4px)');
+    expect(backdropRule).toContain('backdrop-filter: blur(4px)');
+    expect(backdropRule).toContain('z-index: -1');
+    expect(backdropRule).toContain('pointer-events: none');
+
+    const indexCss = read('./index.css');
+    expect(indexCss).toMatch(/--scrim:\s*0 0 0/);
+    expect(read('../tailwind.config.js')).toContain("scrim: v('scrim')");
+
+    for (const file of ['./settings/SettingsCenterDialog.tsx', './AgentConfigDialog.tsx', './LarkConfigPanel.tsx']) {
+      const src = read(file);
+      expect(src, `${file} must not use zinc-950 as a modal scrim`).not.toContain('bg-zinc-950/');
+      expect(src).toContain('bg-scrim/');
+    }
+    expect(read('./settings/SettingsCenterDialog.tsx')).toContain('overscroll-contain');
+  });
 });
 
 describe('core motion primitives rendering', () => {

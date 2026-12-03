@@ -179,7 +179,7 @@ export function BoardDetailDrawer({
         type="button"
         aria-label={L("关闭详情抽屉", "Close detail drawer")}
         onClick={onClose}
-        className="ui-board-drawer-scrim fixed inset-0 bg-zinc-950/25 md:hidden"
+        className="ui-board-drawer-scrim fixed inset-0 bg-scrim/25 md:hidden"
       />
       <aside
         role="dialog"

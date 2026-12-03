@@ -905,7 +905,7 @@ export default function App() {
       tabIndex={sidebarOpen ? 0 : -1}
       data-open={sidebarOpen ? 'true' : 'false'}
       onClick={() => setSidebarOpen(false)}
-      className={`ui-mobile-scrim fixed inset-0 z-40 bg-zinc-950/25 md:hidden ${sidebarOpen ? 'visible opacity-100 pointer-events-auto' : 'invisible opacity-0 pointer-events-none'}`}
+      className={`ui-mobile-scrim fixed inset-0 z-40 bg-scrim/25 md:hidden ${sidebarOpen ? 'visible opacity-100 pointer-events-auto' : 'invisible opacity-0 pointer-events-none'}`}
     />
     <aside style={{ ['--sb-w' as string]: `${clampedSidebarWidth}px` }} className={`ui-sidebar-safe fixed inset-y-0 left-0 z-50 flex shrink-0 flex-col overflow-hidden border-r border-zinc-200 bg-rail shadow-[12px_0_36px_rgba(24,24,27,.08)] transition-transform duration-[260ms] ease-[cubic-bezier(.16,1,.3,1)] w-[286px] md:static md:z-20 md:translate-x-0 md:shadow-none ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'} ${sidebarCollapsed ? 'md:w-11' : 'md:w-[var(--sb-w)]'}`}>
       {!sidebarCollapsed && <div onPointerDown={event => { event.preventDefault(); resizeStart.current = { x: event.clientX, width: clampedSidebarWidth }; setResizingSidebar(true); }} title={L('拖拽调整宽度，拖到最窄可收起', 'Drag to resize; drag narrowest to collapse')} className="absolute inset-y-0 right-0 z-20 hidden w-1.5 cursor-col-resize touch-none bg-transparent hover:bg-blue-400/30 md:block"/>}

@@ -708,7 +708,7 @@ export function SettingsCenterDialog({
   const renderFlatScrollPane = (content: ReactNode) => (
     <div
       ref={contentScrollRef}
-      className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-5"
+      className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-5"
     >
       {content}
     </div>
@@ -900,7 +900,7 @@ export function SettingsCenterDialog({
 
   return (
     <div
-      className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-zinc-950/35 p-0 md:p-4"
+      className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-scrim/35 p-0 md:p-4"
       onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}
     >
       <div
@@ -963,7 +963,7 @@ export function SettingsCenterDialog({
             role="tablist"
             aria-label={t('settings.center.navAria')}
             aria-orientation="vertical"
-            className="min-h-0 flex-1 overflow-y-auto px-2.5 pb-3"
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2.5 pb-3"
           >
             {groups.map((group, groupIdx) => (
               <div key={group.id} className={groupIdx > 0 ? 'mt-3' : 'mt-0.5'} data-testid={`settings-nav-group-${group.id}`}>
@@ -1158,7 +1158,7 @@ export function SettingsCenterDialog({
           {searching ? (
             <div
               data-testid="settings-search-results"
-              className="ui-view-fade min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6"
+              className="ui-view-fade min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6"
             >
               <div className="mx-auto max-w-2xl">
                 <div className="mb-3 flex items-center justify-between gap-2 md:hidden">

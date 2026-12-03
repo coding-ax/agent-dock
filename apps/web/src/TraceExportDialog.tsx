@@ -143,7 +143,7 @@ export function TraceExportDialog({
 
   return (
     <div
-      className="ui-overlay fixed inset-0 z-50 grid place-items-center bg-zinc-950/35 p-3 sm:p-4"
+      className="ui-overlay fixed inset-0 z-50 grid place-items-center bg-scrim/35 p-3 sm:p-4"
       onMouseDown={event => {
         if (!downloading && event.currentTarget === event.target) onClose();
       }}

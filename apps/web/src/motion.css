@@ -238,8 +238,21 @@
  * 2. 弹窗遮罩、浮层与移动端抽屉基础样式
  * ============================================================================ */
 
-/* 统一柔焦磨砂遮罩（单层全屏，绝不在长列表内叠加） */
-.ui-overlay {
+/*
+ * 统一柔焦磨砂遮罩（单层全屏，绝不在长列表内叠加）。
+ * 磨砂放在负 z 伪元素上，弹窗与其滚动内容不在 filter 子树里：
+ * 否则每次滚动都会让 Chromium 重新合成整块视口大小的 BackdropFilter 面，
+ * 暗色磨砂底色偏白，慢一帧就会闪出白底。
+ * 注意不要在 .ui-overlay 上加 isolation/opacity：那会建立 backdrop root，
+ * 伪元素只能采样遮罩自身、页面背后不再被模糊。遮罩本身已是 fixed + z-* 的
+ * 层叠上下文，负 z 伪元素不会逃出遮罩。
+ */
+.ui-overlay::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
   -webkit-backdrop-filter: blur(4px);
   backdrop-filter: blur(4px);
 }

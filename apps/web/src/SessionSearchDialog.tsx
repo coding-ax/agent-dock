@@ -33,7 +33,7 @@ export function SessionSearchDialog({ agents, sessions, onClose, onOpen }: {
 
   useModalFocusTrap({ panel: panelRef, initial: inputRef, dismissible: true, onDismiss: onClose });
 
-  return <div className="ui-overlay fixed inset-0 z-[60] grid place-items-center bg-zinc-950/25 p-3 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}>
+  return <div className="ui-overlay fixed inset-0 z-[60] grid place-items-center bg-scrim/25 p-3 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}>
     <div ref={panelRef} role="dialog" aria-modal="true" aria-label={L("搜索会话", "Search Sessions")} className="ui-dialog flex max-h-[calc(100dvh-1.5rem)] w-full max-w-xl flex-col overflow-hidden rounded-[14px] border border-zinc-200 bg-white shadow-[0_28px_90px_rgba(24,24,27,.24)] sm:max-h-[calc(100dvh-2rem)]">
       <div className="ui-palette-field flex items-center gap-2.5 border-b border-zinc-100 px-4">
         <Search size={15} className="shrink-0 text-zinc-400"/>

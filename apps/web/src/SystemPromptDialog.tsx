@@ -46,7 +46,7 @@ export function SystemPromptDialog({ session, onClose }: { session: Session; onC
     }
   };
 
-  return <div className="ui-overlay fixed inset-0 z-30 grid place-items-center bg-zinc-950/30 p-3 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}>
+  return <div className="ui-overlay fixed inset-0 z-30 grid place-items-center bg-scrim/30 p-3 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}>
     <div
       ref={panelRef}
       tabIndex={-1}

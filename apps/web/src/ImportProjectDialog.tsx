@@ -61,7 +61,7 @@ export function ImportProjectDialog({ onClose, onImported }: { onClose(): void; 
   };
 
   const busy = importProject.isPending || picking;
-  return <div className="ui-overlay fixed inset-0 z-[60] grid place-items-center bg-zinc-950/30 p-2 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}>
+  return <div className="ui-overlay fixed inset-0 z-[60] grid place-items-center bg-scrim/30 p-2 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}>
     <div ref={panelRef} role="dialog" aria-modal="true" aria-label={L("导入项目", "Import Project")} className="ui-dialog flex w-full max-w-lg flex-col overflow-hidden rounded-[14px] border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.2)]">
       <div className="flex h-12 shrink-0 items-center gap-3 border-b border-zinc-100 px-4">
         <div className="flex items-center gap-2 text-[16px] font-semibold text-zinc-900"><FolderPlus size={16}/>{L("导入项目", "Import Project")}</div>

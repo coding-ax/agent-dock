@@ -284,7 +284,7 @@ export function AgentsManagePanel({ onClose, embedded = false }: { onClose?(): v
         })}
         {agents.isLoading && <span className="flex shrink-0 items-center gap-1.5 px-2 text-[12px] text-zinc-400"><Spinner size={12}/>{L("读取中…", "Loading…")}</span>}
       </div>
-      <div className="hidden overflow-y-auto border-r border-zinc-100 bg-zinc-50/60 p-2 md:block">
+      <div className="hidden overflow-y-auto overscroll-contain border-r border-zinc-100 bg-zinc-50/60 p-2 md:block">
         <button type="button" disabled={rescan.isPending} onClick={() => rescan.mutate()} data-testid="rescan-agents-btn" className="mb-1.5 flex h-9 w-full items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 text-[12px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50">{rescan.isPending ? <Spinner size={13}/> : <Search size={13}/>}{rescan.isPending ? L("扫描中…", "Scanning…") : L("重新扫描本机 CLI", "Rescan local CLIs")}</button>
         <button type="button" onClick={() => { setIsNew(true); setSelectedId(null); }} className={`mb-2 flex h-9 w-full items-center gap-2 rounded-lg border border-dashed border-zinc-300 px-3 text-[12px] font-medium ${isNew ? 'border-zinc-800 bg-zinc-900 text-white' : 'text-zinc-600 hover:bg-white'}`}><Plus size={14}/>{L("自定义 Agent", "Custom Agent")}</button>
         <AgentGroup label={L("内置", "Built-in")} agents={builtins} selectedId={isNew ? null : selectedId} onSelect={id => { setIsNew(false); setSelectedId(id); }}/>
@@ -292,7 +292,7 @@ export function AgentsManagePanel({ onClose, embedded = false }: { onClose?(): v
         {agents.isLoading && <div className="flex items-center gap-2 px-2 py-2 text-[12px] text-zinc-400"><Spinner size={12}/>{L("读取中…", "Loading…")}</div>}
         {agents.error && <div className="px-2 py-2 text-[12px] text-red-600">{agents.error instanceof Error ? agents.error.message : L("读取失败（会话链接无权打开 Agent 设置，请用 master 地址）", "Failed to load (session link cannot access Agent settings — use the admin console URL)")}</div>}
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-4 sm:px-4 md:px-5">
+      <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 py-4 sm:px-4 md:px-5">
         {agents.error && <div className="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-600 md:hidden">{agents.error instanceof Error ? agents.error.message : L("读取失败（会话链接无权打开 Agent 设置，请用 master 地址）", "Failed to load (session link cannot access Agent settings — use the admin console URL)")}</div>}
         <RescanResultBanner result={rescanResult} error={rescanError} onDismiss={() => { setRescanResult(undefined); setRescanError(undefined); }} onSelectAgent={id => { setIsNew(false); setSelectedId(id); }}/>
         {(isNew || selected) ? <div className="space-y-4">
@@ -470,7 +470,7 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
   const builtins = sorted.filter(agent => agent.builtin);
   const customs = sorted.filter(agent => !agent.builtin);
 
-  return <div className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-zinc-950/30 p-0 sm:p-4">
+  return <div className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-scrim/30 p-0 sm:p-4">
     <div ref={panelRef} role="dialog" aria-modal="true" aria-label={L("Agent 设置", "Agent Settings")} className="ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.2)] sm:h-[86dvh] sm:max-w-4xl sm:rounded-[14px] sm:border">
       <div className="flex shrink-0 flex-col gap-2 border-b border-zinc-100 px-3.5 py-2.5 md:min-h-12 md:flex-row md:items-center md:px-4 md:py-2">
         <div className="flex items-center justify-between gap-2 md:contents">
@@ -480,7 +480,7 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
         <span className="w-full overflow-x-auto no-scrollbar md:order-2 md:ml-4 md:w-auto"><Segmented<typeof tab> block value={tab} onChange={setTab} options={[{ value: 'llm', label: L("模型端点", "Model Endpoint"), icon: <Plug size={12}/> }, { value: 'agents', label: 'Agent', icon: <Bot size={12}/> }, { value: 'side-chat', label: L("侧边对话", "Side Chat"), icon: <MessagesSquare size={12}/> }, { value: 'output-plugins', label: L("交互插件", "Output Plugins"), icon: <Puzzle size={12}/> }]}/></span>
       </div>
 
-      <DeferredMount placeholder={<div className="min-h-0 flex-1 overflow-y-auto px-4 py-4 sm:px-5"><DeferredSkeleton/></div>}>
+      <DeferredMount placeholder={<div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5"><DeferredSkeleton/></div>}>
       {tab === 'llm'
         ? <LlmEndpointPanel/>
         : tab === 'side-chat'
@@ -502,7 +502,7 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
             })}
             {agents.isLoading && <span className="flex shrink-0 items-center gap-1.5 px-2 text-[12px] text-zinc-400"><Spinner size={12}/>{L("读取中…", "Loading…")}</span>}
           </div>
-          <div className="hidden overflow-y-auto border-r border-zinc-100 bg-zinc-50/60 p-2 md:block">
+          <div className="hidden overflow-y-auto overscroll-contain border-r border-zinc-100 bg-zinc-50/60 p-2 md:block">
             <button type="button" disabled={rescan.isPending} onClick={() => rescan.mutate()} data-testid="rescan-agents-btn" className="mb-1.5 flex h-9 w-full items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 text-[12px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50">{rescan.isPending ? <Spinner size={13}/> : <Search size={13}/>}{rescan.isPending ? L("扫描中…", "Scanning…") : L("重新扫描本机 CLI", "Rescan local CLIs")}</button>
             <button type="button" onClick={() => { setIsNew(true); setSelectedId(null); }} className={`mb-2 flex h-9 w-full items-center gap-2 rounded-lg border border-dashed border-zinc-300 px-3 text-[12px] font-medium ${isNew ? 'border-zinc-800 bg-zinc-900 text-white' : 'text-zinc-600 hover:bg-white'}`}><Plus size={14}/>{L("自定义 Agent", "Custom Agent")}</button>
             <AgentGroup label={L("内置", "Built-in")} agents={builtins} selectedId={isNew ? null : selectedId} onSelect={id => { setIsNew(false); setSelectedId(id); }}/>
@@ -510,7 +510,7 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
             {agents.isLoading && <div className="flex items-center gap-2 px-2 py-2 text-[12px] text-zinc-400"><Spinner size={12}/>{L("读取中…", "Loading…")}</div>}
             {agents.error && <div className="px-2 py-2 text-[12px] text-red-600">{agents.error instanceof Error ? agents.error.message : L("读取失败（会话链接无权打开 Agent 设置，请用 master 地址）", "Failed to load (session link cannot access Agent settings — use the admin console URL)")}</div>}
           </div>
-          <div className="min-h-0 flex-1 overflow-y-auto px-3.5 py-4 sm:px-4 md:px-5">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3.5 py-4 sm:px-4 md:px-5">
             {agents.error && <div className="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-600 md:hidden">{agents.error instanceof Error ? agents.error.message : L("读取失败（会话链接无权打开 Agent 设置，请用 master 地址）", "Failed to load (session link cannot access Agent settings — use the admin console URL)")}</div>}
             <RescanResultBanner result={rescanResult} error={rescanError} onDismiss={() => { setRescanResult(undefined); setRescanError(undefined); }} onSelectAgent={id => { setIsNew(false); setSelectedId(id); }}/>
             {(isNew || selected) ? <div className="space-y-4">

@@ -21,6 +21,8 @@
   --sky-50: 240 249 255; --sky-100: 224 242 254; --sky-200: 186 230 253;
   --blue-50: 239 246 255; --blue-100: 219 234 254; --blue-200: 191 219 254;
   --accent: 13 13 13; --accent-soft: 236 236 236; --accent-fg: 255 255 255; --link: 37 99 235; --bubble: 244 244 244; --code-bg: 247 247 247;
+  /* 弹窗遮罩：独立于 zinc 阶，暗色下不随 --zinc-950 反色变白 */
+  --scrim: 0 0 0;
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -34,6 +36,7 @@
   --sky-50: 18 42 62; --sky-100: 22 58 86; --sky-200: 30 82 118;
   --blue-50: 22 38 70; --blue-100: 28 52 96; --blue-200: 38 70 126;
   --accent: 236 236 236; --accent-soft: 53 53 53; --accent-fg: 23 23 23; --link: 122 167 255; --bubble: 47 47 47; --code-bg: 26 26 26;
+  --scrim: 0 0 0;
 }
 
 * { box-sizing: border-box; }

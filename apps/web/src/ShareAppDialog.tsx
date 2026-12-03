@@ -81,7 +81,7 @@ export function ShareAppDialog({ onClose }: { onClose(): void }) {
         : L("当前服务只监听本机（--local-only）。用 agent-dock --host 0.0.0.0 重启后，手机才能访问。", "Service is listening locally (--local-only). Restart with agent-dock --host 0.0.0.0 to allow mobile access.")
     : undefined;
 
-  return <div className="ui-overlay fixed inset-0 z-50 grid place-items-center bg-zinc-950/35 p-4" onMouseDown={event => { if (event.currentTarget === event.target && !restarting) onClose(); }}>
+  return <div className="ui-overlay fixed inset-0 z-50 grid place-items-center bg-scrim/35 p-4" onMouseDown={event => { if (event.currentTarget === event.target && !restarting) onClose(); }}>
     <div role="dialog" aria-modal="true" aria-label={L("在手机上打开", "Open on Mobile")} className="ui-dialog flex max-h-[88dvh] w-full max-w-[460px] flex-col overflow-hidden rounded-[14px] border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.22)]">
       <div className="flex items-center border-b border-zinc-100 px-4 py-3">
         <div className="min-w-0">

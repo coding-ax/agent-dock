@@ -121,7 +121,7 @@ export function CreateBoardModal({
   return (
     <ExitGate open={open}>
       {open ? (
-        <div className="ui-overlay fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/35 p-4">
+        <div className="ui-overlay fixed inset-0 z-50 flex items-center justify-center bg-scrim/35 p-4">
           <div role="dialog" aria-modal="true" aria-label={L("新建看板", "New Board")} className="ui-dialog w-full max-w-[520px] overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_64px_rgba(15,23,42,.22)]">
             <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-3.5">
               <div className="flex items-center gap-2">
@@ -433,7 +433,7 @@ export function ColumnEditorModal({
   return (
     <ExitGate open={open}>
       {open ? (
-        <div className="ui-overlay fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/35 p-4">
+        <div className="ui-overlay fixed inset-0 z-50 flex items-center justify-center bg-scrim/35 p-4">
           <div role="dialog" aria-modal="true" aria-label={editing ? L("编辑列", "Edit Column") : L("新建列", "Add Column")} className="ui-dialog w-full max-w-[480px] overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_64px_rgba(15,23,42,.22)]">
             <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-3.5">
               <h2 className="text-[15px] font-semibold text-zinc-900">{editing ? L(`编辑列「${editing.name}」`, `Edit Column "${editing.name}"`) : L("新建自定义列", "New Custom Column")}</h2>
@@ -658,7 +658,7 @@ export function AddCardModal({
   return (
     <ExitGate open={open && Boolean(column)}>
       {open && column ? (
-        <div className="ui-overlay fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/35 p-4">
+        <div className="ui-overlay fixed inset-0 z-50 flex items-center justify-center bg-scrim/35 p-4">
           <div role="dialog" aria-modal="true" aria-label={L(`向「${localizeBoardColumnName(column.name, locale)}」添加卡片`, `Add card to "${localizeBoardColumnName(column.name, locale)}"`)} className="ui-dialog w-full max-w-[480px] overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_64px_rgba(15,23,42,.22)]">
             <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-3.5">
               <h2 className="truncate text-[14.5px] font-semibold text-zinc-900">{L(`添加到「${localizeBoardColumnName(column.name, locale)}」`, `Add to "${localizeBoardColumnName(column.name, locale)}"`)}</h2>

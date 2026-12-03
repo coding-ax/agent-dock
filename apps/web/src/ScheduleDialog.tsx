@@ -257,7 +257,7 @@ function ScheduleForm({ session, mainSessionId, agents, sessions, editing, onDon
   const modelOptions = [{ value: '', label: models.data?.defaultModel ? L(`Agent 默认（${models.data.defaultModel}）`, `Agent Default (${models.data.defaultModel})`) : L("Agent 默认", "Agent Default") }, ...(models.data?.models ?? []).map(item => ({ value: item.id, label: item.name }))];
   const workspaceOptions = workspaces.map(path => ({ value: path, label: <span className="flex min-w-0 items-baseline gap-2"><span className="shrink-0">{path.split(/[\\/]/).filter(Boolean).pop() || path}</span><span className="min-w-0 truncate font-mono text-[12px] text-zinc-400">{path}</span></span> }));
   return <div className="flex min-h-0 flex-1 flex-col" onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); submit(); } }}>
-    <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-4 py-4 sm:px-5">
+    <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">
       <div className="flex flex-col gap-1.5">
         <AiFieldHeader
           label={L("到点让 Agent 做什么", "What should the Agent do")}
@@ -481,7 +481,7 @@ export function ScheduleDialog({ session, mainSessionId, sessions, onClose, onOp
           <ScheduleForm {...(session ? { session } : {})} {...(mainSessionId ? { mainSessionId } : {})} {...(editing ? { editing } : {})} agents={agents.data ?? []} sessions={sessions} onDone={name => { const wasEditing = Boolean(editing); closeForm(); toast.show(wasEditing ? L(`已保存「${name}」`, `Saved "${name}"`) : L(`已创建「${name}」`, `Created "${name}"`), 'info'); }} onCancel={closeForm}/>
         </DeferredMount>
         : <DeferredMount placeholder={<div className="min-h-0 flex-1 overflow-y-auto px-4 py-3"><DeferredSkeleton/></div>}>
-          <div className="min-h-0 flex-1 overflow-y-auto pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pb-[max(0.75rem,env(safe-area-inset-bottom))]">
             {schedules.isLoading && <div className="flex items-center gap-2 px-4 py-3 text-[12px] text-zinc-400"><Spinner size={13}/>{L("读取中…", "Loading…")}</div>}
             {!schedules.isLoading && !items.length && <div className="flex h-full flex-col items-center justify-center gap-3 px-6 pb-10 text-center">
               <div className="grid h-10 w-10 place-items-center rounded-full bg-zinc-100 text-zinc-400"><AlarmClock size={18}/></div>
@@ -499,7 +499,7 @@ export function ScheduleDialog({ session, mainSessionId, sessions, onClose, onOp
 
   if (embedded) return <>{inner}{actions.toast}{toast.toast}</>;
 
-  return <div className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-zinc-950/30 p-0 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}>
+  return <div className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-scrim/30 p-0 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}>
     {inner}
     {actions.toast}{toast.toast}
   </div>;

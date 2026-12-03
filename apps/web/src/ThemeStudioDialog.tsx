@@ -824,7 +824,7 @@ export function ThemeStudioDialog({
         )}
 
         {/* 主滚动内容区 */}
-        <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-4 py-4 sm:px-5">
+        <div className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-4 sm:px-5">
           {/* ============ 1. 主题画廊 ============ */}
           {tab === 'gallery' && (
             <div className="ui-view-fade space-y-5">
@@ -1581,7 +1581,7 @@ export function ThemeStudioDialog({
 
   return (
     <div
-      className="ui-overlay ui-overlay-sheet fixed inset-0 z-50 grid place-items-center bg-zinc-950/35 p-0 sm:p-4"
+      className="ui-overlay ui-overlay-sheet fixed inset-0 z-50 grid place-items-center bg-scrim/35 p-0 sm:p-4"
       onMouseDown={event => { if (event.currentTarget === event.target) handleClose(); }}
     >
       {studioContent}

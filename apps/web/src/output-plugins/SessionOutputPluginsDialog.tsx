@@ -326,7 +326,7 @@ export function SessionOutputPluginsDialog({
 
   return (
     <div
-      className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-zinc-950/30 p-0 sm:p-4"
+      className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-scrim/30 p-0 sm:p-4"
       onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}
     >
       <div

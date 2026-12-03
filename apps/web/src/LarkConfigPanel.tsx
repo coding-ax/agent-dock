@@ -239,7 +239,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
         {config.data?.bots.map(bot => <button key={bot.appId} type="button" onClick={() => { setSelectedAppId(bot.appId); setStep(bot.setupComplete ? 1 : 2); }} className={`flex h-8 max-w-[250px] shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[12px] font-medium transition-colors ${selectedAppId === bot.appId ? 'bg-white text-zinc-900 shadow-sm ring-1 ring-zinc-200' : 'text-zinc-500 hover:bg-white/70 hover:text-zinc-800'}`}>{bot.avatarUrl ? <BotAvatar url={bot.avatarUrl} size={13} className="h-[13px] w-[13px] shrink-0 rounded-sm object-cover"/> : <Bot size={13} className="shrink-0"/>}<span title={bot.name} className="min-w-0 max-w-32 truncate">{bot.tabLabel}</span>{bot.setupComplete ? <span title={L("配置完成", "Configured")} className="flex shrink-0 items-center gap-0.5 rounded bg-emerald-50 px-1 py-0.5 text-[12px] font-medium text-emerald-700"><Check size={9}/>{L("已配置", "Configured")}</span> : <span className="shrink-0 rounded bg-amber-100 px-1 py-0.5 text-[12px] text-amber-700">{L("待配置", "Setup Needed")}</span>}{bot.activeListening && <span title={L("长连接已连接", "Long-connection active")} className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"/>}</button>)}
         <button type="button" onClick={() => { setSelectedAppId(''); setStep(1); }} className={`flex h-8 shrink-0 items-center gap-1 rounded-lg px-2.5 text-[12px] font-medium ${selectedAppId === '' ? 'bg-white text-zinc-900 shadow-sm ring-1 ring-zinc-200' : 'text-zinc-500 hover:bg-white/70 hover:text-zinc-800'}`}><Plus size={13}/>{L("新增机器人", "Add Bot")}</button>
       </div>
-      <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto px-4 py-4 sm:px-5">
+      <div className="min-h-0 flex-1 space-y-3.5 overflow-y-auto overscroll-contain px-4 py-4 sm:px-5">
         <DeferredMount placeholder={<div className="min-h-[320px]"><DeferredSkeleton/></div>}>
         {config.isLoading ? <div className="space-y-2.5"><div className="h-9 ui-skeleton rounded-md bg-zinc-100"/><div className="h-9 ui-skeleton rounded-md bg-zinc-100"/><div className="h-9 ui-skeleton rounded-md bg-zinc-100"/></div> : <>
           <SlidingSegmented
@@ -449,7 +449,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
       />
     </ExitGate>
     {embedded ? formContent : (
-      <div inert={registrationOpen} aria-hidden={registrationOpen || undefined} className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-zinc-950/25 p-0 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) requestClose(); }}>
+      <div inert={registrationOpen} aria-hidden={registrationOpen || undefined} className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-scrim/25 p-0 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) requestClose(); }}>
         {formContent}
       </div>
     )}

@@ -201,7 +201,7 @@ function TemplateDialog({ state, onClose, onApply, onFork, onSave, onDelete }: {
     : state.template.title;
   const description = !editing ? displayPromptTemplateDescription(state.template, locale) : undefined;
   return <div
-    className="ui-overlay fixed inset-0 z-[60] grid place-items-center bg-zinc-950/30 p-2 sm:p-4"
+    className="ui-overlay fixed inset-0 z-[60] grid place-items-center bg-scrim/30 p-2 sm:p-4"
     onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}
   >
     <div
