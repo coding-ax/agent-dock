@@ -92,7 +92,22 @@ export function listAcpxBuiltinAgents(options: ResolveExecutableOptions = {}): A
     return { id, argv };
   });
 }
-const statusMap: Record<string, 'pending' | 'running' | 'completed' | 'failed'> = { pending: 'pending', in_progress: 'running', running: 'running', completed: 'completed', failed: 'failed' };
+const statusMap: Record<string, 'pending' | 'running' | 'completed' | 'failed'> = {
+  pending: 'pending',
+  in_progress: 'running',
+  running: 'running',
+  started: 'running',
+  completed: 'completed',
+  done: 'completed',
+  success: 'completed',
+  succeeded: 'completed',
+  failed: 'failed',
+  error: 'failed',
+  cancelled: 'failed',
+  canceled: 'failed',
+  rejected: 'failed',
+  aborted: 'failed'
+};
 
 // claude-agent-acp 在上下文压缩时把进度横幅伪装成 agent_message_chunk 文本（"Compacting..." /
 // "\n\nCompacting completed." / "\n\nCompacting failed: ..."）。这些不是 Agent 的回复内容，
@@ -109,7 +124,11 @@ export function normalizeAcpxEvent(input: unknown): NormalizedDriverEvent | unde
   if (typeof input === 'string') { try { return normalizeAcpxEvent(JSON.parse(input)); } catch { return { type: 'raw_terminal', data: { text: input }, raw: input }; } }
   if (!input || typeof input !== 'object') return;
   const event = input as Record<string, any>; const update = event.params?.update ?? event.update ?? event.data?.update ?? event; const kind = update.sessionUpdate ?? event.tag ?? event.type;
-  if (kind === 'text_delta') return { type: event.stream === 'thought' ? 'thinking' : 'text', data: { text: event.text ?? '' } };
+  if (kind === 'text_delta') {
+    const text = typeof event.text === 'string' ? event.text : '';
+    if (event.stream === 'thought' && !text.trim()) return undefined;
+    return { type: event.stream === 'thought' ? 'thinking' : 'text', data: { text } };
+  }
   if (kind === 'agent_message_chunk') {
     const text = update.content?.text ?? event.text ?? event.message ?? '';
     const phase = compactionPhase(text);
@@ -120,22 +139,35 @@ export function normalizeAcpxEvent(input: unknown): NormalizedDriverEvent | unde
     return { type: 'text', data: { text } };
   }
   if (kind === 'text') return { type: 'text', data: { text: update.content?.text ?? event.text ?? event.message ?? '' } };
-  if (kind === 'agent_thought_chunk' || kind === 'thinking') return { type: 'thinking', data: { text: update.content?.text ?? event.text ?? '' } };
+  if (kind === 'agent_thought_chunk' || kind === 'thinking') {
+    const text = update.content?.text ?? event.text ?? '';
+    // 过滤空/纯空白思考块噪声：避免无意义 agent_thought_chunk 落库切碎连续回答或产生空过程块。
+    if (typeof text !== 'string' || !text.trim()) return undefined;
+    return { type: 'thinking', data: { text } };
+  }
   if (kind === 'tool_call' || kind === 'tool_call_update' || kind === 'tool_result') {
-    const complete = statusMap[update.status] ?? (kind === 'tool_result' ? 'completed' : 'running');
+    const rawStatus = typeof update.status === 'string'
+      ? update.status.trim().toLowerCase()
+      : typeof event.status === 'string'
+        ? event.status.trim().toLowerCase()
+        : undefined;
+    // tool_call_update 在 ACP 中常作为增量元数据/输出更新，未必带 status；
+    // 缺省时不得强行补成 running，避免迟到的增量更新覆盖调用方已记录的 completed / failed 终态。
+    const mappedStatus = rawStatus ? statusMap[rawStatus] : undefined;
+    const status = mappedStatus ?? (kind === 'tool_result' ? 'completed' : kind === 'tool_call' ? 'running' : undefined);
     const rawToolKind = update.kind ?? event.kind;
     const toolKind = typeof rawToolKind === 'string' && rawToolKind.trim() && !['tool_call', 'tool_call_update', 'tool_result'].includes(rawToolKind.trim())
       ? rawToolKind.trim()
       : undefined;
     return {
-      type: complete === 'completed' || complete === 'failed' ? 'tool_result' : 'tool_call',
+      type: status === 'completed' || status === 'failed' ? 'tool_result' : 'tool_call',
       data: {
         id: update.toolCallId ?? event.toolCallId ?? event.id,
         name: update.title ?? event.title ?? event.name ?? 'tool',
         ...(toolKind ? { kind: toolKind } : {}),
         input: update.rawInput ?? event.rawInput ?? event.input,
         output: update.rawOutput ?? event.rawOutput ?? event.output,
-        status: complete
+        ...(status !== undefined ? { status } : {})
       }
     };
   }

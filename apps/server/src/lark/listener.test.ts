@@ -2816,6 +2816,25 @@ describe('Lark trace rendering', () => {
     expect(tool.header.title.content).not.toContain('已完成');
   });
 
+  it('prevents late running or status-less tool updates from reverting completed tools in Lark trace (#38)', () => {
+    const timed = (sequence: number, type: AgentEvent['type'], data: any, seconds: number): AgentEvent => ({
+      id: `late-${sequence}`, sessionId: session.id, sequence, type,
+      timestamp: `2026-08-19T00:00:${String(seconds).padStart(2, '0')}.000Z`, data
+    });
+    const elements = renderLarkCardElements([
+      timed(1, 'tool_call', { id: 'search-1', name: 'Search', input: { query: 'AgentDock' }, status: 'running' }, 1),
+      timed(2, 'tool_result', { id: 'search-1', name: 'tool call', output: 'ok', status: 'completed' }, 4),
+      timed(3, 'tool_call', { id: 'search-1', name: 'tool call', status: 'running' }, 9),
+      timed(4, 'tool_call', { id: 'search-1', name: 'tool call' }, 12),
+      timed(5, 'text', { text: '检查完成。' }, 13)
+    ], config, true);
+    const group: any = elements.find(element => element.element_id === 'trace_group_0');
+    const tool: any = cardElements(groupElements(group)).find(element => element.element_id?.startsWith('trace_tool_'));
+    expect(tool.header.title.content).toContain("<font color='trace_success'>●</font>");
+    expect(tool.header.title.content).toContain("<font color='grey'>3s</font>");
+    expect(tool.header.title.content).not.toContain('执行中');
+  });
+
   it('keeps completed traces available even when completion is configured to collapse them', () => {
     const elements = renderLarkCardElements(events, { ...config, hideTraceOnComplete: true }, true);
     expect(elements).toEqual(expect.arrayContaining([

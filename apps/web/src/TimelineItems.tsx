@@ -18,7 +18,7 @@ import {
   type TaskRecoveryRecord
 } from '@agent-dock/agent-dock-shared';
 import { Spinner } from './Loaders';
-import { buildActivitySteps, thinkingTitle, EMOJI_TRIGGER_ORIGIN, eventRenderSignature, groupRenderSignature, sanitizeTerminalPreviewText, type ActivityStep, type TimelineActivityGroup, type TimelineEvent } from './timeline';
+import { buildActivitySteps, isTerminalToolStatus, thinkingTitle, EMOJI_TRIGGER_ORIGIN, eventRenderSignature, groupRenderSignature, sanitizeTerminalPreviewText, type ActivityStep, type TimelineActivityGroup, type TimelineEvent } from './timeline';
 import { extractBubbleInjection, type BubbleInjection } from './bubble-injection';
 import { MarkdownContent } from './MarkdownContent';
 import { AssistantMarkdown, ThinkingMarkdown } from './TypewriterText';
@@ -63,7 +63,11 @@ function ToolKindIcon({ kind, size = 16 }: { kind: ToolKind; size?: number }) {
   return <Wrench size={size}/>;
 }
 
-const isToolTerminal = (event: TimelineEvent) => event.data.status === 'completed' || event.data.status === 'failed';
+const isToolTerminal = (event: TimelineEvent) => isTerminalToolStatus(event.data.status) || event.type === 'tool_result';
+const isToolFailed = (event: TimelineEvent) => {
+  const status = typeof event.data.status === 'string' ? event.data.status.trim().toLowerCase() : '';
+  return status === 'failed' || status === 'error' || status === 'cancelled' || status === 'canceled' || status === 'rejected' || status === 'aborted';
+};
 
 /** 命令输出默认只露最后 40 行，避免一次工具调用把整条时间线撑开。 */
 function CommandOutput({ text }: { text: string }) {
@@ -112,26 +116,30 @@ function ToolDetail({ view }: { view: ToolDetailView }) {
   return <pre className="m-0 my-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md border border-zinc-200 bg-zinc-50 p-2.5 font-mono text-[12px] leading-5 text-zinc-600">{JSON.stringify({ ...(view.input !== undefined ? { input: view.input } : {}), ...(view.output !== undefined ? { output: view.output } : {}) }, null, 2)}</pre>;
 }
 
-const ToolCard = memo(function ToolCard({ event }: { event: TimelineEvent }) {
+const ToolCard = memo(function ToolCard({ event, ongoing = true }: { event: TimelineEvent; ongoing?: boolean }) {
   const L = useBi();
   const [open, setOpen] = useState(false);
   const terminal = isToolTerminal(event);
-  const failed = event.data.status === 'failed';
+  const running = ongoing && !terminal;
+  const unresolved = !ongoing && !terminal;
+  const failed = isToolFailed(event);
   const hasDetails = event.data.input !== undefined || event.data.output !== undefined;
   const presentation = toolPresentation(event.data);
-  const elapsed = formatElapsed(elapsedMilliseconds(event.data.startedAt ?? event.timestamp, terminal ? event.data.completedAt ?? event.timestamp : undefined));
-  const tone = failed ? 'text-red-500' : terminal ? 'text-zinc-400' : 'text-zinc-500';
+  // 轮次已结束但工具从未收到终态时，不得按 Date.now() 继续累积耗时，也不得伪造为成功。
+  const elapsed = unresolved
+    ? undefined
+    : formatElapsed(elapsedMilliseconds(event.data.startedAt ?? event.timestamp, terminal ? event.data.completedAt ?? event.timestamp : undefined));
   return <div className="ui-timeline-item">
     <button type="button" data-timeline-disclosure aria-expanded={open} disabled={!hasDetails} onClick={() => setOpen(value => !value)} className="group/tool flex min-h-8 w-full items-center gap-2 rounded-md px-1 py-1 text-left text-[12px] text-zinc-500 transition-colors hover:bg-zinc-50 disabled:cursor-default disabled:hover:bg-transparent">
       <ToolKindIcon kind={presentation.kind} size={13}/><span className="min-w-0 flex-1 truncate">{presentation.label}{presentation.detail && presentation.detail !== presentation.label && <span title={presentation.detail} className="ml-1.5 font-mono text-zinc-400">{presentation.detail}</span>}</span>
-      <span className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap tabular-nums ${failed ? 'text-red-500' : 'text-zinc-400'}`}>{elapsed && <span>{elapsed}</span>}{!terminal && <Spinner size={12}/>}{failed && <span>{L("失败", "Failed")}</span>}{hasDetails && <ChevronRight size={12} className={`transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${open ? 'rotate-90' : ''}`}/>}</span>
+      <span className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap tabular-nums ${failed ? 'text-red-500' : 'text-zinc-400'}`}>{elapsed && <span>{elapsed}</span>}{running && <Spinner size={12}/>}{unresolved && <span data-tool-unresolved="" className="text-amber-600">{L("状态未回传", "No final status")}</span>}{failed && <span>{L("失败", "Failed")}</span>}{hasDetails && <ChevronRight size={12} className={`transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${open ? 'rotate-90' : ''}`}/>}</span>
     </button>
     <Disclosure open={open}>{hasDetails && <div className="mb-1 pl-2.5"><div className="border-l border-zinc-200 pl-3"><ToolDetail view={toolDetailView(event.data)}/></div></div>}</Disclosure>
   </div>;
-}, (prev, next) => eventRenderSignature(prev.event) === eventRenderSignature(next.event));
+}, (prev, next) => prev.ongoing === next.ongoing && eventRenderSignature(prev.event) === eventRenderSignature(next.event));
 
 /** 一行可展开的步骤：只露一句话描述 + 状态，点开才看细节。展开状态完全由用户决定，不随流式输出自动开合。 */
-function StepDisclosure({ icon, title, subtitle, meta, running, failed, forceOpen = false, stepId, children }: { icon: ReactNode; title: ReactNode; subtitle?: ReactNode; meta?: ReactNode; running: boolean; failed?: boolean; forceOpen?: boolean; stepId?: string; children?: ReactNode }) {
+function StepDisclosure({ icon, title, subtitle, meta, running, failed, warning, forceOpen = false, stepId, children }: { icon: ReactNode; title: ReactNode; subtitle?: ReactNode; meta?: ReactNode; running: boolean; failed?: boolean; warning?: boolean; forceOpen?: boolean; stepId?: string; children?: ReactNode }) {
   const [open, setOpen] = useState(forceOpen);
   useEffect(() => {
     if (forceOpen) setOpen(true);
@@ -139,7 +147,7 @@ function StepDisclosure({ icon, title, subtitle, meta, running, failed, forceOpe
   const hasBody = children !== undefined && children !== null && children !== false;
   return <div data-search-step-id={stepId} className="ui-timeline-item relative">
     <button type="button" data-timeline-disclosure aria-expanded={open} disabled={!hasBody} onClick={() => setOpen(value => !value)} className="group/step flex min-h-8 w-full items-start gap-2 py-1 text-left text-[13px] text-zinc-500 transition-colors hover:text-zinc-900 disabled:cursor-default disabled:hover:text-zinc-500">
-      <span className={`relative z-10 mt-0.5 grid h-4 w-4 shrink-0 place-items-center bg-canvas ${failed ? 'text-red-500' : running ? 'text-zinc-800' : 'text-zinc-400'}`}>{icon}</span>
+      <span className={`relative z-10 mt-0.5 grid h-4 w-4 shrink-0 place-items-center bg-canvas ${failed ? 'text-red-500' : warning ? 'text-amber-500' : running ? 'text-zinc-800' : 'text-zinc-400'}`}>{icon}</span>
       <span className="min-w-0 flex-1">
         <span className="flex min-w-0 items-center gap-2">
           <span className={`min-w-0 truncate ${running ? 'ui-shimmer-text font-medium' : ''}`}>{title}</span>
@@ -181,37 +189,57 @@ function useStepElapsed(live: boolean) {
   return (end ?? now) - start.current;
 }
 
-const ToolsStep = memo(function ToolsStep({ events, forceOpen = false, stepId }: { events: TimelineEvent[]; forceOpen?: boolean; stepId?: string }) {
+const ToolsStep = memo(function ToolsStep({ events, ongoing = true, forceOpen = false, stepId }: { events: TimelineEvent[]; ongoing?: boolean; forceOpen?: boolean; stepId?: string }) {
   const L = useBi();
-  const runningEvent = events.find(event => !isToolTerminal(event));
+  const unresolvedEvents = events.filter(event => !isToolTerminal(event));
+  const runningEvent = ongoing ? unresolvedEvents[0] : undefined;
   const running = Boolean(runningEvent);
-  const failedCount = events.filter(event => event.data.status === 'failed').length;
+  const unresolvedCount = !ongoing ? unresolvedEvents.length : 0;
+  const doneEvents = events.filter(isToolTerminal);
+  const doneCount = doneEvents.length;
+  const failedCount = events.filter(isToolFailed).length;
   const summary = summarizeTools(events) || L(`${events.length} 次工具调用`, `${events.length} tool call(s)`);
   const first = toolPresentation(events[0]!.data);
   const last = events.at(-1)!;
-  const current = toolPresentation((runningEvent ?? last).data);
+  const focusEvent = runningEvent ?? (unresolvedCount > 0 ? unresolvedEvents[0]! : last);
+  const current = toolPresentation(focusEvent.data);
   const now = useNow(running);
-  const elapsed = formatElapsed(elapsedMilliseconds(events[0]!.data.startedAt ?? events[0]!.timestamp, running ? undefined : last.data.completedAt ?? last.timestamp, now));
-  // 进行中用进行时（「正在执行命令」），已经跑完的项补一句计数；完成后才用汇总（「执行了 3 条命令」）。
-  const doneCount = events.filter(isToolTerminal).length;
+  // 已结束轮次里存在未回传终态的工具时停止计时，绝不按 Date.now() 持续累积小时级耗时。
+  const elapsed = unresolvedCount > 0
+    ? undefined
+    : formatElapsed(elapsedMilliseconds(events[0]!.data.startedAt ?? events[0]!.timestamp, running ? undefined : last.data.completedAt ?? last.timestamp, now));
+  // 进行中用进行时（「正在执行命令」），已经跑完的项补一句计数；
+  // 轮次已结束但仍有未回传终态的工具时，绝不再显示「正在…」，也不把未回传项伪造成已完成；
+  // 全部终态后才用完整汇总（「执行了 3 条命令」）。
   const runningLabel = L(`${toolActionLabel(current, false)}${doneCount ? ` · 已完成 ${doneCount} 项` : ''}`, `${toolActionLabel(current, false)}${doneCount ? ` · ${doneCount} done` : ''}`);
+  const unresolvedTitle = doneCount > 0
+    ? (summarizeTools(doneEvents) || L(`已完成 ${doneCount} 项`, `${doneCount} completed`))
+    : (events.length > 1 ? L(`${current.label}（${events.length} 项）`, `${current.label} (${events.length})`) : current.label);
+  const title = running ? runningLabel : unresolvedCount > 0 ? unresolvedTitle : summary;
   const subtitle = current.detail;
-  const meta = <>
-    {failedCount > 0 && <span className="text-red-500">{failedCount}  {L("次失败", " failed")}</span>}
-    {failedCount > 0 && (events.length > 1 || elapsed) && <span className="mx-1 text-zinc-300">·</span>}
-    {events.length > 1 && <span>{events.length}  {L("次", " calls")}</span>}
-    {events.length > 1 && elapsed && <span className="mx-1 text-zinc-300">·</span>}
-    {elapsed && <span>{elapsed}</span>}
-  </>;
-  return <StepDisclosure icon={<ToolKindIcon kind={(running ? current : first).kind}/>} running={running} failed={!running && failedCount > 0}
+  const metaParts: ReactNode[] = [];
+  if (failedCount > 0) metaParts.push(<span key="failed" className="text-red-500">{failedCount}  {L("次失败", " failed")}</span>);
+  if (unresolvedCount > 0) {
+    metaParts.push(
+      <span key="unresolved" data-tool-unresolved="" className="text-amber-600">
+        {doneCount > 0
+          ? L(`${unresolvedCount} 项状态未回传`, `${unresolvedCount} · No final status`)
+          : L("状态未回传", "No final status")}
+      </span>
+    );
+  }
+  if (events.length > 1) metaParts.push(<span key="count">{events.length}  {L("次", " calls")}</span>);
+  if (elapsed) metaParts.push(<span key="elapsed">{elapsed}</span>);
+  const meta = metaParts.length > 0 ? <>{metaParts.map((part, index) => <span key={index} className="inline-flex items-center">{index > 0 && <span className="mx-1 text-zinc-300">·</span>}{part}</span>)}</> : undefined;
+  return <StepDisclosure icon={<ToolKindIcon kind={(running || unresolvedCount > 0 ? current : first).kind}/>} running={running} failed={!running && failedCount > 0} warning={!running && failedCount === 0 && unresolvedCount > 0}
     forceOpen={forceOpen}
     stepId={stepId}
-    title={running ? runningLabel : summary}
+    title={title}
     subtitle={subtitle}
     meta={meta}>
-    <div className="space-y-0.5 py-0.5">{events.map(event => <ToolCard key={event.id} event={event}/>)}</div>
+    <div className="space-y-0.5 py-0.5">{events.map(event => <ToolCard key={event.id} event={event} ongoing={ongoing}/>)}</div>
   </StepDisclosure>;
-}, (prev, next) => prev.forceOpen === next.forceOpen && prev.stepId === next.stepId && prev.events.length === next.events.length
+}, (prev, next) => prev.ongoing === next.ongoing && prev.forceOpen === next.forceOpen && prev.stepId === next.stepId && prev.events.length === next.events.length
   && prev.events.every((event, index) => eventRenderSignature(event) === eventRenderSignature(next.events[index]!)));
 
 const ThinkingStep = memo(function ThinkingStep({ event, live, replay, sessionId, forceOpen = false, stepId }: { event: TimelineEvent; live: boolean; replay: boolean; sessionId: string | undefined; forceOpen?: boolean; stepId?: string }) {
@@ -319,7 +347,7 @@ function ActivitySteps({ steps, ongoing, replay, sessionId, activeStepId, askUse
     {steps.map(step => {
       const isLast = step === last;
       if (step.kind === 'thinking') return <ThinkingStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} event={step.event} live={ongoing && isLast} replay={replay} sessionId={sessionId}/>;
-      if (step.kind === 'tools') return <ToolsStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} events={step.events}/>;
+      if (step.kind === 'tools') return <ToolsStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} events={step.events} ongoing={ongoing}/>;
       if (step.kind === 'terminal') return <RawTerminalStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} event={step.event} live={ongoing && isLast} onOpenLiveTerminal={onOpenLiveTerminal}/>;
       const streaming = ongoing && isLast;
       const rawText = step.event.data.text ?? '';
@@ -354,11 +382,15 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
     if (forceOpen) setOpen(true);
   }, [forceOpen]);
   const now = useNow(ongoing);
-  const elapsed = formatElapsed(elapsedMilliseconds(startedAt ?? groups[0]?.startedAt, ongoing ? undefined : completedAt ?? groups.at(-1)?.completedAt, now));
+  // 已结束但缺少完成时间（例如仅含未回传终态工具的独立穿插过程块）时，绝不回退到 Date.now() 算出小时级耗时。
+  const endAt = ongoing ? undefined : (completedAt ?? groups.at(-1)?.completedAt);
+  const elapsed = (!ongoing && !endAt)
+    ? undefined
+    : formatElapsed(elapsedMilliseconds(startedAt ?? groups[0]?.startedAt, endAt, now));
   const interrupted = taskStatus === 'interrupted' || taskStatus === 'cancelled';
   const failed = taskStatus === 'failed';
   const incomplete = taskStatus === 'incomplete';
-  const missingFinal = !ongoing && !hasAnswer;
+  const missingFinal = !ongoing && !hasAnswer && taskStatus !== 'running';
   const missingFinalText = interrupted ? L("任务已中断，未产生最终输出。", "Task interrupted before producing final output.") : failed ? L("任务执行失败，未产生最终输出。", "Task failed before producing final output.") : L("Agent 未返回最终输出。", "Agent did not return a final output.");
   const last = steps.at(-1);
   // 最后一步不是还在转的思考 / 工具 / 流式正文时（刚发出、或工具刚返回等下一步），给一行加载提示，免得界面像卡住。

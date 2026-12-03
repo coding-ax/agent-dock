@@ -869,9 +869,11 @@ function compactTrace(events: AgentEvent[]): TraceEntry[] {
       continue;
     }
     if ((event.type === 'tool_call' || event.type === 'tool_result') && data.id) {
+      const isTerminalTool = (type: string, status: unknown) =>
+        /completed|failed|error|cancelled|canceled|rejected|aborted/.test(String(status ?? '').toLowerCase()) || type === 'tool_result';
       const existing = tools.get(String(data.id));
       if (!existing) {
-        const terminal = /completed|failed|error|cancelled|rejected/.test(String(data.status ?? '').toLowerCase()) || event.type === 'tool_result';
+        const terminal = isTerminalTool(event.type, data.status);
         const entry = { type: event.type, data: { ...data, startedAt: data.startedAt ?? event.timestamp, ...(terminal ? { completedAt: data.completedAt ?? event.timestamp } : {}) }, timestamp: event.timestamp };
         tools.set(String(data.id), entry);
         result.push(entry);
@@ -880,7 +882,19 @@ function compactTrace(events: AgentEvent[]): TraceEntry[] {
       const incomingName = String(data.name ?? '').trim();
       const existingName = String(existing.data.name ?? '').trim();
       const incomingGeneric = !incomingName || /^(?:tool|tool call)$/i.test(incomingName);
-      existing.type = event.type;
+      const existingTerminal = isTerminalTool(existing.type, existing.data.status);
+      const incomingTerminal = isTerminalTool(event.type, data.status);
+      // 终态防回退：已完成的工具调用不得被迟到的 running/pending 或缺省 status 增量更新退回运行态。
+      const keepExistingTerminal = existingTerminal && !incomingTerminal;
+      const nextStatus = keepExistingTerminal
+        ? (existing.data.status ?? (existing.type === 'tool_result' ? 'completed' : undefined))
+        : (data.status ?? existing.data.status);
+      const nextCompletedAt = keepExistingTerminal
+        ? (existing.data.completedAt ?? existing.timestamp)
+        : incomingTerminal
+          ? (data.completedAt ?? event.timestamp)
+          : existing.data.completedAt;
+      existing.type = keepExistingTerminal ? 'tool_result' : (incomingTerminal ? 'tool_result' : event.type);
       existing.data = {
         ...existing.data,
         ...data,
@@ -888,9 +902,10 @@ function compactTrace(events: AgentEvent[]): TraceEntry[] {
         input: data.input ?? existing.data.input,
         output: data.output ?? existing.data.output,
         startedAt: existing.data.startedAt ?? existing.timestamp,
-        ...(/completed|failed|error|cancelled|rejected/.test(String(data.status ?? '').toLowerCase()) || event.type === 'tool_result' ? { completedAt: data.completedAt ?? event.timestamp } : {})
+        ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+        ...(nextCompletedAt !== undefined ? { completedAt: nextCompletedAt } : {})
       };
-      existing.timestamp = event.timestamp;
+      existing.timestamp = keepExistingTerminal ? existing.timestamp : event.timestamp;
       continue;
     }
     if (event.type === 'text' || event.type === 'thinking') {

@@ -24,7 +24,7 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import { api, type Agent, type AgentModelsResult, type DockEvent, type EngineCapabilities, type ExecutionEngineId, type LlmAssistContext, type Session, type SessionEngineMeta, type Task } from './api';
 import { AiTextAssistControl, useAiFlash } from './AiTextAssist';
-import { awaitsFirstOutput, bindOptimisticTask, buildTimeline, buildTimelineSections, EMOJI_TRIGGER_ORIGIN, groupTimelineSections, isStreamingSection, isTurnOngoing, optimisticRowKeys, startsImmediately, timelineRowKey, turnTimeBadge, waitingQueuedTasks, type OptimisticMessage } from './timeline';
+import { awaitsFirstOutput, bindOptimisticTask, buildTimeline, buildTimelineSections, EMOJI_TRIGGER_ORIGIN, groupTimelineSections, hasLatestTurnOutput, isStreamingSection, isTurnOngoing, optimisticRowKeys, startsImmediately, timelineRowKey, turnTimeBadge, waitingQueuedTasks, type OptimisticMessage } from './timeline';
 import { buildOptimisticInteractionPreview, collectPluginInteractions, type OptimisticPluginInteraction, type PersistedPluginInteraction } from './queued-task-display';
 import { ActivityPanel, SystemPromptBubble, TimelineItem } from './TimelineItems';
 import { shouldRenderRecoveryCard, TaskRecoveryConfirmCard } from './TaskRecoveryTimeline';
@@ -575,7 +575,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   // 已经显示过的整段当成新内容重播一遍——那正是「每次刷新都重新跑一遍」的来源。
   const mountedAt = useRef(new Date().toISOString()).current;
   const queuedTasks = useMemo(() => waitingQueuedTasks(tasks.data, sessionBusy, optimisticMessages, HIDDEN_QUEUE_ORIGINS), [tasks.data, sessionBusy, optimisticMessages]);
-  const hasOngoingActivity = timelineSections.some(section => isTurnOngoing(section, sessionBusy));
+  const hasOngoingActivity = hasLatestTurnOutput(timelineSections, sessionBusy);
   const pendingHerderBlockedEvent = useMemo(() => {
     for (let index = timeline.length - 1; index >= 0; index -= 1) {
       const entry = timeline[index]!;

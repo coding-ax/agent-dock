@@ -357,10 +357,21 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
 
   it('normalizes raw ACP session/update envelopes', () => {
     expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Trae says hi' } } } })).toMatchObject({ type: 'text', data: { text: 'Trae says hi' } });
-    expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool-1', title: 'pwd' } } })).toMatchObject({ type: 'tool_call', data: { id: 'tool-1', status: 'running' } });
+    const statuslessUpdate = normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool-1', title: 'pwd' } } });
+    expect(statuslessUpdate).toMatchObject({ type: 'tool_call', data: { id: 'tool-1', name: 'pwd' } });
+    // tool_call_update 缺省 status 时不得伪造 running，避免覆写已有终态。
+    expect(statuslessUpdate?.data).not.toHaveProperty('status');
     expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'tool-read', title: 'File packages/agent-runtime/src/index.ts', kind: 'read', rawInput: { Path: 'packages/agent-runtime/src/index.ts' } } } })).toMatchObject({ type: 'tool_call', data: { id: 'tool-read', name: 'File packages/agent-runtime/src/index.ts', kind: 'read', status: 'running' } });
     expect(normalizeAcpxEvent({ type: 'tool_call', tag: 'tool_call', toolCallId: 'tool-edit', title: 'Edit app.ts', kind: 'edit', status: 'in_progress' })).toMatchObject({ type: 'tool_call', data: { id: 'tool-edit', name: 'Edit app.ts', kind: 'edit', status: 'running' } });
     expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool-1', status: 'completed' } } })).toMatchObject({ type: 'tool_result', data: { id: 'tool-1', status: 'completed' } });
+    expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool-2', status: 'cancelled' } } })).toMatchObject({ type: 'tool_result', data: { id: 'tool-2', status: 'failed' } });
+    expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool-3', status: 'error' } } })).toMatchObject({ type: 'tool_result', data: { id: 'tool-3', status: 'failed' } });
+    expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool-4', status: 'done' } } })).toMatchObject({ type: 'tool_result', data: { id: 'tool-4', status: 'completed' } });
+    // 过滤空/纯空白 agent_thought_chunk 与 thought text_delta，避免切碎连续回答或产生空过程块（#37）
+    expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '' } } } })).toBeUndefined();
+    expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '   \n\t  ' } } } })).toBeUndefined();
+    expect(normalizeAcpxEvent({ type: 'text_delta', stream: 'thought', text: '  \n ' })).toBeUndefined();
+    expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '分析源码' } } } })).toEqual({ type: 'thinking', data: { text: '分析源码' } });
     expect(normalizeAcpxEvent({ type: 'status', tag: 'usage_update', used: 1200, size: 200000, breakdown: { totalTokens: 1300 } })).toEqual({ type: 'status', data: { state: 'usage', used: 1200, size: 200000, breakdown: { totalTokens: 1300 }, cost: undefined } });
     expect(normalizeAcpxEvent({ type: 'status', tag: 'available_commands_update', availableCommands: [{ name: 'compact' }] })).toEqual({ type: 'status', data: { state: 'commands', availableCommands: [{ name: 'compact' }] } });
   });

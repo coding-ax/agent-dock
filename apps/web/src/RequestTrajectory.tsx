@@ -185,7 +185,13 @@ function RoundActivity({ round, context, modelLabel }: { round: RequestRound; co
         </p>}
         {!process.loaded && process.loading && <p className="m-0 flex items-center gap-1.5 text-[12px] text-zinc-500"><Spinner size={12}/>{L("读取这一轮的事件…", "Loading turn events…")}</p>}
         {activity.state === 'available'
-          ? <ActivityPanel groups={activity.groups} ongoing={false} sessionId={context.sessionId} hasAnswer={activity.hasAnswer} taskStatus={activity.taskStatus} modelLabel={modelLabel} startedAt={activity.startedAt} completedAt={activity.completedAt}/>
+          ? (activity.earlierOutputs.length > 0 || activity.sections.filter(section => section.kind === 'activity').length > 1
+              ? <div className="space-y-1">
+                  {activity.sections.map(section => section.kind === 'activity'
+                    ? <ActivityPanel key={section.id} groups={section.groups} ongoing={false} sessionId={context.sessionId} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} modelLabel={modelLabel} startedAt={section.startedAt} completedAt={section.completedAt}/>
+                    : <TimelineItem key={section.event.id} event={section.event} replay sessionId={context.sessionId} assistantLabel={modelLabel}/>)}
+                </div>
+              : <ActivityPanel groups={activity.groups} ongoing={false} sessionId={context.sessionId} hasAnswer={activity.hasAnswer} taskStatus={activity.taskStatus} modelLabel={modelLabel} startedAt={activity.startedAt} completedAt={activity.completedAt}/>)
           : process.loaded && activity.state === 'unavailable' && <p className="m-0 text-[12px] text-zinc-500">{gapCopy[activity.reason]}</p>}
         {process.truncated && <button type="button" disabled={process.loading} onClick={process.loadMore} className="mt-1 rounded border border-zinc-300 px-1.5 py-0.5 text-[12px] text-zinc-600 hover:bg-zinc-100 disabled:opacity-50">{process.loading ? L("读取中…", "Loading…") : L("加载剩余事件", "Load remaining events")}</button>}
       </div>}

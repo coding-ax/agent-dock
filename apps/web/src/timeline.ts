@@ -25,7 +25,18 @@ export type TimelineActivityGroup = { id: string; label: string; labelTitle: str
 export type TimelineSectionMeta = { terminal: boolean; sentAt?: string; completedAt?: string; turnId: string };
 export type TimelineSection =
   | ({ kind: 'event'; event: TimelineEvent; final: boolean } & TimelineSectionMeta)
-  | ({ kind: 'activity'; id: string; groups: TimelineActivityGroup[]; hasAnswer: boolean; taskStatus: string; isLatestTurn: boolean; startedAt: string; completedAt?: string } & TimelineSectionMeta);
+  | ({
+      kind: 'activity';
+      id: string;
+      groups: TimelineActivityGroup[];
+      hasAnswer: boolean;
+      taskStatus: string;
+      isLatestTurn: boolean;
+      /** 是否为进行中轮次里仍活跃的过程块（位于末尾或含未终态工具）；前置已收口过程块为 false，默认紧凑折叠。 */
+      isActiveTail?: boolean;
+      startedAt: string;
+      completedAt?: string;
+    } & TimelineSectionMeta);
 
 export type TimelineTurn = {
   turnId: string;
@@ -359,6 +370,13 @@ function cleanRawTerminalText(event: DockEvent, showRawTerminal: boolean): strin
   return cleaned || undefined;
 }
 
+const TERMINAL_TOOL_STATUSES = new Set(['completed', 'failed', 'cancelled', 'canceled', 'error', 'rejected', 'aborted']);
+
+/** 工具调用是否已进入终态（对齐 packages/shared/src/turn-outcome.ts，额外兼容 cancelled/error 等常见终态字面量）。 */
+export function isTerminalToolStatus(status: unknown): boolean {
+  return typeof status === 'string' && TERMINAL_TOOL_STATUSES.has(status.trim().toLowerCase());
+}
+
 /** 处理单个事件；完整构建与增量构建共用，避免两份规则漂移。 */
 function applyTimelineEvent(state: TimelineBuildState, event: DockEvent, showRawTerminal = false) {
   const { timeline, toolIndexes, seenWarnings } = state;
@@ -406,10 +424,37 @@ function applyTimelineEvent(state: TimelineBuildState, event: DockEvent, showRaw
   const previous = timeline.at(-1);
   const role = current.data.role ?? 'assistant';
 
+  if (current.type === 'thinking') {
+    const rawText = typeof current.data.text === 'string' ? current.data.text : '';
+    if (!rawText) return;
+    if (previous?.type === 'thinking') {
+      previous.data.text = `${previous.data.text ?? ''}${rawText}`;
+      previous.sequence = current.sequence;
+      previous.timestamp = current.timestamp;
+      renderSignatureCache.delete(previous);
+      return;
+    }
+    // 过滤独立空/纯空白思考块：绝不让无意义思考噪声切碎连续回答或产生空过程块。
+    if (!rawText.trim()) return;
+  }
+
+  if (current.type === 'text' && role !== 'user') {
+    const rawText = typeof current.data.text === 'string' ? current.data.text : '';
+    if (previous?.type === 'text' && (previous.data.role ?? 'assistant') !== 'user') {
+      previous.data.text = `${previous.data.text ?? ''}${rawText}`;
+      previous.sequence = current.sequence;
+      previous.timestamp = current.timestamp;
+      renderSignatureCache.delete(previous);
+      return;
+    }
+    // 孤立纯空白正文片（非连续正文流内部换行）不切分相邻工具/思考，也不产出空白正文段落。
+    if (!rawText.trim()) return;
+  }
+
   if (current.type === 'text' && current.data.role === 'user') toolIndexes.clear();
 
-  if ((current.type === 'text' || current.type === 'thinking') && previous?.type === current.type && (previous.data.role ?? 'assistant') === role
-    && (role !== 'user' || (previous.data.taskId === current.data.taskId && !current.data.optimistic))) {
+  if (current.type === 'text' && previous?.type === 'text' && (previous.data.role ?? 'assistant') === role
+    && role === 'user' && previous.data.taskId === current.data.taskId && !current.data.optimistic) {
     previous.data.text = `${previous.data.text ?? ''}${current.data.text ?? ''}`;
     previous.sequence = current.sequence;
     previous.timestamp = current.timestamp;
@@ -421,9 +466,24 @@ function applyTimelineEvent(state: TimelineBuildState, event: DockEvent, showRaw
     const toolId = typeof current.data.id === 'string' && current.data.id ? current.data.id : undefined;
     const existingIndex = toolId === undefined ? undefined : toolIndexes.get(toolId);
     if (existingIndex !== undefined) {
-      const existing = timeline[existingIndex];
-      const completed = current.data.status === 'completed' || current.data.status === 'failed';
-      existing.type = current.type;
+      const existing = timeline[existingIndex]!;
+      const existingStatus = typeof existing.data.status === 'string' ? existing.data.status : undefined;
+      const incomingStatus = typeof current.data.status === 'string' ? current.data.status : undefined;
+      const existingTerminal = isTerminalToolStatus(existingStatus) || existing.type === 'tool_result';
+      const incomingTerminal = isTerminalToolStatus(incomingStatus) || current.type === 'tool_result';
+      // 终态防回退（对齐 packages/shared/src/turn-outcome.ts）：
+      // 已达 completed / failed / cancelled 等终态后，迟到的 running / pending 或缺省 status 的增量更新
+      // 只补充 input / output / name，绝不得覆盖终态或把 tool_result 退回 tool_call。
+      const keepExistingTerminal = existingTerminal && !incomingTerminal;
+      const nextStatus = keepExistingTerminal
+        ? (existingStatus ?? (existing.type === 'tool_result' ? 'completed' : undefined))
+        : (incomingStatus ?? existingStatus);
+      const nextCompletedAt = keepExistingTerminal
+        ? (existing.data.completedAt ?? existing.timestamp)
+        : incomingTerminal
+          ? (typeof current.data.completedAt === 'string' ? current.data.completedAt : current.timestamp)
+          : existing.data.completedAt;
+      existing.type = keepExistingTerminal ? 'tool_result' : (incomingTerminal ? 'tool_result' : current.type);
       const kind = current.data.kind ?? existing.data.kind;
       existing.data = {
         ...existing.data,
@@ -433,14 +493,17 @@ function applyTimelineEvent(state: TimelineBuildState, event: DockEvent, showRaw
         input: current.data.input ?? existing.data.input,
         output: current.data.output ?? existing.data.output,
         startedAt: existing.data.startedAt ?? existing.timestamp,
-        ...(completed ? { completedAt: current.timestamp } : {})
+        ...(nextStatus !== undefined ? { status: nextStatus } : {}),
+        ...(nextCompletedAt !== undefined ? { completedAt: nextCompletedAt } : {})
       };
       existing.sequence = current.sequence;
       renderSignatureCache.delete(existing);
       return;
     }
-    current.data.startedAt = current.timestamp;
-    if (current.data.status === 'completed' || current.data.status === 'failed') current.data.completedAt = current.timestamp;
+    current.data.startedAt = current.data.startedAt ?? current.timestamp;
+    if (isTerminalToolStatus(current.data.status) || current.type === 'tool_result') {
+      current.data.completedAt = current.data.completedAt ?? current.timestamp;
+    }
     if (toolId) toolIndexes.set(toolId, timeline.length);
   }
 
@@ -613,7 +676,23 @@ export function isStreamingSection(section: TimelineSection, sessionBusy: boolea
 
 export function isTurnOngoing(section: TimelineSection, sessionBusy: boolean): boolean {
   if (section.kind !== 'activity' || !section.isLatestTurn || !sessionBusy) return false;
+  if (section.isActiveTail === false) return false;
   return !terminalTaskStatuses.has(section.taskStatus);
+}
+
+/**
+ * 最新一轮是否已产生可见输出（过程块或非用户正文/提示事件）。
+ * 方案 A 下前置过程块可在正文开始流式输出时先收起，必须一并识别已出现的正文/过程，
+ * 避免「处理中」首输出占位行在流式正文下方误闪出。
+ */
+export function hasLatestTurnOutput(sections: TimelineSection[], sessionBusy: boolean): boolean {
+  if (!sections.length) return false;
+  const lastTurnId = sections.at(-1)!.turnId;
+  return sections.some(section => {
+    if (section.turnId !== lastTurnId) return false;
+    if (section.kind === 'activity') return isTurnOngoing(section, sessionBusy) || !section.terminal;
+    return !section.terminal && section.event.data.role !== 'user';
+  });
 }
 
 /** 把同轮片段按 turnId 合并；一轮只留一个时间角标，不再每个片段各挂一个。 */
@@ -683,12 +762,16 @@ const normalizeLabelText = (value: unknown) => typeof value === 'string' ? value
   .replace(/^\s*(?:[-+]|\d+[.)])\s+/gm, '')
   .replace(/\s+/g, ' ').trim() : '';
 
-function activityLabel(events: TimelineEvent[]): { label: string; labelTitle: string } {
+export function activityLabel(events: TimelineEvent[]): { label: string; labelTitle: string } {
   const description = [...events].reverse().find(event => event.type === 'text' && event.data.role !== 'user');
   const descriptionText = previewText(description?.data.text);
   if (descriptionText) return { label: descriptionText, labelTitle: normalizeLabelText(description?.data.text) };
   const tool = events.find(event => event.type === 'tool_call' || event.type === 'tool_result');
-  if (tool) { const name = toolDescription(tool.data) ?? toolDisplayName(tool.data); return { label: name, labelTitle: name }; }
+  if (tool) {
+    const raw = toolDescription(tool.data) ?? toolDisplayName(tool.data);
+    const full = normalizeLabelText(raw) || raw;
+    return { label: previewText(raw) || full, labelTitle: full };
+  }
   const thinking = [...events].reverse().find(event => event.type === 'thinking');
   if (thinking) { const label = bi("思考过程", "Thinking"); return { label, labelTitle: label }; }
   const terminal = events.find(event => event.type === 'raw_terminal');
@@ -819,63 +902,107 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
         }
       }
     }
+    // 防御过滤空/纯空白思考块（兼容直接调用 buildTimelineSections 的场景）。
+    const cleanTurn = normalizedTurn.filter(event =>
+      event.type !== 'thinking' || (typeof event.data.text === 'string' && event.data.text.trim().length > 0)
+    );
     // 终态规则与 runtime、飞书卡片共用同一实现（packages/shared/src/turn-outcome.ts）：
-    // 最终输出必须是最后一次活动（思考 / 工具调用）之后的最后一条 assistant 文本。
-    const finalEntry = terminal ? pickFinalAssistantEntry(normalizedTurn) : undefined;
+    // 最终输出标记仍由 pickFinalAssistantEntry 决定（用于区分最终输出与交互卡片归属），
+    // 但所有非空 assistant 正文均直接常显在主时间线上，仅相邻的思考/工具/终端合并为穿插折叠过程块（#37 方案 A）。
+    const finalEntry = terminal ? pickFinalAssistantEntry(cleanTurn) : undefined;
     const hasAnswer = !!finalEntry;
-    type Piece = { kind: 'event'; event: TimelineEvent; final: boolean } | { kind: 'group'; group: TimelineActivityGroup };
+    type Piece = { kind: 'event'; event: TimelineEvent; final: boolean } | { kind: 'activity'; group: TimelineActivityGroup };
     const pieces: Piece[] = [];
     let currentEvents: TimelineEvent[] = [];
-    let pendingThinking: TimelineEvent[] = [];
+    const isUnresolvedToolEvent = (item: TimelineEvent) =>
+      (item.type === 'tool_call' || item.type === 'tool_result')
+      && !isTerminalToolStatus(item.data.status)
+      && item.type !== 'tool_result';
     const flushActivity = () => {
       const events = currentEvents;
-      if (events.length) pieces.push({ kind: 'group', group: {
-        id: `group-${events[0]!.id}`, ...activityLabel(events), events,
-        startedAt: events[0]!.timestamp,
-        completedAt: typeof events.at(-1)?.data.completedAt === 'string' ? events.at(-1)!.data.completedAt : events.at(-1)?.timestamp
-      } });
+      if (!events.length) return;
+      const first = events[0]!;
+      const last = events.at(-1)!;
+      const firstStartedAt = typeof first.data.startedAt === 'string' ? first.data.startedAt : first.timestamp;
+      const allUnresolvedTools = events.every(isUnresolvedToolEvent);
+      const groupCompletedAt = allUnresolvedTools
+        ? undefined
+        : (typeof last.data.completedAt === 'string' ? last.data.completedAt : last.timestamp);
+      pieces.push({
+        kind: 'activity',
+        group: {
+          id: `group-${first.id}`,
+          ...activityLabel(events),
+          events,
+          startedAt: firstStartedAt,
+          ...(groupCompletedAt ? { completedAt: groupCompletedAt } : {})
+        }
+      });
       currentEvents = [];
     };
-    const appendPendingThinking = () => {
-      if (pendingThinking.length) currentEvents.push(...pendingThinking);
-      pendingThinking = [];
-    };
-    for (const event of normalizedTurn) {
-      if (event === finalEntry) { appendPendingThinking(); flushActivity(); pieces.push({ kind: 'event', event, final: true }); continue; }
-      if (assistantDescription(event)) {
+    for (const event of cleanTurn) {
+      if (event === finalEntry) {
         flushActivity();
-        currentEvents = [...pendingThinking, event];
-        pendingThinking = [];
+        pieces.push({ kind: 'event', event, final: true });
         continue;
       }
-      if (event.type === 'thinking') { pendingThinking.push(event); continue; }
-      if (isTurnActivity(event) || event.type === 'raw_terminal') { appendPendingThinking(); currentEvents.push(event); continue; }
-      appendPendingThinking();
+      if (assistantDescription(event)) {
+        if (typeof event.data.text !== 'string' || !event.data.text.trim()) continue;
+        flushActivity();
+        pieces.push({ kind: 'event', event, final: false });
+        continue;
+      }
+      if (isTurnActivity(event) || event.type === 'raw_terminal') {
+        currentEvents.push(event);
+        continue;
+      }
       flushActivity();
       pieces.push({ kind: 'event', event, final: false });
     }
-    appendPendingThinking();
     flushActivity();
-    const groups = pieces.flatMap(piece => piece.kind === 'group' ? [piece.group] : []);
-    if (!groups.length) return pieces.filter((piece): piece is Extract<Piece, { kind: 'event' }> => piece.kind === 'event').map(piece => ({ ...piece, ...meta }));
-    const firstGroupIndex = pieces.findIndex(piece => piece.kind === 'group');
+
+    const activityIndices: number[] = [];
+    pieces.forEach((piece, index) => {
+      if (piece.kind === 'activity') activityIndices.push(index);
+    });
+    if (!activityIndices.length) {
+      return pieces
+        .filter((piece): piece is Extract<Piece, { kind: 'event' }> => piece.kind === 'event')
+        .map(piece => ({ ...piece, ...meta }));
+    }
+
     const reportedTaskStatus = task?.status ?? (terminal ? 'completed' : 'running');
     const taskStatus = reportedTaskStatus === 'completed' && !hasAnswer ? 'incomplete' : reportedTaskStatus;
-    const activity: TimelineSection = {
-      kind: 'activity',
-      // turnId 必须在 turn 整个生命周期稳定：进行中插入 assistant text 会重切组、
-      // 改变 groups[0] 的首事件 id，拿它当 React key 会让执行面板整块重挂（折叠态丢失+闪屏）。
-      id: `activity-${groups[0]!.id}`, groups, hasAnswer,
-      taskStatus,
-      isLatestTurn: turnIndex === turns.length - 1,
-      startedAt: userMessage?.timestamp ?? groups[0]!.startedAt,
-      ...meta
-    };
-    const sections: TimelineSection[] = [];
-    for (const [index, piece] of pieces.entries()) {
-      if (index === firstGroupIndex) sections.push(activity);
-      if (piece.kind === 'event') sections.push({ ...piece, ...meta });
-    }
-    return sections;
+    const isLatestTurn = turnIndex === turns.length - 1;
+    const singleActivity = activityIndices.length === 1;
+    const lastActivityIndex = activityIndices.at(-1)!;
+    const lastPieceIndex = pieces.length - 1;
+    const { completedAt: turnCompletedAt, ...metaWithoutCompletedAt } = meta;
+
+    return pieces.map((piece, index): TimelineSection => {
+      if (piece.kind === 'event') return { ...piece, ...meta };
+      const group = piece.group;
+      const isLastActivity = index === lastActivityIndex;
+      const hasRunningTool = group.events.some(isUnresolvedToolEvent);
+      // 轮次进行中时：末尾过程块（或仍有未收口工具的过程块）保持实时展开；
+      // 已有后续正文/过程且自身工具已收口的前置过程块默认收起成紧凑单行。
+      const isActiveTail = !terminal && (index === lastPieceIndex || hasRunningTool);
+      const sectionStartedAt = singleActivity ? (userMessage?.timestamp ?? group.startedAt) : group.startedAt;
+      const sectionCompletedAt = singleActivity ? turnCompletedAt : group.completedAt;
+      // 「未产生最终输出」提示仅在整轮无答案时挂在最后一个过程块，绝不在多过程块下重复渲染（进行中态由 TimelineItems 按 taskStatus 抑制）。
+      const sectionHasAnswer = hasAnswer || !isLastActivity;
+      return {
+        ...metaWithoutCompletedAt,
+        kind: 'activity',
+        id: `activity-${group.id}`,
+        groups: [group],
+        hasAnswer: sectionHasAnswer,
+        taskStatus,
+        isLatestTurn,
+        isActiveTail,
+        startedAt: sectionStartedAt,
+        ...(sectionCompletedAt ? { completedAt: sectionCompletedAt } : {})
+      };
+    });
   });
 }

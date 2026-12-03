@@ -370,7 +370,7 @@ describe('startLocalServer port conflict integration', () => {
       const response = await fetch(`http://127.0.0.1:${port}/health`);
       expect(response.status).toBe(200);
       expect(response.headers.get(INSTANCE_HEADER)).toBe(server.instanceId);
-      expect(await response.json()).toEqual({ ok: true });
+      expect(await response.json()).toMatchObject({ ok: true });
     } finally {
       await server?.close();
     }

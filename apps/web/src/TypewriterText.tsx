@@ -48,7 +48,7 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({ text, active,
   return <article
     data-assistant-output=""
     aria-label={final ? L(`${assistantLabel} 最终输出`, `${assistantLabel} final output`) : undefined}
-    className={`assistant-output markdown ${animateEnter ? 'ui-timeline-item' : ''} ${final ? 'mb-6 mt-2' : 'my-6'} ${active ? 'min-h-[1.7em]' : ''} max-w-[78ch] text-[15px] leading-[1.7] text-zinc-800 ${caret ? 'ui-typewriter-caret' : ''}`}
+    className={`assistant-output markdown ${animateEnter ? 'ui-timeline-item' : ''} ${final ? 'mb-6 mt-2' : 'mb-4 mt-2'} ${active ? 'min-h-[1.7em]' : ''} max-w-[78ch] text-[15px] leading-[1.7] text-zinc-800 ${caret ? 'ui-typewriter-caret' : ''}`}
   >
     <MarkdownContent sessionId={sessionId} animateUnits={animateUnits} isStreaming={animating} enableRichBlocks={enableRichBlocks}>{revealed}</MarkdownContent>
   </article>;

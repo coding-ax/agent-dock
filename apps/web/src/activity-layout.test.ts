@@ -3,6 +3,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { ActivityPanel, TimelineItem } from './TimelineItems';
 import { AssistantMarkdown } from './TypewriterText';
+import { I18nProvider, setLocalePreference } from './i18n';
 import { TooltipProvider } from './HoverTooltip';
 import type { TimelineActivityGroup, TimelineEvent } from './timeline';
 
@@ -81,5 +82,163 @@ describe('final answer entrance', () => {
 
   it('still fades in with the rest of the history on first paint', () => {
     expect(render(true)).toContain('ui-timeline-item');
+  });
+});
+
+describe('unresolved tools in completed turns (#38)', () => {
+  const searchTool = (id: string, status: string, startedAt = '2026-01-01T00:00:00.000Z', completedAt?: string): TimelineEvent => ({
+    id,
+    sequence: 2,
+    type: status === 'completed' || status === 'failed' ? 'tool_result' : 'tool_call',
+    timestamp: startedAt,
+    data: {
+      id,
+      name: 'grep_search',
+      kind: 'search',
+      input: { query: 'needle' },
+      status,
+      startedAt,
+      ...(completedAt ? { completedAt } : {})
+    }
+  } as TimelineEvent);
+
+  it('stops running copy, spinner, shimmer, and live elapsed once the turn is no longer ongoing (zh-CN & en-US)', () => {
+    // 刻意用多小时前的起点，确认非进行态绝不会按 Date.now() 算出数小时/数天耗时。
+    const mixedGroup = group([
+      searchTool('s1', 'completed', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:02.000Z'),
+      searchTool('s2', 'running', '2026-01-01T00:00:03.000Z')
+    ]);
+    const singleUnresolvedGroup = group([
+      searchTool('s3', 'running', '2026-01-01T00:00:03.000Z')
+    ]);
+
+    try {
+      setLocalePreference('zh-CN');
+      const zhMixed = renderToStaticMarkup(createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        createElement(TooltipProvider, null, createElement(ActivityPanel, {
+          groups: [mixedGroup],
+          ongoing: false,
+          hasAnswer: true,
+          taskStatus: 'completed',
+          sessionId: 's1',
+          modelLabel: 'Trae',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          completedAt: '2026-01-01T00:00:10.000Z',
+          forceOpen: true,
+          activeStepId: 'tools-s1'
+        }))
+      ));
+      expect(zhMixed).not.toContain('正在搜索内容');
+      expect(zhMixed).not.toContain('ui-shimmer-text');
+      expect(zhMixed).not.toContain('animate-spin');
+      expect(zhMixed).not.toContain('小时');
+      expect(zhMixed).not.toContain('天');
+      expect(zhMixed).toContain('状态未回传');
+      expect(zhMixed).toContain('1 项状态未回传');
+      expect(zhMixed).toContain('搜索了内容');
+      // 展开后的 ToolCard：已完成的项保留精确耗时（2 秒），未回传项显示状态未回传且不转圈
+      expect(zhMixed).toContain('2 秒');
+      expect(zhMixed.split('data-tool-unresolved=""').length - 1).toBe(2);
+      // 只有 1 项已完成，不得把未回传项伪造成「搜索了 2 次内容」
+      expect(zhMixed).not.toContain('搜索了 2 次内容');
+
+      const zhSingle = renderToStaticMarkup(createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        createElement(TooltipProvider, null, createElement(ActivityPanel, {
+          groups: [singleUnresolvedGroup],
+          ongoing: false,
+          hasAnswer: true,
+          taskStatus: 'completed',
+          sessionId: 's1',
+          modelLabel: 'Trae',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          completedAt: '2026-01-01T00:00:10.000Z',
+          forceOpen: true,
+          activeStepId: 'tools-s3'
+        }))
+      ));
+      expect(zhSingle).toContain('搜索内容');
+      expect(zhSingle).toContain('状态未回传');
+      expect(zhSingle).not.toContain('正在搜索内容');
+      expect(zhSingle).not.toContain('搜索了内容');
+      expect(zhSingle).not.toContain('animate-spin');
+      expect(zhSingle).not.toContain('天');
+      expect(zhSingle.split('data-tool-unresolved=""').length - 1).toBe(2);
+
+      // 进行中的轮次仍正常显示进行态文案与 ToolCard Spinner
+      const zhLive = renderToStaticMarkup(createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        createElement(TooltipProvider, null, createElement(ActivityPanel, {
+          groups: [mixedGroup],
+          ongoing: true,
+          sessionId: 's1',
+          modelLabel: 'Trae',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          activeStepId: 'tools-s1'
+        }))
+      ));
+      expect(zhLive).toContain('正在搜索内容 · 已完成 1 项');
+      expect(zhLive).toContain('ui-shimmer-text');
+      expect(zhLive).toContain('animate-spin');
+
+      setLocalePreference('en-US');
+      const enMixed = renderToStaticMarkup(createElement(
+        I18nProvider,
+        { locale: 'en-US' },
+        createElement(TooltipProvider, null, createElement(ActivityPanel, {
+          groups: [mixedGroup],
+          ongoing: false,
+          hasAnswer: true,
+          taskStatus: 'completed',
+          sessionId: 's1',
+          modelLabel: 'Trae',
+          startedAt: '2026-01-01T00:00:00.000Z',
+          completedAt: '2026-01-01T00:00:10.000Z',
+          forceOpen: true,
+          activeStepId: 'tools-s1'
+        }))
+      ));
+      expect(enMixed).toContain('No final status');
+      expect(enMixed).not.toContain('Searching code');
+      expect(enMixed).not.toContain('animate-spin');
+      expect(enMixed).not.toContain('ui-shimmer-text');
+      expect(enMixed.split('data-tool-unresolved=""').length - 1).toBe(2);
+    } finally {
+      setLocalePreference('zh-CN');
+    }
+  });
+
+  it('does not show missing-final warning or multi-hour elapsed on a folded earlier block while the turn is still running (#37 + #38)', () => {
+    const unresolvedOnlyGroup = group([searchTool('s4', 'running', '2026-01-01T00:00:03.000Z')]);
+    // 独立穿插过程块仅含未回传工具且 completedAt 缺失时，标题诚实显示「查看执行过程」而不算多小时耗时。
+    const unresolvedPanelHtml = renderToStaticMarkup(createElement(TooltipProvider, null, createElement(ActivityPanel, {
+      groups: [unresolvedOnlyGroup],
+      ongoing: false,
+      hasAnswer: true,
+      taskStatus: 'completed',
+      sessionId: 's1',
+      modelLabel: 'Trae',
+      startedAt: '2026-01-01T00:00:03.000Z'
+    })));
+    expect(unresolvedPanelHtml).toContain('查看执行过程');
+    expect(unresolvedPanelHtml).not.toContain('小时');
+    expect(unresolvedPanelHtml).not.toContain('天');
+
+    // 进行中轮次里前置过程块先收起时（taskStatus=running, ongoing=false），绝不误报「未产生最终输出」。
+    const runningFoldedHtml = renderToStaticMarkup(createElement(TooltipProvider, null, createElement(ActivityPanel, {
+      groups: [group([searchTool('s5', 'completed', '2026-01-01T00:00:00.000Z', '2026-01-01T00:00:02.000Z')])],
+      ongoing: false,
+      hasAnswer: false,
+      taskStatus: 'running',
+      sessionId: 's1',
+      modelLabel: 'Trae',
+      startedAt: '2026-01-01T00:00:00.000Z',
+      completedAt: '2026-01-01T00:00:02.000Z'
+    })));
+    expect(runningFoldedHtml).not.toContain('未返回最终输出');
   });
 });

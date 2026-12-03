@@ -55,7 +55,19 @@ export type RequestRoundActivity =
   /** 排队中或被取消：从未交给 Agent，本就没有过程。 */
   | { state: 'not-sent' }
   | { state: 'unavailable'; reason: RoundActivityGap }
-  | { state: 'available'; groups: TimelineActivityGroup[]; final: TimelineEvent | null; hasAnswer: boolean; taskStatus: string; startedAt: string; completedAt?: string };
+  | {
+      state: 'available';
+      groups: TimelineActivityGroup[];
+      /** 按时间序保留本轮除用户提问与最终输出外的全部过程块与穿插正文，确保多段轮次不丢段。 */
+      sections: TimelineSection[];
+      /** 本轮位于最终输出之前的全部非空 assistant 正文段落（按时间序）。 */
+      earlierOutputs: TimelineEvent[];
+      final: TimelineEvent | null;
+      hasAnswer: boolean;
+      taskStatus: string;
+      startedAt: string;
+      completedAt?: string;
+    };
 
 /** 这一轮的事件从哪来。三种缺失要分开说，不然「为什么没有过程」就没法回答。 */
 export type RoundActivitySource =
@@ -144,25 +156,41 @@ export function buildRoundActivity(task: Task, source: RoundActivitySource): Req
   if (source.state === 'missing') return { state: 'unavailable', reason: source.reason };
   const timeline = buildTimeline(source.events, [task]);
   const sections = buildTimelineSections(timeline, [task]);
-  const activity = sections.find((section): section is Extract<TimelineSection, { kind: 'activity' }> => section.kind === 'activity');
+  const activitySections = sections.filter((section): section is Extract<TimelineSection, { kind: 'activity' }> => section.kind === 'activity');
   const finalEntry = sections.find((section): section is Extract<TimelineSection, { kind: 'event' }> => section.kind === 'event' && section.final)?.event ?? null;
-  const hasAnswer = activity?.hasAnswer ?? false;
-  const groups = activity?.groups ?? [];
+  const hasAnswer = Boolean(finalEntry);
+  const groups = activitySections.flatMap(section => section.groups);
+  const traceSections = sections.filter(section => {
+    if (section.kind === 'activity') return true;
+    if (section.final) return false;
+    return !(section.event.type === 'text' && section.event.data.role === 'user');
+  });
+  const earlierOutputs = traceSections
+    .filter((section): section is Extract<TimelineSection, { kind: 'event' }> => section.kind === 'event' && section.event.type === 'text' && section.event.data.role !== 'user')
+    .map(section => section.event);
   const final = hasAnswer ? finalEntry : null;
-  // 过程和最终输出都没有，就直说这一轮是空的，别渲染一个「等待模型输出」的假面板。
-  if (!groups.length && !final) return { state: 'unavailable', reason: 'no-events-this-round' };
+  // 过程、穿插正文和最终输出都没有，就直说这一轮是空的，别渲染一个「等待模型输出」的假面板。
+  if (!groups.length && !earlierOutputs.length && !final) return { state: 'unavailable', reason: 'no-events-this-round' };
   // 认不出轮次的组会把状态兜底成 running（buildTimelineSections 找不到 task 时的规则）；
   // 历史面板恒 ongoing=false，照抄就会把早已结束的轮次显示成还在跑。任务自己有终态时以任务为准。
-  const sectionStatus = activity?.taskStatus;
+  const lastActivity = activitySections.at(-1);
+  const sectionStatus = lastActivity?.taskStatus;
   const taskStatus = sectionStatus && sectionStatus !== 'running' ? sectionStatus : task.status;
+  const firstActivity = activitySections[0];
+  const startedAt = activitySections.length === 1 ? (firstActivity?.startedAt ?? task.createdAt) : task.createdAt;
+  const completedAt = activitySections.length === 1
+    ? firstActivity?.completedAt
+    : (sections.find(section => section.kind === 'event' && section.completedAt)?.completedAt ?? lastActivity?.completedAt);
   return {
     state: 'available',
     groups,
+    sections: traceSections,
+    earlierOutputs,
     final,
     hasAnswer,
     taskStatus,
-    startedAt: activity?.startedAt ?? task.createdAt,
-    ...(activity?.completedAt ? { completedAt: activity.completedAt } : {})
+    startedAt,
+    ...(completedAt ? { completedAt } : {})
   };
 }
 
