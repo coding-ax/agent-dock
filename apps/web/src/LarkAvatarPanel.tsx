@@ -680,7 +680,11 @@ export function LarkAvatarPanel() {
   const selected = conversations.find(conversation => conversation.key === selectedKey);
   const pendingDrafts = draftList.filter(draft => draft.state === 'pending' || draft.state === 'failed');
   const sentDrafts = draftList.filter(draft => draft.state === 'sent');
-  const triggerCount = items.filter(item => item.title.trim().startsWith(triggerPrefix)).length;
+  // 「@自己」是配置前缀之外始终可用的等价入口；atMe 由飞书协议判定，避免把 @别人 算成触发。
+  const isTriggerItem = (item: LarkAvatarInboxItem) =>
+    item.title.trim().startsWith(triggerPrefix)
+    || (item.payload?.atMe === true && item.senderId === status.data?.account?.userId);
+  const triggerCount = items.filter(isTriggerItem).length;
   const selectedAgent = agents.data?.find(agent => agent.id === agentId);
   const agentOptions = buildLarkAvatarAgentOptions(agents.data, agentId);
   const modelOptions = [
@@ -939,7 +943,7 @@ export function LarkAvatarPanel() {
           <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
             <Stat label={L("收到消息", "Received")} value={currentInboxCount} hint={formatRetentionSummary(savedInboxMaxItems)}/>
             <Stat label={L("会话", "Chats")} value={conversations.length}/>
-            <Stat label={L("AI 触发", "AI Triggers")} value={triggerCount} hint={L(`${triggerPrefix} 前缀`, `${triggerPrefix} prefix`)}/>
+            <Stat label={L("AI 触发", "AI Triggers")} value={triggerCount} hint={L(`${triggerPrefix} 前缀 / @自己`, `${triggerPrefix} prefix / @you`)}/>
             <Stat label={L("已发送", "Sent")} value={sentDrafts.length} hint={pendingDrafts.length ? L(`${pendingDrafts.length} 条待补发`, `${pendingDrafts.length} pending`) : L("全部已送达", "All delivered")}/>
           </div>
           <div className="mt-4 grid gap-4 sm:mt-5 sm:gap-5 lg:grid-cols-[minmax(0,1.35fr)_minmax(280px,.65fr)]">
@@ -1002,7 +1006,7 @@ export function LarkAvatarPanel() {
                       return <div key={draft.id}><DraftBlock draft={draft} body={draftBodies[draft.id] ?? draft.body} onBody={value => setDraftBodies(previous => ({ ...previous, [draft.id]: value }))} onSend={() => sendDraft.mutate(draft)} onDiscard={() => discardDraft.mutate(draft.id)} sending={sendDraft.isPending && sendDraft.variables?.id === draft.id} discarding={discardDraft.isPending && discardDraft.variables === draft.id} accountName={status.data?.account?.name} accountAvatarUrl={status.data?.account?.avatarUrl}/></div>;
                     }
                     const item = entry.item;
-                    const isTrigger = item.title.trim().startsWith(triggerPrefix);
+                    const isTrigger = isTriggerItem(item);
                     const own = Boolean(item.senderId && item.senderId === status.data?.account?.userId);
                     return <div key={item.id} className={`mb-4 flex items-start gap-2 sm:mb-5 sm:gap-2.5 ${own ? 'flex-row-reverse' : ''}`}>
                       <Avatar name={item.senderName || selected.title} src={item.senderAvatarUrl} size={28}/>
@@ -1406,17 +1410,17 @@ export function LarkAvatarPanel() {
             <section className="rounded-2xl border border-zinc-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(24,24,27,.03)] sm:p-5">
               <div className="flex items-start gap-3">
                 <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-zinc-100 text-zinc-600"><UserRound size={15}/></span>
-                <div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><h3 className="text-[14px] font-semibold text-zinc-900">{L("触发规则", "Trigger Rules")}</h3><span className="rounded-full bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-700">{L("仅本人可触发", "Only You Can Trigger")}</span></div><p className="mt-1 text-[11px] leading-5 text-zinc-500">{L("只有你本人发送匹配前缀的消息才会发起 Agent 轮次；其他人的消息只作为上下文，即使发送相同前缀也不会触发。", "Only your messages matching the prefix trigger the Agent; others stay context-only.")}</p></div>
+                <div className="min-w-0 flex-1"><div className="flex flex-wrap items-center gap-2"><h3 className="text-[14px] font-semibold text-zinc-900">{L("触发规则", "Trigger Rules")}</h3><span className="rounded-full bg-sky-50 px-2 py-0.5 text-[10px] font-medium text-sky-700">{L("仅本人可触发", "Only You Can Trigger")}</span></div><p className="mt-1 text-[11px] leading-5 text-zinc-500">{L("只有你本人发送匹配前缀、或开头 @自己 的消息才会发起 Agent 轮次；其他人的消息只作为上下文，即使发送相同前缀或 @你 也不会触发。", "Only your messages starting with the prefix or mentioning yourself trigger the Agent; others stay context-only.")}</p></div>
               </div>
               <div className="mt-4 grid gap-4 sm:grid-cols-2">
-                <label className="flex flex-col"><span className={field}>{L("触发前缀", "Trigger Prefix")}</span><input className={`${input} font-mono`} value={triggerPrefix} placeholder="/ai" onChange={event => setTriggerPrefix(event.target.value)}/><p className="mt-1.5 text-[11px] leading-4 text-zinc-400">{L("你发送该前缀开头的消息即触发 Agent 轮次。", "Messages starting with this prefix trigger an Agent turn.")}</p></label>
+                <label className="flex flex-col"><span className={field}>{L("触发前缀", "Trigger Prefix")}</span><input className={`${input} font-mono`} value={triggerPrefix} placeholder="/ai" onChange={event => setTriggerPrefix(event.target.value)}/><p className="mt-1.5 text-[11px] leading-4 text-zinc-400">{L("你发送该前缀开头的消息即触发；本人开头 @自己 也始终可用，不受这里影响。", "Messages starting with this prefix trigger the Agent; mentioning yourself always works too.")}</p></label>
                 <label className="flex flex-col">
                   <span className={field}>{L("每轮注入条数（1–50）", "Context Messages per Turn (1–50)")}</span>
                   <input className={`${input} tabular-nums`} type="number" min={1} max={50} value={contextMessages} onChange={event => setContextMessages(Number(event.target.value) || 10)}/>
                   <p className="mt-1.5 text-[11px] leading-4 text-zinc-400">{L("每次触发时，附上最近 N 条文字消息（含本条触发消息）给 Agent；不是 Agent 的记忆条数，也不影响最近消息面板的保留上限。", "Includes the last N text messages as context on each trigger.")}</p>
                 </label>
               </div>
-              <div className="mt-3 rounded-xl bg-zinc-50 px-3.5 py-2.5 text-[11px] leading-5 text-zinc-500">{L("你发送", "Sending ")} <code className="rounded bg-white px-1 py-0.5 font-mono text-zinc-700">{triggerPrefix}  {L("你的问题", "your question")}</code>  {L("即触发；", " triggers; ")}{activeReplyForwardMeta.shortHint}。</div>
+              <div className="mt-3 rounded-xl bg-zinc-50 px-3.5 py-2.5 text-[11px] leading-5 text-zinc-500">{L("你发送", "Sending ")} <code className="rounded bg-white px-1 py-0.5 font-mono text-zinc-700">{triggerPrefix}  {L("你的问题", "your question")}</code> {L("或", "or")} <code className="rounded bg-white px-1 py-0.5 font-mono text-zinc-700">@自己  {L("你的问题", "your question")}</code> {L("即触发；", "triggers; ")}{activeReplyForwardMeta.shortHint}。</div>
             </section>
 
             <section className="rounded-2xl border border-zinc-200/80 bg-white p-4 shadow-[0_1px_2px_rgba(24,24,27,.03)] sm:p-5">

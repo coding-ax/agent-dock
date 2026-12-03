@@ -59,7 +59,7 @@ export interface LarkAvatarCredentials {
 
 export interface LarkAvatarConfig {
   region: LarkRegionName;
-  /** 飞书消息以此前缀触发 Agent，默认 /ai。 */
+  /** 飞书消息以此前缀触发 Agent，默认 /ai；本人以「@自己」开头的消息也始终可触发。 */
   triggerPrefix: string;
   /** 每次触发时带入最近多少条消息作为上下文。 */
   contextMessages: number;

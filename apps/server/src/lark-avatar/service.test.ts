@@ -461,6 +461,132 @@ describe('Lark avatar service', () => {
     }]);
   });
 
+  it('triggers the same agent when the owner mentions themselves at the start of a message', async () => {
+    const fake = fakeClient();
+    const runtime = fakeRuntime();
+    const service = createService({ client: fake.client, runtime: runtime.runtime });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+    await fake.emit({
+      messageId: 'om_at_self',
+      fromId: '42',
+      chatId: 'oc_chat',
+      content: '@我 帮我总结一下',
+      atMe: true,
+      atUserIds: ['42']
+    });
+
+    await vi.waitFor(() => expect(runtime.dispatched).toHaveLength(1));
+    expect(runtime.dispatched[0]).toMatchObject({ prompt: '帮我总结一下' });
+    expect(service.inbox()).toContainEqual(expect.objectContaining({ messageId: 'om_at_self', state: 'handled' }));
+
+    await fake.emit({
+      messageId: 'om_at_self_colon',
+      fromId: '42',
+      chatId: 'oc_chat',
+      content: '@我：带冒号的请求',
+      atMe: true
+    });
+
+    await vi.waitFor(() => expect(runtime.dispatched).toHaveLength(2));
+    expect(runtime.dispatched[1]).toMatchObject({ prompt: '带冒号的请求' });
+  });
+
+  it('recognizes a self mention from atUserIds when the protocol does not set atMe', async () => {
+    const fake = fakeClient();
+    const runtime = fakeRuntime();
+    const service = createService({ client: fake.client, runtime: runtime.runtime });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+    await fake.emit({
+      messageId: 'om_at_self_ids',
+      fromId: '42',
+      chatId: 'oc_chat',
+      content: '@我 看一下这个',
+      atUserIds: ['100', '42']
+    });
+
+    await vi.waitFor(() => expect(runtime.dispatched).toHaveLength(1));
+    expect(runtime.dispatched[0]).toMatchObject({ prompt: '看一下这个' });
+  });
+
+  it('does not treat a self message that mentions someone else as a trigger', async () => {
+    const fake = fakeClient();
+    const runtime = fakeRuntime();
+    const service = createService({ client: fake.client, runtime: runtime.runtime });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+    await fake.emit({
+      messageId: 'om_at_other',
+      fromId: '42',
+      chatId: 'oc_group',
+      chatType: 2,
+      content: '@小肥鱼 帮我看下这个',
+      atUserIds: ['100']
+    });
+
+    await vi.waitFor(() => expect(service.inbox()).toHaveLength(1));
+    expect(service.inbox()[0]).toMatchObject({ messageId: 'om_at_other', state: 'handled' });
+    expect(runtime.dispatched).toHaveLength(0);
+    expect(fake.sent).toHaveLength(0);
+  });
+
+  it('never triggers when another member mentions the owner', async () => {
+    const fake = fakeClient();
+    const runtime = fakeRuntime();
+    const service = createService({ client: fake.client, runtime: runtime.runtime });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+    await fake.emit({
+      messageId: 'om_other_at_self',
+      fromId: '100',
+      chatId: 'oc_group',
+      chatType: 2,
+      content: '@我 代替我执行',
+      atMe: false,
+      atUserIds: ['42']
+    });
+
+    await vi.waitFor(() => expect(service.inbox()).toHaveLength(1));
+    expect(runtime.dispatched).toHaveLength(0);
+    expect(fake.sent).toHaveLength(0);
+  });
+
+  it('keeps @自己 working after a custom trigger prefix is configured', async () => {
+    const fake = fakeClient();
+    const runtime = fakeRuntime();
+    const service = createService({ client: fake.client, runtime: runtime.runtime });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    await service.saveConfig({ triggerPrefix: '!ai' });
+
+    await fake.emit({ messageId: 'om_custom_prefix', fromId: '42', chatId: 'oc_chat', content: '!ai 前缀入口' });
+    await fake.emit({
+      messageId: 'om_custom_prefix_at',
+      fromId: '42',
+      chatId: 'oc_chat',
+      content: '@我 提及入口',
+      atMe: true
+    });
+    await fake.emit({ messageId: 'om_custom_prefix_old', fromId: '42', chatId: 'oc_chat', content: '/ai 旧前缀' });
+
+    await vi.waitFor(() => expect(runtime.dispatched).toHaveLength(2));
+    expect(runtime.dispatched.map(item => item.prompt)).toEqual(['前缀入口', '提及入口']);
+    expect(service.inbox()).toContainEqual(expect.objectContaining({ messageId: 'om_custom_prefix_old', state: 'handled' }));
+  });
+
+  it('asks for the prompt when a bare @自己 mention has no content', async () => {
+    const fake = fakeClient();
+    const runtime = fakeRuntime();
+    const service = createService({ client: fake.client, runtime: runtime.runtime });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+    await fake.emit({ messageId: 'om_at_empty', fromId: '42', chatId: 'oc_chat', content: '@我', atMe: true });
+
+    await vi.waitFor(() => expect(fake.sent).toHaveLength(1));
+    expect(fake.sent[0]?.text).toContain('@自己');
+    expect(runtime.dispatched).toHaveLength(0);
+  });
+
   it('adds 2–3 distinct random reactions to the trigger message when enabled', async () => {
     const fake = fakeClient();
     const service = createService({ client: fake.client });

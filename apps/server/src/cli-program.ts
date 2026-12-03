@@ -423,7 +423,7 @@ Examples:
     .option('--no-reply-in-topic', '话题内消息发到主会话')
     .option('--inbox-max <n>', '消息记录保留上限（0 表示不限制）')
     .option('--cleanup-warn <n>', '清理提醒阈值（0 表示关闭提醒）')
-    .option('--trigger-prefix <prefix>', '触发前缀，如 /ai')
+    .option('--trigger-prefix <prefix>', '触发前缀，如 /ai（本人开头 @自己 始终可触发）')
     .option('--context-messages <n>', '上下文携带条数')
     .option('--context-scope <scope>', '上下文范围：anchor 或 chat')
     .option('--emoji-reactions', '开启自动表情回应')
