@@ -330,6 +330,20 @@ describe('output-plugins shared contract & registry', () => {
     ]);
   });
 
+  it('reports a trailing raw plugin block when its fields fail to parse', () => {
+    const registry = createDefaultOutputPluginRegistry();
+    const enabled = new Set([BUILTIN_ASK_USER_QUESTION_PLUGIN_ID]);
+    const missingPrompt = `请选择：
+
+<agentdock-ask-user-question id="broken">
+  <question id="q1"><option value="a">A</option></question>
+</agentdock-ask-user-question>`;
+    expect(registry.parseTrailingOutput(missingPrompt, enabled)).toBeNull();
+    expect(registry.findTrailingRawBlock(missingPrompt, enabled)?.id).toBe(BUILTIN_ASK_USER_QUESTION_PLUGIN_ID);
+    expect(registry.findTrailingRawBlock(missingPrompt, new Set())).toBeUndefined();
+    expect(registry.findTrailingRawBlock('没有协议块', enabled)).toBeUndefined();
+  });
+
   it('routes interaction events back to owning plugin and formats Agent prompts cleanly', () => {
     const registry = createDefaultOutputPluginRegistry();
     const deployPlugin = createDeclarativeOutputPlugin(deployApprovalManifest);

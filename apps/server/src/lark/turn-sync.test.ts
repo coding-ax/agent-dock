@@ -1020,6 +1020,68 @@ describe('LarkTurnSyncService', () => {
     expect(askMappings).toHaveLength(1);
   });
 
+  it('still dispatches the interactive card when the agent closes <prompt> with </p> (Feishu regression q_20261203_rest)', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos, { quietReply: false });
+    await bindHandover(repos, { sessionId: 'ses_xml_typo', chatId: 'oc_xml_typo_group' });
+
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession({ id: 'ses_xml_typo' });
+    const cardService = fakeCardService();
+    const tracker = new LarkTurnTracker();
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const syncService = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: tracker,
+      resolveService: async () => cardService,
+      log
+    });
+    syncService.start();
+    cleanups.push(() => syncService.close());
+
+    // 真实事故文本：模型把 <prompt> 用 HTML 习惯的 </p> 闭合，严格 XML 解析会把整张卡丢掉。
+    const xmlReply = [
+      '剩余两件事等你拍板。',
+      '<agentdock-ask-user-question id="q_20261203_rest" title="剩余两件">',
+      '<question id="site" multi="false" allow-other="true">',
+      '<prompt>xieguangping.win 新主页接下来？</p>',
+      '<option value="deploy" recommended="true">用 codex 部署上线</option>',
+      '<option value="preview">先给本地预览</option>',
+      '</question>',
+      '<question id="wifi" multi="false" allow-other="true">',
+      '<prompt>小米 BE6500 的 Wi-Fi 7 / WPA3 混合加密要改吗？</p>',
+      '<option value="apply" recommended="true">按方案改并验证</option>',
+      '<option value="close">不改，关掉 TaskSpace 9</option>',
+      '</question>',
+      '</agentdock-ask-user-question>'
+    ].join('\n');
+
+    const res = await syncService.handleTurnEvent({
+      id: 'tevt_xml_typo_1',
+      kind: 'completed',
+      sessionId: 'ses_xml_typo',
+      taskId: 'task_xml_typo_1',
+      agentId: 'claude',
+      taskOrigin: 'injected',
+      summary: xmlReply,
+      timestamp: new Date().toISOString()
+    });
+    expect(res).toMatchObject({ action: 'synced_card', category: 'supervision', chatId: 'oc_xml_typo_group' });
+    expect(JSON.stringify(cardService.send.mock.calls[0]![0])).not.toContain('<agentdock-ask-user-question');
+    expect(cardService.sendInteractiveCard).toHaveBeenCalledTimes(1);
+    expect(cardService.sendInteractiveCard.mock.calls[0]![0]).toMatchObject({ chatId: 'oc_xml_typo_group' });
+    expect(tracker.isOutboundMessage('om_plugin_2')).toBe(true);
+    const askMappings = await repos.channelMappings.list(LARK_ASK_CARD_CHANNEL);
+    expect(askMappings).toHaveLength(1);
+    expect(askMappings[0]!.extra).toContain('q_20261203_rest');
+    expect(log.warn).not.toHaveBeenCalledWith(
+      expect.objectContaining({ pluginId: 'builtin:ask-user-question' }),
+      expect.stringContaining('解析失败')
+    );
+  });
+
   it('parses all ordinary Lark session sourceId variants (group, oc_ p2p, legacy 2-part p2p, ou_ p2p)', () => {
     expect(parseLarkSessionSourceBinding('lark', 'cli_bot:oc_grp_1:group:chat')).toEqual({
       appId: 'cli_bot',

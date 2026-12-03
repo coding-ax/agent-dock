@@ -2129,6 +2129,15 @@ export class LarkTurnSyncService {
       const extractedPlugin = state === 'completed' && enabledOutputPluginIds.size > 0
         ? this.pluginRegistry.parseTrailingOutput(redactedFinalText, enabledOutputPluginIds)
         : null;
+      if (!extractedPlugin && state === 'completed' && enabledOutputPluginIds.size > 0) {
+        const rawBlockPlugin = this.pluginRegistry.findTrailingRawBlock(redactedFinalText, enabledOutputPluginIds);
+        if (rawBlockPlugin) {
+          this.options.log.warn(
+            { sessionId: turn.sessionId, taskId: turn.taskId, pluginId: rawBlockPlugin.id, ...threadOutcomeOpt },
+            '最终回答末尾交互插件 XML 解析失败，已降级为纯文本；请检查 Agent 输出格式'
+          );
+        }
+      }
 
       const service = await this.options.resolveService(turn.target.appId);
       const elapsedSeconds = event.durationMs !== undefined

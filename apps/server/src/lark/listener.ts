@@ -4644,6 +4644,15 @@ export class LarkMessageCoordinator {
       const extractedPlugin = completed && enabledOutputPluginIds.size > 0
         ? this.resolvedPluginRegistry.parseTrailingOutput(rawFinalText, enabledOutputPluginIds)
         : null;
+      if (!extractedPlugin && completed && enabledOutputPluginIds.size > 0) {
+        const rawBlockPlugin = this.resolvedPluginRegistry.findTrailingRawBlock(rawFinalText, enabledOutputPluginIds);
+        if (rawBlockPlugin) {
+          this.log.warn(
+            { sessionId, taskId: task.runtimeTaskId ?? task.id, chatId: event.chatId, pluginId: rawBlockPlugin.id },
+            '终态回复末尾交互插件 XML 解析失败，已降级为纯文本；请检查 Agent 输出格式'
+          );
+        }
+      }
       const defaultReplyInThread = task.regexTrigger
         ? task.regexTrigger.replyMode === 'thread'
         : Boolean(task.forceReplyInThread || event.threadId?.trim());

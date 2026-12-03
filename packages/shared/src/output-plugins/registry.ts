@@ -9,7 +9,7 @@ import {
   type OutputPluginParseResult,
   type OutputPluginStreamingSplit
 } from './types.js';
-import { detectPendingStreamingXmlTag, maskProtectedMarkdown } from './xml-utils.js';
+import { detectPendingStreamingXmlTag, extractTrailingXmlBlock, maskProtectedMarkdown } from './xml-utils.js';
 
 export interface ParsedOutputPluginInteraction {
   plugin: OutputPluginDefinition;
@@ -184,6 +184,28 @@ export class OutputPluginRegistry {
       if (parsed) return parsed;
     }
     return null;
+  }
+
+  /**
+   * 末尾是否存在某个已启用插件协议的原始 XML 块（即使内部字段解析失败）。
+   * 仅用于终态降级时告警：`parseTrailingOutput` 返回 null 但有原始块，说明 Agent 输出格式漂移，
+   * 否则卡片会被静默降级成纯文本、原始 XML 直接泄漏到正文。
+   */
+  findTrailingRawBlock(
+    text: string | null | undefined,
+    enabledPluginIds?: ReadonlySet<string>
+  ): OutputPluginDefinition | undefined {
+    if (!text) return undefined;
+    const candidates = this.resolveCandidates(enabledPluginIds)
+      .filter(plugin => plugin.syntaxKind !== 'markdown-blocks');
+    if (!candidates.length) return undefined;
+    const lower = text.toLowerCase();
+    const masked = maskProtectedMarkdown(text);
+    for (const plugin of candidates) {
+      if (!lower.includes(plugin.tagName.toLowerCase())) continue;
+      if (extractTrailingXmlBlock(text, plugin.tagName, masked)) return plugin;
+    }
+    return undefined;
   }
 
   /**
