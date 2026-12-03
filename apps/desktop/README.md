@@ -39,6 +39,9 @@ pnpm --filter @agent-dock/desktop dist
 `scripts/prepare-runtime.mjs` runs `pnpm deploy --prod --legacy` for
 `@agent-dock/cli` (keeping the workspace's patched acpx and Lark SDK) and puts a
 standalone Node binary next to it. Both are bundled through `extraResources`.
+The script copies `dist/` and `public/` explicitly and packaging fails if
+`resources/agentdock/dist/cli.js`, `resources/agentdock/public/index.html`, or
+the Node runtime is missing, so an incomplete runtime cannot ship as a shell.
 
 Outputs land in `apps/desktop/release/`.
 

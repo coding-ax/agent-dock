@@ -182,8 +182,24 @@ async function main() {
   removeBinDirectories(deployedDir);
   pruneExternalSymlinks(deployedDir);
 
-  if (!existsSync(join(deployedDir, 'dist', 'cli.js'))) fail('deployed runtime is missing dist/cli.js');
-  if (!existsSync(join(deployedDir, 'public', 'index.html'))) fail('deployed runtime is missing the web UI; run `pnpm build` first');
+  // `pnpm deploy` copies the package through npm-packlist, whose handling of
+  // `files` entries differs between platforms (directories without a glob are
+  // dropped on Windows). That left the Windows runtime without dist/ and
+  // public/, and the installer was then built without a daemon. Copy the build
+  // outputs explicitly so the shipped runtime never depends on that behaviour.
+  for (const entry of ['dist', 'public']) {
+    const source = join(serverDir, entry);
+    if (!existsSync(source)) fail(`${source} is missing. Run \`pnpm build\` first.`);
+    const target = join(deployedDir, entry);
+    // Replace whatever deploy produced instead of merging into a partial copy
+    // (or a link that pruneExternalSymlinks may have left behind).
+    rmSync(target, { recursive: true, force: true });
+    cpSync(source, target, { recursive: true, force: true });
+  }
+
+  const describe = () => readdirSync(deployedDir).sort().join(', ');
+  if (!existsSync(join(deployedDir, 'dist', 'cli.js'))) fail(`deployed runtime is missing dist/cli.js (contents: ${describe()})`);
+  if (!existsSync(join(deployedDir, 'public', 'index.html'))) fail(`deployed runtime is missing the web UI; run \`pnpm build\` first (contents: ${describe()})`);
 
   if (nodeOverride) {
     copyNodeBinary(resolve(nodeOverride));

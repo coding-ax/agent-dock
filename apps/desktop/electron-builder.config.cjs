@@ -1,6 +1,7 @@
 'use strict';
 
 const { execFileSync } = require('node:child_process');
+const fs = require('node:fs');
 const path = require('node:path');
 // The desktop shell ships the CLI, so it is versioned by the CLI package.
 // CI bumps apps/server/package.json; reading it here keeps the installer name,
@@ -64,6 +65,31 @@ const notarizeMac = Boolean(
   process.env.APPLE_KEYCHAIN_PROFILE
 );
 
+/**
+ * electron-builder silently ignores an extraResources source directory that
+ * does not exist. That is how a Windows installer was published with only
+ * app.asar after `prepare:runtime` failed but the build kept going. Fail the
+ * package instead of producing a shell that cannot start its daemon.
+ */
+function assertBundledRuntime(context) {
+  const resourcesDir = context.electronPlatformName === 'darwin'
+    ? path.join(context.appOutDir, `${context.packager.appInfo.productFilename}.app`, 'Contents', 'Resources')
+    : path.join(context.appOutDir, 'resources');
+  const nodeBinary = context.electronPlatformName === 'win32' ? 'node.exe' : 'node';
+  const required = [
+    path.join(resourcesDir, 'agentdock', 'dist', 'cli.js'),
+    path.join(resourcesDir, 'agentdock', 'public', 'index.html'),
+    path.join(resourcesDir, 'node-runtime', nodeBinary)
+  ];
+  const missing = required.filter(file => !fs.existsSync(file));
+  if (missing.length > 0) {
+    throw new Error(
+      `[desktop] packaged app is missing bundled runtime files:\n${missing.join('\n')}\n` +
+      'Run `pnpm prepare:runtime` before electron-builder.'
+    );
+  }
+}
+
 /** Optional Windows Azure Trusted Signing (no .pfx needed). */
 const azureSigning = process.env.AZURE_SIGNING_ENDPOINT && process.env.AZURE_SIGNING_ACCOUNT && process.env.AZURE_SIGNING_PROFILE
   ? {
@@ -107,6 +133,7 @@ module.exports = {
   // Runs before electron-builder's own signing step. Only used for the ad-hoc
   // path; everything else goes through electron-builder as before.
   afterPack: async context => {
+    assertBundledRuntime(context);
     if (!adHocSign || context.electronPlatformName !== 'darwin') {
       return;
     }
