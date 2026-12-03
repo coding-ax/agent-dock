@@ -224,6 +224,7 @@ export function createSessionDraftWriter(options: {
   const delayMs = options.delayMs ?? DEFAULT_DRAFT_DEBOUNCE_MS;
   let timer: ReturnType<typeof setTimeout> | undefined;
   let pending: { sessionId: string; text: string; revision: number } | undefined;
+  let lastPersisted: { sessionId: string; truncatedText: string; revision: number } | undefined;
 
   const clearTimer = () => {
     if (timer !== undefined) clearTimeout(timer);
@@ -235,6 +236,7 @@ export function createSessionDraftWriter(options: {
     // cancel 的语义是「这次待写内容已经不需要了」（发送成功），必须连 pending 一起丢掉；
     // 否则卸载/切会话时的 flush 会把刚清掉的已发送内容重新写回 localStorage。
     pending = undefined;
+    lastPersisted = undefined;
   };
 
   const flush = (): SaveDraftResult | undefined => {
@@ -244,17 +246,37 @@ export function createSessionDraftWriter(options: {
     pending = undefined;
     // 写入排队之后草稿被清空/覆盖过：这份文本已经过期，直接丢弃。
     if (draftRevision(current.sessionId) !== current.revision) return undefined;
+    const normalized = truncateDraftText(current.text);
     const result = saveSessionDraft(options.storage, current.sessionId, current.text, {
       ...(options.now ? { now: options.now() } : {})
     });
+    if (result.saved) {
+      lastPersisted = {
+        sessionId: current.sessionId,
+        truncatedText: normalized.text,
+        revision: draftRevision(current.sessionId)
+      };
+    }
     options.onSave?.(result, current.sessionId, current.text);
     return result;
   };
 
   const write = (sessionId: string, text: string) => {
     if (!sessionId) return;
+    const revision = draftRevision(sessionId);
+    // 超过 20,000 字符后在末尾继续编辑，截断后的可保存前缀未变化时无需反复整库 JSON 序列化写 localStorage。
+    if (
+      lastPersisted
+      && lastPersisted.sessionId === sessionId
+      && lastPersisted.revision === revision
+      && truncateDraftText(text).text === lastPersisted.truncatedText
+    ) {
+      clearTimer();
+      pending = undefined;
+      return;
+    }
     clearTimer();
-    pending = { sessionId, text, revision: draftRevision(sessionId) };
+    pending = { sessionId, text, revision };
     timer = setTimeout(() => {
       timer = undefined;
       flush();

@@ -289,7 +289,8 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
   // 用当前模型发消息，详见 getModelReadiness。
   const canSubmitWith = (hasText: boolean) => modelReadiness.kind !== 'blocked' && (hasText || references.length > 0) && !sending && (draft ? Boolean(currentAgentId) : !['starting', 'interrupting', 'stopped', 'failed'].includes(state));
   const canSendValue = (candidate: string) => canSubmitWith(candidate.trim().length > 0);
-  const canSend = canSubmitWith(editorHasContent || value.trim().length > 0);
+  const hasComposerText = editorHasContent || value.trim().length > 0;
+  const canSend = canSubmitWith(hasComposerText);
   const activeModelId = pendingModel ?? currentModel;
   const modelLabel = modelReadiness.kind === 'ready' ? activeModelId || L("默认模型", "Model") : modelReadiness.label;
   // 底栏优先展示模型的全名（如「Claude Opus 5.5」），拿不到目录时才退回 id；
@@ -451,15 +452,18 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
   // 返回 true = 已处理，由编辑器阻止默认行为。
   // Enter 发送；Shift+Enter 换行。命令面板打开时，Enter 选择第一项。
   const keyboard = (event: KeyboardEvent): boolean => {
-    // 读输入框此刻的文档，而不是 may-be-200ms 前的 controlled value。
-    const currentValue = composerSubmitValue(editor.current?.getValue(), value);
+    // 非 Enter 按键绝不触发 editor.getValue() 全文 Markdown 序列化；
+    // Enter 时先走 O(1) 的 hasContent() 判定，确认要发送时才按需读取一次实时文档快照。
+    const liveCanSend = event.key === 'Enter'
+      ? canSubmitWith(editor.current?.hasContent() ?? (value.trim().length > 0))
+      : false;
     const action = composerKeyAction(event, {
       guard: compositionGuard,
       panelOpen: Boolean(panel || query !== undefined),
       commandPanel,
       hasCommand: Boolean(visibleCommands[0]),
       hasSkill: Boolean(visibleSkills[0]),
-      canSend: canSendValue(currentValue)
+      canSend: liveCanSend
     });
     switch (action.type) {
       case 'ignore':
@@ -476,10 +480,13 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
       case 'choose-skill':
         chooseSkill(visibleSkills[0]!.name);
         return true;
-      case 'send':
+      case 'send': {
+        const currentValue = composerSubmitValue(editor.current?.getValue(), value);
+        if (!canSendValue(currentValue)) return true;
         setSubmitEpoch(epoch => epoch + 1);
         onSubmit(currentValue);
         return true;
+      }
       // Enter 一律吞掉，不能在发送失败时偷偷换行。
       case 'handled':
         return true;
@@ -988,13 +995,13 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
           ariaLabel={L("AI 润色或帮写消息", "AI polish or draft message")}
           testId="composer-ai-assist"
         />
-        {!draft && busy && value.trim() && !interruptingSend && <button type="button" disabled={sending} onClick={() => setModeOpen(open => !open)} title={L(`发送方式：${mode === 'interrupt' ? '打断并发送' : '排队发送'}`, `Send mode: ${mode === 'interrupt' ? 'Interrupt & Send' : 'Queue'}`)} aria-haspopup="menu" aria-expanded={modeOpen} className={`ui-press flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-[12px] font-medium disabled:opacity-50 ${mode === 'interrupt' ? 'bg-orange-50 text-orange-700' : 'text-zinc-600 hover:bg-zinc-100'}`}>{mode === 'interrupt' ? <Zap size={12}/> : <ListEnd size={12}/>}<span>{mode === 'interrupt' ? L("打断", "Interrupt") : L("排队", "Queue")}</span><ChevronDown size={10} className={`transition-transform duration-150 ${modeOpen ? 'rotate-180' : ''}`}/></button>}
+        {!draft && busy && hasComposerText && !interruptingSend && <button type="button" disabled={sending} onClick={() => setModeOpen(open => !open)} title={L(`发送方式：${mode === 'interrupt' ? '打断并发送' : '排队发送'}`, `Send mode: ${mode === 'interrupt' ? 'Interrupt & Send' : 'Queue'}`)} aria-haspopup="menu" aria-expanded={modeOpen} className={`ui-press flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-[12px] font-medium disabled:opacity-50 ${mode === 'interrupt' ? 'bg-orange-50 text-orange-700' : 'text-zinc-600 hover:bg-zinc-100'}`}>{mode === 'interrupt' ? <Zap size={12}/> : <ListEnd size={12}/>}<span>{mode === 'interrupt' ? L("打断", "Interrupt") : L("排队", "Queue")}</span><ChevronDown size={10} className={`transition-transform duration-150 ${modeOpen ? 'rotate-180' : ''}`}/></button>}
         <ExitGate open={!draft && modeOpen && !interruptingSend} ms={150}><div role="menu" data-placement="top" className="ui-popover absolute bottom-12 right-10 z-20 w-52 rounded-xl border border-zinc-200 bg-white p-1.5 shadow-[0_16px_45px_rgba(24,24,27,.16)]"><button type="button" role="menuitemradio" aria-checked={mode === 'queue'} onClick={() => { onModeChange('queue'); setModeOpen(false); }} className="ui-press flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[12px] hover:bg-zinc-100"><ListEnd size={13}/><span className="flex-1 text-left">{L("排队发送", "Queue Message")}</span>{mode === 'queue' && <Check size={12} className="ui-icon-pop"/>}</button><button type="button" role="menuitemradio" aria-checked={mode === 'interrupt'} onClick={() => { onModeChange('interrupt'); setModeOpen(false); }} className="ui-press flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-[12px] hover:bg-zinc-100"><Zap size={13}/><span className="flex-1 text-left">{L("打断并发送", "Interrupt & Send")}</span>{mode === 'interrupt' && <Check size={12} className="ui-icon-pop"/>}</button></div></ExitGate>
         {interruptingSend
           ? <button type="button" disabled aria-busy="true" aria-label={L("正在打断并发送", "Interrupting & sending")} className="inline-flex h-8 shrink-0 cursor-wait items-center gap-1.5 whitespace-nowrap rounded-full bg-orange-100 px-3 text-[12px] font-medium text-orange-700"><Spinner size={12} label={L("正在打断", "Interrupting")}/><span>{L("正在打断…", "Interrupting…")}</span></button>
           : draftSubmitting
             ? <button type="button" disabled aria-busy="true" data-testid="composer-submit-loading" aria-label={sendingLabel ?? L("正在创建会话并发送", "Creating session and sending")} className="inline-flex h-8 shrink-0 cursor-wait items-center gap-1.5 whitespace-nowrap rounded-full bg-accent px-3 text-[12px] font-medium text-accent-fg opacity-90 shadow-[0_1px_2px_rgba(0,0,0,.16)]"><Spinner size={12} label={sendingLabel ?? L("创建中…", "Creating…")} className="opacity-95"/><span>{sendingLabel ?? L("创建中…", "Creating…")}</span></button>
-            : !draft && busy && !value.trim() && !references.length
+            : !draft && busy && !hasComposerText && !references.length
               ? <button type="button" onClick={onInterrupt} aria-label={L("中断当前任务", "Stop current task")} className="ui-press grid h-8 w-8 place-items-center rounded-full bg-zinc-900 text-white hover:bg-zinc-700 active:scale-95"><Square size={12} fill="currentColor"/></button>
               : <span className="shrink-0" title={modelReadiness.kind === 'blocked' ? modelReadiness.reason : undefined}><button type="button" disabled={!canSend} onClick={() => { setSubmitEpoch(epoch => epoch + 1); onSubmit(composerSubmitValue(editor.current?.getValue(), value)); }} aria-label={sendLabel} aria-keyshortcuts="Enter" title={L(`${sendLabel}（Enter 发送，Shift+Enter 换行）`, `${sendLabel} (Enter to send, Shift+Enter for newline)`)} className="ui-press grid h-8 w-8 place-items-center rounded-full bg-accent text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.16)] hover:opacity-90 active:scale-95 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400 disabled:opacity-100 disabled:shadow-none"><ArrowUp size={15} strokeWidth={2.2}/></button></span>}
       </div></div>

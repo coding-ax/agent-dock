@@ -263,4 +263,31 @@ describe('session drafts', () => {
     target.dispatchEvent(new Event('pagehide'));
     expect(flush).toHaveBeenCalledTimes(2);
   });
+
+  it('skips redundant localStorage writes when edits beyond MAX_DRAFT_CHARS do not change the persisted prefix (#44)', () => {
+    vi.useFakeTimers();
+    const base = memoryStorage();
+    let setCalls = 0;
+    const storage: DraftStorage = {
+      getItem: key => base.getItem(key),
+      setItem: (key, value) => { setCalls += 1; base.setItem(key, value); },
+      removeItem: key => base.removeItem(key)
+    };
+    const writer = createSessionDraftWriter({ storage, delayMs: 400 });
+    const prefix = 'S'.repeat(MAX_DRAFT_CHARS);
+
+    writer.write('session-long', `${prefix}第一段中文`);
+    vi.advanceTimersByTime(400);
+    expect(setCalls).toBe(1);
+
+    // 继续在 20,000 字符之后追加输入：可保存前缀未变，不应反复整库写 localStorage
+    writer.write('session-long', `${prefix}第一段中文继续输入`);
+    vi.advanceTimersByTime(400);
+    expect(setCalls).toBe(1);
+
+    // 改到前 20,000 字符以内：正常落盘
+    writer.write('session-long', `X${prefix.slice(1)}第一段中文`);
+    vi.advanceTimersByTime(400);
+    expect(setCalls).toBe(2);
+  });
 });
