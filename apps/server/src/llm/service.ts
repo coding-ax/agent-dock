@@ -9,7 +9,9 @@
  * 且投影逐字段显式列出、绝不 spread——将来加字段时默认是「不下发」而不是「泄露」。
  */
 import type { FastifyInstance } from 'fastify';
+import type { ServerResponse } from 'node:http';
 import { RuntimeError, type ConfigRepository } from '@agent-dock/agent-dock-shared';
+import { openSseStream } from '../sse-stream.js';
 import { LlmClient, type LlmClientOptions, type Fetch } from './client.js';
 import { llmFormatOptions } from './adapters.js';
 import { detectLlmEndpoints, publicDetectedLlmEndpoint, type DetectedLlmEndpoint } from './detect.js';
@@ -165,7 +167,11 @@ export interface LlmRoutesOptions {
  * 403 会把整页打成「访问被拒」；而返回体里保证没有密钥，比已放行的 /api/agents 透露得更少。
  * 写与试跑（会带着密钥向用户指定的地址发请求）保持 master-only。
  */
-export async function registerLlmRoutes(app: FastifyInstance, options?: LlmRoutesOptions): Promise<void> {
+export async function registerLlmRoutes(
+  app: FastifyInstance,
+  options?: LlmRoutesOptions,
+  streams?: Set<ServerResponse>
+): Promise<void> {
   const service = options?.service;
   if (!service) return;
   const testPrompt = options?.testPrompt ?? defaultLlmTestPrompt;
@@ -208,14 +214,21 @@ export async function registerLlmRoutes(app: FastifyInstance, options?: LlmRoute
   // SSE 帧格式与 /api/sessions/:id/stream 一致，前端两种都能用同一套读法。
   app.post<{ Body: { prompt?: string; timeoutMs?: number } }>('/api/llm/test/stream', async (request, reply) => {
     const prompt = request.body?.prompt?.trim() || testPrompt;
-    reply.raw.writeHead(200, {
-      'content-type': 'text/event-stream; charset=utf-8',
-      'cache-control': 'no-cache, no-transform',
-      connection: 'keep-alive',
-      // 反代（含 vite dev proxy）默认会缓冲响应，不显式关掉的话增量会被攒成一坨。
-      'x-accel-buffering': 'no'
+    // 反代（含 vite dev proxy）默认会缓冲响应，不显式关掉的话增量会被攒成一坨；
+    // POST 流请求体读完即触发 IncomingMessage.close，因此 closeOnRequestClose 必须为 false。
+    const stream = openSseStream({
+      request,
+      reply,
+      streams,
+      closeOnRequestClose: false,
+      headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      initialPayload: false,
+      heartbeatMs: 0
     });
-    const send = (event: string, data: unknown) => { reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`); };
+    if (stream.isClosed()) return;
+    const send = (event: string, data: unknown) => {
+      stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
     try {
       const result = await service.run({
         prompt,
@@ -228,8 +241,7 @@ export async function registerLlmRoutes(app: FastifyInstance, options?: LlmRoute
       const runtimeError = error as { code?: string; message?: string };
       send('failed', { code: runtimeError?.code ?? 'LLM_ERROR', message: runtimeError?.message ?? String(error) });
     } finally {
-      reply.raw.end();
+      stream.end();
     }
-    return reply;
   });
 }

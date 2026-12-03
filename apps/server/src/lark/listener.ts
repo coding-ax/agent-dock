@@ -4644,6 +4644,15 @@ export class LarkMessageCoordinator {
       const extractedPlugin = completed && enabledOutputPluginIds.size > 0
         ? this.resolvedPluginRegistry.parseTrailingOutput(rawFinalText, enabledOutputPluginIds)
         : null;
+      if (!extractedPlugin && completed && enabledOutputPluginIds.size > 0) {
+        const rawBlockPlugin = this.resolvedPluginRegistry.findTrailingRawBlock(rawFinalText, enabledOutputPluginIds);
+        if (rawBlockPlugin) {
+          this.log.warn(
+            { sessionId, taskId: task.runtimeTaskId ?? task.id, chatId: event.chatId, pluginId: rawBlockPlugin.id },
+            '终态回复末尾交互插件 XML 解析失败，已降级为纯文本；请检查 Agent 输出格式'
+          );
+        }
+      }
       const defaultReplyInThread = task.regexTrigger
         ? task.regexTrigger.replyMode === 'thread'
         : Boolean(task.forceReplyInThread || event.threadId?.trim());
@@ -4832,7 +4841,8 @@ export class LarkMessageCoordinator {
 - 当前消息 message_id：${event.messageId}
 - 当前消息 thread_id：${event.threadId?.trim() || '事件未提供'}
 - 延续当前讨论或回答当前提问：group send '...' --reply-to ${event.messageId} --in-thread
-- 独立公告、新任务或不应归入当前讨论：group send，不要传 --reply-to/--in-thread。`);
+- 独立公告、新任务或不应归入当前讨论：group send，不要传 --reply-to/--in-thread。
+- final 标记：只有承载本轮最终回答的那条群发消息才加 --final（别名 --deliverable）。进度、状态和中间结论不要加；未标记的消息不会阻止最终回答自动同步。`);
     }
     if (gateEnabled && !highRiskAuthorized) dynamicInjected.push(`[AgentDock 安全策略 · 自动注入]\n当前飞书发送人不在高危操作允许名单中。禁止执行匹配以下正则的操作，也不要通过脚本、子进程、MCP 或其他等价方式绕过：\n${highRiskPattern}\n如果用户要求此类操作，请明确说明已被 AgentDock 安全策略阻止。`);
     const staticSignature = staticInjected.join('\n\n');

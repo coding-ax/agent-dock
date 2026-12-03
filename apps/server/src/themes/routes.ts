@@ -11,6 +11,7 @@
  * - POST   /api/themes/import-vscode  导入 .vsix / .json / .jsonc / 本机扩展目录 / Marketplace 主题
  */
 import type { FastifyInstance } from 'fastify';
+import { openSseStream } from '../sse-stream.js';
 import type {
   ActivateThemeInput,
   GenerateThemeInput,
@@ -31,30 +32,14 @@ export function registerThemeRoutes(
   });
 
   app.get('/api/themes/stream', async (request, reply) => {
-    reply.hijack();
-    streams.add(reply.raw);
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no'
-    });
-    reply.raw.write(': connected\n\n');
+    const stream = openSseStream({ request, reply, streams });
+    if (stream.isClosed()) return;
 
     const unsubscribe = service.subscribe(event => {
-      if (request.raw.destroyed) return;
-      reply.raw.write(`id: ${event.revision}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      if (stream.isClosed()) return;
+      stream.write(`id: ${event.revision}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
     });
-
-    const heartbeat = setInterval(() => {
-      if (!request.raw.destroyed) reply.raw.write(': heartbeat\n\n');
-    }, 15_000);
-
-    request.raw.once('close', () => {
-      clearInterval(heartbeat);
-      unsubscribe();
-      streams.delete(reply.raw);
-    });
+    stream.onClose(unsubscribe);
   });
 
   app.post<{ Body: SaveThemeInput }>('/api/themes', async (request, reply) => {

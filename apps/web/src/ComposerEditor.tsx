@@ -5,7 +5,6 @@ import { gfm, wrapInTaskListInputRule } from '@milkdown/kit/preset/gfm';
 import { clipboard } from '@milkdown/kit/plugin/clipboard';
 import { history } from '@milkdown/kit/plugin/history';
 import { indent } from '@milkdown/kit/plugin/indent';
-import { listener, listenerCtx } from '@milkdown/kit/plugin/listener';
 import { trailing } from '@milkdown/kit/plugin/trailing';
 import { getMarkdown, replaceAll } from '@milkdown/kit/utils';
 import { Plugin, Selection } from '@milkdown/kit/prose/state';
@@ -14,6 +13,12 @@ import type { Ctx } from '@milkdown/kit/ctx';
 import { continueList, indentListItem, isInListItem, redundantListMarkerTransaction } from './composer-list';
 import type { CompositionGuard } from './composer-keyboard';
 import { linkedPasteToken, needsPasteSeparator, pastedLink } from './composer-paste';
+import {
+  createControlledValueSync,
+  extractSlashCaretContext,
+  hasDocContent,
+  resolveMarkdownSyncDelayMs
+} from './composer-editor-sync';
 import '@milkdown/kit/prose/view/style/prosemirror.css';
 
 // 链接 mark 设成 inclusive:false：光标停在链接末尾继续打字时不会自动继承 link mark，
@@ -45,6 +50,8 @@ export interface ComposerEditorHandle {
   replaceSlashWith(text: string): boolean;
   /** 在光标处插入文本；前一个字符不是空白时自动补一个空格。 */
   insertAtCaret(text: string): void;
+  /** O(1) 短路检查实时文档是否包含非空白正文或原子内容，避免按键时触发全文 Markdown 序列化。 */
+  hasContent(): boolean;
   getValue(): string;
   setValue(value: string): void;
 }
@@ -163,18 +170,89 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
   const editor = useRef<Editor | null>(null);
   const latest = useRef(props);
   latest.current = props;
-  // 外部写入（发送后清空、选择命令）期间屏蔽 markdownUpdated，避免自己触发一轮 onChange。
+  // 外部写入（发送后清空、退回队列、选择命令）期间屏蔽内部同步，避免自己触发一轮 onChange。
   const suppressing = useRef(false);
   const ready = useRef(false);
   // 只把「从空到有 / 从有到空」的变化报给父级，避免每次按键都触发一次 setState。
   const lastHasContent = useRef<boolean | undefined>(undefined);
+  // 只把活跃 `/命令` 查询变化报给父级，长段普通输入零 state 更新、零拷贝。
+  const lastSlashContext = useRef<string | undefined>(undefined);
+  const valueSync = useRef(createControlledValueSync(props.value));
+  const syncTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const dirtyMarkdown = useRef(false);
   const [empty, setEmpty] = useState(() => !props.value.trim());
 
-  const reportContent = (doc: { textContent: string }) => {
-    const hasContent = doc.textContent.trim().length > 0;
+  const clearScheduledSync = () => {
+    if (syncTimer.current !== undefined) {
+      clearTimeout(syncTimer.current);
+      syncTimer.current = undefined;
+    }
+  };
+
+  const isEditorComposing = (instance?: Editor | null): boolean => {
+    if (latest.current.compositionGuard.composing) return true;
+    const target = instance ?? editor.current;
+    if (!target) return false;
+    try {
+      return Boolean(target.action(ctx => ctx.get(editorViewCtx).composing));
+    } catch {
+      return false;
+    }
+  };
+
+  const reportContent = (doc: Parameters<typeof hasDocContent>[0]) => {
+    const hasContent = hasDocContent(doc);
     if (lastHasContent.current === hasContent) return;
     lastHasContent.current = hasContent;
     latest.current.onContentChange?.(hasContent);
+  };
+
+  const reportSlashContext = (state: { selection: { $from: { parent: { isTextblock: boolean; textBetween(from: number, to: number, blockSeparator?: string, leafText?: string): string }; parentOffset: number } } }) => {
+    const { $from } = state.selection;
+    const nextContext = extractSlashCaretContext($from.parent, $from.parentOffset);
+    if (lastSlashContext.current === nextContext) return;
+    lastSlashContext.current = nextContext;
+    latest.current.onCaretChange(nextContext);
+  };
+
+  const flushMarkdownSync = (instance?: Editor | null) => {
+    clearScheduledSync();
+    if (!dirtyMarkdown.current || suppressing.current) return;
+    const target = instance ?? editor.current;
+    if (!target || !ready.current) return;
+    // 中文/东亚输入法组合进行中严禁全文序列化并回流 React state，待 compositionend 后再同步。
+    if (isEditorComposing(target)) return;
+    dirtyMarkdown.current = false;
+    const markdown = target.action(getMarkdown());
+    if (markdown === latest.current.value) return;
+    valueSync.current.recordInternalEmit(markdown);
+    latest.current.onChange(markdown);
+  };
+
+  const scheduleMarkdownSync = (docSize: number, deferCheckUntilFire = false) => {
+    dirtyMarkdown.current = true;
+    clearScheduledSync();
+    // 组合态期间只标脏不启定时器，避免候选词停留超过 200ms 时主线程卡顿；
+    // compositionend 捕获阶段 ProseMirror 的 view.composing 可能晚 1 拍清零，允许直接排期并在触发时再复核。
+    if (!deferCheckUntilFire && isEditorComposing()) return;
+    const delayMs = resolveMarkdownSyncDelayMs(docSize);
+    syncTimer.current = setTimeout(() => {
+      syncTimer.current = undefined;
+      flushMarkdownSync();
+    }, delayMs);
+  };
+
+  const applyExternalValue = (instance: Editor, nextValue: string) => {
+    clearScheduledSync();
+    dirtyMarkdown.current = false;
+    suppressing.current = true;
+    instance.action(replaceAll(nextValue));
+    instance.action(caretToEnd);
+    suppressing.current = false;
+    const view = instance.action(ctx => ctx.get(editorViewCtx));
+    setEmpty(isEmptyDoc(view.state.doc));
+    reportContent(view.state.doc);
+    reportSlashContext(view.state);
   };
 
   useLayoutEffect(() => {
@@ -184,10 +262,14 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     // 若共用 ref，第一次 create() 在重新挂载之后才 resolve，会把「已取消」覆盖成 false，
     // 于是两个编辑器实例都留在 DOM 里。
     let cancelled = false;
+    const initialValue = latest.current.value;
+    valueSync.current.reset(initialValue);
+    lastHasContent.current = undefined;
+    lastSlashContext.current = undefined;
     const instance = Editor.make()
       .config(ctx => {
         ctx.set(rootCtx, hostElement);
-        ctx.set(defaultValueCtx, latest.current.value);
+        ctx.set(defaultValueCtx, initialValue);
         // ProseMirror 的根节点是 contenteditable；无障碍名和移动端键盘行为都挂在这里。
         ctx.set(editorViewOptionsCtx, {
           attributes: {
@@ -199,43 +281,41 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
       })
       .use(composerCommonmark)
       .use(composerGfm)
-      .use(listener)
       .use(history)
       .use(clipboard)
       .use(indent)
       .use(trailing)
       .config(ctx => {
-        const manager = ctx.get(listenerCtx);
-        manager.markdownUpdated((_ctx, markdown) => {
-          if (suppressing.current || cancelled) return;
-          latest.current.onChange(markdown);
-        });
-        manager.updated(ctx => {
-          if (cancelled) return;
-          latest.current.onCaretChange(textBeforeCaret(ctx));
-        });
-        manager.selectionUpdated(ctx => {
-          if (cancelled) return;
-          latest.current.onCaretChange(textBeforeCaret(ctx));
-        });
-        manager.mounted(ctx => {
-          if (cancelled) return;
-          ready.current = true;
-          const doc = ctx.get(editorViewCtx).state.doc;
-          setEmpty(isEmptyDoc(doc));
-          reportContent(doc);
-          latest.current.onCaretChange(textBeforeCaret(ctx));
-        });
-        // listener 插件的 updated 默认有 200ms debounce，输入后占位符会慢半拍才消失；
-        // 这里用 ProseMirror 的同步更新钩子，每次文档事务立即同步空状态。
-        const emptyTracker = new Plugin({
-          view: view => ({
+        // 用统一 ProseMirror 插件取代 @milkdown/plugin-listener：
+        // 1) 空态/内容态用 O(1) 短路检查实时同步，不拼接全文 textContent；
+        // 2) 斜杠查询仅回看光标前有界窗口且仅在查询词变化时通知父组件；
+        // 3) Markdown 序列化按文档体积自适应防抖，组合态期间挂起，失焦时立即落盘。
+        const syncPlugin = new Plugin({
+          view: () => ({
             update: (nextView, prevState) => {
-              if (cancelled || prevState.doc.eq(nextView.state.doc)) return;
-              setEmpty(isEmptyDoc(nextView.state.doc));
-              reportContent(nextView.state.doc);
+              if (cancelled) return;
+              const docChanged = !prevState.doc.eq(nextView.state.doc);
+              const selectionChanged = !prevState.selection.eq(nextView.state.selection);
+              if (docChanged) {
+                setEmpty(isEmptyDoc(nextView.state.doc));
+                reportContent(nextView.state.doc);
+                if (!suppressing.current) {
+                  scheduleMarkdownSync(nextView.state.doc.content.size);
+                }
+              }
+              if (docChanged || selectionChanged) {
+                reportSlashContext(nextView.state);
+              }
             }
-          })
+          }),
+          props: {
+            handleDOMEvents: {
+              blur: () => {
+                if (!cancelled) flushMarkdownSync();
+                return false;
+              }
+            }
+          }
         });
         // 续项后用户手打的「2.」会删掉；首个「1.」仍交给 commonmark 的 input rule。
         const listMarkerDeduper = new Plugin({
@@ -250,26 +330,42 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
             }
           }
         });
-        ctx.update(prosePluginsCtx, plugins => [...plugins, emptyTracker, listMarkerDeduper]);
+        ctx.update(prosePluginsCtx, plugins => [...plugins, syncPlugin, listMarkerDeduper]);
       });
 
     void instance.create().then(created => {
       if (cancelled) { void created.destroy(); return; }
       editor.current = created;
+      ready.current = true;
+      const view = created.action(ctx => ctx.get(editorViewCtx));
+      setEmpty(isEmptyDoc(view.state.doc));
+      reportContent(view.state.doc);
+      reportSlashContext(view.state);
       // 外部 value 可能在 create() 完成前就写进来了（例如新标签带着草稿挂载）。
-      // 那次 props.value effect 会因为 ready=false 提前返回，这里补一次同步。
+      // 仅当外部 props.value 与初始 defaultValueCtx 不同才触发同步，避免初始挂载多跑一次全文 getMarkdown()。
       const current = latest.current.value;
-      if (created.action(getMarkdown()) !== current) {
-        suppressing.current = true;
-        created.action(replaceAll(current));
-        created.action(caretToEnd);
-        suppressing.current = false;
+      if (current !== initialValue) {
+        valueSync.current.reset(current);
+        applyExternalValue(created, current);
       }
     });
+
+    const flushBeforeHide = () => {
+      if (!cancelled) flushMarkdownSync();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') flushBeforeHide();
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    window.addEventListener('pagehide', flushBeforeHide);
 
     return () => {
       cancelled = true;
       ready.current = false;
+      clearScheduledSync();
+      dirtyMarkdown.current = false;
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('pagehide', flushBeforeHide);
       const created = editor.current;
       editor.current = null;
       // create() 还没 resolve 时由上面的 then 负责销毁。
@@ -277,15 +373,15 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     };
   }, []);
 
-  // 外部值变化（发送后清空、退回队列、选择命令）同步进编辑器。自己触发的 onChange 不回灌。
+  // 外部值变化（发送后清空、退回队列、选择命令）同步进编辑器。
+  // 自己触发的 onChange 回声直接跳过，绝不调用 getMarkdown()/replaceAll() 破坏正在进行的输入或中文 IME 组合。
   useEffect(() => {
     const instance = editor.current;
     if (!instance || !ready.current) return;
-    if (instance.action(getMarkdown()) === props.value) return;
-    suppressing.current = true;
-    instance.action(replaceAll(props.value));
-    instance.action(caretToEnd);
-    suppressing.current = false;
+    const resolution = valueSync.current.resolvePropSync(props.value, isEditorComposing(instance));
+    if (resolution.action !== 'apply') return;
+    if (instance.action(getMarkdown()) === resolution.value) return;
+    applyExternalValue(instance, resolution.value);
   }, [props.value]);
 
   useImperativeHandle(ref, () => ({
@@ -293,15 +389,22 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
     textBeforeCaret: () => editor.current?.action(textBeforeCaret) ?? latest.current.value,
     replaceSlashWith: text => editor.current?.action(ctx => replaceSlashIn(ctx, text)) ?? false,
     insertAtCaret: text => { editor.current?.action(ctx => insertAtCaretIn(ctx, text)); },
+    hasContent: () => {
+      const instance = editor.current;
+      if (!instance || !ready.current) return latest.current.value.trim().length > 0;
+      return instance.action(ctx => hasDocContent(ctx.get(editorViewCtx).state.doc));
+    },
     getValue: () => editor.current?.action(getMarkdown()) ?? latest.current.value,
     setValue: value => {
       const instance = editor.current;
-      if (!instance) { latest.current.onChange(value); return; }
-      suppressing.current = true;
-      instance.action(replaceAll(value));
-      instance.action(caretToEnd);
-      suppressing.current = false;
-      // markdownUpdated 被屏蔽了，这里显式回灌一次，父级的受控 value 才能跟上。
+      if (!instance) {
+        valueSync.current.reset(value);
+        latest.current.onChange(value);
+        return;
+      }
+      valueSync.current.reset(value);
+      applyExternalValue(instance, value);
+      // 外部写入期间已屏蔽内部同步，这里显式回灌一次，父级的受控 value 才能跟上。
       latest.current.onChange(value);
     }
   }), []);
@@ -309,8 +412,26 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
   return <div ref={host} className="composer-editor" data-has-top-bar={props.hasTopBar ? 'true' : undefined}
     // compositionend 之后浏览器可能再补一个 isComposing=false 的 Enter；
     // 组合态必须在编辑器上记录，键盘处理才能认出这一下。
-    onCompositionStartCapture={() => latest.current.compositionGuard.start()}
-    onCompositionEndCapture={() => latest.current.compositionGuard.end()}
+    onCompositionStartCapture={() => {
+      latest.current.compositionGuard.start();
+      clearScheduledSync();
+    }}
+    onCompositionEndCapture={() => {
+      latest.current.compositionGuard.end();
+      const instance = editor.current;
+      if (!instance || !ready.current) return;
+      const deferred = valueSync.current.flushPendingExternal();
+      if (deferred !== undefined) {
+        if (instance.action(getMarkdown()) !== deferred) {
+          applyExternalValue(instance, deferred);
+        }
+        return;
+      }
+      if (dirtyMarkdown.current) {
+        const docSize = instance.action(ctx => ctx.get(editorViewCtx).state.doc.content.size);
+        scheduleMarkdownSync(docSize, true);
+      }
+    }}
     onKeyDownCapture={event => {
       // 捕获阶段先于 ProseMirror 的 keymap：Enter 发送；Shift+Enter 普通段落换行、列表内续项。
       const ime = latest.current.compositionGuard.classify(event.nativeEvent);
@@ -322,12 +443,16 @@ export const ComposerEditor = forwardRef<ComposerEditorHandle, ComposerEditorPro
         event.stopPropagation();
         return;
       }
+      const key = event.key;
+      // 普通字符/方向键/退格等直接放行，既不进 Milkdown ctx 也不触发 Composer 键盘分发。
+      if (key !== 'Enter' && key !== 'Escape' && key !== 'Tab') return;
       // 列表续项/缩进先于 Composer 的 Enter 发送与其他 keymap。
-      if (editor.current?.action(ctx => handleListKey(ctx, event.nativeEvent))) {
+      if ((key === 'Tab' || (key === 'Enter' && event.shiftKey)) && editor.current?.action(ctx => handleListKey(ctx, event.nativeEvent))) {
         event.preventDefault();
         event.stopPropagation();
         return;
       }
+      if (key === 'Tab') return;
       if (!latest.current.onKeydown(event.nativeEvent)) return;
       event.preventDefault();
       event.stopPropagation();

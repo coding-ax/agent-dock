@@ -55,6 +55,7 @@ import type { BoardService } from './boards/service.js';
 import { registerThemeRoutes } from './themes/routes.js';
 import type { ThemeService } from './themes/service.js';
 import { registerGlobalEventsStreamRoute } from './events-stream.js';
+import { closeAllSseStreams, openSseStream } from './sse-stream.js';
 import { registerTaskRecoveryRoutes } from './task-recovery/routes.js';
 import type { TaskRecoveryService } from './task-recovery/service.js';
 import { registerJsonCompression } from './json-compression.js';
@@ -265,7 +266,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       done(failure);
     }
   });
-  app.addHook('preClose', async () => { loopDelay.disable(); for (const stream of streams) stream.end(); streams.clear(); terminalManager.closeAll(); });
+  app.addHook('preClose', async () => { loopDelay.disable(); closeAllSseStreams(streams); terminalManager.closeAll(); });
 
   const webAuthEnabled = options.webAuth?.enabled === true && Boolean(options.webAuth.secret);
   if (webAuthEnabled) {
@@ -436,7 +437,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
         && process.env.AGENTDOCK_ALLOW_REACTION_TEST === 'true'
     });
   }
-  await registerLarkRoutes(app, { ...options.lark, assistant: options.lark?.assistant ?? options.assistant, runtime: options.lark?.runtime ?? runtime, ...(options.outputPlugins ? { outputPlugins: options.lark?.outputPlugins ?? options.outputPlugins } : {}), ...(options.askUserQuestion ? { askUserQuestion: options.lark?.askUserQuestion ?? options.askUserQuestion } : {}), ...(options.larkAvatar ? { larkAvatar: options.larkAvatar } : {}), ...(options.taskRecovery ? { taskRecovery: options.lark?.taskRecovery ?? options.taskRecovery } : {}) });
+  await registerLarkRoutes(app, { ...options.lark, streams, assistant: options.lark?.assistant ?? options.assistant, runtime: options.lark?.runtime ?? runtime, ...(options.outputPlugins ? { outputPlugins: options.lark?.outputPlugins ?? options.outputPlugins } : {}), ...(options.askUserQuestion ? { askUserQuestion: options.lark?.askUserQuestion ?? options.askUserQuestion } : {}), ...(options.larkAvatar ? { larkAvatar: options.larkAvatar } : {}), ...(options.taskRecovery ? { taskRecovery: options.lark?.taskRecovery ?? options.taskRecovery } : {}) });
   app.get('/api/agents', async request => {
     // 停用的内置 agent 只在配置面板展示，面板入口仅 master token 可用（会话令牌拿到的列表不含停用项）。
     const url = new URL(request.url, 'http://agent-dock.local');
@@ -1058,7 +1059,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     return reply.send(Readable.from(prepared.stream()));
   });
   await registerFsRoutes(app, runtime);
-  await registerLlmRoutes(app, options.llm);
+  await registerLlmRoutes(app, options.llm, streams);
   if (options.sideChatConfig) registerSideChatConfigRoutes(app, options.sideChatConfig);
   if (options.outputPlugins) registerOutputPluginRoutes(app, options.outputPlugins);
   if (options.askUserQuestion) registerAskUserQuestionRoutes(app, options.askUserQuestion);
@@ -1196,71 +1197,58 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     const queryAfter = Number(request.query.after ?? 0);
     const headerAfter = Number((Array.isArray(fromHeader) ? fromHeader[0] : fromHeader) ?? 0);
     const after = Math.max(queryAfter, headerAfter);
-    reply.hijack();
-    streams.add(reply.raw);
-    reply.raw.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache, no-transform', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
-    reply.raw.write(': connected\n\n');
+    const stream = openSseStream({ request, reply, streams });
+    if (stream.isClosed()) return;
     let lastSequence = after;
     const write = (event: any) => {
       if (typeof event?.sequence === 'number') {
         if (event.sequence <= lastSequence) return true;
         lastSequence = event.sequence;
       }
-      return reply.raw.write(`id: ${event.sequence}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      return stream.write(`id: ${event.sequence}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
     };
     // 回放历史：逐行迭代 + 尊重背压。以前是 getEvents 先把整段历史物化成对象再逐条 write，
     // 实测 145 万行 / 235 MB 的会话能直接把 daemon 拖到 OOM；写不动 socket 还继续全速生产，
     // 内存只是从「解析后的对象」挪到「待发送的字符串」，一样会炸。
-    const drain = () => new Promise<void>(resolve => {
-      const finish = () => { reply.raw.off('drain', finish); reply.raw.off('close', finish); resolve(); };
-      reply.raw.once('drain', finish);
-      reply.raw.once('close', finish);
-    });
     // 先订阅再回放，回放期间实时事件先暂存，回放完按 sequence 去重补发：
     // 消除「最后一页回放结束 → subscribe」间隙漏掉 task/status 事件的窗口，同时在回放期间断连也能立即清理。
     let replaying = true;
     const buffered: any[] = [];
     const unsubscribe = runtime.subscribe(request.params.id, event => {
+      if (stream.isClosed()) return;
       if (replaying) {
         buffered.push(event);
         return;
       }
-      if (!request.raw.destroyed) write(event);
+      write(event);
     });
     const unsubscribeRecovery = options.taskRecovery?.onChange(record => {
-      if (record.sessionId !== request.params.id || closed || request.raw.destroyed) return;
-      reply.raw.write(`event: recovery\ndata: ${JSON.stringify(record)}\n\n`);
+      if (record.sessionId !== request.params.id || stream.isClosed()) return;
+      stream.write(`event: recovery\ndata: ${JSON.stringify(record)}\n\n`);
     });
     const outputPluginEvents = options.outputPlugins ?? options.askUserQuestion?.outputPlugins;
     const unsubscribeOutputPlugin = outputPluginEvents?.onInteraction(event => {
-      if (event.sessionId !== request.params.id || closed || request.raw.destroyed) return;
-      reply.raw.write(`event: output_plugin_interaction\ndata: ${JSON.stringify(event)}\n\n`);
+      if (event.sessionId !== request.params.id || stream.isClosed()) return;
+      stream.write(`event: output_plugin_interaction\ndata: ${JSON.stringify(event)}\n\n`);
     });
-    const heartbeat = setInterval(() => reply.raw.write(': heartbeat\n\n'), 15_000);
-    let closed = false;
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      clearInterval(heartbeat);
+    stream.onClose(() => {
+      buffered.length = 0;
       unsubscribe();
       unsubscribeRecovery?.();
       unsubscribeOutputPlugin?.();
-      streams.delete(reply.raw);
-    };
-    request.raw.once('close', cleanup);
+    });
     try {
       for await (const event of pagedEvents((cursor, limit) => runtime.getEventPage(request.params.id, cursor, limit), after)) {
-        if (closed || request.raw.destroyed) break;
-        if (!write(event)) await drain();
+        if (stream.isClosed()) break;
+        if (!write(event)) await stream.drain();
       }
       replaying = false;
       for (const event of buffered.splice(0)) {
-        if (closed || request.raw.destroyed) break;
-        if (!write(event)) await drain();
+        if (stream.isClosed()) break;
+        if (!write(event)) await stream.drain();
       }
     } catch {
-      cleanup();
-      if (!reply.raw.writableEnded) reply.raw.end();
+      stream.end();
     }
   });
 

@@ -69,7 +69,7 @@ import {
 import { readAskUserQuestionConfig } from '../ask-user-question.js';
 import { readOutputPluginsGlobalConfig, type OutputPluginService } from '../output-plugins/service.js';
 import { normalizeLarkMentionOpenId, resolveLarkMentionOpenId } from './mention.js';
-import type { LarkTurnTracker } from './turn-tracker.js';
+import { isFinalGroupSend, matchesGroupSendScope, type LarkGroupSendScope, type LarkTurnTracker } from './turn-tracker.js';
 
 export type LarkSyncTurnCategory = 'supervision' | 'web' | 'schedule' | 'maintenance';
 
@@ -742,7 +742,7 @@ const MAX_SYNCED_TERMINAL_TASKS = 5_000;
  * - 覆盖全部绑定形态：普通托管群、主小猫托管群（含换代交接血缘继承）、飞书话题会话、普通飞书群聊会话、普通飞书私聊会话；
  * - 支持机器人默认策略 + 会话/托管群级覆盖策略；
  * - 复用机器人的 Trace 流式卡片 / 静默文本回复策略、推送间隔与阶段上限；
- * - 自动追踪同轮 `group send` 主动发送并去重，杜绝双倍消息与机器人自激循环；
+ * - 自动追踪同轮带 `final` 标记的 `group send` 主动发送并去重；进度消息不影响最终回答同步；
  * - 与纯 XML 交互插件体系（LarkOutputPluginAdapterRegistry）无缝衔接。
  */
 export class LarkTurnSyncService {
@@ -802,7 +802,12 @@ export class LarkTurnSyncService {
     });
     this.unsubscribeGroupSend = this.options.turnTracker.onGroupSend(record => {
       for (const turn of this.activeTurns.values()) {
-        if (turn.sessionId === record.sessionId && turn.target.chatId === record.chatId && record.timestamp >= turn.startedAt) {
+        if (
+          turn.sessionId === record.sessionId
+          && record.timestamp >= turn.startedAt
+          && matchesGroupSendScope(record, this.groupSendScopeForTarget(turn.target))
+          && isFinalGroupSend(record)
+        ) {
           turn.sentViaGroupTool = true;
           if (turn.heartbeatTimer) {
             clearTimeout(turn.heartbeatTimer);
@@ -1519,9 +1524,21 @@ export class LarkTurnSyncService {
     return config.appSecret ? [config.appSecret] : [];
   }
 
+  private groupSendScopeForTarget(
+    target: Pick<SyncDeliveryTarget, 'chatId' | 'threadId' | 'replyMessageId' | 'invalidThreadScope'>
+  ): LarkGroupSendScope {
+    return {
+      chatId: target.chatId,
+      threadScoped: isThreadScopedTarget(target),
+      ...(target.threadId ? { threadId: target.threadId } : {}),
+      ...(target.replyMessageId ? { replyMessageId: target.replyMessageId } : {})
+    };
+  }
+
   private isGroupSentForTurn(turn: Pick<ActiveSyncedTurn, 'sessionId' | 'target' | 'startedAt' | 'sentViaGroupTool'>): boolean {
-    return turn.sentViaGroupTool
-      || this.options.turnTracker.hasGroupSendSince(turn.sessionId, turn.target.chatId, turn.startedAt);
+    if (turn.sentViaGroupTool) return true;
+    const { chatId, ...scope } = this.groupSendScopeForTarget(turn.target);
+    return this.options.turnTracker.hasGroupSendSince(turn.sessionId, chatId, turn.startedAt, scope, { finalOnly: true });
   }
 
   private scheduleHeartbeat(turn: ActiveSyncedTurn): void {
@@ -1998,10 +2015,12 @@ export class LarkTurnSyncService {
       const redactedError = event.error ? redactSensitiveContent(event.error, secrets) : undefined;
       const threadOutcomeOpt = turn.target.threadId ? { threadId: turn.target.threadId } : {};
 
-      // 1. 同轮 group send 智能去重
+      // 1. 同轮 group send 智能去重：只有显式 final=true 且作用域匹配的消息才算最终回答已送达；
+      //    进度消息、跨话题/主流行消息都不会阻止原位置的最终回答同步。
       const sentViaGroup = this.isGroupSentForTurn(turn);
       if (sentViaGroup) {
-        this.options.turnTracker.consumeGroupSends(turn.sessionId, turn.target.chatId, this.nowMs());
+        const { chatId: dedupChatId, ...dedupScope } = this.groupSendScopeForTarget(turn.target);
+        this.options.turnTracker.consumeGroupSends(turn.sessionId, dedupChatId, this.nowMs(), dedupScope);
         const dedupEnabledOutputPluginIds = state === 'completed'
           ? (turn.enabledOutputPluginIds ?? await this.resolveEnabledOutputPluginIds(turn.sessionId))
           : undefined;
@@ -2023,7 +2042,7 @@ export class LarkTurnSyncService {
           }
           this.options.log.info(
             { sessionId: turn.sessionId, taskId: turn.taskId, chatId: turn.target.chatId, category: turn.source.category, ...threadOutcomeOpt },
-            '本轮已通过 group send 主动向绑定群发送消息，跳过重复同步'
+            '本轮已通过 group send --final 向绑定位置显式交付最终回答，跳过重复同步'
           );
           this.cleanupTurn(turn);
           this.markTerminalSynced(taskId);
@@ -2110,6 +2129,15 @@ export class LarkTurnSyncService {
       const extractedPlugin = state === 'completed' && enabledOutputPluginIds.size > 0
         ? this.pluginRegistry.parseTrailingOutput(redactedFinalText, enabledOutputPluginIds)
         : null;
+      if (!extractedPlugin && state === 'completed' && enabledOutputPluginIds.size > 0) {
+        const rawBlockPlugin = this.pluginRegistry.findTrailingRawBlock(redactedFinalText, enabledOutputPluginIds);
+        if (rawBlockPlugin) {
+          this.options.log.warn(
+            { sessionId: turn.sessionId, taskId: turn.taskId, pluginId: rawBlockPlugin.id, ...threadOutcomeOpt },
+            '最终回答末尾交互插件 XML 解析失败，已降级为纯文本；请检查 Agent 输出格式'
+          );
+        }
+      }
 
       const service = await this.options.resolveService(turn.target.appId);
       const elapsedSeconds = event.durationMs !== undefined

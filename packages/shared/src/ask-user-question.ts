@@ -150,7 +150,7 @@ export function buildAskUserQuestionPromptGuidance(): string {
     <option value="opt_b" description="可选简短说明">选项文案</option>
   </question>
 </${ASK_USER_QUESTION_XML_TAG}>
-规则：id/value 简短且唯一；支持 1~4 个 <question>；multi="true" 允许多选；allow-other="true" 允许自定义填写；单选最多标记 1 个 recommended="true"。`;
+规则：id/value 简短且唯一；支持 1~4 个 <question>；multi="true" 允许多选；allow-other="true" 允许自定义填写；单选最多标记 1 个 recommended="true"。标签必须成对完整闭合（例如 <prompt>…</prompt>），不要用 HTML 的 </p> 代替 </prompt>。`;
 }
 
 /** 开关关闭后对已注入过协议的活跃会话下发的一次性短提醒。 */
@@ -214,7 +214,9 @@ function normalizeAskUserQuestionOptions(
 
 function parseQuestionBlock(attrsRaw: string, bodyRaw: string, index: number): AskUserQuestionItem | null {
   const attrs = parseXmlAttributes(attrsRaw);
-  const promptMatch = /<prompt\b[^>]*>([\s\S]*?)<\/prompt>/i.exec(bodyRaw);
+  // 容错：模型偶尔会把 <prompt> 用 </p> 闭合（HTML 习惯），严格按 XML 解析会导致整个
+  // 询问卡被静默丢弃、原始 XML 泄漏到终态卡片正文。这里同时接受 </prompt> 与 </p>。
+  const promptMatch = /<prompt\b[^>]*>([\s\S]*?)<\/(?:prompt|p)\s*>/i.exec(bodyRaw);
   const prompt = decodeXmlEntities(promptMatch?.[1] ?? '').trim()
     || attrs.prompt?.trim()
     || attrs.question?.trim()

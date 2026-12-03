@@ -322,6 +322,8 @@ agent-dock group message om_xxx          # 读取单条消息，合并转发会�
 agent-dock group messages --after '<cursor>' --limit 20
 agent-dock group send '请检查这个接口' --to cli_peer
 agent-dock group send '请改用 agent-dock' --to '小王'
+agent-dock group send '正在修复，稍后给结论' --reply-to om_xxx --in-thread   # 进度消息：不要加 --final
+agent-dock group send '已修复并验证通过' --reply-to om_xxx --in-thread --final
 agent-dock group send '已修复' --reply-to om_xxx --idempotency-key handoff-1
 agent-dock group send '运行结果：<img src="/abs/path/screen.png"/>'
 agent-dock group send '<img src="https://example.com/a.png"/>'
@@ -329,6 +331,8 @@ agent-dock group wait --after '<cursor>' --timeout-ms 15000
 ```
 
 `peers` 取「当前群内的机器人」与「本实例已配置的机器人」的交集，不会把任意第三方机器人暴露成可调用 Agent。`messages` 和 `wait` 返回不透明游标用于增量读取。回复会校验目标消息属于当前群，`send --to` 只解析发现结果里的协作方。
+
+`--final`（别名 `--deliverable`）用于显式声明「这条群消息就是本轮最终回答」。只有同 chat + 同话题/回复作用域内带 `final` 标记的消息才会让自动同步跳过，避免重复；进度、状态和中间结论必须省略该标记，否则最终回答仍会照常同步。该标记默认关闭，不会影响普通群公告或交接消息。
 
 `group send` 支持发送图片：在内容里用 `<img src="..."/>`（也接受 `<image>`）即可，既能只发一张独立图片，也能与文字混在一条 post 里（多条自动混排）。`src` 支持本地绝对路径、相对机器人服务工作区的路径、http(s) 图片 URL，以及 `data:image/png;base64,...` 数据 URI；服务端会自动上传为飞书 `image_key` 再发送。
 

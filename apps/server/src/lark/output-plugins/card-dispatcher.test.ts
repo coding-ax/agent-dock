@@ -915,7 +915,8 @@ describe('Lark output plugin card strong idempotency & cross-path dedup', () => 
       appId: baseBotConfig.appId,
       chatId: 'oc_legacy_grp',
       messageId: 'om_group_tool_1',
-      timestamp: nowTs + 10
+      timestamp: nowTs + 10,
+      final: true
     });
     const dedupConfirmReply = [
       '我已通过群消息说明情况，请确认是否继续：',

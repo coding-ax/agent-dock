@@ -7,6 +7,7 @@ import type { AutostartService } from './daemon/autostart.js';
 import type { KeepAwakeService } from './daemon/keep-awake.js';
 import type { LocaleService } from './locale-service.js';
 import { discoverSkills } from './skill-catalog.js';
+import { openSseStream } from './sse-stream.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -71,27 +72,13 @@ export async function registerSystemRoutes(
     return options.locale.setLocale(body);
   });
   app.get('/api/system/locale/stream', async (request, reply) => {
-    reply.hijack();
-    streams?.add(reply.raw);
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no'
-    });
-    reply.raw.write(': connected\n\n');
+    const stream = openSseStream({ request, reply, streams });
+    if (stream.isClosed()) return;
     const unsubscribe = options.locale?.subscribe(event => {
-      if (request.raw.destroyed) return;
-      reply.raw.write(`id: ${event.revision}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      if (stream.isClosed()) return;
+      stream.write(`id: ${event.revision}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
     });
-    const heartbeat = setInterval(() => {
-      if (!request.raw.destroyed) reply.raw.write(': heartbeat\n\n');
-    }, 15_000);
-    request.raw.once('close', () => {
-      clearInterval(heartbeat);
-      unsubscribe?.();
-      streams?.delete(reply.raw);
-    });
+    if (unsubscribe) stream.onClose(unsubscribe);
   });
   app.get('/api/system/autostart', async () => options.autostart?.status() ?? { supported: false, enabled: false, reason: '当前运行方式不支持' });
   app.put<{ Body: { enabled?: unknown } }>('/api/system/autostart', async (request, reply) => {

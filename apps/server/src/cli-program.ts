@@ -84,6 +84,8 @@ export interface AgentGroupCliOptions {
   replyTo?: string;
   inThread?: boolean;
   idempotencyKey?: string;
+  final?: boolean;
+  deliverable?: boolean;
 }
 
 export interface UpdateCliOptions {
@@ -550,16 +552,19 @@ Examples:
     .argument('<message-id>', 'om_* message ID to fetch')
     .action((messageId) => handlers.groupMessage?.(messageId));
   group.command('send')
-    .description('Send a new group message or reply to an existing message/thread')
+    .description('Send a new group message or reply to an existing message/thread; use --final only for the turn final answer')
     .argument('<content>', 'Message content')
     .option('--to <target>', 'Mention a discovered Agent or human member by ID or name')
     .option('--reply-to <message-id>', 'Reply to a message in this group')
     .option('--in-thread', 'Place the reply in the topic/thread; requires --reply-to with an om_* message ID')
     .option('--idempotency-key <key>', 'Stable retry key (up to 50 characters)')
+    .option('--final', 'Mark this message as the final answer for the current turn (progress messages must omit it)')
+    .option('--deliverable', 'Alias of --final')
     .action((content, options) => handlers.groupSend?.(content, options))
     .addHelpText('after', `
 Examples:
-  $ agent-dock group send "我已定位问题" --reply-to om_xxx --in-thread
+  $ agent-dock group send "已定位，正在修复" --reply-to om_xxx --in-thread            # progress: no --final
+  $ agent-dock group send "已修复并验证通过" --reply-to om_xxx --in-thread --final    # final answer
   $ agent-dock group send "请检查接口" --to cli_peer --reply-to om_xxx --in-thread
   $ agent-dock group send "发布窗口已开启"
   $ agent-dock group send "运行结果：<img src=\\"/abs/path/1.png\\"/>"  # 文本中混排图片
@@ -572,7 +577,12 @@ Content tags:
 
 Routing guidance:
   Continue a discussion or answer a question with --reply-to ... --in-thread.
-  Start an independent announcement or task without --reply-to/--in-thread.`);
+  Start an independent announcement or task without --reply-to/--in-thread.
+
+Final delivery:
+  Only add --final (or its alias --deliverable) to the message that contains this turn's final answer.
+  A --final message in the bound chat/topic/thread suppresses the automatic sync to avoid duplicates.
+  Progress/status messages must omit --final so the final answer still gets synced.`);
   group.command('wait')
     .description('Wait briefly for new messages after a cursor')
     .requiredOption('--after <cursor>', 'Cursor returned by messages or wait')
@@ -757,11 +767,21 @@ Notes:
     .option('--json', '输出 JSON')
     .action((id, options) => handlers.taskCancel?.(id, options));
 
-  const watch = program.command('watch').description('自定义检查脚本：daemon 定期执行，条件满足才叫醒主会话');
+  const watchExitContractHelp = [
+    '',
+    '退出码契约：',
+    '  exit 0        条件满足：重置连续失败计数，并按 once / repeat / cooldown 通知主会话',
+    '  exit 1        条件未满足（静默未命中）：重置连续失败计数，不通知主会话',
+    '  exit >= 2     执行失败（含超时、信号终止、启动失败；即使超时捕获 SIGTERM 返回 0/1 仍计失败）：连续 3 次后通知主会话'
+  ].join('\n');
+
+  const watch = program.command('watch')
+    .description('自定义检查脚本：daemon 定期执行，exit 0 条件满足通知，exit 1 静默未命中，exit >= 2/异常连续 3 次告警')
+    .addHelpText('after', watchExitContractHelp);
   watch.command('add')
-    .description('登记一个 watch')
+    .description('登记一个 watch（exit 0 触发、exit 1 静默未命中、exit >= 2 或超时/异常计失败）')
     .requiredOption('--name <name>', '名称')
-    .requiredOption('--command <command>', '检查脚本；exit 0 表示条件满足')
+    .requiredOption('--command <command>', '检查脚本：exit 0 条件满足，exit 1 静默未命中，exit >= 2 记失败')
     .option('--every <interval>', '执行间隔，如 60s / 5m / 1h', '60s')
     .option('--timeout <duration>', '单次超时，默认 30s', '30s')
     .option('--repeat', '满足后继续执行；默认一次性')
@@ -770,6 +790,7 @@ Notes:
     .option('--expires <iso>', '过期时间')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON')
+    .addHelpText('after', watchExitContractHelp)
     .action(options => handlers.watchAdd?.(options));
   watch.command('list').description('列出 watch').option('--json', '输出 JSON').action(options => handlers.watchList?.(options));
   watch.command('show').description('查看一个 watch').argument('<watch-id>').option('--json', '输出 JSON').action((id, options) => handlers.watchShow?.(id, options));

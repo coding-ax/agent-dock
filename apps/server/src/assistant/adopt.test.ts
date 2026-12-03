@@ -500,4 +500,66 @@ describe('ordinary session adoption (小猫接管) & release', () => {
     expect(classifyMainTurn('实现把普通会话小猫接管的能力')).toBe('delegate');
     expect(classifyMainTurn('帮我新增一个会话接管功能并补单测')).toBe('delegate');
   });
+
+  it('guards concurrent adoptSession calls for the same session with 409 SESSION_ALREADY_ADOPTED and keeps 1:1 mapping (#41)', async () => {
+    const { repos, runtime, service } = createHarness();
+    await service.initialize();
+    const main = await seedSession(repos, { id: 'ses_main', source: 'assistant-main' });
+    await service.setMainSession(main.id);
+
+    const ordinary = await seedSession(repos, { id: 'ses_race', state: 'idle' });
+
+    // 人为拉长 getTasks 异步窗口，确保两个并发调用都在 createTask 之前交错执行
+    let releaseGetTasks!: () => void;
+    const gate = new Promise<void>(resolve => { releaseGetTasks = resolve; });
+    const originalGetTasks = runtime.getTasks.getMockImplementation();
+    runtime.getTasks.mockImplementation(async (sessionId: string) => {
+      if (sessionId === ordinary.id) await gate;
+      return originalGetTasks ? originalGetTasks(sessionId) : [];
+    });
+
+    const resultsPromise = Promise.allSettled([
+      service.adoptSession({ sessionId: ordinary.id, from: main.id }),
+      service.adoptSession({ sessionId: ordinary.id, from: main.id })
+    ]);
+    // 等第一个调用越过 repos.sessions.get 并卡在 sessionHasPendingWork
+    await new Promise(resolve => setTimeout(resolve, 20));
+    releaseGetTasks();
+
+    const results = await resultsPromise;
+    const fulfilled = results.filter((r): r is PromiseFulfilledResult<Awaited<ReturnType<AssistantService['adoptSession']>>> => r.status === 'fulfilled');
+    const rejected = results.filter((r): r is PromiseRejectedResult => r.status === 'rejected');
+
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(rejected[0]!.reason).toMatchObject({ code: 'SESSION_ALREADY_ADOPTED', statusCode: 409 });
+
+    const boundTasks = service.listTasks().filter(task => task.sessionId === ordinary.id);
+    expect(boundTasks).toHaveLength(1);
+    expect(boundTasks[0]!.id).toBe(fulfilled[0]!.value.task.id);
+  });
+
+  it('releases the in-flight adoptSession lock in finally when an async step throws (#41)', async () => {
+    const { repos, runtime, service } = createHarness();
+    await service.initialize();
+    const main = await seedSession(repos, { id: 'ses_main', source: 'assistant-main' });
+    await service.setMainSession(main.id);
+
+    const ordinary = await seedSession(repos, { id: 'ses_retry_adopt', state: 'idle' });
+    const spy = vi.spyOn(repos.sessions, 'get').mockImplementationOnce(async () => ordinary);
+    const titleSpy = vi.spyOn(repos.tasks, 'listBySession').mockRejectedValueOnce(new Error('transient db blip'));
+    // resolveAdoptedSessionTitle 内部捕获 listBySession，因此用 store.createTask 抛错模拟中途失败
+    titleSpy.mockRestore();
+    spy.mockRestore();
+
+    const createSpy = vi.spyOn((service as unknown as { store: { createTask: (...args: unknown[]) => unknown } }).store, 'createTask')
+      .mockImplementationOnce(() => { throw new Error('disk full'); });
+    await expect(service.adoptSession({ sessionId: ordinary.id, from: main.id })).rejects.toThrow('disk full');
+    createSpy.mockRestore();
+
+    // 失败后锁必须释放，重试同一会话应成功纳编
+    const retried = await service.adoptSession({ sessionId: ordinary.id, from: main.id });
+    expect(retried.task.sessionId).toBe(ordinary.id);
+    expect(runtime.start).not.toHaveBeenCalled();
+  });
 });

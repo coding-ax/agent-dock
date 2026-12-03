@@ -6,6 +6,67 @@ export interface LarkGroupSendRecord {
   chatId: string;
   messageId: string;
   timestamp: number;
+  /**
+   * 显式声明这条群发消息就是本轮最终回答。
+   * 只有 final=true 的记录才会被当作「最终回答已送达」并跳过后续自动同步；
+   * 进度/状态类消息必须省略该字段，避免吞掉真正的最终回答。
+   */
+  final?: boolean;
+  replyTo?: string;
+  inThread?: boolean;
+  threadId?: string;
+  rootId?: string;
+}
+
+export interface LarkGroupSendScope {
+  chatId: string;
+  threadScoped?: boolean;
+  threadId?: string;
+  replyMessageId?: string;
+}
+
+/**
+ * 判断一条经由群工具发出的消息是否真正落在了自动同步目标作用域内（#42）：
+ * - 话题绑定目标（`thread:omt_*` / `regex-thread:om_*`）只与命中同一话题的投递匹配；
+ *   发往同群主流或另一个话题的消息绝不能误触发原话题去重。
+ * - 非话题绑定目标（群主流 / 托管群 / 私聊）只与群主流消息匹配，不把子话题内的回复算作已送达主流。
+ */
+export function matchesGroupSendScope(
+  record: Pick<LarkGroupSendRecord, 'chatId' | 'replyTo' | 'inThread' | 'threadId' | 'rootId'>,
+  scope: LarkGroupSendScope
+): boolean {
+  if (record.chatId !== scope.chatId) return false;
+  const targetThreadId = scope.threadId?.trim();
+  const targetReplyId = scope.replyMessageId?.trim();
+  const isThreadTarget = Boolean(scope.threadScoped || targetThreadId || targetReplyId);
+
+  const recordThreadId = record.threadId?.trim();
+  const recordReplyTo = record.replyTo?.trim();
+  const recordRootId = record.rootId?.trim();
+
+  if (isThreadTarget) {
+    if (targetThreadId) {
+      if (recordThreadId) return recordThreadId === targetThreadId;
+      if (targetReplyId && record.inThread) {
+        return recordReplyTo === targetReplyId || recordRootId === targetReplyId;
+      }
+      return false;
+    }
+    if (targetReplyId) {
+      return Boolean(record.inThread && (recordReplyTo === targetReplyId || recordRootId === targetReplyId));
+    }
+    return false;
+  }
+
+  return !record.inThread && !recordThreadId;
+}
+
+/**
+ * 只有带显式 final=true 的群发消息才代表最终回答已送达（#42 用户拍板）。
+ * 未标记的进度消息即使落在同一 chat/话题，也不能阻止最终回答的自动同步。
+ */
+export function isFinalGroupSend(record: Pick<LarkGroupSendRecord, 'final'>): boolean {
+  return record.final === true;
 }
 
 export interface LarkOutputPluginCardDedupKey {
@@ -208,20 +269,37 @@ export class LarkTurnTracker {
     return () => this.groupSendListeners.delete(listener);
   }
 
-  hasGroupSendSince(sessionId: string, chatId: string, sinceMs: number): boolean {
+  hasGroupSendSince(
+    sessionId: string,
+    chatId: string,
+    sinceMs: number,
+    scope?: Omit<LarkGroupSendScope, 'chatId'>,
+    options?: { finalOnly?: boolean }
+  ): boolean {
     const list = this.groupSendsBySession.get(sessionId);
     if (!list?.length) return false;
-    return list.some(item => item.chatId === chatId && item.timestamp >= sinceMs);
+    const resolvedScope: LarkGroupSendScope = { chatId, ...scope };
+    const finalOnly = options?.finalOnly !== false;
+    return list.some(item => item.timestamp >= sinceMs
+      && matchesGroupSendScope(item, resolvedScope)
+      && (!finalOnly || isFinalGroupSend(item)));
   }
 
   /**
    * 轮次结束消费该轮的 group send 记录：同一会话紧接着开始下一轮时，
    * 上一轮已触发去重的 group send 绝不会误伤下一轮的同步。
+   * 这里同时清理同作用域的进度消息；是否去重由 `hasGroupSendSince` 的 final 过滤决定。
    */
-  consumeGroupSends(sessionId: string, chatId: string, upToMs: number): void {
+  consumeGroupSends(
+    sessionId: string,
+    chatId: string,
+    upToMs: number,
+    scope?: Omit<LarkGroupSendScope, 'chatId'>
+  ): void {
     const list = this.groupSendsBySession.get(sessionId);
     if (!list?.length) return;
-    const remaining = list.filter(item => !(item.chatId === chatId && item.timestamp <= upToMs));
+    const resolvedScope: LarkGroupSendScope = { chatId, ...scope };
+    const remaining = list.filter(item => !(item.timestamp <= upToMs && matchesGroupSendScope(item, resolvedScope)));
     if (remaining.length === 0) this.groupSendsBySession.delete(sessionId);
     else this.groupSendsBySession.set(sessionId, remaining);
   }

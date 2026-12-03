@@ -497,7 +497,8 @@ describe('LarkTurnSyncService', () => {
       appId: 'cli_bot',
       chatId: 'oc_same_chat',
       messageId: 'om_manual_group_send',
-      timestamp: clock
+      timestamp: clock,
+      final: true
     });
     clock += 500;
     const dedupOutcome = await service.handleTurnEvent({
@@ -603,7 +604,8 @@ describe('LarkTurnSyncService', () => {
         appId: 'cli_bot',
         chatId: 'oc_stream_chat',
         messageId: 'om_mid_send',
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        final: true
       });
 
       // 终态收口：原地更新卡片为精简去重态（不重复正文，不发第二张卡）
@@ -930,7 +932,7 @@ describe('LarkTurnSyncService', () => {
       sessionSourceId: 'cli_bot:oc_native_grp:group:chat',
       timestamp: new Date().toISOString()
     });
-    await agentTools.send(issued.agentdock_group_tools_token, { content: '我已主动汇报到群里' });
+    await agentTools.send(issued.agentdock_group_tools_token, { content: '我已主动汇报到群里', final: true });
     expect(tracker.isOutboundMessage('om_tool_sent_1')).toBe(true);
 
     const dedupRes = await syncService.handleTurnEvent({
@@ -1016,6 +1018,68 @@ describe('LarkTurnSyncService', () => {
     // 持久化落库保证兜底桥接不会重复发送第二张交互卡
     const askMappings = await repos.channelMappings.list(LARK_ASK_CARD_CHANNEL);
     expect(askMappings).toHaveLength(1);
+  });
+
+  it('still dispatches the interactive card when the agent closes <prompt> with </p> (Feishu regression q_20261203_rest)', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos, { quietReply: false });
+    await bindHandover(repos, { sessionId: 'ses_xml_typo', chatId: 'oc_xml_typo_group' });
+
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession({ id: 'ses_xml_typo' });
+    const cardService = fakeCardService();
+    const tracker = new LarkTurnTracker();
+    const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const syncService = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: tracker,
+      resolveService: async () => cardService,
+      log
+    });
+    syncService.start();
+    cleanups.push(() => syncService.close());
+
+    // 真实事故文本：模型把 <prompt> 用 HTML 习惯的 </p> 闭合，严格 XML 解析会把整张卡丢掉。
+    const xmlReply = [
+      '剩余两件事等你拍板。',
+      '<agentdock-ask-user-question id="q_20261203_rest" title="剩余两件">',
+      '<question id="site" multi="false" allow-other="true">',
+      '<prompt>xieguangping.win 新主页接下来？</p>',
+      '<option value="deploy" recommended="true">用 codex 部署上线</option>',
+      '<option value="preview">先给本地预览</option>',
+      '</question>',
+      '<question id="wifi" multi="false" allow-other="true">',
+      '<prompt>小米 BE6500 的 Wi-Fi 7 / WPA3 混合加密要改吗？</p>',
+      '<option value="apply" recommended="true">按方案改并验证</option>',
+      '<option value="close">不改，关掉 TaskSpace 9</option>',
+      '</question>',
+      '</agentdock-ask-user-question>'
+    ].join('\n');
+
+    const res = await syncService.handleTurnEvent({
+      id: 'tevt_xml_typo_1',
+      kind: 'completed',
+      sessionId: 'ses_xml_typo',
+      taskId: 'task_xml_typo_1',
+      agentId: 'claude',
+      taskOrigin: 'injected',
+      summary: xmlReply,
+      timestamp: new Date().toISOString()
+    });
+    expect(res).toMatchObject({ action: 'synced_card', category: 'supervision', chatId: 'oc_xml_typo_group' });
+    expect(JSON.stringify(cardService.send.mock.calls[0]![0])).not.toContain('<agentdock-ask-user-question');
+    expect(cardService.sendInteractiveCard).toHaveBeenCalledTimes(1);
+    expect(cardService.sendInteractiveCard.mock.calls[0]![0]).toMatchObject({ chatId: 'oc_xml_typo_group' });
+    expect(tracker.isOutboundMessage('om_plugin_2')).toBe(true);
+    const askMappings = await repos.channelMappings.list(LARK_ASK_CARD_CHANNEL);
+    expect(askMappings).toHaveLength(1);
+    expect(askMappings[0]!.extra).toContain('q_20261203_rest');
+    expect(log.warn).not.toHaveBeenCalledWith(
+      expect.objectContaining({ pluginId: 'builtin:ask-user-question' }),
+      expect.stringContaining('解析失败')
+    );
   });
 
   it('parses all ordinary Lark session sourceId variants (group, oc_ p2p, legacy 2-part p2p, ou_ p2p)', () => {
@@ -2722,5 +2786,355 @@ describe('LarkTurnSyncService', () => {
     const prompt = larkGroupToolsPrompt(true, 'agent-dock', true);
     expect(prompt).toContain('绑定到飞书话题的会话会自动回复回原话题');
     expect(prompt).toContain('无话题范围的普通群/托管群绑定同步至群主线程');
+    expect(prompt).toContain('--final');
+    expect(prompt).toContain('进度消息不要加 --final');
+  });
+
+  it('only dedups explicit final group sends in the same thread; progress and cross-thread sends still sync (#42)', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos, { groupToolsEnabled: true, groupToolsAllowSend: true, quietReply: false });
+    const session: Session = {
+      id: 'ses_issue42_topic',
+      agentId: 'claude',
+      state: 'idle',
+      cwd: '/tmp',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_issue42:group:thread:omt_original',
+      runId: 'run_issue42',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    await repos.sessions.save(session);
+
+    const tracker = new LarkTurnTracker();
+    const capabilities = new LarkAgentToolCapabilityRegistry(repos.sessions, 'http://127.0.0.1:4310');
+    const groupClient = {
+      getChatMembers: vi.fn(async () => ({ items: [], hasMore: false, securityLimited: false })),
+      listChatMessages: vi.fn(async () => ({ items: [], hasMore: false })),
+      getMessage: vi.fn(async (messageId: string) => {
+        if (messageId === 'om_other_anchor') {
+          return {
+            messageId: 'om_other_anchor',
+            chatId: 'oc_issue42',
+            threadId: 'omt_other',
+            rootId: 'om_other_anchor',
+            messageType: 'text',
+            rawContent: '{"text":"other"}',
+            createTime: '1700000000000',
+            sender: { id: 'ou_u1', senderType: 'user' },
+            mentions: []
+          };
+        }
+        return {
+          messageId: 'om_orig_anchor',
+          chatId: 'oc_issue42',
+          threadId: 'omt_original',
+          rootId: 'om_orig_anchor',
+          messageType: 'text',
+          rawContent: '{"text":"orig"}',
+          createTime: '1700000000000',
+          sender: { id: 'ou_u1', senderType: 'user' },
+          mentions: []
+        };
+      }),
+      sendText: vi.fn(async () => ({ messageId: 'om_main_sent', chatId: 'oc_issue42' })),
+      replyText: vi.fn(async (input: { messageId: string; replyInThread?: boolean; text?: string }) => ({
+        messageId: `om_reply_${input.messageId}`,
+        chatId: 'oc_issue42',
+        ...(input.replyInThread ? { threadId: input.messageId === 'om_orig_anchor' ? 'omt_original' : 'omt_other', rootId: input.messageId } : {})
+      })),
+      sendPost: vi.fn(),
+      replyPost: vi.fn(),
+      uploadImage: vi.fn(),
+      sendImage: vi.fn(),
+      replyImage: vi.fn()
+    };
+    const agentTools = new LarkAgentToolsService(capabilities, repos.config, {
+      clientFactory: () => groupClient as any,
+      onGroupSent: record => tracker.recordGroupSend(record)
+    });
+
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession(session);
+    const cardService = fakeCardService();
+    cardService.listChatMessages.mockResolvedValue({
+      items: [{
+        messageId: 'om_orig_anchor',
+        chatId: 'oc_issue42',
+        threadId: 'omt_original',
+        messageType: 'text',
+        rawContent: '{"text":"root"}',
+        createTime: '1700000000000',
+        sender: { id: 'ou_u1', senderType: 'user' },
+        mentions: []
+      }],
+      hasMore: false
+    });
+    const syncService = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: tracker,
+      resolveService: async () => cardService,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    });
+    syncService.start();
+    cleanups.push(() => { syncService.close(); capabilities.close(); });
+
+    const issued = await agentTools.issueCapability('ses_issue42_topic');
+
+    // Case 1: 同轮用群工具发往同群主流（无 replyTo）-> 不能误去重原话题，原话题仍正常收到同步回复
+    await syncService.handleTurnStart({
+      sessionId: 'ses_issue42_topic',
+      taskId: 'task_42_main_stream',
+      prompt: 'Web 追问 1',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_issue42:group:thread:omt_original',
+      timestamp: new Date().toISOString()
+    });
+    await agentTools.send(issued.agentdock_group_tools_token, { content: '发到群主流的旁路通知' });
+    const res1 = await syncService.handleTurnEvent({
+      id: 'tevt_42_1',
+      kind: 'completed',
+      sessionId: 'ses_issue42_topic',
+      taskId: 'task_42_main_stream',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_issue42:group:thread:omt_original',
+      summary: '原话题应当收到的最终回答 1',
+      timestamp: new Date().toISOString()
+    });
+    expect(res1).toMatchObject({ action: 'synced_card', category: 'web', chatId: 'oc_issue42', threadId: 'omt_original' });
+    expect(cardService.reply).toHaveBeenCalledTimes(1);
+    expect(cardService.reply).toHaveBeenLastCalledWith(expect.objectContaining({
+      messageId: 'om_orig_anchor',
+      replyInThread: true
+    }));
+
+    // Case 2: 同轮用群工具发往同群另一个话题（omt_other）-> 不能误去重原话题
+    await syncService.handleTurnStart({
+      sessionId: 'ses_issue42_topic',
+      taskId: 'task_42_other_thread',
+      prompt: 'Web 追问 2',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_issue42:group:thread:omt_original',
+      timestamp: new Date().toISOString()
+    });
+    await agentTools.send(issued.agentdock_group_tools_token, {
+      content: '发到另一个话题的消息',
+      replyTo: 'om_other_anchor',
+      inThread: true
+    });
+    const res2 = await syncService.handleTurnEvent({
+      id: 'tevt_42_2',
+      kind: 'completed',
+      sessionId: 'ses_issue42_topic',
+      taskId: 'task_42_other_thread',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_issue42:group:thread:omt_original',
+      summary: '原话题应当收到的最终回答 2',
+      timestamp: new Date().toISOString()
+    });
+    expect(res2).toMatchObject({ action: 'synced_card', category: 'web', chatId: 'oc_issue42', threadId: 'omt_original' });
+    expect(cardService.reply).toHaveBeenCalledTimes(2);
+
+    // Case 3: 同轮在原话题发的是进度消息（无 final）-> 不视为最终回答已送达，仍须同步最终回答
+    await syncService.handleTurnStart({
+      sessionId: 'ses_issue42_topic',
+      taskId: 'task_42_same_thread',
+      prompt: 'Web 追问 3',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_issue42:group:thread:omt_original',
+      timestamp: new Date().toISOString()
+    });
+    await agentTools.send(issued.agentdock_group_tools_token, {
+      content: '正在原话题处理，稍后给结论',
+      replyTo: 'om_orig_anchor',
+      inThread: true
+    });
+    const res3 = await syncService.handleTurnEvent({
+      id: 'tevt_42_3',
+      kind: 'completed',
+      sessionId: 'ses_issue42_topic',
+      taskId: 'task_42_same_thread',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_issue42:group:thread:omt_original',
+      summary: '原话题应当收到的最终回答 3',
+      timestamp: new Date().toISOString()
+    });
+    expect(res3).toMatchObject({ action: 'synced_card', category: 'web', chatId: 'oc_issue42', threadId: 'omt_original' });
+    expect(cardService.reply).toHaveBeenCalledTimes(3);
+    expect(cardService.reply).toHaveBeenLastCalledWith(expect.objectContaining({
+      messageId: 'om_orig_anchor',
+      replyInThread: true
+    }));
+
+    // Case 4: 同轮在原话题显式发送 final -> 命中同话题作用域，跳过重复同步
+    await syncService.handleTurnStart({
+      sessionId: 'ses_issue42_topic',
+      taskId: 'task_42_same_thread_final',
+      prompt: 'Web 追问 4',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_issue42:group:thread:omt_original',
+      timestamp: new Date().toISOString()
+    });
+    await agentTools.send(issued.agentdock_group_tools_token, {
+      content: '已在原话题直接交付最终回答',
+      replyTo: 'om_orig_anchor',
+      inThread: true,
+      final: true
+    });
+    const res4 = await syncService.handleTurnEvent({
+      id: 'tevt_42_4',
+      kind: 'completed',
+      sessionId: 'ses_issue42_topic',
+      taskId: 'task_42_same_thread_final',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_issue42:group:thread:omt_original',
+      summary: '无需重复发送',
+      timestamp: new Date().toISOString()
+    });
+    expect(res4).toEqual({ action: 'skipped', reason: 'group_send_deduped' });
+    expect(cardService.reply).toHaveBeenCalledTimes(3);
+
+    // Case 5: 同一轮先发进度、再发 final -> 最终回答只经群工具送达一次，自动同步不再重复
+    await syncService.handleTurnStart({
+      sessionId: 'ses_issue42_topic',
+      taskId: 'task_42_progress_then_final',
+      prompt: 'Web 追问 5',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_issue42:group:thread:omt_original',
+      timestamp: new Date().toISOString()
+    });
+    await agentTools.send(issued.agentdock_group_tools_token, {
+      content: '进度：正在原话题处理',
+      replyTo: 'om_orig_anchor',
+      inThread: true
+    });
+    await agentTools.send(issued.agentdock_group_tools_token, {
+      content: '最终回答 5：已处理完成',
+      replyTo: 'om_orig_anchor',
+      inThread: true,
+      final: true
+    });
+    const finalCalls = groupClient.replyText.mock.calls.filter(([input]) => String(input.text).includes('最终回答 5'));
+    expect(finalCalls).toHaveLength(1);
+    const res5 = await syncService.handleTurnEvent({
+      id: 'tevt_42_5',
+      kind: 'completed',
+      sessionId: 'ses_issue42_topic',
+      taskId: 'task_42_progress_then_final',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_issue42:group:thread:omt_original',
+      summary: '最终回答 5：已处理完成',
+      timestamp: new Date().toISOString()
+    });
+    expect(res5).toEqual({ action: 'skipped', reason: 'group_send_deduped' });
+    expect(cardService.reply).toHaveBeenCalledTimes(3);
+    expect(groupClient.replyText.mock.calls.filter(([input]) => String(input.text).includes('最终回答 5'))).toHaveLength(1);
+  });
+
+  it('scopes group_send_deduped accurately for regex-thread and main-stream bindings (#42)', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos, { quietReply: true });
+    const tracker = new LarkTurnTracker();
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession({ id: 'ses_regex_42', source: 'lark', sourceId: 'cli_bot:oc_grp42:group:regex-thread:om_regex_root' });
+    runtime.addSession({ id: 'ses_main_42', source: 'lark', sourceId: 'cli_bot:oc_grp42:group:chat' });
+    const cardService = fakeCardService();
+    let clock = 1_700_000_000_000;
+    const syncService = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: tracker,
+      resolveService: async () => cardService,
+      nowMs: () => clock,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    });
+    syncService.start();
+    cleanups.push(() => syncService.close());
+
+    // regex-thread 会话：同群发往其他话题不误去重
+    await syncService.handleTurnStart({
+      sessionId: 'ses_regex_42',
+      taskId: 'task_regex_1',
+      prompt: '追问 regex 话题',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_grp42:group:regex-thread:om_regex_root',
+      timestamp: new Date(clock).toISOString()
+    });
+    clock += 100;
+    tracker.recordGroupSend({
+      sessionId: 'ses_regex_42',
+      appId: 'cli_bot',
+      chatId: 'oc_grp42',
+      messageId: 'om_send_other',
+      replyTo: 'om_unrelated',
+      inThread: true,
+      rootId: 'om_unrelated',
+      timestamp: clock,
+      final: true
+    });
+    const regexSynced = await syncService.handleTurnEvent({
+      id: 'tevt_regex_1',
+      kind: 'completed',
+      sessionId: 'ses_regex_42',
+      taskId: 'task_regex_1',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_grp42:group:regex-thread:om_regex_root',
+      summary: 'regex 话题正文',
+      timestamp: new Date(clock + 100).toISOString()
+    });
+    expect(regexSynced).toMatchObject({ action: 'synced_text', chatId: 'oc_grp42' });
+    expect(cardService.replyText).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_regex_root', replyInThread: true }));
+
+    // 群主流会话：发在子话题内的消息不误去重群主流同步
+    clock += 1000;
+    await syncService.handleTurnStart({
+      sessionId: 'ses_main_42',
+      taskId: 'task_main_1',
+      prompt: '追问群主流',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_grp42:group:chat',
+      timestamp: new Date(clock).toISOString()
+    });
+    clock += 100;
+    tracker.recordGroupSend({
+      sessionId: 'ses_main_42',
+      appId: 'cli_bot',
+      chatId: 'oc_grp42',
+      messageId: 'om_send_subthread',
+      replyTo: 'om_sub',
+      inThread: true,
+      threadId: 'omt_sub',
+      timestamp: clock,
+      final: true
+    });
+    const mainSynced = await syncService.handleTurnEvent({
+      id: 'tevt_main_1',
+      kind: 'completed',
+      sessionId: 'ses_main_42',
+      taskId: 'task_main_1',
+      agentId: 'claude',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_bot:oc_grp42:group:chat',
+      summary: '群主流正文',
+      timestamp: new Date(clock + 100).toISOString()
+    });
+    expect(mainSynced).toMatchObject({ action: 'synced_text', chatId: 'oc_grp42' });
+    expect(cardService.sendText).toHaveBeenCalledTimes(1);
   });
 });

@@ -12,6 +12,7 @@ import type { FastifyInstance } from 'fastify';
 import type { ServerResponse } from 'node:http';
 import type { LocaleService } from './locale-service.js';
 import type { NotificationService } from './notifications/service.js';
+import { openSseStream } from './sse-stream.js';
 import type { ThemeService } from './themes/service.js';
 import type { VerifiedWebToken } from './web-access.js';
 
@@ -53,25 +54,17 @@ export function registerGlobalEventsStreamRoute(
     const claim = (request as unknown as { webClaim?: VerifiedWebToken | null }).webClaim;
     const scopedSessionId = claim?.kind === 'session' ? claim.sessionId : undefined;
 
-    reply.hijack();
-    streams.add(reply.raw);
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no'
-    });
-    reply.raw.write(': connected\n\n');
+    const stream = openSseStream({ request, reply, streams });
+    if (stream.isClosed()) return;
 
     const unsubscribes: Array<() => void> = [];
     const activeChannels: GlobalEventChannel[] = [];
-    let closed = false;
 
     const writeMux = (frame: GlobalEventsMuxFrame) => {
-      if (closed || request.raw.destroyed || reply.raw.writableEnded) return;
+      if (stream.isClosed()) return;
       const eventId = frame.id ? `${frame.channel}:${frame.id}` : undefined;
       const prefix = eventId ? `id: ${eventId}\n` : '';
-      reply.raw.write(`${prefix}event: mux\ndata: ${JSON.stringify(frame)}\n\n`);
+      stream.write(`${prefix}event: mux\ndata: ${JSON.stringify(frame)}\n\n`);
     };
 
     if (requestedChannels.includes('notifications') && services.notifications) {
@@ -117,26 +110,13 @@ export function registerGlobalEventsStreamRoute(
       );
     }
 
-    reply.raw.write(`event: ready\ndata: ${JSON.stringify({ channels: activeChannels })}\n\n`);
-
-    const heartbeat = setInterval(() => {
-      if (!closed && !request.raw.destroyed && !reply.raw.writableEnded) {
-        reply.raw.write(': heartbeat\n\n');
-      }
-    }, 15_000);
-
-    const cleanup = () => {
-      if (closed) return;
-      closed = true;
-      clearInterval(heartbeat);
+    stream.onClose(() => {
       for (const unsubscribe of unsubscribes) {
         try { unsubscribe(); } catch { /* ignore */ }
       }
       unsubscribes.length = 0;
-      streams.delete(reply.raw);
-    };
+    });
 
-    request.raw.once('close', cleanup);
-    reply.raw.once('close', cleanup);
+    stream.write(`event: ready\ndata: ${JSON.stringify({ channels: activeChannels })}\n\n`);
   });
 }

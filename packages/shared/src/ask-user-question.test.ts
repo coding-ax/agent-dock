@@ -47,6 +47,44 @@ describe('ask-user-question XML protocol', () => {
     });
   });
 
+  it('tolerates a <prompt> closed with </p> instead of </prompt> (Feishu sync regression)', () => {
+    const output = `剩余两件事等你拍板。
+
+<agentdock-ask-user-question id="q_20261203_rest" title="剩余两件">
+<question id="site" multi="false" allow-other="true">
+<prompt>xieguangping.win 新主页接下来？</p>
+<option value="deploy" recommended="true">用 codex 部署上线</option>
+<option value="preview">先给本地预览</option>
+</question>
+<question id="wifi" multi="false" allow-other="true">
+<prompt>小米 BE6500 的 Wi-Fi 7 / WPA3 混合加密要改吗？</p>
+<option value="apply" recommended="true">按方案改并验证</option>
+<option value="close">不改，关掉 TaskSpace 9</option>
+</question>
+</agentdock-ask-user-question>`;
+    const extracted = extractTrailingAskUserQuestion(output);
+    expect(extracted).not.toBeNull();
+    expect(extracted!.proseText).toBe('剩余两件事等你拍板。');
+    expect(extracted!.spec.id).toBe('q_20261203_rest');
+    expect(extracted!.spec.questions).toHaveLength(2);
+    expect(extracted!.spec.questions[0]).toMatchObject({
+      id: 'site',
+      prompt: 'xieguangping.win 新主页接下来？',
+      options: [
+        { value: 'deploy', label: '用 codex 部署上线', recommended: true },
+        { value: 'preview', label: '先给本地预览' }
+      ]
+    });
+    expect(extracted!.spec.questions[1]).toMatchObject({
+      id: 'wifi',
+      prompt: '小米 BE6500 的 Wi-Fi 7 / WPA3 混合加密要改吗？',
+      options: [
+        { value: 'apply', label: '按方案改并验证', recommended: true },
+        { value: 'close', label: '不改，关掉 TaskSpace 9' }
+      ]
+    });
+  });
+
   it('supports multi-question, multi-select, XML entities, CDATA, and deterministic fallback ids', () => {
     const output = `<agentdock-ask-user-question title="发布确认 &amp; 选项">
   <description>请确认以下 2 项配置</description>
@@ -218,7 +256,10 @@ describe('ask-user-question XML protocol', () => {
 
     expect(summarizeAskUserQuestionAnswer(payload)).toContain('SQLite');
     expect(extractAskUserQuestionAnswerSearchText(payload)).toContain('飞书');
-    expect(buildAskUserQuestionPromptGuidance()).toContain(`<${ASK_USER_QUESTION_XML_TAG}`);
+    const guidance = buildAskUserQuestionPromptGuidance();
+    expect(guidance).toContain(`<${ASK_USER_QUESTION_XML_TAG}`);
+    expect(guidance).toContain('</prompt>');
+    expect(guidance).toContain('不要用 HTML 的 </p>');
   });
 
   it('supports source="assistant" with responderName and responderSessionId', () => {

@@ -9,6 +9,7 @@ import {
   agentDockGroupToolsCommand,
   larkAgentSessionBinding,
   loadOrCreateGroupToolsSigningSecret,
+  type LarkAgentToolsOptions,
   type LarkGroupToolClient
 } from './agent-tools.js';
 import { LarkServiceError, type LarkChatMessage } from './service.js';
@@ -45,7 +46,11 @@ function fakeClient(overrides: Partial<LarkGroupToolClient> = {}): LarkGroupTool
   };
 }
 
-async function setup(clients: Record<string, LarkGroupToolClient>, groupToolsCommand?: string) {
+async function setup(
+  clients: Record<string, LarkGroupToolClient>,
+  groupToolsCommand?: string,
+  extraOptions: Partial<LarkAgentToolsOptions> = {}
+) {
   const repos = createRepositories(':memory:'); repositories.push(repos);
   const activeSession = session();
   await repos.sessions.save(activeSession);
@@ -59,7 +64,8 @@ async function setup(clients: Record<string, LarkGroupToolClient>, groupToolsCom
   const tools = new LarkAgentToolsService(capabilities, repos.config, {
     pollIntervalMs: 50,
     ...(groupToolsCommand ? { groupToolsCommand } : {}),
-    clientFactory: config => clients[config.appId] ?? fakeClient()
+    clientFactory: config => clients[config.appId] ?? fakeClient(),
+    ...extraOptions
   });
   return { repos, activeSession, capabilities, tools, token: environment.agentdock_group_tools_token! };
 }
@@ -185,7 +191,8 @@ describe('Agent group collaboration domain service', () => {
     const { tools } = await setup({ cli_current: fakeClient() }, "'/usr/bin/node' '/app/cli.js'");
     const first = await tools.promptForSession(session(), '继续处理');
     expect(first).toContain("'/usr/bin/node' '/app/cli.js' group peers");
-    expect(first).toContain("group send '我已定位问题' --reply-to om_xxx --in-thread");
+    expect(first).toContain("group send '我已定位问题，正在修复' --reply-to om_xxx --in-thread");
+    expect(first).toContain("group send '已修复并验证通过' --reply-to om_xxx --in-thread --final");
     expect(first).toContain("group send '发布窗口已开启'");
 
     // 同一会话后续轮次只保留一行入口提醒，不重复整段工具说明。
@@ -258,6 +265,22 @@ describe('Agent group collaboration domain service', () => {
       content: { zh_cn: { title: '', content: [[{ tag: 'at', user_id: 'ou_peer', user_name: 'Peer Bot' }, { tag: 'text', text: '请检查' }]] } },
       idempotencyKey: 'handoff-1'
     });
+  });
+
+  it('records final=true only for explicit final group sends and rejects invalid final values (#42)', async () => {
+    const current = fakeClient();
+    const onGroupSent = vi.fn();
+    const { tools, token } = await setup({ cli_current: current }, undefined, { onGroupSent });
+
+    await expect(tools.send(token, { content: '进度：正在修复' })).resolves.toEqual({ messageId: 'om_sent', chatId: 'oc_group' });
+    expect(onGroupSent).toHaveBeenLastCalledWith(expect.not.objectContaining({ final: true }));
+    expect(onGroupSent.mock.lastCall?.[0]).toMatchObject({ chatId: 'oc_group', messageId: 'om_sent' });
+
+    await expect(tools.send(token, { content: '最终答案', final: true })).resolves.toEqual({ messageId: 'om_sent', chatId: 'oc_group' });
+    expect(onGroupSent.mock.lastCall?.[0]).toMatchObject({ chatId: 'oc_group', messageId: 'om_sent', final: true });
+
+    await expect(tools.send(token, { content: '坏标记', final: 'yes' as unknown as boolean }))
+      .rejects.toMatchObject({ code: 'INVALID_GROUP_FINAL', statusCode: 400 });
   });
 
   it('discovers and mentions a human member in the scoped group', async () => {

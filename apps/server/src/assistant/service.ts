@@ -224,6 +224,7 @@ export class AssistantService {
   private pendingSignals: AssistantSignal[] = [];
   private readonly recentSignals = new Map<string, number>();
   private readonly runningWatches = new Set<string>();
+  private readonly adoptingSessions = new Set<string>();
   private snapshotFull = true;
   private stopped = false;
 
@@ -1028,81 +1029,94 @@ export class AssistantService {
     if (isInternalSessionSource(session.source)) {
       throw new RuntimeError('CANNOT_ADOPT_INTERNAL_SESSION', '系统内部会话不支持小猫接管', 409);
     }
-    const existing = this.store.findTaskBySession(session.id);
-    if (existing) {
-      if (existing.state !== 'closed') {
-        throw new RuntimeError(
-          'SESSION_ALREADY_ADOPTED',
-          `该会话已由小猫接管（事项 ${existing.id}「${existing.title}」），不能重复接管`,
-          409
-        );
+    this.assertSessionNotAdopted(session.id);
+    if (this.adoptingSessions.has(session.id)) {
+      throw new RuntimeError('SESSION_ALREADY_ADOPTED', '该会话正在被小猫接管，请勿重复操作', 409);
+    }
+    this.adoptingSessions.add(session.id);
+    try {
+      const fallbackTitle = await this.resolveAdoptedSessionTitle(session);
+      const title = (input.title?.trim() || fallbackTitle).replace(/\s+/g, ' ').slice(0, 120);
+      const notes = input.notes?.trim() ?? '';
+      const doneWhen = (input.doneWhen ?? []).map(item => item.trim()).filter(Boolean);
+      const busy = ADOPT_BUSY_STATES.has(session.state) || await this.sessionHasPendingWork(session.id);
+      const initialState: AssistantTask['state'] = busy
+        ? 'running'
+        : (session.state === 'failed' || session.state === 'interrupted')
+          ? 'needs_user'
+          : 'review';
+      const stamp = now();
+
+      // await 结束后再同步复查一次 1:1 约束，确保不会落出重复绑定同一 sessionId 的便签。
+      this.assertSessionNotAdopted(session.id);
+
+      const task = this.store.createTask({
+        title,
+        notes,
+        doneWhen,
+        ...(input.expectMinutes === undefined ? {} : { expectMinutes: input.expectMinutes }),
+        state: initialState,
+        sessionId: session.id,
+        agentId: session.agentId,
+        ...(session.cwd ? { cwd: session.cwd } : {}),
+        ...(session.model ? { model: session.model } : {}),
+        ...(session.reasoningEffort ? { reasoningEffort: session.reasoningEffort } : {}),
+        plan: false,
+        adopted: true,
+        adoptedAt: stamp
+      });
+
+      if (!busy && (session.state === 'failed' || session.state === 'interrupted')) {
+        task.lastStopReason = session.state === 'failed'
+          ? (isTimeoutMessage(session.error) ? 'timeout' : 'failed')
+          : 'interrupted';
+        task.lastStoppedAt = session.updatedAt || stamp;
+        this.store.saveTask(task);
       }
-      if (!existing.adopted) {
-        throw new RuntimeError(
-          'SESSION_ALREADY_ADOPTED',
-          `该会话已是小猫派出的便签会话（事项 ${existing.id}「${existing.title}」，已关闭）；如需继续请使用 task append ${existing.id}`,
-          409
-        );
+
+      this.onTaskMutated?.(task);
+      const pendingInteraction = await this.getPendingTaskInteraction(task.id).catch(() => undefined);
+
+      const triggeredByMain = Boolean(input.from && input.from === mainId);
+      if (!triggeredByMain) {
+        const detail = await this.buildAdoptedSignalDetail(session, task, busy, pendingInteraction);
+        if (!this.stopped) {
+          this.signal('adopted', task.title, detail, task.id, session.id);
+        }
       }
+
+      return {
+        task,
+        session,
+        ...(pendingInteraction ? { pendingInteraction } : {})
+      };
+    } finally {
+      this.adoptingSessions.delete(session.id);
+    }
+  }
+
+  private assertSessionNotAdopted(sessionId: string): void {
+    const existing = this.store.findTaskBySession(sessionId);
+    if (!existing) return;
+    if (existing.state !== 'closed') {
       throw new RuntimeError(
         'SESSION_ALREADY_ADOPTED',
-        `该会话已关联便签（事项 ${existing.id}「${existing.title}」，已关闭）；如需续做请使用 task append ${existing.id}，如需重新纳编请先解除接管`,
+        `该会话已由小猫接管（事项 ${existing.id}「${existing.title}」），不能重复接管`,
         409
       );
     }
-
-    const fallbackTitle = await this.resolveAdoptedSessionTitle(session);
-    const title = (input.title?.trim() || fallbackTitle).replace(/\s+/g, ' ').slice(0, 120);
-    const notes = input.notes?.trim() ?? '';
-    const doneWhen = (input.doneWhen ?? []).map(item => item.trim()).filter(Boolean);
-    const busy = ADOPT_BUSY_STATES.has(session.state) || await this.sessionHasPendingWork(session.id);
-    const initialState: AssistantTask['state'] = busy
-      ? 'running'
-      : (session.state === 'failed' || session.state === 'interrupted')
-        ? 'needs_user'
-        : 'review';
-    const stamp = now();
-
-    const task = this.store.createTask({
-      title,
-      notes,
-      doneWhen,
-      ...(input.expectMinutes === undefined ? {} : { expectMinutes: input.expectMinutes }),
-      state: initialState,
-      sessionId: session.id,
-      agentId: session.agentId,
-      ...(session.cwd ? { cwd: session.cwd } : {}),
-      ...(session.model ? { model: session.model } : {}),
-      ...(session.reasoningEffort ? { reasoningEffort: session.reasoningEffort } : {}),
-      plan: false,
-      adopted: true,
-      adoptedAt: stamp
-    });
-
-    if (!busy && (session.state === 'failed' || session.state === 'interrupted')) {
-      task.lastStopReason = session.state === 'failed'
-        ? (isTimeoutMessage(session.error) ? 'timeout' : 'failed')
-        : 'interrupted';
-      task.lastStoppedAt = session.updatedAt || stamp;
-      this.store.saveTask(task);
+    if (!existing.adopted) {
+      throw new RuntimeError(
+        'SESSION_ALREADY_ADOPTED',
+        `该会话已是小猫派出的便签会话（事项 ${existing.id}「${existing.title}」，已关闭）；如需继续请使用 task append ${existing.id}`,
+        409
+      );
     }
-
-    this.onTaskMutated?.(task);
-    const pendingInteraction = await this.getPendingTaskInteraction(task.id).catch(() => undefined);
-
-    const triggeredByMain = Boolean(input.from && input.from === mainId);
-    if (!triggeredByMain) {
-      const detail = await this.buildAdoptedSignalDetail(session, task, busy, pendingInteraction);
-      if (!this.stopped) {
-        this.signal('adopted', task.title, detail, task.id, session.id);
-      }
-    }
-
-    return {
-      task,
-      session,
-      ...(pendingInteraction ? { pendingInteraction } : {})
-    };
+    throw new RuntimeError(
+      'SESSION_ALREADY_ADOPTED',
+      `该会话已关联便签（事项 ${existing.id}「${existing.title}」，已关闭）；如需续做请使用 task append ${existing.id}，如需重新纳编请先解除接管`,
+      409
+    );
   }
 
   /**
@@ -1537,18 +1551,22 @@ export class AssistantService {
     this.runningWatches.add(watch.id);
     try {
       const result = await runWatchCommand(watch);
+      const outcome = classifyWatchOutcome(result);
       watch.lastRunAt = now();
-      watch.lastExitCode = result.exitCode;
+      watch.lastExitCode = result.exitCode ?? undefined;
       watch.lastOutput = truncate(result.output, MAX_OUTPUT);
-      if (result.exitCode === 0) {
+      if (outcome.kind === 'matched') {
         watch.failCount = 0;
         watch.fireCount += 1;
         if (watch.mode === 'once') watch.state = 'fired';
         this.signal('needs_you', `watch：${watch.name}`, `条件满足${watch.lastOutput ? `：${watch.lastOutput}` : ''}`);
+      } else if (outcome.kind === 'miss') {
+        // 正常 exit 1 表示条件尚未满足（静默未命中）：重置连续失败计数且不唤醒主会话。
+        watch.failCount = 0;
       } else {
         watch.failCount += 1;
         if (watch.failCount >= 3) {
-          this.signal('needs_you', `watch：${watch.name}`, `脚本连续 ${watch.failCount} 次失败（退出码 ${result.exitCode}）${watch.lastOutput ? `：${watch.lastOutput}` : ''}`);
+          this.signal('needs_you', `watch：${watch.name}`, `脚本连续 ${watch.failCount} 次失败（${outcome.reason}）${watch.lastOutput ? `：${watch.lastOutput}` : ''}`);
         }
       }
       this.store.saveWatch(watch);
@@ -1715,7 +1733,7 @@ export function buildMainSystemPrompt(): string {
     '- 接管普通会话：`agent-dock session list --unadopted` 查未纳编普通会话；`agent-dock task adopt <会话ID> [--title "..." --notes "..." --done-when "..."]` 无损纳编进便签督办，不需要时 `agent-dock task release <任务ID>` 解除接管（接管/解绑属于编排，可直接执行）。',
     '- 取消：`agent-dock task cancel <任务ID> --reason "..."`；只在事项确实不该继续时用。',
     '- 侧边会话：`agent-dock session show <会话ID>` 读实际输出；`agent-dock session send <会话ID> "补充要求" --mode queue` 追加要求，紧急时 `--mode interrupt`。',
-    '- 监控：`agent-dock watch add --name "CI 绿了" --command "..." --every 5m`；脚本 exit 0 表示条件满足，适合等外部状态，不适合代替一次性排查。',
+    '- 监控：`agent-dock watch add --name "CI 绿了" --command "..." --every 5m`；脚本 exit 0 表示条件满足，exit 1 表示静默未命中，exit >= 2 / 超时 / 异常终止计为执行失败（连续 3 次告警），适合等外部状态，不适合代替一次性排查。',
     '- 通知：`agent-dock notify "..." --ask` 仅用于需要主动跨端推一条额外强提醒、或当前不在交互卡片回复流内时的补充通知；紧急通知加 `--urgent`（系统轮次里也放行）。需要用户多选一、拍板或确认时优先在回复最末尾用原生交互卡片。',
     '- 草稿：`agent-dock draft create --channel github_comment|lark_reply --target "..." --body-file <文件>` 先写草稿，用户确认后用 `agent-dock draft send <草稿ID>` 发送。',
     '- 状态：`agent-dock status --json` 只用于回答 daemon 是否在运行；不要把它当作任务进度查询或派活前的调研。',
@@ -1963,40 +1981,99 @@ function parseGithubTarget(value: string): { owner: string; repo: string; number
   return { owner: match[1]!, repo: match[2]!, number: Number(match[3]) };
 }
 
-async function runWatchCommand(watch: WatchRecord): Promise<{ exitCode: number; output: string }> {
+export interface WatchCommandResult {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  spawnError?: string;
+  output: string;
+}
+
+export type WatchOutcome =
+  | { kind: 'matched' }
+  | { kind: 'miss' }
+  | { kind: 'failed'; reason: string };
+
+/**
+ * 独立于退出码保留超时、信号与启动错误语义：
+ * - 超时（即便脚本捕获 SIGTERM 后主动 exit 0 / exit 1）、启动错误或信号终止一律算真实失败；
+ * - 正常 exit 0 算条件满足；
+ * - 正常 exit 1 算静默未命中（重置连续失败计数且不告警）；
+ * - 其余非零退出码（exit >= 2 等）算真实执行失败。
+ */
+export function classifyWatchOutcome(result: Pick<WatchCommandResult, 'exitCode' | 'signal' | 'timedOut' | 'spawnError'>): WatchOutcome {
+  if (result.timedOut) {
+    if (result.exitCode !== null) return { kind: 'failed', reason: `执行超时，退出码 ${result.exitCode}` };
+    if (result.signal) return { kind: 'failed', reason: `执行超时，信号 ${result.signal}` };
+    return { kind: 'failed', reason: '执行超时' };
+  }
+  if (result.spawnError) {
+    return { kind: 'failed', reason: `进程启动失败：${result.spawnError}` };
+  }
+  if (result.signal) {
+    return { kind: 'failed', reason: `信号终止 ${result.signal}` };
+  }
+  if (result.exitCode === 0) return { kind: 'matched' };
+  if (result.exitCode === 1) return { kind: 'miss' };
+  return { kind: 'failed', reason: `退出码 ${result.exitCode ?? '未知'}` };
+}
+
+async function runWatchCommand(watch: WatchRecord): Promise<WatchCommandResult> {
   const shell = resolveLoginShell();
   return await new Promise(resolve => {
-    const child = spawn(shell.file, [...shell.args, '-c', watch.command], {
-      cwd: watch.cwd ?? process.cwd(),
-      env: { ...process.env, agentdock_watch_id: watch.id, agentdock_session_id: watch.ownerSessionId },
-      detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(shell.file, [...shell.args, '-c', watch.command], {
+        cwd: watch.cwd ?? process.cwd(),
+        env: { ...process.env, agentdock_watch_id: watch.id, agentdock_session_id: watch.ownerSessionId },
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      resolve({ exitCode: null, signal: null, timedOut: false, spawnError: message, output: truncate(message, MAX_OUTPUT) });
+      return;
+    }
     let output = '';
     let settled = false;
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const append = (chunk: Buffer) => { output = truncate(output + chunk.toString('utf8'), MAX_OUTPUT); };
     child.stdout?.on('data', append);
     child.stderr?.on('data', append);
     const timer = setTimeout(() => {
+      timedOut = true;
       try {
         if (child.pid) process.kill(-child.pid, 'SIGTERM');
         else child.kill('SIGTERM');
       } catch { /* already exited */ }
-      setTimeout(() => {
+      killTimer = setTimeout(() => {
         try {
           if (child.pid) process.kill(-child.pid, 'SIGKILL');
           else child.kill('SIGKILL');
         } catch { /* already exited */ }
-      }, 2_000).unref();
+      }, 2_000);
+      killTimer.unref();
     }, watch.timeoutSeconds * 1_000);
     timer.unref();
-    const finish = (exitCode: number) => {
+    const finish = (outcome: { exitCode: number | null; signal: NodeJS.Signals | null; spawnError?: string }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ exitCode, output: output.trim() });
+      if (killTimer) clearTimeout(killTimer);
+      resolve({
+        exitCode: outcome.exitCode,
+        signal: outcome.signal,
+        timedOut,
+        ...(outcome.spawnError ? { spawnError: outcome.spawnError } : {}),
+        output: output.trim()
+      });
     };
-    child.on('error', error => { append(Buffer.from(String(error))); finish(1); });
-    child.on('close', code => finish(code ?? 1));
+    child.on('error', error => {
+      const message = error instanceof Error ? error.message : String(error);
+      append(Buffer.from(message));
+      finish({ exitCode: null, signal: null, spawnError: message });
+    });
+    child.on('close', (code, signal) => finish({ exitCode: code, signal }));
   });
 }
