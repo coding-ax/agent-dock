@@ -123,7 +123,14 @@ jobs:
         working-directory: apps/desktop
         run: |
           pnpm prepare:runtime
+          # PowerShell does not abort on a native command's non-zero exit and
+          # the step-level exit check only sees the last command. Without this
+          # guard a failed runtime prep was followed by electron-builder, which
+          # silently skipped the missing extraResources and shipped app.asar
+          # alone.
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm exec electron-builder --config electron-builder.config.cjs --win --x64 --publish never
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Verify macOS signature
         if: matrix.target == 'mac'
