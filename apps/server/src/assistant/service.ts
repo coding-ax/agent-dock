@@ -224,6 +224,7 @@ export class AssistantService {
   private pendingSignals: AssistantSignal[] = [];
   private readonly recentSignals = new Map<string, number>();
   private readonly runningWatches = new Set<string>();
+  private readonly adoptingSessions = new Set<string>();
   private snapshotFull = true;
   private stopped = false;
 
@@ -1028,81 +1029,94 @@ export class AssistantService {
     if (isInternalSessionSource(session.source)) {
       throw new RuntimeError('CANNOT_ADOPT_INTERNAL_SESSION', '系统内部会话不支持小猫接管', 409);
     }
-    const existing = this.store.findTaskBySession(session.id);
-    if (existing) {
-      if (existing.state !== 'closed') {
-        throw new RuntimeError(
-          'SESSION_ALREADY_ADOPTED',
-          `该会话已由小猫接管（事项 ${existing.id}「${existing.title}」），不能重复接管`,
-          409
-        );
+    this.assertSessionNotAdopted(session.id);
+    if (this.adoptingSessions.has(session.id)) {
+      throw new RuntimeError('SESSION_ALREADY_ADOPTED', '该会话正在被小猫接管，请勿重复操作', 409);
+    }
+    this.adoptingSessions.add(session.id);
+    try {
+      const fallbackTitle = await this.resolveAdoptedSessionTitle(session);
+      const title = (input.title?.trim() || fallbackTitle).replace(/\s+/g, ' ').slice(0, 120);
+      const notes = input.notes?.trim() ?? '';
+      const doneWhen = (input.doneWhen ?? []).map(item => item.trim()).filter(Boolean);
+      const busy = ADOPT_BUSY_STATES.has(session.state) || await this.sessionHasPendingWork(session.id);
+      const initialState: AssistantTask['state'] = busy
+        ? 'running'
+        : (session.state === 'failed' || session.state === 'interrupted')
+          ? 'needs_user'
+          : 'review';
+      const stamp = now();
+
+      // await 结束后再同步复查一次 1:1 约束，确保不会落出重复绑定同一 sessionId 的便签。
+      this.assertSessionNotAdopted(session.id);
+
+      const task = this.store.createTask({
+        title,
+        notes,
+        doneWhen,
+        ...(input.expectMinutes === undefined ? {} : { expectMinutes: input.expectMinutes }),
+        state: initialState,
+        sessionId: session.id,
+        agentId: session.agentId,
+        ...(session.cwd ? { cwd: session.cwd } : {}),
+        ...(session.model ? { model: session.model } : {}),
+        ...(session.reasoningEffort ? { reasoningEffort: session.reasoningEffort } : {}),
+        plan: false,
+        adopted: true,
+        adoptedAt: stamp
+      });
+
+      if (!busy && (session.state === 'failed' || session.state === 'interrupted')) {
+        task.lastStopReason = session.state === 'failed'
+          ? (isTimeoutMessage(session.error) ? 'timeout' : 'failed')
+          : 'interrupted';
+        task.lastStoppedAt = session.updatedAt || stamp;
+        this.store.saveTask(task);
       }
-      if (!existing.adopted) {
-        throw new RuntimeError(
-          'SESSION_ALREADY_ADOPTED',
-          `该会话已是小猫派出的便签会话（事项 ${existing.id}「${existing.title}」，已关闭）；如需继续请使用 task append ${existing.id}`,
-          409
-        );
+
+      this.onTaskMutated?.(task);
+      const pendingInteraction = await this.getPendingTaskInteraction(task.id).catch(() => undefined);
+
+      const triggeredByMain = Boolean(input.from && input.from === mainId);
+      if (!triggeredByMain) {
+        const detail = await this.buildAdoptedSignalDetail(session, task, busy, pendingInteraction);
+        if (!this.stopped) {
+          this.signal('adopted', task.title, detail, task.id, session.id);
+        }
       }
+
+      return {
+        task,
+        session,
+        ...(pendingInteraction ? { pendingInteraction } : {})
+      };
+    } finally {
+      this.adoptingSessions.delete(session.id);
+    }
+  }
+
+  private assertSessionNotAdopted(sessionId: string): void {
+    const existing = this.store.findTaskBySession(sessionId);
+    if (!existing) return;
+    if (existing.state !== 'closed') {
       throw new RuntimeError(
         'SESSION_ALREADY_ADOPTED',
-        `该会话已关联便签（事项 ${existing.id}「${existing.title}」，已关闭）；如需续做请使用 task append ${existing.id}，如需重新纳编请先解除接管`,
+        `该会话已由小猫接管（事项 ${existing.id}「${existing.title}」），不能重复接管`,
         409
       );
     }
-
-    const fallbackTitle = await this.resolveAdoptedSessionTitle(session);
-    const title = (input.title?.trim() || fallbackTitle).replace(/\s+/g, ' ').slice(0, 120);
-    const notes = input.notes?.trim() ?? '';
-    const doneWhen = (input.doneWhen ?? []).map(item => item.trim()).filter(Boolean);
-    const busy = ADOPT_BUSY_STATES.has(session.state) || await this.sessionHasPendingWork(session.id);
-    const initialState: AssistantTask['state'] = busy
-      ? 'running'
-      : (session.state === 'failed' || session.state === 'interrupted')
-        ? 'needs_user'
-        : 'review';
-    const stamp = now();
-
-    const task = this.store.createTask({
-      title,
-      notes,
-      doneWhen,
-      ...(input.expectMinutes === undefined ? {} : { expectMinutes: input.expectMinutes }),
-      state: initialState,
-      sessionId: session.id,
-      agentId: session.agentId,
-      ...(session.cwd ? { cwd: session.cwd } : {}),
-      ...(session.model ? { model: session.model } : {}),
-      ...(session.reasoningEffort ? { reasoningEffort: session.reasoningEffort } : {}),
-      plan: false,
-      adopted: true,
-      adoptedAt: stamp
-    });
-
-    if (!busy && (session.state === 'failed' || session.state === 'interrupted')) {
-      task.lastStopReason = session.state === 'failed'
-        ? (isTimeoutMessage(session.error) ? 'timeout' : 'failed')
-        : 'interrupted';
-      task.lastStoppedAt = session.updatedAt || stamp;
-      this.store.saveTask(task);
+    if (!existing.adopted) {
+      throw new RuntimeError(
+        'SESSION_ALREADY_ADOPTED',
+        `该会话已是小猫派出的便签会话（事项 ${existing.id}「${existing.title}」，已关闭）；如需继续请使用 task append ${existing.id}`,
+        409
+      );
     }
-
-    this.onTaskMutated?.(task);
-    const pendingInteraction = await this.getPendingTaskInteraction(task.id).catch(() => undefined);
-
-    const triggeredByMain = Boolean(input.from && input.from === mainId);
-    if (!triggeredByMain) {
-      const detail = await this.buildAdoptedSignalDetail(session, task, busy, pendingInteraction);
-      if (!this.stopped) {
-        this.signal('adopted', task.title, detail, task.id, session.id);
-      }
-    }
-
-    return {
-      task,
-      session,
-      ...(pendingInteraction ? { pendingInteraction } : {})
-    };
+    throw new RuntimeError(
+      'SESSION_ALREADY_ADOPTED',
+      `该会话已关联便签（事项 ${existing.id}「${existing.title}」，已关闭）；如需续做请使用 task append ${existing.id}，如需重新纳编请先解除接管`,
+      409
+    );
   }
 
   /**
