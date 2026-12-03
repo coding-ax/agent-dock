@@ -400,7 +400,7 @@ export interface LarkCardInput {
 export interface LarkSendInput extends LarkCardInput { receiveId?: string; receiveIdType?: LarkReceiveIdType; chatId?: string }
 export interface LarkReplyInput extends LarkCardInput { messageId: string; replyInThread?: boolean }
 export interface LarkUpdateInput extends LarkCardInput { messageId: string }
-export interface LarkMessageResult { messageId: string; chatId?: string }
+export interface LarkMessageResult { messageId: string; chatId?: string; threadId?: string; rootId?: string }
 export interface LarkReactionResult { messageId: string; reactionId: string; emojiType: string }
 export interface LarkBotInfo { appName: string; openId: string; avatarUrl?: string; activateStatus?: number }
 export interface LarkIdentityResolutionCheck { verified: true; sampleOpenId: string; sampleName: string; sampleEmails: string[] }
@@ -1683,7 +1683,12 @@ export class LarkCardService {
     });
     const messageId = payload.data?.message_id;
     if (!messageId) throw new LarkServiceError('INVALID_LARK_RESPONSE', 'Lark send response did not include message_id', 502);
-    return { messageId, chatId: payload.data?.chat_id ?? chatId };
+    return {
+      messageId,
+      chatId: payload.data?.chat_id ?? chatId,
+      ...(payload.data?.thread_id ? { threadId: String(payload.data.thread_id) } : {}),
+      ...(payload.data?.root_id ? { rootId: String(payload.data.root_id) } : {})
+    };
   }
 
   async replyText(input: LarkReplyTextInput): Promise<LarkMessageResult> {
@@ -1700,7 +1705,12 @@ export class LarkCardService {
     });
     const replyId = payload.data?.message_id;
     if (!replyId) throw new LarkServiceError('INVALID_LARK_RESPONSE', 'Lark reply response did not include message_id', 502);
-    return { messageId: replyId, chatId: payload.data?.chat_id };
+    return {
+      messageId: replyId,
+      chatId: payload.data?.chat_id,
+      ...(payload.data?.thread_id ? { threadId: String(payload.data.thread_id) } : {}),
+      ...(payload.data?.root_id ? { rootId: String(payload.data.root_id) } : {})
+    };
   }
 
   async sendPost(input: { chatId: string; content: unknown; idempotencyKey?: string }): Promise<LarkMessageResult> {
@@ -1711,7 +1721,12 @@ export class LarkCardService {
     });
     const messageId = payload.data?.message_id;
     if (!messageId) throw new LarkServiceError('INVALID_LARK_RESPONSE', 'Lark send response did not include message_id', 502);
-    return { messageId, chatId: payload.data?.chat_id ?? chatId };
+    return {
+      messageId,
+      chatId: payload.data?.chat_id ?? chatId,
+      ...(payload.data?.thread_id ? { threadId: String(payload.data.thread_id) } : {}),
+      ...(payload.data?.root_id ? { rootId: String(payload.data.root_id) } : {})
+    };
   }
 
   async replyPost(input: { messageId: string; content: unknown; replyInThread?: boolean; idempotencyKey?: string }): Promise<LarkMessageResult> {
@@ -1725,7 +1740,12 @@ export class LarkCardService {
     });
     const replyId = payload.data?.message_id;
     if (!replyId) throw new LarkServiceError('INVALID_LARK_RESPONSE', 'Lark reply response did not include message_id', 502);
-    return { messageId: replyId, chatId: payload.data?.chat_id };
+    return {
+      messageId: replyId,
+      chatId: payload.data?.chat_id,
+      ...(payload.data?.thread_id ? { threadId: String(payload.data.thread_id) } : {}),
+      ...(payload.data?.root_id ? { rootId: String(payload.data.root_id) } : {})
+    };
   }
 
   /** 上传图片到飞书开放平台，返回 image_key。默认 image_type 为 message，建群头像等场景可传 avatar。 */
@@ -1763,7 +1783,12 @@ export class LarkCardService {
     });
     const messageId = payload.data?.message_id;
     if (!messageId) throw new LarkServiceError('INVALID_LARK_RESPONSE', 'Lark send response did not include message_id', 502);
-    return { messageId, chatId: payload.data?.chat_id ?? chatId };
+    return {
+      messageId,
+      chatId: payload.data?.chat_id ?? chatId,
+      ...(payload.data?.thread_id ? { threadId: String(payload.data.thread_id) } : {}),
+      ...(payload.data?.root_id ? { rootId: String(payload.data.root_id) } : {})
+    };
   }
 
   async replyImage(input: { messageId: string; imageKey: string; replyInThread?: boolean; idempotencyKey?: string }): Promise<LarkMessageResult> {
@@ -1777,7 +1802,12 @@ export class LarkCardService {
     });
     const replyId = payload.data?.message_id;
     if (!replyId) throw new LarkServiceError('INVALID_LARK_RESPONSE', 'Lark reply response did not include message_id', 502);
-    return { messageId: replyId, chatId: payload.data?.chat_id };
+    return {
+      messageId: replyId,
+      chatId: payload.data?.chat_id,
+      ...(payload.data?.thread_id ? { threadId: String(payload.data.thread_id) } : {}),
+      ...(payload.data?.root_id ? { rootId: String(payload.data.root_id) } : {})
+    };
   }
 
   async addReaction(messageId: string, emojiType: string): Promise<LarkReactionResult> {

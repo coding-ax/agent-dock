@@ -84,6 +84,8 @@ export interface AgentGroupCliOptions {
   replyTo?: string;
   inThread?: boolean;
   idempotencyKey?: string;
+  final?: boolean;
+  deliverable?: boolean;
 }
 
 export interface UpdateCliOptions {
@@ -550,16 +552,19 @@ Examples:
     .argument('<message-id>', 'om_* message ID to fetch')
     .action((messageId) => handlers.groupMessage?.(messageId));
   group.command('send')
-    .description('Send a new group message or reply to an existing message/thread')
+    .description('Send a new group message or reply to an existing message/thread; use --final only for the turn final answer')
     .argument('<content>', 'Message content')
     .option('--to <target>', 'Mention a discovered Agent or human member by ID or name')
     .option('--reply-to <message-id>', 'Reply to a message in this group')
     .option('--in-thread', 'Place the reply in the topic/thread; requires --reply-to with an om_* message ID')
     .option('--idempotency-key <key>', 'Stable retry key (up to 50 characters)')
+    .option('--final', 'Mark this message as the final answer for the current turn (progress messages must omit it)')
+    .option('--deliverable', 'Alias of --final')
     .action((content, options) => handlers.groupSend?.(content, options))
     .addHelpText('after', `
 Examples:
-  $ agent-dock group send "我已定位问题" --reply-to om_xxx --in-thread
+  $ agent-dock group send "已定位，正在修复" --reply-to om_xxx --in-thread            # progress: no --final
+  $ agent-dock group send "已修复并验证通过" --reply-to om_xxx --in-thread --final    # final answer
   $ agent-dock group send "请检查接口" --to cli_peer --reply-to om_xxx --in-thread
   $ agent-dock group send "发布窗口已开启"
   $ agent-dock group send "运行结果：<img src=\\"/abs/path/1.png\\"/>"  # 文本中混排图片
@@ -572,7 +577,12 @@ Content tags:
 
 Routing guidance:
   Continue a discussion or answer a question with --reply-to ... --in-thread.
-  Start an independent announcement or task without --reply-to/--in-thread.`);
+  Start an independent announcement or task without --reply-to/--in-thread.
+
+Final delivery:
+  Only add --final (or its alias --deliverable) to the message that contains this turn's final answer.
+  A --final message in the bound chat/topic/thread suppresses the automatic sync to avoid duplicates.
+  Progress/status messages must omit --final so the final answer still gets synced.`);
   group.command('wait')
     .description('Wait briefly for new messages after a cursor')
     .requiredOption('--after <cursor>', 'Cursor returned by messages or wait')

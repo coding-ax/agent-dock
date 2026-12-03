@@ -188,11 +188,15 @@ describe('AgentDock CLI', () => {
     await createCliProgram('0.0.6', { groupMembers }).parseAsync(['node', 'agent-dock', 'group', 'members']);
     await createCliProgram('0.0.6', { groupMessages }).parseAsync(['node', 'agent-dock', 'group', 'messages', '--after', 'cursor-1', '--limit', '8']);
     await createCliProgram('0.0.6', { groupSend }).parseAsync(['node', 'agent-dock', 'group', 'send', '请检查', '--to', 'cli_peer', '--reply-to', 'om_parent', '--in-thread', '--idempotency-key', 'handoff-1']);
+    await createCliProgram('0.0.6', { groupSend }).parseAsync(['node', 'agent-dock', 'group', 'send', '最终答案', '--reply-to', 'om_parent', '--in-thread', '--final']);
+    await createCliProgram('0.0.6', { groupSend }).parseAsync(['node', 'agent-dock', 'group', 'send', '最终答案别名', '--reply-to', 'om_parent', '--in-thread', '--deliverable']);
     await createCliProgram('0.0.6', { groupWait }).parseAsync(['node', 'agent-dock', 'group', 'wait', '--after', 'cursor-2', '--timeout-ms', '30000']);
     expect(groupPeers).toHaveBeenCalledOnce();
     expect(groupMembers).toHaveBeenCalledOnce();
     expect(groupMessages).toHaveBeenCalledWith(expect.objectContaining({ after: 'cursor-1', limit: '8' }));
     expect(groupSend).toHaveBeenCalledWith('请检查', expect.objectContaining({ to: 'cli_peer', replyTo: 'om_parent', inThread: true, idempotencyKey: 'handoff-1' }));
+    expect(groupSend).toHaveBeenCalledWith('最终答案', expect.objectContaining({ replyTo: 'om_parent', inThread: true, final: true }));
+    expect(groupSend).toHaveBeenCalledWith('最终答案别名', expect.objectContaining({ replyTo: 'om_parent', inThread: true, deliverable: true }));
     expect(groupWait).toHaveBeenCalledWith(expect.objectContaining({ after: 'cursor-2', timeoutMs: '30000' }));
   });
 

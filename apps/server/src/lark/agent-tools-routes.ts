@@ -17,6 +17,7 @@ interface GroupSendBody {
   replyTo?: string;
   inThread?: boolean;
   idempotencyKey?: string;
+  final?: boolean;
 }
 
 interface GroupReplyModeBody {

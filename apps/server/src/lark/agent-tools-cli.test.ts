@@ -24,7 +24,7 @@ describe('Agent group tool CLI client', () => {
 
   it('calls the scoped endpoint without reading or transmitting Lark credentials', async () => {
     const fetcher = vi.fn(async () => response({ chatId: 'oc_group', messages: [] }));
-    await runGroupSend('请检查', { to: 'cli_peer', replyTo: 'om_parent', inThread: true, idempotencyKey: 'handoff-1' }, {
+    await runGroupSend('请检查', { to: 'cli_peer', replyTo: 'om_parent', inThread: true, idempotencyKey: 'handoff-1', final: true }, {
       env: {
         agentdock_group_tools_url: 'http://127.0.0.1:4310/api/lark/agent-tools',
         agentdock_group_tools_token: 'capability-token',
@@ -35,14 +35,26 @@ describe('Agent group tool CLI client', () => {
     expect(fetcher).toHaveBeenCalledWith('http://127.0.0.1:4310/api/lark/agent-tools/send', expect.objectContaining({ method: 'POST' }));
     const request = fetcher.mock.calls[0]!;
     expect(new Headers(request[1]?.headers).get('authorization')).toBe('Bearer capability-token');
-    expect(JSON.parse(String(request[1]?.body))).toEqual({ content: '请检查', to: 'cli_peer', replyTo: 'om_parent', inThread: true, idempotencyKey: 'handoff-1' });
+    expect(JSON.parse(String(request[1]?.body))).toEqual({ content: '请检查', to: 'cli_peer', replyTo: 'om_parent', inThread: true, idempotencyKey: 'handoff-1', final: true });
     expect(JSON.stringify(request)).not.toContain('must-not-leak');
+  });
+
+  it('maps the --deliverable alias to the final flag', async () => {
+    const fetcher = vi.fn(async () => response({ messageId: 'om_final', chatId: 'oc_group' }));
+    await runGroupSend('最终答案', { replyTo: 'om_parent', inThread: true, deliverable: true }, {
+      env: {
+        agentdock_group_tools_url: 'http://127.0.0.1:4310/api/lark/agent-tools',
+        agentdock_group_tools_token: 'fixtureTokenAbc123'
+      },
+      fetcher: fetcher as typeof fetch
+    });
+    expect(JSON.parse(String(fetcher.mock.calls[0]![1]?.body))).toMatchObject({ content: '最终答案', final: true });
   });
 
   it('discovers human members through the same scoped capability', async () => {
     const fetcher = vi.fn(async () => response({ chatId: 'oc_group', members: [{ name: '小王', openId: 'ou_human' }] }));
     await runGroupMembers({
-      env: { agentdock_group_tools_url: 'http://127.0.0.1:4310/api/lark/agent-tools', agentdock_group_tools_token: 'capability-token' },
+      env: { agentdock_group_tools_url: 'http://127.0.0.1:4310/api/lark/agent-tools', agentdock_group_tools_token: 'fixtureTokenAbc123' },
       fetcher: fetcher as typeof fetch
     });
     expect(fetcher).toHaveBeenCalledWith('http://127.0.0.1:4310/api/lark/agent-tools/members', expect.any(Object));

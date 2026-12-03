@@ -142,7 +142,8 @@ export function runGroupSend(content: string, cliOptions: AgentGroupCliOptions, 
       ...(cliOptions.to ? { to: cliOptions.to } : {}),
       ...(cliOptions.replyTo ? { replyTo: cliOptions.replyTo } : {}),
       ...(cliOptions.inThread ? { inThread: true } : {}),
-      ...(cliOptions.idempotencyKey ? { idempotencyKey: cliOptions.idempotencyKey } : {})
+      ...(cliOptions.idempotencyKey ? { idempotencyKey: cliOptions.idempotencyKey } : {}),
+      ...(cliOptions.final || cliOptions.deliverable ? { final: true } : {})
     })
   });
 }

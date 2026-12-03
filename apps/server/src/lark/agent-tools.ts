@@ -186,6 +186,12 @@ export interface LarkGroupSendNotification {
   chatId: string;
   messageId: string;
   timestamp: number;
+  /** 本条消息是否被调用方显式标记为最终回答；默认 false。 */
+  final?: boolean;
+  replyTo?: string;
+  inThread?: boolean;
+  threadId?: string;
+  rootId?: string;
 }
 
 export interface LarkAgentToolsOptions {
@@ -675,12 +681,15 @@ export class LarkAgentToolsService {
     }
   }
 
-  async send(token: string | undefined, input: { content?: string; to?: string; replyTo?: string; inThread?: boolean; idempotencyKey?: string }) {
+  async send(token: string | undefined, input: { content?: string; to?: string; replyTo?: string; inThread?: boolean; idempotencyKey?: string; final?: boolean }) {
     const context = await this.context(token);
     if (!context.config.groupToolsAllowSend) throw new AgentGroupToolError('GROUP_TOOL_SEND_DISABLED', '当前飞书机器人的群协作发送能力已被管理员关闭。', 403);
     const content = input.content?.trim();
     if (!content) throw new AgentGroupToolError('INVALID_GROUP_MESSAGE', 'content 不能为空。', 400);
     if (content.length > 20_000) throw new AgentGroupToolError('INVALID_GROUP_MESSAGE', 'content 不能超过 20000 个字符。', 400);
+    if (input.final !== undefined && typeof input.final !== 'boolean') {
+      throw new AgentGroupToolError('INVALID_GROUP_FINAL', 'final 必须是布尔值；只有承载本轮最终回答的消息才传 true。', 400);
+    }
     const idempotencyKey = input.idempotencyKey?.trim() || `agentdock-${randomUUID()}`;
     if (idempotencyKey.length > 50) throw new AgentGroupToolError('INVALID_IDEMPOTENCY_KEY', 'idempotencyKey 不能超过 50 个字符。', 400);
     if (input.inThread && !input.replyTo?.trim()) {
@@ -728,20 +737,29 @@ export class LarkAgentToolsService {
     // 校验图片引用可读：逐个解析来源，尽早给出可操作的错误（相对路径基于服务工作区）。
     const images = await Promise.all(imgTags.map(tag => this.resolveImageBytes(tag.src, context.config.workspace, tag.src)));
 
-    // 校验回复目标归属（任何 msgType 都要用）。
+    // 校验回复目标归属（任何 msgType 都要用），同时保留原消息话题作用域供同轮去重匹配。
     const replyTo = input.replyTo?.trim();
+    let replyTarget: LarkChatMessage | undefined;
     if (replyTo) {
       const original = await this.authorized(context, 'reply', () => context.client.getMessage(replyTo));
       if (original.chatId !== context.chatId) throw new AgentGroupToolError('GROUP_REPLY_OUT_OF_SCOPE', 'replyTo 不属于当前飞书群，已拒绝跨群回复。', 403);
+      replyTarget = original;
     }
     const deliver = async (send: () => Promise<LarkMessageResult>, action: 'send' | 'reply') => {
       const result = await this.authorized(context, action, send);
+      const threadId = result.threadId?.trim() || (input.inThread ? replyTarget?.threadId?.trim() : undefined) || undefined;
+      const rootId = result.rootId?.trim() || (input.inThread ? (replyTarget?.rootId?.trim() || replyTo) : undefined) || undefined;
       this.options.onGroupSent?.({
         sessionId: context.sessionId,
         appId: context.appId,
         chatId: context.chatId,
         messageId: result.messageId,
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        ...(input.final === true ? { final: true } : {}),
+        ...(replyTo ? { replyTo } : {}),
+        ...(input.inThread ? { inThread: true } : {}),
+        ...(threadId ? { threadId } : {}),
+        ...(rootId ? { rootId } : {})
       });
       return result;
     };
@@ -821,7 +839,7 @@ ${allowSend ? '当前会话可读取和发送' : '当前会话可只读访问'}�
 - ${command} group messages --limit 20 [--after <cursor>]
 - ${command} group message <om_* message_id>
 - ${command} group wait --after <cursor> [--timeout-ms 15000]
-${allowSend ? `- ${command} group send <内容> [--to <Agent/成员名称、appId 或 openId>] [--reply-to <message_id> [--in-thread]] [--idempotency-key <key>]` : '- 当前机器人配置为只读：不要调用 group send。'}
+${allowSend ? `- ${command} group send <内容> [--to <Agent/成员名称、appId 或 openId>] [--reply-to <message_id> [--in-thread]] [--idempotency-key <key>] [--final]` : '- 当前机器人配置为只读：不要调用 group send。'}
 - ${command} group reply-mode --mode <thread|direct>：指定本次最终结果卡片的回复方式（thread=话题内回复，direct=群聊直接回复）；不指定时按消息上下文默认决定。
 - （仅群聊）${command} group peers / members / bots：发现群内可协作 Agent 与人类成员。
 
@@ -829,8 +847,9 @@ ${allowSend ? `- ${command} group send <内容> [--to <Agent/成员名称、appI
 - messages 返回的消息列表中，合并转发（merge_forward）消息只显示占位提示和 message_id，不会自动展开。如需查看转发的具体内容，请调用 ${command} group message <message_id> 按 message_id 拉取。
 - ${allowSend ? `需要其他 Agent 协助时先调用 peers 或 bots；返回的机器人中，带 agentId 字段的是本 AgentDock 实例管理的可协作 Agent，不带 agentId 的是群内其他机器人。需要 @群内人类用户时先调用 members。再用 send --to 明确目标；名称重名时使用 openId（ou_ 开头），不要臆测。openId 是唯一能生效的 @ 目标：cli_ 开头的 appId 只能用于识别机器人，不能用于 @（飞书不接受 appId 作为 at 目标），传它会被拒绝并提示改用 openId。
 - 发送前先判断消息归属：延续某条提问、回答某个话题或补充该话题结论时，使用 send --reply-to <该消息的 om_* messageId> --in-thread；独立公告、新任务或不应归入原讨论的内容，使用 send 且不要传 --reply-to/--in-thread。不要因为“能回复”就机械回复，也不要把 omt_* threadId 当作 reply-to。
+- final 标记：只有承载**本轮最终回答**的那条消息才传 --final（别名 --deliverable）。进度、状态、排查中间结论、交接请求都不要传；系统只在同 chat + 同话题/回复作用域内看到 final 消息时才跳过后续自动同步，未标记的消息不会阻止最终回答送达。
 - send 支持图片：在内容里用 <img src="..."/>（也认 <image>）即可。src 可以是本地文件绝对路径、相对服务工作区的路径、http(s) 图片 URL，或 data:image/png;base64,... 数据 URI。条消息内可同时写文字与多张 <img>（自动混排）；如果整条内容只有一张 <img>，会单独作为一张图片消息发送。
-- 示例：回复当前话题：${command} group send '我已定位问题' --reply-to om_xxx --in-thread；另起消息：${command} group send '发布窗口已开启'。${turnSyncEnabled ? '\n- 绑定群全轮次同步已开启：系统督办、网页对话、定时任务等非飞书触发轮次会自动同步回原绑定位置（绑定到飞书话题的会话会自动回复回原话题，无话题范围的普通群/托管群绑定同步至群主线程），正常汇报无需再手动调用 group send 重复发送同一份摘要（需要 @ 成员或发送图片时再调用 group send，服务端会自动去重）。' : ''}` : '可以发现和读取同群 Agent 与成员，但不得尝试发送、回复或 @交接。'}
+- 示例：进度：${command} group send '我已定位问题，正在修复' --reply-to om_xxx --in-thread；最终回答：${command} group send '已修复并验证通过' --reply-to om_xxx --in-thread --final；另起消息：${command} group send '发布窗口已开启'。${turnSyncEnabled ? '\n- 绑定群全轮次同步已开启：系统督办、网页对话、定时任务等非飞书触发轮次会自动同步回原绑定位置（绑定到飞书话题的会话会自动回复回原话题，无话题范围的普通群/托管群绑定同步至群主线程）。正常汇报无需手动 group send；只有需要 @ 成员/发送图片、或确实想用群消息替代最终同步时，才用 group send 并给最终回答加 --final。进度消息不要加 --final，否则最终回答会被误判为已送达而不再同步。' : ''}` : '可以发现和读取同群 Agent 与成员，但不得尝试发送、回复或 @交接。'}
 - messages/wait 返回 cursor；调用 wait 前必须先拿到 cursor，后续继续传给 --after，避免重复处理历史消息；peers.securityLimited=true 表示发现结果不完整，应明确告知用户。不要无目的地无限轮询。
 - 在话题（thread）内时，messages/wait 只返回当前话题的消息，不会混入群里其他话题；普通群聊（无 thread）则返回整个群的消息。
 - 工具若返回 GROUP_TOOL_AUTHORIZATION_REQUIRED，立即停止该工具操作，把 instruction 和 authorizationUrl 明确告知用户。bot 权限必须由管理员在飞书开放平台开通并发布版本；不要运行 lark-cli auth login，也不要索要 App Secret 或访问令牌。

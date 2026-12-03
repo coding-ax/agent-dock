@@ -48,17 +48,17 @@ const SOURCE_OPTIONS: readonly LarkTurnSyncSourceOption[] = [
 const TARGET_COPY: Record<LarkTurnSyncTargetKind, { title: string; description: string; footer: string }> = {
   settings: {
     get title() { return bi("同步非飞书触发轮次到飞书", "Sync Non-Lark Turns to Lark"); },
-    get description() { return bi("实时将托管群、普通飞书群聊与飞书私聊绑定会话中的非飞书轮次同步回对应飞书（群聊直发主线程，私聊直发对话）；同轮已通过 group send 主动发过消息时自动跳过，避免双倍刷屏。", "Mirrors non-Lark turns into bound Lark groups or DMs in real time, auto-deduplicating turns that already sent via group send."); },
+    get description() { return bi("实时将托管群、普通飞书群聊与飞书私聊绑定会话中的非飞书轮次同步回对应飞书（群聊直发主线程，私聊直发对话）；仅当同轮已通过 group send --final 发送最终回答时自动跳过，进度消息不会阻止最终回答同步。", "Mirrors non-Lark turns into bound Lark groups or DMs in real time, auto-deduplicating only turns that already sent their final answer via group send --final."); },
     get footer() { return bi("复用机器人既有 Trace 卡片 / 静默回复策略；群聊始终直发主线程不建话题，私聊直发对话，并自动屏蔽机器人自激循环。", "Reuses the bot's Trace card / Quiet Reply policy and prevents self-trigger loops."); }
   },
   handover: {
     get title() { return bi("同步非飞书触发轮次到当前托管群", "Sync Non-Lark Turns to This Hosted Group"); },
-    get description() { return bi("实时将当前会话的非飞书轮次直发至托管群主线程；同轮已通过 group send 主动发过群消息时自动跳过，避免双倍刷屏。", "Mirrors non-Lark turns into this hosted group's main thread with automatic deduplication."); },
+    get description() { return bi("实时将当前会话的非飞书轮次直发至托管群主线程；仅当同轮已通过 group send --final 发送最终回答时自动跳过，进度消息不会阻止最终回答同步。", "Mirrors non-Lark turns into this hosted group's main thread, deduplicating only an explicit group send --final final answer."); },
     get footer() { return bi("复用机器人既有 Trace 卡片 / 静默回复策略；始终直发群主线程不建话题，并自动屏蔽机器人自激循环。", "Reuses the bot's Trace card / Quiet Reply settings and prevents self-trigger loops."); }
   },
   'lark-group': {
     get title() { return bi("同步非飞书触发轮次到当前飞书群", "Sync Non-Lark Turns to This Lark Group"); },
-    get description() { return bi("实时将网页对话、定时任务等非飞书轮次直发至原飞书群主线程；同轮已通过 group send 主动发过群消息时自动跳过，避免双倍刷屏。", "Mirrors Web chats and schedules into this Lark group's main thread with deduplication."); },
+    get description() { return bi("实时将网页对话、定时任务等非飞书轮次直发至原飞书群主线程；仅当同轮已通过 group send --final 发送最终回答时自动跳过，进度消息不会阻止最终回答同步。", "Mirrors Web chats and schedules into this Lark group's main thread, deduplicating only an explicit group send --final final answer."); },
     get footer() { return bi("复用机器人既有 Trace 卡片 / 静默回复策略；始终直发群主线程不建话题，并自动屏蔽机器人自激循环。", "Reuses the bot's Trace card / Quiet Reply settings and prevents self-trigger loops."); }
   },
   'lark-p2p': {
