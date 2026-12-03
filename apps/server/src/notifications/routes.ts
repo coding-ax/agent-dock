@@ -9,6 +9,7 @@
  */
 import type { FastifyInstance } from 'fastify';
 import { RuntimeError } from '@agent-dock/agent-dock-shared';
+import { openSseStream } from '../sse-stream.js';
 import type { VerifiedWebToken } from '../web-access.js';
 import type { NotificationService, TestNotificationInput } from './service.js';
 
@@ -53,27 +54,13 @@ export function registerNotificationRoutes(
   app.get('/api/notifications/stream', async (request, reply) => {
     const claim = (request as unknown as { webClaim?: VerifiedWebToken | null }).webClaim;
     const scopedSessionId = claim?.kind === 'session' ? claim.sessionId : undefined;
-    reply.hijack();
-    streams.add(reply.raw);
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no'
-    });
-    reply.raw.write(': connected\n\n');
+    const stream = openSseStream({ request, reply, streams });
+    if (stream.isClosed()) return;
     const unsubscribe = service.subscribe(payload => {
-      if (request.raw.destroyed) return;
+      if (stream.isClosed()) return;
       if (scopedSessionId && payload.sessionId !== scopedSessionId) return;
-      reply.raw.write(`id: ${payload.id}\nevent: notification\ndata: ${JSON.stringify(payload)}\n\n`);
+      stream.write(`id: ${payload.id}\nevent: notification\ndata: ${JSON.stringify(payload)}\n\n`);
     });
-    const heartbeat = setInterval(() => {
-      if (!request.raw.destroyed) reply.raw.write(': heartbeat\n\n');
-    }, 15_000);
-    request.raw.once('close', () => {
-      clearInterval(heartbeat);
-      unsubscribe();
-      streams.delete(reply.raw);
-    });
+    stream.onClose(unsubscribe);
   });
 }

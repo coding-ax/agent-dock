@@ -1,5 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { BoardActor, BoardColumnColor, BoardColumnRule, BoardDensity, BoardDropAction, BoardEntityKind, BoardFilter, BoardTemplate, BoardViewMode } from '@agent-dock/agent-dock-shared';
+import { openSseStream } from '../sse-stream.js';
 import type { BoardService } from './service.js';
 
 function actorOf(raw?: unknown): BoardActor {
@@ -19,40 +20,25 @@ export function registerBoardRoutes(
     const afterSeq = rawAfter !== undefined && Number.isFinite(Number(rawAfter)) ? Math.max(0, Math.floor(Number(rawAfter))) : undefined;
     const filterBoardId = request.query.boardId?.trim() || undefined;
 
-    reply.hijack();
-    streams.add(reply.raw);
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no'
-    });
-    reply.raw.write(': connected\n\n');
+    const stream = openSseStream({ request, reply, streams });
+    if (stream.isClosed()) return;
 
     if (afterSeq !== undefined) {
       const backlog = boards.listEventsSince(afterSeq, filterBoardId, 100);
       for (const evt of backlog) {
-        if (request.raw.destroyed) break;
-        reply.raw.write(`id: ${evt.seq}\nevent: ${evt.eventType}\ndata: ${JSON.stringify({ seq: evt.seq, boardId: evt.boardId, actor: evt.actor, ...(evt.clientMutationId ? { clientMutationId: evt.clientMutationId } : {}), ...evt.payload, createdAt: evt.createdAt })}\n\n`);
+        if (stream.isClosed()) break;
+        stream.write(`id: ${evt.seq}\nevent: ${evt.eventType}\ndata: ${JSON.stringify({ seq: evt.seq, boardId: evt.boardId, actor: evt.actor, ...(evt.clientMutationId ? { clientMutationId: evt.clientMutationId } : {}), ...evt.payload, createdAt: evt.createdAt })}\n\n`);
       }
     }
 
+    if (stream.isClosed()) return;
     const unsubscribe = boards.hub.subscribe(message => {
-      if (request.raw.destroyed) return;
+      if (stream.isClosed()) return;
       if (filterBoardId && message.data.boardId && message.data.boardId !== filterBoardId) return;
       const idLine = message.id ? `id: ${message.id}\n` : '';
-      reply.raw.write(`${idLine}event: ${message.event}\ndata: ${JSON.stringify(message.data)}\n\n`);
+      stream.write(`${idLine}event: ${message.event}\ndata: ${JSON.stringify(message.data)}\n\n`);
     });
-
-    const heartbeat = setInterval(() => {
-      if (!request.raw.destroyed) reply.raw.write(': heartbeat\n\n');
-    }, 15_000);
-
-    request.raw.once('close', () => {
-      clearInterval(heartbeat);
-      unsubscribe();
-      streams.delete(reply.raw);
-    });
+    stream.onClose(unsubscribe);
   });
 
   // ---- 看板 CRUD ----

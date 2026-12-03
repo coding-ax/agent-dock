@@ -79,6 +79,7 @@ import {
   readKittenAvatar, syncKittenBotProfile, type KittenBotSyncResult
 } from './kitten-handover.js';
 import { abortable } from '../abortable.js';
+import { openSseStream } from '../sse-stream.js';
 
 // 飞书一键创建应用的预设权限、事件和回调。
 // 权限列表来自 AgentDock 文档「导入权限」，覆盖消息、卡片、通讯录、云文档、云盘等能力。
@@ -181,6 +182,8 @@ export interface LarkRoutesOptions {
   onHandoverCacheSyncReady?: (sync: (change: { fromSessionIds: readonly string[]; toSessionId: string; chatIds?: readonly string[] }) => void) => void;
   /** 可选覆盖：主会话飞书卡片在途进行中任务提供者（未传时自动基于 `assistant` 构造）。 */
   resolveRunningTasks?: LarkRunningTasksProvider;
+  /** 可选活跃 SSE 响应集合，用于统一统计和 `preClose` 收口。 */
+  streams?: Set<import('node:http').ServerResponse>;
 }
 
 type ReactionChatInfo = { webChatId?: string; name?: string; type?: 'p2p' | 'group' | 'topic' | 'unknown' };
@@ -1027,25 +1030,31 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   // 一个本地服务进程只保留一个扫码流程，避免多标签页重复创建。
   let registration: AbortController | undefined;
   app.addHook('preClose', async () => registration?.abort());
-  app.post('/api/lark/bot/oneclick', async (_request, reply) => {
+  app.post('/api/lark/bot/oneclick', async (request, reply) => {
     if (!options.config) return reply.code(503).send({ error: { message: '当前服务未配置持久化存储，无法保存机器人。' } });
     if (registration) return reply.code(409).send({ error: { message: '已有扫码创建流程进行中，请先完成或取消。' } });
     const controller = new AbortController();
     registration = controller;
-    reply.hijack();
-    reply.raw.writeHead(200, {
-      'Content-Type': 'text/event-stream',
-      'Cache-Control': 'no-cache, no-transform',
-      Connection: 'keep-alive',
-      'X-Accel-Buffering': 'no'
+    const stream = openSseStream({
+      request,
+      reply,
+      streams: options.streams,
+      // IncomingMessage.close 也会在请求体读完时触发；响应关闭才代表客户端离开。
+      closeOnRequestClose: false,
+      initialPayload: false,
+      heartbeatMs: 15_000,
+      heartbeatPayload: 'event: heartbeat\ndata: {}\n\n'
     });
     const send = (event: string, data: unknown) => {
-      if (!reply.raw.destroyed && !reply.raw.writableEnded) reply.raw.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
     };
-    const disconnect = () => controller.abort();
-    // IncomingMessage.close 也会在请求体读完时触发；响应关闭才代表客户端离开。
-    reply.raw.once('close', disconnect);
-    const heartbeat = setInterval(() => send('heartbeat', {}), 15_000);
+    const offClose = stream.onClose(() => controller.abort());
+    if (stream.isClosed()) {
+      offClose();
+      controller.abort();
+      if (registration === controller) registration = undefined;
+      return;
+    }
     const deadline = setTimeout(() => controller.abort(new Error('REGISTRATION_TIMEOUT')), options.registrationTimeoutMs ?? 12 * 60_000);
     send('connected', { message: '正在生成二维码' });
     try {
@@ -1089,11 +1098,10 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
       });
     } finally {
       clearTimeout(deadline);
-      clearInterval(heartbeat);
-      reply.raw.off('close', disconnect);
+      offClose();
       controller.abort();
       if (registration === controller) registration = undefined;
-      reply.raw.end();
+      stream.end();
     }
   });
   app.get<{ Params: { appId: string }; Querystring: { pageToken?: string; all?: string; refresh?: string } }>('/api/lark/bots/:appId/chats', async (request, reply) => {
