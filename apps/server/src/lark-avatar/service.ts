@@ -1112,11 +1112,13 @@ export class LarkAvatarService {
     if (isSelf && (this.recentSentIds.has(message.messageId)
       || this.isRecentOutgoing(message.content)
       || this.store.draftBySentMessageId(message.messageId))) return false;
-    const triggerPrompt = isSelf ? this.matchTrigger(message.content, state.config.triggerPrefix) : undefined;
     if (state.config.listenChats.length && !state.config.listenChats.includes(message.chatId)) return false;
-    const isTrigger = isSelf && triggerPrompt !== undefined;
 
     const names = await this.lookupNames(message.chatId, message.fromId);
+    const triggerPrompt = isSelf
+      ? this.matchTrigger(message, state.config.triggerPrefix, credentials.userId, names.chatter?.name)
+      : undefined;
+    const isTrigger = isSelf && triggerPrompt !== undefined;
     const chatTypeNumber = message.chatType || names.chat?.type || 0;
     const senderName = names.chatter?.name || message.fromId;
     const chatName = names.chat?.name || (chatTypeNumber === 1 ? senderName : undefined);
@@ -1146,6 +1148,8 @@ export class LarkAvatarService {
       payload: {
         ...message.raw,
         content: message.content,
+        atMe: message.atMe,
+        ...(message.atUserIds.length ? { atUserIds: message.atUserIds } : {}),
         ...(replyTarget.rootId ? { replyRootId: replyTarget.rootId } : {}),
         ...(replyTarget.quote ? { replyQuote: true } : {}),
         ...(replyTarget.threadChat ? { replyThreadChat: true } : {})
@@ -1163,7 +1167,7 @@ export class LarkAvatarService {
         try {
           await this.sendAgentText({
             item,
-            text: `请在这条消息里补充 ${state.config.triggerPrefix} 后面的内容。`,
+            text: `请在这条消息里补充 ${state.config.triggerPrefix} 或 @自己 后面的内容。`,
             ...(Object.keys(replyTarget).length ? { replyTarget } : {})
           });
         } catch (error) {
@@ -1274,13 +1278,35 @@ export class LarkAvatarService {
     else this.selfReactions.delete(key);
   }
 
-  private matchTrigger(content: string, prefix: string): string | undefined {
-    const text = content.trim();
+  /**
+   * 两条等价入口：配置的触发前缀（默认 /ai），以及飞书原生「@自己」。
+   * @自己 只在协议明确判定当前登录用户被提及时生效（atMe 或 atUserIds 命中本人），
+   * 避免把「@别人」开头的消息误当成触发；调用方已先限制本人发送。
+   */
+  private matchTrigger(
+    message: Pick<LarkIncomingMessage, 'content' | 'atMe' | 'atUserIds'>,
+    prefix: string,
+    selfId: string,
+    selfName?: string
+  ): string | undefined {
+    const text = message.content.trim();
     const normalized = normalizeTriggerPrefix(prefix);
-    if (!text.startsWith(normalized)) return undefined;
-    const rest = text.slice(normalized.length);
-    if (rest && !/^\s/.test(rest) && /^[A-Za-z0-9_]/.test(rest)) return undefined;
-    return rest.replace(/^[\s:：,，]+/, '').trim();
+    if (text.startsWith(normalized)) {
+      const rest = text.slice(normalized.length);
+      if (rest && !/^\s/.test(rest) && /^[A-Za-z0-9_]/.test(rest)) return undefined;
+      return rest.replace(/^[\s:：,，]+/, '').trim();
+    }
+    if (!text.startsWith('@')) return undefined;
+    const id = selfId.trim();
+    if (!message.atMe && !(id && message.atUserIds.includes(id))) return undefined;
+    // 优先按本人在该会话里的显示名（含群备注）精确去掉首个 @；取不到名字时
+    // 退回按空白/标点切分，避免把「@我：帮我总结」整段吞掉。
+    const name = (selfName ?? '').trim();
+    const mention = name ? `@${name}` : '';
+    const rest = mention && text.startsWith(mention)
+      ? text.slice(mention.length)
+      : text.replace(/^@[^\s:：,，]+/, '');
+    return rest.replace(/^[\s\u200b:：,，]+/, '').trim();
   }
 
   private replyTargetFor(
