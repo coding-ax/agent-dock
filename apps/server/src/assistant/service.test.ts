@@ -6,9 +6,10 @@ import { createRepositories } from '@agent-dock/agent-dock-storage';
 import { ASSISTANT_REPLY_ORIGIN, now, type RepositoryBundle } from '@agent-dock/agent-dock-shared';
 import {
   AssistantService, buildMainSystemPrompt, buildSuperagentDirective, buildTaskPrompt, classifyMainTurn,
-  shouldSuppressStopSignal, summarizeLastAssistantReply,
+  classifyWatchOutcome, shouldSuppressStopSignal, summarizeLastAssistantReply,
   type AssistantServiceOptions
 } from './service.js';
+import { createCliProgram } from '../cli-program.js';
 import { AssistantStore } from './store.js';
 import { HANDOFF_BRIEFING_MARKER, MAINTENANCE_MARKER } from './lifecycle.js';
 
@@ -810,13 +811,144 @@ describe('AssistantService', () => {
 
     const before = await service.runWatchNow(watch.id);
     expect(before.lastExitCode).toBe(1);
-    expect(before.failCount).toBe(1);
+    expect(before.failCount).toBe(0);
 
     writeFileSync(marker, 'ok');
     const after = await service.runWatchNow(watch.id);
     expect(after.lastExitCode).toBe(0);
     expect(after.fireCount).toBe(1);
     expect(after.state).toBe('fired');
+  });
+
+  it('treats normal exit 1 as a silent miss, resets failure streak, alerts on 3 consecutive real failures, and preserves timeout/signal/startup errors (#43)', async () => {
+    const { repos, runtime, service } = harness();
+    await service.initialize();
+    const main = await mainSession(repos);
+    await service.setMainSession(main.id);
+
+    // 1. 连续 5 次正常 exit 1：不告警且 failCount 保持为 0
+    const silentMiss = service.addWatch({
+      ownerSessionId: main.id, name: '静默轮询', command: 'exit 1',
+      every: '5s', timeout: '2s', mode: 'repeat'
+    });
+    for (let i = 0; i < 5; i++) {
+      const ran = await service.runWatchNow(silentMiss.id);
+      expect(ran.lastExitCode).toBe(1);
+      expect(ran.failCount).toBe(0);
+      expect(ran.fireCount).toBe(0);
+      expect(ran.state).toBe('active');
+    }
+    await service.flushNow();
+    expect(runtime.dispatch).toHaveBeenCalledTimes(0);
+
+    // 2. 两次真实失败（exit 2）-> 一次 exit 1（清零）-> 两次真实失败：均不告警；第三次连续真实失败才告警
+    const dir = tempDir('agentdock-watch-seq-');
+    const codeFile = join(dir, 'code');
+    const streakWatch = service.addWatch({
+      ownerSessionId: main.id, name: '故障序列', command: `exit $(cat ${codeFile})`,
+      every: '5s', timeout: '2s', mode: 'repeat'
+    });
+    writeFileSync(codeFile, '2');
+    expect((await service.runWatchNow(streakWatch.id)).failCount).toBe(1);
+    expect((await service.runWatchNow(streakWatch.id)).failCount).toBe(2);
+    await service.flushNow();
+    expect(runtime.dispatch).toHaveBeenCalledTimes(0);
+
+    writeFileSync(codeFile, '1');
+    expect((await service.runWatchNow(streakWatch.id)).failCount).toBe(0);
+    await service.flushNow();
+    expect(runtime.dispatch).toHaveBeenCalledTimes(0);
+
+    writeFileSync(codeFile, '2');
+    expect((await service.runWatchNow(streakWatch.id)).failCount).toBe(1);
+    expect((await service.runWatchNow(streakWatch.id)).failCount).toBe(2);
+    await service.flushNow();
+    expect(runtime.dispatch).toHaveBeenCalledTimes(0);
+
+    const thirdFailure = await service.runWatchNow(streakWatch.id);
+    expect(thirdFailure.failCount).toBe(3);
+    expect(thirdFailure.lastExitCode).toBe(2);
+    await service.flushNow();
+    expect(runtime.dispatch).toHaveBeenCalledTimes(1);
+    expect(String(runtime.dispatch.mock.calls[0]![3])).toContain('watch：故障序列');
+    expect(String(runtime.dispatch.mock.calls[0]![3])).toContain('连续 3 次失败');
+
+    // 3. repeat + cooldown 语义：exit 0 触发后保持 active 且累计 fireCount；在冷却窗口内 scan 不重复运行
+    const repeatWatch = service.addWatch({
+      ownerSessionId: main.id, name: '重复触发', command: 'echo ready',
+      every: '5s', timeout: '2s', mode: 'repeat', cooldown: '30m'
+    });
+    const fired = await service.runWatchNow(repeatWatch.id);
+    expect(fired.state).toBe('active');
+    expect(fired.fireCount).toBe(1);
+    expect(fired.failCount).toBe(0);
+    await service.flushNow();
+    expect(runtime.dispatch).toHaveBeenCalledTimes(2);
+    expect(String(runtime.dispatch.mock.calls[1]![3])).toContain('watch：重复触发');
+    expect(String(runtime.dispatch.mock.calls[1]![3])).toContain('条件满足');
+    // 冷却期内 scan 不应再次触发
+    await service.scan();
+    expect(service.getWatch(repeatWatch.id)?.fireCount).toBe(1);
+
+    // 4. 超时且捕获 SIGTERM 后主动 exit 0 或 exit 1：依然必须计为失败，绝不能误判成条件满足或静默未命中
+    const timeoutTrap0 = service.addWatch({
+      ownerSessionId: main.id, name: '超时捕获0',
+      command: "trap 'exit 0' TERM; while true; do sleep 0.1; done",
+      every: '5s', timeout: '1s', mode: 'once'
+    });
+    const t0 = await service.runWatchNow(timeoutTrap0.id);
+    expect(t0.failCount).toBe(1);
+    expect(t0.fireCount).toBe(0);
+    expect(t0.state).toBe('active');
+
+    const timeoutTrap1 = service.addWatch({
+      ownerSessionId: main.id, name: '超时捕获1',
+      command: "trap 'exit 1' TERM; while true; do sleep 0.1; done",
+      every: '5s', timeout: '1s', mode: 'once'
+    });
+    const t1 = await service.runWatchNow(timeoutTrap1.id);
+    expect(t1.failCount).toBe(1);
+    expect(t1.fireCount).toBe(0);
+
+    // 5. 信号终止与启动错误（不存在的工作目录）均计为真实失败
+    const sigWatch = service.addWatch({
+      ownerSessionId: main.id, name: '信号终止', command: 'kill -KILL $$',
+      every: '5s', timeout: '2s', mode: 'once'
+    });
+    expect((await service.runWatchNow(sigWatch.id)).failCount).toBe(1);
+
+    const badCwdWatch = service.addWatch({
+      ownerSessionId: main.id, name: '启动失败', command: 'exit 0',
+      cwd: join(dir, 'does-not-exist'), every: '5s', timeout: '2s', mode: 'once'
+    });
+    const badCwdRes = await service.runWatchNow(badCwdWatch.id);
+    expect(badCwdRes.failCount).toBe(1);
+    expect(badCwdRes.fireCount).toBe(0);
+
+    // 6. classifyWatchOutcome 边界分类单测
+    expect(classifyWatchOutcome({ exitCode: 0, signal: null, timedOut: false })).toEqual({ kind: 'matched' });
+    expect(classifyWatchOutcome({ exitCode: 1, signal: null, timedOut: false })).toEqual({ kind: 'miss' });
+    expect(classifyWatchOutcome({ exitCode: 0, signal: null, timedOut: true }).kind).toBe('failed');
+    expect(classifyWatchOutcome({ exitCode: 1, signal: null, timedOut: true }).kind).toBe('failed');
+    expect(classifyWatchOutcome({ exitCode: null, signal: 'SIGKILL', timedOut: false }).kind).toBe('failed');
+    expect(classifyWatchOutcome({ exitCode: null, signal: null, timedOut: false, spawnError: 'ENOENT' }).kind).toBe('failed');
+    expect(classifyWatchOutcome({ exitCode: 2, signal: null, timedOut: false }).kind).toBe('failed');
+
+    // 7. `watch --help` 与 `watch add --help` 均说明退出码契约
+    const program = createCliProgram('0.0.0-test');
+    const watchCmd = program.commands.find(cmd => cmd.name() === 'watch')!;
+    const watchAddCmd = watchCmd.commands.find(cmd => cmd.name() === 'add')!;
+    const captureHelp = (cmd: typeof watchCmd) => {
+      let out = '';
+      cmd.configureOutput({ writeOut: str => { out += str; }, writeErr: str => { out += str; } });
+      cmd.outputHelp();
+      return out;
+    };
+    for (const help of [captureHelp(watchCmd), captureHelp(watchAddCmd)]) {
+      expect(help).toContain('exit 0');
+      expect(help).toContain('exit 1');
+      expect(help).toContain('exit >= 2');
+    }
   });
 
   it('sends lark_reply drafts through the avatar channel without changing github_comment', async () => {

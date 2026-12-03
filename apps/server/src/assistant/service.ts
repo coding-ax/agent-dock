@@ -1551,18 +1551,22 @@ export class AssistantService {
     this.runningWatches.add(watch.id);
     try {
       const result = await runWatchCommand(watch);
+      const outcome = classifyWatchOutcome(result);
       watch.lastRunAt = now();
-      watch.lastExitCode = result.exitCode;
+      watch.lastExitCode = result.exitCode ?? undefined;
       watch.lastOutput = truncate(result.output, MAX_OUTPUT);
-      if (result.exitCode === 0) {
+      if (outcome.kind === 'matched') {
         watch.failCount = 0;
         watch.fireCount += 1;
         if (watch.mode === 'once') watch.state = 'fired';
         this.signal('needs_you', `watch：${watch.name}`, `条件满足${watch.lastOutput ? `：${watch.lastOutput}` : ''}`);
+      } else if (outcome.kind === 'miss') {
+        // 正常 exit 1 表示条件尚未满足（静默未命中）：重置连续失败计数且不唤醒主会话。
+        watch.failCount = 0;
       } else {
         watch.failCount += 1;
         if (watch.failCount >= 3) {
-          this.signal('needs_you', `watch：${watch.name}`, `脚本连续 ${watch.failCount} 次失败（退出码 ${result.exitCode}）${watch.lastOutput ? `：${watch.lastOutput}` : ''}`);
+          this.signal('needs_you', `watch：${watch.name}`, `脚本连续 ${watch.failCount} 次失败（${outcome.reason}）${watch.lastOutput ? `：${watch.lastOutput}` : ''}`);
         }
       }
       this.store.saveWatch(watch);
@@ -1729,7 +1733,7 @@ export function buildMainSystemPrompt(): string {
     '- 接管普通会话：`agent-dock session list --unadopted` 查未纳编普通会话；`agent-dock task adopt <会话ID> [--title "..." --notes "..." --done-when "..."]` 无损纳编进便签督办，不需要时 `agent-dock task release <任务ID>` 解除接管（接管/解绑属于编排，可直接执行）。',
     '- 取消：`agent-dock task cancel <任务ID> --reason "..."`；只在事项确实不该继续时用。',
     '- 侧边会话：`agent-dock session show <会话ID>` 读实际输出；`agent-dock session send <会话ID> "补充要求" --mode queue` 追加要求，紧急时 `--mode interrupt`。',
-    '- 监控：`agent-dock watch add --name "CI 绿了" --command "..." --every 5m`；脚本 exit 0 表示条件满足，适合等外部状态，不适合代替一次性排查。',
+    '- 监控：`agent-dock watch add --name "CI 绿了" --command "..." --every 5m`；脚本 exit 0 表示条件满足，exit 1 表示静默未命中，exit >= 2 / 超时 / 异常终止计为执行失败（连续 3 次告警），适合等外部状态，不适合代替一次性排查。',
     '- 通知：`agent-dock notify "..." --ask` 仅用于需要主动跨端推一条额外强提醒、或当前不在交互卡片回复流内时的补充通知；紧急通知加 `--urgent`（系统轮次里也放行）。需要用户多选一、拍板或确认时优先在回复最末尾用原生交互卡片。',
     '- 草稿：`agent-dock draft create --channel github_comment|lark_reply --target "..." --body-file <文件>` 先写草稿，用户确认后用 `agent-dock draft send <草稿ID>` 发送。',
     '- 状态：`agent-dock status --json` 只用于回答 daemon 是否在运行；不要把它当作任务进度查询或派活前的调研。',
@@ -1977,40 +1981,99 @@ function parseGithubTarget(value: string): { owner: string; repo: string; number
   return { owner: match[1]!, repo: match[2]!, number: Number(match[3]) };
 }
 
-async function runWatchCommand(watch: WatchRecord): Promise<{ exitCode: number; output: string }> {
+export interface WatchCommandResult {
+  exitCode: number | null;
+  signal: NodeJS.Signals | null;
+  timedOut: boolean;
+  spawnError?: string;
+  output: string;
+}
+
+export type WatchOutcome =
+  | { kind: 'matched' }
+  | { kind: 'miss' }
+  | { kind: 'failed'; reason: string };
+
+/**
+ * 独立于退出码保留超时、信号与启动错误语义：
+ * - 超时（即便脚本捕获 SIGTERM 后主动 exit 0 / exit 1）、启动错误或信号终止一律算真实失败；
+ * - 正常 exit 0 算条件满足；
+ * - 正常 exit 1 算静默未命中（重置连续失败计数且不告警）；
+ * - 其余非零退出码（exit >= 2 等）算真实执行失败。
+ */
+export function classifyWatchOutcome(result: Pick<WatchCommandResult, 'exitCode' | 'signal' | 'timedOut' | 'spawnError'>): WatchOutcome {
+  if (result.timedOut) {
+    if (result.exitCode !== null) return { kind: 'failed', reason: `执行超时，退出码 ${result.exitCode}` };
+    if (result.signal) return { kind: 'failed', reason: `执行超时，信号 ${result.signal}` };
+    return { kind: 'failed', reason: '执行超时' };
+  }
+  if (result.spawnError) {
+    return { kind: 'failed', reason: `进程启动失败：${result.spawnError}` };
+  }
+  if (result.signal) {
+    return { kind: 'failed', reason: `信号终止 ${result.signal}` };
+  }
+  if (result.exitCode === 0) return { kind: 'matched' };
+  if (result.exitCode === 1) return { kind: 'miss' };
+  return { kind: 'failed', reason: `退出码 ${result.exitCode ?? '未知'}` };
+}
+
+async function runWatchCommand(watch: WatchRecord): Promise<WatchCommandResult> {
   const shell = resolveLoginShell();
   return await new Promise(resolve => {
-    const child = spawn(shell.file, [...shell.args, '-c', watch.command], {
-      cwd: watch.cwd ?? process.cwd(),
-      env: { ...process.env, agentdock_watch_id: watch.id, agentdock_session_id: watch.ownerSessionId },
-      detached: process.platform !== 'win32',
-      stdio: ['ignore', 'pipe', 'pipe']
-    });
+    let child: ReturnType<typeof spawn>;
+    try {
+      child = spawn(shell.file, [...shell.args, '-c', watch.command], {
+        cwd: watch.cwd ?? process.cwd(),
+        env: { ...process.env, agentdock_watch_id: watch.id, agentdock_session_id: watch.ownerSessionId },
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      resolve({ exitCode: null, signal: null, timedOut: false, spawnError: message, output: truncate(message, MAX_OUTPUT) });
+      return;
+    }
     let output = '';
     let settled = false;
+    let timedOut = false;
+    let killTimer: ReturnType<typeof setTimeout> | undefined;
     const append = (chunk: Buffer) => { output = truncate(output + chunk.toString('utf8'), MAX_OUTPUT); };
     child.stdout?.on('data', append);
     child.stderr?.on('data', append);
     const timer = setTimeout(() => {
+      timedOut = true;
       try {
         if (child.pid) process.kill(-child.pid, 'SIGTERM');
         else child.kill('SIGTERM');
       } catch { /* already exited */ }
-      setTimeout(() => {
+      killTimer = setTimeout(() => {
         try {
           if (child.pid) process.kill(-child.pid, 'SIGKILL');
           else child.kill('SIGKILL');
         } catch { /* already exited */ }
-      }, 2_000).unref();
+      }, 2_000);
+      killTimer.unref();
     }, watch.timeoutSeconds * 1_000);
     timer.unref();
-    const finish = (exitCode: number) => {
+    const finish = (outcome: { exitCode: number | null; signal: NodeJS.Signals | null; spawnError?: string }) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      resolve({ exitCode, output: output.trim() });
+      if (killTimer) clearTimeout(killTimer);
+      resolve({
+        exitCode: outcome.exitCode,
+        signal: outcome.signal,
+        timedOut,
+        ...(outcome.spawnError ? { spawnError: outcome.spawnError } : {}),
+        output: output.trim()
+      });
     };
-    child.on('error', error => { append(Buffer.from(String(error))); finish(1); });
-    child.on('close', code => finish(code ?? 1));
+    child.on('error', error => {
+      const message = error instanceof Error ? error.message : String(error);
+      append(Buffer.from(message));
+      finish({ exitCode: null, signal: null, spawnError: message });
+    });
+    child.on('close', (code, signal) => finish({ exitCode: code, signal }));
   });
 }
