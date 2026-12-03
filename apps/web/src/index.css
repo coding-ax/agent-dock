@@ -579,6 +579,18 @@ html[data-theme="dark"] .ui-kitten-icon-box {
   color: rgb(221 214 254);
 }
 
+/* 已回答原始选项里的选中圆点：浅色/暗色都保持白勾与足够的底色对比。 */
+.ui-kitten-check {
+  border-color: rgb(124 58 237);
+  background-color: rgb(124 58 237);
+  color: rgb(255 255 255);
+}
+html[data-theme="dark"] .ui-kitten-check {
+  border-color: rgb(167 139 250);
+  background-color: rgb(139 92 246);
+  color: rgb(255 255 255);
+}
+
 .ui-kitten-accent-icon {
   color: rgb(124 58 237);
 }

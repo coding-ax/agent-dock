@@ -1,8 +1,9 @@
-import { memo, useMemo, useState } from 'react';
+import { memo, useId, useMemo, useState, type ReactNode } from 'react';
 import {
   AlertTriangle,
   Check,
   CheckCircle2,
+  ListChecks,
   MessageCircleQuestion,
   PenLine,
   SkipForward,
@@ -15,11 +16,17 @@ import {
   type AskUserQuestionItem,
   type AskUserQuestionSpec
 } from '@agent-dock/agent-dock-shared';
+import { AskCardClamp } from './AskCardClamp';
 import { Disclosure } from './Disclosure';
 import { Spinner } from './Loaders';
 import { UserMessageTime } from './SendTimeHint';
 import { InteractionSourceBadge } from './output-plugins/InteractionSourceBadge';
 import { useBi } from './i18n';
+import {
+  buildAnsweredQuestionViews,
+  shouldCollapseAskAnswerCard,
+  type AnsweredQuestionView
+} from './ask-card-collapse';
 
 interface QuestionDraftState {
   selectedValues: string[];
@@ -88,6 +95,155 @@ export const AskUserQuestionStreamingPlaceholder = memo(function AskUserQuestion
   );
 });
 
+/** 已回答卡片里的「原始态」：完整保留每道题的原始选项，仅用样式区分已选/未选。 */
+const AnsweredOriginalQuestion = memo(function AnsweredOriginalQuestion({
+  view,
+  index,
+  total,
+  isAssistant
+}: {
+  view: AnsweredQuestionView;
+  index: number;
+  total: number;
+  isAssistant: boolean;
+}) {
+  const L = useBi();
+  return (
+    <div data-ask-original-question={view.questionId} className="py-2 text-[12.5px] leading-5">
+      <div className="flex items-start gap-2">
+        <span className="mt-0.5 inline-flex h-[18px] min-w-[20px] shrink-0 items-center justify-center rounded-md bg-zinc-100 px-1 font-mono text-[10px] font-bold tracking-wide text-zinc-500">
+          {total > 1 ? `Q${index + 1}` : 'Q'}
+        </span>
+        <span className="min-w-0 flex-1 text-zinc-700 [overflow-wrap:anywhere]">{view.prompt}</span>
+        {view.multi && (
+          <span className="mt-0.5 shrink-0 rounded-full border border-sky-200 bg-sky-50 px-1.5 py-px text-[10px] font-medium text-sky-700">
+            {L("多选", "Multi")}
+          </span>
+        )}
+      </div>
+
+      <div className="mt-1.5 space-y-0.5 pl-6">
+        {view.options.map(option => {
+          const chipTone = option.selected
+            ? isAssistant
+              ? 'ui-kitten-chip'
+              : 'border-emerald-200/80 bg-emerald-50/60'
+            : 'border-transparent';
+          return (
+            <div
+              key={option.value}
+              data-ask-original-option={option.value}
+              data-selected={option.selected ? 'true' : 'false'}
+              className={`flex items-start gap-2 rounded-lg border px-2 py-1 ${chipTone}`}
+            >
+              <span
+                aria-hidden="true"
+                className={`mt-0.5 grid h-[15px] w-[15px] shrink-0 place-items-center border ${
+                  view.multi ? 'rounded-[4px]' : 'rounded-full'
+                } ${
+                  option.selected
+                    ? isAssistant
+                      ? 'ui-kitten-check'
+                      : 'border-emerald-500 bg-emerald-500 text-white'
+                    : 'border-zinc-300 bg-[rgb(var(--surface))]'
+                }`}
+              >
+                {option.selected && <Check size={9} strokeWidth={3} className="ui-icon-pop"/>}
+              </span>
+              <span className="min-w-0 flex-1">
+                <span className="flex flex-wrap items-center gap-1.5">
+                  <span className={`text-[12.5px] leading-5 [overflow-wrap:anywhere] ${
+                    option.selected ? 'font-medium text-zinc-900' : 'text-zinc-500'
+                  }`}>
+                    {option.label}
+                  </span>
+                  {option.recommended && (
+                    <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-sky-200 bg-sky-50 px-1.5 py-px text-[10px] font-medium leading-4 text-sky-700">
+                      <Sparkles size={9} className="shrink-0"/>
+                      {L("推荐", "Recommended")}
+                    </span>
+                  )}
+                </span>
+                {option.description && (
+                  <span className={`mt-0.5 block text-[11.5px] leading-4 [overflow-wrap:anywhere] ${
+                    option.selected ? 'text-zinc-600' : 'text-zinc-400'
+                  }`}>
+                    {option.description}
+                  </span>
+                )}
+              </span>
+            </div>
+          );
+        })}
+
+        {view.allowOther && (
+          <div
+            data-ask-original-other={view.questionId}
+            data-selected={view.otherSelected ? 'true' : 'false'}
+            className={`flex items-start gap-2 rounded-lg border px-2 py-1 ${
+              view.otherSelected
+                ? isAssistant
+                  ? 'ui-kitten-chip'
+                  : 'border-emerald-200/80 bg-emerald-50/60'
+                : 'border-transparent'
+            }`}
+          >
+            <span
+              aria-hidden="true"
+              className={`mt-0.5 grid h-[15px] w-[15px] shrink-0 place-items-center border ${
+                view.multi ? 'rounded-[4px]' : 'rounded-full'
+              } ${
+                view.otherSelected
+                  ? isAssistant
+                    ? 'ui-kitten-check'
+                    : 'border-emerald-500 bg-emerald-500 text-white'
+                  : 'border-zinc-300 bg-[rgb(var(--surface))] text-zinc-400'
+              }`}
+            >
+              {view.otherSelected ? <Check size={9} strokeWidth={3} className="ui-icon-pop"/> : <PenLine size={8}/>}
+            </span>
+            <span className="min-w-0 flex-1">
+              <span className={`block text-[12.5px] leading-5 ${
+                view.otherSelected ? 'font-medium text-zinc-900' : 'text-zinc-500'
+              }`}>
+                {L("其他 / 自定义回答", "Other / Custom answer")}
+              </span>
+              {view.otherText ? (
+                <span className="mt-0.5 block whitespace-pre-wrap text-[12px] leading-5 text-zinc-700 [overflow-wrap:anywhere]">
+                  {view.otherText}
+                </span>
+              ) : (
+                <span className="mt-0.5 block text-[11px] leading-4 text-zinc-400">{L("未填写", "Not used")}</span>
+              )}
+            </span>
+          </div>
+        )}
+
+        {!view.answered && (
+          <span className="block pl-0.5 text-[11px] text-zinc-400">{L("（未作答）", "(Unanswered)")}</span>
+        )}
+      </div>
+    </div>
+  );
+});
+
+/** 原始选项面板的展开容器：grid-template-rows 0fr↔1fr，高度与透明度同步过渡。 */
+function AskCardReveal({ open, id, children }: { open: boolean; id: string; children: ReactNode }) {
+  return (
+    <div
+      id={id}
+      aria-hidden={!open}
+      inert={!open}
+      data-open={open ? 'true' : 'false'}
+      className={`grid transition-[grid-template-rows,opacity] duration-[240ms] ease-[cubic-bezier(.16,1,.3,1)] ${
+        open ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
+      }`}
+    >
+      <div className="min-h-0 overflow-hidden">{children}</div>
+    </div>
+  );
+}
+
 /** 助手轮次末尾的交互询问卡片（支持单选 / 多选 / 多题 / 推荐项 / 说明 / 自定义「其他」输入 / 跳过关闭态 / 已答锁定态）。 */
 export const AskUserQuestionCard = memo(function AskUserQuestionCard({
   spec,
@@ -111,6 +267,13 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
   const L = useBi();
   const [drafts, setDrafts] = useState<DraftMap>(() => initialDrafts(spec));
   const [pendingAction, setPendingAction] = useState<'submit' | 'skip' | null>(null);
+  const [showOriginal, setShowOriginal] = useState(false);
+  const [originalExpanded, setOriginalExpanded] = useState(false);
+  const originalDetailId = useId();
+  const answeredQuestionViews = useMemo(
+    () => (answered ? buildAnsweredQuestionViews(spec, answered.answers) : []),
+    [answered, spec]
+  );
 
   const answeredCount = useMemo(
     () => spec.questions.filter(q => isQuestionAnswered(q, drafts[q.id])).length,
@@ -250,6 +413,54 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
             </div>
           ))}
         </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3.5 pb-1.5 pt-0.5">
+          <span className="min-w-0 text-[11px] leading-4 text-zinc-400 [overflow-wrap:anywhere]">
+            {L("已保留本题全部原始选项与最终选择", "All original options and your choices are kept")}
+          </span>
+          <button
+            type="button"
+            data-ask-toggle-original=""
+            aria-expanded={showOriginal}
+            aria-controls={originalDetailId}
+            onClick={() => {
+              setShowOriginal(current => {
+                if (current) setOriginalExpanded(false);
+                return !current;
+              });
+            }}
+            className="ui-press inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-200 bg-[rgb(var(--surface))] px-2 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 aria-expanded:border-sky-200 aria-expanded:bg-sky-50/60 aria-expanded:text-sky-700"
+          >
+            <ListChecks size={12} className="shrink-0"/>
+            <span>{showOriginal ? L("收起原始", "Hide original") : L("查看原始", "View original")}</span>
+          </button>
+        </div>
+
+        <AskCardReveal open={showOriginal} id={originalDetailId}>
+          <div
+            data-ask-original=""
+            className="border-t border-zinc-200/60 px-3.5 pb-1 pt-1"
+          >
+            <AskCardClamp
+              collapsed={!originalExpanded}
+              onToggle={() => setOriginalExpanded(current => !current)}
+              expandLabel={L(`展开全部（共 ${answeredQuestionViews.length} 题）`, `Show all (${answeredQuestionViews.length} questions)`)}
+              collapseLabel={L("收起", "Collapse")}
+            >
+              <div className="divide-y divide-zinc-200/50">
+                {answeredQuestionViews.map((view, idx) => (
+                  <AnsweredOriginalQuestion
+                    key={view.questionId}
+                    view={view}
+                    index={idx}
+                    total={answeredQuestionViews.length}
+                    isAssistant={isAssistant}
+                  />
+                ))}
+              </div>
+            </AskCardClamp>
+          </div>
+        </AskCardReveal>
       </section>
     );
   }
@@ -570,6 +781,7 @@ export const AskUserQuestionAnswerCard = memo(function AskUserQuestionAnswerCard
   const L = useBi();
   const multiQuestion = payload.answers.length > 1;
   const isAssistant = payload.source === 'assistant';
+  const [listExpanded, setListExpanded] = useState(() => !shouldCollapseAskAnswerCard(payload));
   const hasNamedResponder = Boolean(payload.responderName?.trim() || payload.answeredBy?.trim());
   const headerHeading = isAssistant
     ? (hasNamedResponder ? L("小猫代答", "Kitten Reply") : L("已回复询问", "Question Answered"))
@@ -608,66 +820,73 @@ export const AskUserQuestionAnswerCard = memo(function AskUserQuestionAnswerCard
           </div>
         </div>
 
-        <div className="divide-y divide-zinc-200/60 px-3.5 py-1">
-          {payload.answers.map((item, idx) => {
-            const hasSelected = item.selectedLabels.length > 0;
-            const hasOther = Boolean(item.otherText?.trim());
-            return (
-              <div key={`${item.questionId}-${idx}`} className="space-y-2 py-2.5">
-                <div className="flex items-start gap-2">
-                  <span className="mt-0.5 inline-flex h-[18px] min-w-[20px] shrink-0 items-center justify-center rounded-md bg-zinc-100 px-1 font-mono text-[10px] font-bold tracking-wide text-zinc-500">
-                    {multiQuestion ? `Q${idx + 1}` : 'Q'}
-                  </span>
-                  <span className="min-w-0 flex-1 text-[13px] leading-5 text-zinc-600 [overflow-wrap:anywhere]">
-                    {item.prompt}
-                  </span>
-                </div>
+        <AskCardClamp
+          collapsed={!listExpanded}
+          onToggle={() => setListExpanded(current => !current)}
+          expandLabel={L(`展开全部（共 ${payload.answers.length} 题）`, `Show all (${payload.answers.length} questions)`)}
+          collapseLabel={L("收起", "Collapse")}
+        >
+          <div data-ask-answer-list="" className="divide-y divide-zinc-200/60 px-3.5 py-1">
+            {payload.answers.map((item, idx) => {
+              const hasSelected = item.selectedLabels.length > 0;
+              const hasOther = Boolean(item.otherText?.trim());
+              return (
+                <div key={`${item.questionId}-${idx}`} className="space-y-2 py-2.5">
+                  <div className="flex items-start gap-2">
+                    <span className="mt-0.5 inline-flex h-[18px] min-w-[20px] shrink-0 items-center justify-center rounded-md bg-zinc-100 px-1 font-mono text-[10px] font-bold tracking-wide text-zinc-500">
+                      {multiQuestion ? `Q${idx + 1}` : 'Q'}
+                    </span>
+                    <span className="min-w-0 flex-1 text-[13px] leading-5 text-zinc-600 [overflow-wrap:anywhere]">
+                      {item.prompt}
+                    </span>
+                  </div>
 
-                <div className="flex items-start gap-2">
-                  <span
-                    className={`mt-0.5 inline-flex h-[18px] min-w-[20px] shrink-0 items-center justify-center rounded-md px-1 font-mono text-[10px] font-bold tracking-wide ${
-                      isAssistant ? 'ui-kitten-a-badge' : 'bg-sky-100 text-sky-700'
-                    }`}
-                  >
-                    A
-                  </span>
-                  <div className="min-w-0 flex-1 space-y-1.5">
-                    {hasSelected && (
-                      <div className="flex flex-wrap gap-1.5">
-                        {item.selectedLabels.map((label, labelIdx) => (
-                          <span
-                            key={`${label}-${labelIdx}`}
-                            className={`inline-flex max-w-full items-center gap-1 rounded-lg border px-2.5 py-0.5 text-[13px] font-medium leading-5 [overflow-wrap:anywhere] ${
-                              isAssistant
-                                ? 'ui-kitten-chip'
-                                : 'border-sky-200/90 bg-sky-50/85 text-sky-900'
-                            }`}
-                          >
-                            <Check size={12} className={`shrink-0 ${isAssistant ? 'ui-kitten-accent-icon' : 'text-sky-600'}`}/>
-                            <span>{label}</span>
-                          </span>
-                        ))}
-                      </div>
-                    )}
-                    {hasOther && (
-                      <div className="rounded-lg border border-zinc-200/90 bg-zinc-50/90 px-2.5 py-1.5 text-[13px] leading-5 text-zinc-800 whitespace-pre-wrap [overflow-wrap:anywhere]">
-                        {hasSelected && (
-                          <span className="mr-1.5 inline-block rounded bg-zinc-200/80 px-1 py-px text-[10px] font-medium text-zinc-600">
-                            {isAssistant ? L("代答理由", "Reason") : L("自定义", "Custom")}
-                          </span>
-                        )}
-                        {item.otherText}
-                      </div>
-                    )}
-                    {!hasSelected && !hasOther && (
-                      <span className="text-[12.5px] text-zinc-400">{L("（未作答）", "(Unanswered)")}</span>
-                    )}
+                  <div className="flex items-start gap-2">
+                    <span
+                      className={`mt-0.5 inline-flex h-[18px] min-w-[20px] shrink-0 items-center justify-center rounded-md px-1 font-mono text-[10px] font-bold tracking-wide ${
+                        isAssistant ? 'ui-kitten-a-badge' : 'bg-sky-100 text-sky-700'
+                      }`}
+                    >
+                      A
+                    </span>
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      {hasSelected && (
+                        <div className="flex flex-wrap gap-1.5">
+                          {item.selectedLabels.map((label, labelIdx) => (
+                            <span
+                              key={`${label}-${labelIdx}`}
+                              className={`inline-flex max-w-full items-center gap-1 rounded-lg border px-2.5 py-0.5 text-[13px] font-medium leading-5 [overflow-wrap:anywhere] ${
+                                isAssistant
+                                  ? 'ui-kitten-chip'
+                                  : 'border-sky-200/90 bg-sky-50/85 text-sky-900'
+                              }`}
+                            >
+                              <Check size={12} className={`shrink-0 ${isAssistant ? 'ui-kitten-accent-icon' : 'text-sky-600'}`}/>
+                              <span>{label}</span>
+                            </span>
+                          ))}
+                        </div>
+                      )}
+                      {hasOther && (
+                        <div className="rounded-lg border border-zinc-200/90 bg-zinc-50/90 px-2.5 py-1.5 text-[13px] leading-5 text-zinc-800 whitespace-pre-wrap [overflow-wrap:anywhere]">
+                          {hasSelected && (
+                            <span className="mr-1.5 inline-block rounded bg-zinc-200/80 px-1 py-px text-[10px] font-medium text-zinc-600">
+                              {isAssistant ? L("代答理由", "Reason") : L("自定义", "Custom")}
+                            </span>
+                          )}
+                          {item.otherText}
+                        </div>
+                      )}
+                      {!hasSelected && !hasOther && (
+                        <span className="text-[12.5px] text-zinc-400">{L("（未作答）", "(Unanswered)")}</span>
+                      )}
+                    </div>
                   </div>
                 </div>
-              </div>
-            );
-          })}
-        </div>
+              );
+            })}
+          </div>
+        </AskCardClamp>
       </div>
 
       <div className="ui-user-send-time-slot mt-1 flex max-w-[min(100%,560px)] items-center justify-end gap-2">
