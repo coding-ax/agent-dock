@@ -1,5 +1,5 @@
-import { useRef, useState, type ReactNode } from 'react';
-import { useLocalStorageState, useEventListener } from 'ahooks';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useLocalStorageState } from 'ahooks';
 import { ChevronRight, Folder, PanelRight, ScrollText, Terminal as TerminalIcon, X } from 'lucide-react';
 import { HoverTooltip } from './HoverTooltip';
 import { KittenGlyph } from './KittenGlyph';
@@ -14,6 +14,73 @@ const DEFAULT_WIDTH = 480;
 
 /** 副屏宽度独立记忆。 */
 const widthStorageKey = 'agentdock:pane-host-width';
+
+export function clampPaneWidth(width: number | undefined): number {
+  if (typeof width !== 'number' || !Number.isFinite(width)) return DEFAULT_WIDTH;
+  return Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, width));
+}
+
+type ResizeEventTarget = {
+  addEventListener(type: string, listener: (event: any) => void): void;
+  removeEventListener(type: string, listener: (event: any) => void): void;
+};
+
+/**
+ * 绑定桌面端副屏左缘拖拽调宽的全局监听：
+ * - pointermove：左移变宽、右移变窄并钳制在 [MIN_WIDTH, MAX_WIDTH]；
+ * - pointerup / pointercancel / window blur：任意一种结束或失焦都立即退出拖拽态并清理监听；
+ * - 拖拽期间锁定 body 的 userSelect 与 col-resize 光标，避免划过主会话/副屏时误选正文。
+ */
+export function bindPaneResizeListeners({
+  doc,
+  win,
+  startX,
+  startWidth,
+  onResize,
+  onEnd,
+  bodyStyle
+}: {
+  doc: ResizeEventTarget;
+  win: ResizeEventTarget;
+  startX: number;
+  startWidth: number;
+  onResize(nextWidth: number): void;
+  onEnd(): void;
+  bodyStyle?: { userSelect: string; cursor: string };
+}): () => void {
+  let active = true;
+  const prevUserSelect = bodyStyle?.userSelect;
+  const prevCursor = bodyStyle?.cursor;
+  if (bodyStyle) {
+    bodyStyle.userSelect = 'none';
+    bodyStyle.cursor = 'col-resize';
+  }
+  const onPointerMove = (event: { clientX: number }) => {
+    if (!active) return;
+    // 拖的是左缘：鼠标左移应当变宽。
+    onResize(clampPaneWidth(startWidth + (startX - event.clientX)));
+  };
+  const finish = () => {
+    if (!active) return;
+    active = false;
+    onEnd();
+  };
+  doc.addEventListener('pointermove', onPointerMove);
+  doc.addEventListener('pointerup', finish);
+  doc.addEventListener('pointercancel', finish);
+  win.addEventListener('blur', finish);
+  return () => {
+    active = false;
+    doc.removeEventListener('pointermove', onPointerMove);
+    doc.removeEventListener('pointerup', finish);
+    doc.removeEventListener('pointercancel', finish);
+    win.removeEventListener('blur', finish);
+    if (bodyStyle) {
+      bodyStyle.userSelect = prevUserSelect ?? '';
+      bodyStyle.cursor = prevCursor ?? '';
+    }
+  };
+}
 
 const paneDescriptions: Record<PaneTab['kind'], string> = {
   get session() { return bi("查看会话内容", "View session content"); },
@@ -64,17 +131,42 @@ export function PaneHost({ tabs, mountedTabs, activeTabId, visible, shortcuts, a
   const startX = useRef(0);
   const startWidth = useRef(0);
 
-  const clampedWidth = Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, width ?? DEFAULT_WIDTH));
+  const clampedWidth = clampPaneWidth(width);
+  const activeDragging = dragging && visible;
 
-  useEventListener('pointermove', (event: PointerEvent) => {
-    if (!dragging) return;
-    // 拖的是左缘：鼠标左移应当变宽。
-    setWidth(Math.min(MAX_WIDTH, Math.max(MIN_WIDTH, startWidth.current + (startX.current - event.clientX))));
-  }, { target: () => document, enable: dragging });
-  useEventListener('pointerup', () => dragging && setDragging(false), { target: () => document, enable: dragging });
+  useEffect(() => {
+    if (!visible && dragging) setDragging(false);
+  }, [visible, dragging]);
 
-  return <div className={`ui-side-panel fixed inset-0 z-30 min-h-0 flex-col border-l border-zinc-200 bg-white shadow-[-12px_0_36px_rgba(24,24,27,.1)] lg:static lg:z-auto lg:w-[var(--pane-w)] lg:shrink-0 lg:shadow-none ${visible ? 'flex' : 'hidden'}`} style={{ ['--pane-w' as string]: `${clampedWidth}px` }}>
-    <div onPointerDown={event => { event.preventDefault(); startX.current = event.clientX; startWidth.current = clampedWidth; setDragging(true); }} className="absolute inset-y-0 left-0 z-10 hidden w-1.5 -translate-x-1/2 cursor-col-resize touch-none bg-transparent hover:bg-blue-400/30 lg:block" title={L("拖拽调整宽度", "Drag to resize")}/>
+  useEffect(() => {
+    if (!activeDragging) return;
+    return bindPaneResizeListeners({
+      doc: document,
+      win: window,
+      startX: startX.current,
+      startWidth: startWidth.current,
+      onResize: setWidth,
+      onEnd: () => setDragging(false),
+      bodyStyle: document.body?.style
+    });
+  }, [activeDragging, setWidth]);
+
+  return <div data-pane-host="" className={`ui-side-panel fixed inset-0 z-30 min-h-0 flex-col border-l border-zinc-200 bg-white shadow-[-12px_0_36px_rgba(24,24,27,.1)] lg:relative lg:inset-auto lg:z-auto lg:w-[var(--pane-w)] lg:shrink-0 lg:shadow-none ${visible ? 'flex' : 'hidden'}`} style={{ ['--pane-w' as string]: `${clampedWidth}px` }}>
+    <div
+      role="separator"
+      aria-orientation="vertical"
+      aria-label={L("拖拽调整宽度", "Drag to resize")}
+      data-pane-resize-handle=""
+      onPointerDown={event => {
+        if (event.button !== 0) return;
+        event.preventDefault();
+        startX.current = event.clientX;
+        startWidth.current = clampedWidth;
+        setDragging(true);
+      }}
+      className={`absolute inset-y-0 left-0 z-20 hidden w-2 -translate-x-1/2 cursor-col-resize touch-none transition-colors hover:bg-blue-400/30 lg:block ${activeDragging ? 'bg-blue-400/40' : 'bg-transparent'}`}
+      title={L("拖拽调整宽度", "Drag to resize")}
+    />
 
     <div className="flex h-9 shrink-0 items-center gap-0.5 border-b border-zinc-200 px-1.5">
       <div className="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
