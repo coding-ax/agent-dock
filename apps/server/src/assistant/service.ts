@@ -8,6 +8,7 @@ import { OutputPluginService } from '../output-plugins/service.js';
 import { AssistantStore } from './store.js';
 import { beginTaskRun, finishTaskRun } from './timing.js';
 import { AssistantLifecycle } from './lifecycle-service.js';
+import { BUILTIN_COMPANION_PET, CompanionPetStore } from './companion-pets.js';
 import { HANDOFF_BRIEFING_MARKER, MAINTENANCE_MARKER, isHandoffExecuting, type HandoffAgentOption } from './lifecycle.js';
 import { discoverAgentModels } from '../agent-models.js';
 import { LarkAvatarResolutionError, larkAvatarResolutionHttpStatus } from '../lark-avatar/id-resolution.js';
@@ -20,7 +21,7 @@ import {
   type PendingSideInteraction
 } from './pending-interaction.js';
 import type {
-  AssistantSignal, AssistantSignalKind, AssistantTask, CompanionProfile, DraftRecord,
+  AssistantSignal, AssistantSignalKind, AssistantTask, CompanionPet, CompanionProfile, DraftRecord,
   NotifyInput, TaskCheck, TaskReviewRecord, WatchRecord
 } from './types.js';
 
@@ -163,6 +164,8 @@ export interface AssistantServiceOptions {
   outputPlugins?: OutputPluginService;
   /** 可选：刷新已有主会话 systemPrompt 时复用与新建会话一致的运行时约束及已启用输出插件拼装。 */
   decorateMainSystemPrompt?: (session: Session, basePrompt: string) => Promise<string | undefined> | string | undefined;
+  /** 自定义形象素材目录；测试可指向临时目录，默认 ~/.agentdock/companion-pets。 */
+  companionPetsRoot?: string;
 }
 
 export interface StartTaskInput {
@@ -217,6 +220,9 @@ export class AssistantService {
   private readonly onTaskReleased?: AssistantServiceOptions['onTaskReleased'];
   private readonly decorateMainSystemPrompt?: AssistantServiceOptions['decorateMainSystemPrompt'];
   private readonly outputPlugins: OutputPluginService;
+  private readonly companionPets: CompanionPetStore;
+  private activePetValue?: CompanionPet;
+  private activePetLoaded = false;
   private unsubscribe?: () => void;
   private timer?: NodeJS.Timeout;
   private flushTimer?: NodeJS.Timeout;
@@ -253,6 +259,7 @@ export class AssistantService {
       disableLocalPlugins: true
     });
     this.store = new AssistantStore(options.databaseUrl === ':memory:' ? ':memory:' : `${options.databaseUrl}.assistant.db`);
+    this.companionPets = new CompanionPetStore(options.companionPetsRoot, this.store);
     this.lifecycle = new AssistantLifecycle({
       store: this.store, runtime: this.runtime, repos: this.repos, log: this.log,
       host: {
@@ -496,6 +503,45 @@ export class AssistantService {
     await this.nameSession(mainId, normalized);
     this.lifecycle.renameActiveCat(normalized);
     return profile;
+  }
+
+  /** 当前主会话形象。没有自定义形象、或素材目录丢失时回退内置小猫。 */
+  async getCompanionPet(): Promise<CompanionPet> {
+    if (!this.activePetLoaded) {
+      this.activePetValue = await this.companionPets.active();
+      this.activePetLoaded = true;
+    }
+    return this.activePetValue!;
+  }
+
+  /** 设置页用：内置小猫 + 已导入的自定义形象，以及当前选中项。 */
+  async listCompanionPets(): Promise<{ active: CompanionPet; pets: CompanionPet[] }> {
+    const active = await this.getCompanionPet();
+    const custom = await this.companionPets.list();
+    return { active, pets: [BUILTIN_COMPANION_PET, ...custom] };
+  }
+
+  async importCompanionPet(buffer: Buffer, originalFilename?: string): Promise<{ active: CompanionPet; pet: CompanionPet; warnings: string[] }> {
+    const result = await this.companionPets.importZip(buffer, originalFilename);
+    this.activePetLoaded = false;
+    return { active: await this.getCompanionPet(), pet: result.pet, warnings: result.warnings };
+  }
+
+  async activateCompanionPet(id?: string | null): Promise<{ active: CompanionPet; pets: CompanionPet[] }> {
+    await this.companionPets.activate(id);
+    this.activePetLoaded = false;
+    return this.listCompanionPets();
+  }
+
+  async removeCompanionPet(id: string): Promise<{ active: CompanionPet; pets: CompanionPet[]; removed: boolean }> {
+    const removed = await this.companionPets.remove(id);
+    this.activePetLoaded = false;
+    const state = await this.listCompanionPets();
+    return { ...state, removed };
+  }
+
+  companionPetAsset(id: string, kind: 'spritesheet' | 'preview') {
+    return this.companionPets.asset(id, kind);
   }
 
   /**

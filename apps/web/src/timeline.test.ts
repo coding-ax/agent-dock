@@ -198,7 +198,7 @@ describe('conversation timeline', () => {
     ]);
   });
 
-  it('keeps all non-empty assistant prose visible and interleaves segmented collapsible activity blocks (#37 Option A)', () => {
+  it('collects intermediate prose, thinking and tools into one collapsible block per turn while keeping the final answer visible (#37 follow-up)', () => {
     const tasks = [{ id: 'task-1', sessionId: 's1', prompt: '协作', status: 'completed', createdAt: '', updatedAt: '' }];
     const timeline = buildTimeline([
       event(1, 'text', { text: '协作', role: 'user', taskId: 'task-1' }),
@@ -211,23 +211,18 @@ describe('conversation timeline', () => {
       event(8, 'text', { text: '协作完成', role: 'assistant' })
     ]);
     const sections = buildTimelineSections(timeline, tasks);
-    expect(sections.map(section => section.kind)).toEqual([
-      'event', 'activity', 'event', 'activity', 'event', 'activity', 'event'
-    ]);
+    expect(sections.map(section => section.kind)).toEqual(['event', 'activity', 'event']);
     const proseSections = sections.filter((section): section is Extract<typeof section, { kind: 'event' }> => section.kind === 'event' && section.event.data.role !== 'user');
     expect(proseSections.map(section => ({ text: section.event.data.text, final: section.final }))).toEqual([
-      { text: '我先查看群成员和最近消息', final: false },
-      { text: '消息已发送，现在等待回复', final: false },
       { text: '协作完成', final: true }
     ]);
     const activities = sections.filter((section): section is Extract<typeof section, { kind: 'activity' }> => section.kind === 'activity');
-    expect(activities.map(item => item.groups.flatMap(g => g.events.map(e => e.type)))).toEqual([
-      ['thinking'],
-      ['tool_result', 'thinking'],
-      ['tool_result']
+    expect(activities).toHaveLength(1);
+    expect(activities[0]!.groups.flatMap(g => g.events.map(e => e.type))).toEqual([
+      'thinking', 'text', 'tool_result', 'thinking', 'text', 'tool_result'
     ]);
-    // 多个穿插过程块各自拥有唯一稳定 id，便于独立折叠与搜索精准定位。
-    expect(new Set(activities.map(item => item.id)).size).toBe(3);
+    // 中间进度叙述一起进入同一个过程块，展开一次即可看到完整过程。
+    expect(activities[0]!.groups[0]!.label).toBe('消息已发送，现在等待回复');
   });
 
   it('filters empty/whitespace-only thinking chunks so continuous assistant replies stay merged without ghost activity blocks (#37)', () => {
@@ -246,7 +241,7 @@ describe('conversation timeline', () => {
     expect(sections[1]).toMatchObject({ kind: 'event', final: true, event: { data: { text: '第一句回答，紧接第二句回答。' } } });
   });
 
-  it('never promotes intermediate assistant text to final while the task is still running, yet keeps prose visible', () => {
+  it('keeps intermediate prose inside the live activity block and never promotes it to final while running', () => {
     const tasks = [{ id: 'task-1', sessionId: 's1', prompt: '继续', status: 'running', createdAt: '', updatedAt: '' }];
     const timeline = buildTimeline([
       event(1, 'text', { text: '继续', role: 'user', taskId: 'task-1' }),
@@ -256,10 +251,22 @@ describe('conversation timeline', () => {
     ]);
     const sections = buildTimelineSections(timeline, tasks);
     expect(sections.some(section => section.kind === 'event' && section.final)).toBe(false);
-    expect(sections.map(section => section.kind)).toEqual(['event', 'event', 'activity', 'event']);
-    // 末尾正在流式的正文触发 isStreamingSection，且已收口的前置工具块收起，不触发首输出占位行。
-    expect(isStreamingSection(sections.at(-1)!, true, true)).toBe(true);
+    expect(sections.map(section => section.kind)).toEqual(['event', 'activity']);
+    expect(isStreamingSection(sections.at(-1)!, true, true)).toBe(false);
     expect(hasLatestTurnOutput(sections, true)).toBe(true);
+  });
+
+  it('keeps a text-only running turn as a normal streamed answer instead of wrapping it in an activity block', () => {
+    const tasks = [{ id: 'task-1', sessionId: 's1', prompt: '打个招呼', status: 'running', createdAt: '', updatedAt: '' }];
+    const timeline = buildTimeline([
+      event(1, 'text', { text: '打个招呼', role: 'user', taskId: 'task-1' }),
+      event(2, 'text', { text: '你好，', role: 'assistant' }),
+      event(3, 'text', { text: '有什么可以帮你？', role: 'assistant' })
+    ], tasks);
+    const sections = buildTimelineSections(timeline, tasks);
+    expect(sections.map(section => section.kind)).toEqual(['event', 'event']);
+    expect(sections[1]).toMatchObject({ kind: 'event', final: false, event: { data: { text: '你好，有什么可以帮你？' } } });
+    expect(isStreamingSection(sections[1]!, true, true)).toBe(true);
   });
 
   it('收尾动作跑完之后用之前的文本收尾——Trae 答完再 group send 的形状', () => {
@@ -338,7 +345,7 @@ describe('conversation timeline', () => {
     expect(group?.labelTitle).toBe('短标题');
   });
 
-  it('keeps the trailing active tool block ongoing while earlier completed tool blocks fold in a running turn', () => {
+  it('keeps the single activity block ongoing for a running turn and stops it when the session is idle', () => {
     const tasks = [{ id: 'task-1', sessionId: 's1', prompt: '同步 master', status: 'running', createdAt: '', updatedAt: '' }];
     const timeline = buildTimeline([
       event(1, 'text', { text: '同步 master', role: 'user', taskId: 'task-1' }),
@@ -348,12 +355,10 @@ describe('conversation timeline', () => {
       event(5, 'tool_call', { id: 't2', name: 'Bash', status: 'running' })
     ], tasks);
     const activities = buildTimelineSections(timeline, tasks).filter(item => item.kind === 'activity');
-    expect(activities).toHaveLength(2);
-    // 前置已收口过程块在正文与新工具出现后默认收起，末尾仍在跑的过程块保持 live。
-    expect(isTurnOngoing(activities[0]!, true)).toBe(false);
-    expect(isTurnOngoing(activities[1]!, true)).toBe(true);
+    expect(activities).toHaveLength(1);
+    expect(isTurnOngoing(activities[0]!, true)).toBe(true);
     // 会话空闲时不该再显示执行中，否则中断后卡片会一直转。
-    expect(isTurnOngoing(activities[1]!, false)).toBe(false);
+    expect(isTurnOngoing(activities[0]!, false)).toBe(false);
   });
 
   it('stops marking a turn ongoing once its task reaches a terminal status', () => {
@@ -419,7 +424,7 @@ describe('conversation timeline', () => {
     ]);
   });
 
-  it('keeps consecutive thinking and tools between assistant paragraphs merged into one compact activity segment', () => {
+  it('keeps assistant prose and the following consecutive thinking/tools in one compact activity segment', () => {
     const tasks = [{ id: 'task-1', sessionId: 's1', prompt: '演示', status: 'completed', createdAt: '', updatedAt: '' }];
     const timeline = buildTimeline([
       event(1, 'text', { text: '演示', role: 'user', taskId: 'task-1' }),
@@ -432,21 +437,21 @@ describe('conversation timeline', () => {
       event(8, 'text', { text: '全部完成', role: 'assistant' })
     ]);
     const sections = buildTimelineSections(timeline, tasks);
-    expect(sections.map(section => section.kind)).toEqual(['event', 'event', 'activity', 'event']);
-    expect(sections[1]).toMatchObject({ kind: 'event', final: false, event: { data: { text: 'Explore 子代理已启动，同时继续其他操作。' } } });
-    const activity = sections[2]!;
+    expect(sections.map(section => section.kind)).toEqual(['event', 'activity', 'event']);
+    const activity = sections[1]!;
     expect(activity.kind).toBe('activity');
     if (activity.kind === 'activity') {
       expect(activity.groups).toHaveLength(1);
-      expect(activity.groups[0]).toMatchObject({ label: '任务 A' });
-      expect(activity.groups[0]?.events).toHaveLength(5);
+      expect(activity.groups[0]).toMatchObject({ label: 'Explore 子代理已启动，同时继续其他操作。' });
+      expect(activity.groups[0]?.events).toHaveLength(6);
+      expect(activity.groups[0]?.events[0]).toMatchObject({ type: 'text', data: { text: 'Explore 子代理已启动，同时继续其他操作。' } });
     }
-    expect(sections[3]).toMatchObject({ kind: 'event', final: true, event: { data: { text: '全部完成' } } });
+    expect(sections[2]).toMatchObject({ kind: 'event', final: true, event: { data: { text: '全部完成' } } });
   });
 });
 
 describe('turn identity stability (闪屏修复)', () => {
-  it('中间插入正文与后续过程块时 turnId 与前置过程块 id 均保持稳定', () => {
+  it('中间插入正文与后续过程时 turnId 与过程块 id 均保持稳定', () => {
     const tasks = [{ id: 'task-1', sessionId: 's1', prompt: '协作', status: 'running', createdAt: '', updatedAt: '' }];
     const before = buildTimelineSections(buildTimeline([
       { ...event(1, 'text', { text: '协作', role: 'user', taskId: 'task-1' }), id: 'u1' },
@@ -462,14 +467,15 @@ describe('turn identity stability (闪屏修复)', () => {
       event(6, 'thinking', { text: '等待' })
     ]), tasks).filter(section => section.kind === 'activity');
     expect(before).toHaveLength(1);
-    expect(after).toHaveLength(2);
+    expect(after).toHaveLength(1);
     expect(after[0]!.turnId).toBe(before[0]!.turnId);
     expect(after[0]!.turnId).toBe('turn-task-1');
-    // 前置过程块身份不变，新过程块拥有独立稳定 id
+    // 过程中间插入正文不会重切过程块，id 稳定，避免折叠状态被重置。
     expect(after[0]!.id).toBe(before[0]!.id);
-    expect(after[1]!.id).not.toBe(after[0]!.id);
-    expect(isTurnOngoing(after[0]!, true)).toBe(false);
-    expect(isTurnOngoing(after[1]!, true)).toBe(true);
+    if (after[0]!.kind === 'activity') {
+      expect(after[0]!.groups.flatMap(group => group.events)).toHaveLength(5);
+    }
+    expect(isTurnOngoing(after[0]!, true)).toBe(true);
   });
 });
 

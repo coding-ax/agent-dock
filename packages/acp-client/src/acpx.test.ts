@@ -367,6 +367,24 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool-2', status: 'cancelled' } } })).toMatchObject({ type: 'tool_result', data: { id: 'tool-2', status: 'failed' } });
     expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool-3', status: 'error' } } })).toMatchObject({ type: 'tool_result', data: { id: 'tool-3', status: 'failed' } });
     expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool-4', status: 'done' } } })).toMatchObject({ type: 'tool_result', data: { id: 'tool-4', status: 'completed' } });
+    // codex-acp 把命令输出放在 content 文本块里；只读 rawOutput 会让 Codex 工具结果全部变空。
+    expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tool-codex',
+      status: 'completed',
+      content: [{ type: 'content', content: { type: 'text', text: 'stdout line 1\nstdout line 2' } }]
+    } } })).toMatchObject({ type: 'tool_result', data: { id: 'tool-codex', output: 'stdout line 1\nstdout line 2', status: 'completed' } });
+    expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: {
+      sessionUpdate: 'tool_call_update',
+      toolCallId: 'tool-codex-multi',
+      status: 'completed',
+      content: [
+        { type: 'content', content: { type: 'text', text: 'first' } },
+        { type: 'content', content: { type: 'text', text: 'second' } }
+      ]
+    } } })).toMatchObject({ type: 'tool_result', data: { id: 'tool-codex-multi', output: 'first\nsecond' } });
+    // 没有 content 时仍回退 rawOutput / output。
+    expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tool-raw', status: 'completed', rawOutput: 'raw output' } } })).toMatchObject({ type: 'tool_result', data: { id: 'tool-raw', output: 'raw output' } });
     // 过滤空/纯空白 agent_thought_chunk 与 thought text_delta，避免切碎连续回答或产生空过程块（#37）
     expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '' } } } })).toBeUndefined();
     expect(normalizeAcpxEvent({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: '   \n\t  ' } } } })).toBeUndefined();

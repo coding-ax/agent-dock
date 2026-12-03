@@ -120,6 +120,33 @@ const compactionPhase = (text: unknown): 'start' | 'completed' | 'failed' | unde
   return undefined;
 };
 
+/**
+ * ACP 的 tool_call_update 除了 rawOutput 还允许把结果放在 content 数组里：
+ * codex-acp 就是这么发的（[{type:"content", content:{type:"text", text:"命令输出"}}]）。
+ * 只读 rawOutput 会让 Codex 会话的工具结果全部变成空输出，展开也看不到命令结果。
+ */
+function toolContentText(value: unknown): string | undefined {
+  const blocks = Array.isArray(value) ? value : value === undefined ? [] : [value];
+  const parts: string[] = [];
+  const visit = (block: unknown) => {
+    if (typeof block === 'string') {
+      if (block) parts.push(block);
+      return;
+    }
+    if (!block || typeof block !== 'object') return;
+    const item = block as Record<string, any>;
+    if (typeof item.text === 'string' && item.text) parts.push(item.text);
+    else if (item.content !== undefined) visit(item.content);
+    else if (item.type === 'diff') {
+      const patch = typeof item.patch?.text === 'string' ? item.patch.text : undefined;
+      if (patch) parts.push(patch);
+    }
+  };
+  for (const block of blocks) visit(block);
+  const text = parts.join('\n').trim();
+  return text || undefined;
+}
+
 export function normalizeAcpxEvent(input: unknown): NormalizedDriverEvent | undefined {
   if (typeof input === 'string') { try { return normalizeAcpxEvent(JSON.parse(input)); } catch { return { type: 'raw_terminal', data: { text: input }, raw: input }; } }
   if (!input || typeof input !== 'object') return;
@@ -159,6 +186,7 @@ export function normalizeAcpxEvent(input: unknown): NormalizedDriverEvent | unde
     const toolKind = typeof rawToolKind === 'string' && rawToolKind.trim() && !['tool_call', 'tool_call_update', 'tool_result'].includes(rawToolKind.trim())
       ? rawToolKind.trim()
       : undefined;
+    const contentOutput = toolContentText(update.content ?? event.content);
     return {
       type: status === 'completed' || status === 'failed' ? 'tool_result' : 'tool_call',
       data: {
@@ -166,7 +194,7 @@ export function normalizeAcpxEvent(input: unknown): NormalizedDriverEvent | unde
         name: update.title ?? event.title ?? event.name ?? 'tool',
         ...(toolKind ? { kind: toolKind } : {}),
         input: update.rawInput ?? event.rawInput ?? event.input,
-        output: update.rawOutput ?? event.rawOutput ?? event.output,
+        output: contentOutput ?? update.rawOutput ?? event.rawOutput ?? event.output,
         ...(status !== undefined ? { status } : {})
       }
     };

@@ -142,6 +142,22 @@ export interface CompanionProfile {
   adoptedAt: string;
 }
 
+/** 主会话形象：内置小猫，或从 Codex Pets ZIP 包导入的 8×9 精灵图。 */
+export interface CompanionPet {
+  id: string;
+  name: string;
+  source: 'builtin' | 'custom';
+  description?: string;
+  /** 仅在 source=custom 时存在；由 daemon 本地静态路由提供。 */
+  spriteUrl?: string;
+  previewUrl?: string;
+  columns: number;
+  rows: number;
+  /** 每行实际帧数，对应 idle / run-right / run-left / wave / jump / failed / waiting / running / review。 */
+  frameCounts: number[];
+  importedAt?: string;
+}
+
 export interface NotifyInput {
   text: string;
   ask?: boolean;

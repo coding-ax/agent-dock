@@ -907,10 +907,29 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
       event.type !== 'thinking' || (typeof event.data.text === 'string' && event.data.text.trim().length > 0)
     );
     // 终态规则与 runtime、飞书卡片共用同一实现（packages/shared/src/turn-outcome.ts）：
-    // 最终输出标记仍由 pickFinalAssistantEntry 决定（用于区分最终输出与交互卡片归属），
-    // 但所有非空 assistant 正文均直接常显在主时间线上，仅相邻的思考/工具/终端合并为穿插折叠过程块（#37 方案 A）。
+    // 最终输出标记仍由 pickFinalAssistantEntry 决定（用于区分最终输出与交互卡片归属）。
+    // 与它相邻的思考 / 工具 / 终端，以及本轮中间的进度叙述，都收进同一个过程块；
+    // 一轮只保留一个「已处理」入口，避免长会话被切成几十个无法整体收起的碎片。
     const finalEntry = terminal ? pickFinalAssistantEntry(cleanTurn) : undefined;
-    const hasAnswer = !!finalEntry;
+    // 最后一次活动之后的所有 assistant 正文都属于最终回答。pickFinalAssistantEntry 只取
+    // 最后一条，遇到「多段回答 + 收尾工具」时前面的回答会重新被折进过程块（#37 的回归点）；
+    // 这里把尾部正文整段提升为 final，既保留多段回答，又不把中间进度叙述常显出来。
+    const finalEntries = new Set<TimelineEvent>();
+    if (terminal) {
+      let lastActivityIndex = -1;
+      cleanTurn.forEach((event, index) => {
+        if (isTurnActivity(event) || event.type === 'raw_terminal') lastActivityIndex = index;
+      });
+      for (let index = lastActivityIndex + 1; index < cleanTurn.length; index++) {
+        const event = cleanTurn[index]!;
+        if (assistantDescription(event) && typeof event.data.text === 'string' && event.data.text.trim()) finalEntries.add(event);
+      }
+      // 回答写完后再跑收尾工具（飞书 group send 等）的轮次没有尾部正文，退回原规则。
+      if (!finalEntries.size && finalEntry) finalEntries.add(finalEntry);
+    }
+    const hasAnswer = finalEntries.size > 0;
+    // 完全没有思考/工具/终端的纯聊天轮次保持原来的正文行，不要为了“过程块”给普通问答套一层时间线圆点。
+    const hasAnyActivity = cleanTurn.some(event => isTurnActivity(event) || event.type === 'raw_terminal');
     type Piece = { kind: 'event'; event: TimelineEvent; final: boolean } | { kind: 'activity'; group: TimelineActivityGroup };
     const pieces: Piece[] = [];
     let currentEvents: TimelineEvent[] = [];
@@ -941,15 +960,19 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
       currentEvents = [];
     };
     for (const event of cleanTurn) {
-      if (event === finalEntry) {
+      if (finalEntries.has(event)) {
         flushActivity();
         pieces.push({ kind: 'event', event, final: true });
         continue;
       }
       if (assistantDescription(event)) {
         if (typeof event.data.text !== 'string' || !event.data.text.trim()) continue;
-        flushActivity();
-        pieces.push({ kind: 'event', event, final: false });
+        if (!hasAnyActivity) {
+          flushActivity();
+          pieces.push({ kind: 'event', event, final: false });
+          continue;
+        }
+        currentEvents.push(event);
         continue;
       }
       if (isTurnActivity(event) || event.type === 'raw_terminal') {
@@ -961,11 +984,8 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
     }
     flushActivity();
 
-    const activityIndices: number[] = [];
-    pieces.forEach((piece, index) => {
-      if (piece.kind === 'activity') activityIndices.push(index);
-    });
-    if (!activityIndices.length) {
+    const firstActivityIndex = pieces.findIndex(piece => piece.kind === 'activity');
+    if (firstActivityIndex < 0) {
       return pieces
         .filter((piece): piece is Extract<Piece, { kind: 'event' }> => piece.kind === 'event')
         .map(piece => ({ ...piece, ...meta }));
@@ -974,35 +994,22 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
     const reportedTaskStatus = task?.status ?? (terminal ? 'completed' : 'running');
     const taskStatus = reportedTaskStatus === 'completed' && !hasAnswer ? 'incomplete' : reportedTaskStatus;
     const isLatestTurn = turnIndex === turns.length - 1;
-    const singleActivity = activityIndices.length === 1;
-    const lastActivityIndex = activityIndices.at(-1)!;
-    const lastPieceIndex = pieces.length - 1;
-    const { completedAt: turnCompletedAt, ...metaWithoutCompletedAt } = meta;
-
-    return pieces.map((piece, index): TimelineSection => {
-      if (piece.kind === 'event') return { ...piece, ...meta };
-      const group = piece.group;
-      const isLastActivity = index === lastActivityIndex;
-      const hasRunningTool = group.events.some(isUnresolvedToolEvent);
-      // 轮次进行中时：末尾过程块（或仍有未收口工具的过程块）保持实时展开；
-      // 已有后续正文/过程且自身工具已收口的前置过程块默认收起成紧凑单行。
-      const isActiveTail = !terminal && (index === lastPieceIndex || hasRunningTool);
-      const sectionStartedAt = singleActivity ? (userMessage?.timestamp ?? group.startedAt) : group.startedAt;
-      const sectionCompletedAt = singleActivity ? turnCompletedAt : group.completedAt;
-      // 「未产生最终输出」提示仅在整轮无答案时挂在最后一个过程块，绝不在多过程块下重复渲染（进行中态由 TimelineItems 按 taskStatus 抑制）。
-      const sectionHasAnswer = hasAnswer || !isLastActivity;
-      return {
-        ...metaWithoutCompletedAt,
-        kind: 'activity',
-        id: `activity-${group.id}`,
-        groups: [group],
-        hasAnswer: sectionHasAnswer,
-        taskStatus,
-        isLatestTurn,
-        isActiveTail,
-        startedAt: sectionStartedAt,
-        ...(sectionCompletedAt ? { completedAt: sectionCompletedAt } : {})
-      };
+    const groups = pieces.flatMap(piece => piece.kind === 'activity' ? [piece.group] : []);
+    const activitySection: TimelineSection = {
+      ...meta,
+      kind: 'activity',
+      id: `activity-${groups[0]!.id}`,
+      groups,
+      hasAnswer,
+      taskStatus,
+      isLatestTurn,
+      // 一轮只有一个过程块：进行中保持实时展开，结束（含中断）后整体收起。
+      isActiveTail: !terminal,
+      startedAt: userMessage?.timestamp ?? groups[0]!.startedAt
+    };
+    return pieces.flatMap((piece, index): TimelineSection[] => {
+      if (piece.kind === 'event') return [{ ...piece, ...meta }];
+      return index === firstActivityIndex ? [activitySection] : [];
     });
   });
 }

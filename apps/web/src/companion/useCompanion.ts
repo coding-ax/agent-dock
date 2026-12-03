@@ -1,12 +1,14 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { api, type AssistantCompanion, type AssistantLifecycle, type AssistantLifecycleLight, type AssistantState, type AssistantTask, type LifeStage, type Session } from '../api';
+import type { AssistantCompanionPet } from '../api';
 import {
   LATE_NIGHT_END_HOUR, LATE_NIGHT_START_HOUR, RECENT_WINDOW_MS, companionStatus, countNotes, deriveMood,
   hasFailedNeedsUserTask, isMainBusy, kittenMoodMeta, sleepyThresholdMs, stabilizeKittenMood,
   type KittenMood, type KittenMoodMeta, type MoodStabilizerState, type NoteCounts
 } from './companion-model';
 import { useCompanionStore } from './companion-store';
+import { useCompanionPetStore } from './companion-pet';
 
 /** 与服务端 DEFAULT_COMPANION_NAME 一致：旧服务端没有 companion 字段时的兜底。 */
 export const DEFAULT_KITTEN_NAME = '小A同学';
@@ -126,6 +128,8 @@ export type CompanionInfo = {
   mainId?: string;
   mainSession?: Session;
   companion?: AssistantCompanion;
+  /** 当前主会话形象（旧服务端没有时为空，Kitten 会回退内置小猫）。 */
+  pet?: AssistantCompanionPet;
   name: string;
   tasks: AssistantTask[];
   counts: NoteCounts;
@@ -147,6 +151,8 @@ export type CompanionInfo = {
 export function useCompanion(): CompanionInfo {
   const state = useAssistantState();
   const data = state.data;
+  const pet = data?.pet ?? undefined;
+  useEffect(() => { useCompanionPetStore.getState().setActive(pet); }, [pet]);
   const mainId = data?.mainSessionId ?? undefined;
   // 主会话的实时状态以会话列表为准（2 秒轮询 + 打开时 SSE 直写），比 assistant-state 更快。
   const select = useCallback((sessions: Session[]) => sessions.find(session => session.id === mainId), [mainId]);
@@ -196,6 +202,7 @@ export function useCompanion(): CompanionInfo {
       mainId,
       mainSession,
       companion,
+      ...(pet ? { pet } : {}),
       name,
       tasks,
       counts,
@@ -218,7 +225,7 @@ export function useCompanion(): CompanionInfo {
       ...(lifecycle ? { lifecycle } : {}),
       ...(lifecycle?.cat ? { stage: lifecycle.cat.lifeStage, generation: lifecycle.cat.generation } : {})
     };
-  }, [state.isSuccess, mainId, mainSession, companion, tasks, archivedTasks, lifecycle, pendingDrafts, maintenanceRunning, mainState, mainError, archived, mood, recent]);
+  }, [state.isSuccess, mainId, mainSession, companion, pet, tasks, archivedTasks, lifecycle, pendingDrafts, maintenanceRunning, mainState, mainError, archived, mood, recent]);
 }
 
 /* ---------- 导航：小猫的各处入口都要能「去主会话 / 打开便签对应的会话 / 去认领」 ---------- */

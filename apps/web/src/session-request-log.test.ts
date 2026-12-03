@@ -221,7 +221,7 @@ describe('buildRoundActivity', () => {
     expect(activity.final?.data.text).toBe('结论');
   });
 
-  it('preserves all interleaved activities and earlier assistant text paragraphs without dropping segments (#37)', () => {
+  it('collects interleaved activities and earlier assistant text paragraphs into one process block', () => {
     const round = task({ id: 'task_1', status: 'completed', createdAt: '2026-09-24T00:00:01Z', updatedAt: '2026-09-24T00:00:12Z' });
     const activity = available(buildRoundActivity(round, { state: 'events', events: [
       event(2, 'thinking', { text: '第一段思考' }),
@@ -235,11 +235,11 @@ describe('buildRoundActivity', () => {
       event(10, 'text', { text: '最终总结。' })
     ] }));
 
-    expect(activity.groups).toHaveLength(2);
+    expect(activity.groups).toHaveLength(1);
     expect(processSummary(activity)).toBe('1 段思考 · 2 次工具调用');
-    // 空 thinking 过滤后，event(8) 与 event(10) 自动合并为最终输出；第一段正文保留在 earlierOutputs 与 sections 中。
-    expect(activity.earlierOutputs.map(item => item.data.text)).toEqual(['第一段正文结论。']);
+    // 空 thinking 过滤后，event(8) 与 event(10) 自动合并为最终输出；第一段进度正文收进同一个过程块。
+    expect(activity.earlierOutputs).toEqual([]);
     expect(activity.final?.data.text).toBe('第二段补充说明。最终总结。');
-    expect(activity.sections.map(section => section.kind)).toEqual(['activity', 'event', 'activity']);
+    expect(activity.sections.map(section => section.kind)).toEqual(['activity']);
   });
 });

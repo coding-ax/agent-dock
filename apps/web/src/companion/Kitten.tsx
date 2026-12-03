@@ -7,6 +7,8 @@ import {
   kittenSpriteWebp,
   type KittenMood,
 } from './kitten-moods';
+import { petFrame, useActiveCompanionPet } from './companion-pet';
+import type { AssistantCompanionPet } from '../api';
 import type { LifeStage } from '../api';
 import './companion.css';
 import './lifecycle.css';
@@ -50,6 +52,8 @@ export type KittenProps = {
   className?: string;
   style?: CSSProperties;
   onClick?: (event: MouseEvent<HTMLElement>) => void;
+  /** 指定要画的形象（设置页预览别的形象）；不传时跟当前选中的主会话形象。 */
+  pet?: AssistantCompanionPet | null;
 };
 
 export type KittenHandle = { element: HTMLDivElement | null; hop(): void; twitch(): void };
@@ -61,12 +65,16 @@ const isEditable = (target: EventTarget | null) =>
 
 export const Kitten = forwardRef<KittenHandle, KittenProps>(function Kitten({
   size = 96, variant = 'full', mood = 'idle', stage, retired = false, track = false, typingAware = false,
-  interactive = true, celebrateKey, viewTransitionName, label, className = '', style, onClick
+  interactive = true, celebrateKey, viewTransitionName, label, className = '', style, onClick, pet: petOverride
 }, ref) {
   const L = useBi();
   const root = useRef<HTMLDivElement>(null);
   const [sparkling, setSparkling] = useState(false);
   const [fallbackFor, setFallbackFor] = useState<string | null>(null);
+  const activePet = useActiveCompanionPet();
+  const pet = petOverride === undefined ? activePet : petOverride;
+  const customSprite = pet?.source === 'custom' && pet.spriteUrl ? pet.spriteUrl : undefined;
+  const [brokenSprite, setBrokenSprite] = useState<string | null>(null);
   const toggles = useRef({ twitch: false, hop: false });
   const twitchClearTimer = useRef<number | undefined>(undefined);
 
@@ -82,6 +90,16 @@ export const Kitten = forwardRef<KittenHandle, KittenProps>(function Kitten({
     }, 340);
   };
   useEffect(() => () => window.clearTimeout(twitchClearTimer.current), []);
+
+  // 精灵图是 CSS background，<img> 的 onError 兜不住；先预载，失败就回退内置小猫。
+  useEffect(() => {
+    if (!customSprite || typeof Image === 'undefined') return;
+    let cancelled = false;
+    const image = new Image();
+    image.onerror = () => { if (!cancelled) setBrokenSprite(customSprite); };
+    image.src = customSprite;
+    return () => { cancelled = true; };
+  }, [customSprite]);
   const hop = () => {
     const el = root.current;
     if (!el || prefersReducedMotion()) return;
@@ -178,7 +196,20 @@ export const Kitten = forwardRef<KittenHandle, KittenProps>(function Kitten({
   const spritePng = kittenSpritePng(mood, sparkling);
   const spriteWebp = kittenSpriteWebp(mood, sparkling);
   const useFallback = fallbackFor === spritePng;
-  const artwork = <span key={spriteKey} className="ui-cat-sprite-box ui-cat-sprite-swap">
+  const custom = customSprite && brokenSprite !== customSprite ? pet : undefined;
+  const frame = custom ? petFrame(custom, sparkling ? 'celebrating' : mood) : undefined;
+  const artwork = custom && frame
+    ? <span key={`${custom.id}-${frame.row}-${frame.frames}-${spriteKey}`} className="ui-cat-sprite-box ui-cat-sprite-swap">
+      <span
+        className={`ui-cat-pet-sprite ui-cat-pet-frames-${frame.frames}`}
+        style={{
+          backgroundImage: `url("${custom.spriteUrl}")`,
+          '--pet-row': String(frame.row),
+        } as CSSProperties}
+        aria-hidden="true"
+      />
+    </span>
+    : <span key={spriteKey} className="ui-cat-sprite-box ui-cat-sprite-swap">
     <picture>
       {!useFallback && <source media="(prefers-reduced-motion: no-preference)" type="image/webp" srcSet={spriteWebp}/>}
       <img
@@ -196,7 +227,7 @@ export const Kitten = forwardRef<KittenHandle, KittenProps>(function Kitten({
 
   const classes = `ui-cat ui-kitten ${face ? 'ui-kitten-face' : 'ui-kitten-full'} ${className}`;
   const rootStyle: CSSProperties = { width: size, height: size, ...(viewTransitionName ? { viewTransitionName } as CSSProperties : {}), ...style };
-  return <div ref={root} className={classes} data-mood={mood} data-sprite={spriteKey} data-stage={stage} data-retired={retired || undefined} style={rootStyle}>
+  return <div ref={root} className={classes} data-mood={mood} data-sprite={spriteKey} data-pet-id={pet?.id ?? 'builtin'} data-pet-source={pet?.source ?? 'builtin'} data-stage={stage} data-retired={retired || undefined} style={rootStyle}>
     {interactive
       ? <button type="button" tabIndex={onClick ? 0 : -1} aria-label={label ?? L("小猫", "Companion")} onClick={handleClick} className="ui-cat-stage" style={{ width: size, height: size }}>{artwork}</button>
       : <span className="ui-cat-stage" role={label ? 'img' : undefined} aria-label={label} style={{ width: size, height: size }}>{artwork}</span>}
