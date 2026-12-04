@@ -61,7 +61,7 @@ import { useDismissOnOutsidePointer } from './useDismissOnOutsidePointer';
 import { useDockStore, type PaneKind } from './store';
 import { createOptimisticMessageId } from './optimistic-message-id';
 import { createClientMessageId } from './client-message-id';
-import { mergePendingOptimisticMessages, shouldShowTimelineSkeleton } from './new-session-handoff';
+import { mergePendingOptimisticMessages, shouldHoldTasksForEvents, shouldShowTimelineSkeleton, timelineTasksForRender } from './new-session-handoff';
 import { useToast } from './Toast';
 import { CompanionHeader, CompanionWelcome, useIsAncestorMainSession, useMainSessionId } from './companion/CompanionHeader';
 import { ReleaseSessionDialog } from './companion/AdoptSessionDialog';
@@ -331,7 +331,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   // 首帧即处于 events 加载中时（路由骨架屏刚撤掉、或切到一个还没有缓存的会话），
   // 不要让骨架屏和后续内容各自再播一次入场动画：骨架先淡出、内容再淡入，中间会露出空帧，
   // 看起来就是加载结束后的「闪一下」。这里记录挂载时的加载态，后续渲染沿用静态样式。
-  const enteredWhileEventsLoading = useRef(events.isLoading).current;
+  // 用 isPending（还没有任何 events 数据），与骨架屏判定保持一致；离线 paused 时 isLoading 为 false。
+  const enteredWhileEventsLoading = useRef(events.isPending).current;
   // 轮询请求可能先发出、后返回，把已经切成 running 的任务又写回 queued（见 task-snapshots.ts）。
   const tasks = useQuery({
     queryKey: ['tasks', session.id],
@@ -510,9 +511,12 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       setSubmittingRecovery(current => (current?.id === recoveryId ? null : current));
     }
   }, [qc, session.archivedAt, session.id, tasks]);
+  // events 首包正常在途时不用 tasks 补用户行，否则进会话时会先闪出一列「已发送消息」，再整段跳到底部。
+  // 首包失败重试或离线暂停时立即放行（见 shouldHoldTasksForEvents）。
+  const timelineTasks = timelineTasksForRender(shouldHoldTasksForEvents(events), tasks.data);
   const timeline = useMemo(
-    () => buildTimeline(events.data, tasks.data, optimisticMessages, { showRawTerminal: effectiveEngine === 'herder' && !isHerdrJsonl }),
-    [events.data, tasks.data, optimisticMessages, effectiveEngine, isHerdrJsonl]
+    () => buildTimeline(events.data, timelineTasks, optimisticMessages, { showRawTerminal: effectiveEngine === 'herder' && !isHerdrJsonl }),
+    [events.data, timelineTasks, optimisticMessages, effectiveEngine, isHerdrJsonl]
   );
   const timelineSections = useMemo(() => buildTimelineSections(timeline, tasks.data), [timeline, tasks.data]);
   const timelineTurns = useMemo(() => groupTimelineSections(timelineSections), [timelineSections]);
@@ -1796,8 +1800,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       {actionError && <div className="flex items-center border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700"><span className="min-w-0 truncate">{actionError}</span><button className="ml-2 shrink-0" onClick={() => setActionError(undefined)} aria-label={L("关闭错误提示", "Dismiss error")}><X size={13}/></button></div>}
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
-      <div className="relative min-h-0 flex-1"><div ref={timelineScroll.containerRef} onScroll={timelineScroll.onScroll} onClickCapture={event => { if (event.target instanceof Element && event.target.closest('[data-timeline-disclosure]')) timelineScroll.pauseFollowing(); }} className="absolute inset-0 overscroll-contain overflow-y-auto [overflow-anchor:none]"><div ref={timelineScroll.contentRef} data-enter-static={enteredWhileEventsLoading ? '' : undefined} className={`${enteredWhileEventsLoading ? '' : 'ui-view-fade'} mx-auto w-full max-w-[760px] px-4 py-6 sm:px-6 sm:py-8 ${!events.isLoading && !timeline.length ? 'flex min-h-full flex-col justify-center' : ''}`}>
-        {shouldShowTimelineSkeleton(events.isLoading, timeline.length) ? <div className="space-y-5"><div className="h-4 w-3/4 ui-skeleton rounded bg-zinc-200"/><div className="h-4 w-1/2 ui-skeleton rounded bg-zinc-200"/><div className="h-20 ui-skeleton rounded-xl bg-zinc-100"/></div> : (timeline.length || visibleRecoveryCards.length > 0) ? <>{session.systemPrompt?.trim() && <div data-search-item-key={SYSTEM_PROMPT_SEARCH_KEY} data-search-active={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'true' : undefined} className={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'ui-search-active-item' : undefined}><SystemPromptBubble prompt={session.systemPrompt.trim()} forceOpen={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY}/></div>}{(() => {
+      <div className="relative min-h-0 flex-1"><div ref={timelineScroll.containerRef} onScroll={timelineScroll.onScroll} onClickCapture={event => { if (event.target instanceof Element && event.target.closest('[data-timeline-disclosure]')) timelineScroll.pauseFollowing(); }} className="absolute inset-0 overscroll-contain overflow-y-auto [overflow-anchor:none]"><div ref={timelineScroll.contentRef} data-enter-static={enteredWhileEventsLoading ? '' : undefined} className={`${enteredWhileEventsLoading ? '' : 'ui-timeline-fade'} mx-auto w-full max-w-[760px] px-4 py-6 sm:px-6 sm:py-8 ${!events.isPending && !timeline.length ? 'flex min-h-full flex-col justify-center' : ''}`}>
+        {shouldShowTimelineSkeleton(events.isPending, timeline.length) ?<div className="space-y-5"><div className="h-4 w-3/4 ui-skeleton rounded bg-zinc-200"/><div className="h-4 w-1/2 ui-skeleton rounded bg-zinc-200"/><div className="h-20 ui-skeleton rounded-xl bg-zinc-100"/></div> : (timeline.length || visibleRecoveryCards.length > 0) ? <>{session.systemPrompt?.trim() && <div data-search-item-key={SYSTEM_PROMPT_SEARCH_KEY} data-search-active={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'true' : undefined} className={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'ui-search-active-item' : undefined}><SystemPromptBubble prompt={session.systemPrompt.trim()} forceOpen={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY}/></div>}{(() => {
           const matchedRecoveryIds = new Set<string>();
           const renderRecoveryCard = (rec: TaskRecoveryRecord) => (
             <TaskRecoveryConfirmCard

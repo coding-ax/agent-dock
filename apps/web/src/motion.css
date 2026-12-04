@@ -259,6 +259,48 @@
   backdrop-filter: blur(4px);
 }
 
+/* 设置中心的长内容滚动区。外层遮罩是整屏 backdrop-filter，内容滚动若与弹窗共用绘制层，
+   Chromium 会在前几轮滚轮里反复重绘整块 1160×820 的弹窗。这里把滚动区固定成独立合成层：
+   滚动只移动它自己的层，既不会带上遮罩，也不会让 dialog 整层失效。只用于设置内容，
+   关闭弹窗即随 DOM 释放，不是全局常驻的 will-change。 */
+.ui-settings-scroller {
+  scrollbar-width: none;
+  contain: paint;
+  transform: translateZ(0);
+}
+.ui-settings-scroller::-webkit-scrollbar { display: none; }
+/* 滚动中的悬停切换不能启动过渡，否则一个 12px 按钮的颜色渐变也会把整个 dialog 层标脏。 */
+.ui-settings-scroller[data-scrolling],
+.ui-settings-scroller[data-scrolling] *,
+.ui-settings-scroller[data-scrolling] *::before,
+.ui-settings-scroller[data-scrolling] *::after {
+  transition: none !important;
+}
+.ui-settings-scrollbar {
+  position: absolute;
+  top: 5px;
+  right: 3px;
+  bottom: 5px;
+  width: 5px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--dur-base) var(--ease-swift);
+}
+.ui-settings-scrollbar[data-visible] {
+  opacity: 1;
+}
+.ui-settings-scrollbar-thumb {
+  position: absolute;
+  left: 1px;
+  top: 0;
+  width: 3px;
+  border-radius: 999px;
+  background: rgb(var(--zinc-400) / .65);
+}
+html[data-theme="dark"] .ui-settings-scrollbar-thumb {
+  background: rgb(var(--zinc-500) / .8);
+}
+
 /* 移动端侧栏滑出遮罩：常驻 DOM、随打开态平滑淡入淡出，彻底消除关闭瞬间的硬闪 */
 .ui-mobile-scrim {
   -webkit-backdrop-filter: blur(2px);
@@ -518,6 +560,11 @@ html[data-theme="dark"] .ant-message .ant-message-notice-content {
   }
   .ui-view-fade {
     animation: ui-view-fade var(--dur-base) var(--ease-out-expo) backwards;
+  }
+  /* 时间线整体入场只淡入、不位移。translateY 会让滚动容器在动画期间多出几像素可滚动高度，
+     贴底后动画一结束 scrollTop 被钳回，末尾会再「顿」一下。 */
+  .ui-timeline-fade {
+    animation: ui-overlay-in var(--dur-base) var(--ease-out-expo) backwards;
   }
   .ui-disclosure-body {
     animation: ui-disclosure-in var(--dur-base) var(--ease-out-expo) backwards;
