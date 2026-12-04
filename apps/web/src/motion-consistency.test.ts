@@ -214,8 +214,12 @@ describe('core motion primitives rendering', () => {
     const sessionPane = read('./SessionPane.tsx');
     const motionCss = read('./motion.css');
     expect(sessionPane).toContain('enteredWhileEventsLoading');
-    expect(sessionPane).toContain("enteredWhileEventsLoading ? '' : 'ui-view-fade'");
+    expect(sessionPane).toContain("enteredWhileEventsLoading ? '' : 'ui-timeline-fade'");
     expect(sessionPane).toContain('data-enter-static');
+    // 时间线整体入场只能淡入：translateY 会撑出可滚动高度，贴底后动画结束再被钳回，末尾会顿一下。
+    const timelineFade = motionCss.match(/\.ui-timeline-fade\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(timelineFade).toContain('animation: ui-overlay-in');
+    expect(timelineFade).not.toContain('transform');
     expect(motionCss).toMatch(/\[data-enter-static\]\s+\.ui-empty-state\s*\{\s*animation:\s*none\s*!important/);
   });
 });

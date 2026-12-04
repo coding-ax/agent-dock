@@ -1,4 +1,5 @@
 import { createElement } from 'react';
+import { readFileSync } from 'node:fs';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -444,6 +445,46 @@ describe('SettingsCenterDialog flat single-level rendering across categories & v
     const html = renderDialog();
     expect(html).not.toContain('settings-pwa-install-row');
     expect(html).not.toContain('安装为桌面应用');
+  });
+
+  it('keeps the dialog shadow on an unclipped wrapper that cannot be widened by its content', () => {
+    const html = renderDialog();
+    // 阴影必须挂在无 overflow 裁剪的外层，且外层要 min-w-0：否则窄屏下会被移动端 tabs 的
+    // min-content 撑宽（实测 390px 视口下 dialog 变 982px），桌面端也会在滚动时整层重绘发闪。
+    const wrapper = html.match(/<div class="ui-dialog[^"]*"/)?.[0] ?? '';
+    expect(wrapper).toContain('min-w-0');
+    expect(wrapper).toContain('shadow-[0_28px_90px');
+    // 遮罩是整屏 backdrop-filter。不允许滚动内容的重绘逃逸到遮罩/宿主层：
+    // contain:paint 把子树失效范围钉在这个不裁剪阴影的包装层内；translateZ(0) 保证冷启动首帧
+    // 就是独立层，否则 Chromium 会先合并到遮罩层、滚动开始后才重新分层（Electron 45 实测 80+ → 0）。
+    expect(wrapper).toContain('[contain:paint]');
+    expect(wrapper).toContain('[transform:translateZ(0)]');
+    const panelStart = html.indexOf('data-testid="settings-center-dialog"');
+    const panel = html.slice(panelStart, html.indexOf('>', panelStart));
+    expect(panel).toContain('overflow-hidden');
+    expect(panel).not.toContain('shadow-[0_28px_90px');
+  });
+
+  it('paints the mobile safe-area strip on the unclipped wrapper with the panel surface', () => {
+    const html = renderDialog();
+    const wrapper = html.match(/<div class="ui-dialog[^"]*"/)?.[0] ?? '';
+    // 手机端 index.css 把 safe-area padding-top 加在 .ui-dialog（即这一层）上，这一条不能透出遮罩。
+    expect(wrapper).toContain('max-sm:bg-white');
+    // 桌面端外层仍保持无背景：只负责投影，不再叠一层白底重绘。
+    expect(wrapper).not.toMatch(/(^|[\s"])bg-white/);
+  });
+
+  it('gives every settings scroll pane its own compositor layer', () => {
+    const html = renderDialog();
+    const scrollers = html.match(/class="[^"]*ui-settings-scroller[^"]*"/g) ?? [];
+    expect(scrollers.length).toBeGreaterThan(0);
+    const css = readFileSync(new URL('../motion.css', import.meta.url), 'utf8');
+    const rule = css.match(/\.ui-settings-scroller\s*\{[^}]*\}/)?.[0] ?? '';
+    expect(rule).toContain('contain: paint');
+    expect(rule).toContain('translateZ(0)');
+    expect(css).toMatch(/\.ui-settings-scroller\[data-scrolling\][^{]*\{[^}]*transition:\s*none\s*!important/);
+    expect(css).toMatch(/\.ui-settings-scroller\s*\{[^}]*scrollbar-width:\s*none/);
+    expect(html).toContain('ui-settings-scrollbar-thumb');
   });
 
   it('renders Language & Region switcher in General and switches SettingsCenter chrome cleanly to en-US', () => {

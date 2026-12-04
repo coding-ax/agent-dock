@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useMemoizedFn } from 'ahooks';
 import { decideScrollAction, isUserScrollIntent } from './scroll-decision.js';
 
@@ -6,6 +6,22 @@ export type ScrollMetrics = Pick<HTMLElement, 'scrollHeight' | 'scrollTop' | 'cl
 
 export const isNearScrollBottom = (metrics: ScrollMetrics, threshold = 64) =>
   metrics.scrollHeight - metrics.scrollTop - metrics.clientHeight <= threshold;
+
+/**
+ * ResizeObserver 回调里是否就地钉底。回调发生在布局之后、绘制之前，此时钉底，这一帧画出来就已在底部。
+ * 和帧末 flush 用同一套决策：只在跟随中，且这次高度变化按 decideScrollAction 判为 'pin' 时才钉。
+ * 用户正在上滑或已经翻走时不钉，交给帧末 flush 处理。
+ */
+export function shouldPinOnResize(following: boolean, lastUserInputAt: number, lastUserUpAt: number, now: number, metrics: ScrollMetrics): boolean {
+  if (!following) return false;
+  return decideScrollAction({
+    layoutDriven: true,
+    following,
+    userInteracting: isUserScrollIntent(lastUserInputAt, now),
+    userScrollUp: isUserScrollIntent(lastUserUpAt, now),
+    metrics
+  }) === 'pin';
+}
 
 /**
  * 时间线自动贴底。
@@ -58,8 +74,18 @@ export function useTimelineAutoScroll(scopeKey: string | undefined, contentVersi
   });
 
   // 切换会话：无条件回到底部，并重置跟随状态。
-  useEffect(() => {
+  // 用 layout effect 在首帧绘制前就钉底：缓存命中时内容随首次提交一起渲染。只靠 rAF 的话，
+  // 若这次提交恰好发生在某个 rAF 回调里，新注册的 rAF 要等到下一帧，会先画出一帧停在顶部的画面。
+  // rAF 仍保留，用来兜住提交之后同一帧里的晚到布局。
+  useLayoutEffect(() => {
     updateFollowing(true);
+    // 上一个会话的滚轮/触摸意图不能带进新会话：否则切到一个正在加载历史的长会话时，
+    // 400ms 内的「上滑」会让 RO 首帧判定 release，内容长高后不再贴底。
+    lastUserInputAtRef.current = 0;
+    lastUserUpAtRef.current = 0;
+    lastTouchYRef.current = null;
+    const container = containerRef.current;
+    if (container) container.scrollTop = container.scrollHeight;
     return stickToBottomNextFrame(true);
   }, [scopeKey, updateFollowing, stickToBottomNextFrame]);
 
@@ -118,6 +144,12 @@ export function useTimelineAutoScroll(scopeKey: string | undefined, contentVersi
     if (!targets.length) return;
     const observer = new ResizeObserver(() => {
       sizeChangedRef.current = true;
+      // 跟随中就地钉底（见 shouldPinOnResize）。只等 rAF 的话，内容长高的这一帧会先停在旧位置画出来，
+      // 下一帧才跳到底：进会话时整段历史一次渲染出来，就是「先出现、再突然滚到底」。
+      const container = containerRef.current;
+      if (container && shouldPinOnResize(followingRef.current, lastUserInputAtRef.current, lastUserUpAtRef.current, performance.now(), container)) {
+        container.scrollTop = container.scrollHeight;
+      }
       scheduleFlush();
     });
     for (const target of targets) observer.observe(target);

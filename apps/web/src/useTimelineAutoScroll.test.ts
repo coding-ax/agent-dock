@@ -1,5 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { isNearScrollBottom } from './useTimelineAutoScroll';
+import { isNearScrollBottom, shouldPinOnResize } from './useTimelineAutoScroll';
+
+const metrics = (scrollTop: number, scrollHeight = 3_000, clientHeight = 400) => ({ scrollHeight, scrollTop, clientHeight });
+const atBottom = metrics(2_600);
+const readingHistory = metrics(800);
 
 describe('timeline auto-scroll', () => {
   it('follows while the viewport is at or near the latest content', () => {
@@ -22,6 +26,19 @@ describe('timeline auto-scroll', () => {
   it('still stops following when a collapse leaves a genuinely large gap to the bottom', () => {
     // 用户在中上部阅读历史时其上一块又折叠，离底部仍有很大距离 → 保持不跟随。
     expect(isNearScrollBottom({ scrollHeight: 2_540, scrollTop: 1_000, clientHeight: 400 })).toBe(false);
+  });
+
+  it('pins inside the resize callback while following, so content growth is painted at the bottom', () => {
+    expect(shouldPinOnResize(true, 0, 0, 1_000, atBottom)).toBe(true);
+    // 慢一帧也不影响：内容一次长高后仍在底部附近，layoutDriven 直接钉底。
+    expect(shouldPinOnResize(true, 0, 0, 1_000, metrics(2_400))).toBe(true);
+  });
+
+  it('never yanks history readers: no pin when released or when scrolling up', () => {
+    expect(shouldPinOnResize(false, 0, 0, 1_000, readingHistory)).toBe(false);
+    expect(shouldPinOnResize(true, 950, 950, 1_000, readingHistory)).toBe(false);
+    // 用户正在向下滚且仍在底部：继续钉底，流式输出不中断。
+    expect(shouldPinOnResize(true, 950, 0, 1_000, atBottom)).toBe(true);
   });
 });
 

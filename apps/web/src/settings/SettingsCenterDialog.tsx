@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentType, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type RefObject } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { localizeThemeDisplay } from '@agent-dock/agent-dock-shared';
 import {
@@ -146,6 +146,82 @@ function searchItemIcon(item: SettingsSearchItem): SettingsIconComponent {
     case 'notifications': return Bell;
     default: return Settings;
   }
+}
+
+/** 设置内容滚动区：隐藏会拖脏整层的原生滚动条，用独立小 thumb 提示位置。 */
+function SettingsScrollPane({
+  scrollRef,
+  children,
+  className = ''
+}: {
+  scrollRef?: RefObject<HTMLDivElement | null>;
+  children: ReactNode;
+  className?: string;
+}) {
+  const viewportRef = useRef<HTMLDivElement>(null);
+  const trackRef = useRef<HTMLDivElement>(null);
+  const thumbRef = useRef<HTMLSpanElement>(null);
+  const idleTimer = useRef<number | undefined>(undefined);
+  const attachRef = useCallback((node: HTMLDivElement | null) => {
+    viewportRef.current = node;
+    if (scrollRef) scrollRef.current = node;
+  }, [scrollRef]);
+
+  const syncThumb = () => {
+    const viewport = viewportRef.current;
+    const track = trackRef.current;
+    const thumb = thumbRef.current;
+    if (!viewport || !track || !thumb) return;
+    const maxScroll = viewport.scrollHeight - viewport.clientHeight;
+    if (maxScroll <= 4) {
+      track.removeAttribute('data-visible');
+      thumb.style.height = '0px';
+      return;
+    }
+    const trackHeight = track.clientHeight;
+    const thumbHeight = Math.max(28, Math.round(trackHeight * viewport.clientHeight / viewport.scrollHeight));
+    const top = Math.round((trackHeight - thumbHeight) * (viewport.scrollTop / maxScroll));
+    thumb.style.height = `${thumbHeight}px`;
+    thumb.style.transform = `translate3d(0, ${top}px, 0)`;
+  };
+  const reveal = () => {
+    const viewport = viewportRef.current;
+    const track = trackRef.current;
+    if (!viewport || !track || viewport.scrollHeight <= viewport.clientHeight + 4) return;
+    track.dataset.visible = '';
+    window.clearTimeout(idleTimer.current);
+    idleTimer.current = window.setTimeout(() => track.removeAttribute('data-visible'), 700);
+  };
+
+  useLayoutEffect(() => { syncThumb(); });
+  useEffect(() => {
+    const viewport = viewportRef.current;
+    if (!viewport) return;
+    const observer = new ResizeObserver(syncThumb);
+    observer.observe(viewport);
+    if (viewport.firstElementChild) observer.observe(viewport.firstElementChild);
+    return () => {
+      observer.disconnect();
+      window.clearTimeout(idleTimer.current);
+    };
+  }, []);
+
+  return (
+    <div className="relative min-h-0 flex-1">
+      <div
+        ref={attachRef}
+        className={`ui-settings-scroller absolute inset-0 ${className}`}
+        onScroll={() => { syncThumb(); reveal(); }}
+        onPointerEnter={reveal}
+        onPointerLeave={() => trackRef.current?.removeAttribute('data-visible')}
+      >
+        {children}
+      </div>
+      <div ref={trackRef} className="ui-settings-scrollbar" aria-hidden="true">
+        <span ref={thumbRef} className="ui-settings-scrollbar-thumb"/>
+      </div>
+    </div>
+  );
 }
 
 /** 统一平铺区块外壳：精致小节标题、轻量图标、状态徽标与锚点高亮。 */
@@ -511,6 +587,8 @@ export function SettingsCenterDialog({
   const panelRef = useRef<HTMLDivElement>(null);
   const contentScrollRef = useRef<HTMLDivElement>(null);
   const mobileTabsRef = useRef<HTMLDivElement>(null);
+  const scrollingElRef = useRef<HTMLDivElement | null>(null);
+  const scrollIdleTimerRef = useRef<number | undefined>(undefined);
   const activeTheme = useActiveTheme();
   const companion = useCompanion();
   const desktopUpdate = useDesktopUpdate();
@@ -528,6 +606,38 @@ export function SettingsCenterDialog({
     ? resolveDesktopUpdateBadge(desktopUpdate.state, desktopUpdate.installing)
     : resolveServerUpdateBadge(updateQuery.data, selfUpdateClient);
   const showPwaInstall = !desktopUpdate.api && pwa.visible;
+
+  // 滚轮/触摸滚动时，指针下的元素会不停进出 hover；哪怕每次只过渡颜色或阴影，Chromium 也会
+  // 重绘整块 dialog 合成层（Electron 45 实测每轮 50+ 次）。滚动期间暂时关掉内容区 transition，
+  // 停稳 160ms 后恢复。必须用原生 capture：React 合成 wheel 回调晚于合成线程的滚动起始。
+  useEffect(() => {
+    const panel = panelRef.current;
+    if (!panel) return;
+    const hold = (event: Event) => {
+      const target = event.target;
+      const el = target instanceof Element ? target.closest('.ui-settings-scroller') : null;
+      if (!(el instanceof HTMLDivElement)) return;
+      if (scrollingElRef.current && scrollingElRef.current !== el) delete scrollingElRef.current.dataset.scrolling;
+      scrollingElRef.current = el;
+      // 同一个值也重复写会触发 style invalidation；只在首次滚动时写一次。
+      if (el.dataset.scrolling === undefined) el.dataset.scrolling = '';
+      window.clearTimeout(scrollIdleTimerRef.current);
+      scrollIdleTimerRef.current = window.setTimeout(() => {
+        delete el.dataset.scrolling;
+        if (scrollingElRef.current === el) scrollingElRef.current = null;
+      }, 160);
+    };
+    panel.addEventListener('wheel', hold, { passive: true, capture: true });
+    panel.addEventListener('touchmove', hold, { passive: true, capture: true });
+    panel.addEventListener('scroll', hold, { passive: true, capture: true });
+    return () => {
+      panel.removeEventListener('wheel', hold, { capture: true });
+      panel.removeEventListener('touchmove', hold, { capture: true });
+      panel.removeEventListener('scroll', hold, { capture: true });
+      window.clearTimeout(scrollIdleTimerRef.current);
+      if (scrollingElRef.current) delete scrollingElRef.current.dataset.scrolling;
+    };
+  }, []);
 
   // 同步外部深链切换（如点击飞书快捷入口、通知页「前往飞书设置」、或外部传入历史二级 tab）
   useEffect(() => {
@@ -706,12 +816,12 @@ export function SettingsCenterDialog({
   };
 
   const renderFlatScrollPane = (content: ReactNode) => (
-    <div
-      ref={contentScrollRef}
-      className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-5"
+    <SettingsScrollPane
+      scrollRef={contentScrollRef}
+      className="overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-5"
     >
       {content}
-    </div>
+    </SettingsScrollPane>
   );
 
   const renderActivePanel = () => {
@@ -903,6 +1013,12 @@ export function SettingsCenterDialog({
       className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-scrim/35 p-0 md:p-4"
       onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}
     >
+      {/* 投影放在不裁剪的外层，入退场动画（ui-dialog）也挂在这一层。
+          阴影和 overflow-hidden 的白底面板放在同一个元素上时，Chromium 每滚一帧都要更新一次
+          整块视口大的遮罩合成层（实测 Electron 45 / Chrome 158），设置页滚动发闪就出在这里。
+          max-sm:bg-white：手机端的 safe-area padding-top 落在这一层（见 index.css），
+          这一条必须和面板同色，否则会透出遮罩。 */}
+      <div className="ui-dialog flex h-[100dvh] w-full min-w-0 rounded-none shadow-[0_28px_90px_rgba(0,0,0,.28)] [contain:paint] [transform:translateZ(0)] max-sm:bg-white md:h-[min(820px,calc(100dvh-2rem))] md:w-[min(1160px,calc(100vw-2rem))] md:rounded-2xl">
       <div
         ref={panelRef}
         tabIndex={-1}
@@ -910,7 +1026,7 @@ export function SettingsCenterDialog({
         aria-modal="true"
         aria-labelledby="settings-center-title"
         data-testid="settings-center-dialog"
-        className="ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white text-zinc-900 shadow-[0_28px_90px_rgba(0,0,0,.28)] outline-none md:h-[min(820px,calc(100dvh-2rem))] md:w-[min(1160px,calc(100vw-2rem))] md:flex-row md:rounded-2xl md:border"
+        className="flex h-full w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white text-zinc-900 outline-none md:flex-row md:rounded-2xl md:border"
       >
         {/* ==================== 桌面 / 平板横屏：左侧单层扁平导航栏 ==================== */}
         <aside
@@ -1156,94 +1272,96 @@ export function SettingsCenterDialog({
 
           {/* 主面板区域：搜索结果 OR 单层分类直接平铺内容 */}
           {searching ? (
-            <div
-              data-testid="settings-search-results"
-              className="ui-view-fade min-h-0 flex-1 overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6"
+            <SettingsScrollPane
+              className="ui-view-fade overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6"
             >
-              <div className="mx-auto max-w-2xl">
-                <div className="mb-3 flex items-center justify-between gap-2 md:hidden">
-                  <span className="text-[12px] font-medium text-zinc-500">
-                    {L(`找到 ${searchResults.length} 项匹配设置`, `Found ${searchResults.length} matching setting(s)`)}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setSearchQuery('')}
-                    className="text-[12px] font-medium text-accent hover:underline"
-                  >
-                    {t('settings.center.clearSearchAria')}
-                  </button>
-                </div>
-                {searchResults.length > 0 ? (
-                  <div className="space-y-2">
-                    {searchResults.map((item, idx) => {
-                      const Icon = searchItemIcon(item);
-                      const catMeta = categoryMap[item.category];
-                      const highlighted = idx === activeResultIdx;
-                      return (
-                        <button
-                          key={item.id}
-                          type="button"
-                          data-testid={`settings-search-result-${item.id}`}
-                          onMouseEnter={() => setActiveResultIdx(idx)}
-                          onClick={() => handleSelectSearchItem(item)}
-                          className={`ui-press flex w-full min-w-0 items-center gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors ${
-                            highlighted
-                              ? 'border-accent/60 bg-accent-soft/45 ring-1 ring-accent/25'
-                              : 'border-zinc-200 bg-white hover:border-zinc-300 hover:bg-zinc-50/80'
-                          }`}
-                        >
-                          <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl border ${
-                            highlighted
-                              ? 'border-accent/30 bg-white text-accent'
-                              : 'border-zinc-200/80 bg-zinc-50 text-zinc-600'
-                          }`}>
-                            <Icon size={16}/>
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div className="flex flex-wrap items-center gap-1.5">
-                              <span className="truncate text-[13.5px] font-semibold text-zinc-900">{item.title}</span>
-                              <span className="shrink-0 rounded-full border border-zinc-200 bg-zinc-50 px-2 py-px text-[10.5px] font-medium text-zinc-500">
-                                {catMeta.label}
-                              </span>
-                            </div>
-                            <p className="mt-0.5 truncate text-[12px] text-zinc-500">{item.description}</p>
-                          </div>
-                          <ArrowRight size={14} className={`shrink-0 transition-transform ${highlighted ? 'translate-x-0.5 text-accent' : 'text-zinc-400'}`}/>
-                        </button>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-200 bg-zinc-50/50 px-6 py-12 text-center">
-                    <span className="grid h-11 w-11 place-items-center rounded-2xl bg-zinc-100 text-zinc-400">
-                      <Search size={18}/>
+              <div data-testid="settings-search-results">
+                <div className="mx-auto max-w-2xl">
+                  <div className="mb-3 flex items-center justify-between gap-2 md:hidden">
+                    <span className="text-[12px] font-medium text-zinc-500">
+                      {L(`找到 ${searchResults.length} 项匹配设置`, `Found ${searchResults.length} matching setting(s)`)}
                     </span>
-                    <div className="mt-3 text-[13.5px] font-semibold text-zinc-800">{t('settings.center.searchEmptyTitle', { query: searchQuery.trim() })}</div>
-                    <p className="mt-1 max-w-sm text-[12px] leading-5 text-zinc-500">
-                      {t('settings.center.searchEmptyHint')}
-                    </p>
-                    <div className="mt-4 flex flex-wrap justify-center gap-1.5">
-                      {suggestedTags.map(tag => (
-                        <button
-                          key={tag}
-                          type="button"
-                          onClick={() => setSearchQuery(tag)}
-                          className="ui-press rounded-full border border-zinc-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
-                        >
-                          {tag}
-                        </button>
-                      ))}
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setSearchQuery('')}
+                      className="text-[12px] font-medium text-accent hover:underline"
+                    >
+                      {t('settings.center.clearSearchAria')}
+                    </button>
                   </div>
-                )}
+                  {searchResults.length > 0 ? (
+                    <div className="space-y-2">
+                      {searchResults.map((item, idx) => {
+                        const Icon = searchItemIcon(item);
+                        const catMeta = categoryMap[item.category];
+                        const highlighted = idx === activeResultIdx;
+                        return (
+                          <button
+                            key={item.id}
+                            type="button"
+                            data-testid={`settings-search-result-${item.id}`}
+                            onMouseEnter={() => setActiveResultIdx(idx)}
+                            onClick={() => handleSelectSearchItem(item)}
+                            className={`ui-press flex w-full min-w-0 items-center gap-3 rounded-xl border px-3.5 py-3 text-left transition-colors ${
+                              highlighted
+                                ? 'border-accent/60 bg-accent-soft/45 ring-1 ring-accent/25'
+                                : 'border-zinc-200 bg-white hover:border-zinc-300 hover:bg-zinc-50/80'
+                            }`}
+                          >
+                            <span className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl border ${
+                              highlighted
+                                ? 'border-accent/30 bg-white text-accent'
+                                : 'border-zinc-200/80 bg-zinc-50 text-zinc-600'
+                            }`}>
+                              <Icon size={16}/>
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="truncate text-[13.5px] font-semibold text-zinc-900">{item.title}</span>
+                                <span className="shrink-0 rounded-full border border-zinc-200 bg-zinc-50 px-2 py-px text-[10.5px] font-medium text-zinc-500">
+                                  {catMeta.label}
+                                </span>
+                              </div>
+                              <p className="mt-0.5 truncate text-[12px] text-zinc-500">{item.description}</p>
+                            </div>
+                            <ArrowRight size={14} className={`shrink-0 transition-transform ${highlighted ? 'translate-x-0.5 text-accent' : 'text-zinc-400'}`}/>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-zinc-200 bg-zinc-50/50 px-6 py-12 text-center">
+                      <span className="grid h-11 w-11 place-items-center rounded-2xl bg-zinc-100 text-zinc-400">
+                        <Search size={18}/>
+                      </span>
+                      <div className="mt-3 text-[13.5px] font-semibold text-zinc-800">{t('settings.center.searchEmptyTitle', { query: searchQuery.trim() })}</div>
+                      <p className="mt-1 max-w-sm text-[12px] leading-5 text-zinc-500">
+                        {t('settings.center.searchEmptyHint')}
+                      </p>
+                      <div className="mt-4 flex flex-wrap justify-center gap-1.5">
+                        {suggestedTags.map(tag => (
+                          <button
+                            key={tag}
+                            type="button"
+                            onClick={() => setSearchQuery(tag)}
+                            className="ui-press rounded-full border border-zinc-200 bg-white px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
+                          >
+                            {tag}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
               </div>
-            </div>
+            </SettingsScrollPane>
           ) : (
             <div key={category} className="ui-view-fade flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
               {renderActivePanel()}
             </div>
           )}
         </div>
+      </div>
       </div>
     </div>
   );
