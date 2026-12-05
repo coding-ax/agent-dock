@@ -698,6 +698,55 @@ describe('HerdrAgentDriver end-to-end against real UDS mock server', () => {
     await driver.stop({ discardSession: true });
   });
 
+  it('keeps a long turn alive while it keeps producing output past the configured timeout', async () => {
+    server = new MockHerdrServer({
+      onPrompt: (pane, _text, helpers) => {
+        helpers.setStatus(pane.pane.pane_id, 'working');
+        for (let index = 0; index < 8; index++) {
+          setTimeout(() => helpers.appendOutput(pane.pane.pane_id, `progress ${index}\n`), 120 * (index + 1));
+        }
+        setTimeout(() => {
+          helpers.appendOutput(pane.pane.pane_id, 'LONG_TASK_DONE\n');
+          helpers.setStatus(pane.pane.pane_id, 'done');
+        }, 1_150);
+      }
+    });
+    const socketPath = await server.listen();
+    const events: HerdrDriverEvent[] = [];
+    const driver = new HerdrAgentDriver(makeAgent('muse'), {
+      sessionId: 'ses_long_activity',
+      settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false },
+      pollIntervalMs: 40,
+      turnTimeoutMs: 700,
+      onEvent: evt => events.push(evt)
+    });
+
+    await driver.start();
+    await expect(driver.send('keep making progress')).resolves.toBeUndefined();
+    expect(events.some(event => String(event.data?.text ?? '').includes('LONG_TASK_DONE'))).toBe(true);
+    await driver.stop({ discardSession: true });
+  });
+
+  it('reports an idle timeout only after the configured window without activity', async () => {
+    server = new MockHerdrServer({
+      onPrompt: (pane, _text, helpers) => {
+        helpers.setStatus(pane.pane.pane_id, 'working');
+      }
+    });
+    const socketPath = await server.listen();
+    const driver = new HerdrAgentDriver(makeAgent('muse'), {
+      sessionId: 'ses_idle_timeout',
+      settings: { ...DEFAULT_HERDR_ENGINE_SETTINGS, socketPath, autoStartServer: false, enableTranscriptSidecar: false },
+      pollIntervalMs: 40,
+      turnTimeoutMs: 300,
+      onEvent: () => {}
+    });
+
+    await driver.start();
+    await expect(driver.send('never answer')).rejects.toThrow(/idle timed out: no output or tool activity for 300ms/);
+    await driver.stop({ discardSession: true });
+  });
+
   it('interrupts with Esc first and clears restored TUI prompt line via Ctrl+E/Ctrl+U before the next turn (BUG-23)', async () => {
     const promptsReceived: string[] = [];
     let inputLineBuffer = '';
