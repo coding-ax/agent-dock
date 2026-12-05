@@ -6,12 +6,13 @@ const send = message => process.stdout.write(`${JSON.stringify(message)}\n`);
 const sessions = new Set();
 const activeHeldTurns = new Map();
 let currentModeId = 'agent';
+const modeIds = (process.env.mock_mode_ids || 'agent,read-only,agent-full-access').split(',').map(s => s.trim()).filter(Boolean);
 const rawModels = process.env.mock_acp_models_file
   ? readFileSync(process.env.mock_acp_models_file, 'utf8')
   : (process.env.mock_acp_models || '');
 const advertisedModelIds = rawModels.split(/[,\r\n]+/).map(s => s.trim()).filter(Boolean);
 let currentModelId = advertisedModelIds[0];
-const modes = () => ({ currentModeId, availableModes: ['agent', 'read-only', 'agent-full-access'].map(id => ({ id, name: id })) });
+const modes = () => ({ currentModeId, availableModes: modeIds.map(id => ({ id, name: id })) });
 const models = () => advertisedModelIds.length
   ? { currentModelId: currentModelId || advertisedModelIds[0], availableModels: advertisedModelIds.map(id => ({ modelId: id, name: id })) }
   : undefined;
@@ -56,6 +57,7 @@ rl.on('line', async line => {
   }
   if (method === 'session/set_mode') {
     if (process.env.mock_reject_mode === '1') return send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Mode rejected' } });
+    if (!modeIds.includes(params.modeId)) return send({ jsonrpc: '2.0', id, error: { code: -32602, message: `Mode ${params.modeId} is not available in this session` } });
     currentModeId = params.modeId;
     return send({ jsonrpc: '2.0', id, result: {} });
   }

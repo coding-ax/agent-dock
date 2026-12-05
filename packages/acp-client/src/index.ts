@@ -220,6 +220,11 @@ export function normalizeAcpxEvent(input: unknown): NormalizedDriverEvent | unde
 function shellQuote(value: string) { return `'${value.replaceAll("'", "'\\''")}'`; }
 export function renderAgentCommand(agent: AgentConfig) { return [agent.command, ...agent.args].map(shellQuote).join(' '); }
 function isCodexAgent(agent: AgentConfig) { return agent.id === 'codex' || agent.args.includes(agentLauncherPath('codex')); }
+function isClaudeAgent(agent: AgentConfig) {
+  return agent.id === 'claude'
+    || agent.id === 'claude-code'
+    || agent.args.some(arg => /claude-(?:agent|code)-acp|claude-acp/i.test(arg));
+}
 export function buildAcpxSessionOptions(agent: AgentConfig) {
   return {
     ...(agent.model ? { model: agent.model } : {}),
@@ -999,19 +1004,53 @@ export class AcpxAdapter {
       this.handle = await this.runtime.ensureSession(this.sessionInput());
     }
   }
+  private async applyPermissionMode() {
+    if (isCodexAgent(this.agent)) return this.applyCodexPermissionMode();
+    if (isClaudeAgent(this.agent)) return this.applyClaudePermissionMode();
+  }
+  private async setSessionMode(mode: string) {
+    const handle = this.handle!;
+    await this.withControlTimeout('setMode', signal =>
+      Promise.resolve(this.runtime.setMode!({ handle, mode, signal }))
+    );
+  }
   private async applyCodexPermissionMode() {
     if (!this.handle || !isCodexAgent(this.agent)) return;
     // ACP 客户端自动批准与 Codex 自身的审批/沙箱模式是两层配置。
     // 每次发送前重申模式，恢复旧会话或收回 full-trust 后也不能沿用旧授权。
     const mode = this.permissionMode === 'full-trust' ? 'agent-full-access' : 'read-only';
     if (!this.runtime.setMode) throw new Error('当前 ACPX 不支持配置 Codex 权限模式，已停止执行。');
-    const handle = this.handle;
     try {
-      await this.withControlTimeout('setMode', signal =>
-        Promise.resolve(this.runtime.setMode!({ handle, mode, signal }))
-      );
+      await this.setSessionMode(mode);
     }
     catch (cause) { throw new Error(`无法将 Codex 权限模式设为 ${mode}，已停止执行。`, { cause }); }
+  }
+  private async applyClaudePermissionMode() {
+    if (!this.handle || !isClaudeAgent(this.agent)) return;
+    // claude-agent-acp 0.106 起内置默认模式是 auto，且会话恢复会沿用 transcript
+    // 里的 auto。auto 的分类器可能在 canUseTool/ACP 之前直接拒绝工具调用，
+    // 使客户端 full-trust 回调完全失效，因此必须显式同步到 ACP 会话。
+    if (!this.runtime.setMode) throw new Error('当前 ACPX 不支持配置 Claude 权限模式，已停止执行。');
+    const bypassAllowed = this.permissionMode === 'full-trust'
+      && !(this.riskPolicy?.enabled && !this.riskPolicy.authorized);
+    const mode = bypassAllowed ? 'bypassPermissions' : 'default';
+    try {
+      await this.setSessionMode(mode);
+    }
+    catch (cause) {
+      // 以 root 运行或企业策略禁用 bypass 时，Claude ACP 会拒绝该模式。
+      // 退回 default 让权限请求重新经过 ACP onPermissionRequest，而不是停摆。
+      if (mode === 'bypassPermissions') {
+        try {
+          await this.setSessionMode('default');
+          return;
+        }
+        catch (fallbackCause) {
+          throw new Error('无法将 Claude 权限模式设为 default，已停止执行。', { cause: fallbackCause });
+        }
+      }
+      throw new Error(`无法将 Claude 权限模式设为 ${mode}，已停止执行。`, { cause });
+    }
   }
   async start() {
     this.sessionRebuiltOnLastStart = false;
@@ -1023,7 +1062,7 @@ export class AcpxAdapter {
     let recoveredModel = false;
     while (true) {
       try {
-        await this.applyCodexPermissionMode();
+        await this.applyPermissionMode();
         await this.applyReasoningEffort(syncedReasoning);
         await this.applyFastMode(syncedFastMode);
         break;
@@ -1304,7 +1343,7 @@ export class AcpxAdapter {
   }
   private async sendTurn(prompt: string) {
     if (!this.handle) await this.start();
-    await this.applyCodexPermissionMode();
+    await this.applyPermissionMode();
     const requestId = `req-${crypto.randomUUID()}`;
     const beforeRecord = await this.sessionStore.load(this.sessionKey).catch(() => undefined) as any;
     const prevUsageKeys = new Set<string>(Object.keys(beforeRecord?.request_token_usage ?? {}));
@@ -1379,7 +1418,7 @@ export class AcpxAdapter {
           await this.stop({ discardSession: true }).catch(() => undefined);
           await this.resetPersistentState();
           await this.ensureSessionWithModelRecovery();
-          await this.applyCodexPermissionMode();
+          await this.applyPermissionMode();
           await this.applyReasoningEffort();
           await this.applyFastMode();
           continue;
@@ -1465,7 +1504,7 @@ export class AcpxAdapter {
       await this.stop({ discardSession: true }).catch(() => undefined);
       await this.resetPersistentState();
       this.handle = await this.runtime.ensureSession(this.sessionInput());
-      await this.applyCodexPermissionMode().catch(() => undefined);
+      await this.applyPermissionMode().catch(() => undefined);
       await this.loadConfigOptions(true).catch(() => undefined);
       this.startedConfigFingerprint = await computeAgentRuntimeFingerprint(this.agent).catch(() => undefined);
     } catch {
@@ -1506,7 +1545,7 @@ export class AcpxAdapter {
         await this.syncDesiredOptionsBeforeEnsure();
         this.handle = await this.runtime.ensureSession(this.sessionInput());
         await this.applyModelOnLiveHandle(model, knownModelOptionId);
-        await this.applyCodexPermissionMode();
+        await this.applyPermissionMode();
         await this.applyReasoningEffort();
         await this.applyFastMode();
         if (!this.cachedConfigOptions?.length) {
@@ -1535,7 +1574,7 @@ export class AcpxAdapter {
         if (freshModelOption && freshModelOption.currentValue !== model) {
           await this.applyModelOnLiveHandle(model, typeof freshModelOption.id === 'string' ? freshModelOption.id : knownModelOptionId);
         }
-        await this.applyCodexPermissionMode();
+        await this.applyPermissionMode();
         await this.applyReasoningEffort();
         await this.applyFastMode();
         if (!this.cachedConfigOptions?.length) {
