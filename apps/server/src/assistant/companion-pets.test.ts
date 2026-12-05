@@ -17,6 +17,20 @@ const png = (width: number, height: number) => {
   return buffer;
 };
 
+const webp = (width: number, height: number) => {
+  const payload = Buffer.alloc(5);
+  payload[0] = 0x2f;
+  payload.writeUInt32LE(((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14), 1);
+  const chunk = Buffer.alloc(8);
+  chunk.write('VP8L', 0, 'ascii');
+  chunk.writeUInt32LE(payload.length, 4);
+  const body = Buffer.concat([Buffer.from('WEBP', 'ascii'), chunk, payload, Buffer.alloc(1)]);
+  const riff = Buffer.alloc(8);
+  riff.write('RIFF', 0, 'ascii');
+  riff.writeUInt32LE(body.length, 4);
+  return Buffer.concat([riff, body]);
+};
+
 function makeZip(entries: Record<string, Buffer | string>): Buffer {
   const chunks: Buffer[] = [];
   const central: Buffer[] = [];
@@ -91,6 +105,22 @@ describe('CompanionPetStore', () => {
     const asset = await store.asset('pixel-coder', 'spritesheet');
     expect(asset?.mime).toBe('image/png');
     expect(asset?.data.length).toBe(33);
+  });
+
+  it('preserves WebP spritesheets and serves them with the right MIME type', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'agentdock-pets-'));
+    dirs.push(root);
+    const store = new CompanionPetStore(root, new MemorySettings());
+    const zip = makeZip({
+      'dimo/pet.json': JSON.stringify({ id: 'dimo', displayName: 'Dimo', spritesheetPath: 'spritesheet.webp' }),
+      'dimo/spritesheet.webp': webp(1536, 1872)
+    });
+
+    const imported = await store.importZip(zip);
+    expect(imported.pet).toMatchObject({ id: 'dimo', columns: 8, rows: 9 });
+    const asset = await store.asset('dimo', 'spritesheet');
+    expect(asset?.mime).toBe('image/webp');
+    expect(asset?.data.subarray(8, 12).toString('ascii')).toBe('WEBP');
   });
 
   it('falls back to the built-in kitten when the active directory disappears', async () => {
