@@ -155,6 +155,60 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     expect(await readFile(log, 'utf8')).not.toContain('session/prompt');
   });
 
+  it('syncs Claude ACP mode before every prompt so auto mode cannot bypass full-trust', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-claude-mode-')); dirs.push(cwd);
+    const log = join(cwd, 'requests.jsonl');
+    const agent = {
+      id: 'claude', name: 'Claude', command: process.execPath,
+      args: [resolve('tests/fixtures/mock-acp-agent.mjs')], protocol: 'acp' as const, cwd,
+      env: { mock_echo_mode: '1', mock_request_log: log, mock_mode_ids: 'default,bypassPermissions' },
+      permissionMode: 'full-trust' as const, timeout: 10, capabilities: { pause: false, resume: true }, builtin: false
+    };
+    const texts: string[] = [];
+    const adapter = new AcpxAdapter(agent, { sessionKey: 'claude-mode-regression', onEvent: event => { if (event.type === 'text') texts.push(event.data.text); } });
+    try {
+      await adapter.start();
+      await adapter.send('full-trust');
+      adapter.setPermissionMode('ask');
+      await adapter.send('ask');
+      adapter.setRiskPolicy({ enabled: true, authorized: false, pattern: 'rm -rf' });
+      adapter.setPermissionMode('full-trust');
+      await adapter.send('risk-policy');
+      adapter.setRiskPolicy(undefined);
+      await adapter.send('full-trust-again');
+    } finally { await adapter.stop(); }
+    expect(texts).toEqual([
+      'Mock reply: full-trust mode=bypassPermissions',
+      'Mock reply: ask mode=default',
+      'Mock reply: risk-policy mode=default',
+      'Mock reply: full-trust-again mode=bypassPermissions'
+    ]);
+    const requests = (await readFile(log, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
+    let currentMode = '';
+    const modesBeforePrompts: string[] = [];
+    for (const request of requests) {
+      if (request.method === 'session/set_mode') currentMode = request.params.modeId;
+      if (request.method === 'session/prompt') modesBeforePrompts.push(currentMode);
+    }
+    expect(modesBeforePrompts).toEqual(['bypassPermissions', 'default', 'default', 'bypassPermissions']);
+  });
+
+  it('falls back to Claude default mode when bypassPermissions is disabled', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-claude-mode-fallback-')); dirs.push(cwd);
+    const texts: string[] = [];
+    const adapter = new AcpxAdapter({
+      id: 'claude', name: 'Claude', command: process.execPath,
+      args: [resolve('tests/fixtures/mock-acp-agent.mjs')], protocol: 'acp', cwd,
+      env: { mock_echo_mode: '1', mock_mode_ids: 'default,auto' },
+      permissionMode: 'full-trust', timeout: 10, capabilities: { pause: false, resume: true }, builtin: false
+    }, { sessionKey: 'claude-mode-fallback', onEvent: event => { if (event.type === 'text') texts.push(event.data.text); } });
+    try {
+      await adapter.start();
+      await adapter.send('fallback');
+    } finally { await adapter.stop(); }
+    expect(texts).toEqual(['Mock reply: fallback mode=default']);
+  });
+
   it('initializes a custom Mock ACP agent and streams normalized events', async () => {
     const cwd = await mkdtemp(join(tmpdir(), 'agentdock-acp-')); dirs.push(cwd);
     const fixture = resolve(process.cwd(), 'tests/fixtures/mock-acp-agent.mjs');

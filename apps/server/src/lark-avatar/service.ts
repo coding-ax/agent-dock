@@ -390,6 +390,25 @@ const timeMs = (value: number, fallback: number): number => {
 const isEffectiveContextMessage = (message: LarkIncomingMessage): boolean =>
   (message.type === 2 || message.type === 4) && Boolean(message.content.trim());
 
+/**
+ * 普通群里的「引用」也会带 rootId/parentId，但它仍属于主消息流；
+ * 真正的话题消息带 threadId，话题群则整群都是话题。
+ * 只凭 rootId 判断会把主会话引用错分到话题会话。
+ */
+const threadAnchorFor = (
+  message: Pick<LarkIncomingMessage, 'messageId' | 'rootId' | 'threadId'>,
+  chatType: string,
+  chatMode?: number
+): string => {
+  if (chatType === 'topic') return message.rootId || message.messageId;
+  if (message.threadId || (chatType === 'group' && (chatMode === 2 || chatMode === 3))) {
+    return message.rootId || message.threadId;
+  }
+  // 私聊沿用既有行为：rootId 视为话题根，不影响普通群引用的分流。
+  if (chatType === 'p2p' && message.rootId) return message.rootId;
+  return '';
+};
+
 export class LarkAvatarService {
   readonly store: LarkAvatarStore;
   private readonly runtime: LarkAvatarRuntime;
@@ -1183,9 +1202,10 @@ export class LarkAvatarService {
     const occurred = timeMs(message.createTime, this.clock().getTime());
     const previousCursor = this.store.cursor(message.chatId);
     const staleByCursor = previousCursor !== undefined && occurred < previousCursor - 60_000;
-    const anchor = message.rootId || (chatTypeNumber === 3 ? message.messageId : '');
     const chatType = chatTypeLabel(chatTypeNumber);
-    const replyTarget = this.replyTargetFor(message, chatType, state.config);
+    const chatMode = names.chat?.chatMode;
+    const anchor = threadAnchorFor(message, chatType, chatMode);
+    const replyTarget = this.replyTargetFor(message, chatType, state.config, chatMode);
     const threadKey = `lark:${message.chatId}${anchor ? `:${message.threadId || anchor}` : ''}`;
     const item: LarkAvatarInboxItem = {
       id: `item_${randomUUID()}`,
@@ -1368,11 +1388,12 @@ export class LarkAvatarService {
   }
 
   private replyTargetFor(
-    message: Pick<LarkIncomingMessage, 'messageId' | 'rootId'>,
+    message: Pick<LarkIncomingMessage, 'messageId' | 'rootId' | 'threadId'>,
     chatType: string,
-    config: LarkAvatarConfig
+    config: LarkAvatarConfig,
+    chatMode?: number
   ): LarkReplyTarget {
-    const anchor = message.rootId || (chatType === 'topic' ? message.messageId : '');
+    const anchor = threadAnchorFor(message, chatType, chatMode);
     if (anchor) {
       return config.replyInTopic
         ? { rootId: anchor, ...(chatType === 'topic' ? { threadChat: true } : {}) }
@@ -1391,7 +1412,10 @@ export class LarkAvatarService {
       const config = this.store.getState()?.config;
       if (config) {
         const rawRootId = typeof item.payload.rootId === 'string' ? item.payload.rootId : '';
-        return this.replyTargetFor({ messageId: item.messageId, rootId: rawRootId }, item.chatType, config);
+        const rawThreadId = typeof item.payload.threadId === 'string' ? item.payload.threadId : '';
+        const inThread = item.threadKey !== `lark:${item.chatId}`;
+        const chatMode = inThread ? 2 : 1;
+        return this.replyTargetFor({ messageId: item.messageId, rootId: rawRootId, threadId: rawThreadId }, item.chatType, config, chatMode);
       }
     }
     return {

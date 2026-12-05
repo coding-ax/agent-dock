@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { deflateRawSync } from 'node:zlib';
-import { parseCodexPetPackage, CodexPetPackageError } from './codex-pet-package.js';
+import { parseCodexPetPackage, CodexPetPackageError, readImageInfo } from './codex-pet-package.js';
 
 const png = (width: number, height: number) => {
   const buffer = Buffer.alloc(33);
@@ -12,6 +12,20 @@ const png = (width: number, height: number) => {
   buffer[24] = 8;
   buffer[25] = 6;
   return buffer;
+};
+
+const webp = (width: number, height: number) => {
+  const payload = Buffer.alloc(5);
+  payload[0] = 0x2f;
+  payload.writeUInt32LE(((width - 1) & 0x3fff) | (((height - 1) & 0x3fff) << 14), 1);
+  const chunk = Buffer.alloc(8);
+  chunk.write('VP8L', 0, 'ascii');
+  chunk.writeUInt32LE(payload.length, 4);
+  const body = Buffer.concat([Buffer.from('WEBP', 'ascii'), chunk, payload, Buffer.alloc(1)]);
+  const riff = Buffer.alloc(8);
+  riff.write('RIFF', 0, 'ascii');
+  riff.writeUInt32LE(body.length, 4);
+  return Buffer.concat([riff, body]);
 };
 
 /** 最小 ZIP 写入器：deflate + 中央目录，CRC 留 0（解析器不依赖 CRC）。 */
@@ -104,6 +118,40 @@ describe('Codex Pets ZIP package', () => {
     const pet = parseCodexPetPackage(makeZip(flat));
     expect(pet.frameCounts).toEqual([6, 8, 8, 4, 5, 8, 6, 6, 6]);
     expect(pet.warnings.join(' ')).toContain('validation.json');
+  });
+
+  it('accepts a WebP spritesheet (some codexpets.net packages ship .webp)', () => {
+    const pet = parseCodexPetPackage(makeZip(packageEntries({
+      'sample/pet.json': JSON.stringify({ id: 'dimo', displayName: 'Dimo', spritesheetPath: 'spritesheet.webp' }),
+      'sample/spritesheet.webp': webp(1536, 1872)
+    })));
+    expect(pet).toMatchObject({ id: 'dimo', spritesheetFormat: 'webp', cellWidth: 192, cellHeight: 208 });
+    expect(readImageInfo(pet.spritesheet)).toMatchObject({ format: 'webp', mime: 'image/webp', width: 1536, height: 1872 });
+  });
+
+  it('accepts a large RGBA PNG spritesheet', () => {
+    const entries = packageEntries({ 'sample/spritesheet.png': png(3840, 4320) });
+    delete (entries as Record<string, Buffer | string>)['sample/validation.json'];
+    const pet = parseCodexPetPackage(makeZip(entries));
+    expect(pet).toMatchObject({ spritesheetFormat: 'png', cellWidth: 480, cellHeight: 480 });
+  });
+
+  it('reports oversize images as a size limit, not a format error', () => {
+    expect(() => parseCodexPetPackage(makeZip(packageEntries({
+      'sample/spritesheet.png': png(8193, 1872)
+    })))).toThrow(/尺寸超限/);
+  });
+
+  it('rejects non-image spritesheets with a format-specific message', () => {
+    expect(() => parseCodexPetPackage(makeZip(packageEntries({
+      'sample/spritesheet.png': Buffer.from('definitely not an image')
+    })))).toThrow(/PNG 或 WebP/);
+  });
+
+  it('rejects truncated PNG spritesheets', () => {
+    expect(() => parseCodexPetPackage(makeZip(packageEntries({
+      'sample/spritesheet.png': png(1536, 1872).subarray(0, 20)
+    })))).toThrow(/PNG 图片数据不完整/);
   });
 
   it('rejects a package without pet.json', () => {

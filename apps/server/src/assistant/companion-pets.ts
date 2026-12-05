@@ -26,6 +26,10 @@ type PetMeta = {
   frameCounts: number[];
   originalFilename?: string;
   hasPreview?: boolean;
+  spritesheetFile?: string;
+  spritesheetMime?: string;
+  previewFile?: string;
+  previewMime?: string;
 };
 
 export const BUILTIN_COMPANION_PET: CompanionPet = {
@@ -125,8 +129,16 @@ export class CompanionPetStore {
     await mkdir(temp, { recursive: true });
     try {
       const importedAt = new Date().toISOString();
-      await writeFile(join(temp, 'spritesheet.png'), parsed.spritesheet);
-      if (parsed.preview) await writeFile(join(temp, 'preview.png'), parsed.preview);
+      const spritesheetFile = `spritesheet.${parsed.spritesheetFormat}`;
+      const spritesheetMime = parsed.spritesheetFormat === 'webp' ? 'image/webp' : 'image/png';
+      await writeFile(join(temp, spritesheetFile), parsed.spritesheet);
+      let previewFile: string | undefined;
+      let previewMime: string | undefined;
+      if (parsed.preview && parsed.previewFormat) {
+        previewFile = `preview.${parsed.previewFormat}`;
+        previewMime = parsed.previewFormat === 'webp' ? 'image/webp' : 'image/png';
+        await writeFile(join(temp, previewFile), parsed.preview);
+      }
       const meta: StoredMeta = {
         id,
         name: parsed.name,
@@ -137,11 +149,14 @@ export class CompanionPetStore {
         cellWidth: parsed.cellWidth,
         cellHeight: parsed.cellHeight,
         frameCounts: parsed.frameCounts,
+        spritesheetFile,
+        spritesheetMime,
+        ...(previewFile ? { previewFile, previewMime } : {}),
         ...(parsed.preview ? { hasPreview: true } : {}),
         ...(originalFilename ? { originalFilename: originalFilename.slice(0, 200) } : {}),
       };
       await writeFile(join(temp, 'meta.json'), JSON.stringify(meta, null, 2));
-      await writeFile(join(temp, 'pet.json'), JSON.stringify({ id: parsed.id, displayName: parsed.name, ...(parsed.description ? { description: parsed.description } : {}), spritesheetPath: 'spritesheet.png' }, null, 2));
+      await writeFile(join(temp, 'pet.json'), JSON.stringify({ id: parsed.id, displayName: parsed.name, ...(parsed.description ? { description: parsed.description } : {}), spritesheetPath: spritesheetFile }, null, 2));
       await rm(directory, { recursive: true, force: true });
       await rename(temp, directory);
       return { pet: toPet(meta), warnings: parsed.warnings };
@@ -180,8 +195,10 @@ export class CompanionPetStore {
     const meta = await this.readMeta(id);
     if (!meta) return undefined;
     if (kind === 'preview' && !meta.hasPreview) return undefined;
+    const file = kind === 'preview' ? meta.previewFile ?? 'preview.png' : meta.spritesheetFile ?? 'spritesheet.png';
+    const mime = kind === 'preview' ? meta.previewMime ?? 'image/png' : meta.spritesheetMime ?? 'image/png';
     try {
-      return { data: await readFile(join(this.dir(id), kind === 'preview' ? 'preview.png' : 'spritesheet.png')), mime: 'image/png' };
+      return { data: await readFile(join(this.dir(id), file)), mime };
     } catch { return undefined; }
   }
 }

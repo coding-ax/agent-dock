@@ -86,8 +86,11 @@ interface ActiveTurnContext {
   reject(error: Error): void;
   pollTimer?: ReturnType<typeof setInterval>;
   idleConfirmTimer?: ReturnType<typeof setTimeout>;
-  timeoutTimer?: ReturnType<typeof setTimeout>;
+  timeoutTimer?: ReturnType<typeof setInterval>;
 }
+
+/** 工具调用执行期间 Agent 在等结果，不属于“无活动”；用更长的一档避免长构建被误杀。 */
+const TOOL_CALL_IDLE_TIMEOUT_MS = 30 * 60_000;
 
 const ACTIVE_SPINNER_TAIL_RE = /(?:[•·⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣽⣻⢿⡿⣟⣯⣷]\s*(?:Working|Generating|Thinking|Running|Reading|Searching|Exploring)\b|esc to (?:interrupt|cancel))/i;
 const HERDR_NAVIGATION_ONLY_KEYS = new Set(['up', 'down', 'left', 'right', 'tab', 'shift+tab', 'arrowup', 'arrowdown', 'arrowleft', 'arrowright']);
@@ -1152,7 +1155,7 @@ export class HerdrAgentDriver {
     }
     this.clearIdleConfirmTimer(turn);
     if (turn.timeoutTimer) {
-      clearTimeout(turn.timeoutTimer);
+      clearInterval(turn.timeoutTimer);
       turn.timeoutTimer = undefined;
     }
   }
@@ -1278,13 +1281,23 @@ export class HerdrAgentDriver {
       this.activeTurn = turn;
 
       const timeoutMs = this.options.turnTimeoutMs ?? Math.max(30_000, (this.agent.timeout ?? 600) * 1000);
-      turn.timeoutTimer = setTimeout(() => {
+      // 这里计的是“无活动”而不是整轮墙钟：持续的输出、工具调用和 sidecar 事件
+      // 都会刷新 lastActivityAtMs。此前固定倒计时会把仍在产出进展的长任务误杀。
+      const timeoutCheckMs = Math.max(250, Math.min(5_000, Math.floor(timeoutMs / 4)));
+      turn.timeoutTimer = setInterval(() => {
         if (this.activeTurn !== turn) return;
+        const effectiveTimeoutMs = turn.openSidecarToolIds.size > 0
+          ? Math.max(timeoutMs, TOOL_CALL_IDLE_TIMEOUT_MS)
+          : timeoutMs;
+        if (Date.now() - turn.lastActivityAtMs < effectiveTimeoutMs) return;
         this.activeTurn = undefined;
         this.clearTurnTimers(turn);
         this.notifyUnblockWaiters();
-        reject(new Error(`Herdr turn timed out after ${timeoutMs}ms`));
-      }, timeoutMs);
+        reject(new Error(
+          `Herdr turn idle timed out: no output or tool activity for ${effectiveTimeoutMs}ms`
+          + (turn.openSidecarToolIds.size > 0 ? ` (waiting on ${turn.openSidecarToolIds.size} tool call(s))` : '')
+        ));
+      }, timeoutCheckMs);
       turn.timeoutTimer.unref?.();
 
       let pollBusy = false;
@@ -1371,6 +1384,7 @@ export class HerdrAgentDriver {
             const delta = diffTerminalSnapshot(turn.lastPolledSnapshot, text);
             if (delta) {
               turn.lastPolledSnapshot = text;
+              turn.lastActivityAtMs = Date.now();
               this.emitCleanedRawTerminal(turn, delta);
             }
           }

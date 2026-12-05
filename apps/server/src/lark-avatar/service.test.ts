@@ -933,6 +933,58 @@ describe('Lark avatar service', () => {
     expect(fake.sent[0]?.threadChat).toBeUndefined();
   });
 
+  it('keeps a quoted reply in a normal group inside the main session', async () => {
+    const fake = fakeClient();
+    const service = createService({ client: fake.client });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    await service.saveConfig({ replyMode: 'quote', replyInTopic: true });
+
+    // 普通群引用消息同样带 rootId/parentId，但不是话题消息（没有 threadId）。
+    await fake.emit({
+      messageId: 'om_group_quote', fromId: '42', chatId: 'oc_group', chatType: 2,
+      rootId: 'om_quoted', parentId: 'om_quoted', position: 5, content: '/ai 总结这条消息'
+    });
+
+    await vi.waitFor(() => expect(fake.sent).toHaveLength(1));
+    expect(fake.sent[0]).toMatchObject({ chatId: 'oc_group', rootId: 'om_group_quote', quote: true });
+    expect(fake.sent[0]?.threadChat).toBeUndefined();
+    expect(service.inbox().find(item => item.messageId === 'om_group_quote')?.threadKey).toBe('lark:oc_group');
+  });
+
+  it('keeps a quoted reply in the main flow when direct reply mode is configured', async () => {
+    const fake = fakeClient();
+    const service = createService({ client: fake.client });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    await service.saveConfig({ replyMode: 'direct', replyInTopic: true });
+
+    await fake.emit({
+      messageId: 'om_group_quote_direct', fromId: '42', chatId: 'oc_group', chatType: 2,
+      rootId: 'om_quoted', parentId: 'om_quoted', position: 6, content: '/ai 直接回复'
+    });
+
+    await vi.waitFor(() => expect(fake.sent).toHaveLength(1));
+    expect(fake.sent[0]?.rootId).toBeUndefined();
+    expect(fake.sent[0]).toMatchObject({ chatId: 'oc_group' });
+    expect(service.inbox().find(item => item.messageId === 'om_group_quote_direct')?.threadKey).toBe('lark:oc_group');
+  });
+
+  it('still routes real group threads to their topic root', async () => {
+    const fake = fakeClient();
+    const service = createService({ client: fake.client });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    await service.saveConfig({ replyMode: 'quote', replyInTopic: true });
+
+    await fake.emit({
+      messageId: 'om_group_thread', fromId: '42', chatId: 'oc_group', chatType: 2,
+      rootId: 'om_thread_root', threadId: 'omt_thread', position: 7, content: '/ai 话题内回复'
+    });
+
+    await vi.waitFor(() => expect(fake.sent).toHaveLength(1));
+    expect(fake.sent[0]).toMatchObject({ chatId: 'oc_group', rootId: 'om_thread_root' });
+    expect(fake.sent[0]?.quote).toBeUndefined();
+    expect(service.inbox().find(item => item.messageId === 'om_group_thread')?.threadKey).toBe('lark:oc_group:omt_thread');
+  });
+
   it('supports starting a topic from a main-session message', async () => {
     const fake = fakeClient();
     const service = createService({ client: fake.client });

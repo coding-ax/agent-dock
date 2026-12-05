@@ -18,6 +18,7 @@ import { createHash } from 'node:crypto';
 
 export const CODEX_PET_COLUMNS = 8;
 export const CODEX_PET_ROWS = 9;
+export const CODEX_PET_MAX_IMAGE_DIMENSION = 8192;
 export const CODEX_PET_MAX_ZIP_BYTES = 24 * 1024 * 1024;
 export const CODEX_PET_MAX_ENTRY_BYTES = 20 * 1024 * 1024;
 export const CODEX_PET_MAX_TOTAL_BYTES = 48 * 1024 * 1024;
@@ -57,7 +58,9 @@ export type CodexPetPackage = {
   name: string;
   description?: string;
   spritesheet: Buffer;
+  spritesheetFormat: CodexPetImageFormat;
   preview?: Buffer;
+  previewFormat?: CodexPetImageFormat;
   columns: number;
   rows: number;
   cellWidth: number;
@@ -138,16 +141,93 @@ export function unzipCodexPetEntries(zip: Buffer): Map<string, Buffer> {
   return files;
 }
 
-/** 读 PNG 的 IHDR；只依赖签名与固定偏移，不引第三方图像库。 */
-export function readPngSize(buffer: Buffer): { width: number; height: number; colorType: number } {
-  const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
-  if (buffer.length < 33 || signature.some((byte, index) => buffer[index] !== byte)) fail('不是有效的 PNG 图片');
-  if (buffer.toString('ascii', 12, 16) !== 'IHDR') fail('PNG 缺少 IHDR');
+export type CodexPetImageFormat = 'png' | 'webp';
+
+export type CodexPetImageInfo = {
+  format: CodexPetImageFormat;
+  mime: 'image/png' | 'image/webp';
+  width: number;
+  height: number;
+  /** PNG 的色彩类型；WebP 没有这个字段。 */
+  colorType?: number;
+};
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+const SUPPORTED_IMAGE_FORMATS = 'PNG 或 WebP';
+
+const assertImageSize = (width: number, height: number) => {
+  if (!width || !height) fail('图片尺寸不合法');
+  if (width > CODEX_PET_MAX_IMAGE_DIMENSION || height > CODEX_PET_MAX_IMAGE_DIMENSION) {
+    fail(`图片尺寸超限（最大 ${CODEX_PET_MAX_IMAGE_DIMENSION}×${CODEX_PET_MAX_IMAGE_DIMENSION}，当前 ${width}×${height}）`);
+  }
+};
+
+/** 读 PNG 的 IHDR：签名 + 固定偏移，不引第三方图像库。 */
+function readPngInfo(buffer: Buffer): CodexPetImageInfo {
+  if (buffer.length < 33) fail('PNG 图片数据不完整或已损坏');
+  if (buffer.toString('ascii', 12, 16) !== 'IHDR') fail('PNG 图片数据不完整或已损坏');
+  if (buffer.readUInt32BE(8) !== 13) fail('PNG 图片数据不完整或已损坏');
   const width = buffer.readUInt32BE(16);
   const height = buffer.readUInt32BE(20);
   const colorType = buffer[25] ?? -1;
-  if (!width || !height || width > 8192 || height > 8192) fail('PNG 尺寸不合法');
-  return { width, height, colorType };
+  if (![0, 2, 3, 4, 6].includes(colorType)) fail('PNG 颜色类型不支持');
+  assertImageSize(width, height);
+  return { format: 'png', mime: 'image/png', width, height, colorType };
+}
+
+/** 读 WebP 的 VP8 / VP8L / VP8X 头。codexpets.net 的部分包直接发 .webp 精灵图。 */
+function readWebpInfo(buffer: Buffer): CodexPetImageInfo {
+  if (buffer.length < 20) fail('WebP 图片数据不完整或已损坏');
+  let offset = 12;
+  while (offset + 8 <= buffer.length) {
+    const chunkType = buffer.toString('ascii', offset, offset + 4);
+    const chunkSize = buffer.readUInt32LE(offset + 4);
+    const payload = offset + 8;
+    if (chunkType === 'VP8X') {
+      if (chunkSize < 10 || payload + 10 > buffer.length) fail('WebP 图片数据不完整或已损坏');
+      const width = buffer.readUIntLE(payload + 4, 3) + 1;
+      const height = buffer.readUIntLE(payload + 7, 3) + 1;
+      assertImageSize(width, height);
+      return { format: 'webp', mime: 'image/webp', width, height };
+    }
+    if (chunkType === 'VP8L') {
+      if (chunkSize < 5 || payload + 5 > buffer.length || buffer[payload] !== 0x2f) fail('WebP 图片数据不完整或已损坏');
+      const bits = buffer.readUInt32LE(payload + 1);
+      const width = (bits & 0x3fff) + 1;
+      const height = ((bits >>> 14) & 0x3fff) + 1;
+      assertImageSize(width, height);
+      return { format: 'webp', mime: 'image/webp', width, height };
+    }
+    if (chunkType === 'VP8 ') {
+      if (chunkSize < 10 || payload + 10 > buffer.length) fail('WebP 图片数据不完整或已损坏');
+      if (buffer[payload + 3] !== 0x9d || buffer[payload + 4] !== 0x01 || buffer[payload + 5] !== 0x2a) {
+        fail('WebP 图片数据不完整或已损坏');
+      }
+      const width = buffer.readUInt16LE(payload + 6) & 0x3fff;
+      const height = buffer.readUInt16LE(payload + 8) & 0x3fff;
+      assertImageSize(width, height);
+      return { format: 'webp', mime: 'image/webp', width, height };
+    }
+    // ALPH / ICCP / EXIF / XMP 等辅助块跳过，继续找图像数据块。
+    offset = payload + chunkSize + (chunkSize & 1);
+  }
+  fail('WebP 图片数据不完整或已损坏');
+}
+
+/** 按内容嗅探精灵图格式；不依赖扩展名，PNG 支持全部合法色彩类型（含 RGBA）。 */
+export function readImageInfo(buffer: Buffer): CodexPetImageInfo {
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(PNG_SIGNATURE)) return readPngInfo(buffer);
+  if (buffer.length >= 12 && buffer.toString('ascii', 0, 4) === 'RIFF' && buffer.toString('ascii', 8, 12) === 'WEBP') {
+    return readWebpInfo(buffer);
+  }
+  fail(`不是支持的图片格式（仅支持 ${SUPPORTED_IMAGE_FORMATS}）`);
+}
+
+/** 兼容旧调用：只读 PNG 尺寸。 */
+export function readPngSize(buffer: Buffer): { width: number; height: number; colorType: number } {
+  if (buffer.length < 8 || !buffer.subarray(0, 8).equals(PNG_SIGNATURE)) fail(`不是支持的图片格式（仅支持 ${SUPPORTED_IMAGE_FORMATS}）`);
+  const info = readPngInfo(buffer);
+  return { width: info.width, height: info.height, colorType: info.colorType ?? -1 };
 }
 
 const normalizeId = (value: unknown, fallback?: string) => {
@@ -223,7 +303,7 @@ export function parseCodexPetPackage(zip: Buffer): CodexPetPackage {
   if (spritePath.startsWith('..') || spritePath.startsWith('/')) fail('spritesheetPath 不能指向包外');
   const spritesheet = files.get(spritePath);
   if (!spritesheet) fail(`宠物包缺少精灵图：${manifest.spritesheetPath}`);
-  const size = readPngSize(spritesheet);
+  const size = readImageInfo(spritesheet);
   if (size.width % CODEX_PET_COLUMNS !== 0 || size.height % CODEX_PET_ROWS !== 0) {
     fail(`精灵图必须是 ${CODEX_PET_COLUMNS}×${CODEX_PET_ROWS} 网格（当前 ${size.width}×${size.height}）`);
   }
@@ -235,14 +315,20 @@ export function parseCodexPetPackage(zip: Buffer): CodexPetPackage {
 
   const warnings: string[] = [];
   let preview: Buffer | undefined;
-  const previewPath = posix.join(manifestDir, 'preview.png');
-  const previewBuffer = files.get(previewPath);
+  let previewFormat: CodexPetImageFormat | undefined;
+  const previewPath = ['preview.png', 'preview.webp']
+    .map(name => posix.join(manifestDir, name))
+    .find(path => files.has(path));
+  const previewBuffer = previewPath ? files.get(previewPath) : undefined;
   if (previewBuffer) {
-    const previewSize = readPngSize(previewBuffer);
-    if (previewSize.width > 4096 || previewSize.height > 4096) warnings.push('preview.png 尺寸过大，已忽略');
-    else preview = previewBuffer;
+    const previewSize = readImageInfo(previewBuffer);
+    if (previewSize.width > 4096 || previewSize.height > 4096) warnings.push('preview 图尺寸过大，已忽略');
+    else {
+      preview = previewBuffer;
+      previewFormat = previewSize.format;
+    }
   } else {
-    warnings.push('宠物包没有 preview.png，列表里将直接显示精灵图');
+    warnings.push('宠物包没有 preview 图，列表里将直接显示精灵图');
   }
 
   const validation = files.get(posix.join(manifestDir, 'validation.json'));
@@ -266,7 +352,8 @@ export function parseCodexPetPackage(zip: Buffer): CodexPetPackage {
     name: manifest.name,
     ...(manifest.description ? { description: manifest.description } : {}),
     spritesheet,
-    ...(preview ? { preview } : {}),
+    spritesheetFormat: size.format,
+    ...(preview ? { preview, previewFormat } : {}),
     columns: CODEX_PET_COLUMNS,
     rows: CODEX_PET_ROWS,
     cellWidth,
