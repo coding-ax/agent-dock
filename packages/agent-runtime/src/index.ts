@@ -38,11 +38,15 @@ type RecentSend = {
 
 /**
  * 同一会话的同一提交只算一次。带 clientMessageId 时它就是幂等键（网络重放会原样带回）；
- * 老客户端没有这个字段，退回按 prompt 摘要去重。
+ * 老客户端没有这个字段，退回按 prompt + agentPrompt 摘要去重（避免「可见标题相同、实际正文不同」的内部注入撞键被吞）。
  */
-function sendDedupeKey(sessionId: string, prompt: string, clientMessageId?: string) {
+function sendDedupeKey(sessionId: string, prompt: string, agentPrompt?: string, clientMessageId?: string) {
   if (clientMessageId) return `${sessionId}\u0000id\u0000${clientMessageId}`;
-  const digest = createHash('sha256').update(prompt).digest('base64url').slice(0, 32);
+  const hash = createHash('sha256').update(prompt);
+  if (agentPrompt !== undefined && agentPrompt !== prompt) {
+    hash.update('\u0000').update(agentPrompt);
+  }
+  const digest = hash.digest('base64url').slice(0, 32);
   return `${sessionId}\u0000prompt\u0000${digest}`;
 }
 
@@ -2091,7 +2095,7 @@ export class AgentDockRuntime {
   async dispatch(id: string, prompt: string, mode: 'queue' | 'interrupt' = 'queue', agentPrompt = prompt, riskPolicy?: ToolRiskPolicy, origin?: string, clientMessageId?: string) {
     const { session } = await this.active(id);
     if (['stopped', 'failed'].includes(session.state)) throw new RuntimeError('INVALID_STATE', `Cannot send while session is ${session.state}`, 409);
-    const dedupeKey = sendDedupeKey(id, prompt, clientMessageId);
+    const dedupeKey = sendDedupeKey(id, prompt, agentPrompt, clientMessageId);
     this.pruneRecentSends();
     const seen = this.recentSends.get(dedupeKey);
     if (seen) {

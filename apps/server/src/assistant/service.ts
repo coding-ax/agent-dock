@@ -1,5 +1,5 @@
 import { spawn, execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { ASSISTANT_REPLY_ORIGIN, now, pickFinalAssistantText, RuntimeError, type AgentEvent, type RepositoryBundle, type Session, type SessionInterruptIntent } from '@agent-dock/agent-dock-shared';
@@ -228,6 +228,8 @@ export class AssistantService {
   private flushTimer?: NodeJS.Timeout;
   private mainSessionIdValue?: string;
   private pendingSignals: AssistantSignal[] = [];
+  /** 最近一次仍处于 queued 状态的督办注入批次，供下一次 flush 合并而不是覆盖。 */
+  private queuedInjectedBatch?: { sessionId: string; taskId: string; signals: AssistantSignal[] };
   private readonly recentSignals = new Map<string, number>();
   private readonly runningWatches = new Set<string>();
   private readonly adoptingSessions = new Set<string>();
@@ -783,9 +785,7 @@ export class AssistantService {
   /** 测试和手动触发用：立刻把待发信号注入主会话，不等 15 秒合并窗口。 */
   async flushNow() { await this.flushSignals(); }
 
-  private async flushSignals() {
-    const signals = this.pendingSignals.splice(0);
-    if (!signals.length || !this.mainSessionIdValue) return;
+  private formatSignalsPayload(signals: readonly AssistantSignal[]) {
     const onlyUserStops = signals.every(signal => signal.kind === 'user_stopped');
     const visible = onlyUserStops ? `⏸ 用户已停止 · ${signals.length} 个事项` : `📋 督办 · ${signals.length} 个事项有变化`;
     const lines = signals.map(signal => `- [${signal.kind}] ${signal.title}：${signal.detail}${signal.taskId ? `（${signal.taskId}）` : ''}`);
@@ -801,11 +801,48 @@ export class AssistantService {
         '',
         ...lines
       ].join('\n');
+    return { visible, full };
+  }
+
+  private async flushSignals() {
+    const signals = this.pendingSignals.splice(0);
+    const mainSessionId = this.mainSessionIdValue;
+    if (!signals.length || !mainSessionId) return;
     try {
-      const tasks = await this.runtime.getTasks(this.mainSessionIdValue);
+      const tasks = await this.runtime.getTasks(mainSessionId);
       const queued = tasks.find(task => task.status === 'queued' && task.origin === 'injected');
-      if (queued) await this.runtime.updateQueued(this.mainSessionIdValue, queued.id, visible, full);
-      else await this.runtime.dispatch(this.mainSessionIdValue, visible, 'queue', full, undefined, 'injected');
+      if (queued) {
+        const mergedSignals = this.queuedInjectedBatch?.sessionId === mainSessionId && this.queuedInjectedBatch.taskId === queued.id
+          ? [...this.queuedInjectedBatch.signals, ...signals]
+          : [...signals];
+        const { visible, full } = this.formatSignalsPayload(mergedSignals);
+        try {
+          await this.runtime.updateQueued(mainSessionId, queued.id, visible, full);
+          this.queuedInjectedBatch = { sessionId: mainSessionId, taskId: queued.id, signals: mergedSignals };
+          return;
+        } catch (error) {
+          // queued 督办任务可能在 getTasks 与 updateQueued 间隙刚被取出执行：回落到新派发，不能把本批信号丢掉。
+          if (!(error instanceof RuntimeError && error.code === 'QUEUED_TASK_NOT_FOUND')) throw error;
+          if (this.queuedInjectedBatch?.taskId === queued.id) this.queuedInjectedBatch = undefined;
+        }
+      }
+      const { visible, full } = this.formatSignalsPayload(signals);
+      // 每次督办批次带独立 clientMessageId：同窗口内两批不同事项若恰好有相同可见标题
+      // （如「📋 督办 · 2 个事项有变化」），绝不能被 runtime 的 30s HTTP 重放去重吞掉。
+      const dispatched = await this.runtime.dispatch(
+        mainSessionId,
+        visible,
+        'queue',
+        full,
+        undefined,
+        'injected',
+        `assistant-signal:${randomUUID()}`
+      );
+      if (dispatched?.status === 'queued') {
+        this.queuedInjectedBatch = { sessionId: mainSessionId, taskId: dispatched.id, signals: [...signals] };
+      } else {
+        this.queuedInjectedBatch = undefined;
+      }
     } catch (error) {
       this.log.warn(`督办注入失败：${error instanceof Error ? error.message : String(error)}`);
       // 主会话可能刚被归档或重启：下一轮扫描会重新推导，不丢事实。
@@ -1184,6 +1221,9 @@ export class AssistantService {
     const sessionId = task.sessionId;
     this.store.deleteTaskWithReviews(task.id);
     this.pendingSignals = this.pendingSignals.filter(signal => signal.taskId !== task.id);
+    if (this.queuedInjectedBatch) {
+      this.queuedInjectedBatch.signals = this.queuedInjectedBatch.signals.filter(signal => signal.taskId !== task.id);
+    }
     for (const fingerprint of [...this.recentSignals.keys()]) {
       if (fingerprint.endsWith(`:${task.id}`)) this.recentSignals.delete(fingerprint);
     }

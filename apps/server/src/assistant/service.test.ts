@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
-import { ASSISTANT_REPLY_ORIGIN, now, type RepositoryBundle } from '@agent-dock/agent-dock-shared';
+import { ASSISTANT_REPLY_ORIGIN, now, RuntimeError, type RepositoryBundle } from '@agent-dock/agent-dock-shared';
 import {
   AssistantService, buildMainSystemPrompt, buildSuperagentDirective, buildTaskPrompt, classifyMainTurn,
   classifyWatchOutcome, shouldSuppressStopSignal, summarizeLastAssistantReply,
@@ -1249,5 +1249,99 @@ describe('AssistantService', () => {
       await service.close();
       repos.close();
     }
+  });
+
+  it('assigns distinct clientMessageIds to consecutive supervisor flushes with identical visible titles', async () => {
+    const { repos, service, runtime } = harness();
+    let sideSeq = 0;
+    runtime.start.mockImplementation(async (input: { agentId: string; source?: string; sourceId?: string }) => ({
+      id: `ses_side_${++sideSeq}`, agentId: input.agentId, state: 'idle' as const, cwd: process.cwd(), runId: `run_side_${sideSeq}`,
+      source: input.source, sourceId: input.sourceId, createdAt: now(), updatedAt: now()
+    }));
+    await service.initialize();
+    const main = await mainSession(repos);
+    await service.setMainSession(main.id);
+
+    const taskA = await service.startTask({ title: '领取赠金', doneWhen: ['完成'], agentId: 'claude', cwd: process.cwd() });
+    const taskB = await service.startTask({ title: '同步软路由变更', doneWhen: ['完成'], agentId: 'claude', cwd: process.cwd() });
+
+    await service.reportTask(taskA.sessionId!, 'done', '已领取');
+    await service.flushNow();
+    const firstCall = runtime.dispatch.mock.calls.at(-1)!;
+
+    await service.reportTask(taskB.sessionId!, 'blocked', '跨会话权限受限');
+    await service.flushNow();
+    const secondCall = runtime.dispatch.mock.calls.at(-1)!;
+
+    expect(firstCall[1]).toBe('📋 督办 · 1 个事项有变化');
+    expect(secondCall[1]).toBe('📋 督办 · 1 个事项有变化');
+    expect((firstCall as unknown[])[6]).toMatch(/^assistant-signal:/);
+    expect((secondCall as unknown[])[6]).toMatch(/^assistant-signal:/);
+    expect((secondCall as unknown[])[6]).not.toBe((firstCall as unknown[])[6]);
+    expect(String(firstCall[3])).toContain(taskA.id);
+    expect(String(secondCall[3])).toContain(taskB.id);
+  });
+
+  it('merges queued injected signals instead of overwriting earlier ones and falls back to dispatch on race', async () => {
+    const { repos, service, runtime } = harness();
+    let sideSeq = 0;
+    runtime.start.mockImplementation(async (input: { agentId: string; source?: string; sourceId?: string }) => ({
+      id: `ses_side_${++sideSeq}`, agentId: input.agentId, state: 'idle' as const, cwd: process.cwd(), runId: `run_side_${sideSeq}`,
+      source: input.source, sourceId: input.sourceId, createdAt: now(), updatedAt: now()
+    }));
+    const updateQueued = vi.fn(async () => undefined);
+    (runtime as Record<string, unknown>).updateQueued = updateQueued;
+
+    await service.initialize();
+    const main = await mainSession(repos);
+    await service.setMainSession(main.id);
+
+    const taskA = await service.startTask({ title: '事项 A', doneWhen: ['完成'], agentId: 'claude', cwd: process.cwd() });
+    const taskB = await service.startTask({ title: '事项 B', doneWhen: ['完成'], agentId: 'claude', cwd: process.cwd() });
+    const taskC = await service.startTask({ title: '事项 C', doneWhen: ['完成'], agentId: 'claude', cwd: process.cwd() });
+
+    const queuedTasks: Array<{ id: string; sessionId: string; prompt: string; status: string; origin?: string; createdAt: string; updatedAt: string }> = [];
+    (runtime.getTasks as ReturnType<typeof vi.fn>).mockImplementation(async (sessionId: string) => (sessionId === main.id ? [...queuedTasks] : []));
+    runtime.dispatch.mockImplementation(async (id: string, prompt: string, _mode?: string, _full?: string, _risk?: unknown, origin?: string) => {
+      const record = {
+        id: `task_q_${runtime.dispatch.mock.calls.length}`,
+        sessionId: id,
+        prompt,
+        status: 'queued',
+        origin,
+        createdAt: now(),
+        updatedAt: now()
+      };
+      if (id === main.id) queuedTasks.push(record);
+      return record;
+    });
+
+    // 第一批：进入主会话 queued 队列
+    await service.reportTask(taskA.sessionId!, 'done', 'A 已完成');
+    await service.flushNow();
+    expect(queuedTasks).toHaveLength(1);
+    const queuedId = queuedTasks[0]!.id;
+
+    // 第二批：主会话仍在忙，原督办任务还在 queued，合并而非覆盖
+    await service.reportTask(taskB.sessionId!, 'blocked', 'B 被阻塞');
+    await service.flushNow();
+    expect(updateQueued).toHaveBeenCalledTimes(1);
+    const updateCall = updateQueued.mock.calls[0]! as unknown[];
+    expect(updateCall[0]).toBe(main.id);
+    expect(updateCall[1]).toBe(queuedId);
+    expect(updateCall[2]).toBe('📋 督办 · 2 个事项有变化');
+    expect(String(updateCall[3])).toContain(taskA.id);
+    expect(String(updateCall[3])).toContain(taskB.id);
+
+    // 第三批：模拟 getTasks 刚看到 queued、但 updateQueued 时已被取出执行（QUEUED_TASK_NOT_FOUND）
+    updateQueued.mockRejectedValueOnce(new RuntimeError('QUEUED_TASK_NOT_FOUND', 'already dequeued', 404));
+    const dispatchesBeforeFallback = runtime.dispatch.mock.calls.length;
+    await service.reportTask(taskC.sessionId!, 'done', 'C 已完成');
+    await service.flushNow();
+    expect(runtime.dispatch.mock.calls.length).toBe(dispatchesBeforeFallback + 1);
+    const fallbackCall = runtime.dispatch.mock.calls.at(-1)!;
+    expect(fallbackCall[0]).toBe(main.id);
+    expect(fallbackCall[5]).toBe('injected');
+    expect(String(fallbackCall[3])).toContain(taskC.id);
   });
 });
