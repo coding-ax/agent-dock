@@ -12,7 +12,7 @@ interface UpdateBody { name?: string; prompt?: string; delivery?: ScheduleDelive
  */
 export function registerScheduleRoutes(app: FastifyInstance, schedules: ScheduleService) {
   app.get<{ Querystring: { sessionId?: string } }>('/api/schedules', async request => {
-    return schedules.list(request.query?.sessionId?.trim() || undefined);
+    return schedules.listHydrated(request.query?.sessionId?.trim() || undefined);
   });
   app.post<{ Body: CreateBody }>('/api/schedules', async (request, reply) => {
     const body = request.body ?? {};
@@ -50,7 +50,7 @@ export function registerScheduleRoutes(app: FastifyInstance, schedules: Schedule
     const limit = Number(request.query?.limit);
     return schedules.recentRuns(Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : undefined, request.query?.sessionId?.trim() || undefined);
   });
-  app.get<{ Params: { id: string } }>('/api/schedules/:id', async request => schedules.get(request.params.id));
+  app.get<{ Params: { id: string } }>('/api/schedules/:id', async request => schedules.getHydrated(request.params.id));
   app.get<{ Params: { id: string }; Querystring: { limit?: string } }>('/api/schedules/:id/runs', async request => {
     const limit = Number(request.query?.limit);
     return schedules.runs(request.params.id, Number.isInteger(limit) && limit > 0 ? Math.min(limit, 200) : undefined);

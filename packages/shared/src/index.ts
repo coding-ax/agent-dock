@@ -462,6 +462,42 @@ export interface ScheduleRecord {
 }
 export type ScheduleRunStatus = 'delivered' | 'skipped' | 'failed';
 export interface ScheduleRunRecord { id: string; scheduleId: string; fireAt: string; status: ScheduleRunStatus; reason?: string | null; sessionId?: string | null; taskId?: string | null; createdAt: string }
+export type ScheduleTargetKind =
+  | 'main_session'
+  | 'lark_handover'
+  | 'lark_group'
+  | 'lark_p2p'
+  | 'session'
+  | 'standalone';
+export interface ScheduleTargetLarkInfo {
+  kind: 'handover' | 'lark-group' | 'lark-p2p';
+  appId: string;
+  botName?: string;
+  chatId: string;
+  chatName?: string;
+}
+export interface ScheduleTargetSummary {
+  kind: ScheduleTargetKind;
+  followsMain: boolean;
+  boundSessionId?: string | null;
+  resolvedSessionId?: string | null;
+  sessionTitle?: string | null;
+  companionName?: string | null;
+  sessionExists?: boolean;
+  sessionArchived?: boolean;
+  sessionState?: string | null;
+  agentId?: string | null;
+  agentName?: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  cwd?: string | null;
+  lark?: ScheduleTargetLarkInfo | null;
+}
+export interface HydratedScheduleRecord extends ScheduleRecord {
+  resolvedTarget?: ScheduleTargetSummary;
+  lastRun?: ScheduleRunRecord | null;
+  recentRuns?: ScheduleRunRecord[];
+}
 export interface ScheduleRepository {
   list(): Promise<ScheduleRecord[]>;
   get(id: string): Promise<ScheduleRecord | undefined>;

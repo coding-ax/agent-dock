@@ -1,6 +1,8 @@
 import { isMainSessionScheduleTarget, SCHEDULE_MAIN_SESSION_ID } from '@agent-dock/agent-dock-shared';
-import type { CreateScheduleInput, Schedule, ScheduleDelivery, ScheduleRun, UpdateScheduleInput } from './api';
-import { defaultRecurrence, describeCron, describeInterval, recurrenceToTrigger, toLocalInput, type Recurrence } from './recurrence';
+import type { Agent, CreateScheduleInput, Schedule, ScheduleDelivery, ScheduleRun, ScheduleTargetKind, ScheduleTargetLarkInfo, Session, UpdateScheduleInput } from './api';
+import { defaultRecurrence, describeCron, describeCronNatural, describeInterval, recurrenceToTrigger, toLocalInput, type Recurrence } from './recurrence';
+import { modelBadge, modelBadgeText } from './model-label';
+import { describeActivityTime } from './session-details';
 import { bi, localizedRecord } from './i18n';
 
 export { isMainSessionScheduleTarget, SCHEDULE_MAIN_SESSION_ID };
@@ -165,10 +167,17 @@ export function recentWorkspaces(sessions: Array<{ cwd: string; archivedAt?: str
   return [...new Set([...extra, ...ordered.map(session => session.cwd)].filter((path): path is string => Boolean(path)))].slice(0, 30);
 }
 
-export function parseScheduleTemplate(raw?: string | null): { agentId: string; cwd: string; model?: string } | undefined {
+export function parseScheduleTemplate(raw?: string | null): { agentId: string; cwd: string; model?: string; reasoningEffort?: string } | undefined {
   try {
-    const value = JSON.parse(raw ?? '') as { agentId?: unknown; cwd?: unknown; model?: unknown };
-    return typeof value.agentId === 'string' && typeof value.cwd === 'string' ? { agentId: value.agentId, cwd: value.cwd, ...(typeof value.model === 'string' ? { model: value.model } : {}) } : undefined;
+    const value = JSON.parse(raw ?? '') as { agentId?: unknown; cwd?: unknown; model?: unknown; reasoningEffort?: unknown };
+    return typeof value.agentId === 'string' && typeof value.cwd === 'string'
+      ? {
+          agentId: value.agentId,
+          cwd: value.cwd,
+          ...(typeof value.model === 'string' && value.model ? { model: value.model } : {}),
+          ...(typeof value.reasoningEffort === 'string' && value.reasoningEffort ? { reasoningEffort: value.reasoningEffort } : {})
+        }
+      : undefined;
   } catch { return undefined; }
 }
 
@@ -236,4 +245,314 @@ export function scheduleFormToUpdate(form: ScheduleFormState, options: { now?: D
     cron: cron ?? null, intervalMinutes: intervalMinutes ?? null, runAt: runAt ?? null,
     ...(timezone ? { timezone } : {})
   } };
+}
+
+export interface ScheduleRuleView {
+  kind: 'cron' | 'interval' | 'once';
+  primary: string;
+  expression?: string;
+  timezone: string;
+  isNonLocalTimezone: boolean;
+}
+
+export function currentBrowserTimezone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+  } catch {
+    return 'UTC';
+  }
+}
+
+/** 面向任务列表展示的触发规则视图：翻译 cron/间隔/单次时间，并保留原始表达式与时区。 */
+export function describeScheduleRule(
+  schedule: Pick<Schedule, 'cron' | 'runAt' | 'intervalMinutes' | 'timezone'>,
+  localTimezone = currentBrowserTimezone()
+): ScheduleRuleView {
+  const timezone = schedule.timezone || localTimezone;
+  const isNonLocalTimezone = Boolean(timezone && localTimezone && timezone !== localTimezone);
+  if (schedule.cron) {
+    const natural = describeCronNatural(schedule.cron);
+    return {
+      kind: 'cron',
+      primary: natural.summary,
+      expression: natural.raw,
+      timezone,
+      isNonLocalTimezone
+    };
+  }
+  if (schedule.intervalMinutes) {
+    return {
+      kind: 'interval',
+      primary: describeInterval(schedule.intervalMinutes),
+      timezone,
+      isNonLocalTimezone
+    };
+  }
+  return {
+    kind: 'once',
+    primary: bi(`单次 ${formatScheduleTime(schedule.runAt)}`, `Once ${formatScheduleTime(schedule.runAt)}`),
+    timezone,
+    isNonLocalTimezone
+  };
+}
+
+/** 过去触发时间的可读描述（刚刚 / N 分钟前 / 今天 HH:mm / 昨天 HH:mm）。 */
+export function describePastRunTime(iso: string, now: Date): string {
+  return describeActivityTime(iso, now);
+}
+
+/** 下次触发是否在指定分钟窗口内（默认 60 分钟内），用于视觉高亮即将执行的任务。 */
+export function isImminentRun(at: Date, now: Date, windowMinutes = 60): boolean {
+  return at.getTime() - now.getTime() <= windowMinutes * 60_000;
+}
+
+export interface ScheduleTargetView {
+  kind: ScheduleTargetKind;
+  followsMain: boolean;
+  delivery: ScheduleDelivery;
+  deliveryLabel: string;
+  deliveryHint: string;
+  destinationLabel: string;
+  subDestinationLabel?: string;
+  targetSessionId?: string;
+  sessionArchived: boolean;
+  sessionMissing: boolean;
+  mainUnavailable: boolean;
+  agentId?: string;
+  agentName?: string;
+  modelText?: string;
+  isDefaultModel: boolean;
+  cwd?: string;
+  cwdBase?: string;
+  lark?: ScheduleTargetLarkInfo | null;
+  hasTargetIssue: boolean;
+}
+
+function pathBaseName(path?: string | null): string | undefined {
+  if (!path) return undefined;
+  if (path === '/') return '/';
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  return parts.pop() || path;
+}
+
+/**
+ * 统一解析定时任务「谁在跑、跑去哪」展示视图：
+ * 优先采用服务端 `resolvedTarget`（包含跨代主会话、飞书托管群/群聊/私聊及已归档会话标题），
+ * 并融合前端最新的 `sessions` / `agents` / `mainSessionId` 状态。
+ */
+export function resolveScheduleTargetView(
+  schedule: Schedule,
+  context: {
+    sessions?: Session[];
+    agents?: Agent[];
+    mainSessionId?: string;
+  } = {}
+): ScheduleTargetView {
+  const { sessions = [], agents = [], mainSessionId } = context;
+  const sessionMap = new Map(sessions.map(item => [item.id, item]));
+  const agentMap = new Map(agents.map(item => [item.id, item]));
+  const serverTarget = schedule.resolvedTarget;
+  const template = schedule.delivery === 'new_session' ? parseScheduleTemplate(schedule.sessionTemplate) : undefined;
+  const followsMain = serverTarget?.followsMain ?? isMainSessionScheduleTarget(schedule.sessionId);
+
+  const concreteSessionId = followsMain
+    ? (mainSessionId ?? serverTarget?.resolvedSessionId ?? undefined)
+    : (schedule.sessionId ?? serverTarget?.resolvedSessionId ?? undefined);
+  const liveSession = concreteSessionId ? sessionMap.get(concreteSessionId) : undefined;
+
+  const sessionExists = Boolean(liveSession ?? serverTarget?.sessionExists);
+  const sessionArchived = Boolean(liveSession?.archivedAt ?? serverTarget?.sessionArchived);
+  const mainUnavailable = followsMain && (!concreteSessionId || !sessionExists || sessionArchived);
+  const sessionMissing = !followsMain && Boolean(schedule.sessionId) && !sessionExists;
+
+  const lark = serverTarget?.lark ?? null;
+  let kind: ScheduleTargetKind = serverTarget?.kind ?? 'standalone';
+  if (followsMain) {
+    kind = 'main_session';
+  } else if (lark?.kind === 'handover') {
+    kind = 'lark_handover';
+  } else if (lark?.kind === 'lark-group') {
+    kind = 'lark_group';
+  } else if (lark?.kind === 'lark-p2p') {
+    kind = 'lark_p2p';
+  } else if (liveSession?.source === 'lark') {
+    kind = liveSession.sourceId?.includes(':group') ? 'lark_group' : 'lark_p2p';
+  } else if (schedule.sessionId) {
+    kind = 'session';
+  } else {
+    kind = 'standalone';
+  }
+
+  const agentId = schedule.delivery === 'new_session'
+    ? (template?.agentId ?? serverTarget?.agentId ?? liveSession?.agentId ?? undefined)
+    : (liveSession?.agentId ?? serverTarget?.agentId ?? undefined);
+  const agentObj = agentId ? agentMap.get(agentId) : undefined;
+  const agentName = agentObj?.name ?? serverTarget?.agentName ?? agentId ?? undefined;
+
+  const explicitModel = schedule.delivery === 'new_session'
+    ? (template?.model ?? serverTarget?.model ?? undefined)
+    : (liveSession?.model ?? serverTarget?.model ?? undefined);
+  const explicitEffort = schedule.delivery === 'new_session'
+    ? (template?.reasoningEffort ?? serverTarget?.reasoningEffort ?? undefined)
+    : (liveSession?.reasoningEffort ?? serverTarget?.reasoningEffort ?? undefined);
+  const effectiveModel = explicitModel || (schedule.delivery === 'new_session' ? agentObj?.model : undefined);
+  const isDefaultModel = Boolean(!explicitModel && effectiveModel);
+  const modelText = modelBadgeText(modelBadge(effectiveModel ?? undefined, explicitEffort ?? undefined));
+
+  const cwd = schedule.delivery === 'new_session'
+    ? (template?.cwd ?? serverTarget?.cwd ?? liveSession?.cwd ?? undefined)
+    : (liveSession?.cwd ?? serverTarget?.cwd ?? undefined);
+  const cwdBase = pathBaseName(cwd);
+
+  const sessionTitle = liveSession?.title || liveSession?.customTitle || liveSession?.agentTitle || serverTarget?.sessionTitle || undefined;
+  const companionName = serverTarget?.companionName ?? undefined;
+  const resolvedDisplayName = companionName && sessionTitle && !sessionTitle.includes(companionName)
+    ? `${companionName} · ${sessionTitle}`
+    : (companionName || sessionTitle);
+
+  const deliveryLabel = schedule.delivery === 'append'
+    ? bi('追加到会话', 'Append to Session')
+    : bi('每次新开会话', 'New Session');
+  const deliveryHint = schedule.delivery === 'append'
+    ? bi('上下文连续', 'Continuous context')
+    : bi('独立上下文', 'Isolated session');
+
+  let destinationLabel = '';
+  let subDestinationLabel: string | undefined;
+
+  if (followsMain) {
+    destinationLabel = bi('跟随主会话 · 自动换代', 'Follow Main · Auto-handoff');
+    if (mainUnavailable) {
+      subDestinationLabel = bi('当前暂无活跃主会话（到点将跳过）', 'No active Main Session (skips until available)');
+    } else {
+      const targetName = resolvedDisplayName || concreteSessionId;
+      const larkSuffix = lark?.chatName ? bi(` · 飞书「${lark.chatName}」`, ` · Lark "${lark.chatName}"`) : '';
+      subDestinationLabel = schedule.delivery === 'append'
+        ? bi(`当前指向：${targetName}${larkSuffix}`, `Currently: ${targetName}${larkSuffix}`)
+        : bi(`新会话挂靠于：${targetName}${larkSuffix}`, `Attached to: ${targetName}${larkSuffix}`);
+    }
+  } else if (kind === 'lark_handover' && lark) {
+    const chatLabel = lark.chatName || sessionTitle || lark.chatId;
+    destinationLabel = bi(`飞书托管群「${chatLabel}」`, `Lark Hosted "${chatLabel}"`);
+    if (lark.botName) subDestinationLabel = bi(`机器人：${lark.botName}`, `Bot: ${lark.botName}`);
+  } else if (kind === 'lark_group') {
+    const chatLabel = lark?.chatName || sessionTitle || schedule.sessionId || '';
+    destinationLabel = bi(`飞书群「${chatLabel}」`, `Lark Group "${chatLabel}"`);
+    if (lark?.botName) subDestinationLabel = bi(`机器人：${lark.botName}`, `Bot: ${lark.botName}`);
+  } else if (kind === 'lark_p2p') {
+    const chatLabel = lark?.chatName || sessionTitle || schedule.sessionId || '';
+    destinationLabel = bi(`飞书私聊「${chatLabel}」`, `Lark DM "${chatLabel}"`);
+    if (lark?.botName) subDestinationLabel = bi(`机器人：${lark.botName}`, `Bot: ${lark.botName}`);
+  } else if (schedule.sessionId) {
+    const label = sessionTitle || schedule.sessionId;
+    destinationLabel = schedule.delivery === 'append'
+      ? label
+      : bi(`挂靠「${label}」`, `Under "${label}"`);
+    if (sessionArchived) subDestinationLabel = bi('绑定的会话已归档', 'Target session is archived');
+    else if (sessionMissing) subDestinationLabel = bi('绑定的会话已不存在', 'Target session missing');
+  } else {
+    destinationLabel = cwdBase
+      ? bi(`独立会话 · ${cwdBase}`, `Standalone · ${cwdBase}`)
+      : bi('独立会话', 'Standalone Session');
+  }
+
+  return {
+    kind,
+    followsMain,
+    delivery: schedule.delivery,
+    deliveryLabel,
+    deliveryHint,
+    destinationLabel,
+    ...(subDestinationLabel ? { subDestinationLabel } : {}),
+    ...(concreteSessionId && sessionExists ? { targetSessionId: concreteSessionId } : {}),
+    sessionArchived,
+    sessionMissing,
+    mainUnavailable,
+    ...(agentId ? { agentId } : {}),
+    ...(agentName ? { agentName } : {}),
+    ...(modelText ? { modelText } : {}),
+    isDefaultModel,
+    ...(cwd ? { cwd } : {}),
+    ...(cwdBase ? { cwdBase } : {}),
+    lark,
+    hasTargetIssue: sessionArchived || sessionMissing || (schedule.enabled && mainUnavailable)
+  };
+}
+
+export type ScheduleFilterTab = 'all' | 'active' | 'inactive' | 'attention';
+
+export interface HydratedScheduleItem {
+  schedule: Schedule;
+  rule: ScheduleRuleView;
+  target: ScheduleTargetView;
+  lastRun: ScheduleRun | undefined;
+  recentRuns: ScheduleRun[];
+  needsAttention: boolean;
+}
+
+export function scheduleNeedsAttention(
+  schedule: Pick<Schedule, 'enabled' | 'lastStatus' | 'lastRun'>,
+  target: Pick<ScheduleTargetView, 'hasTargetIssue'>
+): boolean {
+  if (target.hasTargetIssue) return true;
+  if (!schedule.enabled && schedule.lastStatus === 'failed') return true;
+  if (schedule.enabled && (schedule.lastRun?.status === 'failed' || schedule.lastStatus === 'failed')) return true;
+  return false;
+}
+
+export function matchesScheduleSearch(item: HydratedScheduleItem, rawQuery: string): boolean {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return true;
+  const haystacks = [
+    item.schedule.name,
+    item.schedule.prompt,
+    item.schedule.cron ?? '',
+    item.schedule.timezone,
+    item.rule.primary,
+    item.target.destinationLabel,
+    item.target.subDestinationLabel ?? '',
+    item.target.agentName ?? '',
+    item.target.agentId ?? '',
+    item.target.modelText ?? '',
+    item.target.cwd ?? '',
+    item.target.lark?.chatName ?? '',
+    item.target.lark?.botName ?? ''
+  ];
+  return haystacks.some(value => value.toLowerCase().includes(q));
+}
+
+export function filterAndPartitionSchedules(
+  items: HydratedScheduleItem[],
+  filter: ScheduleFilterTab,
+  query: string
+): {
+  activeItems: HydratedScheduleItem[];
+  inactiveItems: HydratedScheduleItem[];
+  counts: Record<ScheduleFilterTab, number>;
+} {
+  const searched = items.filter(item => matchesScheduleSearch(item, query));
+  const counts: Record<ScheduleFilterTab, number> = {
+    all: searched.length,
+    active: searched.filter(item => item.schedule.enabled).length,
+    inactive: searched.filter(item => !item.schedule.enabled).length,
+    attention: searched.filter(item => item.needsAttention).length
+  };
+  const visible = searched.filter(item => {
+    if (filter === 'active') return item.schedule.enabled;
+    if (filter === 'inactive') return !item.schedule.enabled;
+    if (filter === 'attention') return item.needsAttention;
+    return true;
+  });
+  const activeItems = visible
+    .filter(item => item.schedule.enabled)
+    .sort((a, b) => (a.schedule.nextRunAt ?? '9').localeCompare(b.schedule.nextRunAt ?? '9') || b.schedule.createdAt.localeCompare(a.schedule.createdAt));
+  const inactiveItems = visible
+    .filter(item => !item.schedule.enabled)
+    .sort((a, b) => {
+      const aFailed = Number(a.schedule.lastStatus === 'failed');
+      const bFailed = Number(b.schedule.lastStatus === 'failed');
+      if (aFailed !== bFailed) return bFailed - aFailed;
+      return (b.schedule.lastRunAt ?? b.schedule.updatedAt).localeCompare(a.schedule.lastRunAt ?? a.schedule.updatedAt);
+    });
+  return { activeItems, inactiveItems, counts };
 }

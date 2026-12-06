@@ -45,9 +45,13 @@ import type {
   HydratedBoard,
   HydratedBoardColumn,
   HydratedBoardItem,
+  HydratedScheduleRecord,
   Locale,
   LocalePreference,
   LocaleStateSnapshot,
+  ScheduleTargetKind,
+  ScheduleTargetLarkInfo,
+  ScheduleTargetSummary,
   TaskRecoveryConfig,
   TaskRecoveryConfigInput,
   TaskRecoveryDecisionSource,
@@ -112,9 +116,13 @@ export type {
   HydratedBoard,
   HydratedBoardColumn,
   HydratedBoardItem,
+  HydratedScheduleRecord,
   Locale,
   LocalePreference,
   LocaleStateSnapshot,
+  ScheduleTargetKind,
+  ScheduleTargetLarkInfo,
+  ScheduleTargetSummary,
   TaskRecoveryConfig,
   TaskRecoveryConfigInput,
   TaskRecoveryDecisionSource,
@@ -461,7 +469,7 @@ export type SideChatConfig = {
 export type SideChatConfigState = { configured: boolean; config: SideChatConfig };
 export type ExternalSession = { sessionId: string; cwd: string; title?: string; updatedAt?: string };
 export type ScheduleDelivery = 'new_session' | 'append';
-export type Schedule = { id: string; name: string; sessionId?: string | null; sessionTemplate?: string | null; delivery: ScheduleDelivery; cron?: string | null; runAt?: string | null; intervalMinutes?: number | null; timezone: string; prompt: string; enabled: boolean; nextRunAt?: string | null; lastRunAt?: string | null; lastStatus?: string | null; runCount: number; createdBySessionId?: string | null; createdAt: string; updatedAt: string };
+export type Schedule = HydratedScheduleRecord;
 export type ScheduleRun = { id: string; scheduleId: string; fireAt: string; status: 'delivered' | 'skipped' | 'failed'; reason?: string | null; sessionId?: string | null; taskId?: string | null; createdAt: string };
 export type ScheduleTemplate = { agentId: string; cwd: string; model?: string; reasoningEffort?: string };
 export type UpdateScheduleInput = { name?: string; prompt?: string; delivery?: ScheduleDelivery; sessionId?: string | null; followMain?: boolean; template?: ScheduleTemplate; cron?: string | null; runAt?: string | null; intervalMinutes?: number | null; timezone?: string };

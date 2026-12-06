@@ -427,4 +427,95 @@ describe('dynamic active main-session schedules', () => {
       await app.close();
     }
   });
+
+  it('hydrates resolved target metadata, Lark group info, and per-schedule recent runs without starvation', async () => {
+    const repos = createRepositories(':memory:');
+    const runtime = new FakeRuntime();
+    let clock = new Date('2026-10-14T00:00:00.000Z');
+    const main = session('ses_main', { title: '主控对话', agentId: 'claude', model: 'claude-opus-4-6', cwd: '/repo/main' });
+    const larkSes = session('ses_lark', {
+      title: '项目周报群',
+      agentId: 'codex',
+      model: 'gpt-5',
+      cwd: '/repo/lark',
+      source: 'lark',
+      sourceId: 'cli_bot:oc_chat_1:group'
+    });
+    const archivedSes = session('ses_archived', { title: '旧会话', archivedAt: '2026-10-13T00:00:00.000Z' });
+    for (const s of [main, larkSes, archivedSes]) {
+      runtime.sessions.set(s.id, s);
+      await repos.sessions.save(s);
+    }
+
+    const service = new ScheduleService(repos.schedules, repos.sessions, runtime, {
+      clock: () => clock,
+      resolveMainSessionId: () => main.id,
+      listAgents: () => [
+        { id: 'claude', name: 'Claude Code' },
+        { id: 'codex', name: 'Codex' }
+      ],
+      resolveSession: async id => runtime.sessions.get(id),
+      resolveLarkBinding: async id => {
+        if (id === 'ses_main') return { kind: 'handover', appId: 'cli_bot', chatId: 'oc_handover', name: '小A托管群' };
+        if (id === 'ses_lark') return { kind: 'lark-group', appId: 'cli_bot', chatId: 'oc_chat_1', name: '产品研发群' };
+        return undefined;
+      },
+      listLarkBots: () => [{ appId: 'cli_bot', name: '小A助手' }],
+      resolveCompanionName: async () => '小A同学'
+    });
+
+    const mainSch = await service.create({ sessionId: SCHEDULE_MAIN_SESSION_ID, delivery: 'append', intervalMinutes: 60, prompt: '主会话汇报', name: '早报' });
+    const larkSch = await service.create({ sessionId: 'ses_lark', delivery: 'append', cron: '0 9 * * 1-5', timezone: 'Asia/Shanghai', prompt: '群内同步' });
+    const standaloneSch = await service.create({ template: { agentId: 'codex', cwd: '/repo/ops', model: 'gpt-5' }, cron: '0 10 * * *', prompt: '独立巡检' });
+
+    // 触发一次早报，然后用高频独立任务刷出多条运行记录，验证 per-schedule lastRun 不会被挤掉
+    clock = new Date('2026-10-14T01:00:01.000Z');
+    await service.tick();
+    runtime.finishAll();
+    clock = new Date('2026-10-14T01:01:00.000Z');
+    await service.runNow(mainSch.id);
+    for (let i = 0; i < 4; i++) {
+      runtime.finishAll();
+      clock = new Date(clock.getTime() + 60_000);
+      await service.runNow(standaloneSch.id);
+    }
+
+    const hydrated = await service.listHydrated();
+    const hMain = hydrated.find(item => item.id === mainSch.id)!;
+    expect(hMain.resolvedTarget).toMatchObject({
+      kind: 'main_session',
+      followsMain: true,
+      resolvedSessionId: 'ses_main',
+      companionName: '小A同学',
+      agentId: 'claude',
+      agentName: 'Claude Code',
+      model: 'claude-opus-4-6',
+      lark: { kind: 'handover', botName: '小A助手', chatName: '小A托管群' }
+    });
+    expect(hMain.lastRun?.status).toBe('delivered');
+    expect(hMain.recentRuns?.length).toBeGreaterThanOrEqual(2);
+
+    const hLark = hydrated.find(item => item.id === larkSch.id)!;
+    expect(hLark.resolvedTarget).toMatchObject({
+      kind: 'lark_group',
+      followsMain: false,
+      resolvedSessionId: 'ses_lark',
+      agentId: 'codex',
+      agentName: 'Codex',
+      model: 'gpt-5',
+      lark: { kind: 'lark-group', botName: '小A助手', chatName: '产品研发群' }
+    });
+
+    const hStandalone = hydrated.find(item => item.id === standaloneSch.id)!;
+    expect(hStandalone.resolvedTarget).toMatchObject({
+      kind: 'standalone',
+      followsMain: false,
+      agentId: 'codex',
+      agentName: 'Codex',
+      model: 'gpt-5',
+      cwd: '/repo/ops'
+    });
+    expect(hStandalone.recentRuns?.length).toBe(4);
+    repos.close();
+  });
 });

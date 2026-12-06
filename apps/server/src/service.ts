@@ -17,7 +17,7 @@ import {
 } from './port-ownership.js';
 import { SelfUpdateService } from './self-update.js';
 import { buildApp } from './app.js';
-import { createHandoverLookup } from './lark/handover-binding.js';
+import { createHandoverLookup, createLarkSessionBindingLookup } from './lark/handover-binding.js';
 import { LarkAgentToolCapabilityRegistry, LarkAgentToolsService, loadOrCreateGroupToolsSigningSecret } from './lark/agent-tools.js';
 import { LarkTurnTracker } from './lark/turn-tracker.js';
 import { readLarkConfigs } from './lark/config.js';
@@ -172,8 +172,28 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     const sideChatConfig = new SideChatConfigService({ config: repos.config, listAgents: () => runtime.listAgents() });
     const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { name: string; version: string };
     const selfUpdate = options.cliEntrypoint ? new SelfUpdateService({ currentVersion: packageJson.version, packageName: packageJson.name, cliEntrypoint: options.cliEntrypoint, env }) : undefined;
+    const scheduleLarkLookup = createLarkSessionBindingLookup(
+      repos.config,
+      repos.channelMappings,
+      id => runtime.getSessionWithTitle(id),
+      () => assistant?.lifecycle.lineage() ?? []
+    );
     schedules = new ScheduleService(repos.schedules, repos.sessions, runtime, {
-      resolveMainSessionId: () => assistant?.mainSessionId
+      resolveMainSessionId: () => assistant?.mainSessionId,
+      listAgents: () => runtime.listAgents(true),
+      resolveSession: id => runtime.getSessionWithTitle(id),
+      resolveLarkBinding: (sessionId, hint) => scheduleLarkLookup(sessionId, hint),
+      listLarkBots: async () => (await readLarkConfigs(repos.config)).map(bot => ({ appId: bot.appId, name: bot.name })),
+      resolveCompanionName: async () => {
+        const raw = await repos.config.get('assistant.companion');
+        if (!raw) return undefined;
+        try {
+          const parsed = JSON.parse(raw) as { name?: unknown };
+          return typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : undefined;
+        } catch {
+          return undefined;
+        }
+      }
     });
     const legacyLarkNotify = createLarkNotifier(repos, env, () => assistant?.lifecycle.lineage() ?? []);
     notifications = new NotificationService({
