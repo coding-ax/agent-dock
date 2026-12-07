@@ -7,6 +7,27 @@ import type { LarkTurnTracker } from './turn-tracker.js';
 /** 飞书卡片 Schema 2.0 统一 @提及元素 ID（单卡至多 1 个，防流式更新重复堆叠）。 */
 export const LARK_CARD_MENTION_ELEMENT_ID = 'task_mention';
 
+/** 判断卡片状态是否属于过程态（排队中 / 执行中）。 */
+export function isLarkProgressCardState(state: string | undefined): boolean {
+  return state === 'queued' || state === 'running';
+}
+
+/**
+ * 判断一张飞书卡片是否应注入 `@用户`：
+ * - 开启 `mentionOnProgressCard` 时，过程态与终态均 @；
+ * - 需用户确认的卡片（如执行中遇到权限拦截确认）无论开关如何始终 @；
+ * - 默认（`mentionOnProgressCard: false`）仅在非过程态（completed / failed / interrupted / steered 等终态）才 @，避免运行期间反复弹窗打扰。
+ */
+export function shouldMentionLarkCard(options: {
+  state?: string;
+  mentionOnProgressCard?: boolean;
+  needsConfirmation?: boolean;
+}): boolean {
+  if (options.mentionOnProgressCard === true) return true;
+  if (options.needsConfirmation === true) return true;
+  return !isLarkProgressCardState(options.state);
+}
+
 /** 持久化会话最近一次飞书人类发起人 open_id 的 channel_mappings 通道名（externalId 为 sessionId）。 */
 export const LARK_SESSION_INITIATOR_CHANNEL = 'lark-session-initiator';
 

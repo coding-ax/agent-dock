@@ -724,3 +724,6 @@ export const makeId = (prefix: string) => `${prefix}_${crypto.randomUUID()}`;
 
 /** 飞书卡片默认保留的执行阶段数量。 */
 export const defaultLarkTraceLimit = 50;
+
+/** 飞书过程流式卡片（queued / running）默认是否 @ 提及用户：默认关闭，仅终态或需确认卡片才 @，避免执行期间反复打扰。 */
+export const defaultLarkMentionOnProgressCard = false;

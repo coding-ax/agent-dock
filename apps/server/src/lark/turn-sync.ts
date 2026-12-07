@@ -68,7 +68,7 @@ import {
 } from './output-plugins/index.js';
 import { readAskUserQuestionConfig } from '../ask-user-question.js';
 import { readOutputPluginsGlobalConfig, type OutputPluginService } from '../output-plugins/service.js';
-import { normalizeLarkMentionOpenId, resolveLarkMentionOpenId } from './mention.js';
+import { normalizeLarkMentionOpenId, resolveLarkMentionOpenId, shouldMentionLarkCard } from './mention.js';
 import { isFinalGroupSend, matchesGroupSendScope, type LarkGroupSendScope, type LarkTurnTracker } from './turn-tracker.js';
 
 export type LarkSyncTurnCategory = 'supervision' | 'web' | 'schedule' | 'maintenance';
@@ -1585,7 +1585,14 @@ export class LarkTurnSyncService {
     const elapsedSeconds = Math.max(0, (this.nowMs() - turn.startedAt) / 1_000);
     const service = await this.options.resolveService(turn.target.appId);
     const mentionOpenId = await this.resolveMentionForTurn(turn, service);
-    const mentionOpt = mentionOpenId ? { mentionOpenId } : {};
+    const needsConfirmation = elements.some(element => element.element_id === 'herder_blocked_notice');
+    const mentionOpt = mentionOpenId && shouldMentionLarkCard({
+      state: 'running',
+      mentionOnProgressCard: turn.botConfig.mentionOnProgressCard,
+      needsConfirmation
+    })
+      ? { mentionOpenId }
+      : {};
 
     if (!turn.cardMessageId) {
       // 发送前再次确认，避免异步解析期间刚好结束或调用了 group send。

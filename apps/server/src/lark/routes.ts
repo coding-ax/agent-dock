@@ -47,6 +47,7 @@ import {
   normalizeLarkMentionOpenId,
   readLarkSessionInitiator,
   resolveLarkMentionOpenId,
+  shouldMentionLarkCard,
   withLarkCardMention
 } from './mention.js';
 import { LarkTurnTracker } from './turn-tracker.js';
@@ -1286,15 +1287,23 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   app.post<{ Body: LarkSendRequest }>('/api/lark/send', async (request, reply) => {
     const { bot, botAppId, ...input } = request.body ?? {};
     const runningTasks = input.runningTasks ?? (input.sessionId ? await resolveRunningTasksSafely(resolveRunningTasks, input.sessionId) : []);
-    const mentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId)
-      ?? (input.receiveIdType === 'open_id' ? normalizeLarkMentionOpenId(input.receiveId) : undefined)
-      ?? (input.sessionId
-        ? await readLarkSessionInitiator({
-            sessionId: input.sessionId,
-            turnTracker,
-            cardMappings: options.cardMappings,
-            lineage: lineage()
-          })
+    const explicitMentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId);
+    const botConfig = botAppId || !bot ? await readLarkConfig(options.config, botAppId) : undefined;
+    const allowAutoMention = shouldMentionLarkCard({
+      state: input.state ?? 'running',
+      mentionOnProgressCard: botConfig?.mentionOnProgressCard
+    });
+    const mentionOpenId = explicitMentionOpenId
+      ?? (allowAutoMention
+        ? (input.receiveIdType === 'open_id' ? normalizeLarkMentionOpenId(input.receiveId) : undefined)
+          ?? (input.sessionId
+            ? await readLarkSessionInitiator({
+                sessionId: input.sessionId,
+                turnTracker,
+                cardMappings: options.cardMappings,
+                lineage: lineage()
+              })
+            : undefined)
         : undefined);
     try {
       return await (await resolveService(bot, botAppId)).send({
@@ -1312,8 +1321,14 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   app.post<{ Body: LarkUpdateRequest }>('/api/lark/update', async (request, reply) => {
     const { bot, botAppId, ...input } = request.body ?? ({} as LarkUpdateRequest);
     const runningTasks = input.runningTasks ?? (input.sessionId ? await resolveRunningTasksSafely(resolveRunningTasks, input.sessionId) : []);
-    const mentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId)
-      ?? (input.sessionId
+    const explicitMentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId);
+    const botConfig = botAppId || !bot ? await readLarkConfig(options.config, botAppId) : undefined;
+    const allowAutoMention = shouldMentionLarkCard({
+      state: input.state ?? 'running',
+      mentionOnProgressCard: botConfig?.mentionOnProgressCard
+    });
+    const mentionOpenId = explicitMentionOpenId
+      ?? (allowAutoMention && input.sessionId
         ? await readLarkSessionInitiator({
             sessionId: input.sessionId,
             turnTracker,

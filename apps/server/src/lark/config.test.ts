@@ -165,3 +165,32 @@ describe('Lark bot queuedSteerMode defaults & persistence', () => {
     });
   });
 });
+
+describe('Lark bot mentionOnProgressCard defaults & persistence', () => {
+  it('defaults newly created and legacy bots to false and projects it publicly', async () => {
+    const repo = repository();
+    const created = await configured(repo);
+    expect(created.mentionOnProgressCard).toBe(false);
+    expect(publicLarkConfigs([created]).bots[0]?.mentionOnProgressCard).toBe(false);
+
+    await repo.set('lark.bots', JSON.stringify([{ appId: 'cli_legacy_mention', appSecret: 'secret' }]));
+    const legacy = await readLarkConfig(repo, 'cli_legacy_mention');
+    expect(legacy?.mentionOnProgressCard).toBe(false);
+    expect(publicLarkConfigs([legacy!]).bots[0]?.mentionOnProgressCard).toBe(false);
+  });
+
+  it('persists mentionOnProgressCard toggles and preserves them across unrelated saves', async () => {
+    const repo = repository();
+    await configured(repo, { mentionOnProgressCard: true });
+    expect((await readLarkConfig(repo, 'cli_test'))?.mentionOnProgressCard).toBe(true);
+    expect(publicLarkConfigs([(await readLarkConfig(repo, 'cli_test'))!]).bots[0]?.mentionOnProgressCard).toBe(true);
+
+    // 模拟 stage: 'agent' 等不携带该字段的保存，必须保留原值
+    await configured(repo, { originalAppId: 'cli_test', preInjectPrompt: 'keep-mention' });
+    expect((await readLarkConfig(repo, 'cli_test'))?.mentionOnProgressCard).toBe(true);
+
+    // 显式关闭后应回落为 false
+    await configured(repo, { originalAppId: 'cli_test', mentionOnProgressCard: false });
+    expect((await readLarkConfig(repo, 'cli_test'))?.mentionOnProgressCard).toBe(false);
+  });
+});

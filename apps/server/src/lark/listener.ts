@@ -41,6 +41,7 @@ import {
   normalizeLarkMentionOpenId,
   recordLarkSessionInitiator,
   resolveLarkMentionOpenId,
+  shouldMentionLarkCard,
   withLarkCardMention
 } from './mention.js';
 import { LarkTurnTracker } from './turn-tracker.js';
@@ -3103,10 +3104,16 @@ export class LarkMessageCoordinator {
     const taskName = task.taskDisplayName ?? formatLarkCardTaskName(task.prompt, task.regexTrigger);
     const sourceBadge = buildLarkOriginSourceBadge(options.locale, this.larkOriginBadgeVariantForTask(task));
     const elapsedSeconds = task.startedAt ? Math.max(0, (Date.now() - task.startedAt) / 1_000) : 0;
+    const needsConfirmation = Boolean(options.elements?.some(element => element.element_id === 'herder_blocked_notice'));
+    const includeMention = Boolean(task.mentionOpenId && shouldMentionLarkCard({
+      state: options.state,
+      mentionOnProgressCard: task.config.mentionOnProgressCard,
+      needsConfirmation
+    }));
     return {
       state: options.state,
       sourceBadge,
-      ...(task.mentionOpenId ? { mentionOpenId: task.mentionOpenId } : {}),
+      ...(includeMention && task.mentionOpenId ? { mentionOpenId: task.mentionOpenId } : {}),
       taskId: task.id,
       taskName,
       elapsedSeconds,
@@ -3566,6 +3573,7 @@ export class LarkMessageCoordinator {
         pushIntervalMs: 1_000,
         hideTraceOnComplete: false,
         quietReply: false,
+        mentionOnProgressCard: false,
         allowedUsers: [],
         allowedEmails: [],
         allowedBots: [],
@@ -4219,6 +4227,14 @@ export class LarkMessageCoordinator {
       task.mentionOpenId = normalizeLarkMentionOpenId(task.mentionOpenId, { excludeOpenId: this.botOpenId });
     }
     const mentionOpt = () => (task.mentionOpenId ? { mentionOpenId: task.mentionOpenId } : {});
+    const cardMentionOpt = (state: LarkCardState, needsConfirmation = false) =>
+      task.mentionOpenId && shouldMentionLarkCard({
+        state,
+        mentionOnProgressCard: config.mentionOnProgressCard,
+        needsConfirmation
+      })
+        ? { mentionOpenId: task.mentionOpenId }
+        : {};
     const firstAttempt = !task.cardMessageId;
     const emojiType = acknowledgementEmojis[Math.floor(this.random() * acknowledgementEmojis.length)] ?? acknowledgementEmojis[0];
     let reactionId: string | undefined;
@@ -4430,9 +4446,9 @@ export class LarkMessageCoordinator {
         : tShared(getActiveServerLocale(), 'lark.card.thinkingPlaceholder');
       const initialActionsOpt = sessionAlreadyBusy ? { actions: [] as LarkCardActionButton[] } : {};
       if (task.cardMessageId) {
-        await this.service.update({ messageId: task.cardMessageId, state: initialCardState, sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: cardTaskName, markdown: initialCardMarkdown, sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...initialActionsOpt, ...initialRunningTasksOpt });
+        await this.service.update({ messageId: task.cardMessageId, state: initialCardState, sourceBadge: larkSourceBadge(), ...cardMentionOpt(initialCardState), taskId: task.id, taskName: cardTaskName, markdown: initialCardMarkdown, sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...initialActionsOpt, ...initialRunningTasksOpt });
       } else {
-        const card = await sendTaskCard(this.service, event, { state: initialCardState, sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: cardTaskName, markdown: initialCardMarkdown, sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...initialActionsOpt, ...initialRunningTasksOpt, ...replyDeliveryOpt }, this.log);
+        const card = await sendTaskCard(this.service, event, { state: initialCardState, sourceBadge: larkSourceBadge(), ...cardMentionOpt(initialCardState), taskId: task.id, taskName: cardTaskName, markdown: initialCardMarkdown, sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...initialActionsOpt, ...initialRunningTasksOpt, ...replyDeliveryOpt }, this.log);
         task.cardMessageId = card.messageId;
       }
       task.lastSuccessfulElements = initialElements;
@@ -4599,6 +4615,7 @@ export class LarkMessageCoordinator {
                 taskId: task.id,
                 canResolveHerderPermission: Boolean(this.runtime.resolvePermission)
               }));
+      const needsConfirmation = elements.some(element => element.element_id === 'herder_blocked_notice');
       pendingUpdate = {
         terminal: state !== 'running' && state !== 'queued',
         completed,
@@ -4606,7 +4623,7 @@ export class LarkMessageCoordinator {
           messageId: task.cardMessageId!,
           state,
           sourceBadge: larkSourceBadge(),
-          ...mentionOpt(),
+          ...cardMentionOpt(state, needsConfirmation),
           taskId: task.id,
           taskName: cardTaskName,
           elapsedSeconds: (Date.now() - task.startedAt!) / 1_000,
@@ -4994,7 +5011,7 @@ export class LarkMessageCoordinator {
                   messageId: task.cardMessageId!,
                   state: 'queued',
                   sourceBadge: larkSourceBadge(),
-                  ...mentionOpt(),
+                  ...cardMentionOpt('queued'),
                   taskId: task.id,
                   taskName: cardTaskName,
                   elapsedSeconds: Math.max(0, (Date.now() - queuedStartedAt) / 1_000),
