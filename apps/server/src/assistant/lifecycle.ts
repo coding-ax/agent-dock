@@ -3,7 +3,7 @@
  *
  * 这里只有纯函数和类型：阈值与档位、年龄与阶段、「该不该动」的决策、交接包、
  * 交接仪式状态机、便签交接计划、文件索引。读库、发轮次、改指针都在
- * lifecycle-service.ts；设计见 docs/2026-11-12-companion-lifecycle-handoff-design.md。
+ * lifecycle-service.ts。
  */
 
 /* ---------- 持久化记录 ---------- */

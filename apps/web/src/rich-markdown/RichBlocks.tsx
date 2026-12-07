@@ -242,7 +242,7 @@ export const RichTableBlock = memo(function RichTableBlock({
   children
 }: {
   rawMarkdown?: string;
-  children: ReactNode;
+  children?: ReactNode;
 }) {
   const t = useT();
   const tableRef = useRef<HTMLTableElement>(null);

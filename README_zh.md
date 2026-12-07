@@ -464,7 +464,7 @@ agent-dock session send <session-id> "消息" [--mode interrupt]
 agent-dock password set | clear | status
 ```
 
-每条命令的完整参数见 `agent-dock <命令> --help`。`agent-dock dev up | run | env | down` 是开发 AgentDock 自身用的隔离沙箱（独立 HOME、数据库和端口，不影响正式实例），见 `.claude/skills/agent-dock-self-dev/SKILL.md`。
+每条命令的完整参数见 `agent-dock <命令> --help`。`agent-dock dev up | run | env | down` 是开发 AgentDock 自身用的隔离沙箱（独立 HOME、数据库和端口，不影响正式实例），完整用法见 `node apps/server/dist/cli.js dev --help`。
 
 ### 服务化接入
 
@@ -721,13 +721,13 @@ AgentDock 固定 ACP 协议适配器 `codex-acp@2.6.0`，直接加载以避免�
 
 业务代码依赖仓储接口而非直接依赖 SQLite。Drizzle / better-sqlite3 实现负责持久化机器、项目、Session、任务、事件、工具调用、权限、错误和通道映射。
 
-SQLite 原生依赖固定为 `better-sqlite3 13.0.3`（N-API）。不要回退到 `12.11.1`：使用 Node 24.20.0 头文件编译的旧版，在跨 V8 上下文的垃圾回收中可能触发 `RemoveEnvironmentCleanupHook: (env) != nullptr`，直接终止整个服务。此类原生崩溃无法通过 JavaScript 异常捕获恢复。排查时同时确认 Node、AgentDock 和实际安装的 SQLite 依赖版本；复现方式见 `docs/2026-10-19-sqlite-glibc-compat-triage.md`。
+SQLite 原生依赖固定为 `better-sqlite3 13.0.3`（N-API）。不要回退到 `12.11.1`：使用 Node 24.20.0 头文件编译的旧版，在跨 V8 上下文的垃圾回收中可能触发 `RemoveEnvironmentCleanupHook: (env) != nullptr`，直接终止整个服务。此类原生崩溃无法通过 JavaScript 异常捕获恢复。排查时同时确认 Node、AgentDock 和实际安装的 SQLite 依赖版本；兼容检测与兜底产物编译脚本见 `apps/server/scripts/check-native-compat.mjs` 与 `apps/server/scripts/build-sqlite-prebuild.mjs`。
 
-需求与验证证据的对应关系见[验收计划](docs/acceptance-plan.md)。测试覆盖真实内嵌 acpx 运行时与 Mock ACP 服务、工具调用关联、实时权限、生命周期语义、异常退出、JSONL/PTY 降级、无损原始输出、SSE 回放、仓储恢复、安全默认值和自定义 Agent。
+验收契约与回归测试见 `tests/acceptance.test.ts` 与 `tests/agent-contracts.test.ts`。测试覆盖真实内嵌 acpx 运行时与 Mock ACP 服务、工具调用关联、实时权限、生命周期语义、异常退出、JSONL/PTY 降级、无损原始输出、SSE 回放、仓储恢复、安全默认值和自定义 Agent。
 
 ### 消息源与 Router
 
-AgentDock 可以把外部消息可靠地接入为 Source Event，并按 `correlationKey` 聚合到持续跟踪的 Case；Router 判断后委派 Worker Session，结果可通过 Action 回写外部系统。P0 支持通用 HMAC webhook 与 GitHub Issues webhook，前端入口是 `/sources-router.html`。完整设计与任务清单见[消息源与 Router 计划](docs/2026-11-07-agentdock-sources-router-plan.md)，本轮实现说明见[模块文档](docs/2026-11-07-agentdock-sources-router-module.md)。
+AgentDock 可以把外部消息可靠地接入为 Source Event，并按 `correlationKey` 聚合到持续跟踪的 Case；Router 判断后委派 Worker Session，结果可通过 Action 回写外部系统。P0 支持通用 HMAC webhook 与 GitHub Issues webhook，前端入口是 `/sources-router.html`。实现与接口契约见 `apps/server/src/sources-router/`。
 
 快速开始：
 

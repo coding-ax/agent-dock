@@ -551,7 +551,7 @@ export type AssistantState = {
   lifecycle?: AssistantLifecycleLight | null;
 };
 
-/* ---------- 小猫的一生：老化、整理轮次、交接仪式（见 docs/2026-11-12-companion-lifecycle-handoff-design.md） ---------- */
+/* ---------- 小猫的一生：老化、整理轮次、交接仪式（契约实现见 apps/server/src/assistant/lifecycle.ts） ---------- */
 export type LifeStage = 'kitten' | 'adult' | 'senior' | 'elder';
 export type LifecycleLevel = 'ok' | 'tidy' | 'handoff';
 export type LifecycleMetricKey = 'rounds' | 'compactions' | 'events' | 'contextPercent' | 'openNotes' | 'closedNotes' | 'archivedNotes' | 'uptimeDays';

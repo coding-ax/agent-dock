@@ -385,7 +385,7 @@ export function OutputPluginsCenterPanel({ flat = false }: { flat?: boolean } = 
                   <Disclosure open={templateOpen} unmountOnClose>
                     <div className="mt-2 space-y-1.5">
                       <div className="flex items-center justify-between gap-2 text-[11px] text-zinc-500">
-                        <span>{L("完整开发契约与自定义代码插件指南见", "Full contract & custom plugin guide:")} <code className="font-mono">docs/output-plugins.md</code></span>
+                        <span>{L("完整开发契约与自定义代码插件类型定义见", "Full contract & custom plugin types:")} <code className="font-mono">packages/shared/src/output-plugins/types.ts</code></span>
                         <CopyMiniButton text={getDeclarativeTemplateJson()} label={L("复制模板 JSON", "Copy Template JSON")}/>
                       </div>
                       <pre className="m-0 overflow-x-auto rounded-lg border border-zinc-200 bg-[rgb(var(--bg))] p-2.5 font-mono text-[11px] leading-5 text-zinc-700">

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // 重新生成 better-sqlite3 的老 glibc 基线兜底产物（用途见 packages/storage/src/native.ts 与
-// docs/2026-10-19-sqlite-glibc-compat-triage.md）。
+// apps/server/scripts/check-native-compat.mjs）。
 //
 // 什么时候必须重跑：apps/server 里 better-sqlite3 的版本一变（产物与版本强绑定，storage 侧会校验，
 // 不匹配就不启用兜底）。生成结果入库到 apps/server/vendor/native/，构建时被 build.mjs 搬进 dist/vendor。

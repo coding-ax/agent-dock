@@ -187,6 +187,22 @@ export function runRepoLint(root = resolve(dirname(fileURLToPath(import.meta.url
     }
   }
 
+  // 8. Guard against dead backticked/UI references to removed docs/*.md or .claude/skills/*/SKILL.md
+  const docRefFiles = [
+    ...collectMarkdownFiles(root),
+    'apps/web/src/output-plugins/OutputPluginsCenterPanel.tsx'
+  ].filter(rel => existsSync(join(root, rel)));
+  const deadRefRe = /(?<![A-Za-z0-9_./-])((?:docs\/[A-Za-z0-9._-]+\.md)|(?:\.claude\/skills\/[A-Za-z0-9._-]+\/SKILL\.md))(?![A-Za-z0-9_./-])/g;
+  for (const rel of docRefFiles) {
+    const content = stripCodeFences(readText(root, rel));
+    for (const match of content.matchAll(deadRefRe)) {
+      const refPath = match[1];
+      if (!existsSync(join(root, refPath))) {
+        add('no-dead-doc-refs', rel, `References non-existent documentation/skill path "${refPath}".`);
+      }
+    }
+  }
+
   return violations;
 }
 
@@ -199,5 +215,5 @@ if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.ur
     process.stderr.write(`Repo lint failed with ${violations.length} violation(s).\n`);
     process.exit(1);
   }
-  process.stdout.write('Repo lint passed (7 rule groups, 0 violations).\n');
+  process.stdout.write('Repo lint passed (8 rule groups, 0 violations).\n');
 }

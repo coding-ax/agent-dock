@@ -25,8 +25,7 @@ const optionalNumber = (value: unknown, field: string) => {
 const stringList = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map(item => item.trim()) : undefined;
 
 /**
- * 小猫的一生：交接仪式、整理轮次、归档区、血缘。
- * 设计见 docs/2026-11-12-companion-lifecycle-handoff-design.md。
+ * 小猫的一生：交接仪式、整理轮次、归档区、血缘（纯逻辑见 ./lifecycle.ts）。
  */
 export function registerLifecycleRoutes(app: FastifyInstance, assistant: AssistantService) {
   const lifecycle = assistant.lifecycle;

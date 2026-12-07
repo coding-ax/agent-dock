@@ -18,13 +18,9 @@ log/
 .npm-cache-pub/
 .swift-modcache/
 
-# AgentBuddy skill installations
+# AgentBuddy & local CLI tool installations
 .agents/
-# .claude 只放行仓库自带的开发 skill（AGENTS.md 引用），其余本地配置不提交
-.claude/*
-!.claude/skills
-.claude/skills/*
-!.claude/skills/agent-dock-self-dev
+.claude/
 .codex/
 .trae/
 agentbuddy.yaml
