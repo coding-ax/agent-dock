@@ -3,6 +3,7 @@ import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync }
 import { createServer } from 'node:net';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { AGENTDOCK_GROUP_TOOLS_ENV_KEYS, AGENTDOCK_RUNTIME_ENV_KEYS } from '@agent-dock/agent-dock-shared';
 import { DAEMON_CWD_ENV, DAEMON_DIR_ENV, DAEMON_ENV_FLAG, DAEMON_STARTED_AT_ENV } from './daemon/daemon.js';
 
 /**
@@ -66,14 +67,14 @@ export function sandboxEnv(sandbox: DevSandbox, base: NodeJS.ProcessEnv = proces
     AGENTDOCK_DEV_SANDBOX: 'true',
     AGENTDOCK_ALLOW_REACTION_TEST: 'true',
     AGENTDOCK_ALLOW_MESSAGE_TEST: 'true',
-    agentdock_database: sandbox.database
+    [AGENTDOCK_RUNTIME_ENV_KEYS.database]: sandbox.database
   };
   const pathKey = process.platform === 'win32'
     ? Object.keys(base).find(key => key.toUpperCase() === 'PATH') ?? 'PATH'
     : 'PATH';
   env[pathKey] = [shimDir(sandbox), base[pathKey]].filter(Boolean).join(delimiter);
   // 这些是正式实例注入给当前 Agent 的：带进沙箱会让 session/group 类命令打到正式实例上。
-  for (const key of ['agentdock_session_id', 'agentdock_group_tools_url', 'agentdock_group_tools_token']) delete env[key];
+  for (const key of [AGENTDOCK_RUNTIME_ENV_KEYS.sessionId, ...AGENTDOCK_GROUP_TOOLS_ENV_KEYS]) delete env[key];
   // Agent 跑在正式 daemon 的子进程树里，会继承它的 daemon 标记；带进去后沙箱的 `daemon start` 会把自己当成 daemon 本体，
   // 直接在前台起服务（dev up 卡住、日志写不出来）。
   for (const key of [DAEMON_ENV_FLAG, DAEMON_CWD_ENV, DAEMON_STARTED_AT_ENV, DAEMON_DIR_ENV]) delete env[key];

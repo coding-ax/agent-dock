@@ -21,6 +21,23 @@ import { tShared, type Locale } from './i18n/index.js';
 export const highRiskPatternMaxLength = 4_096;
 export type RegexPatternValidation = { valid: true } | { valid: false; error: string };
 
+/**
+ * AgentDock 运行时注入给受管 Agent 的环境变量键名（统一 snake_case，兼容 acpx 持久化策略）。
+ * 修改键名需同步迁移持久化会话与沙箱剥离逻辑。
+ */
+export const AGENTDOCK_RUNTIME_ENV_KEYS = {
+  sessionId: 'agentdock_session_id',
+  database: 'agentdock_database',
+  groupToolsUrl: 'agentdock_group_tools_url',
+  groupToolsToken: 'agentdock_group_tools_token',
+  codexModel: 'agentdock_codex_model'
+} as const;
+export type AgentDockRuntimeEnvKey = (typeof AGENTDOCK_RUNTIME_ENV_KEYS)[keyof typeof AGENTDOCK_RUNTIME_ENV_KEYS];
+export const AGENTDOCK_GROUP_TOOLS_ENV_KEYS = [
+  AGENTDOCK_RUNTIME_ENV_KEYS.groupToolsUrl,
+  AGENTDOCK_RUNTIME_ENV_KEYS.groupToolsToken
+] as const;
+
 export function validateHighRiskPattern(pattern: string, locale: Locale = 'zh-CN'): RegexPatternValidation {
   if (!pattern.trim()) return { valid: false, error: tShared(locale, 'regex.highRisk.empty') };
   if (pattern.length > highRiskPatternMaxLength) {

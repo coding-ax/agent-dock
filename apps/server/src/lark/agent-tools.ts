@@ -1,7 +1,7 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
-import type { ConfigRepository, Session, SessionRepository } from '@agent-dock/agent-dock-shared';
+import { AGENTDOCK_RUNTIME_ENV_KEYS, type ConfigRepository, type Session, type SessionRepository } from '@agent-dock/agent-dock-shared';
 import { parseLarkMessageContent } from './message-content.js';
 import { readLarkConfig, readLarkConfigs, type StoredLarkConfig } from './config.js';
 import {
@@ -107,8 +107,8 @@ export class LarkAgentToolCapabilityRegistry {
     this.bySession.set(binding.sessionId, capability);
     this.byToken.set(capability.token, capability);
     return {
-      agentdock_group_tools_url: `${this.apiBaseUrl.replace(/\/$/, '')}${groupToolPath}`,
-      agentdock_group_tools_token: capability.token
+      [AGENTDOCK_RUNTIME_ENV_KEYS.groupToolsUrl]: `${this.apiBaseUrl.replace(/\/$/, '')}${groupToolPath}`,
+      [AGENTDOCK_RUNTIME_ENV_KEYS.groupToolsToken]: capability.token
     };
   }
 

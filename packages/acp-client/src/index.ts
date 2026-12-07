@@ -2,7 +2,7 @@ import { delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:pat
 import { accessSync, constants, existsSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createAcpRuntime, createAgentRegistry, createRuntimeStore, type AcpPermissionDecision, type AcpRuntime, type AcpRuntimeEvent, type AcpRuntimeHandle, type AcpRuntimeTurn, type AcpSessionStore } from 'acpx/runtime';
-import { isAgentStreamErrorText, type AgentConfig, type EventType, type PermissionMode, type ToolRiskPolicy } from '@agent-dock/agent-dock-shared';
+import { AGENTDOCK_GROUP_TOOLS_ENV_KEYS, AGENTDOCK_RUNTIME_ENV_KEYS, isAgentStreamErrorText, type AgentConfig, type EventType, type PermissionMode, type ToolRiskPolicy } from '@agent-dock/agent-dock-shared';
 import { testRegexWithTimeout } from './regex-timeout.js';
 import { readCodexThreadName } from './codex-thread-name.js';
 import { computeAgentRuntimeFingerprint } from './gateway-fingerprint.js';
@@ -232,7 +232,7 @@ export function buildAcpxSessionOptions(agent: AgentConfig) {
     // Seed the managed Codex launcher before session/new. A gateway model may
     // not appear in Codex's built-in catalog until it is the configured model.
     // Keep this per session instead of rewriting a shared CODEX_HOME/config.toml.
-    env: isCodexAgent(agent) && agent.model ? { ...agent.env, agentdock_codex_model: agent.model } : agent.env
+    env: isCodexAgent(agent) && agent.model ? { ...agent.env, [AGENTDOCK_RUNTIME_ENV_KEYS.codexModel]: agent.model } : agent.env
   };
 }
 
@@ -671,7 +671,7 @@ export class AcpxAdapter {
   }
   private async resetWhenScopedEnvironmentChanged() {
     const desired = buildAcpxSessionOptions(this.agent).env ?? {};
-    const scopedKeys = ['agentdock_group_tools_url', 'agentdock_group_tools_token'] as const;
+    const scopedKeys = AGENTDOCK_GROUP_TOOLS_ENV_KEYS;
     if (!scopedKeys.some(key => desired[key])) return;
     const record = await this.sessionStore.load(this.sessionKey);
     if (!record) return;
@@ -727,7 +727,7 @@ export class AcpxAdapter {
         else delete nextSessionOptions.env;
       }
       if (isCodexAgent(this.agent) && this.agent.model) {
-        nextSessionOptions.env = { ...(nextSessionOptions.env ?? {}), agentdock_codex_model: this.agent.model };
+        nextSessionOptions.env = { ...(nextSessionOptions.env ?? {}), [AGENTDOCK_RUNTIME_ENV_KEYS.codexModel]: this.agent.model };
       }
       acpxState.session_options = nextSessionOptions;
       changed = true;
@@ -935,8 +935,8 @@ export class AcpxAdapter {
       else delete nextSessionOptions.model;
       if (isCodexAgent(this.agent) && nextSessionOptions.env && typeof nextSessionOptions.env === 'object') {
         const nextEnv: Record<string, any> = { ...nextSessionOptions.env };
-        if (fallbackModel) nextEnv.agentdock_codex_model = fallbackModel;
-        else delete nextEnv.agentdock_codex_model;
+        if (fallbackModel) nextEnv[AGENTDOCK_RUNTIME_ENV_KEYS.codexModel] = fallbackModel;
+        else delete nextEnv[AGENTDOCK_RUNTIME_ENV_KEYS.codexModel];
         nextSessionOptions.env = nextEnv;
       }
       acpxState.session_options = nextSessionOptions;
