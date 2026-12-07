@@ -533,7 +533,13 @@ async function startDaemon() {
   if (state.starting) return state.starting;
   state.starting = (async () => {
     const { cli, node } = resolveServerPaths();
-    if (!fs.existsSync(cli)) throw new Error(`找不到服务端入口：${cli}\n请先运行 pnpm build。`);
+    if (!fs.existsSync(cli)) {
+      throw new Error(
+        app.isPackaged
+          ? `找不到内置服务端入口：${cli}\n安装包可能不完整，请重新下载安装。`
+          : `找不到服务端入口：${cli}\n请先运行 pnpm build。`
+      );
+    }
     if (!checkedBinary(node)) throw new Error(`Node 运行时不可用：${node}`);
 
     const dataDir = state.dataDir ?? userDataPath('data');
