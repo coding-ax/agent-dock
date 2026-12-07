@@ -58,6 +58,30 @@ describe('lifecycle config', () => {
     expect(() => applyLifecycleConfigPatch(DEFAULT_LIFECYCLE_CONFIG, { set: { 'rounds.tidy': -5 } })).toThrow('正数');
     expect(() => applyLifecycleConfigPatch(DEFAULT_LIFECYCLE_CONFIG, { foldClosedAfterHours: -1 })).toThrow('foldClosedAfterHours');
     expect(() => applyLifecycleConfigPatch(DEFAULT_LIFECYCLE_CONFIG, { maxAutoRunsPerDay: 1.5 })).toThrow('maxAutoRunsPerDay');
+    expect(() => applyLifecycleConfigPatch(DEFAULT_LIFECYCLE_CONFIG, { staleWaitingAfterHours: 0 })).toThrow('staleWaitingAfterHours');
+    const enhanced = applyLifecycleConfigPatch(DEFAULT_LIFECYCLE_CONFIG, {
+      autoFoldClosedNotes: false,
+      staleWaitingSignal: false,
+      staleWaitingAfterHours: 48
+    });
+    expect(enhanced).toMatchObject({
+      autoFoldClosedNotes: false,
+      staleWaitingSignal: false,
+      staleWaitingAfterHours: 48
+    });
+    // 旧配置 JSON 缺失新字段时自动补全默认值。
+    const legacyLoaded = normalizeLifecycleConfig({
+      autoMaintenance: true,
+      autoProposeHandoff: true,
+      maxAutoRunsPerDay: 3,
+      foldClosedAfterHours: 12,
+      thresholds: DEFAULT_LIFECYCLE_CONFIG.thresholds
+    });
+    expect(legacyLoaded).toMatchObject({
+      autoFoldClosedNotes: true,
+      staleWaitingSignal: true,
+      staleWaitingAfterHours: 24
+    });
   });
 
   it('parses CLI threshold assignments', () => {
@@ -357,6 +381,15 @@ describe('note handoff plan', () => {
     ]);
     expect(plan.find(item => item.itemId === 't4')?.detail).toContain('不存在');
     expect(plan.find(item => item.itemId === 't5')?.detail).toContain('已归档');
+
+    // 存在 stageTitle 时，转交计划优先显示阶段标题。
+    const stagedPlan = planTransfers({
+      tasks: [{ id: 't_stage', title: '原始标题', stageTitle: '测试阶段', state: 'running', plan: false, sessionId: 'ses_live' }],
+      watches: [],
+      drafts: [],
+      sessions
+    });
+    expect(stagedPlan[0]?.title).toBe('测试阶段');
   });
 });
 
@@ -449,6 +482,13 @@ describe('handoff package', () => {
     expect(pkg.pendingDrafts.map(draft => draft.id)).toEqual(['adraft_1']);
     expect(pkg.pendingDrafts[0]!.preview.length).toBeLessThanOrEqual(161);
     expect(pkg.closedNotes).toEqual({ archived: 1, batchId: 'aarch_1' });
+
+    const stagedPkg = buildHandoffPackage(packageInput({
+      openTasks: [
+        { id: 'atask_open', title: '原始任务名', stageTitle: '收尾发布', state: 'running', plan: false, round: 1, sessionId: 'ses_side', doneWhen: ['通过'], notes: '' }
+      ]
+    }));
+    expect(stagedPkg.openTasks[0]?.title).toBe('收尾发布');
   });
 
   it('renders a briefing that is clearly not a user message and points at the archived predecessor', () => {

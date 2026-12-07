@@ -96,7 +96,7 @@ export interface TransferRecord {
   updatedAt: string;
 }
 
-export type ArchiveSource = 'handoff' | 'maintenance' | 'manual';
+export type ArchiveSource = 'handoff' | 'maintenance' | 'manual' | 'ttl';
 
 export interface ArchiveBatch {
   id: string;
@@ -167,18 +167,27 @@ export interface LifecycleConfig {
   autoMaintenance: boolean;
   /** 到交接档时自动生成交接提议（从不自动确认）。 */
   autoProposeHandoff: boolean;
-  /** 整理时只折叠关闭超过这么久的便签，刚做完的留在墙上。 */
+  /** 定期扫描时按 TTL 确定性折叠已关闭便签（不触发整理轮次 / LLM）。 */
+  autoFoldClosedNotes: boolean;
+  /** 整理与 TTL 自动折叠只折叠关闭超过这么久的便签，刚做完的留在墙上。 */
   foldClosedAfterHours: number;
   /** 自动整理每 24 小时最多几次。 */
   maxAutoRunsPerDay: number;
+  /** `needs_user` / `plan` 等待超期时是否发送一次复查提醒信号。 */
+  staleWaitingSignal: boolean;
+  /** `needs_user` / `plan` 等待超过多少小时标记为 stale（默认 24 小时）。 */
+  staleWaitingAfterHours: number;
   thresholds: Record<LifecycleMetricKey, MetricThreshold>;
 }
 
 export const DEFAULT_LIFECYCLE_CONFIG: LifecycleConfig = {
   autoMaintenance: true,
   autoProposeHandoff: true,
+  autoFoldClosedNotes: true,
   foldClosedAfterHours: 12,
   maxAutoRunsPerDay: 2,
+  staleWaitingSignal: true,
+  staleWaitingAfterHours: 24,
   thresholds: {
     rounds: { tidy: 200, handoff: 600 },
     compactions: { tidy: 3, handoff: 6 },
@@ -248,10 +257,14 @@ export function normalizeLifecycleConfig(raw: unknown): LifecycleConfig {
   return {
     autoMaintenance: typeof input.autoMaintenance === 'boolean' ? input.autoMaintenance : DEFAULT_LIFECYCLE_CONFIG.autoMaintenance,
     autoProposeHandoff: typeof input.autoProposeHandoff === 'boolean' ? input.autoProposeHandoff : DEFAULT_LIFECYCLE_CONFIG.autoProposeHandoff,
+    autoFoldClosedNotes: typeof input.autoFoldClosedNotes === 'boolean' ? input.autoFoldClosedNotes : DEFAULT_LIFECYCLE_CONFIG.autoFoldClosedNotes,
     foldClosedAfterHours: typeof input.foldClosedAfterHours === 'number' && Number.isFinite(input.foldClosedAfterHours) && input.foldClosedAfterHours >= 0
       ? input.foldClosedAfterHours : DEFAULT_LIFECYCLE_CONFIG.foldClosedAfterHours,
     maxAutoRunsPerDay: typeof input.maxAutoRunsPerDay === 'number' && Number.isInteger(input.maxAutoRunsPerDay) && input.maxAutoRunsPerDay >= 0
       ? input.maxAutoRunsPerDay : DEFAULT_LIFECYCLE_CONFIG.maxAutoRunsPerDay,
+    staleWaitingSignal: typeof input.staleWaitingSignal === 'boolean' ? input.staleWaitingSignal : DEFAULT_LIFECYCLE_CONFIG.staleWaitingSignal,
+    staleWaitingAfterHours: typeof input.staleWaitingAfterHours === 'number' && Number.isFinite(input.staleWaitingAfterHours) && input.staleWaitingAfterHours > 0
+      ? input.staleWaitingAfterHours : DEFAULT_LIFECYCLE_CONFIG.staleWaitingAfterHours,
     thresholds
   };
 }
@@ -269,8 +282,11 @@ export function serializeLifecycleConfig(config: LifecycleConfig): string {
 export interface LifecycleConfigPatch {
   autoMaintenance?: boolean;
   autoProposeHandoff?: boolean;
+  autoFoldClosedNotes?: boolean;
   foldClosedAfterHours?: number;
   maxAutoRunsPerDay?: number;
+  staleWaitingSignal?: boolean;
+  staleWaitingAfterHours?: number;
   /** `rounds.tidy` → 数值；null 表示关掉这一档。 */
   set?: Record<string, number | null>;
 }
@@ -280,6 +296,7 @@ export function applyLifecycleConfigPatch(config: LifecycleConfig, patch: Lifecy
   const next: LifecycleConfig = JSON.parse(JSON.stringify(config)) as LifecycleConfig;
   if (patch.autoMaintenance !== undefined) next.autoMaintenance = patch.autoMaintenance === true;
   if (patch.autoProposeHandoff !== undefined) next.autoProposeHandoff = patch.autoProposeHandoff === true;
+  if (patch.autoFoldClosedNotes !== undefined) next.autoFoldClosedNotes = patch.autoFoldClosedNotes === true;
   if (patch.foldClosedAfterHours !== undefined) {
     if (!Number.isFinite(patch.foldClosedAfterHours) || patch.foldClosedAfterHours < 0) throw new Error('foldClosedAfterHours 必须是不小于 0 的数字');
     next.foldClosedAfterHours = patch.foldClosedAfterHours;
@@ -287,6 +304,11 @@ export function applyLifecycleConfigPatch(config: LifecycleConfig, patch: Lifecy
   if (patch.maxAutoRunsPerDay !== undefined) {
     if (!Number.isInteger(patch.maxAutoRunsPerDay) || patch.maxAutoRunsPerDay < 0) throw new Error('maxAutoRunsPerDay 必须是不小于 0 的整数');
     next.maxAutoRunsPerDay = patch.maxAutoRunsPerDay;
+  }
+  if (patch.staleWaitingSignal !== undefined) next.staleWaitingSignal = patch.staleWaitingSignal === true;
+  if (patch.staleWaitingAfterHours !== undefined) {
+    if (!Number.isFinite(patch.staleWaitingAfterHours) || patch.staleWaitingAfterHours <= 0) throw new Error('staleWaitingAfterHours 必须是大于 0 的数字');
+    next.staleWaitingAfterHours = patch.staleWaitingAfterHours;
   }
   for (const [path, value] of Object.entries(patch.set ?? {})) {
     const [metric, level, extra] = path.split('.');
@@ -686,7 +708,7 @@ export function resolveHandoffSuccessorConfig(input: {
 /* ---------- 便签交接计划 ---------- */
 
 export interface TransferTaskInput {
-  id: string; title: string; state: 'running' | 'review' | 'needs_user' | 'closed';
+  id: string; title: string; stageTitle?: string; state: 'running' | 'review' | 'needs_user' | 'closed';
   plan: boolean; sessionId?: string; archivedAt?: string;
 }
 export interface TransferWatchInput { id: string; name: string; state: 'active' | 'paused' | 'fired' | 'expired'; ownerSessionId: string }
@@ -713,7 +735,7 @@ export function planTransfers(input: {
     else if (task.state === 'needs_user') { status = 'needs_confirmation'; detail = '这件事等你拍板'; }
     if (task.sessionId && !session) { status = 'needs_confirmation'; detail = '侧边会话已不存在，建议取消或重派'; }
     else if (session?.archivedAt) { status = 'needs_confirmation'; detail = '侧边会话已归档，建议验收或取消'; }
-    items.push({ kind: 'task', itemId: task.id, title: task.title, status, detail });
+    items.push({ kind: 'task', itemId: task.id, title: task.stageTitle?.trim() || task.title, status, detail });
   }
   for (const watch of input.watches) {
     if (watch.state !== 'active' && watch.state !== 'paused') continue;
@@ -851,7 +873,7 @@ export interface BuildHandoffPackageInput {
   metrics: LifecycleMetrics;
   letter?: { runId: string; createdAt: string; summary: string };
   tasks: RoundTask[];
-  openTasks: Array<{ id: string; title: string; state: string; plan: boolean; round: number; sessionId?: string; cwd?: string; doneWhen: string[]; notes: string; archivedAt?: string }>;
+  openTasks: Array<{ id: string; title: string; stageTitle?: string; state: string; plan: boolean; round: number; sessionId?: string; cwd?: string; doneWhen: string[]; notes: string; archivedAt?: string }>;
   watches: Array<{ id: string; name: string; state: string; command: string; intervalSeconds: number; mode: string }>;
   drafts: Array<{ id: string; channel: string; target: string; body: string; state: string }>;
   fileRefs: FileRef[];
@@ -885,7 +907,7 @@ export function buildHandoffPackage(input: BuildHandoffPackageInput): HandoffPac
       .filter(task => task.state !== 'closed' && !task.archivedAt)
       .slice(0, 30)
       .map(task => ({
-        id: task.id, title: clip(task.title, 120), state: task.state, plan: task.plan, round: task.round,
+        id: task.id, title: clip(task.stageTitle?.trim() || task.title, 120), state: task.state, plan: task.plan, round: task.round,
         ...(task.sessionId ? { sessionId: task.sessionId } : {}),
         ...(task.cwd ? { cwd: task.cwd } : {}),
         doneWhen: task.doneWhen.slice(0, 6).map(item => clip(item, 160)),

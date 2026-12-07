@@ -2,7 +2,7 @@ import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Archive, ChevronDown, LoaderCircle, RotateCcw } from 'lucide-react';
 import { api, type ArchiveBatch, type AssistantTask } from '../api';
-import { sinceLabel } from './companion-model';
+import { sinceLabel, taskDisplayTitle } from './companion-model';
 import { archiveSourceLabel } from './lifecycle-model';
 import { useCompanion, useCompanionNav } from './useCompanion';
 import { useCompanionStore } from './companion-store';
@@ -47,7 +47,7 @@ export function ArchiveShelf() {
   const openTask = (task: AssistantTask) => { useCompanionStore.getState().closeDrawer(); nav.openTask(task); };
   const row = (task: AssistantTask) => <li key={task.id}>
     <button type="button" disabled={!task.sessionId} onClick={() => openTask(task)} title={task.sessionId ? L("打开这张便签的会话", "Open note session") : undefined} className="flex w-full items-center gap-2 rounded-md px-2 py-1 text-left text-[12px] hover:bg-zinc-100 disabled:hover:bg-transparent">
-      <span className="min-w-0 flex-1 truncate text-zinc-700">{task.title}</span>
+      <span className="min-w-0 flex-1 truncate text-zinc-700">{taskDisplayTitle(task)}</span>
       <span className="shrink-0 text-[11px] text-zinc-400">{outcomeText(task)} · {sinceLabel(task.closedAt ?? task.updatedAt)}</span>
     </button>
   </li>;
@@ -57,7 +57,7 @@ export function ArchiveShelf() {
       <Archive size={12}/>{L("归档区 ·", "Archive ·")} {count}  {L("张（只读）", " (Read-only)")}<ChevronDown size={12} className={`transition-transform duration-200 ${open ? 'rotate-180' : ''}`}/>
     </button>
     {open && <div className="flex flex-col gap-2 rounded-xl border border-dashed border-zinc-300 bg-zinc-50/70 p-2">
-      <p className="px-1 text-[11.5px] leading-5 text-zinc-500">{L("整理和交接时折叠进来的已完成便签。记录都在，随时可以整批取出放回便签墙。", "Completed notes folded during maintenance or handover. Restore any batch back to the sticky wall anytime.")}</p>
+      <p className="px-1 text-[11.5px] leading-5 text-zinc-500">{L("整理、交接或超时自动折叠进来的已完成便签。记录都在，随时可以整批取出放回便签墙。", "Completed notes folded by maintenance, handover, or TTL expiry. Restore any batch back to the sticky wall anytime.")}</p>
       {archive.isLoading && <p className="flex items-center gap-1.5 px-1 text-[12px] text-zinc-400"><LoaderCircle size={12} className="animate-spin"/>{L("正在读归档…", "Loading archive…")}</p>}
       {groups.batches.map(({ batch, tasks }) => <div key={batch.id} className="rounded-lg bg-white/80 p-1.5 ring-1 ring-zinc-200/70">
         <div className="flex items-center gap-2 px-1 pb-1">

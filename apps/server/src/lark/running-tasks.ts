@@ -23,8 +23,8 @@ export type LarkRunningTasksProvider = (
 
 export interface MainSessionRunningTasksProviderOptions {
   listTasks: () =>
-    | readonly Pick<AssistantTask, 'id' | 'title' | 'state' | 'sessionId' | 'archivedAt'>[]
-    | Promise<readonly Pick<AssistantTask, 'id' | 'title' | 'state' | 'sessionId' | 'archivedAt'>[]>;
+    | readonly Pick<AssistantTask, 'id' | 'title' | 'stageTitle' | 'state' | 'sessionId' | 'archivedAt'>[]
+    | Promise<readonly Pick<AssistantTask, 'id' | 'title' | 'stageTitle' | 'state' | 'sessionId' | 'archivedAt'>[]>;
   getMainSessionId?: () => string | undefined;
   getSession?: (
     sessionId: string
@@ -252,7 +252,7 @@ export function createMainSessionRunningTasksProvider(
         const taskSessionId = task.sessionId?.trim();
         running.push({
           ...(task.id ? { id: task.id } : {}),
-          title: task.title?.trim() || task.id || '',
+          title: task.stageTitle?.trim() || task.title?.trim() || task.id || '',
           ...(taskSessionId ? { sessionId: taskSessionId } : {})
         });
       }

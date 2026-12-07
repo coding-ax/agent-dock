@@ -2,7 +2,7 @@ import { openDatabase } from '@agent-dock/agent-dock-storage';
 import { makeId, now } from '@agent-dock/agent-dock-shared';
 import type {
   AssistantTask, AssistantTaskOutcome, AssistantTaskState, DraftRecord, DraftState,
-  TaskCheck, TaskReviewRecord, WatchMode, WatchRecord, WatchState
+  TaskCheck, TaskReviewRecord, TaskSupersession, WatchMode, WatchRecord, WatchState
 } from './types.js';
 import type {
   ArchiveBatch, ArchiveSource, CatRecord, CatState, HandoffOutcome, HandoffPackage, HandoffRecord, HandoffState,
@@ -15,13 +15,14 @@ export const ASSISTANT_SCHEMA = `
     key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL
   );
   CREATE TABLE IF NOT EXISTS assistant_tasks (
-    id TEXT PRIMARY KEY, title TEXT NOT NULL, notes TEXT NOT NULL DEFAULT '',
+    id TEXT PRIMARY KEY, title TEXT NOT NULL, stage_title TEXT, notes TEXT NOT NULL DEFAULT '',
     done_when TEXT NOT NULL DEFAULT '[]', expect_minutes INTEGER,
     state TEXT NOT NULL, round INTEGER NOT NULL DEFAULT 0,
     session_id TEXT, agent_id TEXT, cwd TEXT, model TEXT, reasoning_effort TEXT,
     plan INTEGER NOT NULL DEFAULT 0, adopted INTEGER NOT NULL DEFAULT 0, adopted_at TEXT, outcome TEXT,
     stop_count INTEGER NOT NULL DEFAULT 0, last_stop_reason TEXT, last_stopped_at TEXT, last_resumed_at TEXT, resumed_stop_count INTEGER,
     started_at TEXT, run_started_at TEXT, completed_at TEXT, active_ms INTEGER,
+    stale_notified_at TEXT, superseded_by TEXT, superseded_by_task_id TEXT, external_ref TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
   );
   CREATE INDEX IF NOT EXISTS assistant_tasks_session ON assistant_tasks(session_id);
@@ -96,7 +97,7 @@ const parseJson = <T>(value: string | null | undefined, fallback: T): T => {
 };
 
 type TaskRow = {
-  id: string; title: string; notes: string; done_when: string; expect_minutes: number | null;
+  id: string; title: string; stage_title?: string | null; notes: string; done_when: string; expect_minutes: number | null;
   state: string; round: number; session_id: string | null; agent_id: string | null; cwd: string | null;
   model: string | null; reasoning_effort: string | null;
   plan: number; adopted?: number | null; adopted_at?: string | null; outcome: string | null; created_at: string; updated_at: string; closed_at: string | null;
@@ -104,37 +105,74 @@ type TaskRow = {
   archived_at?: string | null; archive_batch_id?: string | null; restored_at?: string | null;
   stop_count?: number | null; last_stop_reason?: string | null; last_stopped_at?: string | null; last_resumed_at?: string | null;
   resumed_stop_count?: number | null;
+  stale_notified_at?: string | null;
+  superseded_by?: string | null;
+  superseded_by_task_id?: string | null;
+  external_ref?: string | null;
 };
 
-const taskFromRow = (row: TaskRow): AssistantTask => ({
-  id: row.id, title: row.title, notes: row.notes,
-  doneWhen: parseJson<string[]>(row.done_when, []),
-  ...(row.expect_minutes === null ? {} : { expectMinutes: row.expect_minutes }),
-  state: row.state as AssistantTaskState, round: row.round,
-  ...(row.session_id ? { sessionId: row.session_id } : {}),
-  ...(row.agent_id ? { agentId: row.agent_id } : {}),
-  ...(row.cwd ? { cwd: row.cwd } : {}),
-  ...(row.model ? { model: row.model } : {}),
-  ...(row.reasoning_effort ? { reasoningEffort: row.reasoning_effort } : {}),
-  plan: row.plan === 1,
-  ...(row.adopted === 1 ? { adopted: true } : {}),
-  ...(row.adopted_at ? { adoptedAt: row.adopted_at } : {}),
-  ...(row.outcome ? { outcome: row.outcome as AssistantTaskOutcome } : {}),
-  createdAt: row.created_at, updatedAt: row.updated_at,
-  ...(row.started_at ? { startedAt: row.started_at } : {}),
-  ...(row.run_started_at ? { runStartedAt: row.run_started_at } : {}),
-  ...(row.completed_at ? { completedAt: row.completed_at } : {}),
-  ...(row.active_ms === null || row.active_ms === undefined ? {} : { activeMs: row.active_ms }),
-  ...(row.closed_at ? { closedAt: row.closed_at } : {}),
-  ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
-  ...(row.archive_batch_id ? { archiveBatchId: row.archive_batch_id } : {}),
-  ...(row.restored_at ? { restoredAt: row.restored_at } : {}),
-  stopCount: row.stop_count ?? 0,
-  ...(row.last_stop_reason ? { lastStopReason: row.last_stop_reason as AssistantTask['lastStopReason'] } : {}),
-  ...(row.last_stopped_at ? { lastStoppedAt: row.last_stopped_at } : {}),
-  ...(row.last_resumed_at ? { lastResumedAt: row.last_resumed_at } : {}),
-  ...(row.resumed_stop_count === null || row.resumed_stop_count === undefined ? {} : { resumedStopCount: row.resumed_stop_count })
-});
+const parseSupersession = (raw: string | null | undefined, fallbackTaskId?: string | null): TaskSupersession | undefined => {
+  if (raw) {
+    try {
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const rec = parsed as Record<string, unknown>;
+        if (rec.kind === 'task' || rec.kind === 'external') {
+          return {
+            kind: rec.kind,
+            ...(typeof rec.id === 'string' && rec.id.trim() ? { id: rec.id.trim() } : {}),
+            ...(typeof rec.url === 'string' && rec.url.trim() ? { url: rec.url.trim() } : {}),
+            ...(typeof rec.note === 'string' && rec.note.trim() ? { note: rec.note.trim() } : {})
+          };
+        }
+      }
+    } catch {
+      /* 忽略坏 JSON，回退扁平列 */
+    }
+  }
+  if (fallbackTaskId?.trim()) {
+    return { kind: 'task', id: fallbackTaskId.trim() };
+  }
+  return undefined;
+};
+
+const taskFromRow = (row: TaskRow): AssistantTask => {
+  const supersededBy = parseSupersession(row.superseded_by, row.superseded_by_task_id);
+  return {
+    id: row.id, title: row.title,
+    ...(row.stage_title?.trim() ? { stageTitle: row.stage_title.trim() } : {}),
+    notes: row.notes,
+    doneWhen: parseJson<string[]>(row.done_when, []),
+    ...(row.expect_minutes === null ? {} : { expectMinutes: row.expect_minutes }),
+    state: row.state as AssistantTaskState, round: row.round,
+    ...(row.session_id ? { sessionId: row.session_id } : {}),
+    ...(row.agent_id ? { agentId: row.agent_id } : {}),
+    ...(row.cwd ? { cwd: row.cwd } : {}),
+    ...(row.model ? { model: row.model } : {}),
+    ...(row.reasoning_effort ? { reasoningEffort: row.reasoning_effort } : {}),
+    plan: row.plan === 1,
+    ...(row.adopted === 1 ? { adopted: true } : {}),
+    ...(row.adopted_at ? { adoptedAt: row.adopted_at } : {}),
+    ...(row.outcome ? { outcome: row.outcome as AssistantTaskOutcome } : {}),
+    createdAt: row.created_at, updatedAt: row.updated_at,
+    ...(row.started_at ? { startedAt: row.started_at } : {}),
+    ...(row.run_started_at ? { runStartedAt: row.run_started_at } : {}),
+    ...(row.completed_at ? { completedAt: row.completed_at } : {}),
+    ...(row.active_ms === null || row.active_ms === undefined ? {} : { activeMs: row.active_ms }),
+    ...(row.closed_at ? { closedAt: row.closed_at } : {}),
+    ...(row.archived_at ? { archivedAt: row.archived_at } : {}),
+    ...(row.archive_batch_id ? { archiveBatchId: row.archive_batch_id } : {}),
+    ...(row.restored_at ? { restoredAt: row.restored_at } : {}),
+    stopCount: row.stop_count ?? 0,
+    ...(row.last_stop_reason ? { lastStopReason: row.last_stop_reason as AssistantTask['lastStopReason'] } : {}),
+    ...(row.last_stopped_at ? { lastStoppedAt: row.last_stopped_at } : {}),
+    ...(row.last_resumed_at ? { lastResumedAt: row.last_resumed_at } : {}),
+    ...(row.resumed_stop_count === null || row.resumed_stop_count === undefined ? {} : { resumedStopCount: row.resumed_stop_count }),
+    ...(row.stale_notified_at ? { staleNotifiedAt: row.stale_notified_at } : {}),
+    ...(supersededBy ? { supersededBy } : {}),
+    ...(row.external_ref?.trim() ? { externalRef: row.external_ref.trim() } : {})
+  };
+};
 
 type WatchRow = {
   id: string; owner_session_id: string; name: string; command: string; cwd: string | null;
@@ -214,6 +252,12 @@ export class AssistantStore {
     // 普通会话纳编（小猫接管）：旧库补列，历史便签保持 adopted=0。
     if (!columns.has('adopted')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN adopted INTEGER NOT NULL DEFAULT 0');
     if (!columns.has('adopted_at')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN adopted_at TEXT');
+    // Issue #66：阶段标题、等待超期一次性提醒去重、关闭取代/外部追踪链接（全部可空增量列，老库幂等兼容）。
+    if (!columns.has('stage_title')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN stage_title TEXT');
+    if (!columns.has('stale_notified_at')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN stale_notified_at TEXT');
+    if (!columns.has('superseded_by')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN superseded_by TEXT');
+    if (!columns.has('superseded_by_task_id')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN superseded_by_task_id TEXT');
+    if (!columns.has('external_ref')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN external_ref TEXT');
     // lark_reply 草稿要记住 chat/replyTo/inThread/at：旧库补一列 JSON，github 草稿不受影响。
     const draftColumns = new Set((this.sqlite.prepare('PRAGMA table_info(assistant_drafts)').all() as Array<{ name: string }>).map(column => column.name));
     if (!draftColumns.has('payload')) this.sqlite.exec('ALTER TABLE assistant_drafts ADD COLUMN payload TEXT');
@@ -289,15 +333,20 @@ export class AssistantStore {
 
   saveTask(task: AssistantTask) {
     task.updatedAt = now();
+    const supersededByTaskId = task.supersededBy?.kind === 'task' ? (task.supersededBy.id ?? null) : null;
     this.sqlite.prepare(`INSERT INTO assistant_tasks
-      (id, title, notes, done_when, expect_minutes, state, round, session_id, agent_id, cwd, model, reasoning_effort, plan, adopted, adopted_at, outcome,
+      (id, title, stage_title, notes, done_when, expect_minutes, state, round, session_id, agent_id, cwd, model, reasoning_effort, plan, adopted, adopted_at, outcome,
        stop_count, last_stop_reason, last_stopped_at, last_resumed_at, resumed_stop_count,
-       started_at, run_started_at, completed_at, active_ms, created_at, updated_at, closed_at)
-      VALUES (@id, @title, @notes, @doneWhen, @expectMinutes, @state, @round, @sessionId, @agentId, @cwd, @model, @reasoningEffort, @plan, @adopted, @adoptedAt, @outcome,
+       started_at, run_started_at, completed_at, active_ms,
+       stale_notified_at, superseded_by, superseded_by_task_id, external_ref,
+       created_at, updated_at, closed_at)
+      VALUES (@id, @title, @stageTitle, @notes, @doneWhen, @expectMinutes, @state, @round, @sessionId, @agentId, @cwd, @model, @reasoningEffort, @plan, @adopted, @adoptedAt, @outcome,
        @stopCount, @lastStopReason, @lastStoppedAt, @lastResumedAt, @resumedStopCount,
-       @startedAt, @runStartedAt, @completedAt, @activeMs, @createdAt, @updatedAt, @closedAt)
+       @startedAt, @runStartedAt, @completedAt, @activeMs,
+       @staleNotifiedAt, @supersededBy, @supersededByTaskId, @externalRef,
+       @createdAt, @updatedAt, @closedAt)
       ON CONFLICT(id) DO UPDATE SET
-        title = excluded.title, notes = excluded.notes, done_when = excluded.done_when,
+        title = excluded.title, stage_title = excluded.stage_title, notes = excluded.notes, done_when = excluded.done_when,
         expect_minutes = excluded.expect_minutes, state = excluded.state, round = excluded.round,
         session_id = excluded.session_id, agent_id = excluded.agent_id, cwd = excluded.cwd,
         model = excluded.model, reasoning_effort = excluded.reasoning_effort,
@@ -307,9 +356,13 @@ export class AssistantStore {
         resumed_stop_count = excluded.resumed_stop_count,
         started_at = excluded.started_at, run_started_at = excluded.run_started_at,
         completed_at = excluded.completed_at, active_ms = excluded.active_ms,
+        stale_notified_at = excluded.stale_notified_at,
+        superseded_by = excluded.superseded_by,
+        superseded_by_task_id = excluded.superseded_by_task_id,
+        external_ref = excluded.external_ref,
         updated_at = excluded.updated_at,
         closed_at = excluded.closed_at`).run({
-      id: task.id, title: task.title, notes: task.notes, doneWhen: JSON.stringify(task.doneWhen),
+      id: task.id, title: task.title, stageTitle: task.stageTitle ?? null, notes: task.notes, doneWhen: JSON.stringify(task.doneWhen),
       expectMinutes: task.expectMinutes ?? null, state: task.state, round: task.round,
       sessionId: task.sessionId ?? null, agentId: task.agentId ?? null, cwd: task.cwd ?? null,
       model: task.model ?? null, reasoningEffort: task.reasoningEffort ?? null,
@@ -319,8 +372,17 @@ export class AssistantStore {
       resumedStopCount: task.resumedStopCount ?? null,
       startedAt: task.startedAt ?? null, runStartedAt: task.runStartedAt ?? null,
       completedAt: task.completedAt ?? null, activeMs: task.activeMs ?? null,
+      staleNotifiedAt: task.staleNotifiedAt ?? null,
+      supersededBy: task.supersededBy ? JSON.stringify(task.supersededBy) : null,
+      supersededByTaskId,
+      externalRef: task.externalRef ?? null,
       createdAt: task.createdAt, updatedAt: task.updatedAt, closedAt: task.closedAt ?? null
     });
+  }
+
+  /** 记录一次性 stale 复查提醒时间；不改 updated_at，避免重置等待时长。 */
+  setTaskStaleNotifiedAt(id: string, at: string | null): boolean {
+    return this.sqlite.prepare('UPDATE assistant_tasks SET stale_notified_at = ? WHERE id = ?').run(at, id).changes > 0;
   }
 
   deleteTask(id: string) { this.sqlite.prepare('DELETE FROM assistant_tasks WHERE id = ?').run(id); }

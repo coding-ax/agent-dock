@@ -666,7 +666,7 @@ export function AddCardModal({
     const q = search.trim().toLowerCase();
     return tasks
       .filter(t => !t.archivedAt)
-      .filter(t => !q || t.title.toLowerCase().includes(q) || t.id.toLowerCase().includes(q))
+      .filter(t => !q || t.title.toLowerCase().includes(q) || (t.stageTitle ?? '').toLowerCase().includes(q) || t.id.toLowerCase().includes(q))
       .slice(0, 30);
   }, [tasks, search]);
 
@@ -810,7 +810,7 @@ export function AddCardModal({
                       >
                         <AgentIcon agentId={task.agentId ?? 'claude'} size={15}/>
                         <div className="min-w-0 flex-1">
-                          <div className="truncate text-[13px] font-medium text-zinc-900">{task.title}</div>
+                          <div className="truncate text-[13px] font-medium text-zinc-900">{task.stageTitle?.trim() || task.title}</div>
                           <div className="truncate text-[11px] text-zinc-500">{task.state} · {task.id}</div>
                         </div>
                       </button>

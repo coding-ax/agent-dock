@@ -59,6 +59,7 @@ import type {
   TaskRecoveryRecord,
   TaskRecoverySkipReason,
   TaskRecoveryStatus,
+  TaskSupersession,
   ThemeContrastAdjustment,
   ThemeContrastReport,
   ThemePreferenceMode,
@@ -130,6 +131,7 @@ export type {
   TaskRecoveryRecord,
   TaskRecoverySkipReason,
   TaskRecoveryStatus,
+  TaskSupersession,
   ThemeContrastAdjustment,
   ThemeContrastReport,
   ThemePreferenceMode,
@@ -499,7 +501,7 @@ export type FsReadResult = FsReadFileResult | FsReadDirectoryResult;
 export type Task = { id: string; sessionId: string; prompt: string; sentPrompt?: string | null; finalText?: string | null; status: string; origin?: string | null; createdAt: string; updatedAt: string };
 export type AssistantTaskState = 'running' | 'review' | 'needs_user' | 'closed';
 export type AssistantTask = {
-  id: string; title: string; notes: string; doneWhen: string[]; expectMinutes?: number;
+  id: string; title: string; stageTitle?: string; notes: string; doneWhen: string[]; expectMinutes?: number;
   state: AssistantTaskState; round: number; sessionId?: string; agentId?: string; cwd?: string;
   model?: string; reasoningEffort?: string;
   plan: boolean; adopted?: boolean; adoptedAt?: string; outcome?: 'accepted' | 'cancelled'; createdAt: string; updatedAt: string; closedAt?: string;
@@ -508,10 +510,14 @@ export type AssistantTask = {
   /** 已结束各轮的执行时长之和，不含排队、验收等待和返工间隔。 */
   activeMs?: number;
   /** 已关闭便签被折叠进归档区：只读、可取出，不是删除。 */
-  archivedAt?: string; archiveBatchId?: string;
+  archivedAt?: string; archiveBatchId?: string; restoredAt?: string;
   /** 用户主动停止的累计次数与原因；用于在界面上区分停止、失败和被动中断。 */
   stopCount?: number; lastStopReason?: 'user_stopped' | 'failed' | 'interrupted' | 'timeout';
   lastStoppedAt?: string; lastResumedAt?: string; resumedStopCount?: number;
+  /** needs_user 或未开工 plan 的等待起点、累计时长与是否超期。 */
+  staleNotifiedAt?: string; waitingSince?: string; waitingForMs?: number; stale?: boolean;
+  /** 关闭时的取代事项或外部追踪链接。 */
+  supersededBy?: TaskSupersession; externalRef?: string;
 };
 export type AssistantWatch = {
   id: string; ownerSessionId: string; name: string; command: string; cwd?: string;
@@ -558,8 +564,26 @@ export type LifecycleMetricKey = 'rounds' | 'compactions' | 'events' | 'contextP
 export type LifecycleReason = { metric: LifecycleMetricKey; level: LifecycleLevel; value: number; threshold: number };
 export type LifecycleMetrics = { rounds: number; compactions: number; events: number; contextPercent?: number; openNotes: number; closedNotes: number; archivedNotes: number; uptimeDays: number; computedAt: string };
 export type LifecycleThreshold = { tidy?: number; handoff?: number };
-export type LifecycleConfig = { autoMaintenance: boolean; autoProposeHandoff: boolean; foldClosedAfterHours: number; maxAutoRunsPerDay: number; thresholds: Record<LifecycleMetricKey, LifecycleThreshold> };
-export type LifecycleConfigPatch = { autoMaintenance?: boolean; autoProposeHandoff?: boolean; foldClosedAfterHours?: number; maxAutoRunsPerDay?: number; set?: Record<string, number | null> };
+export type LifecycleConfig = {
+  autoMaintenance: boolean;
+  autoProposeHandoff: boolean;
+  autoFoldClosedNotes?: boolean;
+  foldClosedAfterHours: number;
+  maxAutoRunsPerDay: number;
+  staleWaitingSignal?: boolean;
+  staleWaitingAfterHours?: number;
+  thresholds: Record<LifecycleMetricKey, LifecycleThreshold>;
+};
+export type LifecycleConfigPatch = {
+  autoMaintenance?: boolean;
+  autoProposeHandoff?: boolean;
+  autoFoldClosedNotes?: boolean;
+  foldClosedAfterHours?: number;
+  maxAutoRunsPerDay?: number;
+  staleWaitingSignal?: boolean;
+  staleWaitingAfterHours?: number;
+  set?: Record<string, number | null>;
+};
 export type CatState = 'active' | 'retired' | 'released' | 'aborted';
 export type CatRecord = {
   id: string; familyId: string; generation: number; sessionId: string; name: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string;
@@ -588,7 +612,7 @@ export type HandoverBotProfile = {
   ok: boolean; supported: boolean; updated: boolean; name?: string; generation?: number; avatarUpdated?: boolean;
   reason?: string; message: string; appId?: string; chatId?: string;
 };
-export type ArchiveBatch = { id: string; source: 'handoff' | 'maintenance' | 'manual'; reason?: string; handoffId?: string; runId?: string; taskIds: string[]; createdAt: string; undoneAt?: string };
+export type ArchiveBatch = { id: string; source: 'handoff' | 'maintenance' | 'manual' | 'ttl'; reason?: string; handoffId?: string; runId?: string; taskIds: string[]; createdAt: string; undoneAt?: string };
 export type MaintenanceRun = {
   id: string; trigger: 'auto' | 'manual'; state: 'running' | 'completed' | 'failed' | 'interrupted'; reason?: string; reasons: LifecycleReason[];
   sessionId: string; catId?: string; runtimeTaskId?: string; summary?: string; error?: string; archiveBatchId?: string; createdAt: string; updatedAt: string; completedAt?: string;
@@ -1286,14 +1310,19 @@ export const api = {
     body: JSON.stringify({ id })
   }),
   assistantRemoveCompanionPet: (id: string) => json<{ active: AssistantCompanionPet; pets: AssistantCompanionPet[]; removed: boolean }>(`/api/assistant/companion/pets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  assistantTask: (id: string) => json<{ task: AssistantTask; reviews?: AssistantReview[] }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, undefined, true),
+  assistantTask: (id: string) => json<{
+    task: AssistantTask;
+    reviews?: AssistantReview[];
+    supersededByTask?: { id: string; title: string; stageTitle?: string; state: AssistantTaskState; sessionId?: string };
+  }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, undefined, true),
+  assistantUpdateTask: (id: string, body: { title?: string; stageTitle?: string | null }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantClearMain: () => json<{ ok: boolean }>('/api/assistant/main', { method: 'DELETE' }),
   assistantStartTask: (body: { title: string; notes?: string; doneWhen: string[]; expectMinutes?: number; agentId?: string; cwd?: string; model?: string; plan?: boolean }) => json<{ task: AssistantTask }>('/api/assistant/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantAdoptSession: (body: { sessionId: string; title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number }) => json<{ task: AssistantTask; session: Session; pendingInteraction?: unknown }>('/api/assistant/tasks/adopt', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantReleaseTask: (id: string) => json<{ released: true; task: AssistantTask; sessionId: string }>(`/api/assistant/tasks/${encodeURIComponent(id)}/release`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   assistantStartPlanned: (id: string) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
-  assistantReviewTask: (id: string, body: { verdict: 'accepted' | 'rework' | 'needs_user' | 'cancelled'; checks?: Array<{ criterion: string; met: boolean; evidence?: string }>; note?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/review`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  assistantCancelTask: (id: string, reason?: string) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reason }) }),
+  assistantReviewTask: (id: string, body: { verdict: 'accepted' | 'rework' | 'needs_user' | 'cancelled'; checks?: Array<{ criterion: string; met: boolean; evidence?: string }>; note?: string; supersededBy?: TaskSupersession | string; externalRef?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/review`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantCancelTask: (id: string, reason?: string, closure?: { supersededBy?: TaskSupersession | string; externalRef?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reason, ...(closure ?? {}) }) }),
   assistantAddWatch: (body: { name: string; command: string; cwd?: string; every?: string; timeout?: string; mode?: 'once' | 'repeat'; cooldown?: string; expires?: string }) => json<{ watch: AssistantWatch }>('/api/assistant/watches', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantWatchAction: (id: string, action: 'pause' | 'resume' | 'run') => json<{ watch: AssistantWatch }>(`/api/assistant/watches/${encodeURIComponent(id)}/${action}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   assistantRemoveWatch: (id: string) => json<{ deleted: boolean; id: string }>(`/api/assistant/watches/${encodeURIComponent(id)}`, { method: 'DELETE' }),

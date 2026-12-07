@@ -33,7 +33,7 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import type { AssistantService } from '../assistant/service.js';
 import { isUserStopped } from '../assistant/service.js';
-import type { AssistantTask, TaskReviewRecord } from '../assistant/types.js';
+import { taskDisplayTitle, type AssistantTask, type TaskReviewRecord } from '../assistant/types.js';
 import { BoardLiveHub } from './live-hub.js';
 import {
   buildProjectTemplateColumns,
@@ -1123,8 +1123,11 @@ export class BoardService {
           ? review.checks.filter(c => c.met).length
           : (task.state === 'closed' && task.outcome === 'accepted' ? task.doneWhen.length : 0);
 
+        const displayTitle = taskDisplayTitle(task);
         return {
-          title: task.title,
+          title: displayTitle,
+          ...(task.stageTitle ? { stageTitle: task.stageTitle } : {}),
+          ...(task.stageTitle && task.stageTitle.trim() && task.stageTitle.trim() !== task.title ? { originalTitle: task.title } : {}),
           visualState,
           ...(task.sessionId ? { sessionId: task.sessionId } : {}),
           ...(session ? { sessionState: session.state, interruptIntent: session.interruptIntent ?? null } : {}),
@@ -1149,6 +1152,11 @@ export class BoardService {
           ...(task.runStartedAt ? { runStartedAt: task.runStartedAt } : {}),
           ...(task.completedAt ? { completedAt: task.completedAt } : {}),
           ...(task.activeMs !== undefined ? { activeMs: task.activeMs } : {}),
+          ...(task.waitingSince ? { waitingSince: task.waitingSince } : {}),
+          ...(task.waitingForMs !== undefined ? { waitingForMs: task.waitingForMs } : {}),
+          ...(task.stale !== undefined ? { stale: task.stale } : {}),
+          ...(task.supersededBy ? { supersededBy: task.supersededBy } : {}),
+          ...(task.externalRef ? { externalRef: task.externalRef } : {}),
           updatedAt: resolveCandidateActivityTimestamp({ entityKind: 'task', task, session }) ?? task.updatedAt,
           doneWhenTotal: task.doneWhen.length,
           doneWhenMet,

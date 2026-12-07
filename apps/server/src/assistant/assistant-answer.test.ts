@@ -456,4 +456,56 @@ describe('🐾 小猫代答侧边提问后端闭环', () => {
     expect(confirmBadgeContent).not.toContain('飞书');
     expect(JSON.stringify(larkConfirmCard)).not.toContain('飞书');
   });
+
+  it('clears supersession and externalRef when answerTaskInteraction reopens a cancelled task', async () => {
+    const { repos, assistant } = createHarness();
+    await assistant.initialize();
+    const main: Session = {
+      id: 'ses_main',
+      agentId: 'claude',
+      state: 'idle',
+      cwd: '/tmp',
+      runId: 'run_main',
+      source: 'assistant-main',
+      createdAt: now(),
+      updatedAt: now()
+    };
+    await repos.sessions.save(main);
+    await assistant.setMainSession(main.id);
+
+    const task = await assistant.startTask({ title: '原事项', doneWhen: ['有结果'], agentId: 'claude' });
+    const successor = await assistant.startTask({ title: '继任事项', doneWhen: ['完成'], agentId: 'claude' });
+
+    await repos.events.append({
+      id: 'evt_ask_reopen',
+      sessionId: task.sessionId!,
+      sequence: 1,
+      type: 'text',
+      timestamp: now(),
+      data: {
+        role: 'assistant',
+        text: '<agentdock-ask-user-question id="ask_reopen" title="确认继续"><question id="q1"><prompt>继续推进吗？</prompt><option value="yes">继续</option></question></agentdock-ask-user-question>'
+      }
+    });
+
+    await assistant.cancelTask(task.id, '先转给继任事项', {
+      supersededBy: successor.id,
+      externalRef: 'GH-66'
+    });
+    expect(assistant.getTask(task.id)?.supersededBy).toEqual({ kind: 'task', id: successor.id });
+    expect(assistant.getTask(task.id)?.externalRef).toBe('GH-66');
+
+    const res = await assistant.answerTaskInteraction(task.id, {
+      widgetId: 'ask_reopen',
+      quickAnswers: [{ questionId: 'q1', values: ['yes'] }]
+    });
+    expect(res.status).toBe('submitted');
+    expect(res.task.state).toBe('running');
+    expect(res.task.outcome).toBeUndefined();
+    expect(res.task.closedAt).toBeUndefined();
+    expect(res.task.supersededBy).toBeUndefined();
+    expect(res.task.externalRef).toBeUndefined();
+    expect(assistant.getTask(task.id)?.supersededBy).toBeUndefined();
+    expect(assistant.getTask(task.id)?.externalRef).toBeUndefined();
+  });
 });

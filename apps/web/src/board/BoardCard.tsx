@@ -2,11 +2,13 @@ import { memo, useRef, useState } from 'react';
 import { useSortable } from '@dnd-kit/sortable';
 import { CSS } from '@dnd-kit/utilities';
 import {
+  ArrowRight,
   ArrowRightLeft,
   Check,
   Eye,
   FileText,
   Folder,
+  Hourglass,
   MoreHorizontal,
   PawPrint,
   Pin,
@@ -17,6 +19,7 @@ import {
 import type { Agent, BoardDensity, HydratedBoardColumn, HydratedBoardItem } from '../api';
 import { AgentIcon } from '../AgentIcon';
 import { HoverTooltip } from '../HoverTooltip';
+import { formatWaitingAge } from '../companion/companion-model';
 import { useBi, useLocale } from '../i18n';
 import { BoardPopoverMenu } from './BoardPopoverMenu';
 import {
@@ -79,6 +82,10 @@ export const BoardCardSurface = memo(function BoardCardSurface({
   const doneMet = item.live.doneWhenMet ?? 0;
   const reworkRounds = item.live.round && item.live.round > 1 ? item.live.round - 1 : 0;
   const hasRework = reworkRounds > 0;
+  const waitingBadge = item.live.waitingForMs !== undefined
+    ? formatWaitingAge(item.live.waitingForMs, locale)
+    : '';
+  const hasSupersession = Boolean(item.live.supersededBy || item.live.externalRef);
   const colStyle = columnBadge ? COLUMN_COLOR_STYLES[columnBadge.color] ?? COLUMN_COLOR_STYLES.zinc : undefined;
 
   return (
@@ -146,7 +153,7 @@ export const BoardCardSurface = memo(function BoardCardSurface({
               className={`font-medium leading-snug text-zinc-900 ${
                 compact ? 'truncate text-[13px]' : 'line-clamp-2 text-[13.5px]'
               }`}
-              title={item.live.title}
+              title={item.live.originalTitle ? L(`${item.live.title}（原标题：${item.live.originalTitle}）`, `${item.live.title} (Original: ${item.live.originalTitle})`) : item.live.title}
             >
               {item.live.title}
             </h4>
@@ -213,6 +220,30 @@ export const BoardCardSurface = memo(function BoardCardSurface({
               {item.live.adopted && <PawPrint size={9.5} className="shrink-0 text-amber-600"/>}
               {item.entityKind === 'task' ? (item.live.adopted ? L("已接管", "Adopted") : L("便签", "Note")) : item.entityKind === 'session' ? L("会话", "Session") : L("文字", "Text")}
             </span>
+            {waitingBadge && (
+              <span
+                data-waiting-age=""
+                data-stale={item.live.stale ? 'true' : undefined}
+                title={item.live.waitingSince ? L(`等待起点：${item.live.waitingSince}`, `Waiting since ${item.live.waitingSince}`) : undefined}
+                className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums ${
+                  item.live.stale
+                    ? 'bg-orange-100 text-orange-800'
+                    : 'bg-amber-50 text-amber-700'
+                }`}
+              >
+                <Hourglass size={9.5} className="shrink-0"/>
+                {waitingBadge}
+              </span>
+            )}
+            {hasSupersession && (
+              <span
+                data-superseded-badge=""
+                className="inline-flex items-center gap-0.5 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600"
+              >
+                <ArrowRight size={9.5} className="shrink-0"/>
+                {L("已取代", "Superseded")}
+              </span>
+            )}
             {project && (
               <span className="inline-flex max-w-[116px] items-center gap-0.5 truncate rounded-md bg-zinc-100/80 px-1.5 py-0.5 text-[10.5px] text-zinc-500" title={item.live.cwd ?? undefined}>
                 <Folder size={10} className="shrink-0 text-zinc-400"/>

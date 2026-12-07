@@ -99,8 +99,11 @@ export function registerLifecycleRoutes(app: FastifyInstance, assistant: Assista
     const patch: LifecycleConfigPatch = {
       ...(typeof body.autoMaintenance === 'boolean' ? { autoMaintenance: body.autoMaintenance } : {}),
       ...(typeof body.autoProposeHandoff === 'boolean' ? { autoProposeHandoff: body.autoProposeHandoff } : {}),
+      ...(typeof body.autoFoldClosedNotes === 'boolean' ? { autoFoldClosedNotes: body.autoFoldClosedNotes } : {}),
       ...(body.foldClosedAfterHours !== undefined ? { foldClosedAfterHours: optionalNumber(body.foldClosedAfterHours, 'foldClosedAfterHours')! } : {}),
       ...(body.maxAutoRunsPerDay !== undefined ? { maxAutoRunsPerDay: optionalNumber(body.maxAutoRunsPerDay, 'maxAutoRunsPerDay')! } : {}),
+      ...(typeof body.staleWaitingSignal === 'boolean' ? { staleWaitingSignal: body.staleWaitingSignal } : {}),
+      ...(body.staleWaitingAfterHours !== undefined ? { staleWaitingAfterHours: optionalNumber(body.staleWaitingAfterHours, 'staleWaitingAfterHours')! } : {}),
       ...(body.set && typeof body.set === 'object' ? { set: body.set } : {})
     };
     if (!Object.keys(patch).length) throw bad('没有要修改的配置');

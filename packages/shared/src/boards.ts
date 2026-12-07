@@ -119,9 +119,21 @@ export interface BoardEventRecord {
   createdAt: string;
 }
 
+/** 事项被新事项取代或交接至外部系统的可追溯关闭元数据。 */
+export interface TaskSupersession {
+  kind: 'task' | 'external';
+  id?: string;
+  url?: string;
+  note?: string;
+}
+
 /** 运行时实时摘要（由 BoardLiveHub 从 Runtime / Assistant / Usage 实时聚合）。 */
 export interface BoardItemLiveDigest {
   title: string;
+  /** 事项当前阶段标题（与 title 同步展示，保留 originalTitle 作溯源）。 */
+  stageTitle?: string;
+  /** 当 stageTitle 存在且不同于原 title 时提供原事项标题。 */
+  originalTitle?: string;
   /** 统一的视觉状态键：与卡片左侧色条、脉冲动画对应。 */
   visualState: 'running' | 'thinking' | 'waiting_approval' | 'needs_user' | 'review' | 'plan' | 'done' | 'failed' | 'user_stopped' | 'idle' | 'note';
   sessionId?: string;
@@ -150,6 +162,13 @@ export interface BoardItemLiveDigest {
   runStartedAt?: string;
   completedAt?: string;
   activeMs?: number;
+  /** needs_user 或未开工 plan 卡片的等待起点、累计等待时长及是否超期。 */
+  waitingSince?: string;
+  waitingForMs?: number;
+  stale?: boolean;
+  /** 关闭时的取代/外部交接链接。 */
+  supersededBy?: TaskSupersession;
+  externalRef?: string;
   updatedAt: string;
   doneWhenTotal?: number;
   doneWhenMet?: number;
