@@ -9,6 +9,7 @@ import { getActiveAppDialog } from './dialog-store';
 import { HoverTooltip } from './HoverTooltip';
 import { useBi } from './i18n';
 import { useDockStore, type TerminalTargetMode } from './store';
+import { attachTerminalTouchScroll } from './terminal-touch-scroll';
 
 type ConnState = 'connecting' | 'open' | 'closed' | 'denied';
 
@@ -108,6 +109,7 @@ export function TerminalPanel({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
+    const detachTouchScroll = attachTerminalTouchScroll(host, term);
     termRef.current = term;
     fitRef.current = fit;
     // 等容器完成布局再 fit；尺寸为 0 时 fitAddon 会抛异常。
@@ -183,6 +185,7 @@ export function TerminalPanel({
       if (retryTimer) clearTimeout(retryTimer);
       window.removeEventListener('agentdock:web-access-denied', stopOnDenied);
       resizeObserver.disconnect();
+      detachTouchScroll();
       onDataDisposable.dispose();
       try { socket?.close(); } catch { /* ignore */ }
       if (termRef.current === term) termRef.current = null;
@@ -238,6 +241,6 @@ export function TerminalPanel({
         )}
       </span>
     </div>
-    <div ref={hostRef} className="min-h-0 flex-1 px-2 py-1 [&_.xterm]:h-full"/>
+    <div ref={hostRef} className="min-h-0 flex-1 overflow-hidden overscroll-contain touch-pan-x px-2 py-1 [&_.xterm]:h-full"/>
   </div>;
 }
