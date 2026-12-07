@@ -299,8 +299,18 @@ describe('HTTP API boundary', () => {
     expect(saved.json().bots[0]).toMatchObject({ pushIntervalMs: 20000, traceLimit: 8, hideTraceOnComplete: true });
     expect(JSON.parse((await repos.config.get(larkBotsConfigKey))!)[0]).toMatchObject({ pushIntervalMs: 20000, traceLimit: 8, hideTraceOnComplete: true });
     const reset = await app.inject({ method: 'PUT', url: '/api/lark/config', payload: { originalAppId: 'cli_saved', traceLimit: null } });
-    expect(reset.json().bots[0]).toMatchObject({ traceLimit: 50 });
-    expect(JSON.parse((await repos.config.get(larkBotsConfigKey))!)[0]).toMatchObject({ traceLimit: 50 });
+    expect(reset.json().bots[0]).toMatchObject({ traceLimit: 50, mentionOnProgressCard: false });
+    expect(JSON.parse((await repos.config.get(larkBotsConfigKey))!)[0]).toMatchObject({ traceLimit: 50, mentionOnProgressCard: false });
+
+    const enabledMention = await app.inject({ method: 'PUT', url: '/api/lark/config', payload: { originalAppId: 'cli_saved', mentionOnProgressCard: true } });
+    expect(enabledMention.json().bots[0]).toMatchObject({ mentionOnProgressCard: true });
+    expect(JSON.parse((await repos.config.get(larkBotsConfigKey))!)[0]).toMatchObject({ mentionOnProgressCard: true });
+
+    const afterAgentSave = await app.inject({ method: 'PUT', url: '/api/lark/config', payload: { stage: 'agent', originalAppId: 'cli_saved', defaultAgentId: 'codex' } });
+    expect(afterAgentSave.json().bots[0]).toMatchObject({ mentionOnProgressCard: true });
+
+    const disabledMention = await app.inject({ method: 'PUT', url: '/api/lark/config', payload: { originalAppId: 'cli_saved', mentionOnProgressCard: false } });
+    expect(disabledMention.json().bots[0]).toMatchObject({ mentionOnProgressCard: false });
   });
 
   it('persists independent group-tool discovery and send policies', async () => {
