@@ -168,12 +168,14 @@ describe('board-utils & board-store', () => {
         ),
         makeItem(
           { id: 'bitem_2', tags: ['db'] },
-          { title: '后端 SQLite 迁移', agentId: 'codex', visualState: 'review' }
+          { title: '收尾验证', stageTitle: '收尾验证', originalTitle: '后端 SQLite 迁移', agentId: 'codex', visualState: 'review' }
         )
       ]
     };
 
     expect(filterBoardColumns([col], { query: '动效', agentId: 'all', visualState: 'all' })[0]!.items.map(i => i.id)).toEqual(['bitem_1']);
+    expect(filterBoardColumns([col], { query: 'SQLite', agentId: 'all', visualState: 'all' })[0]!.items.map(i => i.id)).toEqual(['bitem_2']);
+    expect(filterBoardColumns([col], { query: '收尾', agentId: 'all', visualState: 'all' })[0]!.items.map(i => i.id)).toEqual(['bitem_2']);
     expect(filterBoardColumns([col], { query: '', agentId: 'codex', visualState: 'all' })[0]!.items.map(i => i.id)).toEqual(['bitem_2']);
     expect(filterBoardColumns([col], { query: '', agentId: 'all', visualState: 'review' })[0]!.items.map(i => i.id)).toEqual(['bitem_2']);
   });

@@ -2,10 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import { useEventListener } from 'ahooks';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import {
+  ArrowRight,
   Check,
   CheckCircle2,
   ExternalLink,
   FileText,
+  Hourglass,
   LoaderCircle,
   PawPrint,
   Pin,
@@ -27,6 +29,8 @@ import { AgentIcon } from '../AgentIcon';
 import { AiFieldHeader, AiTextAssistControl, useAiFlash } from '../AiTextAssist';
 import { HoverTooltip } from '../HoverTooltip';
 import { ReleaseSessionDialog } from '../companion/AdoptSessionDialog';
+import { formatWaitingAge, isSafeHttpUrl, taskDisplayTitle } from '../companion/companion-model';
+import { useCompanionStore } from '../companion/companion-store';
 import { useCompanion } from '../companion/useCompanion';
 import { SessionPane } from '../SessionPane';
 import { nextClientMutationId, useBoardStore } from './board-store';
@@ -109,6 +113,16 @@ export function BoardDetailDrawer({
   const stateMeta = getVisualStateMeta(item.live.visualState, locale);
   const elapsed = formatBoardElapsed(item.live.activeMs);
   const reworkRounds = item.live.round && item.live.round > 1 ? item.live.round - 1 : 0;
+  const originalTitle = item.live.originalTitle
+    ?? (task?.stageTitle?.trim() && task.stageTitle.trim() !== task.title ? task.title : undefined);
+  const waitingMs = item.live.waitingForMs ?? task?.waitingForMs;
+  const waitingAge = waitingMs !== undefined ? formatWaitingAge(waitingMs, locale) : '';
+  const isStaleWaiting = Boolean(item.live.stale ?? task?.stale);
+  const supersededBy = task?.supersededBy ?? item.live.supersededBy;
+  const externalRef = task?.externalRef ?? item.live.externalRef;
+  const successorTask = supersededBy?.kind === 'task' && supersededBy.id
+    ? [...companion.tasks, ...companion.archivedTasks].find(candidate => candidate.id === supersededBy.id)
+    : undefined;
 
   const startPlanMutation = useMutation({
     mutationFn: () => api.assistantStartPlanned(item.entityId),
@@ -278,6 +292,18 @@ export function BoardDetailDrawer({
               <div className="flex flex-wrap items-center gap-1.5 text-[12px] text-zinc-600">
                 <span className="font-medium text-zinc-800">{L("便签状态：", "Note Status: ")}</span>
                 <span>{task?.plan ? L("计划待启动", "Planned") : stateMeta.label}</span>
+                {waitingAge && (
+                  <span
+                    data-waiting-age=""
+                    data-stale={isStaleWaiting ? 'true' : undefined}
+                    className={`inline-flex items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums ${
+                      isStaleWaiting ? 'bg-orange-100 text-orange-800' : 'bg-amber-50 text-amber-700'
+                    }`}
+                  >
+                    <Hourglass size={10}/>
+                    {waitingAge}
+                  </span>
+                )}
                 {task?.adopted && <span className="inline-flex items-center gap-0.5 rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700"><PawPrint size={9.5}/>{L("小猫已接管", "Adopted")}</span>}
                 {reworkRounds > 0 ? <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] text-amber-800">{L("返工", "Rework ")} {reworkRounds}  {L("轮", "x")}</span> : null}
               </div>
@@ -330,6 +356,57 @@ export function BoardDetailDrawer({
                 )}
               </div>
             </div>
+            {originalTitle && (
+              <div className="mt-1.5 text-[11.5px] text-zinc-500">
+                {L("原标题：", "Original title: ")}<span className="text-zinc-700">{originalTitle}</span>
+              </div>
+            )}
+            {(supersededBy || externalRef) && (
+              <div data-superseded-by="" className="mt-2 flex flex-wrap items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-[12px] text-zinc-600">
+                <ArrowRight size={12} className="shrink-0 text-zinc-400"/>
+                <span className="font-medium text-zinc-700">{L("已被取代：", "Superseded by ")}</span>
+                {supersededBy?.kind === 'task' && supersededBy.id && (
+                  <button
+                    type="button"
+                    onClick={() => useCompanionStore.getState().openDrawer({ highlight: supersededBy.id! })}
+                    className="inline-flex min-w-0 items-center gap-1 rounded bg-zinc-50 px-1.5 py-0.5 font-medium text-blue-700 underline decoration-blue-300 underline-offset-2 hover:bg-blue-50"
+                  >
+                    <span className="truncate">{successorTask ? taskDisplayTitle(successorTask) : supersededBy.id}</span>
+                    <span className="shrink-0 font-mono text-[10.5px] text-zinc-400">({supersededBy.id})</span>
+                  </button>
+                )}
+                {supersededBy?.url && isSafeHttpUrl(supersededBy.url) && (
+                  <a
+                    href={supersededBy.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-w-0 items-center gap-1 truncate font-medium text-blue-700 underline decoration-blue-300 underline-offset-2 hover:text-blue-800"
+                  >
+                    <span className="truncate">{supersededBy.id && supersededBy.kind === 'external' ? supersededBy.id : supersededBy.url}</span>
+                    <ExternalLink size={11} className="shrink-0"/>
+                  </a>
+                )}
+                {supersededBy?.kind === 'external' && !supersededBy.url && supersededBy.id && (
+                  <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] text-zinc-700">{supersededBy.id}</span>
+                )}
+                {externalRef && externalRef !== supersededBy?.url && externalRef !== supersededBy?.id && (
+                  isSafeHttpUrl(externalRef) ? (
+                    <a
+                      href={externalRef}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-w-0 items-center gap-1 truncate font-medium text-blue-700 underline decoration-blue-300 underline-offset-2 hover:text-blue-800"
+                    >
+                      <span className="truncate">{externalRef}</span>
+                      <ExternalLink size={11} className="shrink-0"/>
+                    </a>
+                  ) : (
+                    <span className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] text-zinc-700">{externalRef}</span>
+                  )
+                )}
+                {supersededBy?.note && <span className="text-zinc-500">· {supersededBy.note}</span>}
+              </div>
+            )}
             {task?.doneWhen && task.doneWhen.length > 0 && (
               <ul className="mt-2 space-y-1 text-[12px] text-zinc-600">
                 {task.doneWhen.map((criterion, idx) => (

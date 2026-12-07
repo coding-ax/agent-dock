@@ -229,6 +229,7 @@ export function filterBoardColumns(columns: HydratedBoardColumn[], filter: Board
       if (!q) return true;
       const hay = [
         item.live.title,
+        item.live.originalTitle ?? '',
         item.live.activity ?? '',
         item.userNote ?? '',
         item.kittenNote ?? '',

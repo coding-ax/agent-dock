@@ -183,9 +183,9 @@ export function transferSummary(transfers: HandoffTransfer[]) {
   return { total: transfers.length, transferred: count('transferred'), needsConfirmation: count('needs_confirmation'), failed: count('failed'), reverted: count('reverted') };
 }
 
-export const archiveSourceLabel: Record<'handoff' | 'maintenance' | 'manual', string> = localizedRecord(
-  { handoff: '交接时折叠', maintenance: '整理轮次折叠', manual: '手动收起' },
-  { handoff: 'Folded at Handover', maintenance: 'Folded at Tidy', manual: 'Folded Manually' }
+export const archiveSourceLabel: Record<'handoff' | 'maintenance' | 'manual' | 'ttl', string> = localizedRecord(
+  { handoff: '交接时折叠', maintenance: '整理轮次折叠', manual: '手动收起', ttl: '超时自动折叠' },
+  { handoff: 'Folded at Handover', maintenance: 'Folded at Tidy', manual: 'Folded Manually', ttl: 'Auto-folded (TTL)' }
 );
 
 /** 交接邀请的冒泡：年纪越大说得越直接。 */

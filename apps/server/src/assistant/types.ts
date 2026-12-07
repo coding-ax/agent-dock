@@ -1,10 +1,14 @@
+import type { TaskSupersession } from '@agent-dock/agent-dock-shared';
+
+export type { TaskSupersession };
+
 export const assistantTaskStates = ['running', 'review', 'needs_user', 'closed'] as const;
 export type AssistantTaskState = (typeof assistantTaskStates)[number];
 
 export const assistantTaskOutcomes = ['accepted', 'cancelled'] as const;
 export type AssistantTaskOutcome = (typeof assistantTaskOutcomes)[number];
 
-export const assistantSignalKinds = ['review', 'needs_you', 'failed', 'interrupted', 'user_stopped', 'adopted'] as const;
+export const assistantSignalKinds = ['review', 'needs_you', 'failed', 'interrupted', 'user_stopped', 'adopted', 'stale_waiting'] as const;
 export type AssistantSignalKind = (typeof assistantSignalKinds)[number];
 
 /**
@@ -31,7 +35,10 @@ export interface TaskCheck {
 
 export interface AssistantTask {
   id: string;
+  /** 原始事项标题（审计保留，除非显式通过 --title 修正）。 */
   title: string;
+  /** 可选当前阶段标题；卡片、任务列表、督办信号与主会话快照优先展示 stageTitle ?? title。 */
+  stageTitle?: string;
   notes: string;
   doneWhen: string[];
   expectMinutes?: number;
@@ -64,7 +71,7 @@ export interface AssistantTask {
   /** 已关闭便签被折叠进归档区的时间；归档只读、可取出，不删除。 */
   archivedAt?: string;
   archiveBatchId?: string;
-  /** 用户亲手从归档区取出的时间：之后的自动折叠（整理轮次、交接）不再收它，手动归档不受限。 */
+  /** 用户亲手从归档区取出的时间：之后的自动折叠（整理轮次、交接、TTL）不再收它，手动归档不受限。 */
   restoredAt?: string;
   /** 用户主动停止的累计次数；只统计 user_stopped，用于识别反复停止。 */
   stopCount?: number;
@@ -75,6 +82,24 @@ export interface AssistantTask {
   lastResumedAt?: string;
   /** 恢复时的 stopCount 快照：只有在那之后又发生停止，才重新视为用户停止。 */
   resumedStopCount?: number;
+  /** 当前等待周期发送一次性 stale 复查信号的时间（持久化去重，有新活动或重开时清空）。 */
+  staleNotifiedAt?: string;
+  /** `needs_user` 或未开工 `plan` 便签开始等待的确定性时间戳（派生字段）。 */
+  waitingSince?: string;
+  /** 当前等待时长毫秒数（派生字段）。 */
+  waitingForMs?: number;
+  /** 当前等待时长是否已超过 stale 阈值（派生字段）。 */
+  stale?: boolean;
+  /** 事项关闭时记录的取代事项或外部系统链接；重开时自动清空。 */
+  supersededBy?: TaskSupersession;
+  /** 可选外部系统引用标识（如工单号、Issue 引用或外部链接）；重开时自动清空。 */
+  externalRef?: string;
+}
+
+/** 卡片、列表、信号与快照统一使用的展示标题：优先当前阶段标题，否则回退原标题。 */
+export function taskDisplayTitle(task: Pick<AssistantTask, 'title' | 'stageTitle'>): string {
+  const stage = task.stageTitle?.trim();
+  return stage || task.title;
 }
 
 export interface TaskReviewRecord {

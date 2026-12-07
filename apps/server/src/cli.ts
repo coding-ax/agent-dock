@@ -48,7 +48,7 @@ import { runUsageBreakdown, runUsageQuota, runUsageSession, runUsageSummary } fr
 import {
   runDraftCreate, runDraftDiscard, runDraftList, runDraftSend, runMainClear, runMainGet, runMainRestore, runMainSet,
   runNotify, runTaskAdopt, runTaskAnswer, runTaskCancel, runTaskList, runTaskPlan,
-  runTaskAppend, runTaskRelease, runTaskReport, runTaskReview, runTaskShow, runTaskStart, runWatchAdd, runWatchControl,
+  runTaskAppend, runTaskRelease, runTaskReport, runTaskReview, runTaskShow, runTaskStart, runTaskUpdate, runWatchAdd, runWatchControl,
   runWatchList, runWatchRemove, runWatchShow
 } from './assistant/cli.js';
 import {
@@ -282,6 +282,7 @@ async function main() {
     taskRelease: async (id, options) => { process.stdout.write(await runTaskRelease(id, options)); },
     taskList: async options => { process.stdout.write(await runTaskList(options)); },
     taskShow: async (id, options) => { process.stdout.write(await runTaskShow(id, options)); },
+    taskUpdate: async (id, options) => { process.stdout.write(await runTaskUpdate(id, options)); },
     taskReview: async (id, options) => { process.stdout.write(await runTaskReview(id, options)); },
     taskAppend: async (id, options) => { process.stdout.write(await runTaskAppend(id, options)); },
     taskAnswer: async (id, options) => { process.stdout.write(await runTaskAnswer(id, options)); },

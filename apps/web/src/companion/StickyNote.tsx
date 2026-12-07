@@ -1,16 +1,16 @@
 import { memo, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Check, ChevronUp, Clock, ExternalLink, ListChecks, LoaderCircle, MessageCircleHeart, PanelRightOpen, PawPrint, Play, RotateCcw, Trash2, Unlink } from 'lucide-react';
+import { ArrowRight, Check, ChevronUp, Clock, ExternalLink, Hourglass, ListChecks, LoaderCircle, MessageCircleHeart, PanelRightOpen, PawPrint, PencilLine, Play, RotateCcw, Trash2, Unlink, X } from 'lucide-react';
 import { api, type Agent, type AssistantReview, type AssistantTask } from '../api';
 import { AgentIcon } from '../AgentIcon';
 import { elapsedText, resolveElapsed } from '../elapsed';
 import { workspaceLabel } from '../session-groups';
 import { useElapsedNow } from '../useElapsedNow';
-import { noteTilt, noteTone, noteToneLabel, sinceLabel, tapeTilt } from './companion-model';
+import { formatWaitingAge, isSafeHttpUrl, noteTilt, noteTone, noteToneLabel, resolveTaskWaitingMs, sinceLabel, tapeTilt, taskDisplayTitle } from './companion-model';
 import { burst, prefersReducedMotion } from './effects';
-import { useCompanionNav } from './useCompanion';
+import { useCompanion, useCompanionNav } from './useCompanion';
 import { useCompanionStore } from './companion-store';
-import { bi, useBi } from '../i18n';
+import { bi, useBi, useLocale } from '../i18n';
 
 const verdictLabel: Record<AssistantReview['verdict'], string> = { get accepted() { return bi("验收通过", "Approved"); }, get rework() { return bi("打回返工", "Rework"); }, get needs_user() { return bi("需要你拍板", "Needs Input"); }, get cancelled() { return bi("已取消", "Cancelled"); } };
 
@@ -43,15 +43,21 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
   onToggle(id: string): void;
 }) {
   const L = useBi();
+  const locale = useLocale();
   const qc = useQueryClient();
   const nav = useCompanionNav();
+  const companion = useCompanion();
   const article = useRef<HTMLElement>(null);
   const ring = useRef<HTMLSpanElement>(null);
   const tone = noteTone(task);
   const closed = task.state === 'closed';
+  const displayTitle = taskDisplayTitle(task);
+  const hasDistinctStage = Boolean(task.stageTitle?.trim() && task.stageTitle.trim() !== task.title);
   const [confirmCancel, setConfirmCancel] = useState(false);
   const [confirmRelease, setConfirmRelease] = useState(false);
   const [freshStamp, setFreshStamp] = useState(false);
+  const [editingStage, setEditingStage] = useState(false);
+  const [stageDraft, setStageDraft] = useState(task.stageTitle ?? '');
   const previousState = useRef(task.state);
 
   const refresh = () => {
@@ -63,9 +69,33 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
   const cancel = useMutation({ mutationFn: () => api.assistantCancelTask(task.id, L("用户在便签上取消", "Cancelled from sticky note")), onSuccess: refresh, onSettled: () => setConfirmCancel(false) });
   const release = useMutation({ mutationFn: () => api.assistantReleaseTask(task.id), onSuccess: refresh, onSettled: () => setConfirmRelease(false) });
   const start = useMutation({ mutationFn: () => api.assistantStartPlanned(task.id), onSuccess: refresh });
+  const saveStage = useMutation({
+    mutationFn: (stageTitle: string | null) => api.assistantUpdateTask(task.id, { stageTitle }),
+    onSuccess: () => { setEditingStage(false); refresh(); }
+  });
   const detail = useQuery({ queryKey: ['assistant-task', task.id, task.updatedAt], queryFn: () => api.assistantTask(task.id), enabled: expanded, staleTime: 10_000 });
   const reviews = detail.data?.reviews ?? [];
   const latestReview = reviews.at(-1);
+  const supersededBy = task.supersededBy;
+  const externalRef = task.externalRef;
+  const successorFromState = supersededBy?.kind === 'task' && supersededBy.id
+    ? [...companion.tasks, ...companion.archivedTasks].find(candidate => candidate.id === supersededBy.id)
+    : undefined;
+  const successorInfo = detail.data?.supersededByTask ?? (successorFromState ? {
+    id: successorFromState.id,
+    title: successorFromState.title,
+    stageTitle: successorFromState.stageTitle,
+    state: successorFromState.state,
+    sessionId: successorFromState.sessionId
+  } : undefined);
+
+  useEffect(() => {
+    if (!expanded) setEditingStage(false);
+  }, [expanded]);
+
+  useEffect(() => {
+    setStageDraft(task.stageTitle ?? '');
+  }, [task.stageTitle, task.id]);
 
   // 「取消」要点两次：第一次变红提示，3 秒内再点才真的撕掉。
   useEffect(() => {
@@ -108,7 +138,7 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
 
   const ask = () => {
     const store = useCompanionStore.getState();
-    store.draftForMain(L(`关于便签「${task.title}」（${task.id}）：`, `Regarding note "${task.title}" (${task.id}): `));
+    store.draftForMain(L(`关于便签「${displayTitle}」（${task.id}）：`, `Regarding note "${displayTitle}" (${task.id}): `));
     store.closeDrawer();
     nav.openMain();
   };
@@ -124,9 +154,11 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
   const clockNow = useElapsedNow(initialElapsed.live, initialElapsed.phase === 'running' ? 1_000 : 30_000);
   const elapsed = resolveElapsed(task, clockNow);
   const elapsedValue = elapsedText(elapsed);
+  const waitingMs = resolveTaskWaitingMs(task, now);
+  const waitingBadge = waitingMs !== undefined ? formatWaitingAge(waitingMs, locale) : '';
   const since = sinceLabel(closed ? task.closedAt ?? task.updatedAt : task.updatedAt, now);
   const style = { '--tilt': `${noteTilt(task.id)}deg`, '--tape-tilt': `${tapeTilt(task.id)}deg` } as CSSProperties;
-  const actionLabelPrefix = L(`便签「${task.title}」`, `Note "${task.title}"`);
+  const actionLabelPrefix = L(`便签「${displayTitle}」`, `Note "${displayTitle}"`);
 
   const actions = <div className="ui-note-actions">
     {task.sessionId && <button type="button" className="ui-note-action" data-primary={expanded || undefined} onClick={() => openSession('primary')} aria-label={L(`${actionLabelPrefix}：打开会话`, `${actionLabelPrefix}: Open session`)} title={L("打开对应的侧边会话", "Open side session")}><ExternalLink size={12}/><span className="ui-note-action-text">{L("打开", "Open")}</span></button>}
@@ -138,7 +170,7 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
   </div>;
 
   return <div className="ui-note-slot" data-flip-id={task.id} data-expanded={expanded || undefined} style={{ '--i': index } as CSSProperties}>
-    <article ref={article} className={`ui-note ui-note-paper-${tone}`} data-live={live || undefined} style={style} aria-label={`${noteToneLabel[tone]}：${task.title}`}>
+    <article ref={article} className={`ui-note ui-note-paper-${tone}`} data-live={live || undefined} style={style} aria-label={`${noteToneLabel[tone]}：${displayTitle}`}>
       <span className="ui-note-tape" aria-hidden="true"/>
       <span ref={ring} className="ui-note-ring" aria-hidden="true"/>
       {closed && <span className="ui-note-stamp" data-fresh={freshStamp || undefined} aria-hidden="true">{task.outcome === 'cancelled' ? L("已取消", "Cancelled") : <><Check size={11} strokeWidth={3}/>{L("已验收", "Approved")}</>}</span>}
@@ -149,9 +181,24 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
           {/* 盖了章的便签右上角留给印章，时间挪到底下那行。 */}
           {elapsedValue && !closed && <span className="ml-auto shrink-0 font-normal tabular-nums text-zinc-500" title={since ? L(`最后活动 ${since}`, `Last active ${since}`) : undefined}>{elapsedValue}</span>}
         </span>
-        <span className="ui-note-title">{task.title}</span>
+        <span className="ui-note-title" title={hasDistinctStage ? L(`原标题：${task.title}`, `Original title: ${task.title}`) : undefined}>{displayTitle}</span>
         {live && <span className="ui-note-progress" aria-hidden="true"/>}
         <span className="ui-note-meta">
+          {waitingBadge && (
+            <span
+              data-waiting-age=""
+              data-stale={task.stale ? 'true' : undefined}
+              title={task.waitingSince ? L(`自 ${sinceLabel(task.waitingSince, now) || task.waitingSince} 起等待`, `Waiting since ${sinceLabel(task.waitingSince, now) || task.waitingSince}`) : undefined}
+              className={`inline-flex items-center gap-0.5 rounded-full border px-1.5 py-px text-[10px] font-medium tabular-nums ${
+                task.stale
+                  ? 'border-orange-300 bg-orange-50 text-orange-700'
+                  : 'border-amber-200/80 bg-amber-50/80 text-amber-700'
+              }`}
+            >
+              <Hourglass size={9}/>
+              {waitingBadge}
+            </span>
+          )}
           {task.adopted && <span className="inline-flex items-center gap-0.5 rounded-full border border-amber-200 bg-amber-50 px-1.5 py-px text-[10px] font-medium text-amber-700"><PawPrint size={9}/>{L("已接管", "Adopted")}</span>}
           {task.doneWhen.length > 0 && <span className="inline-flex items-center gap-1"><ListChecks size={11}/>{task.doneWhen.length}  {L("条标准", " criteria")}</span>}
           {task.expectMinutes ? <span className="inline-flex items-center gap-1"><Clock size={11}/>{L("约", "~")} {task.expectMinutes}  {L("分钟", "m")}</span> : null}
@@ -162,6 +209,94 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
       <div className="ui-note-details" aria-hidden={!expanded} inert={!expanded}>
         <div>
           <div className="space-y-3 px-3 pb-2">
+            {(hasDistinctStage || editingStage) && (
+              <div className="flex flex-wrap items-center gap-1.5 text-[11.5px] text-zinc-500">
+                {hasDistinctStage && <span>{L("原标题：", "Original: ")}<span className="text-zinc-700">{task.title}</span></span>}
+              </div>
+            )}
+            {editingStage ? (
+              <form
+                onSubmit={event => {
+                  event.preventDefault();
+                  saveStage.mutate(stageDraft.trim() || null);
+                }}
+                className="flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  value={stageDraft}
+                  maxLength={120}
+                  onChange={event => setStageDraft(event.target.value)}
+                  placeholder={L("输入当前阶段标题（留空恢复原标题）", "Current stage title (empty to reset)")}
+                  aria-label={L("当前阶段标题", "Current stage title")}
+                  className="ui-field h-7 min-w-0 flex-1 rounded-md border border-zinc-300 bg-white px-2 text-[12px] text-zinc-900"
+                />
+                <button type="submit" disabled={saveStage.isPending} className="inline-flex h-7 items-center gap-1 rounded-md bg-zinc-900 px-2 text-[11.5px] font-medium text-white hover:bg-zinc-700 disabled:opacity-45">
+                  {saveStage.isPending ? <LoaderCircle size={11} className="animate-spin"/> : <Check size={11}/>}
+                  {L("保存", "Save")}
+                </button>
+                <button type="button" onClick={() => { setEditingStage(false); setStageDraft(task.stageTitle ?? ''); }} className="grid h-7 w-7 place-items-center rounded-md text-zinc-500 hover:bg-zinc-900/5 hover:text-zinc-800" aria-label={L("取消编辑", "Cancel edit")}>
+                  <X size={12}/>
+                </button>
+              </form>
+            ) : (
+              <div className="flex items-center">
+                <button
+                  type="button"
+                  onClick={() => { setStageDraft(task.stageTitle ?? ''); setEditingStage(true); }}
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] text-zinc-500 transition-colors hover:bg-zinc-900/5 hover:text-zinc-800"
+                >
+                  <PencilLine size={10.5}/>
+                  {task.stageTitle ? L("修改阶段标题", "Edit stage title") : L("设置阶段标题", "Set stage title")}
+                </button>
+              </div>
+            )}
+            {(supersededBy || externalRef) && (
+              <div data-superseded-by="" className="flex flex-wrap items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-zinc-900/[.03] px-2.5 py-1.5 text-[11.5px] text-zinc-600">
+                <ArrowRight size={11.5} className="shrink-0 text-zinc-400"/>
+                <span className="font-medium text-zinc-700">{L("已被取代：", "Superseded by ")}</span>
+                {supersededBy?.kind === 'task' && supersededBy.id && (
+                  <button
+                    type="button"
+                    onClick={() => useCompanionStore.getState().openDrawer({ highlight: supersededBy.id! })}
+                    className="inline-flex min-w-0 items-center gap-1 rounded bg-white px-1.5 py-0.5 font-medium text-blue-700 underline decoration-blue-300 underline-offset-2 hover:bg-blue-50"
+                  >
+                    <span className="truncate">{successorInfo ? taskDisplayTitle(successorInfo) : supersededBy.id}</span>
+                    <span className="shrink-0 font-mono text-[10.5px] text-zinc-400">({supersededBy.id})</span>
+                  </button>
+                )}
+                {supersededBy?.url && isSafeHttpUrl(supersededBy.url) && (
+                  <a
+                    href={supersededBy.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="inline-flex min-w-0 items-center gap-1 truncate font-medium text-blue-700 underline decoration-blue-300 underline-offset-2 hover:text-blue-800"
+                  >
+                    <span className="truncate">{supersededBy.id && supersededBy.kind === 'external' ? supersededBy.id : supersededBy.url}</span>
+                    <ExternalLink size={10.5} className="shrink-0"/>
+                  </a>
+                )}
+                {supersededBy?.kind === 'external' && !supersededBy.url && supersededBy.id && (
+                  <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-zinc-700">{supersededBy.id}</span>
+                )}
+                {externalRef && externalRef !== supersededBy?.url && externalRef !== supersededBy?.id && (
+                  isSafeHttpUrl(externalRef) ? (
+                    <a
+                      href={externalRef}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex min-w-0 items-center gap-1 truncate font-medium text-blue-700 underline decoration-blue-300 underline-offset-2 hover:text-blue-800"
+                    >
+                      <span className="truncate">{externalRef}</span>
+                      <ExternalLink size={10.5} className="shrink-0"/>
+                    </a>
+                  ) : (
+                    <span className="rounded bg-white px-1.5 py-0.5 font-mono text-[11px] text-zinc-700">{externalRef}</span>
+                  )
+                )}
+                {supersededBy?.note && <span className="text-zinc-500">· {supersededBy.note}</span>}
+              </div>
+            )}
             {task.notes.trim() && <p className="max-h-40 overflow-y-auto whitespace-pre-wrap break-words text-[12.5px] leading-5 text-zinc-700">{task.notes.trim()}</p>}
             {task.doneWhen.length > 0 && <div>
               <div className="mb-1.5 text-[11px] font-semibold tracking-[.04em] text-zinc-500">{L("完成标准", "Acceptance Criteria")}{latestReview ? ` · ${verdictLabel[latestReview.verdict]}` : ''}</div>

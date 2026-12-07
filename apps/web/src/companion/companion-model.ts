@@ -67,6 +67,52 @@ function liveLabels<K extends string>(table: Record<K, { zh: string; en: string 
 
 const BUSY_MAIN_STATES = new Set(['starting', 'thinking', 'running_tool', 'interrupting']);
 
+/** 卡片、气泡与列表展示标题：优先当前阶段标题，否则回退原始标题。 */
+export function taskDisplayTitle(task: Pick<AssistantTask, 'title' | 'stageTitle'>): string {
+  const stage = task.stageTitle?.trim();
+  return stage || task.title;
+}
+
+/** 计算等待态便签当前的等待时长（毫秒）；非等待态返回 undefined。 */
+export function resolveTaskWaitingMs(
+  task: Pick<AssistantTask, 'state' | 'plan' | 'waitingSince' | 'waitingForMs' | 'completedAt' | 'lastStoppedAt' | 'updatedAt' | 'createdAt'>,
+  now: number = Date.now()
+): number | undefined {
+  if (task.state === 'closed') return undefined;
+  if (task.state !== 'needs_user' && !task.plan) return undefined;
+  const since = task.waitingSince ?? (task.plan ? (task.completedAt ?? task.createdAt) : (task.completedAt ?? task.lastStoppedAt ?? task.updatedAt));
+  if (since) {
+    const parsed = Date.parse(since);
+    if (Number.isFinite(parsed)) return Math.max(0, now - parsed);
+  }
+  return typeof task.waitingForMs === 'number' && Number.isFinite(task.waitingForMs)
+    ? Math.max(0, task.waitingForMs)
+    : undefined;
+}
+
+/** 格式化等待时长徽标文案（如 `等待 2天` / `waiting 2d`）。 */
+export function formatWaitingAge(ms: number | undefined, locale: Locale = getCurrentLocale()): string {
+  if (ms === undefined || !Number.isFinite(ms) || ms < 0) return '';
+  const minutes = Math.floor(ms / 60_000);
+  if (minutes < 1) return bi('等待 <1分钟', 'waiting <1m', locale);
+  if (minutes < 60) return bi(`等待 ${minutes}分钟`, `waiting ${minutes}m`, locale);
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return bi(`等待 ${hours}小时`, `waiting ${hours}h`, locale);
+  const days = Math.floor(hours / 24);
+  return bi(`等待 ${days}天`, `waiting ${days}d`, locale);
+}
+
+/** 仅放行 http(s):// 外部链接，防止渲染危险协议。 */
+export function isSafeHttpUrl(value: string | undefined | null): value is string {
+  if (!value?.trim()) return false;
+  try {
+    const parsed = new URL(value.trim());
+    return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname) && !parsed.username && !parsed.password;
+  } catch {
+    return false;
+  }
+}
+
 export function noteTone(task: Pick<AssistantTask, 'state' | 'plan' | 'outcome'>): NoteTone {
   if (task.state === 'closed') return task.outcome === 'cancelled' ? 'cancelled' : 'done';
   if (task.plan) return 'plan';
@@ -203,7 +249,7 @@ export function diffTasks(previous: Map<string, TaskSnapshot> | undefined, next:
 export type BubbleTone = 'info' | 'success' | 'alert' | 'muted';
 
 export function companionBubble(event: CompanionEvent, locale: Locale = getCurrentLocale()): { text: string; tone: BubbleTone } {
-  const title = event.task.title;
+  const title = taskDisplayTitle(event.task);
   switch (event.kind) {
     case 'dispatched': return {
       text: event.task.adopted
@@ -367,6 +413,7 @@ const SUPERVISION_KIND_LABELS: Record<string, { zh: string; en: string }> = {
   interrupted: { zh: '已打断', en: 'Interrupted' },
   user_stopped: { zh: '用户停止', en: 'Stopped by User' },
   adopted: { zh: '新接管', en: 'Adopted' },
+  stale_waiting: { zh: '等待过久', en: 'Stale Waiting' },
 };
 
 export function getSupervisionKindLabel(kind: string, locale: Locale = getCurrentLocale()): string {
@@ -377,7 +424,7 @@ export function getSupervisionKindLabel(kind: string, locale: Locale = getCurren
 export const supervisionKindLabel: Record<string, string> = liveLabels(SUPERVISION_KIND_LABELS);
 
 export const supervisionKindTone: Record<string, NoteTone> = {
-  review: 'review', needs_you: 'needs', failed: 'needs', interrupted: 'interrupted', user_stopped: 'cancelled', adopted: 'review'
+  review: 'review', needs_you: 'needs', failed: 'needs', interrupted: 'interrupted', user_stopped: 'cancelled', adopted: 'review', stale_waiting: 'needs'
 };
 
 /**

@@ -1,9 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import type { AssistantTask } from '../api';
 import {
-  companionBubble, companionStatus, countNotes, deriveMood, diffTasks, greeting, groupNotes,
-  noteTilt, noteTone, parseSupervisionDetail, pickKittenName, sinceLabel, snapshotTasks,
-  supervisionChipTone, supervisionKindLabel, supervisionKindTone, supervisionNoticeMode, tapeTilt, KITTEN_NAMES
+  companionBubble, companionStatus, countNotes, deriveMood, diffTasks, formatWaitingAge, greeting, groupNotes,
+  isSafeHttpUrl, noteTilt, noteTone, parseSupervisionDetail, pickKittenName, resolveTaskWaitingMs, sinceLabel,
+  snapshotTasks, supervisionChipTone, supervisionKindLabel, supervisionKindTone, supervisionNoticeMode, tapeTilt,
+  taskDisplayTitle, KITTEN_NAMES
 } from './companion-model';
 
 const task = (patch: Partial<AssistantTask> & { id: string }): AssistantTask => ({
@@ -217,5 +218,53 @@ describe('helpers', () => {
     expect(supervisionNoticeMode(['user_stopped'])).toBe('notice');
     expect(supervisionNoticeMode(['user_stopped', 'failed'])).toBe('supervision');
     expect(supervisionNoticeMode(['review'])).toBe('supervision');
+  });
+
+  it('supports Issue #66 stageTitle display, waiting age formatting, safe external URLs, and stale_waiting signals', () => {
+    expect(taskDisplayTitle({ title: '原始标题' })).toBe('原始标题');
+    expect(taskDisplayTitle({ title: '原始标题', stageTitle: '验收收尾' })).toBe('验收收尾');
+    expect(taskDisplayTitle({ title: '原始标题', stageTitle: '   ' })).toBe('原始标题');
+
+    expect(companionBubble({
+      kind: 'review',
+      task: task({ id: 'x', title: '原始标题', stageTitle: '压测验证' })
+    })).toEqual({ text: '「压测验证」做完了，我去验收', tone: 'info' });
+
+    const now = Date.parse('2026-12-07T12:00:00.000Z');
+    expect(resolveTaskWaitingMs(task({ id: 'run', state: 'running' }), now)).toBeUndefined();
+    expect(resolveTaskWaitingMs(task({ id: 'closed', state: 'closed', plan: true }), now)).toBeUndefined();
+    expect(resolveTaskWaitingMs(task({
+      id: 'wait',
+      state: 'needs_user',
+      waitingSince: '2026-12-05T12:00:00.000Z'
+    }), now)).toBe(48 * 3_600_000);
+    expect(resolveTaskWaitingMs(task({
+      id: 'plan',
+      state: 'review',
+      plan: true,
+      createdAt: '2026-12-06T00:00:00.000Z'
+    }), now)).toBe(36 * 3_600_000);
+
+    expect(formatWaitingAge(30_000, 'zh-CN')).toBe('等待 <1分钟');
+    expect(formatWaitingAge(15 * 60_000, 'zh-CN')).toBe('等待 15分钟');
+    expect(formatWaitingAge(5 * 3_600_000, 'zh-CN')).toBe('等待 5小时');
+    expect(formatWaitingAge(50 * 3_600_000, 'zh-CN')).toBe('等待 2天');
+    expect(formatWaitingAge(50 * 3_600_000, 'en-US')).toBe('waiting 2d');
+    expect(formatWaitingAge(undefined, 'en-US')).toBe('');
+
+    expect(isSafeHttpUrl('https://github.com/coding-ax/agent-dock/issues/66')).toBe(true);
+    expect(isSafeHttpUrl('http://localhost:4310')).toBe(true);
+    expect(isSafeHttpUrl('javascript:alert(1)')).toBe(false);
+    expect(isSafeHttpUrl('file:///etc/passwd')).toBe(false);
+    expect(isSafeHttpUrl('https://user:pass@example.com')).toBe(false);
+    expect(isSafeHttpUrl('')).toBe(false);
+
+    expect(supervisionKindLabel.stale_waiting).toBe('等待过久');
+    expect(supervisionKindTone.stale_waiting).toBe('needs');
+    expect(supervisionChipTone('stale_waiting', 'plan')).toBe('plan');
+    expect(supervisionChipTone('stale_waiting')).toBe('needs');
+    expect(parseSupervisionDetail('- [stale_waiting] 等拍板：已等待 2天（atask_stale）')).toEqual([
+      { kind: 'stale_waiting', title: '等拍板', detail: '已等待 2天', taskId: 'atask_stale' }
+    ]);
   });
 });

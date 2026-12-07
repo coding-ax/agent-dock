@@ -6,7 +6,7 @@ import type {
 } from './sources-router/cli.js';
 import type {
   AssistantCliOptions, DraftCreateCliOptions, MainCliOptions, NotifyCliOptions,
-  TaskAdoptCliOptions, TaskAnswerCliOptions, TaskAppendCliOptions, TaskReportCliOptions, TaskReviewCliOptions, TaskStartCliOptions, WatchAddCliOptions
+  TaskAdoptCliOptions, TaskAnswerCliOptions, TaskAppendCliOptions, TaskCancelCliOptions, TaskReportCliOptions, TaskReviewCliOptions, TaskStartCliOptions, TaskUpdateCliOptions, WatchAddCliOptions
 } from './assistant/cli.js';
 import type {
   LarkMessageListenCliOptions, LarkMessageReadCliOptions, LarkMessageSendCliOptions
@@ -194,11 +194,12 @@ export interface CliHandlers {
   taskRelease?(id: string, options: AssistantCliOptions): void | Promise<void>;
   taskList?(options: AssistantCliOptions): void | Promise<void>;
   taskShow?(id: string, options: AssistantCliOptions): void | Promise<void>;
+  taskUpdate?(id: string, options: TaskUpdateCliOptions): void | Promise<void>;
   taskReview?(id: string, options: TaskReviewCliOptions): void | Promise<void>;
   taskAppend?(id: string, options: TaskAppendCliOptions): void | Promise<void>;
   taskAnswer?(id: string, options: TaskAnswerCliOptions): void | Promise<void>;
   taskReport?(options: TaskReportCliOptions): void | Promise<void>;
-  taskCancel?(id: string, options: AssistantCliOptions & { reason?: string }): void | Promise<void>;
+  taskCancel?(id: string, options: TaskCancelCliOptions): void | Promise<void>;
   watchAdd?(options: WatchAddCliOptions): void | Promise<void>;
   watchList?(options: AssistantCliOptions): void | Promise<void>;
   watchShow?(id: string, options: AssistantCliOptions): void | Promise<void>;
@@ -716,12 +717,23 @@ Notes:
     .argument('<task-id>')
     .option('--json', '输出 JSON')
     .action((id, options) => handlers.taskShow?.(id, options));
+  task.command('update')
+    .description('更新事项当前阶段标题（--stage）或显式修正原标题（--title），不静默覆盖绑定会话标题')
+    .argument('<task-id>', '事项 ID')
+    .option('--stage <title>', '设置当前阶段标题（卡片、列表、信号与快照优先展示）')
+    .option('--clear-stage', '清除当前阶段标题，恢复显示原标题')
+    .option('--title <title>', '显式修正原始事项标题')
+    .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
+    .option('--json', '输出 JSON')
+    .action((id, options) => handlers.taskUpdate?.(id, options));
   task.command('review')
     .description('验收一个事项')
     .argument('<task-id>')
     .requiredOption('--verdict <verdict>', 'accepted / rework / needs_user / cancelled')
     .option('--check <check>', "逐条验收，格式 '<标准>=met:<证据>' 或 '<标准>=unmet:<原因>'，可重复", collect, [])
     .option('--note <text>', '备注')
+    .option('--superseded-by <task-id-or-url>', 'verdict=cancelled 时记录取代它的事项 ID（atask_*）或外部 http(s):// 链接')
+    .option('--external-ref <ref>', 'verdict=cancelled 时记录外部系统参考标识或链接')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON')
     .action((id, options) => handlers.taskReview?.(id, options));
@@ -729,6 +741,7 @@ Notes:
     .description('把补充/打回要求追加回原事项（已关闭也可续做）')
     .argument('<task-id>', '事项 ID')
     .requiredOption('--text <text>', '用户补充/打回要求')
+    .option('--stage <title>', '可选：同时更新当前阶段标题（保留原标题）')
     .option('--mode <mode>', 'queue / interrupt', 'queue')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON')
@@ -761,9 +774,11 @@ Notes:
     .option('--json', '输出 JSON')
     .action(options => handlers.taskReport?.(options));
   task.command('cancel')
-    .description('取消一个事项')
+    .description('取消一个事项（可附取代事项 ID 或外部链接以便追溯）')
     .argument('<task-id>')
     .option('--reason <text>', '取消原因')
+    .option('--superseded-by <task-id-or-url>', '取代它的事项 ID（atask_*）或外部 http(s):// 链接')
+    .option('--external-ref <ref>', '外部系统参考标识或 http(s):// 链接')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON')
     .action((id, options) => handlers.taskCancel?.(id, options));
@@ -959,8 +974,13 @@ Notes:
     .option('--no-auto', '关闭自动整理')
     .option('--auto-handoff', '到交接档自动生成交接提议（从不自动确认）')
     .option('--no-auto-handoff', '关闭自动提议交接')
-    .option('--fold-after-hours <hours>', '整理时只折叠关闭超过这么久的便签')
+    .option('--auto-fold', '定期扫描时按 TTL 自动折叠超期已关闭便签（不触发整理轮次）')
+    .option('--no-auto-fold', '关闭 TTL 自动折叠')
+    .option('--fold-after-hours <hours>', '整理与 TTL 自动折叠只折叠关闭超过这么久的便签')
     .option('--max-runs-per-day <n>', '自动整理每天最多几次')
+    .option('--stale-signal', '等待超期时发送一次复查提醒')
+    .option('--no-stale-signal', '关闭等待超期复查提醒')
+    .option('--stale-after-hours <hours>', '等待超过多少小时标记为 stale（默认 24；传 off 关闭超期提醒）')
     .option('--set <key=value>', '阈值，如 rounds.tidy=300、uptimeDays.handoff=off，可重复', collect, [])
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON')

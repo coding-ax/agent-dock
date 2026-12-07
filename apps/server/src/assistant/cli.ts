@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { callDaemon, requireDaemon, sourceSessionId } from '../session-cli.js';
 import type { TaskCheck } from './types.js';
+import { formatWaitingDurationZh } from './timing.js';
 import { resolveCwdArgument } from './cwd.js';
 
 export interface AssistantCliOptions { json?: boolean; from?: string }
@@ -12,11 +13,17 @@ export interface TaskAdoptCliOptions extends AssistantCliOptions {
   title?: string; notes?: string; notesFile?: string; doneWhen?: string[];
   expectMinutes?: string;
 }
+export interface TaskUpdateCliOptions extends AssistantCliOptions {
+  title?: string; stage?: string; clearStage?: boolean;
+}
 export interface TaskReviewCliOptions extends AssistantCliOptions {
-  verdict?: string; check?: string[]; note?: string;
+  verdict?: string; check?: string[]; note?: string; supersededBy?: string; externalRef?: string;
 }
 export interface TaskAppendCliOptions extends AssistantCliOptions {
-  text?: string; mode?: string;
+  text?: string; mode?: string; stage?: string;
+}
+export interface TaskCancelCliOptions extends AssistantCliOptions {
+  reason?: string; supersededBy?: string; externalRef?: string;
 }
 export interface TaskAnswerCliOptions extends AssistantCliOptions {
   widget?: string;
@@ -59,6 +66,39 @@ const print = (value: unknown, json?: boolean) => json
   ? `${JSON.stringify(value, null, 2)}\n`
   : `${formatHuman(value)}\n`;
 
+function displayTitleOf(task: Record<string, unknown>): string {
+  const stage = typeof task.stageTitle === 'string' ? task.stageTitle.trim() : '';
+  return stage || String(task.title ?? '');
+}
+
+function formatSupersessionSummary(task: Record<string, unknown>): string | undefined {
+  const sup = task.supersededBy && typeof task.supersededBy === 'object'
+    ? task.supersededBy as Record<string, unknown>
+    : undefined;
+  const externalRef = typeof task.externalRef === 'string' && task.externalRef.trim() ? task.externalRef.trim() : undefined;
+  if (!sup && !externalRef) return undefined;
+  const parts: string[] = [];
+  if (sup) {
+    if (sup.kind === 'task' && typeof sup.id === 'string' && sup.id.trim()) {
+      parts.push(`事项 ${sup.id.trim()}`);
+    } else if (typeof sup.url === 'string' && sup.url.trim()) {
+      parts.push(sup.url.trim());
+    } else if (typeof sup.id === 'string' && sup.id.trim()) {
+      parts.push(sup.id.trim());
+    }
+    if (sup.kind === 'task' && typeof sup.url === 'string' && sup.url.trim()) {
+      parts.push(sup.url.trim());
+    }
+    if (typeof sup.note === 'string' && sup.note.trim()) {
+      parts.push(`（${sup.note.trim()}）`);
+    }
+  }
+  if (externalRef && !parts.includes(externalRef)) {
+    parts.push(`外部引用：${externalRef}`);
+  }
+  return parts.length ? parts.join('  ') : undefined;
+}
+
 function formatHuman(value: unknown): string {
   if (!value || typeof value !== 'object') return String(value);
   const record = value as Record<string, unknown>;
@@ -67,16 +107,16 @@ function formatHuman(value: unknown): string {
   if (Array.isArray(record.drafts)) return formatDrafts(record.drafts as Array<Record<string, unknown>>);
   if (record.released === true && record.task && typeof record.task === 'object') {
     const task = record.task as Record<string, unknown>;
-    return `已解除接管：事项 ${String(task.id ?? '')}「${String(task.title ?? '')}」已解绑，会话 ${String(record.sessionId ?? task.sessionId ?? '')} 回归普通会话（历史对话完整保留）`;
+    return `已解除接管：事项 ${String(task.id ?? '')}「${displayTitleOf(task)}」已解绑，会话 ${String(record.sessionId ?? task.sessionId ?? '')} 回归普通会话（历史对话完整保留）`;
   }
   if (record.accepted === true && record.instanceId && record.task && typeof record.task === 'object') {
     const task = record.task as Record<string, unknown>;
-    return `🐾 已代答交互卡 ${String(record.instanceId)}（${String(record.pluginId ?? '')}）并驱动事项 ${String(task.id ?? '')}「${String(task.title ?? '')}」继续执行`;
+    return `🐾 已代答交互卡 ${String(record.instanceId)}（${String(record.pluginId ?? '')}）并驱动事项 ${String(task.id ?? '')}「${displayTitleOf(task)}」继续执行`;
   }
   if (record.task && typeof record.task === 'object') {
     const task = record.task as Record<string, unknown>;
     const header = record.session && typeof record.session === 'object' && task.adopted
-      ? `🐾 已接管会话 ${String((record.session as Record<string, unknown>).id ?? task.sessionId ?? '')} → ${String(task.id ?? '')}「${String(task.title ?? '')}」\n`
+      ? `🐾 已接管会话 ${String((record.session as Record<string, unknown>).id ?? task.sessionId ?? '')} → ${String(task.id ?? '')}「${displayTitleOf(task)}」\n`
       : '';
     const base = `${header}${formatTask(task)}`;
     if (record.pendingInteraction && typeof record.pendingInteraction === 'object') {
@@ -92,10 +132,17 @@ function formatHuman(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
 
-function formatTask(task: Record<string, unknown>): string {
+export function formatTask(task: Record<string, unknown>): string {
+  const displayTitle = displayTitleOf(task);
+  const originalTitle = String(task.title ?? '');
+  const hasDistinctStage = typeof task.stageTitle === 'string' && task.stageTitle.trim() !== '' && task.stageTitle.trim() !== originalTitle;
   const userStopped = task.lastStopReason === 'user_stopped'
     && Number(task.stopCount ?? 0) > Number(task.resumedStopCount ?? 0);
-  const state = task.plan ? '计划待确认' : userStopped ? '用户已停止' : task.state;
+  const state = task.state === 'closed' ? task.state : task.plan ? '计划待确认' : userStopped ? '用户已停止' : task.state;
+  const waitingLine = typeof task.waitingForMs === 'number' && Number.isFinite(task.waitingForMs)
+    ? `等待：已等待 ${formatWaitingDurationZh(task.waitingForMs)}${task.stale ? '（待复查）' : ''}`
+    : '';
+  const supersededLine = formatSupersessionSummary(task);
   const execution = [
     `Agent：${task.agentId ?? '开工时继承主会话'}`,
     `目录：${task.cwd ?? '开工时继承主会话'}`,
@@ -104,8 +151,11 @@ function formatTask(task: Record<string, unknown>): string {
   ].join('  ');
   const doneWhenList = Array.isArray(task.doneWhen) ? (task.doneWhen as string[]) : [];
   const lines = [
-    `${task.id}  ${task.title}`,
+    `${task.id}  ${displayTitle}`,
+    hasDistinctStage ? `原标题：${originalTitle}` : '',
     `状态：${state}  返工：${task.round} 轮${task.sessionId ? `  会话：${task.sessionId}` : ''}`,
+    waitingLine,
+    supersededLine ? `取代去向：${supersededLine}` : '',
     task.adopted ? `来源：小猫接管${task.adoptedAt ? `（纳编于 ${String(task.adoptedAt)}）` : ''}` : '',
     userStopped ? `停止：用户主动停止 ${task.stopCount ?? 0} 次${task.lastStoppedAt ? ` · ${task.lastStoppedAt}` : ''}（等用户明确说「继续」）` : '',
     execution,
@@ -115,12 +165,23 @@ function formatTask(task: Record<string, unknown>): string {
   return lines.filter(Boolean).join('\n');
 }
 
-function formatTasks(tasks: Array<Record<string, unknown>>): string {
+export function formatTasks(tasks: Array<Record<string, unknown>>): string {
   if (!tasks.length) return '没有事项。';
   return tasks.map(task => {
     const userStopped = task.lastStopReason === 'user_stopped'
       && Number(task.stopCount ?? 0) > Number(task.resumedStopCount ?? 0);
-    return `${task.id}  [${task.plan ? 'plan' : userStopped ? '用户已停止' : task.state}]${task.adopted ? '  [接管]' : ''}${task.archivedAt ? '  [已归档]' : ''}  ${task.title}${task.sessionId ? `  ${task.sessionId}` : ''}`;
+    const waitingTag = typeof task.waitingForMs === 'number' && Number.isFinite(task.waitingForMs)
+      ? `  [等待 ${formatWaitingDurationZh(task.waitingForMs)}${task.stale ? ' · 待复查' : ''}]`
+      : '';
+    const sup = task.supersededBy && typeof task.supersededBy === 'object'
+      ? task.supersededBy as Record<string, unknown>
+      : undefined;
+    const supTarget = sup
+      ? (sup.kind === 'task' ? String(sup.id ?? '') : String(sup.url ?? sup.id ?? ''))
+      : (typeof task.externalRef === 'string' ? task.externalRef : '');
+    const supTag = supTarget ? `  [→ ${supTarget}]` : '';
+    const stateLabel = task.state === 'closed' ? task.state : task.plan ? 'plan' : userStopped ? '用户已停止' : task.state;
+    return `${task.id}  [${stateLabel}]${task.adopted ? '  [接管]' : ''}${task.archivedAt ? '  [已归档]' : ''}${waitingTag}${supTag}  ${displayTitleOf(task)}${task.sessionId ? `  ${task.sessionId}` : ''}`;
   }).join('\n');
 }
 
@@ -249,6 +310,21 @@ export async function runTaskShow(id: string, options: AssistantCliOptions): Pro
   return print(await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(id)}`, 'GET'), options.json);
 }
 
+export async function runTaskUpdate(id: string, options: TaskUpdateCliOptions): Promise<string> {
+  const target = id?.trim();
+  if (!target) throw new Error('task-id 必填');
+  const stageTitle = options.clearStage ? null : options.stage;
+  if (options.title === undefined && stageTitle === undefined) {
+    throw new Error('请至少提供 --stage、--clear-stage 或 --title 中的一项');
+  }
+  const result = await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(target)}`, 'PATCH', {
+    ...(options.title !== undefined ? { title: options.title } : {}),
+    ...(stageTitle !== undefined ? { stageTitle } : {}),
+    ...fromFields(options.from)
+  });
+  return print(result, options.json);
+}
+
 export async function runTaskReview(id: string, options: TaskReviewCliOptions): Promise<string> {
   const verdict = options.verdict;
   if (verdict !== 'accepted' && verdict !== 'rework' && verdict !== 'needs_user' && verdict !== 'cancelled') {
@@ -257,6 +333,8 @@ export async function runTaskReview(id: string, options: TaskReviewCliOptions): 
   const checks = (options.check ?? []).map(parseCheck);
   const result = await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(id)}/review`, 'POST', {
     verdict, checks, ...(options.note ? { note: options.note } : {}),
+    ...(options.supersededBy !== undefined ? { supersededBy: options.supersededBy } : {}),
+    ...(options.externalRef !== undefined ? { externalRef: options.externalRef } : {}),
     ...fromFields(options.from)
   });
   return print(result, options.json);
@@ -268,7 +346,9 @@ export async function runTaskAppend(id: string, options: TaskAppendCliOptions): 
   const mode = options.mode ?? 'queue';
   if (mode !== 'queue' && mode !== 'interrupt') throw new Error('--mode 必须是 queue / interrupt');
   const result = await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(id)}/append`, 'POST', {
-    text, mode, ...fromFields(options.from)
+    text, mode,
+    ...(options.stage !== undefined ? { stageTitle: options.stage } : {}),
+    ...fromFields(options.from)
   });
   return print(result, options.json);
 }
@@ -350,9 +430,11 @@ export async function runTaskReport(options: TaskReportCliOptions): Promise<stri
   return print(result, options.json);
 }
 
-export async function runTaskCancel(id: string, options: AssistantCliOptions & { reason?: string }): Promise<string> {
+export async function runTaskCancel(id: string, options: TaskCancelCliOptions): Promise<string> {
   return print(await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(id)}/cancel`, 'POST', {
     ...(options.reason ? { reason: options.reason } : {}),
+    ...(options.supersededBy !== undefined ? { supersededBy: options.supersededBy } : {}),
+    ...(options.externalRef !== undefined ? { externalRef: options.externalRef } : {}),
     ...fromFields(options.from)
   }), options.json);
 }
