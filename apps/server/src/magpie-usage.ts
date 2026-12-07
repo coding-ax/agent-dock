@@ -1081,7 +1081,7 @@ function buildOfficialMeta(agentId: string, usage: AgentUsage): AgentUsage {
       matchedBy: 'official_direct'
     },
     ...(usage.status === 'unavailable' && !usage.unavailableCode ? { unavailableCode: 'official_unavailable' } : {}),
-    cacheTtlMs: usage.cacheTtlMs ?? MAGPIE_CACHE_TTL_MS
+    cacheTtlMs: usage.cacheTtlMs ?? (usage.status === 'unavailable' ? MAGPIE_NEGATIVE_TTL_MS : MAGPIE_CACHE_TTL_MS)
   };
 }
 
