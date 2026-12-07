@@ -1,12 +1,13 @@
 import { basename } from 'node:path';
-import type {
-  BoardColumnColor,
-  BoardColumnRule,
-  BoardDropAction,
-  BoardEntityKind,
-  BoardTaskRuleState,
-  Session,
-  SessionState
+import {
+  RuntimeError,
+  type BoardColumnColor,
+  type BoardColumnRule,
+  type BoardDropAction,
+  type BoardEntityKind,
+  type BoardTaskRuleState,
+  type Session,
+  type SessionState
 } from '@agent-dock/agent-dock-shared';
 import type { AssistantTask } from '../assistant/types.js';
 
@@ -19,12 +20,42 @@ export interface ColumnSeedSpec {
   onDropAction?: BoardDropAction;
 }
 
+/** 历史版本（#65 之前）默认「近期完成」列的持久化规则，用于存量看板幂等迁移识别。 */
+export const LEGACY_RECENT_DONE_RULE: Readonly<BoardColumnRule> = {
+  entityKinds: ['task', 'session'],
+  taskStates: ['closed'],
+  sessionStates: ['completed', 'idle', 'stopped', 'interrupted'],
+  maxItems: 24
+};
+
+/** 新版默认「近期完成」列规则：聚焦已关闭便签，避免被大量普通历史会话淹没。 */
+export const DEFAULT_RECENT_DONE_RULE: Readonly<BoardColumnRule> = {
+  entityKinds: ['task'],
+  taskStates: ['closed'],
+  maxItems: 10
+};
+
+/** 新版默认「近期会话」列：默认折叠，仅展示 24 小时内结束的普通会话（最多 12 条）。 */
+export const DEFAULT_RECENT_SESSIONS_COLUMN: Readonly<ColumnSeedSpec> = {
+  name: '近期会话',
+  color: 'zinc',
+  collapsed: true,
+  rule: {
+    entityKinds: ['session'],
+    sessionStates: ['completed', 'idle', 'stopped', 'interrupted'],
+    updatedWithinHours: 24,
+    maxItems: 12
+  },
+  onDropAction: 'none'
+};
+
 /**
- * 开箱默认「运行状态」看板的 4 列智能规则：
+ * 开箱默认「运行状态」看板的 5 列智能规则：
  * - 需要你：waiting_for_permission / needs_user / plan 待确认 / 失败异常
  * - 进行中：running 便签 + starting/thinking/running_tool/interrupting 会话（拖入计划卡自动开工）
  * - 待验收：已汇报 done 等主小猫验收的便签
- * - 近期完成：已验收/取消的便签与已结束的普通会话（默认限最近 24 条防噪音）
+ * - 近期完成：已验收/取消的便签（聚焦任务结果，默认限最近 10 条）
+ * - 近期会话（默认折叠）：最近 24 小时内已结束/待命的普通会话（默认限 12 条，防止历史会话刷屏）
  */
 export const DEFAULT_STATUS_COLUMNS: readonly ColumnSeedSpec[] = [
   {
@@ -60,13 +91,16 @@ export const DEFAULT_STATUS_COLUMNS: readonly ColumnSeedSpec[] = [
   {
     name: '近期完成',
     color: 'emerald',
-    rule: {
-      entityKinds: ['task', 'session'],
-      taskStates: ['closed'],
-      sessionStates: ['completed', 'idle', 'stopped', 'interrupted'],
-      maxItems: 24
-    },
+    rule: { ...DEFAULT_RECENT_DONE_RULE, entityKinds: [...DEFAULT_RECENT_DONE_RULE.entityKinds!], taskStates: [...DEFAULT_RECENT_DONE_RULE.taskStates!] },
     onDropAction: 'none'
+  },
+  {
+    ...DEFAULT_RECENT_SESSIONS_COLUMN,
+    rule: {
+      ...DEFAULT_RECENT_SESSIONS_COLUMN.rule!,
+      entityKinds: [...DEFAULT_RECENT_SESSIONS_COLUMN.rule!.entityKinds!],
+      sessionStates: [...DEFAULT_RECENT_SESSIONS_COLUMN.rule!.sessionStates!]
+    }
   }
 ];
 
@@ -105,8 +139,115 @@ export function effectiveTaskRuleState(task: AssistantTask): BoardTaskRuleState 
   return task.state;
 }
 
+/**
+ * 解析候选实体用于时效过滤与候选排序的统一活跃时间戳（#65）：
+ * - 普通会话：`lastMessageAt ?? updatedAt`
+ * - 已关闭便签：`closedAt ?? updatedAt`
+ * - 未关闭便签：`updatedAt` 与关联会话 `updatedAt` 的较新值
+ */
+export function resolveCandidateActivityTimestamp(candidate: RuleCandidate): string | undefined {
+  if (candidate.entityKind === 'session') {
+    return candidate.session?.lastMessageAt ?? candidate.session?.updatedAt;
+  }
+  const task = candidate.task;
+  if (!task) return undefined;
+  if (task.state === 'closed') {
+    return task.closedAt ?? task.updatedAt;
+  }
+  const session = candidate.session;
+  return session && session.updatedAt > task.updatedAt ? session.updatedAt : task.updatedAt;
+}
+
+/** 校验列智能规则中的数值边界（create / update / import 统一调用）。 */
+export function validateColumnRule(rule: BoardColumnRule | null | undefined): BoardColumnRule | null {
+  if (rule === null || rule === undefined) return null;
+  if (typeof rule !== 'object' || Array.isArray(rule)) {
+    throw new RuntimeError('INVALID_BOARD_INPUT', '列规则 rule 必须是对象或 null', 400);
+  }
+  if ('updatedWithinHours' in rule && rule.updatedWithinHours !== undefined) {
+    if (
+      typeof rule.updatedWithinHours !== 'number'
+      || !Number.isFinite(rule.updatedWithinHours)
+      || rule.updatedWithinHours < 0
+    ) {
+      throw new RuntimeError(
+        'INVALID_BOARD_INPUT',
+        'rule.updatedWithinHours 必须是非负有限数字（缺省或 0 表示不限制时效窗口）',
+        400
+      );
+    }
+  }
+  if ('maxItems' in rule && rule.maxItems !== undefined) {
+    if (
+      typeof rule.maxItems !== 'number'
+      || !Number.isFinite(rule.maxItems)
+      || rule.maxItems < 0
+    ) {
+      throw new RuntimeError(
+        'INVALID_BOARD_INPUT',
+        'rule.maxItems 必须是非负有限数字（缺省或 0 表示不限制条数）',
+        400
+      );
+    }
+  }
+  return rule;
+}
+
+const KNOWN_RULE_KEYS = new Set([
+  'entityKinds',
+  'taskStates',
+  'sessionStates',
+  'agentIds',
+  'cwdContains',
+  'source',
+  'includeArchived',
+  'updatedWithinHours',
+  'maxItems'
+]);
+
+function sameNormalizedStringList(a?: readonly string[], b?: readonly string[]): boolean {
+  const normA = [...new Set(a ?? [])].sort();
+  const normB = [...new Set(b ?? [])].sort();
+  if (normA.length !== normB.length) return false;
+  return normA.every((item, idx) => item === normB[idx]);
+}
+
+/** 判断两条持久化列规则是否语义完全一致（用于存量默认列精确匹配与幂等迁移）。 */
+export function isSameColumnRule(a: BoardColumnRule | null | undefined, b: BoardColumnRule | null | undefined): boolean {
+  if (!a && !b) return true;
+  if (!a || !b) return false;
+  const aExtra = Object.keys(a).some(key => !KNOWN_RULE_KEYS.has(key) && (a as Record<string, unknown>)[key] !== undefined);
+  const bExtra = Object.keys(b).some(key => !KNOWN_RULE_KEYS.has(key) && (b as Record<string, unknown>)[key] !== undefined);
+  if (aExtra || bExtra) return false;
+  return (
+    sameNormalizedStringList(a.entityKinds, b.entityKinds)
+    && sameNormalizedStringList(a.taskStates, b.taskStates)
+    && sameNormalizedStringList(a.sessionStates, b.sessionStates)
+    && sameNormalizedStringList(a.agentIds, b.agentIds)
+    && (a.cwdContains?.trim() ?? '') === (b.cwdContains?.trim() ?? '')
+    && (a.source?.trim() ?? '') === (b.source?.trim() ?? '')
+    && Boolean(a.includeArchived) === Boolean(b.includeArchived)
+    && (a.updatedWithinHours ?? 0) === (b.updatedWithinHours ?? 0)
+    && (a.maxItems ?? 0) === (b.maxItems ?? 0)
+  );
+}
+
+export function isLegacyRecentDoneRule(rule: BoardColumnRule | null | undefined): boolean {
+  return isSameColumnRule(rule, LEGACY_RECENT_DONE_RULE);
+}
+
+export function isLegacyRecentDoneColumnName(name: string): boolean {
+  const trimmed = name.trim();
+  return trimmed === '近期完成' || trimmed === 'Recent Done';
+}
+
+export function isRecentSessionsColumnName(name: string): boolean {
+  const trimmed = name.trim();
+  return trimmed === '近期会话' || trimmed === 'Recent Sessions';
+}
+
 /** 判定一条任务或普通会话是否命中某智能规则列。 */
-export function matchesColumnRule(rule: BoardColumnRule, candidate: RuleCandidate): boolean {
+export function matchesColumnRule(rule: BoardColumnRule, candidate: RuleCandidate, nowMs = Date.now()): boolean {
   const allowedKinds: Array<'task' | 'session'> = rule.entityKinds?.length ? rule.entityKinds : ['task', 'session'];
   if (!allowedKinds.includes(candidate.entityKind)) return false;
 
@@ -114,6 +255,13 @@ export function matchesColumnRule(rule: BoardColumnRule, candidate: RuleCandidat
   const session = candidate.session;
   const archived = Boolean(task?.archivedAt || session?.archivedAt);
   if (archived && !rule.includeArchived) return false;
+
+  if (rule.updatedWithinHours !== undefined && rule.updatedWithinHours > 0) {
+    const activityTs = resolveCandidateActivityTimestamp(candidate);
+    const parsedTs = activityTs ? Date.parse(activityTs) : Number.NaN;
+    if (!Number.isFinite(parsedTs)) return false;
+    if (nowMs - parsedTs > rule.updatedWithinHours * 3_600_000) return false;
+  }
 
   if (rule.agentIds?.length) {
     const agentId = task?.agentId ?? session?.agentId;

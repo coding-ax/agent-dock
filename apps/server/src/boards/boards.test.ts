@@ -5,6 +5,11 @@ import type { RepositoryBundle } from '@agent-dock/agent-dock-shared';
 import { buildApp } from '../app.js';
 import { AssistantService } from '../assistant/service.js';
 import { BoardService } from './service.js';
+import {
+  DEFAULT_RECENT_DONE_RULE,
+  LEGACY_RECENT_DONE_RULE,
+  matchesColumnRule
+} from './rules.js';
 import { runNotifyChannelCommandSet } from '../notifications/cli.js';
 
 const cleanups: Array<() => Promise<void> | void> = [];
@@ -93,7 +98,8 @@ describe('BoardService & /api/boards', () => {
     expect(res.statusCode).toBe(200);
     const hydrated = res.json();
     expect(hydrated.board.name).toBe('运行状态');
-    expect(hydrated.columns.map((c: { name: string }) => c.name)).toEqual(['需要你', '进行中', '待验收', '近期完成']);
+    expect(hydrated.columns.map((c: { name: string }) => c.name)).toEqual(['需要你', '进行中', '待验收', '近期完成', '近期会话']);
+    expect(hydrated.columns.find((c: { name: string }) => c.name === '近期会话')?.collapsed).toBe(true);
 
     const needsCol = hydrated.columns.find((c: { name: string }) => c.name === '需要你');
     const runningCol = hydrated.columns.find((c: { name: string }) => c.name === '进行中');
@@ -212,5 +218,402 @@ describe('BoardService & /api/boards', () => {
       if (prev === undefined) delete process.env.agentdock_session_id;
       else process.env.agentdock_session_id = prev;
     }
+  });
+
+  it('evaluates updatedWithinHours using documented timestamp semantics and preserves legacy behavior when omitted or 0 (#65)', () => {
+    const baseNow = Date.parse('2026-12-07T12:00:00.000Z');
+    const hoursAgo = (h: number) => new Date(baseNow - h * 3_600_000).toISOString();
+
+    const oldSessionWithRecentUpdate = {
+      id: 'ses_old_msg',
+      agentId: 'mock',
+      state: 'completed' as const,
+      cwd: '/repo',
+      runId: 'r1',
+      lastMessageAt: hoursAgo(30),
+      createdAt: hoursAgo(40),
+      updatedAt: hoursAgo(1) // Ordinary session uses lastMessageAt ?? updatedAt
+    };
+    const recentSessionFallbackUpdated = {
+      id: 'ses_recent_upd',
+      agentId: 'mock',
+      state: 'idle' as const,
+      cwd: '/repo',
+      runId: 'r2',
+      createdAt: hoursAgo(40),
+      updatedAt: hoursAgo(5)
+    };
+    const closedTaskOldClose = {
+      id: 'atask_old_close',
+      title: '旧完成便签',
+      notes: '',
+      doneWhen: ['done'],
+      state: 'closed' as const,
+      round: 1,
+      plan: false,
+      outcome: 'accepted' as const,
+      createdAt: hoursAgo(50),
+      closedAt: hoursAgo(48),
+      updatedAt: hoursAgo(2) // Closed task uses closedAt ?? updatedAt
+    };
+    const activeTaskWithRecentSession = {
+      id: 'atask_active',
+      title: '活跃便签',
+      notes: '',
+      doneWhen: ['done'],
+      state: 'running' as const,
+      round: 1,
+      plan: false,
+      sessionId: 'ses_recent_upd',
+      createdAt: hoursAgo(50),
+      updatedAt: hoursAgo(36)
+    };
+
+    const sessionRule24h = { entityKinds: ['session' as const], sessionStates: ['completed' as const, 'idle' as const], updatedWithinHours: 24 };
+    expect(matchesColumnRule(sessionRule24h, { entityKind: 'session', session: oldSessionWithRecentUpdate }, baseNow)).toBe(false);
+    expect(matchesColumnRule(sessionRule24h, { entityKind: 'session', session: recentSessionFallbackUpdated }, baseNow)).toBe(true);
+    // Missing or 0 preserves unbounded behavior
+    expect(matchesColumnRule({ entityKinds: ['session'], sessionStates: ['completed'] }, { entityKind: 'session', session: oldSessionWithRecentUpdate }, baseNow)).toBe(true);
+    expect(matchesColumnRule({ entityKinds: ['session'], sessionStates: ['completed'], updatedWithinHours: 0 }, { entityKind: 'session', session: oldSessionWithRecentUpdate }, baseNow)).toBe(true);
+
+    const closedTaskRule24h = { entityKinds: ['task' as const], taskStates: ['closed' as const], updatedWithinHours: 24 };
+    expect(matchesColumnRule(closedTaskRule24h, { entityKind: 'task', task: closedTaskOldClose }, baseNow)).toBe(false);
+    expect(matchesColumnRule({ ...closedTaskRule24h, updatedWithinHours: 72 }, { entityKind: 'task', task: closedTaskOldClose }, baseNow)).toBe(true);
+
+    // Non-closed task checks max(task.updatedAt, session.updatedAt)
+    const activeTaskRule24h = { entityKinds: ['task' as const], taskStates: ['running' as const], updatedWithinHours: 24 };
+    expect(matchesColumnRule(activeTaskRule24h, { entityKind: 'task', task: activeTaskWithRecentSession }, baseNow)).toBe(false);
+    expect(matchesColumnRule(activeTaskRule24h, { entityKind: 'task', task: activeTaskWithRecentSession, session: recentSessionFallbackUpdated }, baseNow)).toBe(true);
+  });
+
+  it('rejects invalid updatedWithinHours values on column create, update, and board import (#65)', async () => {
+    const { app } = await setupBoardApp();
+    const defaultRes = await app.inject({ method: 'GET', url: '/api/boards/default' });
+    const defaultBoard = defaultRes.json();
+    const firstColId = defaultBoard.columns[0].id;
+
+    for (const badVal of [-1, -0.1, '24', null, true]) {
+      const addRes = await app.inject({
+        method: 'POST',
+        url: `/api/boards/${defaultBoard.board.id}/columns`,
+        payload: { name: '非法时效列', rule: { entityKinds: ['session'], updatedWithinHours: badVal } }
+      });
+      expect(addRes.statusCode).toBe(400);
+      expect(addRes.json().error.message).toContain('updatedWithinHours');
+
+      const patchRes = await app.inject({
+        method: 'PATCH',
+        url: `/api/boards/columns/${firstColId}`,
+        payload: { rule: { entityKinds: ['session'], updatedWithinHours: badVal } }
+      });
+      expect(patchRes.statusCode).toBe(400);
+      expect(patchRes.json().error.message).toContain('updatedWithinHours');
+    }
+
+    const importRes = await app.inject({
+      method: 'POST',
+      url: '/api/boards/import',
+      payload: {
+        template: {
+          version: 1,
+          name: '非法导入',
+          viewMode: 'lanes',
+          density: 'compact',
+          columns: [{ name: '列A', color: 'zinc', rule: { entityKinds: ['session'], updatedWithinHours: -5 } }]
+        }
+      }
+    });
+    expect(importRes.statusCode).toBe(400);
+    expect(importRes.json().error.message).toContain('updatedWithinHours');
+
+    // Valid values (0 and positive) are accepted
+    const okRes = await app.inject({
+      method: 'POST',
+      url: `/api/boards/${defaultBoard.board.id}/columns`,
+      payload: { name: '合法时效列', rule: { entityKinds: ['session'], updatedWithinHours: 48, maxItems: 5 } }
+    });
+    expect(okRes.statusCode).toBe(201);
+    expect(okRes.json().column.rule.updatedWithinHours).toBe(48);
+  });
+
+  it('keeps Recent Done focused on closed tasks under crowded/old sessions and enforces mixed cap + recency (#65)', async () => {
+    const { repos, assistant, app } = await setupBoardApp();
+    const nowMs = Date.now();
+    const isoAgo = (hours: number) => new Date(nowMs - hours * 3_600_000).toISOString();
+    const cwd = process.cwd();
+
+    await repos.sessions.save({
+      id: 'ses_main_crowded',
+      agentId: 'mock',
+      state: 'idle',
+      cwd,
+      runId: 'run_main_crowded',
+      source: 'assistant-main',
+      createdAt: isoAgo(1),
+      updatedAt: isoAgo(1)
+    });
+    await assistant.setMainSession('ses_main_crowded');
+
+    // 40 old ordinary sessions spread over 3..60 days ago + 18 recent ordinary sessions within 24h
+    for (let i = 0; i < 40; i += 1) {
+      const ts = isoAgo(36 + i * 30);
+      await repos.sessions.save({
+        id: `ses_old_${i}`,
+        agentId: 'mock',
+        state: i % 2 === 0 ? 'completed' : 'idle',
+        cwd,
+        runId: `run_old_${i}`,
+        lastMessageAt: ts,
+        createdAt: ts,
+        updatedAt: ts
+      });
+    }
+    for (let i = 0; i < 18; i += 1) {
+      const ts = isoAgo(0.5 + i);
+      await repos.sessions.save({
+        id: `ses_recent_${i}`,
+        agentId: 'mock',
+        state: 'completed',
+        cwd,
+        runId: `run_recent_${i}`,
+        lastMessageAt: ts,
+        createdAt: ts,
+        updatedAt: ts
+      });
+    }
+
+    // Create 3 closed assistant tasks
+    const closedTaskIds: string[] = [];
+    for (let i = 0; i < 3; i += 1) {
+      const task = assistant.planTask({ title: `已完成便签 ${i + 1}`, doneWhen: ['验收通过'], cwd });
+      await assistant.cancelTask(task.id, '测试闭环');
+      closedTaskIds.push(task.id);
+    }
+
+    const res = await app.inject({ method: 'GET', url: '/api/boards/default' });
+    expect(res.statusCode).toBe(200);
+    const hydrated = res.json();
+
+    const recentDone = hydrated.columns.find((c: { name: string }) => c.name === '近期完成');
+    const recentSessions = hydrated.columns.find((c: { name: string }) => c.name === '近期会话');
+    expect(recentDone).toBeTruthy();
+    expect(recentSessions).toBeTruthy();
+    expect(recentSessions.collapsed).toBe(true);
+
+    // Recent Done shows all 3 closed tasks and ZERO ordinary sessions
+    expect(recentDone.items.every((i: { entityKind: string }) => i.entityKind === 'task')).toBe(true);
+    expect(recentDone.items.map((i: { entityId: string }) => i.entityId).sort()).toEqual([...closedTaskIds].sort());
+
+    // Recent Sessions excludes all >24h old sessions and caps at 12
+    expect(recentSessions.items).toHaveLength(12);
+    expect(recentSessions.items.every((i: { entityId: string }) => i.entityId.startsWith('ses_recent_'))).toBe(true);
+
+    // Also verify a custom mixed task+session column respects both updatedWithinHours and maxItems
+    const mixedBoardRes = await app.inject({
+      method: 'POST',
+      url: '/api/boards',
+      payload: { name: '混合测试看板', template: 'blank' }
+    });
+    const mixedBoardId = mixedBoardRes.json().board.id;
+    const mixedColRes = await app.inject({
+      method: 'POST',
+      url: `/api/boards/${mixedBoardId}/columns`,
+      payload: {
+        name: '混合近期',
+        rule: {
+          entityKinds: ['task', 'session'],
+          taskStates: ['closed'],
+          sessionStates: ['completed', 'idle'],
+          updatedWithinHours: 24,
+          maxItems: 5
+        }
+      }
+    });
+    expect(mixedColRes.statusCode).toBe(201);
+    const mixedCol = mixedColRes.json().board.columns.find((c: { name: string }) => c.name === '混合近期');
+    expect(mixedCol.items).toHaveLength(5);
+    expect(mixedCol.items.every((i: { entityId: string }) => !i.entityId.startsWith('ses_old_'))).toBe(true);
+  });
+
+  it('idempotently migrates uncustomized legacy default columns while leaving customized rules and manual overrides intact (#65)', async () => {
+    const repos: RepositoryBundle = createRepositories(':memory:');
+    const runtime = new AgentDockRuntime(repos, { acpxCommand: 'true' });
+    await runtime.initialize([{
+      id: 'mock',
+      name: 'Mock Agent',
+      command: 'node',
+      args: ['-e', 'process.exit(0)'],
+      protocol: 'jsonl',
+      env: {},
+      permissionMode: 'full-trust',
+      timeout: 60,
+      capabilities: { pause: false, resume: true },
+      builtin: false
+    }]);
+    cleanups.push(async () => {
+      await runtime.shutdown();
+      repos.close();
+    });
+
+    const stamp = '2026-11-01T00:00:00.000Z';
+    // Seed a legacy default board with old Recent Done rule + a custom column + a manual override card
+    repos.boards.saveBoard({
+      id: 'brd_status_default',
+      name: '运行状态',
+      description: '',
+      icon: 'activity',
+      isDefault: true,
+      viewMode: 'lanes',
+      density: 'compact',
+      filter: {},
+      revision: 3,
+      createdAt: stamp,
+      updatedAt: stamp,
+      archivedAt: null
+    });
+    repos.boards.saveColumn({
+      id: 'bcol_legacy_done',
+      boardId: 'brd_status_default',
+      name: '近期完成',
+      color: 'emerald',
+      position: 'a0',
+      collapsed: false,
+      wipLimit: null,
+      rule: { ...LEGACY_RECENT_DONE_RULE },
+      onDropAction: 'none',
+      createdAt: stamp,
+      updatedAt: stamp
+    });
+    repos.boards.saveColumn({
+      id: 'bcol_custom_manual',
+      boardId: 'brd_status_default',
+      name: '我的盯盘',
+      color: 'amber',
+      position: 'a1',
+      collapsed: false,
+      wipLimit: null,
+      rule: null,
+      onDropAction: 'none',
+      createdAt: stamp,
+      updatedAt: stamp
+    });
+    repos.boards.saveItem({
+      id: 'bitem_manual_1',
+      boardId: 'brd_status_default',
+      columnId: 'bcol_legacy_done',
+      entityKind: 'note',
+      entityId: 'bnote_keep',
+      position: 'a0',
+      pinned: true,
+      manualOverride: true,
+      tags: ['keep'],
+      userNote: '手动固定卡片不能丢',
+      kittenNote: null,
+      kittenNoteAt: null,
+      addedBy: 'web',
+      createdAt: stamp,
+      updatedAt: stamp
+    });
+
+    // Seed a second board where the user customized Recent Done rule (maxItems: 50)
+    repos.boards.saveBoard({
+      id: 'brd_customized',
+      name: '自定义状态板',
+      description: '',
+      icon: null,
+      isDefault: false,
+      viewMode: 'lanes',
+      density: 'compact',
+      filter: {},
+      revision: 1,
+      createdAt: stamp,
+      updatedAt: stamp,
+      archivedAt: null
+    });
+    const customRule = { ...LEGACY_RECENT_DONE_RULE, maxItems: 50 };
+    repos.boards.saveColumn({
+      id: 'bcol_custom_done',
+      boardId: 'brd_customized',
+      name: '近期完成',
+      color: 'emerald',
+      position: 'a0',
+      collapsed: false,
+      wipLimit: null,
+      rule: customRule,
+      onDropAction: 'none',
+      createdAt: stamp,
+      updatedAt: stamp
+    });
+
+    const boards1 = new BoardService({ repos, runtime, throttleMs: 20 });
+    boards1.start();
+    boards1.close();
+
+    // Default board migrated: Recent Done rule updated, collapsed Recent Sessions inserted right after it, custom column & manual card intact
+    const migratedCols = repos.boards.listColumns('brd_status_default');
+    expect(migratedCols.map(c => c.name)).toEqual(['近期完成', '近期会话', '我的盯盘']);
+    expect(migratedCols[0]!.id).toBe('bcol_legacy_done');
+    expect(migratedCols[0]!.rule).toEqual(DEFAULT_RECENT_DONE_RULE);
+    expect(migratedCols[1]!.collapsed).toBe(true);
+    expect(migratedCols[1]!.rule?.updatedWithinHours).toBe(24);
+    expect(migratedCols[2]!.id).toBe('bcol_custom_manual');
+    expect(repos.boards.getItem('bitem_manual_1')?.manualOverride).toBe(true);
+
+    // Customized board was NOT touched
+    const customBoardCols = repos.boards.listColumns('brd_customized');
+    expect(customBoardCols).toHaveLength(1);
+    expect(customBoardCols[0]!.rule).toEqual(customRule);
+
+    // Simulate user deleting Recent Sessions and restarting daemon -> migration is strictly idempotent (does NOT re-add it)
+    repos.boards.deleteColumn(migratedCols[1]!.id);
+    const boards2 = new BoardService({ repos, runtime, throttleMs: 20 });
+    boards2.start();
+    boards2.close();
+    expect(repos.boards.listColumns('brd_status_default').map(c => c.name)).toEqual(['近期完成', '我的盯盘']);
+  });
+
+  it('shows identical sanitized titles across session list and board with customTitle > agentTitle > prompt precedence (#65)', async () => {
+    const { repos, app } = await setupBoardApp();
+    const nowIso = new Date().toISOString();
+    const cwd = process.cwd();
+    const noisyPrompt = [
+      '[AgentDock 用户询问卡片协议]',
+      '仅在需要拍板时输出 XML。',
+      '<agentdock-ask-user-question id="x"><question id="q1"><prompt>选</prompt></question></agentdock-ask-user-question>',
+      '',
+      '修复看板卡片标题显示协议前缀的问题'
+    ].join('\n');
+
+    await repos.sessions.save({ id: 'ses_prompt_only', agentId: 'mock', state: 'completed', cwd, runId: 'r1', lastMessageAt: nowIso, createdAt: nowIso, updatedAt: nowIso });
+    await repos.tasks.save({ id: 'tsk_p1', sessionId: 'ses_prompt_only', prompt: noisyPrompt, status: 'completed', createdAt: nowIso, updatedAt: nowIso });
+
+    await repos.sessions.save({ id: 'ses_agent_title', agentId: 'mock', state: 'completed', cwd, runId: 'r2', lastMessageAt: nowIso, createdAt: nowIso, updatedAt: nowIso });
+    await repos.tasks.save({ id: 'tsk_p2', sessionId: 'ses_agent_title', prompt: noisyPrompt, status: 'completed', createdAt: nowIso, updatedAt: nowIso });
+    await repos.sessions.saveTitles('ses_agent_title', { agentTitle: '[AgentDock] Agent 保留原标题' });
+
+    await repos.sessions.save({ id: 'ses_custom_title', agentId: 'mock', state: 'completed', cwd, runId: 'r3', lastMessageAt: nowIso, createdAt: nowIso, updatedAt: nowIso });
+    await repos.tasks.save({ id: 'tsk_p3', sessionId: 'ses_custom_title', prompt: noisyPrompt, status: 'completed', createdAt: nowIso, updatedAt: nowIso });
+    await repos.sessions.saveTitles('ses_custom_title', { customTitle: '[custom] 用户显式命名', agentTitle: 'Agent 名' });
+
+    const sessionsRes = await app.inject({ method: 'GET', url: '/api/sessions' });
+    expect(sessionsRes.statusCode).toBe(200);
+    const sessionsBody = sessionsRes.json();
+    const sessionsList = (Array.isArray(sessionsBody) ? sessionsBody : sessionsBody.sessions) as Array<{ id: string; title?: string }>;
+    const titleBySession = new Map(sessionsList.map(s => [s.id, s.title]));
+
+    const boardRes = await app.inject({ method: 'GET', url: '/api/boards/default' });
+    const recentSessionsCol = boardRes.json().columns.find((c: { name: string }) => c.name === '近期会话');
+    const titleByBoard = new Map(
+      recentSessionsCol.items.map((item: { entityId: string; live: { title: string } }) => [item.entityId, item.live.title])
+    );
+
+    expect(titleBySession.get('ses_prompt_only')).toBe('修复看板卡片标题显示协议前缀的问题');
+    expect(titleByBoard.get('ses_prompt_only')).toBe('修复看板卡片标题显示协议前缀的问题');
+
+    expect(titleBySession.get('ses_agent_title')).toBe('[AgentDock] Agent 保留原标题');
+    expect(titleByBoard.get('ses_agent_title')).toBe('[AgentDock] Agent 保留原标题');
+
+    expect(titleBySession.get('ses_custom_title')).toBe('[custom] 用户显式命名');
+    expect(titleByBoard.get('ses_custom_title')).toBe('[custom] 用户显式命名');
   });
 });

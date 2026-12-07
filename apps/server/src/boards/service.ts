@@ -1,4 +1,4 @@
-import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
+import { resolveSessionDisplayTitle, type AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import {
   boardColumnColors,
   boardDensities,
@@ -38,11 +38,19 @@ import { BoardLiveHub } from './live-hub.js';
 import {
   buildProjectTemplateColumns,
   DEFAULT_BLANK_COLUMNS,
+  DEFAULT_RECENT_DONE_RULE,
+  DEFAULT_RECENT_SESSIONS_COLUMN,
   DEFAULT_STATUS_COLUMNS,
   isInternalSession,
+  isLegacyRecentDoneColumnName,
+  isLegacyRecentDoneRule,
+  isRecentSessionsColumnName,
+  isSameColumnRule,
   matchesColumnRule,
   parseVirtualItemId,
+  resolveCandidateActivityTimestamp,
   sessionStateFallbackActivity,
+  validateColumnRule,
   virtualItemId,
   type ColumnSeedSpec
 } from './rules.js';
@@ -225,6 +233,7 @@ export class BoardService {
   private readonly repos: RepositoryBundle;
   private readonly runtime: AgentDockRuntime;
   private readonly assistant?: AssistantService;
+  private migratedLegacyDefaults = false;
 
   constructor(options: BoardServiceOptions) {
     this.repos = options.repos;
@@ -242,10 +251,16 @@ export class BoardService {
     this.hub.close();
   }
 
-  /** 首次启动幂等初始化开箱默认「运行状态」看板。 */
+  /** 首次启动幂等初始化开箱默认「运行状态」看板，并对存量未定制的旧默认列做一次幂等迁移。 */
   ensureDefaultBoard(): BoardRecord {
     const existing = this.repos.boards.getDefaultBoard();
-    if (existing) return existing;
+    if (existing) {
+      if (!this.migratedLegacyDefaults) {
+        this.migratedLegacyDefaults = true;
+        this.migrateLegacyDefaultColumns();
+      }
+      return existing;
+    }
     const stamp = now();
     const board: BoardRecord = {
       id: 'brd_status_default',
@@ -265,7 +280,77 @@ export class BoardService {
       this.repos.boards.saveBoard(board);
       this.seedColumns(board.id, DEFAULT_STATUS_COLUMNS, stamp);
     });
+    this.migratedLegacyDefaults = true;
     return board;
+  }
+
+  /**
+   * 存量默认列幂等迁移（#65）：
+   * 仅更新名称仍为「近期完成 / Recent Done」且持久化规则完全等于旧版默认规则的内置列；
+   * 为该看板补齐一列默认折叠的「近期会话」（若尚未存在）。
+   * 用户自定义的规则、自定义列、以及手动覆盖卡片均保持原样不动。
+   */
+  migrateLegacyDefaultColumns(): number {
+    const boards = this.repos.boards.listBoards(true);
+    let migratedBoards = 0;
+    const stamp = now();
+
+    this.repos.boards.transaction(() => {
+      for (const board of boards) {
+        const columns = this.repos.boards.listColumns(board.id);
+        const legacyCols = columns.filter(
+          col => isLegacyRecentDoneColumnName(col.name) && isLegacyRecentDoneRule(col.rule)
+        );
+        if (!legacyCols.length) continue;
+
+        let workingCols = [...columns];
+        for (const col of legacyCols) {
+          const updatedCol: BoardColumnRecord = {
+            ...col,
+            rule: {
+              ...DEFAULT_RECENT_DONE_RULE,
+              entityKinds: [...DEFAULT_RECENT_DONE_RULE.entityKinds!],
+              taskStates: [...DEFAULT_RECENT_DONE_RULE.taskStates!]
+            },
+            updatedAt: stamp
+          };
+          this.repos.boards.saveColumn(updatedCol);
+          workingCols = workingCols.map(c => (c.id === updatedCol.id ? updatedCol : c));
+        }
+
+        const hasRecentSessions = workingCols.some(
+          col => isRecentSessionsColumnName(col.name) || isSameColumnRule(col.rule, DEFAULT_RECENT_SESSIONS_COLUMN.rule ?? null)
+        );
+        if (!hasRecentSessions) {
+          const anchor = legacyCols.at(-1)!;
+          const position = computePositionBetween(workingCols, { afterId: anchor.id, placement: 'bottom' });
+          const recentSessionsCol: BoardColumnRecord = {
+            id: makeId('bcol'),
+            boardId: board.id,
+            name: DEFAULT_RECENT_SESSIONS_COLUMN.name,
+            color: DEFAULT_RECENT_SESSIONS_COLUMN.color,
+            position,
+            collapsed: DEFAULT_RECENT_SESSIONS_COLUMN.collapsed === true,
+            wipLimit: DEFAULT_RECENT_SESSIONS_COLUMN.wipLimit ?? null,
+            rule: DEFAULT_RECENT_SESSIONS_COLUMN.rule
+              ? {
+                  ...DEFAULT_RECENT_SESSIONS_COLUMN.rule,
+                  ...(DEFAULT_RECENT_SESSIONS_COLUMN.rule.entityKinds ? { entityKinds: [...DEFAULT_RECENT_SESSIONS_COLUMN.rule.entityKinds] } : {}),
+                  ...(DEFAULT_RECENT_SESSIONS_COLUMN.rule.sessionStates ? { sessionStates: [...DEFAULT_RECENT_SESSIONS_COLUMN.rule.sessionStates] } : {})
+                }
+              : null,
+            onDropAction: DEFAULT_RECENT_SESSIONS_COLUMN.onDropAction ?? 'none',
+            createdAt: stamp,
+            updatedAt: stamp
+          };
+          this.repos.boards.saveColumn(recentSessionsCol);
+        }
+
+        migratedBoards += 1;
+      }
+    });
+
+    return migratedBoards;
   }
 
   private seedColumns(boardId: string, specs: readonly ColumnSeedSpec[], stamp = now()): BoardColumnRecord[] {
@@ -442,6 +527,7 @@ export class BoardService {
     if (!name) throw bad('列名称不能为空');
     const color = assertColor(input.color);
     const onDropAction = assertDropAction(input.onDropAction);
+    const rule = validateColumnRule(input.rule);
     const columns = this.repos.boards.listColumns(board.id);
     const position = computePositionBetween(columns, {
       beforeId: input.beforeColumnId,
@@ -457,7 +543,7 @@ export class BoardService {
       position,
       collapsed: input.collapsed === true,
       wipLimit: input.wipLimit === undefined ? null : (input.wipLimit !== null && input.wipLimit > 0 ? Math.floor(input.wipLimit) : null),
-      rule: input.rule ?? null,
+      rule,
       onDropAction,
       createdAt: stamp,
       updatedAt: stamp
@@ -473,13 +559,14 @@ export class BoardService {
   async updateColumn(columnId: string, input: UpdateColumnInput): Promise<{ column: BoardColumnRecord; board: HydratedBoard }> {
     const existing = this.repos.boards.getColumn(columnId);
     if (!existing) throw notFound('COLUMN_NOT_FOUND', `列不存在：${columnId}`);
+    const nextRule = input.rule !== undefined ? validateColumnRule(input.rule) : undefined;
     const updated: BoardColumnRecord = {
       ...existing,
       ...(input.name !== undefined ? { name: input.name.trim().slice(0, 36) || existing.name } : {}),
       ...(input.color !== undefined ? { color: assertColor(input.color) } : {}),
       ...(input.collapsed !== undefined ? { collapsed: Boolean(input.collapsed) } : {}),
       ...(input.wipLimit !== undefined ? { wipLimit: input.wipLimit !== null && input.wipLimit > 0 ? Math.floor(input.wipLimit) : null } : {}),
-      ...(input.rule !== undefined ? { rule: input.rule } : {}),
+      ...(nextRule !== undefined ? { rule: nextRule } : {}),
       ...(input.onDropAction !== undefined ? { onDropAction: assertDropAction(input.onDropAction) } : {}),
       updatedAt: now()
     };
@@ -862,7 +949,7 @@ export class BoardService {
       color: assertColor(col?.color),
       collapsed: col?.collapsed === true,
       wipLimit: typeof col?.wipLimit === 'number' && col.wipLimit > 0 ? Math.floor(col.wipLimit) : null,
-      rule: col?.rule ?? null,
+      rule: validateColumnRule(col?.rule),
       onDropAction: assertDropAction(col?.onDropAction)
     }));
 
@@ -1062,7 +1149,7 @@ export class BoardService {
           ...(task.runStartedAt ? { runStartedAt: task.runStartedAt } : {}),
           ...(task.completedAt ? { completedAt: task.completedAt } : {}),
           ...(task.activeMs !== undefined ? { activeMs: task.activeMs } : {}),
-          updatedAt: session && session.updatedAt > task.updatedAt ? session.updatedAt : task.updatedAt,
+          updatedAt: resolveCandidateActivityTimestamp({ entityKind: 'task', task, session }) ?? task.updatedAt,
           doneWhenTotal: task.doneWhen.length,
           doneWhenMet,
           ...(review?.note ? { latestReviewNote: review.note } : {}),
@@ -1077,7 +1164,7 @@ export class BoardService {
       const visualState = resolveSessionVisualState(session);
       const activity = liveSnap?.activity ?? sessionStateFallbackActivity(session.state, session.error);
       return {
-        title: session.title?.trim() || session.customTitle?.trim() || session.agentTitle?.trim() || `${agentNames.get(session.agentId) ?? session.agentId} 会话`,
+        title: resolveSessionDisplayTitle(session, { agentName: agentNames.get(session.agentId) }),
         visualState,
         sessionId: session.id,
         sessionState: session.state,
@@ -1120,6 +1207,7 @@ export class BoardService {
     // 第二步：为带智能规则的列自动收入未手动覆盖的候选便签与普通会话。
     const ruleColumns = columns.filter(col => Boolean(col.rule));
     if (ruleColumns.length) {
+      const hydrationNowMs = Date.now();
       const candidates: Array<{
         entityKind: 'task' | 'session';
         entityId: string;
@@ -1136,7 +1224,7 @@ export class BoardService {
           entityId: task.id,
           task,
           session,
-          sortKey: session && session.updatedAt > task.updatedAt ? session.updatedAt : task.updatedAt
+          sortKey: resolveCandidateActivityTimestamp({ entityKind: 'task', task, session }) ?? task.updatedAt
         });
       }
 
@@ -1149,7 +1237,7 @@ export class BoardService {
           entityKind: 'session',
           entityId: session.id,
           session,
-          sortKey: session.lastMessageAt ?? session.updatedAt
+          sortKey: resolveCandidateActivityTimestamp({ entityKind: 'session', session }) ?? session.updatedAt
         });
       }
 
@@ -1161,7 +1249,7 @@ export class BoardService {
         const entityKey = `${candidate.entityKind}:${candidate.entityId}`;
         if (placedEntities.has(entityKey)) continue;
         for (const col of ruleColumns) {
-          if (!col.rule || !matchesColumnRule(col.rule, candidate)) continue;
+          if (!col.rule || !matchesColumnRule(col.rule, candidate, hydrationNowMs)) continue;
           const count = ruleAddedCount.get(col.id) ?? 0;
           if (col.rule.maxItems && count >= col.rule.maxItems) continue;
           const live = buildLiveDigest(candidate.entityKind, candidate.entityId);

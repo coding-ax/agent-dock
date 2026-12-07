@@ -32,7 +32,7 @@ import { AiFieldHeader, AiTextAssistControl, useAiFlash } from '../AiTextAssist'
 import { ExitGate } from '../ExitGate';
 import { SlidingSegmented } from '../ui-controls';
 import { sessionLabel } from '../session-groups';
-import { getBoardColumnColorOptions, localizeBoardColumnName, RULE_PRESETS } from './board-utils';
+import { getBoardColumnColorOptions, localizeBoardColumnName, matchColumnRulePreset, RULE_PRESETS } from './board-utils';
 import { useBi, useLocale } from '../i18n';
 
 /* ---------- 新建 / 导入看板弹窗 ---------- */
@@ -380,6 +380,7 @@ export function ColumnEditorModal({
   const [wipText, setWipText] = useState('');
   const [presetId, setPresetId] = useState('manual');
   const [cwdFilter, setCwdFilter] = useState('');
+  const [updatedWithinHoursText, setUpdatedWithinHoursText] = useState('');
   const [onDropAction, setOnDropAction] = useState<BoardDropAction>('none');
 
   useEffect(() => {
@@ -390,22 +391,15 @@ export function ColumnEditorModal({
       setWipText(editing.wipLimit ? String(editing.wipLimit) : '');
       setOnDropAction(editing.onDropAction);
       setCwdFilter(editing.rule?.cwdContains ?? '');
-      if (!editing.rule) {
-        setPresetId('manual');
-      } else if (editing.rule.cwdContains && !editing.rule.taskStates?.length) {
-        setPresetId('cwd');
-      } else {
-        const matched = RULE_PRESETS.find(
-          p => p.rule && JSON.stringify(p.rule.taskStates ?? []) === JSON.stringify(editing.rule?.taskStates ?? [])
-        );
-        setPresetId(matched?.id ?? 'custom');
-      }
+      setUpdatedWithinHoursText(editing.rule?.updatedWithinHours ? String(editing.rule.updatedWithinHours) : '');
+      setPresetId(matchColumnRulePreset(editing.rule));
     } else {
       setName('');
       setColor('blue');
       setWipText('');
       setPresetId('manual');
       setCwdFilter('');
+      setUpdatedWithinHoursText('');
       setOnDropAction('none');
     }
   }, [open, editing]);
@@ -414,16 +408,27 @@ export function ColumnEditorModal({
     if (e.key === 'Escape') onClose();
   }, { target: () => window, enable: open });
 
+  const trimmedRecency = updatedWithinHoursText.trim();
+  const parsedRecency = trimmedRecency ? Number(trimmedRecency) : undefined;
+  const recencyInvalid = presetId !== 'manual' && trimmedRecency !== '' && (!Number.isFinite(parsedRecency) || (parsedRecency ?? -1) < 0);
+
   const submit = () => {
-    if (!name.trim() || busy) return;
+    if (!name.trim() || busy || recencyInvalid) return;
     let rule: BoardColumnRule | null = null;
     if (presetId === 'cwd') {
       rule = cwdFilter.trim() ? { entityKinds: ['task', 'session'], cwdContains: cwdFilter.trim() } : null;
     } else if (presetId === 'custom' && editing?.rule) {
-      rule = editing.rule;
+      rule = { ...editing.rule };
     } else {
       const preset = RULE_PRESETS.find(p => p.id === presetId);
-      rule = preset?.rule ?? null;
+      rule = preset?.rule ? { ...preset.rule } : null;
+    }
+    if (rule) {
+      if (parsedRecency !== undefined && parsedRecency > 0) {
+        rule.updatedWithinHours = parsedRecency;
+      } else {
+        delete rule.updatedWithinHours;
+      }
     }
     const wipNum = Number(wipText);
     const wipLimit = wipText.trim() && Number.isFinite(wipNum) && wipNum > 0 ? Math.floor(wipNum) : null;
@@ -501,6 +506,7 @@ export function ColumnEditorModal({
                     type="button"
                     onClick={() => {
                       setPresetId(preset.id);
+                      setUpdatedWithinHoursText(preset.rule?.updatedWithinHours ? String(preset.rule.updatedWithinHours) : '');
                       if (!editing && !name.trim() && preset.id !== 'manual') setName(preset.label.split('（')[0]!);
                       if (!editing) setColor(preset.color);
                     }}
@@ -542,6 +548,33 @@ export function ColumnEditorModal({
                   className="ui-field h-8 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-[12px] text-zinc-800"
                 />
               )}
+              {presetId === 'custom' && (
+                <div className="rounded-lg border border-blue-200 bg-blue-50/60 px-3 py-2 text-[11.5px] text-blue-700">
+                  {L("当前列使用自定义规则，保存时将保留原有过滤条件。", "This column uses a custom rule; existing filters will be preserved.")}
+                </div>
+              )}
+              {presetId !== 'manual' && (
+                <div className="pt-1">
+                  <label htmlFor="column-rule-recency-hours" className="block text-[12px] font-medium text-zinc-600">
+                    {L("时效窗口（小时，可选）", "Recency Window (hours, optional)")}
+                  </label>
+                  <input
+                    id="column-rule-recency-hours"
+                    type="number"
+                    min={0}
+                    step="any"
+                    value={updatedWithinHoursText}
+                    onChange={e => setUpdatedWithinHoursText(e.target.value)}
+                    placeholder={L("留空或 0 表示不限制时效", "Blank or 0 for unlimited")}
+                    className="ui-field mt-1 h-8 w-full rounded-lg border border-zinc-200 bg-white px-3 text-[12.5px] text-zinc-900"
+                  />
+                  {recencyInvalid && (
+                    <p className="mt-1 text-[11.5px] text-red-600">
+                      {L("请输入非负数字（0 表示不限）", "Enter a non-negative number (0 for unlimited)")}
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           </div>
 
@@ -567,7 +600,7 @@ export function ColumnEditorModal({
           </button>
           <button
             type="button"
-            disabled={busy || !name.trim()}
+            disabled={busy || !name.trim() || recencyInvalid}
             onClick={submit}
             className="ui-press inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[12.5px] font-medium text-white hover:bg-zinc-700 disabled:opacity-45"
           >

@@ -7,6 +7,8 @@ import {
   describeColumnRule,
   filterBoardColumns,
   formatBoardElapsed,
+  localizeBoardColumnName,
+  matchColumnRulePreset,
   projectBasename,
   toMentionedCard
 } from './board-utils';
@@ -201,5 +203,27 @@ describe('board-utils & board-store', () => {
     const mid = nextClientMutationId();
     expect(useBoardStore.getState().consumeOwnMutation(mid)).toBe(true);
     expect(useBoardStore.getState().consumeOwnMutation(mid)).toBe(false);
+  });
+
+  it('localizes Recent Sessions, describes updatedWithinHours, and accurately matches rule presets (#65)', () => {
+    expect(localizeBoardColumnName('近期会话', 'en-US')).toBe('Recent Sessions');
+    expect(localizeBoardColumnName('近期会话', 'zh-CN')).toBe('近期会话');
+
+    const recentSessionsRule = {
+      entityKinds: ['session' as const],
+      sessionStates: ['completed' as const, 'idle' as const, 'stopped' as const, 'interrupted' as const],
+      updatedWithinHours: 24,
+      maxItems: 12
+    };
+    expect(describeColumnRule(recentSessionsRule, 'zh-CN')).toContain('最近24小时');
+    expect(describeColumnRule(recentSessionsRule, 'zh-CN')).toContain('最多12条');
+    expect(describeColumnRule(recentSessionsRule, 'en-US')).toContain('Last 24h');
+    expect(describeColumnRule(recentSessionsRule, 'en-US')).toContain('Max 12');
+
+    expect(matchColumnRulePreset(null)).toBe('manual');
+    expect(matchColumnRulePreset({ entityKinds: ['task'], taskStates: ['closed'], maxItems: 10 })).toBe('completed');
+    expect(matchColumnRulePreset(recentSessionsRule)).toBe('recent_sessions');
+    expect(matchColumnRulePreset({ entityKinds: ['task', 'session'], cwdContains: '/repo' })).toBe('cwd');
+    expect(matchColumnRulePreset({ entityKinds: ['session'], sessionStates: ['completed'], maxItems: 50 })).toBe('custom');
   });
 });

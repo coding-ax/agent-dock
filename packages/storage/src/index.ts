@@ -316,7 +316,9 @@ export function createRepositories(filename: string, options: { nativeFallback?:
     tasks: {
       async save(t) { db.insert(tasks).values(t).onConflictDoUpdate({ target: tasks.id, set: t }).run(); },
       async listBySession(sessionId) { return db.select().from(tasks).where(eq(tasks.sessionId, sessionId)).all() as TaskRecord[]; },
-      // 列表标题用：每个会话取创建时间最早的一条 task 的 prompt 前 512 字符（#26）。
+      // 列表标题用：每个会话优先取最早一条用户发起 task 的 prompt（跳过 injected/maintenance/handoff/recovery 等系统注入轮次，
+      // 仅当全部是系统轮次时退回最早一条）。普通 prompt 仍截前 512 字符控制堆占用（#26），
+      // 仅当开头疑似带控制/协议块（`[` 或 `<`）时放宽到 4096 字符，避免协议前缀把真实用户请求挤出截断窗口（#65）。
       // 走 tasks_session_created 索引 + 分批 SQLite 窗口函数，避免全表扫描与将数万行完整 prompt 拉入 JS 堆。
       async firstPromptBySessions(sessionIds) {
         const uniqueIds = [...new Set(sessionIds.filter(Boolean))];
@@ -330,8 +332,17 @@ export function createRepositories(filename: string, options: { nativeFallback?:
             `WITH ranked AS (
                SELECT
                  session_id,
-                 substr(prompt, 1, 512) AS prompt,
-                 ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY created_at ASC, id ASC) AS rn
+                 CASE
+                   WHEN ltrim(prompt) LIKE '[%' OR ltrim(prompt) LIKE '<%' THEN substr(prompt, 1, 4096)
+                   ELSE substr(prompt, 1, 512)
+                 END AS prompt,
+                 ROW_NUMBER() OVER (
+                   PARTITION BY session_id
+                   ORDER BY
+                     CASE WHEN origin IN ('injected', 'maintenance', 'handoff', 'recovery') THEN 1 ELSE 0 END ASC,
+                     created_at ASC,
+                     id ASC
+                 ) AS rn
                FROM tasks
                WHERE session_id IN (${placeholders})
              )
