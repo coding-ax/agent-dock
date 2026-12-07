@@ -138,6 +138,21 @@ describe('Antigravity 账号额度', () => {
     });
     expect(timedOut.status).toBe('unavailable');
     expect(timedOut.reason).toContain('超时');
+    expect(timedOut.cacheTtlMs).toBe(ANTIGRAVITY_CACHE_NEGATIVE_MS);
+
+    // 若 agy 已把完整 JSON 写到 stdout，仅在退出收尾阶段触发超时，优先恢复有效额度数据而非误报超时
+    const recoveredOnShutdownTimeout = await readAntigravityUsage(async () => {
+      const err = new Error('timeout during shutdown') as NodeJS.ErrnoException & { killed?: boolean; stdout?: string };
+      err.killed = true;
+      err.code = 'ETIMEDOUT';
+      err.stdout = JSON.stringify({
+        status: 'SUCCESS',
+        command: { data: { groups: [{ name: 'Gemini Models', buckets: [{ window: '5h', remaining_fraction: 0.72 }] }] } }
+      });
+      throw err;
+    });
+    expect(recoveredOnShutdownTimeout.status).toBe('available');
+    expect(recoveredOnShutdownTimeout.windows).toEqual([{ label: 'Gemini · 5 小时', usedPercent: 28 }]);
 
     const unauth = await readAntigravityUsage(async () => {
       const err = new Error('Command failed') as NodeJS.ErrnoException & { stderr?: string };
@@ -153,11 +168,12 @@ describe('Antigravity 账号额度', () => {
     expect(invalid.reason).toContain('无效数据');
   });
 
-  it('沙箱替换 HOME 时仍复用系统真实 HOME 并禁止子进程拉起浏览器', async () => {
+  it('沙箱替换 HOME 时仍复用系统真实 HOME、禁止拉起浏览器并禁用自动更新检查', async () => {
     const env = antigravitySpawnEnv({ HOME: '/repo/.agentdock/dev/home', PATH: '/usr/bin', BROWSER: 'open' }, '/Users/alice');
     expect(env.HOME).toBe('/Users/alice');
     expect(env.BROWSER).toBe('true');
     expect(env.NO_BROWSER).toBe('1');
+    expect(env.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1');
     expect(env.PATH).toBe('/usr/bin');
 
     let capturedEnv: NodeJS.ProcessEnv | undefined;
@@ -173,10 +189,11 @@ describe('Antigravity 账号额度', () => {
     });
     expect(capturedEnv?.BROWSER).toBe('true');
     expect(capturedEnv?.NO_BROWSER).toBe('1');
+    expect(capturedEnv?.AGY_CLI_DISABLE_AUTO_UPDATE).toBe('1');
     expect(capturedEnv?.HOME).toBeTruthy();
   });
 
-  it('默认同步超时收敛到 4.5s（不再同步阻塞 15s）', async () => {
+  it('默认超时为 18s（覆盖 agy 5~8s+ 正常冷启动查询耗时）且负缓存为 30s', async () => {
     let capturedTimeout: number | undefined;
     await readAntigravityUsage(async (_cmd, _args, options) => {
       capturedTimeout = options.timeout;
@@ -188,8 +205,9 @@ describe('Antigravity 账号额度', () => {
         stderr: ''
       };
     });
-    expect(ANTIGRAVITY_USAGE_TIMEOUT_MS).toBe(4_500);
-    expect(capturedTimeout).toBe(4_500);
+    expect(ANTIGRAVITY_USAGE_TIMEOUT_MS).toBe(18_000);
+    expect(ANTIGRAVITY_CACHE_NEGATIVE_MS).toBe(30_000);
+    expect(capturedTimeout).toBe(18_000);
   });
 
   it('超时与鉴权中止均按独立进程组清理整棵子进程树（含忽略 SIGTERM 的孙进程）', async () => {
@@ -320,7 +338,7 @@ describe('Antigravity 账号额度', () => {
     expect(refreshed.stale).toBeUndefined();
     expect(refreshed.windows[0]?.usedPercent).toBe(35);
 
-    // 5. 失败结果负缓存 2 分钟，期间不再重复拉起 CLI；refresh=true 绕过缓存强制刷新
+    // 5. 失败结果负缓存 30 秒（并透传 cacheTtlMs 防止前端锁死 5 分钟）；refresh=true 绕过缓存强制刷新
     resetAntigravityUsageCache();
     let failCount = 0;
     const failReader = vi.fn(async () => {
@@ -336,6 +354,7 @@ describe('Antigravity 账号额度', () => {
 
     const fail1 = await getAntigravityUsage(false, { reader: failReader, now: () => clock });
     expect(fail1.status).toBe('unavailable');
+    expect(fail1.cacheTtlMs).toBe(ANTIGRAVITY_CACHE_NEGATIVE_MS);
     expect(failCount).toBe(1);
 
     clock += ANTIGRAVITY_CACHE_NEGATIVE_MS - 1_000;
@@ -345,5 +364,76 @@ describe('Antigravity 账号额度', () => {
 
     await getAntigravityUsage(true, { reader: failReader, now: () => clock });
     expect(failCount).toBe(2);
+  });
+
+  it('SWR 后台刷新偶发失败时保留陈旧可用快照，且遵守负缓存退避并在退避结束后自动恢复', async () => {
+    let clock = 2_000_000;
+    let mode: 'ok1' | 'fail' | 'ok2' = 'ok1';
+    let calls = 0;
+
+    const reader = vi.fn(async () => {
+      calls += 1;
+      if (mode === 'ok1') {
+        return {
+          status: 'available' as const,
+          source: 'Antigravity CLI',
+          checkedAt: clock,
+          windows: [{ label: 'Gemini · 5 小时', usedPercent: 18 }]
+        };
+      }
+      if (mode === 'fail') {
+        return {
+          status: 'unavailable' as const,
+          reason: 'Antigravity 额度查询超时。',
+          source: 'Antigravity CLI',
+          windows: [],
+          checkedAt: clock
+        };
+      }
+      return {
+        status: 'available' as const,
+        source: 'Antigravity CLI',
+        checkedAt: clock,
+        windows: [{ label: 'Gemini · 5 小时', usedPercent: 42 }]
+      };
+    });
+
+    // 1. 首次成功拿到可用快照
+    const initial = await getAntigravityUsage(false, { reader, now: () => clock });
+    expect(initial.status).toBe('available');
+    expect(calls).toBe(1);
+
+    // 2. 超过新鲜期触发后台 SWR 刷新，但本次后台刷新超时失败
+    clock += ANTIGRAVITY_CACHE_FRESH_MS + 5_000;
+    mode = 'fail';
+    const stale1 = await getAntigravityUsage(false, { reader, now: () => clock });
+    expect(stale1.status).toBe('available');
+    expect(stale1.stale).toBe(true);
+    expect(stale1.windows[0]?.usedPercent).toBe(18);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(calls).toBe(2);
+
+    // 3. 退避期内再次读取：依然返回陈旧可用快照（不被超时错误覆盖），且不重复拉起 CLI
+    clock += 10_000;
+    const staleDuringBackoff = await getAntigravityUsage(false, { reader, now: () => clock });
+    expect(staleDuringBackoff.status).toBe('available');
+    expect(staleDuringBackoff.stale).toBe(true);
+    expect(staleDuringBackoff.windows[0]?.usedPercent).toBe(18);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(calls).toBe(2);
+
+    // 4. 负缓存退避期结束后，再次读取触发后台重探并自动恢复为最新可用快照
+    clock += ANTIGRAVITY_CACHE_NEGATIVE_MS;
+    mode = 'ok2';
+    const staleRetry = await getAntigravityUsage(false, { reader, now: () => clock });
+    expect(staleRetry.status).toBe('available');
+    expect(staleRetry.stale).toBe(true);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(calls).toBe(3);
+
+    const recovered = await getAntigravityUsage(false, { reader, now: () => clock + 1_000 });
+    expect(recovered.status).toBe('available');
+    expect(recovered.stale).toBeUndefined();
+    expect(recovered.windows[0]?.usedPercent).toBe(42);
   });
 });

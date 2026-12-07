@@ -165,7 +165,9 @@ export async function runUsageQuota(agent?: string, options: UsageQuotaCliOption
   const data = await callDaemon<{ checkedAt: number; providers: QuotaProviderEntry[] }>(
     requireDaemon(options.daemonDir),
     `/api/usage/quotas${qs}`,
-    'GET'
+    'GET',
+    undefined,
+    { timeoutMs: 25_000 }
   );
   if (options.json) return `${JSON.stringify({ ok: true, ...data }, null, 2)}\n`;
   const lines: string[] = [];

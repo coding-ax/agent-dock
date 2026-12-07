@@ -2,12 +2,17 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { userInfo } from 'node:os';
 import { percent, resetSeconds, unavailableUsage, type AgentUsage, type AgentUsageWindow } from './agent-usage.js';
 
-/** 单次调用 `agy` 查询额度的同步超时上限（原 15s 会把页面首屏/切换卡住过久）。 */
-export const ANTIGRAVITY_USAGE_TIMEOUT_MS = 4_500;
+/**
+ * 单次调用 `agy -p /usage --output-format json` 的超时上限：
+ * 实测 agy 冷启动嵌入式 LS + 静默 OAuth + loadCodeAssist/fetchAvailableModels + /usage + 退出
+ * 通常耗时 5.4s~8.5s（弱网/跨境可到 10s~14s）；原 4.5s 会几乎必现误杀超时，放宽至 18s 留足余量，
+ * 同时低于前端 30s 与 CLI 25s 请求超时上限，并配合 SWR/单飞保证热读零阻塞。
+ */
+export const ANTIGRAVITY_USAGE_TIMEOUT_MS = 18_000;
 /** 成功结果的内存新鲜期（5 分钟内直接命中缓存，不重复拉起 CLI）。 */
 export const ANTIGRAVITY_CACHE_FRESH_MS = 5 * 60_000;
-/** 失败/不可用结果的负缓存时间（2 分钟内避免高频重探引发风暴）。 */
-export const ANTIGRAVITY_CACHE_NEGATIVE_MS = 2 * 60_000;
+/** 失败/不可用结果的负缓存时间（30 秒内防重探风暴，同时避免偶发超时锁死过久）。 */
+export const ANTIGRAVITY_CACHE_NEGATIVE_MS = 30_000;
 /** 陈旧可用快照的 SWR 宽限期（30 分钟内立即返回旧值并后台单飞刷新）。 */
 export const ANTIGRAVITY_CACHE_STALE_MS = 30 * 60_000;
 /** `SIGTERM` 后升级 `SIGKILL` 清理进程组的宽限期。 */
@@ -86,13 +91,15 @@ function resolveRealHome(): string | undefined {
  * 为 `agy` 子进程构造环境变量：
  * 1) 始终复用系统账户的真实 HOME（即使当前 daemon 跑在替换了 HOME 的隔离沙箱里），
  *    避免 agy 找不到既有配置与钥匙串登录态而触发 OAuth 登录流程；
- * 2) 禁止拉起浏览器（BROWSER=true / NO_BROWSER=1），确保未登录时也绝不反复弹出登录页。
+ * 2) 禁止拉起浏览器（BROWSER=true / NO_BROWSER=1），确保未登录时也绝不反复弹出登录页；
+ * 3) 禁用 CLI 自动更新检查（AGY_CLI_DISABLE_AUTO_UPDATE=1），减少额外启动网络开销。
  */
 export function antigravitySpawnEnv(base: NodeJS.ProcessEnv = process.env, realHome = resolveRealHome()): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...base,
     BROWSER: 'true',
-    NO_BROWSER: '1'
+    NO_BROWSER: '1',
+    AGY_CLI_DISABLE_AUTO_UPDATE: '1'
   };
   if (realHome) {
     env.HOME = realHome;
@@ -354,27 +361,28 @@ export async function readAntigravityUsage(
         killGraceMs
       });
       const parsed = parseJsonOutput(stdout);
-      if (!parsed) return unavailableUsage('Antigravity CLI 返回了无效数据。', SOURCE);
+      if (!parsed) return unavailableUsage('Antigravity CLI 返回了无效数据。', SOURCE, { cacheTtlMs: ANTIGRAVITY_CACHE_NEGATIVE_MS });
       return normalizeAntigravityUsage(parsed);
     } catch (error) {
       const err = error as NodeJS.ErrnoException & { killed?: boolean; signal?: string; stdout?: string; stderr?: string };
       if (err.code === 'ENOENT') continue;
-      const diagnostic = `${err.stderr ?? ''} ${err.stdout ?? ''} ${err.message ?? ''}`;
-      if (AUTH_ERROR_RE.test(diagnostic)) {
-        return unavailableUsage('Antigravity 尚未登录或登录已失效，请先运行 agy 登录。', SOURCE);
-      }
-      if (err.killed || err.signal === 'SIGTERM' || err.code === 'ETIMEDOUT') {
-        return unavailableUsage('Antigravity 额度查询超时。', SOURCE);
-      }
+      // 若 agy 已将完整 JSON 写到 stdout，仅在退出清理阶段撞上超时或非零退出码，优先恢复已拿到的有效额度数据。
       if (typeof err.stdout === 'string') {
         const parsed = parseJsonOutput(err.stdout);
         if (parsed) return normalizeAntigravityUsage(parsed);
       }
-      return unavailableUsage('Antigravity CLI 未返回额度数据。', SOURCE);
+      const diagnostic = `${err.stderr ?? ''} ${err.stdout ?? ''} ${err.message ?? ''}`;
+      if (AUTH_ERROR_RE.test(diagnostic)) {
+        return unavailableUsage('Antigravity 尚未登录或登录已失效，请先运行 agy 登录。', SOURCE, { cacheTtlMs: ANTIGRAVITY_CACHE_NEGATIVE_MS });
+      }
+      if (err.killed || err.signal === 'SIGTERM' || err.code === 'ETIMEDOUT') {
+        return unavailableUsage('Antigravity 额度查询超时。', SOURCE, { cacheTtlMs: ANTIGRAVITY_CACHE_NEGATIVE_MS });
+      }
+      return unavailableUsage('Antigravity CLI 未返回额度数据。', SOURCE, { cacheTtlMs: ANTIGRAVITY_CACHE_NEGATIVE_MS });
     }
   }
 
-  return unavailableUsage('找不到 Antigravity CLI（agy），请确认它已安装并加入 PATH。', SOURCE);
+  return unavailableUsage('找不到 Antigravity CLI（agy），请确认它已安装并加入 PATH。', SOURCE, { cacheTtlMs: ANTIGRAVITY_CACHE_NEGATIVE_MS });
 }
 
 let cached: AgentUsage | undefined;
@@ -390,8 +398,9 @@ export function resetAntigravityUsageCache(): void {
 /**
  * 读取 Antigravity 账号额度（带单飞去重 + SWR 缓存）：
  * - 成功快照 5 分钟新鲜期内直接返回；
- * - 失败/不可用快照 2 分钟负缓存，避免故障期间重复拉起 CLI；
+ * - 失败/不可用快照 30 秒负缓存（并显式透传 `cacheTtlMs` 防止前端锁死 5 分钟）；
  * - 非强制刷新且存在 30 分钟内的历史可用快照时，立即返回 `stale: true` 快照并在后台单飞刷新；
+ *   后台刷新偶发失败不会覆盖已有可用快照，且仍遵守负缓存退避避免频繁重试；
  * - 强制刷新（`refresh=true`）或无可用缓存时同步等待单飞任务完成。
  */
 export async function getAntigravityUsage(
@@ -409,11 +418,14 @@ export async function getAntigravityUsage(
       inFlight = Promise.resolve()
         .then(() => reader())
         .then(result => {
-          cached = result;
-          if (result.status === 'available') {
-            lastAvailable = { ...result, stale: false };
+          const normalized = result.status === 'unavailable' && result.cacheTtlMs === undefined
+            ? { ...result, cacheTtlMs: negativeTtlMs }
+            : result;
+          cached = normalized;
+          if (normalized.status === 'available') {
+            lastAvailable = { ...normalized, stale: false };
           }
-          return result;
+          return normalized;
         })
         .finally(() => {
           inFlight = undefined;
@@ -424,17 +436,24 @@ export async function getAntigravityUsage(
 
   if (!refresh) {
     const currentNow = now();
-    if (cached) {
-      const ttl = cached.status === 'available' ? freshTtlMs : negativeTtlMs;
-      if (currentNow - cached.checkedAt < ttl) {
-        return cached;
-      }
+    if (cached?.status === 'available' && currentNow - cached.checkedAt < freshTtlMs) {
+      return cached;
     }
 
+    const inNegativeBackoff = Boolean(
+      cached?.status === 'unavailable' && currentNow - cached.checkedAt < negativeTtlMs
+    );
+
     if (lastAvailable && currentNow - lastAvailable.checkedAt < staleTtlMs) {
-      // 触发后台单飞刷新但不阻塞当前 HTTP 请求，避免主界面卡顿。
-      void startSingleFlight().catch(() => undefined);
+      // 触发后台单飞刷新但不阻塞当前 HTTP 请求；若刚刚失败且仍在负缓存退避期内，暂不重复拉起 CLI。
+      if (!inNegativeBackoff) {
+        void startSingleFlight().catch(() => undefined);
+      }
       return { ...lastAvailable, stale: true };
+    }
+
+    if (inNegativeBackoff && cached) {
+      return cached;
     }
   }
 
