@@ -14,7 +14,15 @@ import { SESSION_TITLE_MAX_CHARS, resolveSessionTitle } from './session-title.js
 import { StreamEventCoalescer, isCoalescableStreamDelta } from './stream-coalescer.js';
 import { AcpxExecutionEngine, createDefaultExecutionEngineRegistry, ExecutionEngineRegistry, HerdrExecutionEngine, type ExecutionEngine, type RuntimeDriverEvent } from './execution-engine.js';
 import { buildSessionContextBridge, isRecoverableTurnSessionError, prependContextBridge } from './session-context-bridge.js';
-export { SESSION_TITLE_MAX_CHARS } from './session-title.js';
+export {
+  SESSION_TITLE_MAX_CHARS,
+  normalizeSessionTitle,
+  resolveSessionDisplayTitle,
+  resolveSessionTitle,
+  summarizeFirstPromptTitle,
+  summarizeSessionTitle,
+  type SessionTitleSource
+} from './session-title.js';
 export { STREAM_COALESCE_MAX_BYTES, STREAM_COALESCE_MAX_DELAY_MS, StreamEventCoalescer, isCoalescableStreamDelta } from './stream-coalescer.js';
 export { AcpxExecutionEngine, createDefaultExecutionEngineRegistry, ExecutionEngineRegistry, HerdrExecutionEngine, type ExecutionEngine, type ExecutionEngineCreateDriverContext, type ExecutionEngineProbeContext, type RuntimeDriverEvent } from './execution-engine.js';
 export { buildSessionContextBridge, isRecoverableTurnSessionError, prependContextBridge, type ContextBridgeOptions } from './session-context-bridge.js';

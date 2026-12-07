@@ -37,7 +37,10 @@ export type BoardActor = (typeof boardActors)[number];
  * - `cwdContains`：按工作目录包含子串过滤（支持按项目聚合）
  * - `source`：按会话来源过滤（如 lark / local / side-chat）
  * - `includeArchived`：是否纳入已归档便签/会话（默认 false）
- * - `maxItems`：该规则列最多展示多少条自动收入项（如「近期完成」限最近 20 条）
+ * - `updatedWithinHours`：时效窗口（小时），仅收入该时间窗口内活跃/关闭的项；缺省或为 0 表示不限制时效。
+ *   时间基准：普通会话取 `lastMessageAt ?? updatedAt`；已关闭便签取 `closedAt ?? updatedAt`；
+ *   未关闭便签取 `updatedAt` 与关联会话 `updatedAt` 的较新值（与候选排序键一致）。
+ * - `maxItems`：该规则列最多展示多少条自动收入项（如「近期完成」限最近 10 条）
  */
 export interface BoardColumnRule {
   entityKinds?: Array<'task' | 'session'>;
@@ -47,6 +50,7 @@ export interface BoardColumnRule {
   cwdContains?: string;
   source?: string;
   includeArchived?: boolean;
+  updatedWithinHours?: number;
   maxItems?: number;
 }
 

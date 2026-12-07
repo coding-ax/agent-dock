@@ -388,6 +388,7 @@ const BUILTIN_COLUMN_NAMES_EN: Record<string, string> = {
   '进行中': 'Running',
   '待验收': 'Review',
   '近期完成': 'Recent Done',
+  '近期会话': 'Recent Sessions',
   '待处理': 'To Do',
   '已完成': 'Done'
 };
@@ -420,6 +421,9 @@ export function describeColumnRule(rule: BoardColumnRule | null | undefined, loc
   }
   if (rule.agentIds?.length) parts.push(`Agent:${rule.agentIds.join('/')}`);
   if (rule.cwdContains) parts.push(`${bi('目录', 'Dir', locale)}:${projectBasename(rule.cwdContains)}`);
+  if (rule.updatedWithinHours && rule.updatedWithinHours > 0) {
+    parts.push(bi(`最近${rule.updatedWithinHours}小时`, `Last ${rule.updatedWithinHours}h`, locale));
+  }
   if (rule.maxItems) parts.push(bi(`最多${rule.maxItems}条`, `Max ${rule.maxItems}`, locale));
   return parts.length ? parts.join(' · ') : bi('智能规则', 'Smart Rule', locale);
 }
@@ -455,9 +459,44 @@ export const RULE_PRESETS: Array<{ id: string; label: string; desc: string; rule
   },
   {
     id: 'completed',
-    get label() { return bi('近期完成（最近 20 条）', 'Recent Done (Latest 20)'); },
-    get desc() { return bi('自动展示近期完成的任务与会话', 'Auto-displays recently completed tasks and sessions'); },
-    rule: { entityKinds: ['task', 'session'], taskStates: ['closed'], sessionStates: ['completed'], maxItems: 20 },
+    get label() { return bi('近期完成（最近 10 条便签）', 'Recent Done (Latest 10 Notes)'); },
+    get desc() { return bi('自动展示近期已验收或取消的便签事项，不被普通会话淹没', 'Auto-displays recently closed sticky notes without session noise'); },
+    rule: { entityKinds: ['task'], taskStates: ['closed'], maxItems: 10 },
     color: 'emerald'
+  },
+  {
+    id: 'recent_sessions',
+    get label() { return bi('近期会话（24 小时内）', 'Recent Sessions (Last 24h)'); },
+    get desc() { return bi('自动展示最近 24 小时内结束的普通会话（最多 12 条）', 'Auto-displays ordinary sessions finished within 24h (max 12)'); },
+    rule: { entityKinds: ['session'], sessionStates: ['completed', 'idle', 'stopped', 'interrupted'], updatedWithinHours: 24, maxItems: 12 },
+    color: 'zinc'
   }
 ];
+
+function sameSorted(a?: readonly string[], b?: readonly string[]): boolean {
+  const left = [...new Set(a ?? [])].sort();
+  const right = [...new Set(b ?? [])].sort();
+  return left.length === right.length && left.every((item, idx) => item === right[idx]);
+}
+
+/** 准确识别列规则对应的编辑器预设 ID，避免纯 sessionStates / 自定义规则在编辑时被误判或覆盖。 */
+export function matchColumnRulePreset(rule: BoardColumnRule | null | undefined): string {
+  if (!rule) return 'manual';
+  if (rule.cwdContains && !rule.taskStates?.length && !rule.sessionStates?.length) {
+    return 'cwd';
+  }
+  const matched = RULE_PRESETS.find(preset => {
+    if (!preset.rule) return false;
+    return (
+      sameSorted(preset.rule.entityKinds, rule.entityKinds)
+      && sameSorted(preset.rule.taskStates, rule.taskStates)
+      && sameSorted(preset.rule.sessionStates, rule.sessionStates)
+      && sameSorted(preset.rule.agentIds, rule.agentIds)
+      && (preset.rule.cwdContains?.trim() ?? '') === (rule.cwdContains?.trim() ?? '')
+      && (preset.rule.source?.trim() ?? '') === (rule.source?.trim() ?? '')
+      && Boolean(preset.rule.includeArchived) === Boolean(rule.includeArchived)
+      && (preset.rule.maxItems ?? 0) === (rule.maxItems ?? 0)
+    );
+  });
+  return matched?.id ?? 'custom';
+}
