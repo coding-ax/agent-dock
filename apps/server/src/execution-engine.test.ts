@@ -412,11 +412,13 @@ describe('Server execution engine API routes & Herdr integration', () => {
       const cbResp = toLarkCardCallbackResponse(callbackRes);
       expect(cbResp?.toast.type).toBe('success');
       expect(cbResp?.card?.type).toBe('raw');
-      const syncCard = cbResp?.card?.data as { schema?: string; header?: { template?: string }; body?: { elements?: Array<{ tag?: string }> } };
+      const syncCard = cbResp?.card?.data as { schema?: string; header?: unknown; body?: { elements?: Array<{ tag?: string; element_id?: string }> } };
       expect(syncCard?.schema).toBe('2.0');
-      expect(syncCard?.header?.template).toBe('green');
+      expect(syncCard?.header).toBeUndefined();
+      expect(syncCard?.body?.elements?.some(el => el.element_id === 'card_status_header')).toBe(true);
       expect(syncCard?.body?.elements?.some(el => el.tag === 'form' || el.tag === 'button')).toBe(false);
       const lockedCardJson = JSON.stringify(syncCard);
+      expect(lockedCardJson).toContain("<text_tag color='green'>已回答</text_tag>");
       expect(lockedCardJson).toContain('发布 @beta');
       expect(lockedCardJson).not.toContain(LARK_ASK_ACTION_SUBMIT);
 

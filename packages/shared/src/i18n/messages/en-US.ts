@@ -203,6 +203,7 @@ export const sharedEnUS: Readonly<Record<SharedMessageKey, string>> = {
   'lark.ask.answeredTitleDefault': '✅ Question Answered',
   'lark.ask.skippedTitleWithName': '⏭️ {title} (Skipped)',
   'lark.ask.skippedTitleDefault': '⏭️ Question Skipped',
+  'lark.ask.resolvedTitleDefault': 'Question',
   'lark.ask.skippedNotice': 'Skipped this question; no extra Agent turn was triggered.',
   'lark.ask.skippedClosed': 'Skipped and closed · {time}',
   'lark.ask.answeredSubtitle': 'Source: {source}{actor}',

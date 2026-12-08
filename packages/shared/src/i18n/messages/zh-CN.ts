@@ -201,6 +201,7 @@ export const sharedZhCN = {
   'lark.ask.answeredTitleDefault': '✅ 询问已回答',
   'lark.ask.skippedTitleWithName': '⏭️ {title}（已跳过）',
   'lark.ask.skippedTitleDefault': '⏭️ 询问已跳过',
+  'lark.ask.resolvedTitleDefault': '问题确认',
   'lark.ask.skippedNotice': '已跳过此询问，未触发新的 Agent 执行轮次。',
   'lark.ask.skippedClosed': '已跳过并关闭 · {time}',
   'lark.ask.answeredSubtitle': '来源：{source}{actor}',

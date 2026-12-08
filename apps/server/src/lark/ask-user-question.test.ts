@@ -177,7 +177,7 @@ describe('Lark AskUserQuestion Schema 2.0 cards', () => {
     expect(submitBtn.behaviors[0].value).toEqual({ action: LARK_ASK_ACTION_SUBMIT, card_id: 'askc_demo2' });
   });
 
-  it('builds locked green answered card with Q&A summary and source/actor attribution', () => {
+  it('builds modern headerless answered card with inline status badge, Q&A summary, and source/actor attribution', () => {
     const card = buildLarkAskUserQuestionAnsweredCard({
       payload: {
         version: 1,
@@ -197,14 +197,16 @@ describe('Lark AskUserQuestion Schema 2.0 cards', () => {
     }) as any;
 
     expect(card.schema).toBe('2.0');
-    expect(card.header.template).toBe('green');
-    expect(card.header.padding).toBe('6px 10px 6px 10px');
-    expect(card.header.subtitle).toBeUndefined();
-    expect(card.body.padding).toBe('6px 10px 8px 10px');
+    expect(card.header).toBeUndefined();
+    expect(card.body.padding).toBe('8px 12px 10px 12px');
     expect(card.body.vertical_spacing).toBe('2px');
     const sourceBadge = card.body.elements.find((el: any) => el.element_id === 'task_source_badge');
     expect(sourceBadge?.text?.content).toContain('飞书');
     expect(sourceBadge?.text?.content).toContain('暮雪离歌');
+    const statusHeader = card.body.elements.find((el: any) => el.element_id === 'card_status_header');
+    expect(statusHeader?.tag).toBe('column_set');
+    expect(statusHeader?.columns[0].elements[0].content).toBe('**选择数据库后端**');
+    expect(statusHeader?.columns[1].elements[0].content).toBe("<text_tag color='green'>已回答</text_tag>");
     expect(card.body.elements.some((el: any) => el.tag === 'button' || el.tag === 'form')).toBe(false);
     const markdown = card.body.elements.map((el: any) => el.content ?? '').join('\n');
     expect(markdown).toContain('采用哪种存储方案？');
@@ -452,13 +454,14 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
     );
     expect(clickRes.type).toBe('success');
 
-    // 同步回调响应直接携带绿色「已回答」Schema 2.0 锁定卡片（避免回调未结束前先调 PATCH 被飞书覆盖回原卡片）
+    // 同步回调响应直接携带无顶栏现代「已回答」Schema 2.0 锁定卡片（避免回调未结束前先调 PATCH 被飞书覆盖回原卡片）
     const callbackPayload = toLarkCardCallbackResponse(clickRes);
     expect(callbackPayload?.toast).toEqual({ type: 'success', content: clickRes.content });
     expect(callbackPayload?.card?.type).toBe('raw');
     expect((callbackPayload?.card?.data as any)?.schema).toBe('2.0');
     expect((callbackPayload?.card?.data as any)?.config?.update_multi).toBe(true);
-    expect((callbackPayload?.card?.data as any)?.header?.template).toBe('green');
+    expect((callbackPayload?.card?.data as any)?.header).toBeUndefined();
+    expect(JSON.stringify(callbackPayload?.card?.data)).toContain("<text_tag color='green'>已回答</text_tag>");
     expect(JSON.stringify(callbackPayload?.card?.data)).toContain('暮雪离歌');
     // 回调返回瞬间尚未发起同步 PATCH，消除与回调终态写盘竞态
     expect(updateInteractiveCalls).toHaveLength(0);
@@ -468,7 +471,8 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       expect(updateInteractiveCalls).toHaveLength(1);
     });
     expect(updateInteractiveCalls[0]!.messageId).toBe('om_ask_card_1');
-    expect((updateInteractiveCalls[0]!.card as any).header.template).toBe('green');
+    expect((updateInteractiveCalls[0]!.card as any).header).toBeUndefined();
+    expect(JSON.stringify(updateInteractiveCalls[0]!.card)).toContain("<text_tag color='green'>已回答</text_tag>");
     expect(JSON.stringify(updateInteractiveCalls[0]!.card)).toContain('暮雪离歌');
 
     // 驱动了第 2 轮，携带 ASK_USER_QUESTION_ANSWER_ORIGIN 和结构化 source='lark' 载荷
@@ -613,7 +617,8 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       }
     );
     expect(ok.type).toBe('success');
-    expect((ok.card as any)?.header?.template).toBe('green');
+    expect((ok.card as any)?.header).toBeUndefined();
+    expect(JSON.stringify(ok.card)).toContain("<text_tag color='green'>已回答</text_tag>");
     expect(dispatchCalls).toHaveLength(1);
     expect(dispatchCalls[0]!.origin).toBe(ASK_USER_QUESTION_ANSWER_ORIGIN);
     expect(parseAskUserQuestionAnswer(dispatchCalls[0]!.prompt)?.answers[1]).toMatchObject({
@@ -783,7 +788,8 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       { openMessageId: 'om_ask_ov_1', openChatId: 'oc_chat_override' }
     );
     expect(actionRes.type).toBe('success');
-    expect((actionRes.card as any)?.header?.template).toBe('green');
+    expect((actionRes.card as any)?.header).toBeUndefined();
+    expect(JSON.stringify(actionRes.card)).toContain("<text_tag color='green'>已回答</text_tag>");
     expect(updateInteractiveCalls).toHaveLength(0);
     await vi.waitFor(() => {
       expect(updateInteractiveCalls).toHaveLength(1);
@@ -1142,10 +1148,11 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
     const syncCard = cbResp?.card?.data as any;
     expect(syncCard.schema).toBe('2.0');
     expect(syncCard.config.update_multi).toBe(true);
-    expect(syncCard.header.template).toBe('green');
+    expect(syncCard.header).toBeUndefined();
     expect(syncCard.body.elements.some((el: any) => el.tag === 'form' || el.tag === 'button')).toBe(false);
     expect(syncCard.body.elements.filter((el: any) => el.element_id === 'task_source_badge')).toHaveLength(1);
     const serializedSync = JSON.stringify(syncCard);
+    expect(serializedSync).toContain("<text_tag color='green'>已回答</text_tag>");
     expect(serializedSync).toContain('锁定 herdrdev/herdr 作为第二执行引擎（推荐）');
     expect(serializedSync).toContain('一步到位：Herdr 控制面 + Claude/Codex JSONL 混合读面');
     expect(serializedSync).toContain('只能支持 claude 和 codex 吗？感觉不够啊');
@@ -1160,9 +1167,11 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
     });
     expect(patchedCalls[0]!.messageId).toBe('om_x100b7f989bc54ca0de62b1e61ff7f7e');
     expect(patchedCalls[1]!.messageId).toBe('om_x100b7f989bc54ca0de62b1e61ff7f7e');
-    expect((patchedCalls[1]!.card as any).header.template).toBe('green');
+    expect((patchedCalls[1]!.card as any).header).toBeUndefined();
+    expect(JSON.stringify(patchedCalls[1]!.card)).toContain("<text_tag color='green'>已回答</text_tag>");
     expect(patchedCalls[2]!.messageId).toBe('om_sibling_dup_card');
-    expect((patchedCalls[2]!.card as any).header.template).toBe('green');
+    expect((patchedCalls[2]!.card as any).header).toBeUndefined();
+    expect(JSON.stringify(patchedCalls[2]!.card)).toContain("<text_tag color='green'>已回答</text_tag>");
     expect(log.warn).toHaveBeenCalledWith(
       expect.objectContaining({ messageId: 'om_x100b7f989bc54ca0de62b1e61ff7f7e', pluginId: 'builtin:ask-user-question' }),
       expect.stringContaining('极简锁定卡')
@@ -1200,7 +1209,8 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
     }) as any;
     expect(fallbackCard.schema).toBe('2.0');
     expect(fallbackCard.config.update_multi).toBe(true);
-    expect(fallbackCard.header.template).toBe('green');
+    expect(fallbackCard.header).toBeUndefined();
+    expect(JSON.stringify(fallbackCard)).toContain("<text_tag color='green'>已回答</text_tag>");
 
     coordinator.stop();
   });
@@ -1292,7 +1302,8 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       expect(res.status).toBe('submitted');
       expect(patched).toHaveLength(1);
       expect(patched[0]!.url).toContain('om_card_assistant_1');
-      expect((patched[0]!.card as any).header.template).toBe('green');
+      expect((patched[0]!.card as any).header).toBeUndefined();
+      expect(JSON.stringify(patched[0]!.card)).toContain("<text_tag color='green'>已回答</text_tag>");
       expect(JSON.stringify(patched[0]!.card)).toContain('小A同学');
     } finally {
       await app.close();
@@ -1429,9 +1440,10 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       const syncCard = cbResp?.card?.data as any;
       expect(syncCard.schema).toBe('2.0');
       expect(syncCard.config.update_multi).toBe(true);
-      expect(syncCard.header.template).toBe('green');
+      expect(syncCard.header).toBeUndefined();
       expect(syncCard.body.elements.some((el: any) => el.tag === 'form' || el.tag === 'button')).toBe(false);
       expect(syncCard.body.elements.filter((el: any) => el.element_id === 'task_source_badge')).toHaveLength(1);
+      expect(JSON.stringify(syncCard)).toContain("<text_tag color='green'>已回答</text_tag>");
       expect(JSON.stringify(syncCard)).toContain(customAnswer);
       expect(JSON.stringify(syncCard)).toContain('暮雪离歌');
 
@@ -1459,7 +1471,8 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       });
       expect(patchedCalls[0]!.messageId).toBe('om_ask_other_card');
       expect(patchedCalls[1]!.messageId).toBe('om_ask_other_card');
-      expect((patchedCalls[1]!.card as any).header.template).toBe('green');
+      expect((patchedCalls[1]!.card as any).header).toBeUndefined();
+      expect(JSON.stringify(patchedCalls[1]!.card)).toContain("<text_tag color='green'>已回答</text_tag>");
       expect(JSON.stringify(patchedCalls[1]!.card)).toContain(customAnswer);
       expect(log.warn).toHaveBeenCalledWith(
         expect.objectContaining({ messageId: 'om_ask_other_card', attempt: 1 }),
@@ -1479,7 +1492,8 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       const dupCbResp = toLarkCardCallbackResponse(dupRes);
       expect(dupCbResp?.toast.type).toBe('info');
       expect(dupCbResp?.card?.type).toBe('raw');
-      expect((dupCbResp?.card?.data as any)?.header?.template).toBe('green');
+      expect((dupCbResp?.card?.data as any)?.header).toBeUndefined();
+      expect(JSON.stringify(dupCbResp?.card?.data)).toContain("<text_tag color='green'>已回答</text_tag>");
       expect(JSON.stringify(dupCbResp?.card?.data)).toContain(customAnswer);
       expect(dispatchCalls).toHaveLength(1);
     } finally {
@@ -1501,7 +1515,7 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       answers: []
     });
 
-    // 2) 已跳过锁定卡（中/英双语）：灰色顶栏、无按钮/无表单、en-US 零中文泄露
+    // 2) 已跳过锁定卡（中/英双语）：无顶栏现代布局、中性灰状态胶囊、无按钮/无表单、en-US 零中文泄露
     const skippedPayload = {
       version: 1 as const,
       questionId: 'ask_skip_card',
@@ -1513,14 +1527,18 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       answers: []
     };
     const skippedZh = buildLarkAskUserQuestionAnsweredCard({ payload: skippedPayload, locale: 'zh-CN' }) as any;
-    expect(skippedZh.header.template).toBe('grey');
-    expect(skippedZh.header.title.content).toContain('已跳过');
+    expect(skippedZh.header).toBeUndefined();
+    const skippedZhStatus = skippedZh.body.elements.find((el: any) => el.element_id === 'card_status_header');
+    expect(skippedZhStatus?.columns[0].elements[0].content).toBe('**Release Plan**');
+    expect(skippedZhStatus?.columns[1].elements[0].content).toBe("<text_tag color='neutral'>已跳过</text_tag>");
     expect(skippedZh.body.elements.some((el: any) => el.tag === 'button' || el.tag === 'form')).toBe(false);
     expect(JSON.stringify(skippedZh)).toContain('未触发新的 Agent 执行轮次');
 
     const skippedEn = buildLarkAskUserQuestionAnsweredCard({ payload: skippedPayload, locale: 'en-US' }) as any;
-    expect(skippedEn.header.template).toBe('grey');
-    expect(skippedEn.header.title.content).toContain('Skipped');
+    expect(skippedEn.header).toBeUndefined();
+    const skippedEnStatus = skippedEn.body.elements.find((el: any) => el.element_id === 'card_status_header');
+    expect(skippedEnStatus?.columns[0].elements[0].content).toBe('**Release Plan**');
+    expect(skippedEnStatus?.columns[1].elements[0].content).toBe("<text_tag color='neutral'>Skipped</text_tag>");
     expect(/[\u4e00-\u9fff]/.test(JSON.stringify(skippedEn))).toBe(false);
 
     // 3) 飞书端点击跳过按钮：仅关闭卡片为灰色已跳过态并落库，严格不调用 runtime.dispatch
@@ -1595,7 +1613,8 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       const cbResp = toLarkCardCallbackResponse(skipRes);
       expect(cbResp?.toast.type).toBe('success');
       expect(cbResp?.toast.content).toContain('未触发额外轮次');
-      expect((cbResp?.card?.data as any)?.header?.template).toBe('grey');
+      expect((cbResp?.card?.data as any)?.header).toBeUndefined();
+      expect(JSON.stringify(cbResp?.card?.data)).toContain("<text_tag color='neutral'>已跳过</text_tag>");
       expect(dispatchCalls).toHaveLength(0);
       expect(runtime.dispatch).not.toHaveBeenCalled();
 
@@ -1607,7 +1626,8 @@ describe('LarkMessageCoordinator AskUserQuestion bidirectional flow', () => {
       );
       const dupCb = toLarkCardCallbackResponse(dupPick);
       expect(dupCb?.toast.type).toBe('info');
-      expect((dupCb?.card?.data as any)?.header?.template).toBe('grey');
+      expect((dupCb?.card?.data as any)?.header).toBeUndefined();
+      expect(JSON.stringify(dupCb?.card?.data)).toContain("<text_tag color='neutral'>已跳过</text_tag>");
       expect(dispatchCalls).toHaveLength(0);
     } finally {
       coordinator.stop();

@@ -13,6 +13,8 @@ import {
   buildLarkCompactCardBody,
   buildLarkCompactCardHeader,
   buildLarkCompactFooterElements,
+  buildLarkCompactStatusHeaderRow,
+  buildLarkModernHeaderlessCardBody,
   LARK_COMPACT_INLINE_FORM_VERTICAL_SPACING
 } from '../card-layout.js';
 import {
@@ -82,7 +84,7 @@ function formatTimestamp(iso: string): string {
  * - 根据风险级别（low/medium/high）呈现蓝色/橙色/红色顶栏与风险徽标；
  * - 提供一键「确认执行」与「取消」按钮；
  * - 若 `allowComment=true`，附带可选「带补充意见提交」内联 Schema 2.0 表单；
- * - 任一端响应后原地锁定为绿色（已确认）或灰色（已取消）只读卡片。
+ * - 任一端响应后原地锁定为无顶栏现代只读结果卡（内联标题 + 绿色已确认 / 中性灰已取消 `<text_tag>` 徽标）。
  */
 export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
   ConfirmActionSpec,
@@ -260,15 +262,12 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
     const responder = payload.responderName?.trim() || payload.decidedBy?.trim();
     const sourceLabel = formatInteractionSourceBadge(payload.source, locale, { responderName: responder, variant: 'lark' });
     const statusText = confirmed ? tShared(locale, 'lark.confirm.statusConfirmed') : tShared(locale, 'lark.confirm.statusCancelled');
-    const icon = confirmed ? '✅' : '⛔';
-    const baseTitle = payload.title?.trim()
-      ? tShared(locale, 'lark.confirm.answeredTitleWithName', { icon, title: payload.title.trim(), status: statusText })
-      : tShared(locale, 'lark.confirm.answeredTitleDefault', { icon, status: statusText });
-    const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
+    const baseTitle = payload.title?.trim() || tShared(locale, 'lark.confirm.defaultTitle');
+    const title = truncatePlain(previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle, 80);
     const colon = locale === 'en-US' ? ':' : '：';
 
     const lines: string[] = [
-      `**${tShared(locale, 'lark.confirm.resultLabel')}${colon}** <text_tag color='${confirmed ? 'green' : 'neutral'}'>${escapeLarkTagText(payload.decisionLabel, locale)}</text_tag>`
+      `<font color='grey'>${tShared(locale, 'lark.confirm.resultLabel')}${colon}</font> <text_tag color='${confirmed ? 'green' : 'neutral'}'>${escapeLarkTagText(payload.decisionLabel, locale)}</text_tag>`
     ];
     if (payload.comment?.trim()) {
       lines.push(`> ${tShared(locale, 'lark.confirm.commentNote', { text: escapeLarkInlineMd(truncatePlain(payload.comment, 800)) })}`);
@@ -286,11 +285,18 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
     const elements: Array<Record<string, unknown>> = [
       ...(answerBadgeEl ? [answerBadgeEl] : []),
       ...(mentionEl ? [mentionEl] : []),
+      buildLarkCompactStatusHeaderRow({
+        title,
+        statusTag: statusText,
+        statusColor: confirmed ? 'green' : 'neutral',
+        margin: '2px 0px 0px 0px'
+      }),
+      { tag: 'hr', margin: '4px 0px' },
       {
         tag: 'markdown',
         content: lines.join('\n'),
         text_size: 'normal_v2',
-        margin: '2px 0px 0px 0px'
+        margin: '0px'
       },
       ...buildLarkCompactFooterElements({
         locale,
@@ -305,13 +311,14 @@ export const confirmActionLarkAdapter: LarkOutputPluginAdapter<
       config: {
         update_multi: true,
         width_mode: 'default',
-        summary: { content: truncatePlain(locale === 'en-US' ? `${title} (${sourceLabel})` : `${title}（${sourceLabel}）`, 110) }
+        summary: {
+          content: truncatePlain(
+            locale === 'en-US' ? `${statusText} · ${title} (${sourceLabel})` : `${statusText} · ${title}（${sourceLabel}）`,
+            110
+          )
+        }
       },
-      header: buildLarkCompactCardHeader({
-        template: confirmed ? 'green' : 'grey',
-        title: truncatePlain(title, 60)
-      }),
-      body: buildLarkCompactCardBody(elements)
+      body: buildLarkModernHeaderlessCardBody(elements)
     };
   },
 

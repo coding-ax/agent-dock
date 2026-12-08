@@ -371,18 +371,14 @@ describe('Lark AskUserQuestion Card 2.0 refined styling', () => {
     }) as any;
 
     expect(pendingEn.header.text_tag_list[0].text.content).toBe('Single-select');
-    expect(answeredEn.header.template).toBe('green');
-    expect(answeredEn.header.text_tag_list[0]).toEqual({
-      tag: 'text_tag',
-      text: { tag: 'plain_text', content: 'Answered' },
-      color: 'green'
-    });
-    expect(skippedEn.header.template).toBe('grey');
-    expect(skippedEn.header.text_tag_list[0]).toEqual({
-      tag: 'text_tag',
-      text: { tag: 'plain_text', content: 'Skipped' },
-      color: 'neutral'
-    });
+    expect(answeredEn.header).toBeUndefined();
+    const answeredStatusRow = answeredEn.body.elements.find((el: any) => el.element_id === 'card_status_header');
+    expect(answeredStatusRow?.columns[0].elements[0].content).toBe('**Release Target**');
+    expect(answeredStatusRow?.columns[1].elements[0].content).toBe("<text_tag color='green'>Answered</text_tag>");
+    expect(skippedEn.header).toBeUndefined();
+    const skippedStatusRow = skippedEn.body.elements.find((el: any) => el.element_id === 'card_status_header');
+    expect(skippedStatusRow?.columns[0].elements[0].content).toBe('**Optional Tuning**');
+    expect(skippedStatusRow?.columns[1].elements[0].content).toBe("<text_tag color='neutral'>Skipped</text_tag>");
     expect(collectButtons(answeredEn.body)).toHaveLength(0);
     expect(collectButtons(skippedEn.body)).toHaveLength(0);
 

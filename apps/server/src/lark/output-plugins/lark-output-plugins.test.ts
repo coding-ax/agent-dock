@@ -385,10 +385,11 @@ describe('Lark Output Plugins Adapter Registry & Coordinator integration', () =>
         content: expect.any(String),
         card: expect.objectContaining({
           schema: '2.0',
-          config: expect.objectContaining({ update_multi: true }),
-          header: expect.objectContaining({ template: 'green' })
+          config: expect.objectContaining({ update_multi: true })
         })
       });
+      expect((confirmToast.card as any)?.header).toBeUndefined();
+      expect(JSON.stringify(confirmToast.card)).toContain("<text_tag color='green'>已确认执行</text_tag>");
       expect(dispatched).toHaveLength(2);
       expect(dispatched[1]!.origin).toBe(CONFIRM_ACTION_INTERACTION_ORIGIN);
       expect(parseConfirmActionInteraction(dispatched[1]!.prompt)).toMatchObject({
@@ -401,7 +402,11 @@ describe('Lark Output Plugins Adapter Registry & Coordinator integration', () =>
       // ConfirmAction 表单提交同样不在回调返回前抢先 PATCH，而是在回调后异步 PATCH 兜底
       expect(updatedCards.length).toBe(beforeConfirmPatchCount);
       await vi.waitFor(() => {
-        expect(updatedCards.some(item => item.messageId === pushedConfirm!.messageId && (item.card as any).header.template === 'green')).toBe(true);
+        expect(updatedCards.some(item =>
+          item.messageId === pushedConfirm!.messageId
+          && (item.card as any).header === undefined
+          && JSON.stringify(item.card).includes("<text_tag color='green'>已确认执行</text_tag>")
+        )).toBe(true);
       });
 
       const confirmDup = await coordinator.handleAction(
