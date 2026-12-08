@@ -99,9 +99,11 @@ export function SessionUsagePopoverBody({
   const totals = sessionUsage?.totals;
   const hasTokens = Boolean(totals && totals.totalTokens > 0);
   const isLive = liveTps?.tps !== null && liveTps?.tps !== undefined;
+  const isTurnActive = isLive || liveTps?.phase === 'waiting' || liveTps?.phase === 'streaming' || liveTps?.phase === 'holding';
+  const isHolding = Boolean(liveTps?.activeTool || liveTps?.phase === 'holding');
   const displayTps = isLive ? liveTps!.tps : (totals?.lastTps ?? totals?.avgTps ?? null);
   const hasContext = context.used !== undefined;
-  const hasAnySessionMetric = hasContext || hasTokens || displayTps !== null;
+  const hasAnySessionMetric = hasContext || hasTokens || displayTps !== null || isTurnActive;
   const contextPct = context.percentage !== undefined ? clampPercent(context.percentage) : undefined;
   const contextTone = contextPct !== undefined ? quotaUsageTone(contextPct) : 'normal';
   const costText = formatUsd(totals?.costUsd);
@@ -123,15 +125,19 @@ export function SessionUsagePopoverBody({
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         {/* 第一层：本会话 Token 与上下文 */}
         <div className="space-y-2 px-3.5 py-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[12px] font-semibold text-zinc-800">{L("本会话用量", "Session Usage")}</span>
-            {isLive ? (
-              <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium tabular-nums text-amber-700">
-                <Zap size={10} className="animate-pulse text-amber-500"/>
-                ~{liveTps!.tps!.toFixed(1)} t/s
+          {/* 固定 h-5 高度与徽章最小宽度，防止实时速率与轮次统计切换或位数变化导致上下/左右跳动 */}
+          <div className="flex h-5 items-center justify-between gap-2">
+            <span className="text-[12px] font-semibold leading-5 text-zinc-800">{L("本会话用量", "Session Usage")}</span>
+            {isTurnActive ? (
+              <span
+                data-live-tps-badge=""
+                className="inline-flex h-5 min-w-[100px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full bg-amber-50 px-2 text-[11px] font-medium leading-none tabular-nums text-amber-700"
+              >
+                <Zap size={10} className={`shrink-0 text-amber-500 ${isHolding ? '' : 'animate-pulse'}`}/>
+                <span>{isLive ? `~${liveTps!.tps!.toFixed(1)} t/s` : L("生成中…", "Streaming")}</span>
               </span>
             ) : totals && totals.turnCount > 0 ? (
-              <span className="text-[11px] tabular-nums text-zinc-400">{L(`${totals.turnCount} 轮统计`, `${totals.turnCount} turns`)}</span>
+              <span className="whitespace-nowrap text-[11px] leading-5 tabular-nums text-zinc-400">{L(`${totals.turnCount} 轮统计`, `${totals.turnCount} turns`)}</span>
             ) : null}
           </div>
 
@@ -162,10 +168,10 @@ export function SessionUsagePopoverBody({
             </div>
           )}
 
-          {(hasTokens || displayTps !== null) && (
+          {(hasTokens || displayTps !== null || isTurnActive) && (
             <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/75 px-2.5 py-2" data-session-tokens-card="">
-              <div className="flex items-baseline justify-between gap-2">
-                <span className="text-[12px] font-medium text-zinc-700">
+              <div className="flex min-h-[20px] items-center justify-between gap-2">
+                <span className="text-[12px] font-medium leading-5 text-zinc-700">
                   {hasTokens ? L("累计 Token", "Total Tokens") : L("本轮生成中", "Streaming")}
                 </span>
                 <div className="flex items-baseline gap-1.5 tabular-nums">
@@ -201,12 +207,12 @@ export function SessionUsagePopoverBody({
                       <span>{L("思考", "Thinking")}</span>
                       <span className="font-medium text-zinc-700">{formatTokens(totals!.thoughtTokens)}</span>
                     </div>
-                  ) : displayTps !== null ? (
+                  ) : (displayTps !== null || isTurnActive) ? (
                     <div className="flex items-center justify-between gap-1 text-zinc-500">
                       <span>{L("速率", "Speed")}</span>
-                      <span className={`inline-flex items-center gap-0.5 font-medium ${isLive ? 'text-amber-600' : 'text-zinc-700'}`}>
-                        {isLive && <Zap size={10} className="text-amber-500"/>}
-                        {isLive ? '~' : ''}{displayTps.toFixed(1)} t/s
+                      <span className={`inline-flex items-center gap-0.5 whitespace-nowrap font-medium ${isTurnActive ? 'text-amber-600' : 'text-zinc-700'}`}>
+                        {isTurnActive && <Zap size={10} className="shrink-0 text-amber-500"/>}
+                        {displayTps !== null ? `${isLive ? '~' : ''}${displayTps.toFixed(1)} t/s` : L("估算中…", "Est…")}
                       </span>
                     </div>
                   ) : (
@@ -215,21 +221,28 @@ export function SessionUsagePopoverBody({
                       <span className="font-medium text-zinc-700">{totals!.turnCount}</span>
                     </div>
                   )}
-                  {totals!.thoughtTokens > 0 && displayTps !== null && (
+                  {totals!.thoughtTokens > 0 && (displayTps !== null || isTurnActive) && (
                     <div className="col-span-2 flex items-center justify-between gap-1 border-t border-zinc-200/60 pt-1 text-zinc-500">
-                      <span>{isLive ? L("实时速率", "Live Speed") : L("生成速率", "Output Speed")}</span>
-                      <span className={`inline-flex items-center gap-0.5 font-medium ${isLive ? 'text-amber-600' : 'text-zinc-700'}`}>
-                        {isLive && <Zap size={10} className="text-amber-500"/>}
-                        {isLive ? '~' : ''}{displayTps.toFixed(1)} t/s
+                      <span>{isTurnActive ? L("实时速率", "Live Speed") : L("生成速率", "Output Speed")}</span>
+                      <span className={`inline-flex items-center gap-0.5 whitespace-nowrap font-medium ${isTurnActive ? 'text-amber-600' : 'text-zinc-700'}`}>
+                        {isTurnActive && <Zap size={10} className="shrink-0 text-amber-500"/>}
+                        {displayTps !== null ? `${isLive ? '~' : ''}${displayTps.toFixed(1)} t/s` : L("估算中…", "Est…")}
                       </span>
                     </div>
                   )}
                 </div>
               )}
 
-              {isLive && (
-                <div className="mt-1.5 text-[11px] text-zinc-400">
-                  {liveTps?.activeTool ? L("工具执行中，速率保持；结束后按真实用量校准", "Held during tool execution; calibrated on completion") : L("实时估算速率，轮次结束后以真实上报校准", "Live estimate; calibrated with reported usage on completion")}
+              {isTurnActive && (
+                <div
+                  data-live-tps-note=""
+                  className="mt-1.5 truncate text-[11px] leading-4 text-zinc-400"
+                >
+                  {liveTps?.activeTool
+                    ? L("工具执行中，速率保持；结束后按真实用量校准", "Held during tool call; calibrated on completion")
+                    : !isLive
+                      ? L("等待首段输出，轮次结束后以真实上报校准", "Waiting for output; calibrated on completion")
+                      : L("实时估算速率，轮次结束后以真实上报校准", "Live estimate; calibrated on completion")}
                 </div>
               )}
             </div>
@@ -327,15 +340,22 @@ export function SessionAgentUsagePopover({
     const rect = trigger.getBoundingClientRect();
     const vw = window.innerWidth;
     const vh = window.innerHeight;
-    const top = Math.min(Math.max(rect.bottom + 8, 56), Math.max(56, vh - 180));
-    const maxHeight = Math.max(220, vh - top - 16);
-    if (vw < 640) {
-      setPanelStyle({ position: 'fixed', top, left: 12, right: 12, maxHeight });
-      return;
-    }
-    const width = Math.min(344, vw - 24);
-    const left = Math.max(12, Math.min(rect.left, vw - width - 12));
-    setPanelStyle({ position: 'fixed', top, left, width, maxHeight });
+    const top = Math.round(Math.min(Math.max(rect.bottom + 8, 56), Math.max(56, vh - 180)));
+    const maxHeight = Math.round(Math.max(220, vh - top - 16));
+    const width = Math.round(Math.min(344, vw - 24));
+    const next: CSSProperties = vw < 640
+      ? { position: 'fixed', top, left: 12, right: 12, maxHeight }
+      : { position: 'fixed', top, left: Math.round(Math.max(12, Math.min(rect.left, vw - width - 12))), width, maxHeight };
+    setPanelStyle(prev => (
+      prev &&
+      prev.top === next.top &&
+      prev.left === next.left &&
+      prev.right === next.right &&
+      prev.width === next.width &&
+      prev.maxHeight === next.maxHeight
+        ? prev
+        : next
+    ));
   }, []);
 
   useLayoutEffect(() => {
@@ -372,6 +392,7 @@ export function SessionAgentUsagePopover({
   const totals = sessionUsage?.totals;
   const hasTokens = Boolean(totals && totals.totalTokens > 0);
   const isLive = liveTps?.tps !== null && liveTps?.tps !== undefined;
+  const isHolding = Boolean(liveTps?.activeTool || liveTps?.phase === 'holding');
   const quotaSummary = summarizeQuotaTooltip(quotaPreview.data);
   const magpieMeta = quotaPreview.data?.sourceMeta?.service === 'magpie' ? quotaPreview.data.sourceMeta : undefined;
   const isMagpieIssue = Boolean(
@@ -476,12 +497,15 @@ export function SessionAgentUsagePopover({
           )}
           {context.percentage !== undefined && <MiniContextRing percentage={context.percentage}/>}
           {isLive ? (
-            <span className="hidden shrink-0 items-center gap-0.5 text-[11px] tabular-nums text-amber-600 sm:inline-flex">
-              <Zap size={10} className="animate-pulse text-amber-500"/>
+            <span
+              data-trigger-live-tps=""
+              className="hidden min-w-[82px] shrink-0 items-center justify-end gap-0.5 whitespace-nowrap text-[11px] tabular-nums text-amber-600 sm:inline-flex"
+            >
+              <Zap size={10} className={`shrink-0 text-amber-500 ${isHolding ? '' : 'animate-pulse'}`}/>
               ~{liveTps!.tps!.toFixed(1)} t/s
             </span>
           ) : hasTokens ? (
-            <span className="hidden shrink-0 text-[11px] tabular-nums text-zinc-400 sm:inline">
+            <span className="hidden shrink-0 whitespace-nowrap text-[11px] tabular-nums text-zinc-400 sm:inline">
               {formatTokens(totals!.totalTokens)}
             </span>
           ) : null}

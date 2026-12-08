@@ -175,4 +175,53 @@ describe('顶栏 Agent「Token 用量 + 账号额度」聚合面板与设置额�
     expect(html).toContain('<svg width="12" height="12"');
     expect(html).not.toContain('title="');
   });
+
+  it('实时生成/等待/工具保持阶段均保持稳定占位、固定徽章宽高与单行说明，消除弹层上下左右跳动', () => {
+    const states = [
+      { tps: null, activeTool: false, phase: 'waiting' as const },
+      { tps: 41.8, activeTool: false, phase: 'streaming' as const },
+      { tps: 41.8, activeTool: true, phase: 'holding' as const },
+      { tps: 128.4, activeTool: false, phase: 'holding' as const }
+    ];
+
+    for (const liveTps of states) {
+      const html = renderWithProviders(
+        createElement(SessionUsagePopoverBody, {
+          agentId: 'antigravity',
+          agentName: 'Google Antigravity',
+          currentModel: 'gemini-4-neon',
+          context: { used: 112_000, size: 1_000_000, percentage: 11.2 },
+          liveTps,
+          quotaAgentId: 'antigravity',
+          onOpenDashboard: noop
+        })
+      );
+
+      // 标题行固定 h-5，实时速率徽章固定 h-5 与 min-w-[100px]，防止位数或状态切换引起高度/宽度抖动
+      expect(html).toContain('flex h-5 items-center justify-between');
+      expect(html).toContain('data-live-tps-badge=""');
+      expect(html).toContain('h-5 min-w-[100px]');
+      // 「本轮生成中」卡片在 waiting / streaming / holding 全程保持挂载，避免下方账号额度整体跳动
+      expect(html).toContain('data-session-tokens-card=""');
+      expect(html).toContain('本轮生成中');
+      // 底部说明固定单行 truncate + leading-4，避免工具态/流式态文案切换折行抖动
+      expect(html).toContain('data-live-tps-note=""');
+      expect(html).toContain('truncate text-[11px] leading-4');
+    }
+
+    // 顶栏触发器的实时速率同样预留固定最小宽度，防止右侧箭头与相邻按钮左右抖动
+    const triggerHtml = renderWithProviders(
+      createElement(SessionAgentUsagePopover, {
+        sessionId: 'ses_demo',
+        agentId: 'antigravity',
+        agentName: 'Google Antigravity',
+        currentModel: 'gemini-4-neon',
+        context: { used: 112_000, size: 1_000_000, percentage: 11.2 },
+        liveTps: { tps: 41.8, activeTool: false, phase: 'streaming' }
+      })
+    );
+    expect(triggerHtml).toContain('data-trigger-live-tps=""');
+    expect(triggerHtml).toContain('min-w-[82px]');
+    expect(triggerHtml).toContain('~41.8 t/s');
+  });
 });
