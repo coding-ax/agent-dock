@@ -7,7 +7,7 @@ import { resolveCwdArgument } from './cwd.js';
 export interface AssistantCliOptions { json?: boolean; from?: string }
 export interface TaskStartCliOptions extends AssistantCliOptions {
   title?: string; notes?: string; notesFile?: string; doneWhen?: string[];
-  expectMinutes?: string; agent?: string; cwd?: string; model?: string; reasoningEffort?: string; plan?: boolean;
+  expectMinutes?: string; profile?: string; agent?: string; cwd?: string; model?: string; reasoningEffort?: string; plan?: boolean;
 }
 export interface TaskAdoptCliOptions extends AssistantCliOptions {
   title?: string; notes?: string; notesFile?: string; doneWhen?: string[];
@@ -144,6 +144,7 @@ export function formatTask(task: Record<string, unknown>): string {
     : '';
   const supersededLine = formatSupersessionSummary(task);
   const execution = [
+    ...(task.routeId ? [`路由：${task.routeId}`] : []),
     `Agent：${task.agentId ?? '开工时继承主会话'}`,
     `目录：${task.cwd ?? '开工时继承主会话'}`,
     ...(task.model ? [`模型：${task.model}`] : []),
@@ -240,9 +241,11 @@ function readNotesOption(notes?: string, notesFile?: string): string | undefined
 
 export async function runTaskStart(taskId: string | undefined, options: TaskStartCliOptions): Promise<string> {
   const cwd = options.cwd ? resolveCwdArgument(options.cwd) : undefined;
+  const profileId = options.profile?.trim() || undefined;
   if (taskId) {
-    // 计划卡开工时也允许显式覆盖执行配置；不传则沿用登记时的值。
+    // 计划卡开工时也允许显式覆盖执行配置（含 --profile）；不传则沿用登记时的值。
     const result = await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(taskId)}/start`, 'POST', {
+      ...(profileId ? { profileId } : {}),
       ...(options.agent ? { agentId: options.agent } : {}),
       ...(cwd ? { cwd } : {}),
       ...(options.model ? { model: options.model } : {}),
@@ -259,6 +262,7 @@ export async function runTaskStart(taskId: string | undefined, options: TaskStar
   const result = await callDaemon(daemon(), '/api/assistant/tasks', 'POST', {
     title, ...(notes ? { notes } : {}), doneWhen,
     ...(options.expectMinutes ? { expectMinutes: Number(options.expectMinutes) } : {}),
+    ...(profileId ? { profileId } : {}),
     ...(options.agent ? { agentId: options.agent } : {}),
     ...(cwd ? { cwd } : {}),
     ...(options.model ? { model: options.model } : {}),
@@ -547,4 +551,51 @@ export async function runDraftDiscard(id: string, options: AssistantCliOptions):
   return print(await callDaemon(daemon(), `/api/assistant/drafts/${encodeURIComponent(id)}/discard`, 'POST', {
     ...fromFields(options.from)
   }), options.json);
+}
+
+export function formatRoutingPolicyState(state: Record<string, unknown>): string {
+  const policy = (state.policy && typeof state.policy === 'object' ? state.policy : {}) as Record<string, unknown>;
+  const enabled = policy.enabled === true;
+  const fallbackMode = String(policy.fallbackMode ?? 'inherit_main');
+  const defaultRouteId = typeof policy.defaultRouteId === 'string' ? policy.defaultRouteId : undefined;
+  const routes = Array.isArray(policy.routes) ? (policy.routes as Array<Record<string, unknown>>) : [];
+  const warnings = Array.isArray(state.warnings) ? (state.warnings as Array<Record<string, unknown>>) : [];
+  const renderedPrompt = typeof state.renderedPrompt === 'string' ? state.renderedPrompt : '';
+
+  const lines: string[] = [
+    `侧边任务模型路由策略：${enabled ? '已启用' : '已停用'}`,
+    `兜底行为：${fallbackMode === 'default_route' ? `默认路由（${defaultRouteId ?? '未指定'}）` : '继承主会话'}  用户显式指令优先：${policy.userOverrideFirst !== false ? '是' : '否'}`
+  ];
+  if (routes.length) {
+    lines.push('规则列表：');
+    for (const route of routes) {
+      const id = String(route.id ?? '');
+      const name = String(route.name ?? id);
+      const status = route.enabled === false ? '停用' : '启用';
+      const isDefault = fallbackMode === 'default_route' && defaultRouteId === id ? ' [默认]' : '';
+      const target = [
+        `agent=${String(route.agentId ?? '')}`,
+        ...(route.model ? [`model=${String(route.model)}`] : []),
+        ...(route.reasoningEffort ? [`reasoning=${String(route.reasoningEffort)}`] : [])
+      ].join(', ');
+      lines.push(`  - [${status}] ${id}（${name}）${isDefault} -> ${target}${route.when ? ` | ${String(route.when)}` : ''}`);
+    }
+  } else {
+    lines.push('规则列表：（空）');
+  }
+  if (warnings.length) {
+    lines.push('健康告警：');
+    for (const warning of warnings) {
+      lines.push(`  ! ${String(warning.message ?? warning.code ?? '')}`);
+    }
+  }
+  if (renderedPrompt) {
+    lines.push('', '注入预览：', renderedPrompt);
+  }
+  return lines.join('\n');
+}
+
+export async function runRoutingShow(options: AssistantCliOptions): Promise<string> {
+  const result = await callDaemon(daemon(), '/api/assistant/routing-policy', 'GET');
+  return options.json ? `${JSON.stringify(result, null, 2)}\n` : `${formatRoutingPolicyState(result)}\n`;
 }

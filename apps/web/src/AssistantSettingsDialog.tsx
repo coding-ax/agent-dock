@@ -9,6 +9,7 @@ import { HoverTooltip } from './HoverTooltip';
 import { Kitten } from './companion/Kitten';
 import { CatProfile } from './companion/CatProfile';
 import { CompanionPetPicker } from './companion/CompanionPetPicker';
+import { SideTaskRoutingPolicyPanel } from './SideTaskRoutingPolicyPanel';
 import { pickKittenName, sinceLabel } from './companion/companion-model';
 import { useCompanion } from './companion/useCompanion';
 import { useCompanionStore } from './companion/companion-store';
@@ -90,7 +91,9 @@ export function AssistantSettingsDialog({ onClose, onOpenMain, onAdopt, onOpenSe
         onOpenCeremony={handoffId => { onClose(); useCompanionStore.getState().openCeremony(handoffId); }}
       />}
 
-      <div className="px-4 py-3 text-[12px] leading-5 text-zinc-400 sm:px-5">
+      <SideTaskRoutingPolicyPanel mainAgentId={main?.agentId}/>
+
+      <div className="border-t border-zinc-100 px-4 py-3 text-[12px] leading-5 text-zinc-400 sm:px-5">
         
         {L("小猫派活、验收和 watch 用 CLI 完成：", "Delegation, reviews, and watches run via CLI: ")}<code className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[11px] text-zinc-600">agent-dock task|watch|notify -h</code>{L("。侧边会话只能", ". Side sessions can only run ")}<code className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[11px] text-zinc-600">task report</code>{L(" 和 ", " and ")}<code className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[11px] text-zinc-600">draft create</code>{L("。命令行认领：", ". Adopt via CLI: ")}<code className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[11px] text-zinc-600">{L("agent-dock main set --agent claude --name 小A同学", "agent-dock main set --agent claude --name Mochi")}</code>{L("。", ".")}
       </div>

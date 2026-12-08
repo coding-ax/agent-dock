@@ -2,6 +2,8 @@ import type {
   AskUserQuestionAnswerItem,
   AskUserQuestionAnswerPayload,
   AskUserQuestionConfig,
+  AssistantRoutingPolicy,
+  AssistantRoutingPolicyState,
   ConfirmActionDecision,
   ConfirmActionInteractionPayload,
   ConfirmActionRisk,
@@ -19,9 +21,13 @@ import type {
   HerdrInstallPhase,
   HerdrInstallState,
   HerdrProbeStatus,
+  ModelRouteRule,
   OutputPluginCatalogItem,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
+  RoutingFallbackMode,
+  RoutingPolicyPreset,
+  RoutingPolicyWarning,
   SessionEngineMeta,
   BoardActor,
   BoardColumnColor,
@@ -74,6 +80,8 @@ export type {
   AskUserQuestionAnswerItem,
   AskUserQuestionAnswerPayload,
   AskUserQuestionConfig,
+  AssistantRoutingPolicy,
+  AssistantRoutingPolicyState,
   ConfirmActionDecision,
   ConfirmActionInteractionPayload,
   ConfirmActionRisk,
@@ -91,9 +99,13 @@ export type {
   HerdrInstallPhase,
   HerdrInstallState,
   HerdrProbeStatus,
+  ModelRouteRule,
   OutputPluginCatalogItem,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
+  RoutingFallbackMode,
+  RoutingPolicyPreset,
+  RoutingPolicyWarning,
   SessionEngineMeta,
   BoardActor,
   BoardColumnColor,
@@ -518,6 +530,8 @@ export type AssistantTask = {
   staleNotifiedAt?: string; waitingSince?: string; waitingForMs?: number; stale?: boolean;
   /** 关闭时的取代事项或外部追踪链接。 */
   supersededBy?: TaskSupersession; externalRef?: string;
+  /** 命中模型路由策略时的规则 ID（--profile <id> 或 defaultRouteId）。 */
+  routeId?: string;
 };
 export type AssistantWatch = {
   id: string; ownerSessionId: string; name: string; command: string; cwd?: string;
@@ -1317,10 +1331,13 @@ export const api = {
   }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, undefined, true),
   assistantUpdateTask: (id: string, body: { title?: string; stageTitle?: string | null }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantClearMain: () => json<{ ok: boolean }>('/api/assistant/main', { method: 'DELETE' }),
-  assistantStartTask: (body: { title: string; notes?: string; doneWhen: string[]; expectMinutes?: number; agentId?: string; cwd?: string; model?: string; plan?: boolean }) => json<{ task: AssistantTask }>('/api/assistant/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantStartTask: (body: { title: string; notes?: string; doneWhen: string[]; expectMinutes?: number; profileId?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string; plan?: boolean }) => json<{ task: AssistantTask }>('/api/assistant/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantAdoptSession: (body: { sessionId: string; title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number }) => json<{ task: AssistantTask; session: Session; pendingInteraction?: unknown }>('/api/assistant/tasks/adopt', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantReleaseTask: (id: string) => json<{ released: true; task: AssistantTask; sessionId: string }>(`/api/assistant/tasks/${encodeURIComponent(id)}/release`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
-  assistantStartPlanned: (id: string) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
+  assistantStartPlanned: (id: string, body?: { profileId?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) }),
+  assistantRoutingPolicy: () => json<AssistantRoutingPolicyState>('/api/assistant/routing-policy', undefined, true),
+  saveAssistantRoutingPolicy: (policy: AssistantRoutingPolicy) => json<AssistantRoutingPolicyState>('/api/assistant/routing-policy', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(policy) }),
+  resetAssistantRoutingPolicy: () => json<AssistantRoutingPolicyState>('/api/assistant/routing-policy', { method: 'DELETE' }),
   assistantReviewTask: (id: string, body: { verdict: 'accepted' | 'rework' | 'needs_user' | 'cancelled'; checks?: Array<{ criterion: string; met: boolean; evidence?: string }>; note?: string; supersededBy?: TaskSupersession | string; externalRef?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/review`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantCancelTask: (id: string, reason?: string, closure?: { supersededBy?: TaskSupersession | string; externalRef?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reason, ...(closure ?? {}) }) }),
   assistantAddWatch: (body: { name: string; command: string; cwd?: string; every?: string; timeout?: string; mode?: 'once' | 'repeat'; cooldown?: string; expires?: string }) => json<{ watch: AssistantWatch }>('/api/assistant/watches', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),

@@ -13,6 +13,7 @@ export * from './task-recovery.js';
 export * from './rich-markdown.js';
 export * from './i18n/index.js';
 export * from './execution-engine.js';
+export * from './routing-policy.js';
 import type { BoardRepository } from './boards.js';
 import type { TaskRecoveryRepository } from './task-recovery.js';
 import { executionEngines, type EngineCapabilities, type ExecutionEngineId, type SessionEngineMeta } from './execution-engine.js';
