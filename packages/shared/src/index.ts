@@ -13,8 +13,10 @@ export * from './task-recovery.js';
 export * from './rich-markdown.js';
 export * from './i18n/index.js';
 export * from './execution-engine.js';
+export * from './agent-env.js';
 import type { BoardRepository } from './boards.js';
 import type { TaskRecoveryRepository } from './task-recovery.js';
+import { agentEnvRecordSchema } from './agent-env.js';
 import { executionEngines, type EngineCapabilities, type ExecutionEngineId, type SessionEngineMeta } from './execution-engine.js';
 import { tShared, type Locale } from './i18n/index.js';
 
@@ -120,7 +122,11 @@ export const agentConfigSchema = z.object({
   fastMode: z.boolean().optional(),
   version: z.string().optional(),
   cwd: z.string().optional(),
-  env: z.record(z.string(), z.string()).default({}),
+  env: agentEnvRecordSchema.default({}),
+  /** 内置 Agent 扫描/发现阶段自带的默认环境变量（只读基准层，重启与 rescan 时刷新）。 */
+  defaultEnv: agentEnvRecordSchema.optional(),
+  /** 用户在设置页或 API 显式配置的额外环境变量（覆写层，重启与 rescan 时保留）。 */
+  userEnv: agentEnvRecordSchema.optional(),
   systemPrompt: z.string().optional(),
   permissionMode: z.enum(permissionModes).default('full-trust'),
   timeout: z.number().positive().default(600),

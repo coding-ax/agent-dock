@@ -158,4 +158,47 @@ describe('server gateway model cache sync & PATCH /config feedback', () => {
       await app.close();
     }
   });
+
+  it('passes updated agent.env to model probes and invalidates cache immediately on PUT /api/agents/:id (#70)', async () => {
+    const seenEnvs: Array<Record<string, string>> = [];
+    const probeAcp = vi.fn(async (agent: AgentConfig) => {
+      seenEnvs.push({ ...agent.env });
+      const proxy = agent.env.HTTP_PROXY ?? 'direct';
+      return {
+        models: [{ id: `model-via-${proxy}`, name: `model-via-${proxy}` }],
+        defaultModel: `model-via-${proxy}`,
+        reasoningEfforts: [],
+        source: 'acp' as const
+      };
+    });
+
+    const before = await discoverAgentModels(testAgent, undefined, false, 'acpx', {
+      probeAcp,
+      externalConfigFingerprint: 'fp-same'
+    });
+    expect(before.models.map(m => m.id)).toEqual(['model-via-direct']);
+
+    const withProxy: AgentConfig = {
+      ...testAgent,
+      env: { HTTP_PROXY: 'http://127.0.0.1:7890' }
+    };
+    const after = await discoverAgentModels(withProxy, undefined, false, 'acpx', {
+      probeAcp,
+      externalConfigFingerprint: 'fp-same'
+    });
+    expect(after.models.map(m => m.id)).toEqual(['model-via-http://127.0.0.1:7890']);
+    expect(seenEnvs).toEqual([{}, { HTTP_PROXY: 'http://127.0.0.1:7890' }]);
+
+    // CLI 兜底探测同样接收 agent.env
+    const seenCliEnvs: Array<Record<string, string> | undefined> = [];
+    const cliResult = await discoverAgentModels(withProxy, undefined, true, 'herder', {
+      probeCli: async (_agentId, agentEnv) => {
+        seenCliEnvs.push(agentEnv);
+        return [{ id: 'cli-proxy-model', name: 'cli-proxy-model' }];
+      },
+      externalConfigFingerprint: 'fp-same'
+    });
+    expect(cliResult.models.map(m => m.id)).toEqual(['cli-proxy-model']);
+    expect(seenCliEnvs).toEqual([{ HTTP_PROXY: 'http://127.0.0.1:7890' }]);
+  });
 });

@@ -2,24 +2,70 @@ import { describe, expect, it } from 'vitest';
 import {
   agentToDraft,
   canSave,
+  createEnvEntry,
   detectKnownCliLaunchHint,
   draftToPayload,
+  entriesToEnvRecord,
   formatAgentArgs,
+  formatDotenvText,
+  isSensitiveAgentEnvKey,
   nameToId,
   newAgentDraft,
   parseAgentArgs,
+  parseDotenvText,
   uniqueAgentId,
-  validateDraft
+  updateAgentPayload,
+  validateDraft,
+  validateEnvEntries
 } from './agent-config-form.js';
+import type { Agent } from './api.js';
 
 describe('agentToDraft / newAgentDraft', () => {
-  it('空模板四项都为空', () => {
-    expect(newAgentDraft()).toEqual({ name: '', command: '', args: '', cwd: '' });
+  it('空模板五项都为空', () => {
+    expect(newAgentDraft()).toEqual({ name: '', command: '', args: '', cwd: '', envEntries: [] });
   });
 
-  it('回填可编辑的四个字段（含启动参数）', () => {
-    const draft = agentToDraft({ id: 'x', name: 'X', command: '/bin/x', cwd: '/tmp/work', args: ['acp', '--flag', 'a b'], protocol: 'acp', env: { A: '1' }, permissionMode: 'full-trust', timeout: 42, capabilities: { pause: true, resume: false }, builtin: true, extraModels: ['m1'] });
-    expect(draft).toEqual({ name: 'X', command: '/bin/x', args: 'acp --flag "a b"', cwd: '/tmp/work' });
+  it('回填可编辑字段与用户层环境变量（内置默认项不混入用户草稿）', () => {
+    const draft = agentToDraft({
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      command: '/opt/homebrew/bin/agy',
+      cwd: '/tmp/work',
+      args: ['acp', '--flag', 'a b'],
+      protocol: 'acp',
+      defaultEnv: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1' },
+      userEnv: { HTTP_PROXY: 'http://127.0.0.1:7890' },
+      env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1', HTTP_PROXY: 'http://127.0.0.1:7890' },
+      permissionMode: 'full-trust',
+      timeout: 42,
+      capabilities: { pause: true, resume: false },
+      builtin: true,
+      extraModels: ['m1']
+    });
+    expect(draft.name).toBe('Google Antigravity');
+    expect(draft.command).toBe('/opt/homebrew/bin/agy');
+    expect(draft.args).toBe('acp --flag "a b"');
+    expect(draft.cwd).toBe('/tmp/work');
+    expect(draft.envEntries?.map(({ key, value }) => ({ key, value }))).toEqual([
+      { key: 'HTTP_PROXY', value: 'http://127.0.0.1:7890' }
+    ]);
+  });
+
+  it('兼容旧版无 userEnv 的内置 Agent：从 env 推导非默认项回填', () => {
+    const draft = agentToDraft({
+      id: 'x',
+      name: 'X',
+      command: '/bin/x',
+      cwd: '/tmp/work',
+      args: [],
+      protocol: 'acp',
+      env: { A: '1' },
+      permissionMode: 'full-trust',
+      timeout: 42,
+      capabilities: { pause: true, resume: false },
+      builtin: true
+    });
+    expect(draft.envEntries?.map(({ key, value }) => ({ key, value }))).toEqual([{ key: 'A', value: '1' }]);
   });
 });
 
@@ -61,9 +107,9 @@ describe('uniqueAgentId', () => {
   });
 });
 
-describe('validateDraft', () => {
-  it('名称与启动命令齐了就能存，工作目录可以留空', () => {
-    const draft = { name: 'B', command: 'bot', cwd: '' };
+describe('validateDraft & validateEnvEntries', () => {
+  it('名称与启动命令齐了就能存，工作目录与空环境变量行允许留空', () => {
+    const draft = { name: 'B', command: 'bot', cwd: '', envEntries: [createEnvEntry('', '')] };
     expect(validateDraft(draft)).toEqual([]);
     expect(canSave(draft)).toBe(true);
   });
@@ -73,29 +119,209 @@ describe('validateDraft', () => {
     expect(fields).toEqual(['name', 'command']);
     expect(canSave({ name: '', command: 'bot', cwd: '' })).toBe(false);
   });
+
+  it('内置 Agent 仅校验环境变量，并正确拦截非法名、重复名与 NUL 值，允许大小写区分与空值', () => {
+    // 大小写区分（HTTP_PROXY 与 http_proxy 可共存）与空值（清空继承代理）均合法
+    expect(validateEnvEntries([
+      createEnvEntry(' HTTP_PROXY ', 'http://127.0.0.1:7890'),
+      createEnvEntry('http_proxy', ''),
+      createEnvEntry('NO_PROXY', 'localhost,127.0.0.1')
+    ])).toEqual([]);
+
+    const errs = validateEnvEntries([
+      createEnvEntry('', 'orphan-value'),
+      createEnvEntry('1BAD', 'x'),
+      createEnvEntry('HTTP-PROXY', 'x'),
+      createEnvEntry('DUP_KEY', '1'),
+      createEnvEntry(' DUP_KEY ', '2'),
+      createEnvEntry('NUL_KEY', 'a\0b')
+    ]);
+    expect(errs.map(e => ({ index: e.index, field: e.field }))).toEqual([
+      { index: 0, field: 'key' },
+      { index: 1, field: 'key' },
+      { index: 2, field: 'key' },
+      { index: 4, field: 'key' },
+      { index: 5, field: 'value' }
+    ]);
+
+    expect(canSave({ name: '', command: '', cwd: '', envEntries: [createEnvEntry('HTTP_PROXY', 'http://127.0.0.1:7890')] }, { builtin: true })).toBe(true);
+    expect(canSave({ name: '', command: '', cwd: '', envEntries: [createEnvEntry('BAD-KEY', '1')] }, { builtin: true })).toBe(false);
+    expect(canSave({ name: 'B', command: 'b', cwd: '' }, { dotenvErrors: [{ line: 1, message: 'err' }] })).toBe(false);
+  });
+
+  it('trim 环境变量名与值，并识别敏感 key', () => {
+    expect(entriesToEnvRecord([
+      createEnvEntry('  HTTP_PROXY  ', '  http://127.0.0.1:7890  '),
+      createEnvEntry('NO_PROXY', '   '),
+      createEnvEntry('', '')
+    ])).toEqual({
+      HTTP_PROXY: 'http://127.0.0.1:7890',
+      NO_PROXY: ''
+    });
+
+    expect(isSensitiveAgentEnvKey('OPENAI_API_KEY')).toBe(true);
+    expect(isSensitiveAgentEnvKey('ANTHROPIC_AUTH_TOKEN')).toBe(true);
+    expect(isSensitiveAgentEnvKey('CLIENT_SECRET')).toBe(true);
+    expect(isSensitiveAgentEnvKey('PROXY_PASSWORD')).toBe(true);
+    expect(isSensitiveAgentEnvKey('HTTP_PROXY')).toBe(false);
+  });
 });
 
-describe('draftToPayload', () => {
-  it('只下发三个字段，工作目录留空时省略该键', () => {
+describe('parseDotenvText & formatDotenvText', () => {
+  it('往返解析 .env 文本（支持注释、空行、export 前缀、引号转义与含等号的值）', () => {
+    const parsed = parseDotenvText([
+      '# Proxy isolation',
+      '',
+      'export HTTP_PROXY=http://127.0.0.1:7890',
+      'HTTPS_PROXY="http://127.0.0.1:7890"',
+      "NO_PROXY='localhost,127.0.0.1'",
+      'EMPTY_VAR=',
+      'BASE64_TOKEN=abc==def=',
+      'QUOTED_VAL="line1\\nline2 \\"quoted\\""'
+    ].join('\n'));
+    expect(parsed.errors).toEqual([]);
+    expect(parsed.entries.map(({ key, value }) => [key, value])).toEqual([
+      ['HTTP_PROXY', 'http://127.0.0.1:7890'],
+      ['HTTPS_PROXY', 'http://127.0.0.1:7890'],
+      ['NO_PROXY', 'localhost,127.0.0.1'],
+      ['EMPTY_VAR', ''],
+      ['BASE64_TOKEN', 'abc==def='],
+      ['QUOTED_VAL', 'line1\nline2 "quoted"']
+    ]);
+
+    const formatted = formatDotenvText(parsed.entries);
+    const roundtrip = parseDotenvText(formatted);
+    expect(roundtrip.errors).toEqual([]);
+    expect(roundtrip.entries.map(({ key, value }) => [key, value])).toEqual(
+      parsed.entries.map(({ key, value }) => [key, value])
+    );
+  });
+
+  it('精确报告缺少等号、非法变量名与重复变量名所在行号', () => {
+    const parsed = parseDotenvText([
+      'HTTP_PROXY=http://127.0.0.1:7890',
+      'INVALID_LINE_NO_EQUALS',
+      '123_BAD=value',
+      'HTTP_PROXY=http://127.0.0.1:8080'
+    ].join('\n'));
+    expect(parsed.errors.map(err => err.line)).toEqual([2, 3, 4]);
+  });
+});
+
+describe('draftToPayload & updateAgentPayload', () => {
+  it('只下发必填与已填字段，工作目录与空环境变量省略', () => {
     const payload = draftToPayload({ name: ' B ', command: ' /bin/b ', cwd: '   ' }) as any;
     expect(payload).toEqual({ name: 'B', command: '/bin/b' });
     // 空串不能写成一个真实的空路径——省略即「跟随会话 cwd」。
     expect('cwd' in payload).toBe(false);
+    expect('env' in payload).toBe(false);
   });
 
-  it('工作目录有值时下发（去空白）', () => {
-    expect(draftToPayload({ name: 'B', command: 'b', cwd: ' /tmp/w ' })).toEqual({ name: 'B', command: 'b', cwd: '/tmp/w' });
+  it('工作目录与环境变量有值时下发（去空白）', () => {
+    expect(draftToPayload({
+      name: 'B',
+      command: 'b',
+      cwd: ' /tmp/w ',
+      envEntries: [createEnvEntry(' HTTP_PROXY ', ' http://127.0.0.1:7890 ')]
+    })).toEqual({
+      name: 'B',
+      command: 'b',
+      cwd: '/tmp/w',
+      env: { HTTP_PROXY: 'http://127.0.0.1:7890' },
+      userEnv: { HTTP_PROXY: 'http://127.0.0.1:7890' }
+    });
   });
 
   it('不再下发已从表单移除的字段；args 留空时省略，填写时按数组下发', () => {
     const payload = draftToPayload({ name: 'B', command: 'b', args: '   ', cwd: '' }) as any;
-    // 未填 args 时省略该键，走服务端 schema 默认值。
-    for (const key of ['args', 'protocol', 'env', 'systemPrompt', 'timeout', 'permissionMode', 'extraModels', 'model', 'reasoningEffort', 'capabilities']) {
+    // 未填 args 与 env 时省略对应键，走服务端 schema 默认值。
+    for (const key of ['args', 'protocol', 'env', 'userEnv', 'systemPrompt', 'timeout', 'permissionMode', 'extraModels', 'model', 'reasoningEffort', 'capabilities']) {
       expect(key in payload).toBe(false);
     }
 
     const withArgs = draftToPayload({ name: 'Agy', command: 'agy', args: 'acp --profile "my work"', cwd: '' });
     expect(withArgs).toEqual({ name: 'Agy', command: 'agy', args: ['acp', '--profile', 'my work'] });
+  });
+
+  it('updateAgentPayload 更新内置 Agent 时完整保留扫描字段与 defaultEnv，并合并 userEnv', () => {
+    const builtin: Agent = {
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      command: '/opt/homebrew/bin/agy',
+      args: ['acp'],
+      protocol: 'acp',
+      version: '1.5.17',
+      cwd: '/Users/test',
+      idleTimeoutMs: 900_000,
+      authErrorPattern: 'UNAUTHENTICATED',
+      defaultEnv: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1' },
+      env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1' },
+      permissionMode: 'full-trust',
+      timeout: 600,
+      capabilities: { pause: false, resume: true },
+      builtin: true
+    };
+    const payload = updateAgentPayload(builtin, {
+      name: 'ignored',
+      command: 'ignored',
+      cwd: '',
+      envEntries: [
+        createEnvEntry('HTTP_PROXY', 'http://127.0.0.1:7890'),
+        createEnvEntry('AGY_CLI_AUTO_COMPACT_OVERRIDE', '0')
+      ]
+    });
+    expect(payload).toMatchObject({
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      command: '/opt/homebrew/bin/agy',
+      args: ['acp'],
+      protocol: 'acp',
+      version: '1.5.17',
+      idleTimeoutMs: 900_000,
+      authErrorPattern: 'UNAUTHENTICATED',
+      defaultEnv: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1' },
+      userEnv: {
+        HTTP_PROXY: 'http://127.0.0.1:7890',
+        AGY_CLI_AUTO_COMPACT_OVERRIDE: '0'
+      },
+      env: {
+        AGY_CLI_AUTO_COMPACT_OVERRIDE: '0',
+        HTTP_PROXY: 'http://127.0.0.1:7890'
+      }
+    });
+  });
+
+  it('updateAgentPayload 更新自定义 Agent 时携带 id 并支持清空历史 env', () => {
+    const custom: Agent = {
+      id: 'my-bot',
+      name: 'My Bot',
+      command: '/usr/local/bin/bot',
+      args: ['--old'],
+      protocol: 'acp',
+      engine: 'herder',
+      env: { OLD_KEY: '1' },
+      userEnv: { OLD_KEY: '1' },
+      permissionMode: 'full-trust',
+      timeout: 600,
+      capabilities: { pause: false, resume: true },
+      builtin: false
+    };
+    const payload = updateAgentPayload(custom, {
+      name: 'My Bot v2',
+      command: '/usr/local/bin/bot2',
+      args: '--acp',
+      cwd: '',
+      envEntries: []
+    });
+    expect(payload).toMatchObject({
+      id: 'my-bot',
+      name: 'My Bot v2',
+      command: '/usr/local/bin/bot2',
+      args: ['--acp'],
+      engine: 'herder',
+      userEnv: {},
+      env: {}
+    });
   });
 });
 

@@ -8,6 +8,7 @@ import { verifyWebToken, webAccessCookieName } from './web-access.js';
 import { buildApp, RECORD_EVENT_LIMIT, TURN_EVENT_BYTE_LIMIT, TURN_EVENT_ROW_LIMIT } from './app.js';
 import { ShareLinkService } from './share-link.js';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
+import { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { RuntimeError } from '@agent-dock/agent-dock-shared';
 import { larkBotsConfigKey, larkCredentialsConfigKey } from './lark/config.js';
 
@@ -925,6 +926,96 @@ describe('agent enable/disable route', () => {
       conflicts: []
     });
     expect(rescanBuiltinAgents).toHaveBeenCalledWith(discovered);
+  });
+
+  it('redacts agent env for session share tokens while exposing layered env to master tokens and returning 400 on invalid env (#70)', async () => {
+    const secret = 'agent-env-test-secret-0123456789abcdef';
+    const remote = { remoteAddress: '192.168.1.9', headers: { host: '192.168.1.9:4310' } };
+    const { issueMasterToken, issueSessionToken } = await import('./web-access.js');
+    const masterToken = issueMasterToken(secret);
+    const sessionToken = issueSessionToken('ses_env_1', secret);
+    const repos = createRepositories(':memory:');
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+      driverFactory: () => ({ start: async () => {}, send: async () => {}, interrupt: async () => {}, resume: async () => {}, stop: async () => {} })
+    });
+    await runtime.initialize([{
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      command: '/opt/homebrew/bin/agy',
+      args: ['acp'],
+      protocol: 'acp',
+      env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1' },
+      permissionMode: 'full-trust',
+      timeout: 600,
+      capabilities: { pause: false, resume: true },
+      builtin: true
+    }]);
+
+    const app = await buildApp(runtime, { webAuth: { enabled: true, secret }, lark: { env: {} } });
+    apps.push(app);
+    try {
+      // Master 保存额外环境变量（含敏感 key）
+      const savedRes = await app.inject({
+        method: 'PUT',
+        url: `/api/agents/antigravity?t=${masterToken}`,
+        ...remote,
+        payload: {
+          id: 'antigravity',
+          name: 'Google Antigravity',
+          command: '/opt/homebrew/bin/agy',
+          args: ['acp'],
+          protocol: 'acp',
+          userEnv: {
+            HTTP_PROXY: 'http://127.0.0.1:7890',
+            API_TOKEN: 'secret-token-value'
+          }
+        }
+      });
+      expect(savedRes.statusCode).toBe(200);
+      expect(savedRes.json()).toMatchObject({
+        defaultEnv: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1' },
+        userEnv: { HTTP_PROXY: 'http://127.0.0.1:7890', API_TOKEN: 'secret-token-value' },
+        env: {
+          AGY_CLI_AUTO_COMPACT_OVERRIDE: '1',
+          HTTP_PROXY: 'http://127.0.0.1:7890',
+          API_TOKEN: 'secret-token-value'
+        }
+      });
+
+      // Master 拉取可见完整 env 分层
+      const masterList = await app.inject({ method: 'GET', url: `/api/agents?includeDisabled=1&t=${masterToken}`, ...remote });
+      expect(masterList.statusCode).toBe(200);
+      expect(masterList.json()[0]).toMatchObject({
+        defaultEnv: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1' },
+        userEnv: { HTTP_PROXY: 'http://127.0.0.1:7890', API_TOKEN: 'secret-token-value' }
+      });
+
+      // 会话分享令牌拉取必须剥离 env / defaultEnv / userEnv，防止泄露敏感凭据
+      const sessionList = await app.inject({ method: 'GET', url: `/api/agents?t=${sessionToken}`, ...remote });
+      expect(sessionList.statusCode).toBe(200);
+      expect(sessionList.json()[0].env).toEqual({});
+      expect(sessionList.json()[0].defaultEnv).toBeUndefined();
+      expect(sessionList.json()[0].userEnv).toBeUndefined();
+
+      // 非法环境变量名返回 400 INVALID_AGENT_CONFIG
+      const invalidRes = await app.inject({
+        method: 'PUT',
+        url: `/api/agents/antigravity?t=${masterToken}`,
+        ...remote,
+        payload: {
+          id: 'antigravity',
+          name: 'Google Antigravity',
+          command: '/opt/homebrew/bin/agy',
+          args: ['acp'],
+          userEnv: { '123_BAD': 'oops' }
+        }
+      });
+      expect(invalidRes.statusCode).toBe(400);
+      expect(invalidRes.json().error.code).toBe('INVALID_AGENT_CONFIG');
+    } finally {
+      repos.close();
+    }
   });
 });
 

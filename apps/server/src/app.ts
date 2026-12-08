@@ -447,10 +447,14 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   }
   await registerLarkRoutes(app, { ...options.lark, streams, assistant: options.lark?.assistant ?? options.assistant, runtime: options.lark?.runtime ?? runtime, ...(options.outputPlugins ? { outputPlugins: options.lark?.outputPlugins ?? options.outputPlugins } : {}), ...(options.askUserQuestion ? { askUserQuestion: options.lark?.askUserQuestion ?? options.askUserQuestion } : {}), ...(options.larkAvatar ? { larkAvatar: options.larkAvatar } : {}), ...(options.taskRecovery ? { taskRecovery: options.lark?.taskRecovery ?? options.taskRecovery } : {}) });
   app.get('/api/agents', async request => {
-    // 停用的内置 agent 只在配置面板展示，面板入口仅 master token 可用（会话令牌拿到的列表不含停用项）。
+    // 停用的内置 agent 与环境变量仅在管理面板展示，仅 master token / 本机所有者可见；
+    // 会话分享令牌拿到的列表不含停用项，且剥离 env（可能包含 API Key / 代理凭据等敏感值）。
     const url = new URL(request.url, 'http://agent-dock.local');
-    const includeDisabled = url.searchParams.get('includeDisabled') === '1' && (!webAuthEnabled || (request as unknown as { webClaim?: VerifiedWebToken | null }).webClaim?.kind === 'master');
-    return runtime.listAgents(includeDisabled);
+    const isMaster = !webAuthEnabled || (request as unknown as { webClaim?: VerifiedWebToken | null }).webClaim?.kind === 'master';
+    const includeDisabled = url.searchParams.get('includeDisabled') === '1' && isMaster;
+    const agents = await runtime.listAgents(includeDisabled);
+    if (isMaster) return agents;
+    return agents.map(({ defaultEnv: _defaultEnv, userEnv: _userEnv, ...agent }) => ({ ...agent, env: {} }));
   });
   // 账号额度属于本机控制台所有者，不放在 /api/agents 下（会话分享令牌可读该前缀）。
   type UsageQuotaQuery = { agentId?: string; model?: string; sessionId?: string; source?: string; refresh?: string };
