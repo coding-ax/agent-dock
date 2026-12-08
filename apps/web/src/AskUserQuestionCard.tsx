@@ -36,6 +36,61 @@ interface QuestionDraftState {
 
 type DraftMap = Record<string, QuestionDraftState>;
 
+/**
+ * 判断当前浏览器是否存在覆盖目标元素（或其内部文本）的非空文本选区。
+ * 用于在用户拖拽选中选项文案后松开鼠标时，避免误触单选/多选状态切换。
+ */
+export function hasActiveTextSelection(
+  target?: Node | null,
+  selection: Selection | null = typeof window !== 'undefined' ? window.getSelection() : null
+): boolean {
+  if (!selection || selection.isCollapsed) return false;
+  if (selection.toString().length === 0) return false;
+  if (!target) return true;
+
+  if (typeof selection.containsNode === 'function') {
+    try {
+      if (selection.containsNode(target, true)) return true;
+    } catch {
+      // Fallback below if containsNode throws on detached nodes
+    }
+  }
+
+  const overlapsTarget = (node: Node | null | undefined): boolean => {
+    if (!node) return false;
+    if (node === target) return true;
+    if (typeof target.contains === 'function' && target.contains(node)) return true;
+    if (typeof node.contains === 'function' && node.contains(target)) return true;
+    return false;
+  };
+
+  if (overlapsTarget(selection.anchorNode) || overlapsTarget(selection.focusNode)) {
+    return true;
+  }
+
+  if (selection.rangeCount > 0 && typeof selection.getRangeAt === 'function') {
+    try {
+      const range = selection.getRangeAt(0);
+      if (
+        overlapsTarget(range.startContainer)
+        || overlapsTarget(range.endContainer)
+        || overlapsTarget(range.commonAncestorContainer)
+      ) {
+        return true;
+      }
+    } catch {
+      // Ignore range errors
+    }
+  }
+
+  return false;
+}
+
+/** 自定义 role="radio" / role="checkbox" 选项控件的键盘激活键（Space / Enter）。 */
+export function isAskOptionActivationKey(key: string): boolean {
+  return key === ' ' || key === 'Spacebar' || key === 'Enter';
+}
+
 function initialDrafts(spec: AskUserQuestionSpec): DraftMap {
   const result: DraftMap = {};
   for (const question of spec.questions) {
@@ -293,7 +348,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
         data-ask-card-id={spec.id}
         data-ask-card-state="skipped"
         data-ask-card-source={answered.source}
-        className="ui-timeline-item my-3 max-w-[78ch] overflow-hidden rounded-2xl border border-zinc-200/85 bg-[rgb(var(--surface))]"
+        className="ui-timeline-item my-3 max-w-[78ch] select-text overflow-hidden rounded-2xl border border-zinc-200/85 bg-[rgb(var(--surface))]"
       >
         <div className="flex flex-wrap items-center gap-2 bg-zinc-50/75 px-3.5 py-2.5">
           <span className="grid h-6 w-6 shrink-0 place-items-center rounded-lg border border-zinc-200 bg-zinc-100 text-zinc-500">
@@ -336,7 +391,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
         data-ask-card-id={spec.id}
         data-ask-card-state="answered"
         data-ask-card-source={answered.source}
-        className={`ui-timeline-item my-3 max-w-[78ch] overflow-hidden rounded-2xl border bg-[rgb(var(--surface))] ${
+        className={`ui-timeline-item my-3 max-w-[78ch] select-text overflow-hidden rounded-2xl border bg-[rgb(var(--surface))] ${
           isAssistant ? 'ui-kitten-card' : 'border-emerald-200/80'
         }`}
       >
@@ -533,13 +588,15 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
     void onSkip();
   };
 
+  const isInteractionDisabled = disabled || submitting;
+
   return (
     <section
       aria-label={spec.title || L("需要你的确认", "Your Input Needed")}
       data-ask-card=""
       data-ask-card-id={spec.id}
       data-ask-card-state="pending"
-      className="ui-timeline-item my-3 max-w-[78ch] overflow-hidden rounded-2xl border border-zinc-200 bg-[rgb(var(--surface))] shadow-[0_2px_12px_rgba(24,24,27,0.04)]"
+      className="ui-timeline-item my-3 max-w-[78ch] select-text overflow-hidden rounded-2xl border border-zinc-200 bg-[rgb(var(--surface))] shadow-[0_2px_12px_rgba(24,24,27,0.04)]"
     >
       <header className="flex flex-wrap items-start gap-2.5 border-b border-zinc-200/80 bg-zinc-50/75 px-4 py-3">
         <span className="mt-0.5 grid h-7 w-7 shrink-0 place-items-center rounded-xl border border-sky-200/80 bg-sky-50 text-sky-700">
@@ -547,7 +604,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
         </span>
         <div className="min-w-0 flex-1">
           <div className="flex flex-wrap items-center gap-2">
-            <h3 className="m-0 text-[14px] font-semibold leading-5 text-zinc-900 [overflow-wrap:anywhere]">
+            <h3 className="m-0 select-text text-[14px] font-semibold leading-5 text-zinc-900 [overflow-wrap:anywhere]">
               {spec.title || L("需要你的确认", "Your Input Needed")}
             </h3>
             <span className="ml-auto shrink-0 rounded-full border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-500">
@@ -555,7 +612,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
             </span>
           </div>
           {spec.description && (
-            <p className="mb-0 mt-1 text-[12.5px] leading-5 text-zinc-500 [overflow-wrap:anywhere]">
+            <p className="mb-0 mt-1 select-text text-[12.5px] leading-5 text-zinc-500 [overflow-wrap:anywhere]">
               {spec.description}
             </p>
           )}
@@ -577,7 +634,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
                 )}
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[14px] font-medium leading-6 text-zinc-900 [overflow-wrap:anywhere]">
+                    <span className="select-text text-[14px] font-medium leading-6 text-zinc-900 [overflow-wrap:anywhere]">
                       {question.prompt}
                     </span>
                     {multiQuestion && question.multi && (
@@ -599,15 +656,26 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
                   {question.options.map(option => {
                     const selected = draft.selectedValues.includes(option.value);
                     return (
-                      <button
+                      <div
                         key={option.value}
-                        type="button"
                         role={question.multi ? 'checkbox' : 'radio'}
                         aria-checked={selected}
-                        disabled={disabled || submitting}
+                        aria-disabled={isInteractionDisabled || undefined}
+                        tabIndex={isInteractionDisabled ? -1 : 0}
                         data-ask-option={option.value}
-                        onClick={() => toggleOption(question, option.value)}
-                        className={`ui-press flex w-full items-start gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                        onClick={event => {
+                          if (isInteractionDisabled) return;
+                          if (event.detail !== 0 && hasActiveTextSelection(event.currentTarget)) return;
+                          toggleOption(question, option.value);
+                        }}
+                        onKeyDown={event => {
+                          if (isInteractionDisabled || !isAskOptionActivationKey(event.key)) return;
+                          event.preventDefault();
+                          toggleOption(question, option.value);
+                        }}
+                        className={`flex w-full select-text items-start gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-[rgb(var(--accent)/0.24)] ${
+                          isInteractionDisabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+                        } ${
                           selected
                             ? 'border-sky-500/80 bg-sky-50/75 ring-1 ring-sky-500/20'
                             : 'border-zinc-200 bg-[rgb(var(--surface))] hover:border-zinc-300 hover:bg-zinc-50/80'
@@ -615,7 +683,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
                       >
                         <span
                           aria-hidden="true"
-                          className={`mt-0.5 grid h-[18px] w-[18px] shrink-0 place-items-center border transition-colors ${
+                          className={`mt-0.5 grid h-[18px] w-[18px] shrink-0 select-none place-items-center border transition-colors ${
                             question.multi ? 'rounded-[5px]' : 'rounded-full'
                           } ${
                             selected
@@ -629,13 +697,13 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
                               : <span className="ui-icon-pop h-2 w-2 rounded-full bg-white"/>
                           )}
                         </span>
-                        <span className="min-w-0 flex-1">
+                        <span className="min-w-0 flex-1 select-text">
                           <span className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-[13.5px] font-medium leading-5 text-zinc-900 [overflow-wrap:anywhere]">
+                            <span className="select-text text-[13.5px] font-medium leading-5 text-zinc-900 [overflow-wrap:anywhere]">
                               {option.label}
                             </span>
                             {option.recommended && (
-                              <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-sky-200 bg-sky-50 px-1.5 py-px text-[11px] font-medium leading-4 text-sky-700">
+                              <span className="inline-flex shrink-0 select-none items-center gap-0.5 rounded-full border border-sky-200 bg-sky-50 px-1.5 py-px text-[11px] font-medium leading-4 text-sky-700">
                                 <Sparkles size={10} className="shrink-0"/>
                                 
                                 {L("推荐", "Recommended")}
@@ -643,12 +711,12 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
                             )}
                           </span>
                           {option.description && (
-                            <span className="mt-0.5 block text-[12.5px] leading-5 text-zinc-500 [overflow-wrap:anywhere]">
+                            <span className="mt-0.5 block select-text text-[12.5px] leading-5 text-zinc-500 [overflow-wrap:anywhere]">
                               {option.description}
                             </span>
                           )}
                         </span>
-                      </button>
+                      </div>
                     );
                   })}
                 </div>
@@ -657,14 +725,25 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
               {question.allowOther && (
                 <div>
                   {!isOtherOnly && (
-                    <button
-                      type="button"
+                    <div
                       role={question.multi ? 'checkbox' : 'radio'}
                       aria-checked={draft.otherSelected}
-                      disabled={disabled || submitting}
+                      aria-disabled={isInteractionDisabled || undefined}
+                      tabIndex={isInteractionDisabled ? -1 : 0}
                       data-ask-other-toggle={question.id}
-                      onClick={() => toggleOther(question)}
-                      className={`ui-press flex w-full items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                      onClick={event => {
+                        if (isInteractionDisabled) return;
+                        if (event.detail !== 0 && hasActiveTextSelection(event.currentTarget)) return;
+                        toggleOther(question);
+                      }}
+                      onKeyDown={event => {
+                        if (isInteractionDisabled || !isAskOptionActivationKey(event.key)) return;
+                        event.preventDefault();
+                        toggleOther(question);
+                      }}
+                      className={`flex w-full select-text items-center gap-3 rounded-xl border px-3.5 py-2.5 text-left transition-colors focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-[rgb(var(--accent)/0.24)] ${
+                        isInteractionDisabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+                      } ${
                         draft.otherSelected
                           ? 'border-sky-500/80 bg-sky-50/75 ring-1 ring-sky-500/20'
                           : 'border-dashed border-zinc-300 bg-zinc-50/50 hover:border-zinc-400 hover:bg-zinc-50'
@@ -672,7 +751,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
                     >
                       <span
                         aria-hidden="true"
-                        className={`grid h-[18px] w-[18px] shrink-0 place-items-center border transition-colors ${
+                        className={`grid h-[18px] w-[18px] shrink-0 select-none place-items-center border transition-colors ${
                           question.multi ? 'rounded-[5px]' : 'rounded-full'
                         } ${
                           draft.otherSelected
@@ -682,10 +761,10 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
                       >
                         {draft.otherSelected ? <Check size={11} strokeWidth={3} className="ui-icon-pop"/> : <PenLine size={10}/>}
                       </span>
-                      <span className="min-w-0 flex-1 text-[13.5px] font-medium text-zinc-700">
+                      <span className="min-w-0 flex-1 select-text text-[13.5px] font-medium text-zinc-700">
                         {question.multi ? L("其他 / 自定义补充", "Other / Custom note") : L("其他 / 自定义回答", "Other / Custom answer")}
                       </span>
-                    </button>
+                    </div>
                   )}
                   <Disclosure open={isOtherOnly || draft.otherSelected} unmountOnClose>
                     <div className={isOtherOnly ? '' : 'pt-2'}>
@@ -794,7 +873,7 @@ export const AskUserQuestionAnswerCard = memo(function AskUserQuestionAnswerCard
       className="ui-user-send-time-row group/msg ui-timeline-item relative my-6 flex flex-col items-end"
     >
       <div
-        className={`w-full max-w-[min(100%,560px)] overflow-hidden rounded-2xl border bg-[rgb(var(--surface))] text-left ${
+        className={`w-full max-w-[min(100%,560px)] select-text overflow-hidden rounded-2xl border bg-[rgb(var(--surface))] text-left ${
           isAssistant
             ? 'ui-kitten-card'
             : 'border-sky-200/90 shadow-[0_2px_12px_rgba(14,165,233,0.06)]'

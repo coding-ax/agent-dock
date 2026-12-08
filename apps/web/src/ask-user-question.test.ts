@@ -9,6 +9,11 @@ import {
   type AskUserQuestionAnswerPayload
 } from '@agent-dock/agent-dock-shared';
 import { Composer } from './Composer';
+import {
+  AskUserQuestionCard,
+  hasActiveTextSelection,
+  isAskOptionActivationKey
+} from './AskUserQuestionCard';
 import { DraftComposer } from './DraftComposer';
 import { TooltipProvider } from './HoverTooltip';
 import { I18nProvider } from './i18n';
@@ -473,5 +478,105 @@ describe('AskUserQuestion frontend rendering', () => {
     expect(skippedEnHtml).not.toContain('data-ask-skip=""');
     expect(skippedEnHtml).not.toContain('data-ask-submit');
     expect(/[\u4e00-\u9fff]/.test(skippedEnHtml), `en-US skipped card leaked CJK: ${skippedEnHtml}`).toBe(false);
+  });
+
+  it('renders selectable card text and accessible div option controls instead of native buttons (Issue #68)', () => {
+    const html = renderToStaticMarkup(createElement(AskUserQuestionCard, {
+      spec: {
+        id: 'ask_select_copy',
+        title: '选择部署模式',
+        description: '用于确认默认运行配置',
+        questions: [{
+          id: 'q1',
+          prompt: '希望采用哪种持久化方式？',
+          multi: false,
+          allowOther: true,
+          options: [
+            { value: 'sqlite', label: 'SQLite', description: '内置零运维，轻量单文件', recommended: true },
+            { value: 'postgres', label: 'PostgreSQL', description: '适合多实例扩展' }
+          ]
+        }]
+      },
+      onSubmit: () => undefined
+    }));
+
+    expect(html).toMatch(/<section[^>]*data-ask-card=""[^>]*class="[^"]*select-text[^"]*"/);
+    expect(html).toMatch(/<div[^>]*role="radio"[^>]*tabindex="0"[^>]*data-ask-option="sqlite"[^>]*class="[^"]*select-text[^"]*"/);
+    expect(html).toMatch(/<div[^>]*role="radio"[^>]*tabindex="0"[^>]*data-ask-other-toggle="q1"[^>]*class="[^"]*select-text[^"]*"/);
+    expect(html).not.toMatch(/<button[^>]*data-ask-option=/);
+    expect(html).not.toMatch(/<button[^>]*data-ask-other-toggle=/);
+
+    const disabledHtml = renderToStaticMarkup(createElement(AskUserQuestionCard, {
+      spec: {
+        id: 'ask_select_disabled',
+        title: '只读预览',
+        questions: [{
+          id: 'q1',
+          prompt: '多选示例',
+          multi: true,
+          allowOther: true,
+          options: [{ value: 'a', label: '选项 A', description: '描述 A' }]
+        }]
+      },
+      disabled: true
+    }));
+    expect(disabledHtml).toMatch(/<div[^>]*role="checkbox"[^>]*aria-disabled="true"[^>]*tabindex="-1"[^>]*data-ask-option="a"[^>]*select-text/);
+  });
+
+  it('guards option click only when non-collapsed text selection overlaps the option', () => {
+    const optionA = {
+      contains: (node: Node | null) => node === textNodeA
+    } as unknown as HTMLElement;
+    const optionB = {
+      contains: (node: Node | null) => node === textNodeB
+    } as unknown as HTMLElement;
+    const textNodeA = { nodeType: 3 } as unknown as Node;
+    const textNodeB = { nodeType: 3 } as unknown as Node;
+
+    expect(hasActiveTextSelection(optionA, null)).toBe(false);
+    expect(hasActiveTextSelection(optionA, {
+      isCollapsed: true,
+      toString: () => 'SQLite'
+    } as unknown as Selection)).toBe(false);
+    expect(hasActiveTextSelection(optionA, {
+      isCollapsed: false,
+      toString: () => ''
+    } as unknown as Selection)).toBe(false);
+
+    const selectionInA = {
+      isCollapsed: false,
+      rangeCount: 1,
+      anchorNode: textNodeA,
+      focusNode: textNodeA,
+      toString: () => 'SQLite',
+      containsNode: (node: Node) => node === optionA
+    } as unknown as Selection;
+
+    // 拖拽选中选项 A 内部文字时，阻止选项 A 切换，但不影响点击选项 B
+    expect(hasActiveTextSelection(optionA, selectionInA)).toBe(true);
+    expect(hasActiveTextSelection(optionB, selectionInA)).toBe(false);
+
+    // 无 containsNode 时回退到 anchorNode / range 判定
+    const fallbackSelection = {
+      isCollapsed: false,
+      rangeCount: 1,
+      anchorNode: textNodeA,
+      focusNode: textNodeA,
+      toString: () => '轻量单文件',
+      getRangeAt: () => ({
+        startContainer: textNodeA,
+        endContainer: textNodeA,
+        commonAncestorContainer: textNodeA
+      })
+    } as unknown as Selection;
+    expect(hasActiveTextSelection(optionA, fallbackSelection)).toBe(true);
+    expect(hasActiveTextSelection(optionB, fallbackSelection)).toBe(false);
+
+    // 键盘激活键仅认 Space / Enter
+    expect(isAskOptionActivationKey(' ')).toBe(true);
+    expect(isAskOptionActivationKey('Spacebar')).toBe(true);
+    expect(isAskOptionActivationKey('Enter')).toBe(true);
+    expect(isAskOptionActivationKey('Tab')).toBe(false);
+    expect(isAskOptionActivationKey('Escape')).toBe(false);
   });
 });
