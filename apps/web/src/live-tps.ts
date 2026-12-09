@@ -33,38 +33,50 @@ export function latestTurnUsageEventTps(events: DockEvent[] | undefined): number
   return null;
 }
 
+export type LiveStreamTpsPhase = 'idle' | 'waiting' | 'streaming' | 'holding';
+
 export interface LiveStreamTpsResult {
   /** 流式估算的实时 TPS（tokens/sec）；无有效输出或已结算时为 null。 */
   tps: number | null;
   /** 当前是否有正在执行的工具调用（此时保留进入工具前的生成速率，不归零）。 */
   activeTool: boolean;
+  /**
+   * 本轮实时估算阶段：
+   * - idle：非活跃轮次或本轮已收到 completed / turn_usage 结算
+   * - waiting：活跃轮次进行中但尚未累计到足够样本（UI 可稳定占位，避免首帧突现跳动）
+   * - streaming：最近窗口内有持续流式输出
+   * - holding：工具执行中或模型停顿/等待下一段输出，保持最近有效速率避免闪烁归零
+   */
+  phase?: LiveStreamTpsPhase;
 }
 
 const LIVE_WINDOW_MS = 3_000;
 const MIN_SPAN_MS = 500;
-const STALE_AFTER_MS = 6_000;
 const MIN_ESTIMATED_TOKENS = 4;
 
 /**
  * 基于当前运行轮次的流式输出事件，用 3 秒滑动窗口估算实时 TPS。
  *
- * 为什么用 3 秒滑动窗口：
- * 后端 StreamEventCoalescer 按 2KB / 250ms 合批推送，若直接算相邻两帧差值会产生剧烈锯齿；
- * 3 秒窗口既能平滑合批抖动，又能在模型降速/提速时 1~2 秒内感知变化。
+ * 为什么用 3 秒滑动窗口并锚定在最近有效样本上：
+ * - 后端 StreamEventCoalescer 按 2KB / 250ms 合批推送，3 秒窗口可平滑合批锯齿；
+ * - 锚定最近有效输出窗口而非随 nowMs 滑进静默期，彻底消除工具结束（tool_result）或
+ *   模型思考停顿（>3s）时速率跌落为 null 导致弹层/顶栏反复闪现跳动的问题；
+ * - 一旦收到本轮 completed / turn_usage 或会话退出忙碌态，立刻回到 idle 交由真实校准值接管。
  */
 export function computeLiveStreamTps(
   events: DockEvent[] | undefined,
   nowMs: number,
   isBusy: boolean
 ): LiveStreamTpsResult {
-  if (!isBusy || !events?.length) return { tps: null, activeTool: false };
+  if (!isBusy) return { tps: null, activeTool: false, phase: 'idle' };
+  if (!events?.length) return { tps: null, activeTool: false, phase: 'waiting' };
 
   // 找到当前活跃轮次的起点（最后一条 user 提问或上一轮 completed 之后）。
   let startIndex = 0;
   for (let i = events.length - 1; i >= 0; i -= 1) {
     const item = events[i]!;
     if (item.type === 'completed' || (item.type === 'status' && item.data?.state === 'turn_usage')) {
-      return { tps: null, activeTool: false };
+      return { tps: null, activeTool: false, phase: 'idle' };
     }
     if (item.type === 'text' && item.data?.role === 'user') {
       startIndex = i + 1;
@@ -112,35 +124,47 @@ export function computeLiveStreamTps(
   }
 
   const activeTool = activeToolIds.size > 0;
-  if (!samples.length) return { tps: null, activeTool };
+  if (!samples.length) return { tps: null, activeTool, phase: 'waiting' };
+
+  // 单趟双指针向前回溯最近一个满足 MIN_ESTIMATED_TOKENS 的 3 秒输出窗口：
+  // 若工具结束后首个恢复切片很小（<4 tok），仍保持上一有效窗口速率，直到新突发攒够再平滑接管。
+  let right = samples.length - 1;
+  let left = right;
+  let windowTokens = samples[right]!.tokens;
+  let tps: number | null = null;
+
+  while (right >= 0) {
+    const anchorAt = samples[right]!.at;
+    const windowStart = anchorAt - LIVE_WINDOW_MS;
+    while (left > 0 && samples[left - 1]!.at >= windowStart) {
+      left -= 1;
+      windowTokens += samples[left]!.tokens;
+    }
+    if (windowTokens >= MIN_ESTIMATED_TOKENS) {
+      const earliestInWindow = samples[left]!.at;
+      const prevBeforeWindow = left > 0 ? samples[left - 1]! : undefined;
+      // 刚起步或刚从 >3s 工具/停顿恢复的新一轮突发输出，按本次突发实际跨度（至少 500ms）计，避免把静默期计入分母。
+      const isContinuousStream = Boolean(prevBeforeWindow && earliestInWindow - prevBeforeWindow.at <= LIVE_WINDOW_MS);
+      const effectiveSpanMs = isContinuousStream
+        ? LIVE_WINDOW_MS
+        : Math.max(MIN_SPAN_MS, anchorAt - earliestInWindow);
+      const candidate = Math.round((windowTokens / (effectiveSpanMs / 1000)) * 10) / 10;
+      if (Number.isFinite(candidate) && candidate > 0) {
+        tps = candidate;
+        break;
+      }
+    }
+    windowTokens -= samples[right]!.tokens;
+    right -= 1;
+    if (left > right && right >= 0) {
+      left = right;
+      windowTokens = samples[right]!.tokens;
+    }
+  }
+
+  if (tps === null) return { tps: null, activeTool, phase: 'waiting' };
 
   const lastSampleAt = samples[samples.length - 1]!.at;
-  // 非工具等待态下如果超过 STALE_AFTER_MS 没有任何新输出，不再显示过期的实时速率。
-  if (!activeTool && nowMs - lastSampleAt > STALE_AFTER_MS) {
-    return { tps: null, activeTool: false };
-  }
-
-  // 工具执行期间锚定在最后一次模型输出时刻，避免等待工具时速率不断向 0 衰减。
-  const anchorAt = activeTool ? lastSampleAt : Math.max(nowMs, lastSampleAt);
-  const windowStart = anchorAt - LIVE_WINDOW_MS;
-
-  let windowTokens = 0;
-  let earliestInWindow = anchorAt;
-  for (let i = samples.length - 1; i >= 0; i -= 1) {
-    const s = samples[i]!;
-    if (s.at < windowStart) break;
-    windowTokens += s.tokens;
-    if (s.at < earliestInWindow) earliestInWindow = s.at;
-  }
-
-  if (windowTokens < MIN_ESTIMATED_TOKENS) return { tps: null, activeTool };
-
-  // 若样本覆盖满窗口则按完整 LIVE_WINDOW_MS 计；刚起步时按实际跨度（至少 500ms）计，防首帧尖峰。
-  const firstOverallAt = samples[0]!.at;
-  const effectiveSpanMs = firstOverallAt <= windowStart
-    ? LIVE_WINDOW_MS
-    : Math.max(MIN_SPAN_MS, anchorAt - earliestInWindow);
-
-  const tps = Math.round((windowTokens / (effectiveSpanMs / 1000)) * 10) / 10;
-  return { tps: Number.isFinite(tps) && tps > 0 ? tps : null, activeTool };
+  const isHolding = activeTool || nowMs - lastSampleAt > LIVE_WINDOW_MS;
+  return { tps, activeTool, phase: isHolding ? 'holding' : 'streaming' };
 }

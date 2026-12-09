@@ -427,7 +427,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     if (turnUsageEvents > 0) void qc.invalidateQueries({ queryKey: ['session-usage', session.id] });
   }, [qc, session.id, turnUsageEvents]);
   const sessionBusy = busyStates.has(session.state);
-  const liveTpsTick = useElapsedNow(sessionBusy, 500);
+  const liveTpsTick = useElapsedNow(sessionBusy, 1_000);
   const liveStreamTps = useMemo(() => computeLiveStreamTps(events.data, liveTpsTick, sessionBusy), [events.data, liveTpsTick, sessionBusy]);
   const latestEventTps = useMemo(() => latestTurnUsageEventTps(events.data), [events.data]);
   const effectiveSessionUsage = useMemo(() => {
