@@ -1,5 +1,10 @@
-import { describe, expect, it } from 'vitest';
-import { buildPrompt, commandsFromEvents, composerSubmitValue, contextStatsFromEvents, filterAgentModels, getModelReadiness, isHomeDirectory, parsePromptToDraft, queuedImageThumbnailUrl, replaceSlashQuery, resolveTopLeftPopoverPlacement, shouldDismissComposerPanel, slashQuery, workspaceBasename, workspaceLabel } from './composer-utils';
+import { afterEach, describe, expect, it } from 'vitest';
+import { resetLocaleForTest, setLocalePreference } from './i18n';
+import { buildPrompt, commandsFromEvents, composerSubmitValue, contextStatsFromEvents, filterAgentModels, filterWorkspaceOptions, getModelReadiness, isExplicitWorkspacePath, isHomeDirectory, parsePromptToDraft, queuedImageThumbnailUrl, replaceSlashQuery, resolveTopLeftPopoverPlacement, resolveWorkspaceEnterTarget, shouldDismissComposerPanel, slashQuery, workspaceBasename, workspaceLabel } from './composer-utils';
+
+afterEach(() => {
+  resetLocaleForTest('system', 'zh-CN');
+});
 
 describe('composer submit snapshot', () => {
   it('prefers the live editor value over the debounced controlled state', () => {
@@ -239,6 +244,106 @@ describe('workspaceLabel', () => {
 
   it('没有 homeDirectory 时保持原样', () => {
     expect(workspaceLabel('/Users/codeax')).toBe('codeax');
+  });
+});
+
+describe('filterWorkspaceOptions', () => {
+  const home = '/Users/codeax';
+  const options = [
+    '/Users/codeax/workspace/agent-dock',
+    '/Users/codeax/workspace/agent-dock-docs',
+    '/Users/codeax/projects/my-repo',
+    '/Users/codeax',
+    '/Users/codeax2/other-repo',
+    '/tmp/sandbox'
+  ];
+
+  it('returns the full list in original order for empty or whitespace-only queries', () => {
+    expect(filterWorkspaceOptions(options, '', home)).toEqual(options);
+    expect(filterWorkspaceOptions(options, '   ', home)).toEqual(options);
+  });
+
+  it('matches basename, full path, localized home label, and tilde shorthand case-insensitively', () => {
+    expect(filterWorkspaceOptions(options, 'MY-REPO', home)).toEqual(['/Users/codeax/projects/my-repo']);
+    expect(filterWorkspaceOptions(options, 'sandbox', home)).toEqual(['/tmp/sandbox']);
+    expect(filterWorkspaceOptions(options, 'projects', home)).toEqual(['/Users/codeax/projects/my-repo']);
+    expect(filterWorkspaceOptions(options, '主目录', home)).toEqual(['/Users/codeax']);
+
+    setLocalePreference('en-US', { syncServer: false });
+    expect(filterWorkspaceOptions(options, 'home', home)).toEqual(['/Users/codeax']);
+
+    // `~` 简写匹配主目录及其子目录，但不误匹配前缀相近的 `/Users/codeax2/...`
+    expect(filterWorkspaceOptions(options, '~/workspace', home)).toEqual([
+      '/Users/codeax/workspace/agent-dock',
+      '/Users/codeax/workspace/agent-dock-docs'
+    ]);
+    expect(filterWorkspaceOptions(options, '~', home)).toEqual([
+      '/Users/codeax/workspace/agent-dock',
+      '/Users/codeax/workspace/agent-dock-docs',
+      '/Users/codeax/projects/my-repo',
+      '/Users/codeax'
+    ]);
+  });
+
+  it('applies whitespace-tokenized AND matching across label and path', () => {
+    expect(filterWorkspaceOptions(options, 'workspace docs', home)).toEqual(['/Users/codeax/workspace/agent-dock-docs']);
+    expect(filterWorkspaceOptions(options, 'codeax repo', home)).toEqual([
+      '/Users/codeax/projects/my-repo',
+      '/Users/codeax2/other-repo'
+    ]);
+    expect(filterWorkspaceOptions(options, 'workspace sandbox', home)).toEqual([]);
+  });
+
+  it('returns an empty list when nothing matches instead of falling back to unfiltered options', () => {
+    expect(filterWorkspaceOptions(options, 'does-not-exist', home)).toEqual([]);
+  });
+});
+
+describe('isExplicitWorkspacePath & resolveWorkspaceEnterTarget', () => {
+  it('distinguishes explicit absolute/tilde/Windows paths from bare search keywords', () => {
+    expect(isExplicitWorkspacePath('/')).toBe(true);
+    expect(isExplicitWorkspacePath('/Users/codeax/new-repo')).toBe(true);
+    expect(isExplicitWorkspacePath('  /tmp/work  ')).toBe(true);
+    expect(isExplicitWorkspacePath('~')).toBe(true);
+    expect(isExplicitWorkspacePath('~/workspace/new-repo')).toBe(true);
+    expect(isExplicitWorkspacePath('~\\workspace\\new-repo')).toBe(true);
+    expect(isExplicitWorkspacePath('C:\\Projects\\app')).toBe(true);
+    expect(isExplicitWorkspacePath('D:/Projects/app')).toBe(true);
+    expect(isExplicitWorkspacePath('\\\\server\\share\\repo')).toBe(true);
+
+    expect(isExplicitWorkspacePath('')).toBe(false);
+    expect(isExplicitWorkspacePath('   ')).toBe(false);
+    expect(isExplicitWorkspacePath('agent-dock')).toBe(false);
+    expect(isExplicitWorkspacePath('my repo')).toBe(false);
+    expect(isExplicitWorkspacePath('relative/path')).toBe(false);
+    expect(isExplicitWorkspacePath('~otheruser')).toBe(false);
+  });
+
+  it('applies explicit paths directly on Enter, selects unique keyword matches, and refuses bare relative keywords', () => {
+    // 空输入不改动目录
+    expect(resolveWorkspaceEnterTarget('', ['/Users/codeax/repo'])).toBeUndefined();
+    expect(resolveWorkspaceEnterTarget('   ', ['/Users/codeax/repo'])).toBeUndefined();
+
+    // 手动粘贴或输入的绝对路径 / 波浪线路径：无论列表是否命中，均按原样应用
+    expect(resolveWorkspaceEnterTarget('/tmp/brand-new-dir', [])).toBe('/tmp/brand-new-dir');
+    expect(resolveWorkspaceEnterTarget(' ~/new-project ', [])).toBe('~/new-project');
+    expect(
+      resolveWorkspaceEnterTarget('/Users/codeax/workspace/agent', ['/Users/codeax/workspace/agent-dock'])
+    ).toBe('/Users/codeax/workspace/agent');
+
+    // 裸关键词仅在唯一命中时选中该候选目录
+    expect(
+      resolveWorkspaceEnterTarget('my-repo', ['/Users/codeax/projects/my-repo'])
+    ).toBe('/Users/codeax/projects/my-repo');
+
+    // 裸关键词零命中或多命中时，绝不把关键词当无效相对路径写入
+    expect(resolveWorkspaceEnterTarget('nonexistent', [])).toBeUndefined();
+    expect(
+      resolveWorkspaceEnterTarget('agent', [
+        '/Users/codeax/workspace/agent-dock',
+        '/Users/codeax/workspace/agent-dock-docs'
+      ])
+    ).toBeUndefined();
   });
 });
 
