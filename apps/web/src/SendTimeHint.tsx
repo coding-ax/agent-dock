@@ -41,18 +41,38 @@ export const UserMessageTime = memo(function UserMessageTime({ timestamp }: { ti
 
 /**
  * 一轮的时间线容器。时间角标本身不进 Tab 序列；已结束的轮次由一个容器承载唯一的
- * 键盘停靠点，聚焦轮内任意位置或悬停整轮都会显示这一处时间。
+ * 键盘停靠点，聚焦轮内任意位置或悬停整轮都会显示这一处时间与快捷分享操作。
  */
-export const TimelineTurn = memo(function TimelineTurn({ turnId, time, children }: { turnId: string; time?: { timestamp: string; align?: 'left' | 'right'; kind?: string }; children: ReactNode }) {
+export const TimelineTurn = memo(function TimelineTurn({
+  turnId,
+  time,
+  actions,
+  children
+}: {
+  turnId: string;
+  time?: { timestamp: string; align?: 'left' | 'right'; kind?: string };
+  actions?: ReactNode;
+  children: ReactNode;
+}) {
   const L = useBi();
   const title = time ? formatSendTimeTitle(time.timestamp) : '';
   const kind = time?.kind === '完成' || time?.kind === 'Done' ? L("完成", "Done") : (time?.kind === '发送' || time?.kind === 'Sent' || !time?.kind ? L("发送", "Sent") : time.kind);
+  const hasFooterRow = Boolean(time || actions);
+  const actionsAlignClass = time?.align === 'right' ? 'left-0' : 'right-0';
   return <div
-    className={`relative ${time ? 'ui-send-time-row mb-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/40 focus-visible:ring-offset-4 focus-visible:ring-offset-canvas' : ''}`}
+    className={`relative ${hasFooterRow ? 'ui-send-time-row mb-10' : ''} ${time ? 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/40 focus-visible:ring-offset-4 focus-visible:ring-offset-canvas' : ''}`}
     data-timeline-turn={turnId}
     {...(time ? { tabIndex: 0, role: 'group', 'aria-label': L(`${kind}于 ${title}`, `${kind} at ${title}`) } : {})}
   >
     {children}
     {time && <SendTimeHint timestamp={time.timestamp} align={time.align} kind={time.kind}/>}
+    {actions && (
+      <div
+        className={`ui-turn-hover-actions absolute -bottom-7 ${actionsAlignClass} z-10 flex items-center gap-1`}
+        data-testid={`turn-hover-actions-${turnId}`}
+      >
+        {actions}
+      </div>
+    )}
   </div>;
 });

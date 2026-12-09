@@ -48,6 +48,8 @@ const files = [
   'TaskRecoverySettingsDialog.tsx',
   'TaskRecoveryTimeline.tsx',
   'ImageLightbox.tsx',
+  'TraceImageExportDialog.tsx',
+  'TraceShareCard.tsx',
   'rich-markdown/RichBlocks.tsx'
 ];
 

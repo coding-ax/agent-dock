@@ -1,0 +1,403 @@
+/*
+ * TraceShareCard 独立亮/暗主题隔离与导出级防裁切样式。
+ * 无论宿主应用处于浅色或暗色主题，分享卡片内部均严格遵循自身的 data-card-theme。
+ */
+
+.ui-share-card-scope {
+  font-family: "Fira Code", -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Helvetica Neue", "Microsoft YaHei", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  box-sizing: border-box;
+}
+
+/* ---------- 独立浅色变量 ---------- */
+html .ui-share-card-scope[data-card-theme="light"] {
+  color-scheme: light;
+  --bg: 255 255 255;
+  --rail: 249 249 249;
+  --ink: 255 255 255;
+  --surface: 255 255 255;
+  --elevated: 255 255 255;
+  --zinc-50: 250 250 250;
+  --zinc-100: 241 241 244;
+  --zinc-200: 230 231 236;
+  --zinc-300: 210 212 220;
+  --zinc-400: 150 154 166;
+  --zinc-500: 102 106 118;
+  --zinc-600: 76 80 90;
+  --zinc-700: 54 57 66;
+  --zinc-800: 34 36 42;
+  --zinc-900: 15 17 21;
+  --zinc-950: 9 9 11;
+  --red-50: 254 242 242;
+  --red-100: 254 226 226;
+  --red-200: 254 202 202;
+  --amber-50: 255 251 235;
+  --amber-100: 254 243 199;
+  --amber-200: 253 230 138;
+  --orange-50: 255 247 237;
+  --orange-100: 255 237 213;
+  --orange-200: 254 215 170;
+  --emerald-50: 236 253 245;
+  --emerald-100: 209 250 229;
+  --emerald-200: 167 243 208;
+  --sky-50: 240 249 255;
+  --sky-100: 224 242 254;
+  --sky-200: 186 230 253;
+  --blue-50: 239 246 255;
+  --blue-100: 219 234 254;
+  --blue-200: 191 219 254;
+  --accent: 15 17 21;
+  --accent-soft: 241 241 244;
+  --accent-fg: 255 255 255;
+  --link: 37 99 235;
+  --bubble: 244 245 248;
+  --code-bg: 247 248 250;
+  --rich-callout-important: #7c3aed;
+  --rich-mark-bg: rgba(254, 240, 138, 0.56);
+  --rich-mark-underline: rgba(234, 179, 8, 0.34);
+  --theme-info: #2563eb;
+  --theme-success: #059669;
+  --theme-warning: #d97706;
+  --theme-danger: #dc2626;
+  color: rgb(var(--zinc-900));
+}
+
+/* ---------- 独立暗色变量 ---------- */
+html .ui-share-card-scope[data-card-theme="dark"] {
+  color-scheme: dark;
+  --bg: 29 30 34;
+  --rail: 22 23 26;
+  --ink: 20 21 24;
+  --surface: 34 35 40;
+  --elevated: 42 44 50;
+  --zinc-50: 36 37 42;
+  --zinc-100: 44 46 52;
+  --zinc-200: 56 58 66;
+  --zinc-300: 76 79 90;
+  --zinc-400: 122 126 138;
+  --zinc-500: 158 162 174;
+  --zinc-600: 186 190 202;
+  --zinc-700: 210 213 222;
+  --zinc-800: 228 230 236;
+  --zinc-900: 242 244 248;
+  --zinc-950: 250 250 252;
+  --red-50: 62 25 29;
+  --red-100: 84 31 37;
+  --red-200: 122 44 51;
+  --amber-50: 60 43 14;
+  --amber-100: 82 58 16;
+  --amber-200: 116 82 20;
+  --orange-50: 62 33 17;
+  --orange-100: 84 44 20;
+  --orange-200: 116 61 28;
+  --emerald-50: 16 48 38;
+  --emerald-100: 20 66 52;
+  --emerald-200: 28 96 74;
+  --sky-50: 18 42 62;
+  --sky-100: 22 58 86;
+  --sky-200: 30 82 118;
+  --blue-50: 22 38 70;
+  --blue-100: 28 52 96;
+  --blue-200: 38 70 126;
+  --accent: 242 244 248;
+  --accent-soft: 52 54 62;
+  --accent-fg: 20 21 24;
+  --link: 125 174 255;
+  --bubble: 42 44 50;
+  --code-bg: 22 23 27;
+  --rich-callout-important: #c4b5fd;
+  --rich-mark-bg: rgba(250, 204, 21, 0.22);
+  --rich-mark-underline: rgba(250, 204, 21, 0.34);
+  --theme-info: #60a5fa;
+  --theme-success: #34d399;
+  --theme-warning: #fbbf24;
+  --theme-danger: #f87171;
+  color: rgb(var(--zinc-900));
+}
+
+/* 独立覆盖宿主暗色/浅色下的语义字色，防止跨主题预览失真 */
+html .ui-share-card-scope[data-card-theme="light"] .text-red-500 { color: rgb(239 68 68); }
+html .ui-share-card-scope[data-card-theme="light"] .text-red-600 { color: rgb(220 38 38); }
+html .ui-share-card-scope[data-card-theme="light"] .text-red-700,
+html .ui-share-card-scope[data-card-theme="light"] .text-red-800 { color: rgb(185 28 28); }
+html .ui-share-card-scope[data-card-theme="light"] .text-red-900,
+html .ui-share-card-scope[data-card-theme="light"] .text-red-950 { color: rgb(127 29 29); }
+html .ui-share-card-scope[data-card-theme="light"] .text-amber-600 { color: rgb(217 119 6); }
+html .ui-share-card-scope[data-card-theme="light"] .text-amber-700,
+html .ui-share-card-scope[data-card-theme="light"] .text-amber-800 { color: rgb(180 83 9); }
+html .ui-share-card-scope[data-card-theme="light"] .text-amber-900,
+html .ui-share-card-scope[data-card-theme="light"] .text-amber-950 { color: rgb(120 53 15); }
+html .ui-share-card-scope[data-card-theme="light"] .text-emerald-600,
+html .ui-share-card-scope[data-card-theme="light"] .text-emerald-700 { color: rgb(4 120 87); }
+html .ui-share-card-scope[data-card-theme="light"] .text-sky-600,
+html .ui-share-card-scope[data-card-theme="light"] .text-sky-700 { color: rgb(3 105 161); }
+html .ui-share-card-scope[data-card-theme="light"] .ui-mono-brand { filter: none; }
+html .ui-share-card-scope[data-card-theme="light"] .ui-md-mark { color: inherit; }
+html .ui-share-card-scope[data-card-theme="light"] .ui-rich-callout {
+  background: color-mix(in srgb, var(--callout-color) 7%, #ffffff);
+}
+html .ui-share-card-scope[data-card-theme="light"] .ui-rich-callout[data-callout="important"] {
+  background: rgba(124, 58, 237, 0.065);
+}
+
+html .ui-share-card-scope[data-card-theme="dark"] .text-red-500 { color: rgb(248 113 113); }
+html .ui-share-card-scope[data-card-theme="dark"] .text-red-600,
+html .ui-share-card-scope[data-card-theme="dark"] .text-red-700,
+html .ui-share-card-scope[data-card-theme="dark"] .text-red-800,
+html .ui-share-card-scope[data-card-theme="dark"] .text-red-900,
+html .ui-share-card-scope[data-card-theme="dark"] .text-red-950 { color: rgb(252 165 165); }
+html .ui-share-card-scope[data-card-theme="dark"] .text-amber-500,
+html .ui-share-card-scope[data-card-theme="dark"] .text-amber-600 { color: rgb(251 191 36); }
+html .ui-share-card-scope[data-card-theme="dark"] .text-amber-700,
+html .ui-share-card-scope[data-card-theme="dark"] .text-amber-800,
+html .ui-share-card-scope[data-card-theme="dark"] .text-amber-900,
+html .ui-share-card-scope[data-card-theme="dark"] .text-amber-950 { color: rgb(252 211 77); }
+html .ui-share-card-scope[data-card-theme="dark"] .text-emerald-600,
+html .ui-share-card-scope[data-card-theme="dark"] .text-emerald-700 { color: rgb(110 231 183); }
+html .ui-share-card-scope[data-card-theme="dark"] .text-sky-600,
+html .ui-share-card-scope[data-card-theme="dark"] .text-sky-700 { color: rgb(125 211 252); }
+html .ui-share-card-scope[data-card-theme="dark"] .ui-mono-brand:not(.invert) { filter: invert(1) hue-rotate(180deg); }
+html .ui-share-card-scope[data-card-theme="dark"] .ui-md-mark { color: rgb(var(--zinc-950)); }
+html .ui-share-card-scope[data-card-theme="dark"] .ui-rich-callout {
+  background: color-mix(in srgb, var(--callout-color) 11%, rgb(var(--bg)));
+}
+html .ui-share-card-scope[data-card-theme="dark"] .ui-rich-callout[data-callout="important"] {
+  background: rgba(196, 181, 253, 0.11);
+}
+
+/* ---------- 分享卡片外框与主体容器 ---------- */
+.ui-share-card-frame {
+  width: 720px;
+  padding: 24px;
+  border-radius: 0;
+}
+
+.ui-share-card-scope[data-card-theme="light"] .ui-share-card-frame {
+  background: linear-gradient(145deg, #f3f4f7 0%, #eceff4 52%, #f5f4f0 100%);
+}
+
+.ui-share-card-scope[data-card-theme="dark"] .ui-share-card-frame {
+  background: linear-gradient(145deg, #121316 0%, #17181d 55%, #111215 100%);
+}
+
+.ui-share-card-surface {
+  border-radius: 18px;
+  overflow: hidden;
+  border: 1px solid rgb(var(--zinc-200));
+  background: rgb(var(--surface));
+}
+
+.ui-share-card-scope[data-card-theme="light"] .ui-share-card-surface {
+  border-color: rgba(15, 23, 42, 0.09);
+  box-shadow: 0 14px 36px rgba(15, 23, 42, 0.08), 0 2px 8px rgba(15, 23, 42, 0.04);
+}
+
+.ui-share-card-scope[data-card-theme="dark"] .ui-share-card-surface {
+  border-color: rgba(255, 255, 255, 0.09);
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.3);
+}
+
+/* ---------- 防裁切 / 无滚动条 / 优雅折行 ---------- */
+.ui-share-card-scope .markdown {
+  overflow-wrap: anywhere;
+  color: rgb(var(--zinc-800));
+}
+
+.ui-share-card-scope .markdown > :first-child {
+  margin-top: 0;
+}
+
+.ui-share-card-scope .markdown > :last-child {
+  margin-bottom: 0;
+}
+
+.ui-share-card-scope .markdown p {
+  margin: 0.45em 0;
+}
+
+.ui-share-card-scope .markdown h1,
+.ui-share-card-scope .markdown h2,
+.ui-share-card-scope .markdown h3 {
+  margin: 0.4em 0 0.3em;
+}
+
+.ui-share-card-scope .code-renderer {
+  margin: 0.4rem 0;
+  overflow: hidden;
+}
+
+.ui-share-card-scope .code-renderer pre,
+.ui-share-card-scope .ui-rich-source-pre {
+  overflow: visible !important;
+  white-space: pre-wrap !important;
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+}
+
+.ui-share-card-scope .markdown-table-scroll {
+  overflow-x: visible !important;
+  margin: 0.35rem 0;
+}
+
+.ui-share-card-scope .markdown table {
+  table-layout: auto;
+  width: 100%;
+}
+
+.ui-share-card-scope .markdown th,
+.ui-share-card-scope .markdown td {
+  white-space: normal !important;
+  overflow-wrap: anywhere !important;
+  word-break: break-word !important;
+  padding: 0.45rem 0.65rem;
+}
+
+.ui-share-card-scope .ui-rich-math-block,
+.ui-share-card-scope .ui-rich-math-inline {
+  overflow: visible !important;
+  max-width: 100% !important;
+}
+
+.ui-share-card-scope .ui-rich-diagram-canvas {
+  display: block;
+  width: 100%;
+  cursor: default;
+}
+
+.ui-share-card-scope .ui-rich-svg-stage svg,
+.ui-share-card-scope .ui-rich-mermaid-stage svg {
+  max-width: 100% !important;
+  height: auto !important;
+}
+
+/* ---------- 列表逐项可打码布局 ---------- */
+.ui-share-list {
+  margin: 0.35rem 0;
+  padding-left: 1.35rem;
+}
+
+.ui-share-list--unordered {
+  list-style: disc;
+}
+
+.ui-share-list--ordered {
+  list-style: decimal;
+}
+
+.ui-share-list--task {
+  list-style: none;
+  padding-left: 0;
+}
+
+.ui-share-list-item {
+  margin: 0.2rem 0;
+}
+
+.ui-share-list-item--task {
+  position: relative;
+  list-style: none;
+  padding-left: 1.55rem;
+}
+
+.ui-share-list-item .markdown p {
+  margin: 0.2em 0;
+}
+
+/* ---------- 交互式点击打码（Click-to-Mask） ---------- */
+.ui-share-redactable {
+  position: relative;
+  border-radius: 9px;
+  cursor: pointer;
+  transition: background-color 120ms ease, box-shadow 120ms ease;
+}
+
+.ui-share-redactable:hover {
+  background-color: rgb(var(--zinc-900) / 0.035);
+  box-shadow: inset 0 0 0 1px rgb(var(--zinc-400) / 0.55);
+}
+
+.ui-share-redactable:focus-visible {
+  outline: none;
+  box-shadow: inset 0 0 0 1.5px rgb(var(--accent) / 0.65);
+}
+
+.ui-share-redactable-badge {
+  position: absolute;
+  top: 4px;
+  right: 6px;
+  z-index: 4;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid rgb(var(--zinc-200));
+  background: rgb(var(--surface) / 0.96);
+  color: rgb(var(--zinc-600));
+  font-size: 10.5px;
+  font-weight: 500;
+  line-height: 1.3;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.08);
+}
+
+.ui-share-redactable:hover > .ui-share-redactable-badge,
+.ui-share-redactable:focus-visible > .ui-share-redactable-badge {
+  opacity: 1;
+}
+
+/* 静态导出捕获时彻底隐去所有交互描边与浮标 */
+.ui-share-card-scope[data-export-capture="true"] .ui-share-redactable {
+  cursor: default !important;
+  background-color: transparent !important;
+  box-shadow: none !important;
+  transition: none !important;
+}
+
+.ui-share-card-scope[data-export-capture="true"] .ui-share-redactable-badge {
+  display: none !important;
+}
+
+/* 已打码占位条：不泄露原文长度，统一高度与清晰质感 */
+.ui-share-redacted-bar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  width: 100%;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: 9px;
+  border: 1px dashed rgb(var(--zinc-300));
+  background: repeating-linear-gradient(
+    -45deg,
+    rgb(var(--zinc-100) / 0.72),
+    rgb(var(--zinc-100) / 0.72) 8px,
+    rgb(var(--zinc-50) / 0.92) 8px,
+    rgb(var(--zinc-50) / 0.92) 16px
+  );
+  color: rgb(var(--zinc-500));
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 120ms ease, color 120ms ease;
+}
+
+.ui-share-redacted-bar:hover {
+  border-color: rgb(var(--zinc-400));
+  color: rgb(var(--zinc-800));
+}
+
+.ui-share-card-scope[data-export-capture="true"] .ui-share-redacted-bar {
+  border-style: solid;
+  border-color: rgb(var(--zinc-200));
+  cursor: default;
+}
+
+.ui-share-card-scope[data-export-capture="true"] .ui-share-redacted-restore-hint {
+  display: none !important;
+}

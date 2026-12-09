@@ -14,8 +14,8 @@ import { useBi } from './i18n';
  * 不能把 HoverTooltip 放进按钮里包住图标：那样锚点是没有盒子的内联元素，
  * Radix 会把提示定位到视口原点（实测偏出上千像素）。
  */
-export function IconButton({ label, disabled, active, onClick, children }: { label: string; disabled?: boolean; active?: boolean; onClick(event: MouseEvent<HTMLButtonElement>): void; children: ReactNode }) {
-  const button = <button type="button" aria-label={label} aria-pressed={active} disabled={disabled} onClick={onClick} className={`ui-press grid h-8 w-8 place-items-center rounded-lg hover:bg-zinc-100 hover:text-zinc-900 active:scale-[.95] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50 disabled:pointer-events-none disabled:opacity-30 ${active ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-500'}`}>{children}</button>;
+export function IconButton({ label, disabled, active, testId, onClick, children }: { label: string; disabled?: boolean; active?: boolean; testId?: string; onClick(event: MouseEvent<HTMLButtonElement>): void; children: ReactNode }) {
+  const button = <button type="button" data-testid={testId} aria-label={label} aria-pressed={active} disabled={disabled} onClick={onClick} className={`ui-press grid h-8 w-8 place-items-center rounded-lg hover:bg-zinc-100 hover:text-zinc-900 active:scale-[.95] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50 disabled:pointer-events-none disabled:opacity-30 ${active ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-500'}`}>{children}</button>;
   return <HoverTooltip content={label}>{button}</HoverTooltip>;
 }
 
