@@ -175,10 +175,11 @@ async function discoverThroughAcp(agent: AgentConfig, model?: string): Promise<A
   }
 }
 
-async function discoverThroughCli(agentId: string): Promise<AgentModel[]> {
+async function discoverThroughCli(agentId: string, agentEnv?: Record<string, string>): Promise<AgentModel[]> {
   const definition = cliCommands[agentId];
   if (!definition) return [];
-  const { stdout } = await run(definition.command, definition.args, { timeout: 15_000, maxBuffer: 2 * 1024 * 1024 });
+  const env = agentEnv && Object.keys(agentEnv).length ? { ...process.env, ...agentEnv } : process.env;
+  const { stdout } = await run(definition.command, definition.args, { timeout: 15_000, maxBuffer: 2 * 1024 * 1024, env });
   return definition.parse(stdout);
 }
 
@@ -324,7 +325,7 @@ export interface DiscoverAgentModelsOptions {
   /** 测试注入用：替换真实冷探测实现。 */
   probeAcp?: (agent: AgentConfig, model?: string) => Promise<AgentModelsResult | undefined>;
   /** 测试注入用：替换 CLI 兜底探测实现。 */
-  probeCli?: (agentId: string) => Promise<AgentModel[]>;
+  probeCli?: (agentId: string, agentEnv?: Record<string, string>) => Promise<AgentModel[]>;
   /** 测试注入用：自定义时钟。 */
   now?: () => number;
   /** 测试注入用：自定义并发上限。 */
@@ -421,7 +422,7 @@ export async function discoverAgentModels(
     }
     if (!value?.models.length) {
       try {
-        const models = await probeCli(agent.id);
+        const models = await probeCli(agent.id, agent.env);
         if (models.length) value = { models, ...(agent.model ? { defaultModel: agent.model } : {}), reasoningEfforts: value?.reasoningEfforts ?? [], ...(value?.defaultReasoningEffort ? { defaultReasoningEffort: value.defaultReasoningEffort } : {}), source: 'cli' };
       } catch { /* Fall through to the Agent's configured default. */ }
     }
