@@ -429,7 +429,7 @@ describe('🐾 小猫代答侧边提问后端闭环', () => {
         answers: [{ questionId: 'q1', prompt: '数据库', selectedValues: ['sqlite'], selectedLabels: ['SQLite'] }]
       }
     });
-    expect((larkAskCard.header as any).subtitle).toBeUndefined();
+    expect(larkAskCard.header).toBeUndefined();
     const askBadgeContent = String(((larkAskCard.body as any).elements.find((el: any) => el.element_id === 'task_source_badge'))?.text?.content ?? '');
     expect(askBadgeContent).toContain('🐾 小A同学代答');
     expect(askBadgeContent).not.toContain('飞书');
@@ -450,7 +450,7 @@ describe('🐾 小猫代答侧边提问后端闭环', () => {
         decidedAt: '2026-11-28T02:21:00.000Z'
       }
     });
-    expect((larkConfirmCard.header as any).subtitle).toBeUndefined();
+    expect(larkConfirmCard.header).toBeUndefined();
     const confirmBadgeContent = String(((larkConfirmCard.body as any).elements.find((el: any) => el.element_id === 'task_source_badge'))?.text?.content ?? '');
     expect(confirmBadgeContent).toContain('🐾 小A同学代答');
     expect(confirmBadgeContent).not.toContain('飞书');
