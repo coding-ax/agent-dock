@@ -1017,6 +1017,96 @@ describe('agent enable/disable route', () => {
       repos.close();
     }
   });
+
+  it('persists extraModels via PUT /api/agents/:id and POST /api/agents/:id/extra-models with master-only gate (#73)', async () => {
+    const { createRepositories } = await import('@agent-dock/agent-dock-storage');
+    const { AgentDockRuntime } = await import('@agent-dock/agent-dock-runtime');
+    const { issueMasterToken, issueSessionToken } = await import('./web-access.js');
+    const repos = createRepositories(':memory:');
+    try {
+      const runtime = new AgentDockRuntime(repos, {
+        probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+        driverFactory: () => ({ start: async () => {}, send: async () => {}, interrupt: async () => {}, resume: async () => {}, stop: async () => {} })
+      });
+      await runtime.initialize([{
+        id: 'claude',
+        name: 'Claude Code',
+        command: '/usr/local/bin/claude',
+        args: [],
+        protocol: 'acp',
+        env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:4000' },
+        permissionMode: 'full-trust',
+        timeout: 600,
+        capabilities: { pause: false, resume: true },
+        builtin: true,
+        version: '1.0.0'
+      }]);
+      const secret = 'extra-models-test-secret-0123456789abcdef';
+      const app = await buildApp(runtime, { webAuth: { enabled: true, secret }, lark: { env: {} } });
+      apps.push(app);
+      const masterToken = issueMasterToken(secret);
+      const sessionToken = issueSessionToken('ses_demo', secret);
+      const remote = { remoteAddress: '192.168.1.90', headers: { host: '192.168.1.10:4310' } };
+
+      // 1. Session 令牌禁止写入 extraModels
+      const forbidden = await app.inject({
+        method: 'POST',
+        url: `/api/agents/claude/extra-models?t=${sessionToken}`,
+        ...remote,
+        payload: { model: 'provider-a/model-x' }
+      });
+      expect(forbidden.statusCode).toBe(403);
+
+      // 2. Master 通过 POST /api/agents/:id/extra-models 幂等追加
+      const added1 = await app.inject({
+        method: 'POST',
+        url: `/api/agents/claude/extra-models?t=${masterToken}`,
+        ...remote,
+        payload: { model: '  provider-a/model-x  ' }
+      });
+      expect(added1.statusCode).toBe(200);
+      expect(added1.json().extraModels).toEqual(['provider-a/model-x']);
+      // 原有 env 不受影响
+      expect(added1.json().env).toEqual({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:4000' });
+
+      const added2 = await app.inject({
+        method: 'POST',
+        url: `/api/agents/claude/extra-models?t=${masterToken}`,
+        ...remote,
+        payload: { model: 'provider-b/model-y' }
+      });
+      expect(added2.statusCode).toBe(200);
+      expect(added2.json().extraModels).toEqual(['provider-a/model-x', 'provider-b/model-y']);
+
+      // 3. 非法模型 ID 返回 400
+      const bad = await app.inject({
+        method: 'POST',
+        url: `/api/agents/claude/extra-models?t=${masterToken}`,
+        ...remote,
+        payload: { model: '   ' }
+      });
+      expect(bad.statusCode).toBe(400);
+      expect(bad.json().error.code).toBe('INVALID_MODEL');
+
+      // 4. PUT /api/agents/:id 可全量更新并清空 extraModels
+      const cleared = await app.inject({
+        method: 'PUT',
+        url: `/api/agents/claude?t=${masterToken}`,
+        ...remote,
+        payload: {
+          id: 'claude',
+          name: 'Claude Code',
+          command: '/usr/local/bin/claude',
+          args: [],
+          extraModels: []
+        }
+      });
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json().extraModels).toBeUndefined();
+    } finally {
+      repos.close();
+    }
+  });
 });
 
 describe('web access gate', () => {

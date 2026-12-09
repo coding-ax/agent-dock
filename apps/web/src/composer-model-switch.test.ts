@@ -11,7 +11,7 @@ vi.mock('./AiTextAssist', () => ({
   useAiFlash: () => ({ flashClass: '', triggerFlash: () => undefined })
 }));
 
-import { Composer } from './Composer';
+import { Composer, ComposerModelPanel } from './Composer';
 import { TooltipProvider } from './HoverTooltip';
 import { createSessionConfigSwitchLane } from './session-config-switch';
 
@@ -266,5 +266,75 @@ describe('session config switch lane (optimistic + last-write-wins + rollback)',
     });
     expect(outcome).toBe('rolled_back');
     expect(receivedError).toBe(apiErr);
+  });
+});
+
+describe('ComposerModelPanel custom model ID across all engines (#73)', () => {
+  const basePanelProps = {
+    models: [
+      { id: 'default', name: 'Default' },
+      { id: 'sonnet', name: 'Sonnet' }
+    ],
+    modelQuery: '',
+    onModelQueryChange: () => undefined,
+    activeModelId: 'default',
+    switchingModel: false,
+    refreshingModels: false,
+    allowCustomModel: true,
+    effectiveEngine: 'acpx' as const,
+    modelReadiness: { kind: 'ready' as const },
+    onModelChange: () => undefined,
+    onSaveExtraModel: () => undefined,
+    onRefreshModels: () => undefined,
+    onClose: () => undefined
+  };
+
+  it('shows custom model ID apply and save-to-extraModels actions for ACPX when query is not in catalog', () => {
+    const html = renderToStaticMarkup(createElement(ComposerModelPanel, {
+      ...basePanelProps,
+      modelQuery: 'provider-a/model-x'
+    }));
+
+    expect(html).toContain('data-testid="composer-custom-model-apply"');
+    expect(html).toContain('使用自定义模型 ID：provider-a/model-x');
+    expect(html).toContain('data-testid="composer-custom-model-save-extra"');
+    expect(html).toContain('加入额外模型');
+  });
+
+  it('renders active custom model row with save affordance when current model is outside discovered list', () => {
+    const html = renderToStaticMarkup(createElement(ComposerModelPanel, {
+      ...basePanelProps,
+      activeModelId: 'provider-b/model-y',
+      modelQuery: ''
+    }));
+
+    expect(html).toContain('data-testid="composer-active-custom-model"');
+    expect(html).toContain('provider-b/model-y');
+    expect(html).toContain('data-testid="composer-active-custom-model-save-extra"');
+  });
+
+  it('keeps ACPX empty-state copy distinct from Herdr and blocks control characters in custom IDs', () => {
+    const acpxEmpty = renderToStaticMarkup(createElement(ComposerModelPanel, {
+      ...basePanelProps,
+      models: [],
+      activeModelId: undefined,
+      effectiveEngine: 'acpx'
+    }));
+    expect(acpxEmpty).toContain('Agent 未提供可切换模型');
+    expect(acpxEmpty).not.toContain('Herdr 模式下跳过 ACP 模型探测');
+
+    const herdrEmpty = renderToStaticMarkup(createElement(ComposerModelPanel, {
+      ...basePanelProps,
+      models: [],
+      activeModelId: undefined,
+      effectiveEngine: 'herder'
+    }));
+    expect(herdrEmpty).toContain('Herdr 模式下跳过 ACP 模型探测');
+
+    const invalidCustom = renderToStaticMarkup(createElement(ComposerModelPanel, {
+      ...basePanelProps,
+      modelQuery: 'bad\0model'
+    }));
+    expect(invalidCustom).not.toContain('data-testid="composer-custom-model-apply"');
   });
 });

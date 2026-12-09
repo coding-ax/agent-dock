@@ -247,4 +247,57 @@ describe('agent admin CRUD', () => {
 
     repos.close();
   });
+
+  it('持久化与归一化 extraModels，在 rescan 与重启后保留，并支持单条幂等追加与清空 (#73)', async () => {
+    const { repos, rt } = runtime();
+    await rt.initialize([{ ...baseAgent, version: '1.0' }]);
+
+    // 1. 内置 Agent 通过 updateAgent 保存 extraModels（自动 trim + 去空 + 保序去重）
+    const current = (await repos.agents.get('claude'))!;
+    const saved = await rt.updateAgent('claude', {
+      ...current,
+      extraModels: ['  provider-a/model-x ', '', 'provider-b/model-y', 'provider-a/model-x']
+    });
+    expect(saved.extraModels).toEqual(['provider-a/model-x', 'provider-b/model-y']);
+
+    // 2. 通过 addAgentExtraModel 幂等追加单条模型（不破坏既有配置）
+    const appended = await rt.addAgentExtraModel('claude', '  provider-c/model-z  ');
+    expect(appended.extraModels).toEqual(['provider-a/model-x', 'provider-b/model-y', 'provider-c/model-z']);
+    const deduped = await rt.addAgentExtraModel('claude', 'provider-a/model-x');
+    expect(deduped.extraModels).toEqual(['provider-a/model-x', 'provider-b/model-y', 'provider-c/model-z']);
+
+    // 3. 热重扫（版本升级）与重启（再次 initialize）后 extraModels 完整保留
+    const rescanned = await rt.rescanBuiltinAgents([{ ...baseAgent, version: '2.0' }]);
+    expect(rescanned.updated.map(a => a.id)).toEqual(['claude']);
+    expect((await repos.agents.get('claude'))?.extraModels).toEqual([
+      'provider-a/model-x',
+      'provider-b/model-y',
+      'provider-c/model-z'
+    ]);
+    await rt.initialize([{ ...baseAgent, version: '2.1' }]);
+    expect((await repos.agents.get('claude'))?.extraModels).toEqual([
+      'provider-a/model-x',
+      'provider-b/model-y',
+      'provider-c/model-z'
+    ]);
+
+    // 4. 清空 extraModels 后不再保留空数组
+    const latest = (await repos.agents.get('claude'))!;
+    const cleared = await rt.updateAgent('claude', { ...latest, extraModels: [] });
+    expect(cleared.extraModels).toBeUndefined();
+
+    // 5. 自定义 Agent 创建时支持 extraModels，非法控制字符返回 400
+    const custom = await rt.createAgent({
+      id: 'gateway-bot',
+      name: 'Gateway Bot',
+      command: 'echo',
+      extraModels: ['gw/alpha', 'gw/beta', 'gw/alpha']
+    });
+    expect(custom.extraModels).toEqual(['gw/alpha', 'gw/beta']);
+    await expect(rt.addAgentExtraModel('claude', '')).rejects.toMatchObject({ code: 'INVALID_MODEL', statusCode: 400 });
+    await expect(rt.addAgentExtraModel('claude', 'bad\0id')).rejects.toMatchObject({ code: 'INVALID_MODEL', statusCode: 400 });
+    await expect(rt.updateAgent('claude', { ...cleared, extraModels: ['bad\nid'] })).rejects.toMatchObject({ code: 'INVALID_AGENT_CONFIG', statusCode: 400 });
+
+    repos.close();
+  });
 });

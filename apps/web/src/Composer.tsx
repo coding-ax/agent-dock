@@ -1,8 +1,8 @@
 import { type Dispatch, type ReactNode, type RefObject, type SetStateAction, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useEventListener } from 'ahooks';
-import { AlertCircle, ArrowUp, BookOpen, Bot, BrainCircuit, Check, ChevronDown, CornerDownLeft, CornerDownRight, Cpu, File, FilePenLine, Folder, FolderOpen, Gauge, ImageIcon, ListEnd, Paperclip, Puzzle, RefreshCw, RotateCcw, Search, Settings2, ShieldAlert, Sparkles, Square, Terminal as TerminalIcon, Undo2, X, Zap } from 'lucide-react';
+import { AlertCircle, ArrowUp, BookOpen, Bot, BrainCircuit, Check, ChevronDown, CornerDownLeft, CornerDownRight, Cpu, File, FilePenLine, Folder, FolderOpen, Gauge, ImageIcon, ListEnd, Paperclip, Plus, Puzzle, RefreshCw, RotateCcw, Search, Settings2, ShieldAlert, Sparkles, Square, Terminal as TerminalIcon, Undo2, X, Zap } from 'lucide-react';
 import { Switch } from 'antd';
-import { ASK_USER_QUESTION_XML_TAG, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, defaultOutputPluginRegistry, localizeOutputPluginDisplay, type OutputPluginRegistry } from '@agent-dock/agent-dock-shared';
+import { ASK_USER_QUESTION_XML_TAG, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, defaultOutputPluginRegistry, isValidAgentExtraModelId, localizeOutputPluginDisplay, type OutputPluginRegistry } from '@agent-dock/agent-dock-shared';
 import type { Agent, AgentModel, EngineCapabilities, ExecutionEngineId, LlmAssistContext, SessionUsageDetail, SkillReference, Task } from './api';
 import type { QueuedTask } from './timeline';
 import { describeQueuedTask, type QueuedTaskDisplayTone } from './queued-task-display';
@@ -144,7 +144,228 @@ export function QueuedTasks({ tasks, cancellingTaskId, steeringTaskId, editingTa
   </div>;
 }
 
-export function Composer({ sessionId, state, value, references, quotedText, onClearQuote, sending, sendingMode, sendingLabel, mode, queuedTasks, cancellingTaskId, steeringTaskId, editingTaskId, skills, models, reasoningEfforts, currentModel, currentReasoningEffort, advertisedCommands, builtinCommands = [], modelReadiness, switchingModel, switchingReasoningEffort, pendingModel, pendingReasoningEffort, modelJustSwitched = false, reasoningJustSwitched = false, refreshingModels, editorRef: externalEditorRef, draft, placeholder, sendLabel: sendLabelOverride, lockedTarget, agents, currentAgentId, onAgentChange, engine, onEngineChange, herderAvailable = true, engineCapabilities, engineTranscriptSource, allowCustomModel = false, workspace, onWorkspaceChange, workspaceSuggestion, workspaceOptions, homeDirectory, directoryPickerAvailable, pickingDirectory, onPickDirectory, onAttachFile, aiContext, systemPrompt, onSystemPromptChange, outputPlugins, outputPluginRegistry = defaultOutputPluginRegistry, outputPluginsScope, outputPluginsScopeName, switchingOutputPluginId, outputPluginsJustSwitched = false, onSetOutputPlugin, onResetAllOutputPlugins, onOpenOutputPluginsCenter, askUserQuestionEnabled, askUserQuestionOverride, switchingAskUserQuestion = false, askUserQuestionJustSwitched = false, onToggleAskUserQuestion, onChange, onReferencesChange, onModeChange, onSubmit, onInterrupt, onCancelQueued, onSteerQueued, onEditQueued, onModelChange, onReasoningEffortChange, onRefreshModels }: {
+export interface ComposerModelPanelProps {
+  models: AgentModel[];
+  modelQuery: string;
+  onModelQueryChange(value: string): void;
+  activeModelId?: string;
+  switchingModel: boolean;
+  pendingModel?: string;
+  refreshingModels: boolean;
+  allowCustomModel: boolean;
+  effectiveEngine: ExecutionEngineId;
+  modelReadiness: ModelReadiness;
+  onModelChange(model: string): void;
+  onSaveExtraModel?(model: string): Promise<void> | void;
+  savingExtraModel?: boolean;
+  onRefreshModels(): void;
+  onClose(): void;
+}
+
+export function ComposerModelPanel({
+  models,
+  modelQuery,
+  onModelQueryChange,
+  activeModelId,
+  switchingModel,
+  pendingModel,
+  refreshingModels,
+  allowCustomModel,
+  effectiveEngine,
+  modelReadiness,
+  onModelChange,
+  onSaveExtraModel,
+  savingExtraModel = false,
+  onRefreshModels,
+  onClose
+}: ComposerModelPanelProps) {
+  const L = useBi();
+  const visibleModels = useMemo(() => filterAgentModels(models, modelQuery), [models, modelQuery]);
+  const trimmedCustomModel = modelQuery.trim();
+  const canApplyCustomModel = Boolean(
+    allowCustomModel
+    && trimmedCustomModel
+    && isValidAgentExtraModelId(trimmedCustomModel)
+    && !models.some(m => m.id === trimmedCustomModel)
+  );
+  const activeCustomModel = Boolean(
+    activeModelId
+    && !models.some(m => m.id === activeModelId)
+    && !trimmedCustomModel
+  );
+  const customMatchesActive = Boolean(canApplyCustomModel && trimmedCustomModel === activeModelId);
+
+  const applyCustomAndSave = (modelId: string) => {
+    if (onSaveExtraModel) void onSaveExtraModel(modelId);
+    if (modelId !== activeModelId) onModelChange(modelId);
+    onClose();
+  };
+
+  return (
+    <div data-testid="composer-models-popover">
+      <div className="flex items-center border-b border-zinc-100 px-3 py-2.5">
+        <Gauge size={13} className="mr-2 text-zinc-500"/>
+        <span className="text-xs font-semibold">
+          {allowCustomModel ? L("选择或输入模型 ID", "Select or Enter Model ID") : L("切换模型", "Switch Model")}
+        </span>
+        {refreshingModels && <span className="ml-auto text-[12px] text-zinc-400">{L("正在刷新…", "Refreshing…")}</span>}
+        <button
+          type="button"
+          disabled={refreshingModels}
+          onClick={onRefreshModels}
+          className={`${refreshingModels ? 'ml-1' : 'ml-auto'} grid h-7 w-7 place-items-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 disabled:cursor-wait disabled:text-zinc-400`}
+          aria-label={refreshingModels ? L("正在刷新模型列表", "Refreshing models") : L("刷新模型列表", "Refresh models")}
+          title={refreshingModels ? L("正在刷新模型列表", "Refreshing models") : L("刷新模型列表", "Refresh models")}
+        >
+          <RefreshCw size={12} className={refreshingModels ? 'animate-spin' : ''}/>
+        </button>
+      </div>
+      <div className="flex items-center gap-1.5 border-b border-zinc-100 px-2.5 py-2">
+        <Search size={13} className="shrink-0 text-zinc-400"/>
+        <input
+          autoFocus
+          value={modelQuery}
+          onChange={event => onModelQueryChange(event.target.value)}
+          onKeyDown={event => {
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              event.stopPropagation();
+              if (modelQuery) onModelQueryChange('');
+              else onClose();
+            } else if (event.key === 'Enter') {
+              event.preventDefault();
+              if (visibleModels[0]) {
+                onModelChange(visibleModels[0].id);
+                onClose();
+              } else if (canApplyCustomModel) {
+                onModelChange(trimmedCustomModel);
+                onClose();
+              }
+            }
+          }}
+          placeholder={allowCustomModel ? L("搜索列表或直接输入模型 ID 后回车", "Search list or enter custom model ID + Enter") : L("搜索名称或模型 ID", "Search name or model ID")}
+          aria-label={L("搜索模型", "Search models")}
+          data-testid="composer-model-search-input"
+          spellCheck={false}
+          className="h-8 min-w-0 flex-1 rounded-md border border-zinc-300 bg-white px-2 text-[12px] text-zinc-700 outline-none placeholder:text-zinc-400 focus:border-zinc-400"
+        />
+        {modelQuery && (
+          <button
+            type="button"
+            onClick={() => onModelQueryChange('')}
+            aria-label={L("清空模型搜索", "Clear model search")}
+            className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"
+          >
+            <X size={12}/>
+          </button>
+        )}
+      </div>
+      <div className="max-h-72 overflow-y-auto p-1.5">
+        {canApplyCustomModel && (
+          <div className="mb-1 flex flex-wrap items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50/70 p-1">
+            <button
+              type="button"
+              disabled={customMatchesActive}
+              data-testid="composer-custom-model-apply"
+              onClick={() => {
+                onModelChange(trimmedCustomModel);
+                onClose();
+              }}
+              className="ui-press flex min-w-0 flex-1 items-center gap-2 rounded-md px-1.5 py-1.5 text-left text-xs text-emerald-800 hover:bg-emerald-100/70 disabled:cursor-default disabled:opacity-75"
+            >
+              <TerminalIcon size={12} className="shrink-0"/>
+              <span className="min-w-0 flex-1 truncate font-mono">
+                {customMatchesActive
+                  ? L(`当前正在使用：${trimmedCustomModel}`, `Currently using: ${trimmedCustomModel}`)
+                  : L(`使用自定义模型 ID：${trimmedCustomModel}`, `Use custom model ID: ${trimmedCustomModel}`)}
+              </span>
+            </button>
+            {onSaveExtraModel && (
+              <button
+                type="button"
+                disabled={savingExtraModel}
+                data-testid="composer-custom-model-save-extra"
+                title={L("使用该模型并加入当前 Agent 的额外模型列表，下次可直接从列表中选择", "Use this model and save it to this Agent's Extra Models for future selection")}
+                onClick={() => applyCustomAndSave(trimmedCustomModel)}
+                className="ui-press inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-emerald-200 bg-white px-2 text-[11px] font-medium text-emerald-800 hover:bg-emerald-50 disabled:opacity-50"
+              >
+                {savingExtraModel ? <Spinner size={11}/> : <Plus size={11}/>}
+                <span>{L("加入额外模型", "Save Extra")}</span>
+              </button>
+            )}
+          </div>
+        )}
+        {activeCustomModel && activeModelId && (
+          <div
+            data-testid="composer-active-custom-model"
+            className="mb-1 flex items-center gap-2 rounded-lg border border-zinc-200/80 bg-zinc-50/80 px-2.5 py-2 text-xs text-zinc-700"
+          >
+            <span className="flex w-5 shrink-0 items-center">
+              {switchingModel && activeModelId === pendingModel
+                ? <Spinner size={11} label={L("切换中", "Switching")} className="text-sky-600"/>
+                : <Check size={12}/>}
+            </span>
+            <span className="min-w-0 flex-1 truncate font-mono" title={activeModelId}>{activeModelId}</span>
+            <span className="shrink-0 rounded bg-zinc-200/75 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600">
+              {L("自定义", "Custom")}
+            </span>
+            {onSaveExtraModel && (
+              <button
+                type="button"
+                disabled={savingExtraModel}
+                data-testid="composer-active-custom-model-save-extra"
+                title={L("保存到当前 Agent 的额外模型列表", "Save to this Agent's Extra Models")}
+                onClick={() => { void onSaveExtraModel(activeModelId); }}
+                className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded border border-zinc-200 bg-white px-1.5 text-[10.5px] font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50"
+              >
+                {savingExtraModel ? <Spinner size={10}/> : <Plus size={10}/>}
+                <span>{L("加入额外模型", "Save Extra")}</span>
+              </button>
+            )}
+          </div>
+        )}
+        {visibleModels.map(model => {
+          const isSelected = model.id === activeModelId;
+          const isPendingRow = switchingModel && model.id === pendingModel;
+          return (
+            <button
+              key={model.id}
+              type="button"
+              disabled={isSelected}
+              onClick={() => { onModelChange(model.id); onClose(); }}
+              className="ui-press flex w-full items-center rounded-lg px-2.5 py-2 text-left text-xs text-zinc-700 hover:bg-zinc-100 disabled:opacity-60"
+            >
+              <span className="flex w-5 shrink-0 items-center">
+                {isPendingRow ? <Spinner size={11} label={L("切换中", "Switching")} className="text-sky-600"/> : isSelected ? <Check size={12}/> : null}
+              </span>
+              <span className="min-w-0 flex-1 truncate">{model.name}</span>
+              {isPendingRow
+                ? <span className="ml-2 shrink-0 text-[11px] font-medium text-sky-600">{L("切换中…", "Switching…")}</span>
+                : model.name !== model.id
+                  ? <span className="ml-3 max-w-[48%] truncate font-mono text-[12px] text-zinc-400">{model.id}</span>
+                  : null}
+            </button>
+          );
+        })}
+        {!visibleModels.length && !canApplyCustomModel && !activeCustomModel && (
+          <div className={`mx-1 my-1 rounded-lg px-3 py-5 text-center text-xs ${modelReadiness.kind === 'blocked' ? 'bg-red-50 text-red-700' : 'text-zinc-500'}`}>
+            {trimmedCustomModel
+              ? L("没有匹配的模型", "No matching models")
+              : effectiveEngine === 'herder'
+                ? L("Herdr 模式下跳过 ACP 模型探测；可直接在上方输入任意模型 ID，或在 Agent 设置中补充额外模型", "ACP probe skipped in Herdr mode; enter any model ID above or configure Extra Models in Agent Settings")
+                : modelReadiness.kind === 'ready'
+                  ? (allowCustomModel
+                      ? L("Agent 未提供可切换模型；可直接在上方输入任意模型 ID，或在 Agent 设置中补充额外模型", "No switchable models from Agent. Enter any model ID above or add Extra Models in Agent Settings.")
+                      : L("Agent 未提供可切换模型", "No switchable models from Agent"))
+                  : modelReadiness.reason}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+export function Composer({ sessionId, state, value, references, quotedText, onClearQuote, sending, sendingMode, sendingLabel, mode, queuedTasks, cancellingTaskId, steeringTaskId, editingTaskId, skills, models, reasoningEfforts, currentModel, currentReasoningEffort, advertisedCommands, builtinCommands = [], modelReadiness, switchingModel, switchingReasoningEffort, pendingModel, pendingReasoningEffort, modelJustSwitched = false, reasoningJustSwitched = false, refreshingModels, editorRef: externalEditorRef, draft, placeholder, sendLabel: sendLabelOverride, lockedTarget, agents, currentAgentId, onAgentChange, engine, onEngineChange, herderAvailable = true, engineCapabilities, engineTranscriptSource, allowCustomModel = false, onSaveExtraModel, savingExtraModel = false, workspace, onWorkspaceChange, workspaceSuggestion, workspaceOptions, homeDirectory, directoryPickerAvailable, pickingDirectory, onPickDirectory, onAttachFile, aiContext, systemPrompt, onSystemPromptChange, outputPlugins, outputPluginRegistry = defaultOutputPluginRegistry, outputPluginsScope, outputPluginsScopeName, switchingOutputPluginId, outputPluginsJustSwitched = false, onSetOutputPlugin, onResetAllOutputPlugins, onOpenOutputPluginsCenter, askUserQuestionEnabled, askUserQuestionOverride, switchingAskUserQuestion = false, askUserQuestionJustSwitched = false, onToggleAskUserQuestion, onChange, onReferencesChange, onModeChange, onSubmit, onInterrupt, onCancelQueued, onSteerQueued, onEditQueued, onModelChange, onReasoningEffortChange, onRefreshModels }: {
   sessionId: string; state: string; value: string; references: ComposerReference[]; quotedText?: string; onClearQuote?(): void; sending: boolean; sendingMode?: SendMode; /** 草稿态提交中的按钮文案（如「创建中…」「上传附件…」「发送中…」）。 */ sendingLabel?: string; mode: SendMode; queuedTasks: QueuedTask[]; cancellingTaskId?: string; steeringTaskId?: string; editingTaskId?: string;
   // 输入框由 CodeMirror 承载（Markdown 实时编辑）；光标位置由编辑器回报，用于 / 命令查询。
   skills: SkillReference[]; models: AgentModel[]; reasoningEfforts: AgentModel[]; currentModel?: string; currentReasoningEffort?: string; context?: ContextStats; sessionUsage?: SessionUsageDetail; liveTps?: LiveStreamTpsResult; advertisedCommands: Array<{ name: string; description: string }>; builtinCommands?: Array<{ name: string; description: string }>; modelReadiness: ModelReadiness; switchingModel: boolean; switchingReasoningEffort: boolean; pendingModel?: string; pendingReasoningEffort?: string; modelJustSwitched?: boolean; reasoningJustSwitched?: boolean; refreshingModels: boolean;
@@ -170,8 +391,11 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
   engineCapabilities?: EngineCapabilities;
   /** Herdr JSONL 旁路读面来源（用于会话输入框右上角锁定引擎徽标与悬停说明）。 */
   engineTranscriptSource?: string;
-  /** 允许在模型搜索框直接输入并应用自定义模型 ID（如 Herdr 直驱模式）。 */
+  /** 允许在模型搜索框直接输入并应用自定义模型 ID（支持 ACPX、Herdr 等全引擎）。 */
   allowCustomModel?: boolean;
+  /** 可选：将自定义模型 ID 顺手保存到当前 Agent 的 `extraModels` 列表中。 */
+  onSaveExtraModel?(modelId: string): Promise<void> | void;
+  savingExtraModel?: boolean;
   workspace?: string;
   onWorkspaceChange?(value: string): void;
   workspaceSuggestion?: string;
@@ -411,7 +635,6 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
   const visibleCommands = commands.filter(command => query === undefined || command.name.toLowerCase().includes(query) || command.description.toLowerCase().includes(query));
   const visibleSkills = skills.filter(skill => query === undefined || skill.name.toLowerCase().includes(query) || skill.description.toLowerCase().includes(query));
   const commandPanel = panel === 'commands' || (query !== undefined && panel === undefined);
-  const visibleModels = useMemo(() => filterAgentModels(models, modelQuery), [models, modelQuery]);
   const allWorkspaceOptions = workspaceOptions ?? EMPTY_WORKSPACE_OPTIONS;
   const visibleWorkspaces = useMemo(
     () => filterWorkspaceOptions(allWorkspaceOptions, wsDraft, homeDirectory, locale),
@@ -577,12 +800,6 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
     'Herdr 引擎不支持会话运行中热切思考深度；请新建或重启会话时指定',
     'Herdr sessions do not support live reasoning switching; start or restart a session to change it'
   );
-  const trimmedCustomModel = modelQuery.trim();
-  const canApplyCustomModel = Boolean(
-    allowCustomModel
-    && trimmedCustomModel
-    && !models.some(m => m.id === trimmedCustomModel)
-  );
   const effectiveEngine: ExecutionEngineId = engine ?? 'acpx';
   const showDraftEngineSelector = Boolean(draft && !lockedTarget && onEngineChange);
   const showSessionEngineBadge = Boolean(!draft && engine);
@@ -742,13 +959,25 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
     <div ref={cardRef} onDrop={onDrop} onDragOver={onDragOver} data-interrupting-send={interruptingSend ? '' : undefined} data-submitting={draftSubmitting ? '' : undefined} aria-busy={draftSubmitting || undefined} className={`relative rounded-[20px] border bg-white p-1.5 shadow-[0_1px_2px_rgba(0,0,0,.04)] transition-[border-color,box-shadow,background-color] duration-150 ease-out sm:p-2 ${interruptingSend ? 'border-orange-200 ring-1 ring-orange-200/70' : draftSubmitting ? 'border-zinc-300 ring-1 ring-zinc-300/60' : 'border-zinc-200 hover:border-zinc-300 focus-within:border-zinc-400'} ${queuedTasks.length ? 'rounded-t-[10px]' : ''} ${composerFlash.flashClass}`}>
       <ExitGate open={Boolean(commandPanel || panel === 'models' || panel === 'reasoning' || panel === 'agent' || panel === 'engine' || panel === 'workspace' || panel === 'systemPrompt' || panel === 'plugins')} ms={150}><div ref={popover} data-placement={popoverPlacement} data-popover-align={panel === 'engine' ? 'end' : 'start'} style={panel === 'plugins' && pluginsPopoverPlacement.maxHeight ? { maxHeight: `${pluginsPopoverPlacement.maxHeight}px` } : undefined} className={`ui-popover absolute z-20 flex w-full flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white shadow-[0_18px_55px_rgba(24,24,27,.16)] ${isPluginsDown ? 'top-[2.5rem] sm:top-[2.625rem]' : 'bottom-[calc(100%+8px)]'} ${panel === 'plugins' && !isPluginsDown ? 'ui-popover-up' : ''} ${panel === 'engine' ? 'right-0 sm:right-1 sm:w-[392px]' : panel === 'plugins' ? 'left-0 sm:left-1 sm:w-[min(440px,100%)]' : 'left-0 sm:left-2 sm:w-[460px]'}`}>
         {commandPanel && <div className="max-h-80 overflow-y-auto p-1.5">{visibleCommands.length > 0 && <div className="px-2.5 pb-1.5 pt-1 text-[12px] font-semibold text-zinc-400">{L("命令", "Commands")}</div>}{visibleCommands.map(command => <button key={command.name} type="button" onMouseDown={event => event.preventDefault()} onClick={() => chooseCommand(command)} className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left hover:bg-zinc-100"><span className="grid h-7 w-7 place-items-center rounded-lg bg-zinc-100 font-mono text-[13px] text-zinc-700">/</span><span className="min-w-0"><span className="block text-[12px] font-medium text-zinc-800">/{command.name}</span><span className="block truncate text-[12px] text-zinc-500">{command.description || L("Agent 提供的命令", "Commands provided by Agent")}</span></span></button>)}{visibleSkills.length > 0 && <div className="mx-2 mt-1 border-t border-zinc-100 px-0.5 pb-1 pt-2 text-[12px] font-semibold text-zinc-400">Skills</div>}{visibleSkills.map(skill => <button key={skill.path} type="button" onMouseDown={event => event.preventDefault()} onClick={() => chooseSkill(skill.name)} className="flex w-full items-center gap-3 rounded-lg px-2.5 py-2 text-left hover:bg-zinc-100"><span className="grid h-7 w-7 place-items-center rounded-lg bg-amber-50 text-amber-700"><Sparkles size={13}/></span><span className="min-w-0"><span className="block text-[12px] font-medium text-zinc-800">{skill.name}</span><span className="block truncate text-[12px] text-zinc-500">{skill.description || skill.path}</span></span></button>)}{!visibleCommands.length && !visibleSkills.length && <div className="px-3 py-5 text-center text-xs text-zinc-500">{L("没有匹配项", "No matches")}</div>}</div>}
-        {panel === 'models' && <div><div className="flex items-center border-b border-zinc-100 px-3 py-2.5"><Gauge size={13} className="mr-2 text-zinc-500"/><span className="text-xs font-semibold">{allowCustomModel ? L("选择或输入模型 ID", "Select or Enter Model ID") : L("切换模型", "Switch Model")}</span>{refreshingModels && <span className="ml-auto text-[12px] text-zinc-400">{L("正在刷新…", "Refreshing…")}</span>}<button type="button" disabled={refreshingModels} onClick={onRefreshModels} className={`${refreshingModels ? 'ml-1' : 'ml-auto'} grid h-7 w-7 place-items-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 disabled:cursor-wait disabled:text-zinc-400`} aria-label={refreshingModels ? L("正在刷新模型列表", "Refreshing models") : L("刷新模型列表", "Refresh models")} title={refreshingModels ? L("正在刷新模型列表", "Refreshing models") : L("刷新模型列表", "Refresh models")}><RefreshCw size={12} className={refreshingModels ? 'animate-spin' : ''}/></button></div>
-          <div className="flex items-center gap-1.5 border-b border-zinc-100 px-2.5 py-2"><Search size={13} className="shrink-0 text-zinc-400"/><input autoFocus value={modelQuery} onChange={event => setModelQuery(event.target.value)} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); if (modelQuery) setModelQuery(''); else setPanel(undefined); } else if (event.key === 'Enter') { event.preventDefault(); if (visibleModels[0]) { onModelChange(visibleModels[0].id); setPanel(undefined); } else if (canApplyCustomModel) { onModelChange(trimmedCustomModel); setPanel(undefined); } } }} placeholder={allowCustomModel ? L("搜索列表或直接输入模型 ID 后回车", "Search list or enter custom model ID + Enter") : L("搜索名称或模型 ID", "Search name or model ID")} aria-label={L("搜索模型", "Search models")} spellCheck={false} className="h-8 min-w-0 flex-1 rounded-md border border-zinc-300 bg-white px-2 text-[12px] text-zinc-700 outline-none placeholder:text-zinc-400 focus:border-zinc-400"/>{modelQuery && <button type="button" onClick={() => setModelQuery('')} aria-label={L("清空模型搜索", "Clear model search")} className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700"><X size={12}/></button>}</div>
-          <div className="max-h-72 overflow-y-auto p-1.5">{canApplyCustomModel && <button type="button" data-testid="composer-custom-model-apply" onClick={() => { onModelChange(trimmedCustomModel); setPanel(undefined); }} className="ui-press mb-1 flex w-full items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-2.5 py-2 text-left text-xs text-emerald-800 hover:bg-emerald-100/70"><TerminalIcon size={12} className="shrink-0"/><span className="min-w-0 flex-1 truncate">{L(`使用自定义模型 ID：${trimmedCustomModel}`, `Use custom model ID: ${trimmedCustomModel}`)}</span></button>}{visibleModels.map(model => {
-            const isSelected = model.id === activeModelId;
-            const isPendingRow = switchingModel && model.id === pendingModel;
-            return <button key={model.id} type="button" disabled={isSelected} onClick={() => { onModelChange(model.id); setPanel(undefined); }} className="ui-press flex w-full items-center rounded-lg px-2.5 py-2 text-left text-xs text-zinc-700 hover:bg-zinc-100 disabled:opacity-60"><span className="flex w-5 shrink-0 items-center">{isPendingRow ? <Spinner size={11} label={L("切换中", "Switching")} className="text-sky-600"/> : isSelected ? <Check size={12}/> : null}</span><span className="min-w-0 flex-1 truncate">{model.name}</span>{isPendingRow ? <span className="ml-2 shrink-0 text-[11px] font-medium text-sky-600">{L("切换中…", "Switching…")}</span> : model.name !== model.id ? <span className="ml-3 max-w-[48%] truncate font-mono text-[12px] text-zinc-400">{model.id}</span> : null}</button>;
-          })}{!visibleModels.length && !canApplyCustomModel && <div className={`mx-1 my-1 rounded-lg px-3 py-5 text-center text-xs ${modelReadiness.kind === 'blocked' ? 'bg-red-50 text-red-700' : 'text-zinc-500'}`}>{modelQuery.trim() ? L("没有匹配的模型", "No matching models") : allowCustomModel ? L("Herdr 模式下跳过 ACP 模型探测；可直接在上方输入任意模型 ID，或在 Agent 设置中补充 extraModels", "ACP probe skipped in Herdr mode; enter any model ID above or configure extraModels") : modelReadiness.kind === 'ready' ? L("Agent 未提供可切换模型", "No switchable models from Agent") : modelReadiness.reason}</div>}</div></div>}
+        {panel === 'models' && (
+          <ComposerModelPanel
+            models={models}
+            modelQuery={modelQuery}
+            onModelQueryChange={setModelQuery}
+            activeModelId={activeModelId}
+            switchingModel={switchingModel}
+            pendingModel={pendingModel}
+            refreshingModels={refreshingModels}
+            allowCustomModel={allowCustomModel}
+            effectiveEngine={effectiveEngine}
+            modelReadiness={modelReadiness}
+            onModelChange={onModelChange}
+            onSaveExtraModel={onSaveExtraModel}
+            savingExtraModel={savingExtraModel}
+            onRefreshModels={onRefreshModels}
+            onClose={() => setPanel(undefined)}
+          />
+        )}
         {panel === 'engine' && onEngineChange && <div data-testid="composer-engine-popover" onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setPanel(undefined); } }}>
           <div className="flex items-center border-b border-zinc-100 px-3 py-2.5"><Cpu size={13} className="mr-2 text-zinc-500"/><span className="text-xs font-semibold text-zinc-900">{L("选择执行引擎（创建会话后锁定）", "Select Execution Engine (locked on creation)")}</span></div>
           <div className="space-y-1 p-1.5">

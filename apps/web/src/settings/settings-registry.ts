@@ -357,7 +357,7 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     titleKey: 'settings.search.agents.title',
     descriptionKey: 'settings.search.agents.desc',
     category: 'agents',
-    keywords: ['agent', '智能体', '内置', '自定义', '探测', '停用', '启用', '环境变量', '额外环境变量', '代理', 'huanjingbianliang', 'hjbl', 'daili', 'zhinengti', 'zidingyi', 'tance', 'guanli', 'znt', 'claude', 'codex', 'cursor', 'opencode', 'antigravity', 'cli', 'env', 'proxy', 'http_proxy', 'https_proxy', 'no_proxy']
+    keywords: ['agent', '智能体', '内置', '自定义', '探测', '停用', '启用', '环境变量', '额外环境变量', '代理', '额外模型', '自定义模型', '网关模型', '模型列表', 'extramodels', 'extra models', 'gateway', 'models', 'ewaimoxing', 'zidingyimoxing', 'huanjingbianliang', 'hjbl', 'daili', 'zhinengti', 'zidingyi', 'tance', 'guanli', 'znt', 'claude', 'codex', 'cursor', 'opencode', 'antigravity', 'cli', 'env', 'proxy', 'http_proxy', 'https_proxy', 'no_proxy']
   },
   {
     id: 'side-chat',

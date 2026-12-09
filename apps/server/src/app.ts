@@ -571,6 +571,12 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     invalidateAgentModelsCache(request.params.id);
     return updated;
   });
+  app.post<{ Params: { id: string }; Body: { model?: string } }>('/api/agents/:id/extra-models', async request => {
+    const model = typeof request.body?.model === 'string' ? request.body.model : '';
+    const updated = await runtime.addAgentExtraModel(request.params.id, model);
+    invalidateAgentModelsCache(request.params.id);
+    return updated;
+  });
   app.delete<{ Params: { id: string } }>('/api/agents/:id', async request => runtime.deleteAgent(request.params.id));
   // 单独一个启用/停用入口：PUT /api/agents/:id 是「表单全量更新」，它有意忽略提交体里的
   // disabled（防止表单把人锁在外面），所以停用后没法靠它启回来。

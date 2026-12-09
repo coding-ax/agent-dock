@@ -201,4 +201,41 @@ describe('server gateway model cache sync & PATCH /config feedback', () => {
     expect(cliResult.models.map(m => m.id)).toEqual(['cli-proxy-model']);
     expect(seenCliEnvs).toEqual([{ HTTP_PROXY: 'http://127.0.0.1:7890' }]);
   });
+
+  it('merges updated extraModels immediately after cache invalidation (#73)', async () => {
+    const claudeAgent: AgentConfig = { ...testAgent, id: 'claude', name: 'Claude Code', model: 'sonnet' };
+    const probeAcp = vi.fn(async () => ({
+      models: [
+        { id: 'default', name: 'Default' },
+        { id: 'sonnet', name: 'Sonnet' },
+        { id: 'opus', name: 'Opus' }
+      ],
+      defaultModel: 'default',
+      reasoningEfforts: [],
+      source: 'acp' as const
+    }));
+
+    const initial = await discoverAgentModels(claudeAgent, undefined, false, 'acpx', {
+      probeAcp,
+      externalConfigFingerprint: 'fp-claude-1'
+    });
+    expect(initial.models.map(m => m.id)).toEqual(['default', 'sonnet', 'opus']);
+
+    invalidateAgentModelsCache('claude');
+    const withExtras: AgentConfig = {
+      ...claudeAgent,
+      extraModels: ['sonnet', 'provider-a/model-x', 'provider-b/model-y']
+    };
+    const refreshed = await discoverAgentModels(withExtras, undefined, false, 'acpx', {
+      probeAcp,
+      externalConfigFingerprint: 'fp-claude-1'
+    });
+    expect(refreshed.models).toEqual([
+      { id: 'default', name: 'Default' },
+      { id: 'sonnet', name: 'Sonnet' },
+      { id: 'opus', name: 'Opus' },
+      { id: 'provider-a/model-x', name: 'provider-a/model-x' },
+      { id: 'provider-b/model-y', name: 'provider-b/model-y' }
+    ]);
+  });
 });

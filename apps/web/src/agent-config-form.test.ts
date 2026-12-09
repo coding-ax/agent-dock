@@ -8,7 +8,9 @@ import {
   entriesToEnvRecord,
   formatAgentArgs,
   formatDotenvText,
+  formatExtraModelsText,
   isSensitiveAgentEnvKey,
+  mergeExtraModelsInput,
   nameToId,
   newAgentDraft,
   parseAgentArgs,
@@ -16,13 +18,14 @@ import {
   uniqueAgentId,
   updateAgentPayload,
   validateDraft,
-  validateEnvEntries
+  validateEnvEntries,
+  validateExtraModels
 } from './agent-config-form.js';
 import type { Agent } from './api.js';
 
 describe('agentToDraft / newAgentDraft', () => {
-  it('空模板五项都为空', () => {
-    expect(newAgentDraft()).toEqual({ name: '', command: '', args: '', cwd: '', envEntries: [] });
+  it('空模板六项都为空', () => {
+    expect(newAgentDraft()).toEqual({ name: '', command: '', args: '', cwd: '', envEntries: [], extraModels: [] });
   });
 
   it('回填可编辑字段与用户层环境变量（内置默认项不混入用户草稿）', () => {
@@ -49,6 +52,7 @@ describe('agentToDraft / newAgentDraft', () => {
     expect(draft.envEntries?.map(({ key, value }) => ({ key, value }))).toEqual([
       { key: 'HTTP_PROXY', value: 'http://127.0.0.1:7890' }
     ]);
+    expect(draft.extraModels).toEqual(['m1']);
   });
 
   it('兼容旧版无 userEnv 的内置 Agent：从 env 推导非默认项回填', () => {
@@ -322,6 +326,64 @@ describe('draftToPayload & updateAgentPayload', () => {
       userEnv: {},
       env: {}
     });
+  });
+
+  it('extraModels 合并去重、批量粘贴、内置/自定义保存与清空 (#73)', () => {
+    const merged = mergeExtraModelsInput(
+      ['provider-a/model-x'],
+      'provider-a/model-x, provider-b/model-y\nprovider-c/model-z；provider-b/model-y'
+    );
+    expect(merged).toEqual({
+      models: ['provider-a/model-x', 'provider-b/model-y', 'provider-c/model-z'],
+      added: ['provider-b/model-y', 'provider-c/model-z'],
+      duplicates: ['provider-a/model-x']
+    });
+    expect(formatExtraModelsText(merged.models)).toBe('provider-a/model-x\nprovider-b/model-y\nprovider-c/model-z');
+    expect(validateExtraModels(['ok-model'])).toBeUndefined();
+    expect(validateExtraModels(['bad\0model'])).toBeTruthy();
+
+    const created = draftToPayload({
+      name: 'Gateway Claude',
+      command: 'claude',
+      cwd: '',
+      extraModels: ['  provider-a/model-x ', 'provider-b/model-y', 'provider-a/model-x']
+    });
+    expect(created).toEqual({
+      name: 'Gateway Claude',
+      command: 'claude',
+      extraModels: ['provider-a/model-x', 'provider-b/model-y']
+    });
+
+    const builtin: Agent = {
+      id: 'claude',
+      name: 'Claude Code',
+      command: '/usr/local/bin/claude',
+      args: [],
+      protocol: 'acp',
+      env: {},
+      extraModels: ['old/model'],
+      permissionMode: 'full-trust',
+      timeout: 600,
+      capabilities: { pause: false, resume: true },
+      builtin: true
+    };
+    const updatedBuiltin = updateAgentPayload(builtin, {
+      name: 'Claude Code',
+      command: '/usr/local/bin/claude',
+      cwd: '',
+      envEntries: [],
+      extraModels: ['provider-a/model-x', 'provider-b/model-y']
+    });
+    expect(updatedBuiltin.extraModels).toEqual(['provider-a/model-x', 'provider-b/model-y']);
+
+    const clearedBuiltin = updateAgentPayload(builtin, {
+      name: 'Claude Code',
+      command: '/usr/local/bin/claude',
+      cwd: '',
+      envEntries: [],
+      extraModels: []
+    });
+    expect('extraModels' in clearedBuiltin).toBe(false);
   });
 });
 
