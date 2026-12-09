@@ -50,6 +50,8 @@ export interface AssistantTask {
   /** 派活时选定的模型/思考深度；不填就在开工时继承主会话。 */
   model?: string;
   reasoningEffort?: string;
+  /** 命中模型路由策略时的规则 ID（`--profile <id>` 或 `defaultRouteId`）；可空增量字段。 */
+  routeId?: string;
   /** `plan` 为 true 且 state=review 时表示计划卡还没开工。 */
   plan: boolean;
   /** 是否由普通会话经「小猫接管（纳编）」无损绑定（区别于主会话 task start 新派的侧边会话）。 */

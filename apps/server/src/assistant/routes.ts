@@ -42,6 +42,7 @@ const answerTaskBodySchema = z.object({
 
 type TaskBody = {
   title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number;
+  profileId?: string;
   agentId?: string; cwd?: string; model?: string; reasoningEffort?: string; plan?: boolean;
 };
 
@@ -119,6 +120,11 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
     // 小猫的代数、阶段、交接提议、进行中的整理：网页不用再多轮询一个接口。
     lifecycle: await assistant.lifecycle.light()
   }));
+
+  // 侧边任务模型路由策略（Issue #69）：GET 附带实时注入预览与健康告警，PUT/DELETE 立即触发下一轮热注入。
+  app.get('/api/assistant/routing-policy', async () => assistant.getRoutingPolicy());
+  app.put('/api/assistant/routing-policy', async request => assistant.saveRoutingPolicy(request.body));
+  app.delete('/api/assistant/routing-policy', async () => assistant.resetRoutingPolicy());
 
   // 主会话形象：内置小猫 + Codex Pets ZIP 导入。素材存本地目录，DB 只存选中 id。
   app.get('/api/assistant/companion/pets', async () => assistant.listCompanionPets());
@@ -218,6 +224,7 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
       ...(body.notes?.trim() ? { notes: body.notes.trim() } : {}),
       doneWhen,
       ...(body.expectMinutes === undefined ? {} : { expectMinutes: body.expectMinutes }),
+      ...(body.profileId?.trim() ? { profileId: body.profileId.trim() } : {}),
       ...(body.agentId?.trim() ? { agentId: body.agentId.trim() } : {}),
       ...(body.cwd?.trim() ? { cwd: body.cwd.trim() } : {}),
       ...(body.model?.trim() ? { model: body.model.trim() } : {}),
@@ -254,11 +261,12 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
     return await assistant.releaseTask(request.params.id);
   });
 
-  app.post<{ Params: { id: string }; Body: { from?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string } }>('/api/assistant/tasks/:id/start', async request => {
+  app.post<{ Params: { id: string }; Body: { from?: string; profileId?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string } }>('/api/assistant/tasks/:id/start', async request => {
     assertMain(assistant, request.body?.from);
     await assistant.lifecycle.assertNoSystemRound(request.body?.from, '让计划卡开工');
     const body = request.body ?? {};
     return { task: await assistant.startPlannedTask(request.params.id, {
+      ...(body.profileId?.trim() ? { profileId: body.profileId.trim() } : {}),
       ...(body.agentId?.trim() ? { agentId: body.agentId.trim() } : {}),
       ...(body.cwd?.trim() ? { cwd: body.cwd.trim() } : {}),
       ...(body.model?.trim() ? { model: body.model.trim() } : {}),

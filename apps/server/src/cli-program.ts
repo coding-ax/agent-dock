@@ -200,6 +200,7 @@ export interface CliHandlers {
   taskAnswer?(id: string, options: TaskAnswerCliOptions): void | Promise<void>;
   taskReport?(options: TaskReportCliOptions): void | Promise<void>;
   taskCancel?(id: string, options: TaskCancelCliOptions): void | Promise<void>;
+  routingShow?(options: AssistantCliOptions): void | Promise<void>;
   watchAdd?(options: WatchAddCliOptions): void | Promise<void>;
   watchList?(options: AssistantCliOptions): void | Promise<void>;
   watchShow?(id: string, options: AssistantCliOptions): void | Promise<void>;
@@ -678,10 +679,11 @@ Notes:
     .option('--notes-file <file>', '从文件读说明；- 表示 stdin')
     .option('--done-when <criterion>', '验收标准，可重复', collect, [])
     .option('--expect-minutes <n>', '预计时长（分钟）')
-    .option('--agent <id>', '侧边会话 Agent；不传继承主会话')
+    .option('--profile <route-id>', '按侧边任务模型路由策略的规则 ID 选择 Agent/模型/思考深度')
+    .option('--agent <id>', '侧边会话 Agent；不传按路由策略或继承主会话')
     .option('--cwd <dir>', '侧边会话工作目录（任意绝对路径）；不传继承主会话')
-    .option('--model <model>', '侧边会话模型；不传继承主会话')
-    .option('--reasoning-effort <effort>', '侧边会话思考深度；不传继承主会话')
+    .option('--model <model>', '侧边会话模型；不传按路由策略或继承主会话')
+    .option('--reasoning-effort <effort>', '侧边会话思考深度；不传按路由策略或继承主会话')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON');
   addTaskOptions(task.command('start')
@@ -782,6 +784,12 @@ Notes:
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON')
     .action((id, options) => handlers.taskCancel?.(id, options));
+
+  const routing = program.command('routing').description('查看侧边任务模型路由策略与注入预览');
+  routing.command('show')
+    .description('查看当前模型路由策略、健康告警和实时注入提示词块')
+    .option('--json', '输出 JSON')
+    .action(options => handlers.routingShow?.(options));
 
   const watchExitContractHelp = [
     '',

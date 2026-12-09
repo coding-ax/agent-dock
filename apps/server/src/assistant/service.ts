@@ -2,7 +2,28 @@ import { spawn, execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { promisify } from 'node:util';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
-import { ASSISTANT_REPLY_ORIGIN, now, pickFinalAssistantText, RuntimeError, type AgentEvent, type RepositoryBundle, type Session, type SessionInterruptIntent } from '@agent-dock/agent-dock-shared';
+import {
+  ASSISTANT_REPLY_ORIGIN,
+  assistantRoutingPolicyInputSchema,
+  DEFAULT_ROUTING_POLICY,
+  getEnabledRoutes,
+  isRoutingPolicyActive,
+  normalizeRoutingPolicy,
+  now,
+  parseStoredRoutingPolicy,
+  pickFinalAssistantText,
+  renderRoutingPolicyPrompt,
+  renderRoutingPolicyReminder,
+  ROUTING_POLICY_DISABLED_NOTICE,
+  RuntimeError,
+  type AgentConfig,
+  type AgentEvent,
+  type AssistantRoutingPolicy,
+  type AssistantRoutingPolicyState,
+  type RepositoryBundle,
+  type Session,
+  type SessionInterruptIntent
+} from '@agent-dock/agent-dock-shared';
 import { resolveLoginShell } from '../terminal-manager.js';
 import { OutputPluginService } from '../output-plugins/service.js';
 import { AssistantStore } from './store.js';
@@ -22,7 +43,20 @@ import {
 import { AssistantLifecycle } from './lifecycle-service.js';
 import { BUILTIN_COMPANION_PET, CompanionPetStore } from './companion-pets.js';
 import { HANDOFF_BRIEFING_MARKER, MAINTENANCE_MARKER, isHandoffExecuting, type HandoffAgentOption } from './lifecycle.js';
-import { discoverAgentModels } from '../agent-models.js';
+import { discoverAgentModels, getCachedAgentModels } from '../agent-models.js';
+import {
+  degradePlannedRoutedTask,
+  inspectRoutingPolicyWarnings,
+  resolvePlannedTaskRouting,
+  resolveRoutedTaskConfig,
+  ROUTING_POLICY_ACTIVE_HASH_PREFIX,
+  ROUTING_POLICY_HASH_KEY,
+  ROUTING_POLICY_KEY,
+  ROUTING_POLICY_RESET_SENTINEL,
+  type CachedAgentModelsLookup,
+  type ResolvedTaskConfig,
+  type ResolveTaskConfigInput
+} from './routing-policy.js';
 import { LarkAvatarResolutionError, larkAvatarResolutionHttpStatus } from '../lark-avatar/id-resolution.js';
 import { expandHomePath, validateCwd } from './cwd.js';
 import {
@@ -180,6 +214,8 @@ export interface AssistantServiceOptions {
   decorateMainSystemPrompt?: (session: Session, basePrompt: string) => Promise<string | undefined> | string | undefined;
   /** 自定义形象素材目录；测试可指向临时目录，默认 ~/.agentdock/companion-pets。 */
   companionPetsRoot?: string;
+  /** 可选：读取已缓存的 Agent 模型目录（默认读取 agent-models 内存缓存；便于单测注入）。 */
+  getCachedAgentModels?: CachedAgentModelsLookup;
 }
 
 export interface StartTaskInput {
@@ -187,6 +223,8 @@ export interface StartTaskInput {
   notes?: string;
   doneWhen: string[];
   expectMinutes?: number;
+  /** 可选：按模型路由策略的规则 ID（`--profile <id>`）展开目标 Agent/模型/思考深度。 */
+  profileId?: string;
   /** 不传时继承主会话的 Agent；主会话是 Codex 就派 Codex，是 Claude 就派 Claude。 */
   agentId?: string;
   /** 不传时继承主会话的工作目录，避免侧边会话落在 daemon 的默认目录里。 */
@@ -233,6 +271,7 @@ export class AssistantService {
   private readonly onTaskMutated?: AssistantServiceOptions['onTaskMutated'];
   private readonly onTaskReleased?: AssistantServiceOptions['onTaskReleased'];
   private readonly decorateMainSystemPrompt?: AssistantServiceOptions['decorateMainSystemPrompt'];
+  private readonly lookupCachedAgentModels: CachedAgentModelsLookup;
   private readonly outputPlugins: OutputPluginService;
   private readonly companionPets: CompanionPetStore;
   private activePetValue?: CompanionPet;
@@ -261,6 +300,7 @@ export class AssistantService {
     this.onTaskMutated = options.onTaskMutated;
     this.onTaskReleased = options.onTaskReleased;
     this.decorateMainSystemPrompt = options.decorateMainSystemPrompt;
+    this.lookupCachedAgentModels = options.getCachedAgentModels ?? ((agent, model) => getCachedAgentModels(agent, model));
     this.outputPlugins = options.outputPlugins ?? new OutputPluginService({
       config: this.repos.config,
       channelMappings: this.repos.channelMappings,
@@ -444,6 +484,7 @@ export class AssistantService {
       changed = true;
     }
     this.snapshotFull = true;
+    this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
     await this.refreshMainSystemPrompt();
     await this.lifecycle.ensureCat();
     return { session: (await this.repos.sessions.get(target)) ?? session, restored: changed };
@@ -460,6 +501,7 @@ export class AssistantService {
     await this.repos.config.set(MAIN_SESSION_KEY, sessionId);
     this.mainSessionIdValue = sessionId;
     this.snapshotFull = true;
+    this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
     await this.refreshMainSystemPrompt();
     if (options.lineage !== false) await this.lifecycle.ensureCat();
     return (await this.repos.sessions.get(sessionId)) ?? session;
@@ -494,6 +536,7 @@ export class AssistantService {
     await this.repos.config.set(MAIN_SESSION_KEY, '');
     this.mainSessionIdValue = undefined;
     this.snapshotFull = true;
+    this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
     // 解除主会话 = 小猫离开：下次认领是一只新的小猫，名字重新起。
     this.store.deleteSetting(COMPANION_KEY);
   }
@@ -567,17 +610,126 @@ export class AssistantService {
     return this.companionPets.asset(id, kind);
   }
 
+  // ---- 侧边任务模型路由策略（Issue #69）----
+
+  private readRoutingPolicy(): { configured: boolean; policy: AssistantRoutingPolicy } {
+    return parseStoredRoutingPolicy(this.store.getSetting(ROUTING_POLICY_KEY));
+  }
+
+  private async listRuntimeAgents(includeDisabled = true): Promise<AgentConfig[] | undefined> {
+    const listFn = (this.runtime as { listAgents?: (includeDisabled?: boolean) => Promise<AgentConfig[]> }).listAgents;
+    if (typeof listFn !== 'function') return undefined;
+    return await listFn.call(this.runtime, includeDisabled);
+  }
+
+  /** 读取当前侧边任务模型路由策略、实时注入预览文本及针对已发现 Agent/模型的健康告警。 */
+  async getRoutingPolicy(): Promise<AssistantRoutingPolicyState> {
+    const { configured, policy } = this.readRoutingPolicy();
+    const agents = await this.listRuntimeAgents(true);
+    const warnings = inspectRoutingPolicyWarnings(policy, agents, this.lookupCachedAgentModels);
+    const renderedPrompt = renderRoutingPolicyPrompt(policy);
+    return { configured, policy, renderedPrompt, warnings };
+  }
+
+  /**
+   * 校验并保存侧边任务模型路由策略。
+   * 保存后同步更新 `assistant.routing_policy.hash`：
+   * - 策略处于激活态：清空 hash，主会话下一轮立即热注入完整 `<agentdock-routing-policy>`；
+   * - 策略由激活切回停用：保留一次性重置标记，主会话下一轮收到停用提示后彻底停止注入。
+   */
+  async saveRoutingPolicy(input: unknown): Promise<AssistantRoutingPolicyState> {
+    const parsed = assistantRoutingPolicyInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RuntimeError(
+        'INVALID_ROUTING_POLICY',
+        `模型路由策略配置不合法：${parsed.error.issues.map(issue => `${issue.path.join('.') || 'body'} ${issue.message}`).join('；')}`,
+        400
+      );
+    }
+    const normalized: AssistantRoutingPolicy = {
+      ...normalizeRoutingPolicy(parsed.data),
+      updatedAt: now()
+    };
+    if (normalized.enabled) {
+      const agents = await this.listRuntimeAgents(true);
+      if (agents) {
+        for (const route of getEnabledRoutes(normalized)) {
+          const target = agents.find(agent => agent.id === route.agentId);
+          if (!target) {
+            throw new RuntimeError('ROUTING_AGENT_NOT_FOUND', `规则 "${route.id}" 指定的 Agent 不存在：${route.agentId}`, 400);
+          }
+          if (target.disabled) {
+            throw new RuntimeError('ROUTING_AGENT_DISABLED', `规则 "${route.id}" 指定的 Agent 已停用：${route.agentId}`, 400);
+          }
+        }
+      }
+    }
+    this.store.setSetting(ROUTING_POLICY_KEY, JSON.stringify(normalized));
+    const previousHash = this.store.getSetting(ROUTING_POLICY_HASH_KEY);
+    if (isRoutingPolicyActive(normalized)) {
+      this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+    } else if (previousHash?.startsWith(ROUTING_POLICY_ACTIVE_HASH_PREFIX) || previousHash === ROUTING_POLICY_RESET_SENTINEL) {
+      this.store.setSetting(ROUTING_POLICY_HASH_KEY, ROUTING_POLICY_RESET_SENTINEL);
+    } else {
+      this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+    }
+    return this.getRoutingPolicy();
+  }
+
+  /** 重置为默认的停用策略（inherit_main）；若此前曾向主会话注入过路由策略，下一轮发一次停用提示。 */
+  async resetRoutingPolicy(): Promise<AssistantRoutingPolicyState> {
+    this.store.deleteSetting(ROUTING_POLICY_KEY);
+    const previousHash = this.store.getSetting(ROUTING_POLICY_HASH_KEY);
+    if (previousHash?.startsWith(ROUTING_POLICY_ACTIVE_HASH_PREFIX) || previousHash === ROUTING_POLICY_RESET_SENTINEL) {
+      this.store.setSetting(ROUTING_POLICY_HASH_KEY, ROUTING_POLICY_RESET_SENTINEL);
+    } else {
+      this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+    }
+    return {
+      configured: false,
+      policy: { ...DEFAULT_ROUTING_POLICY, routes: [] },
+      renderedPrompt: '',
+      warnings: []
+    };
+  }
+
+  /**
+   * 计算本轮主会话是否需要注入 `<agentdock-routing-policy>` 块（独立于 `<agentdock-context>` 2,000 字符截断预算）：
+   * - 未配置或从未激活：零注入；
+   * - 首次激活 / 全量快照 / 编辑变更：输出完整块并记录 hash；
+   * - 未变更：省略完整块；
+   * - 激活 → 停用：输出一次性重置提示并清除状态，此后零注入。
+   */
+  private composeRoutingPolicyBlock(policy: AssistantRoutingPolicy, forceFull: boolean): string {
+    const previousState = this.store.getSetting(ROUTING_POLICY_HASH_KEY);
+    if (isRoutingPolicyActive(policy)) {
+      const rendered = renderRoutingPolicyPrompt(policy);
+      const nextState = `${ROUTING_POLICY_ACTIVE_HASH_PREFIX}${hash(rendered)}`;
+      if (!forceFull && previousState === nextState) {
+        return '';
+      }
+      this.store.setSetting(ROUTING_POLICY_HASH_KEY, nextState);
+      return rendered;
+    }
+    if (previousState === ROUTING_POLICY_RESET_SENTINEL || previousState?.startsWith(ROUTING_POLICY_ACTIVE_HASH_PREFIX)) {
+      this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+      return ROUTING_POLICY_DISABLED_NOTICE;
+    }
+    return '';
+  }
+
   /**
    * 主会话每一轮开头的状态快照。只对主会话生效；没有变化时整块省略。
    * 快照是「事实」，督办信号是「提醒」：即使信号漏了，主会话下一轮也能看到状态。
    */
   async composePrompt(session: Session, prompt: string, origin?: string): Promise<string> {
     if (!this.mainSessionIdValue || session.id !== this.mainSessionIdValue) return prompt;
+    const fullSnapshot = this.snapshotFull;
     const sections = await this.snapshotSections();
     const hashes = Object.fromEntries(Object.entries(sections).map(([key, value]) => [key, hash(value)]));
     const previous = this.readSnapshotHashes();
     const changed = Object.entries(sections)
-      .filter(([key, value]) => this.snapshotFull || previous[key] !== hashes[key])
+      .filter(([key, value]) => fullSnapshot || previous[key] !== hashes[key])
       .map(([key]) => key);
     this.store.setSetting(SNAPSHOT_HASH_KEY, JSON.stringify(hashes));
     this.snapshotFull = false;
@@ -585,6 +737,8 @@ export class AssistantService {
     const context = lines.length
       ? `<agentdock-context>\n${truncate(lines.join('\n\n'), 2_000)}\n</agentdock-context>`
       : '';
+    const { policy: routingPolicy } = this.readRoutingPolicy();
+    const routingBlock = this.composeRoutingPolicyBlock(routingPolicy, fullSnapshot);
     // 主会话最容易犯的错是「说能派活，却自己用 Bash 干」。在用户消息前加一条
     // 按意图触发的硬约束，比只在 system prompt 里写「尽量派活」可靠。
     // origin 是可靠判据：文本可能被飞书工具说明、定时任务说明等层反复加前缀，
@@ -592,8 +746,10 @@ export class AssistantService {
     // 注意：ACP 只给事后的 tool_call 事件，主会话又是 full-trust（Bash/Read 不会产生
     // permission request），这里没有办法做成真正的「执行前拦截」；不为此安装会影响
     // 用户工作区的 Agent hook，先把意图约束放在离用户消息最近的位置。
-    const directive = origin && SYSTEM_TURN_ORIGINS.has(origin) ? '' : buildSuperagentDirective(prompt);
-    const prefix = [context, directive].filter(Boolean).join('\n\n');
+    const directive = origin && SYSTEM_TURN_ORIGINS.has(origin)
+      ? ''
+      : buildSuperagentDirective(prompt, isRoutingPolicyActive(routingPolicy) ? routingPolicy : undefined);
+    const prefix = [context, routingBlock, directive].filter(Boolean).join('\n\n');
     return prefix ? `${prefix}\n\n${prompt}` : prompt;
   }
 
@@ -881,18 +1037,27 @@ export class AssistantService {
   }
 
   /**
-   * 侧边会话的执行配置。默认继承主会话；但一旦换了 Agent，就不再继承主会话的
-   * 模型和思考深度（那是另一套 Agent 的参数），除非任务显式指定。
+   * 侧边会话的 4 级执行配置解析（Issue #69）：
+   * 1. 显式参数（--agent / --model / --reasoning-effort）始终最高优先（跨 Agent 自动隔离模型/思考深度）；
+   * 2. 显式 --profile <id> 命中已启用的路由规则（未知或停用返回 400 并列出可用规则）；
+   * 3. 策略启用且 fallbackMode='default_route' 时，未传任何显式覆盖自动套用 defaultRouteId；
+   * 4. 兜底继承主会话配置（策略关闭或 inherit_main 时 100% 保持既有行为）。
+   * 派活期若路由指向的 Agent 已停用或模型不在缓存发现列表中，记录告警并优雅降级，不卡死任务创建。
    */
-  private resolveTaskConfig(main: Session | undefined, input: { agentId?: string; cwd?: string; model?: string; reasoningEffort?: string }) {
-    const agentId = input.agentId ?? main?.agentId ?? this.defaultAgentId();
-    const sameAgent = !input.agentId || input.agentId === main?.agentId;
-    return {
-      agentId,
-      cwd: input.cwd ?? main?.cwd,
-      model: input.model ?? (sameAgent ? main?.model : undefined),
-      reasoningEffort: input.reasoningEffort ?? (sameAgent ? main?.reasoningEffort : undefined)
-    };
+  async resolveTaskConfig(main: Session | undefined, input: ResolveTaskConfigInput): Promise<ResolvedTaskConfig> {
+    const { policy } = this.readRoutingPolicy();
+    const needsCatalog = Boolean(input.profileId?.trim())
+      || (isRoutingPolicyActive(policy) && policy.fallbackMode === 'default_route' && !input.agentId && !input.model && !input.reasoningEffort);
+    const agents = needsCatalog ? await this.listRuntimeAgents(true) : undefined;
+    return resolveRoutedTaskConfig({
+      policy,
+      main,
+      defaultAgentId: this.defaultAgentId(),
+      input,
+      agents,
+      getCachedModels: this.lookupCachedAgentModels,
+      onWarning: message => this.log.warn(message)
+    });
   }
 
   async scan(nowMs = Date.now()) {
@@ -1099,9 +1264,8 @@ export class AssistantService {
     // 显式 --cwd 只在这里校验一次：不存在/不是目录/不可读直接 400，
     // 不要先建一个 running 事项再让 Agent 在错误目录里失败。
     const explicitCwd = validateCwd(input.cwd);
-    // 默认完整继承主会话的配置（Agent / 模型 / 思考深度 / 工作目录）；
-    // 主会话可以为每个任务单独覆盖成任意值，包括别的 Agent 和别的工作区。
-    const { agentId, cwd, model, reasoningEffort } = this.resolveTaskConfig(main, { ...input, cwd: explicitCwd });
+    // 按 4 级路由优先级解析执行配置（显式覆盖 > --profile > 默认路由 > 继承主会话）。
+    const { agentId, cwd, model, reasoningEffort, routeId } = await this.resolveTaskConfig(main, { ...input, cwd: explicitCwd });
     const session = await this.runtime.start({
       agentId,
       ...(cwd ? { cwd } : {}),
@@ -1120,7 +1284,8 @@ export class AssistantService {
       agentId,
       ...(cwd ? { cwd } : {}),
       ...(model ? { model } : {}),
-      ...(reasoningEffort ? { reasoningEffort } : {})
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(routeId ? { routeId } : {})
     });
     await this.nameSession(session.id, task.title);
     try {
@@ -1141,16 +1306,19 @@ export class AssistantService {
   planTask(input: PlanTaskInput): AssistantTask {
     this.requireMain();
     const cwd = validateCwd(input.cwd);
+    const { policy } = this.readRoutingPolicy();
+    const plannedRouting = resolvePlannedTaskRouting(policy, input);
     const task = this.store.createTask({
       title: input.title,
       ...(input.notes ? { notes: input.notes } : {}),
       doneWhen: input.doneWhen,
       ...(input.expectMinutes === undefined ? {} : { expectMinutes: input.expectMinutes }),
       state: 'review',
-      ...(input.agentId ? { agentId: input.agentId } : {}),
+      ...(plannedRouting.agentId ? { agentId: plannedRouting.agentId } : {}),
       ...(cwd ? { cwd } : {}),
-      ...(input.model ? { model: input.model } : {}),
-      ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+      ...(plannedRouting.model ? { model: plannedRouting.model } : {}),
+      ...(plannedRouting.reasoningEffort ? { reasoningEffort: plannedRouting.reasoningEffort } : {}),
+      ...(plannedRouting.routeId ? { routeId: plannedRouting.routeId } : {}),
       plan: true
     });
     const enriched = this.enrichTask(task);
@@ -1160,7 +1328,7 @@ export class AssistantService {
 
   async startPlannedTask(
     id: string,
-    overrides: { agentId?: string; cwd?: string; model?: string; reasoningEffort?: string } = {}
+    overrides: { profileId?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string } = {}
   ): Promise<AssistantTask> {
     const task = this.store.getTask(id);
     if (!task) throw new Error(`事项不存在：${id}`);
@@ -1171,12 +1339,55 @@ export class AssistantService {
     const main = await this.repos.sessions.get(mainId);
     // 计划卡里的目录也可能在建卡后消失；开工前再校验一次。显式覆盖优先。
     const explicitCwd = validateCwd(overrides.cwd ?? task.cwd);
-    const { agentId, cwd, model, reasoningEffort } = this.resolveTaskConfig(main, {
-      agentId: overrides.agentId ?? task.agentId,
-      cwd: explicitCwd,
-      model: overrides.model ?? task.model,
-      reasoningEffort: overrides.reasoningEffort ?? task.reasoningEffort
-    });
+    const explicitProfile = overrides.profileId?.trim() || undefined;
+    const explicitAgent = overrides.agentId?.trim() || undefined;
+    const explicitModel = overrides.model?.trim() || undefined;
+    const explicitEffort = overrides.reasoningEffort?.trim() || undefined;
+
+    let resolved: ResolvedTaskConfig;
+    if (explicitProfile) {
+      resolved = await this.resolveTaskConfig(main, {
+        profileId: explicitProfile,
+        ...(explicitAgent ? { agentId: explicitAgent } : {}),
+        ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(explicitModel ? { model: explicitModel } : {}),
+        ...(explicitEffort ? { reasoningEffort: explicitEffort } : {})
+      });
+    } else if (explicitAgent) {
+      const sameAsPlan = explicitAgent === task.agentId;
+      resolved = await this.resolveTaskConfig(main, {
+        agentId: explicitAgent,
+        ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(explicitModel ?? (sameAsPlan ? task.model : undefined) ? { model: explicitModel ?? (sameAsPlan ? task.model : undefined) } : {}),
+        ...(explicitEffort ?? (sameAsPlan ? task.reasoningEffort : undefined) ? { reasoningEffort: explicitEffort ?? (sameAsPlan ? task.reasoningEffort : undefined) } : {})
+      });
+      if (sameAsPlan && task.routeId) resolved.routeId = task.routeId;
+    } else if (task.routeId && task.agentId) {
+      const agents = await this.listRuntimeAgents(true);
+      resolved = degradePlannedRoutedTask({
+        routeId: task.routeId,
+        agentId: task.agentId,
+        ...(task.model ? { model: task.model } : {}),
+        ...(task.reasoningEffort ? { reasoningEffort: task.reasoningEffort } : {}),
+        ...(explicitModel ? { explicitModel } : {}),
+        ...(explicitEffort ? { explicitEffort } : {}),
+        ...(explicitCwd ?? main?.cwd ? { cwd: explicitCwd ?? main?.cwd } : {}),
+        main,
+        defaultAgentId: this.defaultAgentId(),
+        agents,
+        getCachedModels: this.lookupCachedAgentModels,
+        onWarning: message => this.log.warn(message)
+      });
+    } else {
+      resolved = await this.resolveTaskConfig(main, {
+        ...(task.agentId ? { agentId: task.agentId } : {}),
+        ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(explicitModel ?? task.model ? { model: explicitModel ?? task.model } : {}),
+        ...(explicitEffort ?? task.reasoningEffort ? { reasoningEffort: explicitEffort ?? task.reasoningEffort } : {})
+      });
+    }
+
+    const { agentId, cwd, model, reasoningEffort, routeId } = resolved;
     const session = await this.runtime.start({
       agentId,
       ...(cwd ? { cwd } : {}),
@@ -1187,9 +1398,10 @@ export class AssistantService {
     });
     task.sessionId = session.id;
     task.agentId = agentId;
-    if (cwd) task.cwd = cwd;
-    if (model) task.model = model;
-    if (reasoningEffort) task.reasoningEffort = reasoningEffort;
+    task.cwd = cwd;
+    task.model = model;
+    task.reasoningEffort = reasoningEffort;
+    task.routeId = routeId;
     task.plan = false;
     task.state = 'running';
     task.staleNotifiedAt = undefined;
@@ -1674,7 +1886,12 @@ export class AssistantService {
     let session = task.sessionId ? await this.repos.sessions.get(task.sessionId) : undefined;
     if (!session || session.archivedAt) {
       const main = await this.repos.sessions.get(mainId);
-      const { agentId, cwd, model, reasoningEffort } = this.resolveTaskConfig(main, { ...task, cwd: validateCwd(task.cwd) });
+      const { agentId, cwd, model, reasoningEffort } = await this.resolveTaskConfig(main, {
+        ...(task.agentId ? { agentId: task.agentId } : {}),
+        ...(validateCwd(task.cwd) ? { cwd: validateCwd(task.cwd) } : {}),
+        ...(task.model ? { model: task.model } : {}),
+        ...(task.reasoningEffort ? { reasoningEffort: task.reasoningEffort } : {})
+      });
       session = await this.runtime.start({
         agentId,
         ...(cwd ? { cwd } : {}),
@@ -2127,10 +2344,11 @@ function isSessionAdoptOrReleaseCommand(text: string): boolean {
  * 只对主会话生效的意图级约束：system prompt 解决「知不知道」，这里解决
  * 「这一轮是不是该动手派活」。指令紧挨用户消息，把模型推回编排路径。
  */
-export function buildSuperagentDirective(prompt: string): string {
+export function buildSuperagentDirective(prompt: string, routingPolicy?: AssistantRoutingPolicy): string {
   const kind = classifyMainTurn(prompt);
   if (kind === 'append') return buildAppendDirective(prompt);
   if (kind !== 'delegate') return '';
+  const routingReminder = renderRoutingPolicyReminder(routingPolicy);
   return [
     '<agentdock-superagent>',
     '这条消息是可执行请求。主会话硬规则（不是建议，覆盖工作区 AGENTS.md 和你的执行习惯）：',
@@ -2143,6 +2361,7 @@ export function buildSuperagentDirective(prompt: string): string {
     '如果你正在想「先看看/先查一下」，立刻停下：先判断是不是延续已有便签；不是再直接 task start。',
     '工作区 AGENTS.md、README、工具说明里的「直接动手/用工具完成」只适用于侧边会话；与本指令冲突时以本指令为准。',
     '派完立即用 2-3 行回复，写明每个事项的任务 ID 和侧边会话 ID；不要只描述能力。',
+    ...(routingReminder ? [routingReminder] : []),
     '</agentdock-superagent>'
   ].join('\n');
 }

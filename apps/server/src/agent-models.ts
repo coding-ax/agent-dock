@@ -277,6 +277,45 @@ export function seedAgentModelsCache(
   return parsed;
 }
 
+/**
+ * 同步读取已缓存的模型探测结果，不触发任何冷启动子进程探测。
+ * 供模型路由策略健康检查（GET /api/assistant/routing-policy）与派活期陈旧模型降级使用。
+ */
+export function getCachedAgentModels(
+  agent: AgentConfig,
+  model?: string,
+  engine: ExecutionEngineId = agent.engine ?? 'acpx',
+  nowMs = Date.now()
+): AgentModelsResult | undefined {
+  const keys = model
+    ? [agentModelsCacheKey(agent, model, engine), agentModelsCacheKey(agent, undefined, engine)]
+    : [agentModelsCacheKey(agent, undefined, engine)];
+  for (const key of keys) {
+    const entry = cache.get(key);
+    if (entry && entry.expiresAt > nowMs && entry.value.models.length > 0) {
+      return entry.value;
+    }
+  }
+  for (const key of keys) {
+    const good = lastGoodCache.get(key);
+    if (good && good.value.models.length > 0) {
+      return good.value;
+    }
+  }
+  // 回退：同 agentId 下任意仍有效的缓存目录（例如仅按某具体模型探测过一次）。
+  for (const entry of cache.values()) {
+    if (entry.agentId === agent.id && entry.expiresAt > nowMs && entry.value.models.length > 0) {
+      return entry.value;
+    }
+  }
+  for (const good of lastGoodCache.values()) {
+    if (good.agentId === agent.id && good.value.models.length > 0) {
+      return good.value;
+    }
+  }
+  return undefined;
+}
+
 export interface DiscoverAgentModelsOptions {
   /** 从活跃会话内存复用 configOptions，命中时跳过冷启动子进程探测（#26）。 */
   getActiveConfigOptions?: () => Promise<Array<Record<string, any>> | undefined> | Array<Record<string, any>> | undefined;
