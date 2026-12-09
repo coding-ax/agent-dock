@@ -246,10 +246,21 @@ export function isBlockCode(className: string | undefined, children: ReactNode) 
   return Boolean(className?.includes('language-') || String(children).includes('\n'));
 }
 
-const CodeBlock = memo(function CodeBlock({ code, className }: { code: string; className?: string }) {
+const CodeBlock = memo(function CodeBlock({
+  code,
+  className,
+  themeMode,
+  staticExport = false
+}: {
+  code: string;
+  className?: string;
+  themeMode?: 'light' | 'dark';
+  staticExport?: boolean;
+}) {
   const L = useBi();
   const { language, label } = resolveCodeLanguage(className);
-  const dark = useResolvedTheme() === 'dark';
+  const resolvedTheme = useResolvedTheme();
+  const dark = (themeMode ?? resolvedTheme) === 'dark';
   const [copied, setCopied] = useState(false);
   // 「已复制」状态 1.5s 后自动回落。delay 传 undefined 即暂停，重复点击会重新计时，
   // 卸载清理由 useTimeout 自己收口，不用手持 timer 句柄。
@@ -271,15 +282,15 @@ const CodeBlock = memo(function CodeBlock({ code, className }: { code: string; c
       setCopied(true);
     } catch { setCopied(false); }
   };
-  return <div className="code-renderer group/code my-4 overflow-hidden rounded-[10px] border border-zinc-200 bg-[rgb(var(--code-bg))] [contain:layout_paint]">
+  return <div className={`code-renderer group/code my-4 overflow-hidden rounded-[10px] border border-zinc-200 bg-[rgb(var(--code-bg))] ${staticExport ? '' : '[contain:layout_paint]'}`}>
     <div className="flex h-8 items-center px-3">
       <span className="font-mono text-[12px] text-zinc-500">{label}</span>
-      <button type="button" onClick={() => void copy()} className={`ui-press ml-auto flex h-6 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50 ${copied ? 'text-emerald-600' : 'text-zinc-500 hover:text-zinc-900'}`} aria-label={copied ? L("代码已复制", "Code copied") : L("复制代码", "Copy code")}>
+      {!staticExport && <button type="button" onClick={() => void copy()} className={`ui-press ml-auto flex h-6 items-center gap-1.5 rounded-md px-2 text-[12px] font-medium hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50 ${copied ? 'text-emerald-600' : 'text-zinc-500 hover:text-zinc-900'}`} aria-label={copied ? L("代码已复制", "Code copied") : L("复制代码", "Copy code")}>
         {copied ? <Check key="check" size={12} className="ui-icon-pop"/> : <Copy key="copy" size={12}/>}<span>{copied ? L("已复制", "Copied") : L("复制", "Copy")}</span>
-      </button>
+      </button>}
     </div>
     <Highlight theme={dark ? themes.vsDark : themes.vsLight} code={code} language={language}>
-      {({ className: prismClassName, style, tokens, getLineProps, getTokenProps }) => <pre className={`${prismClassName} code-renderer-scroll m-0 overflow-x-auto px-4 pb-3.5 pt-1 text-[13px] leading-6`} style={{ ...style, backgroundColor: 'transparent' }}><code>{tokens.map((line, lineIndex) => <span key={lineIndex} {...getLineProps({ line })} className="block min-h-6">{line.map((token, tokenIndex) => <span key={tokenIndex} {...getTokenProps({ token })}/>)}</span>)}</code></pre>}
+      {({ className: prismClassName, style, tokens, getLineProps, getTokenProps }) => <pre className={`${prismClassName} ${staticExport ? 'm-0 overflow-visible whitespace-pre-wrap break-words px-4 pb-3.5 pt-1 text-[12.5px] leading-6' : 'code-renderer-scroll m-0 overflow-x-auto px-4 pb-3.5 pt-1 text-[13px] leading-6'}`} style={{ ...style, backgroundColor: 'transparent' }}><code>{tokens.map((line, lineIndex) => <span key={lineIndex} {...getLineProps({ line })} className={`block min-h-6 ${staticExport ? 'whitespace-pre-wrap [overflow-wrap:anywhere]' : ''}`}>{line.map((token, tokenIndex) => <span key={tokenIndex} {...getTokenProps({ token })}/>)}</span>)}</code></pre>}
     </Highlight>
   </div>;
 });
@@ -395,7 +406,9 @@ export const MarkdownContent = memo(function MarkdownContent({
   isStreaming = false,
   enableRichBlocks = false,
   highlightSlashCommands = false,
-  showLinkedImageThumbnails = true
+  showLinkedImageThumbnails = true,
+  themeMode,
+  staticExport = false
 }: {
   children: string;
   sessionId: string | undefined;
@@ -410,6 +423,10 @@ export const MarkdownContent = memo(function MarkdownContent({
   highlightSlashCommands?: boolean;
   /** 是否在消息下方自动附带图片/SVG 链接的紧凑缩略图。 */
   showLinkedImageThumbnails?: boolean;
+  /** 局部主题覆盖（供导出分享图卡片在独立亮/暗主题下渲染代码高亮与 Mermaid）。 */
+  themeMode?: 'light' | 'dark';
+  /** 静态导出模式：隐藏复制/全屏悬浮按钮、关闭横向滚动裁切、将链接与图片转为静态呈现。 */
+  staticExport?: boolean;
 }) {
   // 流式文本（思考过程 / 进行中的回复）每秒可达 40+ 次 token 更新，ReactMarkdown
   // 每次都对整段文本重新 parse、Prism 重新高亮全部代码块，主线程长任务会把
@@ -418,8 +435,8 @@ export const MarkdownContent = memo(function MarkdownContent({
   const shown = useThrottle(children, { wait: throttleMs ?? 0 });
   const markdown = throttleMs ? shown : children;
   const linkedImages = useMemo(
-    () => (showLinkedImageThumbnails ? extractLinkedImages(markdown, sessionId) : []),
-    [markdown, sessionId, showLinkedImageThumbnails]
+    () => (showLinkedImageThumbnails && !staticExport ? extractLinkedImages(markdown, sessionId) : []),
+    [markdown, sessionId, showLinkedImageThumbnails, staticExport]
   );
 
   // Mermaid / SVG 矢量图统一接入懒加载全屏 Lightbox：只有用户点击放大时才挂载。
@@ -433,6 +450,9 @@ export const MarkdownContent = memo(function MarkdownContent({
   const components = useMemo<Components>(() => ({
     // 跳链默认新开标签页：Agent 输出的链接若在同页打开会直接踢走当前会话时间线，很迷。
     a({ href, children: linkChildren }) {
+      if (staticExport) {
+        return <span className="font-medium text-link underline decoration-link/40 underline-offset-2">{linkChildren}</span>;
+      }
       const parsed = href ? parseFileLink(href) : undefined;
       if (parsed && sessionId) {
         return <button
@@ -513,14 +533,14 @@ export const MarkdownContent = memo(function MarkdownContent({
           if (items) return <RichStepsBlock items={items} />;
         } else if (rawLang === 'svg') {
           if (sanitizeSvgMarkup(rawCode)) {
-            return <SvgDiagramBlock code={rawCode} onOpenLightbox={openDiagramLightbox} />;
+            return <SvgDiagramBlock code={rawCode} onOpenLightbox={openDiagramLightbox} staticExport={staticExport} />;
           }
         } else if (rawLang === 'mermaid') {
-          return <MermaidDiagramBlock code={rawCode} onOpenLightbox={openDiagramLightbox} />;
+          return <MermaidDiagramBlock code={rawCode} onOpenLightbox={openDiagramLightbox} themeMode={themeMode} staticExport={staticExport} />;
         }
       }
 
-      if (isBlockCode(className, codeChildren)) return <CodeBlock className={className} code={rawCode}/>;
+      if (isBlockCode(className, codeChildren)) return <CodeBlock className={className} code={rawCode} themeMode={themeMode} staticExport={staticExport}/>;
       if (className?.split(/\s+/).includes('ui-slash-command')) return <code className="ui-slash-command">{codeChildren}</code>;
       return <code className="ui-inline-code rounded bg-zinc-100 px-[.32rem] py-[.12rem] font-mono text-[.9em] text-zinc-800">{codeChildren}</code>;
     },
@@ -529,16 +549,27 @@ export const MarkdownContent = memo(function MarkdownContent({
     table({ node: _node, children: tableChildren, ...rest }) {
       const attrs = rest as Record<string, unknown>;
       const rawMarkdown = typeof attrs['data-raw-markdown'] === 'string' ? attrs['data-raw-markdown'] : undefined;
-      return <RichTableBlock rawMarkdown={rawMarkdown}>{tableChildren}</RichTableBlock>;
+      return <RichTableBlock rawMarkdown={rawMarkdown} staticExport={staticExport}>{tableChildren}</RichTableBlock>;
     },
     img({ src, alt }) {
       const resolved = resolveImageSrc(src ?? '', sessionId);
       // src 为空时不能渲染 <img src="">：浏览器会把它解析成当前页面地址并重新下载整个页面
       // （React 也会就此告警）。Agent 输出里出现 ![alt]() 这类空图片链接是现实情况。
       if (!resolved) return null;
+      if (staticExport) {
+        return (
+          <img
+            src={resolved}
+            alt={alt ?? ''}
+            loading="eager"
+            decoding="sync"
+            className="my-2 max-h-72 w-auto max-w-full rounded-md border border-zinc-200/80 bg-zinc-50/50 object-contain"
+          />
+        );
+      }
       return <LightboxImage src={resolved} alt={alt ?? ''} />;
     }
-  }), [sessionId, openDiagramLightbox, isStreaming, enableRichBlocks]);
+  }), [sessionId, openDiagramLightbox, isStreaming, enableRichBlocks, themeMode, staticExport]);
 
   // remark-breaks：单个换行按用户输入保留（输入框已改成 Enter 换行）。否则多行提示词会被
   // CommonMark 折叠成一整段，长命令 / 路径全挤在一起，既难读也难看。

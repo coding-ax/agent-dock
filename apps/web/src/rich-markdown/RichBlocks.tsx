@@ -15,7 +15,7 @@ import {
   OctagonAlert,
   Table2
 } from 'lucide-react';
-import type { CalloutKind, MetricItem, StepItem } from '@agent-dock/agent-dock-shared';
+import { getDefaultThemeForMode, type CalloutKind, type CustomThemeMode, type MetricItem, type StepItem } from '@agent-dock/agent-dock-shared';
 import { HoverTooltip } from '../HoverTooltip';
 import { useT } from '../i18n';
 import { useActiveTheme, useResolvedTheme } from '../themes';
@@ -185,12 +185,15 @@ export const StreamingBlockPlaceholder = memo(function StreamingBlockPlaceholder
 /** 供表格 MD 视图、Mermaid/SVG 源码视图复用的无顶栏语法高亮源码块。 */
 const FramelessSourceBlock = memo(function FramelessSourceBlock({
   code,
-  language
+  language,
+  themeMode
 }: {
   code: string;
   language: string;
+  themeMode?: CustomThemeMode;
 }) {
-  const dark = useResolvedTheme() === 'dark';
+  const resolvedTheme = useResolvedTheme();
+  const dark = (themeMode ?? resolvedTheme) === 'dark';
   const prismLang = language && Prism.languages[language] ? language : 'plain';
   return (
     <div className="ui-rich-source-box">
@@ -239,9 +242,11 @@ function serializeTableElementToMarkdown(tableEl: HTMLTableElement | null): stri
 /** 无框紧凑表格：极简细横线 + 右上角轻量化「复制表格」「MD / 表格」切换，窄屏横向滚动零溢出。 */
 export const RichTableBlock = memo(function RichTableBlock({
   rawMarkdown,
+  staticExport = false,
   children
 }: {
   rawMarkdown?: string;
+  staticExport?: boolean;
   children?: ReactNode;
 }) {
   const t = useT();
@@ -249,6 +254,16 @@ export const RichTableBlock = memo(function RichTableBlock({
   const [showSource, setShowSource] = useState(false);
   const [copied, setCopied] = useState(false);
   useTimeout(() => setCopied(false), copied ? 1_500 : undefined);
+
+  if (staticExport) {
+    return (
+      <div className="ui-rich-table-wrap" data-testid="rich-table">
+        <div className="markdown-table-scroll">
+          <table ref={tableRef}>{children}</table>
+        </div>
+      </div>
+    );
+  }
 
   const resolveMarkdown = () => rawMarkdown?.trim() || serializeTableElementToMarkdown(tableRef.current);
 
@@ -306,10 +321,12 @@ export const RichTableBlock = memo(function RichTableBlock({
 /** 安全消毒 SVG 原生矢量渲染块（右上角轻量悬浮操作，点击画布进全屏 Lightbox）。 */
 export const SvgDiagramBlock = memo(function SvgDiagramBlock({
   code,
-  onOpenLightbox
+  onOpenLightbox,
+  staticExport = false
 }: {
   code: string;
   onOpenLightbox: (req: DiagramLightboxRequest) => void;
+  staticExport?: boolean;
 }) {
   const t = useT();
   const [showSource, setShowSource] = useState(false);
@@ -318,6 +335,16 @@ export const SvgDiagramBlock = memo(function SvgDiagramBlock({
 
   const sanitized = useMemo(() => sanitizeSvgMarkup(code), [code]);
   if (!sanitized) return null;
+
+  if (staticExport) {
+    return (
+      <div className="ui-rich-media-block" data-testid="rich-svg-block">
+        <div className="ui-rich-diagram-canvas">
+          <div className="ui-rich-svg-stage" dangerouslySetInnerHTML={{ __html: sanitized }} />
+        </div>
+      </div>
+    );
+  }
 
   const handleCopy = async () => {
     const ok = await copyTextToClipboard(code);
@@ -407,22 +434,30 @@ export const SvgDiagramBlock = memo(function SvgDiagramBlock({
  */
 export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
   code,
-  onOpenLightbox
+  onOpenLightbox,
+  themeMode,
+  staticExport = false
 }: {
   code: string;
   onOpenLightbox: (req: DiagramLightboxRequest) => void;
+  themeMode?: CustomThemeMode;
+  staticExport?: boolean;
 }) {
   const t = useT();
   const activeTheme = useActiveTheme();
+  const effectiveTheme = useMemo(() => {
+    if (!themeMode || activeTheme.mode === themeMode) return activeTheme;
+    return getDefaultThemeForMode(themeMode);
+  }, [activeTheme, themeMode]);
   const [showSource, setShowSource] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [svg, setSvg] = useState<string | null>(() => getCachedMermaidSvg(code, activeTheme) ?? null);
+  const [svg, setSvg] = useState<string | null>(() => getCachedMermaidSvg(code, effectiveTheme) ?? null);
   const [failed, setFailed] = useState(false);
   useTimeout(() => setCopied(false), copied ? 1_500 : undefined);
 
   useEffect(() => {
     let cancelled = false;
-    const cached = getCachedMermaidSvg(code, activeTheme);
+    const cached = getCachedMermaidSvg(code, effectiveTheme);
     if (cached) {
       setSvg(cached);
       setFailed(false);
@@ -430,7 +465,7 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
     }
 
     setFailed(false);
-    void renderMermaidSvg(code, activeTheme)
+    void renderMermaidSvg(code, effectiveTheme)
       .then(rendered => {
         if (!cancelled) {
           setSvg(rendered);
@@ -446,7 +481,7 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
     return () => {
       cancelled = true;
     };
-  }, [code, activeTheme]);
+  }, [code, effectiveTheme]);
 
   const handleCopy = async () => {
     const ok = await copyTextToClipboard(code);
@@ -466,21 +501,42 @@ export const MermaidDiagramBlock = memo(function MermaidDiagramBlock({
   if (failed) {
     return (
       <div className="ui-rich-media-block ui-rich-media-block--fallback" data-testid="rich-mermaid-fallback">
-        <div className="ui-rich-fallback-row">
-          <span className="ui-rich-fallback-note">{t('markdown.diagram.mermaidFallback')}</span>
-          <HoverTooltip content={copied ? t('markdown.diagram.copied') : t('markdown.diagram.copySource')}>
-            <button
-              type="button"
-              onClick={() => void handleCopy()}
-              className={`ui-rich-action-btn ${copied ? 'is-copied' : ''}`}
-              aria-label={copied ? t('markdown.diagram.copied') : t('markdown.diagram.copySource')}
-            >
-              {copied ? <Check size={12} className="ui-icon-pop" /> : <Copy size={12} />}
-              <span>{copied ? t('markdown.diagram.copied') : t('markdown.diagram.copySource')}</span>
-            </button>
-          </HoverTooltip>
-        </div>
-        <FramelessSourceBlock code={code} language="plain" />
+        {!staticExport && (
+          <div className="ui-rich-fallback-row">
+            <span className="ui-rich-fallback-note">{t('markdown.diagram.mermaidFallback')}</span>
+            <HoverTooltip content={copied ? t('markdown.diagram.copied') : t('markdown.diagram.copySource')}>
+              <button
+                type="button"
+                onClick={() => void handleCopy()}
+                className={`ui-rich-action-btn ${copied ? 'is-copied' : ''}`}
+                aria-label={copied ? t('markdown.diagram.copied') : t('markdown.diagram.copySource')}
+              >
+                {copied ? <Check size={12} className="ui-icon-pop" /> : <Copy size={12} />}
+                <span>{copied ? t('markdown.diagram.copied') : t('markdown.diagram.copySource')}</span>
+              </button>
+            </HoverTooltip>
+          </div>
+        )}
+        <FramelessSourceBlock code={code} language="plain" themeMode={themeMode} />
+      </div>
+    );
+  }
+
+  if (staticExport) {
+    return (
+      <div className="ui-rich-media-block" data-testid="rich-mermaid-block">
+        {svg ? (
+          <div className="ui-rich-diagram-canvas">
+            <div className="ui-rich-svg-stage ui-rich-mermaid-stage" dangerouslySetInnerHTML={{ __html: svg }} />
+          </div>
+        ) : (
+          <div className="ui-rich-streaming-placeholder" data-testid="rich-mermaid-loading" role="status">
+            <div className="ui-rich-streaming-head">
+              <span className="ui-rich-streaming-dot" aria-hidden="true" />
+              <span>{t('markdown.diagram.mermaidLoading')}</span>
+            </div>
+          </div>
+        )}
       </div>
     );
   }
