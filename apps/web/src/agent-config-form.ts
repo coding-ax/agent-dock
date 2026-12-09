@@ -1,13 +1,22 @@
 import {
   isSensitiveAgentEnvKey,
   isValidAgentEnvKey,
+  isValidAgentExtraModelId,
   mergeAgentEnv,
+  normalizeAgentExtraModels,
+  parseAgentExtraModelsInput,
   resolveAgentEnvLayers
 } from '@agent-dock/agent-dock-shared';
 import type { Agent } from './api';
 import { bi } from './i18n';
 
-export { isSensitiveAgentEnvKey, isValidAgentEnvKey };
+export {
+  isSensitiveAgentEnvKey,
+  isValidAgentEnvKey,
+  isValidAgentExtraModelId,
+  normalizeAgentExtraModels,
+  parseAgentExtraModelsInput
+};
 
 export interface EnvEntryDraft {
   /** 前端列表渲染稳定 key，避免编辑变量名时输入失焦。 */
@@ -31,8 +40,8 @@ export interface DotenvParseError {
 /**
  * Agent 表单的草稿与校验。
  *
- * - 自定义 Agent 可编辑：名称、启动命令、启动参数（可选）、工作目录（可选）、额外环境变量（可选）。
- * - 内置 Agent 的名称/命令/参数/工作目录由本机扫描得出（只读），额外环境变量允许覆盖与增删。
+ * - 自定义 Agent 可编辑：名称、启动命令、启动参数（可选）、工作目录（可选）、额外环境变量（可选）、额外模型（可选）。
+ * - 内置 Agent 的名称/命令/参数/工作目录由本机扫描得出（只读），额外环境变量与额外模型允许覆盖与增删。
  *
  * id 不再由用户填写：从名称派生。内置 Agent 的 id 是机器给的且不可改（AGENT_ID_IMMUTABLE），
  * 自定义 Agent 让人手填 id 只是多一个要解释的规则。
@@ -43,6 +52,7 @@ export interface AgentFormDraft {
   args?: string;
   cwd: string;
   envEntries?: EnvEntryDraft[];
+  extraModels?: string[];
 }
 
 export interface FormError { field: keyof AgentFormDraft; message: string }
@@ -373,6 +383,45 @@ export function detectKnownCliLaunchHint(command: string, argsRaw = ''): KnownCl
   return undefined;
 }
 
+export function mergeExtraModelsInput(
+  existing: ReadonlyArray<string> = [],
+  rawInput: string
+): { models: string[]; added: string[]; duplicates: string[] } {
+  const current = normalizeAgentExtraModels(existing);
+  const seen = new Set(current);
+  const parsed = parseAgentExtraModelsInput(rawInput);
+  const added: string[] = [];
+  const duplicates: string[] = [];
+  for (const id of parsed) {
+    if (seen.has(id)) {
+      duplicates.push(id);
+    } else {
+      seen.add(id);
+      added.push(id);
+    }
+  }
+  return {
+    models: added.length ? [...current, ...added] : current,
+    added,
+    duplicates
+  };
+}
+
+export function formatExtraModelsText(models?: ReadonlyArray<string>): string {
+  return normalizeAgentExtraModels(models).join('\n');
+}
+
+export function validateExtraModels(models: ReadonlyArray<string> = []): string | undefined {
+  for (const raw of models) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (!isValidAgentExtraModelId(trimmed)) {
+      return bi('模型 ID 不能包含控制字符', 'Model ID cannot contain control characters');
+    }
+  }
+  return undefined;
+}
+
 export function agentToDraft(agent?: Agent): AgentFormDraft {
   const userEnv = agent ? resolveAgentEnvLayers(agent).userEnv : {};
   return {
@@ -380,7 +429,8 @@ export function agentToDraft(agent?: Agent): AgentFormDraft {
     command: agent?.command ?? '',
     args: formatAgentArgs(agent?.args),
     cwd: agent?.cwd ?? '',
-    envEntries: envRecordToEntries(userEnv)
+    envEntries: envRecordToEntries(userEnv),
+    extraModels: normalizeAgentExtraModels(agent?.extraModels)
   };
 }
 
@@ -424,6 +474,10 @@ export function validateDraft(draft: AgentFormDraft, options: { builtin?: boolea
   if (envErrors.length) {
     errors.push({ field: 'envEntries', message: envErrors[0]!.message });
   }
+  const extraModelsError = validateExtraModels(draft.extraModels);
+  if (extraModelsError) {
+    errors.push({ field: 'extraModels', message: extraModelsError });
+  }
   return errors;
 }
 
@@ -441,6 +495,7 @@ export function draftToPayload(draft: AgentFormDraft) {
   const args = parseAgentArgs(draft.args);
   const env = entriesToEnvRecord(draft.envEntries);
   const hasEnv = Object.keys(env).length > 0;
+  const extraModels = normalizeAgentExtraModels(draft.extraModels);
   return {
     name: draft.name.trim(),
     command: draft.command.trim(),
@@ -448,29 +503,35 @@ export function draftToPayload(draft: AgentFormDraft) {
     ...(args.length ? { args } : {}),
     // 空字符串表示「跟随会话 cwd」，不下发这个键，避免把空串写成一个真实的空路径。
     ...(draft.cwd.trim() ? { cwd: draft.cwd.trim() } : {}),
-    ...(hasEnv ? { env, userEnv: env } : {})
+    ...(hasEnv ? { env, userEnv: env } : {}),
+    ...(extraModels.length ? { extraModels } : {})
   };
 }
 
 /**
  * 表单 → 更新已有 Agent（含内置与自定义）的 `PUT /api/agents/:id` 提交体。
  *
- * - 内置 Agent：完整保留扫描得到的命令、参数、协议、版本、超时与 defaultEnv，仅更新 userEnv 与合并后的 env。
- * - 自定义 Agent：提交表单编辑后的名称、命令、参数、工作目录与环境变量，并保留已有执行引擎等扩展配置。
+ * - 内置 Agent：完整保留扫描得到的命令、参数、协议、版本、超时与 defaultEnv，仅更新 userEnv、合并后的 env 与 extraModels。
+ * - 自定义 Agent：提交表单编辑后的名称、命令、参数、工作目录、环境变量与额外模型，并保留已有执行引擎等扩展配置。
  */
 export function updateAgentPayload(selected: Agent, draft: AgentFormDraft) {
   const userEnv = entriesToEnvRecord(draft.envEntries);
+  const nextExtraModels = draft.extraModels !== undefined
+    ? normalizeAgentExtraModels(draft.extraModels)
+    : normalizeAgentExtraModels(selected.extraModels);
   if (selected.builtin) {
     const defaultEnv = selected.defaultEnv ?? {};
+    const { extraModels: _oldExtraModels, ...restBuiltin } = selected;
     return {
-      ...selected,
+      ...restBuiltin,
       userEnv,
-      env: mergeAgentEnv(defaultEnv, userEnv)
+      env: mergeAgentEnv(defaultEnv, userEnv),
+      ...(nextExtraModels.length ? { extraModels: nextExtraModels } : {})
     };
   }
   const args = parseAgentArgs(draft.args);
   const cwd = draft.cwd.trim();
-  const { cwd: _oldCwd, defaultEnv: _oldDefaultEnv, ...rest } = selected;
+  const { cwd: _oldCwd, defaultEnv: _oldDefaultEnv, extraModels: _oldExtraModels, ...rest } = selected;
   return {
     ...rest,
     id: selected.id,
@@ -479,6 +540,7 @@ export function updateAgentPayload(selected: Agent, draft: AgentFormDraft) {
     args,
     ...(cwd ? { cwd } : {}),
     userEnv,
-    env: userEnv
+    env: userEnv,
+    ...(nextExtraModels.length ? { extraModels: nextExtraModels } : {})
   };
 }

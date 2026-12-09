@@ -21,6 +21,7 @@ import {
   type KnownCliLaunchHint
 } from './agent-config-form';
 import { AgentEnvEditor } from './AgentEnvEditor';
+import { AgentExtraModelsEditor } from './AgentExtraModelsEditor';
 import { LlmEndpointPanel } from './LlmEndpointPanel';
 import { SideChatConfigPanel } from './SideChatConfigPanel';
 import { OutputPluginsCenterPanel } from './output-plugins/OutputPluginsCenterPanel';
@@ -372,7 +373,12 @@ export function AgentsManagePanel({
                   if (nextErrors.length > 0) setDirty(true);
                 }}
               />
-              <p className="text-[12px] leading-5 text-zinc-400">{L("内置 Agent 的名称、启动命令与参数由本机扫描得出（只读），新安装或升级 CLI 后可点击「重新扫描本机 CLI」刷新；额外环境变量可随时自定义且重扫不丢失。", "Built-in Agent name, command, and args are auto-detected (read-only). Click \"Rescan local CLIs\" after installing or upgrading CLIs. Custom extra environment variables are preserved across rescans.")}</p>
+              <AgentExtraModelsEditor
+                models={draft.extraModels ?? []}
+                resetKey={envResetKey}
+                onChange={extraModels => patch({ extraModels })}
+              />
+              <p className="text-[12px] leading-5 text-zinc-400">{L("内置 Agent 的名称、启动命令与参数由本机扫描得出（只读），新安装或升级 CLI 后可点击「重新扫描本机 CLI」刷新；额外环境变量与额外模型可随时自定义且重扫不丢失。", "Built-in Agent name, command, and args are auto-detected (read-only). Click \"Rescan local CLIs\" after installing or upgrading CLIs. Custom extra environment variables and extra models are preserved across rescans.")}</p>
             </>
             : <>
               <div><span className={labelClass}>{L("名称", "Name")}</span><Input size="large" className="mt-1 text-[12px]" value={draft.name} placeholder={L("例如 DeepSeek Harness", "e.g., DeepSeek Harness")} onChange={event => patch({ name: event.target.value })}/><FieldError message={errorByField.get('name')}/></div>
@@ -389,6 +395,11 @@ export function AgentsManagePanel({
                   setDotenvErrors(nextErrors);
                   if (nextErrors.length > 0) setDirty(true);
                 }}
+              />
+              <AgentExtraModelsEditor
+                models={draft.extraModels ?? []}
+                resetKey={envResetKey}
+                onChange={extraModels => patch({ extraModels })}
               />
               <p className="text-[12px] leading-5 text-zinc-400">{L("若新安装了内置支持的 CLI（如 agy / claude / codex / gemini），请优先点击「重新扫描本机 CLI」自动发现。协议、超时与模型探测由运行时自动管理。", "For built-in CLIs (e.g., agy / claude / codex / gemini), click \"Rescan local CLIs\" first. Protocol, timeouts, and model discovery are managed automatically.")}</p>
             </>}

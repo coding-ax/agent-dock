@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectRecord, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionFastModeStatus, SessionInterruptIntent, SessionUsageDetail, StartSessionInput, SteerQueuedOptions, SteerQueuedOutcome, TaskRecord, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
 import { basename } from 'node:path';
 import { resolveProjectPath } from './project-path.js';
-import { ACPX_DEFERRED_WAIT_CORRECTION_PROMPT, agentConfigSchema, areEnvRecordsEqual, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, isAgentAuthErrorText, isDeferredAsyncWaitText, isExecutionEngineId, makeId, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, resolveEffectiveEngine, resolveEngineCapabilities, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
+import { ACPX_DEFERRED_WAIT_CORRECTION_PROMPT, agentConfigSchema, areEnvRecordsEqual, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, isAgentAuthErrorText, isDeferredAsyncWaitText, isExecutionEngineId, isValidAgentExtraModelId, makeId, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeAgentExtraModels, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, resolveEffectiveEngine, resolveEngineCapabilities, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
 export type { AgentConfig };
 import { AcpModelSwitchError, AcpxAdapter, computeAgentRuntimeFingerprint, describeAcpError, wrapAgentForSsh, type AcpSetModelResult, type AcpSteerResult, type NormalizedDriverEvent } from '@agent-dock/agent-dock-acp-client';
 import { HerdrSocketClient, resolveHerdrSocketPath } from '@agent-dock/agent-dock-herder-client';
@@ -782,6 +782,7 @@ export class AgentDockRuntime {
     if (await this.repos.agents.get(parsed.id)) throw new RuntimeError('AGENT_EXISTS', `Agent 已存在：${parsed.id}`, 409);
     const hasExplicitUserEnv = Boolean(input && typeof input === 'object' && 'userEnv' in (input as Record<string, unknown>));
     const userEnv = hasExplicitUserEnv ? { ...(parsed.userEnv ?? {}) } : { ...parsed.env };
+    const extraModels = normalizeAgentExtraModels(parsed.extraModels);
     const agent: AgentConfig = {
       ...parsed,
       env: { ...userEnv },
@@ -792,6 +793,8 @@ export class AgentDockRuntime {
     delete agent.defaultEnv;
     if (Object.keys(userEnv).length > 0) agent.userEnv = userEnv;
     else delete agent.userEnv;
+    if (extraModels.length > 0) agent.extraModels = extraModels;
+    else delete agent.extraModels;
     await this.repos.agents.save(agent);
     return agent;
   }
@@ -859,6 +862,7 @@ export class AgentDockRuntime {
         : {};
     const nextEnv = mergeAgentEnv(defaultEnv, nextUserEnv);
 
+    const extraModels = normalizeAgentExtraModels(parsed.extraModels);
     const agent: AgentConfig = {
       ...parsed,
       ...(existing.builtin && parsed.version === undefined && existing.version !== undefined ? { version: existing.version } : {}),
@@ -873,11 +877,29 @@ export class AgentDockRuntime {
     else delete agent.defaultEnv;
     if (Object.keys(nextUserEnv).length > 0) agent.userEnv = nextUserEnv;
     else delete agent.userEnv;
+    if (extraModels.length > 0) agent.extraModels = extraModels;
+    else delete agent.extraModels;
 
     await this.repos.agents.save(agent);
     if (AgentDockRuntime.didAgentRuntimeConfigChange(existing, agent)) {
       await this.recycleSessionsForAgent(id);
     }
+    return agent;
+  }
+  /** 将单个自定义模型 ID 幂等追加到指定 Agent 的 `extraModels`（不触碰 env 等其余配置）。 */
+  async addAgentExtraModel(id: string, modelId: string): Promise<AgentConfig> {
+    const existing = await this.repos.agents.get(id);
+    if (!existing) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${id}`, 404);
+    const trimmed = typeof modelId === 'string' ? modelId.trim() : '';
+    if (!isValidAgentExtraModelId(trimmed)) {
+      throw new RuntimeError('INVALID_MODEL', '模型 ID 不能为空且不能包含控制字符', 400);
+    }
+    const nextExtraModels = normalizeAgentExtraModels([...(existing.extraModels ?? []), trimmed]);
+    const agent: AgentConfig = {
+      ...existing,
+      extraModels: nextExtraModels
+    };
+    await this.repos.agents.save(agent);
     return agent;
   }
   /**

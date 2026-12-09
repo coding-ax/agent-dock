@@ -14,6 +14,8 @@ const FORBIDDEN_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 export type AgentLastUsedPrefs = {
   /** 该 Agent 上次显式选择的模型 ID。 */
   model?: string;
+  /** 上次选择的模型是否为用户手工输入的自定义模型 ID（不在探测目录中时也应保留，不被过期清理误删）。 */
+  customModel?: boolean;
   /** 该 Agent 上次显式选择的思考深度 ID（跨模型兜底）。 */
   reasoningEffort?: string;
   /** 该 Agent 下按模型分别记住的思考深度，避免切到支持档位不同的模型时互相覆盖。 */
@@ -80,11 +82,13 @@ function normalizeAgentPrefs(raw: unknown): AgentLastUsedPrefs | undefined {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
   const record = raw as Record<string, unknown>;
   const model = nonEmptyString(record.model);
+  const customModel = model && record.customModel === true ? true : undefined;
   const reasoningEffort = nonEmptyString(record.reasoningEffort);
   const reasoningByModel = normalizeReasoningByModel(record.reasoningByModel);
   if (!model && !reasoningEffort && !reasoningByModel) return undefined;
   return {
     ...(model ? { model } : {}),
+    ...(customModel ? { customModel: true } : {}),
     ...(reasoningEffort ? { reasoningEffort } : {}),
     ...(reasoningByModel ? { reasoningByModel } : {})
   };
@@ -204,7 +208,8 @@ export function withLastUsedWorkspace(
 export function withLastUsedModel(
   prefs: DraftComposerPrefs,
   agentId: string,
-  model: string
+  model: string,
+  options: { custom?: boolean } = {}
 ): DraftComposerPrefs {
   const cleanAgentId = nonEmptyString(agentId);
   const cleanModel = nonEmptyString(model);
@@ -212,12 +217,14 @@ export function withLastUsedModel(
     return prefs;
   }
   const existing = prefs.byAgent[cleanAgentId] ?? {};
+  const { customModel: _oldCustom, ...restExisting } = existing;
   const nextByAgent = trimRecordTail(
     {
       ...prefs.byAgent,
       [cleanAgentId]: {
-        ...existing,
-        model: cleanModel
+        ...restExisting,
+        model: cleanModel,
+        ...(options.custom ? { customModel: true } : {})
       }
     },
     MAX_TRACKED_AGENTS
@@ -328,13 +335,16 @@ export function withConfirmedDraftSubmission(
     agentId: string;
     cwd?: string;
     model?: string;
+    customModel?: boolean;
     reasoningEffort?: string;
   }
 ): DraftComposerPrefs {
   let next = withLastUsedAgent(prefs, submission.agentId);
   next = withLastUsedWorkspace(next, submission.cwd ?? '', submission.agentId);
   if (submission.model?.trim()) {
-    next = withLastUsedModel(next, submission.agentId, submission.model);
+    const existing = prefs.byAgent[submission.agentId];
+    const preserveCustom = submission.customModel ?? (existing?.model === submission.model.trim() && existing.customModel === true);
+    next = withLastUsedModel(next, submission.agentId, submission.model, { custom: preserveCustom });
   }
   if (submission.reasoningEffort?.trim()) {
     next = withLastUsedReasoningEffort(next, submission.agentId, submission.reasoningEffort, submission.model);
@@ -358,7 +368,7 @@ export function withoutStaleAgentModel(
   const hasMatchingReasoning = Boolean(existing.reasoningByModel && Object.prototype.hasOwnProperty.call(existing.reasoningByModel, cleanModel));
   if (!hasMatchingModel && !hasMatchingReasoning) return prefs;
 
-  const { model: _oldModel, reasoningByModel, ...restAgent } = existing;
+  const { model: _oldModel, customModel: _oldCustom, reasoningByModel, ...restAgent } = existing;
   let nextReasoningByModel: Record<string, string> | undefined;
   if (reasoningByModel) {
     const filtered: Record<string, string> = {};
@@ -371,6 +381,7 @@ export function withoutStaleAgentModel(
   const nextEntry: AgentLastUsedPrefs = {
     ...restAgent,
     ...(!hasMatchingModel && existing.model ? { model: existing.model } : {}),
+    ...(!hasMatchingModel && existing.customModel ? { customModel: true } : {}),
     ...(nextReasoningByModel ? { reasoningByModel: nextReasoningByModel } : {})
   };
 
@@ -431,6 +442,12 @@ export function withoutStaleAgentReasoning(
 export function getPreferredAgentModel(prefs: DraftComposerPrefs, agentId: string): string {
   if (!agentId) return '';
   return prefs.byAgent[agentId]?.model ?? '';
+}
+
+export function isPreferredAgentModelCustom(prefs: DraftComposerPrefs, agentId: string): boolean {
+  if (!agentId) return false;
+  const entry = prefs.byAgent[agentId];
+  return Boolean(entry?.model && entry.customModel);
 }
 
 export function getPreferredAgentReasoningEffort(
@@ -526,16 +543,17 @@ export function buildWorkspaceOptions(input: {
 
 /**
  * 渲染期解析有效模型：
- * - 目录尚未加载或处于跨模型 placeholder 阶段时保留已记住的值；
+ * - 目录尚未加载、处于跨模型 placeholder 阶段或为用户显式输入的自定义模型时保留已记住的值；
  * - 目录加载出非空模型列表且不包含该模型时，优雅回退为空串（由调用方展示 Agent 默认模型）。
  */
 export function resolveEffectiveModel(
   preferredModel: string | undefined,
   catalog: AgentModelsResult | undefined,
-  options: { isPlaceholderData?: boolean } = {}
+  options: { isPlaceholderData?: boolean; allowCustom?: boolean } = {}
 ): string {
   const clean = nonEmptyString(preferredModel);
   if (!clean) return '';
+  if (options.allowCustom) return clean;
   if (!catalog || options.isPlaceholderData) return clean;
   if (catalog.models.length === 0) return clean;
   return catalog.models.some(item => item.id === clean) ? clean : '';
@@ -579,7 +597,10 @@ export function resolveQuickCreateSessionOptions(
   const catalog = cachedModels ?? readInitialAgentModels(agentId, preferredModel || undefined);
   if (!catalog || catalog.warning) return { agentId, cwd };
 
-  const model = preferredModel && catalog.models.some(item => item.id === preferredModel)
+  const model = preferredModel && (
+    catalog.models.some(item => item.id === preferredModel)
+    || isPreferredAgentModelCustom(prefs, agentId)
+  )
     ? preferredModel
     : undefined;
   const targetModelForReasoning = model ?? catalog.defaultModel;

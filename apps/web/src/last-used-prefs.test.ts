@@ -25,6 +25,7 @@ import {
   EMPTY_DRAFT_COMPOSER_PREFS,
   getPreferredAgentModel,
   getPreferredAgentReasoningEffort,
+  isPreferredAgentModelCustom,
   normalizeDraftComposerPrefs,
   readDraftComposerPrefs,
   resolveEffectiveAgentId,
@@ -537,5 +538,53 @@ describe('DraftComposer SSR hydration and fallback rendering', () => {
     expect(html).not.toContain('deleted-workspace');
     expect(html).not.toContain('retired-claude-model');
     expect(html).not.toContain('removed-effort');
+  });
+
+  it('preserves explicitly entered custom model ID in ACPX DraftComposer even when absent from discovered catalog (#73)', () => {
+    const storage = createMemoryStorage();
+    let prefs = withLastUsedAgent(EMPTY_DRAFT_COMPOSER_PREFS, 'claude');
+    prefs = withLastUsedModel(prefs, 'claude', 'provider-a/model-x', { custom: true });
+    expect(isPreferredAgentModelCustom(prefs, 'claude')).toBe(true);
+    // 提交巩固时保留 customModel 标记
+    prefs = withConfirmedDraftSubmission(prefs, {
+      agentId: 'claude',
+      model: 'provider-a/model-x',
+      customModel: true
+    });
+    expect(isPreferredAgentModelCustom(prefs, 'claude')).toBe(true);
+    writeDraftComposerPrefs(prefs, storage);
+
+    const catalog: AgentModelsResult = {
+      models: [
+        { id: 'default', name: 'Default' },
+        { id: 'sonnet', name: 'Sonnet' }
+      ],
+      defaultModel: 'default',
+      reasoningEfforts: [],
+      source: 'acp'
+    };
+    expect(resolveEffectiveModel('provider-a/model-x', catalog, { allowCustom: true })).toBe('provider-a/model-x');
+    expect(resolveQuickCreateSessionOptions('claude', '/Users/dev/repo', prefs, catalog)).toEqual({
+      agentId: 'claude',
+      cwd: '/Users/dev/repo',
+      model: 'provider-a/model-x'
+    });
+
+    const html = renderDraftComposerWithStorage({
+      storage,
+      agents: [makeAgent('claude', 'Claude', { cwd: '/Users/dev/claude-default' })],
+      modelCatalogs: [
+        {
+          agentId: 'claude',
+          model: undefined,
+          result: catalog
+        }
+      ]
+    });
+
+    expect(html).toContain('provider-a/model-x');
+    // 切换回标准目录模型后清除 customModel 标记
+    const switchedBack = withLastUsedModel(prefs, 'claude', 'sonnet');
+    expect(isPreferredAgentModelCustom(switchedBack, 'claude')).toBe(false);
   });
 });
