@@ -1364,6 +1364,92 @@ describe('Lark avatar service', () => {
     expect(wire).toContain(Buffer.concat([Buffer.from([0x72, packed.length]), packed]).toString('hex'));
   });
 
+  it('rejects media sends with API_UNAVAILABLE when the protocol client lacks upload/send methods', async () => {
+    const fake = fakeClient();
+    const service = createService({ client: fake.client });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+    const pngDataUri = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')}`;
+    await expect(service.sendMessage({ chat: '900001', images: [pngDataUri] }))
+      .rejects.toMatchObject({ code: 'API_UNAVAILABLE', statusCode: 501 });
+    await expect(service.sendMessage({ chat: '900001', files: ['data:text/plain;base64,aGVsbG8='] }))
+      .rejects.toMatchObject({ code: 'API_UNAVAILABLE', statusCode: 501 });
+  });
+
+  it('uploads remote URL media and propagates topic-group threadChat semantics on sendImage/sendFile', async () => {
+    const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const pdfBytes = Uint8Array.from(Buffer.from('%PDF-1.7\ncontent\n', 'utf8'));
+    const sentImages: Array<Record<string, unknown>> = [];
+    const sentFiles: Array<Record<string, unknown>> = [];
+    const fake = fakeClient();
+    fake.client.listChats = async () => [{
+      id: '900099',
+      name: '话题测试群',
+      type: 3,
+      chatMode: 2,
+      userCount: 3,
+      memberCount: 3,
+      lastMessagePosition: 2,
+      avatarUrl: '',
+      updateTime: Date.parse('2026-01-01T00:00:00.000Z')
+    }];
+    fake.client.uploadImage = async () => ({ imageKey: 'img_v3_topic_1' });
+    fake.client.uploadFile = async input => ({
+      fileKey: 'file_v3_topic_1',
+      fileName: input.fileName,
+      fileSize: input.bytes.byteLength,
+      fileMime: input.mimeType
+    });
+    fake.client.sendImage = async input => {
+      sentImages.push(input);
+      return { messageId: 'om_topic_img_1' };
+    };
+    fake.client.sendFile = async input => {
+      sentFiles.push(input);
+      return { messageId: 'om_topic_file_1' };
+    };
+
+    const baseAuth = authFetcher();
+    const customFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://cdn.example.com/chart.png') {
+        return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      if (url === 'https://cdn.example.com/report.pdf') {
+        return new Response(pdfBytes, { status: 200, headers: { 'content-type': 'application/pdf' } });
+      }
+      return baseAuth(input, init);
+    }) as typeof fetch;
+
+    const service = createService({ client: fake.client, fetcher: customFetcher });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+    const result = await service.sendMessage({
+      chat: '话题测试群',
+      images: ['https://cdn.example.com/chart.png'],
+      files: ['https://cdn.example.com/report.pdf'],
+      replyTo: '555',
+      inThread: true
+    });
+
+    expect(result).toMatchObject({
+      messageId: 'om_topic_img_1',
+      messageIds: ['om_topic_img_1', 'om_topic_file_1'],
+      chatId: '900099',
+      rootId: '555'
+    });
+    expect(sentImages).toEqual([{ chatId: '900099', imageKey: 'img_v3_topic_1', rootId: '555', threadChat: true }]);
+    expect(sentFiles).toEqual([{
+      chatId: '900099',
+      fileKey: 'file_v3_topic_1',
+      fileName: 'report.pdf',
+      fileSize: pdfBytes.byteLength,
+      fileMime: 'application/pdf',
+      rootId: '555',
+      threadChat: true
+    }]);
+  });
+
   it('supports custom inboxMaxItems (including 0 unlimited), cleanup threshold warnings, immediate trim on lower limit, and safe cleanup', async () => {
     const fake = fakeClient();
     const rt = fakeRuntime();

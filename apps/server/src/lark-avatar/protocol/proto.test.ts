@@ -2,16 +2,30 @@ import { readFileSync } from 'node:fs';
 import protobuf from 'protobufjs';
 import { describe, expect, it } from 'vitest';
 import {
+  decodeCompleteFileUploadRequest,
+  decodeCompleteFileUploadResponse,
+  decodeCreateFileUploadRequest,
+  decodeCreateFileUploadResponse,
   decodeFrame,
   decodeChatsResponse,
   decodeChattersResponse,
   decodeMessageContent,
   decodePacket,
   decodePushMessages,
+  decodePutFileResponse,
   decodePutMessageResponse,
+  decodeUploadFilePartResponse,
+  encodeCompleteFileUploadRequest,
+  encodeCompleteFileUploadResponse,
+  encodeCreateFileUploadRequest,
+  encodeCreateFileUploadResponse,
   encodeFrame,
   encodePacket,
-  encodePutMessageRequest
+  encodePutFileMessageRequest,
+  encodePutFileResponse,
+  encodePutImageMessageRequest,
+  encodePutMessageRequest,
+  encodeUploadFilePartResponse
 } from './proto.js';
 
 const root = protobuf.parse(
@@ -154,5 +168,96 @@ describe('Lark protocol protobuf', () => {
       name: '张三',
       avatarUrl: 'https://example.com/user.png'
     });
+  });
+
+  it('encodes IMAGE and FILE PutMessageRequest payloads with required media fields and reply semantics', () => {
+    const decodeReq = (bytes: Buffer) => {
+      const msgType = root.lookupType('lark.messages.PutMessageRequest');
+      return msgType.toObject(msgType.decode(bytes), {
+        longs: String,
+        enums: Number,
+        defaults: false
+      }) as Record<string, unknown>;
+    };
+
+    const imageReq = decodeReq(encodePutImageMessageRequest({
+      chatId: '7246718914305097756',
+      imageKey: 'img_v3_02abc',
+      rootId: '7246718914305097758',
+      quote: true
+    }));
+    expect(imageReq).toMatchObject({
+      type: 5,
+      chatId: '7246718914305097756',
+      rootId: '7246718914305097758',
+      parentId: '7246718914305097758',
+      isNotified: true,
+      version: 1,
+      content: {
+        imageKey: 'img_v3_02abc',
+        cryptoToken: 'img_v3_02abc'
+      }
+    });
+    expect(imageReq.isReplyInThread ?? false).toBe(false);
+
+    const fileReq = decodeReq(encodePutFileMessageRequest({
+      chatId: '7246718914305097756',
+      fileKey: 'file_v3_02xyz',
+      fileName: 'report.pdf',
+      fileSize: 4096,
+      fileMime: 'application/pdf',
+      rootId: '7246718914305097758'
+    }));
+    expect(fileReq).toMatchObject({
+      type: 3,
+      chatId: '7246718914305097756',
+      rootId: '7246718914305097758',
+      parentId: '7246718914305097758',
+      isReplyInThread: true,
+      content: {
+        fileKey: 'file_v3_02xyz',
+        fileName: 'report.pdf',
+        fileSize: '4096',
+        fileMime: 'application/pdf'
+      }
+    });
+  });
+
+  it('round-trips pan media upload protobuf requests and responses including unsigned crc32 values', () => {
+    expect(decodePutFileResponse(encodePutFileResponse('img_v3_uploaded'))).toEqual({ key: 'img_v3_uploaded' });
+
+    const createdReq = decodeCreateFileUploadRequest(encodeCreateFileUploadRequest({
+      fileName: 'archive.zip',
+      fileSize: 1234567
+    }));
+    expect(createdReq).toEqual({ fileType: 1, fileName: 'archive.zip', fileSize: '1234567' });
+
+    expect(decodeCreateFileUploadResponse(encodeCreateFileUploadResponse({
+      uploadId: 'file_v3_upload_1',
+      isSwifted: true
+    }))).toEqual({ uploadId: 'file_v3_upload_1', isSwifted: true });
+
+    // 0xCBF43926 = 3421780262 (> 2^31 - 1)，验证无符号 uint32 不溢出成负数。
+    expect(decodeUploadFilePartResponse(encodeUploadFilePartResponse({ partId: 2, crc32: 0xcbf43926 })))
+      .toEqual({ partId: 2, crc32: 0xcbf43926 });
+
+    const completeReq = decodeCompleteFileUploadRequest(encodeCompleteFileUploadRequest({
+      uploadId: 'file_v3_upload_1',
+      fileName: 'archive.zip',
+      mime: 'application/zip',
+      partToCrc32: { 1: 0xcbf43926, 2: 0x12345678 }
+    }));
+    expect(completeReq).toEqual({
+      uploadId: 'file_v3_upload_1',
+      fileType: 1,
+      fileName: 'archive.zip',
+      mime: 'application/zip',
+      partToCrc32: { '1': 0xcbf43926, '2': 0x12345678 }
+    });
+
+    expect(decodeCompleteFileUploadResponse(encodeCompleteFileUploadResponse({ code: 0, cryptoToken: 'tok_1' })))
+      .toEqual({ code: 0, cryptoToken: 'tok_1' });
+    expect(decodeCompleteFileUploadResponse(encodeCompleteFileUploadResponse({ code: 2 })))
+      .toEqual({ code: 2, cryptoToken: '' });
   });
 });

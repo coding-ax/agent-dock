@@ -19,6 +19,13 @@ import {
 import { normalizeAvatarUrl, type LarkChatInfo, type LarkChatterInfo, type LarkIncomingMessage } from './protocol/proto.js';
 import { getRegion, isLarkRegionName } from './protocol/region.js';
 import {
+  extractInlineImages,
+  LarkAvatarMediaError,
+  resolveLarkAvatarFile,
+  resolveLarkAvatarImage,
+  type LarkAvatarMediaLimits
+} from './media.js';
+import {
   LarkAvatarIdResolver,
   type LarkChatMatchMode,
   type LarkChatSearchResult,
@@ -78,13 +85,30 @@ type LarkReplyTarget = {
   threadChat?: boolean;
 };
 
+export interface LarkAvatarSentAttachment {
+  kind: 'image' | 'file';
+  key: string;
+  imageKey?: string;
+  fileKey?: string;
+  messageId: string;
+  source: string;
+  fileName?: string;
+  mimeType?: string;
+  size?: number;
+  uploaded: boolean;
+}
+
 export interface LarkAvatarSendResult {
   messageId: string;
+  /** 当包含图片或文件附件时，按实际发送顺序列出全部消息 ID。 */
+  messageIds?: string[];
   /** 实际发给 Web 网关的会话 ID（Web 内部十进制 id，字符串保存避免丢精度）。 */
   chatId: string;
   /** 回复目标的十进制/om_* id；直接发送时为 null。 */
   rootId: string | null;
   mentions: ResolvedLarkMention[];
+  /** 当包含图片或文件附件时，列出逐个附件的 key 与对应消息 ID。 */
+  attachments?: LarkAvatarSentAttachment[];
 }
 
 /** 历史 inbox 里可能存着不可达的 pstatp 头像，读出时统一换成飞书 CDN。 */
@@ -139,6 +163,8 @@ export interface LarkAvatarOptions {
   openChatLookup?(openChatId: string): Promise<{ chatId?: string; name?: string } | undefined>;
   /** 主会话路由：由 daemon 注入，替身本身不持有主会话的仓储。 */
   mainSession?: LarkAvatarMainSession;
+  /** 可选覆盖媒体体积限制（主要用于单测）。 */
+  mediaLimits?: LarkAvatarMediaLimits;
 }
 
 export interface LarkAvatarMainSession {
@@ -422,6 +448,7 @@ export class LarkAvatarService {
   private readonly clientFactory: (credentials: LarkAvatarCredentials) => LarkProtocolClientLike;
   private readonly idResolver: LarkAvatarIdResolver;
   private readonly mainSession?: LarkAvatarMainSession;
+  private readonly mediaLimits?: LarkAvatarMediaLimits;
   private credentials?: LarkAvatarCredentials;
   private client?: LarkProtocolClientLike;
   private login?: QrLoginSession;
@@ -469,6 +496,7 @@ export class LarkAvatarService {
     this.workspace = options.workspace ?? process.cwd();
     this.clientFactory = options.clientFactory ?? (credentials => new LarkProtocolClient({ credentials, fetcher: this.fetcher }));
     this.mainSession = options.mainSession;
+    this.mediaLimits = options.mediaLimits;
     this.idResolver = new LarkAvatarIdResolver({
       client: () => this.client,
       isLoggedIn: () => Boolean(this.credentials?.cookies.session),
@@ -624,19 +652,46 @@ export class LarkAvatarService {
   }
 
   /**
-   * 发送文本消息：先按群名 / chat_id / 消息关键字 / 姓名解析，再走现有 Web 网关发送。
+   * 发送消息（文字、图片、文件或图文混排）：先按群名 / chat_id / 消息关键字 / 姓名解析，再走现有 Web 网关发送。
    * `replyTo` 默认按引用回复；`inThread` 时回到原话题，话题群沿用 `threadChat` 语义。
+   * 所有图片/文件先完整校验并上传拿到 key 后再发消息，任一失败都不发出残缺消息。
    */
   async sendMessage(input: {
     chat: string;
-    text: string;
+    text?: string;
+    images?: string[];
+    files?: string[];
+    cwd?: string;
     replyTo?: string;
     inThread?: boolean;
     at?: string[];
     match?: LarkChatMatchMode;
   }): Promise<LarkAvatarSendResult> {
-    const text = typeof input.text === 'string' ? input.text : '';
-    if (!text.trim()) throw new RuntimeError('INVALID_INPUT', '消息正文不能为空', 400);
+    const rawText = typeof input.text === 'string' ? input.text : '';
+    const extracted = extractInlineImages(rawText);
+    const explicitImages = (input.images ?? []).map(item => {
+      const value = typeof item === 'string' ? item.trim() : '';
+      if (!value) throw new LarkAvatarMediaError('MEDIA_INVALID_INPUT', 'images 数组不能包含空项');
+      return value;
+    });
+    const explicitFiles = (input.files ?? []).map(item => {
+      const value = typeof item === 'string' ? item.trim() : '';
+      if (!value) throw new LarkAvatarMediaError('MEDIA_INVALID_INPUT', 'files 数组不能包含空项');
+      return value;
+    });
+
+    const text = extracted.text;
+    const imageSources = [...extracted.images, ...explicitImages];
+    const fileSources = explicitFiles;
+    const hasText = Boolean(text.trim());
+    const hasImages = imageSources.length > 0;
+    const hasFiles = fileSources.length > 0;
+    if (!hasText && !hasImages && !hasFiles) {
+      throw new RuntimeError('INVALID_INPUT', '消息正文不能为空：请提供正文、图片或文件', 400);
+    }
+    if (input.at?.length && !hasText) {
+      throw new RuntimeError('INVALID_INPUT', '--at 需要同时提供包含 @姓名 的消息正文', 400);
+    }
 
     const options = input.match ? { match: input.match } : {};
     const chat = await this.idResolver.resolveChat(input.chat, options);
@@ -646,32 +701,191 @@ export class LarkAvatarService {
       ...(input.at?.length ? { mentions: input.at } : {}),
       ...options
     });
-    const missing = target.mentions.find(mention => !text.includes(`@${mention.name}`));
-    if (missing) {
-      throw new RuntimeError(
-        'INVALID_INPUT',
-        `正文里找不到 @${missing.name}；--at 需要正文同时包含对应的 @姓名`,
-        400
-      );
+    if (target.mentions.length) {
+      const missing = target.mentions.find(mention => !text.includes(`@${mention.name}`));
+      if (missing) {
+        throw new RuntimeError(
+          'INVALID_INPUT',
+          `正文里找不到 @${missing.name}；--at 需要正文同时包含对应的 @姓名`,
+          400
+        );
+      }
     }
     const client = this.client;
     if (!client) throw new RuntimeError('NOT_LOGGED_IN', '飞书替身 Web 网关未连接', 401);
 
-    const result = await client.sendText({
-      chatId: chat.webChatId,
-      text,
-      ...(target.mentions.length
-        ? { mentions: target.mentions.map(mention => ({ userId: mention.userId, content: mention.name })) }
-        : {}),
+    const replyOptions = {
       ...(target.rootId !== undefined ? { rootId: target.rootId } : {}),
       ...(target.rootId !== undefined && input.inThread !== true ? { quote: true } : {}),
       ...(target.rootId !== undefined && input.inThread === true && chat.type === 'topic' ? { threadChat: true } : {})
-    });
+    };
+
+    // 纯文本快路径：完全保持历史返回结构不变。
+    if (!hasImages && !hasFiles) {
+      const result = await client.sendText({
+        chatId: chat.webChatId,
+        text,
+        ...(target.mentions.length
+          ? { mentions: target.mentions.map(mention => ({ userId: mention.userId, content: mention.name })) }
+          : {}),
+        ...replyOptions
+      });
+      return {
+        messageId: result.messageId,
+        chatId: chat.webChatId,
+        rootId: target.rootId ?? null,
+        mentions: target.mentions
+      };
+    }
+
+    if (hasImages && !client.sendImage) {
+      throw new RuntimeError('API_UNAVAILABLE', '当前飞书替身 Web 网关客户端不支持发送图片', 501);
+    }
+    if (hasFiles && (!client.uploadFile || !client.sendFile)) {
+      throw new RuntimeError('API_UNAVAILABLE', '当前飞书替身 Web 网关客户端不支持上传或发送文件', 501);
+    }
+
+    const baseDir = input.cwd?.trim() || this.config()?.config.workspace || this.workspace;
+    const resolveOptions = {
+      baseDir,
+      fetcher: this.fetcher,
+      ...(this.mediaLimits ? { limits: this.mediaLimits } : {})
+    };
+
+    // 先完成全部本地/远程校验与类型检测，任一失败立刻中止，绝不发半截消息。
+    const resolvedImages = [];
+    for (const source of imageSources) {
+      resolvedImages.push(await resolveLarkAvatarImage(source, resolveOptions));
+    }
+    const resolvedFiles = [];
+    for (const source of fileSources) {
+      resolvedFiles.push(await resolveLarkAvatarFile(source, resolveOptions));
+    }
+
+    if (resolvedImages.some(image => image.mode === 'bytes') && !client.uploadImage) {
+      throw new RuntimeError('API_UNAVAILABLE', '当前飞书替身 Web 网关客户端不支持上传图片', 501);
+    }
+
+    // 先全部上传拿 key，再按顺序发送（文本 -> 图片 -> 文件）。
+    const preparedImages: Array<{
+      imageKey: string;
+      source: string;
+      fileName?: string;
+      mimeType?: string;
+      size?: number;
+      uploaded: boolean;
+    }> = [];
+    for (const image of resolvedImages) {
+      if (image.mode === 'key') {
+        preparedImages.push({
+          imageKey: image.imageKey,
+          source: image.source,
+          uploaded: false
+        });
+      } else {
+        const uploaded = await client.uploadImage!({
+          bytes: image.bytes,
+          fileName: image.fileName,
+          mimeType: image.mimeType
+        });
+        preparedImages.push({
+          imageKey: uploaded.imageKey,
+          source: image.source,
+          fileName: image.fileName,
+          mimeType: image.mimeType,
+          size: image.size,
+          uploaded: true
+        });
+      }
+    }
+
+    const preparedFiles: Array<{
+      fileKey: string;
+      fileName: string;
+      fileSize: number;
+      fileMime: string;
+      source: string;
+    }> = [];
+    for (const file of resolvedFiles) {
+      const uploaded = await client.uploadFile!({
+        bytes: file.bytes,
+        fileName: file.fileName,
+        mimeType: file.mimeType
+      });
+      preparedFiles.push({
+        fileKey: uploaded.fileKey,
+        fileName: uploaded.fileName,
+        fileSize: uploaded.fileSize,
+        fileMime: uploaded.fileMime,
+        source: file.source
+      });
+    }
+
+    const messageIds: string[] = [];
+    const attachments: LarkAvatarSentAttachment[] = [];
+
+    if (hasText) {
+      const sentText = await client.sendText({
+        chatId: chat.webChatId,
+        text,
+        ...(target.mentions.length
+          ? { mentions: target.mentions.map(mention => ({ userId: mention.userId, content: mention.name })) }
+          : {}),
+        ...replyOptions
+      });
+      messageIds.push(sentText.messageId);
+    }
+
+    for (const image of preparedImages) {
+      const sentImage = await client.sendImage!({
+        chatId: chat.webChatId,
+        imageKey: image.imageKey,
+        ...replyOptions
+      });
+      messageIds.push(sentImage.messageId);
+      attachments.push({
+        kind: 'image',
+        key: image.imageKey,
+        imageKey: image.imageKey,
+        messageId: sentImage.messageId,
+        source: image.source,
+        ...(image.fileName ? { fileName: image.fileName } : {}),
+        ...(image.mimeType ? { mimeType: image.mimeType } : {}),
+        ...(image.size !== undefined ? { size: image.size } : {}),
+        uploaded: image.uploaded
+      });
+    }
+
+    for (const file of preparedFiles) {
+      const sentFile = await client.sendFile!({
+        chatId: chat.webChatId,
+        fileKey: file.fileKey,
+        fileName: file.fileName,
+        fileSize: file.fileSize,
+        ...(file.fileMime ? { fileMime: file.fileMime } : {}),
+        ...replyOptions
+      });
+      messageIds.push(sentFile.messageId);
+      attachments.push({
+        kind: 'file',
+        key: file.fileKey,
+        fileKey: file.fileKey,
+        messageId: sentFile.messageId,
+        source: file.source,
+        fileName: file.fileName,
+        mimeType: file.fileMime,
+        size: file.fileSize,
+        uploaded: true
+      });
+    }
+
     return {
-      messageId: result.messageId,
+      messageId: messageIds[0]!,
+      messageIds,
       chatId: chat.webChatId,
       rootId: target.rootId ?? null,
-      mentions: target.mentions
+      mentions: target.mentions,
+      attachments
     };
   }
 

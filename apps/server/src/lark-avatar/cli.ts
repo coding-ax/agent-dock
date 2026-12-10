@@ -1,20 +1,44 @@
 import { readFileSync } from 'node:fs';
-import { callDaemon, requireDaemon } from '../session-cli.js';
+import { isAbsolute, resolve } from 'node:path';
+import { callDaemon, DaemonCallError, requireDaemon } from '../session-cli.js';
+import {
+  extractInlineImages,
+  isDataUriMediaSource,
+  isLarkImageKey,
+  isRemoteMediaSource,
+  LarkAvatarMediaError
+} from './media.js';
+
+export class LarkAvatarCliError extends Error {
+  constructor(
+    readonly error: Record<string, unknown> & { code: string; message: string },
+    readonly json: boolean
+  ) {
+    super(error.message);
+    this.name = 'LarkAvatarCliError';
+  }
+}
 
 export interface LarkAvatarSendCliOptions {
   chat?: string;
   text?: string;
   textFile?: string;
+  image?: string[];
+  file?: string[];
   replyTo?: string;
   inThread?: boolean;
   at?: string[];
   match?: string;
   json?: boolean;
+  cwd?: string;
 }
 
 export interface LarkAvatarSendRequest {
   chat: string;
-  text: string;
+  text?: string;
+  images?: string[];
+  files?: string[];
+  cwd?: string;
   replyTo?: string;
   inThread?: boolean;
   at?: string[];
@@ -48,10 +72,19 @@ export interface LarkAvatarReactionRouteCliOptions {
 
 const readTextFile = (path: string): string => path === '-' ? readFileSync(0, 'utf8') : readFileSync(path, 'utf8');
 
+const resolveCliMediaSource = (raw: string, kind: 'image' | 'file', cwd: string): string => {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error(`${kind === 'image' ? '--image' : '--file'} 不能为空`);
+  if (isRemoteMediaSource(trimmed) || isDataUriMediaSource(trimmed)) return trimmed;
+  if (kind === 'image' && isLarkImageKey(trimmed)) return trimmed;
+  return isAbsolute(trimmed) ? trimmed : resolve(cwd, trimmed);
+};
+
 /** CLI 参数校验与请求体构造；与 daemon 调用分开，便于单测。 */
 export function buildLarkAvatarSendInput(
   options: LarkAvatarSendCliOptions,
-  readFile: (path: string) => string = readTextFile
+  readFile: (path: string) => string = readTextFile,
+  cwd: string = options.cwd ?? process.cwd()
 ): LarkAvatarSendRequest {
   const chat = options.chat?.trim();
   if (!chat) throw new Error('--chat 必填：群名、oc_* chat_id 或数字 chat_id');
@@ -60,18 +93,30 @@ export function buildLarkAvatarSendInput(
   }
 
   const text = options.textFile !== undefined ? readFile(options.textFile) : options.text;
-  if (text === undefined || !text.trim()) {
-    throw new Error('消息正文不能为空：请用 --text <text> 或 --text-file <file>');
+  const images = (options.image ?? []).map(item => resolveCliMediaSource(item, 'image', cwd));
+  const files = (options.file ?? []).map(item => resolveCliMediaSource(item, 'file', cwd));
+  const inline = text !== undefined ? extractInlineImages(text) : { text: '', images: [] };
+  const hasText = Boolean(inline.text.trim());
+  const hasMedia = images.length > 0 || files.length > 0 || inline.images.length > 0;
+
+  if (!hasText && !hasMedia) {
+    throw new Error('消息正文不能为空：请用 --text <text>、--text-file <file>、--image <source> 或 --file <source>');
   }
 
   const at = [...new Set((options.at ?? []).map(item => item.trim()).filter(Boolean))];
+  if (at.length > 0 && !hasText) {
+    throw new Error('--at 需要同时提供包含 @姓名 的消息正文');
+  }
   if (options.match !== undefined && options.match !== 'exact' && options.match !== 'fuzzy') {
     throw new Error('--match 只能是 exact 或 fuzzy');
   }
 
   return {
     chat,
-    text,
+    ...(text !== undefined && text.trim() ? { text } : {}),
+    ...(images.length ? { images } : {}),
+    ...(files.length ? { files } : {}),
+    ...(inline.images.length ? { cwd } : {}),
     ...(options.replyTo?.trim() ? { replyTo: options.replyTo.trim() } : {}),
     ...(options.inThread === true ? { inThread: true } : {}),
     ...(at.length ? { at } : {}),
@@ -86,18 +131,69 @@ export function formatLarkAvatarSendResult(result: Record<string, unknown>): str
         return `@${String(item.name ?? item.userId ?? '')}（${String(item.userId ?? '')}）`;
       })
     : [];
+  const attachments = Array.isArray(result.attachments)
+    ? result.attachments.map(attachment => {
+        const item = attachment as Record<string, unknown>;
+        const kindLabel = item.kind === 'file' ? '文件' : '图片';
+        const name = item.fileName ? ` ${String(item.fileName)}` : '';
+        const key = String(item.key ?? item.imageKey ?? item.fileKey ?? '');
+        const msg = String(item.messageId ?? '');
+        return `${kindLabel}${name}（key=${key}${msg ? `，msg=${msg}` : ''}）`;
+      })
+    : [];
   return [
     `已发送 ${String(result.messageId ?? '')}`,
     `群：${String(result.chatId ?? '')}`,
     ...(result.rootId !== null && result.rootId !== undefined ? [`回复：${String(result.rootId)}`] : []),
-    ...(mentions.length ? [`提及：${mentions.join('、')}`] : [])
+    ...(mentions.length ? [`提及：${mentions.join('、')}`] : []),
+    ...(attachments.length ? [`附件：${attachments.join('、')}`] : [])
   ].join('\n') + '\n';
 }
 
+const MEDIA_SEND_DAEMON_TIMEOUT_MS = 180_000;
+
+const toStructuredSendError = (error: unknown): Record<string, unknown> & { code: string; message: string } => {
+  if (error instanceof DaemonCallError) {
+    return {
+      ...(error.errorBody ?? {}),
+      code: error.code ?? `HTTP_${error.statusCode}`,
+      message: error.message
+    };
+  }
+  if (error instanceof LarkAvatarMediaError) {
+    return {
+      ...error.toJSON(),
+      message: error.hint && error.hint !== error.message ? `${error.message}（${error.hint}）` : error.message
+    };
+  }
+  return {
+    code: 'INVALID_INPUT',
+    message: error instanceof Error ? error.message : String(error)
+  };
+};
+
 export async function runLarkAvatarSend(options: LarkAvatarSendCliOptions): Promise<string> {
-  const body = buildLarkAvatarSendInput(options);
-  const result = await callDaemon<Record<string, unknown>>(requireDaemon(), '/api/lark-avatar/send', 'POST', body);
-  return options.json ? `${JSON.stringify(result, null, 2)}\n` : formatLarkAvatarSendResult(result);
+  try {
+    const body = buildLarkAvatarSendInput(options);
+    const hasMedia = Boolean(body.images?.length || body.files?.length || body.cwd);
+    const result = await callDaemon<Record<string, unknown>>(
+      requireDaemon(),
+      '/api/lark-avatar/send',
+      'POST',
+      body,
+      hasMedia ? { timeoutMs: MEDIA_SEND_DAEMON_TIMEOUT_MS } : {}
+    );
+    return options.json ? `${JSON.stringify(result, null, 2)}\n` : formatLarkAvatarSendResult(result);
+  } catch (error) {
+    const structured = toStructuredSendError(error);
+    if (options.json) {
+      throw new LarkAvatarCliError(structured, true);
+    }
+    throw new LarkAvatarCliError(
+      { ...structured, message: `[${structured.code}] ${structured.message}` },
+      false
+    );
+  }
 }
 
 export function reactionDiagnosticsLimit(value: string | undefined): number {

@@ -362,10 +362,12 @@ export function createCliProgram(version: string, handlers: CliHandlers = {}) {
   const larkAvatar = lark.command('avatar')
     .description('AI 飞书替身：用本人已登录的 Web 会话发送消息（群名/消息关键字/@ 姓名都会先解析）');
   larkAvatar.command('send')
-    .description('发送文本消息；默认引用回复，--in-thread 在话题内回复')
+    .description('发送消息（文字、图片、文件或图文混排）；默认引用回复，--in-thread 在话题内回复')
     .requiredOption('--chat <chat>', '群名、oc_* chat_id 或数字 chat_id')
-    .option('--text <text>', '消息正文')
+    .option('--text <text>', '消息正文（支持内联 <img src="..."/>）')
     .option('--text-file <file>', '正文文件；- 表示 stdin')
+    .option('--image <source>', '图片路径、http(s) URL、data URI 或 img_* key，可重复', collect, [])
+    .option('--file <source>', '文件路径、http(s) URL 或 data URI，可重复', collect, [])
     .option('--reply-to <target>', 'om_* 消息 ID、数字 rootId 或最近消息关键字')
     .option('--in-thread', '回到原话题内回复（默认引用回复）')
     .option('--at <user>', '要 @ 的姓名、ou_* open_id 或数字 userId，可重复', collect, [])
@@ -375,6 +377,8 @@ export function createCliProgram(version: string, handlers: CliHandlers = {}) {
     .addHelpText('after', `
 Examples:
   $ agent-dock lark avatar send --chat "发布群" --text "构建完成"
+  $ agent-dock lark avatar send --chat "发布群" --image ./chart.png --text "周报结果" --json
+  $ agent-dock lark avatar send --chat oc_xxx --file ./report.pdf --file ./logs.zip --reply-to om_1 --in-thread
   $ agent-dock lark avatar send --chat oc_xxx --reply-to "发布计划" --in-thread --at 张三 --text "@张三 已更到预发"
   $ echo "部署完成" | agent-dock lark avatar send --chat 900001 --text-file - --json`);
 

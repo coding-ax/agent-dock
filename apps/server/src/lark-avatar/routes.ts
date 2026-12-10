@@ -2,9 +2,10 @@ import type { FastifyInstance } from 'fastify';
 import { RuntimeError } from '@agent-dock/agent-dock-shared';
 import { LarkAvatarService, type LarkReactionPort } from './service.js';
 import { LarkAvatarResolutionError, larkAvatarResolutionHttpStatus, type LarkChatMatchMode } from './id-resolution.js';
+import { LarkAvatarMediaError } from './media.js';
 import type { LarkAvatarReplyForwardMode, LarkRegionName } from './types.js';
 import type { LarkReactionRoute } from './reaction-trigger.js';
-import type { LarkProtocolClientLike } from './protocol/client.js';
+import { LarkProtocolError, type LarkProtocolClientLike } from './protocol/client.js';
 import type { LarkIncomingMessage } from './protocol/proto.js';
 
 export interface LarkAvatarRouteOptions {
@@ -28,6 +29,23 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
           message: error.hint && error.hint !== error.message ? `${error.message}（${error.hint}）` : error.message
         }
       });
+    }
+    if (error instanceof LarkAvatarMediaError) {
+      const body = error.toJSON();
+      return reply.code(error.statusCode).send({
+        error: {
+          ...body,
+          message: error.hint && error.hint !== error.message ? `${error.message}（${error.hint}）` : error.message
+        }
+      });
+    }
+    if (error instanceof LarkProtocolError) {
+      const status = error.code === 'LARK_MEDIA_UPLOAD_AUTH' || error.code === 'LARK_TICKET_FAILED'
+        ? 401
+        : error.code === 'LARK_MEDIA_UPLOAD_INVALID_INPUT'
+          ? 400
+          : 502;
+      return reply.code(status).send({ error: { code: error.code, message: error.message } });
     }
     const message = error instanceof Error ? error.message : String(error);
     return reply.code(500).send({ error: { code: 'INTERNAL_ERROR', message } });
@@ -65,6 +83,9 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
     Body: {
       chat?: string;
       text?: string;
+      images?: string[];
+      files?: string[];
+      cwd?: string;
       replyTo?: string;
       inThread?: boolean;
       at?: string[];
@@ -76,8 +97,23 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
       if (typeof body.chat !== 'string' || !body.chat.trim()) {
         throw new RuntimeError('INVALID_INPUT', 'chat 必填：群名、oc_* chat_id 或数字 chat_id', 400);
       }
-      if (typeof body.text !== 'string' || !body.text.trim()) {
-        throw new RuntimeError('INVALID_INPUT', 'text 必填且不能为空', 400);
+      if (body.text !== undefined && typeof body.text !== 'string') {
+        throw new RuntimeError('INVALID_INPUT', 'text 必须是字符串', 400);
+      }
+      if (body.images !== undefined && (!Array.isArray(body.images) || body.images.some(item => typeof item !== 'string'))) {
+        throw new RuntimeError('INVALID_INPUT', 'images 必须是字符串数组', 400);
+      }
+      if (body.files !== undefined && (!Array.isArray(body.files) || body.files.some(item => typeof item !== 'string'))) {
+        throw new RuntimeError('INVALID_INPUT', 'files 必须是字符串数组', 400);
+      }
+      if (body.cwd !== undefined && typeof body.cwd !== 'string') {
+        throw new RuntimeError('INVALID_INPUT', 'cwd 必须是字符串', 400);
+      }
+      const hasText = typeof body.text === 'string' && Boolean(body.text.trim());
+      const hasImages = Array.isArray(body.images) && body.images.length > 0;
+      const hasFiles = Array.isArray(body.files) && body.files.length > 0;
+      if (!hasText && !hasImages && !hasFiles) {
+        throw new RuntimeError('INVALID_INPUT', 'text、images 或 files 至少需要提供一个', 400);
       }
       if (body.replyTo !== undefined && typeof body.replyTo !== 'string') {
         throw new RuntimeError('INVALID_INPUT', 'replyTo 必须是字符串', 400);
@@ -93,7 +129,10 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
       }
       const sent = await service.sendMessage({
         chat: body.chat,
-        text: body.text,
+        ...(body.text !== undefined ? { text: body.text } : {}),
+        ...(body.images?.length ? { images: body.images } : {}),
+        ...(body.files?.length ? { files: body.files } : {}),
+        ...(body.cwd?.trim() ? { cwd: body.cwd.trim() } : {}),
         ...(body.replyTo ? { replyTo: body.replyTo } : {}),
         ...(body.inThread === true ? { inThread: true } : {}),
         ...(body.at?.length ? { at: body.at } : {}),
@@ -213,6 +252,7 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
       atUserIds?: string[];
       testSelfId?: string;
       testSelfName?: string;
+      attachOnly?: boolean;
     };
   }>('/api/lark-avatar/message-test', async (request, reply) => {
     if (!options.allowMessageTest) {
@@ -222,6 +262,8 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
     const selfId = body.testSelfId?.trim() || 'sandbox_self';
     const selfName = body.testSelfName?.trim() || '沙箱本人';
     const sent: Array<{ chatId: string; text: string }> = [];
+    let imageSeq = 0;
+    let fileSeq = 0;
     const client: LarkProtocolClientLike = {
       start() {},
       stop() {},
@@ -229,9 +271,67 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
       async sendText(input) {
         sent.push({ chatId: input.chatId, text: input.text });
         return { messageId: `om_sandbox_sent_${sent.length}` };
+      },
+      async uploadImage() {
+        imageSeq += 1;
+        return { imageKey: `img_v3_sandbox_${imageSeq}` };
+      },
+      async uploadFile(input) {
+        fileSeq += 1;
+        return {
+          fileKey: `file_v3_sandbox_${fileSeq}`,
+          fileName: input.fileName,
+          fileSize: input.bytes.byteLength,
+          fileMime: input.mimeType
+        };
+      },
+      async sendImage(input) {
+        sent.push({ chatId: input.chatId, text: `[image:${input.imageKey}]` });
+        return { messageId: `om_sandbox_img_${sent.length}` };
+      },
+      async sendFile(input) {
+        sent.push({ chatId: input.chatId, text: `[file:${input.fileKey}:${input.fileName}]` });
+        return { messageId: `om_sandbox_file_${sent.length}` };
+      },
+      async lookup(chatIds, userIds) {
+        return {
+          chats: new Map(chatIds.map(id => [id, {
+            id,
+            name: id === '900001' ? '沙箱群' : id,
+            type: 2,
+            chatMode: 1,
+            userCount: 2,
+            memberCount: 2,
+            lastMessagePosition: 1,
+            avatarUrl: ''
+          }])),
+          chatters: new Map(userIds.map(id => [id, {
+            id,
+            name: id === '42' ? '张三' : id,
+            avatarUrl: '',
+            email: ''
+          }]))
+        };
+      },
+      async listChats() {
+        return [{
+          id: '900001',
+          openChatId: 'oc_sandbox_group',
+          name: '沙箱群',
+          type: 2,
+          chatMode: 1,
+          userCount: 2,
+          memberCount: 2,
+          lastMessagePosition: 1,
+          avatarUrl: '',
+          updateTime: Date.now()
+        }];
       }
     };
     service.attachTestClient(client, { userId: selfId, name: selfName });
+    if (body.attachOnly === true) {
+      return { ok: true, attached: true, selfId };
+    }
     const message: LarkIncomingMessage = {
       messageId: body.messageId?.trim() || `om_sandbox_${Date.now()}`,
       type: 4,

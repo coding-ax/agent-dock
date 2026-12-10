@@ -182,6 +182,33 @@ describe('AgentDock CLI', () => {
     }));
   });
 
+  it('parses lark avatar send with repeatable --image and --file options alongside reply/thread/at/json', async () => {
+    const larkAvatarSend = vi.fn();
+    await createCliProgram('0.0.6', { larkAvatarSend }).parseAsync([
+      'node', 'agent-dock', 'lark', 'avatar', 'send',
+      '--chat', '发布群',
+      '--image', './chart.png',
+      '--image', 'https://example.com/b.webp',
+      '--file', './report.pdf',
+      '--file', './logs.zip',
+      '--text', '@张三 周报请看',
+      '--reply-to', 'om_parent',
+      '--in-thread',
+      '--at', '张三',
+      '--json'
+    ]);
+    expect(larkAvatarSend).toHaveBeenCalledWith(expect.objectContaining({
+      chat: '发布群',
+      image: ['./chart.png', 'https://example.com/b.webp'],
+      file: ['./report.pdf', './logs.zip'],
+      text: '@张三 周报请看',
+      replyTo: 'om_parent',
+      inThread: true,
+      at: ['张三'],
+      json: true
+    }));
+  });
+
   it('parses Agent group discovery, incremental reads, sends, and waits', async () => {
     const groupPeers = vi.fn(); const groupMembers = vi.fn(); const groupMessages = vi.fn(); const groupSend = vi.fn(); const groupWait = vi.fn();
     await createCliProgram('0.0.6', { groupPeers }).parseAsync(['node', 'agent-dock', 'group', 'peers']);

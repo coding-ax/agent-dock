@@ -417,6 +417,16 @@ const buildMessageSegments = (text: string, mentions: LarkMention[]): RichTextSe
   return segments;
 };
 
+const applyReplyTarget = (
+  request: Record<string, unknown>,
+  input: { rootId?: string; quote?: boolean; threadChat?: boolean }
+): void => {
+  if (!input.rootId) return;
+  request.rootId = input.rootId;
+  request.parentId = input.rootId;
+  if (!input.quote && !input.threadChat) request.isReplyInThread = true;
+};
+
 export const encodePutMessageRequest = (input: {
   chatId: string;
   text: string;
@@ -466,11 +476,66 @@ export const encodePutMessageRequest = (input: {
     }
   };
   if (atUserIds.length) request.atUserIdList = atUserIds;
-  if (input.rootId) {
-    request.rootId = input.rootId;
-    request.parentId = input.rootId;
-    if (!input.quote && !input.threadChat) request.isReplyInThread = true;
+  applyReplyTarget(request, input);
+  return encodeObject('messages.PutMessageRequest', request);
+};
+
+export const encodePutImageMessageRequest = (input: {
+  chatId: string;
+  imageKey: string;
+  rootId?: string;
+  quote?: boolean;
+  threadChat?: boolean;
+}): Buffer => {
+  const imageKey = input.imageKey.trim();
+  if (!imageKey) throw new Error('飞书图片消息缺少 imageKey');
+  const request: Record<string, unknown> = {
+    type: 5,
+    chatId: input.chatId,
+    cid: generateRequestCid(),
+    isNotified: true,
+    version: 1,
+    content: {
+      // 飞书 Web 网关要求 IMAGE 消息同时携带 imageKey(2) 与 cryptoToken(10)，缺后者会返回 HTTP 400。
+      imageKey,
+      cryptoToken: imageKey
+    }
+  };
+  applyReplyTarget(request, input);
+  return encodeObject('messages.PutMessageRequest', request);
+};
+
+export const encodePutFileMessageRequest = (input: {
+  chatId: string;
+  fileKey: string;
+  fileName: string;
+  fileSize: number;
+  fileMime?: string;
+  rootId?: string;
+  quote?: boolean;
+  threadChat?: boolean;
+}): Buffer => {
+  const fileKey = input.fileKey.trim();
+  if (!fileKey) throw new Error('飞书文件消息缺少 fileKey');
+  const fileName = input.fileName.trim() || 'file';
+  if (!Number.isFinite(input.fileSize) || input.fileSize < 0) {
+    throw new Error(`飞书文件消息的 fileSize 无效：${String(input.fileSize)}`);
   }
+  const content: Record<string, unknown> = {
+    fileKey,
+    fileName,
+    fileSize: String(Math.floor(input.fileSize))
+  };
+  if (input.fileMime?.trim()) content.fileMime = input.fileMime.trim();
+  const request: Record<string, unknown> = {
+    type: 3,
+    chatId: input.chatId,
+    cid: generateRequestCid(),
+    isNotified: true,
+    version: 1,
+    content
+  };
+  applyReplyTarget(request, input);
   return encodeObject('messages.PutMessageRequest', request);
 };
 
@@ -479,6 +544,131 @@ export const decodePutMessageResponse = (content: Buffer): string => {
   const response = decodeObject<{ message?: { id?: string } }>('messages.PutMessageResponse', content);
   return String(response.message?.id ?? '');
 };
+
+export const decodePutFileResponse = (payload: Buffer): { key: string } => {
+  if (!payload.length) return { key: '' };
+  const response = decodeObject<{ key?: string }>('pan.PutFileResponse', payload);
+  return { key: String(response.key ?? '') };
+};
+
+export const encodePutFileResponse = (key: string): Buffer =>
+  encodeObject('pan.PutFileResponse', { key });
+
+export const encodeCreateFileUploadRequest = (input: {
+  fileName: string;
+  fileSize: number;
+  fileType?: number;
+}): Buffer =>
+  encodeObject('pan.CreateFileUploadRequest', {
+    fileType: input.fileType ?? 1,
+    fileName: input.fileName,
+    fileSize: String(Math.floor(input.fileSize))
+  });
+
+export const decodeCreateFileUploadRequest = (payload: Buffer): {
+  fileType: number;
+  fileName: string;
+  fileSize: string;
+} => {
+  const decoded = decodeObject<{ fileType?: number; fileName?: string; fileSize?: string }>('pan.CreateFileUploadRequest', payload);
+  return {
+    fileType: Number(decoded.fileType ?? 0),
+    fileName: String(decoded.fileName ?? ''),
+    fileSize: String(decoded.fileSize ?? '0')
+  };
+};
+
+export const decodeCreateFileUploadResponse = (payload: Buffer): { uploadId: string; isSwifted: boolean } => {
+  if (!payload.length) return { uploadId: '', isSwifted: false };
+  const decoded = decodeObject<{ uploadId?: string; isSwifted?: boolean }>('pan.CreateFileUploadResponse', payload);
+  return {
+    uploadId: String(decoded.uploadId ?? ''),
+    isSwifted: Boolean(decoded.isSwifted)
+  };
+};
+
+export const encodeCreateFileUploadResponse = (input: { uploadId: string; isSwifted?: boolean }): Buffer =>
+  encodeObject('pan.CreateFileUploadResponse', {
+    uploadId: input.uploadId,
+    ...(input.isSwifted ? { isSwifted: true } : {})
+  });
+
+export const decodeUploadFilePartResponse = (payload: Buffer): { partId: number; crc32: number } => {
+  if (!payload.length) return { partId: 0, crc32: 0 };
+  const decoded = decodeObject<{ partId?: number; crc32?: number }>('pan.UploadFilePartResponse', payload);
+  return {
+    partId: Number(decoded.partId ?? 0) >>> 0,
+    crc32: Number(decoded.crc32 ?? 0) >>> 0
+  };
+};
+
+export const encodeUploadFilePartResponse = (input: { partId: number; crc32: number }): Buffer =>
+  encodeObject('pan.UploadFilePartResponse', {
+    partId: input.partId >>> 0,
+    crc32: input.crc32 >>> 0
+  });
+
+export const encodeCompleteFileUploadRequest = (input: {
+  uploadId: string;
+  fileName: string;
+  mime?: string;
+  partToCrc32: Record<number, number>;
+  fileType?: number;
+}): Buffer => {
+  const partToCrc32: Record<string, number> = {};
+  for (const [partId, checksum] of Object.entries(input.partToCrc32)) {
+    partToCrc32[partId] = Number(checksum) >>> 0;
+  }
+  return encodeObject('pan.CompleteFileUploadRequest', {
+    uploadId: input.uploadId,
+    fileType: input.fileType ?? 1,
+    partToCrc32,
+    fileName: input.fileName,
+    ...(input.mime ? { mime: input.mime } : {})
+  });
+};
+
+export const decodeCompleteFileUploadRequest = (payload: Buffer): {
+  uploadId: string;
+  fileType: number;
+  partToCrc32: Record<string, number>;
+  fileName: string;
+  mime: string;
+} => {
+  const decoded = decodeObject<{
+    uploadId?: string;
+    fileType?: number;
+    partToCrc32?: Record<string, number>;
+    fileName?: string;
+    mime?: string;
+  }>('pan.CompleteFileUploadRequest', payload);
+  const partToCrc32: Record<string, number> = {};
+  for (const [key, value] of Object.entries(decoded.partToCrc32 ?? {})) {
+    partToCrc32[key] = Number(value) >>> 0;
+  }
+  return {
+    uploadId: String(decoded.uploadId ?? ''),
+    fileType: Number(decoded.fileType ?? 0),
+    partToCrc32,
+    fileName: String(decoded.fileName ?? ''),
+    mime: String(decoded.mime ?? '')
+  };
+};
+
+export const decodeCompleteFileUploadResponse = (payload: Buffer): { code: number; cryptoToken: string } => {
+  if (!payload.length) return { code: 0, cryptoToken: '' };
+  const decoded = decodeObject<{ code?: number; cryptoToken?: string }>('pan.CompleteFileUploadResponse', payload);
+  return {
+    code: Number(decoded.code ?? 0),
+    cryptoToken: String(decoded.cryptoToken ?? '')
+  };
+};
+
+export const encodeCompleteFileUploadResponse = (input: { code?: number; cryptoToken?: string }): Buffer =>
+  encodeObject('pan.CompleteFileUploadResponse', {
+    ...(input.code !== undefined ? { code: input.code } : {}),
+    ...(input.cryptoToken ? { cryptoToken: input.cryptoToken } : {})
+  });
 
 const TAG = {
   TEXT: 1,

@@ -1,13 +1,20 @@
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import { registerLarkAvatarRoutes } from './routes.js';
 import { LarkAvatarService } from './service.js';
 import { LarkAvatarStore } from './store.js';
-import type { LarkAvailableChat, LarkProtocolClientLike } from './protocol/client.js';
+import { LarkProtocolError, type LarkAvailableChat, type LarkProtocolClientLike } from './protocol/client.js';
 
 const stores: LarkAvatarStore[] = [];
+const tempDirs: string[] = [];
 
-afterEach(() => { for (const store of stores.splice(0)) store.close(); });
+afterEach(async () => {
+  for (const store of stores.splice(0)) store.close();
+  for (const dir of tempDirs.splice(0)) await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+});
 
 const json = (value: unknown) => new Response(JSON.stringify(value), {
   status: 200,
@@ -46,8 +53,13 @@ const makeClient = (input: {
     raw: Record<string, unknown>;
   }>;
   nonNumericChatAlias?: string;
+  uploadError?: Error;
 } = {}) => {
   const sent: Array<Parameters<LarkProtocolClientLike['sendText']>[0]> = [];
+  const uploadedImages: Array<{ fileName: string; mimeType: string; size: number }> = [];
+  const uploadedFiles: Array<{ fileName: string; mimeType: string; size: number }> = [];
+  const sentImages: Array<Parameters<NonNullable<LarkProtocolClientLike['sendImage']>>[0]> = [];
+  const sentFiles: Array<Parameters<NonNullable<LarkProtocolClientLike['sendFile']>>[0]> = [];
   const client: LarkProtocolClientLike = {
     start(handlers) { handlers.onStatus({ state: 'connected' }); },
     stop() {},
@@ -55,6 +67,29 @@ const makeClient = (input: {
     async sendText(body) {
       sent.push(body);
       return { messageId: 'om_sent' };
+    },
+    async uploadImage(body) {
+      if (input.uploadError) throw input.uploadError;
+      uploadedImages.push({ fileName: body.fileName, mimeType: body.mimeType, size: body.bytes.byteLength });
+      return { imageKey: `img_v3_mock_${uploadedImages.length}` };
+    },
+    async uploadFile(body) {
+      if (input.uploadError) throw input.uploadError;
+      uploadedFiles.push({ fileName: body.fileName, mimeType: body.mimeType, size: body.bytes.byteLength });
+      return {
+        fileKey: `file_v3_mock_${uploadedFiles.length}`,
+        fileName: body.fileName,
+        fileSize: body.bytes.byteLength,
+        fileMime: body.mimeType
+      };
+    },
+    async sendImage(body) {
+      sentImages.push(body);
+      return { messageId: `om_img_${sentImages.length}` };
+    },
+    async sendFile(body) {
+      sentFiles.push(body);
+      return { messageId: `om_file_${sentFiles.length}` };
     },
     async lookup(chatIds, userIds) {
       return {
@@ -84,12 +119,12 @@ const makeClient = (input: {
         .map(item => ({ ...item, cid: '', atUserIds: [], atMe: false }));
     }
   };
-  return { client, sent };
+  return { client, sent, uploadedImages, uploadedFiles, sentImages, sentFiles };
 };
 
 const buildApp = async (
   client: LarkProtocolClientLike = makeClient().client,
-  options: { allowReactionTest?: boolean } = {}
+  options: { allowReactionTest?: boolean; mediaLimits?: { imageBytes?: number; audioBytes?: number; fileBytes?: number } } = {}
 ) => {
   const store = new LarkAvatarStore(':memory:');
   stores.push(store);
@@ -103,7 +138,8 @@ const buildApp = async (
     },
     clock: () => new Date('2026-01-01T00:00:00.000Z'),
     fetcher: fetcher as unknown as typeof fetch,
-    clientFactory: () => client
+    clientFactory: () => client,
+    ...(options.mediaLimits ? { mediaLimits: options.mediaLimits } : {})
   });
   const app = Fastify({ logger: false });
   registerLarkAvatarRoutes(app, service, options);
@@ -470,6 +506,151 @@ describe('Lark avatar routes', () => {
       expect(invalid.statusCode).toBe(404);
       expect(invalid.json().error.code).toBe('CHAT_NOT_FOUND');
       expect(invalid.json().error.hint).toContain('openChatId');
+    });
+
+    it('sends standalone images, files, inline <img> and mixed text+attachments with reply/thread/mentions', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'agent-dock-avatar-routes-'));
+      tempDirs.push(dir);
+      const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1]);
+      const pdfBytes = Uint8Array.from(Buffer.from('%PDF-1.7\nhello\n', 'utf8'));
+      const pngPath = join(dir, 'chart.png');
+      const pdfPath = join(dir, 'report.pdf');
+      await writeFile(pngPath, pngBytes);
+      await writeFile(pdfPath, pdfBytes);
+
+      const fake = makeClient();
+      const { app } = await buildApp(fake.client);
+      await login(app);
+
+      // 1. 单独发图（data URI）+ image_key 透传
+      const pngDataUri = `data:image/png;base64,${Buffer.from(pngBytes).toString('base64')}`;
+      const imageOnly = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', images: [pngDataUri, 'img_v3_passthrough_123'] }
+      });
+      expect(imageOnly.statusCode).toBe(200);
+      expect(imageOnly.json()).toMatchObject({
+        ok: true,
+        messageId: 'om_img_1',
+        messageIds: ['om_img_1', 'om_img_2'],
+        chatId: '900001',
+        rootId: null,
+        mentions: [],
+        attachments: [
+          { kind: 'image', key: 'img_v3_mock_1', imageKey: 'img_v3_mock_1', messageId: 'om_img_1', mimeType: 'image/png', uploaded: true },
+          { kind: 'image', key: 'img_v3_passthrough_123', imageKey: 'img_v3_passthrough_123', messageId: 'om_img_2', uploaded: false }
+        ]
+      });
+      expect(fake.sent).toHaveLength(0);
+
+      // 2. 图文混排（内联 <img src="./chart.png"/> + files + replyTo + inThread + at）
+      const mixed = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: {
+          chat: '900001',
+          text: '@张三 周报结果 <img src="./chart.png"/> 请查收',
+          files: ['./report.pdf'],
+          cwd: dir,
+          replyTo: '555',
+          inThread: true,
+          at: ['42']
+        }
+      });
+      expect(mixed.statusCode).toBe(200);
+      expect(mixed.json()).toMatchObject({
+        ok: true,
+        messageId: 'om_sent',
+        messageIds: ['om_sent', 'om_img_3', 'om_file_1'],
+        chatId: '900001',
+        rootId: '555',
+        mentions: [{ userId: '42', name: '张三' }],
+        attachments: [
+          { kind: 'image', key: 'img_v3_mock_2', imageKey: 'img_v3_mock_2', messageId: 'om_img_3', fileName: 'chart.png', mimeType: 'image/png', uploaded: true },
+          { kind: 'file', key: 'file_v3_mock_1', fileKey: 'file_v3_mock_1', messageId: 'om_file_1', fileName: 'report.pdf', mimeType: 'application/pdf', size: pdfBytes.byteLength, uploaded: true }
+        ]
+      });
+      expect(fake.sent[0]).toEqual({
+        chatId: '900001',
+        text: '@张三 周报结果 请查收',
+        mentions: [{ userId: '42', content: '张三' }],
+        rootId: '555'
+      });
+      expect(fake.sentImages[2]).toEqual({ chatId: '900001', imageKey: 'img_v3_mock_2', rootId: '555' });
+      expect(fake.sentFiles[0]).toEqual({
+        chatId: '900001',
+        fileKey: 'file_v3_mock_1',
+        fileName: 'report.pdf',
+        fileSize: pdfBytes.byteLength,
+        fileMime: 'application/pdf',
+        rootId: '555'
+      });
+    });
+
+    it('rejects invalid media, oversized attachments and upload errors atomically without sending partial messages', async () => {
+      const dir = await mkdtemp(join(tmpdir(), 'agent-dock-avatar-err-'));
+      tempDirs.push(dir);
+      const svgPath = join(dir, 'icon.svg');
+      const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 1, 2, 3, 4, 5]);
+      const pngPath = join(dir, 'chart.png');
+      await writeFile(svgPath, '<svg></svg>');
+      await writeFile(pngPath, pngBytes);
+
+      const fake = makeClient();
+      const { app } = await buildApp(fake.client, { mediaLimits: { imageBytes: 12, fileBytes: 12 } });
+      await login(app);
+
+      // 不支持的图片类型，即使同时传了 text 也不发半截消息
+      const badType = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', text: '绝不能先发出去', images: [svgPath] }
+      });
+      expect(badType.statusCode).toBe(400);
+      expect(badType.json().error.code).toBe('UNSUPPORTED_MEDIA_TYPE');
+      expect(fake.sent).toHaveLength(0);
+      expect(fake.uploadedImages).toHaveLength(0);
+
+      // 缺少本地文件 -> 404
+      const missing = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', files: [join(dir, 'nope.pdf')] }
+      });
+      expect(missing.statusCode).toBe(404);
+      expect(missing.json().error.code).toBe('MEDIA_NOT_FOUND');
+
+      // 目录 -> 400
+      const directory = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', files: [dir] }
+      });
+      expect(directory.statusCode).toBe(400);
+      expect(directory.json().error.code).toBe('MEDIA_IS_DIRECTORY');
+
+      // 超出体积限制 -> 413
+      const tooLarge = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', images: [pngPath] }
+      });
+      expect(tooLarge.statusCode).toBe(413);
+      expect(tooLarge.json().error.code).toBe('MEDIA_TOO_LARGE');
+
+      // 上传鉴权失败 -> 401，且不发正文
+      const authBroken = makeClient({ uploadError: new LarkProtocolError('LARK_MEDIA_UPLOAD_AUTH', 'cookie 已过期') });
+      const authApp = await buildApp(authBroken.client);
+      await login(authApp.app);
+      const uploadRejected = await authApp.app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', text: '不该发出', images: [pngPath] }
+      });
+      expect(uploadRejected.statusCode).toBe(401);
+      expect(uploadRejected.json().error.code).toBe('LARK_MEDIA_UPLOAD_AUTH');
+      expect(authBroken.sent).toHaveLength(0);
     });
   });
 

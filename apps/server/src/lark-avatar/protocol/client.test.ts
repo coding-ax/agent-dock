@@ -1,8 +1,27 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { crc32 } from 'node:zlib';
+import protobuf from 'protobufjs';
 import { describe, expect, it } from 'vitest';
 import type { LarkAvatarCredentials } from '../types.js';
 import { LarkProtocolClient } from './client.js';
-import { decodePacket, decodePutReactionRequest, encodePacket, encodePutReactionResponse } from './proto.js';
+import {
+  decodeCompleteFileUploadRequest,
+  decodeCreateFileUploadRequest,
+  decodePacket,
+  decodePutReactionRequest,
+  encodeCompleteFileUploadResponse,
+  encodeCreateFileUploadResponse,
+  encodePacket,
+  encodePutFileResponse,
+  encodePutReactionResponse,
+  encodeUploadFilePartResponse
+} from './proto.js';
+
+const protoRoot = protobuf.parse(
+  readFileSync(new URL('./lark.proto', import.meta.url), 'utf8'),
+  { keepCase: true }
+).root;
 
 describe('LarkProtocolClient websocket auth', () => {
   it('uses the device_id returned by the ticket endpoint for device_id and access_key', async () => {
@@ -119,5 +138,230 @@ describe('LarkProtocolClient websocket auth', () => {
     )) as unknown as typeof fetch;
     await expect(new LarkProtocolClient({ credentials, fetcher }).react('1', 'THUMBSUP'))
       .rejects.toMatchObject({ code: 'LARK_GATEWAY_STATUS' });
+  });
+
+  it('uploads images via fileHost /api/image with session cookies and decodes PutFileResponse', async () => {
+    const credentials: LarkAvatarCredentials = {
+      region: 'lark',
+      cookies: { session: 'session-secret-1' },
+      savedAt: 0,
+      deviceId: 'local-device',
+      appKey: 'app-key',
+      userId: 'user-1',
+      csrfToken: 'csrf',
+      webAppId: '161471'
+    };
+    const captured: { url?: string; headers?: Headers; fileName?: string; mime?: string; size?: number } = {};
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      captured.url = String(input);
+      captured.headers = new Headers(init?.headers as HeadersInit);
+      const form = init?.body as FormData;
+      const entry = form.get('image') as File;
+      captured.fileName = entry.name;
+      captured.mime = entry.type;
+      captured.size = entry.size;
+      return new Response(encodePutFileResponse('img_v3_02lark_ok'), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const client = new LarkProtocolClient({ credentials, fetcher });
+    await expect(client.uploadImage({
+      bytes: Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      fileName: 'chart.png',
+      mimeType: 'image/png'
+    })).resolves.toEqual({ imageKey: 'img_v3_02lark_ok' });
+
+    expect(captured.url).toBe('https://internal-api-lark-file.larksuite.com/api/image');
+    expect(captured.headers?.get('cookie')).toContain('session=session-secret-1');
+    expect(captured.headers?.get('origin')).toBe('https://open-dev.larksuite.com');
+    expect(captured.fileName).toBe('chart.png');
+    expect(captured.mime).toBe('image/png');
+    expect(captured.size).toBe(8);
+  });
+
+  it('uploads files via /upload/create -> /upload/part (with CRC32) -> /upload/complete', async () => {
+    const credentials: LarkAvatarCredentials = {
+      region: 'feishu',
+      cookies: { session: 'session-1' },
+      savedAt: 0,
+      deviceId: 'local-device',
+      appKey: 'app-key',
+      userId: 'user-1',
+      csrfToken: 'csrf',
+      webAppId: '161471'
+    };
+    const bytes = Uint8Array.from(Buffer.from('0123456789', 'utf8'));
+    const calls: string[] = [];
+    let completedReq: ReturnType<typeof decodeCompleteFileUploadRequest> | undefined;
+    const fetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      calls.push(`${url.pathname}${url.search}`);
+      const body = Buffer.from(init?.body as Uint8Array);
+      if (url.pathname === '/upload/create') {
+        expect(decodeCreateFileUploadRequest(body)).toEqual({
+          fileType: 1,
+          fileName: 'report.pdf',
+          fileSize: '10'
+        });
+        return new Response(encodeCreateFileUploadResponse({ uploadId: 'file_v3_02report' }), { status: 200 });
+      }
+      if (url.pathname === '/upload/part') {
+        const partId = Number(url.searchParams.get('part_id'));
+        expect(url.searchParams.get('upload_id')).toBe('file_v3_02report');
+        return new Response(encodeUploadFilePartResponse({ partId, crc32: crc32(body) >>> 0 }), { status: 200 });
+      }
+      if (url.pathname === '/upload/complete') {
+        completedReq = decodeCompleteFileUploadRequest(body);
+        return new Response(encodeCompleteFileUploadResponse({ code: 0 }), { status: 200 });
+      }
+      throw new Error(`unexpected path: ${url.pathname}`);
+    }) as unknown as typeof fetch;
+
+    const client = new LarkProtocolClient({ credentials, fetcher });
+    await expect(client.uploadFile({
+      bytes,
+      fileName: 'report.pdf',
+      mimeType: 'application/pdf',
+      partSize: 4
+    })).resolves.toEqual({
+      fileKey: 'file_v3_02report',
+      fileName: 'report.pdf',
+      fileSize: 10,
+      fileMime: 'application/pdf'
+    });
+
+    expect(calls).toEqual([
+      '/upload/create',
+      '/upload/part?upload_id=file_v3_02report&part_id=1',
+      '/upload/part?upload_id=file_v3_02report&part_id=2',
+      '/upload/part?upload_id=file_v3_02report&part_id=3',
+      '/upload/complete'
+    ]);
+    expect(completedReq).toEqual({
+      uploadId: 'file_v3_02report',
+      fileType: 1,
+      fileName: 'report.pdf',
+      mime: 'application/pdf',
+      partToCrc32: {
+        '1': crc32(bytes.subarray(0, 4)) >>> 0,
+        '2': crc32(bytes.subarray(4, 8)) >>> 0,
+        '3': crc32(bytes.subarray(8, 10)) >>> 0
+      }
+    });
+  });
+
+  it('surfaces typed upload errors on auth failure, CRC32 mismatch and non-zero complete code', async () => {
+    const credentials: LarkAvatarCredentials = {
+      region: 'feishu',
+      cookies: { session: 'expired-cookie' },
+      savedAt: 0,
+      deviceId: 'local-device',
+      appKey: 'app-key',
+      userId: 'user-1',
+      csrfToken: 'csrf',
+      webAppId: '161471'
+    };
+
+    const authFail = (async () => new Response('unauthorized', { status: 401 })) as unknown as typeof fetch;
+    await expect(new LarkProtocolClient({ credentials, fetcher: authFail }).uploadImage({
+      bytes: Uint8Array.from([1, 2, 3]),
+      fileName: 'a.png',
+      mimeType: 'image/png'
+    })).rejects.toMatchObject({ code: 'LARK_MEDIA_UPLOAD_AUTH' });
+
+    const badKey = (async () => new Response(encodePutFileResponse(''), { status: 200 })) as unknown as typeof fetch;
+    await expect(new LarkProtocolClient({ credentials, fetcher: badKey }).uploadImage({
+      bytes: Uint8Array.from([1, 2, 3]),
+      fileName: 'a.png',
+      mimeType: 'image/png'
+    })).rejects.toMatchObject({ code: 'LARK_MEDIA_UPLOAD_INVALID_RESPONSE' });
+
+    const crcMismatch = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/upload/create') {
+        return new Response(encodeCreateFileUploadResponse({ uploadId: 'file_v3_crc' }), { status: 200 });
+      }
+      return new Response(encodeUploadFilePartResponse({ partId: 1, crc32: 12345 }), { status: 200 });
+    }) as unknown as typeof fetch;
+    await expect(new LarkProtocolClient({ credentials, fetcher: crcMismatch }).uploadFile({
+      bytes: Uint8Array.from([1, 2, 3, 4]),
+      fileName: 'a.txt',
+      mimeType: 'text/plain'
+    })).rejects.toMatchObject({ code: 'LARK_MEDIA_UPLOAD_CHECKSUM_MISMATCH' });
+
+    const completeFail = (async (input: RequestInfo | URL) => {
+      const url = new URL(String(input));
+      if (url.pathname === '/upload/create') {
+        return new Response(encodeCreateFileUploadResponse({ uploadId: 'file_v3_swift', isSwifted: true }), { status: 200 });
+      }
+      return new Response(encodeCompleteFileUploadResponse({ code: 2 }), { status: 200 });
+    }) as unknown as typeof fetch;
+    await expect(new LarkProtocolClient({ credentials, fetcher: completeFail }).uploadFile({
+      bytes: Uint8Array.from([1, 2, 3, 4]),
+      fileName: 'a.txt',
+      mimeType: 'text/plain'
+    })).rejects.toMatchObject({ code: 'LARK_MEDIA_UPLOAD_COMPLETE_FAILED' });
+  });
+
+  it('sends IMAGE and FILE messages via CMD_PUT_MESSAGE and rejects negative/empty message IDs', async () => {
+    const credentials: LarkAvatarCredentials = {
+      region: 'feishu',
+      cookies: { session: 'session-1' },
+      savedAt: 0,
+      deviceId: 'local-device',
+      appKey: 'app-key',
+      userId: 'user-1',
+      csrfToken: 'csrf',
+      webAppId: '161471'
+    };
+    const putMsgRespType = protoRoot.lookupType('lark.messages.PutMessageResponse');
+    const putMsgReqType = protoRoot.lookupType('lark.messages.PutMessageRequest');
+    const capturedReqs: Array<Record<string, unknown>> = [];
+    const replyIds = ['7300001', '7300002', '-1'];
+    const fetcher = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const packet = decodePacket(Buffer.from(init?.body as Uint8Array));
+      expect(packet.cmd).toBe(5);
+      capturedReqs.push(putMsgReqType.toObject(putMsgReqType.decode(packet.payload!), {
+        longs: String,
+        enums: Number,
+        defaults: false
+      }) as Record<string, unknown>);
+      const nextId = replyIds.shift() ?? '';
+      const payload = Buffer.from(putMsgRespType.encode(putMsgRespType.fromObject({ message: { id: nextId } })).finish());
+      return new Response(encodePacket({ payloadType: 1, cmd: 5, payload }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const client = new LarkProtocolClient({ credentials, fetcher });
+    await expect(client.sendImage({
+      chatId: '900001',
+      imageKey: 'img_v3_1',
+      rootId: '555',
+      quote: true
+    })).resolves.toEqual({ messageId: '7300001' });
+
+    await expect(client.sendFile({
+      chatId: '900001',
+      fileKey: 'file_v3_1',
+      fileName: 'report.pdf',
+      fileSize: 2048,
+      fileMime: 'application/pdf',
+      rootId: '555'
+    })).resolves.toEqual({ messageId: '7300002' });
+
+    await expect(client.sendImage({ chatId: '900001', imageKey: 'img_v3_fail' }))
+      .rejects.toMatchObject({ code: 'LARK_SEND_REJECTED' });
+
+    expect(capturedReqs[0]).toMatchObject({
+      type: 5,
+      chatId: '900001',
+      rootId: '555',
+      content: { imageKey: 'img_v3_1', cryptoToken: 'img_v3_1' }
+    });
+    expect(capturedReqs[1]).toMatchObject({
+      type: 3,
+      chatId: '900001',
+      rootId: '555',
+      isReplyInThread: true,
+      content: { fileKey: 'file_v3_1', fileName: 'report.pdf', fileSize: '2048', fileMime: 'application/pdf' }
+    });
   });
 });

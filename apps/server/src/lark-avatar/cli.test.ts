@@ -67,6 +67,54 @@ describe('lark avatar send CLI', () => {
       rootId: 555,
       mentions: [{ userId: 42, name: '张三' }]
     })).toBe('已发送 om_sent\n群：900001\n回复：555\n提及：@张三（42）\n');
+
+    expect(formatLarkAvatarSendResult({
+      messageId: 'om_img_1',
+      chatId: '900001',
+      rootId: null,
+      mentions: [],
+      attachments: [
+        { kind: 'image', fileName: 'chart.png', key: 'img_v3_1', messageId: 'om_img_1' },
+        { kind: 'file', fileName: 'report.pdf', key: 'file_v3_1', messageId: 'om_file_1' }
+      ]
+    })).toBe('已发送 om_img_1\n群：900001\n附件：图片 chart.png（key=img_v3_1，msg=om_img_1）、文件 report.pdf（key=file_v3_1，msg=om_file_1）\n');
+  });
+
+  it('builds image-only, file-only and mixed media requests while resolving relative local paths', () => {
+    expect(buildLarkAvatarSendInput({
+      chat: '发布群',
+      image: ['./chart.png', 'https://example.com/a.png', 'data:image/png;base64,iVBORw==', 'img_v3_existing_key'],
+      file: ['./report.pdf', 'https://example.com/logs.zip']
+    }, undefined, '/work/repo')).toEqual({
+      chat: '发布群',
+      images: [
+        '/work/repo/chart.png',
+        'https://example.com/a.png',
+        'data:image/png;base64,iVBORw==',
+        'img_v3_existing_key'
+      ],
+      files: [
+        '/work/repo/report.pdf',
+        'https://example.com/logs.zip'
+      ]
+    });
+
+    expect(buildLarkAvatarSendInput({
+      chat: '900001',
+      text: '结果如下：<img src="./chart.png"/>',
+      replyTo: 'om_1',
+      inThread: true
+    }, undefined, '/work/repo')).toEqual({
+      chat: '900001',
+      text: '结果如下：<img src="./chart.png"/>',
+      cwd: '/work/repo',
+      replyTo: 'om_1',
+      inThread: true
+    });
+
+    expect(() => buildLarkAvatarSendInput({ chat: '900001', image: ['   '] })).toThrow(/--image 不能为空/);
+    expect(() => buildLarkAvatarSendInput({ chat: '900001', file: [''] })).toThrow(/--file 不能为空/);
+    expect(() => buildLarkAvatarSendInput({ chat: '900001', image: ['./a.png'], at: ['张三'] })).toThrow(/--at 需要同时提供/);
   });
 
   it('builds fake reaction input and validates the operator type', () => {
