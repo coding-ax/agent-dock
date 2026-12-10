@@ -14,6 +14,7 @@ export * from './rich-markdown.js';
 export * from './i18n/index.js';
 export * from './execution-engine.js';
 export * from './routing-policy.js';
+export * from './cwd-routing.js';
 export * from './agent-env.js';
 export * from './agent-extra-models.js';
 import type { BoardRepository } from './boards.js';

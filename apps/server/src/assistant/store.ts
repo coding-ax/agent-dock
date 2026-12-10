@@ -18,7 +18,7 @@ export const ASSISTANT_SCHEMA = `
     id TEXT PRIMARY KEY, title TEXT NOT NULL, stage_title TEXT, notes TEXT NOT NULL DEFAULT '',
     done_when TEXT NOT NULL DEFAULT '[]', expect_minutes INTEGER,
     state TEXT NOT NULL, round INTEGER NOT NULL DEFAULT 0,
-    session_id TEXT, agent_id TEXT, cwd TEXT, model TEXT, reasoning_effort TEXT, route_id TEXT,
+    session_id TEXT, agent_id TEXT, cwd TEXT, inherit_cwd INTEGER NOT NULL DEFAULT 0, model TEXT, reasoning_effort TEXT, route_id TEXT,
     plan INTEGER NOT NULL DEFAULT 0, adopted INTEGER NOT NULL DEFAULT 0, adopted_at TEXT, outcome TEXT,
     stop_count INTEGER NOT NULL DEFAULT 0, last_stop_reason TEXT, last_stopped_at TEXT, last_resumed_at TEXT, resumed_stop_count INTEGER,
     started_at TEXT, run_started_at TEXT, completed_at TEXT, active_ms INTEGER,
@@ -98,7 +98,7 @@ const parseJson = <T>(value: string | null | undefined, fallback: T): T => {
 
 type TaskRow = {
   id: string; title: string; stage_title?: string | null; notes: string; done_when: string; expect_minutes: number | null;
-  state: string; round: number; session_id: string | null; agent_id: string | null; cwd: string | null;
+  state: string; round: number; session_id: string | null; agent_id: string | null; cwd: string | null; inherit_cwd?: number | null;
   model: string | null; reasoning_effort: string | null; route_id?: string | null;
   plan: number; adopted?: number | null; adopted_at?: string | null; outcome: string | null; created_at: string; updated_at: string; closed_at: string | null;
   started_at?: string | null; run_started_at?: string | null; completed_at?: string | null; active_ms?: number | null;
@@ -148,6 +148,7 @@ const taskFromRow = (row: TaskRow): AssistantTask => {
     ...(row.session_id ? { sessionId: row.session_id } : {}),
     ...(row.agent_id ? { agentId: row.agent_id } : {}),
     ...(row.cwd ? { cwd: row.cwd } : {}),
+    ...(row.inherit_cwd === 1 ? { inheritCwd: true } : {}),
     ...(row.model ? { model: row.model } : {}),
     ...(row.reasoning_effort ? { reasoningEffort: row.reasoning_effort } : {}),
     ...(row.route_id ? { routeId: row.route_id } : {}),
@@ -261,6 +262,8 @@ export class AssistantStore {
     if (!columns.has('external_ref')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN external_ref TEXT');
     // Issue #69：记录侧边任务命中的模型路由 profile ID（可空增量列，老库幂等兼容）。
     if (!columns.has('route_id')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN route_id TEXT');
+    // Issue #74：记录计划卡是否显式要求继承主会话工作目录（--inherit-cwd；增量列，老库幂等兼容）。
+    if (!columns.has('inherit_cwd')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN inherit_cwd INTEGER NOT NULL DEFAULT 0');
     // lark_reply 草稿要记住 chat/replyTo/inThread/at：旧库补一列 JSON，github 草稿不受影响。
     const draftColumns = new Set((this.sqlite.prepare('PRAGMA table_info(assistant_drafts)').all() as Array<{ name: string }>).map(column => column.name));
     if (!draftColumns.has('payload')) this.sqlite.exec('ALTER TABLE assistant_drafts ADD COLUMN payload TEXT');
@@ -309,7 +312,7 @@ export class AssistantStore {
 
   createTask(input: {
     title: string; notes?: string; doneWhen?: string[]; expectMinutes?: number;
-    state?: AssistantTaskState; sessionId?: string; agentId?: string; cwd?: string;
+    state?: AssistantTaskState; sessionId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean;
     model?: string; reasoningEffort?: string; routeId?: string; plan?: boolean; adopted?: boolean; adoptedAt?: string;
   }): AssistantTask {
     const stamp = now();
@@ -322,6 +325,7 @@ export class AssistantStore {
       ...(input.sessionId ? { sessionId: input.sessionId } : {}),
       ...(input.agentId ? { agentId: input.agentId } : {}),
       ...(input.cwd ? { cwd: input.cwd } : {}),
+      ...(input.inheritCwd ? { inheritCwd: true } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
       ...(input.routeId ? { routeId: input.routeId } : {}),
@@ -339,12 +343,12 @@ export class AssistantStore {
     task.updatedAt = now();
     const supersededByTaskId = task.supersededBy?.kind === 'task' ? (task.supersededBy.id ?? null) : null;
     this.sqlite.prepare(`INSERT INTO assistant_tasks
-      (id, title, stage_title, notes, done_when, expect_minutes, state, round, session_id, agent_id, cwd, model, reasoning_effort, route_id, plan, adopted, adopted_at, outcome,
+      (id, title, stage_title, notes, done_when, expect_minutes, state, round, session_id, agent_id, cwd, inherit_cwd, model, reasoning_effort, route_id, plan, adopted, adopted_at, outcome,
        stop_count, last_stop_reason, last_stopped_at, last_resumed_at, resumed_stop_count,
        started_at, run_started_at, completed_at, active_ms,
        stale_notified_at, superseded_by, superseded_by_task_id, external_ref,
        created_at, updated_at, closed_at)
-      VALUES (@id, @title, @stageTitle, @notes, @doneWhen, @expectMinutes, @state, @round, @sessionId, @agentId, @cwd, @model, @reasoningEffort, @routeId, @plan, @adopted, @adoptedAt, @outcome,
+      VALUES (@id, @title, @stageTitle, @notes, @doneWhen, @expectMinutes, @state, @round, @sessionId, @agentId, @cwd, @inheritCwd, @model, @reasoningEffort, @routeId, @plan, @adopted, @adoptedAt, @outcome,
        @stopCount, @lastStopReason, @lastStoppedAt, @lastResumedAt, @resumedStopCount,
        @startedAt, @runStartedAt, @completedAt, @activeMs,
        @staleNotifiedAt, @supersededBy, @supersededByTaskId, @externalRef,
@@ -352,7 +356,7 @@ export class AssistantStore {
       ON CONFLICT(id) DO UPDATE SET
         title = excluded.title, stage_title = excluded.stage_title, notes = excluded.notes, done_when = excluded.done_when,
         expect_minutes = excluded.expect_minutes, state = excluded.state, round = excluded.round,
-        session_id = excluded.session_id, agent_id = excluded.agent_id, cwd = excluded.cwd,
+        session_id = excluded.session_id, agent_id = excluded.agent_id, cwd = excluded.cwd, inherit_cwd = excluded.inherit_cwd,
         model = excluded.model, reasoning_effort = excluded.reasoning_effort, route_id = excluded.route_id,
         plan = excluded.plan, adopted = excluded.adopted, adopted_at = excluded.adopted_at, outcome = excluded.outcome,
         stop_count = excluded.stop_count, last_stop_reason = excluded.last_stop_reason,
@@ -368,7 +372,7 @@ export class AssistantStore {
         closed_at = excluded.closed_at`).run({
       id: task.id, title: task.title, stageTitle: task.stageTitle ?? null, notes: task.notes, doneWhen: JSON.stringify(task.doneWhen),
       expectMinutes: task.expectMinutes ?? null, state: task.state, round: task.round,
-      sessionId: task.sessionId ?? null, agentId: task.agentId ?? null, cwd: task.cwd ?? null,
+      sessionId: task.sessionId ?? null, agentId: task.agentId ?? null, cwd: task.cwd ?? null, inheritCwd: task.inheritCwd ? 1 : 0,
       model: task.model ?? null, reasoningEffort: task.reasoningEffort ?? null, routeId: task.routeId ?? null,
       plan: task.plan ? 1 : 0, adopted: task.adopted ? 1 : 0, adoptedAt: task.adoptedAt ?? null, outcome: task.outcome ?? null,
       stopCount: task.stopCount ?? 0, lastStopReason: task.lastStopReason ?? null,

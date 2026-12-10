@@ -1,28 +1,40 @@
 import { spawn, execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import {
   ASSISTANT_REPLY_ORIGIN,
+  assistantCwdPolicyInputSchema,
   assistantRoutingPolicyInputSchema,
+  CWD_POLICY_RESET_NOTICE,
+  DEFAULT_CWD_POLICY,
   DEFAULT_ROUTING_POLICY,
   getEnabledRoutes,
+  isCwdPolicyCustomized,
   isRoutingPolicyActive,
+  normalizeCwdPolicy,
   normalizeRoutingPolicy,
   now,
+  parseStoredCwdPolicy,
   parseStoredRoutingPolicy,
   pickFinalAssistantText,
+  renderCwdPolicyPrompt,
+  renderCwdPolicyReminder,
   renderRoutingPolicyPrompt,
   renderRoutingPolicyReminder,
   ROUTING_POLICY_DISABLED_NOTICE,
   RuntimeError,
   type AgentConfig,
   type AgentEvent,
+  type AssistantCwdPolicy,
+  type AssistantCwdPolicyState,
   type AssistantRoutingPolicy,
   type AssistantRoutingPolicyState,
   type RepositoryBundle,
   type Session,
-  type SessionInterruptIntent
+  type SessionInterruptIntent,
+  type TaskCwdMismatchWarning
 } from '@agent-dock/agent-dock-shared';
 import { resolveLoginShell } from '../terminal-manager.js';
 import { OutputPluginService } from '../output-plugins/service.js';
@@ -57,6 +69,16 @@ import {
   type ResolvedTaskConfig,
   type ResolveTaskConfigInput
 } from './routing-policy.js';
+import {
+  CWD_POLICY_ACTIVE_HASH_PREFIX,
+  CWD_POLICY_HASH_KEY,
+  CWD_POLICY_KEY,
+  CWD_POLICY_RESET_SENTINEL,
+  detectTaskCwdMismatch,
+  inspectCwdPolicyWarnings,
+  resolveEffectiveDefaultSideTaskCwd,
+  resolveSideTaskCwd
+} from './cwd-routing.js';
 import { LarkAvatarResolutionError, larkAvatarResolutionHttpStatus } from '../lark-avatar/id-resolution.js';
 import { expandHomePath, validateCwd } from './cwd.js';
 import {
@@ -227,8 +249,10 @@ export interface StartTaskInput {
   profileId?: string;
   /** 不传时继承主会话的 Agent；主会话是 Codex 就派 Codex，是 Claude 就派 Claude。 */
   agentId?: string;
-  /** 不传时继承主会话的工作目录，避免侧边会话落在 daemon 的默认目录里。 */
+  /** 侧边会话工作目录；不传时走独立默认侧边目录（默认 ~），不再静默继承主会话目录。 */
   cwd?: string;
+  /** 显式 opt-in 继承主会话的工作目录（与 `cwd` 互斥）。 */
+  inheritCwd?: boolean;
   model?: string;
   reasoningEffort?: string;
 }
@@ -502,6 +526,7 @@ export class AssistantService {
     this.mainSessionIdValue = sessionId;
     this.snapshotFull = true;
     this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+    this.store.deleteSetting(CWD_POLICY_HASH_KEY);
     await this.refreshMainSystemPrompt();
     if (options.lineage !== false) await this.lifecycle.ensureCat();
     return (await this.repos.sessions.get(sessionId)) ?? session;
@@ -537,6 +562,7 @@ export class AssistantService {
     this.mainSessionIdValue = undefined;
     this.snapshotFull = true;
     this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+    this.store.deleteSetting(CWD_POLICY_HASH_KEY);
     // 解除主会话 = 小猫离开：下次认领是一只新的小猫，名字重新起。
     this.store.deleteSetting(COMPANION_KEY);
   }
@@ -718,6 +744,131 @@ export class AssistantService {
     return '';
   }
 
+  // ---- 侧边任务默认目录与目录路由策略（Issue #74）----
+
+  private readCwdPolicy(): { configured: boolean; policy: AssistantCwdPolicy } {
+    return parseStoredCwdPolicy(this.store.getSetting(CWD_POLICY_KEY));
+  }
+
+  /** 读取当前侧边任务目录路由策略、有效默认目录、实时注入预览与目录健康告警。 */
+  async getCwdPolicy(): Promise<AssistantCwdPolicyState> {
+    const { configured, policy } = this.readCwdPolicy();
+    const main = await this.getMainSession();
+    const homeDirectory = homedir();
+    const effectiveDefaultCwd = resolveEffectiveDefaultSideTaskCwd(policy, {
+      mainCwd: main?.cwd,
+      homeDir: homeDirectory
+    });
+    const warnings = inspectCwdPolicyWarnings(policy, {
+      mainCwd: main?.cwd,
+      homeDir: homeDirectory
+    });
+    const renderedPrompt = renderCwdPolicyPrompt(policy, {
+      effectiveDefaultCwd,
+      homeDirectory
+    });
+    return { configured, policy, effectiveDefaultCwd, homeDirectory, renderedPrompt, warnings };
+  }
+
+  /**
+   * 校验并保存侧边任务默认目录与目录路由策略。
+   * 保存后同步更新 `assistant.cwd_policy.hash`：
+   * - 策略已自定义（非纯默认 home）：清空 hash，主会话下一轮立即热注入 `<agentdock-directory-routing>`；
+   * - 策略切回内置默认 home（无启用工作区与补充说明）：保留一次性重置标记，下一轮通知主会话恢复默认后停止注入。
+   */
+  async saveCwdPolicy(input: unknown): Promise<AssistantCwdPolicyState> {
+    const parsed = assistantCwdPolicyInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RuntimeError(
+        'INVALID_CWD_POLICY',
+        `侧边任务目录路由策略配置不合法：${parsed.error.issues.map(issue => `${issue.path.join('.') || 'body'} ${issue.message}`).join('；')}`,
+        400
+      );
+    }
+    const normalized: AssistantCwdPolicy = {
+      ...normalizeCwdPolicy(parsed.data),
+      updatedAt: now()
+    };
+    if (normalized.defaultCwdMode === 'custom' && normalized.defaultSideTaskCwd) {
+      validateCwd(normalized.defaultSideTaskCwd);
+    }
+    this.store.setSetting(CWD_POLICY_KEY, JSON.stringify(normalized));
+    const previousHash = this.store.getSetting(CWD_POLICY_HASH_KEY);
+    if (isCwdPolicyCustomized(normalized)) {
+      this.store.deleteSetting(CWD_POLICY_HASH_KEY);
+    } else if (previousHash?.startsWith(CWD_POLICY_ACTIVE_HASH_PREFIX) || previousHash === CWD_POLICY_RESET_SENTINEL) {
+      this.store.setSetting(CWD_POLICY_HASH_KEY, CWD_POLICY_RESET_SENTINEL);
+    } else {
+      this.store.deleteSetting(CWD_POLICY_HASH_KEY);
+    }
+    return this.getCwdPolicy();
+  }
+
+  /** 重置为内置默认目录策略（中性主目录 `~`、开启路径错配提醒、清空自定义工作区）。 */
+  async resetCwdPolicy(): Promise<AssistantCwdPolicyState> {
+    this.store.deleteSetting(CWD_POLICY_KEY);
+    const previousHash = this.store.getSetting(CWD_POLICY_HASH_KEY);
+    if (previousHash?.startsWith(CWD_POLICY_ACTIVE_HASH_PREFIX) || previousHash === CWD_POLICY_RESET_SENTINEL) {
+      this.store.setSetting(CWD_POLICY_HASH_KEY, CWD_POLICY_RESET_SENTINEL);
+    } else {
+      this.store.deleteSetting(CWD_POLICY_HASH_KEY);
+    }
+    const homeDirectory = homedir();
+    return {
+      configured: false,
+      policy: { ...DEFAULT_CWD_POLICY, workspaces: [] },
+      effectiveDefaultCwd: homeDirectory,
+      homeDirectory,
+      renderedPrompt: '',
+      warnings: []
+    };
+  }
+
+  private composeCwdPolicyBlock(
+    policy: AssistantCwdPolicy,
+    effectiveDefaultCwd: string,
+    homeDirectory: string,
+    forceFull: boolean
+  ): string {
+    const previousState = this.store.getSetting(CWD_POLICY_HASH_KEY);
+    if (isCwdPolicyCustomized(policy)) {
+      const rendered = renderCwdPolicyPrompt(policy, { effectiveDefaultCwd, homeDirectory });
+      const nextState = `${CWD_POLICY_ACTIVE_HASH_PREFIX}${hash(rendered)}`;
+      if (!forceFull && previousState === nextState) {
+        return '';
+      }
+      this.store.setSetting(CWD_POLICY_HASH_KEY, nextState);
+      return rendered;
+    }
+    if (previousState === CWD_POLICY_RESET_SENTINEL || previousState?.startsWith(CWD_POLICY_ACTIVE_HASH_PREFIX)) {
+      this.store.deleteSetting(CWD_POLICY_HASH_KEY);
+      return CWD_POLICY_RESET_NOTICE;
+    }
+    return '';
+  }
+
+  /** 检测任务标题/说明与目标工作目录是否存在明显路径/工作区错配（非阻塞提醒）。 */
+  async inspectTaskCwdMismatch(input: {
+    title: string;
+    notes?: string;
+    cwd?: string;
+  }): Promise<TaskCwdMismatchWarning | undefined> {
+    const { policy } = this.readCwdPolicy();
+    if (!policy.warnOnPathMismatch || !input.cwd?.trim()) return undefined;
+    const listProjects = (this.repos as { projects?: { list?: () => Promise<Array<{ name: string; cwd: string }>> } }).projects?.list;
+    const knownProjects = typeof listProjects === 'function'
+      ? await listProjects.call(this.repos.projects).catch(() => [])
+      : [];
+    return detectTaskCwdMismatch({
+      title: input.title,
+      notes: input.notes,
+      targetCwd: input.cwd,
+      policy,
+      knownProjects,
+      homeDir: homedir()
+    });
+  }
+
   /**
    * 主会话每一轮开头的状态快照。只对主会话生效；没有变化时整块省略。
    * 快照是「事实」，督办信号是「提醒」：即使信号漏了，主会话下一轮也能看到状态。
@@ -739,6 +890,13 @@ export class AssistantService {
       : '';
     const { policy: routingPolicy } = this.readRoutingPolicy();
     const routingBlock = this.composeRoutingPolicyBlock(routingPolicy, fullSnapshot);
+    const { policy: cwdPolicy } = this.readCwdPolicy();
+    const homeDirectory = homedir();
+    const effectiveDefaultCwd = resolveEffectiveDefaultSideTaskCwd(cwdPolicy, {
+      mainCwd: session.cwd,
+      homeDir: homeDirectory
+    });
+    const cwdBlock = this.composeCwdPolicyBlock(cwdPolicy, effectiveDefaultCwd, homeDirectory, fullSnapshot);
     // 主会话最容易犯的错是「说能派活，却自己用 Bash 干」。在用户消息前加一条
     // 按意图触发的硬约束，比只在 system prompt 里写「尽量派活」可靠。
     // origin 是可靠判据：文本可能被飞书工具说明、定时任务说明等层反复加前缀，
@@ -748,8 +906,12 @@ export class AssistantService {
     // 用户工作区的 Agent hook，先把意图约束放在离用户消息最近的位置。
     const directive = origin && SYSTEM_TURN_ORIGINS.has(origin)
       ? ''
-      : buildSuperagentDirective(prompt, isRoutingPolicyActive(routingPolicy) ? routingPolicy : undefined);
-    const prefix = [context, routingBlock, directive].filter(Boolean).join('\n\n');
+      : buildSuperagentDirective(
+        prompt,
+        isRoutingPolicyActive(routingPolicy) ? routingPolicy : undefined,
+        { policy: cwdPolicy, effectiveDefaultCwd, homeDirectory }
+      );
+    const prefix = [context, routingBlock, cwdBlock, directive].filter(Boolean).join('\n\n');
     return prefix ? `${prefix}\n\n${prompt}` : prompt;
   }
 
@@ -1046,11 +1208,13 @@ export class AssistantService {
    */
   async resolveTaskConfig(main: Session | undefined, input: ResolveTaskConfigInput): Promise<ResolvedTaskConfig> {
     const { policy } = this.readRoutingPolicy();
+    const { policy: cwdPolicy } = this.readCwdPolicy();
     const needsCatalog = Boolean(input.profileId?.trim())
       || (isRoutingPolicyActive(policy) && policy.fallbackMode === 'default_route' && !input.agentId && !input.model && !input.reasoningEffort);
     const agents = needsCatalog ? await this.listRuntimeAgents(true) : undefined;
     return resolveRoutedTaskConfig({
       policy,
+      cwdPolicy,
       main,
       defaultAgentId: this.defaultAgentId(),
       input,
@@ -1260,12 +1424,21 @@ export class AssistantService {
     const mainId = this.requireMain();
     const stopped = this.findStoppedTask(input.title);
     if (stopped) throw this.stoppedTaskError(stopped);
+    if (input.cwd?.trim() && input.inheritCwd === true) {
+      throw new RuntimeError('INVALID_TASK_CWD', '不能同时指定 --cwd 和 --inherit-cwd，请二选一。', 400);
+    }
     const main = await this.repos.sessions.get(mainId);
     // 显式 --cwd 只在这里校验一次：不存在/不是目录/不可读直接 400，
     // 不要先建一个 running 事项再让 Agent 在错误目录里失败。
     const explicitCwd = validateCwd(input.cwd);
-    // 按 4 级路由优先级解析执行配置（显式覆盖 > --profile > 默认路由 > 继承主会话）。
-    const { agentId, cwd, model, reasoningEffort, routeId } = await this.resolveTaskConfig(main, { ...input, cwd: explicitCwd });
+    // 按 4 级路由优先级解析执行配置；工作目录走独立默认侧边目录（或显式 --cwd / --inherit-cwd）。
+    const { agentId, cwd, model, reasoningEffort, routeId } = await this.resolveTaskConfig(main, {
+      ...input,
+      cwd: explicitCwd,
+      ...(input.inheritCwd === true ? { inheritCwd: true } : {})
+    });
+    const mismatch = await this.inspectTaskCwdMismatch({ title: input.title, notes: input.notes, cwd });
+    if (mismatch) this.log.warn(mismatch.message);
     const session = await this.runtime.start({
       agentId,
       ...(cwd ? { cwd } : {}),
@@ -1305,6 +1478,9 @@ export class AssistantService {
 
   planTask(input: PlanTaskInput): AssistantTask {
     this.requireMain();
+    if (input.cwd?.trim() && input.inheritCwd === true) {
+      throw new RuntimeError('INVALID_TASK_CWD', '不能同时指定 --cwd 和 --inherit-cwd，请二选一。', 400);
+    }
     const cwd = validateCwd(input.cwd);
     const { policy } = this.readRoutingPolicy();
     const plannedRouting = resolvePlannedTaskRouting(policy, input);
@@ -1316,6 +1492,7 @@ export class AssistantService {
       state: 'review',
       ...(plannedRouting.agentId ? { agentId: plannedRouting.agentId } : {}),
       ...(cwd ? { cwd } : {}),
+      ...(input.inheritCwd === true ? { inheritCwd: true } : {}),
       ...(plannedRouting.model ? { model: plannedRouting.model } : {}),
       ...(plannedRouting.reasoningEffort ? { reasoningEffort: plannedRouting.reasoningEffort } : {}),
       ...(plannedRouting.routeId ? { routeId: plannedRouting.routeId } : {}),
@@ -1328,17 +1505,30 @@ export class AssistantService {
 
   async startPlannedTask(
     id: string,
-    overrides: { profileId?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string } = {}
+    overrides: { profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string } = {}
   ): Promise<AssistantTask> {
     const task = this.store.getTask(id);
     if (!task) throw new Error(`事项不存在：${id}`);
     if (!task.plan) throw new Error('这个事项不是计划卡');
     if (task.state === 'closed') throw new Error('事项已关闭');
     if (isUserStopped(task)) throw this.stoppedTaskError(task);
+    if (overrides.cwd?.trim() && overrides.inheritCwd === true) {
+      throw new RuntimeError('INVALID_TASK_CWD', '不能同时指定 --cwd 和 --inherit-cwd，请二选一。', 400);
+    }
     const mainId = this.requireMain();
     const main = await this.repos.sessions.get(mainId);
-    // 计划卡里的目录也可能在建卡后消失；开工前再校验一次。显式覆盖优先。
-    const explicitCwd = validateCwd(overrides.cwd ?? task.cwd);
+    // 计划卡里的目录也可能在建卡后消失；开工前再校验一次。显式覆盖（--cwd 或 --inherit-cwd）优先于计划卡记录。
+    let explicitCwd: string | undefined;
+    let inheritCwd: boolean | undefined;
+    if (overrides.cwd?.trim()) {
+      explicitCwd = validateCwd(overrides.cwd);
+    } else if (overrides.inheritCwd === true) {
+      inheritCwd = true;
+    } else if (task.cwd?.trim()) {
+      explicitCwd = validateCwd(task.cwd);
+    } else if (task.inheritCwd === true) {
+      inheritCwd = true;
+    }
     const explicitProfile = overrides.profileId?.trim() || undefined;
     const explicitAgent = overrides.agentId?.trim() || undefined;
     const explicitModel = overrides.model?.trim() || undefined;
@@ -1350,6 +1540,7 @@ export class AssistantService {
         profileId: explicitProfile,
         ...(explicitAgent ? { agentId: explicitAgent } : {}),
         ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(inheritCwd ? { inheritCwd: true } : {}),
         ...(explicitModel ? { model: explicitModel } : {}),
         ...(explicitEffort ? { reasoningEffort: explicitEffort } : {})
       });
@@ -1358,12 +1549,21 @@ export class AssistantService {
       resolved = await this.resolveTaskConfig(main, {
         agentId: explicitAgent,
         ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(inheritCwd ? { inheritCwd: true } : {}),
         ...(explicitModel ?? (sameAsPlan ? task.model : undefined) ? { model: explicitModel ?? (sameAsPlan ? task.model : undefined) } : {}),
         ...(explicitEffort ?? (sameAsPlan ? task.reasoningEffort : undefined) ? { reasoningEffort: explicitEffort ?? (sameAsPlan ? task.reasoningEffort : undefined) } : {})
       });
       if (sameAsPlan && task.routeId) resolved.routeId = task.routeId;
     } else if (task.routeId && task.agentId) {
       const agents = await this.listRuntimeAgents(true);
+      const { policy: cwdPolicy } = this.readCwdPolicy();
+      const resolvedCwd = resolveSideTaskCwd({
+        policy: cwdPolicy,
+        mainCwd: main?.cwd,
+        explicitCwd,
+        inheritCwd,
+        onWarning: message => this.log.warn(message)
+      });
       resolved = degradePlannedRoutedTask({
         routeId: task.routeId,
         agentId: task.agentId,
@@ -1371,7 +1571,7 @@ export class AssistantService {
         ...(task.reasoningEffort ? { reasoningEffort: task.reasoningEffort } : {}),
         ...(explicitModel ? { explicitModel } : {}),
         ...(explicitEffort ? { explicitEffort } : {}),
-        ...(explicitCwd ?? main?.cwd ? { cwd: explicitCwd ?? main?.cwd } : {}),
+        cwd: resolvedCwd.cwd,
         main,
         defaultAgentId: this.defaultAgentId(),
         agents,
@@ -1382,12 +1582,15 @@ export class AssistantService {
       resolved = await this.resolveTaskConfig(main, {
         ...(task.agentId ? { agentId: task.agentId } : {}),
         ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(inheritCwd ? { inheritCwd: true } : {}),
         ...(explicitModel ?? task.model ? { model: explicitModel ?? task.model } : {}),
         ...(explicitEffort ?? task.reasoningEffort ? { reasoningEffort: explicitEffort ?? task.reasoningEffort } : {})
       });
     }
 
     const { agentId, cwd, model, reasoningEffort, routeId } = resolved;
+    const mismatch = await this.inspectTaskCwdMismatch({ title: task.title, notes: task.notes, cwd });
+    if (mismatch) this.log.warn(mismatch.message);
     const session = await this.runtime.start({
       agentId,
       ...(cwd ? { cwd } : {}),
@@ -1399,6 +1602,8 @@ export class AssistantService {
     task.sessionId = session.id;
     task.agentId = agentId;
     task.cwd = cwd;
+    if (explicitCwd) task.inheritCwd = undefined;
+    else if (inheritCwd) task.inheritCwd = true;
     task.model = model;
     task.reasoningEffort = reasoningEffort;
     task.routeId = routeId;
@@ -1886,9 +2091,11 @@ export class AssistantService {
     let session = task.sessionId ? await this.repos.sessions.get(task.sessionId) : undefined;
     if (!session || session.archivedAt) {
       const main = await this.repos.sessions.get(mainId);
+      const existingCwd = validateCwd(task.cwd);
       const { agentId, cwd, model, reasoningEffort } = await this.resolveTaskConfig(main, {
         ...(task.agentId ? { agentId: task.agentId } : {}),
-        ...(validateCwd(task.cwd) ? { cwd: validateCwd(task.cwd) } : {}),
+        ...(existingCwd ? { cwd: existingCwd } : {}),
+        ...(!existingCwd && task.inheritCwd ? { inheritCwd: true } : {}),
         ...(task.model ? { model: task.model } : {}),
         ...(task.reasoningEffort ? { reasoningEffort: task.reasoningEffort } : {})
       });
@@ -2222,8 +2429,8 @@ export function buildMainSystemPrompt(): string {
     '- 拿不准是不是延续已有事项时，先 `agent-dock task list` 列出候选问用户；确认是新事才默认派活。派错了可以取消，自己动手会破坏主会话的边界。',
     '',
     '【编排命令速查】',
-    '- 派活：`agent-dock task start --title "..." --notes "背景/范围/禁止事项" --done-when "可验证证据"`；需要换 Agent、工作区、模型、思考深度时加 `--agent`、`--cwd`、`--model`、`--reasoning-effort`。',
-    '- 计划：`agent-dock task plan --title "..." --notes "..." --done-when "..."`；只登记计划卡，等用户确认后再用 `agent-dock task start <计划ID>` 开工。',
+    '- 派活：`agent-dock task start --title "..." --notes "背景/范围/禁止事项" --done-when "可验证证据"`；按任务归属选 `--cwd <绝对路径>`（不传走独立中性默认目录，不再静默继承主会话目录；确需沿用主会话目录时传 `--inherit-cwd`），需要换 Agent、模型、思考深度时加 `--profile` / `--agent` / `--model` / `--reasoning-effort`。',
+    '- 计划：`agent-dock task plan --title "..." --notes "..." --done-when "..." [--cwd <绝对路径> | --inherit-cwd]`；只登记计划卡，等用户确认后再用 `agent-dock task start <计划ID>` 开工。',
     '- 看板：`agent-dock task list` 看所有事项；`agent-dock task show <任务ID>` 看单个事项的 done-when、证据和验收记录。',
     '- 看板编排：`agent-dock board show` 看看板；`agent-dock board column add/move` 建列/调列序；`agent-dock board card add/move/update --pin --kitten-note "..."` 编排卡片并写批注（整理看板属于编排职责，可直接执行，无需派侧边会话）。',
     '- 主题换肤：`agent-dock theme list` 看主题；用户要求生成自定义配色或把 VS Code 主题插件（`.vsix`/`.json`/`.jsonc`/Marketplace 链接）发进会话时，可用 `agent-dock theme create --name "..." --mode light|dark --tokens \'<json>\' --source ai --apply` 或 `agent-dock theme import-vscode <路径或链接> --apply` 实时生效（换肤属于轻量界面编排，可直接执行或派侧边会话）。',
@@ -2253,8 +2460,9 @@ export function buildMainSystemPrompt(): string {
     '- 可执行请求不要反问，也不要只描述能力；直接派一个范围明确、可验收的侧边会话，把任务 ID 和侧边会话 ID 告诉用户。',
     '- 一条消息可以派多个侧边会话：独立的部分并行派，不要串行等待。',
     '- 每个任务必须写清 `--title`、`--done-when`（可验证的证据）和 `--notes`（背景、范围、禁止事项）。',
-    '- 不传配置时，侧边会话完整继承主会话自己：Agent、模型、思考深度、工作目录。',
-    '- 这些配置都开放给你，由你按任务自由决定，不需要先问用户：`--agent` 换 Agent，`--cwd` 指向任意绝对路径的工作区，`--model` 换模型，`--reasoning-effort` 调思考深度。',
+    '- 不传配置时，侧边会话的 Agent、模型与思考深度按模型路由策略或继承主会话；工作目录与主会话解耦，默认落到独立的默认侧边工作目录（默认中性主目录 `~`，可在设置中配置），不再静默继承主会话所在仓库，避免把无关仓库的 AGENTS.md 带入侧边任务。',
+    '- 目录路由要求：任务明确归属某个代码仓库或项目目录时，务必显式传 `--cwd <绝对路径>`（上下文给了 `<agentdock-directory-routing>` 目录路由表时优先按表选目录）；通用调研、跨仓或无特定仓库归属的任务省略 `--cwd` 走中性默认目录即可；只有在确实要复用主会话当前目录时才显式传 `--inherit-cwd`。',
+    '- 这些配置都开放给你，由你按任务自由决定，不需要先问用户：`--agent` 换 Agent，`--cwd` 指向任意绝对路径的工作区（或 `--inherit-cwd` 显式继承主会话目录），`--model` 换模型，`--reasoning-effort` 调思考深度。',
     '- 派完立即回复用户，不要阻塞等结果。每次派活后的用户可见回复限定 2-3 行：每个事项都必须写任务 ID 与侧边会话 ID，例如「已派活 <任务ID> / <会话ID>：一句话说明」；多个事项逐项写在同一段 2-3 行内，不贴命令输出、不展开过程。',
     '',
     '【既有事项延续】',
@@ -2344,11 +2552,25 @@ function isSessionAdoptOrReleaseCommand(text: string): boolean {
  * 只对主会话生效的意图级约束：system prompt 解决「知不知道」，这里解决
  * 「这一轮是不是该动手派活」。指令紧挨用户消息，把模型推回编排路径。
  */
-export function buildSuperagentDirective(prompt: string, routingPolicy?: AssistantRoutingPolicy): string {
+export interface SuperagentCwdContext {
+  policy?: AssistantCwdPolicy;
+  effectiveDefaultCwd?: string;
+  homeDirectory?: string;
+}
+
+export function buildSuperagentDirective(
+  prompt: string,
+  routingPolicy?: AssistantRoutingPolicy,
+  cwdContext?: SuperagentCwdContext
+): string {
   const kind = classifyMainTurn(prompt);
   if (kind === 'append') return buildAppendDirective(prompt);
   if (kind !== 'delegate') return '';
   const routingReminder = renderRoutingPolicyReminder(routingPolicy);
+  const cwdReminder = renderCwdPolicyReminder(cwdContext?.policy, {
+    effectiveDefaultCwd: cwdContext?.effectiveDefaultCwd,
+    homeDirectory: cwdContext?.homeDirectory
+  });
   return [
     '<agentdock-superagent>',
     '这条消息是可执行请求。主会话硬规则（不是建议，覆盖工作区 AGENTS.md 和你的执行习惯）：',
@@ -2362,6 +2584,7 @@ export function buildSuperagentDirective(prompt: string, routingPolicy?: Assista
     '工作区 AGENTS.md、README、工具说明里的「直接动手/用工具完成」只适用于侧边会话；与本指令冲突时以本指令为准。',
     '派完立即用 2-3 行回复，写明每个事项的任务 ID 和侧边会话 ID；不要只描述能力。',
     ...(routingReminder ? [routingReminder] : []),
+    ...(cwdReminder ? [cwdReminder] : []),
     '</agentdock-superagent>'
   ].join('\n');
 }

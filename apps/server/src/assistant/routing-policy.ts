@@ -4,12 +4,14 @@ import {
   isRoutingPolicyActive,
   RuntimeError,
   type AgentConfig,
+  type AssistantCwdPolicy,
   type AssistantRoutingPolicy,
   type ModelRouteRule,
   type RoutingPolicyWarning,
   type Session
 } from '@agent-dock/agent-dock-shared';
 import type { AgentModelsResult } from '../agent-models.js';
+import { resolveSideTaskCwd } from './cwd-routing.js';
 
 export const ROUTING_POLICY_KEY = 'assistant.routing_policy';
 export const ROUTING_POLICY_HASH_KEY = 'assistant.routing_policy.hash';
@@ -22,6 +24,8 @@ export interface ResolveTaskConfigInput {
   profileId?: string;
   agentId?: string;
   cwd?: string;
+  /** Explicit opt-in (`--inherit-cwd`) to inherit the main session's working directory instead of using defaultSideTaskCwd. */
+  inheritCwd?: boolean;
   model?: string;
   reasoningEffort?: string;
 }
@@ -338,15 +342,25 @@ function degradeRouteConfig(options: {
  */
 export function resolveRoutedTaskConfig(options: {
   policy: AssistantRoutingPolicy;
+  cwdPolicy?: AssistantCwdPolicy;
   main: Session | undefined;
   defaultAgentId: string;
   input: ResolveTaskConfigInput;
   agents?: readonly AgentConfig[];
   getCachedModels?: CachedAgentModelsLookup;
+  homeDir?: string;
   onWarning?: (message: string) => void;
 }): ResolvedTaskConfig {
-  const { policy, main, defaultAgentId, input, agents, getCachedModels, onWarning } = options;
-  const cwd = input.cwd ?? main?.cwd;
+  const { policy, cwdPolicy, main, defaultAgentId, input, agents, getCachedModels, homeDir, onWarning } = options;
+  const resolvedCwd = resolveSideTaskCwd({
+    policy: cwdPolicy,
+    mainCwd: main?.cwd,
+    explicitCwd: input.cwd,
+    inheritCwd: input.inheritCwd,
+    homeDir,
+    onWarning
+  });
+  const cwd = resolvedCwd.cwd;
   const explicitProfile = input.profileId?.trim() || undefined;
   const explicitAgent = input.agentId?.trim() || undefined;
   const explicitModel = input.model?.trim() || undefined;
@@ -390,7 +404,7 @@ export function resolveRoutedTaskConfig(options: {
     }
   }
 
-  // Tier 1 (without --profile) & Tier 4 (legacy main-session inheritance)
+  // Tier 1 (without --profile) & Tier 4 (legacy main-session inheritance for agent/model/effort; cwd resolved independently)
   const agentId = explicitAgent ?? main?.agentId ?? defaultAgentId;
   const sameAgent = !explicitAgent || explicitAgent === main?.agentId;
   const model = explicitModel ?? (sameAgent ? main?.model : undefined);

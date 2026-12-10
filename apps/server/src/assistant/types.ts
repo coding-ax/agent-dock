@@ -47,6 +47,8 @@ export interface AssistantTask {
   sessionId?: string;
   agentId?: string;
   cwd?: string;
+  /** 计划卡登记时显式传入 `--inherit-cwd`，开工时按主会话目录解析（缺省为 false，走独立默认侧边目录）。 */
+  inheritCwd?: boolean;
   /** 派活时选定的模型/思考深度；不填就在开工时继承主会话。 */
   model?: string;
   reasoningEffort?: string;

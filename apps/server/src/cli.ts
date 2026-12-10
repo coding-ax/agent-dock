@@ -47,7 +47,7 @@ import { runScheduleAdd, runScheduleList, runSchedulePause, runScheduleRemove, r
 import { runUsageBreakdown, runUsageQuota, runUsageSession, runUsageSummary } from './usage-cli.js';
 import {
   runDraftCreate, runDraftDiscard, runDraftList, runDraftSend, runMainClear, runMainGet, runMainRestore, runMainSet,
-  runNotify, runRoutingShow, runTaskAdopt, runTaskAnswer, runTaskCancel, runTaskList, runTaskPlan,
+  runNotify, runRoutingCwd, runRoutingShow, runTaskAdopt, runTaskAnswer, runTaskCancel, runTaskList, runTaskPlan,
   runTaskAppend, runTaskRelease, runTaskReport, runTaskReview, runTaskShow, runTaskStart, runTaskUpdate, runWatchAdd, runWatchControl,
   runWatchList, runWatchRemove, runWatchShow
 } from './assistant/cli.js';
@@ -289,6 +289,7 @@ async function main() {
     taskReport: async options => { process.stdout.write(await runTaskReport(options)); },
     taskCancel: async (id, options) => { process.stdout.write(await runTaskCancel(id, options)); },
     routingShow: async options => { process.stdout.write(await runRoutingShow(options)); },
+    routingCwd: async options => { process.stdout.write(await runRoutingCwd(options)); },
     watchAdd: async options => { process.stdout.write(await runWatchAdd(options)); },
     watchList: async options => { process.stdout.write(await runWatchList(options)); },
     watchShow: async (id, options) => { process.stdout.write(await runWatchShow(id, options)); },
