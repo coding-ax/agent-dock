@@ -42,6 +42,7 @@ import {
   computeDefaultSelectionForTurn,
   filterTraceSectionsForExport,
   formatTraceImageFilename,
+  includeActivitiesForSelectedTurns,
   resolveDefaultAnchorTurnId,
   selectOnlyMessageIds,
   toggleMaskedBlockKey,
@@ -266,6 +267,23 @@ export function TraceImageExportDialog({
     }
   };
 
+  const handleTraceDetailChange = (nextDetail: TraceDetailLevel) => {
+    setTraceDetail(nextDetail);
+    setFeedbackError(undefined);
+    if (scope === 'multiple' && nextDetail !== 'messages_only') {
+      setSelectedIds(prev => includeActivitiesForSelectedTurns(selectableItems, prev));
+    }
+  };
+
+  const activeScopeHasActivity = useMemo(() => {
+    if (!hasAnyActivity || scope === 'reply_only') return false;
+    if (scope === 'with_prompt') {
+      return selectableItems.some(item => item.kind === 'activity' && item.turnId === anchorTurnId);
+    }
+    const selectedTurnIds = new Set(selectableItems.filter(item => selectedIds.has(item.id)).map(item => item.turnId));
+    return selectableItems.some(item => item.kind === 'activity' && (selectedIds.has(item.id) || selectedTurnIds.has(item.turnId)));
+  }, [hasAnyActivity, scope, selectableItems, anchorTurnId, selectedIds]);
+
   const handleToggleSelectableItem = (item: SelectableTraceItem) => {
     setSelectedIds(prev => {
       const next = toggleSelectionId(prev, item.id);
@@ -355,7 +373,7 @@ export function TraceImageExportDialog({
         : await renderCardBlob();
       const filename = formatTraceImageFilename(title || session.id);
       downloadPngBlob(result.blob, filename);
-      onExported?.(L(`已导出分享图：${filename}`, `Exported share image: ${filename}`));
+      onExported?.(L(`已导出图片：${filename}`, `Image saved: ${filename}`));
     } catch (err) {
       setFeedbackError(
         err instanceof Error
@@ -378,7 +396,7 @@ export function TraceImageExportDialog({
       const copyRes = await copyPngBlobToClipboard(result.blob);
       if (copyRes.ok) {
         setCopiedJustNow(true);
-        onExported?.(L('已复制高清分享图到剪贴板', 'Copied share image to clipboard'));
+        onExported?.(L('已复制图片到剪贴板', 'Copied image to clipboard'));
       } else if (copyRes.reason === 'unsupported') {
         setFeedbackError(
           L(
@@ -437,9 +455,9 @@ export function TraceImageExportDialog({
               id="trace-image-export-title"
               className="truncate text-[15px] font-semibold tracking-[-.015em] text-zinc-900"
             >
-              {L('导出分享图', 'Export Share Image')}
+              {L('导出对话图片', 'Export as Image')}
             </h2>
-            <HoverTooltip content={L('切换分享卡片亮/暗色主题', 'Switch share card Light / Dark theme')}>
+            <HoverTooltip content={L('切换图片浅色 / 暗色主题', 'Switch light / dark card theme')}>
               <button
                 type="button"
                 data-testid="share-header-theme-badge"
@@ -473,19 +491,19 @@ export function TraceImageExportDialog({
             data-testid="share-studio-sidebar"
             className="flex max-h-[38dvh] w-full shrink-0 flex-col gap-4 overflow-y-auto border-b border-zinc-200/80 bg-zinc-50/45 px-4 py-4 lg:max-h-none lg:w-[312px] lg:border-b-0 lg:border-r sm:px-5"
           >
-            {/* 1. Context Scope */}
+            {/* 1. Export Content */}
             <section className="space-y-2.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-semibold uppercase tracking-[.06em] text-zinc-400">
-                  {L('上下文范围', 'Context Scope')}
+                  {L('导出内容', 'Content')}
                 </span>
                 <span className="text-[11px] tabular-nums text-zinc-400">
-                  {L(`${entries.length} 项内容`, `${entries.length} ${entries.length === 1 ? 'item' : 'items'}`)}
+                  {L(`${entries.length} 项`, `${entries.length} ${entries.length === 1 ? 'item' : 'items'}`)}
                 </span>
               </div>
 
               <SlidingSegmented<TraceImageScope>
-                ariaLabel={L('上下文范围', 'Context Scope')}
+                ariaLabel={L('导出内容范围', 'Content scope')}
                 value={scope}
                 onChange={handleScopeChange}
                 size="sm"
@@ -493,19 +511,19 @@ export function TraceImageExportDialog({
                 itemClassName="px-1.5 text-[11.5px]"
                 options={[
                   {
+                    value: 'multiple',
+                    ariaLabel: L('自选内容', 'Custom selection'),
+                    label: <span data-testid="share-scope-multiple">{L('自选内容', 'Custom')}</span>
+                  },
+                  {
                     value: 'with_prompt',
-                    ariaLabel: L('含提问', 'With Prompt'),
-                    label: <span data-testid="share-scope-with_prompt">{L('含提问', 'With Prompt')}</span>
+                    ariaLabel: L('完整问答（含提问与回复）', 'Full turn (prompt & reply)'),
+                    label: <span data-testid="share-scope-with_prompt">{L('完整问答', 'Full Turn')}</span>
                   },
                   {
                     value: 'reply_only',
-                    ariaLabel: L('仅回复', 'Reply Only'),
-                    label: <span data-testid="share-scope-reply_only">{L('仅回复', 'Reply Only')}</span>
-                  },
-                  {
-                    value: 'multiple',
-                    ariaLabel: L('多选', 'Select Multiple'),
-                    label: <span data-testid="share-scope-multiple">{L('多选', 'Multiple')}</span>
+                    ariaLabel: L('仅助手回复', 'Assistant reply only'),
+                    label: <span data-testid="share-scope-reply_only">{L('助手回复', 'Assistant')}</span>
                   }
                 ]}
               />
@@ -518,7 +536,7 @@ export function TraceImageExportDialog({
                 >
                   <div className="flex flex-wrap items-center justify-between gap-1.5 text-[11px]">
                     <span className="font-medium text-zinc-700 tabular-nums">
-                      {L(`已选 ${selectedIds.size}/${selectableItems.length}`, `${selectedIds.size}/${selectableItems.length} selected`)}
+                      {L(`已选 ${selectedIds.size} / ${selectableItems.length}`, `${selectedIds.size} / ${selectableItems.length} selected`)}
                     </span>
                     <div className="flex items-center gap-2 text-zinc-500">
                       <button
@@ -535,7 +553,7 @@ export function TraceImageExportDialog({
                         onClick={() => setSelectedIds(selectOnlyMessageIds(selectableItems))}
                         className="hover:text-zinc-900 hover:underline"
                       >
-                        {L('仅对话', 'Msgs')}
+                        {L('仅对话', 'Messages')}
                       </button>
                       <button
                         type="button"
@@ -598,56 +616,56 @@ export function TraceImageExportDialog({
                       className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-[11.5px] font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-900"
                     >
                       <ListChecks size={13}/>
-                      <span>{L('在时间线中可视勾选', 'Pick Visually on Timeline')}</span>
+                      <span>{L('返回对话重新勾选', 'Reselect in Conversation')}</span>
                     </button>
                   )}
                 </div>
               )}
 
               {/* Trace Detail Level */}
-              {scope !== 'reply_only' && hasAnyActivity && (
+              {activeScopeHasActivity && (
                 <div className="space-y-1.5 pt-0.5">
                   <div className="flex items-center justify-between gap-2 text-[12px]">
-                    <span className="font-medium text-zinc-700">{L('执行过程 / 工具', 'Trace & Tools')}</span>
+                    <span className="font-medium text-zinc-700">{L('执行过程', 'Execution Trace')}</span>
                   </div>
                   <SlidingSegmented<TraceDetailLevel>
                     ariaLabel={L('执行过程展示级别', 'Trace detail level')}
                     value={traceDetail}
-                    onChange={setTraceDetail}
+                    onChange={handleTraceDetailChange}
                     size="xs"
                     className="w-full"
                     options={[
                       {
                         value: 'messages_only',
-                        label: <span data-testid="share-detail-messages_only">{L('仅对话', 'Messages')}</span>
+                        label: <span data-testid="share-detail-messages_only">{L('隐藏过程', 'Hide')}</span>
                       },
                       {
                         value: 'compact',
-                        label: <span data-testid="share-detail-compact">{L('紧凑摘要', 'Compact')}</span>
+                        label: <span data-testid="share-detail-compact">{L('摘要', 'Summary')}</span>
                       },
                       {
                         value: 'expanded',
-                        label: <span data-testid="share-detail-expanded">{L('展开步骤', 'Expanded')}</span>
+                        label: <span data-testid="share-detail-expanded">{L('详细', 'Detailed')}</span>
                       }
                     ]}
                   />
                 </div>
               )}
 
-              {/* Topic Eyebrow Toggle */}
+              {/* Topic Header Toggle */}
               <div className="flex items-center justify-between gap-3 pt-1">
                 <div className="min-w-0">
                   <div className="text-[12.5px] font-medium text-zinc-800">
-                    {L('显示主题眉题', 'Show topic eyebrow')}
+                    {L('显示顶部标题栏', 'Show Header')}
                   </div>
                   <div className="text-[11px] leading-4 text-zinc-500">
-                    {L('顶部展示会话标题、时间与摘录条数', 'Title, timestamp & excerpt count header')}
+                    {L('展示会话标题、时间与内容条数', 'Session title, time & item count')}
                   </div>
                 </div>
                 <Switch
                   size="small"
                   checked={showTopicEyebrow}
-                  aria-label={L('显示主题眉题', 'Show topic eyebrow')}
+                  aria-label={L('显示顶部标题栏', 'Show Header')}
                   data-testid="share-toggle-eyebrow"
                   onChange={setShowTopicEyebrow}
                 />
@@ -660,22 +678,22 @@ export function TraceImageExportDialog({
             <section className="space-y-3">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[.06em] text-zinc-400">
                 <ShieldCheck size={12.5} className="text-emerald-600"/>
-                <span>{L('隐私与脱敏', 'Privacy & Redaction')}</span>
+                <span>{L('隐私保护', 'Privacy')}</span>
               </div>
 
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-[12.5px] font-medium text-zinc-800">
-                    {L('隐藏发送者与时间', 'Hide sender & timestamps')}
+                    {L('隐藏身份与时间', 'Hide Sender & Time')}
                   </div>
                   <div className="text-[11px] leading-4 text-zinc-500">
-                    {L('匿名化角色标签并移除全部时间戳', 'Anonymizes labels & strips timestamps')}
+                    {L('匿名化角色名称并移除时间戳', 'Use generic roles and remove timestamps')}
                   </div>
                 </div>
                 <Switch
                   size="small"
                   checked={hideSenderAndTime}
-                  aria-label={L('隐藏发送者与时间', 'Hide sender & timestamps')}
+                  aria-label={L('隐藏身份与时间', 'Hide Sender & Time')}
                   data-testid="share-toggle-anonymize"
                   onChange={setHideSenderAndTime}
                 />
@@ -685,21 +703,21 @@ export function TraceImageExportDialog({
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-1.5">
                     <span className="text-[12.5px] font-medium text-zinc-800">
-                      {L('自动脱敏路径与密钥', 'Auto-redact paths & secrets')}
+                      {L('敏感信息自动脱敏', 'Auto-Redact Secrets & Paths')}
                     </span>
                     {autoRedact && autoRedactionCount > 0 && (
                       <span
                         data-testid="share-autoredact-count-badge"
                         className="rounded-full bg-emerald-50 px-1.5 py-px text-[10.5px] font-medium tabular-nums text-emerald-700"
                       >
-                        {L(`已保护 ${autoRedactionCount} 处`, `${autoRedactionCount} masked`)}
+                        {L(`已脱敏 ${autoRedactionCount} 处`, `${autoRedactionCount} redacted`)}
                       </span>
                     )}
                   </div>
                   <div className="mt-0.5 text-[11px] leading-4 text-zinc-500">
                     {L(
-                      '自动隐藏本地路径、Token/密钥、请求头、IP 与带凭证 URL',
-                      'Masks local paths, API keys/tokens, headers, IPs & credentialed URLs'
+                      '自动遮蔽本地路径、密钥 Token、请求头、IP 与认证凭证',
+                      'Masks local paths, API keys/tokens, headers, IPs & credentials'
                     )}
                   </div>
                 </div>
@@ -707,7 +725,7 @@ export function TraceImageExportDialog({
                   <Switch
                     size="small"
                     checked={autoRedact}
-                    aria-label={L('自动脱敏路径与密钥', 'Auto-redact paths & secrets')}
+                    aria-label={L('敏感信息自动脱敏', 'Auto-Redact Secrets & Paths')}
                     data-testid="share-toggle-autoredact"
                     onChange={setAutoRedact}
                   />
@@ -729,8 +747,8 @@ export function TraceImageExportDialog({
                       <EyeOff size={13} className="shrink-0 text-amber-600"/>
                       <span className="truncate tabular-nums" data-testid="share-manual-mask-count">
                         {L(
-                          `已手动打码 ${visibleMaskedCount} 个内容块`,
-                          `${visibleMaskedCount} ${visibleMaskedCount === 1 ? 'block' : 'blocks'} masked`
+                          `已局部遮蔽 ${visibleMaskedCount} 处内容`,
+                          `${visibleMaskedCount} ${visibleMaskedCount === 1 ? 'block' : 'blocks'} redacted`
                         )}
                       </span>
                     </span>
@@ -741,7 +759,7 @@ export function TraceImageExportDialog({
                       className="inline-flex shrink-0 items-center gap-1 rounded-md border border-amber-200 bg-white px-2 py-0.5 text-[11px] font-medium text-amber-900 transition-colors hover:bg-amber-100/70"
                     >
                       <RotateCcw size={10.5}/>
-                      <span>{L('重置', 'Reset')}</span>
+                      <span>{L('恢复', 'Reset')}</span>
                     </button>
                   </div>
                 ) : (
@@ -749,8 +767,8 @@ export function TraceImageExportDialog({
                     <EyeOff size={13} className="mt-0.5 shrink-0 text-zinc-400"/>
                     <span>
                       {L(
-                        '点击右侧预览中的任意段落、列表项、代码块或工具输出即可就地打码。',
-                        'Click any paragraph, list item, code block, or tool row on the right to mask it in place.'
+                        '点击右侧任意段落、代码或步骤即可局部遮蔽。',
+                        'Click any paragraph, code block, or step on the right to redact it.'
                       )}
                     </span>
                   </div>
@@ -764,13 +782,13 @@ export function TraceImageExportDialog({
             <section className="space-y-3">
               <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-[.06em] text-zinc-400">
                 <SlidersHorizontal size={12}/>
-                <span>{L('外观与来源', 'Appearance & Footer')}</span>
+                <span>{L('样式与署名', 'Appearance')}</span>
               </div>
 
               <div className="space-y-1.5">
-                <div className="text-[12.5px] font-medium text-zinc-800">{L('卡片主题', 'Card Theme')}</div>
+                <div className="text-[12.5px] font-medium text-zinc-800">{L('图片主题', 'Theme')}</div>
                 <SlidingSegmented<TraceShareCardTheme>
-                  ariaLabel={L('卡片主题', 'Card Theme')}
+                  ariaLabel={L('图片主题', 'Theme')}
                   value={cardTheme}
                   onChange={setCardTheme}
                   size="sm"
@@ -803,16 +821,16 @@ export function TraceImageExportDialog({
               <div className="flex items-center justify-between gap-3">
                 <div className="min-w-0">
                   <div className="text-[12.5px] font-medium text-zinc-800">
-                    {L('显示来源页脚与二维码', 'Show footer & QR code')}
+                    {L('显示来源页脚与二维码', 'Show Footer & QR Code')}
                   </div>
                   <div className="text-[11px] leading-4 text-zinc-500">
-                    {L('附带 AgentDock 品牌署名与仓库二维码', 'Adds AgentDock attribution & repo QR')}
+                    {L('底部附带 AgentDock 标识与项目二维码', 'Include AgentDock branding and repo QR')}
                   </div>
                 </div>
                 <Switch
                   size="small"
                   checked={showFooterAndQr}
-                  aria-label={L('显示来源页脚与二维码', 'Show footer & QR code')}
+                  aria-label={L('显示来源页脚与二维码', 'Show Footer & QR Code')}
                   data-testid="share-toggle-footer"
                   onChange={setShowFooterAndQr}
                 />
@@ -830,8 +848,8 @@ export function TraceImageExportDialog({
                     <EyeOff size={12.5} className="shrink-0 text-zinc-400"/>
                     <span>
                       {L(
-                        '点击预览中的任意内容块即可就地打码或恢复',
-                        'Click any content block in the preview to mask or restore it.'
+                        '点击预览中的任意内容块即可遮蔽或恢复',
+                        'Click any block in the preview to redact or restore it'
                       )}
                     </span>
                   </span>
@@ -843,7 +861,7 @@ export function TraceImageExportDialog({
                 <>
                   <span className="inline-flex items-center gap-1.5 font-medium text-zinc-700">
                     <ImageIcon size={12.5} className="shrink-0 text-zinc-500"/>
-                    <span>{L('高清渲染图预览', 'Rendered PNG Preview')}</span>
+                    <span>{L('成品预览', 'Image Preview')}</span>
                     {renderedPreview && (
                       <span
                         data-testid="share-rendered-dimensions"
@@ -950,7 +968,7 @@ export function TraceImageExportDialog({
                   {renderingPreview && !renderedPreview ? (
                     <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-2.5 text-[12.5px] text-zinc-500">
                       <LoaderCircle size={20} className="animate-spin text-zinc-600"/>
-                      <span>{L('正在生成 @2x 高清分享图…', 'Rendering @2x high-DPI PNG…')}</span>
+                      <span>{L('正在渲染高清图片…', 'Rendering high-res image…')}</span>
                     </div>
                   ) : renderedPreview ? (
                     <div className="relative mx-auto flex min-h-full w-fit min-w-full flex-col items-center justify-start">
@@ -969,7 +987,7 @@ export function TraceImageExportDialog({
                         <img
                           data-testid="share-rendered-image"
                           src={renderedPreview.url}
-                          alt={L(`${title} 分享图预览`, `${title} share image preview`)}
+                          alt={L(`${title} 图片预览`, `${title} image preview`)}
                           style={
                             renderedZoom === 'fit'
                               ? {
@@ -1037,8 +1055,8 @@ export function TraceImageExportDialog({
               {viewMode === 'rendered' ? <EyeOff size={13.5}/> : <Eye size={13.5}/>}
               <span>
                 {viewMode === 'rendered'
-                  ? L('返回编辑预览', 'Edit Preview')
-                  : L('查看渲染图', 'View Rendered Image')}
+                  ? L('返回编辑', 'Back to Edit')
+                  : L('预览成品图', 'Preview Image')}
               </span>
             </button>
           </div>
@@ -1074,7 +1092,7 @@ export function TraceImageExportDialog({
                 {copying
                   ? L('正在复制…', 'Copying…')
                   : copiedJustNow
-                    ? L('已复制图片', 'Image Copied')
+                    ? L('已复制', 'Copied')
                     : L('复制图片', 'Copy Image')}
               </span>
             </button>
@@ -1087,7 +1105,7 @@ export function TraceImageExportDialog({
         <Suspense fallback={null}>
           <ImageLightbox
             src={renderedPreview.url}
-            alt={L(`${title} · 高清分享图`, `${title} · Share Image`)}
+            alt={L(`${title} · 对话图片`, `${title} · Conversation Image`)}
             downloadName={formatTraceImageFilename(title || session.id)}
             open={lightboxOpen}
             onClose={() => setLightboxOpen(false)}

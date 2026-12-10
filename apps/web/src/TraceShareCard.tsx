@@ -133,11 +133,11 @@ const RedactableBlock = memo(function RedactableBlock({
         data-redacted-block="true"
         data-block-key={blockKey}
         onClick={handleActivate}
-        aria-label={L('已打码内容，点击恢复显示', 'Redacted block, click to restore')}
+        aria-label={L('已遮蔽内容，点击恢复显示', 'Redacted block, click to restore')}
         className={`ui-share-redacted-bar ${compact ? 'min-h-[30px] px-3 py-1 text-[11.5px]' : ''} ${className}`}
       >
         <EyeOff size={compact ? 12 : 13} className="shrink-0 opacity-75"/>
-        <span>{L('已打码', 'Redacted')}</span>
+        <span>{L('已遮蔽', 'Redacted')}</span>
         <span className="ui-share-redacted-restore-hint opacity-75" data-export-ignore="true">
           · {L('点击恢复', 'Click to restore')}
         </span>
@@ -155,14 +155,14 @@ const RedactableBlock = memo(function RedactableBlock({
       tabIndex={0}
       data-testid={`share-block-${blockKey}`}
       data-block-key={blockKey}
-      aria-label={L('点击为此内容块打码', 'Click to mask this block')}
+      aria-label={L('点击遮蔽此内容块', 'Click to redact this block')}
       onClick={handleActivate}
       onKeyDown={handleKeyDown}
       className={`ui-share-redactable ${compact ? 'px-1.5 py-0.5 -mx-1.5' : 'px-2 py-1 -mx-2'} ${className}`}
     >
       <span className="ui-share-redactable-badge" data-export-ignore="true" aria-hidden="true">
         <EyeOff size={10.5}/>
-        <span>{L('点击打码', 'Mask')}</span>
+        <span>{L('遮蔽', 'Redact')}</span>
       </span>
       <div className="pointer-events-none select-none">{children}</div>
     </div>
@@ -546,7 +546,7 @@ export const TraceShareCard = forwardRef<HTMLDivElement, TraceShareCardProps>(fu
         <div className="space-y-5 px-7 py-6">
           {entries.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-200 px-5 py-10 text-center text-[13px] text-zinc-500">
-              {L('请至少选择一条消息或过程块以预览分享图', 'Select at least one message or trace block to preview the share card.')}
+              {L('请至少选择一条对话或过程块以预览图片', 'Select at least one message or trace block to preview.')}
             </div>
           ) : (
             entries.map((entry, idx) => {

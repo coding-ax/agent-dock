@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowUpCircle, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ImageDown, ListTodo, MessageCircleQuestion, MessageSquare, Plug, Search, ShieldCheck, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, MessageCircleQuestion, MessageSquare, Plug, Search, ShieldCheck, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
 import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import {
@@ -30,7 +30,6 @@ import { SystemRoundNotice } from './companion/LifecycleNotices';
 import { isSystemRoundOrigin } from './companion/lifecycle-model';
 import { TaskRecoveryNotice } from './TaskRecoveryTimeline';
 import { UserMessageTime } from './SendTimeHint';
-import { HoverTooltip } from './HoverTooltip';
 import { Disclosure } from './Disclosure';
 import { resolveActivityPendingLabel } from './new-session-handoff';
 import { useBi, useLocale, useT } from './i18n';
@@ -789,8 +788,7 @@ const AssistantReplyBubble = memo(function AssistantReplyBubble({
   sentPrompt,
   timestamp,
   sessionId,
-  explicitResponderName,
-  onExportImage
+  explicitResponderName
 }: {
   origin: string;
   text: string;
@@ -798,7 +796,6 @@ const AssistantReplyBubble = memo(function AssistantReplyBubble({
   timestamp: string;
   sessionId?: string;
   explicitResponderName?: string;
-  onExportImage?(): void;
 }) {
   const L = useBi();
   const meta = parseAssistantReplyOrigin(origin);
@@ -834,20 +831,6 @@ const AssistantReplyBubble = memo(function AssistantReplyBubble({
         </div>
       </div>
       <div className="ui-user-send-time-slot mt-1 flex max-w-[min(100%,88%)] items-center justify-end gap-2 sm:max-w-[min(82%,580px)]">
-        {onExportImage && (
-          <HoverTooltip content={L('导出分享图', 'Export as Image')}>
-            <button
-              type="button"
-              data-testid="message-export-image-btn"
-              onClick={onExportImage}
-              aria-label={L('导出分享图', 'Export as Image')}
-              className="ui-user-hover-action inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] leading-3 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
-            >
-              <ImageDown size={11.5}/>
-              <span>{L('分享图', 'Share')}</span>
-            </button>
-          </HoverTooltip>
-        )}
         <UserMessageTime timestamp={timestamp}/>
       </div>
     </div>
@@ -903,8 +886,7 @@ export const TimelineItem = memo(function TimelineItem({
   onOpenLiveTerminal,
   onResolveHerderPermission,
   resolvingHerderPermissionId,
-  liveTerminalActive = false,
-  onExportImage
+  liveTerminalActive = false
 }: {
   event: TimelineEvent;
   final?: boolean;
@@ -936,7 +918,6 @@ export const TimelineItem = memo(function TimelineItem({
   onResolveHerderPermission?(permissionId: string, approved: boolean): void | Promise<void>;
   resolvingHerderPermissionId?: string;
   liveTerminalActive?: boolean;
-  onExportImage?(): void;
 }) {
   const L = useBi();
   if (event.type === 'tool_call' || event.type === 'tool_result') return <ToolCard event={event}/>;
@@ -1008,7 +989,6 @@ export const TimelineItem = memo(function TimelineItem({
         timestamp={event.timestamp}
         sessionId={sessionId}
         explicitResponderName={explicitResponderName}
-        onExportImage={onExportImage}
       />
     );
   }
@@ -1028,20 +1008,6 @@ export const TimelineItem = memo(function TimelineItem({
         {event.data.optimistic && <Spinner size={14} label={interrupting ? L("正在打断并发送", "Interrupting & Sending") : L("发送中", "Sending")} className={`absolute bottom-4 right-full mr-2 ${interrupting ? 'text-orange-700' : 'text-zinc-400'}`}/>}
       </div>
       <div className="ui-user-send-time-slot mt-1 flex max-w-[80%] items-center justify-end gap-2">
-        {!interrupting && !event.data.optimistic && onExportImage && (
-          <HoverTooltip content={L('导出分享图', 'Export as Image')}>
-            <button
-              type="button"
-              data-testid="message-export-image-btn"
-              onClick={onExportImage}
-              aria-label={L('导出分享图', 'Export as Image')}
-              className="ui-user-hover-action inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] leading-3 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
-            >
-              <ImageDown size={11.5}/>
-              <span>{L('分享图', 'Share')}</span>
-            </button>
-          </HoverTooltip>
-        )}
         {interrupting
           ? <span role="status" data-interrupting-notice="" className="inline-flex items-center gap-1 text-[11px] font-medium text-orange-700"><Zap size={11} className="shrink-0"/><span className="ui-shimmer-text">{L("正在打断当前回复，即将发送…", "Interrupting current reply, sending next…")}</span></span>
           : <UserMessageTime timestamp={event.timestamp}/>}
@@ -1131,7 +1097,6 @@ export const TimelineItem = memo(function TimelineItem({
   && prev.onResolveHerderPermission === next.onResolveHerderPermission
   && prev.resolvingHerderPermissionId === next.resolvingHerderPermissionId
   && Boolean(prev.liveTerminalActive) === Boolean(next.liveTerminalActive)
-  && Boolean(prev.onExportImage) === Boolean(next.onExportImage)
   && prev.event.timestamp === next.event.timestamp
   && eventRenderSignature(prev.event) === eventRenderSignature(next.event)
   // error/warning/permission 卡片的 payload 变化也要刷新；text 长度已在签名内。
