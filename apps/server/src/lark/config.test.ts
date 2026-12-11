@@ -194,3 +194,83 @@ describe('Lark bot mentionOnProgressCard defaults & persistence', () => {
     expect((await readLarkConfig(repo, 'cli_test'))?.mentionOnProgressCard).toBe(false);
   });
 });
+
+describe('Lark bot reactionConfirmation defaults, persistence & validation', () => {
+  it('defaults newly created and legacy bots to enabled bot_messages with standard confirm/reject emojis and ackReply ON', async () => {
+    const repo = repository();
+    const created = await configured(repo);
+    expect(created.reactionConfirmation).toEqual({
+      enabled: true,
+      targetScope: 'bot_messages',
+      confirmEmojis: ['DONE', 'THUMBSUP', 'OK', 'CheckMark'],
+      rejectEmojis: ['CrossMark', 'CROSS', 'NO', 'ThumbsDown'],
+      ackReply: true
+    });
+    expect(publicLarkConfigs([created]).bots[0]?.reactionConfirmation).toEqual(created.reactionConfirmation);
+
+    await repo.set('lark.bots', JSON.stringify([{ appId: 'cli_legacy_rc', appSecret: 'secret' }]));
+    const legacy = await readLarkConfig(repo, 'cli_legacy_rc');
+    expect(legacy?.reactionConfirmation).toEqual(created.reactionConfirmation);
+    expect(publicLarkConfigs([legacy!]).bots[0]?.reactionConfirmation).toEqual(created.reactionConfirmation);
+  });
+
+  it('merges partial reactionConfirmation updates, normalizes emojis, and preserves across unrelated saves', async () => {
+    const repo = repository();
+    await configured(repo, {
+      reactionConfirmation: {
+        targetScope: 'pending_only',
+        confirmEmojis: [':done:', '👍', 'DONE'],
+        rejectEmojis: ['cross', '🚫'],
+        ackReply: false
+      }
+    });
+    expect((await readLarkConfig(repo, 'cli_test'))?.reactionConfirmation).toEqual({
+      enabled: true,
+      targetScope: 'pending_only',
+      confirmEmojis: ['DONE', 'THUMBSUP'],
+      rejectEmojis: ['CROSS', 'NO'],
+      ackReply: false
+    });
+
+    await configured(repo, { originalAppId: 'cli_test', preInjectPrompt: 'keep-rc' });
+    expect((await readLarkConfig(repo, 'cli_test'))?.reactionConfirmation).toEqual({
+      enabled: true,
+      targetScope: 'pending_only',
+      confirmEmojis: ['DONE', 'THUMBSUP'],
+      rejectEmojis: ['CROSS', 'NO'],
+      ackReply: false
+    });
+
+    // 允许将 rejectEmojis 设为空数组以关闭负向表情
+    await configured(repo, { originalAppId: 'cli_test', reactionConfirmation: { rejectEmojis: [], enabled: false } });
+    expect((await readLarkConfig(repo, 'cli_test'))?.reactionConfirmation).toEqual({
+      enabled: false,
+      targetScope: 'pending_only',
+      confirmEmojis: ['DONE', 'THUMBSUP'],
+      rejectEmojis: [],
+      ackReply: false
+    });
+  });
+
+  it('rejects overlapping or invalid emoji codes in reactionConfirmation', async () => {
+    const repo = repository();
+    await expect(configured(repo, {
+      reactionConfirmation: {
+        confirmEmojis: ['DONE', 'OK'],
+        rejectEmojis: ['ok', 'NO']
+      }
+    })).rejects.toMatchObject({ code: 'INVALID_REACTION_CONFIRMATION_CONFIG', statusCode: 400 });
+
+    await expect(configured(repo, {
+      reactionConfirmation: {
+        confirmEmojis: ['not a valid emoji']
+      }
+    })).rejects.toMatchObject({ code: 'INVALID_REACTION_CONFIRMATION_CONFIG', statusCode: 400 });
+
+    await expect(configured(repo, {
+      reactionConfirmation: {
+        targetScope: 'invalid_scope' as any
+      }
+    })).rejects.toMatchObject({ code: 'INVALID_REACTION_CONFIRMATION_CONFIG', statusCode: 400 });
+  });
+});

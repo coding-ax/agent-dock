@@ -248,6 +248,13 @@ export const sharedEnUS: Readonly<Record<SharedMessageKey, string>> = {
   'lark.confirm.error.emptyComment': 'Please enter a comment before submitting',
   'lark.confirm.error.unsupported': 'Unsupported confirmation card callback',
 
+  // Lark emoji reaction confirmation
+  'lark.reactionConfirm.defaultActor': 'User',
+  'lark.reactionConfirm.ack.confirm': '✅ {actor} confirmed ({emoji}).',
+  'lark.reactionConfirm.ack.reject': '❌ {actor} cancelled ({emoji}).',
+  'lark.reactionConfirm.prompt.confirm': '✅ {actor} confirmed the bot message via Lark emoji ({emoji})',
+  'lark.reactionConfirm.prompt.reject': '❌ {actor} cancelled the bot message via Lark emoji ({emoji})',
+
   // Lark Declarative plugin card
   'lark.declarative.tagFallback': 'Responded',
   'lark.declarative.trailingInteractive': '👇 Please respond in the "{name}" interactive card below',
