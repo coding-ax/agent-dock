@@ -500,12 +500,12 @@ async function parsePrompt(
   const normalizedRootId = event.rootId?.trim();
   const normalizedParentId = event.parentId?.trim();
 
-  // 普通群聊的话题回复（非 /btw 侧边对话）每轮实时读取有效 om_* root_id 的最新正文，
-  // 避免话题首次 @ Agent 时遗漏原始问题上下文，也不缓存已编辑或撤回的旧正文。
-  const isGroupTopicReply = !skipThreadRoot && event.chatType === 'group' && Boolean(normalizedThreadId);
+  // 话题回复（群聊或单聊 p2p 话题，非 /btw 侧边对话）每轮实时读取有效 om_* root_id 的最新正文，
+  // 避免话题首次唤醒或深层追问时遗漏原始话题根消息上下文，也不缓存已编辑或撤回的旧正文。
+  const isTopicReply = !skipThreadRoot && Boolean(normalizedThreadId);
   const hasDistinctRootId = Boolean(normalizedRootId && normalizedRootId !== currentMessageId);
-  const shouldLoadThreadRoot = isGroupTopicReply && hasDistinctRootId && isValidLarkMessageId(normalizedRootId);
-  if (isGroupTopicReply && hasDistinctRootId && !isValidLarkMessageId(normalizedRootId)) {
+  const shouldLoadThreadRoot = isTopicReply && hasDistinctRootId && isValidLarkMessageId(normalizedRootId);
+  if (isTopicReply && hasDistinctRootId && !isValidLarkMessageId(normalizedRootId)) {
     log?.warn(
       { appId, chatId: event.chatId, messageId: event.messageId, threadId: normalizedThreadId, rootId: normalizedRootId },
       '飞书话题根消息 root_id 非有效的 om_* 消息 ID，跳过读取'
@@ -747,10 +747,11 @@ async function sendTaskCard(
   log?: { warn: (...args: any[]) => void }
 ) {
   const { forceMainThread, ...cardInput } = input;
-  if (forceMainThread && event.threadId?.trim()) {
+  const hasThread = Boolean(event.threadId?.trim());
+  if (forceMainThread && hasThread) {
     return await service.send({ chatId: event.chatId, ...cardInput });
   }
-  if ((event.chatType === 'group' || cardInput.replyInThread) && typeof service.reply === 'function') {
+  if ((event.chatType === 'group' || cardInput.replyInThread || hasThread) && typeof service.reply === 'function') {
     try {
       const replyContext = forceMainThread ? { messageId: event.messageId } : larkReplyContext(event);
       return await service.reply({ ...replyContext, ...cardInput });
@@ -799,13 +800,14 @@ async function sendQuietFinalReply(
   forceMainThread?: boolean
 ): Promise<void> {
   const content = text.trim() || '（Agent 未返回最终输出）';
-  if (forceMainThread && event.threadId?.trim()) {
+  const hasThread = Boolean(event.threadId?.trim());
+  if (forceMainThread && hasThread) {
     await service.sendText({ chatId: event.chatId, text: content });
     return;
   }
-  if ((event.chatType === 'group' || forceReplyInThread) && typeof service.replyText === 'function') {
+  if ((event.chatType === 'group' || forceReplyInThread || hasThread) && typeof service.replyText === 'function') {
     try {
-      const replyInThread = forceMainThread ? false : Boolean(forceReplyInThread || event.threadId?.trim());
+      const replyInThread = forceMainThread ? false : Boolean(forceReplyInThread || hasThread);
       await service.replyText({ messageId: event.messageId, text: content, ...(replyInThread ? { replyInThread: true } : {}) });
       return;
     } catch (error) {
@@ -2228,7 +2230,8 @@ export class LarkMessageCoordinator {
   private async saveCardTask(task: LarkTask, state = task.state) {
     if (!this.cardMappings || !task.sessionId || !task.cardMessageId || !task.startedAt) return;
     const cardTaskName = task.taskDisplayName ?? formatLarkCardTaskName(task.prompt, task.regexTrigger);
-    const forceMainFromThread = task.regexTrigger?.replyMode === 'main' && Boolean(task.event.threadId?.trim());
+    const hasThread = Boolean(task.event.threadId?.trim());
+    const forceMainFromThread = task.regexTrigger?.replyMode === 'main' && hasThread;
     const badgeVariant = this.larkOriginBadgeVariantForTask(task);
     const extra: PersistedLarkCardTask = {
       app_id: task.config.appId,
@@ -2241,13 +2244,13 @@ export class LarkMessageCoordinator {
       ...(task.mentionOpenId ? { mention_open_id: task.mentionOpenId } : {}),
       state,
       ...(task.lastSuccessfulElements?.length ? { last_successful_elements: task.lastSuccessfulElements } : {}),
-      ...(!forceMainFromThread && (task.event.chatType === 'group' || task.forceReplyInThread) ? {
+      ...(!forceMainFromThread && (task.event.chatType === 'group' || task.forceReplyInThread || hasThread) ? {
         reply_message_id: task.event.messageId,
         ...(task.replyMode
           ? { reply_in_thread: task.replyMode === 'thread' }
           : task.regexTrigger
             ? { reply_in_thread: task.regexTrigger.replyMode === 'thread' }
-            : (task.forceReplyInThread || task.event.threadId?.trim()) ? { reply_in_thread: true } : {})
+            : (task.forceReplyInThread || hasThread) ? { reply_in_thread: true } : {})
       } : {}),
       started_at: task.startedAt
     };
