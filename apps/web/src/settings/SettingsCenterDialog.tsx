@@ -10,6 +10,7 @@ import {
   Bot,
   ChevronRight,
   Cpu,
+  FileText,
   FolderOpen,
   Globe,
   MessagesSquare,
@@ -47,6 +48,8 @@ import { NotificationSettingsDialog } from '../NotificationSettingsDialog';
 import { OutputPluginsCenterPanel } from '../output-plugins/OutputPluginsCenterPanel';
 import { ScheduleDialog } from '../ScheduleDialog';
 import { SelfUpdateNotice } from '../SelfUpdateNotice';
+import { EditorModeSegmented } from '../EditorModeSegmented';
+import { useComposerEditorMode } from '../composer-prefs';
 import { SideChatConfigPanel } from '../SideChatConfigPanel';
 import { TaskRecoverySettingsDialog } from '../TaskRecoverySettingsDialog';
 import { ThemeStudioDialog } from '../ThemeStudioDialog';
@@ -292,6 +295,7 @@ function GeneralFlatPanel({
 }) {
   const locale = useLocale();
   const localePreference = useLocalePreference();
+  const editorMode = useComposerEditorMode();
   const t = useT();
   const L = useBi();
   const activeTheme = useActiveTheme();
@@ -489,7 +493,36 @@ function GeneralFlatPanel({
         </div>
       </SettingsFlatSection>
 
-      {/* 4. 工作区与数据工具 */}
+      {/* 4. 输入与编辑 */}
+      <SettingsFlatSection
+        sectionId="input"
+        testId="settings-input-section"
+        icon={FileText}
+        title={t('settings.general.input.title')}
+        description={t('settings.general.input.desc')}
+        highlighted={highlightedSection === 'input'}
+      >
+        <div className="overflow-hidden rounded-2xl border border-zinc-200 bg-white divide-y divide-zinc-100">
+          <div
+            data-testid="settings-editor-mode-row"
+            className="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between"
+          >
+            <div className="min-w-0">
+              <div className="text-[13px] font-medium text-zinc-900">{t('settings.general.input.editorModeLabel')}</div>
+              <div className="mt-0.5 text-[12px] text-zinc-500">
+                {editorMode === 'plain'
+                  ? t('settings.general.input.editorModeDescPlain')
+                  : t('settings.general.input.editorModeDescRich')}
+              </div>
+            </div>
+            <div className="w-full sm:w-[244px] sm:shrink-0">
+              <EditorModeSegmented/>
+            </div>
+          </div>
+        </div>
+      </SettingsFlatSection>
+
+      {/* 5. 工作区与数据工具 */}
       <SettingsFlatSection
         sectionId="tools"
         testId="settings-workspace-tools"
