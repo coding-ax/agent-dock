@@ -72,6 +72,7 @@ const FIELD_SENSITIVE_KEY_EXACT = new Set([
 const HEADER_SENSITIVE_KEY_SUFFIX_RE = /(?:^|_)(?:authorization|cookie|cookies|set_cookie)$/i;
 
 const FIELD_SENSITIVE_KEY_SUFFIX_RE = /(?:^|_)(?:secret|secrets|password|passwd|pwd|passphrase|credential|credentials|private_key|api_key|apikey|access_key|secret_key|secret_access_key|encrypt_key|encryption_key|signing_key|auth_key|app_secret|client_secret|cli_secret|webhook_secret|signing_secret|session_secret|master_secret|access_token|refresh_token|id_token|auth_token|session_token|private_token|verification_token|csrf_token|xsrf_token|bearer_token|tools_token|web_token|github_token|gh_token|npm_token|lark_token|feishu_token|bot_token|oauth_token|api_token|service_token|pat_token|tenant_access_token|app_access_token|user_access_token|token)$/i;
+const AGENTDOCK_COOKIE_KEY_RE = /^agentdock_web(?:_session)?(?:_[0-9a-f]{6,16})?$/i;
 
 /**
  * Normalize camelCase / kebab-case / dot.case keys into lowercase snake_case
@@ -100,7 +101,9 @@ export function isSensitiveFieldKeyName(key: string): boolean {
   const normalized = normalizeKeyForSensitivity(key);
   if (!normalized || BENIGN_TOKEN_KEY_RE.test(normalized)) return false;
   if (HEADER_SENSITIVE_KEY_EXACT.has(normalized) || HEADER_SENSITIVE_KEY_SUFFIX_RE.test(normalized)) return false;
-  return FIELD_SENSITIVE_KEY_EXACT.has(normalized) || FIELD_SENSITIVE_KEY_SUFFIX_RE.test(normalized);
+  return FIELD_SENSITIVE_KEY_EXACT.has(normalized)
+    || FIELD_SENSITIVE_KEY_SUFFIX_RE.test(normalized)
+    || AGENTDOCK_COOKIE_KEY_RE.test(normalized);
 }
 
 export function isSensitiveKeyName(key: string): boolean {
@@ -113,7 +116,7 @@ const PRIVATE_KEY_BLOCK_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----
 const URL_USERINFO_RE = /\b([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/\s@"'`<>]+)@/g;
 
 // Query / fragment sensitive parameters: ?t=..., &token=..., &access_token=..., #id_token=...
-const URL_SENSITIVE_PARAM_RE = /([?&#;]|&amp;)(t|token|access_token|refresh_token|id_token|auth_token|session_token|private_token|verification_token|api_key|apikey|api-key|access_key|secret_key|private_key|app_secret|client_secret|cli_secret|secret|password|passwd|pwd|sig|signature|auth|credential|credentials|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential|agentdock_web|agentdock_web_session)=([^&#\s"'`<>)\]},]*)/gi;
+const URL_SENSITIVE_PARAM_RE = /([?&#;]|&amp;)(t|token|access_token|refresh_token|id_token|auth_token|session_token|private_token|verification_token|api_key|apikey|api-key|access_key|secret_key|private_key|app_secret|client_secret|cli_secret|secret|password|passwd|pwd|sig|signature|auth|credential|credentials|x-amz-signature|x-amz-security-token|x-amz-credential|x-goog-signature|x-goog-credential|agentdock_web(?:_session)?(?:_[0-9a-f]{6,16})?)=([^&#\s"'`<>)\]},]*)/gi;
 
 // HTTP headers in raw text / curl commands.
 // Combined alternation prevents quoted curl headers (`-H "Cookie: ..."`) from being re-matched by unquoted line patterns.
@@ -130,8 +133,8 @@ const CURL_SENSITIVE_FLAG_RE = /(\s(?:--cookie|-b|--user|-u)(?:\s+|=))(["'])([^"
 const BEARER_TOKEN_RE = /\b(Bearer)\s+(?!\[REDACTED(?:_PRIVATE_KEY)?\])([^\s"'`,;}\]<>)]{4,})/gi;
 const BASIC_TOKEN_RE = /\b(Basic)\s+(?!\[REDACTED(?:_PRIVATE_KEY)?\])([A-Za-z0-9+/=]{12,}|[^\s"'`,;}\]<>)]+:[^\s"'`,;}\]<>)]+)/g;
 
-// Standalone cookie assignments for AgentDock web auth cookies
-const AGENTDOCK_COOKIE_ASSIGN_RE = /\b(agentdock_web(?:_session)?)=((?!\[REDACTED(?:_PRIVATE_KEY)?\])[^;\s"'`,}\])<>]+)/gi;
+// Standalone cookie assignments for AgentDock web auth cookies (including per-instance hashed names)
+const AGENTDOCK_COOKIE_ASSIGN_RE = /\b(agentdock_web(?:_session)?(?:_[0-9a-f]{6,16})?)=((?!\[REDACTED(?:_PRIVATE_KEY)?\])[^;\s"'`,}\])<>]+)/gi;
 
 // Standalone token prefixes (AgentDock v1., OpenAI/Anthropic sk-, GitHub ghp_/..., Feishu t-/u-, cli_secret, JWTs, etc.)
 const STANDALONE_TOKEN_PATTERNS: readonly RegExp[] = [

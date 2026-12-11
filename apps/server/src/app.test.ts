@@ -4,7 +4,7 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setWebPassword } from './web-password.js';
-import { verifyWebToken, webAccessCookieName } from './web-access.js';
+import { verifyWebToken, webAccessCookieName, webAccessCookieNameFor } from './web-access.js';
 import { buildApp, RECORD_EVENT_LIMIT, TURN_EVENT_BYTE_LIMIT, TURN_EVENT_ROW_LIMIT } from './app.js';
 import { ShareLinkService } from './share-link.js';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
@@ -1139,7 +1139,7 @@ describe('web access gate', () => {
     const ok = await login('open-sesame');
     expect(ok.statusCode).toBe(200);
     const cookie = String(ok.headers['set-cookie']).split(';')[0]!;
-    expect(cookie.startsWith(`${webAccessCookieName}=`)).toBe(true);
+    expect(cookie.startsWith(`${webAccessCookieNameFor('master', secret)}=`)).toBe(true);
     expect((await app.inject({ method: 'GET', url: '/api/agents', ...remote, headers: { ...remote.headers, cookie } })).statusCode).toBe(200);
 
     for (let i = 0; i < 10; i += 1) await login('nope');
@@ -1172,7 +1172,7 @@ describe('web access gate', () => {
     const response = await app.inject({ method: 'GET', url: '/api/sessions' });
     expect(response.statusCode).not.toBe(401);
     const cookie = (response.headers['set-cookie'] ?? '') as string;
-    expect(cookie).toContain('agentdock_web=');
+    expect(cookie).toContain(`${webAccessCookieNameFor('master', secret)}=`);
     expect(cookie).toContain('HttpOnly');
     // master 一年有效，对齐 defaultMasterTokenTtlMs。
     const maxAge = Number(cookie.match(/Max-Age=(\d+)/)?.[1]);
@@ -1211,7 +1211,8 @@ describe('web access gate', () => {
     const cookie = (probe.headers['set-cookie'] ?? '') as string;
     // 会话凭证写进独立 cookie 名：两者同名时，打开一张卡片链接会把控制台的全权 cookie
     // 覆盖成会话级，之后管理面全部 403，用户看到的是「鉴权自己坏了」。
-    expect(cookie).toContain('agentdock_web_session=');
+    expect(cookie).toContain(`${webAccessCookieNameFor('session', secret)}=`);
+    expect(cookie).not.toContain(`${webAccessCookieNameFor('master', secret)}=`);
     expect(cookie).not.toContain('agentdock_web=');
   });
 
@@ -1244,12 +1245,73 @@ describe('web access gate', () => {
     expect([302, 301]).toContain(plainMain.statusCode);
     expect(plainMain.headers.location).toBe('/main');
     const cookie = plainMain.headers['set-cookie'] as string;
-    expect(cookie).toContain('agentdock_web=');
+    expect(cookie).toContain(`${webAccessCookieNameFor('master', secret)}=`);
     expect(cookie).toContain('HttpOnly');
 
     const withRightPane = await app.inject({ method: 'GET', url: `/main?right=terminal&t=${masterToken}` });
     expect([302, 301]).toContain(withRightPane.statusCode);
     expect(withRightPane.headers.location).toBe('/main?right=terminal');
+  });
+
+  it('isolates auth cookies across multiple instances on the same host while keeping legacy cookie fallback (#78)', async () => {
+    const secretA = 'multi-instance-secret-A-0123456789';
+    const secretB = 'multi-instance-secret-B-9876543210';
+    const runtimeStub = { listAgents: vi.fn(async () => []), listSessions: vi.fn(async () => []), getEventPage: vi.fn(async () => []), maxEventSequence: vi.fn(async () => 0) } as any;
+    const appA = await buildApp(runtimeStub, { webAuth: { enabled: true, secret: secretA }, lark: { env: {} } });
+    const appB = await buildApp(runtimeStub, { webAuth: { enabled: true, secret: secretB }, lark: { env: {} } });
+    apps.push(appA, appB);
+
+    const { issueMasterToken, issueSessionToken } = await import('./web-access.js');
+    const tokenA = issueMasterToken(secretA);
+    const tokenB = issueMasterToken(secretB);
+
+    const remoteA = { remoteAddress: '192.168.1.20', headers: { host: '192.168.1.9:4310' } };
+    const remoteB = { remoteAddress: '192.168.1.20', headers: { host: '192.168.1.9:4311' } };
+
+    // Simulate a single browser cookie jar shared across ports on the same host (RFC 6265)
+    const jar = new Map<string, string>();
+    const absorbSetCookie = (setCookieHeader: string | string[] | undefined) => {
+      const entries = Array.isArray(setCookieHeader) ? setCookieHeader : setCookieHeader ? [setCookieHeader] : [];
+      for (const entry of entries) {
+        const pair = entry.split(';')[0] ?? '';
+        const eq = pair.indexOf('=');
+        if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+      }
+    };
+    const jarHeader = () => [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+
+    const loginA = await appA.inject({ method: 'GET', url: `/?t=${tokenA}`, ...remoteA });
+    expect(loginA.statusCode).toBe(302);
+    absorbSetCookie(loginA.headers['set-cookie']);
+
+    const loginB = await appB.inject({ method: 'GET', url: `/?t=${tokenB}`, ...remoteB });
+    expect(loginB.statusCode).toBe(302);
+    absorbSetCookie(loginB.headers['set-cookie']);
+
+    expect(jar.has(webAccessCookieNameFor('master', secretA))).toBe(true);
+    expect(jar.has(webAccessCookieNameFor('master', secretB))).toBe(true);
+    expect(jar.size).toBe(2);
+
+    // Both instances stay authenticated when the browser sends the shared host cookie jar
+    expect((await appA.inject({ method: 'GET', url: '/api/agents', ...remoteA, headers: { ...remoteA.headers, cookie: jarHeader() } })).statusCode).toBe(200);
+    expect((await appB.inject({ method: 'GET', url: '/api/agents', ...remoteB, headers: { ...remoteB.headers, cookie: jarHeader() } })).statusCode).toBe(200);
+
+    // Session card links on both instances also stay isolated
+    const sessA = await appA.inject({ method: 'GET', url: `/sessions/ses_a?t=${issueSessionToken('ses_a', secretA)}`, ...remoteA });
+    const sessB = await appB.inject({ method: 'GET', url: `/sessions/ses_b?t=${issueSessionToken('ses_b', secretB)}`, ...remoteB });
+    absorbSetCookie(sessA.headers['set-cookie']);
+    absorbSetCookie(sessB.headers['set-cookie']);
+    expect(jar.has(webAccessCookieNameFor('session', secretA))).toBe(true);
+    expect(jar.has(webAccessCookieNameFor('session', secretB))).toBe(true);
+
+    // Legacy unscoped cookie still works for CLI and pre-upgrade sessions
+    const legacy = await appA.inject({
+      method: 'GET',
+      url: '/api/agents',
+      ...remoteA,
+      headers: { ...remoteA.headers, cookie: `${webAccessCookieName}=${encodeURIComponent(tokenA)}` }
+    });
+    expect(legacy.statusCode).toBe(200);
   });
 
   it('scopes a session token to its own session and keeps management routes closed', async () => {

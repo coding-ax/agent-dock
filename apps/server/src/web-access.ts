@@ -1,4 +1,4 @@
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 /**
  * 本地 Web 控制台访问防护：签名令牌 + 全局中间件。
@@ -99,14 +99,49 @@ export function parseCookieHeader(header: string | undefined, name: string): str
     if (equals < 0) continue;
     if (part.slice(0, equals).trim() !== name) continue;
     const value = part.slice(equals + 1).trim();
-    return value ? decodeURIComponent(value) : undefined;
+    if (!value) return undefined;
+    try { return decodeURIComponent(value); }
+    catch { return value; }
   }
   return undefined;
 }
 
-/** 凭证该写进哪个 cookie：master 与 session 各自一个名字，互不覆盖。 */
-export function webAccessCookieNameFor(kind: WebTokenKind): string {
-  return kind === 'master' ? webAccessCookieName : webAccessSessionCookieName;
+/**
+ * 基于实例 web.access_secret 生成 8 位稳定短哈希后缀：
+ * RFC 6265 规定浏览器 Cookie 仅按 Host（域名 / IP）隔离而不区分端口，
+ * 同主机多端口（含 Docker 端口映射）部署多个独立实例时，通过每实例不同的
+ * Cookie 后缀避免互相覆盖导致登录态互踢；确定性派生保证重启不漂移且不泄露 secret。
+ */
+export function webAccessCookieSuffix(secret: string): string {
+  return createHash('sha256').update(`agentdock-cookie:${secret}`).digest('hex').slice(0, 8);
+}
+
+/** 凭证该写进哪个 cookie：master 与 session 各自一个名字；传入 secret 时带实例级短哈希后缀。 */
+export function webAccessCookieNameFor(kind: WebTokenKind, secret?: string): string {
+  const base = kind === 'master' ? webAccessCookieName : webAccessSessionCookieName;
+  const trimmed = secret?.trim();
+  return trimmed ? `${base}_${webAccessCookieSuffix(trimmed)}` : base;
+}
+
+/**
+ * 从 Cookie 头中验证本实例 Web 凭证：
+ * 优先读取实例级 Cookie（agentdock_web_<hash> / agentdock_web_session_<hash>），
+ * 同时向后兼容回退读取旧全局名（agentdock_web / agentdock_web_session），
+ * 保持 master 优先级高于 session 且不破坏内部 CLI 与升级过渡期会话。
+ */
+export function verifyWebTokenFromCookies(header: string | undefined, secret: string, now = Date.now()): VerifiedWebToken | null {
+  if (!header) return null;
+  const candidates = [
+    webAccessCookieNameFor('master', secret),
+    webAccessCookieName,
+    webAccessCookieNameFor('session', secret),
+    webAccessSessionCookieName
+  ];
+  for (const name of candidates) {
+    const claim = verifyWebToken(parseCookieHeader(header, name), secret, now);
+    if (claim) return claim;
+  }
+  return null;
 }
 
 /** 回环源地址：127.0.0.0/8、::1，以及 IPv6 映射形式 ::ffff:127.0.0.1。 */

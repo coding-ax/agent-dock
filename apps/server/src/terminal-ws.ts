@@ -3,7 +3,7 @@ import type { Duplex } from 'node:stream';
 import { WebSocketServer } from 'ws';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { attachHerdrTerminal } from '@agent-dock/agent-dock-herder-client';
-import { isLocalOwnerRequest, issueMasterToken, parseCookieHeader, sessionTokenAllows, verifyWebToken, webAccessCookieName, webAccessSessionCookieName } from './web-access.js';
+import { isLocalOwnerRequest, issueMasterToken, sessionTokenAllows, verifyWebToken, verifyWebTokenFromCookies } from './web-access.js';
 import { TerminalManager, encodeFrame, parseTerminalFrame, type TerminalFrame } from './terminal-manager.js';
 
 const TERMINAL_PATH = /^\/api\/sessions\/([^/]+)\/terminal$/;
@@ -47,8 +47,7 @@ export function registerTerminalWebSockets(server: Server, runtime: AgentDockRun
         // 必须同时要求回环 Host 头且非跨站发起（详见 isLocalOwnerRequest）。
         const queryClaim = verifyWebToken(url.searchParams.get('t') ?? undefined, secret);
         const presented = queryClaim
-          ?? verifyWebToken(parseCookieHeader(request.headers.cookie, webAccessCookieName), secret)
-          ?? verifyWebToken(parseCookieHeader(request.headers.cookie, webAccessSessionCookieName), secret);
+          ?? verifyWebTokenFromCookies(request.headers.cookie, secret);
         const forwardedFor = request.headers['x-forwarded-for'];
         const localOwner = isLocalOwnerRequest({ address: request.socket.remoteAddress, host: request.headers.host, fetchSite: request.headers['sec-fetch-site'], forwardedFor: Array.isArray(forwardedFor) ? forwardedFor.join(',') : forwardedFor });
         // 显式验签通过的链接按其自身作用域生效（会话链接只能进本会话终端），本机直连补发不覆盖。

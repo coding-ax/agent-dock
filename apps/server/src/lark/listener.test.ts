@@ -4040,3 +4040,268 @@ describe('Lark topic root message context injection (Issue #19)', () => {
     expect(formatLarkCardTaskName(promptWithNestedMarker)).toBe('王五: 真正的当前提问');
   });
 });
+
+describe('Lark p2p thread reply, root context & reconciliation (#77)', () => {
+  it('replies inside the p2p thread, loads thread root context, and persists reply_in_thread metadata', async () => {
+    const repo = createRepositories(':memory:');
+    bindingRepositories.push(repo);
+    const runtime = {
+      start: vi.fn(async () => session),
+      getSession: vi.fn(async () => session),
+      subscribe: vi.fn(() => vi.fn()),
+      send: vi.fn(async () => {}),
+      interrupt: vi.fn()
+    };
+    const service = {
+      getUserName: vi.fn(async (openId: string) => openId === 'ou_root' ? '用户甲' : '小明'),
+      getMessage: vi.fn(async () => ({
+        messageId: 'om_p2p_root',
+        chatId: 'oc_p2p_chat',
+        messageType: 'text',
+        createTime: '1000',
+        sender: { id: 'ou_root', type: 'user' },
+        rawContent: JSON.stringify({ text: '单聊话题根消息：帮我排查线上 502' }),
+        mentions: [],
+        deleted: false,
+        updated: false
+      })),
+      addReaction: vi.fn(async () => ({ reactionId: 'r_1' })),
+      deleteReaction: vi.fn(async () => {}),
+      send: vi.fn(async () => ({ messageId: 'om_top_card' })),
+      reply: vi.fn(async () => ({ messageId: 'om_thread_card' })),
+      update: vi.fn(async () => ({}))
+    };
+
+    const coordinator = new LarkMessageCoordinator(
+      runtime as any,
+      service as any,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      Math.random,
+      'ou_bot',
+      undefined,
+      repo.channelMappings
+    );
+
+    await coordinator.handle({
+      messageId: 'om_p2p_reply',
+      rootId: 'om_p2p_root',
+      parentId: 'om_p2p_middle',
+      threadId: 'omt_p2p_thread_1',
+      chatId: 'oc_p2p_chat',
+      chatType: 'p2p',
+      messageType: 'text',
+      content: JSON.stringify({ text: '继续看看这个话题的日志' }),
+      senderOpenId: 'ou_user',
+      mentions: []
+    }, config);
+
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledOnce());
+
+    // Card delivered via service.reply inside the original p2p thread, not top-level service.send
+    expect(service.reply).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_p2p_reply',
+      replyInThread: true
+    }));
+    expect(service.send).not.toHaveBeenCalled();
+
+    // Thread root loaded for p2p thread follow-up
+    const sentPrompt = runtime.send.mock.calls[0]?.[1] as string;
+    expect(sentPrompt).toContain('==== 话题根消息 ====');
+    expect(sentPrompt).toContain('单聊话题根消息：帮我排查线上 502');
+    expect(sentPrompt).toContain('==== 当前消息 ====\n小明: 继续看看这个话题的日志');
+
+    // Persisted card mapping preserves reply_message_id and reply_in_thread for restart reconciliation
+    let mappings: Awaited<ReturnType<typeof repo.channelMappings.list>> = [];
+    await vi.waitFor(async () => {
+      mappings = await repo.channelMappings.list(`lark-card:${config.appId}`);
+      expect(mappings).toHaveLength(1);
+    });
+    const persisted = JSON.parse(mappings[0]!.extra ?? '{}');
+    expect(persisted.reply_message_id).toBe('om_p2p_reply');
+    expect(persisted.reply_in_thread).toBe(true);
+    coordinator.stop();
+  });
+
+  it('delivers quiet-mode final replies inside the p2p thread via replyText', async () => {
+    let listenerCb: ((event: AgentEvent) => void) | undefined;
+    const runtime = {
+      start: vi.fn(async () => session),
+      getSession: vi.fn(async () => session),
+      subscribe: vi.fn((_sid: string, cb: (event: AgentEvent) => void) => {
+        listenerCb = cb;
+        return vi.fn();
+      }),
+      send: vi.fn(async () => {
+        listenerCb?.(agentEvent(1, 'text', { text: '单聊话题静默回复结果' }));
+        listenerCb?.(agentEvent(2, 'completed', {}));
+      }),
+      interrupt: vi.fn()
+    };
+    const service = {
+      getUserName: vi.fn(async () => '小明'),
+      addReaction: vi.fn(async () => ({})),
+      deleteReaction: vi.fn(async () => {}),
+      send: vi.fn(async () => ({ messageId: 'om_card' })),
+      reply: vi.fn(async () => ({ messageId: 'om_reply_card' })),
+      update: vi.fn(async () => ({})),
+      sendText: vi.fn(async () => ({ messageId: 'om_top_text' })),
+      replyText: vi.fn(async () => ({ messageId: 'om_thread_text' }))
+    };
+
+    const coordinator = new LarkMessageCoordinator(runtime as any, service as any, { info: vi.fn(), warn: vi.fn(), error: vi.fn() });
+    await coordinator.handle({
+      messageId: 'om_p2p_quiet',
+      rootId: 'om_p2p_root',
+      threadId: 'omt_p2p_thread_2',
+      chatId: 'oc_p2p_chat',
+      chatType: 'p2p',
+      messageType: 'text',
+      content: JSON.stringify({ text: '静默回答我' }),
+      senderOpenId: 'ou_user',
+      mentions: []
+    }, { ...config, quietReply: true });
+
+    await vi.waitFor(() => expect(service.replyText).toHaveBeenCalledOnce());
+    expect(service.replyText).toHaveBeenCalledWith({
+      messageId: 'om_p2p_quiet',
+      text: '单聊话题静默回复结果',
+      replyInThread: true
+    });
+    expect(service.sendText).not.toHaveBeenCalled();
+    coordinator.stop();
+  });
+
+  it('reconciles a persisted p2p thread task back into the original thread when original card cannot be updated', async () => {
+    const repo = createRepositories(':memory:');
+    bindingRepositories.push(repo);
+    const runtimeTask = {
+      id: 'task_reconcile_p2p',
+      sessionId: session.id,
+      prompt: '小明: 排查单聊话题',
+      status: 'completed',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    const runtime = {
+      start: vi.fn(async () => session),
+      getSession: vi.fn(async () => session),
+      subscribe: vi.fn(() => vi.fn()),
+      send: vi.fn(async () => {}),
+      interrupt: vi.fn(),
+      getTasks: vi.fn(async () => [runtimeTask]),
+      getEvents: vi.fn(async () => [
+        agentEvent(1, 'text', { role: 'user', text: '小明: 排查单聊话题', taskId: runtimeTask.id }),
+        agentEvent(2, 'text', { text: '重启补偿终态结果' }),
+        agentEvent(3, 'task', { task: runtimeTask })
+      ])
+    };
+    const service = {
+      getUserName: vi.fn(async () => '小明'),
+      addReaction: vi.fn(async () => ({})),
+      deleteReaction: vi.fn(async () => {}),
+      send: vi.fn(async () => ({ messageId: 'om_top_card' })),
+      reply: vi.fn(async () => ({ messageId: 'om_thread_card_1' })),
+      update: vi.fn(async () => { throw messageMissingError(); })
+    };
+
+    const coordinator1 = new LarkMessageCoordinator(
+      runtime as any,
+      service as any,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      Math.random,
+      'ou_bot',
+      undefined,
+      repo.channelMappings
+    );
+    await coordinator1.handle({
+      messageId: 'om_p2p_reconcile_msg',
+      threadId: 'omt_p2p_thread_3',
+      chatId: 'oc_p2p_chat',
+      chatType: 'p2p',
+      messageType: 'text',
+      content: JSON.stringify({ text: '排查单聊话题' }),
+      senderOpenId: 'ou_user',
+      mentions: []
+    }, config);
+    await vi.waitFor(async () => {
+      expect(service.reply).toHaveBeenCalledTimes(1);
+      expect(await repo.channelMappings.list(`lark-card:${config.appId}`)).toHaveLength(1);
+    });
+    coordinator1.stop();
+
+    // Simulate process restart and reconcile
+    service.reply.mockClear();
+    service.send.mockClear();
+    const coordinator2 = new LarkMessageCoordinator(
+      runtime as any,
+      service as any,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      Math.random,
+      'ou_bot',
+      undefined,
+      repo.channelMappings
+    );
+    await coordinator2.reconcile(config);
+
+    expect(service.reply).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_p2p_reconcile_msg',
+      replyInThread: true,
+      state: 'completed'
+    }));
+    expect(service.send).not.toHaveBeenCalled();
+    coordinator2.stop();
+  });
+
+  it('keeps non-threaded p2p messages delivering to main chat via send/sendText', async () => {
+    let listenerCb: ((event: AgentEvent) => void) | undefined;
+    const runtime = {
+      start: vi.fn(async () => session),
+      getSession: vi.fn(async () => session),
+      subscribe: vi.fn((_sid: string, cb: (event: AgentEvent) => void) => {
+        listenerCb = cb;
+        return vi.fn();
+      }),
+      send: vi.fn(async () => {
+        listenerCb?.(agentEvent(1, 'text', { text: '主窗口静默回答' }));
+        listenerCb?.(agentEvent(2, 'completed', {}));
+      }),
+      interrupt: vi.fn()
+    };
+    const service = {
+      getUserName: vi.fn(async () => '小明'),
+      addReaction: vi.fn(async () => ({})),
+      deleteReaction: vi.fn(async () => {}),
+      send: vi.fn(async () => ({ messageId: 'om_main_card' })),
+      reply: vi.fn(async () => ({ messageId: 'om_reply_card' })),
+      update: vi.fn(async () => ({})),
+      sendText: vi.fn(async () => ({ messageId: 'om_main_text' })),
+      replyText: vi.fn(async () => ({ messageId: 'om_reply_text' }))
+    };
+
+    const coordinator = new LarkMessageCoordinator(runtime as any, service as any, { info: vi.fn(), warn: vi.fn(), error: vi.fn() });
+    await coordinator.handle({
+      messageId: 'om_p2p_main_1',
+      chatId: 'oc_p2p_chat',
+      chatType: 'p2p',
+      messageType: 'text',
+      content: JSON.stringify({ text: '普通私聊卡片' }),
+      senderOpenId: 'ou_user',
+      mentions: []
+    }, config);
+    await vi.waitFor(() => expect(service.send).toHaveBeenCalledOnce());
+    expect(service.reply).not.toHaveBeenCalled();
+
+    await coordinator.handle({
+      messageId: 'om_p2p_main_2',
+      chatId: 'oc_p2p_chat',
+      chatType: 'p2p',
+      messageType: 'text',
+      content: JSON.stringify({ text: '普通私聊静默' }),
+      senderOpenId: 'ou_user',
+      mentions: []
+    }, { ...config, quietReply: true });
+    await vi.waitFor(() => expect(service.sendText).toHaveBeenCalledOnce());
+    expect(service.replyText).not.toHaveBeenCalled();
+    coordinator.stop();
+  });
+});
