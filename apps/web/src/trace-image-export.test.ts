@@ -1,5 +1,8 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { Session, Task } from './api';
 import { I18nProvider, resetLocaleForTest } from './i18n';
@@ -17,7 +20,9 @@ import {
   computeDefaultSelectionForTurn,
   filterTraceSectionsForExport,
   formatTraceImageFilename,
+  includeActivitiesForSelectedTurns,
   makeBlockRedactionKey,
+  resolveAnchorTurnIdFromSelection,
   sectionSelectionId,
   selectOnlyMessageIds,
   splitMarkdownIntoMaskableBlocks,
@@ -29,6 +34,7 @@ import { TraceShareCard } from './TraceShareCard';
 import { TraceImageExportDialog } from './TraceImageExportDialog';
 
 const CJK_RE = /[\u4e00-\u9fff]/;
+const here = dirname(fileURLToPath(import.meta.url));
 
 const sampleSession: Session = {
   id: 'ses_share_1',
@@ -306,6 +312,22 @@ describe('trace image selection filtering & multi-select state', () => {
     const defaults = computeDefaultSelectionForTurn(turns, turns[0]!.turnId, 'reply_only');
     expect(defaults).toEqual(['event:ev_a1']);
 
+    // Anchor turn resolution preserves the turn selected by the user rather than jumping to the last turn
+    expect(resolveAnchorTurnIdFromSelection(turns, new Set(['event:ev_u1', 'event:ev_a1']))).toBe(turns[0]!.turnId);
+    expect(resolveAnchorTurnIdFromSelection(turns, new Set(['event:ev_a2']))).toBe(turns[1]!.turnId);
+    expect(resolveAnchorTurnIdFromSelection(turns, new Set())).toBe(turns[1]!.turnId);
+
+    // Enabling trace detail in custom mode auto-includes activity blocks for selected turns
+    const activityItem = items.find(i => i.kind === 'activity')!;
+    const withActivities = includeActivitiesForSelectedTurns(items, new Set(['event:ev_u1', 'event:ev_a1']));
+    expect(withActivities.has(activityItem.id)).toBe(true);
+    expect(withActivities.has('event:ev_u1')).toBe(true);
+    expect(withActivities.has('event:ev_a1')).toBe(true);
+
+    // Turns without activity remain untouched
+    const noActivityTurn = includeActivitiesForSelectedTurns(items, new Set(['event:ev_u2', 'event:ev_a2']));
+    expect(noActivityTurn.has(activityItem.id)).toBe(false);
+
     const filename = formatTraceImageFilename('Architecture Review & SQL!', new Date(2026, 11, 9, 10, 20, 30));
     expect(filename).toBe('agent-dock-trace-architecture-review-sql-20261209-102030.png');
   });
@@ -434,7 +456,7 @@ describe('markdown block splitter & manual click-to-mask state', () => {
 });
 
 describe('TraceImageExportDialog bilingual UI & theme parity', () => {
-  function renderStudio(locale: 'zh-CN' | 'en-US') {
+  function renderStudio(locale: 'zh-CN' | 'en-US', scope: 'multiple' | 'with_prompt' = 'multiple') {
     resetLocaleForTest(locale, locale);
     const turns = buildSampleTurns();
     return renderToStaticMarkup(
@@ -444,42 +466,68 @@ describe('TraceImageExportDialog bilingual UI & theme parity', () => {
         createElement(TraceImageExportDialog, {
           session: sampleSession,
           turns,
-          initialScope: 'with_prompt',
+          initialScope: scope,
           initialAnchorTurnId: turns[0]!.turnId,
+          initialSelectedIds: scope === 'multiple' ? ['event:ev_u1', 'event:ev_a1'] : undefined,
+          onPickOnTimeline: () => undefined,
           onClose: () => undefined
         })
       )
     );
   }
 
-  it('renders complete Chinese studio controls, preview hint, and export buttons', () => {
+  it('renders refined Chinese studio controls, preview hint, and export buttons without blunt copy', () => {
     const html = renderStudio('zh-CN');
-    expect(html).toContain('导出分享图');
-    expect(html).toContain('含提问');
-    expect(html).toContain('仅回复');
-    expect(html).toContain('多选');
-    expect(html).toContain('显示主题眉题');
-    expect(html).toContain('隐藏发送者与时间');
-    expect(html).toContain('自动脱敏路径与密钥');
+    expect(html).toContain('导出对话图片');
+    expect(html).toContain('自选内容');
+    expect(html).toContain('完整问答');
+    expect(html).toContain('助手回复');
+    expect(html).toContain('返回对话重新勾选');
+    expect(html).toContain('显示顶部标题栏');
+    expect(html).toContain('隐藏身份与时间');
+    expect(html).toContain('敏感信息自动脱敏');
     expect(html).toContain('显示来源页脚与二维码');
-    expect(html).toContain('查看渲染图');
+    expect(html).toContain('预览成品图');
     expect(html).toContain('下载 PNG');
     expect(html).toContain('复制图片');
     expect(html).toContain('data-testid="trace-share-card"');
+    expect(html).not.toContain('仅回复');
+    expect(html).not.toContain('主题眉题');
   });
 
   it('renders clean English studio with zero CJK leakage', () => {
     const html = renderStudio('en-US');
-    expect(html).toContain('Export Share Image');
-    expect(html).toContain('With Prompt');
-    expect(html).toContain('Reply Only');
-    expect(html).toContain('Show topic eyebrow');
-    expect(html).toContain('Hide sender &amp; timestamps');
-    expect(html).toContain('Auto-redact paths &amp; secrets');
-    expect(html).toContain('Show footer &amp; QR code');
-    expect(html).toContain('View Rendered Image');
+    expect(html).toContain('Export as Image');
+    expect(html).toContain('Custom');
+    expect(html).toContain('Full Turn');
+    expect(html).toContain('Assistant');
+    expect(html).toContain('Reselect in Conversation');
+    expect(html).toContain('Show Header');
+    expect(html).toContain('Hide Sender &amp; Time');
+    expect(html).toContain('Auto-Redact Secrets &amp; Paths');
+    expect(html).toContain('Show Footer &amp; QR Code');
+    expect(html).toContain('Preview Image');
     expect(html).toContain('Download PNG');
     expect(html).toContain('Copy Image');
     expect(CJK_RE.test(html)).toBe(false);
+  });
+
+  it('keeps timeline free of cluttered per-message share buttons and converges on select-first single entry', () => {
+    const timelineItems = readFileSync(join(here, 'TimelineItems.tsx'), 'utf8');
+    const sessionPane = readFileSync(join(here, 'SessionPane.tsx'), 'utf8');
+
+    // Removed cluttered dual/per-message buttons
+    expect(timelineItems).not.toContain('message-export-image-btn');
+    expect(timelineItems).not.toContain('分享图');
+    expect(sessionPane).not.toContain('turn-export-image-btn-');
+    expect(sessionPane).not.toContain('turn-export-reply-only-btn-');
+    expect(sessionPane).not.toContain('turn-enter-multiselect-btn-');
+    expect(sessionPane).not.toContain("id: 'select-share-image'");
+
+    // Restrained single entry + select-first flow wired cleanly
+    expect(sessionPane).toContain('testId="session-export-image-btn"');
+    expect(sessionPane).toContain('data-testid={`turn-select-export-btn-${turn.turnId}`}');
+    expect(sessionPane).toContain('data-testid="timeline-multi-select-bar"');
+    expect(sessionPane).toContain("id: 'export-image'");
   });
 });

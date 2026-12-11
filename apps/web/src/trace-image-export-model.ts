@@ -430,6 +430,38 @@ export function selectOnlyMessageIds(items: readonly SelectableTraceItem[]): Set
   return new Set(items.filter(item => item.isMessage).map(item => item.id));
 }
 
+/** 根据当前已勾选的内容推导锚点轮次（取已勾选的最后一轮），供弹窗内快捷切回「完整问答 / 助手回复」时保持同一轮。 */
+export function resolveAnchorTurnIdFromSelection(
+  turns: readonly TimelineTurn[],
+  selectedIds: ReadonlySet<string>
+): string | undefined {
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i]!;
+    if (turn.sections.some(section => isExportableSection(section) && selectedIds.has(sectionSelectionId(section)))) {
+      return turn.turnId;
+    }
+  }
+  return resolveDefaultAnchorTurnId(turns);
+}
+
+/** 在自选模式下切换执行过程为摘要/详细时，若已选内容尚未包含过程块，则自动补充所选轮次的过程块。 */
+export function includeActivitiesForSelectedTurns(
+  items: readonly SelectableTraceItem[],
+  selectedIds: ReadonlySet<string>
+): Set<string> {
+  const hasSelectedActivity = items.some(item => item.kind === 'activity' && selectedIds.has(item.id));
+  if (hasSelectedActivity) return new Set(selectedIds);
+  const selectedTurnIds = new Set(items.filter(item => selectedIds.has(item.id)).map(item => item.turnId));
+  if (selectedTurnIds.size === 0) return new Set(selectedIds);
+  const next = new Set(selectedIds);
+  for (const item of items) {
+    if (item.kind === 'activity' && selectedTurnIds.has(item.turnId)) {
+      next.add(item.id);
+    }
+  }
+  return next;
+}
+
 export function filterTraceSectionsForExport(input: {
   turns: readonly TimelineTurn[];
   scope: TraceImageScope;

@@ -41,7 +41,7 @@ export const UserMessageTime = memo(function UserMessageTime({ timestamp }: { ti
 
 /**
  * 一轮的时间线容器。时间角标本身不进 Tab 序列；已结束的轮次由一个容器承载唯一的
- * 键盘停靠点，聚焦轮内任意位置或悬停整轮都会显示这一处时间与快捷分享操作。
+ * 键盘停靠点，聚焦轮内任意位置或悬停整轮都会显示这一处时间与克制的轻量操作图标。
  */
 export const TimelineTurn = memo(function TimelineTurn({
   turnId,

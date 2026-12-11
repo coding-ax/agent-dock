@@ -85,12 +85,12 @@ import {
   collectSelectableTraceItems,
   computeDefaultSelectionForTurn,
   isExportableSection,
+  resolveAnchorTurnIdFromSelection,
   sectionSelectionId,
   selectOnlyMessageIds,
   toggleSelectionId,
   toggleTurnSelection,
   turnHasExportableContent,
-  turnHasPromptAndReply,
   type TraceDetailLevel,
   type TraceImageScope
 } from './trace-image-export-model';
@@ -1528,6 +1528,13 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     return map;
   }, [selectableShareItems]);
 
+  const hasSelectableTraces = useMemo(
+    () => selectableShareItems.some(item => !item.isMessage),
+    [selectableShareItems]
+  );
+
+  const exportableTurnCount = selectableShareItemsByTurn.size;
+
   const selectedShareCounts = useMemo(() => {
     let messages = 0;
     let traces = 0;
@@ -1551,17 +1558,16 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   }, []);
 
   const enterShareSelectMode = useCallback((initialIds?: readonly string[]) => {
-    if (initialIds && initialIds.length > 0) {
-      setSelectedShareIds(new Set(initialIds));
-    } else {
-      const latestTurn = [...timelineTurns].reverse().find(turnHasExportableContent);
-      const defaults = latestTurn
-        ? computeDefaultSelectionForTurn(timelineTurns, latestTurn.turnId, 'with_prompt', false)
-        : [];
-      setSelectedShareIds(new Set(defaults));
-    }
+    setSelectedShareIds(initialIds && initialIds.length > 0 ? new Set(initialIds) : new Set());
     setImageExportState(null);
     setShareSelectMode(true);
+  }, []);
+
+  const selectLatestShareTurn = useCallback(() => {
+    const latestTurn = [...timelineTurns].reverse().find(turnHasExportableContent);
+    if (!latestTurn) return;
+    const defaults = computeDefaultSelectionForTurn(timelineTurns, latestTurn.turnId, 'with_prompt', false);
+    setSelectedShareIds(new Set(defaults));
   }, [timelineTurns]);
 
   const exitShareSelectMode = useCallback(() => {
@@ -1575,13 +1581,14 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     const hasActivity = selectableShareItems.some(item => item.kind === 'activity' && selectedShareIds.has(item.id));
     openShareImageStudio({
       scope: 'multiple',
+      anchorTurnId: resolveAnchorTurnIdFromSelection(timelineTurns, selectedShareIds),
       initialSelectedIds: ids,
       initialTraceDetail: hasActivity ? 'compact' : 'messages_only'
     });
-  }, [selectedShareIds, selectableShareItems, openShareImageStudio]);
+  }, [selectedShareIds, selectableShareItems, timelineTurns, openShareImageStudio]);
 
   // ⋯ 菜单：统一收纳当前会话级操作（交互插件、定时任务、系统提示词、飞书托管、同步、归档等），
-  // 顶栏只保留搜索、导出分享图、副屏与「更多」，零重复、高呼吸感。
+  // 顶栏只保留搜索、导出对话图片、副屏与「更多」，零重复、高呼吸感。
   const enabledPluginsCount = enabledOutputPluginIds.size;
   const totalPluginsCount = composerOutputPlugins.length;
   const hasPluginOverrides = composerOutputPlugins.some(item => item.override !== null);
@@ -1623,8 +1630,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         onSelect: () => openAppDialog('schedule', { sessionId: session.id })
       } satisfies SessionMenuItem] : []),
       ...(session.systemPrompt ? [{ id: 'system-prompt', label: L("查看系统提示词", "View System Prompt"), icon: <BookOpen size={16}/>, onSelect: () => openAppDialog('system-prompt', { sessionId: session.id }) } satisfies SessionMenuItem] : []),
-      { id: 'export-image', label: L("导出分享图", "Export Share Image"), icon: <ImageDown size={16}/>, disabled: selectableShareItems.length === 0, onSelect: () => openShareImageStudio({ scope: 'with_prompt' }) },
-      { id: 'select-share-image', label: shareSelectMode ? L("退出多选模式", "Exit Multi-Select") : L("多选导出分享图", "Select Messages for Image"), icon: <ListChecks size={16}/>, disabled: selectableShareItems.length === 0, onSelect: () => { if (shareSelectMode) exitShareSelectMode(); else enterShareSelectMode(); } },
+      { id: 'export-image', label: shareSelectMode ? L("退出图片选择", "Exit Image Selection") : L("导出对话图片", "Export as Image"), icon: <ImageDown size={16}/>, disabled: selectableShareItems.length === 0, onSelect: () => { if (shareSelectMode) exitShareSelectMode(); else enterShareSelectMode(); } },
       { id: 'export-trace', label: L("导出 Trace", "Export Trace"), icon: <FileDown size={16}/>, onSelect: () => openAppDialog('export-trace', { sessionId: session.id }) },
       ...(secondary && onOpenRawLog ? [{ id: 'raw-log', label: L("原始日志", "Raw Logs"), icon: <ScrollText size={16}/>, onSelect: () => onOpenRawLog(session.id) } satisfies SessionMenuItem] : [])
     ] },
@@ -1932,10 +1938,10 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
           <IconButton label={L(`搜索对话内容（${shortcutLabel('f')}）`, `Search conversation (${shortcutLabel('f')})`)} active={searchOpen} onClick={() => { if (searchOpen) closeTimelineSearch(); else openTimelineSearch(); }}><Search size={15}/></IconButton>
           <IconButton
             testId="session-export-image-btn"
-            label={L("导出分享图", "Export Share Image")}
+            label={shareSelectMode ? L("退出图片选择", "Exit Image Selection") : L("导出对话图片", "Export as Image")}
             disabled={selectableShareItems.length === 0}
             active={shareSelectMode || Boolean(imageExportState)}
-            onClick={() => openShareImageStudio({ scope: 'with_prompt' })}
+            onClick={() => { if (shareSelectMode) exitShareSelectMode(); else enterShareSelectMode(); }}
           >
             <ImageDown size={15}/>
           </IconButton>
@@ -1976,79 +1982,47 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
 
               const turnSelectableItems = selectableShareItemsByTurn.get(turn.turnId) ?? [];
               const turnExportable = turnSelectableItems.length > 0;
-              const hasPromptAndReply = turnHasPromptAndReply(turn);
               const turnAllSelected = turnExportable && turnSelectableItems.every(item => selectedShareIds.has(item.id));
               const turnSelectedCount = turnExportable
                 ? turnSelectableItems.filter(item => selectedShareIds.has(item.id)).length
                 : 0;
 
               const turnHoverActions = !shareSelectMode && turnExportable ? (
-                <>
-                  <HoverTooltip
-                    content={
-                      hasPromptAndReply
-                        ? L('导出本轮分享图（含提问与回复）', 'Export turn as image (with prompt)')
-                        : L('导出分享图', 'Export as Image')
-                    }
+                <HoverTooltip content={L('选择此轮导出图片', 'Select to export as image')}>
+                  <button
+                    type="button"
+                    data-testid={`turn-select-export-btn-${turn.turnId}`}
+                    aria-label={L('选择此轮导出图片', 'Select to export as image')}
+                    onClick={() => enterShareSelectMode(
+                      computeDefaultSelectionForTurn(timelineTurns, turn.turnId, 'with_prompt', false)
+                    )}
+                    className="grid h-5 w-5 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
                   >
-                    <button
-                      type="button"
-                      data-testid={`turn-export-image-btn-${turn.turnId}`}
-                      aria-label={
-                        hasPromptAndReply
-                          ? L('导出本轮分享图（含提问与回复）', 'Export turn as image (with prompt)')
-                          : L('导出分享图', 'Export as Image')
-                      }
-                      onClick={() => openShareImageStudio({
-                        scope: hasPromptAndReply ? 'with_prompt' : 'reply_only',
-                        anchorTurnId: turn.turnId
-                      })}
-                      className="inline-flex h-5 items-center gap-1 rounded-md px-1.5 text-[11px] font-medium leading-3 text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
-                    >
-                      <ImageDown size={11.5}/>
-                      <span>{L('分享图', 'Share Image')}</span>
-                    </button>
-                  </HoverTooltip>
-                  {hasPromptAndReply && (
-                    <HoverTooltip content={L('仅导出本轮助手回复为分享图', 'Export assistant reply only as image')}>
-                      <button
-                        type="button"
-                        data-testid={`turn-export-reply-only-btn-${turn.turnId}`}
-                        aria-label={L('仅导出本轮助手回复为分享图', 'Export assistant reply only as image')}
-                        onClick={() => openShareImageStudio({
-                          scope: 'reply_only',
-                          anchorTurnId: turn.turnId
-                        })}
-                        className="inline-flex h-5 items-center rounded-md px-1.5 text-[11px] leading-3 text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
-                      >
-                        <span>{L('仅回复', 'Reply Only')}</span>
-                      </button>
-                    </HoverTooltip>
-                  )}
-                  <HoverTooltip content={L('进入多选模式，自由勾选多条消息与过程块', 'Select multiple messages & trace blocks')}>
-                    <button
-                      type="button"
-                      data-testid={`turn-enter-multiselect-btn-${turn.turnId}`}
-                      aria-label={L('多选导出分享图', 'Select multiple items to export as image')}
-                      onClick={() => enterShareSelectMode(
-                        computeDefaultSelectionForTurn(timelineTurns, turn.turnId, 'with_prompt', false)
-                      )}
-                      className="grid h-5 w-5 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
-                    >
-                      <ListChecks size={11.5}/>
-                    </button>
-                  </HoverTooltip>
-                </>
+                    <ImageDown size={12.5}/>
+                  </button>
+                </HoverTooltip>
               ) : undefined;
 
-              const renderSelectableSection = (sectionId: string, exportable: boolean, content: ReactNode) => {
+              const renderSelectableSection = (
+                sectionId: string,
+                exportable: boolean,
+                content: ReactNode,
+                checkboxAlignClass = 'mt-1.5'
+              ) => {
                 if (!shareSelectMode || !exportable) return content;
                 const checked = selectedShareIds.has(sectionId);
                 return (
                   <div
                     data-testid={`timeline-selectable-row-${sectionId}`}
                     data-selected={checked ? 'true' : 'false'}
-                    className={`flex items-start gap-2.5 rounded-2xl px-2 py-0.5 -mx-2 transition-colors ${
+                    onClick={event => {
+                      if (event.target instanceof Element && event.target.closest('button, a, input, textarea, summary, [data-timeline-disclosure]')) {
+                        return;
+                      }
+                      if (window.getSelection()?.toString()) return;
+                      setSelectedShareIds(prev => toggleSelectionId(prev, sectionId));
+                    }}
+                    className={`my-1 -mx-2.5 flex cursor-pointer items-start gap-2.5 rounded-2xl px-2.5 py-2 transition-colors ${
                       checked ? 'bg-accent/[0.045] ring-1 ring-accent/30' : 'hover:bg-zinc-50/80'
                     }`}
                   >
@@ -2056,10 +2030,13 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                       type="button"
                       role="checkbox"
                       aria-checked={checked}
-                      aria-label={checked ? L('取消勾选此项', 'Deselect item') : L('勾选此项加入分享图', 'Select item for share image')}
+                      aria-label={checked ? L('取消勾选此项', 'Deselect item') : L('勾选此项加入图片导出', 'Select item to export as image')}
                       data-testid={`timeline-select-checkbox-${sectionId}`}
-                      onClick={() => setSelectedShareIds(prev => toggleSelectionId(prev, sectionId))}
-                      className={`mt-5 grid h-4 w-4 shrink-0 place-items-center rounded-[5px] border transition-colors ${
+                      onClick={event => {
+                        event.stopPropagation();
+                        setSelectedShareIds(prev => toggleSelectionId(prev, sectionId));
+                      }}
+                      className={`${checkboxAlignClass} grid h-4 w-4 shrink-0 place-items-center rounded-[5px] border transition-colors ${
                         checked
                           ? 'border-accent bg-accent text-accent-fg'
                           : 'border-zinc-300 bg-white text-transparent hover:border-zinc-400'
@@ -2084,7 +2061,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                       className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                         turnAllSelected
                           ? 'border-accent/40 bg-accent/10 text-zinc-900'
-                          : 'border-zinc-200 bg-white text-zinc-500 hover:border-zinc-300 hover:text-zinc-800'
+                          : turnSelectedCount > 0
+                            ? 'border-zinc-300 bg-zinc-50 text-zinc-700 hover:border-zinc-400'
+                            : 'border-zinc-200 bg-white text-zinc-500 hover:border-zinc-300 hover:text-zinc-800'
                       }`}
                     >
                       <span
@@ -2099,8 +2078,10 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                       </span>
                       <span>
                         {turnAllSelected
-                          ? L(`已全选本轮 (${turnSelectedCount}/${turnSelectableItems.length})`, `Turn selected (${turnSelectedCount}/${turnSelectableItems.length})`)
-                          : L(`勾选整轮 (${turnSelectedCount}/${turnSelectableItems.length})`, `Select turn (${turnSelectedCount}/${turnSelectableItems.length})`)}
+                          ? L(`已选本轮 (${turnSelectedCount}/${turnSelectableItems.length})`, `Turn selected (${turnSelectedCount}/${turnSelectableItems.length})`)
+                          : turnSelectedCount > 0
+                            ? L(`本轮已选 ${turnSelectedCount}/${turnSelectableItems.length}`, `${turnSelectedCount}/${turnSelectableItems.length} in turn`)
+                            : L('选择本轮', 'Select turn')}
                       </span>
                     </button>
                   </div>
@@ -2113,6 +2094,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                       const itemKey = timelineRowKey(section.event, rowKeys);
                       const isSearchActive = activeSearchMatch?.itemKey === itemKey;
                       const taskId = typeof section.event.data.taskId === 'string' ? section.event.data.taskId : undefined;
+                      const isUserLike = section.event.type === 'text' && section.event.data.role === 'user';
                       const itemNode = (
                         <div data-search-item-key={itemKey} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
                           <TimelineItem
@@ -2138,15 +2120,10 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                             onResolveHerderPermission={!secondary && !session.archivedAt && !mainNeedsRestart ? handleResolveHerderPermission : undefined}
                             resolvingHerderPermissionId={resolvingHerderPermissionId}
                             liveTerminalActive={!secondary && liveTerminalActive}
-                            onExportImage={!shareSelectMode && exportable ? () => openShareImageStudio({
-                              scope: hasPromptAndReply ? 'with_prompt' : 'reply_only',
-                              anchorTurnId: turn.turnId,
-                              anchorItemId: selectionId
-                            }) : undefined}
                           />
                         </div>
                       );
-                      return <div key={itemKey}>{renderSelectableSection(selectionId, exportable, itemNode)}</div>;
+                      return <div key={itemKey}>{renderSelectableSection(selectionId, exportable, itemNode, isUserLike ? 'mt-6' : 'mt-1')}</div>;
                     }
                     const isSearchActive = activeSearchMatch?.itemKey === section.id;
                     const activityNode = (
@@ -2154,7 +2131,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                         <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={session.id} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}/>
                       </div>
                     );
-                    return <div key={section.id}>{renderSelectableSection(selectionId, exportable, activityNode)}</div>;
+                    return <div key={section.id}>{renderSelectableSection(selectionId, exportable, activityNode, 'mt-3.5')}</div>;
                   })}
                 </TimelineTurn>
                 {turnRecoveries.map(renderRecoveryCard)}
@@ -2169,24 +2146,58 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             data-testid="timeline-multi-select-bar"
             className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3"
           >
-            <div className="pointer-events-auto flex w-full max-w-[700px] flex-wrap items-center justify-between gap-2 rounded-2xl border border-zinc-200 bg-white/95 px-3.5 py-2.5 shadow-[0_14px_38px_rgba(24,24,27,.16)] backdrop-blur-md">
-              <div className="flex min-w-0 items-center gap-2 text-[12.5px]">
-                <span className="grid h-6 w-6 shrink-0 place-items-center rounded-lg bg-zinc-100 text-zinc-700">
+            <div className="pointer-events-auto flex w-full max-w-[720px] flex-wrap items-center justify-between gap-2 rounded-2xl border border-zinc-200 bg-white/95 px-3.5 py-2.5 shadow-[0_14px_38px_rgba(24,24,27,.16)] backdrop-blur-md">
+              <div className="flex min-w-0 items-center gap-2.5 text-[12.5px]">
+                <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-zinc-100 text-zinc-700">
                   <ListChecks size={14}/>
                 </span>
                 <div className="min-w-0">
                   <div className="font-semibold text-zinc-900 tabular-nums" data-testid="timeline-multiselect-count">
-                    {L(`已选 ${selectedShareCounts.total} 项`, `${selectedShareCounts.total} selected`)}
+                    {selectedShareCounts.total > 0
+                      ? L(`已选 ${selectedShareCounts.total} 项`, `${selectedShareCounts.total} selected`)
+                      : L('选择要导出的内容', 'Select items to export')}
                   </div>
                   <div className="text-[11px] leading-4 text-zinc-500">
-                    {L(
-                      `${selectedShareCounts.messages} 条消息 · ${selectedShareCounts.traces} 个过程块`,
-                      `${selectedShareCounts.messages} msg · ${selectedShareCounts.traces} trace`
-                    )}
+                    {selectedShareCounts.total === 0
+                      ? L('点击上方对话或过程即可勾选', 'Click messages or traces above to select')
+                      : selectedShareCounts.messages > 0 && selectedShareCounts.traces > 0
+                        ? L(
+                            `${selectedShareCounts.messages} 条对话 · ${selectedShareCounts.traces} 段过程`,
+                            `${selectedShareCounts.messages} ${selectedShareCounts.messages === 1 ? 'message' : 'messages'} · ${selectedShareCounts.traces} ${selectedShareCounts.traces === 1 ? 'trace' : 'traces'}`
+                          )
+                        : selectedShareCounts.messages > 0
+                          ? L(
+                              `${selectedShareCounts.messages} 条对话`,
+                              `${selectedShareCounts.messages} ${selectedShareCounts.messages === 1 ? 'message' : 'messages'}`
+                            )
+                          : L(
+                              `${selectedShareCounts.traces} 段过程`,
+                              `${selectedShareCounts.traces} ${selectedShareCounts.traces === 1 ? 'trace' : 'traces'}`
+                            )}
                   </div>
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-1.5">
+                {exportableTurnCount > 1 && (
+                  <button
+                    type="button"
+                    data-testid="timeline-multiselect-latest-btn"
+                    onClick={selectLatestShareTurn}
+                    className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    {L('最近一轮', 'Latest')}
+                  </button>
+                )}
+                {hasSelectableTraces && (
+                  <button
+                    type="button"
+                    data-testid="timeline-multiselect-messages-btn"
+                    onClick={() => setSelectedShareIds(selectOnlyMessageIds(selectableShareItems))}
+                    className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    {L('仅对话', 'Messages')}
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="timeline-multiselect-all-btn"
@@ -2195,22 +2206,16 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                 >
                   {L('全选', 'All')}
                 </button>
-                <button
-                  type="button"
-                  data-testid="timeline-multiselect-messages-btn"
-                  onClick={() => setSelectedShareIds(selectOnlyMessageIds(selectableShareItems))}
-                  className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
-                >
-                  {L('仅对话', 'Messages')}
-                </button>
-                <button
-                  type="button"
-                  data-testid="timeline-multiselect-clear-btn"
-                  onClick={() => setSelectedShareIds(new Set())}
-                  className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
-                >
-                  {L('清空', 'Clear')}
-                </button>
+                {selectedShareCounts.total > 0 && (
+                  <button
+                    type="button"
+                    data-testid="timeline-multiselect-clear-btn"
+                    onClick={() => setSelectedShareIds(new Set())}
+                    className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    {L('清空', 'Clear')}
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="timeline-multiselect-cancel-btn"
@@ -2226,8 +2231,12 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                   onClick={handleOpenMultiSelectExport}
                   className="ui-press inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.14)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                 >
-                  <ImageDown size={13}/>
-                  <span>{L(`生成分享图 (${selectedShareCounts.total})`, `Export Image (${selectedShareCounts.total})`)}</span>
+                  <ImageDown size={13.5}/>
+                  <span>
+                    {selectedShareCounts.total > 0
+                      ? L(`导出图片 (${selectedShareCounts.total})`, `Export Image (${selectedShareCounts.total})`)
+                      : L('导出图片', 'Export Image')}
+                  </span>
                 </button>
               </div>
             </div>
