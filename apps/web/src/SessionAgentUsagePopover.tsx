@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { BarChart3, ChevronDown, ChevronRight, Zap } from 'lucide-react';
+import { computeCacheHitStats, formatCacheHitRate, type CacheHitStats } from '@agent-dock/agent-dock-shared';
 import type { EngineCapabilities, SessionUsageDetail } from './api';
 import { AgentIcon } from './AgentIcon';
 import { AgentQuotaSection } from './AgentUsagePanel';
@@ -64,6 +65,27 @@ function formatUsd(costUsd?: number | null): string | undefined {
   return `$${costUsd.toFixed(costUsd >= 1 ? 2 : 4)}`;
 }
 
+function CacheHitTooltipContent({ stats, L }: { stats: CacheHitStats; L: (zh: string, en: string) => string }) {
+  const rateText = formatCacheHitRate(stats.rate);
+  if (!rateText) return null;
+  return (
+    <div className="space-y-0.5 tabular-nums">
+      <div className="font-medium text-zinc-900">
+        {L(`缓存命中率 ${rateText}`, `Cache Hit Rate ${rateText}`)}
+      </div>
+      <div className="text-[11px] text-zinc-500">
+        {L(
+          `缓存命中 ${formatTokens(stats.cacheReadTokens)} / 总输入 ${formatTokens(stats.totalInputTokens)} tokens`,
+          `Cache Read ${formatTokens(stats.cacheReadTokens)} / Total Input ${formatTokens(stats.totalInputTokens)} tokens`
+        )}
+        {stats.cacheWriteTokens > 0
+          ? L(`（含缓存写入 ${formatTokens(stats.cacheWriteTokens)}）`, ` (incl. ${formatTokens(stats.cacheWriteTokens)} cache write)`)
+          : ''}
+      </div>
+    </div>
+  );
+}
+
 export interface SessionUsagePopoverBodyProps {
   agentId: string;
   agentName?: string;
@@ -98,6 +120,8 @@ export function SessionUsagePopoverBody({
   const displayName = agentName ?? agentId;
   const totals = sessionUsage?.totals;
   const hasTokens = Boolean(totals && totals.totalTokens > 0);
+  const cacheStats = hasTokens && totals ? computeCacheHitStats(totals) : null;
+  const cacheHitRateText = formatCacheHitRate(cacheStats?.rate);
   const isLive = liveTps?.tps !== null && liveTps?.tps !== undefined;
   const isTurnActive = isLive || liveTps?.phase === 'waiting' || liveTps?.phase === 'streaming' || liveTps?.phase === 'holding';
   const isHolding = Boolean(liveTps?.activeTool || liveTps?.phase === 'holding');
@@ -220,6 +244,25 @@ export function SessionUsagePopoverBody({
                       <span>{L("轮次", "Turns")}</span>
                       <span className="font-medium text-zinc-700">{totals!.turnCount}</span>
                     </div>
+                  )}
+                  {cacheStats && cacheHitRateText && (
+                    <HoverTooltip content={<CacheHitTooltipContent stats={cacheStats} L={L}/>} hoverOnly>
+                      <div
+                        data-session-cache-hit-rate=""
+                        className="col-span-2 flex items-center justify-between gap-2 border-t border-zinc-200/60 pt-1 text-zinc-500"
+                      >
+                        <span>{L("缓存命中率", "Cache Hit Rate")}</span>
+                        <span className="inline-flex items-center gap-1.5 font-semibold tabular-nums text-emerald-700">
+                          <span className="h-1.5 w-10 overflow-hidden rounded-full bg-zinc-200" aria-hidden="true">
+                            <span
+                              className="block h-full rounded-full bg-emerald-500"
+                              style={{ width: `${Math.max(4, Math.min(100, cacheStats.rate ?? 0))}%` }}
+                            />
+                          </span>
+                          <span>{cacheHitRateText}</span>
+                        </span>
+                      </div>
+                    </HoverTooltip>
                   )}
                   {totals!.thoughtTokens > 0 && (displayTps !== null || isTurnActive) && (
                     <div className="col-span-2 flex items-center justify-between gap-1 border-t border-zinc-200/60 pt-1 text-zinc-500">
@@ -391,6 +434,8 @@ export function SessionAgentUsagePopover({
 
   const totals = sessionUsage?.totals;
   const hasTokens = Boolean(totals && totals.totalTokens > 0);
+  const cacheStats = hasTokens && totals ? computeCacheHitStats(totals) : null;
+  const cacheHitRateText = formatCacheHitRate(cacheStats?.rate);
   const isLive = liveTps?.tps !== null && liveTps?.tps !== undefined;
   const isHolding = Boolean(liveTps?.activeTool || liveTps?.phase === 'holding');
   const quotaSummary = summarizeQuotaTooltip(quotaPreview.data);
@@ -402,6 +447,7 @@ export function SessionAgentUsagePopover({
   const summaryBits = [
     context.percentage !== undefined ? L(`上下文 ${Math.round(clampPercent(context.percentage))}%`, `Context ${Math.round(clampPercent(context.percentage))}%`) : '',
     hasTokens ? L(`本会话 ${formatTokens(totals!.totalTokens)} tok`, `Session ${formatTokens(totals!.totalTokens)} tok`) : '',
+    cacheHitRateText ? L(`缓存命中 ${cacheHitRateText}`, `Cache Hit ${cacheHitRateText}`) : '',
     quotaSummary ? L(`额度 ${quotaSummary}`, `Quota ${quotaSummary}`) : ''
   ].filter(Boolean);
 

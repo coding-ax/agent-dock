@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import type { AgentUsage, SessionUsageDetail } from './api';
 import { TooltipProvider } from './HoverTooltip';
 import { AgentQuotaView } from './AgentUsagePanel';
+import { I18nProvider } from './i18n';
 import { SessionAgentUsagePopover, SessionUsagePopoverBody } from './SessionAgentUsagePopover';
 
 const noop = () => undefined;
@@ -124,6 +125,9 @@ describe('顶栏 Agent「Token 用量 + 账号额度」聚合面板与设置额�
     expect(html).toContain('已累计压缩回收 42k tokens');
     expect(html).toContain('累计 Token');
     expect(html).toContain('97k');
+    expect(html).toContain('缓存命中率');
+    expect(html).toContain('40.0%');
+    expect(html).toContain('data-session-cache-hit-rate=""');
     expect(html).toContain('$0.3420');
     expect(html).toContain('51.8 t/s');
     // 第二层：账号额度（圆环展示已用比例）
@@ -223,5 +227,71 @@ describe('顶栏 Agent「Token 用量 + 账号额度」聚合面板与设置额�
     expect(triggerHtml).toContain('data-trigger-live-tps=""');
     expect(triggerHtml).toContain('min-w-[82px]');
     expect(triggerHtml).toContain('~41.8 t/s');
+  });
+
+  it('无缓存数据时不误显示 0% 且不占冗余行；包含式口径与英文 i18n 均正确渲染缓存命中率', () => {
+    const noCacheUsage: SessionUsageDetail = {
+      ...sampleSessionUsage,
+      totals: {
+        ...sampleSessionUsage.totals,
+        inputTokens: 12_000,
+        outputTokens: 3_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        thoughtTokens: 0,
+        totalTokens: 15_000
+      }
+    };
+    const noCacheHtml = renderWithProviders(
+      createElement(SessionUsagePopoverBody, {
+        agentId: 'cursor',
+        agentName: 'Cursor',
+        context: { used: 15_000, size: 200_000, percentage: 7.5 },
+        sessionUsage: noCacheUsage,
+        onOpenDashboard: noop
+      })
+    );
+    expect(noCacheHtml).not.toContain('data-session-cache-hit-rate=""');
+    expect(noCacheHtml).not.toContain('缓存命中率');
+
+    // 包含式口径（Codex JSONL：inputTokens=900 已含 cacheReadTokens=300 => 33.3%）+ 英文 i18n
+    const inclusiveUsage: SessionUsageDetail = {
+      ...sampleSessionUsage,
+      agentId: 'codex',
+      totals: {
+        ...sampleSessionUsage.totals,
+        inputTokens: 900,
+        outputTokens: 210,
+        cacheReadTokens: 300,
+        cacheWriteTokens: 0,
+        thoughtTokens: 60,
+        totalTokens: 1_110
+      }
+    };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const enHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en-US' },
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(
+            TooltipProvider,
+            null,
+            createElement(SessionUsagePopoverBody, {
+              agentId: 'codex',
+              agentName: 'Codex',
+              context: { used: 1_110, size: 200_000, percentage: 0.6 },
+              sessionUsage: inclusiveUsage,
+              onOpenDashboard: noop
+            })
+          )
+        )
+      )
+    );
+    expect(enHtml).toContain('data-session-cache-hit-rate=""');
+    expect(enHtml).toContain('Cache Hit Rate');
+    expect(enHtml).toContain('33.3%');
   });
 });
