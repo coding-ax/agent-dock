@@ -64,6 +64,7 @@ function CeremonyDialog({ initialId }: { initialId?: string }) {
   const agentId = successor.agentId ?? currentAgentId;
   const agentChanged = Boolean(agentId && currentAgentId && agentId !== currentAgentId);
   const agentsQuery = useQuery({ queryKey: ['agents'], queryFn: () => api.agents(), enabled: phase === 'invite', staleTime: 60_000 });
+  const capabilitiesQuery = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities, enabled: phase === 'invite', staleTime: 300_000 });
   const modelsQuery = useQuery({
     queryKey: agentModelsQueryKey(agentId),
     queryFn: () => loadAgentModels(agentId),
@@ -78,13 +79,16 @@ function CeremonyDialog({ initialId }: { initialId?: string }) {
   const reasoningEffort = successor.reasoningEffort !== undefined
     ? successor.reasoningEffort
     : agentChanged ? modelsQuery.data?.defaultReasoningEffort ?? '' : overview.data?.cat?.reasoningEffort ?? info.mainSession?.reasoningEffort ?? '';
+  const currentCwd = handoff?.fromCat?.cwd ?? overview.data?.cat?.cwd ?? info.mainSession?.cwd ?? '';
+  const cwd = successor.cwd !== undefined ? successor.cwd : currentCwd;
+  const homeDirectory = capabilitiesQuery.data?.homeDirectory;
 
   // 拿到交接/档案时把当前配置填进选择器；用户改过之后不再被轮询覆盖。
   useEffect(() => {
     if (customized) return;
     const cat = overview.data?.cat;
     const source: HandoffSuccessorConfig | undefined = handoff?.successorConfig
-      ?? (cat ? { ...(cat.agentId ? { agentId: cat.agentId } : {}), ...(cat.model ? { model: cat.model } : {}), ...(cat.reasoningEffort ? { reasoningEffort: cat.reasoningEffort } : {}) } : undefined);
+      ?? (cat ? { ...(cat.agentId ? { agentId: cat.agentId } : {}), ...(cat.model ? { model: cat.model } : {}), ...(cat.reasoningEffort ? { reasoningEffort: cat.reasoningEffort } : {}), ...(cat.cwd ? { cwd: cat.cwd } : {}) } : undefined);
     if (!source) return;
     setSuccessor(current => JSON.stringify(current) === JSON.stringify(source) ? current : source);
   }, [customized, handoff?.successorConfig, overview.data?.cat]);
@@ -135,7 +139,8 @@ function CeremonyDialog({ initialId }: { initialId?: string }) {
   const start = useMutation({
     mutationFn: async () => {
       const trimmed = name.trim();
-      const config = customized ? { agentId, model, reasoningEffort } : {};
+      const trimmedCwd = cwd.trim();
+      const config = customized ? { agentId, model, reasoningEffort, ...(trimmedCwd && trimmedCwd !== currentCwd ? { cwd: trimmedCwd } : {}) } : {};
       const proposal = handoff?.state === 'proposed' ? handoff : (await api.assistantProposeHandoff({ reason: L("你在网页上发起了交接仪式", "Handover ceremony initiated from Web"), ...config })).handoff;
       setHandoffId(proposal.id);
       return (await api.assistantConfirmHandoff(proposal.id, { ...(trimmed && trimmed !== info.name ? { name: trimmed } : {}), ...config })).handoff;
@@ -165,9 +170,10 @@ function CeremonyDialog({ initialId }: { initialId?: string }) {
   const generation = handoff?.fromCat?.generation ?? info.generation ?? 1;
   const successorName = handoff?.successorName ?? (name.trim() || info.name);
   const agentOptions = (agentsQuery.data ?? []).filter(agent => !agent.disabled);
-  const pickAgent = (next: string) => { setCustomized(true); setSuccessor({ agentId: next }); };
+  const pickAgent = (next: string) => { setCustomized(true); setSuccessor(current => ({ ...(current.cwd !== undefined ? { cwd: current.cwd } : {}), agentId: next })); };
   const pickModel = (next: string) => { setCustomized(true); setSuccessor(current => ({ ...current, agentId: current.agentId ?? agentId, model: next })); };
   const pickReasoning = (next: string) => { setCustomized(true); setSuccessor(current => ({ ...current, agentId: current.agentId ?? agentId, reasoningEffort: next })); };
+  const pickCwd = (next: string) => { setCustomized(true); setSuccessor(current => ({ ...current, cwd: next })); };
   const busy = start.isPending || isCeremonyRunning(handoff?.state);
 
   return <div className="ui-overlay fixed inset-0 z-[70] grid place-items-center bg-scrim/35 p-2 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) close(); }}>
@@ -194,11 +200,15 @@ function CeremonyDialog({ initialId }: { initialId?: string }) {
           agentId={agentId}
           model={model}
           reasoningEffort={reasoningEffort}
+          cwd={cwd}
+          currentCwd={currentCwd}
+          homeDirectory={homeDirectory}
           customized={customized}
           modelsLoading={modelsQuery.isFetching}
           onAgent={pickAgent}
           onModel={pickModel}
           onReasoning={pickReasoning}
+          onCwd={pickCwd}
         />}
         {phase !== 'invite' && handoff && <ProgressBody handoff={handoff} phase={phase}/>}
         {error && <div className="mt-3 flex items-start gap-1.5 rounded-lg border border-red-200 bg-red-50 px-2.5 py-2 text-[12px] leading-5 text-red-700"><CircleAlert size={14} className="mt-0.5 shrink-0"/>{error}</div>}
@@ -266,12 +276,13 @@ function CeremonyStage({ phase, oldStage, oldName, newName, generation }: { phas
 
 function InviteBody({
   speech, reasons, trigger, note, name, onName, currentName,
-  agents, models, reasoningEfforts, agentId, model, reasoningEffort, customized, modelsLoading,
-  onAgent, onModel, onReasoning
+  agents, models, reasoningEfforts, agentId, model, reasoningEffort, cwd, currentCwd, homeDirectory, customized, modelsLoading,
+  onAgent, onModel, onReasoning, onCwd
 }: {
   speech: string; reasons: LifecycleReason[]; trigger?: HandoffView['trigger']; note?: string; name: string; onName(value: string): void; currentName: string;
   agents: Agent[]; models: AgentModel[]; reasoningEfforts: AgentModel[]; agentId: string; model: string; reasoningEffort: string;
-  customized: boolean; modelsLoading: boolean; onAgent(value: string): void; onModel(value: string): void; onReasoning(value: string): void;
+  cwd: string; currentCwd: string; homeDirectory?: string;
+  customized: boolean; modelsLoading: boolean; onAgent(value: string): void; onModel(value: string): void; onReasoning(value: string): void; onCwd(value: string): void;
 }) {
   const L = useBi();
   const agentLabel = agents.find(agent => agent.id === agentId)?.name ?? (agentId || L("当前 Agent", "Current Agent"));
@@ -325,6 +336,25 @@ function InviteBody({
           <CompactSelect size="sm" value={reasoningEffort} placeholder={L("Agent 默认强度", "Agent Default Effort")} disabledText={L("该 Agent 暂未提供可选强度", "No reasoning options provided")}
             options={[{ value: '', label: L("Agent 默认强度", "Agent Default Effort") }, ...reasoningEfforts.map(item => ({ value: item.id, label: item.name }))]}
             onChange={onReasoning}/>
+        </label>
+        <label className="grid gap-1">
+          <span className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-zinc-500">
+            <span>{L("工作目录", "Workspace Directory")}</span>
+            {homeDirectory && cwd.trim() !== homeDirectory && (
+              <button type="button" onClick={() => onCwd(homeDirectory)} className="text-[11px] font-normal text-zinc-500 underline underline-offset-2 hover:text-zinc-900">
+                {L("切到中性主目录 (~)", "Switch to neutral ~")}
+              </button>
+            )}
+          </span>
+          <input
+            value={cwd}
+            onChange={event => onCwd(event.target.value)}
+            placeholder={currentCwd || homeDirectory || '~'}
+            aria-label={L("接班工作目录", "Successor Workspace Directory")}
+            data-testid="handoff-successor-cwd"
+            spellCheck={false}
+            className="ui-field h-8 rounded-lg border border-zinc-300 bg-white px-2.5 font-mono text-[12px] text-zinc-800 outline-none"
+          />
         </label>
       </div>
       <p className={`mt-1.5 text-[11.5px] ${customized ? 'text-amber-700' : 'text-zinc-400'}`}>

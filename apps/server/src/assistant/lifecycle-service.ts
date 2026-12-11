@@ -1,6 +1,7 @@
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { makeId, now, RuntimeError, type ChannelMapping, type RepositoryBundle, type Session, type TaskRecord } from '@agent-dock/agent-dock-shared';
 import type { AssistantStore } from './store.js';
+import { validateCwd } from './cwd.js';
 import { taskDisplayTitle, type AssistantTask, type CompanionProfile } from './types.js';
 import {
   applyHandoverBindingMigrations,
@@ -742,33 +743,56 @@ export class AssistantLifecycle {
     const from = {
       agentId: fromSession.agentId,
       ...(fromSession.model ? { model: fromSession.model } : {}),
-      ...(fromSession.reasoningEffort ? { reasoningEffort: fromSession.reasoningEffort } : {})
+      ...(fromSession.reasoningEffort ? { reasoningEffort: fromSession.reasoningEffort } : {}),
+      ...(fromSession.cwd ? { cwd: fromSession.cwd } : {})
     };
-    const hasOverride = overrides && (overrides.agentId !== undefined || overrides.model !== undefined || overrides.reasoningEffort !== undefined);
+    const validatedCwd = overrides?.cwd !== undefined
+      ? (overrides.cwd.trim() ? validateCwd(overrides.cwd) : '')
+      : undefined;
+    const normalizedOverrides: HandoffSuccessorConfig | undefined = overrides
+      ? {
+          ...(overrides.agentId !== undefined ? { agentId: overrides.agentId } : {}),
+          ...(overrides.model !== undefined ? { model: overrides.model } : {}),
+          ...(overrides.reasoningEffort !== undefined ? { reasoningEffort: overrides.reasoningEffort } : {}),
+          ...(validatedCwd !== undefined ? { cwd: validatedCwd } : {})
+        }
+      : undefined;
+    const hasModelOverride = normalizedOverrides && (
+      normalizedOverrides.agentId !== undefined
+      || normalizedOverrides.model !== undefined
+      || normalizedOverrides.reasoningEffort !== undefined
+    );
     try {
-      if (!hasOverride) return resolveHandoffSuccessorConfig({ from, catalog: [] });
-      const agentId = overrides.agentId?.trim() || fromSession.agentId;
+      if (!hasModelOverride) {
+        return resolveHandoffSuccessorConfig({
+          from,
+          ...(normalizedOverrides ? { overrides: normalizedOverrides } : {}),
+          catalog: []
+        });
+      }
+      const agentId = normalizedOverrides.agentId?.trim() || fromSession.agentId;
       const option = await this.host.agentCatalog(agentId);
       if (!option) throw new Error(`Agent 不存在：${agentId}`);
-      return resolveHandoffSuccessorConfig({ from, overrides, catalog: [option] });
+      return resolveHandoffSuccessorConfig({ from, overrides: normalizedOverrides, catalog: [option] });
     } catch (error) {
       throw new RuntimeError('INVALID_HANDOFF_CONFIG', errorMessage(error), 400);
     }
   }
 
-  private successorOverrides(input: { agentId?: string; model?: string; reasoningEffort?: string }): HandoffSuccessorConfig | undefined {
-    if (input.agentId === undefined && input.model === undefined && input.reasoningEffort === undefined) return undefined;
+  private successorOverrides(input: { agentId?: string; model?: string; reasoningEffort?: string; cwd?: string }): HandoffSuccessorConfig | undefined {
+    if (input.agentId === undefined && input.model === undefined && input.reasoningEffort === undefined && input.cwd === undefined) return undefined;
     return {
       ...(input.agentId !== undefined ? { agentId: input.agentId.trim() } : {}),
       ...(input.model !== undefined ? { model: input.model.trim() } : {}),
-      ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort.trim() } : {})
+      ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort.trim() } : {}),
+      ...(input.cwd !== undefined ? { cwd: input.cwd.trim() } : {})
     };
   }
 
   /** 提议交接。同一时刻只有一单：已有未结束的直接返回它（幂等）。 */
   async proposeHandoff(input: {
     trigger: HandoffTrigger; reason?: string; name?: string; reasons?: MetricReason[];
-    agentId?: string; model?: string; reasoningEffort?: string;
+    agentId?: string; model?: string; reasoningEffort?: string; cwd?: string;
   }): Promise<HandoffRecord> {
     const open = this.store.openHandoff();
     if (open) return open;
@@ -817,7 +841,7 @@ export class AssistantLifecycle {
    * 用户确认后开始执行。仪式在后台跑（新建会话可能要十几秒），立即返回当前进度；
    * 网页和 CLI 轮询 `GET /handoff/:id` 看步骤。重复确认只返回进度，不会执行两次。
    */
-  async confirmHandoff(id: string, input: { name?: string; agentId?: string; model?: string; reasoningEffort?: string } = {}) {
+  async confirmHandoff(id: string, input: { name?: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string } = {}) {
     const record = this.store.getHandoff(id);
     if (!record) throw new RuntimeError('HANDOFF_NOT_FOUND', `交接不存在：${id}`, 404);
     if (record.state !== 'proposed') {
@@ -838,9 +862,15 @@ export class AssistantLifecycle {
       ...(fromSession.model ? { model: fromSession.model } : {}),
       ...(fromSession.reasoningEffort ? { reasoningEffort: fromSession.reasoningEffort } : {})
     } as HandoffSuccessorConfig;
+    const effectiveOverrides: HandoffSuccessorConfig | undefined = overrides
+      ? {
+          ...overrides,
+          ...(overrides.cwd === undefined && base.cwd ? { cwd: base.cwd } : {})
+        }
+      : (base.cwd ? { cwd: base.cwd } : undefined);
     const successorConfig = await this.resolveSuccessor(
-      { ...fromSession, agentId: base.agentId ?? fromSession.agentId, ...(base.model ? { model: base.model } : {}), ...(base.reasoningEffort ? { reasoningEffort: base.reasoningEffort } : {}) },
-      overrides
+      { ...fromSession, agentId: base.agentId ?? fromSession.agentId, ...(base.model ? { model: base.model } : {}), ...(base.reasoningEffort ? { reasoningEffort: base.reasoningEffort } : {}), ...(base.cwd ? { cwd: base.cwd } : {}) },
+      effectiveOverrides
     );
     const name = input.name === undefined ? undefined : this.host.normalizeName(input.name);
     if (!this.store.compareAndSetHandoffState(id, 'proposed', 'confirmed')) return this.getHandoff(id);
@@ -915,7 +945,7 @@ export class AssistantLifecycle {
       this.store.saveHandoff({ ...this.store.getHandoff(id)!, package: pkg, metrics });
       this.markStep(id, 'packing', `交接包：${pkg.openTasks.length} 件事项、${pkg.watches.length} 个 watch、${pkg.pendingDrafts.length} 份草稿`);
 
-      // ---- spawning：用确认时的接班配置（没改就是继承）新建会话；目录始终沿用旧会话
+      // ---- spawning：用确认时的接班配置（没改就是继承）新建会话；允许显式切到中性目录（如 ~）
       current = 'spawning';
       this.advance(id, 'spawning');
       const target = record.successorConfig ?? {
@@ -923,8 +953,9 @@ export class AssistantLifecycle {
         ...(fromSession.model ? { model: fromSession.model } : {}),
         ...(fromSession.reasoningEffort ? { reasoningEffort: fromSession.reasoningEffort } : {})
       };
+      const targetCwd = target.cwd ? validateCwd(target.cwd) : fromSession.cwd;
       const session = await this.runtime.start({
-        agentId: target.agentId!, cwd: fromSession.cwd,
+        agentId: target.agentId!, cwd: targetCwd,
         ...(target.model ? { model: target.model } : {}),
         ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
         source: 'assistant-main', systemPrompt: this.host.mainSystemPrompt()

@@ -47,6 +47,8 @@ export interface AssistantTask {
   sessionId?: string;
   agentId?: string;
   cwd?: string;
+  /** 计划卡登记时显式传入 `--inherit-cwd`，开工时按主会话目录解析（缺省为 false，走独立默认侧边目录）。 */
+  inheritCwd?: boolean;
   /** 派活时选定的模型/思考深度；不填就在开工时继承主会话。 */
   model?: string;
   reasoningEffort?: string;
@@ -84,6 +86,16 @@ export interface AssistantTask {
   lastResumedAt?: string;
   /** 恢复时的 stopCount 快照：只有在那之后又发生停止，才重新视为用户停止。 */
   resumedStopCount?: number;
+  /** 用户在侧边会话中通过文字直接发出暂停指令的时间（与硬中断 lastStopReason=user_stopped 独立）。 */
+  userPausedAt?: string;
+  /** 用户在侧边会话中发出暂停指令的原话摘要（用于督办透传、task show 与防过时续跑提示）。 */
+  userPauseText?: string;
+  /** 生效暂停指令对应的事件/任务标识（如 task:<id> 或 event:<id>）。 */
+  userPauseMarker?: string;
+  /** 最近一次经用户明确授权恢复文字暂停的时间。 */
+  userPauseResumedAt?: string;
+  /** 已被用户明确授权恢复的暂停标识；用于避免已恢复的旧暂停事件被重复拦截。 */
+  userPauseResumedMarker?: string;
   /** 当前等待周期发送一次性 stale 复查信号的时间（持久化去重，有新活动或重开时清空）。 */
   staleNotifiedAt?: string;
   /** `needs_user` 或未开工 `plan` 便签开始等待的确定性时间戳（派生字段）。 */

@@ -2,8 +2,11 @@ import type {
   AskUserQuestionAnswerItem,
   AskUserQuestionAnswerPayload,
   AskUserQuestionConfig,
+  AssistantCwdPolicy,
+  AssistantCwdPolicyState,
   AssistantRoutingPolicy,
   AssistantRoutingPolicyState,
+  CwdPolicyWarning,
   ConfirmActionDecision,
   ConfirmActionInteractionPayload,
   ConfirmActionRisk,
@@ -28,6 +31,9 @@ import type {
   RoutingFallbackMode,
   RoutingPolicyPreset,
   RoutingPolicyWarning,
+  SideTaskDefaultCwdMode,
+  TaskCwdMismatchWarning,
+  WorkspaceRouteHint,
   SessionEngineMeta,
   BoardActor,
   BoardColumnColor,
@@ -80,8 +86,11 @@ export type {
   AskUserQuestionAnswerItem,
   AskUserQuestionAnswerPayload,
   AskUserQuestionConfig,
+  AssistantCwdPolicy,
+  AssistantCwdPolicyState,
   AssistantRoutingPolicy,
   AssistantRoutingPolicyState,
+  CwdPolicyWarning,
   ConfirmActionDecision,
   ConfirmActionInteractionPayload,
   ConfirmActionRisk,
@@ -106,6 +115,9 @@ export type {
   RoutingFallbackMode,
   RoutingPolicyPreset,
   RoutingPolicyWarning,
+  SideTaskDefaultCwdMode,
+  TaskCwdMismatchWarning,
+  WorkspaceRouteHint,
   SessionEngineMeta,
   BoardActor,
   BoardColumnColor,
@@ -519,7 +531,7 @@ export type Task = { id: string; sessionId: string; prompt: string; sentPrompt?:
 export type AssistantTaskState = 'running' | 'review' | 'needs_user' | 'closed';
 export type AssistantTask = {
   id: string; title: string; stageTitle?: string; notes: string; doneWhen: string[]; expectMinutes?: number;
-  state: AssistantTaskState; round: number; sessionId?: string; agentId?: string; cwd?: string;
+  state: AssistantTaskState; round: number; sessionId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean;
   model?: string; reasoningEffort?: string;
   plan: boolean; adopted?: boolean; adoptedAt?: string; outcome?: 'accepted' | 'cancelled'; createdAt: string; updatedAt: string; closedAt?: string;
   /** 第一次开工 / 当前这一轮开工 / 最近一次执行结束的时间。旧服务端没有这些字段。 */
@@ -611,7 +623,7 @@ export type CatRecord = {
 };
 export type HandoffState = 'proposed' | 'confirmed' | 'packing' | 'spawning' | 'transferring' | 'switching' | 'retiring' | 'briefing' | 'done' | 'rolling_back' | 'rolled_back' | 'cancelled';
 export type HandoffOutcome = 'succeeded' | 'partial' | 'needs_confirmation';
-export type HandoffSuccessorConfig = { agentId?: string; model?: string; reasoningEffort?: string };
+export type HandoffSuccessorConfig = { agentId?: string; model?: string; reasoningEffort?: string; cwd?: string };
 export type HandoffSummary = {
   id: string; state: HandoffState; outcome: HandoffOutcome | null; trigger: 'user' | 'threshold' | 'agent'; reason: string | null; reasons: LifecycleReason[];
   fromSessionId: string; toSessionId: string | null; successorName: string | null; successorConfig?: HandoffSuccessorConfig | null;
@@ -1337,13 +1349,16 @@ export const api = {
   }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, undefined, true),
   assistantUpdateTask: (id: string, body: { title?: string; stageTitle?: string | null }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantClearMain: () => json<{ ok: boolean }>('/api/assistant/main', { method: 'DELETE' }),
-  assistantStartTask: (body: { title: string; notes?: string; doneWhen: string[]; expectMinutes?: number; profileId?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string; plan?: boolean }) => json<{ task: AssistantTask }>('/api/assistant/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantStartTask: (body: { title: string; notes?: string; doneWhen: string[]; expectMinutes?: number; profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string; plan?: boolean }) => json<{ task: AssistantTask; warnings?: TaskCwdMismatchWarning[] }>('/api/assistant/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantAdoptSession: (body: { sessionId: string; title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number }) => json<{ task: AssistantTask; session: Session; pendingInteraction?: unknown }>('/api/assistant/tasks/adopt', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantReleaseTask: (id: string) => json<{ released: true; task: AssistantTask; sessionId: string }>(`/api/assistant/tasks/${encodeURIComponent(id)}/release`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
-  assistantStartPlanned: (id: string, body?: { profileId?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) }),
+  assistantStartPlanned: (id: string, body?: { profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string }) => json<{ task: AssistantTask; warnings?: TaskCwdMismatchWarning[] }>(`/api/assistant/tasks/${encodeURIComponent(id)}/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) }),
   assistantRoutingPolicy: () => json<AssistantRoutingPolicyState>('/api/assistant/routing-policy', undefined, true),
   saveAssistantRoutingPolicy: (policy: AssistantRoutingPolicy) => json<AssistantRoutingPolicyState>('/api/assistant/routing-policy', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(policy) }),
   resetAssistantRoutingPolicy: () => json<AssistantRoutingPolicyState>('/api/assistant/routing-policy', { method: 'DELETE' }),
+  assistantCwdPolicy: () => json<AssistantCwdPolicyState>('/api/assistant/cwd-policy', undefined, true),
+  saveAssistantCwdPolicy: (policy: AssistantCwdPolicy) => json<AssistantCwdPolicyState>('/api/assistant/cwd-policy', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(policy) }),
+  resetAssistantCwdPolicy: () => json<AssistantCwdPolicyState>('/api/assistant/cwd-policy', { method: 'DELETE' }),
   assistantReviewTask: (id: string, body: { verdict: 'accepted' | 'rework' | 'needs_user' | 'cancelled'; checks?: Array<{ criterion: string; met: boolean; evidence?: string }>; note?: string; supersededBy?: TaskSupersession | string; externalRef?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/review`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantCancelTask: (id: string, reason?: string, closure?: { supersededBy?: TaskSupersession | string; externalRef?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reason, ...(closure ?? {}) }) }),
   assistantAddWatch: (body: { name: string; command: string; cwd?: string; every?: string; timeout?: string; mode?: 'once' | 'repeat'; cooldown?: string; expires?: string }) => json<{ watch: AssistantWatch }>('/api/assistant/watches', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
@@ -1355,9 +1370,9 @@ export const api = {
   assistantNotify: (body: { text: string; ask?: boolean; urgent?: boolean }) => json<{ id: string; sent?: boolean }>('/api/assistant/notify', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantLifecycle: () => json<AssistantLifecycle>('/api/assistant/lifecycle', undefined, true),
   assistantHandoff: (id: string) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}`),
-  assistantProposeHandoff: (body: { reason?: string; name?: string; agentId?: string; model?: string; reasoningEffort?: string } = {}) => json<{ handoff: HandoffView }>('/api/assistant/handoff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantProposeHandoff: (body: { reason?: string; name?: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string } = {}) => json<{ handoff: HandoffView }>('/api/assistant/handoff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   /** 网页调用不带 from：确认只能由用户本人做，服务端对带 from 的确认一律 403。 */
-  assistantConfirmHandoff: (id: string, body: { name?: string; agentId?: string; model?: string; reasoningEffort?: string } = {}) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantConfirmHandoff: (id: string, body: { name?: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string } = {}) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantCancelHandoff: (id: string) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   assistantResendHandoff: (id: string) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}/resend`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   assistantRunMaintenance: (body: { reason?: string } = {}) => json<{ run: MaintenanceRun }>('/api/assistant/maintenance/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),

@@ -201,6 +201,7 @@ export interface CliHandlers {
   taskReport?(options: TaskReportCliOptions): void | Promise<void>;
   taskCancel?(id: string, options: TaskCancelCliOptions): void | Promise<void>;
   routingShow?(options: AssistantCliOptions): void | Promise<void>;
+  routingCwd?(options: AssistantCliOptions): void | Promise<void>;
   watchAdd?(options: WatchAddCliOptions): void | Promise<void>;
   watchList?(options: AssistantCliOptions): void | Promise<void>;
   watchShow?(id: string, options: AssistantCliOptions): void | Promise<void>;
@@ -681,7 +682,8 @@ Notes:
     .option('--expect-minutes <n>', '预计时长（分钟）')
     .option('--profile <route-id>', '按侧边任务模型路由策略的规则 ID 选择 Agent/模型/思考深度')
     .option('--agent <id>', '侧边会话 Agent；不传按路由策略或继承主会话')
-    .option('--cwd <dir>', '侧边会话工作目录（任意绝对路径）；不传继承主会话')
+    .option('--cwd <dir>', '侧边会话工作目录（任意绝对路径或 ~）；不传走独立默认侧边目录（默认 ~），不再静默继承主会话')
+    .option('--inherit-cwd', '显式继承主会话的工作目录（与 --cwd 互斥）')
     .option('--model <model>', '侧边会话模型；不传按路由策略或继承主会话')
     .option('--reasoning-effort <effort>', '侧边会话思考深度；不传按路由策略或继承主会话')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
@@ -785,11 +787,15 @@ Notes:
     .option('--json', '输出 JSON')
     .action((id, options) => handlers.taskCancel?.(id, options));
 
-  const routing = program.command('routing').description('查看侧边任务模型路由策略与注入预览');
+  const routing = program.command('routing').description('查看侧边任务模型路由与目录路由策略及注入预览');
   routing.command('show')
     .description('查看当前模型路由策略、健康告警和实时注入提示词块')
     .option('--json', '输出 JSON')
     .action(options => handlers.routingShow?.(options));
+  routing.command('cwd')
+    .description('查看侧边任务默认目录、已知工作区目录路由表、健康告警和注入预览')
+    .option('--json', '输出 JSON')
+    .action(options => handlers.routingCwd?.(options));
 
   const watchExitContractHelp = [
     '',
@@ -952,6 +958,7 @@ Notes:
     .option('--agent <id>', '接班 Agent；默认继承旧猫')
     .option('--model <id>', '接班模型；默认继承（换 Agent 时用新 Agent 默认）')
     .option('--reasoning <level>', '思考深度；默认继承（换 Agent 时用新 Agent 默认）')
+    .option('--cwd <dir>', '接班工作目录；默认沿用旧猫（建议填 ~ 等中性目录避免带入项目 AGENTS.md）')
     .option('--reason <text>', '交接原因')
     .option('--wait <seconds>', '--yes 时最多等多久，默认 180')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')

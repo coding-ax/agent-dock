@@ -1,4 +1,5 @@
 import { callDaemon, requireDaemon } from '../session-cli.js';
+import { resolveCwdArgument } from './cwd.js';
 import {
   formatMetricValue, formatReason, handoffOutcomeLabel, handoffStateLabel, handoffStepLabel, lifecycleMetricKeys,
   metricLabel, parseThresholdAssignments, stageLabel,
@@ -8,7 +9,7 @@ import {
 export interface LifecycleCliOptions { json?: boolean; from?: string }
 export interface HandoffCliOptions extends LifecycleCliOptions {
   yes?: boolean; name?: string; reason?: string; wait?: string;
-  agent?: string; model?: string; reasoning?: string;
+  agent?: string; model?: string; reasoning?: string; cwd?: string;
 }
 export interface MaintenanceRunCliOptions extends LifecycleCliOptions { reason?: string }
 export interface MaintenanceConfigCliOptions extends LifecycleCliOptions {
@@ -70,7 +71,7 @@ export function formatHandoff(handoff: Json): string {
     reasonsLine(handoff.reasons) ? `越线：${reasonsLine(handoff.reasons)}` : '',
     `前任：${fromCat ? `第 ${text(fromCat.generation)} 代${text(fromCat.name)}  ` : ''}${text(handoff.fromSessionId)}${handoff.state === 'done' ? '（已归档，只读）' : ''}`,
     `继任：${toCat ? `第 ${text(toCat.generation)} 代` : ''}${text(handoff.successorName) || '（沿用名字）'}${handoff.toSessionId ? `  ${text(handoff.toSessionId)}` : ''}`,
-    successorConfig ? `配置：${text(successorConfig.agentId)}${successorConfig.model ? ` · ${text(successorConfig.model)}` : ''}${successorConfig.reasoningEffort ? ` · ${text(successorConfig.reasoningEffort)}` : ''}` : ''
+    successorConfig ? `配置：${text(successorConfig.agentId)}${successorConfig.model ? ` · ${text(successorConfig.model)}` : ''}${successorConfig.reasoningEffort ? ` · ${text(successorConfig.reasoningEffort)}` : ''}${successorConfig.cwd ? ` · ${text(successorConfig.cwd)}` : ''}` : ''
   ];
   const steps = Array.isArray(handoff.steps) ? handoff.steps as Json[] : [];
   if (steps.length) {
@@ -213,12 +214,14 @@ async function waitForHandoff(id: string, options: HandoffCliOptions): Promise<J
  */
 export async function runMainHandoff(options: HandoffCliOptions): Promise<string> {
   const from = fromFields(options.from);
+  const resolvedCwd = options.cwd?.trim() ? resolveCwdArgument(options.cwd) : undefined;
   const proposed = await callDaemon<{ handoff: Json }>(daemon(), '/api/assistant/handoff', 'POST', {
     ...(options.reason?.trim() ? { reason: options.reason.trim() } : {}),
     ...(options.name?.trim() ? { name: options.name.trim() } : {}),
     ...(options.agent?.trim() ? { agentId: options.agent.trim() } : {}),
     ...(options.model?.trim() ? { model: options.model.trim() } : {}),
     ...(options.reasoning?.trim() ? { reasoningEffort: options.reasoning.trim() } : {}),
+    ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
     ...from
   });
   let handoff = proposed.handoff;
@@ -233,6 +236,7 @@ export async function runMainHandoff(options: HandoffCliOptions): Promise<string
         ...(options.agent?.trim() ? { agentId: options.agent.trim() } : {}),
         ...(options.model?.trim() ? { model: options.model.trim() } : {}),
         ...(options.reasoning?.trim() ? { reasoningEffort: options.reasoning.trim() } : {}),
+        ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
         ...from
       })).handoff;
     } catch (error) {

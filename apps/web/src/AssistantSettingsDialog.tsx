@@ -10,6 +10,7 @@ import { Kitten } from './companion/Kitten';
 import { CatProfile } from './companion/CatProfile';
 import { CompanionPetPicker } from './companion/CompanionPetPicker';
 import { SideTaskRoutingPolicyPanel } from './SideTaskRoutingPolicyPanel';
+import { SideTaskCwdPolicyPanel } from './SideTaskCwdPolicyPanel';
 import { pickKittenName, sinceLabel } from './companion/companion-model';
 import { useCompanion } from './companion/useCompanion';
 import { useCompanionStore } from './companion/companion-store';
@@ -65,7 +66,9 @@ export function AssistantSettingsDialog({ onClose, onOpenMain, onAdopt, onOpenSe
               {trimmed && trimmed !== info.name && <button type="submit" disabled={rename.isPending} className="h-8 shrink-0 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white hover:bg-zinc-700 disabled:opacity-40">{rename.isPending ? L("改名中…", "Renaming…") : L("改名", "Rename")}</button>}
             </form>
             <p className="mt-1.5 text-[12px] text-zinc-500">{info.status}  {L("· 认领于", "· Adopted ")} {sinceLabel(info.companion?.adoptedAt ?? main.createdAt) || L("刚刚", "just now")} · {info.counts.open}  {L("张便签还没收尾", " open note(s)")}</p>
-            <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-400" title={main.id}>{main.id}</p>
+            <p className="mt-0.5 truncate font-mono text-[11px] text-zinc-400" title={main.cwd ? `${main.id} · ${main.cwd}` : main.id}>
+              {main.id}{main.cwd ? ` · ${main.cwd}` : ''}
+            </p>
           </div>
         </div>
         <div className="flex w-full shrink-0 items-center gap-2 sm:w-auto sm:flex-col sm:items-end sm:gap-1.5">
@@ -92,6 +95,8 @@ export function AssistantSettingsDialog({ onClose, onOpenMain, onAdopt, onOpenSe
       />}
 
       <SideTaskRoutingPolicyPanel mainAgentId={main?.agentId}/>
+
+      <SideTaskCwdPolicyPanel mainCwd={main?.cwd}/>
 
       <div className="border-t border-zinc-100 px-4 py-3 text-[12px] leading-5 text-zinc-400 sm:px-5">
         

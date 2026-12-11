@@ -38,11 +38,12 @@ export interface CatRecord {
 
 export interface HandoffStepRecord { step: HandoffStep | 'rollback' | 'recovery'; at: string; ok: boolean; detail?: string }
 
-/** 接班配置：不传的字段沿用旧猫的配置；换 Agent 时模型/思考深度默认取新 Agent 的默认值。 */
+/** 接班配置：不传的字段沿用旧猫的配置；换 Agent 时模型/思考深度默认取新 Agent 的默认值；cwd 可选切换（如改为 ~ 中性目录）。 */
 export interface HandoffSuccessorConfig {
   agentId?: string;
   model?: string;
   reasoningEffort?: string;
+  cwd?: string;
 }
 
 /** 校验接班配置所需的 Agent 能力快照（模型列表来自 ACP 发现或 extraModels）。 */
@@ -667,17 +668,21 @@ export const handoffOutcomeLabel: Record<HandoffOutcome, string> = {
  * 一旦指定了 Agent / 模型 / 思考深度，就必须能在目录里找到并属于该 Agent。
  */
 export function resolveHandoffSuccessorConfig(input: {
-  from: { agentId: string; model?: string; reasoningEffort?: string };
+  from: { agentId: string; model?: string; reasoningEffort?: string; cwd?: string };
   overrides?: HandoffSuccessorConfig;
   catalog: HandoffAgentOption[];
 }): HandoffSuccessorConfig {
   const overrides = input.overrides ?? {};
-  const hasOverride = overrides.agentId !== undefined || overrides.model !== undefined || overrides.reasoningEffort !== undefined;
-  if (!hasOverride) {
+  const nextCwd = overrides.cwd !== undefined
+    ? (overrides.cwd.trim() || undefined)
+    : input.from.cwd;
+  const hasModelOverride = overrides.agentId !== undefined || overrides.model !== undefined || overrides.reasoningEffort !== undefined;
+  if (!hasModelOverride) {
     return {
       agentId: input.from.agentId,
       ...(input.from.model ? { model: input.from.model } : {}),
-      ...(input.from.reasoningEffort ? { reasoningEffort: input.from.reasoningEffort } : {})
+      ...(input.from.reasoningEffort ? { reasoningEffort: input.from.reasoningEffort } : {}),
+      ...(nextCwd && overrides.cwd !== undefined ? { cwd: nextCwd } : {})
     };
   }
   const agentId = overrides.agentId?.trim() || input.from.agentId;
@@ -701,7 +706,8 @@ export function resolveHandoffSuccessorConfig(input: {
   return {
     agentId,
     ...(model ? { model } : {}),
-    ...(reasoningEffort ? { reasoningEffort } : {})
+    ...(reasoningEffort ? { reasoningEffort } : {}),
+    ...(nextCwd && overrides.cwd !== undefined ? { cwd: nextCwd } : {})
   };
 }
 

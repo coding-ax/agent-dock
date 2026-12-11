@@ -43,7 +43,7 @@ const answerTaskBodySchema = z.object({
 type TaskBody = {
   title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number;
   profileId?: string;
-  agentId?: string; cwd?: string; model?: string; reasoningEffort?: string; plan?: boolean;
+  agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string; plan?: boolean;
 };
 
 const bad = (message: string) => new RuntimeError('INVALID_ASSISTANT_INPUT', message, 400);
@@ -125,6 +125,11 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
   app.get('/api/assistant/routing-policy', async () => assistant.getRoutingPolicy());
   app.put('/api/assistant/routing-policy', async request => assistant.saveRoutingPolicy(request.body));
   app.delete('/api/assistant/routing-policy', async () => assistant.resetRoutingPolicy());
+
+  // 侧边任务默认目录与目录路由策略（Issue #74）：解耦主会话 cwd，GET 附带有效默认目录、预览与目录健康告警，PUT/DELETE 热生效。
+  app.get('/api/assistant/cwd-policy', async () => assistant.getCwdPolicy());
+  app.put('/api/assistant/cwd-policy', async request => assistant.saveCwdPolicy(request.body));
+  app.delete('/api/assistant/cwd-policy', async () => assistant.resetCwdPolicy());
 
   // 主会话形象：内置小猫 + Codex Pets ZIP 导入。素材存本地目录，DB 只存选中 id。
   app.get('/api/assistant/companion/pets', async () => assistant.listCompanionPets());
@@ -227,10 +232,20 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
       ...(body.profileId?.trim() ? { profileId: body.profileId.trim() } : {}),
       ...(body.agentId?.trim() ? { agentId: body.agentId.trim() } : {}),
       ...(body.cwd?.trim() ? { cwd: body.cwd.trim() } : {}),
+      ...(body.inheritCwd === true ? { inheritCwd: true } : {}),
       ...(body.model?.trim() ? { model: body.model.trim() } : {}),
       ...(body.reasoningEffort?.trim() ? { reasoningEffort: body.reasoningEffort.trim() } : {})
     };
-    return body.plan === true ? { task: assistant.planTask(input) } : { task: await assistant.startTask(input) };
+    if (body.plan === true) {
+      const task = assistant.planTask(input);
+      const mismatch = task.cwd
+        ? await assistant.inspectTaskCwdMismatch({ title: task.title, notes: task.notes, cwd: task.cwd })
+        : undefined;
+      return { task, ...(mismatch ? { warnings: [mismatch] } : {}) };
+    }
+    const task = await assistant.startTask(input);
+    const mismatch = await assistant.inspectTaskCwdMismatch({ title: task.title, notes: task.notes, cwd: task.cwd });
+    return { task, ...(mismatch ? { warnings: [mismatch] } : {}) };
   });
 
   app.post<{ Body: { sessionId?: string; title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number; from?: string } }>('/api/assistant/tasks/adopt', async request => {
@@ -261,17 +276,20 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
     return await assistant.releaseTask(request.params.id);
   });
 
-  app.post<{ Params: { id: string }; Body: { from?: string; profileId?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string } }>('/api/assistant/tasks/:id/start', async request => {
+  app.post<{ Params: { id: string }; Body: { from?: string; profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string } }>('/api/assistant/tasks/:id/start', async request => {
     assertMain(assistant, request.body?.from);
     await assistant.lifecycle.assertNoSystemRound(request.body?.from, '让计划卡开工');
     const body = request.body ?? {};
-    return { task: await assistant.startPlannedTask(request.params.id, {
+    const task = await assistant.startPlannedTask(request.params.id, {
       ...(body.profileId?.trim() ? { profileId: body.profileId.trim() } : {}),
       ...(body.agentId?.trim() ? { agentId: body.agentId.trim() } : {}),
       ...(body.cwd?.trim() ? { cwd: body.cwd.trim() } : {}),
+      ...(body.inheritCwd === true ? { inheritCwd: true } : {}),
       ...(body.model?.trim() ? { model: body.model.trim() } : {}),
       ...(body.reasoningEffort?.trim() ? { reasoningEffort: body.reasoningEffort.trim() } : {})
-    }) };
+    });
+    const mismatch = await assistant.inspectTaskCwdMismatch({ title: task.title, notes: task.notes, cwd: task.cwd });
+    return { task, ...(mismatch ? { warnings: [mismatch] } : {}) };
   });
 
   app.post<{ Params: { id: string }; Body: { verdict?: string; checks?: TaskCheck[]; note?: string; from?: string } & ClosureSupersessionInput }>('/api/assistant/tasks/:id/review', async request => {
@@ -297,7 +315,8 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
     const stageTitle = request.body?.stageTitle !== undefined ? request.body.stageTitle : request.body?.stage;
     return {
       task: await assistant.appendTask(request.params.id, text, mode, {
-        ...(stageTitle !== undefined ? { stageTitle } : {})
+        ...(stageTitle !== undefined ? { stageTitle } : {}),
+        ...(request.body?.from ? { from: request.body.from } : {})
       })
     };
   });
