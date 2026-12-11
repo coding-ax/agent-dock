@@ -20,6 +20,7 @@ import {
   analyzeMainSessionResumeContext,
   analyzeSideSessionUserState,
   buildMainSystemPrompt,
+  buildPausedTasksDirective,
   buildSuperagentDirective,
   buildTaskPrompt,
   evaluateUserPauseResumeGuard,
@@ -820,5 +821,61 @@ describe('Issue #81: prevent stale main-session continuation after direct user p
     expect(resumed.state).toBe('running');
     expect(resumed.userPausedAt).toBeUndefined();
     expect(resumed.userPauseResumedMarker).toBe('event:ps1');
+  });
+
+  it('injects concise live <agentdock-paused-tasks> scheduling rules only while paused tasks exist', async () => {
+    const { repos, service } = createHarness();
+    const main = await setupMain(repos, service);
+
+    // 1. 零暂停事项时零注入（不浪费任何 token）
+    expect(buildPausedTasksDirective([])).toBe('');
+    const idlePrompt = await service.composePrompt(main, '现在任务状态怎么样？');
+    expect(idlePrompt).not.toContain('<agentdock-paused-tasks>');
+
+    // 2. 启动侧边任务并由用户在侧边会话文字暂停
+    const task = await service.startTask({ title: '后台数据同步任务', doneWhen: ['同步完成'], agentId: 'claude' });
+    const sideId = task.sessionId!;
+    const tPause = '2026-12-11T12:10:00.000Z';
+    await repos.events.append({
+      id: 'lp_1',
+      sessionId: sideId,
+      sequence: 1,
+      type: 'text',
+      timestamp: tPause,
+      data: { role: 'user', text: '后台进程先暂停吧', taskId: 'side_pause_live' }
+    });
+    await service.handleStatus({ sessionId: sideId, state: 'completed' });
+
+    // 3. 下一轮用户消息（包括普通状态查询与续做请求）自动附带极简 3 条规则与暂停事项清单
+    const statusPrompt = await service.composePrompt(main, '现在进度怎么样了？');
+    expect(statusPrompt).toContain('<agentdock-paused-tasks>');
+    expect(statusPrompt).toContain(task.id);
+    expect(statusPrompt).toContain('后台进程先暂停吧');
+    expect(statusPrompt).toContain('409 TASK_USER_PAUSED');
+    expect(statusPrompt).toContain('你无需追踪时间戳，只需守住 3 条简单规则');
+
+    // 4. 系统轮次（injected / maintenance / handoff）不重复注入 <agentdock-paused-tasks>
+    const injectedPrompt = await service.composePrompt(main, '以下是 daemon 汇总的督办信号。', 'injected');
+    expect(injectedPrompt).not.toContain('<agentdock-paused-tasks>');
+
+    // 5. 系统提示词与 append 指令均给出清晰的 409 TASK_USER_PAUSED 处理指引
+    const sysPrompt = buildMainSystemPrompt();
+    expect(sysPrompt).toContain('TASK_USER_PAUSED');
+    expect(sysPrompt).toContain('只需守住下面 3 条简单规则');
+    expect(buildSuperagentDirective('继续那个事项')).toContain('TASK_USER_PAUSED');
+
+    // 6. 恢复后下一轮立即归零（不再注入 <agentdock-paused-tasks>）
+    const tResume = '2026-12-11T12:12:00.000Z';
+    await repos.events.append({
+      id: 'lp_m1',
+      sessionId: main.id,
+      sequence: 1,
+      type: 'text',
+      timestamp: tResume,
+      data: { role: 'user', text: '现在继续跑后台同步任务吧' }
+    });
+    await service.appendTask(task.id, '用户确认继续，恢复执行', 'queue', { from: main.id });
+    const afterResumePrompt = await service.composePrompt(main, '好的收到');
+    expect(afterResumePrompt).not.toContain('<agentdock-paused-tasks>');
   });
 });

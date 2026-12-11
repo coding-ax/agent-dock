@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const sideTaskDefaultCwdModes = ['home', 'custom', 'inherit_main'] as const;
+export const sideTaskDefaultCwdModes = ['inherit_main', 'home', 'custom'] as const;
 export type SideTaskDefaultCwdMode = (typeof sideTaskDefaultCwdModes)[number];
 
 /** URL/CLI-safe slug for workspace routing entries: lowercase alphanumeric + `-`/`_`, max 48 chars. */
@@ -26,7 +26,7 @@ export interface WorkspaceRouteHint {
 
 export interface AssistantCwdPolicy {
   version: 1;
-  /** How default side-task cwd is chosen when neither `--cwd` nor `--inherit-cwd` is passed. Defaults to "home". */
+  /** How default side-task cwd is chosen when neither `--cwd` nor `--inherit-cwd` is passed. Defaults to "inherit_main". */
   defaultCwdMode: SideTaskDefaultCwdMode;
   /** Custom default side-task directory (used when `defaultCwdMode === "custom"`). Supports `~` expansion. */
   defaultSideTaskCwd?: string;
@@ -78,14 +78,14 @@ export interface AssistantCwdPolicyState {
 
 export const DEFAULT_CWD_POLICY: AssistantCwdPolicy = {
   version: 1,
-  defaultCwdMode: 'home',
+  defaultCwdMode: 'inherit_main',
   warnOnPathMismatch: true,
   workspaces: []
 };
 
 export const CWD_POLICY_RESET_NOTICE = [
   '<agentdock-directory-routing>',
-  'Side-task directory routing policy has been reset to defaults. Omitting `--cwd` now uses the neutral home directory (`~`) instead of inheriting the main session cwd. Pass `--cwd <abs-path>` for target repositories or `--inherit-cwd` only when you intentionally want the main session directory.',
+  'Side-task directory routing policy has been reset to defaults. Omitting `--cwd` now inherits the main session working directory by default. Pass `--cwd <abs-path>` whenever a task targets a different repository or a neutral directory (`~`).',
   '</agentdock-directory-routing>'
 ].join('\n');
 
@@ -174,7 +174,7 @@ export const assistantCwdPolicyInputSchema = z.object({
   updatedAt: optionalTrimmedString(64)
 }).superRefine((policy, ctx) => {
   const effectiveMode: SideTaskDefaultCwdMode = policy.defaultCwdMode
-    ?? (policy.defaultSideTaskCwd ? 'custom' : 'home');
+    ?? (policy.defaultSideTaskCwd ? 'custom' : 'inherit_main');
 
   if (effectiveMode === 'custom') {
     if (!policy.defaultSideTaskCwd) {
@@ -219,7 +219,7 @@ export function normalizeCwdPolicy(
   input: z.infer<typeof assistantCwdPolicyInputSchema>
 ): AssistantCwdPolicy {
   const defaultCwdMode: SideTaskDefaultCwdMode = input.defaultCwdMode
-    ?? (input.defaultSideTaskCwd ? 'custom' : 'home');
+    ?? (input.defaultSideTaskCwd ? 'custom' : 'inherit_main');
   const workspaces: WorkspaceRouteHint[] = input.workspaces.map(workspace => ({
     id: workspace.id,
     name: workspace.name,
@@ -265,11 +265,12 @@ export function getEnabledWorkspaces(policy: AssistantCwdPolicy): WorkspaceRoute
 }
 
 /**
- * Returns true when the directory routing policy differs from the built-in zero-config neutral home default
- * and therefore warrants injecting an explicit `<agentdock-directory-routing>` block.
+ * Returns true when the directory routing policy differs from the built-in zero-config default
+ * (`inherit_main` with no workspaces or extra guidance) and therefore warrants injecting
+ * an explicit `<agentdock-directory-routing>` block.
  */
 export function isCwdPolicyCustomized(policy: AssistantCwdPolicy): boolean {
-  return policy.defaultCwdMode !== 'home'
+  return policy.defaultCwdMode !== 'inherit_main'
     || getEnabledWorkspaces(policy).length > 0
     || Boolean(policy.extraGuidance?.trim());
 }
@@ -307,14 +308,16 @@ export function renderCwdPolicyPrompt(
 
   let defaultLine: string;
   if (policy.defaultCwdMode === 'custom') {
-    defaultLine = `- Default side-task cwd when \`--cwd\` is omitted: \`${safeEffective}\` (custom neutral default; independent from the main session's cwd).`;
-  } else if (policy.defaultCwdMode === 'inherit_main') {
-    defaultLine = '- Default side-task cwd when `--cwd` is omitted: inherit main session (configured). Still pass `--cwd <abs-path>` whenever a task targets a different repository or a neutral directory (`~`).';
-  } else {
+    defaultLine = `- Default side-task cwd when \`--cwd\` is omitted: \`${safeEffective}\` (custom default; independent from the main session's cwd).`;
+  } else if (policy.defaultCwdMode === 'home') {
     defaultLine = `- Default side-task cwd when \`--cwd\` is omitted: \`${safeEffective || safeHome}\` (neutral home directory; independent from the main session's cwd).`;
+  } else {
+    defaultLine = `- Default side-task cwd when \`--cwd\` is omitted: inherit main session cwd${safeEffective ? ` (\`${safeEffective}\`)` : ''}. Still pass \`--cwd <abs-path>\` whenever a task targets a different repository or a neutral directory (\`~\`).`;
   }
 
-  const usageLine = '- Always pass `--cwd <abs-path>` to `agent-dock task start` / `task plan` when a task targets a specific repository or workspace; pass `--inherit-cwd` ONLY when you intentionally want to reuse the main session\'s directory.';
+  const usageLine = policy.defaultCwdMode === 'inherit_main'
+    ? '- Pass `--cwd <abs-path>` to `agent-dock task start` / `task plan` whenever a task targets a different repository or workspace; omit `--cwd` to inherit the main session directory.'
+    : '- Always pass `--cwd <abs-path>` to `agent-dock task start` / `task plan` when a task targets a specific repository or workspace; pass `--inherit-cwd` ONLY when you intentionally want to reuse the main session\'s directory.';
 
   const header = `Side-task working directory routing${policy.updatedAt ? ` (updated ${sanitizeInlineDirectoryText(policy.updatedAt)})` : ''}:`;
   const workspaceLines = enabledWorkspaces.map(workspace => {
@@ -362,7 +365,8 @@ export function renderCwdPolicyReminder(
     : '';
 
   if (effectivePolicy.defaultCwdMode === 'inherit_main') {
-    return `Directory routing: omitting --cwd inherits main session cwd (configured); pass --cwd <abs-path> whenever targeting a different repository or neutral directory (~)${workspaceHint}.`;
+    if (!enabledWorkspaces.length && !effectivePolicy.extraGuidance?.trim()) return '';
+    return `Directory routing: omitting --cwd inherits main session cwd (default); pass --cwd <abs-path> whenever targeting a different repository or neutral directory (~)${workspaceHint}.`;
   }
   if (effectivePolicy.defaultCwdMode === 'custom') {
     return `Directory routing: omitting --cwd uses default side-task cwd (${safeEffective}), NOT main session cwd; pass --cwd <abs-path> for target repos or --inherit-cwd to reuse main cwd${workspaceHint}.`;

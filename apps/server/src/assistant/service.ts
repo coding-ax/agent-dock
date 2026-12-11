@@ -275,9 +275,9 @@ export interface StartTaskInput {
   profileId?: string;
   /** 不传时继承主会话的 Agent；主会话是 Codex 就派 Codex，是 Claude 就派 Claude。 */
   agentId?: string;
-  /** 侧边会话工作目录；不传时走独立默认侧边目录（默认 ~），不再静默继承主会话目录。 */
+  /** 侧边会话工作目录；不传时按目录路由策略解析（默认继承主会话工作目录）。 */
   cwd?: string;
-  /** 显式 opt-in 继承主会话的工作目录（与 `cwd` 互斥）。 */
+  /** 显式继承主会话的工作目录（与 `cwd` 互斥；默认策略切到 ~ 或自定义目录时可临时覆盖）。 */
   inheritCwd?: boolean;
   model?: string;
   reasoningEffort?: string;
@@ -799,8 +799,8 @@ export class AssistantService {
   /**
    * 校验并保存侧边任务默认目录与目录路由策略。
    * 保存后同步更新 `assistant.cwd_policy.hash`：
-   * - 策略已自定义（非纯默认 home）：清空 hash，主会话下一轮立即热注入 `<agentdock-directory-routing>`；
-   * - 策略切回内置默认 home（无启用工作区与补充说明）：保留一次性重置标记，下一轮通知主会话恢复默认后停止注入。
+   * - 策略已自定义（非纯默认 inherit_main）：清空 hash，主会话下一轮立即热注入 `<agentdock-directory-routing>`；
+   * - 策略切回内置默认 inherit_main（无启用工作区与补充说明）：保留一次性重置标记，下一轮通知主会话恢复默认后停止注入。
    */
   async saveCwdPolicy(input: unknown): Promise<AssistantCwdPolicyState> {
     const parsed = assistantCwdPolicyInputSchema.safeParse(input);
@@ -830,7 +830,7 @@ export class AssistantService {
     return this.getCwdPolicy();
   }
 
-  /** 重置为内置默认目录策略（中性主目录 `~`、开启路径错配提醒、清空自定义工作区）。 */
+  /** 重置为内置默认目录策略（继承主会话工作目录、开启路径错配提醒、清空自定义工作区）。 */
   async resetCwdPolicy(): Promise<AssistantCwdPolicyState> {
     this.store.deleteSetting(CWD_POLICY_KEY);
     const previousHash = this.store.getSetting(CWD_POLICY_HASH_KEY);
@@ -839,15 +839,7 @@ export class AssistantService {
     } else {
       this.store.deleteSetting(CWD_POLICY_HASH_KEY);
     }
-    const homeDirectory = homedir();
-    return {
-      configured: false,
-      policy: { ...DEFAULT_CWD_POLICY, workspaces: [] },
-      effectiveDefaultCwd: homeDirectory,
-      homeDirectory,
-      renderedPrompt: '',
-      warnings: []
-    };
+    return this.getCwdPolicy();
   }
 
   private composeCwdPolicyBlock(
@@ -930,14 +922,19 @@ export class AssistantService {
     // 注意：ACP 只给事后的 tool_call 事件，主会话又是 full-trust（Bash/Read 不会产生
     // permission request），这里没有办法做成真正的「执行前拦截」；不为此安装会影响
     // 用户工作区的 Agent hook，先把意图约束放在离用户消息最近的位置。
-    const directive = origin && SYSTEM_TURN_ORIGINS.has(origin)
+    const isSystemTurn = Boolean(origin && SYSTEM_TURN_ORIGINS.has(origin)) || classifyMainTurn(prompt) === 'system';
+    const pausedTasks = isSystemTurn
+      ? []
+      : this.listTasks().filter(task => task.state !== 'closed' && (isUserStopped(task) || isUserTextPaused(task)));
+    const pausedTasksBlock = buildPausedTasksDirective(pausedTasks);
+    const directive = isSystemTurn
       ? ''
       : buildSuperagentDirective(
         prompt,
         isRoutingPolicyActive(routingPolicy) ? routingPolicy : undefined,
         { policy: cwdPolicy, effectiveDefaultCwd, homeDirectory }
       );
-    const prefix = [context, routingBlock, cwdBlock, directive].filter(Boolean).join('\n\n');
+    const prefix = [context, routingBlock, cwdBlock, pausedTasksBlock, directive].filter(Boolean).join('\n\n');
     return prefix ? `${prefix}\n\n${prompt}` : prompt;
   }
 
@@ -2770,7 +2767,7 @@ export function buildMainSystemPrompt(): string {
     '- 拿不准是不是延续已有事项时，先 `agent-dock task list` 列出候选问用户；确认是新事才默认派活。派错了可以取消，自己动手会破坏主会话的边界。',
     '',
     '【编排命令速查】',
-    '- 派活：`agent-dock task start --title "..." --notes "背景/范围/禁止事项" --done-when "可验证证据"`；按任务归属选 `--cwd <绝对路径>`（不传走独立中性默认目录，不再静默继承主会话目录；确需沿用主会话目录时传 `--inherit-cwd`），需要换 Agent、模型、思考深度时加 `--profile` / `--agent` / `--model` / `--reasoning-effort`。',
+    '- 派活：`agent-dock task start --title "..." --notes "背景/范围/禁止事项" --done-when "可验证证据"`；不传 `--cwd` 默认继承主会话工作目录（可在设置中切换为中性主目录 `~` 或自定义默认目录），任务归属其他仓库时显式传 `--cwd <绝对路径>`；需要换 Agent、模型、思考深度时加 `--profile` / `--agent` / `--model` / `--reasoning-effort`。',
     '- 计划：`agent-dock task plan --title "..." --notes "..." --done-when "..." [--cwd <绝对路径> | --inherit-cwd]`；只登记计划卡，等用户确认后再用 `agent-dock task start <计划ID>` 开工。',
     '- 看板：`agent-dock task list` 看所有事项；`agent-dock task show <任务ID>` 看单个事项的 done-when、证据和验收记录。',
     '- 看板编排：`agent-dock board show` 看看板；`agent-dock board column add/move` 建列/调列序；`agent-dock board card add/move/update --pin --kitten-note "..."` 编排卡片并写批注（整理看板属于编排职责，可直接执行，无需派侧边会话）。',
@@ -2801,8 +2798,8 @@ export function buildMainSystemPrompt(): string {
     '- 可执行请求不要反问，也不要只描述能力；直接派一个范围明确、可验收的侧边会话，把任务 ID 和侧边会话 ID 告诉用户。',
     '- 一条消息可以派多个侧边会话：独立的部分并行派，不要串行等待。',
     '- 每个任务必须写清 `--title`、`--done-when`（可验证的证据）和 `--notes`（背景、范围、禁止事项）。',
-    '- 不传配置时，侧边会话的 Agent、模型与思考深度按模型路由策略或继承主会话；工作目录与主会话解耦，默认落到独立的默认侧边工作目录（默认中性主目录 `~`，可在设置中配置），不再静默继承主会话所在仓库，避免把无关仓库的 AGENTS.md 带入侧边任务。',
-    '- 目录路由要求：任务明确归属某个代码仓库或项目目录时，务必显式传 `--cwd <绝对路径>`（上下文给了 `<agentdock-directory-routing>` 目录路由表时优先按表选目录）；通用调研、跨仓或无特定仓库归属的任务省略 `--cwd` 走中性默认目录即可；只有在确实要复用主会话当前目录时才显式传 `--inherit-cwd`。',
+    '- 不传配置时，侧边会话的 Agent、模型与思考深度按模型路由策略或继承主会话；工作目录默认继承主会话工作目录（也可在设置中按需改为中性主目录 `~` 或自定义默认目录）。',
+    '- 目录路由要求：任务明确归属其他代码仓库或项目目录时，务必显式传 `--cwd <绝对路径>`（上下文给了 `<agentdock-directory-routing>` 目录路由表时优先按表选目录）；与主会话当前目录一致时省略 `--cwd` 即可；若默认策略改成了 `~` 或自定义目录但本次仍要复用主会话目录，显式传 `--inherit-cwd`。',
     '- 这些配置都开放给你，由你按任务自由决定，不需要先问用户：`--agent` 换 Agent，`--cwd` 指向任意绝对路径的工作区（或 `--inherit-cwd` 显式继承主会话目录），`--model` 换模型，`--reasoning-effort` 调思考深度。',
     '- 派完立即回复用户，不要阻塞等结果。每次派活后的用户可见回复限定 2-3 行：每个事项都必须写任务 ID 与侧边会话 ID，例如「已派活 <任务ID> / <会话ID>：一句话说明」；多个事项逐项写在同一段 2-3 行内，不贴命令输出、不展开过程。',
     '',
@@ -2816,10 +2813,10 @@ export function buildMainSystemPrompt(): string {
     '- 这条例外只放宽「看事项」，没有放宽「自己干活」：仍然不要读代码、跑命令、改文件。',
     '',
     '【用户主动停止】',
-    '- `[user_stopped]` / `lastStopReason=user_stopped` 表示用户亲手点了停止或中断。这不是失败、不是超时、也不是待验收。',
-    '- 收到用户停止的通知后，只能汇报现状：哪个事项、停在哪一步、已经产出了什么。禁止自动 `task append`、`task start`、`task review --verdict rework`，也禁止用 `session send` 或别的办法重启侧边会话。',
-    '- 用户在侧边会话里直接发文字要求暂停/停止（例如「先暂停后台任务」「后台进程先暂停吧」）同样优先于你此前的继续要求：不要按旧指令自动 `task append`、`task review --verdict rework`、`task answer` 或 `session send` 续跑；先汇报现状，等用户明确要求恢复后再继续。',
-    '- 必须等用户明确说「继续」后才允许恢复；恢复用 `agent-dock task append <任务ID> --text "继续..."`，文本里要保留用户的「继续」原意，否则 daemon 会拒绝。',
+    '- daemon 已在底层自动处理暂停识别、时序比对与防过时续跑（误触续跑会返回 409 `TASK_USER_PAUSED` / `TASK_USER_STOPPED`）；你无需自己比对时间戳或猜测内部状态，只需守住下面 3 条简单规则：',
+    '- 规则 1（立刻停手）：看到 `[user_stopped]`、`lastStopReason=user_stopped`、用户在侧边会话里直接发文字要求暂停/停止（例如「先暂停后台任务」「后台进程先暂停吧」）、`<agentdock-paused-tasks>` 提醒，或续跑命令返回 409 `TASK_USER_PAUSED` / `TASK_USER_STOPPED` 时，禁止自动 `task append`、`task start`、`task review --verdict rework`、`task answer` 或 `session send` 续跑，也不要反复重试。',
+    '- 规则 2（只汇报现状）：如实告知用户哪个事项已按其指令暂停/停止、停在哪一步、已经产出了什么（拿不准先 `agent-dock session show <会话ID>` 看一眼）。',
+    '- 规则 3（用户新开口再恢复）：必须等用户明确说「继续」（或恢复）后才允许恢复；恢复用 `agent-dock task append <任务ID> --text "继续..."`，文本里保留用户的「继续/恢复」原意。',
     '- 同一事项被反复停止时不要再尝试重启；如实告诉用户已经停止几次、当前状态是什么，让用户决定继续、取消还是验收。',
     '- 如果确实需要用户拍板（继续 / 取消 / 验收），若已启用交互卡片协议优先在回复最末尾附带原生询问卡/确认卡，仅在需要额外跨端强提醒时补充 `agent-dock notify --ask`；不要靠反复派活/督办来逼用户回应。',
     '',
@@ -2943,11 +2940,39 @@ function buildAppendDirective(prompt: string): string {
     '这条消息是在延续、追问、打回或补充一个已有事项，不是新任务。硬规则（覆盖上面的「第一个工具调用必须 task start」、工作区 AGENTS.md 和你的执行习惯）：',
     taskId ? `1. 第一个动作先 \`agent-dock task show ${taskId}\` 确认原事项；这就是允许在动手前查看任务的例外。` : '1. 第一个动作先 `agent-dock task list` 找到原事项，必要时再 `agent-dock task show <任务ID>`；这就是允许先看事项的例外。',
     '2. 找到后按用户意图处理：只是问「现在怎么写的/你是怎么做的/为什么」→ 用 `agent-dock task show` 加 `agent-dock session show <会话ID>` 读原事项和原会话，直接回答；要改/补/打回 → 待验收缺证据用 `agent-dock task review <任务ID> --verdict rework --check ...`，已验收/已关闭或补新要求用 `agent-dock task append <任务ID> --text "用户补充要求"`；只是补一句话用 `agent-dock session send <会话ID> "..." --mode queue`。',
-    '2.1 如果 `task show` 显示 `lastStopReason=user_stopped`（用户主动停止）或用户在侧边会话发出暂停指令（`userPausedAt`）：不要自动 append、rework、start 或 session send 重启。先汇报现状，等用户明确说「继续」；只有用户本轮明确说继续，才允许 `task append <任务ID> --text "继续..."`。',
+    '2.1 如果 `task show` 显示 `lastStopReason=user_stopped`（用户主动停止）或用户在侧边会话发出暂停指令（`userPausedAt`），或执行续跑命令收到 409 `TASK_USER_PAUSED` / `TASK_USER_STOPPED`：立刻停手，不要自动 append、rework、answer、start 或 session send 重启，也不要重试。先汇报现状，等用户在新一轮明确说「继续/恢复」后，才执行 `task append <任务ID> --text "继续..."`。',
     '3. 本轮禁止 `agent-dock task start` 新开便签；只有用户明确说「新开一张/另外一个问题/重新派」才例外。',
     '4. 没有任务 ID 时按标题、最近时间和对话内容匹配，只有唯一匹配才复用；有两个以上候选就列出候选问用户，不要猜，也不要先开新便签。',
     '5. 仍然不要自己读代码、跑命令、改文件；回复 2-3 行，写清复用了哪个任务 ID 和侧边会话 ID。',
     '</agentdock-superagent>'
+  ].join('\n');
+}
+
+/**
+ * 仅在存在未关闭的「用户暂停/停止」事项时，按轮注入极简 3 条调度约束（零暂停事项时零开销）。
+ * 底层时序比对与 409 拦截全由 daemon 负责，主 Agent 只需看到明确清单并守住 3 条简单规则即可。
+ */
+export function buildPausedTasksDirective(pausedTasks: ReadonlyArray<AssistantTask>): string {
+  if (!pausedTasks.length) return '';
+  const items = pausedTasks.slice(0, 6).map(task => {
+    const title = taskDisplayTitle(task);
+    const sessionHint = task.sessionId ? ` / ${task.sessionId}` : '';
+    if (isUserStopped(task)) {
+      return `- [${task.id}${sessionHint}] ${title} · 用户亲手停止（已停止 ${task.stopCount ?? 1} 次）`;
+    }
+    const quote = task.userPauseText
+      ? `（「${truncate(task.userPauseText.replace(/\s+/g, ' ').trim(), 48)}」）`
+      : '';
+    return `- [${task.id}${sessionHint}] ${title} · 用户在侧边会话要求暂停${quote}`;
+  });
+  return [
+    '<agentdock-paused-tasks>',
+    '当前存在用户主动暂停/停止的事项。daemon 已在底层自动拦截过时续跑（你无需追踪时间戳，只需守住 3 条简单规则）：',
+    ...items,
+    '1. 禁止自动续跑（不要 task append / task review --verdict rework / task answer / session send / 重开同名 task start）；若误调收到 409 TASK_USER_PAUSED 或 TASK_USER_STOPPED，直接停手不要重试。',
+    '2. 先向用户如实汇报现状与已产出内容（拿不准先 `agent-dock session show <会话ID>` 看一眼）。',
+    '3. 仅当用户本轮明确要求「继续/恢复」时，才执行 `agent-dock task append <任务ID> --text "继续..."`（保留用户的恢复原意）。',
+    '</agentdock-paused-tasks>'
   ].join('\n');
 }
 

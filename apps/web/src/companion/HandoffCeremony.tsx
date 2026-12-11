@@ -342,7 +342,7 @@ function InviteBody({
             <span>{L("工作目录", "Workspace Directory")}</span>
             {homeDirectory && cwd.trim() !== homeDirectory && (
               <button type="button" onClick={() => onCwd(homeDirectory)} className="text-[11px] font-normal text-zinc-500 underline underline-offset-2 hover:text-zinc-900">
-                {L("切到中性主目录 (~)", "Switch to neutral ~")}
+                {L("切到主目录 (~)", "Switch to home (~)")}
               </button>
             )}
           </span>

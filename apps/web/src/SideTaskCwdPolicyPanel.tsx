@@ -280,7 +280,7 @@ function WorkspaceRouteCard({
 
 /**
  * 侧边任务默认目录与工作区目录路由编辑器（Issue #74）。
- * 解耦侧边任务默认 cwd 与主会话 cwd，支持中性主目录（~）/ 自定义默认目录 / 显式继承主会话，
+ * 默认继承主会话工作目录，支持按需切换中性主目录（~）或自定义默认目录，
  * 维护可编辑的已知工作区目录路由表与路径错配提醒，并实时预览 `<agentdock-directory-routing>`。
  */
 export function SideTaskCwdPolicyPanel({ mainCwd }: { mainCwd?: string }) {
@@ -499,8 +499,8 @@ export function SideTaskCwdPolicyPanel({ mainCwd }: { mainCwd?: string }) {
       setDraft(resetPolicy);
       queryClient.setQueryData(['assistant-cwd-policy'], result);
       const message = L(
-        '已恢复默认目录策略（未传 --cwd 时走中性主目录 ~，与主会话目录解耦）。',
-        'Reset to default neutral home directory (~) decoupled from the main session.'
+        '已恢复默认目录策略（未传 --cwd 时默认继承主会话工作目录）。',
+        'Reset to default directory policy (inherits the main session directory when --cwd is omitted).'
       );
       setFeedback({ ok: true, message });
       showToast(message, 'info');
@@ -528,17 +528,19 @@ export function SideTaskCwdPolicyPanel({ mainCwd }: { mainCwd?: string }) {
         label: L(`自定义默认目录 · ${enabledWorkspaces.length} 个工作区`, `Custom Default · ${enabledWorkspaces.length} workspace(s)`)
       };
     }
-    if (draft.defaultCwdMode === 'inherit_main') {
+    if (draft.defaultCwdMode === 'home') {
       return {
-        tone: 'amber' as const,
-        label: L('继承主会话目录', 'Inherit Main CWD')
+        tone: 'emerald' as const,
+        label: enabledWorkspaces.length > 0
+          ? L(`中性主目录 (~) · ${enabledWorkspaces.length} 个工作区`, `Neutral Home (~) · ${enabledWorkspaces.length} workspace(s)`)
+          : L('中性主目录 (~)', 'Neutral Home (~)')
       };
     }
     return {
       tone: 'emerald' as const,
       label: enabledWorkspaces.length > 0
-        ? L(`中性主目录 (~) · ${enabledWorkspaces.length} 个工作区`, `Neutral Home (~) · ${enabledWorkspaces.length} workspace(s)`)
-        : L('中性主目录 (~) · 已与主会话解耦', 'Neutral Home (~) · Decoupled')
+        ? L(`继承主会话目录（默认）· ${enabledWorkspaces.length} 个工作区`, `Inherit Main CWD (Default) · ${enabledWorkspaces.length} workspace(s)`)
+        : L('继承主会话目录（默认）', 'Inherit Main CWD (Default)')
     };
   }, [draft.defaultCwdMode, enabledWorkspaces.length, L]);
 
@@ -561,19 +563,15 @@ export function SideTaskCwdPolicyPanel({ mainCwd }: { mainCwd?: string }) {
             </h4>
             <span
               data-testid="cwd-policy-status-badge"
-              className={`rounded-full border px-2 py-0.5 text-[10.5px] font-medium ${
-                statusBadge.tone === 'amber'
-                  ? 'border-amber-200 bg-amber-50 text-amber-700'
-                  : 'border-emerald-200 bg-emerald-50 text-emerald-700'
-              }`}
+              className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10.5px] font-medium text-emerald-700"
             >
               {statusBadge.label}
             </span>
           </div>
           <p className="mt-1 text-[12px] leading-5 text-zinc-500">
             {L(
-              '解耦侧边任务默认工作目录与主会话 cwd，避免主会话落在某业务仓库时未传 --cwd 的通用任务静默注入错误 AGENTS.md。派活支持显式 --cwd <dir> 与 --inherit-cwd，并可通过工作区目录路由表引导主会话稳定选对目录。',
-              'Decouple default side-task working directories from the main session so omitting --cwd never silently leaks repo-specific AGENTS.md files. Supports explicit --cwd <dir>, opt-in --inherit-cwd, and an editable workspace registry for SuperAgent.'
+              '未传 --cwd 时默认继承主会话工作目录，也可按需切换为中性主目录 (~) 或自定义默认目录；通过下方工作区目录路由表与路径错配提醒，引导主会话派活时精准落到目标项目目录。',
+              'Side tasks inherit the main session working directory by default when --cwd is omitted, and can optionally use Neutral Home (~) or a custom default folder. Register workspaces below so SuperAgent consistently routes tasks to the right repo.'
             )}
           </p>
         </div>
@@ -597,7 +595,9 @@ export function SideTaskCwdPolicyPanel({ mainCwd }: { mainCwd?: string }) {
                 title={effectiveDefaultPreview}
                 className="inline-flex max-w-full items-center gap-1 truncate rounded-md border border-zinc-200 bg-zinc-50 px-2 py-0.5 font-mono text-[11px] text-zinc-600"
               >
-                <Home size={11} className="shrink-0 text-zinc-400"/>
+                {draft.defaultCwdMode === 'home'
+                  ? <Home size={11} className="shrink-0 text-zinc-400"/>
+                  : <FolderOpen size={11} className="shrink-0 text-zinc-400"/>}
                 <span className="truncate">{effectiveDefaultPreview}</span>
               </span>
             </div>
@@ -612,14 +612,14 @@ export function SideTaskCwdPolicyPanel({ mainCwd }: { mainCwd?: string }) {
                   ...current,
                   defaultCwdMode: nextMode,
                   ...(nextMode === 'custom' && !current.defaultSideTaskCwd?.trim()
-                    ? { defaultSideTaskCwd: homeDirectory }
+                    ? { defaultSideTaskCwd: mainCwd || homeDirectory }
                     : {})
                 }));
               }}
               options={[
+                { value: 'inherit_main', label: L('继承主会话目录（默认）', 'Inherit Main CWD (Default)') },
                 { value: 'home', label: L('中性主目录 (~)', 'Neutral Home (~)') },
-                { value: 'custom', label: L('自定义默认目录', 'Custom Default') },
-                { value: 'inherit_main', label: L('继承主会话目录', 'Inherit Main CWD') }
+                { value: 'custom', label: L('自定义默认目录', 'Custom Default') }
               ]}
             />
 
@@ -661,20 +661,20 @@ export function SideTaskCwdPolicyPanel({ mainCwd }: { mainCwd?: string }) {
                 </div>
                 <p className={`mt-1 ${hintClass}`}>
                   {L(
-                    '建议设为不含特定业务仓库 AGENTS.md 的中性目录；保存时会校验该目录在磁盘上存在且可访问。',
-                    'Choose a neutral folder without repo-specific AGENTS.md files; validated on disk when saved.'
+                    '保存时会校验该目录在磁盘上存在且可访问；若需某个任务沿用主会话目录，派活时可传 --inherit-cwd。',
+                    'Validated on disk when saved; pass --inherit-cwd on a task whenever you want to reuse the main session folder.'
                   )}
                 </p>
               </div>
             )}
 
             {draft.defaultCwdMode === 'inherit_main' && (
-              <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11.5px] leading-5 text-amber-800">
+              <p className={hintClass}>
                 {L(
-                  `当前将沿用旧版默认行为：未传 --cwd 时继承主会话目录${mainCwd ? `（${mainCwd}）` : ''}。若主会话位于特定代码仓内，建议切回「中性主目录 (~)」。`,
-                  `Legacy behavior active: omitting --cwd inherits the main session directory${mainCwd ? ` (${mainCwd})` : ''}. Switch back to Neutral Home (~) if your main session lives inside a specific repo.`
+                  `默认沿用主会话工作目录${mainCwd ? `（${mainCwd}）` : ''}；派活明确指定其他仓库时使用 --cwd <绝对路径>。`,
+                  `Inherits the main session directory by default${mainCwd ? ` (${mainCwd})` : ''}; pass --cwd <abs-path> when targeting another repository.`
                 )}
-              </div>
+              </p>
             )}
 
             <div>
@@ -840,8 +840,8 @@ export function SideTaskCwdPolicyPanel({ mainCwd }: { mainCwd?: string }) {
                 ) : (
                   <p className="text-[12px] text-zinc-400">
                     {L(
-                      '当前使用内置默认策略（中性主目录 ~ 且无自定义工作区）：不额外注入 <agentdock-directory-routing> 块（系统提示与单行提醒已生效，零额外开销）。添加工作区或自定义默认目录后即可预览。',
-                      'Using built-in neutral home (~) defaults with no custom workspaces: no extra <agentdock-directory-routing> block is injected (system prompt and one-line reminder already apply).'
+                      '当前使用默认策略（继承主会话工作目录且无自定义工作区）：不额外注入 <agentdock-directory-routing> 块，零额外 token 开销。添加工作区或切换默认目录模式后即可预览。',
+                      'Using default policy (inherit main session directory with no custom workspaces): no extra <agentdock-directory-routing> block is injected (zero extra token overhead).'
                     )}
                   </p>
                 )}

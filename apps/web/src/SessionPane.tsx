@@ -2007,10 +2007,12 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                 sectionId: string,
                 exportable: boolean,
                 content: ReactNode,
-                checkboxAlignClass = 'mt-1.5'
+                checkboxAlignClass = 'mt-1.5',
+                centerCheckbox = false
               ) => {
                 if (!shareSelectMode || !exportable) return content;
                 const checked = selectedShareIds.has(sectionId);
+                const dimmed = selectedShareCounts.total > 0 && !checked;
                 return (
                   <div
                     data-testid={`timeline-selectable-row-${sectionId}`}
@@ -2022,8 +2024,12 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                       if (window.getSelection()?.toString()) return;
                       setSelectedShareIds(prev => toggleSelectionId(prev, sectionId));
                     }}
-                    className={`my-1 -mx-2.5 flex cursor-pointer items-start gap-2.5 rounded-2xl px-2.5 py-2 transition-colors ${
-                      checked ? 'bg-accent/[0.045] ring-1 ring-accent/30' : 'hover:bg-zinc-50/80'
+                    className={`group/select relative my-0.5 -mx-3 flex cursor-pointer ${centerCheckbox ? 'items-center' : 'items-start'} gap-3 rounded-xl px-3 py-1.5 transition-[background-color,opacity] duration-150 ${
+                      checked
+                        ? 'bg-zinc-900/[0.028] hover:bg-zinc-900/[0.045]'
+                        : dimmed
+                          ? 'opacity-55 hover:bg-zinc-900/[0.02] hover:opacity-95'
+                          : 'hover:bg-zinc-900/[0.025]'
                     }`}
                   >
                     <button
@@ -2036,13 +2042,13 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                         event.stopPropagation();
                         setSelectedShareIds(prev => toggleSelectionId(prev, sectionId));
                       }}
-                      className={`${checkboxAlignClass} grid h-4 w-4 shrink-0 place-items-center rounded-[5px] border transition-colors ${
+                      className={`${centerCheckbox ? '' : checkboxAlignClass} grid h-[18px] w-[18px] shrink-0 place-items-center rounded-full border-[1.5px] transition-all duration-150 ${
                         checked
-                          ? 'border-accent bg-accent text-accent-fg'
-                          : 'border-zinc-300 bg-white text-transparent hover:border-zinc-400'
+                          ? 'border-accent bg-accent text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.14)]'
+                          : 'border-zinc-300 bg-[rgb(var(--bg))] text-transparent group-hover/select:border-zinc-500'
                       }`}
                     >
-                      <Check size={11} strokeWidth={3}/>
+                      <Check size={10.5} strokeWidth={3}/>
                     </button>
                     <div className="min-w-0 flex-1">{content}</div>
                   </div>
@@ -2051,32 +2057,34 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
 
               return <div key={turn.turnId}>
                 {shareSelectMode && turnSelectableItems.length > 1 && (
-                  <div className="mb-1 flex items-center justify-between px-0.5">
+                  <div className="mb-1 -mx-3 mt-1 flex items-center gap-2.5 px-3">
                     <button
                       type="button"
                       role="checkbox"
                       aria-checked={turnAllSelected}
                       data-testid={`timeline-select-turn-${turn.turnId}`}
                       onClick={() => setSelectedShareIds(prev => toggleTurnSelection(prev, turnSelectableItems))}
-                      className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
                         turnAllSelected
-                          ? 'border-accent/40 bg-accent/10 text-zinc-900'
+                          ? 'bg-zinc-900/[0.055] text-zinc-700 hover:bg-zinc-900/[0.09]'
                           : turnSelectedCount > 0
-                            ? 'border-zinc-300 bg-zinc-50 text-zinc-700 hover:border-zinc-400'
-                            : 'border-zinc-200 bg-white text-zinc-500 hover:border-zinc-300 hover:text-zinc-800'
+                            ? 'bg-zinc-100/80 text-zinc-600 hover:bg-zinc-200/70'
+                            : 'text-zinc-400 hover:bg-zinc-100/80 hover:text-zinc-700'
                       }`}
                     >
                       <span
                         aria-hidden="true"
-                        className={`grid h-3.5 w-3.5 place-items-center rounded-[3.5px] border ${
+                        className={`grid h-3.5 w-3.5 place-items-center rounded-full border transition-colors ${
                           turnAllSelected
                             ? 'border-accent bg-accent text-accent-fg'
-                            : 'border-zinc-300 bg-white text-transparent'
+                            : turnSelectedCount > 0
+                              ? 'border-accent/60 bg-accent/15 text-accent'
+                              : 'border-zinc-300 bg-[rgb(var(--bg))] text-transparent'
                         }`}
                       >
-                        <Check size={9.5} strokeWidth={3}/>
+                        <Check size={9} strokeWidth={3}/>
                       </span>
-                      <span>
+                      <span className="tabular-nums">
                         {turnAllSelected
                           ? L(`已选本轮 (${turnSelectedCount}/${turnSelectableItems.length})`, `Turn selected (${turnSelectedCount}/${turnSelectableItems.length})`)
                           : turnSelectedCount > 0
@@ -2084,6 +2092,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                             : L('选择本轮', 'Select turn')}
                       </span>
                     </button>
+                    <span aria-hidden="true" className="h-px flex-1 bg-zinc-200/60"/>
                   </div>
                 )}
                 <TimelineTurn turnId={turn.turnId} time={time} actions={turnHoverActions}>
@@ -2123,7 +2132,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                           />
                         </div>
                       );
-                      return <div key={itemKey}>{renderSelectableSection(selectionId, exportable, itemNode, isUserLike ? 'mt-6' : 'mt-1')}</div>;
+                      return <div key={itemKey}>{renderSelectableSection(selectionId, exportable, itemNode, isUserLike ? '' : 'mt-1', isUserLike)}</div>;
                     }
                     const isSearchActive = activeSearchMatch?.itemKey === section.id;
                     const activityNode = (
@@ -2131,7 +2140,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                         <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={session.id} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}/>
                       </div>
                     );
-                    return <div key={section.id}>{renderSelectableSection(selectionId, exportable, activityNode, 'mt-3.5')}</div>;
+                    return <div key={section.id}>{renderSelectableSection(selectionId, exportable, activityNode, 'mt-3')}</div>;
                   })}
                 </TimelineTurn>
                 {turnRecoveries.map(renderRecoveryCard)}
@@ -2146,13 +2155,17 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             data-testid="timeline-multi-select-bar"
             className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3"
           >
-            <div className="pointer-events-auto flex w-full max-w-[720px] flex-wrap items-center justify-between gap-2 rounded-2xl border border-zinc-200 bg-white/95 px-3.5 py-2.5 shadow-[0_14px_38px_rgba(24,24,27,.16)] backdrop-blur-md">
+            <div className="pointer-events-auto flex w-full max-w-[660px] flex-wrap items-center justify-between gap-2 rounded-2xl border border-zinc-200/80 bg-[rgb(var(--elevated))]/95 px-3.5 py-2 shadow-[0_14px_38px_-10px_rgba(24,24,27,.18),0_2px_8px_rgba(24,24,27,.06)] backdrop-blur-xl">
               <div className="flex min-w-0 items-center gap-2.5 text-[12.5px]">
-                <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-zinc-100 text-zinc-700">
-                  <ListChecks size={14}/>
+                <span className={`grid h-7 min-w-7 shrink-0 place-items-center rounded-full px-1.5 text-[12px] font-semibold tabular-nums transition-colors ${
+                  selectedShareCounts.total > 0
+                    ? 'bg-accent text-accent-fg'
+                    : 'bg-zinc-100 text-zinc-600'
+                }`}>
+                  {selectedShareCounts.total > 0 ? selectedShareCounts.total : <ListChecks size={14}/>}
                 </span>
                 <div className="min-w-0">
-                  <div className="font-semibold text-zinc-900 tabular-nums" data-testid="timeline-multiselect-count">
+                  <div className="font-semibold leading-tight text-zinc-900 tabular-nums" data-testid="timeline-multiselect-count">
                     {selectedShareCounts.total > 0
                       ? L(`已选 ${selectedShareCounts.total} 项`, `${selectedShareCounts.total} selected`)
                       : L('选择要导出的内容', 'Select items to export')}
@@ -2177,13 +2190,13 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                   </div>
                 </div>
               </div>
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div className="flex flex-wrap items-center gap-1">
                 {exportableTurnCount > 1 && (
                   <button
                     type="button"
                     data-testid="timeline-multiselect-latest-btn"
                     onClick={selectLatestShareTurn}
-                    className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                    className="rounded-full px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
                   >
                     {L('最近一轮', 'Latest')}
                   </button>
@@ -2193,7 +2206,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                     type="button"
                     data-testid="timeline-multiselect-messages-btn"
                     onClick={() => setSelectedShareIds(selectOnlyMessageIds(selectableShareItems))}
-                    className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                    className="rounded-full px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
                   >
                     {L('仅对话', 'Messages')}
                   </button>
@@ -2202,7 +2215,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                   type="button"
                   data-testid="timeline-multiselect-all-btn"
                   onClick={() => setSelectedShareIds(new Set(selectableShareItems.map(item => item.id)))}
-                  className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  className="rounded-full px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
                 >
                   {L('全选', 'All')}
                 </button>
@@ -2211,16 +2224,17 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                     type="button"
                     data-testid="timeline-multiselect-clear-btn"
                     onClick={() => setSelectedShareIds(new Set())}
-                    className="rounded-lg px-2 py-1 text-[11.5px] font-medium text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                    className="rounded-full px-2.5 py-1 text-[11.5px] font-medium text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
                   >
                     {L('清空', 'Clear')}
                   </button>
                 )}
+                <span aria-hidden="true" className="mx-1 h-4 w-px bg-zinc-200/80"/>
                 <button
                   type="button"
                   data-testid="timeline-multiselect-cancel-btn"
                   onClick={exitShareSelectMode}
-                  className="inline-flex h-8 items-center rounded-lg border border-zinc-200 bg-white px-2.5 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
+                  className="inline-flex h-8 items-center rounded-xl border border-zinc-200/90 bg-[rgb(var(--bg))] px-2.5 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
                 >
                   {L('取消', 'Cancel')}
                 </button>
@@ -2229,7 +2243,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                   data-testid="timeline-multiselect-export-btn"
                   disabled={selectedShareCounts.total === 0}
                   onClick={handleOpenMultiSelectExport}
-                  className="ui-press inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.14)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                  className="ui-press inline-flex h-8 items-center gap-1.5 rounded-xl bg-accent px-3.5 text-[12px] font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.14)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                 >
                   <ImageDown size={13.5}/>
                   <span>

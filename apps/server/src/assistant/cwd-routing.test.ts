@@ -263,8 +263,24 @@ describe('Issue #74: Side-task CWD decoupling, --cwd/--inherit-cwd, mismatch det
     mkdirSync(repoB);
     mkdirSync(neutral);
 
-    // 1. Default policy decouples from mainCwd (repoA) -> neutral fakeHome
+    // 1. Default policy inherits mainCwd (repoA)
     expect(resolveSideTaskCwd({ mainCwd: repoA, homeDir: fakeHome })).toEqual({
+      cwd: repoA,
+      source: 'inherit_main'
+    });
+
+    // 1b. When mainCwd is absent, falls back to fakeHome
+    expect(resolveSideTaskCwd({ homeDir: fakeHome })).toEqual({
+      cwd: fakeHome,
+      source: 'default_home'
+    });
+
+    // 1c. Explicit 'home' policy decouples from mainCwd -> neutral fakeHome
+    expect(resolveSideTaskCwd({
+      policy: { version: 1, defaultCwdMode: 'home', warnOnPathMismatch: true, workspaces: [] },
+      mainCwd: repoA,
+      homeDir: fakeHome
+    })).toEqual({
       cwd: fakeHome,
       source: 'default_home'
     });
@@ -407,7 +423,7 @@ describe('Issue #74: Side-task CWD decoupling, --cwd/--inherit-cwd, mismatch det
     })).toBeUndefined();
   });
 
-  it('surfaces health warnings for missing custom default cwd, missing workspace paths, and inherit_main inside a repo', () => {
+  it('surfaces health warnings for missing custom default cwd and missing workspace paths without nagging on default inherit_main', () => {
     const root = tempDir('agentdock-health-');
     const fakeHome = join(root, 'home');
     const repoA = join(root, 'repo-a');
@@ -438,7 +454,7 @@ describe('Issue #74: Side-task CWD decoupling, --cwd/--inherit-cwd, mismatch det
       warnOnPathMismatch: true,
       workspaces: []
     }, { mainCwd: repoA, homeDir: fakeHome });
-    expect(inheritWarnings.some(w => w.code === 'MAIN_SESSION_IN_WORKSPACE')).toBe(true);
+    expect(inheritWarnings).toEqual([]);
   });
 
   it('hot-injects <agentdock-directory-routing> on save/change, skips when unchanged, and emits one-shot reset notice', async () => {
@@ -454,11 +470,10 @@ describe('Issue #74: Side-task CWD decoupling, --cwd/--inherit-cwd, mismatch det
     await service.initialize();
     const main = await seedMainSession(repos, service, { cwd: repoA });
 
-    // Unconfigured default: zero <agentdock-directory-routing> block, but delegate directive includes directory routing reminder
+    // Unconfigured default (inherit_main, no workspaces): zero <agentdock-directory-routing> block and zero extra reminder noise
     const turn1 = await service.composePrompt(main, '帮我排查线上报错');
     expect(turn1).not.toContain('<agentdock-directory-routing>');
-    expect(turn1).toContain('Directory routing: omitting --cwd uses neutral default');
-    expect(turn1).toContain('--inherit-cwd');
+    expect(turn1).not.toContain('Directory routing:');
 
     // Save customized directory routing policy -> next turn immediately hot-injects <agentdock-directory-routing>
     await service.saveCwdPolicy({
@@ -505,13 +520,13 @@ describe('Issue #74: Side-task CWD decoupling, --cwd/--inherit-cwd, mismatch det
     registerAssistantRoutes(app, service);
     await app.ready();
 
-    // 1. GET default state
+    // 1. GET default state (inherits main session cwd by default)
     const initial = await app.inject({ method: 'GET', url: '/api/assistant/cwd-policy' });
     expect(initial.statusCode).toBe(200);
     expect(initial.json()).toMatchObject({
       configured: false,
-      policy: { defaultCwdMode: 'home', warnOnPathMismatch: true, workspaces: [] },
-      effectiveDefaultCwd: homedir(),
+      policy: { defaultCwdMode: 'inherit_main', warnOnPathMismatch: true, workspaces: [] },
+      effectiveDefaultCwd: repoA,
       renderedPrompt: ''
     });
 
@@ -593,13 +608,13 @@ describe('Issue #74: Side-task CWD decoupling, --cwd/--inherit-cwd, mismatch det
     expect(startedPlan.statusCode).toBe(200);
     expect(startedPlan.json().task.cwd).toBe(repoA);
 
-    // 8. DELETE resets policy back to neutral home
+    // 8. DELETE resets policy back to default inherit_main (main session cwd)
     const delRes = await app.inject({ method: 'DELETE', url: '/api/assistant/cwd-policy' });
     expect(delRes.statusCode).toBe(200);
     expect(delRes.json()).toMatchObject({
       configured: false,
-      effectiveDefaultCwd: homedir(),
-      policy: { defaultCwdMode: 'home', workspaces: [] }
+      effectiveDefaultCwd: repoA,
+      policy: { defaultCwdMode: 'inherit_main', workspaces: [] }
     });
 
     await app.close();
@@ -712,7 +727,7 @@ describe('Issue #74: Side-task CWD decoupling, --cwd/--inherit-cwd, mismatch det
       plan: true,
       round: 0,
       doneWhen: ['ok']
-    })).toContain('开工时使用默认侧边目录');
+    })).toContain('开工时按默认目录策略解析');
 
     expect(formatTask({
       id: 'atask_plan_2',
@@ -740,7 +755,12 @@ describe('Issue #74: Side-task CWD decoupling, --cwd/--inherit-cwd, mismatch det
     expect(formattedCwd).toContain('<agentdock-directory-routing>');
 
     expect(buildMainSystemPrompt()).toContain('--inherit-cwd');
-    expect(buildSuperagentDirective('帮我排查线上问题')).toContain('Directory routing:');
+    expect(buildSuperagentDirective('帮我排查线上问题')).not.toContain('Directory routing:');
+    expect(buildSuperagentDirective('帮我排查线上问题', undefined, {
+      policy: { version: 1, defaultCwdMode: 'home', warnOnPathMismatch: true, workspaces: [] },
+      effectiveDefaultCwd: '/Users/dev',
+      homeDirectory: '/Users/dev'
+    })).toContain('Directory routing:');
   });
 
   it('migrates legacy assistant_tasks databases idempotently with inherit_cwd without data loss', () => {

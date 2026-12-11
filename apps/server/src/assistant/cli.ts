@@ -157,7 +157,7 @@ export function formatTask(task: Record<string, unknown>): string {
   const execution = [
     ...(task.routeId ? [`路由：${task.routeId}`] : []),
     `Agent：${task.agentId ?? '开工时继承主会话'}`,
-    `目录：${task.cwd ?? (task.inheritCwd ? '开工时继承主会话（--inherit-cwd）' : '开工时使用默认侧边目录')}`,
+    `目录：${task.cwd ?? (task.inheritCwd ? '开工时继承主会话（--inherit-cwd）' : '开工时按默认目录策略解析')}`,
     ...(task.model ? [`模型：${task.model}`] : []),
     ...(task.reasoningEffort ? [`思考深度：${task.reasoningEffort}`] : [])
   ].join('  ');
@@ -626,12 +626,12 @@ export async function runRoutingShow(options: AssistantCliOptions): Promise<stri
 
 export function formatCwdPolicyState(state: Record<string, unknown>): string {
   const policy = (state.policy && typeof state.policy === 'object' ? state.policy : {}) as Record<string, unknown>;
-  const mode = String(policy.defaultCwdMode ?? 'home');
+  const mode = String(policy.defaultCwdMode ?? 'inherit_main');
   const modeLabel = mode === 'custom'
     ? `自定义默认目录（${String(policy.defaultSideTaskCwd ?? '')}）`
-    : mode === 'inherit_main'
-      ? '继承主会话目录'
-      : '中性主目录（~）';
+    : mode === 'home'
+      ? '中性主目录（~）'
+      : '继承主会话目录（默认）';
   const effectiveDefaultCwd = typeof state.effectiveDefaultCwd === 'string' ? state.effectiveDefaultCwd : '';
   const workspaces = Array.isArray(policy.workspaces) ? (policy.workspaces as Array<Record<string, unknown>>) : [];
   const warnings = Array.isArray(state.warnings) ? (state.warnings as Array<Record<string, unknown>>) : [];

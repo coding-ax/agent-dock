@@ -111,7 +111,8 @@ describe('side-task-cwd-policy helpers & UI panel', () => {
     expect(workspaceIssues.some(i => i.workspaceIndex === 2 && i.field === 'id')).toBe(true);
   });
 
-  it('renders SideTaskCwdPolicyPanel cleanly via SSR in both zh-CN and en-US with zero CJK leaks in English', () => {
+  it('renders SideTaskCwdPolicyPanel cleanly via SSR in both zh-CN and en-US with default inherit_main and zero CJK leaks in English', () => {
+    expect(DEFAULT_CWD_POLICY.defaultCwdMode).toBe('inherit_main');
     const qc = new QueryClient();
     const zhHtml = renderToStaticMarkup(
       createElement(
@@ -123,6 +124,7 @@ describe('side-task-cwd-policy helpers & UI panel', () => {
     expect(zhHtml).toContain('data-testid="side-task-cwd-policy"');
     expect(zhHtml).toContain('侧边任务默认目录与目录路由');
     expect(zhHtml).toContain('data-testid="cwd-policy-status-badge"');
+    expect(zhHtml).toContain('继承主会话目录（默认）');
 
     const enHtml = renderToStaticMarkup(
       createElement(
@@ -132,6 +134,7 @@ describe('side-task-cwd-policy helpers & UI panel', () => {
       )
     );
     expect(enHtml).toContain('Side-Task Default Directory &amp; Workspace Routing');
+    expect(enHtml).toContain('Inherit Main CWD (Default)');
     expect(/[\u4e00-\u9fff]/.test(enHtml)).toBe(false);
   });
 });

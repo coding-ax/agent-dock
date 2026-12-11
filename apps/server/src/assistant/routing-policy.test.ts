@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import { mkdtempSync, rmSync } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRepositories, openDatabase } from '@agent-dock/agent-dock-storage';
 import {
@@ -320,7 +320,7 @@ describe('Issue #69: 4-tier resolveTaskConfig(), cross-agent override safety, an
     const inherited = await service.resolveTaskConfig(main, {});
     expect(inherited).toEqual({
       agentId: 'claude',
-      cwd: homedir(),
+      cwd: '/tmp',
       model: 'claude-opus-4',
       reasoningEffort: 'high'
     });
@@ -329,7 +329,7 @@ describe('Issue #69: 4-tier resolveTaskConfig(), cross-agent override safety, an
     const crossAgent = await service.resolveTaskConfig(main, { agentId: 'codex' });
     expect(crossAgent).toEqual({
       agentId: 'codex',
-      cwd: homedir()
+      cwd: '/tmp'
     });
 
     // Explicit --profile when policy is disabled returns clear 400 error
@@ -349,11 +349,11 @@ describe('Issue #69: 4-tier resolveTaskConfig(), cross-agent override safety, an
     });
     await service.saveRoutingPolicy(samplePolicy);
 
-    // Tier 2: explicit --profile resolves deterministically from enabled rule (cwd decoupled to neutral home unless --cwd/--inherit-cwd)
+    // Tier 2: explicit --profile resolves deterministically from enabled rule (default cwd inherits main session)
     const planned = await service.resolveTaskConfig(main, { profileId: 'planning' });
     expect(planned).toEqual({
       agentId: 'claude',
-      cwd: homedir(),
+      cwd: '/tmp',
       model: 'claude-opus-4',
       reasoningEffort: 'high',
       routeId: 'planning'
@@ -366,7 +366,7 @@ describe('Issue #69: 4-tier resolveTaskConfig(), cross-agent override safety, an
     });
     expect(modelOverride).toEqual({
       agentId: 'claude',
-      cwd: homedir(),
+      cwd: '/tmp',
       model: 'claude-sonnet-4',
       reasoningEffort: 'high',
       routeId: 'planning'
@@ -379,7 +379,7 @@ describe('Issue #69: 4-tier resolveTaskConfig(), cross-agent override safety, an
     });
     expect(crossAgentOverride).toEqual({
       agentId: 'codex',
-      cwd: homedir(),
+      cwd: '/tmp',
       routeId: 'planning'
     });
 
@@ -392,7 +392,7 @@ describe('Issue #69: 4-tier resolveTaskConfig(), cross-agent override safety, an
     });
     expect(crossAgentFull).toEqual({
       agentId: 'codex',
-      cwd: homedir(),
+      cwd: '/tmp',
       model: 'gpt-5-codex',
       reasoningEffort: 'low',
       routeId: 'planning'
@@ -402,7 +402,7 @@ describe('Issue #69: 4-tier resolveTaskConfig(), cross-agent override safety, an
     const defaultRouted = await service.resolveTaskConfig(main, {});
     expect(defaultRouted).toEqual({
       agentId: 'codex',
-      cwd: homedir(),
+      cwd: '/tmp',
       model: 'gpt-5-codex',
       reasoningEffort: 'medium',
       routeId: 'execution'
@@ -412,7 +412,7 @@ describe('Issue #69: 4-tier resolveTaskConfig(), cross-agent override safety, an
     const explicitWithoutProfile = await service.resolveTaskConfig(main, { agentId: 'gemini' });
     expect(explicitWithoutProfile).toEqual({
       agentId: 'gemini',
-      cwd: homedir()
+      cwd: '/tmp'
     });
 
     // Unknown and disabled --profile return clear 400 listing valid enabled route IDs
@@ -437,7 +437,7 @@ describe('Issue #69: 4-tier resolveTaskConfig(), cross-agent override safety, an
     const inheritMain = await service.resolveTaskConfig(main, {});
     expect(inheritMain).toEqual({
       agentId: 'claude',
-      cwd: homedir(),
+      cwd: '/tmp',
       model: 'claude-sonnet-4',
       reasoningEffort: 'low'
     });
@@ -489,7 +489,7 @@ describe('Issue #69: 4-tier resolveTaskConfig(), cross-agent override safety, an
     const degradedModel = await service.resolveTaskConfig(main, { profileId: 'planning' });
     expect(degradedModel).toEqual({
       agentId: 'claude',
-      cwd: homedir(),
+      cwd: '/tmp',
       routeId: 'planning'
     });
     expect(warnings.some(msg => msg.includes('claude-opus-4'))).toBe(true);
@@ -498,7 +498,7 @@ describe('Issue #69: 4-tier resolveTaskConfig(), cross-agent override safety, an
     const degradedAgent = await service.resolveTaskConfig(main, { profileId: 'execution' });
     expect(degradedAgent).toEqual({
       agentId: 'claude',
-      cwd: homedir(),
+      cwd: '/tmp',
       model: 'claude-sonnet-4-5',
       reasoningEffort: 'medium'
     });

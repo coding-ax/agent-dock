@@ -133,17 +133,6 @@ export function inspectCwdPolicyWarnings(
     }
   }
 
-  if (policy.defaultCwdMode === 'inherit_main' && options.mainCwd?.trim()) {
-    const normalizedMain = normalizeResolvedPath(options.mainCwd);
-    if (normalizedMain !== home) {
-      warnings.push({
-        code: 'MAIN_SESSION_IN_WORKSPACE',
-        path: normalizedMain,
-        message: `当前设为「继承主会话目录」，而主会话位于具体目录 ${normalizedMain}；未传 --cwd 的侧边任务会继续继承该目录及其 AGENTS.md。建议切换为「中性主目录（~）」或自定义中性目录。`
-      });
-    }
-  }
-
   return warnings;
 }
 
@@ -171,9 +160,9 @@ export function resolveEffectiveDefaultSideTaskCwd(
  * 1. Explicit `--cwd <dir>` always wins (validated on disk; rejects if paired with `--inherit-cwd`).
  * 2. Explicit `--inherit-cwd` opts into inheriting the main session's `cwd`.
  * 3. Configured `AssistantCwdPolicy`:
+ *    - `inherit_main` (default) -> main session's `cwd` (falls back to `$HOME` if main has no cwd);
  *    - `custom` -> configured `defaultSideTaskCwd` (gracefully degrades to `$HOME` if removed on disk);
- *    - `inherit_main` -> main session's `cwd` (falls back to `$HOME` if main has no cwd);
- *    - `home` (default) -> neutral user home directory (`$HOME`), completely decoupled from main session `cwd`.
+ *    - `home` -> neutral user home directory (`$HOME`), decoupled from main session `cwd`.
  */
 export function resolveSideTaskCwd(options: {
   policy?: AssistantCwdPolicy;

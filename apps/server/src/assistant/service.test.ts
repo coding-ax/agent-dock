@@ -342,19 +342,19 @@ describe('AssistantService', () => {
     expect((await repos.sessions.get('ses_main'))?.systemPrompt).toBe(buildMainSystemPrompt());
   });
 
-  it('defaults side tasks to neutral home cwd (decoupled from main cwd) and tells the side session to report', async () => {
+  it('defaults side tasks to inheriting main cwd and tells the side session to report', async () => {
     const { repos, service, runtime } = harness();
     await service.initialize();
     const main = await mainSession(repos);
     await service.setMainSession(main.id);
     await repos.sessions.save({
-      id: 'ses_side', agentId: 'claude', state: 'idle', cwd: homedir(), runId: 'run_side',
+      id: 'ses_side', agentId: 'claude', state: 'idle', cwd: '/tmp', runId: 'run_side',
       createdAt: now(), updatedAt: now()
     });
 
     const task = await service.startTask({ title: '梳理仓库', doneWhen: ['给出证据'] });
     expect(runtime.start).toHaveBeenCalledWith(expect.objectContaining({
-      agentId: 'claude', cwd: homedir(), source: 'side-chat', sourceId: 'ses_main'
+      agentId: 'claude', cwd: '/tmp', source: 'side-chat', sourceId: 'ses_main'
     }));
     expect((await repos.sessions.get('ses_side'))?.customTitle).toBe('梳理仓库');
     const prompt = runtime.dispatch.mock.calls.at(-1)![1];
@@ -362,7 +362,7 @@ describe('AssistantService', () => {
     expect(prompt).toContain('agent-dock task report --kind done');
   });
 
-  it('decouples default side-task cwd while inheriting agent/model/effort and supporting --cwd and --inherit-cwd', async () => {
+  it('inherits main session cwd by default while supporting optional home policy, --cwd, and --inherit-cwd', async () => {
     const { repos, service, runtime } = harness();
     await service.initialize();
     const main = await mainSession(repos);
@@ -372,23 +372,34 @@ describe('AssistantService', () => {
     await repos.sessions.save({ ...main, cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high' });
     await service.setMainSession(main.id);
     await repos.sessions.save({
-      id: 'ses_side', agentId: 'claude', state: 'idle', cwd: homedir(), runId: 'run_side',
+      id: 'ses_side', agentId: 'claude', state: 'idle', cwd: mainWorkspace, runId: 'run_side',
       createdAt: now(), updatedAt: now()
     });
 
-    // Omitting --cwd uses neutral home directory instead of silently inheriting mainWorkspace
-    const neutralDefault = await service.startTask({ title: '默认中性目录', doneWhen: ['给出证据'] });
+    // Default policy inherits mainWorkspace when --cwd is omitted
+    const inheritedDefault = await service.startTask({ title: '默认继承主目录', doneWhen: ['给出证据'] });
+    expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({
+      agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high'
+    }));
+    expect(inheritedDefault).toMatchObject({ agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high' });
+
+    // Switching policy to 'home' decouples default side-task cwd to homedir(), while --inherit-cwd still opts into mainWorkspace
+    await service.saveCwdPolicy({ defaultCwdMode: 'home', warnOnPathMismatch: true, workspaces: [] });
+    const neutralWhenHome = await service.startTask({ title: '切换中性目录策略', doneWhen: ['给出证据'] });
     expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({
       agentId: 'claude', cwd: homedir(), model: 'claude-opus-5-5', reasoningEffort: 'high'
     }));
-    expect(neutralDefault).toMatchObject({ agentId: 'claude', cwd: homedir(), model: 'claude-opus-5-5', reasoningEffort: 'high' });
+    expect(neutralWhenHome).toMatchObject({ agentId: 'claude', cwd: homedir(), model: 'claude-opus-5-5', reasoningEffort: 'high' });
 
-    // Explicit --inherit-cwd opts into reusing mainWorkspace
+    // Explicit --inherit-cwd opts into reusing mainWorkspace even under home policy
     const explicitInherit = await service.startTask({ title: '显式继承目录', doneWhen: ['给出证据'], inheritCwd: true });
     expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({
       agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high'
     }));
     expect(explicitInherit).toMatchObject({ agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high' });
+
+    // Resetting policy restores default inherit_main
+    await service.resetCwdPolicy();
 
     // 主会话可以随意换 Agent、工作区、模型和思考深度，不受主会话配置限制。
     const overridden = await service.startTask({
@@ -400,10 +411,10 @@ describe('AssistantService', () => {
     }));
     expect(overridden).toMatchObject({ agentId: 'codex', cwd: anotherWorkspace, model: 'gpt-5-codex', reasoningEffort: 'low' });
 
-    // 只换 Agent、不指定模型时，用新 Agent 自己的默认，且目录仍走中性默认目录。
+    // 只换 Agent、不指定模型时，用新 Agent 自己的默认，目录默认继承主会话目录。
     await service.startTask({ title: '换 Agent', doneWhen: ['给出证据'], agentId: 'codex' });
     const switched = runtime.start.mock.calls.at(-1)![0] as { agentId: string; cwd?: string; model?: string; reasoningEffort?: string };
-    expect(switched).toMatchObject({ agentId: 'codex', cwd: homedir() });
+    expect(switched).toMatchObject({ agentId: 'codex', cwd: mainWorkspace });
     expect(switched.model).toBeUndefined();
     expect(switched.reasoningEffort).toBeUndefined();
 
@@ -418,10 +429,10 @@ describe('AssistantService', () => {
       agentId: 'codex', cwd: planWorkspace, model: 'gpt-5-codex', reasoningEffort: 'medium'
     }));
 
-    const neutralPlan = service.planTask({ title: '计划默认中性目录', doneWhen: ['给出证据'] });
-    await service.startPlannedTask(neutralPlan.id);
+    const defaultPlan = service.planTask({ title: '计划默认继承主目录', doneWhen: ['给出证据'] });
+    await service.startPlannedTask(defaultPlan.id);
     expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({
-      agentId: 'claude', cwd: homedir(), model: 'claude-opus-5-5', reasoningEffort: 'high'
+      agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high'
     }));
 
     const inheritPlan = service.planTask({ title: '计划显式继承主目录', doneWhen: ['给出证据'], inheritCwd: true });
@@ -476,9 +487,9 @@ describe('AssistantService', () => {
     expect(started).toMatchObject({ cwd: overrideWorkspace, plan: false });
   });
 
-  it('tells the main session it may freely choose agent, workspace, model and reasoning depth and decouples default cwd', () => {
+  it('tells the main session it may freely choose agent, workspace, model and reasoning depth and defaults cwd to main session', () => {
     const prompt = buildMainSystemPrompt();
-    expect(prompt).toContain('工作目录与主会话解耦');
+    expect(prompt).toContain('工作目录默认继承主会话工作目录');
     expect(prompt).toContain('--inherit-cwd');
     expect(prompt).toContain('<agentdock-directory-routing>');
     expect(prompt).toContain('--agent');

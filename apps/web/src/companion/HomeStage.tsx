@@ -289,7 +289,7 @@ export function HomeStage({ agents, sessions, editorRef, onCreated, askUserQuest
             </div>
             {models.data?.warning && <p className="mt-1.5 break-words text-[11px] leading-4 text-amber-600 [overflow-wrap:anywhere]">{L("这个 Agent 的配置没读出来：", "Could not read Agent config:")}{models.data.warning}  {L("如果一直这样，先检查它是否已登录。", "If this persists, verify the Agent CLI is logged in.")}</p>}
             <div className="mt-4 flex items-center justify-between gap-2 text-[12.5px] font-medium text-zinc-600">
-              <span>{L("常驻目录", "Default Workspace")} <span className="font-normal text-zinc-400">{L("推荐中性主目录 ~，避免带入单个仓库的 AGENTS.md", "Neutral ~ recommended to avoid loading one repo's AGENTS.md")}</span></span>
+              <span>{L("常驻目录", "Default Workspace")} <span className="font-normal text-zinc-400">{L("可选，主会话与侧边任务默认使用此目录", "Optional; used by the main session and side tasks by default")}</span></span>
               {homeDirectory && cwd.trim() !== homeDirectory && (
                 <button type="button" disabled={phase === 'adopting'} onClick={() => setCwd(homeDirectory)} className="shrink-0 text-[11.5px] font-normal text-zinc-500 underline underline-offset-2 hover:text-zinc-900 disabled:opacity-50">
                   {L("使用 ~", "Use ~")}
