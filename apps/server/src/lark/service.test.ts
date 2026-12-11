@@ -903,4 +903,41 @@ describe('Lark card service', () => {
     expect(serialized).toContain('原任务卡片');
     expect(serialized).toContain('主线排查任务');
   });
+
+  it('fetches user identity fields and resolves open_id by email for avatar card bridging', async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ code: 0, tenant_access_token: 'token', expire: 7200 }))
+      .mockResolvedValueOnce(response({
+        code: 0,
+        data: {
+          user: {
+            open_id: 'ou_alice',
+            union_id: 'on_alice',
+            user_id: 'u_alice',
+            name: 'Alice',
+            email: 'Alice@Example.com',
+            enterprise_email: 'alice@corp.example.com'
+          }
+        }
+      }))
+      .mockResolvedValueOnce(response({
+        code: 0,
+        data: {
+          user_list: [{ email: 'alice@example.com', user_id: 'ou_alice' }]
+        }
+      }));
+    const service = createLarkCardService({ LARK_APP_ID: 'cli_test', LARK_APP_SECRET: 'secret_test' }, fetcher as typeof fetch);
+
+    await expect(service.getUserIdentity('ou_alice', 'open_id')).resolves.toEqual({
+      openId: 'ou_alice',
+      unionId: 'on_alice',
+      userId: 'u_alice',
+      name: 'Alice',
+      emails: ['alice@example.com', 'alice@corp.example.com']
+    });
+    await expect(service.resolveUserOpenIdByEmail('Alice@Example.com')).resolves.toBe('ou_alice');
+    expect(String(fetcher.mock.calls[1]?.[0])).toContain('/open-apis/contact/v3/users/ou_alice?user_id_type=open_id');
+    expect(String(fetcher.mock.calls[2]?.[0])).toContain('/open-apis/contact/v3/users/batch_get_id?user_id_type=open_id');
+    expect(JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body))).toEqual({ emails: ['alice@example.com'] });
+  });
 });

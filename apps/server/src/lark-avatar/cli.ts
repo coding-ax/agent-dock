@@ -1,20 +1,59 @@
 import { readFileSync } from 'node:fs';
-import { callDaemon, requireDaemon } from '../session-cli.js';
+import { isAbsolute, resolve } from 'node:path';
+import { callDaemon, DaemonCallError, requireDaemon } from '../session-cli.js';
+import {
+  LarkAvatarCardError,
+  parseLarkAvatarCardJson,
+  validateCardIdempotencyKey,
+  validateLarkAvatarCard
+} from './card.js';
+import {
+  extractInlineImages,
+  isDataUriMediaSource,
+  isLarkImageKey,
+  isRemoteMediaSource,
+  LarkAvatarMediaError
+} from './media.js';
+
+export class LarkAvatarCliError extends Error {
+  constructor(
+    readonly error: Record<string, unknown> & { code: string; message: string },
+    readonly json: boolean
+  ) {
+    super(error.message);
+    this.name = 'LarkAvatarCliError';
+  }
+}
 
 export interface LarkAvatarSendCliOptions {
   chat?: string;
   text?: string;
   textFile?: string;
+  image?: string[];
+  file?: string[];
+  card?: string;
+  cardFile?: string;
+  stagedMessageId?: string;
+  idempotencyKey?: string;
+  bot?: string;
   replyTo?: string;
   inThread?: boolean;
   at?: string[];
   match?: string;
   json?: boolean;
+  cwd?: string;
 }
 
 export interface LarkAvatarSendRequest {
   chat: string;
-  text: string;
+  text?: string;
+  images?: string[];
+  files?: string[];
+  card?: Record<string, unknown>;
+  stagedMessageId?: string;
+  idempotencyKey?: string;
+  bot?: string;
+  cwd?: string;
   replyTo?: string;
   inThread?: boolean;
   at?: string[];
@@ -48,30 +87,123 @@ export interface LarkAvatarReactionRouteCliOptions {
 
 const readTextFile = (path: string): string => path === '-' ? readFileSync(0, 'utf8') : readFileSync(path, 'utf8');
 
+const resolveCliMediaSource = (raw: string, kind: 'image' | 'file', cwd: string): string => {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new Error(`${kind === 'image' ? '--image' : '--file'} 不能为空`);
+  if (isRemoteMediaSource(trimmed) || isDataUriMediaSource(trimmed)) return trimmed;
+  if (kind === 'image' && isLarkImageKey(trimmed)) return trimmed;
+  return isAbsolute(trimmed) ? trimmed : resolve(cwd, trimmed);
+};
+
 /** CLI 参数校验与请求体构造；与 daemon 调用分开，便于单测。 */
 export function buildLarkAvatarSendInput(
   options: LarkAvatarSendCliOptions,
-  readFile: (path: string) => string = readTextFile
+  readFile: (path: string) => string = readTextFile,
+  cwd: string = options.cwd ?? process.cwd()
 ): LarkAvatarSendRequest {
   const chat = options.chat?.trim();
   if (!chat) throw new Error('--chat 必填：群名、oc_* chat_id 或数字 chat_id');
+  if (options.match !== undefined && options.match !== 'exact' && options.match !== 'fuzzy') {
+    throw new Error('--match 只能是 exact 或 fuzzy');
+  }
+  if (options.card !== undefined && options.cardFile !== undefined) {
+    throw new LarkAvatarCardError('CARD_INCOMPATIBLE_OPTIONS', '--card 和 --card-file 只能用一个');
+  }
+  if (options.stagedMessageId !== undefined && !options.stagedMessageId.trim()) {
+    throw new LarkAvatarCardError('CARD_INCOMPATIBLE_OPTIONS', '--staged-message-id 不能为空');
+  }
+
+  const hasCardInput = options.card !== undefined || options.cardFile !== undefined;
+  const stagedMessageId = options.stagedMessageId?.trim() || undefined;
+  const isCardMode = hasCardInput || Boolean(stagedMessageId);
+  const at = [...new Set((options.at ?? []).map(item => item.trim()).filter(Boolean))];
+
+  if (isCardMode) {
+    if (
+      options.text !== undefined
+      || options.textFile !== undefined
+      || (options.image?.length ?? 0) > 0
+      || (options.file?.length ?? 0) > 0
+    ) {
+      throw new LarkAvatarCardError(
+        'CARD_INCOMPATIBLE_OPTIONS',
+        '交互卡片发送不能与 --text、--text-file、--image 或 --file 同时使用',
+        { hint: '请单独发送交互卡片，或把文字和图片放进卡片 JSON 元素中。' }
+      );
+    }
+    if (at.length > 0) {
+      throw new LarkAvatarCardError(
+        'CARD_INCOMPATIBLE_OPTIONS',
+        '交互卡片转发不支持 --at 参数',
+        { hint: '如需在卡片内 @ 成员，请在卡片 JSON 中使用 <at id="ou_xxx"></at>。' }
+      );
+    }
+    const replyTo = options.replyTo?.trim();
+    if (replyTo && options.inThread !== true) {
+      throw new LarkAvatarCardError(
+        'CARD_QUOTE_REPLY_UNSUPPORTED',
+        '交互卡片转发不支持引用回复（--reply-to 默认按引用回复）',
+        { hint: '如需转发到已有话题内请同时传 --in-thread；否则请移除 --reply-to 直接发送到目标会话。' }
+      );
+    }
+    if (!replyTo && options.inThread === true) {
+      throw new Error('--in-thread 需要同时提供 --reply-to 指定目标话题');
+    }
+
+    let card: Record<string, unknown> | undefined;
+    if (hasCardInput) {
+      const rawCard = options.cardFile !== undefined ? readFile(options.cardFile) : options.card!;
+      const parsed = parseLarkAvatarCardJson(rawCard);
+      card = validateLarkAvatarCard(parsed).card;
+    }
+    const idempotencyKey = options.idempotencyKey !== undefined
+      ? validateCardIdempotencyKey(options.idempotencyKey)
+      : undefined;
+    const bot = options.bot?.trim() || undefined;
+
+    return {
+      chat,
+      ...(card ? { card } : {}),
+      ...(stagedMessageId ? { stagedMessageId } : {}),
+      ...(idempotencyKey ? { idempotencyKey } : {}),
+      ...(bot ? { bot } : {}),
+      ...(replyTo ? { replyTo } : {}),
+      ...(options.inThread === true ? { inThread: true } : {}),
+      ...(options.match ? { match: options.match } : {})
+    };
+  }
+
+  if (options.bot?.trim() || options.idempotencyKey?.trim()) {
+    throw new LarkAvatarCardError(
+      'CARD_INCOMPATIBLE_OPTIONS',
+      '--bot 与 --idempotency-key 仅支持在发送交互卡片（--card / --card-file / --staged-message-id）时使用'
+    );
+  }
   if (options.text !== undefined && options.textFile !== undefined) {
     throw new Error('--text 和 --text-file 只能用一个');
   }
 
   const text = options.textFile !== undefined ? readFile(options.textFile) : options.text;
-  if (text === undefined || !text.trim()) {
-    throw new Error('消息正文不能为空：请用 --text <text> 或 --text-file <file>');
+  const images = (options.image ?? []).map(item => resolveCliMediaSource(item, 'image', cwd));
+  const files = (options.file ?? []).map(item => resolveCliMediaSource(item, 'file', cwd));
+  const inline = text !== undefined ? extractInlineImages(text) : { text: '', images: [] };
+  const hasText = Boolean(inline.text.trim());
+  const hasMedia = images.length > 0 || files.length > 0 || inline.images.length > 0;
+
+  if (!hasText && !hasMedia) {
+    throw new Error('消息正文不能为空：请用 --text <text>、--text-file <file>、--image <source>、--file <source>、--card <json> 或 --card-file <file>');
   }
 
-  const at = [...new Set((options.at ?? []).map(item => item.trim()).filter(Boolean))];
-  if (options.match !== undefined && options.match !== 'exact' && options.match !== 'fuzzy') {
-    throw new Error('--match 只能是 exact 或 fuzzy');
+  if (at.length > 0 && !hasText) {
+    throw new Error('--at 需要同时提供包含 @姓名 的消息正文');
   }
 
   return {
     chat,
-    text,
+    ...(text !== undefined && text.trim() ? { text } : {}),
+    ...(images.length ? { images } : {}),
+    ...(files.length ? { files } : {}),
+    ...(inline.images.length ? { cwd } : {}),
     ...(options.replyTo?.trim() ? { replyTo: options.replyTo.trim() } : {}),
     ...(options.inThread === true ? { inThread: true } : {}),
     ...(at.length ? { at } : {}),
@@ -80,24 +212,99 @@ export function buildLarkAvatarSendInput(
 }
 
 export function formatLarkAvatarSendResult(result: Record<string, unknown>): string {
+  const card = result.card && typeof result.card === 'object' && !Array.isArray(result.card)
+    ? result.card as Record<string, unknown>
+    : undefined;
   const mentions = Array.isArray(result.mentions)
     ? result.mentions.map(mention => {
         const item = mention as Record<string, unknown>;
         return `@${String(item.name ?? item.userId ?? '')}（${String(item.userId ?? '')}）`;
       })
     : [];
+  const attachments = Array.isArray(result.attachments)
+    ? result.attachments.map(attachment => {
+        const item = attachment as Record<string, unknown>;
+        const kindLabel = item.kind === 'file' ? '文件' : '图片';
+        const name = item.fileName ? ` ${String(item.fileName)}` : '';
+        const key = String(item.key ?? item.imageKey ?? item.fileKey ?? '');
+        const msg = String(item.messageId ?? '');
+        return `${kindLabel}${name}（key=${key}${msg ? `，msg=${msg}` : ''}）`;
+      })
+    : [];
+  const cardLines: string[] = [];
+  if (card) {
+    const stagedId = String(card.stagedMessageId ?? result.stagedMessageId ?? '');
+    const flags = [
+      card.idempotentReplay === true ? '幂等重放' : card.reusedStaged === true ? '复用已暂存' : '',
+      card.botName ? `桥接机器人=${String(card.botName)}` : ''
+    ].filter(Boolean);
+    if (stagedId) {
+      cardLines.push(`卡片暂存：${stagedId}${flags.length ? `（${flags.join('，')}）` : ''}`);
+    }
+    if (card.hasInteractiveCallbacks === true) {
+      cardLines.push('提示：卡片含交互回调/表单组件，按钮回调仍需由原机器人服务端处理；URL 跳转按钮开箱即用。');
+    }
+  }
   return [
     `已发送 ${String(result.messageId ?? '')}`,
     `群：${String(result.chatId ?? '')}`,
-    ...(result.rootId !== null && result.rootId !== undefined ? [`回复：${String(result.rootId)}`] : []),
-    ...(mentions.length ? [`提及：${mentions.join('、')}`] : [])
+    ...(result.rootId !== null && result.rootId !== undefined ? [`${card ? '话题' : '回复'}：${String(result.rootId)}`] : []),
+    ...(mentions.length ? [`提及：${mentions.join('、')}`] : []),
+    ...(attachments.length ? [`附件：${attachments.join('、')}`] : []),
+    ...cardLines
   ].join('\n') + '\n';
 }
 
+const MEDIA_SEND_DAEMON_TIMEOUT_MS = 180_000;
+const CARD_SEND_DAEMON_TIMEOUT_MS = 60_000;
+
+const toStructuredSendError = (error: unknown): Record<string, unknown> & { code: string; message: string } => {
+  if (error instanceof DaemonCallError) {
+    return {
+      ...(error.errorBody ?? {}),
+      code: error.code ?? `HTTP_${error.statusCode}`,
+      message: error.message
+    };
+  }
+  if (error instanceof LarkAvatarMediaError || error instanceof LarkAvatarCardError) {
+    return {
+      ...error.toJSON(),
+      message: error.hint && error.hint !== error.message ? `${error.message}（${error.hint}）` : error.message
+    };
+  }
+  return {
+    code: 'INVALID_INPUT',
+    message: error instanceof Error ? error.message : String(error)
+  };
+};
+
 export async function runLarkAvatarSend(options: LarkAvatarSendCliOptions): Promise<string> {
-  const body = buildLarkAvatarSendInput(options);
-  const result = await callDaemon<Record<string, unknown>>(requireDaemon(), '/api/lark-avatar/send', 'POST', body);
-  return options.json ? `${JSON.stringify(result, null, 2)}\n` : formatLarkAvatarSendResult(result);
+  try {
+    const body = buildLarkAvatarSendInput(options);
+    const hasMedia = Boolean(body.images?.length || body.files?.length || body.cwd);
+    const isCard = body.card !== undefined || Boolean(body.stagedMessageId);
+    const result = await callDaemon<Record<string, unknown>>(
+      requireDaemon(),
+      '/api/lark-avatar/send',
+      'POST',
+      body,
+      hasMedia
+        ? { timeoutMs: MEDIA_SEND_DAEMON_TIMEOUT_MS }
+        : isCard
+          ? { timeoutMs: CARD_SEND_DAEMON_TIMEOUT_MS }
+          : {}
+    );
+    return options.json ? `${JSON.stringify(result, null, 2)}\n` : formatLarkAvatarSendResult(result);
+  } catch (error) {
+    const structured = toStructuredSendError(error);
+    if (options.json) {
+      throw new LarkAvatarCliError(structured, true);
+    }
+    throw new LarkAvatarCliError(
+      { ...structured, message: `[${structured.code}] ${structured.message}` },
+      false
+    );
+  }
 }
 
 export function reactionDiagnosticsLimit(value: string | undefined): number {

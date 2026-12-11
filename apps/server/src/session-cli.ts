@@ -175,6 +175,20 @@ export function requireDaemon(daemonDir?: string) {
   return { ...state, database: state.database };
 }
 
+export class DaemonCallError extends Error {
+  readonly statusCode: number;
+  readonly code?: string;
+  readonly errorBody?: Record<string, unknown>;
+
+  constructor(message: string, statusCode: number, errorBody?: Record<string, unknown>) {
+    super(message);
+    this.name = 'DaemonCallError';
+    this.statusCode = statusCode;
+    this.code = typeof errorBody?.code === 'string' ? errorBody.code : undefined;
+    this.errorBody = errorBody;
+  }
+}
+
 /** 用 daemon 状态里的本地地址与访问凭证调用 HTTP API，返回 JSON；非 2xx 时把服务端错误信息抛出来。 */
 export async function callDaemon<T = Record<string, unknown>>(
   state: { webConsoleUrl?: string; address?: string },
@@ -195,8 +209,11 @@ export async function callDaemon<T = Record<string, unknown>>(
     ...(body ? { body: JSON.stringify(body) } : {}),
     signal: AbortSignal.timeout(options.timeoutMs ?? 15_000)
   });
-  const result = await response.json() as T & { error?: { message?: string; code?: string } };
-  if (!response.ok) throw new Error(result.error?.message ?? `daemon 返回 HTTP ${response.status}`);
+  const result = await response.json().catch(() => ({})) as T & { error?: Record<string, unknown> & { message?: string; code?: string } };
+  if (!response.ok) {
+    const message = typeof result.error?.message === 'string' ? result.error.message : `daemon 返回 HTTP ${response.status}`;
+    throw new DaemonCallError(message, response.status, result.error);
+  }
   return result;
 }
 

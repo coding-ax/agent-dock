@@ -11,6 +11,7 @@ import { startLocalServer } from './service.js';
 import { runLarkSend, runLarkUpdate } from './lark/cli.js';
 import { runLarkMessageListen, runLarkMessageRead, runLarkMessageSend } from './lark/message-cli.js';
 import {
+  LarkAvatarCliError,
   runLarkAvatarChats, runLarkAvatarConfigSet, runLarkAvatarConfigShow, runLarkAvatarDiagnostics,
   runLarkAvatarDraftCreate, runLarkAvatarDraftDiscard, runLarkAvatarDraftList, runLarkAvatarDraftSend,
   runLarkAvatarDraftUpdate, runLarkAvatarInboxCleanup, runLarkAvatarInboxList, runLarkAvatarListen,
@@ -392,6 +393,7 @@ try {
   await main();
 } catch (error) {
   if (error instanceof AgentGroupToolCliError) process.stderr.write(`${JSON.stringify({ ok: false, error: error.error })}\n`);
+  else if (error instanceof LarkAvatarCliError && error.json) process.stderr.write(`${JSON.stringify({ ok: false, error: error.error })}\n`);
   else process.stderr.write(`${formatCliError(error)}\n`);
   process.exit(1);
 }

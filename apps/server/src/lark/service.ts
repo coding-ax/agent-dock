@@ -1921,6 +1921,45 @@ export class LarkCardService {
     return [...new Set([user.email, user.enterprise_email].map(value => String(value ?? '').trim().toLowerCase()).filter(Boolean))];
   }
 
+  /** 读取单个用户的身份核验字段（open_id / union_id / user_id / name / email）。 */
+  async getUserIdentity(
+    id: string,
+    idType: 'open_id' | 'union_id' | 'user_id' = 'open_id'
+  ): Promise<{ openId?: string; unionId?: string; userId?: string; name?: string; emails: string[] }> {
+    const payload = await this.request(
+      `/open-apis/contact/v3/users/${encodeURIComponent(required(id, 'id'))}?user_id_type=${encodeURIComponent(idType)}`,
+      { method: 'GET', timeoutMs: 5_000 }
+    );
+    const user = (payload.data?.user ?? {}) as Record<string, unknown>;
+    const openId = String(user.open_id ?? '').trim() || undefined;
+    const unionId = String(user.union_id ?? '').trim() || undefined;
+    const userId = String(user.user_id ?? '').trim() || undefined;
+    const name = String(user.name ?? user.en_name ?? '').trim() || undefined;
+    const emails = [...new Set([user.email, user.enterprise_email].map(value => String(value ?? '').trim().toLowerCase()).filter(Boolean))];
+    return {
+      ...(openId ? { openId } : {}),
+      ...(unionId ? { unionId } : {}),
+      ...(userId ? { userId } : {}),
+      ...(name ? { name } : {}),
+      emails
+    };
+  }
+
+  /** 按邮箱反查当前应用作用域下的 open_id（需要 contact:user.id:readonly 权限）。 */
+  async resolveUserOpenIdByEmail(email: string): Promise<string | undefined> {
+    const normalized = required(email, 'email').toLowerCase();
+    const payload = await this.request('/open-apis/contact/v3/users/batch_get_id?user_id_type=open_id', {
+      body: { emails: [normalized] },
+      timeoutMs: 5_000
+    });
+    const list = Array.isArray(payload.data?.user_list) ? payload.data.user_list : [];
+    for (const item of list) {
+      const candidate = String((item as Record<string, unknown>)?.user_id ?? '').trim();
+      if (candidate.startsWith('ou_')) return candidate;
+    }
+    return undefined;
+  }
+
   /**
    * 读取本应用的创建者/所有者（用于「托管」默认邀请人：机器人 + 创建者自己）。
    * 走 application/v6 应用信息接口；owner.owner_id 用 user_id_type=open_id 取。

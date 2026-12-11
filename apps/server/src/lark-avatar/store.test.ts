@@ -408,4 +408,76 @@ describe('Lark avatar store', () => {
     expect('privateReplyChatId' in (reopenedFallback.getState()?.config ?? {})).toBe(false);
     expect('reactionTriggerIntent' in (reopenedFallback.getState()?.config ?? {})).toBe(false);
   });
+
+  it('persists, updates and prunes interactive card bridge send records across restarts', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'avatar-card-sends-'));
+    tempDirs.push(dir);
+    const file = join(dir, 'avatar.db');
+
+    const store = new LarkAvatarStore(file);
+    store.saveCardSend({
+      idempotencyKey: 'card-key-1',
+      cardHash: 'hash-1',
+      targetChatId: '900001',
+      targetThreadId: '7900777',
+      state: 'staged',
+      botAppId: 'cli_bot_1',
+      botName: '发布助手',
+      stagedOpenMessageId: 'om_staged_1',
+      stagedWebMessageId: '7900101',
+      stagedChatId: 'oc_dm_1',
+      lastError: 'forward failed',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:01.000Z'
+    });
+    store.close();
+
+    const reopened = new LarkAvatarStore(file);
+    stores.push(reopened);
+    expect(reopened.cardSend('card-key-1')).toEqual({
+      idempotencyKey: 'card-key-1',
+      cardHash: 'hash-1',
+      targetChatId: '900001',
+      targetThreadId: '7900777',
+      state: 'staged',
+      botAppId: 'cli_bot_1',
+      botName: '发布助手',
+      stagedOpenMessageId: 'om_staged_1',
+      stagedWebMessageId: '7900101',
+      stagedChatId: 'oc_dm_1',
+      lastError: 'forward failed',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:01.000Z'
+    });
+
+    reopened.saveCardSend({
+      idempotencyKey: 'card-key-1',
+      cardHash: 'hash-1',
+      targetChatId: '900001',
+      targetThreadId: '7900777',
+      state: 'forwarded',
+      forwardedMessageId: '7400001',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:02.000Z'
+    });
+    expect(reopened.cardSend('card-key-1')).toMatchObject({
+      state: 'forwarded',
+      stagedWebMessageId: '7900101',
+      forwardedMessageId: '7400001'
+    });
+    expect(reopened.cardSend('card-key-1')?.lastError).toBeUndefined();
+
+    reopened.saveCardSend({
+      idempotencyKey: 'card-key-2',
+      cardHash: 'hash-2',
+      targetChatId: '900002',
+      state: 'forwarded',
+      forwardedMessageId: '7400002',
+      createdAt: '2026-01-01T00:00:03.000Z',
+      updatedAt: '2026-01-01T00:00:03.000Z'
+    });
+    expect(reopened.pruneCardSends(1)).toBe(1);
+    expect(reopened.cardSend('card-key-1')).toBeUndefined();
+    expect(reopened.cardSend('card-key-2')?.forwardedMessageId).toBe('7400002');
+  });
 });

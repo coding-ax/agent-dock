@@ -77,6 +77,8 @@ export interface LarkChatInfo {
   id: string;
   /** OpenAPI 的 oc_* chat_id；Web 端群列表不保证返回。 */
   openChatId?: string;
+  /** 会话最新一条消息的 Web 内部 ID；部分拉群响应会附带。 */
+  lastMessageId?: string;
   name: string;
   type: number;
   chatMode: number;
@@ -196,6 +198,7 @@ export const decodeChatsResponse = (payload: Buffer): LarkChatInfo[] => {
   return Object.values(response.chats ?? {}).map(chat => ({
     id: String(chat.id ?? ''),
     ...(chat.openChatId ? { openChatId: String(chat.openChatId) } : {}),
+    ...(chat.lastMessageId ? { lastMessageId: String(chat.lastMessageId) } : {}),
     name: String(chat.name ?? ''),
     type: Number(chat.type ?? 0),
     chatMode: Number(chat.chatMode ?? 0),
@@ -215,7 +218,7 @@ export const decodeChattersResponse = (payload: Buffer): LarkChatterInfo[] => {
     id: String(chatter.id ?? ''),
     name: String(chatter.name ?? chatter.enUsName ?? ''),
     avatarUrl: normalizeAvatarUrl(String(chatter.avatarUrl ?? '')) || imageUrl(chatter.avatarImage),
-    email: String(chatter.email ?? '')
+    email: String(chatter.email || chatter.enterpriseEmail || '')
   }));
 };
 
@@ -417,6 +420,16 @@ const buildMessageSegments = (text: string, mentions: LarkMention[]): RichTextSe
   return segments;
 };
 
+const applyReplyTarget = (
+  request: Record<string, unknown>,
+  input: { rootId?: string; quote?: boolean; threadChat?: boolean }
+): void => {
+  if (!input.rootId) return;
+  request.rootId = input.rootId;
+  request.parentId = input.rootId;
+  if (!input.quote && !input.threadChat) request.isReplyInThread = true;
+};
+
 export const encodePutMessageRequest = (input: {
   chatId: string;
   text: string;
@@ -466,11 +479,66 @@ export const encodePutMessageRequest = (input: {
     }
   };
   if (atUserIds.length) request.atUserIdList = atUserIds;
-  if (input.rootId) {
-    request.rootId = input.rootId;
-    request.parentId = input.rootId;
-    if (!input.quote && !input.threadChat) request.isReplyInThread = true;
+  applyReplyTarget(request, input);
+  return encodeObject('messages.PutMessageRequest', request);
+};
+
+export const encodePutImageMessageRequest = (input: {
+  chatId: string;
+  imageKey: string;
+  rootId?: string;
+  quote?: boolean;
+  threadChat?: boolean;
+}): Buffer => {
+  const imageKey = input.imageKey.trim();
+  if (!imageKey) throw new Error('飞书图片消息缺少 imageKey');
+  const request: Record<string, unknown> = {
+    type: 5,
+    chatId: input.chatId,
+    cid: generateRequestCid(),
+    isNotified: true,
+    version: 1,
+    content: {
+      // 飞书 Web 网关要求 IMAGE 消息同时携带 imageKey(2) 与 cryptoToken(10)，缺后者会返回 HTTP 400。
+      imageKey,
+      cryptoToken: imageKey
+    }
+  };
+  applyReplyTarget(request, input);
+  return encodeObject('messages.PutMessageRequest', request);
+};
+
+export const encodePutFileMessageRequest = (input: {
+  chatId: string;
+  fileKey: string;
+  fileName: string;
+  fileSize: number;
+  fileMime?: string;
+  rootId?: string;
+  quote?: boolean;
+  threadChat?: boolean;
+}): Buffer => {
+  const fileKey = input.fileKey.trim();
+  if (!fileKey) throw new Error('飞书文件消息缺少 fileKey');
+  const fileName = input.fileName.trim() || 'file';
+  if (!Number.isFinite(input.fileSize) || input.fileSize < 0) {
+    throw new Error(`飞书文件消息的 fileSize 无效：${String(input.fileSize)}`);
   }
+  const content: Record<string, unknown> = {
+    fileKey,
+    fileName,
+    fileSize: String(Math.floor(input.fileSize))
+  };
+  if (input.fileMime?.trim()) content.fileMime = input.fileMime.trim();
+  const request: Record<string, unknown> = {
+    type: 3,
+    chatId: input.chatId,
+    cid: generateRequestCid(),
+    isNotified: true,
+    version: 1,
+    content
+  };
+  applyReplyTarget(request, input);
   return encodeObject('messages.PutMessageRequest', request);
 };
 
@@ -479,6 +547,235 @@ export const decodePutMessageResponse = (content: Buffer): string => {
   const response = decodeObject<{ message?: { id?: string } }>('messages.PutMessageResponse', content);
   return String(response.message?.id ?? '');
 };
+
+export interface LarkPutTransmitMessageInput {
+  chatId: string;
+  messageId: string;
+  cid?: string;
+  /** 已有话题的 Web 内部 threadId；传入时按 TOPIC_ONLY 转发到该话题内。 */
+  threadId?: string;
+}
+
+export interface LarkTransmitMessageResponse {
+  messages: Record<string, { id: string; chatId?: string; threadId?: string }>;
+  threadMessages: Record<string, { chatId: string; messageId: string; failed: boolean; cid: string }>;
+}
+
+/**
+ * x-command 51（messages.PutTransmitMessageRequest）：以当前登录用户身份原样转发消息（含交互卡片）。
+ * 飞书 Web 网关要求每个目标会话都携带 cids[chatId]（缺失时返回 400 "CIDs required"）；
+ * 转发到已有话题时需通过 targets[chatId]（targetType=TOPIC_ONLY, threadIdsCidsMap={ [threadId]: cid }）声明目标话题。
+ */
+export const encodePutTransmitMessageRequest = (input: LarkPutTransmitMessageInput): Buffer => {
+  const chatId = input.chatId.trim();
+  if (!chatId) throw new Error('飞书消息转发缺少目标 chatId');
+  const messageId = input.messageId.trim();
+  if (!messageId) throw new Error('飞书消息转发缺少源 messageId');
+  const cid = input.cid?.trim() || generateRequestCid();
+  const threadId = input.threadId?.trim();
+  const request: Record<string, unknown> = {
+    chatIds: [chatId],
+    messageId,
+    cids: { [chatId]: cid }
+  };
+  if (threadId) {
+    request.targets = {
+      [chatId]: {
+        targetType: 2, // TOPIC_ONLY
+        threadIdsCidsMap: { [threadId]: cid }
+      }
+    };
+  }
+  return encodeObject('messages.PutTransmitMessageRequest', request);
+};
+
+export const decodePutTransmitMessageRequest = (payload: Buffer): {
+  chatIds: string[];
+  messageId: string;
+  cids: Record<string, string>;
+  targets: Record<string, { targetType: number; threadIdsCidsMap: Record<string, string> }>;
+} => {
+  const decoded = decodeObject<{
+    chatIds?: string[];
+    messageId?: string;
+    cids?: Record<string, string>;
+    targets?: Record<string, { targetType?: number; threadIdsCidsMap?: Record<string, string> }>;
+  }>('messages.PutTransmitMessageRequest', payload);
+  const targets: Record<string, { targetType: number; threadIdsCidsMap: Record<string, string> }> = {};
+  for (const [chatId, target] of Object.entries(decoded.targets ?? {})) {
+    targets[chatId] = {
+      targetType: Number(target?.targetType ?? 0),
+      threadIdsCidsMap: Object.fromEntries(
+        Object.entries(target?.threadIdsCidsMap ?? {}).map(([k, v]) => [String(k), String(v)])
+      )
+    };
+  }
+  return {
+    chatIds: (decoded.chatIds ?? []).map(String),
+    messageId: String(decoded.messageId ?? ''),
+    cids: Object.fromEntries(Object.entries(decoded.cids ?? {}).map(([k, v]) => [String(k), String(v)])),
+    targets
+  };
+};
+
+export const decodePutTransmitMessageResponse = (payload: Buffer): LarkTransmitMessageResponse => {
+  if (!payload.length) return { messages: {}, threadMessages: {} };
+  const decoded = decodeObject<{
+    messages?: Record<string, { id?: string; chatId?: string; threadId?: string }>;
+    threadMessages?: Record<string, { chatId?: string; message?: { id?: string }; failed?: boolean; cid?: string }>;
+  }>('messages.PutTransmitMessageResponse', payload);
+  const messages: LarkTransmitMessageResponse['messages'] = {};
+  for (const [chatId, message] of Object.entries(decoded.messages ?? {})) {
+    messages[chatId] = {
+      id: String(message?.id ?? ''),
+      ...(message?.chatId ? { chatId: String(message.chatId) } : {}),
+      ...(message?.threadId ? { threadId: String(message.threadId) } : {})
+    };
+  }
+  const threadMessages: LarkTransmitMessageResponse['threadMessages'] = {};
+  for (const [threadId, info] of Object.entries(decoded.threadMessages ?? {})) {
+    threadMessages[threadId] = {
+      chatId: String(info?.chatId ?? ''),
+      messageId: String(info?.message?.id ?? ''),
+      failed: Boolean(info?.failed),
+      cid: String(info?.cid ?? '')
+    };
+  }
+  return { messages, threadMessages };
+};
+
+export const encodePutTransmitMessageResponse = (input: {
+  messages?: Record<string, { id: string; chatId?: string; threadId?: string }>;
+  threadMessages?: Record<string, { chatId?: string; message?: { id: string }; failed?: boolean; cid?: string }>;
+}): Buffer => encodeObject('messages.PutTransmitMessageResponse', {
+  ...(input.messages ? { messages: input.messages } : {}),
+  ...(input.threadMessages ? { threadMessages: input.threadMessages } : {})
+});
+
+export const decodePutFileResponse = (payload: Buffer): { key: string } => {
+  if (!payload.length) return { key: '' };
+  const response = decodeObject<{ key?: string }>('pan.PutFileResponse', payload);
+  return { key: String(response.key ?? '') };
+};
+
+export const encodePutFileResponse = (key: string): Buffer =>
+  encodeObject('pan.PutFileResponse', { key });
+
+export const encodeCreateFileUploadRequest = (input: {
+  fileName: string;
+  fileSize: number;
+  fileType?: number;
+}): Buffer =>
+  encodeObject('pan.CreateFileUploadRequest', {
+    fileType: input.fileType ?? 1,
+    fileName: input.fileName,
+    fileSize: String(Math.floor(input.fileSize))
+  });
+
+export const decodeCreateFileUploadRequest = (payload: Buffer): {
+  fileType: number;
+  fileName: string;
+  fileSize: string;
+} => {
+  const decoded = decodeObject<{ fileType?: number; fileName?: string; fileSize?: string }>('pan.CreateFileUploadRequest', payload);
+  return {
+    fileType: Number(decoded.fileType ?? 0),
+    fileName: String(decoded.fileName ?? ''),
+    fileSize: String(decoded.fileSize ?? '0')
+  };
+};
+
+export const decodeCreateFileUploadResponse = (payload: Buffer): { uploadId: string; isSwifted: boolean } => {
+  if (!payload.length) return { uploadId: '', isSwifted: false };
+  const decoded = decodeObject<{ uploadId?: string; isSwifted?: boolean }>('pan.CreateFileUploadResponse', payload);
+  return {
+    uploadId: String(decoded.uploadId ?? ''),
+    isSwifted: Boolean(decoded.isSwifted)
+  };
+};
+
+export const encodeCreateFileUploadResponse = (input: { uploadId: string; isSwifted?: boolean }): Buffer =>
+  encodeObject('pan.CreateFileUploadResponse', {
+    uploadId: input.uploadId,
+    ...(input.isSwifted ? { isSwifted: true } : {})
+  });
+
+export const decodeUploadFilePartResponse = (payload: Buffer): { partId: number; crc32: number } => {
+  if (!payload.length) return { partId: 0, crc32: 0 };
+  const decoded = decodeObject<{ partId?: number; crc32?: number }>('pan.UploadFilePartResponse', payload);
+  return {
+    partId: Number(decoded.partId ?? 0) >>> 0,
+    crc32: Number(decoded.crc32 ?? 0) >>> 0
+  };
+};
+
+export const encodeUploadFilePartResponse = (input: { partId: number; crc32: number }): Buffer =>
+  encodeObject('pan.UploadFilePartResponse', {
+    partId: input.partId >>> 0,
+    crc32: input.crc32 >>> 0
+  });
+
+export const encodeCompleteFileUploadRequest = (input: {
+  uploadId: string;
+  fileName: string;
+  mime?: string;
+  partToCrc32: Record<number, number>;
+  fileType?: number;
+}): Buffer => {
+  const partToCrc32: Record<string, number> = {};
+  for (const [partId, checksum] of Object.entries(input.partToCrc32)) {
+    partToCrc32[partId] = Number(checksum) >>> 0;
+  }
+  return encodeObject('pan.CompleteFileUploadRequest', {
+    uploadId: input.uploadId,
+    fileType: input.fileType ?? 1,
+    partToCrc32,
+    fileName: input.fileName,
+    ...(input.mime ? { mime: input.mime } : {})
+  });
+};
+
+export const decodeCompleteFileUploadRequest = (payload: Buffer): {
+  uploadId: string;
+  fileType: number;
+  partToCrc32: Record<string, number>;
+  fileName: string;
+  mime: string;
+} => {
+  const decoded = decodeObject<{
+    uploadId?: string;
+    fileType?: number;
+    partToCrc32?: Record<string, number>;
+    fileName?: string;
+    mime?: string;
+  }>('pan.CompleteFileUploadRequest', payload);
+  const partToCrc32: Record<string, number> = {};
+  for (const [key, value] of Object.entries(decoded.partToCrc32 ?? {})) {
+    partToCrc32[key] = Number(value) >>> 0;
+  }
+  return {
+    uploadId: String(decoded.uploadId ?? ''),
+    fileType: Number(decoded.fileType ?? 0),
+    partToCrc32,
+    fileName: String(decoded.fileName ?? ''),
+    mime: String(decoded.mime ?? '')
+  };
+};
+
+export const decodeCompleteFileUploadResponse = (payload: Buffer): { code: number; cryptoToken: string } => {
+  if (!payload.length) return { code: 0, cryptoToken: '' };
+  const decoded = decodeObject<{ code?: number; cryptoToken?: string }>('pan.CompleteFileUploadResponse', payload);
+  return {
+    code: Number(decoded.code ?? 0),
+    cryptoToken: String(decoded.cryptoToken ?? '')
+  };
+};
+
+export const encodeCompleteFileUploadResponse = (input: { code?: number; cryptoToken?: string }): Buffer =>
+  encodeObject('pan.CompleteFileUploadResponse', {
+    ...(input.code !== undefined ? { code: input.code } : {}),
+    ...(input.cryptoToken ? { cryptoToken: input.cryptoToken } : {})
+  });
 
 const TAG = {
   TEXT: 1,

@@ -6,8 +6,9 @@ import { openDatabase } from '@agent-dock/agent-dock-storage';
 import protobuf from 'protobufjs';
 import type { AgentEvent } from '@agent-dock/agent-dock-shared';
 import { LarkAvatarService, type LarkAvatarMainSession, type LarkAvatarRuntime } from './service.js';
+import type { LarkAvatarCardBridge } from './card.js';
 import { LarkAvatarStore, MAX_INBOX_ITEMS } from './store.js';
-import type { LarkProtocolClientHandlers, LarkProtocolClientLike } from './protocol/client.js';
+import { LarkProtocolError, type LarkProtocolClientHandlers, type LarkProtocolClientLike } from './protocol/client.js';
 import { encodePutMessageRequest, type LarkIncomingMessage } from './protocol/proto.js';
 
 const stores: LarkAvatarStore[] = [];
@@ -215,6 +216,9 @@ const createService = (input: {
   llm?: { run(input: { prompt: string }): Promise<{ text: string }> };
   existingStore?: LarkAvatarStore;
   mainSession?: LarkAvatarMainSession;
+  cardBridge?: LarkAvatarCardBridge;
+  cardStageLookup?: { maxAttempts?: number; initialDelayMs?: number; maxDelayMs?: number };
+  cardMaxBytes?: number;
 } = {}) => {
   const store = input.existingStore ?? new LarkAvatarStore(':memory:');
   if (!input.existingStore) stores.push(store);
@@ -226,7 +230,10 @@ const createService = (input: {
     clientFactory: () => input.client ?? fakeClient().client,
     clock: () => new Date('2026-01-01T00:00:00.000Z'),
     llm: input.llm,
-    ...(input.mainSession ? { mainSession: input.mainSession } : {})
+    ...(input.mainSession ? { mainSession: input.mainSession } : {}),
+    ...(input.cardBridge ? { cardBridge: input.cardBridge } : {}),
+    ...(input.cardStageLookup ? { cardStageLookup: input.cardStageLookup } : {}),
+    ...(input.cardMaxBytes !== undefined ? { cardMaxBytes: input.cardMaxBytes } : {})
   });
   services.push(service);
   return service;
@@ -1364,6 +1371,92 @@ describe('Lark avatar service', () => {
     expect(wire).toContain(Buffer.concat([Buffer.from([0x72, packed.length]), packed]).toString('hex'));
   });
 
+  it('rejects media sends with API_UNAVAILABLE when the protocol client lacks upload/send methods', async () => {
+    const fake = fakeClient();
+    const service = createService({ client: fake.client });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+    const pngDataUri = `data:image/png;base64,${Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).toString('base64')}`;
+    await expect(service.sendMessage({ chat: '900001', images: [pngDataUri] }))
+      .rejects.toMatchObject({ code: 'API_UNAVAILABLE', statusCode: 501 });
+    await expect(service.sendMessage({ chat: '900001', files: ['data:text/plain;base64,aGVsbG8='] }))
+      .rejects.toMatchObject({ code: 'API_UNAVAILABLE', statusCode: 501 });
+  });
+
+  it('uploads remote URL media and propagates topic-group threadChat semantics on sendImage/sendFile', async () => {
+    const pngBytes = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4]);
+    const pdfBytes = Uint8Array.from(Buffer.from('%PDF-1.7\ncontent\n', 'utf8'));
+    const sentImages: Array<Record<string, unknown>> = [];
+    const sentFiles: Array<Record<string, unknown>> = [];
+    const fake = fakeClient();
+    fake.client.listChats = async () => [{
+      id: '900099',
+      name: '话题测试群',
+      type: 3,
+      chatMode: 2,
+      userCount: 3,
+      memberCount: 3,
+      lastMessagePosition: 2,
+      avatarUrl: '',
+      updateTime: Date.parse('2026-01-01T00:00:00.000Z')
+    }];
+    fake.client.uploadImage = async () => ({ imageKey: 'img_v3_topic_1' });
+    fake.client.uploadFile = async input => ({
+      fileKey: 'file_v3_topic_1',
+      fileName: input.fileName,
+      fileSize: input.bytes.byteLength,
+      fileMime: input.mimeType
+    });
+    fake.client.sendImage = async input => {
+      sentImages.push(input);
+      return { messageId: 'om_topic_img_1' };
+    };
+    fake.client.sendFile = async input => {
+      sentFiles.push(input);
+      return { messageId: 'om_topic_file_1' };
+    };
+
+    const baseAuth = authFetcher();
+    const customFetcher = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url === 'https://cdn.example.com/chart.png') {
+        return new Response(pngBytes, { status: 200, headers: { 'content-type': 'image/png' } });
+      }
+      if (url === 'https://cdn.example.com/report.pdf') {
+        return new Response(pdfBytes, { status: 200, headers: { 'content-type': 'application/pdf' } });
+      }
+      return baseAuth(input, init);
+    }) as typeof fetch;
+
+    const service = createService({ client: fake.client, fetcher: customFetcher });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+    const result = await service.sendMessage({
+      chat: '话题测试群',
+      images: ['https://cdn.example.com/chart.png'],
+      files: ['https://cdn.example.com/report.pdf'],
+      replyTo: '555',
+      inThread: true
+    });
+
+    expect(result).toMatchObject({
+      messageId: 'om_topic_img_1',
+      messageIds: ['om_topic_img_1', 'om_topic_file_1'],
+      chatId: '900099',
+      rootId: '555'
+    });
+    expect(sentImages).toEqual([{ chatId: '900099', imageKey: 'img_v3_topic_1', rootId: '555', threadChat: true }]);
+    expect(sentFiles).toEqual([{
+      chatId: '900099',
+      fileKey: 'file_v3_topic_1',
+      fileName: 'report.pdf',
+      fileSize: pdfBytes.byteLength,
+      fileMime: 'application/pdf',
+      rootId: '555',
+      threadChat: true
+    }]);
+  });
+
   it('supports custom inboxMaxItems (including 0 unlimited), cleanup threshold warnings, immediate trim on lower limit, and safe cleanup', async () => {
     const fake = fakeClient();
     const rt = fakeRuntime();
@@ -1674,6 +1767,422 @@ describe('Lark avatar service', () => {
       await vi.waitFor(() => expect(service2.inbox().find(item => item.messageId === 'om_none_error')?.state).toBe('handled'));
       await new Promise(resolve => setTimeout(resolve, 40));
       expect(fake2.sent).toHaveLength(0);
+    });
+  });
+
+  describe('interactive card bridge-and-forward', () => {
+    const sampleCard = {
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: '上线公告' }, template: 'green' },
+      body: {
+        elements: [
+          { tag: 'markdown', content: 'v0.3.47 已发布' },
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '打开详情' },
+            behaviors: [{ type: 'open_url', default_url: 'https://example.com/release' }]
+          }
+        ]
+      }
+    };
+
+    const makeCardClient = (options: {
+      dmMessages?: LarkIncomingMessage[];
+      topicMessages?: LarkIncomingMessage[];
+      forwardImpl?: (input: { chatId: string; messageId: string; threadId?: string; cid?: string }) => Promise<{ messageId: string; threadId?: string }>;
+    } = {}) => {
+      let handlers: LarkProtocolClientHandlers | undefined;
+      const forwarded: Array<{ chatId: string; messageId: string; threadId?: string; cid?: string }> = [];
+      const sentTexts: Array<{ chatId: string; text: string }> = [];
+      const dmChatId = '7900900';
+      const targetChatId = '7900001';
+      const dmMessages = options.dmMessages ?? [];
+      const topicMessages = options.topicMessages ?? [];
+      const client: LarkProtocolClientLike = {
+        start(next) {
+          handlers = next;
+          next.onStatus({ state: 'connected' });
+        },
+        stop() {},
+        reconnect() {},
+        async sendText(input) {
+          sentTexts.push({ chatId: input.chatId, text: input.text });
+          return { messageId: 'om_unexpected_text' };
+        },
+        async forwardMessage(input) {
+          forwarded.push(input);
+          if (options.forwardImpl) return options.forwardImpl(input);
+          return {
+            messageId: `740000${forwarded.length}`,
+            ...(input.threadId ? { threadId: input.threadId } : {})
+          };
+        },
+        async listChats() {
+          return [
+            {
+              id: targetChatId,
+              openChatId: 'oc_target_group',
+              name: 'Project Updates',
+              type: 2,
+              chatMode: 1,
+              userCount: 5,
+              memberCount: 5,
+              lastMessagePosition: 10,
+              avatarUrl: '',
+              updateTime: Date.now()
+            },
+            {
+              id: dmChatId,
+              openChatId: 'oc_bot_dm',
+              name: '发布助手',
+              type: 1,
+              chatMode: 1,
+              userCount: 2,
+              memberCount: 2,
+              lastMessagePosition: dmMessages.length > 0 ? 5 : 0,
+              avatarUrl: '',
+              updateTime: Date.now()
+            }
+          ];
+        },
+        async lookup(chatIds, userIds) {
+          return {
+            chats: new Map(chatIds.map(id => [id, {
+              id,
+              ...(id === targetChatId ? { openChatId: 'oc_target_group', name: 'Project Updates', type: 2 } : { openChatId: 'oc_bot_dm', name: '发布助手', type: 1 }),
+              chatMode: 1,
+              userCount: 2,
+              memberCount: 2,
+              lastMessagePosition: 10,
+              avatarUrl: ''
+            }])),
+            chatters: new Map(userIds.map(id => [id, {
+              id: id === 'ou_me' ? '42' : id,
+              name: '测试用户',
+              avatarUrl: '',
+              email: 'test@example.com'
+            }]))
+          };
+        },
+        async history(chatId) {
+          if (chatId === dmChatId) return [...dmMessages];
+          if (chatId === targetChatId) return [...topicMessages];
+          return [];
+        },
+        async messagesByIds(ids) {
+          return [...topicMessages, ...dmMessages].filter(item => ids.includes(item.messageId));
+        }
+      };
+      return {
+        client,
+        forwarded,
+        sentTexts,
+        dmChatId,
+        targetChatId,
+        async emit(input: Partial<LarkIncomingMessage>) {
+          await handlers?.onMessage(message(input));
+        }
+      };
+    };
+
+    const makeBridge = (overrides: Partial<LarkAvatarCardBridge> = {}) => {
+      const verifyIdentity = vi.fn(async () => ({
+        bot: { appId: 'cli_bot_1', name: '发布助手', botOpenId: 'ou_bot_1' },
+        targetUser: {
+          receiveId: 'ou_me',
+          receiveIdType: 'open_id' as const,
+          openId: 'ou_me',
+          emails: ['test@example.com'],
+          name: '测试用户',
+          source: 'allowed_user' as const
+        },
+        matchedBy: 'email' as const
+      }));
+      const stageCard = vi.fn(async ({ verified }: Parameters<LarkAvatarCardBridge['stageCard']>[0]) => ({
+        openMessageId: 'om_bot_staged_1',
+        openChatId: 'oc_bot_dm',
+        bot: verified.bot,
+        targetUser: verified.targetUser
+      }));
+      const bridge: LarkAvatarCardBridge = {
+        verifyIdentity,
+        stageCard,
+        ...overrides
+      };
+      return { bridge, verifyIdentity: bridge.verifyIdentity, stageCard: bridge.stageCard };
+    };
+
+    it('stages card via bot DM, resolves Web messageId from DM history and forwards as logged-in user without text fallback', async () => {
+      const dmCard = message({
+        messageId: '7900555',
+        type: 14,
+        fromId: '888',
+        chatId: '7900900',
+        chatType: 1,
+        createTime: Date.now(),
+        content: '[卡片]',
+        position: 5
+      });
+      const fake = makeCardClient({ dmMessages: [dmCard] });
+      const { bridge, verifyIdentity, stageCard } = makeBridge();
+      const service = createService({
+        client: fake.client,
+        cardBridge: bridge,
+        cardStageLookup: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 }
+      });
+      await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+      const result = await service.sendMessage({
+        chat: 'Project Updates',
+        card: sampleCard
+      });
+
+      expect(verifyIdentity).toHaveBeenCalledOnce();
+      expect(stageCard).toHaveBeenCalledOnce();
+      expect(fake.sentTexts).toHaveLength(0);
+      expect(fake.forwarded).toEqual([{ chatId: '7900001', messageId: '7900555' }]);
+      expect(result).toEqual({
+        messageId: '7400001',
+        chatId: '7900001',
+        rootId: null,
+        mentions: [],
+        stagedMessageId: '7900555',
+        card: {
+          delivery: 'bridge_forward',
+          schema: '2.0',
+          stagedMessageId: '7900555',
+          stagedOpenMessageId: 'om_bot_staged_1',
+          stagedChatId: 'oc_bot_dm',
+          botAppId: 'cli_bot_1',
+          botName: '发布助手',
+          reusedStaged: false,
+          idempotentReplay: false,
+          hasInteractiveCallbacks: false
+        }
+      });
+    });
+
+    it('captures real-time WS push for staged DM card even when listenChats excludes the bot DM', async () => {
+      const fake = makeCardClient({ dmMessages: [] });
+      const { bridge } = makeBridge({
+        stageCard: vi.fn(async ({ verified }) => {
+          // 模拟发卡期间 WS 立即推回机器人私聊里的卡片消息
+          await fake.emit({
+            messageId: '7900888',
+            type: 14,
+            fromId: '888',
+            chatId: '7900900',
+            chatType: 1,
+            createTime: Date.now(),
+            content: '[卡片]',
+            position: 6
+          });
+          return {
+            openMessageId: 'om_bot_staged_live',
+            openChatId: 'oc_bot_dm',
+            bot: verified.bot,
+            targetUser: verified.targetUser
+          };
+        })
+      });
+      const service = createService({
+        client: fake.client,
+        cardBridge: bridge,
+        cardStageLookup: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 }
+      });
+      await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+      await service.saveConfig({ listenChats: ['7900001'] });
+
+      const result = await service.sendMessage({ chat: 'Project Updates', card: sampleCard });
+      expect(result.stagedMessageId).toBe('7900888');
+      expect(fake.forwarded[0]).toEqual({ chatId: '7900001', messageId: '7900888' });
+    });
+
+    it('forwards card into an existing topic with replyTo + inThread and rejects quote replies or non-thread targets before staging', async () => {
+      const topicMsg = message({
+        messageId: '7900301',
+        type: 4,
+        fromId: '42',
+        chatId: '7900001',
+        chatType: 2,
+        content: '季度发布话题',
+        rootId: '7900301',
+        threadId: '7900777',
+        position: 8
+      });
+      const nonThreadMsg = message({
+        messageId: '7900302',
+        type: 4,
+        fromId: '42',
+        chatId: '7900001',
+        chatType: 2,
+        content: '普通群消息',
+        rootId: '',
+        threadId: '',
+        position: 9
+      });
+      const fake = makeCardClient({ topicMessages: [topicMsg, nonThreadMsg] });
+      const { bridge, verifyIdentity, stageCard } = makeBridge({
+        stageCard: vi.fn(async ({ verified }) => ({
+          openMessageId: 'om_staged_topic',
+          openChatId: 'oc_bot_dm',
+          webMessageId: '7900600',
+          bot: verified.bot,
+          targetUser: verified.targetUser
+        }))
+      });
+      const service = createService({ client: fake.client, cardBridge: bridge });
+      await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+      // 1) 引用回复（无 inThread）-> 暂存前直接拒绝
+      await expect(service.sendMessage({
+        chat: 'Project Updates',
+        card: sampleCard,
+        replyTo: '7900301'
+      })).rejects.toMatchObject({ code: 'CARD_QUOTE_REPLY_UNSUPPORTED', statusCode: 400 });
+      expect(verifyIdentity).not.toHaveBeenCalled();
+      expect(stageCard).not.toHaveBeenCalled();
+
+      // 2) 普通消息（无 threadId）带 inThread -> 暂存前直接拒绝
+      await expect(service.sendMessage({
+        chat: 'Project Updates',
+        card: sampleCard,
+        replyTo: '7900302',
+        inThread: true
+      })).rejects.toMatchObject({ code: 'CARD_THREAD_TARGET_UNRESOLVED', statusCode: 409 });
+      expect(verifyIdentity).not.toHaveBeenCalled();
+      expect(stageCard).not.toHaveBeenCalled();
+
+      // 3) 已有话题消息 + inThread -> 解析 threadId 并转发进话题
+      const result = await service.sendMessage({
+        chat: 'Project Updates',
+        card: sampleCard,
+        replyTo: '季度发布话题',
+        inThread: true
+      });
+      expect(fake.forwarded).toEqual([{ chatId: '7900001', messageId: '7900600', threadId: '7900777' }]);
+      expect(result).toMatchObject({
+        messageId: '7400001',
+        chatId: '7900001',
+        rootId: '7900777',
+        stagedMessageId: '7900600',
+        card: { threadId: '7900777' }
+      });
+    });
+
+    it('returns structured staged metadata on forward failure, recovers cleanly via idempotencyKey/stagedMessageId without duplicate DM staging, and redacts cookies', async () => {
+      let forwardCount = 0;
+      const fake = makeCardClient({
+        forwardImpl: async input => {
+          forwardCount += 1;
+          if (forwardCount === 1) {
+            throw new LarkProtocolError('LARK_GATEWAY_HTTP', 'forward error session=session-secret-cookie');
+          }
+          return { messageId: `740009${forwardCount}`, ...(input.threadId ? { threadId: input.threadId } : {}) };
+        }
+      });
+      const { bridge, stageCard } = makeBridge({
+        stageCard: vi.fn(async ({ verified }) => ({
+          openMessageId: 'om_staged_rec_1',
+          openChatId: 'oc_bot_dm',
+          webMessageId: '7900701',
+          bot: verified.bot,
+          targetUser: verified.targetUser
+        }))
+      });
+      const service = createService({ client: fake.client, cardBridge: bridge });
+      await service.connectWithCookie('session=session-secret-cookie; passport_web_did=device-1');
+
+      // 首次调用：暂存成功但转发失败
+      let caught: unknown;
+      try {
+        await service.sendMessage({
+          chat: 'Project Updates',
+          card: sampleCard,
+          idempotencyKey: 'deploy-key-1'
+        });
+      } catch (error) {
+        caught = error;
+      }
+      expect(caught).toMatchObject({
+        code: 'CARD_FORWARD_FAILED',
+        statusCode: 502,
+        stagedMessageId: '7900701',
+        stagedOpenMessageId: 'om_staged_rec_1',
+        stagedChatId: 'oc_bot_dm',
+        botAppId: 'cli_bot_1',
+        idempotencyKey: 'deploy-key-1'
+      });
+      expect((caught as Error).message).not.toContain('session-secret-cookie');
+      expect(stageCard).toHaveBeenCalledTimes(1);
+
+      // 第二次使用同一 idempotencyKey 重试：跳过 DM 暂存，直接复用 7900701 转发成功
+      const retried = await service.sendMessage({
+        chat: 'Project Updates',
+        card: sampleCard,
+        idempotencyKey: 'deploy-key-1'
+      });
+      expect(stageCard).toHaveBeenCalledTimes(1);
+      expect(retried).toMatchObject({
+        messageId: '7400092',
+        stagedMessageId: '7900701',
+        card: { reusedStaged: true, idempotentReplay: false, idempotencyKey: 'deploy-key-1' }
+      });
+
+      // 第三次使用同一 idempotencyKey：幂等重放，不再调用 stageCard 也不再调用 forwardMessage
+      const replayed = await service.sendMessage({
+        chat: 'Project Updates',
+        card: sampleCard,
+        idempotencyKey: 'deploy-key-1'
+      });
+      expect(stageCard).toHaveBeenCalledTimes(1);
+      expect(fake.forwarded).toHaveLength(2);
+      expect(replayed).toMatchObject({
+        messageId: '7400092',
+        stagedMessageId: '7900701',
+        card: { reusedStaged: true, idempotentReplay: true }
+      });
+
+      // 同一 idempotencyKey 换不同卡片 -> 409 冲突
+      await expect(service.sendMessage({
+        chat: 'Project Updates',
+        card: { schema: '2.0', body: { elements: [{ tag: 'markdown', content: '另一个内容' }] } },
+        idempotencyKey: 'deploy-key-1'
+      })).rejects.toMatchObject({ code: 'CARD_IDEMPOTENCY_CONFLICT', statusCode: 409 });
+
+      // 显式传 stagedMessageId 恢复转发：完全跳过 Bot 暂存
+      const directRetry = await service.sendMessage({
+        chat: 'Project Updates',
+        stagedMessageId: '7900701'
+      });
+      expect(stageCard).toHaveBeenCalledTimes(1);
+      expect(directRetry).toMatchObject({
+        messageId: '7400093',
+        stagedMessageId: '7900701',
+        card: { reusedStaged: true, idempotentReplay: false }
+      });
+    });
+
+    it('fails loudly with CARD_STAGE_NOT_VISIBLE when staged DM card never appears in the avatar Web session', async () => {
+      const fake = makeCardClient({ dmMessages: [] });
+      const { bridge } = makeBridge();
+      const service = createService({
+        client: fake.client,
+        cardBridge: bridge,
+        cardStageLookup: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 }
+      });
+      await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+      await expect(service.sendMessage({
+        chat: 'Project Updates',
+        card: sampleCard
+      })).rejects.toMatchObject({
+        code: 'CARD_STAGE_NOT_VISIBLE',
+        statusCode: 502,
+        stagedOpenMessageId: 'om_bot_staged_1',
+        stagedChatId: 'oc_bot_dm'
+      });
+      expect(fake.forwarded).toHaveLength(0);
     });
   });
 });

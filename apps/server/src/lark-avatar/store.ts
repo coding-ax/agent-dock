@@ -1,5 +1,6 @@
 import { openDatabase } from '@agent-dock/agent-dock-storage';
 import type {
+  LarkAvatarCardSendRecord,
   LarkAvatarCredentials,
   LarkAvatarDraft,
   LarkAvatarInboxItem,
@@ -32,6 +33,8 @@ export const MAX_DRAFT_ITEMS = 80;
 export const MAX_SEEN_MESSAGES = 10_000;
 /** 表情触发账本只用于幂等与排障，保留最近若干条即可。 */
 export const MAX_REACTION_TRIGGERS = 500;
+/** 交互卡片桥接发送账本保留上限。 */
+export const MAX_CARD_SENDS = 500;
 
 export const AVATAR_SCHEMA = `
   CREATE TABLE IF NOT EXISTS avatar_state (
@@ -72,6 +75,15 @@ export const AVATAR_SCHEMA = `
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS avatar_reaction_triggers_seen ON avatar_reaction_triggers(created_at);
+  CREATE TABLE IF NOT EXISTS avatar_card_sends (
+    idempotency_key TEXT PRIMARY KEY, card_hash TEXT NOT NULL,
+    target_chat_id TEXT NOT NULL, target_thread_id TEXT,
+    state TEXT NOT NULL, bot_app_id TEXT, bot_name TEXT,
+    staged_open_message_id TEXT, staged_web_message_id TEXT, staged_chat_id TEXT,
+    forwarded_message_id TEXT, last_error TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS avatar_card_sends_updated ON avatar_card_sends(updated_at);
 `;
 
 export function avatarDatabasePath(databaseUrl: string): string {
@@ -199,6 +211,23 @@ const reactionTriggerFromRow = (row: StateRow): LarkAvatarReactionTrigger => ({
   updatedAt: String(row.updated_at)
 });
 
+const cardSendFromRow = (row: StateRow): LarkAvatarCardSendRecord => ({
+  idempotencyKey: String(row.idempotency_key),
+  cardHash: String(row.card_hash),
+  targetChatId: String(row.target_chat_id),
+  ...(row.target_thread_id ? { targetThreadId: String(row.target_thread_id) } : {}),
+  state: String(row.state) as LarkAvatarCardSendRecord['state'],
+  ...(row.bot_app_id ? { botAppId: String(row.bot_app_id) } : {}),
+  ...(row.bot_name ? { botName: String(row.bot_name) } : {}),
+  ...(row.staged_open_message_id ? { stagedOpenMessageId: String(row.staged_open_message_id) } : {}),
+  ...(row.staged_web_message_id ? { stagedWebMessageId: String(row.staged_web_message_id) } : {}),
+  ...(row.staged_chat_id ? { stagedChatId: String(row.staged_chat_id) } : {}),
+  ...(row.forwarded_message_id ? { forwardedMessageId: String(row.forwarded_message_id) } : {}),
+  ...(row.last_error ? { lastError: String(row.last_error) } : {}),
+  createdAt: String(row.created_at),
+  updatedAt: String(row.updated_at)
+});
+
 const insertValues = (record: LarkAvatarInboxItem) => ({
   id: record.id, thread_key: record.threadKey, message_id: record.messageId,
   chat_id: record.chatId, chat_type: record.chatType, chat_name: record.chatName ?? null,
@@ -240,6 +269,7 @@ export class LarkAvatarStore {
     this.pruneDrafts();
     this.pruneSeenMessages();
     this.pruneReactionTriggers();
+    this.pruneCardSends();
   }
 
   close() { this.sqlite.close(); }
@@ -641,6 +671,63 @@ export class LarkAvatarStore {
     this.sqlite.prepare(`INSERT INTO avatar_chat_cursor (chat_id, last_seen_at)
       VALUES (?, ?) ON CONFLICT(chat_id) DO UPDATE SET last_seen_at = MAX(avatar_chat_cursor.last_seen_at, excluded.last_seen_at)`)
       .run(chatId, next);
+  }
+
+  cardSend(idempotencyKey: string): LarkAvatarCardSendRecord | undefined {
+    const row = this.sqlite.prepare('SELECT * FROM avatar_card_sends WHERE idempotency_key = ?')
+      .get(idempotencyKey) as StateRow | undefined;
+    return row ? cardSendFromRow(row) : undefined;
+  }
+
+  saveCardSend(record: LarkAvatarCardSendRecord): void {
+    this.sqlite.prepare(`INSERT INTO avatar_card_sends
+      (idempotency_key, card_hash, target_chat_id, target_thread_id, state,
+       bot_app_id, bot_name, staged_open_message_id, staged_web_message_id, staged_chat_id,
+       forwarded_message_id, last_error, created_at, updated_at)
+      VALUES (@idempotency_key, @card_hash, @target_chat_id, @target_thread_id, @state,
+       @bot_app_id, @bot_name, @staged_open_message_id, @staged_web_message_id, @staged_chat_id,
+       @forwarded_message_id, @last_error, @created_at, @updated_at)
+      ON CONFLICT(idempotency_key) DO UPDATE SET
+       card_hash=excluded.card_hash,
+       target_chat_id=excluded.target_chat_id,
+       target_thread_id=excluded.target_thread_id,
+       state=excluded.state,
+       bot_app_id=COALESCE(excluded.bot_app_id, avatar_card_sends.bot_app_id),
+       bot_name=COALESCE(excluded.bot_name, avatar_card_sends.bot_name),
+       staged_open_message_id=COALESCE(excluded.staged_open_message_id, avatar_card_sends.staged_open_message_id),
+       staged_web_message_id=COALESCE(excluded.staged_web_message_id, avatar_card_sends.staged_web_message_id),
+       staged_chat_id=COALESCE(excluded.staged_chat_id, avatar_card_sends.staged_chat_id),
+       forwarded_message_id=COALESCE(excluded.forwarded_message_id, avatar_card_sends.forwarded_message_id),
+       last_error=excluded.last_error,
+       updated_at=excluded.updated_at`).run({
+      idempotency_key: record.idempotencyKey,
+      card_hash: record.cardHash,
+      target_chat_id: record.targetChatId,
+      target_thread_id: record.targetThreadId ?? null,
+      state: record.state,
+      bot_app_id: record.botAppId ?? null,
+      bot_name: record.botName ?? null,
+      staged_open_message_id: record.stagedOpenMessageId ?? null,
+      staged_web_message_id: record.stagedWebMessageId ?? null,
+      staged_chat_id: record.stagedChatId ?? null,
+      forwarded_message_id: record.forwardedMessageId ?? null,
+      last_error: record.lastError ?? null,
+      created_at: record.createdAt,
+      updated_at: record.updatedAt
+    });
+    this.pruneCardSends();
+  }
+
+  pruneCardSends(limit = MAX_CARD_SENDS): number {
+    const count = Number((this.sqlite.prepare('SELECT count(*) AS count FROM avatar_card_sends').get() as { count?: number } | undefined)?.count ?? 0);
+    const excess = count - limit;
+    if (excess <= 0) return 0;
+    const result = this.sqlite.prepare(`
+      DELETE FROM avatar_card_sends WHERE idempotency_key IN (
+        SELECT idempotency_key FROM avatar_card_sends ORDER BY updated_at ASC, rowid ASC LIMIT ?
+      )
+    `).run(excess);
+    return result.changes;
   }
 
   statusCounts(): { inbox: number; action: number; pendingDrafts: number } {
