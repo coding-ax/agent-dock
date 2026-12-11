@@ -69,7 +69,9 @@ import {
 import { readAskUserQuestionConfig } from '../ask-user-question.js';
 import { readOutputPluginsGlobalConfig, type OutputPluginService } from '../output-plugins/service.js';
 import { normalizeLarkMentionOpenId, resolveLarkMentionOpenId, shouldMentionLarkCard } from './mention.js';
-import { isFinalGroupSend, matchesGroupSendScope, type LarkGroupSendScope, type LarkTurnTracker } from './turn-tracker.js';
+import { isFinalGroupSend, larkSyncCardChannel, matchesGroupSendScope, type LarkGroupSendScope, type LarkTurnTracker } from './turn-tracker.js';
+
+export { larkSyncCardChannel };
 
 export type LarkSyncTurnCategory = 'supervision' | 'web' | 'schedule' | 'maintenance';
 
@@ -524,8 +526,6 @@ export interface LarkTurnSyncServiceOptions {
   /** 启动后对账遗留流式卡片的重试轮询间隔（毫秒）。 */
   reconcileIntervalMs?: number;
 }
-
-export const larkSyncCardChannel = (appId: string) => `lark-sync-card:${appId}`;
 
 type PersistedLarkSyncCardState = 'running' | 'completed' | 'failed' | 'interrupted';
 
@@ -2199,7 +2199,22 @@ export class LarkTurnSyncService {
           try {
             const sent = await this.deliverText({ service, target: turn.target, text, idempotencyKey });
             sentMessageId = sent.messageId;
-            this.options.turnTracker.markOutboundMessage(sent.messageId);
+            if (state === 'completed') {
+              this.options.turnTracker.trackBotMessage({
+                messageId: sent.messageId,
+                appId: turn.target.appId,
+                sessionId: turn.sessionId,
+                chatId: turn.target.chatId,
+                chatType: turn.target.chatType,
+                ...(turn.target.threadId ? { threadId: turn.target.threadId } : {}),
+                ...(turn.target.replyMessageId ? { replyToMessageId: turn.target.replyMessageId } : {}),
+                ...(isThreadScopedTarget(turn.target) ? { replyInThread: true } : {}),
+                kind: 'sync_text',
+                confirmable: true
+              });
+            } else {
+              this.options.turnTracker.markOutboundMessage(sent.messageId);
+            }
             lastError = undefined;
             break;
           } catch (error) {
@@ -2319,6 +2334,21 @@ export class LarkTurnSyncService {
         });
         finalMessageId = sent.messageId;
         this.options.turnTracker.markOutboundMessage(sent.messageId);
+      }
+
+      if (state === 'completed' && finalMessageId) {
+        this.options.turnTracker.trackBotMessage({
+          messageId: finalMessageId,
+          appId: turn.target.appId,
+          sessionId: turn.sessionId,
+          chatId: turn.target.chatId,
+          chatType: turn.target.chatType,
+          ...(turn.target.threadId ? { threadId: turn.target.threadId } : {}),
+          ...(turn.target.replyMessageId ? { replyToMessageId: turn.target.replyMessageId } : {}),
+          ...(isThreadScopedTarget(turn.target) ? { replyInThread: true } : {}),
+          kind: 'sync_card',
+          confirmable: true
+        });
       }
 
       if (extractedPlugin) {

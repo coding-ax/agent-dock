@@ -246,6 +246,13 @@ export const sharedZhCN = {
   'lark.confirm.error.emptyComment': '请先输入补充意见后再提交',
   'lark.confirm.error.unsupported': '不支持的操作确认卡回调',
 
+  // Lark emoji reaction confirmation
+  'lark.reactionConfirm.defaultActor': '用户',
+  'lark.reactionConfirm.ack.confirm': '✅ {actor} 已确认（{emoji}）',
+  'lark.reactionConfirm.ack.reject': '❌ {actor} 已取消（{emoji}）',
+  'lark.reactionConfirm.prompt.confirm': '✅ {actor} 通过飞书表情（{emoji}）确认了机器人消息',
+  'lark.reactionConfirm.prompt.reject': '❌ {actor} 通过飞书表情（{emoji}）取消了机器人消息',
+
   // Lark Declarative plugin card
   'lark.declarative.tagFallback': '已响应',
   'lark.declarative.trailingInteractive': '👇 请在下方「{name}」交互卡片中操作',

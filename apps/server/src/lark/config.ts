@@ -2,6 +2,22 @@ import { randomUUID } from 'node:crypto';
 import { defaultLarkMentionOnProgressCard, defaultLarkTraceLimit, validateHighRiskPattern, type AgentRepository, type ConfigRepository, type SteerQueuedMode } from '@agent-dock/agent-dock-shared';
 import { isAbsolute } from 'node:path';
 import { LarkServiceError } from './service.js';
+import {
+  defaultLarkReactionConfirmationConfig,
+  normalizeLarkReactionConfirmationConfig,
+  validateLarkReactionConfirmationConfigInput,
+  type LarkReactionConfirmationConfig,
+  type LarkReactionConfirmationConfigInput,
+  type LarkReactionConfirmationTargetScope
+} from './reaction-confirmation.js';
+
+export {
+  defaultLarkReactionConfirmationConfig,
+  normalizeLarkReactionConfirmationConfig,
+  type LarkReactionConfirmationConfig,
+  type LarkReactionConfirmationConfigInput,
+  type LarkReactionConfirmationTargetScope
+};
 
 export type LarkQueuedSteerMode = SteerQueuedMode;
 export const defaultLarkQueuedSteerMode: LarkQueuedSteerMode = 'mid-turn';
@@ -115,6 +131,8 @@ export interface StoredLarkConfig {
   queuedSteerFallbackToInterrupt?: boolean;
   /** 绑定飞书群全轮次实时同步策略（系统督办 / Web 对话 / 定时任务 / 整理维护）。 */
   turnSync?: LarkTurnSyncConfig;
+  /** 飞书消息表情回应确认配置（`im.message.reaction.created_v1`）。 */
+  reactionConfirmation?: LarkReactionConfirmationConfig;
   allowedUsers: LarkAllowedUser[];
   allowedUserNames?: string[];
   allowedEmails: string[];
@@ -156,6 +174,7 @@ export interface SaveLarkConfigInput {
   queuedSteerMode?: LarkQueuedSteerMode;
   queuedSteerFallbackToInterrupt?: boolean;
   turnSync?: LarkTurnSyncConfigInput;
+  reactionConfirmation?: LarkReactionConfirmationConfigInput;
   allowedUsers?: LarkAllowedUser[];
   allowedUserNames?: string[];
   allowedEmails?: string[];
@@ -204,6 +223,8 @@ export interface PublicLarkConfig {
   queuedSteerFallbackToInterrupt: boolean;
   /** 绑定飞书群全轮次实时同步策略（系统督办 / Web 对话 / 定时任务 / 整理维护）。 */
   turnSync: LarkTurnSyncConfig;
+  /** 飞书消息表情回应确认配置（`im.message.reaction.created_v1`）。 */
+  reactionConfirmation: LarkReactionConfirmationConfig;
   allowedUsers: LarkAllowedUser[];
   allowedUserNames?: string[];
   allowedEmails: string[];
@@ -292,6 +313,7 @@ function normalizeStoredConfig(parsed: Partial<StoredLarkConfig>): StoredLarkCon
     queuedSteerMode: parsed.queuedSteerMode === 'mid-turn' ? 'mid-turn' : 'interrupt',
     queuedSteerFallbackToInterrupt: parsed.queuedSteerMode === 'mid-turn' && parsed.queuedSteerFallbackToInterrupt === true,
     turnSync: normalizeLarkTurnSyncConfig(parsed.turnSync),
+    reactionConfirmation: normalizeLarkReactionConfirmationConfig(parsed.reactionConfirmation),
     allowedUsers: normalizeAllowedUsers(parsed.allowedUsers),
     allowedUserNames: normalizeNames(parsed.allowedUserNames),
     allowedEmails: normalizeEmails(parsed.allowedEmails),
@@ -370,6 +392,7 @@ export const publicLarkConfig = (config: StoredLarkConfig, activeAppIds: Readonl
   queuedSteerMode: config.queuedSteerMode === 'mid-turn' ? 'mid-turn' : 'interrupt',
   queuedSteerFallbackToInterrupt: config.queuedSteerMode === 'mid-turn' && config.queuedSteerFallbackToInterrupt === true,
   turnSync: normalizeLarkTurnSyncConfig(config.turnSync),
+  reactionConfirmation: normalizeLarkReactionConfirmationConfig(config.reactionConfirmation),
   allowedUsers: config.allowedUsers,
   allowedUserNames: config.allowedUserNames ?? [],
   allowedEmails: config.allowedEmails,
@@ -454,6 +477,10 @@ async function saveLarkConfigAttempt(repository: ConfigRepository | undefined, a
   const queuedSteerFallbackToInterrupt = queuedSteerMode === 'mid-turn'
     && (input.queuedSteerFallbackToInterrupt ?? current?.queuedSteerFallbackToInterrupt ?? defaultLarkQueuedSteerFallbackToInterrupt);
   const turnSync = normalizeLarkTurnSyncConfig(input.turnSync, normalizeLarkTurnSyncConfig(current?.turnSync));
+  const reactionConfirmation = validateLarkReactionConfirmationConfigInput(
+    input.reactionConfirmation,
+    normalizeLarkReactionConfirmationConfig(current?.reactionConfirmation)
+  );
   const defaultModel = input.defaultModel === undefined ? current?.defaultModel : input.defaultModel.trim() || undefined;
   const defaultReasoningEffort = input.defaultReasoningEffort === undefined ? current?.defaultReasoningEffort : input.defaultReasoningEffort.trim() || undefined;
   const preInjectPrompt = input.preInjectPrompt === undefined ? current?.preInjectPrompt ?? '' : input.preInjectPrompt.trim();
@@ -505,6 +532,7 @@ async function saveLarkConfigAttempt(repository: ConfigRepository | undefined, a
     queuedSteerMode,
     queuedSteerFallbackToInterrupt,
     turnSync,
+    reactionConfirmation,
     allowedUsers,
     allowedUserNames,
     allowedEmails,

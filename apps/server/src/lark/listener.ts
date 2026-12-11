@@ -30,6 +30,7 @@ import {
   type LarkCardService,
   type LarkCardSourceBadge,
   type LarkCardState,
+  type LarkMessageResult,
   type LarkOriginBadgeVariant,
   type LarkRunningTask,
   type LarkRunningTasksProvider
@@ -44,7 +45,18 @@ import {
   shouldMentionLarkCard,
   withLarkCardMention
 } from './mention.js';
-import { LarkTurnTracker } from './turn-tracker.js';
+import { larkSyncCardChannel, LarkTurnTracker } from './turn-tracker.js';
+import {
+  buildBotMessageReactionConfirmationPrompts,
+  evaluateReactionConfirmationPreflight,
+  larkReactionConfirmChannel,
+  larkReactionConfirmClientMessageId,
+  resolveAskUserQuestionReactionAction,
+  resolveReactionActorName,
+  sendReactionConfirmationAck,
+  type LarkReactionConfirmationResult,
+  type LarkReactionConfirmIntent
+} from './reaction-confirmation.js';
 import { buildSideSessionSeed, matchSideChatTrigger, readSideChatConfig, type SideChatConfig } from '../side-chat-config.js';
 import { readAskUserQuestionConfig, type AskUserQuestionService } from '../ask-user-question.js';
 import { readOutputPluginsGlobalConfig, type OutputPluginService } from '../output-plugins/service.js';
@@ -797,23 +809,21 @@ async function sendQuietFinalReply(
   log?: { warn: (...args: any[]) => void },
   forceReplyInThread?: boolean,
   forceMainThread?: boolean
-): Promise<void> {
+): Promise<LarkMessageResult | undefined> {
   const content = text.trim() || '（Agent 未返回最终输出）';
   if (forceMainThread && event.threadId?.trim()) {
-    await service.sendText({ chatId: event.chatId, text: content });
-    return;
+    return await service.sendText({ chatId: event.chatId, text: content });
   }
   if ((event.chatType === 'group' || forceReplyInThread) && typeof service.replyText === 'function') {
     try {
       const replyInThread = forceMainThread ? false : Boolean(forceReplyInThread || event.threadId?.trim());
-      await service.replyText({ messageId: event.messageId, text: content, ...(replyInThread ? { replyInThread: true } : {}) });
-      return;
+      return await service.replyText({ messageId: event.messageId, text: content, ...(replyInThread ? { replyInThread: true } : {}) });
     } catch (error) {
       // 回复触发消息失败（例如消息已被删除）时回退为群内发送，保证最终回复仍能送达。
       log?.warn({ error, messageId: event.messageId, chatId: event.chatId }, '静默回复失败，回退为群内发送');
     }
   }
-  await service.sendText({ chatId: event.chatId, text: content });
+  return await service.sendText({ chatId: event.chatId, text: content });
 }
 
 /** 终态失败交付：静默模式下改为文本，否则发送失败卡片。返回 message_id（静默模式为空串）。 */
@@ -1785,6 +1795,10 @@ export class LarkMessageCoordinator {
   private readonly localCardTracker = new LarkTurnTracker();
   /** 无 OutputPluginService 注入时的本地兜底幂等记录。 */
   private readonly localAnsweredPlugins = new Map<string, unknown>();
+  /** 表情回应确认：在途互斥锁、已处理消息幂等表与已处理的 Herder 终端权限集合。 */
+  private readonly inFlightReactionConfirmations = new Set<string>();
+  private readonly processedReactionConfirmations = new Map<string, { intent: LarkReactionConfirmIntent; emoji: string; operatorId?: string; at: string }>();
+  private readonly resolvedHerderPermissions = new Set<string>();
   /** 回调返回后延迟执行的异步 PATCH 兜底定时器（stop 时统一清理，避免泄漏）。 */
   private readonly postCallbackTimers = new Set<NodeJS.Timeout>();
 
@@ -2215,6 +2229,7 @@ export class LarkMessageCoordinator {
   private larkOriginBadgeVariantForTask(task: LarkTask): LarkOriginBadgeVariant {
     if (task.regexTrigger) return 'regex';
     if (task.sideChat) return 'sideChat';
+    if (task.origin === 'emoji') return 'emoji';
     if (
       task.origin === ASK_USER_QUESTION_ANSWER_ORIGIN
       || task.origin === CONFIRM_ACTION_INTERACTION_ORIGIN
@@ -3600,29 +3615,94 @@ export class LarkMessageCoordinator {
     }
 
     // 限制联系人姓名查询在回调关键路径上的最大等待时长（1s），避免冷缓存超时拖垮飞书 3s 回调窗口。
-    let actedBy: string | undefined;
-    if (operatorOpenId && typeof this.service.getUserName === 'function') {
-      let nameTimer: NodeJS.Timeout | undefined;
-      try {
-        const resolved = await Promise.race([
-          this.service.getUserName(operatorOpenId).catch(() => ''),
-          new Promise<string>(resolve => {
-            nameTimer = setTimeout(() => resolve(''), 1_000);
-            nameTimer.unref?.();
-          })
-        ]);
-        actedBy = resolved.trim() || undefined;
-      } finally {
-        if (nameTimer) clearTimeout(nameTimer);
-      }
+    const submitted = await this.submitOutputPluginCardInteraction({
+      record,
+      plugin,
+      adapter,
+      botConfig,
+      operatorOpenId,
+      interaction: parsedAction.interaction,
+      cardMessageId: context?.openMessageId?.trim() || record.messageId,
+      immediateCardPatch: false,
+      locale
+    });
+    if (!submitted.ok) {
+      return { type: 'error', content: tShared(locale, 'lark.plugin.error.submitFailed', { message: submitted.error }) };
     }
-    if (!actedBy && operatorOpenId) {
-      actedBy = botConfig.allowedUsers.find(user => user.openId === operatorOpenId)?.name?.trim() || undefined;
+    if (submitted.alreadySubmitted) {
+      return {
+        type: 'info',
+        content: tShared(
+          locale,
+          submitted.didSkip
+            ? 'lark.plugin.info.alreadySkippedAsk'
+            : submitted.isAsk
+              ? 'lark.plugin.info.alreadyAnsweredAsk'
+              : 'lark.plugin.info.alreadyResponded'
+        ),
+        ...(submitted.card ? { card: submitted.card } : {})
+      };
     }
+    const successKey = submitted.didSkip
+      ? 'lark.plugin.success.skippedAsk'
+      : submitted.isAsk
+        ? 'lark.plugin.success.submittedAsk'
+        : submitted.isConfirm && !this.resolvedOutputPlugins
+          ? 'lark.plugin.success.submittedConfirm'
+          : 'lark.plugin.success.submittedGeneric';
+    return {
+      type: 'success',
+      content: tShared(locale, successKey),
+      ...(submitted.card ? { card: submitted.card } : {})
+    };
+  }
 
-    const cardMessageId = context?.openMessageId?.trim() || record.messageId;
+  private async submitOutputPluginCardInteraction(input: {
+    record: PersistedLarkOutputPluginCard;
+    plugin: NonNullable<ReturnType<OutputPluginRegistry['get']>>;
+    adapter: NonNullable<ReturnType<LarkOutputPluginAdapterRegistry['resolve']>>;
+    botConfig: StoredLarkConfig;
+    operatorOpenId?: string;
+    interaction: {
+      answers?: any[];
+      skip?: boolean;
+      decision?: 'confirm' | 'cancel';
+      decisionLabel?: string;
+      risk?: 'low' | 'medium' | 'high';
+      comment?: string;
+      actionValue?: string;
+      actionLabel?: string;
+      fields?: Array<{ name: string; label: string; value: string; displayValue?: string }>;
+      note?: string;
+    };
+    cardMessageId?: string;
+    immediateCardPatch: boolean;
+    locale: Locale;
+  }): Promise<
+    | {
+        ok: true;
+        alreadySubmitted: boolean;
+        didSkip: boolean;
+        isAsk: boolean;
+        isConfirm: boolean;
+        actedBy?: string;
+        taskId?: string;
+        card?: Record<string, unknown>;
+      }
+    | { ok: false; error: string }
+  > {
+    const { record, plugin, adapter, botConfig, operatorOpenId, interaction, locale } = input;
+    const cardId = record.cardId;
+    const actedBy = await resolveReactionActorName({
+      operatorOpenId,
+      allowedUsers: botConfig.allowedUsers,
+      service: this.service
+    });
+
+    const cardMessageId = input.cardMessageId?.trim() || record.messageId;
     const webBaseUrl = record.webBaseUrl ?? botConfig.webBaseUrl;
     const isAsk = plugin.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID;
+    const isConfirm = plugin.id === BUILTIN_CONFIRM_ACTION_PLUGIN_ID;
     const normalizedOperatorOpenId = normalizeLarkMentionOpenId(operatorOpenId, { excludeOpenId: this.botOpenId });
     if (normalizedOperatorOpenId) {
       void recordLarkSessionInitiator({
@@ -3729,62 +3809,66 @@ export class LarkMessageCoordinator {
       return [...ids];
     };
 
-    // 关键修复：绝对不要在 `card.action.trigger` 同步返回前直接 await PATCH！
-    // 1) 主路径：由 `card.action.trigger` 回调响应直接返回 `{ toast, card: { type: 'raw', data } }`，
-    //    让飞书原子切换卡片至锁定完成态，彻底消除「先 PATCH 再返回仅 toast 被飞书表单提交终态覆盖回原卡片」的时序 Bug；
-    // 2) 兜底路径：在回调返回后延迟异步执行 PATCH（带退避重试与极简兜底卡），覆盖 3 秒超时丢弃同步响应以及同题多卡同步锁定场景。
-    const schedulePostCallbackCardPatch = (bundle: Awaited<ReturnType<typeof buildAnsweredCardBundle>>) => {
+    const patchTargetCardsNow = async (bundle: Awaited<ReturnType<typeof buildAnsweredCardBundle>>) => {
       if (!bundle || typeof this.service.updateInteractiveCard !== 'function' || this.stopped) return;
-      const runPatch = async () => {
+      const targetIds = await collectTargetCardMessageIds();
+      for (const targetMessageId of targetIds) {
         if (this.stopped) return;
-        const targetIds = await collectTargetCardMessageIds();
-        for (const targetMessageId of targetIds) {
-          if (this.stopped) return;
-          const patchResult = await updateInteractiveCardWithRetry({
-            service: this.service,
-            messageId: targetMessageId,
-            card: bundle.card,
-            sourceBadge: bundle.badge,
-            ...(bundle.mentionOpenId ? { mentionOpenId: bundle.mentionOpenId } : {}),
-            ...(bundle.fallbackCard ? { fallbackCard: bundle.fallbackCard } : {}),
-            onRetryWarning: details => {
-              this.log.warn(
-                { ...details, cardId, pluginId: plugin.id, instanceId: record.instanceId, sessionId: record.sessionId },
-                '飞书交互插件锁定卡片异步兜底 PATCH 遇到瞬态错误，准备重试'
-              );
-            }
-          });
-          if (!patchResult.ok) {
+        const patchResult = await updateInteractiveCardWithRetry({
+          service: this.service,
+          messageId: targetMessageId,
+          card: bundle.card,
+          sourceBadge: bundle.badge,
+          ...(bundle.mentionOpenId ? { mentionOpenId: bundle.mentionOpenId } : {}),
+          ...(bundle.fallbackCard ? { fallbackCard: bundle.fallbackCard } : {}),
+          onRetryWarning: details => {
             this.log.warn(
-              {
-                error: patchResult.error,
-                ...patchResult.telemetry,
-                cardId,
-                pluginId: plugin.id,
-                instanceId: record.instanceId,
-                sessionId: record.sessionId,
-                messageId: targetMessageId
-              },
-              '更新飞书交互插件锁定卡片失败'
-            );
-          } else if (patchResult.usedFallback) {
-            this.log.warn(
-              { cardId, pluginId: plugin.id, instanceId: record.instanceId, sessionId: record.sessionId, messageId: targetMessageId },
-              '飞书交互插件锁定卡片触发 Schema 降级，已通过极简锁定卡完成更新'
+              { ...details, cardId, pluginId: plugin.id, instanceId: record.instanceId, sessionId: record.sessionId },
+              '飞书交互插件锁定卡片异步兜底 PATCH 遇到瞬态错误，准备重试'
             );
           }
+        });
+        if (!patchResult.ok) {
+          this.log.warn(
+            {
+              error: patchResult.error,
+              ...patchResult.telemetry,
+              cardId,
+              pluginId: plugin.id,
+              instanceId: record.instanceId,
+              sessionId: record.sessionId,
+              messageId: targetMessageId
+            },
+            '更新飞书交互插件锁定卡片失败'
+          );
+        } else if (patchResult.usedFallback) {
+          this.log.warn(
+            { cardId, pluginId: plugin.id, instanceId: record.instanceId, sessionId: record.sessionId, messageId: targetMessageId },
+            '飞书交互插件锁定卡片触发 Schema 降级，已通过极简锁定卡完成更新'
+          );
         }
-      };
+      }
+    };
 
+    // 关键修复：绝对不要在 `card.action.trigger` 同步返回前直接 await PATCH！
+    // 1) 按钮回调路径：同步返回 card，延迟异步 PATCH 兜底；
+    // 2) 表情回应路径（无同步卡片回包）：立即执行 PATCH 锁定卡片。
+    const applyCardPatch = async (bundle: Awaited<ReturnType<typeof buildAnsweredCardBundle>>) => {
+      if (!bundle || typeof this.service.updateInteractiveCard !== 'function' || this.stopped) return;
+      if (input.immediateCardPatch) {
+        await patchTargetCardsNow(bundle);
+        return;
+      }
       const delayMs = Math.max(0, this.postCallbackCardPatchDelayMs);
       const timer = setTimeout(() => {
         this.postCallbackTimers.delete(timer);
-        void runPatch();
+        void patchTargetCardsNow(bundle);
       }, delayMs);
       timer.unref?.();
       this.postCallbackTimers.add(timer);
     };
 
+    let dispatchedTaskId: string | undefined;
     const dispatchFollowUp = async (params: {
       prompt: string;
       agentPrompt: string;
@@ -3849,7 +3933,8 @@ export class LarkMessageCoordinator {
       if (this.runtime.dispatch) {
         await runPromise;
       }
-      return { id: followUpTask.runtimeTaskId ?? followUpTask.id, status: followUpTask.state };
+      dispatchedTaskId = followUpTask.runtimeTaskId ?? followUpTask.id;
+      return { id: dispatchedTaskId, status: followUpTask.state };
     };
 
     try {
@@ -3864,39 +3949,34 @@ export class LarkMessageCoordinator {
           ...(specTitle ? { title: specTitle } : {}),
           source: 'lark',
           actedBy,
-          ...parsedAction.interaction,
+          ...interaction,
           dispatchTurn: dispatchFollowUp
         });
         if (result.status === 'already_submitted') {
           const alreadySkipped = isAsk && isAskUserQuestionSkipped(result.existing as AskUserQuestionAnswerPayload | undefined);
           const bundle = await buildAnsweredCardBundle(result.existing);
-          schedulePostCallbackCardPatch(bundle);
+          await applyCardPatch(bundle);
           return {
-            type: 'info',
-            content: tShared(
-              locale,
-              alreadySkipped
-                ? 'lark.plugin.info.alreadySkippedAsk'
-                : isAsk
-                  ? 'lark.plugin.info.alreadyAnsweredAsk'
-                  : 'lark.plugin.info.alreadyResponded'
-            ),
+            ok: true,
+            alreadySubmitted: true,
+            didSkip: alreadySkipped,
+            isAsk,
+            isConfirm,
+            actedBy,
             ...(bundle ? { card: bundle.card } : {})
           };
         }
         const didSkip = isAsk && isAskUserQuestionSkipped(result.payload as AskUserQuestionAnswerPayload | undefined);
         const bundle = await buildAnsweredCardBundle(result.payload);
-        schedulePostCallbackCardPatch(bundle);
+        await applyCardPatch(bundle);
         return {
-          type: 'success',
-          content: tShared(
-            locale,
-            didSkip
-              ? 'lark.plugin.success.skippedAsk'
-              : isAsk
-                ? 'lark.plugin.success.submittedAsk'
-                : 'lark.plugin.success.submittedGeneric'
-          ),
+          ok: true,
+          alreadySubmitted: false,
+          didSkip,
+          isAsk,
+          isConfirm,
+          actedBy,
+          ...(dispatchedTaskId ? { taskId: dispatchedTaskId } : {}),
           ...(bundle ? { card: bundle.card } : {})
         };
       }
@@ -3907,23 +3987,20 @@ export class LarkMessageCoordinator {
       if (existing) {
         const alreadySkipped = isAsk && isAskUserQuestionSkipped(existing as AskUserQuestionAnswerPayload | undefined);
         const bundle = await buildAnsweredCardBundle(existing);
-        schedulePostCallbackCardPatch(bundle);
+        await applyCardPatch(bundle);
         return {
-          type: 'info',
-          content: tShared(
-            locale,
-            alreadySkipped
-              ? 'lark.plugin.info.alreadySkippedAsk'
-              : isAsk
-                ? 'lark.plugin.info.alreadyAnsweredAsk'
-                : 'lark.plugin.info.alreadyResponded'
-          ),
+          ok: true,
+          alreadySubmitted: true,
+          didSkip: alreadySkipped,
+          isAsk,
+          isConfirm,
+          actedBy,
           ...(bundle ? { card: bundle.card } : {})
         };
       }
 
       if (isAsk) {
-        const isSkip = Boolean(parsedAction.interaction.skip);
+        const isSkip = Boolean(interaction.skip);
         const payload: AskUserQuestionAnswerPayload = {
           version: 1,
           questionId: record.instanceId,
@@ -3932,7 +4009,7 @@ export class LarkMessageCoordinator {
           source: 'lark',
           ...(actedBy ? { answeredBy: actedBy } : {}),
           answeredAt: now(),
-          answers: isSkip ? [] : (parsedAction.interaction.answers ?? []) as AskUserQuestionAnswerItem[]
+          answers: isSkip ? [] : (interaction.answers ?? []) as AskUserQuestionAnswerItem[]
         };
         this.localAnsweredPlugins.set(localKey, payload);
         if (!isSkip) {
@@ -3945,27 +4022,32 @@ export class LarkMessageCoordinator {
           });
         }
         const bundle = await buildAnsweredCardBundle(payload);
-        schedulePostCallbackCardPatch(bundle);
+        await applyCardPatch(bundle);
         return {
-          type: 'success',
-          content: tShared(locale, isSkip ? 'lark.plugin.success.skippedAsk' : 'lark.plugin.success.submittedAsk'),
+          ok: true,
+          alreadySubmitted: false,
+          didSkip: isSkip,
+          isAsk,
+          isConfirm,
+          actedBy,
+          ...(dispatchedTaskId ? { taskId: dispatchedTaskId } : {}),
           ...(bundle ? { card: bundle.card } : {})
         };
       }
 
-      if (plugin.id === BUILTIN_CONFIRM_ACTION_PLUGIN_ID) {
+      if (isConfirm) {
         const confirmSpec = record.spec as ConfirmActionSpec;
-        const decision = parsedAction.interaction.decision ?? 'confirm';
-        const decisionLabel = parsedAction.interaction.decisionLabel?.trim()
+        const decision = interaction.decision ?? 'confirm';
+        const decisionLabel = interaction.decisionLabel?.trim()
           || (decision === 'confirm' ? confirmSpec.confirmLabel : confirmSpec.cancelLabel)
           || tShared(locale, decision === 'confirm' ? 'lark.plugin.confirmDefaultLabel' : 'lark.plugin.cancelDefaultLabel');
-        const comment = parsedAction.interaction.comment?.trim() || undefined;
+        const comment = interaction.comment?.trim() || undefined;
         const payload: ConfirmActionInteractionPayload = {
           version: 1,
           pluginId: BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
           actionId: record.instanceId,
           ...(specTitle ? { title: specTitle } : {}),
-          ...(parsedAction.interaction.risk ?? confirmSpec.risk ? { risk: parsedAction.interaction.risk ?? confirmSpec.risk } : {}),
+          ...(interaction.risk ?? confirmSpec.risk ? { risk: interaction.risk ?? confirmSpec.risk } : {}),
           decision,
           decisionLabel,
           ...(comment ? { comment } : {}),
@@ -3982,10 +4064,15 @@ export class LarkMessageCoordinator {
           payload
         });
         const bundle = await buildAnsweredCardBundle(payload);
-        schedulePostCallbackCardPatch(bundle);
+        await applyCardPatch(bundle);
         return {
-          type: 'success',
-          content: tShared(locale, 'lark.plugin.success.submittedConfirm'),
+          ok: true,
+          alreadySubmitted: false,
+          didSkip: false,
+          isAsk,
+          isConfirm,
+          actedBy,
+          ...(dispatchedTaskId ? { taskId: dispatchedTaskId } : {}),
           ...(bundle ? { card: bundle.card } : {})
         };
       }
@@ -3999,10 +4086,10 @@ export class LarkMessageCoordinator {
         source: 'lark' as const,
         ...(actedBy ? { actedBy } : {}),
         actedAt: now(),
-        ...(parsedAction.interaction.actionValue ? { actionValue: parsedAction.interaction.actionValue } : {}),
-        ...(parsedAction.interaction.actionLabel ? { actionLabel: parsedAction.interaction.actionLabel } : {}),
-        fields: parsedAction.interaction.fields ?? [],
-        ...(parsedAction.interaction.note ? { note: parsedAction.interaction.note } : {})
+        ...(interaction.actionValue ? { actionValue: interaction.actionValue } : {}),
+        ...(interaction.actionLabel ? { actionLabel: interaction.actionLabel } : {}),
+        fields: interaction.fields ?? [],
+        ...(interaction.note ? { note: interaction.note } : {})
       };
       this.localAnsweredPlugins.set(localKey, fallbackPayload);
       await dispatchFollowUp({
@@ -4013,15 +4100,664 @@ export class LarkMessageCoordinator {
         payload: fallbackPayload
       });
       const bundle = await buildAnsweredCardBundle(fallbackPayload);
-      schedulePostCallbackCardPatch(bundle);
+      await applyCardPatch(bundle);
       return {
-        type: 'success',
-        content: tShared(locale, 'lark.plugin.success.submittedGeneric'),
+        ok: true,
+        alreadySubmitted: false,
+        didSkip: false,
+        isAsk,
+        isConfirm,
+        actedBy,
+        ...(dispatchedTaskId ? { taskId: dispatchedTaskId } : {}),
         ...(bundle ? { card: bundle.card } : {})
       };
     } catch (error) {
       this.log.error({ error, cardId, pluginId: plugin.id, sessionId: record.sessionId }, '处理飞书交互插件提交失败');
-      return { type: 'error', content: tShared(locale, 'lark.plugin.error.submitFailed', { message: error instanceof Error ? error.message : String(error) }) };
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  }
+
+  private async isReactionOperatorAllowed(
+    config: StoredLarkConfig,
+    event: LarkReactionEvent,
+    chatId?: string
+  ): Promise<boolean> {
+    return isLarkOperatorAllowed({
+      config,
+      ...(event.operatorId ? { operatorOpenId: event.operatorId } : {}),
+      operatorType: event.operatorType,
+      ...(event.operatorIdentity ? { operatorIdentity: event.operatorIdentity } : {}),
+      ...(chatId ? { chatId } : {}),
+      service: this.service,
+      ...(this.configRepository ? { repository: this.configRepository } : {}),
+      log: this.log
+    });
+  }
+
+  private async lookupPluginCardByMessageId(
+    messageId: string,
+    appId?: string
+  ): Promise<PersistedLarkOutputPluginCard | undefined> {
+    const targetMessageId = messageId.trim();
+    if (!targetMessageId) return undefined;
+    let askCandidate: PersistedLarkOutputPluginCard | undefined;
+    for (const record of this.pluginCards.values()) {
+      if (record.messageId !== targetMessageId) continue;
+      if (appId && record.appId !== appId) continue;
+      if (record.pluginId === BUILTIN_CONFIRM_ACTION_PLUGIN_ID) return record;
+      if (record.pluginId === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID && !askCandidate) {
+        askCandidate = record;
+      }
+    }
+    if (!this.cardMappings) return askCandidate;
+    for (const channel of [LARK_OUTPUT_PLUGIN_CARD_CHANNEL, LARK_ASK_CARD_CHANNEL]) {
+      const persisted = await this.cardMappings.list(channel).catch(() => []);
+      for (const mapping of persisted) {
+        if (!mapping.extra) continue;
+        try {
+          const parsed = this.normalizePersistedCard(JSON.parse(mapping.extra) as Record<string, unknown>);
+          if (!parsed || parsed.messageId !== targetMessageId) continue;
+          if (appId && parsed.appId !== appId) continue;
+          this.pluginCards.set(parsed.cardId, parsed);
+          if (parsed.pluginId === BUILTIN_CONFIRM_ACTION_PLUGIN_ID) return parsed;
+          if (parsed.pluginId === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID && !askCandidate) {
+            askCandidate = parsed;
+          }
+        } catch { /* ignore malformed */ }
+      }
+    }
+    return askCandidate;
+  }
+
+  private findPendingHerderPermissionByMessageId(
+    messageId: string,
+    appId?: string
+  ): { task: LarkTask; permissionId: string } | undefined {
+    const targetMessageId = messageId.trim();
+    if (!targetMessageId) return undefined;
+    for (const task of [...this.tasks.values()].reverse()) {
+      if (task.cardMessageId !== targetMessageId || task.state !== 'running' || !task.sessionId) continue;
+      if (appId && task.config.appId !== appId) continue;
+      const permissions = new Map<string, Record<string, unknown>>();
+      for (const entry of task.events) {
+        if (entry.type !== 'permission_request') continue;
+        const data = (entry.data ?? {}) as Record<string, unknown>;
+        const permId = typeof data.id === 'string' && data.id.trim() ? data.id.trim() : '';
+        if (!permId) continue;
+        const existing = permissions.get(permId);
+        permissions.set(permId, existing ? { ...existing, ...data } : { ...data });
+      }
+      for (const [permissionId, data] of [...permissions.entries()].reverse()) {
+        if (String(data.status ?? 'pending') !== 'pending') continue;
+        const summary = summarizeHerderBlockedPrompt({
+          title: typeof data.title === 'string' ? data.title : undefined,
+          preview: typeof data.preview === 'string' ? data.preview : undefined
+        });
+        if (summary.tier === 'semantic') {
+          return { task, permissionId };
+        }
+      }
+    }
+    return undefined;
+  }
+
+  private async lookupBotReplyTargetByMessageId(
+    messageId: string,
+    appId: string
+  ): Promise<
+    | { kind: 'not_awaiting' }
+    | {
+        kind: 'bot_reply';
+        sessionId: string;
+        chatId: string;
+        chatType: string;
+        threadId?: string;
+        rootId?: string;
+        replyToMessageId?: string;
+        replyInThread?: boolean;
+      }
+    | undefined
+  > {
+    const targetMessageId = messageId.trim();
+    if (!targetMessageId) return undefined;
+
+    for (const task of [...this.tasks.values()].reverse()) {
+      if (task.cardMessageId !== targetMessageId || task.config.appId !== appId) continue;
+      if (task.state !== 'completed') return { kind: 'not_awaiting' };
+      if (!task.sessionId) return { kind: 'not_awaiting' };
+      return {
+        kind: 'bot_reply',
+        sessionId: task.sessionId,
+        chatId: task.event.chatId,
+        chatType: task.event.chatType || 'group',
+        ...(task.event.threadId ? { threadId: task.event.threadId } : {}),
+        ...(task.event.rootId ? { rootId: task.event.rootId } : {}),
+        replyToMessageId: task.event.messageId,
+        ...(task.forceReplyInThread || task.event.threadId ? { replyInThread: true } : {})
+      };
+    }
+
+    const tracked = this.turnTracker?.getBotMessage(targetMessageId);
+    if (tracked && tracked.appId === appId) {
+      if (tracked.confirmable === false) return { kind: 'not_awaiting' };
+      return {
+        kind: 'bot_reply',
+        sessionId: tracked.sessionId,
+        chatId: tracked.chatId,
+        chatType: tracked.chatType || 'group',
+        ...(tracked.threadId ? { threadId: tracked.threadId } : {}),
+        ...(tracked.rootId ? { rootId: tracked.rootId } : {}),
+        ...(tracked.replyToMessageId ? { replyToMessageId: tracked.replyToMessageId } : {}),
+        ...(tracked.replyInThread ? { replyInThread: true } : {})
+      };
+    }
+
+    if (this.cardMappings) {
+      const cardRows = await this.cardMappings.list(larkCardChannel(appId)).catch(() => []);
+      for (const mapping of cardRows) {
+        const persisted = persistedCardTask(mapping.extra);
+        if (!persisted || persisted.card_message_id !== targetMessageId) continue;
+        if (persisted.state !== 'completed') return { kind: 'not_awaiting' };
+        return {
+          kind: 'bot_reply',
+          sessionId: mapping.sessionId,
+          chatId: persisted.chat_id,
+          chatType: persisted.chat_id.startsWith('oc_') ? 'group' : 'p2p',
+          ...(persisted.reply_message_id ? { replyToMessageId: persisted.reply_message_id } : {}),
+          ...(persisted.reply_in_thread ? { replyInThread: true } : {})
+        };
+      }
+
+      const syncRows = await this.cardMappings.list(larkSyncCardChannel(appId)).catch(() => []);
+      for (const mapping of syncRows) {
+        if (!mapping.extra) continue;
+        try {
+          const parsed = JSON.parse(mapping.extra) as {
+            card_message_id?: string;
+            session_id?: string;
+            chat_id?: string;
+            chat_type?: string;
+            thread_id?: string;
+            reply_message_id?: string;
+            state?: string;
+          };
+          if (parsed.card_message_id !== targetMessageId) continue;
+          if (parsed.state !== 'completed') return { kind: 'not_awaiting' };
+          const sessionId = parsed.session_id || mapping.sessionId;
+          const chatId = parsed.chat_id;
+          if (!sessionId || !chatId) return { kind: 'not_awaiting' };
+          return {
+            kind: 'bot_reply',
+            sessionId,
+            chatId,
+            chatType: parsed.chat_type || (chatId.startsWith('oc_') ? 'group' : 'p2p'),
+            ...(parsed.thread_id ? { threadId: parsed.thread_id } : {}),
+            ...(parsed.reply_message_id ? { replyToMessageId: parsed.reply_message_id } : {}),
+            ...(parsed.thread_id || parsed.reply_message_id ? { replyInThread: true } : {})
+          };
+        } catch { /* ignore malformed */ }
+      }
+    }
+
+    return undefined;
+  }
+
+  private async hasProcessedReactionConfirmation(appId: string, messageId: string): Promise<boolean> {
+    const key = `${appId}:${messageId}`;
+    if (this.processedReactionConfirmations.has(key)) return true;
+    if (!this.cardMappings) return false;
+    const existing = await this.cardMappings.get(larkReactionConfirmChannel(appId), messageId).catch(() => undefined);
+    return Boolean(existing);
+  }
+
+  private async recordProcessedReactionConfirmation(input: {
+    appId: string;
+    messageId: string;
+    sessionId: string;
+    intent: LarkReactionConfirmIntent;
+    emoji: string;
+    operatorId?: string;
+    actionTime?: string;
+  }): Promise<void> {
+    const key = `${input.appId}:${input.messageId}`;
+    const at = now();
+    this.processedReactionConfirmations.set(key, {
+      intent: input.intent,
+      emoji: input.emoji,
+      ...(input.operatorId ? { operatorId: input.operatorId } : {}),
+      at
+    });
+    if (this.processedReactionConfirmations.size > 5_000) {
+      const oldest = this.processedReactionConfirmations.keys().next().value;
+      if (oldest) this.processedReactionConfirmations.delete(oldest);
+    }
+    if (this.cardMappings) {
+      const channel = larkReactionConfirmChannel(input.appId);
+      await this.cardMappings.save({
+        id: `${channel}:${input.messageId}`,
+        channel,
+        externalId: input.messageId,
+        sessionId: input.sessionId,
+        extra: JSON.stringify({
+          appId: input.appId,
+          messageId: input.messageId,
+          intent: input.intent,
+          emoji: input.emoji,
+          ...(input.operatorId ? { operatorId: input.operatorId } : {}),
+          ...(input.actionTime ? { actionTime: input.actionTime } : {}),
+          at
+        }),
+        createdAt: at
+      }).catch(error => {
+        this.log.warn({ error, appId: input.appId, messageId: input.messageId }, '持久化飞书表情确认幂等记录失败');
+      });
+    }
+  }
+
+  /**
+   * 处理 `im.message.reaction.created_v1` 表情回应交互确认（Issue #76）：
+   * 依次匹配操作确认卡（builtin:confirm-action）、终端语义权限确认、无歧义询问卡（builtin:ask-user-question）
+   * 以及已追踪的机器人完成态回复消息；完成授权校验、幂等去重、状态流转与可选轻量线程/引用回执。
+   */
+  async handleReaction(event: LarkReactionEvent, config: StoredLarkConfig): Promise<LarkReactionConfirmationResult> {
+    const preflight = evaluateReactionConfirmationPreflight({
+      event,
+      config: config.reactionConfirmation,
+      botOpenId: this.botOpenId
+    });
+    if (!preflight.ok) {
+      return {
+        handled: false,
+        outcome: 'ignored',
+        reason: preflight.reason,
+        messageId: event.messageId
+      };
+    }
+
+    const { intent, emoji, config: reactionConfig } = preflight;
+    const locale = getActiveServerLocale();
+
+    // 1. 优先匹配结构化操作确认卡 / 询问卡（含跨重启 cardMappings 与 turn-sync 派发卡片）
+    const pluginCard = await this.lookupPluginCardByMessageId(event.messageId, config.appId);
+    if (pluginCard) {
+      const targetKind = pluginCard.pluginId === BUILTIN_CONFIRM_ACTION_PLUGIN_ID
+        ? 'confirm_action_card' as const
+        : 'ask_user_question_card' as const;
+      const allowed = await this.isReactionOperatorAllowed(config, event, pluginCard.chatId);
+      if (!allowed) {
+        this.log.warn({ messageId: event.messageId, operatorId: event.operatorId, appId: config.appId, targetKind }, '飞书表情确认操作人未在机器人白名单中，已忽略');
+        return { handled: true, outcome: 'ignored', reason: 'operator_not_allowed', targetKind, intent, emoji, messageId: event.messageId };
+      }
+
+      const plugin = this.resolvedPluginRegistry.get(pluginCard.pluginId);
+      const adapter = plugin ? this.larkPluginAdapters.resolve(plugin) : undefined;
+      if (!plugin || !adapter) {
+        return { handled: true, outcome: 'ignored', reason: 'unsupported', targetKind, intent, emoji, messageId: event.messageId };
+      }
+
+      let interaction: Parameters<LarkMessageCoordinator['submitOutputPluginCardInteraction']>[0]['interaction'];
+      if (targetKind === 'confirm_action_card') {
+        const confirmSpec = pluginCard.spec as ConfirmActionSpec;
+        const decision = intent === 'confirm' ? 'confirm' : 'cancel';
+        interaction = {
+          decision,
+          decisionLabel: decision === 'confirm' ? confirmSpec.confirmLabel : confirmSpec.cancelLabel,
+          risk: confirmSpec.risk
+        };
+      } else {
+        const resolvedAsk = resolveAskUserQuestionReactionAction(pluginCard.spec as AskUserQuestionSpec, intent);
+        if (!resolvedAsk.ok) {
+          return {
+            handled: true,
+            outcome: 'ignored',
+            reason: resolvedAsk.reason,
+            targetKind,
+            intent,
+            emoji,
+            messageId: event.messageId
+          };
+        }
+        interaction = resolvedAsk.interaction;
+      }
+
+      const lockKey = `plugin:${pluginCard.pluginId}:${pluginCard.sessionId}:${pluginCard.instanceId}`;
+      if (this.inFlightReactionConfirmations.has(lockKey)) {
+        return { handled: true, outcome: 'ignored', reason: 'duplicate', targetKind, intent, emoji, messageId: event.messageId };
+      }
+      this.inFlightReactionConfirmations.add(lockKey);
+      try {
+        const submitted = await this.submitOutputPluginCardInteraction({
+          record: pluginCard,
+          plugin,
+          adapter,
+          botConfig: config,
+          operatorOpenId: event.operatorId,
+          interaction,
+          cardMessageId: event.messageId,
+          immediateCardPatch: true,
+          locale
+        });
+        if (!submitted.ok) {
+          return {
+            handled: true,
+            outcome: 'failed',
+            reason: 'dispatch_failed',
+            targetKind,
+            intent,
+            emoji,
+            messageId: event.messageId,
+            detail: submitted.error
+          };
+        }
+        if (submitted.alreadySubmitted) {
+          return {
+            handled: true,
+            outcome: 'ignored',
+            reason: 'already_resolved',
+            targetKind,
+            intent,
+            emoji,
+            messageId: event.messageId
+          };
+        }
+        const acked = reactionConfig.ackReply
+          ? await sendReactionConfirmationAck({
+              service: this.service,
+              turnTracker: this.turnTracker,
+              appId: config.appId,
+              messageId: event.messageId,
+              chatType: pluginCard.chatType,
+              replyInThread: pluginCard.chatType !== 'p2p',
+              actorName: submitted.actedBy ?? event.operatorId,
+              intent,
+              emoji,
+              locale,
+              log: this.log
+            })
+          : false;
+        return {
+          handled: true,
+          outcome: intent === 'confirm' ? 'confirmed' : 'rejected',
+          targetKind,
+          intent,
+          emoji,
+          messageId: event.messageId,
+          sessionId: pluginCard.sessionId,
+          ...(submitted.taskId ? { taskId: submitted.taskId } : {}),
+          acked
+        };
+      } finally {
+        this.inFlightReactionConfirmations.delete(lockKey);
+      }
+    }
+
+    // 2. 匹配运行中任务卡片上的待确认 Herder 终端语义权限
+    const pendingPerm = this.findPendingHerderPermissionByMessageId(event.messageId, config.appId);
+    if (pendingPerm) {
+      const { task, permissionId } = pendingPerm;
+      const allowed = await this.isReactionOperatorAllowed(config, event, task.event.chatId);
+      if (!allowed) {
+        this.log.warn({ messageId: event.messageId, operatorId: event.operatorId, appId: config.appId, permissionId }, '飞书表情确认终端权限操作人未授权，已忽略');
+        return { handled: true, outcome: 'ignored', reason: 'operator_not_allowed', targetKind: 'herder_permission', intent, emoji, messageId: event.messageId };
+      }
+      if (!this.runtime.resolvePermission || !task.sessionId) {
+        return { handled: true, outcome: 'ignored', reason: 'unsupported', targetKind: 'herder_permission', intent, emoji, messageId: event.messageId };
+      }
+      const permKey = `${task.sessionId}:${permissionId}`;
+      const lockKey = `herder:${permKey}`;
+      if (this.resolvedHerderPermissions.has(permKey) || this.inFlightReactionConfirmations.has(lockKey)) {
+        return { handled: true, outcome: 'ignored', reason: 'duplicate', targetKind: 'herder_permission', intent, emoji, messageId: event.messageId };
+      }
+      this.inFlightReactionConfirmations.add(lockKey);
+      try {
+        const approved = intent === 'confirm';
+        await this.runtime.resolvePermission(task.sessionId, permissionId, approved);
+        this.resolvedHerderPermissions.add(permKey);
+        if (this.resolvedHerderPermissions.size > 5_000) {
+          const oldest = this.resolvedHerderPermissions.values().next().value;
+          if (oldest) this.resolvedHerderPermissions.delete(oldest);
+        }
+        void task.requestUpdate?.('running', false).catch(() => undefined);
+        const actorName = await resolveReactionActorName({
+          operatorOpenId: event.operatorId,
+          allowedUsers: config.allowedUsers,
+          service: this.service
+        });
+        const acked = reactionConfig.ackReply
+          ? await sendReactionConfirmationAck({
+              service: this.service,
+              turnTracker: this.turnTracker,
+              appId: config.appId,
+              messageId: event.messageId,
+              chatType: task.event.chatType,
+              replyInThread: task.event.chatType !== 'p2p',
+              actorName: actorName ?? event.operatorId,
+              intent,
+              emoji,
+              locale,
+              log: this.log
+            })
+          : false;
+        return {
+          handled: true,
+          outcome: approved ? 'confirmed' : 'rejected',
+          targetKind: 'herder_permission',
+          intent,
+          emoji,
+          messageId: event.messageId,
+          sessionId: task.sessionId,
+          ...(task.runtimeTaskId ? { taskId: task.runtimeTaskId } : {}),
+          acked
+        };
+      } catch (error) {
+        const code = (error as { code?: string; statusCode?: number } | null)?.code;
+        const statusCode = (error as { statusCode?: number } | null)?.statusCode;
+        if (code === 'PERMISSION_NOT_FOUND' || code === 'PERMISSION_EXPIRED' || statusCode === 404 || statusCode === 409) {
+          this.resolvedHerderPermissions.add(permKey);
+          return { handled: true, outcome: 'ignored', reason: 'already_resolved', targetKind: 'herder_permission', intent, emoji, messageId: event.messageId };
+        }
+        this.log.warn({ error, messageId: event.messageId, sessionId: task.sessionId, permissionId }, '飞书表情响应 Herder 终端权限确认失败');
+        return {
+          handled: true,
+          outcome: 'failed',
+          reason: 'dispatch_failed',
+          targetKind: 'herder_permission',
+          intent,
+          emoji,
+          messageId: event.messageId,
+          detail: error instanceof Error ? error.message : String(error)
+        };
+      } finally {
+        this.inFlightReactionConfirmations.delete(lockKey);
+      }
+    }
+
+    // 3. 当 targetScope === 'bot_messages' 时，匹配已追踪的机器人完成态回复卡片/文本消息
+    if (reactionConfig.targetScope !== 'bot_messages') {
+      return { handled: false, outcome: 'ignored', reason: 'not_target_message', intent, emoji, messageId: event.messageId };
+    }
+
+    const botTarget = await this.lookupBotReplyTargetByMessageId(event.messageId, config.appId);
+    if (!botTarget) {
+      return { handled: false, outcome: 'ignored', reason: 'not_target_message', intent, emoji, messageId: event.messageId };
+    }
+    if (botTarget.kind === 'not_awaiting') {
+      return {
+        handled: true,
+        outcome: 'ignored',
+        reason: 'message_not_awaiting_confirmation',
+        targetKind: 'bot_reply_message',
+        intent,
+        emoji,
+        messageId: event.messageId
+      };
+    }
+
+    const allowed = await this.isReactionOperatorAllowed(config, event, botTarget.chatId);
+    if (!allowed) {
+      this.log.warn({ messageId: event.messageId, operatorId: event.operatorId, appId: config.appId }, '飞书表情确认机器人消息操作人未授权，已忽略');
+      return { handled: true, outcome: 'ignored', reason: 'operator_not_allowed', targetKind: 'bot_reply_message', intent, emoji, messageId: event.messageId };
+    }
+
+    const lockKey = `botmsg:${config.appId}:${event.messageId}`;
+    if (this.inFlightReactionConfirmations.has(lockKey)) {
+      return { handled: true, outcome: 'ignored', reason: 'duplicate', targetKind: 'bot_reply_message', intent, emoji, messageId: event.messageId };
+    }
+    this.inFlightReactionConfirmations.add(lockKey);
+    try {
+      if (await this.hasProcessedReactionConfirmation(config.appId, event.messageId)) {
+        return { handled: true, outcome: 'ignored', reason: 'duplicate', targetKind: 'bot_reply_message', intent, emoji, messageId: event.messageId };
+      }
+
+      const session = await this.runtime.getSession(botTarget.sessionId).catch(() => undefined);
+      if (!session || session.archivedAt || ['failed', 'stopped'].includes(session.state)) {
+        return { handled: true, outcome: 'ignored', reason: 'session_unavailable', targetKind: 'bot_reply_message', intent, emoji, messageId: event.messageId };
+      }
+
+      const actorName = await resolveReactionActorName({
+        operatorOpenId: event.operatorId,
+        allowedUsers: config.allowedUsers,
+        service: this.service
+      });
+      const { prompt, agentPrompt } = buildBotMessageReactionConfirmationPrompts({
+        actorName: actorName ?? event.operatorId,
+        operatorOpenId: event.operatorId,
+        intent,
+        emoji,
+        messageId: event.messageId,
+        chatId: botTarget.chatId,
+        locale
+      });
+
+      const normalizedOperatorOpenId = normalizeLarkMentionOpenId(event.operatorId, { excludeOpenId: this.botOpenId });
+      if (normalizedOperatorOpenId) {
+        void recordLarkSessionInitiator({
+          sessionId: botTarget.sessionId,
+          openId: normalizedOperatorOpenId,
+          appId: config.appId,
+          chatId: botTarget.chatId,
+          botOpenId: this.botOpenId,
+          turnTracker: this.turnTracker,
+          cardMappings: this.cardMappings
+        });
+      }
+
+      const groupKey = `${config.appId}:rconfirm:${botTarget.sessionId}`;
+      let group = this.groups.get(groupKey);
+      if (!group) {
+        group = { boundSessionId: botTarget.sessionId, tail: Promise.resolve() };
+        this.groups.set(groupKey, group);
+      } else {
+        group.boundSessionId = botTarget.sessionId;
+      }
+
+      const syntheticEvent: LarkMessageEvent = {
+        messageId: event.messageId,
+        chatId: botTarget.chatId,
+        chatType: botTarget.chatType || 'group',
+        ...(botTarget.threadId ? { threadId: botTarget.threadId } : {}),
+        ...(botTarget.rootId ? { rootId: botTarget.rootId } : {}),
+        messageType: 'text',
+        content: JSON.stringify({ text: prompt }),
+        ...(event.operatorId ? { senderOpenId: event.operatorId } : {}),
+        senderType: 'user',
+        mentions: []
+      };
+
+      const followUpTask: LarkTask = {
+        id: `lark_rconfirm_${randomUUID().replace(/-/g, '').slice(0, 12)}`,
+        group,
+        event: syntheticEvent,
+        prompt,
+        resources: [],
+        config,
+        state: 'queued',
+        events: [],
+        turn: 0,
+        sessionId: botTarget.sessionId,
+        ...(botTarget.replyInThread || botTarget.threadId ? { forceReplyInThread: true } : {}),
+        origin: 'emoji',
+        agentPromptOverride: agentPrompt,
+        clientMessageId: larkReactionConfirmClientMessageId(config.appId, event.messageId),
+        taskDisplayName: prompt,
+        skipReaction: true,
+        ...(normalizedOperatorOpenId ? { mentionOpenId: normalizedOperatorOpenId } : {})
+      };
+
+      this.tasks.set(followUpTask.id, followUpTask);
+      if (this.tasks.size > 5_000) this.tasks.delete(this.tasks.keys().next().value!);
+
+      const runPromise = group.tail.then(() => this.runTurn(followUpTask));
+      group.tail = runPromise.catch(error => {
+        this.log.error({ error, messageId: event.messageId, sessionId: botTarget.sessionId }, '飞书表情确认续跑轮次失败');
+      });
+      if (this.runtime.dispatch) {
+        await runPromise;
+      }
+      if (followUpTask.state === 'failed' && followUpTask.failureReason) {
+        return {
+          handled: true,
+          outcome: 'failed',
+          reason: 'dispatch_failed',
+          targetKind: 'bot_reply_message',
+          intent,
+          emoji,
+          messageId: event.messageId,
+          detail: followUpTask.failureReason
+        };
+      }
+
+      await this.recordProcessedReactionConfirmation({
+        appId: config.appId,
+        messageId: event.messageId,
+        sessionId: botTarget.sessionId,
+        intent,
+        emoji,
+        operatorId: event.operatorId,
+        actionTime: event.actionTime
+      });
+
+      const acked = reactionConfig.ackReply
+        ? await sendReactionConfirmationAck({
+            service: this.service,
+            turnTracker: this.turnTracker,
+            appId: config.appId,
+            messageId: event.messageId,
+            chatType: botTarget.chatType,
+            replyInThread: botTarget.chatType !== 'p2p',
+            actorName: actorName ?? event.operatorId,
+            intent,
+            emoji,
+            locale,
+            log: this.log
+          })
+        : false;
+
+      return {
+        handled: true,
+        outcome: intent === 'confirm' ? 'confirmed' : 'rejected',
+        targetKind: 'bot_reply_message',
+        intent,
+        emoji,
+        messageId: event.messageId,
+        sessionId: botTarget.sessionId,
+        taskId: followUpTask.runtimeTaskId ?? followUpTask.id,
+        acked
+      };
+    } catch (error) {
+      this.log.error({ error, messageId: event.messageId, sessionId: botTarget.sessionId }, '处理飞书机器人消息表情确认失败');
+      return {
+        handled: true,
+        outcome: 'failed',
+        reason: 'dispatch_failed',
+        targetKind: 'bot_reply_message',
+        intent,
+        emoji,
+        messageId: event.messageId,
+        detail: error instanceof Error ? error.message : String(error)
+      };
+    } finally {
+      this.inFlightReactionConfirmations.delete(lockKey);
     }
   }
 
@@ -4038,6 +4774,9 @@ export class LarkMessageCoordinator {
     this.pluginCards.clear();
     this.localCardTracker.clear();
     this.localAnsweredPlugins.clear();
+    this.inFlightReactionConfirmations.clear();
+    this.processedReactionConfirmations.clear();
+    this.resolvedHerderPermissions.clear();
   }
 
   private async sessionFor(group: LarkGroup, config: StoredLarkConfig, chatId: string, chatType: LarkMessageEvent['chatType'], scopeId: string) {
@@ -4687,9 +5426,10 @@ export class LarkMessageCoordinator {
         if (reply.trim() || !extractedPlugin) {
           const maxQuietReplyAttempts = 3;
           let lastQuietError: unknown;
+          let sentQuiet: LarkMessageResult | undefined;
           for (let attempt = 1; attempt <= maxQuietReplyAttempts; attempt++) {
             try {
-              await sendQuietFinalReply(this.service, event, reply, this.log, task.forceReplyInThread, forceMainThread);
+              sentQuiet = await sendQuietFinalReply(this.service, event, reply, this.log, task.forceReplyInThread, forceMainThread);
               lastQuietError = undefined;
               break;
             } catch (error) {
@@ -4706,6 +5446,21 @@ export class LarkMessageCoordinator {
             // 统一错误出口（带 taskId/runtimeTaskId 上下文），避免「最终回复未送达」被静默吞掉。
             // 不在本级再打一条 error，否则同一失败会重复记录两条。
             throw lastQuietError;
+          }
+          if (completed && sessionId && sentQuiet?.messageId) {
+            this.turnTracker?.trackBotMessage({
+              messageId: sentQuiet.messageId,
+              appId: config.appId,
+              sessionId,
+              chatId: event.chatId,
+              chatType: event.chatType,
+              ...(event.threadId ? { threadId: event.threadId } : {}),
+              ...(event.rootId ? { rootId: event.rootId } : {}),
+              replyToMessageId: event.messageId,
+              ...(resolvedReplyInThread ? { replyInThread: true } : {}),
+              kind: 'quiet_reply',
+              confirmable: true
+            });
           }
         }
         if (extractedPlugin && sessionId) {
@@ -4776,6 +5531,21 @@ export class LarkMessageCoordinator {
         await this.saveCardTask(task, state);
       } else {
         await update(state, completed);
+      }
+      if (completed && sessionId && task.cardMessageId) {
+        this.turnTracker?.trackBotMessage({
+          messageId: task.cardMessageId,
+          appId: config.appId,
+          sessionId,
+          chatId: event.chatId,
+          chatType: event.chatType,
+          ...(event.threadId ? { threadId: event.threadId } : {}),
+          ...(event.rootId ? { rootId: event.rootId } : {}),
+          replyToMessageId: event.messageId,
+          ...(resolvedReplyInThread ? { replyInThread: true } : {}),
+          kind: 'task_card',
+          confirmable: true
+        });
       }
       if (extractedPlugin && sessionId) {
         await this.pushOutputPluginCard({
@@ -5132,8 +5902,16 @@ export interface LarkLongConnectionListenerOptions {
    */
   onMessage?: (event: LarkMessageEvent, config: StoredLarkConfig) => void | Promise<void>;
   /**
+   * 收到 `im.message.reaction.created_v1` 后的辅助交互确认回调（如断点恢复确认卡、替身回复消息）；
+   * 返回 `{ handled: true }` 时不再继续透传到 `onReaction`。
+   */
+  onReactionConfirmation?: (
+    event: LarkReactionEvent,
+    config: StoredLarkConfig
+  ) => Promise<LarkReactionConfirmationResult | undefined> | LarkReactionConfirmationResult | undefined;
+  /**
    * 收到 `im.message.reaction.created_v1` 后的旁路回调（AI 替身的表情触发）。
-   * 与 onMessage 一样只做旁路消费，不影响卡片/消息协调器。
+   * 仅当表情确认未消费该事件时触发。
    */
   onReaction?: (event: LarkReactionEvent, config: StoredLarkConfig) => void | Promise<void>;
   /**
@@ -5217,11 +5995,48 @@ export class LarkLongConnectionListener implements LarkListener {
         const reaction = parseLarkReactionEvent(event);
         if (!reaction) return;
         this.log.info({ messageId: reaction.messageId, emojiType: reaction.emojiType, operatorType: reaction.operatorType, operatorId: reaction.operatorId }, '收到飞书表情事件');
-        if (this.options.onReaction) {
-          void Promise.resolve(this.options.onReaction(reaction, this.config ?? config)).catch(error => {
-            this.log.error({ error, messageId: reaction.messageId, emojiType: reaction.emojiType }, '处理飞书表情事件失败');
-          });
-        }
+        const handlerConfig = this.config ?? config;
+        void (async () => {
+          if (coordinator) {
+            const coordResult = await coordinator.handleReaction(reaction, handlerConfig);
+            if (coordResult.handled) {
+              this.log.info(
+                {
+                  messageId: reaction.messageId,
+                  emojiType: reaction.emojiType,
+                  outcome: coordResult.outcome,
+                  targetKind: coordResult.targetKind,
+                  ...('reason' in coordResult ? { reason: coordResult.reason } : {}),
+                  ...('sessionId' in coordResult ? { sessionId: coordResult.sessionId } : {})
+                },
+                '飞书表情回应交互确认已处理'
+              );
+              return;
+            }
+          }
+          if (this.options.onReactionConfirmation) {
+            const extraResult = await this.options.onReactionConfirmation(reaction, handlerConfig);
+            if (extraResult?.handled) {
+              this.log.info(
+                {
+                  messageId: reaction.messageId,
+                  emojiType: reaction.emojiType,
+                  outcome: extraResult.outcome,
+                  targetKind: extraResult.targetKind,
+                  ...('reason' in extraResult ? { reason: extraResult.reason } : {}),
+                  ...('sessionId' in extraResult ? { sessionId: extraResult.sessionId } : {})
+                },
+                '飞书表情回应交互确认已处理'
+              );
+              return;
+            }
+          }
+          if (this.options.onReaction) {
+            await this.options.onReaction(reaction, handlerConfig);
+          }
+        })().catch(error => {
+          this.log.error({ error, messageId: reaction.messageId, emojiType: reaction.emojiType }, '处理飞书表情事件失败');
+        });
       },
       'im.message.receive_v1': event => {
         const message = event.message;

@@ -69,7 +69,14 @@ const extraEmojiAliases: Record<string, string> = {
   '💯': 'Hundred',
   '☕': 'Coffee',
   '🎯': 'OKR',
-  '📌': 'Pin'
+  '📌': 'Pin',
+  '👎': 'ThumbsDown',
+  '✖': 'CrossMark',
+  '✖️': 'CrossMark',
+  '❎': 'CrossMark',
+  '🚫': 'NO',
+  '☑': 'CheckMark',
+  '☑️': 'CheckMark'
 };
 
 export function findLarkReactionEmoji(code: string): LarkReactionEmojiOption | undefined {
