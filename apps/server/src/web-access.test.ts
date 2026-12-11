@@ -9,9 +9,11 @@ import {
   parseCookieHeader,
   sessionTokenAllows,
   verifyWebToken,
+  verifyWebTokenFromCookies,
   webAccessCookieName,
   webAccessCookieNameFor,
   webAccessCookieNames,
+  webAccessCookieSuffix,
   webAccessSessionCookieName
 } from './web-access.js';
 
@@ -135,5 +137,49 @@ describe('local owner detection', () => {
     expect(webAccessCookieNameFor('session')).toBe(webAccessSessionCookieName);
     expect(webAccessCookieNames).toContain(webAccessCookieName);
     expect(webAccessCookieNames).toContain(webAccessSessionCookieName);
+  });
+
+  it('derives deterministic per-instance cookie names from secret and falls back to legacy cookies (#78)', () => {
+    const secretA = 'instance-a-secret-32-bytes-aaaaaaa';
+    const secretB = 'instance-b-secret-32-bytes-bbbbbbb';
+    const suffixA = webAccessCookieSuffix(secretA);
+    const suffixB = webAccessCookieSuffix(secretB);
+
+    expect(suffixA).toMatch(/^[0-9a-f]{8}$/);
+    expect(suffixB).toMatch(/^[0-9a-f]{8}$/);
+    expect(suffixA).not.toBe(suffixB);
+    expect(webAccessCookieSuffix(secretA)).toBe(suffixA);
+    expect(suffixA).not.toContain('instance-a');
+
+    const masterCookieA = webAccessCookieNameFor('master', secretA);
+    const sessionCookieA = webAccessCookieNameFor('session', secretA);
+    const masterCookieB = webAccessCookieNameFor('master', secretB);
+    expect(masterCookieA).toBe(`${webAccessCookieName}_${suffixA}`);
+    expect(sessionCookieA).toBe(`${webAccessSessionCookieName}_${suffixA}`);
+    expect(masterCookieB).toBe(`${webAccessCookieName}_${suffixB}`);
+
+    const tokenA = issueMasterToken(secretA);
+    const tokenB = issueMasterToken(secretB);
+    const sessionTokenA = issueSessionToken('ses_a', secretA);
+
+    // Same browser host sending cookies from both instances simultaneously
+    const combinedJar = [
+      `${masterCookieA}=${encodeURIComponent(tokenA)}`,
+      `${masterCookieB}=${encodeURIComponent(tokenB)}`
+    ].join('; ');
+    expect(verifyWebTokenFromCookies(combinedJar, secretA)).toMatchObject({ kind: 'master' });
+    expect(verifyWebTokenFromCookies(combinedJar, secretB)).toMatchObject({ kind: 'master' });
+
+    // Instance cookie takes precedence over a stale legacy cookie signed by another instance
+    const withStaleLegacy = `${webAccessCookieName}=${encodeURIComponent(tokenB)}; ${masterCookieA}=${encodeURIComponent(tokenA)}`;
+    expect(verifyWebTokenFromCookies(withStaleLegacy, secretA)).toMatchObject({ kind: 'master' });
+
+    // Backward compatibility: legacy agentdock_web and agentdock_web_session cookies still work (e.g., CLI calls)
+    expect(verifyWebTokenFromCookies(`${webAccessCookieName}=${encodeURIComponent(tokenA)}`, secretA)).toMatchObject({ kind: 'master' });
+    expect(verifyWebTokenFromCookies(`${webAccessSessionCookieName}=${encodeURIComponent(sessionTokenA)}`, secretA)).toMatchObject({ kind: 'session', sessionId: 'ses_a' });
+
+    // Master always wins over session cookie regardless of cookie header order
+    const sessionAndMaster = `${sessionCookieA}=${encodeURIComponent(sessionTokenA)}; ${masterCookieA}=${encodeURIComponent(tokenA)}`;
+    expect(verifyWebTokenFromCookies(sessionAndMaster, secretA)).toMatchObject({ kind: 'master' });
   });
 });

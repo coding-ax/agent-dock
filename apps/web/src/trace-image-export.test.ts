@@ -153,7 +153,8 @@ describe('trace image auto-redaction (reused rules + local paths & IPs)', () => 
     const raw = [
       'Auth: Authorization: Bearer sk-proj-9xK2abcdef1234567890',
       'Cookie: agentdock_web=secret_cookie_val',
-      'URL: https://admin:hunter2@db.example.com/app?token=abc123&t=xyz987',
+      'ScopedCookie: agentdock_web_a1b2c3d4=scoped_master_val; agentdock_web_session_deadbeef=scoped_session_val',
+      'URL: https://admin:hunter2@db.example.com/app?token=abc123&t=xyz987&agentdock_web_a1b2c3d4=qs_scoped_val',
       'Env: LARK_APP_SECRET=cli_secret_9988776655',
       'JSON: {"apiKey": "ghp_1234567890abcdef1234567890"}',
       'Unix: /Users/alice/workspace/agent-dock/.env and /home/bob/config.yml',
@@ -168,6 +169,9 @@ describe('trace image auto-redaction (reused rules + local paths & IPs)', () => 
     expect(count).toBeGreaterThanOrEqual(11);
     expect(text).not.toContain('sk-proj-9xK2abcdef1234567890');
     expect(text).not.toContain('secret_cookie_val');
+    expect(text).not.toContain('scoped_master_val');
+    expect(text).not.toContain('scoped_session_val');
+    expect(text).not.toContain('qs_scoped_val');
     expect(text).not.toContain('admin:hunter2');
     expect(text).not.toContain('abc123');
     expect(text).not.toContain('xyz987');

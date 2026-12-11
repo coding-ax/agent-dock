@@ -61,7 +61,7 @@ import { registerTaskRecoveryRoutes } from './task-recovery/routes.js';
 import type { TaskRecoveryService } from './task-recovery/service.js';
 import { registerJsonCompression } from './json-compression.js';
 import { LoginRateLimiter, readWebPasswordHash, verifyWebPassword, webPasswordPath } from './web-password.js';
-import { isLocalOwnerRequest, issueMasterToken, parseCookieHeader, sessionTokenAllows, verifyWebToken, webAccessCookieName, webAccessCookieNameFor, webAccessSessionCookieName, type VerifiedWebToken } from './web-access.js';
+import { isLocalOwnerRequest, issueMasterToken, sessionTokenAllows, verifyWebToken, verifyWebTokenFromCookies, webAccessCookieNameFor, type VerifiedWebToken } from './web-access.js';
 
 const contentTypes: Record<string, string> = {
   '.bmp': 'image/bmp',
@@ -293,7 +293,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       const forwardedHttps = request.headers['x-forwarded-proto'] === 'https';
       const setCredentialCookie = (token: string, value: VerifiedWebToken) => {
         const maxAge = Math.max(0, Math.floor((value.expiresAt - Date.now()) / 1000));
-        reply.header('set-cookie', `${webAccessCookieNameFor(value.kind)}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${forwardedHttps ? '; Secure' : ''}`);
+        reply.header('set-cookie', `${webAccessCookieNameFor(value.kind, secret)}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${forwardedHttps ? '; Secure' : ''}`);
       };
       let claim: VerifiedWebToken | null = null;
       // 显式点开的带凭证链接优先级最高：用户点链接的意图就是「用这个凭证」，其作用域
@@ -322,8 +322,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (url.pathname.startsWith('/api/lark/agent-tools/')) return;
       // 小猫头像是公开静态图（不含业务数据）：前端 <img> 和飞书拉图都可能没有 cookie。
       if (url.pathname === larkKittenAvatarPath) return;
-      claim ??= verifyWebToken(parseCookieHeader(request.headers.cookie, webAccessCookieName), secret)
-        ?? verifyWebToken(parseCookieHeader(request.headers.cookie, webAccessSessionCookieName), secret);
+      claim ??= verifyWebTokenFromCookies(request.headers.cookie, secret);
       // 本机直连（回环源地址 + 回环 Host 头 + 非跨站发起，见 isLocalOwnerRequest）视为机器
       // 所有者，直接补发全权凭证并种下 cookie。凭证是 cookie、cookie 按源隔离，而启动时只
       // 打印其中一个主机名的带凭证链接——用户换 localhost / 127.0.0.1 / [::1] 里的任意一个
@@ -372,7 +371,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       const claim = verifyWebToken(token, secret)!;
       const maxAge = Math.max(0, Math.floor((claim.expiresAt - Date.now()) / 1000));
       const secure = request.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
-      reply.header('set-cookie', `${webAccessCookieName}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${secure}`);
+      reply.header('set-cookie', `${webAccessCookieNameFor('master', secret)}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${secure}`);
       return { ok: true };
     });
   }
