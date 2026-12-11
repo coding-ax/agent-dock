@@ -30,6 +30,7 @@ export type SettingsSectionId =
   | 'power'
   | 'app'
   | 'appearance'
+  | 'input'
   | 'tools'
   | 'llm'
   | 'engines'
@@ -299,6 +300,14 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     keywords: ['主题', '工坊', '配色', '皮肤', '颜色', '画廊', '调色板', 'zhuti', 'zhutigongfang', 'gongfang', 'peise', 'pifu', 'yanse', 'tiaoseban', 'hualang', 'zt', 'ztgf', 'ps', 'vscode', 'vsix', 'wcag', 'tokyo', 'dracula', 'matcha', 'theme', 'studio', 'palette', 'color']
   },
   {
+    id: 'editor-mode',
+    titleKey: 'settings.search.editorMode.title',
+    descriptionKey: 'settings.search.editorMode.desc',
+    category: 'general',
+    section: 'input',
+    keywords: ['纯文本', '富文本', '编辑模式', '输入框', '输入模式', '格式', '转义', '代码', 'markdown', 'chunwenben', 'fuwenben', 'bianjimoshi', 'shurukuang', 'shurumoshi', 'zhuanyi', 'daima', 'cwb', 'fwb', 'bjms', 'plain', 'rich', 'text', 'raw', 'editor', 'mode', 'composer', 'input', 'code']
+  },
+  {
     id: 'usage-dashboard',
     titleKey: 'settings.search.usage.title',
     descriptionKey: 'settings.search.usage.desc',
@@ -468,7 +477,7 @@ export const SUGGESTED_SEARCH_TAGS = getSuggestedSearchTags('zh-CN');
 const VALID_CATEGORY_IDS = new Set<string>(RAW_SETTINGS_CATEGORIES.map(c => c.id));
 
 const SECTIONS_BY_CATEGORY: Readonly<Partial<Record<SettingsCategoryId, readonly SettingsSectionId[]>>> = {
-  general: ['power', 'app', 'appearance', 'tools'],
+  general: ['power', 'app', 'appearance', 'input', 'tools'],
   'models-engines': ['llm', 'engines'],
   capabilities: ['side-chat', 'output-plugins'],
   automation: ['assistant', 'task-recovery'],
@@ -487,6 +496,8 @@ const LEGACY_KEY_MAP: Readonly<Record<string, SettingsNavigationTarget>> = {
   'version-update': { category: 'general', section: 'app' },
   appearance: { category: 'general', section: 'appearance' },
   language: { category: 'general', section: 'appearance' },
+  input: { category: 'general', section: 'input' },
+  'editor-mode': { category: 'general', section: 'input' },
   tools: { category: 'general', section: 'tools' },
   'theme-studio': { category: 'theme-studio' },
 
