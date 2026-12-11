@@ -30,6 +30,7 @@ import { NotificationService } from './notifications/service.js';
 import { BoardService } from './boards/service.js';
 import { ThemeService } from './themes/service.js';
 import { LarkAvatarService } from './lark-avatar/service.js';
+import { createLarkAvatarCardBridge } from './lark-avatar/card.js';
 import { composeSessionSystemPrompt } from './initial-system-prompt.js';
 import { ScheduleService } from './schedules/service.js';
 import { AssistantService } from './assistant/service.js';
@@ -284,6 +285,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
       workspace: config.defaultCwd,
       log: { info: message => console.info(String(message)), warn: message => console.warn(String(message)) },
       openChatLookup,
+      cardBridge: createLarkAvatarCardBridge({ config: repos.config, env, fetcher: globalThis.fetch }),
       mainSession: {
         id: () => assistant?.mainSessionId,
         resolve: async () => {

@@ -14,6 +14,8 @@ import {
   decodePushMessages,
   decodePutFileResponse,
   decodePutMessageResponse,
+  decodePutTransmitMessageRequest,
+  decodePutTransmitMessageResponse,
   decodeUploadFilePartResponse,
   encodeCompleteFileUploadRequest,
   encodeCompleteFileUploadResponse,
@@ -25,6 +27,8 @@ import {
   encodePutFileResponse,
   encodePutImageMessageRequest,
   encodePutMessageRequest,
+  encodePutTransmitMessageRequest,
+  encodePutTransmitMessageResponse,
   encodeUploadFilePartResponse
 } from './proto.js';
 
@@ -259,5 +263,81 @@ describe('Lark protocol protobuf', () => {
       .toEqual({ code: 0, cryptoToken: 'tok_1' });
     expect(decodeCompleteFileUploadResponse(encodeCompleteFileUploadResponse({ code: 2 })))
       .toEqual({ code: 2, cryptoToken: '' });
+  });
+
+  it('round-trips PutTransmitMessageRequest/Response for normal chats and topic threads and decodes chat lastMessageId / enterpriseEmail', () => {
+    const directReq = decodePutTransmitMessageRequest(encodePutTransmitMessageRequest({
+      chatId: '7246718914305097756',
+      messageId: '7246718914305097799',
+      cid: 'cid-fixed-1'
+    }));
+    expect(directReq).toEqual({
+      chatIds: ['7246718914305097756'],
+      messageId: '7246718914305097799',
+      cids: { '7246718914305097756': 'cid-fixed-1' },
+      targets: {}
+    });
+
+    const threadReq = decodePutTransmitMessageRequest(encodePutTransmitMessageRequest({
+      chatId: '7246718914305097756',
+      messageId: '7246718914305097799',
+      threadId: '7246718914305097800',
+      cid: 'cid-thread-1'
+    }));
+    expect(threadReq).toEqual({
+      chatIds: ['7246718914305097756'],
+      messageId: '7246718914305097799',
+      cids: { '7246718914305097756': 'cid-thread-1' },
+      targets: {
+        '7246718914305097756': {
+          targetType: 2,
+          threadIdsCidsMap: { '7246718914305097800': 'cid-thread-1' }
+        }
+      }
+    });
+
+    const decodedResp = decodePutTransmitMessageResponse(encodePutTransmitMessageResponse({
+      messages: { '7246718914305097756': { id: '7246718914305097901', chatId: '7246718914305097756' } },
+      threadMessages: {
+        '7246718914305097800': {
+          chatId: '7246718914305097756',
+          message: { id: '7246718914305097902' },
+          failed: false,
+          cid: 'cid-thread-1'
+        }
+      }
+    }));
+    expect(decodedResp).toEqual({
+      messages: { '7246718914305097756': { id: '7246718914305097901', chatId: '7246718914305097756' } },
+      threadMessages: {
+        '7246718914305097800': {
+          chatId: '7246718914305097756',
+          messageId: '7246718914305097902',
+          failed: false,
+          cid: 'cid-thread-1'
+        }
+      }
+    });
+
+    const chatsPayload = encode('chats.PullChatsByIdsResponse', {
+      chats: {
+        '9001': { id: '9001', name: '机器人私聊', type: 1, lastMessageId: '7900012', openChatId: 'oc_dm_1' }
+      }
+    });
+    expect(decodeChatsResponse(chatsPayload)[0]).toMatchObject({
+      id: '9001',
+      lastMessageId: '7900012',
+      openChatId: 'oc_dm_1'
+    });
+
+    const chattersPayload = encode('chatters.PullChattersByIdsResponse', {
+      chatters: {
+        '42': { id: '42', name: '张三', enterpriseEmail: 'zhangsan@corp.com' }
+      }
+    });
+    expect(decodeChattersResponse(chattersPayload)[0]).toMatchObject({
+      id: '42',
+      email: 'zhangsan@corp.com'
+    });
   });
 });

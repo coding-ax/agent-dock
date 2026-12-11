@@ -77,6 +77,8 @@ export interface LarkChatInfo {
   id: string;
   /** OpenAPI 的 oc_* chat_id；Web 端群列表不保证返回。 */
   openChatId?: string;
+  /** 会话最新一条消息的 Web 内部 ID；部分拉群响应会附带。 */
+  lastMessageId?: string;
   name: string;
   type: number;
   chatMode: number;
@@ -196,6 +198,7 @@ export const decodeChatsResponse = (payload: Buffer): LarkChatInfo[] => {
   return Object.values(response.chats ?? {}).map(chat => ({
     id: String(chat.id ?? ''),
     ...(chat.openChatId ? { openChatId: String(chat.openChatId) } : {}),
+    ...(chat.lastMessageId ? { lastMessageId: String(chat.lastMessageId) } : {}),
     name: String(chat.name ?? ''),
     type: Number(chat.type ?? 0),
     chatMode: Number(chat.chatMode ?? 0),
@@ -215,7 +218,7 @@ export const decodeChattersResponse = (payload: Buffer): LarkChatterInfo[] => {
     id: String(chatter.id ?? ''),
     name: String(chatter.name ?? chatter.enUsName ?? ''),
     avatarUrl: normalizeAvatarUrl(String(chatter.avatarUrl ?? '')) || imageUrl(chatter.avatarImage),
-    email: String(chatter.email ?? '')
+    email: String(chatter.email || chatter.enterpriseEmail || '')
   }));
 };
 
@@ -544,6 +547,110 @@ export const decodePutMessageResponse = (content: Buffer): string => {
   const response = decodeObject<{ message?: { id?: string } }>('messages.PutMessageResponse', content);
   return String(response.message?.id ?? '');
 };
+
+export interface LarkPutTransmitMessageInput {
+  chatId: string;
+  messageId: string;
+  cid?: string;
+  /** 已有话题的 Web 内部 threadId；传入时按 TOPIC_ONLY 转发到该话题内。 */
+  threadId?: string;
+}
+
+export interface LarkTransmitMessageResponse {
+  messages: Record<string, { id: string; chatId?: string; threadId?: string }>;
+  threadMessages: Record<string, { chatId: string; messageId: string; failed: boolean; cid: string }>;
+}
+
+/**
+ * x-command 51（messages.PutTransmitMessageRequest）：以当前登录用户身份原样转发消息（含交互卡片）。
+ * 飞书 Web 网关要求每个目标会话都携带 cids[chatId]（缺失时返回 400 "CIDs required"）；
+ * 转发到已有话题时需通过 targets[chatId]（targetType=TOPIC_ONLY, threadIdsCidsMap={ [threadId]: cid }）声明目标话题。
+ */
+export const encodePutTransmitMessageRequest = (input: LarkPutTransmitMessageInput): Buffer => {
+  const chatId = input.chatId.trim();
+  if (!chatId) throw new Error('飞书消息转发缺少目标 chatId');
+  const messageId = input.messageId.trim();
+  if (!messageId) throw new Error('飞书消息转发缺少源 messageId');
+  const cid = input.cid?.trim() || generateRequestCid();
+  const threadId = input.threadId?.trim();
+  const request: Record<string, unknown> = {
+    chatIds: [chatId],
+    messageId,
+    cids: { [chatId]: cid }
+  };
+  if (threadId) {
+    request.targets = {
+      [chatId]: {
+        targetType: 2, // TOPIC_ONLY
+        threadIdsCidsMap: { [threadId]: cid }
+      }
+    };
+  }
+  return encodeObject('messages.PutTransmitMessageRequest', request);
+};
+
+export const decodePutTransmitMessageRequest = (payload: Buffer): {
+  chatIds: string[];
+  messageId: string;
+  cids: Record<string, string>;
+  targets: Record<string, { targetType: number; threadIdsCidsMap: Record<string, string> }>;
+} => {
+  const decoded = decodeObject<{
+    chatIds?: string[];
+    messageId?: string;
+    cids?: Record<string, string>;
+    targets?: Record<string, { targetType?: number; threadIdsCidsMap?: Record<string, string> }>;
+  }>('messages.PutTransmitMessageRequest', payload);
+  const targets: Record<string, { targetType: number; threadIdsCidsMap: Record<string, string> }> = {};
+  for (const [chatId, target] of Object.entries(decoded.targets ?? {})) {
+    targets[chatId] = {
+      targetType: Number(target?.targetType ?? 0),
+      threadIdsCidsMap: Object.fromEntries(
+        Object.entries(target?.threadIdsCidsMap ?? {}).map(([k, v]) => [String(k), String(v)])
+      )
+    };
+  }
+  return {
+    chatIds: (decoded.chatIds ?? []).map(String),
+    messageId: String(decoded.messageId ?? ''),
+    cids: Object.fromEntries(Object.entries(decoded.cids ?? {}).map(([k, v]) => [String(k), String(v)])),
+    targets
+  };
+};
+
+export const decodePutTransmitMessageResponse = (payload: Buffer): LarkTransmitMessageResponse => {
+  if (!payload.length) return { messages: {}, threadMessages: {} };
+  const decoded = decodeObject<{
+    messages?: Record<string, { id?: string; chatId?: string; threadId?: string }>;
+    threadMessages?: Record<string, { chatId?: string; message?: { id?: string }; failed?: boolean; cid?: string }>;
+  }>('messages.PutTransmitMessageResponse', payload);
+  const messages: LarkTransmitMessageResponse['messages'] = {};
+  for (const [chatId, message] of Object.entries(decoded.messages ?? {})) {
+    messages[chatId] = {
+      id: String(message?.id ?? ''),
+      ...(message?.chatId ? { chatId: String(message.chatId) } : {}),
+      ...(message?.threadId ? { threadId: String(message.threadId) } : {})
+    };
+  }
+  const threadMessages: LarkTransmitMessageResponse['threadMessages'] = {};
+  for (const [threadId, info] of Object.entries(decoded.threadMessages ?? {})) {
+    threadMessages[threadId] = {
+      chatId: String(info?.chatId ?? ''),
+      messageId: String(info?.message?.id ?? ''),
+      failed: Boolean(info?.failed),
+      cid: String(info?.cid ?? '')
+    };
+  }
+  return { messages, threadMessages };
+};
+
+export const encodePutTransmitMessageResponse = (input: {
+  messages?: Record<string, { id: string; chatId?: string; threadId?: string }>;
+  threadMessages?: Record<string, { chatId?: string; message?: { id: string }; failed?: boolean; cid?: string }>;
+}): Buffer => encodeObject('messages.PutTransmitMessageResponse', {
+  ...(input.messages ? { messages: input.messages } : {}),
+  ...(input.threadMessages ? { threadMessages: input.threadMessages } : {})
+});
 
 export const decodePutFileResponse = (payload: Buffer): { key: string } => {
   if (!payload.length) return { key: '' };

@@ -117,6 +117,96 @@ describe('lark avatar send CLI', () => {
     expect(() => buildLarkAvatarSendInput({ chat: '900001', image: ['./a.png'], at: ['张三'] })).toThrow(/--at 需要同时提供/);
   });
 
+  it('builds interactive card requests from --card, --card-file (including stdin -) and --staged-message-id', () => {
+    const cardJson = JSON.stringify({
+      schema: '2.0',
+      body: { elements: [{ tag: 'markdown', content: '**发布完成**' }] }
+    });
+    expect(buildLarkAvatarSendInput({
+      chat: 'Project Updates',
+      card: cardJson,
+      idempotencyKey: 'rel-100',
+      bot: 'cli_bot_1',
+      match: 'exact'
+    })).toEqual({
+      chat: 'Project Updates',
+      card: {
+        schema: '2.0',
+        body: { elements: [{ tag: 'markdown', content: '**发布完成**' }] }
+      },
+      idempotencyKey: 'rel-100',
+      bot: 'cli_bot_1',
+      match: 'exact'
+    });
+
+    const readFile = vi.fn(() => cardJson);
+    expect(buildLarkAvatarSendInput({
+      chat: 'oc_1',
+      cardFile: '-',
+      replyTo: '7900555',
+      inThread: true
+    }, readFile)).toEqual({
+      chat: 'oc_1',
+      card: {
+        schema: '2.0',
+        body: { elements: [{ tag: 'markdown', content: '**发布完成**' }] }
+      },
+      replyTo: '7900555',
+      inThread: true
+    });
+    expect(readFile).toHaveBeenCalledWith('-');
+
+    expect(buildLarkAvatarSendInput({
+      chat: '900001',
+      stagedMessageId: '7900101',
+      idempotencyKey: 'retry-1'
+    })).toEqual({
+      chat: '900001',
+      stagedMessageId: '7900101',
+      idempotencyKey: 'retry-1'
+    });
+  });
+
+  it('rejects incompatible card flag combinations and invalid card JSON loudly', () => {
+    const validCard = '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"ok"}]}}';
+    expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, cardFile: './card.json' })).toThrow(/只能用一个/);
+    expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, text: 'hello' })).toThrow(/不能与/);
+    expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, image: ['./a.png'] })).toThrow(/不能与/);
+    expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, file: ['./a.pdf'] })).toThrow(/不能与/);
+    expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, at: ['张三'] })).toThrow(/不支持 --at/);
+    expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, replyTo: 'om_1' })).toThrow(/不支持引用回复/);
+    expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, inThread: true })).toThrow(/需要同时提供 --reply-to/);
+    expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', text: 'hi', bot: 'cli_1' })).toThrow(/仅支持在发送交互卡片/);
+    expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: '{broken' })).toThrow(/语法无效/);
+    expect(() => buildLarkAvatarSendInput({
+      chat: 'oc_1',
+      card: '{"schema":"2.0","config":{"enable_forward":false},"body":{"elements":[{"tag":"markdown","content":"x"}]}}'
+    })).toThrow(/enable_forward/);
+  });
+
+  it('formats card send results with staged message metadata and callback guidance', () => {
+    expect(formatLarkAvatarSendResult({
+      messageId: '7400001',
+      chatId: '900001',
+      rootId: '7900777',
+      stagedMessageId: '7900101',
+      card: {
+        delivery: 'bridge_forward',
+        stagedMessageId: '7900101',
+        botName: '发布助手',
+        reusedStaged: true,
+        idempotentReplay: false,
+        hasInteractiveCallbacks: true
+      }
+    })).toBe(
+      '已发送 7400001\n'
+      + '群：900001\n'
+      + '话题：7900777\n'
+      + '卡片暂存：7900101（复用已暂存，桥接机器人=发布助手）\n'
+      + '提示：卡片含交互回调/表单组件，按钮回调仍需由原机器人服务端处理；URL 跳转按钮开箱即用。\n'
+    );
+  });
+
   it('builds fake reaction input and validates the operator type', () => {
     expect(buildLarkAvatarReactionInput({
       message: ' om_fake ',

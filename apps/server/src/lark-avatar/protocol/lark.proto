@@ -98,6 +98,7 @@ message entities {
     enum ChatMode { UNKNOWN_CHAT_MODE = 0; DEFAULT = 1; THREAD = 2; THREAD_V2 = 3; }
     string id = 1;
     Type type = 2;
+    string lastMessageId = 3;
     string name = 4;
     Image avatar = 5;
     int32 memberCount = 12;
@@ -114,6 +115,7 @@ message entities {
     string enUsName = 14;
     string email = 25;
     Image avatarImage = 29;
+    string enterpriseEmail = 35;
   }
   message FeedCard {
     string id = 1;
@@ -217,6 +219,36 @@ message messages {
     }
   }
   message PutMessageResponse { entities.Message message = 1; }
+  // 对应 x-command: 51（消息原样转发，支持卡片、文件、话题目标等）。
+  enum ForwardTargetType {
+    UNKNOWN_FORWARD_TARGET_TYPE = 0;
+    CHAT_ONLY = 1;
+    TOPIC_ONLY = 2;
+    CHAT_AND_TOPIC = 3;
+  }
+  message ForwardTarget {
+    ForwardTargetType targetType = 1;
+    map<string, string> threadIdsCidsMap = 2;
+  }
+  message ForwardResponseInfo {
+    string chatId = 1;
+    entities.Message message = 2;
+    entities.FeedCard feedCard = 3;
+    bool failed = 4;
+    string cid = 5;
+  }
+  message PutTransmitMessageRequest {
+    repeated string chatIds = 1;
+    string messageId = 2;
+    map<string, string> cids = 3;
+    int32 version = 4;
+    map<string, ForwardTarget> targets = 6;
+  }
+  message PutTransmitMessageResponse {
+    map<string, entities.Message> messages = 1;
+    map<string, entities.FeedCard> feedCards = 2;
+    map<string, ForwardResponseInfo> threadMessages = 3;
+  }
 }
 
 // 对应 internal-api-lark-file.{domain} 网页端媒体上传协议：

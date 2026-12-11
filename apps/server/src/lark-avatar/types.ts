@@ -230,3 +230,24 @@ export interface LarkAvatarReactionTrigger {
   createdAt: string;
   updatedAt: string;
 }
+
+export const cardSendStates = ['staged', 'forwarded', 'failed'] as const;
+export type LarkAvatarCardSendState = (typeof cardSendStates)[number];
+
+/** 交互卡片桥接发送账本：用于幂等重试与失败恢复（只存 ID/哈希/状态，绝不存密钥或 Cookie）。 */
+export interface LarkAvatarCardSendRecord {
+  idempotencyKey: string;
+  cardHash: string;
+  targetChatId: string;
+  targetThreadId?: string;
+  state: LarkAvatarCardSendState;
+  botAppId?: string;
+  botName?: string;
+  stagedOpenMessageId?: string;
+  stagedWebMessageId?: string;
+  stagedChatId?: string;
+  forwardedMessageId?: string;
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}

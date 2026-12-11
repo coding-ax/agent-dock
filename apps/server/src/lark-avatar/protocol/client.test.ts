@@ -10,11 +10,13 @@ import {
   decodeCreateFileUploadRequest,
   decodePacket,
   decodePutReactionRequest,
+  decodePutTransmitMessageRequest,
   encodeCompleteFileUploadResponse,
   encodeCreateFileUploadResponse,
   encodePacket,
   encodePutFileResponse,
   encodePutReactionResponse,
+  encodePutTransmitMessageResponse,
   encodeUploadFilePartResponse
 } from './proto.js';
 
@@ -362,6 +364,84 @@ describe('LarkProtocolClient websocket auth', () => {
       rootId: '555',
       isReplyInThread: true,
       content: { fileKey: 'file_v3_1', fileName: 'report.pdf', fileSize: '2048', fileMime: 'application/pdf' }
+    });
+  });
+
+  it('forwards messages via CMD_PUT_TRANSMIT_MESSAGE (51) for chats and threads and rejects failed/empty responses', async () => {
+    const credentials: LarkAvatarCredentials = {
+      region: 'feishu',
+      cookies: { session: 'session-1' },
+      savedAt: 0,
+      deviceId: 'local-device',
+      appKey: 'app-key',
+      userId: 'user-1',
+      csrfToken: 'csrf',
+      webAppId: '161471'
+    };
+    const captured: Array<{ cmd: number; req: ReturnType<typeof decodePutTransmitMessageRequest> }> = [];
+    const responses = [
+      encodePutTransmitMessageResponse({ messages: { '900001': { id: '7400001', chatId: '900001' } } }),
+      encodePutTransmitMessageResponse({
+        threadMessages: {
+          '7900777': { chatId: '900001', message: { id: '7400002' }, failed: false, cid: 'cid-thread' }
+        }
+      }),
+      encodePutTransmitMessageResponse({
+        threadMessages: {
+          '7900777': { chatId: '900001', message: { id: '' }, failed: true, cid: 'cid-fail' }
+        }
+      }),
+      encodePutTransmitMessageResponse({ messages: { '900001': { id: '-1' } } })
+    ];
+    const fetcher = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const packet = decodePacket(Buffer.from(init?.body as Uint8Array));
+      captured.push({ cmd: Number(packet.cmd), req: decodePutTransmitMessageRequest(packet.payload!) });
+      return new Response(encodePacket({ payloadType: 1, cmd: 51, payload: responses.shift()! }), { status: 200 });
+    }) as unknown as typeof fetch;
+
+    const client = new LarkProtocolClient({ credentials, fetcher });
+    await expect(client.forwardMessage({
+      chatId: '900001',
+      messageId: '7300009',
+      cid: 'cid-direct'
+    })).resolves.toEqual({ messageId: '7400001' });
+
+    await expect(client.forwardMessage({
+      chatId: '900001',
+      messageId: '7300009',
+      threadId: '7900777',
+      cid: 'cid-thread'
+    })).resolves.toEqual({ messageId: '7400002', threadId: '7900777' });
+
+    await expect(client.forwardMessage({
+      chatId: '900001',
+      messageId: '7300009',
+      threadId: '7900777',
+      cid: 'cid-fail'
+    })).rejects.toMatchObject({ code: 'LARK_FORWARD_REJECTED' });
+
+    await expect(client.forwardMessage({
+      chatId: '900001',
+      messageId: '7300009'
+    })).rejects.toMatchObject({ code: 'LARK_FORWARD_REJECTED' });
+
+    expect(captured.every(item => item.cmd === 51)).toBe(true);
+    expect(captured[0]!.req).toEqual({
+      chatIds: ['900001'],
+      messageId: '7300009',
+      cids: { '900001': 'cid-direct' },
+      targets: {}
+    });
+    expect(captured[1]!.req).toEqual({
+      chatIds: ['900001'],
+      messageId: '7300009',
+      cids: { '900001': 'cid-thread' },
+      targets: {
+        '900001': {
+          targetType: 2,
+          threadIdsCidsMap: { '7900777': 'cid-thread' }
+        }
+      }
     });
   });
 });

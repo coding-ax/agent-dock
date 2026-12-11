@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import Fastify from 'fastify';
 import { registerLarkAvatarRoutes } from './routes.js';
+import { LarkAvatarCardError, type LarkAvatarCardBridge } from './card.js';
 import { LarkAvatarService } from './service.js';
 import { LarkAvatarStore } from './store.js';
 import { LarkProtocolError, type LarkAvailableChat, type LarkProtocolClientLike } from './protocol/client.js';
@@ -54,12 +55,14 @@ const makeClient = (input: {
   }>;
   nonNumericChatAlias?: string;
   uploadError?: Error;
+  forwardError?: Error;
 } = {}) => {
   const sent: Array<Parameters<LarkProtocolClientLike['sendText']>[0]> = [];
   const uploadedImages: Array<{ fileName: string; mimeType: string; size: number }> = [];
   const uploadedFiles: Array<{ fileName: string; mimeType: string; size: number }> = [];
   const sentImages: Array<Parameters<NonNullable<LarkProtocolClientLike['sendImage']>>[0]> = [];
   const sentFiles: Array<Parameters<NonNullable<LarkProtocolClientLike['sendFile']>>[0]> = [];
+  const forwarded: Array<Parameters<NonNullable<LarkProtocolClientLike['forwardMessage']>>[0]> = [];
   const client: LarkProtocolClientLike = {
     start(handlers) { handlers.onStatus({ state: 'connected' }); },
     stop() {},
@@ -91,6 +94,19 @@ const makeClient = (input: {
       sentFiles.push(body);
       return { messageId: `om_file_${sentFiles.length}` };
     },
+    async forwardMessage(body) {
+      if (input.forwardError) throw input.forwardError;
+      forwarded.push(body);
+      return {
+        messageId: `om_card_${forwarded.length}`,
+        ...(body.threadId ? { threadId: body.threadId } : {})
+      };
+    },
+    async messagesByIds(ids) {
+      return (input.history ?? [])
+        .filter(item => ids.includes(item.messageId))
+        .map(item => ({ ...item, cid: '', atUserIds: [], atMe: false }));
+    },
     async lookup(chatIds, userIds) {
       return {
         chats: new Map(chatIds.map(id => {
@@ -119,12 +135,17 @@ const makeClient = (input: {
         .map(item => ({ ...item, cid: '', atUserIds: [], atMe: false }));
     }
   };
-  return { client, sent, uploadedImages, uploadedFiles, sentImages, sentFiles };
+  return { client, sent, uploadedImages, uploadedFiles, sentImages, sentFiles, forwarded };
 };
 
 const buildApp = async (
   client: LarkProtocolClientLike = makeClient().client,
-  options: { allowReactionTest?: boolean; mediaLimits?: { imageBytes?: number; audioBytes?: number; fileBytes?: number } } = {}
+  options: {
+    allowReactionTest?: boolean;
+    allowMessageTest?: boolean;
+    mediaLimits?: { imageBytes?: number; audioBytes?: number; fileBytes?: number };
+    cardBridge?: LarkAvatarCardBridge;
+  } = {}
 ) => {
   const store = new LarkAvatarStore(':memory:');
   stores.push(store);
@@ -139,7 +160,9 @@ const buildApp = async (
     clock: () => new Date('2026-01-01T00:00:00.000Z'),
     fetcher: fetcher as unknown as typeof fetch,
     clientFactory: () => client,
-    ...(options.mediaLimits ? { mediaLimits: options.mediaLimits } : {})
+    ...(options.mediaLimits ? { mediaLimits: options.mediaLimits } : {}),
+    ...(options.cardBridge ? { cardBridge: options.cardBridge } : {}),
+    cardStageLookup: { maxAttempts: 2, initialDelayMs: 0, maxDelayMs: 0 }
   });
   const app = Fastify({ logger: false });
   registerLarkAvatarRoutes(app, service, options);
@@ -651,6 +674,192 @@ describe('Lark avatar routes', () => {
       expect(uploadRejected.statusCode).toBe(401);
       expect(uploadRejected.json().error.code).toBe('LARK_MEDIA_UPLOAD_AUTH');
       expect(authBroken.sent).toHaveLength(0);
+    });
+
+    it('sends interactive cards via bridge-and-forward, validates card payloads/flags and returns structured recovery metadata on failure', async () => {
+      const cardV2 = {
+        schema: '2.0',
+        header: { title: { tag: 'plain_text', content: '周报汇总' }, template: 'blue' },
+        body: { elements: [{ tag: 'markdown', content: '**全部验收通过**' }] }
+      };
+      const fake = makeClient({
+        chats: [{
+          id: '900001',
+          openChatId: 'oc_group',
+          name: '发布群',
+          type: 2,
+          chatMode: 1,
+          userCount: 5,
+          memberCount: 5,
+          lastMessagePosition: 10,
+          avatarUrl: '',
+          updateTime: Date.now()
+        }],
+        history: [{
+          messageId: '7900555',
+          chatId: '900001',
+          fromId: '42',
+          type: 4,
+          chatType: 2,
+          content: '话题消息',
+          createTime: 1_767_225_600,
+          position: 3,
+          rootId: '7900555',
+          parentId: '',
+          threadId: '7900777',
+          raw: {}
+        }]
+      });
+      const okBridge: LarkAvatarCardBridge = {
+        async verifyIdentity() {
+          return {
+            bot: { appId: 'cli_bridge', name: '桥接机器人', botOpenId: 'ou_bot' },
+            targetUser: { receiveId: 'ou_self', receiveIdType: 'open_id', openId: 'ou_self', source: 'allowed_user' },
+            matchedBy: 'email'
+          };
+        },
+        async stageCard({ verified }) {
+          return {
+            openMessageId: 'om_route_staged_1',
+            openChatId: 'oc_dm_self',
+            webMessageId: '7900101',
+            bot: verified.bot,
+            targetUser: verified.targetUser
+          };
+        }
+      };
+
+      const { app } = await buildApp(fake.client, { cardBridge: okBridge });
+      await login(app);
+
+      // 1) 正常发送 Card JSON 2.0
+      const sent = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '发布群', card: cardV2, idempotencyKey: 'route-key-1' }
+      });
+      expect(sent.statusCode).toBe(200);
+      expect(sent.json()).toMatchObject({
+        ok: true,
+        messageId: 'om_card_1',
+        stagedMessageId: '7900101',
+        chatId: '900001',
+        rootId: null,
+        card: {
+          delivery: 'bridge_forward',
+          schema: '2.0',
+          stagedMessageId: '7900101',
+          stagedOpenMessageId: 'om_route_staged_1',
+          botAppId: 'cli_bridge',
+          reusedStaged: false,
+          idempotentReplay: false
+        }
+      });
+
+      // 2) 转发到已有话题
+      const topicSent = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '发布群', card: cardV2, replyTo: '7900555', inThread: true }
+      });
+      expect(topicSent.statusCode).toBe(200);
+      expect(topicSent.json()).toMatchObject({
+        ok: true,
+        messageId: 'om_card_2',
+        rootId: '7900777',
+        card: { threadId: '7900777' }
+      });
+      expect(fake.forwarded[1]).toMatchObject({ chatId: '900001', messageId: '7900101', threadId: '7900777' });
+
+      // 3) 非法卡片/不兼容参数 -> 400
+      const badFormat = await app.inject({ method: 'POST', url: '/api/lark-avatar/send', payload: { chat: '900001', card: 'not-object' } });
+      expect(badFormat.statusCode).toBe(400);
+      expect(badFormat.json().error.code).toBe('CARD_INVALID_FORMAT');
+
+      const forwardDisabled = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', card: { ...cardV2, config: { enable_forward: false } } }
+      });
+      expect(forwardDisabled.statusCode).toBe(400);
+      expect(forwardDisabled.json().error.code).toBe('CARD_FORWARD_DISABLED');
+
+      const mixedWithText = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', card: cardV2, text: 'conflict' }
+      });
+      expect(mixedWithText.statusCode).toBe(400);
+      expect(mixedWithText.json().error.code).toBe('CARD_INCOMPATIBLE_OPTIONS');
+
+      const quoteUnsupported = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', card: cardV2, replyTo: '7900555' }
+      });
+      expect(quoteUnsupported.statusCode).toBe(400);
+      expect(quoteUnsupported.json().error.code).toBe('CARD_QUOTE_REPLY_UNSUPPORTED');
+
+      // 4) 未配置桥接机器人 -> 409
+      const unconfigured = await buildApp(makeClient().client);
+      await login(unconfigured.app);
+      const noBot = await unconfigured.app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', card: cardV2 }
+      });
+      expect(noBot.statusCode).toBe(409);
+      expect(noBot.json().error.code).toBe('CARD_BRIDGE_NOT_CONFIGURED');
+
+      // 5) 身份不一致 -> 409
+      const mismatch = await buildApp(makeClient().client, {
+        cardBridge: {
+          async verifyIdentity() { throw new LarkAvatarCardError('CARD_IDENTITY_MISMATCH', '身份不一致'); },
+          async stageCard() { throw new Error('must not stage'); }
+        }
+      });
+      await login(mismatch.app);
+      const mismatchResp = await mismatch.app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', card: cardV2 }
+      });
+      expect(mismatchResp.statusCode).toBe(409);
+      expect(mismatchResp.json().error.code).toBe('CARD_IDENTITY_MISMATCH');
+
+      // 6) 转发失败返回结构化 stagedMessageId，且可由沙箱 message-test 演练重试恢复
+      const sandbox = await buildApp(makeClient().client, { allowMessageTest: true });
+      const attach = await sandbox.app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/message-test',
+        payload: { attachOnly: true, cardBridgeMode: 'forward_fail_once' }
+      });
+      expect(attach.statusCode).toBe(200);
+
+      const firstTry = await sandbox.app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '沙箱群', card: cardV2, idempotencyKey: 'sandbox-retry-1' }
+      });
+      expect(firstTry.statusCode).toBe(502);
+      expect(firstTry.json().error).toMatchObject({
+        code: 'CARD_FORWARD_FAILED',
+        stagedMessageId: '7900101',
+        stagedOpenMessageId: 'om_sandbox_staged_1',
+        idempotencyKey: 'sandbox-retry-1'
+      });
+
+      const secondTry = await sandbox.app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '沙箱群', card: cardV2, idempotencyKey: 'sandbox-retry-1' }
+      });
+      expect(secondTry.statusCode).toBe(200);
+      expect(secondTry.json()).toMatchObject({
+        ok: true,
+        stagedMessageId: '7900101',
+        card: { reusedStaged: true, idempotentReplay: false }
+      });
     });
   });
 

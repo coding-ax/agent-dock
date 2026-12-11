@@ -395,6 +395,79 @@ export class LarkAvatarIdResolver {
   }
 
   /**
+   * 为卡片话题转发解析目标消息所属的已有 Web `threadId`。
+   * `PutTransmitMessageRequest` 只能转发到已有话题（`threadIdsCidsMap`），无法对普通消息新建话题或引用回复；
+   * 当目标消息不属于任何已有话题时返回 `undefined`，交由上层报明确错误而不是静默发到主会话。
+   */
+  async resolveThreadId(chat: ResolvedLarkChat, target: string): Promise<string | undefined> {
+    const client = this.requireClient();
+    const raw = target.trim();
+    if (!raw) throw new LarkAvatarResolutionError('INVALID_INPUT', '话题目标不能为空');
+    if (raw.startsWith('omt_')) {
+      throw new LarkAvatarResolutionError(
+        'INVALID_INPUT',
+        `暂不支持直接传 OpenAPI 话题 ID（${raw}）转发卡片`,
+        { hint: '请改传该话题内的消息 ID（数字或 om_*）或消息关键字。' }
+      );
+    }
+
+    if (numericIdPattern.test(raw) || messageIdPattern.test(raw)) {
+      if (client.messagesByIds) {
+        let messages: LarkIncomingMessage[] = [];
+        try {
+          messages = await client.messagesByIds([raw]);
+        } catch (error) {
+          if (messageIdPattern.test(raw)) throw error;
+        }
+        const message = messages.find(item => item.messageId === raw)
+          ?? (messages.length === 1 ? messages[0] : undefined);
+        if (message) {
+          if (!sameChatId(message.chatId, chat.webChatId)) {
+            throw new LarkAvatarResolutionError('ROOT_NOT_IN_CHAT', `消息 ${raw} 不在群「${chat.name || chat.webChatId}」里`, {
+              hint: '请指定该消息所在的群，或改用数字 chatId 对应的会话。'
+            });
+          }
+          return message.threadId || undefined;
+        }
+      }
+      if (client.history) {
+        const messages = await this.recentMessages(chat);
+        const byThread = messages.find(item => item.threadId === raw);
+        if (byThread) return raw;
+        const byMessage = messages.find(item => item.messageId === raw);
+        if (byMessage) return byMessage.threadId || undefined;
+      }
+      if (messageIdPattern.test(raw)) {
+        if (!client.messagesByIds) throw apiUnavailable('按消息 ID 取消息');
+        throw new LarkAvatarResolutionError('ROOT_NOT_FOUND', `找不到消息 ${raw}`, {
+          hint: '确认消息 ID 属于当前登录账号可见的会话；外部 OpenAPI 消息 ID 不一定是 Web 网关消息 ID。'
+        });
+      }
+      return undefined;
+    }
+
+    const search = await this.searchMessages(chat, raw);
+    if (!search.candidates.length) {
+      throw new LarkAvatarResolutionError('ROOT_NOT_FOUND', `在群「${chat.name || chat.webChatId}」最近消息里找不到关键字「${raw}」`, {
+        hint: `只扫描最近 ${this.maxScanMessages} 条消息；可以改用话题内消息 ID。`
+      });
+    }
+    if (search.candidates.length > 1) {
+      throw new LarkAvatarResolutionError('ROOT_AMBIGUOUS', `关键字「${raw}」匹配到 ${search.candidates.length} 条消息`, {
+        hint: '请从候选中挑一条更精确的关键字，或直接传消息 ID。',
+        candidates: search.candidates
+      });
+    }
+    const match = search.candidates[0]!;
+    const messages = await this.recentMessages(chat);
+    const message = messages.find(item => item.messageId === match.messageId);
+    if (!message) {
+      throw new LarkAvatarResolutionError('ROOT_NOT_FOUND', `消息 ${match.messageId} 在最近消息缓存里已失效`);
+    }
+    return message.threadId || undefined;
+  }
+
+  /**
    * Web 消息的 rootId 有两种历史形态：内部十进制 id 和 om_* 消息 id。
    * 十进制统一规范化成字符串；om_* 原样保留，交给 PutMessageRequest 的 string 字段。
    */

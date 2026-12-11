@@ -209,6 +209,43 @@ describe('AgentDock CLI', () => {
     }));
   });
 
+  it('parses lark avatar send interactive card options (--card, --card-file, --staged-message-id, --idempotency-key, --bot)', async () => {
+    const larkAvatarSend = vi.fn();
+    await createCliProgram('0.3.46', { larkAvatarSend }).parseAsync([
+      'node', 'agent-dock', 'lark', 'avatar', 'send',
+      '--chat', 'Project Updates',
+      '--card-file', './summary-card.json',
+      '--idempotency-key', 'rel-2026-12-11',
+      '--bot', 'cli_bot_1',
+      '--match', 'exact',
+      '--json'
+    ]);
+    expect(larkAvatarSend).toHaveBeenLastCalledWith(expect.objectContaining({
+      chat: 'Project Updates',
+      cardFile: './summary-card.json',
+      idempotencyKey: 'rel-2026-12-11',
+      bot: 'cli_bot_1',
+      match: 'exact',
+      json: true
+    }));
+
+    await createCliProgram('0.3.46', { larkAvatarSend }).parseAsync([
+      'node', 'agent-dock', 'lark', 'avatar', 'send',
+      '--chat', 'oc_xxx',
+      '--staged-message-id', '7900101',
+      '--reply-to', '7900555',
+      '--in-thread',
+      '--json'
+    ]);
+    expect(larkAvatarSend).toHaveBeenLastCalledWith(expect.objectContaining({
+      chat: 'oc_xxx',
+      stagedMessageId: '7900101',
+      replyTo: '7900555',
+      inThread: true,
+      json: true
+    }));
+  });
+
   it('parses Agent group discovery, incremental reads, sends, and waits', async () => {
     const groupPeers = vi.fn(); const groupMembers = vi.fn(); const groupMessages = vi.fn(); const groupSend = vi.fn(); const groupWait = vi.fn();
     await createCliProgram('0.0.6', { groupPeers }).parseAsync(['node', 'agent-dock', 'group', 'peers']);

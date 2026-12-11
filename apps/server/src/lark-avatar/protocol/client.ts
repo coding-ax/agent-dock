@@ -19,6 +19,7 @@ import {
   decodePutFileResponse,
   decodePutMessageResponse,
   decodePutReactionResponse,
+  decodePutTransmitMessageResponse,
   decodeUploadFilePartResponse,
   encodeAckPacket,
   encodeCompleteFileUploadRequest,
@@ -35,6 +36,7 @@ import {
   encodePutImageMessageRequest,
   encodePutMessageRequest,
   encodePutReactionRequest,
+  encodePutTransmitMessageRequest,
   type LarkMention,
   type LarkChatInfo,
   type LarkChatterInfo,
@@ -105,6 +107,12 @@ export interface LarkProtocolClientLike {
     quote?: boolean;
     threadChat?: boolean;
   }): Promise<{ messageId: string }>;
+  forwardMessage?(input: {
+    chatId: string;
+    messageId: string;
+    threadId?: string;
+    cid?: string;
+  }): Promise<{ messageId: string; threadId?: string }>;
   react?(messageId: string, type: string): Promise<{ count: number } | void>;
   lookup?(chatIds: string[], userIds: string[]): Promise<LarkProtocolLookup>;
   messagesByIds?(messageIds: string[]): Promise<LarkIncomingMessage[]>;
@@ -127,6 +135,8 @@ const CMD_PULL_MESSAGES = 8;
 const CMD_PULL_MESSAGES_BY_POSITIONS = 43;
 const CMD_PULL_CHATS = 64;
 const CMD_PULL_CHATTERS = 46;
+/** 飞书 Web 端 messages.PutTransmitMessageRequest 的真实 command（原样转发消息，含卡片）。 */
+const CMD_PUT_TRANSMIT_MESSAGE = 51;
 const CMD_PULL_FEED = 1000;
 const CMD_PUSH_BATCH_COPY = 134;
 const CMD_PUSH_SID = 6000;
@@ -599,6 +609,57 @@ export class LarkProtocolClient implements LarkProtocolClientLike {
       throw new LarkProtocolError('LARK_SEND_REJECTED', '飞书网关没有返回有效文件消息 ID，文件可能未发出');
     }
     return { messageId };
+  }
+
+  async forwardMessage(input: {
+    chatId: string;
+    messageId: string;
+    threadId?: string;
+    cid?: string;
+  }): Promise<{ messageId: string; threadId?: string }> {
+    const chatId = input.chatId.trim();
+    const sourceMessageId = input.messageId.trim();
+    const threadId = input.threadId?.trim();
+    if (!chatId || !sourceMessageId) {
+      throw new LarkProtocolError('LARK_FORWARD_INVALID_INPUT', '转发消息需要有效的目标 chatId 和源 messageId');
+    }
+    const payload = encodePutTransmitMessageRequest({
+      chatId,
+      messageId: sourceMessageId,
+      ...(threadId ? { threadId } : {}),
+      ...(input.cid?.trim() ? { cid: input.cid.trim() } : {})
+    });
+    const content = await this.gatewayRequest(CMD_PUT_TRANSMIT_MESSAGE, payload);
+    const decoded = decodePutTransmitMessageResponse(content);
+
+    if (threadId) {
+      const directThread = decoded.threadMessages[threadId]
+        ?? Object.values(decoded.threadMessages).find(info => !info.chatId || info.chatId === chatId)
+        ?? Object.values(decoded.threadMessages)[0];
+      if (directThread) {
+        if (directThread.failed) {
+          throw new LarkProtocolError('LARK_FORWARD_REJECTED', '飞书网关拒绝将卡片转发到目标话题，卡片未发出');
+        }
+        if (directThread.messageId && !directThread.messageId.startsWith('-')) {
+          return { messageId: directThread.messageId, threadId };
+        }
+      }
+      const fallbackMsg = decoded.messages[chatId] ?? Object.values(decoded.messages)[0];
+      if (fallbackMsg?.id && !fallbackMsg.id.startsWith('-') && fallbackMsg.threadId === threadId) {
+        return { messageId: fallbackMsg.id, threadId };
+      }
+      throw new LarkProtocolError('LARK_FORWARD_REJECTED', '飞书网关没有返回有效的话题转发消息 ID，卡片可能未发出');
+    }
+
+    const direct = decoded.messages[chatId] ?? Object.values(decoded.messages)[0];
+    if (direct?.id && !direct.id.startsWith('-')) {
+      return { messageId: direct.id };
+    }
+    const threadFallback = Object.values(decoded.threadMessages).find(info => !info.failed && info.messageId && !info.messageId.startsWith('-'));
+    if (threadFallback) {
+      return { messageId: threadFallback.messageId };
+    }
+    throw new LarkProtocolError('LARK_FORWARD_REJECTED', '飞书网关没有返回有效的转发消息 ID，卡片可能未发出');
   }
 
   private async fileHostPost(

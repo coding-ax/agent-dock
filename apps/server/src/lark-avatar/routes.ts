@@ -2,6 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { RuntimeError } from '@agent-dock/agent-dock-shared';
 import { LarkAvatarService, type LarkReactionPort } from './service.js';
 import { LarkAvatarResolutionError, larkAvatarResolutionHttpStatus, type LarkChatMatchMode } from './id-resolution.js';
+import { LarkAvatarCardError, type LarkAvatarCardBridge } from './card.js';
 import { LarkAvatarMediaError } from './media.js';
 import type { LarkAvatarReplyForwardMode, LarkRegionName } from './types.js';
 import type { LarkReactionRoute } from './reaction-trigger.js';
@@ -39,10 +40,19 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
         }
       });
     }
+    if (error instanceof LarkAvatarCardError) {
+      const body = error.toJSON();
+      return reply.code(error.statusCode).send({
+        error: {
+          ...body,
+          message: error.hint && error.hint !== error.message ? `${error.message}（${error.hint}）` : error.message
+        }
+      });
+    }
     if (error instanceof LarkProtocolError) {
       const status = error.code === 'LARK_MEDIA_UPLOAD_AUTH' || error.code === 'LARK_TICKET_FAILED'
         ? 401
-        : error.code === 'LARK_MEDIA_UPLOAD_INVALID_INPUT'
+        : error.code === 'LARK_MEDIA_UPLOAD_INVALID_INPUT' || error.code === 'LARK_FORWARD_INVALID_INPUT'
           ? 400
           : 502;
       return reply.code(status).send({ error: { code: error.code, message: error.message } });
@@ -85,6 +95,10 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
       text?: string;
       images?: string[];
       files?: string[];
+      card?: unknown;
+      stagedMessageId?: string;
+      idempotencyKey?: string;
+      bot?: string;
       cwd?: string;
       replyTo?: string;
       inThread?: boolean;
@@ -106,14 +120,28 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
       if (body.files !== undefined && (!Array.isArray(body.files) || body.files.some(item => typeof item !== 'string'))) {
         throw new RuntimeError('INVALID_INPUT', 'files 必须是字符串数组', 400);
       }
+      if (body.card !== undefined && (!body.card || typeof body.card !== 'object' || Array.isArray(body.card))) {
+        throw new LarkAvatarCardError('CARD_INVALID_FORMAT', 'card 必须是飞书交互卡片 JSON 对象');
+      }
+      if (body.stagedMessageId !== undefined && (typeof body.stagedMessageId !== 'string' || !body.stagedMessageId.trim())) {
+        throw new RuntimeError('INVALID_INPUT', 'stagedMessageId 必须是非空字符串', 400);
+      }
+      if (body.idempotencyKey !== undefined && typeof body.idempotencyKey !== 'string') {
+        throw new RuntimeError('INVALID_INPUT', 'idempotencyKey 必须是字符串', 400);
+      }
+      if (body.bot !== undefined && typeof body.bot !== 'string') {
+        throw new RuntimeError('INVALID_INPUT', 'bot 必须是字符串', 400);
+      }
       if (body.cwd !== undefined && typeof body.cwd !== 'string') {
         throw new RuntimeError('INVALID_INPUT', 'cwd 必须是字符串', 400);
       }
       const hasText = typeof body.text === 'string' && Boolean(body.text.trim());
       const hasImages = Array.isArray(body.images) && body.images.length > 0;
       const hasFiles = Array.isArray(body.files) && body.files.length > 0;
-      if (!hasText && !hasImages && !hasFiles) {
-        throw new RuntimeError('INVALID_INPUT', 'text、images 或 files 至少需要提供一个', 400);
+      const hasCard = body.card !== undefined;
+      const hasStagedMessageId = typeof body.stagedMessageId === 'string' && Boolean(body.stagedMessageId.trim());
+      if (!hasText && !hasImages && !hasFiles && !hasCard && !hasStagedMessageId) {
+        throw new RuntimeError('INVALID_INPUT', 'text、images、files、card 或 stagedMessageId 至少需要提供一个', 400);
       }
       if (body.replyTo !== undefined && typeof body.replyTo !== 'string') {
         throw new RuntimeError('INVALID_INPUT', 'replyTo 必须是字符串', 400);
@@ -132,6 +160,10 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
         ...(body.text !== undefined ? { text: body.text } : {}),
         ...(body.images?.length ? { images: body.images } : {}),
         ...(body.files?.length ? { files: body.files } : {}),
+        ...(hasCard ? { card: body.card as Record<string, unknown> } : {}),
+        ...(hasStagedMessageId ? { stagedMessageId: body.stagedMessageId!.trim() } : {}),
+        ...(body.idempotencyKey !== undefined ? { idempotencyKey: body.idempotencyKey } : {}),
+        ...(body.bot?.trim() ? { bot: body.bot.trim() } : {}),
         ...(body.cwd?.trim() ? { cwd: body.cwd.trim() } : {}),
         ...(body.replyTo ? { replyTo: body.replyTo } : {}),
         ...(body.inThread === true ? { inThread: true } : {}),
@@ -252,7 +284,9 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
       atUserIds?: string[];
       testSelfId?: string;
       testSelfName?: string;
+      testSelfEmail?: string;
       attachOnly?: boolean;
+      cardBridgeMode?: 'ok' | 'mismatch' | 'unconfigured' | 'forward_fail_once';
     };
   }>('/api/lark-avatar/message-test', async (request, reply) => {
     if (!options.allowMessageTest) {
@@ -261,9 +295,12 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
     const body = request.body ?? {};
     const selfId = body.testSelfId?.trim() || 'sandbox_self';
     const selfName = body.testSelfName?.trim() || '沙箱本人';
+    const selfEmail = body.testSelfEmail?.trim() || 'sandbox@example.com';
     const sent: Array<{ chatId: string; text: string }> = [];
     let imageSeq = 0;
     let fileSeq = 0;
+    let forwardAttempts = 0;
+    let stagedSeq = 0;
     const client: LarkProtocolClientLike = {
       start() {},
       stop() {},
@@ -293,6 +330,39 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
         sent.push({ chatId: input.chatId, text: `[file:${input.fileKey}:${input.fileName}]` });
         return { messageId: `om_sandbox_file_${sent.length}` };
       },
+      async forwardMessage(input) {
+        forwardAttempts += 1;
+        if (body.cardBridgeMode === 'forward_fail_once' && forwardAttempts === 1) {
+          throw new LarkProtocolError('LARK_FORWARD_REJECTED', '沙箱模拟首次转发失败');
+        }
+        sent.push({ chatId: input.chatId, text: `[card:${input.messageId}${input.threadId ? `:thread=${input.threadId}` : ''}]` });
+        return {
+          messageId: `om_sandbox_card_${sent.length}`,
+          ...(input.threadId ? { threadId: input.threadId } : {})
+        };
+      },
+      async messagesByIds(ids) {
+        if (ids.includes('7900555') || ids.includes('om_sandbox_topic_root')) {
+          return [{
+            messageId: ids[0]!,
+            type: 4,
+            fromId: selfId,
+            chatId: '900001',
+            chatType: 2,
+            createTime: Date.now(),
+            content: '话题根消息',
+            rootId: '7900555',
+            parentId: '',
+            threadId: '7900777',
+            position: 2,
+            cid: '',
+            atUserIds: [],
+            atMe: false,
+            raw: {}
+          }];
+        }
+        return [];
+      },
       async lookup(chatIds, userIds) {
         return {
           chats: new Map(chatIds.map(id => [id, {
@@ -302,14 +372,14 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
             chatMode: 1,
             userCount: 2,
             memberCount: 2,
-            lastMessagePosition: 1,
+            lastMessagePosition: 2,
             avatarUrl: ''
           }])),
           chatters: new Map(userIds.map(id => [id, {
             id,
-            name: id === '42' ? '张三' : id,
+            name: id === '42' ? '张三' : id === selfId ? selfName : id,
             avatarUrl: '',
-            email: ''
+            email: id === selfId ? selfEmail : ''
           }]))
         };
       },
@@ -322,15 +392,53 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
           chatMode: 1,
           userCount: 2,
           memberCount: 2,
-          lastMessagePosition: 1,
+          lastMessagePosition: 2,
           avatarUrl: '',
           updateTime: Date.now()
         }];
       }
     };
-    service.attachTestClient(client, { userId: selfId, name: selfName });
+    service.attachTestClient(client, { userId: selfId, name: selfName, email: selfEmail });
+    if (body.cardBridgeMode === 'unconfigured') {
+      service.attachTestCardBridge(undefined);
+    } else if (body.cardBridgeMode === 'mismatch') {
+      const mismatchBridge: LarkAvatarCardBridge = {
+        async verifyIdentity() {
+          throw new LarkAvatarCardError(
+            'CARD_IDENTITY_MISMATCH',
+            '机器人配置的私聊目标与当前飞书替身账号不匹配：邮箱不一致（沙箱模拟）',
+            { botAppId: 'cli_sandbox_bot', botName: '沙箱桥接机器人' }
+          );
+        },
+        async stageCard() {
+          throw new Error('should not stage on mismatch');
+        }
+      };
+      service.attachTestCardBridge(mismatchBridge);
+    } else if (body.cardBridgeMode === 'ok' || body.cardBridgeMode === 'forward_fail_once') {
+      const okBridge: LarkAvatarCardBridge = {
+        async verifyIdentity() {
+          return {
+            bot: { appId: 'cli_sandbox_bot', name: '沙箱桥接机器人', botOpenId: 'ou_sandbox_bot' },
+            targetUser: { receiveId: 'ou_sandbox_self', receiveIdType: 'open_id', openId: 'ou_sandbox_self', emails: [selfEmail], name: selfName, source: 'allowed_user' },
+            matchedBy: 'email'
+          };
+        },
+        async stageCard({ verified }) {
+          stagedSeq += 1;
+          return {
+            openMessageId: `om_sandbox_staged_${stagedSeq}`,
+            openChatId: 'oc_sandbox_dm',
+            webMessageId: String(7900100 + stagedSeq),
+            bot: verified.bot,
+            targetUser: verified.targetUser
+          };
+        }
+      };
+      service.attachTestCardBridge(okBridge);
+    }
     if (body.attachOnly === true) {
-      return { ok: true, attached: true, selfId };
+      return { ok: true, attached: true, selfId, ...(body.cardBridgeMode ? { cardBridgeMode: body.cardBridgeMode } : {}) };
     }
     const message: LarkIncomingMessage = {
       messageId: body.messageId?.trim() || `om_sandbox_${Date.now()}`,

@@ -362,15 +362,20 @@ export function createCliProgram(version: string, handlers: CliHandlers = {}) {
   const larkAvatar = lark.command('avatar')
     .description('AI 飞书替身：用本人已登录的 Web 会话发送消息（群名/消息关键字/@ 姓名都会先解析）');
   larkAvatar.command('send')
-    .description('发送消息（文字、图片、文件或图文混排）；默认引用回复，--in-thread 在话题内回复')
+    .description('发送消息（文字、图片、文件、图文混排或交互卡片）；默认引用回复，--in-thread 在话题内回复')
     .requiredOption('--chat <chat>', '群名、oc_* chat_id 或数字 chat_id')
     .option('--text <text>', '消息正文（支持内联 <img src="..."/>）')
     .option('--text-file <file>', '正文文件；- 表示 stdin')
     .option('--image <source>', '图片路径、http(s) URL、data URI 或 img_* key，可重复', collect, [])
     .option('--file <source>', '文件路径、http(s) URL 或 data URI，可重复', collect, [])
-    .option('--reply-to <target>', 'om_* 消息 ID、数字 rootId 或最近消息关键字')
-    .option('--in-thread', '回到原话题内回复（默认引用回复）')
-    .option('--at <user>', '要 @ 的姓名、ou_* open_id 或数字 userId，可重复', collect, [])
+    .option('--card <json>', '交互卡片 JSON 字符串（Card JSON 2.0 / 1.0，经机器人私聊桥接后以本人身份转发）')
+    .option('--card-file <file>', '交互卡片 JSON 文件路径；- 表示 stdin')
+    .option('--staged-message-id <id>', '复用已暂存在机器人私聊里的卡片消息 ID 直接转发（失败重试，避免重复暂存）')
+    .option('--idempotency-key <key>', '交互卡片发送幂等键（失败重试自动复用已暂存卡片）')
+    .option('--bot <bot>', '交互卡片桥接机器人名称或 cli_* appId（多机器人场景下可选指定）')
+    .option('--reply-to <target>', 'om_* 消息 ID、数字 rootId 或最近消息关键字（卡片仅支持配合 --in-thread 转发到已有话题）')
+    .option('--in-thread', '回到原话题内回复（默认引用回复；卡片转发到已有话题时必须与 --reply-to 同用）')
+    .option('--at <user>', '要 @ 的姓名、ou_* open_id 或数字 userId，可重复（仅正文消息）', collect, [])
     .option('--match <mode>', '群名匹配：exact 或 fuzzy')
     .option('--json', '输出 JSON')
     .action(options => handlers.larkAvatarSend?.(options))
@@ -380,7 +385,14 @@ Examples:
   $ agent-dock lark avatar send --chat "发布群" --image ./chart.png --text "周报结果" --json
   $ agent-dock lark avatar send --chat oc_xxx --file ./report.pdf --file ./logs.zip --reply-to om_1 --in-thread
   $ agent-dock lark avatar send --chat oc_xxx --reply-to "发布计划" --in-thread --at 张三 --text "@张三 已更到预发"
-  $ echo "部署完成" | agent-dock lark avatar send --chat 900001 --text-file - --json`);
+  $ agent-dock lark avatar send --chat "Project Updates" --card-file ./summary-card.json --json
+  $ cat ./summary-card.json | agent-dock lark avatar send --chat oc_xxx --card-file - --json
+  $ agent-dock lark avatar send --chat oc_xxx --card '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"Hello"}]}}' --idempotency-key rel-1 --json
+  $ echo "部署完成" | agent-dock lark avatar send --chat 900001 --text-file - --json
+
+Card callback boundary:
+  URL / open_url buttons work out of the box after forwarding; interactive callback / form buttons
+  still rely on the originating bot app's server-side callback handler.`);
 
   larkAvatar.command('triggers')
     .description('查看最近一次飞书表情事件和触发账本（排查“加了表情没反应”）')
