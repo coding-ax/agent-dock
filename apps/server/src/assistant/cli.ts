@@ -145,6 +145,10 @@ export function formatTask(task: Record<string, unknown>): string {
   const hasDistinctStage = typeof task.stageTitle === 'string' && task.stageTitle.trim() !== '' && task.stageTitle.trim() !== originalTitle;
   const userStopped = task.lastStopReason === 'user_stopped'
     && Number(task.stopCount ?? 0) > Number(task.resumedStopCount ?? 0);
+  const userPaused = Boolean(
+    task.userPausedAt
+    && (!task.userPauseMarker || task.userPauseMarker !== task.userPauseResumedMarker)
+  );
   const state = task.state === 'closed' ? task.state : task.plan ? '计划待确认' : userStopped ? '用户已停止' : task.state;
   const waitingLine = typeof task.waitingForMs === 'number' && Number.isFinite(task.waitingForMs)
     ? `等待：已等待 ${formatWaitingDurationZh(task.waitingForMs)}${task.stale ? '（待复查）' : ''}`
@@ -166,6 +170,7 @@ export function formatTask(task: Record<string, unknown>): string {
     supersededLine ? `取代去向：${supersededLine}` : '',
     task.adopted ? `来源：小猫接管${task.adoptedAt ? `（纳编于 ${String(task.adoptedAt)}）` : ''}` : '',
     userStopped ? `停止：用户主动停止 ${task.stopCount ?? 0} 次${task.lastStoppedAt ? ` · ${task.lastStoppedAt}` : ''}（等用户明确说「继续」）` : '',
+    userPaused ? `暂停：用户在侧边会话要求暂停${task.userPauseText ? `（「${String(task.userPauseText)}」）` : ''} · ${String(task.userPausedAt)}（禁止按旧指令自动续跑，等用户明确要求恢复后再继续）` : '',
     execution,
     `验收标准：${doneWhenList.length ? doneWhenList.map((item, index) => `\n  ${index + 1}. ${item}`).join('') : '（未填写）'}`,
     task.notes ? `说明：${task.notes}` : ''
@@ -178,6 +183,10 @@ export function formatTasks(tasks: Array<Record<string, unknown>>): string {
   return tasks.map(task => {
     const userStopped = task.lastStopReason === 'user_stopped'
       && Number(task.stopCount ?? 0) > Number(task.resumedStopCount ?? 0);
+    const userPaused = Boolean(
+      task.userPausedAt
+      && (!task.userPauseMarker || task.userPauseMarker !== task.userPauseResumedMarker)
+    );
     const waitingTag = typeof task.waitingForMs === 'number' && Number.isFinite(task.waitingForMs)
       ? `  [等待 ${formatWaitingDurationZh(task.waitingForMs)}${task.stale ? ' · 待复查' : ''}]`
       : '';
@@ -189,7 +198,8 @@ export function formatTasks(tasks: Array<Record<string, unknown>>): string {
       : (typeof task.externalRef === 'string' ? task.externalRef : '');
     const supTag = supTarget ? `  [→ ${supTarget}]` : '';
     const stateLabel = task.state === 'closed' ? task.state : task.plan ? 'plan' : userStopped ? '用户已停止' : task.state;
-    return `${task.id}  [${stateLabel}]${task.adopted ? '  [接管]' : ''}${task.archivedAt ? '  [已归档]' : ''}${waitingTag}${supTag}  ${displayTitleOf(task)}${task.sessionId ? `  ${task.sessionId}` : ''}`;
+    const pausedTag = task.state !== 'closed' && !userStopped && userPaused ? '  [用户已暂停]' : '';
+    return `${task.id}  [${stateLabel}]${pausedTag}${task.adopted ? '  [接管]' : ''}${task.archivedAt ? '  [已归档]' : ''}${waitingTag}${supTag}  ${displayTitleOf(task)}${task.sessionId ? `  ${task.sessionId}` : ''}`;
   }).join('\n');
 }
 

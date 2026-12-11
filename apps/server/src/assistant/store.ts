@@ -21,6 +21,7 @@ export const ASSISTANT_SCHEMA = `
     session_id TEXT, agent_id TEXT, cwd TEXT, inherit_cwd INTEGER NOT NULL DEFAULT 0, model TEXT, reasoning_effort TEXT, route_id TEXT,
     plan INTEGER NOT NULL DEFAULT 0, adopted INTEGER NOT NULL DEFAULT 0, adopted_at TEXT, outcome TEXT,
     stop_count INTEGER NOT NULL DEFAULT 0, last_stop_reason TEXT, last_stopped_at TEXT, last_resumed_at TEXT, resumed_stop_count INTEGER,
+    user_paused_at TEXT, user_pause_text TEXT, user_pause_marker TEXT, user_pause_resumed_at TEXT, user_pause_resumed_marker TEXT,
     started_at TEXT, run_started_at TEXT, completed_at TEXT, active_ms INTEGER,
     stale_notified_at TEXT, superseded_by TEXT, superseded_by_task_id TEXT, external_ref TEXT,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, closed_at TEXT
@@ -105,6 +106,8 @@ type TaskRow = {
   archived_at?: string | null; archive_batch_id?: string | null; restored_at?: string | null;
   stop_count?: number | null; last_stop_reason?: string | null; last_stopped_at?: string | null; last_resumed_at?: string | null;
   resumed_stop_count?: number | null;
+  user_paused_at?: string | null; user_pause_text?: string | null; user_pause_marker?: string | null;
+  user_pause_resumed_at?: string | null; user_pause_resumed_marker?: string | null;
   stale_notified_at?: string | null;
   superseded_by?: string | null;
   superseded_by_task_id?: string | null;
@@ -170,6 +173,11 @@ const taskFromRow = (row: TaskRow): AssistantTask => {
     ...(row.last_stopped_at ? { lastStoppedAt: row.last_stopped_at } : {}),
     ...(row.last_resumed_at ? { lastResumedAt: row.last_resumed_at } : {}),
     ...(row.resumed_stop_count === null || row.resumed_stop_count === undefined ? {} : { resumedStopCount: row.resumed_stop_count }),
+    ...(row.user_paused_at ? { userPausedAt: row.user_paused_at } : {}),
+    ...(row.user_pause_text ? { userPauseText: row.user_pause_text } : {}),
+    ...(row.user_pause_marker ? { userPauseMarker: row.user_pause_marker } : {}),
+    ...(row.user_pause_resumed_at ? { userPauseResumedAt: row.user_pause_resumed_at } : {}),
+    ...(row.user_pause_resumed_marker ? { userPauseResumedMarker: row.user_pause_resumed_marker } : {}),
     ...(row.stale_notified_at ? { staleNotifiedAt: row.stale_notified_at } : {}),
     ...(supersededBy ? { supersededBy } : {}),
     ...(row.external_ref?.trim() ? { externalRef: row.external_ref.trim() } : {})
@@ -264,6 +272,12 @@ export class AssistantStore {
     if (!columns.has('route_id')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN route_id TEXT');
     // Issue #74：记录计划卡是否显式要求继承主会话工作目录（--inherit-cwd；增量列，老库幂等兼容）。
     if (!columns.has('inherit_cwd')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN inherit_cwd INTEGER NOT NULL DEFAULT 0');
+    // Issue #81：记录侧边会话用户文字暂停与恢复水位（与 last_stop_reason=user_stopped 独立，可空增量列，老库幂等兼容）。
+    if (!columns.has('user_paused_at')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN user_paused_at TEXT');
+    if (!columns.has('user_pause_text')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN user_pause_text TEXT');
+    if (!columns.has('user_pause_marker')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN user_pause_marker TEXT');
+    if (!columns.has('user_pause_resumed_at')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN user_pause_resumed_at TEXT');
+    if (!columns.has('user_pause_resumed_marker')) this.sqlite.exec('ALTER TABLE assistant_tasks ADD COLUMN user_pause_resumed_marker TEXT');
     // lark_reply 草稿要记住 chat/replyTo/inThread/at：旧库补一列 JSON，github 草稿不受影响。
     const draftColumns = new Set((this.sqlite.prepare('PRAGMA table_info(assistant_drafts)').all() as Array<{ name: string }>).map(column => column.name));
     if (!draftColumns.has('payload')) this.sqlite.exec('ALTER TABLE assistant_drafts ADD COLUMN payload TEXT');
@@ -345,11 +359,13 @@ export class AssistantStore {
     this.sqlite.prepare(`INSERT INTO assistant_tasks
       (id, title, stage_title, notes, done_when, expect_minutes, state, round, session_id, agent_id, cwd, inherit_cwd, model, reasoning_effort, route_id, plan, adopted, adopted_at, outcome,
        stop_count, last_stop_reason, last_stopped_at, last_resumed_at, resumed_stop_count,
+       user_paused_at, user_pause_text, user_pause_marker, user_pause_resumed_at, user_pause_resumed_marker,
        started_at, run_started_at, completed_at, active_ms,
        stale_notified_at, superseded_by, superseded_by_task_id, external_ref,
        created_at, updated_at, closed_at)
       VALUES (@id, @title, @stageTitle, @notes, @doneWhen, @expectMinutes, @state, @round, @sessionId, @agentId, @cwd, @inheritCwd, @model, @reasoningEffort, @routeId, @plan, @adopted, @adoptedAt, @outcome,
        @stopCount, @lastStopReason, @lastStoppedAt, @lastResumedAt, @resumedStopCount,
+       @userPausedAt, @userPauseText, @userPauseMarker, @userPauseResumedAt, @userPauseResumedMarker,
        @startedAt, @runStartedAt, @completedAt, @activeMs,
        @staleNotifiedAt, @supersededBy, @supersededByTaskId, @externalRef,
        @createdAt, @updatedAt, @closedAt)
@@ -362,6 +378,9 @@ export class AssistantStore {
         stop_count = excluded.stop_count, last_stop_reason = excluded.last_stop_reason,
         last_stopped_at = excluded.last_stopped_at, last_resumed_at = excluded.last_resumed_at,
         resumed_stop_count = excluded.resumed_stop_count,
+        user_paused_at = excluded.user_paused_at, user_pause_text = excluded.user_pause_text,
+        user_pause_marker = excluded.user_pause_marker, user_pause_resumed_at = excluded.user_pause_resumed_at,
+        user_pause_resumed_marker = excluded.user_pause_resumed_marker,
         started_at = excluded.started_at, run_started_at = excluded.run_started_at,
         completed_at = excluded.completed_at, active_ms = excluded.active_ms,
         stale_notified_at = excluded.stale_notified_at,
@@ -378,6 +397,9 @@ export class AssistantStore {
       stopCount: task.stopCount ?? 0, lastStopReason: task.lastStopReason ?? null,
       lastStoppedAt: task.lastStoppedAt ?? null, lastResumedAt: task.lastResumedAt ?? null,
       resumedStopCount: task.resumedStopCount ?? null,
+      userPausedAt: task.userPausedAt ?? null, userPauseText: task.userPauseText ?? null,
+      userPauseMarker: task.userPauseMarker ?? null, userPauseResumedAt: task.userPauseResumedAt ?? null,
+      userPauseResumedMarker: task.userPauseResumedMarker ?? null,
       startedAt: task.startedAt ?? null, runStartedAt: task.runStartedAt ?? null,
       completedAt: task.completedAt ?? null, activeMs: task.activeMs ?? null,
       staleNotifiedAt: task.staleNotifiedAt ?? null,

@@ -315,7 +315,8 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
     const stageTitle = request.body?.stageTitle !== undefined ? request.body.stageTitle : request.body?.stage;
     return {
       task: await assistant.appendTask(request.params.id, text, mode, {
-        ...(stageTitle !== undefined ? { stageTitle } : {})
+        ...(stageTitle !== undefined ? { stageTitle } : {}),
+        ...(request.body?.from ? { from: request.body.from } : {})
       })
     };
   });

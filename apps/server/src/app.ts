@@ -781,6 +781,9 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     if (!prompt) throw new RuntimeError('INVALID_PROMPT', 'Prompt must not be empty', 400);
     if (mode !== 'queue' && mode !== 'interrupt') throw new RuntimeError('INVALID_SEND_MODE', `Unknown send mode: ${String(mode)}`, 400);
     const origin = typeof request.body?.origin === 'string' && request.body.origin.trim() ? request.body.origin.trim() : undefined;
+    const assistantSendGuard = options.assistant
+      ? await options.assistant.prepareAssistantSessionSend(request.params.id, prompt, origin)
+      : undefined;
     // 客户端每次「用户按下发送」生成一次，网络重放/超时重试会原样带回：服务端据此返回同一个 task。
     const rawClientMessageId = request.body?.clientMessageId;
     const clientMessageId = typeof rawClientMessageId === 'string' && rawClientMessageId.trim().length > 0 && rawClientMessageId.trim().length <= 200 ? rawClientMessageId.trim() : undefined;
@@ -789,6 +792,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     const task = origin || clientMessageId
       ? await runtime.dispatch(request.params.id, prompt, mode, prompt, undefined, origin, clientMessageId)
       : await runtime.dispatch(request.params.id, prompt, mode);
+    assistantSendGuard?.onDispatched?.();
     return reply.code(202).send({ accepted: true, task });
   });
   // 会话名单独一条路由，不并进 /config：那个的语义是「真的去调 agent 切运行时配置」，
