@@ -1,17 +1,18 @@
 import type Database from 'better-sqlite3';
 import { basename } from 'node:path';
-import type {
-  SessionUsageDetail,
-  SessionUsageTurn,
-  TurnUsageRecord,
-  UsageBreakdown,
-  UsageBreakdownGroup,
-  UsageBreakdownItem,
-  UsageDailyPoint,
-  UsageQueryFilter,
-  UsageRepository,
-  UsageSummary,
-  UsageTotals
+import {
+  computeCacheHitStats,
+  type SessionUsageDetail,
+  type SessionUsageTurn,
+  type TurnUsageRecord,
+  type UsageBreakdown,
+  type UsageBreakdownGroup,
+  type UsageBreakdownItem,
+  type UsageDailyPoint,
+  type UsageQueryFilter,
+  type UsageRepository,
+  type UsageSummary,
+  type UsageTotals
 } from '@agent-dock/agent-dock-shared';
 
 const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
@@ -47,6 +48,7 @@ type AggRow = {
   cache_write_tokens: number | null;
   thought_tokens: number | null;
   total_tokens: number | null;
+  total_input_tokens: number | null;
   cost_usd: number | null;
   turn_count: number | null;
   session_count: number | null;
@@ -62,6 +64,16 @@ function rowToTotals(row: AggRow | undefined): UsageTotals {
   const cacheWriteTokens = Number(row?.cache_write_tokens ?? 0);
   const thoughtTokens = Number(row?.thought_tokens ?? 0);
   const totalTokens = Number(row?.total_tokens ?? 0);
+  const normalizedInputTokens = Number(row?.total_input_tokens ?? 0);
+  const cacheStats = computeCacheHitStats({
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    thoughtTokens,
+    totalTokens,
+    totalInputTokens: normalizedInputTokens > 0 ? normalizedInputTokens : undefined
+  });
   const costUsd = Math.round(Number(row?.cost_usd ?? 0) * 1_000_000) / 1_000_000;
   const turnCount = Number(row?.turn_count ?? 0);
   const sessionCount = Number(row?.session_count ?? 0);
@@ -75,6 +87,8 @@ function rowToTotals(row: AggRow | undefined): UsageTotals {
     cacheWriteTokens,
     thoughtTokens,
     totalTokens,
+    totalInputTokens: cacheStats.totalInputTokens,
+    cacheHitRate: cacheStats.rate,
     costUsd,
     turnCount,
     sessionCount,
@@ -84,6 +98,43 @@ function rowToTotals(row: AggRow | undefined): UsageTotals {
   };
 }
 
+/**
+ * 按单轮口径（分离式 vs 包含式）归一化总输入 token 数后再聚合：
+ * - 分离式（ACP / Claude / Antigravity / Kimi / OMP / Pi 等）：input + cache_read + cache_write
+ * - 包含式（Codex / Trae / Grok / Qwen Sidecar 等 input 已含 cache_read）：input 或 input + cache_write
+ */
+const NORMALIZED_ROW_INPUT_SQL = `
+  CASE
+    WHEN u.cache_read_tokens > 0
+      AND u.input_tokens >= u.cache_read_tokens
+      AND u.total_tokens > 0
+      AND MIN(
+        ABS(u.total_tokens - (u.input_tokens + u.output_tokens + u.cache_write_tokens)),
+        ABS(u.total_tokens - (u.input_tokens + u.output_tokens + u.cache_write_tokens + u.thought_tokens)),
+        ABS(u.total_tokens - (u.input_tokens + u.output_tokens)),
+        ABS(u.total_tokens - (u.input_tokens + u.output_tokens + u.thought_tokens))
+      ) < MIN(
+        ABS(u.total_tokens - (u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens)),
+        ABS(u.total_tokens - (u.input_tokens + u.output_tokens + u.cache_read_tokens + u.cache_write_tokens + u.thought_tokens))
+      )
+    THEN
+      CASE
+        WHEN u.cache_write_tokens > 0
+          AND u.input_tokens >= u.cache_read_tokens + u.cache_write_tokens
+          AND MIN(
+            ABS(u.total_tokens - (u.input_tokens + u.output_tokens)),
+            ABS(u.total_tokens - (u.input_tokens + u.output_tokens + u.thought_tokens))
+          ) < MIN(
+            ABS(u.total_tokens - (u.input_tokens + u.output_tokens + u.cache_write_tokens)),
+            ABS(u.total_tokens - (u.input_tokens + u.output_tokens + u.cache_write_tokens + u.thought_tokens))
+          )
+        THEN u.input_tokens
+        ELSE u.input_tokens + u.cache_write_tokens
+      END
+    ELSE u.input_tokens + u.cache_read_tokens + u.cache_write_tokens
+  END
+`;
+
 const AGG_COLUMNS = `
   COALESCE(SUM(u.input_tokens), 0) AS input_tokens,
   COALESCE(SUM(u.output_tokens), 0) AS output_tokens,
@@ -91,6 +142,7 @@ const AGG_COLUMNS = `
   COALESCE(SUM(u.cache_write_tokens), 0) AS cache_write_tokens,
   COALESCE(SUM(u.thought_tokens), 0) AS thought_tokens,
   COALESCE(SUM(u.total_tokens), 0) AS total_tokens,
+  COALESCE(SUM(${NORMALIZED_ROW_INPUT_SQL}), 0) AS total_input_tokens,
   COALESCE(SUM(COALESCE(u.cost_usd, 0)), 0) AS cost_usd,
   COUNT(*) AS turn_count,
   COUNT(DISTINCT u.session_id) AS session_count,
@@ -224,23 +276,35 @@ export function createUsageRepository(sqlite: Database.Database): UsageRepositor
         created_at: string;
       }>;
 
-      const turns: SessionUsageTurn[] = rows.map(row => ({
-        id: row.id,
-        taskId: row.task_id,
-        model: row.model,
-        inputTokens: row.input_tokens,
-        outputTokens: row.output_tokens,
-        cacheReadTokens: row.cache_read_tokens,
-        cacheWriteTokens: row.cache_write_tokens,
-        thoughtTokens: row.thought_tokens,
-        totalTokens: row.total_tokens,
-        costUsd: row.cost_usd,
-        durationMs: row.duration_ms,
-        generationMs: row.generation_ms,
-        ttftMs: row.ttft_ms,
-        tps: computeTps(row.output_tokens, row.generation_ms),
-        createdAt: row.created_at
-      }));
+      const turns: SessionUsageTurn[] = rows.map(row => {
+        const turnCache = computeCacheHitStats({
+          inputTokens: row.input_tokens,
+          outputTokens: row.output_tokens,
+          cacheReadTokens: row.cache_read_tokens,
+          cacheWriteTokens: row.cache_write_tokens,
+          thoughtTokens: row.thought_tokens,
+          totalTokens: row.total_tokens
+        });
+        return {
+          id: row.id,
+          taskId: row.task_id,
+          model: row.model,
+          inputTokens: row.input_tokens,
+          outputTokens: row.output_tokens,
+          cacheReadTokens: row.cache_read_tokens,
+          cacheWriteTokens: row.cache_write_tokens,
+          thoughtTokens: row.thought_tokens,
+          totalTokens: row.total_tokens,
+          totalInputTokens: turnCache.totalInputTokens,
+          cacheHitRate: turnCache.rate,
+          costUsd: row.cost_usd,
+          durationMs: row.duration_ms,
+          generationMs: row.generation_ms,
+          ttftMs: row.ttft_ms,
+          tps: computeTps(row.output_tokens, row.generation_ms),
+          createdAt: row.created_at
+        };
+      });
 
       let lastTps: number | null = null;
       for (let i = turns.length - 1; i >= 0; i -= 1) {
@@ -280,6 +344,8 @@ export function createUsageRepository(sqlite: Database.Database): UsageRepositor
           cacheWriteTokens: totals.cacheWriteTokens,
           thoughtTokens: totals.thoughtTokens,
           totalTokens: totals.totalTokens,
+          totalInputTokens: totals.totalInputTokens,
+          cacheHitRate: totals.cacheHitRate,
           costUsd: totals.costUsd,
           turnCount: totals.turnCount,
           avgTps: totals.avgTps

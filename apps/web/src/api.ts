@@ -980,6 +980,8 @@ export interface UsageTotals {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  totalInputTokens?: number;
+  cacheHitRate?: number | null;
   costUsd: number;
   turnCount: number;
   sessionCount: number;
@@ -997,6 +999,8 @@ export interface UsageDailyPoint {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  totalInputTokens?: number;
+  cacheHitRate?: number | null;
   costUsd: number;
   turnCount: number;
   avgTps: number | null;
@@ -1040,6 +1044,8 @@ export interface SessionUsageTurn {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  totalInputTokens?: number;
+  cacheHitRate?: number | null;
   costUsd?: number | null;
   durationMs?: number | null;
   generationMs?: number | null;

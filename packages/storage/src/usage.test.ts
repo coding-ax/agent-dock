@@ -118,4 +118,62 @@ describe('turn_usage 统计仓储', () => {
       repos.close();
     }
   });
+
+  it('按单轮口径归一化计算缓存命中率（兼容分离式 ACP、包含式 Sidecar 混合聚合与无缓存降级）', async () => {
+    const repos = createRepositories(':memory:');
+    try {
+      await repos.sessions.save({
+        id: 'ses_mix', agentId: 'claude', state: 'idle', cwd: '/repo/mix', model: 'claude-opus',
+        permissionMode: 'full-trust', runId: 'run_mix', createdAt: '2026-11-24T01:00:00.000Z', updatedAt: '2026-11-24T01:00:00.000Z'
+      });
+      await repos.sessions.save({
+        id: 'ses_nocache', agentId: 'cursor', state: 'idle', cwd: '/repo/nocache', model: 'cursor-default',
+        permissionMode: 'full-trust', runId: 'run_nc', createdAt: '2026-11-24T01:00:00.000Z', updatedAt: '2026-11-24T01:00:00.000Z'
+      });
+
+      // Turn 1: 分离式（Claude ACP），总输入 = 100 + 850 + 50 = 1000，命中率 = 85.0%
+      await repos.usage.save({
+        id: 'u_mix_1', sessionId: 'ses_mix', requestId: 'req_m1', agentId: 'claude', cwd: '/repo/mix', model: 'claude-opus',
+        inputTokens: 100, outputTokens: 50, cacheReadTokens: 850, cacheWriteTokens: 50, thoughtTokens: 0, totalTokens: 1050,
+        source: 'acp', createdAt: '2026-11-24T02:00:00.000Z'
+      });
+      // Turn 2: 包含式（Codex JSONL Sidecar），input=900 已含 cacheRead=300，总输入 = 900，命中率 = 33.3%
+      await repos.usage.save({
+        id: 'u_mix_2', sessionId: 'ses_mix', requestId: 'req_m2', agentId: 'codex', cwd: '/repo/mix', model: 'gpt-5',
+        inputTokens: 900, outputTokens: 210, cacheReadTokens: 300, cacheWriteTokens: 0, thoughtTokens: 60, totalTokens: 1110,
+        source: 'herder-sidecar:codex-jsonl', createdAt: '2026-11-24T03:00:00.000Z'
+      });
+      // Turn 3: 无缓存数据（Cursor）
+      await repos.usage.save({
+        id: 'u_nc_1', sessionId: 'ses_nocache', requestId: 'req_nc1', agentId: 'cursor', cwd: '/repo/nocache', model: 'cursor-default',
+        inputTokens: 500, outputTokens: 100, cacheReadTokens: 0, cacheWriteTokens: 0, thoughtTokens: 0, totalTokens: 600,
+        source: 'acp', createdAt: '2026-11-24T04:00:00.000Z'
+      });
+
+      const mixDetail = await repos.usage.getSessionUsage('ses_mix');
+      // 混合聚合总输入 = 1000 + 900 = 1900，缓存读 = 850 + 300 = 1150 => 60.5%
+      expect(mixDetail.totals.totalInputTokens).toBe(1900);
+      expect(mixDetail.totals.cacheHitRate).toBe(60.5);
+      expect(mixDetail.turns[0]!.cacheHitRate).toBe(85);
+      expect(mixDetail.turns[1]!.cacheHitRate).toBe(33.3);
+
+      const noCacheDetail = await repos.usage.getSessionUsage('ses_nocache');
+      expect(noCacheDetail.totals.cacheHitRate).toBeNull();
+      expect(noCacheDetail.turns[0]!.cacheHitRate).toBeNull();
+
+      const summary = await repos.usage.summary();
+      // 全局总输入 = 1000 + 900 + 500 = 2400，缓存读 = 1150 => 47.9%
+      expect(summary.totals.totalInputTokens).toBe(2400);
+      expect(summary.totals.cacheHitRate).toBe(47.9);
+      expect(summary.daily[0]!.cacheHitRate).toBe(47.9);
+
+      const byAgent = await repos.usage.breakdown('agent');
+      const byAgentMap = new Map(byAgent.items.map(item => [item.key, item.totals]));
+      expect(byAgentMap.get('claude')?.cacheHitRate).toBe(85);
+      expect(byAgentMap.get('codex')?.cacheHitRate).toBe(33.3);
+      expect(byAgentMap.get('cursor')?.cacheHitRate).toBeNull();
+    } finally {
+      repos.close();
+    }
+  });
 });

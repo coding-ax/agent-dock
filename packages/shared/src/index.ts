@@ -16,6 +16,7 @@ export * from './execution-engine.js';
 export * from './routing-policy.js';
 export * from './agent-env.js';
 export * from './agent-extra-models.js';
+export * from './cache-hit-rate.js';
 import type { BoardRepository } from './boards.js';
 import type { TaskRecoveryRepository } from './task-recovery.js';
 import { agentEnvRecordSchema } from './agent-env.js';
@@ -625,6 +626,10 @@ export interface UsageTotals {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  /** 按单轮口径（分离式/包含式）归一化后汇总的总输入 token 数。 */
+  totalInputTokens?: number;
+  /** 缓存命中率（0 ~ 100，保留 1 位小数）；无缓存读数据时为 null。 */
+  cacheHitRate?: number | null;
   costUsd: number;
   turnCount: number;
   sessionCount: number;
@@ -644,6 +649,10 @@ export interface UsageDailyPoint {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  /** 按单轮口径归一化后的当日总输入 token 数。 */
+  totalInputTokens?: number;
+  /** 当日缓存命中率（0 ~ 100）；无缓存读数据时为 null。 */
+  cacheHitRate?: number | null;
   costUsd: number;
   turnCount: number;
   avgTps: number | null;
@@ -687,6 +696,8 @@ export interface SessionUsageTurn {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  totalInputTokens?: number;
+  cacheHitRate?: number | null;
   costUsd?: number | null;
   durationMs?: number | null;
   generationMs?: number | null;
