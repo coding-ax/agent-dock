@@ -45,6 +45,9 @@ import { registerSourceRouterRoutes } from './sources-router/routes.js';
 import type { SourceRouterService } from './sources-router/service.js';
 import { registerTerminalWebSockets } from './terminal-ws.js';
 import { registerFsRoutes } from './fs-routes.js';
+import { expandPaperReadingAgentPrompt, registerPaperReadingRoutes } from './paper-reading/routes.js';
+import { isSessionShareRequest, redactEventForShare, redactTaskForShare } from './share-view.js';
+import { PaperReadingStore, writeJsonAtomic } from './paper-reading/store.js';
 import { registerLlmRoutes, type LlmRoutesOptions } from './llm/service.js';
 import { registerSideChatConfigRoutes, type SideChatConfigService } from './side-chat-config.js';
 import { registerAskUserQuestionRoutes, type AskUserQuestionService } from './ask-user-question.js';
@@ -76,6 +79,7 @@ const contentTypes: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.jpg': 'image/jpeg',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
   '.jsonc': 'application/json; charset=utf-8',
   '.map': 'application/json; charset=utf-8',
@@ -226,6 +230,12 @@ async function* pagedEvents(
  * 交给 Fastify pipe 流：背压、断开、错误处理都由它管，这里不抢 socket。
  * 不带 content-length（流式无法预知），所以浏览器按 chunked 收。
  */
+async function* redactShareEvents(events: AsyncIterable<{ sequence: number }>, share: boolean): AsyncGenerator<{ sequence: number }> {
+  for await (const event of events) {
+    yield share ? redactEventForShare(event as { sequence: number; data?: unknown }) : event;
+  }
+}
+
 function jsonArrayStream(events: AsyncIterable<unknown>): Readable {
   return Readable.from((async function* () {
     yield '[';
@@ -241,6 +251,7 @@ function jsonArrayStream(events: AsyncIterable<unknown>): Readable {
 export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptions = {}) {
   const app = Fastify({ logger: process.env.NODE_ENV !== 'test', bodyLimit: 52 * 1024 * 1024 });
   const streams = new Set<import('node:http').ServerResponse>();
+  const paperReadingStore = new PaperReadingStore(join(homedir(), '.agentdock', 'paper-reading'));
   const startedAtMs = Date.now();
   const loopDelay = monitorEventLoopDelay({ resolution: 20 });
   loopDelay.enable();
@@ -694,13 +705,21 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       ...(deferStart !== undefined ? { deferStart } : {})
     });
     if (!trimmedInitialPrompt) return session;
-    const initialTask = clientMessageId
-      ? await runtime.dispatch(session.id, trimmedInitialPrompt, 'queue', trimmedInitialPrompt, undefined, undefined, clientMessageId)
+    // 与 /send 一致：带 [paper:…] 时必须展开成可读 PDF，失败直接拒掉，避免 202/建会话却没挂文献。
+    const createClaim = (request as { webClaim?: { kind: 'master' | 'session' } }).webClaim;
+    const createRole: 'master' | 'session' = createClaim?.kind === 'session' ? 'session' : 'master';
+    const expandedInitial = await expandPaperReadingAgentPrompt(paperReadingStore, session.id, createRole, trimmedInitialPrompt);
+    const initialTask = clientMessageId || expandedInitial
+      ? await runtime.dispatch(session.id, trimmedInitialPrompt, 'queue', expandedInitial ?? trimmedInitialPrompt, undefined, undefined, clientMessageId)
       : await runtime.dispatch(session.id, trimmedInitialPrompt, 'queue');
     const titled = typeof runtime.getSessionWithTitle === 'function'
       ? ((await runtime.getSessionWithTitle(session.id).catch(() => undefined)) ?? session)
       : session;
-    return { ...titled, initialTask };
+    const shareCreate = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
+    return {
+      ...titled,
+      initialTask: shareCreate ? redactTaskForShare(initialTask) : initialTask
+    };
   });
   // 导入一个外部 ACP 会话：接管上下文 +（可选）把外部历史回填成 AgentDock 轮次。
   // 与 /api/sessions 分开，是因为 full 模式要先读一次外部转录再建会话，失败要做成明确的导入错误。
@@ -772,7 +791,14 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       runtime.getRecentEvents(session.id, RECORD_EVENT_LIMIT),
       runtime.countEvents(session.id)
     ]);
-    return { session, tasks, events, eventTotal, eventsTruncated: eventTotal > events.length };
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
+    return {
+      session,
+      tasks: share ? tasks.map(redactTaskForShare) : tasks,
+      events: share ? events.map(event => redactEventForShare(event)) : events,
+      eventTotal,
+      eventsTruncated: eventTotal > events.length
+    };
   });
   app.post<{ Params: { id: string }; Body: { prompt: string; mode?: 'queue' | 'interrupt'; origin?: string; clientMessageId?: string } }>('/api/sessions/:id/send', async (request, reply) => {
     const prompt = request.body?.prompt?.trim();
@@ -786,13 +812,17 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     // 客户端每次「用户按下发送」生成一次，网络重放/超时重试会原样带回：服务端据此返回同一个 task。
     const rawClientMessageId = request.body?.clientMessageId;
     const clientMessageId = typeof rawClientMessageId === 'string' && rawClientMessageId.trim().length > 0 && rawClientMessageId.trim().length <= 200 ? rawClientMessageId.trim() : undefined;
-    // 不带 origin / clientMessageId 时保持原来的三参调用：既避免无谓地把 prompt 复制成
+    const claim = (request as { webClaim?: { kind: 'master' | 'session' } }).webClaim;
+    const role: 'master' | 'session' = claim?.kind === 'session' ? 'session' : 'master';
+    const expandedAgentPrompt = await expandPaperReadingAgentPrompt(paperReadingStore, request.params.id, role, prompt);
+    // 不带 origin / clientMessageId / paperId 展开时保持原来的三参调用：既避免无谓地把 prompt 复制成
     // agentPrompt，也让既有调用方/测试看到的 dispatch 形态不变。
-    const task = origin || clientMessageId
-      ? await runtime.dispatch(request.params.id, prompt, mode, prompt, undefined, origin, clientMessageId)
+    const task = origin || clientMessageId || expandedAgentPrompt
+      ? await runtime.dispatch(request.params.id, prompt, mode, expandedAgentPrompt ?? prompt, undefined, origin, clientMessageId)
       : await runtime.dispatch(request.params.id, prompt, mode);
     assistantSendGuard?.onDispatched?.();
-    return reply.code(202).send({ accepted: true, task });
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
+    return reply.code(202).send({ accepted: true, task: share ? redactTaskForShare(task) : task });
   });
   // 会话名单独一条路由，不并进 /config：那个的语义是「真的去调 agent 切运行时配置」，
   // 改名字是纯本地元数据，混在一起会让「切模型失败」和「改名失败」共用同一套错误路径。
@@ -906,15 +936,22 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     if (cancelled && options.outputPlugins) {
       await options.outputPlugins.revokeSubmittedInteractionByTask(request.params.id, cancelled).catch(() => undefined);
     }
-    return cancelled;
+    if (!cancelled) return cancelled;
+    return isSessionShareRequest(request as { webClaim?: { kind?: string } | null })
+      ? redactTaskForShare(cancelled)
+      : cancelled;
   });
   app.patch<{ Params: { id: string; taskId: string }; Body: { prompt: string } }>('/api/sessions/:id/queue/:taskId', async request => {
     const prompt = request.body?.prompt?.trim();
     if (!prompt) throw new RuntimeError('INVALID_PROMPT', 'Prompt must not be empty', 400);
-    return runtime.updateQueued(request.params.id, request.params.taskId, prompt);
+    const task = await runtime.updateQueued(request.params.id, request.params.taskId, prompt);
+    return isSessionShareRequest(request as { webClaim?: { kind?: string } | null })
+      ? redactTaskForShare(task)
+      : task;
   });
   app.post<{ Params: { id: string; taskId: string }; Body?: { mode?: SteerQueuedMode; fallbackToInterrupt?: boolean } }>('/api/sessions/:id/queue/:taskId/steer', async request => {
     const body = request.body;
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
     if (body && typeof body === 'object' && (body.mode !== undefined || body.fallbackToInterrupt !== undefined)) {
       if (body.mode !== undefined && !(steerQueuedModes as readonly string[]).includes(body.mode)) {
         throw new RuntimeError('INVALID_STEER_MODE', `Invalid steer mode: ${String(body.mode)}`, 400);
@@ -923,9 +960,11 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
         ...(body.mode ? { mode: body.mode } : {}),
         ...(typeof body.fallbackToInterrupt === 'boolean' ? { fallbackToInterrupt: body.fallbackToInterrupt } : {})
       };
-      return runtime.steerQueued(request.params.id, request.params.taskId, steerOptions);
+      const steered = await runtime.steerQueued(request.params.id, request.params.taskId, steerOptions);
+      return share ? redactTaskForShare(steered) : steered;
     }
-    return runtime.steerQueued(request.params.id, request.params.taskId);
+    const steered = await runtime.steerQueued(request.params.id, request.params.taskId);
+    return share ? redactTaskForShare(steered) : steered;
   });
   for (const action of ['interrupt', 'pause', 'resume', 'stop', 'restart'] as const) {
     app.post<{ Params: { id: string } }>(`/api/sessions/:id/${action}`, async request => { const result = await runtime[action](request.params.id); return result ?? { ok: true }; });
@@ -944,7 +983,10 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (!Number.isInteger(limit) || limit < 1 || limit > 500 || (before !== undefined && (!Number.isInteger(before) || before < 1))) {
         throw new RuntimeError('INVALID_EVENT_PAGE', 'Invalid event page', 400);
       }
-      return runtime.getRecentEvents(request.params.id, limit, before);
+      const recent = await runtime.getRecentEvents(request.params.id, limit, before);
+      return isSessionShareRequest(request as { webClaim?: { kind?: string } | null })
+        ? recent.map(event => redactEventForShare(event))
+        : recent;
     }
     if (request.query.compact === 'thinking') return runtime.getCompactedEvents(request.params.id, Number(request.query.after ?? 0));
     // 原始事件回放不给 limit：调用方要的就是完整历史，截断即功能回归，所以改成流式写出
@@ -955,7 +997,8 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     // 有界返回：先钉住快照上界。这是有限 JSON 响应，不能像 SSE 那样一直追新事件，
     // 否则活跃会话上新行不断，响应永远写不完。
     const through = await runtime.maxEventSequence(request.params.id);
-    return jsonArrayStream(pagedEvents((cursor, limit) => runtime.getEventPage(request.params.id, cursor, limit), after, through));
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
+    return jsonArrayStream(redactShareEvents(pagedEvents((cursor, limit) => runtime.getEventPage(request.params.id, cursor, limit), after, through), share));
   });
   // 导入会话从外部 Agent 同步新轮次。Codex 桌面端等仍开着该线程时会报 active writer，翻成可操作的提示。
   app.post<{ Params: { id: string } }>('/api/sessions/:id/sync-external', async request => {
@@ -979,7 +1022,12 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       throw new RuntimeError('SYNC_FAILED', `同步外部会话失败：${detail}`, 502);
     }
   });
-  app.get<{ Params: { id: string } }>('/api/sessions/:id/tasks', async request => runtime.getTasks(request.params.id));
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/tasks', async request => {
+    const tasks = await runtime.getTasks(request.params.id);
+    return isSessionShareRequest(request as { webClaim?: { kind?: string } | null })
+      ? tasks.map(redactTaskForShare)
+      : tasks;
+  });
   // 轮次锚点图：只回每轮的边界与过程条数，不回事件体。轨迹面板整个生命周期只请求一次——
   // 锚点扫描要读该会话的全部 text 事件，重会话实测 184 ms，不能按轮算。
   app.get<{ Params: { id: string } }>('/api/sessions/:id/turns', async (request, reply) => {
@@ -1009,10 +1057,13 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       before = turn.endSequence;
     }
     const events = await runtime.getTurnEvents(session.id, { after, before, limit, maxBytes: TURN_EVENT_BYTE_LIMIT });
+    const visibleEvents = isSessionShareRequest(request as { webClaim?: { kind?: string } | null })
+      ? events.map(event => redactEventForShare(event))
+      : events;
     // 序号在窗口内唯一，所以「最后一条的序号 < before - 1」就说明后面还有行没取。
     // 事件是分片推的，LIMIT 截在原始行上，这里必须把「只给了这一段」说出来。
     const lastSequence = events.at(-1)?.sequence;
-    return { taskId: request.params.taskId, after, before, events, nextAfter: lastSequence ?? after, truncated: lastSequence !== undefined && lastSequence < before - 1 };
+    return { taskId: request.params.taskId, after, before, events: visibleEvents, nextAfter: lastSequence ?? after, truncated: lastSequence !== undefined && lastSequence < before - 1 };
   });
   app.get<{
     Params: { id: string };
@@ -1043,6 +1094,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     if (!lang) {
       throw new RuntimeError('INVALID_EXPORT_LANG', `Unsupported export language: ${String(rawLang)} (expected zh or en)`, 400);
     }
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
     const rawRedact = request.query.redact;
     let redact: boolean | undefined;
     if (rawRedact !== undefined && rawRedact !== '') {
@@ -1050,6 +1102,10 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (redact === undefined) {
         throw new RuntimeError('INVALID_EXPORT_REDACT', `Unsupported redact value: ${String(rawRedact)} (expected true or false)`, 400);
       }
+    }
+    // 分享令牌不得关掉脱敏：否则导出可直接带出 sentPrompt 里的宿主机文献路径。
+    if (share && redact === false) {
+      throw new RuntimeError('SHARE_REDACT_REQUIRED', '分享链接导出必须启用脱敏', 403);
     }
     const rawRedactRules = request.query.redactRules;
     let redactRules: TraceRedactionRuleId[] | undefined;
@@ -1063,9 +1119,18 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
         );
       }
     }
-    const dataSource = createRuntimeTraceDataSource(runtime, {
+    const baseDataSource = createRuntimeTraceDataSource(runtime, {
       config: options.config ?? options.lark?.config
     });
+    // 分享投影与 token 脱敏正交：即便默认 redact=true，trace redactor 也不会裁掉 [文件] 绝对路径。
+    const dataSource = share
+      ? {
+          ...baseDataSource,
+          getTasks: async (sessionId: string) => (await baseDataSource.getTasks(sessionId)).map(redactTaskForShare),
+          getEventPage: async (sessionId: string, after: number, limit: number) =>
+            (await baseDataSource.getEventPage(sessionId, after, limit)).map(event => redactEventForShare(event))
+        }
+      : baseDataSource;
     const prepared = await prepareTraceExport(dataSource, {
       sessionId: request.params.id,
       scope,
@@ -1085,6 +1150,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     return reply.send(Readable.from(prepared.stream()));
   });
   await registerFsRoutes(app, runtime);
+  await registerPaperReadingRoutes(app, runtime, { store: paperReadingStore, llmService: options.llm?.service, streams });
   await registerLlmRoutes(app, options.llm, streams);
   if (options.sideChatConfig) registerSideChatConfigRoutes(app, options.sideChatConfig);
   if (options.outputPlugins) registerOutputPluginRoutes(app, options.outputPlugins);
@@ -1160,6 +1226,18 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     return safeSuffix;
   };
 
+  const uploadNamesLocks = new Map<string, Promise<unknown>>();
+  const withUploadNamesLock = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const previous = uploadNamesLocks.get(key) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(fn);
+    const tracked = next.finally(() => {
+      if (uploadNamesLocks.get(key) === tracked) uploadNamesLocks.delete(key);
+    });
+    tracked.catch(() => undefined);
+    uploadNamesLocks.set(key, tracked);
+    return next;
+  };
+
   app.post<{ Params: { id: string } }>('/api/sessions/:id/uploads', async (request, reply) => {
     const session = await runtime.getSession(request.params.id);
     if (!session) throw new RuntimeError('SESSION_NOT_FOUND', 'Session not found', 404);
@@ -1183,6 +1261,23 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     const filename = `${Date.now()}-${randomBytes(6).toString('hex')}${ext}`;
     const filePath = join(uploadDir, filename);
     await writeFile(filePath, buffer);
+    if (originalName) {
+      const namesPath = join(uploadDir, '.upload-names.json');
+      const displayName = originalName;
+      // 同一会话并发上传多个文件时按 uploadDir 串行 read-modify-write，并以临时文件 rename 原子替换，
+      // 避免互相覆盖丢失文件名或写出半截 JSON。
+      try {
+        await withUploadNamesLock(uploadDir, async () => {
+          let map: Record<string, string> = {};
+          try {
+            const parsed = JSON.parse(await readFile(namesPath, 'utf8')) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed as Record<string, string>;
+          } catch { /* 文件不存在或已损坏：从空表重建 */ }
+          map[filename] = displayName;
+          await writeJsonAtomic(namesPath, map);
+        });
+      } catch { /* non-fatal: upload itself already succeeded */ }
+    }
     return reply.code(201).send({
       path: filePath,
       url: `/api/sessions/${session.id}/uploads/${filename}`,
@@ -1226,12 +1321,14 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     const stream = openSseStream({ request, reply, streams });
     if (stream.isClosed()) return;
     let lastSequence = after;
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
     const write = (event: any) => {
-      if (typeof event?.sequence === 'number') {
-        if (event.sequence <= lastSequence) return true;
-        lastSequence = event.sequence;
+      const payload = share ? redactEventForShare(event) : event;
+      if (typeof payload?.sequence === 'number') {
+        if (payload.sequence <= lastSequence) return true;
+        lastSequence = payload.sequence;
       }
-      return stream.write(`id: ${event.sequence}\nevent: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+      return stream.write(`id: ${payload.sequence}\nevent: ${payload.type}\ndata: ${JSON.stringify(payload)}\n\n`);
     };
     // 回放历史：逐行迭代 + 尊重背压。以前是 getEvents 先把整段历史物化成对象再逐条 write，
     // 实测 145 万行 / 235 MB 的会话能直接把 daemon 拖到 OOM；写不动 socket 还继续全速生产，
