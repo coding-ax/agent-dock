@@ -469,23 +469,25 @@ export const useDockStore = create<Store>(set => ({
       tab ? state.tabs.findIndex(item => item.id === tab.id) : -1;
 
     let existingIndex = -1;
-    // 1. 若引文前显式写了《文档标题》，优先按标题命中已打开阅读标签（精确优先，包含匹配仅在唯一时采用）
-    if (citationTitle) {
-      existingIndex = indexOfTab(pickByPaperTitle(citationTitle, ownerPaperTabs, tabTitles));
-    }
-    // 2. 若明确知道 paperId（多篇论文并排阅读时），精准命中对应的论文标签
-    if (existingIndex < 0 && paperId) {
+    // 1. 已解析的 paperId 优先于标题模糊匹配，避免《MapReduce》在只剩 Revisited 标签时误跳
+    if (paperId) {
       existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && item.paperId === paperId);
     }
-    // 3. 若明确知道 paperPath（例如聊天中直接上传的 PDF），按路径精准命中（保留大小写）
+    // 2. 明确路径时按路径精准命中（保留大小写）
     if (existingIndex < 0 && pathKey) {
       existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && normalizePaperPathKey(item.paperPath) === pathKey);
     }
-    // 4. 若仅有轮次标题（例如历史消息没有 paperId），按标题命中已打开标签
-    if (existingIndex < 0 && paperTitle) {
+    // 有 paperId/path 但标签已关时，不要再用标题模糊命中别的打开文档；交给下方重开逻辑。
+    const hasExactDocTarget = Boolean(paperId || pathKey);
+    // 3. 《文档标题》命中已打开标签（精确优先，包含匹配仅在唯一时采用）
+    if (existingIndex < 0 && !hasExactDocTarget && citationTitle) {
+      existingIndex = indexOfTab(pickByPaperTitle(citationTitle, ownerPaperTabs, tabTitles));
+    }
+    // 4. 仅有轮次标题时按标题命中已打开标签
+    if (existingIndex < 0 && !hasExactDocTarget && paperTitle) {
       existingIndex = indexOfTab(pickByPaperTitle(paperTitle, ownerPaperTabs, tabTitles));
     }
-    // 5. 若既没有显式引用标题、也没有轮次绑定论文，回退到当前激活或最近一个阅读标签
+    // 5. 若既没有显式目标，回退到当前激活或最近一个阅读标签
     const hasExplicitTarget = Boolean(citationTitle || paperId || pathKey || paperTitle);
     if (existingIndex < 0 && !hasExplicitTarget) {
       const activeId = state.paneViews[key]?.activeTabId;

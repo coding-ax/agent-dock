@@ -371,13 +371,13 @@ describe('Paper Reading store actions', () => {
       title: 'MapReduce',
       page: 1
     });
+    // 不传 newTab：走路径身份匹配，确认大小写不同不会复用同一标签
     state().openPaperReader({
       sessionId: 'ses-case',
       paperId: 'dddddddddddddddddddddddd',
       filePath: '/work/paper.pdf',
       title: 'MapReduce Revisited',
-      page: 1,
-      newTab: true
+      page: 1
     });
     expect(state().tabs).toHaveLength(2);
     expect(state().tabs.map(tab => tab.paperPath)).toEqual(['/work/Paper.pdf', '/work/paper.pdf']);
@@ -390,6 +390,27 @@ describe('Paper Reading store actions', () => {
     state().jumpPaperPage('ses-case', 5, 'exact short', undefined, undefined, undefined, 'MapReduce');
     expect(state().activeTabId).toBe(shortTab!.id);
     expect(state().tabs.find(tab => tab.id === shortTab!.id)).toMatchObject({ paperPage: 5, paperAnchorText: 'exact short' });
+
+    // 短标题标签已关、只剩长标题时：带着短文 paperId 跳转应重开短文，不能模糊命中 Revisited
+    state().closeTab(shortTab!.id);
+    expect(state().tabs).toHaveLength(1);
+    state().jumpPaperPage(
+      'ses-case',
+      9,
+      'reopen short',
+      'cccccccccccccccccccccccc',
+      'MapReduce',
+      '/work/Paper.pdf',
+      'MapReduce'
+    );
+    const reopened = state().tabs.find(tab => tab.paperId === 'cccccccccccccccccccccccc');
+    expect(reopened).toMatchObject({
+      paperId: 'cccccccccccccccccccccccc',
+      paperPath: '/work/Paper.pdf',
+      paperPage: 9,
+      paperAnchorText: 'reopen short'
+    });
+    expect(state().activeTabId).toBe(reopened!.id);
   });
 
   it('switches cleanly between two open paper tabs on cross-paper citation jumps and reopens closed papers', () => {
