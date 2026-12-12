@@ -324,12 +324,14 @@ export function PaperReaderPanel({
   // or auto-resume the session's last opened PDF when reopening Reading Mode.
   useEffect(() => {
     if (disabledReason) return;
-    const targetKey = initialPath ? `path:${initialPath}` : initialPaperId ? `id:${initialPaperId}` : undefined;
+    // missing: 占位不是可打开的文献 ID；保留 title 让 openDocument 走「找不到」提示。
+    const resolvedPaperId = initialPaperId && !initialPaperId.startsWith('missing:') ? initialPaperId : undefined;
+    const targetKey = initialPath ? `path:${initialPath}` : resolvedPaperId ? `id:${resolvedPaperId}` : initialTitle ? `missing:${initialTitle}` : undefined;
     const normPath = (p?: string) => p?.replace(/\\/g, '/').replace(/\/+$/, '');
     const alreadyLoaded = Boolean(
       paper
       && (
-        (initialPaperId && paper.paperId === initialPaperId)
+        (resolvedPaperId && paper.paperId === resolvedPaperId)
         || (initialPath && normPath(paper.lastPath) === normPath(initialPath))
       )
     );
@@ -338,7 +340,7 @@ export function PaperReaderPanel({
       if (!alreadyLoaded) {
         void openDocument({
           ...(initialPath ? { path: initialPath } : {}),
-          ...(initialPaperId ? { paperId: initialPaperId } : {}),
+          ...(resolvedPaperId ? { paperId: resolvedPaperId } : {}),
           ...(initialTitle ? { title: initialTitle } : {}),
           ...(targetPage !== undefined ? { jumpToPage: targetPage } : {})
         });

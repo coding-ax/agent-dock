@@ -10,6 +10,7 @@ import {
   extractTurnPaperRef,
   joinPdfTextForSearch,
   nearestZoteroColor,
+  isMissingPaperPlaceholder,
   paperTitleContainedIn,
   paperTitleExactMatch,
   paperTitleMatches,
@@ -166,6 +167,8 @@ describe('paper-utils', () => {
       item => [item.title],
       item => item.paperId
     )?.id).toBe('dup');
+    expect(isMissingPaperPlaceholder('missing:MapReduce')).toBe(true);
+    expect(isMissingPaperPlaceholder('abcdef1234567890')).toBe(false);
   });
 
   it('exports Zotero-style annotations grouped by page to Markdown and builds summary prompt', () => {

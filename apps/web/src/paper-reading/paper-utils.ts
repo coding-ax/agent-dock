@@ -459,6 +459,11 @@ export function paperTitleMatches(citedTitle: string | undefined, candidate: str
   return false;
 }
 
+/** 文库未就绪时 jumpPaperPage 写入的占位 paperId，不能当成真实文献身份。 */
+export function isMissingPaperPlaceholder(paperId: string | undefined): boolean {
+  return Boolean(paperId?.startsWith('missing:'));
+}
+
 /** 短引文被更长标题包含（如《Attention》→ Attention Is All You Need）；不含反向包含。 */
 export function paperTitleContainedIn(citedTitle: string | undefined, candidate: string | undefined): boolean {
   const a = normalizePaperTitleForMatch(citedTitle);

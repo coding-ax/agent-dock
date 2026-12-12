@@ -10,7 +10,7 @@ import { rehypeTextUnits } from './rehype-text-units';
 import { Check, Copy, FileText, ImageOff } from 'lucide-react';
 import { Highlight, Prism, themes } from 'prism-react-renderer';
 import { formatLineRange, isImageFilePath, localFileLink, parseFileLink } from './file-preview-link';
-import { isPdfFilePath, paperTitleContainedIn, paperTitleExactMatch, pickByPaperTitle, type PaperCandidateItem } from './paper-reading/paper-utils';
+import { isMissingPaperPlaceholder, isPdfFilePath, paperTitleContainedIn, paperTitleExactMatch, pickByPaperTitle, type PaperCandidateItem } from './paper-reading/paper-utils';
 import './paper-reading/paper-citation.css';
 import { useDockStore } from './store';
 import { HoverTooltip } from './HoverTooltip';
@@ -569,6 +569,7 @@ export const MarkdownContent = memo(function MarkdownContent({
                 const openExact = useDockStore.getState().tabs.find(tab =>
                   tab.kind === 'paper'
                   && (tab.ownerSessionId === sessionId || tab.anchorSessionId === sessionId)
+                  && !isMissingPaperPlaceholder(tab.paperId)
                   && (
                     paperTitleExactMatch(citedTitle, tab.paperTitle)
                     || paperTitleExactMatch(citedTitle, tab.title)
@@ -576,7 +577,8 @@ export const MarkdownContent = memo(function MarkdownContent({
                 );
                 if (openExact) {
                   targetPaperId = openExact.paperId;
-                  targetPaperPath = openExact.paperPath;
+                  // 有 paperId 时不要带回可能过期的工作区路径；open 接口会优先走 path。
+                  targetPaperPath = openExact.paperId ? undefined : openExact.paperPath;
                   targetPaperTitle = openExact.paperTitle || citedTitle;
                 } else {
                   const cached = qc?.getQueryData<{ items?: PaperCandidateItem[] }>(['session-papers', sessionId]);
@@ -588,11 +590,11 @@ export const MarkdownContent = memo(function MarkdownContent({
                   );
                   if (hit) {
                     targetPaperId = hit.paperId;
-                    targetPaperPath = hit.path;
+                    targetPaperPath = hit.paperId ? undefined : hit.path;
                     targetPaperTitle = hit.title || citedTitle;
                   } else if (paperTitleContainedIn(citedTitle, paperTitle)) {
                     targetPaperId = paperId;
-                    targetPaperPath = paperPath;
+                    targetPaperPath = paperId ? undefined : paperPath;
                     targetPaperTitle = paperTitle;
                   }
                 }

@@ -406,11 +406,28 @@ describe('Paper Reading store actions', () => {
     const reopened = state().tabs.find(tab => tab.paperId === 'cccccccccccccccccccccccc');
     expect(reopened).toMatchObject({
       paperId: 'cccccccccccccccccccccccc',
-      paperPath: '/work/Paper.pdf',
       paperPage: 9,
       paperAnchorText: 'reopen short'
     });
+    // 有真实 paperId 时不锁死工作区路径，避免同路径文件被替换后打开错文档
+    expect(reopened?.paperPath).toBeUndefined();
     expect(state().activeTabId).toBe(reopened!.id);
+  });
+
+  it('upgrades missing: placeholder tabs once the library resolves a real paperId', () => {
+    state().setSession('ses-miss');
+    state().jumpPaperPage('ses-miss', 3, 'quote', undefined, undefined, undefined, 'MapReduce');
+    expect(state().tabs).toHaveLength(1);
+    expect(state().tabs[0]).toMatchObject({ paperId: 'missing:MapReduce', paperPage: 3 });
+
+    state().jumpPaperPage('ses-miss', 8, 'quote2', 'eeeeeeeeeeeeeeeeeeeeeeee', 'MapReduce', '/stale/MapReduce.pdf', 'MapReduce');
+    expect(state().tabs).toHaveLength(1);
+    expect(state().tabs[0]).toMatchObject({
+      paperId: 'eeeeeeeeeeeeeeeeeeeeeeee',
+      paperPage: 8,
+      paperAnchorText: 'quote2'
+    });
+    expect(state().tabs[0]?.paperPath).toBeUndefined();
   });
 
   it('switches cleanly between two open paper tabs on cross-paper citation jumps and reopens closed papers', () => {

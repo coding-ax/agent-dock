@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { bi } from './i18n';
 import { loadSessionReadingState, saveSessionReadingState } from './paper-reading/paper-session-memory';
-import { pickByPaperTitle } from './paper-reading/paper-utils';
+import { isMissingPaperPlaceholder, paperTitleExactMatch, pickByPaperTitle } from './paper-reading/paper-utils';
 import type { RouteMode } from './session-url';
 import type { OptimisticMessage } from './timeline';
 
@@ -458,6 +458,8 @@ export const useDockStore = create<Store>(set => ({
     const key = paneKey(owner);
     const nextPage = Math.max(1, Math.trunc(page));
     const cleanAnchor = anchorText?.trim() || undefined;
+    // 占位 missing:… 只表示「文库未命中」，不能锁死后续真实 paperId 解析。
+    const resolvedPaperId = paperId && !isMissingPaperPlaceholder(paperId) ? paperId : undefined;
     const pathKey = normalizePaperPathKey(paperPath);
     const ownerPaperTabs = state.tabs.filter(item => item.kind === 'paper' && item.ownerSessionId === owner);
     const tabTitles = (tab: PaneTab) => [
@@ -470,25 +472,50 @@ export const useDockStore = create<Store>(set => ({
 
     let existingIndex = -1;
     // 1. 已解析的 paperId 优先于标题模糊匹配，避免《MapReduce》在只剩 Revisited 标签时误跳
-    if (paperId) {
-      existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && item.paperId === paperId);
+    if (resolvedPaperId) {
+      existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && item.paperId === resolvedPaperId);
     }
     // 2. 明确路径时按路径精准命中（保留大小写）
     if (existingIndex < 0 && pathKey) {
       existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && normalizePaperPathKey(item.paperPath) === pathKey);
     }
+    // 文库已解析到真实 ID 时，升级同标题的 missing: 占位标签，避免再开一张真文档标签。
+    if (existingIndex < 0 && resolvedPaperId) {
+      const upgradeTitle = citationTitle?.trim() || paperTitle?.trim();
+      if (upgradeTitle) {
+        existingIndex = state.tabs.findIndex(item =>
+          item.kind === 'paper'
+          && item.ownerSessionId === owner
+          && isMissingPaperPlaceholder(item.paperId)
+          && (
+            paperTitleExactMatch(upgradeTitle, item.paperTitle)
+            || paperTitleExactMatch(upgradeTitle, item.title)
+          )
+        );
+      }
+    }
     // 有 paperId/path 但标签已关时，不要再用标题模糊命中别的打开文档；交给下方重开逻辑。
-    const hasExactDocTarget = Boolean(paperId || pathKey);
-    // 3. 《文档标题》命中已打开标签（精确优先，包含匹配仅在唯一时采用）
+    const hasExactDocTarget = Boolean(resolvedPaperId || pathKey);
+    // 3. 《文档标题》命中已打开标签（精确优先，包含匹配仅在唯一时采用；忽略 missing: 占位）
     if (existingIndex < 0 && !hasExactDocTarget && citationTitle) {
-      existingIndex = indexOfTab(pickByPaperTitle(citationTitle, ownerPaperTabs, tabTitles, tab => tab.paperId));
+      existingIndex = indexOfTab(pickByPaperTitle(
+        citationTitle,
+        ownerPaperTabs.filter(tab => !isMissingPaperPlaceholder(tab.paperId)),
+        tabTitles,
+        tab => tab.paperId
+      ));
     }
     // 4. 仅有轮次标题时按标题命中已打开标签
     if (existingIndex < 0 && !hasExactDocTarget && paperTitle) {
-      existingIndex = indexOfTab(pickByPaperTitle(paperTitle, ownerPaperTabs, tabTitles, tab => tab.paperId));
+      existingIndex = indexOfTab(pickByPaperTitle(
+        paperTitle,
+        ownerPaperTabs.filter(tab => !isMissingPaperPlaceholder(tab.paperId)),
+        tabTitles,
+        tab => tab.paperId
+      ));
     }
     // 5. 若既没有显式目标，回退到当前激活或最近一个阅读标签
-    const hasExplicitTarget = Boolean(citationTitle || paperId || pathKey || paperTitle);
+    const hasExplicitTarget = Boolean(citationTitle || resolvedPaperId || pathKey || paperTitle);
     if (existingIndex < 0 && !hasExplicitTarget) {
       const activeId = state.paneViews[key]?.activeTabId;
       existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && item.id === activeId);
@@ -504,7 +531,7 @@ export const useDockStore = create<Store>(set => ({
     if (existingIndex < 0) {
       // 若指定了 paperId 或 paperPath 但该论文标签已关闭，自动新开标签并跳到目标页与锚点行
       const reopenTitle = citationTitle?.trim() || paperTitle?.trim();
-      if (paperId || paperPath) {
+      if (resolvedPaperId || paperPath) {
         const base = `paper:${owner}`;
         let tabId = state.tabs.some(item => item.id === base) ? `${base}:${paperTabSeq++}` : base;
         while (state.tabs.some(item => item.id === tabId)) {
@@ -515,8 +542,9 @@ export const useDockStore = create<Store>(set => ({
           kind: 'paper',
           ownerSessionId: owner,
           anchorSessionId: sessionId,
-          ...(paperId ? { paperId } : {}),
-          ...(paperPath ? { paperPath } : {}),
+          ...(resolvedPaperId ? { paperId: resolvedPaperId } : {}),
+          // 有真实 paperId 时不要锁死可能被替换的工作区路径
+          ...(!resolvedPaperId && paperPath ? { paperPath } : {}),
           ...(reopenTitle ? { paperTitle: reopenTitle } : {}),
           paperPage: nextPage,
           ...(cleanAnchor ? { paperAnchorText: cleanAnchor } : {}),
@@ -525,7 +553,7 @@ export const useDockStore = create<Store>(set => ({
           title: reopenTitle || bi('阅读模式', 'Reading Mode')
         }];
         const view: PaneView = { paneOpen: true, activeTabId: tabId };
-        saveSessionReadingState(owner, { open: true, ...(paperId ? { paperId } : {}), page: nextPage });
+        saveSessionReadingState(owner, { open: true, ...(resolvedPaperId ? { paperId: resolvedPaperId } : {}), page: nextPage });
         return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
       }
       // 显式指定了标题但既未打开也查不到 paperId/path：仍新开标签让阅读器展示明确的「文件已关闭且找不到」提示
@@ -555,14 +583,19 @@ export const useDockStore = create<Store>(set => ({
     }
     const existing = state.tabs[existingIndex]!;
     const tabs = [...state.tabs];
+    const nextPaperId = resolvedPaperId || (isMissingPaperPlaceholder(existing.paperId) ? undefined : existing.paperId);
     tabs[existingIndex] = {
       ...existing,
+      ...(resolvedPaperId ? { paperId: resolvedPaperId } : {}),
+      ...(resolvedPaperId ? { paperPath: undefined } : pathKey ? { paperPath } : {}),
+      ...(citationTitle || paperTitle ? { paperTitle: citationTitle?.trim() || paperTitle?.trim() || existing.paperTitle } : {}),
       paperPage: nextPage,
       paperAnchorText: cleanAnchor,
-      paperNonce: (existing.paperNonce ?? 0) + 1
+      paperNonce: (existing.paperNonce ?? 0) + 1,
+      title: citationTitle?.trim() || paperTitle?.trim() || existing.title
     };
     const view: PaneView = { paneOpen: true, activeTabId: existing.id };
-    saveSessionReadingState(owner, { open: true, page: nextPage, ...(existing.paperId ? { paperId: existing.paperId } : {}) });
+    saveSessionReadingState(owner, { open: true, page: nextPage, ...(nextPaperId ? { paperId: nextPaperId } : {}) });
     return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
   }),
   dispatchPaperPrompt: (sessionId, prompt, autoSend = true) => set(state => ({
