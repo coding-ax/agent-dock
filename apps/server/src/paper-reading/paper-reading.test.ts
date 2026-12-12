@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
 import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName } from 'pdf-lib';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -28,10 +28,18 @@ afterEach(() => {
   }
 });
 
-function createFakeApp(sessionCwd: string, homeDir: string, role: 'master' | 'session' = 'master') {
+function createFakeApp(
+  sessionCwd: string,
+  homeDir: string,
+  role: 'master' | 'session' = 'master',
+  extraSessions: Record<string, string> = {}
+) {
   const app = Fastify();
   app.addHook('onRequest', async request => {
-    (request as unknown as { webClaim?: { kind: 'master' | 'session' } }).webClaim = { kind: role };
+    // 测试可通过 x-test-role 头按请求切换主人 / 会话分享令牌身份。
+    const override = request.headers['x-test-role'];
+    const kind = override === 'session' || override === 'master' ? override : role;
+    (request as unknown as { webClaim?: { kind: 'master' | 'session' } }).webClaim = { kind };
   });
   app.setErrorHandler((error, _req, reply) => {
     if (error instanceof RuntimeError) {
@@ -41,8 +49,9 @@ function createFakeApp(sessionCwd: string, homeDir: string, role: 'master' | 'se
   });
   const runtime = {
     async getSession(id: string) {
-      if (id !== 'ses-1') return undefined;
-      return { id: 'ses-1', cwd: sessionCwd };
+      if (id === 'ses-1') return { id: 'ses-1', cwd: sessionCwd };
+      if (extraSessions[id]) return { id, cwd: extraSessions[id] };
+      return undefined;
     }
   } as any;
   const store = new PaperReadingStore(join(homeDir, '.agentdock', 'paper-reading'));
@@ -355,5 +364,134 @@ describe('PaperReadingStore & routes', () => {
     // Normal prompt without [paper:...] stays untouched
     const normal = await expandPaperReadingAgentPrompt(store, 'ses-1', 'master', 'hello world');
     expect(normal).toBeUndefined();
+  });
+
+  it('isolates annotations per session for share tokens and keeps every opener session authorized', async () => {
+    const homeDir = makeTempDir('paper-iso-home-');
+    const wsA = makeTempDir('paper-iso-a-');
+    const wsB = makeTempDir('paper-iso-b-');
+    writeFileSync(join(wsA, 'same.pdf'), MINIMAL_PDF);
+    writeFileSync(join(wsB, 'same.pdf'), MINIMAL_PDF);
+
+    const { app, runtime, store } = createFakeApp(wsA, homeDir, 'master', { 'ses-2': wsB });
+    await registerPaperReadingRoutes(app, runtime, { store, homeDir });
+
+    // 主人在会话 A 打开并写下私密批注
+    const openA = await app.inject({ method: 'POST', url: '/api/sessions/ses-1/papers/open', payload: { path: 'same.pdf' } });
+    const paperId = openA.json().paper.paperId as string;
+    const privateNote = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/ses-1/papers/${paperId}/annotations`,
+      payload: { page: 1, quote: 'private', comment: 'master only', rects: [{ x: 0.1, y: 0.1, w: 0.2, h: 0.02 }] }
+    });
+    const privateId = privateNote.json().annotation.id as string;
+
+    // 会话 B 的分享令牌访客打开同一份 PDF：看不到会话 A 的批注
+    const asGuest = { 'x-test-role': 'session' };
+    const openB = await app.inject({ method: 'POST', url: '/api/sessions/ses-2/papers/open', headers: asGuest, payload: { path: 'same.pdf' } });
+    expect(openB.statusCode).toBe(200);
+    expect(openB.json().paper.paperId).toBe(paperId);
+    expect(openB.json().paper.annotations).toHaveLength(0);
+
+    // 也无法改写 / 删除会话 A 的批注
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/ses-2/papers/${paperId}/annotations/${privateId}`,
+      headers: asGuest,
+      payload: { comment: 'hacked' }
+    });
+    expect(patchRes.statusCode).toBe(404);
+    const deleteRes = await app.inject({ method: 'DELETE', url: `/api/sessions/ses-2/papers/${paperId}/annotations/${privateId}`, headers: asGuest });
+    expect(deleteRes.statusCode).toBe(200);
+    expect(deleteRes.json().deleted).toBe(false);
+
+    // 访客自己的批注只在会话 B 作用域内可见
+    await app.inject({
+      method: 'POST',
+      url: `/api/sessions/ses-2/papers/${paperId}/annotations`,
+      headers: asGuest,
+      payload: { page: 1, quote: 'guest', rects: [{ x: 0.3, y: 0.3, w: 0.2, h: 0.02 }] }
+    });
+    const guestView = await app.inject({ method: 'GET', url: `/api/sessions/ses-2/papers/${paperId}`, headers: asGuest });
+    expect(guestView.json().paper.annotations.map((item: { quote: string }) => item.quote)).toEqual(['guest']);
+
+    // 会话 A 的分享链接在会话 B 打开同一 PDF 后依然可用，主人仍看到全部批注且私密批注未被改动
+    const shareA = await app.inject({ method: 'GET', url: `/api/sessions/ses-1/papers/${paperId}`, headers: asGuest });
+    expect(shareA.statusCode).toBe(200);
+    expect(shareA.json().paper.annotations.map((item: { quote: string }) => item.quote)).toEqual(['private']);
+    const masterView = await app.inject({ method: 'GET', url: `/api/sessions/ses-1/papers/${paperId}` });
+    const masterAnnotations = masterView.json().paper.annotations as Array<{ id: string; comment: string }>;
+    expect(masterAnnotations).toHaveLength(2);
+    expect(masterAnnotations.find(item => item.id === privateId)?.comment).toBe('master only');
+
+    await app.close();
+  });
+
+  it('never leaks host absolute paths to session share tokens', async () => {
+    const homeDir = makeTempDir('paper-redact-home-');
+    const ws = makeTempDir('paper-redact-ws-');
+    const uploadDir = join(homeDir, '.agentdock', 'uploads', 'ses-1');
+    mkdirSync(uploadDir, { recursive: true });
+    const uploaded = join(uploadDir, '1796472865855-abcdef123456.pdf');
+    writeFileSync(uploaded, MINIMAL_PDF);
+
+    const { app, runtime, store } = createFakeApp(ws, homeDir, 'session');
+    await registerPaperReadingRoutes(app, runtime, { store, homeDir });
+
+    const listRes = await app.inject({ method: 'GET', url: '/api/sessions/ses-1/papers' });
+    const items = listRes.json().items as Array<{ path: string }>;
+    expect(items).toHaveLength(1);
+    expect(items[0]!.path).toBe('~/.agentdock/uploads/ses-1/1796472865855-abcdef123456.pdf');
+
+    // 脱敏后的 `~/` 路径仍可直接回传打开
+    const openRes = await app.inject({ method: 'POST', url: '/api/sessions/ses-1/papers/open', payload: { path: items[0]!.path } });
+    expect(openRes.statusCode).toBe(200);
+    const body = JSON.stringify(openRes.json());
+    expect(body).not.toContain(homeDir);
+    expect(openRes.json().paper.pinnedPath).toBeUndefined();
+    expect(openRes.json().paper.sessionIds).toBeUndefined();
+
+    const getRes = await app.inject({ method: 'GET', url: `/api/sessions/ses-1/papers/${openRes.json().paper.paperId}` });
+    expect(JSON.stringify(getRes.json())).not.toContain(homeDir);
+
+    await app.close();
+  });
+
+  it('re-validates the real path before streaming so a swapped symlink cannot expose sensitive files', async () => {
+    const homeDir = makeTempDir('paper-toctou-home-');
+    const ws = makeTempDir('paper-toctou-ws-');
+    const pdfPath = join(ws, 'swap.pdf');
+    writeFileSync(pdfPath, MINIMAL_PDF);
+    const sshDir = join(homeDir, '.ssh');
+    mkdirSync(sshDir, { recursive: true });
+    writeFileSync(join(sshDir, 'id_rsa.pdf'), MINIMAL_PDF);
+
+    const { app, runtime, store } = createFakeApp(ws, homeDir);
+    await registerPaperReadingRoutes(app, runtime, { store, homeDir });
+    const openRes = await app.inject({ method: 'POST', url: '/api/sessions/ses-1/papers/open', payload: { path: 'swap.pdf' } });
+    const { paper, fileUrl } = openRes.json();
+
+    rmSync(pdfPath);
+    symlinkSync(join(sshDir, 'id_rsa.pdf'), pdfPath);
+
+    const fileRes = await app.inject({ method: 'GET', url: fileUrl });
+    expect(fileRes.statusCode).toBe(403);
+    const exportRes = await app.inject({ method: 'GET', url: `/api/sessions/ses-1/papers/${paper.paperId}/export-pdf` });
+    expect(exportRes.statusCode).toBe(403);
+
+    await app.close();
+  });
+
+  it('refuses inline translation for session share tokens', async () => {
+    const homeDir = makeTempDir('paper-tr-home-');
+    const ws = makeTempDir('paper-tr-ws-');
+    const { app, runtime, store } = createFakeApp(ws, homeDir, 'session');
+    let called = false;
+    const llmService = { run: async () => { called = true; return { text: 'x', model: 'm' }; } } as any;
+    await registerPaperReadingRoutes(app, runtime, { store, homeDir, llmService });
+    const res = await app.inject({ method: 'POST', url: '/api/sessions/ses-1/papers/translate/stream', payload: { text: 'hello' } });
+    expect(res.statusCode).toBe(403);
+    expect(called).toBe(false);
+    await app.close();
   });
 });

@@ -46,7 +46,7 @@ import type { SourceRouterService } from './sources-router/service.js';
 import { registerTerminalWebSockets } from './terminal-ws.js';
 import { registerFsRoutes } from './fs-routes.js';
 import { expandPaperReadingAgentPrompt, registerPaperReadingRoutes } from './paper-reading/routes.js';
-import { PaperReadingStore } from './paper-reading/store.js';
+import { PaperReadingStore, writeJsonAtomic } from './paper-reading/store.js';
 import { registerLlmRoutes, type LlmRoutesOptions } from './llm/service.js';
 import { registerSideChatConfigRoutes, type SideChatConfigService } from './side-chat-config.js';
 import { registerAskUserQuestionRoutes, type AskUserQuestionService } from './ask-user-question.js';
@@ -1168,6 +1168,18 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     return safeSuffix;
   };
 
+  const uploadNamesLocks = new Map<string, Promise<unknown>>();
+  const withUploadNamesLock = <T>(key: string, fn: () => Promise<T>): Promise<T> => {
+    const previous = uploadNamesLocks.get(key) ?? Promise.resolve();
+    const next = previous.catch(() => undefined).then(fn);
+    const tracked = next.finally(() => {
+      if (uploadNamesLocks.get(key) === tracked) uploadNamesLocks.delete(key);
+    });
+    tracked.catch(() => undefined);
+    uploadNamesLocks.set(key, tracked);
+    return next;
+  };
+
   app.post<{ Params: { id: string } }>('/api/sessions/:id/uploads', async (request, reply) => {
     const session = await runtime.getSession(request.params.id);
     if (!session) throw new RuntimeError('SESSION_NOT_FOUND', 'Session not found', 404);
@@ -1193,11 +1205,19 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     await writeFile(filePath, buffer);
     if (originalName) {
       const namesPath = join(uploadDir, '.upload-names.json');
+      const displayName = originalName;
+      // 同一会话并发上传多个文件时按 uploadDir 串行 read-modify-write，并以临时文件 rename 原子替换，
+      // 避免互相覆盖丢失文件名或写出半截 JSON。
       try {
-        const raw = await readFile(namesPath, 'utf8').catch(() => '{}');
-        const map = JSON.parse(raw) as Record<string, string>;
-        map[filename] = originalName;
-        await writeFile(namesPath, JSON.stringify(map, null, 2), 'utf8');
+        await withUploadNamesLock(uploadDir, async () => {
+          let map: Record<string, string> = {};
+          try {
+            const parsed = JSON.parse(await readFile(namesPath, 'utf8')) as unknown;
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) map = parsed as Record<string, string>;
+          } catch { /* 文件不存在或已损坏：从空表重建 */ }
+          map[filename] = displayName;
+          await writeJsonAtomic(namesPath, map);
+        });
       } catch { /* non-fatal: upload itself already succeeded */ }
     }
     return reply.code(201).send({

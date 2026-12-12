@@ -24,6 +24,7 @@ const MAX_TAG_LENGTH = 48;
 const MAX_RECTS = 120;
 const MAX_ANNOTATIONS_PER_PAPER = 2000;
 const MAX_PDF_BYTES = 80 * 1024 * 1024;
+const MAX_SESSION_IDS = 200;
 
 interface PaperIndexEntry {
   paperId: string;
@@ -33,6 +34,7 @@ interface PaperIndexEntry {
   pageCount?: number;
   lastPath: string;
   lastSessionId?: string;
+  sessionIds?: string[];
   pinnedPath?: string;
   annotationCount: number;
   lastPage: number;
@@ -127,7 +129,7 @@ function normalizePageNumber(raw: unknown, fallback = 1): number {
   return n;
 }
 
-async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
+export async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
   const tmpPath = `${filePath}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
   await writeFile(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
@@ -136,6 +138,27 @@ async function writeJsonAtomic(filePath: string, data: unknown): Promise<void> {
 
 function isValidPaperId(paperId: string): boolean {
   return /^[a-f0-9]{16,64}$/.test(paperId);
+}
+
+function mergeSessionIds(existing: { sessionIds?: string[]; lastSessionId?: string } | undefined, sessionId?: string): string[] {
+  const ids = [...(existing?.sessionIds ?? [])];
+  if (existing?.lastSessionId && !ids.includes(existing.lastSessionId)) ids.push(existing.lastSessionId);
+  if (sessionId) {
+    const at = ids.indexOf(sessionId);
+    if (at >= 0) ids.splice(at, 1);
+    ids.push(sessionId);
+  }
+  return ids.slice(-MAX_SESSION_IDS);
+}
+
+/** 会话是否被授权访问该文献（兼容只有 lastSessionId 的旧记录）。 */
+export function paperAllowsSession(record: { sessionIds?: string[]; lastSessionId?: string }, sessionId: string): boolean {
+  return Boolean(record.sessionIds?.includes(sessionId) || record.lastSessionId === sessionId);
+}
+
+/** 标注是否属于指定会话作用域；未带 sessionId 的旧标注视为主人全局标注，不对分享令牌开放。 */
+export function annotationInSession(annotation: PaperAnnotation, sessionId: string): boolean {
+  return annotation.sessionId === sessionId;
 }
 
 export class PaperReadingStore {
@@ -158,6 +181,7 @@ export class PaperReadingStore {
     const tracked = next.finally(() => {
       if (this.locks.get(key) === tracked) this.locks.delete(key);
     });
+    tracked.catch(() => undefined);
     this.locks.set(key, tracked);
     return next;
   }
@@ -205,6 +229,7 @@ export class PaperReadingStore {
         ...(record.pageCount !== undefined ? { pageCount: record.pageCount } : {}),
         lastPath: record.lastPath,
         ...(record.lastSessionId ? { lastSessionId: record.lastSessionId } : {}),
+        ...(record.sessionIds?.length ? { sessionIds: record.sessionIds } : {}),
         ...(record.pinnedPath ? { pinnedPath: record.pinnedPath } : {}),
         annotationCount: record.annotations.length,
         lastPage: record.readingState.lastPage,
@@ -227,7 +252,7 @@ export class PaperReadingStore {
   async listRecentEntries(limit = 30, sessionId?: string): Promise<PaperIndexEntry[]> {
     const index = await this.readIndex();
     const entries = Object.values(index.papers).filter(entry =>
-      !sessionId || entry.lastSessionId === sessionId
+      !sessionId || paperAllowsSession(entry, sessionId)
     );
     entries.sort((left, right) => right.updatedAt.localeCompare(left.updatedAt));
     return entries.slice(0, Math.max(1, limit));
@@ -317,6 +342,7 @@ export class PaperReadingStore {
           size: info.size,
           lastPath: input.filePath,
           ...(input.sessionId ? { lastSessionId: input.sessionId } : {}),
+          sessionIds: mergeSessionIds(existing, input.sessionId),
           ...(pinnedPath ? { pinnedPath } : {}),
           updatedAt: now
         };
@@ -328,7 +354,7 @@ export class PaperReadingStore {
           fileName: preferredFileName,
           size: info.size,
           lastPath: input.filePath,
-          ...(input.sessionId ? { lastSessionId: input.sessionId } : {}),
+          ...(input.sessionId ? { lastSessionId: input.sessionId, sessionIds: [input.sessionId] } : {}),
           ...(pinnedPath ? { pinnedPath } : {}),
           readingState: {
             lastPage: 1,
@@ -391,7 +417,7 @@ export class PaperReadingStore {
     });
   }
 
-  async createAnnotation(paperId: string, input: CreateAnnotationInput): Promise<{ annotation: PaperAnnotation; paper: PaperDocumentRecord }> {
+  async createAnnotation(paperId: string, input: CreateAnnotationInput, options: { sessionId?: string } = {}): Promise<{ annotation: PaperAnnotation; paper: PaperDocumentRecord }> {
     return this.withLock(paperId, async () => {
       const existing = await this.getPaper(paperId);
       if (!existing) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
@@ -416,6 +442,7 @@ export class PaperReadingStore {
         tags: normalizeTags(input.tags),
         rects,
         ...(textOffset ? { textOffset } : {}),
+        ...(options.sessionId ? { sessionId: options.sessionId } : {}),
         createdAt: now,
         updatedAt: now
       };
@@ -433,12 +460,15 @@ export class PaperReadingStore {
   async updateAnnotation(
     paperId: string,
     annotationId: string,
-    patch: UpdateAnnotationInput
+    patch: UpdateAnnotationInput,
+    options: { scopeSessionId?: string } = {}
   ): Promise<{ annotation: PaperAnnotation; paper: PaperDocumentRecord }> {
     return this.withLock(paperId, async () => {
       const existing = await this.getPaper(paperId);
       if (!existing) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-      const index = existing.annotations.findIndex(item => item.id === annotationId);
+      const index = existing.annotations.findIndex(item =>
+        item.id === annotationId && (!options.scopeSessionId || annotationInSession(item, options.scopeSessionId))
+      );
       if (index < 0) throw new RuntimeError('ANNOTATION_NOT_FOUND', '未找到对应标注', 404);
       const prev = existing.annotations[index]!;
       const now = new Date().toISOString();
@@ -464,11 +494,17 @@ export class PaperReadingStore {
     });
   }
 
-  async deleteAnnotation(paperId: string, annotationId: string): Promise<{ deleted: boolean; paper: PaperDocumentRecord }> {
+  async deleteAnnotation(
+    paperId: string,
+    annotationId: string,
+    options: { scopeSessionId?: string } = {}
+  ): Promise<{ deleted: boolean; paper: PaperDocumentRecord }> {
     return this.withLock(paperId, async () => {
       const existing = await this.getPaper(paperId);
       if (!existing) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-      const filtered = existing.annotations.filter(item => item.id !== annotationId);
+      const filtered = existing.annotations.filter(item =>
+        item.id !== annotationId || (options.scopeSessionId !== undefined && !annotationInSession(item, options.scopeSessionId))
+      );
       const deleted = filtered.length !== existing.annotations.length;
       if (!deleted) return { deleted: false, paper: existing };
       const now = new Date().toISOString();

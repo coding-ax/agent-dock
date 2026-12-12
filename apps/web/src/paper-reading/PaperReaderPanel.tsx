@@ -148,6 +148,10 @@ export function PaperReaderPanel({
   const lastOpenedKeyRef = useRef<string | undefined>(undefined);
   const lastJumpKeyRef = useRef<string | undefined>(undefined);
   const stateSaveTimerRef = useRef<number | undefined>(undefined);
+  /** 递增的打开请求序号：只有最后一次 openDocument 的响应能落地，防止慢响应覆盖后选文档。 */
+  const openSeqRef = useRef(0);
+  /** 恢复滚动位置时已消费的引文跳转 key：未消费的显式跳转优先于 localStorage 里的旧 scrollTop。 */
+  const restoreJumpKeyRef = useRef<string | undefined>(undefined);
 
   const [paper, setPaper] = useState<PaperDocumentRecord | undefined>(undefined);
   const [fileUrl, setFileUrl] = useState<string | undefined>(undefined);
@@ -254,6 +258,8 @@ export function PaperReaderPanel({
 
   const openDocument = useCallback(async (input: { path?: string; paperId?: string; title?: string; jumpToPage?: number }) => {
     if (disabledReason) return;
+    const seq = ++openSeqRef.current;
+    const isStale = () => seq !== openSeqRef.current;
     setOpeningPaper(true);
     setOpenError(undefined);
     setSelection(null);
@@ -265,6 +271,8 @@ export function PaperReaderPanel({
         ...(input.paperId ? { paperId: input.paperId } : {}),
         ...(input.title ? { title: input.title } : {})
       });
+      // 期间用户已切到别的文档（或连续点了跨文档引文）：丢弃这次过期响应。
+      if (isStale()) return;
       setPaper(response.paper);
       setFileUrl(response.fileUrl);
       lastOpenedKeyRef.current = response.paper.lastPath
@@ -294,6 +302,7 @@ export function PaperReaderPanel({
       });
       void qc.invalidateQueries({ queryKey: ['session-papers', sessionId] });
     } catch (error) {
+      if (isStale()) return;
       const msg = error instanceof Error ? error.message : '';
       const notFound = /not found|不存在|未找到|移走|404/i.test(msg);
       if (notFound && input.title?.trim()) {
@@ -306,7 +315,7 @@ export function PaperReaderPanel({
       }
       setLibraryOpen(false);
     } finally {
-      setOpeningPaper(false);
+      if (!isStale()) setOpeningPaper(false);
     }
   }, [L, disabledReason, qc, sessionId, syncPaperTab, tabId]);
 
@@ -348,13 +357,15 @@ export function PaperReaderPanel({
       }
     }
     const jumpKey = targetPage !== undefined ? `${openNonce ?? 0}:${targetPage}:${targetAnchorText ?? ''}` : undefined;
-    if (jumpKey && targetPage !== undefined && paper?.paperId && numPages > 0 && jumpKey !== lastJumpKeyRef.current) {
+    // 等缩放自适应完成后再跳，否则跳转后缩放变化会把滚动位置带偏。
+    if (jumpKey && targetPage !== undefined && paper?.paperId && numPages > 0 && !autoFitPending && jumpKey !== lastJumpKeyRef.current) {
       // 跨标签跳转时，目标标签刚从 display:none 切回可见，等两帧布局稳定后再滚动，避免 scrollIntoView 失效；
       // 且仅在真正执行跳转后才写入 lastJumpKeyRef，防止中途重渲染清理 rAF 导致跳转被吞。
       let raf2: number | undefined;
       const raf1 = window.requestAnimationFrame(() => {
         raf2 = window.requestAnimationFrame(() => {
           lastJumpKeyRef.current = jumpKey;
+          restoreJumpKeyRef.current = jumpKey;
           scrollToPage(targetPage, !targetAnchorText);
           if (targetAnchorText) {
             setActiveJumpAnchor({ page: targetPage, text: targetAnchorText, nonce: openNonce ?? Date.now() });
@@ -366,7 +377,7 @@ export function PaperReaderPanel({
         if (raf2 !== undefined) window.cancelAnimationFrame(raf2);
       };
     }
-  }, [autoResume, disabledReason, initialPaperId, initialPath, initialTitle, numPages, openDocument, openNonce, paper?.lastPath, paper?.paperId, scrollToPage, sessionId, targetAnchorText, targetPage]);
+  }, [autoFitPending, autoResume, disabledReason, initialPaperId, initialPath, initialTitle, numPages, openDocument, openNonce, paper?.lastPath, paper?.paperId, scrollToPage, sessionId, targetAnchorText, targetPage]);
 
   // Load PDF document via pdf.js whenever fileUrl changes
   useEffect(() => {
@@ -424,8 +435,14 @@ export function PaperReaderPanel({
     if (!pdfDoc || numPages <= 0 || autoFitPending || !paper) return;
     const saved = loadSessionReadingState(sessionId);
     const samePaper = Boolean(saved && saved.paperId === paper.paperId);
-    if (targetPage !== undefined && targetPage > 1 && (!samePaper || !saved?.scrollTop)) {
-      const raf = window.requestAnimationFrame(() => scrollToPage(targetPage, true));
+    // 显式跳转（引文点击 / jumpPaperPage）尚未在本次加载中消费时，无论目标是否为第 1 页、
+    // 也无论 localStorage 是否记着旧 scrollTop，都以目标页为准，避免引文跳转被旧滚动位置吞掉。
+    const jumpKey = targetPage !== undefined ? `${openNonce ?? 0}:${targetPage}:${targetAnchorText ?? ''}` : undefined;
+    if (jumpKey && targetPage !== undefined && jumpKey !== restoreJumpKeyRef.current) {
+      const raf = window.requestAnimationFrame(() => {
+        restoreJumpKeyRef.current = jumpKey;
+        scrollToPage(targetPage, !targetAnchorText);
+      });
       return () => window.cancelAnimationFrame(raf);
     }
     if (samePaper && typeof saved?.scrollTop === 'number' && saved.scrollTop > 0 && viewportRef.current) {
@@ -444,10 +461,33 @@ export function PaperReaderPanel({
   }, [pdfDoc, numPages, autoFitPending, paper?.paperId]);
 
   // Track current visible page on scroll
+  const currentPageRef = useRef(currentPage);
+  currentPageRef.current = currentPage;
+  const paperId = paper?.paperId;
+  const paperTitle = paper?.title;
   useEffect(() => {
     const viewport = viewportRef.current;
-    if (!viewport || !pdfDoc || !paper) return;
+    if (!viewport || !pdfDoc || !paperId) return;
     let rafId: number | undefined;
+    let persistTimer: number | undefined;
+    let pendingPersist: { page: number; scrollTop: number } | undefined;
+    // localStorage 读写是同步的 JSON 序列化：滚动期间只记下最新位置，停顿后再统一落盘。
+    const flushPersist = () => {
+      if (persistTimer !== undefined) {
+        window.clearTimeout(persistTimer);
+        persistTimer = undefined;
+      }
+      if (!pendingPersist) return;
+      const snapshot = pendingPersist;
+      pendingPersist = undefined;
+      saveSessionReadingState(sessionId, {
+        open: true,
+        paperId,
+        ...(paperTitle ? { paperTitle } : {}),
+        page: snapshot.page,
+        scrollTop: snapshot.scrollTop
+      });
+    };
     const onScroll = () => {
       setSelection(null);
       setContextMenu(null);
@@ -456,7 +496,7 @@ export function PaperReaderPanel({
         rafId = undefined;
         const vpRect = viewport.getBoundingClientRect();
         const midY = vpRect.top + vpRect.height * 0.35;
-        let bestPage = currentPage;
+        let bestPage = currentPageRef.current;
         let bestDist = Infinity;
         for (const [pageNum, el] of pageElsRef.current.entries()) {
           const r = el.getBoundingClientRect();
@@ -466,26 +506,25 @@ export function PaperReaderPanel({
             bestPage = pageNum;
           }
         }
-        if (bestPage !== currentPage) {
+        if (bestPage !== currentPageRef.current) {
+          currentPageRef.current = bestPage;
           setCurrentPage(bestPage);
           setPageInput(String(bestPage));
-          scheduleSaveReadingState(paper.paperId, { lastPage: bestPage });
+          scheduleSaveReadingState(paperId, { lastPage: bestPage });
         }
-        saveSessionReadingState(sessionId, {
-          open: true,
-          paperId: paper.paperId,
-          paperTitle: paper.title,
-          page: bestPage,
-          scrollTop: Math.round(viewport.scrollTop)
-        });
+        pendingPersist = { page: bestPage, scrollTop: Math.round(viewport.scrollTop) };
+        if (persistTimer !== undefined) window.clearTimeout(persistTimer);
+        persistTimer = window.setTimeout(flushPersist, 400);
       });
     };
     viewport.addEventListener('scroll', onScroll, { passive: true });
     return () => {
       if (rafId !== undefined) window.cancelAnimationFrame(rafId);
       viewport.removeEventListener('scroll', onScroll);
+      // 卸载 / 切换文档前把最后的位置落盘，避免丢失停顿前最后 400ms 的滚动。
+      flushPersist();
     };
-  }, [currentPage, paper, pdfDoc, scheduleSaveReadingState]);
+  }, [paperId, paperTitle, pdfDoc, scheduleSaveReadingState, sessionId]);
 
   // Resolve current text selection inside the PDF viewport
   const captureSelectionSnapshot = useCallback((): SelectionSnapshot | null => {

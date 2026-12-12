@@ -13,13 +13,14 @@ import {
   resolveExistingInside,
   WorkspacePathError
 } from '../fs-paths.js';
-import { PaperReadingStore } from './store.js';
+import { annotationInSession, paperAllowsSession, PaperReadingStore } from './store.js';
 import { exportAnnotatedPdf } from './pdf-export.js';
 import { openSseStream } from '../sse-stream.js';
 import type { LlmEndpointService } from '../llm/service.js';
 import type {
   CreateAnnotationInput,
   PaperCandidateItem,
+  PaperDocumentRecord,
   UpdateAnnotationInput,
   UpdateReadingStateInput
 } from './types.js';
@@ -50,8 +51,14 @@ export async function expandPaperReadingAgentPrompt(
   const paperId = match[1]!;
   const resolved = await store.resolveReadablePdfPath(paperId).catch(() => undefined);
   if (!resolved) return undefined;
-  if (role === 'session' && resolved.record.lastSessionId !== sessionId) return undefined;
-  if (isSensitivePath(resolved.path)) return undefined;
+  if (role === 'session' && !paperAllowsSession(resolved.record, sessionId)) return undefined;
+  let realPath: string;
+  try {
+    realPath = realpathSync(resolved.path);
+  } catch {
+    return undefined;
+  }
+  if (isSensitivePath(resolved.path) || isSensitivePath(realPath)) return undefined;
   const citationRule = `[AgentDock 阅读模式引用规范] 禁止在句子中间或括号内穿插页码引用；请先把每一段完整说完，仅在关键段落末尾附最多 1 个定位标记（格式：第 N 页「引用该处的完整原文句子」；若同时引用多篇文档，请在页码前加书名号如《${resolved.record.title}》第 N 页「完整原文句子」），非关键段不引用，整条回答不超过 3–5 处。`;
   return `[文件] ${resolved.path}\n${citationRule}\n\n${prompt}`;
 }
@@ -169,6 +176,41 @@ async function listSessionUploadPdfs(uploadDir: string): Promise<Array<{ absolut
   return results;
 }
 
+function samePathOrInside(target: string, dir: string): string | undefined {
+  const rel = relative(dir, target);
+  if (rel === '') return '';
+  if (!rel || rel.startsWith('..') || isAbsolute(rel)) return undefined;
+  return rel;
+}
+
+/**
+ * 会话分享令牌看到的路径必须脱敏：工作区内给相对路径，家目录下给 `~/` 形式，其余只给文件名，
+ * 绝不下发宿主机绝对路径（用户名、目录结构等）。
+ */
+export function toClientSafePath(absPath: string | undefined, cwd: string, homeDir: string): string {
+  if (!absPath) return '';
+  const inCwd = cwd ? samePathOrInside(absPath, cwd) : undefined;
+  if (inCwd) return inCwd.replace(/\\/g, '/');
+  const inHome = samePathOrInside(absPath, homeDir);
+  if (inHome) return `~/${inHome.replace(/\\/g, '/')}`;
+  return basename(absPath);
+}
+
+/** 按调用方角色裁剪文献记录：分享令牌只拿到本会话作用域的标注，且不含绝对路径与授权会话列表。 */
+export function paperForRole(
+  record: PaperDocumentRecord,
+  role: 'master' | 'session',
+  ctx: { sessionId: string; cwd: string; homeDir: string }
+): PaperDocumentRecord {
+  if (role === 'master') return record;
+  const { sessionIds: _sessionIds, lastSessionId: _lastSessionId, pinnedPath: _pinnedPath, ...rest } = record;
+  return {
+    ...rest,
+    lastPath: toClientSafePath(record.lastPath, ctx.cwd, ctx.homeDir),
+    annotations: record.annotations.filter(item => annotationInSession(item, ctx.sessionId))
+  };
+}
+
 export async function registerPaperReadingRoutes(
   app: FastifyInstance,
   runtime: AgentDockRuntime,
@@ -193,7 +235,7 @@ export async function registerPaperReadingRoutes(
     if (!raw) throw new RuntimeError('INVALID_PATH', '缺少 PDF 文件路径', 400);
     const expanded = raw === '~'
       ? homeDir
-      : raw.startsWith('~/')
+      : (raw.startsWith('~/') || raw.startsWith('~\\'))
         ? join(homeDir, raw.slice(2))
         : raw;
     if (isSensitivePath(raw) || isSensitivePath(expanded)) {
@@ -234,6 +276,44 @@ export async function registerPaperReadingRoutes(
     return { absolute: realTarget, isUpload };
   };
 
+  /**
+   * 读取 PDF 字节前的最终复验：持久化记录里的路径可能在打开后被替换成指向敏感文件的软链，
+   * 因此必须对 realpath 重新做敏感路径校验；分享令牌还要求真实路径仍落在本会话可读根目录或文献副本目录内。
+   */
+  const assertReadableRealPath = (storedPath: string, ctx: { role: 'master' | 'session'; cwd: string; sessionId: string }): string => {
+    let realPath: string;
+    try {
+      realPath = realpathSync(storedPath);
+    } catch (error) {
+      badPath(error);
+    }
+    if (isSensitivePath(storedPath) || isSensitivePath(realPath)) {
+      throw new RuntimeError('SENSITIVE_FILE_BLOCKED', '禁止访问敏感文件', 403);
+    }
+    if (extname(realPath).toLowerCase() !== '.pdf') {
+      throw new RuntimeError('INVALID_PDF', '仅支持读取 PDF 文件', 400);
+    }
+    if (ctx.role === 'session') {
+      const roots = allowedReadRoots({
+        role: 'session',
+        cwd: ctx.cwd,
+        sessionId: ctx.sessionId,
+        homeDir,
+        ...(options.tempDir ? { tempDir: options.tempDir } : {})
+      });
+      if (!isRealPathWithinRoots(realPath, roots) && !isWithinDirectory(realPath, store.filesDir)) {
+        throw new RuntimeError('FORBIDDEN', '会话分享链接只能访问当前会话工作区、上传目录或文献副本中的 PDF', 403);
+      }
+    }
+    return realPath;
+  };
+
+  const assertSessionAccess = (record: PaperDocumentRecord, role: 'master' | 'session', sessionId: string, message: string) => {
+    if (role === 'session' && !paperAllowsSession(record, sessionId)) {
+      throw new RuntimeError('FORBIDDEN', message, 403);
+    }
+  };
+
   const fileUrlFor = (sessionId: string, paperId: string) =>
     `/api/sessions/${encodeURIComponent(sessionId)}/papers/${encodeURIComponent(paperId)}/file`;
 
@@ -270,7 +350,7 @@ export async function registerPaperReadingRoutes(
       const summaryTitleIsHash = summary ? /^\d{10,}-[a-f0-9]{8,}$/i.test(summary.title) : false;
       items.push({
         source: 'upload',
-        path: file.absolute,
+        path: role === 'session' ? toClientSafePath(file.absolute, session.cwd, homeDir) : file.absolute,
         name: displayName,
         title: summary && !summaryTitleIsHash ? summary.title : defaultTitle,
         size: file.size,
@@ -317,7 +397,7 @@ export async function registerPaperReadingRoutes(
       seenPaperIds.add(entry.paperId);
       items.push({
         source: 'library',
-        path: entry.lastPath,
+        path: role === 'session' ? toClientSafePath(entry.lastPath, session.cwd, homeDir) : entry.lastPath,
         name: entry.fileName,
         title: entry.title,
         size: entry.size,
@@ -345,11 +425,9 @@ export async function registerPaperReadingRoutes(
     if (body.paperId && !body.path) {
       const resolved = await store.resolveReadablePdfPath(body.paperId);
       if (!resolved) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献或其 PDF 文件已被移走', 404);
-      if (role === 'session' && resolved.record.lastSessionId !== session.id) {
-        throw new RuntimeError('FORBIDDEN', '会话分享链接只能打开本会话的文献', 403);
-      }
+      assertSessionAccess(resolved.record, role, session.id, '会话分享链接只能打开本会话的文献');
       return {
-        paper: resolved.record,
+        paper: paperForRole(resolved.record, role, { sessionId: session.id, cwd: session.cwd, homeDir }),
         fileUrl: fileUrlFor(session.id, resolved.record.paperId)
       };
     }
@@ -370,9 +448,9 @@ export async function registerPaperReadingRoutes(
       // 如果原始上传路径已过期但 paperId 已有持久化副本，自动兜底到 pinned 副本。
       if (body.paperId) {
         const fallback = await store.resolveReadablePdfPath(body.paperId);
-        if (fallback && (role === 'master' || fallback.record.lastSessionId === session.id)) {
+        if (fallback && (role === 'master' || paperAllowsSession(fallback.record, session.id))) {
           return {
-            paper: fallback.record,
+            paper: paperForRole(fallback.record, role, { sessionId: session.id, cwd: session.cwd, homeDir }),
             fileUrl: fileUrlFor(session.id, fallback.record.paperId)
           };
         }
@@ -394,7 +472,7 @@ export async function registerPaperReadingRoutes(
       pinCopy: resolvedPath.isUpload
     });
     return {
-      paper,
+      paper: paperForRole(paper, role, { sessionId: session.id, cwd: session.cwd, homeDir }),
       fileUrl: fileUrlFor(session.id, paper.paperId)
     };
   });
@@ -405,11 +483,9 @@ export async function registerPaperReadingRoutes(
     const role = getRole(request);
     const paper = await store.getPaper(request.params.paperId);
     if (!paper) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-    if (role === 'session' && paper.lastSessionId !== session.id) {
-      throw new RuntimeError('FORBIDDEN', '会话分享链接只能访问本会话文献', 403);
-    }
+    assertSessionAccess(paper, role, session.id, '会话分享链接只能访问本会话文献');
     return {
-      paper,
+      paper: paperForRole(paper, role, { sessionId: session.id, cwd: session.cwd, homeDir }),
       fileUrl: fileUrlFor(session.id, paper.paperId)
     };
   });
@@ -421,13 +497,9 @@ export async function registerPaperReadingRoutes(
     const role = getRole(request);
     const resolved = await store.resolveReadablePdfPath(request.params.paperId);
     if (!resolved) throw new RuntimeError('PAPER_NOT_FOUND', 'PDF 文件不存在或已被移除', 404);
-    if (role === 'session' && resolved.record.lastSessionId !== session.id) {
-      throw new RuntimeError('FORBIDDEN', '会话分享链接只能访问本会话文献', 403);
-    }
-    if (isSensitivePath(resolved.path)) {
-      throw new RuntimeError('SENSITIVE_FILE_BLOCKED', '禁止访问敏感文件', 403);
-    }
-    const info = await stat(resolved.path);
+    assertSessionAccess(resolved.record, role, session.id, '会话分享链接只能访问本会话文献');
+    const realPath = assertReadableRealPath(resolved.path, { role, cwd: session.cwd, sessionId: session.id });
+    const info = await stat(realPath);
     const etag = `"paper-${resolved.record.paperId}-${info.size}-${Math.trunc(info.mtimeMs)}"`;
     reply.header('ETag', etag);
     reply.header('Cache-Control', 'private, max-age=3600');
@@ -439,7 +511,7 @@ export async function registerPaperReadingRoutes(
     reply.header('Content-Type', 'application/pdf');
     reply.header('Content-Length', String(info.size));
     reply.header('Content-Disposition', `inline; filename="${safeName}"`);
-    return reply.send(createReadStream(resolved.path));
+    return reply.send(createReadStream(realPath));
   });
 
   /** 导出写入标准 PDF /Annot 层的带批注 PDF（兼容 Zotero 6/7 原生导入与主流阅读器）。 */
@@ -449,14 +521,22 @@ export async function registerPaperReadingRoutes(
     const role = getRole(request);
     const resolved = await store.resolveReadablePdfPath(request.params.paperId);
     if (!resolved) throw new RuntimeError('PAPER_NOT_FOUND', 'PDF 文件不存在或已被移除', 404);
-    if (role === 'session' && resolved.record.lastSessionId !== session.id) {
-      throw new RuntimeError('FORBIDDEN', '会话分享链接只能导出本会话文献', 403);
+    assertSessionAccess(resolved.record, role, session.id, '会话分享链接只能导出本会话文献');
+    const realPath = assertReadableRealPath(resolved.path, { role, cwd: session.cwd, sessionId: session.id });
+    const rawBytes = await readFile(realPath);
+    const annotations = role === 'session'
+      ? resolved.record.annotations.filter(item => annotationInSession(item, session.id))
+      : resolved.record.annotations;
+    let exported: Uint8Array;
+    try {
+      exported = await exportAnnotatedPdf(rawBytes, annotations);
+    } catch (error) {
+      throw new RuntimeError(
+        'PDF_EXPORT_FAILED',
+        `无法导出带批注的 PDF（文件可能已加密或损坏）：${error instanceof Error ? error.message : String(error)}`,
+        422
+      );
     }
-    if (isSensitivePath(resolved.path)) {
-      throw new RuntimeError('SENSITIVE_FILE_BLOCKED', '禁止访问敏感文件', 403);
-    }
-    const rawBytes = await readFile(resolved.path);
-    const exported = await exportAnnotatedPdf(rawBytes, resolved.record.annotations);
     const baseTitle = (resolved.record.title || resolved.record.paperId).replace(/[\\/:*?"<>|]/g, '_').trim() || resolved.record.paperId;
     const downloadName = `${baseTitle}-annotated.pdf`;
     const safeAscii = downloadName.replace(/[^\x20-\x7e]/g, '_').replace(/["\\]/g, '_');
@@ -476,11 +556,12 @@ export async function registerPaperReadingRoutes(
       const role = getRole(request);
       const existing = await store.getPaper(request.params.paperId);
       if (!existing) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-      if (role === 'session' && existing.lastSessionId !== session.id) {
-        throw new RuntimeError('FORBIDDEN', '无权修改该文献状态', 403);
-      }
-      const paper = await store.updateReadingState(request.params.paperId, request.body ?? {});
-      return { paper };
+      assertSessionAccess(existing, role, session.id, '无权修改该文献状态');
+      const patch: UpdateReadingStateInput = { ...(request.body ?? {}) };
+      // 文献标题属于主人全局数据，分享令牌不能改写。
+      if (role === 'session') delete patch.title;
+      const paper = await store.updateReadingState(request.params.paperId, patch);
+      return { paper: paperForRole(paper, role, { sessionId: session.id, cwd: session.cwd, homeDir }) };
     }
   );
 
@@ -492,11 +573,16 @@ export async function registerPaperReadingRoutes(
       const role = getRole(request);
       const existing = await store.getPaper(request.params.paperId);
       if (!existing) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-      if (role === 'session' && existing.lastSessionId !== session.id) {
-        throw new RuntimeError('FORBIDDEN', '无权为该文献添加标注', 403);
-      }
-      const result = await store.createAnnotation(request.params.paperId, request.body ?? ({} as CreateAnnotationInput));
-      return reply.code(201).send(result);
+      assertSessionAccess(existing, role, session.id, '无权为该文献添加标注');
+      const result = await store.createAnnotation(
+        request.params.paperId,
+        request.body ?? ({} as CreateAnnotationInput),
+        { sessionId: session.id }
+      );
+      return reply.code(201).send({
+        annotation: result.annotation,
+        paper: paperForRole(result.paper, role, { sessionId: session.id, cwd: session.cwd, homeDir })
+      });
     }
   );
 
@@ -508,10 +594,17 @@ export async function registerPaperReadingRoutes(
       const role = getRole(request);
       const existing = await store.getPaper(request.params.paperId);
       if (!existing) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-      if (role === 'session' && existing.lastSessionId !== session.id) {
-        throw new RuntimeError('FORBIDDEN', '无权修改该标注', 403);
-      }
-      return store.updateAnnotation(request.params.paperId, request.params.annotationId, request.body ?? {});
+      assertSessionAccess(existing, role, session.id, '无权修改该标注');
+      const result = await store.updateAnnotation(
+        request.params.paperId,
+        request.params.annotationId,
+        request.body ?? {},
+        role === 'session' ? { scopeSessionId: session.id } : {}
+      );
+      return {
+        annotation: result.annotation,
+        paper: paperForRole(result.paper, role, { sessionId: session.id, cwd: session.cwd, homeDir })
+      };
     }
   );
 
@@ -523,10 +616,16 @@ export async function registerPaperReadingRoutes(
       const role = getRole(request);
       const existing = await store.getPaper(request.params.paperId);
       if (!existing) throw new RuntimeError('PAPER_NOT_FOUND', '未找到对应文献记录', 404);
-      if (role === 'session' && existing.lastSessionId !== session.id) {
-        throw new RuntimeError('FORBIDDEN', '无权删除该标注', 403);
-      }
-      return store.deleteAnnotation(request.params.paperId, request.params.annotationId);
+      assertSessionAccess(existing, role, session.id, '无权删除该标注');
+      const result = await store.deleteAnnotation(
+        request.params.paperId,
+        request.params.annotationId,
+        role === 'session' ? { scopeSessionId: session.id } : {}
+      );
+      return {
+        deleted: result.deleted,
+        paper: paperForRole(result.paper, role, { sessionId: session.id, cwd: session.cwd, homeDir })
+      };
     }
   );
 
@@ -537,6 +636,10 @@ export async function registerPaperReadingRoutes(
   }>('/api/sessions/:id/papers/translate/stream', async (request, reply) => {
     const session = await runtime.getSession(request.params.id);
     if (!session) throw new RuntimeError('SESSION_NOT_FOUND', 'Session not found', 404);
+    // 与 /api/llm/* 一致：会话分享令牌不得借主人的模型端点密钥对外发起 LLM 请求。
+    if (getRole(request) !== 'master') {
+      throw new RuntimeError('FORBIDDEN', '会话分享链接不支持划词翻译', 403);
+    }
     const text = (request.body?.text ?? '').trim();
     if (!text) throw new RuntimeError('INVALID_TEXT', '翻译文本不能为空', 400);
     if (text.length > 8000) throw new RuntimeError('INVALID_TEXT', '选段过长（最多 8000 字符）', 400);
@@ -551,6 +654,10 @@ export async function registerPaperReadingRoutes(
       heartbeatMs: 0
     });
     if (stream.isClosed()) return;
+
+    // 客户端关闭翻译气泡 / 断开连接时立刻取消上游 LLM 调用，避免继续跑满超时并计费。
+    const upstreamAbort = new AbortController();
+    stream.onClose(() => upstreamAbort.abort());
 
     const send = (event: string, data: unknown) => {
       stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
@@ -574,10 +681,12 @@ export async function registerPaperReadingRoutes(
         prompt: `${contextLine}${text}`,
         temperature: 0.2,
         timeoutMs: 30_000,
+        signal: upstreamAbort.signal,
         onDelta: delta => send('delta', { text: delta })
       });
       send('done', { text: result.text, model: result.model });
     } catch (error) {
+      if (upstreamAbort.signal.aborted) return;
       const runtimeError = error as { code?: string; message?: string };
       send('failed', {
         code: runtimeError?.code ?? 'LLM_ERROR',

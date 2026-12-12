@@ -29,6 +29,8 @@ export interface PaperAnnotation {
     start: number;
     end: number;
   };
+  /** 创建该标注的会话；会话分享令牌只能看到/修改本会话作用域内的标注。旧数据缺省视为主人全局标注。 */
+  sessionId?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -47,7 +49,10 @@ export interface PaperDocumentRecord {
   size: number;
   pageCount?: number;
   lastPath: string;
+  /** 最近一次打开该文献的会话（仅作展示/排序参考，不再作为鉴权依据）。 */
   lastSessionId?: string;
+  /** 曾在其中打开过该文献的全部会话（会话分享令牌的鉴权依据）。 */
+  sessionIds?: string[];
   pinnedPath?: string;
   readingState: PaperReadingState;
   annotations: PaperAnnotation[];
