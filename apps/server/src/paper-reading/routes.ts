@@ -50,15 +50,22 @@ export async function expandPaperReadingAgentPrompt(
   if (!match) return undefined;
   const paperId = match[1]!;
   const resolved = await store.resolveReadablePdfPath(paperId).catch(() => undefined);
-  if (!resolved) return undefined;
-  if (role === 'session' && !paperAllowsSession(resolved.record, sessionId)) return undefined;
+  // 有 [paper:…] 却解析失败时必须 fail-closed：否则 /send 仍 202，气泡带标记、Agent 却没挂上文献。
+  if (!resolved) {
+    throw new RuntimeError('PAPER_REFERENCE_UNRESOLVED', '无法解析文献引用，请确认文件仍可读', 422);
+  }
+  if (role === 'session' && !paperAllowsSession(resolved.record, sessionId)) {
+    throw new RuntimeError('PAPER_FORBIDDEN', '无权访问该文献', 403);
+  }
   let realPath: string;
   try {
     realPath = realpathSync(resolved.path);
   } catch {
-    return undefined;
+    throw new RuntimeError('PAPER_PATH_UNAVAILABLE', '文献文件路径不可用', 422);
   }
-  if (isSensitivePath(resolved.path) || isSensitivePath(realPath)) return undefined;
+  if (isSensitivePath(resolved.path) || isSensitivePath(realPath)) {
+    throw new RuntimeError('PAPER_PATH_UNAVAILABLE', '文献路径不可用于 Agent 附件', 422);
+  }
   const citationRule = `[AgentDock 阅读模式引用规范] 禁止在句子中间或括号内穿插页码引用；请先把每一段完整说完，仅在关键段落末尾附最多 1 个定位标记（格式：第 N 页「引用该处的完整原文句子」；若同时引用多篇文档，请在页码前加书名号如《${resolved.record.title}》第 N 页「完整原文句子」），非关键段不引用，整条回答不超过 3–5 处。`;
   return `[文件] ${resolved.path}\n${citationRule}\n\n${prompt}`;
 }

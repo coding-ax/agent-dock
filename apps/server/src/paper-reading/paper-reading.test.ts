@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
 import { PDFArray, PDFDict, PDFDocument, PDFHexString, PDFName } from 'pdf-lib';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -358,8 +358,14 @@ describe('PaperReadingStore & routes', () => {
     expect(expanded).toContain(userPrompt);
 
     // Session token for another session must not expand another session's paper
-    const blocked = await expandPaperReadingAgentPrompt(store, 'ses-other', 'session', userPrompt);
-    expect(blocked).toBeUndefined();
+    await expect(expandPaperReadingAgentPrompt(store, 'ses-other', 'session', userPrompt))
+      .rejects.toMatchObject({ code: 'PAPER_FORBIDDEN', statusCode: 403 });
+
+    // 有 [paper:…] 但文件已不可读：fail-closed，不能静默退回原文
+    rmSync(store.pinnedPdfPath(paper.paperId), { force: true });
+    if (existsSync(pdfPath)) unlinkSync(pdfPath);
+    await expect(expandPaperReadingAgentPrompt(store, 'ses-1', 'master', userPrompt))
+      .rejects.toMatchObject({ code: 'PAPER_REFERENCE_UNRESOLVED', statusCode: 422 });
 
     // Normal prompt without [paper:...] stays untouched
     const normal = await expandPaperReadingAgentPrompt(store, 'ses-1', 'master', 'hello world');
@@ -493,5 +499,26 @@ describe('PaperReadingStore & routes', () => {
     expect(res.statusCode).toBe(403);
     expect(called).toBe(false);
     await app.close();
+  });
+
+  it('does not clobber the paper index when index.json is corrupt', async () => {
+    const dir = makeTempDir('paper-index-corrupt-');
+    const store = new PaperReadingStore(join(dir, 'store'));
+    const pdfA = join(dir, 'a.pdf');
+    const pdfB = join(dir, 'b.pdf');
+    writeFileSync(pdfA, MINIMAL_PDF);
+    writeFileSync(pdfB, MINIMAL_PDF);
+    const paperA = await store.openPaper({ filePath: pdfA, sessionId: 'ses-1', pinCopy: true });
+    const before = await store.readIndexSnapshot();
+    expect(before.papers[paperA.paperId]).toBeDefined();
+
+    writeFileSync(store.indexPath, '{not-json');
+    await expect(store.openPaper({ filePath: pdfB, sessionId: 'ses-1', pinCopy: true }))
+      .rejects.toMatchObject({ code: 'PAPER_INDEX_CORRUPT', statusCode: 503 });
+
+    // 损坏文件应被改名保留，不得被仅含新文献的空索引覆盖
+    expect(existsSync(store.indexPath)).toBe(false);
+    const stillReadable = await store.getPaper(paperA.paperId);
+    expect(stillReadable?.paperId).toBe(paperA.paperId);
   });
 });

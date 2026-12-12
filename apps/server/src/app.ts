@@ -251,6 +251,7 @@ function jsonArrayStream(events: AsyncIterable<unknown>): Readable {
 export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptions = {}) {
   const app = Fastify({ logger: process.env.NODE_ENV !== 'test', bodyLimit: 52 * 1024 * 1024 });
   const streams = new Set<import('node:http').ServerResponse>();
+  const paperReadingStore = new PaperReadingStore(join(homedir(), '.agentdock', 'paper-reading'));
   const startedAtMs = Date.now();
   const loopDelay = monitorEventLoopDelay({ resolution: 20 });
   loopDelay.enable();
@@ -704,13 +705,21 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       ...(deferStart !== undefined ? { deferStart } : {})
     });
     if (!trimmedInitialPrompt) return session;
-    const initialTask = clientMessageId
-      ? await runtime.dispatch(session.id, trimmedInitialPrompt, 'queue', trimmedInitialPrompt, undefined, undefined, clientMessageId)
+    // 与 /send 一致：带 [paper:…] 时必须展开成可读 PDF，失败直接拒掉，避免 202/建会话却没挂文献。
+    const createClaim = (request as { webClaim?: { kind: 'master' | 'session' } }).webClaim;
+    const createRole: 'master' | 'session' = createClaim?.kind === 'session' ? 'session' : 'master';
+    const expandedInitial = await expandPaperReadingAgentPrompt(paperReadingStore, session.id, createRole, trimmedInitialPrompt);
+    const initialTask = clientMessageId || expandedInitial
+      ? await runtime.dispatch(session.id, trimmedInitialPrompt, 'queue', expandedInitial ?? trimmedInitialPrompt, undefined, undefined, clientMessageId)
       : await runtime.dispatch(session.id, trimmedInitialPrompt, 'queue');
     const titled = typeof runtime.getSessionWithTitle === 'function'
       ? ((await runtime.getSessionWithTitle(session.id).catch(() => undefined)) ?? session)
       : session;
-    return { ...titled, initialTask };
+    const shareCreate = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
+    return {
+      ...titled,
+      initialTask: shareCreate ? redactTaskForShare(initialTask) : initialTask
+    };
   });
   // 导入一个外部 ACP 会话：接管上下文 +（可选）把外部历史回填成 AgentDock 轮次。
   // 与 /api/sessions 分开，是因为 full 模式要先读一次外部转录再建会话，失败要做成明确的导入错误。
@@ -791,7 +800,6 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       eventsTruncated: eventTotal > events.length
     };
   });
-  const paperReadingStore = new PaperReadingStore(join(homedir(), '.agentdock', 'paper-reading'));
   app.post<{ Params: { id: string }; Body: { prompt: string; mode?: 'queue' | 'interrupt'; origin?: string; clientMessageId?: string } }>('/api/sessions/:id/send', async (request, reply) => {
     const prompt = request.body?.prompt?.trim();
     const mode = request.body?.mode ?? 'queue';
@@ -813,7 +821,8 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       ? await runtime.dispatch(request.params.id, prompt, mode, expandedAgentPrompt ?? prompt, undefined, origin, clientMessageId)
       : await runtime.dispatch(request.params.id, prompt, mode);
     assistantSendGuard?.onDispatched?.();
-    return reply.code(202).send({ accepted: true, task });
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
+    return reply.code(202).send({ accepted: true, task: share ? redactTaskForShare(task) : task });
   });
   // 会话名单独一条路由，不并进 /config：那个的语义是「真的去调 agent 切运行时配置」，
   // 改名字是纯本地元数据，混在一起会让「切模型失败」和「改名失败」共用同一套错误路径。
@@ -927,15 +936,22 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     if (cancelled && options.outputPlugins) {
       await options.outputPlugins.revokeSubmittedInteractionByTask(request.params.id, cancelled).catch(() => undefined);
     }
-    return cancelled;
+    if (!cancelled) return cancelled;
+    return isSessionShareRequest(request as { webClaim?: { kind?: string } | null })
+      ? redactTaskForShare(cancelled)
+      : cancelled;
   });
   app.patch<{ Params: { id: string; taskId: string }; Body: { prompt: string } }>('/api/sessions/:id/queue/:taskId', async request => {
     const prompt = request.body?.prompt?.trim();
     if (!prompt) throw new RuntimeError('INVALID_PROMPT', 'Prompt must not be empty', 400);
-    return runtime.updateQueued(request.params.id, request.params.taskId, prompt);
+    const task = await runtime.updateQueued(request.params.id, request.params.taskId, prompt);
+    return isSessionShareRequest(request as { webClaim?: { kind?: string } | null })
+      ? redactTaskForShare(task)
+      : task;
   });
   app.post<{ Params: { id: string; taskId: string }; Body?: { mode?: SteerQueuedMode; fallbackToInterrupt?: boolean } }>('/api/sessions/:id/queue/:taskId/steer', async request => {
     const body = request.body;
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
     if (body && typeof body === 'object' && (body.mode !== undefined || body.fallbackToInterrupt !== undefined)) {
       if (body.mode !== undefined && !(steerQueuedModes as readonly string[]).includes(body.mode)) {
         throw new RuntimeError('INVALID_STEER_MODE', `Invalid steer mode: ${String(body.mode)}`, 400);
@@ -944,9 +960,11 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
         ...(body.mode ? { mode: body.mode } : {}),
         ...(typeof body.fallbackToInterrupt === 'boolean' ? { fallbackToInterrupt: body.fallbackToInterrupt } : {})
       };
-      return runtime.steerQueued(request.params.id, request.params.taskId, steerOptions);
+      const steered = await runtime.steerQueued(request.params.id, request.params.taskId, steerOptions);
+      return share ? redactTaskForShare(steered) : steered;
     }
-    return runtime.steerQueued(request.params.id, request.params.taskId);
+    const steered = await runtime.steerQueued(request.params.id, request.params.taskId);
+    return share ? redactTaskForShare(steered) : steered;
   });
   for (const action of ['interrupt', 'pause', 'resume', 'stop', 'restart'] as const) {
     app.post<{ Params: { id: string } }>(`/api/sessions/:id/${action}`, async request => { const result = await runtime[action](request.params.id); return result ?? { ok: true }; });
@@ -1076,6 +1094,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     if (!lang) {
       throw new RuntimeError('INVALID_EXPORT_LANG', `Unsupported export language: ${String(rawLang)} (expected zh or en)`, 400);
     }
+    const share = isSessionShareRequest(request as { webClaim?: { kind?: string } | null });
     const rawRedact = request.query.redact;
     let redact: boolean | undefined;
     if (rawRedact !== undefined && rawRedact !== '') {
@@ -1083,6 +1102,10 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (redact === undefined) {
         throw new RuntimeError('INVALID_EXPORT_REDACT', `Unsupported redact value: ${String(rawRedact)} (expected true or false)`, 400);
       }
+    }
+    // 分享令牌不得关掉脱敏：否则导出可直接带出 sentPrompt 里的宿主机文献路径。
+    if (share && redact === false) {
+      throw new RuntimeError('SHARE_REDACT_REQUIRED', '分享链接导出必须启用脱敏', 403);
     }
     const rawRedactRules = request.query.redactRules;
     let redactRules: TraceRedactionRuleId[] | undefined;
@@ -1096,9 +1119,18 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
         );
       }
     }
-    const dataSource = createRuntimeTraceDataSource(runtime, {
+    const baseDataSource = createRuntimeTraceDataSource(runtime, {
       config: options.config ?? options.lark?.config
     });
+    // 分享投影与 token 脱敏正交：即便默认 redact=true，trace redactor 也不会裁掉 [文件] 绝对路径。
+    const dataSource = share
+      ? {
+          ...baseDataSource,
+          getTasks: async (sessionId: string) => (await baseDataSource.getTasks(sessionId)).map(redactTaskForShare),
+          getEventPage: async (sessionId: string, after: number, limit: number) =>
+            (await baseDataSource.getEventPage(sessionId, after, limit)).map(event => redactEventForShare(event))
+        }
+      : baseDataSource;
     const prepared = await prepareTraceExport(dataSource, {
       sessionId: request.params.id,
       scope,

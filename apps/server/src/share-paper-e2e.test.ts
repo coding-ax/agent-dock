@@ -45,6 +45,11 @@ describe('share paper reading gate e2e', () => {
         }
       }
     }];
+    const leakTask = {
+      id: 'task_1',
+      prompt: '请解释这段',
+      sentPrompt: '请解释这段\n[文件] D:\\secret\\papers\\private.pdf\n[AgentDock 阅读模式引用规范]\nkeep'
+    };
     const runtime = {
       listAgents: vi.fn(async () => []),
       listSessions: vi.fn(async () => []),
@@ -52,12 +57,12 @@ describe('share paper reading gate e2e', () => {
       getEventPage: vi.fn(async () => shareEvents),
       maxEventSequence: vi.fn(async () => 1),
       countEvents: vi.fn(async () => 1),
-      getTasks: vi.fn(async () => [{
-        id: 'task_1',
-        prompt: '请解释这段',
-        sentPrompt: '请解释这段\n[文件] D:\\secret\\papers\\private.pdf\n[AgentDock 阅读模式引用规范]\nkeep'
-      }]),
-      getRecentEvents: vi.fn(async () => shareEvents)
+      getTasks: vi.fn(async () => [leakTask]),
+      getTurns: vi.fn(async () => []),
+      getRecentEvents: vi.fn(async () => shareEvents),
+      dispatch: vi.fn(async () => leakTask),
+      steerQueued: vi.fn(async () => ({ ...leakTask, steerOutcome: 'injected' as const })),
+      updateQueued: vi.fn(async () => leakTask)
     };
 
     const app = await buildApp(runtime as any, { webAuth: { enabled: true, secret }, lark: { env: {} } });
@@ -115,5 +120,53 @@ describe('share paper reading gate e2e', () => {
       sequence: 1,
       data: { detail: 'see\n[文件] C:\\Users\\me\\a.pdf' }
     }).data).toMatchObject({ detail: 'see\n[文件] [redacted]' });
+
+    // /send 去重回放、steer、updateQueued 响应也必须脱敏（不能只靠 GET /tasks）
+    const sendRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/ses_share/send?t=${sessionToken}`,
+      payload: { prompt: '请解释这段', clientMessageId: 'msg-1' },
+      ...remote
+    });
+    expect(sendRes.statusCode).toBe(202);
+    const sendSent = sendRes.json()?.task?.sentPrompt as string;
+    expect(sendSent).toContain('[文件] [redacted]');
+    expect(sendSent).not.toContain('private.pdf');
+
+    const steerRes = await app.inject({
+      method: 'POST',
+      url: `/api/sessions/ses_share/queue/task_1/steer?t=${sessionToken}`,
+      ...remote
+    });
+    expect(steerRes.statusCode).toBe(200);
+    const steerSent = steerRes.json()?.sentPrompt as string;
+    expect(steerSent).toContain('[文件] [redacted]');
+    expect(steerSent).not.toContain('D:\\secret');
+
+    const patchRes = await app.inject({
+      method: 'PATCH',
+      url: `/api/sessions/ses_share/queue/task_1?t=${sessionToken}`,
+      payload: { prompt: '改写后的引导' },
+      ...remote
+    });
+    expect(patchRes.statusCode).toBe(200);
+    expect(patchRes.json()?.sentPrompt).toContain('[文件] [redacted]');
+
+    // 分享导出禁止 redact=false，且默认导出也要裁掉 [文件] 路径
+    const rawExport = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/ses_share/trace/export?format=json&redact=false&t=${sessionToken}`,
+      ...remote
+    });
+    expect(rawExport.statusCode).toBe(403);
+
+    const exportRes = await app.inject({
+      method: 'GET',
+      url: `/api/sessions/ses_share/trace/export?format=json&t=${sessionToken}`,
+      ...remote
+    });
+    expect(exportRes.statusCode).toBe(200);
+    expect(exportRes.body).toContain('[文件] [redacted]');
+    expect(exportRes.body).not.toContain('private.pdf');
   });
 });

@@ -235,16 +235,31 @@ export class PaperReadingStore {
   }
 
   private async readIndex(): Promise<PaperIndexFile> {
+    let raw: string;
     try {
-      const raw = await readFile(this.indexPath, 'utf8');
+      raw = await readFile(this.indexPath, 'utf8');
+    } catch (error) {
+      // 仅首次安装（文件不存在）视为空目录；其它读失败不得当成空，否则后续 upsert 会整表覆盖。
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return emptyIndex();
+      throw new RuntimeError('PAPER_INDEX_UNAVAILABLE', '文献索引暂时不可用', 503);
+    }
+    try {
       const parsed = JSON.parse(raw) as Partial<PaperIndexFile>;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('index root must be object');
+      }
       return {
         version: 1,
-        byPath: parsed.byPath && typeof parsed.byPath === 'object' ? parsed.byPath : {},
-        papers: parsed.papers && typeof parsed.papers === 'object' ? parsed.papers : {}
+        byPath: parsed.byPath && typeof parsed.byPath === 'object' && !Array.isArray(parsed.byPath) ? parsed.byPath : {},
+        papers: parsed.papers && typeof parsed.papers === 'object' && !Array.isArray(parsed.papers) ? parsed.papers : {}
       };
     } catch {
-      return emptyIndex();
+      try {
+        await rename(this.indexPath, `${this.indexPath}.corrupt-${Date.now()}`);
+      } catch {
+        /* best-effort forensic rename */
+      }
+      throw new RuntimeError('PAPER_INDEX_CORRUPT', '文献索引已损坏，拒绝覆盖写入', 503);
     }
   }
 
