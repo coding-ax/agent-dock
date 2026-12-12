@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { bi } from './i18n';
 import { loadSessionReadingState, saveSessionReadingState } from './paper-reading/paper-session-memory';
-import { paperTitleMatches } from './paper-reading/paper-utils';
+import { pickByPaperTitle } from './paper-reading/paper-utils';
 import type { RouteMode } from './session-url';
 import type { OptimisticMessage } from './timeline';
 
@@ -79,8 +79,9 @@ interface PaneView {
 const paneKey = (id?: string) => id ?? '';
 const emptyPane: PaneView = { paneOpen: false };
 let paperTabSeq = 1;
+/** 路径身份键：统一分隔符，保留大小写（Linux 上 Paper.pdf 与 paper.pdf 是不同文件）。 */
 const normalizePaperPathKey = (p?: string) =>
-  p ? p.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase() : undefined;
+  p ? p.replace(/\\/g, '/').replace(/\/+$/, '') : undefined;
 
 /**
  * 刷新页面或重新打开某会话时，若内存里还没有该会话的副屏状态，
@@ -458,28 +459,31 @@ export const useDockStore = create<Store>(set => ({
     const nextPage = Math.max(1, Math.trunc(page));
     const cleanAnchor = anchorText?.trim() || undefined;
     const pathKey = normalizePaperPathKey(paperPath);
-    const matchesTabTitle = (tab: PaneTab, targetTitle: string) => {
-      if (paperTitleMatches(targetTitle, tab.paperTitle) || paperTitleMatches(targetTitle, tab.title)) return true;
-      const baseName = tab.paperPath?.replace(/\\/g, '/').split('/').at(-1);
-      return Boolean(baseName && paperTitleMatches(targetTitle, baseName));
-    };
+    const ownerPaperTabs = state.tabs.filter(item => item.kind === 'paper' && item.ownerSessionId === owner);
+    const tabTitles = (tab: PaneTab) => [
+      tab.paperTitle,
+      tab.title,
+      tab.paperPath?.replace(/\\/g, '/').split('/').at(-1)
+    ];
+    const indexOfTab = (tab: PaneTab | undefined) =>
+      tab ? state.tabs.findIndex(item => item.id === tab.id) : -1;
 
     let existingIndex = -1;
-    // 1. 若引文前显式写了《文档标题》，优先按标题精准命中对应的已打开阅读标签（支持同一条回复内跨两篇文档互相引用）
+    // 1. 若引文前显式写了《文档标题》，优先按标题命中已打开阅读标签（精确优先，包含匹配仅在唯一时采用）
     if (citationTitle) {
-      existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && matchesTabTitle(item, citationTitle));
+      existingIndex = indexOfTab(pickByPaperTitle(citationTitle, ownerPaperTabs, tabTitles));
     }
     // 2. 若明确知道 paperId（多篇论文并排阅读时），精准命中对应的论文标签
     if (existingIndex < 0 && paperId) {
       existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && item.paperId === paperId);
     }
-    // 3. 若明确知道 paperPath（例如聊天中直接上传的 PDF），按归一化路径精准命中
+    // 3. 若明确知道 paperPath（例如聊天中直接上传的 PDF），按路径精准命中（保留大小写）
     if (existingIndex < 0 && pathKey) {
       existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && normalizePaperPathKey(item.paperPath) === pathKey);
     }
     // 4. 若仅有轮次标题（例如历史消息没有 paperId），按标题命中已打开标签
     if (existingIndex < 0 && paperTitle) {
-      existingIndex = state.tabs.findIndex(item => item.kind === 'paper' && item.ownerSessionId === owner && matchesTabTitle(item, paperTitle));
+      existingIndex = indexOfTab(pickByPaperTitle(paperTitle, ownerPaperTabs, tabTitles));
     }
     // 5. 若既没有显式引用标题、也没有轮次绑定论文，回退到当前激活或最近一个阅读标签
     const hasExplicitTarget = Boolean(citationTitle || paperId || pathKey || paperTitle);

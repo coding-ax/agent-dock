@@ -413,6 +413,13 @@ export function normalizePaperTitleForMatch(raw: string | undefined): string {
     .toLowerCase();
 }
 
+/** 归一化后标题完全相等。 */
+export function paperTitleExactMatch(citedTitle: string | undefined, candidate: string | undefined): boolean {
+  const a = normalizePaperTitleForMatch(citedTitle);
+  const b = normalizePaperTitleForMatch(candidate);
+  return Boolean(a && b && a === b);
+}
+
 /** 判断引用标题与候选标签/文档标题是否匹配（支持精确匹配与前缀/包含匹配）。 */
 export function paperTitleMatches(citedTitle: string | undefined, candidate: string | undefined): boolean {
   const a = normalizePaperTitleForMatch(citedTitle);
@@ -422,6 +429,29 @@ export function paperTitleMatches(citedTitle: string | undefined, candidate: str
   if (a.length >= 3 && b.includes(a)) return true;
   if (b.length >= 3 && a.includes(b)) return true;
   return false;
+}
+
+/** 短引文被更长标题包含（如《Attention》→ Attention Is All You Need）；不含反向包含。 */
+export function paperTitleContainedIn(citedTitle: string | undefined, candidate: string | undefined): boolean {
+  const a = normalizePaperTitleForMatch(citedTitle);
+  const b = normalizePaperTitleForMatch(candidate);
+  return Boolean(a && b && a.length >= 3 && a !== b && b.includes(a));
+}
+
+/**
+ * 从候选里挑标题命中项：先取精确匹配；没有精确时仅在「短引文被长标题包含」且唯一时采用，
+ * 避免《MapReduce Revisited》因反向包含误命中先打开的《MapReduce》。
+ */
+export function pickByPaperTitle<T>(
+  citedTitle: string | undefined,
+  candidates: readonly T[],
+  titlesOf: (item: T) => ReadonlyArray<string | undefined>
+): T | undefined {
+  if (!citedTitle?.trim() || candidates.length === 0) return undefined;
+  const exact = candidates.filter(item => titlesOf(item).some(title => paperTitleExactMatch(citedTitle, title)));
+  if (exact.length > 0) return exact[0];
+  const fuzzy = candidates.filter(item => titlesOf(item).some(title => paperTitleContainedIn(citedTitle, title)));
+  return fuzzy.length === 1 ? fuzzy[0] : undefined;
 }
 
 /** 识别「第 3 页」「第3页」「Page 3」「P.3」等页码引文。 */

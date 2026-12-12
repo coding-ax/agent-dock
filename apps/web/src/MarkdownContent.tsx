@@ -11,7 +11,7 @@ import { rehypeTextUnits } from './rehype-text-units';
 import { Check, Copy, FileText, ImageOff } from 'lucide-react';
 import { Highlight, Prism, themes } from 'prism-react-renderer';
 import { formatLineRange, isImageFilePath, localFileLink, parseFileLink } from './file-preview-link';
-import { isPdfFilePath, paperTitleMatches, type PaperCandidateItem } from './paper-reading/paper-utils';
+import { isPdfFilePath, paperTitleContainedIn, paperTitleExactMatch, pickByPaperTitle, type PaperCandidateItem } from './paper-reading/paper-utils';
 import './paper-reading/paper-citation.css';
 import { useDockStore } from './store';
 import { HoverTooltip } from './HoverTooltip';
@@ -560,21 +560,24 @@ export const MarkdownContent = memo(function MarkdownContent({
             let targetPaperTitle = paperTitle;
             let targetPaperPath = paperPath;
             if (citedTitle) {
-              // 引文显式指定了《文档标题》：仅当与本轮文档标题一致时才复用本轮 paperId/path，
-              // 否则从会话文库缓存按标题解析，避免跨文档引用时误跳回本轮原文档。
-              const matchesTurn = paperTitleMatches(citedTitle, paperTitle);
+              // 引文显式指定了《文档标题》：精确命中本轮标题才复用本轮 paperId/path；
+              // 否则从会话文库按「精确优先、包含匹配唯一」解析，避免《MapReduce Revisited》误用《MapReduce》。
+              const matchesTurn = paperTitleExactMatch(citedTitle, paperTitle);
               if (!matchesTurn) {
                 targetPaperId = undefined;
                 targetPaperPath = undefined;
                 targetPaperTitle = citedTitle;
                 const cached = qc?.getQueryData<{ items?: PaperCandidateItem[] }>(['session-papers', sessionId]);
-                const hit = cached?.items?.find(item =>
-                  paperTitleMatches(citedTitle, item.title) || paperTitleMatches(citedTitle, item.name)
-                );
+                const hit = pickByPaperTitle(citedTitle, cached?.items ?? [], item => [item.title, item.name]);
                 if (hit) {
                   targetPaperId = hit.paperId;
                   targetPaperPath = hit.path;
                   targetPaperTitle = hit.title || citedTitle;
+                } else if (paperTitleContainedIn(citedTitle, paperTitle)) {
+                  // 文库无命中时，短引文被本轮长标题包含则可回退本轮（不含反向包含）。
+                  targetPaperId = paperId;
+                  targetPaperPath = paperPath;
+                  targetPaperTitle = paperTitle;
                 }
               }
             }

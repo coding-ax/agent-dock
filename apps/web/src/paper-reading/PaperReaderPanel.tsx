@@ -324,7 +324,7 @@ export function PaperReaderPanel({
   useEffect(() => {
     if (disabledReason) return;
     const targetKey = initialPath ? `path:${initialPath}` : initialPaperId ? `id:${initialPaperId}` : undefined;
-    const normPath = (p?: string) => p?.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+    const normPath = (p?: string) => p?.replace(/\\/g, '/').replace(/\/+$/, '');
     const alreadyLoaded = Boolean(
       paper
       && (
@@ -392,6 +392,8 @@ export function PaperReaderPanel({
       url: fileUrl,
       cMapUrl: '/pdfjs/cmaps/',
       cMapPacked: true,
+      // pdfjs-dist 6.x 解码 JPEG2000 / JBIG2 等需要 wasm；与 vite 插件提供的 /pdfjs/wasm/ 对齐。
+      wasmUrl: '/pdfjs/wasm/',
       withCredentials: true
     });
 

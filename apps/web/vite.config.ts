@@ -7,31 +7,43 @@ import { createRequire } from 'node:module';
 const apiTarget = process.env.AGENTDOCK_API_URL ?? 'http://127.0.0.1:4310';
 const localRequire = createRequire(import.meta.url);
 
+/** 开发态与构建产物都提供 pdfjs 的 cmaps / wasm（JPEG2000、JBIG2 等解码依赖 wasm）。 */
 function pdfjsAssetsPlugin(): Plugin {
   const pdfjsRoot = dirname(localRequire.resolve('pdfjs-dist/package.json'));
-  const cmapsSrc = join(pdfjsRoot, 'cmaps');
+  const assetDirs = [
+    { urlPrefix: '/pdfjs/cmaps/', srcDir: join(pdfjsRoot, 'cmaps'), outSubdir: join('pdfjs', 'cmaps') },
+    { urlPrefix: '/pdfjs/wasm/', srcDir: join(pdfjsRoot, 'wasm'), outSubdir: join('pdfjs', 'wasm') }
+  ] as const;
   let outDir = resolve(__dirname, 'dist');
 
+  const serveAsset = (srcDir: string, reqUrl: string | undefined, res: { setHeader(name: string, value: string): void; end(body: Buffer): void }, next: () => void) => {
+    const cleanName = decodeURIComponent((reqUrl ?? '').split('?')[0] ?? '').replace(/^\/+/, '');
+    if (!cleanName || cleanName.includes('..') || cleanName.includes('/') || cleanName.includes('\\')) {
+      return next();
+    }
+    const target = join(srcDir, cleanName);
+    if (!existsSync(target)) return next();
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.end(readFileSync(target));
+  };
+
   return {
-    name: 'agentdock-pdfjs-cmaps',
+    name: 'agentdock-pdfjs-assets',
     configResolved(config) {
       outDir = resolve(config.root, config.build.outDir);
     },
     configureServer(server) {
-      server.middlewares.use('/pdfjs/cmaps/', (req, res, next) => {
-        const cleanName = decodeURIComponent((req.url ?? '').split('?')[0] ?? '').replace(/^\/+/, '');
-        if (!cleanName || cleanName.includes('..') || cleanName.includes('/') || cleanName.includes('\\')) {
-          return next();
-        }
-        const target = join(cmapsSrc, cleanName);
-        if (!existsSync(target)) return next();
-        res.setHeader('Content-Type', 'application/octet-stream');
-        res.end(readFileSync(target));
-      });
+      for (const asset of assetDirs) {
+        server.middlewares.use(asset.urlPrefix, (req, res, next) => {
+          serveAsset(asset.srcDir, req.url, res, next);
+        });
+      }
     },
     closeBundle() {
-      if (existsSync(cmapsSrc)) {
-        cpSync(cmapsSrc, join(outDir, 'pdfjs', 'cmaps'), { recursive: true });
+      for (const asset of assetDirs) {
+        if (existsSync(asset.srcDir)) {
+          cpSync(asset.srcDir, join(outDir, asset.outSubdir), { recursive: true });
+        }
       }
     }
   };

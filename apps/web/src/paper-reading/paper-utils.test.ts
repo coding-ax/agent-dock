@@ -8,7 +8,10 @@ import {
   extractPdfReferencePaths,
   extractTurnPaperRef,
   nearestZoteroColor,
+  paperTitleContainedIn,
+  paperTitleExactMatch,
   paperTitleMatches,
+  pickByPaperTitle,
   parsePageCitation,
   parsePaperReadingMessageHeader,
   stripLegacyPaperCitationRule,
@@ -124,6 +127,25 @@ describe('paper-utils', () => {
     expect(paperTitleMatches('Attention', 'Attention Is All You Need')).toBe(true);
     expect(paperTitleMatches('MapReduce.pdf', 'MapReduce')).toBe(true);
     expect(paperTitleMatches('MapReduce', 'Attention Is All You Need')).toBe(false);
+    expect(paperTitleExactMatch('MapReduce', 'MapReduce')).toBe(true);
+    expect(paperTitleExactMatch('MapReduce', 'MapReduce Revisited')).toBe(false);
+    expect(paperTitleContainedIn('Attention', 'Attention Is All You Need')).toBe(true);
+    expect(paperTitleContainedIn('MapReduce Revisited', 'MapReduce')).toBe(false);
+
+    const papers = [
+      { id: 'short', title: 'MapReduce' },
+      { id: 'long', title: 'MapReduce Revisited' }
+    ];
+    expect(pickByPaperTitle('MapReduce Revisited', papers, item => [item.title])?.id).toBe('long');
+    expect(pickByPaperTitle('MapReduce', papers, item => [item.title])?.id).toBe('short');
+    // 短引文同时被两篇长标题包含时不盲选
+    expect(pickByPaperTitle('Map', [
+      { id: 'a', title: 'MapReduce' },
+      { id: 'b', title: 'MapReduce Revisited' }
+    ], item => [item.title])).toBeUndefined();
+    expect(pickByPaperTitle('Attention', [
+      { id: 'a', title: 'Attention Is All You Need' }
+    ], item => [item.title])?.id).toBe('a');
   });
 
   it('exports Zotero-style annotations grouped by page to Markdown and builds summary prompt', () => {

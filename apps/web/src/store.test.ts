@@ -362,6 +362,36 @@ describe('Paper Reading store actions', () => {
     }
   });
 
+  it('keeps case-sensitive PDF paths as distinct tabs and prefers exact title matches over contains matches', () => {
+    state().setSession('ses-case');
+    state().openPaperReader({
+      sessionId: 'ses-case',
+      paperId: 'cccccccccccccccccccccccc',
+      filePath: '/work/Paper.pdf',
+      title: 'MapReduce',
+      page: 1
+    });
+    state().openPaperReader({
+      sessionId: 'ses-case',
+      paperId: 'dddddddddddddddddddddddd',
+      filePath: '/work/paper.pdf',
+      title: 'MapReduce Revisited',
+      page: 1,
+      newTab: true
+    });
+    expect(state().tabs).toHaveLength(2);
+    expect(state().tabs.map(tab => tab.paperPath)).toEqual(['/work/Paper.pdf', '/work/paper.pdf']);
+
+    const [shortTab, longTab] = state().tabs;
+    state().jumpPaperPage('ses-case', 2, 'exact long', undefined, undefined, undefined, 'MapReduce Revisited');
+    expect(state().activeTabId).toBe(longTab!.id);
+    expect(state().tabs.find(tab => tab.id === longTab!.id)).toMatchObject({ paperPage: 2, paperAnchorText: 'exact long' });
+
+    state().jumpPaperPage('ses-case', 5, 'exact short', undefined, undefined, undefined, 'MapReduce');
+    expect(state().activeTabId).toBe(shortTab!.id);
+    expect(state().tabs.find(tab => tab.id === shortTab!.id)).toMatchObject({ paperPage: 5, paperAnchorText: 'exact short' });
+  });
+
   it('switches cleanly between two open paper tabs on cross-paper citation jumps and reopens closed papers', () => {
     state().setSession('ses-multi');
     state().openPaperReader({
