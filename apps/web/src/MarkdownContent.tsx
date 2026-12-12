@@ -559,23 +559,42 @@ export const MarkdownContent = memo(function MarkdownContent({
             let targetPaperPath = paperPath;
             if (citedTitle) {
               // 引文显式指定了《文档标题》：精确命中本轮标题才复用本轮 paperId/path；
-              // 否则从会话文库按「精确优先、包含匹配唯一」解析，避免《MapReduce Revisited》误用《MapReduce》。
+              // 否则先查已打开标签的精确标题（文库可能尚未返回），再文库「精确/唯一包含」，
+              // 最后才允许短引文被本轮长标题包含的回退，避免《MapReduce》误落到 Revisited。
               const matchesTurn = paperTitleExactMatch(citedTitle, paperTitle);
               if (!matchesTurn) {
                 targetPaperId = undefined;
                 targetPaperPath = undefined;
                 targetPaperTitle = citedTitle;
-                const cached = qc?.getQueryData<{ items?: PaperCandidateItem[] }>(['session-papers', sessionId]);
-                const hit = pickByPaperTitle(citedTitle, cached?.items ?? [], item => [item.title, item.name]);
-                if (hit) {
-                  targetPaperId = hit.paperId;
-                  targetPaperPath = hit.path;
-                  targetPaperTitle = hit.title || citedTitle;
-                } else if (paperTitleContainedIn(citedTitle, paperTitle)) {
-                  // 文库无命中时，短引文被本轮长标题包含则可回退本轮（不含反向包含）。
-                  targetPaperId = paperId;
-                  targetPaperPath = paperPath;
-                  targetPaperTitle = paperTitle;
+                const openExact = useDockStore.getState().tabs.find(tab =>
+                  tab.kind === 'paper'
+                  && (tab.ownerSessionId === sessionId || tab.anchorSessionId === sessionId)
+                  && (
+                    paperTitleExactMatch(citedTitle, tab.paperTitle)
+                    || paperTitleExactMatch(citedTitle, tab.title)
+                  )
+                );
+                if (openExact) {
+                  targetPaperId = openExact.paperId;
+                  targetPaperPath = openExact.paperPath;
+                  targetPaperTitle = openExact.paperTitle || citedTitle;
+                } else {
+                  const cached = qc?.getQueryData<{ items?: PaperCandidateItem[] }>(['session-papers', sessionId]);
+                  const hit = pickByPaperTitle(
+                    citedTitle,
+                    cached?.items ?? [],
+                    item => [item.title, item.name],
+                    item => item.paperId
+                  );
+                  if (hit) {
+                    targetPaperId = hit.paperId;
+                    targetPaperPath = hit.path;
+                    targetPaperTitle = hit.title || citedTitle;
+                  } else if (paperTitleContainedIn(citedTitle, paperTitle)) {
+                    targetPaperId = paperId;
+                    targetPaperPath = paperPath;
+                    targetPaperTitle = paperTitle;
+                  }
                 }
               }
             }

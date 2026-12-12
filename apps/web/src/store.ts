@@ -481,11 +481,11 @@ export const useDockStore = create<Store>(set => ({
     const hasExactDocTarget = Boolean(paperId || pathKey);
     // 3. 《文档标题》命中已打开标签（精确优先，包含匹配仅在唯一时采用）
     if (existingIndex < 0 && !hasExactDocTarget && citationTitle) {
-      existingIndex = indexOfTab(pickByPaperTitle(citationTitle, ownerPaperTabs, tabTitles));
+      existingIndex = indexOfTab(pickByPaperTitle(citationTitle, ownerPaperTabs, tabTitles, tab => tab.paperId));
     }
     // 4. 仅有轮次标题时按标题命中已打开标签
     if (existingIndex < 0 && !hasExactDocTarget && paperTitle) {
-      existingIndex = indexOfTab(pickByPaperTitle(paperTitle, ownerPaperTabs, tabTitles));
+      existingIndex = indexOfTab(pickByPaperTitle(paperTitle, ownerPaperTabs, tabTitles, tab => tab.paperId));
     }
     // 5. 若既没有显式目标，回退到当前激活或最近一个阅读标签
     const hasExplicitTarget = Boolean(citationTitle || paperId || pathKey || paperTitle);

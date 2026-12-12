@@ -441,17 +441,29 @@ export function paperTitleContainedIn(citedTitle: string | undefined, candidate:
 /**
  * 从候选里挑标题命中项：先取精确匹配；没有精确时仅在「短引文被长标题包含」且唯一时采用，
  * 避免《MapReduce Revisited》因反向包含误命中先打开的《MapReduce》。
+ * 可选 identityOf：同一 paperId 的多路径条目先去重，再判断包含匹配是否唯一。
  */
 export function pickByPaperTitle<T>(
   citedTitle: string | undefined,
   candidates: readonly T[],
-  titlesOf: (item: T) => ReadonlyArray<string | undefined>
+  titlesOf: (item: T) => ReadonlyArray<string | undefined>,
+  identityOf?: (item: T) => string | undefined
 ): T | undefined {
   if (!citedTitle?.trim() || candidates.length === 0) return undefined;
   const exact = candidates.filter(item => titlesOf(item).some(title => paperTitleExactMatch(citedTitle, title)));
   if (exact.length > 0) return exact[0];
   const fuzzy = candidates.filter(item => titlesOf(item).some(title => paperTitleContainedIn(citedTitle, title)));
-  return fuzzy.length === 1 ? fuzzy[0] : undefined;
+  const deduped: T[] = [];
+  const seenIds = new Set<string>();
+  for (const item of fuzzy) {
+    const id = identityOf?.(item)?.trim();
+    if (id) {
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+    }
+    deduped.push(item);
+  }
+  return deduped.length === 1 ? deduped[0] : undefined;
 }
 
 /** 识别「第 3 页」「第3页」「Page 3」「P.3」等页码引文。 */

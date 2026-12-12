@@ -146,6 +146,16 @@ describe('paper-utils', () => {
     expect(pickByPaperTitle('Attention', [
       { id: 'a', title: 'Attention Is All You Need' }
     ], item => [item.title])?.id).toBe('a');
+    // 同一 paperId 的两条路径在包含匹配时视为一个候选
+    expect(pickByPaperTitle(
+      'Map',
+      [
+        { id: 'dup', title: 'MapReduce', paperId: 'same' },
+        { id: 'dup2', title: 'MapReduce', paperId: 'same', path: '/other/MapReduce.pdf' }
+      ],
+      item => [item.title],
+      item => item.paperId
+    )?.id).toBe('dup');
   });
 
   it('exports Zotero-style annotations grouped by page to Markdown and builds summary prompt', () => {

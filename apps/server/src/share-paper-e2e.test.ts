@@ -34,29 +34,30 @@ describe('share paper reading gate e2e', () => {
 
     const secret = 'e2e-share-paper-secret-0123456789ab';
     const remote = { remoteAddress: '192.168.1.9', headers: { host: '192.168.1.9:4310' } };
+    const shareEvents = [{
+      sequence: 1,
+      type: 'task',
+      data: {
+        task: {
+          id: 'task_1',
+          prompt: '请解释这段',
+          sentPrompt: '请解释这段\n[文件] D:\\secret\\papers\\private.pdf\nkeep'
+        }
+      }
+    }];
     const runtime = {
       listAgents: vi.fn(async () => []),
       listSessions: vi.fn(async () => []),
       getSession: vi.fn(async (id: string) => (id === 'ses_share' ? { id: 'ses_share', cwd: home, agentId: 'codex' } : undefined)),
-      getEventPage: vi.fn(async () => []),
-      maxEventSequence: vi.fn(async () => 0),
+      getEventPage: vi.fn(async () => shareEvents),
+      maxEventSequence: vi.fn(async () => 1),
       countEvents: vi.fn(async () => 1),
       getTasks: vi.fn(async () => [{
         id: 'task_1',
         prompt: '请解释这段',
         sentPrompt: '请解释这段\n[文件] D:\\secret\\papers\\private.pdf\n[AgentDock 阅读模式引用规范]\nkeep'
       }]),
-      getRecentEvents: vi.fn(async () => [{
-        sequence: 1,
-        type: 'task',
-        data: {
-          task: {
-            id: 'task_1',
-            prompt: '请解释这段',
-            sentPrompt: '请解释这段\n[文件] D:\\secret\\papers\\private.pdf\nkeep'
-          }
-        }
-      }])
+      getRecentEvents: vi.fn(async () => shareEvents)
     };
 
     const app = await buildApp(runtime as any, { webAuth: { enabled: true, secret }, lark: { env: {} } });
@@ -90,9 +91,21 @@ describe('share paper reading gate e2e', () => {
 
     const record = await app.inject({ method: 'GET', url: `/api/sessions/ses_share/record?t=${sessionToken}`, ...remote });
     expect(record.statusCode).toBe(200);
-    const recordSent = record.json().tasks?.[0]?.sentPrompt as string;
+    const recordBody = record.json() as { tasks?: Array<{ sentPrompt?: string }>; events?: unknown[] };
+    const recordSent = recordBody.tasks?.[0]?.sentPrompt as string;
     expect(recordSent).toContain('[文件] [redacted]');
     expect(recordSent).not.toContain('private.pdf');
+    // 路由必须对 record.events 也走脱敏；只测 tasks 或只测 helper 会漏掉 app.ts 漏接。
+    const recordEvents = JSON.stringify(recordBody.events ?? []);
+    expect(recordEvents).toContain('[文件] [redacted]');
+    expect(recordEvents).not.toContain('private.pdf');
+    expect(recordEvents).not.toContain('D:\\\\secret');
+
+    const events = await app.inject({ method: 'GET', url: `/api/sessions/ses_share/events?t=${sessionToken}`, ...remote });
+    expect(events.statusCode).toBe(200);
+    const eventsBody = JSON.stringify(events.json());
+    expect(eventsBody).toContain('[文件] [redacted]');
+    expect(eventsBody).not.toContain('private.pdf');
 
     expect(redactTaskForShare({
       prompt: 'x',
