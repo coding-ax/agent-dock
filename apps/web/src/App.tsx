@@ -1,4 +1,5 @@
 import { DialogHost } from './DialogHost';
+import { isPaperReadingAllowed } from './paper-reading/paper-access';
 import type { ComposerEditorHandle } from './ComposerEditor';
 import { closeAppDialog, openAppDialog } from './dialog-store';
 import { SettingsMenu } from './SettingsMenu';
@@ -599,6 +600,7 @@ export default function App() {
       return;
     }
     if (kind === 'paper') {
+      if (!isPaperReadingAllowed(systemCapabilities.data)) return;
       const store = useDockStore.getState();
       const hasPaperTab = store.tabs.some(item => item.kind === 'paper' && item.ownerSessionId === primarySessionId);
       store.openPaperReader({ sessionId: primarySessionId, newTab: hasPaperTab });
@@ -673,10 +675,13 @@ export default function App() {
     await sideChat.mutateAsync({ source, ...options });
   });
 
+  const paperReadingAllowed = isPaperReadingAllowed(systemCapabilities.data);
   const shortcuts: Shortcut[] = [
     { key: 't', label: shortcutLabel('t'), description: L('终端', 'Terminal'), run: () => openPaneKind('terminal') },
     { key: 's', shift: true, label: shortcutLabel('s', true), description: L('侧边聊天', 'Side Chat'), run: () => openPaneKind('side-chat') },
-    { key: 'r', shift: true, label: shortcutLabel('r', true), description: L('阅读模式', 'Reading Mode'), run: () => openPaneKind('paper') },
+    ...(paperReadingAllowed
+      ? [{ key: 'r', shift: true, label: shortcutLabel('r', true), description: L('阅读模式', 'Reading Mode'), run: () => openPaneKind('paper') } satisfies Shortcut]
+      : []),
     { key: 'p', label: shortcutLabel('p'), description: L('文件', 'Files'), run: () => openPaneKind('files') }
   ];
   useShortcuts(shortcuts);
