@@ -4,9 +4,11 @@ import {
   buildPaperActionPrompt,
   cleanSelectedPdfText,
   convertPdfJsAnnotationsToNative,
+  countSearchMatches,
   exportAnnotationsMarkdown,
   extractPdfReferencePaths,
   extractTurnPaperRef,
+  joinPdfTextForSearch,
   nearestZoteroColor,
   paperTitleContainedIn,
   paperTitleExactMatch,
@@ -18,6 +20,14 @@ import {
   stripPdfReferenceLines,
   type PaperDocumentRecord
 } from './paper-utils';
+
+describe('joinPdfTextForSearch', () => {
+  it('joins and collapses whitespace so cross-span phrases share one index with the page highlighter', () => {
+    expect(joinPdfTextForSearch(['Hello', 'world'])).toBe('hello world');
+    expect(joinPdfTextForSearch(['Map', 'Reduce', 'is'])).toBe('map reduce is');
+    expect(countSearchMatches(joinPdfTextForSearch(['foo', 'bar', 'foo']), 'foo')).toBe(2);
+  });
+});
 
 describe('paper-utils', () => {
   it('cleans hyphenated line breaks and preserves paragraphs in academic PDF selections', () => {

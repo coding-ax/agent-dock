@@ -4,6 +4,7 @@ import { MessageSquareText } from 'lucide-react';
 import { HoverTooltip } from '../HoverTooltip';
 import {
   convertPdfJsAnnotationsToNative,
+  joinPdfTextForSearch,
   PAPER_COLOR_META,
   pdfRectToViewportRect,
   type NativePdfAnnotation,
@@ -133,14 +134,32 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
   }, [pdfDoc.numPages]);
 
   useEffect(() => {
-    if (!visible) return;
+    if (!visible) {
+      const textContainer = textLayerRef.current;
+      if (textContainer) textContainer.innerHTML = '';
+      setTextLayerReady(0);
+      setFindRects([]);
+      setNativeAnnotations([]);
+      setPdfLinks([]);
+      const canvas = canvasRef.current;
+      if (canvas) {
+        try {
+          const ctx = canvas.getContext('2d');
+          ctx?.clearRect(0, 0, canvas.width, canvas.height);
+        } catch { /* ignore */ }
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      return;
+    }
     let cancelled = false;
     let renderTask: ReturnType<PDFPageProxy['render']> | undefined;
     let textLayer: TextLayer | undefined;
+    let page: PDFPageProxy | undefined;
 
     const renderPage = async () => {
       try {
-        const page = await pdfDoc.getPage(pageNumber);
+        page = await pdfDoc.getPage(pageNumber);
         if (cancelled) return;
         const viewport = page.getViewport({ scale });
         const cssWidth = Math.round(viewport.width);
@@ -247,10 +266,11 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
       cancelled = true;
       try { renderTask?.cancel(); } catch { /* ignore */ }
       try { textLayer?.cancel(); } catch { /* ignore */ }
+      try { page?.cleanup(); } catch { /* ignore */ }
     };
   }, [pdfDoc, pageNumber, scale, visible]);
 
-  // Compute in-page search match boxes from the rendered textLayer spans
+  // 跨 span 拼接后再匹配，与 PaperReaderPanel 的 joinPdfTextForSearch 计数对齐
   useEffect(() => {
     const query = searchQuery?.trim().toLowerCase();
     const textContainer = textLayerRef.current;
@@ -264,24 +284,60 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
       const pageRect = shell.getBoundingClientRect();
       if (pageRect.width <= 0 || pageRect.height <= 0) return;
       const spans = Array.from(textContainer.querySelectorAll('span'));
-      const hits: Array<{ rect: PaperNormalizedRect; current: boolean }> = [];
-      let matchIdx = 0;
+      const parts: string[] = [];
+      const charMap: Array<{ node: Text; offset: number }> = [];
+      let prevWasSpace = true;
 
       for (const span of spans) {
-        const text = span.textContent ?? '';
-        const lower = text.toLowerCase();
-        if (!lower.includes(query)) continue;
-        const textNode = span.firstChild;
-        if (!textNode || textNode.nodeType !== Node.TEXT_NODE) continue;
+        const walker = document.createTreeWalker(span, NodeFilter.SHOW_TEXT);
+        let node = walker.nextNode() as Text | null;
+        while (node) {
+          const raw = node.data;
+          for (let i = 0; i < raw.length; i++) {
+            const ch = raw[i]!;
+            if (ch === '\u00ad' || ch === '\u200b') continue;
+            if (/\s/.test(ch)) {
+              if (!prevWasSpace) {
+                parts.push(' ');
+                charMap.push({ node, offset: i });
+                prevWasSpace = true;
+              }
+            } else {
+              parts.push(ch.toLowerCase());
+              charMap.push({ node, offset: i });
+              prevWasSpace = false;
+            }
+          }
+          node = walker.nextNode() as Text | null;
+        }
+        if (!prevWasSpace && charMap.length > 0) {
+          parts.push(' ');
+          charMap.push(charMap[charMap.length - 1]!);
+          prevWasSpace = true;
+        }
+      }
 
-        let from = 0;
-        while (from < lower.length && hits.length < 200) {
-          const idx = lower.indexOf(query, from);
-          if (idx < 0) break;
+      const haystack = joinPdfTextForSearch(parts);
+      // joinPdfTextForSearch 会 trim；charMap 与 trim 前 parts 对齐时需去掉首尾空白对应项
+      let mapStart = 0;
+      while (mapStart < parts.length && parts[mapStart] === ' ') mapStart++;
+      let mapEnd = parts.length;
+      while (mapEnd > mapStart && parts[mapEnd - 1] === ' ') mapEnd--;
+      const trimmedMap = charMap.slice(mapStart, mapEnd);
+
+      const hits: Array<{ rect: PaperNormalizedRect; current: boolean }> = [];
+      let matchIdx = 0;
+      let from = 0;
+      while (from < haystack.length && hits.length < 200) {
+        const idx = haystack.indexOf(query, from);
+        if (idx < 0) break;
+        const startEntry = trimmedMap[idx];
+        const endEntry = trimmedMap[Math.min(trimmedMap.length - 1, idx + query.length - 1)];
+        if (startEntry && endEntry) {
           try {
             const range = document.createRange();
-            range.setStart(textNode, idx);
-            range.setEnd(textNode, idx + query.length);
+            range.setStart(startEntry.node, startEntry.offset);
+            range.setEnd(endEntry.node, Math.min(endEntry.node.data.length, endEntry.offset + 1));
             for (const r of Array.from(range.getClientRects())) {
               if (r.width <= 0 || r.height <= 0) continue;
               hits.push({
@@ -295,15 +351,15 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
               });
             }
           } catch { /* ignore invalid range */ }
-          matchIdx++;
-          from = idx + query.length;
         }
+        matchIdx++;
+        from = idx + query.length;
       }
       setFindRects(hits);
     });
 
     return () => window.cancelAnimationFrame(raf);
-  }, [searchQuery, activeSearchMatchOnPage, visible, scale, renderedSize.width]);
+  }, [searchQuery, activeSearchMatchOnPage, visible, scale, renderedSize.width, textLayerReady]);
 
   // Precision line-level jump & warm pulse highlight when an anchor phrase targets this page
   useEffect(() => {
@@ -708,7 +764,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
               <HoverTooltip key={`native-pin:${ann.id}`} content={label} side="top">
                 <span
                   aria-label={label.slice(0, 40)}
-                  className={`pr-ann-pin ${meta.swatchClass} text-zinc-900`}
+                  className={`pr-ann-pin ${meta.swatchClass}`}
                   style={{
                     left: `${Math.min(0.95, first.x + first.w) * 100}%`,
                     top: `${(first.y + first.h / 2) * 100}%`
@@ -733,7 +789,7 @@ export const PdfPageCanvas = memo(function PdfPageCanvas({
                     event.stopPropagation();
                     onSelectAnnotation(ann, event.currentTarget.getBoundingClientRect());
                   }}
-                  className={`pr-ann-pin ${meta.swatchClass} text-zinc-900`}
+                  className={`pr-ann-pin ${meta.swatchClass}`}
                   style={{
                     left: `${Math.min(0.95, first.x + first.w) * 100}%`,
                     top: `${(first.y + first.h / 2) * 100}%`

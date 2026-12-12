@@ -404,6 +404,34 @@ export function extractTurnPaperRef(text: string | null | undefined): TurnPaperR
   };
 }
 
+/**
+ * 与阅读器页内搜索索引一致：pdf.js text items / TextLayer spans 用空格拼接后折叠空白再小写。
+ * 搜索栏计数与页面高亮必须共用同一归一化，否则跨 span 短语会出现「栏里 N 处、页上 0 高亮」。
+ */
+export function joinPdfTextForSearch(parts: ReadonlyArray<string | undefined | null>): string {
+  return parts
+    .map(part => (typeof part === 'string' ? part : ''))
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+}
+
+/** 在归一化 haystack 中枚举 needle 出现次数（与 indexOf 步进规则一致）。 */
+export function countSearchMatches(haystack: string, needle: string, limit = 500): number {
+  const q = needle.trim().toLowerCase();
+  if (!q || !haystack) return 0;
+  let count = 0;
+  let from = 0;
+  while (from < haystack.length && count < limit) {
+    const idx = haystack.indexOf(q, from);
+    if (idx < 0) break;
+    count++;
+    from = idx + q.length;
+  }
+  return count;
+}
+
 /** 归一化论文标题/文件名以便跨文档引用（如《Attention》）与已打开标签或文库匹配。 */
 export function normalizePaperTitleForMatch(raw: string | undefined): string {
   if (!raw) return '';

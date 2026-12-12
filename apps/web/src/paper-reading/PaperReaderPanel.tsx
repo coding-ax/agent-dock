@@ -50,6 +50,7 @@ import {
   cleanSelectedPdfText,
   computeAnnotationRectsFromRange,
   exportAnnotationsMarkdown,
+  joinPdfTextForSearch,
   PAPER_ANNOTATION_COLORS,
   PAPER_COLOR_META,
   type PaperAnnotation,
@@ -809,10 +810,9 @@ export function PaperReaderPanel({
           try {
             const page = await pdfDoc.getPage(p);
             const content = await page.getTextContent();
-            text = content.items
-              .map(item => ('str' in item ? item.str : ''))
-              .join(' ')
-              .toLowerCase();
+            text = joinPdfTextForSearch(
+              content.items.map(item => ('str' in item ? String(item.str ?? '') : ''))
+            );
             pageTextsCacheRef.current.set(p, text);
           } catch {
             text = '';
@@ -1455,11 +1455,19 @@ export function PaperReaderPanel({
             </div>
           )}
 
-          {/* Zotero-Style Annotations & Notes Drawer */}
+          {/* Zotero-Style Annotations & Notes Drawer：窄屏覆盖层，宽屏侧栏 */}
+          {notesOpen && (
+            <button
+              type="button"
+              aria-label={L('关闭高亮栏', 'Close highlights')}
+              className="absolute inset-0 z-20 bg-zinc-950/35 lg:hidden"
+              onClick={() => setNotesOpen(false)}
+            />
+          )}
           {notesOpen && (
             <aside
               data-testid="paper-notes-drawer"
-              className="flex w-[276px] shrink-0 flex-col border-l border-zinc-200 bg-white shadow-[-8px_0_24px_rgba(24,24,27,.06)]"
+              className="absolute inset-y-0 right-0 z-30 flex w-[min(276px,92vw)] flex-col border-l border-zinc-200 bg-white shadow-[-8px_0_24px_rgba(24,24,27,.12)] lg:static lg:z-auto lg:w-[276px] lg:shrink-0 lg:shadow-[-8px_0_24px_rgba(24,24,27,.06)]"
             >
               <div className="flex items-center justify-between border-b border-zinc-200 px-3 py-2">
                 <div className="flex items-center gap-1.5 text-[12.5px] font-semibold text-zinc-800">

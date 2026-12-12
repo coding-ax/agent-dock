@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { copyFile, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
 import { RuntimeError } from '@agent-dock/agent-dock-shared';
@@ -24,6 +24,8 @@ const MAX_TAG_LENGTH = 48;
 const MAX_RECTS = 120;
 const MAX_ANNOTATIONS_PER_PAPER = 2000;
 const MAX_PDF_BYTES = 80 * 1024 * 1024;
+/** 文献不可变副本目录总上限：超限时按 mtime 淘汰最旧的 .pdf（保留刚写入的那份）。 */
+const MAX_PINNED_FILES_BYTES = 2 * 1024 * 1024 * 1024;
 const MAX_SESSION_IDS = 200;
 
 interface PaperIndexEntry {
@@ -200,6 +202,38 @@ export class PaperReadingStore {
     return join(this.filesDir, `${paperId}.pdf`);
   }
 
+  /** 淘汰 files/ 中过旧的副本，避免长期累计占满磁盘。刚写入的 keepPaperId 优先保留。 */
+  async enforcePinnedFilesQuota(keepPaperId?: string): Promise<void> {
+    let names: string[];
+    try {
+      names = await readdir(this.filesDir);
+    } catch {
+      return;
+    }
+    const entries: Array<{ path: string; size: number; mtimeMs: number; paperId: string }> = [];
+    let total = 0;
+    for (const name of names) {
+      if (!name.toLowerCase().endsWith('.pdf')) continue;
+      const filePath = join(this.filesDir, name);
+      try {
+        const info = await stat(filePath);
+        if (!info.isFile()) continue;
+        entries.push({ path: filePath, size: info.size, mtimeMs: info.mtimeMs, paperId: name.slice(0, -4) });
+        total += info.size;
+      } catch { /* skip unreadable */ }
+    }
+    if (total <= MAX_PINNED_FILES_BYTES) return;
+    entries.sort((a, b) => a.mtimeMs - b.mtimeMs);
+    for (const entry of entries) {
+      if (total <= MAX_PINNED_FILES_BYTES) break;
+      if (keepPaperId && entry.paperId === keepPaperId) continue;
+      try {
+        await rm(entry.path, { force: true });
+        total -= entry.size;
+      } catch { /* best-effort */ }
+    }
+  }
+
   private async readIndex(): Promise<PaperIndexFile> {
     try {
       const raw = await readFile(this.indexPath, 'utf8');
@@ -319,8 +353,10 @@ export class PaperReadingStore {
         if (!existsSync(targetPinned)) {
           await mkdir(this.filesDir, { recursive: true });
           const tmpPdf = `${targetPinned}.tmp-${process.pid}-${randomUUID().slice(0, 8)}`;
-          await copyFile(input.filePath, tmpPdf);
+          // 写入已哈希的同一份 bytes，避免等锁期间源路径被替换后 pin 到错误内容。
+          await writeFile(tmpPdf, bytes);
           await rename(tmpPdf, targetPinned);
+          await this.enforcePinnedFilesQuota(paperId);
         }
         pinnedPath = targetPinned;
       }
@@ -339,7 +375,7 @@ export class PaperReadingStore {
           ...existing,
           title: shouldUpgradeTitle ? requestedTitle! : existing.title,
           fileName: nextFileName,
-          size: info.size,
+          size: bytes.length,
           lastPath: input.filePath,
           ...(input.sessionId ? { lastSessionId: input.sessionId } : {}),
           sessionIds: mergeSessionIds(existing, input.sessionId),
@@ -352,7 +388,7 @@ export class PaperReadingStore {
           paperId,
           title: initialTitle,
           fileName: preferredFileName,
-          size: info.size,
+          size: bytes.length,
           lastPath: input.filePath,
           ...(input.sessionId ? { lastSessionId: input.sessionId, sessionIds: [input.sessionId] } : {}),
           ...(pinnedPath ? { pinnedPath } : {}),

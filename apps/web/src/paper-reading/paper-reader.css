@@ -20,7 +20,13 @@ html[data-theme="dark"] .pr-viewport {
 }
 
 html[data-theme="dark"] .pr-page-shell {
+  background: #1a1b1e;
   box-shadow: 0 4px 18px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.08);
+}
+
+/* PDF 深色护眼：未渲染占位页也用暗底，避免白底闪一下 */
+.pr-dark-pdf .pr-page-shell {
+  background: #1c1d21;
 }
 
 .pr-page-shell.pr-page-flash {
@@ -184,10 +190,18 @@ html[data-theme="dark"] .pr-chip-purple { background: rgba(192, 132, 252, 0.18);
   height: 18px;
   border-radius: 999px;
   border: 1px solid rgba(24, 24, 27, 0.16);
+  /* 固定深色图标：亮黄/亮绿底上对比清晰，不受 UI 暗色文字反色影响 */
+  color: #111827;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.16);
   cursor: pointer;
   transform: translate(3px, -50%);
   transition: transform 120ms ease, box-shadow 120ms ease;
+}
+
+html[data-theme="dark"] .pr-ann-pin,
+.pr-dark-pdf .pr-ann-pin {
+  color: #111827;
+  border-color: rgba(17, 24, 39, 0.28);
 }
 
 .pr-ann-pin:hover {
