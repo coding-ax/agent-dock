@@ -1,7 +1,6 @@
 import { lazy, memo, Suspense, useCallback, useContext, useMemo, useState, type ReactNode } from 'react';
-import { QueryClientContext, useQuery } from '@tanstack/react-query';
-import { api } from './api';
-import { isPaperReadingAllowed } from './paper-reading/paper-access';
+import { QueryClientContext } from '@tanstack/react-query';
+import { usePaperReadingAllowed } from './paper-reading/paper-access';
 import { useThrottle, useTimeout } from 'ahooks';
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -530,8 +529,7 @@ export const MarkdownContent = memo(function MarkdownContent({
 
   const L = useBi();
   const qc = useContext(QueryClientContext);
-  const capabilities = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities, staleTime: 300_000 });
-  const paperReadingAllowed = isPaperReadingAllowed(capabilities.data);
+  const paperReadingAllowed = usePaperReadingAllowed();
   const hasPaperTab = useDockStore(state =>
     Boolean(sessionId && state.tabs.some(tab => tab.kind === 'paper' && (tab.ownerSessionId === sessionId || tab.anchorSessionId === sessionId)))
   );

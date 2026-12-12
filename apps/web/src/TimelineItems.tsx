@@ -32,9 +32,7 @@ import { TaskRecoveryNotice } from './TaskRecoveryTimeline';
 import { UserMessageTime } from './SendTimeHint';
 import { Disclosure } from './Disclosure';
 import { resolveActivityPendingLabel } from './new-session-handoff';
-import { useQuery } from '@tanstack/react-query';
-import { api } from './api';
-import { isPaperReadingAllowed } from './paper-reading/paper-access';
+import { usePaperReadingAllowed } from './paper-reading/paper-access';
 import { extractPdfReferencePaths, extractTurnPaperRef, parsePaperReadingMessageHeader, stripLegacyPaperCitationRule, stripPdfReferenceLines } from './paper-reading/paper-utils';
 import { useDockStore } from './store';
 import { useBi, useLocale, useT } from './i18n';
@@ -934,8 +932,7 @@ export const TimelineItem = memo(function TimelineItem({
   liveTerminalActive?: boolean;
 }) {
   const L = useBi();
-  const capabilities = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities, staleTime: 300_000 });
-  const paperReadingAllowed = isPaperReadingAllowed(capabilities.data);
+  const paperReadingAllowed = usePaperReadingAllowed();
   if (event.type === 'tool_call' || event.type === 'tool_result') return <ToolCard event={event}/>;
   if (event.type === 'raw_terminal') return <RawTerminalStep event={event} live={streaming} onOpenLiveTerminal={onOpenLiveTerminal}/>;
   if (event.type === 'permission_request') return (

@@ -1,11 +1,10 @@
 import { type Dispatch, type ReactNode, type RefObject, type SetStateAction, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useEventListener } from 'ahooks';
-import { useQuery } from '@tanstack/react-query';
 import { AlertCircle, ArrowUp, BookOpen, Bot, BrainCircuit, Check, ChevronDown, CornerDownLeft, CornerDownRight, Cpu, File, FilePenLine, Folder, FolderOpen, Gauge, ImageIcon, ListEnd, Paperclip, Plus, Puzzle, RefreshCw, RotateCcw, Search, Settings2, ShieldAlert, Sparkles, Square, Terminal as TerminalIcon, Undo2, X, Zap } from 'lucide-react';
 import { Switch } from 'antd';
 import { ASK_USER_QUESTION_XML_TAG, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, defaultOutputPluginRegistry, isValidAgentExtraModelId, localizeOutputPluginDisplay, type OutputPluginRegistry } from '@agent-dock/agent-dock-shared';
 import { api, type Agent, type AgentModel, type EngineCapabilities, type ExecutionEngineId, type LlmAssistContext, type SessionUsageDetail, type SkillReference, type Task } from './api';
-import { isPaperReadingAllowed } from './paper-reading/paper-access';
+import { usePaperReadingAllowed } from './paper-reading/paper-access';
 import type { QueuedTask } from './timeline';
 import { describeQueuedTask, type QueuedTaskDisplayTone } from './queued-task-display';
 import { AgentIcon } from './AgentIcon';
@@ -443,8 +442,7 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
 }) {
   const L = useBi();
   const locale = useLocale();
-  const capabilities = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities, staleTime: 300_000 });
-  const paperReadingAllowed = isPaperReadingAllowed(capabilities.data);
+  const paperReadingAllowed = usePaperReadingAllowed();
   const [panel, setPanel] = useState<ComposerPanel>();
   const [modelQuery, setModelQuery] = useState('');
   const [uploadError, setUploadError] = useState<string>();
