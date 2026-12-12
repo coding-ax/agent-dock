@@ -37,7 +37,10 @@ export type BoardActor = (typeof boardActors)[number];
  * - `cwdContains`：按工作目录包含子串过滤（支持按项目聚合）
  * - `source`：按会话来源过滤（如 lark / local / side-chat）
  * - `includeArchived`：是否纳入已归档便签/会话（默认 false）
- * - `maxItems`：该规则列最多展示多少条自动收入项（如「近期完成」限最近 20 条）
+ * - `updatedWithinHours`：时效窗口（小时），仅收入该时间窗口内活跃/关闭的项；缺省或为 0 表示不限制时效。
+ *   时间基准：普通会话取 `lastMessageAt ?? updatedAt`；已关闭便签取 `closedAt ?? updatedAt`；
+ *   未关闭便签取 `updatedAt` 与关联会话 `updatedAt` 的较新值（与候选排序键一致）。
+ * - `maxItems`：该规则列最多展示多少条自动收入项（如「近期完成」限最近 10 条）
  */
 export interface BoardColumnRule {
   entityKinds?: Array<'task' | 'session'>;
@@ -47,6 +50,7 @@ export interface BoardColumnRule {
   cwdContains?: string;
   source?: string;
   includeArchived?: boolean;
+  updatedWithinHours?: number;
   maxItems?: number;
 }
 
@@ -115,9 +119,21 @@ export interface BoardEventRecord {
   createdAt: string;
 }
 
+/** 事项被新事项取代或交接至外部系统的可追溯关闭元数据。 */
+export interface TaskSupersession {
+  kind: 'task' | 'external';
+  id?: string;
+  url?: string;
+  note?: string;
+}
+
 /** 运行时实时摘要（由 BoardLiveHub 从 Runtime / Assistant / Usage 实时聚合）。 */
 export interface BoardItemLiveDigest {
   title: string;
+  /** 事项当前阶段标题（与 title 同步展示，保留 originalTitle 作溯源）。 */
+  stageTitle?: string;
+  /** 当 stageTitle 存在且不同于原 title 时提供原事项标题。 */
+  originalTitle?: string;
   /** 统一的视觉状态键：与卡片左侧色条、脉冲动画对应。 */
   visualState: 'running' | 'thinking' | 'waiting_approval' | 'needs_user' | 'review' | 'plan' | 'done' | 'failed' | 'user_stopped' | 'idle' | 'note';
   sessionId?: string;
@@ -146,6 +162,13 @@ export interface BoardItemLiveDigest {
   runStartedAt?: string;
   completedAt?: string;
   activeMs?: number;
+  /** needs_user 或未开工 plan 卡片的等待起点、累计等待时长及是否超期。 */
+  waitingSince?: string;
+  waitingForMs?: number;
+  stale?: boolean;
+  /** 关闭时的取代/外部交接链接。 */
+  supersededBy?: TaskSupersession;
+  externalRef?: string;
   updatedAt: string;
   doneWhenTotal?: number;
   doneWhenMet?: number;

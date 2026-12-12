@@ -1,22 +1,29 @@
 import { readFileSync } from 'node:fs';
 import { callDaemon, requireDaemon, sourceSessionId } from '../session-cli.js';
 import type { TaskCheck } from './types.js';
+import { formatWaitingDurationZh } from './timing.js';
 import { resolveCwdArgument } from './cwd.js';
 
 export interface AssistantCliOptions { json?: boolean; from?: string }
 export interface TaskStartCliOptions extends AssistantCliOptions {
   title?: string; notes?: string; notesFile?: string; doneWhen?: string[];
-  expectMinutes?: string; agent?: string; cwd?: string; model?: string; reasoningEffort?: string; plan?: boolean;
+  expectMinutes?: string; profile?: string; agent?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string; plan?: boolean;
 }
 export interface TaskAdoptCliOptions extends AssistantCliOptions {
   title?: string; notes?: string; notesFile?: string; doneWhen?: string[];
   expectMinutes?: string;
 }
+export interface TaskUpdateCliOptions extends AssistantCliOptions {
+  title?: string; stage?: string; clearStage?: boolean;
+}
 export interface TaskReviewCliOptions extends AssistantCliOptions {
-  verdict?: string; check?: string[]; note?: string;
+  verdict?: string; check?: string[]; note?: string; supersededBy?: string; externalRef?: string;
 }
 export interface TaskAppendCliOptions extends AssistantCliOptions {
-  text?: string; mode?: string;
+  text?: string; mode?: string; stage?: string;
+}
+export interface TaskCancelCliOptions extends AssistantCliOptions {
+  reason?: string; supersededBy?: string; externalRef?: string;
 }
 export interface TaskAnswerCliOptions extends AssistantCliOptions {
   widget?: string;
@@ -59,6 +66,39 @@ const print = (value: unknown, json?: boolean) => json
   ? `${JSON.stringify(value, null, 2)}\n`
   : `${formatHuman(value)}\n`;
 
+function displayTitleOf(task: Record<string, unknown>): string {
+  const stage = typeof task.stageTitle === 'string' ? task.stageTitle.trim() : '';
+  return stage || String(task.title ?? '');
+}
+
+function formatSupersessionSummary(task: Record<string, unknown>): string | undefined {
+  const sup = task.supersededBy && typeof task.supersededBy === 'object'
+    ? task.supersededBy as Record<string, unknown>
+    : undefined;
+  const externalRef = typeof task.externalRef === 'string' && task.externalRef.trim() ? task.externalRef.trim() : undefined;
+  if (!sup && !externalRef) return undefined;
+  const parts: string[] = [];
+  if (sup) {
+    if (sup.kind === 'task' && typeof sup.id === 'string' && sup.id.trim()) {
+      parts.push(`事项 ${sup.id.trim()}`);
+    } else if (typeof sup.url === 'string' && sup.url.trim()) {
+      parts.push(sup.url.trim());
+    } else if (typeof sup.id === 'string' && sup.id.trim()) {
+      parts.push(sup.id.trim());
+    }
+    if (sup.kind === 'task' && typeof sup.url === 'string' && sup.url.trim()) {
+      parts.push(sup.url.trim());
+    }
+    if (typeof sup.note === 'string' && sup.note.trim()) {
+      parts.push(`（${sup.note.trim()}）`);
+    }
+  }
+  if (externalRef && !parts.includes(externalRef)) {
+    parts.push(`外部引用：${externalRef}`);
+  }
+  return parts.length ? parts.join('  ') : undefined;
+}
+
 function formatHuman(value: unknown): string {
   if (!value || typeof value !== 'object') return String(value);
   const record = value as Record<string, unknown>;
@@ -67,23 +107,30 @@ function formatHuman(value: unknown): string {
   if (Array.isArray(record.drafts)) return formatDrafts(record.drafts as Array<Record<string, unknown>>);
   if (record.released === true && record.task && typeof record.task === 'object') {
     const task = record.task as Record<string, unknown>;
-    return `已解除接管：事项 ${String(task.id ?? '')}「${String(task.title ?? '')}」已解绑，会话 ${String(record.sessionId ?? task.sessionId ?? '')} 回归普通会话（历史对话完整保留）`;
+    return `已解除接管：事项 ${String(task.id ?? '')}「${displayTitleOf(task)}」已解绑，会话 ${String(record.sessionId ?? task.sessionId ?? '')} 回归普通会话（历史对话完整保留）`;
   }
   if (record.accepted === true && record.instanceId && record.task && typeof record.task === 'object') {
     const task = record.task as Record<string, unknown>;
-    return `🐾 已代答交互卡 ${String(record.instanceId)}（${String(record.pluginId ?? '')}）并驱动事项 ${String(task.id ?? '')}「${String(task.title ?? '')}」继续执行`;
+    return `🐾 已代答交互卡 ${String(record.instanceId)}（${String(record.pluginId ?? '')}）并驱动事项 ${String(task.id ?? '')}「${displayTitleOf(task)}」继续执行`;
   }
   if (record.task && typeof record.task === 'object') {
     const task = record.task as Record<string, unknown>;
     const header = record.session && typeof record.session === 'object' && task.adopted
-      ? `🐾 已接管会话 ${String((record.session as Record<string, unknown>).id ?? task.sessionId ?? '')} → ${String(task.id ?? '')}「${String(task.title ?? '')}」\n`
+      ? `🐾 已接管会话 ${String((record.session as Record<string, unknown>).id ?? task.sessionId ?? '')} → ${String(task.id ?? '')}「${displayTitleOf(task)}」\n`
       : '';
     const base = `${header}${formatTask(task)}`;
+    const extras: string[] = [];
     if (record.pendingInteraction && typeof record.pendingInteraction === 'object') {
       const pending = record.pendingInteraction as Record<string, unknown>;
-      return `${base}\n待答交互卡：widgetId=${String(pending.widgetId ?? '')}（${String(pending.pluginId ?? '')}${pending.title ? ` · ${String(pending.title)}` : ''}）`;
+      extras.push(`待答交互卡：widgetId=${String(pending.widgetId ?? '')}（${String(pending.pluginId ?? '')}${pending.title ? ` · ${String(pending.title)}` : ''}）`);
     }
-    return base;
+    if (Array.isArray(record.warnings) && record.warnings.length) {
+      for (const warning of record.warnings as Array<Record<string, unknown>>) {
+        const message = typeof warning?.message === 'string' ? warning.message.trim() : '';
+        if (message) extras.push(`⚠ ${message}`);
+      }
+    }
+    return extras.length ? `${base}\n${extras.join('\n')}` : base;
   }
   if (record.watch && typeof record.watch === 'object') return formatWatch(record.watch as Record<string, unknown>);
   if (record.draft && typeof record.draft === 'object') return formatDraft(record.draft as Record<string, unknown>);
@@ -92,22 +139,38 @@ function formatHuman(value: unknown): string {
   return JSON.stringify(value, null, 2);
 }
 
-function formatTask(task: Record<string, unknown>): string {
+export function formatTask(task: Record<string, unknown>): string {
+  const displayTitle = displayTitleOf(task);
+  const originalTitle = String(task.title ?? '');
+  const hasDistinctStage = typeof task.stageTitle === 'string' && task.stageTitle.trim() !== '' && task.stageTitle.trim() !== originalTitle;
   const userStopped = task.lastStopReason === 'user_stopped'
     && Number(task.stopCount ?? 0) > Number(task.resumedStopCount ?? 0);
-  const state = task.plan ? '计划待确认' : userStopped ? '用户已停止' : task.state;
+  const userPaused = Boolean(
+    task.userPausedAt
+    && (!task.userPauseMarker || task.userPauseMarker !== task.userPauseResumedMarker)
+  );
+  const state = task.state === 'closed' ? task.state : task.plan ? '计划待确认' : userStopped ? '用户已停止' : task.state;
+  const waitingLine = typeof task.waitingForMs === 'number' && Number.isFinite(task.waitingForMs)
+    ? `等待：已等待 ${formatWaitingDurationZh(task.waitingForMs)}${task.stale ? '（待复查）' : ''}`
+    : '';
+  const supersededLine = formatSupersessionSummary(task);
   const execution = [
+    ...(task.routeId ? [`路由：${task.routeId}`] : []),
     `Agent：${task.agentId ?? '开工时继承主会话'}`,
-    `目录：${task.cwd ?? '开工时继承主会话'}`,
+    `目录：${task.cwd ?? (task.inheritCwd ? '开工时继承主会话（--inherit-cwd）' : '开工时按默认目录策略解析')}`,
     ...(task.model ? [`模型：${task.model}`] : []),
     ...(task.reasoningEffort ? [`思考深度：${task.reasoningEffort}`] : [])
   ].join('  ');
   const doneWhenList = Array.isArray(task.doneWhen) ? (task.doneWhen as string[]) : [];
   const lines = [
-    `${task.id}  ${task.title}`,
+    `${task.id}  ${displayTitle}`,
+    hasDistinctStage ? `原标题：${originalTitle}` : '',
     `状态：${state}  返工：${task.round} 轮${task.sessionId ? `  会话：${task.sessionId}` : ''}`,
+    waitingLine,
+    supersededLine ? `取代去向：${supersededLine}` : '',
     task.adopted ? `来源：小猫接管${task.adoptedAt ? `（纳编于 ${String(task.adoptedAt)}）` : ''}` : '',
     userStopped ? `停止：用户主动停止 ${task.stopCount ?? 0} 次${task.lastStoppedAt ? ` · ${task.lastStoppedAt}` : ''}（等用户明确说「继续」）` : '',
+    userPaused ? `暂停：用户在侧边会话要求暂停${task.userPauseText ? `（「${String(task.userPauseText)}」）` : ''} · ${String(task.userPausedAt)}（禁止按旧指令自动续跑，等用户明确要求恢复后再继续）` : '',
     execution,
     `验收标准：${doneWhenList.length ? doneWhenList.map((item, index) => `\n  ${index + 1}. ${item}`).join('') : '（未填写）'}`,
     task.notes ? `说明：${task.notes}` : ''
@@ -115,12 +178,28 @@ function formatTask(task: Record<string, unknown>): string {
   return lines.filter(Boolean).join('\n');
 }
 
-function formatTasks(tasks: Array<Record<string, unknown>>): string {
+export function formatTasks(tasks: Array<Record<string, unknown>>): string {
   if (!tasks.length) return '没有事项。';
   return tasks.map(task => {
     const userStopped = task.lastStopReason === 'user_stopped'
       && Number(task.stopCount ?? 0) > Number(task.resumedStopCount ?? 0);
-    return `${task.id}  [${task.plan ? 'plan' : userStopped ? '用户已停止' : task.state}]${task.adopted ? '  [接管]' : ''}${task.archivedAt ? '  [已归档]' : ''}  ${task.title}${task.sessionId ? `  ${task.sessionId}` : ''}`;
+    const userPaused = Boolean(
+      task.userPausedAt
+      && (!task.userPauseMarker || task.userPauseMarker !== task.userPauseResumedMarker)
+    );
+    const waitingTag = typeof task.waitingForMs === 'number' && Number.isFinite(task.waitingForMs)
+      ? `  [等待 ${formatWaitingDurationZh(task.waitingForMs)}${task.stale ? ' · 待复查' : ''}]`
+      : '';
+    const sup = task.supersededBy && typeof task.supersededBy === 'object'
+      ? task.supersededBy as Record<string, unknown>
+      : undefined;
+    const supTarget = sup
+      ? (sup.kind === 'task' ? String(sup.id ?? '') : String(sup.url ?? sup.id ?? ''))
+      : (typeof task.externalRef === 'string' ? task.externalRef : '');
+    const supTag = supTarget ? `  [→ ${supTarget}]` : '';
+    const stateLabel = task.state === 'closed' ? task.state : task.plan ? 'plan' : userStopped ? '用户已停止' : task.state;
+    const pausedTag = task.state !== 'closed' && !userStopped && userPaused ? '  [用户已暂停]' : '';
+    return `${task.id}  [${stateLabel}]${pausedTag}${task.adopted ? '  [接管]' : ''}${task.archivedAt ? '  [已归档]' : ''}${waitingTag}${supTag}  ${displayTitleOf(task)}${task.sessionId ? `  ${task.sessionId}` : ''}`;
   }).join('\n');
 }
 
@@ -178,12 +257,19 @@ function readNotesOption(notes?: string, notesFile?: string): string | undefined
 }
 
 export async function runTaskStart(taskId: string | undefined, options: TaskStartCliOptions): Promise<string> {
+  if (options.cwd && options.inheritCwd) {
+    throw new Error('不能同时指定 --cwd 和 --inherit-cwd，请二选一');
+  }
   const cwd = options.cwd ? resolveCwdArgument(options.cwd) : undefined;
+  const inheritCwd = options.inheritCwd === true;
+  const profileId = options.profile?.trim() || undefined;
   if (taskId) {
-    // 计划卡开工时也允许显式覆盖执行配置；不传则沿用登记时的值。
+    // 计划卡开工时也允许显式覆盖执行配置（含 --profile / --cwd / --inherit-cwd）；不传则沿用登记时的值。
     const result = await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(taskId)}/start`, 'POST', {
+      ...(profileId ? { profileId } : {}),
       ...(options.agent ? { agentId: options.agent } : {}),
       ...(cwd ? { cwd } : {}),
+      ...(inheritCwd ? { inheritCwd: true } : {}),
       ...(options.model ? { model: options.model } : {}),
       ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       ...fromFields(options.from)
@@ -198,8 +284,10 @@ export async function runTaskStart(taskId: string | undefined, options: TaskStar
   const result = await callDaemon(daemon(), '/api/assistant/tasks', 'POST', {
     title, ...(notes ? { notes } : {}), doneWhen,
     ...(options.expectMinutes ? { expectMinutes: Number(options.expectMinutes) } : {}),
+    ...(profileId ? { profileId } : {}),
     ...(options.agent ? { agentId: options.agent } : {}),
     ...(cwd ? { cwd } : {}),
+    ...(inheritCwd ? { inheritCwd: true } : {}),
     ...(options.model ? { model: options.model } : {}),
     ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
     plan: options.plan === true,
@@ -249,6 +337,21 @@ export async function runTaskShow(id: string, options: AssistantCliOptions): Pro
   return print(await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(id)}`, 'GET'), options.json);
 }
 
+export async function runTaskUpdate(id: string, options: TaskUpdateCliOptions): Promise<string> {
+  const target = id?.trim();
+  if (!target) throw new Error('task-id 必填');
+  const stageTitle = options.clearStage ? null : options.stage;
+  if (options.title === undefined && stageTitle === undefined) {
+    throw new Error('请至少提供 --stage、--clear-stage 或 --title 中的一项');
+  }
+  const result = await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(target)}`, 'PATCH', {
+    ...(options.title !== undefined ? { title: options.title } : {}),
+    ...(stageTitle !== undefined ? { stageTitle } : {}),
+    ...fromFields(options.from)
+  });
+  return print(result, options.json);
+}
+
 export async function runTaskReview(id: string, options: TaskReviewCliOptions): Promise<string> {
   const verdict = options.verdict;
   if (verdict !== 'accepted' && verdict !== 'rework' && verdict !== 'needs_user' && verdict !== 'cancelled') {
@@ -257,6 +360,8 @@ export async function runTaskReview(id: string, options: TaskReviewCliOptions): 
   const checks = (options.check ?? []).map(parseCheck);
   const result = await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(id)}/review`, 'POST', {
     verdict, checks, ...(options.note ? { note: options.note } : {}),
+    ...(options.supersededBy !== undefined ? { supersededBy: options.supersededBy } : {}),
+    ...(options.externalRef !== undefined ? { externalRef: options.externalRef } : {}),
     ...fromFields(options.from)
   });
   return print(result, options.json);
@@ -268,7 +373,9 @@ export async function runTaskAppend(id: string, options: TaskAppendCliOptions): 
   const mode = options.mode ?? 'queue';
   if (mode !== 'queue' && mode !== 'interrupt') throw new Error('--mode 必须是 queue / interrupt');
   const result = await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(id)}/append`, 'POST', {
-    text, mode, ...fromFields(options.from)
+    text, mode,
+    ...(options.stage !== undefined ? { stageTitle: options.stage } : {}),
+    ...fromFields(options.from)
   });
   return print(result, options.json);
 }
@@ -350,9 +457,11 @@ export async function runTaskReport(options: TaskReportCliOptions): Promise<stri
   return print(result, options.json);
 }
 
-export async function runTaskCancel(id: string, options: AssistantCliOptions & { reason?: string }): Promise<string> {
+export async function runTaskCancel(id: string, options: TaskCancelCliOptions): Promise<string> {
   return print(await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(id)}/cancel`, 'POST', {
     ...(options.reason ? { reason: options.reason } : {}),
+    ...(options.supersededBy !== undefined ? { supersededBy: options.supersededBy } : {}),
+    ...(options.externalRef !== undefined ? { externalRef: options.externalRef } : {}),
     ...fromFields(options.from)
   }), options.json);
 }
@@ -412,9 +521,10 @@ export async function runMainGet(options: AssistantCliOptions): Promise<string> 
 
 export async function runMainSet(sessionId: string | undefined, options: MainCliOptions): Promise<string> {
   const name = options.name?.trim() ? { name: options.name.trim() } : {};
+  const cwd = options.cwd?.trim() ? resolveCwdArgument(options.cwd) : undefined;
   const body = sessionId
     ? { sessionId, ...name, ...fromFields(options.from) }
-    : { agentId: options.agent ?? 'claude', ...(options.cwd ? { cwd: options.cwd } : {}), ...(options.model ? { model: options.model } : {}), ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}), ...name, ...fromFields(options.from) };
+    : { agentId: options.agent ?? 'claude', ...(cwd ? { cwd } : {}), ...(options.model ? { model: options.model } : {}), ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}), ...name, ...fromFields(options.from) };
   return print(await callDaemon(daemon(), '/api/assistant/main', 'PUT', body), options.json);
 }
 
@@ -465,4 +575,100 @@ export async function runDraftDiscard(id: string, options: AssistantCliOptions):
   return print(await callDaemon(daemon(), `/api/assistant/drafts/${encodeURIComponent(id)}/discard`, 'POST', {
     ...fromFields(options.from)
   }), options.json);
+}
+
+export function formatRoutingPolicyState(state: Record<string, unknown>): string {
+  const policy = (state.policy && typeof state.policy === 'object' ? state.policy : {}) as Record<string, unknown>;
+  const enabled = policy.enabled === true;
+  const fallbackMode = String(policy.fallbackMode ?? 'inherit_main');
+  const defaultRouteId = typeof policy.defaultRouteId === 'string' ? policy.defaultRouteId : undefined;
+  const routes = Array.isArray(policy.routes) ? (policy.routes as Array<Record<string, unknown>>) : [];
+  const warnings = Array.isArray(state.warnings) ? (state.warnings as Array<Record<string, unknown>>) : [];
+  const renderedPrompt = typeof state.renderedPrompt === 'string' ? state.renderedPrompt : '';
+
+  const lines: string[] = [
+    `侧边任务模型路由策略：${enabled ? '已启用' : '已停用'}`,
+    `兜底行为：${fallbackMode === 'default_route' ? `默认路由（${defaultRouteId ?? '未指定'}）` : '继承主会话'}  用户显式指令优先：${policy.userOverrideFirst !== false ? '是' : '否'}`
+  ];
+  if (routes.length) {
+    lines.push('规则列表：');
+    for (const route of routes) {
+      const id = String(route.id ?? '');
+      const name = String(route.name ?? id);
+      const status = route.enabled === false ? '停用' : '启用';
+      const isDefault = fallbackMode === 'default_route' && defaultRouteId === id ? ' [默认]' : '';
+      const target = [
+        `agent=${String(route.agentId ?? '')}`,
+        ...(route.model ? [`model=${String(route.model)}`] : []),
+        ...(route.reasoningEffort ? [`reasoning=${String(route.reasoningEffort)}`] : [])
+      ].join(', ');
+      lines.push(`  - [${status}] ${id}（${name}）${isDefault} -> ${target}${route.when ? ` | ${String(route.when)}` : ''}`);
+    }
+  } else {
+    lines.push('规则列表：（空）');
+  }
+  if (warnings.length) {
+    lines.push('健康告警：');
+    for (const warning of warnings) {
+      lines.push(`  ! ${String(warning.message ?? warning.code ?? '')}`);
+    }
+  }
+  if (renderedPrompt) {
+    lines.push('', '注入预览：', renderedPrompt);
+  }
+  return lines.join('\n');
+}
+
+export async function runRoutingShow(options: AssistantCliOptions): Promise<string> {
+  const result = await callDaemon(daemon(), '/api/assistant/routing-policy', 'GET');
+  return options.json ? `${JSON.stringify(result, null, 2)}\n` : `${formatRoutingPolicyState(result)}\n`;
+}
+
+export function formatCwdPolicyState(state: Record<string, unknown>): string {
+  const policy = (state.policy && typeof state.policy === 'object' ? state.policy : {}) as Record<string, unknown>;
+  const mode = String(policy.defaultCwdMode ?? 'inherit_main');
+  const modeLabel = mode === 'custom'
+    ? `自定义默认目录（${String(policy.defaultSideTaskCwd ?? '')}）`
+    : mode === 'home'
+      ? '中性主目录（~）'
+      : '继承主会话目录（默认）';
+  const effectiveDefaultCwd = typeof state.effectiveDefaultCwd === 'string' ? state.effectiveDefaultCwd : '';
+  const workspaces = Array.isArray(policy.workspaces) ? (policy.workspaces as Array<Record<string, unknown>>) : [];
+  const warnings = Array.isArray(state.warnings) ? (state.warnings as Array<Record<string, unknown>>) : [];
+  const renderedPrompt = typeof state.renderedPrompt === 'string' ? state.renderedPrompt : '';
+
+  const lines: string[] = [
+    `侧边任务默认目录策略：${modeLabel}`,
+    `当前有效默认目录：${effectiveDefaultCwd || '（未解析）'}  路径错配提醒：${policy.warnOnPathMismatch !== false ? '开启' : '关闭'}`
+  ];
+  if (workspaces.length) {
+    lines.push('工作区目录路由表：');
+    for (const ws of workspaces) {
+      const id = String(ws.id ?? '');
+      const name = String(ws.name ?? id);
+      const status = ws.enabled === false ? '停用' : '启用';
+      const path = String(ws.path ?? '');
+      const aliases = Array.isArray(ws.aliases) && ws.aliases.length
+        ? ` [别名: ${(ws.aliases as string[]).join(', ')}]`
+        : '';
+      lines.push(`  - [${status}] ${id}（${name}）-> ${path}${ws.when ? ` | ${String(ws.when)}` : ''}${aliases}`);
+    }
+  } else {
+    lines.push('工作区目录路由表：（空）');
+  }
+  if (warnings.length) {
+    lines.push('健康告警：');
+    for (const warning of warnings) {
+      lines.push(`  ! ${String(warning.message ?? warning.code ?? '')}`);
+    }
+  }
+  if (renderedPrompt) {
+    lines.push('', '注入预览：', renderedPrompt);
+  }
+  return lines.join('\n');
+}
+
+export async function runRoutingCwd(options: AssistantCliOptions): Promise<string> {
+  const result = await callDaemon(daemon(), '/api/assistant/cwd-policy', 'GET');
+  return options.json ? `${JSON.stringify(result, null, 2)}\n` : `${formatCwdPolicyState(result)}\n`;
 }

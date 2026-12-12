@@ -1,6 +1,6 @@
 import { useMemo, useState, type CSSProperties } from 'react';
 import { Bot, ChevronDown, ClipboardList } from 'lucide-react';
-import { noteTilt, noteTone, parseSupervisionDetail, supervisionChipTone, supervisionKindLabel, supervisionKindTone, supervisionNoticeMode } from './companion-model';
+import { noteTilt, noteTone, parseSupervisionDetail, supervisionChipTone, supervisionKindLabel, supervisionKindTone, supervisionNoticeMode, taskDisplayTitle } from './companion-model';
 import { supervisionSystemRoundCopy } from './supervision-notice-copy';
 import { useCompanion } from './useCompanion';
 import { useCompanionStore } from './companion-store';
@@ -43,13 +43,14 @@ export function SupervisionNotice({ text, detail, timestamp }: { text?: string; 
         const task = item.taskId ? tasks.find(candidate => candidate.id === item.taskId) : undefined;
         const tone = supervisionChipTone(item.kind, task ? noteTone(task) : supervisionKindTone[item.kind]);
         const style = { '--tilt': `${noteTilt(item.taskId ?? `${item.title}:${index}`)}deg` } as CSSProperties;
+        const displayTitle = task ? taskDisplayTitle(task) : item.title;
         const body = <>
           <span className="ui-note-dot ui-note-ink"/>
-          <span className="min-w-0 truncate font-medium">{task?.title ?? item.title}</span>
+          <span className="min-w-0 truncate font-medium">{displayTitle}</span>
           <span className="shrink-0 text-[11px] text-zinc-500">{supervisionKindLabel[item.kind] ?? item.kind}</span>
         </>;
         return task
-          ? <button key={index} type="button" title={item.detail || task.title} onClick={() => useCompanionStore.getState().openDrawer({ highlight: task.id })} className={`ui-supervision-chip ui-note-paper-${tone}`} style={style}>{body}</button>
+          ? <button key={index} type="button" title={item.detail || displayTitle} onClick={() => useCompanionStore.getState().openDrawer({ highlight: task.id })} className={`ui-supervision-chip ui-note-paper-${tone}`} style={style}>{body}</button>
           : <span key={index} title={item.detail} className={`ui-supervision-chip ui-note-paper-${tone}`} style={style}>{body}</span>;
       })}
     </div>}

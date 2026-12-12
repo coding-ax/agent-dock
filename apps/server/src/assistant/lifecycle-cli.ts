@@ -1,4 +1,5 @@
 import { callDaemon, requireDaemon } from '../session-cli.js';
+import { resolveCwdArgument } from './cwd.js';
 import {
   formatMetricValue, formatReason, handoffOutcomeLabel, handoffStateLabel, handoffStepLabel, lifecycleMetricKeys,
   metricLabel, parseThresholdAssignments, stageLabel,
@@ -8,11 +9,12 @@ import {
 export interface LifecycleCliOptions { json?: boolean; from?: string }
 export interface HandoffCliOptions extends LifecycleCliOptions {
   yes?: boolean; name?: string; reason?: string; wait?: string;
-  agent?: string; model?: string; reasoning?: string;
+  agent?: string; model?: string; reasoning?: string; cwd?: string;
 }
 export interface MaintenanceRunCliOptions extends LifecycleCliOptions { reason?: string }
 export interface MaintenanceConfigCliOptions extends LifecycleCliOptions {
-  auto?: boolean; autoHandoff?: boolean; foldAfterHours?: string; maxRunsPerDay?: string; set?: string[];
+  auto?: boolean; autoHandoff?: boolean; autoFold?: boolean; foldAfterHours?: string; maxRunsPerDay?: string;
+  staleSignal?: boolean; staleAfterHours?: string; set?: string[];
 }
 export interface NotesListCliOptions extends LifecycleCliOptions { archived?: boolean }
 export interface NotesArchiveCliOptions extends LifecycleCliOptions { task?: string[]; closedBeforeHours?: string; reason?: string }
@@ -69,7 +71,7 @@ export function formatHandoff(handoff: Json): string {
     reasonsLine(handoff.reasons) ? `越线：${reasonsLine(handoff.reasons)}` : '',
     `前任：${fromCat ? `第 ${text(fromCat.generation)} 代${text(fromCat.name)}  ` : ''}${text(handoff.fromSessionId)}${handoff.state === 'done' ? '（已归档，只读）' : ''}`,
     `继任：${toCat ? `第 ${text(toCat.generation)} 代` : ''}${text(handoff.successorName) || '（沿用名字）'}${handoff.toSessionId ? `  ${text(handoff.toSessionId)}` : ''}`,
-    successorConfig ? `配置：${text(successorConfig.agentId)}${successorConfig.model ? ` · ${text(successorConfig.model)}` : ''}${successorConfig.reasoningEffort ? ` · ${text(successorConfig.reasoningEffort)}` : ''}` : ''
+    successorConfig ? `配置：${text(successorConfig.agentId)}${successorConfig.model ? ` · ${text(successorConfig.model)}` : ''}${successorConfig.reasoningEffort ? ` · ${text(successorConfig.reasoningEffort)}` : ''}${successorConfig.cwd ? ` · ${text(successorConfig.cwd)}` : ''}` : ''
   ];
   const steps = Array.isArray(handoff.steps) ? handoff.steps as Json[] : [];
   if (steps.length) {
@@ -126,7 +128,10 @@ export function formatMaintenanceStatus(status: Json): string {
 }
 
 function configLine(config: Json): string {
-  return `自动整理：${config.autoMaintenance ? '开' : '关'}  自动提议交接：${config.autoProposeHandoff ? '开' : '关'}  只折叠关闭超过 ${text(config.foldClosedAfterHours)} 小时的便签  自动整理每天最多 ${text(config.maxAutoRunsPerDay)} 次`;
+  const autoFold = config.autoFoldClosedNotes === false ? '关' : '开';
+  const staleSignal = config.staleWaitingSignal === false ? '关' : '开';
+  const staleHours = config.staleWaitingAfterHours ?? 24;
+  return `自动整理：${config.autoMaintenance ? '开' : '关'}  自动提议交接：${config.autoProposeHandoff ? '开' : '关'}  TTL 自动折叠：${autoFold}（超过 ${text(config.foldClosedAfterHours)} 小时）  等待超期提醒：${staleSignal}（超过 ${text(staleHours)} 小时）  自动整理每天最多 ${text(config.maxAutoRunsPerDay)} 次`;
 }
 
 export function formatConfig(config: Json): string {
@@ -153,13 +158,14 @@ function formatArchive(view: Json): string {
   const batches = Array.isArray(view.batches) ? view.batches as Json[] : [];
   const tasks = Array.isArray(view.tasks) ? view.tasks as Json[] : [];
   if (!batches.length) return '归档区是空的。';
-  const sourceLabel: Record<string, string> = { handoff: '交接', maintenance: '整理轮次', manual: '手动' };
+  const sourceLabel: Record<string, string> = { handoff: '交接', maintenance: '整理轮次', manual: '手动', ttl: '超时折叠' };
+  const noteTitle = (task: Json) => text(task.stageTitle).trim() || text(task.title);
   return batches.map(batch => {
     const ids = Array.isArray(batch.taskIds) ? batch.taskIds as string[] : [];
     const inside = tasks.filter(task => task.archiveBatchId === batch.id);
     return [
       `${text(batch.id)}  [${sourceLabel[text(batch.source)] ?? text(batch.source)}]  ${time(batch.createdAt)}  ${ids.length} 张${batch.undoneAt ? `  已取出 ${time(batch.undoneAt)}` : ''}${batch.reason ? `  ${text(batch.reason)}` : ''}`,
-      ...inside.map(task => `  ${text(task.id)}  ${text(task.title)}  ${text(task.outcome) || ''}`.trimEnd())
+      ...inside.map(task => `  ${text(task.id)}  ${noteTitle(task)}  ${text(task.outcome) || ''}`.trimEnd())
     ].join('\n');
   }).join('\n');
 }
@@ -168,8 +174,9 @@ function formatNotes(tasks: Json[]): string {
   const visible = tasks.filter(task => !task.archivedAt);
   if (!visible.length) return '墙上没有便签。';
   const archived = tasks.length - visible.length;
+  const noteTitle = (task: Json) => text(task.stageTitle).trim() || text(task.title);
   return [
-    ...visible.map(task => `${text(task.id)}  [${task.plan ? 'plan' : text(task.state)}]  ${text(task.title)}${task.sessionId ? `  ${text(task.sessionId)}` : ''}`),
+    ...visible.map(task => `${text(task.id)}  [${task.plan ? 'plan' : text(task.state)}]  ${noteTitle(task)}${task.sessionId ? `  ${text(task.sessionId)}` : ''}`),
     archived ? `（另有 ${archived} 张在归档区：agent-dock notes list --archived）` : ''
   ].filter(Boolean).join('\n');
 }
@@ -207,12 +214,14 @@ async function waitForHandoff(id: string, options: HandoffCliOptions): Promise<J
  */
 export async function runMainHandoff(options: HandoffCliOptions): Promise<string> {
   const from = fromFields(options.from);
+  const resolvedCwd = options.cwd?.trim() ? resolveCwdArgument(options.cwd) : undefined;
   const proposed = await callDaemon<{ handoff: Json }>(daemon(), '/api/assistant/handoff', 'POST', {
     ...(options.reason?.trim() ? { reason: options.reason.trim() } : {}),
     ...(options.name?.trim() ? { name: options.name.trim() } : {}),
     ...(options.agent?.trim() ? { agentId: options.agent.trim() } : {}),
     ...(options.model?.trim() ? { model: options.model.trim() } : {}),
     ...(options.reasoning?.trim() ? { reasoningEffort: options.reasoning.trim() } : {}),
+    ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
     ...from
   });
   let handoff = proposed.handoff;
@@ -227,6 +236,7 @@ export async function runMainHandoff(options: HandoffCliOptions): Promise<string
         ...(options.agent?.trim() ? { agentId: options.agent.trim() } : {}),
         ...(options.model?.trim() ? { model: options.model.trim() } : {}),
         ...(options.reasoning?.trim() ? { reasoningEffort: options.reasoning.trim() } : {}),
+        ...(resolvedCwd ? { cwd: resolvedCwd } : {}),
         ...from
       })).handoff;
     } catch (error) {
@@ -286,12 +296,25 @@ export async function runMaintenanceConfig(options: MaintenanceConfigCliOptions)
   };
   const foldClosedAfterHours = numberOption(options.foldAfterHours, '--fold-after-hours');
   const maxAutoRunsPerDay = numberOption(options.maxRunsPerDay, '--max-runs-per-day');
+  let staleWaitingSignal = options.staleSignal;
+  let staleWaitingAfterHours: number | undefined;
+  if (options.staleAfterHours !== undefined) {
+    const raw = options.staleAfterHours.trim().toLowerCase();
+    if (raw === 'off' || raw === 'none') {
+      staleWaitingSignal = false;
+    } else {
+      staleWaitingAfterHours = numberOption(options.staleAfterHours, '--stale-after-hours');
+    }
+  }
   const set = options.set?.length ? parseThresholdAssignments(options.set) : undefined;
   const patch = {
     ...(options.auto !== undefined ? { autoMaintenance: options.auto } : {}),
     ...(options.autoHandoff !== undefined ? { autoProposeHandoff: options.autoHandoff } : {}),
+    ...(options.autoFold !== undefined ? { autoFoldClosedNotes: options.autoFold } : {}),
     ...(foldClosedAfterHours !== undefined ? { foldClosedAfterHours } : {}),
     ...(maxAutoRunsPerDay !== undefined ? { maxAutoRunsPerDay } : {}),
+    ...(staleWaitingSignal !== undefined ? { staleWaitingSignal } : {}),
+    ...(staleWaitingAfterHours !== undefined ? { staleWaitingAfterHours } : {}),
     ...(set ? { set } : {})
   };
   if (!Object.keys(patch).length) {

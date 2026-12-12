@@ -212,6 +212,18 @@ export class TaskRecoveryService {
     return this.options.repos.taskRecoveries.get(id);
   }
 
+  /** 按飞书确认卡 message_id 反查中断恢复记录（用于表情回应确认与重复事件判定）。 */
+  async findByLarkMessageId(messageId: string, appId?: string): Promise<TaskRecoveryRecord | undefined> {
+    const trimmedMessageId = messageId.trim();
+    if (!trimmedMessageId) return undefined;
+    const trimmedAppId = appId?.trim();
+    const records = await this.options.repos.taskRecoveries.list();
+    return records.find(record =>
+      record.larkMessageId === trimmedMessageId
+      && (!trimmedAppId || record.larkAppId === trimmedAppId)
+    );
+  }
+
   start(): void {
     if (this.started || this.closed) return;
     this.started = true;

@@ -1,4 +1,4 @@
-import type { SessionUsageDetail, UsageBreakdown, UsageBreakdownGroup, UsageSummary } from '@agent-dock/agent-dock-shared';
+import { computeCacheHitStats, formatCacheHitRate, type SessionUsageDetail, type UsageBreakdown, type UsageBreakdownGroup, type UsageSummary } from '@agent-dock/agent-dock-shared';
 import { callDaemon, requireDaemon, sourceSessionId } from './session-cli.js';
 
 export interface UsageFilterCliOptions {
@@ -84,6 +84,20 @@ function fmtCost(costUsd: number | null | undefined): string {
   return `$${costUsd.toFixed(costUsd >= 1 ? 2 : 4)}`;
 }
 
+function fmtCacheHitSuffix(usage: {
+  inputTokens: number;
+  outputTokens?: number;
+  cacheReadTokens: number;
+  cacheWriteTokens?: number;
+  thoughtTokens?: number;
+  totalTokens?: number;
+  totalInputTokens?: number | null;
+  cacheHitRate?: number | null;
+}): string {
+  const rateText = formatCacheHitRate(computeCacheHitStats(usage).rate);
+  return rateText ? ` · 命中率 ${rateText}` : '';
+}
+
 export async function runUsageSummary(options: UsageFilterCliOptions = {}): Promise<string> {
   const state = requireDaemon(options.daemonDir);
   const qs = buildUsageSearchParams(options);
@@ -91,13 +105,13 @@ export async function runUsageSummary(options: UsageFilterCliOptions = {}): Prom
   if (options.json) return `${JSON.stringify(data, null, 2)}\n`;
   const t = data.totals;
   const lines = [
-    `总消耗: ${fmtTokens(t.totalTokens)} tokens（输入 ${fmtTokens(t.inputTokens)} · 缓存 ${fmtTokens(t.cacheReadTokens)} · 输出 ${fmtTokens(t.outputTokens)}${t.thoughtTokens > 0 ? ` · 思考 ${fmtTokens(t.thoughtTokens)}` : ''}）`,
+    `总消耗: ${fmtTokens(t.totalTokens)} tokens（输入 ${fmtTokens(t.inputTokens)} · 缓存 ${fmtTokens(t.cacheReadTokens)}${fmtCacheHitSuffix(t)} · 输出 ${fmtTokens(t.outputTokens)}${t.thoughtTokens > 0 ? ` · 思考 ${fmtTokens(t.thoughtTokens)}` : ''}）`,
     `速度/费用: 平均 ${fmtTps(t.avgTps)} · 费用 ${fmtCost(t.costUsd)} · ${t.turnCount} 轮 / ${t.sessionCount} 个会话`
   ];
   if (data.daily.length) {
     lines.push('按日明细:');
     for (const day of data.daily) {
-      lines.push(`  ${day.date}  ${fmtTokens(day.totalTokens)} tok  (${day.turnCount} 轮 · ${fmtTps(day.avgTps)}${day.costUsd > 0 ? ` · ${fmtCost(day.costUsd)}` : ''})`);
+      lines.push(`  ${day.date}  ${fmtTokens(day.totalTokens)} tok  (${day.turnCount} 轮 · ${fmtTps(day.avgTps)}${fmtCacheHitSuffix(day)}${day.costUsd > 0 ? ` · ${fmtCost(day.costUsd)}` : ''})`);
     }
   }
   return `${lines.join('\n')}\n`;
@@ -115,7 +129,7 @@ export async function runUsageBreakdown(options: UsageBreakdownCliOptions = {}):
   if (!data.items.length) return '当前筛选范围内没有真实消耗记录。\n';
   const lines = data.items.map((item, idx) => {
     const t = item.totals;
-    return `${idx + 1}. ${item.label}${item.sublabel && item.sublabel !== item.label ? ` (${item.sublabel})` : ''}\n   ${fmtTokens(t.totalTokens)} tok（输入 ${fmtTokens(t.inputTokens)} · 缓存 ${fmtTokens(t.cacheReadTokens)} · 输出 ${fmtTokens(t.outputTokens)}）· ${fmtTps(t.avgTps)} · ${t.turnCount} 轮${t.costUsd > 0 ? ` · ${fmtCost(t.costUsd)}` : ''}`;
+    return `${idx + 1}. ${item.label}${item.sublabel && item.sublabel !== item.label ? ` (${item.sublabel})` : ''}\n   ${fmtTokens(t.totalTokens)} tok（输入 ${fmtTokens(t.inputTokens)} · 缓存 ${fmtTokens(t.cacheReadTokens)}${fmtCacheHitSuffix(t)} · 输出 ${fmtTokens(t.outputTokens)}）· ${fmtTps(t.avgTps)} · ${t.turnCount} 轮${t.costUsd > 0 ? ` · ${fmtCost(t.costUsd)}` : ''}`;
   });
   return `${lines.join('\n')}\n`;
 }
@@ -128,7 +142,7 @@ export async function runUsageSession(sessionId?: string, options: UsageSessionC
   const t = data.totals;
   const lines = [
     `会话 ${data.sessionId}${data.agentId ? ` (${data.agentId})` : ''}`,
-    `累计消耗: ${fmtTokens(t.totalTokens)} tokens（输入 ${fmtTokens(t.inputTokens)} · 缓存 ${fmtTokens(t.cacheReadTokens)} · 输出 ${fmtTokens(t.outputTokens)}${t.thoughtTokens > 0 ? ` · 思考 ${fmtTokens(t.thoughtTokens)}` : ''}）`,
+    `累计消耗: ${fmtTokens(t.totalTokens)} tokens（输入 ${fmtTokens(t.inputTokens)} · 缓存 ${fmtTokens(t.cacheReadTokens)}${fmtCacheHitSuffix(t)} · 输出 ${fmtTokens(t.outputTokens)}${t.thoughtTokens > 0 ? ` · 思考 ${fmtTokens(t.thoughtTokens)}` : ''}）`,
     `速度/费用: 最近 ${fmtTps(t.lastTps)} · 平均 ${fmtTps(t.avgTps)} · 费用 ${fmtCost(t.costUsd)} · ${t.turnCount} 轮`
   ];
   return `${lines.join('\n')}\n`;
@@ -165,7 +179,9 @@ export async function runUsageQuota(agent?: string, options: UsageQuotaCliOption
   const data = await callDaemon<{ checkedAt: number; providers: QuotaProviderEntry[] }>(
     requireDaemon(options.daemonDir),
     `/api/usage/quotas${qs}`,
-    'GET'
+    'GET',
+    undefined,
+    { timeoutMs: 25_000 }
   );
   if (options.json) return `${JSON.stringify({ ok: true, ...data }, null, 2)}\n`;
   const lines: string[] = [];

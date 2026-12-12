@@ -13,13 +13,37 @@ export * from './task-recovery.js';
 export * from './rich-markdown.js';
 export * from './i18n/index.js';
 export * from './execution-engine.js';
+export * from './routing-policy.js';
+export * from './cwd-routing.js';
+export * from './agent-env.js';
+export * from './agent-extra-models.js';
+export * from './cache-hit-rate.js';
 import type { BoardRepository } from './boards.js';
 import type { TaskRecoveryRepository } from './task-recovery.js';
+import { agentEnvRecordSchema } from './agent-env.js';
+import { agentExtraModelsSchema } from './agent-extra-models.js';
 import { executionEngines, type EngineCapabilities, type ExecutionEngineId, type SessionEngineMeta } from './execution-engine.js';
 import { tShared, type Locale } from './i18n/index.js';
 
 export const highRiskPatternMaxLength = 4_096;
 export type RegexPatternValidation = { valid: true } | { valid: false; error: string };
+
+/**
+ * AgentDock 运行时注入给受管 Agent 的环境变量键名（统一 snake_case，兼容 acpx 持久化策略）。
+ * 修改键名需同步迁移持久化会话与沙箱剥离逻辑。
+ */
+export const AGENTDOCK_RUNTIME_ENV_KEYS = {
+  sessionId: 'agentdock_session_id',
+  database: 'agentdock_database',
+  groupToolsUrl: 'agentdock_group_tools_url',
+  groupToolsToken: 'agentdock_group_tools_token',
+  codexModel: 'agentdock_codex_model'
+} as const;
+export type AgentDockRuntimeEnvKey = (typeof AGENTDOCK_RUNTIME_ENV_KEYS)[keyof typeof AGENTDOCK_RUNTIME_ENV_KEYS];
+export const AGENTDOCK_GROUP_TOOLS_ENV_KEYS = [
+  AGENTDOCK_RUNTIME_ENV_KEYS.groupToolsUrl,
+  AGENTDOCK_RUNTIME_ENV_KEYS.groupToolsToken
+] as const;
 
 export function validateHighRiskPattern(pattern: string, locale: Locale = 'zh-CN'): RegexPatternValidation {
   if (!pattern.trim()) return { valid: false, error: tShared(locale, 'regex.highRisk.empty') };
@@ -98,12 +122,16 @@ export const agentConfigSchema = z.object({
   /** 可选 Agent 级执行引擎覆写（缺省时继承全局默认引擎）。 */
   engine: z.enum(executionEngines).optional(),
   model: z.string().optional(),
-  extraModels: z.array(z.string()).optional(),
+  extraModels: agentExtraModelsSchema.optional(),
   reasoningEffort: z.string().optional(),
   fastMode: z.boolean().optional(),
   version: z.string().optional(),
   cwd: z.string().optional(),
-  env: z.record(z.string(), z.string()).default({}),
+  env: agentEnvRecordSchema.default({}),
+  /** 内置 Agent 扫描/发现阶段自带的默认环境变量（只读基准层，重启与 rescan 时刷新）。 */
+  defaultEnv: agentEnvRecordSchema.optional(),
+  /** 用户在设置页或 API 显式配置的额外环境变量（覆写层，重启与 rescan 时保留）。 */
+  userEnv: agentEnvRecordSchema.optional(),
   systemPrompt: z.string().optional(),
   permissionMode: z.enum(permissionModes).default('full-trust'),
   timeout: z.number().positive().default(600),
@@ -462,6 +490,42 @@ export interface ScheduleRecord {
 }
 export type ScheduleRunStatus = 'delivered' | 'skipped' | 'failed';
 export interface ScheduleRunRecord { id: string; scheduleId: string; fireAt: string; status: ScheduleRunStatus; reason?: string | null; sessionId?: string | null; taskId?: string | null; createdAt: string }
+export type ScheduleTargetKind =
+  | 'main_session'
+  | 'lark_handover'
+  | 'lark_group'
+  | 'lark_p2p'
+  | 'session'
+  | 'standalone';
+export interface ScheduleTargetLarkInfo {
+  kind: 'handover' | 'lark-group' | 'lark-p2p';
+  appId: string;
+  botName?: string;
+  chatId: string;
+  chatName?: string;
+}
+export interface ScheduleTargetSummary {
+  kind: ScheduleTargetKind;
+  followsMain: boolean;
+  boundSessionId?: string | null;
+  resolvedSessionId?: string | null;
+  sessionTitle?: string | null;
+  companionName?: string | null;
+  sessionExists?: boolean;
+  sessionArchived?: boolean;
+  sessionState?: string | null;
+  agentId?: string | null;
+  agentName?: string | null;
+  model?: string | null;
+  reasoningEffort?: string | null;
+  cwd?: string | null;
+  lark?: ScheduleTargetLarkInfo | null;
+}
+export interface HydratedScheduleRecord extends ScheduleRecord {
+  resolvedTarget?: ScheduleTargetSummary;
+  lastRun?: ScheduleRunRecord | null;
+  recentRuns?: ScheduleRunRecord[];
+}
 export interface ScheduleRepository {
   list(): Promise<ScheduleRecord[]>;
   get(id: string): Promise<ScheduleRecord | undefined>;
@@ -563,6 +627,10 @@ export interface UsageTotals {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  /** 按单轮口径（分离式/包含式）归一化后汇总的总输入 token 数。 */
+  totalInputTokens?: number;
+  /** 缓存命中率（0 ~ 100，保留 1 位小数）；无缓存读数据时为 null。 */
+  cacheHitRate?: number | null;
   costUsd: number;
   turnCount: number;
   sessionCount: number;
@@ -582,6 +650,10 @@ export interface UsageDailyPoint {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  /** 按单轮口径归一化后的当日总输入 token 数。 */
+  totalInputTokens?: number;
+  /** 当日缓存命中率（0 ~ 100）；无缓存读数据时为 null。 */
+  cacheHitRate?: number | null;
   costUsd: number;
   turnCount: number;
   avgTps: number | null;
@@ -625,6 +697,8 @@ export interface SessionUsageTurn {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  totalInputTokens?: number;
+  cacheHitRate?: number | null;
   costUsd?: number | null;
   durationMs?: number | null;
   generationMs?: number | null;
@@ -671,3 +745,6 @@ export const makeId = (prefix: string) => `${prefix}_${crypto.randomUUID()}`;
 
 /** 飞书卡片默认保留的执行阶段数量。 */
 export const defaultLarkTraceLimit = 50;
+
+/** 飞书过程流式卡片（queued / running）默认是否 @ 提及用户：默认关闭，仅终态或需确认卡片才 @，避免执行期间反复打扰。 */
+export const defaultLarkMentionOnProgressCard = false;

@@ -20,6 +20,11 @@ import type {
   AskUserQuestionAnswerItem,
   AskUserQuestionAnswerPayload,
   AskUserQuestionConfig,
+  AssistantCwdPolicy,
+  AssistantCwdPolicyState,
+  AssistantRoutingPolicy,
+  AssistantRoutingPolicyState,
+  CwdPolicyWarning,
   ConfirmActionDecision,
   ConfirmActionInteractionPayload,
   ConfirmActionRisk,
@@ -37,9 +42,16 @@ import type {
   HerdrInstallPhase,
   HerdrInstallState,
   HerdrProbeStatus,
+  ModelRouteRule,
   OutputPluginCatalogItem,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
+  RoutingFallbackMode,
+  RoutingPolicyPreset,
+  RoutingPolicyWarning,
+  SideTaskDefaultCwdMode,
+  TaskCwdMismatchWarning,
+  WorkspaceRouteHint,
   SessionEngineMeta,
   BoardActor,
   BoardColumnColor,
@@ -63,9 +75,13 @@ import type {
   HydratedBoard,
   HydratedBoardColumn,
   HydratedBoardItem,
+  HydratedScheduleRecord,
   Locale,
   LocalePreference,
   LocaleStateSnapshot,
+  ScheduleTargetKind,
+  ScheduleTargetLarkInfo,
+  ScheduleTargetSummary,
   TaskRecoveryConfig,
   TaskRecoveryConfigInput,
   TaskRecoveryDecisionSource,
@@ -73,6 +89,7 @@ import type {
   TaskRecoveryRecord,
   TaskRecoverySkipReason,
   TaskRecoveryStatus,
+  TaskSupersession,
   ThemeContrastAdjustment,
   ThemeContrastReport,
   ThemePreferenceMode,
@@ -87,6 +104,11 @@ export type {
   AskUserQuestionAnswerItem,
   AskUserQuestionAnswerPayload,
   AskUserQuestionConfig,
+  AssistantCwdPolicy,
+  AssistantCwdPolicyState,
+  AssistantRoutingPolicy,
+  AssistantRoutingPolicyState,
+  CwdPolicyWarning,
   ConfirmActionDecision,
   ConfirmActionInteractionPayload,
   ConfirmActionRisk,
@@ -104,9 +126,16 @@ export type {
   HerdrInstallPhase,
   HerdrInstallState,
   HerdrProbeStatus,
+  ModelRouteRule,
   OutputPluginCatalogItem,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
+  RoutingFallbackMode,
+  RoutingPolicyPreset,
+  RoutingPolicyWarning,
+  SideTaskDefaultCwdMode,
+  TaskCwdMismatchWarning,
+  WorkspaceRouteHint,
   SessionEngineMeta,
   BoardActor,
   BoardColumnColor,
@@ -130,9 +159,13 @@ export type {
   HydratedBoard,
   HydratedBoardColumn,
   HydratedBoardItem,
+  HydratedScheduleRecord,
   Locale,
   LocalePreference,
   LocaleStateSnapshot,
+  ScheduleTargetKind,
+  ScheduleTargetLarkInfo,
+  ScheduleTargetSummary,
   TaskRecoveryConfig,
   TaskRecoveryConfigInput,
   TaskRecoveryDecisionSource,
@@ -140,6 +173,7 @@ export type {
   TaskRecoveryRecord,
   TaskRecoverySkipReason,
   TaskRecoveryStatus,
+  TaskSupersession,
   ThemeContrastAdjustment,
   ThemeContrastReport,
   ThemePreferenceMode,
@@ -200,15 +234,20 @@ export type Agent = {
   model?: string;
   extraModels?: string[];
   reasoningEffort?: string;
+  fastMode?: boolean;
   version?: string;
   cwd?: string;
   env: Record<string, string>;
+  defaultEnv?: Record<string, string>;
+  userEnv?: Record<string, string>;
   systemPrompt?: string;
   permissionMode: PermissionMode;
   timeout: number;
   capabilities: { pause: boolean; resume: boolean };
   builtin: boolean;
   disabled?: boolean;
+  idleTimeoutMs?: number;
+  authErrorPattern?: string;
 };
 export type AgentModel = { id: string; name: string };
 export type UsageSourceKind = 'official' | 'magpie';
@@ -305,7 +344,7 @@ export type LarkTurnSyncSources = { supervision: boolean; web: boolean; schedule
 export type LarkTurnSyncConfig = { enabled: boolean; sources: LarkTurnSyncSources; filterSilentSchedule: boolean };
 export type LarkTurnSyncConfigInput = { enabled?: boolean; sources?: Partial<LarkTurnSyncSources>; filterSilentSchedule?: boolean };
 export type LarkQueuedSteerMode = 'mid-turn' | 'interrupt';
-export type LarkBotConfig = { configured: true; appId: string; name: string; tabLabel: string; setupComplete: boolean; avatarUrl?: string; workspace?: string; webBaseUrl?: string; defaultAgentId?: string; defaultModel?: string; defaultReasoningEffort?: string; preInjectPrompt: string; listening: boolean; activeListening: boolean; groupToolsEnabled: boolean; groupToolsAllowSend: boolean; groupSessionScope: 'user' | 'chat'; pushIntervalMs: number; traceLimit?: number; hideTraceOnComplete: boolean; quietReply: boolean; queuedSteerMode?: LarkQueuedSteerMode; queuedSteerFallbackToInterrupt?: boolean; turnSync: LarkTurnSyncConfig; allowedUsers: LarkAllowedUser[]; allowedUserNames?: string[]; allowedEmails: string[]; allowedBots: LarkAllowedUser[]; allowedBotNames?: string[]; peerBotsAllowed: boolean; highRiskAllowedUsers: LarkAllowedUser[]; highRiskAllowedUserNames?: string[]; highRiskAllowedEmails: string[]; highRiskPattern: string; gateEnabled: boolean; softGateEnabled: boolean; hardGateEnabled: boolean; hookTrustConfirmed: boolean };
+export type LarkBotConfig = { configured: true; appId: string; name: string; tabLabel: string; setupComplete: boolean; avatarUrl?: string; workspace?: string; webBaseUrl?: string; defaultAgentId?: string; defaultModel?: string; defaultReasoningEffort?: string; preInjectPrompt: string; listening: boolean; activeListening: boolean; groupToolsEnabled: boolean; groupToolsAllowSend: boolean; groupSessionScope: 'user' | 'chat'; pushIntervalMs: number; traceLimit?: number; hideTraceOnComplete: boolean; quietReply: boolean; mentionOnProgressCard?: boolean; queuedSteerMode?: LarkQueuedSteerMode; queuedSteerFallbackToInterrupt?: boolean; turnSync: LarkTurnSyncConfig; allowedUsers: LarkAllowedUser[]; allowedUserNames?: string[]; allowedEmails: string[]; allowedBots: LarkAllowedUser[]; allowedBotNames?: string[]; peerBotsAllowed: boolean; highRiskAllowedUsers: LarkAllowedUser[]; highRiskAllowedUserNames?: string[]; highRiskAllowedEmails: string[]; highRiskPattern: string; gateEnabled: boolean; softGateEnabled: boolean; hardGateEnabled: boolean; hookTrustConfirmed: boolean };
 export type LarkConfig = { configured: boolean; bots: LarkBotConfig[]; listeningDisabled: boolean };
 export type LarkHookStatus = { agentId?: string; supported: boolean; installed: boolean; writable: boolean; trustRequired: boolean; hooksPath?: string; reason?: string; trustInstructions?: string };
 export type LarkBotChatItem = { chatId: string; name: string; description?: string; avatar?: string; ownerId?: string; external?: boolean; chatMode?: string; chatStatus?: string };
@@ -479,7 +518,7 @@ export type SideChatConfig = {
 export type SideChatConfigState = { configured: boolean; config: SideChatConfig };
 export type ExternalSession = { sessionId: string; cwd: string; title?: string; updatedAt?: string };
 export type ScheduleDelivery = 'new_session' | 'append';
-export type Schedule = { id: string; name: string; sessionId?: string | null; sessionTemplate?: string | null; delivery: ScheduleDelivery; cron?: string | null; runAt?: string | null; intervalMinutes?: number | null; timezone: string; prompt: string; enabled: boolean; nextRunAt?: string | null; lastRunAt?: string | null; lastStatus?: string | null; runCount: number; createdBySessionId?: string | null; createdAt: string; updatedAt: string };
+export type Schedule = HydratedScheduleRecord;
 export type ScheduleRun = { id: string; scheduleId: string; fireAt: string; status: 'delivered' | 'skipped' | 'failed'; reason?: string | null; sessionId?: string | null; taskId?: string | null; createdAt: string };
 export type ScheduleTemplate = { agentId: string; cwd: string; model?: string; reasoningEffort?: string };
 export type UpdateScheduleInput = { name?: string; prompt?: string; delivery?: ScheduleDelivery; sessionId?: string | null; followMain?: boolean; template?: ScheduleTemplate; cron?: string | null; runAt?: string | null; intervalMinutes?: number | null; timezone?: string };
@@ -509,8 +548,8 @@ export type FsReadResult = FsReadFileResult | FsReadDirectoryResult;
 export type Task = { id: string; sessionId: string; prompt: string; sentPrompt?: string | null; finalText?: string | null; status: string; origin?: string | null; createdAt: string; updatedAt: string };
 export type AssistantTaskState = 'running' | 'review' | 'needs_user' | 'closed';
 export type AssistantTask = {
-  id: string; title: string; notes: string; doneWhen: string[]; expectMinutes?: number;
-  state: AssistantTaskState; round: number; sessionId?: string; agentId?: string; cwd?: string;
+  id: string; title: string; stageTitle?: string; notes: string; doneWhen: string[]; expectMinutes?: number;
+  state: AssistantTaskState; round: number; sessionId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean;
   model?: string; reasoningEffort?: string;
   plan: boolean; adopted?: boolean; adoptedAt?: string; outcome?: 'accepted' | 'cancelled'; createdAt: string; updatedAt: string; closedAt?: string;
   /** 第一次开工 / 当前这一轮开工 / 最近一次执行结束的时间。旧服务端没有这些字段。 */
@@ -518,10 +557,16 @@ export type AssistantTask = {
   /** 已结束各轮的执行时长之和，不含排队、验收等待和返工间隔。 */
   activeMs?: number;
   /** 已关闭便签被折叠进归档区：只读、可取出，不是删除。 */
-  archivedAt?: string; archiveBatchId?: string;
+  archivedAt?: string; archiveBatchId?: string; restoredAt?: string;
   /** 用户主动停止的累计次数与原因；用于在界面上区分停止、失败和被动中断。 */
   stopCount?: number; lastStopReason?: 'user_stopped' | 'failed' | 'interrupted' | 'timeout';
   lastStoppedAt?: string; lastResumedAt?: string; resumedStopCount?: number;
+  /** needs_user 或未开工 plan 的等待起点、累计时长与是否超期。 */
+  staleNotifiedAt?: string; waitingSince?: string; waitingForMs?: number; stale?: boolean;
+  /** 关闭时的取代事项或外部追踪链接。 */
+  supersededBy?: TaskSupersession; externalRef?: string;
+  /** 命中模型路由策略时的规则 ID（--profile <id> 或 defaultRouteId）。 */
+  routeId?: string;
 };
 export type AssistantWatch = {
   id: string; ownerSessionId: string; name: string; command: string; cwd?: string;
@@ -561,15 +606,33 @@ export type AssistantState = {
   lifecycle?: AssistantLifecycleLight | null;
 };
 
-/* ---------- 小猫的一生：老化、整理轮次、交接仪式（见 docs/2026-11-12-companion-lifecycle-handoff-design.md） ---------- */
+/* ---------- 小猫的一生：老化、整理轮次、交接仪式（契约实现见 apps/server/src/assistant/lifecycle.ts） ---------- */
 export type LifeStage = 'kitten' | 'adult' | 'senior' | 'elder';
 export type LifecycleLevel = 'ok' | 'tidy' | 'handoff';
 export type LifecycleMetricKey = 'rounds' | 'compactions' | 'events' | 'contextPercent' | 'openNotes' | 'closedNotes' | 'archivedNotes' | 'uptimeDays';
 export type LifecycleReason = { metric: LifecycleMetricKey; level: LifecycleLevel; value: number; threshold: number };
 export type LifecycleMetrics = { rounds: number; compactions: number; events: number; contextPercent?: number; openNotes: number; closedNotes: number; archivedNotes: number; uptimeDays: number; computedAt: string };
 export type LifecycleThreshold = { tidy?: number; handoff?: number };
-export type LifecycleConfig = { autoMaintenance: boolean; autoProposeHandoff: boolean; foldClosedAfterHours: number; maxAutoRunsPerDay: number; thresholds: Record<LifecycleMetricKey, LifecycleThreshold> };
-export type LifecycleConfigPatch = { autoMaintenance?: boolean; autoProposeHandoff?: boolean; foldClosedAfterHours?: number; maxAutoRunsPerDay?: number; set?: Record<string, number | null> };
+export type LifecycleConfig = {
+  autoMaintenance: boolean;
+  autoProposeHandoff: boolean;
+  autoFoldClosedNotes?: boolean;
+  foldClosedAfterHours: number;
+  maxAutoRunsPerDay: number;
+  staleWaitingSignal?: boolean;
+  staleWaitingAfterHours?: number;
+  thresholds: Record<LifecycleMetricKey, LifecycleThreshold>;
+};
+export type LifecycleConfigPatch = {
+  autoMaintenance?: boolean;
+  autoProposeHandoff?: boolean;
+  autoFoldClosedNotes?: boolean;
+  foldClosedAfterHours?: number;
+  maxAutoRunsPerDay?: number;
+  staleWaitingSignal?: boolean;
+  staleWaitingAfterHours?: number;
+  set?: Record<string, number | null>;
+};
 export type CatState = 'active' | 'retired' | 'released' | 'aborted';
 export type CatRecord = {
   id: string; familyId: string; generation: number; sessionId: string; name: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string;
@@ -578,7 +641,7 @@ export type CatRecord = {
 };
 export type HandoffState = 'proposed' | 'confirmed' | 'packing' | 'spawning' | 'transferring' | 'switching' | 'retiring' | 'briefing' | 'done' | 'rolling_back' | 'rolled_back' | 'cancelled';
 export type HandoffOutcome = 'succeeded' | 'partial' | 'needs_confirmation';
-export type HandoffSuccessorConfig = { agentId?: string; model?: string; reasoningEffort?: string };
+export type HandoffSuccessorConfig = { agentId?: string; model?: string; reasoningEffort?: string; cwd?: string };
 export type HandoffSummary = {
   id: string; state: HandoffState; outcome: HandoffOutcome | null; trigger: 'user' | 'threshold' | 'agent'; reason: string | null; reasons: LifecycleReason[];
   fromSessionId: string; toSessionId: string | null; successorName: string | null; successorConfig?: HandoffSuccessorConfig | null;
@@ -598,7 +661,7 @@ export type HandoverBotProfile = {
   ok: boolean; supported: boolean; updated: boolean; name?: string; generation?: number; avatarUpdated?: boolean;
   reason?: string; message: string; appId?: string; chatId?: string;
 };
-export type ArchiveBatch = { id: string; source: 'handoff' | 'maintenance' | 'manual'; reason?: string; handoffId?: string; runId?: string; taskIds: string[]; createdAt: string; undoneAt?: string };
+export type ArchiveBatch = { id: string; source: 'handoff' | 'maintenance' | 'manual' | 'ttl'; reason?: string; handoffId?: string; runId?: string; taskIds: string[]; createdAt: string; undoneAt?: string };
 export type MaintenanceRun = {
   id: string; trigger: 'auto' | 'manual'; state: 'running' | 'completed' | 'failed' | 'interrupted'; reason?: string; reasons: LifecycleReason[];
   sessionId: string; catId?: string; runtimeTaskId?: string; summary?: string; error?: string; archiveBatchId?: string; createdAt: string; updatedAt: string; completedAt?: string;
@@ -947,6 +1010,8 @@ export interface UsageTotals {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  totalInputTokens?: number;
+  cacheHitRate?: number | null;
   costUsd: number;
   turnCount: number;
   sessionCount: number;
@@ -964,6 +1029,8 @@ export interface UsageDailyPoint {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  totalInputTokens?: number;
+  cacheHitRate?: number | null;
   costUsd: number;
   turnCount: number;
   avgTps: number | null;
@@ -1007,6 +1074,8 @@ export interface SessionUsageTurn {
   cacheWriteTokens: number;
   thoughtTokens: number;
   totalTokens: number;
+  totalInputTokens?: number;
+  cacheHitRate?: number | null;
   costUsd?: number | null;
   durationMs?: number | null;
   generationMs?: number | null;
@@ -1097,6 +1166,7 @@ export const api = {
   rescanAgents: () => json<RescanAgentsResult>('/api/agents/rescan', { method: 'POST' }, true),
   createAgent: (body: unknown) => json<Agent>('/api/agents', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   updateAgent: (id: string, body: unknown) => json<Agent>(`/api/agents/${encodeURIComponent(id)}`, { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  addAgentExtraModel: (id: string, model: string) => json<Agent>(`/api/agents/${encodeURIComponent(id)}/extra-models`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }),
   deleteAgent: (id: string) => json<{ disabled: boolean }>(`/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   /** 启用/停用。不能走 updateAgent——那条接口有意忽略 disabled，停用了就启不回来。 */
   setAgentDisabled: (id: string, disabled: boolean) => json<Agent>(`/api/agents/${encodeURIComponent(id)}/disabled`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ disabled }) }),
@@ -1248,7 +1318,7 @@ export const api = {
     ),
   larkConfig: () => json<LarkConfig>('/api/lark/config'),
   inspectLarkBot: (body: { appId: string; appSecret: string }) => json<{ appName: string; openId: string; avatarUrl?: string; activateStatus?: number }>('/api/lark/bot/inspect', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  saveLarkConfig: (body: { stage: 'lark' | 'agent'; originalAppId?: string; appId?: string; appSecret?: string; workspace?: string; webBaseUrl?: string; defaultAgentId?: string; defaultModel?: string; defaultReasoningEffort?: string; preInjectPrompt?: string; listening?: boolean; groupToolsEnabled?: boolean; groupToolsAllowSend?: boolean; groupSessionScope?: 'user' | 'chat'; pushIntervalMs?: number; traceLimit?: number | null; quietReply?: boolean; queuedSteerMode?: LarkQueuedSteerMode; queuedSteerFallbackToInterrupt?: boolean; turnSync?: LarkTurnSyncConfigInput; allowedUsers?: LarkAllowedUser[]; allowedUserNames?: string[]; allowedEmails?: string[]; allowedBots?: LarkAllowedUser[]; allowedBotNames?: string[]; peerBotsAllowed?: boolean; highRiskAllowedUsers?: LarkAllowedUser[]; highRiskAllowedUserNames?: string[]; highRiskAllowedEmails?: string[]; highRiskPattern?: string; gateEnabled?: boolean; softGateEnabled?: boolean; hardGateEnabled?: boolean; hookTrustConfirmed?: boolean }) => json<LarkConfig>('/api/lark/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  saveLarkConfig: (body: { stage: 'lark' | 'agent'; originalAppId?: string; appId?: string; appSecret?: string; workspace?: string; webBaseUrl?: string; defaultAgentId?: string; defaultModel?: string; defaultReasoningEffort?: string; preInjectPrompt?: string; listening?: boolean; groupToolsEnabled?: boolean; groupToolsAllowSend?: boolean; groupSessionScope?: 'user' | 'chat'; pushIntervalMs?: number; traceLimit?: number | null; quietReply?: boolean; mentionOnProgressCard?: boolean; queuedSteerMode?: LarkQueuedSteerMode; queuedSteerFallbackToInterrupt?: boolean; turnSync?: LarkTurnSyncConfigInput; allowedUsers?: LarkAllowedUser[]; allowedUserNames?: string[]; allowedEmails?: string[]; allowedBots?: LarkAllowedUser[]; allowedBotNames?: string[]; peerBotsAllowed?: boolean; highRiskAllowedUsers?: LarkAllowedUser[]; highRiskAllowedUserNames?: string[]; highRiskAllowedEmails?: string[]; highRiskPattern?: string; gateEnabled?: boolean; softGateEnabled?: boolean; hardGateEnabled?: boolean; hookTrustConfirmed?: boolean }) => json<LarkConfig>('/api/lark/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   deleteLarkConfig: (appId: string) => json<LarkConfig>(`/api/lark/config/${encodeURIComponent(appId)}`, { method: 'DELETE' }),
   larkHookStatus: (appId: string) => json<LarkHookStatus>(`/api/lark/hooks/status?appId=${encodeURIComponent(appId)}`),
   installLarkHook: (appId: string, highRiskPattern: string) => json<LarkHookStatus>('/api/lark/hooks/install', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ appId, highRiskPattern }) }),
@@ -1296,14 +1366,25 @@ export const api = {
     body: JSON.stringify({ id })
   }),
   assistantRemoveCompanionPet: (id: string) => json<{ active: AssistantCompanionPet; pets: AssistantCompanionPet[]; removed: boolean }>(`/api/assistant/companion/pets/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  assistantTask: (id: string) => json<{ task: AssistantTask; reviews?: AssistantReview[] }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, undefined, true),
+  assistantTask: (id: string) => json<{
+    task: AssistantTask;
+    reviews?: AssistantReview[];
+    supersededByTask?: { id: string; title: string; stageTitle?: string; state: AssistantTaskState; sessionId?: string };
+  }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, undefined, true),
+  assistantUpdateTask: (id: string, body: { title?: string; stageTitle?: string | null }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantClearMain: () => json<{ ok: boolean }>('/api/assistant/main', { method: 'DELETE' }),
-  assistantStartTask: (body: { title: string; notes?: string; doneWhen: string[]; expectMinutes?: number; agentId?: string; cwd?: string; model?: string; plan?: boolean }) => json<{ task: AssistantTask }>('/api/assistant/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantStartTask: (body: { title: string; notes?: string; doneWhen: string[]; expectMinutes?: number; profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string; plan?: boolean }) => json<{ task: AssistantTask; warnings?: TaskCwdMismatchWarning[] }>('/api/assistant/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantAdoptSession: (body: { sessionId: string; title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number }) => json<{ task: AssistantTask; session: Session; pendingInteraction?: unknown }>('/api/assistant/tasks/adopt', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantReleaseTask: (id: string) => json<{ released: true; task: AssistantTask; sessionId: string }>(`/api/assistant/tasks/${encodeURIComponent(id)}/release`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
-  assistantStartPlanned: (id: string) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
-  assistantReviewTask: (id: string, body: { verdict: 'accepted' | 'rework' | 'needs_user' | 'cancelled'; checks?: Array<{ criterion: string; met: boolean; evidence?: string }>; note?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/review`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  assistantCancelTask: (id: string, reason?: string) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reason }) }),
+  assistantStartPlanned: (id: string, body?: { profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string }) => json<{ task: AssistantTask; warnings?: TaskCwdMismatchWarning[] }>(`/api/assistant/tasks/${encodeURIComponent(id)}/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) }),
+  assistantRoutingPolicy: () => json<AssistantRoutingPolicyState>('/api/assistant/routing-policy', undefined, true),
+  saveAssistantRoutingPolicy: (policy: AssistantRoutingPolicy) => json<AssistantRoutingPolicyState>('/api/assistant/routing-policy', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(policy) }),
+  resetAssistantRoutingPolicy: () => json<AssistantRoutingPolicyState>('/api/assistant/routing-policy', { method: 'DELETE' }),
+  assistantCwdPolicy: () => json<AssistantCwdPolicyState>('/api/assistant/cwd-policy', undefined, true),
+  saveAssistantCwdPolicy: (policy: AssistantCwdPolicy) => json<AssistantCwdPolicyState>('/api/assistant/cwd-policy', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(policy) }),
+  resetAssistantCwdPolicy: () => json<AssistantCwdPolicyState>('/api/assistant/cwd-policy', { method: 'DELETE' }),
+  assistantReviewTask: (id: string, body: { verdict: 'accepted' | 'rework' | 'needs_user' | 'cancelled'; checks?: Array<{ criterion: string; met: boolean; evidence?: string }>; note?: string; supersededBy?: TaskSupersession | string; externalRef?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/review`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantCancelTask: (id: string, reason?: string, closure?: { supersededBy?: TaskSupersession | string; externalRef?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reason, ...(closure ?? {}) }) }),
   assistantAddWatch: (body: { name: string; command: string; cwd?: string; every?: string; timeout?: string; mode?: 'once' | 'repeat'; cooldown?: string; expires?: string }) => json<{ watch: AssistantWatch }>('/api/assistant/watches', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantWatchAction: (id: string, action: 'pause' | 'resume' | 'run') => json<{ watch: AssistantWatch }>(`/api/assistant/watches/${encodeURIComponent(id)}/${action}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   assistantRemoveWatch: (id: string) => json<{ deleted: boolean; id: string }>(`/api/assistant/watches/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -1313,9 +1394,9 @@ export const api = {
   assistantNotify: (body: { text: string; ask?: boolean; urgent?: boolean }) => json<{ id: string; sent?: boolean }>('/api/assistant/notify', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantLifecycle: () => json<AssistantLifecycle>('/api/assistant/lifecycle', undefined, true),
   assistantHandoff: (id: string) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}`),
-  assistantProposeHandoff: (body: { reason?: string; name?: string; agentId?: string; model?: string; reasoningEffort?: string } = {}) => json<{ handoff: HandoffView }>('/api/assistant/handoff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantProposeHandoff: (body: { reason?: string; name?: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string } = {}) => json<{ handoff: HandoffView }>('/api/assistant/handoff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   /** 网页调用不带 from：确认只能由用户本人做，服务端对带 from 的确认一律 403。 */
-  assistantConfirmHandoff: (id: string, body: { name?: string; agentId?: string; model?: string; reasoningEffort?: string } = {}) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantConfirmHandoff: (id: string, body: { name?: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string } = {}) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}/confirm`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantCancelHandoff: (id: string) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   assistantResendHandoff: (id: string) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}/resend`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   assistantRunMaintenance: (body: { reason?: string } = {}) => json<{ run: MaintenanceRun }>('/api/assistant/maintenance/run', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),

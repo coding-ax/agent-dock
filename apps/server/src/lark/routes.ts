@@ -35,8 +35,17 @@ import { getActiveServerLocale } from '../locale-service.js';
 import { sleep } from '../daemon/time.js';
 import { parseLarkMessageContent } from './message-content.js';
 import { isLarkOperatorAllowed, type OperatorAccessInput } from './access-config.js';
-import { defaultHighRiskPattern, deleteLarkConfig, normalizeLarkTurnSyncConfig, publicLarkConfigs, readLarkConfig, readLarkConfigs, saveLarkConfig, type LarkTurnSyncConfigInput, type SaveLarkConfigInput } from './config.js';
-import { DEFAULT_POST_CALLBACK_CARD_PATCH_DELAY_MS, LarkLongConnectionListenerPool, LarkMessageCoordinator, larkHandoverChannel, type LarkListenerPool, type LarkMessageEvent } from './listener.js';
+import { defaultHighRiskPattern, deleteLarkConfig, normalizeLarkTurnSyncConfig, publicLarkConfigs, readLarkConfig, readLarkConfigs, saveLarkConfig, type LarkTurnSyncConfigInput, type SaveLarkConfigInput, type StoredLarkConfig } from './config.js';
+import { DEFAULT_POST_CALLBACK_CARD_PATCH_DELAY_MS, LarkLongConnectionListenerPool, LarkMessageCoordinator, larkHandoverChannel, parseLarkReactionEvent, type LarkListenerPool, type LarkMessageEvent, type LarkReactionEvent } from './listener.js';
+import {
+  buildBotMessageReactionConfirmationPrompts,
+  evaluateReactionConfirmationPreflight,
+  larkReactionConfirmChannel,
+  larkReactionConfirmClientMessageId,
+  resolveReactionActorName,
+  sendReactionConfirmationAck,
+  type LarkReactionConfirmationResult
+} from './reaction-confirmation.js';
 import {
   createLarkSessionBindingLookup,
   parseHandoverMappingExtra,
@@ -47,6 +56,7 @@ import {
   normalizeLarkMentionOpenId,
   readLarkSessionInitiator,
   resolveLarkMentionOpenId,
+  shouldMentionLarkCard,
   withLarkCardMention
 } from './mention.js';
 import { LarkTurnTracker } from './turn-tracker.js';
@@ -184,6 +194,8 @@ export interface LarkRoutesOptions {
   resolveRunningTasks?: LarkRunningTasksProvider;
   /** 可选活跃 SSE 响应集合，用于统一统计和 `preClose` 收口。 */
   streams?: Set<import('node:http').ServerResponse>;
+  /** 仅隔离沙箱开启：注册 `/api/lark/reaction-confirm-test` 冒烟测试入口，正式实例始终关闭。 */
+  allowReactionTest?: boolean;
 }
 
 type ReactionChatInfo = { webChatId?: string; name?: string; type?: 'p2p' | 'group' | 'topic' | 'unknown' };
@@ -328,6 +340,319 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   const resolvedPluginRegistry = resolvedOutputPlugins?.registry ?? defaultOutputPluginRegistry;
   const resolvedPluginAdapters = options.larkPluginAdapters ?? defaultLarkOutputPluginAdapterRegistry;
   const turnTracker = options.turnTracker ?? new LarkTurnTracker();
+  const inFlightAuxReactions = new Set<string>();
+  const processedAuxReactions = new Map<string, string>();
+  const handleAuxiliaryReactionConfirmation = async (
+    event: LarkReactionEvent,
+    config: StoredLarkConfig,
+    overrideService?: LarkCardService
+  ): Promise<LarkReactionConfirmationResult | undefined> => {
+    const preflight = evaluateReactionConfirmationPreflight({
+      event,
+      config: config.reactionConfirmation
+    });
+    if (!preflight.ok) {
+      return {
+        handled: false,
+        outcome: 'ignored',
+        reason: preflight.reason,
+        messageId: event.messageId
+      };
+    }
+    const { intent, emoji, config: reactionConfig } = preflight;
+    const locale = getActiveServerLocale();
+
+    // 1. 断点恢复确认卡（TaskRecoveryService）
+    if (options.taskRecovery) {
+      const recovery = await options.taskRecovery.findByLarkMessageId(event.messageId, config.appId).catch(() => undefined);
+      if (recovery) {
+        const botService = overrideService ?? await resolveService(undefined, config.appId);
+        const allowed = await isLarkOperatorAllowed({
+          config,
+          ...(event.operatorId ? { operatorOpenId: event.operatorId } : {}),
+          operatorType: event.operatorType,
+          ...(event.operatorIdentity ? { operatorIdentity: event.operatorIdentity } : {}),
+          ...(recovery.larkChatId ? { chatId: recovery.larkChatId } : {}),
+          service: botService,
+          ...(options.config ? { repository: options.config } : {}),
+          log: app.log
+        });
+        if (!allowed) {
+          app.log.warn({ messageId: event.messageId, operatorId: event.operatorId, appId: config.appId, recoveryId: recovery.id }, '飞书表情确认断点恢复卡操作人未授权，已忽略');
+          return {
+            handled: true,
+            outcome: 'ignored',
+            reason: 'operator_not_allowed',
+            targetKind: 'task_recovery_card',
+            intent,
+            emoji,
+            messageId: event.messageId
+          };
+        }
+        if (recovery.status !== 'pending_confirm') {
+          return {
+            handled: true,
+            outcome: 'ignored',
+            reason: 'already_resolved',
+            targetKind: 'task_recovery_card',
+            intent,
+            emoji,
+            messageId: event.messageId
+          };
+        }
+        const lockKey = `recovery:${recovery.id}`;
+        if (inFlightAuxReactions.has(lockKey)) {
+          return {
+            handled: true,
+            outcome: 'ignored',
+            reason: 'duplicate',
+            targetKind: 'task_recovery_card',
+            intent,
+            emoji,
+            messageId: event.messageId
+          };
+        }
+        inFlightAuxReactions.add(lockKey);
+        try {
+          const actorName = await resolveReactionActorName({
+            operatorOpenId: event.operatorId,
+            allowedUsers: config.allowedUsers,
+            service: botService
+          });
+          const decisionResult = await options.taskRecovery.decide({
+            recoveryId: recovery.id,
+            decision: intent === 'confirm' ? 'resume' : 'dismiss',
+            source: 'lark',
+            decidedBy: actorName ?? event.operatorId,
+            deferLarkCardSync: false
+          });
+          if (decisionResult.alreadyDecided) {
+            return {
+              handled: true,
+              outcome: 'ignored',
+              reason: 'already_resolved',
+              targetKind: 'task_recovery_card',
+              intent,
+              emoji,
+              messageId: event.messageId
+            };
+          }
+          const acked = reactionConfig.ackReply
+            ? await sendReactionConfirmationAck({
+                service: botService,
+                turnTracker,
+                appId: config.appId,
+                messageId: event.messageId,
+                chatType: recovery.larkChatId?.startsWith('oc_') ? 'group' : 'p2p',
+                replyInThread: Boolean(recovery.larkChatId?.startsWith('oc_')),
+                actorName: actorName ?? event.operatorId,
+                intent,
+                emoji,
+                locale,
+                log: app.log
+              })
+            : false;
+          return {
+            handled: true,
+            outcome: intent === 'confirm' ? 'confirmed' : 'rejected',
+            targetKind: 'task_recovery_card',
+            intent,
+            emoji,
+            messageId: event.messageId,
+            sessionId: recovery.sessionId,
+            ...(decisionResult.dispatchedTaskId ? { taskId: decisionResult.dispatchedTaskId } : {}),
+            acked
+          };
+        } catch (error) {
+          app.log.warn({ error, recoveryId: recovery.id, messageId: event.messageId }, '飞书表情处理断点恢复确认失败');
+          return {
+            handled: true,
+            outcome: 'failed',
+            reason: 'dispatch_failed',
+            targetKind: 'task_recovery_card',
+            intent,
+            emoji,
+            messageId: event.messageId,
+            detail: error instanceof Error ? error.message : String(error)
+          };
+        } finally {
+          inFlightAuxReactions.delete(lockKey);
+        }
+      }
+    }
+
+    // 2. AI 飞书替身已发出的会话回复消息（targetScope === 'bot_messages'）
+    if (reactionConfig.targetScope === 'bot_messages' && options.larkAvatar && options.runtime) {
+      const sentReply = options.larkAvatar.findSentReplyMessage(event.messageId);
+      if (sentReply) {
+        const botService = overrideService ?? await resolveService(undefined, config.appId);
+        const allowed = await isLarkOperatorAllowed({
+          config,
+          ...(event.operatorId ? { operatorOpenId: event.operatorId } : {}),
+          operatorType: event.operatorType,
+          ...(event.operatorIdentity ? { operatorIdentity: event.operatorIdentity } : {}),
+          chatId: sentReply.chatId,
+          service: botService,
+          ...(options.config ? { repository: options.config } : {}),
+          log: app.log
+        });
+        if (!allowed) {
+          app.log.warn({ messageId: event.messageId, operatorId: event.operatorId, appId: config.appId }, '飞书表情确认替身消息操作人未授权，已忽略');
+          return {
+            handled: true,
+            outcome: 'ignored',
+            reason: 'operator_not_allowed',
+            targetKind: 'avatar_reply_message',
+            intent,
+            emoji,
+            messageId: event.messageId
+          };
+        }
+        const dedupeKey = `${config.appId}:${event.messageId}`;
+        const lockKey = `avatar:${dedupeKey}`;
+        if (inFlightAuxReactions.has(lockKey) || processedAuxReactions.has(dedupeKey)) {
+          return {
+            handled: true,
+            outcome: 'ignored',
+            reason: 'duplicate',
+            targetKind: 'avatar_reply_message',
+            intent,
+            emoji,
+            messageId: event.messageId
+          };
+        }
+        inFlightAuxReactions.add(lockKey);
+        try {
+          if (options.cardMappings) {
+            const persisted = await options.cardMappings.get(larkReactionConfirmChannel(config.appId), event.messageId).catch(() => undefined);
+            if (persisted) {
+              processedAuxReactions.set(dedupeKey, persisted.createdAt);
+              return {
+                handled: true,
+                outcome: 'ignored',
+                reason: 'duplicate',
+                targetKind: 'avatar_reply_message',
+                intent,
+                emoji,
+                messageId: event.messageId
+              };
+            }
+          }
+          const session = await options.runtime.getSession(sentReply.sessionId).catch(() => undefined);
+          if (!session || session.archivedAt || ['failed', 'stopped'].includes(session.state)) {
+            return {
+              handled: true,
+              outcome: 'ignored',
+              reason: 'session_unavailable',
+              targetKind: 'avatar_reply_message',
+              intent,
+              emoji,
+              messageId: event.messageId
+            };
+          }
+          const actorName = await resolveReactionActorName({
+            operatorOpenId: event.operatorId,
+            allowedUsers: config.allowedUsers,
+            service: botService
+          });
+          const { prompt, agentPrompt } = buildBotMessageReactionConfirmationPrompts({
+            actorName: actorName ?? event.operatorId,
+            operatorOpenId: event.operatorId,
+            intent,
+            emoji,
+            messageId: event.messageId,
+            chatId: sentReply.chatId,
+            locale
+          });
+          const dispatched = await options.runtime.dispatch(
+            sentReply.sessionId,
+            prompt,
+            'queue',
+            agentPrompt,
+            undefined,
+            'emoji',
+            larkReactionConfirmClientMessageId(config.appId, event.messageId)
+          );
+          const at = new Date().toISOString();
+          processedAuxReactions.set(dedupeKey, at);
+          if (processedAuxReactions.size > 5_000) {
+            const oldest = processedAuxReactions.keys().next().value;
+            if (oldest) processedAuxReactions.delete(oldest);
+          }
+          if (options.cardMappings) {
+            const channel = larkReactionConfirmChannel(config.appId);
+            await options.cardMappings.save({
+              id: `${channel}:${event.messageId}`,
+              channel,
+              externalId: event.messageId,
+              sessionId: sentReply.sessionId,
+              extra: JSON.stringify({
+                appId: config.appId,
+                messageId: event.messageId,
+                intent,
+                emoji,
+                ...(event.operatorId ? { operatorId: event.operatorId } : {}),
+                ...(event.actionTime ? { actionTime: event.actionTime } : {}),
+                at
+              }),
+              createdAt: at
+            }).catch(error => {
+              app.log.warn({ error, messageId: event.messageId, appId: config.appId }, '持久化替身表情确认去重记录失败');
+            });
+          }
+          const acked = reactionConfig.ackReply
+            ? await sendReactionConfirmationAck({
+                service: botService,
+                turnTracker,
+                appId: config.appId,
+                messageId: event.messageId,
+                chatType: sentReply.chatType,
+                replyInThread: sentReply.chatType !== 'p2p',
+                actorName: actorName ?? event.operatorId,
+                intent,
+                emoji,
+                locale,
+                log: app.log
+              })
+            : false;
+          return {
+            handled: true,
+            outcome: intent === 'confirm' ? 'confirmed' : 'rejected',
+            targetKind: 'avatar_reply_message',
+            intent,
+            emoji,
+            messageId: event.messageId,
+            sessionId: sentReply.sessionId,
+            taskId: dispatched.id,
+            acked
+          };
+        } catch (error) {
+          app.log.warn({ error, messageId: event.messageId, sessionId: sentReply.sessionId }, '飞书表情确认替身消息派发失败');
+          return {
+            handled: true,
+            outcome: 'failed',
+            reason: 'dispatch_failed',
+            targetKind: 'avatar_reply_message',
+            intent,
+            emoji,
+            messageId: event.messageId,
+            detail: error instanceof Error ? error.message : String(error)
+          };
+        } finally {
+          inFlightAuxReactions.delete(lockKey);
+        }
+      }
+    }
+
+    return {
+      handled: false,
+      outcome: 'ignored',
+      reason: 'not_target_message',
+      intent,
+      emoji,
+      messageId: event.messageId
+    };
+  };
   const listener = options.listener ?? new LarkLongConnectionListenerPool(app.log, {
     runtime: options.runtime,
     cardMappings: options.cardMappings,
@@ -341,6 +666,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
     env,
     fetcher,
     peerBotAuthorized: (appId, chatId, senderOpenId) => options.agentTools?.isConfiguredPeer(appId, chatId, senderOpenId) ?? Promise.resolve(false),
+    onReactionConfirmation: handleAuxiliaryReactionConfirmation,
     onReaction: async (event, config) => {
       if (!options.larkAvatar) return;
       try {
@@ -724,6 +1050,8 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
     unsubscribePluginInteraction?.();
     await turnSyncService?.close();
     clearFallbackCoordinator();
+    inFlightAuxReactions.clear();
+    processedAuxReactions.clear();
     listener.stop();
   });
   // 下面这组托管/选人路由统一把 LarkServiceError 翻成对应状态码；全局 errorHandler 只认 RuntimeError，
@@ -1200,6 +1528,107 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
     if (!config) return reply.code(404).send({ error: { code: 'LARK_BOT_NOT_FOUND', message: 'Unknown Lark bot' } });
     return larkHookStatus(config.defaultAgentId, config.workspace);
   });
+  app.post<{
+    Body: {
+      appId?: string;
+      event?: Record<string, unknown>;
+      messageId?: string;
+      emojiType?: string;
+      operatorId?: string;
+      operatorType?: string;
+      actionTime?: string;
+    };
+  }>('/api/lark/reaction-confirm-test', async (request, reply) => {
+    if (!options.allowReactionTest) {
+      return reply.code(404).send({ error: { code: 'NOT_FOUND', message: 'reaction-confirm-test 只在隔离沙箱开启' } });
+    }
+    const body = request.body ?? {};
+    const rawEvent = body.event ?? {
+      message_id: body.messageId,
+      reaction_type: { emoji_type: body.emojiType },
+      operator_type: body.operatorType ?? 'user',
+      user_id: { open_id: body.operatorId ?? 'ou_sandbox_user' },
+      ...(body.actionTime ? { action_time: body.actionTime } : {})
+    };
+    const reaction = parseLarkReactionEvent(rawEvent);
+    if (!reaction) {
+      return reply.code(400).send({ error: { code: 'INVALID_INPUT', message: '需要合法的 message_id 与 emoji_type' } });
+    }
+    const storedConfig = await readLarkConfig(options.config, body.appId?.trim() || undefined);
+    const botConfig: StoredLarkConfig = storedConfig ?? {
+      appId: body.appId?.trim() || 'cli_sandbox_bot',
+      appSecret: 'sandbox_secret',
+      preInjectPrompt: '',
+      listening: false,
+      groupToolsEnabled: false,
+      groupToolsAllowSend: false,
+      groupSessionScope: 'chat',
+      pushIntervalMs: 1_000,
+      hideTraceOnComplete: true,
+      quietReply: false,
+      mentionOnProgressCard: false,
+      allowedUsers: [],
+      allowedEmails: [],
+      allowedBots: [],
+      peerBotsAllowed: true,
+      highRiskAllowedUsers: [],
+      highRiskAllowedEmails: [],
+      highRiskPattern: defaultHighRiskPattern,
+      gateEnabled: false,
+      softGateEnabled: false,
+      hardGateEnabled: false,
+      hookTrustConfirmed: false
+    };
+    const ackReplies: Array<{ messageId: string; text: string; replyInThread?: boolean }> = [];
+    const updatedCards: Array<{ messageId: string; card: Record<string, unknown> }> = [];
+    const sandboxService = {
+      async getUserName(openId: string) { return openId === 'ou_sandbox_user' ? '沙箱用户' : openId; },
+      async getUserEmails() { return []; },
+      async resolveChatUsersByNames() { return []; },
+      async updateInteractiveCard(input: { messageId: string; card: Record<string, unknown> }) {
+        updatedCards.push({ messageId: input.messageId, card: input.card });
+      },
+      async replyText(input: { messageId: string; text: string; replyInThread?: boolean }) {
+        ackReplies.push(input);
+        return { messageId: `om_sandbox_ack_${ackReplies.length}` };
+      },
+      async send() { return { messageId: 'om_sandbox_card_1' }; },
+      async reply() { return { messageId: 'om_sandbox_card_1' }; },
+      async update() {},
+      async sendText() { return { messageId: 'om_sandbox_text_1' }; }
+    } as unknown as LarkCardService;
+    const coordinator = listener.coordinatorFor?.(botConfig.appId) ?? (options.runtime
+      ? new LarkMessageCoordinator(
+          options.runtime,
+          sandboxService,
+          app.log,
+          Math.random,
+          'ou_sandbox_bot',
+          async () => false,
+          options.cardMappings,
+          options.config,
+          options.askUserQuestion,
+          resolvedOutputPlugins,
+          resolvedPluginAdapters,
+          turnTracker,
+          DEFAULT_POST_CALLBACK_CARD_PATCH_DELAY_MS,
+          lineage,
+          resolveRunningTasks
+        )
+      : undefined);
+    try {
+      const coordResult = coordinator ? await coordinator.handleReaction(reaction, botConfig) : undefined;
+      if (coordResult?.handled) {
+        return { ...coordResult, ackReplies, updatedCardsCount: updatedCards.length };
+      }
+      const auxResult = await handleAuxiliaryReactionConfirmation(reaction, botConfig, sandboxService);
+      return { ...(auxResult ?? coordResult ?? { handled: false, outcome: 'ignored', reason: 'not_target_message', messageId: reaction.messageId }), ackReplies, updatedCardsCount: updatedCards.length };
+    } finally {
+      if (coordinator && coordinator !== listener.coordinatorFor?.(botConfig.appId)) {
+        coordinator.stop();
+      }
+    }
+  });
   app.post<{ Body: { appId?: string; highRiskPattern?: string } }>('/api/lark/hooks/install', async (request, reply) => {
     try {
       const config = await readLarkConfig(options.config, request.body?.appId);
@@ -1286,15 +1715,23 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   app.post<{ Body: LarkSendRequest }>('/api/lark/send', async (request, reply) => {
     const { bot, botAppId, ...input } = request.body ?? {};
     const runningTasks = input.runningTasks ?? (input.sessionId ? await resolveRunningTasksSafely(resolveRunningTasks, input.sessionId) : []);
-    const mentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId)
-      ?? (input.receiveIdType === 'open_id' ? normalizeLarkMentionOpenId(input.receiveId) : undefined)
-      ?? (input.sessionId
-        ? await readLarkSessionInitiator({
-            sessionId: input.sessionId,
-            turnTracker,
-            cardMappings: options.cardMappings,
-            lineage: lineage()
-          })
+    const explicitMentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId);
+    const botConfig = botAppId || !bot ? await readLarkConfig(options.config, botAppId) : undefined;
+    const allowAutoMention = shouldMentionLarkCard({
+      state: input.state ?? 'running',
+      mentionOnProgressCard: botConfig?.mentionOnProgressCard
+    });
+    const mentionOpenId = explicitMentionOpenId
+      ?? (allowAutoMention
+        ? (input.receiveIdType === 'open_id' ? normalizeLarkMentionOpenId(input.receiveId) : undefined)
+          ?? (input.sessionId
+            ? await readLarkSessionInitiator({
+                sessionId: input.sessionId,
+                turnTracker,
+                cardMappings: options.cardMappings,
+                lineage: lineage()
+              })
+            : undefined)
         : undefined);
     try {
       return await (await resolveService(bot, botAppId)).send({
@@ -1312,8 +1749,14 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
   app.post<{ Body: LarkUpdateRequest }>('/api/lark/update', async (request, reply) => {
     const { bot, botAppId, ...input } = request.body ?? ({} as LarkUpdateRequest);
     const runningTasks = input.runningTasks ?? (input.sessionId ? await resolveRunningTasksSafely(resolveRunningTasks, input.sessionId) : []);
-    const mentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId)
-      ?? (input.sessionId
+    const explicitMentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId);
+    const botConfig = botAppId || !bot ? await readLarkConfig(options.config, botAppId) : undefined;
+    const allowAutoMention = shouldMentionLarkCard({
+      state: input.state ?? 'running',
+      mentionOnProgressCard: botConfig?.mentionOnProgressCard
+    });
+    const mentionOpenId = explicitMentionOpenId
+      ?? (allowAutoMention && input.sessionId
         ? await readLarkSessionInitiator({
             sessionId: input.sessionId,
             turnTracker,

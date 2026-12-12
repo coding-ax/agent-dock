@@ -203,6 +203,7 @@ export const sharedEnUS: Readonly<Record<SharedMessageKey, string>> = {
   'lark.ask.answeredTitleDefault': '✅ Question Answered',
   'lark.ask.skippedTitleWithName': '⏭️ {title} (Skipped)',
   'lark.ask.skippedTitleDefault': '⏭️ Question Skipped',
+  'lark.ask.resolvedTitleDefault': 'Question',
   'lark.ask.skippedNotice': 'Skipped this question; no extra Agent turn was triggered.',
   'lark.ask.skippedClosed': 'Skipped and closed · {time}',
   'lark.ask.answeredSubtitle': 'Source: {source}{actor}',
@@ -246,6 +247,13 @@ export const sharedEnUS: Readonly<Record<SharedMessageKey, string>> = {
   'lark.confirm.error.chooseDecision': 'Please choose confirm or cancel',
   'lark.confirm.error.emptyComment': 'Please enter a comment before submitting',
   'lark.confirm.error.unsupported': 'Unsupported confirmation card callback',
+
+  // Lark emoji reaction confirmation
+  'lark.reactionConfirm.defaultActor': 'User',
+  'lark.reactionConfirm.ack.confirm': '✅ {actor} confirmed ({emoji}).',
+  'lark.reactionConfirm.ack.reject': '❌ {actor} cancelled ({emoji}).',
+  'lark.reactionConfirm.prompt.confirm': '✅ {actor} confirmed the bot message via Lark emoji ({emoji})',
+  'lark.reactionConfirm.prompt.reject': '❌ {actor} cancelled the bot message via Lark emoji ({emoji})',
 
   // Lark Declarative plugin card
   'lark.declarative.tagFallback': 'Responded',

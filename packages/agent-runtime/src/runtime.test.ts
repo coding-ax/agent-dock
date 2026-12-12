@@ -394,6 +394,39 @@ describe('runtime lifecycle acceptance', () => {
     await h.runtime.shutdown(); h.repos.close();
   });
 
+  it('does not collapse dispatches with the same visible prompt when agentPrompt differs', async () => {
+    const h = harness({ onSend: emit => emit({ type: 'text', data: { text: 'ack' } }) });
+    await h.runtime.initialize([agent]); const session = await h.runtime.start({ agentId: 'mock' });
+    // 回归测试：主会话 30 秒内连续收到两批「可见标题相同（如 📋 督办 · 2 个事项有变化）、实际正文不同」的注入，
+    // 即使未传 clientMessageId 也不能被当成 HTTP 重复重放而静默吞掉。
+    const first = await h.runtime.dispatch(
+      session.id,
+      '📋 督办 · 2 个事项有变化',
+      'queue',
+      '以下是 daemon 汇总的督办信号。\n- [review] 事项 A（atask_a）',
+      undefined,
+      'injected'
+    );
+    const second = await h.runtime.dispatch(
+      session.id,
+      '📋 督办 · 2 个事项有变化',
+      'queue',
+      '以下是 daemon 汇总的督办信号。\n- [needs_you] 事项 B（atask_b）',
+      undefined,
+      'injected'
+    );
+    expect(second.id).not.toBe(first.id);
+    await vi.waitFor(async () => {
+      const tasks = await h.runtime.getTasks(session.id);
+      expect(tasks).toHaveLength(2);
+      expect(tasks.every(task => task.status === 'completed')).toBe(true);
+    });
+    expect(h.driver.send).toHaveBeenCalledTimes(2);
+    expect(h.driver.send).toHaveBeenNthCalledWith(1, expect.stringContaining('atask_a'));
+    expect(h.driver.send).toHaveBeenNthCalledWith(2, expect.stringContaining('atask_b'));
+    await h.runtime.shutdown(); h.repos.close();
+  });
+
   it('runs the same prompt again when the client sends a new message id', async () => {
     const h = harness({ onSend: emit => emit({ type: 'text', data: { text: 'answer' } }) });
     await h.runtime.initialize([agent]); const session = await h.runtime.start({ agentId: 'mock' });

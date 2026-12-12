@@ -1,6 +1,6 @@
 {
   "name": "@agent-dock/cli",
-  "version": "0.3.42",
+  "version": "0.3.47",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -30,7 +30,7 @@
     "dev": "NODE_OPTIONS=--conditions=development tsx watch src/cli.ts",
     "start": "node dist/cli.js",
     "build": "node scripts/build.mjs",
-    "prepack": "pnpm --dir ../web build && pnpm build",
+    "prepack": "pnpm --dir ../.. build:packages && pnpm --dir ../web build && pnpm build",
     "postinstall": "node scripts/fix-node-pty.mjs && node scripts/check-native-compat.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "vitest run"

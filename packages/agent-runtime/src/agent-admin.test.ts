@@ -148,4 +148,156 @@ describe('agent admin CRUD', () => {
     expect(second.conflicts).toHaveLength(1);
     repos.close();
   });
+
+  it('分层保存内置 defaultEnv 与用户 userEnv，重启与 rescan 不丢失且同名 key 可覆盖与恢复 (#70)', async () => {
+    const { repos, rt } = runtime();
+    const discoveredV1: AgentConfig = {
+      ...baseAgent,
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      command: '/opt/homebrew/bin/agy',
+      args: ['acp'],
+      env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1', BUILTIN_FLAG: 'v1' },
+      version: '1.5.17'
+    };
+
+    // 1. 首次启动发现内置 Agent：默认 env 落入 defaultEnv 与有效 env
+    await rt.initialize([discoveredV1]);
+    const initial = await repos.agents.get('antigravity');
+    expect(initial?.defaultEnv).toEqual({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '1', BUILTIN_FLAG: 'v1' });
+    expect(initial?.userEnv).toBeUndefined();
+    expect(initial?.env).toEqual({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '1', BUILTIN_FLAG: 'v1' });
+
+    // 2. 用户在设置页添加代理并覆盖内置默认 key
+    const saved = await rt.updateAgent('antigravity', {
+      ...initial!,
+      userEnv: {
+        ' HTTP_PROXY ': 'http://127.0.0.1:7890',
+        HTTPS_PROXY: 'http://127.0.0.1:7890',
+        NO_PROXY: 'localhost,127.0.0.1',
+        AGY_CLI_AUTO_COMPACT_OVERRIDE: '0'
+      }
+    });
+    expect(saved.defaultEnv).toEqual({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '1', BUILTIN_FLAG: 'v1' });
+    expect(saved.userEnv).toEqual({
+      HTTP_PROXY: 'http://127.0.0.1:7890',
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+      NO_PROXY: 'localhost,127.0.0.1',
+      AGY_CLI_AUTO_COMPACT_OVERRIDE: '0'
+    });
+    expect(saved.env).toEqual({
+      AGY_CLI_AUTO_COMPACT_OVERRIDE: '0',
+      BUILTIN_FLAG: 'v1',
+      HTTP_PROXY: 'http://127.0.0.1:7890',
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+      NO_PROXY: 'localhost,127.0.0.1'
+    });
+
+    // 3. 触发 rescan 且内置默认 env 升级变更：新默认项自动合并，用户 env 完整保留
+    const discoveredV2: AgentConfig = {
+      ...discoveredV1,
+      version: '1.6.0',
+      env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1', BUILTIN_FLAG: 'v2', BUILTIN_NEW: 'yes' }
+    };
+    const rescanned = await rt.rescanBuiltinAgents([discoveredV2]);
+    expect(rescanned.updated.map(a => a.id)).toEqual(['antigravity']);
+    const afterRescan = await repos.agents.get('antigravity');
+    expect(afterRescan?.version).toBe('1.6.0');
+    expect(afterRescan?.defaultEnv).toEqual({ AGY_CLI_AUTO_COMPACT_OVERRIDE: '1', BUILTIN_FLAG: 'v2', BUILTIN_NEW: 'yes' });
+    expect(afterRescan?.userEnv).toEqual(saved.userEnv);
+    expect(afterRescan?.env).toEqual({
+      AGY_CLI_AUTO_COMPACT_OVERRIDE: '0',
+      BUILTIN_FLAG: 'v2',
+      BUILTIN_NEW: 'yes',
+      HTTP_PROXY: 'http://127.0.0.1:7890',
+      HTTPS_PROXY: 'http://127.0.0.1:7890',
+      NO_PROXY: 'localhost,127.0.0.1'
+    });
+
+    // 4. 模拟重启（再次 initialize）：用户 env 与内置默认继续保持分层与有效合并
+    await rt.initialize([discoveredV2]);
+    const afterRestart = await repos.agents.get('antigravity');
+    expect(afterRestart?.userEnv).toEqual(saved.userEnv);
+    expect(afterRestart?.env).toEqual(afterRescan?.env);
+
+    // 5. 删除用户对 AGY_CLI_AUTO_COMPACT_OVERRIDE 的覆盖后，自动恢复内置默认值 '1'
+    const cleared = await rt.updateAgent('antigravity', {
+      ...afterRestart!,
+      userEnv: { HTTP_PROXY: 'http://127.0.0.1:7890' }
+    });
+    expect(cleared.userEnv).toEqual({ HTTP_PROXY: 'http://127.0.0.1:7890' });
+    expect(cleared.env).toEqual({
+      AGY_CLI_AUTO_COMPACT_OVERRIDE: '1',
+      BUILTIN_FLAG: 'v2',
+      BUILTIN_NEW: 'yes',
+      HTTP_PROXY: 'http://127.0.0.1:7890'
+    });
+
+    // 6. 非法环境变量名与空字符值返回 400 INVALID_AGENT_CONFIG
+    await expect(rt.updateAgent('antigravity', {
+      ...cleared,
+      userEnv: { 'BAD-NAME': '1' }
+    })).rejects.toMatchObject({ code: 'INVALID_AGENT_CONFIG', statusCode: 400 });
+    await expect(rt.createAgent({
+      id: 'bad-env-bot',
+      name: 'Bad Env',
+      command: 'echo',
+      env: { GOOD_KEY: 'has\0nul' }
+    })).rejects.toMatchObject({ code: 'INVALID_AGENT_CONFIG', statusCode: 400 });
+
+    repos.close();
+  });
+
+  it('持久化与归一化 extraModels，在 rescan 与重启后保留，并支持单条幂等追加与清空 (#73)', async () => {
+    const { repos, rt } = runtime();
+    await rt.initialize([{ ...baseAgent, version: '1.0' }]);
+
+    // 1. 内置 Agent 通过 updateAgent 保存 extraModels（自动 trim + 去空 + 保序去重）
+    const current = (await repos.agents.get('claude'))!;
+    const saved = await rt.updateAgent('claude', {
+      ...current,
+      extraModels: ['  provider-a/model-x ', '', 'provider-b/model-y', 'provider-a/model-x']
+    });
+    expect(saved.extraModels).toEqual(['provider-a/model-x', 'provider-b/model-y']);
+
+    // 2. 通过 addAgentExtraModel 幂等追加单条模型（不破坏既有配置）
+    const appended = await rt.addAgentExtraModel('claude', '  provider-c/model-z  ');
+    expect(appended.extraModels).toEqual(['provider-a/model-x', 'provider-b/model-y', 'provider-c/model-z']);
+    const deduped = await rt.addAgentExtraModel('claude', 'provider-a/model-x');
+    expect(deduped.extraModels).toEqual(['provider-a/model-x', 'provider-b/model-y', 'provider-c/model-z']);
+
+    // 3. 热重扫（版本升级）与重启（再次 initialize）后 extraModels 完整保留
+    const rescanned = await rt.rescanBuiltinAgents([{ ...baseAgent, version: '2.0' }]);
+    expect(rescanned.updated.map(a => a.id)).toEqual(['claude']);
+    expect((await repos.agents.get('claude'))?.extraModels).toEqual([
+      'provider-a/model-x',
+      'provider-b/model-y',
+      'provider-c/model-z'
+    ]);
+    await rt.initialize([{ ...baseAgent, version: '2.1' }]);
+    expect((await repos.agents.get('claude'))?.extraModels).toEqual([
+      'provider-a/model-x',
+      'provider-b/model-y',
+      'provider-c/model-z'
+    ]);
+
+    // 4. 清空 extraModels 后不再保留空数组
+    const latest = (await repos.agents.get('claude'))!;
+    const cleared = await rt.updateAgent('claude', { ...latest, extraModels: [] });
+    expect(cleared.extraModels).toBeUndefined();
+
+    // 5. 自定义 Agent 创建时支持 extraModels，非法控制字符返回 400
+    const custom = await rt.createAgent({
+      id: 'gateway-bot',
+      name: 'Gateway Bot',
+      command: 'echo',
+      extraModels: ['gw/alpha', 'gw/beta', 'gw/alpha']
+    });
+    expect(custom.extraModels).toEqual(['gw/alpha', 'gw/beta']);
+    await expect(rt.addAgentExtraModel('claude', '')).rejects.toMatchObject({ code: 'INVALID_MODEL', statusCode: 400 });
+    await expect(rt.addAgentExtraModel('claude', 'bad\0id')).rejects.toMatchObject({ code: 'INVALID_MODEL', statusCode: 400 });
+    await expect(rt.updateAgent('claude', { ...cleared, extraModels: ['bad\nid'] })).rejects.toMatchObject({ code: 'INVALID_AGENT_CONFIG', statusCode: 400 });
+
+    repos.close();
+  });
 });

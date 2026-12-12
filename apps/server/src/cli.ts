@@ -11,6 +11,7 @@ import { startLocalServer } from './service.js';
 import { runLarkSend, runLarkUpdate } from './lark/cli.js';
 import { runLarkMessageListen, runLarkMessageRead, runLarkMessageSend } from './lark/message-cli.js';
 import {
+  LarkAvatarCliError,
   runLarkAvatarChats, runLarkAvatarConfigSet, runLarkAvatarConfigShow, runLarkAvatarDiagnostics,
   runLarkAvatarDraftCreate, runLarkAvatarDraftDiscard, runLarkAvatarDraftList, runLarkAvatarDraftSend,
   runLarkAvatarDraftUpdate, runLarkAvatarInboxCleanup, runLarkAvatarInboxList, runLarkAvatarListen,
@@ -47,8 +48,8 @@ import { runScheduleAdd, runScheduleList, runSchedulePause, runScheduleRemove, r
 import { runUsageBreakdown, runUsageQuota, runUsageSession, runUsageSummary } from './usage-cli.js';
 import {
   runDraftCreate, runDraftDiscard, runDraftList, runDraftSend, runMainClear, runMainGet, runMainRestore, runMainSet,
-  runNotify, runTaskAdopt, runTaskAnswer, runTaskCancel, runTaskList, runTaskPlan,
-  runTaskAppend, runTaskRelease, runTaskReport, runTaskReview, runTaskShow, runTaskStart, runWatchAdd, runWatchControl,
+  runNotify, runRoutingCwd, runRoutingShow, runTaskAdopt, runTaskAnswer, runTaskCancel, runTaskList, runTaskPlan,
+  runTaskAppend, runTaskRelease, runTaskReport, runTaskReview, runTaskShow, runTaskStart, runTaskUpdate, runWatchAdd, runWatchControl,
   runWatchList, runWatchRemove, runWatchShow
 } from './assistant/cli.js';
 import {
@@ -282,11 +283,14 @@ async function main() {
     taskRelease: async (id, options) => { process.stdout.write(await runTaskRelease(id, options)); },
     taskList: async options => { process.stdout.write(await runTaskList(options)); },
     taskShow: async (id, options) => { process.stdout.write(await runTaskShow(id, options)); },
+    taskUpdate: async (id, options) => { process.stdout.write(await runTaskUpdate(id, options)); },
     taskReview: async (id, options) => { process.stdout.write(await runTaskReview(id, options)); },
     taskAppend: async (id, options) => { process.stdout.write(await runTaskAppend(id, options)); },
     taskAnswer: async (id, options) => { process.stdout.write(await runTaskAnswer(id, options)); },
     taskReport: async options => { process.stdout.write(await runTaskReport(options)); },
     taskCancel: async (id, options) => { process.stdout.write(await runTaskCancel(id, options)); },
+    routingShow: async options => { process.stdout.write(await runRoutingShow(options)); },
+    routingCwd: async options => { process.stdout.write(await runRoutingCwd(options)); },
     watchAdd: async options => { process.stdout.write(await runWatchAdd(options)); },
     watchList: async options => { process.stdout.write(await runWatchList(options)); },
     watchShow: async (id, options) => { process.stdout.write(await runWatchShow(id, options)); },
@@ -389,6 +393,7 @@ try {
   await main();
 } catch (error) {
   if (error instanceof AgentGroupToolCliError) process.stderr.write(`${JSON.stringify({ ok: false, error: error.error })}\n`);
+  else if (error instanceof LarkAvatarCliError && error.json) process.stderr.write(`${JSON.stringify({ ok: false, error: error.error })}\n`);
   else process.stderr.write(`${formatCliError(error)}\n`);
   process.exit(1);
 }

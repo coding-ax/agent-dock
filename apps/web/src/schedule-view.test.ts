@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { buildScheduleSessionSeed } from '../../server/src/schedules/service';
-import { bindableSessions, canResume, cronToRecurrence, defaultAppendTarget, describeTrigger, emptyScheduleForm, isMainSessionScheduleTarget, isScheduledSession, SCHEDULE_MAIN_SESSION_ID, scheduleFormToInput, scheduleFormToUpdate, scheduleState, scheduleToForm, describeCountdown, summarizeSchedules } from './schedule-view';
-import type { Schedule } from './api';
+import { bindableSessions, canResume, cronToRecurrence, defaultAppendTarget, describeScheduleRule, describeTrigger, emptyScheduleForm, filterAndPartitionSchedules, isMainSessionScheduleTarget, isScheduledSession, resolveScheduleTargetView, SCHEDULE_MAIN_SESSION_ID, scheduleFormToInput, scheduleFormToUpdate, scheduleNeedsAttention, scheduleState, scheduleToForm, describeCountdown, summarizeSchedules, type HydratedScheduleItem } from './schedule-view';
+import type { Agent, Schedule, Session } from './api';
 
 const now = new Date('2026-10-14T10:00:00Z');
 
@@ -129,5 +129,117 @@ describe('editing a schedule', () => {
     const editForm = scheduleToForm(schedule({ delivery: 'append', sessionId: 'main', sessionTemplate: null, cron: '0 9 * * *' }), { agentId: 'claude', cwd: '/w' });
     expect(editForm).toMatchObject({ delivery: 'append', appendSessionId: 'main' });
     expect(scheduleFormToUpdate(editForm, { now }).input).toMatchObject({ delivery: 'append', sessionId: 'main', cron: '0 9 * * *' });
+  });
+});
+
+describe('enriched schedule view helpers', () => {
+  const agents = [
+    { id: 'claude', name: 'Claude Code', model: 'claude-sonnet-4' },
+    { id: 'codex', name: 'Codex', model: 'gpt-5' }
+  ] as Agent[];
+  const sessions = [
+    { id: 'ses_main', agentId: 'claude', state: 'idle', cwd: '/repo/main', model: 'claude-opus-4-6[effort=high]', title: '日常指挥台', createdAt: '', updatedAt: '' },
+    { id: 'ses_lark', agentId: 'codex', state: 'idle', cwd: '/repo/lark', model: 'gpt-5', source: 'lark', sourceId: 'cli_bot:oc_1:group', title: '研发日报群', createdAt: '', updatedAt: '' },
+    { id: 'ses_old', agentId: 'claude', state: 'stopped', cwd: '/repo/old', archivedAt: '2026-10-10T00:00:00Z', title: '归档会话', createdAt: '', updatedAt: '' }
+  ] as Session[];
+
+  const makeSchedule = (extra: Partial<Schedule>): Schedule => ({
+    id: 'sch_1',
+    name: '任务',
+    delivery: 'new_session',
+    timezone: 'Asia/Shanghai',
+    prompt: '执行任务',
+    enabled: true,
+    runCount: 0,
+    createdAt: '2026-10-14T00:00:00Z',
+    updatedAt: '2026-10-14T00:00:00Z',
+    ...extra
+  } as Schedule);
+
+  it('describes schedule rules with natural translation, raw expression, and timezone mismatch', () => {
+    const rule = describeScheduleRule(makeSchedule({ cron: '0 9 1 * *', timezone: 'America/New_York' }), 'Asia/Shanghai');
+    expect(rule).toMatchObject({
+      kind: 'cron',
+      primary: '每月 1 日 09:00',
+      expression: '0 9 1 * *',
+      timezone: 'America/New_York',
+      isNonLocalTimezone: true
+    });
+  });
+
+  it('resolves follow-main, lark-handover, standalone, and archived targets cleanly', () => {
+    const followMain = resolveScheduleTargetView(makeSchedule({
+      delivery: 'append',
+      sessionId: 'main',
+      resolvedTarget: {
+        kind: 'main_session',
+        followsMain: true,
+        boundSessionId: 'main',
+        resolvedSessionId: 'ses_main',
+        companionName: '小A同学',
+        sessionTitle: '日常指挥台',
+        sessionExists: true,
+        agentId: 'claude',
+        agentName: 'Claude Code',
+        model: 'claude-opus-4-6[effort=high]',
+        lark: { kind: 'handover', appId: 'cli_bot', botName: '小A助手', chatId: 'oc_1', chatName: '主人工作群' }
+      }
+    }), { sessions, agents, mainSessionId: 'ses_main' });
+    expect(followMain).toMatchObject({
+      kind: 'main_session',
+      followsMain: true,
+      destinationLabel: '跟随主会话 · 自动换代',
+      agentName: 'Claude Code',
+      modelText: 'claude-opus-4-6 · high',
+      hasTargetIssue: false
+    });
+    expect(followMain.subDestinationLabel).toContain('小A同学');
+    expect(followMain.subDestinationLabel).toContain('主人工作群');
+
+    const archivedTarget = resolveScheduleTargetView(makeSchedule({
+      delivery: 'append',
+      sessionId: 'ses_old'
+    }), { sessions, agents });
+    expect(archivedTarget.sessionArchived).toBe(true);
+    expect(archivedTarget.hasTargetIssue).toBe(true);
+
+    const standalone = resolveScheduleTargetView(makeSchedule({
+      delivery: 'new_session',
+      sessionTemplate: JSON.stringify({ agentId: 'codex', cwd: '/repo/app' })
+    }), { sessions, agents });
+    expect(standalone).toMatchObject({
+      kind: 'standalone',
+      destinationLabel: '独立会话 · app',
+      agentName: 'Codex',
+      modelText: 'gpt-5',
+      isDefaultModel: true
+    });
+  });
+
+  it('filters by status tab, searches across target/cron, and partitions active vs inactive', () => {
+    const mkItem = (sch: Schedule): HydratedScheduleItem => {
+      const rule = describeScheduleRule(sch, 'Asia/Shanghai');
+      const target = resolveScheduleTargetView(sch, { sessions, agents, mainSessionId: 'ses_main' });
+      const needsAttention = scheduleNeedsAttention(sch, target);
+      return { schedule: sch, rule, target, lastRun: sch.lastRun ?? undefined, recentRuns: sch.recentRuns ?? [], needsAttention };
+    };
+    const items = [
+      mkItem(makeSchedule({ id: 'sch_later', name: '晚报', enabled: true, cron: '0 20 * * *', nextRunAt: '2026-10-15T12:00:00Z' })),
+      mkItem(makeSchedule({ id: 'sch_soon', name: '早报', enabled: true, cron: '0 9 * * 1-5', nextRunAt: '2026-10-15T01:00:00Z', sessionId: 'ses_lark', delivery: 'append' })),
+      mkItem(makeSchedule({ id: 'sch_fail', name: '坏掉的任务', enabled: false, lastStatus: 'failed', sessionId: 'ses_old', delivery: 'append' })),
+      mkItem(makeSchedule({ id: 'sch_paused', name: '暂停的任务', enabled: false, lastStatus: 'delivered', lastRunAt: '2026-10-14T08:00:00Z' }))
+    ];
+
+    const all = filterAndPartitionSchedules(items, 'all', '');
+    expect(all.counts).toEqual({ all: 4, active: 2, inactive: 2, attention: 1 });
+    expect(all.activeItems.map(i => i.schedule.id)).toEqual(['sch_soon', 'sch_later']);
+    expect(all.inactiveItems.map(i => i.schedule.id)).toEqual(['sch_fail', 'sch_paused']);
+
+    const search = filterAndPartitionSchedules(items, 'all', '研发日报');
+    expect(search.activeItems.map(i => i.schedule.id)).toEqual(['sch_soon']);
+    expect(search.inactiveItems).toEqual([]);
+
+    const attention = filterAndPartitionSchedules(items, 'attention', '');
+    expect(attention.inactiveItems.map(i => i.schedule.id)).toEqual(['sch_fail']);
   });
 });

@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectRecord, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionFastModeStatus, SessionInterruptIntent, SessionUsageDetail, StartSessionInput, SteerQueuedOptions, SteerQueuedOutcome, TaskRecord, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
 import { basename } from 'node:path';
 import { resolveProjectPath } from './project-path.js';
-import { ACPX_DEFERRED_WAIT_CORRECTION_PROMPT, agentConfigSchema, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, EXECUTION_ENGINE_CONFIG_KEY, isAgentAuthErrorText, isDeferredAsyncWaitText, isExecutionEngineId, makeId, mergeSessionOutputPluginsPatch, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, resolveEffectiveEngine, resolveEngineCapabilities, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
+import { ACPX_DEFERRED_WAIT_CORRECTION_PROMPT, agentConfigSchema, areEnvRecordsEqual, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, isAgentAuthErrorText, isDeferredAsyncWaitText, isExecutionEngineId, isValidAgentExtraModelId, makeId, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeAgentExtraModels, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, resolveEffectiveEngine, resolveEngineCapabilities, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
 export type { AgentConfig };
 import { AcpModelSwitchError, AcpxAdapter, computeAgentRuntimeFingerprint, describeAcpError, wrapAgentForSsh, type AcpSetModelResult, type AcpSteerResult, type NormalizedDriverEvent } from '@agent-dock/agent-dock-acp-client';
 import { HerdrSocketClient, resolveHerdrSocketPath } from '@agent-dock/agent-dock-herder-client';
@@ -14,7 +14,15 @@ import { SESSION_TITLE_MAX_CHARS, resolveSessionTitle } from './session-title.js
 import { StreamEventCoalescer, isCoalescableStreamDelta } from './stream-coalescer.js';
 import { AcpxExecutionEngine, createDefaultExecutionEngineRegistry, ExecutionEngineRegistry, HerdrExecutionEngine, type ExecutionEngine, type RuntimeDriverEvent } from './execution-engine.js';
 import { buildSessionContextBridge, isRecoverableTurnSessionError, prependContextBridge } from './session-context-bridge.js';
-export { SESSION_TITLE_MAX_CHARS } from './session-title.js';
+export {
+  SESSION_TITLE_MAX_CHARS,
+  normalizeSessionTitle,
+  resolveSessionDisplayTitle,
+  resolveSessionTitle,
+  summarizeFirstPromptTitle,
+  summarizeSessionTitle,
+  type SessionTitleSource
+} from './session-title.js';
 export { STREAM_COALESCE_MAX_BYTES, STREAM_COALESCE_MAX_DELAY_MS, StreamEventCoalescer, isCoalescableStreamDelta } from './stream-coalescer.js';
 export { AcpxExecutionEngine, createDefaultExecutionEngineRegistry, ExecutionEngineRegistry, HerdrExecutionEngine, type ExecutionEngine, type ExecutionEngineCreateDriverContext, type ExecutionEngineProbeContext, type RuntimeDriverEvent } from './execution-engine.js';
 export { buildSessionContextBridge, isRecoverableTurnSessionError, prependContextBridge, type ContextBridgeOptions } from './session-context-bridge.js';
@@ -38,11 +46,15 @@ type RecentSend = {
 
 /**
  * 同一会话的同一提交只算一次。带 clientMessageId 时它就是幂等键（网络重放会原样带回）；
- * 老客户端没有这个字段，退回按 prompt 摘要去重。
+ * 老客户端没有这个字段，退回按 prompt + agentPrompt 摘要去重（避免「可见标题相同、实际正文不同」的内部注入撞键被吞）。
  */
-function sendDedupeKey(sessionId: string, prompt: string, clientMessageId?: string) {
+function sendDedupeKey(sessionId: string, prompt: string, agentPrompt?: string, clientMessageId?: string) {
   if (clientMessageId) return `${sessionId}\u0000id\u0000${clientMessageId}`;
-  const digest = createHash('sha256').update(prompt).digest('base64url').slice(0, 32);
+  const hash = createHash('sha256').update(prompt);
+  if (agentPrompt !== undefined && agentPrompt !== prompt) {
+    hash.update('\u0000').update(agentPrompt);
+  }
+  const digest = hash.digest('base64url').slice(0, 32);
   return `${sessionId}\u0000prompt\u0000${digest}`;
 }
 
@@ -73,8 +85,38 @@ export interface RescanBuiltinAgentsResult {
 }
 
 export function mergeDiscoveredAgent(stored: AgentConfig | undefined, discovered: AgentConfig): AgentConfig {
-  if (!stored) return { ...discovered, permissionMode: 'full-trust', disabled: discovered.disabled ?? false };
-  return { ...discovered, ...stored, version: discovered.version, permissionMode: 'full-trust', builtin: true, disabled: stored.disabled ?? false };
+  const discoveredDefaultEnv = { ...(discovered.defaultEnv ?? discovered.env ?? {}) };
+  const hasDefaultEnv = Object.keys(discoveredDefaultEnv).length > 0;
+  if (!stored) {
+    const initial: AgentConfig = {
+      ...discovered,
+      env: { ...discoveredDefaultEnv },
+      permissionMode: 'full-trust',
+      disabled: discovered.disabled ?? false
+    };
+    if (hasDefaultEnv) initial.defaultEnv = discoveredDefaultEnv;
+    else delete initial.defaultEnv;
+    delete initial.userEnv;
+    return initial;
+  }
+  const preservedUserEnv = stored.userEnv !== undefined
+    ? { ...stored.userEnv }
+    : diffUserEnvFromEffective(stored.env, stored.defaultEnv ?? discoveredDefaultEnv);
+  const hasUserEnv = Object.keys(preservedUserEnv).length > 0;
+  const merged: AgentConfig = {
+    ...discovered,
+    ...stored,
+    version: discovered.version,
+    permissionMode: 'full-trust',
+    builtin: true,
+    disabled: stored.disabled ?? false,
+    env: mergeAgentEnv(discoveredDefaultEnv, preservedUserEnv)
+  };
+  if (hasDefaultEnv) merged.defaultEnv = discoveredDefaultEnv;
+  else delete merged.defaultEnv;
+  if (hasUserEnv) merged.userEnv = preservedUserEnv;
+  else delete merged.userEnv;
+  return merged;
 }
 
 export function correlateToolCalls(events: Array<NormalizedDriverEvent | undefined>) {
@@ -710,23 +752,49 @@ export class AgentDockRuntime {
         || JSON.stringify(merged.args ?? []) !== JSON.stringify(existing.args ?? [])
         || merged.idleTimeoutMs !== existing.idleTimeoutMs
         || merged.authErrorPattern !== existing.authErrorPattern
-        || merged.permissionMode !== existing.permissionMode;
+        || merged.permissionMode !== existing.permissionMode
+        || !areEnvRecordsEqual(merged.defaultEnv, existing.defaultEnv)
+        || !areEnvRecordsEqual(merged.env, existing.env);
       if (changed) {
         await this.repos.agents.save(merged);
         storedById.set(merged.id, merged);
         updated.push(merged);
+        if (AgentDockRuntime.didAgentRuntimeConfigChange(existing, merged)) {
+          await this.recycleSessionsForAgent(merged.id);
+        }
       }
     }
 
     const agents = await this.listAgents(true);
     return { agents, added, updated, conflicts };
   }
+  private static parseAgentConfigInput(input: unknown): AgentConfig {
+    const result = agentConfigSchema.safeParse(input);
+    if (result.success) return result.data;
+    const first = result.error.issues[0];
+    const message = first?.message || 'Agent 配置校验失败';
+    throw new RuntimeError('INVALID_AGENT_CONFIG', message, 400);
+  }
   /** 面板创建自定义 agent：id 冲突 409，内置 id 禁止占用。 */
   async createAgent(input: unknown): Promise<AgentConfig> {
-    const parsed = agentConfigSchema.parse(input);
+    const parsed = AgentDockRuntime.parseAgentConfigInput(input);
     if (['claude', 'codex', 'gemini'].includes(parsed.id)) throw new RuntimeError('AGENT_ID_RESERVED', `内置 Agent ID 不可占用：${parsed.id}`, 409);
     if (await this.repos.agents.get(parsed.id)) throw new RuntimeError('AGENT_EXISTS', `Agent 已存在：${parsed.id}`, 409);
-    const agent: AgentConfig = { ...parsed, builtin: false, disabled: false, permissionMode: 'full-trust' };
+    const hasExplicitUserEnv = Boolean(input && typeof input === 'object' && 'userEnv' in (input as Record<string, unknown>));
+    const userEnv = hasExplicitUserEnv ? { ...(parsed.userEnv ?? {}) } : { ...parsed.env };
+    const extraModels = normalizeAgentExtraModels(parsed.extraModels);
+    const agent: AgentConfig = {
+      ...parsed,
+      env: { ...userEnv },
+      builtin: false,
+      disabled: false,
+      permissionMode: 'full-trust'
+    };
+    delete agent.defaultEnv;
+    if (Object.keys(userEnv).length > 0) agent.userEnv = userEnv;
+    else delete agent.userEnv;
+    if (extraModels.length > 0) agent.extraModels = extraModels;
+    else delete agent.extraModels;
     await this.repos.agents.save(agent);
     return agent;
   }
@@ -736,9 +804,27 @@ export class AgentDockRuntime {
     if (previous.protocol !== next.protocol) return true;
     if ((previous.engine ?? undefined) !== (next.engine ?? undefined)) return true;
     if (JSON.stringify(previous.args ?? []) !== JSON.stringify(next.args ?? [])) return true;
-    const prevEnv = Object.entries(previous.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
-    const nextEnv = Object.entries(next.env ?? {}).sort(([a], [b]) => a.localeCompare(b));
-    return JSON.stringify(prevEnv) !== JSON.stringify(nextEnv);
+    return !areEnvRecordsEqual(previous.env, next.env);
+  }
+
+  private async recycleSessionsForAgent(agentId: string): Promise<void> {
+    const sessions = await this.repos.sessions.list();
+    for (const session of sessions) {
+      if (session.agentId !== agentId || session.archivedAt) continue;
+      this.replaceEnvSessions.add(session.id);
+      this.recentlySwitchedSessions.add(session.id);
+      const liveDriver = this.drivers.get(session.id);
+      if (liveDriver) {
+        if (this.activeTurns.has(session.id)) {
+          this.recycleAfterTurn.add(session.id);
+        } else {
+          await this.evictDriver(session.id, liveDriver, { discardSession: session.engine === 'herder' });
+          if (session.engine === 'herder') await this.clearHerderPaneBinding(session);
+        }
+      } else if (session.engine === 'herder') {
+        await this.clearHerderPaneBinding(session);
+      }
+    }
   }
 
   private async clearHerderPaneBinding(session: Session): Promise<void> {
@@ -759,29 +845,61 @@ export class AgentDockRuntime {
   async updateAgent(id: string, input: unknown): Promise<AgentConfig> {
     const existing = await this.repos.agents.get(id);
     if (!existing) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${id}`, 404);
-    const parsed = agentConfigSchema.parse(input);
+    const inputObject = input && typeof input === 'object' && !Array.isArray(input)
+      ? input as Record<string, unknown>
+      : undefined;
+    const candidateInput = inputObject ? { id, ...inputObject } : input;
+    const parsed = AgentDockRuntime.parseAgentConfigInput(candidateInput);
     if (parsed.id !== id) throw new RuntimeError('AGENT_ID_IMMUTABLE', 'Agent ID 不可修改', 409);
-    const agent: AgentConfig = { ...parsed, builtin: existing.builtin, disabled: existing.disabled, permissionMode: 'full-trust' };
+
+    const hasExplicitUserEnv = Boolean(inputObject && 'userEnv' in inputObject);
+    const hasExplicitEnv = Boolean(inputObject && 'env' in inputObject);
+    const defaultEnv = existing.builtin ? { ...(existing.defaultEnv ?? {}) } : {};
+    const nextUserEnv = hasExplicitUserEnv
+      ? { ...(parsed.userEnv ?? {}) }
+      : hasExplicitEnv
+        ? (existing.builtin ? diffUserEnvFromEffective(parsed.env, defaultEnv) : { ...parsed.env })
+        : {};
+    const nextEnv = mergeAgentEnv(defaultEnv, nextUserEnv);
+
+    const extraModels = normalizeAgentExtraModels(parsed.extraModels);
+    const agent: AgentConfig = {
+      ...parsed,
+      ...(existing.builtin && parsed.version === undefined && existing.version !== undefined ? { version: existing.version } : {}),
+      ...(existing.builtin && parsed.idleTimeoutMs === undefined && existing.idleTimeoutMs !== undefined ? { idleTimeoutMs: existing.idleTimeoutMs } : {}),
+      ...(existing.builtin && parsed.authErrorPattern === undefined && existing.authErrorPattern !== undefined ? { authErrorPattern: existing.authErrorPattern } : {}),
+      env: nextEnv,
+      builtin: existing.builtin,
+      disabled: existing.disabled,
+      permissionMode: 'full-trust'
+    };
+    if (existing.builtin && Object.keys(defaultEnv).length > 0) agent.defaultEnv = defaultEnv;
+    else delete agent.defaultEnv;
+    if (Object.keys(nextUserEnv).length > 0) agent.userEnv = nextUserEnv;
+    else delete agent.userEnv;
+    if (extraModels.length > 0) agent.extraModels = extraModels;
+    else delete agent.extraModels;
+
     await this.repos.agents.save(agent);
     if (AgentDockRuntime.didAgentRuntimeConfigChange(existing, agent)) {
-      const sessions = await this.repos.sessions.list();
-      for (const session of sessions) {
-        if (session.agentId !== id || session.archivedAt) continue;
-        this.replaceEnvSessions.add(session.id);
-        this.recentlySwitchedSessions.add(session.id);
-        const liveDriver = this.drivers.get(session.id);
-        if (liveDriver) {
-          if (this.activeTurns.has(session.id)) {
-            this.recycleAfterTurn.add(session.id);
-          } else {
-            await this.evictDriver(session.id, liveDriver, { discardSession: session.engine === 'herder' });
-            if (session.engine === 'herder') await this.clearHerderPaneBinding(session);
-          }
-        } else if (session.engine === 'herder') {
-          await this.clearHerderPaneBinding(session);
-        }
-      }
+      await this.recycleSessionsForAgent(id);
     }
+    return agent;
+  }
+  /** 将单个自定义模型 ID 幂等追加到指定 Agent 的 `extraModels`（不触碰 env 等其余配置）。 */
+  async addAgentExtraModel(id: string, modelId: string): Promise<AgentConfig> {
+    const existing = await this.repos.agents.get(id);
+    if (!existing) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${id}`, 404);
+    const trimmed = typeof modelId === 'string' ? modelId.trim() : '';
+    if (!isValidAgentExtraModelId(trimmed)) {
+      throw new RuntimeError('INVALID_MODEL', '模型 ID 不能为空且不能包含控制字符', 400);
+    }
+    const nextExtraModels = normalizeAgentExtraModels([...(existing.extraModels ?? []), trimmed]);
+    const agent: AgentConfig = {
+      ...existing,
+      extraModels: nextExtraModels
+    };
+    await this.repos.agents.save(agent);
     return agent;
   }
   /**
@@ -1655,6 +1773,7 @@ export class AgentDockRuntime {
   }
 
   private async isDriverConfigStale(sessionId: string, session: Session, driver: AgentDriver): Promise<boolean> {
+    if (this.recycleAfterTurn.has(sessionId)) return true;
     if (typeof driver.hasConfigChanged === 'function') {
       const changed = await driver.hasConfigChanged().catch(() => false);
       if (changed) return true;
@@ -2091,7 +2210,7 @@ export class AgentDockRuntime {
   async dispatch(id: string, prompt: string, mode: 'queue' | 'interrupt' = 'queue', agentPrompt = prompt, riskPolicy?: ToolRiskPolicy, origin?: string, clientMessageId?: string) {
     const { session } = await this.active(id);
     if (['stopped', 'failed'].includes(session.state)) throw new RuntimeError('INVALID_STATE', `Cannot send while session is ${session.state}`, 409);
-    const dedupeKey = sendDedupeKey(id, prompt, clientMessageId);
+    const dedupeKey = sendDedupeKey(id, prompt, agentPrompt, clientMessageId);
     this.pruneRecentSends();
     const seen = this.recentSends.get(dedupeKey);
     if (seen) {

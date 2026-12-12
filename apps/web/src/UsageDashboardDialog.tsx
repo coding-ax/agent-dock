@@ -1,8 +1,10 @@
 import { useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { BarChart3, Bot, Cpu, Folder, MessageSquare, RefreshCw, X, Zap } from 'lucide-react';
+import { computeCacheHitStats, formatCacheHitRate, type CacheHitStats } from '@agent-dock/agent-dock-shared';
 import { api, type Agent, type UsageBreakdownGroup, type UsageQueryParams } from './api';
 import { formatTokens } from './composer-utils';
+import { HoverTooltip } from './HoverTooltip';
 import { bi, useBi } from './i18n';
 
 type RangePreset = 'today' | '7d' | '30d' | 'all' | 'custom';
@@ -31,6 +33,27 @@ function formatTps(tps: number | null | undefined): string {
 function formatCost(costUsd: number | null | undefined): string {
   if (!costUsd || costUsd <= 0) return '—';
   return `$${costUsd.toFixed(costUsd >= 1 ? 2 : 4)}`;
+}
+
+function CacheHitDetailTooltip({ stats, L }: { stats: CacheHitStats; L: (zh: string, en: string) => string }) {
+  const rateText = formatCacheHitRate(stats.rate);
+  if (!rateText) return null;
+  return (
+    <div className="space-y-0.5 tabular-nums">
+      <div className="font-medium text-zinc-900">
+        {L(`缓存命中率 ${rateText}`, `Cache Hit Rate ${rateText}`)}
+      </div>
+      <div className="text-[11px] text-zinc-500">
+        {L(
+          `缓存命中 ${formatTokens(stats.cacheReadTokens)} / 总输入 ${formatTokens(stats.totalInputTokens)} tokens`,
+          `Cache Read ${formatTokens(stats.cacheReadTokens)} / Total Input ${formatTokens(stats.totalInputTokens)} tokens`
+        )}
+        {stats.cacheWriteTokens > 0
+          ? L(`（含缓存写入 ${formatTokens(stats.cacheWriteTokens)}）`, ` (incl. ${formatTokens(stats.cacheWriteTokens)} cache write)`)
+          : ''}
+      </div>
+    </div>
+  );
 }
 
 const groupTabs: Array<{ id: UsageBreakdownGroup; label: string; icon: typeof Folder }> = [
@@ -89,10 +112,23 @@ export function UsageDashboardDialog({
   };
 
   const totals = summary.data?.totals;
+  const summaryCacheStats = useMemo(
+    () => (totals && totals.totalTokens > 0 ? computeCacheHitStats(totals) : null),
+    [totals]
+  );
+  const summaryCacheRateText = formatCacheHitRate(summaryCacheStats?.rate);
   const daily = summary.data?.daily ?? [];
   const maxDailyTokens = useMemo(() => Math.max(1, ...daily.map(d => d.totalTokens)), [daily]);
   const items = breakdown.data?.items ?? [];
   const maxItemTokens = useMemo(() => Math.max(1, ...items.map(i => i.totals.totalTokens)), [items]);
+  const itemCacheMap = useMemo(
+    () => new Map(items.map(item => [item.key, computeCacheHitStats(item.totals)])),
+    [items]
+  );
+  const hasAnyBreakdownCache = useMemo(
+    () => items.some(item => itemCacheMap.get(item.key)?.rate !== null && itemCacheMap.get(item.key)?.rate !== undefined),
+    [items, itemCacheMap]
+  );
 
   return (
     <div
@@ -192,10 +228,22 @@ export function UsageDashboardDialog({
         <div className="flex-1 space-y-5 overflow-y-auto px-3.5 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-5">
           {/* KPI Cards */}
           <div className="grid grid-cols-2 gap-2.5 sm:gap-3 lg:grid-cols-4">
-            <div className="rounded-xl border border-zinc-200 bg-zinc-50/50 p-3 sm:p-3.5">
+            <div className="rounded-xl border border-zinc-200 bg-zinc-50/50 p-3 sm:p-3.5" data-usage-kpi-tokens="">
               <div className="text-[11px] font-medium text-zinc-500">{L("总消耗 Token", "Total Tokens")}</div>
-              <div className="mt-1 text-[19px] font-semibold tabular-nums text-zinc-900 sm:text-[22px]">
-                {totals ? formatTokens(totals.totalTokens) : '—'}
+              <div className="mt-1 flex flex-wrap items-baseline gap-x-2 gap-y-1">
+                <span className="text-[19px] font-semibold tabular-nums text-zinc-900 sm:text-[22px]">
+                  {totals ? formatTokens(totals.totalTokens) : '—'}
+                </span>
+                {summaryCacheStats && summaryCacheRateText && (
+                  <HoverTooltip content={<CacheHitDetailTooltip stats={summaryCacheStats} L={L}/>} hoverOnly>
+                    <span
+                      data-kpi-cache-hit-rate=""
+                      className="inline-flex items-center whitespace-nowrap rounded-full border border-emerald-200/80 bg-emerald-50 px-1.5 py-0.5 text-[10.5px] font-medium leading-none tabular-nums text-emerald-700"
+                    >
+                      {L(`缓存命中率 ${summaryCacheRateText}`, `Cache Hit ${summaryCacheRateText}`)}
+                    </span>
+                  </HoverTooltip>
+                )}
               </div>
               {totals && (
                 <div className="mt-1.5 flex flex-wrap gap-x-2 gap-y-0.5 text-[11px] tabular-nums text-zinc-500">
@@ -253,20 +301,41 @@ export function UsageDashboardDialog({
               <div className="flex h-28 items-end gap-1.5 overflow-x-auto pb-1">
                 {daily.map(point => {
                   const pct = Math.max(6, Math.round((point.totalTokens / maxDailyTokens) * 100));
-                  return (
-                    <div
-                      key={point.date}
-                      title={L(`${point.date}：${formatTokens(point.totalTokens)} tokens（${point.turnCount} 轮 · ${formatTps(point.avgTps)}）`, `${point.date}: ${formatTokens(point.totalTokens)} tokens (${point.turnCount} turns · ${formatTps(point.avgTps)})`)}
-                      className="group flex min-w-[26px] flex-1 flex-col items-center gap-1"
-                    >
-                      <div className="flex h-20 w-full items-end justify-center">
-                        <div
-                          style={{ height: `${pct}%` }}
-                          className="w-full max-w-[34px] rounded-t-md bg-zinc-800/80 transition-colors group-hover:bg-blue-600"
-                        />
+                  const dayCache = computeCacheHitStats(point);
+                  const dayCacheRateText = formatCacheHitRate(dayCache.rate);
+                  const dayTooltip = (
+                    <div className="space-y-0.5 tabular-nums">
+                      <div className="font-medium text-zinc-900">
+                        {point.date} · {formatTokens(point.totalTokens)} tokens
                       </div>
-                      <span className="text-[10px] tabular-nums text-zinc-400">{point.date.slice(5)}</span>
+                      <div className="text-[11px] text-zinc-500">
+                        {L(`${point.turnCount} 轮 · ${formatTps(point.avgTps)}`, `${point.turnCount} turns · ${formatTps(point.avgTps)}`)}
+                      </div>
+                      {dayCacheRateText && (
+                        <div className="text-[11px] text-emerald-700">
+                          {L(
+                            `缓存命中率 ${dayCacheRateText}（${formatTokens(dayCache.cacheReadTokens)} / ${formatTokens(dayCache.totalInputTokens)} 输入）`,
+                            `Cache Hit ${dayCacheRateText} (${formatTokens(dayCache.cacheReadTokens)} / ${formatTokens(dayCache.totalInputTokens)} input)`
+                          )}
+                        </div>
+                      )}
                     </div>
+                  );
+                  return (
+                    <HoverTooltip key={point.date} content={dayTooltip} hoverOnly>
+                      <div
+                        data-daily-bar={point.date}
+                        className="group flex min-w-[26px] flex-1 flex-col items-center gap-1"
+                      >
+                        <div className="flex h-20 w-full items-end justify-center">
+                          <div
+                            style={{ height: `${pct}%` }}
+                            className="w-full max-w-[34px] rounded-t-md bg-zinc-800/80 transition-colors group-hover:bg-blue-600"
+                          />
+                        </div>
+                        <span className="text-[10px] tabular-nums text-zinc-400">{point.date.slice(5)}</span>
+                      </div>
+                    </HoverTooltip>
                   );
                 })}
               </div>
@@ -310,6 +379,9 @@ export function UsageDashboardDialog({
                       <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">{L("总 Token", "Total Tokens")}</th>
                       <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">{L("输入", "Input")}</th>
                       <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">{L("缓存读", "Cache Read")}</th>
+                      {hasAnyBreakdownCache && (
+                        <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">{L("缓存命中率", "Cache Hit")}</th>
+                      )}
                       <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">{L("输出", "Output")}</th>
                       <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">{L("思考", "Thinking")}</th>
                       <th className="whitespace-nowrap px-3 py-2.5 text-right font-medium">{L("平均 TPS", "Avg TPS")}</th>
@@ -321,6 +393,8 @@ export function UsageDashboardDialog({
                     {items.map(item => {
                       const ratio = Math.max(2, Math.round((item.totals.totalTokens / maxItemTokens) * 100));
                       const clickable = groupBy === 'session' && Boolean(item.sessionId);
+                      const rowCacheStats = itemCacheMap.get(item.key) ?? computeCacheHitStats(item.totals);
+                      const rowCacheRateText = formatCacheHitRate(rowCacheStats.rate);
                       return (
                         <tr
                           key={item.key}
@@ -339,6 +413,17 @@ export function UsageDashboardDialog({
                           <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle font-semibold tabular-nums text-zinc-900">{formatTokens(item.totals.totalTokens)}</td>
                           <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle tabular-nums text-zinc-600">{formatTokens(item.totals.inputTokens)}</td>
                           <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle tabular-nums text-zinc-500">{formatTokens(item.totals.cacheReadTokens)}</td>
+                          {hasAnyBreakdownCache && (
+                            <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle tabular-nums" data-row-cache-hit-rate="">
+                              {rowCacheRateText ? (
+                                <HoverTooltip content={<CacheHitDetailTooltip stats={rowCacheStats} L={L}/>} hoverOnly>
+                                  <span className="font-medium text-emerald-700">{rowCacheRateText}</span>
+                                </HoverTooltip>
+                              ) : (
+                                <span className="text-zinc-400">—</span>
+                              )}
+                            </td>
+                          )}
                           <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle tabular-nums text-zinc-600">{formatTokens(item.totals.outputTokens)}</td>
                           <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle tabular-nums text-zinc-500">{item.totals.thoughtTokens > 0 ? formatTokens(item.totals.thoughtTokens) : '—'}</td>
                           <td className="whitespace-nowrap px-3 py-2.5 text-right align-middle tabular-nums text-zinc-700">{formatTps(item.totals.avgTps)}</td>

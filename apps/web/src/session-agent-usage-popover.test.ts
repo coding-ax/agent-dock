@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import type { AgentUsage, SessionUsageDetail } from './api';
 import { TooltipProvider } from './HoverTooltip';
 import { AgentQuotaView } from './AgentUsagePanel';
+import { I18nProvider } from './i18n';
 import { SessionAgentUsagePopover, SessionUsagePopoverBody } from './SessionAgentUsagePopover';
 
 const noop = () => undefined;
@@ -124,6 +125,9 @@ describe('顶栏 Agent「Token 用量 + 账号额度」聚合面板与设置额�
     expect(html).toContain('已累计压缩回收 42k tokens');
     expect(html).toContain('累计 Token');
     expect(html).toContain('97k');
+    expect(html).toContain('缓存命中率');
+    expect(html).toContain('40.0%');
+    expect(html).toContain('data-session-cache-hit-rate=""');
     expect(html).toContain('$0.3420');
     expect(html).toContain('51.8 t/s');
     // 第二层：账号额度（圆环展示已用比例）
@@ -174,5 +178,120 @@ describe('顶栏 Agent「Token 用量 + 账号额度」聚合面板与设置额�
     expect(html).toContain('97k');
     expect(html).toContain('<svg width="12" height="12"');
     expect(html).not.toContain('title="');
+  });
+
+  it('实时生成/等待/工具保持阶段均保持稳定占位、固定徽章宽高与单行说明，消除弹层上下左右跳动', () => {
+    const states = [
+      { tps: null, activeTool: false, phase: 'waiting' as const },
+      { tps: 41.8, activeTool: false, phase: 'streaming' as const },
+      { tps: 41.8, activeTool: true, phase: 'holding' as const },
+      { tps: 128.4, activeTool: false, phase: 'holding' as const }
+    ];
+
+    for (const liveTps of states) {
+      const html = renderWithProviders(
+        createElement(SessionUsagePopoverBody, {
+          agentId: 'antigravity',
+          agentName: 'Google Antigravity',
+          currentModel: 'gemini-4-neon',
+          context: { used: 112_000, size: 1_000_000, percentage: 11.2 },
+          liveTps,
+          quotaAgentId: 'antigravity',
+          onOpenDashboard: noop
+        })
+      );
+
+      // 标题行固定 h-5，实时速率徽章固定 h-5 与 min-w-[100px]，防止位数或状态切换引起高度/宽度抖动
+      expect(html).toContain('flex h-5 items-center justify-between');
+      expect(html).toContain('data-live-tps-badge=""');
+      expect(html).toContain('h-5 min-w-[100px]');
+      // 「本轮生成中」卡片在 waiting / streaming / holding 全程保持挂载，避免下方账号额度整体跳动
+      expect(html).toContain('data-session-tokens-card=""');
+      expect(html).toContain('本轮生成中');
+      // 底部说明固定单行 truncate + leading-4，避免工具态/流式态文案切换折行抖动
+      expect(html).toContain('data-live-tps-note=""');
+      expect(html).toContain('truncate text-[11px] leading-4');
+    }
+
+    // 顶栏触发器的实时速率同样预留固定最小宽度，防止右侧箭头与相邻按钮左右抖动
+    const triggerHtml = renderWithProviders(
+      createElement(SessionAgentUsagePopover, {
+        sessionId: 'ses_demo',
+        agentId: 'antigravity',
+        agentName: 'Google Antigravity',
+        currentModel: 'gemini-4-neon',
+        context: { used: 112_000, size: 1_000_000, percentage: 11.2 },
+        liveTps: { tps: 41.8, activeTool: false, phase: 'streaming' }
+      })
+    );
+    expect(triggerHtml).toContain('data-trigger-live-tps=""');
+    expect(triggerHtml).toContain('min-w-[82px]');
+    expect(triggerHtml).toContain('~41.8 t/s');
+  });
+
+  it('无缓存数据时不误显示 0% 且不占冗余行；包含式口径与英文 i18n 均正确渲染缓存命中率', () => {
+    const noCacheUsage: SessionUsageDetail = {
+      ...sampleSessionUsage,
+      totals: {
+        ...sampleSessionUsage.totals,
+        inputTokens: 12_000,
+        outputTokens: 3_000,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        thoughtTokens: 0,
+        totalTokens: 15_000
+      }
+    };
+    const noCacheHtml = renderWithProviders(
+      createElement(SessionUsagePopoverBody, {
+        agentId: 'cursor',
+        agentName: 'Cursor',
+        context: { used: 15_000, size: 200_000, percentage: 7.5 },
+        sessionUsage: noCacheUsage,
+        onOpenDashboard: noop
+      })
+    );
+    expect(noCacheHtml).not.toContain('data-session-cache-hit-rate=""');
+    expect(noCacheHtml).not.toContain('缓存命中率');
+
+    // 包含式口径（Codex JSONL：inputTokens=900 已含 cacheReadTokens=300 => 33.3%）+ 英文 i18n
+    const inclusiveUsage: SessionUsageDetail = {
+      ...sampleSessionUsage,
+      agentId: 'codex',
+      totals: {
+        ...sampleSessionUsage.totals,
+        inputTokens: 900,
+        outputTokens: 210,
+        cacheReadTokens: 300,
+        cacheWriteTokens: 0,
+        thoughtTokens: 60,
+        totalTokens: 1_110
+      }
+    };
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const enHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en-US' },
+        createElement(
+          QueryClientProvider,
+          { client },
+          createElement(
+            TooltipProvider,
+            null,
+            createElement(SessionUsagePopoverBody, {
+              agentId: 'codex',
+              agentName: 'Codex',
+              context: { used: 1_110, size: 200_000, percentage: 0.6 },
+              sessionUsage: inclusiveUsage,
+              onOpenDashboard: noop
+            })
+          )
+        )
+      )
+    );
+    expect(enHtml).toContain('data-session-cache-hit-rate=""');
+    expect(enHtml).toContain('Cache Hit Rate');
+    expect(enHtml).toContain('33.3%');
   });
 });

@@ -29,12 +29,14 @@ import {
   cardHasLarkMention,
   clearLarkMentionCacheForTest,
   formatLarkAtTag,
+  isLarkProgressCardState,
   LARK_CARD_MENTION_ELEMENT_ID,
   LARK_SESSION_INITIATOR_CHANNEL,
   normalizeLarkMentionOpenId,
   readLarkSessionInitiator,
   recordLarkSessionInitiator,
   resolveLarkMentionOpenId,
+  shouldMentionLarkCard,
   withLarkCardMention
 } from './mention.js';
 import {
@@ -369,18 +371,14 @@ describe('Lark AskUserQuestion Card 2.0 refined styling', () => {
     }) as any;
 
     expect(pendingEn.header.text_tag_list[0].text.content).toBe('Single-select');
-    expect(answeredEn.header.template).toBe('green');
-    expect(answeredEn.header.text_tag_list[0]).toEqual({
-      tag: 'text_tag',
-      text: { tag: 'plain_text', content: 'Answered' },
-      color: 'green'
-    });
-    expect(skippedEn.header.template).toBe('grey');
-    expect(skippedEn.header.text_tag_list[0]).toEqual({
-      tag: 'text_tag',
-      text: { tag: 'plain_text', content: 'Skipped' },
-      color: 'neutral'
-    });
+    expect(answeredEn.header).toBeUndefined();
+    const answeredStatusRow = answeredEn.body.elements.find((el: any) => el.element_id === 'card_status_header');
+    expect(answeredStatusRow?.columns[0].elements[0].content).toBe('**Release Target**');
+    expect(answeredStatusRow?.columns[1].elements[0].content).toBe("<text_tag color='green'>Answered</text_tag>");
+    expect(skippedEn.header).toBeUndefined();
+    const skippedStatusRow = skippedEn.body.elements.find((el: any) => el.element_id === 'card_status_header');
+    expect(skippedStatusRow?.columns[0].elements[0].content).toBe('**Optional Tuning**');
+    expect(skippedStatusRow?.columns[1].elements[0].content).toBe("<text_tag color='neutral'>Skipped</text_tag>");
     expect(collectButtons(answeredEn.body)).toHaveLength(0);
     expect(collectButtons(skippedEn.body)).toHaveLength(0);
 
@@ -453,6 +451,28 @@ describe('Lark @mention normalization, idempotency, and streaming stability', ()
     const noMention = buildLarkCard({ state: 'completed', taskId: 't2', taskName: '测试', markdown: 'done', mentionOpenId: 'cli_bot_app' });
     expect(countAtTags(noMention)).toBe(0);
     expect(JSON.stringify(noMention)).not.toContain('<at');
+  });
+
+  it('gates @mention on progress states by mentionOnProgressCard while always mentioning terminal & confirmation cards', () => {
+    expect(isLarkProgressCardState('queued')).toBe(true);
+    expect(isLarkProgressCardState('running')).toBe(true);
+    expect(isLarkProgressCardState('completed')).toBe(false);
+    expect(isLarkProgressCardState('failed')).toBe(false);
+    expect(isLarkProgressCardState('interrupted')).toBe(false);
+    expect(isLarkProgressCardState('steered')).toBe(false);
+
+    // 默认（false / undefined）：过程态不 @，终态或需确认才 @
+    expect(shouldMentionLarkCard({ state: 'queued' })).toBe(false);
+    expect(shouldMentionLarkCard({ state: 'running', mentionOnProgressCard: false })).toBe(false);
+    expect(shouldMentionLarkCard({ state: 'running', mentionOnProgressCard: false, needsConfirmation: true })).toBe(true);
+    for (const terminal of ['completed', 'failed', 'interrupted', 'steered'] as const) {
+      expect(shouldMentionLarkCard({ state: terminal, mentionOnProgressCard: false })).toBe(true);
+    }
+
+    // 开启 mentionOnProgressCard: true：过程态与终态均 @
+    for (const state of ['queued', 'running', 'completed', 'failed', 'interrupted', 'steered'] as const) {
+      expect(shouldMentionLarkCard({ state, mentionOnProgressCard: true })).toBe(true);
+    }
   });
 });
 
@@ -672,8 +692,10 @@ describe('Lark-initiated turn end-to-end @initiator propagation', () => {
     }, botConfig);
     await vi.waitFor(() => expect(interactiveCards).toHaveLength(1));
 
+    // 默认关闭 mentionOnProgressCard：过程卡（running）不 @，终态结果卡与 AskUserQuestion 卡才 @ou_alice
     expect(sentCards[0]?.state).toBe('running');
-    expect(sentCards[0]?.mentionOpenId).toBe('ou_alice');
+    expect(sentCards[0]?.mentionOpenId).toBeUndefined();
+    expect(updatedCards.at(-1)?.state).toBe('completed');
     expect(updatedCards.at(-1)?.mentionOpenId).toBe('ou_alice');
     expect(interactiveCards[0]?.mentionOpenId).toBe('ou_alice');
     expect(JSON.stringify(interactiveCards[0]?.card)).toContain('<at id=ou_alice></at>');
@@ -708,7 +730,10 @@ describe('Lark-initiated turn end-to-end @initiator propagation', () => {
     }, botConfig);
     await vi.waitFor(() => expect(interactiveCards).toHaveLength(2));
 
-    expect(sentCards.at(-1)?.mentionOpenId).toBe('ou_bob');
+    // 默认关闭 mentionOnProgressCard：过程卡不 @，终态结果卡与 ConfirmAction 卡精确切换为 @ou_bob
+    expect(sentCards.at(-1)?.state).toBe('running');
+    expect(sentCards.at(-1)?.mentionOpenId).toBeUndefined();
+    expect(updatedCards.at(-1)?.state).toBe('completed');
     expect(updatedCards.at(-1)?.mentionOpenId).toBe('ou_bob');
     expect(interactiveCards).toHaveLength(2);
     expect(interactiveCards[1]?.mentionOpenId).toBe('ou_bob');
@@ -773,7 +798,7 @@ describe('Lark-initiated turn end-to-end @initiator propagation', () => {
     expect(reconcileUpdates[0]?.mentionOpenId).toBe('ou_alice');
     reconcileCoordinator.stop();
 
-    // 机器人发消息（senderType=app 且 senderOpenId=cli_*）：绝不把 cli_* 注入为 @mention，而是回落到最近人类发起人 ou_bob
+    // 机器人发消息（senderType=app 且 senderOpenId=cli_*）：过程卡不 @，终态卡绝不注入 cli_*，而是回落到最近人类发起人 ou_bob
     await coordinator.handle({
       messageId: 'om_msg_from_bot',
       chatId: 'oc_group_1',
@@ -784,9 +809,161 @@ describe('Lark-initiated turn end-to-end @initiator propagation', () => {
       senderType: 'app',
       mentions: [{ key: '@_user_1', name: '测试小猫', openId: 'ou_bot_self' }]
     }, botConfig);
-    await new Promise(resolve => setTimeout(resolve, 60));
-    expect(sentCards.at(-1)?.mentionOpenId).toBe('ou_bob');
-    expect(sentCards.at(-1)?.mentionOpenId).not.toBe('cli_peer_bot_xyz');
+    await vi.waitFor(() => expect(updatedCards.filter(c => c.state === 'completed')).toHaveLength(3));
+    expect(sentCards.at(-1)?.state).toBe('running');
+    expect(sentCards.at(-1)?.mentionOpenId).toBeUndefined();
+    expect(updatedCards.at(-1)?.state).toBe('completed');
+    expect(updatedCards.at(-1)?.mentionOpenId).toBe('ou_bob');
+    expect(updatedCards.at(-1)?.mentionOpenId).not.toBe('cli_peer_bot_xyz');
+
+    coordinator.stop();
+  });
+
+  it('mentions user on progress cards when mentionOnProgressCard is true, and always mentions pending permission confirmation cards even when false', async () => {
+    const tracker = new LarkTurnTracker();
+    const mappings = createMemoryCardMappings();
+    const sentCards: Array<Record<string, unknown>> = [];
+    const updatedCards: Array<Record<string, unknown>> = [];
+
+    const service = {
+      getUserName: vi.fn(async (id: string) => id),
+      addReaction: vi.fn(async () => ({ reactionId: 'r1' })),
+      deleteReaction: vi.fn(async () => {}),
+      send: vi.fn(async (input: any) => {
+        sentCards.push(input);
+        return { messageId: `om_prog_${sentCards.length}` };
+      }),
+      reply: vi.fn(async (input: any) => {
+        sentCards.push(input);
+        return { messageId: `om_prog_${sentCards.length}` };
+      }),
+      update: vi.fn(async (input: any) => {
+        updatedCards.push(input);
+      }),
+      sendInteractiveCard: vi.fn(async () => ({ messageId: 'om_inter_1' })),
+      replyInteractiveCard: vi.fn(async () => ({ messageId: 'om_inter_1' })),
+      updateInteractiveCard: vi.fn(async () => {})
+    } as unknown as LarkCardService;
+
+    let subscribed: ((event: AgentEvent) => void) | undefined;
+    const session: Session = {
+      id: 'ses_lark_prog_1',
+      agentId: 'codex',
+      title: 'Progress Mention Test',
+      cwd: '/tmp',
+      state: 'idle',
+      permissionMode: 'default',
+      source: 'lark',
+      sourceId: 'cli_test_bot_1:oc_group_prog:chat',
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+
+    let mode: 'normal' | 'permission' = 'normal';
+    let turnIndex = 0;
+    const runtime: LarkRuntime = {
+      start: vi.fn(async () => session),
+      getSession: vi.fn(async () => session),
+      send: vi.fn(async () => {}),
+      resolvePermission: vi.fn(async () => {}),
+      dispatch: vi.fn(async () => {
+        turnIndex += 1;
+        const runtimeTaskId = `rt_prog_${turnIndex}`;
+        const currentMode = mode;
+        queueMicrotask(() => {
+          subscribed?.({ id: `ev_r_${turnIndex}`, sessionId: session.id, sequence: turnIndex * 10 + 1, type: 'task', timestamp: new Date().toISOString(), data: { task: { id: runtimeTaskId, status: 'running' } } });
+          if (currentMode === 'permission') {
+            subscribed?.({
+              id: `ev_perm_${turnIndex}`,
+              sessionId: session.id,
+              sequence: turnIndex * 10 + 2,
+              type: 'permission_request',
+              timestamp: new Date().toISOString(),
+              data: { id: 'perm_1', source: 'herder_blocked', status: 'pending', title: '确认执行命令', tool: 'Bash', command: 'rm -rf /tmp/demo' }
+            });
+          } else {
+            subscribed?.({ id: `ev_t_${turnIndex}`, sessionId: session.id, sequence: turnIndex * 10 + 2, type: 'text', timestamp: new Date().toISOString(), data: { role: 'assistant', text: '处理完成' } });
+            subscribed?.({ id: `ev_d_${turnIndex}`, sessionId: session.id, sequence: turnIndex * 10 + 3, type: 'task', timestamp: new Date().toISOString(), data: { task: { id: runtimeTaskId, status: 'completed' } } });
+          }
+        });
+        return { id: runtimeTaskId, status: 'running' };
+      }),
+      interrupt: vi.fn(async () => {}),
+      subscribe: vi.fn((_sid, listener) => {
+        subscribed = listener;
+        return () => { subscribed = undefined; };
+      })
+    };
+
+    const coordinator = new LarkMessageCoordinator(
+      runtime,
+      service,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      () => 0,
+      'ou_bot_self',
+      undefined,
+      mappings,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      tracker,
+      10
+    );
+
+    // 1. 开启 mentionOnProgressCard: true -> 过程卡与终态卡都 @ou_alice
+    mode = 'normal';
+    await coordinator.handle({
+      messageId: 'om_msg_on',
+      chatId: 'oc_group_prog',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 帮我查状态' }),
+      senderOpenId: 'ou_alice',
+      senderType: 'user',
+      mentions: [{ key: '@_user_1', name: '测试小猫', openId: 'ou_bot_self' }]
+    }, makeBotConfig({ mentionOnProgressCard: true }));
+    await vi.waitFor(() => expect(updatedCards.some(c => c.state === 'completed')).toBe(true));
+
+    expect(sentCards[0]?.state).toBe('running');
+    expect(sentCards[0]?.mentionOpenId).toBe('ou_alice');
+    const runningUpdatesOn = updatedCards.filter(c => c.state === 'running');
+    for (const frame of runningUpdatesOn) {
+      expect(frame.mentionOpenId).toBe('ou_alice');
+    }
+    expect(updatedCards.at(-1)?.state).toBe('completed');
+    expect(updatedCards.at(-1)?.mentionOpenId).toBe('ou_alice');
+
+    // 2. 默认关闭 mentionOnProgressCard: false，但运行中遇到 herder_blocked 待确认卡 -> 必须 @ou_bob 提醒确认
+    mode = 'permission';
+    const beforeSent = sentCards.length;
+    const beforeUpdates = updatedCards.length;
+    await coordinator.handle({
+      messageId: 'om_msg_perm',
+      chatId: 'oc_group_prog',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '@_user_1 执行高危命令' }),
+      senderOpenId: 'ou_bob',
+      senderType: 'user',
+      mentions: [{ key: '@_user_1', name: '测试小猫', openId: 'ou_bot_self' }]
+    }, makeBotConfig({ mentionOnProgressCard: false }));
+    await vi.waitFor(() => {
+      const permUpdate = updatedCards.slice(beforeUpdates).find(card =>
+        Array.isArray(card.elements) && card.elements.some((el: any) => el?.element_id === 'herder_blocked_notice')
+      );
+      expect(permUpdate).toBeDefined();
+    });
+
+    // 初始纯 running 过程卡不 @
+    expect(sentCards[beforeSent]?.state).toBe('running');
+    expect(sentCards[beforeSent]?.mentionOpenId).toBeUndefined();
+    // 出现待确认权限拦截通知的 running 卡片必须 @ou_bob
+    const permUpdate = updatedCards.slice(beforeUpdates).find(card =>
+      Array.isArray(card.elements) && card.elements.some((el: any) => el?.element_id === 'herder_blocked_notice')
+    );
+    expect(permUpdate?.state).toBe('running');
+    expect(permUpdate?.mentionOpenId).toBe('ou_bob');
 
     coordinator.stop();
   });
@@ -886,6 +1063,135 @@ describe('Non-Lark synced turn @mention resolution (LarkTurnSyncService)', () =>
     } finally {
       repos.close();
     }
+  });
+
+  it('respects mentionOnProgressCard for streaming frames in LarkTurnSyncService (off by default, on when enabled)', async () => {
+    const runScenario = async (mentionOnProgressCard: boolean) => {
+      vi.useFakeTimers();
+      const repos = createRepositories(':memory:');
+      try {
+        const botConfig = makeBotConfig({ pushIntervalMs: 500, mentionOnProgressCard });
+        await repos.config.set('lark.bots', JSON.stringify([botConfig]));
+        await repos.channelMappings.save({
+          id: `lark-handover:${botConfig.appId}:oc_handover_stream`,
+          channel: `lark-handover:${botConfig.appId}`,
+          externalId: 'oc_handover_stream',
+          sessionId: 'ses_web_stream',
+          extra: JSON.stringify({
+            appId: botConfig.appId,
+            chatId: 'oc_handover_stream',
+            sessionId: 'ses_web_stream',
+            name: '流式同步测试群',
+            ownerOpenId: 'ou_owner_stream',
+            memberOpenIds: ['ou_owner_stream']
+          }),
+          createdAt: new Date().toISOString()
+        });
+
+        const sentCards: Array<Record<string, unknown>> = [];
+        const updatedCards: Array<Record<string, unknown>> = [];
+        let subscribed: ((event: AgentEvent) => void) | undefined;
+        const session: Session = {
+          id: 'ses_web_stream',
+          agentId: 'codex',
+          title: 'Web Stream Session',
+          cwd: '/tmp',
+          state: 'thinking',
+          permissionMode: 'default',
+          source: 'web',
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString()
+        };
+
+        const syncService = new LarkTurnSyncService({
+          runtime: {
+            getSession: async id => (id === session.id ? session : undefined),
+            subscribe: (_sid, listener) => {
+              subscribed = listener;
+              return () => { subscribed = undefined; };
+            },
+            onTurnEvent: () => () => {}
+          },
+          configRepository: repos.config,
+          cardMappings: repos.channelMappings,
+          turnTracker: new LarkTurnTracker(),
+          resolveService: async () => ({
+            send: async input => {
+              sentCards.push(input as unknown as Record<string, unknown>);
+              return { messageId: `om_sync_s_${sentCards.length}` };
+            },
+            update: async input => {
+              updatedCards.push(input as unknown as Record<string, unknown>);
+            },
+            sendText: async () => ({ messageId: 'om_txt' })
+          }),
+          nowMs: () => Date.now(),
+          log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+        });
+
+        await syncService.handleTurnStart({
+          sessionId: session.id,
+          taskId: 'task_stream_1',
+          prompt: '运行检查',
+          agentId: 'codex',
+          taskOrigin: 'web',
+          timestamp: new Date().toISOString()
+        });
+
+        subscribed?.({
+          id: 'ev_step_1',
+          sessionId: session.id,
+          sequence: 1,
+          type: 'thinking',
+          timestamp: new Date().toISOString(),
+          data: { text: '正在检查中...' }
+        });
+
+        await vi.advanceTimersByTimeAsync(550);
+        await syncService.flushPending();
+        expect(sentCards).toHaveLength(1);
+
+        // 验证即使默认过程卡不 @，持久化记录依然保留 mention_open_id 供重启对账终态补刷使用
+        const syncRows = await repos.channelMappings.list(`lark-sync-card:${botConfig.appId}`);
+        expect(syncRows).toHaveLength(1);
+        expect(JSON.parse(syncRows[0]!.extra ?? '{}')).toMatchObject({
+          mention_open_id: 'ou_owner_stream',
+          state: 'running'
+        });
+
+        await syncService.handleTurnEvent({
+          id: 'te_done',
+          kind: 'completed',
+          sessionId: session.id,
+          sessionTitle: session.title,
+          sessionSource: 'web',
+          agentId: 'codex',
+          taskId: 'task_stream_1',
+          taskOrigin: 'web',
+          durationMs: 1_500,
+          summary: '检查已全部通过',
+          timestamp: new Date().toISOString()
+        });
+
+        await syncService.close();
+        return { sentCards, updatedCards };
+      } finally {
+        vi.useRealTimers();
+        repos.close();
+      }
+    };
+
+    const whenOff = await runScenario(false);
+    expect(whenOff.sentCards[0]?.state).toBe('running');
+    expect(whenOff.sentCards[0]?.mentionOpenId).toBeUndefined();
+    expect(whenOff.updatedCards.at(-1)?.state).toBe('completed');
+    expect(whenOff.updatedCards.at(-1)?.mentionOpenId).toBe('ou_owner_stream');
+
+    const whenOn = await runScenario(true);
+    expect(whenOn.sentCards[0]?.state).toBe('running');
+    expect(whenOn.sentCards[0]?.mentionOpenId).toBe('ou_owner_stream');
+    expect(whenOn.updatedCards.at(-1)?.state).toBe('completed');
+    expect(whenOn.updatedCards.at(-1)?.mentionOpenId).toBe('ou_owner_stream');
   });
 });
 

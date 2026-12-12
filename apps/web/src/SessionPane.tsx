@@ -1,10 +1,11 @@
 import { ExitGate } from './ExitGate';
-import { PanelRight, AlarmClock, ArrowDown, BookOpen, Bot, ExternalLink, FileDown, Menu, MessageSquare, PawPrint, Puzzle, Search, SlidersHorizontal, StickyNote, Sunset, Archive, Unlink, X, RefreshCw, RotateCcw, ScrollText, MoreHorizontal, Terminal } from 'lucide-react';
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { PanelRight, AlarmClock, ArrowDown, BookOpen, Bot, Check, ExternalLink, FileDown, ImageDown, ListChecks, Menu, MessageSquare, PawPrint, Puzzle, Search, SlidersHorizontal, StickyNote, Sunset, Archive, Unlink, X, RefreshCw, RotateCcw, ScrollText, MoreHorizontal, Terminal } from 'lucide-react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useDebounce } from 'ahooks';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
+  BUILTIN_RICH_BLOCKS_PLUGIN_ID,
   classifyHerderBlockedKind,
   defaultOutputPluginRegistry,
   isAskUserQuestionSkipped,
@@ -82,6 +83,21 @@ import { normalizeQuotedText } from './selection-quote';
 import { getSessionStarterPrompts } from './prompt-templates';
 import { evaluateHerderAutoTakeover, herderAutoTakeoverState, isDesktopViewport } from './herder-blocked-ux';
 import { useBi, useLocale, useT } from './i18n';
+import {
+  collectSelectableTraceItems,
+  computeDefaultSelectionForTurn,
+  isExportableSection,
+  resolveAnchorTurnIdFromSelection,
+  sectionSelectionId,
+  selectOnlyMessageIds,
+  toggleSelectionId,
+  toggleTurnSelection,
+  turnHasExportableContent,
+  type TraceDetailLevel,
+  type TraceImageScope
+} from './trace-image-export-model';
+
+const TraceImageExportDialog = lazy(() => import('./TraceImageExportDialog'));
 
 /** 主会话输入框的占位：单独成组件，小猫改名时只重渲染这一小块，不拖着整条时间线。 */
 function CompanionPlaceholder() {
@@ -430,7 +446,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     if (turnUsageEvents > 0) void qc.invalidateQueries({ queryKey: ['session-usage', session.id] });
   }, [qc, session.id, turnUsageEvents]);
   const sessionBusy = busyStates.has(session.state);
-  const liveTpsTick = useElapsedNow(sessionBusy, 500);
+  const liveTpsTick = useElapsedNow(sessionBusy, 1_000);
   const liveStreamTps = useMemo(() => computeLiveStreamTps(events.data, liveTpsTick, sessionBusy), [events.data, liveTpsTick, sessionBusy]);
   const latestEventTps = useMemo(() => latestTurnUsageEventTps(events.data), [events.data]);
   const effectiveSessionUsage = useMemo(() => {
@@ -881,6 +897,30 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       qc.setQueryData(agentModelsQueryKey(variables.agentId, variables.currentModel, session.sshHost, effectiveEngine), result);
     },
     onError: error => setActionError(error.message)
+  });
+  const saveExtraModel = useMutation({
+    mutationFn: (modelId: string) => api.addAgentExtraModel(session.agentId, modelId),
+    onSuccess: (updatedAgent, modelId) => {
+      if (!session.sshHost) clearCachedAgentModels(updatedAgent.id);
+      qc.setQueryData(agentModelsQueryKey(session.agentId, session.model, session.sshHost, effectiveEngine), (current: AgentModelsResult | undefined) => {
+        if (!current || current.models.some(item => item.id === modelId)) return current;
+        return { ...current, models: [...current.models, { id: modelId, name: modelId }] };
+      });
+      void qc.invalidateQueries({ queryKey: ['agents'] });
+      void qc.invalidateQueries({ queryKey: ['agents-admin'] });
+      void qc.invalidateQueries({ queryKey: ['agent-models', updatedAgent.id] });
+      syncToastRef.current.show(
+        L(`已将「${modelId}」加入 ${updatedAgent.name} 的额外模型`, `Saved "${modelId}" to ${updatedAgent.name} Extra Models`),
+        'success'
+      );
+    },
+    onError: error => {
+      const message = error instanceof Error ? error.message : String(error);
+      syncToastRef.current.show(
+        L(`保存额外模型失败：${message}`, `Failed to save extra model: ${message}`),
+        'error'
+      );
+    }
   });
   const refreshModelsRef = useRef(refreshModels);
   refreshModelsRef.current = refreshModels;
@@ -1495,8 +1535,112 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     maxChars: 20
   }), [buildSessionAiContext]);
 
+  // 分享图导出与时间线多选模式状态（切换会话时自动复位）
+  const [shareSelectMode, setShareSelectMode] = useState(false);
+  const [selectedShareIds, setSelectedShareIds] = useState<Set<string>>(() => new Set());
+  const [imageExportState, setImageExportState] = useState<{
+    scope: TraceImageScope;
+    anchorTurnId?: string;
+    anchorItemId?: string;
+    initialSelectedIds?: string[];
+    initialTraceDetail?: TraceDetailLevel;
+  } | null>(null);
+
+  useEffect(() => {
+    setShareSelectMode(false);
+    setSelectedShareIds(new Set());
+    setImageExportState(null);
+  }, [session.id]);
+
+  useEffect(() => {
+    if (!shareSelectMode || imageExportState) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !searchOpen) {
+        event.preventDefault();
+        setShareSelectMode(false);
+        setSelectedShareIds(new Set());
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [shareSelectMode, imageExportState, searchOpen]);
+
+  const selectableShareItems = useMemo(
+    () => collectSelectableTraceItems(timelineTurns, { sentPromptByTaskId, assistantLabel: outputLabel, locale }),
+    [timelineTurns, sentPromptByTaskId, outputLabel, locale]
+  );
+
+  const selectableShareItemsByTurn = useMemo(() => {
+    const map = new Map<string, typeof selectableShareItems>();
+    for (const item of selectableShareItems) {
+      const list = map.get(item.turnId);
+      if (list) list.push(item);
+      else map.set(item.turnId, [item]);
+    }
+    return map;
+  }, [selectableShareItems]);
+
+  const hasSelectableTraces = useMemo(
+    () => selectableShareItems.some(item => !item.isMessage),
+    [selectableShareItems]
+  );
+
+  const exportableTurnCount = selectableShareItemsByTurn.size;
+
+  const selectedShareCounts = useMemo(() => {
+    let messages = 0;
+    let traces = 0;
+    for (const item of selectableShareItems) {
+      if (!selectedShareIds.has(item.id)) continue;
+      if (item.isMessage) messages += 1;
+      else traces += 1;
+    }
+    return { total: messages + traces, messages, traces };
+  }, [selectableShareItems, selectedShareIds]);
+
+  const openShareImageStudio = useCallback((options: {
+    scope: TraceImageScope;
+    anchorTurnId?: string;
+    anchorItemId?: string;
+    initialSelectedIds?: string[];
+    initialTraceDetail?: TraceDetailLevel;
+  }) => {
+    setShareSelectMode(false);
+    setImageExportState(options);
+  }, []);
+
+  const enterShareSelectMode = useCallback((initialIds?: readonly string[]) => {
+    setSelectedShareIds(initialIds && initialIds.length > 0 ? new Set(initialIds) : new Set());
+    setImageExportState(null);
+    setShareSelectMode(true);
+  }, []);
+
+  const selectLatestShareTurn = useCallback(() => {
+    const latestTurn = [...timelineTurns].reverse().find(turnHasExportableContent);
+    if (!latestTurn) return;
+    const defaults = computeDefaultSelectionForTurn(timelineTurns, latestTurn.turnId, 'with_prompt', false);
+    setSelectedShareIds(new Set(defaults));
+  }, [timelineTurns]);
+
+  const exitShareSelectMode = useCallback(() => {
+    setShareSelectMode(false);
+    setSelectedShareIds(new Set());
+  }, []);
+
+  const handleOpenMultiSelectExport = useCallback(() => {
+    const ids = [...selectedShareIds];
+    if (ids.length === 0) return;
+    const hasActivity = selectableShareItems.some(item => item.kind === 'activity' && selectedShareIds.has(item.id));
+    openShareImageStudio({
+      scope: 'multiple',
+      anchorTurnId: resolveAnchorTurnIdFromSelection(timelineTurns, selectedShareIds),
+      initialSelectedIds: ids,
+      initialTraceDetail: hasActivity ? 'compact' : 'messages_only'
+    });
+  }, [selectedShareIds, selectableShareItems, timelineTurns, openShareImageStudio]);
+
   // ⋯ 菜单：统一收纳当前会话级操作（交互插件、定时任务、系统提示词、飞书托管、同步、归档等），
-  // 顶栏只保留搜索、副屏与「更多」，零重复、高呼吸感。
+  // 顶栏只保留搜索、导出对话图片、副屏与「更多」，零重复、高呼吸感。
   const enabledPluginsCount = enabledOutputPluginIds.size;
   const totalPluginsCount = composerOutputPlugins.length;
   const hasPluginOverrides = composerOutputPlugins.some(item => item.override !== null);
@@ -1538,6 +1682,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         onSelect: () => openAppDialog('schedule', { sessionId: session.id })
       } satisfies SessionMenuItem] : []),
       ...(session.systemPrompt ? [{ id: 'system-prompt', label: L("查看系统提示词", "View System Prompt"), icon: <BookOpen size={16}/>, onSelect: () => openAppDialog('system-prompt', { sessionId: session.id }) } satisfies SessionMenuItem] : []),
+      { id: 'export-image', label: shareSelectMode ? L("退出图片选择", "Exit Image Selection") : L("导出对话图片", "Export as Image"), icon: <ImageDown size={16}/>, disabled: selectableShareItems.length === 0, onSelect: () => { if (shareSelectMode) exitShareSelectMode(); else enterShareSelectMode(); } },
       { id: 'export-trace', label: L("导出 Trace", "Export Trace"), icon: <FileDown size={16}/>, onSelect: () => openAppDialog('export-trace', { sessionId: session.id }) },
       ...(secondary && onOpenRawLog ? [{ id: 'raw-log', label: L("原始日志", "Raw Logs"), icon: <ScrollText size={16}/>, onSelect: () => onOpenRawLog(session.id) } satisfies SessionMenuItem] : [])
     ] },
@@ -1843,6 +1988,15 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             </IconButton>
           )}
           <IconButton label={L(`搜索对话内容（${shortcutLabel('f')}）`, `Search conversation (${shortcutLabel('f')})`)} active={searchOpen} onClick={() => { if (searchOpen) closeTimelineSearch(); else openTimelineSearch(); }}><Search size={15}/></IconButton>
+          <IconButton
+            testId="session-export-image-btn"
+            label={shareSelectMode ? L("退出图片选择", "Exit Image Selection") : L("导出对话图片", "Export as Image")}
+            disabled={selectableShareItems.length === 0}
+            active={shareSelectMode || Boolean(imageExportState)}
+            onClick={() => { if (shareSelectMode) exitShareSelectMode(); else enterShareSelectMode(); }}
+          >
+            <ImageDown size={15}/>
+          </IconButton>
           {!secondary && onTogglePane && <PaneToggleButton open={Boolean(paneOpen)} onToggle={onTogglePane}/>}
           {isMain
             ? <MainSessionMoreMenu regularGroups={regularMenuGroups} dangerGroups={dangerMenuGroups} baseIndicator={baseMenuIndicator} baseTooltip={baseMenuTooltip}/>
@@ -1852,7 +2006,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       {actionError && <div className="flex items-center border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700"><span className="min-w-0 truncate">{actionError}</span><button className="ml-2 shrink-0" onClick={() => setActionError(undefined)} aria-label={L("关闭错误提示", "Dismiss error")}><X size={13}/></button></div>}
       <div className="flex min-h-0 flex-1">
         <div className="flex min-w-0 flex-1 flex-col">
-      <div className="relative min-h-0 flex-1"><div ref={timelineScroll.containerRef} onScroll={timelineScroll.onScroll} onClickCapture={event => { if (event.target instanceof Element && event.target.closest('[data-timeline-disclosure]')) timelineScroll.pauseFollowing(); }} className="absolute inset-0 overscroll-contain overflow-y-auto [overflow-anchor:none]"><div ref={timelineScroll.contentRef} data-enter-static={enteredWhileEventsLoading ? '' : undefined} className={`${enteredWhileEventsLoading ? '' : 'ui-timeline-fade'} mx-auto w-full max-w-[760px] px-4 py-6 sm:px-6 sm:py-8 ${!events.isPending && !timeline.length ? 'flex min-h-full flex-col justify-center' : ''}`}>
+      <div className="relative min-h-0 flex-1"><div ref={timelineScroll.containerRef} onScroll={timelineScroll.onScroll} onClickCapture={event => { if (event.target instanceof Element && event.target.closest('[data-timeline-disclosure]')) timelineScroll.pauseFollowing(); }} className="absolute inset-0 overscroll-contain overflow-y-auto [overflow-anchor:none]"><div ref={timelineScroll.contentRef} data-enter-static={enteredWhileEventsLoading ? '' : undefined} className={`${enteredWhileEventsLoading ? '' : 'ui-timeline-fade'} mx-auto w-full max-w-[760px] px-4 py-6 sm:px-6 sm:py-8 ${shareSelectMode ? 'pb-24 sm:pb-24' : ''} ${!events.isPending && !timeline.length ? 'flex min-h-full flex-col justify-center' : ''}`}>
         {shouldShowTimelineSkeleton(events.isPending, timeline.length) ?<div className="space-y-5"><div className="h-4 w-3/4 ui-skeleton rounded bg-zinc-200"/><div className="h-4 w-1/2 ui-skeleton rounded bg-zinc-200"/><div className="h-20 ui-skeleton rounded-xl bg-zinc-100"/></div> : (timeline.length || visibleRecoveryCards.length > 0) ? <>{session.systemPrompt?.trim() && <div data-search-item-key={SYSTEM_PROMPT_SEARCH_KEY} data-search-active={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'true' : undefined} className={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'ui-search-active-item' : undefined}><SystemPromptBubble prompt={session.systemPrompt.trim()} forceOpen={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY}/></div>}{(() => {
           const matchedRecoveryIds = new Set<string>();
           const renderRecoveryCard = (rec: TaskRecoveryRecord) => (
@@ -1887,47 +2041,171 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               const turnPaperRef = extractTurnPaperRef(turnUserText) ?? extractTurnPaperRef(turnSentPrompt);
               const turnRecoveries = visibleRecoveryCards.filter(rec => turnTaskIds.has(rec.interruptedTaskId));
               for (const rec of turnRecoveries) matchedRecoveryIds.add(rec.id);
+
+              const turnSelectableItems = selectableShareItemsByTurn.get(turn.turnId) ?? [];
+              const turnExportable = turnSelectableItems.length > 0;
+              const turnAllSelected = turnExportable && turnSelectableItems.every(item => selectedShareIds.has(item.id));
+              const turnSelectedCount = turnExportable
+                ? turnSelectableItems.filter(item => selectedShareIds.has(item.id)).length
+                : 0;
+
+              const turnHoverActions = !shareSelectMode && turnExportable ? (
+                <HoverTooltip content={L('选择此轮导出图片', 'Select to export as image')}>
+                  <button
+                    type="button"
+                    data-testid={`turn-select-export-btn-${turn.turnId}`}
+                    aria-label={L('选择此轮导出图片', 'Select to export as image')}
+                    onClick={() => enterShareSelectMode(
+                      computeDefaultSelectionForTurn(timelineTurns, turn.turnId, 'with_prompt', false)
+                    )}
+                    className="grid h-5 w-5 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
+                  >
+                    <ImageDown size={12.5}/>
+                  </button>
+                </HoverTooltip>
+              ) : undefined;
+
+              const renderSelectableSection = (
+                sectionId: string,
+                exportable: boolean,
+                content: ReactNode,
+                checkboxAlignClass = 'mt-1.5',
+                centerCheckbox = false
+              ) => {
+                if (!shareSelectMode || !exportable) return content;
+                const checked = selectedShareIds.has(sectionId);
+                const dimmed = selectedShareCounts.total > 0 && !checked;
+                return (
+                  <div
+                    data-testid={`timeline-selectable-row-${sectionId}`}
+                    data-selected={checked ? 'true' : 'false'}
+                    onClick={event => {
+                      if (event.target instanceof Element && event.target.closest('button, a, input, textarea, summary, [data-timeline-disclosure]')) {
+                        return;
+                      }
+                      if (window.getSelection()?.toString()) return;
+                      setSelectedShareIds(prev => toggleSelectionId(prev, sectionId));
+                    }}
+                    className={`group/select relative my-0.5 -mx-3 flex cursor-pointer ${centerCheckbox ? 'items-center' : 'items-start'} gap-3 rounded-xl px-3 py-1.5 transition-[background-color,opacity] duration-150 ${
+                      checked
+                        ? 'bg-zinc-900/[0.028] hover:bg-zinc-900/[0.045]'
+                        : dimmed
+                          ? 'opacity-55 hover:bg-zinc-900/[0.02] hover:opacity-95'
+                          : 'hover:bg-zinc-900/[0.025]'
+                    }`}
+                  >
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={checked}
+                      aria-label={checked ? L('取消勾选此项', 'Deselect item') : L('勾选此项加入图片导出', 'Select item to export as image')}
+                      data-testid={`timeline-select-checkbox-${sectionId}`}
+                      onClick={event => {
+                        event.stopPropagation();
+                        setSelectedShareIds(prev => toggleSelectionId(prev, sectionId));
+                      }}
+                      className={`${centerCheckbox ? '' : checkboxAlignClass} grid h-[18px] w-[18px] shrink-0 place-items-center rounded-full border-[1.5px] transition-all duration-150 ${
+                        checked
+                          ? 'border-accent bg-accent text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.14)]'
+                          : 'border-zinc-300 bg-[rgb(var(--bg))] text-transparent group-hover/select:border-zinc-500'
+                      }`}
+                    >
+                      <Check size={10.5} strokeWidth={3}/>
+                    </button>
+                    <div className="min-w-0 flex-1">{content}</div>
+                  </div>
+                );
+              };
+
               return <div key={turn.turnId}>
-                <TimelineTurn turnId={turn.turnId} time={time}>
+                {shareSelectMode && turnSelectableItems.length > 1 && (
+                  <div className="mb-1 -mx-3 mt-1 flex items-center gap-2.5 px-3">
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={turnAllSelected}
+                      data-testid={`timeline-select-turn-${turn.turnId}`}
+                      onClick={() => setSelectedShareIds(prev => toggleTurnSelection(prev, turnSelectableItems))}
+                      className={`inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                        turnAllSelected
+                          ? 'bg-zinc-900/[0.055] text-zinc-700 hover:bg-zinc-900/[0.09]'
+                          : turnSelectedCount > 0
+                            ? 'bg-zinc-100/80 text-zinc-600 hover:bg-zinc-200/70'
+                            : 'text-zinc-400 hover:bg-zinc-100/80 hover:text-zinc-700'
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`grid h-3.5 w-3.5 place-items-center rounded-full border transition-colors ${
+                          turnAllSelected
+                            ? 'border-accent bg-accent text-accent-fg'
+                            : turnSelectedCount > 0
+                              ? 'border-accent/60 bg-accent/15 text-accent'
+                              : 'border-zinc-300 bg-[rgb(var(--bg))] text-transparent'
+                        }`}
+                      >
+                        <Check size={9} strokeWidth={3}/>
+                      </span>
+                      <span className="tabular-nums">
+                        {turnAllSelected
+                          ? L(`已选本轮 (${turnSelectedCount}/${turnSelectableItems.length})`, `Turn selected (${turnSelectedCount}/${turnSelectableItems.length})`)
+                          : turnSelectedCount > 0
+                            ? L(`本轮已选 ${turnSelectedCount}/${turnSelectableItems.length}`, `${turnSelectedCount}/${turnSelectableItems.length} in turn`)
+                            : L('选择本轮', 'Select turn')}
+                      </span>
+                    </button>
+                    <span aria-hidden="true" className="h-px flex-1 bg-zinc-200/60"/>
+                  </div>
+                )}
+                <TimelineTurn turnId={turn.turnId} time={time} actions={turnHoverActions}>
                   {turn.sections.map(section => {
+                    const selectionId = sectionSelectionId(section);
+                    const exportable = isExportableSection(section);
                     if (section.kind === 'event') {
                       const itemKey = timelineRowKey(section.event, rowKeys);
                       const isSearchActive = activeSearchMatch?.itemKey === itemKey;
                       const taskId = typeof section.event.data.taskId === 'string' ? section.event.data.taskId : undefined;
-                      return <div key={itemKey} data-search-item-key={itemKey} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
-                        <TimelineItem
-                          event={section.event}
-                          sentPrompt={taskId ? sentPromptByTaskId.get(taskId) : undefined}
-                          turnPaperId={turnPaperRef?.paperId}
-                          turnPaperTitle={turnPaperRef?.paperTitle}
-                          turnPaperPath={turnPaperRef?.paperPath}
-                          recoveryRecord={taskId ? recoveryByRecoveryTaskId.get(taskId) : undefined}
-                          final={section.final}
-                          streaming={isStreamingSection(section, sessionBusy, section === timelineSections.at(-1))}
-                          replay={section.event.timestamp < mountedAt}
-                          assistantLabel={outputLabel}
-                          sessionId={session.id}
-                          askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled}
-                          outputPluginRegistry={outputPluginRegistry}
-                          enabledOutputPluginIds={enabledOutputPluginIds}
-                          pluginInteractionsByKey={pluginInteractionsByKey}
-                          submittingPluginKey={submittingPluginKey}
-                          pluginSubmitErrors={pluginSubmitErrors}
-                          askDisabled={Boolean(session.archivedAt) || mainNeedsRestart}
-                          askDisabledReason={session.archivedAt ? L("该会话已归档，无法提交操作", "This session is archived and cannot accept actions") : mainNeedsRestart ? L("请先恢复主会话后再操作", "Please restore the main session first") : undefined}
-                          onInteractOutputPlugin={handleInteractOutputPlugin}
-                          sessionCwd={session.cwd}
-                          onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}
-                          onResolveHerderPermission={!secondary && !session.archivedAt && !mainNeedsRestart ? handleResolveHerderPermission : undefined}
-                          resolvingHerderPermissionId={resolvingHerderPermissionId}
-                          liveTerminalActive={!secondary && liveTerminalActive}
-                        />
-                      </div>;
+                      const isUserLike = section.event.type === 'text' && section.event.data.role === 'user';
+                      const itemNode = (
+                        <div data-search-item-key={itemKey} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
+                          <TimelineItem
+                            event={section.event}
+                            sentPrompt={taskId ? sentPromptByTaskId.get(taskId) : undefined}
+                            turnPaperId={turnPaperRef?.paperId}
+                            turnPaperTitle={turnPaperRef?.paperTitle}
+                            turnPaperPath={turnPaperRef?.paperPath}
+                            recoveryRecord={taskId ? recoveryByRecoveryTaskId.get(taskId) : undefined}
+                            final={section.final}
+                            streaming={isStreamingSection(section, sessionBusy, section === timelineSections.at(-1))}
+                            replay={section.event.timestamp < mountedAt}
+                            assistantLabel={outputLabel}
+                            sessionId={session.id}
+                            askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled}
+                            outputPluginRegistry={outputPluginRegistry}
+                            enabledOutputPluginIds={enabledOutputPluginIds}
+                            pluginInteractionsByKey={pluginInteractionsByKey}
+                            submittingPluginKey={submittingPluginKey}
+                            pluginSubmitErrors={pluginSubmitErrors}
+                            askDisabled={Boolean(session.archivedAt) || mainNeedsRestart}
+                            askDisabledReason={session.archivedAt ? L("该会话已归档，无法提交操作", "This session is archived and cannot accept actions") : mainNeedsRestart ? L("请先恢复主会话后再操作", "Please restore the main session first") : undefined}
+                            onInteractOutputPlugin={handleInteractOutputPlugin}
+                            sessionCwd={session.cwd}
+                            onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}
+                            onResolveHerderPermission={!secondary && !session.archivedAt && !mainNeedsRestart ? handleResolveHerderPermission : undefined}
+                            resolvingHerderPermissionId={resolvingHerderPermissionId}
+                            liveTerminalActive={!secondary && liveTerminalActive}
+                          />
+                        </div>
+                      );
+                      return <div key={itemKey}>{renderSelectableSection(selectionId, exportable, itemNode, isUserLike ? '' : 'mt-1', isUserLike)}</div>;
                     }
                     const isSearchActive = activeSearchMatch?.itemKey === section.id;
-                    return <div key={section.id} data-search-item-key={section.id} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
-                      <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={session.id} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}/>
-                    </div>;
+                    const activityNode = (
+                      <div data-search-item-key={section.id} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
+                        <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={session.id} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}/>
+                      </div>
+                    );
+                    return <div key={section.id}>{renderSelectableSection(selectionId, exportable, activityNode, 'mt-3')}</div>;
                   })}
                 </TimelineTurn>
                 {turnRecoveries.map(renderRecoveryCard)}
@@ -1936,7 +2214,114 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             {visibleRecoveryCards.filter(rec => !matchedRecoveryIds.has(rec.id)).map(renderRecoveryCard)}
           </>;
         })()}{showFirstOutputPlaceholder && <ActivityPanel groups={[]} sessionId={session.id} ongoing sessionState={session.state} modelLabel={outputLabel} startedAt={timeline[latestUserIndex]?.timestamp}/>}</> : isMain ? <CompanionWelcome onPick={text => { setPrompt(text); requestAnimationFrame(() => composerTextarea.current?.focus()); }}/> : <div className="ui-empty-state flex flex-col items-center justify-center text-center"><div className="grid h-12 w-12 place-items-center rounded-2xl border border-zinc-200/80 bg-white/80 text-zinc-600 shadow-[0_3px_12px_rgba(24,24,27,.05)]"><MessageSquare size={19}/></div><p className="mt-5 text-[12px] font-medium tracking-[.08em] text-zinc-400">{L("工作区已就绪", "Workspace Ready")}</p><h2 className="mt-1.5 text-[18px] font-semibold tracking-tight text-zinc-800">{L("从一个问题开始", "Start with a question")}</h2><p className="mt-2 max-w-xs leading-5 text-xs text-zinc-500">{L("让 Agent 检查代码、实现改动或讲解当前项目。", "Ask the Agent to inspect code, implement changes, or explain this project.")}</p><div className="mt-6 flex max-w-sm flex-wrap justify-center gap-2">{getSessionStarterPrompts(locale).map(suggestion => <button key={suggestion.id} type="button" onClick={() => { if (composerTextarea.current) composerTextarea.current.setValue(suggestion.prompt); else setPrompt(suggestion.prompt); requestAnimationFrame(() => composerTextarea.current?.focus()); }} className="rounded-full border border-zinc-200/90 bg-white/75 px-3 py-1.5 text-[12px] text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-white hover:text-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50">{suggestion.label}</button>)}</div></div>}
-        </div></div><ExitGate open={searchOpen} ms={150}><TimelineSearchBar inputRef={searchInputRef} query={searchQuery} hasQuery={Boolean(normalizeSearchQuery(searchQuery))} activeIndex={clampedSearchIndex} total={searchMatches.length} onQueryChange={next => { setSearchQuery(next); setSearchIndex(0); }} onNext={goToNextMatch} onPrev={goToPrevMatch} onClear={() => { setSearchQuery(''); setSearchIndex(0); }} onClose={closeTimelineSearch}/></ExitGate><ExitGate open={showScrollToBottom} ms={150}><div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center"><button type="button" onClick={timelineScroll.scrollToBottom} className="ui-fab-in ui-press pointer-events-auto grid h-8 w-8 place-items-center rounded-full border border-zinc-200 bg-white text-zinc-600 shadow-[0_6px_18px_rgba(0,0,0,.13)] hover:-translate-y-0.5 hover:border-zinc-300 hover:text-zinc-900 active:scale-95" aria-label={L("回到最新消息", "Jump to latest")}><ArrowDown size={15}/></button></div></ExitGate><SelectionQuotePopover containerRef={timelineScroll.containerRef} enabled={!session.archivedAt && !mainNeedsRestart} onQuote={handleQuoteReply}/></div>
+        </div></div><ExitGate open={searchOpen} ms={150}><TimelineSearchBar inputRef={searchInputRef} query={searchQuery} hasQuery={Boolean(normalizeSearchQuery(searchQuery))} activeIndex={clampedSearchIndex} total={searchMatches.length} onQueryChange={next => { setSearchQuery(next); setSearchIndex(0); }} onNext={goToNextMatch} onPrev={goToPrevMatch} onClear={() => { setSearchQuery(''); setSearchIndex(0); }} onClose={closeTimelineSearch}/></ExitGate>
+        <ExitGate open={shareSelectMode} ms={150}>
+          <div
+            data-testid="timeline-multi-select-bar"
+            className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3"
+          >
+            <div className="pointer-events-auto flex w-full max-w-[660px] flex-wrap items-center justify-between gap-2 rounded-2xl border border-zinc-200/80 bg-[rgb(var(--elevated))]/95 px-3.5 py-2 shadow-[0_14px_38px_-10px_rgba(24,24,27,.18),0_2px_8px_rgba(24,24,27,.06)] backdrop-blur-xl">
+              <div className="flex min-w-0 items-center gap-2.5 text-[12.5px]">
+                <span className={`grid h-7 min-w-7 shrink-0 place-items-center rounded-full px-1.5 text-[12px] font-semibold tabular-nums transition-colors ${
+                  selectedShareCounts.total > 0
+                    ? 'bg-accent text-accent-fg'
+                    : 'bg-zinc-100 text-zinc-600'
+                }`}>
+                  {selectedShareCounts.total > 0 ? selectedShareCounts.total : <ListChecks size={14}/>}
+                </span>
+                <div className="min-w-0">
+                  <div className="font-semibold leading-tight text-zinc-900 tabular-nums" data-testid="timeline-multiselect-count">
+                    {selectedShareCounts.total > 0
+                      ? L(`已选 ${selectedShareCounts.total} 项`, `${selectedShareCounts.total} selected`)
+                      : L('选择要导出的内容', 'Select items to export')}
+                  </div>
+                  <div className="text-[11px] leading-4 text-zinc-500">
+                    {selectedShareCounts.total === 0
+                      ? L('点击上方对话或过程即可勾选', 'Click messages or traces above to select')
+                      : selectedShareCounts.messages > 0 && selectedShareCounts.traces > 0
+                        ? L(
+                            `${selectedShareCounts.messages} 条对话 · ${selectedShareCounts.traces} 段过程`,
+                            `${selectedShareCounts.messages} ${selectedShareCounts.messages === 1 ? 'message' : 'messages'} · ${selectedShareCounts.traces} ${selectedShareCounts.traces === 1 ? 'trace' : 'traces'}`
+                          )
+                        : selectedShareCounts.messages > 0
+                          ? L(
+                              `${selectedShareCounts.messages} 条对话`,
+                              `${selectedShareCounts.messages} ${selectedShareCounts.messages === 1 ? 'message' : 'messages'}`
+                            )
+                          : L(
+                              `${selectedShareCounts.traces} 段过程`,
+                              `${selectedShareCounts.traces} ${selectedShareCounts.traces === 1 ? 'trace' : 'traces'}`
+                            )}
+                  </div>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-1">
+                {exportableTurnCount > 1 && (
+                  <button
+                    type="button"
+                    data-testid="timeline-multiselect-latest-btn"
+                    onClick={selectLatestShareTurn}
+                    className="rounded-full px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    {L('最近一轮', 'Latest')}
+                  </button>
+                )}
+                {hasSelectableTraces && (
+                  <button
+                    type="button"
+                    data-testid="timeline-multiselect-messages-btn"
+                    onClick={() => setSelectedShareIds(selectOnlyMessageIds(selectableShareItems))}
+                    className="rounded-full px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    {L('仅对话', 'Messages')}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  data-testid="timeline-multiselect-all-btn"
+                  onClick={() => setSelectedShareIds(new Set(selectableShareItems.map(item => item.id)))}
+                  className="rounded-full px-2.5 py-1 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                >
+                  {L('全选', 'All')}
+                </button>
+                {selectedShareCounts.total > 0 && (
+                  <button
+                    type="button"
+                    data-testid="timeline-multiselect-clear-btn"
+                    onClick={() => setSelectedShareIds(new Set())}
+                    className="rounded-full px-2.5 py-1 text-[11.5px] font-medium text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    {L('清空', 'Clear')}
+                  </button>
+                )}
+                <span aria-hidden="true" className="mx-1 h-4 w-px bg-zinc-200/80"/>
+                <button
+                  type="button"
+                  data-testid="timeline-multiselect-cancel-btn"
+                  onClick={exitShareSelectMode}
+                  className="inline-flex h-8 items-center rounded-xl border border-zinc-200/90 bg-[rgb(var(--bg))] px-2.5 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50"
+                >
+                  {L('取消', 'Cancel')}
+                </button>
+                <button
+                  type="button"
+                  data-testid="timeline-multiselect-export-btn"
+                  disabled={selectedShareCounts.total === 0}
+                  onClick={handleOpenMultiSelectExport}
+                  className="ui-press inline-flex h-8 items-center gap-1.5 rounded-xl bg-accent px-3.5 text-[12px] font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.14)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <ImageDown size={13.5}/>
+                  <span>
+                    {selectedShareCounts.total > 0
+                      ? L(`导出图片 (${selectedShareCounts.total})`, `Export Image (${selectedShareCounts.total})`)
+                      : L('导出图片', 'Export Image')}
+                  </span>
+                </button>
+              </div>
+            </div>
+          </div>
+        </ExitGate>
+        <ExitGate open={showScrollToBottom && !shareSelectMode} ms={150}><div className="pointer-events-none absolute inset-x-0 bottom-3 z-10 flex justify-center"><button type="button" onClick={timelineScroll.scrollToBottom} className="ui-fab-in ui-press pointer-events-auto grid h-8 w-8 place-items-center rounded-full border border-zinc-200 bg-white text-zinc-600 shadow-[0_6px_18px_rgba(0,0,0,.13)] hover:-translate-y-0.5 hover:border-zinc-300 hover:text-zinc-900 active:scale-95" aria-label={L("回到最新消息", "Jump to latest")}><ArrowDown size={15}/></button></div></ExitGate><SelectionQuotePopover containerRef={timelineScroll.containerRef} enabled={!session.archivedAt && !mainNeedsRestart && !shareSelectMode} onQuote={handleQuoteReply}/></div>
       {!session.archivedAt && prompt.length > MAX_DRAFT_CHARS && <div role="status" className="border-t border-amber-200 bg-amber-50 px-4 py-2 text-center text-[12px] text-amber-700">{L("草稿超过", "Draft exceeds ")} {MAX_DRAFT_CHARS.toLocaleString()}  {L("字符，超出部分不会保存，刷新后会丢失。", " chars; the excess will not be saved across refresh.")}</div>}
       {session.archivedAt || mainNeedsRestart
         ? mainNeedsRestart
@@ -1954,7 +2339,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               </button>
             </div>
             : <div className="border-t border-zinc-200 bg-white/75 px-4 py-3 text-center text-xs text-zinc-500">{L("该会话已归档，仅支持查看。", "This session is archived and read-only.")}</div>
-        : <Composer sessionId={session.id} state={session.state} engine={effectiveEngine} engineCapabilities={effectiveCapabilities} engineTranscriptSource={session.engineMeta?.transcriptSource} {...(isMain ? { placeholder: <CompanionPlaceholder/> } : {})} homeDirectory={systemCapabilities.data?.homeDirectory} value={prompt} references={composerReferences} quotedText={quotedText} onClearQuote={() => setQuotedText(undefined)} paperQuote={paperQuote} onClearPaperQuote={() => setPaperQuote(undefined)} sending={send.isPending} sendingMode={send.isPending ? send.variables?.mode : undefined} mode={sendMode} queuedTasks={queuedTasks} cancellingTaskId={cancelQueued.isPending ? cancelQueued.variables : undefined} steeringTaskId={activeSteeringTaskId} editingTaskId={editQueued.isPending ? editQueued.variables : undefined} skills={skills.data ?? []} models={models.data?.models ?? []} reasoningEfforts={models.data?.reasoningEfforts ?? []} currentModel={session.model ?? models.data?.defaultModel} currentReasoningEffort={session.reasoningEffort ?? models.data?.defaultReasoningEffort} advertisedCommands={advertisedCommands} builtinCommands={btwEnabled && onSideChat ? (sideChatBuiltinCommand(btwTriggerPrefix) ? [sideChatBuiltinCommand(btwTriggerPrefix)!] : []) : []} modelReadiness={modelReadiness} switchingModel={switchingModel} switchingReasoningEffort={switchingReasoningEffort} pendingModel={pendingModel} pendingReasoningEffort={pendingReasoningEffort} modelJustSwitched={modelJustSwitched} reasoningJustSwitched={reasoningJustSwitched} refreshingModels={models.isFetching || refreshModels.isPending} editorRef={composerTextarea} aiContext={buildSessionAiContext} outputPlugins={composerOutputPlugins} outputPluginRegistry={outputPluginRegistry} outputPluginsScope="session" switchingOutputPluginId={switchingPluginId} outputPluginsJustSwitched={pluginsJustSwitched} onSetOutputPlugin={handleSetOutputPlugin} onResetAllOutputPlugins={handleResetAllOutputPlugins} onOpenOutputPluginsCenter={() => openAppDialog('output-plugins')} onChange={setPrompt} onReferencesChange={setComposerReferences} onModeChange={setSendMode} onSubmit={submit} onInterrupt={() => void act('interrupt')} onCancelQueued={taskId => cancelQueued.mutate(taskId)} onSteerQueued={handleSteerQueued} onEditQueued={task => editQueued.mutate(task.id)} onModelChange={handleModelChange} onReasoningEffortChange={handleReasoningEffortChange} onRefreshModels={() => refreshModels.mutate({ agentId: session.agentId, currentModel: session.model })}/>}
+        : <Composer sessionId={session.id} state={session.state} engine={effectiveEngine} engineCapabilities={effectiveCapabilities} engineTranscriptSource={session.engineMeta?.transcriptSource} allowCustomModel={effectiveCapabilities.liveModelSwitch !== false} onSaveExtraModel={modelId => { saveExtraModel.mutate(modelId); }} savingExtraModel={saveExtraModel.isPending} {...(isMain ? { placeholder: <CompanionPlaceholder/> } : {})} homeDirectory={systemCapabilities.data?.homeDirectory} value={prompt} references={composerReferences} quotedText={quotedText} onClearQuote={() => setQuotedText(undefined)} paperQuote={paperQuote} onClearPaperQuote={() => setPaperQuote(undefined)} sending={send.isPending} sendingMode={send.isPending ? send.variables?.mode : undefined} mode={sendMode} queuedTasks={queuedTasks} cancellingTaskId={cancelQueued.isPending ? cancelQueued.variables : undefined} steeringTaskId={activeSteeringTaskId} editingTaskId={editQueued.isPending ? editQueued.variables : undefined} skills={skills.data ?? []} models={models.data?.models ?? []} reasoningEfforts={models.data?.reasoningEfforts ?? []} currentModel={session.model ?? models.data?.defaultModel} currentReasoningEffort={session.reasoningEffort ?? models.data?.defaultReasoningEffort} advertisedCommands={advertisedCommands} builtinCommands={btwEnabled && onSideChat ? (sideChatBuiltinCommand(btwTriggerPrefix) ? [sideChatBuiltinCommand(btwTriggerPrefix)!] : []) : []} modelReadiness={modelReadiness} switchingModel={switchingModel} switchingReasoningEffort={switchingReasoningEffort} pendingModel={pendingModel} pendingReasoningEffort={pendingReasoningEffort} modelJustSwitched={modelJustSwitched} reasoningJustSwitched={reasoningJustSwitched} refreshingModels={models.isFetching || refreshModels.isPending} editorRef={composerTextarea} aiContext={buildSessionAiContext} outputPlugins={composerOutputPlugins} outputPluginRegistry={outputPluginRegistry} outputPluginsScope="session" switchingOutputPluginId={switchingPluginId} outputPluginsJustSwitched={pluginsJustSwitched} onSetOutputPlugin={handleSetOutputPlugin} onResetAllOutputPlugins={handleResetAllOutputPlugins} onOpenOutputPluginsCenter={() => openAppDialog('output-plugins')} onChange={setPrompt} onReferencesChange={setComposerReferences} onModeChange={setSendMode} onSubmit={submit} onInterrupt={() => void act('interrupt')} onCancelQueued={taskId => cancelQueued.mutate(taskId)} onSteerQueued={handleSteerQueued} onEditQueued={task => editQueued.mutate(task.id)} onModelChange={handleModelChange} onReasoningEffortChange={handleReasoningEffortChange} onRefreshModels={() => refreshModels.mutate({ agentId: session.agentId, currentModel: session.model })}/>}
         </div>
       </div>
     </section>
@@ -1973,6 +2358,25 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       onClose={() => setReleaseConfirm(false)}
       onReleased={() => syncToast.show(L("已解除小猫接管，回归普通会话", "Released from companion — returned to normal session"), 'success')}
     />
+    {imageExportState && (
+      <Suspense fallback={null}>
+        <TraceImageExportDialog
+          session={session}
+          agent={agent}
+          turns={timelineTurns}
+          sentPromptByTaskId={sentPromptByTaskId}
+          enableRichBlocks={enabledOutputPluginIds.has(BUILTIN_RICH_BLOCKS_PLUGIN_ID)}
+          initialScope={imageExportState.scope}
+          initialAnchorTurnId={imageExportState.anchorTurnId}
+          initialAnchorItemId={imageExportState.anchorItemId}
+          initialSelectedIds={imageExportState.initialSelectedIds}
+          initialTraceDetail={imageExportState.initialTraceDetail}
+          onPickOnTimeline={ids => enterShareSelectMode(ids)}
+          onExported={msg => syncToast.show(msg, 'success')}
+          onClose={() => setImageExportState(null)}
+        />
+      </Suspense>
+    )}
   </div>;
   // 会话数据更新（流式消息、任务轮询）会带着新的 props 渲染本组件。不在这里兜住的话，
   // 长会话会把整条时间线上千个节点全部重新 diff 一遍。弹窗开关已移到 dialog-store，

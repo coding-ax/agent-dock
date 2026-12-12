@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { defaultRecurrence, describeCron, describeInterval, describeRunTime, nextCronRuns, oncePresets, recurrenceToCron, recurrenceToTrigger } from './recurrence';
+import { defaultRecurrence, describeCron, describeCronNatural, describeInterval, describeRunTime, nextCronRuns, oncePresets, recurrenceToCron, recurrenceToTrigger } from './recurrence';
+import { resetLocaleForTest, setLocalePreference } from './i18n';
 
 describe('recurrence → cron', () => {
   it('builds cron for each friendly kind', () => {
@@ -43,6 +44,26 @@ describe('cron → 人话', () => {
     expect(describeCron('15 * * * *')).toBe('每小时第 15 分');
     expect(describeCron('*/10 * * * *')).toBe('每 10 分钟');
     expect(describeCron('0 9 1 * *')).toBe('cron 0 9 1 * *');
+  });
+
+  it('translates rich real-world cron expressions into natural Chinese and English', () => {
+    try {
+      expect(describeCronNatural('@daily')).toMatchObject({ summary: '每天 00:00', raw: '@daily', translated: true });
+      expect(describeCronNatural('0 9,18 * * 1-5')).toMatchObject({ summary: '工作日 09:00、18:00', translated: true });
+      expect(describeCronNatural('0 */2 * * *')).toMatchObject({ summary: '每 2 小时整点', translated: true });
+      expect(describeCronNatural('*/15 9-18 * * 1-5')).toMatchObject({ summary: '工作日 09:00–18:59 每 15 分钟', translated: true });
+      expect(describeCronNatural('0 9 * * 0,6')).toMatchObject({ summary: '每周末 09:00', translated: true });
+      expect(describeCronNatural('0 9 1 * *')).toMatchObject({ summary: '每月 1 日 09:00', translated: true });
+      expect(describeCronNatural('30 23 L * *')).toMatchObject({ summary: '每月最后一天 23:30', translated: true });
+      expect(describeCronNatural('0 9 15 1,7 *')).toMatchObject({ summary: '每年 1、7 月 15 日 09:00', translated: true });
+      expect(describeCronNatural('*/30 * * * * *')).toMatchObject({ summary: '每 30 秒', translated: true });
+
+      setLocalePreference('en-US', { syncServer: false });
+      expect(describeCronNatural('0 9 1 * *')).toMatchObject({ summary: 'Monthly on day 1 at 09:00', translated: true });
+      expect(describeCronNatural('0 9,18 * * 1-5')).toMatchObject({ summary: 'Weekdays at 09:00, 18:00', translated: true });
+    } finally {
+      resetLocaleForTest('system', 'zh-CN');
+    }
   });
 });
 

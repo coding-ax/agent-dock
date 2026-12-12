@@ -14,6 +14,7 @@ import { extractMathSegments, isFencedCodeSliceUnclosed } from './remark-plugins
 import { parseSvgDimensions, sanitizeSvgMarkup } from './svg-sanitize';
 import { buildMermaidConfig } from './mermaid-theme';
 import { renderLatexSync } from './MathRenderer';
+import { RichTableBlock } from './RichBlocks';
 
 const richDir = dirname(fileURLToPath(import.meta.url));
 const webSrcDir = dirname(richDir);
@@ -351,6 +352,26 @@ describe('frameless compact table & unified Lightbox slides', () => {
     expect(enHtml).toContain('>Copy<');
     expect(enHtml).toContain('>MD<');
     expect(enHtml).not.toContain('复制表格');
+  });
+
+  it('supports direct non-JSX createElement(RichTableBlock, props, child) invocation without TS2769', () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en-US' },
+        createElement(
+          TooltipProvider,
+          null,
+          createElement(
+            RichTableBlock,
+            { rawMarkdown: '| A | B |\n| --- | --- |\n| 1 | 2 |' },
+            createElement('tbody', null, createElement('tr', null, createElement('td', null, '1')))
+          )
+        )
+      )
+    );
+    expect(html).toContain('data-testid="rich-table"');
+    expect(html).toContain('class="markdown-table-scroll"');
   });
 
   it('resolves unified SVG/Mermaid and image slides for ImageLightbox', () => {

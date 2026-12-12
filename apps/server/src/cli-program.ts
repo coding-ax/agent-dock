@@ -6,7 +6,7 @@ import type {
 } from './sources-router/cli.js';
 import type {
   AssistantCliOptions, DraftCreateCliOptions, MainCliOptions, NotifyCliOptions,
-  TaskAdoptCliOptions, TaskAnswerCliOptions, TaskAppendCliOptions, TaskReportCliOptions, TaskReviewCliOptions, TaskStartCliOptions, WatchAddCliOptions
+  TaskAdoptCliOptions, TaskAnswerCliOptions, TaskAppendCliOptions, TaskCancelCliOptions, TaskReportCliOptions, TaskReviewCliOptions, TaskStartCliOptions, TaskUpdateCliOptions, WatchAddCliOptions
 } from './assistant/cli.js';
 import type {
   LarkMessageListenCliOptions, LarkMessageReadCliOptions, LarkMessageSendCliOptions
@@ -194,11 +194,14 @@ export interface CliHandlers {
   taskRelease?(id: string, options: AssistantCliOptions): void | Promise<void>;
   taskList?(options: AssistantCliOptions): void | Promise<void>;
   taskShow?(id: string, options: AssistantCliOptions): void | Promise<void>;
+  taskUpdate?(id: string, options: TaskUpdateCliOptions): void | Promise<void>;
   taskReview?(id: string, options: TaskReviewCliOptions): void | Promise<void>;
   taskAppend?(id: string, options: TaskAppendCliOptions): void | Promise<void>;
   taskAnswer?(id: string, options: TaskAnswerCliOptions): void | Promise<void>;
   taskReport?(options: TaskReportCliOptions): void | Promise<void>;
-  taskCancel?(id: string, options: AssistantCliOptions & { reason?: string }): void | Promise<void>;
+  taskCancel?(id: string, options: TaskCancelCliOptions): void | Promise<void>;
+  routingShow?(options: AssistantCliOptions): void | Promise<void>;
+  routingCwd?(options: AssistantCliOptions): void | Promise<void>;
   watchAdd?(options: WatchAddCliOptions): void | Promise<void>;
   watchList?(options: AssistantCliOptions): void | Promise<void>;
   watchShow?(id: string, options: AssistantCliOptions): void | Promise<void>;
@@ -360,21 +363,37 @@ export function createCliProgram(version: string, handlers: CliHandlers = {}) {
   const larkAvatar = lark.command('avatar')
     .description('AI 飞书替身：用本人已登录的 Web 会话发送消息（群名/消息关键字/@ 姓名都会先解析）');
   larkAvatar.command('send')
-    .description('发送文本消息；默认引用回复，--in-thread 在话题内回复')
+    .description('发送消息（文字、图片、文件、图文混排或交互卡片）；默认引用回复，--in-thread 在话题内回复')
     .requiredOption('--chat <chat>', '群名、oc_* chat_id 或数字 chat_id')
-    .option('--text <text>', '消息正文')
+    .option('--text <text>', '消息正文（支持内联 <img src="..."/>）')
     .option('--text-file <file>', '正文文件；- 表示 stdin')
-    .option('--reply-to <target>', 'om_* 消息 ID、数字 rootId 或最近消息关键字')
-    .option('--in-thread', '回到原话题内回复（默认引用回复）')
-    .option('--at <user>', '要 @ 的姓名、ou_* open_id 或数字 userId，可重复', collect, [])
+    .option('--image <source>', '图片路径、http(s) URL、data URI 或 img_* key，可重复', collect, [])
+    .option('--file <source>', '文件路径、http(s) URL 或 data URI，可重复', collect, [])
+    .option('--card <json>', '交互卡片 JSON 字符串（Card JSON 2.0 / 1.0，经机器人私聊桥接后以本人身份转发）')
+    .option('--card-file <file>', '交互卡片 JSON 文件路径；- 表示 stdin')
+    .option('--staged-message-id <id>', '复用已暂存在机器人私聊里的卡片消息 ID 直接转发（失败重试，避免重复暂存）')
+    .option('--idempotency-key <key>', '交互卡片发送幂等键（失败重试自动复用已暂存卡片）')
+    .option('--bot <bot>', '交互卡片桥接机器人名称或 cli_* appId（多机器人场景下可选指定）')
+    .option('--reply-to <target>', 'om_* 消息 ID、数字 rootId 或最近消息关键字（卡片仅支持配合 --in-thread 转发到已有话题）')
+    .option('--in-thread', '回到原话题内回复（默认引用回复；卡片转发到已有话题时必须与 --reply-to 同用）')
+    .option('--at <user>', '要 @ 的姓名、ou_* open_id 或数字 userId，可重复（仅正文消息）', collect, [])
     .option('--match <mode>', '群名匹配：exact 或 fuzzy')
     .option('--json', '输出 JSON')
     .action(options => handlers.larkAvatarSend?.(options))
     .addHelpText('after', `
 Examples:
   $ agent-dock lark avatar send --chat "发布群" --text "构建完成"
+  $ agent-dock lark avatar send --chat "发布群" --image ./chart.png --text "周报结果" --json
+  $ agent-dock lark avatar send --chat oc_xxx --file ./report.pdf --file ./logs.zip --reply-to om_1 --in-thread
   $ agent-dock lark avatar send --chat oc_xxx --reply-to "发布计划" --in-thread --at 张三 --text "@张三 已更到预发"
-  $ echo "部署完成" | agent-dock lark avatar send --chat 900001 --text-file - --json`);
+  $ agent-dock lark avatar send --chat "Project Updates" --card-file ./summary-card.json --json
+  $ cat ./summary-card.json | agent-dock lark avatar send --chat oc_xxx --card-file - --json
+  $ agent-dock lark avatar send --chat oc_xxx --card '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"Hello"}]}}' --idempotency-key rel-1 --json
+  $ echo "部署完成" | agent-dock lark avatar send --chat 900001 --text-file - --json
+
+Card callback boundary:
+  URL / open_url buttons work out of the box after forwarding; interactive callback / form buttons
+  still rely on the originating bot app's server-side callback handler.`);
 
   larkAvatar.command('triggers')
     .description('查看最近一次飞书表情事件和触发账本（排查“加了表情没反应”）')
@@ -677,10 +696,12 @@ Notes:
     .option('--notes-file <file>', '从文件读说明；- 表示 stdin')
     .option('--done-when <criterion>', '验收标准，可重复', collect, [])
     .option('--expect-minutes <n>', '预计时长（分钟）')
-    .option('--agent <id>', '侧边会话 Agent；不传继承主会话')
-    .option('--cwd <dir>', '侧边会话工作目录（任意绝对路径）；不传继承主会话')
-    .option('--model <model>', '侧边会话模型；不传继承主会话')
-    .option('--reasoning-effort <effort>', '侧边会话思考深度；不传继承主会话')
+    .option('--profile <route-id>', '按侧边任务模型路由策略的规则 ID 选择 Agent/模型/思考深度')
+    .option('--agent <id>', '侧边会话 Agent；不传按路由策略或继承主会话')
+    .option('--cwd <dir>', '侧边会话工作目录（任意绝对路径或 ~）；不传按目录路由策略解析（默认继承主会话工作目录）')
+    .option('--inherit-cwd', '显式继承主会话的工作目录（与 --cwd 互斥；默认策略切换为 ~ 或自定义目录时可临时覆盖）')
+    .option('--model <model>', '侧边会话模型；不传按路由策略或继承主会话')
+    .option('--reasoning-effort <effort>', '侧边会话思考深度；不传按路由策略或继承主会话')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON');
   addTaskOptions(task.command('start')
@@ -716,19 +737,31 @@ Notes:
     .argument('<task-id>')
     .option('--json', '输出 JSON')
     .action((id, options) => handlers.taskShow?.(id, options));
+  task.command('update')
+    .description('更新事项当前阶段标题（--stage）或显式修正原标题（--title），不静默覆盖绑定会话标题')
+    .argument('<task-id>', '事项 ID')
+    .option('--stage <title>', '设置当前阶段标题（卡片、列表、信号与快照优先展示）')
+    .option('--clear-stage', '清除当前阶段标题，恢复显示原标题')
+    .option('--title <title>', '显式修正原始事项标题')
+    .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
+    .option('--json', '输出 JSON')
+    .action((id, options) => handlers.taskUpdate?.(id, options));
   task.command('review')
     .description('验收一个事项')
     .argument('<task-id>')
     .requiredOption('--verdict <verdict>', 'accepted / rework / needs_user / cancelled')
     .option('--check <check>', "逐条验收，格式 '<标准>=met:<证据>' 或 '<标准>=unmet:<原因>'，可重复", collect, [])
     .option('--note <text>', '备注')
+    .option('--superseded-by <task-id-or-url>', 'verdict=cancelled 时记录取代它的事项 ID（atask_*）或外部 http(s):// 链接')
+    .option('--external-ref <ref>', 'verdict=cancelled 时记录外部系统参考标识或链接')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON')
     .action((id, options) => handlers.taskReview?.(id, options));
   task.command('append')
-    .description('把补充/打回要求追加回原事项（已关闭也可续做）')
+    .description('把补充/打回要求追加回原事项（已关闭也可续做；若事项已被用户暂停，须等用户明确要求恢复后再调用）')
     .argument('<task-id>', '事项 ID')
     .requiredOption('--text <text>', '用户补充/打回要求')
+    .option('--stage <title>', '可选：同时更新当前阶段标题（保留原标题）')
     .option('--mode <mode>', 'queue / interrupt', 'queue')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON')
@@ -761,12 +794,24 @@ Notes:
     .option('--json', '输出 JSON')
     .action(options => handlers.taskReport?.(options));
   task.command('cancel')
-    .description('取消一个事项')
+    .description('取消一个事项（可附取代事项 ID 或外部链接以便追溯）')
     .argument('<task-id>')
     .option('--reason <text>', '取消原因')
+    .option('--superseded-by <task-id-or-url>', '取代它的事项 ID（atask_*）或外部 http(s):// 链接')
+    .option('--external-ref <ref>', '外部系统参考标识或 http(s):// 链接')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON')
     .action((id, options) => handlers.taskCancel?.(id, options));
+
+  const routing = program.command('routing').description('查看侧边任务模型路由与目录路由策略及注入预览');
+  routing.command('show')
+    .description('查看当前模型路由策略、健康告警和实时注入提示词块')
+    .option('--json', '输出 JSON')
+    .action(options => handlers.routingShow?.(options));
+  routing.command('cwd')
+    .description('查看侧边任务默认目录、已知工作区目录路由表、健康告警和注入预览')
+    .option('--json', '输出 JSON')
+    .action(options => handlers.routingCwd?.(options));
 
   const watchExitContractHelp = [
     '',
@@ -929,6 +974,7 @@ Notes:
     .option('--agent <id>', '接班 Agent；默认继承旧猫')
     .option('--model <id>', '接班模型；默认继承（换 Agent 时用新 Agent 默认）')
     .option('--reasoning <level>', '思考深度；默认继承（换 Agent 时用新 Agent 默认）')
+    .option('--cwd <dir>', '接班工作目录；默认沿用旧猫')
     .option('--reason <text>', '交接原因')
     .option('--wait <seconds>', '--yes 时最多等多久，默认 180')
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
@@ -959,8 +1005,13 @@ Notes:
     .option('--no-auto', '关闭自动整理')
     .option('--auto-handoff', '到交接档自动生成交接提议（从不自动确认）')
     .option('--no-auto-handoff', '关闭自动提议交接')
-    .option('--fold-after-hours <hours>', '整理时只折叠关闭超过这么久的便签')
+    .option('--auto-fold', '定期扫描时按 TTL 自动折叠超期已关闭便签（不触发整理轮次）')
+    .option('--no-auto-fold', '关闭 TTL 自动折叠')
+    .option('--fold-after-hours <hours>', '整理与 TTL 自动折叠只折叠关闭超过这么久的便签')
     .option('--max-runs-per-day <n>', '自动整理每天最多几次')
+    .option('--stale-signal', '等待超期时发送一次复查提醒')
+    .option('--no-stale-signal', '关闭等待超期复查提醒')
+    .option('--stale-after-hours <hours>', '等待超过多少小时标记为 stale（默认 24；传 off 关闭超期提醒）')
     .option('--set <key=value>', '阈值，如 rounds.tidy=300、uptimeDays.handoff=off，可重复', collect, [])
     .option('--from <session-id>', '来源会话；默认 $agentdock_session_id')
     .option('--json', '输出 JSON')

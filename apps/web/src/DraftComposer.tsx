@@ -23,12 +23,13 @@ import { PromptTemplates } from './PromptTemplates';
 import { translateUnmodifiedBuiltinPrompt } from './prompt-templates';
 import type { ComposerEditorHandle } from './ComposerEditor';
 import { buildPrompt, getModelReadiness, referenceFromUpload, uploadSessionFile, type ComposerReference } from './composer-utils';
-import { agentModelsQueryKey, loadAgentModels, readCachedAgentModels, readInitialAgentModels } from './model-cache';
+import { agentModelsQueryKey, clearCachedAgentModels, loadAgentModels, readCachedAgentModels, readInitialAgentModels } from './model-cache';
 import {
   buildWorkspaceOptions,
   DRAFT_COMPOSER_PREFS_STORAGE_KEY,
   getPreferredAgentModel,
   getPreferredAgentReasoningEffort,
+  isPreferredAgentModelCustom,
   readDraftComposerPrefs,
   resolveEffectiveAgentId,
   resolveEffectiveModel,
@@ -286,8 +287,11 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
 
   const homeDirectory = capabilities.data?.homeDirectory;
   const preferredModel = getPreferredAgentModel(prefs, effectiveAgentId);
+  const preferredModelIsCustom = isPreferredAgentModelCustom(prefs, effectiveAgentId);
   const probeKey = effectiveAgentId && preferredModel ? `${effectiveAgentId}\0${preferredModel}` : '';
-  const queryModel = probeKey && rejectedProbeKeys.has(probeKey) ? '' : preferredModel;
+  const queryModel = (preferredModelIsCustom && effectiveEngine !== 'herder')
+    ? ''
+    : (probeKey && rejectedProbeKeys.has(probeKey) ? '' : preferredModel);
 
   const models = useQuery({
     queryKey: agentModelsQueryKey(effectiveAgentId, queryModel, undefined, effectiveEngine),
@@ -307,8 +311,9 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
   });
   const effectiveModel = effectiveEngine === 'herder'
     ? (queryModel || models.data?.defaultModel || '')
-    : resolveEffectiveModel(queryModel, models.data, {
-        isPlaceholderData: models.isPlaceholderData
+    : resolveEffectiveModel(preferredModelIsCustom ? preferredModel : queryModel, models.data, {
+        isPlaceholderData: models.isPlaceholderData,
+        allowCustom: preferredModelIsCustom
       });
   const activeModelForReasoning = effectiveModel || models.data?.defaultModel || '';
   const preferredReasoningEffort = getPreferredAgentReasoningEffort(prefs, effectiveAgentId, activeModelForReasoning || undefined);
@@ -324,10 +329,10 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
   });
 
   // 服务端模型目录返回后自愈过期偏好：
-  // - 确认已下线的模型从该 Agent 的记忆中清理（Herdr 模式允许自由输入自定义模型 ID，不自动清理）；
+  // - 确认已下线的目录模型从该 Agent 的记忆中清理（Herdr 模式与用户显式输入的自定义模型 ID 不自动清理）；
   // - 若带旧模型探测直接报错或返回空告警目录，则自动不带 model 重试一次，避免卡死。
   useEffect(() => {
-    if (!effectiveAgentId || !preferredModel || models.isFetching || models.isPlaceholderData || effectiveEngine === 'herder') return;
+    if (!effectiveAgentId || !preferredModel || preferredModelIsCustom || models.isFetching || models.isPlaceholderData || effectiveEngine === 'herder') return;
     if (models.data && models.dataUpdatedAt > 0 && !models.data.warning && models.data.models.length > 0) {
       if (!models.data.models.some(item => item.id === preferredModel)) {
         updatePrefs(current => withoutStaleAgentModel(current, effectiveAgentId, preferredModel));
@@ -342,7 +347,7 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
         return next;
       });
     }
-  }, [effectiveAgentId, effectiveEngine, preferredModel, probeKey, rejectedProbeKeys, models.data, models.dataUpdatedAt, models.isError, models.isFetching, models.isPlaceholderData]);
+  }, [effectiveAgentId, effectiveEngine, preferredModel, preferredModelIsCustom, probeKey, rejectedProbeKeys, models.data, models.dataUpdatedAt, models.isError, models.isFetching, models.isPlaceholderData]);
 
   useEffect(() => {
     if (!effectiveAgentId || !preferredReasoningEffort || effectiveReasoningEffort || models.isFetching || models.isPlaceholderData || awaitingExactCatalog || effectiveEngine === 'herder') return;
@@ -355,6 +360,21 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
   const refreshModels = useMutation({
     mutationFn: () => loadAgentModels(effectiveAgentId, queryModel || undefined, true, undefined, effectiveEngine),
     onSuccess: result => qc.setQueryData(agentModelsQueryKey(effectiveAgentId, queryModel || undefined, undefined, effectiveEngine), result),
+    onError: err => setError(err instanceof Error ? err.message : String(err))
+  });
+  const saveExtraModel = useMutation({
+    mutationFn: (modelId: string) => api.addAgentExtraModel(effectiveAgentId, modelId),
+    onSuccess: (agent, modelId) => {
+      clearCachedAgentModels(agent.id);
+      // 乐观补入当前模型列表，避免刷新前出现短暂缺失。
+      qc.setQueryData(agentModelsQueryKey(agent.id, queryModel || undefined, undefined, effectiveEngine), (current: typeof models.data) => {
+        if (!current || current.models.some(item => item.id === modelId)) return current;
+        return { ...current, models: [...current.models, { id: modelId, name: modelId }] };
+      });
+      void qc.invalidateQueries({ queryKey: ['agents'] });
+      void qc.invalidateQueries({ queryKey: ['agents-admin'] });
+      void qc.invalidateQueries({ queryKey: ['agent-models', agent.id] });
+    },
     onError: err => setError(err instanceof Error ? err.message : String(err))
   });
   const pickDirectory = useMutation({
@@ -615,6 +635,7 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
       agentId: effectiveAgentId,
       cwd: effectiveCwd,
       model: effectiveModel,
+      customModel: preferredModelIsCustom,
       reasoningEffort: effectiveReasoningEffort
     }));
     submittingRef.current = true;
@@ -775,7 +796,11 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
         engine: effectiveEngine,
         onEngineChange: setSelectedEngineOverride,
         herderAvailable,
-        allowCustomModel: effectiveEngine === 'herder'
+        allowCustomModel: true,
+        ...(effectiveAgentId ? {
+          onSaveExtraModel: (modelId: string) => { saveExtraModel.mutate(modelId); },
+          savingExtraModel: saveExtraModel.isPending
+        } : {})
       } : {})}
       workspace={effectiveCwd}
       onWorkspaceChange={next => updatePrefs(current => withLastUsedWorkspace(current, next, effectiveAgentId))}
@@ -820,7 +845,8 @@ export function DraftComposer({ agents, sessions, onCreated, editorRef, hero, co
             copy.delete(key);
             return copy;
           });
-          updatePrefs(current => withLastUsedModel(current, effectiveAgentId, next));
+          const isCustom = !(models.data?.models ?? []).some(item => item.id === next);
+          updatePrefs(current => withLastUsedModel(current, effectiveAgentId, next, { custom: isCustom }));
         }
         setModelJustSwitched(true);
         window.clearTimeout(modelSavedTimerRef.current);

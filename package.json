@@ -8,7 +8,6 @@
   },
   "pnpm": {
     "onlyBuiltDependencies": [
-      "better-sqlite3",
       "esbuild",
       "node-pty"
     ],
@@ -25,6 +24,7 @@
     "lark:echo": "node scripts/lark-card-echo-bot.mjs",
     "build:packages": "pnpm -r --filter \"./packages/**\" build",
     "build": "pnpm build:packages && pnpm --filter @agent-dock/agent-dock-web build && pnpm --filter @agent-dock/cli build",
+    "lint": "node scripts/lint-repo.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
     "test:watch": "vitest"

@@ -1,3 +1,4 @@
+import { crc32 } from 'node:zlib';
 import WebSocket from 'ws';
 import type { LarkAvatarCredentials } from '../types.js';
 import { CookieJar } from './auth.js';
@@ -6,6 +7,8 @@ import {
   decodeBatchCopyMessages,
   decodeChatsResponse,
   decodeChattersResponse,
+  decodeCompleteFileUploadResponse,
+  decodeCreateFileUploadResponse,
   decodeFeedCardsResponse,
   decodeFrame,
   decodePacket,
@@ -13,9 +16,14 @@ import {
   decodePullMessagesByPositionsResponse,
   decodePullSidsResponse,
   decodePushMessages,
+  decodePutFileResponse,
   decodePutMessageResponse,
   decodePutReactionResponse,
+  decodePutTransmitMessageResponse,
+  decodeUploadFilePartResponse,
   encodeAckPacket,
+  encodeCompleteFileUploadRequest,
+  encodeCreateFileUploadRequest,
   encodeHeartbeatPacket,
   encodePacket,
   encodePullChatsRequest,
@@ -24,8 +32,11 @@ import {
   encodePullMessagesByIdsRequest,
   encodePullMessagesByPositionsRequest,
   encodePullSidsRequest,
+  encodePutFileMessageRequest,
+  encodePutImageMessageRequest,
   encodePutMessageRequest,
   encodePutReactionRequest,
+  encodePutTransmitMessageRequest,
   type LarkMention,
   type LarkChatInfo,
   type LarkChatterInfo,
@@ -54,6 +65,17 @@ export interface LarkProtocolClientHandlers {
   onStatus(status: LarkProtocolStatus): void;
 }
 
+export interface LarkUploadedImage {
+  imageKey: string;
+}
+
+export interface LarkUploadedFile {
+  fileKey: string;
+  fileName: string;
+  fileSize: number;
+  fileMime: string;
+}
+
 export interface LarkProtocolClientLike {
   start(handlers: LarkProtocolClientHandlers): void;
   stop(): void | Promise<void>;
@@ -66,6 +88,31 @@ export interface LarkProtocolClientLike {
     quote?: boolean;
     threadChat?: boolean;
   }): Promise<{ messageId: string }>;
+  uploadImage?(input: { bytes: Uint8Array; fileName: string; mimeType: string }): Promise<LarkUploadedImage>;
+  uploadFile?(input: { bytes: Uint8Array; fileName: string; mimeType: string; partSize?: number }): Promise<LarkUploadedFile>;
+  sendImage?(input: {
+    chatId: string;
+    imageKey: string;
+    rootId?: string;
+    quote?: boolean;
+    threadChat?: boolean;
+  }): Promise<{ messageId: string }>;
+  sendFile?(input: {
+    chatId: string;
+    fileKey: string;
+    fileName: string;
+    fileSize: number;
+    fileMime?: string;
+    rootId?: string;
+    quote?: boolean;
+    threadChat?: boolean;
+  }): Promise<{ messageId: string }>;
+  forwardMessage?(input: {
+    chatId: string;
+    messageId: string;
+    threadId?: string;
+    cid?: string;
+  }): Promise<{ messageId: string; threadId?: string }>;
   react?(messageId: string, type: string): Promise<{ count: number } | void>;
   lookup?(chatIds: string[], userIds: string[]): Promise<LarkProtocolLookup>;
   messagesByIds?(messageIds: string[]): Promise<LarkIncomingMessage[]>;
@@ -88,6 +135,8 @@ const CMD_PULL_MESSAGES = 8;
 const CMD_PULL_MESSAGES_BY_POSITIONS = 43;
 const CMD_PULL_CHATS = 64;
 const CMD_PULL_CHATTERS = 46;
+/** 飞书 Web 端 messages.PutTransmitMessageRequest 的真实 command（原样转发消息，含卡片）。 */
+const CMD_PUT_TRANSMIT_MESSAGE = 51;
 const CMD_PULL_FEED = 1000;
 const CMD_PUSH_BATCH_COPY = 134;
 const CMD_PUSH_SID = 6000;
@@ -95,6 +144,15 @@ const CMD_PULL_SIDS = 12001;
 /** 飞书 Web 端 reactions.PutReactionRequest 的真实 command（不是 1011）。 */
 const CMD_PUT_REACTION = 25;
 const HEARTBEAT_MS = 30_000;
+const FILE_UPLOAD_PART_SIZE = 4 * 1024 * 1024;
+const FILE_UPLOAD_TIMEOUT_MS = 120_000;
+const MEDIA_KEY_PATTERN = /^[\w\-.]{1,200}$/;
+const FILE_UPLOAD_COMPLETE_CODES: Record<number, string> = {
+  0: 'SUCCESS',
+  1: 'MISSING_PART',
+  2: 'CRC32_FAIL',
+  3: 'FAIL'
+};
 
 const asBuffer = (data: WebSocket.RawData): Buffer => {
   if (Buffer.isBuffer(data)) return data;
@@ -414,6 +472,235 @@ export class LarkProtocolClient implements LarkProtocolClientLike {
       throw new LarkProtocolError('LARK_SEND_REJECTED', '飞书网关没有返回有效消息 ID，消息可能未发出');
     }
     return { messageId };
+  }
+
+  async uploadImage(input: { bytes: Uint8Array; fileName: string; mimeType: string }): Promise<LarkUploadedImage> {
+    if (!input.bytes.byteLength) {
+      throw new LarkProtocolError('LARK_MEDIA_UPLOAD_INVALID_INPUT', '不能上传空图片');
+    }
+    const form = new FormData();
+    form.append('image', new Blob([new Uint8Array(input.bytes)], { type: input.mimeType || 'application/octet-stream' }), input.fileName || 'image.png');
+    const raw = await this.fileHostPost('/api/image', '上传图片', { body: form });
+    let key = '';
+    try {
+      key = decodePutFileResponse(raw).key;
+    } catch (error) {
+      throw new LarkProtocolError('LARK_MEDIA_UPLOAD_INVALID_RESPONSE', `上传图片响应解析失败：${errorMessage(error)}`);
+    }
+    if (!MEDIA_KEY_PATTERN.test(key)) {
+      throw new LarkProtocolError('LARK_MEDIA_UPLOAD_INVALID_RESPONSE', '上传图片失败：飞书响应中缺少有效的 imageKey');
+    }
+    return { imageKey: key };
+  }
+
+  async uploadFile(input: { bytes: Uint8Array; fileName: string; mimeType: string; partSize?: number }): Promise<LarkUploadedFile> {
+    const totalSize = input.bytes.byteLength;
+    if (totalSize <= 0) {
+      throw new LarkProtocolError('LARK_MEDIA_UPLOAD_INVALID_INPUT', '不能上传空文件');
+    }
+    const fileName = input.fileName.trim() || 'file';
+    const fileMime = input.mimeType.trim();
+    const partSize = Math.max(1, Math.floor(input.partSize ?? FILE_UPLOAD_PART_SIZE));
+
+    const createdRaw = await this.fileHostPost('/upload/create', '创建文件上传', {
+      contentType: 'application/x-protobuf',
+      body: new Uint8Array(encodeCreateFileUploadRequest({ fileName, fileSize: totalSize, fileType: 1 }))
+    });
+    let created: { uploadId: string; isSwifted: boolean };
+    try {
+      created = decodeCreateFileUploadResponse(createdRaw);
+    } catch (error) {
+      throw new LarkProtocolError('LARK_MEDIA_UPLOAD_INVALID_RESPONSE', `创建文件上传响应解析失败：${errorMessage(error)}`);
+    }
+    if (!MEDIA_KEY_PATTERN.test(created.uploadId)) {
+      throw new LarkProtocolError('LARK_MEDIA_UPLOAD_INVALID_RESPONSE', '创建文件上传失败：飞书响应中缺少有效的 uploadId');
+    }
+
+    const partToCrc32: Record<number, number> = {};
+    if (!created.isSwifted) {
+      let partId = 0;
+      for (let offset = 0; offset < totalSize; offset += partSize) {
+        partId += 1;
+        const chunk = input.bytes.subarray(offset, Math.min(totalSize, offset + partSize));
+        const partRaw = await this.fileHostPost(
+          `/upload/part?upload_id=${encodeURIComponent(created.uploadId)}&part_id=${partId}`,
+          `上传文件第 ${partId} 块`,
+          {
+            contentType: 'application/octet-stream',
+            body: new Uint8Array(chunk)
+          }
+        );
+        let part: { partId: number; crc32: number };
+        try {
+          part = decodeUploadFilePartResponse(partRaw);
+        } catch (error) {
+          throw new LarkProtocolError('LARK_MEDIA_UPLOAD_INVALID_RESPONSE', `上传文件第 ${partId} 块响应解析失败：${errorMessage(error)}`);
+        }
+        const expectedCrc = crc32(chunk) >>> 0;
+        if (part.partId !== partId || part.crc32 !== expectedCrc) {
+          throw new LarkProtocolError(
+            'LARK_MEDIA_UPLOAD_CHECKSUM_MISMATCH',
+            `上传文件第 ${partId} 块校验失败（期望 partId=${partId}, crc32=${expectedCrc}，收到 partId=${part.partId}, crc32=${part.crc32}）`
+          );
+        }
+        partToCrc32[partId] = expectedCrc;
+      }
+    }
+
+    const completedRaw = await this.fileHostPost('/upload/complete', '完成文件上传', {
+      contentType: 'application/x-protobuf',
+      body: new Uint8Array(encodeCompleteFileUploadRequest({
+        uploadId: created.uploadId,
+        fileType: 1,
+        partToCrc32,
+        fileName,
+        ...(fileMime ? { mime: fileMime } : {})
+      }))
+    });
+    let completed: { code: number; cryptoToken: string };
+    try {
+      completed = decodeCompleteFileUploadResponse(completedRaw);
+    } catch (error) {
+      throw new LarkProtocolError('LARK_MEDIA_UPLOAD_INVALID_RESPONSE', `完成文件上传响应解析失败：${errorMessage(error)}`);
+    }
+    if (completed.code !== 0) {
+      const codeName = FILE_UPLOAD_COMPLETE_CODES[completed.code] ?? String(completed.code);
+      throw new LarkProtocolError('LARK_MEDIA_UPLOAD_COMPLETE_FAILED', `完成文件上传失败：飞书返回 ${codeName}（code=${completed.code}）`);
+    }
+
+    return {
+      fileKey: created.uploadId,
+      fileName,
+      fileSize: totalSize,
+      fileMime
+    };
+  }
+
+  async sendImage(input: {
+    chatId: string;
+    imageKey: string;
+    rootId?: string;
+    quote?: boolean;
+    threadChat?: boolean;
+  }): Promise<{ messageId: string }> {
+    const payload = encodePutImageMessageRequest(input);
+    const content = await this.gatewayRequest(CMD_PUT_MESSAGE, payload);
+    const messageId = decodePutMessageResponse(content);
+    if (!messageId || messageId.startsWith('-')) {
+      throw new LarkProtocolError('LARK_SEND_REJECTED', '飞书网关没有返回有效图片消息 ID，图片可能未发出');
+    }
+    return { messageId };
+  }
+
+  async sendFile(input: {
+    chatId: string;
+    fileKey: string;
+    fileName: string;
+    fileSize: number;
+    fileMime?: string;
+    rootId?: string;
+    quote?: boolean;
+    threadChat?: boolean;
+  }): Promise<{ messageId: string }> {
+    const payload = encodePutFileMessageRequest(input);
+    const content = await this.gatewayRequest(CMD_PUT_MESSAGE, payload);
+    const messageId = decodePutMessageResponse(content);
+    if (!messageId || messageId.startsWith('-')) {
+      throw new LarkProtocolError('LARK_SEND_REJECTED', '飞书网关没有返回有效文件消息 ID，文件可能未发出');
+    }
+    return { messageId };
+  }
+
+  async forwardMessage(input: {
+    chatId: string;
+    messageId: string;
+    threadId?: string;
+    cid?: string;
+  }): Promise<{ messageId: string; threadId?: string }> {
+    const chatId = input.chatId.trim();
+    const sourceMessageId = input.messageId.trim();
+    const threadId = input.threadId?.trim();
+    if (!chatId || !sourceMessageId) {
+      throw new LarkProtocolError('LARK_FORWARD_INVALID_INPUT', '转发消息需要有效的目标 chatId 和源 messageId');
+    }
+    const payload = encodePutTransmitMessageRequest({
+      chatId,
+      messageId: sourceMessageId,
+      ...(threadId ? { threadId } : {}),
+      ...(input.cid?.trim() ? { cid: input.cid.trim() } : {})
+    });
+    const content = await this.gatewayRequest(CMD_PUT_TRANSMIT_MESSAGE, payload);
+    const decoded = decodePutTransmitMessageResponse(content);
+
+    if (threadId) {
+      const directThread = decoded.threadMessages[threadId]
+        ?? Object.values(decoded.threadMessages).find(info => !info.chatId || info.chatId === chatId)
+        ?? Object.values(decoded.threadMessages)[0];
+      if (directThread) {
+        if (directThread.failed) {
+          throw new LarkProtocolError('LARK_FORWARD_REJECTED', '飞书网关拒绝将卡片转发到目标话题，卡片未发出');
+        }
+        if (directThread.messageId && !directThread.messageId.startsWith('-')) {
+          return { messageId: directThread.messageId, threadId };
+        }
+      }
+      const fallbackMsg = decoded.messages[chatId] ?? Object.values(decoded.messages)[0];
+      if (fallbackMsg?.id && !fallbackMsg.id.startsWith('-') && fallbackMsg.threadId === threadId) {
+        return { messageId: fallbackMsg.id, threadId };
+      }
+      throw new LarkProtocolError('LARK_FORWARD_REJECTED', '飞书网关没有返回有效的话题转发消息 ID，卡片可能未发出');
+    }
+
+    const direct = decoded.messages[chatId] ?? Object.values(decoded.messages)[0];
+    if (direct?.id && !direct.id.startsWith('-')) {
+      return { messageId: direct.id };
+    }
+    const threadFallback = Object.values(decoded.threadMessages).find(info => !info.failed && info.messageId && !info.messageId.startsWith('-'));
+    if (threadFallback) {
+      return { messageId: threadFallback.messageId };
+    }
+    throw new LarkProtocolError('LARK_FORWARD_REJECTED', '飞书网关没有返回有效的转发消息 ID，卡片可能未发出');
+  }
+
+  private async fileHostPost(
+    path: string,
+    action: string,
+    input: { contentType?: string; body: BodyInit }
+  ): Promise<Buffer> {
+    const headers: Record<string, string> = {
+      origin: this.region.webOrigin,
+      referer: `${this.region.webOrigin}/`,
+      'user-agent': USER_AGENT,
+      cookie: this.jar.header()
+    };
+    if (input.contentType) headers['content-type'] = input.contentType;
+    let response: Response;
+    try {
+      response = await this.fetcher(`${this.region.fileHost}${path}`, {
+        method: 'POST',
+        headers,
+        body: input.body,
+        signal: AbortSignal.timeout(FILE_UPLOAD_TIMEOUT_MS)
+      });
+    } catch (error) {
+      throw new LarkProtocolError('LARK_MEDIA_UPLOAD_NETWORK', `${action}请求失败：${errorMessage(error)}`);
+    }
+    this.jar.absorb(response.headers);
+    const raw = Buffer.from(await response.arrayBuffer());
+    if (!response.ok) {
+      if (response.status === 401 || response.status === 403) {
+        throw new LarkProtocolError(
+          'LARK_MEDIA_UPLOAD_AUTH',
+          `${action}鉴权失败（HTTP ${response.status}），飞书登录态可能已失效，请重新登录`
+        );
+      }
+      const detail = raw.toString('utf8').replace(/[\x00-\x08\x0b-\x1f]/g, '').trim().slice(0, 200);
+      throw new LarkProtocolError(
+        'LARK_MEDIA_UPLOAD_HTTP',
+        `${action}失败：HTTP ${response.status}${detail ? `：${detail}` : ''}`
+      );
+    }
+    return raw;
   }
 
   async react(messageId: string, type: string): Promise<{ count: number }> {

@@ -1,4 +1,4 @@
-import type { Locale } from '@agent-dock/agent-dock-shared';
+import { defaultLarkMentionOnProgressCard, type Locale } from '@agent-dock/agent-dock-shared';
 import type { LarkTurnSyncConfig, LarkTurnSyncConfigInput } from './api';
 import { bi, getCurrentLocale } from './i18n';
 
@@ -55,6 +55,7 @@ export const DEFAULT_NEW_LARK_BOT_FORM = {
   groupSessionScope: 'chat' as const,
   peerBotsAllowed: true,
   quietReply: false,
+  mentionOnProgressCard: defaultLarkMentionOnProgressCard,
   queuedSteerMode: 'mid-turn' as const,
   queuedSteerFallbackToInterrupt: false,
   pushIntervalMs: 1_000,

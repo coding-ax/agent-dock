@@ -4,8 +4,8 @@ import { normalizeLarkReactionEmoji } from '@agent-dock/agent-dock-shared';
 /**
  * 飞书 reaction 触发的纯逻辑：配置判定、去重 key、prompt 组装。
  *
- * 飞书只提供 `im.message.reaction.created_v1` 事件；「Pin」只有 OpenAPI，没有事件。
- * 因此这里统一按 reaction 建模，pin 的差异见 docs/2026-11-16-lark-avatar-reaction-trigger.md。
+ * 飞书只提供 `im.message.reaction.created_v1` 事件；「Pin」只有 OpenAPI，没有实时事件，
+ * 因此这里统一按 reaction 建模。
  */
 
 export const reactionRoutes = ['ask', 'main', 'independent'] as const;

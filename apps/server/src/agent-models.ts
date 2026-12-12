@@ -175,10 +175,11 @@ async function discoverThroughAcp(agent: AgentConfig, model?: string): Promise<A
   }
 }
 
-async function discoverThroughCli(agentId: string): Promise<AgentModel[]> {
+async function discoverThroughCli(agentId: string, agentEnv?: Record<string, string>): Promise<AgentModel[]> {
   const definition = cliCommands[agentId];
   if (!definition) return [];
-  const { stdout } = await run(definition.command, definition.args, { timeout: 15_000, maxBuffer: 2 * 1024 * 1024 });
+  const env = agentEnv && Object.keys(agentEnv).length ? { ...process.env, ...agentEnv } : process.env;
+  const { stdout } = await run(definition.command, definition.args, { timeout: 15_000, maxBuffer: 2 * 1024 * 1024, env });
   return definition.parse(stdout);
 }
 
@@ -277,6 +278,45 @@ export function seedAgentModelsCache(
   return parsed;
 }
 
+/**
+ * 同步读取已缓存的模型探测结果，不触发任何冷启动子进程探测。
+ * 供模型路由策略健康检查（GET /api/assistant/routing-policy）与派活期陈旧模型降级使用。
+ */
+export function getCachedAgentModels(
+  agent: AgentConfig,
+  model?: string,
+  engine: ExecutionEngineId = agent.engine ?? 'acpx',
+  nowMs = Date.now()
+): AgentModelsResult | undefined {
+  const keys = model
+    ? [agentModelsCacheKey(agent, model, engine), agentModelsCacheKey(agent, undefined, engine)]
+    : [agentModelsCacheKey(agent, undefined, engine)];
+  for (const key of keys) {
+    const entry = cache.get(key);
+    if (entry && entry.expiresAt > nowMs && entry.value.models.length > 0) {
+      return entry.value;
+    }
+  }
+  for (const key of keys) {
+    const good = lastGoodCache.get(key);
+    if (good && good.value.models.length > 0) {
+      return good.value;
+    }
+  }
+  // 回退：同 agentId 下任意仍有效的缓存目录（例如仅按某具体模型探测过一次）。
+  for (const entry of cache.values()) {
+    if (entry.agentId === agent.id && entry.expiresAt > nowMs && entry.value.models.length > 0) {
+      return entry.value;
+    }
+  }
+  for (const good of lastGoodCache.values()) {
+    if (good.agentId === agent.id && good.value.models.length > 0) {
+      return good.value;
+    }
+  }
+  return undefined;
+}
+
 export interface DiscoverAgentModelsOptions {
   /** 从活跃会话内存复用 configOptions，命中时跳过冷启动子进程探测（#26）。 */
   getActiveConfigOptions?: () => Promise<Array<Record<string, any>> | undefined> | Array<Record<string, any>> | undefined;
@@ -285,7 +325,7 @@ export interface DiscoverAgentModelsOptions {
   /** 测试注入用：替换真实冷探测实现。 */
   probeAcp?: (agent: AgentConfig, model?: string) => Promise<AgentModelsResult | undefined>;
   /** 测试注入用：替换 CLI 兜底探测实现。 */
-  probeCli?: (agentId: string) => Promise<AgentModel[]>;
+  probeCli?: (agentId: string, agentEnv?: Record<string, string>) => Promise<AgentModel[]>;
   /** 测试注入用：自定义时钟。 */
   now?: () => number;
   /** 测试注入用：自定义并发上限。 */
@@ -382,7 +422,7 @@ export async function discoverAgentModels(
     }
     if (!value?.models.length) {
       try {
-        const models = await probeCli(agent.id);
+        const models = await probeCli(agent.id, agent.env);
         if (models.length) value = { models, ...(agent.model ? { defaultModel: agent.model } : {}), reasoningEfforts: value?.reasoningEfforts ?? [], ...(value?.defaultReasoningEffort ? { defaultReasoningEffort: value.defaultReasoningEffort } : {}), source: 'cli' };
       } catch { /* Fall through to the Agent's configured default. */ }
     }

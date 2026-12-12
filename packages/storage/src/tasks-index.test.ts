@@ -91,4 +91,52 @@ describe('tasks_session_created index and firstPromptBySessions (#26)', () => {
       repos.close();
     }
   });
+
+  it('prefers first user-authored task over synthetic system origins and expands cap for protocol-prefixed prompts (#65)', async () => {
+    const repos = createRepositories(':memory:');
+    try {
+      await repos.tasks.save({
+        id: 't_sys_1',
+        sessionId: 'ses_mixed',
+        prompt: '📋 督办 · 1 个事项有变化',
+        origin: 'injected',
+        status: 'completed',
+        createdAt: '2026-10-01T00:00:00.000Z',
+        updatedAt: '2026-10-01T00:00:00.000Z'
+      });
+      await repos.tasks.save({
+        id: 't_user_1',
+        sessionId: 'ses_mixed',
+        prompt: '排查支付接口超时',
+        status: 'completed',
+        createdAt: '2026-10-01T00:01:00.000Z',
+        updatedAt: '2026-10-01T00:01:00.000Z'
+      });
+      await repos.tasks.save({
+        id: 't_only_sys',
+        sessionId: 'ses_sys_only',
+        prompt: '🧹 整理轮次',
+        origin: 'maintenance',
+        status: 'completed',
+        createdAt: '2026-10-01T00:00:00.000Z',
+        updatedAt: '2026-10-01T00:00:00.000Z'
+      });
+      const protocolBlock = `[AgentDock 用户询问卡片协议]\n${'规'.repeat(700)}\n\n修复看板标题清洗`;
+      await repos.tasks.save({
+        id: 't_proto',
+        sessionId: 'ses_proto',
+        prompt: protocolBlock,
+        status: 'completed',
+        createdAt: '2026-10-01T00:00:00.000Z',
+        updatedAt: '2026-10-01T00:00:00.000Z'
+      });
+
+      const prompts = await repos.tasks.firstPromptBySessions(['ses_mixed', 'ses_sys_only', 'ses_proto']);
+      expect(prompts.ses_mixed).toBe('排查支付接口超时');
+      expect(prompts.ses_sys_only).toBe('🧹 整理轮次');
+      expect(prompts.ses_proto).toBe(protocolBlock);
+    } finally {
+      repos.close();
+    }
+  });
 });

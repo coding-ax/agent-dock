@@ -12,12 +12,28 @@ import {
 import { importCookieString, QrLoginSession, type LarkAuthError } from './protocol/auth.js';
 import {
   LarkProtocolClient,
+  LarkProtocolError,
   type LarkProtocolClientLike,
   type LarkProtocolLookup,
   type LarkProtocolStatus
 } from './protocol/client.js';
 import { normalizeAvatarUrl, type LarkChatInfo, type LarkChatterInfo, type LarkIncomingMessage } from './protocol/proto.js';
 import { getRegion, isLarkRegionName } from './protocol/region.js';
+import {
+  LarkAvatarCardError,
+  redactCardBridgeSecrets,
+  validateCardIdempotencyKey,
+  validateLarkAvatarCard,
+  type LarkAvatarCardBridge,
+  type LarkAvatarCardSchema
+} from './card.js';
+import {
+  extractInlineImages,
+  LarkAvatarMediaError,
+  resolveLarkAvatarFile,
+  resolveLarkAvatarImage,
+  type LarkAvatarMediaLimits
+} from './media.js';
 import {
   LarkAvatarIdResolver,
   type LarkChatMatchMode,
@@ -78,13 +94,50 @@ type LarkReplyTarget = {
   threadChat?: boolean;
 };
 
+export interface LarkAvatarSentAttachment {
+  kind: 'image' | 'file';
+  key: string;
+  imageKey?: string;
+  fileKey?: string;
+  messageId: string;
+  source: string;
+  fileName?: string;
+  mimeType?: string;
+  size?: number;
+  uploaded: boolean;
+}
+
+export interface LarkAvatarSentCard {
+  delivery: 'bridge_forward';
+  schema?: LarkAvatarCardSchema;
+  stagedMessageId: string;
+  stagedOpenMessageId?: string;
+  stagedChatId?: string;
+  botAppId?: string;
+  botName?: string;
+  threadId?: string;
+  idempotencyKey?: string;
+  reusedStaged: boolean;
+  idempotentReplay: boolean;
+  /** 是否包含需要原机器人服务端处理回调的交互按钮/表单（URL 跳转按钮开箱即用）。 */
+  hasInteractiveCallbacks?: boolean;
+}
+
 export interface LarkAvatarSendResult {
   messageId: string;
+  /** 当包含图片或文件附件时，按实际发送顺序列出全部消息 ID。 */
+  messageIds?: string[];
   /** 实际发给 Web 网关的会话 ID（Web 内部十进制 id，字符串保存避免丢精度）。 */
   chatId: string;
-  /** 回复目标的十进制/om_* id；直接发送时为 null。 */
+  /** 回复目标的十进制/om_* id（卡片转发进话题时为目标 threadId）；直接发送时为 null。 */
   rootId: string | null;
   mentions: ResolvedLarkMention[];
+  /** 当包含图片或文件附件时，列出逐个附件的 key 与对应消息 ID。 */
+  attachments?: LarkAvatarSentAttachment[];
+  /** 交互卡片经机器人私聊暂存后的源消息 ID（用于追踪与失败恢复重试）。 */
+  stagedMessageId?: string;
+  /** 交互卡片桥接发送的结构化元数据。 */
+  card?: LarkAvatarSentCard;
 }
 
 /** 历史 inbox 里可能存着不可达的 pstatp 头像，读出时统一换成飞书 CDN。 */
@@ -139,6 +192,14 @@ export interface LarkAvatarOptions {
   openChatLookup?(openChatId: string): Promise<{ chatId?: string; name?: string } | undefined>;
   /** 主会话路由：由 daemon 注入，替身本身不持有主会话的仓储。 */
   mainSession?: LarkAvatarMainSession;
+  /** 可选覆盖媒体体积限制（主要用于单测）。 */
+  mediaLimits?: LarkAvatarMediaLimits;
+  /** 交互卡片桥接器：负责机器人与替身身份核验及 1:1 私聊暂存卡片。 */
+  cardBridge?: LarkAvatarCardBridge;
+  /** 可选覆盖卡片暂存后反查 Web 消息 ID 的轮询参数（主要用于单测）。 */
+  cardStageLookup?: { maxAttempts?: number; initialDelayMs?: number; maxDelayMs?: number };
+  /** 可选覆盖卡片 JSON 体积上限（主要用于单测）。 */
+  cardMaxBytes?: number;
 }
 
 export interface LarkAvatarMainSession {
@@ -219,6 +280,17 @@ export interface LarkReactionSourceStatus {
   listenerActive: boolean;
   activeAppIds: string[];
   listenerDisabled: boolean;
+}
+
+/** 替身已发送的回复消息元数据，用于支持在替身消息上添加表情回应触发确认。 */
+export interface LarkAvatarSentReplyMessage {
+  messageId: string;
+  sessionId: string;
+  chatId: string;
+  chatType?: string;
+  threadKey?: string;
+  replyRootId?: string;
+  sentAt: string;
 }
 
 const replySystemPrompt = [
@@ -422,6 +494,11 @@ export class LarkAvatarService {
   private readonly clientFactory: (credentials: LarkAvatarCredentials) => LarkProtocolClientLike;
   private readonly idResolver: LarkAvatarIdResolver;
   private readonly mainSession?: LarkAvatarMainSession;
+  private readonly mediaLimits?: LarkAvatarMediaLimits;
+  private cardBridge?: LarkAvatarCardBridge;
+  private readonly cardStageLookup?: { maxAttempts?: number; initialDelayMs?: number; maxDelayMs?: number };
+  private readonly cardMaxBytes?: number;
+  private readonly stagedCardWaiters = new Set<(message: LarkIncomingMessage) => void>();
   private credentials?: LarkAvatarCredentials;
   private client?: LarkProtocolClientLike;
   private login?: QrLoginSession;
@@ -433,6 +510,8 @@ export class LarkAvatarService {
   private readonly mainRouteNoticed = new Set<string>();
   private readonly recentSentIds = new Map<string, number>();
   private readonly recentSentTexts = new Map<string, number>();
+  /** 替身发出的 Agent 回复消息 → 所属会话映射，用于支持在替身回复上加表情触发交互确认。 */
+  private readonly sentReplyMessages = new Map<string, LarkAvatarSentReplyMessage>();
   /**
    * 替身自己通过 emojiReactions 加的表情，不能反过来触发新轮次。
    * 按「消息 + emoji」记待消费次数：我们无法从 reaction 事件里可靠拿到
@@ -469,6 +548,10 @@ export class LarkAvatarService {
     this.workspace = options.workspace ?? process.cwd();
     this.clientFactory = options.clientFactory ?? (credentials => new LarkProtocolClient({ credentials, fetcher: this.fetcher }));
     this.mainSession = options.mainSession;
+    this.mediaLimits = options.mediaLimits;
+    this.cardBridge = options.cardBridge;
+    this.cardStageLookup = options.cardStageLookup;
+    this.cardMaxBytes = options.cardMaxBytes;
     this.idResolver = new LarkAvatarIdResolver({
       client: () => this.client,
       isLoggedIn: () => Boolean(this.credentials?.cookies.session),
@@ -624,19 +707,64 @@ export class LarkAvatarService {
   }
 
   /**
-   * 发送文本消息：先按群名 / chat_id / 消息关键字 / 姓名解析，再走现有 Web 网关发送。
+   * 发送消息（文字、图片、文件、图文混排或交互卡片）：先按群名 / chat_id / 消息关键字 / 姓名解析，再走现有 Web 网关发送。
    * `replyTo` 默认按引用回复；`inThread` 时回到原话题，话题群沿用 `threadChat` 语义。
+   * 所有图片/文件先完整校验并上传拿到 key 后再发消息，任一失败都不发出残缺消息；
+   * 交互卡片走「校验身份一致 → 机器人 1:1 私聊暂存 → 本人 Web 会话转发」链路，绝不静默降级为纯文本或直接以机器人身份发目标群。
    */
   async sendMessage(input: {
     chat: string;
-    text: string;
+    text?: string;
+    images?: string[];
+    files?: string[];
+    card?: Record<string, unknown>;
+    stagedMessageId?: string;
+    idempotencyKey?: string;
+    bot?: string;
+    cwd?: string;
     replyTo?: string;
     inThread?: boolean;
     at?: string[];
     match?: LarkChatMatchMode;
   }): Promise<LarkAvatarSendResult> {
-    const text = typeof input.text === 'string' ? input.text : '';
-    if (!text.trim()) throw new RuntimeError('INVALID_INPUT', '消息正文不能为空', 400);
+    const hasCard = input.card !== undefined;
+    const stagedMessageId = input.stagedMessageId?.trim() || undefined;
+    const isCardMode = hasCard || Boolean(stagedMessageId);
+    if (isCardMode) {
+      return this.sendCardMessage(input);
+    }
+    if (input.bot?.trim() || input.idempotencyKey?.trim()) {
+      throw new LarkAvatarCardError(
+        'CARD_INCOMPATIBLE_OPTIONS',
+        'bot 与 idempotencyKey 参数仅在发送交互卡片时支持'
+      );
+    }
+
+    const rawText = typeof input.text === 'string' ? input.text : '';
+    const extracted = extractInlineImages(rawText);
+    const explicitImages = (input.images ?? []).map(item => {
+      const value = typeof item === 'string' ? item.trim() : '';
+      if (!value) throw new LarkAvatarMediaError('MEDIA_INVALID_INPUT', 'images 数组不能包含空项');
+      return value;
+    });
+    const explicitFiles = (input.files ?? []).map(item => {
+      const value = typeof item === 'string' ? item.trim() : '';
+      if (!value) throw new LarkAvatarMediaError('MEDIA_INVALID_INPUT', 'files 数组不能包含空项');
+      return value;
+    });
+
+    const text = extracted.text;
+    const imageSources = [...extracted.images, ...explicitImages];
+    const fileSources = explicitFiles;
+    const hasText = Boolean(text.trim());
+    const hasImages = imageSources.length > 0;
+    const hasFiles = fileSources.length > 0;
+    if (!hasText && !hasImages && !hasFiles) {
+      throw new RuntimeError('INVALID_INPUT', '消息正文不能为空：请提供正文、图片、文件或交互卡片', 400);
+    }
+    if (input.at?.length && !hasText) {
+      throw new RuntimeError('INVALID_INPUT', '--at 需要同时提供包含 @姓名 的消息正文', 400);
+    }
 
     const options = input.match ? { match: input.match } : {};
     const chat = await this.idResolver.resolveChat(input.chat, options);
@@ -646,33 +774,696 @@ export class LarkAvatarService {
       ...(input.at?.length ? { mentions: input.at } : {}),
       ...options
     });
-    const missing = target.mentions.find(mention => !text.includes(`@${mention.name}`));
-    if (missing) {
-      throw new RuntimeError(
-        'INVALID_INPUT',
-        `正文里找不到 @${missing.name}；--at 需要正文同时包含对应的 @姓名`,
-        400
-      );
+    if (target.mentions.length) {
+      const missing = target.mentions.find(mention => !text.includes(`@${mention.name}`));
+      if (missing) {
+        throw new RuntimeError(
+          'INVALID_INPUT',
+          `正文里找不到 @${missing.name}；--at 需要正文同时包含对应的 @姓名`,
+          400
+        );
+      }
     }
     const client = this.client;
     if (!client) throw new RuntimeError('NOT_LOGGED_IN', '飞书替身 Web 网关未连接', 401);
 
-    const result = await client.sendText({
-      chatId: chat.webChatId,
-      text,
-      ...(target.mentions.length
-        ? { mentions: target.mentions.map(mention => ({ userId: mention.userId, content: mention.name })) }
-        : {}),
+    const replyOptions = {
       ...(target.rootId !== undefined ? { rootId: target.rootId } : {}),
       ...(target.rootId !== undefined && input.inThread !== true ? { quote: true } : {}),
       ...(target.rootId !== undefined && input.inThread === true && chat.type === 'topic' ? { threadChat: true } : {})
-    });
+    };
+
+    // 纯文本快路径：完全保持历史返回结构不变。
+    if (!hasImages && !hasFiles) {
+      const result = await client.sendText({
+        chatId: chat.webChatId,
+        text,
+        ...(target.mentions.length
+          ? { mentions: target.mentions.map(mention => ({ userId: mention.userId, content: mention.name })) }
+          : {}),
+        ...replyOptions
+      });
+      return {
+        messageId: result.messageId,
+        chatId: chat.webChatId,
+        rootId: target.rootId ?? null,
+        mentions: target.mentions
+      };
+    }
+
+    if (hasImages && !client.sendImage) {
+      throw new RuntimeError('API_UNAVAILABLE', '当前飞书替身 Web 网关客户端不支持发送图片', 501);
+    }
+    if (hasFiles && (!client.uploadFile || !client.sendFile)) {
+      throw new RuntimeError('API_UNAVAILABLE', '当前飞书替身 Web 网关客户端不支持上传或发送文件', 501);
+    }
+
+    const baseDir = input.cwd?.trim() || this.config()?.config.workspace || this.workspace;
+    const resolveOptions = {
+      baseDir,
+      fetcher: this.fetcher,
+      ...(this.mediaLimits ? { limits: this.mediaLimits } : {})
+    };
+
+    // 先完成全部本地/远程校验与类型检测，任一失败立刻中止，绝不发半截消息。
+    const resolvedImages = [];
+    for (const source of imageSources) {
+      resolvedImages.push(await resolveLarkAvatarImage(source, resolveOptions));
+    }
+    const resolvedFiles = [];
+    for (const source of fileSources) {
+      resolvedFiles.push(await resolveLarkAvatarFile(source, resolveOptions));
+    }
+
+    if (resolvedImages.some(image => image.mode === 'bytes') && !client.uploadImage) {
+      throw new RuntimeError('API_UNAVAILABLE', '当前飞书替身 Web 网关客户端不支持上传图片', 501);
+    }
+
+    // 先全部上传拿 key，再按顺序发送（文本 -> 图片 -> 文件）。
+    const preparedImages: Array<{
+      imageKey: string;
+      source: string;
+      fileName?: string;
+      mimeType?: string;
+      size?: number;
+      uploaded: boolean;
+    }> = [];
+    for (const image of resolvedImages) {
+      if (image.mode === 'key') {
+        preparedImages.push({
+          imageKey: image.imageKey,
+          source: image.source,
+          uploaded: false
+        });
+      } else {
+        const uploaded = await client.uploadImage!({
+          bytes: image.bytes,
+          fileName: image.fileName,
+          mimeType: image.mimeType
+        });
+        preparedImages.push({
+          imageKey: uploaded.imageKey,
+          source: image.source,
+          fileName: image.fileName,
+          mimeType: image.mimeType,
+          size: image.size,
+          uploaded: true
+        });
+      }
+    }
+
+    const preparedFiles: Array<{
+      fileKey: string;
+      fileName: string;
+      fileSize: number;
+      fileMime: string;
+      source: string;
+    }> = [];
+    for (const file of resolvedFiles) {
+      const uploaded = await client.uploadFile!({
+        bytes: file.bytes,
+        fileName: file.fileName,
+        mimeType: file.mimeType
+      });
+      preparedFiles.push({
+        fileKey: uploaded.fileKey,
+        fileName: uploaded.fileName,
+        fileSize: uploaded.fileSize,
+        fileMime: uploaded.fileMime,
+        source: file.source
+      });
+    }
+
+    const messageIds: string[] = [];
+    const attachments: LarkAvatarSentAttachment[] = [];
+
+    if (hasText) {
+      const sentText = await client.sendText({
+        chatId: chat.webChatId,
+        text,
+        ...(target.mentions.length
+          ? { mentions: target.mentions.map(mention => ({ userId: mention.userId, content: mention.name })) }
+          : {}),
+        ...replyOptions
+      });
+      messageIds.push(sentText.messageId);
+    }
+
+    for (const image of preparedImages) {
+      const sentImage = await client.sendImage!({
+        chatId: chat.webChatId,
+        imageKey: image.imageKey,
+        ...replyOptions
+      });
+      messageIds.push(sentImage.messageId);
+      attachments.push({
+        kind: 'image',
+        key: image.imageKey,
+        imageKey: image.imageKey,
+        messageId: sentImage.messageId,
+        source: image.source,
+        ...(image.fileName ? { fileName: image.fileName } : {}),
+        ...(image.mimeType ? { mimeType: image.mimeType } : {}),
+        ...(image.size !== undefined ? { size: image.size } : {}),
+        uploaded: image.uploaded
+      });
+    }
+
+    for (const file of preparedFiles) {
+      const sentFile = await client.sendFile!({
+        chatId: chat.webChatId,
+        fileKey: file.fileKey,
+        fileName: file.fileName,
+        fileSize: file.fileSize,
+        ...(file.fileMime ? { fileMime: file.fileMime } : {}),
+        ...replyOptions
+      });
+      messageIds.push(sentFile.messageId);
+      attachments.push({
+        kind: 'file',
+        key: file.fileKey,
+        fileKey: file.fileKey,
+        messageId: sentFile.messageId,
+        source: file.source,
+        fileName: file.fileName,
+        mimeType: file.fileMime,
+        size: file.fileSize,
+        uploaded: true
+      });
+    }
+
     return {
-      messageId: result.messageId,
+      messageId: messageIds[0]!,
+      messageIds,
       chatId: chat.webChatId,
       rootId: target.rootId ?? null,
-      mentions: target.mentions
+      mentions: target.mentions,
+      attachments
     };
+  }
+
+  /**
+   * 以当前登录用户身份发送交互卡片（Bot 私聊暂存 → 身份核验 → Web 会话转发）。
+   * - 任何参数冲突、卡片 JSON 不合法、目标群/话题解析失败都在暂存前快速失败，避免在机器人私聊里留下无效卡片；
+   * - 若暂存已成功但转发失败，返回携带 stagedMessageId 的结构化错误，支持通过 --staged-message-id 或相同 --idempotency-key 安全重试。
+   */
+  private async sendCardMessage(input: {
+    chat: string;
+    text?: string;
+    images?: string[];
+    files?: string[];
+    card?: Record<string, unknown>;
+    stagedMessageId?: string;
+    idempotencyKey?: string;
+    bot?: string;
+    replyTo?: string;
+    inThread?: boolean;
+    at?: string[];
+    match?: LarkChatMatchMode;
+  }): Promise<LarkAvatarSendResult> {
+    const hasText = typeof input.text === 'string' && Boolean(input.text.trim());
+    const hasImages = Boolean(input.images?.length);
+    const hasFiles = Boolean(input.files?.length);
+    if (hasText || hasImages || hasFiles) {
+      throw new LarkAvatarCardError(
+        'CARD_INCOMPATIBLE_OPTIONS',
+        '交互卡片发送不能与 text、images 或 files 同时使用',
+        { hint: '请单独发送交互卡片，或把文字和图片放进卡片 JSON 元素中。' }
+      );
+    }
+    if (input.at?.length) {
+      throw new LarkAvatarCardError(
+        'CARD_INCOMPATIBLE_OPTIONS',
+        '交互卡片转发不支持 at 参数',
+        { hint: '如需在卡片内 @ 成员，请在卡片 JSON 的 markdown 元素中使用 <at id="ou_xxx"></at>。' }
+      );
+    }
+    const replyTo = input.replyTo?.trim();
+    if (replyTo && input.inThread !== true) {
+      throw new LarkAvatarCardError(
+        'CARD_QUOTE_REPLY_UNSUPPORTED',
+        '交互卡片转发不支持引用回复（replyTo 默认按引用回复）',
+        { hint: '如需转发到已有话题内请同时传 --in-thread / inThread: true；否则请移除 --reply-to 直接发送到目标会话。' }
+      );
+    }
+    if (!replyTo && input.inThread === true) {
+      throw new RuntimeError('INVALID_INPUT', '--in-thread 需要同时提供 --reply-to 指定目标话题', 400);
+    }
+
+    const explicitStagedId = input.stagedMessageId?.trim() || undefined;
+    const idempotencyKey = input.idempotencyKey !== undefined
+      ? validateCardIdempotencyKey(input.idempotencyKey)
+      : undefined;
+    const validated = input.card !== undefined
+      ? validateLarkAvatarCard(input.card, { ...(this.cardMaxBytes !== undefined ? { maxBytes: this.cardMaxBytes } : {}) })
+      : undefined;
+    if (!validated && !explicitStagedId) {
+      throw new LarkAvatarCardError('CARD_INVALID_FORMAT', '请提供交互卡片 JSON 对象或已暂存的 stagedMessageId');
+    }
+
+    const client = this.client;
+    if (!client || !this.credentials?.cookies.session) {
+      throw new RuntimeError('NOT_LOGGED_IN', '飞书替身 Web 网关未连接', 401);
+    }
+    if (!client.forwardMessage) {
+      throw new RuntimeError('API_UNAVAILABLE', '当前飞书替身 Web 网关客户端不支持转发消息', 501);
+    }
+
+    const matchOptions = input.match ? { match: input.match } : {};
+    const chat = await this.idResolver.resolveChat(input.chat, matchOptions);
+
+    let targetThreadId: string | undefined;
+    if (replyTo) {
+      targetThreadId = await this.idResolver.resolveThreadId(chat, replyTo);
+      if (!targetThreadId) {
+        throw new LarkAvatarCardError(
+          'CARD_THREAD_TARGET_UNRESOLVED',
+          `目标「${replyTo}」在群「${chat.name || chat.webChatId}」里没有对应的话题 threadId`,
+          { hint: '交互卡片转发仅支持转发到已有话题，无法对普通消息新建话题或引用回复；请指定已有话题内的消息，或去掉 --reply-to / --in-thread 直接发送到会话。' }
+        );
+      }
+    }
+
+    const cardHash = validated ? validated.cardHash : `staged:${explicitStagedId}`;
+    const nowIso = () => this.clock().toISOString();
+    let createdAt = nowIso();
+    let stagedWebMessageId = explicitStagedId && /^\d+$/.test(explicitStagedId) ? explicitStagedId : undefined;
+    let stagedOpenMessageId = explicitStagedId && !/^\d+$/.test(explicitStagedId) ? explicitStagedId : undefined;
+    let stagedChatId: string | undefined;
+    let botAppId: string | undefined;
+    let botName: string | undefined;
+    let reusedStaged = Boolean(explicitStagedId);
+
+    if (idempotencyKey) {
+      const existing = this.store.cardSend(idempotencyKey);
+      if (existing) {
+        const sameTarget = existing.targetChatId === chat.webChatId
+          && (existing.targetThreadId ?? '') === (targetThreadId ?? '');
+        const sameCard = validated
+          ? existing.cardHash === cardHash
+          : Boolean(explicitStagedId && (existing.stagedWebMessageId === explicitStagedId || existing.stagedOpenMessageId === explicitStagedId));
+        if (!sameTarget || !sameCard) {
+          throw new LarkAvatarCardError(
+            'CARD_IDEMPOTENCY_CONFLICT',
+            `idempotencyKey「${idempotencyKey}」已绑定不同的卡片内容或目标会话`,
+            {
+              idempotencyKey,
+              hint: '请更换新的 --idempotency-key，或使用原始卡片与目标会话重试。'
+            }
+          );
+        }
+        createdAt = existing.createdAt;
+        if (existing.state === 'forwarded' && existing.forwardedMessageId) {
+          const resolvedStaged = existing.stagedWebMessageId ?? existing.stagedOpenMessageId ?? '';
+          return {
+            messageId: existing.forwardedMessageId,
+            chatId: chat.webChatId,
+            rootId: targetThreadId ?? null,
+            mentions: [],
+            stagedMessageId: resolvedStaged,
+            card: {
+              delivery: 'bridge_forward',
+              ...(validated ? { schema: validated.schema } : {}),
+              stagedMessageId: resolvedStaged,
+              ...(existing.stagedOpenMessageId ? { stagedOpenMessageId: existing.stagedOpenMessageId } : {}),
+              ...(existing.stagedChatId ? { stagedChatId: existing.stagedChatId } : {}),
+              ...(existing.botAppId ? { botAppId: existing.botAppId } : {}),
+              ...(existing.botName ? { botName: existing.botName } : {}),
+              ...(targetThreadId ? { threadId: targetThreadId } : {}),
+              idempotencyKey,
+              reusedStaged: true,
+              idempotentReplay: true,
+              ...(validated ? { hasInteractiveCallbacks: validated.hasInteractiveCallbacks } : {})
+            }
+          };
+        }
+        if (existing.stagedWebMessageId || existing.stagedOpenMessageId) {
+          stagedWebMessageId = stagedWebMessageId ?? existing.stagedWebMessageId;
+          stagedOpenMessageId = stagedOpenMessageId ?? existing.stagedOpenMessageId;
+          stagedChatId = existing.stagedChatId;
+          botAppId = existing.botAppId;
+          botName = existing.botName;
+          reusedStaged = true;
+        }
+      }
+    }
+
+    const accountState = this.store.getState()?.account;
+    const selfUserId = accountState?.userId || this.credentials.userId;
+    let avatarAccount: LarkAvatarAccount = accountState ?? { userId: selfUserId, name: selfUserId };
+    if (!avatarAccount.email && client.lookup && selfUserId) {
+      try {
+        const lookup = await client.lookup([], [selfUserId]);
+        const selfChatter = lookup.chatters.get(selfUserId) ?? [...lookup.chatters.values()][0];
+        if (selfChatter) {
+          avatarAccount = {
+            ...avatarAccount,
+            ...(selfChatter.name && avatarAccount.name === selfUserId ? { name: selfChatter.name } : {}),
+            ...(selfChatter.email ? { email: selfChatter.email } : {})
+          };
+        }
+      } catch {
+        // 补充邮箱失败不影响后续核验路径。
+      }
+    }
+
+    const pushedCards: LarkIncomingMessage[] = [];
+    const onPushedCard = (message: LarkIncomingMessage) => {
+      if (message.type === 14) pushedCards.push(message);
+    };
+    let stageStartedAtMs: number | undefined;
+
+    if (!stagedWebMessageId && !stagedOpenMessageId) {
+      if (!this.cardBridge) {
+        throw new LarkAvatarCardError(
+          'CARD_BRIDGE_NOT_CONFIGURED',
+          '未配置用于交互卡片桥接的飞书机器人凭证',
+          { hint: '请先在 AgentDock 设置页配置飞书机器人，或设置 LARK_APP_ID / LARK_APP_SECRET 环境变量。' }
+        );
+      }
+      const region = this.store.getState()?.config.region ?? this.credentials.region ?? 'feishu';
+      const lookupWebUser = client.lookup
+        ? async (id: string) => {
+            const result = await client.lookup!([], [id]);
+            const direct = result.chatters.get(id);
+            const chatter = direct ?? (result.chatters.size === 1 ? [...result.chatters.values()][0] : undefined);
+            if (!chatter) return undefined;
+            return {
+              id: chatter.id,
+              ...(chatter.name ? { name: chatter.name } : {}),
+              ...(chatter.email ? { email: chatter.email } : {})
+            };
+          }
+        : undefined;
+
+      const verified = await this.cardBridge.verifyIdentity({
+        avatarAccount,
+        region,
+        ...(input.bot?.trim() ? { bot: input.bot.trim() } : {}),
+        ...(lookupWebUser ? { lookupWebUser } : {})
+      });
+      botAppId = verified.bot.appId;
+      botName = verified.bot.name;
+
+      this.stagedCardWaiters.add(onPushedCard);
+      stageStartedAtMs = Date.now();
+      try {
+        const staged = await this.cardBridge.stageCard({
+          card: validated!.card,
+          avatarAccount,
+          region,
+          ...(input.bot?.trim() ? { bot: input.bot.trim() } : {}),
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          verified
+        });
+        stagedOpenMessageId = staged.openMessageId;
+        stagedWebMessageId = staged.webMessageId;
+        stagedChatId = staged.openChatId;
+        botAppId = staged.bot.appId;
+        botName = staged.bot.name;
+        if (idempotencyKey) {
+          this.store.saveCardSend({
+            idempotencyKey,
+            cardHash,
+            targetChatId: chat.webChatId,
+            ...(targetThreadId ? { targetThreadId } : {}),
+            state: 'staged',
+            botAppId,
+            botName,
+            stagedOpenMessageId,
+            ...(stagedWebMessageId ? { stagedWebMessageId } : {}),
+            ...(stagedChatId ? { stagedChatId } : {}),
+            createdAt,
+            updatedAt: nowIso()
+          });
+        }
+      } catch (error) {
+        this.stagedCardWaiters.delete(onPushedCard);
+        throw error;
+      }
+    }
+
+    try {
+      if (!stagedWebMessageId && stagedOpenMessageId) {
+        stagedWebMessageId = await this.resolveStagedWebMessageId({
+          client,
+          stagedOpenMessageId,
+          stagedChatId,
+          botName,
+          selfUserId,
+          stageStartedAtMs,
+          pushedCards
+        });
+        if (!stagedWebMessageId) {
+          const message = '机器人已向私聊发送暂存卡片，但在当前飞书替身 Web 会话中未查找到该卡片消息';
+          if (idempotencyKey) {
+            this.store.saveCardSend({
+              idempotencyKey,
+              cardHash,
+              targetChatId: chat.webChatId,
+              ...(targetThreadId ? { targetThreadId } : {}),
+              state: 'staged',
+              ...(botAppId ? { botAppId } : {}),
+              ...(botName ? { botName } : {}),
+              stagedOpenMessageId,
+              ...(stagedChatId ? { stagedChatId } : {}),
+              lastError: message,
+              createdAt,
+              updatedAt: nowIso()
+            });
+          }
+          throw new LarkAvatarCardError('CARD_STAGE_NOT_VISIBLE', message, {
+            stagedOpenMessageId,
+            ...(stagedChatId ? { stagedChatId } : {}),
+            ...(botAppId ? { botAppId } : {}),
+            ...(botName ? { botName } : {}),
+            ...(idempotencyKey ? { idempotencyKey } : {}),
+            hint: '请确认机器人私聊对象与当前替身登录的是同一账号，且飞书 Web 会话状态正常后重试。'
+          });
+        }
+        if (idempotencyKey) {
+          this.store.saveCardSend({
+            idempotencyKey,
+            cardHash,
+            targetChatId: chat.webChatId,
+            ...(targetThreadId ? { targetThreadId } : {}),
+            state: 'staged',
+            ...(botAppId ? { botAppId } : {}),
+            ...(botName ? { botName } : {}),
+            stagedOpenMessageId,
+            stagedWebMessageId,
+            ...(stagedChatId ? { stagedChatId } : {}),
+            createdAt,
+            updatedAt: nowIso()
+          });
+        }
+      }
+    } finally {
+      this.stagedCardWaiters.delete(onPushedCard);
+    }
+
+    const forwardSourceId = stagedWebMessageId!;
+    const forwardCid = idempotencyKey
+      ? createHash('sha256').update(`card-fwd:${idempotencyKey}:${chat.webChatId}:${targetThreadId ?? ''}`).digest('hex').slice(0, 24)
+      : undefined;
+
+    let forwarded: { messageId: string; threadId?: string };
+    try {
+      forwarded = await client.forwardMessage({
+        chatId: chat.webChatId,
+        messageId: forwardSourceId,
+        ...(targetThreadId ? { threadId: targetThreadId } : {}),
+        ...(forwardCid ? { cid: forwardCid } : {})
+      });
+    } catch (error) {
+      const safeError = redactCardBridgeSecrets(errorText(error), [
+        this.credentials?.cookies.session,
+        this.credentials?.csrfToken
+      ]);
+      const authFailure = error instanceof LarkProtocolError
+        && (error.code === 'LARK_TICKET_FAILED' || /HTTP 401|HTTP 403/i.test(error.message));
+      if (idempotencyKey) {
+        this.store.saveCardSend({
+          idempotencyKey,
+          cardHash,
+          targetChatId: chat.webChatId,
+          ...(targetThreadId ? { targetThreadId } : {}),
+          state: 'staged',
+          ...(botAppId ? { botAppId } : {}),
+          ...(botName ? { botName } : {}),
+          ...(stagedOpenMessageId ? { stagedOpenMessageId } : {}),
+          stagedWebMessageId: forwardSourceId,
+          ...(stagedChatId ? { stagedChatId } : {}),
+          lastError: safeError,
+          createdAt,
+          updatedAt: nowIso()
+        });
+      }
+      throw new LarkAvatarCardError(
+        'CARD_FORWARD_FAILED',
+        `已通过机器人私聊暂存卡片，但以本人身份转发到目标会话失败：${safeError}`,
+        {
+          statusCode: authFailure ? 401 : 502,
+          stagedMessageId: forwardSourceId,
+          ...(stagedOpenMessageId ? { stagedOpenMessageId } : {}),
+          ...(stagedChatId ? { stagedChatId } : {}),
+          ...(botAppId ? { botAppId } : {}),
+          ...(botName ? { botName } : {}),
+          ...(idempotencyKey ? { idempotencyKey } : {}),
+          hint: idempotencyKey
+            ? `卡片已暂存（stagedMessageId=${forwardSourceId}）；使用相同 --idempotency-key 或 --staged-message-id ${forwardSourceId} 重试可跳过重复暂存。`
+            : `卡片已暂存（stagedMessageId=${forwardSourceId}）；重试时传入 --staged-message-id ${forwardSourceId} 可直接转发而不再重复发机器人私聊。`
+        }
+      );
+    }
+
+    if (idempotencyKey) {
+      this.store.saveCardSend({
+        idempotencyKey,
+        cardHash,
+        targetChatId: chat.webChatId,
+        ...(targetThreadId ? { targetThreadId } : {}),
+        state: 'forwarded',
+        ...(botAppId ? { botAppId } : {}),
+        ...(botName ? { botName } : {}),
+        ...(stagedOpenMessageId ? { stagedOpenMessageId } : {}),
+        stagedWebMessageId: forwardSourceId,
+        ...(stagedChatId ? { stagedChatId } : {}),
+        forwardedMessageId: forwarded.messageId,
+        createdAt,
+        updatedAt: nowIso()
+      });
+    }
+
+    this.recentSentIds.set(forwarded.messageId, Date.now() + 60_000);
+    this.cleanupRecentSent();
+
+    return {
+      messageId: forwarded.messageId,
+      chatId: chat.webChatId,
+      rootId: targetThreadId ?? null,
+      mentions: [],
+      stagedMessageId: forwardSourceId,
+      card: {
+        delivery: 'bridge_forward',
+        ...(validated ? { schema: validated.schema } : {}),
+        stagedMessageId: forwardSourceId,
+        ...(stagedOpenMessageId ? { stagedOpenMessageId } : {}),
+        ...(stagedChatId ? { stagedChatId } : {}),
+        ...(botAppId ? { botAppId } : {}),
+        ...(botName ? { botName } : {}),
+        ...(targetThreadId ? { threadId: targetThreadId } : {}),
+        ...(idempotencyKey ? { idempotencyKey } : {}),
+        reusedStaged,
+        idempotentReplay: false,
+        ...(validated ? { hasInteractiveCallbacks: validated.hasInteractiveCallbacks } : {})
+      }
+    };
+  }
+
+  /**
+   * 把机器人 OpenAPI 返回的私聊 `om_*` 消息解析为当前本人 Web 会话里可转发的内部数字 `messageId`。
+   * 依次尝试：实时 WS 推送缓存 → Web 网关 `messagesByIds` 直查 → `listChats`（按 openChatId 或机器人私聊名定位 DM）+ `history`/`lastMessageId`。
+   */
+  private async resolveStagedWebMessageId(input: {
+    client: LarkProtocolClientLike;
+    stagedOpenMessageId: string;
+    stagedChatId?: string;
+    botName?: string;
+    selfUserId: string;
+    stageStartedAtMs?: number;
+    pushedCards: LarkIncomingMessage[];
+  }): Promise<string | undefined> {
+    if (/^\d+$/.test(input.stagedOpenMessageId)) return input.stagedOpenMessageId;
+    const maxAttempts = Math.max(1, this.cardStageLookup?.maxAttempts ?? 6);
+    const initialDelayMs = Math.max(0, this.cardStageLookup?.initialDelayMs ?? 150);
+    const maxDelayMs = Math.max(initialDelayMs, this.cardStageLookup?.maxDelayMs ?? 1_200);
+    const normalizedBotName = (input.botName ?? '').trim().toLowerCase();
+    const minTimestamp = input.stageStartedAtMs !== undefined ? input.stageStartedAtMs - 15_000 : 0;
+
+    let dmWebChatId: string | undefined;
+
+    const pickNewestCard = (messages: LarkIncomingMessage[]): string | undefined => {
+      const candidates = messages
+        .filter(msg =>
+          msg.type === 14
+          && Boolean(msg.messageId)
+          && msg.fromId !== input.selfUserId
+          && (!minTimestamp || timeMs(msg.createTime, minTimestamp) >= minTimestamp)
+        )
+        .sort((left, right) => (right.position - left.position) || (timeMs(right.createTime, 0) - timeMs(left.createTime, 0)));
+      return candidates[0]?.messageId;
+    };
+
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      // 1. 优先命中实时 WS 推送缓存
+      const pushed = pickNewestCard(
+        dmWebChatId
+          ? input.pushedCards.filter(msg => msg.chatId === dmWebChatId)
+          : input.pushedCards.filter(msg => msg.chatType === 1 || !msg.chatType)
+      );
+      if (pushed) return pushed;
+
+      // 2. 尝试 Web 网关直查（部分测试/兼容网关可直接接受 om_*）
+      if (input.client.messagesByIds) {
+        try {
+          const byId = await input.client.messagesByIds([input.stagedOpenMessageId]);
+          const matched = byId.find(msg => msg.messageId === input.stagedOpenMessageId)
+            ?? (byId.length === 1 ? byId[0] : undefined);
+          if (matched?.messageId && /^\d+$/.test(matched.messageId)) {
+            return matched.messageId;
+          }
+          if (matched?.messageId && matched.type === 14) {
+            return matched.messageId;
+          }
+        } catch {
+          // 真实飞书 Web 网关对 om_* 可能返回 400，继续走 DM 列表 + 历史反查。
+        }
+      }
+
+      // 3. 在本人 Web 会话列表里定位机器人 1:1 私聊并读取最新卡片消息
+      if (input.client.listChats) {
+        try {
+          const chats = await input.client.listChats();
+          const dmChat = (input.stagedChatId ? chats.find(chat => chat.openChatId === input.stagedChatId) : undefined)
+            ?? (normalizedBotName && !normalizedBotName.startsWith('cli_')
+              ? chats.find(chat => chat.type === 1 && chat.name.trim().toLowerCase() === normalizedBotName)
+              : undefined);
+          if (dmChat) {
+            dmWebChatId = dmChat.id;
+            const pushedForDm = pickNewestCard(input.pushedCards.filter(msg => msg.chatId === dmChat.id));
+            if (pushedForDm) return pushedForDm;
+
+            if (input.client.history && dmChat.lastMessagePosition > 0) {
+              const recent = await input.client.history(dmChat.id, dmChat.lastMessagePosition, 10);
+              const fromHistory = pickNewestCard(recent);
+              if (fromHistory) return fromHistory;
+            }
+            if (dmChat.lastMessageId && /^\d+$/.test(dmChat.lastMessageId)) {
+              if (input.client.messagesByIds) {
+                try {
+                  const latest = await input.client.messagesByIds([dmChat.lastMessageId]);
+                  const verified = pickNewestCard(latest);
+                  if (verified) return verified;
+                } catch {
+                  // 忽略单次查询失败
+                }
+              } else {
+                return dmChat.lastMessageId;
+              }
+            }
+          }
+        } catch {
+          // 网络抖动允许在下一轮重试
+        }
+      }
+
+      if (attempt + 1 < maxAttempts) {
+        const delay = Math.min(maxDelayMs, initialDelayMs * Math.pow(2, attempt));
+        if (delay > 0) await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+    return undefined;
   }
 
   async saveConfig(input: Partial<LarkAvatarConfig>): Promise<PublicLarkAvatarState> {
@@ -927,6 +1718,11 @@ export class LarkAvatarService {
     this.idResolver.clear();
   }
 
+  /** 仅隔离沙箱：替换交互卡片桥接器，便于端到端演练卡片暂存与身份核验链路。 */
+  attachTestCardBridge(bridge: LarkAvatarCardBridge | undefined): void {
+    this.cardBridge = bridge;
+  }
+
   /** 仅隔离沙箱：注入一条模拟飞书推送，并等待该聊天的触发队列跑完。 */
   async ingestTestMessage(message: LarkIncomingMessage): Promise<boolean> {
     const handled = await this.handleIncomingMessage(message, false);
@@ -1179,6 +1975,11 @@ export class LarkAvatarService {
   }
 
   private async handleIncomingMessage(message: LarkIncomingMessage, backfill = false): Promise<boolean> {
+    if (message.type === 14 && message.messageId && this.stagedCardWaiters.size > 0) {
+      for (const listener of [...this.stagedCardWaiters]) {
+        try { listener(message); } catch { /* ignore waiter errors */ }
+      }
+    }
     const credentials = this.credentials;
     const state = this.store.getState();
     if (!credentials || !state || this.closed) return false;
@@ -1680,7 +2481,7 @@ export class LarkAvatarService {
       const result = await this.runtime.send(input.sessionId, input.agentPrompt);
       if (replyForwardMode === 'none') return;
       const text = cleanReply(result.finalText ?? '');
-      if (text) await this.sendAgentText({ item: input.item, text, ...(input.replyTarget ? { replyTarget: input.replyTarget } : {}) });
+      if (text) await this.sendAgentText({ item: input.item, sessionId: input.sessionId, text, ...(input.replyTarget ? { replyTarget: input.replyTarget } : {}) });
       return;
     }
 
@@ -1709,7 +2510,7 @@ export class LarkAvatarService {
       if (!text) return;
       sendChain = sendChain.then(async () => {
         try {
-          await this.sendAgentText({ item: input.item, text, ...(input.replyTarget ? { replyTarget: input.replyTarget } : {}) });
+          await this.sendAgentText({ item: input.item, sessionId: input.sessionId, text, ...(input.replyTarget ? { replyTarget: input.replyTarget } : {}) });
           sentAny = true;
         } catch (error) {
           this.log.warn(`飞书替身发送 AgentText 失败：${error instanceof Error ? error.message : String(error)}`);
@@ -1817,6 +2618,7 @@ export class LarkAvatarService {
         if (!sentAny && terminal) {
           await this.sendAgentText({
             item: input.item,
+            sessionId: input.sessionId,
             text: terminal === 'completed' ? 'Agent 已完成，但没有返回文本。' : `Agent 本轮没有返回文本（${terminal}）。`,
             ...(input.replyTarget ? { replyTarget: input.replyTarget } : {})
           }).catch(() => undefined);
@@ -1830,6 +2632,7 @@ export class LarkAvatarService {
           try {
             await this.sendAgentText({
               item: input.item,
+              sessionId: input.sessionId,
               text: finalText,
               ...(input.replyTarget ? { replyTarget: input.replyTarget } : {})
             });
@@ -1851,6 +2654,7 @@ export class LarkAvatarService {
 
   private async sendAgentText(input: {
     item: LarkAvatarInboxItem;
+    sessionId?: string;
     text: string;
     replyTarget?: LarkReplyTarget;
   }): Promise<void> {
@@ -1888,6 +2692,17 @@ export class LarkAvatarService {
         const sentAt = this.clock().toISOString();
         this.store.saveDraft({ ...draft, state: 'sent', sentMessageId: result.messageId, sentAt, updatedAt: sentAt });
         this.rememberSent(result.messageId, chunk);
+        if (input.sessionId && result.messageId) {
+          this.rememberSentReplyMessage({
+            messageId: result.messageId,
+            sessionId: input.sessionId,
+            chatId: input.item.chatId,
+            chatType: input.item.chatType,
+            threadKey: input.item.threadKey,
+            ...(input.replyTarget?.rootId ? { replyRootId: input.replyTarget.rootId } : {}),
+            sentAt
+          });
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         this.store.saveDraft({
@@ -2352,6 +3167,27 @@ export class LarkAvatarService {
 
   reactionTriggers(limit = 20): LarkReactionTriggerSummary[] {
     return this.store.listReactionTriggers(limit).map(reactionTriggerSummary);
+  }
+
+  /** 记录替身回复消息与会话的关联，供表情回应确认按 messageId 精准反查。 */
+  rememberSentReplyMessage(record: LarkAvatarSentReplyMessage): void {
+    const messageId = record.messageId.trim();
+    const sessionId = record.sessionId.trim();
+    if (!messageId || !sessionId) return;
+    if (this.sentReplyMessages.has(messageId)) {
+      this.sentReplyMessages.delete(messageId);
+    }
+    this.sentReplyMessages.set(messageId, { ...record, messageId, sessionId });
+    if (this.sentReplyMessages.size > 2_000) {
+      const oldest = this.sentReplyMessages.keys().next().value;
+      if (oldest) this.sentReplyMessages.delete(oldest);
+    }
+  }
+
+  /** 按飞书消息 ID 查询是否为替身最近发出的会话回复消息。 */
+  findSentReplyMessage(messageId: string): LarkAvatarSentReplyMessage | undefined {
+    const trimmed = messageId.trim();
+    return trimmed ? this.sentReplyMessages.get(trimmed) : undefined;
   }
 
   /** 设置页/CLI 的排障入口：最近一次事件（含跳过原因）+ 最近账本。 */

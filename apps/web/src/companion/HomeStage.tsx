@@ -11,6 +11,7 @@ import { DraftComposer } from '../DraftComposer';
 import { agentModelsQueryKey, loadAgentModels, readCachedAgentModels } from '../model-cache';
 import { Kitten } from './Kitten';
 import { greeting, pickKittenName, type KittenMood } from './companion-model';
+import { isAbsoluteWorkspacePath } from './adopt-model';
 import { anchorRect, burst, KITTEN_TRANSITION_NAME, prefersReducedMotion, useAnchor } from './effects';
 import { DEFAULT_KITTEN_NAME, useCompanion, useCompanionNav, type CompanionInfo } from './useCompanion';
 import { useCompanionStore, type HomeTarget } from './companion-store';
@@ -123,18 +124,18 @@ export function HomeStage({ agents, sessions, editorRef, onCreated, askUserQuest
     ? agentId
     : sessions.find(session => !session.archivedAt && usableAgents.some(agent => agent.id === session.agentId))?.agentId || usableAgents[0]?.id || '';
   const selectedAgent = usableAgents.find(agent => agent.id === effectiveAgentId);
-  const defaultWorkspace = selectedAgent?.cwd || capabilities.data?.workingDirectory;
   const homeDirectory = capabilities.data?.homeDirectory;
+  const defaultWorkspace = homeDirectory || selectedAgent?.cwd || capabilities.data?.workingDirectory;
   const workspaceOptions = useMemo(() => {
     const seen = new Set<string>();
     const list: string[] = [];
-    for (const path of [defaultWorkspace, ...sessions.map(session => session.cwd)]) {
+    for (const path of [homeDirectory, selectedAgent?.cwd, capabilities.data?.workingDirectory, ...sessions.map(session => session.cwd)]) {
       if (!path || seen.has(path)) continue;
       seen.add(path);
       list.push(path);
     }
     return list.slice(0, 20);
-  }, [defaultWorkspace, sessions]);
+  }, [homeDirectory, selectedAgent?.cwd, capabilities.data?.workingDirectory, sessions]);
 
   // 认领时就选好模型和思考深度：默认跟随 Agent，也可以当场定下来。
   // 模型目录取决于 Agent（换 Agent 后模型 id 不通用），所以换 Agent 时要清空重查。
@@ -200,8 +201,8 @@ export function HomeStage({ agents, sessions, editorRef, onCreated, askUserQuest
 
   const startAdopt = () => {
     const nextCwd = cwd.trim();
-    if (nextCwd && !nextCwd.startsWith('/')) {
-      setError(L("工作目录请填绝对路径，例如 /Users/you/project", "Enter an absolute directory path, e.g., /Users/you/project"));
+    if (nextCwd && !isAbsoluteWorkspacePath(nextCwd)) {
+      setError(L("工作目录请填绝对路径，例如 /Users/you/project 或 D:\\code", "Enter an absolute directory path, e.g., /Users/you/project or D:\\code"));
       return;
     }
     adopt.mutate();
@@ -287,9 +288,16 @@ export function HomeStage({ agents, sessions, editorRef, onCreated, askUserQuest
               </div>
             </div>
             {models.data?.warning && <p className="mt-1.5 break-words text-[11px] leading-4 text-amber-600 [overflow-wrap:anywhere]">{L("这个 Agent 的配置没读出来：", "Could not read Agent config:")}{models.data.warning}  {L("如果一直这样，先检查它是否已登录。", "If this persists, verify the Agent CLI is logged in.")}</p>}
-            <div className="mt-4 text-[12.5px] font-medium text-zinc-600">{L("常驻目录", "Default Workspace")} <span className="font-normal text-zinc-400">{L("可选，派活时仍可指定别的目录", "Optional; you can still pick another directory per task")}</span></div>
+            <div className="mt-4 flex items-center justify-between gap-2 text-[12.5px] font-medium text-zinc-600">
+              <span>{L("常驻目录", "Default Workspace")} <span className="font-normal text-zinc-400">{L("可选，主会话与侧边任务默认使用此目录", "Optional; used by the main session and side tasks by default")}</span></span>
+              {homeDirectory && cwd.trim() !== homeDirectory && (
+                <button type="button" disabled={phase === 'adopting'} onClick={() => setCwd(homeDirectory)} className="shrink-0 text-[11.5px] font-normal text-zinc-500 underline underline-offset-2 hover:text-zinc-900 disabled:opacity-50">
+                  {L("使用 ~", "Use ~")}
+                </button>
+              )}
+            </div>
             <div className="mt-2 flex min-w-0 max-w-full items-center gap-1.5">
-              <input list="adopt-workspaces" value={cwd} disabled={phase === 'adopting'} onChange={event => setCwd(event.target.value)} placeholder={defaultWorkspace ?? L("绝对路径，例如 /Users/you/project", "Absolute path, e.g., /Users/you/project")} aria-label={L("常驻目录", "Default Workspace")} title={cwd.trim() || defaultWorkspace || undefined} spellCheck={false} className="ui-field h-9 w-0 min-w-0 max-w-full flex-1 truncate rounded-xl border border-zinc-300 bg-white px-3 font-mono text-[12.5px] text-zinc-800 outline-none placeholder:font-sans placeholder:text-zinc-400 disabled:opacity-60"/>
+              <input list="adopt-workspaces" value={cwd} disabled={phase === 'adopting'} onChange={event => setCwd(event.target.value)} placeholder={defaultWorkspace ?? L("绝对路径，例如 /Users/you/project 或 D:\\code", "Absolute path, e.g., /Users/you/project or D:\\code")} aria-label={L("常驻目录", "Default Workspace")} title={cwd.trim() || defaultWorkspace || undefined} spellCheck={false} className="ui-field h-9 w-0 min-w-0 max-w-full flex-1 truncate rounded-xl border border-zinc-300 bg-white px-3 font-mono text-[12.5px] text-zinc-800 outline-none placeholder:font-sans placeholder:text-zinc-400 disabled:opacity-60"/>
               {capabilities.data?.directoryPicker && <button type="button" disabled={phase === 'adopting' || pickDirectory.isPending} onClick={() => pickDirectory.mutate()} title={pickDirectory.isPending ? L("选择中…", "Selecting…") : L("选择目录", "Browse")} aria-label={L("选择目录", "Browse")} className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-zinc-200 text-zinc-500 transition-colors hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-50">{pickDirectory.isPending ? <RefreshCw size={14} className="animate-spin"/> : <FolderOpen size={14}/>}</button>}
             </div>
             {cwd.trim() && <p className="mt-1.5 break-all font-mono text-[11.5px] leading-4 text-zinc-400" title={cwd.trim()}>{cwd.trim()}</p>}

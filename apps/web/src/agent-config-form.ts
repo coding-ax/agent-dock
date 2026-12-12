@@ -1,13 +1,47 @@
+import {
+  isSensitiveAgentEnvKey,
+  isValidAgentEnvKey,
+  isValidAgentExtraModelId,
+  mergeAgentEnv,
+  normalizeAgentExtraModels,
+  parseAgentExtraModelsInput,
+  resolveAgentEnvLayers
+} from '@agent-dock/agent-dock-shared';
 import type { Agent } from './api';
 import { bi } from './i18n';
+
+export {
+  isSensitiveAgentEnvKey,
+  isValidAgentEnvKey,
+  isValidAgentExtraModelId,
+  normalizeAgentExtraModels,
+  parseAgentExtraModelsInput
+};
+
+export interface EnvEntryDraft {
+  /** 前端列表渲染稳定 key，避免编辑变量名时输入失焦。 */
+  uid: string;
+  key: string;
+  value: string;
+}
+
+export interface EnvEntryError {
+  index: number;
+  uid: string;
+  field: 'key' | 'value';
+  message: string;
+}
+
+export interface DotenvParseError {
+  line: number;
+  message: string;
+}
 
 /**
  * Agent 表单的草稿与校验。
  *
- * 保留最常用的字段：名称、启动命令、启动参数（可选）、工作目录（可选）。
- *
- * 其余字段（协议、超时、补充模型、模型、reasoning effort、pause/resume、权限模式、
- * 环境变量、系统提示词）仍由扫描/探测或 schema 默认值承担，不增加冗余配置项。
+ * - 自定义 Agent 可编辑：名称、启动命令、启动参数（可选）、工作目录（可选）、额外环境变量（可选）、额外模型（可选）。
+ * - 内置 Agent 的名称/命令/参数/工作目录由本机扫描得出（只读），额外环境变量与额外模型允许覆盖与增删。
  *
  * id 不再由用户填写：从名称派生。内置 Agent 的 id 是机器给的且不可改（AGENT_ID_IMMUTABLE），
  * 自定义 Agent 让人手填 id 只是多一个要解释的规则。
@@ -17,6 +51,8 @@ export interface AgentFormDraft {
   command: string;
   args?: string;
   cwd: string;
+  envEntries?: EnvEntryDraft[];
+  extraModels?: string[];
 }
 
 export interface FormError { field: keyof AgentFormDraft; message: string }
@@ -33,6 +69,178 @@ export interface KnownCliLaunchHint {
 }
 
 const idPattern = /^[a-z0-9][a-z0-9-_]*$/;
+let envEntryUidSeq = 0;
+
+export function makeEnvEntryUid(): string {
+  envEntryUidSeq += 1;
+  return `env_${envEntryUidSeq}`;
+}
+
+export function createEnvEntry(key = '', value = ''): EnvEntryDraft {
+  return { uid: makeEnvEntryUid(), key, value };
+}
+
+export function envRecordToEntries(record?: Record<string, string>): EnvEntryDraft[] {
+  return Object.entries(record ?? {}).map(([key, value]) => createEnvEntry(key, value));
+}
+
+export function validateEnvEntries(entries: EnvEntryDraft[] = []): EnvEntryError[] {
+  const errors: EnvEntryError[] = [];
+  const seen = new Map<string, number>();
+
+  entries.forEach((entry, index) => {
+    const trimmedKey = entry.key.trim();
+    const isCompletelyBlank = !trimmedKey && entry.value === '';
+    if (isCompletelyBlank) return;
+
+    if (!trimmedKey) {
+      errors.push({
+        index,
+        uid: entry.uid,
+        field: 'key',
+        message: bi('环境变量名不能为空', 'Variable name is required')
+      });
+    } else if (!isValidAgentEnvKey(trimmedKey)) {
+      errors.push({
+        index,
+        uid: entry.uid,
+        field: 'key',
+        message: bi(
+          '变量名仅允许字母、数字与下划线，且不能以数字开头',
+          'Use letters, digits, and underscores only; cannot start with a digit'
+        )
+      });
+    } else if (seen.has(trimmedKey)) {
+      errors.push({
+        index,
+        uid: entry.uid,
+        field: 'key',
+        message: bi(`重复的环境变量名：${trimmedKey}`, `Duplicate variable name: ${trimmedKey}`)
+      });
+    } else {
+      seen.set(trimmedKey, index);
+    }
+
+    if (entry.value.includes('\0')) {
+      errors.push({
+        index,
+        uid: entry.uid,
+        field: 'value',
+        message: bi('变量值不能包含空字符', 'Value cannot contain NUL characters')
+      });
+    }
+  });
+
+  return errors;
+}
+
+export function entriesToEnvRecord(entries: EnvEntryDraft[] = []): Record<string, string> {
+  const result: Record<string, string> = {};
+  for (const entry of entries) {
+    const key = entry.key.trim();
+    if (!key && entry.value === '') continue;
+    if (!key) continue;
+    result[key] = entry.value.trim();
+  }
+  return result;
+}
+
+/** 将 Key-Value 列表格式化为易读的 `.env` 文本。 */
+export function formatDotenvText(entries: EnvEntryDraft[] = []): string {
+  const lines: string[] = [];
+  for (const entry of entries) {
+    const key = entry.key.trim();
+    if (!key && entry.value === '') continue;
+    const rawValue = entry.value;
+    const needsQuotes = rawValue !== rawValue.trim()
+      || /[\r\n"'#]/.test(rawValue);
+    const serialized = needsQuotes
+      ? `"${rawValue.replace(/\\/g, '\\\\').replace(/"/g, '\\"').replace(/\r/g, '\\r').replace(/\n/g, '\\n')}"`
+      : rawValue;
+    lines.push(`${key}=${serialized}`);
+  }
+  return lines.join('\n');
+}
+
+function unescapeDoubleQuoted(value: string): string {
+  let out = '';
+  for (let i = 0; i < value.length; i += 1) {
+    const ch = value[i]!;
+    if (ch === '\\' && i + 1 < value.length) {
+      const next = value[i + 1]!;
+      if (next === 'n') { out += '\n'; i += 1; continue; }
+      if (next === 'r') { out += '\r'; i += 1; continue; }
+      if (next === 't') { out += '\t'; i += 1; continue; }
+      if (next === '"' || next === '\\') { out += next; i += 1; continue; }
+    }
+    out += ch;
+  }
+  return out;
+}
+
+/** 解析 `.env` 文本（支持 `#` 注释、空行、可选 `export ` 前缀、单双引号值）。 */
+export function parseDotenvText(text: string): { entries: EnvEntryDraft[]; errors: DotenvParseError[] } {
+  const entries: EnvEntryDraft[] = [];
+  const errors: DotenvParseError[] = [];
+  const seen = new Set<string>();
+  const lines = text.split(/\r?\n/);
+
+  lines.forEach((rawLine, idx) => {
+    const lineNumber = idx + 1;
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) return;
+
+    const body = trimmed.replace(/^export\s+/, '');
+    const eqIndex = body.indexOf('=');
+    if (eqIndex === -1) {
+      errors.push({
+        line: lineNumber,
+        message: bi(`第 ${lineNumber} 行缺少「=」分隔符`, `Line ${lineNumber} is missing "="`)
+      });
+      return;
+    }
+
+    const key = body.slice(0, eqIndex).trim();
+    if (!key || !isValidAgentEnvKey(key)) {
+      errors.push({
+        line: lineNumber,
+        message: bi(
+          `第 ${lineNumber} 行变量名不合法（仅允许字母、数字与下划线，且不能以数字开头）：${key || '(空)'}`,
+          `Line ${lineNumber}: invalid variable name "${key || '(empty)'}"`
+        )
+      });
+      return;
+    }
+    if (seen.has(key)) {
+      errors.push({
+        line: lineNumber,
+        message: bi(`第 ${lineNumber} 行存在重复的变量名：${key}`, `Line ${lineNumber}: duplicate variable "${key}"`)
+      });
+      return;
+    }
+    seen.add(key);
+
+    const rawVal = body.slice(eqIndex + 1).trim();
+    let value = rawVal;
+    if (rawVal.length >= 2 && rawVal.startsWith('"') && rawVal.endsWith('"')) {
+      value = unescapeDoubleQuoted(rawVal.slice(1, -1));
+    } else if (rawVal.length >= 2 && rawVal.startsWith("'") && rawVal.endsWith("'")) {
+      value = rawVal.slice(1, -1);
+    }
+
+    if (value.includes('\0')) {
+      errors.push({
+        line: lineNumber,
+        message: bi(`第 ${lineNumber} 行变量值不能包含空字符`, `Line ${lineNumber}: value cannot contain NUL characters`)
+      });
+      return;
+    }
+
+    entries.push(createEnvEntry(key, value));
+  });
+
+  return { entries, errors };
+}
 
 /** 将单行参数字符串按空白与基础引号拆分为 argv 数组。 */
 export function parseAgentArgs(raw?: string): string[] {
@@ -175,12 +383,54 @@ export function detectKnownCliLaunchHint(command: string, argsRaw = ''): KnownCl
   return undefined;
 }
 
+export function mergeExtraModelsInput(
+  existing: ReadonlyArray<string> = [],
+  rawInput: string
+): { models: string[]; added: string[]; duplicates: string[] } {
+  const current = normalizeAgentExtraModels(existing);
+  const seen = new Set(current);
+  const parsed = parseAgentExtraModelsInput(rawInput);
+  const added: string[] = [];
+  const duplicates: string[] = [];
+  for (const id of parsed) {
+    if (seen.has(id)) {
+      duplicates.push(id);
+    } else {
+      seen.add(id);
+      added.push(id);
+    }
+  }
+  return {
+    models: added.length ? [...current, ...added] : current,
+    added,
+    duplicates
+  };
+}
+
+export function formatExtraModelsText(models?: ReadonlyArray<string>): string {
+  return normalizeAgentExtraModels(models).join('\n');
+}
+
+export function validateExtraModels(models: ReadonlyArray<string> = []): string | undefined {
+  for (const raw of models) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    if (!isValidAgentExtraModelId(trimmed)) {
+      return bi('模型 ID 不能包含控制字符', 'Model ID cannot contain control characters');
+    }
+  }
+  return undefined;
+}
+
 export function agentToDraft(agent?: Agent): AgentFormDraft {
+  const userEnv = agent ? resolveAgentEnvLayers(agent).userEnv : {};
   return {
     name: agent?.name ?? '',
     command: agent?.command ?? '',
     args: formatAgentArgs(agent?.args),
-    cwd: agent?.cwd ?? ''
+    cwd: agent?.cwd ?? '',
+    envEntries: envRecordToEntries(userEnv),
+    extraModels: normalizeAgentExtraModels(agent?.extraModels)
   };
 }
 
@@ -214,34 +464,83 @@ export function uniqueAgentId(name: string, taken: Iterable<string>): string {
   }
 }
 
-export function validateDraft(draft: AgentFormDraft): FormError[] {
+export function validateDraft(draft: AgentFormDraft, options: { builtin?: boolean } = {}): FormError[] {
   const errors: FormError[] = [];
-  if (!draft.name.trim()) errors.push({ field: 'name', message: bi("名称不能为空", "Name is required") });
-  if (!draft.command.trim()) errors.push({ field: 'command', message: bi("启动命令不能为空", "Launch command is required") });
+  if (!options.builtin) {
+    if (!draft.name.trim()) errors.push({ field: 'name', message: bi('名称不能为空', 'Name is required') });
+    if (!draft.command.trim()) errors.push({ field: 'command', message: bi('启动命令不能为空', 'Launch command is required') });
+  }
+  const envErrors = validateEnvEntries(draft.envEntries);
+  if (envErrors.length) {
+    errors.push({ field: 'envEntries', message: envErrors[0]!.message });
+  }
+  const extraModelsError = validateExtraModels(draft.extraModels);
+  if (extraModelsError) {
+    errors.push({ field: 'extraModels', message: extraModelsError });
+  }
   return errors;
 }
 
-export function canSave(draft: AgentFormDraft): boolean {
-  return validateDraft(draft).length === 0;
+export function canSave(
+  draft: AgentFormDraft,
+  options: { builtin?: boolean; dotenvErrors?: DotenvParseError[] } = {}
+): boolean {
+  return validateDraft(draft, options).length === 0 && !(options.dotenvErrors?.length);
 }
 
 /**
- * 表单 → API 提交体。
- *
- * 只下发这三个字段。被移除的字段不再出现在提交体里，于是服务端 schema 的默认值生效——
- * 编辑一个存量 Agent 时，它原有的 args/env/systemPrompt 等值会保持原样吗？不会：
- * updateAgent 是按提交体合并的，未提交的字段走 schema 默认值。这正是我们要的语义
- * （这些字段已无法从 UI 编辑，任由它们保留旧值只会让库里出现表里不一的行），
- * 但内置 Agent 不受影响——它们每次启动都由 scanBuiltinAgents 重写。
+ * 表单 → 创建自定义 Agent 的 API 提交体。
  */
 export function draftToPayload(draft: AgentFormDraft) {
   const args = parseAgentArgs(draft.args);
+  const env = entriesToEnvRecord(draft.envEntries);
+  const hasEnv = Object.keys(env).length > 0;
+  const extraModels = normalizeAgentExtraModels(draft.extraModels);
   return {
     name: draft.name.trim(),
     command: draft.command.trim(),
     // 启动参数留空时不下发，让服务端 schema 默认值生效；填写时按 argv 数组传给服务端。
     ...(args.length ? { args } : {}),
     // 空字符串表示「跟随会话 cwd」，不下发这个键，避免把空串写成一个真实的空路径。
-    ...(draft.cwd.trim() ? { cwd: draft.cwd.trim() } : {})
+    ...(draft.cwd.trim() ? { cwd: draft.cwd.trim() } : {}),
+    ...(hasEnv ? { env, userEnv: env } : {}),
+    ...(extraModels.length ? { extraModels } : {})
+  };
+}
+
+/**
+ * 表单 → 更新已有 Agent（含内置与自定义）的 `PUT /api/agents/:id` 提交体。
+ *
+ * - 内置 Agent：完整保留扫描得到的命令、参数、协议、版本、超时与 defaultEnv，仅更新 userEnv、合并后的 env 与 extraModels。
+ * - 自定义 Agent：提交表单编辑后的名称、命令、参数、工作目录、环境变量与额外模型，并保留已有执行引擎等扩展配置。
+ */
+export function updateAgentPayload(selected: Agent, draft: AgentFormDraft) {
+  const userEnv = entriesToEnvRecord(draft.envEntries);
+  const nextExtraModels = draft.extraModels !== undefined
+    ? normalizeAgentExtraModels(draft.extraModels)
+    : normalizeAgentExtraModels(selected.extraModels);
+  if (selected.builtin) {
+    const defaultEnv = selected.defaultEnv ?? {};
+    const { extraModels: _oldExtraModels, ...restBuiltin } = selected;
+    return {
+      ...restBuiltin,
+      userEnv,
+      env: mergeAgentEnv(defaultEnv, userEnv),
+      ...(nextExtraModels.length ? { extraModels: nextExtraModels } : {})
+    };
+  }
+  const args = parseAgentArgs(draft.args);
+  const cwd = draft.cwd.trim();
+  const { cwd: _oldCwd, defaultEnv: _oldDefaultEnv, extraModels: _oldExtraModels, ...rest } = selected;
+  return {
+    ...rest,
+    id: selected.id,
+    name: draft.name.trim(),
+    command: draft.command.trim(),
+    args,
+    ...(cwd ? { cwd } : {}),
+    userEnv,
+    env: userEnv,
+    ...(nextExtraModels.length ? { extraModels: nextExtraModels } : {})
   };
 }

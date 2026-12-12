@@ -1,9 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
-import { ASSISTANT_REPLY_ORIGIN, now, type RepositoryBundle } from '@agent-dock/agent-dock-shared';
+import { ASSISTANT_REPLY_ORIGIN, now, RuntimeError, type RepositoryBundle } from '@agent-dock/agent-dock-shared';
 import {
   AssistantService, buildMainSystemPrompt, buildSuperagentDirective, buildTaskPrompt, classifyMainTurn,
   classifyWatchOutcome, shouldSuppressStopSignal, summarizeLastAssistantReply,
@@ -294,6 +294,35 @@ describe('AssistantService', () => {
     expect(await service.getCompanion()).toBeUndefined();
   });
 
+  it('expands home-relative cwd in createMainSession and omits blank cwd', async () => {
+    const { repos, service, runtime } = harness();
+    await service.initialize();
+    let seq = 0;
+    runtime.start.mockImplementation(async (input: { agentId: string; cwd?: string; source?: string }) => {
+      const session = {
+        id: `ses_home_${++seq}`,
+        agentId: input.agentId,
+        state: 'idle' as const,
+        cwd: input.cwd ?? '/default',
+        runId: `run_${seq}`,
+        source: input.source,
+        createdAt: now(),
+        updatedAt: now()
+      };
+      await repos.sessions.save(session);
+      return session;
+    });
+
+    await service.createMainSession({ agentId: 'claude', cwd: '~/code' });
+    expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: resolve(homedir(), 'code') }));
+
+    await service.createMainSession({ agentId: 'claude', cwd: '~' });
+    expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({ cwd: homedir() }));
+
+    await service.createMainSession({ agentId: 'claude', cwd: '   ' });
+    expect(runtime.start.mock.calls.at(-1)?.[0]).not.toHaveProperty('cwd');
+  });
+
   it('falls back to the default name for a main session that was never named', async () => {
     const { repos, service } = harness();
     await service.initialize();
@@ -313,7 +342,7 @@ describe('AssistantService', () => {
     expect((await repos.sessions.get('ses_main'))?.systemPrompt).toBe(buildMainSystemPrompt());
   });
 
-  it('inherits the main session agent and cwd and tells the side session to report', async () => {
+  it('defaults side tasks to inheriting main cwd and tells the side session to report', async () => {
     const { repos, service, runtime } = harness();
     await service.initialize();
     const main = await mainSession(repos);
@@ -333,7 +362,7 @@ describe('AssistantService', () => {
     expect(prompt).toContain('agent-dock task report --kind done');
   });
 
-  it('inherits the full main-session config by default and lets every task override it', async () => {
+  it('inherits main session cwd by default while supporting optional home policy, --cwd, and --inherit-cwd', async () => {
     const { repos, service, runtime } = harness();
     await service.initialize();
     const main = await mainSession(repos);
@@ -347,11 +376,30 @@ describe('AssistantService', () => {
       createdAt: now(), updatedAt: now()
     });
 
-    const inherited = await service.startTask({ title: '默认继承', doneWhen: ['给出证据'] });
+    // Default policy inherits mainWorkspace when --cwd is omitted
+    const inheritedDefault = await service.startTask({ title: '默认继承主目录', doneWhen: ['给出证据'] });
     expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({
       agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high'
     }));
-    expect(inherited).toMatchObject({ agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high' });
+    expect(inheritedDefault).toMatchObject({ agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high' });
+
+    // Switching policy to 'home' decouples default side-task cwd to homedir(), while --inherit-cwd still opts into mainWorkspace
+    await service.saveCwdPolicy({ defaultCwdMode: 'home', warnOnPathMismatch: true, workspaces: [] });
+    const neutralWhenHome = await service.startTask({ title: '切换中性目录策略', doneWhen: ['给出证据'] });
+    expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({
+      agentId: 'claude', cwd: homedir(), model: 'claude-opus-5-5', reasoningEffort: 'high'
+    }));
+    expect(neutralWhenHome).toMatchObject({ agentId: 'claude', cwd: homedir(), model: 'claude-opus-5-5', reasoningEffort: 'high' });
+
+    // Explicit --inherit-cwd opts into reusing mainWorkspace even under home policy
+    const explicitInherit = await service.startTask({ title: '显式继承目录', doneWhen: ['给出证据'], inheritCwd: true });
+    expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({
+      agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high'
+    }));
+    expect(explicitInherit).toMatchObject({ agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high' });
+
+    // Resetting policy restores default inherit_main
+    await service.resetCwdPolicy();
 
     // 主会话可以随意换 Agent、工作区、模型和思考深度，不受主会话配置限制。
     const overridden = await service.startTask({
@@ -363,7 +411,7 @@ describe('AssistantService', () => {
     }));
     expect(overridden).toMatchObject({ agentId: 'codex', cwd: anotherWorkspace, model: 'gpt-5-codex', reasoningEffort: 'low' });
 
-    // 只换 Agent、不指定模型时，用新 Agent 自己的默认，而不是把主会话的模型硬塞过去。
+    // 只换 Agent、不指定模型时，用新 Agent 自己的默认，目录默认继承主会话目录。
     await service.startTask({ title: '换 Agent', doneWhen: ['给出证据'], agentId: 'codex' });
     const switched = runtime.start.mock.calls.at(-1)![0] as { agentId: string; cwd?: string; model?: string; reasoningEffort?: string };
     expect(switched).toMatchObject({ agentId: 'codex', cwd: mainWorkspace });
@@ -381,7 +429,14 @@ describe('AssistantService', () => {
       agentId: 'codex', cwd: planWorkspace, model: 'gpt-5-codex', reasoningEffort: 'medium'
     }));
 
-    const inheritPlan = service.planTask({ title: '计划开工时继承', doneWhen: ['给出证据'] });
+    const defaultPlan = service.planTask({ title: '计划默认继承主目录', doneWhen: ['给出证据'] });
+    await service.startPlannedTask(defaultPlan.id);
+    expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({
+      agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high'
+    }));
+
+    const inheritPlan = service.planTask({ title: '计划显式继承主目录', doneWhen: ['给出证据'], inheritCwd: true });
+    expect(inheritPlan.inheritCwd).toBe(true);
     await service.startPlannedTask(inheritPlan.id);
     expect(runtime.start).toHaveBeenLastCalledWith(expect.objectContaining({
       agentId: 'claude', cwd: mainWorkspace, model: 'claude-opus-5-5', reasoningEffort: 'high'
@@ -432,9 +487,11 @@ describe('AssistantService', () => {
     expect(started).toMatchObject({ cwd: overrideWorkspace, plan: false });
   });
 
-  it('tells the main session it may freely choose agent, workspace, model and reasoning depth', () => {
+  it('tells the main session it may freely choose agent, workspace, model and reasoning depth and defaults cwd to main session', () => {
     const prompt = buildMainSystemPrompt();
-    expect(prompt).toContain('完整继承主会话自己');
+    expect(prompt).toContain('工作目录默认继承主会话工作目录');
+    expect(prompt).toContain('--inherit-cwd');
+    expect(prompt).toContain('<agentdock-directory-routing>');
     expect(prompt).toContain('--agent');
     expect(prompt).toContain('任意绝对路径的工作区');
     expect(prompt).toContain('--model');
@@ -1249,5 +1306,99 @@ describe('AssistantService', () => {
       await service.close();
       repos.close();
     }
+  });
+
+  it('assigns distinct clientMessageIds to consecutive supervisor flushes with identical visible titles', async () => {
+    const { repos, service, runtime } = harness();
+    let sideSeq = 0;
+    runtime.start.mockImplementation(async (input: { agentId: string; source?: string; sourceId?: string }) => ({
+      id: `ses_side_${++sideSeq}`, agentId: input.agentId, state: 'idle' as const, cwd: process.cwd(), runId: `run_side_${sideSeq}`,
+      source: input.source, sourceId: input.sourceId, createdAt: now(), updatedAt: now()
+    }));
+    await service.initialize();
+    const main = await mainSession(repos);
+    await service.setMainSession(main.id);
+
+    const taskA = await service.startTask({ title: '领取赠金', doneWhen: ['完成'], agentId: 'claude', cwd: process.cwd() });
+    const taskB = await service.startTask({ title: '同步软路由变更', doneWhen: ['完成'], agentId: 'claude', cwd: process.cwd() });
+
+    await service.reportTask(taskA.sessionId!, 'done', '已领取');
+    await service.flushNow();
+    const firstCall = runtime.dispatch.mock.calls.at(-1)!;
+
+    await service.reportTask(taskB.sessionId!, 'blocked', '跨会话权限受限');
+    await service.flushNow();
+    const secondCall = runtime.dispatch.mock.calls.at(-1)!;
+
+    expect(firstCall[1]).toBe('📋 督办 · 1 个事项有变化');
+    expect(secondCall[1]).toBe('📋 督办 · 1 个事项有变化');
+    expect((firstCall as unknown[])[6]).toMatch(/^assistant-signal:/);
+    expect((secondCall as unknown[])[6]).toMatch(/^assistant-signal:/);
+    expect((secondCall as unknown[])[6]).not.toBe((firstCall as unknown[])[6]);
+    expect(String(firstCall[3])).toContain(taskA.id);
+    expect(String(secondCall[3])).toContain(taskB.id);
+  });
+
+  it('merges queued injected signals instead of overwriting earlier ones and falls back to dispatch on race', async () => {
+    const { repos, service, runtime } = harness();
+    let sideSeq = 0;
+    runtime.start.mockImplementation(async (input: { agentId: string; source?: string; sourceId?: string }) => ({
+      id: `ses_side_${++sideSeq}`, agentId: input.agentId, state: 'idle' as const, cwd: process.cwd(), runId: `run_side_${sideSeq}`,
+      source: input.source, sourceId: input.sourceId, createdAt: now(), updatedAt: now()
+    }));
+    const updateQueued = vi.fn(async () => undefined);
+    (runtime as Record<string, unknown>).updateQueued = updateQueued;
+
+    await service.initialize();
+    const main = await mainSession(repos);
+    await service.setMainSession(main.id);
+
+    const taskA = await service.startTask({ title: '事项 A', doneWhen: ['完成'], agentId: 'claude', cwd: process.cwd() });
+    const taskB = await service.startTask({ title: '事项 B', doneWhen: ['完成'], agentId: 'claude', cwd: process.cwd() });
+    const taskC = await service.startTask({ title: '事项 C', doneWhen: ['完成'], agentId: 'claude', cwd: process.cwd() });
+
+    const queuedTasks: Array<{ id: string; sessionId: string; prompt: string; status: string; origin?: string; createdAt: string; updatedAt: string }> = [];
+    (runtime.getTasks as ReturnType<typeof vi.fn>).mockImplementation(async (sessionId: string) => (sessionId === main.id ? [...queuedTasks] : []));
+    runtime.dispatch.mockImplementation(async (id: string, prompt: string, _mode?: string, _full?: string, _risk?: unknown, origin?: string) => {
+      const record = {
+        id: `task_q_${runtime.dispatch.mock.calls.length}`,
+        sessionId: id,
+        prompt,
+        status: 'queued',
+        origin,
+        createdAt: now(),
+        updatedAt: now()
+      };
+      if (id === main.id) queuedTasks.push(record);
+      return record;
+    });
+
+    // 第一批：进入主会话 queued 队列
+    await service.reportTask(taskA.sessionId!, 'done', 'A 已完成');
+    await service.flushNow();
+    expect(queuedTasks).toHaveLength(1);
+    const queuedId = queuedTasks[0]!.id;
+
+    // 第二批：主会话仍在忙，原督办任务还在 queued，合并而非覆盖
+    await service.reportTask(taskB.sessionId!, 'blocked', 'B 被阻塞');
+    await service.flushNow();
+    expect(updateQueued).toHaveBeenCalledTimes(1);
+    const updateCall = updateQueued.mock.calls[0]! as unknown[];
+    expect(updateCall[0]).toBe(main.id);
+    expect(updateCall[1]).toBe(queuedId);
+    expect(updateCall[2]).toBe('📋 督办 · 2 个事项有变化');
+    expect(String(updateCall[3])).toContain(taskA.id);
+    expect(String(updateCall[3])).toContain(taskB.id);
+
+    // 第三批：模拟 getTasks 刚看到 queued、但 updateQueued 时已被取出执行（QUEUED_TASK_NOT_FOUND）
+    updateQueued.mockRejectedValueOnce(new RuntimeError('QUEUED_TASK_NOT_FOUND', 'already dequeued', 404));
+    const dispatchesBeforeFallback = runtime.dispatch.mock.calls.length;
+    await service.reportTask(taskC.sessionId!, 'done', 'C 已完成');
+    await service.flushNow();
+    expect(runtime.dispatch.mock.calls.length).toBe(dispatchesBeforeFallback + 1);
+    const fallbackCall = runtime.dispatch.mock.calls.at(-1)!;
+    expect(fallbackCall[0]).toBe(main.id);
+    expect(fallbackCall[5]).toBe('injected');
+    expect(String(fallbackCall[3])).toContain(taskC.id);
   });
 });

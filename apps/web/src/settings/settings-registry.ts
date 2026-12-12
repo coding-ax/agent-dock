@@ -357,7 +357,7 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     titleKey: 'settings.search.agents.title',
     descriptionKey: 'settings.search.agents.desc',
     category: 'agents',
-    keywords: ['agent', '智能体', '内置', '自定义', '探测', '停用', '启用', 'zhinengti', 'zidingyi', 'tance', 'guanli', 'znt', 'claude', 'codex', 'cursor', 'opencode', 'cli']
+    keywords: ['agent', '智能体', '内置', '自定义', '探测', '停用', '启用', '环境变量', '额外环境变量', '代理', '额外模型', '自定义模型', '网关模型', '模型列表', 'extramodels', 'extra models', 'gateway', 'models', 'ewaimoxing', 'zidingyimoxing', 'huanjingbianliang', 'hjbl', 'daili', 'zhinengti', 'zidingyi', 'tance', 'guanli', 'znt', 'claude', 'codex', 'cursor', 'opencode', 'antigravity', 'cli', 'env', 'proxy', 'http_proxy', 'https_proxy', 'no_proxy']
   },
   {
     id: 'side-chat',
@@ -383,7 +383,7 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     descriptionKey: 'settings.search.assistant.desc',
     category: 'automation',
     section: 'assistant',
-    keywords: ['小猫', '督办', '主会话', '认领', '改名', '形象', '宠物', '换形象', '导入', 'codex pets', 'codexpets', '精灵图', '便签', '交接', '退休', '生命周期', 'xiaomao', 'duban', 'xiaomaoyuduban', 'zhuhuihua', 'renling', 'xingxiang', 'chongwu', 'daoru', 'bianqian', 'jiaojie', 'xm', 'db', 'xmdb', 'assistant', 'companion', 'cat', 'kitten', 'pet', 'pets', 'avatar', 'sprite', 'supervision']
+    keywords: ['小猫', '督办', '主会话', '认领', '改名', '形象', '宠物', '换形象', '导入', 'codex pets', 'codexpets', '精灵图', '便签', '交接', '退休', '生命周期', '路由', '模型路由', '路由策略', '目录路由', '默认目录', '工作目录', '工作区', '侧边任务', 'xiaomao', 'duban', 'xiaomaoyuduban', 'zhuhuihua', 'renling', 'xingxiang', 'chongwu', 'daoru', 'bianqian', 'jiaojie', 'luyou', 'moxingluyou', 'mululuyou', 'morenmulu', 'xm', 'db', 'xmdb', 'assistant', 'companion', 'cat', 'kitten', 'pet', 'pets', 'avatar', 'sprite', 'supervision', 'routing', 'route', 'profile', 'model routing', 'cwd', 'directory', 'workspace', 'defaultSideTaskCwd', 'inherit-cwd']
   },
   {
     id: 'task-recovery',

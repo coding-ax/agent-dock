@@ -251,6 +251,11 @@ SSH 远端导入入口暂时从界面撤下，后端运行时先保留，后续�
 
 - 运行中的卡片可以点「中断」，取消后卡片变灰。
 - 失败或已取消的任务可以点「重试」，复用同一会话。
+- **表情回应交互确认**：直接在机器人发出的待确认卡片（操作确认卡、断点恢复确认卡、终端语义权限确认、单题唯一推荐项询问卡）或机器人完成态回复消息上添加表情回应即可免打字完成确认或取消：
+  - 默认正向确认表情：`DONE`（✅）、`THUMBSUP`（👍）、`OK`（👌）、`CheckMark`（✔️）；
+  - 默认负向取消/拒绝表情：`CrossMark`（❌）、`CROSS`、`NO`、`ThumbsDown`（👎）；
+  - 自动过滤机器人/应用自身表情、非目标消息与未授权操作者，按目标消息幂等去重；确认/取消成功后自动锁定对应确认卡并可选在原消息下发送轻量线程/引用回执（如 `✅ 张三 已确认（DONE）`）。
+  - 可在机器人配置的 `reactionConfirmation` 字段按需开关或调整 `targetScope`（`bot_messages` / `pending_only`）、`confirmEmojis`、`rejectEmojis` 与 `ackReply`。
 - 同一聊天在一次服务生命周期内复用同一个 Agent 会话。
 
 #### 飞书开放平台准备
@@ -260,8 +265,8 @@ SSH 远端导入入口暂时从界面撤下，后端运行时先保留，后续�
 手动创建：
 
 1. 创建企业自建应用，开启机器人能力。
-2. 开通消息发送 / 更新 / 接收和表情回复权限；多 Agent 协作还需要「获取群组中其他机器人和用户 @ 当前机器人的消息」。
-3. 事件订阅选择**长连接**，订阅 `im.message.receive_v1`。
+2. 开通消息发送 / 更新 / 接收和表情回复权限（含 `im:message.reactions:read` 与 `im:message.reactions:write_only`）；多 Agent 协作还需要「获取群组中其他机器人和用户 @ 当前机器人的消息」。
+3. 事件订阅选择**长连接**，订阅 `im.message.receive_v1` 和 `im.message.reaction.created_v1`（后者用于接收表情回应确认与 AI 替身表情触发）。
 4. 打开飞书卡片回调配置。
 5. 发布应用版本，把使用者加入可用范围。
 6. 群聊场景要先把机器人拉进目标群。
@@ -464,7 +469,7 @@ agent-dock session send <session-id> "消息" [--mode interrupt]
 agent-dock password set | clear | status
 ```
 
-每条命令的完整参数见 `agent-dock <命令> --help`。`agent-dock dev up | run | env | down` 是开发 AgentDock 自身用的隔离沙箱（独立 HOME、数据库和端口，不影响正式实例），见 `.claude/skills/agent-dock-self-dev/SKILL.md`。
+每条命令的完整参数见 `agent-dock <命令> --help`。`agent-dock dev up | run | env | down` 是开发 AgentDock 自身用的隔离沙箱（独立 HOME、数据库和端口，不影响正式实例），完整用法见 `node apps/server/dist/cli.js dev --help`。
 
 ### 服务化接入
 
@@ -721,13 +726,13 @@ AgentDock 固定 ACP 协议适配器 `codex-acp@2.6.0`，直接加载以避免�
 
 业务代码依赖仓储接口而非直接依赖 SQLite。Drizzle / better-sqlite3 实现负责持久化机器、项目、Session、任务、事件、工具调用、权限、错误和通道映射。
 
-SQLite 原生依赖固定为 `better-sqlite3 13.0.3`（N-API）。不要回退到 `12.11.1`：使用 Node 24.20.0 头文件编译的旧版，在跨 V8 上下文的垃圾回收中可能触发 `RemoveEnvironmentCleanupHook: (env) != nullptr`，直接终止整个服务。此类原生崩溃无法通过 JavaScript 异常捕获恢复。排查时同时确认 Node、AgentDock 和实际安装的 SQLite 依赖版本；复现方式见 `docs/2026-10-19-sqlite-glibc-compat-triage.md`。
+SQLite 原生依赖固定为 `better-sqlite3 13.0.3`（N-API）。不要回退到 `12.11.1`：使用 Node 24.20.0 头文件编译的旧版，在跨 V8 上下文的垃圾回收中可能触发 `RemoveEnvironmentCleanupHook: (env) != nullptr`，直接终止整个服务。此类原生崩溃无法通过 JavaScript 异常捕获恢复。排查时同时确认 Node、AgentDock 和实际安装的 SQLite 依赖版本；兼容检测与兜底产物编译脚本见 `apps/server/scripts/check-native-compat.mjs` 与 `apps/server/scripts/build-sqlite-prebuild.mjs`。
 
-需求与验证证据的对应关系见[验收计划](docs/acceptance-plan.md)。测试覆盖真实内嵌 acpx 运行时与 Mock ACP 服务、工具调用关联、实时权限、生命周期语义、异常退出、JSONL/PTY 降级、无损原始输出、SSE 回放、仓储恢复、安全默认值和自定义 Agent。
+验收契约与回归测试见 `tests/acceptance.test.ts` 与 `tests/agent-contracts.test.ts`。测试覆盖真实内嵌 acpx 运行时与 Mock ACP 服务、工具调用关联、实时权限、生命周期语义、异常退出、JSONL/PTY 降级、无损原始输出、SSE 回放、仓储恢复、安全默认值和自定义 Agent。
 
 ### 消息源与 Router
 
-AgentDock 可以把外部消息可靠地接入为 Source Event，并按 `correlationKey` 聚合到持续跟踪的 Case；Router 判断后委派 Worker Session，结果可通过 Action 回写外部系统。P0 支持通用 HMAC webhook 与 GitHub Issues webhook，前端入口是 `/sources-router.html`。完整设计与任务清单见[消息源与 Router 计划](docs/2026-11-07-agentdock-sources-router-plan.md)，本轮实现说明见[模块文档](docs/2026-11-07-agentdock-sources-router-module.md)。
+AgentDock 可以把外部消息可靠地接入为 Source Event，并按 `correlationKey` 聚合到持续跟踪的 Case；Router 判断后委派 Worker Session，结果可通过 Action 回写外部系统。P0 支持通用 HMAC webhook 与 GitHub Issues webhook，前端入口是 `/sources-router.html`。实现与接口契约见 `apps/server/src/sources-router/`。
 
 快速开始：
 

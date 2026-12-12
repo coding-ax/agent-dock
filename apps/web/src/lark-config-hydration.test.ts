@@ -40,6 +40,7 @@ describe('lark config form hydration gate', () => {
       groupSessionScope: 'chat',
       peerBotsAllowed: true,
       quietReply: false,
+      mentionOnProgressCard: false,
       pushIntervalMs: 1_000,
       gateEnabled: false
     });

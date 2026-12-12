@@ -25,8 +25,7 @@ const optionalNumber = (value: unknown, field: string) => {
 const stringList = (value: unknown) => Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map(item => item.trim()) : undefined;
 
 /**
- * 小猫的一生：交接仪式、整理轮次、归档区、血缘。
- * 设计见 docs/2026-11-12-companion-lifecycle-handoff-design.md。
+ * 小猫的一生：交接仪式、整理轮次、归档区、血缘（纯逻辑见 ./lifecycle.ts）。
  */
 export function registerLifecycleRoutes(app: FastifyInstance, assistant: AssistantService) {
   const lifecycle = assistant.lifecycle;
@@ -41,7 +40,7 @@ export function registerLifecycleRoutes(app: FastifyInstance, assistant: Assista
 
   app.get<{ Params: { id: string } }>('/api/assistant/handoff/:id', async request => ({ handoff: lifecycle.getHandoff(request.params.id) }));
 
-  app.post<{ Body: { reason?: string; name?: string; agentId?: string; model?: string; reasoningEffort?: string; from?: string } }>('/api/assistant/handoff', async request => {
+  app.post<{ Body: { reason?: string; name?: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string; from?: string } }>('/api/assistant/handoff', async request => {
     const body = request.body ?? {};
     assertMainOrUser(assistant, body.from);
     const reason = optionalText(body.reason);
@@ -49,20 +48,22 @@ export function registerLifecycleRoutes(app: FastifyInstance, assistant: Assista
     const successor = {
       ...(body.agentId !== undefined ? { agentId: body.agentId } : {}),
       ...(body.model !== undefined ? { model: body.model } : {}),
-      ...(body.reasoningEffort !== undefined ? { reasoningEffort: body.reasoningEffort } : {})
+      ...(body.reasoningEffort !== undefined ? { reasoningEffort: body.reasoningEffort } : {}),
+      ...(body.cwd !== undefined ? { cwd: body.cwd } : {})
     };
     const record = await lifecycle.proposeHandoff({ trigger: body.from ? 'agent' : 'user', ...(reason ? { reason } : {}), ...(name ? { name } : {}), ...successor });
     return { handoff: lifecycle.getHandoff(record.id) };
   });
 
-  app.post<{ Params: { id: string }; Body: { name?: string; agentId?: string; model?: string; reasoningEffort?: string; from?: string } }>('/api/assistant/handoff/:id/confirm', async request => {
+  app.post<{ Params: { id: string }; Body: { name?: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string; from?: string } }>('/api/assistant/handoff/:id/confirm', async request => {
     assertUser(request.body?.from, '交接');
     const name = optionalText(request.body?.name);
     const body = request.body ?? {};
     const successor = {
       ...(body.agentId !== undefined ? { agentId: body.agentId } : {}),
       ...(body.model !== undefined ? { model: body.model } : {}),
-      ...(body.reasoningEffort !== undefined ? { reasoningEffort: body.reasoningEffort } : {})
+      ...(body.reasoningEffort !== undefined ? { reasoningEffort: body.reasoningEffort } : {}),
+      ...(body.cwd !== undefined ? { cwd: body.cwd } : {})
     };
     return { handoff: await lifecycle.confirmHandoff(request.params.id, { ...(name ? { name } : {}), ...successor }) };
   });
@@ -100,8 +101,11 @@ export function registerLifecycleRoutes(app: FastifyInstance, assistant: Assista
     const patch: LifecycleConfigPatch = {
       ...(typeof body.autoMaintenance === 'boolean' ? { autoMaintenance: body.autoMaintenance } : {}),
       ...(typeof body.autoProposeHandoff === 'boolean' ? { autoProposeHandoff: body.autoProposeHandoff } : {}),
+      ...(typeof body.autoFoldClosedNotes === 'boolean' ? { autoFoldClosedNotes: body.autoFoldClosedNotes } : {}),
       ...(body.foldClosedAfterHours !== undefined ? { foldClosedAfterHours: optionalNumber(body.foldClosedAfterHours, 'foldClosedAfterHours')! } : {}),
       ...(body.maxAutoRunsPerDay !== undefined ? { maxAutoRunsPerDay: optionalNumber(body.maxAutoRunsPerDay, 'maxAutoRunsPerDay')! } : {}),
+      ...(typeof body.staleWaitingSignal === 'boolean' ? { staleWaitingSignal: body.staleWaitingSignal } : {}),
+      ...(body.staleWaitingAfterHours !== undefined ? { staleWaitingAfterHours: optionalNumber(body.staleWaitingAfterHours, 'staleWaitingAfterHours')! } : {}),
       ...(body.set && typeof body.set === 'object' ? { set: body.set } : {})
     };
     if (!Object.keys(patch).length) throw bad('没有要修改的配置');

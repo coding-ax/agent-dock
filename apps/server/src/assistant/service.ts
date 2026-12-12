@@ -1,18 +1,88 @@
 import { spawn, execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
-import { ASSISTANT_REPLY_ORIGIN, now, pickFinalAssistantText, RuntimeError, type AgentEvent, type RepositoryBundle, type Session, type SessionInterruptIntent } from '@agent-dock/agent-dock-shared';
+import {
+  ASSISTANT_REPLY_ORIGIN,
+  assistantCwdPolicyInputSchema,
+  assistantRoutingPolicyInputSchema,
+  CWD_POLICY_RESET_NOTICE,
+  DEFAULT_CWD_POLICY,
+  DEFAULT_ROUTING_POLICY,
+  getEnabledRoutes,
+  isAssistantReplyOrigin,
+  isCwdPolicyCustomized,
+  isRoutingPolicyActive,
+  normalizeCwdPolicy,
+  normalizeRoutingPolicy,
+  now,
+  parseStoredCwdPolicy,
+  parseStoredRoutingPolicy,
+  pickFinalAssistantText,
+  renderCwdPolicyPrompt,
+  renderCwdPolicyReminder,
+  renderRoutingPolicyPrompt,
+  renderRoutingPolicyReminder,
+  ROUTING_POLICY_DISABLED_NOTICE,
+  RuntimeError,
+  type AgentConfig,
+  type AgentEvent,
+  type AssistantCwdPolicy,
+  type AssistantCwdPolicyState,
+  type AssistantRoutingPolicy,
+  type AssistantRoutingPolicyState,
+  type RepositoryBundle,
+  type Session,
+  type SessionInterruptIntent,
+  type TaskCwdMismatchWarning,
+  type TaskRecord
+} from '@agent-dock/agent-dock-shared';
 import { resolveLoginShell } from '../terminal-manager.js';
 import { OutputPluginService } from '../output-plugins/service.js';
 import { AssistantStore } from './store.js';
-import { beginTaskRun, finishTaskRun } from './timing.js';
+import {
+  beginTaskRun,
+  computeTaskWaiting,
+  finishTaskRun,
+  formatWaitingDurationCoarseZh,
+  formatWaitingDurationZh,
+  isWaitingTask
+} from './timing.js';
+import {
+  hasClosureSupersessionInput,
+  resolveClosureSupersession,
+  type ClosureSupersessionInput
+} from './supersession.js';
 import { AssistantLifecycle } from './lifecycle-service.js';
 import { BUILTIN_COMPANION_PET, CompanionPetStore } from './companion-pets.js';
 import { HANDOFF_BRIEFING_MARKER, MAINTENANCE_MARKER, isHandoffExecuting, type HandoffAgentOption } from './lifecycle.js';
-import { discoverAgentModels } from '../agent-models.js';
+import { discoverAgentModels, getCachedAgentModels } from '../agent-models.js';
+import {
+  degradePlannedRoutedTask,
+  inspectRoutingPolicyWarnings,
+  resolvePlannedTaskRouting,
+  resolveRoutedTaskConfig,
+  ROUTING_POLICY_ACTIVE_HASH_PREFIX,
+  ROUTING_POLICY_HASH_KEY,
+  ROUTING_POLICY_KEY,
+  ROUTING_POLICY_RESET_SENTINEL,
+  type CachedAgentModelsLookup,
+  type ResolvedTaskConfig,
+  type ResolveTaskConfigInput
+} from './routing-policy.js';
+import {
+  CWD_POLICY_ACTIVE_HASH_PREFIX,
+  CWD_POLICY_HASH_KEY,
+  CWD_POLICY_KEY,
+  CWD_POLICY_RESET_SENTINEL,
+  detectTaskCwdMismatch,
+  inspectCwdPolicyWarnings,
+  resolveEffectiveDefaultSideTaskCwd,
+  resolveSideTaskCwd
+} from './cwd-routing.js';
 import { LarkAvatarResolutionError, larkAvatarResolutionHttpStatus } from '../lark-avatar/id-resolution.js';
-import { validateCwd } from './cwd.js';
+import { expandHomePath, validateCwd } from './cwd.js';
 import {
   findPendingSessionInteraction,
   formatPendingInteractionSignalSummary,
@@ -20,10 +90,36 @@ import {
   type AnswerTaskInteractionInput,
   type PendingSideInteraction
 } from './pending-interaction.js';
-import type {
-  AssistantSignal, AssistantSignalKind, AssistantTask, CompanionPet, CompanionProfile, DraftRecord,
-  NotifyInput, TaskCheck, TaskReviewRecord, WatchRecord
+import {
+  taskDisplayTitle,
+  type AssistantSignal, type AssistantSignalKind, type AssistantTask, type CompanionPet, type CompanionProfile, type DraftRecord,
+  type NotifyInput, type TaskCheck, type TaskReviewRecord, type WatchRecord
 } from './types.js';
+import {
+  analyzeMainSessionResumeContext,
+  analyzeSideSessionUserState,
+  evaluateUserPauseResumeGuard,
+  formatSideSessionReviewDetail,
+  hasExplicitResume,
+  hasUserPauseIntent,
+  isPassiveFollowUpAfterPause,
+  isSideSessionDirectUserMessage,
+  type MainSessionResumeContext,
+  type PauseGuardBlockReason,
+  type SideSessionUserPause,
+  type SideSessionUserState
+} from './user-pause.js';
+
+export {
+  analyzeMainSessionResumeContext,
+  analyzeSideSessionUserState,
+  evaluateUserPauseResumeGuard,
+  formatSideSessionReviewDetail,
+  hasExplicitResume,
+  hasUserPauseIntent,
+  isPassiveFollowUpAfterPause,
+  isSideSessionDirectUserMessage
+};
 
 const execFileAsync = promisify(execFile);
 const defaultPostGithubComment = async (input: { owner: string; repo: string; number: number; body: string }) => {
@@ -44,7 +140,8 @@ const SIGNAL_THROTTLE_MS: Record<AssistantSignalKind, number> = {
   interrupted: 2 * 60_000,
   // 用户停止后主会话最该做的是停下来，不是再触发一轮督办；同一事项短时间内重复停止直接压掉。
   user_stopped: 30 * 60_000,
-  adopted: 60_000
+  adopted: 60_000,
+  stale_waiting: 60 * 60_000
 };
 const INTERNAL_ADOPT_PREFIXES = ['lark-avatar', 'router', 'delegated'] as const;
 const ADOPT_BUSY_STATES = new Set<Session['state']>(['starting', 'thinking', 'running_tool', 'interrupting', 'waiting_for_permission']);
@@ -103,14 +200,6 @@ export function isUserStop(intent?: SessionInterruptIntent) {
   return intent === 'user';
 }
 
-const EXPLICIT_RESUME = /(继续|接着|恢复|重新开始|重新做|resume)/i;
-const NEGATED_RESUME = /(不要|别|先别|暂不|不用|不需要).{0,6}(继续|接着|恢复|重新开始)/;
-
-/** 只有用户明确说「继续」才允许重开被停止的事项；「不要继续」不算。 */
-export function hasExplicitResume(text: string) {
-  return EXPLICIT_RESUME.test(text) && !NEGATED_RESUME.test(text);
-}
-
 function isTimeoutMessage(message?: string) {
   return Boolean(message && /(timeout|timed out|超时|响应超过)/i.test(message));
 }
@@ -119,6 +208,13 @@ function isTimeoutMessage(message?: string) {
 export function isUserStopped(task: Pick<AssistantTask, 'lastStopReason' | 'lastStoppedAt' | 'lastResumedAt' | 'stopCount' | 'resumedStopCount'>) {
   if (task.lastStopReason !== 'user_stopped' || !task.lastStoppedAt) return false;
   return (task.stopCount ?? 0) > (task.resumedStopCount ?? 0);
+}
+
+/** 用户在侧边会话中通过文字发出了暂停指令，且之后尚未经明确授权恢复（与硬中断 lastStopReason=user_stopped 独立）。 */
+export function isUserTextPaused(task: Pick<AssistantTask, 'userPausedAt' | 'userPauseMarker' | 'userPauseResumedMarker'>) {
+  if (!task.userPausedAt) return false;
+  if (task.userPauseMarker && task.userPauseMarker === task.userPauseResumedMarker) return false;
+  return true;
 }
 
 /** 同一事项短时间内反复停止：只保留第一次通知，避免「重启→被停止」刷屏。 */
@@ -166,6 +262,8 @@ export interface AssistantServiceOptions {
   decorateMainSystemPrompt?: (session: Session, basePrompt: string) => Promise<string | undefined> | string | undefined;
   /** 自定义形象素材目录；测试可指向临时目录，默认 ~/.agentdock/companion-pets。 */
   companionPetsRoot?: string;
+  /** 可选：读取已缓存的 Agent 模型目录（默认读取 agent-models 内存缓存；便于单测注入）。 */
+  getCachedAgentModels?: CachedAgentModelsLookup;
 }
 
 export interface StartTaskInput {
@@ -173,10 +271,14 @@ export interface StartTaskInput {
   notes?: string;
   doneWhen: string[];
   expectMinutes?: number;
+  /** 可选：按模型路由策略的规则 ID（`--profile <id>`）展开目标 Agent/模型/思考深度。 */
+  profileId?: string;
   /** 不传时继承主会话的 Agent；主会话是 Codex 就派 Codex，是 Claude 就派 Claude。 */
   agentId?: string;
-  /** 不传时继承主会话的工作目录，避免侧边会话落在 daemon 的默认目录里。 */
+  /** 侧边会话工作目录；不传时按目录路由策略解析（默认继承主会话工作目录）。 */
   cwd?: string;
+  /** 显式继承主会话的工作目录（与 `cwd` 互斥；默认策略切到 ~ 或自定义目录时可临时覆盖）。 */
+  inheritCwd?: boolean;
   model?: string;
   reasoningEffort?: string;
 }
@@ -219,6 +321,7 @@ export class AssistantService {
   private readonly onTaskMutated?: AssistantServiceOptions['onTaskMutated'];
   private readonly onTaskReleased?: AssistantServiceOptions['onTaskReleased'];
   private readonly decorateMainSystemPrompt?: AssistantServiceOptions['decorateMainSystemPrompt'];
+  private readonly lookupCachedAgentModels: CachedAgentModelsLookup;
   private readonly outputPlugins: OutputPluginService;
   private readonly companionPets: CompanionPetStore;
   private activePetValue?: CompanionPet;
@@ -228,6 +331,8 @@ export class AssistantService {
   private flushTimer?: NodeJS.Timeout;
   private mainSessionIdValue?: string;
   private pendingSignals: AssistantSignal[] = [];
+  /** 最近一次仍处于 queued 状态的督办注入批次，供下一次 flush 合并而不是覆盖。 */
+  private queuedInjectedBatch?: { sessionId: string; taskId: string; signals: AssistantSignal[] };
   private readonly recentSignals = new Map<string, number>();
   private readonly runningWatches = new Set<string>();
   private readonly adoptingSessions = new Set<string>();
@@ -245,6 +350,7 @@ export class AssistantService {
     this.onTaskMutated = options.onTaskMutated;
     this.onTaskReleased = options.onTaskReleased;
     this.decorateMainSystemPrompt = options.decorateMainSystemPrompt;
+    this.lookupCachedAgentModels = options.getCachedAgentModels ?? ((agent, model) => getCachedAgentModels(agent, model));
     this.outputPlugins = options.outputPlugins ?? new OutputPluginService({
       config: this.repos.config,
       channelMappings: this.repos.channelMappings,
@@ -272,7 +378,13 @@ export class AssistantService {
         normalizeName: normalizeCompanionName,
         agentCatalog: agentId => this.handoffAgentCatalog(agentId),
         ...(options.onMainSessionHandoff ? { onMainSessionHandoff: options.onMainSessionHandoff } : {}),
-        ...(options.onHandoverBindingsChanged ? { onHandoverBindingsChanged: options.onHandoverBindingsChanged } : {})
+        ...(options.onHandoverBindingsChanged ? { onHandoverBindingsChanged: options.onHandoverBindingsChanged } : {}),
+        onTasksArchiveChanged: taskIds => {
+          for (const taskId of taskIds) {
+            const task = this.store.getTask(taskId);
+            if (task) this.onTaskMutated?.(this.enrichTask(task));
+          }
+        }
       }
     });
   }
@@ -422,6 +534,7 @@ export class AssistantService {
       changed = true;
     }
     this.snapshotFull = true;
+    this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
     await this.refreshMainSystemPrompt();
     await this.lifecycle.ensureCat();
     return { session: (await this.repos.sessions.get(target)) ?? session, restored: changed };
@@ -438,6 +551,8 @@ export class AssistantService {
     await this.repos.config.set(MAIN_SESSION_KEY, sessionId);
     this.mainSessionIdValue = sessionId;
     this.snapshotFull = true;
+    this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+    this.store.deleteSetting(CWD_POLICY_HASH_KEY);
     await this.refreshMainSystemPrompt();
     if (options.lineage !== false) await this.lifecycle.ensureCat();
     return (await this.repos.sessions.get(sessionId)) ?? session;
@@ -449,9 +564,10 @@ export class AssistantService {
    */
   async createMainSession(input: { agentId: string; cwd?: string; model?: string; reasoningEffort?: string; name?: string }) {
     this.lifecycle.assertIdle();
+    const cwd = input.cwd?.trim() ? expandHomePath(input.cwd) : undefined;
     const session = await this.runtime.start({
       agentId: input.agentId,
-      ...(input.cwd ? { cwd: input.cwd } : {}),
+      ...(cwd ? { cwd } : {}),
       ...(input.model ? { model: input.model } : {}),
       ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
       source: 'assistant-main',
@@ -471,6 +587,8 @@ export class AssistantService {
     await this.repos.config.set(MAIN_SESSION_KEY, '');
     this.mainSessionIdValue = undefined;
     this.snapshotFull = true;
+    this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+    this.store.deleteSetting(CWD_POLICY_HASH_KEY);
     // 解除主会话 = 小猫离开：下次认领是一只新的小猫，名字重新起。
     this.store.deleteSetting(COMPANION_KEY);
   }
@@ -544,17 +662,243 @@ export class AssistantService {
     return this.companionPets.asset(id, kind);
   }
 
+  // ---- 侧边任务模型路由策略（Issue #69）----
+
+  private readRoutingPolicy(): { configured: boolean; policy: AssistantRoutingPolicy } {
+    return parseStoredRoutingPolicy(this.store.getSetting(ROUTING_POLICY_KEY));
+  }
+
+  private async listRuntimeAgents(includeDisabled = true): Promise<AgentConfig[] | undefined> {
+    const listFn = (this.runtime as { listAgents?: (includeDisabled?: boolean) => Promise<AgentConfig[]> }).listAgents;
+    if (typeof listFn !== 'function') return undefined;
+    return await listFn.call(this.runtime, includeDisabled);
+  }
+
+  /** 读取当前侧边任务模型路由策略、实时注入预览文本及针对已发现 Agent/模型的健康告警。 */
+  async getRoutingPolicy(): Promise<AssistantRoutingPolicyState> {
+    const { configured, policy } = this.readRoutingPolicy();
+    const agents = await this.listRuntimeAgents(true);
+    const warnings = inspectRoutingPolicyWarnings(policy, agents, this.lookupCachedAgentModels);
+    const renderedPrompt = renderRoutingPolicyPrompt(policy);
+    return { configured, policy, renderedPrompt, warnings };
+  }
+
+  /**
+   * 校验并保存侧边任务模型路由策略。
+   * 保存后同步更新 `assistant.routing_policy.hash`：
+   * - 策略处于激活态：清空 hash，主会话下一轮立即热注入完整 `<agentdock-routing-policy>`；
+   * - 策略由激活切回停用：保留一次性重置标记，主会话下一轮收到停用提示后彻底停止注入。
+   */
+  async saveRoutingPolicy(input: unknown): Promise<AssistantRoutingPolicyState> {
+    const parsed = assistantRoutingPolicyInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RuntimeError(
+        'INVALID_ROUTING_POLICY',
+        `模型路由策略配置不合法：${parsed.error.issues.map(issue => `${issue.path.join('.') || 'body'} ${issue.message}`).join('；')}`,
+        400
+      );
+    }
+    const normalized: AssistantRoutingPolicy = {
+      ...normalizeRoutingPolicy(parsed.data),
+      updatedAt: now()
+    };
+    if (normalized.enabled) {
+      const agents = await this.listRuntimeAgents(true);
+      if (agents) {
+        for (const route of getEnabledRoutes(normalized)) {
+          const target = agents.find(agent => agent.id === route.agentId);
+          if (!target) {
+            throw new RuntimeError('ROUTING_AGENT_NOT_FOUND', `规则 "${route.id}" 指定的 Agent 不存在：${route.agentId}`, 400);
+          }
+          if (target.disabled) {
+            throw new RuntimeError('ROUTING_AGENT_DISABLED', `规则 "${route.id}" 指定的 Agent 已停用：${route.agentId}`, 400);
+          }
+        }
+      }
+    }
+    this.store.setSetting(ROUTING_POLICY_KEY, JSON.stringify(normalized));
+    const previousHash = this.store.getSetting(ROUTING_POLICY_HASH_KEY);
+    if (isRoutingPolicyActive(normalized)) {
+      this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+    } else if (previousHash?.startsWith(ROUTING_POLICY_ACTIVE_HASH_PREFIX) || previousHash === ROUTING_POLICY_RESET_SENTINEL) {
+      this.store.setSetting(ROUTING_POLICY_HASH_KEY, ROUTING_POLICY_RESET_SENTINEL);
+    } else {
+      this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+    }
+    return this.getRoutingPolicy();
+  }
+
+  /** 重置为默认的停用策略（inherit_main）；若此前曾向主会话注入过路由策略，下一轮发一次停用提示。 */
+  async resetRoutingPolicy(): Promise<AssistantRoutingPolicyState> {
+    this.store.deleteSetting(ROUTING_POLICY_KEY);
+    const previousHash = this.store.getSetting(ROUTING_POLICY_HASH_KEY);
+    if (previousHash?.startsWith(ROUTING_POLICY_ACTIVE_HASH_PREFIX) || previousHash === ROUTING_POLICY_RESET_SENTINEL) {
+      this.store.setSetting(ROUTING_POLICY_HASH_KEY, ROUTING_POLICY_RESET_SENTINEL);
+    } else {
+      this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+    }
+    return {
+      configured: false,
+      policy: { ...DEFAULT_ROUTING_POLICY, routes: [] },
+      renderedPrompt: '',
+      warnings: []
+    };
+  }
+
+  /**
+   * 计算本轮主会话是否需要注入 `<agentdock-routing-policy>` 块（独立于 `<agentdock-context>` 2,000 字符截断预算）：
+   * - 未配置或从未激活：零注入；
+   * - 首次激活 / 全量快照 / 编辑变更：输出完整块并记录 hash；
+   * - 未变更：省略完整块；
+   * - 激活 → 停用：输出一次性重置提示并清除状态，此后零注入。
+   */
+  private composeRoutingPolicyBlock(policy: AssistantRoutingPolicy, forceFull: boolean): string {
+    const previousState = this.store.getSetting(ROUTING_POLICY_HASH_KEY);
+    if (isRoutingPolicyActive(policy)) {
+      const rendered = renderRoutingPolicyPrompt(policy);
+      const nextState = `${ROUTING_POLICY_ACTIVE_HASH_PREFIX}${hash(rendered)}`;
+      if (!forceFull && previousState === nextState) {
+        return '';
+      }
+      this.store.setSetting(ROUTING_POLICY_HASH_KEY, nextState);
+      return rendered;
+    }
+    if (previousState === ROUTING_POLICY_RESET_SENTINEL || previousState?.startsWith(ROUTING_POLICY_ACTIVE_HASH_PREFIX)) {
+      this.store.deleteSetting(ROUTING_POLICY_HASH_KEY);
+      return ROUTING_POLICY_DISABLED_NOTICE;
+    }
+    return '';
+  }
+
+  // ---- 侧边任务默认目录与目录路由策略（Issue #74）----
+
+  private readCwdPolicy(): { configured: boolean; policy: AssistantCwdPolicy } {
+    return parseStoredCwdPolicy(this.store.getSetting(CWD_POLICY_KEY));
+  }
+
+  /** 读取当前侧边任务目录路由策略、有效默认目录、实时注入预览与目录健康告警。 */
+  async getCwdPolicy(): Promise<AssistantCwdPolicyState> {
+    const { configured, policy } = this.readCwdPolicy();
+    const main = await this.getMainSession();
+    const homeDirectory = homedir();
+    const effectiveDefaultCwd = resolveEffectiveDefaultSideTaskCwd(policy, {
+      mainCwd: main?.cwd,
+      homeDir: homeDirectory
+    });
+    const warnings = inspectCwdPolicyWarnings(policy, {
+      mainCwd: main?.cwd,
+      homeDir: homeDirectory
+    });
+    const renderedPrompt = renderCwdPolicyPrompt(policy, {
+      effectiveDefaultCwd,
+      homeDirectory
+    });
+    return { configured, policy, effectiveDefaultCwd, homeDirectory, renderedPrompt, warnings };
+  }
+
+  /**
+   * 校验并保存侧边任务默认目录与目录路由策略。
+   * 保存后同步更新 `assistant.cwd_policy.hash`：
+   * - 策略已自定义（非纯默认 inherit_main）：清空 hash，主会话下一轮立即热注入 `<agentdock-directory-routing>`；
+   * - 策略切回内置默认 inherit_main（无启用工作区与补充说明）：保留一次性重置标记，下一轮通知主会话恢复默认后停止注入。
+   */
+  async saveCwdPolicy(input: unknown): Promise<AssistantCwdPolicyState> {
+    const parsed = assistantCwdPolicyInputSchema.safeParse(input);
+    if (!parsed.success) {
+      throw new RuntimeError(
+        'INVALID_CWD_POLICY',
+        `侧边任务目录路由策略配置不合法：${parsed.error.issues.map(issue => `${issue.path.join('.') || 'body'} ${issue.message}`).join('；')}`,
+        400
+      );
+    }
+    const normalized: AssistantCwdPolicy = {
+      ...normalizeCwdPolicy(parsed.data),
+      updatedAt: now()
+    };
+    if (normalized.defaultCwdMode === 'custom' && normalized.defaultSideTaskCwd) {
+      validateCwd(normalized.defaultSideTaskCwd);
+    }
+    this.store.setSetting(CWD_POLICY_KEY, JSON.stringify(normalized));
+    const previousHash = this.store.getSetting(CWD_POLICY_HASH_KEY);
+    if (isCwdPolicyCustomized(normalized)) {
+      this.store.deleteSetting(CWD_POLICY_HASH_KEY);
+    } else if (previousHash?.startsWith(CWD_POLICY_ACTIVE_HASH_PREFIX) || previousHash === CWD_POLICY_RESET_SENTINEL) {
+      this.store.setSetting(CWD_POLICY_HASH_KEY, CWD_POLICY_RESET_SENTINEL);
+    } else {
+      this.store.deleteSetting(CWD_POLICY_HASH_KEY);
+    }
+    return this.getCwdPolicy();
+  }
+
+  /** 重置为内置默认目录策略（继承主会话工作目录、开启路径错配提醒、清空自定义工作区）。 */
+  async resetCwdPolicy(): Promise<AssistantCwdPolicyState> {
+    this.store.deleteSetting(CWD_POLICY_KEY);
+    const previousHash = this.store.getSetting(CWD_POLICY_HASH_KEY);
+    if (previousHash?.startsWith(CWD_POLICY_ACTIVE_HASH_PREFIX) || previousHash === CWD_POLICY_RESET_SENTINEL) {
+      this.store.setSetting(CWD_POLICY_HASH_KEY, CWD_POLICY_RESET_SENTINEL);
+    } else {
+      this.store.deleteSetting(CWD_POLICY_HASH_KEY);
+    }
+    return this.getCwdPolicy();
+  }
+
+  private composeCwdPolicyBlock(
+    policy: AssistantCwdPolicy,
+    effectiveDefaultCwd: string,
+    homeDirectory: string,
+    forceFull: boolean
+  ): string {
+    const previousState = this.store.getSetting(CWD_POLICY_HASH_KEY);
+    if (isCwdPolicyCustomized(policy)) {
+      const rendered = renderCwdPolicyPrompt(policy, { effectiveDefaultCwd, homeDirectory });
+      const nextState = `${CWD_POLICY_ACTIVE_HASH_PREFIX}${hash(rendered)}`;
+      if (!forceFull && previousState === nextState) {
+        return '';
+      }
+      this.store.setSetting(CWD_POLICY_HASH_KEY, nextState);
+      return rendered;
+    }
+    if (previousState === CWD_POLICY_RESET_SENTINEL || previousState?.startsWith(CWD_POLICY_ACTIVE_HASH_PREFIX)) {
+      this.store.deleteSetting(CWD_POLICY_HASH_KEY);
+      return CWD_POLICY_RESET_NOTICE;
+    }
+    return '';
+  }
+
+  /** 检测任务标题/说明与目标工作目录是否存在明显路径/工作区错配（非阻塞提醒）。 */
+  async inspectTaskCwdMismatch(input: {
+    title: string;
+    notes?: string;
+    cwd?: string;
+  }): Promise<TaskCwdMismatchWarning | undefined> {
+    const { policy } = this.readCwdPolicy();
+    if (!policy.warnOnPathMismatch || !input.cwd?.trim()) return undefined;
+    const listProjects = (this.repos as { projects?: { list?: () => Promise<Array<{ name: string; cwd: string }>> } }).projects?.list;
+    const knownProjects = typeof listProjects === 'function'
+      ? await listProjects.call(this.repos.projects).catch(() => [])
+      : [];
+    return detectTaskCwdMismatch({
+      title: input.title,
+      notes: input.notes,
+      targetCwd: input.cwd,
+      policy,
+      knownProjects,
+      homeDir: homedir()
+    });
+  }
+
   /**
    * 主会话每一轮开头的状态快照。只对主会话生效；没有变化时整块省略。
    * 快照是「事实」，督办信号是「提醒」：即使信号漏了，主会话下一轮也能看到状态。
    */
   async composePrompt(session: Session, prompt: string, origin?: string): Promise<string> {
     if (!this.mainSessionIdValue || session.id !== this.mainSessionIdValue) return prompt;
+    const fullSnapshot = this.snapshotFull;
     const sections = await this.snapshotSections();
     const hashes = Object.fromEntries(Object.entries(sections).map(([key, value]) => [key, hash(value)]));
     const previous = this.readSnapshotHashes();
     const changed = Object.entries(sections)
-      .filter(([key, value]) => this.snapshotFull || previous[key] !== hashes[key])
+      .filter(([key, value]) => fullSnapshot || previous[key] !== hashes[key])
       .map(([key]) => key);
     this.store.setSetting(SNAPSHOT_HASH_KEY, JSON.stringify(hashes));
     this.snapshotFull = false;
@@ -562,6 +906,15 @@ export class AssistantService {
     const context = lines.length
       ? `<agentdock-context>\n${truncate(lines.join('\n\n'), 2_000)}\n</agentdock-context>`
       : '';
+    const { policy: routingPolicy } = this.readRoutingPolicy();
+    const routingBlock = this.composeRoutingPolicyBlock(routingPolicy, fullSnapshot);
+    const { policy: cwdPolicy } = this.readCwdPolicy();
+    const homeDirectory = homedir();
+    const effectiveDefaultCwd = resolveEffectiveDefaultSideTaskCwd(cwdPolicy, {
+      mainCwd: session.cwd,
+      homeDir: homeDirectory
+    });
+    const cwdBlock = this.composeCwdPolicyBlock(cwdPolicy, effectiveDefaultCwd, homeDirectory, fullSnapshot);
     // 主会话最容易犯的错是「说能派活，却自己用 Bash 干」。在用户消息前加一条
     // 按意图触发的硬约束，比只在 system prompt 里写「尽量派活」可靠。
     // origin 是可靠判据：文本可能被飞书工具说明、定时任务说明等层反复加前缀，
@@ -569,8 +922,19 @@ export class AssistantService {
     // 注意：ACP 只给事后的 tool_call 事件，主会话又是 full-trust（Bash/Read 不会产生
     // permission request），这里没有办法做成真正的「执行前拦截」；不为此安装会影响
     // 用户工作区的 Agent hook，先把意图约束放在离用户消息最近的位置。
-    const directive = origin && SYSTEM_TURN_ORIGINS.has(origin) ? '' : buildSuperagentDirective(prompt);
-    const prefix = [context, directive].filter(Boolean).join('\n\n');
+    const isSystemTurn = Boolean(origin && SYSTEM_TURN_ORIGINS.has(origin)) || classifyMainTurn(prompt) === 'system';
+    const pausedTasks = isSystemTurn
+      ? []
+      : this.listTasks().filter(task => task.state !== 'closed' && (isUserStopped(task) || isUserTextPaused(task)));
+    const pausedTasksBlock = buildPausedTasksDirective(pausedTasks);
+    const directive = isSystemTurn
+      ? ''
+      : buildSuperagentDirective(
+        prompt,
+        isRoutingPolicyActive(routingPolicy) ? routingPolicy : undefined,
+        { policy: cwdPolicy, effectiveDefaultCwd, homeDirectory }
+      );
+    const prefix = [context, routingBlock, cwdBlock, pausedTasksBlock, directive].filter(Boolean).join('\n\n');
     return prefix ? `${prefix}\n\n${prompt}` : prompt;
   }
 
@@ -590,7 +954,7 @@ export class AssistantService {
     // 第几代、几岁、前任是谁：阶段很少变，基本只在全量快照里出现。
     const lineage = await this.lifecycle.snapshotLine().catch(() => '');
     if (lineage) sections.lineage = lineage;
-    const tasks = this.store.listTasks().filter(task => task.state !== 'closed').slice(0, 8);
+    const tasks = this.listTasks().filter(task => task.state !== 'closed').slice(0, 8);
     if (tasks.length) {
       sections.tasks = ['事项：', ...tasks.map(task => {
         const state = task.plan ? '计划待确认'
@@ -598,7 +962,11 @@ export class AssistantService {
             : task.state === 'review' ? '待验收'
               : isUserStopped(task) ? '用户已停止' : '需要你';
         const stops = isUserStopped(task) ? ` · 已停止 ${task.stopCount ?? 0} 次` : '';
-        return `- [${task.id}] ${task.title} · ${state}${stops} · 返工 ${task.round} 轮`;
+        const paused = !isUserStopped(task) && isUserTextPaused(task) ? ' · 用户在侧边会话要求暂停' : '';
+        const staleNote = task.stale && task.waitingForMs !== undefined
+          ? ` · 已等待 ${formatWaitingDurationCoarseZh(task.waitingForMs)}（待复查）`
+          : '';
+        return `- [${task.id}] ${taskDisplayTitle(task)} · ${state}${stops}${paused}${staleNote} · 返工 ${task.round} 轮`;
       })].join('\n');
     }
     const pendingDrafts = this.store.listDrafts().filter(draft => draft.state === 'pending');
@@ -634,21 +1002,29 @@ export class AssistantService {
     if (this.stopped) return;
     const task = this.store.findOpenTaskBySession(event.sessionId);
     if (!task) return;
+    const displayTitle = taskDisplayTitle(task);
     if ((event.state === 'thinking' || event.state === 'running_tool') && !task.plan && task.state !== 'running') {
       // 用户直接在新接管或待验收的会话里发了新消息：同步切回 running，待本轮结束后再触发新一轮验收督办。
-      task.state = 'running';
-      beginTaskRun(task);
-      this.recentSignals.delete(`review:${task.id}`);
-      if (isUserStopped(task)) {
-        task.lastResumedAt = now();
-        task.resumedStopCount = task.stopCount ?? 0;
+      const { state: sideUserState } = await this.inspectSideSessionUserState(event.sessionId, task);
+      if (this.stopped) return;
+      const latest = this.store.getTask(task.id);
+      if (!latest || latest.plan || latest.state === 'closed' || latest.state === 'running') return;
+      latest.state = 'running';
+      latest.staleNotifiedAt = undefined;
+      beginTaskRun(latest);
+      this.recentSignals.delete(`review:${latest.id}`);
+      this.recentSignals.delete(`stale_waiting:${latest.id}`);
+      if (isUserStopped(latest)) {
+        latest.lastResumedAt = now();
+        latest.resumedStopCount = latest.stopCount ?? 0;
       }
-      this.store.saveTask(task);
-      this.onTaskMutated?.(task);
+      this.applySideUserPauseState(latest, sideUserState);
+      this.store.saveTask(latest);
+      this.onTaskMutated?.(this.enrichTask(latest));
       return;
     }
     if (event.state === 'waiting_for_permission') {
-      this.signal('needs_you', task.title, `侧边会话在等权限确认${event.error ? `：${event.error}` : ''}`, task.id, event.sessionId);
+      this.signal('needs_you', displayTitle, `侧边会话在等权限确认${event.error ? `：${event.error}` : ''}`, task.id, event.sessionId);
       return;
     }
     if (event.state === 'failed' || event.state === 'interrupted') {
@@ -659,23 +1035,25 @@ export class AssistantService {
       }
       if (task.state !== 'needs_user') {
         task.state = 'needs_user';
+        task.staleNotifiedAt = undefined;
+        this.recentSignals.delete(`stale_waiting:${task.id}`);
         finishTaskRun(task);
         if (event.state === 'interrupted' && isUserStop(event.interruptIntent)) {
           const previousStoppedAt = this.recordStop(task, 'user_stopped');
           this.store.saveTask(task);
-          this.onTaskMutated?.(task);
+          this.onTaskMutated?.(this.enrichTask(task));
           this.signalUserStopped(task, event.sessionId, previousStoppedAt);
         } else if (event.state === 'interrupted' && isIntentionalInterrupt(event.interruptIntent)) {
           this.recordStop(task, 'interrupted');
           this.store.saveTask(task);
-          this.onTaskMutated?.(task);
-          this.signal('interrupted', task.title, '侧边会话被动中断（不是用户停止），等待你决定返工/取消/验收', task.id, event.sessionId);
+          this.onTaskMutated?.(this.enrichTask(task));
+          this.signal('interrupted', displayTitle, '侧边会话被动中断（不是用户停止），等待你决定返工/取消/验收', task.id, event.sessionId);
         } else {
           const reason = isTimeoutMessage(event.error) ? 'timeout' : 'failed';
           this.recordStop(task, reason);
           this.store.saveTask(task);
-          this.onTaskMutated?.(task);
-          this.signal('failed', task.title, this.failureDetail(event.error, reason), task.id, event.sessionId);
+          this.onTaskMutated?.(this.enrichTask(task));
+          this.signal('failed', displayTitle, this.failureDetail(event.error, reason), task.id, event.sessionId);
         }
       }
       return;
@@ -685,23 +1063,29 @@ export class AssistantService {
         if (!event.error && await this.sessionHasPendingWork(event.sessionId, event.queued)) {
           return;
         }
-        // runtime 对「轮次内失败」的会话会回收成 idle 并带上 error，好让同一会话继续接活；
-        // 这不是正常完成，仍要按失败督办，否则真实崩溃会被误报成待验收。
-        task.state = event.error ? 'needs_user' : 'review';
         if (event.error) {
           const reason = isTimeoutMessage(event.error) ? 'timeout' : 'failed';
+          task.state = 'needs_user';
+          task.staleNotifiedAt = undefined;
+          this.recentSignals.delete(`stale_waiting:${task.id}`);
           this.recordStop(task, reason);
           finishTaskRun(task);
           this.store.saveTask(task);
-          this.onTaskMutated?.(task);
-          this.signal('failed', task.title, this.failureDetail(event.error, reason), task.id, event.sessionId);
+          this.onTaskMutated?.(this.enrichTask(task));
+          this.signal('failed', displayTitle, this.failureDetail(event.error, reason), task.id, event.sessionId);
         } else {
-          finishTaskRun(task);
-          this.store.saveTask(task);
-          this.onTaskMutated?.(task);
-          const detail = await this.buildNaturalReviewDetail(event.sessionId, task.id);
+          const { events, state: sideUserState } = await this.inspectSideSessionUserState(event.sessionId, task);
           if (this.stopped) return;
-          this.signal('review', task.title, detail, task.id, event.sessionId);
+          const latest = this.store.getTask(task.id);
+          if (!latest || latest.state !== 'running') return;
+          latest.state = 'review';
+          finishTaskRun(latest);
+          this.applySideUserPauseState(latest, sideUserState);
+          this.store.saveTask(latest);
+          this.onTaskMutated?.(this.enrichTask(latest));
+          const detail = await this.buildNaturalReviewDetail(event.sessionId, latest.id, { events, state: sideUserState });
+          if (this.stopped) return;
+          this.signal('review', taskDisplayTitle(latest), detail, latest.id, event.sessionId);
         }
       }
     }
@@ -728,7 +1112,7 @@ export class AssistantService {
     }
     this.signal(
       'user_stopped',
-      task.title,
+      taskDisplayTitle(task),
       `用户主动停止了侧边会话（累计第 ${count} 次）。这不是失败，不要自动重启/重新派活；只汇报现状，等用户明确说「继续」。`,
       task.id,
       sessionId
@@ -743,11 +1127,17 @@ export class AssistantService {
   /**
    * 侧边会话未调 task report 就自然结束一轮时，顺手把最后一条助手回复的精简摘要附进
    * [review] 督办信号里，让主会话小猫一眼看清它是在交付验收还是在提问/求确认；
+   * 若本轮由用户在侧边会话直接发言触发或存在用户文字暂停意图，同时把最新用户原话与暂停提示独立透传；
    * 若末尾存在未作答的交互卡片（AskUserQuestion / ConfirmAction 等），一并透出 widgetId、标题与选项摘要。
    */
-  private async buildNaturalReviewDetail(sessionId: string, taskId?: string): Promise<string> {
-    const base = '侧边会话这一轮结束，等待验收';
-    const events = await this.repos.events.listRecent(sessionId, REVIEW_REPLY_EVENT_LIMIT).catch(() => []);
+  private async buildNaturalReviewDetail(
+    sessionId: string,
+    taskId?: string,
+    preloaded?: { events: AgentEvent[]; state: SideSessionUserState }
+  ): Promise<string> {
+    const task = taskId ? this.store.getTask(taskId) : undefined;
+    const loaded = preloaded ?? await this.inspectSideSessionUserState(sessionId, task);
+    const { events, state: sideUserState } = loaded;
     const pendingCard = await findPendingSessionInteraction({
       sessionId,
       repos: this.repos,
@@ -761,12 +1151,21 @@ export class AssistantService {
         ? `${proseChars.slice(0, 240).join('').trimEnd()}…`
         : proseCompact;
       const cardSummary = formatPendingInteractionSignalSummary(pendingCard, taskId);
-      return proseSummary
-        ? `${base}；最后回复摘要：${proseSummary}；${cardSummary}`
-        : `${base}；${cardSummary}`;
+      return formatSideSessionReviewDetail({
+        ...(sideUserState.latestTurnDirectUser ? { latestTurnDirectUser: sideUserState.latestTurnDirectUser } : {}),
+        ...(sideUserState.activePause ? { activePause: sideUserState.activePause } : {}),
+        pendingCard: {
+          ...(proseSummary ? { proseSummary } : {}),
+          cardSummary
+        }
+      });
     }
     const summary = summarizeLastAssistantReply(events);
-    return summary ? `${base}；最后回复摘要：${summary}` : base;
+    return formatSideSessionReviewDetail({
+      ...(sideUserState.latestTurnDirectUser ? { latestTurnDirectUser: sideUserState.latestTurnDirectUser } : {}),
+      ...(sideUserState.activePause ? { activePause: sideUserState.activePause } : {}),
+      ...(summary ? { assistantSummary: summary } : {})
+    });
   }
 
   private signal(kind: AssistantSignalKind, title: string, detail: string, taskId?: string, sessionId?: string) {
@@ -783,9 +1182,7 @@ export class AssistantService {
   /** 测试和手动触发用：立刻把待发信号注入主会话，不等 15 秒合并窗口。 */
   async flushNow() { await this.flushSignals(); }
 
-  private async flushSignals() {
-    const signals = this.pendingSignals.splice(0);
-    if (!signals.length || !this.mainSessionIdValue) return;
+  private formatSignalsPayload(signals: readonly AssistantSignal[]) {
     const onlyUserStops = signals.every(signal => signal.kind === 'user_stopped');
     const visible = onlyUserStops ? `⏸ 用户已停止 · ${signals.length} 个事项` : `📋 督办 · ${signals.length} 个事项有变化`;
     const lines = signals.map(signal => `- [${signal.kind}] ${signal.title}：${signal.detail}${signal.taskId ? `（${signal.taskId}）` : ''}`);
@@ -797,15 +1194,52 @@ export class AssistantService {
         ...lines
       ].join('\n')
       : [
-        `${INJECTED_SIGNAL_PREFIX}。先看是否需要你处理；若看到侧边会话最后回复是在提问/求确认：属于技术细节或上下文明确的，直接帮它回答并用 agent-dock task append <任务ID> --text "..." 续跑（末尾带未答询问卡/确认卡时用 agent-dock task answer <任务ID> 原生代答）；属于产品/偏好/高风险决策的，整理问题、推荐方案与备选方案转呈用户拍板（若当前会话已启用交互卡片协议，优先在回复最末尾附带原生询问卡 <agentdock-ask-user-question> 或确认卡 <agentdock-confirm-action>，不要手写纯文本「回我 A/B/C」；仅在需额外跨端强提醒或不在卡片回复流内时补充用 agent-dock notify --ask），拿到答案后再用 task answer 或 task append 传回侧边会话。`,
+        `${INJECTED_SIGNAL_PREFIX}。先看是否需要你处理；若看到侧边会话最新用户原话包含暂停/停止要求，该指令优先于你此前的继续要求，禁止按旧指令自动 task append / rework / session send 续跑（先汇报现状，等用户明确要求恢复后再继续）；若最新意图不明确，先用 agent-dock session show <侧边会话ID> 核对上下文再派发；若看到侧边会话最后回复是在提问/求确认：属于技术细节或上下文明确的，直接帮它回答并用 agent-dock task append <任务ID> --text "..." 续跑（末尾带未答询问卡/确认卡时用 agent-dock task answer <任务ID> 原生代答）；属于产品/偏好/高风险决策的，整理问题、推荐方案与备选方案转呈用户拍板（若当前会话已启用交互卡片协议，优先在回复最末尾附带原生询问卡 <agentdock-ask-user-question> 或确认卡 <agentdock-confirm-action>，不要手写纯文本「回我 A/B/C」；仅在需额外跨端强提醒或不在卡片回复流内时补充用 agent-dock notify --ask），拿到答案后再用 task answer 或 task append 传回侧边会话。`,
         '',
         ...lines
       ].join('\n');
+    return { visible, full };
+  }
+
+  private async flushSignals() {
+    const signals = this.pendingSignals.splice(0);
+    const mainSessionId = this.mainSessionIdValue;
+    if (!signals.length || !mainSessionId) return;
     try {
-      const tasks = await this.runtime.getTasks(this.mainSessionIdValue);
+      const tasks = await this.runtime.getTasks(mainSessionId);
       const queued = tasks.find(task => task.status === 'queued' && task.origin === 'injected');
-      if (queued) await this.runtime.updateQueued(this.mainSessionIdValue, queued.id, visible, full);
-      else await this.runtime.dispatch(this.mainSessionIdValue, visible, 'queue', full, undefined, 'injected');
+      if (queued) {
+        const mergedSignals = this.queuedInjectedBatch?.sessionId === mainSessionId && this.queuedInjectedBatch.taskId === queued.id
+          ? [...this.queuedInjectedBatch.signals, ...signals]
+          : [...signals];
+        const { visible, full } = this.formatSignalsPayload(mergedSignals);
+        try {
+          await this.runtime.updateQueued(mainSessionId, queued.id, visible, full);
+          this.queuedInjectedBatch = { sessionId: mainSessionId, taskId: queued.id, signals: mergedSignals };
+          return;
+        } catch (error) {
+          // queued 督办任务可能在 getTasks 与 updateQueued 间隙刚被取出执行：回落到新派发，不能把本批信号丢掉。
+          if (!(error instanceof RuntimeError && error.code === 'QUEUED_TASK_NOT_FOUND')) throw error;
+          if (this.queuedInjectedBatch?.taskId === queued.id) this.queuedInjectedBatch = undefined;
+        }
+      }
+      const { visible, full } = this.formatSignalsPayload(signals);
+      // 每次督办批次带独立 clientMessageId：同窗口内两批不同事项若恰好有相同可见标题
+      // （如「📋 督办 · 2 个事项有变化」），绝不能被 runtime 的 30s HTTP 重放去重吞掉。
+      const dispatched = await this.runtime.dispatch(
+        mainSessionId,
+        visible,
+        'queue',
+        full,
+        undefined,
+        'injected',
+        `assistant-signal:${randomUUID()}`
+      );
+      if (dispatched?.status === 'queued') {
+        this.queuedInjectedBatch = { sessionId: mainSessionId, taskId: dispatched.id, signals: [...signals] };
+      } else {
+        this.queuedInjectedBatch = undefined;
+      }
     } catch (error) {
       this.log.warn(`督办注入失败：${error instanceof Error ? error.message : String(error)}`);
       // 主会话可能刚被归档或重启：下一轮扫描会重新推导，不丢事实。
@@ -813,40 +1247,59 @@ export class AssistantService {
   }
 
   /**
-   * 侧边会话的执行配置。默认继承主会话；但一旦换了 Agent，就不再继承主会话的
-   * 模型和思考深度（那是另一套 Agent 的参数），除非任务显式指定。
+   * 侧边会话的 4 级执行配置解析（Issue #69）：
+   * 1. 显式参数（--agent / --model / --reasoning-effort）始终最高优先（跨 Agent 自动隔离模型/思考深度）；
+   * 2. 显式 --profile <id> 命中已启用的路由规则（未知或停用返回 400 并列出可用规则）；
+   * 3. 策略启用且 fallbackMode='default_route' 时，未传任何显式覆盖自动套用 defaultRouteId；
+   * 4. 兜底继承主会话配置（策略关闭或 inherit_main 时 100% 保持既有行为）。
+   * 派活期若路由指向的 Agent 已停用或模型不在缓存发现列表中，记录告警并优雅降级，不卡死任务创建。
    */
-  private resolveTaskConfig(main: Session | undefined, input: { agentId?: string; cwd?: string; model?: string; reasoningEffort?: string }) {
-    const agentId = input.agentId ?? main?.agentId ?? this.defaultAgentId();
-    const sameAgent = !input.agentId || input.agentId === main?.agentId;
-    return {
-      agentId,
-      cwd: input.cwd ?? main?.cwd,
-      model: input.model ?? (sameAgent ? main?.model : undefined),
-      reasoningEffort: input.reasoningEffort ?? (sameAgent ? main?.reasoningEffort : undefined)
-    };
+  async resolveTaskConfig(main: Session | undefined, input: ResolveTaskConfigInput): Promise<ResolvedTaskConfig> {
+    const { policy } = this.readRoutingPolicy();
+    const { policy: cwdPolicy } = this.readCwdPolicy();
+    const needsCatalog = Boolean(input.profileId?.trim())
+      || (isRoutingPolicyActive(policy) && policy.fallbackMode === 'default_route' && !input.agentId && !input.model && !input.reasoningEffort);
+    const agents = needsCatalog ? await this.listRuntimeAgents(true) : undefined;
+    return resolveRoutedTaskConfig({
+      policy,
+      cwdPolicy,
+      main,
+      defaultAgentId: this.defaultAgentId(),
+      input,
+      agents,
+      getCachedModels: this.lookupCachedAgentModels,
+      onWarning: message => this.log.warn(message)
+    });
   }
 
-  async scan() {
+  async scan(nowMs = Date.now()) {
     if (this.stopped) return;
     for (const task of this.store.listTasks()) {
       if (task.state === 'closed' || !task.sessionId) continue;
       const session = await this.repos.sessions.get(task.sessionId);
       if (!session) continue;
+      const displayTitle = taskDisplayTitle(task);
       if ((session.state === 'thinking' || session.state === 'running_tool') && !task.plan && task.state !== 'running') {
-        task.state = 'running';
-        beginTaskRun(task);
-        this.recentSignals.delete(`review:${task.id}`);
-        if (isUserStopped(task)) {
-          task.lastResumedAt = now();
-          task.resumedStopCount = task.stopCount ?? 0;
+        const { state: sideUserState } = await this.inspectSideSessionUserState(task.sessionId, task);
+        if (this.stopped) return;
+        const latest = this.store.getTask(task.id);
+        if (!latest || latest.plan || latest.state === 'closed' || latest.state === 'running') continue;
+        latest.state = 'running';
+        latest.staleNotifiedAt = undefined;
+        beginTaskRun(latest);
+        this.recentSignals.delete(`review:${latest.id}`);
+        this.recentSignals.delete(`stale_waiting:${latest.id}`);
+        if (isUserStopped(latest)) {
+          latest.lastResumedAt = now();
+          latest.resumedStopCount = latest.stopCount ?? 0;
         }
-        this.store.saveTask(task);
-        this.onTaskMutated?.(task);
+        this.applySideUserPauseState(latest, sideUserState);
+        this.store.saveTask(latest);
+        this.onTaskMutated?.(this.enrichTask(latest, nowMs));
         continue;
       }
       if (session.state === 'waiting_for_permission') {
-        this.signal('needs_you', task.title, '侧边会话在等权限确认', task.id, task.sessionId);
+        this.signal('needs_you', displayTitle, '侧边会话在等权限确认', task.id, task.sessionId);
         continue;
       }
       if (session.state === 'failed' || session.state === 'interrupted') {
@@ -855,23 +1308,25 @@ export class AssistantService {
         }
         if (task.state !== 'needs_user') {
           task.state = 'needs_user';
+          task.staleNotifiedAt = undefined;
+          this.recentSignals.delete(`stale_waiting:${task.id}`);
           finishTaskRun(task);
           if (session.state === 'interrupted' && isUserStop(session.interruptIntent)) {
             const previousStoppedAt = this.recordStop(task, 'user_stopped');
             this.store.saveTask(task);
-            this.onTaskMutated?.(task);
+            this.onTaskMutated?.(this.enrichTask(task, nowMs));
             this.signalUserStopped(task, task.sessionId, previousStoppedAt);
           } else if (session.state === 'interrupted' && isIntentionalInterrupt(session.interruptIntent)) {
             this.recordStop(task, 'interrupted');
             this.store.saveTask(task);
-            this.onTaskMutated?.(task);
-            this.signal('interrupted', task.title, '侧边会话被动中断（不是用户停止），等待你决定返工/取消/验收', task.id, task.sessionId);
+            this.onTaskMutated?.(this.enrichTask(task, nowMs));
+            this.signal('interrupted', displayTitle, '侧边会话被动中断（不是用户停止），等待你决定返工/取消/验收', task.id, task.sessionId);
           } else {
             const reason = isTimeoutMessage(session.error) ? 'timeout' : 'failed';
             this.recordStop(task, reason);
             this.store.saveTask(task);
-            this.onTaskMutated?.(task);
-            this.signal('failed', task.title, this.failureDetail(session.error, reason), task.id, task.sessionId);
+            this.onTaskMutated?.(this.enrichTask(task, nowMs));
+            this.signal('failed', displayTitle, this.failureDetail(session.error, reason), task.id, task.sessionId);
           }
         }
         continue;
@@ -880,38 +1335,90 @@ export class AssistantService {
         if (!session.error && await this.sessionHasPendingWork(task.sessionId)) {
           continue;
         }
-        task.state = session.error ? 'needs_user' : 'review';
         if (session.error) {
           const reason = isTimeoutMessage(session.error) ? 'timeout' : 'failed';
+          task.state = 'needs_user';
+          task.staleNotifiedAt = undefined;
+          this.recentSignals.delete(`stale_waiting:${task.id}`);
           this.recordStop(task, reason);
           finishTaskRun(task);
           this.store.saveTask(task);
-          this.onTaskMutated?.(task);
-          this.signal('failed', task.title, this.failureDetail(session.error, reason), task.id, task.sessionId);
+          this.onTaskMutated?.(this.enrichTask(task, nowMs));
+          this.signal('failed', displayTitle, this.failureDetail(session.error, reason), task.id, task.sessionId);
         } else {
-          finishTaskRun(task);
-          this.store.saveTask(task);
-          this.onTaskMutated?.(task);
-          const detail = await this.buildNaturalReviewDetail(task.sessionId, task.id);
+          const { events, state: sideUserState } = await this.inspectSideSessionUserState(task.sessionId, task);
           if (this.stopped) return;
-          this.signal('review', task.title, detail, task.id, task.sessionId);
+          const latest = this.store.getTask(task.id);
+          if (!latest || latest.state !== 'running') continue;
+          latest.state = 'review';
+          finishTaskRun(latest);
+          this.applySideUserPauseState(latest, sideUserState);
+          this.store.saveTask(latest);
+          this.onTaskMutated?.(this.enrichTask(latest, nowMs));
+          const detail = await this.buildNaturalReviewDetail(task.sessionId, latest.id, { events, state: sideUserState });
+          if (this.stopped) return;
+          this.signal('review', taskDisplayTitle(latest), detail, latest.id, task.sessionId);
         }
         continue;
       }
       if (task.state === 'running' && isStalled(session, task.expectMinutes)) {
-        this.signal('needs_you', task.title, `卡住：超过 ${stallMinutes(task.expectMinutes)} 分钟没有新事件`, task.id, task.sessionId);
+        this.signal('needs_you', displayTitle, `卡住：超过 ${stallMinutes(task.expectMinutes)} 分钟没有新事件`, task.id, task.sessionId);
       }
     }
+    this.scanStaleWaitingTasks(nowMs);
     await this.scanWatches();
-    // 自动检测：到整理档开整理轮次，到交接档提议交接；同一档只处理一次。
-    await this.lifecycle.scan().catch(error => this.log.warn(`生命周期扫描失败：${error instanceof Error ? error.message : String(error)}`));
+    // 自动检测：先按 TTL 折叠超期已关闭便签，再按档位决定是否整理或提议交接；同一档只处理一次。
+    await this.lifecycle.scan(nowMs).catch(error => this.log.warn(`生命周期扫描失败：${error instanceof Error ? error.message : String(error)}`));
+  }
+
+  /**
+   * 扫描处于 `needs_user` 或未开工 `plan` 的便签：超过配置阈值后每个等待周期最多发一次复查提醒，
+   * 绝不自动取消或自动归档，直到有新活动或重开才重置。
+   */
+  private scanStaleWaitingTasks(nowMs = Date.now()) {
+    const config = this.lifecycle.getConfig();
+    if (!config.staleWaitingSignal) return;
+    for (const task of this.store.listTasks()) {
+      if (!isWaitingTask(task) || task.archivedAt || task.staleNotifiedAt) continue;
+      const waiting = computeTaskWaiting(task, { nowMs, staleAfterHours: config.staleWaitingAfterHours });
+      if (!waiting?.stale) continue;
+      const notifiedAt = new Date(nowMs).toISOString();
+      this.store.setTaskStaleNotifiedAt(task.id, notifiedAt);
+      const age = formatWaitingDurationZh(waiting.waitingForMs);
+      const stateDesc = task.plan ? '计划卡尚未开工' : '需要你处理的便签';
+      this.signal(
+        'stale_waiting',
+        taskDisplayTitle(task),
+        `${stateDesc}，已等待 ${age}；请复查是否仍需推进、取消，或用 --superseded-by 记录后续去向`,
+        task.id,
+        task.sessionId
+      );
+    }
   }
 
   // ---- 事项 ----
 
-  listTasks() { return this.store.listTasks(); }
+  private enrichTask(task: AssistantTask, nowMs = Date.now()): AssistantTask {
+    const { waitingSince: _ws, waitingForMs: _wfm, stale: _st, ...base } = task;
+    const staleAfterHours = this.lifecycle.getConfig().staleWaitingAfterHours;
+    const waiting = computeTaskWaiting(base, { nowMs, staleAfterHours });
+    if (!waiting) return base;
+    return {
+      ...base,
+      waitingSince: waiting.waitingSince,
+      waitingForMs: waiting.waitingForMs,
+      stale: waiting.stale
+    };
+  }
 
-  getTask(id: string) { return this.store.getTask(id); }
+  listTasks(nowMs = Date.now()) {
+    return this.store.listTasks().map(task => this.enrichTask(task, nowMs));
+  }
+
+  getTask(id: string, nowMs = Date.now()) {
+    const task = this.store.getTask(id);
+    return task ? this.enrichTask(task, nowMs) : undefined;
+  }
 
   /** 判断某会话是否为主会话派出的事项便签子会话（与用户手动打开的 /btw 侧边聊天区分）。 */
   isTaskSession(sessionId: string): boolean {
@@ -921,31 +1428,313 @@ export class AssistantService {
   listReviews(taskId: string) { return this.store.listReviews(taskId); }
 
   private findStoppedTask(title?: string) {
+    const needle = title?.trim();
     return this.store.listTasks().find(task =>
-      task.state !== 'closed' && isUserStopped(task) && (!title || task.title.trim() === title.trim())
+      task.state !== 'closed'
+      && isUserStopped(task)
+      && (!needle || task.title.trim() === needle || task.stageTitle?.trim() === needle)
     );
   }
 
   private stoppedTaskError(task: AssistantTask) {
     return new RuntimeError(
       'TASK_USER_STOPPED',
-      `事项 ${task.id}「${task.title}」刚被用户主动停止，不能自动重启或重新派活。`
+      `事项 ${task.id}「${taskDisplayTitle(task)}」刚被用户主动停止，不能自动重启或重新派活。`
       + `先汇报现状并等待用户明确说「继续」；确认继续后用 agent-dock task append ${task.id} --text "继续..."。`,
       409
     );
+  }
+
+  private async loadSessionTasks(sessionId: string): Promise<TaskRecord[]> {
+    const [stored, live] = await Promise.all([
+      this.repos.tasks.listBySession(sessionId).catch(() => [] as TaskRecord[]),
+      typeof this.runtime.getTasks === 'function'
+        ? this.runtime.getTasks(sessionId).catch(() => [] as TaskRecord[])
+        : Promise.resolve([] as TaskRecord[])
+    ]);
+    const merged = new Map<string, TaskRecord>();
+    for (const item of stored) {
+      if (item?.id) merged.set(item.id, item);
+    }
+    for (const item of live) {
+      if (item?.id) merged.set(item.id, item);
+    }
+    return [...merged.values()];
+  }
+
+  private async inspectSideSessionUserState(
+    sessionId: string,
+    task?: AssistantTask,
+    preloadedEvents?: AgentEvent[]
+  ): Promise<{ events: AgentEvent[]; state: SideSessionUserState }> {
+    const [events, tasks] = await Promise.all([
+      preloadedEvents !== undefined
+        ? Promise.resolve(preloadedEvents)
+        : this.repos.events.listRecent(sessionId, REVIEW_REPLY_EVENT_LIMIT).catch(() => [] as AgentEvent[]),
+      this.loadSessionTasks(sessionId)
+    ]);
+    const state = analyzeSideSessionUserState({
+      events,
+      tasks,
+      ...(task ? {
+        persistedPause: {
+          ...(task.userPausedAt ? { at: task.userPausedAt } : {}),
+          ...(task.userPauseText ? { text: task.userPauseText } : {}),
+          ...(task.userPauseMarker ? { marker: task.userPauseMarker } : {}),
+          ...(task.userPauseResumedAt ? { resumedAt: task.userPauseResumedAt } : {}),
+          ...(task.userPauseResumedMarker ? { resumedMarker: task.userPauseResumedMarker } : {})
+        }
+      } : {})
+    });
+    return { events, state };
+  }
+
+  private applySideUserPauseState(task: AssistantTask, state: SideSessionUserState): boolean {
+    let changed = false;
+    if (state.activePause) {
+      const nextAt = state.activePause.timestamp || now();
+      const nextText = state.activePause.summary;
+      const nextMarker = state.activePause.marker;
+      if (task.userPausedAt !== nextAt) {
+        task.userPausedAt = nextAt;
+        changed = true;
+      }
+      if (task.userPauseText !== nextText) {
+        task.userPauseText = nextText;
+        changed = true;
+      }
+      if (task.userPauseMarker !== nextMarker) {
+        task.userPauseMarker = nextMarker;
+        changed = true;
+      }
+    } else if (state.supersededByDirectUser || task.userPausedAt || task.userPauseText || task.userPauseMarker) {
+      if (task.userPausedAt !== undefined) {
+        task.userPausedAt = undefined;
+        changed = true;
+      }
+      if (task.userPauseText !== undefined) {
+        task.userPauseText = undefined;
+        changed = true;
+      }
+      if (task.userPauseMarker !== undefined) {
+        task.userPauseMarker = undefined;
+        changed = true;
+      }
+    }
+    return changed;
+  }
+
+  private markUserPauseResumed(task: AssistantTask, pause?: SideSessionUserPause): boolean {
+    const marker = pause?.marker ?? task.userPauseMarker;
+    if (!marker && !task.userPausedAt && !task.userPauseText) return false;
+    task.userPausedAt = undefined;
+    task.userPauseText = undefined;
+    task.userPauseMarker = undefined;
+    task.userPauseResumedAt = now();
+    if (marker) task.userPauseResumedMarker = marker;
+    return true;
+  }
+
+  private async inspectMainSessionContext(): Promise<MainSessionResumeContext> {
+    const mainId = this.mainSessionIdValue;
+    if (!mainId) return {};
+    const [events, storedTasks, runtimeTasks] = await Promise.all([
+      this.repos.events.listRecent(mainId, 200).catch(() => [] as AgentEvent[]),
+      this.repos.tasks.listBySession(mainId).catch(() => [] as TaskRecord[]),
+      typeof this.runtime.getTasks === 'function'
+        ? this.runtime.getTasks(mainId).catch(() => [] as TaskRecord[])
+        : Promise.resolve([] as TaskRecord[])
+    ]);
+    return analyzeMainSessionResumeContext({
+      events,
+      tasks: storedTasks,
+      runtimeTasks
+    });
+  }
+
+  private async resolveActiveUserPause(task: AssistantTask): Promise<SideSessionUserPause | undefined> {
+    if (task.sessionId) {
+      const { state } = await this.inspectSideSessionUserState(task.sessionId, task);
+      if (this.stopped) return state.activePause;
+      if (this.applySideUserPauseState(task, state)) {
+        this.store.saveTask(task);
+        this.onTaskMutated?.(this.enrichTask(task));
+      }
+      return state.activePause;
+    }
+    if (isUserTextPaused(task)) {
+      const text = task.userPauseText?.trim() || '用户在侧边会话要求暂停';
+      return {
+        text,
+        summary: text,
+        timestamp: task.userPausedAt!,
+        marker: task.userPauseMarker ?? `persisted:${task.userPausedAt!}`,
+        source: 'persisted'
+      };
+    }
+    return undefined;
+  }
+
+  private async findUserPausedTask(title?: string): Promise<{ task: AssistantTask; pause: SideSessionUserPause } | undefined> {
+    const needle = title?.trim();
+    for (const task of this.store.listTasks()) {
+      if (task.state === 'closed') continue;
+      if (needle && task.title.trim() !== needle && task.stageTitle?.trim() !== needle) continue;
+      const pause = await this.resolveActiveUserPause(task);
+      if (pause) return { task, pause };
+    }
+    return undefined;
+  }
+
+  private userPausedTaskError(task: AssistantTask, pause: SideSessionUserPause, reason: PauseGuardBlockReason) {
+    const detailByReason: Record<PauseGuardBlockReason, string> = {
+      missing_resume: '当前续做文本没有明确恢复指令，不能覆盖用户在侧边会话的暂停要求。',
+      system_turn: '当前处于督办/系统轮次，不能在未收到用户新指令前单方面恢复已暂停事项。',
+      stale_instruction: '主会话最近的继续指令早于用户在侧边会话发出的暂停指令，已判定为过时续跑并拦截。',
+      main_not_resume: '主会话最近的用户消息未明确要求恢复该暂停事项，不能自动续跑。',
+      no_fresh_user_resume: '主会话尚未收到晚于该暂停指令的用户明确恢复要求，不能自动续跑。',
+      rework_blocked: '不能通过返工（rework）自动重启已被用户暂停的事项。',
+      answer_blocked: '不能通过自动代答重启已被用户暂停的事项。',
+      start_blocked: '不能通过重开同名事项绕过用户在侧边会话发出的暂停指令。'
+    };
+    return new RuntimeError(
+      'TASK_USER_PAUSED',
+      `事项 ${task.id}「${taskDisplayTitle(task)}」在侧边会话收到用户最新暂停指令（「${pause.summary}」）。`
+      + `${detailByReason[reason]}`
+      + `请先向用户汇报现状（或用 agent-dock session show ${task.sessionId ?? '<会话ID>'} 核对上下文），`
+      + `等用户明确要求恢复后再用 agent-dock task append ${task.id} --text "继续..." 续跑。`,
+      409
+    );
+  }
+
+  private async assertContinuationAllowed(
+    task: AssistantTask,
+    requestText: string,
+    from?: string
+  ): Promise<{ resumedPause?: SideSessionUserPause; resumedStop: boolean }> {
+    let mainContext: MainSessionResumeContext | undefined;
+    const loadMainContext = async () => {
+      if (!mainContext) mainContext = await this.inspectMainSessionContext();
+      return mainContext;
+    };
+
+    const stopped = isUserStopped(task);
+    if (stopped) {
+      if (!hasExplicitResume(requestText)) throw this.stoppedTaskError(task);
+      const context = await loadMainContext();
+      if (context.runningSystemTurnOrigin) throw this.stoppedTaskError(task);
+    }
+
+    const activePause = await this.resolveActiveUserPause(task);
+    if (activePause) {
+      const context = await loadMainContext();
+      const fromMainSession = Boolean(from && this.mainSessionIdValue && from === this.mainSessionIdValue);
+      const decision = evaluateUserPauseResumeGuard({
+        requestText,
+        activePause,
+        mainContext: context,
+        fromMainSession
+      });
+      if (!decision.allowed) {
+        throw this.userPausedTaskError(task, activePause, decision.reason);
+      }
+      return { resumedPause: activePause, resumedStop: stopped };
+    }
+
+    return { resumedStop: stopped };
+  }
+
+  /**
+   * 拦截主会话通过 `agent-dock session send`（`origin=assistant_reply`）绕过 `task append`
+   * 向已被用户停止或暂停的侧边会话派发过时续跑；人类直接发送（Web/飞书/普通 CLI）不受影响。
+   */
+  async prepareAssistantSessionSend(
+    sessionId: string,
+    prompt: string,
+    origin?: string
+  ): Promise<{ onDispatched?: () => void }> {
+    if (!isAssistantReplyOrigin(origin)) return {};
+    const task = this.store.findOpenTaskBySession(sessionId);
+    if (!task) return {};
+    const { resumedPause, resumedStop } = await this.assertContinuationAllowed(task, prompt, this.mainSessionIdValue);
+    if (!resumedPause && !resumedStop) return {};
+    return {
+      onDispatched: () => {
+        if (this.stopped) return;
+        const fresh = this.store.getTask(task.id);
+        if (!fresh) return;
+        let changed = false;
+        if (resumedStop && isUserStopped(fresh)) {
+          fresh.lastResumedAt = now();
+          fresh.resumedStopCount = fresh.stopCount ?? 0;
+          changed = true;
+        }
+        if (resumedPause && this.markUserPauseResumed(fresh, resumedPause)) {
+          changed = true;
+        }
+        if (changed) {
+          this.store.saveTask(fresh);
+          this.onTaskMutated?.(this.enrichTask(fresh));
+        }
+      }
+    };
+  }
+
+  /**
+   * 更新事项的当前阶段标题（stageTitle）或显式修正原标题（title）。
+   * 不静默覆盖绑定侧边会话的用户自定义标题。
+   */
+  updateTask(id: string, input: { title?: string; stageTitle?: string | null }): AssistantTask {
+    const task = this.store.getTask(id);
+    if (!task) throw new RuntimeError('TASK_NOT_FOUND', `事项不存在：${id}`, 404);
+    if (input.title === undefined && input.stageTitle === undefined) {
+      throw new RuntimeError('INVALID_ASSISTANT_INPUT', '至少提供 title 或 stageTitle', 400);
+    }
+    if (input.title !== undefined) {
+      if (typeof input.title !== 'string') {
+        throw new RuntimeError('INVALID_ASSISTANT_INPUT', 'title 必须是字符串', 400);
+      }
+      const normalized = normalizeTaskTitle(input.title);
+      if (!normalized) throw new RuntimeError('INVALID_ASSISTANT_INPUT', 'title 不能为空', 400);
+      task.title = normalized;
+    }
+    if (input.stageTitle !== undefined) {
+      if (input.stageTitle === null) {
+        task.stageTitle = undefined;
+      } else if (typeof input.stageTitle === 'string') {
+        const normalized = normalizeTaskTitle(input.stageTitle);
+        task.stageTitle = normalized || undefined;
+      } else {
+        throw new RuntimeError('INVALID_ASSISTANT_INPUT', 'stageTitle 必须是字符串或 null', 400);
+      }
+    }
+    this.store.saveTask(task);
+    const enriched = this.enrichTask(task);
+    this.onTaskMutated?.(enriched);
+    return enriched;
   }
 
   async startTask(input: StartTaskInput): Promise<AssistantTask> {
     const mainId = this.requireMain();
     const stopped = this.findStoppedTask(input.title);
     if (stopped) throw this.stoppedTaskError(stopped);
+    const paused = await this.findUserPausedTask(input.title);
+    if (paused) throw this.userPausedTaskError(paused.task, paused.pause, 'start_blocked');
+    if (input.cwd?.trim() && input.inheritCwd === true) {
+      throw new RuntimeError('INVALID_TASK_CWD', '不能同时指定 --cwd 和 --inherit-cwd，请二选一。', 400);
+    }
     const main = await this.repos.sessions.get(mainId);
     // 显式 --cwd 只在这里校验一次：不存在/不是目录/不可读直接 400，
     // 不要先建一个 running 事项再让 Agent 在错误目录里失败。
     const explicitCwd = validateCwd(input.cwd);
-    // 默认完整继承主会话的配置（Agent / 模型 / 思考深度 / 工作目录）；
-    // 主会话可以为每个任务单独覆盖成任意值，包括别的 Agent 和别的工作区。
-    const { agentId, cwd, model, reasoningEffort } = this.resolveTaskConfig(main, { ...input, cwd: explicitCwd });
+    // 按 4 级路由优先级解析执行配置；工作目录走独立默认侧边目录（或显式 --cwd / --inherit-cwd）。
+    const { agentId, cwd, model, reasoningEffort, routeId } = await this.resolveTaskConfig(main, {
+      ...input,
+      cwd: explicitCwd,
+      ...(input.inheritCwd === true ? { inheritCwd: true } : {})
+    });
+    const mismatch = await this.inspectTaskCwdMismatch({ title: input.title, notes: input.notes, cwd });
+    if (mismatch) this.log.warn(mismatch.message);
     const session = await this.runtime.start({
       agentId,
       ...(cwd ? { cwd } : {}),
@@ -964,60 +1753,140 @@ export class AssistantService {
       agentId,
       ...(cwd ? { cwd } : {}),
       ...(model ? { model } : {}),
-      ...(reasoningEffort ? { reasoningEffort } : {})
+      ...(reasoningEffort ? { reasoningEffort } : {}),
+      ...(routeId ? { routeId } : {})
     });
     await this.nameSession(session.id, task.title);
     try {
       await this.runtime.dispatch(session.id, buildTaskPrompt(task));
     } catch (error) {
       task.state = 'needs_user';
+      task.staleNotifiedAt = undefined;
       finishTaskRun(task);
       this.store.saveTask(task);
-      this.onTaskMutated?.(task);
+      this.onTaskMutated?.(this.enrichTask(task));
       throw error;
     }
-    this.onTaskMutated?.(task);
-    return task;
+    const enriched = this.enrichTask(task);
+    this.onTaskMutated?.(enriched);
+    return enriched;
   }
 
   planTask(input: PlanTaskInput): AssistantTask {
     this.requireMain();
+    if (input.cwd?.trim() && input.inheritCwd === true) {
+      throw new RuntimeError('INVALID_TASK_CWD', '不能同时指定 --cwd 和 --inherit-cwd，请二选一。', 400);
+    }
     const cwd = validateCwd(input.cwd);
+    const { policy } = this.readRoutingPolicy();
+    const plannedRouting = resolvePlannedTaskRouting(policy, input);
     const task = this.store.createTask({
       title: input.title,
       ...(input.notes ? { notes: input.notes } : {}),
       doneWhen: input.doneWhen,
       ...(input.expectMinutes === undefined ? {} : { expectMinutes: input.expectMinutes }),
       state: 'review',
-      ...(input.agentId ? { agentId: input.agentId } : {}),
+      ...(plannedRouting.agentId ? { agentId: plannedRouting.agentId } : {}),
       ...(cwd ? { cwd } : {}),
-      ...(input.model ? { model: input.model } : {}),
-      ...(input.reasoningEffort ? { reasoningEffort: input.reasoningEffort } : {}),
+      ...(input.inheritCwd === true ? { inheritCwd: true } : {}),
+      ...(plannedRouting.model ? { model: plannedRouting.model } : {}),
+      ...(plannedRouting.reasoningEffort ? { reasoningEffort: plannedRouting.reasoningEffort } : {}),
+      ...(plannedRouting.routeId ? { routeId: plannedRouting.routeId } : {}),
       plan: true
     });
-    this.onTaskMutated?.(task);
-    return task;
+    const enriched = this.enrichTask(task);
+    this.onTaskMutated?.(enriched);
+    return enriched;
   }
 
   async startPlannedTask(
     id: string,
-    overrides: { agentId?: string; cwd?: string; model?: string; reasoningEffort?: string } = {}
+    overrides: { profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string } = {}
   ): Promise<AssistantTask> {
     const task = this.store.getTask(id);
     if (!task) throw new Error(`事项不存在：${id}`);
     if (!task.plan) throw new Error('这个事项不是计划卡');
     if (task.state === 'closed') throw new Error('事项已关闭');
     if (isUserStopped(task)) throw this.stoppedTaskError(task);
+    if (overrides.cwd?.trim() && overrides.inheritCwd === true) {
+      throw new RuntimeError('INVALID_TASK_CWD', '不能同时指定 --cwd 和 --inherit-cwd，请二选一。', 400);
+    }
     const mainId = this.requireMain();
     const main = await this.repos.sessions.get(mainId);
-    // 计划卡里的目录也可能在建卡后消失；开工前再校验一次。显式覆盖优先。
-    const explicitCwd = validateCwd(overrides.cwd ?? task.cwd);
-    const { agentId, cwd, model, reasoningEffort } = this.resolveTaskConfig(main, {
-      agentId: overrides.agentId ?? task.agentId,
-      cwd: explicitCwd,
-      model: overrides.model ?? task.model,
-      reasoningEffort: overrides.reasoningEffort ?? task.reasoningEffort
-    });
+    // 计划卡里的目录也可能在建卡后消失；开工前再校验一次。显式覆盖（--cwd 或 --inherit-cwd）优先于计划卡记录。
+    let explicitCwd: string | undefined;
+    let inheritCwd: boolean | undefined;
+    if (overrides.cwd?.trim()) {
+      explicitCwd = validateCwd(overrides.cwd);
+    } else if (overrides.inheritCwd === true) {
+      inheritCwd = true;
+    } else if (task.cwd?.trim()) {
+      explicitCwd = validateCwd(task.cwd);
+    } else if (task.inheritCwd === true) {
+      inheritCwd = true;
+    }
+    const explicitProfile = overrides.profileId?.trim() || undefined;
+    const explicitAgent = overrides.agentId?.trim() || undefined;
+    const explicitModel = overrides.model?.trim() || undefined;
+    const explicitEffort = overrides.reasoningEffort?.trim() || undefined;
+
+    let resolved: ResolvedTaskConfig;
+    if (explicitProfile) {
+      resolved = await this.resolveTaskConfig(main, {
+        profileId: explicitProfile,
+        ...(explicitAgent ? { agentId: explicitAgent } : {}),
+        ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(inheritCwd ? { inheritCwd: true } : {}),
+        ...(explicitModel ? { model: explicitModel } : {}),
+        ...(explicitEffort ? { reasoningEffort: explicitEffort } : {})
+      });
+    } else if (explicitAgent) {
+      const sameAsPlan = explicitAgent === task.agentId;
+      resolved = await this.resolveTaskConfig(main, {
+        agentId: explicitAgent,
+        ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(inheritCwd ? { inheritCwd: true } : {}),
+        ...(explicitModel ?? (sameAsPlan ? task.model : undefined) ? { model: explicitModel ?? (sameAsPlan ? task.model : undefined) } : {}),
+        ...(explicitEffort ?? (sameAsPlan ? task.reasoningEffort : undefined) ? { reasoningEffort: explicitEffort ?? (sameAsPlan ? task.reasoningEffort : undefined) } : {})
+      });
+      if (sameAsPlan && task.routeId) resolved.routeId = task.routeId;
+    } else if (task.routeId && task.agentId) {
+      const agents = await this.listRuntimeAgents(true);
+      const { policy: cwdPolicy } = this.readCwdPolicy();
+      const resolvedCwd = resolveSideTaskCwd({
+        policy: cwdPolicy,
+        mainCwd: main?.cwd,
+        explicitCwd,
+        inheritCwd,
+        onWarning: message => this.log.warn(message)
+      });
+      resolved = degradePlannedRoutedTask({
+        routeId: task.routeId,
+        agentId: task.agentId,
+        ...(task.model ? { model: task.model } : {}),
+        ...(task.reasoningEffort ? { reasoningEffort: task.reasoningEffort } : {}),
+        ...(explicitModel ? { explicitModel } : {}),
+        ...(explicitEffort ? { explicitEffort } : {}),
+        cwd: resolvedCwd.cwd,
+        main,
+        defaultAgentId: this.defaultAgentId(),
+        agents,
+        getCachedModels: this.lookupCachedAgentModels,
+        onWarning: message => this.log.warn(message)
+      });
+    } else {
+      resolved = await this.resolveTaskConfig(main, {
+        ...(task.agentId ? { agentId: task.agentId } : {}),
+        ...(explicitCwd ? { cwd: explicitCwd } : {}),
+        ...(inheritCwd ? { inheritCwd: true } : {}),
+        ...(explicitModel ?? task.model ? { model: explicitModel ?? task.model } : {}),
+        ...(explicitEffort ?? task.reasoningEffort ? { reasoningEffort: explicitEffort ?? task.reasoningEffort } : {})
+      });
+    }
+
+    const { agentId, cwd, model, reasoningEffort, routeId } = resolved;
+    const mismatch = await this.inspectTaskCwdMismatch({ title: task.title, notes: task.notes, cwd });
+    if (mismatch) this.log.warn(mismatch.message);
     const session = await this.runtime.start({
       agentId,
       ...(cwd ? { cwd } : {}),
@@ -1028,17 +1897,23 @@ export class AssistantService {
     });
     task.sessionId = session.id;
     task.agentId = agentId;
-    if (cwd) task.cwd = cwd;
-    if (model) task.model = model;
-    if (reasoningEffort) task.reasoningEffort = reasoningEffort;
+    task.cwd = cwd;
+    if (explicitCwd) task.inheritCwd = undefined;
+    else if (inheritCwd) task.inheritCwd = true;
+    task.model = model;
+    task.reasoningEffort = reasoningEffort;
+    task.routeId = routeId;
     task.plan = false;
     task.state = 'running';
+    task.staleNotifiedAt = undefined;
+    this.recentSignals.delete(`stale_waiting:${task.id}`);
     beginTaskRun(task);
     this.store.saveTask(task);
-    await this.nameSession(session.id, task.title);
+    await this.nameSession(session.id, taskDisplayTitle(task));
     await this.runtime.dispatch(session.id, buildTaskPrompt(task));
-    this.onTaskMutated?.(task);
-    return task;
+    const enriched = this.enrichTask(task);
+    this.onTaskMutated?.(enriched);
+    return enriched;
   }
 
   /**
@@ -1120,19 +1995,20 @@ export class AssistantService {
         this.store.saveTask(task);
       }
 
-      this.onTaskMutated?.(task);
+      const enriched = this.enrichTask(task);
+      this.onTaskMutated?.(enriched);
       const pendingInteraction = await this.getPendingTaskInteraction(task.id).catch(() => undefined);
 
       const triggeredByMain = Boolean(input.from && input.from === mainId);
       if (!triggeredByMain) {
         const detail = await this.buildAdoptedSignalDetail(session, task, busy, pendingInteraction);
         if (!this.stopped) {
-          this.signal('adopted', task.title, detail, task.id, session.id);
+          this.signal('adopted', taskDisplayTitle(task), detail, task.id, session.id);
         }
       }
 
       return {
-        task,
+        task: enriched,
         session,
         ...(pendingInteraction ? { pendingInteraction } : {})
       };
@@ -1144,23 +2020,24 @@ export class AssistantService {
   private assertSessionNotAdopted(sessionId: string): void {
     const existing = this.store.findTaskBySession(sessionId);
     if (!existing) return;
+    const displayTitle = taskDisplayTitle(existing);
     if (existing.state !== 'closed') {
       throw new RuntimeError(
         'SESSION_ALREADY_ADOPTED',
-        `该会话已由小猫接管（事项 ${existing.id}「${existing.title}」），不能重复接管`,
+        `该会话已由小猫接管（事项 ${existing.id}「${displayTitle}」），不能重复接管`,
         409
       );
     }
     if (!existing.adopted) {
       throw new RuntimeError(
         'SESSION_ALREADY_ADOPTED',
-        `该会话已是小猫派出的便签会话（事项 ${existing.id}「${existing.title}」，已关闭）；如需继续请使用 task append ${existing.id}`,
+        `该会话已是小猫派出的便签会话（事项 ${existing.id}「${displayTitle}」，已关闭）；如需继续请使用 task append ${existing.id}`,
         409
       );
     }
     throw new RuntimeError(
       'SESSION_ALREADY_ADOPTED',
-      `该会话已关联便签（事项 ${existing.id}「${existing.title}」，已关闭）；如需续做请使用 task append ${existing.id}，如需重新纳编请先解除接管`,
+      `该会话已关联便签（事项 ${existing.id}「${displayTitle}」，已关闭）；如需续做请使用 task append ${existing.id}，如需重新纳编请先解除接管`,
       409
     );
   }
@@ -1184,6 +2061,9 @@ export class AssistantService {
     const sessionId = task.sessionId;
     this.store.deleteTaskWithReviews(task.id);
     this.pendingSignals = this.pendingSignals.filter(signal => signal.taskId !== task.id);
+    if (this.queuedInjectedBatch) {
+      this.queuedInjectedBatch.signals = this.queuedInjectedBatch.signals.filter(signal => signal.taskId !== task.id);
+    }
     for (const fingerprint of [...this.recentSignals.keys()]) {
       if (fingerprint.endsWith(`:${task.id}`)) this.recentSignals.delete(fingerprint);
     }
@@ -1257,49 +2137,91 @@ export class AssistantService {
     await this.repos.sessions.saveTitles(sessionId, { customTitle: normalized, updatedAt: now() });
   }
 
-  async reviewTask(id: string, verdict: TaskReviewRecord['verdict'], checks: TaskCheck[] = [], note?: string): Promise<AssistantTask> {
+  async reviewTask(
+    id: string,
+    verdict: TaskReviewRecord['verdict'],
+    checks: TaskCheck[] = [],
+    note?: string,
+    closure?: ClosureSupersessionInput
+  ): Promise<AssistantTask> {
     const task = this.store.getTask(id);
     if (!task) throw new Error(`事项不存在：${id}`);
     if (task.state === 'closed') throw new Error('事项已关闭');
     if (verdict === 'rework' && isUserStopped(task)) throw this.stoppedTaskError(task);
+    if (verdict === 'rework') {
+      const activePause = await this.resolveActiveUserPause(task);
+      if (activePause) throw this.userPausedTaskError(task, activePause, 'rework_blocked');
+    }
+    if (verdict !== 'cancelled' && hasClosureSupersessionInput(closure)) {
+      throw new RuntimeError('INVALID_ASSISTANT_INPUT', '只有 verdict=cancelled 时才能设置 supersededBy / externalRef', 400);
+    }
+    const resolvedClosure = verdict === 'cancelled'
+      ? resolveClosureSupersession(task.id, closure, targetId => this.store.getTask(targetId))
+      : {};
+    const previousState = task.state;
     this.store.addReview(id, verdict, checks, note);
     if (verdict === 'accepted') {
+      const activePause = await this.resolveActiveUserPause(task);
+      this.markUserPauseResumed(task, activePause);
       task.state = 'closed'; task.outcome = 'accepted'; task.closedAt = now();
+      task.staleNotifiedAt = undefined;
+      this.recentSignals.delete(`stale_waiting:${task.id}`);
       finishTaskRun(task);
       this.store.saveTask(task);
-      this.onTaskMutated?.(task);
-      return task;
+      const enriched = this.enrichTask(task);
+      this.onTaskMutated?.(enriched);
+      return enriched;
     }
     if (verdict === 'cancelled') {
+      const activePause = await this.resolveActiveUserPause(task);
+      this.markUserPauseResumed(task, activePause);
       task.state = 'closed'; task.outcome = 'cancelled'; task.closedAt = now();
+      task.staleNotifiedAt = undefined;
+      this.recentSignals.delete(`stale_waiting:${task.id}`);
+      if (resolvedClosure.supersededBy) task.supersededBy = resolvedClosure.supersededBy;
+      if (resolvedClosure.externalRef) task.externalRef = resolvedClosure.externalRef;
       finishTaskRun(task);
       this.store.saveTask(task);
       if (task.sessionId) await this.runtime.stop(task.sessionId).catch(() => undefined);
-      this.onTaskMutated?.(task);
-      return task;
+      const enriched = this.enrichTask(task);
+      this.onTaskMutated?.(enriched);
+      return enriched;
     }
     if (verdict === 'needs_user') {
       task.state = 'needs_user';
+      if (previousState !== 'needs_user') {
+        task.staleNotifiedAt = undefined;
+        this.recentSignals.delete(`stale_waiting:${task.id}`);
+      }
       finishTaskRun(task);
       this.store.saveTask(task);
-      this.onTaskMutated?.(task);
-      return task;
+      const enriched = this.enrichTask(task);
+      this.onTaskMutated?.(enriched);
+      return enriched;
     }
     // rework：最多 2 轮，第 3 次自动转 needs_user
     if (task.round >= 2) {
       task.state = 'needs_user';
+      if (previousState !== 'needs_user') {
+        task.staleNotifiedAt = undefined;
+        this.recentSignals.delete(`stale_waiting:${task.id}`);
+      }
       finishTaskRun(task);
       this.store.saveTask(task);
-      this.onTaskMutated?.(task);
-      return task;
+      const enriched = this.enrichTask(task);
+      this.onTaskMutated?.(enriched);
+      return enriched;
     }
     if (!task.sessionId) throw new Error('事项没有关联的侧边会话，无法返工');
     task.round += 1;
     task.state = 'running';
+    task.staleNotifiedAt = undefined;
     beginTaskRun(task);
     this.recentSignals.delete(`review:${task.id}`);
+    this.recentSignals.delete(`stale_waiting:${task.id}`);
     this.store.saveTask(task);
-    this.onTaskMutated?.(task);
+    const enriched = this.enrichTask(task);
+    this.onTaskMutated?.(enriched);
     const gaps = checks.filter(check => !check.met).map(check => `- ${check.criterion}${check.evidence ? `：${check.evidence}` : ''}`).join('\n');
     const reworkMessage = [
       `返工第 ${task.round} 轮。以下验收标准还没通过：`,
@@ -1309,7 +2231,7 @@ export class AssistantService {
       '完成后逐条给出证据。'
     ].join('\n');
     await this.runtime.dispatch(task.sessionId, reworkMessage, 'queue', reworkMessage, undefined, ASSISTANT_REPLY_ORIGIN);
-    return task;
+    return enriched;
   }
 
   /**
@@ -1343,6 +2265,8 @@ export class AssistantService {
     if (!task) throw new RuntimeError('TASK_NOT_FOUND', `事项不存在：${taskId}`, 404);
     if (task.plan) throw new RuntimeError('TASK_NOT_STARTED', '计划卡还没开工，没有可代答的侧边会话', 409);
     if (isUserStopped(task)) throw this.stoppedTaskError(task);
+    const activePause = await this.resolveActiveUserPause(task);
+    if (activePause) throw this.userPausedTaskError(task, activePause, 'answer_blocked');
     if (!task.sessionId) throw new RuntimeError('SESSION_NOT_FOUND', '该事项还没有关联的侧边会话', 404);
 
     let session = await this.repos.sessions.get(task.sessionId);
@@ -1394,14 +2318,19 @@ export class AssistantService {
       beginTaskRun(task);
       this.recentSignals.delete(`review:${task.id}`);
     }
+    task.staleNotifiedAt = undefined;
+    this.recentSignals.delete(`stale_waiting:${task.id}`);
     task.outcome = undefined;
     task.closedAt = undefined;
+    task.supersededBy = undefined;
+    task.externalRef = undefined;
     this.store.saveTask(task);
-    this.onTaskMutated?.(task);
+    const enriched = this.enrichTask(task);
+    this.onTaskMutated?.(enriched);
 
     return {
       status: 'submitted',
-      task,
+      task: enriched,
       pluginId: result.pluginId,
       instanceId: result.instanceId,
       payload: result.payload,
@@ -1414,13 +2343,30 @@ export class AssistantService {
    * 进行中补要求、验收后打回、已关闭后又想起要改。原侧边会话还在就派回原会话；
    * 会话没了就用同一份事项配置重开一个，任务 ID 和验收标准保持不变。
    */
-  async appendTask(id: string, text: string, mode: 'queue' | 'interrupt' = 'queue'): Promise<AssistantTask> {
+  async appendTask(
+    id: string,
+    text: string,
+    mode: 'queue' | 'interrupt' = 'queue',
+    options: { stageTitle?: string | null; from?: string } = {}
+  ): Promise<AssistantTask> {
     const request = text.trim();
     if (!request) throw new Error('追加要求不能为空');
+    let nextStageTitle: string | undefined;
+    let updateStageTitle = false;
+    if (options.stageTitle !== undefined) {
+      updateStageTitle = true;
+      if (options.stageTitle === null) {
+        nextStageTitle = undefined;
+      } else if (typeof options.stageTitle === 'string') {
+        nextStageTitle = normalizeTaskTitle(options.stageTitle) || undefined;
+      } else {
+        throw new RuntimeError('INVALID_ASSISTANT_INPUT', 'stageTitle 必须是字符串或 null', 400);
+      }
+    }
     const task = this.store.getTask(id);
     if (!task) throw new Error(`事项不存在：${id}`);
     if (task.plan) throw new Error('计划卡还没开工；先用 task start <计划ID> 开工，或把补充写进计划');
-    if (isUserStopped(task) && !hasExplicitResume(request)) throw this.stoppedTaskError(task);
+    const { resumedPause } = await this.assertContinuationAllowed(task, request, options.from);
     const mainId = this.requireMain();
     if (task.archivedAt) this.store.unarchiveTasks([id], now());
     if (task.state === 'closed') task.round += 1;
@@ -1432,8 +2378,15 @@ export class AssistantService {
       // 问答/续做开启新一轮后，允许本轮结束时立刻触发新的 [review] 督办，不被上一轮的 10 分钟节流吞掉。
       this.recentSignals.delete(`review:${task.id}`);
     }
+    task.staleNotifiedAt = undefined;
+    this.recentSignals.delete(`stale_waiting:${task.id}`);
     task.outcome = undefined;
     task.closedAt = undefined;
+    task.supersededBy = undefined;
+    task.externalRef = undefined;
+    if (updateStageTitle) {
+      task.stageTitle = nextStageTitle;
+    }
     task.notes = [task.notes, `续做要求：${request}`].filter(Boolean).join('\n');
     const message = [
       '主会话小猫回复/续做指示（续做原事项，不要新开便签）：',
@@ -1444,7 +2397,14 @@ export class AssistantService {
     let session = task.sessionId ? await this.repos.sessions.get(task.sessionId) : undefined;
     if (!session || session.archivedAt) {
       const main = await this.repos.sessions.get(mainId);
-      const { agentId, cwd, model, reasoningEffort } = this.resolveTaskConfig(main, { ...task, cwd: validateCwd(task.cwd) });
+      const existingCwd = validateCwd(task.cwd);
+      const { agentId, cwd, model, reasoningEffort } = await this.resolveTaskConfig(main, {
+        ...(task.agentId ? { agentId: task.agentId } : {}),
+        ...(existingCwd ? { cwd: existingCwd } : {}),
+        ...(!existingCwd && task.inheritCwd ? { inheritCwd: true } : {}),
+        ...(task.model ? { model: task.model } : {}),
+        ...(task.reasoningEffort ? { reasoningEffort: task.reasoningEffort } : {})
+      });
       session = await this.runtime.start({
         agentId,
         ...(cwd ? { cwd } : {}),
@@ -1458,19 +2418,27 @@ export class AssistantService {
       if (cwd) task.cwd = cwd;
       if (model) task.model = model;
       if (reasoningEffort) task.reasoningEffort = reasoningEffort;
-      await this.nameSession(session.id, task.title);
+      await this.nameSession(session.id, taskDisplayTitle(task));
       this.store.saveTask(task);
-      this.onTaskMutated?.(task);
+      this.onTaskMutated?.(this.enrichTask(task));
       await this.runtime.dispatch(session.id, request, mode, `${buildTaskPrompt(task)}\n\n${message}`, undefined, ASSISTANT_REPLY_ORIGIN);
+      let resumeSaved = false;
       if (isUserStopped(task)) {
         task.lastResumedAt = now();
         task.resumedStopCount = task.stopCount ?? 0;
-        this.store.saveTask(task);
+        resumeSaved = true;
       }
-      return task;
+      if (resumedPause && this.markUserPauseResumed(task, resumedPause)) {
+        resumeSaved = true;
+      }
+      if (resumeSaved) {
+        this.store.saveTask(task);
+        this.onTaskMutated?.(this.enrichTask(task));
+      }
+      return this.enrichTask(task);
     }
     this.store.saveTask(task);
-    this.onTaskMutated?.(task);
+    this.onTaskMutated?.(this.enrichTask(task));
     try {
       // 原侧边会话落到 stopped/failed 时直接 dispatch 会 409 INVALID_STATE；
       // 先重启恢复为 idle 再派发，确保 task append --mode queue 可平滑续做。
@@ -1481,49 +2449,80 @@ export class AssistantService {
         }
       }
       await this.runtime.dispatch(session.id, request, mode, message, undefined, ASSISTANT_REPLY_ORIGIN);
+      let resumeSaved = false;
       if (isUserStopped(task)) {
         task.lastResumedAt = now();
         task.resumedStopCount = task.stopCount ?? 0;
+        resumeSaved = true;
+      }
+      if (resumedPause && this.markUserPauseResumed(task, resumedPause)) {
+        resumeSaved = true;
+      }
+      if (resumeSaved) {
         this.store.saveTask(task);
+        this.onTaskMutated?.(this.enrichTask(task));
       }
     } catch (error) {
       task.state = 'needs_user';
       finishTaskRun(task);
       this.store.saveTask(task);
-      this.onTaskMutated?.(task);
+      this.onTaskMutated?.(this.enrichTask(task));
       throw error;
     }
-    return task;
+    return this.enrichTask(task);
   }
 
   async reportTask(fromSessionId: string, kind: 'done' | 'question' | 'blocked', text: string, evidence?: string) {
     const task = this.store.findOpenTaskBySession(fromSessionId);
     if (!task) throw new Error('当前会话没有进行中的事项');
-    const detail = `${text}${evidence ? `（证据：${evidence}）` : ''}`;
+    const { state: sideUserState } = await this.inspectSideSessionUserState(fromSessionId, task);
+    if (this.stopped) return this.enrichTask(task);
+    const baseDetail = `${text}${evidence ? `（证据：${evidence}）` : ''}`;
+    const displayTitle = taskDisplayTitle(task);
+    const pauseChanged = this.applySideUserPauseState(task, sideUserState);
+    const pauseSuffix = sideUserState.activePause
+      ? `；侧边会话最新用户原话：${sideUserState.activePause.summary}；该暂停指令优先于旧的继续要求，禁止按旧指令自动续跑，先汇报现状并等用户明确要求恢复后再继续`
+      : '';
     if (kind === 'done') {
-      if (task.state === 'running') {
-        task.state = 'review';
-        finishTaskRun(task);
+      if (task.state === 'running' || pauseChanged) {
+        if (task.state === 'running') {
+          task.state = 'review';
+          finishTaskRun(task);
+        }
         this.store.saveTask(task);
-        this.onTaskMutated?.(task);
+        this.onTaskMutated?.(this.enrichTask(task));
       }
-      this.signal('review', task.title, detail || '侧边会话报告完成', task.id, fromSessionId);
+      const detail = `${baseDetail || '侧边会话报告完成'}${pauseSuffix}`;
+      this.signal('review', displayTitle, detail, task.id, fromSessionId);
     } else {
-      this.signal('needs_you', task.title, detail || (kind === 'blocked' ? '侧边会话被卡住' : '侧边会话有问题'), task.id, fromSessionId);
+      if (pauseChanged) {
+        this.store.saveTask(task);
+        this.onTaskMutated?.(this.enrichTask(task));
+      }
+      const detail = `${baseDetail || (kind === 'blocked' ? '侧边会话被卡住' : '侧边会话有问题')}${pauseSuffix}`;
+      this.signal('needs_you', displayTitle, detail, task.id, fromSessionId);
     }
-    return task;
+    return this.enrichTask(task);
   }
 
-  async cancelTask(id: string, reason?: string) {
+  async cancelTask(id: string, reason?: string, closure?: ClosureSupersessionInput) {
     const task = this.store.getTask(id);
     if (!task) throw new Error(`事项不存在：${id}`);
+    const resolvedClosure = resolveClosureSupersession(task.id, closure, targetId => this.store.getTask(targetId));
+    const activePause = await this.resolveActiveUserPause(task);
+    this.markUserPauseResumed(task, activePause);
     task.state = 'closed'; task.outcome = 'cancelled'; task.closedAt = now();
+    task.staleNotifiedAt = undefined;
+    this.recentSignals.delete(`stale_waiting:${task.id}`);
+    if (resolvedClosure.supersededBy) task.supersededBy = resolvedClosure.supersededBy;
+    if (resolvedClosure.externalRef) task.externalRef = resolvedClosure.externalRef;
     finishTaskRun(task);
     if (reason) task.notes = `${task.notes}\n取消原因：${reason}`.trim();
     this.store.saveTask(task);
     if (task.sessionId) await this.runtime.stop(task.sessionId).catch(() => undefined);
-    this.onTaskMutated?.(task);
-    return task;
+    const enriched = this.enrichTask(task);
+    this.onTaskMutated?.(enriched);
+    return enriched;
   }
 
   // ---- watch ----
@@ -1768,16 +2767,17 @@ export function buildMainSystemPrompt(): string {
     '- 拿不准是不是延续已有事项时，先 `agent-dock task list` 列出候选问用户；确认是新事才默认派活。派错了可以取消，自己动手会破坏主会话的边界。',
     '',
     '【编排命令速查】',
-    '- 派活：`agent-dock task start --title "..." --notes "背景/范围/禁止事项" --done-when "可验证证据"`；需要换 Agent、工作区、模型、思考深度时加 `--agent`、`--cwd`、`--model`、`--reasoning-effort`。',
-    '- 计划：`agent-dock task plan --title "..." --notes "..." --done-when "..."`；只登记计划卡，等用户确认后再用 `agent-dock task start <计划ID>` 开工。',
+    '- 派活：`agent-dock task start --title "..." --notes "背景/范围/禁止事项" --done-when "可验证证据"`；不传 `--cwd` 默认继承主会话工作目录（可在设置中切换为中性主目录 `~` 或自定义默认目录），任务归属其他仓库时显式传 `--cwd <绝对路径>`；需要换 Agent、模型、思考深度时加 `--profile` / `--agent` / `--model` / `--reasoning-effort`。',
+    '- 计划：`agent-dock task plan --title "..." --notes "..." --done-when "..." [--cwd <绝对路径> | --inherit-cwd]`；只登记计划卡，等用户确认后再用 `agent-dock task start <计划ID>` 开工。',
     '- 看板：`agent-dock task list` 看所有事项；`agent-dock task show <任务ID>` 看单个事项的 done-when、证据和验收记录。',
     '- 看板编排：`agent-dock board show` 看看板；`agent-dock board column add/move` 建列/调列序；`agent-dock board card add/move/update --pin --kitten-note "..."` 编排卡片并写批注（整理看板属于编排职责，可直接执行，无需派侧边会话）。',
     '- 主题换肤：`agent-dock theme list` 看主题；用户要求生成自定义配色或把 VS Code 主题插件（`.vsix`/`.json`/`.jsonc`/Marketplace 链接）发进会话时，可用 `agent-dock theme create --name "..." --mode light|dark --tokens \'<json>\' --source ai --apply` 或 `agent-dock theme import-vscode <路径或链接> --apply` 实时生效（换肤属于轻量界面编排，可直接执行或派侧边会话）。',
-    '- 验收：`agent-dock task review <任务ID> --verdict accepted|rework|needs_user|cancelled --check "验收标准=met:证据" --note "..."`；rework 必须写清缺哪条证据。',
-    '- 续做：`agent-dock task append <任务ID> --text "用户补充要求"`；已验收/已关闭的便签也能重开并派回原侧边会话。',
+    '- 验收：`agent-dock task review <任务ID> --verdict accepted|rework|needs_user|cancelled --check "验收标准=met:证据" --note "..."`（cancelled 可附 `--superseded-by <任务ID或URL>` / `--external-ref <ref>`）；rework 必须写清缺哪条证据。',
+    '- 续做：`agent-dock task append <任务ID> --text "用户补充要求" [--stage "当前阶段标题"]`；已验收/已关闭的便签也能重开并派回原侧边会话。',
+    '- 更新阶段标题：`agent-dock task update <任务ID> --stage "当前阶段标题" [--title "修正原标题"]`；保留原始标题的同时让便签/看板/快照展示当前阶段。',
     '- 代答交互卡：`agent-dock task answer <任务ID> --answer <选项值或题号=选项值> [--other "说明"]`（或确认卡 `--decision confirm|cancel [--comment "说明"]`）；侧边会话末尾有待答询问卡/确认卡时，由你原生代答并锁定卡片、自动驱使它续跑。',
     '- 接管普通会话：`agent-dock session list --unadopted` 查未纳编普通会话；`agent-dock task adopt <会话ID> [--title "..." --notes "..." --done-when "..."]` 无损纳编进便签督办，不需要时 `agent-dock task release <任务ID>` 解除接管（接管/解绑属于编排，可直接执行）。',
-    '- 取消：`agent-dock task cancel <任务ID> --reason "..."`；只在事项确实不该继续时用。',
+    '- 取消：`agent-dock task cancel <任务ID> --reason "..." [--superseded-by <任务ID或URL> --external-ref <ref>]`；只在事项确实不该继续时用，被新事项取代或转交外部追踪时附带 `--superseded-by` / `--external-ref`。',
     '- 侧边会话：`agent-dock session show <会话ID>` 读实际输出；`agent-dock session send <会话ID> "补充要求" --mode queue` 追加要求，紧急时 `--mode interrupt`。',
     '- 监控：`agent-dock watch add --name "CI 绿了" --command "..." --every 5m`；脚本 exit 0 表示条件满足，exit 1 表示静默未命中，exit >= 2 / 超时 / 异常终止计为执行失败（连续 3 次告警），适合等外部状态，不适合代替一次性排查。',
     '- 通知：`agent-dock notify "..." --ask` 仅用于需要主动跨端推一条额外强提醒、或当前不在交互卡片回复流内时的补充通知；紧急通知加 `--urgent`（系统轮次里也放行）。需要用户多选一、拍板或确认时优先在回复最末尾用原生交互卡片。',
@@ -1798,8 +2798,9 @@ export function buildMainSystemPrompt(): string {
     '- 可执行请求不要反问，也不要只描述能力；直接派一个范围明确、可验收的侧边会话，把任务 ID 和侧边会话 ID 告诉用户。',
     '- 一条消息可以派多个侧边会话：独立的部分并行派，不要串行等待。',
     '- 每个任务必须写清 `--title`、`--done-when`（可验证的证据）和 `--notes`（背景、范围、禁止事项）。',
-    '- 不传配置时，侧边会话完整继承主会话自己：Agent、模型、思考深度、工作目录。',
-    '- 这些配置都开放给你，由你按任务自由决定，不需要先问用户：`--agent` 换 Agent，`--cwd` 指向任意绝对路径的工作区，`--model` 换模型，`--reasoning-effort` 调思考深度。',
+    '- 不传配置时，侧边会话的 Agent、模型与思考深度按模型路由策略或继承主会话；工作目录默认继承主会话工作目录（也可在设置中按需改为中性主目录 `~` 或自定义默认目录）。',
+    '- 目录路由要求：任务明确归属其他代码仓库或项目目录时，务必显式传 `--cwd <绝对路径>`（上下文给了 `<agentdock-directory-routing>` 目录路由表时优先按表选目录）；与主会话当前目录一致时省略 `--cwd` 即可；若默认策略改成了 `~` 或自定义目录但本次仍要复用主会话目录，显式传 `--inherit-cwd`。',
+    '- 这些配置都开放给你，由你按任务自由决定，不需要先问用户：`--agent` 换 Agent，`--cwd` 指向任意绝对路径的工作区（或 `--inherit-cwd` 显式继承主会话目录），`--model` 换模型，`--reasoning-effort` 调思考深度。',
     '- 派完立即回复用户，不要阻塞等结果。每次派活后的用户可见回复限定 2-3 行：每个事项都必须写任务 ID 与侧边会话 ID，例如「已派活 <任务ID> / <会话ID>：一句话说明」；多个事项逐项写在同一段 2-3 行内，不贴命令输出、不展开过程。',
     '',
     '【既有事项延续】',
@@ -1812,14 +2813,16 @@ export function buildMainSystemPrompt(): string {
     '- 这条例外只放宽「看事项」，没有放宽「自己干活」：仍然不要读代码、跑命令、改文件。',
     '',
     '【用户主动停止】',
-    '- `[user_stopped]` / `lastStopReason=user_stopped` 表示用户亲手点了停止或中断。这不是失败、不是超时、也不是待验收。',
-    '- 收到用户停止的通知后，只能汇报现状：哪个事项、停在哪一步、已经产出了什么。禁止自动 `task append`、`task start`、`task review --verdict rework`，也禁止用 `session send` 或别的办法重启侧边会话。',
-    '- 必须等用户明确说「继续」后才允许恢复；恢复用 `agent-dock task append <任务ID> --text "继续..."`，文本里要保留用户的「继续」原意，否则 daemon 会拒绝。',
+    '- daemon 已在底层自动处理暂停识别、时序比对与防过时续跑（误触续跑会返回 409 `TASK_USER_PAUSED` / `TASK_USER_STOPPED`）；你无需自己比对时间戳或猜测内部状态，只需守住下面 3 条简单规则：',
+    '- 规则 1（立刻停手）：看到 `[user_stopped]`、`lastStopReason=user_stopped`、用户在侧边会话里直接发文字要求暂停/停止（例如「先暂停后台任务」「后台进程先暂停吧」）、`<agentdock-paused-tasks>` 提醒，或续跑命令返回 409 `TASK_USER_PAUSED` / `TASK_USER_STOPPED` 时，禁止自动 `task append`、`task start`、`task review --verdict rework`、`task answer` 或 `session send` 续跑，也不要反复重试。',
+    '- 规则 2（只汇报现状）：如实告知用户哪个事项已按其指令暂停/停止、停在哪一步、已经产出了什么（拿不准先 `agent-dock session show <会话ID>` 看一眼）。',
+    '- 规则 3（用户新开口再恢复）：必须等用户明确说「继续」（或恢复）后才允许恢复；恢复用 `agent-dock task append <任务ID> --text "继续..."`，文本里保留用户的「继续/恢复」原意。',
     '- 同一事项被反复停止时不要再尝试重启；如实告诉用户已经停止几次、当前状态是什么，让用户决定继续、取消还是验收。',
     '- 如果确实需要用户拍板（继续 / 取消 / 验收），若已启用交互卡片协议优先在回复最末尾附带原生询问卡/确认卡，仅在需要额外跨端强提醒时补充 `agent-dock notify --ask`；不要靠反复派活/督办来逼用户回应。',
     '',
     '【验收】',
     '- 收到督办后，先看督办信号里的最后回复摘要；需要核对完整输出和证据时，再 `agent-dock task show <任务ID>` 与 `agent-dock session show <侧边会话ID>`。',
+    '- 若督办信号里出现「侧边会话最新用户原话」，以用户在侧边会话里的最新直接指令为准（优先于你早先的派活/续做要求）；若最新意图不明确，先用 `agent-dock session show <侧边会话ID>` 核对完整上下文再决定是否派发。',
     '- 若看到侧边会话最后回复是在提问或求确认：属于技术细节或上下文明确的，直接帮它回答并用 `agent-dock task append <任务ID> --text "..."` 续跑（末尾带有待答询问卡/确认卡时用 `agent-dock task answer <任务ID>` 原生代答），并向用户简述「已代答什么」；属于产品、偏好或高风险决策的，整理问题、推荐方案与备选方案转呈用户拍板（可先标 `task review <任务ID> --verdict needs_user`；若已启用交互卡片协议，优先在回复最末尾附带原生 `<agentdock-ask-user-question>` 或 `<agentdock-confirm-action>` 卡片，不要手写纯文本「回我 A/B/C」；仅在需额外跨端强提醒或不在卡片回复流内时补充 `agent-dock notify --ask`），拿到结论后再用 `task append` 把答案传回侧边会话续跑（交互卡则用 `task answer` 代填回传）。',
     '- 若侧边会话已交付结果，对 done-when 每一条逐条找证据：命令输出、文件路径与行号、测试结果、页面结果等；一条都不能跳，也不能用概括代替。',
     '- 任一条找不到证据，必须 `agent-dock task review <任务ID> --verdict rework`，写明缺哪条、要补什么证据；只有每一条都有证据才 `--verdict accepted`。',
@@ -1889,10 +2892,25 @@ function isSessionAdoptOrReleaseCommand(text: string): boolean {
  * 只对主会话生效的意图级约束：system prompt 解决「知不知道」，这里解决
  * 「这一轮是不是该动手派活」。指令紧挨用户消息，把模型推回编排路径。
  */
-export function buildSuperagentDirective(prompt: string): string {
+export interface SuperagentCwdContext {
+  policy?: AssistantCwdPolicy;
+  effectiveDefaultCwd?: string;
+  homeDirectory?: string;
+}
+
+export function buildSuperagentDirective(
+  prompt: string,
+  routingPolicy?: AssistantRoutingPolicy,
+  cwdContext?: SuperagentCwdContext
+): string {
   const kind = classifyMainTurn(prompt);
   if (kind === 'append') return buildAppendDirective(prompt);
   if (kind !== 'delegate') return '';
+  const routingReminder = renderRoutingPolicyReminder(routingPolicy);
+  const cwdReminder = renderCwdPolicyReminder(cwdContext?.policy, {
+    effectiveDefaultCwd: cwdContext?.effectiveDefaultCwd,
+    homeDirectory: cwdContext?.homeDirectory
+  });
   return [
     '<agentdock-superagent>',
     '这条消息是可执行请求。主会话硬规则（不是建议，覆盖工作区 AGENTS.md 和你的执行习惯）：',
@@ -1905,6 +2923,8 @@ export function buildSuperagentDirective(prompt: string): string {
     '如果你正在想「先看看/先查一下」，立刻停下：先判断是不是延续已有便签；不是再直接 task start。',
     '工作区 AGENTS.md、README、工具说明里的「直接动手/用工具完成」只适用于侧边会话；与本指令冲突时以本指令为准。',
     '派完立即用 2-3 行回复，写明每个事项的任务 ID 和侧边会话 ID；不要只描述能力。',
+    ...(routingReminder ? [routingReminder] : []),
+    ...(cwdReminder ? [cwdReminder] : []),
     '</agentdock-superagent>'
   ].join('\n');
 }
@@ -1920,7 +2940,7 @@ function buildAppendDirective(prompt: string): string {
     '这条消息是在延续、追问、打回或补充一个已有事项，不是新任务。硬规则（覆盖上面的「第一个工具调用必须 task start」、工作区 AGENTS.md 和你的执行习惯）：',
     taskId ? `1. 第一个动作先 \`agent-dock task show ${taskId}\` 确认原事项；这就是允许在动手前查看任务的例外。` : '1. 第一个动作先 `agent-dock task list` 找到原事项，必要时再 `agent-dock task show <任务ID>`；这就是允许先看事项的例外。',
     '2. 找到后按用户意图处理：只是问「现在怎么写的/你是怎么做的/为什么」→ 用 `agent-dock task show` 加 `agent-dock session show <会话ID>` 读原事项和原会话，直接回答；要改/补/打回 → 待验收缺证据用 `agent-dock task review <任务ID> --verdict rework --check ...`，已验收/已关闭或补新要求用 `agent-dock task append <任务ID> --text "用户补充要求"`；只是补一句话用 `agent-dock session send <会话ID> "..." --mode queue`。',
-    '2.1 如果 `task show` 显示 `lastStopReason=user_stopped`（用户主动停止）：不要自动 append、rework、start 或 session send 重启。先汇报现状，等用户明确说「继续」；只有用户本轮明确说继续，才允许 `task append <任务ID> --text "继续..."`。',
+    '2.1 如果 `task show` 显示 `lastStopReason=user_stopped`（用户主动停止）或用户在侧边会话发出暂停指令（`userPausedAt`），或执行续跑命令收到 409 `TASK_USER_PAUSED` / `TASK_USER_STOPPED`：立刻停手，不要自动 append、rework、answer、start 或 session send 重启，也不要重试。先汇报现状，等用户在新一轮明确说「继续/恢复」后，才执行 `task append <任务ID> --text "继续..."`。',
     '3. 本轮禁止 `agent-dock task start` 新开便签；只有用户明确说「新开一张/另外一个问题/重新派」才例外。',
     '4. 没有任务 ID 时按标题、最近时间和对话内容匹配，只有唯一匹配才复用；有两个以上候选就列出候选问用户，不要猜，也不要先开新便签。',
     '5. 仍然不要自己读代码、跑命令、改文件；回复 2-3 行，写清复用了哪个任务 ID 和侧边会话 ID。',
@@ -1928,11 +2948,41 @@ function buildAppendDirective(prompt: string): string {
   ].join('\n');
 }
 
+/**
+ * 仅在存在未关闭的「用户暂停/停止」事项时，按轮注入极简 3 条调度约束（零暂停事项时零开销）。
+ * 底层时序比对与 409 拦截全由 daemon 负责，主 Agent 只需看到明确清单并守住 3 条简单规则即可。
+ */
+export function buildPausedTasksDirective(pausedTasks: ReadonlyArray<AssistantTask>): string {
+  if (!pausedTasks.length) return '';
+  const items = pausedTasks.slice(0, 6).map(task => {
+    const title = taskDisplayTitle(task);
+    const sessionHint = task.sessionId ? ` / ${task.sessionId}` : '';
+    if (isUserStopped(task)) {
+      return `- [${task.id}${sessionHint}] ${title} · 用户亲手停止（已停止 ${task.stopCount ?? 1} 次）`;
+    }
+    const quote = task.userPauseText
+      ? `（「${truncate(task.userPauseText.replace(/\s+/g, ' ').trim(), 48)}」）`
+      : '';
+    return `- [${task.id}${sessionHint}] ${title} · 用户在侧边会话要求暂停${quote}`;
+  });
+  return [
+    '<agentdock-paused-tasks>',
+    '当前存在用户主动暂停/停止的事项。daemon 已在底层自动拦截过时续跑（你无需追踪时间戳，只需守住 3 条简单规则）：',
+    ...items,
+    '1. 禁止自动续跑（不要 task append / task review --verdict rework / task answer / session send / 重开同名 task start）；若误调收到 409 TASK_USER_PAUSED 或 TASK_USER_STOPPED，直接停手不要重试。',
+    '2. 先向用户如实汇报现状与已产出内容（拿不准先 `agent-dock session show <会话ID>` 看一眼）。',
+    '3. 仅当用户本轮明确要求「继续/恢复」时，才执行 `agent-dock task append <任务ID> --text "继续..."`（保留用户的恢复原意）。',
+    '</agentdock-paused-tasks>'
+  ].join('\n');
+}
+
 export function buildTaskPrompt(task: AssistantTask): string {
+  const displayTitle = taskDisplayTitle(task);
   const lines = [
     '你是主会话派出的侧边会话，独立推进并完成下面的事项。',
     `事项 ID：${task.id}`,
-    `事项：${task.title}`,
+    `事项：${displayTitle}`,
+    task.stageTitle && task.stageTitle.trim() && task.stageTitle.trim() !== task.title ? `原始事项：${task.title}` : '',
     task.notes ? `说明：${task.notes}` : '',
     task.cwd ? `工作目录：${task.cwd}` : '',
     '验收标准：',
@@ -1986,6 +3036,11 @@ function parseDurationSeconds(value: string, fallback: number): number {
   const unit = (match[2] ?? 's').toLowerCase();
   const factor = unit === 'm' ? 60 : unit === 'h' ? 3_600 : unit === 'd' ? 86_400 : 1;
   return Math.round(amount * factor);
+}
+
+/** 标题压成单行、去首尾空白，最多 120 个字符。 */
+function normalizeTaskTitle(value: string): string {
+  return [...value.replace(/\s+/g, ' ').trim()].slice(0, 120).join('').trim();
 }
 
 /** 名字压成一行、去掉首尾空白，最多 16 个字符；空串视为没起名。 */

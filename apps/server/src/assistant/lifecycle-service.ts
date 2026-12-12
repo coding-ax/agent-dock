@@ -1,7 +1,8 @@
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { makeId, now, RuntimeError, type ChannelMapping, type RepositoryBundle, type Session, type TaskRecord } from '@agent-dock/agent-dock-shared';
 import type { AssistantStore } from './store.js';
-import type { AssistantTask, CompanionProfile } from './types.js';
+import { validateCwd } from './cwd.js';
+import { taskDisplayTitle, type AssistantTask, type CompanionProfile } from './types.js';
 import {
   applyHandoverBindingMigrations,
   healRetiredMainHandoverBindings,
@@ -55,6 +56,8 @@ export interface LifecycleHost {
   onMainSessionHandoff?(fromSessionId: string, toSessionId: string): Promise<void> | void;
   /** 飞书托管群绑定在交接迁移、失败回滚或启动期存量自愈后变更时的通知钩子（用于刷新内存缓存）。 */
   onHandoverBindingsChanged?(change: { fromSessionIds: string[]; toSessionId: string; chatIds: string[] }): Promise<void> | void;
+  /** 便签被自动或手动折叠/取出后的通知钩子，供看板 SSE 及时刷新卡片可见性。 */
+  onTasksArchiveChanged?(taskIds: string[]): void;
 }
 
 export interface AssistantLifecycleOptions {
@@ -467,11 +470,12 @@ export class AssistantLifecycle {
 
   // ---------------------------------------------------------------- 自动检测
 
-  /** 30 秒扫描的一部分：先收尾整理轮次，再按档位决定要不要整理或提议交接。 */
-  async scan() {
+  /** 30 秒扫描的一部分：先收尾整理轮次、确定性 TTL 折叠超期已关闭便签，再按档位决定要不要整理或提议交接。 */
+  async scan(nowMs = Date.now()) {
     if (this.stopped) return;
     await this.checkMaintenanceCompletion();
     if (this.executingHandoffId || this.store.openHandoff() && isHandoffExecuting(this.store.openHandoff()!.state)) return;
+    this.foldClosedNotesByTtl(nowMs);
     const mainId = this.host.mainSessionId();
     if (!mainId) return;
     const collected = await this.collectMetrics();
@@ -482,7 +486,7 @@ export class AssistantLifecycle {
       metrics: collected.metrics,
       config: this.getConfig(),
       alerts: this.readAlerts(),
-      now: Date.now(),
+      now: nowMs,
       mainBusy: await this.isMainBusy(mainId),
       maintenanceActive: Boolean(this.store.activeMaintenanceRun()),
       handoffOpen: Boolean(this.store.openHandoff())
@@ -494,6 +498,22 @@ export class AssistantLifecycle {
       await this.proposeHandoff({ trigger: 'threshold', reasons: decision.reasons, ...(decision.remind ? { reason: '又过了一阵，老猫还是有点累，再问一次要不要交接' } : {}) })
         .catch(error => this.log.warn(`交接提议没生成：${errorMessage(error)}`));
     }
+  }
+
+  /**
+   * 独立于整理轮次的确定性 TTL 折叠：不开 LLM 轮次，只折叠已关闭且超过 foldClosedAfterHours 的便签，
+   * 尊重用户手动取出的 restoredAt，并按自然日（UTC）合并进同一批次避免批次刷屏。
+   */
+  foldClosedNotesByTtl(nowMs = Date.now()): ArchiveBatch | undefined {
+    const config = this.getConfig();
+    if (!config.autoFoldClosedNotes) return undefined;
+    return this.archiveNotes({
+      closedBeforeHours: config.foldClosedAfterHours,
+      source: 'ttl',
+      reason: `关闭超过 ${config.foldClosedAfterHours} 小时自动折叠`,
+      coalesceDaily: true,
+      nowMs
+    });
   }
 
   private async isMainBusy(mainId: string): Promise<boolean> {
@@ -533,7 +553,7 @@ export class AssistantLifecycle {
     const reasons = input.reasons ?? reasonsFor(collected.metrics, config, [...lifecycleMetricKeys]);
     const closedNotes = this.store.listTasks()
       .filter(task => task.state === 'closed' && !task.archivedAt)
-      .map(task => ({ id: task.id, title: task.title, ...(task.closedAt ? { closedAt: task.closedAt } : {}), ...(task.outcome ? { outcome: task.outcome } : {}), ...(task.cwd ? { cwd: task.cwd } : {}) }));
+      .map(task => ({ id: task.id, title: taskDisplayTitle(task), ...(task.closedAt ? { closedAt: task.closedAt } : {}), ...(task.outcome ? { outcome: task.outcome } : {}), ...(task.cwd ? { cwd: task.cwd } : {}) }));
     const fileRefs = extractFileRefs(await this.repos.events.listRecent(mainId, 1_000));
     const stamp = now();
     const run: MaintenanceRun = {
@@ -604,7 +624,17 @@ export class AssistantLifecycle {
   // ---------------------------------------------------------------- 归档区
 
   /** 只折叠已关闭的便签；返回本次的批次，没有可折叠的返回 undefined。 */
-  archiveNotes(input: { taskIds?: string[]; closedBeforeHours?: number; reason?: string; source: ArchiveSource; runId?: string; handoffId?: string; batchId?: string }): ArchiveBatch | undefined {
+  archiveNotes(input: {
+    taskIds?: string[];
+    closedBeforeHours?: number;
+    reason?: string;
+    source: ArchiveSource;
+    runId?: string;
+    handoffId?: string;
+    batchId?: string;
+    coalesceDaily?: boolean;
+    nowMs?: number;
+  }): ArchiveBatch | undefined {
     const all = this.store.listTasks();
     if (input.taskIds?.length) {
       const missing = input.taskIds.filter(id => !all.some(task => task.id === id));
@@ -612,27 +642,56 @@ export class AssistantLifecycle {
       const open = all.filter(task => input.taskIds!.includes(task.id) && task.state !== 'closed');
       if (open.length) throw new RuntimeError('INVALID_ASSISTANT_INPUT', `只能归档已关闭的便签；还没关闭：${open.map(task => task.id).join(', ')}`, 400);
     }
-    const cutoff = input.closedBeforeHours === undefined ? undefined : Date.now() - input.closedBeforeHours * 3_600_000;
-    // 撤销要算数：用户取出过的便签，整理轮次和交接都不再自动折叠；用户自己 notes archive 时照常折叠。
+    const currentMs = input.nowMs ?? Date.now();
+    const stamp = new Date(currentMs).toISOString();
+    const cutoff = input.closedBeforeHours === undefined ? undefined : currentMs - input.closedBeforeHours * 3_600_000;
+    // 撤销要算数：用户取出过的便签，整理轮次、交接与 TTL 都不再自动折叠；用户自己 notes archive 时照常折叠。
     const automatic = input.source !== 'manual';
-    const candidates = all.filter(task => task.state === 'closed' && !task.archivedAt
-      && !(automatic && task.restoredAt)
-      && (!input.taskIds?.length || input.taskIds.includes(task.id))
-      && (cutoff === undefined || Date.parse(task.closedAt ?? task.updatedAt) <= cutoff));
-    if (!candidates.length) return undefined;
-    const batch: ArchiveBatch = {
-      id: input.batchId ?? makeId('aarch'), source: input.source,
-      ...(input.reason?.trim() ? { reason: input.reason.trim().slice(0, 300) } : {}),
-      ...(input.handoffId ? { handoffId: input.handoffId } : {}),
-      ...(input.runId ? { runId: input.runId } : {}),
-      taskIds: [], createdAt: now()
-    };
-    this.store.transaction(() => {
-      batch.taskIds = this.store.archiveTasks(candidates.map(task => task.id), batch.id, batch.createdAt);
-      if (batch.taskIds.length) this.store.saveArchiveBatch(batch);
+    const candidates = all.filter(task => {
+      if (task.state !== 'closed' || task.archivedAt) return false;
+      if (automatic && task.restoredAt) return false;
+      if (input.taskIds?.length && !input.taskIds.includes(task.id)) return false;
+      if (cutoff === undefined) return true;
+      const closedTs = Date.parse(task.closedAt ?? task.updatedAt);
+      return Number.isFinite(closedTs) && closedTs <= cutoff;
     });
+    if (!candidates.length) return undefined;
+
+    const dayKey = stamp.slice(0, 10);
+    const existingBatch = input.coalesceDaily && !input.batchId
+      ? this.store.listArchiveBatches(50).find(batch =>
+        batch.source === input.source && !batch.undoneAt && batch.createdAt.slice(0, 10) === dayKey
+      )
+      : undefined;
+
+    const batch: ArchiveBatch = existingBatch
+      ? {
+          ...existingBatch,
+          ...(input.reason?.trim() && !existingBatch.reason ? { reason: input.reason.trim().slice(0, 300) } : {}),
+          taskIds: [...existingBatch.taskIds]
+        }
+      : {
+          id: input.batchId ?? makeId('aarch'),
+          source: input.source,
+          ...(input.reason?.trim() ? { reason: input.reason.trim().slice(0, 300) } : {}),
+          ...(input.handoffId ? { handoffId: input.handoffId } : {}),
+          ...(input.runId ? { runId: input.runId } : {}),
+          taskIds: [],
+          createdAt: stamp
+        };
+
+    let newlyArchived: string[] = [];
+    this.store.transaction(() => {
+      newlyArchived = this.store.archiveTasks(candidates.map(task => task.id), batch.id, stamp);
+      if (newlyArchived.length) {
+        batch.taskIds = [...new Set([...batch.taskIds, ...newlyArchived])];
+        this.store.saveArchiveBatch(batch);
+      }
+    });
+    if (!newlyArchived.length) return undefined;
     this.metricsCache = undefined;
-    return batch.taskIds.length ? batch : undefined;
+    this.host.onTasksArchiveChanged?.(newlyArchived);
+    return batch;
   }
 
   /**
@@ -651,11 +710,13 @@ export class AssistantLifecycle {
         return ids;
       });
       this.metricsCache = undefined;
+      if (restored.length) this.host.onTasksArchiveChanged?.(restored);
       return { restored, batch };
     }
     if (!input.taskIds?.length) throw new RuntimeError('INVALID_ASSISTANT_INPUT', 'batchId 或 taskIds 至少给一个', 400);
     const restored = this.store.unarchiveTasks(input.taskIds, restoredAt);
     this.metricsCache = undefined;
+    if (restored.length) this.host.onTasksArchiveChanged?.(restored);
     return { restored };
   }
 
@@ -682,33 +743,56 @@ export class AssistantLifecycle {
     const from = {
       agentId: fromSession.agentId,
       ...(fromSession.model ? { model: fromSession.model } : {}),
-      ...(fromSession.reasoningEffort ? { reasoningEffort: fromSession.reasoningEffort } : {})
+      ...(fromSession.reasoningEffort ? { reasoningEffort: fromSession.reasoningEffort } : {}),
+      ...(fromSession.cwd ? { cwd: fromSession.cwd } : {})
     };
-    const hasOverride = overrides && (overrides.agentId !== undefined || overrides.model !== undefined || overrides.reasoningEffort !== undefined);
+    const validatedCwd = overrides?.cwd !== undefined
+      ? (overrides.cwd.trim() ? validateCwd(overrides.cwd) : '')
+      : undefined;
+    const normalizedOverrides: HandoffSuccessorConfig | undefined = overrides
+      ? {
+          ...(overrides.agentId !== undefined ? { agentId: overrides.agentId } : {}),
+          ...(overrides.model !== undefined ? { model: overrides.model } : {}),
+          ...(overrides.reasoningEffort !== undefined ? { reasoningEffort: overrides.reasoningEffort } : {}),
+          ...(validatedCwd !== undefined ? { cwd: validatedCwd } : {})
+        }
+      : undefined;
+    const hasModelOverride = normalizedOverrides && (
+      normalizedOverrides.agentId !== undefined
+      || normalizedOverrides.model !== undefined
+      || normalizedOverrides.reasoningEffort !== undefined
+    );
     try {
-      if (!hasOverride) return resolveHandoffSuccessorConfig({ from, catalog: [] });
-      const agentId = overrides.agentId?.trim() || fromSession.agentId;
+      if (!hasModelOverride) {
+        return resolveHandoffSuccessorConfig({
+          from,
+          ...(normalizedOverrides ? { overrides: normalizedOverrides } : {}),
+          catalog: []
+        });
+      }
+      const agentId = normalizedOverrides.agentId?.trim() || fromSession.agentId;
       const option = await this.host.agentCatalog(agentId);
       if (!option) throw new Error(`Agent 不存在：${agentId}`);
-      return resolveHandoffSuccessorConfig({ from, overrides, catalog: [option] });
+      return resolveHandoffSuccessorConfig({ from, overrides: normalizedOverrides, catalog: [option] });
     } catch (error) {
       throw new RuntimeError('INVALID_HANDOFF_CONFIG', errorMessage(error), 400);
     }
   }
 
-  private successorOverrides(input: { agentId?: string; model?: string; reasoningEffort?: string }): HandoffSuccessorConfig | undefined {
-    if (input.agentId === undefined && input.model === undefined && input.reasoningEffort === undefined) return undefined;
+  private successorOverrides(input: { agentId?: string; model?: string; reasoningEffort?: string; cwd?: string }): HandoffSuccessorConfig | undefined {
+    if (input.agentId === undefined && input.model === undefined && input.reasoningEffort === undefined && input.cwd === undefined) return undefined;
     return {
       ...(input.agentId !== undefined ? { agentId: input.agentId.trim() } : {}),
       ...(input.model !== undefined ? { model: input.model.trim() } : {}),
-      ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort.trim() } : {})
+      ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort.trim() } : {}),
+      ...(input.cwd !== undefined ? { cwd: input.cwd.trim() } : {})
     };
   }
 
   /** 提议交接。同一时刻只有一单：已有未结束的直接返回它（幂等）。 */
   async proposeHandoff(input: {
     trigger: HandoffTrigger; reason?: string; name?: string; reasons?: MetricReason[];
-    agentId?: string; model?: string; reasoningEffort?: string;
+    agentId?: string; model?: string; reasoningEffort?: string; cwd?: string;
   }): Promise<HandoffRecord> {
     const open = this.store.openHandoff();
     if (open) return open;
@@ -757,7 +841,7 @@ export class AssistantLifecycle {
    * 用户确认后开始执行。仪式在后台跑（新建会话可能要十几秒），立即返回当前进度；
    * 网页和 CLI 轮询 `GET /handoff/:id` 看步骤。重复确认只返回进度，不会执行两次。
    */
-  async confirmHandoff(id: string, input: { name?: string; agentId?: string; model?: string; reasoningEffort?: string } = {}) {
+  async confirmHandoff(id: string, input: { name?: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string } = {}) {
     const record = this.store.getHandoff(id);
     if (!record) throw new RuntimeError('HANDOFF_NOT_FOUND', `交接不存在：${id}`, 404);
     if (record.state !== 'proposed') {
@@ -778,9 +862,15 @@ export class AssistantLifecycle {
       ...(fromSession.model ? { model: fromSession.model } : {}),
       ...(fromSession.reasoningEffort ? { reasoningEffort: fromSession.reasoningEffort } : {})
     } as HandoffSuccessorConfig;
+    const effectiveOverrides: HandoffSuccessorConfig | undefined = overrides
+      ? {
+          ...overrides,
+          ...(overrides.cwd === undefined && base.cwd ? { cwd: base.cwd } : {})
+        }
+      : (base.cwd ? { cwd: base.cwd } : undefined);
     const successorConfig = await this.resolveSuccessor(
-      { ...fromSession, agentId: base.agentId ?? fromSession.agentId, ...(base.model ? { model: base.model } : {}), ...(base.reasoningEffort ? { reasoningEffort: base.reasoningEffort } : {}) },
-      overrides
+      { ...fromSession, agentId: base.agentId ?? fromSession.agentId, ...(base.model ? { model: base.model } : {}), ...(base.reasoningEffort ? { reasoningEffort: base.reasoningEffort } : {}), ...(base.cwd ? { cwd: base.cwd } : {}) },
+      effectiveOverrides
     );
     const name = input.name === undefined ? undefined : this.host.normalizeName(input.name);
     if (!this.store.compareAndSetHandoffState(id, 'proposed', 'confirmed')) return this.getHandoff(id);
@@ -855,7 +945,7 @@ export class AssistantLifecycle {
       this.store.saveHandoff({ ...this.store.getHandoff(id)!, package: pkg, metrics });
       this.markStep(id, 'packing', `交接包：${pkg.openTasks.length} 件事项、${pkg.watches.length} 个 watch、${pkg.pendingDrafts.length} 份草稿`);
 
-      // ---- spawning：用确认时的接班配置（没改就是继承）新建会话；目录始终沿用旧会话
+      // ---- spawning：用确认时的接班配置（没改就是继承）新建会话；允许显式切到中性目录（如 ~）
       current = 'spawning';
       this.advance(id, 'spawning');
       const target = record.successorConfig ?? {
@@ -863,8 +953,9 @@ export class AssistantLifecycle {
         ...(fromSession.model ? { model: fromSession.model } : {}),
         ...(fromSession.reasoningEffort ? { reasoningEffort: fromSession.reasoningEffort } : {})
       };
+      const targetCwd = target.cwd ? validateCwd(target.cwd) : fromSession.cwd;
       const session = await this.runtime.start({
-        agentId: target.agentId!, cwd: fromSession.cwd,
+        agentId: target.agentId!, cwd: targetCwd,
         ...(target.model ? { model: target.model } : {}),
         ...(target.reasoningEffort ? { reasoningEffort: target.reasoningEffort } : {}),
         source: 'assistant-main', systemPrompt: this.host.mainSystemPrompt()

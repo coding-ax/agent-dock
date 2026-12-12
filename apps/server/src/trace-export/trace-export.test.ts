@@ -152,6 +152,39 @@ describe('trace export redaction', () => {
       cacheReadTokens: 100
     });
   });
+
+  it('redacts instance-scoped hashed AgentDock cookie names in text, URLs, and object fields (#78)', () => {
+    const redactor = createTraceRedactor();
+    const payload = {
+      log: [
+        'agentdock_web_a1b2c3d4=inst_master_secret_val; agentdock_web_session_deadbeef=inst_session_secret_val',
+        'https://dock.example.com/debug?agentdock_web_a1b2c3d4=qs_master_val&agentdock_web_session_deadbeef=qs_sess_val'
+      ].join('\n'),
+      agentdock_web_a1b2c3d4: 'obj_master_val',
+      agentdock_web_session_deadbeef: 'obj_session_val',
+      jsonInline: '{"agentdock_web_0123abcd":"inline_master_val","agentdock_web_session_89ef0123":"inline_session_val"}'
+    };
+
+    const result = redactor.redactValue(payload);
+    const serialized = JSON.stringify(result);
+
+    for (const leaked of [
+      'inst_master_secret_val',
+      'inst_session_secret_val',
+      'qs_master_val',
+      'qs_sess_val',
+      'obj_master_val',
+      'obj_session_val',
+      'inline_master_val',
+      'inline_session_val'
+    ]) {
+      expect(serialized).not.toContain(leaked);
+    }
+    expect(result.agentdock_web_a1b2c3d4).toBe(REDACTED_VALUE);
+    expect(result.agentdock_web_session_deadbeef).toBe(REDACTED_VALUE);
+    expect(result.log).toContain(`agentdock_web_a1b2c3d4=${REDACTED_VALUE}`);
+    expect(result.log).toContain(`agentdock_web_session_deadbeef=${REDACTED_VALUE}`);
+  });
 });
 
 describe('trace export engine, Web API & CLI integration', () => {

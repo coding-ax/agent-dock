@@ -1,0 +1,87 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+language: "zh-CN"
+tone_instructions: "保持克制、简洁、直接，仅指出真实缺陷、并发竞态、安全边界、资源泄漏与关键测试缺口；忽略纯风格微调、命名偏好与冗余客套。"
+early_access: false
+
+reviews:
+  profile: "chill"
+  auto_approvals:
+    enabled: false
+  high_level_summary: true
+  collapse_walkthrough: true
+  changed_files_summary: true
+  sequence_diagrams: false
+  estimate_code_review_effort: false
+  review_status: true
+  poem: false
+  in_progress_fortune: false
+  suggested_labels: false
+  suggested_reviewers: false
+
+  path_filters:
+    - "!**/pnpm-lock.yaml"
+    - "!**/dist/**"
+    - "!**/build/**"
+    - "!**/coverage/**"
+    - "!**/*.snap"
+    - "!**/*.tsbuildinfo"
+    - "!**/*.map"
+    - "!**/*.min.*"
+    - "!apps/server/public/**"
+    - "!**/*.{png,jpg,jpeg,gif,webp,ico,svg,woff,woff2,ttf,eot,pdf}"
+
+  path_instructions:
+    - path: "apps/server/**"
+      instructions: |
+        重点审查：
+        1. 鉴权、Token 校验与路径安全（防止路径穿越、跨会话越权、POSIX/Windows 与 `~` 路径校验不一致）。
+        2. 并发竞态、SQLite 事务/锁竞争、长生命周期子进程与定时器清理（避免孤儿进程或资源泄漏）。
+        3. ACPX `session_options` 持久化键名必须使用 `snake_case`，禁止直接写入 `UPPER_SNAKE_CASE`。
+        4. API 错误处理与边界返回码，避免未捕获异常导致 daemon 崩溃。
+    - path: "apps/web/**"
+      instructions: |
+        重点审查：
+        1. React 状态竞态、Effect 依赖遗漏、WebSocket/SSE 断线重连与卸载清理泄漏。
+        2. 安全风险（XSS、不安全的 HTML/Markdown 渲染、未校验的外部链接/资源加载）。
+        3. 移动端布局约束：根容器 `h-[100dvh] overflow-hidden`、内部独立 `overflow-y-auto`、Markdown 表格横向滚动。
+        4. 前后端接口字段与校验规则一致性。
+    - path: "apps/desktop/**"
+      instructions: |
+        重点审查：
+        1. macOS / Windows 跨平台路径、符号链接、打包资源定位与权限边界。
+        2. 桌面端宿主进程、侧边进程与子进程在异常退出/关闭时的完整清理。
+        3. IPC 通信参数校验与安全边界。
+    - path: "packages/**"
+      instructions: |
+        重点审查：
+        1. 跨包共享协议、类型定义与向后兼容性。
+        2. ACPX `snake_case` 键名规范与动态模型发现机制（避免硬编码模型列表）。
+        3. 异步错误传播、超时控制与边界输入处理。
+    - path: "**/*.test.{ts,tsx}"
+      instructions: |
+        重点审查：
+        1. 测试隔离性：禁止读写或清理真实用户目录（如 `~/.agentdock`），禁止触碰正式 daemon。
+        2. 临时目录、Mock Server 或子进程必须在 `try/finally` 或 teardown 中可靠清理。
+        3. Bug 修复或关键逻辑变更是否遗漏回归测试与边界用例。
+
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+    ignore_title_keywords:
+      - "WIP"
+      - "DO NOT MERGE"
+      - "[skip review]"
+    base_branches:
+      - "main"
+
+chat:
+  art: false
+  auto_reply: true
+
+knowledge_base:
+  code_guidelines:
+    enabled: true
+    filePatterns:
+      - "AGENTS.md"
+      - "CLAUDE.md"

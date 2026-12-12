@@ -1,4 +1,4 @@
-import { isMainSessionScheduleTarget, makeId, RuntimeError, SCHEDULE_MAIN_SESSION_ID, type ScheduleDelivery, type ScheduleRecord, type ScheduleRepository, type ScheduleRunRecord, type ScheduleSessionTemplate, type Session, type SessionRepository, type StartSessionInput, type TaskRecord } from '@agent-dock/agent-dock-shared';
+import { isMainSessionScheduleTarget, makeId, RuntimeError, SCHEDULE_MAIN_SESSION_ID, type HydratedScheduleRecord, type ScheduleDelivery, type ScheduleRecord, type ScheduleRepository, type ScheduleRunRecord, type ScheduleSessionTemplate, type ScheduleTargetKind, type ScheduleTargetLarkInfo, type ScheduleTargetSummary, type Session, type SessionRepository, type StartSessionInput, type TaskRecord } from '@agent-dock/agent-dock-shared';
 import { assertValidTimezone, busySessionStates, followingRun, initialNextRun, isRecurring, localTimezone, schedulePrompt, unfinishedTaskStatuses } from './rules.js';
 
 /** 调度器用到的 runtime 能力；单测里可以直接给假实现。 */
@@ -59,6 +59,21 @@ export interface ScheduleServiceOptions {
   keepSessions?: number;
   /** 动态解析当前活跃主会话 ID（用于 sessionId='main' 的定时任务）。 */
   resolveMainSessionId?: () => string | undefined | Promise<string | undefined>;
+  /** 可选：列出已配置 Agent（含显示名、默认模型）以丰富定时任务展示。 */
+  listAgents?: () => Promise<Array<{ id: string; name: string; model?: string; reasoningEffort?: string }>> | Array<{ id: string; name: string; model?: string; reasoningEffort?: string }>;
+  /** 可选：读取带标题解析的会话信息（含首条 prompt 摘要）。 */
+  resolveSession?: (id: string) => Promise<Session | undefined>;
+  /** 可选：解析会话关联的飞书托管群 / 飞书群 / 私聊绑定。 */
+  resolveLarkBinding?: (sessionId: string, hint?: { sessionSource?: string; sessionSourceId?: string }) => Promise<{
+    kind: 'handover' | 'lark-group' | 'lark-p2p';
+    appId: string;
+    chatId: string;
+    name?: string;
+  } | undefined>;
+  /** 可选：列出已配置的飞书机器人名称。 */
+  listLarkBots?: () => Promise<Array<{ appId: string; name?: string }>> | Array<{ appId: string; name?: string }>;
+  /** 可选：读取当前认领的主会话小猫名称。 */
+  resolveCompanionName?: () => Promise<string | undefined>;
   clock?: () => Date;
   log?: ScheduleLog;
 }
@@ -140,6 +155,128 @@ export class ScheduleService {
     const schedule = await this.schedules.get(id);
     if (!schedule) throw new RuntimeError('SCHEDULE_NOT_FOUND', `定时任务不存在：${id}`, 404);
     return schedule;
+  }
+
+  async listHydrated(sessionId?: string): Promise<HydratedScheduleRecord[]> {
+    const items = await this.list(sessionId);
+    return this.hydrate(items);
+  }
+
+  async getHydrated(id: string): Promise<HydratedScheduleRecord> {
+    const schedule = await this.get(id);
+    const [hydrated] = await this.hydrate([schedule]);
+    return hydrated!;
+  }
+
+  private async hydrate(items: ScheduleRecord[]): Promise<HydratedScheduleRecord[]> {
+    if (!items.length) return [];
+    const mainSessionId = await this.resolveMainSessionId();
+    const needsMain = Boolean(mainSessionId && items.some(item => isMainSessionScheduleTarget(item.sessionId)));
+    const [agentsList, botsList, companionName] = await Promise.all([
+      Promise.resolve(this.options.listAgents?.()).catch(() => undefined),
+      Promise.resolve(this.options.listLarkBots?.()).catch(() => undefined),
+      needsMain ? Promise.resolve(this.options.resolveCompanionName?.()).catch(() => undefined) : Promise.resolve(undefined)
+    ]);
+    const agentMap = new Map((agentsList ?? []).map(agent => [agent.id, agent]));
+    const botNameMap = new Map((botsList ?? []).map(bot => [bot.appId, bot.name]));
+
+    const concreteSessionIds = new Set<string>();
+    if (needsMain && mainSessionId) concreteSessionIds.add(mainSessionId);
+    for (const item of items) {
+      if (item.sessionId && !isMainSessionScheduleTarget(item.sessionId)) {
+        concreteSessionIds.add(item.sessionId);
+      }
+    }
+
+    const sessionMap = new Map<string, Session | undefined>();
+    const larkMap = new Map<string, ScheduleTargetLarkInfo | null>();
+    await Promise.all([...concreteSessionIds].map(async id => {
+      const resolved = await (
+        this.options.resolveSession
+          ? this.options.resolveSession(id)
+          : this.runtime.getSession(id)
+      ).catch(() => undefined)
+        ?? await this.sessions.get(id).catch(() => undefined);
+      sessionMap.set(id, resolved);
+      if (resolved && this.options.resolveLarkBinding) {
+        const binding = await this.options.resolveLarkBinding(id, {
+          ...(resolved.source ? { sessionSource: resolved.source } : {}),
+          ...(resolved.sourceId ? { sessionSourceId: resolved.sourceId } : {})
+        }).catch(() => undefined);
+        if (binding) {
+          const chatName = binding.name?.trim()
+            || resolved.customTitle?.trim()
+            || resolved.title?.trim()
+            || resolved.agentTitle?.trim()
+            || undefined;
+          larkMap.set(id, {
+            kind: binding.kind,
+            appId: binding.appId,
+            ...(botNameMap.get(binding.appId) ? { botName: botNameMap.get(binding.appId) } : {}),
+            chatId: binding.chatId,
+            ...(chatName ? { chatName } : {})
+          });
+        } else {
+          larkMap.set(id, null);
+        }
+      }
+    }));
+
+    return Promise.all(items.map(async item => {
+      const recentRuns = await this.schedules.listRuns(item.id, 8).catch(() => []);
+      const followsMain = isMainSessionScheduleTarget(item.sessionId);
+      const concreteId = followsMain ? (mainSessionId ?? null) : (item.sessionId ?? null);
+      const targetSession = concreteId ? sessionMap.get(concreteId) : undefined;
+      const lark = concreteId ? (larkMap.get(concreteId) ?? null) : null;
+      const template = item.delivery === 'new_session' ? safeParseTemplate(item) : undefined;
+
+      let kind: ScheduleTargetKind = 'standalone';
+      if (followsMain) kind = 'main_session';
+      else if (lark?.kind === 'handover') kind = 'lark_handover';
+      else if (lark?.kind === 'lark-group') kind = 'lark_group';
+      else if (lark?.kind === 'lark-p2p') kind = 'lark_p2p';
+      else if (item.sessionId) kind = 'session';
+
+      const agentId = item.delivery === 'new_session'
+        ? (template?.agentId ?? targetSession?.agentId ?? null)
+        : (targetSession?.agentId ?? null);
+      const model = item.delivery === 'new_session'
+        ? (template?.model ?? null)
+        : (targetSession?.model ?? null);
+      const reasoningEffort = item.delivery === 'new_session'
+        ? (template?.reasoningEffort ?? null)
+        : (targetSession?.reasoningEffort ?? null);
+      const cwd = item.delivery === 'new_session'
+        ? (template?.cwd ?? targetSession?.cwd ?? null)
+        : (targetSession?.cwd ?? null);
+      const agentName = agentId ? (agentMap.get(agentId)?.name ?? agentId) : null;
+      const sessionTitle = targetSession?.title || targetSession?.customTitle || targetSession?.agentTitle || null;
+
+      const resolvedTarget: ScheduleTargetSummary = {
+        kind,
+        followsMain,
+        boundSessionId: item.sessionId ?? null,
+        resolvedSessionId: concreteId,
+        sessionTitle,
+        companionName: followsMain ? (companionName ?? null) : null,
+        sessionExists: Boolean(targetSession),
+        sessionArchived: Boolean(targetSession?.archivedAt),
+        sessionState: targetSession?.state ?? null,
+        agentId,
+        agentName,
+        model,
+        reasoningEffort,
+        cwd,
+        lark
+      };
+
+      return {
+        ...item,
+        resolvedTarget,
+        lastRun: recentRuns[0] ?? null,
+        recentRuns
+      };
+    }));
   }
 
   async runs(id: string, limit?: number) { await this.get(id); return this.schedules.listRuns(id, limit); }
@@ -450,10 +587,16 @@ function normalizeTemplate(input?: Partial<ScheduleSessionTemplate>): ScheduleSe
   return { agentId, cwd, ...(model ? { model } : {}), ...(reasoningEffort ? { reasoningEffort } : {}) };
 }
 
-function parseTemplate(schedule: ScheduleRecord): ScheduleSessionTemplate {
+function safeParseTemplate(schedule: ScheduleRecord): ScheduleSessionTemplate | undefined {
   try {
     const value = JSON.parse(schedule.sessionTemplate ?? '') as Partial<ScheduleSessionTemplate>;
     if (typeof value.agentId === 'string' && typeof value.cwd === 'string') return value as ScheduleSessionTemplate;
-  } catch { /* 落到下面的错误 */ }
+  } catch { /* 容错 */ }
+  return undefined;
+}
+
+function parseTemplate(schedule: ScheduleRecord): ScheduleSessionTemplate {
+  const parsed = safeParseTemplate(schedule);
+  if (parsed) return parsed;
   throw new RuntimeError('INVALID_SCHEDULE', `定时任务 ${schedule.id} 缺少新建会话所需的配置`, 500);
 }

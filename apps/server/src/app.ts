@@ -2,7 +2,7 @@ import Fastify from 'fastify';
 import cors from '@fastify/cors';
 import { readFile, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { Readable } from 'node:stream';
-import { extname, join, resolve, sep } from 'node:path';
+import { extname, isAbsolute, join, posix, resolve, sep } from 'node:path';
 import { homedir } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
@@ -38,6 +38,7 @@ import { registerSelfUpdateRoutes, type SelfUpdateService } from './self-update.
 import { registerScheduleRoutes } from './schedules/routes.js';
 import type { ScheduleService } from './schedules/service.js';
 import { registerAssistantRoutes } from './assistant/routes.js';
+import { expandHomePath } from './assistant/cwd.js';
 import type { AssistantService } from './assistant/service.js';
 import { isSourceIngressRequest } from './sources-router/constants.js';
 import { registerSourceRouterRoutes } from './sources-router/routes.js';
@@ -62,7 +63,7 @@ import { registerTaskRecoveryRoutes } from './task-recovery/routes.js';
 import type { TaskRecoveryService } from './task-recovery/service.js';
 import { registerJsonCompression } from './json-compression.js';
 import { LoginRateLimiter, readWebPasswordHash, verifyWebPassword, webPasswordPath } from './web-password.js';
-import { isLocalOwnerRequest, issueMasterToken, parseCookieHeader, sessionTokenAllows, verifyWebToken, webAccessCookieName, webAccessCookieNameFor, webAccessSessionCookieName, type VerifiedWebToken } from './web-access.js';
+import { isLocalOwnerRequest, issueMasterToken, sessionTokenAllows, verifyWebToken, verifyWebTokenFromCookies, webAccessCookieNameFor, type VerifiedWebToken } from './web-access.js';
 
 const contentTypes: Record<string, string> = {
   '.bmp': 'image/bmp',
@@ -120,6 +121,10 @@ function remoteAgentFor(agent: AgentConfig, host: string, cwd?: string): AgentCo
   }
   if (!supportsSshAgent(agent)) throw new RuntimeError('SSH_AGENT_UNSUPPORTED', `远端暂不支持 ${agent.name}（仅 Claude Code / Codex）`, 400);
   return wrapAgentForSsh(agent, host, cwd, { localCwd: process.cwd() });
+}
+
+function localAgentFor(agent: AgentConfig): AgentConfig {
+  return agent.cwd?.trim() ? { ...agent, cwd: expandHomePath(agent.cwd) } : agent;
 }
 
 const sshProbeCache = new Map<string, { at: number; value: Awaited<ReturnType<typeof probeSshHost>> }>();
@@ -291,7 +296,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       const forwardedHttps = request.headers['x-forwarded-proto'] === 'https';
       const setCredentialCookie = (token: string, value: VerifiedWebToken) => {
         const maxAge = Math.max(0, Math.floor((value.expiresAt - Date.now()) / 1000));
-        reply.header('set-cookie', `${webAccessCookieNameFor(value.kind)}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${forwardedHttps ? '; Secure' : ''}`);
+        reply.header('set-cookie', `${webAccessCookieNameFor(value.kind, secret)}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${forwardedHttps ? '; Secure' : ''}`);
       };
       let claim: VerifiedWebToken | null = null;
       // 显式点开的带凭证链接优先级最高：用户点链接的意图就是「用这个凭证」，其作用域
@@ -320,8 +325,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (url.pathname.startsWith('/api/lark/agent-tools/')) return;
       // 小猫头像是公开静态图（不含业务数据）：前端 <img> 和飞书拉图都可能没有 cookie。
       if (url.pathname === larkKittenAvatarPath) return;
-      claim ??= verifyWebToken(parseCookieHeader(request.headers.cookie, webAccessCookieName), secret)
-        ?? verifyWebToken(parseCookieHeader(request.headers.cookie, webAccessSessionCookieName), secret);
+      claim ??= verifyWebTokenFromCookies(request.headers.cookie, secret);
       // 本机直连（回环源地址 + 回环 Host 头 + 非跨站发起，见 isLocalOwnerRequest）视为机器
       // 所有者，直接补发全权凭证并种下 cookie。凭证是 cookie、cookie 按源隔离，而启动时只
       // 打印其中一个主机名的带凭证链接——用户换 localhost / 127.0.0.1 / [::1] 里的任意一个
@@ -370,7 +374,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       const claim = verifyWebToken(token, secret)!;
       const maxAge = Math.max(0, Math.floor((claim.expiresAt - Date.now()) / 1000));
       const secure = request.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
-      reply.header('set-cookie', `${webAccessCookieName}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${secure}`);
+      reply.header('set-cookie', `${webAccessCookieNameFor('master', secret)}=${encodeURIComponent(token)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}${secure}`);
       return { ok: true };
     });
   }
@@ -443,12 +447,16 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
         && process.env.AGENTDOCK_ALLOW_MESSAGE_TEST === 'true'
     });
   }
-  await registerLarkRoutes(app, { ...options.lark, streams, assistant: options.lark?.assistant ?? options.assistant, runtime: options.lark?.runtime ?? runtime, ...(options.outputPlugins ? { outputPlugins: options.lark?.outputPlugins ?? options.outputPlugins } : {}), ...(options.askUserQuestion ? { askUserQuestion: options.lark?.askUserQuestion ?? options.askUserQuestion } : {}), ...(options.larkAvatar ? { larkAvatar: options.larkAvatar } : {}), ...(options.taskRecovery ? { taskRecovery: options.lark?.taskRecovery ?? options.taskRecovery } : {}) });
+  await registerLarkRoutes(app, { ...options.lark, allowReactionTest: options.lark?.allowReactionTest ?? (process.env.AGENTDOCK_DEV_SANDBOX === 'true' && process.env.AGENTDOCK_ALLOW_REACTION_TEST === 'true'), streams, assistant: options.lark?.assistant ?? options.assistant, runtime: options.lark?.runtime ?? runtime, ...(options.outputPlugins ? { outputPlugins: options.lark?.outputPlugins ?? options.outputPlugins } : {}), ...(options.askUserQuestion ? { askUserQuestion: options.lark?.askUserQuestion ?? options.askUserQuestion } : {}), ...(options.larkAvatar ? { larkAvatar: options.larkAvatar } : {}), ...(options.taskRecovery ? { taskRecovery: options.lark?.taskRecovery ?? options.taskRecovery } : {}) });
   app.get('/api/agents', async request => {
-    // 停用的内置 agent 只在配置面板展示，面板入口仅 master token 可用（会话令牌拿到的列表不含停用项）。
+    // 停用的内置 agent 与环境变量仅在管理面板展示，仅 master token / 本机所有者可见；
+    // 会话分享令牌拿到的列表不含停用项，且剥离 env（可能包含 API Key / 代理凭据等敏感值）。
     const url = new URL(request.url, 'http://agent-dock.local');
-    const includeDisabled = url.searchParams.get('includeDisabled') === '1' && (!webAuthEnabled || (request as unknown as { webClaim?: VerifiedWebToken | null }).webClaim?.kind === 'master');
-    return runtime.listAgents(includeDisabled);
+    const isMaster = !webAuthEnabled || (request as unknown as { webClaim?: VerifiedWebToken | null }).webClaim?.kind === 'master';
+    const includeDisabled = url.searchParams.get('includeDisabled') === '1' && isMaster;
+    const agents = await runtime.listAgents(includeDisabled);
+    if (isMaster) return agents;
+    return agents.map(({ defaultEnv: _defaultEnv, userEnv: _userEnv, ...agent }) => ({ ...agent, env: {} }));
   });
   // 账号额度属于本机控制台所有者，不放在 /api/agents 下（会话分享令牌可读该前缀）。
   type UsageQuotaQuery = { agentId?: string; model?: string; sessionId?: string; source?: string; refresh?: string };
@@ -562,6 +570,12 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   app.post('/api/agents', async request => runtime.createAgent((request as { body: unknown }).body));
   app.put<{ Params: { id: string } }>('/api/agents/:id', async request => {
     const updated = await runtime.updateAgent(request.params.id, request.body);
+    invalidateAgentModelsCache(request.params.id);
+    return updated;
+  });
+  app.post<{ Params: { id: string }; Body: { model?: string } }>('/api/agents/:id/extra-models', async request => {
+    const model = typeof request.body?.model === 'string' ? request.body.model : '';
+    const updated = await runtime.addAgentExtraModel(request.params.id, model);
     invalidateAgentModelsCache(request.params.id);
     return updated;
   });
@@ -700,10 +714,15 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       if (!agentId || !externalSessionId) throw new RuntimeError('INVALID_IMPORT', 'agentId 与 externalSessionId 必填', 400);
       const configuredAgent = (await runtime.listAgents()).find(item => item.id === agentId);
       if (!configuredAgent) throw new RuntimeError('AGENT_NOT_FOUND', `Unknown agent: ${agentId}`, 404);
-      const cwd = request.body.cwd?.trim() || configuredAgent.cwd;
-      if (!cwd || !cwd.startsWith('/')) throw new RuntimeError('INVALID_IMPORT', '导入需要绝对路径的工作目录', 400);
       const sshHost = request.body.sshHost?.trim() || undefined;
-      const agent = sshHost ? remoteAgentFor(configuredAgent, sshHost, cwd) : configuredAgent;
+      const requestedCwd = request.body.cwd?.trim() || configuredAgent.cwd;
+      // Only a local import can expand `~` against this daemon's home directory.
+      const cwd = requestedCwd && !sshHost ? expandHomePath(requestedCwd) : requestedCwd;
+      // SSH commands run in a POSIX shell; local paths follow the daemon's OS.
+      if (!cwd || !(sshHost ? posix.isAbsolute(cwd) : isAbsolute(cwd))) {
+        throw new RuntimeError('INVALID_IMPORT', '导入需要绝对路径的工作目录', 400);
+      }
+      const agent = sshHost ? remoteAgentFor(configuredAgent, sshHost, cwd) : localAgentFor(configuredAgent);
       const mode = request.body.mode === 'session' ? 'session' : 'full';
       let importTurns: Awaited<ReturnType<typeof loadExternalSessionTranscript>>['turns'] | undefined;
       if (mode === 'full') {
@@ -765,6 +784,9 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     if (!prompt) throw new RuntimeError('INVALID_PROMPT', 'Prompt must not be empty', 400);
     if (mode !== 'queue' && mode !== 'interrupt') throw new RuntimeError('INVALID_SEND_MODE', `Unknown send mode: ${String(mode)}`, 400);
     const origin = typeof request.body?.origin === 'string' && request.body.origin.trim() ? request.body.origin.trim() : undefined;
+    const assistantSendGuard = options.assistant
+      ? await options.assistant.prepareAssistantSessionSend(request.params.id, prompt, origin)
+      : undefined;
     // 客户端每次「用户按下发送」生成一次，网络重放/超时重试会原样带回：服务端据此返回同一个 task。
     const rawClientMessageId = request.body?.clientMessageId;
     const clientMessageId = typeof rawClientMessageId === 'string' && rawClientMessageId.trim().length > 0 && rawClientMessageId.trim().length <= 200 ? rawClientMessageId.trim() : undefined;
@@ -776,6 +798,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     const task = origin || clientMessageId || expandedAgentPrompt
       ? await runtime.dispatch(request.params.id, prompt, mode, expandedAgentPrompt ?? prompt, undefined, origin, clientMessageId)
       : await runtime.dispatch(request.params.id, prompt, mode);
+    assistantSendGuard?.onDispatched?.();
     return reply.code(202).send({ accepted: true, task });
   });
   // 会话名单独一条路由，不并进 /config：那个的语义是「真的去调 agent 切运行时配置」，
@@ -946,7 +969,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     try {
       // 上一次读历史的临时连接释放 writer 锁约需 1 秒：连点两次时短暂退避重试，而不是报「外部占用」。
       const load = async (agent: AgentConfig, session: Session) => {
-        const effective = session.sshHost ? remoteAgentFor(agent, session.sshHost, session.cwd) : agent;
+        const effective = session.sshHost ? remoteAgentFor(agent, session.sshHost, session.cwd) : localAgentFor(agent);
         for (let attempt = 1; ; attempt++) {
           try { return await loadExternalSessionTranscript(effective, session.sourceId!, session.cwd, { timeoutMs: 60_000 }); }
           catch (error) {

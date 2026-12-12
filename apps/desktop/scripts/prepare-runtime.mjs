@@ -22,12 +22,13 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { createWriteStream, existsSync, mkdirSync, readdirSync, realpathSync, rmSync, statSync, copyFileSync, chmodSync, cpSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, readdirSync, rmSync, statSync, copyFileSync, chmodSync, cpSync } from 'node:fs';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { pruneExternalSymlinks, resolveDeployTarget } from './runtime-paths.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const desktopDir = resolve(here, '..');
@@ -78,42 +79,6 @@ function removeBinDirectories(dir) {
   return removed;
 }
 
-/**
- * pnpm deploy leaves a few workspace symlinks behind (for example
- * `node_modules/.pnpm/node_modules/@agent-dock/cli` pointing back at the
- * monorepo). They may resolve fine next to the workspace but break once the
- * runtime is copied into the app, and electron-builder's deep code signature
- * aborts on a dangling link. The runtime must be self-contained, so remove
- * every link whose target is missing or outside the deployed directory.
- */
-function pruneExternalSymlinks(dir) {
-  const root = realpathSync(dir);
-  const prefix = root.endsWith('/') ? root : `${root}/`;
-  let removed = 0;
-  const walk = current => {
-    for (const entry of readdirSync(current, { withFileTypes: true })) {
-      const path = join(current, entry.name);
-      if (entry.isSymbolicLink()) {
-        let target = null;
-        try {
-          target = realpathSync(path);
-        } catch {
-          // dangling link: target does not exist
-        }
-        if (target == null || !(target === root || target.startsWith(prefix))) {
-          rmSync(path, { force: true });
-          removed += 1;
-          console.log(`[desktop-runtime] pruned external symlink ${path} -> ${target ?? '(missing)'}`);
-        }
-      } else if (entry.isDirectory()) {
-        walk(path);
-      }
-    }
-  };
-  walk(dir);
-  return removed;
-}
-
 function copyNodeBinary(source) {
   if (!existsSync(source)) fail(`Node binary not found: ${source}`);
   mkdirSync(nodeDir, { recursive: true });
@@ -152,14 +117,10 @@ async function main() {
   rmSync(runtimeDir, { recursive: true, force: true });
   mkdirSync(runtimeDir, { recursive: true });
 
-  // Keep the deploy target inside the workspace: pnpm resolves a relative
-  // target against the selected package's directory (apps/server), and on
-  // Windows an absolute temp path (C:) is appended to the repo path (D:)
-  // instead of being recognised as absolute. Staging next to the runtime also
-  // keeps every symlink on one drive, since pnpm links node_modules back to
-  // the workspace store.
+  // Keep the deploy target inside the workspace on the same drive, and compute
+  // the relative path against repoRoot (the cwd passed to `pnpm deploy`).
   const staging = join(runtimeDir, '.deploy');
-  const deployTarget = process.platform === 'win32' ? relative(serverDir, staging) : staging;
+  const deployTarget = resolveDeployTarget(process.platform, repoRoot, staging);
   rmSync(staging, { recursive: true, force: true });
   const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
   console.log('[desktop-runtime] pnpm deploy @agent-dock/cli --prod --legacy (hoisted)');

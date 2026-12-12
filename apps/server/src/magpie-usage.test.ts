@@ -587,4 +587,25 @@ describe('magpie-usage 自动识别、多供应商聚合、脱敏与缓存', () 
     await resolveAgentUsage({ agentId: 'claude', model: 'workbuddy/deepseek-v4.1-flash', refresh: true, home, env: {}, fetchImpl, now });
     expect(calls.filter(c => c.url.endsWith('/v1/magpie/quotas')).length).toBe(3);
   });
+
+  it('官方直连额度查询失败/超时时默认透传短负缓存 TTL（30s），避免前端锁死 5 分钟', async () => {
+    const home = await makeTempHome({});
+    const res = await resolveAgentUsage({
+      agentId: 'antigravity',
+      home,
+      env: {},
+      officialFetchers: {
+        antigravity: async () => ({
+          status: 'unavailable',
+          reason: 'Antigravity 额度查询超时。',
+          source: 'Antigravity CLI',
+          windows: [],
+          checkedAt: 1_700_000_000_000
+        })
+      }
+    });
+    expect(res.status).toBe('unavailable');
+    expect(res.unavailableCode).toBe('official_unavailable');
+    expect(res.cacheTtlMs).toBe(MAGPIE_NEGATIVE_TTL_MS);
+  });
 });

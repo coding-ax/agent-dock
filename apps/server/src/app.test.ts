@@ -4,10 +4,11 @@ import { existsSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setWebPassword } from './web-password.js';
-import { verifyWebToken, webAccessCookieName } from './web-access.js';
+import { verifyWebToken, webAccessCookieName, webAccessCookieNameFor } from './web-access.js';
 import { buildApp, RECORD_EVENT_LIMIT, TURN_EVENT_BYTE_LIMIT, TURN_EVENT_ROW_LIMIT } from './app.js';
 import { ShareLinkService } from './share-link.js';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
+import { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { RuntimeError } from '@agent-dock/agent-dock-shared';
 import { larkBotsConfigKey, larkCredentialsConfigKey } from './lark/config.js';
 
@@ -299,8 +300,18 @@ describe('HTTP API boundary', () => {
     expect(saved.json().bots[0]).toMatchObject({ pushIntervalMs: 20000, traceLimit: 8, hideTraceOnComplete: true });
     expect(JSON.parse((await repos.config.get(larkBotsConfigKey))!)[0]).toMatchObject({ pushIntervalMs: 20000, traceLimit: 8, hideTraceOnComplete: true });
     const reset = await app.inject({ method: 'PUT', url: '/api/lark/config', payload: { originalAppId: 'cli_saved', traceLimit: null } });
-    expect(reset.json().bots[0]).toMatchObject({ traceLimit: 50 });
-    expect(JSON.parse((await repos.config.get(larkBotsConfigKey))!)[0]).toMatchObject({ traceLimit: 50 });
+    expect(reset.json().bots[0]).toMatchObject({ traceLimit: 50, mentionOnProgressCard: false });
+    expect(JSON.parse((await repos.config.get(larkBotsConfigKey))!)[0]).toMatchObject({ traceLimit: 50, mentionOnProgressCard: false });
+
+    const enabledMention = await app.inject({ method: 'PUT', url: '/api/lark/config', payload: { originalAppId: 'cli_saved', mentionOnProgressCard: true } });
+    expect(enabledMention.json().bots[0]).toMatchObject({ mentionOnProgressCard: true });
+    expect(JSON.parse((await repos.config.get(larkBotsConfigKey))!)[0]).toMatchObject({ mentionOnProgressCard: true });
+
+    const afterAgentSave = await app.inject({ method: 'PUT', url: '/api/lark/config', payload: { stage: 'agent', originalAppId: 'cli_saved', defaultAgentId: 'codex' } });
+    expect(afterAgentSave.json().bots[0]).toMatchObject({ mentionOnProgressCard: true });
+
+    const disabledMention = await app.inject({ method: 'PUT', url: '/api/lark/config', payload: { originalAppId: 'cli_saved', mentionOnProgressCard: false } });
+    expect(disabledMention.json().bots[0]).toMatchObject({ mentionOnProgressCard: false });
   });
 
   it('persists independent group-tool discovery and send policies', async () => {
@@ -916,6 +927,186 @@ describe('agent enable/disable route', () => {
     });
     expect(rescanBuiltinAgents).toHaveBeenCalledWith(discovered);
   });
+
+  it('redacts agent env for session share tokens while exposing layered env to master tokens and returning 400 on invalid env (#70)', async () => {
+    const secret = 'agent-env-test-secret-0123456789abcdef';
+    const remote = { remoteAddress: '192.168.1.9', headers: { host: '192.168.1.9:4310' } };
+    const { issueMasterToken, issueSessionToken } = await import('./web-access.js');
+    const masterToken = issueMasterToken(secret);
+    const sessionToken = issueSessionToken('ses_env_1', secret);
+    const repos = createRepositories(':memory:');
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+      driverFactory: () => ({ start: async () => {}, send: async () => {}, interrupt: async () => {}, resume: async () => {}, stop: async () => {} })
+    });
+    await runtime.initialize([{
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      command: '/opt/homebrew/bin/agy',
+      args: ['acp'],
+      protocol: 'acp',
+      env: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1' },
+      permissionMode: 'full-trust',
+      timeout: 600,
+      capabilities: { pause: false, resume: true },
+      builtin: true
+    }]);
+
+    const app = await buildApp(runtime, { webAuth: { enabled: true, secret }, lark: { env: {} } });
+    apps.push(app);
+    try {
+      // Master 保存额外环境变量（含敏感 key）
+      const savedRes = await app.inject({
+        method: 'PUT',
+        url: `/api/agents/antigravity?t=${masterToken}`,
+        ...remote,
+        payload: {
+          id: 'antigravity',
+          name: 'Google Antigravity',
+          command: '/opt/homebrew/bin/agy',
+          args: ['acp'],
+          protocol: 'acp',
+          userEnv: {
+            HTTP_PROXY: 'http://127.0.0.1:7890',
+            API_TOKEN: 'secret-token-value'
+          }
+        }
+      });
+      expect(savedRes.statusCode).toBe(200);
+      expect(savedRes.json()).toMatchObject({
+        defaultEnv: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1' },
+        userEnv: { HTTP_PROXY: 'http://127.0.0.1:7890', API_TOKEN: 'secret-token-value' },
+        env: {
+          AGY_CLI_AUTO_COMPACT_OVERRIDE: '1',
+          HTTP_PROXY: 'http://127.0.0.1:7890',
+          API_TOKEN: 'secret-token-value'
+        }
+      });
+
+      // Master 拉取可见完整 env 分层
+      const masterList = await app.inject({ method: 'GET', url: `/api/agents?includeDisabled=1&t=${masterToken}`, ...remote });
+      expect(masterList.statusCode).toBe(200);
+      expect(masterList.json()[0]).toMatchObject({
+        defaultEnv: { AGY_CLI_AUTO_COMPACT_OVERRIDE: '1' },
+        userEnv: { HTTP_PROXY: 'http://127.0.0.1:7890', API_TOKEN: 'secret-token-value' }
+      });
+
+      // 会话分享令牌拉取必须剥离 env / defaultEnv / userEnv，防止泄露敏感凭据
+      const sessionList = await app.inject({ method: 'GET', url: `/api/agents?t=${sessionToken}`, ...remote });
+      expect(sessionList.statusCode).toBe(200);
+      expect(sessionList.json()[0].env).toEqual({});
+      expect(sessionList.json()[0].defaultEnv).toBeUndefined();
+      expect(sessionList.json()[0].userEnv).toBeUndefined();
+
+      // 非法环境变量名返回 400 INVALID_AGENT_CONFIG
+      const invalidRes = await app.inject({
+        method: 'PUT',
+        url: `/api/agents/antigravity?t=${masterToken}`,
+        ...remote,
+        payload: {
+          id: 'antigravity',
+          name: 'Google Antigravity',
+          command: '/opt/homebrew/bin/agy',
+          args: ['acp'],
+          userEnv: { '123_BAD': 'oops' }
+        }
+      });
+      expect(invalidRes.statusCode).toBe(400);
+      expect(invalidRes.json().error.code).toBe('INVALID_AGENT_CONFIG');
+    } finally {
+      repos.close();
+    }
+  });
+
+  it('persists extraModels via PUT /api/agents/:id and POST /api/agents/:id/extra-models with master-only gate (#73)', async () => {
+    const { createRepositories } = await import('@agent-dock/agent-dock-storage');
+    const { AgentDockRuntime } = await import('@agent-dock/agent-dock-runtime');
+    const { issueMasterToken, issueSessionToken } = await import('./web-access.js');
+    const repos = createRepositories(':memory:');
+    try {
+      const runtime = new AgentDockRuntime(repos, {
+        probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+        driverFactory: () => ({ start: async () => {}, send: async () => {}, interrupt: async () => {}, resume: async () => {}, stop: async () => {} })
+      });
+      await runtime.initialize([{
+        id: 'claude',
+        name: 'Claude Code',
+        command: '/usr/local/bin/claude',
+        args: [],
+        protocol: 'acp',
+        env: { ANTHROPIC_BASE_URL: 'http://127.0.0.1:4000' },
+        permissionMode: 'full-trust',
+        timeout: 600,
+        capabilities: { pause: false, resume: true },
+        builtin: true,
+        version: '1.0.0'
+      }]);
+      const secret = 'extra-models-test-secret-0123456789abcdef';
+      const app = await buildApp(runtime, { webAuth: { enabled: true, secret }, lark: { env: {} } });
+      apps.push(app);
+      const masterToken = issueMasterToken(secret);
+      const sessionToken = issueSessionToken('ses_demo', secret);
+      const remote = { remoteAddress: '192.168.1.90', headers: { host: '192.168.1.10:4310' } };
+
+      // 1. Session 令牌禁止写入 extraModels
+      const forbidden = await app.inject({
+        method: 'POST',
+        url: `/api/agents/claude/extra-models?t=${sessionToken}`,
+        ...remote,
+        payload: { model: 'provider-a/model-x' }
+      });
+      expect(forbidden.statusCode).toBe(403);
+
+      // 2. Master 通过 POST /api/agents/:id/extra-models 幂等追加
+      const added1 = await app.inject({
+        method: 'POST',
+        url: `/api/agents/claude/extra-models?t=${masterToken}`,
+        ...remote,
+        payload: { model: '  provider-a/model-x  ' }
+      });
+      expect(added1.statusCode).toBe(200);
+      expect(added1.json().extraModels).toEqual(['provider-a/model-x']);
+      // 原有 env 不受影响
+      expect(added1.json().env).toEqual({ ANTHROPIC_BASE_URL: 'http://127.0.0.1:4000' });
+
+      const added2 = await app.inject({
+        method: 'POST',
+        url: `/api/agents/claude/extra-models?t=${masterToken}`,
+        ...remote,
+        payload: { model: 'provider-b/model-y' }
+      });
+      expect(added2.statusCode).toBe(200);
+      expect(added2.json().extraModels).toEqual(['provider-a/model-x', 'provider-b/model-y']);
+
+      // 3. 非法模型 ID 返回 400
+      const bad = await app.inject({
+        method: 'POST',
+        url: `/api/agents/claude/extra-models?t=${masterToken}`,
+        ...remote,
+        payload: { model: '   ' }
+      });
+      expect(bad.statusCode).toBe(400);
+      expect(bad.json().error.code).toBe('INVALID_MODEL');
+
+      // 4. PUT /api/agents/:id 可全量更新并清空 extraModels
+      const cleared = await app.inject({
+        method: 'PUT',
+        url: `/api/agents/claude?t=${masterToken}`,
+        ...remote,
+        payload: {
+          id: 'claude',
+          name: 'Claude Code',
+          command: '/usr/local/bin/claude',
+          args: [],
+          extraModels: []
+        }
+      });
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json().extraModels).toBeUndefined();
+    } finally {
+      repos.close();
+    }
+  });
 });
 
 describe('web access gate', () => {
@@ -948,7 +1139,7 @@ describe('web access gate', () => {
     const ok = await login('open-sesame');
     expect(ok.statusCode).toBe(200);
     const cookie = String(ok.headers['set-cookie']).split(';')[0]!;
-    expect(cookie.startsWith(`${webAccessCookieName}=`)).toBe(true);
+    expect(cookie.startsWith(`${webAccessCookieNameFor('master', secret)}=`)).toBe(true);
     expect((await app.inject({ method: 'GET', url: '/api/agents', ...remote, headers: { ...remote.headers, cookie } })).statusCode).toBe(200);
 
     for (let i = 0; i < 10; i += 1) await login('nope');
@@ -981,7 +1172,7 @@ describe('web access gate', () => {
     const response = await app.inject({ method: 'GET', url: '/api/sessions' });
     expect(response.statusCode).not.toBe(401);
     const cookie = (response.headers['set-cookie'] ?? '') as string;
-    expect(cookie).toContain('agentdock_web=');
+    expect(cookie).toContain(`${webAccessCookieNameFor('master', secret)}=`);
     expect(cookie).toContain('HttpOnly');
     // master 一年有效，对齐 defaultMasterTokenTtlMs。
     const maxAge = Number(cookie.match(/Max-Age=(\d+)/)?.[1]);
@@ -1020,7 +1211,8 @@ describe('web access gate', () => {
     const cookie = (probe.headers['set-cookie'] ?? '') as string;
     // 会话凭证写进独立 cookie 名：两者同名时，打开一张卡片链接会把控制台的全权 cookie
     // 覆盖成会话级，之后管理面全部 403，用户看到的是「鉴权自己坏了」。
-    expect(cookie).toContain('agentdock_web_session=');
+    expect(cookie).toContain(`${webAccessCookieNameFor('session', secret)}=`);
+    expect(cookie).not.toContain(`${webAccessCookieNameFor('master', secret)}=`);
     expect(cookie).not.toContain('agentdock_web=');
   });
 
@@ -1053,12 +1245,73 @@ describe('web access gate', () => {
     expect([302, 301]).toContain(plainMain.statusCode);
     expect(plainMain.headers.location).toBe('/main');
     const cookie = plainMain.headers['set-cookie'] as string;
-    expect(cookie).toContain('agentdock_web=');
+    expect(cookie).toContain(`${webAccessCookieNameFor('master', secret)}=`);
     expect(cookie).toContain('HttpOnly');
 
     const withRightPane = await app.inject({ method: 'GET', url: `/main?right=terminal&t=${masterToken}` });
     expect([302, 301]).toContain(withRightPane.statusCode);
     expect(withRightPane.headers.location).toBe('/main?right=terminal');
+  });
+
+  it('isolates auth cookies across multiple instances on the same host while keeping legacy cookie fallback (#78)', async () => {
+    const secretA = 'multi-instance-secret-A-0123456789';
+    const secretB = 'multi-instance-secret-B-9876543210';
+    const runtimeStub = { listAgents: vi.fn(async () => []), listSessions: vi.fn(async () => []), getEventPage: vi.fn(async () => []), maxEventSequence: vi.fn(async () => 0) } as any;
+    const appA = await buildApp(runtimeStub, { webAuth: { enabled: true, secret: secretA }, lark: { env: {} } });
+    const appB = await buildApp(runtimeStub, { webAuth: { enabled: true, secret: secretB }, lark: { env: {} } });
+    apps.push(appA, appB);
+
+    const { issueMasterToken, issueSessionToken } = await import('./web-access.js');
+    const tokenA = issueMasterToken(secretA);
+    const tokenB = issueMasterToken(secretB);
+
+    const remoteA = { remoteAddress: '192.168.1.20', headers: { host: '192.168.1.9:4310' } };
+    const remoteB = { remoteAddress: '192.168.1.20', headers: { host: '192.168.1.9:4311' } };
+
+    // Simulate a single browser cookie jar shared across ports on the same host (RFC 6265)
+    const jar = new Map<string, string>();
+    const absorbSetCookie = (setCookieHeader: string | string[] | undefined) => {
+      const entries = Array.isArray(setCookieHeader) ? setCookieHeader : setCookieHeader ? [setCookieHeader] : [];
+      for (const entry of entries) {
+        const pair = entry.split(';')[0] ?? '';
+        const eq = pair.indexOf('=');
+        if (eq > 0) jar.set(pair.slice(0, eq).trim(), pair.slice(eq + 1).trim());
+      }
+    };
+    const jarHeader = () => [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+
+    const loginA = await appA.inject({ method: 'GET', url: `/?t=${tokenA}`, ...remoteA });
+    expect(loginA.statusCode).toBe(302);
+    absorbSetCookie(loginA.headers['set-cookie']);
+
+    const loginB = await appB.inject({ method: 'GET', url: `/?t=${tokenB}`, ...remoteB });
+    expect(loginB.statusCode).toBe(302);
+    absorbSetCookie(loginB.headers['set-cookie']);
+
+    expect(jar.has(webAccessCookieNameFor('master', secretA))).toBe(true);
+    expect(jar.has(webAccessCookieNameFor('master', secretB))).toBe(true);
+    expect(jar.size).toBe(2);
+
+    // Both instances stay authenticated when the browser sends the shared host cookie jar
+    expect((await appA.inject({ method: 'GET', url: '/api/agents', ...remoteA, headers: { ...remoteA.headers, cookie: jarHeader() } })).statusCode).toBe(200);
+    expect((await appB.inject({ method: 'GET', url: '/api/agents', ...remoteB, headers: { ...remoteB.headers, cookie: jarHeader() } })).statusCode).toBe(200);
+
+    // Session card links on both instances also stay isolated
+    const sessA = await appA.inject({ method: 'GET', url: `/sessions/ses_a?t=${issueSessionToken('ses_a', secretA)}`, ...remoteA });
+    const sessB = await appB.inject({ method: 'GET', url: `/sessions/ses_b?t=${issueSessionToken('ses_b', secretB)}`, ...remoteB });
+    absorbSetCookie(sessA.headers['set-cookie']);
+    absorbSetCookie(sessB.headers['set-cookie']);
+    expect(jar.has(webAccessCookieNameFor('session', secretA))).toBe(true);
+    expect(jar.has(webAccessCookieNameFor('session', secretB))).toBe(true);
+
+    // Legacy unscoped cookie still works for CLI and pre-upgrade sessions
+    const legacy = await appA.inject({
+      method: 'GET',
+      url: '/api/agents',
+      ...remoteA,
+      headers: { ...remoteA.headers, cookie: `${webAccessCookieName}=${encodeURIComponent(tokenA)}` }
+    });
+    expect(legacy.statusCode).toBe(200);
   });
 
   it('scopes a session token to its own session and keeps management routes closed', async () => {

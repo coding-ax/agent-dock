@@ -68,8 +68,10 @@ import {
 } from './output-plugins/index.js';
 import { readAskUserQuestionConfig } from '../ask-user-question.js';
 import { readOutputPluginsGlobalConfig, type OutputPluginService } from '../output-plugins/service.js';
-import { normalizeLarkMentionOpenId, resolveLarkMentionOpenId } from './mention.js';
-import { isFinalGroupSend, matchesGroupSendScope, type LarkGroupSendScope, type LarkTurnTracker } from './turn-tracker.js';
+import { normalizeLarkMentionOpenId, resolveLarkMentionOpenId, shouldMentionLarkCard } from './mention.js';
+import { isFinalGroupSend, larkSyncCardChannel, matchesGroupSendScope, type LarkGroupSendScope, type LarkTurnTracker } from './turn-tracker.js';
+
+export { larkSyncCardChannel };
 
 export type LarkSyncTurnCategory = 'supervision' | 'web' | 'schedule' | 'maintenance';
 
@@ -524,8 +526,6 @@ export interface LarkTurnSyncServiceOptions {
   /** 启动后对账遗留流式卡片的重试轮询间隔（毫秒）。 */
   reconcileIntervalMs?: number;
 }
-
-export const larkSyncCardChannel = (appId: string) => `lark-sync-card:${appId}`;
 
 type PersistedLarkSyncCardState = 'running' | 'completed' | 'failed' | 'interrupted';
 
@@ -1585,7 +1585,14 @@ export class LarkTurnSyncService {
     const elapsedSeconds = Math.max(0, (this.nowMs() - turn.startedAt) / 1_000);
     const service = await this.options.resolveService(turn.target.appId);
     const mentionOpenId = await this.resolveMentionForTurn(turn, service);
-    const mentionOpt = mentionOpenId ? { mentionOpenId } : {};
+    const needsConfirmation = elements.some(element => element.element_id === 'herder_blocked_notice');
+    const mentionOpt = mentionOpenId && shouldMentionLarkCard({
+      state: 'running',
+      mentionOnProgressCard: turn.botConfig.mentionOnProgressCard,
+      needsConfirmation
+    })
+      ? { mentionOpenId }
+      : {};
 
     if (!turn.cardMessageId) {
       // 发送前再次确认，避免异步解析期间刚好结束或调用了 group send。
@@ -2192,7 +2199,22 @@ export class LarkTurnSyncService {
           try {
             const sent = await this.deliverText({ service, target: turn.target, text, idempotencyKey });
             sentMessageId = sent.messageId;
-            this.options.turnTracker.markOutboundMessage(sent.messageId);
+            if (state === 'completed') {
+              this.options.turnTracker.trackBotMessage({
+                messageId: sent.messageId,
+                appId: turn.target.appId,
+                sessionId: turn.sessionId,
+                chatId: turn.target.chatId,
+                chatType: turn.target.chatType,
+                ...(turn.target.threadId ? { threadId: turn.target.threadId } : {}),
+                ...(turn.target.replyMessageId ? { replyToMessageId: turn.target.replyMessageId } : {}),
+                ...(isThreadScopedTarget(turn.target) ? { replyInThread: true } : {}),
+                kind: 'sync_text',
+                confirmable: true
+              });
+            } else {
+              this.options.turnTracker.markOutboundMessage(sent.messageId);
+            }
             lastError = undefined;
             break;
           } catch (error) {
@@ -2312,6 +2334,21 @@ export class LarkTurnSyncService {
         });
         finalMessageId = sent.messageId;
         this.options.turnTracker.markOutboundMessage(sent.messageId);
+      }
+
+      if (state === 'completed' && finalMessageId) {
+        this.options.turnTracker.trackBotMessage({
+          messageId: finalMessageId,
+          appId: turn.target.appId,
+          sessionId: turn.sessionId,
+          chatId: turn.target.chatId,
+          chatType: turn.target.chatType,
+          ...(turn.target.threadId ? { threadId: turn.target.threadId } : {}),
+          ...(turn.target.replyMessageId ? { replyToMessageId: turn.target.replyMessageId } : {}),
+          ...(isThreadScopedTarget(turn.target) ? { replyInThread: true } : {}),
+          kind: 'sync_card',
+          confirmable: true
+        });
       }
 
       if (extractedPlugin) {

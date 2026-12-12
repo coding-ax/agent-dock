@@ -8,6 +8,7 @@ export interface LarkRegion {
   locale: string;
   ticketUrl: string;
   apiHost: string;
+  fileHost: string;
   userInfoUrl: string;
   gatewayUrl: string;
   webOrigin: string;
@@ -25,6 +26,7 @@ const buildRegion = (
 ): LarkRegion => {
   const webOrigin = `https://open-dev.${domain}`;
   const apiHost = `https://internal-api-lark-api.${domain}`;
+  const fileHost = `https://internal-api-lark-file.${domain}`;
   return {
     name,
     label,
@@ -33,6 +35,7 @@ const buildRegion = (
     locale,
     ticketUrl: `https://login.${domain}/suite/passport/frontier_ticket/`,
     apiHost,
+    fileHost,
     userInfoUrl: `${apiHost}/accounts/web/user`,
     gatewayUrl: `${apiHost}/im/gateway/`,
     webOrigin,

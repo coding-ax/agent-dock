@@ -1,7 +1,23 @@
 import { randomUUID } from 'node:crypto';
-import { defaultLarkTraceLimit, validateHighRiskPattern, type AgentRepository, type ConfigRepository, type SteerQueuedMode } from '@agent-dock/agent-dock-shared';
+import { defaultLarkMentionOnProgressCard, defaultLarkTraceLimit, validateHighRiskPattern, type AgentRepository, type ConfigRepository, type SteerQueuedMode } from '@agent-dock/agent-dock-shared';
 import { isAbsolute } from 'node:path';
 import { LarkServiceError } from './service.js';
+import {
+  defaultLarkReactionConfirmationConfig,
+  normalizeLarkReactionConfirmationConfig,
+  validateLarkReactionConfirmationConfigInput,
+  type LarkReactionConfirmationConfig,
+  type LarkReactionConfirmationConfigInput,
+  type LarkReactionConfirmationTargetScope
+} from './reaction-confirmation.js';
+
+export {
+  defaultLarkReactionConfirmationConfig,
+  normalizeLarkReactionConfirmationConfig,
+  type LarkReactionConfirmationConfig,
+  type LarkReactionConfirmationConfigInput,
+  type LarkReactionConfirmationTargetScope
+};
 
 export type LarkQueuedSteerMode = SteerQueuedMode;
 export const defaultLarkQueuedSteerMode: LarkQueuedSteerMode = 'mid-turn';
@@ -107,12 +123,16 @@ export interface StoredLarkConfig {
   hideTraceOnComplete: boolean;
   /** 静默模式：不展示 trace 卡片，最终回复由服务自动以文本消息发送到会话。 */
   quietReply: boolean;
+  /** 过程卡片（queued / running）是否 @ 提及用户：默认 false（仅终态或需确认卡片 @），开启后过程卡片也 @。 */
+  mentionOnProgressCard?: boolean;
   /** 飞书排队卡片「引导（Steer）」按钮语义：`mid-turn` 优先不中断注入当前轮次，`interrupt` 打断并立即切换。 */
   queuedSteerMode?: LarkQueuedSteerMode;
   /** 仅 `queuedSteerMode === 'mid-turn'` 生效：底层不支持或风控策略不一致时是否回退打断当前轮次（默认 false，安全保持排队）。 */
   queuedSteerFallbackToInterrupt?: boolean;
   /** 绑定飞书群全轮次实时同步策略（系统督办 / Web 对话 / 定时任务 / 整理维护）。 */
   turnSync?: LarkTurnSyncConfig;
+  /** 飞书消息表情回应确认配置（`im.message.reaction.created_v1`）。 */
+  reactionConfirmation?: LarkReactionConfirmationConfig;
   allowedUsers: LarkAllowedUser[];
   allowedUserNames?: string[];
   allowedEmails: string[];
@@ -150,9 +170,11 @@ export interface SaveLarkConfigInput {
   traceLimit?: number | null;
   hideTraceOnComplete?: boolean;
   quietReply?: boolean;
+  mentionOnProgressCard?: boolean;
   queuedSteerMode?: LarkQueuedSteerMode;
   queuedSteerFallbackToInterrupt?: boolean;
   turnSync?: LarkTurnSyncConfigInput;
+  reactionConfirmation?: LarkReactionConfirmationConfigInput;
   allowedUsers?: LarkAllowedUser[];
   allowedUserNames?: string[];
   allowedEmails?: string[];
@@ -193,12 +215,16 @@ export interface PublicLarkConfig {
   hideTraceOnComplete: boolean;
   /** 静默模式：不展示 trace 卡片，最终回复由服务自动以文本消息发送到会话。 */
   quietReply: boolean;
+  /** 过程卡片（queued / running）是否 @ 提及用户：默认 false（仅终态或需确认卡片 @），开启后过程卡片也 @。 */
+  mentionOnProgressCard: boolean;
   /** 飞书排队卡片「引导（Steer）」按钮语义：`mid-turn` 优先不中断注入当前轮次，`interrupt` 打断并立即切换。 */
   queuedSteerMode: LarkQueuedSteerMode;
   /** 仅 `queuedSteerMode === 'mid-turn'` 生效：不支持或风控不一致时是否回退打断（默认 false，安全保持排队）。 */
   queuedSteerFallbackToInterrupt: boolean;
   /** 绑定飞书群全轮次实时同步策略（系统督办 / Web 对话 / 定时任务 / 整理维护）。 */
   turnSync: LarkTurnSyncConfig;
+  /** 飞书消息表情回应确认配置（`im.message.reaction.created_v1`）。 */
+  reactionConfirmation: LarkReactionConfirmationConfig;
   allowedUsers: LarkAllowedUser[];
   allowedUserNames?: string[];
   allowedEmails: string[];
@@ -224,7 +250,7 @@ export interface PublicLarkConfigCollection {
 export const defaultLarkPushIntervalMs = 1_000;
 /** 新建飞书机器人默认群主流消息全群共享；历史已落盘但缺省该字段的旧记录在 normalizeStoredConfig 仍保留 user 兼容。 */
 export const defaultLarkGroupSessionScope: StoredLarkConfig['groupSessionScope'] = 'chat';
-export { defaultLarkTraceLimit } from '@agent-dock/agent-dock-shared';
+export { defaultLarkMentionOnProgressCard, defaultLarkTraceLimit } from '@agent-dock/agent-dock-shared';
 export const defaultHighRiskPattern = String.raw`(?:^|[\s;&|])(?:sudo|rm|shred|dd|mkfs|diskutil|launchctl|kill|pkill|lark-?cli|larkcli|ssh|scp|rsync|osascript)\b|\bgit\s+(?:push|reset|clean|checkout)\b|\b(?:npm|pnpm|yarn)\s+(?:publish|unpublish)\b|\bcurl\b[^\n]*(?:-X|--request)\s*(?:POST|PUT|PATCH|DELETE)\b`;
 
 const normalizeNames = (value: unknown): string[] => {
@@ -283,9 +309,11 @@ function normalizeStoredConfig(parsed: Partial<StoredLarkConfig>): StoredLarkCon
     traceLimit,
     hideTraceOnComplete: parsed.hideTraceOnComplete !== false,
     quietReply: parsed.quietReply === true,
+    mentionOnProgressCard: parsed.mentionOnProgressCard === true,
     queuedSteerMode: parsed.queuedSteerMode === 'mid-turn' ? 'mid-turn' : 'interrupt',
     queuedSteerFallbackToInterrupt: parsed.queuedSteerMode === 'mid-turn' && parsed.queuedSteerFallbackToInterrupt === true,
     turnSync: normalizeLarkTurnSyncConfig(parsed.turnSync),
+    reactionConfirmation: normalizeLarkReactionConfirmationConfig(parsed.reactionConfirmation),
     allowedUsers: normalizeAllowedUsers(parsed.allowedUsers),
     allowedUserNames: normalizeNames(parsed.allowedUserNames),
     allowedEmails: normalizeEmails(parsed.allowedEmails),
@@ -360,9 +388,11 @@ export const publicLarkConfig = (config: StoredLarkConfig, activeAppIds: Readonl
   traceLimit: config.traceLimit ?? defaultLarkTraceLimit,
   hideTraceOnComplete: config.hideTraceOnComplete,
   quietReply: config.quietReply === true,
+  mentionOnProgressCard: config.mentionOnProgressCard === true,
   queuedSteerMode: config.queuedSteerMode === 'mid-turn' ? 'mid-turn' : 'interrupt',
   queuedSteerFallbackToInterrupt: config.queuedSteerMode === 'mid-turn' && config.queuedSteerFallbackToInterrupt === true,
   turnSync: normalizeLarkTurnSyncConfig(config.turnSync),
+  reactionConfirmation: normalizeLarkReactionConfirmationConfig(config.reactionConfirmation),
   allowedUsers: config.allowedUsers,
   allowedUserNames: config.allowedUserNames ?? [],
   allowedEmails: config.allowedEmails,
@@ -440,12 +470,17 @@ async function saveLarkConfigAttempt(repository: ConfigRepository | undefined, a
   const traceLimit = input.traceLimit === undefined ? current?.traceLimit ?? defaultLarkTraceLimit : input.traceLimit ?? defaultLarkTraceLimit;
   const hideTraceOnComplete = input.hideTraceOnComplete ?? current?.hideTraceOnComplete ?? true;
   const quietReply = input.quietReply ?? current?.quietReply ?? false;
+  const mentionOnProgressCard = input.mentionOnProgressCard ?? current?.mentionOnProgressCard ?? defaultLarkMentionOnProgressCard;
   const queuedSteerMode: LarkQueuedSteerMode = input.queuedSteerMode === 'mid-turn' || input.queuedSteerMode === 'interrupt'
     ? input.queuedSteerMode
     : (current?.queuedSteerMode ?? defaultLarkQueuedSteerMode);
   const queuedSteerFallbackToInterrupt = queuedSteerMode === 'mid-turn'
     && (input.queuedSteerFallbackToInterrupt ?? current?.queuedSteerFallbackToInterrupt ?? defaultLarkQueuedSteerFallbackToInterrupt);
   const turnSync = normalizeLarkTurnSyncConfig(input.turnSync, normalizeLarkTurnSyncConfig(current?.turnSync));
+  const reactionConfirmation = validateLarkReactionConfirmationConfigInput(
+    input.reactionConfirmation,
+    normalizeLarkReactionConfirmationConfig(current?.reactionConfirmation)
+  );
   const defaultModel = input.defaultModel === undefined ? current?.defaultModel : input.defaultModel.trim() || undefined;
   const defaultReasoningEffort = input.defaultReasoningEffort === undefined ? current?.defaultReasoningEffort : input.defaultReasoningEffort.trim() || undefined;
   const preInjectPrompt = input.preInjectPrompt === undefined ? current?.preInjectPrompt ?? '' : input.preInjectPrompt.trim();
@@ -493,9 +528,11 @@ async function saveLarkConfigAttempt(repository: ConfigRepository | undefined, a
     traceLimit,
     hideTraceOnComplete,
     quietReply,
+    mentionOnProgressCard,
     queuedSteerMode,
     queuedSteerFallbackToInterrupt,
     turnSync,
+    reactionConfirmation,
     allowedUsers,
     allowedUserNames,
     allowedEmails,

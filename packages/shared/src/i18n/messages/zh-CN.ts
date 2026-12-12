@@ -201,6 +201,7 @@ export const sharedZhCN = {
   'lark.ask.answeredTitleDefault': '✅ 询问已回答',
   'lark.ask.skippedTitleWithName': '⏭️ {title}（已跳过）',
   'lark.ask.skippedTitleDefault': '⏭️ 询问已跳过',
+  'lark.ask.resolvedTitleDefault': '问题确认',
   'lark.ask.skippedNotice': '已跳过此询问，未触发新的 Agent 执行轮次。',
   'lark.ask.skippedClosed': '已跳过并关闭 · {time}',
   'lark.ask.answeredSubtitle': '来源：{source}{actor}',
@@ -244,6 +245,13 @@ export const sharedZhCN = {
   'lark.confirm.error.chooseDecision': '请选择确认或取消',
   'lark.confirm.error.emptyComment': '请先输入补充意见后再提交',
   'lark.confirm.error.unsupported': '不支持的操作确认卡回调',
+
+  // Lark emoji reaction confirmation
+  'lark.reactionConfirm.defaultActor': '用户',
+  'lark.reactionConfirm.ack.confirm': '✅ {actor} 已确认（{emoji}）',
+  'lark.reactionConfirm.ack.reject': '❌ {actor} 已取消（{emoji}）',
+  'lark.reactionConfirm.prompt.confirm': '✅ {actor} 通过飞书表情（{emoji}）确认了机器人消息',
+  'lark.reactionConfirm.prompt.reject': '❌ {actor} 通过飞书表情（{emoji}）取消了机器人消息',
 
   // Lark Declarative plugin card
   'lark.declarative.tagFallback': '已响应',

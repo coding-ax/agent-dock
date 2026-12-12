@@ -1,3 +1,4 @@
+import type { Locale } from '@agent-dock/agent-dock-shared';
 import type { AgentModel, DockEvent } from './api';
 import { formatQuoteBlock } from './selection-quote';
 import { bi } from './i18n';
@@ -284,9 +285,73 @@ export function isHomeDirectory(path: string, homeDirectory?: string): boolean {
   return normalize(path) === normalize(homeDirectory);
 }
 
-export function workspaceLabel(path: string, homeDirectory?: string): string {
-  if (!path) return bi("工作目录", "Workspace");
-  return isHomeDirectory(path, homeDirectory) ? bi("主目录", "Home") : workspaceBasename(path);
+export function workspaceLabel(path: string, homeDirectory?: string, locale?: Locale): string {
+  if (!path) return bi("工作目录", "Workspace", locale);
+  return isHomeDirectory(path, homeDirectory) ? bi("主目录", "Home", locale) : workspaceBasename(path);
+}
+
+/**
+ * 「工作目录」面板的搜索：同时匹配可见展示名（主目录 / basename）、basename、完整路径，
+ * 以及将 homeDirectory 折算为 `~` 后的简写路径；大小写不敏感、按空白分词 AND 匹配，
+ * 与 filterAgentModels 保持一致，顺序沿用候选列表原序。
+ */
+export function filterWorkspaceOptions(
+  options: readonly string[],
+  query: string,
+  homeDirectory?: string,
+  locale?: Locale
+): string[] {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!terms.length) return [...options];
+  const normalizedHome = homeDirectory?.replace(/[\\/]+$/, '');
+  return options.filter(path => {
+    const label = workspaceLabel(path, homeDirectory, locale);
+    const basename = workspaceBasename(path);
+    const normalizedPath = path.replace(/[\\/]+$/, '') || '/';
+    let tildePath = '';
+    if (normalizedHome) {
+      if (normalizedPath === normalizedHome) {
+        tildePath = '~';
+      } else if (
+        normalizedPath.startsWith(`${normalizedHome}/`)
+        || normalizedPath.startsWith(`${normalizedHome}\\`)
+      ) {
+        tildePath = `~${normalizedPath.slice(normalizedHome.length)}`;
+      }
+    }
+    const haystack = `${label} ${basename} ${path}${tildePath ? ` ${tildePath}` : ''}`.toLowerCase();
+    return terms.every(term => haystack.includes(term));
+  });
+}
+
+/**
+ * 判断输入是否像显式路径（POSIX 绝对路径、`~` / `~/...`、Windows 盘符或 UNC 路径），
+ * 用于区分「粘贴/手打目录路径」与「筛选最近目录的裸关键词」，避免按 Enter 把裸关键词设成无效相对路径。
+ */
+export function isExplicitWorkspacePath(value: string): boolean {
+  const trimmed = value.trim();
+  if (!trimmed) return false;
+  return trimmed.startsWith('/')
+    || /^~(?:$|[\\/])/.test(trimmed)
+    || /^[A-Za-z]:[\\/]/.test(trimmed)
+    || /^\\\\[^\\]+\\/.test(trimmed);
+}
+
+/**
+ * 「工作目录」输入框按 Enter 时的落点决策：
+ * - 空输入：不改动当前目录；
+ * - 显式绝对路径 / 波浪线路径：直接应用输入值（兼容手打或粘贴新目录）；
+ * - 裸关键词：仅在筛选结果唯一命中时应用该候选目录，零命中或多命中时不误把关键词当相对路径写入。
+ */
+export function resolveWorkspaceEnterTarget(
+  draft: string,
+  filteredOptions: readonly string[]
+): string | undefined {
+  const trimmed = draft.trim();
+  if (!trimmed) return undefined;
+  if (isExplicitWorkspacePath(trimmed)) return trimmed;
+  if (filteredOptions.length === 1) return filteredOptions[0];
+  return undefined;
 }
 
 /**

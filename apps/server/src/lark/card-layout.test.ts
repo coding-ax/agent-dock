@@ -22,7 +22,9 @@ import {
   LARK_COMPACT_BODY_PADDING,
   LARK_COMPACT_BODY_VERTICAL_SPACING,
   LARK_COMPACT_FOOTER_ELEMENT_ID,
-  LARK_COMPACT_HEADER_PADDING
+  LARK_COMPACT_HEADER_PADDING,
+  LARK_COMPACT_STATUS_HEADER_ELEMENT_ID,
+  LARK_MODERN_HEADERLESS_BODY_PADDING
 } from './card-layout.js';
 import { confirmActionLarkAdapter } from './output-plugins/confirm-action-adapter.js';
 import { createDeclarativeLarkAdapter } from './output-plugins/declarative-adapter.js';
@@ -81,6 +83,37 @@ function assertCompactHeaderedCard(card: Record<string, any>, name: string, opti
     if (node.vertical_spacing !== undefined) assertValidSchema2Spacing(node.vertical_spacing, `${name}.node.vertical_spacing`);
     if (node.tag === 'button') {
       expect(node.size, `${name}: interactive button should use compact small size`).toBe('small');
+    }
+    if (node.element_id === 'task_source_badge') {
+      expect(node.margin, `${name}: source badge should not stack extra bottom margin`).toBe('0px');
+    }
+  });
+}
+
+function assertModernHeaderlessResolvedCard(
+  card: Record<string, any>,
+  name: string,
+  expected: { statusColor: string; statusTag: string }
+) {
+  expect(card.schema, `${name}: schema`).toBe('2.0');
+  expect(card.header, `${name}: resolved card must omit legacy colored banner header`).toBeUndefined();
+  expect(card.body, `${name}: body`).toBeDefined();
+  assertValidSchema2Padding(card.body.padding, `${name}.body.padding`);
+  expect(card.body.padding, `${name}: Trace-aligned headerless body padding`).toBe(LARK_MODERN_HEADERLESS_BODY_PADDING);
+  assertValidSchema2Spacing(card.body.vertical_spacing, `${name}.body.vertical_spacing`);
+  expect(card.body.vertical_spacing, `${name}: compact vertical_spacing`).toBe(LARK_COMPACT_BODY_VERTICAL_SPACING);
+
+  const statusRow = card.body.elements.find((el: any) => el?.element_id === LARK_COMPACT_STATUS_HEADER_ELEMENT_ID);
+  expect(statusRow, `${name}: inline status header row`).toBeDefined();
+  expect(statusRow.tag).toBe('column_set');
+  expect(statusRow.columns).toHaveLength(2);
+  expect(statusRow.columns[1].elements[0].content).toBe(`<text_tag color='${expected.statusColor}'>${expected.statusTag}</text_tag>`);
+
+  walkNodes(card.body, node => {
+    if (node.padding !== undefined) assertValidSchema2Padding(node.padding, `${name}.node.padding`);
+    if (node.vertical_spacing !== undefined) assertValidSchema2Spacing(node.vertical_spacing, `${name}.node.vertical_spacing`);
+    if (node.tag === 'button' || node.tag === 'form') {
+      throw new Error(`${name}: resolved card must not contain interactive ${node.tag}`);
     }
     if (node.element_id === 'task_source_badge') {
       expect(node.margin, `${name}: source badge should not stack extra bottom margin`).toBe('0px');
@@ -199,14 +232,11 @@ describe('Feishu Schema 2.0 compact card layout & anti-padding-bloat invariants'
   };
 
   it('enforces compact header/body padding, tight vertical spacing, small buttons, and no redundant subtitles across all Schema 2.0 card families', () => {
-    const cards: Array<[string, Record<string, any>]> = [
+    const headeredCards: Array<[string, Record<string, any>]> = [
       ['ask-pending-single', buildLarkAskUserQuestionCard({ cardId: 'a1', spec: askSpecSingle, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' })],
       ['ask-pending-multi', buildLarkAskUserQuestionCard({ cardId: 'a2', spec: askSpecMulti, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' })],
       ['ask-fallback', buildLarkAskUserQuestionFallbackCard({ cardId: 'a3', spec: askSpecSingle, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' })],
-      ['ask-answered', buildLarkAskUserQuestionAnsweredCard({ payload: askAnsweredPayload, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' })],
-      ['ask-answered-fallback', buildLarkAskUserQuestionAnsweredFallbackCard({ payload: askAnsweredPayload, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' })],
       ['confirm-pending', confirmActionLarkAdapter.buildCard({ cardId: 'c1', plugin: confirmPlugin, spec: confirmSpec, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' })],
-      ['confirm-answered', confirmActionLarkAdapter.buildAnsweredCard!({ plugin: confirmPlugin, payload: confirmPayload, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' })],
       ['declarative-pending', declAdapter.buildCard({ cardId: 'd1', plugin: declPlugin, spec: declSpec, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' })],
       ['declarative-answered', declAdapter.buildAnsweredCard!({ plugin: declPlugin, payload: declPayload, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' })],
       ['recovery-confirm', buildTaskRecoveryConfirmCard({ record: recoveryRecord, cardId: 'r1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' })],
@@ -214,8 +244,37 @@ describe('Feishu Schema 2.0 compact card layout & anti-padding-bloat invariants'
       ['choice-card', buildChoiceCard({ title: '选择路由', markdown: '发到哪？', sourceBadge: { label: '🕊️ 飞书表情', color: 'turquoise' }, buttons: [{ action: 'route', label: '主会话', style: 'primary' }] })]
     ];
 
-    for (const [name, card] of cards) {
+    for (const [name, card] of headeredCards) {
       assertCompactHeaderedCard(card, name);
+    }
+
+    const askSkippedPayload: AskUserQuestionAnswerPayload = {
+      version: 1,
+      questionId: 'ask_metis',
+      title: 'Metis 直播数据接入（#3129535）下一步怎么定？',
+      status: 'skipped',
+      skipped: true,
+      source: 'web',
+      answeredAt: '2026-12-01T06:54:00.000Z',
+      answers: []
+    };
+    const confirmCancelPayload: ConfirmActionInteractionPayload = {
+      ...confirmPayload,
+      decision: 'cancel',
+      decisionLabel: '取消'
+    };
+
+    const resolvedHeaderlessCards: Array<[string, Record<string, any>, { statusColor: string; statusTag: string }]> = [
+      ['ask-answered', buildLarkAskUserQuestionAnsweredCard({ payload: askAnsweredPayload, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' }), { statusColor: 'green', statusTag: '已回答' }],
+      ['ask-answered-fallback', buildLarkAskUserQuestionAnsweredFallbackCard({ payload: askAnsweredPayload, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' }), { statusColor: 'green', statusTag: '已回答' }],
+      ['ask-skipped', buildLarkAskUserQuestionAnsweredCard({ payload: askSkippedPayload, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' }), { statusColor: 'neutral', statusTag: '已跳过' }],
+      ['ask-skipped-fallback', buildLarkAskUserQuestionAnsweredFallbackCard({ payload: askSkippedPayload, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' }), { statusColor: 'neutral', statusTag: '已跳过' }],
+      ['confirm-confirmed', confirmActionLarkAdapter.buildAnsweredCard!({ plugin: confirmPlugin, payload: confirmPayload, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' }), { statusColor: 'green', statusTag: '已确认执行' }],
+      ['confirm-cancelled', confirmActionLarkAdapter.buildAnsweredCard!({ plugin: confirmPlugin, payload: confirmCancelPayload, sessionId: 'ses_1', webBaseUrl: 'http://127.0.0.1:4310', locale: 'zh-CN' }), { statusColor: 'neutral', statusTag: '已取消操作' }]
+    ];
+
+    for (const [name, card, expected] of resolvedHeaderlessCards) {
+      assertModernHeaderlessResolvedCard(card, name, expected);
     }
 
     const choiceResolved = buildChoiceResolvedCard({ text: '已处理', sourceBadge: { label: '🕊️ 飞书表情', color: 'turquoise' } }) as any;
@@ -236,7 +295,7 @@ describe('Feishu Schema 2.0 compact card layout & anti-padding-bloat invariants'
     assertCompactHeaderedCard(webhookCard, 'lark-webhook');
   });
 
-  it('merges answered-card sync timestamp and web session link into a single compact column_set footer row and keeps running-tasks insertion ordered', () => {
+  it('uses headerless inline status row, restrained divider, and merged single-row footer on answered and skipped cards while preserving running-tasks insertion order', () => {
     const answered = buildLarkAskUserQuestionAnsweredCard({
       payload: askAnsweredPayload,
       sessionId: 'ses_35d0ac9a',
@@ -244,20 +303,46 @@ describe('Feishu Schema 2.0 compact card layout & anti-padding-bloat invariants'
       locale: 'zh-CN'
     }) as any;
 
-    // 仅包含 3 个顶层元素：来源徽标 + 问答正文 + 单行合并页脚（不再拆出两个纵向堆叠的页脚 markdown）
-    expect(answered.body.elements).toHaveLength(3);
+    // 无顶栏彩色横幅，顶层元素为：来源徽标 + 内联标题状态行 + 细分割线 + 问答正文 + 单行合并页脚
+    expect(answered.header).toBeUndefined();
+    expect(answered.body.padding).toBe(LARK_MODERN_HEADERLESS_BODY_PADDING);
+    expect(answered.body.elements).toHaveLength(5);
     expect(answered.body.elements[0].element_id).toBe('task_source_badge');
-    expect(answered.body.elements[1].tag).toBe('markdown');
-    expect(answered.body.elements[1].content).toContain("<font color='grey'>问题：</font>");
-    expect(answered.body.elements[1].content).toContain('**回答：** 已回复 单纯关个卡');
+    expect(answered.body.elements[1].element_id).toBe(LARK_COMPACT_STATUS_HEADER_ELEMENT_ID);
+    expect(answered.body.elements[1].columns[0].elements[0].content).toBe('**Metis 直播数据接入（#3129535）下一步怎么定？**');
+    expect(answered.body.elements[1].columns[1].elements[0].content).toBe("<text_tag color='green'>已回答</text_tag>");
+    expect(answered.body.elements[2]).toEqual({ tag: 'hr', margin: '4px 0px' });
+    expect(answered.body.elements[3].tag).toBe('markdown');
+    expect(answered.body.elements[3].content).toContain("<font color='grey'>问题：</font>");
+    expect(answered.body.elements[3].content).toContain('**回答：** 已回复 单纯关个卡');
 
-    const footer = answered.body.elements[2];
+    const footer = answered.body.elements[4];
     expect(footer.tag).toBe('column_set');
     expect(footer.element_id).toBe(LARK_COMPACT_FOOTER_ELEMENT_ID);
     expect(footer.margin).toBe('4px 0px 0px 0px');
     expect(footer.columns).toHaveLength(2);
     expect(footer.columns[0].elements[0].content).toContain('已同步至 AgentDock 会话并继续执行');
     expect(footer.columns[1].elements[0].content).toContain('/sessions/ses_35d0ac9a');
+
+    // 已跳过态：无顶栏、无多余分割线、无重复「已跳过」标签，仅 4 个紧凑元素
+    const skipped = buildLarkAskUserQuestionAnsweredCard({
+      payload: {
+        ...askAnsweredPayload,
+        status: 'skipped',
+        skipped: true,
+        answers: []
+      },
+      sessionId: 'ses_35d0ac9a',
+      webBaseUrl: 'http://127.0.0.1:4310',
+      locale: 'zh-CN'
+    }) as any;
+    expect(skipped.header).toBeUndefined();
+    expect(skipped.body.elements).toHaveLength(4);
+    expect(skipped.body.elements[1].element_id).toBe(LARK_COMPACT_STATUS_HEADER_ELEMENT_ID);
+    expect(skipped.body.elements[1].columns[1].elements[0].content).toBe("<text_tag color='neutral'>已跳过</text_tag>");
+    expect(skipped.body.elements[2].tag).toBe('markdown');
+    expect(skipped.body.elements[2].content).not.toContain('<text_tag');
+    expect(skipped.body.elements[2].content).toContain('已跳过此询问');
 
     // 无 webBaseUrl 时退化为单条 x-small markdown，不产生空分栏
     const answeredNoUrl = buildLarkAskUserQuestionAnsweredCard({

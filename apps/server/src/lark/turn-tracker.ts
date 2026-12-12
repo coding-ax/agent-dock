@@ -1,5 +1,7 @@
 import { normalizeOutputPluginId } from '@agent-dock/agent-dock-shared';
 
+export const larkSyncCardChannel = (appId: string) => `lark-sync-card:${appId}`;
+
 export interface LarkGroupSendRecord {
   sessionId: string;
   appId: string;
@@ -16,6 +18,22 @@ export interface LarkGroupSendRecord {
   inThread?: boolean;
   threadId?: string;
   rootId?: string;
+}
+
+export interface LarkTrackedBotMessage {
+  messageId: string;
+  appId: string;
+  sessionId: string;
+  chatId: string;
+  chatType?: string;
+  threadId?: string;
+  rootId?: string;
+  replyToMessageId?: string;
+  replyInThread?: boolean;
+  kind?: 'task_card' | 'sync_card' | 'quiet_reply' | 'group_send' | 'sync_text';
+  /** 是否已完成并允许通过表情回应确认（运行中过程卡为 false）。 */
+  confirmable?: boolean;
+  recordedAt: number;
 }
 
 export interface LarkGroupSendScope {
@@ -123,6 +141,7 @@ export class LarkTurnTracker {
   private readonly pendingDispatches = new Map<string, Set<Promise<void>>>();
   private readonly activeLarkSendSessions = new Map<string, number>();
   private readonly outboundMessageIds = new Set<string>();
+  private readonly botMessages = new Map<string, LarkTrackedBotMessage>();
   private readonly groupSendsBySession = new Map<string, LarkGroupSendRecord[]>();
   private readonly groupSendListeners = new Set<(record: LarkGroupSendRecord) => void>();
   private readonly inFlightPluginCards = new Set<string>();
@@ -244,8 +263,50 @@ export class LarkTurnTracker {
     return Boolean(trimmed && this.outboundMessageIds.has(trimmed));
   }
 
+  trackBotMessage(input: Omit<LarkTrackedBotMessage, 'recordedAt'> & { recordedAt?: number }): void {
+    const messageId = input.messageId?.trim();
+    const appId = input.appId?.trim();
+    const sessionId = input.sessionId?.trim();
+    const chatId = input.chatId?.trim();
+    if (!messageId || !appId || !sessionId || !chatId) return;
+    this.markOutboundMessage(messageId);
+    if (this.botMessages.has(messageId)) {
+      this.botMessages.delete(messageId);
+    }
+    this.botMessages.set(messageId, {
+      ...input,
+      messageId,
+      appId,
+      sessionId,
+      chatId,
+      recordedAt: input.recordedAt ?? Date.now()
+    });
+    if (this.botMessages.size > MAX_OUTBOUND_MESSAGES) {
+      const oldest = this.botMessages.keys().next().value;
+      if (oldest) this.botMessages.delete(oldest);
+    }
+  }
+
+  getBotMessage(messageId: string | undefined): LarkTrackedBotMessage | undefined {
+    const trimmed = messageId?.trim();
+    return trimmed ? this.botMessages.get(trimmed) : undefined;
+  }
+
   recordGroupSend(record: LarkGroupSendRecord): void {
     this.markOutboundMessage(record.messageId);
+    this.trackBotMessage({
+      messageId: record.messageId,
+      appId: record.appId,
+      sessionId: record.sessionId,
+      chatId: record.chatId,
+      ...(record.threadId ? { threadId: record.threadId } : {}),
+      ...(record.rootId ? { rootId: record.rootId } : {}),
+      ...(record.replyTo ? { replyToMessageId: record.replyTo } : {}),
+      ...(record.inThread ? { replyInThread: true } : {}),
+      kind: 'group_send',
+      confirmable: true,
+      recordedAt: record.timestamp
+    });
     let list = this.groupSendsBySession.get(record.sessionId);
     if (!list) {
       list = [];
@@ -369,6 +430,7 @@ export class LarkTurnTracker {
     this.pendingDispatches.clear();
     this.activeLarkSendSessions.clear();
     this.outboundMessageIds.clear();
+    this.botMessages.clear();
     this.groupSendsBySession.clear();
     this.groupSendListeners.clear();
     this.inFlightPluginCards.clear();

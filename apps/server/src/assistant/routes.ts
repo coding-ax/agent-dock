@@ -8,6 +8,7 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import { z } from 'zod';
 import type { AssistantService } from './service.js';
+import type { ClosureSupersessionInput } from './supersession.js';
 import type { DraftRecord, TaskCheck } from './types.js';
 import { registerLifecycleRoutes } from './lifecycle-routes.js';
 import { CodexPetPackageError } from './codex-pet-package.js';
@@ -41,7 +42,8 @@ const answerTaskBodySchema = z.object({
 
 type TaskBody = {
   title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number;
-  agentId?: string; cwd?: string; model?: string; reasoningEffort?: string; plan?: boolean;
+  profileId?: string;
+  agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string; plan?: boolean;
 };
 
 const bad = (message: string) => new RuntimeError('INVALID_ASSISTANT_INPUT', message, 400);
@@ -119,6 +121,16 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
     lifecycle: await assistant.lifecycle.light()
   }));
 
+  // 侧边任务模型路由策略（Issue #69）：GET 附带实时注入预览与健康告警，PUT/DELETE 立即触发下一轮热注入。
+  app.get('/api/assistant/routing-policy', async () => assistant.getRoutingPolicy());
+  app.put('/api/assistant/routing-policy', async request => assistant.saveRoutingPolicy(request.body));
+  app.delete('/api/assistant/routing-policy', async () => assistant.resetRoutingPolicy());
+
+  // 侧边任务默认目录与目录路由策略（Issue #74）：解耦主会话 cwd，GET 附带有效默认目录、预览与目录健康告警，PUT/DELETE 热生效。
+  app.get('/api/assistant/cwd-policy', async () => assistant.getCwdPolicy());
+  app.put('/api/assistant/cwd-policy', async request => assistant.saveCwdPolicy(request.body));
+  app.delete('/api/assistant/cwd-policy', async () => assistant.resetCwdPolicy());
+
   // 主会话形象：内置小猫 + Codex Pets ZIP 导入。素材存本地目录，DB 只存选中 id。
   app.get('/api/assistant/companion/pets', async () => assistant.listCompanionPets());
 
@@ -174,10 +186,33 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
     const task = assistant.getTask(request.params.id);
     if (!task) return reply.code(404).send({ error: { code: 'TASK_NOT_FOUND', message: '事项不存在' } });
     const pendingInteraction = await assistant.getPendingTaskInteraction(task.id).catch(() => undefined);
+    const successor = task.supersededBy?.kind === 'task' && task.supersededBy.id
+      ? assistant.getTask(task.supersededBy.id)
+      : undefined;
     return {
       task,
       reviews: assistant.listReviews(task.id),
-      ...(pendingInteraction ? { pendingInteraction } : {})
+      ...(pendingInteraction ? { pendingInteraction } : {}),
+      ...(successor ? {
+        supersededByTask: {
+          id: successor.id,
+          title: successor.title,
+          ...(successor.stageTitle ? { stageTitle: successor.stageTitle } : {}),
+          state: successor.state,
+          ...(successor.sessionId ? { sessionId: successor.sessionId } : {})
+        }
+      } : {})
+    };
+  });
+
+  app.patch<{ Params: { id: string }; Body: { title?: string; stageTitle?: string | null; from?: string } }>('/api/assistant/tasks/:id', async request => {
+    assertMain(assistant, request.body?.from);
+    const body = request.body ?? {};
+    return {
+      task: assistant.updateTask(request.params.id, {
+        ...(body.title !== undefined ? { title: body.title } : {}),
+        ...(body.stageTitle !== undefined ? { stageTitle: body.stageTitle } : {})
+      })
     };
   });
 
@@ -194,12 +229,23 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
       ...(body.notes?.trim() ? { notes: body.notes.trim() } : {}),
       doneWhen,
       ...(body.expectMinutes === undefined ? {} : { expectMinutes: body.expectMinutes }),
+      ...(body.profileId?.trim() ? { profileId: body.profileId.trim() } : {}),
       ...(body.agentId?.trim() ? { agentId: body.agentId.trim() } : {}),
       ...(body.cwd?.trim() ? { cwd: body.cwd.trim() } : {}),
+      ...(body.inheritCwd === true ? { inheritCwd: true } : {}),
       ...(body.model?.trim() ? { model: body.model.trim() } : {}),
       ...(body.reasoningEffort?.trim() ? { reasoningEffort: body.reasoningEffort.trim() } : {})
     };
-    return body.plan === true ? { task: assistant.planTask(input) } : { task: await assistant.startTask(input) };
+    if (body.plan === true) {
+      const task = assistant.planTask(input);
+      const mismatch = task.cwd
+        ? await assistant.inspectTaskCwdMismatch({ title: task.title, notes: task.notes, cwd: task.cwd })
+        : undefined;
+      return { task, ...(mismatch ? { warnings: [mismatch] } : {}) };
+    }
+    const task = await assistant.startTask(input);
+    const mismatch = await assistant.inspectTaskCwdMismatch({ title: task.title, notes: task.notes, cwd: task.cwd });
+    return { task, ...(mismatch ? { warnings: [mismatch] } : {}) };
   });
 
   app.post<{ Body: { sessionId?: string; title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number; from?: string } }>('/api/assistant/tasks/adopt', async request => {
@@ -230,34 +276,49 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
     return await assistant.releaseTask(request.params.id);
   });
 
-  app.post<{ Params: { id: string }; Body: { from?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string } }>('/api/assistant/tasks/:id/start', async request => {
+  app.post<{ Params: { id: string }; Body: { from?: string; profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string } }>('/api/assistant/tasks/:id/start', async request => {
     assertMain(assistant, request.body?.from);
     await assistant.lifecycle.assertNoSystemRound(request.body?.from, '让计划卡开工');
     const body = request.body ?? {};
-    return { task: await assistant.startPlannedTask(request.params.id, {
+    const task = await assistant.startPlannedTask(request.params.id, {
+      ...(body.profileId?.trim() ? { profileId: body.profileId.trim() } : {}),
       ...(body.agentId?.trim() ? { agentId: body.agentId.trim() } : {}),
       ...(body.cwd?.trim() ? { cwd: body.cwd.trim() } : {}),
+      ...(body.inheritCwd === true ? { inheritCwd: true } : {}),
       ...(body.model?.trim() ? { model: body.model.trim() } : {}),
       ...(body.reasoningEffort?.trim() ? { reasoningEffort: body.reasoningEffort.trim() } : {})
-    }) };
+    });
+    const mismatch = await assistant.inspectTaskCwdMismatch({ title: task.title, notes: task.notes, cwd: task.cwd });
+    return { task, ...(mismatch ? { warnings: [mismatch] } : {}) };
   });
 
-  app.post<{ Params: { id: string }; Body: { verdict?: string; checks?: TaskCheck[]; note?: string; from?: string } }>('/api/assistant/tasks/:id/review', async request => {
+  app.post<{ Params: { id: string }; Body: { verdict?: string; checks?: TaskCheck[]; note?: string; from?: string } & ClosureSupersessionInput }>('/api/assistant/tasks/:id/review', async request => {
     assertMain(assistant, request.body?.from);
     const verdict = request.body?.verdict;
     if (verdict !== 'accepted' && verdict !== 'rework' && verdict !== 'needs_user' && verdict !== 'cancelled') {
       throw bad('verdict 必须是 accepted / rework / needs_user / cancelled');
     }
-    return { task: await assistant.reviewTask(request.params.id, verdict, request.body?.checks ?? [], request.body?.note) };
+    const closure: ClosureSupersessionInput = {
+      ...(request.body?.supersededBy !== undefined ? { supersededBy: request.body.supersededBy } : {}),
+      ...(request.body?.supersededByTaskId !== undefined ? { supersededByTaskId: request.body.supersededByTaskId } : {}),
+      ...(request.body?.externalRef !== undefined ? { externalRef: request.body.externalRef } : {})
+    };
+    return { task: await assistant.reviewTask(request.params.id, verdict, request.body?.checks ?? [], request.body?.note, closure) };
   });
 
-  app.post<{ Params: { id: string }; Body: { text?: string; mode?: string; from?: string } }>('/api/assistant/tasks/:id/append', async request => {
+  app.post<{ Params: { id: string }; Body: { text?: string; mode?: string; stageTitle?: string | null; stage?: string | null; from?: string } }>('/api/assistant/tasks/:id/append', async request => {
     assertMain(assistant, request.body?.from);
     const text = request.body?.text?.trim();
     if (!text) throw bad('text 必填');
     const mode = request.body?.mode ?? 'queue';
     if (mode !== 'queue' && mode !== 'interrupt') throw bad('mode 必须是 queue / interrupt');
-    return { task: await assistant.appendTask(request.params.id, text, mode) };
+    const stageTitle = request.body?.stageTitle !== undefined ? request.body.stageTitle : request.body?.stage;
+    return {
+      task: await assistant.appendTask(request.params.id, text, mode, {
+        ...(stageTitle !== undefined ? { stageTitle } : {}),
+        ...(request.body?.from ? { from: request.body.from } : {})
+      })
+    };
   });
 
   app.post<{ Params: { id: string }; Body: unknown }>('/api/assistant/tasks/:id/answer', async (request, reply) => {
@@ -309,9 +370,14 @@ export function registerAssistantRoutes(app: FastifyInstance, assistant: Assista
     });
   });
 
-  app.post<{ Params: { id: string }; Body: { reason?: string; from?: string } }>('/api/assistant/tasks/:id/cancel', async request => {
+  app.post<{ Params: { id: string }; Body: { reason?: string; from?: string } & ClosureSupersessionInput }>('/api/assistant/tasks/:id/cancel', async request => {
     assertMain(assistant, request.body?.from);
-    return { task: await assistant.cancelTask(request.params.id, request.body?.reason) };
+    const closure: ClosureSupersessionInput = {
+      ...(request.body?.supersededBy !== undefined ? { supersededBy: request.body.supersededBy } : {}),
+      ...(request.body?.supersededByTaskId !== undefined ? { supersededByTaskId: request.body.supersededByTaskId } : {}),
+      ...(request.body?.externalRef !== undefined ? { externalRef: request.body.externalRef } : {})
+    };
+    return { task: await assistant.cancelTask(request.params.id, request.body?.reason, closure) };
   });
 
   app.post<{ Body: { from?: string; kind?: string; text?: string; evidence?: string } }>('/api/assistant/report', async request => {

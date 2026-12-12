@@ -14,6 +14,8 @@ import {
   buildLarkCompactCardBody,
   buildLarkCompactCardHeader,
   buildLarkCompactFooterElements,
+  buildLarkCompactStatusHeaderRow,
+  buildLarkModernHeaderlessCardBody,
   LARK_COMPACT_FORM_VERTICAL_SPACING,
   LARK_COMPACT_INLINE_FORM_VERTICAL_SPACING,
   type LarkCompactHeaderTag
@@ -587,23 +589,35 @@ function formatAnsweredTimestamp(iso: string): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
+function resolveAnsweredCardMeta(
+  payload: AskUserQuestionAnswerPayload,
+  locale: Locale,
+  previewBanner?: string
+): { skipped: boolean; title: string; statusTag: string; statusColor: string; summary: string } {
+  const skipped = isAskUserQuestionSkipped(payload);
+  const responder = payload.responderName?.trim() || payload.answeredBy?.trim();
+  const sourceLabel = formatInteractionSourceBadge(payload.source, locale, { responderName: responder, variant: 'lark' });
+  const baseTitle = payload.title?.trim() || tShared(locale, 'lark.ask.resolvedTitleDefault');
+  const title = truncatePlain(previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle, 80);
+  const statusTag = tShared(locale, skipped ? 'lark.ask.headerTagSkipped' : 'lark.ask.headerTagAnswered');
+  const statusColor = skipped ? 'neutral' : 'green';
+  const summary = truncatePlain(
+    locale === 'en-US'
+      ? `${statusTag} · ${title} (${sourceLabel})`
+      : `${statusTag} · ${title}（${sourceLabel}）`,
+    110
+  );
+  return { skipped, title, statusTag, statusColor, summary };
+}
+
 function renderLarkAskUserQuestionAnsweredCard(
   input: BuildLarkAskAnsweredCardInput,
   limits: { maxPromptLen: number; maxOtherLen: number }
 ): Record<string, unknown> {
   const { payload, sessionId, webBaseUrl, previewBanner } = input;
   const locale = input.locale ?? getActiveServerLocale();
-  const skipped = isAskUserQuestionSkipped(payload);
   const responder = payload.responderName?.trim() || payload.answeredBy?.trim();
-  const sourceLabel = formatInteractionSourceBadge(payload.source, locale, { responderName: responder, variant: 'lark' });
-  const baseTitle = skipped
-    ? (payload.title?.trim()
-        ? tShared(locale, 'lark.ask.skippedTitleWithName', { title: payload.title.trim() })
-        : tShared(locale, 'lark.ask.skippedTitleDefault'))
-    : (payload.title?.trim()
-        ? tShared(locale, 'lark.ask.answeredTitleWithName', { title: payload.title.trim() })
-        : tShared(locale, 'lark.ask.answeredTitleDefault'));
-  const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
+  const { skipped, title, statusTag, statusColor, summary } = resolveAnsweredCardMeta(payload, locale, previewBanner);
 
   const elements: Array<Record<string, unknown>> = [];
   const answerBadgeEl = buildLarkSourceBadgeElement(
@@ -617,10 +631,17 @@ function renderLarkAskUserQuestionAnsweredCard(
   const mentionEl = buildLarkMentionElement(input.mentionOpenId, { margin: '0px' });
   if (mentionEl) elements.push(mentionEl);
 
+  elements.push(buildLarkCompactStatusHeaderRow({
+    title,
+    statusTag,
+    statusColor,
+    margin: '2px 0px 0px 0px'
+  }));
+
   if (skipped) {
     elements.push({
       tag: 'markdown',
-      content: `<text_tag color='neutral'>${tShared(locale, 'lark.ask.headerTagSkipped')}</text_tag>  <font color='grey'>${tShared(locale, 'lark.ask.skippedNotice')}</font>`,
+      content: `<font color='grey'>${tShared(locale, 'lark.ask.skippedNotice')}</font>`,
       text_size: 'notation',
       margin: '2px 0px 0px 0px'
     });
@@ -628,6 +649,10 @@ function renderLarkAskUserQuestionAnsweredCard(
     const multiQuestion = payload.answers.length > 1;
     const colon = locale === 'en-US' ? ':' : '：';
     const answerLabel = tShared(locale, 'lark.ask.answerLabel');
+
+    if (payload.answers.length > 0) {
+      elements.push({ tag: 'hr', margin: '4px 0px' });
+    }
 
     payload.answers.forEach((item, index) => {
       if (index > 0) elements.push({ tag: 'hr', margin: '4px 0px' });
@@ -657,7 +682,7 @@ function renderLarkAskUserQuestionAnsweredCard(
         tag: 'markdown',
         content: lines.join('\n'),
         text_size: 'normal_v2',
-        margin: index === 0 ? '2px 0px 0px 0px' : '0px'
+        margin: '0px'
       });
     });
   }
@@ -674,22 +699,14 @@ function renderLarkAskUserQuestionAnsweredCard(
     config: {
       update_multi: true,
       width_mode: 'default',
-      summary: { content: truncatePlain(locale === 'en-US' ? `${title} (${sourceLabel})` : `${title}（${sourceLabel}）`, 110) }
+      summary: { content: summary }
     },
-    header: buildLarkCompactCardHeader({
-      template: skipped ? 'grey' : 'green',
-      title: truncatePlain(title, 60),
-      tags: [{
-        content: tShared(locale, skipped ? 'lark.ask.headerTagSkipped' : 'lark.ask.headerTagAnswered'),
-        color: skipped ? 'neutral' : 'green'
-      }]
-    }),
-    body: buildLarkCompactCardBody(elements)
+    body: buildLarkModernHeaderlessCardBody(elements)
   };
 }
 
 /**
- * 构建飞书「✅ 已回答」锁定回显卡片（展示原问题、所选答案/自定义输入、来源与作答人，移除全部交互控件）。
+ * 构建飞书「已回答 / 已跳过」现代无顶栏锁定回显卡片（展示原问题、所选答案/自定义输入、来源与作答人，移除全部交互控件与陈旧彩色大横幅）。
  * 内置与提问卡一致的 24KB 体积护栏，避免超长自定义补充文本（`otherText`）触发飞书 Schema 拒收。
  */
 export function buildLarkAskUserQuestionAnsweredCard(input: BuildLarkAskAnsweredCardInput): Record<string, unknown> {
@@ -710,23 +727,14 @@ export function buildLarkAskUserQuestionAnsweredCard(input: BuildLarkAskAnswered
 }
 
 /**
- * 极简「✅ 已回答」锁定兜底卡：当完整回显卡因特殊字符/体积触发飞书 `230099`/`230028` 时使用，
+ * 极简「已回答 / 已跳过」现代无顶栏锁定兜底卡：当完整回显卡因特殊字符/体积触发飞书 `230099`/`230028` 时使用，
  * 保证原表单卡片依然能够可靠切入已提交只读锁定态。
  */
 export function buildLarkAskUserQuestionAnsweredFallbackCard(input: BuildLarkAskAnsweredCardInput): Record<string, unknown> {
   const { payload, sessionId, webBaseUrl, previewBanner } = input;
   const locale = input.locale ?? getActiveServerLocale();
-  const skipped = isAskUserQuestionSkipped(payload);
   const responder = payload.responderName?.trim() || payload.answeredBy?.trim();
-  const sourceLabel = formatInteractionSourceBadge(payload.source, locale, { responderName: responder, variant: 'lark' });
-  const baseTitle = skipped
-    ? (payload.title?.trim()
-        ? tShared(locale, 'lark.ask.skippedTitleWithName', { title: payload.title.trim() })
-        : tShared(locale, 'lark.ask.skippedTitleDefault'))
-    : (payload.title?.trim()
-        ? tShared(locale, 'lark.ask.answeredTitleWithName', { title: payload.title.trim() })
-        : tShared(locale, 'lark.ask.answeredTitleDefault'));
-  const title = previewBanner ? `${previewBanner} ${baseTitle}` : baseTitle;
+  const { skipped, title, statusTag, statusColor, summary } = resolveAnsweredCardMeta(payload, locale, previewBanner);
   const colon = locale === 'en-US' ? ': ' : '：';
 
   const elements: Array<Record<string, unknown>> = [];
@@ -741,10 +749,17 @@ export function buildLarkAskUserQuestionAnsweredFallbackCard(input: BuildLarkAsk
   const mentionEl = buildLarkMentionElement(input.mentionOpenId, { margin: '0px' });
   if (mentionEl) elements.push(mentionEl);
 
+  elements.push(buildLarkCompactStatusHeaderRow({
+    title,
+    statusTag,
+    statusColor,
+    margin: '2px 0px 0px 0px'
+  }));
+
   if (skipped) {
     elements.push({
       tag: 'markdown',
-      content: `<text_tag color='neutral'>${tShared(locale, 'lark.ask.headerTagSkipped')}</text_tag>  <font color='grey'>${tShared(locale, 'lark.ask.skippedNotice')}</font>`,
+      content: `<font color='grey'>${tShared(locale, 'lark.ask.skippedNotice')}</font>`,
       text_size: 'notation',
       margin: '2px 0px 0px 0px'
     });
@@ -754,15 +769,18 @@ export function buildLarkAskUserQuestionAnsweredFallbackCard(input: BuildLarkAsk
       const otherPart = item.otherText?.trim() ? truncatePlain(item.otherText, 80) : '';
       const joined = [labelPart, otherPart].filter(Boolean).join(' · ') || tShared(locale, 'lark.ask.unanswered');
       const prefix = payload.answers.length > 1 ? `Q${idx + 1}` : tShared(locale, 'lark.ask.questionLabel');
-      return `${prefix}${colon}${escapeLarkInlineMd(joined)}`;
+      return `<font color='grey'>${prefix}${colon}</font>${escapeLarkInlineMd(joined)}`;
     });
 
-    elements.push({
-      tag: 'markdown',
-      content: lines.join('\n').slice(0, 3_000),
-      text_size: 'normal_v2',
-      margin: '2px 0px 0px 0px'
-    });
+    if (lines.length > 0) {
+      elements.push({ tag: 'hr', margin: '4px 0px' });
+      elements.push({
+        tag: 'markdown',
+        content: lines.join('\n').slice(0, 3_000),
+        text_size: 'normal_v2',
+        margin: '0px'
+      });
+    }
   }
   elements.push(...buildLarkCompactFooterElements({
     locale,
@@ -776,17 +794,9 @@ export function buildLarkAskUserQuestionAnsweredFallbackCard(input: BuildLarkAsk
     config: {
       update_multi: true,
       width_mode: 'default',
-      summary: { content: truncatePlain(locale === 'en-US' ? `${title} (${sourceLabel})` : `${title}（${sourceLabel}）`, 110) }
+      summary: { content: summary }
     },
-    header: buildLarkCompactCardHeader({
-      template: skipped ? 'grey' : 'green',
-      title: truncatePlain(title, 60),
-      tags: [{
-        content: tShared(locale, skipped ? 'lark.ask.headerTagSkipped' : 'lark.ask.headerTagAnswered'),
-        color: skipped ? 'neutral' : 'green'
-      }]
-    }),
-    body: buildLarkCompactCardBody(elements)
+    body: buildLarkModernHeaderlessCardBody(elements)
   };
 }
 

@@ -151,6 +151,250 @@ export function describeCron(cron: string): string {
   return `cron ${cron}`;
 }
 
+export interface NaturalCronDescription {
+  summary: string;
+  raw: string;
+  translated: boolean;
+}
+
+const CRON_ALIASES: Record<string, string> = {
+  '@yearly': '0 0 1 1 *',
+  '@annually': '0 0 1 1 *',
+  '@monthly': '0 0 1 * *',
+  '@weekly': '0 0 * * 0',
+  '@daily': '0 0 * * *',
+  '@midnight': '0 0 * * *',
+  '@hourly': '0 * * * *'
+};
+
+const EN_MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'] as const;
+
+function parseIntList(raw: string, min: number, max: number): number[] | undefined {
+  const parts = raw.split(',');
+  if (!parts.length) return undefined;
+  const values: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,2}$/.test(part)) return undefined;
+    const num = Number(part);
+    if (num < min || num > max) return undefined;
+    values.push(num);
+  }
+  return [...new Set(values)];
+}
+
+function formatDayOfWeekScope(dow: string): { text: string; isDaily: boolean } | undefined {
+  if (dow === '*') return { text: bi('每天', 'Daily'), isDaily: true };
+  if (dow === '1-5') return { text: bi('工作日', 'Weekdays'), isDaily: false };
+  const normalized = dow.replace(/(^|,|-)7(?=$|,|-)/g, '$10');
+  const list = parseIntList(normalized, 0, 6);
+  if (list) {
+    const sorted = weekdayOrder.filter(day => list.includes(day));
+    if (sorted.length === 7) return { text: bi('每天', 'Daily'), isDaily: true };
+    if (sorted.length === 2 && sorted[0] === 6 && sorted[1] === 0) return { text: bi('每周末', 'Weekends'), isDaily: false };
+    if (sorted.length === 1) {
+      const d = sorted[0]!;
+      return { text: bi(`每周${WEEKDAYS_ZH[d]}`, `Every ${WEEKDAYS_EN[d]}`), isDaily: false };
+    }
+    return {
+      text: bi(
+        `每周${sorted.map(day => WEEKDAYS_ZH[day]).join('、')}`,
+        `Weekly ${sorted.map(day => WEEKDAYS_EN[day]).join(', ')}`
+      ),
+      isDaily: false
+    };
+  }
+  const range = /^([0-6])-([0-6])$/.exec(normalized);
+  if (range) {
+    const start = Number(range[1]);
+    const end = Number(range[2]);
+    if (start === 6 && end === 0) return { text: bi('每周末', 'Weekends'), isDaily: false };
+    if (start < end) {
+      return {
+        text: bi(
+          `每周${WEEKDAYS_ZH[start]}至周${WEEKDAYS_ZH[end]}`,
+          `${WEEKDAYS_EN[start]}–${WEEKDAYS_EN[end]}`
+        ),
+        isDaily: false
+      };
+    }
+  }
+  return undefined;
+}
+
+type TimePatternResult =
+  | { kind: 'exact'; text: string }
+  | { kind: 'interval' | 'hourly' | 'hourly_step' | 'hourly_range' | 'window_interval'; text: string };
+
+function formatTimePattern(minute: string, hour: string): TimePatternResult | undefined {
+  const fixedMinute = /^\d{1,2}$/.test(minute) ? Number(minute) : undefined;
+  const validMinute = fixedMinute !== undefined && fixedMinute >= 0 && fixedMinute <= 59 ? fixedMinute : undefined;
+  const fixedHour = /^\d{1,2}$/.test(hour) ? Number(hour) : undefined;
+  const validHour = fixedHour !== undefined && fixedHour >= 0 && fixedHour <= 23 ? fixedHour : undefined;
+
+  if (validMinute !== undefined && validHour !== undefined) {
+    return { kind: 'exact', text: `${pad(validHour)}:${pad(validMinute)}` };
+  }
+
+  if (validMinute !== undefined) {
+    const hours = parseIntList(hour, 0, 23);
+    if (hours && hours.length > 1 && hours.length <= 6) {
+      const sorted = [...hours].sort((a, b) => a - b);
+      const times = sorted.map(h => `${pad(h)}:${pad(validMinute)}`);
+      return { kind: 'exact', text: bi(times.join('、'), times.join(', ')) };
+    }
+  }
+
+  if (validHour !== undefined) {
+    const minutes = parseIntList(minute, 0, 59);
+    if (minutes && minutes.length > 1 && minutes.length <= 6) {
+      const sorted = [...minutes].sort((a, b) => a - b);
+      const times = sorted.map(m => `${pad(validHour)}:${pad(m)}`);
+      return { kind: 'exact', text: bi(times.join('、'), times.join(', ')) };
+    }
+  }
+
+  const minStep = /^\*\/(\d+)$/.exec(minute);
+  if (minStep) {
+    const step = Number(minStep[1]);
+    if (step >= 1 && step <= 59) {
+      if (hour === '*') {
+        return { kind: 'interval', text: bi(`每 ${step} 分钟`, `Every ${step}m`) };
+      }
+      const hourRange = /^(\d{1,2})-(\d{1,2})$/.exec(hour);
+      if (hourRange) {
+        const start = Number(hourRange[1]);
+        const end = Number(hourRange[2]);
+        if (start <= end && end <= 23) {
+          return {
+            kind: 'window_interval',
+            text: bi(`${pad(start)}:00–${pad(end)}:59 每 ${step} 分钟`, `every ${step}m (${pad(start)}:00–${pad(end)}:59)`)
+          };
+        }
+      }
+    }
+  }
+
+  if (validMinute !== undefined) {
+    if (hour === '*') {
+      return {
+        kind: 'hourly',
+        text: validMinute === 0 ? bi('每小时整点', 'Hourly on the hour') : bi(`每小时第 ${validMinute} 分`, `Hourly at :${pad(validMinute)}`)
+      };
+    }
+    const hourStep = /^\*\/(\d+)$/.exec(hour);
+    if (hourStep) {
+      const step = Number(hourStep[1]);
+      if (step >= 1 && step <= 23) {
+        return {
+          kind: 'hourly_step',
+          text: validMinute === 0
+            ? bi(`每 ${step} 小时整点`, `Every ${step}h on the hour`)
+            : bi(`每 ${step} 小时第 ${validMinute} 分`, `Every ${step}h at :${pad(validMinute)}`)
+        };
+      }
+    }
+    const hourRange = /^(\d{1,2})-(\d{1,2})(?:\/(\d+))?$/.exec(hour);
+    if (hourRange) {
+      const start = Number(hourRange[1]);
+      const end = Number(hourRange[2]);
+      const step = hourRange[3] ? Number(hourRange[3]) : 1;
+      if (start < end && end <= 23 && step >= 1) {
+        const span = `${pad(start)}:${pad(validMinute)}–${pad(end)}:${pad(validMinute)}`;
+        return {
+          kind: 'hourly_range',
+          text: step > 1
+            ? bi(`${span} 每 ${step} 小时`, `every ${step}h (${span})`)
+            : bi(`${span} 每小时`, `hourly (${span})`)
+        };
+      }
+    }
+  }
+
+  return undefined;
+}
+
+/**
+ * 面向界面可读性的 cron 自然语言翻译器：覆盖常用别名、多时刻、小时步长、
+ * 时间窗口频率、工作日/周末、按月与按年表达式；保留原始表达供次级展示与 hover。
+ */
+export function describeCronNatural(cron: string): NaturalCronDescription {
+  const raw = cron.trim().replace(/\s+/g, ' ');
+  if (!raw) return { summary: '—', raw: '', translated: false };
+  const expanded = CRON_ALIASES[raw.toLowerCase()] ?? raw;
+  const parts = expanded.split(' ');
+
+  if (parts.length === 6) {
+    const [sec, min, hour, dom, month, dow] = parts as [string, string, string, string, string, string];
+    const secStep = /^\*\/(\d+)$/.exec(sec);
+    if (secStep && min === '*' && hour === '*' && dom === '*' && month === '*' && dow === '*') {
+      return { summary: bi(`每 ${secStep[1]} 秒`, `Every ${secStep[1]}s`), raw, translated: true };
+    }
+    if (sec === '0') {
+      const nested = describeCronNatural([min, hour, dom, month, dow].join(' '));
+      return { ...nested, raw };
+    }
+    return { summary: `cron ${raw}`, raw, translated: false };
+  }
+
+  if (parts.length !== 5) return { summary: `cron ${raw}`, raw, translated: false };
+  const [minute, hour, dom, month, dow] = parts as [string, string, string, string, string];
+  const timePart = formatTimePattern(minute, hour);
+  if (!timePart) return { summary: `cron ${raw}`, raw, translated: false };
+
+  if (dom === '*' && month === '*') {
+    const scope = formatDayOfWeekScope(dow);
+    if (!scope) return { summary: `cron ${raw}`, raw, translated: false };
+    if (scope.isDaily && (timePart.kind === 'interval' || timePart.kind === 'hourly' || timePart.kind === 'hourly_step')) {
+      return { summary: timePart.text, raw, translated: true };
+    }
+    if (timePart.kind === 'exact') {
+      return { summary: bi(`${scope.text} ${timePart.text}`, `${scope.text} at ${timePart.text}`), raw, translated: true };
+    }
+    return { summary: bi(`${scope.text} ${timePart.text}`, `${scope.text} · ${timePart.text}`), raw, translated: true };
+  }
+
+  if (dow === '*' && month === '*') {
+    if (dom.toUpperCase() === 'L') {
+      const label = bi('每月最后一天', 'Last day of month');
+      return {
+        summary: timePart.kind === 'exact' ? bi(`${label} ${timePart.text}`, `${label} at ${timePart.text}`) : bi(`${label} ${timePart.text}`, `${label} · ${timePart.text}`),
+        raw,
+        translated: true
+      };
+    }
+    const doms = parseIntList(dom, 1, 31);
+    if (doms && doms.length <= 6) {
+      const sorted = [...doms].sort((a, b) => a - b);
+      const label = bi(`每月 ${sorted.join('、')} 日`, `Monthly on day ${sorted.join(', ')}`);
+      return {
+        summary: timePart.kind === 'exact' ? bi(`${label} ${timePart.text}`, `${label} at ${timePart.text}`) : bi(`${label} ${timePart.text}`, `${label} · ${timePart.text}`),
+        raw,
+        translated: true
+      };
+    }
+  }
+
+  if (dow === '*') {
+    const months = parseIntList(month, 1, 12);
+    const doms = parseIntList(dom, 1, 31);
+    if (months && months.length <= 6 && doms && doms.length <= 4) {
+      const mSorted = [...months].sort((a, b) => a - b);
+      const dSorted = [...doms].sort((a, b) => a - b);
+      const label = bi(
+        `每年 ${mSorted.join('、')} 月 ${dSorted.join('、')} 日`,
+        `Yearly ${mSorted.map(m => EN_MONTH_NAMES[m - 1]).join(', ')} ${dSorted.join(', ')}`
+      );
+      return {
+        summary: timePart.kind === 'exact' ? bi(`${label} ${timePart.text}`, `${label} at ${timePart.text}`) : bi(`${label} ${timePart.text}`, `${label} · ${timePart.text}`),
+        raw,
+        translated: true
+      };
+    }
+  }
+
+  return { summary: `cron ${raw}`, raw, translated: false };
+}
+
 /** 单段 cron 字段 → 允许的取值集合；支持 *、*\/n、a、a-b、a-b/n 与逗号列表。解析不了返回 undefined。 */
 function cronField(field: string, min: number, max: number): Set<number> | undefined {
   const values = new Set<number>();
