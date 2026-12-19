@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -7,6 +8,7 @@ import type { Session } from '../api';
 import { I18nProvider, resetLocaleForTest } from '../i18n';
 import { AntdScope } from '../AntdScope';
 import { TooltipProvider } from '../HoverTooltip';
+import { TimelineTurn } from '../SendTimeHint';
 import { searchSettingsItems } from '../settings/settings-registry';
 import { VoicePlaybackController, type AudioPlayerLike } from './playback-controller';
 import { computeRmsLevel, EnergyVadTracker } from './vad';
@@ -239,8 +241,33 @@ describe('Voice Settings & LiveVoicePanel bilingual rendering (zero CJK leak in 
     expect(CJK_RE.test(enDiscuss)).toBe(false);
 
     const zhDirect = renderPanel('zh-CN', 'direct');
+    expect(zhDirect).toContain('data-mode="direct"');
     expect(zhDirect).toContain('思考中（已静音 Thinking）');
-    expect(zhDirect).toContain('直接对话');
     expect(zhDirect).toContain('先聊需求');
+    expect(zhDirect).not.toContain('voice-discuss-brief-card');
+  });
+
+  it('enforces low-intrusion hover-reveal CSS for turn speak action without occupying extra layout rows', () => {
+    const css = readFileSync(new URL('../index.css', import.meta.url), 'utf8');
+    expect(css).toContain('.ui-voice-turn-action');
+    expect(css).toContain('.ui-send-time-row:hover .ui-voice-turn-action');
+    expect(css).toContain('.ui-send-time-row:focus-within .ui-voice-turn-action');
+    expect(css).toContain('.ui-voice-turn-action[data-speaking="true"]');
+
+    const ts = new Date(2026, 10, 12, 21, 50).toISOString();
+    const htmlWithVoice = renderToStaticMarkup(createElement(TimelineTurn, {
+      turnId: 'turn-voice',
+      time: { timestamp: ts, kind: '完成' },
+      voiceAction: createElement('button', {
+        type: 'button',
+        'data-testid': 'message-speak-button',
+        'data-speaking': 'false',
+        className: 'ui-voice-turn-action'
+      }, 'Speak'),
+      children: createElement('p', null, 'Done')
+    }));
+    expect(htmlWithVoice).toContain('ui-send-time-row');
+    expect(htmlWithVoice).toContain('ui-voice-turn-action');
+    expect(htmlWithVoice).toContain('data-testid="message-speak-button"');
   });
 });

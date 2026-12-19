@@ -419,7 +419,7 @@ export function ComposerModelPanel({
   );
 }
 
-export function Composer({ sessionId, state, value, references, quotedText, onClearQuote, paperQuote, onClearPaperQuote, sending, sendingMode, sendingLabel, mode, queuedTasks, cancellingTaskId, steeringTaskId, editingTaskId, skills, models, reasoningEfforts, currentModel, currentReasoningEffort, advertisedCommands, builtinCommands = [], modelReadiness, switchingModel, switchingReasoningEffort, pendingModel, pendingReasoningEffort, modelJustSwitched = false, reasoningJustSwitched = false, refreshingModels, editorRef: externalEditorRef, draft, placeholder, sendLabel: sendLabelOverride, lockedTarget, agents, currentAgentId, onAgentChange, engine, onEngineChange, herderAvailable = true, engineCapabilities, engineTranscriptSource, allowCustomModel = false, onSaveExtraModel, savingExtraModel = false, workspace, onWorkspaceChange, workspaceSuggestion, workspaceOptions, homeDirectory, directoryPickerAvailable, pickingDirectory, onPickDirectory, onAttachFile, aiContext, systemPrompt, onSystemPromptChange, outputPlugins, outputPluginRegistry = defaultOutputPluginRegistry, outputPluginsScope, outputPluginsScopeName, switchingOutputPluginId, outputPluginsJustSwitched = false, onSetOutputPlugin, onResetAllOutputPlugins, onOpenOutputPluginsCenter, askUserQuestionEnabled, askUserQuestionOverride, switchingAskUserQuestion = false, askUserQuestionJustSwitched = false, onToggleAskUserQuestion, voiceOpen = false, voiceSpeaking = false, onToggleVoice, onChange, onReferencesChange, onModeChange, onSubmit, onInterrupt, onCancelQueued, onSteerQueued, onEditQueued, onModelChange, onReasoningEffortChange, onRefreshModels }: {
+export function Composer({ sessionId, state, value, references, quotedText, onClearQuote, paperQuote, onClearPaperQuote, sending, sendingMode, sendingLabel, mode, queuedTasks, cancellingTaskId, steeringTaskId, editingTaskId, skills, models, reasoningEfforts, currentModel, currentReasoningEffort, advertisedCommands, builtinCommands = [], modelReadiness, switchingModel, switchingReasoningEffort, pendingModel, pendingReasoningEffort, modelJustSwitched = false, reasoningJustSwitched = false, refreshingModels, editorRef: externalEditorRef, draft, placeholder, sendLabel: sendLabelOverride, lockedTarget, agents, currentAgentId, onAgentChange, engine, onEngineChange, herderAvailable = true, engineCapabilities, engineTranscriptSource, allowCustomModel = false, onSaveExtraModel, savingExtraModel = false, workspace, onWorkspaceChange, workspaceSuggestion, workspaceOptions, homeDirectory, directoryPickerAvailable, pickingDirectory, onPickDirectory, onAttachFile, aiContext, systemPrompt, onSystemPromptChange, outputPlugins, outputPluginRegistry = defaultOutputPluginRegistry, outputPluginsScope, outputPluginsScopeName, switchingOutputPluginId, outputPluginsJustSwitched = false, onSetOutputPlugin, onResetAllOutputPlugins, onOpenOutputPluginsCenter, askUserQuestionEnabled, askUserQuestionOverride, switchingAskUserQuestion = false, askUserQuestionJustSwitched = false, onToggleAskUserQuestion, voiceEnabled = false, voiceOpen = false, voiceSpeaking = false, onToggleVoice, onChange, onReferencesChange, onModeChange, onSubmit, onInterrupt, onCancelQueued, onSteerQueued, onEditQueued, onModelChange, onReasoningEffortChange, onRefreshModels }: {
   sessionId: string; state: string; value: string; references: ComposerReference[]; quotedText?: string; onClearQuote?(): void; paperQuote?: PaperQuotePayload; onClearPaperQuote?(): void; sending: boolean; sendingMode?: SendMode; /** 草稿态提交中的按钮文案（如「创建中…」「上传附件…」「发送中…」）。 */ sendingLabel?: string; mode: SendMode; queuedTasks: QueuedTask[]; cancellingTaskId?: string; steeringTaskId?: string; editingTaskId?: string;
   // 输入框由 CodeMirror 承载（Markdown 实时编辑）；光标位置由编辑器回报，用于 / 命令查询。
   skills: SkillReference[]; models: AgentModel[]; reasoningEfforts: AgentModel[]; currentModel?: string; currentReasoningEffort?: string; context?: ContextStats; sessionUsage?: SessionUsageDetail; liveTps?: LiveStreamTpsResult; advertisedCommands: Array<{ name: string; description: string }>; builtinCommands?: Array<{ name: string; description: string }>; modelReadiness: ModelReadiness; switchingModel: boolean; switchingReasoningEffort: boolean; pendingModel?: string; pendingReasoningEffort?: string; modelJustSwitched?: boolean; reasoningJustSwitched?: boolean; refreshingModels: boolean;
@@ -489,6 +489,7 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
   switchingAskUserQuestion?: boolean;
   askUserQuestionJustSwitched?: boolean;
   onToggleAskUserQuestion?(): void;
+  voiceEnabled?: boolean;
   voiceOpen?: boolean;
   voiceSpeaking?: boolean;
   onToggleVoice?(): void;
@@ -1636,24 +1637,40 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
           testId="composer-ai-assist"
         />
         {!draft && onToggleVoice && (
-          <HoverTooltip content={voiceOpen ? L("关闭 Live 语音对话面板", "Close Live Voice panel") : L("开启 Live 语音对话", "Open Live Voice Conversation")} side="top">
+          <HoverTooltip
+            content={
+              !voiceEnabled
+                ? L("开启语音对话（前往设置）", "Enable Voice Conversation (Settings)")
+                : voiceOpen
+                  ? L("收起语音条", "Hide voice bar")
+                  : L("打开语音对话条", "Open voice bar")
+            }
+            side="top"
+          >
             <button
               type="button"
               data-testid="composer-voice-toggle"
-              aria-pressed={voiceOpen}
-              aria-label={voiceOpen ? L("关闭 Live 语音对话", "Close Live Voice") : L("开启 Live 语音对话", "Open Live Voice")}
+              data-voice-enabled={voiceEnabled ? 'true' : 'false'}
+              aria-pressed={voiceEnabled && voiceOpen}
+              aria-label={
+                !voiceEnabled
+                  ? L("开启语音对话", "Enable Voice Conversation")
+                  : voiceOpen
+                    ? L("收起语音条", "Hide voice bar")
+                    : L("打开语音对话条", "Open voice bar")
+              }
               onClick={onToggleVoice}
               className={`ui-press grid h-11 w-11 shrink-0 place-items-center rounded-xl transition-colors touch-manipulation sm:h-8 sm:w-8 sm:rounded-lg ${
-                voiceSpeaking
-                  ? 'bg-accent text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.14)]'
-                  : voiceOpen
-                    ? 'bg-accent-soft text-accent ring-1 ring-accent/20'
-                    : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'
+                voiceEnabled && (voiceOpen || voiceSpeaking)
+                  ? 'bg-zinc-100 text-zinc-800 ring-1 ring-inset ring-zinc-200/80'
+                  : voiceEnabled
+                    ? 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800'
+                    : 'text-zinc-400/70 hover:bg-zinc-100 hover:text-zinc-700'
               }`}
             >
-              {voiceSpeaking
+              {voiceEnabled && voiceSpeaking
                 ? <span className="ui-voice-bars" data-active="true" aria-hidden="true"><i/><i/><i/></span>
-                : <AudioLines size={15}/>}
+                : <AudioLines size={15} className="sm:h-[14px] sm:w-[14px]"/>}
             </button>
           </HoverTooltip>
         )}

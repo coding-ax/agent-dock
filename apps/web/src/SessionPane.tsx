@@ -1,5 +1,5 @@
 import { ExitGate } from './ExitGate';
-import { PanelRight, AlarmClock, ArrowDown, BookOpen, Bot, Check, ExternalLink, FileDown, ImageDown, ListChecks, Menu, MessageSquare, PawPrint, Puzzle, Search, Server, SlidersHorizontal, StickyNote, Sunset, Archive, Unlink, X, RefreshCw, RotateCcw, ScrollText, MoreHorizontal, Terminal, Zap } from 'lucide-react';
+import { PanelRight, AlarmClock, ArrowDown, BookOpen, Bot, Check, ExternalLink, FileDown, ImageDown, ListChecks, Menu, MessageSquare, PawPrint, Puzzle, Search, Server, SlidersHorizontal, StickyNote, Sunset, Archive, Unlink, Volume2, X, RefreshCw, RotateCcw, ScrollText, MoreHorizontal, Terminal, Zap } from 'lucide-react';
 import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useDebounce } from 'ahooks';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -1790,7 +1790,20 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     [events.data]
   );
 
+  useEffect(() => {
+    if (!voiceConfig.enabled && voiceOpen) {
+      voicePlaybackController.interrupt();
+      voiceChunkerRef.current?.reset();
+      voiceStartSeqRef.current = Number.MAX_SAFE_INTEGER;
+      setVoiceOpen(false);
+    }
+  }, [voiceConfig.enabled, voiceOpen]);
+
   const handleToggleVoice = useCallback(() => {
+    if (!voiceConfig.enabled) {
+      openAppDialog('settings', { settingsCategory: 'capabilities', settingsSection: 'voice' });
+      return;
+    }
     setVoiceOpen(current => {
       const next = !current;
       if (next) {
@@ -1807,7 +1820,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       }
       return next;
     });
-  }, [latestEventSequence, locale, voiceConfig.codeBlockMode]);
+  }, [latestEventSequence, locale, voiceConfig.codeBlockMode, voiceConfig.enabled]);
 
   const handleVoiceModeChange = useCallback((nextMode: VoiceConversationMode) => {
     setVoiceMode(nextMode);
@@ -2716,59 +2729,98 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                     <span aria-hidden="true" className="h-px flex-1 bg-zinc-200/60"/>
                   </div>
                 )}
-                <TimelineTurn turnId={turn.turnId} time={time} executionMeta={turnExecutionMeta}>
-                  {turn.sections.map(section => {
-                    const selectionId = sectionSelectionId(section);
-                    const exportable = isExportableSection(section);
-                    if (section.kind === 'event') {
-                      const itemKey = timelineRowKey(section.event, rowKeys);
-                      const isSearchActive = activeSearchMatch?.itemKey === itemKey;
-                      const taskId = typeof section.event.data.taskId === 'string' ? section.event.data.taskId : undefined;
-                      const isUserLike = section.event.type === 'text' && section.event.data.role === 'user';
-                      const itemNode = (
-                        <div data-search-item-key={itemKey} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
-                          <TimelineItem
-                            event={section.event}
-                            sentPrompt={taskId ? sentPromptByTaskId.get(taskId) : undefined}
-                            turnPaperId={turnPaperRef?.paperId}
-                            turnPaperTitle={turnPaperRef?.paperTitle}
-                            turnPaperPath={turnPaperRef?.paperPath}
-                            recoveryRecord={taskId ? recoveryByRecoveryTaskId.get(taskId) : undefined}
-                            final={section.final}
-                            streaming={isStreamingSection(section, sessionBusy, section === timelineSections.at(-1))}
-                            replay={section.event.timestamp < mountedAt}
-                            assistantLabel={outputLabel}
-                            sessionId={session.id}
-                            askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled}
-                            outputPluginRegistry={outputPluginRegistry}
-                            enabledOutputPluginIds={enabledOutputPluginIds}
-                            pluginInteractionsByKey={pluginInteractionsByKey}
-                            submittingPluginKey={submittingPluginKey}
-                            pluginSubmitErrors={pluginSubmitErrors}
-                            askDisabled={Boolean(session.archivedAt) || mainNeedsRestart}
-                            askDisabledReason={session.archivedAt ? L("该会话已归档，无法提交操作", "This session is archived and cannot accept actions") : mainNeedsRestart ? L("请先恢复主会话后再操作", "Please restore the main session first") : undefined}
-                            onInteractOutputPlugin={handleInteractOutputPlugin}
-                            sessionCwd={session.cwd}
-                            onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}
-                            onResolveHerderPermission={!secondary && !session.archivedAt && !mainNeedsRestart ? handleResolveHerderPermission : undefined}
-                            resolvingHerderPermissionId={resolvingHerderPermissionId}
-                            liveTerminalActive={!secondary && liveTerminalActive}
-                            onSpeakText={!secondary ? handleSpeakTimelineMessage : undefined}
-                            speakingMessageId={voicePlayback.status !== 'idle' ? voicePlayback.activeMessageId : null}
-                          />
-                        </div>
-                      );
-                      return <div key={itemKey}>{renderSelectableSection(selectionId, exportable, itemNode, isUserLike ? '' : 'mt-1', isUserLike)}</div>;
+                {(() => {
+                  let speakTarget: { id: string; text: string } | undefined;
+                  if (!secondary && voiceConfig.enabled) {
+                    for (let i = turn.sections.length - 1; i >= 0; i--) {
+                      const sec = turn.sections[i]!;
+                      if (sec.kind !== 'event') continue;
+                      if (isStreamingSection(sec, sessionBusy, sec === timelineSections.at(-1))) continue;
+                      if (isSpeakableAssistantEvent(sec.event) && typeof sec.event.data.text === 'string' && sec.event.data.text.trim()) {
+                        speakTarget = { id: sec.event.id, text: sec.event.data.text };
+                        break;
+                      }
                     }
-                    const isSearchActive = activeSearchMatch?.itemKey === section.id;
-                    const activityNode = (
-                      <div data-search-item-key={section.id} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
-                        <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={session.id} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}/>
-                      </div>
-                    );
-                    return <div key={section.id}>{renderSelectableSection(selectionId, exportable, activityNode, 'mt-3')}</div>;
-                  })}
-                </TimelineTurn>
+                  }
+                  const isSpeakingTurn = Boolean(speakTarget && voicePlayback.status !== 'idle' && voicePlayback.activeMessageId === speakTarget.id);
+                  const turnVoiceAction = speakTarget ? (
+                    <button
+                      type="button"
+                      data-testid="message-speak-button"
+                      data-speaking={isSpeakingTurn ? 'true' : 'false'}
+                      onClick={() => handleSpeakTimelineMessage(speakTarget.id, speakTarget.text)}
+                      aria-label={isSpeakingTurn ? L('停止朗读此条消息', 'Stop reading message') : L('朗读此条消息正文', 'Read message prose aloud')}
+                      title={isSpeakingTurn ? L('停止朗读', 'Stop reading') : L('朗读正文（跳过思考与代码噪音）', 'Read aloud (skips thinking & code noise)')}
+                      className={`ui-voice-turn-action ui-press inline-flex h-5 items-center gap-1 rounded px-1 text-[11px] leading-3 transition-colors ${
+                        isSpeakingTurn
+                          ? 'border border-zinc-200/90 bg-zinc-50/90 px-1.5 font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900'
+                          : 'text-zinc-400 hover:bg-zinc-100/80 hover:text-zinc-700'
+                      }`}
+                    >
+                      {isSpeakingTurn ? (
+                        <>
+                          <span className="ui-voice-bars" data-active="true" aria-hidden="true"><i/><i/><i/></span>
+                          <span>{L('停止', 'Stop')}</span>
+                        </>
+                      ) : (
+                        <Volume2 size={11.5}/>
+                      )}
+                    </button>
+                  ) : undefined;
+                  return (
+                    <TimelineTurn turnId={turn.turnId} time={time} executionMeta={turnExecutionMeta} voiceAction={turnVoiceAction}>
+                      {turn.sections.map(section => {
+                        const selectionId = sectionSelectionId(section);
+                        const exportable = isExportableSection(section);
+                        if (section.kind === 'event') {
+                          const itemKey = timelineRowKey(section.event, rowKeys);
+                          const isSearchActive = activeSearchMatch?.itemKey === itemKey;
+                          const taskId = typeof section.event.data.taskId === 'string' ? section.event.data.taskId : undefined;
+                          const isUserLike = section.event.type === 'text' && section.event.data.role === 'user';
+                          const itemNode = (
+                            <div data-search-item-key={itemKey} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
+                              <TimelineItem
+                                event={section.event}
+                                sentPrompt={taskId ? sentPromptByTaskId.get(taskId) : undefined}
+                                turnPaperId={turnPaperRef?.paperId}
+                                turnPaperTitle={turnPaperRef?.paperTitle}
+                                turnPaperPath={turnPaperRef?.paperPath}
+                                recoveryRecord={taskId ? recoveryByRecoveryTaskId.get(taskId) : undefined}
+                                final={section.final}
+                                streaming={isStreamingSection(section, sessionBusy, section === timelineSections.at(-1))}
+                                replay={section.event.timestamp < mountedAt}
+                                assistantLabel={outputLabel}
+                                sessionId={session.id}
+                                askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled}
+                                outputPluginRegistry={outputPluginRegistry}
+                                enabledOutputPluginIds={enabledOutputPluginIds}
+                                pluginInteractionsByKey={pluginInteractionsByKey}
+                                submittingPluginKey={submittingPluginKey}
+                                pluginSubmitErrors={pluginSubmitErrors}
+                                askDisabled={Boolean(session.archivedAt) || mainNeedsRestart}
+                                askDisabledReason={session.archivedAt ? L("该会话已归档，无法提交操作", "This session is archived and cannot accept actions") : mainNeedsRestart ? L("请先恢复主会话后再操作", "Please restore the main session first") : undefined}
+                                onInteractOutputPlugin={handleInteractOutputPlugin}
+                                sessionCwd={session.cwd}
+                                onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}
+                                onResolveHerderPermission={!secondary && !session.archivedAt && !mainNeedsRestart ? handleResolveHerderPermission : undefined}
+                                resolvingHerderPermissionId={resolvingHerderPermissionId}
+                                liveTerminalActive={!secondary && liveTerminalActive}
+                              />
+                            </div>
+                          );
+                          return <div key={itemKey}>{renderSelectableSection(selectionId, exportable, itemNode, isUserLike ? '' : 'mt-1', isUserLike)}</div>;
+                        }
+                        const isSearchActive = activeSearchMatch?.itemKey === section.id;
+                        const activityNode = (
+                          <div data-search-item-key={section.id} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
+                            <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={session.id} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined}/>
+                          </div>
+                        );
+                        return <div key={section.id}>{renderSelectableSection(selectionId, exportable, activityNode, 'mt-3')}</div>;
+                      })}
+                    </TimelineTurn>
+                  );
+                })()}
                 {turnRecoveries.map(renderRecoveryCard)}
               </div>;
             })}
@@ -2953,7 +3005,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               }}
             />
           )}
-          <Composer sessionId={session.id} state={session.state} engine={effectiveEngine} engineCapabilities={effectiveCapabilities} engineTranscriptSource={session.engineMeta?.transcriptSource} allowCustomModel={effectiveCapabilities.liveModelSwitch !== false} onSaveExtraModel={modelId => { saveExtraModel.mutate(modelId); }} savingExtraModel={saveExtraModel.isPending} {...(isMain ? { placeholder: <CompanionPlaceholder/> } : (orchestratorMode === 'on' || orchestratorMode === 'once') ? { placeholder: <SuperagentPlaceholder mode={orchestratorMode}/> } : {})} homeDirectory={systemCapabilities.data?.homeDirectory} value={prompt} references={composerReferences} quotedText={quotedText} onClearQuote={() => setQuotedText(undefined)} paperQuote={paperQuote} onClearPaperQuote={() => setPaperQuote(undefined)} sending={send.isPending} sendingMode={send.isPending ? send.variables?.mode : undefined} mode={sendMode} queuedTasks={queuedTasks} cancellingTaskId={cancelQueued.isPending ? cancelQueued.variables : undefined} steeringTaskId={activeSteeringTaskId} editingTaskId={editQueued.isPending ? editQueued.variables : undefined} skills={skills.data ?? []} models={models.data?.models ?? []} reasoningEfforts={models.data?.reasoningEfforts ?? []} currentModel={session.model ?? models.data?.defaultModel} currentReasoningEffort={session.reasoningEffort ?? models.data?.defaultReasoningEffort} advertisedCommands={advertisedCommands} builtinCommands={btwEnabled && onSideChat ? (sideChatBuiltinCommand(btwTriggerPrefix) ? [sideChatBuiltinCommand(btwTriggerPrefix)!] : []) : []} modelReadiness={modelReadiness} switchingModel={switchingModel} switchingReasoningEffort={switchingReasoningEffort} pendingModel={pendingModel} pendingReasoningEffort={pendingReasoningEffort} modelJustSwitched={modelJustSwitched} reasoningJustSwitched={reasoningJustSwitched} refreshingModels={models.isFetching || refreshModels.isPending} editorRef={composerTextarea} aiContext={buildSessionAiContext} outputPlugins={composerOutputPlugins} outputPluginRegistry={outputPluginRegistry} outputPluginsScope="session" switchingOutputPluginId={switchingPluginId} outputPluginsJustSwitched={pluginsJustSwitched} onSetOutputPlugin={handleSetOutputPlugin} onResetAllOutputPlugins={handleResetAllOutputPlugins} onOpenOutputPluginsCenter={() => openAppDialog('output-plugins')} voiceOpen={voiceOpen} voiceSpeaking={voicePlayback.status === 'speaking' || voicePlayback.status === 'loading'} onToggleVoice={!secondary ? handleToggleVoice : undefined} onChange={next => { if (next.length > promptRef.current.length && voicePlayback.status !== 'idle') voicePlaybackController.interrupt(); setPrompt(next); }} onReferencesChange={setComposerReferences} onModeChange={setSendMode} onSubmit={submit} onInterrupt={() => void act('interrupt')} onCancelQueued={taskId => cancelQueued.mutate(taskId)} onSteerQueued={handleSteerQueued} onEditQueued={task => editQueued.mutate(task.id)} onModelChange={handleModelChange} onReasoningEffortChange={handleReasoningEffortChange} onRefreshModels={() => refreshModels.mutate({ agentId: session.agentId, currentModel: session.model })}/>
+          <Composer sessionId={session.id} state={session.state} engine={effectiveEngine} engineCapabilities={effectiveCapabilities} engineTranscriptSource={session.engineMeta?.transcriptSource} allowCustomModel={effectiveCapabilities.liveModelSwitch !== false} onSaveExtraModel={modelId => { saveExtraModel.mutate(modelId); }} savingExtraModel={saveExtraModel.isPending} {...(isMain ? { placeholder: <CompanionPlaceholder/> } : (orchestratorMode === 'on' || orchestratorMode === 'once') ? { placeholder: <SuperagentPlaceholder mode={orchestratorMode}/> } : {})} homeDirectory={systemCapabilities.data?.homeDirectory} value={prompt} references={composerReferences} quotedText={quotedText} onClearQuote={() => setQuotedText(undefined)} paperQuote={paperQuote} onClearPaperQuote={() => setPaperQuote(undefined)} sending={send.isPending} sendingMode={send.isPending ? send.variables?.mode : undefined} mode={sendMode} queuedTasks={queuedTasks} cancellingTaskId={cancelQueued.isPending ? cancelQueued.variables : undefined} steeringTaskId={activeSteeringTaskId} editingTaskId={editQueued.isPending ? editQueued.variables : undefined} skills={skills.data ?? []} models={models.data?.models ?? []} reasoningEfforts={models.data?.reasoningEfforts ?? []} currentModel={session.model ?? models.data?.defaultModel} currentReasoningEffort={session.reasoningEffort ?? models.data?.defaultReasoningEffort} advertisedCommands={advertisedCommands} builtinCommands={btwEnabled && onSideChat ? (sideChatBuiltinCommand(btwTriggerPrefix) ? [sideChatBuiltinCommand(btwTriggerPrefix)!] : []) : []} modelReadiness={modelReadiness} switchingModel={switchingModel} switchingReasoningEffort={switchingReasoningEffort} pendingModel={pendingModel} pendingReasoningEffort={pendingReasoningEffort} modelJustSwitched={modelJustSwitched} reasoningJustSwitched={reasoningJustSwitched} refreshingModels={models.isFetching || refreshModels.isPending} editorRef={composerTextarea} aiContext={buildSessionAiContext} outputPlugins={composerOutputPlugins} outputPluginRegistry={outputPluginRegistry} outputPluginsScope="session" switchingOutputPluginId={switchingPluginId} outputPluginsJustSwitched={pluginsJustSwitched} onSetOutputPlugin={handleSetOutputPlugin} onResetAllOutputPlugins={handleResetAllOutputPlugins} onOpenOutputPluginsCenter={() => openAppDialog('output-plugins')} voiceEnabled={voiceConfig.enabled} voiceOpen={voiceOpen} voiceSpeaking={voicePlayback.status === 'speaking' || voicePlayback.status === 'loading'} onToggleVoice={!secondary ? handleToggleVoice : undefined} onChange={next => { if (next.length > promptRef.current.length && voicePlayback.status !== 'idle') voicePlaybackController.interrupt(); setPrompt(next); }} onReferencesChange={setComposerReferences} onModeChange={setSendMode} onSubmit={submit} onInterrupt={() => void act('interrupt')} onCancelQueued={taskId => cancelQueued.mutate(taskId)} onSteerQueued={handleSteerQueued} onEditQueued={task => editQueued.mutate(task.id)} onModelChange={handleModelChange} onReasoningEffortChange={handleReasoningEffortChange} onRefreshModels={() => refreshModels.mutate({ agentId: session.agentId, currentModel: session.model })}/>
         </>}
         </div>
       </div>

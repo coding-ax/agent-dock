@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowUpCircle, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, MessageCircleQuestion, MessageSquare, Plug, Search, ShieldCheck, Sparkles, Square, StickyNote, Terminal, Users, Volume2, Workflow, Wrench, X, Zap } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, MessageCircleQuestion, MessageSquare, Plug, Search, ShieldCheck, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
 import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import {
@@ -446,9 +446,7 @@ const PermissionCard = memo(function PermissionCard({
   onOpenLiveTerminal,
   onResolveHerderPermission,
   resolvingHerderPermissionId,
-  liveTerminalActive = false,
-  onSpeakText,
-  speakingMessageId
+  liveTerminalActive = false
 }: {
   event: TimelineEvent;
   sessionCwd?: string;
@@ -456,8 +454,6 @@ const PermissionCard = memo(function PermissionCard({
   onResolveHerderPermission?(permissionId: string, approved: boolean): void | Promise<void>;
   resolvingHerderPermissionId?: string;
   liveTerminalActive?: boolean;
-  onSpeakText?(messageId: string, rawText: string): void;
-  speakingMessageId?: string | null;
 }) {
   const L = useBi();
   const t = useT();
@@ -896,9 +892,7 @@ export const TimelineItem = memo(function TimelineItem({
   onOpenLiveTerminal,
   onResolveHerderPermission,
   resolvingHerderPermissionId,
-  liveTerminalActive = false,
-  onSpeakText,
-  speakingMessageId
+  liveTerminalActive = false
 }: {
   event: TimelineEvent;
   final?: boolean;
@@ -936,8 +930,6 @@ export const TimelineItem = memo(function TimelineItem({
   onResolveHerderPermission?(permissionId: string, approved: boolean): void | Promise<void>;
   resolvingHerderPermissionId?: string;
   liveTerminalActive?: boolean;
-  onSpeakText?(messageId: string, rawText: string): void;
-  speakingMessageId?: string | null;
 }) {
   const L = useBi();
   const paperReadingAllowed = usePaperReadingAllowed();
@@ -1157,32 +1149,6 @@ export const TimelineItem = memo(function TimelineItem({
   const turnPaperPath = turnPaperPathProp ?? fallbackPaperRef?.paperPath;
   const effectiveEnabledIds = resolveEffectivePluginIds(enabledOutputPluginIds, askUserQuestionXmlEnabled);
   const enableRichBlocks = effectiveEnabledIds.has(BUILTIN_RICH_BLOCKS_PLUGIN_ID);
-  const isSpeakingThis = Boolean(speakingMessageId && speakingMessageId === event.id);
-  const renderSpeakButton = (speakSource: string) => {
-    if (!onSpeakText || streaming || !speakSource.trim()) return null;
-    return (
-      <div className="-mt-2.5 mb-2.5 flex items-center">
-        <button
-          type="button"
-          data-testid="message-speak-button"
-          data-speaking={isSpeakingThis ? 'true' : 'false'}
-          onClick={() => onSpeakText(event.id, speakSource)}
-          aria-label={isSpeakingThis ? L('停止朗读此条消息', 'Stop reading message') : L('朗读此条消息正文', 'Read message prose aloud')}
-          title={isSpeakingThis ? L('停止朗读', 'Stop reading') : L('朗读正文（跳过思考与代码噪音）', 'Read aloud (skips thinking & code noise)')}
-          className={`ui-press inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium transition-colors ${
-            isSpeakingThis
-              ? 'border-accent/25 bg-accent-soft text-accent'
-              : 'border-transparent bg-transparent text-zinc-400 hover:border-zinc-200 hover:bg-zinc-50 hover:text-zinc-700'
-          }`}
-        >
-          {isSpeakingThis
-            ? <span className="ui-voice-bars" data-active="true" aria-hidden="true"><i/><i/><i/></span>
-            : <Volume2 size={12}/>}
-          <span>{isSpeakingThis ? L('停止', 'Stop') : L('朗读', 'Speak')}</span>
-        </button>
-      </div>
-    );
-  };
 
   if (effectiveEnabledIds.size > 0 && (final || streaming)) {
     const split = outputPluginRegistry.splitStreamingOutput(rawAssistantText, streaming, effectiveEnabledIds);
@@ -1217,7 +1183,6 @@ export const TimelineItem = memo(function TimelineItem({
             : undefined;
         return <>
           {split.proseText && <AssistantMarkdown text={split.proseText} active={false} replay={settled} final={final} animateEnter={replay} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks}/>}
-          {split.proseText && renderSpeakButton(split.proseText)}
           {streaming && !final
             ? defaultWebOutputPluginRendererRegistry.renderStreamingPlaceholder(plugin, plugin.getTitle?.(split.spec))
             : defaultWebOutputPluginRendererRegistry.renderCard({
@@ -1236,16 +1201,9 @@ export const TimelineItem = memo(function TimelineItem({
   }
   // 轮次结束时搬出来的 final 行，内容刚才已经在执行面板里显示过：不重播入场动画，否则回答会先消失再淡入。
   // 首屏历史（replay）照常和其它行一起淡入。
-  const assistant = final
-    ? <AssistantMarkdown text={rawAssistantText} active={streaming} replay={settled} final animateEnter={replay} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks}/>
-    : <AssistantMarkdown text={rawAssistantText} active={streaming} replay={settled} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks}/>;
-  return <>
-    {assistant}
-    {renderSpeakButton(rawAssistantText)}
-  </>;
+  if (final) return <AssistantMarkdown text={rawAssistantText} active={streaming} replay={settled} final animateEnter={replay} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks}/>;
+  return <AssistantMarkdown text={rawAssistantText} active={streaming} replay={settled} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks}/>;
 }, (prev, next) => prev.final === next.final && prev.streaming === next.streaming && prev.assistantLabel === next.assistantLabel && prev.sessionId === next.sessionId
-  && (prev.speakingMessageId === prev.event.id) === (next.speakingMessageId === next.event.id)
-  && prev.onSpeakText === next.onSpeakText
   && prev.sentPrompt === next.sentPrompt
   && prev.turnPaperId === next.turnPaperId
   && prev.turnPaperTitle === next.turnPaperTitle

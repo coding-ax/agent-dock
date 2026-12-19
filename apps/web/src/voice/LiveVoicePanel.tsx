@@ -3,7 +3,6 @@ import {
   AlertCircle,
   ArrowRight,
   Hand,
-  MessageSquare,
   Mic,
   MicOff,
   Settings2,
@@ -23,7 +22,6 @@ import { CompactSelect } from '../CompactSelect';
 import { HoverTooltip } from '../HoverTooltip';
 import { useBi, useLocale } from '../i18n';
 import { Spinner } from '../Loaders';
-import { SettingsStatusPill, type SettingsStatusTone } from '../settings/SettingsPrimitives';
 import { useVoicePlaybackState, voicePlaybackController } from './playback-controller';
 import { useVoiceInput } from './useVoiceInput';
 
@@ -49,16 +47,17 @@ export interface LiveVoicePanelProps {
 function HairlineWave({ active }: { active: boolean }) {
   return (
     <span className="ui-voice-bars" data-active={active ? 'true' : 'false'} aria-hidden="true">
-      <i/><i/><i/><i/>
+      <i/><i/><i/>
     </span>
   );
 }
 
 /**
- * Lightweight native-aesthetic Voice Dock sitting seamlessly above AgentDock's Composer.
- * Reuses the Composer below for text / system voice IME / G9N9N Remote Buddy input (no duplicate input box),
- * adds live mic (VAD barge-in + BYOK STT / browser SR fallback), hairline waveform cadence,
- * Thinking-muted indicator, instant Barge-in, and Discuss -> Handoff Requirement Brief.
+ * Ultra-slim, low-intrusion Live Voice floating bar sitting quietly above AgentDock's Composer.
+ * - Closed by default; never steals visual focus from the primary conversation.
+ * - In "Direct" mode: collapses to a single ~38px hairline strip showing a 6px status dot,
+ *   inline spoken caption / interim mic transcript, and ghost icon controls (no loud solid pills).
+ * - Only expands smoothly into an editable Requirement Brief card when "Discuss" mode is selected.
  */
 export function LiveVoicePanel({
   open,
@@ -190,20 +189,19 @@ export function LiveVoicePanel({
 
   if (!open) return null;
 
-  const statusTone: SettingsStatusTone = playback.status === 'speaking'
-    ? 'ok'
-    : playback.status === 'loading'
-      ? 'accent'
+  const waveActive = playback.status === 'speaking' || voiceInput.status === 'listening';
+  const dotClass = playback.status === 'speaking'
+    ? 'bg-emerald-500'
+    : voiceInput.status === 'listening'
+      ? 'bg-red-500 animate-pulse'
       : thinkingOrToolActive
-        ? 'warn'
-        : voiceInput.status === 'listening'
-          ? 'error'
-          : 'neutral';
+        ? 'bg-zinc-400'
+        : 'bg-zinc-300';
 
   const statusLabel = playback.status === 'speaking'
-    ? L('正在播报正文', 'Speaking prose')
+    ? L('播报中', 'Speaking')
     : playback.status === 'loading'
-      ? L('合成语音中…', 'Synthesizing…')
+      ? L('合成中…', 'Synthesizing…')
       : thinkingOrToolActive
         ? L('思考中（已静音 Thinking）', 'Thinking (muted)')
         : voiceInput.status === 'listening'
@@ -212,95 +210,121 @@ export function LiveVoicePanel({
             ? L('转写中…', 'Transcribing…')
             : L('语音待命', 'Voice ready');
 
-  const waveActive = playback.status === 'speaking' || voiceInput.status === 'listening';
+  const inlineError = playback.error || voiceInput.error || null;
+  const inlineSummary = inlineError
+    ? inlineError
+    : voiceInput.status === 'listening' && voiceInput.interimText
+      ? voiceInput.interimText
+      : playback.status === 'speaking' && playback.activeSentence
+        ? playback.activeSentence
+        : !voiceConfig.ttsConfigured
+          ? L('尚未配置商业 TTS 密钥', 'TTS key not configured')
+          : statusLabel;
+
+  const inlineSummaryToneClass = inlineError
+    ? 'text-red-600'
+    : playback.status === 'speaking' || voiceInput.status === 'listening'
+      ? 'text-zinc-700'
+      : 'text-zinc-500';
 
   return (
-    <div className="relative z-10 -mb-1 px-3 pt-2 sm:-mb-5 sm:px-8 sm:pt-3">
+    <div className="relative z-10 -mb-1 px-3 pt-1.5 sm:-mb-5 sm:px-8 sm:pt-2">
       <div className="mx-auto w-full max-w-[760px]">
         <section
           data-testid="live-voice-panel"
-          aria-label={L('Live 语音通话面板', 'Live Voice Conversation Panel')}
-          className="ui-voice-dock ui-popover rounded-[18px] border border-zinc-200 px-3 py-2 backdrop-blur-xl sm:px-3.5 sm:py-2.5"
+          data-mode={mode}
+          aria-label={L('Live 语音条', 'Live Voice Bar')}
+          className="ui-voice-dock ui-popover relative overflow-hidden rounded-[14px] border border-zinc-200/90 px-2.5 py-1.5 backdrop-blur-xl sm:px-3"
         >
-          {/* Single sleek top bar: Wave + Title + Status pill | Segmented mode + Mic + Settings + Close */}
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <span
-                className={`grid h-7 w-7 shrink-0 place-items-center rounded-lg border transition-colors ${
-                  waveActive
-                    ? 'border-accent/25 bg-accent-soft text-accent'
-                    : 'border-zinc-200 bg-zinc-50 text-zinc-600'
-                }`}
-              >
+          {/* Single ultra-slim horizontal row (~38px) */}
+          <div className="flex min-h-[26px] items-center justify-between gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
+              <span className={`shrink-0 transition-colors ${waveActive ? 'text-zinc-800' : 'text-zinc-400'}`}>
                 <HairlineWave active={waveActive}/>
               </span>
-              <span className="truncate text-[13px] font-semibold tracking-tight text-zinc-900">
-                {L('Live 语音', 'Live Voice')}
-              </span>
-              <span data-testid="live-voice-status" className="min-w-0">
-                <SettingsStatusPill
-                  tone={statusTone}
-                  dot={playback.status !== 'loading' && !thinkingOrToolActive}
-                  pulse={waveActive}
-                  size="xs"
+
+              <span
+                data-testid="live-voice-status"
+                className="flex min-w-0 flex-1 items-center gap-1.5"
+                title={inlineSummary}
+              >
+                {playback.status === 'loading' || voiceInput.status === 'transcribing' ? (
+                  <Spinner size={10} label={L('处理中', 'Processing')} className="shrink-0 text-zinc-500"/>
+                ) : inlineError ? (
+                  <AlertCircle size={12} className="shrink-0 text-red-600"/>
+                ) : thinkingOrToolActive && !isAudioActive ? (
+                  <VolumeX size={11.5} className="shrink-0 text-zinc-400"/>
+                ) : (
+                  <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`}/>
+                )}
+
+                <span
+                  data-testid={playback.status === 'speaking' && playback.activeSentence ? 'live-voice-caption' : undefined}
+                  className={`min-w-0 truncate text-[12px] leading-4 ${inlineSummaryToneClass}`}
                 >
-                  {playback.status === 'loading' && <Spinner size={10} label={L('加载', 'Loading')}/>}
-                  {thinkingOrToolActive && !isAudioActive && <VolumeX size={10} className="shrink-0"/>}
-                  <span>{statusLabel}</span>
-                </SettingsStatusPill>
+                  {inlineSummary}
+                </span>
               </span>
+
+              {!voiceConfig.ttsConfigured && (
+                <button
+                  type="button"
+                  data-testid="voice-setup-notice"
+                  onClick={onOpenVoiceSettings}
+                  className="shrink-0 text-[11.5px] font-medium text-zinc-700 underline decoration-zinc-300 underline-offset-2 hover:text-zinc-900"
+                >
+                  {L('去配置', 'Configure')}
+                </button>
+              )}
             </div>
 
-            <div className="flex shrink-0 items-center gap-1">
-              {/* Desktop mode segmented switcher (instant crisp active pill, zero frame-lag offset) */}
-              <div
-                role="tablist"
-                aria-label={L('语音模式切换', 'Voice conversation mode')}
-                className="hidden grid-cols-2 gap-0.5 rounded-lg bg-zinc-100 p-0.5 sm:grid dark:bg-canvas"
-              >
+            <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
+              {isAudioActive && (
                 <button
                   type="button"
-                  role="tab"
-                  aria-selected={mode === 'direct'}
+                  data-testid="live-voice-barge-in"
+                  onClick={() => handleBargeIn(false)}
+                  className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-zinc-200/90 bg-transparent px-1.5 text-[11.5px] font-medium text-zinc-700 transition-colors hover:border-red-200 hover:bg-red-50/70 hover:text-red-700 sm:px-2"
+                >
+                  <Hand size={11}/>
+                  <span>{L('打断', 'Stop')}</span>
+                  <span className="hidden font-mono text-[10px] text-zinc-400 sm:inline">Esc</span>
+                </button>
+              )}
+
+              {mode === 'discuss' ? (
+                <button
+                  type="button"
                   data-testid="voice-mode-direct"
                   onClick={() => onModeChange('direct')}
-                  className={`flex h-6 items-center justify-center gap-1 whitespace-nowrap rounded-[6px] px-2 text-[11.5px] leading-none transition-colors ${
-                    mode === 'direct'
-                      ? 'bg-white font-medium text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.06)] ring-1 ring-zinc-200/90 dark:bg-elevated dark:ring-zinc-300/60'
-                      : 'text-zinc-500 hover:text-zinc-800'
-                  }`}
+                  className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-zinc-100 px-2 text-[11.5px] font-medium text-zinc-800 transition-colors hover:bg-zinc-200/70"
                 >
-                  <MessageSquare size={11.5} className="shrink-0"/>
-                  <span>{L('直接对话', 'Direct Chat')}</span>
+                  <Sparkles size={11} className="shrink-0"/>
+                  <span>{L('先聊需求', 'Discuss')}</span>
                 </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mode === 'discuss'}
-                  data-testid="voice-mode-discuss"
-                  onClick={() => onModeChange('discuss')}
-                  className={`flex h-6 items-center justify-center gap-1 whitespace-nowrap rounded-[6px] px-2 text-[11.5px] leading-none transition-colors ${
-                    mode === 'discuss'
-                      ? 'bg-white font-medium text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.06)] ring-1 ring-zinc-200/90 dark:bg-elevated dark:ring-zinc-300/60'
-                      : 'text-zinc-500 hover:text-zinc-800'
-                  }`}
-                >
-                  <Sparkles size={11.5} className="shrink-0"/>
-                  <span>{L('先聊需求', 'Discuss → Handoff')}</span>
-                </button>
-              </div>
-
-              <span aria-hidden="true" className="mx-0.5 hidden h-4 w-px bg-zinc-200 sm:inline-block"/>
+              ) : (
+                <HoverTooltip content={L('切到「先聊需求」整理摘要并一键交给交付 Agent', 'Switch to Discuss mode to draft a brief and hand off')} side="top">
+                  <button
+                    type="button"
+                    data-testid="voice-mode-discuss"
+                    onClick={() => onModeChange('discuss')}
+                    className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 sm:px-2"
+                  >
+                    <Sparkles size={11} className="shrink-0"/>
+                    <span>{L('先聊需求', 'Discuss')}</span>
+                  </button>
+                </HoverTooltip>
+              )}
 
               <HoverTooltip
                 content={
                   voiceInput.status === 'listening'
-                    ? L('停止实时收音', 'Stop live microphone')
+                    ? L('停止实时收音', 'Stop microphone')
                     : voiceInput.mode === 'server-stt'
-                      ? L('开启实时麦（VAD 开口打断 + 商业 STT）', 'Live mic (VAD barge-in + BYOK STT)')
+                      ? L('开启麦克风（VAD 打断 + 商业 STT）', 'Live mic (VAD barge-in + BYOK STT)')
                       : voiceInput.mode === 'browser-sr'
                         ? L('开启麦克风（浏览器识别 + 开口打断）', 'Live mic (Browser SR + Barge-in)')
-                        : L('可在下方输入框配合系统语音输入法或遥控器直接说话', 'Use system voice IME or Bluetooth remote in the composer below')
+                        : L('可直接在下方输入框使用系统语音输入法或遥控器', 'Use system voice IME or remote in the composer below')
                 }
                 side="top"
               >
@@ -309,24 +333,17 @@ export function LiveVoicePanel({
                   data-testid="live-voice-mic-button"
                   onClick={() => void voiceInput.toggle()}
                   aria-label={voiceInput.status === 'listening' ? L('停止录音', 'Stop microphone') : L('开始语音输入', 'Start voice input')}
-                  className={`ui-press inline-flex h-7 items-center gap-1 rounded-lg border px-2 text-[11.5px] font-medium transition-colors ${
+                  className={`ui-press grid h-6 w-6 shrink-0 place-items-center rounded-md transition-colors ${
                     voiceInput.status === 'listening'
-                      ? 'border-red-200 bg-red-50 text-red-700 hover:bg-red-100'
-                      : voiceInput.status === 'transcribing'
-                        ? 'border-amber-200 bg-amber-50 text-amber-800'
-                        : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900'
+                      ? 'bg-red-50 text-red-600 ring-1 ring-inset ring-red-200/80'
+                      : 'text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800'
                   }`}
                 >
                   {voiceInput.status === 'transcribing'
                     ? <Spinner size={11} label={L('转写', 'Transcribing')}/>
                     : voiceInput.status === 'listening'
-                      ? <MicOff size={12.5}/>
-                      : <Mic size={12.5}/>}
-                  <span className="hidden sm:inline">
-                    {voiceInput.status === 'listening'
-                      ? L('收音中', 'Listening')
-                      : L('说话', 'Speak')}
-                  </span>
+                      ? <MicOff size={13}/>
+                      : <Mic size={13}/>}
                 </button>
               </HoverTooltip>
 
@@ -335,12 +352,13 @@ export function LiveVoicePanel({
                   type="button"
                   onClick={onOpenVoiceSettings}
                   aria-label={L('打开语音设置', 'Open voice settings')}
-                  className="ui-press grid h-7 w-7 shrink-0 place-items-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  className="ui-press grid h-6 w-6 shrink-0 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
                 >
-                  <Settings2 size={14}/>
+                  <Settings2 size={13}/>
                 </button>
               </HoverTooltip>
-              <HoverTooltip content={L('关闭语音面板', 'Close voice panel')} side="top">
+
+              <HoverTooltip content={L('收起语音条', 'Hide voice bar')} side="top">
                 <button
                   type="button"
                   onClick={() => {
@@ -348,146 +366,60 @@ export function LiveVoicePanel({
                     onClose();
                   }}
                   aria-label={L('关闭语音面板', 'Close voice panel')}
-                  className="ui-press grid h-7 w-7 shrink-0 place-items-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  className="ui-press grid h-6 w-6 shrink-0 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
                 >
-                  <X size={14}/>
+                  <X size={13}/>
                 </button>
               </HoverTooltip>
             </div>
           </div>
 
-          {/* Mobile mode segmented bar (<640px) */}
-          <div
-            role="tablist"
-            aria-label={L('语音模式切换（移动）', 'Voice mode (mobile)')}
-            className="mt-2 grid grid-cols-2 gap-0.5 rounded-lg bg-zinc-100 p-0.5 sm:hidden dark:bg-canvas"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'direct'}
-              onClick={() => onModeChange('direct')}
-              className={`flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-[6px] px-2 text-[12px] transition-colors ${
-                mode === 'direct'
-                  ? 'bg-white font-medium text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.06)] ring-1 ring-zinc-200/90 dark:bg-elevated dark:ring-zinc-300/60'
-                  : 'text-zinc-500'
-              }`}
-            >
-              <MessageSquare size={12}/>
-              <span className="truncate">{L('直接对话', 'Direct Chat')}</span>
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'discuss'}
-              onClick={() => onModeChange('discuss')}
-              className={`flex h-7 items-center justify-center gap-1 whitespace-nowrap rounded-[6px] px-2 text-[12px] transition-colors ${
-                mode === 'discuss'
-                  ? 'bg-white font-medium text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.06)] ring-1 ring-zinc-200/90 dark:bg-elevated dark:ring-zinc-300/60'
-                  : 'text-zinc-500'
-              }`}
-            >
-              <Sparkles size={12}/>
-              <span className="truncate">{L('先聊需求 → 交付', 'Discuss → Handoff')}</span>
-            </button>
-          </div>
-
-          {/* Setup notice when Voice is off or missing key */}
-          {(!voiceConfig.enabled || !voiceConfig.ttsConfigured) && (
-            <div
-              data-testid="voice-setup-notice"
-              className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200/85 bg-amber-50/70 px-3 py-1.5 text-[12px] text-amber-800"
-            >
-              <span className="min-w-0 flex-1 leading-5">
-                {L('尚未启用或未配置商业 TTS 密钥，请前往设置中心填写火山引擎 / OpenAI Key。', 'Enable Voice and configure a Volcengine or OpenAI TTS key in Settings first.')}
-              </span>
-              <button
-                type="button"
-                onClick={onOpenVoiceSettings}
-                className="ui-press shrink-0 rounded-lg bg-accent px-2.5 py-1 text-[11.5px] font-medium text-accent-fg hover:opacity-90"
-              >
-                {L('去配置', 'Configure')}
-              </button>
+          {/* Razor-thin bottom VAD energy hairline while listening (zero extra box height) */}
+          {voiceInput.status === 'listening' && (
+            <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px] bg-zinc-200/60">
+              <div
+                className="h-full origin-left bg-zinc-600 transition-transform duration-75"
+                style={{ transform: `scaleX(${Math.max(0.05, voiceInput.level)})` }}
+              />
             </div>
           )}
 
-          {/* Live mic interim transcript + hairline RMS meter */}
-          {(voiceInput.status === 'listening' || voiceInput.interimText) && (
-            <div className="mt-2 rounded-xl border border-zinc-200/90 bg-zinc-50/80 px-3 py-1.5">
-              <div className="flex items-center justify-between gap-2 text-[12px] text-zinc-700">
-                <span className="min-w-0 truncate">
-                  {voiceInput.interimText || L('正在聆听，停顿后自动发送…', 'Listening — pauses automatically send…')}
-                </span>
-                <span className="shrink-0 font-mono text-[10.5px] text-zinc-400">VAD</span>
-              </div>
-              <div className="mt-1.5 h-[2px] w-full overflow-hidden rounded-full bg-zinc-200">
-                <div
-                  className="h-full origin-left rounded-full bg-accent transition-transform duration-75"
-                  style={{ transform: `scaleX(${Math.max(0.06, voiceInput.level)})` }}
-                />
-              </div>
-            </div>
-          )}
-
-          {/* Live spoken caption + Restrained Barge-in bar */}
-          {(isAudioActive || playback.error) && (
-            <div className="mt-2 flex flex-col gap-2 rounded-xl border border-zinc-200/90 bg-zinc-50/80 px-3 py-2 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0 flex-1">
-                {playback.activeSentence && (
-                  <p className="line-clamp-2 text-[12.5px] leading-5 text-zinc-800" data-testid="live-voice-caption">
-                    {playback.activeSentence}
-                  </p>
-                )}
-                {playback.error && (
-                  <div className="flex items-start gap-1.5 text-[12px] text-red-700">
-                    <AlertCircle size={13} className="mt-0.5 shrink-0"/>
-                    <span className="min-w-0 break-words">{playback.error}</span>
-                  </div>
-                )}
-              </div>
-              {isAudioActive && (
-                <button
-                  type="button"
-                  data-testid="live-voice-barge-in"
-                  onClick={() => handleBargeIn(false)}
-                  className="ui-press inline-flex h-7 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-red-200 bg-red-50 px-2.5 text-[12px] font-medium text-red-700 transition-colors hover:bg-red-100"
-                >
-                  <Hand size={12}/>
-                  <span>{L('随时打断', 'Interrupt')}</span>
-                  <kbd className="hidden rounded border border-red-200/80 bg-white/70 px-1 font-mono text-[10px] leading-4 text-red-600 sm:inline">Esc</kbd>
-                </button>
-              )}
-            </div>
-          )}
-
-          {/* Discuss -> Handoff editable Requirement Brief */}
+          {/* Discuss -> Handoff: expands cleanly ONLY when user explicitly opens Discuss mode */}
           {mode === 'discuss' && (
             <div
               data-testid="voice-discuss-brief-card"
-              className="mt-2 space-y-2 rounded-xl border border-zinc-200/85 bg-zinc-50/65 p-2.5"
+              className="mt-2 space-y-2 border-t border-zinc-200/75 pt-2"
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
-                  <Sparkles size={12} className="text-zinc-500"/>
-                  <span className="text-[12px] font-medium text-zinc-800">
+                  <span className="text-[11.5px] font-medium text-zinc-700">
                     {L('需求摘要 Brief', 'Requirement Brief')}
                   </span>
                   <span className="hidden text-[11px] text-zinc-400 sm:inline">
-                    {L('先口语聊清，再一键交给交付 Agent', 'Brainstorm aloud first, then hand off in one click')}
+                    {L('先口语聊清，再一键交给交付 Agent', 'Brainstorm aloud, then hand off in one click')}
                   </span>
                 </div>
-                {briefEdited && (
+                <div className="flex items-center gap-2.5">
+                  {briefEdited && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setBriefEdited(false);
+                        setBriefMarkdown(synthesizedBrief.markdown);
+                      }}
+                      className="text-[11px] text-zinc-500 underline underline-offset-2 hover:text-zinc-900"
+                    >
+                      {L('重新同步', 'Re-sync')}
+                    </button>
+                  )}
                   <button
                     type="button"
-                    onClick={() => {
-                      setBriefEdited(false);
-                      setBriefMarkdown(synthesizedBrief.markdown);
-                    }}
-                    className="text-[11px] text-zinc-500 underline underline-offset-2 hover:text-zinc-900"
+                    onClick={() => onModeChange('direct')}
+                    className="text-[11px] text-zinc-400 hover:text-zinc-700"
                   >
-                    {L('重新同步', 'Re-sync')}
+                    {L('收起回单行', 'Collapse')}
                   </button>
-                )}
+                </div>
               </div>
 
               <textarea
@@ -502,7 +434,7 @@ export function LiveVoicePanel({
                   '先用下方输入框或语音把模糊想法聊清楚，这里会自动提炼摘要；也可直接微调后一键交付…',
                   'Talk through rough ideas below — the brief updates live, or edit directly before handing off…'
                 )}
-                className="ui-field w-full resize-none rounded-lg border border-zinc-200 bg-white px-3 py-2 text-[12.5px] leading-5 text-zinc-800 placeholder:text-zinc-400"
+                className="ui-field w-full resize-none rounded-lg border border-zinc-200/90 bg-white px-2.5 py-1.5 text-[12px] leading-5 text-zinc-800 placeholder:text-zinc-400"
               />
 
               <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
@@ -521,7 +453,7 @@ export function LiveVoicePanel({
                   data-testid="voice-handoff-button"
                   disabled={handingOff || !briefMarkdown.trim()}
                   onClick={() => void handleHandoff()}
-                  className="ui-press inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.14)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
+                  className="ui-press inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.12)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
                 >
                   {handingOff ? <Spinner size={12} label={L('交付中', 'Handing off')}/> : <ArrowRight size={13}/>}
                   <span>{L('交给交付 Agent 执行', 'Hand off to Delivery Agent')}</span>
@@ -531,13 +463,6 @@ export function LiveVoicePanel({
               {handoffMessage && (
                 <p className="text-[11.5px] text-emerald-700" data-testid="voice-handoff-status">{handoffMessage}</p>
               )}
-            </div>
-          )}
-
-          {voiceInput.error && (
-            <div className="mt-2 flex items-start gap-1.5 text-[11.5px] text-amber-800">
-              <AlertCircle size={13} className="mt-0.5 shrink-0"/>
-              <span className="min-w-0 break-words">{voiceInput.error}</span>
             </div>
           )}
         </section>

@@ -715,14 +715,26 @@ html[data-theme="dark"] .ui-kitten-reply-header {
   display: none;
 }
 
-/* ---------- 轻量语音对话（克制细线条声波 + 原生浮层阴影，严格适配亮/暗与全站主题） ---------- */
+/* ---------- 轻量语音对话（极致低侵入：hover 淡入朗读、细线条声波与轻盈单行浮条） ---------- */
+/* 助手消息朗读触发器：融入 .ui-send-time-row 底栏不占额外行高；
+   桌面端默认完全隐藏，仅悬停或键盘聚焦该轮消息时淡入；正在朗读该条消息时常显停止态；触屏端弱显。 */
+.ui-voice-turn-action { opacity: .58; pointer-events: auto; transition: opacity 120ms ease-out; }
+.ui-voice-turn-action[data-speaking="true"] { opacity: 1; pointer-events: auto; }
+@media (hover: hover) and (pointer: fine) {
+  .ui-voice-turn-action { opacity: 0; pointer-events: none; transition: opacity 120ms ease-out; }
+  .ui-send-time-row:hover .ui-voice-turn-action,
+  .ui-send-time-row:focus-within .ui-voice-turn-action,
+  .ui-voice-turn-action:focus,
+  .ui-voice-turn-action[data-speaking="true"] { opacity: 1; pointer-events: auto; }
+}
+
 .ui-voice-dock {
-  background: rgb(var(--elevated) / .96);
-  box-shadow: 0 10px 30px -10px rgba(24, 24, 27, .12), 0 1px 4px rgba(24, 24, 27, .05);
+  background: rgb(var(--elevated) / .94);
+  box-shadow: 0 4px 16px -6px rgba(24, 24, 27, .07), 0 1px 2px rgba(24, 24, 27, .04);
 }
 html[data-theme="dark"] .ui-voice-dock {
-  background: rgb(var(--elevated) / .96);
-  box-shadow: 0 16px 40px -10px rgba(0, 0, 0, .52), 0 0 0 1px rgba(255, 255, 255, .05);
+  background: rgb(var(--elevated) / .94);
+  box-shadow: 0 8px 24px -8px rgba(0, 0, 0, .38), 0 0 0 1px rgba(255, 255, 255, .04);
 }
 
 .ui-voice-bars {

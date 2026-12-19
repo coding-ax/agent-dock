@@ -59,16 +59,17 @@ export function formatTurnExecutionMeta(input: {
  * 不贴卡片也不挤下一条消息。
  * 桌面端靠悬停或键盘聚焦出现；触摸设备没有 hover，CSS 让它常驻成一行小字（见 index.css）。
  */
-export const SendTimeHint = memo(function SendTimeHint({ timestamp, align = 'left', kind }: { timestamp: string; align?: 'left' | 'right'; kind?: string }) {
+export const SendTimeHint = memo(function SendTimeHint({ timestamp, align = 'left', kind, inline = false }: { timestamp: string; align?: 'left' | 'right'; kind?: string; inline?: boolean }) {
   const L = useBi();
   const resolvedKind = kind === '完成' || kind === 'Done' ? L("完成", "Done") : (kind === '发送' || kind === 'Sent' || !kind ? L("发送", "Sent") : kind);
   const timeText = formatSendTime(timestamp);
   if (!timeText) return null;
+  const posClass = inline ? '' : `absolute -bottom-7 ${align === 'right' ? 'right-0' : 'left-0'} z-10 `;
   return <time
     dateTime={timestamp}
     title={L(`${resolvedKind}于 ${formatSendTimeTitle(timestamp)}`, `${resolvedKind} at ${formatSendTimeTitle(timestamp)}`)}
     tabIndex={-1}
-    className={`ui-send-time absolute -bottom-7 ${align === 'right' ? 'right-0' : 'left-0'} z-10 select-none whitespace-nowrap py-0.5 text-[11px] leading-3 tabular-nums text-zinc-500 outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50`}
+    className={`ui-send-time ${posClass}select-none whitespace-nowrap py-0.5 text-[11px] leading-3 tabular-nums text-zinc-500 outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50`}
   >{resolvedKind} {timeText}</time>;
 });
 
@@ -96,17 +97,20 @@ export const TimelineTurn = memo(function TimelineTurn({
   turnId,
   time,
   executionMeta,
+  voiceAction,
   children
 }: {
   turnId: string;
   time?: { timestamp: string; align?: 'left' | 'right'; kind?: string };
   executionMeta?: TurnExecutionMeta;
+  /** 仅在启用语音后挂载于底栏同行的低侵入朗读按钮（桌面 hover/focus-within 淡入，不占额外行高）。 */
+  voiceAction?: ReactNode;
   children: ReactNode;
 }) {
   const L = useBi();
   const title = time ? formatSendTimeTitle(time.timestamp) : '';
   const kind = time?.kind === '完成' || time?.kind === 'Done' ? L("完成", "Done") : (time?.kind === '发送' || time?.kind === 'Sent' || !time?.kind ? L("发送", "Sent") : time.kind);
-  const hasFooterRow = Boolean(time || executionMeta);
+  const hasFooterRow = Boolean(time || executionMeta || voiceAction);
   const metaAlignClass = time?.align === 'right' ? 'left-0' : 'right-0';
   return <div
     className={`relative ${hasFooterRow ? 'ui-send-time-row mb-10' : ''} ${time ? 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/40 focus-visible:ring-offset-4 focus-visible:ring-offset-canvas' : ''}`}
@@ -114,7 +118,14 @@ export const TimelineTurn = memo(function TimelineTurn({
     {...(time ? { tabIndex: 0, role: 'group', 'aria-label': L(`${kind}于 ${title}`, `${kind} at ${title}`) } : {})}
   >
     {children}
-    {time && <SendTimeHint timestamp={time.timestamp} align={time.align} kind={time.kind}/>}
+    {voiceAction ? (
+      <div className={`pointer-events-none absolute -bottom-7 ${time?.align === 'right' ? 'right-0' : 'left-0'} z-10 flex items-center gap-2`}>
+        {time && <SendTimeHint timestamp={time.timestamp} align={time.align} kind={time.kind} inline/>}
+        {voiceAction}
+      </div>
+    ) : (
+      time && <SendTimeHint timestamp={time.timestamp} align={time.align} kind={time.kind}/>
+    )}
     {executionMeta && (
       <span
         title={executionMeta.title}
