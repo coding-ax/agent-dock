@@ -205,7 +205,10 @@ describe('Voice Settings & LiveVoicePanel bilingual rendering (zero CJK leak in 
           createElement(
             AntdScope,
             null,
-            createElement(LiveVoicePanel, {
+            createElement(
+              TooltipProvider,
+              null,
+              createElement(LiveVoicePanel, {
               open: true,
               session: sampleSession,
               sessions: [sampleSession],
@@ -223,7 +226,7 @@ describe('Voice Settings & LiveVoicePanel bilingual rendering (zero CJK leak in 
               onInterruptAgent: () => undefined,
               onOpenVoiceSettings: () => undefined,
               onClose: () => undefined
-            })
+            }))
           )
         )
       )

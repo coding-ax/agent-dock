@@ -1872,9 +1872,11 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
 
   const discussionTurns = useMemo<VoiceDiscussionTurn[]>(() => {
     if (!voiceOpen || voiceMode !== 'discuss') return [];
-    const list = (events.data ?? []).filter(item => item.sequence > discussStartSeq && item.type === 'text' && typeof item.data?.text === 'string');
+    const allTextEvents = (events.data ?? []).filter(item => item.type === 'text' && typeof item.data?.text === 'string');
+    const freshDiscussEvents = allTextEvents.filter(item => item.sequence > discussStartSeq);
+    const sourceEvents = freshDiscussEvents.length > 0 ? freshDiscussEvents : allTextEvents;
     const merged: VoiceDiscussionTurn[] = [];
-    for (const item of list) {
+    for (const item of sourceEvents) {
       const role: 'user' | 'assistant' = item.data.role === 'user' ? 'user' : 'assistant';
       const chunk = String(item.data.text);
       const prev = merged.at(-1);
@@ -1884,7 +1886,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         merged.push({ role, text: chunk });
       }
     }
-    return merged;
+    return freshDiscussEvents.length > 0 ? merged : merged.slice(-4);
   }, [voiceOpen, voiceMode, events.data, discussStartSeq]);
 
   const handleHandoffBrief = useCallback(async (targetSessionId: string, handoffPrompt: string) => {

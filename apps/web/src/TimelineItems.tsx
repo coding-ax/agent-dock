@@ -1161,7 +1161,7 @@ export const TimelineItem = memo(function TimelineItem({
   const renderSpeakButton = (speakSource: string) => {
     if (!onSpeakText || streaming || !speakSource.trim()) return null;
     return (
-      <div className="-mt-3 mb-3 flex items-center">
+      <div className="-mt-2.5 mb-2.5 flex items-center">
         <button
           type="button"
           data-testid="message-speak-button"
@@ -1169,13 +1169,15 @@ export const TimelineItem = memo(function TimelineItem({
           onClick={() => onSpeakText(event.id, speakSource)}
           aria-label={isSpeakingThis ? L('停止朗读此条消息', 'Stop reading message') : L('朗读此条消息正文', 'Read message prose aloud')}
           title={isSpeakingThis ? L('停止朗读', 'Stop reading') : L('朗读正文（跳过思考与代码噪音）', 'Read aloud (skips thinking & code noise)')}
-          className={`ui-press inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-[11.5px] transition-colors ${
+          className={`ui-press inline-flex h-6 items-center gap-1.5 rounded-full border px-2 text-[11px] font-medium transition-colors ${
             isSpeakingThis
-              ? 'bg-emerald-50 text-emerald-700 hover:bg-emerald-100'
-              : 'text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700'
+              ? 'border-accent/25 bg-accent-soft text-accent'
+              : 'border-transparent bg-transparent text-zinc-400 hover:border-zinc-200 hover:bg-zinc-50 hover:text-zinc-700'
           }`}
         >
-          {isSpeakingThis ? <Square size={10} fill="currentColor"/> : <Volume2 size={12}/>}
+          {isSpeakingThis
+            ? <span className="ui-voice-bars" data-active="true" aria-hidden="true"><i/><i/><i/></span>
+            : <Volume2 size={12}/>}
           <span>{isSpeakingThis ? L('停止', 'Stop') : L('朗读', 'Speak')}</span>
         </button>
       </div>

@@ -1645,13 +1645,15 @@ export function Composer({ sessionId, state, value, references, quotedText, onCl
               onClick={onToggleVoice}
               className={`ui-press grid h-11 w-11 shrink-0 place-items-center rounded-xl transition-colors touch-manipulation sm:h-8 sm:w-8 sm:rounded-lg ${
                 voiceSpeaking
-                  ? 'bg-emerald-600 text-white hover:bg-emerald-500'
+                  ? 'bg-accent text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.14)]'
                   : voiceOpen
-                    ? 'bg-zinc-900 text-white hover:bg-zinc-700'
+                    ? 'bg-accent-soft text-accent ring-1 ring-accent/20'
                     : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'
               }`}
             >
-              <AudioLines size={15}/>
+              {voiceSpeaking
+                ? <span className="ui-voice-bars" data-active="true" aria-hidden="true"><i/><i/><i/></span>
+                : <AudioLines size={15}/>}
             </button>
           </HoverTooltip>
         )}

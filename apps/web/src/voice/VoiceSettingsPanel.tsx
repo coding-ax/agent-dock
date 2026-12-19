@@ -359,10 +359,10 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
   return (
     <div className={flat ? 'space-y-4' : 'mx-auto max-w-2xl space-y-4'} data-testid="voice-settings-panel">
       <SettingsCard className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <Volume2 size={15} className="text-zinc-600"/>
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <Volume2 size={15} className="shrink-0 text-zinc-600"/>
               <span className="text-[13.5px] font-semibold text-zinc-900">
                 {L('启用轻量级语音对话', 'Enable Lightweight Voice Conversation')}
               </span>
@@ -379,18 +379,23 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
               )}
             </p>
           </div>
-          <Switch
-            checked={draft.enabled}
-            onChange={checked => patch({ enabled: checked })}
-            aria-label={L('启用语音对话开关', 'Toggle voice conversation')}
-          />
+          <div className="shrink-0 pt-0.5">
+            <Switch
+              checked={draft.enabled}
+              onChange={checked => patch({ enabled: checked })}
+              aria-label={L('启用语音对话开关', 'Toggle voice conversation')}
+            />
+          </div>
         </div>
 
         <div className="grid grid-cols-1 gap-3.5 border-t border-zinc-100 pt-3.5 sm:grid-cols-2">
           <div data-settings-field="voice-tts-provider">
-            <label className={labelClass}>{L('商业 TTS 服务商', 'Commercial TTS Provider')}</label>
+            <div className="flex h-5 items-center">
+              <label className={labelClass}>{L('商业 TTS 服务商', 'Commercial TTS Provider')}</label>
+            </div>
             <div className="mt-1.5">
               <CompactSelect
+                size="sm"
                 value={draft.ttsProvider}
                 options={providerOptions}
                 placeholder={L('选择 TTS 服务商', 'Select TTS provider')}
@@ -401,24 +406,42 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
           </div>
 
           <div data-settings-field="voice-speed">
-            <div className="flex items-center justify-between">
+            <div className="flex h-5 items-center justify-between gap-2">
               <label className={labelClass}>{L('播报语速', 'Speech Speed')}</label>
-              <span className="font-mono text-[12px] text-zinc-600 tabular-nums">{draft.speed.toFixed(2)}x</span>
+              <div className="flex items-center gap-0.5">
+                {[0.9, 1.0, 1.15, 1.3].map(preset => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => patch({ speed: preset })}
+                    className={`rounded-md px-1.5 py-0.5 font-mono text-[11px] tabular-nums transition-colors ${
+                      Math.abs(draft.speed - preset) < 0.03
+                        ? 'bg-accent font-medium text-accent-fg'
+                        : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800'
+                    }`}
+                  >
+                    {preset.toFixed(preset === 1.15 ? 2 : 1)}x
+                  </button>
+                ))}
+                <span className="ml-1 font-mono text-[11.5px] font-medium text-zinc-700 tabular-nums">{draft.speed.toFixed(2)}x</span>
+              </div>
             </div>
-            <input
-              type="range"
-              min={0.6}
-              max={1.8}
-              step={0.05}
-              value={draft.speed}
-              onChange={e => patch({ speed: Number(e.target.value) })}
-              aria-label={L('播报语速', 'Speech Speed')}
-              className="mt-2.5 h-1.5 w-full cursor-pointer accent-zinc-900"
-            />
-            <div className="mt-1 flex justify-between text-[11px] text-zinc-400">
-              <span>0.6x</span>
-              <span>1.0x</span>
-              <span>1.8x</span>
+            <div className="mt-1.5 flex h-8 flex-col justify-center">
+              <input
+                type="range"
+                min={0.6}
+                max={1.8}
+                step={0.05}
+                value={draft.speed}
+                onChange={e => patch({ speed: Number(e.target.value) })}
+                aria-label={L('播报语速', 'Speech Speed')}
+                className="ui-voice-range w-full cursor-pointer"
+              />
+              <div className="mt-1 flex justify-between font-mono text-[10px] leading-none text-zinc-400">
+                <span>0.6x</span>
+                <span>1.0x</span>
+                <span>1.8x</span>
+              </div>
             </div>
           </div>
         </div>
@@ -427,9 +450,12 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
           <div className="space-y-3.5 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3.5">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className={labelClass}>{L('鉴权模式', 'Auth Mode')}</label>
+                <div className="flex h-5 items-center">
+                  <label className={labelClass}>{L('鉴权模式', 'Auth Mode')}</label>
+                </div>
                 <div className="mt-1.5">
                   <CompactSelect
+                    size="sm"
                     value={draft.volcAuthMode}
                     options={volcAuthOptions}
                     placeholder={L('选择鉴权方式', 'Select auth mode')}
@@ -439,7 +465,9 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                 </div>
               </div>
               <div>
-                <label className={labelClass}>{L('Resource ID（模型资源包）', 'Resource ID')}</label>
+                <div className="flex h-5 items-center">
+                  <label className={labelClass}>{L('Resource ID（模型资源包）', 'Resource ID')}</label>
+                </div>
                 <Input
                   className="mt-1.5"
                   value={draft.volcResourceId}
@@ -454,11 +482,13 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className={labelClass}>
-                  {draft.volcAuthMode === 'app-access'
-                    ? L('AppID（必填）', 'AppID (Required)')
-                    : L('AppID（可选）', 'AppID (Optional)')}
-                </label>
+                <div className="flex h-5 items-center">
+                  <label className={labelClass}>
+                    {draft.volcAuthMode === 'app-access'
+                      ? L('AppID（必填）', 'AppID (Required)')
+                      : L('AppID（可选）', 'AppID (Optional)')}
+                  </label>
+                </div>
                 <Input
                   className="mt-1.5"
                   value={draft.volcAppId}
@@ -468,7 +498,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
               </div>
 
               <div data-settings-field="voice-api-key">
-                <div className="flex items-center justify-between">
+                <div className="flex h-5 items-center justify-between">
                   <label className={labelClass}>
                     {draft.volcAuthMode === 'api-key' ? L('API Key（X-Api-Key）', 'API Key (X-Api-Key)') : L('Access Token', 'Access Token')}
                   </label>
@@ -498,9 +528,12 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className={labelClass}>{L('常用豆包音色预设', 'Doubao Voice Preset')}</label>
+                <div className="flex h-5 items-center">
+                  <label className={labelClass}>{L('常用豆包音色预设', 'Doubao Voice Preset')}</label>
+                </div>
                 <div className="mt-1.5">
                   <CompactSelect
+                    size="sm"
                     value={draft.volcSpeaker}
                     options={volcSpeakerOptions}
                     placeholder={L('选择豆包音色预设', 'Select Doubao voice preset')}
@@ -516,7 +549,9 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                 </div>
               </div>
               <div>
-                <label className={labelClass}>{L('自定义音色 ID（Speaker）', 'Custom Speaker ID')}</label>
+                <div className="flex h-5 items-center">
+                  <label className={labelClass}>{L('自定义音色 ID（Speaker）', 'Custom Speaker ID')}</label>
+                </div>
                 <Input
                   className="mt-1.5"
                   value={draft.volcSpeaker}
@@ -536,10 +571,10 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                         key={ep.id}
                         type="button"
                         onClick={() => patch({ volcBaseUrl: ep.url })}
-                        className={`rounded-md border px-2 py-0.5 text-[11px] transition-colors ${
+                        className={`rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
                           draft.volcBaseUrl.trim() === ep.url
-                            ? 'border-zinc-900 bg-zinc-900 text-white'
-                            : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300'
+                            ? 'border-accent bg-accent text-accent-fg'
+                            : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900'
                         }`}
                       >
                         {ep.id === 'sg' ? L('新加坡节点', 'Singapore') : L('中国区节点', 'China')}
@@ -560,7 +595,9 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
           <div className="space-y-3.5 rounded-xl border border-zinc-200/80 bg-zinc-50/60 p-3.5">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className={labelClass}>{L('Base URL', 'Base URL')}</label>
+                <div className="flex h-5 items-center">
+                  <label className={labelClass}>{L('Base URL', 'Base URL')}</label>
+                </div>
                 <Input
                   className="mt-1.5"
                   value={draft.openaiBaseUrl}
@@ -569,7 +606,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                 />
               </div>
               <div data-settings-field="voice-api-key">
-                <div className="flex items-center justify-between">
+                <div className="flex h-5 items-center justify-between">
                   <label className={labelClass}>{L('API Key', 'API Key')}</label>
                   {saved.openai.hasApiKey && !draft.clearOpenaiKey && (
                     <button
@@ -597,7 +634,9 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
 
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div>
-                <label className={labelClass}>{L('模型（Model）', 'Model')}</label>
+                <div className="flex h-5 items-center">
+                  <label className={labelClass}>{L('模型（Model）', 'Model')}</label>
+                </div>
                 <Input
                   className="mt-1.5"
                   value={draft.openaiModel}
@@ -606,9 +645,12 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                 />
               </div>
               <div>
-                <label className={labelClass}>{L('音色（Voice）', 'Voice')}</label>
+                <div className="flex h-5 items-center">
+                  <label className={labelClass}>{L('音色（Voice）', 'Voice')}</label>
+                </div>
                 <div className="mt-1.5">
                   <CompactSelect
+                    size="sm"
                     value={draft.openaiVoice}
                     options={openaiVoiceOptions}
                     placeholder={L('选择音色', 'Select voice')}
@@ -623,9 +665,12 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
 
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
           <div>
-            <label className={labelClass}>{L('代码块与表格朗读策略', 'Code Block & Table Handling')}</label>
+            <div className="flex h-5 items-center">
+              <label className={labelClass}>{L('代码块与表格朗读策略', 'Code Block & Table Handling')}</label>
+            </div>
             <div className="mt-1.5">
               <CompactSelect
+                size="sm"
                 value={draft.codeBlockMode}
                 options={codeBlockOptions}
                 placeholder={L('选择代码块策略', 'Select code block handling')}
@@ -655,9 +700,12 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
         >
           <div className="space-y-3 pt-1">
             <div>
-              <label className={labelClass}>{L('STT 服务商', 'STT Provider')}</label>
+              <div className="flex h-5 items-center">
+                <label className={labelClass}>{L('STT 服务商', 'STT Provider')}</label>
+              </div>
               <div className="mt-1.5">
                 <CompactSelect
+                  size="sm"
                   value={draft.sttProvider}
                   options={sttProviderOptions}
                   placeholder={L('选择 STT 服务商', 'Select STT provider')}
@@ -676,7 +724,9 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
             {draft.sttProvider !== 'none' && (
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className={labelClass}>{L('STT 端点 URL', 'STT Endpoint URL')}</label>
+                  <div className="flex h-5 items-center">
+                    <label className={labelClass}>{L('STT 端点 URL', 'STT Endpoint URL')}</label>
+                  </div>
                   <Input
                     className="mt-1.5"
                     value={draft.sttBaseUrl}
@@ -685,7 +735,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                   />
                 </div>
                 <div>
-                  <div className="flex items-center justify-between">
+                  <div className="flex h-5 items-center justify-between">
                     <label className={labelClass}>{L('STT API Key / Token', 'STT API Key / Token')}</label>
                     {saved.stt.hasApiKey && !draft.clearSttKey && (
                       <button
@@ -713,7 +763,9 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                 {draft.sttProvider === 'volcengine' ? (
                   <>
                     <div>
-                      <label className={labelClass}>{L('火山 ASR AppID（可选）', 'Volcengine ASR AppID (Optional)')}</label>
+                      <div className="flex h-5 items-center">
+                        <label className={labelClass}>{L('火山 ASR AppID（可选）', 'Volcengine ASR AppID (Optional)')}</label>
+                      </div>
                       <Input
                         className="mt-1.5"
                         value={draft.sttVolcAppId}
@@ -722,7 +774,9 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                       />
                     </div>
                     <div>
-                      <label className={labelClass}>{L('ASR Resource ID', 'ASR Resource ID')}</label>
+                      <div className="flex h-5 items-center">
+                        <label className={labelClass}>{L('ASR Resource ID', 'ASR Resource ID')}</label>
+                      </div>
                       <Input
                         className="mt-1.5"
                         value={draft.sttVolcResourceId}
@@ -734,7 +788,9 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                 ) : (
                   <>
                     <div>
-                      <label className={labelClass}>{L('识别模型', 'Transcription Model')}</label>
+                      <div className="flex h-5 items-center">
+                        <label className={labelClass}>{L('识别模型', 'Transcription Model')}</label>
+                      </div>
                       <Input
                         className="mt-1.5"
                         value={draft.sttModel}
@@ -743,7 +799,9 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                       />
                     </div>
                     <div>
-                      <label className={labelClass}>{L('识别语言（可选）', 'Language Hint (Optional)')}</label>
+                      <div className="flex h-5 items-center">
+                        <label className={labelClass}>{L('识别语言（可选）', 'Language Hint (Optional)')}</label>
+                      </div>
                       <Input
                         className="mt-1.5"
                         value={draft.sttLanguage}
@@ -768,9 +826,13 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
             data-testid="voice-test-button"
             disabled={!canTest && !testing}
             onClick={() => void handleTestVoice()}
-            className="ui-press inline-flex h-9 items-center gap-1.5 rounded-lg border border-zinc-300 bg-white px-3 text-[12.5px] font-medium text-zinc-800 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-45"
+            className={`ui-press inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-[12.5px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+              testing
+                ? 'border-accent/30 bg-accent-soft text-accent'
+                : 'border-zinc-300 bg-white text-zinc-800 hover:bg-zinc-50'
+            }`}
           >
-            {testing ? <Square size={12} fill="currentColor"/> : <Play size={12} fill="currentColor"/>}
+            {testing ? <Square size={11} fill="currentColor"/> : <Play size={11} fill="currentColor"/>}
             <span>{testing ? L('停止试听', 'Stop Preview') : L('试听声音', 'Test Voice')}</span>
           </button>
         </div>
@@ -780,8 +842,8 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
             role="status"
             className={`flex items-start gap-2 rounded-lg border px-3 py-2 text-[12px] ${
               feedback.ok
-                ? 'border-emerald-200 bg-emerald-50/70 text-emerald-800'
-                : 'border-red-200 bg-red-50/80 text-red-700'
+                ? 'border-emerald-200/85 bg-emerald-50 text-emerald-700'
+                : 'border-red-200/85 bg-red-50 text-red-700'
             }`}
           >
             {feedback.ok ? <Check size={14} className="mt-0.5 shrink-0"/> : <AlertTriangle size={14} className="mt-0.5 shrink-0"/>}
