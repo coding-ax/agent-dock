@@ -259,7 +259,9 @@ describe('Web i18n catalog integrity, AntD/dayjs sync & bilingual Settings searc
       'output-plugins/OutputPluginsCenterPanel.tsx',
       'output-plugins/SessionOutputPluginsDialog.tsx',
       'rich-markdown/RichBlocks.tsx',
-      'rich-markdown/MathRenderer.tsx'
+      'rich-markdown/MathRenderer.tsx',
+      'voice/VoiceSettingsPanel.tsx',
+      'voice/LiveVoicePanel.tsx'
     ];
     const webSrc = resolve(__dirname, '..');
     const violations: string[] = [];

@@ -7,12 +7,15 @@ import {
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
   BUILTIN_RICH_BLOCKS_PLUGIN_ID,
   classifyHerderBlockedKind,
+  DEFAULT_PUBLIC_VOICE_CONFIG,
   defaultOutputPluginRegistry,
   isAskUserQuestionSkipped,
   isSessionOrchestratorActive,
+  isSpeakableAssistantEvent,
   mergeSessionOutputPluginsPatch,
   outputPluginInstanceKey,
   resolveEngineCapabilities,
+  SentenceChunker,
   summarizeHerderBlockedPrompt,
   TASK_RECOVERY_ORIGIN,
   type AskUserQuestionAnswerItem,
@@ -23,7 +26,9 @@ import {
   type OutputPluginRegistry,
   type OutputPluginsGlobalConfig,
   type SessionOrchestratorMode,
-  type TaskRecoveryRecord
+  type TaskRecoveryRecord,
+  type VoiceConversationMode,
+  type VoiceDiscussionTurn
 } from '@agent-dock/agent-dock-shared';
 import { api, type Agent, type AgentModelsResult, type AggregatedSessionsResponse, type AssistantState, type AssistantTask, type DockEvent, type EngineCapabilities, type ExecutionEngineId, type LlmAssistContext, type Session, type SessionEngineMeta, type Task } from './api';
 import { AiTextAssistControl, useAiFlash } from './AiTextAssist';
@@ -88,6 +93,8 @@ import type { SelectionExportPayload } from './selection-image-export';
 import { getSessionStarterPrompts } from './prompt-templates';
 import { evaluateHerderAutoTakeover, herderAutoTakeoverState, isDesktopViewport } from './herder-blocked-ux';
 import { useBi, useLocale, useT } from './i18n';
+import { LiveVoicePanel } from './voice/LiveVoicePanel';
+import { useVoicePlaybackState, voicePlaybackController } from './voice/playback-controller';
 import { isRemoteNodeId } from './nodes/node-routing';
 import { NODES_QUERY_KEY, NODES_SESSIONS_QUERY_KEY } from './nodes/useNodes';
 import {
@@ -452,6 +459,39 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   }, [session.id]);
   const [actionError, setActionError] = useState<string>(); const [archiveConfirm, setArchiveConfirm] = useState(false); const [mainArchiveBlocked, setMainArchiveBlocked] = useState(false); const [releaseConfirm, setReleaseConfirm] = useState(false);
   useEffect(() => { setReleaseConfirm(false); }, [session.id]);
+  const voiceConfigQuery = useQuery({
+    queryKey: ['voice-config'],
+    queryFn: api.voiceConfig,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false,
+    retry: false
+  });
+  const voiceConfig = voiceConfigQuery.data?.config ?? DEFAULT_PUBLIC_VOICE_CONFIG;
+  const voicePlayback = useVoicePlaybackState();
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [voiceMode, setVoiceMode] = useState<VoiceConversationMode>('direct');
+  const [discussStartSeq, setDiscussStartSeq] = useState<number>(0);
+  const voiceStartSeqRef = useRef<number>(Number.MAX_SAFE_INTEGER);
+  const voiceChunkerRef = useRef<SentenceChunker | null>(null);
+  const voiceOpenRef = useRef(voiceOpen);
+  voiceOpenRef.current = voiceOpen;
+  const voiceConfigRef = useRef(voiceConfig);
+  voiceConfigRef.current = voiceConfig;
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+
+  useEffect(() => {
+    voicePlaybackController.setVoiceProfileFingerprint(
+      `${voiceConfig.ttsProvider}:${voiceConfig.volcengine.speaker}:${voiceConfig.openai.voice}:${voiceConfig.speed}:${voiceConfig.codeBlockMode}`
+    );
+  }, [voiceConfig.ttsProvider, voiceConfig.volcengine.speaker, voiceConfig.openai.voice, voiceConfig.speed, voiceConfig.codeBlockMode]);
+
+  useEffect(() => {
+    voicePlaybackController.interrupt();
+    voiceChunkerRef.current?.reset();
+    voiceStartSeqRef.current = Number.MAX_SAFE_INTEGER;
+    setVoiceOpen(false);
+  }, [session.id]);
   const composerTextarea = useRef<ComposerEditorHandle>(null);
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
@@ -966,7 +1006,15 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   // 两次触发（Enter + 点击）；重复请求最终由服务端的 clientMessageId 兜底。
   const sendInFlight = useRef(false);
   const send = useMutation({
-    mutationFn: ({ message, mode, clientMessageId }: { message: string; mode: SendMode; placement: OptimisticMessage['placement']; draft: string; references: ComposerReference[]; quote?: string; optimisticId: string; clientMessageId: string }) => api.send(session.id, message, mode, undefined, clientMessageId),
+    mutationFn: ({ message, mode, clientMessageId, voiceMode: reqVoiceMode }: { message: string; mode: SendMode; placement: OptimisticMessage['placement']; draft: string; references: ComposerReference[]; quote?: string; optimisticId: string; clientMessageId: string; voiceMode?: VoiceConversationMode }) =>
+      api.send(
+        session.id,
+        message,
+        mode,
+        undefined,
+        clientMessageId,
+        reqVoiceMode ? { voiceMode: reqVoiceMode, voiceLocale: locale } : undefined
+      ),
     onMutate: variables => {
       setActionError(undefined);
       setOptimisticMessages(current => [...current, { id: variables.optimisticId, prompt: variables.message, createdAt: new Date().toISOString(), placement: variables.placement, ...(variables.mode === 'interrupt' ? { interrupting: true } : {}) }]);
@@ -1497,6 +1545,28 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
           item.id === session.id ? applySessionActivityFromSseEvent(item, event) : item
         )));
       }
+      // Voice Sidecar: strictly consume live assistant_text prose only (thinking / tool_call / tool_result are never spoken).
+      const activeVoiceCfg = voiceConfigRef.current;
+      if (voiceOpenRef.current && activeVoiceCfg.enabled && activeVoiceCfg.ttsConfigured && activeVoiceCfg.autoSpeak) {
+        if (typeof event.sequence === 'number' && event.sequence > voiceStartSeqRef.current && isSpeakableAssistantEvent(event)) {
+          if (!voiceChunkerRef.current) {
+            voiceChunkerRef.current = new SentenceChunker({
+              locale: localeRef.current,
+              codeBlockMode: activeVoiceCfg.codeBlockMode
+            });
+          }
+          const sentences = voiceChunkerRef.current.push(event.data.text);
+          if (sentences.length > 0) {
+            voicePlaybackController.enqueue(sentences, { locale: localeRef.current, messageId: event.id });
+          }
+        } else if (event.type === 'completed' && voiceChunkerRef.current) {
+          const tail = voiceChunkerRef.current.flush();
+          if (tail.length > 0) {
+            voicePlaybackController.enqueue(tail, { locale: localeRef.current, messageId: event.id });
+          }
+          voiceChunkerRef.current.reset();
+        }
+      }
     }
   });
 
@@ -1694,6 +1764,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       message = buildPrompt(submittedValue, composerReferences, advertisedCommands.map(command => command.name), quote);
     }
     if (!message) return;
+    // Barge-in: sending a new message immediately stops ongoing TTS playback.
+    voicePlaybackController.interrupt();
+    voiceChunkerRef.current?.reset();
     const mode = busyStates.has(session.state) ? sendMode : 'queue';
     // 落点在提交时就定：马上执行的进时间线并回到底部；要排队的只进「等待发送」面板，时间线不动。
     const placement = startsImmediately(session.state, mode, tasks.data) ? 'timeline' : 'queue';
@@ -1705,9 +1778,129 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     setPrompt('');
     if (activePaperQuote) setPaperQuote(undefined);
     sendInFlight.current = true;
+    const activeVoiceMode = voiceOpen && (voiceMode === 'discuss' || voiceConfig.injectVoiceStyleHint)
+      ? voiceMode
+      : undefined;
     // 每次提交一个 id；同一次提交被浏览器重放时请求体不变，服务端据此去重。
-    send.mutate({ message, mode, placement, draft: submittedValue, references: composerReferences, quote, optimisticId: createOptimisticMessageId(), clientMessageId: createClientMessageId() });
+    send.mutate({ message, mode, placement, draft: submittedValue, references: composerReferences, quote, optimisticId: createOptimisticMessageId(), clientMessageId: createClientMessageId(), ...(activeVoiceMode ? { voiceMode: activeVoiceMode } : {}) });
   };
+
+  const latestEventSequence = useMemo(
+    () => (events.data ?? []).reduce((max, item) => Math.max(max, item.sequence), 0),
+    [events.data]
+  );
+
+  const handleToggleVoice = useCallback(() => {
+    setVoiceOpen(current => {
+      const next = !current;
+      if (next) {
+        voiceStartSeqRef.current = latestEventSequence;
+        voiceChunkerRef.current = new SentenceChunker({
+          locale,
+          codeBlockMode: voiceConfig.codeBlockMode
+        });
+        setDiscussStartSeq(latestEventSequence);
+      } else {
+        voicePlaybackController.interrupt();
+        voiceChunkerRef.current?.reset();
+        voiceStartSeqRef.current = Number.MAX_SAFE_INTEGER;
+      }
+      return next;
+    });
+  }, [latestEventSequence, locale, voiceConfig.codeBlockMode]);
+
+  const handleVoiceModeChange = useCallback((nextMode: VoiceConversationMode) => {
+    setVoiceMode(nextMode);
+    if (nextMode === 'discuss') {
+      setDiscussStartSeq(latestEventSequence);
+    }
+  }, [latestEventSequence]);
+
+  const handleSpeakTimelineMessage = useCallback((messageId: string, rawText: string) => {
+    if (voicePlayback.activeMessageId === messageId && voicePlayback.status !== 'idle') {
+      voicePlaybackController.interrupt();
+      return;
+    }
+    if (!voiceConfig.enabled || !voiceConfig.ttsConfigured) {
+      syncToastRef.current.show(
+        L('请先在设置中心启用语音对话并配置商业 TTS 密钥', 'Enable Voice Conversation and configure a TTS key in Settings first'),
+        'info'
+      );
+      openAppDialog('settings', { settingsCategory: 'capabilities', settingsSection: 'voice' });
+      return;
+    }
+    const chunker = new SentenceChunker({
+      locale,
+      codeBlockMode: voiceConfig.codeBlockMode,
+      announceInteractiveCard: false
+    });
+    const sentences = [...chunker.push(rawText), ...chunker.flush()];
+    if (!sentences.length) {
+      syncToastRef.current.show(L('该消息无可播报的纯文本正文', 'No speakable prose found in this message'), 'info');
+      return;
+    }
+    voicePlaybackController.speakMessage(messageId, sentences, locale);
+  }, [voicePlayback.activeMessageId, voicePlayback.status, voiceConfig.enabled, voiceConfig.ttsConfigured, voiceConfig.codeBlockMode, locale, L]);
+
+  const handleSendVoiceMessage = useCallback((voiceText: string, opts: { mode: VoiceConversationMode; interruptAgent: boolean }) => {
+    const trimmed = voiceText.trim();
+    if (!trimmed || send.isPending || sendInFlight.current) return;
+    voicePlaybackController.interrupt();
+    voiceChunkerRef.current = new SentenceChunker({
+      locale,
+      codeBlockMode: voiceConfig.codeBlockMode
+    });
+    voiceStartSeqRef.current = latestEventSequence;
+    const modeToUse: SendMode = opts.interruptAgent && busyStates.has(session.state) ? 'interrupt' : 'queue';
+    const placement = startsImmediately(session.state, modeToUse, tasks.data) ? 'timeline' : 'queue';
+    if (placement === 'timeline') timelineScroll.scrollToBottom();
+    sendInFlight.current = true;
+    const injectMode = opts.mode === 'discuss' || voiceConfig.injectVoiceStyleHint ? opts.mode : undefined;
+    send.mutate({
+      message: trimmed,
+      mode: modeToUse,
+      placement,
+      draft: trimmed,
+      references: [],
+      optimisticId: createOptimisticMessageId(),
+      clientMessageId: createClientMessageId(),
+      ...(injectMode ? { voiceMode: injectMode } : {})
+    });
+  }, [send, locale, voiceConfig.codeBlockMode, voiceConfig.injectVoiceStyleHint, latestEventSequence, session.state, tasks.data, timelineScroll]);
+
+  const allSessionsList = qc.getQueryData<Session[]>(['sessions']) ?? [session];
+
+  const discussionTurns = useMemo<VoiceDiscussionTurn[]>(() => {
+    if (!voiceOpen || voiceMode !== 'discuss') return [];
+    const list = (events.data ?? []).filter(item => item.sequence > discussStartSeq && item.type === 'text' && typeof item.data?.text === 'string');
+    const merged: VoiceDiscussionTurn[] = [];
+    for (const item of list) {
+      const role: 'user' | 'assistant' = item.data.role === 'user' ? 'user' : 'assistant';
+      const chunk = String(item.data.text);
+      const prev = merged.at(-1);
+      if (prev && prev.role === role) {
+        prev.text += chunk;
+      } else {
+        merged.push({ role, text: chunk });
+      }
+    }
+    return merged;
+  }, [voiceOpen, voiceMode, events.data, discussStartSeq]);
+
+  const handleHandoffBrief = useCallback(async (targetSessionId: string, handoffPrompt: string) => {
+    voicePlaybackController.interrupt();
+    await api.send(targetSessionId, handoffPrompt, 'queue', 'voice-handoff');
+    void qc.invalidateQueries({ queryKey: ['tasks', targetSessionId] });
+    void qc.invalidateQueries({ queryKey: ['events', targetSessionId] });
+    setVoiceMode('direct');
+    if (targetSessionId !== session.id) {
+      setSession(targetSessionId);
+    }
+    syncToastRef.current.show(
+      L('已将需求摘要交给交付 Agent 执行', 'Requirement brief handed off to delivery Agent'),
+      'success'
+    );
+  }, [qc, session.id, setSession, L]);
 
   // 阅读模式快捷交互：Ask 把选中段落挂到输入框引用条并聚焦；AI 总结等走 prompt 派发。
   useEffect(() => {
@@ -2558,6 +2751,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                             onResolveHerderPermission={!secondary && !session.archivedAt && !mainNeedsRestart ? handleResolveHerderPermission : undefined}
                             resolvingHerderPermissionId={resolvingHerderPermissionId}
                             liveTerminalActive={!secondary && liveTerminalActive}
+                            onSpeakText={!secondary ? handleSpeakTimelineMessage : undefined}
+                            speakingMessageId={voicePlayback.status !== 'idle' ? voicePlayback.activeMessageId : null}
                           />
                         </div>
                       );
@@ -2732,7 +2927,32 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               </button>
             </div>
             : <div className="border-t border-zinc-200 bg-white/75 px-4 py-3 text-center text-xs text-zinc-500">{L("该会话已归档，仅支持查看。", "This session is archived and read-only.")}</div>
-        : <Composer sessionId={session.id} state={session.state} engine={effectiveEngine} engineCapabilities={effectiveCapabilities} engineTranscriptSource={session.engineMeta?.transcriptSource} allowCustomModel={effectiveCapabilities.liveModelSwitch !== false} onSaveExtraModel={modelId => { saveExtraModel.mutate(modelId); }} savingExtraModel={saveExtraModel.isPending} {...(isMain ? { placeholder: <CompanionPlaceholder/> } : (orchestratorMode === 'on' || orchestratorMode === 'once') ? { placeholder: <SuperagentPlaceholder mode={orchestratorMode}/> } : {})} homeDirectory={systemCapabilities.data?.homeDirectory} value={prompt} references={composerReferences} quotedText={quotedText} onClearQuote={() => setQuotedText(undefined)} paperQuote={paperQuote} onClearPaperQuote={() => setPaperQuote(undefined)} sending={send.isPending} sendingMode={send.isPending ? send.variables?.mode : undefined} mode={sendMode} queuedTasks={queuedTasks} cancellingTaskId={cancelQueued.isPending ? cancelQueued.variables : undefined} steeringTaskId={activeSteeringTaskId} editingTaskId={editQueued.isPending ? editQueued.variables : undefined} skills={skills.data ?? []} models={models.data?.models ?? []} reasoningEfforts={models.data?.reasoningEfforts ?? []} currentModel={session.model ?? models.data?.defaultModel} currentReasoningEffort={session.reasoningEffort ?? models.data?.defaultReasoningEffort} advertisedCommands={advertisedCommands} builtinCommands={btwEnabled && onSideChat ? (sideChatBuiltinCommand(btwTriggerPrefix) ? [sideChatBuiltinCommand(btwTriggerPrefix)!] : []) : []} modelReadiness={modelReadiness} switchingModel={switchingModel} switchingReasoningEffort={switchingReasoningEffort} pendingModel={pendingModel} pendingReasoningEffort={pendingReasoningEffort} modelJustSwitched={modelJustSwitched} reasoningJustSwitched={reasoningJustSwitched} refreshingModels={models.isFetching || refreshModels.isPending} editorRef={composerTextarea} aiContext={buildSessionAiContext} outputPlugins={composerOutputPlugins} outputPluginRegistry={outputPluginRegistry} outputPluginsScope="session" switchingOutputPluginId={switchingPluginId} outputPluginsJustSwitched={pluginsJustSwitched} onSetOutputPlugin={handleSetOutputPlugin} onResetAllOutputPlugins={handleResetAllOutputPlugins} onOpenOutputPluginsCenter={() => openAppDialog('output-plugins')} onChange={setPrompt} onReferencesChange={setComposerReferences} onModeChange={setSendMode} onSubmit={submit} onInterrupt={() => void act('interrupt')} onCancelQueued={taskId => cancelQueued.mutate(taskId)} onSteerQueued={handleSteerQueued} onEditQueued={task => editQueued.mutate(task.id)} onModelChange={handleModelChange} onReasoningEffortChange={handleReasoningEffortChange} onRefreshModels={() => refreshModels.mutate({ agentId: session.agentId, currentModel: session.model })}/>}
+        : <>
+          {!secondary && (
+            <LiveVoicePanel
+              open={voiceOpen}
+              session={session}
+              sessions={allSessionsList}
+              voiceConfig={voiceConfig}
+              mode={voiceMode}
+              onModeChange={handleVoiceModeChange}
+              sessionBusy={sessionBusy}
+              thinkingOrToolActive={session.state === 'thinking' || session.state === 'running_tool'}
+              discussionTurns={discussionTurns}
+              onSendVoiceMessage={handleSendVoiceMessage}
+              onHandoffBrief={handleHandoffBrief}
+              onInterruptAgent={() => void act('interrupt')}
+              onOpenVoiceSettings={() => openAppDialog('settings', { settingsCategory: 'capabilities', settingsSection: 'voice' })}
+              onClose={() => {
+                voicePlaybackController.interrupt();
+                voiceChunkerRef.current?.reset();
+                voiceStartSeqRef.current = Number.MAX_SAFE_INTEGER;
+                setVoiceOpen(false);
+              }}
+            />
+          )}
+          <Composer sessionId={session.id} state={session.state} engine={effectiveEngine} engineCapabilities={effectiveCapabilities} engineTranscriptSource={session.engineMeta?.transcriptSource} allowCustomModel={effectiveCapabilities.liveModelSwitch !== false} onSaveExtraModel={modelId => { saveExtraModel.mutate(modelId); }} savingExtraModel={saveExtraModel.isPending} {...(isMain ? { placeholder: <CompanionPlaceholder/> } : (orchestratorMode === 'on' || orchestratorMode === 'once') ? { placeholder: <SuperagentPlaceholder mode={orchestratorMode}/> } : {})} homeDirectory={systemCapabilities.data?.homeDirectory} value={prompt} references={composerReferences} quotedText={quotedText} onClearQuote={() => setQuotedText(undefined)} paperQuote={paperQuote} onClearPaperQuote={() => setPaperQuote(undefined)} sending={send.isPending} sendingMode={send.isPending ? send.variables?.mode : undefined} mode={sendMode} queuedTasks={queuedTasks} cancellingTaskId={cancelQueued.isPending ? cancelQueued.variables : undefined} steeringTaskId={activeSteeringTaskId} editingTaskId={editQueued.isPending ? editQueued.variables : undefined} skills={skills.data ?? []} models={models.data?.models ?? []} reasoningEfforts={models.data?.reasoningEfforts ?? []} currentModel={session.model ?? models.data?.defaultModel} currentReasoningEffort={session.reasoningEffort ?? models.data?.defaultReasoningEffort} advertisedCommands={advertisedCommands} builtinCommands={btwEnabled && onSideChat ? (sideChatBuiltinCommand(btwTriggerPrefix) ? [sideChatBuiltinCommand(btwTriggerPrefix)!] : []) : []} modelReadiness={modelReadiness} switchingModel={switchingModel} switchingReasoningEffort={switchingReasoningEffort} pendingModel={pendingModel} pendingReasoningEffort={pendingReasoningEffort} modelJustSwitched={modelJustSwitched} reasoningJustSwitched={reasoningJustSwitched} refreshingModels={models.isFetching || refreshModels.isPending} editorRef={composerTextarea} aiContext={buildSessionAiContext} outputPlugins={composerOutputPlugins} outputPluginRegistry={outputPluginRegistry} outputPluginsScope="session" switchingOutputPluginId={switchingPluginId} outputPluginsJustSwitched={pluginsJustSwitched} onSetOutputPlugin={handleSetOutputPlugin} onResetAllOutputPlugins={handleResetAllOutputPlugins} onOpenOutputPluginsCenter={() => openAppDialog('output-plugins')} voiceOpen={voiceOpen} voiceSpeaking={voicePlayback.status === 'speaking' || voicePlayback.status === 'loading'} onToggleVoice={!secondary ? handleToggleVoice : undefined} onChange={next => { if (next.length > promptRef.current.length && voicePlayback.status !== 'idle') voicePlaybackController.interrupt(); setPrompt(next); }} onReferencesChange={setComposerReferences} onModeChange={setSendMode} onSubmit={submit} onInterrupt={() => void act('interrupt')} onCancelQueued={taskId => cancelQueued.mutate(taskId)} onSteerQueued={handleSteerQueued} onEditQueued={task => editQueued.mutate(task.id)} onModelChange={handleModelChange} onReasoningEffortChange={handleReasoningEffortChange} onRefreshModels={() => refreshModels.mutate({ agentId: session.agentId, currentModel: session.model })}/>
+        </>}
         </div>
       </div>
     </section>

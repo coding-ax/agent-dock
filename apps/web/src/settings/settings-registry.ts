@@ -43,6 +43,7 @@ export type SettingsSectionId =
   | 'engines'
   | 'side-chat'
   | 'output-plugins'
+  | 'voice'
   | 'assistant'
   | 'task-recovery'
   | 'notifications-rules'
@@ -60,6 +61,7 @@ export type SettingsSubTab =
   | 'engines'
   | 'side-chat'
   | 'output-plugins'
+  | 'voice'
   | 'ask-user-question'
   | 'schedules'
   | 'assistant'
@@ -759,6 +761,17 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     section: 'output-plugins',
     fieldAnchor: 'output-plugins-reload',
     keywords: ['热重载', 'json插件', '声明式插件', '会话覆写', 'rechongzai', 'reload', 'declarative']
+  },
+  {
+    id: 'voice',
+    kind: 'section',
+    titleKey: 'settings.search.voice.title',
+    descriptionKey: 'settings.search.voice.desc',
+    breadcrumbBi: ['旁聊与输出插件 › 语音对话', 'Side Chat & Plugins › Voice Conversation'],
+    category: 'capabilities',
+    section: 'voice',
+    fieldAnchor: 'voice-tts-provider',
+    keywords: ['语音', '语音对话', '播报', '朗读', '火山引擎', '豆包', '音色', '打断', '麦克风', 'tts', 'stt', 'asr', 'voice', 'speech', 'volcengine', 'doubao', 'barge-in', 'live', 'yuyin', 'yuyinduihua', 'bobao', 'langdu', 'huoshan', 'doubao']
   },
 
   // ==================== 3. 接管与自动化（Automation & Schedules） ====================
@@ -1569,7 +1582,7 @@ const VALID_CATEGORY_IDS = new Set<string>(RAW_SETTINGS_CATEGORIES.map(c => c.id
 const SECTIONS_BY_CATEGORY: Readonly<Partial<Record<SettingsCategoryId, readonly SettingsSectionId[]>>> = {
   general: ['power', 'app', 'appearance', 'input', 'tools'],
   'models-engines': ['llm', 'engines'],
-  capabilities: ['side-chat', 'output-plugins'],
+  capabilities: ['side-chat', 'output-plugins', 'voice'],
   automation: ['assistant', 'task-recovery'],
   notifications: ['notifications-rules', 'notifications-local', 'notifications-lark', 'notifications-extensions']
 };
@@ -1603,6 +1616,8 @@ const LEGACY_KEY_MAP: Readonly<Record<string, SettingsNavigationTarget>> = {
   agents: { category: 'agents' },
   'side-chat': { category: 'capabilities', section: 'side-chat' },
   'output-plugins': { category: 'capabilities', section: 'output-plugins' },
+  voice: { category: 'capabilities', section: 'voice' },
+  tts: { category: 'capabilities', section: 'voice' },
   'ask-user-question': { category: 'capabilities', section: 'output-plugins' },
   schedules: { category: 'schedules' },
 
