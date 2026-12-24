@@ -1,6 +1,6 @@
 import { memo, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Archive, AtSign, ChevronDown, ChevronRight, CornerUpLeft, GitBranch, RotateCcw } from 'lucide-react';
+import { Archive, AtSign, ChevronDown, ChevronRight, Columns3, CornerUpLeft, GitBranch, RotateCcw } from 'lucide-react';
 import type { StewardActionProposal, StewardApplyProposalInput, WorkstreamView } from '@agent-dock/agent-dock-shared';
 import { api, type HydratedBoardColumn } from '../api';
 import { formatLocalizedRelativeTime, useBi, useLocale } from '../i18n';
@@ -226,7 +226,7 @@ export const MobileWorkPage = memo(function MobileWorkPage({
       <header className="ui-phone-large-head shrink-0 bg-canvas px-4 pb-1">
         <div className="flex h-11 items-center gap-2">
           <h1 className="m-0 flex-1 text-[30px] font-bold tracking-[-0.02em] text-zinc-900">
-            {L('事项', 'Work')}
+            {L('工作台', 'Workspace')}
           </h1>
           <button
             type="button"
@@ -256,7 +256,7 @@ export const MobileWorkPage = memo(function MobileWorkPage({
 
         <div
           role="tablist"
-          aria-label={L('事项与执行看板切换', 'Workstreams and execution board switcher')}
+          aria-label={L('事项总览与实时看板切换', 'Workstreams and live board switcher')}
           className="mt-1.5 flex h-9 rounded-xl bg-zinc-100 p-0.5"
         >
           <button
@@ -271,7 +271,7 @@ export const MobileWorkPage = memo(function MobileWorkPage({
                 : 'text-zinc-500'
             }`}
           >
-            {L('事项', 'Workstreams')}
+            {L('事项总览', 'Workstreams')}
           </button>
           <button
             type="button"
@@ -285,7 +285,7 @@ export const MobileWorkPage = memo(function MobileWorkPage({
                 : 'text-zinc-500'
             }`}
           >
-            {L('执行看板', 'Board')}
+            {L('实时看板', 'Live Board')}
           </button>
         </div>
       </header>
@@ -373,13 +373,35 @@ export const MobileWorkPage = memo(function MobileWorkPage({
             )}
             {list.length === 0 ? (
               <div data-testid="mobile-work-empty" className="px-6 py-16 text-center">
-                <p className="text-[15.5px] font-medium text-zinc-800">{L('还没有事项', 'No workstreams yet')}</p>
+                <p className="text-[15.5px] font-medium text-zinc-800">
+                  {steward?.enabled ? L('还没有事项', 'No workstreams yet') : L('看板管家当前默认关闭', 'Board steward is off by default')}
+                </p>
                 <p className="mt-1.5 text-[13.5px] leading-[1.55] text-zinc-400">
                   {L(
-                    '发起对话任务或开启管家纳管普通会话后，会自动按球权整理到这里。',
-                    'Start a task or enable Steward to track ordinary sessions — workstreams will appear grouped by ball here.'
+                    '实时看板可直接查看全部便签与会话（0 Token）；开启管家后会自动跨会话与分支汇总事项。',
+                    'View all sticky notes & sessions in Live Board (0 tokens), or enable Steward to summarize cross-session workstreams.'
                   )}
                 </p>
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  {!steward?.enabled && (
+                    <button
+                      type="button"
+                      onClick={onOpenSteward}
+                      className="inline-flex h-10 items-center gap-1.5 rounded-xl bg-accent px-4 text-[14px] font-medium text-accent-fg active:opacity-85"
+                    >
+                      {L('开启看板管家…', 'Enable steward…')}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="mobile-work-goto-lanes"
+                    onClick={() => setBoardView('lanes')}
+                    className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-zinc-200 bg-canvas px-4 text-[14px] font-medium text-zinc-700 active:bg-zinc-100"
+                  >
+                    <Columns3 size={15}/>
+                    <span>{L('查看实时看板', 'View Live Board')}</span>
+                  </button>
+                </div>
               </div>
             ) : (
               groups.map(group => {
@@ -473,7 +495,7 @@ export const MobileWorkPage = memo(function MobileWorkPage({
           {columns.length === 0 ? (
             <div className="flex flex-1 items-center justify-center px-6 text-center text-[14px] text-zinc-400">
               {boardsQuery.isLoading || hydratedBoardQuery.isLoading
-                ? L('正在加载执行看板…', 'Loading execution board…')
+                ? L('正在加载实时看板…', 'Loading live board…')
                 : L('暂无看板列', 'No board columns yet')}
             </div>
           ) : (
@@ -548,6 +570,13 @@ export const MobileWorkPage = memo(function MobileWorkPage({
                             </p>
                           )}
                           <div className="mt-2 flex items-center gap-2 text-[12px] tabular-nums text-zinc-400">
+                            <span className="rounded bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-500">
+                              {item.entityKind === 'task'
+                                ? (item.live.adopted ? L('已接管', 'Adopted') : L('便签', 'Note'))
+                                : item.entityKind === 'session'
+                                  ? L('会话', 'Session')
+                                  : L('备忘卡', 'Memo')}
+                            </span>
                             <span>{formatLocalizedRelativeTime(item.live.updatedAt ?? item.updatedAt, Date.now(), locale)}</span>
                             {item.live.visualState === 'needs_user' && (
                               <span

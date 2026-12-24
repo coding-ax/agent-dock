@@ -195,8 +195,8 @@ export const VISUAL_STATE_META: Record<BoardVisualState, VisualStateStyle> = {
     pulse: 'alert'
   },
   note: {
-    label: '便签',
-    labelEn: 'Note',
+    label: '备忘卡',
+    labelEn: 'Memo',
     barClass: 'bg-zinc-400',
     dotClass: 'bg-zinc-400',
     textClass: 'text-zinc-500'

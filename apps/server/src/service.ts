@@ -475,6 +475,13 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
         const updated = await assistant.appendTask(taskId, reason, 'queue');
         return { taskId: updated.id, ...(updated.sessionId ? { sessionId: updated.sessionId } : {}) };
       },
+      closeAssistantTask: async (taskId, note) => {
+        if (!assistant) return false;
+        const existing = assistant.listTasks().find(item => item.id === taskId);
+        if (!existing || existing.state === 'closed') return false;
+        await assistant.reviewTask(taskId, 'accepted', [], note);
+        return true;
+      },
       dispatchSessionMessage: async (sessionId, prompt) => {
         const remoteNodeId = findRemoteNodeForSession(sessionId);
         if (remoteNodeId && nodes) {

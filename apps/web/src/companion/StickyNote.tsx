@@ -1,6 +1,6 @@
 import { memo, useCallback, useEffect, useRef, useState, type CSSProperties } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, Check, ChevronUp, Clock, Copy, ExternalLink, Fingerprint, Hourglass, ListChecks, LoaderCircle, MessageCircleHeart, PanelRightOpen, PawPrint, PencilLine, Play, RotateCcw, Server, Trash2, Unlink, X, Zap } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, Check, ChevronUp, Clock, Copy, ExternalLink, Fingerprint, Hourglass, Layers, ListChecks, LoaderCircle, MessageCircleHeart, PanelRightOpen, PawPrint, PencilLine, Play, RotateCcw, Server, Trash2, Unlink, X, Zap } from 'lucide-react';
 import { api, type Agent, type AssistantReview, type AssistantTask } from '../api';
 import { AgentIcon } from '../AgentIcon';
 import { useContextMenuTrigger, type ContextMenuEntry } from '../context-menu';
@@ -14,6 +14,7 @@ import { burst, prefersReducedMotion } from './effects';
 import { useCompanion, useCompanionNav } from './useCompanion';
 import { useCompanionStore } from './companion-store';
 import { HoverTooltip } from '../HoverTooltip';
+import { linkedWorkstreamStatusLabel, type LinkedWorkstreamSummary } from '../copilot-hub/ia-model';
 import { bi, useBi, useLocale } from '../i18n';
 
 const verdictLabel: Record<AssistantReview['verdict'], string> = { get accepted() { return bi("验收通过", "Approved"); }, get rework() { return bi("打回返工", "Rework"); }, get needs_user() { return bi("需要你拍板", "Needs Input"); }, get cancelled() { return bi("已取消", "Cancelled"); } };
@@ -36,7 +37,7 @@ function checksFor(task: AssistantTask, review?: AssistantReview) {
  * 点一下展开成整行，看完成标准的验收勾选、最近一次验收意见，并能直接打开对应的侧边会话。
  * 状态变成「已验收」时盖一个章并撒一把彩纸；被定位（从督办提示、气泡点过来）时闪一圈。
  */
-export const StickyNote = memo(function StickyNote({ task, index, expanded, highlightNonce, kittenName, ownerLabel, showOwnerBadge = false, agent, now, onToggle }: {
+export const StickyNote = memo(function StickyNote({ task, index, expanded, highlightNonce, kittenName, ownerLabel, showOwnerBadge = false, linkedWorkstream, agent, now, onToggle }: {
   task: AssistantTask;
   index: number;
   expanded: boolean;
@@ -44,6 +45,7 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
   kittenName: string;
   ownerLabel?: string;
   showOwnerBadge?: boolean;
+  linkedWorkstream?: LinkedWorkstreamSummary;
   agent?: Agent;
   now: number;
   onToggle(id: string): void;
@@ -427,6 +429,27 @@ export const StickyNote = memo(function StickyNote({ task, index, expanded, high
                   >
                     <PencilLine size={10.5}/>
                     {task.stageTitle ? L("修改阶段标题", "Edit stage title") : L("设置阶段标题", "Set stage title")}
+                  </button>
+                </HoverTooltip>
+              </div>
+            )}
+            {linkedWorkstream && (
+              <div data-testid={`sticky-note-workstream-${task.id}`} className="flex items-center">
+                <HoverTooltip content={L('跳转到工作台「事项总览」查看并跟进此事项', 'Jump to this workstream in Workspace')} side="top" align="start">
+                  <button
+                    type="button"
+                    data-testid={`sticky-note-open-ws-${linkedWorkstream.id}`}
+                    onClick={() => {
+                      useCompanionStore.getState().closeDrawer();
+                      nav.openBoard(undefined, { view: 'workstreams', focusWorkstreamId: linkedWorkstream.id });
+                    }}
+                    className="inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-zinc-900/[.04] px-2 py-1 text-[11.5px] text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-900/[.08] hover:text-zinc-900"
+                  >
+                    <Layers size={11.5} className="shrink-0 text-zinc-500"/>
+                    <span className="shrink-0 text-zinc-500">{L('属于事项', 'Workstream')}</span>
+                    <span className="min-w-0 truncate font-medium text-zinc-900">{linkedWorkstream.title}</span>
+                    <span className="shrink-0 text-[10.5px] text-zinc-500">· {linkedWorkstreamStatusLabel(linkedWorkstream, L)}</span>
+                    <ArrowUpRight size={11} className="shrink-0 text-zinc-500"/>
                   </button>
                 </HoverTooltip>
               </div>

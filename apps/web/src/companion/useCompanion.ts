@@ -282,8 +282,8 @@ export type CompanionNav = {
   openSettings(): void;
   /** 打开任意会话（例如已退休小猫的只读旧会话）。 */
   openSession(sessionId: string): void;
-  /** 切到自由拖拽看板视图。 */
-  openBoard(boardId?: string): void;
+  /** 切到工作台（可选指定看板 ID、默认落点视图或直达定位某条事项）。 */
+  openBoard(boardId?: string, options?: { view?: 'workstreams' | 'lanes'; focusWorkstreamId?: string }): void;
 };
 
 const noop = () => undefined;

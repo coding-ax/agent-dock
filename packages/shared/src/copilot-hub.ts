@@ -403,6 +403,18 @@ export interface WorkstreamReworkOutcome {
   targetTitle?: string;
 }
 
+/** 完结单个事项时的可选入参：支持在完结事项时一并将关联未关闭便签标记为已验收。 */
+export interface WorkstreamCloseInput {
+  force?: boolean;
+  closeLinkedTasks?: boolean;
+}
+
+/** 完结单个事项的结构化回执（便于前端精准提示联动验收的便签数量）。 */
+export interface WorkstreamCloseOutcome {
+  workstreamId: string;
+  closedTaskIds: string[];
+}
+
 export interface StewardUsageSummary {
   /** 当前管家 ACP 会话累计 Token（来自真实 ACP usage）。 */
   sessionInputTokens: number;
@@ -534,6 +546,8 @@ export interface WorkstreamsSnapshot {
   proposals: StewardActionProposal[];
   /** 最近一次确认执行 Agentic 提案的结构化回执（供前端立刻提供一键撤销）。 */
   applied?: StewardApplyProposalOutcome;
+  /** 最近一次完结事项的执行回执（含可选联动关闭的便签 ID 列表）。 */
+  closed?: WorkstreamCloseOutcome;
   /** 最近一次「打回重看 / 返工」执行回执。 */
   reworked?: WorkstreamReworkOutcome;
 }

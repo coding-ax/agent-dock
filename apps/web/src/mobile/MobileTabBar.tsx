@@ -63,7 +63,7 @@ export const MobileTabBar = memo(function MobileTabBar({
     },
     {
       key: 'work',
-      label: L('事项', 'Work'),
+      label: L('工作台', 'Work'),
       renderIcon: () => (
         <span className="relative grid h-[27px] w-[27px] place-items-center">
           <ListChecks size={22} strokeWidth={1.7}/>

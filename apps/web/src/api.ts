@@ -157,6 +157,7 @@ import type {
   StewardTriggerMode,
   StewardWorkstreamFilter,
   StewardWorkstreamsQueryResult,
+  WorkstreamCloseInput,
   WorkstreamReworkInput,
   WorkstreamsSnapshot
 } from '@agent-dock/agent-dock-shared';
@@ -2530,7 +2531,14 @@ export const api = {
   ),
   stewardToggleLog: (logId: string) => json<WorkstreamsSnapshot>(`/api/copilot-hub/steward/logs/${encodeURIComponent(logId)}/toggle`, { method: 'POST' }),
   updateWorkstream: (wsId: string, patch: { title?: string; pinned?: boolean }) => json<WorkstreamsSnapshot>(`/api/copilot-hub/workstreams/${encodeURIComponent(wsId)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch) }),
-  closeWorkstream: (wsId: string, force = false) => json<WorkstreamsSnapshot>(`/api/copilot-hub/workstreams/${encodeURIComponent(wsId)}/close`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ force }) }),
+  closeWorkstream: (wsId: string, input: boolean | WorkstreamCloseInput = false) => {
+    const body: WorkstreamCloseInput = typeof input === 'boolean' ? { force: input } : input;
+    return json<WorkstreamsSnapshot>(`/api/copilot-hub/workstreams/${encodeURIComponent(wsId)}/close`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  },
   reopenWorkstream: (wsId: string) => json<WorkstreamsSnapshot>(`/api/copilot-hub/workstreams/${encodeURIComponent(wsId)}/reopen`, { method: 'POST' }),
   reworkWorkstream: (wsId: string, body: WorkstreamReworkInput) => json<WorkstreamsSnapshot>(`/api/copilot-hub/workstreams/${encodeURIComponent(wsId)}/rework`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   saveAskUserQuestionConfig: (body: AskUserQuestionConfig) => json<{ configured: boolean; config: AskUserQuestionConfig }>('/api/ask-user-question/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),

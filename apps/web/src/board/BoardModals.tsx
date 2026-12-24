@@ -176,7 +176,7 @@ export function CreateBoardModal({
                   onFlash={nameFlash.triggerFlash}
                   resetKey={openSeq}
                   context={() => ({
-                    field: L("任务看板名称", "Board name"),
+                    field: L("实时看板名称", "Live board name"),
                     purpose: L("简短直观的看板名称（4–16 字），体现跟踪的主题或周期", "Short, clear board name (4–24 chars) describing the focus or sprint"),
                     maxChars: 18,
                     extra: L(`模板类型：${template}${description.trim() ? `；看板说明：${description.trim()}` : ''}`, `Template: ${template}${description.trim() ? `; Description: ${description.trim()}` : ''}`)
@@ -712,8 +712,8 @@ export function AddCardModal({
                 onChange={setTab}
                 itemClassName="px-2"
                 options={[
-                  { value: 'note' as const, label: <><FileText size={12}/>{L("快速文字卡", "Quick Note")}</> },
-                  { value: 'task' as const, label: <><StickyNote size={12}/>{L("小猫便签", "Sticky Note")}</> },
+                  { value: 'note' as const, label: <><FileText size={12}/>{L("备忘卡", "Memo")}</> },
+                  { value: 'task' as const, label: <><StickyNote size={12}/>{L("派发便签", "Sticky Note")}</> },
                   { value: 'session' as const, label: <><MessageSquare size={12}/>{L("普通会话", "Session")}</> }
                 ]}
               />
@@ -738,7 +738,7 @@ export function AddCardModal({
                       onFlash={noteFlash.triggerFlash}
                       resetKey={`${column.id}:${addOpenSeq}`}
                       context={() => ({
-                        field: L("看板快速文字卡内容", "Quick card content"),
+                        field: L("看板备忘卡内容", "Memo card content"),
                         purpose: L("清晰具体地记录一个想法、待办事项或验收要点，后续可直接拖给主小猫执行", "Capture a clear idea, TODO, or acceptance item you can drag to the companion later"),
                         columnName: column.name,
                         ...(tagsText.trim() ? { extra: L(`标签：${tagsText.trim()}`, `Tags: ${tagsText.trim()}`) } : {})

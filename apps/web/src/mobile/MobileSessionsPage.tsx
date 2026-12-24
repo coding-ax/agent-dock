@@ -624,7 +624,7 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
                 }`}
               >
                 <PawPrint size={12} className={activeTimeTab === 'mainTasks' ? 'shrink-0 text-current' : 'shrink-0 text-amber-600'}/>
-                <span>{L('主会话任务', 'Main Tasks')}</span>
+                <span>{L('便签会话', 'Note Sessions')}</span>
                 {mainTasksTabBusy && <i aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"/>}
                 <span className="text-[11.5px] tabular-nums text-current opacity-75">{timeViewSections.mainTasks.length}</span>
               </button>
