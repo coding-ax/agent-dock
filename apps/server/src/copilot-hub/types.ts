@@ -34,6 +34,10 @@ export type {
   WorkstreamsSnapshot,
   DecisionInboxCard,
   DecisionInboxSnapshot,
+  InboxReviewItem,
+  InboxReviewItemRef,
+  InboxReviewItemState,
+  InboxReviewSignal,
   BatchInteractionItemInput,
   BatchInteractionResult
 } from '@agent-dock/agent-dock-shared';

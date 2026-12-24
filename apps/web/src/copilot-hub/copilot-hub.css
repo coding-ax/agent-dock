@@ -13,6 +13,10 @@ html[data-theme="dark"] .ui-attn-text { color: #f2b65e; }
 .ui-attn-soft { background: rgba(217, 119, 6, .09); }
 html[data-theme="dark"] .ui-attn-soft { background: rgba(238, 164, 60, .12); }
 
+/* 紧迫度分层：待查看结论使用柔和中性圆点，严防与「待拍板」琥珀警示混淆 */
+.ui-review-dot { background: rgb(var(--zinc-500)); }
+html[data-theme="dark"] .ui-review-dot { background: rgb(var(--zinc-400)); box-shadow: 0 0 0 2px rgb(var(--zinc-400) / .16); }
+
 /* 输入框上方的唯一计数胶囊 */
 .ui-inbox-capsule {
   background: rgb(var(--elevated));

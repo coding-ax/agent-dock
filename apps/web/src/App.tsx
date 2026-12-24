@@ -1325,6 +1325,16 @@ export default function App() {
       setPaneMenuAnchor(undefined);
     });
   });
+  const pendingTurnJump = useHubStore(state => state.pendingTurnJump);
+  useEffect(() => {
+    if (!pendingTurnJump || shellMode === 'phone') return;
+    if (!boardRoute.active && primarySessionId === pendingTurnJump.sessionId) return;
+    if (mainSessionId && pendingTurnJump.sessionId === mainSessionId) {
+      openMain();
+    } else {
+      selectSession(pendingTurnJump.sessionId);
+    }
+  }, [boardRoute.active, mainSessionId, openMain, pendingTurnJump, primarySessionId, selectSession, shellMode]);
   const goBrandHome = useMemoizedFn(() => {
     if (mainSessionId) {
       openMain();

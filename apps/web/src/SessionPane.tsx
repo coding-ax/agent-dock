@@ -89,7 +89,7 @@ import { BlockQuoteHover } from './BlockQuoteHover';
 import { MultiQuoteSlot } from './MultiQuoteSlot';
 import { InlineAnnotationLayer } from './InlineAnnotationLayer';
 import { captureBlockAnchor, computeDocumentInsertIndex, resolveQuoteAnchorInDom } from './inline-annotations';
-import { isStewardProposalCard, type DecisionInboxCard, type WorkstreamsSnapshot } from '@agent-dock/agent-dock-shared';
+import { isStewardProposalCard, type DecisionInboxCard, type InboxReviewItem, type WorkstreamsSnapshot } from '@agent-dock/agent-dock-shared';
 import { DecisionInboxCapsule, DecisionInboxPanel } from './decision-inbox/DecisionInboxPanel';
 import {
   formatDecisionBatchProgressLabel,
@@ -98,7 +98,12 @@ import {
 } from './decision-inbox/useDecisionInbox';
 import { Spinner } from './Loaders';
 import { workstreamsQueryKey } from './copilot-hub/useWorkstreams';
-import { cardKey as inboxCardKey, findTimelineCard } from './decision-inbox/inbox-model';
+import {
+  cardKey as inboxCardKey,
+  findTimelineCard,
+  resolveInitialInboxTab,
+  type InboxTab
+} from './decision-inbox/inbox-model';
 import { useHubStore } from './copilot-hub/hub-store';
 import { useHubToast } from './copilot-hub/HubToast';
 import { panelModeFor, useElementWidth, useNarrowViewport } from './copilot-hub/use-element-width';
@@ -659,7 +664,7 @@ export interface PhoneSessionCallbacks {
   keyboardOpen: boolean;
   scrollBottomNonce: number;
   onOpenSwitcher(): void;
-  onOpenInboxTab(): void;
+  onOpenInboxTab(tab?: InboxTab): void;
   onOpenSubpage(kind: 'terminal' | 'files' | 'raw'): void;
   onOpenLongPress(payload: MobileLongPressPayload): void;
   onToast(text: string, undo?: () => void): void;
@@ -2247,14 +2252,24 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     answeredKeys: answeredInteractionKeys
   });
   const [inboxOpen, setInboxOpen] = useState(false);
+  const [inboxTab, setInboxTab] = useState<InboxTab>('decisions');
   const [inboxFocusKey, setInboxFocusKey] = useState<string>();
+  const openInboxPanel = useMemoizedFn((preferredTab?: InboxTab) => {
+    setInboxTab(preferredTab ?? resolveInitialInboxTab(decisionInbox.active.length, decisionInbox.reviewItems.length));
+    setInboxOpen(true);
+  });
   const paneWidth = useElementWidth(paneRootRef);
   const narrowViewport = useNarrowViewport();
   const inboxMode = panelModeFor(paneWidth, narrowViewport, 960);
   const hubToast = useHubToast(timelineWrapperRef);
   // 胶囊是面板收起时的唯一入口；面板展开后底栏已有进度与发送，避免两个发送入口并存。
   const inboxSending = decisionInbox.batch.isPending || Boolean(decisionInbox.batchProgress);
-  const inboxCapsuleVisible = inboxEnabled && !inboxOpen && (decisionInbox.active.length > 0 || decisionInbox.ready.length > 0 || inboxSending);
+  const inboxCapsuleVisible = inboxEnabled && !inboxOpen && (
+    decisionInbox.active.length > 0
+    || decisionInbox.ready.length > 0
+    || decisionInbox.reviewItems.length > 0
+    || inboxSending
+  );
   useEffect(() => { setInboxOpen(false); setInboxFocusKey(undefined); }, [session.id]);
   // 面板展开时让出右侧：右缘浮动的小猫便签边条暂时退场（见 copilot-hub.css），避免压住卡片内容。
   const inboxPanelShown = !secondary && inboxEnabled && inboxOpen;
@@ -2269,22 +2284,29 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     const onKey = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'd') {
         event.preventDefault();
-        setInboxOpen(open => !open);
+        setInboxOpen(open => {
+          if (!open) {
+            setInboxTab(resolveInitialInboxTab(decisionInbox.active.length, decisionInbox.reviewItems.length));
+          }
+          return !open;
+        });
       }
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [secondary, inboxEnabled]);
-  // 事项总览「去拍板」/「@追问」→ 主会话：一次性消费跨视图请求。
+  }, [secondary, inboxEnabled, decisionInbox.active.length, decisionInbox.reviewItems.length]);
+  // 事项总览「去拍板 / 去查看」与跨会话「直达轮次」→ 会话：一次性消费跨视图请求。
   const pendingInboxFocus = useHubStore(state => state.pendingInboxFocus);
+  const pendingTurnJump = useHubStore(state => state.pendingTurnJump);
   const pendingMention = useHubStore(state => state.pendingMention);
   useEffect(() => {
     if (secondary || !pendingInboxFocus) return;
-    if (mainSessionId && !isMain) return;
+    if (mainSessionId && !isMain && !pendingInboxFocus.tab) return;
     useHubStore.getState().consumeInboxFocus(pendingInboxFocus.nonce);
     setInboxFocusKey(pendingInboxFocus.cardKey);
+    setInboxTab(pendingInboxFocus.tab ?? resolveInitialInboxTab(decisionInbox.active.length, decisionInbox.reviewItems.length));
     setInboxOpen(true);
-  }, [isMain, mainSessionId, secondary, pendingInboxFocus]);
+  }, [isMain, mainSessionId, secondary, pendingInboxFocus, decisionInbox.active.length, decisionInbox.reviewItems.length]);
   useEffect(() => {
     if (!isMain || secondary || !pendingMention) return;
     useHubStore.getState().consumeMention(pendingMention.nonce);
@@ -2461,6 +2483,150 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       hubToast.show(L('原卡片不在已加载的对话里', 'The original card is not in the loaded conversation'));
     })();
   };
+
+  /** 精准跳转并高亮产出某条结论的具体历史轮次（支持实时尾窗与服务端历史跳窗）。 */
+  const jumpToReviewTarget = useMemoizedFn((target: {
+    taskId?: string;
+    turnId?: string;
+    turnIndex?: number;
+    cardInstanceId?: string;
+  }) => {
+    if (inboxMode !== 'docked') setInboxOpen(false);
+    const waitTwoFrames = () => new Promise<void>(resolve => {
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve()));
+    });
+    const sessionId = session.id;
+    const targetEntry = findTurnIndexEntryForInboxCard(turnsIndexQuery.data?.turns, {
+      ...(target.taskId ? { taskId: target.taskId } : {}),
+      turnIndex: target.turnIndex ?? 0
+    });
+    const resolvedTurnId = targetEntry?.turnId
+      ?? target.turnId
+      ?? (target.taskId ? `turn-${target.taskId}` : undefined);
+
+    void (async () => {
+      if (target.cardInstanceId) {
+        const root = timelineScroll.containerRef.current;
+        const cardEl = root ? findTimelineCard(root, target.cardInstanceId) : null;
+        if (root && cardEl) {
+          cancelPendingJump();
+          timelineScroll.pauseFollowing({ lockUntilUserScroll: true });
+          const rootRect = root.getBoundingClientRect();
+          const rect = cardEl.getBoundingClientRect();
+          root.scrollTo({
+            top: Math.max(0, root.scrollTop + rect.top - rootRect.top - (root.clientHeight - rect.height) / 2),
+            behavior: 'auto'
+          });
+          cardEl.classList.remove('ui-locate-flash');
+          void cardEl.offsetWidth;
+          cardEl.classList.add('ui-locate-flash');
+          window.setTimeout(() => cardEl.classList.remove('ui-locate-flash'), 1_500);
+          return;
+        }
+      }
+      if (!resolvedTurnId) {
+        hubToast.show(L('未能定位该结论对应的轮次', 'Could not locate the turn for this conclusion'));
+        return;
+      }
+      const inLive = liveTimelineTurnsRef.current.some(turn => turn.turnId === resolvedTurnId);
+      const outcome = await jumpToTurn({
+        turnId: resolvedTurnId,
+        ...(targetEntry ? { startSequence: targetEntry.startSequence } : {}),
+        inLoadedWindow: inLive
+      });
+      if (activeSessionIdRef.current !== sessionId) return;
+      if (outcome === true) {
+        await waitTwoFrames();
+        if (activeSessionIdRef.current !== sessionId) return;
+        if (target.cardInstanceId) {
+          const root = timelineScroll.containerRef.current;
+          const cardEl = root ? findTimelineCard(root, target.cardInstanceId) : null;
+          if (root && cardEl) {
+            const rootRect = root.getBoundingClientRect();
+            const rect = cardEl.getBoundingClientRect();
+            root.scrollTo({
+              top: Math.max(0, root.scrollTop + rect.top - rootRect.top - (root.clientHeight - rect.height) / 2),
+              behavior: 'auto'
+            });
+            cardEl.classList.remove('ui-locate-flash');
+            void cardEl.offsetWidth;
+            cardEl.classList.add('ui-locate-flash');
+            window.setTimeout(() => cardEl.classList.remove('ui-locate-flash'), 1_500);
+            return;
+          }
+        }
+        flashTurnInContainer(resolvedTurnId, { center: true });
+        return;
+      }
+      if (outcome === 'handled') {
+        if (target.cardInstanceId) {
+          await waitTwoFrames();
+          if (activeSessionIdRef.current !== sessionId) return;
+          const root = timelineScroll.containerRef.current;
+          const cardEl = root ? findTimelineCard(root, target.cardInstanceId) : null;
+          if (root && cardEl) {
+            const rootRect = root.getBoundingClientRect();
+            const rect = cardEl.getBoundingClientRect();
+            root.scrollTo({
+              top: Math.max(0, root.scrollTop + rect.top - rootRect.top - (root.clientHeight - rect.height) / 2),
+              behavior: 'auto'
+            });
+            cardEl.classList.remove('ui-locate-flash');
+            void cardEl.offsetWidth;
+            cardEl.classList.add('ui-locate-flash');
+            window.setTimeout(() => cardEl.classList.remove('ui-locate-flash'), 1_500);
+          }
+        }
+        return;
+      }
+      hubToast.show(L('未能定位该结论对应的历史轮次', 'Could not locate the historical turn for this conclusion'));
+    })();
+  });
+
+  // 消费来自跨会话收件箱 / 移动端直达请求的待定位轮次。
+  useEffect(() => {
+    if (secondary || !pendingTurnJump || pendingTurnJump.sessionId !== session.id) return;
+    if (events.isPending) return;
+    useHubStore.getState().consumeTurnJump(pendingTurnJump.nonce);
+    jumpToReviewTarget(pendingTurnJump);
+  }, [secondary, pendingTurnJump, session.id, events.isPending, jumpToReviewTarget]);
+
+  const locateReviewItem = useMemoizedFn((item: InboxReviewItem) => {
+    decisionInbox.markReviewOpened.mutate(item);
+    if (item.sessionId !== session.id) {
+      if (inboxMode !== 'docked') setInboxOpen(false);
+      useHubStore.getState().requestTurnJump({
+        sessionId: item.sessionId,
+        taskId: item.taskId,
+        turnId: item.turnId,
+        turnIndex: item.turnIndex
+      });
+      return;
+    }
+    jumpToReviewTarget({
+      taskId: item.taskId,
+      turnId: item.turnId,
+      turnIndex: item.turnIndex
+    });
+  });
+
+  const ackReviewItems = useMemoizedFn((items: InboxReviewItem[]) => {
+    if (!items.length) return;
+    decisionInbox.ackReviews.mutate(items);
+    hubToast.show(
+      items.length === 1
+        ? L(`已查收「${items[0]!.title}」`, `Marked "${items[0]!.title}" reviewed`)
+        : L(`已标为已查收（${items.length} 条）`, `Marked ${items.length} reviewed`),
+      {
+        undo: () => decisionInbox.restoreReviews.mutate(items)
+      }
+    );
+  });
+
+  const restoreReviewItem = useMemoizedFn((item: InboxReviewItem) => {
+    decisionInbox.restoreReviews.mutate([item]);
+    hubToast.show(L(`已恢复「${item.title}」到待查看`, `Restored "${item.title}" to review`));
+  });
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [searchOpen, setSearchOpen] = useState(false);
   const searchOpenRef = useRef(searchOpen);
@@ -4721,54 +4887,91 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     );
   })() : null;
 
-  const phoneInboxCapsule = isPhoneShell && phoneCallbacks && inboxCapsuleVisible ? (
-    <div
-      data-testid="phone-inbox-capsule"
-      className="flex h-[36px] w-full items-center gap-2 rounded-xl bg-zinc-100 px-3 text-[13.5px] text-zinc-700"
-    >
-      <button
-        type="button"
-        data-testid="phone-inbox-capsule-open"
-        onClick={phoneCallbacks.onOpenInboxTab}
-        className="flex min-w-0 flex-1 items-center gap-2 text-left"
+  const phoneInboxCapsule = isPhoneShell && phoneCallbacks && inboxCapsuleVisible ? (() => {
+    const hasDecisions = decisionInbox.active.length > 0 || decisionInbox.ready.length > 0 || inboxSending;
+    const reviewCount = decisionInbox.reviewItems.length;
+    if (!hasDecisions && reviewCount > 0) {
+      return (
+        <div
+          data-testid="phone-inbox-capsule"
+          data-capsule-kind="reviews"
+          className="flex h-[36px] w-full items-center gap-2 rounded-xl bg-zinc-100 px-3 text-[13.5px] text-zinc-700"
+        >
+          <button
+            type="button"
+            data-testid="phone-inbox-capsule-open"
+            onClick={() => phoneCallbacks.onOpenInboxTab('reviews')}
+            className="flex min-w-0 flex-1 items-center gap-2 text-left"
+          >
+            <i aria-hidden="true" className="ui-review-dot h-2 w-2 shrink-0 rounded-full"/>
+            <span className="truncate">
+              <b className="font-semibold tabular-nums text-zinc-900">{reviewCount}</b>{' '}
+              {L('条待查看结论', reviewCount === 1 ? 'result to review' : 'results to review')}
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={() => phoneCallbacks.onOpenInboxTab('reviews')}
+            className="inline-flex shrink-0 items-center gap-0.5 text-[13px] text-zinc-500"
+          >
+            <span>{L('去查看', 'Review')}</span>
+            <ChevronRight size={14}/>
+          </button>
+        </div>
+      );
+    }
+    return (
+      <div
+        data-testid="phone-inbox-capsule"
+        data-capsule-kind="decisions"
+        className="flex h-[36px] w-full items-center gap-2 rounded-xl bg-zinc-100 px-3 text-[13.5px] text-zinc-700"
       >
-        <i aria-hidden="true" className="ui-attn-dot h-2 w-2 shrink-0 rounded-full"/>
-        <span className="truncate">
-          <b className="font-semibold tabular-nums text-zinc-900">{decisionInbox.active.length}</b>{' '}
-          {L('项待拍板', decisionInbox.active.length === 1 ? 'decision' : 'decisions')}
-          {!inboxSending && decisionInbox.ready.length > 0 && (
-            <span className="tabular-nums text-zinc-500"> · {L(`已填 ${decisionInbox.ready.length}`, `${decisionInbox.ready.length} ready`)}</span>
-          )}
-        </span>
-      </button>
-      {decisionInbox.ready.length > 0 || inboxSending ? (
         <button
           type="button"
-          data-testid="phone-inbox-capsule-send"
-          disabled={inboxSending}
-          aria-busy={inboxSending || undefined}
-          onClick={() => sendInboxCards(decisionInbox.ready)}
-          className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-2.5 text-[12.5px] font-semibold tabular-nums text-accent-fg active:opacity-85 disabled:opacity-65"
+          data-testid="phone-inbox-capsule-open"
+          onClick={() => phoneCallbacks.onOpenInboxTab('decisions')}
+          className="flex min-w-0 flex-1 items-center gap-2 text-left"
         >
-          {inboxSending && <Spinner size={12} className="text-current opacity-85" label={L('正在发送', 'Sending')}/>}
-          <span>
-            {inboxSending
-              ? formatDecisionBatchProgressLabel(decisionInbox.batchProgress, L)
-              : L(`发送 ${decisionInbox.ready.length} 项`, `Send ${decisionInbox.ready.length}`)}
+          <i aria-hidden="true" className="ui-attn-dot h-2 w-2 shrink-0 rounded-full"/>
+          <span className="truncate">
+            <b className="font-semibold tabular-nums text-zinc-900">{decisionInbox.active.length}</b>{' '}
+            {L('项待拍板', decisionInbox.active.length === 1 ? 'decision' : 'decisions')}
+            {!inboxSending && decisionInbox.ready.length > 0 ? (
+              <span className="tabular-nums text-zinc-500"> · {L(`已填 ${decisionInbox.ready.length}`, `${decisionInbox.ready.length} ready`)}</span>
+            ) : !inboxSending && reviewCount > 0 ? (
+              <span className="tabular-nums text-zinc-500"> · {L(`${reviewCount} 待查看`, `${reviewCount} to review`)}</span>
+            ) : null}
           </span>
         </button>
-      ) : (
-        <button
-          type="button"
-          onClick={phoneCallbacks.onOpenInboxTab}
-          className="inline-flex shrink-0 items-center gap-0.5 text-[13px] text-zinc-500"
-        >
-          <span>{L('去处理', 'Open')}</span>
-          <ChevronRight size={14}/>
-        </button>
-      )}
-    </div>
-  ) : undefined;
+        {decisionInbox.ready.length > 0 || inboxSending ? (
+          <button
+            type="button"
+            data-testid="phone-inbox-capsule-send"
+            disabled={inboxSending}
+            aria-busy={inboxSending || undefined}
+            onClick={() => sendInboxCards(decisionInbox.ready)}
+            className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg bg-accent px-2.5 text-[12.5px] font-semibold tabular-nums text-accent-fg active:opacity-85 disabled:opacity-65"
+          >
+            {inboxSending && <Spinner size={12} className="text-current opacity-85" label={L('正在发送', 'Sending')}/>}
+            <span>
+              {inboxSending
+                ? formatDecisionBatchProgressLabel(decisionInbox.batchProgress, L)
+                : L(`发送 ${decisionInbox.ready.length} 项`, `Send ${decisionInbox.ready.length}`)}
+            </span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={() => phoneCallbacks.onOpenInboxTab('decisions')}
+            className="inline-flex shrink-0 items-center gap-0.5 text-[13px] text-zinc-500"
+          >
+            <span>{L('去处理', 'Open')}</span>
+            <ChevronRight size={14}/>
+          </button>
+        )}
+      </div>
+    );
+  })() : undefined;
 
   const lastTurnId = timelineTurns.at(-1)?.turnId;
   const askDisabled = Boolean(session.archivedAt) || mainNeedsRestart;
@@ -5042,15 +5245,29 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
           {inboxEnabled && !secondary && (
             <IconButton
               testId="decision-inbox-trigger"
-              label={decisionInbox.active.length > 0
-                ? L(`${decisionInbox.active.length} 项待拍板（${shortcutLabel('d', true)}）`, `${decisionInbox.active.length} decisions waiting (${shortcutLabel('d', true)})`)
-                : L(`待拍板 · 暂无待处理（${shortcutLabel('d', true)}）`, `Decisions · All caught up (${shortcutLabel('d', true)})`)}
+              label={decisionInbox.active.length > 0 && decisionInbox.reviewItems.length > 0
+                ? L(
+                  `${decisionInbox.active.length} 项待拍板 · ${decisionInbox.reviewItems.length} 条待查看（${shortcutLabel('d', true)}）`,
+                  `${decisionInbox.active.length} decisions · ${decisionInbox.reviewItems.length} to review (${shortcutLabel('d', true)})`
+                )
+                : decisionInbox.active.length > 0
+                  ? L(`${decisionInbox.active.length} 项待拍板（${shortcutLabel('d', true)}）`, `${decisionInbox.active.length} decisions waiting (${shortcutLabel('d', true)})`)
+                  : decisionInbox.reviewItems.length > 0
+                    ? L(`${decisionInbox.reviewItems.length} 条待查看结论（${shortcutLabel('d', true)}）`, `${decisionInbox.reviewItems.length} results to review (${shortcutLabel('d', true)})`)
+                    : L(`收件箱 · 暂无待处理（${shortcutLabel('d', true)}）`, `Inbox · All caught up (${shortcutLabel('d', true)})`)}
               active={inboxOpen}
-              onClick={() => setInboxOpen(open => !open)}
+              onClick={() => {
+                if (inboxOpen) setInboxOpen(false);
+                else openInboxPanel();
+              }}
             >
               <span className="relative grid place-items-center">
                 <Inbox size={15}/>
-                {decisionInbox.active.length > 0 && <i aria-hidden="true" className="ui-attn-dot absolute -right-[3px] -top-[2px] h-1.5 w-1.5 rounded-full"/>}
+                {decisionInbox.active.length > 0 ? (
+                  <i aria-hidden="true" data-testid="decision-inbox-trigger-attn-dot" className="ui-attn-dot absolute -right-[3px] -top-[2px] h-1.5 w-1.5 rounded-full"/>
+                ) : decisionInbox.reviewItems.length > 0 ? (
+                  <i aria-hidden="true" data-testid="decision-inbox-trigger-review-dot" className="ui-review-dot absolute -right-[3px] -top-[2px] h-1.5 w-1.5 rounded-full"/>
+                ) : null}
               </span>
             </IconButton>
           )}
@@ -5443,13 +5660,16 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               </button>
             </div>
             : <div className="border-t border-zinc-200 bg-white/75 px-4 py-3 text-center text-xs text-zinc-500">{L("该会话已归档，仅支持查看。", "This session is archived and read-only.")}</div>
-        : <Composer sessionId={session.id} sshHost={session.sshHost} state={session.state} engine={effectiveEngine} engineCapabilities={effectiveCapabilities} engineTranscriptSource={session.engineMeta?.transcriptSource} allowCustomModel={effectiveCapabilities.liveModelSwitch !== false} onSaveExtraModel={modelId => { saveExtraModel.mutate(modelId); }} savingExtraModel={saveExtraModel.isPending} {...(isMain ? { placeholder: <CompanionPlaceholder/> } : (orchestratorMode === 'on' || orchestratorMode === 'once') ? { placeholder: <SuperagentPlaceholder mode={orchestratorMode}/> } : {})} homeDirectory={systemCapabilities.data?.homeDirectory} value={prompt} references={composerReferences} hasContext={hasComposerContext(quoteDrafts, workstreamMentions)} phoneKeyboardOpen={Boolean(phoneCallbacks?.keyboardOpen)} aboveSlot={isPhoneShell ? phoneInboxCapsule : (inboxCapsuleVisible ? <DecisionInboxCapsule activeCount={decisionInbox.active.length} readyCount={decisionInbox.ready.length} sending={inboxSending} batchProgress={decisionInbox.batchProgress} onOpen={() => setInboxOpen(true)} onSend={() => sendInboxCards(decisionInbox.ready)}/> : undefined)} contextSlot={<MultiQuoteSlot drafts={quoteDrafts} mentions={workstreamMentions} flashId={quoteFlashId} activeDraftId={activeAnnotationId} focusRequest={focusQuoteRequest} onChange={setQuoteDrafts} onReorder={handleReorderQuoteDrafts} onRemoveReference={handleRemoveQuoteReference} onLocateInline={handleLocateInlineAnnotation} onMentionsChange={setWorkstreamMentions} onFocusEditor={() => composerTextarea.current?.focus()} onSubmit={() => submit(composerTextarea.current?.getValue() ?? prompt)} onCleared={previous => { setActiveAnnotationId(undefined); hubToast.show(L(`已清空 ${previous.length} 段引用`, `Cleared ${previous.length} quotes`), { undo: () => setQuoteDrafts(previous) }); }}/>} paperQuote={paperQuote} onClearPaperQuote={() => setPaperQuote(undefined)} sending={send.isPending} sendingMode={send.isPending ? send.variables?.mode : undefined} mode={sendMode} queuedTasks={queuedTasks} cancellingTaskId={cancelQueued.isPending ? cancelQueued.variables : undefined} steeringTaskId={activeSteeringTaskId} editingTaskId={editQueued.isPending ? editQueued.variables : undefined} skills={skills.data ?? []} models={models.data?.models ?? []} reasoningEfforts={models.data?.reasoningEfforts ?? []} currentModel={resolvedCurrentModel} currentReasoningEffort={session.reasoningEffort ?? models.data?.defaultReasoningEffort} advertisedCommands={advertisedCommands} builtinCommands={btwEnabled && onSideChat ? (sideChatBuiltinCommand(btwTriggerPrefix) ? [sideChatBuiltinCommand(btwTriggerPrefix)!] : []) : []} modelReadiness={modelReadiness} switchingModel={switchingModel} switchingReasoningEffort={switchingReasoningEffort} pendingModel={pendingModel} pendingReasoningEffort={pendingReasoningEffort} modelJustSwitched={modelJustSwitched} reasoningJustSwitched={reasoningJustSwitched} refreshingModels={models.isFetching || refreshModels.isPending} editorRef={composerTextarea} aiContext={buildSessionAiContext} outputPlugins={composerOutputPlugins} outputPluginRegistry={outputPluginRegistry} outputPluginsScope="session" larkBound={isLarkBoundSession} switchingOutputPluginId={switchingPluginId} outputPluginsJustSwitched={pluginsJustSwitched} onSetOutputPlugin={handleSetOutputPlugin} onResetAllOutputPlugins={handleResetAllOutputPlugins} onOpenOutputPluginsCenter={() => openAppDialog('output-plugins')} onChange={setPrompt} onReferencesChange={setComposerReferences} onModeChange={setSendMode} onSubmit={submit} onInterrupt={() => void act('interrupt')} onCancelQueued={taskId => cancelQueued.mutate(taskId)} onSteerQueued={handleSteerQueued} onEditQueued={task => editQueued.mutate(task.id)} onModelChange={handleModelChange} onReasoningEffortChange={handleReasoningEffortChange} onRefreshModels={() => refreshModels.mutate({ agentId: session.agentId, currentModel: session.model })}/>}
+        : <Composer sessionId={session.id} sshHost={session.sshHost} state={session.state} engine={effectiveEngine} engineCapabilities={effectiveCapabilities} engineTranscriptSource={session.engineMeta?.transcriptSource} allowCustomModel={effectiveCapabilities.liveModelSwitch !== false} onSaveExtraModel={modelId => { saveExtraModel.mutate(modelId); }} savingExtraModel={saveExtraModel.isPending} {...(isMain ? { placeholder: <CompanionPlaceholder/> } : (orchestratorMode === 'on' || orchestratorMode === 'once') ? { placeholder: <SuperagentPlaceholder mode={orchestratorMode}/> } : {})} homeDirectory={systemCapabilities.data?.homeDirectory} value={prompt} references={composerReferences} hasContext={hasComposerContext(quoteDrafts, workstreamMentions)} phoneKeyboardOpen={Boolean(phoneCallbacks?.keyboardOpen)} aboveSlot={isPhoneShell ? phoneInboxCapsule : (inboxCapsuleVisible ? <DecisionInboxCapsule activeCount={decisionInbox.active.length} reviewCount={decisionInbox.reviewItems.length} readyCount={decisionInbox.ready.length} sending={inboxSending} batchProgress={decisionInbox.batchProgress} onOpen={tab => openInboxPanel(tab)} onSend={() => sendInboxCards(decisionInbox.ready)}/> : undefined)} contextSlot={<MultiQuoteSlot drafts={quoteDrafts} mentions={workstreamMentions} flashId={quoteFlashId} activeDraftId={activeAnnotationId} focusRequest={focusQuoteRequest} onChange={setQuoteDrafts} onReorder={handleReorderQuoteDrafts} onRemoveReference={handleRemoveQuoteReference} onLocateInline={handleLocateInlineAnnotation} onMentionsChange={setWorkstreamMentions} onFocusEditor={() => composerTextarea.current?.focus()} onSubmit={() => submit(composerTextarea.current?.getValue() ?? prompt)} onCleared={previous => { setActiveAnnotationId(undefined); hubToast.show(L(`已清空 ${previous.length} 段引用`, `Cleared ${previous.length} quotes`), { undo: () => setQuoteDrafts(previous) }); }}/>} paperQuote={paperQuote} onClearPaperQuote={() => setPaperQuote(undefined)} sending={send.isPending} sendingMode={send.isPending ? send.variables?.mode : undefined} mode={sendMode} queuedTasks={queuedTasks} cancellingTaskId={cancelQueued.isPending ? cancelQueued.variables : undefined} steeringTaskId={activeSteeringTaskId} editingTaskId={editQueued.isPending ? editQueued.variables : undefined} skills={skills.data ?? []} models={models.data?.models ?? []} reasoningEfforts={models.data?.reasoningEfforts ?? []} currentModel={resolvedCurrentModel} currentReasoningEffort={session.reasoningEffort ?? models.data?.defaultReasoningEffort} advertisedCommands={advertisedCommands} builtinCommands={btwEnabled && onSideChat ? (sideChatBuiltinCommand(btwTriggerPrefix) ? [sideChatBuiltinCommand(btwTriggerPrefix)!] : []) : []} modelReadiness={modelReadiness} switchingModel={switchingModel} switchingReasoningEffort={switchingReasoningEffort} pendingModel={pendingModel} pendingReasoningEffort={pendingReasoningEffort} modelJustSwitched={modelJustSwitched} reasoningJustSwitched={reasoningJustSwitched} refreshingModels={models.isFetching || refreshModels.isPending} editorRef={composerTextarea} aiContext={buildSessionAiContext} outputPlugins={composerOutputPlugins} outputPluginRegistry={outputPluginRegistry} outputPluginsScope="session" larkBound={isLarkBoundSession} switchingOutputPluginId={switchingPluginId} outputPluginsJustSwitched={pluginsJustSwitched} onSetOutputPlugin={handleSetOutputPlugin} onResetAllOutputPlugins={handleResetAllOutputPlugins} onOpenOutputPluginsCenter={() => openAppDialog('output-plugins')} onChange={setPrompt} onReferencesChange={setComposerReferences} onModeChange={setSendMode} onSubmit={submit} onInterrupt={() => void act('interrupt')} onCancelQueued={taskId => cancelQueued.mutate(taskId)} onSteerQueued={handleSteerQueued} onEditQueued={task => editQueued.mutate(task.id)} onModelChange={handleModelChange} onReasoningEffortChange={handleReasoningEffortChange} onRefreshModels={() => refreshModels.mutate({ agentId: session.agentId, currentModel: session.model })}/>}
         </div>
         {!isPhoneShell && inboxEnabled && inboxOpen && (
           <SectionErrorBoundary scope="decision-inbox" resetKey={session.id} onClose={() => setInboxOpen(false)}>
             <DecisionInboxPanel
               mode={inboxMode}
               inbox={decisionInbox}
+              currentSessionId={session.id}
+              activeTab={inboxTab}
+              onTabChange={setInboxTab}
               focusKey={inboxFocusKey}
               onFocusKeyChange={setInboxFocusKey}
               onClose={() => setInboxOpen(false)}
@@ -5458,6 +5678,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               onSkipAll={cards => skipInboxCards(cards)}
               onSendOne={card => sendInboxCards([card])}
               onSendBatch={(note, options) => sendInboxCards(decisionInbox.ready, note, options)}
+              onLocateReview={locateReviewItem}
+              onAckReviews={ackReviewItems}
+              onRestoreReview={restoreReviewItem}
             />
           </SectionErrorBoundary>
         )}

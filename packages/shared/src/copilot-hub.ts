@@ -27,6 +27,51 @@ export function isStewardProposalCard(card: { pluginId?: string | null } | null 
 export type CopilotInboxCardState = 'pending' | 'answered' | 'skipped' | 'auto_invalidated';
 export type DecisionInboxCardKind = 'ask' | 'confirm' | 'declarative';
 
+/** 收件箱「待查看结论」收录信号类型（双轨混合：显式富文本/交付直通 + 0-Token 结构化兜底）。 */
+export type InboxReviewSignal =
+  | 'rich_blocks'
+  | 'gen_ui'
+  | 'info_card'
+  | 'task_delivery'
+  | 'structured_report'
+  | 'long_conclusion';
+
+/** 单条待查看结论的查收状态（显式收口：点直达后变为 opened 不自动消失，点已查收后变为 reviewed）。 */
+export type InboxReviewItemState = 'pending' | 'opened' | 'reviewed';
+
+export interface InboxReviewItemRef {
+  sessionId: string;
+  taskId: string;
+}
+
+export interface InboxReviewItem {
+  sessionId: string;
+  /** 来源会话友好展示名，供跨会话聚合视图直接辨识。 */
+  sessionTitle: string;
+  agentId?: string;
+  /** 产出该结论的 runtime taskId。 */
+  taskId: string;
+  /** 对应 session_turns 的稳定轮次锚点 ID（`turn-${taskId}`）。 */
+  turnId: string;
+  /** 所属会话中的可见轮次序号（1 起算，不含维护/交接轮）。 */
+  turnIndex: number;
+  /** 精炼结论标题（优先卡片/Markdown 标题/侧边任务标题，其次正文首行）。 */
+  title: string;
+  /** 2~3 行纯文本摘录预览（已去除围栏/XML/Markdown 噪音）。 */
+  excerpt: string;
+  /** 命中收录的信号类别。 */
+  signal: InboxReviewSignal;
+  /** 当前查收状态：pending | opened | reviewed。 */
+  state: InboxReviewItemState;
+  createdAt: string;
+  openedAt?: string;
+  reviewedAt?: string;
+  assistantTaskId?: string;
+  assistantTaskTitle?: string;
+  workstreamId?: string;
+  workstreamTitle?: string;
+}
+
 export interface DecisionInboxCard {
   pluginId: string;
   instanceId: string;
@@ -60,6 +105,10 @@ export interface DecisionInboxSnapshot {
   possiblyStale: DecisionInboxCard[];
   /** 最近因关联事件自动失效的卡片（仅供回溯，不计入计数）。 */
   invalidated: Array<Pick<DecisionInboxCard, 'pluginId' | 'instanceId' | 'title'> & { reason: string }>;
+  /** 跨活跃会话聚合的「待查看结论/结果」（含 pending 与 opened 态；按产出时间倒序）。 */
+  reviewItems?: InboxReviewItem[];
+  /** 最近已显式标为「已查收」的结论（供折叠回看、直达轮次与一键恢复）。 */
+  recentlyReviewed?: InboxReviewItem[];
 }
 
 export interface BatchInteractionItemInput {

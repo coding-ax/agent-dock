@@ -37,12 +37,14 @@ export const MobileTabBar = memo(function MobileTabBar({
   mainBusy,
   workNeedsUser,
   pendingDecisionCount,
+  pendingReviewCount = 0,
   onSelectTab
 }: {
   activeTab: MobileRootTab;
   mainBusy: boolean;
   workNeedsUser: boolean;
   pendingDecisionCount: number;
+  pendingReviewCount?: number;
   onSelectTab(tab: MobileRootTab): void;
 }) {
   const L = useBi();
@@ -83,14 +85,20 @@ export const MobileTabBar = memo(function MobileTabBar({
       renderIcon: () => (
         <span className="relative grid h-[27px] w-[27px] place-items-center">
           <Inbox size={22} strokeWidth={1.7}/>
-          {pendingDecisionCount > 0 && (
+          {pendingDecisionCount > 0 ? (
             <span
               data-testid="mobile-tab-inbox-badge"
               className="ui-phone-tab-badge absolute -right-2.5 -top-0.5 grid h-[17px] min-w-[17px] place-items-center rounded-full px-1 text-[11px] font-bold tabular-nums leading-none"
             >
               {pendingDecisionCount > 99 ? '99+' : pendingDecisionCount}
             </span>
-          )}
+          ) : pendingReviewCount > 0 ? (
+            <i
+              aria-hidden="true"
+              data-testid="mobile-tab-inbox-review-dot"
+              className="ui-phone-tab-soft-dot absolute -right-0.5 top-0.5 h-2 w-2 rounded-full"
+            />
+          ) : null}
         </span>
       )
     },

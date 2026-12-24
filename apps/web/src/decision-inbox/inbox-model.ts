@@ -1,12 +1,18 @@
 import {
+  GLOBAL_DECISION_INBOX_SESSION_ID,
   isStewardProposalCard,
   type AskUserQuestionSpec,
   type BatchInteractionItemInput,
   type ConfirmActionSpec,
   type DecisionInboxCard,
   type DeclarativeOutputPluginSpec,
+  type InboxReviewItem,
+  type InboxReviewSignal,
   type StewardActionProposal
 } from '@agent-dock/agent-dock-shared';
+
+export type InboxTab = 'decisions' | 'reviews';
+export type InboxReviewScope = 'all' | 'current';
 
 /** 收件箱里每张卡的本地草稿（按 sessionId + 卡片键持久化，关抽屉 / 刷新都不丢）。 */
 export interface InboxDraft {
@@ -25,6 +31,58 @@ export const emptyDraft = (): InboxDraft => ({ answers: {}, other: {} });
 
 export function cardKey(card: Pick<DecisionInboxCard, 'pluginId' | 'instanceId'>) {
   return `${card.pluginId}:${card.instanceId}`;
+}
+
+export function reviewItemKey(item: Pick<InboxReviewItem, 'sessionId' | 'taskId'>): string {
+  return `${item.sessionId}:${item.taskId}`;
+}
+
+/** 紧迫度分层：有待拍板优先开「待拍板」；无待拍板但有待查看结论时直接聚焦「待查看」。 */
+export function resolveInitialInboxTab(decisionCount: number, reviewCount: number): InboxTab {
+  return decisionCount === 0 && reviewCount > 0 ? 'reviews' : 'decisions';
+}
+
+export function filterReviewItemsByScope(
+  items: readonly InboxReviewItem[],
+  scope: InboxReviewScope,
+  currentSessionId?: string
+): InboxReviewItem[] {
+  const sid = currentSessionId?.trim();
+  if (scope === 'current' && sid && sid !== GLOBAL_DECISION_INBOX_SESSION_ID) {
+    return items.filter(item => item.sessionId === sid);
+  }
+  return items.slice();
+}
+
+export function reviewSignalLabel(
+  signal: InboxReviewSignal,
+  L: (zh: string, en: string) => string
+): string {
+  switch (signal) {
+    case 'rich_blocks': return L('富文本结果', 'Rich blocks');
+    case 'gen_ui': return L('交互视图', 'GenUI view');
+    case 'info_card': return L('信息卡片', 'Info card');
+    case 'task_delivery': return L('任务交付', 'Task delivery');
+    case 'structured_report': return L('结构化报告', 'Structured report');
+    case 'long_conclusion': return L('分析结论', 'Analysis');
+  }
+}
+
+export function formatReviewRelativeTime(
+  iso: string,
+  nowMs: number,
+  L: (zh: string, en: string) => string
+): string {
+  const ts = Date.parse(iso);
+  if (!Number.isFinite(ts)) return '';
+  const diffSec = Math.max(0, Math.floor((nowMs - ts) / 1000));
+  if (diffSec < 60) return L('刚刚', 'Just now');
+  const mins = Math.floor(diffSec / 60);
+  if (mins < 60) return L(`${mins} 分钟前`, `${mins}m ago`);
+  const hours = Math.floor(mins / 60);
+  if (hours < 24) return L(`${hours} 小时前`, `${hours}h ago`);
+  const days = Math.floor(hours / 24);
+  return L(`${days} 天前`, `${days}d ago`);
 }
 
 export function askSpec(card: DecisionInboxCard): AskUserQuestionSpec | undefined {

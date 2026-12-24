@@ -2,6 +2,8 @@ import { configureWalDatabase, openDatabase } from '@agent-dock/agent-dock-stora
 import { makeId, now } from '@agent-dock/agent-dock-shared';
 import type {
   CopilotInboxCardState,
+  InboxReviewItemRef,
+  InboxReviewItemState,
   StewardActionProposal,
   StewardLogEntry,
   StewardLogDiff,
@@ -31,6 +33,13 @@ export const COPILOT_HUB_SCHEMA = `
     PRIMARY KEY (session_id, plugin_id, instance_id)
   );
   CREATE INDEX IF NOT EXISTS hub_inbox_cards_state ON hub_inbox_cards(session_id, state, turn_index);
+  CREATE TABLE IF NOT EXISTS hub_inbox_reviews (
+    session_id TEXT NOT NULL, task_id TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending', opened_at TEXT, reviewed_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, task_id)
+  );
+  CREATE INDEX IF NOT EXISTS hub_inbox_reviews_state ON hub_inbox_reviews(state, updated_at);
   CREATE TABLE IF NOT EXISTS hub_workstreams (
     id TEXT PRIMARY KEY, title TEXT NOT NULL, title_locked INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'open', ball TEXT NOT NULL DEFAULT 'ai_working',
@@ -200,6 +209,99 @@ export class CopilotHubStore {
     const changed = this.sqlite.prepare(`UPDATE hub_inbox_cards SET state = ?, reason = ?, updated_at = ?
       WHERE session_id = ? AND plugin_id = ? AND instance_id = ?`).run(state, reason ?? null, now(), sessionId, pluginId, instanceId).changes;
     if (!changed) this.upsertInboxCard({ sessionId, pluginId, instanceId, turnIndex: 0, state, ...(reason ? { reason } : {}) });
+  }
+
+  // ---------------------------------------------------------------- inbox review items
+
+  listInboxReviewStates(): Map<string, { state: InboxReviewItemState; openedAt?: string; reviewedAt?: string; updatedAt: string }> {
+    const rows = this.sqlite.prepare('SELECT session_id, task_id, state, opened_at, reviewed_at, updated_at FROM hub_inbox_reviews')
+      .all() as Array<{
+        session_id: string; task_id: string; state: string;
+        opened_at: string | null; reviewed_at: string | null; updated_at: string;
+      }>;
+    const map = new Map<string, { state: InboxReviewItemState; openedAt?: string; reviewedAt?: string; updatedAt: string }>();
+    for (const row of rows) {
+      const state: InboxReviewItemState = row.state === 'reviewed' || row.state === 'opened' ? row.state : 'pending';
+      map.set(`${row.session_id}:${row.task_id}`, {
+        state,
+        ...(row.opened_at ? { openedAt: row.opened_at } : {}),
+        ...(row.reviewed_at ? { reviewedAt: row.reviewed_at } : {}),
+        updatedAt: row.updated_at
+      });
+    }
+    return map;
+  }
+
+  /** 记录用户点开直达轮次：不把项移除，仅标为 opened（已查收项保持 reviewed 仅更新 opened_at）。 */
+  markInboxReviewOpened(sessionId: string, taskId: string): { state: InboxReviewItemState; openedAt: string } {
+    const at = now();
+    const existing = this.sqlite.prepare('SELECT state FROM hub_inbox_reviews WHERE session_id = ? AND task_id = ?')
+      .get(sessionId, taskId) as { state: string } | undefined;
+    if (existing) {
+      const nextState: InboxReviewItemState = existing.state === 'reviewed' ? 'reviewed' : 'opened';
+      this.sqlite.prepare('UPDATE hub_inbox_reviews SET state = ?, opened_at = ?, updated_at = ? WHERE session_id = ? AND task_id = ?')
+        .run(nextState, at, at, sessionId, taskId);
+      return { state: nextState, openedAt: at };
+    }
+    this.sqlite.prepare(`INSERT INTO hub_inbox_reviews (session_id, task_id, state, opened_at, reviewed_at, updated_at)
+      VALUES (?, ?, 'opened', ?, NULL, ?)`).run(sessionId, taskId, at, at);
+    return { state: 'opened', openedAt: at };
+  }
+
+  /** 批量显式标为已查收（0 Token 持久化），保留已有 opened_at 便于撤销恢复原状。 */
+  markInboxReviewsReviewed(items: ReadonlyArray<InboxReviewItemRef>): number {
+    if (!items.length) return 0;
+    const at = now();
+    const stmt = this.sqlite.prepare(`
+      INSERT INTO hub_inbox_reviews (session_id, task_id, state, opened_at, reviewed_at, updated_at)
+      VALUES (?, ?, 'reviewed', NULL, ?, ?)
+      ON CONFLICT(session_id, task_id) DO UPDATE SET
+        state = 'reviewed',
+        reviewed_at = excluded.reviewed_at,
+        updated_at = excluded.updated_at
+    `);
+    return this.sqlite.transaction(() => {
+      let count = 0;
+      const seen = new Set<string>();
+      for (const item of items) {
+        const sid = item.sessionId.trim();
+        const tid = item.taskId.trim();
+        if (!sid || !tid) continue;
+        const key = `${sid}:${tid}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        stmt.run(sid, tid, at, at);
+        count += 1;
+      }
+      return count;
+    })();
+  }
+
+  /** 撤销/恢复已查收项：若此前打开过则还原为 opened，否则还原为 pending。 */
+  restoreInboxReviews(items: ReadonlyArray<InboxReviewItemRef>): number {
+    if (!items.length) return 0;
+    const at = now();
+    const stmt = this.sqlite.prepare(`
+      UPDATE hub_inbox_reviews
+      SET state = CASE WHEN opened_at IS NOT NULL THEN 'opened' ELSE 'pending' END,
+          reviewed_at = NULL,
+          updated_at = ?
+      WHERE session_id = ? AND task_id = ?
+    `);
+    return this.sqlite.transaction(() => {
+      let count = 0;
+      const seen = new Set<string>();
+      for (const item of items) {
+        const sid = item.sessionId.trim();
+        const tid = item.taskId.trim();
+        if (!sid || !tid) continue;
+        const key = `${sid}:${tid}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        count += stmt.run(at, sid, tid).changes;
+      }
+      return count;
+    })();
   }
 
   // ---------------------------------------------------------------- workstreams

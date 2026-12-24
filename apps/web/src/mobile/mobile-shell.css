@@ -78,6 +78,16 @@ html[data-theme="dark"] .ui-phone-tab-badge {
   color: #171717;
 }
 
+/* 移动端紧迫度分层：仅「待查看结论」无待拍板时用柔和中性圆点，数字琥珀角标专属于「待拍板」 */
+.ui-phone-tab-soft-dot {
+  background: rgb(var(--zinc-500));
+  box-shadow: 0 0 0 2px rgb(var(--bg));
+}
+
+html[data-theme="dark"] .ui-phone-tab-soft-dot {
+  background: rgb(var(--zinc-400));
+}
+
 /* ---------- Push Stack (z-30+) ---------- */
 .ui-phone-push-page {
   animation: ui-phone-push-in 300ms var(--m-ease) both;

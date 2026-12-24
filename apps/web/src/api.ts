@@ -151,6 +151,7 @@ import type {
   BatchInteractionItemInput,
   BatchInteractionResult,
   DecisionInboxSnapshot,
+  InboxReviewItemRef,
   StewardApplyProposalInput,
   StewardConfigPatch,
   StewardProposalByFilterInput,
@@ -2466,6 +2467,24 @@ export const api = {
   askUserQuestionConfig: () => json<{ configured: boolean; config: AskUserQuestionConfig }>('/api/ask-user-question/config', undefined, true),
   decisionInbox: (sessionId: string) => json<DecisionInboxSnapshot>(buildSessionApiUrl(sessionId, '/decision-inbox')),
   globalDecisionInbox: () => json<DecisionInboxSnapshot>('/api/copilot-hub/decision-inbox'),
+  markInboxReviewOpened: (ref: InboxReviewItemRef) =>
+    json<{ opened: true; state: 'opened' | 'reviewed'; openedAt: string }>('/api/copilot-hub/decision-inbox/reviews/open', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(ref)
+    }),
+  ackInboxReviews: (items: InboxReviewItemRef[]) =>
+    json<{ reviewedCount: number }>('/api/copilot-hub/decision-inbox/reviews/ack', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ items })
+    }),
+  restoreInboxReviews: (items: InboxReviewItemRef[]) =>
+    json<{ restoredCount: number }>('/api/copilot-hub/decision-inbox/reviews/restore', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ items })
+    }),
   dismissDecisionCard: (sessionId: string, pluginId: string, instanceId: string, title?: string) =>
     json<{ dismissed: true }>(buildSessionApiUrl(sessionId, `/decision-inbox/${encodeURIComponent(pluginId)}/${encodeURIComponent(instanceId)}/dismiss`), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(title ? { title } : {}) }),
   restoreDecisionCard: (sessionId: string, pluginId: string, instanceId: string) =>

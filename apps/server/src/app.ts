@@ -197,6 +197,7 @@ const QUIET_POLL_PATTERNS = [
   /^\/api\/sessions$/,
   /^\/api\/sessions\/[^/]+\/tasks$/,
   /^\/api\/sessions\/[^/]+\/decision-inbox$/,
+  /^\/api\/copilot-hub\/decision-inbox$/,
   /^\/api\/assistant\/state$/,
   /^\/api\/lark\/config$/,
   /^\/api\/copilot-hub\/version$/,

@@ -410,6 +410,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
       listSessionTasks: sessionId => repos.tasks.listBySession(sessionId),
       listAssistantTasks: () => assistant?.listTasks() ?? [],
       resolveNodeName: nodeId => nodes?.listRemoteNodes().find(node => node.id === nodeId)?.name,
+      listLocalSessions: () => runtime.listSessions(),
       listSessions: async () => {
         const localSessions = await runtime.listSessions();
         const remoteNodes = nodes?.listRemoteNodes() ?? [];

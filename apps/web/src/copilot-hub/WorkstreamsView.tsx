@@ -91,6 +91,7 @@ export function WorkstreamsView({
     refetchInterval: 20_000
   });
   const inboxCount = inbox.data?.active.length ?? 0;
+  const reviewCount = inbox.data?.reviewItems?.length ?? 0;
   const pendingStewardOpen = useHubStore(state => state.pendingStewardOpen);
 
   const [filter, setFilter] = useState<WorkstreamFilter>('all');
@@ -395,19 +396,29 @@ export function WorkstreamsView({
             </HoverTooltip>
           </span>
         )}
-        {(mainSessionId || inboxCount > 0) && (
-          <HoverTooltip content={inboxCount ? L(`有 ${inboxCount} 项待拍板`, `${inboxCount} decisions waiting`) : L('待拍板（暂无待处理）', 'Decisions (all caught up)')}>
+        {(mainSessionId || inboxCount > 0 || reviewCount > 0) && (
+          <HoverTooltip content={
+            inboxCount > 0 && reviewCount > 0
+              ? L(`${inboxCount} 项待拍板 · ${reviewCount} 条待查看`, `${inboxCount} decisions · ${reviewCount} to review`)
+              : inboxCount > 0
+                ? L(`有 ${inboxCount} 项待拍板`, `${inboxCount} decisions waiting`)
+                : reviewCount > 0
+                  ? L(`有 ${reviewCount} 条待查看结论`, `${reviewCount} results to review`)
+                  : L('收件箱（暂无待处理）', 'Inbox (all caught up)')
+          }>
             <button
               type="button"
               data-testid="ws-inbox-button"
-              aria-label={L('打开待拍板', 'Open decisions')}
+              aria-label={L('打开收件箱', 'Open inbox')}
               onClick={() => onOpenInbox()}
               className="relative grid h-8 w-8 place-items-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
             >
               <Inbox size={16}/>
-              {inboxCount > 0 && (
+              {inboxCount > 0 ? (
                 <span className="absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-accent px-1 text-[10.5px] font-semibold tabular-nums text-accent-fg">{inboxCount}</span>
-              )}
+              ) : reviewCount > 0 ? (
+                <i aria-hidden="true" data-testid="ws-inbox-review-dot" className="ui-review-dot absolute right-1 top-1 h-1.5 w-1.5 rounded-full"/>
+              ) : null}
             </button>
           </HoverTooltip>
         )}
