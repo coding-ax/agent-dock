@@ -52,7 +52,7 @@ export function probeAgent(agent: AgentConfig, acpxCommand = 'acpx'): AgentCapab
   const acpx = acpxCommand === 'acpx' || commandExists(acpxCommand);
   const requested = agent.protocol === 'auto' ? (acpx && executable ? 'acp' : executable ? 'jsonl' : 'pty') : agent.protocol;
   const available = requested === 'acp' ? acpx && executable : executable;
-  return { protocol: requested, available, detail: available ? undefined : requested === 'acp' && !acpx ? `acpx is unavailable; install acpx@0.20.0` : `Command not found: ${agent.command}`, pause: agent.capabilities.pause, resume: agent.capabilities.resume };
+  return { protocol: requested, available, detail: available ? undefined : requested === 'acp' && !acpx ? `acpx is unavailable; install acpx@0.27.4` : `Command not found: ${agent.command}`, pause: agent.capabilities.pause, resume: agent.capabilities.resume };
 }
 
 export interface ProcessTransportOptions { onEvent(event: NormalizedDriverEvent): void; onExit?(code: number | null): void }

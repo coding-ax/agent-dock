@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createRuntimeStore } from 'acpx/runtime';
-import { AcpxAdapter, TurnTimingTracker, buildAcpxSessionOptions, isModelUnavailableError, normalizeAcpxEvent, normalizeAcpxUsageEntry, parseUnadvertisedModelFallback, renderAgentCommand, resolveTurnTimeouts } from './index.js';
+import { agentConfigSchema } from '@agent-dock/agent-dock-shared';
+import { AcpxAdapter, TurnTimingTracker, buildAcpxSessionOptions, findFastModeConfigOption, isModelUnavailableError, normalizeAcpxEvent, normalizeAcpxUsageEntry, normalizeFastModeConfigValue, parseFastModeOptionValue, parseUnadvertisedModelFallback, renderAgentCommand, resolveFastModeTargetValue, resolveTurnTimeouts } from './index.js';
 
 const dirs: string[] = [];
 afterEach(async () => Promise.all(dirs.splice(0).map(path => rm(path, { recursive: true, force: true }))));
@@ -1048,6 +1049,250 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     try {
       await expect(adapter.start()).rejects.toThrow(/region|territory|403/i);
       expect(events.some(e => e.type === 'status' && e.data?.state === 'model_fallback')).toBe(false);
+    } finally {
+      await adapter.stop({ discardSession: true });
+    }
+  });
+});
+
+describe('Issue #160 Phase 1: acpx@0.27.4 & codex-acp>=2.16.0 compatibility', () => {
+  it('normalizes acpx@0.27.4 structured event.compaction payloads for compaction_update and compaction_summary_chunk', () => {
+    expect(normalizeAcpxEvent({
+      type: 'status',
+      text: 'compaction completed',
+      tag: 'compaction_update',
+      compaction: { compactionId: 'cmp_1', status: 'completed', summary: 'summarized' }
+    })).toEqual({
+      type: 'status',
+      data: { state: 'compaction', phase: 'completed', compactionId: 'cmp_1' }
+    });
+    expect(normalizeAcpxEvent({
+      type: 'status',
+      text: 'compaction failed',
+      tag: 'compaction_update',
+      compaction: { compactionId: 'cmp_2', status: 'failed', error: 'context limit exceeded' }
+    })).toEqual({
+      type: 'status',
+      data: { state: 'compaction', phase: 'failed', compactionId: 'cmp_2', detail: 'context limit exceeded' }
+    });
+    expect(normalizeAcpxEvent({
+      type: 'status',
+      text: 'compaction summary',
+      tag: 'compaction_summary_chunk',
+      compaction: { compactionId: 'cmp_1', summary: 'chunk' }
+    })).toEqual({
+      type: 'status',
+      data: { state: 'compaction', phase: 'summary', compactionId: 'cmp_1' }
+    });
+  });
+
+  it('maps codex-acp>=2.16.0 fast-mode ("fast"/"ultrafast"/"off") while staying backward compatible with legacy "on"', () => {
+    const modernOpt = {
+      id: 'fast-mode',
+      type: 'select',
+      currentValue: 'off',
+      options: [{ value: 'off', name: 'Standard' }, { value: 'fast', name: 'Fast' }, { value: 'ultrafast', name: 'Ultrafast' }]
+    };
+    const legacyOpt = {
+      id: 'fast-mode',
+      type: 'select',
+      currentValue: 'on',
+      options: [{ value: 'off', name: 'Off' }, { value: 'on', name: 'On' }]
+    };
+    const minimalOpt = { id: 'fast-mode', type: 'select', currentValue: 'off' };
+
+    expect(findFastModeConfigOption([modernOpt])).toBe(modernOpt);
+    expect(resolveFastModeTargetValue(modernOpt, true)).toBe('fast');
+    expect(resolveFastModeTargetValue(modernOpt, false)).toBe('off');
+    expect(resolveFastModeTargetValue(legacyOpt, true)).toBe('on');
+    expect(resolveFastModeTargetValue(minimalOpt, true)).toBe('fast');
+    expect(parseFastModeOptionValue({ currentValue: 'fast' })).toBe(true);
+    expect(parseFastModeOptionValue({ currentValue: 'ultrafast' })).toBe(true);
+    expect(parseFastModeOptionValue({ currentValue: 'on' })).toBe(true);
+    expect(parseFastModeOptionValue({ currentValue: 'off' })).toBe(false);
+    expect(parseFastModeOptionValue({ currentValue: 'standard' })).toBe(false);
+
+    // Smooth normalization of legacy 'on' -> 'fast' for codex-acp >= 2.16.0, and 'on' preserved for legacy adapters
+    expect(normalizeFastModeConfigValue('on', modernOpt)).toBe('fast');
+    expect(normalizeFastModeConfigValue('on')).toBe('fast');
+    expect(normalizeFastModeConfigValue('on', legacyOpt)).toBe('on');
+    expect(normalizeFastModeConfigValue('fast', legacyOpt)).toBe('on');
+    expect(normalizeFastModeConfigValue('ultrafast', modernOpt)).toBe('ultrafast');
+    expect(normalizeFastModeConfigValue('off', modernOpt)).toBe('off');
+
+    // Persisted AgentConfig schema smoothly accepts legacy string 'on' / 'fast' / 'off'
+    const baseAgent = { id: 'codex', name: 'Codex', command: 'codex' };
+    expect(agentConfigSchema.parse({ ...baseAgent, fastMode: 'on' }).fastMode).toBe(true);
+    expect(agentConfigSchema.parse({ ...baseAgent, fastMode: 'fast' }).fastMode).toBe(true);
+    expect(agentConfigSchema.parse({ ...baseAgent, fastMode: 'off' }).fastMode).toBe(false);
+    expect(agentConfigSchema.parse({ ...baseAgent, fastMode: true }).fastMode).toBe(true);
+  });
+
+  it('migrates legacy persisted desired_config_options fast-mode="on" to "fast" and retries on -32602 mismatch', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-fast-migrate-')); dirs.push(cwd);
+    const store = createRuntimeStore({ stateDir: join(cwd, '.agentdock', 'acpx') });
+    const sessionKey = 'codex-legacy-fast';
+    const setConfigCalls: Array<{ key: string; value: string }> = [];
+    let currentFastValue = 'off';
+    const modernOptions = [
+      { id: 'model', name: 'Model', category: 'model', type: 'select', currentValue: 'gpt-5.4', options: [{ value: 'gpt-5.4', name: 'GPT-5.4' }] },
+      { id: 'fast-mode', name: 'Speed', category: 'speed', type: 'select', currentValue: currentFastValue, options: [{ value: 'off', name: 'Standard' }, { value: 'fast', name: 'Fast' }] }
+    ];
+
+    await store.save({
+      schema: 'acpx.session.v1',
+      acpxRecordId: sessionKey,
+      acpSessionId: 'codex-thread-1',
+      agentCommand: 'node codex-acp.mjs',
+      cwd,
+      createdAt: new Date().toISOString(),
+      lastUsedAt: new Date().toISOString(),
+      lastSeq: 0,
+      eventLog: {
+        active_path: join(cwd, '.agentdock', 'acpx', `${sessionKey}.stream.ndjson`),
+        segment_count: 1,
+        max_segment_bytes: 64 * 1024 * 1024,
+        max_segments: 1
+      },
+      closed: true,
+      title: null,
+      messages: [],
+      updated_at: new Date().toISOString(),
+      cumulative_token_usage: {},
+      request_token_usage: {},
+      acpx: {
+        config_options: modernOptions,
+        desired_config_options: { 'fast-mode': 'on' }
+      }
+    } as any);
+
+    const adapter = new AcpxAdapter({
+      id: 'codex',
+      name: 'Codex',
+      command: process.execPath,
+      args: ['codex-acp.mjs'],
+      protocol: 'acp',
+      cwd,
+      env: {},
+      permissionMode: 'full-trust',
+      timeout: 30,
+      capabilities: { pause: false, resume: true },
+      builtin: true
+    }, { sessionKey, onEvent: () => undefined });
+
+    let firstSetCall = true;
+    (adapter as any).sessionStore = store;
+    (adapter as any).runtime = {
+      async ensureSession(input: any) {
+        return { sessionKey: input.sessionKey, backend: 'acpx', runtimeSessionName: input.sessionKey };
+      },
+      async getStatus() {
+        return {
+          details: {
+            configOptions: [
+              { id: 'model', category: 'model', currentValue: 'gpt-5.4', options: [{ value: 'gpt-5.4', name: 'GPT-5.4' }] },
+              { id: 'fast-mode', type: 'select', currentValue: currentFastValue, options: [{ value: 'off' }, { value: 'fast' }] }
+            ]
+          }
+        };
+      },
+      async setMode() { return undefined; },
+      async setConfigOption(input: { key: string; value: string }) {
+        setConfigCalls.push({ key: input.key, value: input.value });
+        // Simulate stale cached option sending legacy 'on' to codex-acp >= 2.16.0
+        if (firstSetCall && input.value === 'on') {
+          firstSetCall = false;
+          throw Object.assign(new Error('Invalid params'), { code: -32602 });
+        }
+        currentFastValue = input.value;
+        return {
+          configOptions: [
+            { id: 'model', category: 'model', currentValue: 'gpt-5.4', options: [{ value: 'gpt-5.4', name: 'GPT-5.4' }] },
+            { id: 'fast-mode', type: 'select', currentValue: currentFastValue, options: [{ value: 'off' }, { value: 'fast' }] }
+          ]
+        };
+      },
+      async close() { return undefined; }
+    };
+
+    await adapter.start();
+    const migrated = await store.load(sessionKey);
+    expect(migrated?.acpx?.desired_config_options?.['fast-mode']).toBe('fast');
+
+    // Simulate stale in-memory cache with legacy 'on' option; setFastMode must self-heal via refresh + retry to 'fast'
+    (adapter as any).cachedConfigOptions = [
+      { id: 'fast-mode', type: 'select', currentValue: 'off', options: [{ value: 'off' }, { value: 'on' }] }
+    ];
+    await adapter.setFastMode(true);
+    expect(setConfigCalls).toEqual([
+      { key: 'fast-mode', value: 'on' },
+      { key: 'fast-mode', value: 'fast' }
+    ]);
+    expect(await adapter.getFastModeStatus()).toEqual({ supported: true, enabled: true });
+  });
+
+  it('supports Antigravity >= 1.5.25 concurrent prompt steering via acpx@0.27.4 getCapabilities() and steerTurn()', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-agy-prompt-steer-')); dirs.push(cwd);
+    const script = join(cwd, 'agy-prompt-steer.mjs');
+    await writeFile(script, `import readline from 'node:readline';
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+let releaseFirst;
+let promptCount = 0;
+readline.createInterface({ input: process.stdin }).on('line', async line => {
+  const { id, method, params = {} } = JSON.parse(line);
+  if (method === 'initialize') {
+    return send({
+      jsonrpc: '2.0',
+      id,
+      result: {
+        protocolVersion: params.protocolVersion,
+        agentCapabilities: { loadSession: true, _meta: { antigravity: { enabled: true } } },
+        agentInfo: { name: 'antigravity', version: 'agy_acp_server_1.5.25' },
+        authMethods: []
+      }
+    });
+  }
+  if (method === 'session/new') return send({ jsonrpc: '2.0', id, result: { sessionId: 'agy-s1' } });
+  if (method === 'session/prompt') {
+    promptCount += 1;
+    const text = (params.prompt ?? []).map(p => p.text ?? '').join('');
+    if (promptCount === 1) {
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'working' } } } });
+      await new Promise(resolve => { releaseFirst = resolve; });
+      send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'first-done' } } } });
+      return send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+    }
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: ' steered:' + text } } } });
+    releaseFirst?.();
+    return send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  }
+});`, 'utf8');
+
+    const events: any[] = [];
+    const adapter = new AcpxAdapter({
+      id: 'antigravity',
+      name: 'Antigravity',
+      command: process.execPath,
+      args: [script],
+      protocol: 'acp',
+      cwd,
+      env: {},
+      permissionMode: 'full-trust',
+      timeout: 15,
+      capabilities: { pause: false, resume: true },
+      builtin: false
+    }, { onEvent: event => events.push(event) });
+
+    try {
+      await adapter.start();
+      expect(adapter.supportsMidTurnSteering()).toBe(true);
+      const turn = adapter.send('initial prompt');
+      await expect.poll(() => events.some(e => e.type === 'thinking')).toBe(true);
+      expect(await adapter.steerMidTurn('extra instruction')).toEqual({ outcome: 'injected' });
+      await turn;
+      const text = events.filter(e => e.type === 'text').map(e => e.data.text).join('');
+      expect(text).toContain('steered:extra instruction');
+      expect(text).toContain('first-done');
     } finally {
       await adapter.stop({ discardSession: true });
     }

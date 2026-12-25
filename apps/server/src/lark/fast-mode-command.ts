@@ -22,8 +22,8 @@ export interface FastModeCommandResult {
   enabled?: boolean;
 }
 
-const ON_TOKENS = new Set(['on', 'enable', 'enabled', 'true', '1', '开', '开启']);
-const OFF_TOKENS = new Set(['off', 'disable', 'disabled', 'false', '0', '关', '关闭']);
+const ON_TOKENS = new Set(['on', 'fast', 'enable', 'enabled', 'true', '1', '开', '开启']);
+const OFF_TOKENS = new Set(['off', 'standard', 'normal', 'disable', 'disabled', 'false', '0', '关', '关闭']);
 const STATUS_TOKENS = new Set(['status', 'check', 'info', '?', '状态']);
 
 /**

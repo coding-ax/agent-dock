@@ -6,16 +6,6 @@
   "engines": {
     "node": ">=22.13.0"
   },
-  "pnpm": {
-    "onlyBuiltDependencies": [
-      "esbuild",
-      "node-pty"
-    ],
-    "patchedDependencies": {
-      "@larksuiteoapi/node-sdk@1.71.1": "patches/@larksuiteoapi__node-sdk@1.71.1.patch",
-      "acpx@0.20.0": "patches/acpx@0.20.0.patch"
-    }
-  },
   "scripts": {
     "dev": "pnpm --parallel --filter @agent-dock/cli --filter @agent-dock/agent-dock-web dev",
     "dev:server": "pnpm --filter @agent-dock/cli dev",

@@ -1,0 +1,188 @@
+diff --git a/dist/queue-owner-runtime-516db15c.js b/dist/queue-owner-runtime-516db15c.js
+index ed1b23d..ddac52a 100644
+--- a/dist/queue-owner-runtime-516db15c.js
++++ b/dist/queue-owner-runtime-516db15c.js
+@@ -707,7 +707,9 @@ function isQoderCommand(command) {
+ 	return name === "qoder" || name === "qodercli";
+ }
+ function resolveAgentCloseAfterStdinEndMs(agentCommand) {
+-	const { command } = splitCommandLine(agentCommand);
++	// Codex ACP waits up to 2s for its app-server to release the session writer.
++	const { command, args } = splitCommandLine(agentCommand);
++	if (basenameToken(command) === "codex-acp.mjs" || args.some((arg) => basenameToken(arg) === "codex-acp.mjs")) return 4000;
+ 	return isQoderCommand(command) ? QODER_AGENT_CLOSE_AFTER_STDIN_END_MS : DEFAULT_AGENT_CLOSE_AFTER_STDIN_END_MS;
+ }
+ function shouldIgnoreNonJsonAgentOutputLine(agentCommand, trimmedLine) {
+@@ -718,8 +720,8 @@ function isGeminiAcpCommand(command, args) {
+ 	return basenameToken(command) === "gemini" && (args.includes("--acp") || args.includes("--experimental-acp"));
+ }
+ function isClaudeAcpCommand(command, args) {
+-	if (basenameToken(command) === "claude-agent-acp") return true;
+-	return args.some((arg) => arg.includes("claude-agent-acp"));
++	if (basenameToken(command) === "claude-agent-acp" || basenameToken(command) === "claude-acp.mjs") return true;
++	return args.some((arg) => arg.includes("claude-agent-acp") || basenameToken(arg) === "claude-acp.mjs");
+ }
+ function isCopilotAcpCommand(command, args) {
+ 	return basenameToken(command) === "copilot" && args.includes("--acp");
+diff --git a/dist/runtime.d.ts b/dist/runtime.d.ts
+index 85d16fa..c06599c 100644
+--- a/dist/runtime.d.ts
++++ b/dist/runtime.d.ts
+@@ -752,6 +752,7 @@ declare class AcpRuntimeManager {
+   private resolveMcpServers;
+   private resolveSessionPermissions;
+   private resolveClientCapabilities;
++  private resolveControlTimeoutMs;
+   private withRuntimeControlSession;
+   private refreshOwnedRecordLifecycle;
+   ensureSession(input: RuntimeEnsureInput): Promise<SessionRecord>;
+diff --git a/dist/runtime.js b/dist/runtime.js
+index dd6a9af..e108857 100644
+--- a/dist/runtime.js
++++ b/dist/runtime.js
+@@ -1424,19 +1424,24 @@ var AcpRuntimeManager = class {
+ 			terminal: this.options.terminal
+ 		};
+ 	}
++	resolveControlTimeoutMs() {
++		const configured = this.options.timeoutMs;
++		return typeof configured === "number" && configured > 0 ? Math.min(configured, 2e4) : 2e4;
++	}
+ 	async withRuntimeControlSession(record, sessionMode, run, replayOptions, authority) {
+ 		await this.retrySessionCleanup(record.acpxRecordId);
+ 		assertControlAuthority(authority);
++		const controlTimeoutMs = this.resolveControlTimeoutMs();
+ 		const owner = await this.readRetainedSessionOwner(record, { consume: false });
+ 		assertControlAuthority(authority);
+ 		if (owner) {
+ 			const ownedRecord = owner.projection?.record ?? record;
+ 			try {
+-				const value = await run({
++				const value = await withTimeout(run({
+ 					client: owner.client,
+ 					sessionId: ownedRecord.acpSessionId,
+ 					record: ownedRecord
+-				});
++				}), controlTimeoutMs);
+ 				this.refreshOwnedRecordLifecycle(owner, ownedRecord);
+ 				await owner.checkpoint.checkpoint();
+ 				return value;
+@@ -1480,7 +1485,7 @@ var AcpRuntimeManager = class {
+ 				...this.resolveClientCapabilities(),
+ 				elicitationModes: this.options.elicitationModes,
+ 				verbose: this.options.verbose,
+-				timeoutMs: this.options.timeoutMs,
++				timeoutMs: controlTimeoutMs,
+ 				resumePolicy: resumePolicyForSessionMode(sessionMode),
+ 				strictResume: this.exactSessionRecordIds.has(record.acpxRecordId),
+ 				replacingMode: replayOptions?.replacingMode,
+@@ -1495,7 +1500,7 @@ var AcpRuntimeManager = class {
+ 						});
+ 						this.attachIdleProjection(controlOwner, context.record);
+ 					}
+-					return await run(context);
++					return await withTimeout(run(context), controlTimeoutMs);
+ 				},
+ 				retainConnection: async () => {
+ 					if (!controlOwner || !controlOwner.client.hasReusableSession(controlledRecord.acpSessionId)) return false;
+@@ -1884,16 +1889,27 @@ var AcpRuntimeManager = class {
+ 	}
+ 	async steerRuntimeTurn(task, turn, input) {
+ 		const recordId = turn.record.acpxRecordId;
+-		await task.promptStarted.promise.catch((error) => {
++		const controlTimeoutMs = this.resolveControlTimeoutMs();
++		try {
++			await withTimeout(task.promptStarted.promise, controlTimeoutMs);
++		} catch (error) {
++			if (error instanceof TimeoutError) throw error;
+ 			throw turnNotActiveError(recordId, error);
+-		});
++		}
+ 		assertControlAuthority(input);
+ 		if (!turn.acceptingSteers || !task.state.turnActive) throw turnNotActiveError(recordId);
+ 		const method = resolveSteeringMethod(turn.client.initializeResult);
+ 		if (!method) throw new AcpRuntimeError("ACP_STEERING_UNSUPPORTED", `ACP agent for session ${recordId} does not support steering an active turn.`);
+ 		const prompt = toPromptInput(input.text, input.attachments);
+ 		if (method === "_session/steering") {
+-			if (await turn.client.steer(turn.activeSessionId, prompt, task.input) !== "injected") throw turnNotActiveError(recordId);
++			const steerAuthority = input.signal || input.assertActive ? {
++				signal: input.signal && task.input.signal ? AbortSignal.any([task.input.signal, input.signal]) : input.signal ?? task.input.signal,
++				assertActive: () => {
++					task.input.assertActive?.();
++					input.assertActive?.();
++				}
++			} : task.input;
++			if (await withTimeout(turn.client.steer(turn.activeSessionId, prompt, steerAuthority), controlTimeoutMs) !== "injected") throw turnNotActiveError(recordId);
+ 			this.recordSteerSubmission(turn, prompt, input.requestId);
+ 			return;
+ 		}
+@@ -1930,7 +1946,7 @@ var AcpRuntimeManager = class {
+ 		turn.steeredPrompts.add(tracked);
+ 		const remove = () => turn.steeredPrompts.delete(tracked);
+ 		tracked.then(remove, remove);
+-		await Promise.race([written.promise, steered]);
++		await withTimeout(Promise.race([written.promise, steered]), controlTimeoutMs);
+ 	}
+ 	recordSteerSubmission(turn, prompt, requestId) {
+ 		const promptMessageId = recordPromptSubmission(turn.conversation, prompt, isoNow(), requestId);
+@@ -2096,8 +2112,9 @@ var AcpRuntimeManager = class {
+ 			steer: async (input) => await this.steerRuntimeTurn(task, turn, input),
+ 			requestCancelActivePrompt: async () => await this.requestRuntimeTurnCancel(task, turn),
+ 			setSessionMode: async (modeId, authority) => {
+-				await this.waitForRuntimeControlSession(task, turn);
+-				await turn.client.setSessionMode(turn.activeSessionId, modeId, authority);
++				const controlTimeoutMs = this.resolveControlTimeoutMs();
++				await this.waitForRuntimeControlSession(task, turn, controlTimeoutMs);
++				await withTimeout(turn.client.setSessionMode(turn.activeSessionId, modeId, authority), controlTimeoutMs);
+ 				const nextState = cloneSessionAcpxState(turn.acpxState) ?? {};
+ 				nextState.desired_mode_id = modeId;
+ 				nextState.current_mode_id = modeId;
+@@ -2105,14 +2122,15 @@ var AcpRuntimeManager = class {
+ 				await turn.owner.checkpoint.checkpoint();
+ 			},
+ 			setSessionModel: async (modelId, authority) => {
+-				await this.waitForRuntimeControlSession(task, turn);
++				const controlTimeoutMs = this.resolveControlTimeoutMs();
++				await this.waitForRuntimeControlSession(task, turn, controlTimeoutMs);
+ 				const models = advertisedModelState(turn.acpxState);
+ 				const resolvedModelId = resolveRequestedModelId({
+ 					requestedModel: modelId,
+ 					models,
+ 					agentCommand: turn.record.agentCommand
+ 				});
+-				const response = await turn.client.setSessionModel(turn.activeSessionId, modelId, models, authority);
++				const response = await withTimeout(turn.client.setSessionModel(turn.activeSessionId, modelId, models, authority), controlTimeoutMs);
+ 				turn.acpxState = applyModelSelection(turn.acpxState, modelId, response, resolvedModelId);
+ 				await turn.owner.checkpoint.checkpoint();
+ 				return response;
+@@ -2123,9 +2141,9 @@ var AcpRuntimeManager = class {
+ 			setResolvedSessionConfigOption: async (configId, value, authority) => await this.setRuntimeResolvedSessionConfigOption(task, turn, configId, value, authority)
+ 		};
+ 	}
+-	async waitForRuntimeControlSession(task, turn) {
++	async waitForRuntimeControlSession(task, turn, timeoutMs = this.resolveControlTimeoutMs()) {
+ 		if (turn.client.hasActivePrompt()) return;
+-		await task.sessionReady.promise;
++		await withTimeout(task.sessionReady.promise, timeoutMs);
+ 	}
+ 	async requestRuntimeTurnCancel(task, turn) {
+ 		if (!task.state.turnActive) return false;
+@@ -2144,7 +2162,8 @@ var AcpRuntimeManager = class {
+ 		}, this.deps.cancelDeadlineMs ?? RUNTIME_CANCEL_DEADLINE_MS);
+ 	}
+ 	async setRuntimeResolvedSessionConfigOption(task, turn, configId, value, authority) {
+-		await this.waitForRuntimeControlSession(task, turn);
++		const controlTimeoutMs = this.resolveControlTimeoutMs();
++		await this.waitForRuntimeControlSession(task, turn, controlTimeoutMs);
+ 		const resolvedConfigId = resolveSupportedConfigOptionId({
+ 			...turn.record,
+ 			acpx: turn.acpxState ?? void 0
+@@ -2156,7 +2175,7 @@ var AcpRuntimeManager = class {
+ 			models,
+ 			agentCommand: turn.record.agentCommand
+ 		});
+-		const response = await turn.client.setSessionConfigOption(turn.activeSessionId, resolvedConfigId, value, models, authority);
++		const response = await withTimeout(turn.client.setSessionConfigOption(turn.activeSessionId, resolvedConfigId, value, models, authority), controlTimeoutMs);
+ 		turn.acpxState = applyConfigOptionSelection(turn.acpxState, resolvedConfigId, value, response, modelConfigId, resolvedValue);
+ 		await turn.owner.checkpoint.checkpoint();
+ 		return {

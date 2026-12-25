@@ -248,15 +248,22 @@ export function normalizeAcpxEvent(input: unknown): NormalizedDriverEvent | unde
   if (kind === 'permission_request' || kind === 'permission_escalation') return { type: 'permission_request', data: { id: event.requestId ?? event.id ?? update.toolCallId, toolCallId: update.toolCallId, title: update.title ?? event.toolTitle ?? 'Permission required', options: update.options ?? [], status: 'pending' } };
   if (kind === 'usage_update') return { type: 'status', data: { state: 'usage', used: event.used, size: event.size, breakdown: event.breakdown, cost: event.cost } };
   // codex-acp 用结构化的 compaction_update 报告压缩；status 可能是 in_progress/completed/failed/cancelled。
+  // acpx@0.27.4 将压缩载荷归一化到 `event.compaction` 下，同时兼容原始 ACP session/update 顶层字段。
   // 只有 completed 代表一次真正完成的压缩，生命周期指标按它计数。
   if (kind === 'compaction_update') {
-    const status = String(update.status ?? event.status ?? '');
+    const compaction = event.compaction && typeof event.compaction === 'object' ? event.compaction as Record<string, unknown> : undefined;
+    const status = String(compaction?.status ?? update.status ?? event.status ?? '');
     const phase = status === 'completed' ? 'completed' : status === 'failed' ? 'failed' : status === 'cancelled' ? 'cancelled' : 'start';
-    const detail = status === 'failed' ? extractCompactionErrorDetail(update.error ?? event.error) : undefined;
-    return { type: 'status', data: { state: 'compaction', phase, ...(update.compactionId ? { compactionId: update.compactionId } : {}), ...(detail ? { detail } : {}) } };
+    const detail = status === 'failed' ? extractCompactionErrorDetail(compaction?.error ?? update.error ?? event.error) : undefined;
+    const compactionId = compaction?.compactionId ?? update.compactionId ?? event.compactionId;
+    return { type: 'status', data: { state: 'compaction', phase, ...(compactionId ? { compactionId } : {}), ...(detail ? { detail } : {}) } };
   }
   // 压缩摘要正文不是对话内容，也不该落成 raw_terminal 污染事件体积。
-  if (kind === 'compaction_summary_chunk') return { type: 'status', data: { state: 'compaction', phase: 'summary', ...(update.compactionId ? { compactionId: update.compactionId } : {}) } };
+  if (kind === 'compaction_summary_chunk') {
+    const compaction = event.compaction && typeof event.compaction === 'object' ? event.compaction as Record<string, unknown> : undefined;
+    const compactionId = compaction?.compactionId ?? update.compactionId ?? event.compactionId;
+    return { type: 'status', data: { state: 'compaction', phase: 'summary', ...(compactionId ? { compactionId } : {}) } };
+  }
   if (kind === 'available_commands_update') return { type: 'status', data: { state: 'commands', availableCommands: event.availableCommands ?? update.availableCommands ?? [] } };
   if (kind === 'error') return { type: 'error', data: { message: event.message ?? event.error?.message ?? 'Agent error', detail: event } };
   if (kind === 'done' || kind === 'completed' || kind === 'result' || event.result?.stopReason) return { type: 'completed', data: { stopReason: event.stopReason ?? event.result?.stopReason ?? 'end_turn' } };
@@ -300,6 +307,43 @@ function extractSteeringSupported(initResult: unknown): boolean | undefined {
     }
   }
   // Completed ACP initialize handshake without advertising `_meta.steering.supported: true`.
+  return false;
+}
+
+function isAcpTurnNotActiveError(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    if (typeof current === 'object' && current !== null) {
+      if ((current as { code?: unknown }).code === 'ACP_TURN_NOT_ACTIVE') return true;
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return false;
+}
+
+function isAcpSteeringUnsupportedError(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    if (typeof current === 'object' && current !== null) {
+      if ((current as { code?: unknown }).code === 'ACP_STEERING_UNSUPPORTED') return true;
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return false;
+}
+
+function isAcpInvalidParamsError(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    if (typeof current === 'object' && current !== null) {
+      const rec = current as { code?: unknown; acp?: { code?: unknown; message?: unknown }; message?: unknown };
+      if (rec.code === -32602 || rec.acp?.code === -32602) return true;
+      const msg = typeof rec.message === 'string'
+        ? rec.message
+        : typeof rec.acp?.message === 'string'
+          ? rec.acp.message
+          : '';
+      if (/invalid params|invalid value for config option/i.test(msg)) return true;
+    }
+    current = current instanceof Error ? current.cause : undefined;
+  }
   return false;
 }
 
@@ -1141,21 +1185,53 @@ export function parseFastModeOptionValue(option: Record<string, any> | undefined
   if (typeof current === 'boolean') return current;
   if (typeof current === 'string') {
     const normalized = current.trim().toLowerCase();
-    if (normalized === 'on' || normalized === 'fast' || normalized === 'true' || normalized === 'enabled') return true;
-    if (normalized === 'off' || normalized === 'default' || normalized === 'normal' || normalized === 'false' || normalized === 'disabled') return false;
+    if (normalized === 'fast' || normalized === 'ultrafast' || normalized === 'on' || normalized === 'true' || normalized === 'enabled') return true;
+    if (normalized === 'off' || normalized === 'standard' || normalized === 'default' || normalized === 'normal' || normalized === 'false' || normalized === 'disabled') return false;
   }
   return undefined;
 }
 
 export function resolveFastModeTargetValue(option: Record<string, any>, enabled: boolean): string {
-  const candidates = enabled ? ['on', 'fast', 'true', 'enabled'] : ['off', 'default', 'normal', 'false', 'disabled'];
+  // codex-acp >= 2.16.0 将 fast-mode 开启值从 `on` 改为 `fast`（并支持 `ultrafast`）。
+  // 优先匹配适配器实际通告的选项（新版本命中的是 `fast`，老版本仍平滑命中 `on`）；无通告选项时默认 `fast` / `off`。
+  const candidates = enabled ? ['fast', 'on', 'true', 'enabled'] : ['off', 'standard', 'default', 'normal', 'false', 'disabled'];
   if (Array.isArray(option.options)) {
     for (const candidate of candidates) {
       const hit = option.options.find((item: any) => typeof item?.value === 'string' && item.value.toLowerCase() === candidate);
       if (hit?.value) return hit.value;
     }
   }
-  return enabled ? 'on' : 'off';
+  return enabled ? 'fast' : 'off';
+}
+
+/**
+ * 将历史或外部传入的 fast-mode 值（含旧版 codex-acp < 2.16.0 存量 `'on'`）归一化为当前适配器接受的值。
+ * - 若传入 `option` 且其选项列表已通告目标取值（如新版 `fast` 或旧版 `on`），则优先对齐通告值；
+ * - 若显式传入 `ultrafast` 且适配器通告了 `ultrafast`，保留 `ultrafast`；
+ * - 否则默认将 `'on'` 平滑映射为 `'fast'`，关闭类取值映射为 `'off'`。
+ */
+export function normalizeFastModeConfigValue(value: unknown, option?: Record<string, any>): string | undefined {
+  if (typeof value === 'boolean') {
+    return option ? resolveFastModeTargetValue(option, value) : (value ? 'fast' : 'off');
+  }
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === 'ultrafast') {
+    if (option && Array.isArray(option.options)) {
+      const hit = option.options.find((item: any) => typeof item?.value === 'string' && item.value.toLowerCase() === 'ultrafast');
+      if (hit?.value) return hit.value;
+      return resolveFastModeTargetValue(option, true);
+    }
+    return 'ultrafast';
+  }
+  if (normalized === 'on' || normalized === 'fast' || normalized === 'true' || normalized === 'enabled') {
+    return option ? resolveFastModeTargetValue(option, true) : 'fast';
+  }
+  if (normalized === 'off' || normalized === 'standard' || normalized === 'default' || normalized === 'normal' || normalized === 'false' || normalized === 'disabled') {
+    return option ? resolveFastModeTargetValue(option, false) : 'off';
+  }
+  return undefined;
 }
 
 export class AcpxAdapter {
@@ -1227,21 +1303,17 @@ export class AcpxAdapter {
     };
   }
   private isMissingPersistentSession(error: unknown): boolean {
-    for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
-      const message = current instanceof Error ? current.message : String(current);
+    for (const message of collectErrorTextChain(error)) {
       if (/could not be resumed|resource not found/i.test(message)) return true;
-      current = current instanceof Error ? current.cause : undefined;
     }
     return false;
   }
   private isSessionLoadIncompatibleError(error: unknown): boolean {
     if (this.isMissingPersistentSession(error)) return true;
-    for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
-      const message = current instanceof Error ? current.message : String(current);
+    for (const message of collectErrorTextChain(error)) {
       if (/(?:thread|session)\s+[^\n]*not found|no rollout found|session has ended|query closed|query stream[^\n]*ended|model_provider[^\n]*mismatch|provider[^\n]*mismatch/i.test(message)) {
         return true;
       }
-      current = current instanceof Error ? current.cause : undefined;
     }
     return false;
   }
@@ -1380,16 +1452,22 @@ export class AcpxAdapter {
     }
 
     let syncedFastMode = false;
-    if (typeof this.agent.fastMode === 'boolean' && storedOptions.length) {
-      const fastOption = findFastModeConfigOption(storedOptions);
-      if (fastOption && typeof fastOption.id === 'string') {
-        const targetValue = resolveFastModeTargetValue(fastOption, this.agent.fastMode);
-        const currentDesired = acpxState.desired_config_options?.[fastOption.id];
-        if (currentDesired !== targetValue) {
-          acpxState.desired_config_options = { ...(acpxState.desired_config_options ?? {}), [fastOption.id]: targetValue };
-          changed = true;
-        }
-        syncedFastMode = true;
+    const fastOption = storedOptions.length ? findFastModeConfigOption(storedOptions) : undefined;
+    if (typeof this.agent.fastMode === 'boolean' && fastOption && typeof fastOption.id === 'string') {
+      const targetValue = resolveFastModeTargetValue(fastOption, this.agent.fastMode);
+      const currentDesired = acpxState.desired_config_options?.[fastOption.id];
+      if (currentDesired !== targetValue) {
+        acpxState.desired_config_options = { ...(acpxState.desired_config_options ?? {}), [fastOption.id]: targetValue };
+        changed = true;
+      }
+      syncedFastMode = true;
+    } else if (acpxState.desired_config_options && typeof acpxState.desired_config_options === 'object' && fastOption && typeof fastOption.id === 'string') {
+      // 存量持久化记录可能残留旧版 codex-acp 的 `fast-mode: 'on'`；当适配器目录已切换为 `fast` 时平滑归一化。
+      const legacyDesired = acpxState.desired_config_options[fastOption.id];
+      const normalized = normalizeFastModeConfigValue(legacyDesired, fastOption);
+      if (normalized && normalized !== legacyDesired) {
+        acpxState.desired_config_options = { ...acpxState.desired_config_options, [fastOption.id]: normalized };
+        changed = true;
       }
     }
 
@@ -1511,13 +1589,38 @@ export class AcpxAdapter {
     const current = parseFastModeOptionValue(fastOption);
     if (current === requested || skipWhenSyncedOnDormantRecord) return;
     if (!this.runtime.setConfigOption) return;
-    const targetValue = resolveFastModeTargetValue(fastOption, requested);
+    await this.applyFastModeOptionValue(fastOption, requested);
+  }
+  /**
+   * 下发 fast-mode 配置项：优先使用适配器通告值（codex-acp >= 2.16.0 为 `fast`，旧版为 `on`）；
+   * 若因缓存目录过期遇到 `-32602 Invalid params`，强制刷新 configOptions 后按新旧取值自动重试一次。
+   */
+  private async applyFastModeOptionValue(fastOption: Record<string, any>, enabled: boolean): Promise<void> {
+    if (!this.handle || !this.runtime.setConfigOption) return;
     const handle = this.handle;
-    const response = await this.withControlTimeout('setConfigOption', signal =>
-      Promise.resolve(this.runtime.setConfigOption!({ handle, key: fastOption.id, value: targetValue, signal }))
-    );
-    if (response && Array.isArray((response as { configOptions?: unknown }).configOptions)) {
-      this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
+    const sendValue = async (optionId: string, value: string) => {
+      const response = await this.withControlTimeout('setConfigOption', signal =>
+        Promise.resolve(this.runtime.setConfigOption!({ handle, key: optionId, value, signal }))
+      );
+      if (response && Array.isArray((response as { configOptions?: unknown }).configOptions)) {
+        this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
+      } else {
+        this.cachedConfigOptions = undefined;
+      }
+    };
+    const primaryValue = resolveFastModeTargetValue(fastOption, enabled);
+    try {
+      await sendValue(fastOption.id, primaryValue);
+    } catch (error) {
+      if (!isAcpInvalidParamsError(error)) throw error;
+      const refreshedOptions = await this.loadConfigOptions(true).catch(() => []);
+      const refreshedFast = findFastModeConfigOption(refreshedOptions) ?? fastOption;
+      let retryValue = resolveFastModeTargetValue(refreshedFast, enabled);
+      if (retryValue === primaryValue && enabled) {
+        retryValue = primaryValue.toLowerCase() === 'fast' ? 'on' : 'fast';
+      }
+      if (retryValue === primaryValue) throw error;
+      await sendValue(refreshedFast.id, retryValue);
     }
   }
   private isUnadvertisedModelError(error: unknown): boolean {
@@ -1744,11 +1847,23 @@ export class AcpxAdapter {
     if (!this.cachedConfigOptions?.length) {
       await this.loadConfigOptions(true).catch(() => undefined);
     }
-    // 探测底层 ACP Agent 在 initialize._meta.steering.supported 声明的轮中引导能力。
-    await this.inspectSteeringClient().catch(() => undefined);
+    // 探测底层 ACP Agent 的轮中引导能力：优先读取 acpx@0.27.4 一等 getCapabilities().steer
+    // （同时覆盖 `_meta.steering.supported` 与 Antigravity >= 1.5.25 并发 prompt steering），
+    // 未提供时回退至 inspectSteeringClient()。
+    await this.detectSteeringSupport().catch(() => undefined);
     // 老会话的标题回填：新建的会话这里记录里还是 null，读了等于没读；
     // 之前跑过、Agent 推过标题的会话，这一次打开就能把名字补上。
     await this.reportAgentTitle();
+  }
+  private async detectSteeringSupport(): Promise<void> {
+    if (this.handle && typeof this.runtime.getCapabilities === 'function') {
+      const caps = await this.runtime.getCapabilities({ handle: this.handle });
+      if (typeof caps?.steer === 'boolean') {
+        this.steeringSupported = caps.steer;
+        return;
+      }
+    }
+    await this.inspectSteeringClient();
   }
   private async inspectSteeringClient(): Promise<{ client?: any; activeClient?: any; supported?: boolean }> {
     const runtimeAny = this.runtime as unknown as { getManager?: () => Promise<any> };
@@ -1779,18 +1894,19 @@ export class AcpxAdapter {
     }
     return { client: target, activeClient, supported: this.steeringSupported };
   }
-  /** 探测当前会话底层 ACP Agent 是否支持原生不中断轮中引导（`_session/steering`）。 */
+  /** 探测当前会话底层 ACP Agent 是否支持原生不中断轮中引导（`_session/steering` 或并发 `session/prompt`）。 */
   supportsMidTurnSteering(): boolean | undefined {
     if (typeof this.steeringSupported === 'boolean') return this.steeringSupported;
-    const runtimeAny = this.runtime as unknown as { steer?: unknown; getManager?: unknown };
-    // 真实 AcpxRuntime 提供了一等 steer() 接口，但是否支持仍以底层 Agent 握手声明为准；
-    // 未暴露 manager 的自定义/测试桩 runtime 若显式注入了 steer()，则保持兼容视为支持。
-    if (typeof runtimeAny.steer === 'function' && typeof runtimeAny.getManager !== 'function') return true;
+    const runtimeAny = this.runtime as unknown as { steerTurn?: unknown; steer?: unknown; getManager?: unknown };
+    // 真实 AcpxRuntime 提供了一等 steerTurn() 接口，但是否支持仍以底层 Agent 握手声明为准；
+    // 未暴露 manager 的自定义/测试桩 runtime 若显式注入了 steerTurn()/steer()，则保持兼容视为支持。
+    if ((typeof runtimeAny.steerTurn === 'function' || typeof runtimeAny.steer === 'function') && typeof runtimeAny.getManager !== 'function') return true;
     return undefined;
   }
   /**
-   * 通过 ACP `_session/steering`（带 `idleBehavior: 'promptRequired'`）将引导消息直接注入当前运行轮次，
-   * 不打断正在执行的工具或推理；等待 `turn.promptStarted` 以避免冷启动竞态，并核验活跃轮次未变更。
+   * 通过 acpx@0.27.4 一等 `steerTurn()`（底层自动路由 `_session/steering` 或 Antigravity 并发 `session/prompt`）
+   * 将引导消息直接注入当前运行轮次，不打断正在执行的工具或推理；
+   * 等待 `turn.promptStarted` 以避免冷启动竞态，并核验活跃轮次未变更。
    */
   async steerMidTurn(prompt: string): Promise<AcpSteerResult> {
     if (this.steeringSupported === false) {
@@ -1810,6 +1926,12 @@ export class AcpxAdapter {
 
     const activeHandle = this.handle;
     const runtimeAny = this.runtime as unknown as {
+      steerTurn?: (input: {
+        handle: AcpRuntimeHandle;
+        text: string;
+        requestId: string;
+        signal?: AbortSignal;
+      }) => Promise<void>;
       steer?: (input: {
         handle: AcpRuntimeHandle;
         text: string;
@@ -1817,6 +1939,30 @@ export class AcpxAdapter {
         signal?: AbortSignal;
       }) => Promise<{ outcome?: string; reason?: string } | boolean>;
     };
+    if (typeof runtimeAny.steerTurn === 'function') {
+      try {
+        await this.withControlTimeout('steer', signal =>
+          Promise.resolve(runtimeAny.steerTurn!({
+            handle: activeHandle,
+            text: prompt,
+            requestId: `steer-${crypto.randomUUID()}`,
+            signal
+          }))
+        );
+        this.steeringSupported = true;
+        return { outcome: 'injected' };
+      } catch (error) {
+        if (isAcpTurnNotActiveError(error)) {
+          return { outcome: 'idle', reason: 'noRunningTurn' };
+        }
+        if (isAcpSteeringUnsupportedError(error) || isAcpMethodUnsupportedError(error)) {
+          this.steeringSupported = false;
+          return { outcome: 'unsupported', reason: error instanceof Error ? error.message : String(error) };
+        }
+        if (this.turn !== turn) return { outcome: 'idle', reason: 'turn_finished_during_steer' };
+        throw error;
+      }
+    }
     if (typeof runtimeAny.steer === 'function') {
       try {
         const res = await this.withControlTimeout('steer', signal =>
@@ -2053,7 +2199,14 @@ export class AcpxAdapter {
       }
       const streamEndedAt = Date.now();
       const result = await turn.result;
-      if (result.status === 'failed') throw new Error(result.error.message);
+      if (result.status === 'failed') {
+        const turnError = Object.assign(new Error(result.error.message), {
+          ...(result.error.code ? { code: result.error.code } : {}),
+          ...(result.error.detailCode ? { detailCode: result.error.detailCode } : {}),
+          ...(result.error.acp ? { acp: result.error.acp } : {})
+        });
+        throw turnError;
+      }
       const finishedAt = Date.now();
       // 先报标题与本轮真实消耗，再报 completed：确保轮次收尾前库里已有最新元数据与统计。
       await this.reportAgentTitle();
@@ -2447,17 +2600,8 @@ export class AcpxAdapter {
         : `当前 Agent（${this.agent.id}）不支持 Codex fast 模式。`;
       throw new Error(reason);
     }
-    const targetValue = resolveFastModeTargetValue(fastOption, enabled);
-    const handle = this.handle!;
-    const response = this.runtime.setConfigOption
-      ? await this.withControlTimeout('setConfigOption', signal =>
-          Promise.resolve(this.runtime.setConfigOption!({ handle, key: fastOption.id, value: targetValue, signal }))
-        )
-      : undefined;
-    if (response && Array.isArray((response as { configOptions?: unknown }).configOptions)) {
-      this.cachedConfigOptions = (response as { configOptions: Array<Record<string, any>> }).configOptions;
-    } else {
-      this.cachedConfigOptions = undefined;
+    if (this.runtime.setConfigOption) {
+      await this.applyFastModeOptionValue(fastOption, enabled);
     }
     this.agent.fastMode = enabled;
   }

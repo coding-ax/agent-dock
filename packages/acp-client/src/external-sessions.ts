@@ -1,6 +1,6 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { ClientSideConnection, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
-import type { Client, ListSessionsResponse, SessionInfo } from '@agentclientprotocol/sdk';
+import { client, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
+import type { ClientConnection, ListSessionsResponse, SessionInfo } from '@agentclientprotocol/sdk';
 import type { AgentConfig } from '@agent-dock/agent-dock-shared';
 import { resolveAcpxAgentArgv } from './acpx-argv.js';
 
@@ -78,11 +78,11 @@ export async function listExternalSessions(agent: AgentConfig, options: ListExte
       cancel() { child.stdout.destroy(); }
     })
   );
-  const connection = new ClientSideConnection((): Client => ({
+  const connection = client()
     // 只读列举不会触发权限请求；真发生就给 cancelled，绝不代用户授权。
-    requestPermission: () => ({ outcome: { outcome: 'cancelled' as const } }),
-    sessionUpdate: () => undefined
-  }), stream);
+    .onRequest(methods.client.session.requestPermission, () => ({ outcome: { outcome: 'cancelled' as const } }))
+    .onNotification(methods.client.session.update, () => undefined)
+    .connect(stream);
   const timer = new Promise<never>((_resolve, reject) => {
     setTimeout(() => reject(new Error(`读取 ${agent.name} 会话列表超时（${timeoutMs}ms）`)), timeoutMs).unref();
   });
@@ -93,12 +93,13 @@ export async function listExternalSessions(agent: AgentConfig, options: ListExte
     if (detail && error instanceof Error && !error.message.includes(detail)) error.message = `${error.message}：${detail.slice(0, 400)}`;
     throw error;
   } finally {
+    connection.close();
     await terminateExternalChild(child);
   }
 }
 
-async function collect(connection: ClientSideConnection, options: ListExternalSessionsOptions): Promise<ExternalSessionListResult> {
-  const initialized = await connection.initialize({
+async function collect(connection: ClientConnection, options: ListExternalSessionsOptions): Promise<ExternalSessionListResult> {
+  const initialized = await connection.agent.request(methods.agent.initialize, {
     protocolVersion: PROTOCOL_VERSION,
     clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
     clientInfo: { name: 'agent-dock', version: '0.1.0' }
@@ -109,7 +110,7 @@ async function collect(connection: ClientSideConnection, options: ListExternalSe
   // 排除项可能整页命中（导入过/探测过很多次时很常见）。只过滤一页会让列表看起来空了，
   // 所以空页继续向后取，最多补 5 页，避免无限翻。
   for (let attempt = 0; attempt < 5; attempt++) {
-    const response: ListSessionsResponse = await connection.listSessions({
+    const response: ListSessionsResponse = await connection.agent.request(methods.agent.session.list, {
       ...(cursor ? { cursor } : {}),
       ...(options.filterCwd ? { cwd: options.filterCwd } : {})
     });
@@ -175,24 +176,24 @@ export async function loadExternalSessionTranscript(agent: AgentConfig, sessionI
       cancel() { child.stdout.destroy(); }
     })
   );
-  const connection = new ClientSideConnection((): Client => ({
-    requestPermission: () => ({ outcome: { outcome: 'cancelled' as const } }),
-    sessionUpdate: notification => { updates.push(notification); }
-  }), stream);
+  const connection = client()
+    .onRequest(methods.client.session.requestPermission, () => ({ outcome: { outcome: 'cancelled' as const } }))
+    .onNotification(methods.client.session.update, ({ params }) => { updates.push(params); })
+    .connect(stream);
   const timer = new Promise<never>((_resolve, reject) => {
     setTimeout(() => reject(new Error(`读取 ${agent.name} 会话历史超时（${timeoutMs}ms）`)), timeoutMs).unref();
   });
   let canClose = false;
   // initialize 也要计入超时：adapter 卡在握手且进程不退出时，不能让导入请求无限挂起。
   const replay = async (): Promise<LoadExternalSessionResult> => {
-    const initialize = await connection.initialize({
+    const initialize = await connection.agent.request(methods.agent.initialize, {
       protocolVersion: PROTOCOL_VERSION,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
       clientInfo: { name: 'agent-dock', version: '0.1.0' }
     });
     if (!initialize.agentCapabilities?.loadSession) return { replayed: false, turns: [] };
     canClose = Boolean(initialize.agentCapabilities?.sessionCapabilities?.close);
-    await connection.loadSession({ sessionId, cwd, mcpServers: [] });
+    await connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers: [] });
     return { replayed: true, turns: turnsFromUpdates(updates) };
   };
   try {
@@ -206,7 +207,8 @@ export async function loadExternalSessionTranscript(agent: AgentConfig, sessionI
     // 读完历史必须显式关闭这个临时连接持有的会话，再等子进程退出：
     // 只 kill 进程时，Codex 之类的 adapter 仍会把 thread 标成 "already has an active writer"，
     // 导致紧接着接管上下文（resume）失败。close 由 Agent 的 session/close 能力提供，没有就跳过。
-    if (canClose) await connection.closeSession({ sessionId }).catch(() => undefined);
+    if (canClose) await connection.agent.request(methods.agent.session.close, { sessionId }).catch(() => undefined);
+    connection.close();
     await terminateExternalChild(child);
   }
 }
