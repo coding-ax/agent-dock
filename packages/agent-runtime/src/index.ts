@@ -320,7 +320,7 @@ function maxIsoTimestamp(values: Array<string | null | undefined>): string | und
   return bestIso;
 }
 
-/** 沿 Error.cause 与 JSON-RPC data.details/message 链收集错误文本，供会话重建判定匹配完整原因。 */
+/** 沿 Error.cause 与 JSON-RPC data/acp 链收集错误文本，供会话重建判定匹配完整原因。 */
 function collectTurnErrorMessages(error: unknown): string {
   const parts: string[] = [];
   const seen = new Set<string>();
@@ -331,12 +331,29 @@ function collectTurnErrorMessages(error: unknown): string {
     seen.add(trimmed);
     parts.push(trimmed);
   };
+  const pushData = (value: unknown) => {
+    if (typeof value === 'string') {
+      push(value);
+      return;
+    }
+    if (value && typeof value === 'object' && !Array.isArray(value)) {
+      const data = value as { details?: unknown; message?: unknown; error?: unknown };
+      push(data.details);
+      push(data.message);
+      push(data.error);
+    }
+  };
   for (let current: unknown = error, depth = 0; current && depth < 6; depth++) {
-    const record = current as { data?: unknown; message?: unknown; cause?: unknown };
-    const data = record.data;
-    if (data && typeof data === 'object') {
-      push((data as { details?: unknown }).details);
-      push((data as { message?: unknown }).message);
+    const record = current as {
+      data?: unknown;
+      message?: unknown;
+      cause?: unknown;
+      acp?: { message?: unknown; data?: unknown };
+    };
+    pushData(record.data);
+    if (record.acp && typeof record.acp === 'object') {
+      push(record.acp.message);
+      pushData(record.acp.data);
     }
     if (current instanceof Error) push(current.message);
     else if (typeof record.message === 'string') push(record.message);
@@ -2725,6 +2742,7 @@ export class AgentDockRuntime {
           hadLiveDriver = false;
         }
         if (driver.consumeSessionRebuilt?.()) {
+          this.resumeDisabledSessions.add(id);
           this.pendingContextBridge.add(id);
         }
       }
@@ -2823,8 +2841,8 @@ export class AgentDockRuntime {
           try { await this.flushDriverEvents(id); } catch { /* ignore */ }
           try { await this.flushStream(id); } catch { /* ignore */ }
         }
-        const canAttemptSessionRebuild = !this.shuttingDown
-          && !this.interruptedTurns.has(id)
+        const isRebuildAborted = () => this.shuttingDown || this.interruptedTurns.has(id) || this.hardInterrupts.has(id);
+        const canAttemptSessionRebuild = !isRebuildAborted()
           && this.driverStopReasons.get(id) !== 'cancelled'
           && (Boolean(turnAttemptError) || (outcome.status === 'failed' && !outcome.authError));
         if (canAttemptSessionRebuild) {
@@ -2833,36 +2851,65 @@ export class AgentDockRuntime {
             ? collectTurnErrorMessages(turnAttemptError)
             : (inspected.lastError ?? outcome.message);
           if (
-            !inspected.hasToolCalls
+            !isRebuildAborted()
+            && !inspected.hasToolCalls
             && isRecoverableTurnSessionError(candidateMsg, { recentlySwitched: this.recentlySwitchedSessions.has(id) })
           ) {
             this.resumeDisabledSessions.add(id);
             await this.evictDriver(id, driver, { discardSession: true });
             if (session.engine === 'herder') await this.clearHerderPaneBinding(session);
             this.pendingContextBridge.add(id);
-            const rebuildNotice = '检测到原底层会话与当前网关/模型不兼容，已自动重建底层会话并衔接历史上下文，正在继续本轮请求。';
-            await this.emit(id, 'status', {
-              state: 'session_rebuilt',
-              model: session.model ?? null,
-              message: rebuildNotice
-            });
-            // 若旧进程异常退出期间把会话状态短暂拨成 failed，重建前恢复为 thinking。
-            const currentSession = (await this.repos.sessions.get(id)) ?? session;
-            if (currentSession.state === 'failed') {
-              currentSession.state = 'thinking';
-              currentSession.error = undefined;
-              await this.repos.sessions.save(currentSession);
-              session.state = 'thinking';
-              session.error = undefined;
+            const abortRebuild = () => {
+              if (!this.shuttingDown && !this.interruptedTurns.has(id)) {
+                this.driverStopReasons.set(id, 'cancelled');
+              }
+              if (!turnAttemptError) {
+                turnAttemptError = new Error('Turn interrupted during session rebuild');
+              }
+            };
+            if (isRebuildAborted()) {
+              abortRebuild();
+            } else {
+              const rebuildNotice = '检测到原底层会话与当前网关/模型不兼容，已自动重建底层会话并衔接历史上下文，正在继续本轮请求。';
+              await this.emit(id, 'status', {
+                state: 'session_rebuilt',
+                model: session.model ?? null,
+                message: rebuildNotice
+              });
+              // 若旧进程异常退出期间把会话状态短暂拨成 failed，重建前恢复为 thinking。
+              const currentSession = (await this.repos.sessions.get(id)) ?? session;
+              if (currentSession.state === 'failed') {
+                currentSession.state = 'thinking';
+                currentSession.error = undefined;
+                await this.repos.sessions.save(currentSession);
+                session.state = 'thinking';
+                session.error = undefined;
+              }
+              if (isRebuildAborted()) {
+                abortRebuild();
+              } else {
+                driver = await this.reconnect(session);
+                // 本轮已通过 pendingContextBridge 衔接上下文，消费掉 reconnect/start 期间可能置位的标志，防止下一轮重复注入。
+                driver.consumeSessionRebuilt?.();
+                if (isRebuildAborted()) {
+                  await this.evictDriver(id, driver).catch(() => undefined);
+                  abortRebuild();
+                } else {
+                  if (riskPolicy) await this.applyRiskPolicy(session, driver, riskPolicy);
+                  const retryAfterSequence = this.sequences.get(id) ?? attemptStartSeq;
+                  const retryPrompt = await this.buildPromptWithOptionalContextBridge(id, task.id, resolvedAgentPrompt);
+                  if (isRebuildAborted()) {
+                    await this.evictDriver(id, driver).catch(() => undefined);
+                    abortRebuild();
+                  } else {
+                    task.sentPrompt = retryPrompt;
+                    await this.repos.tasks.save(task);
+                    turnAttemptError = undefined;
+                    outcome = await this.executeTurnAndResolve(id, session, task, driver, retryPrompt, retryAfterSequence);
+                  }
+                }
+              }
             }
-            driver = await this.reconnect(session);
-            if (riskPolicy) await this.applyRiskPolicy(session, driver, riskPolicy);
-            const retryAfterSequence = this.sequences.get(id) ?? attemptStartSeq;
-            const retryPrompt = await this.buildPromptWithOptionalContextBridge(id, task.id, resolvedAgentPrompt);
-            task.sentPrompt = retryPrompt;
-            await this.repos.tasks.save(task);
-            turnAttemptError = undefined;
-            outcome = await this.executeTurnAndResolve(id, session, task, driver, retryPrompt, retryAfterSequence);
           }
         }
         if (turnAttemptError) throw turnAttemptError;
@@ -3609,6 +3656,7 @@ export class AgentDockRuntime {
         }
         const outcome = driver.consumeLastModelSwitchOutcome?.();
         if (outcome === 'rebuilt') {
+          this.resumeDisabledSessions.add(id);
           this.pendingContextBridge.add(id);
           await this.emit(id, 'status', {
             state: 'session_rebuilt',
@@ -3786,6 +3834,7 @@ export class AgentDockRuntime {
         const outcome = driver.consumeLastModelSwitchOutcome?.();
         if (outcome === 'rebuilt') {
           sessionRebuilt = true;
+          this.resumeDisabledSessions.add(id);
           this.pendingContextBridge.add(id);
           this.lastModelSwitchRebuilt.set(id, true);
         } else {

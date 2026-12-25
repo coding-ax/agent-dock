@@ -544,4 +544,371 @@ describe('AgentDockRuntime never-brick model/gateway recovery', () => {
       repos.close();
     }
   });
+
+  it('recovers when a session-incompatible reason is nested inside acp.data.details (#198)', async () => {
+    const repos = createRepositories(':memory:');
+    await repos.agents.save(baseAgent);
+
+    let instanceCount = 0;
+    const prompts: Array<{ instance: number; prompt: string }> = [];
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+      driverFactory: (_agent, _protocol, onEvent) => {
+        const instance = ++instanceCount;
+        return {
+          start: vi.fn(async () => undefined),
+          send: vi.fn(async (prompt: string) => {
+            prompts.push({ instance, prompt });
+            if (instance === 1 && prompts.length === 2) {
+              const err = Object.assign(new Error('ACP operational error'), {
+                acp: {
+                  message: 'Internal error',
+                  data: { details: 'Resource not found: stale ACP session' }
+                }
+              });
+              throw err;
+            }
+            onEvent({ type: 'text', data: { text: `ok-${instance}-${prompts.length}` } });
+            onEvent({ type: 'completed', data: { stopReason: 'end_turn' } });
+          }),
+          interrupt: vi.fn(async () => undefined),
+          resume: vi.fn(async () => undefined),
+          stop: vi.fn(async () => undefined)
+        };
+      }
+    });
+
+    try {
+      const session = await runtime.start({ agentId: 'claude' });
+      await runtime.send(session.id, '记住关键词：QUASAR-99');
+      const t2 = await runtime.send(session.id, '关键词是什么？');
+      expect(t2.status).toBe('completed');
+      expect(t2.sentPrompt).toContain('QUASAR-99');
+      expect(instanceCount).toBe(2);
+    } finally {
+      await runtime.shutdown();
+      repos.close();
+    }
+  });
+
+  it('disables stale resumeSessionId on imported session rebuild across send(), start(), and setModel() paths (#198)', async () => {
+    const repos = createRepositories(':memory:');
+    await repos.agents.save(baseAgent);
+
+    const observedResumes = new Map<string, Array<string | undefined>>();
+    const instanceCounts = new Map<string, number>();
+
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+      driverIdleTimeoutMs: 1_000,
+      cleanupIntervalMs: 0,
+      driverFactory: (_agent, _protocol, onEvent, _onExit, sessionId, options) => {
+        const list = observedResumes.get(sessionId) ?? [];
+        list.push(options?.resumeSessionId);
+        observedResumes.set(sessionId, list);
+        const instance = (instanceCounts.get(sessionId) ?? 0) + 1;
+        instanceCounts.set(sessionId, instance);
+        let rebuiltOnStart = sessionId === startRebuildSessionId && instance === 1;
+        let lastSwitchOutcome: 'switched' | 'recycled' | 'rebuilt' | undefined;
+        return {
+          start: vi.fn(async () => undefined),
+          send: vi.fn(async () => {
+            if (sessionId === sendRebuildSessionId && instance === 1) {
+              throw new Error('Persistent ACP session ext-send-stale could not be resumed: Resource not found');
+            }
+            onEvent({ type: 'text', data: { text: `ok-${sessionId}-${instance}` } });
+            onEvent({ type: 'completed', data: { stopReason: 'end_turn' } });
+          }),
+          interrupt: vi.fn(async () => undefined),
+          resume: vi.fn(async () => undefined),
+          stop: vi.fn(async () => undefined),
+          consumeSessionRebuilt: () => {
+            const val = rebuiltOnStart;
+            rebuiltOnStart = false;
+            return val;
+          },
+          setModel: vi.fn(async () => {
+            if (sessionId === modelRebuildSessionId) lastSwitchOutcome = 'rebuilt';
+          }),
+          consumeLastModelSwitchOutcome: () => {
+            const out = lastSwitchOutcome;
+            lastSwitchOutcome = undefined;
+            return out;
+          }
+        };
+      }
+    });
+
+    let sendRebuildSessionId = '';
+    let startRebuildSessionId = '';
+    let modelRebuildSessionId = '';
+
+    try {
+      // 1. send() 路径重建：重连不得再携带失效的 ext-send-stale，且当轮注入导入历史摘要。
+      const sendSession = await runtime.start({
+        agentId: 'claude',
+        source: 'import',
+        sourceId: 'ext-send-stale',
+        resumeSessionId: 'ext-send-stale',
+        importTurns: [{ prompt: '导入暗号：TITAN-9', finalText: '已记录 TITAN-9', events: [] }]
+      });
+      sendRebuildSessionId = sendSession.id;
+      const tSend = await runtime.send(sendSession.id, '暗号是什么？');
+      expect(tSend.status).toBe('completed');
+      expect(tSend.sentPrompt).toContain('<previous-conversation-summary');
+      expect(tSend.sentPrompt).toContain('TITAN-9');
+      expect(observedResumes.get(sendSession.id)).toEqual(['ext-send-stale', undefined]);
+
+      // 2. start() 路径重建（consumeSessionRebuilt === true）：空闲回收后再次重连不得再携带失效外部 ID。
+      const startSession = await runtime.start({
+        agentId: 'claude',
+        source: 'import',
+        sourceId: 'ext-start-stale',
+        resumeSessionId: 'ext-start-stale',
+        importTurns: [{ prompt: '启动历史：VEGA-2', finalText: '收到 VEGA-2', events: [] }]
+      });
+      startRebuildSessionId = startSession.id;
+      // 模拟空闲回收后重新 start() 触发重建
+      await runtime.cleanupIdleDrivers(Date.now() + 60_000);
+      // 强制下一实例模拟 start 阶段重建
+      instanceCounts.set(startSession.id, 0);
+      const tStart1 = await runtime.send(startSession.id, '第一问');
+      expect(tStart1.sentPrompt).toContain('VEGA-2');
+      await runtime.cleanupIdleDrivers(Date.now() + 120_000);
+      await runtime.send(startSession.id, '第二问');
+      expect(observedResumes.get(startSession.id)).toEqual(['ext-start-stale', 'ext-start-stale', undefined]);
+
+      // 3. setModel() 路径重建：空闲回收后再次重连同样不再携带失效外部 ID。
+      const modelSession = await runtime.start({
+        agentId: 'claude',
+        source: 'import',
+        sourceId: 'ext-model-stale',
+        resumeSessionId: 'ext-model-stale'
+      });
+      modelRebuildSessionId = modelSession.id;
+      await runtime.setModel(modelSession.id, 'claude-sonnet');
+      await runtime.cleanupIdleDrivers(Date.now() + 180_000);
+      await runtime.send(modelSession.id, '切模型后提问');
+      expect(observedResumes.get(modelSession.id)).toEqual(['ext-model-stale', undefined]);
+    } finally {
+      await runtime.shutdown();
+      repos.close();
+    }
+  });
+
+  it('bounds rebuild retry to a single attempt without infinite looping and preserves pendingContextBridge for the next manual turn (#198)', async () => {
+    const repos = createRepositories(':memory:');
+    await repos.agents.save(baseAgent);
+
+    let instanceCount = 0;
+    let sendCalls = 0;
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+      driverFactory: (_agent, _protocol, onEvent) => {
+        const instance = ++instanceCount;
+        return {
+          start: vi.fn(async () => undefined),
+          send: vi.fn(async () => {
+            sendCalls += 1;
+            // Turn 2 首试与重建后的唯一一次重试均报失效，验证绝不死循环。
+            if (sendCalls === 2 || sendCalls === 3) {
+              throw new Error('Persistent ACP session s1 could not be resumed: Resource not found');
+            }
+            onEvent({ type: 'text', data: { text: `ok-${instance}-${sendCalls}` } });
+            onEvent({ type: 'completed', data: { stopReason: 'end_turn' } });
+          }),
+          interrupt: vi.fn(async () => undefined),
+          resume: vi.fn(async () => undefined),
+          stop: vi.fn(async () => undefined)
+        };
+      }
+    });
+
+    try {
+      const session = await runtime.start({ agentId: 'claude' });
+      const t1 = await runtime.send(session.id, '记住密钥：ATLAS-77');
+      expect(t1.status).toBe('completed');
+
+      await expect(runtime.send(session.id, '密钥是什么？')).rejects.toThrow(/Resource not found/);
+      expect(instanceCount).toBe(2);
+      expect(sendCalls).toBe(3);
+
+      // 重建重试失败后，pendingContextBridge 应保留，用户下一次手动重试仍能拿到 Turn 1 历史摘要（且不含失败的 Turn 2）。
+      const t3 = await runtime.send(session.id, '再问一次密钥是什么？');
+      expect(t3.status).toBe('completed');
+      expect(t3.sentPrompt).toContain('<previous-conversation-summary');
+      expect(t3.sentPrompt).toContain('ATLAS-77');
+      expect(t3.sentPrompt).not.toContain('密钥是什么？\n');
+
+      // Turn 3 成功后即消费完毕，Turn 4 不再重复注入。
+      const t4 = await runtime.send(session.id, '继续下一步');
+      expect(t4.status).toBe('completed');
+      expect(t4.sentPrompt).toBe('继续下一步');
+    } finally {
+      await runtime.shutdown();
+      repos.close();
+    }
+  });
+
+  it('clears consumeSessionRebuilt() after rebuild reconnect so Turn N+1 does not duplicate context bridge (#198)', async () => {
+    const repos = createRepositories(':memory:');
+    await repos.agents.save(baseAgent);
+
+    let instanceCount = 0;
+    const runtime = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+      driverFactory: (_agent, _protocol, onEvent) => {
+        const instance = ++instanceCount;
+        let rebuiltFlag = instance === 2;
+        return {
+          start: vi.fn(async () => undefined),
+          send: vi.fn(async () => {
+            if (instance === 1 && sentCount === 1) {
+              throw new Error('Persistent ACP session s1 could not be resumed: Resource not found');
+            }
+            sentCount += 1;
+            onEvent({ type: 'text', data: { text: `reply-${instance}-${sentCount}` } });
+            onEvent({ type: 'completed', data: { stopReason: 'end_turn' } });
+          }),
+          interrupt: vi.fn(async () => undefined),
+          resume: vi.fn(async () => undefined),
+          stop: vi.fn(async () => undefined),
+          consumeSessionRebuilt: () => {
+            const val = rebuiltFlag;
+            rebuiltFlag = false;
+            return val;
+          }
+        };
+      }
+    });
+    let sentCount = 0;
+
+    try {
+      const session = await runtime.start({ agentId: 'claude' });
+      await runtime.send(session.id, '记住口令：LYRA-5');
+      const t2 = await runtime.send(session.id, '口令是什么？');
+      expect(t2.status).toBe('completed');
+      expect(t2.sentPrompt).toContain('LYRA-5');
+
+      const t3 = await runtime.send(session.id, '普通追问');
+      expect(t3.status).toBe('completed');
+      expect(t3.sentPrompt).toBe('普通追问');
+    } finally {
+      await runtime.shutdown();
+      repos.close();
+    }
+  });
+
+  it('aborts session rebuild cleanly without spawning or running a retry driver when stop() races with evictDriver() or reconnect() (#198)', async () => {
+    const repos = createRepositories(':memory:');
+    await repos.agents.save(baseAgent);
+
+    // 场景 1：stop() 在 evictDriver() 异步窗口内到达，不得拉起新 driver 或发 session_rebuilt。
+    let driver1StopEntered!: () => void;
+    const driver1StopEnteredPromise = new Promise<void>(resolve => { driver1StopEntered = resolve; });
+    let releaseDriver1Stop!: () => void;
+    const driver1StopGate = new Promise<void>(resolve => { releaseDriver1Stop = resolve; });
+    let count1 = 0;
+    const rt1 = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+      driverFactory: (_agent, _protocol, onEvent) => {
+        const instance = ++count1;
+        let firstTurnDone = false;
+        return {
+          start: vi.fn(async () => undefined),
+          send: vi.fn(async () => {
+            if (!firstTurnDone) {
+              firstTurnDone = true;
+              onEvent({ type: 'text', data: { text: 'ok-1' } });
+              onEvent({ type: 'completed', data: { stopReason: 'end_turn' } });
+              return;
+            }
+            throw new Error('Persistent ACP session s1 could not be resumed: Resource not found');
+          }),
+          interrupt: vi.fn(async () => undefined),
+          resume: vi.fn(async () => undefined),
+          stop: vi.fn(async opts => {
+            if (instance === 1 && opts?.discardSession) {
+              driver1StopEntered();
+              await driver1StopGate;
+            }
+          })
+        };
+      }
+    });
+
+    // 场景 2：stop() 在 reconnect() 异步窗口内到达，新 driver 建完即刻被驱逐且绝不执行重试 send()。
+    let driver2StartEntered!: () => void;
+    const driver2StartEnteredPromise = new Promise<void>(resolve => { driver2StartEntered = resolve; });
+    let releaseDriver2Start!: () => void;
+    const driver2StartGate = new Promise<void>(resolve => { releaseDriver2Start = resolve; });
+    let count2 = 0;
+    let driver2SendCalls = 0;
+    let driver2StopCalls = 0;
+    const rt2 = new AgentDockRuntime(repos, {
+      probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }),
+      driverFactory: (_agent, _protocol, onEvent) => {
+        const instance = ++count2;
+        let firstTurnDone = false;
+        return {
+          start: vi.fn(async () => {
+            if (instance === 2) {
+              driver2StartEntered();
+              await driver2StartGate;
+            }
+          }),
+          send: vi.fn(async () => {
+            if (instance === 2) {
+              driver2SendCalls += 1;
+            }
+            if (instance === 1 && !firstTurnDone) {
+              firstTurnDone = true;
+              onEvent({ type: 'text', data: { text: 'ok-1' } });
+              onEvent({ type: 'completed', data: { stopReason: 'end_turn' } });
+              return;
+            }
+            throw new Error('Persistent ACP session s2 could not be resumed: Resource not found');
+          }),
+          interrupt: vi.fn(async () => undefined),
+          resume: vi.fn(async () => undefined),
+          stop: vi.fn(async () => {
+            if (instance === 2) driver2StopCalls += 1;
+          })
+        };
+      }
+    });
+
+    try {
+      const s1 = await rt1.start({ agentId: 'claude' });
+      await rt1.send(s1.id, 'turn 1');
+      const events1: any[] = [];
+      const unsub1 = rt1.subscribe(s1.id, e => events1.push(e));
+      const turn1Promise = rt1.send(s1.id, 'turn 2');
+      await driver1StopEnteredPromise;
+      const stop1Promise = rt1.stop(s1.id);
+      releaseDriver1Stop();
+      await Promise.all([turn1Promise, stop1Promise]);
+      unsub1();
+      expect(count1).toBe(1);
+      expect(events1.some(e => e.type === 'status' && e.data?.state === 'session_rebuilt')).toBe(false);
+      expect((await rt1.getSession(s1.id))?.state).toBe('stopped');
+
+      const s2 = await rt2.start({ agentId: 'claude' });
+      await rt2.send(s2.id, 'turn 1');
+      const turn2Promise = rt2.send(s2.id, 'turn 2');
+      await driver2StartEnteredPromise;
+      const stop2Promise = rt2.stop(s2.id);
+      releaseDriver2Start();
+      await Promise.all([turn2Promise, stop2Promise]);
+      expect(count2).toBe(2);
+      expect(driver2SendCalls).toBe(0);
+      expect(driver2StopCalls).toBeGreaterThanOrEqual(1);
+      expect((await rt2.getSession(s2.id))?.state).toBe('stopped');
+      expect(rt2.getDiagnostics().activeDrivers).toBe(0);
+    } finally {
+      await rt1.shutdown();
+      await rt2.shutdown();
+      repos.close();
+    }
+  });
 });

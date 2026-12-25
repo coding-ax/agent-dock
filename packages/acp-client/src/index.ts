@@ -2124,11 +2124,22 @@ export class AcpxAdapter {
     this.handle = undefined;
     this.cachedConfigOptions = undefined;
     this.steeringSupported = undefined;
-    try {
-      if (handle) await this.runtime.close({ handle, reason: 'AgentDock stop' });
-    } finally {
-      if (options.discardSession) await this.resetPersistentState().catch(() => undefined);
+    let closeError: unknown;
+    if (handle) {
+      try {
+        await this.runtime.close({ handle, reason: 'AgentDock stop' });
+      } catch (error) {
+        closeError = error;
+      }
     }
+    if (options.discardSession) {
+      try {
+        await this.resetPersistentState();
+      } catch (resetError) {
+        if (closeError === undefined) throw resetError;
+      }
+    }
+    if (closeError !== undefined) throw closeError;
   }
   async resolvePermission(id: string, approved: boolean) { const resolve = this.pendingPermissions.get(id); if (!resolve) return false; this.pendingPermissions.delete(id); this.activeTiming?.onPermissionResolved(id, Date.now()); resolve({ outcome: approved ? 'allow_once' : 'reject_once' }); return true; }
   private async applyExtractedEffortOnLiveHandle(extractedEffort: string | undefined): Promise<string | undefined> {

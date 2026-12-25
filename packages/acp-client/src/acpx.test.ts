@@ -318,6 +318,69 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     }
   });
 
+  it('persists reset_on_next_ensure when runtime.close() throws on discardSession and propagates standalone reset errors (#198)', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-stop-discard-hardening-')); dirs.push(cwd);
+    const fixture = resolve(process.cwd(), 'tests/fixtures/mock-acp-agent.mjs');
+    const config = { id: 'mock', name: 'Mock', command: process.execPath, args: [fixture], protocol: 'acp' as const, cwd, env: {}, permissionMode: 'deny-all' as const, timeout: 10, capabilities: { pause: false, resume: true }, builtin: false };
+    const sessionKey = 'stop-discard-error-handling';
+    const store = createRuntimeStore({ stateDir: join(cwd, '.agentdock', 'acpx') });
+
+    // 1. runtime.close() 抛错时仍须落盘 reset_on_next_ensure，且不掩盖主 close 异常。
+    const adapter1 = new AcpxAdapter(config, { sessionKey, onEvent() {} });
+    await adapter1.start();
+    const internal1 = adapter1 as unknown as {
+      handle: unknown;
+      runtime: { close: (input: { handle: unknown; reason?: string }) => Promise<void> };
+    };
+    const originalHandle1 = internal1.handle;
+    const originalClose1 = internal1.runtime.close.bind(internal1.runtime);
+    internal1.runtime.close = async () => { throw new Error('simulated close failure'); };
+    try {
+      await expect(adapter1.stop({ discardSession: true })).rejects.toThrow('simulated close failure');
+      const recordAfterCloseErr = await store.load(sessionKey);
+      expect(recordAfterCloseErr?.acpx?.reset_on_next_ensure).toBe(true);
+    } finally {
+      internal1.runtime.close = originalClose1;
+      await originalClose1({ handle: originalHandle1, reason: 'test cleanup' }).catch(() => undefined);
+    }
+
+    // 2. runtime.close() 成功但 resetPersistentState() 写盘失败时，应向外抛出重置异常而非静默吞掉。
+    const adapter2 = new AcpxAdapter(config, { sessionKey, onEvent() {} });
+    await adapter2.start();
+    const internal2 = adapter2 as unknown as {
+      sessionStore: { save: (record: unknown) => Promise<void> };
+    };
+    const originalSave2 = internal2.sessionStore.save.bind(internal2.sessionStore);
+    internal2.sessionStore.save = async () => { throw new Error('simulated disk full on reset'); };
+    try {
+      await expect(adapter2.stop({ discardSession: true })).rejects.toThrow('simulated disk full on reset');
+    } finally {
+      internal2.sessionStore.save = originalSave2;
+      await adapter2.stop({ discardSession: true }).catch(() => undefined);
+    }
+
+    // 3. runtime.close() 与 resetPersistentState() 同时抛错时，保留主 close 异常不被次生重置异常覆盖。
+    const adapter3 = new AcpxAdapter(config, { sessionKey, onEvent() {} });
+    await adapter3.start();
+    const internal3 = adapter3 as unknown as {
+      handle: unknown;
+      runtime: { close: (input: { handle: unknown; reason?: string }) => Promise<void> };
+      sessionStore: { save: (record: unknown) => Promise<void> };
+    };
+    const originalHandle3 = internal3.handle;
+    const originalClose3 = internal3.runtime.close.bind(internal3.runtime);
+    const originalSave3 = internal3.sessionStore.save.bind(internal3.sessionStore);
+    internal3.runtime.close = async () => { throw new Error('primary close failure'); };
+    internal3.sessionStore.save = async () => { throw new Error('secondary reset failure'); };
+    try {
+      await expect(adapter3.stop({ discardSession: true })).rejects.toThrow('primary close failure');
+    } finally {
+      internal3.runtime.close = originalClose3;
+      internal3.sessionStore.save = originalSave3;
+      await originalClose3({ handle: originalHandle3, reason: 'test cleanup' }).catch(() => undefined);
+    }
+  });
+
   // 线上事故：配置里存了 Agent 不支持的模型（"auto_model/alwaysday1"，实际只有 "alwaysday1"），
   // acpx 直接拒绝建会话 → 整个 Session 起不来。而模型列表本身要靠这个 Agent 才能查，
   // 用户被锁死在「改不了配置」里。一个写错的模型配置不该让机器人彻底不可用。
