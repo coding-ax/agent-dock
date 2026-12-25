@@ -800,10 +800,10 @@ export function matchWakeCommand(
 
 /**
  * 计算独立替身会话的 sourceId：
- * - 当 `sessionScope` 未显式设置（升级迁移默认态）时，保持与历史完全一致的哈希格式，
- *   确保现有替身会话归属不发生静默漂移；
- * - 当指令显式配置 `sessionScope`（chat / thread / message）时，将 `wakeCommandId` 与粒度纳入隔离键，
- *   保证重活指令与轻问答指令互不污染上下文。
+ * - 当 `sessionScope` 未显式设置且属于内置 `/ai` / `@self`（升级迁移默认态）时，
+ *   保持与历史完全一致的哈希格式，确保现有替身会话归属不发生静默漂移；
+ * - 当指令显式配置 `sessionScope`（chat / thread / message）或属于自定义唤醒指令时，
+ *   将 `wakeCommandId` 纳入隔离键，保证不同命令互不污染上下文且可在同群并发执行。
  */
 export function buildAvatarSessionSourceId(input: {
   chatId: string;
@@ -819,13 +819,19 @@ export function buildAvatarSessionSourceId(input: {
 }): string {
   if (!input.sessionScope) {
     const scopeKey = input.contextScope === 'chat' ? `lark:${input.chatId}` : input.threadKey;
+    const isCustomWakeCommand = Boolean(
+      input.wakeCommandId
+      && input.wakeCommandId !== BUILTIN_WAKE_COMMAND_PREFIX_AI_ID
+      && input.wakeCommandId !== BUILTIN_WAKE_COMMAND_MENTION_SELF_ID
+    );
     const configKey = createHash('sha256')
       .update([
         input.agentId,
         input.cwd,
         input.model,
         input.reasoningEffort,
-        input.contextScope === 'anchor' ? '' : input.contextScope
+        input.contextScope === 'anchor' ? '' : input.contextScope,
+        ...(isCustomWakeCommand ? [`wake:${input.wakeCommandId}`] : [])
       ].join('\0'))
       .digest('hex')
       .slice(0, 16);

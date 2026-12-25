@@ -9,10 +9,11 @@ import {
   DEFAULT_REPLY_FORWARD_MODE,
   LarkAvatarStore,
   MAX_DRAFT_ITEMS,
-  MAX_INBOX_ITEMS
+  MAX_INBOX_ITEMS,
+  MAX_PENDING_TRIGGERS
 } from './store.js';
 import { legacyReactionTriggerKey, reactionTriggerKey } from './reaction-trigger.js';
-import type { LarkAvatarDraft, LarkAvatarInboxItem, LarkAvatarReactionTrigger, LarkAvatarState } from './types.js';
+import type { LarkAvatarDraft, LarkAvatarInboxItem, LarkAvatarPendingTrigger, LarkAvatarReactionTrigger, LarkAvatarState } from './types.js';
 
 const stores: LarkAvatarStore[] = [];
 const tempDirs: string[] = [];
@@ -845,6 +846,96 @@ describe('Lark avatar store', () => {
       });
     } finally {
       reopenedMissing.close();
+    }
+  });
+
+  it('persists, atomically claims, prunes settled rows, and preserves active pending triggers across restart (#196)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'avatar-pending-triggers-'));
+    tempDirs.push(dir);
+    const file = join(dir, 'avatar.db');
+
+    const makeTrigger = (
+      index: number,
+      overrides: Partial<LarkAvatarPendingTrigger> = {}
+    ): LarkAvatarPendingTrigger => {
+      const ts = new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString();
+      return {
+        id: `ptrig_${index}`,
+        itemId: `item_${index}`,
+        messageId: `om_pt_${index}`,
+        chatId: 'oc_group',
+        queueKey: 'avatar:lark:oc_group#cmd-a',
+        state: 'queued',
+        payload: { prompt: `任务 ${index}` },
+        enqueuedAt: ts,
+        updatedAt: ts,
+        attempts: 0,
+        ...overrides
+      };
+    };
+
+    const store = new LarkAvatarStore(file);
+    // 1. 幂等入队：相同 messageId 第二次入队返回 created=false
+    const first = store.enqueuePendingTrigger(makeTrigger(1));
+    const dup = store.enqueuePendingTrigger(makeTrigger(1, { id: 'ptrig_dup' }));
+    expect(first.created).toBe(true);
+    expect(dup.created).toBe(false);
+    expect(dup.record.id).toBe('ptrig_1');
+
+    store.enqueuePendingTrigger(makeTrigger(2));
+    store.enqueuePendingTrigger(makeTrigger(3));
+
+    // 2. 严格按入队顺序 FIFO 列出
+    expect(store.listPendingTriggers(['queued']).map(row => row.id)).toEqual(['ptrig_1', 'ptrig_2', 'ptrig_3']);
+    expect(store.pendingTriggerCounts()).toEqual({ queued: 3, running: 0 });
+
+    // 3. 原子 CAS claim：首次成功并累加 attempts，二次并发 claim 被拒绝
+    expect(store.claimPendingTrigger('ptrig_1', '2026-01-01T00:01:00.000Z')).toBe(true);
+    expect(store.claimPendingTrigger('ptrig_1', '2026-01-01T00:01:01.000Z')).toBe(false);
+    expect(store.pendingTrigger('ptrig_1')).toMatchObject({
+      state: 'running',
+      startedAt: '2026-01-01T00:01:00.000Z',
+      attempts: 1
+    });
+    expect(store.pendingTriggerCounts()).toEqual({ queued: 2, running: 1 });
+
+    // 4. fromStates 守卫与终态迁移
+    expect(store.completePendingTrigger('ptrig_2', 'interrupted', '2026-01-01T00:02:00.000Z', {
+      fromStates: ['running']
+    })).toBe(false);
+    expect(store.completePendingTrigger('ptrig_3', 'expired', '2026-01-01T00:02:00.000Z', {
+      fromStates: ['queued'],
+      lastError: 'ttl_expired'
+    })).toBe(true);
+    expect(store.pendingTrigger('ptrig_3')).toMatchObject({ state: 'expired', lastError: 'ttl_expired' });
+
+    // 5. pruneInbox 保护活跃 queued / running 的收件箱条目不被挤掉
+    store.saveState(sampleState({ inboxMaxItems: 3 }));
+    store.upsertInbox({ ...item(100), id: 'item_active_queued', messageId: 'om_active_q', state: 'queued' });
+    store.upsertInbox({ ...item(101), id: 'item_active_running', messageId: 'om_active_r', state: 'running' });
+    for (let i = 0; i < 6; i += 1) {
+      store.upsertInbox({ ...item(200 + i), id: `item_done_${i}`, messageId: `om_done_${i}`, state: 'handled' });
+    }
+    expect(store.inboxItem('item_active_queued')).toMatchObject({ state: 'queued' });
+    expect(store.inboxItem('item_active_running')).toMatchObject({ state: 'running' });
+
+    // 6. prunePendingTriggers 仅淘汰终态记录，绝不淘汰 queued / running
+    for (let i = 10; i < 10 + MAX_PENDING_TRIGGERS + 5; i += 1) {
+      store.enqueuePendingTrigger(makeTrigger(i, { state: 'completed' }));
+    }
+    expect(store.pendingTrigger('ptrig_1')).toMatchObject({ state: 'running' });
+    expect(store.pendingTrigger('ptrig_2')).toMatchObject({ state: 'queued' });
+
+    store.close();
+
+    // 7. 重开数据库文件，活跃状态完整保留
+    const reopened = new LarkAvatarStore(file);
+    try {
+      expect(reopened.pendingTrigger('ptrig_1')).toMatchObject({ state: 'running', attempts: 1 });
+      expect(reopened.pendingTrigger('ptrig_2')).toMatchObject({ state: 'queued' });
+      expect(reopened.pendingTriggerCounts()).toEqual({ queued: 1, running: 1 });
+    } finally {
+      reopened.close();
     }
   });
 });

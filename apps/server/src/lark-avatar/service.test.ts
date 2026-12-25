@@ -224,6 +224,9 @@ const createService = (input: {
   cardMaxBytes?: number;
   mediaDir?: string;
   clock?: () => Date;
+  queueNoticeDelayMs?: number;
+  pendingTriggerReplay?: boolean;
+  pendingTriggerTtlMs?: number;
 } = {}) => {
   const store = input.existingStore ?? new LarkAvatarStore(':memory:');
   if (!input.existingStore) stores.push(store);
@@ -239,7 +242,10 @@ const createService = (input: {
     ...(input.mainSession ? { mainSession: input.mainSession } : {}),
     ...(input.cardBridge ? { cardBridge: input.cardBridge } : {}),
     ...(input.cardStageLookup ? { cardStageLookup: input.cardStageLookup } : {}),
-    ...(input.cardMaxBytes !== undefined ? { cardMaxBytes: input.cardMaxBytes } : {})
+    ...(input.cardMaxBytes !== undefined ? { cardMaxBytes: input.cardMaxBytes } : {}),
+    ...(input.queueNoticeDelayMs !== undefined ? { queueNoticeDelayMs: input.queueNoticeDelayMs } : {}),
+    ...(input.pendingTriggerReplay !== undefined ? { pendingTriggerReplay: input.pendingTriggerReplay } : {}),
+    ...(input.pendingTriggerTtlMs !== undefined ? { pendingTriggerTtlMs: input.pendingTriggerTtlMs } : {})
   });
   services.push(service);
   return service;
@@ -3852,6 +3858,815 @@ describe('Lark avatar service', () => {
         code: 'INVALID_REACTION_EMOJI',
         statusCode: 400
       });
+    });
+  });
+
+  describe('fine-grained queue isolation, queued feedback & restart persistence (#196)', () => {
+    /** 可按每轮手动放行的可控 Runtime，用于无竞态、无 sleep 精确验证并发与串行顺序。 */
+    const controllableRuntime = () => {
+      const sessions = new Map<string, { id: string; source?: string; sourceId?: string; state?: string; agentId?: string; model?: string }>();
+      const listeners = new Map<string, Set<(event: AgentEvent) => void>>();
+      const started: Array<{ id: string; agentId: string; cwd?: string; model?: string; reasoningEffort?: string; source?: string; sourceId?: string }> = [];
+      const dispatched: Array<{
+        taskId: string;
+        sessionId: string;
+        prompt: string;
+        origin?: string;
+        clientMessageId?: string;
+        complete: (finalText: string) => void;
+        fail: (status?: 'failed' | 'interrupted') => void;
+      }> = [];
+      let seq = 0;
+
+      const emit = (sessionId: string, type: AgentEvent['type'], data: unknown) => {
+        seq += 1;
+        const event: AgentEvent = {
+          id: `evt_ctrl_${seq}`,
+          sessionId,
+          sequence: seq,
+          type,
+          timestamp: new Date().toISOString(),
+          data
+        };
+        for (const listener of listeners.get(sessionId) ?? []) listener(event);
+      };
+
+      const runtime: LarkAvatarRuntime = {
+        async getSession(id) { return sessions.get(id); },
+        async listSessions() { return [...sessions.values()]; },
+        async start(input) {
+          const id = `ses_ctrl_${started.length + 1}`;
+          const rec = { id, ...input, state: 'idle' };
+          started.push(rec);
+          sessions.set(id, rec);
+          return { id };
+        },
+        async dispatch(sessionId, prompt, _mode, _agentPrompt, _risk, origin, clientMessageId) {
+          const taskId = `task_ctrl_${++seq}`;
+          queueMicrotask(() => {
+            emit(sessionId, 'task', { task: { id: taskId, status: 'running' } });
+          });
+          dispatched.push({
+            taskId,
+            sessionId,
+            prompt,
+            ...(origin ? { origin } : {}),
+            ...(clientMessageId ? { clientMessageId } : {}),
+            complete: (finalText: string) => {
+              emit(sessionId, 'text', { text: finalText });
+              emit(sessionId, 'task', { task: { id: taskId, status: 'completed', finalText } });
+            },
+            fail: (status = 'failed') => {
+              emit(sessionId, 'task', { task: { id: taskId, status } });
+            }
+          });
+          return { id: taskId, status: 'queued' };
+        },
+        subscribe(sessionId, listener) {
+          const set = listeners.get(sessionId) ?? new Set();
+          set.add(listener);
+          listeners.set(sessionId, set);
+          return () => set.delete(listener);
+        },
+        async getTasks() { return []; }
+      };
+
+      return { runtime, sessions, started, dispatched };
+    };
+
+    it('runs different wake commands (/cmd-a final_only, /cmd-b, @self main) in the same group concurrently without blocking', async () => {
+      const fake = fakeClient();
+      const ctrl = controllableRuntime();
+      const service = createService({
+        client: fake.client,
+        runtime: ctrl.runtime,
+        mainSession: {
+          id: () => 'ses_main_1',
+          resolve: async () => ({ id: 'ses_main_1', state: 'idle' }),
+          dispatch: async () => ({ id: 'task_unused', status: 'queued' })
+        }
+      });
+      await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+      await service.saveConfig({
+        emojiReactions: true,
+        ackReactionEmoji: 'OnIt',
+        wakeCommands: [
+          {
+            id: 'cmd-a',
+            kind: 'prefix',
+            token: '/cmd-a',
+            enabled: true,
+            agentId: 'codex',
+            messageRoute: 'avatar',
+            sessionScope: 'thread',
+            replyForwardMode: 'final_only',
+            replySignature: '—— A'
+          },
+          {
+            id: 'cmd-b',
+            kind: 'prefix',
+            token: '/cmd-b',
+            enabled: true,
+            agentId: 'claude',
+            model: 'claude-sonnet-4-6',
+            messageRoute: 'avatar',
+            sessionScope: 'thread',
+            replyForwardMode: 'final_only',
+            replySignature: '—— B'
+          },
+          {
+            id: 'mention-self',
+            kind: 'mention',
+            token: '@self',
+            enabled: true,
+            messageRoute: 'main',
+            replyForwardMode: 'final_only',
+            replySignature: '—— MAIN'
+          }
+        ]
+      });
+
+      // 1) 同群先触发长耗时 final_only /cmd-a（不结束）
+      await fake.emit({
+        messageId: 'om_cmd_a_long',
+        fromId: '42',
+        chatId: 'oc_group',
+        chatType: 2,
+        position: 1,
+        content: '/cmd-a 跑一个很长的任务'
+      });
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(1));
+      await vi.waitFor(() => expect(fake.reacted).toEqual([{ messageId: 'om_cmd_a_long', type: 'OnIt' }]));
+
+      // 2) 在 /cmd-a 仍阻塞期间，同群立即触发 /cmd-b 和 @self（main 路由）
+      await fake.emit({
+        messageId: 'om_cmd_b_fast',
+        fromId: '42',
+        chatId: 'oc_group',
+        chatType: 2,
+        position: 2,
+        content: '/cmd-b 快速任务'
+      });
+      await fake.emit({
+        messageId: 'om_at_self_fast',
+        fromId: '42',
+        chatId: 'oc_group',
+        chatType: 2,
+        position: 3,
+        atMe: true,
+        atUserIds: ['42'],
+        content: '@我 简单问答'
+      });
+
+      // 三个请求全部并行派发，互不阻塞，且均立即收到 OnIt
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(3));
+      await vi.waitFor(() => expect(fake.reacted).toHaveLength(3));
+      expect(service.status().queue).toMatchObject({ active: 3, queued: 0, keys: 3 });
+
+      const turnA = ctrl.dispatched.find(t => t.prompt === '跑一个很长的任务')!;
+      const turnB = ctrl.dispatched.find(t => t.prompt === '快速任务')!;
+      const turnMain = ctrl.dispatched.find(t => t.prompt === '简单问答')!;
+      expect(turnA.sessionId).not.toBe(turnB.sessionId);
+      expect(turnMain.sessionId).toBe('ses_main_1');
+
+      // /cmd-b 和 @self 在 /cmd-a 尚未结束前即可直接完成并回发飞书
+      turnB.complete('B 已完成');
+      turnMain.complete('MAIN 已完成');
+      await vi.waitFor(() => expect(fake.sent).toHaveLength(2));
+      expect(fake.sent.map(item => item.text)).toEqual(expect.arrayContaining(['B 已完成', 'MAIN 已完成']));
+      expect(service.status().queue).toMatchObject({ active: 1, queued: 0, keys: 1 });
+
+      // 最后释放 /cmd-a -> 收到其富文本最终回复，队列清空
+      turnA.complete('**A 最终结果**');
+      await vi.waitFor(() => expect(fake.sent).toHaveLength(3));
+      expect(fake.sent[2]).toMatchObject({
+        chatId: 'oc_group',
+        text: '**A 最终结果**',
+        markdown: true,
+        quoteFooter: '—— A'
+      });
+      await vi.waitFor(() => expect(service.status().queue).toEqual({
+        active: 0,
+        queued: 0,
+        keys: 0,
+        persistedQueued: 0,
+        persistedRunning: 0
+      }));
+    });
+
+    it('runs different threads in the same group, topic chatMode 2/3 (#188), and sessionScope=message triggers concurrently', async () => {
+      const fake = fakeClient();
+      const ctrl = controllableRuntime();
+      fake.client.lookup = async (chatIds, userIds) => ({
+        chats: new Map(chatIds.map(id => [id, {
+          id,
+          name: id === 'oc_topic_v2' ? '话题群V2' : '普通群',
+          type: 2,
+          chatMode: id === 'oc_topic_v2' ? 3 : 1,
+          userCount: 5,
+          memberCount: 5,
+          lastMessagePosition: 10,
+          avatarUrl: ''
+        }])),
+        chatters: new Map(userIds.map(id => [id, { id, name: id === '42' ? '我' : '同事', avatarUrl: '', email: '' }]))
+      });
+
+      const service = createService({ client: fake.client, runtime: ctrl.runtime });
+      await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+      await service.saveConfig({
+        wakeCommands: [
+          {
+            id: 'prefix-ai',
+            kind: 'prefix',
+            token: '/ai',
+            enabled: true,
+            sessionScope: 'thread',
+            replyInTopic: true,
+            replyForwardMode: 'final_only'
+          },
+          {
+            id: 'prefix-once',
+            kind: 'prefix',
+            token: '/once',
+            enabled: true,
+            sessionScope: 'message',
+            replyForwardMode: 'final_only'
+          }
+        ]
+      });
+
+      // 1) 普通群内两个不同话题（position < 0）并行执行
+      await fake.emit({
+        messageId: 'om_t1_1',
+        fromId: '42',
+        chatId: 'oc_group',
+        chatType: 2,
+        rootId: 'om_root_1',
+        threadId: 'omt_thread_1',
+        position: -1,
+        content: '/ai 话题一长任务'
+      });
+      await fake.emit({
+        messageId: 'om_t2_1',
+        fromId: '42',
+        chatId: 'oc_group',
+        chatType: 2,
+        rootId: 'om_root_2',
+        threadId: 'omt_thread_2',
+        position: -2,
+        content: '/ai 话题二快任务'
+      });
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(2));
+      const t2 = ctrl.dispatched.find(t => t.prompt === '话题二快任务')!;
+      t2.complete('话题二结果');
+      await vi.waitFor(() => expect(fake.sent).toHaveLength(1));
+      expect(fake.sent[0]).toMatchObject({ chatId: 'oc_group', rootId: 'om_root_2', text: '话题二结果', markdown: true });
+
+      // 2) 话题群（type=2, chatMode=3, #188）两个不同话题并行执行且保持 threadChat=true
+      await fake.emit({
+        messageId: 'om_tv2_a',
+        fromId: '42',
+        chatId: 'oc_topic_v2',
+        chatType: 2,
+        rootId: 'om_tv2_root_a',
+        position: 1,
+        content: '/ai 话题群A长任务'
+      });
+      await fake.emit({
+        messageId: 'om_tv2_b',
+        fromId: '42',
+        chatId: 'oc_topic_v2',
+        chatType: 2,
+        rootId: 'om_tv2_root_b',
+        position: 2,
+        content: '/ai 话题群B快任务'
+      });
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(4));
+      const tv2b = ctrl.dispatched.find(t => t.prompt === '话题群B快任务')!;
+      tv2b.complete('话题群B结果');
+      await vi.waitFor(() => expect(fake.sent).toHaveLength(2));
+      expect(fake.sent[1]).toMatchObject({
+        chatId: 'oc_topic_v2',
+        rootId: 'om_tv2_root_b',
+        threadChat: true,
+        markdown: true,
+        text: '话题群B结果'
+      });
+
+      // 3) sessionScope='message' 同群同命令两条消息并行执行
+      await fake.emit({
+        messageId: 'om_once_1',
+        fromId: '42',
+        chatId: 'oc_group',
+        chatType: 2,
+        position: 5,
+        content: '/once 独立消息一'
+      });
+      await fake.emit({
+        messageId: 'om_once_2',
+        fromId: '42',
+        chatId: 'oc_group',
+        chatType: 2,
+        position: 6,
+        content: '/once 独立消息二'
+      });
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(6));
+
+      // 收尾释放剩余长任务
+      for (const task of ctrl.dispatched) task.complete(`done:${task.prompt}`);
+      await vi.waitFor(() => expect(service.status().queue.active).toBe(0));
+    });
+
+    it('serializes same-session triggers in FIFO order, defers ack reaction until running, sends queued notice after grace period, and supports deleteReaction (#188)', async () => {
+      const fake = fakeClient();
+      const deleted: Array<{ messageId: string; type: string }> = [];
+      fake.client.react = async (messageId, type) => {
+        fake.reacted.push({ messageId, type });
+        return { count: 1 };
+      };
+      fake.client.deleteReaction = async (messageId, type) => {
+        deleted.push({ messageId, type });
+        return { count: 0 };
+      };
+      const ctrl = controllableRuntime();
+      const service = createService({
+        client: fake.client,
+        runtime: ctrl.runtime,
+        queueNoticeDelayMs: 25
+      });
+      await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+      await service.saveConfig({
+        emojiReactions: true,
+        ackReactionEmoji: 'OnIt',
+        replyForwardMode: 'final_only',
+        replyMode: 'quote'
+      });
+
+      // 同一目标会话连续发 3 条消息
+      await fake.emit({ messageId: 'om_seq_1', fromId: '42', chatId: 'oc_group', chatType: 2, position: 1, content: '/ai 任务一' });
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(1));
+      await vi.waitFor(() => expect(fake.reacted).toEqual([{ messageId: 'om_seq_1', type: 'OnIt' }]));
+
+      await fake.emit({ messageId: 'om_seq_2', fromId: '42', chatId: 'oc_group', chatType: 2, position: 2, content: '/ai 任务二' });
+      await fake.emit({ messageId: 'om_seq_3', fromId: '42', chatId: 'oc_group', chatType: 2, position: 3, content: '/ai 任务三' });
+
+      // 任务二/三在排队期间不会提前贴 OnIt，也不会抢先派发
+      await new Promise(resolve => setTimeout(resolve, 60));
+      expect(ctrl.dispatched).toHaveLength(1);
+      expect(fake.reacted).toEqual([{ messageId: 'om_seq_1', type: 'OnIt' }]);
+      expect(service.status().queue).toMatchObject({ active: 1, queued: 2, keys: 1, persistedQueued: 2, persistedRunning: 1 });
+      expect(service.inbox().find(i => i.messageId === 'om_seq_1')?.state).toBe('running');
+      expect(service.inbox().find(i => i.messageId === 'om_seq_2')?.state).toBe('queued');
+      expect(service.inbox().find(i => i.messageId === 'om_seq_3')?.state).toBe('queued');
+
+      // 超过 queueNoticeDelayMs 后，任务二与任务三收到清晰、克制的排队提示（并附带原消息引用）
+      await vi.waitFor(() => expect(fake.sent).toHaveLength(2));
+      expect(fake.sent[0]).toMatchObject({
+        chatId: 'oc_group',
+        rootId: 'om_seq_2',
+        quote: true,
+        text: '当前会话还有 1 个任务处理中，这条消息已排队，轮到后会自动继续。'
+      });
+      expect(fake.sent[1]).toMatchObject({
+        chatId: 'oc_group',
+        rootId: 'om_seq_3',
+        quote: true,
+        text: '前面还有 2 个任务处理中，这条消息已排队，轮到后会自动继续。'
+      });
+
+      // 放行任务一 -> 仅任务二出队并进入 running，此时才给任务二贴 OnIt
+      ctrl.dispatched[0]!.complete('结果一');
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(2));
+      expect(ctrl.dispatched[1]?.prompt).toBe('任务二');
+      expect(ctrl.dispatched[1]?.sessionId).toBe(ctrl.dispatched[0]?.sessionId);
+      await vi.waitFor(() => expect(fake.reacted).toEqual([
+        { messageId: 'om_seq_1', type: 'OnIt' },
+        { messageId: 'om_seq_2', type: 'OnIt' }
+      ]));
+
+      // 兼容 #188：可正常撤回任务二的确认表情
+      await expect(service.deleteReaction('om_seq_2', 'OnIt')).resolves.toEqual({ count: 0 });
+      expect(deleted).toEqual([{ messageId: 'om_seq_2', type: 'OnIt' }]);
+
+      // 放行任务二 -> 任务三出队并贴 OnIt
+      ctrl.dispatched[1]!.complete('结果二');
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(3));
+      expect(ctrl.dispatched[2]?.prompt).toBe('任务三');
+      await vi.waitFor(() => expect(fake.reacted).toHaveLength(3));
+      expect(fake.reacted[2]).toEqual({ messageId: 'om_seq_3', type: 'OnIt' });
+
+      ctrl.dispatched[2]!.complete('结果三');
+      await vi.waitFor(() => expect(service.status().queue.active).toBe(0));
+      expect(ctrl.dispatched.map(item => item.prompt)).toEqual(['任务一', '任务二', '任务三']);
+      // 同一会话只创建一次 Session
+      expect(ctrl.started).toHaveLength(1);
+      expect(service.inbox().every(item => item.state === 'handled')).toBe(true);
+    });
+
+    it('suppresses queued text notice when replyForwardMode=none or when predecessor finishes before grace delay', async () => {
+      const fake = fakeClient();
+      const ctrl = controllableRuntime();
+      const service = createService({
+        client: fake.client,
+        runtime: ctrl.runtime,
+        queueNoticeDelayMs: 120
+      });
+      await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+      await service.saveConfig({ replyForwardMode: 'none', emojiReactions: true });
+
+      await fake.emit({ messageId: 'om_none_1', fromId: '42', chatId: 'oc_group', chatType: 2, position: 1, content: '/ai 静默一' });
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(1));
+      await fake.emit({ messageId: 'om_none_2', fromId: '42', chatId: 'oc_group', chatType: 2, position: 2, content: '/ai 静默二' });
+
+      // 等待超过 queueNoticeDelayMs：replyForwardMode=none 下绝不发任何飞书消息，且不提前贴 OnIt
+      await new Promise(resolve => setTimeout(resolve, 160));
+      expect(fake.sent).toHaveLength(0);
+      expect(fake.reacted).toEqual([{ messageId: 'om_none_1', type: 'OnIt' }]);
+
+      ctrl.dispatched[0]!.complete('done 1');
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(2));
+      await vi.waitFor(() => expect(fake.reacted).toHaveLength(2));
+      ctrl.dispatched[1]!.complete('done 2');
+      await vi.waitFor(() => expect(service.status().queue.active).toBe(0));
+      expect(fake.sent).toHaveLength(0);
+
+      // 切回 final_only：若前序在宽限期内结束，则排队提示定时器被取消，零多余消息
+      await service.saveConfig({ replyForwardMode: 'final_only' });
+      await fake.emit({ messageId: 'om_fast_1', fromId: '42', chatId: 'oc_group', chatType: 2, position: 3, content: '/ai 极快一' });
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(3));
+      await fake.emit({ messageId: 'om_fast_2', fromId: '42', chatId: 'oc_group', chatType: 2, position: 4, content: '/ai 极快二' });
+      ctrl.dispatched[2]!.complete('回复极快一');
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(4));
+      ctrl.dispatched[3]!.complete('回复极快二');
+      await vi.waitFor(() => expect(fake.sent).toHaveLength(2));
+      await new Promise(resolve => setTimeout(resolve, 150));
+      expect(fake.sent.map(item => item.text)).toEqual(['回复极快一', '回复极快二']);
+    });
+
+    it('deduplicates concurrent session creation for the same sourceId without locking unrelated turns, and ingestTestMessage waits for its own fine-grained queue', async () => {
+      const fake = fakeClient();
+      let resolveStart!: (value: { id: string }) => void;
+      const startGate = new Promise<{ id: string }>(resolve => { resolveStart = resolve; });
+      const ctrl = controllableRuntime();
+      let startCalls = 0;
+      const wrappedRuntime: LarkAvatarRuntime = {
+        ...ctrl.runtime,
+        async start(input) {
+          startCalls += 1;
+          if (input.sourceId?.includes('cmd-slow')) {
+            return ctrl.runtime.start(input);
+          }
+          if (startCalls === 1 || input.sourceId?.includes('draft-lock')) {
+            const awaited = await startGate;
+            ctrl.sessions.set(awaited.id, { id: awaited.id, ...input, state: 'idle' });
+            return awaited;
+          }
+          return ctrl.runtime.start(input);
+        },
+        async send(id, prompt) {
+          return { finalText: `draft:${id}:${prompt.slice(0, 8)}` };
+        }
+      };
+
+      const service = createService({ client: fake.client, runtime: wrappedRuntime });
+      await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+      await service.saveConfig({
+        wakeCommands: [
+          { id: 'cmd-slow', kind: 'prefix', token: '/slow', enabled: true, sessionScope: 'thread', replyForwardMode: 'final_only' },
+          { id: 'cmd-fast', kind: 'prefix', token: '/fastcmd', enabled: true, sessionScope: 'thread', replyForwardMode: 'final_only' }
+        ]
+      });
+
+      // 1) 同 sourceId 的并发 draftForItem 调用只触发一次 runtime.start
+      service.store.upsertInbox({
+        id: 'item_lock_1',
+        threadKey: 'lark:oc_lock',
+        messageId: 'om_lock_1',
+        chatId: 'oc_lock',
+        chatType: 'group',
+        title: '消息一',
+        tier: 'fyi',
+        state: 'handled',
+        occurredAt: '2026-01-01T00:00:00.000Z',
+        receivedAt: '2026-01-01T00:00:00.000Z',
+        payload: {}
+      });
+      service.store.upsertInbox({
+        id: 'item_lock_2',
+        threadKey: 'lark:oc_lock',
+        messageId: 'om_lock_2',
+        chatId: 'oc_lock',
+        chatType: 'group',
+        title: '消息二',
+        tier: 'fyi',
+        state: 'handled',
+        occurredAt: '2026-01-01T00:00:01.000Z',
+        receivedAt: '2026-01-01T00:00:01.000Z',
+        payload: {}
+      });
+      const d1 = service.draftForItem('item_lock_1');
+      const d2 = service.draftForItem('item_lock_2');
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(startCalls).toBe(1);
+      resolveStart({ id: 'ses_shared_lock' });
+      const [draft1, draft2] = await Promise.all([d1, d2]);
+      expect(draft1.body).toContain('ses_shared_lock');
+      expect(draft2.body).toContain('ses_shared_lock');
+      expect(startCalls).toBe(1);
+
+      // 2) ingestTestMessage 等待自身细粒度队列完成，不被同群另一个长耗时 /slow 命令卡住
+      await fake.emit({
+        messageId: 'om_slow_block',
+        fromId: '42',
+        chatId: 'oc_group',
+        chatType: 2,
+        position: 1,
+        content: '/slow 阻塞住'
+      });
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(1));
+
+      let fastCompleted = false;
+      const ingestPromise = service.ingestTestMessage(message({
+        messageId: 'om_fast_ingest',
+        fromId: '42',
+        chatId: 'oc_group',
+        chatType: 2,
+        position: 2,
+        content: '/fastcmd 立刻完成'
+      })).then(ok => {
+        fastCompleted = ok;
+        return ok;
+      });
+      await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(2));
+      expect(fastCompleted).toBe(false);
+      ctrl.dispatched[1]!.complete('快命令完成');
+      await expect(ingestPromise).resolves.toBe(true);
+      expect(fastCompleted).toBe(true);
+      expect(fake.sent.some(item => item.text === '快命令完成')).toBe(true);
+
+      // 释放 /slow 收尾
+      ctrl.dispatched[0]!.complete('慢命令完成');
+      await vi.waitFor(() => expect(service.status().queue.active).toBe(0));
+    });
+
+    it('recovers queued triggers across real SQLite restart in FIFO order without replaying interrupted running turns or duplicating on WS reconnect', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'avatar-restart-queue-'));
+      tempDirs.push(dir);
+      const dbFile = join(dir, 'avatar.db');
+      const now = new Date('2026-01-01T00:10:00.000Z');
+
+      // === 实例 1：长任务运行中 + 同会话两条排队中 ===
+      const store1 = new LarkAvatarStore(dbFile);
+      const fake1 = fakeClient();
+      const ctrl1 = controllableRuntime();
+      const service1 = new LarkAvatarService({
+        databaseUrl: ':memory:',
+        store: store1,
+        runtime: ctrl1.runtime,
+        fetcher: authFetcher() as unknown as typeof fetch,
+        clientFactory: () => fake1.client,
+        clock: () => now,
+        watchdogIntervalMs: 0,
+        queueNoticeDelayMs: 5_000
+      });
+      await service1.connectWithCookie('session=session-1; passport_web_did=device-1');
+      await service1.saveConfig({ emojiReactions: true, replyForwardMode: 'final_only' });
+
+      await fake1.emit({ messageId: 'om_r1', fromId: '42', chatId: 'oc_group', chatType: 2, position: 1, content: '/ai 重启前运行中' });
+      await vi.waitFor(() => expect(ctrl1.dispatched).toHaveLength(1));
+      await fake1.emit({ messageId: 'om_r2', fromId: '42', chatId: 'oc_group', chatType: 2, position: 2, content: '/ai 重启后恢复一' });
+      await fake1.emit({ messageId: 'om_r3', fromId: '42', chatId: 'oc_group', chatType: 2, position: 3, content: '/ai 重启后恢复二' });
+      await vi.waitFor(() => expect(service1.status().queue).toMatchObject({ active: 1, queued: 2, persistedQueued: 2, persistedRunning: 1 }));
+
+      // 模拟异常崩溃/硬重启前状态：直接保存一个运行中的 om_r1 与两条 queued（om_r2, om_r3）
+      // 先释放 om_r1 吗？不！先模拟另一种情况：让 om_r1 在 close() 期间不结束？为避免等 5s，
+      // 我们先测试优雅关机时 om_r1 完成而 om_r2/om_r3 保持 queued，再人工把一条模拟 running 行写入库同测！
+      const closePromise = service1.close();
+      ctrl1.dispatched[0]!.complete('实例1收尾完成');
+      await closePromise;
+
+      // 确认 om_r1 已完成，而 om_r2 / om_r3 在关机期间被拦截未启动，安全保留为 queued
+      expect(store1.pendingTriggerByMessageId('om_r1')?.state).toBe('completed');
+      expect(store1.pendingTriggerByMessageId('om_r2')?.state).toBe('queued');
+      expect(store1.pendingTriggerByMessageId('om_r3')?.state).toBe('queued');
+
+      // 再写入一条模拟「进程崩溃时正处于 running」的记录，验证重启绝不盲目重跑它
+      store1.upsertInbox({
+        id: 'item_crashed_running',
+        threadKey: 'lark:oc_group',
+        messageId: 'om_crashed_running',
+        chatId: 'oc_group',
+        chatType: 'group',
+        title: '/ai 崩溃时执行中',
+        tier: 'fyi',
+        state: 'running',
+        occurredAt: '2026-01-01T00:09:00.000Z',
+        receivedAt: '2026-01-01T00:09:00.000Z',
+        payload: {}
+      });
+      store1.enqueuePendingTrigger({
+        id: 'ptrig_crashed_running',
+        itemId: 'item_crashed_running',
+        messageId: 'om_crashed_running',
+        chatId: 'oc_group',
+        queueKey: 'avatar:lark:oc_group#crashed',
+        state: 'running',
+        payload: { prompt: '崩溃时执行中' },
+        enqueuedAt: '2026-01-01T00:09:00.000Z',
+        startedAt: '2026-01-01T00:09:01.000Z',
+        updatedAt: '2026-01-01T00:09:01.000Z',
+        attempts: 1
+      });
+      store1.close();
+
+      // === 实例 2：重开同一 SQLite 文件并建连 ===
+      const store2 = new LarkAvatarStore(dbFile);
+      stores.push(store2);
+      const ctrl2 = controllableRuntime();
+      let statusCb: ((status: { state: 'connected' | 'reconnecting' | 'expired' }) => void) | undefined;
+      const fake2 = fakeClient();
+      const origStart = fake2.client.start.bind(fake2.client);
+      fake2.client.start = handlers => {
+        statusCb = handlers.onStatus;
+        origStart(handlers);
+      };
+
+      const service2 = new LarkAvatarService({
+        databaseUrl: ':memory:',
+        store: store2,
+        runtime: ctrl2.runtime,
+        fetcher: authFetcher() as unknown as typeof fetch,
+        clientFactory: () => fake2.client,
+        clock: () => new Date('2026-01-01T00:12:00.000Z'),
+        watchdogIntervalMs: 0,
+        queueNoticeDelayMs: 5_000,
+        pendingTriggerReplay: true,
+        pendingTriggerTtlMs: 30 * 60_000
+      });
+      services.push(service2);
+      service2.start();
+
+      // 1) 崩溃时正在运行的 om_crashed_running 被标记为 interrupted，绝不重复派发
+      await vi.waitFor(() => expect(store2.pendingTrigger('ptrig_crashed_running')?.state).toBe('interrupted'));
+      expect(store2.inboxItem('item_crashed_running')?.state).toBe('handled');
+
+      // 2) 重启前排队的 om_r2 先按 FIFO 恢复进入 running 并贴 OnIt，om_r3 继续排队
+      await vi.waitFor(() => expect(ctrl2.dispatched).toHaveLength(1));
+      expect(ctrl2.dispatched[0]?.prompt).toBe('重启后恢复一');
+      await vi.waitFor(() => expect(fake2.reacted).toEqual([{ messageId: 'om_r2', type: 'OnIt' }]));
+
+      // 3) 模拟 WS 瞬断重连再次触发 onStatus('connected')：不得中断正在跑的 om_r2，也不得重复入队 om_r3
+      statusCb?.({ state: 'reconnecting' });
+      statusCb?.({ state: 'connected' });
+      await new Promise(resolve => setTimeout(resolve, 30));
+      expect(store2.pendingTriggerByMessageId('om_r2')?.state).toBe('running');
+      expect(ctrl2.dispatched).toHaveLength(1);
+
+      // 4) 补收/重推相同 messageId 被 avatar_seen_messages 幂等拦截，不会二次执行
+      await fake2.emit({ messageId: 'om_r2', fromId: '42', chatId: 'oc_group', chatType: 2, position: 2, content: '/ai 重启后恢复一' });
+
+      // 5) 放行 om_r2 -> om_r3 按原序执行并完成
+      ctrl2.dispatched[0]!.complete('恢复结果一');
+      await vi.waitFor(() => expect(ctrl2.dispatched).toHaveLength(2));
+      expect(ctrl2.dispatched[1]?.prompt).toBe('重启后恢复二');
+      ctrl2.dispatched[1]!.complete('恢复结果二');
+
+      await vi.waitFor(() => expect(fake2.sent).toHaveLength(2));
+      expect(fake2.sent.map(item => item.text)).toEqual(['恢复结果一', '恢复结果二']);
+      expect(ctrl2.dispatched.map(item => item.prompt)).toEqual(['重启后恢复一', '重启后恢复二']);
+      expect(store2.pendingTriggerByMessageId('om_r2')?.state).toBe('completed');
+      expect(store2.pendingTriggerByMessageId('om_r3')?.state).toBe('completed');
+    });
+
+    it('enforces restart replay TTL expiration, pendingTriggerReplay=false, disconnect cleanup, and zero residual timers on close()', async () => {
+      const dir = mkdtempSync(join(tmpdir(), 'avatar-restart-policy-'));
+      tempDirs.push(dir);
+      const dbFile = join(dir, 'avatar.db');
+
+      // 准备一个已连接库并写入两条 queued（一条陈旧超 TTL，一条新鲜）
+      const seed = new LarkAvatarStore(dbFile);
+      const seedService = new LarkAvatarService({
+        databaseUrl: ':memory:',
+        store: seed,
+        runtime: fakeRuntime().runtime,
+        fetcher: authFetcher() as unknown as typeof fetch,
+        clientFactory: () => fakeClient().client,
+        watchdogIntervalMs: 0
+      });
+      await seedService.connectWithCookie('session=session-1; passport_web_did=device-1');
+      await seedService.close();
+
+      const seedQueued = (store: LarkAvatarStore, id: string, messageId: string, enqueuedAt: string, prompt: string) => {
+        const inboxItem = {
+          id: `item_${id}`,
+          threadKey: 'lark:oc_group',
+          messageId,
+          chatId: 'oc_group',
+          chatType: 'group',
+          title: `/ai ${prompt}`,
+          tier: 'fyi' as const,
+          state: 'queued' as const,
+          occurredAt: enqueuedAt,
+          receivedAt: enqueuedAt,
+          payload: {}
+        };
+        store.upsertInbox(inboxItem);
+        store.enqueuePendingTrigger({
+          id,
+          itemId: inboxItem.id,
+          messageId,
+          chatId: 'oc_group',
+          queueKey: 'avatar:lark:oc_group#test',
+          state: 'queued',
+          payload: {
+            item: inboxItem,
+            message: message({ messageId, fromId: '42', chatId: 'oc_group', chatType: 2, content: `/ai ${prompt}` }),
+            prompt
+          },
+          enqueuedAt,
+          updatedAt: enqueuedAt,
+          attempts: 0
+        });
+      };
+
+      seedQueued(seed, 'ptrig_stale', 'om_stale_q', '2026-01-01T00:00:00.000Z', '超期任务');
+      seedQueued(seed, 'ptrig_fresh', 'om_fresh_q', '2026-01-01T00:55:00.000Z', '未超期任务');
+      seed.close();
+
+      // 1) pendingTriggerReplay=false 时全部标记 expired 不重放
+      const storeNoReplay = new LarkAvatarStore(dbFile);
+      const rtNoReplay = fakeRuntime();
+      const svcNoReplay = new LarkAvatarService({
+        databaseUrl: ':memory:',
+        store: storeNoReplay,
+        runtime: rtNoReplay.runtime,
+        clientFactory: () => fakeClient().client,
+        clock: () => new Date('2026-01-01T01:00:00.000Z'),
+        watchdogIntervalMs: 0,
+        pendingTriggerReplay: false
+      });
+      svcNoReplay.start();
+      await vi.waitFor(() => expect(storeNoReplay.pendingTrigger('ptrig_fresh')?.state).toBe('expired'));
+      expect(storeNoReplay.pendingTrigger('ptrig_stale')?.state).toBe('expired');
+      expect(rtNoReplay.dispatched).toHaveLength(0);
+      await svcNoReplay.close();
+      storeNoReplay.close();
+
+      // 2) pendingTriggerReplay=true + TTL=30min：超期清理，新鲜重放
+      const storeTtl = new LarkAvatarStore(dbFile);
+      stores.push(storeTtl);
+      seedQueued(storeTtl, 'ptrig_ttl_old', 'om_ttl_old', '2026-01-01T00:00:00.000Z', '老排队');
+      seedQueued(storeTtl, 'ptrig_ttl_new', 'om_ttl_new', '2026-01-01T00:50:00.000Z', '新排队');
+      const rtTtl = fakeRuntime();
+      const fakeTtl = fakeClient();
+      const svcTtl = new LarkAvatarService({
+        databaseUrl: ':memory:',
+        store: storeTtl,
+        runtime: rtTtl.runtime,
+        clientFactory: () => fakeTtl.client,
+        clock: () => new Date('2026-01-01T01:00:00.000Z'),
+        watchdogIntervalMs: 0,
+        pendingTriggerReplay: true,
+        pendingTriggerTtlMs: 30 * 60_000
+      });
+      services.push(svcTtl);
+      svcTtl.start();
+
+      await vi.waitFor(() => expect(rtTtl.dispatched).toHaveLength(1));
+      expect(rtTtl.dispatched[0]?.prompt).toBe('新排队');
+      expect(storeTtl.pendingTrigger('ptrig_ttl_old')?.state).toBe('expired');
+      await vi.waitFor(() => expect(storeTtl.pendingTrigger('ptrig_ttl_new')?.state).toBe('completed'));
+
+      // 3) disconnect() 清理剩余 queued 触发，且 close() 清理所有排队提示定时器（零泄漏）
+      vi.useFakeTimers();
+      try {
+        const fakeTimerClient = fakeClient();
+        const ctrlTimer = controllableRuntime();
+        const svcTimer = new LarkAvatarService({
+          databaseUrl: ':memory:',
+          runtime: ctrlTimer.runtime,
+          fetcher: authFetcher() as unknown as typeof fetch,
+          clientFactory: () => fakeTimerClient.client,
+          watchdogIntervalMs: 0,
+          queueNoticeDelayMs: 10_000
+        });
+        await svcTimer.connectWithCookie('session=session-1; passport_web_did=device-1');
+        await fakeTimerClient.emit({ messageId: 'om_tm_1', fromId: '42', chatId: 'oc_group', chatType: 2, position: 1, content: '/ai 占坑' });
+        await vi.waitFor(() => expect(ctrlTimer.dispatched).toHaveLength(1));
+        await fakeTimerClient.emit({ messageId: 'om_tm_2', fromId: '42', chatId: 'oc_group', chatType: 2, position: 2, content: '/ai 等定时器' });
+
+        // 此时有一个活跃的 queueNoticeTimer
+        expect(vi.getTimerCount()).toBeGreaterThan(0);
+        svcTimer.disconnect();
+        expect(svcTimer.store.pendingTriggerByMessageId('om_tm_2')?.state).toBe('expired');
+
+        const closing = svcTimer.close();
+        ctrlTimer.dispatched[0]!.complete('结束');
+        await closing;
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
     });
   });
 });

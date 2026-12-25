@@ -107,6 +107,8 @@ import {
   type LarkAvatarDraft,
   type LarkAvatarInboxItem,
   type LarkAvatarMessageRoute,
+  type LarkAvatarPendingTrigger,
+  type LarkAvatarQueueStatus,
   type LarkAvatarReactionTrigger,
   type LarkAvatarLoginSnapshot,
   type LarkAvatarContextScope,
@@ -152,6 +154,65 @@ type LarkReplyTarget = {
   rootId?: string;
   quote?: boolean;
   threadChat?: boolean;
+};
+
+interface TriggerExecutionInput {
+  item: LarkAvatarInboxItem;
+  message: LarkIncomingMessage;
+  prompt: string;
+  matchedWake?: LarkAvatarWakeCommandMatch;
+  effectiveConfig?: EffectiveLarkAvatarWakeConfig;
+  replyTarget?: LarkReplyTarget;
+}
+
+const sanitizeIncomingMessageForStorage = (message: LarkIncomingMessage): LarkIncomingMessage => ({
+  messageId: message.messageId,
+  type: message.type,
+  fromId: message.fromId,
+  chatId: message.chatId,
+  chatType: message.chatType,
+  createTime: message.createTime,
+  content: message.content,
+  rootId: message.rootId,
+  parentId: message.parentId,
+  threadId: message.threadId,
+  position: message.position,
+  cid: message.cid,
+  atUserIds: Array.isArray(message.atUserIds) ? [...message.atUserIds] : [],
+  atMe: message.atMe === true,
+  ...(message.images?.length ? { images: message.images.map(image => ({ ...image })) } : {}),
+  raw: {}
+});
+
+const parsePendingTriggerSnapshot = (payload: Record<string, unknown>): TriggerExecutionInput | undefined => {
+  const item = payload.item as LarkAvatarInboxItem | undefined;
+  const message = payload.message as LarkIncomingMessage | undefined;
+  const prompt = typeof payload.prompt === 'string' ? payload.prompt : '';
+  if (!item || typeof item !== 'object' || !item.id || !item.chatId || !item.messageId) return undefined;
+  if (!message || typeof message !== 'object' || !message.messageId || !message.chatId) return undefined;
+  if (!prompt.trim()) return undefined;
+  const matchedWake = payload.matchedWake && typeof payload.matchedWake === 'object'
+    ? payload.matchedWake as LarkAvatarWakeCommandMatch
+    : undefined;
+  const effectiveConfig = payload.effectiveConfig && typeof payload.effectiveConfig === 'object'
+    ? payload.effectiveConfig as EffectiveLarkAvatarWakeConfig
+    : undefined;
+  const replyTarget = payload.replyTarget && typeof payload.replyTarget === 'object'
+    ? payload.replyTarget as LarkReplyTarget
+    : undefined;
+  return {
+    item,
+    message: {
+      ...message,
+      atUserIds: Array.isArray(message.atUserIds) ? message.atUserIds : [],
+      atMe: message.atMe === true,
+      raw: message.raw && typeof message.raw === 'object' ? message.raw : {}
+    },
+    prompt,
+    ...(matchedWake ? { matchedWake } : {}),
+    ...(effectiveConfig ? { effectiveConfig } : {}),
+    ...(replyTarget ? { replyTarget } : {})
+  };
 };
 
 export interface LarkAvatarSentAttachment {
@@ -272,6 +333,12 @@ export interface LarkAvatarOptions {
   watchdogIntervalMs?: number;
   /** 瞬态建连失败时的退避序列（毫秒，默认 [2000, 5000, 15000, 30000, 60000]）。 */
   reconcileBackoffMs?: readonly number[];
+  /** 同会话排队等待时延迟发送「已排队」提示的宽限毫秒数（默认 1500；< 0 关闭排队提示）。 */
+  queueNoticeDelayMs?: number;
+  /** 重启建连后是否自动重放此前尚在排队中的未执行触发（默认 true）。 */
+  pendingTriggerReplay?: boolean;
+  /** 重启恢复排队触发的最大有效期（毫秒，默认 1800000 即 30 分钟；0 表示不过期）。 */
+  pendingTriggerTtlMs?: number;
 }
 
 export type LarkAvatarConnectionState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting' | 'expired';
@@ -535,6 +602,8 @@ const syncLookbackMs = 5 * 60_000;
 const initialSyncLookbackMs = 24 * 60 * 60_000;
 const defaultWatchdogIntervalMs = 60_000;
 const defaultReconcileBackoffMs = [2_000, 5_000, 15_000, 30_000, 60_000] as const;
+const defaultQueueNoticeDelayMs = 1_500;
+const defaultPendingTriggerTtlMs = 30 * 60_000;
 
 const normalizeAvatarAckReactionEmoji = (value: unknown): string => {
   if (typeof value !== 'string') return DEFAULT_LARK_ACK_REACTION_EMOJI;
@@ -807,6 +876,9 @@ export class LarkAvatarService {
   private readonly listeningDisabledSource?: StartupFlagSource;
   private readonly watchdogIntervalMs: number;
   private readonly reconcileBackoffMs: readonly number[];
+  private readonly queueNoticeDelayMs: number;
+  private readonly pendingTriggerReplay: boolean;
+  private readonly pendingTriggerTtlMs: number;
   private readonly stagedCardWaiters = new Set<(message: LarkIncomingMessage) => void>();
   private credentials?: LarkAvatarCredentials;
   private client?: LarkProtocolClientLike;
@@ -822,7 +894,21 @@ export class LarkAvatarService {
   private loginSnapshot: LarkAvatarLoginSnapshot = { state: 'idle', message: '尚未开始扫码登录', region: 'feishu', attempt: 0 };
   private loginAttempt = 0;
   private loginRun?: Promise<LarkAvatarLoginSnapshot>;
+  /** 按真实目标会话隔离的串行队列（main:<sessionId> 或 avatar:<sourceId>），杜绝同群跨命令/话题互相阻塞。 */
   private readonly turnQueues = new Map<string, Promise<void>>();
+  /** 每个目标队列的有序待执行 ID 列表（索引 0 为当前执行或队首，用于精确计算实时前方排队数）。 */
+  private readonly turnQueueOrder = new Map<string, string[]>();
+  /** 同 sourceId 会话查找/创建期的轻量互斥锁，仅锁创建耗时而不阻塞整轮执行。 */
+  private readonly sessionCreationLocks = new Map<string, Promise<string>>();
+  /** 本进程已调度进入内存队列的持久化触发 ID 集合，防止 WS 重连或重复恢复二次入队。 */
+  private readonly inMemoryPendingIds = new Set<string>();
+  /** 活跃的排队延迟提示定时器集合，确保出队或 close() 时零残留。 */
+  private readonly queueNoticeTimers = new Set<NodeJS.Timeout>();
+  private activeTurnCount = 0;
+  private queuedTurnCount = 0;
+  private startupRecoveryDone = false;
+  private recoveryInFlight?: Promise<{ replayed: number; expired: number; interrupted: number }>;
+  private storeClosed = false;
   /** 主会话路由缺主/已归档时，每个聊天每种原因只提示一次，避免每条消息都刷屏。 */
   private readonly mainRouteNoticed = new Set<string>();
   private readonly recentSentIds = new Map<string, number>();
@@ -892,6 +978,15 @@ export class LarkAvatarService {
       : defaultWatchdogIntervalMs;
     const customBackoff = options.reconcileBackoffMs?.filter(ms => Number.isFinite(ms) && ms > 0).map(ms => Math.floor(ms));
     this.reconcileBackoffMs = customBackoff && customBackoff.length > 0 ? customBackoff : defaultReconcileBackoffMs;
+    this.queueNoticeDelayMs = typeof options.queueNoticeDelayMs === 'number' && Number.isFinite(options.queueNoticeDelayMs)
+      ? Math.floor(options.queueNoticeDelayMs)
+      : defaultQueueNoticeDelayMs;
+    this.pendingTriggerReplay = options.pendingTriggerReplay !== false;
+    this.pendingTriggerTtlMs = typeof options.pendingTriggerTtlMs === 'number'
+      && Number.isFinite(options.pendingTriggerTtlMs)
+      && options.pendingTriggerTtlMs >= 0
+      ? Math.floor(options.pendingTriggerTtlMs)
+      : defaultPendingTriggerTtlMs;
     this.idResolver = new LarkAvatarIdResolver({
       client: () => this.client,
       isLoggedIn: () => Boolean(this.credentials?.cookies.session),
@@ -964,6 +1059,7 @@ export class LarkAvatarService {
     const inboxMaxItems = state?.config.inboxMaxItems ?? DEFAULT_INBOX_MAX_ITEMS;
     const inboxCleanupWarnThreshold = state?.config.inboxCleanupWarnThreshold ?? DEFAULT_INBOX_CLEANUP_WARN_THRESHOLD;
     const lastError = this.clientLastError ?? state?.lastError;
+    const queue = this.queueStatus();
     return {
       configured,
       connected,
@@ -981,12 +1077,26 @@ export class LarkAvatarService {
       ...(this.lastSyncedAt ? { lastSyncedAt: this.lastSyncedAt } : {}),
       syncIntervalSeconds: syncIntervalMs / 1000,
       counts,
+      queue,
       retention: {
         inboxMaxItems,
         inboxCleanupWarnThreshold,
         inboxCount: counts.inbox,
         shouldWarnCleanup: inboxCleanupWarnThreshold > 0 && counts.inbox > inboxCleanupWarnThreshold
       }
+    };
+  }
+
+  queueStatus(): LarkAvatarQueueStatus {
+    const persisted = this.storeClosed
+      ? { queued: 0, running: 0 }
+      : this.store.pendingTriggerCounts();
+    return {
+      active: this.activeTurnCount,
+      queued: this.queuedTurnCount,
+      keys: this.turnQueues.size,
+      persistedQueued: persisted.queued,
+      persistedRunning: persisted.running
     };
   }
 
@@ -2325,6 +2435,9 @@ export class LarkAvatarService {
     this.chatCache.clear();
     this.chatterCache.clear();
     this.idResolver.clear();
+    if (mode === 'connected' && (state?.config.listening ?? true) !== false) {
+      void this.recoverPendingTriggers();
+    }
   }
 
   /** 仅隔离沙箱：替换交互卡片桥接器，便于端到端演练卡片暂存与身份核验链路。 */
@@ -2332,10 +2445,10 @@ export class LarkAvatarService {
     this.cardBridge = bridge;
   }
 
-  /** 仅隔离沙箱：注入一条模拟飞书推送，并等待该聊天的触发队列跑完。 */
+  /** 仅隔离沙箱：注入一条模拟飞书推送，并等待该条消息所属触发队列跑完。 */
   async ingestTestMessage(message: LarkIncomingMessage): Promise<boolean> {
-    const handled = await this.handleIncomingMessage(message, false);
-    await this.turnQueues.get(message.chatId)?.catch(() => undefined);
+    const { handled, turnPromise } = await this.handleIncomingMessageInternal(message, false);
+    await turnPromise?.catch(() => undefined);
     return handled;
   }
 
@@ -2550,6 +2663,18 @@ export class LarkAvatarService {
     this.credentials = undefined;
     this.initialSyncDone = false;
     this.lastSyncedAt = undefined;
+    this.clearQueueNoticeTimers();
+    if (!this.storeClosed) {
+      const nowIso = this.clock().toISOString();
+      for (const row of this.store.listPendingTriggers(['queued'])) {
+        if (this.store.completePendingTrigger(row.id, 'expired', nowIso, {
+          lastError: '登录凭据已清除，取消待执行排队触发',
+          fromStates: ['queued']
+        })) {
+          this.store.setInboxState(row.itemId, 'handled');
+        }
+      }
+    }
     this.store.saveCredentials(undefined);
     this.chatCache.clear();
     this.chatterCache.clear();
@@ -2614,6 +2739,7 @@ export class LarkAvatarService {
         updatedAt: this.clock().toISOString()
       });
       this.startSyncLoop();
+      void this.recoverPendingTriggers();
       const lastSyncedMs = this.lastSyncedAt ? Date.parse(this.lastSyncedAt) : NaN;
       const gapSinceMs = Number.isFinite(lastSyncedMs)
         ? Math.min(initialSyncLookbackMs, Math.max(syncLookbackMs, this.clock().getTime() - lastSyncedMs + 60_000))
@@ -2763,6 +2889,14 @@ export class LarkAvatarService {
   }
 
   private async handleIncomingMessage(message: LarkIncomingMessage, backfill = false): Promise<boolean> {
+    const { handled } = await this.handleIncomingMessageInternal(message, backfill);
+    return handled;
+  }
+
+  private async handleIncomingMessageInternal(
+    message: LarkIncomingMessage,
+    backfill = false
+  ): Promise<{ handled: boolean; turnPromise?: Promise<void> }> {
     if (message.type === 14 && message.messageId && this.stagedCardWaiters.size > 0) {
       for (const listener of [...this.stagedCardWaiters]) {
         try { listener(message); } catch { /* ignore waiter errors */ }
@@ -2770,15 +2904,15 @@ export class LarkAvatarService {
     }
     const credentials = this.credentials;
     const state = this.store.getState();
-    if (!credentials || !state || this.closed) return false;
-    if (state.config.listening === false) return false;
-    if (!message.messageId || !message.chatId) return false;
+    if (!credentials || !state || this.closed) return { handled: false };
+    if (state.config.listening === false) return { handled: false };
+    if (!message.messageId || !message.chatId) return { handled: false };
 
     const isSelf = message.fromId === credentials.userId;
     if (isSelf && (this.recentSentIds.has(message.messageId)
       || this.isRecentOutgoing(message.content)
-      || this.store.draftBySentMessageId(message.messageId))) return false;
-    if (state.config.listenChats.length && !state.config.listenChats.includes(message.chatId)) return false;
+      || this.store.draftBySentMessageId(message.messageId))) return { handled: false };
+    if (state.config.listenChats.length && !state.config.listenChats.includes(message.chatId)) return { handled: false };
 
     const names = await this.lookupNames(message.chatId, message.fromId);
     const wakeCommands = this.readWakeCommands(state.config);
@@ -2816,7 +2950,7 @@ export class LarkAvatarService {
       ...(names.chatter?.avatarUrl ? { senderAvatarUrl: names.chatter.avatarUrl } : {}),
       title: message.content.slice(0, 240) || `[消息类型 ${message.type}]`,
       tier: 'fyi',
-      state: backfill || staleByCursor || !isTrigger ? 'handled' : 'new',
+      state: backfill || staleByCursor || !isTrigger ? 'handled' : 'queued',
       occurredAt: new Date(occurred).toISOString(),
       receivedAt: this.clock().toISOString(),
       payload: {
@@ -2852,7 +2986,7 @@ export class LarkAvatarService {
     const inserted = this.store.upsertInbox(item);
     this.store.setCursor(message.chatId, occurred);
     if (!inserted.created || backfill || staleByCursor || !isSelf || !matchedWake) {
-      return inserted.created && !staleByCursor;
+      return { handled: inserted.created && !staleByCursor };
     }
 
     if (!triggerPrompt) {
@@ -2870,21 +3004,57 @@ export class LarkAvatarService {
           this.log.warn(`飞书替身发送触发提示失败：${error instanceof Error ? error.message : String(error)}`);
         }
       }
-      return true;
+      return { handled: true };
     }
 
-    // 表情回应只是触发后的即时反馈，不进入回复队列；失败也不能影响 Agent 轮次。
-    if (state.config.emojiReactions) void this.reactToTrigger(message);
-
-    this.enqueueTrigger({
+    const triggerInput: TriggerExecutionInput = {
       item,
       message,
       prompt: triggerPrompt,
       matchedWake,
       effectiveConfig,
       ...(Object.keys(replyTarget).length ? { replyTarget } : {})
+    };
+    const queueKey = effectiveConfig.messageRoute === 'main'
+      ? await this.resolveTurnQueueKey(item, effectiveConfig, state.config)
+      : this.avatarQueueKey(item, effectiveConfig, state.config);
+    if (this.storeClosed) return { handled: true };
+
+    const enqueuedAt = this.clock().toISOString();
+    const pendingRecord: LarkAvatarPendingTrigger = {
+      id: `ptrig_${randomUUID()}`,
+      itemId: item.id,
+      messageId: item.messageId,
+      chatId: item.chatId,
+      queueKey,
+      state: 'queued',
+      payload: {
+        item,
+        message: sanitizeIncomingMessageForStorage(message),
+        prompt: triggerPrompt,
+        matchedWake,
+        effectiveConfig,
+        ...(Object.keys(replyTarget).length ? { replyTarget } : {})
+      },
+      enqueuedAt,
+      updatedAt: enqueuedAt,
+      attempts: 0
+    };
+    const persisted = this.store.enqueuePendingTrigger(pendingRecord);
+    if (!persisted.created) {
+      return { handled: true };
+    }
+    if (this.closed) {
+      // 关闭期间到达的新触发已安全持久化为 queued，待重启后自动重放。
+      return { handled: true };
+    }
+
+    const turnPromise = this.schedulePendingTrigger({
+      pendingId: persisted.record.id,
+      queueKey,
+      input: triggerInput
     });
-    return true;
+    return { handled: true, turnPromise };
   }
 
   /**
@@ -3101,42 +3271,365 @@ export class LarkAvatarService {
     for (const [key, expires] of this.recentSentTexts) if (expires < now) this.recentSentTexts.delete(key);
   }
 
-  private enqueueTrigger(input: {
-    item: LarkAvatarInboxItem;
-    message: LarkIncomingMessage;
-    prompt: string;
-    matchedWake?: LarkAvatarWakeCommandMatch;
-    effectiveConfig?: EffectiveLarkAvatarWakeConfig;
-    replyTarget?: LarkReplyTarget;
-  }): void {
-    const key = input.item.chatId;
-    const previous = this.turnQueues.get(key) ?? Promise.resolve();
-    const next = previous
-      .catch(() => undefined)
-      .then(() => this.runAgentTurn(input))
-      .catch(error => {
-        this.log.warn(`飞书替身 Agent 轮次失败：${error instanceof Error ? error.message : String(error)}`);
-        this.store.setInboxState(input.item.id, 'handled');
-      });
-    this.turnQueues.set(key, next);
-    void next.finally(() => {
-      if (this.turnQueues.get(key) === next) this.turnQueues.delete(key);
+  private clearQueueNoticeTimers(): void {
+    for (const timer of [...this.queueNoticeTimers]) {
+      clearTimeout(timer);
+    }
+    this.queueNoticeTimers.clear();
+  }
+
+  private avatarSessionSourceId(
+    item: LarkAvatarInboxItem,
+    effective?: EffectiveLarkAvatarWakeConfig,
+    config?: LarkAvatarConfig
+  ): string {
+    const resolvedConfig = config ?? this.store.getState()?.config;
+    const agentId = effective?.agentId || resolvedConfig?.agentId || this.agentId;
+    const cwd = (effective !== undefined ? effective.workspace : resolvedConfig?.workspace) || this.workspace;
+    const model = effective !== undefined ? effective.model : (resolvedConfig?.model || '');
+    const reasoningEffort = effective !== undefined ? effective.reasoningEffort : (resolvedConfig?.reasoningEffort || '');
+    const contextScope = effective?.contextScope ?? resolvedConfig?.contextScope ?? 'anchor';
+    return buildAvatarSessionSourceId({
+      chatId: item.chatId,
+      threadKey: item.threadKey,
+      messageId: item.messageId,
+      agentId,
+      cwd,
+      model,
+      reasoningEffort,
+      contextScope,
+      ...(effective?.sessionScope ? { sessionScope: effective.sessionScope } : {}),
+      ...(effective?.wakeCommandId ? { wakeCommandId: effective.wakeCommandId } : {})
     });
   }
 
-  private async runAgentTurn(input: {
+  private avatarQueueKey(
+    item: LarkAvatarInboxItem,
+    effective?: EffectiveLarkAvatarWakeConfig,
+    config?: LarkAvatarConfig
+  ): string {
+    return `avatar:${this.avatarSessionSourceId(item, effective, config)}`;
+  }
+
+  private async peekMainSession(): Promise<{ id: string; state?: string; archivedAt?: string } | undefined> {
+    const port = this.mainSession;
+    if (!port) return undefined;
+    try {
+      return port.resolve ? await port.resolve() : (port.id() ? { id: port.id()! } : undefined);
+    } catch (error) {
+      this.log.warn(`飞书替身解析主会话失败：${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  }
+
+  private async resolveTurnQueueKey(
+    item: LarkAvatarInboxItem,
+    effective: EffectiveLarkAvatarWakeConfig,
+    config?: LarkAvatarConfig
+  ): Promise<string> {
+    const messageRoute = effective.messageRoute ?? config?.messageRoute ?? 'avatar';
+    if (messageRoute === 'main') {
+      const main = await this.peekMainSession();
+      if (main && !main.archivedAt && main.id.trim()) {
+        return `main:${main.id.trim()}`;
+      }
+    }
+    return this.avatarQueueKey(item, effective, config);
+  }
+
+  private async sendQueuedNotice(input: {
     item: LarkAvatarInboxItem;
-    message: LarkIncomingMessage;
-    prompt: string;
-    matchedWake?: LarkAvatarWakeCommandMatch;
-    effectiveConfig?: EffectiveLarkAvatarWakeConfig;
+    ahead: number;
     replyTarget?: LarkReplyTarget;
   }): Promise<void> {
+    const client = this.client;
+    if (!client || this.closed) return;
+    const text = input.ahead > 1
+      ? `前面还有 ${input.ahead} 个任务处理中，这条消息已排队，轮到后会自动继续。`
+      : '当前会话还有 1 个任务处理中，这条消息已排队，轮到后会自动继续。';
+    try {
+      const result = await this.sendTextWithMarkdownFallback(client, {
+        chatId: input.item.chatId,
+        text,
+        ...(input.replyTarget?.rootId ? { rootId: input.replyTarget.rootId } : {}),
+        ...(input.replyTarget?.quote ? { quote: true } : {}),
+        ...(input.replyTarget?.threadChat ? { threadChat: true } : {})
+      });
+      if (result?.messageId) this.rememberSent(result.messageId, text);
+    } catch (error) {
+      this.log.warn(`飞书替身发送排队提示失败（message=${input.item.messageId}）：${errorText(error)}`);
+    }
+  }
+
+  private schedulePendingTrigger(params: {
+    pendingId: string;
+    queueKey: string;
+    input: TriggerExecutionInput;
+    replayed?: boolean;
+  }): Promise<void> {
+    const { pendingId, queueKey, input, replayed } = params;
+    if (this.inMemoryPendingIds.has(pendingId)) {
+      return this.turnQueues.get(queueKey) ?? Promise.resolve();
+    }
+    this.inMemoryPendingIds.add(pendingId);
+
+    const previous = this.turnQueues.get(queueKey);
+    const order = this.turnQueueOrder.get(queueKey) ?? [];
+    const ahead = order.length;
+    order.push(pendingId);
+    this.turnQueueOrder.set(queueKey, order);
+    this.queuedTurnCount += 1;
+
+    let noticeTimer: NodeJS.Timeout | undefined;
+    let started = false;
+    let queuedSlotConsumed = false;
+    const consumeQueuedSlot = () => {
+      if (queuedSlotConsumed) return;
+      queuedSlotConsumed = true;
+      this.queuedTurnCount = Math.max(0, this.queuedTurnCount - 1);
+    };
+    const clearNoticeTimer = () => {
+      if (!noticeTimer) return;
+      clearTimeout(noticeTimer);
+      this.queueNoticeTimers.delete(noticeTimer);
+      noticeTimer = undefined;
+    };
+
+    if (ahead > 0) {
+      this.log.info(
+        `飞书替身触发已排队等待（message=${input.item.messageId}，queueKey=${queueKey}，ahead=${ahead}${replayed ? '，来源=重启恢复' : ''}）`
+      );
+      const effectiveForwardMode = input.effectiveConfig?.replyForwardMode
+        ?? this.store.getState()?.config.replyForwardMode
+        ?? DEFAULT_REPLY_FORWARD_MODE;
+      if (!this.closed && this.queueNoticeDelayMs >= 0 && effectiveForwardMode !== 'none') {
+        const delay = this.queueNoticeDelayMs;
+        noticeTimer = setTimeout(() => {
+          if (noticeTimer) {
+            this.queueNoticeTimers.delete(noticeTimer);
+            noticeTimer = undefined;
+          }
+          if (started || this.closed) return;
+          const liveIndex = this.turnQueueOrder.get(queueKey)?.indexOf(pendingId) ?? -1;
+          const liveAhead = liveIndex > 0 ? liveIndex : ahead;
+          void this.sendQueuedNotice({
+            item: input.item,
+            ahead: liveAhead,
+            replyTarget: input.replyTarget
+          });
+        }, delay);
+        noticeTimer.unref?.();
+        this.queueNoticeTimers.add(noticeTimer);
+      }
+    }
+
+    const run = (previous ?? Promise.resolve())
+      .catch(() => undefined)
+      .then(async () => {
+        clearNoticeTimer();
+        if (this.closed || this.storeClosed) {
+          // 服务关闭期间保持 queued 留在 SQLite，供下次启动恢复重放。
+          consumeQueuedSlot();
+          return;
+        }
+        const startedAt = this.clock().toISOString();
+        const claimed = this.store.claimPendingTrigger(pendingId, startedAt);
+        if (!claimed) {
+          consumeQueuedSlot();
+          return;
+        }
+        started = true;
+        consumeQueuedSlot();
+        this.activeTurnCount += 1;
+        this.store.setInboxState(input.item.id, 'running');
+
+        // 真正进入执行阶段后再贴固定确认表情（默认 OnIt），避免排队等待时误导用户以为已在执行。
+        const currentState = this.store.getState();
+        if (currentState?.config.emojiReactions) {
+          void this.reactToTrigger(input.message);
+        }
+
+        let finalState: 'completed' | 'failed' = 'completed';
+        let lastError: string | undefined;
+        try {
+          const result = await this.runAgentTurn(input);
+          if (!result.ok) {
+            finalState = 'failed';
+            lastError = result.error;
+          }
+        } catch (error) {
+          finalState = 'failed';
+          lastError = errorText(error);
+          this.log.warn(`飞书替身 Agent 轮次失败：${lastError}`);
+        } finally {
+          this.activeTurnCount = Math.max(0, this.activeTurnCount - 1);
+          if (!this.storeClosed) {
+            this.store.completePendingTrigger(pendingId, finalState, this.clock().toISOString(), {
+              ...(lastError ? { lastError } : {}),
+              fromStates: ['running']
+            });
+            this.store.setInboxState(input.item.id, 'handled');
+          }
+        }
+      })
+      .finally(() => {
+        clearNoticeTimer();
+        consumeQueuedSlot();
+        this.inMemoryPendingIds.delete(pendingId);
+        const queueList = this.turnQueueOrder.get(queueKey);
+        if (queueList) {
+          const idx = queueList.indexOf(pendingId);
+          if (idx >= 0) queueList.splice(idx, 1);
+          if (queueList.length === 0) this.turnQueueOrder.delete(queueKey);
+        }
+        if (this.turnQueues.get(queueKey) === run) {
+          this.turnQueues.delete(queueKey);
+        }
+      });
+
+    this.turnQueues.set(queueKey, run);
+    return run;
+  }
+
+  /**
+   * 启动/建连后的持久化队列恢复：
+   * - 上次进程退出时已处于 running 的轮次标记为 interrupted（不盲目重跑，避免重复投递与重复回复）；
+   * - 尚未进入执行的 queued 触发按原入队顺序评估重放开关与 TTL，符合条件者按细粒度队列幂等重放。
+   */
+  async recoverPendingTriggers(): Promise<{ replayed: number; expired: number; interrupted: number }> {
+    if (this.closed || this.storeClosed || !this.credentials || !this.client) {
+      return { replayed: 0, expired: 0, interrupted: 0 };
+    }
+    const state = this.store.getState();
+    if (!state || state.config.listening === false) {
+      return { replayed: 0, expired: 0, interrupted: 0 };
+    }
+    if (this.recoveryInFlight) return this.recoveryInFlight;
+
+    const task = (async (): Promise<{ replayed: number; expired: number; interrupted: number }> => {
+      let replayed = 0;
+      let expired = 0;
+      let interrupted = 0;
+      const nowMs = this.clock().getTime();
+      const nowIso = new Date(nowMs).toISOString();
+
+      if (!this.startupRecoveryDone) {
+        this.startupRecoveryDone = true;
+        const staleRunning = this.store.listPendingTriggers(['running']);
+        for (const row of staleRunning) {
+          if (this.inMemoryPendingIds.has(row.id)) continue;
+          const marked = this.store.completePendingTrigger(row.id, 'interrupted', nowIso, {
+            lastError: '服务重启时该轮次正在执行，为避免重复投递未自动重跑',
+            fromStates: ['running']
+          });
+          if (marked) {
+            interrupted += 1;
+            this.store.setInboxState(row.itemId, 'handled');
+            this.log.warn(`飞书替身重启恢复：跳过上次中断中的轮次（message=${row.messageId}，queueKey=${row.queueKey}）`);
+          }
+        }
+      }
+
+      const queuedRows = this.store.listPendingTriggers(['queued']);
+      for (const row of queuedRows) {
+        if (this.closed || this.storeClosed) break;
+        if (this.inMemoryPendingIds.has(row.id)) continue;
+
+        if (!this.pendingTriggerReplay) {
+          if (this.store.completePendingTrigger(row.id, 'expired', nowIso, {
+            lastError: '已关闭重启排队重放（pendingTriggerReplay=false）',
+            fromStates: ['queued']
+          })) {
+            expired += 1;
+            this.store.setInboxState(row.itemId, 'handled');
+          }
+          continue;
+        }
+
+        const enqueuedMs = Date.parse(row.enqueuedAt);
+        const ageMs = Number.isFinite(enqueuedMs) ? nowMs - enqueuedMs : 0;
+        if (this.pendingTriggerTtlMs > 0 && ageMs > this.pendingTriggerTtlMs) {
+          if (this.store.completePendingTrigger(row.id, 'expired', nowIso, {
+            lastError: `排队触发已超过恢复有效期（${Math.round(ageMs / 1000)}s > ${Math.round(this.pendingTriggerTtlMs / 1000)}s）`,
+            fromStates: ['queued']
+          })) {
+            expired += 1;
+            this.store.setInboxState(row.itemId, 'handled');
+            this.log.warn(`飞书替身重启恢复：清理超时排队触发（message=${row.messageId}，enqueuedAt=${row.enqueuedAt}）`);
+          }
+          continue;
+        }
+
+        if (state.config.listenChats.length && !state.config.listenChats.includes(row.chatId)) {
+          if (this.store.completePendingTrigger(row.id, 'expired', nowIso, {
+            lastError: '目标会话已不在监听范围内，跳过恢复重放',
+            fromStates: ['queued']
+          })) {
+            expired += 1;
+            this.store.setInboxState(row.itemId, 'handled');
+          }
+          continue;
+        }
+
+        const snapshot = parsePendingTriggerSnapshot(row.payload);
+        if (!snapshot) {
+          if (this.store.completePendingTrigger(row.id, 'failed', nowIso, {
+            lastError: '排队触发快照损坏，无法恢复重放',
+            fromStates: ['queued']
+          })) {
+            expired += 1;
+            this.store.setInboxState(row.itemId, 'handled');
+          }
+          continue;
+        }
+
+        const effectiveConfig = snapshot.effectiveConfig ?? resolveEffectiveWakeConfig(
+          state.config,
+          snapshot.matchedWake?.command,
+          { agentId: this.agentId, workspace: this.workspace }
+        );
+        const queueKey = effectiveConfig.messageRoute === 'main'
+          ? await this.resolveTurnQueueKey(snapshot.item, effectiveConfig, state.config)
+          : this.avatarQueueKey(snapshot.item, effectiveConfig, state.config);
+        if (this.closed || this.storeClosed) break;
+        if (queueKey !== row.queueKey) {
+          this.store.updatePendingTriggerQueueKey(row.id, queueKey, nowIso);
+        }
+        this.store.setInboxState(snapshot.item.id, 'queued');
+        this.schedulePendingTrigger({
+          pendingId: row.id,
+          queueKey,
+          input: {
+            ...snapshot,
+            effectiveConfig
+          },
+          replayed: true
+        });
+        replayed += 1;
+      }
+
+      if (replayed || expired || interrupted) {
+        this.log.info(
+          `飞书替身重启恢复队列完成：重放 ${replayed} 条、过期清理 ${expired} 条、跳过中断中 ${interrupted} 条`
+        );
+      }
+      return { replayed, expired, interrupted };
+    })();
+
+    this.recoveryInFlight = task;
+    try {
+      return await task;
+    } finally {
+      if (this.recoveryInFlight === task) this.recoveryInFlight = undefined;
+    }
+  }
+
+  private async runAgentTurn(input: TriggerExecutionInput): Promise<{ ok: boolean; error?: string }> {
     const credentials = this.credentials;
     const state = this.store.getState();
     if (!credentials || !state || !this.client) {
-      this.store.setInboxState(input.item.id, 'handled');
-      return;
+      if (!this.storeClosed) this.store.setInboxState(input.item.id, 'handled');
+      return { ok: false, error: '飞书替身未连接，无法执行触发轮次' };
     }
 
     const effective = input.effectiveConfig ?? resolveEffectiveWakeConfig(
@@ -3188,22 +3681,23 @@ export class LarkAvatarService {
               ...(input.replyTarget ? { replyTarget: input.replyTarget } : {})
             });
           }
-          this.store.setInboxState(input.item.id, 'handled');
-          return;
+          if (!this.storeClosed) this.store.setInboxState(input.item.id, 'handled');
+          return { ok: true };
         }
         effectivePrompt = fastResult.followUpPrompt;
       } catch (error) {
-        this.log.warn(`飞书替身 /fast 命令处理失败：${error instanceof Error ? error.message : String(error)}`);
+        const message = errorText(error);
+        this.log.warn(`飞书替身 /fast 命令处理失败：${message}`);
         if (replyForwardMode !== 'none') {
           await this.sendAgentText({
             item: input.item,
-            text: `Codex fast 模式切换失败：${error instanceof Error ? error.message : String(error)}`,
+            text: `Codex fast 模式切换失败：${message}`,
             replySignature: effective.replySignature,
             ...(input.replyTarget ? { replyTarget: input.replyTarget } : {})
           }).catch(() => undefined);
         }
-        this.store.setInboxState(input.item.id, 'handled');
-        return;
+        if (!this.storeClosed) this.store.setInboxState(input.item.id, 'handled');
+        return { ok: false, error: message };
       }
     }
 
@@ -3291,20 +3785,23 @@ export class LarkAvatarService {
         ...(input.replyTarget ? { replyTarget: input.replyTarget } : {}),
         timeoutMs: effective.agentTimeoutSeconds * 1000
       });
+      return { ok: true };
     } catch (error) {
-      this.log.warn(`飞书替身 Agent 执行失败：${error instanceof Error ? error.message : String(error)}`);
+      const message = errorText(error);
+      this.log.warn(`飞书替身 Agent 执行失败：${message}`);
       if (replyForwardMode !== 'none') {
         try {
           await this.sendAgentText({
             item: input.item,
-            text: `Agent 执行失败：${error instanceof Error ? error.message : String(error)}`,
+            text: `Agent 执行失败：${message}`,
             replySignature: effective.replySignature,
             ...(input.replyTarget ? { replyTarget: input.replyTarget } : {})
           });
         } catch { /* 失败提示发不出去时只保留日志 */ }
       }
+      return { ok: false, error: message };
     } finally {
-      this.store.setInboxState(input.item.id, 'handled');
+      if (!this.storeClosed) this.store.setInboxState(input.item.id, 'handled');
     }
   }
 
@@ -4003,15 +4500,7 @@ export class LarkAvatarService {
     if (messageRoute !== 'main') {
       return { sessionId: await this.sessionForThread(item, chatName, effective), routedToMain: false };
     }
-    const port = this.mainSession;
-    let resolved: { id: string; state?: string; archivedAt?: string } | undefined;
-    try {
-      resolved = port
-        ? (port.resolve ? await port.resolve() : (port.id() ? { id: port.id()! } : undefined))
-        : undefined;
-    } catch (error) {
-      this.log.warn(`飞书替身解析主会话失败：${error instanceof Error ? error.message : String(error)}`);
-    }
+    const resolved = await this.peekMainSession();
     if (resolved && !resolved.archivedAt) {
       this.mainRouteNoticed.clear();
       return { sessionId: resolved.id, routedToMain: true };
@@ -4055,46 +4544,48 @@ export class LarkAvatarService {
     const cwd = (effective !== undefined ? effective.workspace : config?.workspace) || this.workspace;
     const model = effective !== undefined ? effective.model : (config?.model || '');
     const reasoningEffort = effective !== undefined ? effective.reasoningEffort : (config?.reasoningEffort || '');
-    const contextScope = effective?.contextScope ?? config?.contextScope ?? 'anchor';
-    const sourceId = buildAvatarSessionSourceId({
-      chatId: item.chatId,
-      threadKey: item.threadKey,
-      messageId: item.messageId,
-      agentId,
-      cwd,
-      model,
-      reasoningEffort,
-      contextScope,
-      ...(effective?.sessionScope ? { sessionScope: effective.sessionScope } : {}),
-      ...(effective?.wakeCommandId ? { wakeCommandId: effective.wakeCommandId } : {})
-    });
-    if (this.runtime.listSessions) {
-      const sessions = await this.runtime.listSessions();
-      const existing = [...sessions].reverse().find(session =>
-        session.source === 'lark-avatar'
-        && session.sourceId === sourceId
-        && !session.archivedAt
-        && !['failed', 'stopped'].includes(session.state ?? '')
-      );
-      if (existing) return existing.id;
+    const sourceId = this.avatarSessionSourceId(item, effective, config);
+    const inFlight = this.sessionCreationLocks.get(sourceId);
+    if (inFlight) return inFlight;
+
+    const createOrReuse = (async () => {
+      if (this.runtime.listSessions) {
+        const sessions = await this.runtime.listSessions();
+        const existing = [...sessions].reverse().find(session =>
+          session.source === 'lark-avatar'
+          && session.sourceId === sourceId
+          && !session.archivedAt
+          && !['failed', 'stopped'].includes(session.state ?? '')
+        );
+        if (existing) return existing.id;
+      }
+      const created = await this.runtime.start({
+        agentId,
+        cwd,
+        ...(model ? { model } : {}),
+        ...(reasoningEffort ? { reasoningEffort } : {}),
+        source: 'lark-avatar',
+        sourceId,
+        systemPrompt: chatSessionSystemPrompt({
+          chatId: item.chatId,
+          ...(chatName || item.chatName ? { chatName: chatName || item.chatName } : {}),
+          ...(item.chatType ? { chatType: item.chatType } : {}),
+          ...(state?.account?.name ? { accountName: state.account.name } : {}),
+          ...(effective?.wakeCommandId ? { wakeCommandId: effective.wakeCommandId } : {}),
+          ...(effective?.wakeCommandLabel ? { wakeCommandDisplay: effective.wakeCommandLabel } : {})
+        })
+      });
+      return created.id;
+    })();
+
+    this.sessionCreationLocks.set(sourceId, createOrReuse);
+    try {
+      return await createOrReuse;
+    } finally {
+      if (this.sessionCreationLocks.get(sourceId) === createOrReuse) {
+        this.sessionCreationLocks.delete(sourceId);
+      }
     }
-    const created = await this.runtime.start({
-      agentId,
-      cwd,
-      ...(model ? { model } : {}),
-      ...(reasoningEffort ? { reasoningEffort } : {}),
-      source: 'lark-avatar',
-      sourceId,
-      systemPrompt: chatSessionSystemPrompt({
-        chatId: item.chatId,
-        ...(chatName || item.chatName ? { chatName: chatName || item.chatName } : {}),
-        ...(item.chatType ? { chatType: item.chatType } : {}),
-        ...(state?.account?.name ? { accountName: state.account.name } : {}),
-        ...(effective?.wakeCommandId ? { wakeCommandId: effective.wakeCommandId } : {}),
-        ...(effective?.wakeCommandLabel ? { wakeCommandDisplay: effective.wakeCommandLabel } : {})
-      })
-    });
-    return created.id;
   }
 
   private recordReactionDiagnostic(
@@ -5791,6 +6282,7 @@ export class LarkAvatarService {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.clearQueueNoticeTimers();
     this.stopWatchdog();
     this.resetReconcileBackoff();
     for (const unsub of [...this.pendingReactionReplyUnsubs]) {
@@ -5819,11 +6311,20 @@ export class LarkAvatarService {
     }
     const activeTurns = [...this.turnQueues.values()];
     if (activeTurns.length) {
-      await Promise.race([
-        Promise.allSettled(activeTurns),
-        new Promise<void>(resolve => setTimeout(resolve, 5_000))
-      ]);
+      let graceTimer: NodeJS.Timeout | undefined;
+      try {
+        await Promise.race([
+          Promise.allSettled(activeTurns),
+          new Promise<void>(resolve => {
+            graceTimer = setTimeout(resolve, 5_000);
+            graceTimer.unref?.();
+          })
+        ]);
+      } finally {
+        if (graceTimer) clearTimeout(graceTimer);
+      }
     }
+    this.storeClosed = true;
     if (this.ownsStore) this.store.close();
   }
 }
