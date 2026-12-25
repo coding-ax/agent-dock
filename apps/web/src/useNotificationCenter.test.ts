@@ -109,6 +109,7 @@ import {
 } from './notifications-local';
 import { BASE_DOCUMENT_TITLE, useDocumentTitle } from './useDocumentTitle';
 import { useNotificationCenter } from './useNotificationCenter';
+import { useCompanionStore } from './companion/companion-store';
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -564,5 +565,52 @@ describe('useNotificationCenter + useDocumentTitle: 解耦页签标题提醒、�
     expect(Object.keys(useUnreadNotificationsStore.getState().unreadBySession)).toEqual(['ses-c']);
     expect(useUnreadNotificationsStore.getState().tabTitleAlerts).toEqual({});
     expect(env.doc.title).toBe('工作区 - AgentDock');
+  });
+
+  it('lifecycle_handoff 桌面通知在授权时弹出，点击通知同时切回主会话并打开交接仪式', async () => {
+    const env = createBrowserEnv();
+    const navigate = vi.fn();
+    useCompanionStore.getState().closeCeremony();
+    updateLocalNotificationPrefs({ systemPopup: true, popupWhen: 'inactive_session', soundEnabled: false, sidebarUnreadDot: true, tabTitleBadge: true });
+
+    const createdNotifications: Array<{ title: string; options?: any; onclick?: () => void; close: ReturnType<typeof vi.fn> }> = [];
+    class FakeNotification {
+      static permission: NotificationPermission = 'granted';
+      onclick?: () => void;
+      close = vi.fn();
+      constructor(public title: string, public options?: any) {
+        createdNotifications.push(this);
+      }
+    }
+    Object.defineProperty(globalThis.window, 'Notification', { value: FakeNotification, configurable: true });
+    Object.defineProperty(globalThis.window, 'isSecureContext', { value: true, configurable: true });
+    Object.defineProperty(globalThis.window, 'focus', { value: vi.fn(), configurable: true });
+
+    hookRuntime.render(() => {
+      useNotificationCenter({ enabled: true, primarySessionId: 'ses-other', onNavigateSession: navigate });
+    });
+    await flushMicrotasks();
+    const sse = FakeEventSource.instances[0]!;
+    env.setBackgroundTab();
+
+    sse.emitNotification(makePayload({
+      id: 'ntf_handoff_ahand_99',
+      kind: 'lifecycle_handoff',
+      sessionId: 'ses-main',
+      handoffId: 'ahand_99',
+      sessionTitle: '橘座',
+      summary: '已达到交接阈值（累计 Token 4507.0m/1000.0m）'
+    }));
+    await flushMicrotasks();
+
+    expect(createdNotifications).toHaveLength(1);
+    expect(createdNotifications[0]!.title).toContain('橘座');
+    expect(createdNotifications[0]!.title).toContain('建议交接退休');
+    expect(createdNotifications[0]!.options?.body).toContain('4507.0m');
+
+    createdNotifications[0]!.onclick?.();
+    expect(navigate).toHaveBeenCalledWith('ses-main');
+    expect(useCompanionStore.getState().ceremony?.handoffId).toBe('ahand_99');
+    useCompanionStore.getState().closeCeremony();
   });
 });

@@ -324,18 +324,22 @@ const SessionRow = memo(function SessionRow({ session, agent, botName, active, u
   const primary = sessionLabel(session, agent?.name);
   const suffixTag = resolveSessionSuffixTag(session, { botName, locale, inMainTasksSection });
   const attention = !isOffline && (busyStates.has(session.state) || session.state === 'failed');
-  const unreadDotTone = unread?.kind === 'waiting_approval'
+  const unreadDotTone = unread?.kind === 'waiting_approval' || unread?.kind === 'lifecycle_handoff'
     ? 'bg-orange-500 ui-live-dot'
     : unread?.kind === 'failed'
       ? 'bg-red-500'
-      : unread?.kind === 'notify'
+      : unread?.kind === 'notify' || unread?.kind === 'lifecycle_tidy'
         ? 'bg-blue-500'
         : 'bg-emerald-500';
-  const unreadLabel = unread?.kind === 'waiting_approval'
-    ? L('等待处理', 'Needs attention')
-    : unread?.kind === 'failed'
-      ? L('运行失败', 'Run failed')
-      : L('有新完成回复', 'New completed reply');
+  const unreadLabel = unread?.kind === 'lifecycle_handoff'
+    ? L('建议交接退休', 'Handover suggested')
+    : unread?.kind === 'lifecycle_tidy'
+      ? L('已开始自动整理', 'Auto-tidy started')
+      : unread?.kind === 'waiting_approval'
+        ? L('等待处理', 'Needs attention')
+        : unread?.kind === 'failed'
+          ? L('运行失败', 'Run failed')
+          : L('有新完成回复', 'New completed reply');
   const trailing = isOffline
     ? <span data-testid={`session-offline-badge-${session.id}`} className="text-[10.5px] font-medium text-zinc-400">{L('离线', 'Offline')}</span>
     : attention

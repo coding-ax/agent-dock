@@ -6,6 +6,7 @@ import {
   defaultOutputPluginRegistry,
   formatLarkListeningDisabledError,
   normalizeOutputPluginId,
+  tShared,
   validateHighRiskPattern,
   type AgentRepository,
   type ChannelMappingRepository,
@@ -126,6 +127,13 @@ import { installLarkHook, larkHookStatus } from './security-hooks.js';
 import { registerLarkAgentToolRoutes } from './agent-tools-routes.js';
 import type { LarkAgentToolsService } from './agent-tools.js';
 import type { AssistantService } from '../assistant/service.js';
+import {
+  authorizeLifecycleHandoffCardOperator,
+  buildLifecycleHandoffConfirmCard,
+  buildLifecycleHandoffResolvedCard,
+  isLifecycleHandoffCardAction,
+  parseLifecycleHandoffCardAction
+} from '../assistant/handoff-lark-card.js';
 import {
   buildTaskRecoveryConfirmCard,
   buildTaskRecoveryResolvedCard,
@@ -934,6 +942,47 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
       }
     },
     onCardAction: async (value, operatorOpenId, config, context) => {
+      if (options.assistant && isLifecycleHandoffCardAction(value)) {
+        const parsedAction = parseLifecycleHandoffCardAction(value);
+        const botConfig = (options.config
+          ? await readLarkConfig(options.config, config.appId).catch(() => undefined)
+          : undefined) ?? config;
+        const botService = await resolveService(undefined, botConfig.appId);
+        let handoverOwnerOpenId: string | undefined;
+        if (parsedAction && sessionBindingLookup) {
+          try {
+            const handoff = options.assistant.lifecycle.getHandoff(parsedAction.handoffId);
+            const binding = await sessionBindingLookup(handoff.fromSessionId).catch(() => undefined);
+            handoverOwnerOpenId = binding?.ownerOpenId;
+          } catch {
+            /* 交接不存在时后续 handleLarkCardAction 会提示，鉴权仍严格 fail-closed */
+          }
+        }
+        const auth = await authorizeLifecycleHandoffCardOperator({
+          config: botConfig,
+          ...(operatorOpenId ? { operatorOpenId } : {}),
+          ...(handoverOwnerOpenId ? { handoverOwnerOpenId } : {}),
+          service: botService,
+          ...(options.config ? { repository: options.config } : {}),
+          log: app.log
+        });
+        if (!auth.allowed) {
+          app.log.warn(
+            { appId: botConfig.appId, operatorOpenId, reason: auth.reason, handoffId: parsedAction?.handoffId },
+            '拒绝未授权成员操作主会话退休交接卡片'
+          );
+          return {
+            type: 'warning',
+            content: tShared(getActiveServerLocale(), 'lark.handoff.toast.unauthorized')
+          };
+        }
+        return options.assistant.lifecycle.handleLarkCardAction({
+          value,
+          ...(operatorOpenId ? { operatorOpenId } : {}),
+          ...(auth.operatorName ? { operatorName: auth.operatorName } : {}),
+          ...(botConfig.webBaseUrl ? { webBaseUrl: botConfig.webBaseUrl } : {})
+        });
+      }
       if (options.taskRecovery && isTaskRecoveryCardAction(value)) {
         const botService = await resolveService(undefined, config.appId);
         const allowed = await authorizeCardOperator({
@@ -1364,6 +1413,109 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         lineage
       )
     : undefined;
+  if (options.assistant && !listeningDisabled && sessionBindingLookup && options.config) {
+    const resolveHandoffMentionOpenId = async (input: {
+      sessionId: string;
+      appId?: string;
+      chatId?: string;
+      binding?: Awaited<ReturnType<typeof sessionBindingLookup>>;
+      service: LarkCardService;
+    }): Promise<string | undefined> => {
+      const explicitOwner = normalizeLarkMentionOpenId(input.binding?.ownerOpenId);
+      if (explicitOwner) return explicitOwner;
+      const sessionRecord = typeof options.runtime?.getSession === 'function'
+        ? await options.runtime.getSession(input.sessionId).catch(() => undefined)
+        : undefined;
+      return resolveLarkMentionOpenId({
+        sessionId: input.sessionId,
+        sessionSource: sessionRecord?.source,
+        sessionSourceId: sessionRecord?.sourceId,
+        binding: input.binding,
+        appId: input.binding?.appId ?? input.appId,
+        chatId: input.binding?.chatId ?? input.chatId,
+        turnTracker,
+        cardMappings: options.cardMappings,
+        lineage: lineage(),
+        service: input.service
+      });
+    };
+    options.assistant.lifecycle.setLarkPort({
+      async sendHandoffCard({ handoff, cat, remind, cardId }) {
+        const binding = await sessionBindingLookup(handoff.fromSessionId).catch(() => undefined);
+        if (!binding) return undefined;
+        const botConfig = await readLarkConfig(options.config!, binding.appId);
+        if (!botConfig) return undefined;
+        const botService = await resolveService(undefined, binding.appId);
+        const mentionOpenId = await resolveHandoffMentionOpenId({
+          sessionId: handoff.fromSessionId,
+          binding,
+          service: botService
+        });
+        const card = buildLifecycleHandoffConfirmCard({
+          handoff,
+          cat,
+          cardId,
+          remind,
+          ...(mentionOpenId ? { mentionOpenId } : {}),
+          ...(botConfig.webBaseUrl ? { webBaseUrl: botConfig.webBaseUrl } : {})
+        });
+        const recipient = binding.receiveIdType === 'open_id'
+          ? { receiveId: binding.chatId, receiveIdType: 'open_id' as const }
+          : { chatId: binding.chatId };
+        const sent = await botService.sendInteractiveCard({
+          ...recipient,
+          card,
+          ...(mentionOpenId ? { mentionOpenId } : {}),
+          idempotencyKey: `lho-${handoff.id}`.slice(0, 50)
+        });
+        turnTracker.markOutboundMessage(sent.messageId);
+        return {
+          appId: binding.appId,
+          chatId: sent.chatId ?? binding.chatId,
+          messageId: sent.messageId,
+          cardId
+        };
+      },
+      async updateHandoffCard({ appId, messageId, handoff, cat, toCat, source, actor }) {
+        const botConfig = await readLarkConfig(options.config!, appId);
+        const botService = await resolveService(undefined, appId);
+        const binding = await sessionBindingLookup(handoff.fromSessionId).catch(() => undefined);
+        const mentionOpenId = await resolveHandoffMentionOpenId({
+          sessionId: handoff.fromSessionId,
+          appId,
+          chatId: binding?.chatId,
+          binding,
+          service: botService
+        });
+        const locale = getActiveServerLocale();
+        const badgeSource: 'lark' | 'web' | 'auto' = source === 'lark' ? 'lark' : source === 'web' ? 'web' : 'auto';
+        const resolvedBadge = buildInteractionSourceLarkBadge(badgeSource, locale);
+        const card = ensureLarkCardUpdateMulti(
+          withLarkCardSourceBadge(
+            buildLifecycleHandoffResolvedCard({
+              handoff,
+              cat,
+              toCat,
+              source,
+              ...(actor ? { actor } : {}),
+              sourceBadge: resolvedBadge,
+              ...(mentionOpenId ? { mentionOpenId } : {}),
+              ...(botConfig?.webBaseUrl ? { webBaseUrl: botConfig.webBaseUrl } : {}),
+              locale
+            }),
+            resolvedBadge
+          )
+        );
+        await updateInteractiveCardWithRetry({
+          service: botService,
+          messageId,
+          card,
+          sourceBadge: resolvedBadge,
+          ...(mentionOpenId ? { mentionOpenId } : {})
+        });
+      }
+    });
+  }
   if (options.taskRecovery && !listeningDisabled && sessionBindingLookup && options.config) {
     const resolveRecoveryMentionOpenId = async (input: {
       sessionId: string;

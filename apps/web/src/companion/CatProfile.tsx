@@ -5,8 +5,8 @@ import { api, type AssistantLifecycle, type CatRecord, type LifecycleConfig, typ
 import { sinceLabel } from './companion-model';
 import { useCompanion, useLifecycleOverview } from './useCompanion';
 import {
-  agePercent, earlyHandoffEntry, formatMetricValue, formatReason, generationLabel, levelLabel, METRIC_KEYS, metricLabel, nextStage,
-  outcomeLabel, proposeEarlyHandoff, STAGE_FLOORS, stageBlurb, stageCatLabel, stageLabel
+  agePercent, earlyHandoffEntry, formatMetricValue, formatReason, formatThresholdInput, generationLabel, levelLabel, METRIC_KEYS, metricLabel, nextStage,
+  outcomeLabel, parseThresholdInput, proposeEarlyHandoff, STAGE_FLOORS, stageBlurb, stageCatLabel, stageLabel
 } from './lifecycle-model';
 import { bi, useBi } from '../i18n';
 import { focusInvalidField } from '../settings/form-validation';
@@ -20,8 +20,8 @@ const levelClass = { ok: 'text-zinc-500', tidy: 'text-amber-700', handoff: 'text
 type Drafts = Record<string, string>;
 
 const thresholdDrafts = (config: LifecycleConfig): Drafts => Object.fromEntries(METRIC_KEYS.flatMap(metric => [
-  [`${metric}.tidy`, config.thresholds[metric]?.tidy === undefined ? '' : String(config.thresholds[metric].tidy)],
-  [`${metric}.handoff`, config.thresholds[metric]?.handoff === undefined ? '' : String(config.thresholds[metric].handoff)]
+  [`${metric}.tidy`, formatThresholdInput(metric, config.thresholds[metric]?.tidy)],
+  [`${metric}.handoff`, formatThresholdInput(metric, config.thresholds[metric]?.handoff)]
 ]));
 
 /**
@@ -79,7 +79,7 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
     const patch: Record<string, number | null> = {};
     for (const [key, value] of Object.entries(drafts)) {
       if ((original[key] ?? '') === value.trim()) continue;
-      patch[key] = value.trim() === '' ? null : Number(value);
+      patch[key] = parseThresholdInput(value);
     }
     return patch;
   }, [drafts, overview]);
@@ -134,8 +134,14 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
   return <section aria-label={L("小猫档案", "Companion Profile")} className="border-t border-zinc-100 px-4 py-3.5">
     <div className="flex flex-wrap items-center gap-2">
       <h3 className="flex items-center gap-1.5 text-[14px] text-zinc-900"><Hourglass size={14}/>{L("小猫档案", "Companion Profile")}</h3>
-      {cat && <span className="ui-stage-chip" data-stage={cat.lifeStage}>{generationLabel(cat.generation)} · {stageLabel[cat.lifeStage]}</span>}
-      <span className={`text-[12px] ${levelClass[overview.level]}`}>{overview.level === 'ok' ? L("指标都正常", "All metrics healthy") : `${levelLabel[overview.level]}：${overview.reasons.filter(reason => reason.level === overview.level).map(formatReason).join('、')}`}</span>
+      {cat && <span className="ui-stage-chip" data-stage={cat.lifeStage} data-handoff-pending={proposal ? 'true' : undefined}>{generationLabel(cat.generation)} · {stageLabel[cat.lifeStage]}</span>}
+      <span className={`text-[12px] ${levelClass[overview.level]}`}>
+        {overview.level === 'ok'
+          ? (cat?.lifeStage === 'elder' && !proposal && !runningHandoff
+            ? L("历史峰值已达老年 · 当前无待处理交接", "Peak elder stage · No pending handover")
+            : L("指标都正常", "All metrics healthy"))
+          : `${levelLabel[overview.level]}：${overview.reasons.filter(reason => reason.level === overview.level).map(formatReason).join('、')}`}
+      </span>
       <div className="ml-auto flex flex-wrap items-center gap-1.5">
         {lineage.length > 1 && <button type="button" disabled={syncBot.isPending} onClick={() => syncBot.mutate()} className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-[12.5px] text-zinc-700 hover:bg-zinc-50 disabled:opacity-40 sm:h-8 sm:px-2.5 sm:text-[12px]">
           <RefreshCw size={13} className={syncBot.isPending ? 'animate-spin' : ''}/>{syncBot.isPending ? L("同步中…", "Syncing…") : L("同步飞书机器人", "Sync Lark Bot")}
@@ -157,7 +163,7 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
       </div>
       <p className="mt-1.5 text-[11.5px] leading-5 text-zinc-500">
         
-        {L("年纪看压缩次数、轮次和上下文用量，事件量只在极高时作上限保护；时间占两成，只长不缩。", "Lifecycle score tracks compactions, turns, and context usage (plus 20% uptime); it only progresses forward.")}
+        {L("年纪看压缩次数、轮次、累计用量和上下文占用，事件量只在极高时作上限保护；时间占两成，只长不缩。", "Lifecycle score tracks compactions, turns, cumulative tokens, and context usage (plus 20% uptime); it only progresses forward.")}
         {next ? L(` 再长到 ${Math.round(STAGE_FLOORS[next] * 100)}% 就是${stageLabel[next]}。`, ` Reaches ${stageLabel[next]} at ${Math.round(STAGE_FLOORS[next] * 100)}%.`) : L(" 已经是最后一个阶段，交接后新猫从幼猫开始。", " is the final stage; after handover, the successor begins as a Kitten.")}
         {L(` 认领于 ${sinceLabel(cat.adoptedAt) || '刚刚'}，陪你聊了 ${cat.rounds} 轮。`, ` Adopted ${sinceLabel(cat.adoptedAt) || 'just now'} · ${cat.rounds} turns.`)}
       </p>
@@ -168,7 +174,7 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
         groupId="cat-lifecycle-advanced"
         icon={SlidersHorizontal}
         title={L('生命周期阈值与自动整理动作', 'Lifecycle Thresholds & Auto-Maintenance')}
-        description={L('调整 8 项指标的整理档 / 交接档阈值（共 16 项）及自动整理、交接提议与超期便签开关。', 'Tune tidy/handover thresholds across 8 metrics (16 values) and toggle automatic maintenance or handover proposals.')}
+        description={L(`调整 ${METRIC_KEYS.length} 项指标的整理档 / 交接档阈值（累计 Token 支持 200m / 1b 简写）及自动整理、交接提议与超期便签开关。`, `Tune tidy/handover thresholds across ${METRIC_KEYS.length} metrics (tokens accept 200m / 1b) and toggle automatic maintenance or handover proposals.`)}
         customizedCount={Object.keys(changed).length}
         customizedLabel={L(`待保存 ${Object.keys(changed).length} 项`, `${Object.keys(changed).length} unsaved`)}
         summaryChips={[
@@ -199,12 +205,12 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
                       {(['tidy', 'handoff'] as const).map(levelKey => {
                         const fieldKey = `${metric}.${levelKey}`;
                         const rawVal = (drafts[fieldKey] ?? '').trim();
-                        const numVal = Number(rawVal);
-                        const cellInvalid = rawVal !== '' && (!Number.isFinite(numVal) || numVal <= 0);
+                        const numVal = parseThresholdInput(rawVal);
+                        const cellInvalid = numVal !== null && (!Number.isFinite(numVal) || numVal <= 0);
                         return <td key={levelKey} className="whitespace-nowrap px-3 py-1.5 text-right align-middle" data-validation-field={`cat-threshold-${metric}-${levelKey}`}>
-                          <input inputMode="decimal" value={drafts[fieldKey] ?? ''} placeholder={L("关", "Off")} aria-invalid={cellInvalid || undefined} aria-label={L(`${metricLabel[metric]}的${levelKey === 'tidy' ? '整理' : '交接'}阈值`, `${levelKey === 'tidy' ? 'Tidy' : 'Handover'} threshold for ${metricLabel[metric]}`)}
+                          <input inputMode={metric === 'totalTokens' ? 'text' : 'decimal'} value={drafts[fieldKey] ?? ''} placeholder={L("关", "Off")} aria-invalid={cellInvalid || undefined} aria-label={L(`${metricLabel[metric]}的${levelKey === 'tidy' ? '整理' : '交接'}阈值`, `${levelKey === 'tidy' ? 'Tidy' : 'Handover'} threshold for ${metricLabel[metric]}`)}
                             onChange={event => { const value = event.target.value; setNotice(undefined); setDrafts(current => ({ ...current, [fieldKey]: value })); }}
-                            className={`ui-field h-10 w-20 rounded-md border bg-white px-2 text-right text-[16px] tabular-nums text-zinc-800 outline-none placeholder:text-zinc-300 sm:h-7 sm:w-16 sm:text-[12px] ${cellInvalid ? 'border-red-400 ring-2 ring-red-500/15' : 'border-zinc-200'}`}/>
+                            className={`ui-field h-10 w-24 rounded-md border bg-white px-2 text-right text-[16px] tabular-nums text-zinc-800 outline-none placeholder:text-zinc-300 sm:h-7 sm:w-20 sm:text-[12px] ${cellInvalid ? 'border-red-400 ring-2 ring-red-500/15' : 'border-zinc-200'}`}/>
                         </td>;
                       })}
                       <td className={`whitespace-nowrap px-3 py-2 text-right align-middle text-[11.5px] font-medium ${levelClass[level]}`}>{levelLabel[level]}</td>
@@ -235,8 +241,8 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
             onInvalidSave={() => {
               for (const metric of METRIC_KEYS) {
                 for (const levelKey of ['tidy', 'handoff'] as const) {
-                  const raw = (drafts[`${metric}.${levelKey}`] ?? '').trim();
-                  if (raw !== '' && (!Number.isFinite(Number(raw)) || Number(raw) <= 0)) {
+                  const parsed = parseThresholdInput(drafts[`${metric}.${levelKey}`] ?? '');
+                  if (parsed !== null && (!Number.isFinite(parsed) || parsed <= 0)) {
                     focusInvalidField({ fieldId: `cat-threshold-${metric}-${levelKey}` });
                     return;
                   }

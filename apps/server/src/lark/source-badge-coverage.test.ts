@@ -19,6 +19,7 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import { setActiveServerLocaleForTest } from '../locale-service.js';
 import { buildWebhookRequest, type NotificationPayload } from '../notifications/delivery.js';
+import { buildLifecycleHandoffConfirmCard, buildLifecycleHandoffResolvedCard } from '../assistant/handoff-lark-card.js';
 import { buildTaskRecoveryConfirmCard, buildTaskRecoveryResolvedCard } from '../task-recovery/lark-card.js';
 import { buildLarkAskUserQuestionAnsweredCard, buildLarkAskUserQuestionCard } from './ask-user-question-card.js';
 import { confirmActionLarkAdapter } from './output-plugins/confirm-action-adapter.js';
@@ -327,6 +328,46 @@ describe('Exhaustive TurnOrigin & outbound Feishu card source-badge coverage gua
       assertSingleValidSourceBadge(buildTaskRecoveryConfirmCard({ record: recoveryRecord, cardId: 'rc1', locale }), {
         locale, expectColor: 'wathet'
       });
+
+      // 4b) Lifecycle Handoff reminder confirm + resolved (lark / web)
+      const handoffRecord = {
+        id: 'ahand_sb_1',
+        state: 'proposed' as const,
+        trigger: 'threshold' as const,
+        fromCatId: 'acat_1',
+        fromSessionId: 'ses_1',
+        successorName: 'Milo',
+        metrics: { rounds: 100, totalTurns: 1100, compactions: 3, events: 2000, contextPercent: 25, totalTokens: 2_000_000_000, openNotes: 1, closedNotes: 2, archivedNotes: 3, uptimeDays: 10, computedAt: '2026-11-28T05:00:00Z' },
+        reasons: [{ metric: 'totalTokens' as const, level: 'handoff' as const, value: 2_000_000_000, threshold: 1_000_000_000 }],
+        steps: [],
+        createdAt: '2026-11-28T05:00:00Z',
+        updatedAt: '2026-11-28T05:00:00Z'
+      };
+      assertSingleValidSourceBadge(buildLifecycleHandoffConfirmCard({
+        handoff: handoffRecord,
+        cat: { name: 'Milo', generation: 1, lifeStage: 'elder' },
+        cardId: 'hc1',
+        locale
+      }), { locale, expectColor: 'orange' });
+      for (const decidedSource of ['lark', 'web'] as const) {
+        const badge = buildInteractionSourceLarkBadge(decidedSource, locale);
+        const resolved = withLarkCardSourceBadge(
+          buildLifecycleHandoffResolvedCard({
+            handoff: { ...handoffRecord, state: 'cancelled', completedAt: '2026-11-28T05:05:00Z' },
+            cat: { name: 'Milo', generation: 1, lifeStage: 'elder' },
+            source: decidedSource,
+            actor: 'Alice',
+            sourceBadge: badge,
+            locale
+          }),
+          badge
+        );
+        assertSingleValidSourceBadge(resolved, {
+          locale,
+          expectColor: decidedSource === 'lark' ? 'turquoise' : 'blue',
+          expectLabel: badge.label
+        });
+      }
       for (const decidedSource of ['lark', 'web', 'auto'] as const) {
         const badge = buildInteractionSourceLarkBadge(decidedSource, locale);
         const resolved = withLarkCardSourceBadge(

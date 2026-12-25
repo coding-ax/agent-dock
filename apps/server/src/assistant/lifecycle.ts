@@ -136,7 +136,7 @@ export interface MaintenanceRun {
 export const lifeStages = ['kitten', 'adult', 'senior', 'elder'] as const;
 export type LifeStage = (typeof lifeStages)[number];
 
-export const lifecycleMetricKeys = ['rounds', 'compactions', 'events', 'contextPercent', 'openNotes', 'closedNotes', 'archivedNotes', 'uptimeDays'] as const;
+export const lifecycleMetricKeys = ['rounds', 'totalTurns', 'compactions', 'events', 'contextPercent', 'totalTokens', 'openNotes', 'closedNotes', 'archivedNotes', 'uptimeDays'] as const;
 export type LifecycleMetricKey = (typeof lifecycleMetricKeys)[number];
 
 export const metricLevels = ['ok', 'tidy', 'handoff'] as const;
@@ -145,6 +145,8 @@ export type MetricLevel = (typeof metricLevels)[number];
 export interface LifecycleMetrics {
   /** 主会话轮次（不含 maintenance / handoff 系统轮次，不含排队、取消）。 */
   rounds: number;
+  /** 总执行轮次（含定时任务 / 编排注入 / maintenance / handoff 等全部已执行轮次，独立计数不污染 rounds）。 */
+  totalTurns?: number;
   /** 成功完成的上下文压缩次数；一次压缩只算一个 completed 周期。 */
   compactions: number;
   /**
@@ -154,11 +156,33 @@ export interface LifecycleMetrics {
   events: number;
   /** 最近一次 ACP usage_update 的 used/size 百分比；size 是模型有效窗口，不是写死的默认值。 */
   contextPercent?: number;
+  /** 累计 Token 消耗总量（来自 turn_usage 汇总，跨压缩持续累计，识别「窗口已压缩但历史体量极大」的长会话）。 */
+  totalTokens?: number;
+  /** 累计费用（USD，来自 turn_usage 汇总，只读展示辅助字段）。 */
+  totalCostUsd?: number;
   openNotes: number;
   closedNotes: number;
   archivedNotes: number;
   uptimeDays: number;
   computedAt: string;
+}
+
+export type HandoffReminderChannel = 'lifecycle_notify' | 'lark_card';
+export type HandoffReminderStatus = 'claimed' | 'sent' | 'failed';
+
+export interface HandoffReminderRecord {
+  id: string;
+  handoffId: string;
+  channel: HandoffReminderChannel;
+  stateKey: string;
+  status: HandoffReminderStatus;
+  appId?: string;
+  chatId?: string;
+  messageId?: string;
+  cardId?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface MetricThreshold { tidy?: number; handoff?: number }
@@ -191,9 +215,11 @@ export const DEFAULT_LIFECYCLE_CONFIG: LifecycleConfig = {
   staleWaitingAfterHours: 24,
   thresholds: {
     rounds: { tidy: 200, handoff: 600 },
+    totalTurns: { tidy: 400, handoff: 1_000 },
     compactions: { tidy: 3, handoff: 6 },
     events: { tidy: 20_000, handoff: 60_000 },
     contextPercent: { tidy: 75, handoff: 90 },
+    totalTokens: { tidy: 200_000_000, handoff: 1_000_000_000 },
     openNotes: { tidy: 15 },
     closedNotes: { tidy: 40 },
     archivedNotes: { tidy: 500 },
@@ -203,9 +229,11 @@ export const DEFAULT_LIFECYCLE_CONFIG: LifecycleConfig = {
 
 export const metricLabel: Record<LifecycleMetricKey, string> = {
   rounds: '主会话轮次',
+  totalTurns: '总轮次（含系统）',
   compactions: '上下文压缩',
   events: '事件段数',
   contextPercent: '上下文用量',
+  totalTokens: '累计 Token',
   openNotes: '未关闭便签',
   closedNotes: '已完成便签',
   archivedNotes: '归档区便签',
@@ -327,7 +355,18 @@ export function applyLifecycleConfigPatch(config: LifecycleConfig, patch: Lifecy
   return next;
 }
 
-/** CLI `--set rounds.tidy=300` / `--set uptimeDays.handoff=off`。 */
+/** 解析阈值数字：支持千分位/下划线、% 百分号以及 k/m/b 数量级后缀（如 200m / 1b）。 */
+export function parseThresholdNumber(raw: string): number {
+  const cleaned = raw.trim().toLowerCase().replace(/[_,]/g, '').replace(/%$/, '');
+  const match = /^([+-]?\d+(?:\.\d+)?)\s*([kmb])?$/i.exec(cleaned);
+  if (!match) return Number.NaN;
+  const base = Number(match[1]);
+  const unit = match[2]?.toLowerCase();
+  const multiplier = unit === 'k' ? 1_000 : unit === 'm' ? 1_000_000 : unit === 'b' ? 1_000_000_000 : 1;
+  return base * multiplier;
+}
+
+/** CLI `--set rounds.tidy=300` / `--set totalTokens.handoff=1b` / `--set uptimeDays.handoff=off`。 */
 export function parseThresholdAssignments(values: string[]): Record<string, number | null> {
   const result: Record<string, number | null> = {};
   for (const raw of values) {
@@ -336,7 +375,7 @@ export function parseThresholdAssignments(values: string[]): Record<string, numb
     const key = raw.slice(0, separator).trim();
     const value = raw.slice(separator + 1).trim().toLowerCase();
     if (value === 'off' || value === 'none' || value === '') { result[key] = null; continue; }
-    const number = Number(value.replace(/[_,]/g, '').replace(/%$/, ''));
+    const number = parseThresholdNumber(value);
     if (!Number.isFinite(number)) throw new Error(`阈值必须是数字或 off，收到：${raw}`);
     result[key] = number;
   }
@@ -374,10 +413,18 @@ export function reasonsFor(metrics: LifecycleMetrics, config: LifecycleConfig, k
   });
 }
 
+export function formatCompactTokenCount(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return '0';
+  if (value < 1_000) return String(Math.round(value));
+  if (value < 1_000_000) return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}k`;
+  return `${(value / 1_000_000).toFixed(1)}m`;
+}
+
 export function formatMetricValue(metric: LifecycleMetricKey, value: number): string {
   if (metric === 'contextPercent') return `${Math.round(value)}%`;
   if (metric === 'uptimeDays') return `${Math.round(value * 10) / 10} 天`;
   if (metric === 'compactions') return `${Math.round(value)} 次`;
+  if (metric === 'totalTokens') return formatCompactTokenCount(value);
   return String(Math.round(value));
 }
 
@@ -405,9 +452,11 @@ export function computeAgeScore(metrics: LifecycleMetrics, config: LifecycleConf
   const eventCapLoad = eventCap !== undefined && eventCap > 0 && metrics.events >= eventCap ? metrics.events / eventCap : undefined;
   const loads = [
     ratio(metrics.rounds, config.thresholds.rounds.handoff),
+    ratio(metrics.totalTurns, config.thresholds.totalTurns.handoff),
     compactionRatio(metrics.compactions, config.thresholds.compactions.handoff),
     eventCapLoad,
-    ratio(metrics.contextPercent, config.thresholds.contextPercent.handoff)
+    ratio(metrics.contextPercent, config.thresholds.contextPercent.handoff),
+    ratio(metrics.totalTokens, config.thresholds.totalTokens.handoff)
   ].filter((value): value is number => value !== undefined);
   const load = loads.length ? Math.max(...loads) : 0;
   const time = ratio(metrics.uptimeDays, config.thresholds.uptimeDays.handoff) ?? 0;
@@ -766,6 +815,11 @@ export function countRounds(tasks: RoundTask[]): number {
   return tasks.filter(task => EXECUTED_STATUSES.has(task.status) && !SYSTEM_ROUND_ORIGINS.has(task.origin ?? '')).length;
 }
 
+/** 独立统计全部已执行轮次（含定时任务、督办注入、整理、交接与恢复轮次），不污染既有 rounds 语义。 */
+export function countTotalTurns(tasks: RoundTask[]): number {
+  return tasks.filter(task => EXECUTED_STATUSES.has(task.status)).length;
+}
+
 /** 最近一条有效的上下文用量（used=0 的反代噪声不算）。 */
 export function latestContextPercent(events: Array<{ type: string; data?: unknown }>): number | undefined {
   for (let index = events.length - 1; index >= 0; index--) {
@@ -963,7 +1017,7 @@ export function renderHandoffBriefing(pkg: HandoffPackage): string {
     `- 名字：${p.name} · 第 ${p.generation} 代 · 退休时是${stageCatLabel[p.lifeStage]} · 认领于 ${p.adoptedAt}`,
     `- 配置：Agent ${p.agentId ?? '默认'}${p.model ? ` · 模型 ${p.model}` : ''}${p.reasoningEffort ? ` · 思考深度 ${p.reasoningEffort}` : ''}${p.cwd ? ` · 目录 ${p.cwd}` : ''}`,
     `- 交接原因：${pkg.reason ?? (pkg.trigger === 'threshold' ? '主会话指标到了交接档' : '用户发起交接')}`,
-    `- 指标：轮次 ${pkg.metrics.rounds} · 事件 ${pkg.metrics.events}${pkg.metrics.contextPercent === undefined ? '' : ` · 上下文 ${Math.round(pkg.metrics.contextPercent)}%`} · 运行 ${Math.round(pkg.metrics.uptimeDays * 10) / 10} 天`
+    `- 指标：轮次 ${pkg.metrics.rounds}${pkg.metrics.totalTurns !== undefined && pkg.metrics.totalTurns !== pkg.metrics.rounds ? `（含系统总计 ${pkg.metrics.totalTurns}）` : ''} · 事件 ${pkg.metrics.events}${pkg.metrics.contextPercent === undefined ? '' : ` · 上下文 ${Math.round(pkg.metrics.contextPercent)}%`}${pkg.metrics.totalTokens ? ` · 累计 Token ${formatCompactTokenCount(pkg.metrics.totalTokens)}` : ''} · 运行 ${Math.round(pkg.metrics.uptimeDays * 10) / 10} 天`
   ];
   if (pkg.ancestors.length) lines.push(`- 更早的前任：${pkg.ancestors.map(item => `第 ${item.generation} 代${item.name}（${item.sessionId}）`).join('、')}`);
   if (pkg.letter) lines.push('', `【前任的整理摘要（${pkg.letter.createdAt}）】`, pkg.letter.summary);
@@ -1044,7 +1098,7 @@ export function buildMaintenancePrompt(input: MaintenancePromptInput): string {
     '- 不要调用 agent-dock maintenance run（不能自己再开整理）。',
     '',
     '【现状】',
-    `- 轮次 ${input.metrics.rounds} · 事件 ${input.metrics.events}${input.metrics.contextPercent === undefined ? '' : ` · 上下文 ${Math.round(input.metrics.contextPercent)}%`} · 未关闭便签 ${input.metrics.openNotes} · 已完成便签 ${input.metrics.closedNotes} · 归档区 ${input.metrics.archivedNotes} · 运行 ${Math.round(input.metrics.uptimeDays * 10) / 10} 天`,
+    `- 轮次 ${input.metrics.rounds}${input.metrics.totalTurns !== undefined && input.metrics.totalTurns !== input.metrics.rounds ? `（含系统总计 ${input.metrics.totalTurns}）` : ''} · 事件 ${input.metrics.events}${input.metrics.contextPercent === undefined ? '' : ` · 上下文 ${Math.round(input.metrics.contextPercent)}%`}${input.metrics.totalTokens ? ` · 累计 Token ${formatCompactTokenCount(input.metrics.totalTokens)}` : ''} · 未关闭便签 ${input.metrics.openNotes} · 已完成便签 ${input.metrics.closedNotes} · 归档区 ${input.metrics.archivedNotes} · 运行 ${Math.round(input.metrics.uptimeDays * 10) / 10} 天`,
     '',
     `【已关闭便签 · ${input.closedNotes.length}】`
   ];

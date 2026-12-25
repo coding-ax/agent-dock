@@ -9,7 +9,7 @@ import { greeting, pickKittenName } from './companion-model';
 import { KITTEN_TRANSITION_NAME, useAnchor } from './effects';
 import { DEFAULT_KITTEN_NAME, shouldRetryAssistantState, useCompanion } from './useCompanion';
 import { useCompanionStore } from './companion-store';
-import { StageChip } from './LifecycleBadges';
+import { HandoffFlag, StageChip } from './LifecycleBadges';
 import { bi, useBi } from '../i18n';
 
 const selectMainId = (state: AssistantState) => state.mainSessionId;
@@ -111,6 +111,7 @@ export function CompanionHeader({ agentId, agentName, agentSlot }: { agentId: st
             ? <StageChip lifecycle={info.lifecycle} role={L("主会话", "Main")} compact/>
             : <span className="rounded-full bg-zinc-100 px-1.5 text-[10.5px] font-medium leading-[17px] text-zinc-500">{L("主会话", "Main")}</span>}
         </span>
+        <HandoffFlag lifecycle={info.lifecycle} name={info.name} className="max-sm:hidden"/>
       </div>
       <div className="mt-0.5 flex min-w-0 items-center gap-1 text-[12px] leading-4 text-zinc-500 sm:gap-1.5">
         {agentSlot ?? <>

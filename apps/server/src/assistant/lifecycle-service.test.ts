@@ -531,17 +531,22 @@ describe('lifecycle config migration', () => {
     expect(config.thresholds.compactions).toEqual({ tidy: 3, handoff: 6 });
     expect(config.thresholds.events).toEqual({ tidy: 20_000, handoff: 60_000 });
     expect(config.thresholds.rounds).toEqual({ tidy: 200, handoff: 600 });
-    expect(store.getSetting('assistant.lifecycle.configVersion')).toBe('1');
+    expect(config.thresholds.totalTurns).toEqual({ tidy: 400, handoff: 1_000 });
+    expect(config.thresholds.totalTokens).toEqual({ tidy: 200_000_000, handoff: 1_000_000_000 });
+    expect(store.getSetting('assistant.lifecycle.configVersion')).toBe('2');
     // 规范化结果要落库，不能只靠读取时补默认值。
     const persisted = JSON.parse(store.getSetting('assistant.lifecycle.config')!);
     expect(persisted.thresholds.compactions).toEqual({ tidy: 3, handoff: 6 });
     expect(persisted.thresholds.events).toEqual({ tidy: 20_000, handoff: 60_000 });
+    expect(persisted.thresholds.totalTurns).toEqual({ tidy: 400, handoff: 1_000 });
+    expect(persisted.thresholds.totalTokens).toEqual({ tidy: 200_000_000, handoff: 1_000_000_000 });
 
-    // 版本标记之后不再干预：用户明确设置守卫值也会被保留。
-    h.lifecycle.updateConfig({ set: { 'events.tidy': 200_000, 'events.handoff': 300_000 } });
+    // 版本标记之后不再干预：用户明确设置守卫值或关闭新增阈值也会被保留。
+    h.lifecycle.updateConfig({ set: { 'events.tidy': 200_000, 'events.handoff': 300_000, 'totalTokens.handoff': null } });
     await h.service.initialize();
     expect(h.lifecycle.getConfig().thresholds.events).toEqual({ tidy: 200_000, handoff: 300_000 });
     expect(h.lifecycle.getConfig().thresholds.compactions).toEqual({ tidy: 3, handoff: 6 });
+    expect(h.lifecycle.getConfig().thresholds.totalTokens).toEqual({ tidy: 200_000_000 });
   });
 
   it('keeps intentional thresholds while filling missing compaction thresholds', async () => {

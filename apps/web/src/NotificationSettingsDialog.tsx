@@ -97,7 +97,7 @@ const WEBHOOK_PRESET_ORDER: WebhookPreset[] = [
 ];
 
 const SHELL_HOOK_ENV_VARS = [
-  { name: 'AGENTDOCK_NOTIFY_EVENT', get desc() { return bi("事件类型：completed / failed / waiting_approval / notify", "Event kind: completed / failed / waiting_approval / notify"); } },
+  { name: 'AGENTDOCK_NOTIFY_EVENT', get desc() { return bi("事件类型：completed / failed / waiting_approval / lifecycle_handoff / lifecycle_tidy / notify", "Event kind: completed / failed / waiting_approval / lifecycle_handoff / lifecycle_tidy / notify"); } },
   { name: 'AGENTDOCK_SESSION_ID', get desc() { return bi("触发通知的会话 ID", "Session ID that triggered the alert"); } },
   { name: 'AGENTDOCK_SESSION_TITLE', get desc() { return bi("会话标题（用于弹窗或消息抬头）", "Session title (used in notification headers)"); } },
   { name: 'AGENTDOCK_AGENT_ID', get desc() { return bi("执行的 Agent ID（如 claude / codex）", "Agent ID (e.g., claude / codex)"); } },
@@ -105,7 +105,8 @@ const SHELL_HOOK_ENV_VARS = [
   { name: 'AGENTDOCK_DURATION_MS', get desc() { return bi("本轮运行耗时（毫秒）", "Turn duration in milliseconds"); } },
   { name: 'AGENTDOCK_SUMMARY', get desc() { return bi("最终回答摘要（纯文本）", "Plain-text summary of final reply"); } },
   { name: 'AGENTDOCK_ERROR', get desc() { return bi("失败原因（仅失败时有值）", "Error message (present only on failure)"); } },
-  { name: 'AGENTDOCK_SESSION_URL', get desc() { return bi("会话直达链接（已配公网/Web 基址时有值）", "Direct session URL (when Web Base URL is configured)"); } }
+  { name: 'AGENTDOCK_SESSION_URL', get desc() { return bi("会话直达链接（已配公网/Web 基址时有值）", "Direct session URL (when Web Base URL is configured)"); } },
+  { name: 'AGENTDOCK_HANDOFF_ID', get desc() { return bi("主会话交接提议 ID（仅退休交接提醒有值）", "Main-session handover proposal ID (present on lifecycle_handoff)"); } }
 ] as const;
 
 function StatusPill({ tone, children }: { tone: 'emerald' | 'amber' | 'red' | 'zinc' | 'blue'; children: ReactNode }) {
@@ -893,7 +894,7 @@ export function NotificationSettingsDialog({
                           />
                         </div>
                       )}
-                      <div className={`grid gap-2.5 p-3.5 sm:grid-cols-3 sm:px-4 transition-opacity ${draft.enabled ? '' : 'opacity-50'}`}>
+                      <div className={`grid gap-2.5 p-3.5 sm:grid-cols-2 lg:grid-cols-3 sm:px-4 transition-opacity ${draft.enabled ? '' : 'opacity-50'}`}>
                         {[
                           {
                             key: 'completed' as const,
@@ -918,6 +919,22 @@ export function NotificationSettingsDialog({
                             desc: L("请求工具授权或小猫等你拍板", "Permission prompt or decision needed"),
                             dot: 'bg-orange-500',
                             onToggle: (v: boolean) => patchDraft(c => ({ ...c, events: { ...c.events, waitingApproval: v } }))
+                          },
+                          {
+                            key: 'lifecycleHandoff' as const,
+                            checked: draft.events.lifecycleHandoff !== false,
+                            title: L("主会话退休交接", "Main Session Handover"),
+                            desc: L("达到退休阈值时主动提醒交接（含飞书托管群卡片与桌面通知）", "Alerts via Lark handover card & desktop popup when main session hits retirement thresholds"),
+                            dot: 'bg-amber-500',
+                            onToggle: (v: boolean) => patchDraft(c => ({ ...c, events: { ...c.events, lifecycleHandoff: v } }))
+                          },
+                          {
+                            key: 'lifecycleTidy' as const,
+                            checked: draft.events.lifecycleTidy === true,
+                            title: L("自动整理轻提示", "Auto-Tidy Notice"),
+                            desc: L("自动整理记忆启动时轻提示（默认静默不打扰）", "Optional gentle notice when auto-tidy starts (muted by default)"),
+                            dot: 'bg-sky-500',
+                            onToggle: (v: boolean) => patchDraft(c => ({ ...c, events: { ...c.events, lifecycleTidy: v } }))
                           }
                         ].map(item => (
                           <button

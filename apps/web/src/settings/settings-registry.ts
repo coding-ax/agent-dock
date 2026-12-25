@@ -1478,7 +1478,7 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     category: 'notifications',
     section: 'notifications-rules',
     fieldAnchor: 'notifications-events',
-    keywords: ['触发事件', '完成提醒', '失败提醒', '等待审批', 'chufashijian', 'completed', 'failed', 'waitingApproval']
+    keywords: ['触发事件', '完成提醒', '失败提醒', '等待审批', '退休提醒', '交接提醒', '整理提示', 'chufashijian', 'completed', 'failed', 'waitingApproval', 'lifecycleHandoff', 'lifecycleTidy']
   },
   {
     id: 'notifications-away-only',

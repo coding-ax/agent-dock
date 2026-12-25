@@ -1342,9 +1342,22 @@ export type AssistantState = {
 /* ---------- 小猫的一生：老化、整理轮次、交接仪式（契约实现见 apps/server/src/assistant/lifecycle.ts） ---------- */
 export type LifeStage = 'kitten' | 'adult' | 'senior' | 'elder';
 export type LifecycleLevel = 'ok' | 'tidy' | 'handoff';
-export type LifecycleMetricKey = 'rounds' | 'compactions' | 'events' | 'contextPercent' | 'openNotes' | 'closedNotes' | 'archivedNotes' | 'uptimeDays';
+export type LifecycleMetricKey = 'rounds' | 'totalTurns' | 'compactions' | 'events' | 'contextPercent' | 'totalTokens' | 'openNotes' | 'closedNotes' | 'archivedNotes' | 'uptimeDays';
 export type LifecycleReason = { metric: LifecycleMetricKey; level: LifecycleLevel; value: number; threshold: number };
-export type LifecycleMetrics = { rounds: number; compactions: number; events: number; contextPercent?: number; openNotes: number; closedNotes: number; archivedNotes: number; uptimeDays: number; computedAt: string };
+export type LifecycleMetrics = {
+  rounds: number;
+  totalTurns?: number;
+  compactions: number;
+  events: number;
+  contextPercent?: number;
+  totalTokens?: number;
+  totalCostUsd?: number;
+  openNotes: number;
+  closedNotes: number;
+  archivedNotes: number;
+  uptimeDays: number;
+  computedAt: string;
+};
 export type LifecycleThreshold = { tidy?: number; handoff?: number };
 export type LifecycleConfig = {
   autoMaintenance: boolean;
@@ -1404,6 +1417,8 @@ export type MaintenanceRun = {
 export type AssistantLifecycleLight = {
   cat: { id: string; familyId: string; generation: number; name: string; lifeStage: LifeStage; peakAgeScore: number; rounds: number; adoptedAt: string; predecessor?: { name: string; generation: number; sessionId: string } } | null;
   level: LifecycleLevel;
+  metrics?: { rounds: number; totalTurns?: number; compactions: number; contextPercent?: number; totalTokens?: number; uptimeDays: number } | null;
+  reasons?: LifecycleReason[];
   handoff: HandoffSummary | null;
   lastHandoff: HandoffSummary | null;
   maintenance: { id: string; trigger: 'auto' | 'manual'; createdAt: string; reasons: LifecycleReason[] } | null;
@@ -1772,8 +1787,8 @@ export interface SessionHandoverResponse {
   kitten?: HandoverKitten | null;
 }
 
-export type NotificationEventKind = 'completed' | 'failed' | 'waiting_approval' | 'notify';
-export type NotificationRuleEventKind = 'completed' | 'failed' | 'waiting_approval';
+export type NotificationEventKind = 'completed' | 'failed' | 'waiting_approval' | 'notify' | 'lifecycle_handoff' | 'lifecycle_tidy';
+export type NotificationRuleEventKind = 'completed' | 'failed' | 'waiting_approval' | 'lifecycle_handoff' | 'lifecycle_tidy';
 export type ScheduledNotifyMode = 'all' | 'failed_only' | 'off';
 export type LarkNotifyTargetMode = 'auto_handover_then_fallback' | 'direct_user' | 'chat';
 export type WebhookPreset = 'generic' | 'lark_webhook' | 'dingtalk' | 'wecom' | 'bark' | 'ntfy' | 'slack' | 'discord';
@@ -1804,6 +1819,8 @@ export interface NotificationServerConfig {
     completed: boolean;
     failed: boolean;
     waitingApproval: boolean;
+    lifecycleHandoff?: boolean;
+    lifecycleTidy?: boolean;
   };
   antiSpam: {
     minDurationSec: number;
@@ -1864,6 +1881,7 @@ export interface NotificationStreamPayload {
   kind: NotificationEventKind;
   sessionId: string;
   taskId?: string;
+  handoffId?: string;
   agentId: string;
   sessionTitle: string;
   sessionSource?: string;
