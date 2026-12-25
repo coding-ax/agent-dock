@@ -37,7 +37,7 @@ import { AgentIcon } from './AgentIcon';
 import { KittenMark } from './BrandLogo';
 import { applyBalancedTableColumnWidths } from './context-menu/table-export';
 import { useBi, useLocale } from './i18n';
-import { MarkdownContent } from './MarkdownContent';
+import { MarkdownContent, resolveOrderedListDigitTier } from './MarkdownContent';
 import { formatSendTime } from './send-time';
 import {
   clampShareImageWidth,
@@ -319,6 +319,7 @@ export const ShareMarkdownBlocks = memo(function ShareMarkdownBlocks({
             <ListTag
               key={`${itemId}:list:${unit.blockIndex}`}
               start={unit.ordered && unit.start !== 1 ? unit.start : undefined}
+              data-ol-digits={unit.ordered ? resolveOrderedListDigitTier(unit.start, unit.items.length) : undefined}
               className={listClass}
             >
               {unit.items.map(listItem => {
