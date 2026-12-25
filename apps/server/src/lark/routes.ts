@@ -74,7 +74,7 @@ import {
 } from './config.js';
 import { reactionTriggerAuditSummary } from './reaction-trigger-config.js';
 import { handleLarkReactionTriggerCardAction, isLarkReactionTriggerCardAction } from './reaction-trigger-command.js';
-import { matchReactionTriggerEmoji } from '../lark-avatar/reaction-trigger.js';
+import { allConfiguredReactionEmojis, matchReactionTriggerEmoji } from '../lark-avatar/reaction-trigger.js';
 import { DEFAULT_POST_CALLBACK_CARD_PATCH_DELAY_MS, LarkLongConnectionListenerPool, LarkMessageCoordinator, larkHandoverChannel, parseLarkReactionEvent, type LarkListenerPool, type LarkMessageEvent, type LarkProjectContext, type LarkReactionEvent } from './listener.js';
 import { LarkProjectBindingService } from './project-binding.js';
 import type { ProjectSummaryService } from '../project-summary/service.js';
@@ -912,6 +912,35 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
           app.log,
           options.config ? async () => Boolean(await readLarkConfig(options.config, latestCurrent.appId)) : undefined
         );
+        // 严格沿用机器人高危门禁：开启门禁时按操作人校验高危白名单（默认 fail-closed）。
+        let reactionRiskPolicy: unknown;
+        let reactionSoftGateNote: string | undefined;
+        if (latestCurrent.gateEnabled === true) {
+          const cleanOp = event.operatorId?.trim() || '';
+          const hrUsers = latestCurrent.highRiskAllowedUsers ?? [];
+          const hrEmails = latestCurrent.highRiskAllowedEmails ?? [];
+          let highRiskAuthorized = Boolean(cleanOp && hrUsers.some(u => u.openId === cleanOp));
+          if (!highRiskAuthorized && cleanOp && !hrUsers.length && hrEmails.length > 0 && avatarService.getUserEmails) {
+            try {
+              const emails = await avatarService.getUserEmails(cleanOp);
+              highRiskAuthorized = emails.some(email => hrEmails.includes(email.trim().toLowerCase()));
+            } catch {
+              highRiskAuthorized = false;
+            }
+          }
+          const pattern = latestCurrent.highRiskPattern || defaultHighRiskPattern;
+          if (latestCurrent.hardGateEnabled) {
+            reactionRiskPolicy = {
+              enabled: true,
+              authorized: highRiskAuthorized,
+              pattern,
+              reason: '当前飞书操作人不在高危操作允许名单中'
+            };
+          }
+          if (latestCurrent.softGateEnabled && !highRiskAuthorized) {
+            reactionSoftGateNote = '当前操作人不在本机器人的高危操作白名单中：禁止执行删除、强推、生产变更等高风险操作；如需执行请先征得高权限成员确认。';
+          }
+        }
         await options.larkAvatar.handleReaction(event, port, {
           appId: latestCurrent.appId,
           botName: latestCurrent.name ?? latestCurrent.appId,
@@ -924,7 +953,9 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
             ...(latestCurrent.defaultAgentId ? { agentId: latestCurrent.defaultAgentId } : {}),
             ...(latestCurrent.workspace ? { workspace: latestCurrent.workspace } : {}),
             ...(latestCurrent.defaultModel ? { model: latestCurrent.defaultModel } : {}),
-            ...(latestCurrent.defaultReasoningEffort ? { reasoningEffort: latestCurrent.defaultReasoningEffort } : {})
+            ...(latestCurrent.defaultReasoningEffort ? { reasoningEffort: latestCurrent.defaultReasoningEffort } : {}),
+            ...(reactionRiskPolicy !== undefined ? { riskPolicy: reactionRiskPolicy } : {}),
+            ...(reactionSoftGateNote ? { softGateNote: reactionSoftGateNote } : {})
           },
           sourceMode: currentResolved.source === 'legacy_fallback' ? 'legacy' : 'bot',
           // reaction 与消息入口共用同一套机器人白名单；未授权时只落一条 ignored 账本，不派发。
@@ -1220,7 +1251,10 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         activeListening,
         reactionResponseEnabled,
         reactionTriggerEnabled: triggerCfg.enabled,
-        reactionTriggerEmojis: [...triggerCfg.emojis],
+        reactionTriggerEmojis: allConfiguredReactionEmojis({
+          emojis: triggerCfg.emojis,
+          ...(triggerCfg.emojiRules ? { emojiRules: triggerCfg.emojiRules } : {})
+        }),
         reactionTriggerRoute: triggerCfg.route,
         reactionReplyEnabled: triggerCfg.replyEnabled,
         reactionTriggerSource: resolved.source,

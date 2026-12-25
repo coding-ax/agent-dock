@@ -73,7 +73,7 @@ const fakeClient = () => {
   let handlers: LarkProtocolClientHandlers | undefined;
   const reacted: Array<{ messageId: string; type: string }> = [];
   const deletedReactions: Array<{ messageId: string; type: string }> = [];
-  const sent: Array<{ chatId: string; text: string }> = [];
+  const sent: Array<{ chatId: string; text: string; rootId?: string; quote?: boolean; parentId?: string; threadId?: string; markdown?: boolean; quoteFooter?: string }> = [];
   /** 模拟「reaction 事件先于 HTTP 响应到达」：react() 挂起直到 release。 */
   let gate: Promise<void> | undefined;
   let openGate: (() => void) | undefined;
@@ -169,7 +169,16 @@ const harness = (input: {
     if (input.withCredentials) store.saveCredentials(credentials);
   }
 
-  const started: Array<{ source?: string; sourceId?: string; systemPrompt?: string }> = [];
+  const started: Array<{
+    agentId?: string;
+    cwd?: string;
+    model?: string;
+    reasoningEffort?: string;
+    timeout?: number;
+    source?: string;
+    sourceId?: string;
+    systemPrompt?: string;
+  }> = [];
   const dispatched: Array<{ sessionId: string; prompt: string; agentPrompt?: string; origin?: string; clientMessageId?: string }> = [];
   const sessions: Array<{ id: string; source?: string; sourceId?: string }> = [];
   let sequence = 0;
@@ -1399,5 +1408,222 @@ describe('Lark avatar multi-bot binding, direction & arbitration (#102/#103)', (
       port({ getMessage: vi.fn(async () => ({ ...message, messageId: 'om_echo_del' })) })
     )).resolves.toMatchObject({ ok: true, action: 'trigger' });
     expect(mainDispatches).toHaveLength(1);
+  });
+});
+
+describe('Lark avatar per-command exclusive reaction emoji routing', () => {
+  it('routes an emoji bound to an enabled /command Tab directly with full independent config, #188 rich text, signature & replyForwardMode', async () => {
+    const { service, runtime, started, dispatched, client, store } = harness({
+      withCredentials: true,
+      config: {
+        reactionTriggerEnabled: false,
+        reactionTriggerEmoji: '',
+        reactionTriggerEmojis: [],
+        wakeCommandsVersion: 2,
+        wakeCommands: [
+          {
+            id: 'prefix-review',
+            kind: 'prefix',
+            token: '/review',
+            label: '代码评审',
+            enabled: true,
+            reactionEmojis: ['Fire'],
+            promptTemplate: '请作为资深架构师评审以下内容：\n{{content}}',
+            agentId: 'claude',
+            model: 'claude-sonnet-4-6',
+            reasoningEffort: 'high',
+            workspace: '/tmp/review-ws',
+            agentTimeoutSeconds: 1800,
+            contextMessages: 4,
+            contextScope: 'anchor',
+            messageRoute: 'avatar',
+            sessionScope: 'message',
+            replyMode: 'quote',
+            replyInTopic: false,
+            replyForwardMode: 'final_only',
+            replySignature: '—— Review 助手'
+          },
+          {
+            id: 'prefix-silent',
+            kind: 'prefix',
+            token: '/silent',
+            enabled: true,
+            reactionEmojis: ['GLANCE'],
+            agentId: 'codex',
+            workspace: '/tmp/silent-ws',
+            messageRoute: 'avatar',
+            replyForwardMode: 'none'
+          },
+          {
+            id: 'prefix-disabled',
+            kind: 'prefix',
+            token: '/disabled',
+            enabled: false,
+            reactionEmojis: ['PARTY']
+          }
+        ]
+      }
+    });
+
+    const listeners = new Map<string, (event: { type: string; data: unknown }) => void>();
+    runtime.subscribe = (sessionId, next) => {
+      listeners.set(sessionId, next);
+      return () => { listeners.delete(sessionId); };
+    };
+    service.start();
+
+    const webTargetMsg = { ...message, messageId: '7400000001', webChatId: '7654321' };
+    const listContext = vi.fn(async () => [webTargetMsg]);
+    const replyText = vi.fn(async () => ({ messageId: 'om_port_reply' }));
+    const eventPort = port({
+      getMessage: vi.fn(async () => webTargetMsg),
+      listContext,
+      replyText
+    });
+
+    // 1. 即使机器人侧 botSettings.enabled=false，命中分身 /review 专属表情 Fire 也能直接路由到 /review！
+    const resReview = await service.handleReaction(
+      { messageId: '7400000001', emojiType: '🔥', operatorId: 'ou_me', operatorType: 'user', actionTime: '3001' },
+      eventPort,
+      {
+        appId: 'cli_bot_a',
+        botName: '小A',
+        botSettings: {
+          enabled: false,
+          emojis: [],
+          route: 'main',
+          ignoreBots: true
+        },
+        sourceMode: 'bot'
+      }
+    );
+    expect(resReview).toMatchObject({ ok: true, action: 'trigger', sessionId: 'ses_1' });
+    // 完全复用 /review 指令的独立配置
+    expect(started[0]).toMatchObject({
+      agentId: 'claude',
+      cwd: '/tmp/review-ws',
+      model: 'claude-sonnet-4-6',
+      reasoningEffort: 'high'
+    });
+    expect(started[0]?.sourceId).toContain(':msg:7400000001#');
+    expect(listContext).toHaveBeenCalledWith(expect.objectContaining({ limit: 4 }));
+    expect(dispatched[0]?.prompt).toContain('代码评审');
+    expect(dispatched[0]?.agentPrompt).toContain('/review');
+    expect(dispatched[0]?.agentPrompt).toContain('请作为资深架构师评审以下内容：\n把发布说明整理一下');
+
+    // 验证 replyForwardMode=final_only 跳过中间文本，仅把最终文本通过 Web 客户端以 #188 富文本 + 署名 + 引用回复发回飞书
+    const listener = listeners.get('ses_1');
+    listener?.({ type: 'task', data: { task: { id: 'task_1', status: 'completed', finalText: '评审结论：**通过**' } } });
+    await vi.waitFor(() => expect(client.sent).toHaveLength(1));
+    expect(client.sent[0]).toMatchObject({
+      chatId: '7654321',
+      text: '评审结论：**通过**',
+      rootId: '7400000001',
+      quote: true,
+      markdown: true,
+      quoteFooter: '—— Review 助手'
+    });
+    expect(replyText).not.toHaveBeenCalled();
+
+    // 2. 跨表情幂等去重：同一用户对同一条消息再贴另一个分身指令表情 GLANCE -> 拦截为 duplicate
+    const dup = await service.handleReaction(
+      { messageId: '7400000001', emojiType: 'GLANCE', operatorId: 'ou_me', operatorType: 'user', actionTime: '3002' },
+      eventPort
+    );
+    expect(dup).toMatchObject({ ok: false, action: 'ignore', reason: 'duplicate' });
+    expect(dispatched).toHaveLength(1);
+
+    // 3. 另一条消息贴 GLANCE -> 命中 /silent（replyForwardMode='none'），正常派发但绝不回发飞书
+    const resSilent = await service.handleReaction(
+      { messageId: 'om_silent_msg', emojiType: 'GLANCE', operatorId: 'ou_me', operatorType: 'user', actionTime: '3003' },
+      port({
+        getMessage: vi.fn(async () => ({ ...message, messageId: 'om_silent_msg' })),
+        listContext: vi.fn(async () => [{ ...message, messageId: 'om_silent_msg' }]),
+        replyText
+      })
+    );
+    expect(resSilent).toMatchObject({ ok: true, action: 'trigger', sessionId: 'ses_2' });
+    expect(started[1]).toMatchObject({ agentId: 'codex', cwd: '/tmp/silent-ws' });
+    listeners.get('ses_2')?.({ type: 'task', data: { task: { id: 'task_2', status: 'completed', finalText: '静默处理完成' } } });
+    await new Promise(resolve => setTimeout(resolve, 15));
+    expect(client.sent).toHaveLength(1);
+    expect(replyText).not.toHaveBeenCalled();
+
+    // 4. 已禁用指令的专属表情 PARTY 不触发指令
+    const resDisabled = await service.handleReaction(
+      { messageId: 'om_disabled_msg', emojiType: 'PARTY', operatorId: 'ou_me', operatorType: 'user', actionTime: '3004' },
+      port({ getMessage: vi.fn(async () => ({ ...message, messageId: 'om_disabled_msg' })) })
+    );
+    expect(resDisabled).toMatchObject({ ok: false, action: 'ignore', reason: 'disabled' });
+    expect(store.listReactionTriggers().some(r => r.messageId === '7400000001' && r.state === 'dispatched')).toBe(true);
+  });
+
+  it('routes wake command with messageRoute=main to mainSession, falls back to port.replyText when Web client is offline, and rejects conflicting saveConfig', async () => {
+    const { service, mainDispatches, runtime } = harness({
+      mainSessionId: 'ses_main',
+      config: {
+        reactionTriggerEnabled: true,
+        reactionTriggerEmoji: 'OK',
+        reactionTriggerEmojis: ['OK'],
+        reactionTriggerRoute: 'independent',
+        wakeCommandsVersion: 2,
+        wakeCommands: [
+          {
+            id: 'prefix-main',
+            kind: 'prefix',
+            token: '/main-check',
+            label: '主线核查',
+            enabled: true,
+            reactionEmojis: ['HEART'],
+            messageRoute: 'main',
+            replyForwardMode: 'final_only',
+            replyMode: 'thread',
+            replySignature: '—— 主线分身'
+          }
+        ]
+      }
+    });
+    let mainListener: ((event: { type: string; data: unknown }) => void) | undefined;
+    runtime.subscribe = (_id, next) => { mainListener = next; return () => { mainListener = undefined; }; };
+
+    const replyText = vi.fn(async () => ({ messageId: 'om_port_fallback' }));
+    const res = await service.handleReaction(
+      { messageId: 'om_main_cmd', emojiType: '❤️', operatorId: 'ou_me', operatorType: 'user', actionTime: '4001' },
+      port({
+        getMessage: vi.fn(async () => ({ ...message, messageId: 'om_main_cmd' })),
+        listContext: vi.fn(async () => [{ ...message, messageId: 'om_main_cmd' }]),
+        replyText
+      })
+    );
+    expect(res).toMatchObject({ ok: true, action: 'trigger', sessionId: 'ses_main' });
+    expect(mainDispatches).toHaveLength(1);
+    expect(mainDispatches[0]?.agentPrompt).toContain('/main-check');
+
+    // Web 客户端离线时回退到 OpenAPI port.replyText，保留署名与话题模式
+    mainListener?.({ type: 'task', data: { task: { id: 'task_main_1', status: 'completed', finalText: '核查通过' } } });
+    await vi.waitFor(() => expect(replyText).toHaveBeenCalledTimes(1));
+    expect(replyText).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_main_cmd',
+      text: '核查通过\n\n—— 主线分身',
+      replyInThread: true
+    }));
+
+    // 未命中专属指令表情的 OK 无缝回落通用表情触发逻辑（independent）
+    const fallbackRes = await service.handleReaction(
+      { messageId: 'om_fallback_ok', emojiType: 'OK', operatorId: 'ou_me', operatorType: 'user', actionTime: '4002' },
+      port({
+        getMessage: vi.fn(async () => ({ ...message, messageId: 'om_fallback_ok' })),
+        listContext: vi.fn(async () => [{ ...message, messageId: 'om_fallback_ok' }])
+      })
+    );
+    expect(fallbackRes).toMatchObject({ ok: true, action: 'trigger', sessionId: 'ses_1' });
+
+    // saveConfig 拒绝同分身两个指令绑定同一专属表情
+    await expect(service.saveConfig({
+      wakeCommands: [
+        { id: 'prefix-a', kind: 'prefix', token: '/a', enabled: true, reactionEmojis: ['Fire'] },
+        { id: 'prefix-b', kind: 'prefix', token: '/b', enabled: true, reactionEmojis: ['🔥'] }
+      ]
+    })).rejects.toThrow(/Fire.*不能重复绑定/);
   });
 });

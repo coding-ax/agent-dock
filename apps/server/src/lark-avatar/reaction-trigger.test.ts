@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { larkReactionEmojiOptions } from '@agent-dock/agent-dock-shared';
 import {
+  allConfiguredReactionEmojis,
   buildReactionPrompt,
   configuredReactionEmojis,
   evaluateReactionMessageTarget,
@@ -10,6 +11,7 @@ import {
   isMessageFromBot,
   isReactionTriggerId,
   legacyReactionTriggerKey,
+  matchReactionEmojiRule,
   matchReactionTriggerEmoji,
   normalizeReactionEmoji,
   reactionSessionSourceId,
@@ -277,5 +279,139 @@ describe('reactionSessionSourceId (#104)', () => {
 
     expect(reactionSessionSourceId(mainStreamMsg, 'message')).toBe('lark-reaction:oc_group_1:om_1');
     expect(reactionSessionSourceId(realThreadMsg, 'message')).toBe('lark-reaction:oc_group_1:omt_topic_1');
+  });
+});
+
+describe('per-emoji command rules & prompt assembly', () => {
+  const baseMessage = {
+    messageId: 'om_rule_1',
+    chatId: 'oc_1',
+    chatName: '研发群',
+    chatType: 'group',
+    senderId: 'ou_alice',
+    senderName: '张三',
+    content: 'PR #42 改动了支付重试逻辑，帮忙看看',
+    messageType: 'text',
+    createTime: '1700000000000'
+  };
+
+  it('prioritizes enabled emojiRules over fallback emojis, applies rule route overrides, and ignores disabled rules', () => {
+    const ruleSettings = {
+      enabled: true,
+      emojis: ['OK', 'Fire'],
+      emojiRules: [
+        {
+          id: 'rule-review',
+          enabled: true,
+          label: '代码评审',
+          emojis: ['Fire'],
+          command: '/review',
+          prompt: '重点关注并发与幂等性',
+          route: 'independent' as const,
+          replyEnabled: true,
+          replyMode: 'thread' as const
+        },
+        {
+          id: 'rule-disabled',
+          enabled: false,
+          label: '暂停规则',
+          emojis: ['DONE'],
+          command: '/done'
+        }
+      ],
+      route: 'main' as const,
+      ignoreBots: true
+    };
+
+    expect(allConfiguredReactionEmojis(ruleSettings)).toEqual(['Fire', 'OK']);
+    expect(matchReactionEmojiRule('🔥', ruleSettings.emojiRules)).toEqual({
+      rule: ruleSettings.emojiRules[0],
+      emoji: 'Fire'
+    });
+    expect(matchReactionEmojiRule('DONE', ruleSettings.emojiRules)).toBeUndefined();
+
+    // Hit enabled rule -> matchedRule present & rule route overrides default main -> independent
+    const ruleDecision = evaluateReactionTrigger({
+      settings: ruleSettings,
+      event: { ...event, emojiType: '🔥' }
+    });
+    expect(ruleDecision).toMatchObject({
+      action: 'trigger',
+      emoji: 'Fire',
+      route: 'independent',
+      matchedRule: { id: 'rule-review', command: '/review' }
+    });
+
+    // Fallback emoji -> triggers without matchedRule, uses default route
+    const fallbackDecision = evaluateReactionTrigger({
+      settings: ruleSettings,
+      event: { ...event, emojiType: 'OK' }
+    });
+    expect(fallbackDecision).toMatchObject({
+      action: 'trigger',
+      emoji: 'OK',
+      route: 'main'
+    });
+    if (fallbackDecision.action === 'trigger') {
+      expect(fallbackDecision.matchedRule).toBeUndefined();
+    }
+
+    // Disabled rule emoji not in fallback -> emoji_mismatch
+    expect(evaluateReactionTrigger({
+      settings: ruleSettings,
+      event: { ...event, emojiType: 'DONE' }
+    })).toMatchObject({ action: 'ignore', reason: 'emoji_mismatch' });
+
+    // Works even when fallback emojis is empty as long as an enabled emojiRule exists
+    const rulesOnlyDecision = evaluateReactionTrigger({
+      settings: { ...ruleSettings, emojis: [] },
+      event: { ...event, emojiType: 'Fire' }
+    });
+    expect(rulesOnlyDecision).toMatchObject({
+      action: 'trigger',
+      emoji: 'Fire',
+      route: 'independent',
+      matchedRule: { id: 'rule-review' }
+    });
+  });
+
+  it('renders matchedRule command/prompt, wakeCommand promptTemplate/replyForwardMode, and softGateNote into buildReactionPrompt', () => {
+    const botRulePrompt = buildReactionPrompt({
+      emoji: 'Fire',
+      route: 'independent',
+      target: baseMessage,
+      context: [baseMessage],
+      replyToLark: true,
+      matchedRule: {
+        id: 'rule-review',
+        enabled: true,
+        label: '代码评审',
+        emojis: ['Fire'],
+        command: '/review',
+        prompt: '重点关注并发与幂等性'
+      },
+      softGateNote: '【高危拦截提醒】禁止执行 rm -rf'
+    });
+    expect(botRulePrompt).toContain('/review');
+    expect(botRulePrompt).toContain('重点关注并发与幂等性');
+    expect(botRulePrompt).toContain('【高危拦截提醒】禁止执行 rm -rf');
+    expect(botRulePrompt).toContain('由系统自动回复到目标消息下');
+
+    const wakePrompt = buildReactionPrompt({
+      emoji: 'GLANCE',
+      route: 'independent',
+      target: baseMessage,
+      context: [baseMessage],
+      wakeCommand: {
+        token: '/summary',
+        label: '要点总结',
+        promptTemplate: '提炼3条核心风险：\n{{content}}',
+        replyForwardMode: 'none'
+      }
+    });
+    expect(wakePrompt).toContain('/summary');
+    expect(wakePrompt).toContain('要点总结');
+    expect(wakePrompt).toContain('提炼3条核心风险：\nPR #42 改动了支付重试逻辑，帮忙看看');
+    expect(wakePrompt).toContain('不在飞书回复');
   });
 });

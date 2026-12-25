@@ -1124,7 +1124,18 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     category: 'lark',
     subTab: 'reaction-trigger',
     fieldAnchor: 'reaction-trigger-enabled',
-    keywords: ['表情', '表情触发', '贴表情', 'reaction', 'ok表情', '点赞触发', '派活', 'biaoqing', 'biaoqingchufa', 'tiebiaoqing', 'bq', 'bqcf', 'emoji', 'reactionTriggerEnabled', 'reactionTriggerEmoji', 'reactionTriggerEmojis', 'reactionTrigger', 'trigger', '飞书机器人表情', '/reaction']
+    keywords: ['表情', '表情触发', '表情指令', '表情映射', '按表情触发', '贴表情', 'reaction', 'ok表情', '点赞触发', '派活', 'biaoqing', 'biaoqingchufa', 'biaoqingzhiling', 'biaoqingyingshe', 'tiebiaoqing', 'bq', 'bqcf', 'emoji', 'emoji command', 'emoji mapping', 'emojiRules', 'reactionTriggerEnabled', 'reactionTriggerEmoji', 'reactionTriggerEmojis', 'reactionTrigger', 'trigger', '飞书机器人表情', '/reaction']
+  },
+  {
+    id: 'lark-reaction-emoji-rules',
+    kind: 'field',
+    titleBi: ['按表情分别触发不同 /指令或提示词（表情映射规则）', 'Per-Emoji Command & Prompt Mapping Rules'],
+    descriptionBi: ['为不同飞书表情分别绑定互斥的 /指令、专属提示词及独立路由与回复方式，未命中时回落通用表情', 'Map different Lark emojis to distinct /commands, prompts, and optional per-rule routes/replies with fallback emojis'],
+    breadcrumbBi: ['飞书机器人 › 表情触发 › 按表情映射', 'Lark Bots › Emoji Trigger › Per-Emoji Rules'],
+    category: 'lark',
+    subTab: 'reaction-trigger',
+    fieldAnchor: 'reaction-trigger-emoji-rules',
+    keywords: ['表情指令', '表情映射', '按表情映射', '不同表情不同指令', '专属表情', 'emoji command', 'emoji mapping', 'per-emoji', 'emojiRules', 'commandMappings', 'biaoqingzhiling', 'biaoqingyingshe', 'anbiaoqing']
   },
   {
     id: 'lark-reaction-reply',
@@ -1241,7 +1252,18 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     category: 'lark-avatar',
     subTab: 'settings',
     fieldAnchor: 'avatar-wake-commands',
-    keywords: ['唤醒规则', '唤醒指令', '分指令', '按指令', '指令tab', '/ai', '/ask', '@我', '@自己', 'huanxingguize', 'huanxingzhiling', 'fenzhiling', 'wakeCommands', 'wake command', 'wake rules', 'trigger tabs', 'mention']
+    keywords: ['唤醒规则', '唤醒指令', '分指令', '按指令', '指令tab', '表情指令', '专属触发表情', '表情映射', '/ai', '/ask', '@我', '@自己', 'huanxingguize', 'huanxingzhiling', 'fenzhiling', 'biaoqingzhiling', 'wakeCommands', 'wake command', 'wake rules', 'trigger tabs', 'mention', 'reactionEmojis', 'emoji command']
+  },
+  {
+    id: 'avatar-wake-reaction-emojis',
+    kind: 'field',
+    titleBi: ['飞书分身 /指令专属触发表情与提示词模板', 'Lark Avatar Wake Command Exclusive Trigger Emojis'],
+    descriptionBi: ['为每个 AI 飞书分身唤醒规则 Tab 绑定互斥的专属飞书触发表情与提示词模板，贴表情直接复用该规则模型与回复配置', 'Bind exclusive Lark trigger emojis and optional prompt templates per Avatar wake rule tab'],
+    breadcrumbBi: ['AI 飞书分身 › 设置 › 唤醒规则 › 专属触发表情', 'Lark Avatar › Settings › Wake Rules › Trigger Emojis'],
+    category: 'lark-avatar',
+    subTab: 'settings',
+    fieldAnchor: 'avatar-wake-reaction-emojis',
+    keywords: ['表情指令', '专属触发表情', '分身表情', '表情映射', '提示词模板', 'emoji command', 'emoji mapping', 'reactionEmojis', 'promptTemplate', 'biaoqingzhiling', 'zhuanshuchufabiaoqing', 'fenshenbiaoqing']
   },
   {
     id: 'avatar-listening-scope',

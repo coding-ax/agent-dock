@@ -1,18 +1,30 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Switch } from 'antd';
-import { formatLarkListeningDisabledCopy } from '@agent-dock/agent-dock-shared';
+import {
+  MAX_LARK_REACTION_EMOJI_RULES,
+  MAX_LARK_REACTION_EMOJI_RULE_COMMAND_LENGTH,
+  MAX_LARK_REACTION_EMOJI_RULE_LABEL_LENGTH,
+  MAX_LARK_REACTION_EMOJI_RULE_PROMPT_LENGTH,
+  buildOccupiedReactionEmojiMap,
+  detectExclusiveReactionEmojiConflicts,
+  formatLarkListeningDisabledCopy
+} from '@agent-dock/agent-dock-shared';
 import {
   Bot,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Copy,
+  Plus,
   Radio,
   SlidersHorizontal,
   Sparkles,
-  Terminal
+  Terminal,
+  Trash2
 } from 'lucide-react';
 import { BotAvatar } from './AgentIcon';
+import { HoverTooltip } from './HoverTooltip';
 import {
   api,
   type LarkAvatarConfigRecord,
@@ -21,6 +33,7 @@ import {
   type LarkAvatarReactionSessionScope,
   type LarkAvatarReactionTargetScope,
   type LarkBotConfig,
+  type LarkBotReactionEmojiRule,
   type LarkBotReactionTriggerConfig,
   type LarkBotReactionTriggerConfigInput,
   type LarkConfig
@@ -42,11 +55,20 @@ import {
   normalizeLarkAvatarReactionTargetScope
 } from './lark-avatar-config-form';
 import { reactionEmojiListPayload } from './lark-avatar-emoji';
-import { DEFAULT_LARK_BOT_REACTION_TRIGGER, resolveBotReactionTriggerConfig } from './lark-config-form';
-import { ReactionTriggerEmojiCard } from './ReactionEmojiPicker';
+import {
+  DEFAULT_LARK_BOT_REACTION_TRIGGER,
+  createLarkBotReactionEmojiRule,
+  formatLarkBotReactionEmojiRuleLabel,
+  normalizeLarkBotReactionEmojiRulesForm,
+  resolveBotReactionTriggerConfig,
+  validateLarkBotReactionEmojiRules
+} from './lark-config-form';
+import { ReactionEmojiPicker, ReactionTriggerEmojiCard } from './ReactionEmojiPicker';
 import { useSettingsDeepLink, useSettingsDirtyGuard } from './settings/settings-context';
 import { focusInvalidField } from './settings/form-validation';
 import {
+  InlineFieldError,
+  RequiredMark,
   SettingsCard,
   SettingsDisclosureSection,
   SettingsEmptyOrErrorCard,
@@ -97,6 +119,7 @@ export interface LarkReactionTriggerPanelProps {
 interface ReactionFormSnapshot {
   enabled: boolean;
   emojisKey: string;
+  emojiRulesKey: string;
   route: LarkAvatarReactionRoute;
   replyEnabled: boolean;
   replyMode: 'reply' | 'thread';
@@ -111,6 +134,7 @@ interface ReactionFormSnapshot {
 export function buildLarkBotReactionTriggerPayload(input: {
   enabled: boolean;
   emojis: readonly string[];
+  emojiRules?: readonly LarkBotReactionEmojiRule[];
   route: LarkAvatarReactionRoute;
   replyEnabled: boolean;
   replyMode: 'reply' | 'thread';
@@ -121,9 +145,23 @@ export function buildLarkBotReactionTriggerPayload(input: {
   sessionScope: LarkAvatarReactionSessionScope;
 }): LarkBotReactionTriggerConfigInput {
   const { reactionTriggerEmojis } = reactionEmojiListPayload(input.emojis);
+  const emojiRulesPayload = input.emojiRules !== undefined
+    ? input.emojiRules.map(rule => ({
+        id: rule.id,
+        enabled: rule.enabled !== false,
+        ...(rule.label?.trim() ? { label: rule.label.trim() } : {}),
+        emojis: reactionEmojiListPayload(rule.emojis).reactionTriggerEmojis,
+        ...(rule.command?.trim() ? { command: rule.command.trim() } : {}),
+        ...(rule.prompt?.trim() ? { prompt: rule.prompt.trim() } : {}),
+        ...(rule.route !== undefined ? { route: rule.route } : {}),
+        ...(rule.replyEnabled !== undefined ? { replyEnabled: rule.replyEnabled } : {}),
+        ...(rule.replyMode !== undefined ? { replyMode: rule.replyMode } : {})
+      }))
+    : undefined;
   return {
     enabled: input.enabled,
     emojis: reactionTriggerEmojis,
+    ...(emojiRulesPayload !== undefined ? { emojiRules: emojiRulesPayload } : {}),
     route: input.route,
     replyEnabled: input.replyEnabled,
     replyMode: input.replyMode,
@@ -169,6 +207,7 @@ export function buildLarkReactionTriggerSavePayload(input: {
 const DEFAULT_SNAPSHOT: ReactionFormSnapshot = {
   enabled: DEFAULT_LARK_BOT_REACTION_TRIGGER.enabled,
   emojisKey: '',
+  emojiRulesKey: '[]',
   route: DEFAULT_LARK_BOT_REACTION_TRIGGER.route,
   replyEnabled: DEFAULT_LARK_BOT_REACTION_TRIGGER.replyEnabled,
   replyMode: DEFAULT_LARK_BOT_REACTION_TRIGGER.replyMode,
@@ -205,7 +244,9 @@ export function selectDefaultReactionTriggerBotAppId(
   }));
   const enabledBot = resolved.find(item => item.cfg.enabled);
   if (enabledBot) return enabledBot.bot.appId;
-  const nonEmptyEmojiBot = resolved.find(item => item.cfg.emojis.length > 0);
+  const nonEmptyEmojiBot = resolved.find(
+    item => item.cfg.emojis.length > 0 || (item.cfg.emojiRules?.length ?? 0) > 0
+  );
   if (nonEmptyEmojiBot) return nonEmptyEmojiBot.bot.appId;
   const configuredBot = resolved.find(item => item.bot.reactionTriggerConfigured === true);
   if (configuredBot) return configuredBot.bot.appId;
@@ -286,6 +327,11 @@ export function LarkReactionTriggerPanel({
 
   const [enabled, setEnabled] = useState(() => effectiveBotTrigger.enabled);
   const [emojis, setEmojis] = useState<string[]>(() => effectiveBotTrigger.emojis);
+  const [emojiRules, setEmojiRules] = useState<LarkBotReactionEmojiRule[]>(() =>
+    normalizeLarkBotReactionEmojiRulesForm(effectiveBotTrigger.emojiRules)
+  );
+  const [expandedDeliveryRuleIds, setExpandedDeliveryRuleIds] = useState<Record<string, boolean>>({});
+  const [showRuleValidation, setShowRuleValidation] = useState(false);
   const [route, setRoute] = useState<LarkAvatarReactionRoute>(() => effectiveBotTrigger.route);
   const [replyEnabled, setReplyEnabled] = useState(() => effectiveBotTrigger.replyEnabled);
   const [replyMode, setReplyMode] = useState<'reply' | 'thread'>(() => effectiveBotTrigger.replyMode);
@@ -305,9 +351,13 @@ export function LarkReactionTriggerPanel({
 
   const hydrateFromTrigger = useCallback(
     (cfg: LarkBotReactionTriggerConfig | undefined) => {
+      setShowRuleValidation(false);
+      setEmojiValidationError(undefined);
+      setExpandedDeliveryRuleIds({});
       if (!cfg) {
         setEnabled(DEFAULT_SNAPSHOT.enabled);
         setEmojis([]);
+        setEmojiRules([]);
         setRoute(DEFAULT_SNAPSHOT.route);
         setReplyEnabled(DEFAULT_SNAPSHOT.replyEnabled);
         setReplyMode(DEFAULT_SNAPSHOT.replyMode);
@@ -325,9 +375,11 @@ export function LarkReactionTriggerPanel({
       const nextMultiBotMode = normalizeLarkAvatarReactionMultiBotMode(cfg.multiBotMode);
       const nextSessionScope = normalizeLarkAvatarReactionSessionScope(cfg.sessionScope);
       const nextEmojis = [...cfg.emojis];
+      const nextRules = normalizeLarkBotReactionEmojiRulesForm(cfg.emojiRules);
 
       setEnabled(cfg.enabled);
       setEmojis(nextEmojis);
+      setEmojiRules(nextRules);
       setRoute(nextRoute);
       setReplyEnabled(cfg.replyEnabled);
       setReplyMode(nextReplyMode);
@@ -340,6 +392,7 @@ export function LarkReactionTriggerPanel({
         serializeForm({
           enabled: cfg.enabled,
           emojisKey: nextEmojis.join(','),
+          emojiRulesKey: JSON.stringify(nextRules),
           route: nextRoute,
           replyEnabled: cfg.replyEnabled,
           replyMode: nextReplyMode,
@@ -359,6 +412,7 @@ export function LarkReactionTriggerPanel({
       serializeForm({
         enabled,
         emojisKey: emojis.join(','),
+        emojiRulesKey: JSON.stringify(emojiRules),
         route,
         replyEnabled,
         replyMode,
@@ -368,7 +422,7 @@ export function LarkReactionTriggerPanel({
         multiBotMode,
         sessionScope
       }),
-    [serializeForm, enabled, emojis, route, replyEnabled, replyMode, ignoreBots, targetScope, directed, multiBotMode, sessionScope]
+    [serializeForm, enabled, emojis, emojiRules, route, replyEnabled, replyMode, ignoreBots, targetScope, directed, multiBotMode, sessionScope]
   );
 
   const dirty = baselineSnapshot !== null && currentSnapshot !== baselineSnapshot;
@@ -420,6 +474,7 @@ export function LarkReactionTriggerPanel({
       buildLarkBotReactionTriggerPayload({
         enabled,
         emojis,
+        emojiRules,
         route,
         replyEnabled,
         replyMode,
@@ -429,8 +484,93 @@ export function LarkReactionTriggerPanel({
         multiBotMode,
         sessionScope
       }),
-    [enabled, emojis, route, replyEnabled, replyMode, ignoreBots, targetScope, directed, multiBotMode, sessionScope]
+    [enabled, emojis, emojiRules, route, replyEnabled, replyMode, ignoreBots, targetScope, directed, multiBotMode, sessionScope]
   );
+
+  const ruleValidation = useMemo(
+    () => validateLarkBotReactionEmojiRules(emojiRules, locale),
+    [emojiRules, locale]
+  );
+
+  const conflictRuleIds = useMemo(() => {
+    const { conflicts } = detectExclusiveReactionEmojiConflicts(
+      emojiRules.map((rule, index) => ({
+        id: rule.id,
+        label: formatLarkBotReactionEmojiRuleLabel(rule, index, locale),
+        emojis: rule.emojis
+      }))
+    );
+    const ids = new Set<string>();
+    for (const conflict of conflicts) {
+      ids.add(conflict.ownerId);
+      ids.add(conflict.otherId);
+    }
+    return ids;
+  }, [emojiRules, locale]);
+
+  const enabledRuleEmojiCount = useMemo(
+    () => emojiRules.filter(rule => rule.enabled !== false && rule.emojis.length > 0).length,
+    [emojiRules]
+  );
+
+  const validateBeforeSubmit = useCallback((): boolean => {
+    if (ruleValidation.firstError) {
+      setShowRuleValidation(true);
+      if (ruleValidation.firstErrorFieldId) {
+        focusInvalidField({ fieldId: ruleValidation.firstErrorFieldId });
+      }
+      return false;
+    }
+    if (enabled && emojis.length === 0 && enabledRuleEmojiCount === 0) {
+      setEmojiValidationError(
+        L(
+          '已开启表情触发，请至少选择 1 个通用触发表情，或启用 1 条按表情映射规则。',
+          'Select at least 1 trigger emoji or enable 1 per-emoji rule before saving.'
+        )
+      );
+      focusInvalidField({ fieldId: 'reaction-trigger-emoji' });
+      return false;
+    }
+    setEmojiValidationError(undefined);
+    return true;
+  }, [ruleValidation, enabled, emojis.length, enabledRuleEmojiCount, L]);
+
+  const handleAddEmojiRule = () => {
+    if (emojiRules.length >= MAX_LARK_REACTION_EMOJI_RULES) return;
+    setSavedNotice(undefined);
+    setEmojiValidationError(undefined);
+    const created = createLarkBotReactionEmojiRule(emojiRules);
+    setEmojiRules(prev => [...prev, created]);
+  };
+
+  const handleUpdateEmojiRule = (ruleId: string, patch: Partial<LarkBotReactionEmojiRule>) => {
+    setSavedNotice(undefined);
+    setEmojiValidationError(undefined);
+    setEmojiRules(prev =>
+      prev.map(item => {
+        if (item.id !== ruleId) return item;
+        const next: LarkBotReactionEmojiRule = { ...item, ...patch };
+        if (patch.label !== undefined && !patch.label.trim()) delete next.label;
+        if (patch.command !== undefined && !patch.command.trim()) delete next.command;
+        if (patch.prompt !== undefined && !patch.prompt.trim()) delete next.prompt;
+        if (patch.route === undefined && 'route' in patch) delete next.route;
+        if (patch.replyEnabled === undefined && 'replyEnabled' in patch) delete next.replyEnabled;
+        if (patch.replyMode === undefined && 'replyMode' in patch) delete next.replyMode;
+        return next;
+      })
+    );
+  };
+
+  const handleDeleteEmojiRule = (ruleId: string) => {
+    setSavedNotice(undefined);
+    setEmojiRules(prev => prev.filter(item => item.id !== ruleId));
+    setExpandedDeliveryRuleIds(prev => {
+      if (!(ruleId in prev)) return prev;
+      const next = { ...prev };
+      delete next[ruleId];
+      return next;
+    });
+  };
 
   const saveBotTrigger = useMutation({
     mutationFn: () => {
@@ -479,13 +619,14 @@ export function LarkReactionTriggerPanel({
 
   const handleSaveForGuard = useCallback(async () => {
     if (!activeBot) return true;
+    if (!validateBeforeSubmit()) return false;
     try {
       await saveBotTrigger.mutateAsync();
       return true;
     } catch {
       return false;
     }
-  }, [activeBot, saveBotTrigger]);
+  }, [activeBot, validateBeforeSubmit, saveBotTrigger]);
 
   const handleDiscard = useCallback(() => {
     hydrateFromTrigger(activeBot ? effectiveBotTrigger : undefined);
@@ -776,7 +917,7 @@ export function LarkReactionTriggerPanel({
                         onChange={checked => {
                           setSavedNotice(undefined);
                           setEnabled(checked);
-                          if (checked && emojis.length === 0) {
+                          if (checked && emojis.length === 0 && enabledRuleEmojiCount === 0) {
                             setEmojis([DEFAULT_LARK_AVATAR_REACTION_TRIGGER_EMOJI]);
                           }
                         }}
@@ -784,7 +925,7 @@ export function LarkReactionTriggerPanel({
                     </div>
                   </div>
 
-                  {/* 2. 触发 Emoji（多选） */}
+                  {/* 2. 触发 Emoji（多选，作默认兜底） */}
                   <ReactionTriggerEmojiCard
                     values={emojis}
                     onChange={values => {
@@ -793,8 +934,313 @@ export function LarkReactionTriggerPanel({
                       setEmojis(values);
                     }}
                     enabled={enabled}
+                    required={enabled && enabledRuleEmojiCount === 0}
+                    title={
+                      emojiRules.length > 0
+                        ? L('通用触发表情（默认兜底）', 'General Trigger Emojis (Fallback)')
+                        : undefined
+                    }
+                    description={
+                      emojiRules.length > 0
+                        ? L(
+                            '未命中下方专属指令映射的表情将按默认路由处理；同一表情同时存在时优先走专属映射。',
+                            'Emojis not matched by any rule below fall back to the default route. Per-emoji rules take priority.'
+                          )
+                        : undefined
+                    }
                     error={emojiValidationError}
                   />
+
+                  {/* 2.5 按表情分别触发不同指令（可选） */}
+                  <div
+                    className="rounded-xl border border-zinc-200 px-3.5 py-3"
+                    data-settings-field="reaction-trigger-emoji-rules"
+                    data-testid="lark-reaction-emoji-rules-section"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-[13px] font-medium text-zinc-900">
+                            {L('按表情触发不同指令（可选）', 'Per-Emoji Command Rules (Optional)')}
+                          </span>
+                          {emojiRules.length > 0 && (
+                            <SettingsStatusPill tone="neutral" size="xs">
+                              {L(`${emojiRules.length} 条规则`, `${emojiRules.length} rules`)}
+                            </SettingsStatusPill>
+                          )}
+                        </div>
+                        <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
+                          {emojiRules.length === 0
+                            ? L(
+                                '为不同表情分别绑定 /指令或提示词（如 🔥 触发代码评审、👀 触发总结）；未配置时统一按下方默认行为执行。',
+                                'Bind different /commands or prompts per emoji (e.g. 🔥 for code review, 👀 for summary). Empty = default behavior below.'
+                              )
+                            : L(
+                                '命中优先于上方通用表情，同一表情只能绑定一条规则；沿用本机器人白名单与安全门禁。',
+                                'Takes priority over general emojis above. Each emoji binds to one rule only and respects this bot\'s allowlist & safety gates.'
+                              )}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        data-testid="reaction-emoji-rule-add-btn"
+                        disabled={emojiRules.length >= MAX_LARK_REACTION_EMOJI_RULES}
+                        onClick={handleAddEmojiRule}
+                        className="ui-press inline-flex min-h-[36px] shrink-0 items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 text-[12px] font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-45 sm:min-h-0 sm:h-8 sm:text-[11.5px]"
+                      >
+                        <Plus size={13} />
+                        <span>{L('添加映射', 'Add Rule')}</span>
+                      </button>
+                    </div>
+
+                    {emojiRules.length > 0 && (
+                      <div className="mt-3 divide-y divide-zinc-100 rounded-xl border border-zinc-200/80 bg-zinc-50/40">
+                        {emojiRules.map((rule, index) => {
+                          const occupiedByOtherRules = buildOccupiedReactionEmojiMap(
+                            emojiRules.map((item, idx) => ({
+                              id: item.id,
+                              label: formatLarkBotReactionEmojiRuleLabel(item, idx, locale),
+                              emojis: item.emojis
+                            })),
+                            rule.id
+                          );
+                          const ruleErr = ruleValidation.errorsById[rule.id];
+                          const showEmojiErr = Boolean(
+                            ruleErr?.emojis && (showRuleValidation || conflictRuleIds.has(rule.id))
+                          );
+                          const showActionErr = Boolean(ruleErr?.action && showRuleValidation);
+                          const hasCustomDelivery = rule.route !== undefined || rule.replyEnabled !== undefined || rule.replyMode !== undefined;
+                          const deliveryOpen = Boolean(expandedDeliveryRuleIds[rule.id]);
+                          const effectiveRuleRoute = rule.route ?? route;
+                          const effectiveRuleReplyEnabled = rule.replyEnabled ?? replyEnabled;
+                          const effectiveRuleReplyMode = rule.replyMode ?? replyMode;
+                          const routeLabel = reactionRouteOptions.find(opt => opt.value === effectiveRuleRoute)?.label ?? effectiveRuleRoute;
+                          const replySummary = effectiveRuleReplyEnabled
+                            ? (effectiveRuleReplyMode === 'thread' ? L('开话题回发', 'Thread reply') : L('引用回发', 'Quote reply'))
+                            : L('仅本地', 'Local only');
+
+                          return (
+                            <div
+                              key={rule.id}
+                              data-testid={`reaction-emoji-rule-row-${rule.id}`}
+                              className={`space-y-2.5 p-3 transition-opacity ${rule.enabled === false ? 'opacity-70' : ''}`}
+                            >
+                              {/* 规则头：可选名称 + 启用开关 + 独立路由/回复折叠按钮 + 删除按钮 */}
+                              <div className="flex flex-wrap items-center gap-2">
+                                <input
+                                  type="text"
+                                  data-testid={`reaction-emoji-rule-label-${rule.id}`}
+                                  aria-label={L(`规则 ${index + 1} 名称`, `Rule ${index + 1} name`)}
+                                  maxLength={MAX_LARK_REACTION_EMOJI_RULE_LABEL_LENGTH}
+                                  value={rule.label ?? ''}
+                                  onChange={event => handleUpdateEmojiRule(rule.id, { label: event.target.value })}
+                                  placeholder={L(`规则 ${index + 1}（可选名称，如代码评审）`, `Rule ${index + 1} (optional name)`)}
+                                  className="h-9 min-w-[140px] flex-1 rounded-lg border border-zinc-200 bg-white px-2.5 text-[13px] font-medium text-zinc-800 outline-none transition-colors placeholder:font-normal placeholder:text-zinc-400 focus:border-zinc-400 sm:h-7 sm:text-[12px]"
+                                />
+                                <button
+                                  type="button"
+                                  data-testid={`reaction-emoji-rule-delivery-toggle-${rule.id}`}
+                                  aria-expanded={deliveryOpen}
+                                  onClick={() =>
+                                    setExpandedDeliveryRuleIds(prev => ({
+                                      ...prev,
+                                      [rule.id]: !prev[rule.id]
+                                    }))
+                                  }
+                                  className={`inline-flex min-h-[34px] shrink-0 items-center gap-1 rounded-lg border px-2 text-[11px] font-medium transition-colors sm:min-h-0 sm:h-7 ${
+                                    hasCustomDelivery || deliveryOpen
+                                      ? 'border-zinc-300 bg-white text-zinc-800'
+                                      : 'border-zinc-200 bg-white/80 text-zinc-500 hover:border-zinc-300 hover:text-zinc-800'
+                                  }`}
+                                >
+                                  <span>{routeLabel} · {replySummary}</span>
+                                  <ChevronDown size={11} className={`transition-transform ${deliveryOpen ? 'rotate-180' : ''}`} />
+                                </button>
+                                <Switch
+                                  size="small"
+                                  className="shrink-0"
+                                  data-testid={`reaction-emoji-rule-enabled-${rule.id}`}
+                                  aria-label={L(`启用规则 ${index + 1}`, `Enable rule ${index + 1}`)}
+                                  checked={rule.enabled !== false}
+                                  onChange={checked => handleUpdateEmojiRule(rule.id, { enabled: checked })}
+                                />
+                                <HoverTooltip content={L('删除此映射规则', 'Delete this rule')}>
+                                  <button
+                                    type="button"
+                                    data-testid={`reaction-emoji-rule-delete-${rule.id}`}
+                                    aria-label={L(`删除规则 ${index + 1}`, `Delete rule ${index + 1}`)}
+                                    onClick={() => handleDeleteEmojiRule(rule.id)}
+                                    className="grid h-8 w-8 shrink-0 place-items-center rounded-lg text-zinc-400 transition-colors hover:bg-red-50 hover:text-red-600 sm:h-7 sm:w-7"
+                                  >
+                                    <Trash2 size={13} />
+                                  </button>
+                                </HoverTooltip>
+                              </div>
+
+                              {/* 触发表情选择（必填，跨规则互斥） */}
+                              <div
+                                data-validation-field={`reaction-emoji-rule-emojis-${rule.id}`}
+                                className={showEmojiErr ? 'rounded-xl border border-red-300 bg-white p-2 ring-2 ring-red-500/15' : ''}
+                              >
+                                <span className="text-[11.5px] font-medium text-zinc-700">
+                                  {L('触发表情', 'Trigger Emojis')}
+                                  <RequiredMark />
+                                </span>
+                                <ReactionEmojiPicker
+                                  multiple
+                                  compact
+                                  showClearAll={false}
+                                  values={rule.emojis}
+                                  occupiedEmojis={occupiedByOtherRules}
+                                  onChange={values => handleUpdateEmojiRule(rule.id, { emojis: values })}
+                                  testId={`reaction-emoji-rule-picker-${rule.id}`}
+                                  ariaLabel={L(`规则 ${index + 1} 触发表情`, `Rule ${index + 1} trigger emojis`)}
+                                  triggerPlaceholder={L('选择该规则的触发表情', 'Select trigger emojis')}
+                                  triggerManageLabel={L('调整表情', 'Edit emojis')}
+                                  helperText={L(
+                                    '同一表情在当前机器人内只能绑定一条映射规则；已被其他规则占用的表情不可重复选择。',
+                                    'Each emoji binds to one rule per bot; emojis used by other rules are disabled.'
+                                  )}
+                                />
+                                {showEmojiErr && (
+                                  <InlineFieldError
+                                    message={ruleErr?.emojis}
+                                    testId={`reaction-emoji-rule-emojis-error-${rule.id}`}
+                                  />
+                                )}
+                              </div>
+
+                              {/* 对应 /指令 或 专属提示词（至少填一项） */}
+                              <div
+                                data-validation-field={`reaction-emoji-rule-action-${rule.id}`}
+                                className={showActionErr ? 'rounded-xl border border-red-300 bg-white p-2 ring-2 ring-red-500/15' : ''}
+                              >
+                                <div className="grid gap-2.5 sm:grid-cols-[minmax(0,2fr)_minmax(0,3fr)]">
+                                  <label className="flex flex-col">
+                                    <span className="text-[11.5px] font-medium text-zinc-700">
+                                      {L('/指令', '/Command')}
+                                      {!(rule.prompt ?? '').trim() && <RequiredMark />}
+                                    </span>
+                                    <input
+                                      type="text"
+                                      data-testid={`reaction-emoji-rule-command-${rule.id}`}
+                                      aria-invalid={showActionErr}
+                                      maxLength={MAX_LARK_REACTION_EMOJI_RULE_COMMAND_LENGTH}
+                                      value={rule.command ?? ''}
+                                      onChange={event => handleUpdateEmojiRule(rule.id, { command: event.target.value })}
+                                      placeholder="/review"
+                                      className={`mt-1 h-10 w-full rounded-xl border bg-white px-2.5 font-mono text-[14px] text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 sm:h-8 sm:rounded-lg sm:text-[12px] ${
+                                        showActionErr
+                                          ? 'border-red-400 focus:border-red-500'
+                                          : 'border-zinc-300 focus:border-zinc-500'
+                                      }`}
+                                    />
+                                  </label>
+                                  <label className="flex flex-col">
+                                    <span className="text-[11.5px] font-medium text-zinc-700">
+                                      {L('专属提示词', 'Prompt Instruction')}
+                                      {!(rule.command ?? '').trim() && <RequiredMark />}
+                                    </span>
+                                    <input
+                                      type="text"
+                                      data-testid={`reaction-emoji-rule-prompt-${rule.id}`}
+                                      aria-invalid={showActionErr}
+                                      maxLength={MAX_LARK_REACTION_EMOJI_RULE_PROMPT_LENGTH}
+                                      value={rule.prompt ?? ''}
+                                      onChange={event => handleUpdateEmojiRule(rule.id, { prompt: event.target.value })}
+                                      placeholder={L('例如：请指出风险点并给出修改建议', 'e.g. Highlight risks and suggest fixes')}
+                                      className={`mt-1 h-10 w-full rounded-xl border bg-white px-2.5 text-[14px] text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 sm:h-8 sm:rounded-lg sm:text-[12px] ${
+                                        showActionErr
+                                          ? 'border-red-400 focus:border-red-500'
+                                          : 'border-zinc-300 focus:border-zinc-500'
+                                      }`}
+                                    />
+                                  </label>
+                                </div>
+                                {showActionErr && (
+                                  <InlineFieldError
+                                    message={ruleErr?.action}
+                                    testId={`reaction-emoji-rule-action-error-${rule.id}`}
+                                  />
+                                )}
+                              </div>
+
+                              {/* 可选展开：该规则独立的路由与回发设置（全部直接展示具体生效值，零虚拟「默认」选项） */}
+                              {deliveryOpen && (
+                                <div
+                                  data-testid={`reaction-emoji-rule-delivery-panel-${rule.id}`}
+                                  className="space-y-2.5 rounded-lg border border-zinc-200 bg-white p-2.5"
+                                >
+                                  <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                                    <span className="text-[11.5px] font-medium text-zinc-700">
+                                      {L('本规则命中后路由', 'Route for This Rule')}
+                                    </span>
+                                    <div className="w-full shrink-0 sm:w-[276px]">
+                                      <ReactionSegmented<LarkAvatarReactionRoute>
+                                        ariaLabel={L(`规则 ${index + 1} 命中后路由`, `Rule ${index + 1} route`)}
+                                        value={effectiveRuleRoute}
+                                        onChange={value => handleUpdateEmojiRule(rule.id, { route: value })}
+                                        options={reactionRouteOptions}
+                                      />
+                                    </div>
+                                  </div>
+                                  <div className="flex items-center justify-between gap-3 border-t border-zinc-100 pt-2">
+                                    <span className="text-[11.5px] font-medium text-zinc-700">
+                                      {L('本规则将结果发回飞书', 'Reply Back to Lark for This Rule')}
+                                    </span>
+                                    <Switch
+                                      size="small"
+                                      className="shrink-0"
+                                      aria-label={L(`规则 ${index + 1} 将结果发回飞书`, `Rule ${index + 1} reply back to Lark`)}
+                                      checked={effectiveRuleReplyEnabled}
+                                      onChange={checked => handleUpdateEmojiRule(rule.id, { replyEnabled: checked })}
+                                    />
+                                  </div>
+                                  {effectiveRuleReplyEnabled && (
+                                    <div className="flex flex-col gap-2 border-t border-zinc-100 pt-2 sm:flex-row sm:items-center sm:justify-between">
+                                      <span className="text-[11.5px] font-medium text-zinc-700">
+                                        {L('本规则回发方式', 'Reply Placement for This Rule')}
+                                      </span>
+                                      <div className="w-full shrink-0 sm:w-[220px]">
+                                        <ReactionSegmented<'reply' | 'thread'>
+                                          ariaLabel={L(`规则 ${index + 1} 回发方式`, `Rule ${index + 1} reply placement`)}
+                                          value={effectiveRuleReplyMode}
+                                          onChange={value => handleUpdateEmojiRule(rule.id, { replyMode: value })}
+                                          options={[
+                                            { value: 'reply', label: L('引用回复', 'Quote reply') },
+                                            { value: 'thread', label: L('开话题', 'Thread') }
+                                          ]}
+                                        />
+                                      </div>
+                                    </div>
+                                  )}
+                                  {hasCustomDelivery && (
+                                    <div className="flex justify-end border-t border-zinc-100 pt-2">
+                                      <button
+                                        type="button"
+                                        data-testid={`reaction-emoji-rule-delivery-reset-${rule.id}`}
+                                        onClick={() => {
+                                          handleUpdateEmojiRule(rule.id, {
+                                            route: undefined,
+                                            replyEnabled: undefined,
+                                            replyMode: undefined
+                                          });
+                                          setExpandedDeliveryRuleIds(prev => ({ ...prev, [rule.id]: false }));
+                                        }}
+                                        className="text-[11px] font-medium text-zinc-500 hover:text-zinc-900"
+                                      >
+                                        {L('恢复沿用机器人路由与回复设置', 'Reset to bot route & reply settings')}
+                                      </button>
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
 
                   {/* 3. 命中后路由（先询问 / 主会话 / 独立轮次） */}
                   <div className="rounded-xl border border-zinc-200 px-3.5 py-3" data-settings-field="reaction-trigger-route">
@@ -1092,8 +1538,8 @@ export function LarkReactionTriggerPanel({
                 >
                   <span className="min-w-0 flex-1">
                     {L(
-                      `确认将当前配置（${enabled ? '已开启' : '未开启'} · ${emojis.join(', ') || '无表情'} · ${reactionRouteOptions.find(o => o.value === route)?.label ?? route}）复制并覆盖应用到全部 ${bots.length} 个飞书机器人？`,
-                      `Apply these rules (${enabled ? 'On' : 'Off'} · ${emojis.join(', ') || 'no emojis'} · ${reactionRouteOptions.find(o => o.value === route)?.label ?? route}) to all ${bots.length} Lark bots?`
+                      `确认将当前配置（${enabled ? '已开启' : '未开启'} · ${emojis.join(', ') || '无兜底表情'}${emojiRules.length > 0 ? ` · ${emojiRules.length} 条表情指令映射` : ''} · ${reactionRouteOptions.find(o => o.value === route)?.label ?? route}）复制并覆盖应用到全部 ${bots.length} 个飞书机器人？`,
+                      `Apply these rules (${enabled ? 'On' : 'Off'} · ${emojis.join(', ') || 'no fallback emojis'}${emojiRules.length > 0 ? ` · ${emojiRules.length} emoji command rule${emojiRules.length > 1 ? 's' : ''}` : ''} · ${reactionRouteOptions.find(o => o.value === route)?.label ?? route}) to all ${bots.length} Lark bots?`
                     )}
                   </span>
                   <div className="flex shrink-0 items-center gap-1.5">
@@ -1108,7 +1554,13 @@ export function LarkReactionTriggerPanel({
                       type="button"
                       data-testid="lark-reaction-apply-all-confirm-btn"
                       disabled={applyToAllBots.isPending}
-                      onClick={() => applyToAllBots.mutate()}
+                      onClick={() => {
+                        if (!validateBeforeSubmit()) {
+                          setConfirmApplyAll(false);
+                          return;
+                        }
+                        applyToAllBots.mutate();
+                      }}
                       className="inline-flex min-h-[36px] items-center rounded-lg bg-blue-600 px-3 text-[11.5px] font-medium text-white hover:bg-blue-700 disabled:opacity-45 sm:min-h-0 sm:h-7"
                     >
                       {applyToAllBots.isPending ? L('应用中…', 'Applying…') : L('确认应用到全部', 'Confirm Apply All')}
@@ -1192,12 +1644,7 @@ export function LarkReactionTriggerPanel({
                   data-testid="lark-reaction-save-btn"
                   disabled={!dirty || saveBotTrigger.isPending || applyToAllBots.isPending}
                   onClick={() => {
-                    if (enabled && emojis.length === 0) {
-                      setEmojiValidationError(L('已开启表情触发，请至少选择 1 个触发表情后再保存。', 'Select at least 1 trigger emoji before saving.'));
-                      focusInvalidField({ fieldId: 'reaction-trigger-emoji' });
-                      return;
-                    }
-                    setEmojiValidationError(undefined);
+                    if (!validateBeforeSubmit()) return;
                     saveBotTrigger.mutate();
                   }}
                   className="ui-press h-11 min-w-[96px] flex-1 rounded-xl bg-zinc-900 px-4 text-[14px] font-medium text-white hover:bg-zinc-700 active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-35 sm:h-auto sm:min-w-20 sm:flex-none sm:rounded-md sm:px-3 sm:py-1.5 sm:text-xs"

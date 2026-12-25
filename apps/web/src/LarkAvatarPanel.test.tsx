@@ -24,7 +24,14 @@ const sampleAgents = [
 function renderEditor(
   command: LarkAvatarWakeCommand,
   locale: 'zh-CN' | 'en-US',
-  options: { hasMainSession?: boolean; tokenError?: string; isLastRule?: boolean } = {}
+  options: {
+    hasMainSession?: boolean;
+    tokenError?: string;
+    reactionEmojisError?: string;
+    promptTemplateError?: string;
+    occupiedReactionEmojis?: Record<string, string>;
+    isLastRule?: boolean;
+  } = {}
 ) {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false } }
@@ -51,6 +58,9 @@ function renderEditor(
             accountName: 'AX',
             onAdoptMain: () => undefined,
             tokenError: options.tokenError,
+            reactionEmojiError: options.reactionEmojisError,
+            promptTemplateError: options.promptTemplateError,
+            occupiedReactionEmojis: options.occupiedReactionEmojis,
             locale
           })
         )
@@ -364,5 +374,67 @@ describe('LarkAvatarPanel arrival ack emoji (read receipt)', () => {
     expect(scopeHit).toBeDefined();
     expect(scopeHit?.title).not.toContain('白名单');
     expect(scopeHit?.description).not.toContain('发送人');
+  });
+
+  it('renders exclusive reactionEmojis picker, promptTemplate, conflict highlight, wake tab emoji preview chips, and bilingual search index', () => {
+    const reviewCmd: LarkAvatarWakeCommand = {
+      id: 'prefix-review',
+      kind: 'prefix',
+      token: '/review',
+      label: 'Code Review',
+      enabled: true,
+      reactionEmojis: ['Fire'],
+      promptTemplate: 'Review strictly:\n{{content}}',
+      agentId: 'claude',
+      model: 'claude-sonnet-4-6',
+      workspace: '/workspace/claude'
+    };
+
+    const zhEditor = renderEditor(reviewCmd, 'zh-CN', {
+      reactionEmojisError: '专属触发表情「🔥 Fire」与「/summary」冲突',
+      occupiedReactionEmojis: { done: '/summary' }
+    });
+    expect(zhEditor).toContain('data-validation-field="avatar-wake-reaction-emojis"');
+    expect(zhEditor).toContain('data-testid="wake-command-reaction-emojis-prefix-review"');
+    expect(zhEditor).toContain('data-testid="wake-command-reaction-emoji-error"');
+    expect(zhEditor).toContain('data-testid="wake-command-prompt-template-prefix-review"');
+    expect(zhEditor).toContain('专属触发表情（可选）');
+    expect(zhEditor).toContain('Fire');
+    expect(zhEditor).not.toMatch(/<select(?:\s|>)/i);
+
+    const enEditor = renderEditor(reviewCmd, 'en-US', {
+      reactionEmojisError: 'Emoji "Fire" conflicts with "/summary"',
+      occupiedReactionEmojis: { done: '/summary' }
+    });
+    expect(enEditor).toContain('Exclusive Trigger Emojis (Optional)');
+    expect(enEditor).toContain('Prompt Template (Optional)');
+    expect(enEditor).toContain('data-testid="wake-command-reaction-emoji-error"');
+    expect(CJK_RE.test(enEditor), `en-US wake command editor with reactionEmojis leaked CJK: ${enEditor}`).toBe(false);
+
+    // Panel renders emoji preview chip on wake tab & keeps en-US zero-CJK
+    const enPanelHtml = renderAvatarSettingsPanel('en-US', {
+      wakeCommands: [
+        reviewCmd,
+        {
+          id: 'prefix-summary',
+          kind: 'prefix',
+          token: '/summary',
+          label: 'Summary',
+          enabled: true,
+          reactionEmojis: ['DONE'],
+          agentId: 'codex',
+          workspace: '/workspace/demo'
+        }
+      ]
+    });
+    expect(enPanelHtml).toContain('data-testid="wake-command-tab-emojis-prefix-review"');
+    expect(enPanelHtml).toContain('data-testid="wake-command-tab-emojis-prefix-summary"');
+    expect(CJK_RE.test(enPanelHtml), `en-US LarkAvatarPanel with wake reactionEmojis leaked CJK: ${enPanelHtml}`).toBe(false);
+
+    // Settings Center bilingual search finds both avatar & bot emoji command items
+    expect(searchSettingsItems('表情指令', { locale: 'zh-CN' }).some(i => i.id === 'avatar-wake-reaction-emojis')).toBe(true);
+    expect(searchSettingsItems('表情映射', { locale: 'zh-CN' }).some(i => i.id === 'lark-reaction-emoji-rules')).toBe(true);
+    expect(searchSettingsItems('emoji command', { locale: 'en-US' }).some(i => i.id === 'avatar-wake-reaction-emojis')).toBe(true);
+    expect(searchSettingsItems('emoji mapping', { locale: 'en-US' }).some(i => i.id === 'lark-reaction-emoji-rules')).toBe(true);
   });
 });

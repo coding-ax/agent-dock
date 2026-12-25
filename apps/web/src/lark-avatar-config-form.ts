@@ -1,4 +1,11 @@
-import { formatModelDisplayId, type Locale } from '@agent-dock/agent-dock-shared';
+import {
+  MAX_WAKE_COMMAND_REACTION_EMOJIS,
+  detectExclusiveReactionEmojiConflicts,
+  findLarkReactionEmoji,
+  formatModelDisplayId,
+  normalizeLarkReactionEmoji,
+  type Locale
+} from '@agent-dock/agent-dock-shared';
 import type {
   LarkAvatarReactionMultiBotMode,
   LarkAvatarReactionRoute,
@@ -230,6 +237,7 @@ export const MAX_WAKE_COMMANDS = 30;
 export const MAX_WAKE_PREFIX_LENGTH = 32;
 export const MAX_WAKE_LABEL_LENGTH = 40;
 export const MAX_WAKE_SIGNATURE_LENGTH = 100;
+export const MAX_WAKE_PROMPT_TEMPLATE_LENGTH = 2_000;
 export const DEFAULT_WAKE_TIMEOUT_SECONDS = 7_200;
 export const DEFAULT_WAKE_CONTEXT_MESSAGES = 10;
 export const QUICK_WAKE_PREFIX_PRESETS = ['/ask', '/code', '/review', '/fast', '/ai'] as const;
@@ -249,13 +257,33 @@ export interface LarkAvatarWakeSeed {
   replySignature?: string;
 }
 
+function normalizeWakeReactionEmojisList(raw: readonly string[] | undefined): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    const trimmed = typeof item === 'string' ? item.trim() : '';
+    if (!trimmed) continue;
+    const canonical = normalizeLarkReactionEmoji(trimmed) ?? trimmed;
+    const key = canonical.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(canonical);
+    if (out.length >= MAX_WAKE_COMMAND_REACTION_EMOJIS) break;
+  }
+  return out;
+}
+
 export function cloneLarkAvatarWakeCommand(cmd: LarkAvatarWakeCommand): LarkAvatarWakeCommand {
+  const reactionEmojis = normalizeWakeReactionEmojisList(cmd.reactionEmojis);
   return {
     id: cmd.id,
     kind: cmd.kind,
     token: cmd.token,
     ...(cmd.label ? { label: cmd.label } : {}),
     enabled: cmd.enabled !== false,
+    ...(reactionEmojis.length > 0 ? { reactionEmojis } : {}),
+    ...(cmd.promptTemplate ? { promptTemplate: cmd.promptTemplate } : {}),
     ...(cmd.agentId !== undefined ? { agentId: cmd.agentId } : {}),
     ...(cmd.model !== undefined ? { model: cmd.model } : {}),
     ...(cmd.reasoningEffort !== undefined ? { reasoningEffort: cmd.reasoningEffort } : {}),
@@ -318,12 +346,19 @@ export function normalizeWakeCommandForEditor(
           ? 'chat'
           : 'anchor';
 
+  const reactionEmojis = normalizeWakeReactionEmojisList(cmd.reactionEmojis);
+  const promptTemplate = cmd.promptTemplate?.trim()
+    ? cmd.promptTemplate.trim().slice(0, MAX_WAKE_PROMPT_TEMPLATE_LENGTH)
+    : undefined;
+
   return {
     id: cmd.id,
     kind: cmd.kind,
     token: cmd.kind === 'mention' ? '@self' : cmd.token,
     ...(cmd.label?.trim() ? { label: cmd.label.trim() } : {}),
     enabled: cmd.enabled !== false,
+    ...(reactionEmojis.length > 0 ? { reactionEmojis } : {}),
+    ...(promptTemplate ? { promptTemplate } : {}),
     agentId,
     model,
     reasoningEffort,
@@ -408,8 +443,9 @@ export function createWakeCommandRule(input: {
       workspace: input.fallbackWorkspace
     });
     const resolvedScope = resolveWakeCommandSessionScope(source);
+    const { reactionEmojis: _ignoredEmojis, ...sourceWithoutEmojis } = source;
     return {
-      ...source,
+      ...sourceWithoutEmojis,
       id,
       kind: input.kind,
       token,
@@ -481,36 +517,142 @@ export function validateWakeCommandPrefixToken(
   return { ok: true, value: trimmed };
 }
 
+export type WakeCommandValidationFieldId =
+  | 'avatar-trigger-prefix'
+  | 'avatar-wake-reaction-emojis'
+  | 'avatar-wake-prompt-template';
+
 /**
- * 校验完整 wakeCommands[]，返回逐条错误映射与首条阻塞错误（用于 Tab 红点提示与保存条显式禁用原因）。
+ * 校验完整 wakeCommands[]，返回逐条错误映射与首条阻塞错误（用于 Tab 红点提示与保存条精准定位聚焦）。
  */
 export function validateWakeCommandsList(
   commands: readonly LarkAvatarWakeCommand[],
   locale: Locale = getCurrentLocale()
-): { errorsById: Record<string, string>; firstError?: string } {
+): {
+  errorsById: Record<string, string>;
+  tokenErrorsById: Record<string, string>;
+  reactionEmojiErrorsById: Record<string, string>;
+  promptTemplateErrorsById: Record<string, string>;
+  firstError?: string;
+  firstErrorField?: { id: string; fieldId: WakeCommandValidationFieldId };
+} {
   const errorsById: Record<string, string> = {};
+  const tokenErrorsById: Record<string, string> = {};
+  const reactionEmojiErrorsById: Record<string, string> = {};
+  const promptTemplateErrorsById: Record<string, string> = {};
   let firstError: string | undefined;
+  let firstErrorField: { id: string; fieldId: WakeCommandValidationFieldId } | undefined;
   let mentionCount = 0;
+
+  const recordError = (id: string, fieldId: WakeCommandValidationFieldId, message: string) => {
+    if (!errorsById[id]) errorsById[id] = message;
+    if (fieldId === 'avatar-trigger-prefix' && !tokenErrorsById[id]) tokenErrorsById[id] = message;
+    if (fieldId === 'avatar-wake-reaction-emojis' && !reactionEmojiErrorsById[id]) reactionEmojiErrorsById[id] = message;
+    if (fieldId === 'avatar-wake-prompt-template' && !promptTemplateErrorsById[id]) promptTemplateErrorsById[id] = message;
+    if (!firstError) {
+      firstError = message;
+      firstErrorField = { id, fieldId };
+    }
+  };
 
   for (const cmd of commands) {
     if (cmd.kind === 'mention') {
       mentionCount += 1;
       if (mentionCount > 1) {
-        const error = bi('最多只能配置一条「@我」唤醒规则', 'At most one "@Me" wake rule is allowed', locale);
-        errorsById[cmd.id] = error;
-        if (!firstError) firstError = error;
+        recordError(
+          cmd.id,
+          'avatar-trigger-prefix',
+          bi('最多只能配置一条「@我」唤醒规则', 'At most one "@Me" wake rule is allowed', locale)
+        );
       }
-      continue;
+    } else {
+      const others = commands.filter(item => item.id !== cmd.id);
+      const result = validateWakeCommandPrefixToken(cmd.token, others, locale);
+      if (!result.ok) {
+        recordError(cmd.id, 'avatar-trigger-prefix', result.error);
+      }
     }
-    const others = commands.filter(item => item.id !== cmd.id);
-    const result = validateWakeCommandPrefixToken(cmd.token, others, locale);
-    if (!result.ok) {
-      errorsById[cmd.id] = result.error;
-      if (!firstError) firstError = result.error;
+
+    if (Array.isArray(cmd.reactionEmojis)) {
+      if (cmd.reactionEmojis.length > MAX_WAKE_COMMAND_REACTION_EMOJIS) {
+        recordError(
+          cmd.id,
+          'avatar-wake-reaction-emojis',
+          bi(
+            `专属触发表情最多选择 ${MAX_WAKE_COMMAND_REACTION_EMOJIS} 个`,
+            `Select at most ${MAX_WAKE_COMMAND_REACTION_EMOJIS} trigger emojis`,
+            locale
+          )
+        );
+      } else {
+        const invalid = cmd.reactionEmojis.find(raw => normalizeLarkReactionEmoji(raw) === undefined);
+        if (invalid !== undefined) {
+          recordError(
+            cmd.id,
+            'avatar-wake-reaction-emojis',
+            bi(
+              `无效的飞书表情代码「${invalid}」`,
+              `Invalid Lark emoji code "${invalid}"`,
+              locale
+            )
+          );
+        }
+      }
+    }
+
+    if (cmd.promptTemplate && cmd.promptTemplate.trim().length > MAX_WAKE_PROMPT_TEMPLATE_LENGTH) {
+      recordError(
+        cmd.id,
+        'avatar-wake-prompt-template',
+        bi(
+          `提示词模板不能超过 ${MAX_WAKE_PROMPT_TEMPLATE_LENGTH} 字符`,
+          `Prompt template must be ${MAX_WAKE_PROMPT_TEMPLATE_LENGTH} characters or fewer`,
+          locale
+        )
+      );
     }
   }
 
-  return { errorsById, firstError };
+  const { conflicts } = detectExclusiveReactionEmojiConflicts(
+    commands.map(cmd => ({
+      id: cmd.id,
+      label: formatWakeCommandTabLabel(cmd, locale),
+      emojis: cmd.reactionEmojis
+    }))
+  );
+  for (const conflict of conflicts) {
+    const emojiDisplay = findLarkReactionEmoji(conflict.emoji);
+    const emojiText = emojiDisplay ? `${emojiDisplay.emoji} ${conflict.emoji}` : conflict.emoji;
+    recordError(
+      conflict.otherId,
+      'avatar-wake-reaction-emojis',
+      bi(
+        `表情「${emojiText}」已被「${conflict.ownerLabel}」占用，不能重复绑定`,
+        `Emoji "${emojiText}" is already bound to "${conflict.ownerLabel}" and cannot be duplicated`,
+        locale
+      )
+    );
+    if (!reactionEmojiErrorsById[conflict.ownerId]) {
+      recordError(
+        conflict.ownerId,
+        'avatar-wake-reaction-emojis',
+        bi(
+          `表情「${emojiText}」与「${conflict.otherLabel}」冲突，请保留一处绑定`,
+          `Emoji "${emojiText}" conflicts with "${conflict.otherLabel}"; keep only one binding`,
+          locale
+        )
+      );
+    }
+  }
+
+  return {
+    errorsById,
+    tokenErrorsById,
+    reactionEmojiErrorsById,
+    promptTemplateErrorsById,
+    firstError,
+    ...(firstErrorField ? { firstErrorField } : {})
+  };
 }
 
 /** 序列化保存前的唤醒规则清洗（去除多余首尾空白，保留用户完整增删后的列表）。 */
@@ -522,6 +664,14 @@ export function prepareWakeCommandsForSave(
     const label = cleaned.label?.trim().slice(0, MAX_WAKE_LABEL_LENGTH);
     if (label) cleaned.label = label;
     else delete cleaned.label;
+
+    const reactionEmojis = normalizeWakeReactionEmojisList(cleaned.reactionEmojis);
+    if (reactionEmojis.length > 0) cleaned.reactionEmojis = reactionEmojis;
+    else delete cleaned.reactionEmojis;
+
+    const promptTemplate = cleaned.promptTemplate?.trim().slice(0, MAX_WAKE_PROMPT_TEMPLATE_LENGTH);
+    if (promptTemplate) cleaned.promptTemplate = promptTemplate;
+    else delete cleaned.promptTemplate;
 
     cleaned.token = cleaned.kind === 'mention' ? '@self' : cleaned.token.trim();
     if (cleaned.agentId !== undefined) cleaned.agentId = cleaned.agentId.trim();
@@ -597,5 +747,12 @@ export function formatWakeCommandEffectiveSummary(
     : normalized.replyMode === 'quote'
       ? bi('引用回复', 'Quote reply', locale)
       : bi('直接发送', 'Direct reply', locale);
-  return `${agentText} · ${modelText} · ${ctxText} · ${routeText} · ${forwardText} · ${replyModeText}`;
+  const emojiPreview = normalized.reactionEmojis?.length
+    ? normalized.reactionEmojis
+        .slice(0, 3)
+        .map(code => findLarkReactionEmoji(code)?.emoji || code)
+        .join(' ') + (normalized.reactionEmojis.length > 3 ? ` +${normalized.reactionEmojis.length - 3}` : '')
+    : undefined;
+  const emojiPart = emojiPreview ? `${bi('表情', 'Emoji', locale)} ${emojiPreview} · ` : '';
+  return `${emojiPart}${agentText} · ${modelText} · ${ctxText} · ${routeText} · ${forwardText} · ${replyModeText}`;
 }

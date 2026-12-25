@@ -9,6 +9,8 @@ import {
 } from 'lucide-react';
 import {
   DEFAULT_LARK_ACK_REACTION_EMOJI,
+  buildOccupiedReactionEmojiMap,
+  findLarkReactionEmoji,
   normalizeLarkReactionEmoji,
   type Locale
 } from '@agent-dock/agent-dock-shared';
@@ -484,8 +486,31 @@ export function LarkAvatarPanel() {
   const [cleanupReminderDismissed, setCleanupReminderDismissed] = useState(false);
   const [bannerCleanupConfirmOpen, setBannerCleanupConfirmOpen] = useState(false);
   const [settingsCleanupConfirm, setSettingsCleanupConfirm] = useState<{ keepLatest: number } | null>(null);
-  const [wakeCommands, setWakeCommands] = useState<LarkAvatarWakeCommand[]>([]);
-  const [activeWakeTabId, setActiveWakeTabId] = useState<string>('');
+  const [wakeCommands, setWakeCommands] = useState<LarkAvatarWakeCommand[]>(() => {
+    const cfg = config.data?.config;
+    if (!cfg || !Array.isArray(cfg.wakeCommands)) return [];
+    const seed = {
+      agentId: cfg.agentId || agents.data?.[0]?.id || 'codex',
+      model: cfg.model,
+      reasoningEffort: cfg.reasoningEffort,
+      workspace: cfg.workspace || '',
+      agentTimeoutSeconds: cfg.agentTimeoutSeconds,
+      contextMessages: cfg.contextMessages,
+      contextScope: cfg.contextScope,
+      messageRoute: cfg.messageRoute,
+      replyMode: cfg.replyMode,
+      replyInTopic: cfg.replyInTopic,
+      replyForwardMode: normalizeLarkAvatarReplyForwardMode(cfg.replyForwardMode),
+      replySignature: cfg.replySignature
+    };
+    return cfg.wakeCommands.map(cmd => normalizeWakeCommandForEditor(cmd, seed));
+  });
+  const [activeWakeTabId, setActiveWakeTabId] = useState<string>(() => {
+    const raw = config.data?.config.wakeCommands;
+    if (!Array.isArray(raw) || raw.length === 0) return '';
+    if (deepLink?.itemId && raw.some(item => item.id === deepLink.itemId)) return deepLink.itemId;
+    return raw[0]?.id ?? '';
+  });
   const [createRuleOpen, setCreateRuleOpen] = useState(false);
   const [newRuleKind, setNewRuleKind] = useState<LarkAvatarWakeCommandKind>('prefix');
   const [newRuleToken, setNewRuleToken] = useState('/ask');
@@ -746,6 +771,9 @@ export function LarkAvatarPanel() {
     } else if (deepLink.fieldAnchor === 'avatar-trigger-prefix') {
       const firstPrefix = wakeCommands.find(cmd => cmd.kind === 'prefix');
       if (firstPrefix) setActiveWakeTabId(firstPrefix.id);
+    } else if (deepLink.fieldAnchor === 'avatar-wake-reaction-emojis') {
+      const targetWake = wakeCommands.find(cmd => (cmd.reactionEmojis?.length ?? 0) > 0) ?? wakeCommands[0];
+      if (targetWake) setActiveWakeTabId(targetWake.id);
     }
     if (deepLink.expandAdvancedGroup === 'avatar-runtime-advanced' || deepLink.fieldAnchor === 'avatar-inbox-retention') {
       setRetentionAdvOpen(true);
@@ -819,12 +847,18 @@ export function LarkAvatarPanel() {
       focusInvalidField({ fieldId: 'avatar-inbox-cleanup-threshold' });
       return;
     }
+    if (wakeValidation.firstErrorField) {
+      setActiveWakeTabId(wakeValidation.firstErrorField.id);
+      setCreateRuleOpen(false);
+      focusInvalidField({ fieldId: wakeValidation.firstErrorField.fieldId });
+      return;
+    }
     if (firstInvalidWakeId) {
       setActiveWakeTabId(firstInvalidWakeId);
       setCreateRuleOpen(false);
       focusInvalidField({ fieldId: 'avatar-trigger-prefix' });
     }
-  }, [parsedInboxMaxItems.ok, parsedCleanupThreshold.ok, firstInvalidWakeId]);
+  }, [parsedInboxMaxItems.ok, parsedCleanupThreshold.ok, wakeValidation.firstErrorField, firstInvalidWakeId]);
 
   const handleSaveForGuard = useCallback(async () => {
     if (saveValidationError) {
@@ -837,7 +871,7 @@ export function LarkAvatarPanel() {
     } catch {
       return false;
     }
-  }, [saveValidationError, saveConfig]);
+  }, [saveValidationError, handleLocateInvalidSave, saveConfig]);
 
   const handleDiscard = useCallback(() => {
     if (config.data) {
@@ -1019,6 +1053,17 @@ export function LarkAvatarPanel() {
     () => wakeCommands.find(cmd => cmd.id === activeWakeTabId) ?? wakeCommands[0],
     [wakeCommands, activeWakeTabId]
   );
+  const occupiedEmojisForActiveWake = useMemo(() => {
+    if (!activeWakeCommand) return {};
+    return buildOccupiedReactionEmojiMap(
+      wakeCommands.map(cmd => ({
+        id: cmd.id,
+        label: formatWakeCommandTabLabel(cmd, locale),
+        emojis: cmd.reactionEmojis
+      })),
+      activeWakeCommand.id
+    );
+  }, [wakeCommands, activeWakeCommand, locale]);
   const unusedPrefixPresets = useMemo(() => {
     const usedTokens = new Set(wakeCommands.filter(c => c.kind === 'prefix').map(c => c.token.trim()));
     return QUICK_WAKE_PREFIX_PRESETS.filter(token => !usedTokens.has(token));
@@ -1877,6 +1922,21 @@ export function LarkAvatarPanel() {
                               {cmd.token.trim()}
                             </span>
                           )}
+                          {cmd.reactionEmojis && cmd.reactionEmojis.length > 0 && (
+                            <span
+                              data-testid={`wake-command-tab-emojis-${cmd.id}`}
+                              className="inline-flex shrink-0 items-center gap-0.5 rounded bg-zinc-100 px-1.5 py-px text-[11px] leading-none text-zinc-600"
+                            >
+                              {cmd.reactionEmojis.slice(0, 2).map(code => (
+                                <span key={code} aria-hidden="true">
+                                  {findLarkReactionEmoji(code)?.emoji || code}
+                                </span>
+                              ))}
+                              {cmd.reactionEmojis.length > 2 && (
+                                <span className="text-[10px] text-zinc-500">+{cmd.reactionEmojis.length - 2}</span>
+                              )}
+                            </span>
+                          )}
                           {!cmd.enabled && (
                             <span className="rounded-full bg-zinc-200/80 px-1.5 py-px text-[10px] font-medium text-zinc-500">
                               {L('停用', 'Off')}
@@ -2089,7 +2149,10 @@ export function LarkAvatarPanel() {
                     companionName={companion.name}
                     accountName={status.data?.account?.name}
                     onAdoptMain={triggerAdoptMain}
-                    tokenError={wakeValidation.errorsById[activeWakeCommand.id]}
+                    tokenError={wakeValidation.tokenErrorsById[activeWakeCommand.id]}
+                    occupiedReactionEmojis={occupiedEmojisForActiveWake}
+                    reactionEmojiError={wakeValidation.reactionEmojiErrorsById[activeWakeCommand.id]}
+                    promptTemplateError={wakeValidation.promptTemplateErrorsById[activeWakeCommand.id]}
                     locale={locale}
                   />
                 ) : (

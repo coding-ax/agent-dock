@@ -9,15 +9,19 @@ import {
   buildLarkAuthPayload,
   canSaveHardGate,
   canToggleHardGate,
+  createLarkBotReactionEmojiRule,
   formatLarkGroupToolsMigrationNotice,
   hydrateLarkAuthForm,
   isLarkAuthFormReady,
   normalizeLarkAckEmojiForm,
+  normalizeLarkBotReactionEmojiRulesForm,
+  normalizeLarkBotReactionTriggerForm,
   normalizeLarkGroupMainReplyMode,
   normalizeLarkSuperagentForm,
   normalizeLarkTurnSyncForm,
   parseExecArgsLines,
   resolveReasoningEffort,
+  validateLarkBotReactionEmojiRules,
   withSavedOption,
   type HardGateFormState
 } from './lark-config-form';
@@ -296,5 +300,69 @@ describe('Lark authMode & ClientAssertion form contract', () => {
     expect(en).toContain('incremental group messages');
     expect(en).toContain('Allowlists');
     expect(/[\u4e00-\u9fff]/.test(en.replace(/研发助手|运维助手/g, ''))).toBe(false);
+  });
+
+  it('normalizes, creates, and validates per-emoji command/prompt rules with conflict focus & zero CJK in en-US', () => {
+    const CJK_RE = /[\u4e00-\u9fff]/;
+
+    // Creation picks unique id and clean initial shape
+    const created = createLarkBotReactionEmojiRule([{ id: 'rule_1', enabled: true, emojis: ['Fire'], command: '/review' }]);
+    expect(created.id).toBe('rule_2');
+    expect(created.enabled).toBe(true);
+    expect(created.emojis).toEqual([]);
+
+    // Normalization deduplicates emojis & preserves concrete overrides while omitting empty emojiRules on trigger form
+    const normalizedRules = normalizeLarkBotReactionEmojiRulesForm([
+      {
+        id: 'r1',
+        enabled: true,
+        label: ' Code Review ',
+        emojis: ['🔥', 'fire', ':ok:'],
+        command: ' /review ',
+        prompt: ' Check edge cases ',
+        route: 'independent',
+        replyEnabled: true,
+        replyMode: 'thread'
+      }
+    ]);
+    expect(normalizedRules).toEqual([
+      {
+        id: 'r1',
+        enabled: true,
+        label: 'Code Review',
+        emojis: ['Fire', 'OK'],
+        command: '/review',
+        prompt: 'Check edge cases',
+        route: 'independent',
+        replyEnabled: true,
+        replyMode: 'thread'
+      }
+    ]);
+    expect(normalizeLarkBotReactionTriggerForm({ enabled: true, emojis: ['OK'], emojiRules: [] })).not.toHaveProperty('emojiRules');
+
+    // Empty emojis + missing command/prompt errors expose focusable fieldIds
+    const emptyErrZh = validateLarkBotReactionEmojiRules([
+      { id: 'r-empty', enabled: true, emojis: [], command: '', prompt: '' }
+    ], 'zh-CN');
+    expect(emptyErrZh.errorsById['r-empty']?.emojis).toContain('触发表情');
+    expect(emptyErrZh.errorsById['r-empty']?.action).toContain('/指令');
+    expect(emptyErrZh.firstErrorFieldId).toBe('reaction-emoji-rule-emojis-r-empty');
+
+    const emptyActionEn = validateLarkBotReactionEmojiRules([
+      { id: 'r-no-action', enabled: true, emojis: ['Fire'], command: '  ', prompt: '' }
+    ], 'en-US');
+    expect(emptyActionEn.firstErrorFieldId).toBe('reaction-emoji-rule-action-r-no-action');
+    expect(CJK_RE.test(emptyActionEn.firstError ?? '')).toBe(false);
+
+    // Cross-rule duplicate emoji conflict (Fire vs 🔥) flags both rules in zh-CN & en-US
+    const conflictEn = validateLarkBotReactionEmojiRules([
+      { id: 'r1', enabled: true, label: 'Review', emojis: ['Fire'], command: '/review' },
+      { id: 'r2', enabled: true, label: 'Summarize', emojis: ['🔥'], command: '/summarize' }
+    ], 'en-US');
+    expect(conflictEn.errorsById['r1']?.emojis).toContain('Fire');
+    expect(conflictEn.errorsById['r2']?.emojis).toContain('Fire');
+    expect(conflictEn.firstErrorFieldId).toBe('reaction-emoji-rule-emojis-r2');
+    expect(CJK_RE.test(conflictEn.errorsById['r1']?.emojis ?? '')).toBe(false);
+    expect(CJK_RE.test(conflictEn.errorsById['r2']?.emojis ?? '')).toBe(false);
   });
 });

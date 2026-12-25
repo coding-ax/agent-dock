@@ -1,5 +1,11 @@
 import { createHash } from 'node:crypto';
-import { RuntimeError } from '@agent-dock/agent-dock-shared';
+import {
+  MAX_WAKE_COMMAND_REACTION_EMOJIS,
+  RuntimeError,
+  matchesLarkReactionEmoji,
+  normalizeLarkReactionEmoji,
+  validateLarkReactionEmojiList
+} from '@agent-dock/agent-dock-shared';
 import type { LarkIncomingMessage } from './protocol/proto.js';
 import {
   BUILTIN_WAKE_COMMAND_MENTION_SELF_ID,
@@ -14,6 +20,7 @@ import {
   type LarkAvatarWakeCommand,
   type LarkAvatarWakeCommandKind,
   type LarkAvatarWakeCommandMatch,
+  type LarkAvatarWakeReactionMatch,
   type LarkAvatarWakeSessionScope
 } from './types.js';
 
@@ -23,6 +30,7 @@ export const MAX_WAKE_COMMANDS = 30;
 export const MAX_WAKE_PREFIX_LENGTH = 32;
 export const MAX_WAKE_LABEL_LENGTH = 40;
 export const MAX_WAKE_SIGNATURE_LENGTH = 100;
+export const MAX_WAKE_PROMPT_TEMPLATE_LENGTH = 2_000;
 
 const WAKE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 
@@ -87,6 +95,8 @@ export function materializeWakeCommand(
     token: command.token,
     ...(command.label?.trim() ? { label: command.label.trim() } : {}),
     enabled: command.enabled !== false,
+    ...(command.reactionEmojis?.length ? { reactionEmojis: [...command.reactionEmojis] } : {}),
+    ...(command.promptTemplate?.trim() ? { promptTemplate: command.promptTemplate.trim() } : {}),
     agentId: effective.agentId,
     model: effective.model,
     reasoningEffort: effective.reasoningEffort,
@@ -120,6 +130,8 @@ export function cloneWakeCommand(command: LarkAvatarWakeCommand): LarkAvatarWake
     token: command.token,
     ...(command.label ? { label: command.label } : {}),
     enabled: command.enabled,
+    ...(command.reactionEmojis?.length ? { reactionEmojis: [...command.reactionEmojis] } : {}),
+    ...(command.promptTemplate ? { promptTemplate: command.promptTemplate } : {}),
     ...(command.agentId !== undefined ? { agentId: command.agentId } : {}),
     ...(command.model !== undefined ? { model: command.model } : {}),
     ...(command.reasoningEffort !== undefined ? { reasoningEffort: command.reasoningEffort } : {}),
@@ -245,6 +257,7 @@ export function normalizeWakeCommandsForRead(
   }
   const seenIds = new Set<string>();
   const seenPrefixes = new Set<string>();
+  const seenReactionEmojis = new Set<string>();
   let hasMention = false;
   const parsed: LarkAvatarWakeCommand[] = [];
 
@@ -286,6 +299,25 @@ export function normalizeWakeCommandsForRead(
       : undefined;
     const enabled = typeof entry.enabled === 'boolean' ? entry.enabled : true;
 
+    let reactionEmojis: string[] | undefined;
+    if (Array.isArray(entry.reactionEmojis)) {
+      const normalizedEmojis: string[] = [];
+      for (const rawEmoji of entry.reactionEmojis) {
+        const normalized = normalizeLarkReactionEmoji(rawEmoji);
+        if (!normalized) continue;
+        const key = normalized.toLowerCase();
+        if (seenReactionEmojis.has(key)) continue;
+        seenReactionEmojis.add(key);
+        normalizedEmojis.push(normalized);
+        if (normalizedEmojis.length >= MAX_WAKE_COMMAND_REACTION_EMOJIS) break;
+      }
+      if (normalizedEmojis.length > 0) reactionEmojis = normalizedEmojis;
+    }
+
+    const promptTemplate = typeof entry.promptTemplate === 'string' && entry.promptTemplate.trim()
+      ? entry.promptTemplate.trim().slice(0, MAX_WAKE_PROMPT_TEMPLATE_LENGTH)
+      : undefined;
+
     const agentId = normalizeOptionalNonEmptyText(entry.agentId);
     const model = normalizeOptionalOverrideText(entry.model);
     const reasoningEffort = normalizeOptionalOverrideText(entry.reasoningEffort);
@@ -312,6 +344,8 @@ export function normalizeWakeCommandsForRead(
       token,
       ...(label ? { label } : {}),
       enabled,
+      ...(reactionEmojis ? { reactionEmojis } : {}),
+      ...(promptTemplate ? { promptTemplate } : {}),
       ...(agentId !== undefined ? { agentId } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
@@ -354,6 +388,7 @@ export function parseWakeCommandsForSave(
 
   const seenIds = new Set<string>();
   const seenPrefixes = new Set<string>();
+  const seenReactionEmojis = new Map<string, { id: string; display: string }>();
   let hasMention = false;
   const parsed: LarkAvatarWakeCommand[] = [];
 
@@ -420,6 +455,60 @@ export function parseWakeCommandsForSave(
       throw new RuntimeError('INVALID_WAKE_COMMANDS', `唤醒指令 ${id} 的 enabled 必须是布尔值`, 400);
     }
     const enabled = entry.enabled !== false;
+
+    const commandDisplay = label || (kind === 'mention' ? '@我' : token);
+    let reactionEmojis: string[] | undefined;
+    if (entry.reactionEmojis !== undefined && entry.reactionEmojis !== null) {
+      const checked = validateLarkReactionEmojiList(entry.reactionEmojis, MAX_WAKE_COMMAND_REACTION_EMOJIS);
+      if (!checked.ok) {
+        if (checked.reason === 'not_array') {
+          throw new RuntimeError('INVALID_WAKE_COMMANDS', `唤醒指令「${commandDisplay}」的专属触发表情必须是字符串数组`, 400);
+        }
+        if (checked.reason === 'too_many') {
+          throw new RuntimeError(
+            'INVALID_WAKE_COMMANDS',
+            `唤醒指令「${commandDisplay}」的专属触发表情最多配置 ${MAX_WAKE_COMMAND_REACTION_EMOJIS} 个`,
+            400
+          );
+        }
+        throw new RuntimeError(
+          'INVALID_WAKE_COMMANDS',
+          `唤醒指令「${commandDisplay}」包含无效的飞书表情代码，请输入常见表情或飞书 emoji_type（如 OK / Fire / THUMBSUP）`,
+          400
+        );
+      }
+      for (const emoji of checked.emojis) {
+        const key = emoji.toLowerCase();
+        const owner = seenReactionEmojis.get(key);
+        if (owner) {
+          throw new RuntimeError(
+            'INVALID_WAKE_COMMANDS',
+            `专属触发表情「${emoji}」已被唤醒指令「${owner.display}」占用，不能重复绑定到「${commandDisplay}」`,
+            400
+          );
+        }
+        seenReactionEmojis.set(key, { id, display: commandDisplay });
+      }
+      if (checked.emojis.length > 0) {
+        reactionEmojis = checked.emojis;
+      }
+    }
+
+    let promptTemplate: string | undefined;
+    if (entry.promptTemplate !== undefined && entry.promptTemplate !== null) {
+      if (typeof entry.promptTemplate !== 'string') {
+        throw new RuntimeError('INVALID_WAKE_COMMANDS', `唤醒指令「${commandDisplay}」的提示词模板必须是字符串`, 400);
+      }
+      const trimmedTemplate = entry.promptTemplate.trim();
+      if (trimmedTemplate.length > MAX_WAKE_PROMPT_TEMPLATE_LENGTH) {
+        throw new RuntimeError(
+          'INVALID_WAKE_COMMANDS',
+          `唤醒指令「${commandDisplay}」的提示词模板不能超过 ${MAX_WAKE_PROMPT_TEMPLATE_LENGTH} 字符`,
+          400
+        );
+      }
+      if (trimmedTemplate) promptTemplate = trimmedTemplate;
+    }
 
     let agentId: string | undefined;
     if (entry.agentId !== undefined && entry.agentId !== null) {
@@ -532,6 +621,8 @@ export function parseWakeCommandsForSave(
       token,
       ...(label ? { label } : {}),
       enabled,
+      ...(reactionEmojis ? { reactionEmojis } : {}),
+      ...(promptTemplate ? { promptTemplate } : {}),
       ...(agentId !== undefined ? { agentId } : {}),
       ...(model !== undefined ? { model } : {}),
       ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
@@ -716,7 +807,9 @@ export function resolveEffectiveWakeConfig(
           wakeCommandId: command.id,
           wakeCommandKind: command.kind,
           wakeCommandToken: command.token,
-          wakeCommandLabel: formatWakeCommandDisplay(command)
+          wakeCommandLabel: formatWakeCommandDisplay(command),
+          ...(command.reactionEmojis?.length ? { reactionEmojis: [...command.reactionEmojis] } : {}),
+          ...(command.promptTemplate?.trim() ? { promptTemplate: command.promptTemplate.trim() } : {})
         }
       : {}),
     agentId,
@@ -796,6 +889,53 @@ export function matchWakeCommand(
     : text.replace(/^@[^\s:：,，]+/, '');
   const prompt = rest.replace(/^[\s\u200b:：,，]+/, '').trim();
   return { command: enabledMention, prompt, matchedBy: 'mention' };
+}
+
+/**
+ * 按专属触发表情匹配启用中的唤醒指令：
+ * - 仅匹配 `enabled === true` 且配置了 `reactionEmojis` 的规则；
+ * - 同一分身内各指令的 `reactionEmojis` 互斥，命中首个即唯一确定。
+ */
+export function matchWakeCommandByReactionEmoji(
+  emojiType: unknown,
+  commands: readonly LarkAvatarWakeCommand[]
+): LarkAvatarWakeReactionMatch | undefined {
+  for (const command of commands) {
+    if (!command.enabled || !command.reactionEmojis?.length) continue;
+    const emoji = matchesLarkReactionEmoji(emojiType, command.reactionEmojis);
+    if (emoji) {
+      return { command, emoji };
+    }
+  }
+  return undefined;
+}
+
+/**
+ * 渲染唤醒指令的提示词模板（支持常见占位符；若不含占位符则原样返回指令说明）。
+ */
+export function renderWakePromptTemplate(
+  template: string,
+  vars: {
+    content: string;
+    emoji?: string;
+    command?: string;
+    sender?: string;
+    chat?: string;
+  }
+): { text: string; embeddedContent: boolean } {
+  const trimmed = template.trim();
+  if (!trimmed) return { text: '', embeddedContent: false };
+  const embeddedContent = /\{\{\s*(?:content|message)\s*\}\}/i.test(trimmed);
+  const text = trimmed.replace(/\{\{\s*(content|message|emoji|command|sender|chat)\s*\}\}/gi, (_match, rawKey: string) => {
+    const key = rawKey.toLowerCase();
+    if (key === 'content' || key === 'message') return vars.content;
+    if (key === 'emoji') return vars.emoji ?? '';
+    if (key === 'command') return vars.command ?? '';
+    if (key === 'sender') return vars.sender ?? '';
+    if (key === 'chat') return vars.chat ?? '';
+    return '';
+  });
+  return { text, embeddedContent };
 }
 
 /**

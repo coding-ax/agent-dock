@@ -46,6 +46,7 @@ import {
   type LarkReactionConfirmationTargetScope
 } from './reaction-confirmation.js';
 import {
+  cloneLarkBotReactionEmojiRule,
   defaultLarkBotReactionTriggerConfig,
   larkReactionTriggerAuditKey,
   larkReactionTriggerMigrationKey,
@@ -57,6 +58,8 @@ import {
   resolveEffectiveBotReactionTriggerConfig,
   toReactionTriggerSettings,
   validateLarkBotReactionTriggerConfigInput,
+  type LarkBotReactionEmojiRule,
+  type LarkBotReactionEmojiRuleInput,
   type LarkBotReactionTriggerConfig,
   type LarkBotReactionTriggerConfigInput,
   type LarkReactionTriggerAuditEntry,
@@ -80,6 +83,7 @@ export {
   type LarkReactionConfirmationConfig,
   type LarkReactionConfirmationConfigInput,
   type LarkReactionConfirmationTargetScope,
+  cloneLarkBotReactionEmojiRule,
   defaultLarkBotReactionTriggerConfig,
   larkReactionTriggerAuditKey,
   larkReactionTriggerMigrationKey,
@@ -90,6 +94,8 @@ export {
   resolveEffectiveBotReactionTriggerConfig,
   toReactionTriggerSettings,
   validateLarkBotReactionTriggerConfigInput,
+  type LarkBotReactionEmojiRule,
+  type LarkBotReactionEmojiRuleInput,
   type LarkBotReactionTriggerConfig,
   type LarkBotReactionTriggerConfigInput,
   type LarkReactionTriggerAuditEntry,
@@ -1303,7 +1309,13 @@ export async function applyReactionTriggerToBots(
       return {
         ...bot,
         revision: randomUUID(),
-        reactionTrigger: { ...appliedConfig, emojis: [...appliedConfig.emojis] }
+        reactionTrigger: {
+          ...appliedConfig,
+          emojis: [...appliedConfig.emojis],
+          ...(appliedConfig.emojiRules?.length
+            ? { emojiRules: appliedConfig.emojiRules.map(cloneLarkBotReactionEmojiRule) }
+            : {})
+        }
       };
     });
     if (updatedAppIds.length === 0) {

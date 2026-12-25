@@ -2,6 +2,8 @@ import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_LARK_ACK_REACTION_EMOJI,
   MAX_LARK_REACTION_TRIGGER_EMOJIS,
+  buildOccupiedReactionEmojiMap,
+  detectExclusiveReactionEmojiConflicts,
   findLarkReactionEmoji,
   larkReactionEmojiOptions,
   matchesLarkReactionEmoji,
@@ -90,5 +92,44 @@ describe('lark reaction emoji multi-value helpers (#148)', () => {
     expect(normalizeLarkReactionEmoji('🎯')).toBe('OKR');
     expect(normalizeLarkReactionEmoji('👎')).toBe('ThumbsDown');
     expect(normalizeLarkReactionEmoji('🚫')).toBe('NO');
+  });
+
+  it('detects mutually exclusive reaction emoji conflicts case-insensitively across aliases and builds occupied maps', () => {
+    const items = [
+      { id: 'cmd-review', label: '/review', emojis: ['fire', 'OK', 'Fire'] },
+      { id: 'cmd-summary', label: '/summary', emojis: ['🔥', 'DONE'] },
+      { id: 'cmd-translate', label: '/translate', emojis: ['👌', 'HEART'] }
+    ];
+    const { conflicts, ownersByKey } = detectExclusiveReactionEmojiConflicts(items);
+    expect(conflicts).toEqual([
+      {
+        emoji: 'Fire',
+        ownerId: 'cmd-review',
+        ownerLabel: '/review',
+        otherId: 'cmd-summary',
+        otherLabel: '/summary'
+      },
+      {
+        emoji: 'OK',
+        ownerId: 'cmd-review',
+        ownerLabel: '/review',
+        otherId: 'cmd-translate',
+        otherLabel: '/translate'
+      }
+    ]);
+    expect(ownersByKey.get('fire')).toEqual({ ownerId: 'cmd-review', ownerLabel: '/review', emoji: 'Fire' });
+    expect(ownersByKey.get('done')).toEqual({ ownerId: 'cmd-summary', ownerLabel: '/summary', emoji: 'DONE' });
+
+    expect(buildOccupiedReactionEmojiMap(items, 'cmd-summary')).toEqual({
+      fire: '/review',
+      ok: '/review',
+      heart: '/translate'
+    });
+    expect(buildOccupiedReactionEmojiMap(items)).toEqual({
+      fire: '/review',
+      ok: '/review',
+      done: '/summary',
+      heart: '/translate'
+    });
   });
 });

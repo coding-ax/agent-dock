@@ -565,9 +565,32 @@ export type LarkReactionConfirmationConfigInput = {
   targetScope?: LarkReactionConfirmTargetScope;
   ackReply?: boolean;
 };
+export type LarkBotReactionEmojiRule = {
+  id: string;
+  enabled: boolean;
+  label?: string;
+  emojis: string[];
+  command?: string;
+  prompt?: string;
+  route?: LarkAvatarReactionRoute;
+  replyEnabled?: boolean;
+  replyMode?: 'reply' | 'thread';
+};
+export type LarkBotReactionEmojiRuleInput = {
+  id?: string;
+  enabled?: boolean;
+  label?: string | null;
+  emojis?: string[];
+  command?: string | null;
+  prompt?: string | null;
+  route?: LarkAvatarReactionRoute | null;
+  replyEnabled?: boolean | null;
+  replyMode?: 'reply' | 'thread' | null;
+};
 export type LarkBotReactionTriggerConfig = {
   enabled: boolean;
   emojis: string[];
+  emojiRules?: LarkBotReactionEmojiRule[];
   route: LarkAvatarReactionRoute;
   replyEnabled: boolean;
   replyMode: 'reply' | 'thread';
@@ -581,6 +604,7 @@ export type LarkBotReactionTriggerConfigInput = {
   enabled?: boolean;
   emoji?: string;
   emojis?: string[];
+  emojiRules?: LarkBotReactionEmojiRuleInput[];
   route?: LarkAvatarReactionRoute;
   replyEnabled?: boolean;
   replyMode?: 'reply' | 'thread';
@@ -1030,6 +1054,8 @@ export type LarkAvatarWakeCommand = {
   token: string;
   label?: string;
   enabled: boolean;
+  reactionEmojis?: string[];
+  promptTemplate?: string;
   agentId?: string;
   model?: string;
   reasoningEffort?: string;

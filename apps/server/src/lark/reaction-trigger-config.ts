@@ -1,11 +1,18 @@
 import { randomUUID } from 'node:crypto';
 import {
+  MAX_LARK_REACTION_EMOJI_RULES,
+  MAX_LARK_REACTION_EMOJI_RULE_COMMAND_LENGTH,
+  MAX_LARK_REACTION_EMOJI_RULE_EMOJIS,
+  MAX_LARK_REACTION_EMOJI_RULE_LABEL_LENGTH,
+  MAX_LARK_REACTION_EMOJI_RULE_PROMPT_LENGTH,
   MAX_LARK_REACTION_TRIGGER_EMOJIS,
+  normalizeLarkReactionEmoji,
   resolveLarkReactionTriggerEmojis,
   validateLarkReactionEmojiList,
   type ConfigRepository
 } from '@agent-dock/agent-dock-shared';
 import type {
+  LarkReactionEmojiRule,
   LarkReactionMultiBotMode,
   LarkReactionRoute,
   LarkReactionSessionScope,
@@ -32,11 +39,27 @@ export const larkReactionTriggerMigrationKey = 'lark.bots.reaction_trigger_migra
 export const larkReactionTriggerAuditKey = 'lark.reaction_trigger.audit';
 export const MAX_REACTION_TRIGGER_AUDIT_ENTRIES = 100;
 
+export type LarkBotReactionEmojiRule = LarkReactionEmojiRule;
+
+export interface LarkBotReactionEmojiRuleInput {
+  id?: string;
+  enabled?: boolean;
+  label?: string | null;
+  emojis?: string[];
+  command?: string | null;
+  prompt?: string | null;
+  route?: LarkReactionRoute | null;
+  replyEnabled?: boolean | null;
+  replyMode?: LarkReactionReplyMode | null;
+}
+
 export interface LarkBotReactionTriggerConfig {
   /** 是否开启本机器人的表情触发任务（默认 false）。 */
   enabled: boolean;
-  /** 多选触发表情代码列表（规范化飞书 emoji_type，去重保序，最多 10 个）。 */
+  /** 多选触发表情代码列表（通用兜底；规范化飞书 emoji_type，去重保序，最多 10 个）。 */
   emojis: string[];
+  /** 可选：按不同表情映射不同 /指令或提示词的专属规则列表（优先级高于通用 emojis）。 */
+  emojiRules?: LarkBotReactionEmojiRule[];
   /** 命中后的默认路由：main（主会话）| independent（独立轮次）| ask（先询问）。 */
   route: LarkReactionRoute;
   /** 本轮完成后是否将最终回答静默回复回原飞书消息（默认 false）。 */
@@ -60,6 +83,8 @@ export interface LarkBotReactionTriggerConfigInput {
   /** 兼容单值写法：未传 emojis 时回退为单元素数组。 */
   emoji?: string;
   emojis?: string[];
+  /** 可选：按表情映射规则；未传时保留已有规则，传 `[]` 时清空规则。 */
+  emojiRules?: LarkBotReactionEmojiRuleInput[];
   route?: LarkReactionRoute;
   replyEnabled?: boolean;
   replyMode?: LarkReactionReplyMode;
@@ -141,6 +166,267 @@ function normalizeRouteLenient(value: unknown, fallback: LarkReactionRoute): Lar
   return routeFromUnknown(value) ?? fallback;
 }
 
+const EMOJI_RULE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+
+export function cloneLarkBotReactionEmojiRule(rule: LarkBotReactionEmojiRule): LarkBotReactionEmojiRule {
+  return {
+    id: rule.id,
+    enabled: rule.enabled !== false,
+    ...(rule.label?.trim() ? { label: rule.label.trim() } : {}),
+    emojis: [...rule.emojis],
+    ...(rule.command?.trim() ? { command: rule.command.trim() } : {}),
+    ...(rule.prompt?.trim() ? { prompt: rule.prompt.trim() } : {}),
+    ...(rule.route !== undefined ? { route: rule.route } : {}),
+    ...(rule.replyEnabled !== undefined ? { replyEnabled: rule.replyEnabled } : {}),
+    ...(rule.replyMode !== undefined ? { replyMode: rule.replyMode } : {})
+  };
+}
+
+function normalizeEmojiRulesLenient(raw: unknown): LarkBotReactionEmojiRule[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  const seenIds = new Set<string>();
+  const seenEmojis = new Set<string>();
+  const rules: LarkBotReactionEmojiRule[] = [];
+
+  for (let idx = 0; idx < raw.length; idx += 1) {
+    const entry = raw[idx];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    let id = typeof obj.id === 'string' && EMOJI_RULE_ID_RE.test(obj.id.trim()) ? obj.id.trim() : '';
+    if (!id || seenIds.has(id)) {
+      let seq = idx + 1;
+      while (seenIds.has(`rule_${seq}`)) seq += 1;
+      id = `rule_${seq}`;
+    }
+    const rawEmojis = Array.isArray(obj.emojis) ? obj.emojis : [];
+    const emojis: string[] = [];
+    for (const item of rawEmojis) {
+      const normalized = normalizeLarkReactionEmoji(item);
+      if (!normalized) continue;
+      const key = normalized.toLowerCase();
+      if (seenEmojis.has(key)) continue;
+      seenEmojis.add(key);
+      emojis.push(normalized);
+      if (emojis.length >= MAX_LARK_REACTION_EMOJI_RULE_EMOJIS) break;
+    }
+    if (emojis.length === 0) continue;
+    const command = typeof obj.command === 'string'
+      ? obj.command.replace(/[\r\n]+/g, ' ').trim().slice(0, MAX_LARK_REACTION_EMOJI_RULE_COMMAND_LENGTH)
+      : '';
+    const prompt = typeof obj.prompt === 'string'
+      ? obj.prompt.trim().slice(0, MAX_LARK_REACTION_EMOJI_RULE_PROMPT_LENGTH)
+      : '';
+    if (!command && !prompt) continue;
+
+    seenIds.add(id);
+    const label = typeof obj.label === 'string' && obj.label.trim()
+      ? obj.label.trim().slice(0, MAX_LARK_REACTION_EMOJI_RULE_LABEL_LENGTH)
+      : undefined;
+    const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : true;
+    const route = obj.route === 'private_chat'
+      ? 'main'
+      : routeFromUnknown(obj.route);
+    const replyEnabled = typeof obj.replyEnabled === 'boolean' ? obj.replyEnabled : undefined;
+    const replyMode: LarkReactionReplyMode | undefined = obj.replyMode === 'thread'
+      ? 'thread'
+      : obj.replyMode === 'reply'
+        ? 'reply'
+        : undefined;
+
+    rules.push({
+      id,
+      enabled,
+      ...(label ? { label } : {}),
+      emojis,
+      ...(command ? { command } : {}),
+      ...(prompt ? { prompt } : {}),
+      ...(route !== undefined ? { route } : {}),
+      ...(replyEnabled !== undefined ? { replyEnabled } : {}),
+      ...(replyMode !== undefined ? { replyMode } : {})
+    });
+    if (rules.length >= MAX_LARK_REACTION_EMOJI_RULES) break;
+  }
+  return rules;
+}
+
+function validateEmojiRulesStrict(raw: unknown): LarkBotReactionEmojiRule[] {
+  if (!Array.isArray(raw)) {
+    throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', '按表情映射规则（emojiRules）必须是数组', 400);
+  }
+  if (raw.length > MAX_LARK_REACTION_EMOJI_RULES) {
+    throw new LarkServiceError(
+      'INVALID_REACTION_TRIGGER_CONFIG',
+      `按表情映射规则最多配置 ${MAX_LARK_REACTION_EMOJI_RULES} 条`,
+      400
+    );
+  }
+  const seenIds = new Set<string>();
+  const seenEmojis = new Map<string, { id: string; display: string }>();
+  const rules: LarkBotReactionEmojiRule[] = [];
+
+  for (let index = 0; index < raw.length; index += 1) {
+    const entry = raw[index];
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `第 ${index + 1} 条表情映射规则格式无效`, 400);
+    }
+    const obj = entry as Record<string, unknown>;
+    let id: string;
+    if (obj.id !== undefined && obj.id !== null) {
+      if (typeof obj.id !== 'string' || !EMOJI_RULE_ID_RE.test(obj.id.trim())) {
+        throw new LarkServiceError(
+          'INVALID_REACTION_TRIGGER_CONFIG',
+          `第 ${index + 1} 条表情映射规则的 id 必须由 1-64 位字母、数字、下划线或短横线组成`,
+          400
+        );
+      }
+      id = obj.id.trim();
+      if (seenIds.has(id)) {
+        throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `表情映射规则 id 重复：${id}`, 400);
+      }
+    } else {
+      let seq = index + 1;
+      while (seenIds.has(`rule_${seq}`)) seq += 1;
+      id = `rule_${seq}`;
+    }
+    seenIds.add(id);
+
+    if (obj.enabled !== undefined && typeof obj.enabled !== 'boolean') {
+      throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `第 ${index + 1} 条表情映射规则的启用状态必须是布尔值`, 400);
+    }
+    const enabled = obj.enabled !== false;
+
+    let label: string | undefined;
+    if (obj.label !== undefined && obj.label !== null) {
+      if (typeof obj.label !== 'string') {
+        throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `第 ${index + 1} 条表情映射规则的名称必须是字符串`, 400);
+      }
+      const trimmed = obj.label.trim();
+      if (trimmed) label = trimmed.slice(0, MAX_LARK_REACTION_EMOJI_RULE_LABEL_LENGTH);
+    }
+
+    let command: string | undefined;
+    if (obj.command !== undefined && obj.command !== null) {
+      if (typeof obj.command !== 'string') {
+        throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `第 ${index + 1} 条表情映射规则的 /指令必须是字符串`, 400);
+      }
+      const trimmed = obj.command.trim();
+      if (/[\r\n]/.test(trimmed)) {
+        throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `第 ${index + 1} 条表情映射规则的 /指令不能包含换行`, 400);
+      }
+      if (trimmed.length > MAX_LARK_REACTION_EMOJI_RULE_COMMAND_LENGTH) {
+        throw new LarkServiceError(
+          'INVALID_REACTION_TRIGGER_CONFIG',
+          `第 ${index + 1} 条表情映射规则的 /指令不能超过 ${MAX_LARK_REACTION_EMOJI_RULE_COMMAND_LENGTH} 字符`,
+          400
+        );
+      }
+      if (trimmed) command = trimmed;
+    }
+
+    let prompt: string | undefined;
+    if (obj.prompt !== undefined && obj.prompt !== null) {
+      if (typeof obj.prompt !== 'string') {
+        throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `第 ${index + 1} 条表情映射规则的提示词必须是字符串`, 400);
+      }
+      const trimmed = obj.prompt.trim();
+      if (trimmed.length > MAX_LARK_REACTION_EMOJI_RULE_PROMPT_LENGTH) {
+        throw new LarkServiceError(
+          'INVALID_REACTION_TRIGGER_CONFIG',
+          `第 ${index + 1} 条表情映射规则的提示词不能超过 ${MAX_LARK_REACTION_EMOJI_RULE_PROMPT_LENGTH} 字符`,
+          400
+        );
+      }
+      if (trimmed) prompt = trimmed;
+    }
+
+    const displayName = label || command || `规则 ${index + 1}`;
+
+    const checkedEmojis = validateLarkReactionEmojiList(obj.emojis, MAX_LARK_REACTION_EMOJI_RULE_EMOJIS);
+    if (!checkedEmojis.ok) {
+      if (checkedEmojis.reason === 'not_array') {
+        throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `规则「${displayName}」的触发表情必须是数组`, 400);
+      }
+      if (checkedEmojis.reason === 'too_many') {
+        throw new LarkServiceError(
+          'INVALID_REACTION_TRIGGER_CONFIG',
+          `规则「${displayName}」最多绑定 ${MAX_LARK_REACTION_EMOJI_RULE_EMOJIS} 个表情`,
+          400
+        );
+      }
+      throw new LarkServiceError(
+        'INVALID_REACTION_TRIGGER_CONFIG',
+        `规则「${displayName}」包含无效的飞书表情代码，请使用常见表情或合法 emoji_type`,
+        400
+      );
+    }
+    if (checkedEmojis.emojis.length === 0) {
+      throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `规则「${displayName}」至少需要选择 1 个触发表情`, 400);
+    }
+    for (const emoji of checkedEmojis.emojis) {
+      const key = emoji.toLowerCase();
+      const owner = seenEmojis.get(key);
+      if (owner) {
+        throw new LarkServiceError(
+          'INVALID_REACTION_TRIGGER_CONFIG',
+          `表情「${emoji}」已被规则「${owner.display}」占用，不能重复绑定到「${displayName}」`,
+          400
+        );
+      }
+      seenEmojis.set(key, { id, display: displayName });
+    }
+
+    if (!command && !prompt) {
+      throw new LarkServiceError(
+        'INVALID_REACTION_TRIGGER_CONFIG',
+        `规则「${displayName}」至少需要填写「/指令」或「专属提示词」中的一项`,
+        400
+      );
+    }
+
+    let route: LarkReactionRoute | undefined;
+    if (obj.route !== undefined && obj.route !== null && obj.route !== '') {
+      if (obj.route === 'private_chat') {
+        route = 'main';
+      } else {
+        const parsed = routeFromUnknown(obj.route);
+        if (!parsed) {
+          throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `规则「${displayName}」的路由只能是 main、independent 或 ask`, 400);
+        }
+        route = parsed;
+      }
+    }
+
+    let replyEnabled: boolean | undefined;
+    if (obj.replyEnabled !== undefined && obj.replyEnabled !== null) {
+      if (typeof obj.replyEnabled !== 'boolean') {
+        throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `规则「${displayName}」的回发飞书开关必须是布尔值`, 400);
+      }
+      replyEnabled = obj.replyEnabled;
+    }
+
+    let replyMode: LarkReactionReplyMode | undefined;
+    if (obj.replyMode !== undefined && obj.replyMode !== null && obj.replyMode !== '') {
+      if (obj.replyMode !== 'reply' && obj.replyMode !== 'thread') {
+        throw new LarkServiceError('INVALID_REACTION_TRIGGER_CONFIG', `规则「${displayName}」的回发方式只能是 reply 或 thread`, 400);
+      }
+      replyMode = obj.replyMode;
+    }
+
+    rules.push({
+      id,
+      enabled,
+      ...(label ? { label } : {}),
+      emojis: checkedEmojis.emojis,
+      ...(command ? { command } : {}),
+      ...(prompt ? { prompt } : {}),
+      ...(route !== undefined ? { route } : {}),
+      ...(replyEnabled !== undefined ? { replyEnabled } : {}),
+      ...(replyMode !== undefined ? { replyMode } : {})
+    });
+  }
+  return rules;
+}
+
 /** 从持久化记录或可选输入安全还原 `LarkBotReactionTriggerConfig`（容忍旧数据与缺失字段）。 */
 export function normalizeLarkBotReactionTriggerConfig(
   input?: LarkBotReactionTriggerConfigInput | null,
@@ -149,9 +435,11 @@ export function normalizeLarkBotReactionTriggerConfig(
   const baseEmojis = resolveLarkReactionTriggerEmojis({
     reactionTriggerEmojis: fallback.emojis
   });
+  const baseEmojiRules = normalizeEmojiRulesLenient(fallback.emojiRules);
   const base: LarkBotReactionTriggerConfig = {
     enabled: typeof fallback.enabled === 'boolean' ? fallback.enabled : defaultLarkBotReactionTriggerConfig.enabled,
     emojis: baseEmojis,
+    ...(baseEmojiRules.length > 0 ? { emojiRules: baseEmojiRules } : {}),
     route: normalizeRouteLenient(fallback.route, defaultLarkBotReactionTriggerConfig.route),
     replyEnabled: typeof fallback.replyEnabled === 'boolean' ? fallback.replyEnabled : defaultLarkBotReactionTriggerConfig.replyEnabled,
     replyMode: normalizeReplyMode(fallback.replyMode, defaultLarkBotReactionTriggerConfig.replyMode),
@@ -169,9 +457,13 @@ export function normalizeLarkBotReactionTriggerConfig(
     : input.emoji !== undefined
       ? resolveLarkReactionTriggerEmojis({ reactionTriggerEmoji: input.emoji })
       : base.emojis;
+  const emojiRules = input.emojiRules !== undefined
+    ? normalizeEmojiRulesLenient(input.emojiRules)
+    : baseEmojiRules;
   return {
     enabled: typeof input.enabled === 'boolean' ? input.enabled : base.enabled,
     emojis,
+    ...(emojiRules.length > 0 ? { emojiRules } : {}),
     route: input.route !== undefined ? normalizeRouteLenient(input.route, base.route) : base.route,
     replyEnabled: typeof input.replyEnabled === 'boolean' ? input.replyEnabled : base.replyEnabled,
     replyMode: input.replyMode !== undefined ? normalizeReplyMode(input.replyMode, base.replyMode) : base.replyMode,
@@ -289,9 +581,14 @@ export function validateLarkBotReactionTriggerConfigInput(
     sessionScope = parsed;
   }
 
+  const emojiRules = input.emojiRules !== undefined
+    ? validateEmojiRulesStrict(input.emojiRules)
+    : (base.emojiRules ? base.emojiRules.map(cloneLarkBotReactionEmojiRule) : []);
+
   return {
     enabled: typeof input.enabled === 'boolean' ? input.enabled : base.enabled,
     emojis,
+    ...(emojiRules.length > 0 ? { emojiRules } : {}),
     route,
     replyEnabled: typeof input.replyEnabled === 'boolean' ? input.replyEnabled : base.replyEnabled,
     replyMode,
@@ -397,6 +694,9 @@ export function toReactionTriggerSettings(
     enabled: normalized.enabled,
     emoji: normalized.emojis[0] ?? '',
     emojis: [...normalized.emojis],
+    ...(normalized.emojiRules?.length
+      ? { emojiRules: normalized.emojiRules.map(cloneLarkBotReactionEmojiRule) }
+      : {}),
     route: normalized.route,
     ignoreBots: normalized.ignoreBots,
     targetScope: normalized.targetScope,
