@@ -1455,7 +1455,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         lineage
       )
     : undefined;
-  if (options.assistant && !listeningDisabled && sessionBindingLookup && options.config) {
+  if (options.assistant && typeof options.assistant.lifecycle?.setLarkPort === 'function' && !listeningDisabled && sessionBindingLookup && options.config) {
     const resolveHandoffMentionOpenId = async (input: {
       sessionId: string;
       appId?: string;
@@ -1746,7 +1746,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
     });
   }
 
-  const unsubscribeElderLarkTurn = !listeningDisabled && options.assistant && options.runtime && typeof options.runtime.onTurnEvent === 'function'
+  const unsubscribeElderLarkTurn = !listeningDisabled && options.assistant && typeof options.assistant.lifecycle?.notifyLarkElderTurn === 'function' && options.runtime && typeof options.runtime.onTurnEvent === 'function'
     ? options.runtime.onTurnEvent(event => {
         if (event.kind === 'waiting_approval' || !event.taskId) return;
         const mainId = options.assistant?.mainSessionId;

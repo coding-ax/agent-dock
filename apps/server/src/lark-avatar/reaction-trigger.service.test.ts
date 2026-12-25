@@ -1626,4 +1626,157 @@ describe('Lark avatar per-command exclusive reaction emoji routing', () => {
       ]
     })).rejects.toThrow(/Fire.*不能重复绑定/);
   });
+
+  it('isolates per-command emoji triggers into distinct sessions and preserves promptTemplate across #196 restart replay', async () => {
+    const store = new LarkAvatarStore(':memory:');
+    stores.push(store);
+    const wakeCommands = [
+      {
+        id: 'prefix-review',
+        kind: 'prefix' as const,
+        token: '/review',
+        label: '代码评审',
+        enabled: true,
+        reactionEmojis: ['Fire'],
+        promptTemplate: '【评审模板】{{content}}'
+      },
+      {
+        id: 'prefix-summary',
+        kind: 'prefix' as const,
+        token: '/summary',
+        label: '要点总结',
+        enabled: true,
+        reactionEmojis: ['DONE'],
+        promptTemplate: '【总结模板】{{content}}'
+      }
+    ];
+    store.saveState({
+      id: 'default',
+      state: 'connected',
+      createdAt: now().toISOString(),
+      config: baseConfig({
+        reactionTriggerEnabled: false,
+        reactionTriggerEmoji: '',
+        reactionTriggerEmojis: [],
+        contextScope: 'chat',
+        wakeCommandsVersion: 2,
+        wakeCommands
+      }),
+      updatedAt: now().toISOString()
+    });
+    store.saveCredentials(credentials);
+
+    const started: Array<{ id: string; source?: string; sourceId?: string }> = [];
+    const sentPrompts: Array<{ sessionId: string; prompt: string }> = [];
+    const runtime: LarkAvatarRuntime = {
+      listSessions: async () => started.map(item => ({ id: item.id, source: item.source, sourceId: item.sourceId, state: 'idle' })),
+      start: async input => {
+        const id = `ses_${started.length + 1}`;
+        started.push({ id, source: input.source, sourceId: input.sourceId });
+        return { id };
+      },
+      getSession: async id => started.find(item => item.id === id) ? { id, agentId: 'codex' } : undefined,
+      send: async (sessionId, prompt) => {
+        sentPrompts.push({ sessionId, prompt });
+        return { finalText: 'done' };
+      },
+      dispatch: async (sessionId, _prompt, _mode, agentPrompt) => {
+        sentPrompts.push({ sessionId, prompt: agentPrompt ?? '' });
+        return { id: `task_${sentPrompts.length}`, status: 'queued' };
+      }
+    };
+
+    const client1 = fakeClient();
+    const service1 = new LarkAvatarService({
+      store,
+      runtime,
+      workspace: '/tmp/avatar-work',
+      clientFactory: () => client1.client,
+      clock: now,
+      queueNoticeDelayMs: -1,
+      log: { info() {}, warn() {} }
+    });
+    services.push(service1);
+    service1.start();
+
+    // 1. 同群两条不同自定义指令的专属表情触发（未显式配置 sessionScope），按 #196 wakeCommandId 隔离为独立会话
+    const r1 = await service1.handleReaction(
+      { messageId: 'om_iso_1', emojiType: 'Fire', operatorId: 'ou_me', operatorType: 'user', actionTime: '5001' },
+      port({ getMessage: vi.fn(async () => ({ ...message, messageId: 'om_iso_1', webChatId: '7654321' })) })
+    );
+    const r2 = await service1.handleReaction(
+      { messageId: 'om_iso_2', emojiType: 'DONE', operatorId: 'ou_me', operatorType: 'user', actionTime: '5002' },
+      port({ getMessage: vi.fn(async () => ({ ...message, messageId: 'om_iso_2', webChatId: '7654321' })) })
+    );
+    expect(r1).toMatchObject({ ok: true, action: 'trigger', sessionId: 'ses_1' });
+    expect(r2).toMatchObject({ ok: true, action: 'trigger', sessionId: 'ses_2' });
+    expect(started[0]?.sourceId).not.toBe(started[1]?.sourceId);
+
+    // 2. 模拟进程重启前 SQLite 存在一条 queued 的 /review 文本触发，重启后 recoverPendingTriggers 保留 promptTemplate 并复用 /review 会话
+    const item = {
+      id: 'item_replay_review',
+      threadKey: 'lark:7654321',
+      messageId: 'om_replay_review',
+      chatId: '7654321',
+      chatType: 'group',
+      title: '/review 检查鉴权边界',
+      tier: 'fyi' as const,
+      state: 'queued' as const,
+      occurredAt: now().toISOString(),
+      receivedAt: now().toISOString(),
+      payload: {}
+    };
+    store.upsertInbox(item);
+    store.enqueuePendingTrigger({
+      id: 'ptrig_replay_review',
+      itemId: item.id,
+      messageId: item.messageId,
+      chatId: item.chatId,
+      queueKey: `avatar:${started[0]!.sourceId}`,
+      state: 'queued',
+      payload: {
+        item,
+        message: {
+          messageId: item.messageId,
+          type: 4,
+          fromId: '42',
+          chatId: '7654321',
+          chatType: 'group',
+          createTime: now().getTime(),
+          content: '/review 检查鉴权边界',
+          rootId: '',
+          parentId: '',
+          threadId: '',
+          position: 1,
+          cid: 'cid_1',
+          atUserIds: [],
+          atMe: false,
+          raw: {}
+        },
+        prompt: '检查鉴权边界',
+        matchedWake: { command: wakeCommands[0]!, prompt: '检查鉴权边界', matchedBy: 'prefix' }
+      },
+      enqueuedAt: now().toISOString(),
+      updatedAt: now().toISOString(),
+      attempts: 0
+    });
+
+    const client2 = fakeClient();
+    const service2 = new LarkAvatarService({
+      store,
+      runtime,
+      workspace: '/tmp/avatar-work',
+      clientFactory: () => client2.client,
+      clock: now,
+      queueNoticeDelayMs: -1,
+      log: { info() {}, warn() {} }
+    });
+    services.push(service2);
+    service2.start();
+
+    await vi.waitFor(() => expect(sentPrompts).toHaveLength(3));
+    expect(sentPrompts[2]?.sessionId).toBe('ses_1');
+    expect(sentPrompts[2]?.prompt).toContain('【评审模板】检查鉴权边界');
+    expect(store.pendingTriggerCounts()).toEqual({ queued: 0, running: 0 });
+  });
 });
