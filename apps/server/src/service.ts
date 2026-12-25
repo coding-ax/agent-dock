@@ -366,6 +366,21 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
         }
         return dispatched;
       },
+      lifecycleNotifications: {
+        isHandoffReminderEnabled: async () => {
+          if (!notifications) return true;
+          const cfg = await notifications.getEffectiveConfig();
+          return cfg.enabled && cfg.events.lifecycleHandoff;
+        },
+        emitLifecycleHandoff: async input => {
+          if (!notifications) return { dispatched: false, reason: 'unavailable' };
+          return notifications.emitLifecycleHandoff(input);
+        },
+        emitLifecycleTidy: async input => {
+          if (!notifications) return { dispatched: false, reason: 'unavailable' };
+          return notifications.emitLifecycleTidy(input);
+        }
+      },
       // larkAvatar 在下面才构造；回调在真正发草稿时才解析到实例。
       sendLarkReply: input => {
         if (!larkAvatar) throw new Error('飞书替身尚未初始化');

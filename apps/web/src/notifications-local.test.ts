@@ -159,6 +159,31 @@ describe('notifications-local: 本机偏好、降级检测与防打扰矩阵', (
     expect(formatted.title).toContain('生产部署');
     expect(formatted.title).toContain('请你拍板');
     expect(formatted.body).toContain('12s');
+
+    const handoffFormatted = formatClientNotificationText({
+      id: 'n_handoff',
+      kind: 'lifecycle_handoff',
+      sessionId: 'ses_main',
+      handoffId: 'ahand_1',
+      agentId: 'codex',
+      sessionTitle: '橘座',
+      summary: '已达到交接阈值（累计 Token 4507.0m/1000.0m）',
+      timestamp: '2026-12-20T08:00:00.000Z'
+    });
+    expect(handoffFormatted.title).toContain('橘座');
+    expect(handoffFormatted.title).toContain('建议交接退休');
+    expect(handoffFormatted.body).toContain('4507.0m');
+
+    const tidyFormatted = formatClientNotificationText({
+      id: 'n_tidy',
+      kind: 'lifecycle_tidy',
+      sessionId: 'ses_main',
+      agentId: 'codex',
+      sessionTitle: '橘座',
+      summary: '已启动自动整理记忆轮次',
+      timestamp: '2026-12-20T08:00:00.000Z'
+    });
+    expect(tidyFormatted.title).toContain('自动整理记忆');
   });
 
   it('pruneSessions 自动裁剪已归档/已删除会话，并保留活跃会话与无会话系统提醒', () => {

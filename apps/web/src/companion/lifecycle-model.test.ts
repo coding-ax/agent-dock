@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AssistantLifecycleLight, HandoffState, HandoffSummary, HandoffTransfer } from '../api';
 import {
-  agePercent, archiveSourceLabel, ceremonyPhase, ceremonySteps, diffLifecycle, earlyHandoffEntry, formatMetricValue, formatReason, handoffFlagVisible,
+  agePercent, archiveSourceLabel, ceremonyPhase, ceremonySteps, diffLifecycle, earlyHandoffEntry, formatMetricValue, formatReason, formatThresholdInput, handoffFlagVisible,
   handoffInvite, isCeremonyFinal, isCeremonyRunning, isLineageSource, isSystemRoundOrigin, LIFE_STAGES, lifecycleBubble, nextStage,
-  openRetireCeremony, proposeEarlyHandoff, retireEntry, stageBadge, STAGE_FLOORS, stageCatLabel, systemRoundCopy, transferKindLabel, transferSummary
+  openRetireCeremony, parseThresholdInput, proposeEarlyHandoff, retireEntry, stageBadge, stageChipPresentation, STAGE_FLOORS, stageCatLabel, systemRoundCopy, transferKindLabel, transferSummary
 } from './lifecycle-model';
 
 const summary = (patch: Partial<HandoffSummary> & { id: string; state: HandoffState }): HandoffSummary => ({
@@ -39,8 +39,47 @@ describe('cat aging copy', () => {
     expect(formatMetricValue('contextPercent', 91.6)).toBe('92%');
     expect(formatMetricValue('uptimeDays', 14.26)).toBe('14.3 天');
     expect(formatMetricValue('rounds', 640)).toBe('640');
+    expect(formatMetricValue('totalTurns', 1250)).toBe('1250');
+    expect(formatMetricValue('totalTokens', 4_507_000_000)).toBe('4507.0m');
+    expect(formatMetricValue('totalTokens', 250_000)).toBe('250k');
     expect(formatMetricValue('contextPercent', undefined)).toBe('—');
     expect(formatReason({ metric: 'closedNotes', level: 'tidy', value: 45, threshold: 40 })).toBe('已完成便签 45/40');
+    expect(formatReason({ metric: 'totalTokens', level: 'handoff', value: 4_507_000_000, threshold: 1_000_000_000 })).toBe('累计 Token 4507.0m/1000.0m');
+    expect(formatThresholdInput('totalTokens', 200_000_000)).toBe('200m');
+    expect(formatThresholdInput('totalTokens', 1_000_000_000)).toBe('1000m');
+    expect(parseThresholdInput('200m')).toBe(200_000_000);
+    expect(parseThresholdInput('1b')).toBe(1_000_000_000);
+    expect(parseThresholdInput('')).toBeNull();
+  });
+
+  it('distinguishes historical peak elder stage from an active pending handover proposal', () => {
+    const elderNoProposal = light({
+      cat: { id: 'acat_1', familyId: 'afam_1', generation: 1, name: '团子', lifeStage: 'elder', peakAgeScore: 0.92, rounds: 120, adoptedAt: '2026-11-01T08:00:00.000Z' },
+      metrics: { rounds: 120, totalTurns: 980, compactions: 3, contextPercent: 18, totalTokens: 450_000_000, uptimeDays: 12.5 }
+    });
+    const peakOnly = stageChipPresentation(elderNoProposal, '主会话');
+    expect(peakOnly.pendingProposal).toBe(false);
+    expect(peakOnly.peakElderWithoutProposal).toBe(true);
+    expect(peakOnly.tooltip).toContain('历史峰值');
+    expect(peakOnly.tooltip).toContain('暂无待处理交接提议');
+    expect(peakOnly.tooltip).toContain('450.0m');
+    expect(peakOnly.tooltip).toContain('含系统 980');
+
+    const elderWithProposal = light({
+      cat: elderNoProposal.cat,
+      metrics: elderNoProposal.metrics,
+      handoff: summary({
+        id: 'ahand_pending',
+        state: 'proposed',
+        trigger: 'threshold',
+        reasons: [{ metric: 'totalTokens', level: 'handoff', value: 4_507_000_000, threshold: 1_000_000_000 }]
+      })
+    });
+    const pending = stageChipPresentation(elderWithProposal, '主会话');
+    expect(pending.pendingProposal).toBe(true);
+    expect(pending.peakElderWithoutProposal).toBe(false);
+    expect(pending.tooltip).toContain('待确认交接提议');
+    expect(pending.tooltip).toContain('4507.0m');
   });
 
   it('gets more direct about handing off as the cat ages', () => {

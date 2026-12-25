@@ -5,7 +5,8 @@ import type {
   TaskCheck, TaskReviewRecord, TaskSupersession, WatchMode, WatchRecord, WatchState
 } from './types.js';
 import type {
-  ArchiveBatch, ArchiveSource, CatRecord, CatState, HandoffOutcome, HandoffPackage, HandoffRecord, HandoffState,
+  ArchiveBatch, ArchiveSource, CatRecord, CatState, ElderNagSnoozeRecord, HandoffOutcome, HandoffPackage, HandoffRecord,
+  HandoffReminderChannel, HandoffReminderRecord, HandoffReminderStatus, HandoffState,
   HandoffStepRecord, HandoffSuccessorConfig, HandoffTrigger, LifeStage, LifecycleMetrics, MaintenanceRun, MaintenanceState, MetricReason,
   TransferKind, TransferRecord, TransferStatus
 } from './lifecycle.js';
@@ -74,6 +75,18 @@ export const ASSISTANT_SCHEMA = `
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, confirmed_at TEXT, completed_at TEXT
   );
   CREATE INDEX IF NOT EXISTS assistant_handoffs_state ON assistant_handoffs(state, created_at);
+  CREATE TABLE IF NOT EXISTS assistant_handoff_reminders (
+    id TEXT PRIMARY KEY, handoff_id TEXT NOT NULL, channel TEXT NOT NULL, state_key TEXT NOT NULL,
+    status TEXT NOT NULL, app_id TEXT, chat_id TEXT, message_id TEXT, card_id TEXT, error TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    UNIQUE(handoff_id, channel, state_key)
+  );
+  CREATE INDEX IF NOT EXISTS assistant_handoff_reminders_handoff ON assistant_handoff_reminders(handoff_id);
+  CREATE INDEX IF NOT EXISTS assistant_handoff_reminders_message ON assistant_handoff_reminders(message_id);
+  CREATE TABLE IF NOT EXISTS assistant_elder_nag_snooze (
+    cat_id TEXT PRIMARY KEY, base_owner_turn INTEGER NOT NULL, window_turns INTEGER NOT NULL DEFAULT 10,
+    source TEXT, actor TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  );
   CREATE TABLE IF NOT EXISTS assistant_transfers (
     id TEXT PRIMARY KEY, handoff_id TEXT NOT NULL, kind TEXT NOT NULL, item_id TEXT NOT NULL,
     title TEXT NOT NULL, status TEXT NOT NULL, detail TEXT, previous TEXT,
@@ -871,6 +884,127 @@ export class AssistantStore {
     return this.sqlite.prepare('UPDATE assistant_handoffs SET state = ?, updated_at = ? WHERE id = ? AND state = ?').run(to, now(), id, from).changes > 0;
   }
 
+  /**
+   * 原子抢占某次交接提议在指定通道与状态下的提醒发送权：
+   * 依赖 SQLite UNIQUE(handoff_id, channel, state_key)，30s 扫描 / 重启 / 多实例并发下最多仅返回一次 claimed=true。
+   */
+  claimHandoffReminder(input: {
+    handoffId: string;
+    channel: HandoffReminderChannel;
+    stateKey: string;
+  }): { claimed: boolean; record: HandoffReminderRecord } {
+    const stamp = now();
+    const id = makeId('ahrem');
+    const info = this.sqlite.prepare(`
+      INSERT OR IGNORE INTO assistant_handoff_reminders
+        (id, handoff_id, channel, state_key, status, created_at, updated_at)
+      VALUES (?, ?, ?, ?, 'claimed', ?, ?)
+    `).run(id, input.handoffId, input.channel, input.stateKey, stamp, stamp);
+    const existing = this.getHandoffReminder(input.handoffId, input.channel, input.stateKey)!;
+    return { claimed: info.changes === 1, record: existing };
+  }
+
+  getHandoffReminder(handoffId: string, channel: HandoffReminderChannel, stateKey: string): HandoffReminderRecord | undefined {
+    const row = this.sqlite.prepare(
+      'SELECT * FROM assistant_handoff_reminders WHERE handoff_id = ? AND channel = ? AND state_key = ?'
+    ).get(handoffId, channel, stateKey) as HandoffReminderRow | undefined;
+    return row ? handoffReminderFromRow(row) : undefined;
+  }
+
+  listHandoffReminders(handoffId: string): HandoffReminderRecord[] {
+    return (this.sqlite.prepare(
+      'SELECT * FROM assistant_handoff_reminders WHERE handoff_id = ? ORDER BY created_at ASC, rowid ASC'
+    ).all(handoffId) as HandoffReminderRow[]).map(handoffReminderFromRow);
+  }
+
+  markHandoffReminderSent(
+    handoffId: string,
+    channel: HandoffReminderChannel,
+    stateKey: string,
+    details: { appId?: string; chatId?: string; messageId?: string; cardId?: string } = {}
+  ): void {
+    this.sqlite.prepare(`
+      UPDATE assistant_handoff_reminders
+      SET status = 'sent', app_id = COALESCE(?, app_id), chat_id = COALESCE(?, chat_id),
+          message_id = COALESCE(?, message_id), card_id = COALESCE(?, card_id),
+          error = NULL, updated_at = ?
+      WHERE handoff_id = ? AND channel = ? AND state_key = ?
+    `).run(
+      details.appId ?? null,
+      details.chatId ?? null,
+      details.messageId ?? null,
+      details.cardId ?? null,
+      now(),
+      handoffId,
+      channel,
+      stateKey
+    );
+  }
+
+  markHandoffReminderFailed(
+    handoffId: string,
+    channel: HandoffReminderChannel,
+    stateKey: string,
+    error: string
+  ): void {
+    this.sqlite.prepare(`
+      UPDATE assistant_handoff_reminders
+      SET status = 'failed', error = ?, updated_at = ?
+      WHERE handoff_id = ? AND channel = ? AND state_key = ?
+    `).run(error.slice(0, 1000), now(), handoffId, channel, stateKey);
+  }
+
+  // ---- 老年每轮提醒 10 轮免打扰（按 catId 隔离，单调原子 CAS 幂等写入） ----
+
+  getElderNagSnooze(catId: string): ElderNagSnoozeRecord | undefined {
+    const row = this.sqlite.prepare(
+      'SELECT * FROM assistant_elder_nag_snooze WHERE cat_id = ?'
+    ).get(catId) as ElderNagSnoozeRow | undefined;
+    return row ? elderNagSnoozeFromRow(row) : undefined;
+  }
+
+  /**
+   * 原子设置某只猫的老年提醒免打扰窗口：
+   * 利用单调条件 `excluded.base_owner_turn + excluded.window_turns >= existing`，
+   * 保证多实例并发或飞书/Web 重复点击下严格幂等且绝不回退更大的静默截止轮次。
+   */
+  setElderNagSnooze(input: {
+    catId: string;
+    baseOwnerTurn: number;
+    windowTurns: number;
+    source?: string;
+    actor?: string;
+  }): ElderNagSnoozeRecord {
+    const stamp = now();
+    const baseOwnerTurn = Math.max(0, Math.round(input.baseOwnerTurn));
+    const windowTurns = Math.max(1, Math.round(input.windowTurns));
+    this.sqlite.prepare(`
+      INSERT INTO assistant_elder_nag_snooze
+        (cat_id, base_owner_turn, window_turns, source, actor, created_at, updated_at)
+      VALUES (@catId, @baseOwnerTurn, @windowTurns, @source, @actor, @createdAt, @updatedAt)
+      ON CONFLICT(cat_id) DO UPDATE SET
+        base_owner_turn = excluded.base_owner_turn,
+        window_turns = excluded.window_turns,
+        source = COALESCE(excluded.source, assistant_elder_nag_snooze.source),
+        actor = COALESCE(excluded.actor, assistant_elder_nag_snooze.actor),
+        updated_at = excluded.updated_at
+      WHERE (excluded.base_owner_turn + excluded.window_turns) >= (assistant_elder_nag_snooze.base_owner_turn + assistant_elder_nag_snooze.window_turns)
+    `).run({
+      catId: input.catId,
+      baseOwnerTurn,
+      windowTurns,
+      source: input.source ?? null,
+      actor: input.actor ?? null,
+      createdAt: stamp,
+      updatedAt: stamp
+    });
+    return this.getElderNagSnooze(input.catId)!;
+  }
+
+  clearElderNagSnooze(catId: string): void {
+    this.sqlite.prepare('DELETE FROM assistant_elder_nag_snooze WHERE cat_id = ?').run(catId);
+  }
+
   listTransfers(handoffId: string): TransferRecord[] {
     return (this.sqlite.prepare('SELECT * FROM assistant_transfers WHERE handoff_id = ? ORDER BY created_at ASC, rowid ASC').all(handoffId) as TransferRow[]).map(transferFromRow);
   }
@@ -995,6 +1129,42 @@ const handoffFromRow = (row: HandoffRow): HandoffRecord => {
     ...(row.completed_at ? { completedAt: row.completed_at } : {})
   };
 };
+
+type HandoffReminderRow = {
+  id: string; handoff_id: string; channel: string; state_key: string; status: string;
+  app_id: string | null; chat_id: string | null; message_id: string | null; card_id: string | null;
+  error: string | null; created_at: string; updated_at: string;
+};
+
+const handoffReminderFromRow = (row: HandoffReminderRow): HandoffReminderRecord => ({
+  id: row.id,
+  handoffId: row.handoff_id,
+  channel: row.channel as HandoffReminderChannel,
+  stateKey: row.state_key,
+  status: row.status as HandoffReminderStatus,
+  ...(row.app_id ? { appId: row.app_id } : {}),
+  ...(row.chat_id ? { chatId: row.chat_id } : {}),
+  ...(row.message_id ? { messageId: row.message_id } : {}),
+  ...(row.card_id ? { cardId: row.card_id } : {}),
+  ...(row.error ? { error: row.error } : {}),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at
+});
+
+type ElderNagSnoozeRow = {
+  cat_id: string; base_owner_turn: number; window_turns: number;
+  source: string | null; actor: string | null; created_at: string; updated_at: string;
+};
+
+const elderNagSnoozeFromRow = (row: ElderNagSnoozeRow): ElderNagSnoozeRecord => ({
+  catId: row.cat_id,
+  baseOwnerTurn: row.base_owner_turn,
+  windowTurns: row.window_turns,
+  ...(row.source ? { source: row.source } : {}),
+  ...(row.actor ? { actor: row.actor } : {}),
+  createdAt: row.created_at,
+  updatedAt: row.updated_at
+});
 
 type TransferRow = {
   id: string; handoff_id: string; kind: string; item_id: string; title: string; status: string;

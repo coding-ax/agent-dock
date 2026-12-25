@@ -10,10 +10,10 @@ import { z } from 'zod';
 
 export const notificationsConfigKey = 'notifications.config';
 
-export const notificationEventKinds = ['completed', 'failed', 'waiting_approval', 'notify'] as const;
+export const notificationEventKinds = ['completed', 'failed', 'waiting_approval', 'notify', 'lifecycle_handoff', 'lifecycle_tidy'] as const;
 export type NotificationEventKind = (typeof notificationEventKinds)[number];
 
-export const notificationRuleEventKinds = ['completed', 'failed', 'waiting_approval'] as const;
+export const notificationRuleEventKinds = ['completed', 'failed', 'waiting_approval', 'lifecycle_handoff', 'lifecycle_tidy'] as const;
 export type NotificationRuleEventKind = (typeof notificationRuleEventKinds)[number];
 
 export const scheduledNotifyModes = ['all', 'failed_only', 'off'] as const;
@@ -110,8 +110,10 @@ export const notificationServerConfigSchema = z.object({
   events: z.object({
     completed: z.boolean().default(true),
     failed: z.boolean().default(true),
-    waitingApproval: z.boolean().default(true)
-  }).default({ completed: true, failed: true, waitingApproval: true }),
+    waitingApproval: z.boolean().default(true),
+    lifecycleHandoff: z.boolean().default(true),
+    lifecycleTidy: z.boolean().default(false)
+  }).default({ completed: true, failed: true, waitingApproval: true, lifecycleHandoff: true, lifecycleTidy: false }),
   antiSpam: z.object({
     minDurationSec: z.number().int().min(0).max(3600).default(10),
     coalesceWindowMs: z.number().int().min(0).max(30_000).default(3000),

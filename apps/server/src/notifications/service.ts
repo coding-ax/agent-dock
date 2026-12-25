@@ -206,6 +206,11 @@ export class NotificationService {
     };
   }
 
+  async getEffectiveConfig(): Promise<StoredNotificationConfig> {
+    const { config } = await this.readStoredState();
+    return config;
+  }
+
   async saveConfig(input: unknown): Promise<NotificationConfigState> {
     const { config: existing } = await this.readStoredState();
     const merged = parseAndMergeNotificationConfig(input, existing);
@@ -367,6 +372,99 @@ export class NotificationService {
     return hadSseClients || results.some(result => result.ok);
   }
 
+  /**
+   * 主会话到达退休/交接档（或婉拒后到期再提醒）主动多通道通知：
+   * - 尊重通知总开关与 `events.lifecycleHandoff` 开关；
+   * - 实时广播 `kind: 'lifecycle_handoff'` 到 Web / Electron 桌面端；
+   * - 分发到已启用的远程通道（Webhook / 本地 Hook / 非重复目标的飞书通知；已由托管群交互卡触达的群通过 `skipLarkChatId` 去重）。
+   */
+  async emitLifecycleHandoff(input: {
+    handoffId: string;
+    sessionId: string;
+    sessionTitle?: string;
+    agentId?: string;
+    summary: string;
+    remind?: boolean;
+    skipLarkChatId?: string;
+  }): Promise<{ dispatched: boolean; reason?: string; sseClients: number; remoteOk: boolean }> {
+    if (this.closed) return { dispatched: false, reason: 'closed', sseClients: 0, remoteOk: false };
+    const { config } = await this.readStoredState();
+    if (!config.enabled) return { dispatched: false, reason: 'disabled', sseClients: 0, remoteOk: false };
+    if (!config.events.lifecycleHandoff) return { dispatched: false, reason: 'event_lifecycle_handoff_off', sseClients: 0, remoteOk: false };
+
+    const session = input.sessionId ? await this.options.repos.sessions.get(input.sessionId).catch(() => undefined) : undefined;
+    const sessionUrl = input.sessionId
+      ? await resolveSessionActionUrl({ sessionId: input.sessionId, configRepo: this.options.repos.config, env: this.options.env })
+      : undefined;
+
+    const payload: NotificationPayload = {
+      id: `ntf_handoff_${input.handoffId}`,
+      kind: 'lifecycle_handoff',
+      sessionId: input.sessionId,
+      handoffId: input.handoffId,
+      agentId: input.agentId || session?.agentId || 'assistant',
+      sessionTitle: input.sessionTitle?.trim() || session?.customTitle?.trim() || sanitizeAgentTitle(session?.agentTitle) || '主会话',
+      ...(session?.source ? { sessionSource: session.source } : {}),
+      ...(session?.sourceId ? { sessionSourceId: session.sourceId } : {}),
+      summary: summarizeNotificationText(input.summary, 260),
+      urgent: Boolean(input.remind),
+      ask: true,
+      ...(sessionUrl ? { sessionUrl } : {}),
+      timestamp: now()
+    };
+
+    const sseClients = this.emitter.listenerCount('notification');
+    this.emitter.emit('notification', payload);
+
+    const results = await this.dispatchRemoteChannels(payload, config, {
+      bypassAwayCheck: true,
+      ...(input.skipLarkChatId ? { skipLarkChatId: input.skipLarkChatId } : {})
+    });
+    const remoteOk = results.some(result => result.ok);
+    return { dispatched: true, sseClients, remoteOk };
+  }
+
+  /**
+   * 自动整理轮次（tidy 档）轻提示：默认关闭（`events.lifecycleTidy === false`），仅在设置开启时触发，按 runId 去重。
+   */
+  async emitLifecycleTidy(input: {
+    runId: string;
+    sessionId: string;
+    sessionTitle?: string;
+    agentId?: string;
+    summary: string;
+  }): Promise<{ dispatched: boolean; reason?: string }> {
+    if (this.closed) return { dispatched: false, reason: 'closed' };
+    const { config } = await this.readStoredState();
+    if (!config.enabled) return { dispatched: false, reason: 'disabled' };
+    if (!config.events.lifecycleTidy) return { dispatched: false, reason: 'event_lifecycle_tidy_off' };
+    if (this.isDuplicate(`lifecycle_tidy:${input.runId}`, 24 * 60 * 60_000)) {
+      return { dispatched: false, reason: 'cooldown_deduped' };
+    }
+
+    const session = input.sessionId ? await this.options.repos.sessions.get(input.sessionId).catch(() => undefined) : undefined;
+    const sessionUrl = input.sessionId
+      ? await resolveSessionActionUrl({ sessionId: input.sessionId, configRepo: this.options.repos.config, env: this.options.env })
+      : undefined;
+
+    const payload: NotificationPayload = {
+      id: `ntf_tidy_${input.runId}`,
+      kind: 'lifecycle_tidy',
+      sessionId: input.sessionId,
+      agentId: input.agentId || session?.agentId || 'assistant',
+      sessionTitle: input.sessionTitle?.trim() || session?.customTitle?.trim() || sanitizeAgentTitle(session?.agentTitle) || '主会话',
+      ...(session?.source ? { sessionSource: session.source } : {}),
+      ...(session?.sourceId ? { sessionSourceId: session.sourceId } : {}),
+      summary: summarizeNotificationText(input.summary, 240),
+      ...(sessionUrl ? { sessionUrl } : {}),
+      timestamp: now()
+    };
+
+    this.emitter.emit('notification', payload);
+    await this.dispatchRemoteChannels(payload, config);
+    return { dispatched: true };
+  }
+
   private enqueueRemote(payload: NotificationPayload, config: StoredNotificationConfig): void {
     const hasRemote = config.lark.enabled
       || config.webhooks.some(hook => hook.enabled)
@@ -412,7 +510,7 @@ export class NotificationService {
   private async dispatchRemoteChannels(
     payload: NotificationPayload,
     config: StoredNotificationConfig,
-    options: { bypassAwayCheck?: boolean } = {}
+    options: { bypassAwayCheck?: boolean; skipLarkChatId?: string } = {}
   ): Promise<DeliveryResult[]> {
     if (!options.bypassAwayCheck && config.antiSpam.remoteOnlyWhenAway && this.isAnyClientActive(config.antiSpam.awayAfterSec)) {
       return [];
@@ -427,6 +525,7 @@ export class NotificationService {
           channelMappings: this.options.repos.channelMappings,
           ...(this.options.getLineage ? { getLineage: this.options.getLineage } : {}),
           ...(this.options.resolveRunningTasks ? { resolveRunningTasks: this.options.resolveRunningTasks } : {}),
+          ...(options.skipLarkChatId ? { skipChatId: options.skipLarkChatId } : {}),
           env: this.options.env,
           fetcher: this.options.fetcher
         }).then(result => {

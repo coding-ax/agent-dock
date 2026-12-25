@@ -54,9 +54,9 @@ type CompanionUiStore = {
   /** 用户点过「先不了」：首页不再主动邀请，侧栏和右缘也不再探头（设置里仍可认领）。 */
   inviteDismissed: boolean;
   homeTarget: HomeTarget;
-  /** 交接仪式弹窗：带上要看的那一单；没有 id 时从「为什么要交接」开始。 */
-  ceremony?: { handoffId?: string; nonce: number };
-  openCeremony(handoffId?: string): void;
+  /** 交接仪式弹窗：带上要看的那一单；没有 id 时从「为什么要交接」开始。若来自老年每轮发起拦截，附带 onSkipTurn 以便跳过本轮继续发送草稿。 */
+  ceremony?: { handoffId?: string; nonce: number; onSkipTurn?: () => void };
+  openCeremony(handoffId?: string, options?: { onSkipTurn?: () => void }): void;
   closeCeremony(): void;
   openDrawer(options?: { filter?: NoteFilter; highlight?: string; scope?: DrawerScope }): void;
   setDrawerScope(scope: DrawerScope): void;
@@ -91,7 +91,16 @@ export const useCompanionStore = create<CompanionUiStore>(set => ({
   celebrateNonce: 0,
   inviteDismissed: readStorage(INVITE_KEY) === '1',
   homeTarget: readStorage(TARGET_KEY) === 'companion' ? 'companion' : 'new',
-  openCeremony: handoffId => set(state => ({ ceremony: { ...(handoffId ? { handoffId } : {}), nonce: (state.ceremony?.nonce ?? 0) + 1 }, drawerOpen: false, bubble: undefined, queue: [] })),
+  openCeremony: (handoffId, options) => set(state => ({
+    ceremony: {
+      ...(handoffId ? { handoffId } : {}),
+      ...(options?.onSkipTurn ? { onSkipTurn: options.onSkipTurn } : {}),
+      nonce: (state.ceremony?.nonce ?? 0) + 1
+    },
+    drawerOpen: false,
+    bubble: undefined,
+    queue: []
+  })),
   closeCeremony: () => set({ ceremony: undefined }),
   openDrawer: options => set(state => ({
     drawerOpen: true,

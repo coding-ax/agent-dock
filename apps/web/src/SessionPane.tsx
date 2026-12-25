@@ -75,6 +75,7 @@ import { createClientMessageId } from './client-message-id';
 import { mergePendingOptimisticMessages, shouldHoldTasksForEvents, shouldShowTimelineSkeleton, timelineTasksForRender } from './new-session-handoff';
 import { useToast } from './Toast';
 import { CompanionHeader, CompanionWelcome, useCompanionName, useIsAncestorMainSession, useMainSessionId } from './companion/CompanionHeader';
+import { ElderHandoverPromptModal } from './companion/ElderHandoverPromptModal';
 import { useSessionAdoptState } from './companion/adopt-model';
 import { getNoteToneLabel, noteTone } from './companion/companion-model';
 import { shouldRetryAssistantState, useCompanion, useCompanionNav } from './companion/useCompanion';
@@ -1062,7 +1063,14 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     setPluginSubmitErrors({});
   }, [session.id]);
   const [actionError, setActionError] = useState<string>(); const [archiveConfirm, setArchiveConfirm] = useState(false); const [mainArchiveBlocked, setMainArchiveBlocked] = useState(false); const [releaseConfirm, setReleaseConfirm] = useState(false);
-  useEffect(() => { setReleaseConfirm(false); }, [session.id]);
+  const [elderNagPrompt, setElderNagPrompt] = useState<{
+    submittedValue: string;
+    lifecycle: NonNullable<AssistantState['lifecycle']>;
+    catName: string;
+    submitting?: boolean;
+    error?: string;
+  } | null>(null);
+  useEffect(() => { setReleaseConfirm(false); setElderNagPrompt(null); }, [session.id]);
   const composerTextarea = useRef<ComposerEditorHandle>(null);
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
@@ -3523,37 +3531,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     }
   });
 
-  const submit = (submittedValue: string) => {
+  const executeSubmit = useMemoizedFn((submittedValue: string) => {
     if (modelReadiness.kind === 'blocked' || send.isPending || sendInFlight.current) return;
-    if (btwEnabled && onSideChat) {
-      const btw = matchSideChatTrigger(submittedValue, btwTriggerPrefix);
-      if (btw.matched) {
-        const references = composerReferences;
-        const contextDrafts = quoteDrafts;
-        const contextMentions = workstreamMentions;
-        const initialPrompt = serializeComposerContext(contextDrafts, contextMentions, buildPrompt(btw.prompt, references, [])) || undefined;
-        composerTextarea.current?.setValue('');
-        setPrompt('');
-        setComposerReferences([]);
-        setQuoteDrafts([]);
-        setWorkstreamMentions([]);
-        setActiveAnnotationId(undefined);
-        setActionError(undefined);
-        draftWriter.cancel();
-        clearSessionDraft(getBrowserDraftStorage(), session.id);
-        void Promise.resolve(onSideChat(session, { ...(initialPrompt ? { initialPrompt } : {}), fromBtw: true })).catch(error => {
-          const liveDraft = readLiveDraft();
-          if (!liveDraft.trim()) {
-            setPrompt(submittedValue);
-            setComposerReferences(current => current.length ? current : references);
-            setQuoteDrafts(current => current.length ? current : contextDrafts);
-            setWorkstreamMentions(current => current.length ? current : contextMentions);
-          }
-          setActionError(error instanceof Error ? error.message : String(error));
-        });
-        return;
-      }
-    }
     // 唯一来源是点击/回车那一刻编辑器的文档快照，而不是可能还停在上一拍的 prompt。
     const contextDrafts = quoteDrafts;
     const contextMentions = workstreamMentions;
@@ -3590,6 +3569,99 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     sendInFlight.current = true;
     // 每次提交一个 id；同一次提交被浏览器重放时请求体不变，服务端据此去重。
     send.mutate({ message, mode, placement, draft: submittedValue, references: composerReferences, ...(hasContext ? { context: { drafts: contextDrafts, mentions: contextMentions } } : {}), optimisticId: createOptimisticMessageId(), clientMessageId: createClientMessageId() });
+  });
+
+  const submit = (submittedValue: string) => {
+    if (modelReadiness.kind === 'blocked' || send.isPending || sendInFlight.current) return;
+    if (btwEnabled && onSideChat) {
+      const btw = matchSideChatTrigger(submittedValue, btwTriggerPrefix);
+      if (btw.matched) {
+        const references = composerReferences;
+        const contextDrafts = quoteDrafts;
+        const contextMentions = workstreamMentions;
+        const initialPrompt = serializeComposerContext(contextDrafts, contextMentions, buildPrompt(btw.prompt, references, [])) || undefined;
+        composerTextarea.current?.setValue('');
+        setPrompt('');
+        setComposerReferences([]);
+        setQuoteDrafts([]);
+        setWorkstreamMentions([]);
+        setActiveAnnotationId(undefined);
+        setActionError(undefined);
+        draftWriter.cancel();
+        clearSessionDraft(getBrowserDraftStorage(), session.id);
+        void Promise.resolve(onSideChat(session, { ...(initialPrompt ? { initialPrompt } : {}), fromBtw: true })).catch(error => {
+          const liveDraft = readLiveDraft();
+          if (!liveDraft.trim()) {
+            setPrompt(submittedValue);
+            setComposerReferences(current => current.length ? current : references);
+            setQuoteDrafts(current => current.length ? current : contextDrafts);
+            setWorkstreamMentions(current => current.length ? current : contextMentions);
+          }
+          setActionError(error instanceof Error ? error.message : String(error));
+        });
+        return;
+      }
+    }
+    // 老年主会话每轮发送前拦截（Issue #194）：以服务端 elderNag 为唯一真相，完整保留草稿/附件/引用不丢失；
+    // 若当前已有待确认交接提议则直接打开交接仪式，绝不叠加双弹窗。
+    if (isMain && !secondary) {
+      const hasPayload = Boolean(
+        paperQuote
+        || serializeComposerContext(
+          quoteDrafts,
+          workstreamMentions,
+          buildPrompt(submittedValue, composerReferences, advertisedCommands.map(command => command.name))
+        )
+      );
+      if (hasPayload) {
+        const assistantSnapshot = qc.getQueryData<AssistantState>(['assistant-state']);
+        const lifecycle = assistantSnapshot?.lifecycle;
+        const elderNag = lifecycle?.elderNag;
+        if (lifecycle && elderNag?.shouldPrompt) {
+          if (elderNag.proposedHandoffId) {
+            useCompanionStore.getState().openCeremony(elderNag.proposedHandoffId, {
+              onSkipTurn: () => executeSubmit(submittedValue)
+            });
+            return;
+          }
+          setElderNagPrompt({
+            submittedValue,
+            lifecycle,
+            catName: assistantSnapshot?.companion?.name?.trim() || companionName
+          });
+          return;
+        }
+      }
+    }
+    executeSubmit(submittedValue);
+  };
+
+  const handleElderNagSkip = async ({ snooze10 }: { snooze10: boolean }) => {
+    const pending = elderNagPrompt;
+    if (!pending || pending.submitting) return;
+    if (snooze10) {
+      setElderNagPrompt(current => current ? { ...current, submitting: true, error: undefined } : null);
+      try {
+        const result = await api.assistantSnoozeElderNag({ turns: pending.lifecycle.elderNag?.windowTurns ?? 10 });
+        if (result.elderNag) {
+          qc.setQueryData<AssistantState>(['assistant-state'], current => current?.lifecycle ? {
+            ...current,
+            lifecycle: { ...current.lifecycle, elderNag: result.elderNag }
+          } : current);
+        }
+        void qc.invalidateQueries({ queryKey: ['assistant-state'] });
+        void qc.invalidateQueries({ queryKey: ['assistant-lifecycle'] });
+      } catch (error) {
+        setElderNagPrompt(current => current ? {
+          ...current,
+          submitting: false,
+          error: error instanceof Error ? error.message : L('设置免打扰失败，请重试', 'Failed to save snooze preference. Please retry.')
+        } : null);
+        return;
+      }
+    }
+    setElderNagPrompt(null);
+    executeSubmit(pending.submittedValue);
   };
 
   // 点击生成式交互视图（GenUI）里的透明明文跟进按钮：作为一条清晰可见的普通用户消息发给当前会话，绝不静默执行或伪造审批。
@@ -5344,6 +5416,21 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       confirmLabel={L("去交接 / 退休", "Retire / Hand Over")}
       onCancel={() => setMainArchiveBlocked(false)}
       onConfirm={() => { setMainArchiveBlocked(false); useCompanionStore.getState().openCeremony(); }}/>
+    {elderNagPrompt && (
+      <ElderHandoverPromptModal
+        open
+        catName={elderNagPrompt.catName}
+        lifecycle={elderNagPrompt.lifecycle}
+        submitting={elderNagPrompt.submitting}
+        error={elderNagPrompt.error}
+        onHandover={() => {
+          setElderNagPrompt(null);
+          useCompanionStore.getState().openCeremony();
+        }}
+        onSkip={opts => { void handleElderNagSkip(opts); }}
+        onDismiss={() => { if (!elderNagPrompt.submitting) setElderNagPrompt(null); }}
+      />
+    )}
     {releaseConfirm && (
       <Suspense fallback={null}>
         <ReleaseSessionDialog

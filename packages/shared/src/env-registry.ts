@@ -1841,6 +1841,18 @@ export const ENV_REGISTRY: readonly EnvVarDefinition[] = [
     descriptionEn: 'Notification command hook variable: direct session URL when a public or Web base URL is configured.'
   },
   {
+    key: 'AGENTDOCK_HANDOFF_ID',
+    category: 'outbound',
+    valueType: 'string',
+    precedence: 'outbound-injected',
+    scope: ['notifications'],
+    sensitive: false,
+    exposure: 'never',
+    inEnvExample: false,
+    descriptionZh: '通知命令 Hook 出站注入：主会话退休交接提议 ID（仅 lifecycle_handoff 事件有值）。',
+    descriptionEn: 'Notification command hook variable: main-session handover proposal ID (populated only for lifecycle_handoff events).'
+  },
+  {
     key: 'AGENTDOCK_TIMESTAMP',
     category: 'outbound',
     valueType: 'string',

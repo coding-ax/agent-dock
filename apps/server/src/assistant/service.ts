@@ -68,7 +68,7 @@ import {
   resolveClosureSupersession,
   type ClosureSupersessionInput
 } from './supersession.js';
-import { AssistantLifecycle } from './lifecycle-service.js';
+import { AssistantLifecycle, type LifecycleLarkPort, type LifecycleNotificationPort } from './lifecycle-service.js';
 import { BUILTIN_COMPANION_PET, CompanionPetStore } from './companion-pets.js';
 import { HANDOFF_BRIEFING_MARKER, MAINTENANCE_MARKER, isHandoffExecuting, type HandoffAgentOption } from './lifecycle.js';
 import { discoverAgentModels, getCachedAgentModels } from '../agent-models.js';
@@ -314,6 +314,10 @@ export interface AssistantServiceOptions {
   log?: AssistantLogger;
   /** 推送通知（飞书/桌面）。返回 false 表示没有可用的推送通道。 */
   notify?: (input: { text: string; ask: boolean; urgent: boolean; sessionId?: string }) => Promise<boolean>;
+  /** 生命周期主动退休交接提醒与整理轻提示通道（对接 NotificationService）。 */
+  lifecycleNotifications?: LifecycleNotificationPort;
+  /** 生命周期飞书交互式退休交接卡片端口（通常由 registerLarkRoutes 运行时挂载，单测亦可直接注入）。 */
+  lifecycleLarkPort?: LifecycleLarkPort;
   /** lark_reply 草稿发送；由 daemon 接到 LarkAvatarService.sendMessage 上。 */
   sendLarkReply?: (input: LarkReplySendInput) => Promise<{ messageId: string }>;
   /** 便于测试；默认调用 gh api。 */
@@ -563,6 +567,8 @@ export class AssistantService {
     this.companionPets = new CompanionPetStore(options.companionPetsRoot, this.store);
     this.lifecycle = new AssistantLifecycle({
       store: this.store, runtime: this.runtime, repos: this.repos, log: this.log,
+      ...(options.lifecycleNotifications ? { notifications: options.lifecycleNotifications } : {}),
+      ...(options.lifecycleLarkPort ? { larkPort: options.lifecycleLarkPort } : {}),
       host: {
         mainSessionId: () => this.mainSessionIdValue,
         switchMainPointer: async sessionId => { await this.setMainSession(sessionId, { lineage: false }); },

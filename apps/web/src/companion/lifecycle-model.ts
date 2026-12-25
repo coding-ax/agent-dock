@@ -55,24 +55,153 @@ export function nextStage(stage: LifeStage): LifeStage | undefined {
 
 /* ---------- 指标 ---------- */
 
-export const METRIC_KEYS: LifecycleMetricKey[] = ['rounds', 'compactions', 'events', 'contextPercent', 'openNotes', 'closedNotes', 'archivedNotes', 'uptimeDays'];
+export const METRIC_KEYS: LifecycleMetricKey[] = ['rounds', 'totalTurns', 'compactions', 'events', 'contextPercent', 'totalTokens', 'openNotes', 'closedNotes', 'archivedNotes', 'uptimeDays'];
 export const metricLabel: Record<LifecycleMetricKey, string> = localizedRecord(
   {
-    rounds: '主会话轮次', compactions: '上下文压缩', events: '事件段数', contextPercent: '上下文用量', openNotes: '未关闭便签',
+    rounds: '主会话轮次', totalTurns: '总轮次（含系统）', compactions: '上下文压缩', events: '事件段数', contextPercent: '上下文用量', totalTokens: '累计 Token', openNotes: '未关闭便签',
     closedNotes: '已完成便签', archivedNotes: '归档区便签', uptimeDays: '连续运行天数'
   },
   {
-    rounds: 'Main Turns', compactions: 'Compactions', events: 'Event Segments', contextPercent: 'Context Usage', openNotes: 'Open Notes',
+    rounds: 'Main Turns', totalTurns: 'Total Turns (incl. System)', compactions: 'Compactions', events: 'Event Segments', contextPercent: 'Context Usage', totalTokens: 'Cumulative Tokens', openNotes: 'Open Notes',
     closedNotes: 'Done Notes', archivedNotes: 'Archived Notes', uptimeDays: 'Uptime Days'
   }
 );
+
+export function formatCompactTokenMetric(value: number): string {
+  if (!Number.isFinite(value) || value < 0) return '0';
+  if (value < 1_000) return String(Math.round(value));
+  if (value < 1_000_000) return `${(value / 1_000).toFixed(value >= 10_000 ? 0 : 1)}k`;
+  return `${(value / 1_000_000).toFixed(1)}m`;
+}
 
 export function formatMetricValue(metric: LifecycleMetricKey, value: number | undefined): string {
   if (value === undefined || !Number.isFinite(value)) return '—';
   if (metric === 'contextPercent') return `${Math.round(value)}%`;
   if (metric === 'uptimeDays') return bi(`${Math.round(value * 10) / 10} 天`, `${Math.round(value * 10) / 10}d`);
   if (metric === 'compactions') return bi(`${Math.round(value)} 次`, `${Math.round(value)}x`);
+  if (metric === 'totalTokens') return formatCompactTokenMetric(value);
   return String(Math.round(value));
+}
+
+/** 阈值输入框展示值：对累计 Token 用紧凑单位（如 200m / 1000m），避免长数字挤爆输入框。 */
+export function formatThresholdInput(metric: LifecycleMetricKey, value: number | undefined): string {
+  if (value === undefined || !Number.isFinite(value)) return '';
+  if (metric === 'totalTokens') {
+    if (value >= 1_000_000 && value % 100_000 === 0) {
+      const millions = value / 1_000_000;
+      return `${Number.isInteger(millions) ? millions : Number(millions.toFixed(1))}m`;
+    }
+    if (value >= 1_000 && value % 1_000 === 0) {
+      return `${value / 1_000}k`;
+    }
+  }
+  return String(value);
+}
+
+/** 解析阈值输入：支持纯数字及 k/m/b 单位（如 200m / 1b），空串返回 null 表示关闭。 */
+export function parseThresholdInput(raw: string): number | null {
+  const trimmed = raw.trim().toLowerCase().replace(/[_,]/g, '').replace(/%$/, '');
+  if (!trimmed) return null;
+  const match = /^([+-]?\d+(?:\.\d+)?)\s*([kmb])?$/i.exec(trimmed);
+  if (!match) return Number.NaN;
+  const base = Number(match[1]);
+  const unit = match[2]?.toLowerCase();
+  const multiplier = unit === 'k' ? 1_000 : unit === 'm' ? 1_000_000 : unit === 'b' ? 1_000_000_000 : 1;
+  return base * multiplier;
+}
+
+/**
+ * 区分「历史峰值阶段」与「当前存在待处理交接」的统一呈现模型（Issue #194）：
+ * - 存在待确认交接提议时，徽章标记 `pendingProposal = true`，tooltip 明确提示有待确认交接及越线原因；
+ * - 历史峰值已达老年但当前无待处理交接时，明确注明「历史峰值阶段（当前无待处理交接）」并展示当前核心指标。
+ */
+export function stageChipPresentation(
+  lifecycle: AssistantLifecycleLight | null | undefined,
+  role?: string
+): {
+  pendingProposal: boolean;
+  runningHandoff: boolean;
+  peakElderWithoutProposal: boolean;
+  tooltip: string;
+} {
+  const cat = lifecycle?.cat;
+  if (!cat) {
+    return { pendingProposal: false, runningHandoff: false, peakElderWithoutProposal: false, tooltip: role ?? '' };
+  }
+  const handoff = lifecycle?.handoff;
+  const pendingProposal = handoff?.state === 'proposed';
+  const runningHandoff = Boolean(handoff && isCeremonyRunning(handoff.state));
+  const peakElderWithoutProposal = cat.lifeStage === 'elder' && !pendingProposal && !runningHandoff;
+  const predecessor = cat.predecessor
+    ? bi(`；前任是第 ${cat.predecessor.generation} 代${cat.predecessor.name}`, `; succeeded Gen ${cat.predecessor.generation} ${cat.predecessor.name}`)
+    : '';
+  const head = `${role ? `${role} · ` : ''}${generationLabel(cat.generation)}${stageLabel[cat.lifeStage]}：${stageBlurb[cat.lifeStage]}${predecessor}`;
+
+  const metrics = lifecycle?.metrics;
+  const metricParts: string[] = [];
+  if (metrics) {
+    metricParts.push(bi(`轮次 ${metrics.rounds}`, `${metrics.rounds} turns`));
+    if (metrics.totalTurns !== undefined && metrics.totalTurns > metrics.rounds) {
+      metricParts.push(bi(`含系统 ${metrics.totalTurns}`, `${metrics.totalTurns} total`));
+    }
+    if (metrics.totalTokens !== undefined && metrics.totalTokens > 0) {
+      metricParts.push(bi(`累计 ${formatCompactTokenMetric(metrics.totalTokens)}`, `${formatCompactTokenMetric(metrics.totalTokens)} tokens`));
+    }
+    if (metrics.contextPercent !== undefined) {
+      metricParts.push(bi(`上下文 ${Math.round(metrics.contextPercent)}%`, `ctx ${Math.round(metrics.contextPercent)}%`));
+    }
+    if (metrics.compactions > 0) {
+      metricParts.push(bi(`压缩 ${metrics.compactions} 次`, `${metrics.compactions}x compact`));
+    }
+    metricParts.push(bi(`运行 ${Math.round(metrics.uptimeDays * 10) / 10} 天`, `${Math.round(metrics.uptimeDays * 10) / 10}d`));
+  }
+  const metricLine = metricParts.length
+    ? bi(`当前指标：${metricParts.join(' · ')}`, `Metrics: ${metricParts.join(' · ')}`)
+    : '';
+
+  if (pendingProposal) {
+    const reasons = handoff.reasons?.length
+      ? handoff.reasons.slice(0, 3).map(formatReason).join('、')
+      : '';
+    const proposalLine = reasons
+      ? bi(`当前存在待确认交接提议（${reasons}）`, `Pending handover proposal (${reasons})`)
+      : bi('当前存在待确认交接提议', 'Pending handover proposal');
+    return {
+      pendingProposal: true,
+      runningHandoff: false,
+      peakElderWithoutProposal: false,
+      tooltip: [head, proposalLine, metricLine].filter(Boolean).join('\n')
+    };
+  }
+
+  if (runningHandoff) {
+    return {
+      pendingProposal: false,
+      runningHandoff: true,
+      peakElderWithoutProposal: false,
+      tooltip: [head, bi('交接仪式正在进行中', 'Handover ceremony in progress'), metricLine].filter(Boolean).join('\n')
+    };
+  }
+
+  if (peakElderWithoutProposal) {
+    const peakLine = bi(
+      '说明：阶段按历史峰值只升不降，当前暂无待处理交接提议。',
+      'Note: Stage reflects historical peak (monotonic); no handover proposal is currently pending.'
+    );
+    return {
+      pendingProposal: false,
+      runningHandoff: false,
+      peakElderWithoutProposal: true,
+      tooltip: [head, peakLine, metricLine].filter(Boolean).join('\n')
+    };
+  }
+
+  return {
+    pendingProposal: false,
+    runningHandoff: false,
+    peakElderWithoutProposal: false,
+    tooltip: [head, metricLine].filter(Boolean).join('\n')
+  };
 }
 
 export function formatReason(reason: LifecycleReason): string {

@@ -367,11 +367,11 @@ describe('env-registry query, grouping, formatting & reading helpers', () => {
     const sumByCategory = Object.values(byCategory).reduce((acc, items) => acc + items.length, 0);
     expect(sumByCategory).toBe(ENV_REGISTRY.length);
     expect(byCategory.internal).toHaveLength(12);
-    expect(byCategory.outbound).toHaveLength(21);
+    expect(byCategory.outbound).toHaveLength(22);
 
     const byScope = groupEnvVarsByScope();
     expect(byScope['sources-router'].every(entry => entry.deprecated === true)).toBe(true);
-    expect(byScope.notifications).toHaveLength(13); // 12 outbound hook vars + AGENTDOCK_PUBLIC_URL
+    expect(byScope.notifications).toHaveLength(14); // 13 outbound hook vars + AGENTDOCK_PUBLIC_URL
 
     const stats = getEnvRegistryStats();
     expect(stats.total).toBe(ENV_REGISTRY.length);

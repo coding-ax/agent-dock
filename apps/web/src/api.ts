@@ -1342,9 +1342,23 @@ export type AssistantState = {
 /* ---------- 小猫的一生：老化、整理轮次、交接仪式（契约实现见 apps/server/src/assistant/lifecycle.ts） ---------- */
 export type LifeStage = 'kitten' | 'adult' | 'senior' | 'elder';
 export type LifecycleLevel = 'ok' | 'tidy' | 'handoff';
-export type LifecycleMetricKey = 'rounds' | 'compactions' | 'events' | 'contextPercent' | 'openNotes' | 'closedNotes' | 'archivedNotes' | 'uptimeDays';
+export type LifecycleMetricKey = 'rounds' | 'totalTurns' | 'compactions' | 'events' | 'contextPercent' | 'totalTokens' | 'openNotes' | 'closedNotes' | 'archivedNotes' | 'uptimeDays';
 export type LifecycleReason = { metric: LifecycleMetricKey; level: LifecycleLevel; value: number; threshold: number };
-export type LifecycleMetrics = { rounds: number; compactions: number; events: number; contextPercent?: number; openNotes: number; closedNotes: number; archivedNotes: number; uptimeDays: number; computedAt: string };
+export type LifecycleMetrics = {
+  rounds: number;
+  totalTurns?: number;
+  ownerTurns?: number;
+  compactions: number;
+  events: number;
+  contextPercent?: number;
+  totalTokens?: number;
+  totalCostUsd?: number;
+  openNotes: number;
+  closedNotes: number;
+  archivedNotes: number;
+  uptimeDays: number;
+  computedAt: string;
+};
 export type LifecycleThreshold = { tidy?: number; handoff?: number };
 export type LifecycleConfig = {
   autoMaintenance: boolean;
@@ -1354,6 +1368,8 @@ export type LifecycleConfig = {
   maxAutoRunsPerDay: number;
   staleWaitingSignal?: boolean;
   staleWaitingAfterHours?: number;
+  elderNagCountEmojiTurns?: boolean;
+  elderNagCountRegexTurns?: boolean;
   thresholds: Record<LifecycleMetricKey, LifecycleThreshold>;
 };
 export type LifecycleConfigPatch = {
@@ -1364,7 +1380,29 @@ export type LifecycleConfigPatch = {
   maxAutoRunsPerDay?: number;
   staleWaitingSignal?: boolean;
   staleWaitingAfterHours?: number;
+  elderNagCountEmojiTurns?: boolean;
+  elderNagCountRegexTurns?: boolean;
   set?: Record<string, number | null>;
+};
+export type ElderNagSnoozeRecord = {
+  catId: string;
+  baseOwnerTurn: number;
+  windowTurns: number;
+  source?: string;
+  actor?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+export type ElderNagState = {
+  active: boolean;
+  shouldPrompt: boolean;
+  snoozed: boolean;
+  remainingSnoozeTurns: number;
+  windowTurns: number;
+  ownerTurns: number;
+  proposedHandoffId?: string;
+  executingHandoff: boolean;
+  reasons: LifecycleReason[];
 };
 export type CatState = 'active' | 'retired' | 'released' | 'aborted';
 export type CatRecord = {
@@ -1404,6 +1442,9 @@ export type MaintenanceRun = {
 export type AssistantLifecycleLight = {
   cat: { id: string; familyId: string; generation: number; name: string; lifeStage: LifeStage; peakAgeScore: number; rounds: number; adoptedAt: string; predecessor?: { name: string; generation: number; sessionId: string } } | null;
   level: LifecycleLevel;
+  metrics?: { rounds: number; totalTurns?: number; ownerTurns?: number; compactions: number; contextPercent?: number; totalTokens?: number; uptimeDays: number } | null;
+  reasons?: LifecycleReason[];
+  elderNag?: ElderNagState | null;
   handoff: HandoffSummary | null;
   lastHandoff: HandoffSummary | null;
   maintenance: { id: string; trigger: 'auto' | 'manual'; createdAt: string; reasons: LifecycleReason[] } | null;
@@ -1418,6 +1459,7 @@ export type AssistantLifecycle = {
   reasons: LifecycleReason[];
   config: LifecycleConfig;
   policy: { maintenanceCooldownHours: number; handoffRemindHours: number | null; selfDescription: string } | null;
+  elderNag?: ElderNagState | null;
   handoff: HandoffView | null;
   handoffs: HandoffSummary[];
   maintenance: MaintenanceRun | null;
@@ -1772,8 +1814,8 @@ export interface SessionHandoverResponse {
   kitten?: HandoverKitten | null;
 }
 
-export type NotificationEventKind = 'completed' | 'failed' | 'waiting_approval' | 'notify';
-export type NotificationRuleEventKind = 'completed' | 'failed' | 'waiting_approval';
+export type NotificationEventKind = 'completed' | 'failed' | 'waiting_approval' | 'notify' | 'lifecycle_handoff' | 'lifecycle_tidy';
+export type NotificationRuleEventKind = 'completed' | 'failed' | 'waiting_approval' | 'lifecycle_handoff' | 'lifecycle_tidy';
 export type ScheduledNotifyMode = 'all' | 'failed_only' | 'off';
 export type LarkNotifyTargetMode = 'auto_handover_then_fallback' | 'direct_user' | 'chat';
 export type WebhookPreset = 'generic' | 'lark_webhook' | 'dingtalk' | 'wecom' | 'bark' | 'ntfy' | 'slack' | 'discord';
@@ -1804,6 +1846,8 @@ export interface NotificationServerConfig {
     completed: boolean;
     failed: boolean;
     waitingApproval: boolean;
+    lifecycleHandoff?: boolean;
+    lifecycleTidy?: boolean;
   };
   antiSpam: {
     minDurationSec: number;
@@ -1864,6 +1908,7 @@ export interface NotificationStreamPayload {
   kind: NotificationEventKind;
   sessionId: string;
   taskId?: string;
+  handoffId?: string;
   agentId: string;
   sessionTitle: string;
   sessionSource?: string;
@@ -2486,6 +2531,7 @@ export const api = {
   assistantDiscardDraft: (id: string) => json<{ draft: AssistantDraft }>(`/api/assistant/drafts/${encodeURIComponent(id)}/discard`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   assistantNotify: (body: { text: string; ask?: boolean; urgent?: boolean }) => json<{ id: string; sent?: boolean }>('/api/assistant/notify', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantLifecycle: () => json<AssistantLifecycle>('/api/assistant/lifecycle', undefined, true),
+  assistantSnoozeElderNag: (body: { turns?: number } = {}) => json<{ snooze: ElderNagSnoozeRecord; elderNag: ElderNagState | null }>('/api/assistant/lifecycle/nag/snooze', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantHandoff: (id: string) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}`),
   assistantProposeHandoff: (body: { reason?: string; name?: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string } = {}) => json<{ handoff: HandoffView }>('/api/assistant/handoff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   /** 网页调用不带 from：确认只能由用户本人做，服务端对带 from 的确认一律 403。 */

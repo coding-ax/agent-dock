@@ -1,6 +1,7 @@
 import { useEffect, useRef } from 'react';
 import { useMemoizedFn } from 'ahooks';
 import { api, type NotificationStreamPayload } from './api';
+import { useCompanionStore } from './companion/companion-store';
 import { subscribeGlobalChannel } from './global-event-stream';
 import {
   claimNotificationDelivery,
@@ -45,6 +46,7 @@ export function useNotificationCenter(options: {
   const { enabled, primarySessionId, secondaryActiveSessionId, activeSessionIds, onNavigateSession } = options;
   const navigate = useMemoizedFn(onNavigateSession);
   const desktopFocusedRef = useRef<boolean | undefined>(undefined);
+  const handoffByNotificationIdRef = useRef<Map<string, string>>(new Map());
   const viewRef = useRef({ primarySessionId, secondaryActiveSessionId });
   viewRef.current = { primarySessionId, secondaryActiveSessionId };
 
@@ -105,6 +107,10 @@ export function useNotificationCenter(options: {
         if (payload.sessionId) {
           store.clearSession(payload.sessionId);
           navigate(payload.sessionId);
+        }
+        const handoffId = payload.id ? handoffByNotificationIdRef.current.get(payload.id) : undefined;
+        if (handoffId) {
+          useCompanionStore.getState().openCeremony(handoffId);
         }
       });
       focusId = desktop.onFocusChange(payload => {
@@ -221,13 +227,20 @@ export function useNotificationCenter(options: {
 
       if (decision.showPopup) {
         const { title, body } = formatClientNotificationText(payload);
+        if (payload.kind === 'lifecycle_handoff' && payload.handoffId) {
+          handoffByNotificationIdRef.current.set(payload.id, payload.handoffId);
+          if (handoffByNotificationIdRef.current.size > 50) {
+            const firstKey = handoffByNotificationIdRef.current.keys().next().value;
+            if (firstKey) handoffByNotificationIdRef.current.delete(firstKey);
+          }
+        }
         if (desktop) {
           void desktop.show({
             id: payload.id,
             sessionId: payload.sessionId,
             title,
             body,
-            urgency: payload.kind === 'waiting_approval' || payload.kind === 'failed' ? 'critical' : 'normal',
+            urgency: payload.kind === 'waiting_approval' || payload.kind === 'failed' || payload.kind === 'lifecycle_handoff' ? 'critical' : 'normal',
             // 已经由 Web Audio 播放自定义提示音时，系统弹窗保持静默避免双重响声
             silent: decision.playSound,
             badgeCount: prefs.desktopBounceAndBadge ? unreadCount : undefined,
@@ -238,7 +251,7 @@ export function useNotificationCenter(options: {
             const notification = new window.Notification(title, {
               body,
               icon: '/pwa-192.png',
-              tag: payload.sessionId ? `agentdock:${payload.sessionId}` : payload.id,
+              tag: payload.handoffId ? `agentdock:handoff:${payload.handoffId}` : payload.sessionId ? `agentdock:${payload.sessionId}` : payload.id,
               silent: decision.playSound
             });
             notification.onclick = () => {
@@ -249,6 +262,9 @@ export function useNotificationCenter(options: {
               if (payload.sessionId) {
                 currentStore.clearSession(payload.sessionId);
                 navigate(payload.sessionId);
+              }
+              if (payload.kind === 'lifecycle_handoff' && payload.handoffId) {
+                useCompanionStore.getState().openCeremony(payload.handoffId);
               }
             };
           } catch { /* 部分移动浏览器禁止页面直接 new Notification，降级静默 */ }

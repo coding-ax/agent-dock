@@ -42,6 +42,8 @@ export interface NotificationPayload {
   kind: NotificationEventKind;
   sessionId: string;
   taskId?: string;
+  /** 主会话退休交接提议 ID（仅 `kind === 'lifecycle_handoff'` 时存在）。 */
+  handoffId?: string;
   agentId: string;
   sessionTitle: string;
   sessionSource?: string;
@@ -117,6 +119,26 @@ export function notificationKindMeta(kind: NotificationEventKind, ask?: boolean)
       discordColor: 0xef4444,
       ntfyPriority: 'high',
       ntfyTags: 'x'
+    };
+  }
+  if (kind === 'lifecycle_handoff') {
+    return {
+      label: '建议交接退休',
+      verb: '已到交接退休档',
+      larkTemplate: 'orange',
+      discordColor: 0xf59e0b,
+      ntfyPriority: 'high',
+      ntfyTags: 'hourglass_flowing_sand'
+    };
+  }
+  if (kind === 'lifecycle_tidy') {
+    return {
+      label: '自动整理记忆',
+      verb: '开始自动整理',
+      larkTemplate: 'blue',
+      discordColor: 0x3b82f6,
+      ntfyPriority: 'low',
+      ntfyTags: 'broom'
     };
   }
   if (kind === 'notify') {
@@ -294,6 +316,7 @@ export function buildWebhookRequest(
           title,
           sessionId: payload.sessionId,
           taskId: payload.taskId,
+          ...(payload.handoffId ? { handoffId: payload.handoffId } : {}),
           sessionTitle: payload.sessionTitle,
           agentId: payload.agentId,
           status: payload.kind,
@@ -407,6 +430,7 @@ export async function deliverCommandHook(
     AGENTDOCK_SUMMARY: payload.summary,
     AGENTDOCK_ERROR: payload.error ?? '',
     AGENTDOCK_SESSION_URL: payload.sessionUrl ?? '',
+    AGENTDOCK_HANDOFF_ID: payload.handoffId ?? '',
     AGENTDOCK_TIMESTAMP: payload.timestamp
   };
   const stdinJson = JSON.stringify({
@@ -415,6 +439,7 @@ export async function deliverCommandHook(
     title,
     sessionId: payload.sessionId,
     taskId: payload.taskId,
+    ...(payload.handoffId ? { handoffId: payload.handoffId } : {}),
     sessionTitle: payload.sessionTitle,
     agentId: payload.agentId,
     status: payload.kind,
@@ -510,6 +535,8 @@ export async function deliverLarkNotification(
     channelMappings?: ChannelMappingRepository;
     getLineage?: () => HandoverCatLike[];
     resolveRunningTasks?: LarkRunningTasksProvider;
+    /** 跳过向指定群聊发送普通通知卡（例如该托管群已由交互式退休交接卡送达，避免同群发两遍）。 */
+    skipChatId?: string;
     env?: NodeJS.ProcessEnv;
     fetcher?: typeof globalThis.fetch;
   }
@@ -574,6 +601,10 @@ export async function deliverLarkNotification(
       durationMs: Date.now() - startedAt,
       error: '未解析到飞书推送目标，请在「飞书推送」中选择目标群或私聊接收人。'
     };
+  }
+
+  if (deps.skipChatId && receiveIdType === 'chat_id' && receiveId === deps.skipChatId) {
+    return { ok: true, durationMs: Date.now() - startedAt, detail: '该飞书群已发送交互式卡片，已跳过重复普通通知卡' };
   }
 
   if (larkConfig.skipOriginalLarkChat && receiveIdType === 'chat_id' && originLarkChatId && receiveId === originLarkChatId) {

@@ -124,7 +124,9 @@ function formatNotifyState(state: NotificationConfigState): string {
   const events = [
     c.events.completed ? 'completed' : '',
     c.events.failed ? 'failed' : '',
-    c.events.waitingApproval ? 'waiting_approval' : ''
+    c.events.waitingApproval ? 'waiting_approval' : '',
+    c.events.lifecycleHandoff ? 'lifecycle_handoff' : '',
+    c.events.lifecycleTidy ? 'lifecycle_tidy' : ''
   ].filter(Boolean).join(', ') || '全部关闭';
   const lines = [
     `通知总开关：${c.enabled ? '已开启' : '已关闭'}${state.configured ? '' : '（默认配置）'}`,
@@ -163,7 +165,9 @@ export async function runNotifyConfigSet(options: NotifyConfigSetCliOptions = {}
     next.events = {
       completed: selected.has('completed'),
       failed: selected.has('failed'),
-      waitingApproval: selected.has('waiting_approval')
+      waitingApproval: selected.has('waiting_approval'),
+      lifecycleHandoff: selected.has('lifecycle_handoff'),
+      lifecycleTidy: selected.has('lifecycle_tidy')
     };
   }
   if (options.minDuration !== undefined) next.antiSpam.minDurationSec = Number(options.minDuration);

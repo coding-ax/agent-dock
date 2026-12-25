@@ -55,7 +55,9 @@ export const DEFAULT_SERVER_NOTIFICATION_CONFIG: NotificationServerConfig = {
   events: {
     completed: true,
     failed: true,
-    waitingApproval: true
+    waitingApproval: true,
+    lifecycleHandoff: true,
+    lifecycleTidy: false
   },
   antiSpam: {
     minDurationSec: 10,
@@ -299,13 +301,13 @@ export async function playNotificationSound(
             { freq: 440, offset: 0, duration: 0.14, type: oscType },
             { freq: 349.23, offset: 0.13, duration: 0.24, type: oscType }
           ];
-    } else if (kind === 'waiting_approval') {
+    } else if (kind === 'waiting_approval' || kind === 'lifecycle_handoff') {
       notes = [
         { freq: 587.33, offset: 0, duration: 0.12, type: oscType },
         { freq: 783.99, offset: 0.11, duration: 0.14, type: oscType },
         { freq: 987.77, offset: 0.22, duration: 0.24, type: oscType, gainScale: 0.85 }
       ];
-    } else if (theme === 'soft') {
+    } else if (kind === 'lifecycle_tidy' || theme === 'soft') {
       notes = [
         { freq: 523.25, offset: 0, duration: 0.16, type: 'triangle' },
         { freq: 659.25, offset: 0.11, duration: 0.28, type: 'triangle', gainScale: 0.9 }
@@ -509,13 +511,17 @@ export const useUnreadNotificationsStore = create<UnreadStore>(set => ({
 }));
 
 export function formatClientNotificationText(payload: NotificationStreamPayload): { title: string; body: string } {
-  const kindLabel = payload.kind === 'waiting_approval'
-    ? (payload.ask ? bi('请你拍板', 'Needs Input') : bi('等待授权', 'Approval Needed'))
-    : payload.kind === 'failed'
-      ? bi('运行失败', 'Failed')
-      : payload.kind === 'notify'
-        ? bi('发来提醒', 'Notification')
-        : bi('已完成', 'Completed');
+  const kindLabel = payload.kind === 'lifecycle_handoff'
+    ? bi('建议交接退休', 'Handover Due')
+    : payload.kind === 'lifecycle_tidy'
+      ? bi('自动整理记忆', 'Memory Tidy')
+      : payload.kind === 'waiting_approval'
+        ? (payload.ask ? bi('请你拍板', 'Needs Input') : bi('等待授权', 'Approval Needed'))
+        : payload.kind === 'failed'
+          ? bi('运行失败', 'Failed')
+          : payload.kind === 'notify'
+            ? bi('发来提醒', 'Notification')
+            : bi('已完成', 'Completed');
   const title = payload.batchCount && payload.batchCount > 1
     ? bi(`AgentDock · ${payload.batchCount} 项任务${kindLabel}`, `AgentDock · ${payload.batchCount} tasks ${kindLabel}`)
     : `${payload.sessionTitle || 'AgentDock'} · ${kindLabel}`;

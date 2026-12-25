@@ -32,6 +32,16 @@ export function registerLifecycleRoutes(app: FastifyInstance, assistant: Assista
 
   app.get('/api/assistant/lifecycle', async () => lifecycle.overview());
 
+  app.post<{ Body: { turns?: number; from?: string } }>('/api/assistant/lifecycle/nag/snooze', async request => {
+    const body = request.body ?? {};
+    assertUser(body.from, '设置老年交接免打扰');
+    const turns = optionalNumber(body.turns, 'turns');
+    return lifecycle.snoozeElderNag({
+      ...(turns !== undefined ? { turns } : {}),
+      source: 'web'
+    });
+  });
+
   app.get('/api/assistant/lineage', async () => ({ lineage: lifecycle.lineage() }));
 
   // ---- 交接仪式
@@ -106,6 +116,8 @@ export function registerLifecycleRoutes(app: FastifyInstance, assistant: Assista
       ...(body.maxAutoRunsPerDay !== undefined ? { maxAutoRunsPerDay: optionalNumber(body.maxAutoRunsPerDay, 'maxAutoRunsPerDay')! } : {}),
       ...(typeof body.staleWaitingSignal === 'boolean' ? { staleWaitingSignal: body.staleWaitingSignal } : {}),
       ...(body.staleWaitingAfterHours !== undefined ? { staleWaitingAfterHours: optionalNumber(body.staleWaitingAfterHours, 'staleWaitingAfterHours')! } : {}),
+      ...(typeof body.elderNagCountEmojiTurns === 'boolean' ? { elderNagCountEmojiTurns: body.elderNagCountEmojiTurns } : {}),
+      ...(typeof body.elderNagCountRegexTurns === 'boolean' ? { elderNagCountRegexTurns: body.elderNagCountRegexTurns } : {}),
       ...(body.set && typeof body.set === 'object' ? { set: body.set } : {})
     };
     if (!Object.keys(patch).length) throw bad('没有要修改的配置');
