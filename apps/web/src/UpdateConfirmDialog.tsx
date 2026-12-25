@@ -1,16 +1,20 @@
 import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { ArrowRight, Check, Copy, Download, RefreshCw, Terminal } from 'lucide-react';
+import { AlertTriangle, ArrowRight, Check, Copy, Download, ExternalLink, RefreshCw, Terminal } from 'lucide-react';
 import { api, type SelfUpdateStatus } from './api';
 import {
   downloadPercent,
+  formatDesktopUpdateError,
   formatSpeed,
   formatTransferred,
-  type DesktopUpdateState
+  isDesktopManualInstallOnly,
+  openDesktopReleasePage,
+  type DesktopUpdateState,
+  type FormattedDesktopUpdateError
 } from './desktop-update';
 import { ExitGate } from './ExitGate';
-import { useBi } from './i18n';
+import { useBi, useLocale } from './i18n';
 import { Spinner } from './Loaders';
 import {
   SELF_UPDATE_QUERY_KEY,
@@ -28,10 +32,41 @@ export type QuickUpdateConfirmDialogProps = {
   desktop?: {
     state?: DesktopUpdateState;
     installing: boolean;
+    check?(): Promise<DesktopUpdateState | undefined>;
     download(): Promise<DesktopUpdateState | undefined>;
     install(): Promise<DesktopUpdateState | undefined>;
+    openReleasePage?(version?: string): Promise<string | undefined>;
   };
 };
+
+export type QuickUpdateDesktopAction = 'open_release' | 'check' | 'install' | 'download' | 'busy' | 'close';
+
+/** 根据桌面端更新状态机当前阶段决定主按钮动作，保证错误或手动降级态绝不再触发 install()。 */
+export function resolveQuickUpdateDesktopAction(params: {
+  state?: DesktopUpdateState;
+  installing?: boolean;
+  suggestManualDownload?: boolean;
+  hasCheck?: boolean;
+}): QuickUpdateDesktopAction {
+  const { state, installing = false, suggestManualDownload = false, hasCheck = false } = params;
+  const phase = state?.phase;
+  if (installing || phase === 'checking' || phase === 'downloading' || phase === 'installing') {
+    return 'busy';
+  }
+  if (isDesktopManualInstallOnly(state) || suggestManualDownload) {
+    return 'open_release';
+  }
+  if (phase === 'error') {
+    return hasCheck ? 'check' : 'close';
+  }
+  if (phase === 'downloaded') {
+    return 'install';
+  }
+  if (phase === 'available') {
+    return 'download';
+  }
+  return 'close';
+}
 
 export function buildManualUpdateCommand(status?: SelfUpdateStatus): string {
   const tag = status?.distTag?.trim() || 'latest';
@@ -43,8 +78,9 @@ export function buildManualUpdateCommand(status?: SelfUpdateStatus): string {
 
 /**
  * 侧栏左下角新版本标签点击后直接唤起的二次确认更新弹窗：
- * - 复用真实更新链路（服务端 `api.startSelfUpdate` / 桌面端 `download`/`install`）；
+ * - 复用真实更新链路（服务端 `api.startSelfUpdate` / 桌面端 `download`/`install`/`openReleasePage`）；
  * - 清晰展示 当前版本 → 目标版本、简洁人话影响说明与即时状态反馈；
+ * - 桌面端状态机随 phase 自动收敛（macOS ad-hoc 签名引导手动下载；失败时切换友好恢复态，杜绝二次点击触发原始 IPC 报错）；
  * - 使用 ExitGate + ui-overlay/ui-dialog 保证入退场空间连续性；
  * - 通过 Portal 挂到 document.body，避免被侧栏 transform 包含块裁切。
  */
@@ -64,13 +100,14 @@ function QuickUpdateConfirmPanel({
   desktop
 }: QuickUpdateConfirmDialogProps) {
   const L = useBi();
+  const locale = useLocale();
   const qc = useQueryClient();
   const selfUpdateClient = useSelfUpdateClientState();
   const panelRef = useRef<HTMLDivElement>(null);
   const cancelRef = useRef<HTMLButtonElement>(null);
 
   const [desktopBusy, setDesktopBusy] = useState(false);
-  const [desktopError, setDesktopError] = useState<string | null>(null);
+  const [desktopActionError, setDesktopActionError] = useState<FormattedDesktopUpdateError | null>(null);
   const [copied, setCopied] = useState(false);
 
   const startServerUpdate = useMutation({
@@ -108,13 +145,37 @@ function QuickUpdateConfirmPanel({
     || Boolean(selfUpdateClient.watch)
     || Boolean(serverStatus?.updating)
   );
+  const isDesktopChecking = isDesktop && desktopPhase === 'checking';
   const isDesktopDownloading = isDesktop && desktopPhase === 'downloading';
   const isDesktopInstalling = isDesktop && (desktopPhase === 'installing' || Boolean(desktop?.installing));
   const isDesktopDownloaded = isDesktop && desktopPhase === 'downloaded';
-  const isUpdatingNow = isServerUpdating || isDesktopDownloading || isDesktopInstalling;
+  const isDesktopError = isDesktop && desktopPhase === 'error';
+  const isUpdatingNow = isServerUpdating || isDesktopChecking || isDesktopDownloading || isDesktopInstalling;
   const isSubmitting = startServerUpdate.isPending || desktopBusy;
-  const isManualOnly = !isDesktop && !isUpdatingNow && serverStatus !== undefined && !serverStatus.canUpdate;
+  const isServerManualOnly = !isDesktop && !isUpdatingNow && serverStatus !== undefined && !serverStatus.canUpdate;
+  const isDesktopManualOnly = isDesktop && !isUpdatingNow && isDesktopManualInstallOnly(desktopState);
   const manualCommand = buildManualUpdateCommand(serverStatus);
+
+  const desktopStateFormattedError = isDesktopError
+    ? formatDesktopUpdateError(
+        {
+          ...(desktopState?.error ? { error: desktopState.error } : {}),
+          ...(desktopState?.errorCode ? { errorCode: desktopState.errorCode } : {})
+        },
+        locale
+      )
+    : null;
+  const activeDesktopError = desktopActionError ?? desktopStateFormattedError;
+  const desktopAction = isDesktop
+    ? resolveQuickUpdateDesktopAction({
+        ...(desktopState ? { state: desktopState } : {}),
+        installing: Boolean(desktop?.installing),
+        suggestManualDownload: Boolean(activeDesktopError?.suggestManualDownload),
+        hasCheck: typeof desktop?.check === 'function'
+      })
+    : undefined;
+  const shouldOpenReleasePage = desktopAction === 'open_release';
+  const canRetryDesktopCheck = desktopAction === 'check';
 
   useModalFocusTrap({
     panel: panelRef,
@@ -123,9 +184,17 @@ function QuickUpdateConfirmPanel({
     onDismiss: onClose
   });
 
+  // 状态收敛：当桌面端更新切回非错误活跃态时清空上次动作报错；若已无待安装更新（idle/unsupported），自动关闭弹窗。
   useEffect(() => {
-    setDesktopError(null);
-  }, [desktopPhase]);
+    if (!isDesktop) return;
+    if (desktopPhase === 'idle' || desktopPhase === 'unsupported') {
+      onClose();
+      return;
+    }
+    if (desktopPhase && desktopPhase !== 'error') {
+      setDesktopActionError(null);
+    }
+  }, [isDesktop, desktopPhase, onClose]);
 
   const handleCopyManualCommand = async () => {
     try {
@@ -137,24 +206,61 @@ function QuickUpdateConfirmPanel({
     }
   };
 
+  const handleOpenReleasePage = async () => {
+    if (desktop?.openReleasePage) {
+      await desktop.openReleasePage(targetRaw);
+    } else {
+      await openDesktopReleasePage(undefined, desktopState, targetRaw);
+    }
+    onClose();
+  };
+
   const handleConfirm = async () => {
     if (isSubmitting || isUpdatingNow) return;
     if (isDesktop && desktop) {
+      if (shouldOpenReleasePage) {
+        await handleOpenReleasePage();
+        return;
+      }
       setDesktopBusy(true);
-      setDesktopError(null);
+      setDesktopActionError(null);
       try {
-        if (isDesktopDownloaded) {
-          await desktop.install();
-        } else {
-          const next = await desktop.download();
+        if (desktopAction === 'check') {
+          if (desktop.check) {
+            const next = await desktop.check();
+            if (next?.phase === 'error') {
+              setDesktopActionError(formatDesktopUpdateError({ error: next.error, errorCode: next.errorCode }, locale));
+              return;
+            }
+            if (next?.phase === 'idle') onClose();
+          } else {
+            onClose();
+          }
+          return;
+        }
+        if (desktopAction === 'install') {
+          const next = await desktop.install();
           if (next?.phase === 'error') {
-            setDesktopError(next.error ?? L('下载更新失败，请稍后重试。', 'Failed to download update. Please retry.'));
+            setDesktopActionError(formatDesktopUpdateError({ error: next.error, errorCode: next.errorCode }, locale));
             return;
           }
+          if (next && next.phase !== 'installing' && next.phase !== 'downloaded') {
+            onClose();
+          }
+        } else if (desktopAction === 'download') {
+          const next = await desktop.download();
+          if (next?.phase === 'error') {
+            setDesktopActionError(formatDesktopUpdateError({ error: next.error, errorCode: next.errorCode }, locale));
+            return;
+          }
+          if (next?.phase === 'downloading') {
+            onClose();
+          }
+        } else {
           onClose();
         }
       } catch (err) {
-        setDesktopError(err instanceof Error ? err.message : String(err));
+        setDesktopActionError(formatDesktopUpdateError({ error: err }, locale));
       } finally {
         setDesktopBusy(false);
       }
@@ -164,36 +270,47 @@ function QuickUpdateConfirmPanel({
     startServerUpdate.mutate();
   };
 
-  const errorMessage = desktopError ?? startServerUpdate.error?.message;
+  const errorMessage = activeDesktopError?.message ?? startServerUpdate.error?.message;
   const percent = desktopState ? Math.round(downloadPercent(desktopState)) : 0;
   const transferred = desktopState ? formatTransferred(desktopState) : '';
   const speed = desktopState ? formatSpeed(desktopState.bytesPerSecond) : '';
 
   const title = isUpdatingNow
-    ? L('正在更新 AgentDock', 'Updating AgentDock')
-    : isManualOnly
+    ? isDesktopChecking
+      ? L('正在检查更新', 'Checking for Updates')
+      : L('正在更新 AgentDock', 'Updating AgentDock')
+    : isServerManualOnly
       ? L('需要手动更新', 'Manual Update Required')
-      : isDesktopDownloaded
-        ? L(
-            `重启并安装 ${targetShort ? `v${targetShort}` : '新版本'}？`,
-            `Restart and install ${targetShort ? `v${targetShort}` : 'update'}?`
-          )
-        : L(
-            `更新到 ${targetShort ? `v${targetShort}` : '新版本'}？`,
-            `Update to ${targetShort ? `v${targetShort}` : 'new version'}?`
-          );
+      : isDesktopError
+        ? L('更新未能完成', 'Update Failed')
+        : isDesktopManualOnly
+          ? L(
+              `下载新版本 ${targetShort ? `v${targetShort}` : ''}`.trim(),
+              `Download ${targetShort ? `v${targetShort}` : 'Update'}`
+            )
+          : isDesktopDownloaded
+            ? L(
+                `重启并安装 ${targetShort ? `v${targetShort}` : '新版本'}？`,
+                `Restart and install ${targetShort ? `v${targetShort}` : 'update'}?`
+              )
+            : L(
+                `更新到 ${targetShort ? `v${targetShort}` : '新版本'}？`,
+                `Update to ${targetShort ? `v${targetShort}` : 'new version'}?`
+              );
 
   const description = isUpdatingNow
-    ? isDesktopDownloading
-      ? L(
-          `正在下载安装包（${percent}%）${speed ? ` · ${speed}` : ''}，下载完成后可一键重启安装。`,
-          `Downloading update (${percent}%)${speed ? ` · ${speed}` : ''}. You can restart to install once ready.`
-        )
-      : L(
-          '正在安装新版本并重启服务，完成后页面会自动刷新。',
-          'Installing the new version and restarting. This page will reload automatically when ready.'
-        )
-    : isManualOnly
+    ? isDesktopChecking
+      ? L('正在查询最新版本信息，请稍候。', 'Checking for the latest release.')
+      : isDesktopDownloading
+        ? L(
+            `正在下载安装包（${percent}%）${speed ? ` · ${speed}` : ''}，下载完成后可一键重启安装。`,
+            `Downloading update (${percent}%)${speed ? ` · ${speed}` : ''}. You can restart to install once ready.`
+          )
+        : L(
+            '正在安装新版本并重启服务，完成后页面会自动刷新。',
+            'Installing the new version and restarting. This page will reload automatically when ready.'
+          )
+    : isServerManualOnly
       ? serverStatus?.runtime === 'foreground'
         ? L(
             '当前在前台终端运行，无法自动重启。请在终端按 Ctrl-C 停止后执行下方命令，再重新启动。',
@@ -204,27 +321,54 @@ function QuickUpdateConfirmPanel({
             'Run the command below on the host machine to update.'
           )
       : isDesktop
-        ? isDesktopDownloaded
-          ? L(
-              '安装包已准备就绪。确认后将退出应用、完成安装并自动重新打开，进行中的任务会被中断。',
-              'The update is downloaded. AgentDock will quit, install, and relaunch. Active tasks will be interrupted.'
-            )
-          : L(
-              '将在后台下载安装包，下载完成后提示重启安装，不中断当前对话。',
-              'Downloads the update in the background and prompts to restart once ready.'
-            )
+        ? isDesktopError
+          ? shouldOpenReleasePage
+            ? L(
+                '请前往发布页下载新版安装包并覆盖安装。',
+                'Download the new installer manually to replace the current app.'
+              )
+            : L(
+                '本次更新未能完成，可以重新检查更新或稍后再试。',
+                'The update could not be completed. Check again or try later.'
+              )
+          : isDesktopManualOnly
+            ? L(
+                '当前 macOS 安装包暂不支持应用内自动替换，请前往发布页下载新版安装包并覆盖安装。',
+                'This macOS build does not support in-app installation yet. Download the new installer and replace the current app.'
+              )
+            : isDesktopDownloaded
+              ? L(
+                  '安装包已准备就绪。确认后将退出应用、完成安装并自动重新打开，进行中的任务会被中断。',
+                  'The update is downloaded. AgentDock will quit, install, and relaunch. Active tasks will be interrupted.'
+                )
+              : L(
+                  '将在后台下载安装包，下载完成后提示重启安装，不中断当前对话。',
+                  'Downloads the update in the background and prompts to restart once ready.'
+                )
         : L(
             '将自动安装新版本并重启服务。正在运行的任务会被中断，完成后页面自动刷新。',
             'Installs the new version and restarts the service. Active tasks will be interrupted and this page will auto-reload.'
           );
 
   const confirmLabel = isSubmitting
-    ? L('正在启动…', 'Starting…')
+    ? L('正在处理…', 'Working…')
     : isDesktop
-      ? isDesktopDownloaded
-        ? L('重启并安装', 'Restart & Install')
-        : L('下载更新', 'Download Update')
+      ? shouldOpenReleasePage
+        ? L('前往下载', 'Open Download Page')
+        : isDesktopError
+          ? L('重新检查', 'Check Again')
+          : isDesktopDownloaded
+            ? L('重启并安装', 'Restart & Install')
+            : L('下载更新', 'Download Update')
       : L('确认更新', 'Update Now');
+
+  const showOnlyCloseButton = isUpdatingNow || isServerManualOnly || (isDesktopError && !shouldOpenReleasePage && !canRetryDesktopCheck);
+
+  const iconToneClass = isDesktopError
+    ? 'bg-red-50 text-red-600 ring-1 ring-red-200/70 dark:text-red-300'
+    : isServerManualOnly || isDesktopManualOnly
+      ? 'bg-zinc-100 text-zinc-700 ring-1 ring-zinc-200/70'
+      : 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/70 dark:text-emerald-300';
 
   return (
     <div
@@ -241,22 +385,23 @@ function QuickUpdateConfirmPanel({
         aria-labelledby="quick-update-dialog-title"
         aria-describedby="quick-update-dialog-desc"
         data-testid="quick-update-confirm-dialog"
+        data-desktop-phase={desktopPhase ?? ''}
         className="ui-dialog w-full max-w-[420px] overflow-hidden rounded-[16px] border border-zinc-200 bg-white text-zinc-900 shadow-[0_28px_90px_rgba(24,24,27,.24)]"
       >
         <div className="space-y-3.5 px-5 pb-4 pt-5">
           <div className="flex items-start gap-3">
             <span
-              className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${
-                isManualOnly
-                  ? 'bg-zinc-100 text-zinc-700'
-                  : 'bg-emerald-50 text-emerald-700 ring-1 ring-emerald-200/70'
-              }`}
+              className={`grid h-10 w-10 shrink-0 place-items-center rounded-xl ${iconToneClass}`}
               aria-hidden="true"
             >
               {isUpdatingNow ? (
-                <Spinner size={17} className="text-emerald-600"/>
-              ) : isManualOnly ? (
+                <Spinner size={17} className="text-emerald-600 dark:text-emerald-300"/>
+              ) : isDesktopError ? (
+                <AlertTriangle size={18}/>
+              ) : isServerManualOnly ? (
                 <Terminal size={18}/>
+              ) : isDesktopManualOnly ? (
+                <ExternalLink size={18}/>
               ) : isDesktop && !isDesktopDownloaded ? (
                 <Download size={18}/>
               ) : (
@@ -296,7 +441,7 @@ function QuickUpdateConfirmPanel({
                 {targetShort && (
                   <span
                     data-testid="quick-update-to-version"
-                    className="rounded-md bg-emerald-50 px-1.5 py-0.5 font-semibold text-emerald-700 ring-1 ring-emerald-200/70"
+                    className="rounded-md bg-emerald-50 px-1.5 py-0.5 font-semibold text-emerald-700 ring-1 ring-emerald-200/70 dark:text-emerald-300"
                   >
                     v{targetShort}
                   </span>
@@ -327,7 +472,7 @@ function QuickUpdateConfirmPanel({
             </div>
           )}
 
-          {isManualOnly && (
+          {isServerManualOnly && (
             <div className="space-y-2 rounded-xl border border-zinc-200/80 bg-zinc-50/80 p-3">
               <pre
                 data-testid="quick-update-manual-command"
@@ -342,7 +487,7 @@ function QuickUpdateConfirmPanel({
                   onClick={() => void handleCopyManualCommand()}
                   className="ui-press inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 text-[11.5px] font-medium text-zinc-700 hover:bg-zinc-50 hover:text-zinc-900"
                 >
-                  {copied ? <Check size={12} className="text-emerald-600"/> : <Copy size={12}/>}
+                  {copied ? <Check size={12} className="text-emerald-600 dark:text-emerald-300"/> : <Copy size={12}/>}
                   <span>{copied ? L('已复制', 'Copied') : L('复制命令', 'Copy Command')}</span>
                 </button>
               </div>
@@ -353,7 +498,7 @@ function QuickUpdateConfirmPanel({
             <div
               role="alert"
               data-testid="quick-update-error"
-              className="rounded-xl border border-red-200/80 bg-red-50 px-3 py-2 text-[12px] leading-5 text-red-700"
+              className="rounded-xl border border-red-200/80 bg-red-50 px-3 py-2 text-[12px] leading-5 text-red-700 dark:text-red-300"
             >
               {errorMessage}
             </div>
@@ -361,7 +506,7 @@ function QuickUpdateConfirmPanel({
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-zinc-100 bg-zinc-50/70 px-4 py-3 sm:px-5">
-          {isUpdatingNow || isManualOnly ? (
+          {showOnlyCloseButton ? (
             <button
               ref={cancelRef}
               type="button"
@@ -381,17 +526,18 @@ function QuickUpdateConfirmPanel({
                 onClick={onClose}
                 className="ui-press inline-flex min-h-[40px] flex-1 items-center justify-center rounded-xl border border-zinc-200 bg-white px-3.5 text-[13px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50 sm:min-h-[34px] sm:flex-none sm:rounded-lg sm:text-[12.5px]"
               >
-                {L('暂不更新', 'Later')}
+                {isDesktopError ? L('关闭', 'Close') : L('暂不更新', 'Later')}
               </button>
               <button
                 type="button"
-                data-testid="quick-update-confirm-btn"
+                data-testid={shouldOpenReleasePage ? 'quick-update-download-page-btn' : 'quick-update-confirm-btn'}
                 disabled={isSubmitting}
                 onClick={() => void handleConfirm()}
                 className="ui-press inline-flex min-h-[40px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-accent px-4 text-[13px] font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-55 sm:min-h-[34px] sm:flex-none sm:rounded-lg sm:text-[12.5px]"
               >
                 {isSubmitting && <Spinner size={13} className="text-current"/>}
                 <span>{confirmLabel}</span>
+                {!isSubmitting && shouldOpenReleasePage && <ExternalLink size={13} className="shrink-0 opacity-85"/>}
               </button>
             </>
           )}
