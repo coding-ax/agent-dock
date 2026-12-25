@@ -1162,6 +1162,19 @@ export const ENV_REGISTRY: readonly EnvVarDefinition[] = [
     descriptionEn: 'Set 1 or true to skip /opt/homebrew/bin and /usr/local/bin when probing for Herdr (testing/isolation).'
   },
   {
+    key: 'AGENTDOCK_DESKTOP_UPDATE_SIGNING_MODE',
+    category: 'infra',
+    valueType: 'enum',
+    enumValues: ['ad-hoc', 'unsigned', 'certificate'],
+    precedence: 'env > builtin',
+    scope: ['desktop'],
+    sensitive: false,
+    exposure: 'never',
+    inEnvExample: false,
+    descriptionZh: '桌面端更新测试专用：覆盖 macOS 代码签名模式探测（ad-hoc / unsigned / certificate），用于验证签名降级行为。',
+    descriptionEn: 'Desktop updater testing hook overriding macOS code-signing mode detection (ad-hoc / unsigned / certificate).'
+  },
+  {
     key: 'AGENTDOCK_DESKTOP_CAPTURE',
     category: 'infra',
     valueType: 'path',

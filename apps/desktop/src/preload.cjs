@@ -53,6 +53,7 @@ const update = {
   check: () => ipcRenderer.invoke('agentdock:desktop-update:check'),
   download: () => ipcRenderer.invoke('agentdock:desktop-update:download'),
   install: () => ipcRenderer.invoke('agentdock:desktop-update:install'),
+  openReleasePage: version => ipcRenderer.invoke('agentdock:desktop-update:open-release', version),
   subscribe: listener => {
     const id = nextListenerId++;
     listeners.set(id, listener);

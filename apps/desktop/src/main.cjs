@@ -23,7 +23,7 @@ const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
-const { createUpdaterController } = require('./updater.cjs');
+const { buildReleaseUrl, createUpdaterController, inspectMacSigning } = require('./updater.cjs');
 const {
   buildDesktopServerEnv,
   buildDesktopShellPath,
@@ -164,11 +164,14 @@ function numberEnv(name, fallback) {
 const unsupportedUpdateState = () => ({
   phase: 'unsupported',
   currentVersion: app.getVersion(),
+  manualInstallOnly: false,
+  releaseUrl: buildReleaseUrl(),
   percent: 0,
   transferred: 0,
   total: 0,
   bytesPerSecond: 0,
-  error: '当前构建不支持应用内更新'
+  error: '当前构建不支持应用内更新',
+  errorCode: 'unsupported'
 });
 
 function broadcastUpdateState(next) {
@@ -216,9 +219,27 @@ function setUpdater() {
     if (feedUrl) autoUpdater.setFeedURL({ provider: 'generic', url: feedUrl });
   }
 
+  const signing = inspectMacSigning({
+    platform: process.platform,
+    isPackaged: app.isPackaged,
+    execPath: process.execPath,
+    env: process.env,
+    spawnSyncImpl: spawnSync
+  });
+  if (process.platform === 'darwin' && (app.isPackaged || signing.manualInstallOnly)) {
+    log(
+      `[update] macOS signing mode=${signing.mode}` +
+      `${signing.authority ? ` authority=${signing.authority}` : ''}` +
+      ` manualInstallOnly=${signing.manualInstallOnly}`
+    );
+  }
+
   state.updater = createUpdaterController({
     app,
     updater: autoUpdater,
+    platform: process.platform,
+    manualInstallOnly: signing.manualInstallOnly,
+    manualInstallReason: signing.manualInstallReason,
     log,
     emit: broadcastUpdateState,
     autoDownloadOnAvailable: process.env.AGENTDOCK_DESKTOP_UPDATE_AUTO_DOWNLOAD === '1',
@@ -230,7 +251,17 @@ function setUpdater() {
       await stopDaemon();
     },
     onInstallError: () => {
+      const wasInstalling = state.installingUpdate;
       state.installingUpdate = false;
+      // If beforeInstall() already stopped the bundled daemon and the native
+      // updater aborted instead of replacing the app, bring the daemon back so
+      // the running desktop window stays responsive.
+      if (wasInstalling && !state.quitting && !state.child && !state.starting) {
+        log('[update] 应用内安装失败，正在恢复本地服务');
+        void startDaemon().catch(err => {
+          log(`[update] 安装失败后恢复本地服务失败：${err instanceof Error ? err.message : String(err)}`);
+        });
+      }
     }
   });
   state.updater.start();
@@ -243,6 +274,13 @@ function registerUpdateIpc() {
   ipcMain.handle('agentdock:desktop-update:install', () => {
     if (!state.updater) return Promise.reject(new Error('当前构建不支持应用内更新'));
     return state.updater.install();
+  });
+  ipcMain.handle('agentdock:desktop-update:open-release', async (_event, version) => {
+    const snap = state.updater?.snapshot();
+    const targetVersion = typeof version === 'string' && version.trim() ? version.trim() : snap?.latestVersion;
+    const url = buildReleaseUrl(targetVersion);
+    await shell.openExternal(url);
+    return { opened: true, url };
   });
 }
 
@@ -404,6 +442,21 @@ async function checkUpdatesFromMenu() {
   if (!state.updater) return;
   const next = await state.updater.check();
   if (next.phase === 'available') {
+    if (next.manualInstallOnly) {
+      const result = await dialog.showMessageBox({
+        type: 'info',
+        title: `${APP_NAME} 发现新版本`,
+        message: `新版本 ${next.latestVersion} 可用`,
+        detail: '当前 macOS 安装包暂不支持应用内自动替换，请前往发布页下载新版安装包并覆盖安装。',
+        buttons: ['前往下载', '稍后'],
+        defaultId: 0,
+        cancelId: 1
+      });
+      if (result.response === 0) {
+        void shell.openExternal(next.releaseUrl || buildReleaseUrl(next.latestVersion));
+      }
+      return;
+    }
     // The sidebar banner is the progress surface; keep the menu action quiet.
     const result = await dialog.showMessageBox({
       type: 'info',
@@ -427,6 +480,21 @@ async function checkUpdatesFromMenu() {
     return;
   }
   if (next.phase === 'error') {
+    if (next.errorCode === 'signature_validation') {
+      const result = await dialog.showMessageBox({
+        type: 'warning',
+        title: `${APP_NAME} 无法在应用内更新`,
+        message: '当前安装包与新版本签名不一致，无法在应用内直接替换。',
+        detail: '请前往发布页下载新版安装包并覆盖安装。',
+        buttons: ['前往下载', '好'],
+        defaultId: 0,
+        cancelId: 1
+      });
+      if (result.response === 0) {
+        void shell.openExternal(next.releaseUrl || buildReleaseUrl(next.latestVersion));
+      }
+      return;
+    }
     await dialog.showMessageBox({
       type: 'error',
       title: `${APP_NAME} 检查更新失败`,

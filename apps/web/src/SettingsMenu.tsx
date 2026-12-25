@@ -227,8 +227,10 @@ export function SettingsMenu({ webDenied, larkConfig, onOpenSettings, onOpenLark
         desktop={desktopUpdate.api ? {
           state: desktopUpdate.state,
           installing: desktopUpdate.installing,
+          check: desktopUpdate.check,
           download: desktopUpdate.download,
-          install: desktopUpdate.install
+          install: desktopUpdate.install,
+          openReleasePage: desktopUpdate.openReleasePage
         } : undefined}
       />
     </div>

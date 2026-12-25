@@ -16,7 +16,7 @@ vi.mock('./useModalFocusTrap', () => ({
 
 import { I18nProvider, resetLocaleForTest } from './i18n';
 import { resetSelfUpdateClientState, setSelfUpdateWatch } from './self-update-progress';
-import { buildManualUpdateCommand, QuickUpdateConfirmDialog } from './UpdateConfirmDialog';
+import { buildManualUpdateCommand, QuickUpdateConfirmDialog, resolveQuickUpdateDesktopAction } from './UpdateConfirmDialog';
 
 const CJK_RE = /[\u4e00-\u9fff]/;
 
@@ -177,6 +177,136 @@ describe('QuickUpdateConfirmDialog', () => {
     }, 'en-US');
     expect(enDownloaded).toContain('Restart &amp; Install');
     expect(CJK_RE.test(enDownloaded)).toBe(false);
+  });
+
+  it('renders macOS ad-hoc manual download guidance without triggering in-app install', () => {
+    const adHocAvailable: DesktopUpdateState = {
+      phase: 'available',
+      currentVersion: '0.4.47',
+      latestVersion: '0.4.48',
+      manualInstallOnly: true,
+      manualInstallReason: 'macos-adhoc-signature',
+      releaseUrl: 'https://github.com/coding-ax/agent-dock/releases/tag/v0.4.48'
+    };
+
+    const zhHtml = renderModal({
+      open: true,
+      onClose: () => undefined,
+      desktop: {
+        state: adHocAvailable,
+        installing: false,
+        download: vi.fn(async () => adHocAvailable),
+        install: vi.fn(async () => adHocAvailable),
+        openReleasePage: vi.fn(async () => adHocAvailable.releaseUrl)
+      }
+    }, 'zh-CN');
+
+    expect(zhHtml).toContain('下载新版本 v0.4.48');
+    expect(zhHtml).toContain('data-testid="quick-update-download-page-btn"');
+    expect(zhHtml).toContain('前往下载');
+    expect(zhHtml).not.toContain('ad-hoc');
+    expect(zhHtml).not.toContain('Squirrel');
+    expect(zhHtml).not.toContain('data-testid="quick-update-confirm-btn"');
+
+    const enHtml = renderModal({
+      open: true,
+      onClose: () => undefined,
+      desktop: {
+        state: adHocAvailable,
+        installing: false,
+        download: vi.fn(async () => adHocAvailable),
+        install: vi.fn(async () => adHocAvailable),
+        openReleasePage: vi.fn(async () => adHocAvailable.releaseUrl)
+      }
+    }, 'en-US');
+
+    expect(enHtml).toContain('Download v0.4.48');
+    expect(enHtml).toContain('Open Download Page');
+    expect(enHtml).not.toContain('ad-hoc');
+    expect(enHtml).not.toContain('Squirrel');
+    expect(CJK_RE.test(enHtml), `en-US manual download modal leaked CJK: ${enHtml}`).toBe(false);
+  });
+
+  it('converges to friendly error & manual download action after signature failure without leaking ShipIt/IPC errors', () => {
+    const sigErrorState: DesktopUpdateState = {
+      phase: 'error',
+      currentVersion: '0.4.47',
+      latestVersion: '0.4.48',
+      error: 'Code signature at URL file:///Users/me/Library/Caches/com.agentdock.desktop.ShipIt/update.1234/AgentDock.app/ did not pass validation: 代码未能满足指定的代码要求',
+      errorCode: 'signature_validation',
+      manualInstallOnly: true,
+      manualInstallReason: 'macos-adhoc-signature'
+    };
+
+    const zhHtml = renderModal({
+      open: true,
+      onClose: () => undefined,
+      desktop: {
+        state: sigErrorState,
+        installing: false,
+        check: vi.fn(async () => sigErrorState),
+        download: vi.fn(async () => sigErrorState),
+        install: vi.fn(async () => sigErrorState)
+      }
+    }, 'zh-CN');
+
+    expect(zhHtml).toContain('更新未能完成');
+    expect(zhHtml).toContain('data-testid="quick-update-error"');
+    expect(zhHtml).toContain('data-testid="quick-update-download-page-btn"');
+    expect(zhHtml).toContain('前往下载');
+    expect(zhHtml).not.toContain('ShipIt');
+    expect(zhHtml).not.toContain('file://');
+    expect(zhHtml).not.toContain('Error invoking remote method');
+    expect(zhHtml).not.toContain('重启并安装');
+
+    const enHtml = renderModal({
+      open: true,
+      onClose: () => undefined,
+      desktop: {
+        state: sigErrorState,
+        installing: false,
+        check: vi.fn(async () => sigErrorState),
+        download: vi.fn(async () => sigErrorState),
+        install: vi.fn(async () => sigErrorState)
+      }
+    }, 'en-US');
+
+    expect(enHtml).toContain('Update Failed');
+    expect(enHtml).toContain('Open Download Page');
+    expect(enHtml).not.toContain('ShipIt');
+    expect(enHtml).not.toContain('Restart &amp; Install');
+    expect(CJK_RE.test(enHtml), `en-US error modal leaked CJK: ${enHtml}`).toBe(false);
+  });
+
+  it('converges desktop action resolution so error/manual/idle states never re-invoke install()', () => {
+    expect(resolveQuickUpdateDesktopAction({
+      state: { phase: 'downloaded', currentVersion: '0.4.47', latestVersion: '0.4.48' }
+    })).toBe('install');
+
+    expect(resolveQuickUpdateDesktopAction({
+      state: { phase: 'available', currentVersion: '0.4.47', latestVersion: '0.4.48', manualInstallOnly: true }
+    })).toBe('open_release');
+
+    expect(resolveQuickUpdateDesktopAction({
+      state: { phase: 'error', currentVersion: '0.4.47', latestVersion: '0.4.48', errorCode: 'signature_validation' },
+      suggestManualDownload: true,
+      hasCheck: true
+    })).toBe('open_release');
+
+    expect(resolveQuickUpdateDesktopAction({
+      state: { phase: 'error', currentVersion: '0.4.47', latestVersion: '0.4.48', errorCode: 'network' },
+      suggestManualDownload: false,
+      hasCheck: true
+    })).toBe('check');
+
+    expect(resolveQuickUpdateDesktopAction({
+      state: { phase: 'installing', currentVersion: '0.4.47', latestVersion: '0.4.48' },
+      installing: true
+    })).toBe('busy');
+
+    expect(resolveQuickUpdateDesktopAction({
+      state: { phase: 'idle', currentVersion: '0.4.47' }
+    })).toBe('close');
   });
 
   it('renders nothing when closed', () => {
