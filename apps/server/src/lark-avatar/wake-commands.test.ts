@@ -492,5 +492,32 @@ describe('lark-avatar wake-commands normalization, validation, merge & matching 
     expect(msg1).not.toBe(msg2);
     expect(msg1.startsWith('lark:oc_group:msg:om_1#')).toBe(true);
     expect(msg2.startsWith('lark:oc_group:msg:om_2#')).toBe(true);
+
+    // Custom wake commands isolate by wakeCommandId even when sessionScope is omitted (#196)
+    const customCmdA = buildAvatarSessionSourceId({
+      chatId: 'oc_group',
+      threadKey: 'lark:oc_group',
+      messageId: 'om_a',
+      agentId: 'codex',
+      cwd: '/work',
+      model: 'gpt-5',
+      reasoningEffort: '',
+      contextScope: 'anchor',
+      wakeCommandId: 'cmd-a'
+    });
+    const customCmdB = buildAvatarSessionSourceId({
+      chatId: 'oc_group',
+      threadKey: 'lark:oc_group',
+      messageId: 'om_b',
+      agentId: 'codex',
+      cwd: '/work',
+      model: 'gpt-5',
+      reasoningEffort: '',
+      contextScope: 'anchor',
+      wakeCommandId: 'cmd-b'
+    });
+    expect(customCmdA).not.toBe(customCmdB);
+    expect(customCmdA).not.toBe(legacyAi);
+    expect(customCmdB).not.toBe(legacyMention);
   });
 });

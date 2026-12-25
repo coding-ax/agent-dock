@@ -4,7 +4,7 @@ import { acquireDatabaseServerLock } from './daemon/db-lock.js';
 import { KeepAwakeService } from './daemon/keep-awake.js';
 import { isDesktopRuntime, resolveDesktopDaemonDir } from './desktop-bridge.js';
 import { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
-import { isStewardSession, LOCAL_NODE_ID, resolveEffectiveEngine, type StartupFlagSource } from '@agent-dock/agent-dock-shared';
+import { isStewardSession, LOCAL_NODE_ID, readEnvBoolean, readEnvNumber, resolveEffectiveEngine, type StartupFlagSource } from '@agent-dock/agent-dock-shared';
 import { builtinAgents, loadConfig, type AppConfig } from '@agent-dock/agent-dock-config';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import { randomUUID } from 'node:crypto';
@@ -629,11 +629,22 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
       : undefined;
     const localOnlySource: StartupFlagSource | undefined =
       options.localOnlySource ?? (env.AGENTDOCK_LOCAL_ONLY === 'true' ? 'env' : undefined);
+    const pendingTriggerReplay = readEnvBoolean('AGENTDOCK_LARK_AVATAR_QUEUE_REPLAY', env, {
+      mode: 'opt-out',
+      fallback: true
+    });
+    const pendingTriggerTtlMs = readEnvNumber('AGENTDOCK_LARK_AVATAR_QUEUE_TTL_MS', env, {
+      integer: true,
+      nonNegative: true,
+      fallback: 30 * 60_000
+    });
     larkAvatar = new LarkAvatarService({
       databaseUrl: config.databaseUrl, runtime, llm,
       workspace: config.defaultCwd,
       listeningDisabled,
       ...(listeningDisabledSource ? { listeningDisabledSource } : {}),
+      pendingTriggerReplay,
+      pendingTriggerTtlMs,
       log: { info: message => console.info(String(message)), warn: message => console.warn(String(message)) },
       openChatLookup,
       cardBridge: createLarkAvatarCardBridge({ config: repos.config, env, fetcher: globalThis.fetch }),

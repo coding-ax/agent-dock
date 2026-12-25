@@ -8,8 +8,11 @@ import type {
 export const inboxTiers = ['action', 'fyi', 'noise'] as const;
 export type InboxTier = (typeof inboxTiers)[number];
 
-export const inboxStates = ['new', 'handled'] as const;
+export const inboxStates = ['new', 'queued', 'running', 'handled'] as const;
 export type InboxState = (typeof inboxStates)[number];
+
+export const pendingTriggerStates = ['queued', 'running', 'completed', 'failed', 'expired', 'interrupted'] as const;
+export type LarkAvatarPendingTriggerState = (typeof pendingTriggerStates)[number];
 
 export const draftStates = ['pending', 'sent', 'failed', 'discarded'] as const;
 export type DraftState = (typeof draftStates)[number];
@@ -271,6 +274,35 @@ export interface LarkAvatarRetentionStatus {
   inboxCleanupWarnThreshold: number;
   inboxCount: number;
   shouldWarnCleanup: boolean;
+}
+
+export interface LarkAvatarQueueStatus {
+  /** 当前进程中正在执行的 Agent 轮次数。 */
+  active: number;
+  /** 当前进程中尚在等待前序同会话轮次完成的排队数。 */
+  queued: number;
+  /** 当前活跃的独立会话队列数（按目标会话隔离，不再按群粗粒度串行）。 */
+  keys: number;
+  /** SQLite 持久层中待恢复/排队中的触发数。 */
+  persistedQueued: number;
+  /** SQLite 持久层中标记为执行中的触发数。 */
+  persistedRunning: number;
+}
+
+/** 持久化待执行触发账本：用于在服务重启时按序安全恢复未开始的排队触发。 */
+export interface LarkAvatarPendingTrigger {
+  id: string;
+  itemId: string;
+  messageId: string;
+  chatId: string;
+  queueKey: string;
+  state: LarkAvatarPendingTriggerState;
+  payload: JsonObject;
+  enqueuedAt: string;
+  startedAt?: string;
+  updatedAt: string;
+  attempts: number;
+  lastError?: string;
 }
 
 export interface LarkAvatarLoginSnapshot {

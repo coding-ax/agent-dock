@@ -10,6 +10,8 @@ import {
   type LarkAvatarCredentials,
   type LarkAvatarDraft,
   type LarkAvatarInboxItem,
+  type LarkAvatarPendingTrigger,
+  type LarkAvatarPendingTriggerState,
   type LarkAvatarReactionTrigger,
   type LarkAvatarReplyForwardMode,
   type LarkAvatarState,
@@ -52,6 +54,8 @@ export const MAX_SEEN_MESSAGES = 10_000;
 export const MAX_REACTION_TRIGGERS = 500;
 /** 交互卡片桥接发送账本保留上限。 */
 export const MAX_CARD_SENDS = 500;
+/** 持久化待执行触发账本保留上限（仅淘汰已终结记录，排队/执行中条目绝不淘汰）。 */
+export const MAX_PENDING_TRIGGERS = 500;
 
 export const AVATAR_SCHEMA = `
   CREATE TABLE IF NOT EXISTS avatar_state (
@@ -102,6 +106,22 @@ export const AVATAR_SCHEMA = `
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS avatar_card_sends_updated ON avatar_card_sends(updated_at);
+  CREATE TABLE IF NOT EXISTS avatar_pending_triggers (
+    id TEXT PRIMARY KEY,
+    item_id TEXT NOT NULL,
+    message_id TEXT NOT NULL UNIQUE,
+    chat_id TEXT NOT NULL,
+    queue_key TEXT NOT NULL,
+    state TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    enqueued_at TEXT NOT NULL,
+    started_at TEXT,
+    updated_at TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
+  );
+  CREATE INDEX IF NOT EXISTS avatar_pending_triggers_state ON avatar_pending_triggers(state, enqueued_at);
+  CREATE INDEX IF NOT EXISTS avatar_pending_triggers_queue ON avatar_pending_triggers(queue_key, state, enqueued_at);
 `;
 
 export function avatarDatabasePath(databaseUrl: string): string {
@@ -291,6 +311,21 @@ const cardSendFromRow = (row: StateRow): LarkAvatarCardSendRecord => ({
   updatedAt: String(row.updated_at)
 });
 
+const pendingTriggerFromRow = (row: StateRow): LarkAvatarPendingTrigger => ({
+  id: String(row.id),
+  itemId: String(row.item_id),
+  messageId: String(row.message_id),
+  chatId: String(row.chat_id),
+  queueKey: String(row.queue_key),
+  state: String(row.state) as LarkAvatarPendingTriggerState,
+  payload: parseJson(row.payload, {}),
+  enqueuedAt: String(row.enqueued_at),
+  ...(row.started_at ? { startedAt: String(row.started_at) } : {}),
+  updatedAt: String(row.updated_at),
+  attempts: Number(row.attempts ?? 0),
+  ...(row.last_error ? { lastError: String(row.last_error) } : {})
+});
+
 const insertValues = (record: LarkAvatarInboxItem) => ({
   id: record.id, thread_key: record.threadKey, message_id: record.messageId,
   chat_id: record.chatId, chat_type: record.chatType, chat_name: record.chatName ?? null,
@@ -334,6 +369,7 @@ export class LarkAvatarStore {
     this.pruneSeenMessages();
     this.pruneReactionTriggers();
     this.pruneCardSends();
+    this.prunePendingTriggers();
   }
 
   /**
@@ -512,7 +548,9 @@ export class LarkAvatarStore {
     if (excess <= 0) return 0;
     const result = this.sqlite.prepare(`
       DELETE FROM avatar_inbox WHERE rowid IN (
-        SELECT rowid FROM avatar_inbox ORDER BY received_at ASC, rowid ASC LIMIT ?
+        SELECT rowid FROM avatar_inbox
+        WHERE state NOT IN ('queued', 'running')
+        ORDER BY received_at ASC, rowid ASC LIMIT ?
       )
     `).run(excess);
     return result.changes;
@@ -901,6 +939,135 @@ export class LarkAvatarStore {
     const result = this.sqlite.prepare(`
       DELETE FROM avatar_card_sends WHERE idempotency_key IN (
         SELECT idempotency_key FROM avatar_card_sends ORDER BY updated_at ASC, rowid ASC LIMIT ?
+      )
+    `).run(excess);
+    return result.changes;
+  }
+
+  /**
+   * 幂等入队一条持久化触发记录（按 message_id 唯一去重）。
+   * 返回 created=false 表示该 messageId 已在账本中，避免重复入队。
+   */
+  enqueuePendingTrigger(record: LarkAvatarPendingTrigger): { record: LarkAvatarPendingTrigger; created: boolean } {
+    const run = this.sqlite.transaction((): { record: LarkAvatarPendingTrigger; created: boolean } => {
+      const existing = this.sqlite.prepare('SELECT * FROM avatar_pending_triggers WHERE message_id = ?')
+        .get(record.messageId) as StateRow | undefined;
+      if (existing) {
+        return { record: pendingTriggerFromRow(existing), created: false };
+      }
+      this.sqlite.prepare(`INSERT INTO avatar_pending_triggers
+        (id, item_id, message_id, chat_id, queue_key, state, payload,
+         enqueued_at, started_at, updated_at, attempts, last_error)
+        VALUES (@id, @item_id, @message_id, @chat_id, @queue_key, @state, @payload,
+         @enqueued_at, @started_at, @updated_at, @attempts, @last_error)`).run({
+        id: record.id,
+        item_id: record.itemId,
+        message_id: record.messageId,
+        chat_id: record.chatId,
+        queue_key: record.queueKey,
+        state: record.state,
+        payload: JSON.stringify(record.payload),
+        enqueued_at: record.enqueuedAt,
+        started_at: record.startedAt ?? null,
+        updated_at: record.updatedAt,
+        attempts: record.attempts,
+        last_error: record.lastError ?? null
+      });
+      this.prunePendingTriggers();
+      return { record, created: true };
+    });
+    return run();
+  }
+
+  /**
+   * 原子领取一条 queued 触发进入 running（CAS），保证即使重连或并发恢复也最多执行一次。
+   */
+  claimPendingTrigger(id: string, startedAt: string): boolean {
+    const result = this.sqlite.prepare(`
+      UPDATE avatar_pending_triggers
+      SET state = 'running', started_at = ?, updated_at = ?, attempts = attempts + 1
+      WHERE id = ? AND state = 'queued'
+    `).run(startedAt, startedAt, id);
+    return result.changes > 0;
+  }
+
+  /**
+   * 将待执行触发迁移至终态（completed / failed / expired / interrupted），可选限定起始状态防误覆盖。
+   */
+  completePendingTrigger(
+    id: string,
+    state: Exclude<LarkAvatarPendingTriggerState, 'queued' | 'running'>,
+    updatedAt: string,
+    options: { lastError?: string; fromStates?: readonly LarkAvatarPendingTriggerState[] } = {}
+  ): boolean {
+    const fromStates = options.fromStates?.length ? options.fromStates : undefined;
+    const result = fromStates
+      ? this.sqlite.prepare(`
+          UPDATE avatar_pending_triggers
+          SET state = ?, last_error = ?, updated_at = ?
+          WHERE id = ? AND state IN (${fromStates.map(() => '?').join(', ')})
+        `).run(state, options.lastError ?? null, updatedAt, id, ...fromStates)
+      : this.sqlite.prepare(`
+          UPDATE avatar_pending_triggers
+          SET state = ?, last_error = ?, updated_at = ?
+          WHERE id = ?
+        `).run(state, options.lastError ?? null, updatedAt, id);
+    if (result.changes > 0) this.prunePendingTriggers();
+    return result.changes > 0;
+  }
+
+  /** 更新排队触发的 queue_key（如重启后主会话变更导致路由变化）。 */
+  updatePendingTriggerQueueKey(id: string, queueKey: string, updatedAt: string): boolean {
+    const result = this.sqlite.prepare(`
+      UPDATE avatar_pending_triggers
+      SET queue_key = ?, updated_at = ?
+      WHERE id = ? AND state = 'queued'
+    `).run(queueKey, updatedAt, id);
+    return result.changes > 0;
+  }
+
+  pendingTrigger(id: string): LarkAvatarPendingTrigger | undefined {
+    const row = this.sqlite.prepare('SELECT * FROM avatar_pending_triggers WHERE id = ?').get(id) as StateRow | undefined;
+    return row ? pendingTriggerFromRow(row) : undefined;
+  }
+
+  pendingTriggerByMessageId(messageId: string): LarkAvatarPendingTrigger | undefined {
+    const row = this.sqlite.prepare('SELECT * FROM avatar_pending_triggers WHERE message_id = ?').get(messageId) as StateRow | undefined;
+    return row ? pendingTriggerFromRow(row) : undefined;
+  }
+
+  listPendingTriggers(states?: readonly LarkAvatarPendingTriggerState[]): LarkAvatarPendingTrigger[] {
+    const rows = states?.length
+      ? this.sqlite.prepare(`
+          SELECT * FROM avatar_pending_triggers
+          WHERE state IN (${states.map(() => '?').join(', ')})
+          ORDER BY enqueued_at ASC, rowid ASC
+        `).all(...states) as StateRow[]
+      : this.sqlite.prepare(`
+          SELECT * FROM avatar_pending_triggers
+          ORDER BY enqueued_at ASC, rowid ASC
+        `).all() as StateRow[];
+    return rows.map(pendingTriggerFromRow);
+  }
+
+  pendingTriggerCounts(): { queued: number; running: number } {
+    const count = (state: string) =>
+      Number((this.sqlite.prepare('SELECT count(*) AS count FROM avatar_pending_triggers WHERE state = ?').get(state) as { count?: number } | undefined)?.count ?? 0);
+    return {
+      queued: count('queued'),
+      running: count('running')
+    };
+  }
+
+  prunePendingTriggers(limit = MAX_PENDING_TRIGGERS): number {
+    const count = Number((this.sqlite.prepare('SELECT count(*) AS count FROM avatar_pending_triggers').get() as { count?: number } | undefined)?.count ?? 0);
+    const excess = count - limit;
+    if (excess <= 0) return 0;
+    const result = this.sqlite.prepare(`
+      DELETE FROM avatar_pending_triggers WHERE id IN (
+        SELECT id FROM avatar_pending_triggers
+        WHERE state NOT IN ('queued', 'running')
+        ORDER BY updated_at ASC, rowid ASC LIMIT ?
       )
     `).run(excess);
     return result.changes;

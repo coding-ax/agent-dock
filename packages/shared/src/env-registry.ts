@@ -728,6 +728,36 @@ export const ENV_REGISTRY: readonly EnvVarDefinition[] = [
     descriptionZh: '飞书托管机器人同步小猫头像时使用的公网基址前缀；优先于机器人配置中的 webBaseUrl。',
     descriptionEn: 'Public base URL prefix for serving the kitten avatar when syncing Lark bot profiles; overrides bot webBaseUrl.'
   },
+  {
+    key: 'AGENTDOCK_LARK_AVATAR_QUEUE_REPLAY',
+    category: 'infra',
+    valueType: 'boolean',
+    defaultValue: 'true',
+    precedence: 'env > builtin',
+    scope: ['server', 'lark'],
+    sensitive: false,
+    exposure: 'public',
+    inEnvExample: true,
+    exampleSection: 'lark_channel',
+    exampleValue: 'true',
+    descriptionZh: '飞书替身重启后是否自动重放此前尚在排队中的未执行触发（默认 true；设为 false / 0 / off 时改为标记过期不重放）。',
+    descriptionEn: 'Replay persisted queued Lark avatar triggers after restart (default: true; set false / 0 / off to expire them instead).'
+  },
+  {
+    key: 'AGENTDOCK_LARK_AVATAR_QUEUE_TTL_MS',
+    category: 'infra',
+    valueType: 'integer',
+    defaultValue: '1800000',
+    precedence: 'env > builtin',
+    scope: ['server', 'lark'],
+    sensitive: false,
+    exposure: 'public',
+    inEnvExample: true,
+    exampleSection: 'lark_channel',
+    exampleValue: '1800000',
+    descriptionZh: '飞书替身重启恢复排队触发的最大有效期（毫秒，默认 1800000 即 30 分钟；超时条目仅清理不重放，设为 0 表示不过期）。',
+    descriptionEn: 'Maximum age in ms for replaying persisted queued Lark avatar triggers on startup (default: 1800000 = 30m; 0 disables expiration).'
+  },
 
   // =========================================================================
   // 5. Operations, Log Rotation, Remote Timeouts, Updates & Extensions
