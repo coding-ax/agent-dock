@@ -26,10 +26,10 @@ export function useModalFocusTrap(options: {
   useMount(() => {
     if (!enabled) return;
     restore.current = document.activeElement instanceof HTMLElement ? document.activeElement : undefined;
-    // 让出一帧：打开动画期间元素尚未就位，立即 focus 会被浏览器忽略。
-    requestAnimationFrame(() => initial.current?.focus());
+    // 让出一帧：打开动画期间元素尚未就位，立即 focus 会被浏览器忽略；禁用隐式滚动防止拉偏背后滚动容器。
+    requestAnimationFrame(() => initial.current?.focus({ preventScroll: true }));
   });
-  useUnmount(() => { if (enabled) restore.current?.focus(); });
+  useUnmount(() => { if (enabled) restore.current?.focus({ preventScroll: true }); });
 
   useEventListener('keydown', event => {
     // antd 下拉/日期浮层开着时，Esc 留给浮层自己关。

@@ -116,7 +116,7 @@ export function ContextMenuProvider({
     current?.onClose?.();
     if (restoreFocus && current?.anchor) {
       const anchor = current.anchor;
-      requestAnimationFrame(() => anchor.focus());
+      requestAnimationFrame(() => anchor.focus({ preventScroll: true }));
     }
   }, []);
 

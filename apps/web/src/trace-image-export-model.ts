@@ -781,6 +781,68 @@ export function computeVirtualListRange(input: {
   };
 }
 
+/**
+ * 计算自选内容虚拟列表的初始定位锚点行索引：
+ * 1. 优先精准定位到触发导出的具体条目（`anchorItemId`）；
+ * 2. 其次定位到已勾选集合中的首条（如从时间线多选进入弹窗）；
+ * 3. 再次定位到触发轮次（`anchorTurnId`）的首条可选内容；
+ * 4. 均未命中时回退第 0 行（空列表返回 -1）。
+ */
+export function resolveSelectableListAnchorIndex(input: {
+  items: readonly Pick<SelectableTraceItem, 'id' | 'turnId'>[];
+  anchorItemId?: string;
+  selectedIds?: ReadonlySet<string> | readonly string[];
+  anchorTurnId?: string;
+}): number {
+  const { items, anchorItemId, selectedIds, anchorTurnId } = input;
+  if (items.length === 0) return -1;
+
+  if (anchorItemId) {
+    const exactIndex = items.findIndex(item => item.id === anchorItemId);
+    if (exactIndex >= 0) return exactIndex;
+  }
+
+  if (selectedIds) {
+    const selectedSet = selectedIds instanceof Set ? selectedIds : new Set(selectedIds);
+    if (selectedSet.size > 0) {
+      const firstSelectedIndex = items.findIndex(item => selectedSet.has(item.id));
+      if (firstSelectedIndex >= 0) return firstSelectedIndex;
+    }
+  }
+
+  if (anchorTurnId) {
+    const firstTurnIndex = items.findIndex(item => item.turnId === anchorTurnId);
+    if (firstTurnIndex >= 0) return firstTurnIndex;
+  }
+
+  return 0;
+}
+
+/**
+ * 计算将锚点行置于虚拟列表视口中上部（默认在上方留出约 1 行上下文）所需的初始 `scrollTop`，
+ * 并自动钳位到 `[0, maxScrollTop]`，避免首尾越界或顶部半行裁切。
+ */
+export function computeVirtualListAnchorScrollTop(input: {
+  totalCount: number;
+  anchorIndex: number;
+  viewportHeight: number;
+  itemHeight: number;
+}): number {
+  const { totalCount, anchorIndex, itemHeight } = input;
+  if (totalCount <= 0 || itemHeight <= 0 || anchorIndex <= 0) return 0;
+  const viewportHeight = Math.max(itemHeight, input.viewportHeight);
+  const totalHeight = totalCount * itemHeight;
+  const maxScrollTop = Math.max(0, totalHeight - viewportHeight);
+  if (maxScrollTop <= 0) return 0;
+  const clampedIndex = Math.min(anchorIndex, totalCount - 1);
+  const preferredLead = viewportHeight >= itemHeight * 2
+    ? Math.floor(((viewportHeight - itemHeight) * 0.4) / itemHeight) * itemHeight
+      || Math.round((viewportHeight - itemHeight) * 0.35)
+    : Math.max(0, Math.round((viewportHeight - itemHeight) * 0.35));
+  const desired = clampedIndex * itemHeight - preferredLead;
+  return Math.max(0, Math.min(desired, maxScrollTop));
+}
+
 /** 根据当前已勾选的内容推导锚点轮次（取已勾选的最后一轮），供弹窗内快捷切回「完整问答 / 助手回复」时保持同一轮。 */
 export function resolveAnchorTurnIdFromSelection(
   turns: readonly TimelineTurn[],

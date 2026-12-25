@@ -157,6 +157,12 @@ import {
   type TraceDetailLevel,
   type TraceImageScope
 } from './trace-image-export-model';
+import {
+  captureShareSelectScrollAnchor,
+  compensateShareSelectScrollAnchor,
+  type ShareSelectAnchorHint,
+  type ShareSelectScrollAnchorSnapshot
+} from './share-select-scroll-anchor';
 import { InlineErrorBoundary, SectionErrorBoundary } from './error-boundary';
 
 const TraceImageExportDialog = lazy(() => import('./TraceImageExportDialog'));
@@ -886,7 +892,7 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
                 sectionId={selectionId}
                 exportable={exportable}
               >
-                <div data-search-item-key={itemKey} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
+                <div data-search-item-key={itemKey} data-share-section-id={selectionId} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
                   <InlineErrorBoundary scope="timeline-item" resetKey={itemKey} rawFallbackText={rawMessageText}>
                     <TimelineItem
                       event={section.event}
@@ -924,7 +930,7 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
           }
           const isSearchActive = activeSearchMatch?.itemKey === section.id;
           const activityNode = (
-            <div data-search-item-key={section.id} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
+            <div data-search-item-key={section.id} data-share-section-id={selectionId} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
               <InlineErrorBoundary scope="activity-panel" resetKey={section.id}>
                 <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={sessionId} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined} genUiFollowUpDisabled={askDisabled} genUiFollowUpDisabledReason={askDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/>
               </InlineErrorBoundary>
@@ -3337,7 +3343,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     },
     onExportSelectionImage: payload => setSelectionExportPayload(payload),
     onOpenShareImageStudio: options => openShareImageStudio(options),
-    onEnterShareSelectMode: initialIds => enterShareSelectMode(initialIds),
+    onEnterShareSelectMode: (initialIds, anchor) => enterShareSelectMode(initialIds, anchor),
     onExportTrace: () => openAppDialog('export-trace', { sessionId: session.id }),
     onOpenRawLog: () => {
       if (onOpenRawLog) {
@@ -3373,7 +3379,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       onSearchInSession: query => sessionContextMenuScopeRef.current?.onSearchInSession(query),
       onExportSelectionImage: payload => sessionContextMenuScopeRef.current?.onExportSelectionImage(payload),
       onOpenShareImageStudio: options => sessionContextMenuScopeRef.current?.onOpenShareImageStudio(options),
-      onEnterShareSelectMode: initialIds => sessionContextMenuScopeRef.current?.onEnterShareSelectMode(initialIds),
+      onEnterShareSelectMode: (initialIds, anchor) => sessionContextMenuScopeRef.current?.onEnterShareSelectMode(initialIds, anchor),
       onExportTrace: () => sessionContextMenuScopeRef.current?.onExportTrace(),
       onOpenRawLog: () => sessionContextMenuScopeRef.current?.onOpenRawLog(),
       onOpenFilePreview: opts => sessionContextMenuScopeRef.current?.onOpenFilePreview(opts),
@@ -3749,26 +3755,153 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     initialTraceDetail?: TraceDetailLevel;
   } | null>(null);
   const [selectionExportPayload, setSelectionExportPayload] = useState<SelectionExportPayload | null>(null);
+  const shareSelectModeRef = useRef(shareSelectMode);
+  shareSelectModeRef.current = shareSelectMode;
+  const selectedShareIdsRef = useRef(selectedShareIds);
+  selectedShareIdsRef.current = selectedShareIds;
+  const shareSelectScrollAnchorRef = useRef<ShareSelectScrollAnchorSnapshot | null>(null);
 
   useEffect(() => {
+    shareSelectScrollAnchorRef.current = null;
     setShareSelectMode(false);
     setSelectedShareIds(new Set());
     setImageExportState(null);
     setSelectionExportPayload(null);
   }, [session.id]);
 
+  // 进出时间线多选模式时，布局高度会因轮次勾选栏、复选框缩进折行及 content-visibility 邻近度重算发生明显变化；
+  // 在绘制前同步补偿滚动容器 scrollTop，并在短窗口内通过 ResizeObserver 与相邻两帧兜底对齐残余回流，
+  // 一旦用户主动滚动/操作立即退出对齐，确保视觉锚点零跳动且绝不与用户抢滚动条。
+  useLayoutEffect(() => {
+    const saved = shareSelectScrollAnchorRef.current;
+    if (!saved) return;
+    shareSelectScrollAnchorRef.current = null;
+    const container = timelineScroll.containerRef.current;
+    if (!container) return;
+
+    compensateShareSelectScrollAnchor(container, saved);
+
+    let settled = false;
+    let raf1 = 0;
+    let raf2 = 0;
+
+    const content = timelineScroll.contentRef.current;
+    const stopOnUserInput = () => {
+      cleanup();
+    };
+
+    const realign = () => {
+      if (settled) return;
+      const liveContainer = timelineScroll.containerRef.current;
+      if (!liveContainer) return;
+      compensateShareSelectScrollAnchor(liveContainer, saved);
+    };
+
+    const observer = typeof ResizeObserver !== 'undefined' && content
+      ? new ResizeObserver(() => {
+          realign();
+        })
+      : null;
+
+    const timer = window.setTimeout(() => {
+      cleanup();
+    }, 300);
+
+    function cleanup() {
+      if (settled) return;
+      settled = true;
+      cancelAnimationFrame(raf1);
+      cancelAnimationFrame(raf2);
+      window.clearTimeout(timer);
+      observer?.disconnect();
+      container?.removeEventListener('wheel', stopOnUserInput);
+      container?.removeEventListener('touchstart', stopOnUserInput);
+      container?.removeEventListener('pointerdown', stopOnUserInput);
+      container?.removeEventListener('keydown', stopOnUserInput);
+    }
+
+    if (observer && content) {
+      observer.observe(content);
+    }
+    container.addEventListener('wheel', stopOnUserInput, { passive: true });
+    container.addEventListener('touchstart', stopOnUserInput, { passive: true });
+    container.addEventListener('pointerdown', stopOnUserInput, { passive: true });
+    container.addEventListener('keydown', stopOnUserInput);
+
+    raf1 = requestAnimationFrame(() => {
+      realign();
+      raf2 = requestAnimationFrame(() => {
+        realign();
+      });
+    });
+
+    return cleanup;
+  }, [shareSelectMode, timelineScroll.containerRef, timelineScroll.contentRef]);
+
+  const openShareImageStudio = useCallback((options: {
+    scope: TraceImageScope;
+    anchorTurnId?: string;
+    anchorItemId?: string;
+    initialSelectedIds?: string[];
+    initialTraceDetail?: TraceDetailLevel;
+  }) => {
+    if (shareSelectModeRef.current) {
+      const container = timelineScroll.containerRef.current;
+      shareSelectScrollAnchorRef.current = container
+        ? captureShareSelectScrollAnchor(container, {
+            anchorItemId: options.anchorItemId,
+            anchorTurnId: options.anchorTurnId,
+            preferredItemIds: options.initialSelectedIds
+          })
+        : null;
+    }
+    setShareSelectMode(false);
+    setImageExportState(options);
+  }, [timelineScroll.containerRef]);
+
+  const enterShareSelectMode = useCallback((initialIds?: readonly string[], anchorHint?: ShareSelectAnchorHint) => {
+    if (!shareSelectModeRef.current) {
+      const container = timelineScroll.containerRef.current;
+      shareSelectScrollAnchorRef.current = container
+        ? captureShareSelectScrollAnchor(container, {
+            anchorItemId: anchorHint?.anchorItemId,
+            anchorTurnId: anchorHint?.anchorTurnId,
+            preferredItemIds: initialIds,
+            scrollToOffscreenAnchor: anchorHint?.scrollToOffscreenAnchor
+          })
+        : null;
+      // 进入时间线多选后锁定当前视口，避免 ResizeObserver / 底部留白触发自动贴底覆盖锚点补偿。
+      timelineScroll.pauseFollowing({ lockUntilUserScroll: true });
+    }
+    setSelectedShareIds(initialIds && initialIds.length > 0 ? new Set(initialIds) : new Set());
+    setImageExportState(null);
+    setShareSelectMode(true);
+  }, [timelineScroll.containerRef, timelineScroll.pauseFollowing]);
+
+  const exitShareSelectMode = useCallback(() => {
+    if (shareSelectModeRef.current) {
+      const container = timelineScroll.containerRef.current;
+      shareSelectScrollAnchorRef.current = container
+        ? captureShareSelectScrollAnchor(container, {
+            preferredItemIds: [...selectedShareIdsRef.current]
+          })
+        : null;
+    }
+    setShareSelectMode(false);
+    setSelectedShareIds(new Set());
+  }, [timelineScroll.containerRef]);
+
   useEffect(() => {
     if (!shareSelectMode || imageExportState) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape' && !searchOpen) {
         event.preventDefault();
-        setShareSelectMode(false);
-        setSelectedShareIds(new Set());
+        exitShareSelectMode();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [shareSelectMode, imageExportState, searchOpen]);
+  }, [shareSelectMode, imageExportState, searchOpen, exitShareSelectMode]);
 
   const selectableShareItems = useMemo(
     () => collectSelectableTraceItems(timelineTurns, { sentPromptByTaskId, assistantLabel: outputLabel, locale }),
@@ -3803,34 +3936,12 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     return { total: messages + traces, messages, traces };
   }, [selectableShareItems, selectedShareIds]);
 
-  const openShareImageStudio = useCallback((options: {
-    scope: TraceImageScope;
-    anchorTurnId?: string;
-    anchorItemId?: string;
-    initialSelectedIds?: string[];
-    initialTraceDetail?: TraceDetailLevel;
-  }) => {
-    setShareSelectMode(false);
-    setImageExportState(options);
-  }, []);
-
-  const enterShareSelectMode = useCallback((initialIds?: readonly string[]) => {
-    setSelectedShareIds(initialIds && initialIds.length > 0 ? new Set(initialIds) : new Set());
-    setImageExportState(null);
-    setShareSelectMode(true);
-  }, []);
-
   const selectLatestShareTurn = useCallback(() => {
     const latestTurn = [...timelineTurns].reverse().find(turnHasExportableContent);
     if (!latestTurn) return;
     const defaults = computeDefaultSelectionForTurn(timelineTurns, latestTurn.turnId, 'with_prompt', false);
     setSelectedShareIds(new Set(defaults));
   }, [timelineTurns]);
-
-  const exitShareSelectMode = useCallback(() => {
-    setShareSelectMode(false);
-    setSelectedShareIds(new Set());
-  }, []);
 
   const handleOpenMultiSelectExport = useCallback(() => {
     const ids = [...selectedShareIds];
@@ -4268,7 +4379,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       ...(selectableShareItems.length > 0
         ? {
             onExportImage: () => {
-              setImageExportState({
+              openShareImageStudio({
                 scope: 'reply_only',
                 ...(messageHit?.meta.turnId ? { anchorTurnId: messageHit.meta.turnId } : {}),
                 ...(messageHit?.meta.sectionId ? { anchorItemId: messageHit.meta.sectionId } : {})
@@ -4284,6 +4395,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     locale,
     mainNeedsRestart,
     onSideChat,
+    openShareImageStudio,
     phoneCallbacks,
     quotedExcerpts,
     selectableShareItems.length,
@@ -5024,8 +5136,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             const isLastTurn = turn.turnId === lastTurnId;
             const isTurnSearchActive = activeSearchTurnId === turn.turnId;
             // 仅对已终态且非最新轮、无搜索命中且无批注层的历史轮次开启 CSS content-visibility: auto，
-            // 确保流式输出、搜索高亮与批注定位完全零干扰。
-            const containOffscreen = turn.terminal && !isLastTurn && !isTurnSearchActive && !hasAnyInlineAnnotations && !shareSelectMode;
+            // 确保流式输出、搜索高亮与批注定位完全零干扰；进出 shareSelectMode 保持该属性稳定，
+            // 避免切换时清空浏览器记忆的 contain-intrinsic-size: auto 引发离屏轮次反复折叠与重排跳动。
+            const containOffscreen = turn.terminal && !isLastTurn && !isTurnSearchActive && !hasAnyInlineAnnotations;
             return (
               <MemoizedTimelineTurn
                 key={turn.turnId}
@@ -5370,7 +5483,11 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             initialAnchorItemId={imageExportState.anchorItemId}
             initialSelectedIds={imageExportState.initialSelectedIds}
             initialTraceDetail={imageExportState.initialTraceDetail}
-            onPickOnTimeline={ids => enterShareSelectMode(ids)}
+            onPickOnTimeline={ids => enterShareSelectMode(ids, {
+              anchorItemId: imageExportState.anchorItemId,
+              anchorTurnId: imageExportState.anchorTurnId,
+              scrollToOffscreenAnchor: true
+            })}
             onExported={msg => syncToast.show(msg, 'success')}
             onClose={() => setImageExportState(null)}
           />

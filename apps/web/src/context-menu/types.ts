@@ -105,7 +105,10 @@ export interface SessionContextMenuScope {
     initialSelectedIds?: string[];
     initialTraceDetail?: TraceDetailLevel;
   }): void;
-  onEnterShareSelectMode(initialIds?: readonly string[]): void;
+  onEnterShareSelectMode(
+    initialIds?: readonly string[],
+    anchor?: { anchorTurnId?: string; anchorItemId?: string }
+  ): void;
   onExportTrace(): void;
   onOpenRawLog(): void;
   onOpenFilePreview(options: { filePath: string; startLine?: number; endLine?: number }): void;
