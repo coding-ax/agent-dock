@@ -21,6 +21,7 @@ import {
   clearTraceImageExportCachesForTest,
   collectSelectableTraceItems,
   computeDefaultSelectionForTurn,
+  computeVirtualListAnchorScrollTop,
   computeVirtualListRange,
   countSelectedInItems,
   countVisibleMaskedBlocks,
@@ -35,6 +36,7 @@ import {
   parseEntryMaskedSignature,
   removeSelectionIds,
   resolveAnchorTurnIdFromSelection,
+  resolveSelectableListAnchorIndex,
   sectionSelectionId,
   selectOnlyMessageIds,
   splitMarkdownIntoMaskableBlocks,
@@ -1066,5 +1068,60 @@ describe('Issue #111: virtual scrolling, search filtering, entry-level caching, 
     const widePlan = assessShareCardExportComplexity([], undefined, 1280);
     expect(widePlan.cardWidthPx).toBe(1280);
     expect(widePlan.longestSidePx).toBeGreaterThanOrEqual(1280);
+  });
+
+  it('Issue #197: initializes TraceImageExportDialog virtual multi-select slice at triggered mid/bottom turn instead of row 0', () => {
+    const longTurns = buildLongConversationTurns(60);
+    const allItems = collectSelectableTraceItems(longTurns, { assistantLabel: 'Codex', locale: 'zh-CN' });
+    expect(allItems.length).toBe(180);
+
+    // Pure anchor math checks: upper-middle placement + bottom clamp
+    expect(computeVirtualListAnchorScrollTop({ totalCount: 180, anchorIndex: 0, viewportHeight: 172, itemHeight: 48 })).toBe(0);
+    expect(computeVirtualListAnchorScrollTop({ totalCount: 180, anchorIndex: 104, viewportHeight: 172, itemHeight: 48 })).toBe(103 * 48);
+    expect(computeVirtualListAnchorScrollTop({ totalCount: 180, anchorIndex: 179, viewportHeight: 172, itemHeight: 48 })).toBe(180 * 48 - 172);
+    expect(computeVirtualListAnchorScrollTop({ totalCount: 3, anchorIndex: 2, viewportHeight: 172, itemHeight: 48 })).toBe(0);
+
+    // 1. Triggered from mid-session Turn #35 via initialAnchorItemId -> slice contains #35, NOT #1
+    resetLocaleForTest('zh-CN', 'zh-CN');
+    const turn35 = longTurns[34]!;
+    expect(resolveSelectableListAnchorIndex({ items: allItems, anchorItemId: 'event:long_a_35' })).toBe(104);
+    const midHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        createElement(TraceImageExportDialog, {
+          session: sampleSession,
+          turns: longTurns,
+          initialScope: 'multiple',
+          initialAnchorTurnId: turn35.turnId,
+          initialAnchorItemId: 'event:long_a_35',
+          onClose: () => undefined
+        })
+      )
+    );
+    expect(midHtml).toContain('data-testid="share-multi-item-event:long_a_35"');
+    expect(midHtml).not.toContain('data-testid="share-multi-item-event:long_u_1"');
+
+    // 2. Triggered from bottom Turn #60 via initialSelectedIds -> slice contains #60, NOT #1
+    resetLocaleForTest('en-US', 'en-US');
+    const turn60 = longTurns[59]!;
+    const bottomHtml = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'en-US' },
+        createElement(TraceImageExportDialog, {
+          session: sampleSession,
+          turns: longTurns,
+          initialScope: 'multiple',
+          initialAnchorTurnId: turn60.turnId,
+          initialSelectedIds: ['event:long_u_60', 'event:long_a_60'],
+          onClose: () => undefined
+        })
+      )
+    );
+    expect(bottomHtml).toContain('data-testid="share-multi-item-event:long_u_60"');
+    expect(bottomHtml).toContain('data-testid="share-multi-item-event:long_a_60"');
+    expect(bottomHtml).not.toContain('data-testid="share-multi-item-event:long_u_1"');
+    expect(CJK_RE.test(bottomHtml)).toBe(false);
   });
 });

@@ -5,6 +5,7 @@ import {
   useCallback,
   useDeferredValue,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -62,6 +63,7 @@ import {
   buildTraceShareEntries,
   collectSelectableTraceItems,
   computeDefaultSelectionForTurn,
+  computeVirtualListAnchorScrollTop,
   computeVirtualListRange,
   countSelectedInItems,
   countVisibleMaskedBlocks,
@@ -71,6 +73,7 @@ import {
   includeActivitiesForSelectedTurns,
   removeSelectionIds,
   resolveDefaultAnchorTurnId,
+  resolveSelectableListAnchorIndex,
   selectOnlyMessageIds,
   toggleMaskedBlockKey,
   toggleSelectionId,
@@ -92,6 +95,8 @@ const ImageLightbox = lazy(() => import('./ImageLightbox'));
 export const SELECTABLE_LIST_ROW_HEIGHT = 48;
 export const SELECTABLE_LIST_VIEWPORT_HEIGHT = 172;
 export const SELECTABLE_LIST_OVERSCAN = 4;
+
+const useIsomorphicLayoutEffect = typeof window !== 'undefined' ? useLayoutEffect : useEffect;
 
 export interface TraceImageExportDialogProps {
   session: Session;
@@ -185,28 +190,124 @@ const SelectableTraceRow = memo(function SelectableTraceRow({
   );
 });
 
-const VirtualSelectableList = memo(function VirtualSelectableList({
+function resolveSelectableListScrollTarget(input: {
+  items: readonly SelectableTraceItem[];
+  viewportHeight: number;
+  resetScrollKey: string;
+  initialAnchorItemId?: string;
+  initialAnchorTurnId?: string;
+  selectedIds: ReadonlySet<string>;
+  initialSelectedIds?: readonly string[];
+}): { scrollTop: number; row: number } {
+  if (input.resetScrollKey.length > 0) {
+    return { scrollTop: 0, row: 0 };
+  }
+  const preferredSelected = input.selectedIds.size > 0
+    ? input.selectedIds
+    : input.initialSelectedIds;
+  const anchorIndex = resolveSelectableListAnchorIndex({
+    items: input.items,
+    anchorItemId: input.initialAnchorItemId,
+    selectedIds: preferredSelected,
+    anchorTurnId: input.initialAnchorTurnId
+  });
+  const scrollTop = computeVirtualListAnchorScrollTop({
+    totalCount: input.items.length,
+    anchorIndex,
+    viewportHeight: input.viewportHeight,
+    itemHeight: SELECTABLE_LIST_ROW_HEIGHT
+  });
+  return {
+    scrollTop,
+    row: Math.floor(scrollTop / SELECTABLE_LIST_ROW_HEIGHT)
+  };
+}
+
+export const VirtualSelectableList = memo(function VirtualSelectableList({
   items,
   selectedIds,
   onToggle,
   resetScrollKey,
+  initialAnchorTurnId,
+  initialAnchorItemId,
+  initialSelectedIds,
   ariaLabel
 }: {
   items: readonly SelectableTraceItem[];
   selectedIds: ReadonlySet<string>;
   onToggle: (item: SelectableTraceItem) => void;
   resetScrollKey: string;
+  initialAnchorTurnId?: string;
+  initialAnchorItemId?: string;
+  initialSelectedIds?: readonly string[];
   ariaLabel: string;
 }) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [viewportHeight, setViewportHeight] = useState(SELECTABLE_LIST_VIEWPORT_HEIGHT);
-  const [scrollState, setScrollState] = useState(() => ({ key: resetScrollKey, row: 0 }));
-  const effectiveScrollRow = scrollState.key === resetScrollKey ? scrollState.row : 0;
+  const [scrollState, setScrollState] = useState(() => {
+    const initial = resolveSelectableListScrollTarget({
+      items,
+      viewportHeight: SELECTABLE_LIST_VIEWPORT_HEIGHT,
+      resetScrollKey,
+      initialAnchorItemId,
+      initialAnchorTurnId,
+      selectedIds,
+      initialSelectedIds
+    });
+    return { key: resetScrollKey, row: initial.row };
+  });
 
-  useEffect(() => {
-    setScrollState(prev => (prev.key === resetScrollKey && prev.row === 0 ? prev : { key: resetScrollKey, row: 0 }));
-    if (containerRef.current) {
-      containerRef.current.scrollTop = 0;
+  // 仅在首次挂载或搜索词 resetScrollKey 变化时计算定位；通过 ref 读取最新上下文，
+  // 避免用户后续勾选/取消勾选（selectedIds 变化）触发非预期回滚。
+  const anchorContextRef = useRef({
+    items,
+    viewportHeight,
+    initialAnchorItemId,
+    initialAnchorTurnId,
+    selectedIds,
+    initialSelectedIds
+  });
+  anchorContextRef.current = {
+    items,
+    viewportHeight,
+    initialAnchorItemId,
+    initialAnchorTurnId,
+    selectedIds,
+    initialSelectedIds
+  };
+
+  const effectiveScrollRow = scrollState.key === resetScrollKey
+    ? scrollState.row
+    : resolveSelectableListScrollTarget({
+        items,
+        viewportHeight,
+        resetScrollKey,
+        initialAnchorItemId,
+        initialAnchorTurnId,
+        selectedIds,
+        initialSelectedIds
+      }).row;
+
+  useIsomorphicLayoutEffect(() => {
+    const ctx = anchorContextRef.current;
+    const el = containerRef.current;
+    const actualViewport = el && el.clientHeight > 0 ? el.clientHeight : ctx.viewportHeight;
+    const target = resolveSelectableListScrollTarget({
+      items: ctx.items,
+      viewportHeight: actualViewport,
+      resetScrollKey,
+      initialAnchorItemId: ctx.initialAnchorItemId,
+      initialAnchorTurnId: ctx.initialAnchorTurnId,
+      selectedIds: ctx.selectedIds,
+      initialSelectedIds: ctx.initialSelectedIds
+    });
+    setScrollState(prev => (
+      prev.key === resetScrollKey && prev.row === target.row
+        ? prev
+        : { key: resetScrollKey, row: target.row }
+    ));
+    if (el && el.scrollTop !== target.scrollTop) {
+      el.scrollTop = target.scrollTop;
     }
   }, [resetScrollKey]);
 
@@ -1074,6 +1175,9 @@ export function TraceImageExportDialog({
                       selectedIds={selectedIds}
                       onToggle={handleToggleSelectableItem}
                       resetScrollKey={searchQuery.trim().toLowerCase()}
+                      initialAnchorTurnId={hasSearchQuery ? undefined : anchorTurnId}
+                      initialAnchorItemId={hasSearchQuery ? undefined : initialAnchorItemId}
+                      initialSelectedIds={hasSearchQuery ? undefined : initialSelectedIds}
                       ariaLabel={L('可选对话与过程列表', 'Selectable messages and traces')}
                     />
                   )}

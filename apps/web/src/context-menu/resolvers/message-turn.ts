@@ -150,7 +150,10 @@ export function resolveMessageTurnContextMenu(params: {
       testId: 'cm-msg-export-multi',
       label: bi('多选消息导出图片…', 'Select Messages to Export…', locale),
       icon: CheckSquare,
-      onSelect: () => scope.onEnterShareSelectMode(sectionId ? [sectionId] : undefined)
+      onSelect: () => scope.onEnterShareSelectMode(
+        sectionId ? [sectionId] : undefined,
+        turnId || sectionId ? { ...(turnId ? { anchorTurnId: turnId } : {}), ...(sectionId ? { anchorItemId: sectionId } : {}) } : undefined
+      )
     },
     { kind: 'separator' },
     {
