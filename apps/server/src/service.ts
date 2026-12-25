@@ -4,7 +4,7 @@ import { acquireDatabaseServerLock } from './daemon/db-lock.js';
 import { KeepAwakeService } from './daemon/keep-awake.js';
 import { isDesktopRuntime, resolveDesktopDaemonDir } from './desktop-bridge.js';
 import { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
-import { isStewardSession, LOCAL_NODE_ID, readEnvBoolean, readEnvNumber, resolveEffectiveEngine, type StartupFlagSource } from '@agent-dock/agent-dock-shared';
+import { isStewardSession, LOCAL_NODE_ID, readEnvBoolean, readEnvNumber, readEnvString, resolveEffectiveEngine, type StartupFlagSource } from '@agent-dock/agent-dock-shared';
 import { builtinAgents, loadConfig, type AppConfig } from '@agent-dock/agent-dock-config';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import { randomUUID } from 'node:crypto';
@@ -92,11 +92,11 @@ function localApiBaseUrl(config: Pick<AppConfig, 'host' | 'port'>) {
 }
 
 function resolveEarlyServerTarget(env: NodeJS.ProcessEnv): { host: string; port: number; databaseUrl: string } {
-  const defaultCwd = resolve(env.AGENTDOCK_DEFAULT_CWD ?? process.cwd());
-  const host = env.AGENTDOCK_LOCAL_ONLY === 'true' ? '127.0.0.1' : (env.AGENTDOCK_HOST ?? '0.0.0.0');
-  const parsedPort = env.AGENTDOCK_PORT ? Number(env.AGENTDOCK_PORT) : 4310;
-  const port = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : 4310;
-  const databaseUrl = resolve(defaultCwd, env.AGENTDOCK_DATABASE_URL ?? './.agentdock/agentdock.db');
+  const defaultCwd = resolve(readEnvString('AGENTDOCK_DEFAULT_CWD', env, { trim: false, allowEmpty: true, fallback: process.cwd() }) ?? process.cwd());
+  const localOnly = readEnvBoolean('AGENTDOCK_LOCAL_ONLY', env, { mode: 'strict-true', fallback: false });
+  const host = localOnly ? '127.0.0.1' : (readEnvString('AGENTDOCK_HOST', env, { trim: false, allowEmpty: true, fallback: '0.0.0.0' }) ?? '0.0.0.0');
+  const port = readEnvNumber('AGENTDOCK_PORT', env, { integer: true, positive: true, fallback: 4310 }) ?? 4310;
+  const databaseUrl = resolve(defaultCwd, readEnvString('AGENTDOCK_DATABASE_URL', env, { trim: false, allowEmpty: true, fallback: './.agentdock/agentdock.db' }) ?? './.agentdock/agentdock.db');
   return { host, port, databaseUrl };
 }
 
@@ -153,7 +153,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     env
   });
   const runtimeMode = isDesktopRuntime(env) ? 'desktop' as const : (isDaemonChild(env) ? 'daemon' as const : 'foreground' as const);
-  const effectiveDaemonDir = env[DAEMON_DIR_ENV]?.trim()
+  const effectiveDaemonDir = readEnvString(DAEMON_DIR_ENV, env)
     || (runtimeMode === 'desktop' ? resolveDesktopDaemonDir(config.databaseUrl, env) : undefined);
   const runtime = new AgentDockRuntime(repos, {
     acpxCommand: config.acpxCommand,
@@ -227,11 +227,11 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
   try {
     await runtime.initialize(config.agents);
     // 本地 Web 访问防护默认开启（AGENTDOCK_WEB_AUTH=off 可关）：secret 持久化，重启不换。
-    const webAuthEnabled = !['off', '0', 'false'].includes((env.AGENTDOCK_WEB_AUTH ?? '').trim().toLowerCase());
+    const webAuthEnabled = readEnvBoolean('AGENTDOCK_WEB_AUTH', env, { mode: 'opt-out', fallback: true }) ?? true;
     if (webAuthEnabled) {
       const secret = await loadOrCreateWebAccessSecret(repos.config);
-      const ttlDays = Number(env.AGENTDOCK_WEB_TOKEN_TTL_DAYS);
-      const sessionTokenTtlMs = Number.isFinite(ttlDays) && ttlDays > 0 ? ttlDays * 24 * 60 * 60_000 : defaultSessionTokenTtlMs;
+      const ttlDays = readEnvNumber('AGENTDOCK_WEB_TOKEN_TTL_DAYS', env, { positive: true });
+      const sessionTokenTtlMs = ttlDays !== undefined ? ttlDays * 24 * 60 * 60_000 : defaultSessionTokenTtlMs;
       initWebAccess(secret, sessionTokenTtlMs);
       webAuth = { enabled: true, secret, sessionTokenTtlMs };
     }
@@ -611,8 +611,8 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
           if (stored) {
             openChatService = createLarkCardService(env, globalThis.fetch, toLarkBotAuthInput(stored));
           } else {
-            const appId = env.LARK_APP_ID?.trim();
-            const appSecret = env.LARK_APP_SECRET?.trim();
+            const appId = readEnvString('LARK_APP_ID', env);
+            const appSecret = readEnvString('LARK_APP_SECRET', env);
             if (!appId || !appSecret) return undefined;
             openChatService = createLarkCardService(env, globalThis.fetch, { appId, appSecret });
           }
@@ -623,12 +623,14 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
         return undefined;
       }
     };
-    const listeningDisabled = env.AGENTDOCK_DISABLE_LARK_LISTENER === 'true' || Boolean(options.listeningDisabledSource);
+    const larkListenerDisabledByEnv = readEnvBoolean('AGENTDOCK_DISABLE_LARK_LISTENER', env, { mode: 'strict-true', fallback: false }) === true;
+    const localOnlyByEnv = readEnvBoolean('AGENTDOCK_LOCAL_ONLY', env, { mode: 'strict-true', fallback: false }) === true;
+    const listeningDisabled = larkListenerDisabledByEnv || Boolean(options.listeningDisabledSource);
     const listeningDisabledSource: StartupFlagSource | undefined = listeningDisabled
-      ? (options.listeningDisabledSource ?? (env.AGENTDOCK_DISABLE_LARK_LISTENER === 'true' ? 'env' : undefined))
+      ? (options.listeningDisabledSource ?? (larkListenerDisabledByEnv ? 'env' : undefined))
       : undefined;
     const localOnlySource: StartupFlagSource | undefined =
-      options.localOnlySource ?? (env.AGENTDOCK_LOCAL_ONLY === 'true' ? 'env' : undefined);
+      options.localOnlySource ?? (localOnlyByEnv ? 'env' : undefined);
     const pendingTriggerReplay = readEnvBoolean('AGENTDOCK_LARK_AVATAR_QUEUE_REPLAY', env, {
       mode: 'opt-out',
       fallback: true
@@ -687,7 +689,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
         return false;
       }
     });
-    app = await buildApp(runtime, { webRoot, webAuth, shareLinks, schedules, instanceId, config: repos.config, ...(options.loggerStream ? { loggerStream: options.loggerStream } : {}), discoverBuiltinAgents: () => builtinAgents(config.defaultCwd, { refresh: true }), ...(assistant ? { assistant } : {}), ...(selfUpdate ? { selfUpdate } : {}), system: { keepAwake, locale: localeService, ...(autostart ? { autostart } : {}) }, executionEngine, nodes, llm: { service: llm }, sideChatConfig, outputPlugins, askUserQuestion, notifications, boards, copilotHub, projectSummaries, themes, taskRecovery, lark: { env, config: repos.config, agents: repos.agents, cardMappings: repos.channelMappings, runtime, agentTools, turnTracker: larkTurnTracker, listeningDisabled, ...(listeningDisabledSource ? { listeningDisabledSource } : {}), onHandoverCacheSyncReady: sync => { larkHandoverRuntimeSync = sync; }, onTaskMutatedHandlerReady: handler => { larkTaskMutatedHook = handler; } }, larkAvatar });
+    app = await buildApp(runtime, { webRoot, webAuth, shareLinks, schedules, instanceId, config: repos.config, env, startupFlags: { ...(listeningDisabledSource ? { listeningDisabledSource } : {}), ...(localOnlySource ? { localOnlySource } : {}) }, ...(options.loggerStream ? { loggerStream: options.loggerStream } : {}), discoverBuiltinAgents: () => builtinAgents(config.defaultCwd, { refresh: true }), ...(assistant ? { assistant } : {}), ...(selfUpdate ? { selfUpdate } : {}), system: { keepAwake, locale: localeService, ...(autostart ? { autostart } : {}) }, executionEngine, nodes, llm: { service: llm }, sideChatConfig, outputPlugins, askUserQuestion, notifications, boards, copilotHub, projectSummaries, themes, taskRecovery, lark: { env, config: repos.config, agents: repos.agents, cardMappings: repos.channelMappings, runtime, agentTools, turnTracker: larkTurnTracker, listeningDisabled, ...(listeningDisabledSource ? { listeningDisabledSource } : {}), onHandoverCacheSyncReady: sync => { larkHandoverRuntimeSync = sync; }, onTaskMutatedHandlerReady: handler => { larkTaskMutatedHook = handler; } }, larkAvatar });
     // 先静默 Fastify 在 listen 回调里自动打印的 "Server listening at ..."，
     // 待回环 /health 实例归属自检真正通过后再恢复日志并输出，杜绝任何假成功日志。
     const previousLogLevel = typeof app.log.level === 'string' ? app.log.level : undefined;

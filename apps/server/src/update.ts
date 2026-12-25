@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { normalizeAutoUpdateRegistry } from '@agent-dock/agent-dock-shared';
+import { normalizeAutoUpdateRegistry, readEnvString } from '@agent-dock/agent-dock-shared';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_PACKAGE_NAME = '@agent-dock/cli';
@@ -37,7 +37,7 @@ const defaultNpmBinary = process.platform === 'win32' ? 'npm.cmd' : 'npm';
  * - 内部 bnpm 等部署可通过 `AGENTDOCK_NPM_COMMAND=bnpm`（或绝对路径）无缝切换，无需硬编码源。
  */
 export function resolveNpmCommand(env: NodeJS.ProcessEnv = process.env): string {
-  const custom = env.AGENTDOCK_NPM_COMMAND?.trim();
+  const custom = readEnvString('AGENTDOCK_NPM_COMMAND', env);
   if (!custom) return defaultNpmBinary;
   if (/[\u0000-\u001f\u007f\s;|&$`<>]/.test(custom)) {
     throw new Error(`Invalid AGENTDOCK_NPM_COMMAND: ${JSON.stringify(custom)}`);

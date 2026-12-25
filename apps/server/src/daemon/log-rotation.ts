@@ -2,6 +2,7 @@ import { mkdirSync, renameSync, statSync, unlinkSync } from 'node:fs';
 import { open, rename, stat, unlink, type FileHandle } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { Writable } from 'node:stream';
+import { readEnvNumber } from '@agent-dock/agent-dock-shared';
 
 /** 单份日志文件默认上限：20 MB。 */
 export const DEFAULT_LOG_MAX_BYTES = 20 * 1024 * 1024;
@@ -27,22 +28,18 @@ export interface LogRotationConfig {
 }
 
 export function parseLogRotationConfig(env: NodeJS.ProcessEnv = process.env): LogRotationConfig {
-  let maxBytes = DEFAULT_LOG_MAX_BYTES;
-  const rawBytes = env[LOG_MAX_BYTES_ENV]?.trim();
-  if (rawBytes !== undefined && rawBytes !== '') {
-    const parsed = Number(rawBytes);
-    if (Number.isFinite(parsed) && parsed >= 0) {
-      maxBytes = parsed === 0 ? 0 : Math.max(MIN_LOG_MAX_BYTES, Math.floor(parsed));
-    }
-  }
-  let maxFiles = DEFAULT_LOG_MAX_FILES;
-  const rawFiles = env[LOG_MAX_FILES_ENV]?.trim();
-  if (rawFiles !== undefined && rawFiles !== '') {
-    const parsed = Number(rawFiles);
-    if (Number.isFinite(parsed) && parsed >= 1) {
-      maxFiles = Math.min(MAX_LOG_MAX_FILES, Math.max(1, Math.floor(parsed)));
-    }
-  }
+  const parsedBytes = readEnvNumber(LOG_MAX_BYTES_ENV, env, { nonNegative: true });
+  const maxBytes = parsedBytes === undefined
+    ? DEFAULT_LOG_MAX_BYTES
+    : parsedBytes === 0
+      ? 0
+      : Math.max(MIN_LOG_MAX_BYTES, Math.floor(parsedBytes));
+
+  const parsedFiles = readEnvNumber(LOG_MAX_FILES_ENV, env, { min: 1 });
+  const maxFiles = parsedFiles === undefined
+    ? DEFAULT_LOG_MAX_FILES
+    : Math.min(MAX_LOG_MAX_FILES, Math.max(1, Math.floor(parsedFiles)));
+
   return { maxBytes, maxFiles };
 }
 

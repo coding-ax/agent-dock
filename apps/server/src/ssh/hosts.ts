@@ -3,6 +3,7 @@ import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { REMOTE_PATH_PREFIX } from '@agent-dock/agent-dock-acp-client';
+import { readEnvString } from '@agent-dock/agent-dock-shared';
 
 /**
  * SSH host discovery + capability probe.
@@ -55,7 +56,7 @@ export function isValidSshHost(host: string): boolean {
 }
 
 function defaultConfigPath(env: NodeJS.ProcessEnv): string {
-  return env.AGENTDOCK_SSH_CONFIG?.trim() || join(env.HOME?.trim() || homedir(), '.ssh', 'config');
+  return readEnvString('AGENTDOCK_SSH_CONFIG', env) || join(env.HOME?.trim() || homedir(), '.ssh', 'config');
 }
 
 function splitDirective(line: string): { key: string; value: string } | undefined {

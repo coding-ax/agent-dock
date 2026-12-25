@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { chmodSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, posix, resolve, win32 } from 'node:path';
+import { readEnvString } from '@agent-dock/agent-dock-shared';
 import type { AccessUrl } from './access-urls.js';
 import {
   clearState,
@@ -43,7 +44,7 @@ export function isDesktopRuntime(
   env: NodeJS.ProcessEnv = process.env,
   versions: NodeJS.ProcessVersions = process.versions
 ): boolean {
-  return Boolean(env[DESKTOP_INSTANCE_ENV]?.trim()) || Boolean(versions?.electron);
+  return Boolean(readEnvString(DESKTOP_INSTANCE_ENV, env)) || Boolean(versions?.electron);
 }
 
 /** 判断可执行文件是否为 Electron 二进制（调用 JS 入口时必须开启 ELECTRON_RUN_AS_NODE=1，避免拉起新 GUI 窗口）。 */
@@ -385,13 +386,13 @@ export function materializeDesktopCliShim(options: MaterializeDesktopCliShimOpti
 }
 
 export function resolveDesktopDaemonDir(databasePath: string, env: NodeJS.ProcessEnv = process.env): string {
-  const explicit = env[DAEMON_DIR_ENV]?.trim();
+  const explicit = readEnvString(DAEMON_DIR_ENV, env);
   if (explicit) return resolve(explicit);
   return join(dirname(resolve(databasePath)), 'daemon');
 }
 
 export function resolveDesktopShimDir(databasePath: string, env: NodeJS.ProcessEnv = process.env): string {
-  const explicit = env[DESKTOP_SHIM_DIR_ENV]?.trim();
+  const explicit = readEnvString(DESKTOP_SHIM_DIR_ENV, env);
   if (explicit) return resolve(explicit);
   return join(dirname(resolve(databasePath)), 'bin');
 }

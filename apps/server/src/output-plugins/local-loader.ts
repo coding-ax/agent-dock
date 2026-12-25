@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path';
 import {
   createDeclarativeOutputPlugin,
   declarativeOutputPluginManifestSchema,
+  readEnvString,
   type OutputPluginDefinition,
   type OutputPluginLoadWarning
 } from '@agent-dock/agent-dock-shared';
@@ -20,7 +21,7 @@ export function resolveLocalOutputPluginsDir(options: {
   env?: NodeJS.ProcessEnv;
 } = {}): string {
   if (options.dir?.trim()) return resolve(options.dir.trim());
-  const fromEnv = options.env?.AGENTDOCK_OUTPUT_PLUGINS_DIR?.trim();
+  const fromEnv = readEnvString('AGENTDOCK_OUTPUT_PLUGINS_DIR', options.env ?? {});
   if (fromEnv) return resolve(fromEnv);
   const home = options.env?.HOME?.trim() || homedir();
   return join(home, '.agentdock', 'output-plugins');

@@ -1,3 +1,4 @@
+import { readEnvString } from '@agent-dock/agent-dock-shared';
 import type { AgentGroupCliOptions } from '../cli-program.js';
 
 interface GroupToolErrorBody {
@@ -51,9 +52,10 @@ class AgentGroupToolHttpClient {
 
   constructor(options: GroupToolClientOptions = {}) {
     const env = options.env ?? process.env;
-    this.baseUrl = (env.agentdock_group_tools_url ?? env.AGENTDOCK_GROUP_TOOLS_URL)?.trim().replace(/\/$/, '') ?? '';
-    this.token = (env.agentdock_group_tools_token ?? env.AGENTDOCK_GROUP_TOOLS_TOKEN)?.trim() ?? '';
-    this.sessionId = env.agentdock_session_id?.trim() ?? '';
+    // 通过 env-registry 统一读取并自动回退兼容大写别名（AGENTDOCK_GROUP_TOOLS_URL / AGENTDOCK_GROUP_TOOLS_TOKEN）。
+    this.baseUrl = readEnvString('agentdock_group_tools_url', env)?.replace(/\/$/, '') ?? '';
+    this.token = readEnvString('agentdock_group_tools_token', env) ?? '';
+    this.sessionId = readEnvString('agentdock_session_id', env) ?? '';
     this.fetcher = options.fetcher ?? globalThis.fetch;
     this.exchange = options.exchangeCapability ?? exchangeViaDaemon;
     if ((!this.baseUrl || !this.token) && !this.sessionId) throw contextRequired();

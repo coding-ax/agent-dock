@@ -6,6 +6,7 @@ import {
   defaultOutputPluginRegistry,
   formatLarkListeningDisabledError,
   normalizeOutputPluginId,
+  readEnvBoolean,
   tShared,
   validateHighRiskPattern,
   type AgentRepository,
@@ -465,7 +466,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
       : undefined);
   const listeningDisabled = options.listeningDisabled === true;
   const listeningDisabledSource: StartupFlagSource | undefined = listeningDisabled
-    ? (options.listeningDisabledSource ?? (env.AGENTDOCK_DISABLE_LARK_LISTENER === 'true' ? 'env' : undefined))
+    ? (options.listeningDisabledSource ?? (readEnvBoolean('AGENTDOCK_DISABLE_LARK_LISTENER', env, { mode: 'strict-true', fallback: false }) ? 'env' : undefined))
     : undefined;
   const resolvedOutputPlugins = options.outputPlugins ?? options.askUserQuestion?.outputPlugins;
   const resolvedPluginRegistry = resolvedOutputPlugins?.registry ?? defaultOutputPluginRegistry;

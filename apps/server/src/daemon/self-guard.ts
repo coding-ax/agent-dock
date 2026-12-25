@@ -1,3 +1,4 @@
+import { readEnvBoolean, readEnvString } from '@agent-dock/agent-dock-shared';
 import { readDaemonStatus } from './daemon.js';
 
 /**
@@ -21,9 +22,9 @@ export interface SelfRestartContext {
 }
 
 export function selfRestartBlockReason(action: SelfRestartAction, context: SelfRestartContext): string | undefined {
-  const sessionId = context.env.agentdock_session_id?.trim();
+  const sessionId = readEnvString('agentdock_session_id', context.env);
   if (!sessionId) return undefined;
-  if (['1', 'true', 'yes'].includes((context.env[ALLOW_SELF_RESTART_ENV] ?? '').trim().toLowerCase())) return undefined;
+  if (readEnvBoolean(ALLOW_SELF_RESTART_ENV, context.env, { mode: 'truthy', fallback: false })) return undefined;
   // 已知自己所在的库且和目标不同：在操作别的实例（沙箱等），放行。拿不准时保守拦下。
   if (context.ownDatabase && context.targetDatabase && context.ownDatabase !== context.targetDatabase) return undefined;
   if (!context.targetDatabase && action !== 'update') return undefined;

@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs';
+import { readEnvString } from '@agent-dock/agent-dock-shared';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import { resolveDatabasePath } from '../session-cli.js';
 import { collectLarkSecrets, redactLarkCredentials, toLarkBotAuthInput } from './auth.js';
@@ -138,12 +139,14 @@ export async function resolveLarkMessageBot(
   const botSelector = options.bot?.trim();
   if (appSelector && botSelector) throw new Error('--app 和 --bot 只能指定一个。');
 
-  const baseUrl = (options.baseUrl?.trim() || env.LARK_OPEN_API_BASE_URL?.trim() || 'https://open.feishu.cn').replace(/\/$/, '');
+  const baseUrl = (options.baseUrl?.trim() || readEnvString('LARK_OPEN_API_BASE_URL', env) || 'https://open.feishu.cn').replace(/\/$/, '');
+  const envAppId = readEnvString('LARK_APP_ID', env);
+  const envAppSecret = readEnvString('LARK_APP_SECRET', env);
   let selected: StoredLarkConfig | undefined;
   if (appSelector) {
     selected = configs.find(config => config.appId === appSelector);
-    if (!selected && env.LARK_APP_ID?.trim() === appSelector && env.LARK_APP_SECRET?.trim()) {
-      return { appId: appSelector, appSecret: env.LARK_APP_SECRET.trim(), name: appSelector, baseUrl, source: 'env' };
+    if (!selected && envAppId === appSelector && envAppSecret) {
+      return { appId: appSelector, appSecret: envAppSecret, name: appSelector, baseUrl, source: 'env' };
     }
     if (!selected) {
       throw new Error(`没有找到 appId 为 ${appSelector} 的飞书机器人。已配置：${availableBots(configs)}。请用 --app <appId> 或 --bot <名称> 选择。`);
@@ -172,13 +175,11 @@ export async function resolveLarkMessageBot(
     };
   }
 
-  const appId = env.LARK_APP_ID?.trim();
-  const appSecret = env.LARK_APP_SECRET?.trim();
-  if (appId && appSecret) {
-    return { appId, appSecret, name: appId, baseUrl, source: 'env' };
+  if (envAppId && envAppSecret) {
+    return { appId: envAppId, appSecret: envAppSecret, name: envAppId, baseUrl, source: 'env' };
   }
-  if (appId && !appSecret) {
-    throw new Error(`已设置 LARK_APP_ID=${appId}，但缺少 LARK_APP_SECRET。请在 AgentDock 设置页保存机器人，或补齐环境变量。`);
+  if (envAppId && !envAppSecret) {
+    throw new Error(`已设置 LARK_APP_ID=${envAppId}，但缺少 LARK_APP_SECRET。请在 AgentDock 设置页保存机器人，或补齐环境变量。`);
   }
   throw noBotError();
 }

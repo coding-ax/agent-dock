@@ -12,6 +12,7 @@ import {
   DEFAULT_AGENT_TOOL_TIMEOUT_SECONDS,
   formatModelDisplayId,
   isAgentStreamErrorText,
+  readEnvNumber,
   resolveAdvertisedModelValue,
   sanitizeAgentTitle,
   type AgentConfig,
@@ -422,16 +423,10 @@ export interface ResolvedTurnTimeouts {
 }
 
 function parsePositiveTimeoutMs(env: NodeJS.ProcessEnv, msKey: string, secondsKey: string): number | undefined {
-  const rawMs = env[msKey]?.trim();
-  if (rawMs) {
-    const parsedMs = Number(rawMs);
-    if (Number.isFinite(parsedMs) && parsedMs > 0) return parsedMs;
-  }
-  const rawSeconds = env[secondsKey]?.trim();
-  if (rawSeconds) {
-    const parsedSeconds = Number(rawSeconds);
-    if (Number.isFinite(parsedSeconds) && parsedSeconds > 0) return parsedSeconds * 1_000;
-  }
+  const parsedMs = readEnvNumber(msKey, env, { positive: true });
+  if (parsedMs !== undefined) return parsedMs;
+  const parsedSeconds = readEnvNumber(secondsKey, env, { positive: true });
+  if (parsedSeconds !== undefined) return parsedSeconds * 1_000;
   return undefined;
 }
 

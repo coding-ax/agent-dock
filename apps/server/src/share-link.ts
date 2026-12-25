@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { NetworkInterfaceInfo } from 'node:os';
-import { RuntimeError, type ConfigRepository, type StartupFlagSource } from '@agent-dock/agent-dock-shared';
+import { readEnvBoolean, readEnvString, RuntimeError, type ConfigRepository, type StartupFlagSource } from '@agent-dock/agent-dock-shared';
 import { accessUrls } from './access-urls.js';
 import { defaultMasterTokenTtlMs, issueMasterToken } from './web-access.js';
 
@@ -104,12 +104,13 @@ export class ShareLinkService {
 
   get localOnlySource(): StartupFlagSource | undefined {
     if (this.lanEnabled) return undefined;
-    return this.options.localOnlySource ?? (this.options.env?.AGENTDOCK_LOCAL_ONLY === 'true' ? 'env' : undefined);
+    const localOnlyByEnv = readEnvBoolean('AGENTDOCK_LOCAL_ONLY', this.options.env ?? {}, { mode: 'strict-true', fallback: false }) === true;
+    return this.options.localOnlySource ?? (localOnlyByEnv ? 'env' : undefined);
   }
 
   private async storedPublicUrl(): Promise<{ url: string; source: 'env' | 'config' } | undefined> {
     // 环境变量优先：容器/CI 里配死地址，不让界面改出一个和实际入口不一致的链接。
-    const fromEnv = normalizePublicUrl(this.options.env?.AGENTDOCK_PUBLIC_URL);
+    const fromEnv = normalizePublicUrl(readEnvString('AGENTDOCK_PUBLIC_URL', this.options.env ?? {}));
     if (fromEnv) return { url: fromEnv, source: 'env' };
     const stored = normalizePublicUrl(await this.options.config?.get(publicUrlConfigKey));
     return stored ? { url: stored, source: 'config' } : undefined;
@@ -119,7 +120,7 @@ export class ShareLinkService {
     const publicUrl = await this.storedPublicUrl();
     return {
       ...(publicUrl ? { publicUrl: publicUrl.url, publicUrlSource: publicUrl.source } : {}),
-      envLocked: Boolean(normalizePublicUrl(this.options.env?.AGENTDOCK_PUBLIC_URL))
+      envLocked: Boolean(normalizePublicUrl(readEnvString('AGENTDOCK_PUBLIC_URL', this.options.env ?? {})))
     };
   }
 

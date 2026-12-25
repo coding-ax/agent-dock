@@ -6,7 +6,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createHmac } from 'node:crypto';
-import type { ConfigRepository, ChannelMappingRepository } from '@agent-dock/agent-dock-shared';
+import { readEnvString, type ConfigRepository, type ChannelMappingRepository } from '@agent-dock/agent-dock-shared';
 import { createHandoverLookup } from '../lark/handover-binding.js';
 import type { HandoverCatLike } from '../lark/kitten-handover.js';
 import { toLarkBotAuthInput } from '../lark/auth.js';
@@ -188,7 +188,7 @@ export async function resolveSessionActionUrl(options: {
   env?: NodeJS.ProcessEnv;
 }): Promise<string | undefined> {
   const base = options.botWebBaseUrl?.trim().replace(/\/$/, '')
-    || normalizePublicUrl(options.env?.AGENTDOCK_PUBLIC_URL)
+    || normalizePublicUrl(readEnvString('AGENTDOCK_PUBLIC_URL', options.env ?? {}))
     || normalizePublicUrl(await options.configRepo?.get(publicUrlConfigKey));
   if (!base) return undefined;
   const token = webAccessSessionToken(options.sessionId);
@@ -642,7 +642,7 @@ export async function deliverLarkNotification(
   );
   const taskLinkBaseUrl = runningTasks.length
     ? (targetBot.webBaseUrl?.trim()
-        || normalizePublicUrl(deps.env?.AGENTDOCK_PUBLIC_URL)
+        || normalizePublicUrl(readEnvString('AGENTDOCK_PUBLIC_URL', deps.env ?? {}))
         || normalizePublicUrl(await deps.configRepo?.get(publicUrlConfigKey)))
     : undefined;
 

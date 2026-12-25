@@ -1,5 +1,5 @@
 import { Command } from 'commander';
-import { resolveStartupFlagSource, type StartupFlagSource } from '@agent-dock/agent-dock-shared';
+import { readEnvBoolean, resolveStartupFlagSource, type StartupFlagSource } from '@agent-dock/agent-dock-shared';
 import type { UpdatePolicySetCliOptions, UpdatePolicyShowCliOptions, UpdateStatusCliOptions } from './update-cli.js';
 import type { DaemonReadyInfo } from './daemon/command.js';
 import type {
@@ -50,6 +50,7 @@ import type {
 } from './themes/cli.js';
 import type { HerderInstallCliOptions, HerderStatusCliOptions } from './herder-cli.js';
 import type { ApiCliOptions } from './api-cli.js';
+import type { ConfigInspectCliOptions } from './config-inspect.js';
 import type {
   NodeAddCliOptions, NodeCliCommonOptions, NodeJoinCliOptions, NodeLeaveCliOptions,
   NodePairCliOptions, NodeTokenCreateCliOptions
@@ -322,6 +323,7 @@ export interface CliHandlers {
   nodeTokenList?(options: NodeCliCommonOptions): void | Promise<void>;
   nodeTokenRevoke?(id: string, options: NodeCliCommonOptions): void | Promise<void>;
   genuiGuide?(options: { compact?: boolean }): void | Promise<void>;
+  configInspect?(options: ConfigInspectCliOptions): void | Promise<void>;
 }
 
 const collect = (value: string, previous: string[] = []) => [...previous, value];
@@ -1749,6 +1751,21 @@ Changes take effect immediately; no restart needed.`);
     .option('--compact', '输出轻量 8 核心组件精简版（适合小模型）')
     .action(options => handlers.genuiGuide?.(options));
 
+  const configCmd = program.command('config')
+    .description('配置注册表自检与只读诊断（严格脱敏）');
+  configCmd.command('inspect')
+    .description('检视当前生效的 AgentDock 环境变量、来源与安全级别（敏感项自动脱敏）')
+    .option('--json', '输出 JSON 格式')
+    .option('-c, --category <categories>', '按语义分类筛选，可重复或逗号分隔（override,default,infra,internal,outbound）', collect)
+    .option('-s, --scope <scopes>', '按模块作用域筛选，可重复或逗号分隔（server,cli,config,lark,desktop,...）', collect)
+    .option('--only-set', '仅显示已显式配置的变量（隐藏未设置与纯内置默认项）')
+    .option('--include-internal', '包含进程树内部标记（internal，仅报状态不露明文）')
+    .option('--include-outbound', '包含出站注入变量（outbound，仅报状态不露明文）')
+    .option('--include-deprecated', '包含已废弃/历史兼容变量')
+    .option('--all', '包含 internal、outbound 与 deprecated 全部条目（仍严格脱敏）')
+    .option('--daemon', '向当前运行中的本机 daemon 查询实时诊断（含 CLI 参数与 DB 持久化来源）')
+    .action(options => handlers.configInspect?.(options));
+
   program.command('api')
     .description('Call a local AgentDock daemon HTTP API using the active daemon login state')
     .argument('<method-or-path>', 'API path (/api/...) or HTTP method (GET|POST|PUT|PATCH|DELETE)')
@@ -1782,6 +1799,7 @@ Examples:
   $ agent-dock --cwd /path/to/project --port 4310
   $ agent-dock start --port 4310
   $ agent-dock status
+  $ agent-dock config inspect --only-set
   $ agent-dock api /api/assistant/routing-policy
   $ agent-dock restart --port 4410
   $ agent-dock update --dist-tag fix
@@ -1833,11 +1851,11 @@ export function startupFlagSourcesFromCli(
 } {
   const listeningDisabledSource = resolveStartupFlagSource(
     options.larkListen === false,
-    base.AGENTDOCK_DISABLE_LARK_LISTENER === 'true'
+    readEnvBoolean('AGENTDOCK_DISABLE_LARK_LISTENER', base, { mode: 'strict-true', fallback: false }) === true
   );
   const localOnlySource = resolveStartupFlagSource(
     options.localOnly === true,
-    base.AGENTDOCK_LOCAL_ONLY === 'true'
+    readEnvBoolean('AGENTDOCK_LOCAL_ONLY', base, { mode: 'strict-true', fallback: false }) === true
   );
   return {
     ...(listeningDisabledSource ? { listeningDisabledSource } : {}),
