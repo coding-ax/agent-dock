@@ -91,6 +91,12 @@ const extraEmojiAliases: Record<string, string> = {
 };
 
 export const MAX_LARK_REACTION_TRIGGER_EMOJIS = 10;
+export const MAX_WAKE_COMMAND_REACTION_EMOJIS = MAX_LARK_REACTION_TRIGGER_EMOJIS;
+export const MAX_LARK_REACTION_EMOJI_RULES = 20;
+export const MAX_LARK_REACTION_EMOJI_RULE_EMOJIS = MAX_LARK_REACTION_TRIGGER_EMOJIS;
+export const MAX_LARK_REACTION_EMOJI_RULE_LABEL_LENGTH = 40;
+export const MAX_LARK_REACTION_EMOJI_RULE_COMMAND_LENGTH = 64;
+export const MAX_LARK_REACTION_EMOJI_RULE_PROMPT_LENGTH = 2000;
 
 export function findLarkReactionEmoji(code: string): LarkReactionEmojiOption | undefined {
   return byCode.get(code.trim());
@@ -212,4 +218,87 @@ export function matchesLarkReactionEmoji(
   if (!normalized) return undefined;
   const target = normalized.toLowerCase();
   return configured.find(code => code.toLowerCase() === target);
+}
+
+export interface ReactionEmojiOwnership {
+  ownerId: string;
+  ownerLabel: string;
+  emoji: string;
+}
+
+export interface ReactionEmojiConflict {
+  emoji: string;
+  ownerId: string;
+  ownerLabel: string;
+  otherId: string;
+  otherLabel: string;
+}
+
+/**
+ * 检查一组互斥规则（如同一分身下的多条 /指令，或同一机器人下的多条按表情映射规则）是否存在重复绑定的表情。
+ * 按规范化后的小写 emoji_type 做大小写不敏感比对（如 `fire` / `Fire` / `🔥` 视为同一表情）。
+ */
+export function detectExclusiveReactionEmojiConflicts(
+  items: ReadonlyArray<{ id: string; label: string; emojis?: readonly string[] }>
+): {
+  conflicts: ReactionEmojiConflict[];
+  ownersByKey: Map<string, ReactionEmojiOwnership>;
+} {
+  const ownersByKey = new Map<string, ReactionEmojiOwnership>();
+  const conflicts: ReactionEmojiConflict[] = [];
+
+  for (const item of items) {
+    if (!Array.isArray(item.emojis) || item.emojis.length === 0) continue;
+    const seenInItem = new Set<string>();
+    for (const raw of item.emojis) {
+      const normalized = normalizeLarkReactionEmoji(raw);
+      if (!normalized) continue;
+      const key = normalized.toLowerCase();
+      if (seenInItem.has(key)) continue;
+      seenInItem.add(key);
+
+      const existing = ownersByKey.get(key);
+      if (existing) {
+        conflicts.push({
+          emoji: normalized,
+          ownerId: existing.ownerId,
+          ownerLabel: existing.ownerLabel,
+          otherId: item.id,
+          otherLabel: item.label
+        });
+      } else {
+        ownersByKey.set(key, {
+          ownerId: item.id,
+          ownerLabel: item.label,
+          emoji: normalized
+        });
+      }
+    }
+  }
+
+  return { conflicts, ownersByKey };
+}
+
+/**
+ * 构造除 `excludeId` 外其他规则已占用的表情映射（key 为规范化小写 emoji_type，value 为占用方展示名），
+ * 供前端选择器禁用/标记已占用表情。
+ */
+export function buildOccupiedReactionEmojiMap(
+  items: ReadonlyArray<{ id: string; label: string; emojis?: readonly string[] }>,
+  excludeId?: string
+): Record<string, string> {
+  const occupied: Record<string, string> = {};
+  for (const item of items) {
+    if (excludeId && item.id === excludeId) continue;
+    if (!Array.isArray(item.emojis) || item.emojis.length === 0) continue;
+    for (const raw of item.emojis) {
+      const normalized = normalizeLarkReactionEmoji(raw);
+      if (!normalized) continue;
+      const key = normalized.toLowerCase();
+      if (!(key in occupied)) {
+        occupied[key] = item.label;
+      }
+    }
+  }
+  return occupied;
 }

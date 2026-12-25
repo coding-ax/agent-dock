@@ -43,6 +43,9 @@ export type ReactionEmojiOptionListProps =
       values: readonly string[];
       onToggle(code: string): void;
       max?: number;
+      /** 已被其他规则占用的表情映射（key 为小写规范化 emoji_type，value 为占用方名称）。 */
+      occupiedEmojis?: Readonly<Record<string, string>>;
+      helperText?: string;
       searchQuery?: string;
       onSearchChange?(value: string): void;
       onClear?(): void;
@@ -59,9 +62,11 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
   if (props.multiple) {
     const max = props.max ?? MAX_LARK_REACTION_TRIGGER_EMOJIS;
     const query = props.searchQuery ?? '';
+    const occupiedMap = props.occupiedEmojis ?? {};
     const allRows = reactionEmojiListRows(props.values, locale);
     const filteredRows = filterReactionEmojiRows(allRows, query);
     const customCandidate = resolveCustomReactionEmojiCandidate(query, props.values);
+    const customOccupiedBy = customCandidate ? occupiedMap[customCandidate.code.toLowerCase()] : undefined;
     const selectedKeys = new Set(
       reactionEmojiSelections(props.values, locale).map(item => item.code.toLowerCase())
     );
@@ -71,7 +76,7 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
       .filter((row): row is NonNullable<typeof row> => Boolean(row));
 
     const handleAddCustom = () => {
-      if (!customCandidate || atLimit) return;
+      if (!customCandidate || atLimit || customOccupiedBy) return;
       props.onToggle(customCandidate.code);
       props.onSearchChange?.('');
     };
@@ -91,7 +96,7 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
                 placeholder={L('搜索名称或输入飞书代码（如 OnIt / OK / DONE）', 'Search name or enter Lark code (e.g. OnIt, OK, DONE)...')}
                 onChange={event => props.onSearchChange?.(event.target.value)}
                 onKeyDown={event => {
-                  if (event.key === 'Enter' && filteredRows.length === 0 && customCandidate && !atLimit) {
+                  if (event.key === 'Enter' && filteredRows.length === 0 && customCandidate && !atLimit && !customOccupiedBy) {
                     event.preventDefault();
                     handleAddCustom();
                   }
@@ -113,26 +118,34 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
               <div className="mt-2 flex flex-wrap items-center gap-1.5" data-testid="reaction-emoji-quick-picks">
                 <span className="text-[10.5px] font-medium text-zinc-400">{L('常用快选', 'Quick pick')}</span>
                 {quickPickRows.map(row => {
-                  const active = selectedKeys.has(row.code.toLowerCase());
-                  const disabled = !active && atLimit;
+                  const key = row.code.toLowerCase();
+                  const active = selectedKeys.has(key);
+                  const occupiedBy = !active ? occupiedMap[key] : undefined;
+                  const disabled = (!active && atLimit) || Boolean(occupiedBy);
                   return (
                     <button
                       key={row.code}
                       type="button"
                       disabled={disabled}
                       data-testid={`reaction-emoji-quick-${row.code}`}
+                      data-occupied-by={occupiedBy || undefined}
                       aria-pressed={active}
                       onClick={() => props.onToggle(row.code)}
                       className={`inline-flex min-h-[32px] items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11.5px] font-medium transition-colors sm:min-h-0 sm:px-2 sm:py-0.5 sm:text-[11px] ${
                         active
                           ? 'border-accent bg-accent text-accent-fg'
                           : disabled
-                            ? 'cursor-not-allowed border-zinc-200 bg-zinc-50 text-zinc-400 opacity-50'
+                            ? 'cursor-not-allowed border-zinc-200 bg-zinc-50 text-zinc-400 opacity-55'
                             : 'border-zinc-200 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50'
                       }`}
                     >
                       <span aria-hidden="true" className="text-[13px] leading-none">{row.emoji}</span>
                       <span>{row.code}</span>
+                      {occupiedBy && (
+                        <span className="max-w-[72px] truncate text-[10px] font-normal text-zinc-400">
+                          · {occupiedBy}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
@@ -164,8 +177,10 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
           ) : (
             <>
               {filteredRows.map(row => {
-                const active = selectedKeys.has(row.code.toLowerCase());
-                const disabled = !active && atLimit;
+                const key = row.code.toLowerCase();
+                const active = selectedKeys.has(key);
+                const occupiedBy = !active ? occupiedMap[key] : undefined;
+                const disabled = (!active && atLimit) || Boolean(occupiedBy);
                 return (
                   <button
                     key={row.code}
@@ -174,12 +189,13 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
                     disabled={disabled}
                     aria-selected={active}
                     data-emoji-code={row.code}
+                    data-occupied-by={occupiedBy || undefined}
                     onClick={() => props.onToggle(row.code)}
                     className={`flex min-h-[44px] w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left transition-colors focus-visible:outline-none sm:min-h-0 sm:rounded-lg sm:px-2.5 sm:py-1.5 ${
                       active
                         ? 'bg-accent-soft/80'
                         : disabled
-                          ? 'cursor-not-allowed opacity-45'
+                          ? 'cursor-not-allowed opacity-50'
                           : 'hover:bg-zinc-50 focus-visible:bg-zinc-50'
                     }`}
                   >
@@ -200,11 +216,15 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
                       <span className={`block truncate text-[13px] font-medium sm:text-[12px] ${row.custom ? 'text-amber-700' : 'text-zinc-800'}`}>
                         {row.label}
                       </span>
-                      {row.custom && (
+                      {occupiedBy ? (
+                        <span className="block truncate text-[10px] leading-4 text-amber-700">
+                          {L(`已被「${occupiedBy}」占用`, `Used by "${occupiedBy}"`)}
+                        </span>
+                      ) : row.custom ? (
                         <span className="block text-[10px] leading-4 text-amber-600">
                           {L('不在常用集合，仍会保留', 'Custom emoji (preserved)')}
                         </span>
-                      )}
+                      ) : null}
                     </span>
                     <span className="shrink-0 font-mono text-[10px] text-zinc-400">{row.code}</span>
                   </button>
@@ -214,31 +234,38 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
                 <div className={filteredRows.length > 0 ? 'mt-1 border-t border-zinc-100 pt-1' : ''}>
                   <button
                     type="button"
-                    disabled={atLimit}
+                    disabled={atLimit || Boolean(customOccupiedBy)}
                     data-testid="reaction-emoji-add-custom"
                     data-custom-emoji-code={customCandidate.code}
                     onClick={handleAddCustom}
                     className={`flex min-h-[44px] w-full items-center gap-2.5 rounded-xl border px-3 py-2 text-left transition-colors focus-visible:outline-none sm:min-h-0 sm:rounded-lg sm:px-2.5 sm:py-1.5 ${
-                      atLimit
-                        ? 'cursor-not-allowed border-zinc-200 bg-zinc-50 opacity-45'
+                      atLimit || customOccupiedBy
+                        ? 'cursor-not-allowed border-zinc-200 bg-zinc-50 opacity-60'
                         : 'border-zinc-200 bg-zinc-50/90 hover:border-zinc-300 hover:bg-zinc-100/80 focus-visible:bg-zinc-100/80'
                     }`}
                   >
                     <span
                       aria-hidden="true"
-                      className="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-accent text-accent-fg"
+                      className={`grid h-6 w-6 shrink-0 place-items-center rounded-md ${customOccupiedBy ? 'bg-amber-100 text-amber-700' : 'bg-accent text-accent-fg'}`}
                     >
                       <Plus size={13} />
                     </span>
                     <span className="min-w-0 flex-1">
                       <span className="block truncate text-[13px] font-medium text-zinc-900 sm:text-[12px]">
-                        {L(
-                          `添加自定义表情代码「${customCandidate.code}」`,
-                          `Add custom emoji code "${customCandidate.code}"`
-                        )}
+                        {customOccupiedBy
+                          ? L(
+                              `「${customCandidate.code}」已被「${customOccupiedBy}」占用`,
+                              `"${customCandidate.code}" is already used by "${customOccupiedBy}"`
+                            )
+                          : L(
+                              `添加自定义表情代码「${customCandidate.code}」`,
+                              `Add custom emoji code "${customCandidate.code}"`
+                            )}
                       </span>
                       <span className="block text-[10px] leading-4 text-zinc-500">
-                        {L('按飞书 emoji_type 原样保存，与 /reaction emoji add 一致', 'Saved as raw Lark emoji_type, matching /reaction emoji add')}
+                        {customOccupiedBy
+                          ? L('同一表情只能绑定一条规则，请更换其他表情', 'Each emoji can bind to one rule only; pick another')
+                          : L('按飞书 emoji_type 原样保存，与 /reaction emoji add 一致', 'Saved as raw Lark emoji_type, matching /reaction emoji add')}
                       </span>
                     </span>
                     <span className="shrink-0 font-mono text-[10px] text-zinc-500">{customCandidate.code}</span>
@@ -248,7 +275,7 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
             </>
           )}
           <p className="px-2.5 pb-1 pt-1.5 text-[10px] leading-4 text-zinc-400">
-            {L(
+            {props.helperText ?? L(
               '可勾选多个触发表情，命中任意一个即触发；可直接输入飞书 emoji_type 代码添加自定义表情。',
               'Select multiple trigger emojis; any match fires a turn. Type any valid Lark emoji_type code to add a custom emoji.'
             )}
@@ -514,6 +541,13 @@ export type ReactionEmojiPickerProps =
       values: string[];
       onChange(values: string[]): void;
       max?: number;
+      /** 已被其他规则占用的表情映射（key 为小写规范化 emoji_type，value 为占用方名称）。 */
+      occupiedEmojis?: Readonly<Record<string, string>>;
+      compact?: boolean;
+      triggerPlaceholder?: string;
+      triggerManageLabel?: string;
+      helperText?: string;
+      showClearAll?: boolean;
       testId?: string;
       ariaLabel?: string;
       className?: string;
@@ -536,6 +570,9 @@ export function ReactionEmojiPicker(props: ReactionEmojiPickerProps) {
   const mobileOverlayStyle = useVisualViewportOverlayStyle(open && isMobile);
 
   const isMultiple = props.multiple === true;
+  const occupiedEmojis = isMultiple ? props.occupiedEmojis : undefined;
+  const compact = isMultiple && props.compact === true;
+  const showClearAll = isMultiple ? props.showClearAll !== false : false;
   const allowEmpty = !isMultiple ? props.allowEmpty !== false : true;
   const singleSearchable = !isMultiple ? props.searchable !== false : false;
   const max = isMultiple ? (props.max ?? MAX_LARK_REACTION_TRIGGER_EMOJIS) : 1;
@@ -553,10 +590,15 @@ export function ReactionEmojiPicker(props: ReactionEmojiPickerProps) {
 
   useEffect(() => {
     if (!open) return;
-    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') closeMenu(); };
-    document.addEventListener('keydown', onKey);
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      closeMenu();
+    };
+    window.addEventListener('keydown', onKey, true);
     if (isMobile) {
-      return () => { document.removeEventListener('keydown', onKey); };
+      return () => { window.removeEventListener('keydown', onKey, true); };
     }
     const dismiss = (event: PointerEvent) => {
       const target = event.target as Node;
@@ -574,7 +616,7 @@ export function ReactionEmojiPicker(props: ReactionEmojiPickerProps) {
       document.removeEventListener('pointerdown', dismiss);
       window.removeEventListener('scroll', onScroll, true);
       window.removeEventListener('resize', close);
-      document.removeEventListener('keydown', onKey);
+      window.removeEventListener('keydown', onKey, true);
     };
   }, [open, isMobile]);
 
@@ -602,6 +644,9 @@ export function ReactionEmojiPicker(props: ReactionEmojiPickerProps) {
 
   const handleToggle = (code: string) => {
     if (!isMultiple) return;
+    const key = code.trim().toLowerCase();
+    const alreadySelected = props.values.some(item => item.trim().toLowerCase() === key);
+    if (!alreadySelected && occupiedEmojis && occupiedEmojis[key]) return;
     props.onChange(toggleReactionEmojiValue(props.values, code, max));
   };
 
@@ -620,75 +665,89 @@ export function ReactionEmojiPicker(props: ReactionEmojiPickerProps) {
     : (props.ariaLabel ?? L('选择飞书表情', 'Select Lark emoji'));
 
   return (
-    <div className={props.className ?? 'mt-2'} data-testid={props.testId ?? (isMultiple ? 'reaction-emoji-multi-picker' : 'reaction-emoji-single-picker')}>
+    <div className={props.className ?? (compact ? 'mt-1.5' : 'mt-2')} data-testid={props.testId ?? (isMultiple ? 'reaction-emoji-multi-picker' : 'reaction-emoji-single-picker')}>
       {isMultiple ? (
-        <div className="space-y-2">
+        <div className={compact ? 'space-y-1.5' : 'space-y-2'}>
           {multiSelections.length > 0 && (
             <div className="flex flex-wrap items-center gap-1.5" data-testid="reaction-emoji-selected-chips">
-              {multiSelections.map(item => (
-                <span
-                  key={item.code}
-                  data-testid={`reaction-emoji-chip-${item.code}`}
-                  className={`inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border pl-2 pr-1 text-[12px] font-medium transition-colors sm:min-h-[28px] ${
-                    item.custom
-                      ? 'border-amber-200 bg-amber-50 text-amber-800'
-                      : 'border-zinc-200 bg-zinc-100/90 text-zinc-800'
-                  }`}
-                >
-                  <span aria-hidden="true" className="text-[14px] leading-none">{item.emoji}</span>
-                  <span className="max-w-[110px] truncate">{item.label}</span>
-                  <span className={`font-mono text-[10px] ${item.custom ? 'text-amber-700' : 'text-zinc-500'}`}>{item.code}</span>
-                  <button
-                    type="button"
-                    data-testid={`reaction-emoji-remove-${item.code}`}
-                    aria-label={L(`移除 ${item.label} (${item.code})`, `Remove ${item.label} (${item.code})`)}
-                    onClick={() => handleRemove(item.code)}
-                    className={`ml-0.5 grid h-7 w-7 place-items-center rounded-md transition-colors sm:h-5 sm:w-5 ${
-                      item.custom
-                        ? 'text-amber-700 hover:bg-amber-200/60'
-                        : 'text-zinc-500 hover:bg-zinc-200/80 hover:text-zinc-900'
+              {multiSelections.map(item => {
+                const conflictOwner = occupiedEmojis?.[item.code.toLowerCase()];
+                return (
+                  <span
+                    key={item.code}
+                    data-testid={`reaction-emoji-chip-${item.code}`}
+                    data-conflict-owner={conflictOwner || undefined}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border pl-2 pr-1 text-[12px] font-medium transition-colors ${
+                      compact ? 'min-h-[30px] sm:min-h-[26px]' : 'min-h-[34px] sm:min-h-[28px]'
+                    } ${
+                      conflictOwner
+                        ? 'border-red-300 bg-red-50 text-red-800'
+                        : item.custom
+                          ? 'border-amber-200 bg-amber-50 text-amber-800'
+                          : 'border-zinc-200 bg-zinc-100/90 text-zinc-800'
                     }`}
                   >
-                    <X size={12} />
-                  </button>
-                </span>
-              ))}
+                    <span aria-hidden="true" className="text-[14px] leading-none">{item.emoji}</span>
+                    <span className="max-w-[110px] truncate">{item.label}</span>
+                    <span className={`font-mono text-[10px] ${conflictOwner ? 'text-red-700' : item.custom ? 'text-amber-700' : 'text-zinc-500'}`}>{item.code}</span>
+                    <button
+                      type="button"
+                      data-testid={`reaction-emoji-remove-${item.code}`}
+                      aria-label={L(`移除 ${item.label} (${item.code})`, `Remove ${item.label} (${item.code})`)}
+                      onClick={() => handleRemove(item.code)}
+                      className={`ml-0.5 grid h-7 w-7 place-items-center rounded-md transition-colors sm:h-5 sm:w-5 ${
+                        conflictOwner
+                          ? 'text-red-700 hover:bg-red-200/70'
+                          : item.custom
+                            ? 'text-amber-700 hover:bg-amber-200/60'
+                            : 'text-zinc-500 hover:bg-zinc-200/80 hover:text-zinc-900'
+                      }`}
+                    >
+                      <X size={12} />
+                    </button>
+                  </span>
+                );
+              })}
             </div>
           )}
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               ref={trigger}
               type="button"
               data-testid="reaction-emoji-picker-trigger"
-              aria-label={L('选择目标触发表情（可多选）', 'Select target trigger emojis')}
+              aria-label={props.ariaLabel ?? L('选择目标触发表情（可多选）', 'Select target trigger emojis')}
               aria-haspopup="listbox"
               aria-expanded={open}
               onClick={activate}
-              className="flex h-11 min-w-0 flex-1 items-center gap-2 rounded-xl border border-zinc-300 bg-white px-3 text-left outline-none transition-colors hover:border-zinc-400 focus-visible:border-zinc-500 sm:h-9 sm:flex-none sm:min-w-[230px] sm:rounded-lg sm:px-2.5"
+              className={`flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-zinc-300 bg-white px-3 text-left outline-none transition-colors hover:border-zinc-400 focus-visible:border-zinc-500 sm:flex-none sm:rounded-lg sm:px-2.5 ${
+                compact ? 'h-10 sm:h-8 sm:min-w-[190px]' : 'h-11 sm:h-9 sm:min-w-[230px]'
+              }`}
             >
-              <span aria-hidden="true" className="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-zinc-100 text-zinc-600 sm:h-5 sm:w-5">
-                <Plus size={13} />
+              <span aria-hidden="true" className="grid h-5 w-5 shrink-0 place-items-center rounded-md bg-zinc-100 text-zinc-600">
+                <Plus size={12} />
               </span>
-              <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-zinc-800 sm:text-[12px]">
+              <span className="min-w-0 flex-1 truncate text-[12.5px] font-medium text-zinc-800 sm:text-[12px]">
                 {multiSelections.length === 0
-                  ? L('选择触发表情（可多选）', 'Select trigger emojis')
+                  ? (props.triggerPlaceholder ?? L('选择触发表情（可多选）', 'Select trigger emojis'))
                   : multiSelections.length >= max
                     ? L('已达上限，点击管理', 'Limit reached, manage')
-                    : L('添加 / 调整触发表情', 'Add or adjust emojis')}
+                    : (props.triggerManageLabel ?? L('添加 / 调整触发表情', 'Add or adjust emojis'))}
               </span>
               <span className="shrink-0 rounded-md bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-600">
                 {multiSelections.length}/{max}
               </span>
-              <ChevronDown size={15} className={`shrink-0 text-zinc-400 transition-transform sm:h-[14px] sm:w-[14px] ${open ? 'rotate-180' : ''}`} />
+              <ChevronDown size={14} className={`shrink-0 text-zinc-400 transition-transform ${open ? 'rotate-180' : ''}`} />
             </button>
 
-            {multiSelections.length > 0 && (
+            {showClearAll && multiSelections.length > 0 && (
               <button
                 type="button"
                 data-testid="reaction-emoji-inline-clear"
                 onClick={handleClear}
-                className="inline-flex min-h-[44px] shrink-0 items-center rounded-xl border border-zinc-200 bg-white px-3 text-[12px] font-medium text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900 sm:min-h-0 sm:h-9 sm:rounded-lg sm:px-2.5 sm:text-[11.5px]"
+                className={`inline-flex shrink-0 items-center rounded-xl border border-zinc-200 bg-white px-3 text-[12px] font-medium text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900 sm:rounded-lg sm:px-2.5 sm:text-[11.5px] ${
+                  compact ? 'min-h-[40px] sm:min-h-0 sm:h-8' : 'min-h-[44px] sm:min-h-0 sm:h-9'
+                }`}
               >
                 {L('清空全部', 'Clear all')}
               </button>
@@ -747,6 +806,8 @@ export function ReactionEmojiPicker(props: ReactionEmojiPickerProps) {
                   multiple
                   values={props.values}
                   max={max}
+                  occupiedEmojis={occupiedEmojis}
+                  helperText={props.helperText}
                   searchQuery={searchQuery}
                   onSearchChange={setSearchQuery}
                   onToggle={handleToggle}
@@ -780,6 +841,8 @@ export function ReactionEmojiPicker(props: ReactionEmojiPickerProps) {
                 multiple
                 values={props.values}
                 max={max}
+                occupiedEmojis={occupiedEmojis}
+                helperText={props.helperText}
                 searchQuery={searchQuery}
                 onSearchChange={setSearchQuery}
                 onToggle={handleToggle}
@@ -816,16 +879,23 @@ export function ReactionTriggerEmojiCard({
   onChange,
   enabled,
   error,
-  max = MAX_LARK_REACTION_TRIGGER_EMOJIS
+  max = MAX_LARK_REACTION_TRIGGER_EMOJIS,
+  title,
+  description,
+  required
 }: {
   values: string[];
   onChange(values: string[]): void;
   enabled: boolean;
   error?: string;
   max?: number;
+  title?: string;
+  description?: string;
+  required?: boolean;
 }) {
   const L = useBi();
   const customCodes = reactionEmojiCustomValues(values);
+  const isRequired = required ?? enabled;
 
   return (
     <div
@@ -835,15 +905,15 @@ export function ReactionTriggerEmojiCard({
     >
       <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
         <span className="text-[13px] font-medium text-zinc-900">
-          {L('目标触发表情（Trigger Emoji）', 'Target Trigger Emojis')}
-          {enabled && <RequiredMark />}
+          {title ?? L('目标触发表情（Trigger Emoji）', 'Target Trigger Emojis')}
+          {isRequired && <RequiredMark />}
         </span>
         <span className="text-[11px] text-zinc-500">
           {L(`可多选（最多 ${max} 个）`, `Multi-select (max ${max})`)}
         </span>
       </div>
       <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-        {L(
+        {description ?? L(
           '可选择多个，命中任意一个即触发；同一人对同一条消息先后点多个命中表情仅触发一次。',
           'Select one or more emojis — any match triggers a turn. Multiple matching reactions by the same user on the same message only fire once.'
         )}
@@ -859,7 +929,7 @@ export function ReactionTriggerEmojiCard({
       )}
       {error ? (
         <InlineFieldError message={error} testId="reaction-trigger-emoji-error"/>
-      ) : enabled && values.length === 0 ? (
+      ) : isRequired && values.length === 0 ? (
         <p className="mt-2 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] leading-4 text-amber-700">
           {L('还没有选触发 emoji，请至少选择 1 个触发表情。', 'No trigger emoji selected yet; choose at least 1 emoji to trigger.')}
         </p>

@@ -66,6 +66,10 @@ export interface LarkAvatarWakeCommand {
   label?: string;
   /** 是否启用该唤醒指令。 */
   enabled: boolean;
+  /** 可选：绑定到该唤醒指令的专属触发表情列表（规范化飞书 emoji_type，同一分身内跨指令互斥）。 */
+  reactionEmojis?: string[];
+  /** 可选：该唤醒指令的专属提示词模板（支持 {{content}} / {{message}} / {{sender}} / {{chat}} / {{emoji}} / {{command}}）。 */
+  promptTemplate?: string;
 
   // —— 仅以下因指令意图而异的字段允许按指令覆盖 ——
   agentId?: string;
@@ -90,11 +94,18 @@ export interface LarkAvatarWakeCommandMatch {
   matchedBy: LarkAvatarWakeCommandKind;
 }
 
+export interface LarkAvatarWakeReactionMatch {
+  command: LarkAvatarWakeCommand;
+  emoji: string;
+}
+
 export interface EffectiveLarkAvatarWakeConfig {
   wakeCommandId?: string;
   wakeCommandKind?: LarkAvatarWakeCommandKind;
   wakeCommandToken?: string;
   wakeCommandLabel?: string;
+  reactionEmojis?: string[];
+  promptTemplate?: string;
   agentId: string;
   model: string;
   reasoningEffort: string;

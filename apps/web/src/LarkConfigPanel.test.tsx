@@ -939,4 +939,128 @@ describe('LarkConfigPanel profile sync UI', () => {
     expect(src).toContain("focusInvalidField({ fieldId: 'lark-allowed-bots-input' })");
     expect(src).toContain("focusInvalidField({ fieldId: 'lark-high-risk-users' })");
   });
+
+  it('renders per-emoji command mapping rules in LarkReactionTriggerPanel (empty + populated + conflict + payload) with zero CJK in en-US and zero native <select>', () => {
+    vi.stubGlobal('document', { body: {} });
+    const botWithRules = {
+      ...mockLarkConfig.bots[0]!,
+      appId: 'cli_emoji_rules',
+      name: 'RuleBot',
+      tabLabel: 'RuleBot',
+      reactionTrigger: {
+        enabled: true,
+        emojis: ['OK'],
+        emojiRules: [
+          {
+            id: 'rule-1',
+            enabled: true,
+            label: 'Code Review',
+            emojis: ['Fire'],
+            command: '/review',
+            prompt: 'Focus on concurrency',
+            route: 'independent' as const,
+            replyEnabled: true,
+            replyMode: 'thread' as const
+          },
+          {
+            id: 'rule-2',
+            enabled: true,
+            label: 'Conflict Summary',
+            emojis: ['Fire', 'GLANCE'],
+            command: '/summarize'
+          }
+        ],
+        route: 'main' as const,
+        replyEnabled: false,
+        replyMode: 'reply' as const,
+        ignoreBots: true,
+        targetScope: 'all_messages' as const,
+        directed: true,
+        multiBotMode: 'ask' as const,
+        sessionScope: 'chat' as const
+      }
+    };
+
+    const renderTriggerPanel = (locale: 'zh-CN' | 'en-US', bot: LarkConfig['bots'][number] = botWithRules) => {
+      const qc = new QueryClient();
+      return renderToStaticMarkup(
+        <QueryClientProvider client={qc}>
+          <I18nProvider locale={locale}>
+            <TooltipProvider>
+              <SettingsDeepLinkProvider activeCategory="lark" deepLink={null} navigateDeep={() => undefined}>
+                <LarkReactionTriggerPanel
+                  larkConfig={{ configured: true, listeningDisabled: false, bots: [bot] }}
+                  embedded
+                  onClose={() => undefined}
+                  onOpenBot={() => undefined}
+                />
+              </SettingsDeepLinkProvider>
+            </TooltipProvider>
+          </I18nProvider>
+        </QueryClientProvider>
+      );
+    };
+
+    const zhHtml = renderTriggerPanel('zh-CN');
+    expect(zhHtml).toContain('data-settings-field="reaction-trigger-emoji-rules"');
+    expect(zhHtml).toContain('data-testid="lark-reaction-emoji-rules-section"');
+    expect(zhHtml).toContain('data-testid="reaction-emoji-rule-add-btn"');
+    expect(zhHtml).toContain('data-testid="reaction-emoji-rule-row-rule-1"');
+    expect(zhHtml).toContain('data-testid="reaction-emoji-rule-row-rule-2"');
+    expect(zhHtml).toContain('data-testid="reaction-emoji-rule-emojis-error-rule-2"');
+    expect(zhHtml).toContain('/review');
+    expect(zhHtml).toContain('/summarize');
+    expect(zhHtml).not.toContain('<select');
+    expect(zhHtml).not.toContain('跟随默认');
+
+    const enHtml = renderTriggerPanel('en-US');
+    expect(enHtml).toContain('Per-Emoji Command Rules');
+    expect(enHtml).toContain('Add Rule');
+    expect(enHtml).toContain('data-testid="reaction-emoji-rule-emojis-error-rule-2"');
+    expect(enHtml).not.toContain('<select');
+    expect(enHtml).not.toContain('Follow Default');
+    const leakedCjk = enHtml.replaceAll('小A同学', '').match(/[\u4e00-\u9fff]+/g) ?? [];
+    expect(leakedCjk, `en-US LarkReactionTriggerPanel with emojiRules leaked CJK: ${leakedCjk.join(', ')}`).toEqual([]);
+
+    // Empty emojiRules renders compact state (no rule rows)
+    const emptyBot = {
+      ...botWithRules,
+      reactionTrigger: { ...botWithRules.reactionTrigger, emojiRules: undefined }
+    };
+    const emptyHtml = renderTriggerPanel('zh-CN', emptyBot);
+    expect(emptyHtml).toContain('data-testid="reaction-emoji-rule-add-btn"');
+    expect(emptyHtml).not.toContain('data-testid="reaction-emoji-rule-row-');
+
+    // Payload helper preserves emojiRules & omits empty array
+    const payload = buildLarkBotReactionTriggerPayload({
+      enabled: true,
+      emojis: ['OK'],
+      emojiRules: botWithRules.reactionTrigger.emojiRules,
+      route: 'main',
+      replyEnabled: false,
+      replyMode: 'reply',
+      ignoreBots: true,
+      targetScope: 'all_messages',
+      directed: true,
+      multiBotMode: 'ask',
+      sessionScope: 'chat'
+    });
+    expect(payload.emojiRules).toHaveLength(2);
+    expect(payload.emojiRules?.[0]).toMatchObject({ id: 'rule-1', emojis: ['Fire'], command: '/review', route: 'independent', replyEnabled: true, replyMode: 'thread' });
+
+    // selectDefaultReactionTriggerBotAppId prioritizes a bot with emojiRules even if general emojis is empty
+    const blankBot = {
+      ...mockLarkConfig.bots[1]!,
+      appId: 'cli_blank_only',
+      reactionTriggerConfigured: false,
+      reactionTrigger: { ...botWithRules.reactionTrigger, enabled: false, emojis: [], emojiRules: undefined }
+    };
+    const rulesOnlyBot = {
+      ...botWithRules,
+      appId: 'cli_rules_only',
+      reactionTriggerConfigured: true,
+      reactionTrigger: { ...botWithRules.reactionTrigger, enabled: false, emojis: [] }
+    };
+    expect(selectDefaultReactionTriggerBotAppId([blankBot, rulesOnlyBot])).toBe('cli_rules_only');
+  });
 });

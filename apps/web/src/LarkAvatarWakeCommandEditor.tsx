@@ -24,6 +24,7 @@ import {
   DEFAULT_WAKE_TIMEOUT_SECONDS,
   MAX_WAKE_LABEL_LENGTH,
   MAX_WAKE_PREFIX_LENGTH,
+  MAX_WAKE_PROMPT_TEMPLATE_LENGTH,
   MAX_WAKE_SIGNATURE_LENGTH,
   buildLarkAvatarAgentOptions,
   formatWakeCommandEffectiveSummary,
@@ -34,6 +35,7 @@ import {
   normalizeWakeCommandForEditor,
   resolveWakeCommandSessionScope
 } from './lark-avatar-config-form';
+import { ReactionEmojiPicker } from './ReactionEmojiPicker';
 import {
   api,
   type LarkAvatarReplyForwardMode,
@@ -66,6 +68,9 @@ export interface LarkAvatarWakeCommandEditorProps {
   accountName?: string;
   onAdoptMain(): void;
   tokenError?: string;
+  occupiedReactionEmojis?: Readonly<Record<string, string>>;
+  reactionEmojiError?: string;
+  promptTemplateError?: string;
   locale: Locale;
 }
 
@@ -81,6 +86,9 @@ export function LarkAvatarWakeCommandEditor({
   accountName,
   onAdoptMain,
   tokenError,
+  occupiedReactionEmojis,
+  reactionEmojiError,
+  promptTemplateError,
   locale
 }: LarkAvatarWakeCommandEditorProps) {
   const L = (zh: string, en: string) => bi(zh, en, locale);
@@ -123,6 +131,8 @@ export function LarkAvatarWakeCommandEditor({
   const update = (patch: Partial<LarkAvatarWakeCommand>) => {
     const next: LarkAvatarWakeCommand = { ...normalized, ...patch };
     if (!next.label?.trim()) delete next.label;
+    if (!next.reactionEmojis?.length) delete next.reactionEmojis;
+    if (!next.promptTemplate?.trim()) delete next.promptTemplate;
     onChange(next);
   };
 
@@ -335,6 +345,73 @@ export function LarkAvatarWakeCommandEditor({
               {L('用于 Tab 栏展示（如「快捷问答」「代码评审」），不影响实际触发词。', 'Shown on the tab label (e.g. "Quick Q&A"); does not change the trigger token.')}
             </p>
           </label>
+        </div>
+
+        {/* 专属触发表情（可选，跨规则互斥）与提示词模板（可选） */}
+        <div className="mt-3.5 space-y-3 border-t border-zinc-100 pt-3.5">
+          <div
+            data-settings-field="avatar-wake-reaction-emojis"
+            data-validation-field="avatar-wake-reaction-emojis"
+            className={reactionEmojiError ? 'rounded-xl border border-red-300 p-2.5 ring-2 ring-red-500/15' : ''}
+          >
+            <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+              <span className={fieldLabelClass}>
+                {L('专属触发表情（可选）', 'Exclusive Trigger Emojis (Optional)')}
+              </span>
+              <span className="text-[11px] text-zinc-400">
+                {L('贴表情即按本规则处理，跨指令互斥', 'React to run this rule · Exclusive across rules')}
+              </span>
+            </div>
+            <ReactionEmojiPicker
+              multiple
+              compact
+              values={normalized.reactionEmojis ?? []}
+              occupiedEmojis={occupiedReactionEmojis}
+              onChange={values => update({ reactionEmojis: values })}
+              testId={`wake-command-reaction-emojis-${command.id}`}
+              ariaLabel={L('选择专属触发表情', 'Select exclusive trigger emojis')}
+              triggerPlaceholder={L('绑定专属触发表情（可选）', 'Bind trigger emojis (optional)')}
+              triggerManageLabel={L('调整专属表情', 'Edit trigger emojis')}
+              helperText={L(
+                '贴上已绑定的表情时，直接用本规则的模型、路由与回复配置处理该消息；已被其他规则占用的表情不可重复绑定。',
+                'Reacting with bound emojis runs this rule directly with its own model, route, and reply settings. Emojis bound to other rules are disabled.'
+              )}
+            />
+            {reactionEmojiError && (
+              <InlineFieldError message={reactionEmojiError} testId="wake-command-reaction-emoji-error" />
+            )}
+          </div>
+
+          <div
+            data-settings-field="avatar-wake-prompt-template"
+            data-validation-field="avatar-wake-prompt-template"
+          >
+            <label className="flex flex-col">
+              <span className={fieldLabelClass}>
+                {L('指令提示词模板（可选）', 'Prompt Template (Optional)')}
+              </span>
+              <textarea
+                rows={2}
+                data-testid={`wake-command-prompt-template-${command.id}`}
+                aria-invalid={Boolean(promptTemplateError)}
+                maxLength={MAX_WAKE_PROMPT_TEMPLATE_LENGTH}
+                value={normalized.promptTemplate ?? ''}
+                onChange={event => update({ promptTemplate: event.target.value })}
+                placeholder={L(
+                  '例如：请用 3 条要点总结消息内容并列出待办（留空则直接处理消息）',
+                  'e.g. Summarize in 3 bullet points with action items (leave blank to handle directly)'
+                )}
+                className={`mt-1.5 w-full resize-y rounded-xl border bg-white px-3 py-2 text-[14px] leading-5 text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 sm:rounded-lg sm:text-[12px] ${
+                  promptTemplateError
+                    ? 'border-red-400 focus:border-red-500 ring-2 ring-red-500/15'
+                    : 'border-zinc-300 focus:border-zinc-500'
+                }`}
+              />
+              {promptTemplateError && (
+                <InlineFieldError message={promptTemplateError} testId="wake-command-prompt-template-error" />
+              )}
+            </label>
+          </div>
         </div>
       </SettingsCard>
 

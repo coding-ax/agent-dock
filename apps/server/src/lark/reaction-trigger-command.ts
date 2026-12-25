@@ -370,14 +370,28 @@ export function buildReactionTriggerConfigCard(input: {
   chatId?: string;
 }): Record<string, unknown> {
   const { appId, botName, config, isAdmin, notice, chatId } = input;
+  const activeRules = (config.emojiRules ?? []).filter(rule => rule.enabled !== false && rule.emojis.length > 0);
   const emojiListText = config.emojis.length > 0
     ? config.emojis.map(formatEmojiDisplay).join(' · ')
-    : '未设置（开启时至少需要 1 个）';
+    : activeRules.length > 0
+      ? '仅使用下方专属表情指令'
+      : '未设置（开启时至少需要 1 个）';
+  const rulesSummaryText = activeRules.length > 0
+    ? activeRules
+        .slice(0, 5)
+        .map(rule => {
+          const emojiPart = rule.emojis.map(formatEmojiDisplay).join('/');
+          const targetPart = rule.command?.trim() || rule.label?.trim() || '专属提示词';
+          return `${emojiPart} → \`${targetPart}\``;
+        })
+        .join(' · ') + (activeRules.length > 5 ? ` 等 ${activeRules.length} 条` : '')
+    : undefined;
   const summaryLines = [
     ...(notice ? [notice, ''] : []),
     `**当前机器人**：\`${botName}\`（本机器人独立生效）`,
     `- **触发开关**：${config.enabled ? '🟢 已开启' : '⚪ 已关闭'}`,
     `- **触发表情**：${emojiListText}（${config.emojis.length}/${MAX_LARK_REACTION_TRIGGER_EMOJIS}）`,
+    ...(rulesSummaryText ? [`- **按表情映射指令**：${rulesSummaryText}`] : []),
     `- **命中路由**：${formatRouteLabel(config.route)}`,
     `- **结果回发飞书**：${config.replyEnabled ? `开启（${config.replyMode === 'thread' ? '开话题' : '引用回复'}）` : '关闭（仅本地留存）'}`
   ];
@@ -690,12 +704,13 @@ export async function executeLarkReactionTriggerCommand(input: {
   try {
     switch (input.command.kind) {
       case 'toggle': {
-        const nextEmojis = input.command.enabled && currentEffective.emojis.length === 0
+        const hasActiveRules = Boolean(currentEffective.emojiRules?.some(rule => rule.enabled !== false && rule.emojis.length > 0));
+        const nextEmojis = input.command.enabled && currentEffective.emojis.length === 0 && !hasActiveRules
           ? [DEFAULT_ON_EMOJI]
           : currentEffective.emojis;
         patch = { enabled: input.command.enabled, emojis: nextEmojis };
         notice = input.command.enabled
-          ? (currentEffective.emojis.length === 0
+          ? (currentEffective.emojis.length === 0 && !hasActiveRules
               ? `✅ 已开启表情触发（已自动添加默认表情 \`${DEFAULT_ON_EMOJI}\`）。`
               : '✅ 已开启本机器人表情触发。')
           : '⏸️ 已关闭本机器人表情触发。';
@@ -922,11 +937,12 @@ export async function handleLarkReactionTriggerCardAction(input: {
   try {
     if (action === 'reaction_trigger_toggle') {
       const nextEnabled = typeof payload.enabled === 'boolean' ? payload.enabled : !current.enabled;
-      const nextEmojis = nextEnabled && current.emojis.length === 0 ? [DEFAULT_ON_EMOJI] : current.emojis;
+      const hasActiveRules = Boolean(current.emojiRules?.some(rule => rule.enabled !== false && rule.emojis.length > 0));
+      const nextEmojis = nextEnabled && current.emojis.length === 0 && !hasActiveRules ? [DEFAULT_ON_EMOJI] : current.emojis;
       patch = { enabled: nextEnabled, emojis: nextEmojis };
       toastText = nextEnabled ? '已开启表情触发' : '已关闭表情触发';
       noticeText = nextEnabled
-        ? (current.emojis.length === 0 ? `✅ 已开启表情触发（已自动添加默认表情 \`${DEFAULT_ON_EMOJI}\`）。` : '✅ 已开启表情触发。')
+        ? (current.emojis.length === 0 && !hasActiveRules ? `✅ 已开启表情触发（已自动添加默认表情 \`${DEFAULT_ON_EMOJI}\`）。` : '✅ 已开启表情触发。')
         : '⏸️ 已关闭表情触发。';
     } else if (action === 'reaction_trigger_reply_toggle') {
       const nextReply = typeof payload.reply_enabled === 'boolean' ? payload.reply_enabled : !current.replyEnabled;

@@ -328,4 +328,76 @@ describe('lark avatar dynamic wake rule helpers (#171)', () => {
     expect(enSummary).toContain('gpt-5.4');
     expect(CJK_RE.test(enSummary), `en-US summary leaked CJK: ${enSummary}`).toBe(false);
   });
+
+  it('validates exclusive reactionEmojis conflicts across wake commands, clears emojis on clone, and keeps en-US zero-CJK', () => {
+    const CJK_RE = /[\u4e00-\u9fff]/;
+
+    // Cloning clears reactionEmojis to prevent immediate cross-tab conflict while preserving promptTemplate
+    const sourceRule = createWakeCommandRule({
+      kind: 'prefix',
+      token: '/review',
+      existingCommands: [],
+      fallbackAgentId: 'claude'
+    });
+    const sourceWithEmoji = {
+      ...sourceRule,
+      reactionEmojis: ['Fire', 'OK'],
+      promptTemplate: 'Review strictly:\n{{content}}'
+    };
+    const cloned = createWakeCommandRule({
+      kind: 'prefix',
+      token: '/review-fast',
+      existingCommands: [sourceWithEmoji],
+      cloneFrom: sourceWithEmoji,
+      fallbackAgentId: 'claude'
+    });
+    expect(cloned.reactionEmojis).toBeUndefined();
+    expect(cloned.promptTemplate).toBe('Review strictly:\n{{content}}');
+
+    // Cross-command duplicate emoji detection (including unicode alias 🔥 vs Fire)
+    const zhValidation = validateWakeCommandsList([
+      { id: 'prefix-review', kind: 'prefix', token: '/review', label: '代码评审', enabled: true, reactionEmojis: ['Fire'] },
+      { id: 'prefix-summary', kind: 'prefix', token: '/summary', label: '总结', enabled: true, reactionEmojis: ['🔥', 'DONE'] }
+    ], 'zh-CN');
+    expect(zhValidation.reactionEmojiErrorsById['prefix-summary']).toContain('Fire');
+    expect(zhValidation.reactionEmojiErrorsById['prefix-review']).toContain('Fire');
+    expect(zhValidation.firstErrorField).toEqual({
+      id: 'prefix-summary',
+      fieldId: 'avatar-wake-reaction-emojis'
+    });
+
+    const enValidation = validateWakeCommandsList([
+      { id: 'prefix-review', kind: 'prefix', token: '/review', label: 'Code Review', enabled: true, reactionEmojis: ['Fire'] },
+      { id: 'prefix-summary', kind: 'prefix', token: '/summary', label: 'Summary', enabled: true, reactionEmojis: ['🔥'] }
+    ], 'en-US');
+    expect(enValidation.firstErrorField?.fieldId).toBe('avatar-wake-reaction-emojis');
+    expect(CJK_RE.test(enValidation.firstError ?? '')).toBe(false);
+    expect(CJK_RE.test(enValidation.reactionEmojiErrorsById['prefix-review'] ?? '')).toBe(false);
+    expect(CJK_RE.test(enValidation.reactionEmojiErrorsById['prefix-summary'] ?? '')).toBe(false);
+
+    // prepareWakeCommandsForSave preserves normalized reactionEmojis & trimmed promptTemplate
+    const prepared = prepareWakeCommandsForSave([
+      {
+        id: 'prefix-review',
+        kind: 'prefix',
+        token: '/review',
+        enabled: true,
+        reactionEmojis: ['🔥', ':ok:', 'fire'],
+        promptTemplate: '  请评审  '
+      }
+    ]);
+    expect(prepared[0]).toMatchObject({
+      id: 'prefix-review',
+      reactionEmojis: ['Fire', 'OK'],
+      promptTemplate: '请评审'
+    });
+
+    // Summary includes emoji preview in both zh-CN and en-US without CJK leak
+    const enEmojiSummary = formatWakeCommandEffectiveSummary(
+      { id: 'prefix-review', kind: 'prefix', token: '/review', enabled: true, reactionEmojis: ['Fire'], agentId: 'claude', model: 'claude-sonnet-4-6' },
+      { agentName: 'Claude', locale: 'en-US' }
+    );
+    expect(enEmojiSummary).toContain('Emoji 🔥');
+    expect(CJK_RE.test(enEmojiSummary), `en-US summary leaked CJK: ${enEmojiSummary}`).toBe(false);
+  });
 });

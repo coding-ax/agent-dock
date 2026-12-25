@@ -8,14 +8,17 @@ import {
 } from './types.js';
 import {
   buildAvatarSessionSourceId,
+  cloneWakeCommand,
   defaultWakeCommands,
   extractPrimaryTriggerPrefix,
   matchWakeCommand,
+  matchWakeCommandByReactionEmoji,
   materializeWakeCommand,
   needsWakeCommandsMigration,
   normalizeWakeCommandsForRead,
   parseWakeCommandsForSave,
   propagateLegacyFlatPatchToWakeCommands,
+  renderWakePromptTemplate,
   resolveEffectiveWakeConfig,
   syncPrimaryPrefixToken
 } from './wake-commands.js';
@@ -492,5 +495,114 @@ describe('lark-avatar wake-commands normalization, validation, merge & matching 
     expect(msg1).not.toBe(msg2);
     expect(msg1.startsWith('lark:oc_group:msg:om_1#')).toBe(true);
     expect(msg2.startsWith('lark:oc_group:msg:om_2#')).toBe(true);
+  });
+
+  it('normalizes, validates mutual exclusion, clones, matches reactionEmojis & renders promptTemplate per wake command', () => {
+    // 1. Strict save normalizes aliases/casing, preserves promptTemplate, and rejects cross-command emoji conflicts
+    const saved = parseWakeCommandsForSave([
+      {
+        id: 'prefix-review',
+        kind: 'prefix',
+        token: '/review',
+        label: '代码评审',
+        enabled: true,
+        reactionEmojis: ['🔥', ':ok:', 'fire'],
+        promptTemplate: '请按严格标准评审以下代码变更：\n{{content}}',
+        agentId: 'claude',
+        model: 'claude-sonnet-4-6'
+      },
+      {
+        id: 'prefix-summary',
+        kind: 'prefix',
+        token: '/summary',
+        enabled: false,
+        reactionEmojis: ['✅'],
+        promptTemplate: '总结为 3 条要点'
+      }
+    ]);
+    expect(saved).toEqual([
+      {
+        id: 'prefix-review',
+        kind: 'prefix',
+        token: '/review',
+        label: '代码评审',
+        enabled: true,
+        reactionEmojis: ['Fire', 'OK'],
+        promptTemplate: '请按严格标准评审以下代码变更：\n{{content}}',
+        agentId: 'claude',
+        model: 'claude-sonnet-4-6'
+      },
+      {
+        id: 'prefix-summary',
+        kind: 'prefix',
+        token: '/summary',
+        enabled: false,
+        reactionEmojis: ['DONE'],
+        promptTemplate: '总结为 3 条要点'
+      }
+    ]);
+
+    // Deep clone preserves arrays independently
+    const cloned = cloneWakeCommand(saved[0]!);
+    cloned.reactionEmojis?.push('HEART');
+    expect(saved[0]?.reactionEmojis).toEqual(['Fire', 'OK']);
+
+    // Mutual exclusion across wake commands (including case/unicode alias and disabled command)
+    expect(() => parseWakeCommandsForSave([
+      { id: 'prefix-review', kind: 'prefix', token: '/review', label: '代码评审', enabled: true, reactionEmojis: ['Fire'] },
+      { id: 'prefix-summary', kind: 'prefix', token: '/summary', label: '群聊总结', enabled: false, reactionEmojis: ['🔥'] }
+    ])).toThrow(/Fire.*代码评审.*群聊总结/);
+
+    // Invalid emoji and overflow rejected
+    expect(() => parseWakeCommandsForSave([
+      { id: 'prefix-review', kind: 'prefix', token: '/review', enabled: true, reactionEmojis: ['无效中文'] }
+    ])).toThrow(/无效的飞书表情/);
+    expect(() => parseWakeCommandsForSave([
+      {
+        id: 'prefix-review',
+        kind: 'prefix',
+        token: '/review',
+        enabled: true,
+        reactionEmojis: Array.from({ length: 11 }, (_, idx) => `Custom_${idx}`)
+      }
+    ])).toThrow(/最多配置 10 个/);
+
+    // Lenient read deduplicates persisted duplicates across commands without crashing
+    const readBack = normalizeWakeCommandsForRead([
+      { id: 'prefix-a', kind: 'prefix', token: '/a', enabled: true, reactionEmojis: ['fire', 'OK'] },
+      { id: 'prefix-b', kind: 'prefix', token: '/b', enabled: true, reactionEmojis: ['🔥', 'DONE'] }
+    ], { schemaVersion: 2 });
+    expect(readBack[0]?.reactionEmojis).toEqual(['Fire', 'OK']);
+    expect(readBack[1]?.reactionEmojis).toEqual(['DONE']);
+
+    // Runtime matching ignores disabled commands and matches aliases
+    expect(matchWakeCommandByReactionEmoji('🔥', saved)).toEqual({
+      command: saved[0],
+      emoji: 'Fire'
+    });
+    expect(matchWakeCommandByReactionEmoji(':ok:', saved)).toEqual({
+      command: saved[0],
+      emoji: 'OK'
+    });
+    expect(matchWakeCommandByReactionEmoji('DONE', saved)).toBeUndefined();
+    expect(matchWakeCommandByReactionEmoji('HEART', saved)).toBeUndefined();
+
+    // Template rendering supports {{content}}/{{message}}/{{emoji}}/{{command}} placeholders and embeddedContent detection
+    expect(renderWakePromptTemplate('请翻译成英文：\n{{content}}', { content: '你好世界' })).toEqual({
+      text: '请翻译成英文：\n你好世界',
+      embeddedContent: true
+    });
+    expect(renderWakePromptTemplate('请总结要点（{{command}} / {{emoji}}）', { content: '本周完成了 A 和 B', command: '/summary', emoji: 'Fire' })).toEqual({
+      text: '请总结要点（/summary / Fire）',
+      embeddedContent: false
+    });
+    expect(renderWakePromptTemplate('   ', { content: 'ignored' })).toEqual({
+      text: '',
+      embeddedContent: false
+    });
+
+    // resolveEffectiveWakeConfig forwards promptTemplate
+    const effective = resolveEffectiveWakeConfig(makeBaseConfig(), saved[0]!);
+    expect(effective.promptTemplate).toBe('请按严格标准评审以下代码变更：\n{{content}}');
   });
 });

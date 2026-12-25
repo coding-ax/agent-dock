@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConfigRepository } from '@agent-dock/agent-dock-shared';
 import {
   applyReactionTriggerToBots,
+  cloneLarkBotReactionEmojiRule,
   defaultLarkBotReactionTriggerConfig,
   larkBotsConfigKey,
   larkReactionTriggerMigrationKey,
@@ -945,6 +946,413 @@ describe('Issue #159: multi-bot independent runtime, arbitration (#102/#103) & H
     const auditRes = await app.inject({ method: 'GET', url: '/api/lark/reaction-trigger/audit?limit=10' });
     expect(auditRes.statusCode).toBe(200);
     expect(auditRes.json().entries.length).toBeGreaterThanOrEqual(2);
+
+    await app.close();
+  });
+});
+
+describe('Per-emoji command/prompt mapping rules on Lark bots', () => {
+  const stores: LarkAvatarStore[] = [];
+  const services: LarkAvatarService[] = [];
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    for (const s of services.splice(0)) await s.close();
+    for (const st of stores.splice(0)) st.close();
+  });
+
+  it('validates, normalizes, deep-clones, rejects conflicts, and preserves emojiRules across /reaction commands & cards', async () => {
+    const validated = validateLarkBotReactionTriggerConfigInput({
+      enabled: true,
+      emojis: ['OK'],
+      emojiRules: [
+        {
+          id: 'rule-review',
+          enabled: true,
+          label: '代码评审',
+          emojis: ['🔥', 'fire'],
+          command: '/review',
+          prompt: '请重点检查边界条件与并发安全',
+          route: 'independent',
+          replyEnabled: true,
+          replyMode: 'thread'
+        },
+        {
+          id: 'rule-summary',
+          enabled: true,
+          emojis: ['GLANCE'],
+          command: '/summarize'
+        }
+      ],
+      route: 'main',
+      replyEnabled: false
+    });
+    expect(validated.emojiRules).toEqual([
+      {
+        id: 'rule-review',
+        enabled: true,
+        label: '代码评审',
+        emojis: ['Fire'],
+        command: '/review',
+        prompt: '请重点检查边界条件与并发安全',
+        route: 'independent',
+        replyEnabled: true,
+        replyMode: 'thread'
+      },
+      {
+        id: 'rule-summary',
+        enabled: true,
+        emojis: ['GLANCE'],
+        command: '/summarize'
+      }
+    ]);
+
+    // Deep clone isolation
+    const clonedRule = cloneLarkBotReactionEmojiRule(validated.emojiRules![0]!);
+    clonedRule.emojis.push('HEART');
+    expect(validated.emojiRules![0]!.emojis).toEqual(['Fire']);
+
+    // Empty emojiRules omitted for 100% backward compatibility
+    const withoutRules = validateLarkBotReactionTriggerConfigInput({ enabled: true, emojis: ['OK'], emojiRules: [] });
+    expect(withoutRules).not.toHaveProperty('emojiRules');
+
+    // Validation rejections: empty emojis, missing both command & prompt, cross-rule duplicate emoji
+    expect(() => validateLarkBotReactionTriggerConfigInput({
+      enabled: true,
+      emojiRules: [{ id: 'r1', emojis: [], command: '/review' }]
+    })).toThrow(/至少需要选择 1 个触发表情/);
+
+    expect(() => validateLarkBotReactionTriggerConfigInput({
+      enabled: true,
+      emojiRules: [{ id: 'r1', emojis: ['Fire'], command: '', prompt: '   ' }]
+    })).toThrow(/\/指令.*提示词/);
+
+    expect(() => validateLarkBotReactionTriggerConfigInput({
+      enabled: true,
+      emojiRules: [
+        { id: 'r1', label: '代码评审', emojis: ['Fire'], command: '/review' },
+        { id: 'r2', label: '问题定位', emojis: ['🔥'], command: '/debug' }
+      ]
+    })).toThrow(/Fire.*代码评审.*问题定位/);
+
+    // /reaction partial command preserves existing emojiRules, and config card displays summary
+    const bot = makeBot({
+      appId: 'cli_rules_cmd',
+      projectOwnerOpenId: 'ou_admin',
+      allowedUsers: [{ openId: 'ou_admin', name: '管理员' }],
+      reactionTrigger: validated
+    });
+    const repo = createCasConfigRepo({ [larkBotsConfigKey]: JSON.stringify([bot]) });
+    const parsedRouteCmd = parseLarkReactionTriggerCommand('/reaction route ask');
+    expect(parsedRouteCmd).toBeDefined();
+    const routeCmd = await executeLarkReactionTriggerCommand({
+      command: parsedRouteCmd!,
+      operatorOpenId: 'ou_admin',
+      config: bot,
+      chatId: 'oc_1',
+      repository: repo
+    });
+    expect(routeCmd.ok).toBe(true);
+    const updatedBot = (await readLarkConfigs(repo))[0]!;
+    expect(updatedBot.reactionTrigger?.route).toBe('ask');
+    expect(updatedBot.reactionTrigger?.emojiRules).toEqual(validated.emojiRules);
+
+    const card = buildReactionTriggerConfigCard({
+      appId: 'cli_rules_cmd',
+      botName: '小A同学',
+      config: updatedBot.reactionTrigger!,
+      isAdmin: true
+    });
+    expect(JSON.stringify(card)).toContain('按表情映射指令');
+    expect(JSON.stringify(card)).toContain('/review');
+    expect(JSON.stringify(card)).toContain('/summarize');
+
+    // applyReactionTriggerToBots deep-clones emojiRules cleanly across all bots
+    const applyRepo = createCasConfigRepo({
+      [larkBotsConfigKey]: JSON.stringify([bot, makeBot({ appId: 'cli_rules_b', name: '小B' })])
+    });
+    const applied = await applyReactionTriggerToBots(applyRepo, { reactionTrigger: validated });
+    expect(applied.updatedAppIds).toEqual(['cli_rules_cmd', 'cli_rules_b']);
+    expect(applied.configs[1]?.reactionTrigger?.emojiRules).toEqual(validated.emojiRules);
+    expect(applied.configs[1]?.reactionTrigger?.emojiRules).not.toBe(validated.emojiRules);
+  });
+
+  it('dispatches per-emoji rules at runtime with allowlist, high-risk gate, cross-emoji dedup, fallback, and ask-card persistence', async () => {
+    const mainDispatches: Array<{ prompt: string; agentPrompt: string }> = [];
+    const independentDispatches: Array<{ sessionId: string; prompt: string; agentPrompt?: string; riskPolicy?: unknown }> = [];
+    const sessions: Array<{ id: string; agentId: string; source?: string; sourceId?: string }> = [];
+    const subscribers = new Map<string, Set<(event: { type: string; data: unknown }) => void>>();
+
+    const runtime: LarkAvatarRuntime = {
+      async listSessions() { return sessions; },
+      async start(input) {
+        const id = `ses_rule_${sessions.length + 1}`;
+        sessions.push({ id, agentId: input.agentId, source: input.source, sourceId: input.sourceId });
+        return { id };
+      },
+      async dispatch(sessionId, prompt, _mode, agentPrompt, riskPolicy) {
+        independentDispatches.push({ sessionId, prompt, agentPrompt, riskPolicy });
+        return { id: `task_ind_${independentDispatches.length}`, status: 'completed', finalText: '规则处理完成' };
+      },
+      subscribe(sessionId, listener) {
+        let set = subscribers.get(sessionId);
+        if (!set) { set = new Set(); subscribers.set(sessionId, set); }
+        set.add(listener as never);
+        return () => set?.delete(listener as never);
+      }
+    };
+    const mainSession: LarkAvatarMainSession = {
+      id: () => 'ses_main',
+      async dispatch(input) {
+        mainDispatches.push({ prompt: input.prompt, agentPrompt: input.agentPrompt });
+        return { id: `task_main_${mainDispatches.length}`, status: 'completed', finalText: '主会话规则答复' };
+      }
+    };
+    const store = new LarkAvatarStore(':memory:');
+    stores.push(store);
+    const service = new LarkAvatarService({
+      store,
+      runtime,
+      mainSession,
+      reactionArbitrationWindowMs: 20,
+      log: { info() {}, warn() {}, error() {} }
+    });
+    services.push(service);
+
+    const replies: Array<{ messageId: string; text: string; replyInThread?: boolean }> = [];
+    const askCards: Array<{ triggerId: string }> = [];
+    const makePort = (msgId: string): LarkReactionPort => ({
+      async getMessage(id) {
+        if (id !== msgId) return undefined;
+        return {
+          messageId: msgId,
+          chatId: 'oc_rules_chat',
+          chatName: '核心研发群',
+          chatType: 'group',
+          senderId: 'ou_author',
+          senderName: '李四',
+          senderType: 'user',
+          content: '上线脚本需要更新生产库索引',
+          messageType: 'text',
+          createTime: '1767225600000'
+        };
+      },
+      async listContext() { return []; },
+      async replyText(input) {
+        replies.push(input);
+        return { messageId: `om_reply_${replies.length}` };
+      },
+      async sendAskCard(input) {
+        askCards.push({ triggerId: input.triggerId });
+        return { messageId: `om_card_${askCards.length}` };
+      },
+      async updateAskCard() {}
+    });
+
+    const botSettings = {
+      enabled: true,
+      emojis: ['OK'],
+      emojiRules: [
+        {
+          id: 'rule-review',
+          enabled: true,
+          label: '代码评审',
+          emojis: ['Fire'],
+          command: '/review',
+          prompt: '严格检查锁表风险',
+          route: 'independent' as const,
+          replyEnabled: true,
+          replyMode: 'thread' as const
+        },
+        {
+          id: 'rule-ask',
+          enabled: true,
+          label: '询问汇总',
+          emojis: ['GLANCE'],
+          command: '/summarize',
+          prompt: '按时间线归纳',
+          route: 'ask' as const,
+          replyEnabled: true,
+          replyMode: 'reply' as const
+        }
+      ],
+      route: 'main' as const,
+      ignoreBots: true,
+      targetScope: 'all_messages' as const,
+      directed: true,
+      multiBotMode: 'ask' as const,
+      sessionScope: 'chat' as const,
+      replyEnabled: false,
+      replyMode: 'reply' as const
+    };
+    const riskPolicy = {
+      enabled: true,
+      gateMode: 'hard' as const,
+      highRiskPattern: 'DROP TABLE',
+      allowed: false
+    };
+
+    // 1. 陌生人操作者：即使是专属规则也严格受机器人白名单拦截
+    const denied = await service.handleReaction(
+      { messageId: 'om_r1', emojiType: 'Fire', operatorId: 'ou_stranger', operatorType: 'user', operatorIdentity: 'open_id', actionTime: '5001' },
+      makePort('om_r1'),
+      {
+        appId: 'cli_a',
+        botName: '小A',
+        authorizeOperator: id => id === 'ou_alice',
+        botSettings,
+        botRuntime: { agentId: 'codex', workspace: '/tmp/ws-a', riskPolicy, softGateNote: '【软门禁】禁删库' },
+        sourceMode: 'bot'
+      }
+    );
+    expect(denied).toMatchObject({ ok: false, action: 'ignore', reason: 'operator_not_allowed' });
+
+    // 2. 合法操作者贴 Fire -> 命中 rule-review（independent + thread 回发 + 透传 riskPolicy & softGateNote）
+    const hitRule = await service.handleReaction(
+      { messageId: 'om_r1', emojiType: '🔥', operatorId: 'ou_alice', operatorType: 'user', operatorIdentity: 'open_id', actionTime: '5002' },
+      makePort('om_r1'),
+      {
+        appId: 'cli_a',
+        botName: '小A',
+        authorizeOperator: id => id === 'ou_alice',
+        botSettings,
+        botRuntime: { agentId: 'codex', workspace: '/tmp/ws-a', riskPolicy, softGateNote: '【软门禁】禁删库' },
+        sourceMode: 'bot'
+      }
+    );
+    expect(hitRule).toMatchObject({ ok: true, action: 'trigger' });
+    expect(independentDispatches).toHaveLength(1);
+    expect(independentDispatches[0]?.prompt).toContain('/review');
+    expect(independentDispatches[0]?.agentPrompt).toContain('/review');
+    expect(independentDispatches[0]?.agentPrompt).toContain('严格检查锁表风险');
+    expect(independentDispatches[0]?.agentPrompt).toContain('【软门禁】禁删库');
+    expect(independentDispatches[0]?.riskPolicy).toEqual(riskPolicy);
+    await vi.waitFor(() => expect(replies).toHaveLength(1));
+    expect(replies[0]).toMatchObject({ text: '规则处理完成', replyInThread: true });
+
+    // 3. 同一操作者同一消息再贴兜底表情 OK -> 跨表情去重，不重复执行
+    const crossDup = await service.handleReaction(
+      { messageId: 'om_r1', emojiType: 'OK', operatorId: 'ou_alice', operatorType: 'user', operatorIdentity: 'open_id', actionTime: '5003' },
+      makePort('om_r1'),
+      {
+        appId: 'cli_a',
+        botName: '小A',
+        authorizeOperator: id => id === 'ou_alice',
+        botSettings,
+        botRuntime: { agentId: 'codex', workspace: '/tmp/ws-a' },
+        sourceMode: 'bot'
+      }
+    );
+    expect(crossDup).toMatchObject({ ok: false, action: 'ignore', reason: 'duplicate' });
+    expect(mainDispatches).toHaveLength(0);
+
+    // 4. 新消息贴兜底表情 OK -> 走默认路由 main，且不回发飞书（botSettings.replyEnabled=false）
+    const hitFallback = await service.handleReaction(
+      { messageId: 'om_r2', emojiType: 'OK', operatorId: 'ou_alice', operatorType: 'user', operatorIdentity: 'open_id', actionTime: '5004' },
+      makePort('om_r2'),
+      {
+        appId: 'cli_a',
+        botName: '小A',
+        authorizeOperator: id => id === 'ou_alice',
+        botSettings,
+        botRuntime: { agentId: 'codex', workspace: '/tmp/ws-a' },
+        sourceMode: 'bot'
+      }
+    );
+    expect(hitFallback).toMatchObject({ ok: true, action: 'trigger', sessionId: 'ses_main' });
+    expect(mainDispatches).toHaveLength(1);
+    expect(mainDispatches[0]?.agentPrompt).not.toContain('/review');
+    expect(replies).toHaveLength(1);
+
+    // 5. 新消息贴 GLANCE -> 命中 rule-ask (route=ask)，发询问卡后点击选择 main，完整保留 matchedRule (/summarize + 按时间线归纳) 与规则级回发配置
+    const askPort = makePort('om_r3');
+    const hitAsk = await service.handleReaction(
+      { messageId: 'om_r3', emojiType: 'GLANCE', operatorId: 'ou_alice', operatorType: 'user', operatorIdentity: 'open_id', actionTime: '5005' },
+      askPort,
+      {
+        appId: 'cli_a',
+        botName: '小A',
+        authorizeOperator: id => id === 'ou_alice',
+        botSettings,
+        botRuntime: { agentId: 'codex', workspace: '/tmp/ws-a' },
+        sourceMode: 'bot'
+      }
+    );
+    expect(hitAsk).toMatchObject({ ok: true, action: 'awaiting_route' });
+    expect(askCards).toHaveLength(1);
+
+    const resolved = await service.resolveReactionRoute({
+      value: { action: 'avatar_reaction_route', trigger_id: askCards[0]!.triggerId, route: 'main', app_id: 'cli_a' },
+      operatorId: 'ou_alice',
+      appId: 'cli_a',
+      port: askPort,
+      authorize: () => true
+    });
+    expect(resolved).toMatchObject({ type: 'success' });
+    expect(mainDispatches).toHaveLength(2);
+    expect(mainDispatches[1]?.agentPrompt).toContain('/summarize');
+    expect(mainDispatches[1]?.agentPrompt).toContain('按时间线归纳');
+    await vi.waitFor(() => expect(replies).toHaveLength(2));
+    expect(replies[1]).toMatchObject({ text: '主会话规则答复' });
+    expect(replies[1]?.replyInThread).toBeFalsy();
+  });
+
+  it('persists valid emojiRules and returns 400 on conflicting emojiRules via HTTP PUT /api/lark/bots/:appId/reaction-trigger', async () => {
+    const bot = makeBot({ appId: 'cli_http_rules', name: '规则机器人' });
+    const repo = createCasConfigRepo({ [larkBotsConfigKey]: JSON.stringify([bot]) });
+    const listener: LarkListenerPool = {
+      listening: true,
+      activeAppIds: ['cli_http_rules'],
+      async sync() {},
+      stop() {}
+    };
+    const store = new LarkAvatarStore(':memory:');
+    stores.push(store);
+    const larkAvatar = new LarkAvatarService({
+      store,
+      runtime: {
+        async listSessions() { return []; },
+        async start() { return { id: 'ses_1' }; },
+        async dispatch() { return { id: 't_1', status: 'queued' }; }
+      },
+      log: { info() {}, warn() {}, error() {} }
+    });
+    services.push(larkAvatar);
+
+    const app = Fastify();
+    await registerLarkRoutes(app, { config: repo, listener, larkAvatar });
+
+    // Valid save
+    const okRes = await app.inject({
+      method: 'PUT',
+      url: '/api/lark/bots/cli_http_rules/reaction-trigger',
+      payload: {
+        enabled: true,
+        emojis: ['OK'],
+        emojiRules: [
+          { id: 'r1', label: '评审', emojis: ['Fire'], command: '/review', prompt: '重点查边界' },
+          { id: 'r2', label: '总结', emojis: ['GLANCE'], command: '/summarize', route: 'independent', replyEnabled: true, replyMode: 'thread' }
+        ]
+      }
+    });
+    expect(okRes.statusCode).toBe(200);
+    expect(okRes.json().bot.reactionTrigger.emojiRules).toHaveLength(2);
+
+    // Conflicting emojis across rules -> HTTP 400
+    const conflictRes = await app.inject({
+      method: 'PUT',
+      url: '/api/lark/bots/cli_http_rules/reaction-trigger',
+      payload: {
+        enabled: true,
+        emojis: ['OK'],
+        emojiRules: [
+          { id: 'r1', label: '评审', emojis: ['Fire'], command: '/review' },
+          { id: 'r2', label: '总结', emojis: ['🔥'], command: '/summarize' }
+        ]
+      }
+    });
+    expect(conflictRes.statusCode).toBe(400);
+    expect(conflictRes.json().error.message).toContain('Fire');
 
     await app.close();
   });
