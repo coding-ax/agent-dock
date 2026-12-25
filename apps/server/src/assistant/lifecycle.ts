@@ -147,6 +147,8 @@ export interface LifecycleMetrics {
   rounds: number;
   /** 总执行轮次（含定时任务 / 编排注入 / maintenance / handoff 等全部已执行轮次，独立计数不污染 rounds）。 */
   totalTurns?: number;
+  /** 主人主动发起的已执行轮次（不含系统注入、定时任务、整理、交接与自动回复，供老年每轮提醒与 10 轮免打扰口径使用）。 */
+  ownerTurns?: number;
   /** 成功完成的上下文压缩次数；一次压缩只算一个 completed 周期。 */
   compactions: number;
   /**
@@ -202,8 +204,15 @@ export interface LifecycleConfig {
   staleWaitingSignal: boolean;
   /** `needs_user` / `plan` 等待超过多少小时标记为 stale（默认 24 小时）。 */
   staleWaitingAfterHours: number;
+  /** 老年阶段「主人主动发起轮次」口径是否计入飞书表情触发（默认 true）。 */
+  elderNagCountEmojiTurns?: boolean;
+  /** 老年阶段「主人主动发起轮次」口径是否计入自动正则触发（默认 false）。 */
+  elderNagCountRegexTurns?: boolean;
   thresholds: Record<LifecycleMetricKey, MetricThreshold>;
 }
+
+export const DEFAULT_ELDER_NAG_SNOOZE_TURNS = 10;
+export const MAX_ELDER_NAG_SNOOZE_TURNS = 100;
 
 export const DEFAULT_LIFECYCLE_CONFIG: LifecycleConfig = {
   autoMaintenance: true,
@@ -213,6 +222,8 @@ export const DEFAULT_LIFECYCLE_CONFIG: LifecycleConfig = {
   maxAutoRunsPerDay: 2,
   staleWaitingSignal: true,
   staleWaitingAfterHours: 24,
+  elderNagCountEmojiTurns: true,
+  elderNagCountRegexTurns: false,
   thresholds: {
     rounds: { tidy: 200, handoff: 600 },
     totalTurns: { tidy: 400, handoff: 1_000 },
@@ -294,6 +305,10 @@ export function normalizeLifecycleConfig(raw: unknown): LifecycleConfig {
     staleWaitingSignal: typeof input.staleWaitingSignal === 'boolean' ? input.staleWaitingSignal : DEFAULT_LIFECYCLE_CONFIG.staleWaitingSignal,
     staleWaitingAfterHours: typeof input.staleWaitingAfterHours === 'number' && Number.isFinite(input.staleWaitingAfterHours) && input.staleWaitingAfterHours > 0
       ? input.staleWaitingAfterHours : DEFAULT_LIFECYCLE_CONFIG.staleWaitingAfterHours,
+    elderNagCountEmojiTurns: typeof input.elderNagCountEmojiTurns === 'boolean'
+      ? input.elderNagCountEmojiTurns : DEFAULT_LIFECYCLE_CONFIG.elderNagCountEmojiTurns,
+    elderNagCountRegexTurns: typeof input.elderNagCountRegexTurns === 'boolean'
+      ? input.elderNagCountRegexTurns : DEFAULT_LIFECYCLE_CONFIG.elderNagCountRegexTurns,
     thresholds
   };
 }
@@ -316,6 +331,8 @@ export interface LifecycleConfigPatch {
   maxAutoRunsPerDay?: number;
   staleWaitingSignal?: boolean;
   staleWaitingAfterHours?: number;
+  elderNagCountEmojiTurns?: boolean;
+  elderNagCountRegexTurns?: boolean;
   /** `rounds.tidy` → 数值；null 表示关掉这一档。 */
   set?: Record<string, number | null>;
 }
@@ -339,6 +356,8 @@ export function applyLifecycleConfigPatch(config: LifecycleConfig, patch: Lifecy
     if (!Number.isFinite(patch.staleWaitingAfterHours) || patch.staleWaitingAfterHours <= 0) throw new Error('staleWaitingAfterHours 必须是大于 0 的数字');
     next.staleWaitingAfterHours = patch.staleWaitingAfterHours;
   }
+  if (patch.elderNagCountEmojiTurns !== undefined) next.elderNagCountEmojiTurns = patch.elderNagCountEmojiTurns === true;
+  if (patch.elderNagCountRegexTurns !== undefined) next.elderNagCountRegexTurns = patch.elderNagCountRegexTurns === true;
   for (const [path, value] of Object.entries(patch.set ?? {})) {
     const [metric, level, extra] = path.split('.');
     if (!metric || !isMetricKey(metric) || (level !== 'tidy' && level !== 'handoff') || extra !== undefined) {
@@ -818,6 +837,155 @@ export function countRounds(tasks: RoundTask[]): number {
 /** 独立统计全部已执行轮次（含定时任务、督办注入、整理、交接与恢复轮次），不污染既有 rounds 语义。 */
 export function countTotalTurns(tasks: RoundTask[]): number {
   return tasks.filter(task => EXECUTED_STATUSES.has(task.status)).length;
+}
+
+export interface OwnerTurnFilterOptions {
+  /** 飞书表情触发是否计入主人主动发起轮次（默认 true）。 */
+  countEmojiTurns?: boolean;
+  /** 飞书正则自动触发是否计入主人主动发起轮次（默认 false）。 */
+  countRegexTurns?: boolean;
+}
+
+/** 明确属于人类/主人直接发起的轮次 origin 集合。 */
+const DIRECT_OWNER_TURN_ORIGINS = new Set([
+  'web',
+  'cli',
+  'api',
+  'lark',
+  'feishu',
+  'explicit',
+  'board-mention'
+]);
+
+/** 明确属于系统/自动化/异步回流而非主人直接发消息的轮次 origin 集合。 */
+const SYSTEM_AND_AUTO_TURN_ORIGINS = new Set([
+  'injected',
+  'schedule',
+  'maintenance',
+  'handoff',
+  'assistant_reply',
+  'assistant_answer',
+  'assistant-supervision',
+  'recovery',
+  'system',
+  'webhook',
+  'sources-router',
+  'watch',
+  'ask_user_question_answer',
+  'confirm_action_interaction',
+  'batch_interaction'
+]);
+
+/**
+ * 统一判定某轮次是否属于「主人主动发起的轮次」：
+ * - 排除系统注入（injected）、定时任务（schedule）、自动整理（maintenance）、交接说明（handoff）、
+ *   自动回复/监督（assistant_reply / assistant_answer / assistant-supervision）、中断恢复（recovery）、
+ *   Webhook / 路由器 / Watch / 交互卡片回填等系统与自动轮次；
+ * - 默认纳入 Web / CLI / API / 飞书直接消息（origin 为空或 web/cli/api/lark/feishu/explicit/board-mention）、
+ *   飞书替身唤醒指令（lark-avatar:*），以及可配置的 emoji（默认计入）与 regex（默认不计入）；
+ * - 未知非空 origin 采用安全保守策略（返回 false），防止未来新增系统来源误消耗 10 轮免打扰额度。
+ */
+export function isOwnerInitiatedTurn(
+  origin: string | null | undefined,
+  options: OwnerTurnFilterOptions = {}
+): boolean {
+  const normalized = typeof origin === 'string' ? origin.trim() : '';
+  if (!normalized) return true;
+  if (normalized === 'emoji') return options.countEmojiTurns ?? true;
+  if (normalized === 'regex') return options.countRegexTurns ?? false;
+  if (DIRECT_OWNER_TURN_ORIGINS.has(normalized)) return true;
+  if (normalized === 'lark-avatar' || normalized.startsWith('lark-avatar:')) return true;
+  if (
+    SYSTEM_AND_AUTO_TURN_ORIGINS.has(normalized)
+    || normalized.startsWith('assistant_reply:')
+    || normalized.startsWith('assistant_answer:')
+    || normalized.startsWith('output_plugin_interaction:')
+    || normalized.startsWith('output-plugin:')
+  ) {
+    return false;
+  }
+  return false;
+}
+
+/** 统计主会话已执行的「主人主动发起轮次」，独立于 rounds 与 totalTurns，用于老年每轮提醒与 10 轮免打扰计数。 */
+export function countOwnerTurns(tasks: RoundTask[], options: OwnerTurnFilterOptions = {}): number {
+  return tasks.filter(task => EXECUTED_STATUSES.has(task.status) && isOwnerInitiatedTurn(task.origin, options)).length;
+}
+
+/** 持久化在 SQLite 的老年每轮交接免打扰窗口（按 catId 隔离，换代自动失效）。 */
+export interface ElderNagSnoozeRecord {
+  catId: string;
+  /** 勾选免打扰瞬间已执行的主人轮次基线 R；免打扰覆盖接下来的 windowTurns 个主人轮次（第 windowTurns+1 轮恢复）。 */
+  baseOwnerTurn: number;
+  windowTurns: number;
+  source?: string;
+  actor?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** 服务端唯一真相：主会话进入老年后的每轮交接提醒状态。 */
+export interface ElderNagState {
+  /** 当前活跃主会话是否已进入老年阶段（单调 peak >= 0.8）。 */
+  active: boolean;
+  /** 主人发起下一轮消息前是否应当弹出/发送交接提醒。 */
+  shouldPrompt: boolean;
+  /** 当前是否处于 N 轮主人消息免打扰窗口内。 */
+  snoozed: boolean;
+  /** 免打扰窗口剩余主人消息轮次（未免打扰时为 0）。 */
+  remainingSnoozeTurns: number;
+  /** 免打扰窗口长度（默认 10）。 */
+  windowTurns: number;
+  /** 当前已执行的主人主动发起轮次（不含定时/系统/注入轮次）。 */
+  ownerTurns: number;
+  /** 若当前已有待确认的交接提议，直接透出其 ID，Web 端直接打开交接仪式而不叠加双弹窗。 */
+  proposedHandoffId?: string;
+  /** 交接仪式是否正在执行中（执行中不打扰）。 */
+  executingHandoff: boolean;
+  /** 判定为老年/交接档的主要指标理由。 */
+  reasons: MetricReason[];
+}
+
+/**
+ * 服务端纯函数：推导老年每轮交接提醒与 10 轮免打扰状态。
+ * 边界约定（精准覆盖 10 轮、第 11 轮恢复）：
+ * - Web 预发送前当前已执行主人轮次为 R；勾选「最近 10 轮不再提醒」后落库 baseOwnerTurn = R, windowTurns = 10；
+ * - 本轮发送后已执行变为 R+1（第 1 轮静默），直到第 10 轮发送前已执行为 R+9 < R+10（均静默）；
+ * - 第 11 轮发送前已执行为 R+10 >= R+10，remainingSnoozeTurns 归零，shouldPrompt 恢复为 true。
+ */
+export function evaluateElderNag(input: {
+  cat: Pick<CatRecord, 'id' | 'lifeStage' | 'peakAgeScore'>;
+  ownerTurns: number;
+  snooze?: ElderNagSnoozeRecord | null;
+  openHandoff?: Pick<HandoffRecord, 'id' | 'state'> | null;
+  reasons: MetricReason[];
+  defaultWindowTurns?: number;
+}): ElderNagState {
+  const active = input.cat.lifeStage === 'elder';
+  const executingHandoff = Boolean(input.openHandoff && isHandoffExecuting(input.openHandoff.state));
+  const proposedHandoffId = input.openHandoff?.state === 'proposed' ? input.openHandoff.id : undefined;
+  const matchingSnooze = input.snooze && input.snooze.catId === input.cat.id ? input.snooze : undefined;
+  const windowTurns = matchingSnooze
+    ? Math.max(1, Math.round(matchingSnooze.windowTurns))
+    : Math.max(1, Math.round(input.defaultWindowTurns ?? DEFAULT_ELDER_NAG_SNOOZE_TURNS));
+  const ownerTurns = Math.max(0, Math.round(input.ownerTurns));
+  const remainingSnoozeTurns = matchingSnooze
+    ? Math.max(0, matchingSnooze.baseOwnerTurn + windowTurns - ownerTurns)
+    : 0;
+  const snoozed = active && remainingSnoozeTurns > 0;
+  const shouldPrompt = active && !executingHandoff && !snoozed;
+  const handoffReasons = input.reasons.filter(reason => reason.level === 'handoff');
+  return {
+    active,
+    shouldPrompt,
+    snoozed,
+    remainingSnoozeTurns: active ? remainingSnoozeTurns : 0,
+    windowTurns,
+    ownerTurns,
+    ...(proposedHandoffId ? { proposedHandoffId } : {}),
+    executingHandoff,
+    reasons: handoffReasons.length ? handoffReasons : input.reasons
+  };
 }
 
 /** 最近一条有效的上下文用量（used=0 的反代噪声不算）。 */

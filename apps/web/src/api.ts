@@ -1347,6 +1347,7 @@ export type LifecycleReason = { metric: LifecycleMetricKey; level: LifecycleLeve
 export type LifecycleMetrics = {
   rounds: number;
   totalTurns?: number;
+  ownerTurns?: number;
   compactions: number;
   events: number;
   contextPercent?: number;
@@ -1367,6 +1368,8 @@ export type LifecycleConfig = {
   maxAutoRunsPerDay: number;
   staleWaitingSignal?: boolean;
   staleWaitingAfterHours?: number;
+  elderNagCountEmojiTurns?: boolean;
+  elderNagCountRegexTurns?: boolean;
   thresholds: Record<LifecycleMetricKey, LifecycleThreshold>;
 };
 export type LifecycleConfigPatch = {
@@ -1377,7 +1380,29 @@ export type LifecycleConfigPatch = {
   maxAutoRunsPerDay?: number;
   staleWaitingSignal?: boolean;
   staleWaitingAfterHours?: number;
+  elderNagCountEmojiTurns?: boolean;
+  elderNagCountRegexTurns?: boolean;
   set?: Record<string, number | null>;
+};
+export type ElderNagSnoozeRecord = {
+  catId: string;
+  baseOwnerTurn: number;
+  windowTurns: number;
+  source?: string;
+  actor?: string;
+  createdAt: string;
+  updatedAt: string;
+};
+export type ElderNagState = {
+  active: boolean;
+  shouldPrompt: boolean;
+  snoozed: boolean;
+  remainingSnoozeTurns: number;
+  windowTurns: number;
+  ownerTurns: number;
+  proposedHandoffId?: string;
+  executingHandoff: boolean;
+  reasons: LifecycleReason[];
 };
 export type CatState = 'active' | 'retired' | 'released' | 'aborted';
 export type CatRecord = {
@@ -1417,8 +1442,9 @@ export type MaintenanceRun = {
 export type AssistantLifecycleLight = {
   cat: { id: string; familyId: string; generation: number; name: string; lifeStage: LifeStage; peakAgeScore: number; rounds: number; adoptedAt: string; predecessor?: { name: string; generation: number; sessionId: string } } | null;
   level: LifecycleLevel;
-  metrics?: { rounds: number; totalTurns?: number; compactions: number; contextPercent?: number; totalTokens?: number; uptimeDays: number } | null;
+  metrics?: { rounds: number; totalTurns?: number; ownerTurns?: number; compactions: number; contextPercent?: number; totalTokens?: number; uptimeDays: number } | null;
   reasons?: LifecycleReason[];
+  elderNag?: ElderNagState | null;
   handoff: HandoffSummary | null;
   lastHandoff: HandoffSummary | null;
   maintenance: { id: string; trigger: 'auto' | 'manual'; createdAt: string; reasons: LifecycleReason[] } | null;
@@ -1433,6 +1459,7 @@ export type AssistantLifecycle = {
   reasons: LifecycleReason[];
   config: LifecycleConfig;
   policy: { maintenanceCooldownHours: number; handoffRemindHours: number | null; selfDescription: string } | null;
+  elderNag?: ElderNagState | null;
   handoff: HandoffView | null;
   handoffs: HandoffSummary[];
   maintenance: MaintenanceRun | null;
@@ -2504,6 +2531,7 @@ export const api = {
   assistantDiscardDraft: (id: string) => json<{ draft: AssistantDraft }>(`/api/assistant/drafts/${encodeURIComponent(id)}/discard`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
   assistantNotify: (body: { text: string; ask?: boolean; urgent?: boolean }) => json<{ id: string; sent?: boolean }>('/api/assistant/notify', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantLifecycle: () => json<AssistantLifecycle>('/api/assistant/lifecycle', undefined, true),
+  assistantSnoozeElderNag: (body: { turns?: number } = {}) => json<{ snooze: ElderNagSnoozeRecord; elderNag: ElderNagState | null }>('/api/assistant/lifecycle/nag/snooze', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantHandoff: (id: string) => json<{ handoff: HandoffView }>(`/api/assistant/handoff/${encodeURIComponent(id)}`),
   assistantProposeHandoff: (body: { reason?: string; name?: string; agentId?: string; model?: string; reasoningEffort?: string; cwd?: string } = {}) => json<{ handoff: HandoffView }>('/api/assistant/handoff', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   /** 网页调用不带 from：确认只能由用户本人做，服务端对带 from 的确认一律 403。 */

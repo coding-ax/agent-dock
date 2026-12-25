@@ -10,17 +10,20 @@ import {
   restoreHandoverBindings
 } from '../lark/handover-binding.js';
 import {
+  DEFAULT_ELDER_NAG_SNOOZE_TURNS,
   DEFAULT_LIFECYCLE_CONFIG,
+  MAX_ELDER_NAG_SNOOZE_TURNS,
   acknowledgeAll, advanceAge, applyLifecycleConfigPatch, assertTransition, buildHandoffPackage, buildMaintenancePrompt,
-  computeAgeScore, computeLevels, countRounds, countTotalTurns, decideLifecycleAction, emptyAlertState, extractFileRefs, formatReason, handoffOutcome,
-  handoffStateLabel, handoffVisibleText, isHandoffExecuting, isHandoffOpen, latestContextPercent, lifeStageFor, lifecycleMetricKeys, maintenanceVisibleText,
+  computeAgeScore, computeLevels, countOwnerTurns, countRounds, countTotalTurns, decideLifecycleAction, emptyAlertState, evaluateElderNag, extractFileRefs, formatReason, handoffOutcome,
+  handoffStateLabel, handoffVisibleText, isHandoffExecuting, isHandoffOpen, isOwnerInitiatedTurn, latestContextPercent, lifeStageFor, lifecycleMetricKeys, maintenanceVisibleText,
   normalizeAlertState, normalizeLifecycleConfig, overallLevel, planTransfers, reasonsFor, recoveryAction, renderHandoffBriefing, serializeLifecycleConfig,
   resolveHandoffSuccessorConfig, STAGE_POLICY, stageCatLabel, stageLabel, stageProgress,
-  type ArchiveBatch, type ArchiveSource, type CatRecord, type HandoffRecord, type HandoffStep, type HandoffStepRecord,
+  type ArchiveBatch, type ArchiveSource, type CatRecord, type ElderNagSnoozeRecord, type ElderNagState, type HandoffRecord, type HandoffStep, type HandoffStepRecord,
   type HandoffAgentOption, type HandoffSuccessorConfig, type HandoffTrigger, type LifecycleAlertState, type LifecycleConfig, type LifecycleConfigPatch, type LifecycleMetrics,
-  type MaintenanceRun, type MetricReason, type TransferRecord
+  type MaintenanceRun, type MetricReason, type OwnerTurnFilterOptions, type TransferRecord
 } from './lifecycle.js';
 import {
+  buildLifecycleElderNagResolvedCard,
   buildLifecycleHandoffResolvedCard,
   createLifecycleHandoffLarkCardId,
   formatLifecycleReasonForLocale,
@@ -89,6 +92,15 @@ export interface LifecycleLarkPort {
     source: LifecycleHandoffDecisionSource;
     actor?: string;
   }): Promise<void>;
+  sendElderNagCard?(input: {
+    cat: CatRecord;
+    metrics: LifecycleMetrics;
+    reasons: MetricReason[];
+    handoffId?: string;
+    cardId: string;
+    taskId: string;
+    windowTurns: number;
+  }): Promise<{ appId: string; chatId: string; messageId: string; cardId: string } | undefined>;
 }
 
 export interface LifecycleNotificationPort {
@@ -238,8 +250,10 @@ export class AssistantLifecycle {
   start() {
     if (this.unsubscribe) return;
     this.unsubscribe = this.runtime.onStatus(event => {
-      // 主会话一轮结束：轮次、事件、上下文都变了。丢掉缓存，年纪和阈值检测不用等缓存过期。
-      if (event.sessionId === this.host.mainSessionId() && !BUSY_STATES.has(event.state)) this.metricsCache = undefined;
+      // 主会话一轮开始或结束：已执行轮次、事件、上下文都可能变化，立即失效缓存让年纪与 10 轮免打扰实时准确。
+      if (event.sessionId === this.host.mainSessionId() && (event.state === 'starting' || !BUSY_STATES.has(event.state))) {
+        this.metricsCache = undefined;
+      }
       const run = this.store.activeMaintenanceRun();
       if (run && run.sessionId === event.sessionId && !BUSY_STATES.has(event.state)) void this.checkMaintenanceCompletion();
     });
@@ -444,9 +458,11 @@ export class AssistantLifecycle {
     ]);
     const mainOwners = this.mainOwnerSessionSet(cat);
     const notes = this.store.listTasks().filter(task => this.isMainOwnedWithSet(task.ownerSessionId, mainOwners));
+    const ownerTurnOpts = this.ownerTurnOptions(config);
     const metrics: LifecycleMetrics = {
       rounds: countRounds(tasks),
       totalTurns: countTotalTurns(tasks),
+      ownerTurns: countOwnerTurns(tasks, ownerTurnOpts),
       compactions,
       events,
       ...withContext(latestContextPercent([...recent].sort((left, right) => left.sequence - right.sequence))),
@@ -530,6 +546,72 @@ export class AssistantLifecycle {
     this.log.info(`已作废旧口径交接提议 ${open.id}`);
   }
 
+  private ownerTurnOptions(config: LifecycleConfig = this.getConfig()): OwnerTurnFilterOptions {
+    return {
+      countEmojiTurns: config.elderNagCountEmojiTurns ?? true,
+      countRegexTurns: config.elderNagCountRegexTurns ?? false
+    };
+  }
+
+  private computeElderNagState(
+    collected: CollectedMetrics | undefined,
+    config: LifecycleConfig,
+    open: HandoffRecord | undefined,
+    ownerTurnsOverride?: number
+  ): ElderNagState | null {
+    if (!collected) return null;
+    const snooze = this.store.getElderNagSnooze(collected.cat.id);
+    const reasons = reasonsFor(collected.metrics, config, [...lifecycleMetricKeys]);
+    return evaluateElderNag({
+      cat: collected.cat,
+      ownerTurns: ownerTurnsOverride ?? collected.metrics.ownerTurns ?? 0,
+      snooze,
+      openHandoff: open,
+      reasons,
+      defaultWindowTurns: DEFAULT_ELDER_NAG_SNOOZE_TURNS
+    });
+  }
+
+  /**
+   * 持久化设置当前老年主会话的「最近 N 轮主人消息不再提醒」窗口（默认 10 轮）。
+   * 仅按主人主动发起轮次计数，系统注入 / 定时任务 / 整理 / 交接等系统轮次不计入。
+   * 写入使用 SQLite 单调原子 CAS，多实例并发或重复点击幂等安全。
+   */
+  async snoozeElderNag(input: {
+    turns?: number;
+    source?: LifecycleHandoffDecisionSource;
+    actor?: string;
+  } = {}): Promise<{ snooze: ElderNagSnoozeRecord; elderNag: ElderNagState | null }> {
+    const mainId = this.host.mainSessionId();
+    if (!mainId) throw new RuntimeError('INVALID_ASSISTANT_INPUT', '还没有指定主会话', 400);
+    const cat = await this.ensureCat();
+    if (!cat) throw new RuntimeError('INVALID_ASSISTANT_INPUT', '主会话不存在', 400);
+    const turns = input.turns === undefined ? DEFAULT_ELDER_NAG_SNOOZE_TURNS : Math.round(input.turns);
+    if (!Number.isInteger(turns) || turns < 1 || turns > MAX_ELDER_NAG_SNOOZE_TURNS) {
+      throw new RuntimeError('INVALID_ASSISTANT_INPUT', `免打扰轮数必须是 1 到 ${MAX_ELDER_NAG_SNOOZE_TURNS} 的整数`, 400);
+    }
+    const config = this.getConfig();
+    const tasks = await this.runtime.getTasks(mainId);
+    const liveOwnerTurns = countOwnerTurns(tasks, this.ownerTurnOptions(config));
+    const snooze = this.store.setElderNagSnooze({
+      catId: cat.id,
+      baseOwnerTurn: liveOwnerTurns,
+      windowTurns: turns,
+      source: input.source ?? 'web',
+      ...(input.actor ? { actor: input.actor } : {})
+    });
+    this.metricsCache = undefined;
+    const collected = await this.collectMetrics(true);
+    const open = this.store.openHandoff();
+    const elderNag = this.computeElderNagState(collected, config, open, liveOwnerTurns);
+    return { snooze, elderNag };
+  }
+
+  /** 按 catId 查询血缘记录，供飞书卡片回调鉴权解析归属会话。 */
+  getCat(catId: string): CatRecord | undefined {
+    return this.store.getCat(catId);
+  }
+
   // ---------------------------------------------------------------- 视图
 
   async overview() {
@@ -539,6 +621,7 @@ export class AssistantLifecycle {
     const levels = collected ? computeLevels(collected.metrics, config) : undefined;
     const open = this.store.openHandoff();
     const predecessor = cat?.predecessorId ? this.store.getCat(cat.predecessorId) : undefined;
+    const elderNag = this.computeElderNagState(collected, config, open);
     return {
       cat: cat ? { ...cat, stageLabel: stageLabel[cat.lifeStage], ageScore: collected!.ageScore, stageProgress: stageProgress(cat.peakAgeScore) } : null,
       predecessor: predecessor ?? null,
@@ -549,6 +632,7 @@ export class AssistantLifecycle {
       config,
       alerts: this.readAlerts(),
       policy: cat ? STAGE_POLICY[cat.lifeStage] : null,
+      elderNag,
       handoff: open ? this.handoffView(open) : null,
       handoffs: this.store.listHandoffs(10).map(record => this.handoffSummary(record)),
       maintenance: this.runView(this.store.activeMaintenanceRun()),
@@ -575,6 +659,7 @@ export class AssistantLifecycle {
     const predecessor = cat?.predecessorId ? this.store.getCat(cat.predecessorId) : undefined;
     const config = this.getConfig();
     const levels = collected ? computeLevels(collected.metrics, config) : undefined;
+    const elderNag = this.computeElderNagState(collected, config, open);
     return {
       cat: cat ? {
         id: cat.id, familyId: cat.familyId, generation: cat.generation, name: cat.name, lifeStage: cat.lifeStage,
@@ -585,12 +670,14 @@ export class AssistantLifecycle {
       metrics: collected ? {
         rounds: collected.metrics.rounds,
         ...(collected.metrics.totalTurns !== undefined ? { totalTurns: collected.metrics.totalTurns } : {}),
+        ...(collected.metrics.ownerTurns !== undefined ? { ownerTurns: collected.metrics.ownerTurns } : {}),
         compactions: collected.metrics.compactions,
         ...(collected.metrics.contextPercent !== undefined ? { contextPercent: collected.metrics.contextPercent } : {}),
         ...(collected.metrics.totalTokens !== undefined ? { totalTokens: collected.metrics.totalTokens } : {}),
         uptimeDays: collected.metrics.uptimeDays
       } : null,
       reasons: collected ? reasonsFor(collected.metrics, config, [...lifecycleMetricKeys]) : [],
+      elderNag,
       handoff: open ? this.handoffSummary(open) : null,
       lastHandoff: latest && !isHandoffOpen(latest.state) ? this.handoffSummary(latest) : null,
       maintenance: active ? { id: active.id, trigger: active.trigger, createdAt: active.createdAt, reasons: active.reasons } : null,
@@ -1043,10 +1130,20 @@ export class AssistantLifecycle {
       }
     }
     const cat = options.cat ?? this.store.getCat(record.fromCatId);
+    const config = this.getConfig();
+    let elderSnoozed = false;
+    if (cat && cat.lifeStage === 'elder') {
+      const snooze = this.store.getElderNagSnooze(cat.id);
+      if (snooze) {
+        const tasks = await this.runtime.getTasks(record.fromSessionId).catch(() => []);
+        const liveOwnerTurns = countOwnerTurns(tasks, this.ownerTurnOptions(config));
+        elderSnoozed = liveOwnerTurns < snooze.baseOwnerTurn + snooze.windowTurns;
+      }
+    }
     let sentLarkChatId: string | undefined;
 
-    // 1) 飞书托管群 / 绑定飞书会话交互式退休交接卡片
-    if (this.larkPort) {
+    // 1) 飞书托管群 / 绑定飞书会话交互式退休交接卡片（10 轮主人消息免打扰期间静默，不继续推卡刷屏）
+    if (this.larkPort && !elderSnoozed) {
       const claim = this.store.claimHandoffReminder({ handoffId: record.id, channel: 'lark_card', stateKey: 'proposed' });
       if (claim.claimed) {
         const cardId = createLifecycleHandoffLarkCardId();
@@ -1145,8 +1242,75 @@ export class AssistantLifecycle {
   }
 
   /**
-   * 处理飞书 Schema 2.0 退休交接卡片回调（鉴权由上层路由 fail-closed 校验完成后再调用）：
-   * - 复用 confirmHandoff / cancelHandoff 同一套状态机；
+   * 飞书端「老年后每轮主人发起」跟进提醒卡片（因为 IM 无法阻塞发送，在飞书主人轮次结束后挂载交互卡片）：
+   * - 严格按 `isOwnerInitiatedTurn(origin, config)` 过滤，系统注入 / 定时任务 / 整理 / 交接 / 默认正则轮次绝不推卡；
+   * - 按 `priorOwnerTurns`（扣除当前 taskId 本身）判断 10 轮免打扰窗口，保证第 1..10 轮主人消息静默、第 11 轮精确恢复；
+   * - 通过 SQLite `UNIQUE(handoff_id, channel, state_key)` 对 `(elder-turn:catId:taskId, lark_card, elder_turn_nag)` 原子去重。
+   */
+  async notifyLarkElderTurn(input: { sessionId: string; taskId: string; origin?: string | null }): Promise<{ sent: boolean; reason?: string }> {
+    if (this.stopped || !this.larkPort?.sendElderNagCard) return { sent: false, reason: 'unavailable' };
+    const mainId = this.host.mainSessionId();
+    if (!mainId || input.sessionId !== mainId) return { sent: false, reason: 'not_main' };
+    const config = this.getConfig();
+    if (!isOwnerInitiatedTurn(input.origin, this.ownerTurnOptions(config))) {
+      return { sent: false, reason: 'non_owner_turn' };
+    }
+    if (this.notificationPort?.isHandoffReminderEnabled) {
+      try {
+        const enabled = await this.notificationPort.isHandoffReminderEnabled();
+        if (!enabled) return { sent: false, reason: 'disabled' };
+      } catch (error) {
+        this.log.warn(`读取退休交接提醒开关失败：${errorMessage(error)}`);
+      }
+    }
+    const collected = await this.collectMetrics(true);
+    if (!collected || collected.cat.lifeStage !== 'elder') return { sent: false, reason: 'not_elder' };
+    const open = this.store.openHandoff();
+    if (open && isHandoffExecuting(open.state)) return { sent: false, reason: 'handoff_executing' };
+    const tasks = await this.runtime.getTasks(mainId);
+    const priorOwnerTurns = countOwnerTurns(
+      tasks.filter(task => task.id !== input.taskId),
+      this.ownerTurnOptions(config)
+    );
+    const nag = this.computeElderNagState(collected, config, open, priorOwnerTurns);
+    if (!nag?.shouldPrompt) return { sent: false, reason: nag?.snoozed ? 'snoozed' : 'not_eligible' };
+
+    const reminderKey = `elder-turn:${collected.cat.id}:${input.taskId}`;
+    const claim = this.store.claimHandoffReminder({
+      handoffId: reminderKey,
+      channel: 'lark_card',
+      stateKey: 'elder_turn_nag'
+    });
+    if (!claim.claimed) return { sent: false, reason: 'duplicate' };
+
+    const cardId = createLifecycleHandoffLarkCardId();
+    try {
+      const sent = await this.larkPort.sendElderNagCard({
+        cat: collected.cat,
+        metrics: collected.metrics,
+        reasons: nag.reasons,
+        ...(open?.state === 'proposed' ? { handoffId: open.id } : {}),
+        cardId,
+        taskId: input.taskId,
+        windowTurns: nag.windowTurns
+      });
+      if (sent) {
+        this.store.markHandoffReminderSent(reminderKey, 'lark_card', 'elder_turn_nag', sent);
+        return { sent: true };
+      }
+      this.store.markHandoffReminderSent(reminderKey, 'lark_card', 'elder_turn_nag', {});
+      return { sent: false, reason: 'unbound' };
+    } catch (error) {
+      const msg = errorMessage(error);
+      this.store.markHandoffReminderFailed(reminderKey, 'lark_card', 'elder_turn_nag', msg);
+      this.log.warn(`发送飞书老年每轮交接提醒卡片失败（${input.taskId}）：${msg}`);
+      return { sent: false, reason: 'error' };
+    }
+  }
+
+  /**
+   * 处理飞书 Schema 2.0 退休交接卡片与老年每轮提醒卡片回调（鉴权由上层路由 fail-closed 校验完成后再调用）：
+   * - 支持 confirm（立即交接）、cancel（再陪一阵）、skip（这次跳过，不写 lastDismissedAt）、snooze_10（10 轮主人消息免打扰）；
    * - 同步返回 Toast 与锁定态 Schema 2.0 卡片，并调度回调后的异步 PATCH 兜底。
    */
   async handleLarkCardAction(input: {
@@ -1159,19 +1323,26 @@ export class AssistantLifecycle {
     if (!parsed) return undefined;
     const locale = getActiveServerLocale();
     const actor = input.operatorName?.trim() || input.operatorOpenId?.trim() || undefined;
-    const existing = this.store.getHandoff(parsed.handoffId);
-    if (!existing) {
+    const existing = parsed.handoffId ? this.store.getHandoff(parsed.handoffId) : undefined;
+    if (parsed.handoffId && !existing) {
       return { type: 'warning', content: `交接记录不存在：${parsed.handoffId}` };
     }
-    const cat = this.store.getCat(existing.fromCatId);
+    const targetCat = existing
+      ? this.store.getCat(existing.fromCatId)
+      : (parsed.catId ? this.store.getCat(parsed.catId) : undefined);
+    const mainId = this.host.mainSessionId();
+    const activeCat = mainId ? this.store.findCatBySession(mainId, ['active']) : undefined;
+    const sessionIdForCard = existing?.fromSessionId ?? targetCat?.sessionId ?? mainId ?? '';
+    const reasonsForCard = existing?.reasons ?? [];
 
-    const buildLocked = (record: HandoffRecord, source: LifecycleHandoffDecisionSource, actorName?: string) => {
+    const buildLockedHandoff = (record: HandoffRecord, source: LifecycleHandoffDecisionSource, actorName?: string) => {
       const badge = buildInteractionSourceLarkBadge(source === 'lark' ? 'lark' : source === 'web' ? 'web' : 'auto', locale);
+      const fromCat = this.store.getCat(record.fromCatId) ?? targetCat;
       return ensureLarkCardUpdateMulti(
         withLarkCardSourceBadge(
           buildLifecycleHandoffResolvedCard({
             handoff: record,
-            cat,
+            cat: fromCat,
             toCat: record.toCatId ? this.store.getCat(record.toCatId) : undefined,
             source,
             ...(actorName ? { actor: actorName } : {}),
@@ -1185,9 +1356,58 @@ export class AssistantLifecycle {
       );
     };
 
-    if (existing.state !== 'proposed') {
+    const buildLockedNag = (outcome: 'skipped' | 'snoozed', windowTurns = DEFAULT_ELDER_NAG_SNOOZE_TURNS) => {
+      const badge = buildInteractionSourceLarkBadge('lark', locale);
+      return ensureLarkCardUpdateMulti(
+        withLarkCardSourceBadge(
+          buildLifecycleElderNagResolvedCard({
+            outcome,
+            sessionId: sessionIdForCard,
+            windowTurns,
+            source: 'lark',
+            ...(actor ? { actor } : {}),
+            reasons: reasonsForCard,
+            sourceBadge: badge,
+            ...(input.operatorOpenId ? { mentionOpenId: input.operatorOpenId } : {}),
+            ...(input.webBaseUrl ? { webBaseUrl: input.webBaseUrl } : {}),
+            locale
+          }),
+          badge
+        )
+      );
+    };
+
+    if (parsed.decision === 'skip') {
+      // 「这次跳过」绝不写 lastDismissedAt，也不取消已有交接提议，只锁定本轮卡片，下轮主人消息照常提醒。
+      return {
+        type: 'info',
+        content: tShared(locale, 'lark.handoff.toast.skipped'),
+        card: buildLockedNag('skipped')
+      };
+    }
+
+    if (parsed.decision === 'snooze_10') {
+      if (!activeCat || (targetCat && targetCat.id !== activeCat.id)) {
+        return {
+          type: 'warning',
+          content: tShared(locale, 'lark.handoff.toast.catStale')
+        };
+      }
+      const { snooze } = await this.snoozeElderNag({
+        turns: DEFAULT_ELDER_NAG_SNOOZE_TURNS,
+        source: 'lark',
+        ...(actor ? { actor } : {})
+      });
+      return {
+        type: 'info',
+        content: tShared(locale, 'lark.handoff.toast.snoozed', { turns: snooze.windowTurns }),
+        card: buildLockedNag('snoozed', snooze.windowTurns)
+      };
+    }
+
+    if (existing && existing.state !== 'proposed') {
       const savedActor = this.handoffActors.get(existing.id);
-      const locked = buildLocked(existing, savedActor?.source ?? 'web', savedActor?.actor);
+      const locked = buildLockedHandoff(existing, savedActor?.source ?? 'web', savedActor?.actor);
       this.syncLarkHandoffCard(existing, { source: savedActor?.source ?? 'web', actor: savedActor?.actor, defer: true });
       return {
         type: 'info',
@@ -1200,16 +1420,41 @@ export class AssistantLifecycle {
 
     try {
       if (parsed.decision === 'confirm') {
-        await this.confirmHandoff(existing.id, {
+        if (!existing && (!activeCat || (targetCat && targetCat.id !== activeCat.id))) {
+          return {
+            type: 'warning',
+            content: tShared(locale, 'lark.handoff.toast.catStale')
+          };
+        }
+        const handoffToConfirm = existing ?? await this.proposeHandoff({ trigger: 'user' });
+        if (handoffToConfirm.state !== 'proposed') {
+          const savedActor = this.handoffActors.get(handoffToConfirm.id);
+          return {
+            type: 'info',
+            content: tShared(locale, 'lark.handoff.toast.alreadyHandled', {
+              status: handoffStateLabel[handoffToConfirm.state] ?? handoffToConfirm.state
+            }),
+            card: buildLockedHandoff(handoffToConfirm, savedActor?.source ?? 'web', savedActor?.actor)
+          };
+        }
+        await this.confirmHandoff(handoffToConfirm.id, {
           source: 'lark',
           ...(actor ? { actor } : {}),
           deferLarkCardSync: true
         });
-        const latest = this.store.getHandoff(existing.id)!;
+        const latest = this.store.getHandoff(handoffToConfirm.id)!;
         return {
           type: 'success',
           content: tShared(locale, 'lark.handoff.toast.confirmed'),
-          card: buildLocked(latest, 'lark', actor)
+          card: buildLockedHandoff(latest, 'lark', actor)
+        };
+      }
+
+      if (!existing) {
+        return {
+          type: 'info',
+          content: tShared(locale, 'lark.handoff.toast.skipped'),
+          card: buildLockedNag('skipped')
         };
       }
       this.cancelHandoff(existing.id, {
@@ -1221,7 +1466,7 @@ export class AssistantLifecycle {
       return {
         type: 'info',
         content: tShared(locale, 'lark.handoff.toast.cancelled'),
-        card: buildLocked(latest, 'lark', actor)
+        card: buildLockedHandoff(latest, 'lark', actor)
       };
     } catch (error) {
       if (error instanceof RuntimeError && error.code === 'MAIN_BUSY') {

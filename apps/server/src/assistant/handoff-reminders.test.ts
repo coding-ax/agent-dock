@@ -9,9 +9,13 @@ import { AssistantService } from './service.js';
 import {
   computeAgeScore,
   computeLevels,
+  countOwnerTurns,
   countRounds,
   countTotalTurns,
+  DEFAULT_ELDER_NAG_SNOOZE_TURNS,
   DEFAULT_LIFECYCLE_CONFIG,
+  evaluateElderNag,
+  isOwnerInitiatedTurn,
   normalizeLifecycleConfig,
   parseThresholdAssignments,
   STAGE_POLICY,
@@ -19,10 +23,14 @@ import {
 } from './lifecycle.js';
 import {
   authorizeLifecycleHandoffCardOperator,
+  buildLifecycleElderNagCard,
+  buildLifecycleElderNagResolvedCard,
   buildLifecycleHandoffConfirmCard,
   buildLifecycleHandoffResolvedCard,
-  LARK_LIFECYCLE_HANDOFF_ACTION
+  LARK_LIFECYCLE_HANDOFF_ACTION,
+  parseLifecycleHandoffCardAction
 } from './handoff-lark-card.js';
+import { registerLifecycleRoutes } from './lifecycle-routes.js';
 import { NotificationService } from '../notifications/service.js';
 import { larkBotsConfigKey, saveLarkConfig, type StoredLarkConfig } from '../lark/config.js';
 import { larkHandoverChannel } from '../lark/handover-binding.js';
@@ -68,6 +76,7 @@ function createMockRuntime(repos: RepositoryBundle) {
       updatedAt: stamp
     };
     await repos.tasks.save(task);
+    for (const listener of statusListeners) listener({ sessionId, state: 'idle' });
     return task;
   });
   const archive = vi.fn(async (sessionId: string) => {
@@ -301,6 +310,7 @@ describe('Issue #194: cumulative usage & system-turn thresholds, multi-channel r
     const assistant2 = createAssistant();
     cleanupFns.push(() => assistant2.close());
     await assistant2.initialize();
+    assistant2.start();
     await assistant2.lifecycle.scan(baseTime + 90_000);
     await assistant2.lifecycle.settle();
     expect(sentCards).toHaveLength(1);
@@ -721,6 +731,396 @@ describe('Issue #194: cumulative usage & system-turn thresholds, multi-channel r
     }));
     expect(zhConfirmJson).toContain('再次提醒');
     expect(zhConfirmJson).toContain('立即交接');
+    expect(zhConfirmJson).toContain('这次跳过');
+    expect(zhConfirmJson).toContain('最近 10 轮不再提醒');
+    expect(zhConfirmJson).toContain('不会丢失记忆');
     expect(zhConfirmJson).toContain('4507.0m');
+
+    // Elder per-turn card + resolved (skipped/snoozed) bilingual check & zero CJK in en-US
+    const enElderCard = buildLifecycleElderNagCard({
+      cat: { id: 'acat_1', sessionId: 'ses_main', name: 'Milo', generation: 2, lifeStage: 'elder', peakAgeScore: 0.92 },
+      metrics: sampleHandoff.metrics,
+      reasons: sampleHandoff.reasons,
+      cardId: 'hcard_elder_en',
+      webBaseUrl: 'http://127.0.0.1:4310',
+      locale: 'en-US'
+    });
+    const enElderJson = JSON.stringify(enElderCard);
+    expect(enElderJson).toContain('Hand Over Now');
+    expect(enElderJson).toContain('Skip This Turn');
+    expect(enElderJson).toContain('Snooze 10 Owner Turns');
+    expect(enElderJson).toContain('No memory lost');
+    expect(CJK_RE.test(enElderJson)).toBe(false);
+
+    const enSnoozedJson = JSON.stringify(buildLifecycleElderNagResolvedCard({
+      outcome: 'snoozed',
+      sessionId: 'ses_main',
+      windowTurns: 10,
+      source: 'lark',
+      actor: 'Alice',
+      reasons: sampleHandoff.reasons,
+      webBaseUrl: 'http://127.0.0.1:4310',
+      locale: 'en-US'
+    }));
+    expect(enSnoozedJson).toContain('Snoozed for 10 Owner Turns');
+    expect(CJK_RE.test(enSnoozedJson)).toBe(false);
+  });
+
+  it('classifies owner-initiated vs system/automatic turns accurately with configurable emoji & regex options', () => {
+    // Owner-initiated turns
+    expect(isOwnerInitiatedTurn(undefined)).toBe(true);
+    expect(isOwnerInitiatedTurn(null)).toBe(true);
+    expect(isOwnerInitiatedTurn('')).toBe(true);
+    expect(isOwnerInitiatedTurn('web')).toBe(true);
+    expect(isOwnerInitiatedTurn('cli')).toBe(true);
+    expect(isOwnerInitiatedTurn('api')).toBe(true);
+    expect(isOwnerInitiatedTurn('lark')).toBe(true);
+    expect(isOwnerInitiatedTurn('feishu')).toBe(true);
+    expect(isOwnerInitiatedTurn('explicit')).toBe(true);
+    expect(isOwnerInitiatedTurn('board-mention')).toBe(true);
+    expect(isOwnerInitiatedTurn('lark-avatar')).toBe(true);
+    expect(isOwnerInitiatedTurn('lark-avatar:wake_01')).toBe(true);
+
+    // Pure system / automatic turns excluded
+    for (const origin of [
+      'injected',
+      'schedule',
+      'maintenance',
+      'handoff',
+      'assistant_reply',
+      'assistant_reply:cat',
+      'assistant_answer',
+      'assistant_answer:cat',
+      'assistant-supervision',
+      'recovery',
+      'system',
+      'webhook',
+      'sources-router',
+      'watch',
+      'ask_user_question_answer',
+      'confirm_action_interaction',
+      'output_plugin_interaction:confirm_action',
+      'output-plugin:custom',
+      'unknown_future_system_origin'
+    ]) {
+      expect(isOwnerInitiatedTurn(origin), `Expected ${origin} to be excluded`).toBe(false);
+    }
+
+    // Default & configurable emoji / regex origins
+    expect(isOwnerInitiatedTurn('emoji')).toBe(true);
+    expect(isOwnerInitiatedTurn('emoji', { countEmojiTurns: false })).toBe(false);
+    expect(isOwnerInitiatedTurn('regex')).toBe(false);
+    expect(isOwnerInitiatedTurn('regex', { countRegexTurns: true })).toBe(true);
+
+    const mixedTasks = [
+      { status: 'completed', origin: undefined, createdAt: '2026-12-20T00:00:00Z', prompt: 'web 1' },
+      { status: 'completed', origin: 'explicit', createdAt: '2026-12-20T00:01:00Z', prompt: 'lark @' },
+      { status: 'completed', origin: 'lark-avatar:wake_1', createdAt: '2026-12-20T00:02:00Z', prompt: 'avatar wake' },
+      { status: 'completed', origin: 'emoji', createdAt: '2026-12-20T00:03:00Z', prompt: 'reaction' },
+      { status: 'completed', origin: 'regex', createdAt: '2026-12-20T00:04:00Z', prompt: 'regex auto' },
+      { status: 'completed', origin: 'injected', createdAt: '2026-12-20T00:05:00Z', prompt: 'supervision' },
+      { status: 'completed', origin: 'schedule', createdAt: '2026-12-20T00:06:00Z', prompt: 'cron' },
+      { status: 'completed', origin: 'maintenance', createdAt: '2026-12-20T00:07:00Z', prompt: 'tidy' },
+      { status: 'completed', origin: 'handoff', createdAt: '2026-12-20T00:08:00Z', prompt: 'briefing' },
+      { status: 'completed', origin: 'assistant_reply', createdAt: '2026-12-20T00:09:00Z', prompt: 'rework' },
+      { status: 'queued', origin: undefined, createdAt: '2026-12-20T00:10:00Z', prompt: 'not executed yet' },
+      { status: 'cancelled', origin: undefined, createdAt: '2026-12-20T00:11:00Z', prompt: 'cancelled' }
+    ];
+    expect(countOwnerTurns(mixedTasks)).toBe(4);
+    expect(countOwnerTurns(mixedTasks, { countEmojiTurns: false, countRegexTurns: true })).toBe(4);
+    expect(countOwnerTurns(mixedTasks, { countEmojiTurns: false, countRegexTurns: false })).toBe(3);
+
+    // Pure system tasks yield 0 owner turns
+    const pureSystemTasks = mixedTasks.filter(t => ['injected', 'schedule', 'maintenance', 'handoff', 'assistant_reply', 'regex'].includes(t.origin ?? ''));
+    expect(countOwnerTurns(pureSystemTasks)).toBe(0);
+
+    // Non-elder stage never prompts
+    const adultNag = evaluateElderNag({
+      cat: { id: 'acat_adult', lifeStage: 'adult', peakAgeScore: 0.3 },
+      ownerTurns: 50,
+      reasons: []
+    });
+    expect(adultNag.active).toBe(false);
+    expect(adultNag.shouldPrompt).toBe(false);
+  });
+
+  it('enforces exact 10-owner-turn snooze window (system turns excluded, 11th owner turn resumes), persists across restart, and isolates per cat after handover', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdock-elder-nag-'));
+    cleanupFns.push(() => rmSync(dir, { recursive: true, force: true }));
+    const mainDbPath = join(dir, 'main.db');
+    const assistantDbPath = join(dir, 'assistant.db');
+
+    const repos = createRepositories(mainDbPath);
+    cleanupFns.push(() => repos.close());
+    const runtime = createMockRuntime(repos);
+
+    const assistant1 = new AssistantService({
+      databaseUrl: assistantDbPath,
+      runtime: runtime as never,
+      repos
+    });
+    await assistant1.initialize();
+    assistant1.start();
+    const main = await assistant1.createMainSession({ agentId: 'codex', cwd: '/tmp', name: '雪球' });
+
+    // 1) Non-elder session: shouldPrompt is false
+    expect((await assistant1.lifecycle.light()).elderNag?.shouldPrompt).toBe(false);
+
+    // 2) Push cat into elder stage via totalTokens threshold (1000m)
+    await repos.usage.save({
+      id: makeId('tu'),
+      sessionId: main.id,
+      agentId: 'codex',
+      cwd: '/tmp',
+      inputTokens: 1_200_000_000,
+      outputTokens: 100_000_000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 1_300_000_000,
+      source: 'acp',
+      createdAt: now()
+    });
+    // Seed 5 initial owner turns
+    for (let i = 0; i < 5; i++) {
+      await runtime.dispatch(main.id, `owner init ${i}`, 'queue');
+    }
+    const elderOverview = await assistant1.lifecycle.overview();
+    expect(elderOverview.cat?.lifeStage).toBe('elder');
+    expect(elderOverview.elderNag).toMatchObject({
+      active: true,
+      shouldPrompt: true,
+      snoozed: false,
+      remainingSnoozeTurns: 0,
+      ownerTurns: 5,
+      windowTurns: DEFAULT_ELDER_NAG_SNOOZE_TURNS
+    });
+
+    // 3) User checks "最近 10 轮主人消息不再提醒" right before sending owner turn #6 (baseOwnerTurn = 5)
+    const snoozed = await assistant1.lifecycle.snoozeElderNag({ turns: 10, source: 'web' });
+    expect(snoozed.snooze.baseOwnerTurn).toBe(5);
+    expect(snoozed.snooze.windowTurns).toBe(10);
+    expect(snoozed.elderNag).toMatchObject({
+      shouldPrompt: false,
+      snoozed: true,
+      remainingSnoozeTurns: 10
+    });
+
+    // Send turn #1 of 10 (the skipped turn) through turn #5 of 10
+    for (let i = 1; i <= 5; i++) {
+      await runtime.dispatch(main.id, `owner silent ${i}`, 'queue', undefined, undefined, i % 2 === 0 ? 'explicit' : undefined);
+    }
+    // Interleave 20 system/automated turns (injected, schedule, maintenance, handoff, assistant_reply, regex) -> MUST NOT consume budget!
+    for (const origin of ['injected', 'schedule', 'maintenance', 'handoff', 'assistant_reply', 'regex', 'schedule', 'injected']) {
+      await runtime.dispatch(main.id, `sys ${origin}`, 'queue', undefined, undefined, origin);
+    }
+    const midLight = await assistant1.lifecycle.light();
+    expect(midLight.elderNag).toMatchObject({
+      shouldPrompt: false,
+      snoozed: true,
+      remainingSnoozeTurns: 5,
+      ownerTurns: 10
+    });
+
+    // 4) Restart AssistantService on the SAME SQLite database -> remaining snooze turns MUST survive restart!
+    assistant1.close();
+    const assistant2 = new AssistantService({
+      databaseUrl: assistantDbPath,
+      runtime: runtime as never,
+      repos
+    });
+    cleanupFns.push(() => assistant2.close());
+    await assistant2.initialize();
+    assistant2.start();
+
+    const afterRestart = await assistant2.lifecycle.overview();
+    expect(afterRestart.elderNag).toMatchObject({
+      shouldPrompt: false,
+      snoozed: true,
+      remainingSnoozeTurns: 5,
+      ownerTurns: 10
+    });
+
+    // Send owner turns #6..#9 of 10 -> still silent before #10!
+    for (let i = 6; i <= 9; i++) {
+      await runtime.dispatch(main.id, `owner silent ${i}`, 'queue', undefined, undefined, i === 8 ? 'emoji' : 'lark-avatar:wake_9');
+      const state = (await assistant2.lifecycle.light()).elderNag!;
+      expect(state.snoozed).toBe(true);
+      expect(state.shouldPrompt).toBe(false);
+      expect(state.remainingSnoozeTurns).toBe(10 - i);
+    }
+
+    // Send owner turn #10 of 10 -> after turn #10 executes, ownerTurns = 15 = base(5) + 10 -> BEFORE turn #11 shouldPrompt RESTORES!
+    await runtime.dispatch(main.id, 'owner silent 10', 'queue');
+    const beforeTurn11 = (await assistant2.lifecycle.overview()).elderNag!;
+    expect(beforeTurn11).toMatchObject({
+      active: true,
+      shouldPrompt: true,
+      snoozed: false,
+      remainingSnoozeTurns: 0,
+      ownerTurns: 15
+    });
+
+    // 5) Re-snooze and then perform full handover -> Gen 2 cat is isolated & fresh (not elder, not snoozed)
+    await assistant2.lifecycle.snoozeElderNag({ turns: 10, source: 'web' });
+    const prop = await assistant2.lifecycle.proposeHandoff({ trigger: 'user' });
+    await assistant2.lifecycle.confirmHandoff(prop.id);
+    await assistant2.lifecycle.settle();
+
+    const gen2 = await assistant2.lifecycle.overview();
+    expect(gen2.cat?.generation).toBe(2);
+    expect(gen2.cat?.lifeStage).toBe('kitten');
+    expect(gen2.elderNag).toMatchObject({
+      active: false,
+      shouldPrompt: false,
+      snoozed: false,
+      remainingSnoozeTurns: 0
+    });
+  });
+
+  it('handles Lark elder per-turn nag, skip (without touching lastDismissedAt), 10-turn snooze suppression across Web & Lark, concurrent idempotency, and API auth', async () => {
+    const repos = createRepositories(':memory:');
+    cleanupFns.push(() => repos.close());
+    const runtime = createMockRuntime(repos);
+    const assistant = new AssistantService({
+      databaseUrl: ':memory:',
+      runtime: runtime as never,
+      repos
+    });
+    cleanupFns.push(() => assistant.close());
+    await assistant.initialize();
+    const main = await assistant.createMainSession({ agentId: 'codex', cwd: '/tmp', name: '麻薯' });
+
+    const sentHandoffCards: any[] = [];
+    const sentElderCards: any[] = [];
+    assistant.lifecycle.setLarkPort({
+      sendHandoffCard: vi.fn(async input => {
+        sentHandoffCards.push(input);
+        return { appId: 'cli_a', chatId: 'oc_1', messageId: `om_h_${sentHandoffCards.length}`, cardId: input.cardId };
+      }),
+      updateHandoffCard: vi.fn(async () => undefined),
+      sendElderNagCard: vi.fn(async input => {
+        sentElderCards.push(input);
+        return { appId: 'cli_a', chatId: 'oc_1', messageId: `om_e_${sentElderCards.length}`, cardId: input.cardId };
+      })
+    });
+
+    // Push into elder stage
+    await repos.usage.save({
+      id: makeId('tu'),
+      sessionId: main.id,
+      agentId: 'codex',
+      cwd: '/tmp',
+      inputTokens: 1_100_000_000,
+      outputTokens: 50_000_000,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      thoughtTokens: 0,
+      totalTokens: 1_150_000_000,
+      source: 'acp',
+      createdAt: now()
+    });
+    const cat = (await assistant.lifecycle.overview()).cat!;
+    expect(cat.lifeStage).toBe('elder');
+
+    // 1) System / schedule / regex turns NEVER trigger Lark elder nag card
+    for (const origin of ['injected', 'schedule', 'maintenance', 'handoff', 'regex']) {
+      const task = await runtime.dispatch(main.id, `sys ${origin}`, 'queue', undefined, undefined, origin);
+      const res = await assistant.lifecycle.notifyLarkElderTurn({ sessionId: main.id, taskId: task.id, origin });
+      expect(res).toEqual({ sent: false, reason: 'non_owner_turn' });
+    }
+    expect(sentElderCards).toHaveLength(0);
+
+    // 2) Owner turn triggers Lark elder nag card once (duplicate taskId call is idempotent!)
+    const ownerTurn1 = await runtime.dispatch(main.id, 'owner lark msg 1', 'queue', undefined, undefined, 'explicit');
+    expect(await assistant.lifecycle.notifyLarkElderTurn({ sessionId: main.id, taskId: ownerTurn1.id, origin: 'explicit' })).toEqual({ sent: true });
+    expect(await assistant.lifecycle.notifyLarkElderTurn({ sessionId: main.id, taskId: ownerTurn1.id, origin: 'explicit' })).toEqual({ sent: false, reason: 'duplicate' });
+    expect(sentElderCards).toHaveLength(1);
+
+    // 3) Create open proposed handoff -> Lark "skip" does NOT cancel handoff or write lastDismissedAt!
+    const proposal = await assistant.lifecycle.proposeHandoff({ trigger: 'threshold' });
+    await assistant.lifecycle.settle();
+    expect(sentHandoffCards).toHaveLength(1);
+
+    const skipRes = await assistant.lifecycle.handleLarkCardAction({
+      value: { action: LARK_LIFECYCLE_HANDOFF_ACTION, handoff_id: proposal.id, cat_id: cat.id, decision: 'skip' },
+      operatorOpenId: 'ou_owner',
+      operatorName: 'Owner'
+    });
+    expect(skipRes?.type).toBe('info');
+    expect(skipRes?.card).toBeTruthy();
+    expect(assistant.lifecycle.getHandoff(proposal.id).state).toBe('proposed');
+    expect((await assistant.lifecycle.overview()).alerts.lastDismissedAt).toBeUndefined();
+
+    // 4) Concurrent/repeat "snooze_10" callbacks on Lark are idempotent & monotonic
+    const [sn1, sn2] = await Promise.all([
+      assistant.lifecycle.handleLarkCardAction({
+        value: { action: LARK_LIFECYCLE_HANDOFF_ACTION, cat_id: cat.id, decision: 'snooze_10' },
+        operatorOpenId: 'ou_owner',
+        operatorName: 'Owner'
+      }),
+      assistant.lifecycle.handleLarkCardAction({
+        value: { action: LARK_LIFECYCLE_HANDOFF_ACTION, cat_id: cat.id, decision: 'snooze_10' },
+        operatorOpenId: 'ou_owner',
+        operatorName: 'Owner'
+      })
+    ]);
+    expect(sn1?.type).toBe('info');
+    expect(sn2?.type).toBe('info');
+    expect(JSON.stringify(sn1?.card)).toContain('免打扰');
+
+    // Web AND Lark both see snoozed=true, remaining=10
+    expect((await assistant.lifecycle.light()).elderNag).toMatchObject({
+      snoozed: true,
+      shouldPrompt: false,
+      remainingSnoozeTurns: 10
+    });
+
+    // Next 10 owner turns in Lark stay COMPLETELY SILENT (no elder cards sent!), 11th resumes!
+    for (let i = 1; i <= 10; i++) {
+      const t = await runtime.dispatch(main.id, `snoozed lark ${i}`, 'queue', undefined, undefined, 'explicit');
+      const res = await assistant.lifecycle.notifyLarkElderTurn({ sessionId: main.id, taskId: t.id, origin: 'explicit' });
+      expect(res, `Turn ${i} of 10 should stay snoozed`).toEqual({ sent: false, reason: 'snoozed' });
+    }
+    expect(sentElderCards).toHaveLength(1);
+
+    // 11th owner turn restores Lark elder nag card!
+    const ownerTurn11 = await runtime.dispatch(main.id, 'lark turn 11 resumes', 'queue', undefined, undefined, 'explicit');
+    expect(await assistant.lifecycle.notifyLarkElderTurn({ sessionId: main.id, taskId: ownerTurn11.id, origin: 'explicit' })).toEqual({ sent: true });
+    expect(sentElderCards).toHaveLength(2);
+
+    // 5) Route auth: POST /api/assistant/lifecycle/nag/snooze rejects agent calls (`from`) with 403 and accepts user calls
+    const app = Fastify();
+    cleanupFns.push(() => app.close());
+    registerLifecycleRoutes(app, assistant);
+
+    const agentRes = await app.inject({
+      method: 'POST',
+      url: '/api/assistant/lifecycle/nag/snooze',
+      payload: { turns: 10, from: main.id }
+    });
+    expect(agentRes.statusCode).toBe(403);
+
+    const userRes = await app.inject({
+      method: 'POST',
+      url: '/api/assistant/lifecycle/nag/snooze',
+      payload: { turns: 10 }
+    });
+    expect(userRes.statusCode).toBe(200);
+    expect(userRes.json().elderNag).toMatchObject({ snoozed: true, remainingSnoozeTurns: 10, shouldPrompt: false });
+
+    // Also verify parseLifecycleHandoffCardAction parses standalone cat_id cards with skip/snooze_10/confirm
+    expect(parseLifecycleHandoffCardAction({
+      action: LARK_LIFECYCLE_HANDOFF_ACTION,
+      cat_id: cat.id,
+      decision: 'snooze_10'
+    })).toEqual({ catId: cat.id, decision: 'snooze_10' });
+
+    // Proactive Lark proposal reminder is ALSO suppressed while snoozed!
+    assistant.lifecycle.cancelHandoff(proposal.id);
+    const secondProposal = await assistant.lifecycle.proposeHandoff({ trigger: 'threshold' });
+    await assistant.lifecycle.settle();
+    expect(secondProposal.state).toBe('proposed');
+    expect(sentHandoffCards).toHaveLength(1); // still 1, suppressed while snoozed!
   });
 });

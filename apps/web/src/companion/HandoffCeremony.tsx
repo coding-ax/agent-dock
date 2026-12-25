@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Checkbox } from 'antd';
 import { ArrowRight, ChevronDown, CircleAlert, CircleCheck, Dices, Eye, LoaderCircle, PawPrint, RefreshCw, RotateCcw, Send, X } from 'lucide-react';
 import { formatModelDisplayId } from '@agent-dock/agent-dock-shared';
 import { api, type Agent, type AgentModel, type AssistantState, type HandoffSuccessorConfig, type HandoffView, type LifecycleReason, type Session } from '../api';
@@ -30,10 +31,10 @@ const NOTE_COLORS = ['#fde68a', '#bfdbfe', '#fecaca'];
 export function HandoffCeremony() {
   const ceremony = useCompanionStore(store => store.ceremony);
   if (!ceremony) return null;
-  return <CeremonyDialog key={ceremony.nonce} initialId={ceremony.handoffId}/>;
+  return <CeremonyDialog key={ceremony.nonce} initialId={ceremony.handoffId} onSkipTurn={ceremony.onSkipTurn}/>;
 }
 
-function CeremonyDialog({ initialId }: { initialId?: string }) {
+function CeremonyDialog({ initialId, onSkipTurn }: { initialId?: string; onSkipTurn?: () => void }) {
   const L = useBi();
   const qc = useQueryClient();
   const info = useCompanion();
@@ -49,6 +50,7 @@ function CeremonyDialog({ initialId }: { initialId?: string }) {
   const [customized, setCustomized] = useState(false);
   const [error, setError] = useState<string>();
   const [syncNotice, setSyncNotice] = useState<{ ok: boolean; message: string }>();
+  const [snooze10, setSnooze10] = useState(false);
   const overview = useLifecycleOverview();
   const detail = useQuery({
     queryKey: ['assistant-handoff', handoffId],
@@ -155,6 +157,27 @@ function CeremonyDialog({ initialId }: { initialId?: string }) {
     onSuccess: view => { refresh(view.handoff); close(); },
     onError: value => setError(errorText(value))
   });
+  const skipThisTurn = useMutation({
+    mutationFn: async () => {
+      if (!snooze10) return undefined;
+      const result = await api.assistantSnoozeElderNag({ turns: 10 });
+      if (result.elderNag) {
+        qc.setQueryData<AssistantState>(['assistant-state'], current => current?.lifecycle ? {
+          ...current,
+          lifecycle: { ...current.lifecycle, elderNag: result.elderNag }
+        } : current);
+      }
+      void qc.invalidateQueries({ queryKey: ['assistant-state'] });
+      void qc.invalidateQueries({ queryKey: ['assistant-lifecycle'] });
+      return result;
+    },
+    onSuccess: () => {
+      setError(undefined);
+      close();
+      onSkipTurn?.();
+    },
+    onError: value => setError(errorText(value))
+  });
   const resend = useMutation({
     mutationFn: () => api.assistantResendHandoff(handoff!.id),
     onSuccess: view => refresh(view.handoff),
@@ -220,11 +243,41 @@ function CeremonyDialog({ initialId }: { initialId?: string }) {
           {syncNotice.ok ? <CircleCheck size={14} className="mt-0.5 shrink-0"/> : <CircleAlert size={14} className="mt-0.5 shrink-0"/>}{syncNotice.message}
         </div>}
       </div>
+      {phase === 'invite' && onSkipTurn && (
+        <div className="shrink-0 border-t border-zinc-100 bg-zinc-50/60 px-4 py-2.5">
+          <Checkbox
+            checked={snooze10}
+            disabled={skipThisTurn.isPending || start.isPending}
+            onChange={event => setSnooze10(event.target.checked)}
+            className="ui-elder-snooze-check"
+            data-testid="ceremony-snooze-10-checkbox"
+          >
+            <span className="text-[12px] text-zinc-700">
+              {L(
+                '最近 10 轮主人消息不再提醒（含本轮，系统与定时任务不计入，第 11 轮恢复）',
+                "Don't remind for the next 10 owner messages (includes this turn; system & scheduled turns excluded; resumes on turn 11)"
+              )}
+            </span>
+          </Checkbox>
+        </div>
+      )}
       <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-zinc-100 px-4 py-3">
         {phase === 'invite' && <>
-          {handoff?.state === 'proposed' && <button type="button" disabled={decline.isPending || start.isPending} onClick={() => decline.mutate()} className="h-9 rounded-lg px-3 text-[13px] text-zinc-600 hover:bg-zinc-100 disabled:opacity-40">{L("再陪我一阵", "Stay a bit longer")}</button>}
-          <button type="button" onClick={close} className="h-9 rounded-lg px-3 text-[13px] text-zinc-500 hover:bg-zinc-100">{L("以后再说", "Later")}</button>
-          <button type="button" disabled={start.isPending || !info.adopted} onClick={() => start.mutate()} className="ml-auto inline-flex h-9 items-center gap-1.5 rounded-full bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-700 disabled:opacity-40">
+          {onSkipTurn && (
+            <button
+              type="button"
+              disabled={skipThisTurn.isPending || start.isPending || decline.isPending}
+              onClick={() => skipThisTurn.mutate()}
+              data-testid="ceremony-skip-turn-btn"
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-[13px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-40"
+            >
+              {skipThisTurn.isPending && <LoaderCircle size={13} className="animate-spin"/>}
+              {L("这次跳过", "Skip This Turn")}
+            </button>
+          )}
+          {handoff?.state === 'proposed' && <button type="button" disabled={decline.isPending || start.isPending || skipThisTurn.isPending} onClick={() => decline.mutate()} className="h-9 rounded-lg px-3 text-[13px] text-zinc-600 hover:bg-zinc-100 disabled:opacity-40">{L("再陪我一阵", "Stay a bit longer")}</button>}
+          {!onSkipTurn && <button type="button" onClick={close} className="h-9 rounded-lg px-3 text-[13px] text-zinc-500 hover:bg-zinc-100">{L("以后再说", "Later")}</button>}
+          <button type="button" disabled={start.isPending || skipThisTurn.isPending || !info.adopted} onClick={() => start.mutate()} className="ml-auto inline-flex h-9 items-center gap-1.5 rounded-full bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-700 disabled:opacity-40">
             {start.isPending ? <LoaderCircle size={14} className="animate-spin"/> : <PawPrint size={14}/>}{L("开始交接", "Start Handover")}
           </button>
         </>}
@@ -321,6 +374,7 @@ function InviteBody({
     <section>
       <h3 className="text-[12px] font-semibold text-zinc-500">{L("交接会做什么", "What happens during handover")}</h3>
       <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[12.5px] text-zinc-600">
+        <li>{L("交接会保留并提炼之前的信息：任务、便签、文件引用、要点与对话摘要都会进入交接包，下一代无缝接续。", "Handover preserves and distills prior context: active tasks, sticky notes, file references, key points, and conversation summaries enter the handover package for seamless continuation.")}</li>
         <li>{L("旧主会话归档成只读：对话、事件、便签、草稿、watch、文件索引一条不删。", "The previous main session is archived as read-only — all chats, events, notes, drafts, watches, and file indexes stay intact.")}</li>
         <li>{L("新猫默认继承 Agent / 模型 / 思考深度 / 工作目录，也可以在「接班配置」里换；交接说明是系统轮次，不冒充你说话。", "The successor inherits Agent, model, reasoning, and workspace by default (customizable below); the handover brief runs as a system turn.")}</li>
         <li>{L("没做完的事项、watch、待确认草稿与飞书托管群绑定自动转给新猫；已完成的便签折叠进归档区，随时能取出。", "Active tasks, watches, pending drafts, and hosted Lark group bindings transfer automatically to the successor; completed notes fold into the archive shelf.")}</li>

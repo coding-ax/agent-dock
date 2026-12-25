@@ -19,7 +19,12 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import { setActiveServerLocaleForTest } from '../locale-service.js';
 import { buildWebhookRequest, type NotificationPayload } from '../notifications/delivery.js';
-import { buildLifecycleHandoffConfirmCard, buildLifecycleHandoffResolvedCard } from '../assistant/handoff-lark-card.js';
+import {
+  buildLifecycleElderNagCard,
+  buildLifecycleElderNagResolvedCard,
+  buildLifecycleHandoffConfirmCard,
+  buildLifecycleHandoffResolvedCard
+} from '../assistant/handoff-lark-card.js';
 import { buildTaskRecoveryConfirmCard, buildTaskRecoveryResolvedCard } from '../task-recovery/lark-card.js';
 import { buildLarkAskUserQuestionAnsweredCard, buildLarkAskUserQuestionCard } from './ask-user-question-card.js';
 import { confirmActionLarkAdapter } from './output-plugins/confirm-action-adapter.js';
@@ -349,6 +354,32 @@ describe('Exhaustive TurnOrigin & outbound Feishu card source-badge coverage gua
         cardId: 'hc1',
         locale
       }), { locale, expectColor: 'orange' });
+      assertSingleValidSourceBadge(buildLifecycleElderNagCard({
+        cat: { id: 'acat_1', sessionId: 'ses_1', name: 'Milo', generation: 1, lifeStage: 'elder', peakAgeScore: 0.92 },
+        metrics: handoffRecord.metrics,
+        reasons: handoffRecord.reasons,
+        cardId: 'en1',
+        locale
+      }), { locale, expectColor: 'orange' });
+      for (const outcome of ['skipped', 'snoozed'] as const) {
+        const badge = buildInteractionSourceLarkBadge('lark', locale);
+        assertSingleValidSourceBadge(
+          withLarkCardSourceBadge(
+            buildLifecycleElderNagResolvedCard({
+              outcome,
+              sessionId: 'ses_1',
+              windowTurns: 10,
+              source: 'lark',
+              actor: 'Alice',
+              reasons: handoffRecord.reasons,
+              sourceBadge: badge,
+              locale
+            }),
+            badge
+          ),
+          { locale, expectColor: 'turquoise', expectLabel: badge.label }
+        );
+      }
       for (const decidedSource of ['lark', 'web'] as const) {
         const badge = buildInteractionSourceLarkBadge(decidedSource, locale);
         const resolved = withLarkCardSourceBadge(

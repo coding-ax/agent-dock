@@ -129,6 +129,7 @@ import type { LarkAgentToolsService } from './agent-tools.js';
 import type { AssistantService } from '../assistant/service.js';
 import {
   authorizeLifecycleHandoffCardOperator,
+  buildLifecycleElderNagCard,
   buildLifecycleHandoffConfirmCard,
   buildLifecycleHandoffResolvedCard,
   isLifecycleHandoffCardAction,
@@ -951,9 +952,16 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         let handoverOwnerOpenId: string | undefined;
         if (parsedAction && sessionBindingLookup) {
           try {
-            const handoff = options.assistant.lifecycle.getHandoff(parsedAction.handoffId);
-            const binding = await sessionBindingLookup(handoff.fromSessionId).catch(() => undefined);
-            handoverOwnerOpenId = binding?.ownerOpenId;
+            let targetSessionId: string | undefined;
+            if (parsedAction.handoffId) {
+              targetSessionId = options.assistant.lifecycle.getHandoff(parsedAction.handoffId).fromSessionId;
+            } else if (parsedAction.catId) {
+              targetSessionId = options.assistant.lifecycle.getCat(parsedAction.catId)?.sessionId ?? options.assistant.mainSessionId;
+            }
+            if (targetSessionId) {
+              const binding = await sessionBindingLookup(targetSessionId).catch(() => undefined);
+              handoverOwnerOpenId = binding?.ownerOpenId;
+            }
           } catch {
             /* 交接不存在时后续 handleLarkCardAction 会提示，鉴权仍严格 fail-closed */
           }
@@ -1513,6 +1521,44 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
           sourceBadge: resolvedBadge,
           ...(mentionOpenId ? { mentionOpenId } : {})
         });
+      },
+      async sendElderNagCard({ cat, metrics, reasons, handoffId, cardId, taskId, windowTurns }) {
+        const binding = await sessionBindingLookup(cat.sessionId).catch(() => undefined);
+        if (!binding) return undefined;
+        const botConfig = await readLarkConfig(options.config!, binding.appId);
+        if (!botConfig) return undefined;
+        const botService = await resolveService(undefined, binding.appId);
+        const mentionOpenId = await resolveHandoffMentionOpenId({
+          sessionId: cat.sessionId,
+          binding,
+          service: botService
+        });
+        const card = buildLifecycleElderNagCard({
+          cat,
+          metrics,
+          reasons,
+          ...(handoffId ? { handoffId } : {}),
+          cardId,
+          windowTurns,
+          ...(mentionOpenId ? { mentionOpenId } : {}),
+          ...(botConfig.webBaseUrl ? { webBaseUrl: botConfig.webBaseUrl } : {})
+        });
+        const recipient = binding.receiveIdType === 'open_id'
+          ? { receiveId: binding.chatId, receiveIdType: 'open_id' as const }
+          : { chatId: binding.chatId };
+        const sent = await botService.sendInteractiveCard({
+          ...recipient,
+          card,
+          ...(mentionOpenId ? { mentionOpenId } : {}),
+          idempotencyKey: `lenag-${taskId}`.slice(0, 50)
+        });
+        turnTracker.markOutboundMessage(sent.messageId);
+        return {
+          appId: binding.appId,
+          chatId: sent.chatId ?? binding.chatId,
+          messageId: sent.messageId,
+          cardId
+        };
       }
     });
   }
@@ -1666,7 +1712,31 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
     });
   }
 
+  const unsubscribeElderLarkTurn = !listeningDisabled && options.assistant && options.runtime && typeof options.runtime.onTurnEvent === 'function'
+    ? options.runtime.onTurnEvent(event => {
+        if (event.kind === 'waiting_approval' || !event.taskId) return;
+        const mainId = options.assistant?.mainSessionId;
+        if (!mainId || event.sessionId !== mainId) return;
+        const origin = event.taskOrigin?.trim() ?? '';
+        const fromLark = turnTracker.isLarkOwnedTask(event.taskId)
+          || origin === 'emoji'
+          || origin === 'lark'
+          || origin === 'feishu'
+          || origin === 'lark-avatar'
+          || origin.startsWith('lark-avatar:');
+        if (!fromLark) return;
+        void options.assistant!.lifecycle.notifyLarkElderTurn({
+          sessionId: event.sessionId,
+          taskId: event.taskId,
+          origin: event.taskOrigin
+        }).catch(error => {
+          app.log.warn({ error, sessionId: event.sessionId, taskId: event.taskId }, '飞书老年每轮交接提醒触发失败');
+        });
+      })
+    : undefined;
+
   app.addHook('onClose', async () => {
+    unsubscribeElderLarkTurn?.();
     unsubscribePluginInteraction?.();
     await turnSyncService?.close();
     clearFallbackCoordinator();

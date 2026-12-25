@@ -28,6 +28,7 @@ import {
   type LarkCardSourceBadge
 } from '../lark/service.js';
 import {
+  DEFAULT_ELDER_NAG_SNOOZE_TURNS,
   formatCompactTokenCount,
   STAGE_POLICY,
   type CatRecord,
@@ -40,11 +41,12 @@ import {
 
 export const LARK_LIFECYCLE_HANDOFF_ACTION = 'lifecycle_handoff_action';
 
-export type LifecycleHandoffCardDecision = 'confirm' | 'cancel';
+export type LifecycleHandoffCardDecision = 'confirm' | 'cancel' | 'skip' | 'snooze_10';
 export type LifecycleHandoffDecisionSource = 'lark' | 'web' | 'cli' | 'auto';
 
 export interface ParsedLifecycleHandoffCardAction {
-  handoffId: string;
+  handoffId?: string;
+  catId?: string;
   cardId?: string;
   decision: LifecycleHandoffCardDecision;
 }
@@ -75,14 +77,27 @@ export function parseLifecycleHandoffCardAction(value: unknown): ParsedLifecycle
     : typeof parsed.handoffId === 'string'
       ? parsed.handoffId.trim()
       : '';
-  const decision = parsed.decision === 'confirm' || parsed.decision === 'cancel'
+  const catId = typeof parsed.cat_id === 'string'
+    ? parsed.cat_id.trim()
+    : typeof parsed.catId === 'string'
+      ? parsed.catId.trim()
+      : '';
+  const decision = parsed.decision === 'confirm'
+    || parsed.decision === 'cancel'
+    || parsed.decision === 'skip'
+    || parsed.decision === 'snooze_10'
     ? parsed.decision
     : undefined;
-  if (!handoffId || !decision) return undefined;
+  if ((!handoffId && !catId) || !decision) return undefined;
   const cardId = typeof parsed.card_id === 'string' && parsed.card_id.trim()
     ? parsed.card_id.trim()
     : undefined;
-  return { handoffId, ...(cardId ? { cardId } : {}), decision };
+  return {
+    ...(handoffId ? { handoffId } : {}),
+    ...(catId ? { catId } : {}),
+    ...(cardId ? { cardId } : {}),
+    decision
+  };
 }
 
 function truncatePlain(value: string, maxLength: number): string {
@@ -258,6 +273,12 @@ export function buildLifecycleHandoffConfirmCard(input: {
       : []),
     {
       tag: 'markdown',
+      content: `${tShared(locale, 'lark.handoff.memoryHint')}`,
+      text_size: 'notation',
+      margin: '2px 0px 0px 0px'
+    },
+    {
+      tag: 'markdown',
       content: `<font color='grey'>${tShared(locale, 'lark.handoff.guardrailHint')}</font>`,
       text_size: 'x-small',
       margin: '2px 0px 0px 0px'
@@ -275,8 +296,47 @@ export function buildLifecycleHandoffConfirmCard(input: {
         value: {
           action: LARK_LIFECYCLE_HANDOFF_ACTION,
           handoff_id: input.handoff.id,
+          cat_id: input.handoff.fromCatId,
           card_id: input.cardId,
           decision: 'confirm'
+        }
+      }]
+    },
+    {
+      tag: 'button',
+      element_id: 'lifecycle_handoff_skip',
+      text: { tag: 'plain_text', content: tShared(locale, 'lark.handoff.btnSkip') },
+      type: 'default',
+      size: 'small',
+      width: 'fill',
+      margin: '2px 0px 0px 0px',
+      behaviors: [{
+        type: 'callback',
+        value: {
+          action: LARK_LIFECYCLE_HANDOFF_ACTION,
+          handoff_id: input.handoff.id,
+          cat_id: input.handoff.fromCatId,
+          card_id: input.cardId,
+          decision: 'skip'
+        }
+      }]
+    },
+    {
+      tag: 'button',
+      element_id: 'lifecycle_handoff_snooze_10',
+      text: { tag: 'plain_text', content: tShared(locale, 'lark.handoff.btnSnooze10', { turns: DEFAULT_ELDER_NAG_SNOOZE_TURNS }) },
+      type: 'default',
+      size: 'small',
+      width: 'fill',
+      margin: '2px 0px 0px 0px',
+      behaviors: [{
+        type: 'callback',
+        value: {
+          action: LARK_LIFECYCLE_HANDOFF_ACTION,
+          handoff_id: input.handoff.id,
+          cat_id: input.handoff.fromCatId,
+          card_id: input.cardId,
+          decision: 'snooze_10'
         }
       }]
     },
@@ -298,6 +358,7 @@ export function buildLifecycleHandoffConfirmCard(input: {
         value: {
           action: LARK_LIFECYCLE_HANDOFF_ACTION,
           handoff_id: input.handoff.id,
+          cat_id: input.handoff.fromCatId,
           card_id: input.cardId,
           decision: 'cancel'
         }
@@ -446,6 +507,246 @@ export function buildLifecycleHandoffResolvedCard(input: {
     },
     header: buildLarkCompactCardHeader({
       template,
+      title: headerTitle
+    }),
+    body: buildLarkCompactCardBody(elements)
+  };
+}
+
+/**
+ * 构建主会话进入老年阶段后的「每轮主人发起」飞书交互提醒卡片：
+ * - 展示老年判定依据、关键指标与记忆保留/提炼定心丸文案；
+ * - 提供「立即交接」「这次跳过」「最近 10 轮不再提醒」回调按钮及底部「查看详情」链接。
+ */
+export function buildLifecycleElderNagCard(input: {
+  cat: Pick<CatRecord, 'id' | 'sessionId' | 'name' | 'generation' | 'lifeStage' | 'peakAgeScore'>;
+  metrics: Partial<LifecycleMetrics>;
+  reasons: MetricReason[];
+  handoffId?: string;
+  cardId: string;
+  windowTurns?: number;
+  webBaseUrl?: string;
+  sourceBadge?: LarkCardSourceBadge;
+  mentionOpenId?: string;
+  locale?: Locale;
+}): Record<string, unknown> {
+  const locale = input.locale ?? getActiveServerLocale();
+  const catName = input.cat.name?.trim() || (locale === 'en-US' ? 'Main Session' : '主会话');
+  const generation = input.cat.generation ?? 1;
+  const agePercent = Math.min(100, Math.max(0, Math.round((input.cat.peakAgeScore ?? 0.8) * 100)));
+  const windowTurns = Math.max(1, Math.round(input.windowTurns ?? DEFAULT_ELDER_NAG_SNOOZE_TURNS));
+  const colon = locale === 'en-US' ? ': ' : '：';
+  const reasonsText = input.reasons.length
+    ? input.reasons.slice(0, 4).map(item => formatLifecycleReasonForLocale(item, locale)).join(' · ')
+    : '';
+  const metricsText = buildMetricsHighlights(input.metrics ?? {}, locale);
+  const detailUrl = buildDetailUrl(input.webBaseUrl, input.cat.sessionId);
+
+  const badgeEl = buildLarkSourceBadgeElement(
+    input.sourceBadge ?? { label: tShared(locale, 'lark.handoff.badge.reminder'), color: 'orange' },
+    { margin: '0px' }
+  );
+  const mentionEl = buildLarkMentionElement(input.mentionOpenId, { margin: '0px' });
+
+  const basePayload = {
+    action: LARK_LIFECYCLE_HANDOFF_ACTION,
+    cat_id: input.cat.id,
+    ...(input.handoffId ? { handoff_id: input.handoffId } : {}),
+    card_id: input.cardId
+  };
+
+  const elements: Array<Record<string, unknown>> = [
+    ...(badgeEl ? [badgeEl] : []),
+    ...(mentionEl ? [mentionEl] : []),
+    {
+      tag: 'markdown',
+      content: `<text_tag color='orange'>${tShared(locale, 'lark.handoff.tagElderTurn')}</text_tag>  ${tShared(locale, 'lark.handoff.bodyLeadElderTurn', {
+        generation,
+        name: escapeLarkInlineMd(catName),
+        agePercent
+      })}`,
+      text_size: 'normal_v2',
+      margin: '2px 0px 0px 0px'
+    },
+    ...(reasonsText
+      ? [{
+          tag: 'markdown',
+          content: `> **${tShared(locale, 'lark.handoff.crossedThresholds')}**${colon}${escapeLarkInlineMd(reasonsText)}`,
+          text_size: 'notation',
+          margin: '2px 0px 0px 0px'
+        }]
+      : []),
+    ...(metricsText
+      ? [{
+          tag: 'markdown',
+          content: `**${tShared(locale, 'lark.handoff.metricsSummary')}**${colon}${escapeLarkInlineMd(metricsText)}`,
+          text_size: 'notation',
+          margin: '2px 0px 0px 0px'
+        }]
+      : []),
+    {
+      tag: 'markdown',
+      content: `${tShared(locale, 'lark.handoff.memoryHint')}`,
+      text_size: 'notation',
+      margin: '2px 0px 0px 0px'
+    },
+    {
+      tag: 'markdown',
+      content: `<font color='grey'>${tShared(locale, 'lark.handoff.guardrailHint')}</font>`,
+      text_size: 'x-small',
+      margin: '2px 0px 0px 0px'
+    },
+    {
+      tag: 'button',
+      element_id: 'lifecycle_handoff_confirm',
+      text: { tag: 'plain_text', content: tShared(locale, 'lark.handoff.btnConfirm') },
+      type: 'primary',
+      size: 'small',
+      width: 'fill',
+      margin: '4px 0px 0px 0px',
+      behaviors: [{
+        type: 'callback',
+        value: { ...basePayload, decision: 'confirm' }
+      }]
+    },
+    {
+      tag: 'button',
+      element_id: 'lifecycle_handoff_skip',
+      text: { tag: 'plain_text', content: tShared(locale, 'lark.handoff.btnSkip') },
+      type: 'default',
+      size: 'small',
+      width: 'fill',
+      margin: '2px 0px 0px 0px',
+      behaviors: [{
+        type: 'callback',
+        value: { ...basePayload, decision: 'skip' }
+      }]
+    },
+    {
+      tag: 'button',
+      element_id: 'lifecycle_handoff_snooze_10',
+      text: { tag: 'plain_text', content: tShared(locale, 'lark.handoff.btnSnooze10', { turns: windowTurns }) },
+      type: 'default',
+      size: 'small',
+      width: 'fill',
+      margin: '2px 0px 0px 0px',
+      behaviors: [{
+        type: 'callback',
+        value: { ...basePayload, decision: 'snooze_10' }
+      }]
+    },
+    ...(detailUrl
+      ? [{
+          tag: 'button',
+          element_id: 'lifecycle_handoff_details',
+          text: { tag: 'plain_text', content: tShared(locale, 'lark.handoff.btnViewDetails') },
+          type: 'default',
+          size: 'small',
+          width: 'fill',
+          margin: '2px 0px 0px 0px',
+          behaviors: [{ type: 'open_url', default_url: detailUrl }]
+        }]
+      : [])
+  ];
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: 'default',
+      summary: {
+        content: truncatePlain(
+          tShared(locale, 'lark.handoff.summaryElderTurn', { name: catName, turns: windowTurns }),
+          110
+        )
+      }
+    },
+    header: buildLarkCompactCardHeader({
+      template: 'orange',
+      title: tShared(locale, 'lark.handoff.elderTurnHeaderTitle', { name: catName })
+    }),
+    body: buildLarkCompactCardBody(elements)
+  };
+}
+
+/** 飞书卡片选择「这次跳过」或「最近 10 轮不再提醒」后的只读锁定态结果卡。 */
+export function buildLifecycleElderNagResolvedCard(input: {
+  outcome: 'skipped' | 'snoozed';
+  sessionId: string;
+  windowTurns?: number;
+  source?: LifecycleHandoffDecisionSource;
+  actor?: string;
+  reasons?: MetricReason[];
+  handledAt?: string;
+  webBaseUrl?: string;
+  sourceBadge?: LarkCardSourceBadge;
+  mentionOpenId?: string;
+  locale?: Locale;
+}): Record<string, unknown> {
+  const locale = input.locale ?? getActiveServerLocale();
+  const source = input.source ?? 'lark';
+  const turns = Math.max(1, Math.round(input.windowTurns ?? DEFAULT_ELDER_NAG_SNOOZE_TURNS));
+  const actorText = formatActor(locale, source, input.actor);
+  const handledAt = formatTimestamp(input.handledAt ?? new Date().toISOString(), locale);
+  const colon = locale === 'en-US' ? ': ' : '：';
+  const reasonsText = input.reasons?.length
+    ? input.reasons.slice(0, 3).map(item => formatLifecycleReasonForLocale(item, locale)).join(' · ')
+    : '';
+  const badgeSource: 'lark' | 'web' | 'auto' = source === 'lark' ? 'lark' : source === 'web' ? 'web' : 'auto';
+  const badgeEl = buildLarkSourceBadgeElement(
+    input.sourceBadge ?? buildInteractionSourceLarkBadge(badgeSource, locale),
+    { note: input.actor?.trim() || undefined, margin: '0px' }
+  );
+  const mentionEl = buildLarkMentionElement(input.mentionOpenId, { margin: '0px' });
+
+  const headerTitle = input.outcome === 'snoozed'
+    ? tShared(locale, 'lark.handoff.resolvedTitleSnoozed', { turns })
+    : tShared(locale, 'lark.handoff.resolvedTitleSkipped');
+  const tagText = input.outcome === 'snoozed'
+    ? tShared(locale, 'lark.handoff.tagSnoozed')
+    : tShared(locale, 'lark.handoff.tagSkipped');
+  const bodyContent = input.outcome === 'snoozed'
+    ? tShared(locale, 'lark.handoff.bodySnoozed', {
+        actor: escapeLarkInlineMd(actorText),
+        turns,
+        nextTurn: turns + 1
+      })
+    : tShared(locale, 'lark.handoff.bodySkipped', { actor: escapeLarkInlineMd(actorText) });
+
+  const elements: Array<Record<string, unknown>> = [
+    ...(badgeEl ? [badgeEl] : []),
+    ...(mentionEl ? [mentionEl] : []),
+    {
+      tag: 'markdown',
+      content: `<text_tag color='neutral'>${tagText}</text_tag>  ${bodyContent}`,
+      text_size: 'normal_v2',
+      margin: '2px 0px 0px 0px'
+    },
+    ...(reasonsText
+      ? [{
+          tag: 'markdown',
+          content: `> **${tShared(locale, 'lark.handoff.crossedThresholds')}**${colon}${escapeLarkInlineMd(reasonsText)}`,
+          text_size: 'notation',
+          margin: '2px 0px 0px 0px'
+        }]
+      : []),
+    ...buildLarkCompactFooterElements({
+      locale,
+      statusText: tShared(locale, 'lark.handoff.handledAt', { time: escapeLarkInlineMd(handledAt) }),
+      sessionId: input.sessionId,
+      webBaseUrl: input.webBaseUrl
+    })
+  ];
+
+  return {
+    schema: '2.0',
+    config: {
+      update_multi: true,
+      width_mode: 'default',
+      summary: { content: truncatePlain(`${tagText}${colon}${headerTitle}`, 110) }
+    },
+    header: buildLarkCompactCardHeader({
+      template: 'grey',
       title: headerTitle
     }),
     body: buildLarkCompactCardBody(elements)

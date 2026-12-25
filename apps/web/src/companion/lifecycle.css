@@ -86,3 +86,11 @@ html[data-theme="dark"] .ui-system-badge { background: rgb(var(--zinc-200)); col
 .ui-handoff-link:hover { background: rgb(245 243 255); }
 html[data-theme="dark"] .ui-handoff-link { border-color: rgb(139 92 246 / .45); background: rgb(46 40 66 / .9); color: rgb(216 180 254); }
 html[data-theme="dark"] .ui-handoff-link:hover { border-color: rgb(167 139 250 / .65); background: rgb(62 52 92 / .95); color: rgb(233 213 255); }
+
+/* ---------- 老年每轮交接提醒：10 轮免打扰 AntD Checkbox 高对比与首行对齐 ---------- */
+.ui-elder-snooze-check.ant-checkbox-wrapper { align-items: flex-start; line-height: 1.45; }
+.ui-elder-snooze-check .ant-checkbox { margin-top: 2px; }
+.ui-elder-snooze-check .ant-checkbox-inner { border-width: 1.5px; border-color: rgb(var(--zinc-400)); }
+.ui-elder-snooze-check:hover .ant-checkbox-inner { border-color: rgb(var(--zinc-700)); }
+html[data-theme="dark"] .ui-elder-snooze-check .ant-checkbox-inner { border-color: rgb(var(--zinc-500)); background: rgb(var(--zinc-100)); }
+html[data-theme="dark"] .ui-elder-snooze-check .ant-checkbox-checked .ant-checkbox-inner { border-color: rgb(var(--zinc-800)); background: rgb(var(--zinc-800)); }

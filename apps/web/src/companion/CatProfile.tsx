@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
+import { Checkbox } from 'antd';
 import { Archive, Brush, Eye, History, Hourglass, LoaderCircle, RefreshCw, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { api, type AssistantLifecycle, type CatRecord, type LifecycleConfig, type MaintenanceRun } from '../api';
 import { sinceLabel } from './companion-model';
@@ -135,6 +136,11 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
     <div className="flex flex-wrap items-center gap-2">
       <h3 className="flex items-center gap-1.5 text-[14px] text-zinc-900"><Hourglass size={14}/>{L("小猫档案", "Companion Profile")}</h3>
       {cat && <span className="ui-stage-chip" data-stage={cat.lifeStage} data-handoff-pending={proposal ? 'true' : undefined}>{generationLabel(cat.generation)} · {stageLabel[cat.lifeStage]}</span>}
+      {overview.elderNag?.snoozed && (
+        <SettingsStatusPill tone="neutral" size="xs">
+          {L(`老年提醒免打扰 · 剩余 ${overview.elderNag.remainingSnoozeTurns} 轮主人消息`, `Handover prompts snoozed · ${overview.elderNag.remainingSnoozeTurns} owner turn(s) left`)}
+        </SettingsStatusPill>
+      )}
       <span className={`text-[12px] ${levelClass[overview.level]}`}>
         {overview.level === 'ok'
           ? (cat?.lifeStage === 'elder' && !proposal && !runningHandoff
@@ -226,6 +232,12 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
             <label className="flex min-h-[38px] items-center gap-2 sm:min-h-0 sm:gap-1.5"><input type="checkbox" checked={config.autoProposeHandoff} disabled={save.isPending} onChange={event => save.mutate({ autoProposeHandoff: event.target.checked })} className="h-4 w-4 accent-zinc-900 sm:h-3.5 sm:w-3.5"/>{L("到交接档提议交接（仍要你确认）", "Propose handover at Handover threshold (requires your approval)")}</label>
             <label className="flex min-h-[38px] items-center gap-2 sm:min-h-0 sm:gap-1.5"><input type="checkbox" checked={config.autoFoldClosedNotes !== false} disabled={save.isPending} onChange={event => save.mutate({ autoFoldClosedNotes: event.target.checked })} className="h-4 w-4 accent-zinc-900 sm:h-3.5 sm:w-3.5"/>{L("已完成超期便签按 TTL 自动折叠", "Auto-fold closed notes past TTL")}</label>
             <label className="flex min-h-[38px] items-center gap-2 sm:min-h-0 sm:gap-1.5"><input type="checkbox" checked={config.staleWaitingSignal !== false} disabled={save.isPending} onChange={event => save.mutate({ staleWaitingSignal: event.target.checked })} className="h-4 w-4 accent-zinc-900 sm:h-3.5 sm:w-3.5"/>{L("等待超期发送一次复查提醒", "Send one-time stale waiting reminder")}</label>
+            <Checkbox checked={config.elderNagCountEmojiTurns !== false} disabled={save.isPending} onChange={event => save.mutate({ elderNagCountEmojiTurns: event.target.checked })}>
+              <span className="text-[12px] text-zinc-600">{L("老年提醒计入飞书表情触发", "Count Lark emoji triggers as owner turns")}</span>
+            </Checkbox>
+            <Checkbox checked={config.elderNagCountRegexTurns === true} disabled={save.isPending} onChange={event => save.mutate({ elderNagCountRegexTurns: event.target.checked })}>
+              <span className="text-[12px] text-zinc-600">{L("老年提醒计入正则自动触发", "Count regex auto-triggers as owner turns")}</span>
+            </Checkbox>
             <span className="text-zinc-400">{L("每天最多自动整理", "Max auto-tidy/day: ")} {config.maxAutoRunsPerDay} {L("次；关闭超", "; fold after ")} {config.foldClosedAfterHours} {L("小时自动折叠；等待超", "h; stale after ")} {config.staleWaitingAfterHours ?? 24} {L("小时提醒", "h")}</span>
           </div>
 
