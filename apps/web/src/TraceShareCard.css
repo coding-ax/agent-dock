@@ -386,6 +386,9 @@ html .ui-share-card-scope[data-card-theme="dark"] .ui-rich-callout[data-callout=
 .ui-share-list {
   margin: 0.35rem 0;
   padding-left: 1.35rem;
+  font-size: 14px;
+  line-height: 1.68;
+  color: rgb(var(--zinc-800));
 }
 
 .ui-share-list--unordered {
@@ -394,6 +397,23 @@ html .ui-share-card-scope[data-card-theme="dark"] .ui-rich-callout[data-callout=
 
 .ui-share-list--ordered {
   list-style: decimal;
+  padding-left: 2.15em;
+}
+
+.ui-share-list--ordered:where([data-ol-digits="2"], [start]:not([data-ol-digits]), :not([data-ol-digits]):has(> li:nth-child(10))) {
+  padding-left: 2.8em;
+}
+
+.ui-share-list--ordered:where([data-ol-digits="3"], :not([data-ol-digits]):has(> li:nth-child(100))) {
+  padding-left: 3.45em;
+}
+
+.ui-share-list--ordered:where([data-ol-digits="4"], :not([data-ol-digits]):has(> li:nth-child(1000))) {
+  padding-left: 4.1em;
+}
+
+.ui-share-list--ordered > li::marker {
+  font-variant-numeric: tabular-nums;
 }
 
 .ui-share-list--task {

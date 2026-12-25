@@ -179,9 +179,15 @@ html[data-theme="dark"] .ui-hub-toast { box-shadow: 0 0 0 1px rgb(255 255 255 / 
 .ui-steward-markdown h3 { font-size: .85rem; }
 .ui-steward-markdown h4 { font-size: .8125rem; }
 .ui-steward-markdown strong { color: rgb(var(--zinc-900)); font-weight: 600; }
-.ui-steward-markdown ul, .ui-steward-markdown ol { margin: .45em 0; padding-left: 1.25rem; }
+.ui-steward-markdown ul { margin: .45em 0; padding-left: 1.25rem; list-style: disc; }
+.ui-steward-markdown ol { margin: .45em 0; padding-left: 2.15em; list-style: decimal; }
+.ui-steward-markdown ol:not(.ui-rich-steps):where([data-ol-digits="2"], [start]:not([data-ol-digits]), :not([data-ol-digits]):has(> li:nth-child(10))) { padding-left: 2.8em; }
+.ui-steward-markdown ol:not(.ui-rich-steps):where([data-ol-digits="3"], :not([data-ol-digits]):has(> li:nth-child(100))) { padding-left: 3.45em; }
+.ui-steward-markdown ol:not(.ui-rich-steps):where([data-ol-digits="4"], :not([data-ol-digits]):has(> li:nth-child(1000))) { padding-left: 4.1em; }
+.ui-steward-markdown ol:not(.ui-rich-steps) > li::marker { font-variant-numeric: tabular-nums; }
 .ui-steward-markdown ul.contains-task-list { list-style: none; padding-left: .25rem; }
 .ui-steward-markdown li { margin: .2em 0; }
+.ui-steward-markdown li > ul, .ui-steward-markdown li > ol { margin: .2em 0; }
 .ui-steward-markdown blockquote {
   margin: .5em 0;
   padding-left: .75rem;

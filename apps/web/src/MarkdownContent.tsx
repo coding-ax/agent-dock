@@ -1,4 +1,4 @@
-import { lazy, memo, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Children, isValidElement, lazy, memo, Suspense, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import { usePaperReadingAllowed } from './paper-reading/paper-access';
 import { useThrottle, useTimeout } from 'ahooks';
@@ -51,6 +51,44 @@ function resolveGenUiLangFormat(lang: string): 'openui' | 'a2ui' | null {
 }
 
 export const MAX_AUTO_IMAGE_THUMBNAILS = 4;
+
+export type OrderedListDigitTier = '1' | '2' | '3' | '4';
+
+/**
+ * 依据 `<ol>` 的起始编号与列表项数（含显式 `li[value]`），估算该列表最大序号所需字符档位，
+ * 供等宽字体（Fira Code）下的 `padding-left` 精准预留空间，避免 `::marker` 左侧溢出被
+ * `content-visibility: auto` 或 `overflow-hidden` 裁切。
+ */
+export function resolveOrderedListDigitTier(
+  start: number | string | undefined,
+  itemCount: number,
+  explicitItemValues?: readonly (number | undefined)[]
+): OrderedListDigitTier {
+  const parsedStart = typeof start === 'number'
+    ? start
+    : typeof start === 'string' && start.trim() !== ''
+      ? Number(start)
+      : 1;
+  const safeStart = Number.isFinite(parsedStart) ? Math.trunc(parsedStart) : 1;
+  const safeCount = Math.max(1, Number.isFinite(itemCount) ? Math.trunc(itemCount) : 1);
+
+  let maxChars = String(safeStart).length;
+  if (explicitItemValues && explicitItemValues.length > 0) {
+    let current = safeStart - 1;
+    for (const raw of explicitItemValues) {
+      current = typeof raw === 'number' && Number.isFinite(raw) ? Math.trunc(raw) : current + 1;
+      maxChars = Math.max(maxChars, String(current).length);
+    }
+  } else {
+    const endValue = safeStart + safeCount - 1;
+    maxChars = Math.max(maxChars, String(endValue).length);
+  }
+
+  if (maxChars >= 4) return '4';
+  if (maxChars === 3) return '3';
+  if (maxChars === 2) return '2';
+  return '1';
+}
 
 export interface LinkedImageItem {
   src: string;
@@ -773,6 +811,30 @@ export const MarkdownContent = memo(function MarkdownContent({
         return <RichCallout kind={rawKind as CalloutKind} title={customTitle}>{quoteChildren}</RichCallout>;
       }
       return <blockquote>{quoteChildren}</blockquote>;
+    },
+    ol({ node, start, children: olChildren, ...rest }) {
+      let liCount = 0;
+      let hasExplicitValue = false;
+      const explicitItemValues: (number | undefined)[] = [];
+      for (const child of node?.children ?? []) {
+        if (child.type !== 'element' || child.tagName !== 'li') continue;
+        liCount += 1;
+        const rawVal = child.properties?.value;
+        const parsedVal = typeof rawVal === 'number'
+          ? rawVal
+          : typeof rawVal === 'string' && rawVal.trim() !== ''
+            ? Number(rawVal)
+            : Number.NaN;
+        if (Number.isFinite(parsedVal)) {
+          hasExplicitValue = true;
+          explicitItemValues.push(parsedVal);
+        } else {
+          explicitItemValues.push(undefined);
+        }
+      }
+      const itemCount = liCount > 0 ? liCount : Children.toArray(olChildren).filter(isValidElement).length;
+      const digitTier = resolveOrderedListDigitTier(start, itemCount, hasExplicitValue ? explicitItemValues : undefined);
+      return <ol start={start} data-ol-digits={digitTier} {...rest}>{olChildren}</ol>;
     },
     div({ node: _node, children: divChildren, ...rest }) {
       const attrs = rest as Record<string, unknown>;

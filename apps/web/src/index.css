@@ -158,10 +158,15 @@ button.ui-field[aria-expanded="true"] { border-color: rgb(var(--accent)) !import
 .ui-user-bubble > :first-child { margin-top: 0; }
 .ui-user-bubble > :last-child { margin-bottom: 0; }
 .ui-user-bubble p + p { margin-top: .5em; }
-.ui-user-bubble ul, .ui-user-bubble ol { margin: .35em 0; padding-left: 1.35rem; }
-.ui-user-bubble ul { list-style: disc; }
+.ui-user-bubble ul { margin: .35em 0; padding-left: 1.35rem; list-style: disc; }
 .ui-user-bubble ul ul { list-style: circle; }
-.ui-user-bubble ol { list-style: decimal; }
+/* 等宽 Fira Code 下十进制 ::marker（"1. "≈1.85em、"10. "≈2.46em、"100. "≈3.08em）宽于无衬线字体，
+   按当前字号 em 与序号位数自适应左内边距，防止溢出列表左边界被 overflow-hidden / contain: paint 裁切。 */
+.ui-user-bubble ol { margin: .35em 0; padding-left: 2.15em; list-style: decimal; }
+.ui-user-bubble ol:not(.ui-rich-steps):where([data-ol-digits="2"], [start]:not([data-ol-digits]), :not([data-ol-digits]):has(> li:nth-child(10))) { padding-left: 2.8em; }
+.ui-user-bubble ol:not(.ui-rich-steps):where([data-ol-digits="3"], :not([data-ol-digits]):has(> li:nth-child(100))) { padding-left: 3.45em; }
+.ui-user-bubble ol:not(.ui-rich-steps):where([data-ol-digits="4"], :not([data-ol-digits]):has(> li:nth-child(1000))) { padding-left: 4.1em; }
+.ui-user-bubble ol:not(.ui-rich-steps) > li::marker { font-variant-numeric: tabular-nums; }
 .ui-user-bubble ul.contains-task-list { list-style: none; padding-left: .25rem; }
 .ui-user-bubble li { margin: .15em 0; }
 .ui-user-bubble li > ul, .ui-user-bubble li > ol { margin: .2em 0; }
@@ -267,12 +272,18 @@ html[data-theme="dark"] .ui-user-bubble .ui-inline-code {
 .markdown h1 { font-size: 1.35rem; }
 .markdown h2 { font-size: 1.15rem; }
 .markdown h3 { font-size: 1rem; }
-.markdown ul, .markdown ol { margin: .7em 0; padding-left: 1.4rem; }
-.markdown ul { list-style: disc; }
+.markdown ul { margin: .7em 0; padding-left: 1.4rem; list-style: disc; }
 .markdown ul ul { list-style: circle; }
-.markdown ol { list-style: decimal; }
+/* 等宽 Fira Code 下十进制 ::marker 宽于常规无衬线字体，按当前字号 em 与序号位数预留左内边距，
+   在保留历史轮次 .ui-timeline-turn-virtual（content-visibility: auto）性能收益的同时杜绝左侧硬裁切。 */
+.markdown ol { margin: .7em 0; padding-left: 2.15em; list-style: decimal; }
+.markdown ol:not(.ui-rich-steps):where([data-ol-digits="2"], [start]:not([data-ol-digits]), :not([data-ol-digits]):has(> li:nth-child(10))) { padding-left: 2.8em; }
+.markdown ol:not(.ui-rich-steps):where([data-ol-digits="3"], :not([data-ol-digits]):has(> li:nth-child(100))) { padding-left: 3.45em; }
+.markdown ol:not(.ui-rich-steps):where([data-ol-digits="4"], :not([data-ol-digits]):has(> li:nth-child(1000))) { padding-left: 4.1em; }
+.markdown ol:not(.ui-rich-steps) > li::marker { font-variant-numeric: tabular-nums; }
 .markdown ul.contains-task-list { list-style: none; padding-left: .25rem; }
 .markdown li { margin: .25em 0; }
+.markdown li > ul, .markdown li > ol { margin: .3em 0; }
 .markdown a { color: rgb(var(--link)); text-decoration: underline; text-underline-offset: 3px; }
 /* 用户消息开头的 /命令：低饱和蓝色 chip，和正文区分开，同时沿用全站链接/状态色。
    用 inline + box-decoration-break: clone（而非 inline-block + nowrap），
@@ -662,9 +673,12 @@ html[data-theme="dark"] .\!bg-emerald-600.\!text-white { color: rgb(255 255 255)
 .composer-editor .ProseMirror pre { background: rgb(var(--code-bg)); border-radius: 6px; padding: 8px 10px; overflow-x: auto; }
 .composer-editor .ProseMirror pre code { background: none; padding: 0; font-size: 12px; line-height: 20px; }
 .composer-editor .ProseMirror a { color: rgb(var(--link)); text-decoration: underline; text-underline-offset: 2px; }
-.composer-editor .ProseMirror ul, .composer-editor .ProseMirror ol { padding-left: 20px; }
-.composer-editor .ProseMirror ul { list-style: disc; }
-.composer-editor .ProseMirror ol { list-style: decimal; }
+.composer-editor .ProseMirror ul { padding-left: 20px; list-style: disc; }
+.composer-editor .ProseMirror ol { padding-left: 2.15em; list-style: decimal; }
+.composer-editor .ProseMirror ol:where([start], :has(> li:nth-child(10))) { padding-left: 2.8em; }
+.composer-editor .ProseMirror ol:where(:has(> li:nth-child(100))) { padding-left: 3.45em; }
+.composer-editor .ProseMirror ol:where(:has(> li:nth-child(1000))) { padding-left: 4.1em; }
+.composer-editor .ProseMirror ol > li::marker { font-variant-numeric: tabular-nums; }
 .composer-editor .ProseMirror li { margin: 0; }
 .composer-editor .ProseMirror li[data-item-type="task"] { list-style: none; }
 .composer-editor .ProseMirror li[data-item-type="task"] input { margin-right: 6px; vertical-align: middle; }
