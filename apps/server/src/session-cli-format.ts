@@ -1,4 +1,4 @@
-import { ACP_IDLE_ASYNC_EVENT_SOURCE, isCarriedOverToolCall, type AgentEvent, type Session, type TaskRecord } from '@agent-dock/agent-dock-shared';
+import { ACP_IDLE_ASYNC_EVENT_SOURCE, isCarriedOverToolCall, isSystemNoticeTextEvent, type AgentEvent, type Session, type TaskRecord } from '@agent-dock/agent-dock-shared';
 
 /** daemon 开出来的轮次：底层都是 role=user，但都不是用户说的话。 */
 const systemOriginLabels: Record<string, string> = {
@@ -58,7 +58,9 @@ export function writeTranscript(events: Iterable<AgentEvent>, write: (chunk: str
       const origin = typeof data.origin === 'string' ? data.origin : '';
       const speaker = data.source === ACP_IDLE_ASYNC_EVENT_SOURCE
         ? '系统 · 后台通知'
-        : (systemOriginLabels[origin] ?? (data.role === 'user' ? '用户' : '助手'));
+        : isSystemNoticeTextEvent(event)
+          ? '系统 · 运行提醒'
+          : (systemOriginLabels[origin] ?? (data.role === 'user' ? '用户' : '助手'));
       if (!pending || pending.speaker !== speaker) { flush(); pending = { speaker, parts: [] }; }
       pending.parts.push(text);
     } else {

@@ -152,14 +152,16 @@ import {
   BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
   CONFIRM_ACTION_INTERACTION_ORIGIN,
   defaultOutputPluginRegistry,
-  extractUnmanagedBackgroundNotice,
+  extractUnmanagedBackgroundNoticeData,
   findUnrecoveredStatusFailure,
   formatAskUserQuestionAnswerForAgent,
   formatConfirmActionInteractionForAgent,
+  formatUnmanagedBackgroundNotice,
   isAgentStreamErrorText,
   isAgentWarningText,
   isAskUserQuestionSkipped,
   isCarriedOverToolCall,
+  isSystemNoticeTextEvent,
   isTurnStatusFailure,
   normalizeOutputPluginId,
   now,
@@ -1049,8 +1051,9 @@ function compactTrace(events: AgentEvent[]): TraceEntry[] {
     if (isCarriedOverToolCall(event)) continue;
     let data = event.data && typeof event.data === 'object' ? event.data as Record<string, any> : { value: event.data };
     if (event.type === 'text' && data.role === 'user') continue;
-    // Agent 自己的告警（技能描述被裁剪之类）与正文共用 assistant text 通道。卡片是给人看的
-    // 最终回复，告警不属于回答内容，直接丢掉——Web 时间线把它单独列成告警行，那是给排障看的视图。
+    // Agent 自己的告警（技能描述被裁剪之类）与 runtime 历史落盘的系统提示均不属于模型回答内容，
+    // 卡片正文直接跳过，避免混入 final_output（非托管后台提醒由独立的 acpx_unmanaged_background_notice 元素呈现）。
+    if (isSystemNoticeTextEvent(event)) continue;
     if (event.type === 'text' && typeof data.text === 'string' && (isAgentWarningText(data.text) || isAgentStreamErrorText(data.text))) continue;
     if (event.type === 'text' && typeof data.text === 'string') data = { ...data, text: stripAgentStreamErrorSuffix(data.text) };
     if (event.type === 'text' && typeof data.text === 'string' && !data.text) continue;
@@ -1938,8 +1941,31 @@ export function renderLarkCardElements(
   } else if (completed) {
     elements.push({ tag: 'markdown', content: `<font color='orange'>${tShared(locale, 'lark.card.noFinalOutput')}</font>`, text_size: 'notation', margin: '0px' });
   }
-  const unmanagedBackgroundNotice = completed ? extractUnmanagedBackgroundNotice(events) : undefined;
-  if (unmanagedBackgroundNotice && !finalText.includes('AgentDock 后台任务提醒')) {
+  const unmanagedNoticeData = completed ? extractUnmanagedBackgroundNoticeData(events) : undefined;
+  const unmanagedBackgroundNotice = unmanagedNoticeData
+    ? (locale === 'en-US' && (unmanagedNoticeData.tools !== undefined || unmanagedNoticeData.reason !== undefined)
+        ? formatUnmanagedBackgroundNotice({
+            reason: unmanagedNoticeData.reason as any,
+            unmanagedTools: (unmanagedNoticeData.tools ?? []).map(tool => ({
+              id: tool.id ?? '',
+              name: tool.name ?? '',
+              kind: (tool.kind ?? 'background_command') as any,
+              ...(tool.command ? { command: tool.command } : {}),
+              ...(tool.backgroundTaskId ? { backgroundTaskId: tool.backgroundTaskId } : {}),
+              isPersistentService: false
+            }))
+          }, 'en-US')
+        : (unmanagedNoticeData.message ?? formatUnmanagedBackgroundNotice({
+            reason: unmanagedNoticeData.reason as any,
+            unmanagedTools: []
+          }, locale)))
+    : undefined;
+  if (
+    unmanagedBackgroundNotice
+    && !finalText.includes('AgentDock 后台任务提醒')
+    && !finalText.includes('AgentDock 系统提醒')
+    && !finalText.includes('AgentDock System Notice')
+  ) {
     elements.push({
       tag: 'markdown',
       element_id: 'acpx_unmanaged_background_notice',

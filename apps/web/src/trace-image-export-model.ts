@@ -1,8 +1,11 @@
 import {
+  cleanUnmanagedBackgroundNoticeText,
   defaultOutputPluginRegistry,
+  formatUnmanagedBackgroundNoticeBody,
   isAssistantReplyOrigin,
   parseAssistantReplyOrigin,
-  type Locale
+  type Locale,
+  type UnmanagedBackgroundNoticeToolSummary
 } from '@agent-dock/agent-dock-shared';
 import { bi, getCurrentLocale } from './i18n';
 import { formatSendTime } from './send-time';
@@ -1646,15 +1649,36 @@ function buildSingleTraceShareSection(
         blocks
       };
     } else if (event.type === 'warning') {
-      const markdown = redact(event.data.text ?? '');
+      const isUnmanagedBackground = event.data.warningKind === 'unmanaged_background';
+      const isToolLoop = event.data.warningKind === 'tool_loop';
+      const rawWarningText = isUnmanagedBackground
+        ? ((typeof event.data.reason === 'string' || Array.isArray(event.data.tools))
+            ? formatUnmanagedBackgroundNoticeBody(
+                {
+                  ...(typeof event.data.reason === 'string' ? { reason: event.data.reason } : {}),
+                  ...(Array.isArray(event.data.tools) ? { tools: event.data.tools as UnmanagedBackgroundNoticeToolSummary[] } : {})
+                },
+                locale
+              )
+            : cleanUnmanagedBackgroundNoticeText(
+                typeof event.data.message === 'string' && event.data.message.trim()
+                  ? event.data.message
+                  : (event.data.text ?? '')
+              ))
+        : (event.data.text ?? event.data.message ?? '');
+      const markdown = redact(rawWarningText);
       entry = {
         id,
         turnId: section.turnId,
         kind: 'warning',
         role: 'system',
-        speakerLabel: event.data.warningKind === 'skill'
-          ? bi('Skill 提示', 'Skill Prompt', locale)
-          : bi('Agent 警告', 'Agent Warning', locale),
+        speakerLabel: isUnmanagedBackground
+          ? bi('AgentDock 系统提醒', 'AgentDock System Notice', locale)
+          : isToolLoop
+            ? bi('连续工具调用失败告警', 'Repeated Tool Failures Detected', locale)
+            : event.data.warningKind === 'skill'
+              ? bi('Skill 提示', 'Skill Prompt', locale)
+              : bi('Agent 警告', 'Agent Warning', locale),
         anonymizedSpeakerLabel: bi('提示', 'Notice', locale),
         timestamp: event.timestamp,
         markdown,

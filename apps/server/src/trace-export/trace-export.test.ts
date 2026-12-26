@@ -828,4 +828,46 @@ describe('granular redaction rule isolation', () => {
     expect(fOut.tokenLine).toContain('sk-proj-1234567890abcdefghijklmnop');
     expect(fieldsOnly.countsByRule.fields).toBeGreaterThanOrEqual(3);
   });
+
+  it('labels legacy systemNotice text events as system entries rather than assistant output in Markdown trace export (#203)', async () => {
+    const repos = createRepositories(':memory:');
+    try {
+      await repos.sessions.save({
+        id: 'ses_sys_notice',
+        agentId: 'codex',
+        state: 'completed',
+        cwd: '/tmp/workspace',
+        model: 'gpt-5.3-codex',
+        runId: 'run_sys_1',
+        createdAt: '2026-12-26T10:00:00.000Z',
+        updatedAt: '2026-12-26T10:01:00.000Z'
+      });
+      await repos.tasks.save({
+        id: 'task_sys_1',
+        sessionId: 'ses_sys_notice',
+        prompt: '跑评估',
+        finalText: '已在后台启动。',
+        status: 'completed',
+        createdAt: '2026-12-26T10:00:00.000Z',
+        updatedAt: '2026-12-26T10:01:00.000Z'
+      });
+      await repos.events.append({ id: 'es1', sessionId: 'ses_sys_notice', sequence: 1, type: 'text', timestamp: '2026-12-26T10:00:00.000Z', data: { role: 'user', taskId: 'task_sys_1', text: '跑评估' } });
+      await repos.events.append({ id: 'es2', sessionId: 'ses_sys_notice', sequence: 2, type: 'text', timestamp: '2026-12-26T10:00:05.000Z', data: { role: 'assistant', text: '已在后台启动。' } });
+      await repos.events.append({ id: 'es3', sessionId: 'ses_sys_notice', sequence: 3, type: 'text', timestamp: '2026-12-26T10:00:06.000Z', data: { role: 'assistant', text: '> **⚠ AgentDock 后台任务提醒**：测试', systemNotice: 'unmanaged_background' } });
+
+      const ds = createReposTraceDataSource(repos, { appVersion: '0.4.50' });
+      const { content: md } = await exportTraceToString(ds, {
+        sessionId: 'ses_sys_notice',
+        scope: 'session',
+        format: 'md',
+        lang: 'en',
+        now: () => FIXED_NOW
+      });
+      expect(md).toContain('#2 · Assistant');
+      expect(md).toContain('#3 · System Turn (`unmanaged_background`)');
+      expect(md).not.toContain('#3 · Assistant');
+    } finally {
+      repos.close();
+    }
+  });
 });

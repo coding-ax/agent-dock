@@ -3133,28 +3133,55 @@ describe('Lark trace rendering', () => {
     expect(JSON.stringify(elements)).not.toContain('Warning:');
   });
 
-  it('renders standalone unmanaged-background risk notice on Lark card when not already in final_output, and avoids duplicates (#160)', () => {
-    const noticeText = '> **⚠ AgentDock 后台任务提醒**：检测到未由 AgentDock 托管的后台进程（`IsDaemon=true`：`python3 -u eval.py`）。ACPX 按轮次收口，本轮结束后该后台任务的退出、报错或完成事件**不会**自动同步到当前会话，也**不会**推送飞书通知。';
-    // 场景 A：末尾带输出插件 XML 时，notice 仅落在 status + Warning，不拼进 final_output，飞书卡片需补渲染独立橙色提示
-    const standalone = renderLarkCardElements([
-      agentEvent(1, 'text', { text: '任务仍在后台运行。\n<agentdock-ask-user-question id="q1"><question id="a"><prompt>确认？</prompt><option value="yes">是</option></question></agentdock-ask-user-question>' }),
-      agentEvent(2, 'status', { state: 'acpx_sync_guard', phase: 'unmanaged_background_notice', reason: 'unmanaged_background_tool', message: noticeText }),
-      agentEvent(3, 'text', { text: `Warning: ${noticeText.replace(/^>\s*/, '').replace(/\*\*/g, '')}` })
-    ], config, true);
-    const banner = standalone.find((el: any) => el.element_id === 'acpx_unmanaged_background_notice') as any;
-    expect(banner).toBeDefined();
-    expect(String(banner.content)).toContain('AgentDock 后台任务提醒');
-    expect(String(banner.content)).toContain('不会**推送飞书通知');
-
-    // 场景 B：普通回复中 notice 已拼进 final_output 正文，飞书卡片不应重复渲染第二条提示
-    const inline = renderLarkCardElements([
+  it('renders standalone unmanaged-background risk notice on Lark card without polluting final_output, including legacy systemNotice events (#160, #203)', () => {
+    const noticeText = '**⚠ AgentDock 系统提醒**（仅展示，不进入模型上下文）：检测到未由 AgentDock 托管的后台进程（`IsDaemon=true`：`python3 -u eval.py`）。对话结束后，该后台任务的退出、报错或完成事件**不会**自动同步到会话，也**不会**推送飞书通知。';
+    // 场景 A：新版仅落盘 status(unmanaged_background_notice)，不注入任何 assistant text 事件 -> final_output 纯净，独立橙色提示块正确展示
+    const decoupled = renderLarkCardElements([
       agentEvent(1, 'text', { text: '任务仍在后台运行。' }),
-      agentEvent(2, 'status', { state: 'acpx_sync_guard', phase: 'unmanaged_background_notice', reason: 'unmanaged_background_tool', message: noticeText }),
-      agentEvent(3, 'text', { text: `\n\n${noticeText}` })
+      agentEvent(2, 'status', {
+        state: 'acpx_sync_guard',
+        phase: 'unmanaged_background_notice',
+        reason: 'unmanaged_background_tool',
+        tools: [{ id: 'tc-1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py' }],
+        message: noticeText
+      })
     ], config, true);
-    expect(inline.find((el: any) => el.element_id === 'acpx_unmanaged_background_notice')).toBeUndefined();
-    const finalEl = inline.find((el: any) => el.element_id === 'final_output') as any;
-    expect(String(finalEl?.content ?? '')).toContain('AgentDock 后台任务提醒');
+    const decoupledFinal = decoupled.find((el: any) => el.element_id === 'final_output') as any;
+    expect(String(decoupledFinal?.content ?? '')).toBe('任务仍在后台运行。');
+    const decoupledBanner = decoupled.find((el: any) => el.element_id === 'acpx_unmanaged_background_notice') as any;
+    expect(decoupledBanner).toBeDefined();
+    expect(String(decoupledBanner.content)).toContain('AgentDock 系统提醒');
+    expect(String(decoupledBanner.content)).toContain('不会**推送飞书通知');
+
+    // 场景 B：英文 locale 卡片自动输出英文独立提示
+    const decoupledEn = renderLarkCardElements([
+      agentEvent(1, 'text', { text: 'Task is running in background.' }),
+      agentEvent(2, 'status', {
+        state: 'acpx_sync_guard',
+        phase: 'unmanaged_background_notice',
+        reason: 'unmanaged_background_tool',
+        tools: [{ id: 'tc-1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py' }],
+        message: noticeText
+      })
+    ], config, true, false, { locale: 'en-US' });
+    const enBanner = decoupledEn.find((el: any) => el.element_id === 'acpx_unmanaged_background_notice') as any;
+    expect(enBanner).toBeDefined();
+    expect(String(enBanner.content)).toContain('AgentDock System Notice');
+    expect(String(enBanner.content)).toContain('python3 -u eval.py');
+
+    // 场景 C：兼容旧版 v0.4.48–v0.4.50 落库的带 systemNotice 文本事件 -> compactTrace 跳过系统提示，不并入 final_output，仍由独立提示块呈现且无重复
+    const legacyNotice = '> **⚠ AgentDock 后台任务提醒**：检测到未由 AgentDock 托管的后台进程（`IsDaemon=true`：`python3 -u eval.py`）。ACPX 按轮次收口，本轮结束后该后台任务的退出、报错或完成事件**不会**自动同步到当前会话，也**不会**推送飞书通知。';
+    const legacy = renderLarkCardElements([
+      agentEvent(1, 'text', { text: '任务仍在后台运行。' }),
+      agentEvent(2, 'status', { state: 'acpx_sync_guard', phase: 'unmanaged_background_notice', reason: 'unmanaged_background_tool', message: legacyNotice }),
+      agentEvent(3, 'text', { role: 'assistant', text: `\n\n${legacyNotice}`, systemNotice: 'unmanaged_background' })
+    ], config, true);
+    const legacyFinal = legacy.find((el: any) => el.element_id === 'final_output') as any;
+    expect(String(legacyFinal?.content ?? '')).toBe('任务仍在后台运行。');
+    expect(String(legacyFinal?.content ?? '')).not.toContain('AgentDock 后台任务提醒');
+    const legacyBanner = legacy.find((el: any) => el.element_id === 'acpx_unmanaged_background_notice') as any;
+    expect(legacyBanner).toBeDefined();
+    expect(String(legacyBanner.content)).toContain('AgentDock 后台任务提醒');
   });
 
   it('收尾工具跑完之后用之前的文本当最终回复——Trae 答完再 group send 的形状', () => {

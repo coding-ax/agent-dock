@@ -1,4 +1,6 @@
 import {
+  ACP_IDLE_ASYNC_EVENT_SOURCE,
+  isSystemNoticeTextEvent,
   resolveSessionTitle,
   RuntimeError,
   sanitizeAgentTitle,
@@ -465,6 +467,8 @@ async function* iterateExportEvents(ctx: EventIterationContext): AsyncGenerator<
         && typeof dataObj.text === 'string'
         && !event.raw
         && !Array.isArray(dataObj.attachments)
+        && !isSystemNoticeTextEvent(event)
+        && dataObj.source !== ACP_IDLE_ASYNC_EVENT_SOURCE
         && (event.type === 'thinking' || (event.type === 'text' && role !== 'user'))
       );
 
@@ -599,9 +603,12 @@ function formatEventMarkdown(
     const role = typeof data?.role === 'string' ? data.role : 'assistant';
     const origin = typeof data?.origin === 'string' ? data.origin : undefined;
     const isUser = role === 'user';
+    const isSystemNotice = !isUser && isSystemNoticeTextEvent(event);
     const headingRole = isUser
       ? (origin ? strings.roleSystem(origin) : strings.roleUser)
-      : strings.roleAssistant;
+      : isSystemNotice
+        ? strings.roleSystem(String(data?.systemNotice ?? 'system_notice'))
+        : strings.roleAssistant;
     const mergedTag = event.mergedCount && event.mergedCount > 1 ? ` (${strings.mergedChunksNote(event.mergedCount)})` : '';
     const lines: string[] = [`#### [${timeRange}] ${seq} · ${headingRole}${mergedTag}`, ''];
     if (isUser && event.taskId) {

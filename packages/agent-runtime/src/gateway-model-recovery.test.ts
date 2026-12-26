@@ -49,6 +49,35 @@ describe('session-context-bridge & error classification', () => {
     expect(buildSessionContextBridge([], {})).toBeUndefined();
   });
 
+  it('strips legacy runtime unmanaged-background notices from historical task.finalText before replaying into context bridge (#203)', () => {
+    const legacyNotice = '> **⚠ AgentDock 后台任务提醒**：检测到本轮可能依赖宿主内置后台异步通知。ACPX 按轮次收口，本轮结束后该后台任务的退出、报错或完成事件**不会**自动同步到当前会话，也**不会**推送飞书通知。如需长时间无人值守并自动回报，请改用 `agent-dock task start` 或 `agent-dock schedule`，或稍后主动查询日志/进度。';
+    const tasks = [
+      {
+        id: 't-legacy',
+        sessionId: 's1',
+        prompt: '启动评估脚本',
+        finalText: `已在后台启动 eval.py。\n\n${legacyNotice}`,
+        status: 'completed',
+        createdAt: '2026-01-01T00:00:01Z',
+        updatedAt: '2026-01-01T00:00:02Z'
+      },
+      {
+        id: 't-notice-only',
+        sessionId: 's1',
+        prompt: '仅触发提醒的旧轮次',
+        finalText: legacyNotice,
+        status: 'interrupted',
+        createdAt: '2026-01-01T00:00:03Z',
+        updatedAt: '2026-01-01T00:00:04Z'
+      }
+    ];
+    const bridge = buildSessionContextBridge(tasks, {});
+    expect(bridge).toContain('[第 1 轮 · 助手]\n已在后台启动 eval.py。');
+    expect(bridge).not.toContain('AgentDock 后台任务提醒');
+    expect(bridge).not.toContain('ACPX 按轮次收口');
+    expect(bridge).not.toContain('仅触发提醒的旧轮次');
+  });
+
   it('distinguishes cross-gateway/thinking-signature incompatibility from quota/auth/network errors', () => {
     // 无条件可重建（Claude thinking signature / Codex encrypted_content / provider mismatch / session ended）
     expect(isRecoverableTurnSessionError('400 invalid_request_error: Invalid signature in thinking block', { recentlySwitched: false })).toBe(true);

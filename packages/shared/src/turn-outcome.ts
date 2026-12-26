@@ -34,10 +34,21 @@ const isTerminalToolStatus = (status: string) => status === 'completed' || statu
 /** 明确表示「仍在执行」的状态。未知状态不计入未解决，避免新增状态字面量把正常轮次判失败。 */
 const isPendingToolStatus = (status: string) => status === 'running' || status === 'pending' || status === 'started' || status === 'in_progress';
 
+/**
+ * 判断一条 text 事件是否属于 runtime 曾落盘的系统提示（如历史 v0.4.48–v0.4.50 的 `systemNotice: 'unmanaged_background'`）。
+ * 此类事件不是模型正文，不应参与最终输出选取、流式拼接或归属到助手名下。
+ */
+export function isSystemNoticeTextEvent(entry: TurnOutcomeEntry): boolean {
+  return entry.type === 'text'
+    && typeof entry.data?.systemNotice === 'string'
+    && entry.data.systemNotice.trim().length > 0;
+}
+
 const isAssistantText = (entry: TurnOutcomeEntry) =>
   entry.type === 'text'
   && entry.data?.role !== 'user'
-  && entry.data?.source !== ACP_IDLE_ASYNC_EVENT_SOURCE;
+  && entry.data?.source !== ACP_IDLE_ASYNC_EVENT_SOURCE
+  && !isSystemNoticeTextEvent(entry);
 
 const isToolEntry = (entry: TurnOutcomeEntry) => entry.type === 'tool_call' || entry.type === 'tool_result';
 
@@ -969,39 +980,156 @@ export function buildAcpxDeferredWaitCorrectionPrompt(
   return `${ACPX_DEFERRED_WAIT_CORRECTION_PROMPT}\n\n[本轮检测到的未收口内置后台调用] ${summary}。`;
 }
 
-export function formatUnmanagedBackgroundNotice(
-  detection: Pick<DeferredAsyncTurnDetection, 'unmanagedTools' | 'reason'>
-): string {
-  const labels = detection.unmanagedTools
-    .filter(tool => !tool.isPersistentService)
-    .slice(0, 2)
-    .map(tool => {
-      if (tool.kind === 'builtin_schedule') return `内置定时任务（\`${tool.name}\`）`;
-      if (tool.kind === 'daemon_command') {
-        return tool.command
-          ? `后台进程（\`IsDaemon=true\`：\`${truncateInlineCommand(tool.command)}\`）`
-          : '后台进程（`IsDaemon=true`）';
-      }
-      return tool.command
-        ? `内置后台命令（\`${truncateInlineCommand(tool.command)}\`）`
-        : '内置后台命令';
-    });
-  const detail = labels.length > 0
-    ? `检测到未由 AgentDock 托管的${labels.join('、')}`
-    : '检测到本轮可能依赖宿主内置后台异步通知';
-  return `> **⚠ AgentDock 后台任务提醒**：${detail}。ACPX 按轮次收口，本轮结束后该后台任务的退出、报错或完成事件**不会**自动同步到当前会话，也**不会**推送飞书通知。如需长时间无人值守并自动回报，请改用 \`agent-dock task start\` 或 \`agent-dock schedule\`，或稍后主动查询日志/进度。`;
+export interface UnmanagedBackgroundNoticeToolSummary {
+  id?: string;
+  name?: string;
+  kind?: UnmanagedBackgroundToolKind | string;
+  command?: string;
+  backgroundTaskId?: string;
+  isPersistentService?: boolean;
 }
 
-/** 从本轮事件中提取由 runtime 落盘的非托管后台风险提示文本（若存在）。 */
-export function extractUnmanagedBackgroundNotice(entries: readonly TurnOutcomeEntry[]): string | undefined {
+export interface UnmanagedBackgroundNoticeData {
+  reason?: DeferredAsyncWaitReason | string;
+  tools?: readonly UnmanagedBackgroundNoticeToolSummary[];
+  message?: string;
+}
+
+const UNMANAGED_BACKGROUND_NOTICE_PREFIX_RE =
+  /^(?:warning:\s*)?(?:>\s*)?(?:\*\*⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)\*\*(?:（[^）\n]*）|\([^)\n]*\))?|⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)(?:（[^）\n]*）|\([^)\n]*\))?)[：:]\s*/i;
+
+const LEGACY_UNMANAGED_BACKGROUND_NOTICE_TAIL_RE =
+  /(?:(?:\r?\n){1,2}|^)(?:>\s*)?(?:\*\*⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)\*\*(?:（[^）\n]*）|\([^)\n]*\))?|⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)(?:（[^）\n]*）|\([^)\n]*\))?)[：:][^\n]*(?:不会\*?\*?自动同步|will\s+\*?\*?not\*?\*?\s+automatically\s+sync|agent-dock\s+task\s+start)[^\n]*\s*$/i;
+
+/**
+ * 清理旧版/带标题前缀的非托管后台提示文案，供带独立标题栏的系统提示卡片复用。
+ */
+export function cleanUnmanagedBackgroundNoticeText(raw: string): string {
+  return raw.trim().replace(UNMANAGED_BACKGROUND_NOTICE_PREFIX_RE, '').trim();
+}
+
+/**
+ * 剥离旧版 runtime（v0.4.48–v0.4.50）曾误拼到 `task.finalText` 末尾的「AgentDock 后台任务提醒」段落，
+ * 防止历史落库记录经由上下文衔接或交接摘要回流进后续模型 prompt。
+ */
+export function stripLegacyUnmanagedBackgroundNotice(text: string): string {
+  if (!text) return text;
+  if (!/AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)/i.test(text)) return text;
+  return text.replace(LEGACY_UNMANAGED_BACKGROUND_NOTICE_TAIL_RE, '').trimEnd();
+}
+
+/**
+ * 生成 AgentDock 非托管后台任务系统提醒的正文（系统视角、中英双语，不含模型回复口吻与引用前缀）。
+ * 既供 runtime 写入 `status(phase='unmanaged_background_notice')` 的 `message`，也供 Web/分享图/飞书按当前语言渲染。
+ */
+export function formatUnmanagedBackgroundNoticeBody(
+  input: {
+    reason?: DeferredAsyncWaitReason | string;
+    unmanagedTools?: readonly UnmanagedBackgroundNoticeToolSummary[];
+    tools?: readonly UnmanagedBackgroundNoticeToolSummary[];
+  },
+  locale: 'zh-CN' | 'en-US' = 'zh-CN'
+): string {
+  const rawTools = input.unmanagedTools ?? input.tools ?? [];
+  const activeTools = rawTools
+    .filter(tool => tool.isPersistentService !== true)
+    .slice(0, 2);
+
+  if (locale === 'en-US') {
+    const labels = activeTools.map(tool => {
+      if (tool.kind === 'builtin_schedule') {
+        return tool.name ? `built-in scheduled task (\`${tool.name}\`)` : 'built-in scheduled task';
+      }
+      if (tool.kind === 'daemon_command') {
+        return tool.command
+          ? `background process (\`IsDaemon=true\`: \`${truncateInlineCommand(tool.command)}\`)`
+          : 'background process (`IsDaemon=true`)';
+      }
+      return tool.command
+        ? `host background command (\`${truncateInlineCommand(tool.command)}\`)`
+        : 'host background command';
+    });
+    const detail = labels.length > 0
+      ? `Detected unmanaged ${labels.join(' and ')}`
+      : 'Detected a task that may rely on host-native background async notifications';
+    return `${detail}. After this turn ends, exit, error, or completion events from that background task will **not** automatically sync to this session or push Lark notifications. For unattended runs with automatic reporting, use \`agent-dock task start\` or \`agent-dock schedule\`, or check progress manually later.`;
+  }
+
+  const labels = activeTools.map(tool => {
+    if (tool.kind === 'builtin_schedule') {
+      return tool.name ? `内置定时任务（\`${tool.name}\`）` : '内置定时任务';
+    }
+    if (tool.kind === 'daemon_command') {
+      return tool.command
+        ? `后台进程（\`IsDaemon=true\`：\`${truncateInlineCommand(tool.command)}\`）`
+        : '后台进程（`IsDaemon=true`）';
+    }
+    return tool.command
+      ? `内置后台命令（\`${truncateInlineCommand(tool.command)}\`）`
+      : '内置后台命令';
+  });
+  const detail = labels.length > 0
+    ? `检测到未由 AgentDock 托管的${labels.join('、')}`
+    : '检测到本次任务可能依赖宿主内置后台异步通知';
+  return `${detail}。对话结束后，该后台任务的退出、报错或完成事件**不会**自动同步到会话，也**不会**推送飞书通知。如需长时间无人值守并自动回报，请改用 \`agent-dock task start\` 或 \`agent-dock schedule\`，或稍后主动查询日志/进度。`;
+}
+
+export function formatUnmanagedBackgroundNotice(
+  detection: Pick<DeferredAsyncTurnDetection, 'unmanagedTools' | 'reason'>,
+  locale: 'zh-CN' | 'en-US' = 'zh-CN'
+): string {
+  const body = formatUnmanagedBackgroundNoticeBody(detection, locale);
+  if (locale === 'en-US') {
+    return `**⚠ AgentDock System Notice** (display only, not in model context): ${body}`;
+  }
+  return `**⚠ AgentDock 系统提醒**（仅展示，不进入模型上下文）：${body}`;
+}
+
+function readNoticeTools(value: unknown): UnmanagedBackgroundNoticeToolSummary[] | undefined {
+  if (!Array.isArray(value)) return undefined;
+  const tools: UnmanagedBackgroundNoticeToolSummary[] = [];
+  for (const item of value) {
+    const rec = recordOf(item);
+    if (!rec) continue;
+    const id = readStringField(rec, ['id']);
+    const name = readStringField(rec, ['name']);
+    const kind = readStringField(rec, ['kind']);
+    const command = readStringField(rec, ['command']);
+    const backgroundTaskId = readStringField(rec, ['backgroundTaskId']);
+    tools.push({
+      ...(id ? { id } : {}),
+      ...(name ? { name } : {}),
+      ...(kind ? { kind } : {}),
+      ...(command ? { command } : {}),
+      ...(backgroundTaskId ? { backgroundTaskId } : {})
+    });
+  }
+  return tools;
+}
+
+/** 从本轮事件中提取由 runtime 落盘的非托管后台风险提示结构化数据（若存在）。 */
+export function extractUnmanagedBackgroundNoticeData(entries: readonly TurnOutcomeEntry[]): UnmanagedBackgroundNoticeData | undefined {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index]!;
     if (entry.type !== 'status') continue;
     const data = recordOf(entry.data);
     if (data?.state === 'acpx_sync_guard' && data?.phase === 'unmanaged_background_notice') {
-      const msg = readStringField(data, ['message']);
-      if (msg) return msg;
+      const message = readStringField(data, ['message']);
+      const reason = readStringField(data, ['reason']);
+      const tools = readNoticeTools(data.tools);
+      if (message || reason || (tools && tools.length > 0)) {
+        return {
+          ...(reason ? { reason } : {}),
+          ...(tools !== undefined ? { tools } : {}),
+          ...(message ? { message } : {})
+        };
+      }
     }
   }
   return undefined;
+}
+
+/** 从本轮事件中提取由 runtime 落盘的非托管后台风险提示文本（若存在）。 */
+export function extractUnmanagedBackgroundNotice(entries: readonly TurnOutcomeEntry[]): string | undefined {
+  return extractUnmanagedBackgroundNoticeData(entries)?.message;
 }

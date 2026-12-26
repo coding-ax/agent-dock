@@ -1068,5 +1068,46 @@ describe('Execution Engine timeline & degradation UI', () => {
     expect(enLoopHtml).toContain('Repeated Tool Failures Detected');
     expect(enLoopHtml).toContain('25 consecutive tool call failures');
     expect(CJK_RE.test(enLoopHtml)).toBe(false);
+
+    // 5. Issue #203: unmanaged_background_notice renders as an explicitly attributed AgentDock runtime notice (never "Agent Warning") in zh-CN & en-US
+    const bgNoticeTimeline = buildTimeline([
+      { id: 'u_bg', sequence: 1, type: 'text', timestamp: '2026-12-26T10:00:00.000Z', data: { role: 'user', text: '跑个评估', taskId: 't_bg' } },
+      { id: 'a_bg', sequence: 2, type: 'text', timestamp: '2026-12-26T10:00:05.000Z', data: { role: 'assistant', text: '已在后台启动 eval.py。' } },
+      {
+        id: 's_bg',
+        sequence: 3,
+        type: 'status',
+        timestamp: '2026-12-26T10:00:06.000Z',
+        data: {
+          state: 'acpx_sync_guard',
+          phase: 'unmanaged_background_notice',
+          reason: 'unmanaged_background_tool',
+          tools: [{ id: 'tc1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py' }],
+          message: '**⚠ AgentDock 系统提醒**（仅展示，不进入模型上下文）：检测到未由 AgentDock 托管的后台进程。'
+        }
+      }
+    ]);
+    const bgNotices = bgNoticeTimeline.filter(e => e.type === 'warning' && e.data.warningKind === 'unmanaged_background');
+    expect(bgNotices).toHaveLength(1);
+
+    setLocalePreference('zh-CN');
+    const zhBgHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' }, createElement(TimelineItem, { event: bgNotices[0]!, sessionId: 's_bg' }))
+    );
+    expect(zhBgHtml).toContain('AgentDock 系统提醒');
+    expect(zhBgHtml).toContain('仅展示 · 不进入上下文');
+    expect(zhBgHtml).toContain('data-notice-source="runtime"');
+    expect(zhBgHtml).toContain('python3 -u eval.py');
+    expect(zhBgHtml).not.toContain('Agent 警告');
+
+    setLocalePreference('en-US');
+    const enBgHtml = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' }, createElement(TimelineItem, { event: bgNotices[0]!, sessionId: 's_bg' }))
+    );
+    expect(enBgHtml).toContain('AgentDock System Notice');
+    expect(enBgHtml).toContain('Display only · Not in context');
+    expect(enBgHtml).toContain('python3 -u eval.py');
+    expect(enBgHtml).not.toContain('Agent Warning');
+    expect(CJK_RE.test(enBgHtml)).toBe(false);
   });
 });

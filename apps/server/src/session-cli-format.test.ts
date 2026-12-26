@@ -109,6 +109,16 @@ describe('session-cli transcript formatting', () => {
     expect(output).toContain('### 系统 · 后台通知\n⚠️ **后台任务异常通知**');
   });
 
+  it('labels legacy runtime systemNotice text events as system notices instead of assistant replies (#203)', () => {
+    const output = formatTranscript([
+      event({ sequence: 1, type: 'text', data: { text: '跑个评估', role: 'user' } }),
+      event({ sequence: 2, type: 'text', data: { text: '已在后台启动。', role: 'assistant' } }),
+      event({ sequence: 3, type: 'text', data: { text: '\n\n> **⚠ AgentDock 后台任务提醒**：测试', role: 'assistant', systemNotice: 'unmanaged_background' } })
+    ]);
+    expect(output).toContain('### 助手\n已在后台启动。');
+    expect(output).toContain('### 系统 · 运行提醒\n> **⚠ AgentDock 后台任务提醒**：测试');
+  });
+
   it('lists sessions one per line with stable fields', () => {
     const output = formatSessionList([
       { id: 'ses_1', agentId: 'claude', state: 'idle', cwd: '/tmp/a', updatedAt: '2026-09-17T00:00:00Z' },

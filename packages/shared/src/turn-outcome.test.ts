@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ACPX_SYNC_GUARD_MAX_RETRIES, agentWarningPrefix, antigravityAuthErrorPattern, buildAcpxDeferredWaitCorrectionPrompt, detectDeferredAsyncTurn, detectUnmanagedBackgroundToolCalls, extractAgentStreamErrorSuffix, extractTurnStatusFailure, extractUnmanagedBackgroundNotice, findUnrecoveredStatusFailure, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, hasUnresolvedToolCalls, isAgentAuthErrorText, isAgentStreamErrorText, isAgentWarningText, isDeferredAsyncWaitText, isPersistentServiceCommand, isPersistentServiceUserRequest, isTurnActivity, isTurnStatusFailure, pickFinalAssistantEntry, pickFinalAssistantText, stripAgentStreamErrorSuffix, unresolvedToolCallsAfterAnswer } from './turn-outcome.js';
+import { ACPX_SYNC_GUARD_MAX_RETRIES, agentWarningPrefix, antigravityAuthErrorPattern, buildAcpxDeferredWaitCorrectionPrompt, cleanUnmanagedBackgroundNoticeText, detectDeferredAsyncTurn, detectUnmanagedBackgroundToolCalls, extractAgentStreamErrorSuffix, extractTurnStatusFailure, extractUnmanagedBackgroundNotice, extractUnmanagedBackgroundNoticeData, findUnrecoveredStatusFailure, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, formatUnmanagedBackgroundNoticeBody, hasUnresolvedToolCalls, isAgentAuthErrorText, isAgentStreamErrorText, isAgentWarningText, isDeferredAsyncWaitText, isPersistentServiceCommand, isPersistentServiceUserRequest, isSystemNoticeTextEvent, isTurnActivity, isTurnStatusFailure, pickFinalAssistantEntry, pickFinalAssistantText, stripAgentStreamErrorSuffix, stripLegacyUnmanagedBackgroundNotice, unresolvedToolCallsAfterAnswer } from './turn-outcome.js';
 
 const text = (value: string, role: 'user' | 'assistant' = 'assistant') => ({ type: 'text', data: { role, text: value } });
 const thinking = () => ({ type: 'thinking', data: { text: '…' } });
@@ -343,12 +343,17 @@ describe('后台进程的进度推送', () => {
     expect(completedLongReport.length).toBeGreaterThan(600);
     expect(isDeferredAsyncWaitText(completedLongReport)).toBe(false);
 
-    // 系统生成的非托管后台风险提示本身绝不会自触发
+    // 系统生成的非托管后台风险提示本身绝不会自触发（中英文均如此）
     const selfNotice = formatUnmanagedBackgroundNotice({
       reason: 'unmanaged_background_tool',
       unmanagedTools: [{ id: 'tc1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py', isPersistentService: false }]
     });
     expect(isDeferredAsyncWaitText(selfNotice)).toBe(false);
+    const selfNoticeEn = formatUnmanagedBackgroundNotice({
+      reason: 'unmanaged_background_tool',
+      unmanagedTools: [{ id: 'tc1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py', isPersistentService: false }]
+    }, 'en-US');
+    expect(isDeferredAsyncWaitText(selfNoticeEn)).toBe(false);
 
     expect(isDeferredAsyncWaitText('')).toBe(false);
     expect(isDeferredAsyncWaitText(undefined)).toBe(false);
@@ -524,6 +529,37 @@ describe('后台进程的进度推送', () => {
     expect(extractUnmanagedBackgroundNotice([
       { type: 'status', data: { state: 'acpx_sync_guard', phase: 'unmanaged_background_notice', message: '> **⚠ AgentDock 后台任务提醒**：测试' } }
     ])).toBe('> **⚠ AgentDock 后台任务提醒**：测试');
+    expect(extractUnmanagedBackgroundNoticeData([
+      {
+        type: 'status',
+        data: {
+          state: 'acpx_sync_guard',
+          phase: 'unmanaged_background_notice',
+          reason: 'unmanaged_background_tool',
+          tools: [{ id: 'tc1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py' }],
+          message: '**⚠ AgentDock 系统提醒**（仅展示，不进入模型上下文）：测试'
+        }
+      }
+    ])).toEqual({
+      reason: 'unmanaged_background_tool',
+      tools: [{ id: 'tc1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py' }],
+      message: '**⚠ AgentDock 系统提醒**（仅展示，不进入模型上下文）：测试'
+    });
+
+    // 6. Issue #203：历史 systemNotice 文本事件绝不计入 assistant 最终输出，历史落库的 task.finalText 也能安全剥离
+    const legacyNoticeBlock = '> **⚠ AgentDock 后台任务提醒**：检测到本轮可能依赖宿主内置后台异步通知。ACPX 按轮次收口，本轮结束后该后台任务的退出、报错或完成事件**不会**自动同步到当前会话，也**不会**推送飞书通知。如需长时间无人值守并自动回报，请改用 `agent-dock task start` 或 `agent-dock schedule`，或稍后主动查询日志/进度。';
+    expect(isSystemNoticeTextEvent({ type: 'text', data: { role: 'assistant', text: legacyNoticeBlock, systemNotice: 'unmanaged_background' } })).toBe(true);
+    expect(isSystemNoticeTextEvent({ type: 'text', data: { role: 'assistant', text: '普通正文' } })).toBe(false);
+    expect(pickFinalAssistantText([
+      { type: 'text', data: { role: 'assistant', text: '模型真实回复。' } },
+      { type: 'text', data: { role: 'assistant', text: `\n\n${legacyNoticeBlock}`, systemNotice: 'unmanaged_background' } }
+    ])).toBe('模型真实回复。');
+    expect(stripLegacyUnmanagedBackgroundNotice(`模型真实回复。\n\n${legacyNoticeBlock}`)).toBe('模型真实回复。');
+    expect(stripLegacyUnmanagedBackgroundNotice(legacyNoticeBlock)).toBe('');
+    expect(stripLegacyUnmanagedBackgroundNotice('模型讨论：我们在排查 AgentDock 后台任务提醒的归属问题。')).toBe('模型讨论：我们在排查 AgentDock 后台任务提醒的归属问题。');
+    expect(cleanUnmanagedBackgroundNoticeText(legacyNoticeBlock)).toContain('检测到本轮可能依赖宿主内置后台异步通知');
+    expect(cleanUnmanagedBackgroundNoticeText(legacyNoticeBlock)).not.toContain('AgentDock 后台任务提醒');
+    expect(formatUnmanagedBackgroundNoticeBody({ reason: 'unmanaged_background_tool', tools: [{ kind: 'daemon_command', command: 'python3 eval.py' }] }, 'en-US')).toContain('python3 eval.py');
   });
 });
 

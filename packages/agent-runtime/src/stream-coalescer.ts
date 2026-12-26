@@ -35,6 +35,7 @@ export function isCoalescableStreamDelta(input: StreamDeltaInput): input is Stre
   if (!data || typeof data.text !== 'string') return false;
   if (input.type === 'text' && (data.role ?? DEFAULT_ROLE) === 'user') return false;
   if (input.type === 'text' && data.source === ACP_IDLE_ASYNC_EVENT_SOURCE) return false;
+  if (input.type === 'text' && typeof data.systemNotice === 'string' && data.systemNotice.trim().length > 0) return false;
   return true;
 }
 

@@ -1124,4 +1124,51 @@ describe('Issue #111: virtual scrolling, search filtering, entry-level caching, 
     expect(bottomHtml).not.toContain('data-testid="share-multi-item-event:long_u_1"');
     expect(CJK_RE.test(bottomHtml)).toBe(false);
   });
+
+  it('Issue #203: exports unmanaged_background runtime notice with AgentDock System Notice attribution instead of Agent Warning', () => {
+    const timeline = buildTimeline([
+      { id: 'u203', sequence: 1, type: 'text', timestamp: '2026-12-26T10:00:00.000Z', data: { role: 'user', text: '跑长评估', taskId: 't203' } },
+      { id: 'a203', sequence: 2, type: 'text', timestamp: '2026-12-26T10:00:05.000Z', data: { role: 'assistant', text: '已启动后台评估。' } },
+      {
+        id: 's203',
+        sequence: 3,
+        type: 'status',
+        timestamp: '2026-12-26T10:00:06.000Z',
+        data: {
+          state: 'acpx_sync_guard',
+          phase: 'unmanaged_background_notice',
+          reason: 'unmanaged_background_tool',
+          tools: [{ id: 'tc1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py' }],
+          message: '**⚠ AgentDock 系统提醒**（仅展示，不进入模型上下文）：检测到未由 AgentDock 托管的后台进程。'
+        }
+      }
+    ]);
+    const sections = buildTimelineSections(timeline, [
+      { id: 't203', sessionId: sampleSession.id, prompt: '跑长评估', status: 'completed', createdAt: '2026-12-26T10:00:00.000Z', updatedAt: '2026-12-26T10:00:06.000Z' }
+    ]);
+    const zhEntries = buildTraceShareEntries({
+      sections,
+      assistantLabel: 'Codex',
+      autoRedact: false,
+      traceDetail: 'expanded',
+      locale: 'zh-CN'
+    }).entries;
+    const zhNotice = zhEntries.find(entry => entry.kind === 'warning');
+    expect(zhNotice?.speakerLabel).toBe('AgentDock 系统提醒');
+    expect(zhNotice?.markdown).toContain('python3 -u eval.py');
+    expect(zhNotice?.speakerLabel).not.toBe('Agent 警告');
+
+    const enEntries = buildTraceShareEntries({
+      sections,
+      assistantLabel: 'Codex',
+      autoRedact: false,
+      traceDetail: 'expanded',
+      locale: 'en-US'
+    }).entries;
+    const enNotice = enEntries.find(entry => entry.kind === 'warning');
+    expect(enNotice?.speakerLabel).toBe('AgentDock System Notice');
+    expect(enNotice?.markdown).toContain('python3 -u eval.py');
+    expect(enNotice?.speakerLabel).not.toBe('Agent Warning');
+    expect(CJK_RE.test(enNotice?.markdown ?? '')).toBe(false);
+  });
 });

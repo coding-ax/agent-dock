@@ -1,3 +1,5 @@
+import { stripLegacyUnmanagedBackgroundNotice } from '@agent-dock/agent-dock-shared';
+
 /**
  * 小猫的一生：自动整理、两种交接与老化的纯逻辑。
  *
@@ -1125,12 +1127,15 @@ export function buildHandoffPackage(input: BuildHandoffPackageInput): HandoffPac
     successor: { name: input.successorName, generation: input.predecessor.generation + 1 },
     metrics: input.metrics,
     ...(input.letter ? { letter: { ...input.letter, summary: clip(input.letter.summary, 2_400) } } : {}),
-    recentTurns: executed.map(task => ({
-      at: task.createdAt,
-      ...(task.origin ? { origin: task.origin } : {}),
-      prompt: clip(task.prompt, 360),
-      ...(task.finalText ? { reply: clip(task.finalText, 520) } : {})
-    })),
+    recentTurns: executed.map(task => {
+      const sanitizedReply = task.finalText ? stripLegacyUnmanagedBackgroundNotice(task.finalText).trim() : '';
+      return {
+        at: task.createdAt,
+        ...(task.origin ? { origin: task.origin } : {}),
+        prompt: clip(task.prompt, 360),
+        ...(sanitizedReply ? { reply: clip(sanitizedReply, 520) } : {})
+      };
+    }),
     openTasks: input.openTasks
       .filter(task => task.state !== 'closed' && !task.archivedAt)
       .slice(0, 30)

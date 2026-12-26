@@ -80,6 +80,7 @@ describe('写入侧流式分片合并', () => {
     expect(isCoalescableStreamDelta({ type: 'thinking', data: { text: 'x' } })).toBe(true);
     expect(isCoalescableStreamDelta({ type: 'text', data: { text: 'x' } })).toBe(true);
     expect(isCoalescableStreamDelta({ type: 'text', data: { text: '提问', role: 'user' } })).toBe(false);
+    expect(isCoalescableStreamDelta({ type: 'text', data: { text: 'notice', role: 'assistant', systemNotice: 'unmanaged_background' } })).toBe(false);
     expect(isCoalescableStreamDelta({ type: 'text', data: { text: 'x' }, raw: '{"x":1}' })).toBe(false);
     expect(isCoalescableStreamDelta({ type: 'status', data: { text: 'state' } })).toBe(false);
     expect(isCoalescableStreamDelta({ type: 'text', data: {} })).toBe(false);
