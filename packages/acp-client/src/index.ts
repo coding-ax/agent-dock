@@ -432,6 +432,12 @@ export interface AcpxAdapterOptions {
   idleUpdateDebounceMs?: number;
   /** 空闲态 ACP 异步通知最长等待上限（毫秒，默认 15000ms）。 */
   idleUpdateMaxWaitMs?: number;
+  /**
+   * send() 遇到持久化 ACP 会话丢失/不兼容时是否在驱动内部静默重建并直接重放原 prompt。
+   * 默认为 true（供独立使用 AcpxAdapter 时自愈）；由 AgentDockRuntime 托管时设为 false，
+   * 交由上层 runTask() 统一执行带历史上下文摘要（context bridge）与副作用守卫的重建重试（#198）。
+   */
+  recoverMissingSessionOnSend?: boolean;
 }
 type SessionAgentConfig = AgentConfig & { reasoningEffort?: string };
 
@@ -2276,7 +2282,7 @@ export class AcpxAdapter {
           await this.recoverUnadvertisedModel(error);
           continue;
         }
-        if (!recoveredMissingSession && this.isSessionLoadIncompatibleError(error)) {
+        if (this.options.recoverMissingSessionOnSend !== false && !recoveredMissingSession && this.isSessionLoadIncompatibleError(error)) {
           recoveredMissingSession = true;
           this.sessionRebuiltOnLastStart = true;
           this.resumeSessionDisabled = true;
@@ -2321,9 +2327,23 @@ export class AcpxAdapter {
     this.handle = undefined;
     this.cachedConfigOptions = undefined;
     this.steeringSupported = undefined;
+    let closeError: unknown;
     try {
-      if (handle) await this.runtime.close({ handle, reason: 'AgentDock stop' });
-      if (options.discardSession) await this.resetPersistentState();
+      if (handle) {
+        try {
+          await this.runtime.close({ handle, reason: 'AgentDock stop' });
+        } catch (error) {
+          closeError = error;
+        }
+      }
+      if (options.discardSession) {
+        try {
+          await this.resetPersistentState();
+        } catch (resetError) {
+          if (closeError === undefined) throw resetError;
+        }
+      }
+      if (closeError !== undefined) throw closeError;
     } finally {
       this.idleAsyncBridge.dispose();
     }
