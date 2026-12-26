@@ -1,4 +1,6 @@
 import {
+  ACP_ASYNC_UPDATE_ORIGIN,
+  ACP_IDLE_ASYNC_EVENT_SOURCE,
   ASK_USER_QUESTION_ANSWER_ORIGIN,
   ASSISTANT_ANSWER_ORIGIN,
   ASSISTANT_REPLY_ORIGIN,
@@ -9,6 +11,7 @@ import {
   OUTPUT_PLUGIN_INTERACTION_ORIGIN_PREFIX,
   parseAssistantReplyOrigin,
   pickFinalAssistantText,
+  redactAsyncNoticeText,
   resolveOutputPluginEnabled,
   stripRecoveryVisiblePrefix,
   TASK_RECOVERY_ORIGIN,
@@ -111,6 +114,7 @@ export const KNOWN_TURN_ORIGINS = [
   ASSISTANT_ANSWER_ORIGIN,
   'schedule',
   TASK_RECOVERY_ORIGIN,
+  ACP_ASYNC_UPDATE_ORIGIN,
   'board-mention',
   'emoji',
   'lark',
@@ -263,6 +267,15 @@ export function classifyTurnSource(input: {
     };
   }
 
+  if (origin === ACP_ASYNC_UPDATE_ORIGIN) {
+    return {
+      category: 'web',
+      badge: tShared(locale, 'lark.sync.badge.acpAsync'),
+      label: tShared(locale, 'lark.sync.label.acpAsync'),
+      tagColor: 'orange'
+    };
+  }
+
   if (origin === 'board-mention') {
     return {
       category: 'web',
@@ -367,8 +380,8 @@ export function classifyTurnSource(input: {
 
 export function isTurnCategoryEnabled(config: LarkTurnSyncConfig, category: LarkSyncTurnCategory, taskOrigin?: string | null): boolean {
   if (!config.enabled) return false;
-  // 断点续跑轮次属于被动中断的延续：只要总同步开关开启，始终同步回原绑定飞书群/私聊，不受 web 子开关误挡。
-  if (taskOrigin === TASK_RECOVERY_ORIGIN) return true;
+  // 断点续跑轮次与空闲态后台异步通知属于被动延续/告警：只要总同步开关开启，始终同步回原绑定飞书群/私聊，不受 web 子开关误挡。
+  if (taskOrigin === TASK_RECOVERY_ORIGIN || taskOrigin === ACP_ASYNC_UPDATE_ORIGIN) return true;
   return config.sources[category] === true;
 }
 
@@ -416,10 +429,10 @@ export function redactSensitiveContent(text: string, extraSecrets: readonly (str
       result = result.replaceAll(trimmed, '[REDACTED]');
     }
   }
-  result = result
-    .replace(/(agentdock_group_tools_token\s*[=:]\s*['"]?)([^\s'",}\]]+)/gi, '$1[REDACTED]')
-    .replace(/(Authorization\s*:\s*Bearer\s+)([^\s'",}\]]+)/gi, '$1[REDACTED]')
-    .replace(/(app_secret\s*[=:"']+\s*)([^\s'",}\]]+)/gi, '$1[REDACTED]')
+  result = redactAsyncNoticeText(result)
+    .replace(/(agentdock_group_tools_token\s*[=:]\s*['"]?)(?!\[REDACTED\])([^\s'",}\])]+)/gi, '$1[REDACTED]')
+    .replace(/(Authorization\s*:\s*Bearer\s+)(?!\[REDACTED\])([^\s'",}\])]+)/gi, '$1[REDACTED]')
+    .replace(/(app_secret\s*[=:"']+\s*)(?!\[REDACTED\])([^\s'",}\])]+)/gi, '$1[REDACTED]')
     .replace(/\bv1\.[A-Za-z0-9_-]{32,}\b/g, '[REDACTED]');
   return redactLarkCredentials(result);
 }
@@ -772,6 +785,7 @@ export class LarkTurnSyncService {
   private readonly activeTurns = new Map<string, ActiveSyncedTurn>();
   private readonly settlingTerminalTasks = new Set<string>();
   private readonly syncedTerminalTasks = new Set<string>();
+  private readonly recentAsyncSyncs = new Map<string, number>();
   private readonly sentMilestones = new Set<string>();
   private readonly inflightOperations = new Set<Promise<unknown>>();
   private readonly nowMs: () => number;
@@ -2083,10 +2097,21 @@ export class LarkTurnSyncService {
           : undefined;
       if (!persisted?.length) return fallback;
       const scoped = eventsForRuntimeTask(persisted, taskId);
-      if (!scoped.length) return fallback;
-      const seen = new Set(scoped.map(item => item.id));
+      if (scoped.length) {
+        const seen = new Set(scoped.map(item => item.id));
+        const extra = fallback.filter(item => !seen.has(item.id));
+        return extra.length ? [...scoped, ...extra] : scoped;
+      }
+      // 空闲态 ACP 异步通知没有 user/task 锚点，精确按 source + taskId 捞回本条事件，绝不回退到历史轮次。
+      const asyncScoped = persisted.filter(item =>
+        item.type === 'text'
+        && (item.data as Record<string, unknown> | undefined)?.source === ACP_IDLE_ASYNC_EVENT_SOURCE
+        && (item.data as Record<string, unknown> | undefined)?.taskId === taskId
+      );
+      if (!asyncScoped.length) return fallback;
+      const seen = new Set(asyncScoped.map(item => item.id));
       const extra = fallback.filter(item => !seen.has(item.id));
-      return extra.length ? [...scoped, ...extra] : scoped;
+      return extra.length ? [...asyncScoped, ...extra] : asyncScoped;
     } catch {
       return fallback;
     }
@@ -2140,6 +2165,20 @@ export class LarkTurnSyncService {
     const taskId = event.taskId;
     if (taskId && (this.syncedTerminalTasks.has(taskId) || this.settlingTerminalTasks.has(taskId))) {
       return { action: 'skipped', reason: 'already_synced' };
+    }
+    if (event.taskOrigin === ACP_ASYNC_UPDATE_ORIGIN) {
+      const dedupKey = `${event.sessionId}:${event.kind}:${event.summary ?? event.error ?? ''}`;
+      const nowAt = this.nowMs();
+      const prevAt = this.recentAsyncSyncs.get(dedupKey);
+      if (prevAt !== undefined && nowAt - prevAt < 30_000) {
+        return { action: 'skipped', reason: 'async_cooldown_deduped' };
+      }
+      this.recentAsyncSyncs.set(dedupKey, nowAt);
+      if (this.recentAsyncSyncs.size > 500) {
+        for (const [key, at] of this.recentAsyncSyncs) {
+          if (nowAt - at > 5 * 60_000) this.recentAsyncSyncs.delete(key);
+        }
+      }
     }
     if (taskId) this.settlingTerminalTasks.add(taskId);
     try {
@@ -2195,6 +2234,15 @@ export class LarkTurnSyncService {
         ? Date.parse(taskRecord.createdAt)
         : Math.max(0, this.nowMs() - (event.durationMs ?? 0));
       const secrets = this.secretsFor(botConfig);
+      const syncLocale = getActiveServerLocale();
+      const asyncFallbackTitle = taskOrigin === ACP_ASYNC_UPDATE_ORIGIN && !prompt.trim()
+        ? tShared(
+            syncLocale,
+            event.kind === 'failed'
+              ? 'lark.sync.taskName.acpAsyncFailed'
+              : 'lark.sync.taskName.acpAsyncCompleted'
+          )
+        : undefined;
       turn = {
         sessionId: event.sessionId,
         ...(event.sessionSource ? { sessionSource: event.sessionSource } : {}),
@@ -2206,7 +2254,7 @@ export class LarkTurnSyncService {
         source,
         prompt,
         ...(taskOrigin ? { taskOrigin } : {}),
-        taskName: formatSyncedTaskName(prompt, source, this.pluginRegistry, taskOrigin, secrets),
+        taskName: asyncFallbackTitle ?? formatSyncedTaskName(prompt, source, this.pluginRegistry, taskOrigin, secrets, syncLocale),
         startedAt,
         events: [],
         sentViaGroupTool: false,
@@ -2271,7 +2319,14 @@ export class LarkTurnSyncService {
       const reloaded = await this.reloadTurnEvents(turn.sessionId, turn.botConfig, turn.events, taskId);
       turn.events = reloaded;
 
-      const rawFinalFromEvents = pickFinalAssistantText(turn.events);
+      const rawAsyncEventText = turn.taskOrigin === ACP_ASYNC_UPDATE_ORIGIN
+        ? turn.events
+            .filter(item => item.type === 'text' && (item.data as Record<string, unknown> | undefined)?.source === ACP_IDLE_ASYNC_EVENT_SOURCE)
+            .map(item => (typeof (item.data as Record<string, unknown> | undefined)?.text === 'string' ? String((item.data as Record<string, unknown>).text).trim() : ''))
+            .filter(Boolean)
+            .join('\n\n')
+        : '';
+      const rawFinalFromEvents = rawAsyncEventText || pickFinalAssistantText(turn.events);
       const rawFinalText = rawFinalFromEvents || event.summary || taskRecord?.finalText || '';
       const redactedFinalText = redactSensitiveContent(rawFinalText, secrets);
       const redactedError = event.error ? redactSensitiveContent(event.error, secrets) : undefined;
@@ -2513,7 +2568,18 @@ export class LarkTurnSyncService {
       }
 
       // 4. Trace 卡片模式（quietReply: false）：复用机器人既有卡片样式发往/更新原绑定位置（话题绑定则严格回复回原话题）
-      let renderEvents = turn.events.map(item => sanitizeEventForSync(item, secrets));
+      let renderEvents = turn.events.map(item => {
+        const sanitized = sanitizeEventForSync(item, secrets);
+        if (
+          turn.taskOrigin === ACP_ASYNC_UPDATE_ORIGIN
+          && sanitized.type === 'text'
+          && (sanitized.data as Record<string, unknown> | undefined)?.source === ACP_IDLE_ASYNC_EVENT_SOURCE
+        ) {
+          const { source: _ignoredSource, ...restData } = sanitized.data as Record<string, unknown>;
+          return { ...sanitized, data: restData };
+        }
+        return sanitized;
+      });
       const hasAssistantTextInEvents = Boolean(pickFinalAssistantText(renderEvents));
       if (!hasAssistantTextInEvents && redactedFinalText.trim()) {
         renderEvents = [

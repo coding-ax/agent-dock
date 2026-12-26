@@ -1,7 +1,7 @@
 import type { DockEvent, Task } from './api';
 import { bi, getCurrentLocale } from './i18n';
 import { busyStates } from './session-states';
-import { agentWarningPrefix, isAgentStreamErrorText, isCarriedOverToolCall, isTurnActivity, isTurnStatusFailure, pickFinalAssistantEntry, stripAgentStreamErrorSuffix, summarizeHerderBlockedPrompt, type Locale } from '@agent-dock/agent-dock-shared';
+import { ACP_IDLE_ASYNC_EVENT_SOURCE, agentWarningPrefix, isAgentStreamErrorText, isCarriedOverToolCall, isTurnActivity, isTurnStatusFailure, pickFinalAssistantEntry, stripAgentStreamErrorSuffix, summarizeHerderBlockedPrompt, type Locale } from '@agent-dock/agent-dock-shared';
 
 /** 表情触发的轮次（飞书 reaction；也用于兼容历史静默触发记录）：没有用户气泡。 */
 export const EMOJI_TRIGGER_ORIGIN = 'emoji';
@@ -485,7 +485,9 @@ function applyTimelineEvent(state: TimelineBuildState, event: DockEvent, showRaw
 
   if (current.type === 'text' && role !== 'user') {
     const rawText = typeof current.data.text === 'string' ? current.data.text : '';
-    if (!state.breakAssistantTextMerge && previous?.type === 'text' && (previous.data.role ?? 'assistant') !== 'user') {
+    const isAsyncNotice = current.data.source === ACP_IDLE_ASYNC_EVENT_SOURCE;
+    const prevIsAsyncNotice = previous?.data?.source === ACP_IDLE_ASYNC_EVENT_SOURCE;
+    if (!state.breakAssistantTextMerge && !isAsyncNotice && !prevIsAsyncNotice && previous?.type === 'text' && (previous.data.role ?? 'assistant') !== 'user') {
       previous.data.text = `${previous.data.text ?? ''}${rawText}`;
       previous.sequence = current.sequence;
       previous.timestamp = current.timestamp;
@@ -888,7 +890,9 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
   const turns: TimelineEvent[][] = [];
   for (const event of timeline) {
     const userMessage = event.type === 'text' && event.data.role === 'user';
-    if (userMessage || !turns.length) turns.push([]);
+    const asyncNotice = event.type === 'text' && event.data.source === ACP_IDLE_ASYNC_EVENT_SOURCE;
+    const prevTurnIsAsyncNotice = turns.at(-1)?.[0]?.data?.source === ACP_IDLE_ASYNC_EVENT_SOURCE;
+    if (userMessage || asyncNotice || prevTurnIsAsyncNotice || !turns.length) turns.push([]);
     turns.at(-1)!.push(event);
   }
   // If a startup herder_blocked card arrived before the first user message (during session boot or
@@ -910,6 +914,9 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
 
   return turns.flatMap((turn, turnIndex) => {
     const userMessage = turn.find(event => event.type === 'text' && event.data.role === 'user');
+    const asyncNoticeEvent = !userMessage && turn[0]?.type === 'text' && turn[0]?.data.source === ACP_IDLE_ASYNC_EVENT_SOURCE
+      ? turn[0]
+      : undefined;
     const messageTaskId = userMessage?.data.taskId ?? userMessage?.data.steeredTaskId;
     const task = typeof messageTaskId === 'string' ? tasksById.get(messageTaskId) : undefined;
     // 轮中不中断引导（mid-turn steering）落库状态立即为终态 `steered`，但它附属于正在运行的 targetTask：
@@ -918,12 +925,18 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
       ? tasksById.get(userMessage.data.targetTaskId)
       : undefined;
     const effectiveTask = targetTask ?? task;
-    const terminal = effectiveTask ? terminalTaskStatuses.has(effectiveTask.status) : turnIndex < turns.length - 1;
-    const turnTaskStatus = effectiveTask?.status ?? (terminal ? 'completed' : 'running');
+    const terminal = asyncNoticeEvent
+      ? true
+      : effectiveTask ? terminalTaskStatuses.has(effectiveTask.status) : turnIndex < turns.length - 1;
+    const turnTaskStatus = asyncNoticeEvent
+      ? (asyncNoticeEvent.data.outcome === 'failed' ? 'failed' : 'completed')
+      : (effectiveTask?.status ?? (terminal ? 'completed' : 'running'));
     // 发送时间取落库的任务创建时间；早期数据没有 task 记录时退回这一轮用户事件的到达时间。
     // 只在终态挂出去，排队/执行中的那一轮不会拿运行时间冒充发送时间。
-    const sentAt = task?.createdAt ?? userMessage?.timestamp;
-    const turnId = `turn-${messageTaskId ?? userMessage?.id ?? turn[0]!.id}`;
+    const sentAt = asyncNoticeEvent ? undefined : (task?.createdAt ?? userMessage?.timestamp);
+    const turnId = asyncNoticeEvent
+      ? `turn-async-${asyncNoticeEvent.data.taskId ?? asyncNoticeEvent.id}`
+      : `turn-${messageTaskId ?? userMessage?.id ?? turn[0]!.id}`;
     // 完成时间取任务落库的 updatedAt；早期没有 task 记录时退回这一轮最后一条事件的时间。
     // 两者都只在终态挂出：进行中的 updatedAt 是心跳，不是完成时刻。
     const completedAt = terminal ? effectiveTask?.updatedAt ?? turn.at(-1)?.timestamp : undefined;

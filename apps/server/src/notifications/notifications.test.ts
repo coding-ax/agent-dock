@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
 import { createHmac } from 'node:crypto';
-import type { RuntimeTurnEvent } from '@agent-dock/agent-dock-shared';
+import { ACP_ASYNC_UPDATE_ORIGIN, type RuntimeTurnEvent } from '@agent-dock/agent-dock-shared';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { buildApp } from '../app.js';
@@ -440,6 +440,41 @@ describe('notifications: REST API、离机判定与测试推送', () => {
       await new Promise(resolve => setTimeout(resolve, 20));
       expect(sseReceived).toHaveLength(2);
       expect(deliveredBodies).toHaveLength(2);
+
+      // 空闲态 ACP 异步通知（无 durationMs）：不受 minDurationSec 抑制，且 30s 内相同内容去重
+      const firstAsync = await notifications.handleTurnEvent(makeTurnEvent({
+        id: 'tevt_async_1',
+        kind: 'failed',
+        taskId: 'async_1',
+        taskOrigin: ACP_ASYNC_UPDATE_ORIGIN,
+        durationMs: undefined,
+        summary: '后台部署脚本执行失败',
+        error: 'exit code 1'
+      }));
+      expect(firstAsync).toEqual({ dispatched: true });
+      const dupAsync = await notifications.handleTurnEvent(makeTurnEvent({
+        id: 'tevt_async_2',
+        kind: 'failed',
+        taskId: 'async_2',
+        taskOrigin: ACP_ASYNC_UPDATE_ORIGIN,
+        durationMs: undefined,
+        summary: '后台部署脚本执行失败',
+        error: 'exit code 1'
+      }));
+      expect(dupAsync).toEqual({ dispatched: false, reason: 'cooldown_deduped' });
+      const completedAsync = await notifications.handleTurnEvent(makeTurnEvent({
+        id: 'tevt_async_3',
+        kind: 'completed',
+        taskId: 'async_3',
+        taskOrigin: ACP_ASYNC_UPDATE_ORIGIN,
+        durationMs: undefined,
+        summary: '后台构建已完成'
+      }));
+      expect(completedAsync).toEqual({ dispatched: true });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(sseReceived).toHaveLength(4);
+      expect(sseReceived[2]!.kind).toBe('failed');
+      expect(sseReceived[3]!.kind).toBe('completed');
       unsub();
     } finally {
       await notifications.close();

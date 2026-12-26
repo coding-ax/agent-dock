@@ -10,6 +10,7 @@
  */
 import { EventEmitter } from 'node:events';
 import {
+  ACP_ASYNC_UPDATE_ORIGIN,
   makeId,
   now,
   RuntimeError,
@@ -272,11 +273,14 @@ export class NotificationService {
     const decision = evaluateNotificationRule(event, config, { isAssistantSubtask, isScheduledSession });
     if (!decision.notify) return { dispatched: false, reason: decision.reason };
 
-    // 同会话/任务短窗口防重复（待审批 30s 去重；同 taskId 终态 10s 去重）
-    const cooldownMs = decision.kind === 'waiting_approval' ? 30_000 : 10_000;
+    // 同会话/任务短窗口防重复（待审批与空闲态异步通知 30s 按内容去重；同 taskId 终态 10s 去重）
+    const isAcpAsync = event.taskOrigin === ACP_ASYNC_UPDATE_ORIGIN;
+    const cooldownMs = decision.kind === 'waiting_approval' || isAcpAsync ? 30_000 : 10_000;
     const fingerprint = decision.kind === 'waiting_approval'
       ? `${event.sessionId}:waiting_approval:${event.summary ?? ''}`
-      : `${event.sessionId}:${event.taskId ?? 'no-task'}:${decision.kind}`;
+      : isAcpAsync
+        ? `${event.sessionId}:acp-async:${decision.kind}:${event.summary ?? event.error ?? ''}`
+        : `${event.sessionId}:${event.taskId ?? 'no-task'}:${decision.kind}`;
     if (this.isDuplicate(fingerprint, cooldownMs)) {
       return { dispatched: false, reason: 'cooldown_deduped' };
     }

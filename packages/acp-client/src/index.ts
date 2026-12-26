@@ -24,19 +24,21 @@ import { readCodexThreadName } from './codex-thread-name.js';
 import { computeAgentRuntimeFingerprint } from './gateway-fingerprint.js';
 
 import { resolveAcpxAgentArgv } from './acpx-argv.js';
+import { AcpIdleAsyncBridge, type AcpIdleAsyncFlushReason } from './idle-async-bridge.js';
 export { resolveAcpxAgentArgv };
 export * from './external-sessions.js';
 export * from './ssh-agent.js';
 export * from './ssh-detached-driver.js';
 export * from './gateway-fingerprint.js';
+export * from './idle-async-bridge.js';
 
 /**
- * `type` 除了共享的事件词汇，还有一条 acpx 适配层私有的 `session_title`：
- * 它描述的是会话元数据（Agent 给这个会话起的名字），不是对话内容。
- * runtime 会拦截它、只落库不进时间线，所以它**不会**出现在 events 表或前端轨迹里，
- * 也就不该混进 `EventType`（那个联合是前端要逐个渲染的）。
+ * `type` 除了共享的事件词汇，还有 acpx 适配层私有的内部事件：
+ * - `session_title`：Agent 给会话起的名字，runtime 只落库不进时间线；
+ * - `turn_usage` / `engine_meta`：用量统计与引擎元信息；
+ * - `idle_async_update`：回合结束后经 `onAcpMessage` 捕获并聚拢的空闲态后台异步通知。
  */
-export interface NormalizedDriverEvent { type: EventType | 'session_title' | 'turn_usage' | 'engine_meta'; data: any; raw?: string; silent?: boolean }
+export interface NormalizedDriverEvent { type: EventType | 'session_title' | 'turn_usage' | 'engine_meta' | 'idle_async_update'; data: any; raw?: string; silent?: boolean }
 export interface AcpxBuiltinAgent { id: string; argv: string[] }
 
 export interface ResolveExecutableOptions {
@@ -426,6 +428,10 @@ export interface AcpxAdapterOptions {
   controlTimeoutMs?: number;
   /** 当 Agent 配置中的 env 发生显式编辑（含删除旧网关变量）时，覆盖持久化记录里的 session_options.env。 */
   replaceSessionEnv?: boolean;
+  /** 空闲态 ACP 异步通知防抖聚拢窗口（毫秒，默认 1500ms）。 */
+  idleUpdateDebounceMs?: number;
+  /** 空闲态 ACP 异步通知最长等待上限（毫秒，默认 15000ms）。 */
+  idleUpdateMaxWaitMs?: number;
 }
 type SessionAgentConfig = AgentConfig & { reasoningEffort?: string };
 
@@ -1254,12 +1260,18 @@ export class AcpxAdapter {
   private lastModelSwitchOutcome?: AcpSetModelResult['outcome'];
   private hadExistingRecordOnStart = false;
   private replaceSessionEnvPending: boolean;
+  private readonly idleAsyncBridge: AcpIdleAsyncBridge;
 
   constructor(readonly agent: SessionAgentConfig, private readonly options: AcpxAdapterOptions) {
     const cwd = agent.cwd ?? process.cwd(); this.sessionKey = options.sessionKey ?? `agentdock-${agent.id}`;
     this.permissionMode = agent.permissionMode;
     this.replaceSessionEnvPending = Boolean(options.replaceSessionEnv);
     this.controlTimeoutMs = options.controlTimeoutMs ?? Math.min(Math.max(1_000, agent.timeout * 1000), ACP_CONTROL_TIMEOUT_MS);
+    this.idleAsyncBridge = new AcpIdleAsyncBridge({
+      ...(options.idleUpdateDebounceMs !== undefined ? { debounceMs: options.idleUpdateDebounceMs } : {}),
+      ...(options.idleUpdateMaxWaitMs !== undefined ? { maxWaitMs: options.idleUpdateMaxWaitMs } : {}),
+      onUpdate: data => this.options.onEvent({ type: 'idle_async_update', data })
+    });
     this.sessionStore = createRuntimeStore({ stateDir: join(cwd, '.agentdock', 'acpx') });
     this.runtime = createAcpRuntime({
       cwd,
@@ -1267,6 +1279,7 @@ export class AcpxAdapter {
       agentRegistry: createAgentRegistry({ overrides: { [agent.id]: resolveAcpxAgentArgv(agent) } }),
       permissionMode: agent.permissionMode === 'full-trust' ? 'approve-all' : agent.permissionMode === 'deny-all' ? 'deny-all' : 'approve-reads',
       nonInteractivePermissions: 'fail', timeoutMs: agent.timeout * 1000,
+      onAcpMessage: (direction, message) => this.idleAsyncBridge.observeWireMessage(direction, message),
       onPermissionRequest: async request => {
         const raw = request.raw as any; const id = raw.toolCall?.toolCallId ?? `permission-${Date.now()}`;
         const candidate = flattenRiskText({ title: raw.toolCall?.title, input: raw.toolCall?.rawInput ?? raw.toolCall?.input ?? raw }).join('\n');
@@ -1791,7 +1804,28 @@ export class AcpxAdapter {
       throw new Error(`无法将 Claude 权限模式设为 ${mode}，已停止执行。`, { cause });
     }
   }
+  private async syncActiveAcpSessionId(): Promise<void> {
+    const handleAny = this.handle as { backendSessionId?: unknown; acpSessionId?: unknown } | undefined;
+    const fromHandle = typeof handleAny?.backendSessionId === 'string' && handleAny.backendSessionId.trim()
+      ? handleAny.backendSessionId.trim()
+      : typeof handleAny?.acpSessionId === 'string' && handleAny.acpSessionId.trim()
+        ? handleAny.acpSessionId.trim()
+        : undefined;
+    if (fromHandle) {
+      this.idleAsyncBridge.setActiveSessionId(fromHandle);
+      return;
+    }
+    const record = await this.sessionStore.load(this.sessionKey).catch(() => undefined);
+    if (typeof record?.acpSessionId === 'string' && record.acpSessionId.trim()) {
+      this.idleAsyncBridge.setActiveSessionId(record.acpSessionId.trim());
+    }
+  }
+  /** 供运行时在新回合写入用户锚点前或停机前主动冲刷缓冲区中的空闲态异步通知，避免跨轮次串序。 */
+  flushIdleAsyncUpdates(reason: AcpIdleAsyncFlushReason = 'new_turn'): void {
+    this.idleAsyncBridge.flush(reason);
+  }
   async start() {
+    this.idleAsyncBridge.setReady(false);
     this.sessionRebuiltOnLastStart = false;
     this.hadExistingRecordOnStart = Boolean(await this.sessionStore.load(this.sessionKey).catch(() => undefined));
     await this.resetWhenScopedEnvironmentChanged();
@@ -1854,6 +1888,8 @@ export class AcpxAdapter {
     // 老会话的标题回填：新建的会话这里记录里还是 null，读了等于没读；
     // 之前跑过、Agent 推过标题的会话，这一次打开就能把名字补上。
     await this.reportAgentTitle();
+    await this.syncActiveAcpSessionId();
+    this.idleAsyncBridge.setReady(true);
   }
   private async detectSteeringSupport(): Promise<void> {
     if (this.handle && typeof this.runtime.getCapabilities === 'function') {
@@ -2168,6 +2204,9 @@ export class AcpxAdapter {
       env: { ...process.env, ...this.agent.env }
     });
     const inactivity = new TurnInactivityTracker();
+    // 若上一轮结束后的空闲缓冲期仍有未冲刷的异步通知，在启动新回合前同步落盘，杜绝跨轮次串序或丢失。
+    this.idleAsyncBridge.flush('new_turn');
+    this.idleAsyncBridge.setInTurn(true);
     const turn = this.runtime.startTurn({ handle: this.handle!, text: prompt, mode: 'prompt', requestId, timeoutMs: 0 });
     this.turn = turn;
     try {
@@ -2199,6 +2238,10 @@ export class AcpxAdapter {
       }
       const streamEndedAt = Date.now();
       const result = await turn.result;
+      // acpx 的 turn.result 在 finalizeRuntimeTurn 清理 owner.activeTurn 后才 resolve；
+      // 此刻立即退出 inTurn 态，确保紧随 end_turn 到达的空闲态异步通知不会被 reportAgentTitle/reportTurnUsage 的磁盘 IO 窗口漏掉。
+      this.idleAsyncBridge.setInTurn(false);
+      await this.syncActiveAcpSessionId();
       if (result.status === 'failed') {
         const turnError = Object.assign(new Error(result.error.message), {
           ...(result.error.code ? { code: result.error.code } : {}),
@@ -2213,6 +2256,8 @@ export class AcpxAdapter {
       await this.reportTurnUsage(prevUsageKeys, prevCostUsd, requestId, timing.finish(streamEndedAt, finishedAt));
       this.options.onEvent({ type: 'completed', data: { stopReason: result.stopReason ?? result.status } });
     } finally {
+      this.idleAsyncBridge.setInTurn(false);
+      if (this.handle) this.idleAsyncBridge.setReady(true);
       if (this.turn === turn) this.turn = undefined;
       if (this.activeTiming === timing) this.activeTiming = undefined;
     }
@@ -2241,6 +2286,8 @@ export class AcpxAdapter {
           await this.applyPermissionMode();
           await this.applyReasoningEffort();
           await this.applyFastMode();
+          await this.syncActiveAcpSessionId();
+          this.idleAsyncBridge.setReady(true);
           continue;
         }
         throw error;
@@ -2257,6 +2304,9 @@ export class AcpxAdapter {
   async interrupt() { if (this.turn) await this.turn.cancel({ reason: 'AgentDock interrupt' }); else if (this.handle) await this.runtime.cancel({ handle: this.handle, reason: 'AgentDock interrupt' }); }
   async resume() { await this.start(); }
   async stop(options: { discardSession?: boolean } = {}) {
+    // 停机前先关闭空闲监听并同步冲刷尚未发送的缓冲通知，避免遗留定时器泄漏或丢失末条异步状态。
+    this.idleAsyncBridge.setReady(false);
+    this.idleAsyncBridge.flush('stop');
     for (const resolve of this.pendingPermissions.values()) resolve({ outcome: 'reject_once' });
     this.pendingPermissions.clear();
     const turn = this.turn;
@@ -2271,8 +2321,12 @@ export class AcpxAdapter {
     this.handle = undefined;
     this.cachedConfigOptions = undefined;
     this.steeringSupported = undefined;
-    if (handle) await this.runtime.close({ handle, reason: 'AgentDock stop' });
-    if (options.discardSession) await this.resetPersistentState();
+    try {
+      if (handle) await this.runtime.close({ handle, reason: 'AgentDock stop' });
+      if (options.discardSession) await this.resetPersistentState();
+    } finally {
+      this.idleAsyncBridge.dispose();
+    }
   }
   async resolvePermission(id: string, approved: boolean) { const resolve = this.pendingPermissions.get(id); if (!resolve) return false; this.pendingPermissions.delete(id); this.activeTiming?.onPermissionResolved(id, Date.now()); resolve({ outcome: approved ? 'allow_once' : 'reject_once' }); return true; }
   private async applyExtractedEffortOnLiveHandle(extractedEffort: string | undefined): Promise<string | undefined> {
@@ -2412,6 +2466,8 @@ export class AcpxAdapter {
       await this.applyPermissionMode().catch(() => undefined);
       await this.loadConfigOptions(true).catch(() => undefined);
       this.startedConfigFingerprint = await computeAgentRuntimeFingerprint(this.agent).catch(() => undefined);
+      await this.syncActiveAcpSessionId();
+      this.idleAsyncBridge.setReady(true);
     };
     try {
       await attemptRefresh(safeModel);
@@ -2472,6 +2528,8 @@ export class AcpxAdapter {
           await this.loadConfigOptions(true).catch(() => undefined);
         }
         this.startedConfigFingerprint = await computeAgentRuntimeFingerprint(this.agent).catch(() => undefined);
+        await this.syncActiveAcpSessionId();
+        this.idleAsyncBridge.setReady(true);
         this.lastModelSwitchOutcome = 'recycled';
         return;
       } catch (stage2Error) {
@@ -2525,6 +2583,8 @@ export class AcpxAdapter {
           await this.loadConfigOptions(true).catch(() => undefined);
         }
         this.startedConfigFingerprint = await computeAgentRuntimeFingerprint(this.agent).catch(() => undefined);
+        await this.syncActiveAcpSessionId();
+        this.idleAsyncBridge.setReady(true);
         this.lastModelSwitchOutcome = 'rebuilt';
         return;
       } catch (stage3Error) {

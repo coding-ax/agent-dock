@@ -12,7 +12,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import type { AgentConfig, AgentEvent, AskUserQuestionAnswerItem, AskUserQuestionAnswerPayload, AskUserQuestionSpec, ChannelReplyContext, ConfirmActionInteractionPayload, ConfirmActionSpec, ConfigRepository, ChannelMappingRepository, Locale, PermissionMode, ProjectRecord, RouteFallbackEntry, Session, SessionOrchestratorMode, TaskRecord, ToolRiskPolicy } from '@agent-dock/agent-dock-shared';
-import { isSessionOrchestratorActive, summarizeHerderBlockedPrompt, tShared } from '@agent-dock/agent-dock-shared';
+import { ACP_IDLE_ASYNC_EVENT_SOURCE, isSessionOrchestratorActive, summarizeHerderBlockedPrompt, tShared } from '@agent-dock/agent-dock-shared';
 import { degradeMarkdownForLark } from './output-plugins/gen-ui-degrade.js';
 import type { WatchCaseRoutingResolution } from '../assistant/service.js';
 import { classifyQuotaOrRateLimitError, formatRoutingTargetLabel, routingTargetKey } from '../assistant/routing-quota.js';
@@ -1149,7 +1149,9 @@ export function eventsForRuntimeTask(events: AgentEvent[], taskId: string) {
     const task = taskRecord(event);
     return task?.id === taskId && terminalTaskStates.has(task.status);
   });
-  return events.slice(anchor + 1, endOffset < 0 ? undefined : anchor + 1 + endOffset);
+  return events
+    .slice(anchor + 1, endOffset < 0 ? undefined : anchor + 1 + endOffset)
+    .filter(event => !((event.data as any)?.source === ACP_IDLE_ASYNC_EVENT_SOURCE && (event.data as any)?.taskId !== taskId));
 }
 
 const fenced = (value: unknown) => {

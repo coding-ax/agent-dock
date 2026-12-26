@@ -2,6 +2,7 @@ import { z } from 'zod';
 import safeRegex from 'safe-regex2';
 
 export * from './turn-outcome.js';
+export * from './acp-async.js';
 export * from './chat-name.js';
 export * from './session-title.js';
 export * from './lark-reaction-emoji.js';

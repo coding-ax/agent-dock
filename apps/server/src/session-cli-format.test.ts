@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { AgentEvent } from '@agent-dock/agent-dock-shared';
+import { ACP_IDLE_ASYNC_EVENT_SOURCE, type AgentEvent } from '@agent-dock/agent-dock-shared';
 import { formatSessionList, formatTranscript, sessionHeader, writeTranscript } from './session-cli-format.js';
 
 const event = (overrides: Partial<AgentEvent> & Pick<AgentEvent, 'type'>): AgentEvent => ({
@@ -97,6 +97,16 @@ describe('session-cli transcript formatting', () => {
     const chunks: string[] = [];
     writeTranscript([event({ type: 'thinking', data: { text: 'noise' } })], chunk => { chunks.push(chunk); });
     expect(chunks.join('')).toBe('');
+  });
+
+  it('separates idle ACP async notices from prior assistant prose in transcripts', () => {
+    const output = formatTranscript([
+      event({ sequence: 1, type: 'text', data: { text: '启动后台构建', role: 'user' } }),
+      event({ sequence: 2, type: 'text', data: { text: '已启动。', role: 'assistant' } }),
+      event({ sequence: 3, type: 'text', data: { text: '⚠️ **后台任务异常通知**\n\n构建失败。', role: 'assistant', source: ACP_IDLE_ASYNC_EVENT_SOURCE } })
+    ]);
+    expect(output).toContain('### 助手\n已启动。');
+    expect(output).toContain('### 系统 · 后台通知\n⚠️ **后台任务异常通知**');
   });
 
   it('lists sessions one per line with stable fields', () => {
