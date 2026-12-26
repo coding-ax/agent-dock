@@ -1,4 +1,5 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
@@ -42,6 +43,14 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
 const SOURCE_ROOTS = ['packages', 'apps', 'scripts'] as const;
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.mjs', '.cjs']);
 const SKIP_DIRS = new Set(['node_modules', 'dist', 'build', '.git', 'release', 'out', 'coverage', '.turbo', '.vite']);
+/**
+ * `.gitignore` 中的构建/运行时产物目录（按仓库相对路径精准排除，避免误伤 `apps/web/public/sw.js` 等受版本控制的源码文件）。
+ */
+const SKIP_REL_DIRS = new Set([
+  'apps/server/public',
+  'apps/desktop/runtime',
+  'apps/desktop/.smoke'
+]);
 const AGENTDOCK_IDENTIFIER_RE = /\b((?:AGENTDOCK|AGENT_DOCK|agentdock)_[A-Za-z0-9_]+)\b/g;
 const CJK_RE = /[\u4e00-\u9fff]/;
 
@@ -79,13 +88,14 @@ function collectProductionSourceFiles(root: string): string[] {
     if (!existsSync(dir)) return;
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
       const fullPath = join(dir, entry.name);
+      const rel = relative(root, fullPath).replaceAll('\\', '/');
       if (entry.isDirectory()) {
-        if (!SKIP_DIRS.has(entry.name)) walk(fullPath);
+        if (SKIP_DIRS.has(entry.name) || SKIP_REL_DIRS.has(rel)) continue;
+        walk(fullPath);
         continue;
       }
       if (!SOURCE_EXTENSIONS.has(extname(entry.name))) continue;
       if (/\.(?:test|spec)\.[cm]?[jt]sx?$/.test(entry.name)) continue;
-      const rel = relative(root, fullPath).replaceAll('\\', '/');
       if (rel.includes('/__tests__/')) continue;
       if (rel === 'packages/shared/src/env-registry.ts') continue;
       files.push(fullPath);
@@ -249,6 +259,41 @@ describe('env-registry metadata & architecture invariants (#187 Phase 1)', () =>
 });
 
 describe('env-registry static drift guards (source scan & .env.example sync)', () => {
+  it('excludes .gitignored build artifact dirs (e.g. apps/server/public) while keeping real public source files', () => {
+    const repoFiles = collectProductionSourceFiles(REPO_ROOT).map(file => relative(REPO_ROOT, file).replaceAll('\\', '/'));
+    for (const skippedDir of SKIP_REL_DIRS) {
+      expect(repoFiles.filter(file => file.startsWith(`${skippedDir}/`))).toEqual([]);
+    }
+
+    const tmpRoot = mkdtempSync(join(tmpdir(), 'agentdock-env-scan-'));
+    try {
+      const writeFixture = (relPath: string, content: string) => {
+        const full = join(tmpRoot, relPath);
+        mkdirSync(dirname(full), { recursive: true });
+        writeFileSync(full, content, 'utf8');
+      };
+      writeFixture('apps/server/public/assets/main-bundle.js', 'export const k = "AGENTDOCK_GHOST_BUNDLE_VAR";');
+      writeFixture('apps/desktop/runtime/agentdock/public/assets/bundle.js', 'export const k = "AGENTDOCK_DESKTOP_RUNTIME_VAR";');
+      writeFixture('apps/desktop/.smoke/run.js', 'export const k = "AGENTDOCK_DESKTOP_SMOKE_VAR";');
+      writeFixture('apps/web/public/sw.js', 'self.k = "AGENTDOCK_REAL_SW_VAR";');
+      writeFixture('apps/server/src/real.ts', 'export const k = process.env.AGENTDOCK_REAL_SRC_VAR;');
+
+      const scannedFiles = collectProductionSourceFiles(tmpRoot)
+        .map(file => relative(tmpRoot, file).replaceAll('\\', '/'))
+        .sort();
+      expect(scannedFiles).toEqual(['apps/server/src/real.ts', 'apps/web/public/sw.js']);
+
+      const scannedIds = scanAgentDockIdentifiers(tmpRoot);
+      expect(scannedIds.has('AGENTDOCK_REAL_SRC_VAR')).toBe(true);
+      expect(scannedIds.has('AGENTDOCK_REAL_SW_VAR')).toBe(true);
+      expect(scannedIds.has('AGENTDOCK_GHOST_BUNDLE_VAR')).toBe(false);
+      expect(scannedIds.has('AGENTDOCK_DESKTOP_RUNTIME_VAR')).toBe(false);
+      expect(scannedIds.has('AGENTDOCK_DESKTOP_SMOKE_VAR')).toBe(false);
+    } finally {
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
+
   it('registers every AGENTDOCK_* / AGENT_DOCK_* / agentdock_* env var referenced in production source code (zero omissions)', () => {
     const scanned = scanAgentDockIdentifiers(REPO_ROOT);
 
