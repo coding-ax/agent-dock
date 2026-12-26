@@ -69,8 +69,10 @@ describe('#31 Codex fast mode (parser, ACP adapter, runtime persistence, Lark bo
     expect(parseFastModeCommand('/fast')).toEqual({ kind: 'toggle' });
     expect(parseFastModeCommand('  /FAST  ')).toEqual({ kind: 'toggle' });
     expect(parseFastModeCommand('/fast on')).toEqual({ kind: 'set', enabled: true });
+    expect(parseFastModeCommand('/fast fast')).toEqual({ kind: 'set', enabled: true });
     expect(parseFastModeCommand('/fast 开启')).toEqual({ kind: 'set', enabled: true });
     expect(parseFastModeCommand('/fast off')).toEqual({ kind: 'set', enabled: false });
+    expect(parseFastModeCommand('/fast standard')).toEqual({ kind: 'set', enabled: false });
     expect(parseFastModeCommand('/fast 关')).toEqual({ kind: 'set', enabled: false });
     expect(parseFastModeCommand('/fast status')).toEqual({ kind: 'status' });
     expect(parseFastModeCommand('/fast 状态')).toEqual({ kind: 'status' });
@@ -92,12 +94,15 @@ describe('#31 Codex fast mode (parser, ACP adapter, runtime persistence, Lark bo
   it('maps Codex ACP fast-mode config option cleanly and replays fastMode on reconnect', async () => {
     const fastOpt = findFastModeConfigOption([
       { id: 'model', currentValue: 'gpt-5.4' },
-      { id: 'fast-mode', type: 'select', currentValue: 'off', options: [{ value: 'off' }, { value: 'on' }] }
+      { id: 'fast-mode', type: 'select', currentValue: 'off', options: [{ value: 'off' }, { value: 'fast' }] }
     ]);
     expect(fastOpt?.id).toBe('fast-mode');
     expect(parseFastModeOptionValue(fastOpt)).toBe(false);
-    expect(resolveFastModeTargetValue(fastOpt!, true)).toBe('on');
+    expect(resolveFastModeTargetValue(fastOpt!, true)).toBe('fast');
     expect(resolveFastModeTargetValue(fastOpt!, false)).toBe('off');
+    // 向后兼容旧版 codex-acp (<2.16.0) 仅通告 on/off 的目录
+    const legacyFastOpt = { id: 'fast-mode', type: 'select', currentValue: 'off', options: [{ value: 'off' }, { value: 'on' }] };
+    expect(resolveFastModeTargetValue(legacyFastOpt, true)).toBe('on');
 
     let currentFastValue = 'off';
     const setConfigCalls: Array<{ key: string; value: string }> = [];
@@ -115,7 +120,7 @@ describe('#31 Codex fast mode (parser, ACP adapter, runtime persistence, Lark bo
                 id: 'fast-mode',
                 type: 'select',
                 currentValue: currentFastValue,
-                options: [{ value: 'off', name: 'Off' }, { value: 'on', name: 'On' }]
+                options: [{ value: 'off', name: 'Standard' }, { value: 'fast', name: 'Fast' }]
               }
             ]
           }
@@ -132,7 +137,7 @@ describe('#31 Codex fast mode (parser, ACP adapter, runtime persistence, Lark bo
               id: 'fast-mode',
               type: 'select',
               currentValue: currentFastValue,
-              options: [{ value: 'off', name: 'Off' }, { value: 'on', name: 'On' }]
+              options: [{ value: 'off', name: 'Standard' }, { value: 'fast', name: 'Fast' }]
             }
           ]
         };
@@ -172,10 +177,10 @@ describe('#31 Codex fast mode (parser, ACP adapter, runtime persistence, Lark bo
     await adapter.start();
     expect(await adapter.getFastModeStatus()).toEqual({ supported: true, enabled: false });
     await adapter.setFastMode(true);
-    expect(setConfigCalls).toContainEqual({ key: 'fast-mode', value: 'on' });
+    expect(setConfigCalls).toContainEqual({ key: 'fast-mode', value: 'fast' });
     expect(await adapter.getFastModeStatus()).toEqual({ supported: true, enabled: true });
 
-    // 模拟重连：新实例携带持久化的 fastMode: true，启动后自动将 fast-mode 重放为 on
+    // 模拟重连：新实例携带持久化的 fastMode: true，启动后自动将 fast-mode 重放为 fast
     currentFastValue = 'off';
     const reconnected = new AcpxAdapter(
       {
@@ -201,7 +206,7 @@ describe('#31 Codex fast mode (parser, ACP adapter, runtime persistence, Lark bo
     (reconnected as any).runtime = fakeAcpxRuntime;
     (reconnected as any).sessionStore = sessionStore;
     await reconnected.start();
-    expect(currentFastValue).toBe('on');
+    expect(currentFastValue).toBe('fast');
     expect(await reconnected.getFastModeStatus()).toEqual({ supported: true, enabled: true });
   });
 

@@ -91,23 +91,26 @@ describe('ACP-first Agent model discovery', () => {
     await expect(probeModelsThroughAcpRuntime(target, probeInput, 10)).resolves.toMatchObject({ defaultModel: 'codex', source: 'acp' });
   });
 
-  it('keeps the local acpx patch limited to the hunks upstream has not absorbed yet', () => {
-    const patch = readFileSync(new URL('../../../patches/acpx@0.20.0.patch', import.meta.url), 'utf8');
+  it('keeps the local acpx patch limited to the 3 hunks upstream has not absorbed yet', () => {
+    const patch = readFileSync(new URL('../../../patches/acpx@0.27.4.patch', import.meta.url), 'utf8');
     const buildScript = readFileSync(new URL('../scripts/build.mjs', import.meta.url), 'utf8');
-    // Codex 的 app-server 释放 session writer 需要时间，stdin 关闭后的宽限期必须放宽到 4s。
+    // 1. Codex 的 app-server 释放 session writer 需要时间，stdin 关闭后的宽限期必须放宽到 4s。
     expect(patch).toContain('basenameToken(arg) === "codex-acp.mjs"');
-    // ACP agent 恢复历史后不一定会恢复内存里的 mode，加载出来的 session 也要重放选中的 mode。
-    expect(patch).toContain('desiredModeId: params.desiredModeId,');
-    // 上游 0.17.1 起给 client.start() 加了超时，但紧随其后的 session/new、session/load 仍然裸奔：
-    // agent 初始化完再卡住时 ensureSession 会永远挂着，所以这一段还得自己补。
-    expect(patch).toContain('withTimeout(createOrLoadRuntimeSession(client, input.resumeSessionId, cwd), this.options.timeoutMs)');
+    // 2. 内置 claude-acp.mjs 桥接脚本必须被 acpx 识别为 Claude ACP 命令以注入 settingSources。
+    expect(patch).toContain('basenameToken(arg) === "claude-acp.mjs"');
+    // 3. #189 控制面 20s 超时防护，避免单次控制面卡死拖垮配置/引导链路。
+    expect(patch).toContain('resolveControlTimeoutMs()');
     expect(buildScript).toContain("fileURLToPath(import.meta.resolve('acpx/runtime'))");
   });
 
-  it('relies on upstream acpx to bound client.start(), so no patch is needed for it', () => {
-    const acpxRuntime = readFileSync(join(dirname(createRequire(import.meta.url).resolve('acpx/package.json')), 'dist/runtime.js'), 'utf8');
-    // 上游一旦回退，我们要立刻发现，否则 agent 完全起不来时又会挂到 agent.timeout 才失败。
-    expect(acpxRuntime).toMatch(/await withTimeout\(\s*[\w.]*client\.start\(\), this\.options\.timeoutMs\s*\)/);
+  it('relies on upstream acpx@0.27.4 for client.start/session setup timeout, mode replay, and steerTurn', () => {
+    const acpxDir = dirname(createRequire(import.meta.url).resolve('acpx/package.json'));
+    const acpxRuntime = readFileSync(join(acpxDir, 'dist/runtime.js'), 'utf8');
+    // 上游 0.27.4 已原生包裹 client.start()、session/new|load|resume 超时与 steerTurn，若未来回退需立即察觉。
+    expect(acpxRuntime).toMatch(/await withTimeout\(\s*[\w.]*client\.start\(\),\s*timeoutMs\s*\)/);
+    expect(acpxRuntime).toContain('withSessionSetupTimeout("session/new"');
+    expect(acpxRuntime).toContain('withSessionSetupTimeout("session/load"');
+    expect(acpxRuntime).toContain('async steerTurn(input)');
   });
 });
 

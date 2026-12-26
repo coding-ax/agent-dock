@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { ACP_IDLE_ASYNC_EVENT_SOURCE } from '@agent-dock/agent-dock-shared';
 import { activityLabel, buildActivitySteps, thinkingTitle, buildTimeline, buildTimelineSections, eventRenderSignature, groupTimelineSections, hasLatestTurnOutput, isStreamingSection, isTurnOngoing, toolDisplayName, turnTimeBadge, type TimelineEvent } from './timeline';
 
 const event = (sequence: number, type: string, data: any) => ({ id: `e${sequence}`, sequence, type, timestamp: '', data });
@@ -746,5 +747,39 @@ describe('send time on terminal segments', () => {
     ]);
     const assistantTexts = timeline.filter(item => item.type === 'text' && item.data.role !== 'user').map(item => item.data.text);
     expect(assistantTexts).toEqual(['旧半截', '恢复后的完整回答。']);
+  });
+
+  it('keeps idle ACP async notices separate from previous assistant prose and renders them as standalone terminal turns (#160)', () => {
+    const tasks = [{ id: 'task-1', sessionId: 's1', prompt: '启动后台任务', status: 'completed', createdAt: '2026-12-26T00:00:00.000Z', updatedAt: '2026-12-26T00:00:05.000Z' }];
+    const timeline = buildTimeline([
+      { ...event(1, 'text', { text: '启动后台任务', role: 'user', taskId: 'task-1' }), timestamp: '2026-12-26T00:00:00.000Z' },
+      { ...event(2, 'text', { text: '已启动后台渲染。', role: 'assistant' }), timestamp: '2026-12-26T00:00:05.000Z' },
+      { ...event(3, 'status', { state: 'idle_async_update', outcome: 'failed', taskId: 'async_1' }), timestamp: '2026-12-26T00:00:40.000Z' },
+      {
+        ...event(4, 'text', {
+          text: '⚠️ **后台任务异常通知**\n\n渲染进程 OOM。',
+          role: 'assistant',
+          source: ACP_IDLE_ASYNC_EVENT_SOURCE,
+          outcome: 'failed',
+          taskId: 'async_1'
+        }),
+        timestamp: '2026-12-26T00:00:40.000Z'
+      }
+    ]);
+    // 绝不粘连到上一条助手回复里
+    expect(timeline.filter(item => item.type === 'text' && item.data.role !== 'user')).toHaveLength(2);
+
+    const sections = buildTimelineSections(timeline, tasks);
+    const turns = groupTimelineSections(sections);
+    expect(turns).toHaveLength(2);
+    expect(turns[0]!.turnId).toBe('turn-task-1');
+    expect(turns[1]!).toMatchObject({
+      turnId: 'turn-async-async_1',
+      terminal: true,
+      taskStatus: 'failed',
+      completedAt: '2026-12-26T00:00:40.000Z'
+    });
+    expect(turns[1]!.sections).toHaveLength(1);
+    expect(turns[1]!.sections[0]!.kind === 'event' && turns[1]!.sections[0]!.final).toBe(true);
   });
 });

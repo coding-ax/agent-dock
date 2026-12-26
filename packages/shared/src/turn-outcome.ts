@@ -1,3 +1,5 @@
+import { ACP_IDLE_ASYNC_EVENT_SOURCE } from './acp-async.js';
+
 /**
  * 一轮任务（turn）的终态规则。
  *
@@ -32,7 +34,10 @@ const isTerminalToolStatus = (status: string) => status === 'completed' || statu
 /** 明确表示「仍在执行」的状态。未知状态不计入未解决，避免新增状态字面量把正常轮次判失败。 */
 const isPendingToolStatus = (status: string) => status === 'running' || status === 'pending' || status === 'started' || status === 'in_progress';
 
-const isAssistantText = (entry: TurnOutcomeEntry) => entry.type === 'text' && entry.data?.role !== 'user';
+const isAssistantText = (entry: TurnOutcomeEntry) =>
+  entry.type === 'text'
+  && entry.data?.role !== 'user'
+  && entry.data?.source !== ACP_IDLE_ASYNC_EVENT_SOURCE;
 
 const isToolEntry = (entry: TurnOutcomeEntry) => entry.type === 'tool_call' || entry.type === 'tool_result';
 

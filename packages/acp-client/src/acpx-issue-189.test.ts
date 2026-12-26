@@ -145,7 +145,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
         await expect(runtime.setMode({ handle, mode: 'default' })).rejects.toThrow(/Timed out after 800ms/);
         await expect(runtime.setModel({ handle, model: 'm2' })).rejects.toThrow(/Timed out after 800ms/);
         await expect(runtime.setConfigOption({ handle, key: 'model', value: 'm2' })).rejects.toThrow(/Timed out after 800ms/);
-        await expect(runtime.steer({ handle, text: 'nudge' })).rejects.toThrow(/Timed out after 800ms/);
+        await expect(runtime.steerTurn({ handle, text: 'nudge', requestId: 'req-steer-timeout' })).rejects.toThrow(/Timed out after 800ms/);
 
         await turn.cancel({ reason: 'done' });
         await turn.result;
@@ -155,8 +155,8 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
     });
   });
 
-  describe('first-class acpx steering chain and AcpxAdapter compatibility', () => {
-    it('routes AcpxRuntime.steer end-to-end across injected, promptRequired, unadvertised, and unexpected outcomes', async () => {
+  describe('first-class acpx@0.27.4 steerTurn() chain and AcpxAdapter compatibility', () => {
+    it('routes AcpxRuntime.steerTurn end-to-end across injected, idle/no-active-turn, unadvertised, and non-injected outcomes', async () => {
       const cwd = await mkdtemp(join(tmpdir(), 'agentdock-acpx-steer-direct-'));
       dirs.push(cwd);
       const fixture = resolve(process.cwd(), 'tests/fixtures/mock-acp-agent.mjs');
@@ -173,9 +173,8 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
       });
       try {
         const handle = await injectedRuntime.ensureSession({ sessionKey: 'steer-ok', agent: 'mock', mode: 'persistent', cwd });
-        expect(await injectedRuntime.steer({ handle, text: 'before turn' })).toEqual({
-          outcome: 'promptRequired',
-          reason: 'no_active_turn'
+        await expect(injectedRuntime.steerTurn({ handle, text: 'before turn', requestId: 'req-steer-idle' })).rejects.toMatchObject({
+          code: 'ACP_TURN_NOT_ACTIVE'
         });
 
         const turn = injectedRuntime.startTurn({
@@ -194,9 +193,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
         })();
         // Wait briefly for mock agent to register the held turn after prompt request is written
         await new Promise(resolve => setTimeout(resolve, 120));
-        expect(await injectedRuntime.steer({ handle, text: 'prioritize unit tests' })).toEqual({
-          outcome: 'injected'
-        });
+        await expect(injectedRuntime.steerTurn({ handle, text: 'prioritize unit tests', requestId: 'req-steer-ok' })).resolves.toBeUndefined();
         const turnResult = await turn.result;
         await drain;
         expect(turnResult.status).toBe('completed');
@@ -205,7 +202,7 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
         await injectedRuntime.shutdown();
       }
 
-      // 2. Unadvertised steering returns unsupported without sending _session/steering
+      // 2. Unadvertised steering rejects with ACP_STEERING_UNSUPPORTED without sending _session/steering
       const unadvertisedRuntime = createAcpRuntime({
         cwd,
         sessionStore: createRuntimeStore({ stateDir: join(cwd, 'store-unadv') }),
@@ -225,17 +222,17 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
           timeoutMs: 0
         });
         await turn.promptStarted;
-        expect(await unadvertisedRuntime.steer({ handle, text: 'ignored' })).toMatchObject({
-          outcome: 'unsupported'
+        await expect(unadvertisedRuntime.steerTurn({ handle, text: 'ignored', requestId: 'req-steer-unadv' })).rejects.toMatchObject({
+          code: 'ACP_STEERING_UNSUPPORTED'
         });
         await turn.result;
       } finally {
         await unadvertisedRuntime.shutdown();
       }
 
-      // 3. Unexpected outcome from _session/steering throws validation error
-      const badOutcomeScript = join(cwd, 'bad-steer-outcome.mjs');
-      await writeFile(badOutcomeScript, `import readline from 'node:readline';
+      // 3. Non-injected outcome from _session/steering rejects with ACP_TURN_NOT_ACTIVE
+      const nonInjectedScript = join(cwd, 'non-injected-steer-outcome.mjs');
+      await writeFile(nonInjectedScript, `import readline from 'node:readline';
 const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
 let releasePrompt;
 readline.createInterface({ input: process.stdin }).on('line', async line => {
@@ -251,14 +248,14 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
   }
   if (method === '_session/steering') {
     releasePrompt?.();
-    return send({ jsonrpc: '2.0', id, result: { outcome: 'startedNewTurn' } });
+    return send({ jsonrpc: '2.0', id, result: { outcome: 'promptRequired', reason: 'noRunningTurn' } });
   }
 });`, 'utf8');
 
-      const badOutcomeRuntime = createMockRuntime(cwd, [process.execPath, badOutcomeScript], 5_000);
+      const nonInjectedRuntime = createMockRuntime(cwd, [process.execPath, nonInjectedScript], 5_000);
       try {
-        const handle = await badOutcomeRuntime.ensureSession({ sessionKey: 'steer-bad', agent: 'mock', mode: 'persistent', cwd });
-        const turn = badOutcomeRuntime.startTurn({
+        const handle = await nonInjectedRuntime.ensureSession({ sessionKey: 'steer-bad', agent: 'mock', mode: 'persistent', cwd });
+        const turn = nonInjectedRuntime.startTurn({
           handle,
           text: 'hold',
           mode: 'prompt',
@@ -266,14 +263,16 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
           timeoutMs: 0
         });
         await turn.promptStarted;
-        await expect(badOutcomeRuntime.steer({ handle, text: 'invalid outcome' })).rejects.toThrow(/Unexpected _session\/steering outcome: startedNewTurn/);
+        await expect(nonInjectedRuntime.steerTurn({ handle, text: 'race outcome', requestId: 'req-steer-race' })).rejects.toMatchObject({
+          code: 'ACP_TURN_NOT_ACTIVE'
+        });
         await turn.result;
       } finally {
-        await badOutcomeRuntime.shutdown();
+        await nonInjectedRuntime.shutdown();
       }
     });
 
-    it('uses runtime.steer without reflecting liveClients and keeps inspectSteeringClient fallback when runtime.steer is absent', async () => {
+    it('uses runtime.steerTurn without reflecting liveClients and keeps inspectSteeringClient fallback when runtime.steerTurn is absent', async () => {
       const cwd = await mkdtemp(join(tmpdir(), 'agentdock-acp-steer-prefer-'));
       dirs.push(cwd);
       const fixture = resolve(process.cwd(), 'tests/fixtures/mock-acp-agent.mjs');
@@ -300,23 +299,24 @@ readline.createInterface({ input: process.stdin }).on('line', async line => {
         expect(adapter.supportsMidTurnSteering()).toBe(true);
 
         const internal = adapter as unknown as {
-          runtime: { steer?: (...args: any[]) => Promise<any> };
+          runtime: { steerTurn?: (...args: any[]) => Promise<any>; steer?: (...args: any[]) => Promise<any> };
           inspectSteeringClient: () => Promise<any>;
         };
-        const steerSpy = vi.spyOn(internal.runtime, 'steer' as any);
+        const steerTurnSpy = vi.spyOn(internal.runtime, 'steerTurn' as any);
         const inspectSpy = vi.spyOn(internal, 'inspectSteeringClient');
 
         const activeTurn = adapter.send('hold-for-steer first-class');
         await expect.poll(() => events.some(e => e.type === 'thinking')).toBe(true);
-        expect(await adapter.steerMidTurn('via runtime.steer')).toEqual({ outcome: 'injected' });
+        expect(await adapter.steerMidTurn('via runtime.steerTurn')).toEqual({ outcome: 'injected' });
         await activeTurn;
 
-        expect(steerSpy).toHaveBeenCalledTimes(1);
+        expect(steerTurnSpy).toHaveBeenCalledTimes(1);
         expect(inspectSpy).not.toHaveBeenCalled();
 
-        // Now verify compatibility fallback when runtime.steer is absent
+        // Now verify compatibility fallback when runtime.steerTurn (and steer) are absent
         events.length = 0;
         const legacyRuntime = Object.create(internal.runtime);
+        Object.defineProperty(legacyRuntime, 'steerTurn', { value: undefined, configurable: true });
         Object.defineProperty(legacyRuntime, 'steer', { value: undefined, configurable: true });
         (adapter as unknown as { runtime: unknown }).runtime = legacyRuntime;
 

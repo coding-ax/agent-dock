@@ -718,6 +718,26 @@ async function runDaemon(sessionDir) {
     return { configOptions: state.configOptions };
   }
 
+  function parseFastModeValue(value) {
+    if (typeof value === 'boolean') return value;
+    if (typeof value !== 'string') return undefined;
+    const normalized = value.trim().toLowerCase();
+    if (normalized === 'fast' || normalized === 'ultrafast' || normalized === 'on' || normalized === 'true' || normalized === 'enabled') return true;
+    if (normalized === 'off' || normalized === 'standard' || normalized === 'default' || normalized === 'normal' || normalized === 'false' || normalized === 'disabled') return false;
+    return undefined;
+  }
+
+  function resolveFastModeValue(fastOpt, enabled) {
+    const candidates = enabled ? ['fast', 'on', 'true', 'enabled'] : ['off', 'standard', 'default', 'normal', 'false', 'disabled'];
+    if (fastOpt && Array.isArray(fastOpt.options)) {
+      for (const candidate of candidates) {
+        const hit = fastOpt.options.find(item => typeof item?.value === 'string' && item.value.toLowerCase() === candidate);
+        if (hit?.value) return hit.value;
+      }
+    }
+    return enabled ? 'fast' : 'off';
+  }
+
   async function applyInitialPreferences(cfg) {
     await applyPermissionModeOnAcp();
     if (cfg.model) {
@@ -747,10 +767,20 @@ async function runDaemon(sessionDir) {
     if (typeof cfg.fastMode === 'boolean') {
       const fastOpt = findConfigOption(state.configOptions, opt => opt.id === 'fast-mode' || opt.id === 'fast_mode');
       if (fastOpt && typeof fastOpt.id === 'string') {
+        const target = resolveFastModeValue(fastOpt, cfg.fastMode);
         try {
-          await applyConfigOption(fastOpt.id, cfg.fastMode ? 'on' : 'off');
+          await applyConfigOption(fastOpt.id, target);
           state.fastMode = cfg.fastMode;
-        } catch { /* ignore */ }
+        } catch (err) {
+          // 兼容旧版 codex-acp (<2.16.0, 使用 'on') 与新版 (>=2.16.0, 使用 'fast') 间的兜底回退。
+          const alt = cfg.fastMode ? (target.toLowerCase() === 'fast' ? 'on' : 'fast') : undefined;
+          if (alt && (err?.code === -32602 || /invalid params|invalid value/i.test(extractErrorMessage(err)))) {
+            try {
+              await applyConfigOption(fastOpt.id, alt);
+              state.fastMode = cfg.fastMode;
+            } catch { /* ignore */ }
+          }
+        }
       }
     }
     persistState();
@@ -1227,9 +1257,21 @@ async function runDaemon(sessionDir) {
           return;
         }
         case 'set_config_option': {
-          const res = await applyConfigOption(String(msg.key ?? ''), String(msg.value ?? ''));
-          if (msg.key === 'reasoning_effort' || msg.key === 'effort') state.currentReasoningEffort = String(msg.value ?? '');
-          if (msg.key === 'fast-mode' || msg.key === 'fast_mode') state.fastMode = String(msg.value ?? '') === 'on';
+          const key = String(msg.key ?? '');
+          let value = String(msg.value ?? '');
+          if (key === 'fast-mode' || key === 'fast_mode') {
+            const fastOpt = findConfigOption(state.configOptions, opt => opt.id === key || opt.id === 'fast-mode' || opt.id === 'fast_mode');
+            const parsedBool = parseFastModeValue(value);
+            if (parsedBool !== undefined && value.trim().toLowerCase() !== 'ultrafast') {
+              value = resolveFastModeValue(fastOpt, parsedBool);
+            }
+          }
+          const res = await applyConfigOption(key, value);
+          if (key === 'reasoning_effort' || key === 'effort') state.currentReasoningEffort = value;
+          if (key === 'fast-mode' || key === 'fast_mode') {
+            const parsed = parseFastModeValue(value);
+            if (parsed !== undefined) state.fastMode = parsed;
+          }
           persistState();
           replyOk(res);
           return;

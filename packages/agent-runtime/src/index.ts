@@ -3,9 +3,9 @@ import { createHash } from 'node:crypto';
 import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventTextTransformOptions, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectMetaPatch, ProjectRecord, RemoveProjectResult, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionFastModeStatus, SessionInterruptIntent, SessionOrchestratorMode, SessionTurnPreview, SessionTurnsIndex, SessionUsageDetail, StartSessionInput, SteerQueuedOptions, SteerQueuedOutcome, TaskRecord, TimelineEventsPage, TimelinePageOptions, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
 import { basename } from 'node:path';
 import { resolveProjectPath } from './project-path.js';
-import { ACPX_SYNC_GUARD_MAX_RETRIES, agentConfigSchema, areEnvRecordsEqual, buildAcpxDeferredWaitCorrectionPrompt, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, detectDeferredAsyncTurn, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, findUnrecoveredStatusFailure, formatModelDisplayId, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, isAgentAuthErrorText, isDesktopIdeLauncherCommand, isExecutionEngineId, isSessionOrchestratorActive, isSessionOrchestratorMode, isValidAgentExtraModelId, makeId, MAX_ORCHESTRATION_MAX_DEPTH, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeAgentExtraModels, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, resolveAdvertisedModelValue, resolveEffectiveEngine, resolveEngineCapabilities, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
+import { ACP_ASYNC_UPDATE_ORIGIN, ACP_IDLE_ASYNC_EVENT_SOURCE, ACPX_SYNC_GUARD_MAX_RETRIES, agentConfigSchema, areEnvRecordsEqual, buildAcpxDeferredWaitCorrectionPrompt, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, detectDeferredAsyncTurn, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, findUnrecoveredStatusFailure, formatModelDisplayId, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, isAgentAuthErrorText, isDesktopIdeLauncherCommand, isExecutionEngineId, isSessionOrchestratorActive, isSessionOrchestratorMode, isValidAgentExtraModelId, makeId, MAX_ORCHESTRATION_MAX_DEPTH, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeAgentExtraModels, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, redactAsyncNoticeText, resolveAdvertisedModelValue, resolveEffectiveEngine, resolveEngineCapabilities, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
 export type { AgentConfig };
-import { AcpModelSwitchError, AcpxAdapter, cancelRemoteSshSession, computeAgentRuntimeFingerprint, describeAcpError, SshRemoteHostLostError, SshSessionDetachedError, terminateRemoteSshSession, type AcpSetModelResult, type AcpSteerResult, type NormalizedDriverEvent, type SshDetachedTransportOptions } from '@agent-dock/agent-dock-acp-client';
+import { AcpModelSwitchError, AcpxAdapter, cancelRemoteSshSession, computeAgentRuntimeFingerprint, describeAcpError, SshRemoteHostLostError, SshSessionDetachedError, terminateRemoteSshSession, type AcpIdleAsyncToolSummary, type AcpIdleAsyncUpdateData, type AcpSetModelResult, type AcpSteerResult, type NormalizedDriverEvent, type SshDetachedTransportOptions } from '@agent-dock/agent-dock-acp-client';
 import { HerdrSocketClient, resolveHerdrSocketPath } from '@agent-dock/agent-dock-herder-client';
 import { JsonlTransport, PipeTransport, probeAgent, PtyTransport, type ProbeMatrix } from '@agent-dock/agent-dock-transports';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -174,6 +174,8 @@ export interface AgentDriver {
   attachTurn?(turnId: string, options?: { afterSeq?: number }): Promise<void>;
   /** Nudge an active reconnect backoff loop immediately. */
   reconnectNow?(): void;
+  /** Flush any buffered idle/out-of-turn ACP async updates before starting a new turn or stopping. */
+  flushIdleAsyncUpdates?(reason?: 'new_turn' | 'stop'): void;
   supportsMidTurnSteering?(): boolean | undefined;
   steerMidTurn?(prompt: string): Promise<AcpSteerResult>;
   steer?(prompt: string): Promise<boolean>;
@@ -389,6 +391,8 @@ export class AgentDockRuntime {
   // 记录最近一次 setModel 是否触发了底层会话重建，供 HTTP 响应带回温和提示而不改动 Session 类型。
   private readonly lastModelSwitchRebuilt = new Map<string, boolean>();
   private readonly lastActivity = new Map<string, number>();
+  /** 空闲态 ACP 异步通知的按会话短期内容去重表（fingerprint -> timestamp，TTL 60s）。 */
+  private readonly recentIdleAsyncUpdates = new Map<string, Map<string, number>>();
   private readonly cleanupTimer?: NodeJS.Timeout;
   private cleanupRun?: Promise<void>;
   // 同一条消息的重复提交：客户端断网/切网后会把 POST 原样重放（实测同一条 325 字节消息
@@ -1703,6 +1707,143 @@ export class AgentDockRuntime {
     }
   }
 
+  private formatIdleAsyncTimelineMarkdown(input: {
+    outcome: AcpIdleAsyncUpdateData['outcome'];
+    text: string;
+    error?: string;
+    summary: string;
+    tools: AcpIdleAsyncToolSummary[];
+  }): string {
+    const header = input.outcome === 'failed'
+      ? '⚠️ **后台任务异常通知**'
+      : input.outcome === 'completed'
+        ? '🔔 **后台任务完成通知**'
+        : '🔔 **后台任务进展通知**';
+    const sections: string[] = [header];
+    const cleanText = redactAsyncNoticeText(input.text).trim();
+    if (cleanText) {
+      sections.push(cleanText);
+    }
+
+    const terminalTools = input.tools.filter(tool => tool.status === 'failed' || tool.status === 'completed');
+    const toolLines: string[] = [];
+    for (const tool of terminalTools) {
+      const statusText = tool.status === 'failed' ? '执行失败' : '已完成';
+      const detail = tool.output ? redactAsyncNoticeText(tool.output).replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+      if (detail && cleanText && cleanText.includes(detail)) continue;
+      toolLines.push(detail ? `- ${tool.name}（${statusText}）：${detail}` : `- ${tool.name}（${statusText}）`);
+    }
+    if (toolLines.length) {
+      sections.push(toolLines.join('\n'));
+    }
+
+    if (sections.length === 1) {
+      const fallback = redactAsyncNoticeText(input.error ?? input.summary).trim();
+      if (fallback) sections.push(fallback);
+    }
+    return sections.join('\n\n');
+  }
+
+  private isDuplicateIdleAsyncFingerprint(sessionId: string, fingerprint: string, ttlMs = 60_000): boolean {
+    if (!fingerprint) return false;
+    const current = Date.now();
+    let bucket = this.recentIdleAsyncUpdates.get(sessionId);
+    if (!bucket) {
+      bucket = new Map();
+      this.recentIdleAsyncUpdates.set(sessionId, bucket);
+    }
+    const previous = bucket.get(fingerprint);
+    if (previous !== undefined && current - previous < ttlMs) return true;
+    bucket.set(fingerprint, current);
+    if (bucket.size > 64) {
+      for (const [key, at] of bucket) {
+        if (current - at >= ttlMs) bucket.delete(key);
+      }
+      while (bucket.size > 64) {
+        const oldest = bucket.keys().next().value;
+        if (oldest === undefined) break;
+        bucket.delete(oldest);
+      }
+    }
+    return false;
+  }
+
+  private async handleIdleAsyncUpdate(session: Session, raw: AcpIdleAsyncUpdateData | undefined): Promise<void> {
+    if (!raw || typeof raw !== 'object') return;
+    const outcome: AcpIdleAsyncUpdateData['outcome'] = raw.outcome === 'failed' || raw.outcome === 'completed' || raw.outcome === 'update'
+      ? raw.outcome
+      : 'update';
+    const text = typeof raw.text === 'string' ? redactAsyncNoticeText(raw.text).trim() : '';
+    const error = typeof raw.error === 'string' && raw.error.trim()
+      ? redactAsyncNoticeText(raw.error).trim()
+      : undefined;
+    const tools: AcpIdleAsyncToolSummary[] = Array.isArray(raw.tools)
+      ? raw.tools
+          .filter((item): item is AcpIdleAsyncToolSummary => Boolean(item && typeof item === 'object' && typeof item.name === 'string'))
+          .map(item => ({
+            ...(typeof item.id === 'string' && item.id ? { id: item.id } : {}),
+            name: redactAsyncNoticeText(item.name).trim() || '后台任务',
+            status: item.status,
+            ...(typeof item.output === 'string' && item.output.trim() ? { output: redactAsyncNoticeText(item.output).trim() } : {})
+          }))
+      : [];
+    const hasTerminalTool = tools.some(tool => tool.status === 'failed' || tool.status === 'completed');
+    if (!text && !error && !hasTerminalTool) return;
+
+    const summary = redactAsyncNoticeText(
+      (typeof raw.summary === 'string' && raw.summary.trim())
+        || text
+        || error
+        || (outcome === 'failed' ? '后台任务执行失败' : '后台任务已完成')
+    ).replace(/\s+/g, ' ').trim().slice(0, 240);
+    const fingerprint = typeof raw.fingerprint === 'string' && raw.fingerprint.trim()
+      ? raw.fingerprint.trim()
+      : createHash('sha256').update(`${outcome}\u0000${text}\u0000${error ?? ''}\u0000${summary}`).digest('hex').slice(0, 24);
+    if (this.isDuplicateIdleAsyncFingerprint(session.id, fingerprint)) return;
+
+    const asyncTaskId = makeId('async');
+    const markdown = this.formatIdleAsyncTimelineMarkdown({ outcome, text, error, summary, tools });
+
+    // 先冲刷会话里任何尚未落库的残留分片，再独立落库本条空闲异步通知，确保不与上一轮回复拼接。
+    await this.flushStream(session.id).catch(() => undefined);
+    await this.emit(session.id, 'status', {
+      state: 'idle_async_update',
+      outcome,
+      taskId: asyncTaskId,
+      summary,
+      ...(error ? { error } : {})
+    });
+    await this.emit(session.id, 'text', {
+      role: 'assistant',
+      text: markdown,
+      source: ACP_IDLE_ASYNC_EVENT_SOURCE,
+      outcome,
+      taskId: asyncTaskId,
+      summary,
+      ...(error ? { error } : {}),
+      ...(tools.length ? { tools } : {})
+    });
+    await this.flushStream(session.id).catch(() => undefined);
+
+    // 仅刷新会话最近消息时间，绝不覆写 session.state（保持原会话空闲可继续对话）。
+    const timestamp = now();
+    const latest = (await this.repos.sessions.get(session.id).catch(() => undefined)) ?? session;
+    latest.lastMessageAt = timestamp;
+    latest.updatedAt = timestamp;
+    session.lastMessageAt = timestamp;
+    session.updatedAt = timestamp;
+    await this.repos.sessions.save(latest).catch(() => undefined);
+
+    // 复用既有通知中心与飞书绑定群/话题同步链路：刻意省略 durationMs，避免被 minDurationSec 吞掉。
+    await this.emitTurnEvent(latest, {
+      kind: outcome === 'failed' ? 'failed' : 'completed',
+      taskId: asyncTaskId,
+      taskOrigin: ACP_ASYNC_UPDATE_ORIGIN,
+      summary,
+      ...(outcome === 'failed' ? { error: error ?? summary } : {})
+    });
+  }
+
   private async emitTurnEvent(
     session: Session,
     input: {
@@ -1810,6 +1951,13 @@ export class AgentDockRuntime {
     // 在轨迹里留一条「标题更新」只会干扰阅读。因此这里提前返回，不走下面的 emit。
     if (event.type === 'session_title') {
       await this.setAgentTitle(session, typeof event.data?.title === 'string' ? event.data.title : undefined);
+      return;
+    }
+    // 空闲态 ACP 异步通知（Issue #160 阶段二）：回合结束后由底层 ACP 长连接经 onAcpMessage
+    // 推送的后台任务失败/完成/进展通知。独立落库时间线、实时推 SSE，并复用通知中心与飞书同步链路送达用户，
+    // 绝不覆写 session.state，也绝不粘连到上一轮助手回复中。
+    if (event.type === 'idle_async_update') {
+      await this.handleIdleAsyncUpdate(session, event.data as AcpIdleAsyncUpdateData | undefined);
       return;
     }
     // 单轮真实消耗：落入 turn_usage 表，并向当前会话广播一条轻量 status 事件供前端实时刷新 TPS / 累计消耗。
@@ -2739,6 +2887,10 @@ export class AgentDockRuntime {
       try {
         await this.flushPendingRuntimeConfig(id, session, driver, hadLiveDriver);
         if (riskPolicy) await this.applyRiskPolicy(session, driver, riskPolicy);
+        // 新回合写入用户锚点前，先把空闲缓冲期里尚未冲刷的后台异步通知同步落盘，杜绝跨轮次串序。
+        driver.flushIdleAsyncUpdates?.('new_turn');
+        await this.flushDriverEvents(id).catch(() => undefined);
+        await this.flushStream(id).catch(() => undefined);
         await this.saveTask(task, 'running');
         // 这一条就是轮次锚点：它是本会话唯一可靠的「这一轮从哪开始」的标记，
         // 判终态、面板切轮、按轮取事件全靠它，所以序号要留一份在手上。
@@ -4500,6 +4652,7 @@ export class AgentDockRuntime {
     this.lastModelSwitchRebuilt.delete(sessionId);
     this.sequences.delete(sessionId);
     this.lastActivity.delete(sessionId);
+    this.recentIdleAsyncUpdates.delete(sessionId);
     this.activeTasks.delete(sessionId);
     this.activeRiskPolicies.delete(sessionId);
     this.turnStartedAt.delete(sessionId);

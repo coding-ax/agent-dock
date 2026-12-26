@@ -28,7 +28,7 @@ describe('wrapAgentForSsh', () => {
     expect(wrapped.args).toContain('gcp');
     const remote = wrapped.args.at(-1)!;
     expect(remote).toContain('cd \'/home/codeax/my project\'');
-    expect(remote).toContain('npx -y \'@agentclientprotocol/codex-acp@2.6.0\'');
+    expect(remote).toContain('npx -y \'@agentclientprotocol/codex-acp@2.18.0\'');
     expect(remote).toContain('CODEX_CONFIG');
     expect(remote).toContain('"model":"gpt-5"');
   });

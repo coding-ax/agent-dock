@@ -2,6 +2,7 @@ import { z } from 'zod';
 import safeRegex from 'safe-regex2';
 
 export * from './turn-outcome.js';
+export * from './acp-async.js';
 export * from './chat-name.js';
 export * from './session-title.js';
 export * from './lark-reaction-emoji.js';
@@ -137,7 +138,14 @@ export const agentConfigSchema = z.object({
   model: agentModelSchema.optional(),
   extraModels: agentExtraModelsSchema.optional(),
   reasoningEffort: z.string().optional(),
-  fastMode: z.boolean().optional(),
+  fastMode: z.preprocess((value) => {
+    if (typeof value === 'string') {
+      const normalized = value.trim().toLowerCase();
+      if (normalized === 'on' || normalized === 'fast' || normalized === 'ultrafast' || normalized === 'true' || normalized === 'enabled') return true;
+      if (normalized === 'off' || normalized === 'standard' || normalized === 'normal' || normalized === 'default' || normalized === 'false' || normalized === 'disabled') return false;
+    }
+    return value;
+  }, z.boolean().optional()),
   version: z.string().optional(),
   cwd: z.string().optional(),
   env: agentEnvRecordSchema.default({}),

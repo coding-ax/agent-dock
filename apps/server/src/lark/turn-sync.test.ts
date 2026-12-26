@@ -3,13 +3,15 @@ import { EventEmitter } from 'node:events';
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
-import type {
-  AgentEvent,
-  RepositoryBundle,
-  RuntimeTurnEvent,
-  RuntimeTurnStartedEvent,
-  Session,
-  TaskRecord
+import {
+  ACP_ASYNC_UPDATE_ORIGIN,
+  ACP_IDLE_ASYNC_EVENT_SOURCE,
+  type AgentEvent,
+  type RepositoryBundle,
+  type RuntimeTurnEvent,
+  type RuntimeTurnStartedEvent,
+  type Session,
+  type TaskRecord
 } from '@agent-dock/agent-dock-shared';
 import { saveLarkConfig, type SaveLarkConfigInput } from './config.js';
 import { LarkAgentToolCapabilityRegistry, LarkAgentToolsService, larkGroupToolsPrompt } from './agent-tools.js';
@@ -3376,5 +3378,119 @@ describe('LarkTurnSyncService', () => {
     });
     expect(resCorrupt).toEqual({ action: 'skipped', reason: 'category_disabled:web' });
     expect(cardService.send).not.toHaveBeenCalled();
+  });
+
+  it('syncs idle ACP async failure/completion notifications to bound Lark chats with bilingual badge, redaction, isolation, and cooldown dedup (#160)', async () => {
+    const repos = createRepositories(':memory:');
+    cleanups.push(() => repos.close());
+    await seedBot(repos, {
+      appId: 'cli_async_bot',
+      // 即使关闭 web 子开关，空闲态后台异步通知仍应送达绑定飞书群
+      turnSync: { enabled: true, sources: { supervision: true, web: false, schedule: true, maintenance: false } }
+    });
+
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession({
+      id: 'ses_async_1',
+      agentId: 'antigravity',
+      cwd: '/tmp/async-demo',
+      state: 'idle',
+      source: 'lark',
+      sourceId: 'cli_async_bot:oc_async_grp:group'
+    });
+    for (const item of [
+      {
+        id: 'ev_1',
+        sessionId: 'ses_async_1',
+        sequence: 1,
+        type: 'text' as const,
+        timestamp: '2026-12-26T00:00:01.000Z',
+        data: { role: 'user', text: '跑一下后台构建', taskId: 'task_prev' }
+      },
+      {
+        id: 'ev_2',
+        sessionId: 'ses_async_1',
+        sequence: 2,
+        type: 'text' as const,
+        timestamp: '2026-12-26T00:00:02.000Z',
+        data: { role: 'assistant', text: '旧回合回复：已提交后台构建（绝不能泄露到异步通知卡里）' }
+      },
+      {
+        id: 'ev_3',
+        sessionId: 'ses_async_1',
+        sequence: 3,
+        type: 'text' as const,
+        timestamp: '2026-12-26T00:00:20.000Z',
+        data: {
+          role: 'assistant',
+          source: ACP_IDLE_ASYNC_EVENT_SOURCE,
+          taskId: 'async_fail_1',
+          outcome: 'failed',
+          text: '⚠️ **后台任务异常通知**\n\n镜像推送失败（Authorization: Bearer sk-should-redact-123456）。'
+        }
+      }
+    ]) {
+      runtime.pushSessionEvent('ses_async_1', item);
+    }
+
+    const cardService = fakeCardService();
+    const syncService = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: new LarkTurnTracker(),
+      resolveService: async () => cardService,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    });
+    cleanups.push(() => syncService.close());
+
+    expect(classifyTurnSource({ taskOrigin: ACP_ASYNC_UPDATE_ORIGIN, locale: 'zh-CN' })).toMatchObject({
+      badge: '🔔 后台通知',
+      tagColor: 'orange'
+    });
+    expect(classifyTurnSource({ taskOrigin: ACP_ASYNC_UPDATE_ORIGIN, locale: 'en-US' })).toMatchObject({
+      badge: '🔔 Background',
+      tagColor: 'orange'
+    });
+
+    const outcome1 = await syncService.handleTurnEvent({
+      id: 'tevt_async_fail_1',
+      kind: 'failed',
+      sessionId: 'ses_async_1',
+      taskId: 'async_fail_1',
+      taskOrigin: ACP_ASYNC_UPDATE_ORIGIN,
+      agentId: 'antigravity',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_async_bot:oc_async_grp:group',
+      summary: '镜像推送失败',
+      error: 'exit code 1',
+      timestamp: '2026-12-26T00:00:20.000Z'
+    });
+    expect(outcome1.action).toBe('synced_card');
+    expect(cardService.send).toHaveBeenCalledTimes(1);
+    const sentCardJson = JSON.stringify(cardService.send.mock.calls[0]);
+    expect(sentCardJson).toContain('🔔 后台通知');
+    expect(sentCardJson).toContain('镜像推送失败');
+    expect(sentCardJson).not.toContain('旧回合回复');
+    expect(sentCardJson).not.toContain('sk-should-redact-123456');
+    expect(sentCardJson).toContain('Authorization: Bearer [REDACTED]）');
+    expect(sentCardJson).not.toContain('[REDACTED]]');
+
+    // 30s 内相同内容的重复异步推送须被冷却去重拦截
+    const dupOutcome = await syncService.handleTurnEvent({
+      id: 'tevt_async_fail_dup',
+      kind: 'failed',
+      sessionId: 'ses_async_1',
+      taskId: 'async_fail_2',
+      taskOrigin: ACP_ASYNC_UPDATE_ORIGIN,
+      agentId: 'antigravity',
+      sessionSource: 'lark',
+      sessionSourceId: 'cli_async_bot:oc_async_grp:group',
+      summary: '镜像推送失败',
+      error: 'exit code 1',
+      timestamp: '2026-12-26T00:00:25.000Z'
+    });
+    expect(dupOutcome).toEqual({ action: 'skipped', reason: 'async_cooldown_deduped' });
+    expect(cardService.send).toHaveBeenCalledTimes(1);
   });
 });

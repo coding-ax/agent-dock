@@ -143,7 +143,36 @@ describe('AcpxAdapter bounded control timeout (#26, #189)', () => {
     expect(setMode).toHaveBeenCalledTimes(1);
   });
 
-  it('aborts and rejects hanging runtime.steer calls within controlTimeoutMs (#189)', async () => {
+  it('aborts and rejects hanging runtime.steerTurn calls within controlTimeoutMs (#160, #189)', async () => {
+    const adapter = new AcpxAdapter(testAgent, {
+      onEvent: () => undefined,
+      controlTimeoutMs: 60
+    });
+    let observedSignal: AbortSignal | undefined;
+    let observedRequestId: string | undefined;
+    const internal = adapter as unknown as {
+      runtime: unknown;
+      handle: unknown;
+      turn: unknown;
+    };
+    internal.runtime = {
+      steerTurn: async ({ signal, requestId }: { signal?: AbortSignal; requestId?: string }) => {
+        observedSignal = signal;
+        observedRequestId = requestId;
+        return await new Promise(() => undefined);
+      }
+    };
+    internal.handle = { sessionKey: 'k', backend: 'acpx', runtimeSessionName: 'r' };
+    internal.turn = { promptStarted: Promise.resolve() };
+
+    const started = Date.now();
+    await expect(adapter.steerMidTurn('focus on tests')).rejects.toBeInstanceOf(AcpControlTimeoutError);
+    expect(Date.now() - started).toBeLessThan(1_000);
+    expect(observedSignal?.aborted).toBe(true);
+    expect(observedRequestId).toMatch(/^steer-/);
+  });
+
+  it('aborts and rejects hanging legacy runtime.steer calls within controlTimeoutMs (#189)', async () => {
     const adapter = new AcpxAdapter(testAgent, {
       onEvent: () => undefined,
       controlTimeoutMs: 60
