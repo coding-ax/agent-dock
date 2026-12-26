@@ -13,6 +13,7 @@ import {
   normalizeAutoUpdatePolicy,
   normalizeAutoUpdateRegistry,
   parseAutoUpdatePolicyPatch,
+  readEnvString,
   RuntimeError,
   totalBusyWorkloadCount,
   type AutoUpdateLastAction,
@@ -315,7 +316,7 @@ export class SelfUpdateService {
 
   /** 当前生效自定义 registry（留空表示完全跟随当前 npm / bnpm 环境配置）。 */
   get registry(): string | undefined {
-    return this.policy.registry || safeEnvRegistry(this.env.AGENTDOCK_UPDATE_REGISTRY);
+    return this.policy.registry || safeEnvRegistry(readEnvString('AGENTDOCK_UPDATE_REGISTRY', this.env));
   }
 
   /**
@@ -324,7 +325,7 @@ export class SelfUpdateService {
    * 把桌面实例误认成 daemon 会放开一条完全错误（而且危险）的 npm 升级路径。
    */
   get runtime(): SelfUpdateRuntime {
-    if (this.env.AGENTDOCK_DESKTOP_INSTANCE?.trim()) return 'desktop';
+    if (readEnvString('AGENTDOCK_DESKTOP_INSTANCE', this.env)) return 'desktop';
     return isDaemonChild(this.env) ? 'daemon' : 'foreground';
   }
 

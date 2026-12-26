@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { ConfigRepository } from '@agent-dock/agent-dock-shared';
+import { readEnvEnum, readEnvString, type ConfigRepository } from '@agent-dock/agent-dock-shared';
 import { collectLarkSecrets, toLarkBotAuthInput } from '../lark/auth.js';
 import { readLarkConfigs, type StoredLarkConfig } from '../lark/config.js';
 import {
@@ -490,7 +490,7 @@ const isOpaqueIdLabel = (value: string | undefined): boolean => {
 };
 
 const defaultOpenApiBaseUrl = (region: LarkRegionName, env: NodeJS.ProcessEnv): string => {
-  const explicit = env.LARK_OPEN_API_BASE_URL?.trim();
+  const explicit = readEnvString('LARK_OPEN_API_BASE_URL', env);
   if (explicit) return explicit.replace(/\/$/, '');
   return region === 'lark' ? 'https://open.larksuite.com' : 'https://open.feishu.cn';
 };
@@ -543,10 +543,12 @@ export function createLarkAvatarCardBridge(options: CreateLarkAvatarCardBridgeOp
           stored: picked
         };
       }
-      if (env.LARK_APP_ID?.trim() === trimmedSelector && env.LARK_APP_SECRET?.trim()) {
+      const envAppId = readEnvString('LARK_APP_ID', env);
+      const envAppSecret = readEnvString('LARK_APP_SECRET', env);
+      if (envAppId === trimmedSelector && envAppSecret) {
         return {
           appId: trimmedSelector,
-          appSecret: env.LARK_APP_SECRET.trim(),
+          appSecret: envAppSecret,
           name: trimmedSelector,
           baseUrl
         };
@@ -572,8 +574,8 @@ export function createLarkAvatarCardBridge(options: CreateLarkAvatarCardBridgeOp
       };
     }
 
-    const envAppId = env.LARK_APP_ID?.trim();
-    const envAppSecret = env.LARK_APP_SECRET?.trim();
+    const envAppId = readEnvString('LARK_APP_ID', env);
+    const envAppSecret = readEnvString('LARK_APP_SECRET', env);
     if (envAppId && envAppSecret) {
       return { appId: envAppId, appSecret: envAppSecret, name: envAppId, baseUrl };
     }
@@ -751,16 +753,15 @@ export function createLarkAvatarCardBridge(options: CreateLarkAvatarCardBridgeOp
       const avatarEmail = normalizeEmail(avatarAccount.email);
 
       // 路径 1：显式环境变量 LARK_RECEIVE_ID（不能指向群聊 oc_*）。
-      const explicitReceiveId = env.LARK_RECEIVE_ID?.trim();
+      const explicitReceiveId = readEnvString('LARK_RECEIVE_ID', env);
       if (explicitReceiveId) {
-        const rawType = env.LARK_RECEIVE_ID_TYPE?.trim();
-        const inferredType: LarkReceiveIdType = (rawType === 'open_id' || rawType === 'union_id' || rawType === 'user_id' || rawType === 'email' || rawType === 'chat_id')
-          ? rawType
-          : explicitReceiveId.startsWith('oc_')
+        const rawType = readEnvEnum<LarkReceiveIdType>('LARK_RECEIVE_ID_TYPE', env, undefined, { caseInsensitive: false });
+        const inferredType: LarkReceiveIdType = rawType
+          ?? (explicitReceiveId.startsWith('oc_')
             ? 'chat_id'
             : explicitReceiveId.includes('@')
               ? 'email'
-              : 'open_id';
+              : 'open_id');
         if (inferredType === 'chat_id' || explicitReceiveId.startsWith('oc_')) {
           throw new LarkAvatarCardError(
             'CARD_BRIDGE_INVALID_TARGET',

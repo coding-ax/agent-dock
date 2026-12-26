@@ -6,6 +6,7 @@ import {
   formatLarkAllowlistInvalidReason,
   normalizeLarkAllowlistEntryKey,
   normalizeLarkAllowlistNameKey,
+  readEnvString,
   tShared,
   type Locale
 } from '@agent-dock/agent-dock-shared';
@@ -824,36 +825,43 @@ function receiveIdType(value: string | undefined): LarkReceiveIdType {
 }
 
 export function larkConfigurationStatus(env: NodeJS.ProcessEnv = process.env, input: LarkBotConfigInput = {}): LarkConfigurationStatus {
-  const defaultChatId = input.chatId?.trim() || env.LARK_CHAT_ID?.trim();
+  const defaultChatId = input.chatId?.trim() || readEnvString('LARK_CHAT_ID', env);
+  const envAppId = readEnvString('LARK_APP_ID', env);
+  const envAppSecret = readEnvString('LARK_APP_SECRET', env);
+  const envReceiveId = readEnvString('LARK_RECEIVE_ID', env);
+  const envReceiveIdType = readEnvString('LARK_RECEIVE_ID_TYPE', env);
+  const envAgentName = readEnvString('LARK_AGENT_NAME', env);
+  const envBaseUrl = readEnvString('LARK_OPEN_API_BASE_URL', env);
   const authMode: LarkAuthMode = input.clientAssertionProvider
     ? 'client_assertion'
     : resolveLarkAuthMode(input.authMode);
   const missing = [
-    !input.appId?.trim() && !env.LARK_APP_ID?.trim() ? 'LARK_APP_ID' : undefined,
+    !input.appId?.trim() && !envAppId ? 'LARK_APP_ID' : undefined,
     authMode === 'client_assertion'
       ? (!input.clientAssertionProvider && !input.clientAssertion ? 'LARK_CLIENT_ASSERTION' : undefined)
-      : (!input.appSecret?.trim() && !env.LARK_APP_SECRET?.trim() ? 'LARK_APP_SECRET' : undefined)
+      : (!input.appSecret?.trim() && !envAppSecret ? 'LARK_APP_SECRET' : undefined)
   ].filter((name): name is string => Boolean(name));
   return {
     configured: missing.length === 0,
     listening: false,
     missing,
-    defaultReceiveIdConfigured: Boolean(defaultChatId || input.receiveId?.trim() || env.LARK_RECEIVE_ID?.trim()),
-    defaultReceiveIdType: defaultChatId ? 'chat_id' : receiveIdType(input.receiveIdType ?? env.LARK_RECEIVE_ID_TYPE),
-    defaultAgentName: input.agentName?.trim() || env.LARK_AGENT_NAME?.trim() || 'AgentDock',
-    baseUrl: (input.baseUrl?.trim() || input.domain?.trim() || env.LARK_OPEN_API_BASE_URL?.trim() || 'https://open.feishu.cn').replace(/\/$/, '')
+    defaultReceiveIdConfigured: Boolean(defaultChatId || input.receiveId?.trim() || envReceiveId),
+    defaultReceiveIdType: defaultChatId ? 'chat_id' : receiveIdType(input.receiveIdType ?? envReceiveIdType),
+    defaultAgentName: input.agentName?.trim() || envAgentName || 'AgentDock',
+    baseUrl: (input.baseUrl?.trim() || input.domain?.trim() || envBaseUrl || 'https://open.feishu.cn').replace(/\/$/, '')
   };
 }
 
 export function loadLarkBotConfig(env: NodeJS.ProcessEnv = process.env, input: LarkBotConfigInput = {}): LarkBotConfig {
   const status = larkConfigurationStatus(env, input);
-  const appId = required(input.appId ?? env.LARK_APP_ID, 'LARK_APP_ID or appId');
+  const appId = required(input.appId ?? readEnvString('LARK_APP_ID', env), 'LARK_APP_ID or appId');
   const authMode: LarkAuthMode = input.clientAssertionProvider
     ? 'client_assertion'
     : resolveLarkAuthMode(input.authMode);
   const domain = input.domain !== undefined ? normalizeLarkEndpointUrl(input.domain, 'domain') : undefined;
   const oauthBaseUrl = input.oauthBaseUrl !== undefined ? normalizeLarkEndpointUrl(input.oauthBaseUrl, 'oauthBaseUrl') : undefined;
-  const baseUrl = (input.baseUrl?.trim() || domain || env.LARK_OPEN_API_BASE_URL?.trim() || 'https://open.feishu.cn').replace(/\/$/, '');
+  const baseUrl = (input.baseUrl?.trim() || domain || readEnvString('LARK_OPEN_API_BASE_URL', env) || 'https://open.feishu.cn').replace(/\/$/, '');
+  const defaultReceiveId = input.chatId?.trim() || readEnvString('LARK_CHAT_ID', env) || input.receiveId?.trim() || readEnvString('LARK_RECEIVE_ID', env) || undefined;
 
   if (authMode === 'client_assertion') {
     const clientAssertion = input.clientAssertion
@@ -871,7 +879,7 @@ export function loadLarkBotConfig(env: NodeJS.ProcessEnv = process.env, input: L
       ...(input.clientAssertionProvider ? { clientAssertionProvider: input.clientAssertionProvider } : {}),
       ...(domain ? { domain } : {}),
       ...(oauthBaseUrl ? { oauthBaseUrl } : {}),
-      defaultReceiveId: input.chatId?.trim() || env.LARK_CHAT_ID?.trim() || input.receiveId?.trim() || env.LARK_RECEIVE_ID?.trim() || undefined,
+      defaultReceiveId,
       defaultReceiveIdType: status.defaultReceiveIdType,
       defaultAgentName: status.defaultAgentName,
       baseUrl
@@ -881,10 +889,10 @@ export function loadLarkBotConfig(env: NodeJS.ProcessEnv = process.env, input: L
   return {
     appId,
     authMode: 'app_secret',
-    appSecret: required(input.appSecret ?? env.LARK_APP_SECRET, 'LARK_APP_SECRET or appSecret'),
+    appSecret: required(input.appSecret ?? readEnvString('LARK_APP_SECRET', env), 'LARK_APP_SECRET or appSecret'),
     ...(domain ? { domain } : {}),
     ...(oauthBaseUrl ? { oauthBaseUrl } : {}),
-    defaultReceiveId: input.chatId?.trim() || env.LARK_CHAT_ID?.trim() || input.receiveId?.trim() || env.LARK_RECEIVE_ID?.trim() || undefined,
+    defaultReceiveId,
     defaultReceiveIdType: status.defaultReceiveIdType,
     defaultAgentName: status.defaultAgentName,
     baseUrl

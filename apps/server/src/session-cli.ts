@@ -6,6 +6,7 @@ import {
   isSessionOrchestratorActive,
   isSessionOrchestratorMode,
   LOCAL_NODE_ID,
+  readEnvString,
   resolveSessionTitle,
   RuntimeError,
   type AgentEvent,
@@ -45,7 +46,8 @@ import {
  */
 export function resolveDatabasePath(explicit?: string, cwd = process.cwd()): string {
   if (explicit) return resolve(cwd, explicit);
-  if (process.env.AGENTDOCK_DATABASE_URL) return resolve(cwd, process.env.AGENTDOCK_DATABASE_URL);
+  const envDbUrl = readEnvString('AGENTDOCK_DATABASE_URL', process.env, { trim: false });
+  if (envDbUrl) return resolve(cwd, envDbUrl);
   const daemonDir = resolveDaemonDir(cwd);
   const recorded = readDaemonStatus(daemonDir)?.database;
   return recorded ? resolve(daemonDir, recorded) : join(daemonDir, '..', 'agentdock.db');
@@ -204,7 +206,7 @@ export function sessionPeerIds(
 }
 
 export function sourceSessionId(explicit?: string): string {
-  const id = explicit?.trim() || process.env.agentdock_session_id?.trim();
+  const id = explicit?.trim() || readEnvString('agentdock_session_id', process.env);
   if (!id) throw new Error('无法识别当前会话。请在 AgentDock 会话内运行，或指定 --from <session-id>。');
   return id;
 }

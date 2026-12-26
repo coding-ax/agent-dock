@@ -1,4 +1,5 @@
 import { closeSync, openSync, readSync, statSync } from 'node:fs';
+import { readEnvBoolean, readEnvNumber, readEnvString } from '@agent-dock/agent-dock-shared';
 import {
   childMeta,
   clearState,
@@ -67,12 +68,16 @@ export interface DaemonCommandHandlers {
 }
 
 export function daemonRestartOptions(options: CliOptions, previousState?: DaemonState, env: NodeJS.ProcessEnv = {}): CliOptions {
+  const fallbackCwd = previousState?.cwd ?? readEnvString(RESTART_CWD_ENV, env, { trim: false });
+  const fallbackDatabase = previousState?.database ?? readEnvString(RESTART_DATABASE_ENV, env, { trim: false });
+  const fallbackHost = previousState?.host ?? readEnvString(RESTART_HOST_ENV, env, { trim: false });
+  const fallbackPort = previousState?.port ?? readEnvString(RESTART_PORT_ENV, env, { trim: false });
   return {
     ...options,
-    ...(options.cwd === undefined && (previousState?.cwd ?? env[RESTART_CWD_ENV]) ? { cwd: previousState?.cwd ?? env[RESTART_CWD_ENV] } : {}),
-    ...(options.database === undefined && (previousState?.database ?? env[RESTART_DATABASE_ENV]) ? { database: previousState?.database ?? env[RESTART_DATABASE_ENV] } : {}),
-    ...(options.host === undefined && (previousState?.host ?? env[RESTART_HOST_ENV]) ? { host: previousState?.host ?? env[RESTART_HOST_ENV] } : {}),
-    ...(options.port === undefined && (previousState?.port ?? env[RESTART_PORT_ENV]) ? { port: String(previousState?.port ?? env[RESTART_PORT_ENV]) } : {})
+    ...(options.cwd === undefined && fallbackCwd ? { cwd: fallbackCwd } : {}),
+    ...(options.database === undefined && fallbackDatabase ? { database: fallbackDatabase } : {}),
+    ...(options.host === undefined && fallbackHost ? { host: fallbackHost } : {}),
+    ...(options.port === undefined && fallbackPort !== undefined ? { port: String(fallbackPort) } : {})
   };
 }
 
@@ -392,10 +397,13 @@ export function daemonStatus(): DaemonStatusInfo {
 }
 
 function addressFromCli(options: CliOptions, env: NodeJS.ProcessEnv = {}): { host?: string; port?: number; address?: string } {
+  const localOnlyByEnv = readEnvBoolean('AGENTDOCK_LOCAL_ONLY', env, { mode: 'strict-true', fallback: false }) === true;
   const host = options.localOnly
     ? '127.0.0.1'
-    : (options.host ?? (env.AGENTDOCK_LOCAL_ONLY === 'true' ? '127.0.0.1' : (env.AGENTDOCK_HOST ?? '0.0.0.0')));
-  const port = Number(options.port ?? env.AGENTDOCK_PORT ?? 4310);
+    : (options.host ?? (localOnlyByEnv ? '127.0.0.1' : (readEnvString('AGENTDOCK_HOST', env, { trim: false, allowEmpty: true, fallback: '0.0.0.0' }) ?? '0.0.0.0')));
+  const port = options.port !== undefined
+    ? Number(options.port)
+    : (readEnvNumber('AGENTDOCK_PORT', env, { fallback: 4310 }) ?? 4310);
   const displayHost = host === '0.0.0.0' || host === '::' ? '127.0.0.1' : host;
   return { host, port, address: `http://${displayHost.includes(':') ? `[${displayHost}]` : displayHost}:${port}` };
 }

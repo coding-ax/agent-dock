@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { readEnvBoolean, readEnvEnum } from './env-registry.js';
 import {
   decodeXmlEntities,
   detectPendingStreamingXmlTag,
@@ -82,7 +83,13 @@ export function resolveAskUserQuestionPromptModeFromEnv(
   env?: Record<string, string | undefined>
 ): ResolvedAskUserQuestionPromptMode {
   const sourceEnv = env ?? readRuntimeProcessEnv();
-  const explicitMode = parseAskUserQuestionPromptMode(sourceEnv?.[ASK_USER_QUESTION_MODE_ENV_KEY]);
+  if (!sourceEnv) {
+    return {
+      mode: DEFAULT_ASK_USER_QUESTION_PROMPT_MODE,
+      source: 'default'
+    };
+  }
+  const explicitMode = readEnvEnum(ASK_USER_QUESTION_MODE_ENV_KEY, sourceEnv, askUserQuestionPromptModes);
   if (explicitMode !== undefined) {
     return {
       mode: explicitMode,
@@ -90,7 +97,7 @@ export function resolveAskUserQuestionPromptModeFromEnv(
       envKey: ASK_USER_QUESTION_MODE_ENV_KEY
     };
   }
-  const strictFlag = parseAskUserQuestionStrictEnvFlag(sourceEnv?.[ASK_USER_QUESTION_STRICT_ENV_KEY]);
+  const strictFlag = readEnvBoolean(ASK_USER_QUESTION_STRICT_ENV_KEY, sourceEnv, { mode: 'standard' });
   if (strictFlag !== undefined) {
     return {
       mode: strictFlag ? 'strict' : 'default',

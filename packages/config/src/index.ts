@@ -5,8 +5,12 @@ import {
   DEFAULT_ASK_USER_QUESTION_PROMPT_MODE,
   DEFAULT_EXECUTION_ENGINE,
   DEFAULT_HERDR_ENGINE_SETTINGS,
+  executionEngines,
   executionEngineSettingsSchema,
-  isExecutionEngineId,
+  readEnvBoolean,
+  readEnvEnum,
+  readEnvNumber,
+  readEnvString,
   resolveAskUserQuestionPromptMode,
   type AgentConfig,
   type ExecutionEngineSettings
@@ -142,39 +146,46 @@ export const builtinAgents = (cwd = process.cwd(), options: BuiltinAgentsOptions
   scanBuiltinAgents(options).map(agent => ({ ...agent, cwd }));
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): AppConfig {
-  const extra = env.AGENTDOCK_AGENTS_JSON ? JSON.parse(env.AGENTDOCK_AGENTS_JSON) : [];
+  const rawAgentsJson = readEnvString('AGENTDOCK_AGENTS_JSON', env, { trim: false });
+  const extra = rawAgentsJson ? JSON.parse(rawAgentsJson) : [];
   // 相对路径在这里就解析成绝对路径：这个值现在会通过 /api/platform-ai 回到前端当「工作目录」展示，
   // 也会被直接塞给 spawn 出来的 agent 进程，留一个相对的 cwd 只会让两边都对不上。
-  const defaultCwd = resolve(env.AGENTDOCK_DEFAULT_CWD ?? process.cwd());
+  const defaultCwd = resolve(readEnvString('AGENTDOCK_DEFAULT_CWD', env, { trim: false, allowEmpty: true, fallback: process.cwd() }) ?? process.cwd());
   const agents = new Map(builtinAgents(defaultCwd).map(agent => [agent.id, agent]));
   for (const agent of extra) {
     const configured = agentConfigSchema.parse(agent);
     if (commandExists(configured.command)) agents.set(configured.id, { ...configured, cwd: configured.cwd ?? defaultCwd, version: configured.version ?? cliVersion(configured.command) });
   }
-  const envDefaultEngine = env.AGENTDOCK_DEFAULT_ENGINE?.trim().toLowerCase();
   const executionEngine: ExecutionEngineSettings = {
-    defaultEngine: isExecutionEngineId(envDefaultEngine) ? envDefaultEngine : DEFAULT_EXECUTION_ENGINE,
+    defaultEngine: readEnvEnum('AGENTDOCK_DEFAULT_ENGINE', env, executionEngines, { fallback: DEFAULT_EXECUTION_ENGINE }) ?? DEFAULT_EXECUTION_ENGINE,
     herder: {
-      socketPath: env.AGENTDOCK_HERDR_SOCKET_PATH?.trim() ?? DEFAULT_HERDR_ENGINE_SETTINGS.socketPath,
-      sessionName: env.AGENTDOCK_HERDR_SESSION?.trim() ?? DEFAULT_HERDR_ENGINE_SETTINGS.sessionName,
-      binaryPath: env.AGENTDOCK_HERDR_BINARY?.trim() || DEFAULT_HERDR_ENGINE_SETTINGS.binaryPath,
-      enableTranscriptSidecar: env.AGENTDOCK_HERDR_TRANSCRIPT_SIDECAR !== undefined
-        ? !['0', 'false', 'off'].includes(env.AGENTDOCK_HERDR_TRANSCRIPT_SIDECAR.trim().toLowerCase())
-        : DEFAULT_HERDR_ENGINE_SETTINGS.enableTranscriptSidecar,
-      autoStartServer: env.AGENTDOCK_HERDR_AUTO_START !== undefined
-        ? !['0', 'false', 'off'].includes(env.AGENTDOCK_HERDR_AUTO_START.trim().toLowerCase())
-        : DEFAULT_HERDR_ENGINE_SETTINGS.autoStartServer
+      // HERDR_SOCKET_PATH 上游回退需在无显式 sessionName 时由 protocol.ts 条件触发，此处只读显式 AGENTDOCK_HERDR_SOCKET_PATH。
+      socketPath: readEnvString('AGENTDOCK_HERDR_SOCKET_PATH', env, { useAliases: false, allowEmpty: true, fallback: DEFAULT_HERDR_ENGINE_SETTINGS.socketPath }) ?? DEFAULT_HERDR_ENGINE_SETTINGS.socketPath,
+      sessionName: readEnvString('AGENTDOCK_HERDR_SESSION', env, { allowEmpty: true, fallback: DEFAULT_HERDR_ENGINE_SETTINGS.sessionName }) ?? DEFAULT_HERDR_ENGINE_SETTINGS.sessionName,
+      binaryPath: readEnvString('AGENTDOCK_HERDR_BINARY', env, { fallback: DEFAULT_HERDR_ENGINE_SETTINGS.binaryPath }) ?? DEFAULT_HERDR_ENGINE_SETTINGS.binaryPath,
+      enableTranscriptSidecar: readEnvBoolean('AGENTDOCK_HERDR_TRANSCRIPT_SIDECAR', env, {
+        mode: 'opt-out',
+        fallback: DEFAULT_HERDR_ENGINE_SETTINGS.enableTranscriptSidecar
+      }) ?? DEFAULT_HERDR_ENGINE_SETTINGS.enableTranscriptSidecar,
+      autoStartServer: readEnvBoolean('AGENTDOCK_HERDR_AUTO_START', env, {
+        mode: 'opt-out',
+        fallback: DEFAULT_HERDR_ENGINE_SETTINGS.autoStartServer
+      }) ?? DEFAULT_HERDR_ENGINE_SETTINGS.autoStartServer
     }
   };
+  const localOnly = readEnvBoolean('AGENTDOCK_LOCAL_ONLY', env, { mode: 'strict-true', fallback: false });
+  const rawPort = readEnvString('AGENTDOCK_PORT', env);
+  const rawIdleTimeout = readEnvString('AGENTDOCK_DRIVER_IDLE_TIMEOUT_MS', env);
+  const rawCleanupInterval = readEnvString('AGENTDOCK_CLEANUP_INTERVAL_MS', env);
   return appConfigSchema.parse({
-    host: env.AGENTDOCK_LOCAL_ONLY === 'true' ? '127.0.0.1' : env.AGENTDOCK_HOST,
-    port: env.AGENTDOCK_PORT ? Number(env.AGENTDOCK_PORT) : undefined,
-    databaseUrl: resolve(defaultCwd, env.AGENTDOCK_DATABASE_URL ?? './.agentdock/agentdock.db'),
-    acpxCommand: env.AGENTDOCK_ACPX_COMMAND,
+    host: localOnly ? '127.0.0.1' : readEnvString('AGENTDOCK_HOST', env, { trim: false, allowEmpty: true }),
+    port: rawPort !== undefined ? (readEnvNumber('AGENTDOCK_PORT', env) ?? Number(rawPort)) : undefined,
+    databaseUrl: resolve(defaultCwd, readEnvString('AGENTDOCK_DATABASE_URL', env, { trim: false, allowEmpty: true, fallback: './.agentdock/agentdock.db' }) ?? './.agentdock/agentdock.db'),
+    acpxCommand: readEnvString('AGENTDOCK_ACPX_COMMAND', env, { trim: false, allowEmpty: true }),
     executionEngine,
     askUserQuestionPromptMode: resolveAskUserQuestionPromptMode(env),
-    driverIdleTimeoutMs: env.AGENTDOCK_DRIVER_IDLE_TIMEOUT_MS ? Number(env.AGENTDOCK_DRIVER_IDLE_TIMEOUT_MS) : undefined,
-    cleanupIntervalMs: env.AGENTDOCK_CLEANUP_INTERVAL_MS ? Number(env.AGENTDOCK_CLEANUP_INTERVAL_MS) : undefined,
+    driverIdleTimeoutMs: rawIdleTimeout !== undefined ? (readEnvNumber('AGENTDOCK_DRIVER_IDLE_TIMEOUT_MS', env) ?? Number(rawIdleTimeout)) : undefined,
+    cleanupIntervalMs: rawCleanupInterval !== undefined ? (readEnvNumber('AGENTDOCK_CLEANUP_INTERVAL_MS', env) ?? Number(rawCleanupInterval)) : undefined,
     defaultCwd,
     agents: [...agents.values()]
   });

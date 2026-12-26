@@ -21,7 +21,13 @@ import net from 'node:net';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import tls from 'node:tls';
-import type { HerdrBinarySource, HerdrInstallPhase, HerdrInstallState } from '@agent-dock/agent-dock-shared';
+import {
+  readEnvBoolean,
+  readEnvString,
+  type HerdrBinarySource,
+  type HerdrInstallPhase,
+  type HerdrInstallState
+} from '@agent-dock/agent-dock-shared';
 
 export const DEFAULT_HERDR_MANIFEST_URL = 'https://herdr.dev/latest.json';
 export const DEFAULT_HERDR_GITHUB_RELEASE_URL = 'https://api.github.com/repos/herdrdev/herdr/releases/latest';
@@ -48,9 +54,9 @@ export function resolveEffectiveHomeDir(options: { env?: NodeJS.ProcessEnv; home
  */
 export function resolveManagedHerdrBinDir(options: HerdrManagedPathOptions = {}): string {
   const env = options.env ?? process.env;
-  const explicitBinDir = env.AGENTDOCK_HERDR_MANAGED_DIR?.trim();
+  const explicitBinDir = readEnvString('AGENTDOCK_HERDR_MANAGED_DIR', env);
   if (explicitBinDir) return resolve(explicitBinDir);
-  const explicitHome = env.AGENTDOCK_HOME?.trim();
+  const explicitHome = readEnvString('AGENTDOCK_HOME', env);
   if (explicitHome) return join(resolve(explicitHome), 'bin');
   return join(resolveEffectiveHomeDir(options), '.agentdock', 'bin');
 }
@@ -213,7 +219,7 @@ export function resolveHerdrBinary(options: ResolveHerdrBinaryOptions = {}): Res
   }
 
   // 2b) Standard system directories (/opt/homebrew/bin, /usr/local/bin, ~/.local/bin, ~/.cargo/bin)
-  const skipStandard = env.AGENTDOCK_HERDR_SKIP_STANDARD_PATHS === '1' || env.AGENTDOCK_HERDR_SKIP_STANDARD_PATHS === 'true';
+  const skipStandard = readEnvBoolean('AGENTDOCK_HERDR_SKIP_STANDARD_PATHS', env, { mode: 'truthy', fallback: false }) === true;
   const standardDirs = options.standardSearchDirs ?? (
     skipStandard || platform === 'win32'
       ? []
@@ -735,7 +741,7 @@ export async function resolveLatestHerdrRelease(options: ResolveHerdrReleaseOpti
   }
 
   const timeoutMs = options.timeoutMs ?? 20_000;
-  const ghToken = env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim();
+  const ghToken = readEnvString('GITHUB_TOKEN', env) || env.GH_TOKEN?.trim();
   const candidateUrls: string[] = [];
 
   if (options.manifestUrl?.trim()) {
@@ -748,7 +754,7 @@ export async function resolveLatestHerdrRelease(options: ResolveHerdrReleaseOpti
       `${base}/releases/latest`
     );
   } else {
-    const envManifest = env.AGENTDOCK_HERDR_MANIFEST_URL?.trim();
+    const envManifest = readEnvString('AGENTDOCK_HERDR_MANIFEST_URL', env);
     candidateUrls.push(envManifest || DEFAULT_HERDR_MANIFEST_URL);
     if (!envManifest) {
       candidateUrls.push(DEFAULT_HERDR_GITHUB_RELEASE_URL);

@@ -2064,6 +2064,8 @@ export interface ResolvedEnvRawValue {
 export interface ReadEnvRawOptions {
   /** 为 true 时把纯空白或空串视为未设置并继续尝试别名回退。 */
   treatEmptyAsUnset?: boolean;
+  /** 是否允许按注册表声明的 `aliases` 顺序回退（默认 true）。 */
+  useAliases?: boolean;
 }
 
 /**
@@ -2075,7 +2077,7 @@ export function readEnvRaw(
   env: EnvRecord,
   options: ReadEnvRawOptions = {}
 ): ResolvedEnvRawValue | undefined {
-  const { treatEmptyAsUnset = false } = options;
+  const { treatEmptyAsUnset = false, useAliases = true } = options;
   const isUsable = (raw: string | undefined): raw is string =>
     raw !== undefined && (!treatEmptyAsUnset || raw.trim() !== '');
 
@@ -2083,6 +2085,7 @@ export function readEnvRaw(
   if (isUsable(direct)) {
     return { key, value: direct, viaAlias: false };
   }
+  if (!useAliases) return undefined;
   const def = ENV_REGISTRY_BY_KEY.get(key);
   if (def?.aliases) {
     for (const alias of def.aliases) {
@@ -2100,6 +2103,8 @@ export interface ReadEnvStringOptions {
   trim?: boolean;
   /** 是否允许返回空串（默认 false，空串视为未设置并回退）。 */
   allowEmpty?: boolean;
+  /** 是否允许按注册表声明的 `aliases` 顺序回退（默认 true）。 */
+  useAliases?: boolean;
   /** 未设置或为空时的兜底值。 */
   fallback?: string;
 }
@@ -2110,8 +2115,8 @@ export function readEnvString(
   env: EnvRecord,
   options: ReadEnvStringOptions = {}
 ): string | undefined {
-  const { trim = true, allowEmpty = false, fallback } = options;
-  const hit = readEnvRaw(key, env, { treatEmptyAsUnset: !allowEmpty });
+  const { trim = true, allowEmpty = false, useAliases = true, fallback } = options;
+  const hit = readEnvRaw(key, env, { treatEmptyAsUnset: !allowEmpty, useAliases });
   if (!hit) return fallback;
   const normalized = trim ? hit.value.trim() : hit.value;
   if (!allowEmpty && normalized === '') return fallback;
@@ -2129,6 +2134,7 @@ export interface ReadEnvBooleanOptions {
    * - `opt-out`：只要未设为 `0/false/no/off` 即为 true（对齐 `AGENTDOCK_WEB_AUTH` / `AGENTDOCK_HERDR_*` 既有语义）。
    */
   mode?: EnvBooleanParseMode;
+  useAliases?: boolean;
   fallback?: boolean;
 }
 
@@ -2141,8 +2147,8 @@ export function readEnvBoolean(
   env: EnvRecord,
   options: ReadEnvBooleanOptions = {}
 ): boolean | undefined {
-  const { mode = 'standard', fallback } = options;
-  const hit = readEnvRaw(key, env, { treatEmptyAsUnset: true });
+  const { mode = 'standard', useAliases = true, fallback } = options;
+  const hit = readEnvRaw(key, env, { treatEmptyAsUnset: true, useAliases });
   if (!hit) return fallback;
   const trimmed = hit.value.trim();
   const lower = trimmed.toLowerCase();
@@ -2160,6 +2166,7 @@ export interface ReadEnvNumberOptions {
   nonNegative?: boolean;
   min?: number;
   max?: number;
+  useAliases?: boolean;
   fallback?: number;
 }
 
@@ -2169,8 +2176,8 @@ export function readEnvNumber(
   env: EnvRecord,
   options: ReadEnvNumberOptions = {}
 ): number | undefined {
-  const { integer = false, positive = false, nonNegative = false, min, max, fallback } = options;
-  const hit = readEnvRaw(key, env, { treatEmptyAsUnset: true });
+  const { integer = false, positive = false, nonNegative = false, min, max, useAliases = true, fallback } = options;
+  const hit = readEnvRaw(key, env, { treatEmptyAsUnset: true, useAliases });
   if (!hit) return fallback;
   const parsed = Number(hit.value.trim());
   if (!Number.isFinite(parsed)) return fallback;
@@ -2184,6 +2191,7 @@ export function readEnvNumber(
 
 export interface ReadEnvEnumOptions<T extends string> {
   caseInsensitive?: boolean;
+  useAliases?: boolean;
   fallback?: T;
 }
 
@@ -2194,10 +2202,10 @@ export function readEnvEnum<T extends string>(
   allowed?: readonly T[],
   options: ReadEnvEnumOptions<T> = {}
 ): T | undefined {
-  const { caseInsensitive = true, fallback } = options;
+  const { caseInsensitive = true, useAliases = true, fallback } = options;
   const candidates = (allowed ?? (ENV_REGISTRY_BY_KEY.get(key)?.enumValues as readonly T[] | undefined)) ?? [];
   if (candidates.length === 0) return fallback;
-  const hit = readEnvRaw(key, env, { treatEmptyAsUnset: true });
+  const hit = readEnvRaw(key, env, { treatEmptyAsUnset: true, useAliases });
   if (!hit) return fallback;
   const raw = hit.value.trim();
   if (!caseInsensitive) {
@@ -2206,6 +2214,16 @@ export function readEnvEnum<T extends string>(
   const lower = raw.toLowerCase();
   const matched = candidates.find(item => item.toLowerCase() === lower);
   return matched ?? fallback;
+}
+
+/** 判断字符串是否为合法的环境变量语义分类。 */
+export function isEnvCategory(value: unknown): value is EnvCategory {
+  return typeof value === 'string' && (envCategories as readonly string[]).includes(value);
+}
+
+/** 判断字符串是否为合法的环境变量模块作用域。 */
+export function isEnvScope(value: unknown): value is EnvScope {
+  return typeof value === 'string' && (envScopes as readonly string[]).includes(value);
 }
 
 /**
@@ -2225,6 +2243,289 @@ export function formatEnvValueForDisplay(key: string, value: string | undefined)
     return `${trimmed.slice(0, 2)}***${trimmed.slice(-2)}`;
   }
   return value;
+}
+
+export const envValueSources = ['cli', 'env', 'alias', 'db', 'builtin', 'unset'] as const;
+export type EnvValueSource = (typeof envValueSources)[number];
+
+/** 诊断文本输出中用于替换敏感 / never-expose 变量值的统一占位符。 */
+export const ENV_REDACTED_PLACEHOLDER = '[REDACTED]';
+
+export interface EnvInspectOverrideContext {
+  /** 运行时通过 CLI 启动参数显式设置的覆盖值（如 `--local-only` / `--no-lark-listen`）。 */
+  cliValues?: Readonly<Record<string, string | undefined>>;
+  /** 运行时数据库中已持久化的配置值（仅对含 `db` 层的变量生效）。 */
+  storedValues?: Readonly<Record<string, string | undefined>>;
+}
+
+export interface InspectEnvOptions {
+  /** 待检视的环境字典（调用方显式传入，零全局 I/O）。 */
+  env: EnvRecord;
+  /** 可选运行态来源叠加（CLI 启动参数与 DB 持久化配置）。 */
+  context?: EnvInspectOverrideContext;
+  /** 按语义分级过滤（单值或数组）。 */
+  category?: EnvCategory | readonly EnvCategory[];
+  /** 按模块作用域过滤（单值或数组）。 */
+  scope?: EnvScope | readonly EnvScope[];
+  /** 仅返回显式配置过的变量（来源为 `cli` / `env` / `alias` / `db`）。 */
+  onlySet?: boolean;
+  /** 是否包含 `internal` 进程树内部标记（默认 false；显式按 `category: 'internal'` 查询时自动包含）。 */
+  includeInternal?: boolean;
+  /** 是否包含 `outbound` 出站注入变量（默认 false；显式按 `category: 'outbound'` 查询时自动包含）。 */
+  includeOutbound?: boolean;
+  /** 是否包含 `deprecated` 已废弃/兼容别名项（默认 false）。 */
+  includeDeprecated?: boolean;
+  /** 可选自定义注册表集合（默认 `ENV_REGISTRY`）。 */
+  entries?: readonly EnvVarDefinition[];
+}
+
+export interface InspectedEnvEntry {
+  readonly key: string;
+  readonly category: EnvCategory;
+  readonly valueType: EnvValueType;
+  readonly precedence: EnvPrecedence;
+  readonly scope: readonly EnvScope[];
+  readonly sensitive: boolean;
+  readonly exposure: EnvExposure;
+  readonly inEnvExample: boolean;
+  readonly deprecated: boolean;
+  readonly deprecatedBy?: string;
+  readonly cliFlag?: string;
+  readonly aliases?: readonly string[];
+  /** 生效值来源：`cli` / `env` / `alias` / `db` / `builtin` / `unset`。 */
+  readonly source: EnvValueSource;
+  /** 是否存在非内置默认的显式外部配置。 */
+  readonly configured: boolean;
+  /** 环境变量（含兼容别名）自身是否被设置。 */
+  readonly envSet: boolean;
+  /** 若通过兼容别名命中，记录命中的别名键名。 */
+  readonly matchedAlias?: string;
+  /** 经安全策略裁剪后的展示值；`sensitive: true` 或 `exposure: 'never'` 时恒为 `undefined`。 */
+  readonly effectiveValue?: string;
+  /** 注册表声明的静态内置默认值（不含任何运行时密钥）。 */
+  readonly defaultValue?: string;
+  /** 当该项已配置且被安全策略屏蔽明文时为 true。 */
+  readonly redacted: boolean;
+  readonly descriptionZh: string;
+  readonly descriptionEn: string;
+}
+
+export interface EnvInspectionSummary {
+  readonly total: number;
+  readonly configured: number;
+  readonly envSet: number;
+  readonly redacted: number;
+  readonly byCategory: Record<EnvCategory, number>;
+  readonly bySource: Record<EnvValueSource, number>;
+}
+
+export interface EnvInspectionReport {
+  readonly entries: readonly InspectedEnvEntry[];
+  readonly summary: EnvInspectionSummary;
+}
+
+function normalizeNonEmpty(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined;
+  const trimmed = value.trim();
+  return trimmed === '' ? undefined : trimmed;
+}
+
+function resolveEffectiveSource(
+  def: EnvVarDefinition,
+  envHit: ResolvedEnvRawValue | undefined,
+  cliValue: string | undefined,
+  storedValue: string | undefined
+): { source: EnvValueSource; rawValue?: string } {
+  const envSource: EnvValueSource | undefined = envHit ? (envHit.viaAlias ? 'alias' : 'env') : undefined;
+  const envValue = envHit?.value.trim();
+  const hasBuiltin = def.defaultValue !== undefined;
+
+  switch (def.precedence) {
+    case 'cli > env > db > builtin':
+      if (cliValue !== undefined) return { source: 'cli', rawValue: cliValue };
+      if (envSource !== undefined) return { source: envSource, rawValue: envValue };
+      if (storedValue !== undefined) return { source: 'db', rawValue: storedValue };
+      return hasBuiltin ? { source: 'builtin', rawValue: def.defaultValue } : { source: 'unset' };
+    case 'cli > env > builtin':
+      if (cliValue !== undefined) return { source: 'cli', rawValue: cliValue };
+      if (envSource !== undefined) return { source: envSource, rawValue: envValue };
+      return hasBuiltin ? { source: 'builtin', rawValue: def.defaultValue } : { source: 'unset' };
+    case 'env > db > builtin':
+      if (envSource !== undefined) return { source: envSource, rawValue: envValue };
+      if (storedValue !== undefined) return { source: 'db', rawValue: storedValue };
+      return hasBuiltin ? { source: 'builtin', rawValue: def.defaultValue } : { source: 'unset' };
+    case 'db > env > builtin':
+      if (storedValue !== undefined) return { source: 'db', rawValue: storedValue };
+      if (envSource !== undefined) return { source: envSource, rawValue: envValue };
+      return hasBuiltin ? { source: 'builtin', rawValue: def.defaultValue } : { source: 'unset' };
+    case 'env > builtin':
+      if (envSource !== undefined) return { source: envSource, rawValue: envValue };
+      return hasBuiltin ? { source: 'builtin', rawValue: def.defaultValue } : { source: 'unset' };
+    case 'runtime-managed':
+    case 'outbound-injected':
+      if (envSource !== undefined) return { source: envSource, rawValue: envValue };
+      return { source: 'unset' };
+  }
+}
+
+/**
+ * 统一环境变量只读自检引擎（供 CLI `agent-dock config inspect` 与 Master-only 诊断接口共用）。
+ * 铁律：任何 `sensitive: true` 或 `exposure: 'never'` 变量绝不返回明文，只报告 `configured` / `source` / `redacted`。
+ */
+export function inspectEnvRegistry(options: InspectEnvOptions): EnvInspectionReport {
+  const requestedCategories = options.category === undefined
+    ? undefined
+    : new Set(Array.isArray(options.category) ? options.category : [options.category]);
+  const requestedScopes = options.scope === undefined
+    ? undefined
+    : new Set(Array.isArray(options.scope) ? options.scope : [options.scope]);
+
+  const includeInternal = options.includeInternal === true || Boolean(requestedCategories?.has('internal'));
+  const includeOutbound = options.includeOutbound === true || Boolean(requestedCategories?.has('outbound'));
+  const includeDeprecated = options.includeDeprecated === true;
+
+  const baseEntries = options.entries ?? ENV_REGISTRY;
+  const inspected: InspectedEnvEntry[] = [];
+
+  for (const def of baseEntries) {
+    if (!includeDeprecated && def.deprecated) continue;
+    if (!includeInternal && def.category === 'internal') continue;
+    if (!includeOutbound && def.category === 'outbound') continue;
+    if (requestedCategories && !requestedCategories.has(def.category)) continue;
+    if (requestedScopes && !def.scope.some(item => requestedScopes.has(item))) continue;
+
+    const envHit = readEnvRaw(def.key, options.env, { treatEmptyAsUnset: true });
+    const cliValue = normalizeNonEmpty(options.context?.cliValues?.[def.key]);
+    const storedValue = normalizeNonEmpty(options.context?.storedValues?.[def.key]);
+    const { source, rawValue } = resolveEffectiveSource(def, envHit, cliValue, storedValue);
+    const configured = source === 'cli' || source === 'env' || source === 'alias' || source === 'db';
+    if (options.onlySet && !configured) continue;
+
+    const isBlocked = def.sensitive || def.exposure === 'never';
+    const redacted = isBlocked && configured;
+    const effectiveValue = isBlocked
+      ? undefined
+      : source === 'unset'
+        ? undefined
+        : source === 'builtin'
+          ? def.defaultValue
+          : formatEnvValueForDisplay(def.key, rawValue);
+
+    inspected.push({
+      key: def.key,
+      category: def.category,
+      valueType: def.valueType,
+      precedence: def.precedence,
+      scope: def.scope,
+      sensitive: def.sensitive,
+      exposure: def.exposure,
+      inEnvExample: def.inEnvExample,
+      deprecated: Boolean(def.deprecated),
+      ...(def.deprecatedBy ? { deprecatedBy: def.deprecatedBy } : {}),
+      ...(def.cliFlag ? { cliFlag: def.cliFlag } : {}),
+      ...(def.aliases ? { aliases: def.aliases } : {}),
+      source,
+      configured,
+      envSet: Boolean(envHit),
+      ...(envHit?.viaAlias ? { matchedAlias: envHit.key } : {}),
+      ...(effectiveValue !== undefined ? { effectiveValue } : {}),
+      ...(def.defaultValue !== undefined ? { defaultValue: def.defaultValue } : {}),
+      redacted,
+      descriptionZh: def.descriptionZh,
+      descriptionEn: def.descriptionEn
+    });
+  }
+
+  const byCategory: Record<EnvCategory, number> = {
+    override: 0,
+    default: 0,
+    infra: 0,
+    internal: 0,
+    outbound: 0
+  };
+  const bySource: Record<EnvValueSource, number> = {
+    cli: 0,
+    env: 0,
+    alias: 0,
+    db: 0,
+    builtin: 0,
+    unset: 0
+  };
+  let configuredCount = 0;
+  let envSetCount = 0;
+  let redactedCount = 0;
+
+  for (const item of inspected) {
+    byCategory[item.category] += 1;
+    bySource[item.source] += 1;
+    if (item.configured) configuredCount += 1;
+    if (item.envSet) envSetCount += 1;
+    if (item.redacted) redactedCount += 1;
+  }
+
+  return {
+    entries: inspected,
+    summary: {
+      total: inspected.length,
+      configured: configuredCount,
+      envSet: envSetCount,
+      redacted: redactedCount,
+      byCategory,
+      bySource
+    }
+  };
+}
+
+export interface FormatEnvInspectionTextOptions {
+  /** 输出标题标签（如 `local` / `daemon`）。 */
+  modeLabel?: string;
+}
+
+/** 将 `EnvInspectionReport` 格式化为清晰易读的 CLI 终端输出（绝不输出任何敏感/never-expose 明文）。 */
+export function formatEnvInspectionText(
+  report: EnvInspectionReport,
+  options: FormatEnvInspectionTextOptions = {}
+): string {
+  const { summary, entries } = report;
+  const modeSuffix = options.modeLabel ? ` (${options.modeLabel})` : '';
+  const lines: string[] = [
+    `AgentDock 环境变量诊断${modeSuffix}`,
+    `总计 ${summary.total} 项 · 已显式配置 ${summary.configured} 项（环境变量 ${summary.envSet} 项）· 已脱敏 ${summary.redacted} 项`
+  ];
+
+  if (entries.length === 0) {
+    lines.push('（无符合筛选条件的环境变量）');
+    return `${lines.join('\n')}\n`;
+  }
+
+  for (const category of envCategories) {
+    const group = entries.filter(item => item.category === category);
+    if (group.length === 0) continue;
+    const meta = ENV_CATEGORY_META[category];
+    lines.push('', `[${category}] ${meta.labelZh} (${group.length})`);
+    for (const item of group) {
+      const sourceTag = item.source === 'alias' && item.matchedAlias
+        ? `alias:${item.matchedAlias}`
+        : item.source;
+      const securityTags = [
+        item.sensitive ? 'sensitive' : undefined,
+        !item.sensitive && item.exposure === 'never' ? 'never-expose' : undefined,
+        item.deprecated ? 'deprecated' : undefined
+      ].filter((tag): tag is string => Boolean(tag));
+      const securitySuffix = securityTags.length > 0 ? ` {${securityTags.join(', ')}}` : '';
+      const valueText = item.redacted
+        ? ENV_REDACTED_PLACEHOLDER
+        : item.effectiveValue !== undefined
+          ? (item.effectiveValue === '' ? '(empty)' : item.effectiveValue)
+          : item.source === 'unset'
+            ? '(unset)'
+            : ENV_REDACTED_PLACEHOLDER;
+      lines.push(`  ${item.key} = ${valueText}  [${sourceTag}]${securitySuffix}`);
+      lines.push(`    ${item.descriptionZh}`);
+    }
+  }
+
+  return `${lines.join('\n')}\n`;
 }
 
 export interface FormatEnvExampleOptions {

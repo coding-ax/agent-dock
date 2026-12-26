@@ -5,6 +5,7 @@ import { describe, expect, it } from 'vitest';
 import {
   ENV_CATEGORY_META,
   ENV_EXAMPLE_SECTION_META,
+  ENV_REDACTED_PLACEHOLDER,
   ENV_REGISTRY,
   ENV_REGISTRY_ALIAS_TO_CANONICAL,
   ENV_REGISTRY_BY_KEY,
@@ -15,12 +16,16 @@ import {
   envScopes,
   envValueTypes,
   formatEnvExample,
+  formatEnvInspectionText,
   formatEnvValueForDisplay,
   getCanonicalEnvVarDefinition,
   getEnvRegistryStats,
   getEnvVarDefinition,
   groupEnvVarsByCategory,
   groupEnvVarsByScope,
+  inspectEnvRegistry,
+  isEnvCategory,
+  isEnvScope,
   isRegisteredEnvVar,
   listEnvVars,
   parseEnvExampleEntries,
@@ -267,13 +272,55 @@ describe('env-registry static drift guards (source scan & .env.example sync)', (
       `Unregistered AGENTDOCK_* environment variables found in source code:\n  - ${unregistered.join('\n  - ')}`
     ).toEqual([]);
 
-    // Every registered AGENTDOCK_* / AGENT_DOCK_* / agentdock_* key must actually be referenced in source (zero ghosts)
+    // Every registered AGENTDOCK_* / AGENT_DOCK_* / agentdock_* key must actually be referenced in source
+    // (or be a deprecated compatibility alias of a canonical key backed by production source code).
     const ghostRegistryEntries = ENV_REGISTRY
-      .map(entry => entry.key)
-      .filter(key => /^(?:AGENTDOCK|AGENT_DOCK|agentdock)_/.test(key) && !scanned.has(key));
+      .filter(entry => /^(?:AGENTDOCK|AGENT_DOCK|agentdock)_/.test(entry.key))
+      .filter(entry => {
+        if (scanned.has(entry.key)) return false;
+        if (entry.deprecated && entry.deprecatedBy && scanned.has(entry.deprecatedBy)) return false;
+        return true;
+      })
+      .map(entry => entry.key);
     expect(
       ghostRegistryEntries,
       `Registered AGENTDOCK_* entries with zero production source references (remove or verify): ${ghostRegistryEntries.join(', ')}`
+    ).toEqual([]);
+  });
+
+  it('prevents converged core modules from regressing to raw env.AGENTDOCK_* / process.env.AGENTDOCK_* reads (Phase 2 guard)', () => {
+    const convergedFiles = [
+      'packages/config/src/index.ts',
+      'packages/shared/src/ask-user-question.ts',
+      'packages/shared/src/agent-timeouts.ts',
+      'packages/acp-client/src/index.ts',
+      'packages/herder-client/src/installer.ts',
+      'packages/herder-client/src/protocol.ts',
+      'apps/server/src/service.ts',
+      'apps/server/src/daemon/log-rotation.ts',
+      'apps/server/src/daemon/self-guard.ts',
+      'apps/server/src/assistant/remote-nodes.ts',
+      'apps/server/src/lark/agent-tools-cli.ts',
+      'apps/server/src/share-link.ts',
+      'apps/server/src/output-plugins/local-loader.ts',
+      'apps/server/src/ssh/hosts.ts',
+      'apps/server/src/update.ts',
+      'apps/server/src/self-update.ts'
+    ];
+    const rawReadRe = /(?:process\.env|(?<![A-Za-z0-9_])env)\??\.(?:AGENTDOCK|LARK|HERDR)_[A-Z0-9_]+(?!\s*=[^=])/g;
+    const violations: string[] = [];
+    for (const rel of convergedFiles) {
+      const content = readFileSync(join(REPO_ROOT, rel), 'utf8')
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/(^|\s)\/\/.*$/gm, '');
+      const matches = [...content.matchAll(rawReadRe)].map(m => m[0]);
+      if (matches.length > 0) {
+        violations.push(`${rel}: ${matches.join(', ')}`);
+      }
+    }
+    expect(
+      violations,
+      `Converged modules regressed to raw env property reads instead of env-registry helpers:\n  - ${violations.join('\n  - ')}`
     ).toEqual([]);
   });
 
@@ -453,5 +500,123 @@ describe('env-registry query, grouping, formatting & reading helpers', () => {
     const expected = listEnvVars({ inEnvExample: true }).map(entry => entry.key);
     expect(new Set(keys)).toEqual(new Set(expected));
     expect(keys.length).toBe(expected.length);
+  });
+
+  it('supports useAliases: false and category/scope type guards', () => {
+    expect(
+      readEnvRaw('AGENTDOCK_HERDR_SOCKET_PATH', { HERDR_SOCKET_PATH: '/tmp/herdr.sock' }, { useAliases: false })
+    ).toBeUndefined();
+    expect(
+      readEnvString('AGENTDOCK_HERDR_SOCKET_PATH', { HERDR_SOCKET_PATH: '/tmp/herdr.sock' }, { useAliases: false, fallback: '' })
+    ).toBe('');
+
+    expect(isEnvCategory('override')).toBe(true);
+    expect(isEnvCategory('outbound')).toBe(true);
+    expect(isEnvCategory('unknown')).toBe(false);
+    expect(isEnvScope('server')).toBe(true);
+    expect(isEnvScope('lark')).toBe(true);
+    expect(isEnvScope('unknown')).toBe(false);
+  });
+
+  it('inspects env precedence (cli / env / alias / db / builtin / unset) and strictly redacts all sensitive & never-expose vars (#187 Phase 3)', () => {
+    const secrets = [
+      'SECRET_LARK_APP_TOKEN_987654',
+      'SECRET_AGENT_API_KEY_112233',
+      'SECRET_GITHUB_PAT_445566',
+      'SECRET_DESKTOP_NONCE_778899',
+      'SECRET_GROUP_TOOLS_BEARER_001122',
+      'SECRET_GROUP_TOOLS_UPPER_334455'
+    ];
+    const env = {
+      AGENTDOCK_PORT: '4510',
+      AGENTDOCK_PUBLIC_URL: 'https://env.example.com',
+      AGENTDOCK_LOCAL_ONLY: 'true',
+      HERDR_SOCKET_PATH: '/tmp/legacy-herdr.sock',
+      LARK_APP_SECRET: secrets[0],
+      AGENTDOCK_AGENTS_JSON: JSON.stringify([{ id: 'x', env: { API_KEY: secrets[1] } }]),
+      GITHUB_TOKEN: secrets[2],
+      AGENTDOCK_DESKTOP_INSTANCE: secrets[3],
+      agentdock_group_tools_token: secrets[4],
+      AGENTDOCK_GROUP_TOOLS_TOKEN: secrets[5],
+      AGENTDOCK_DAEMONIZED: '1',
+      agentdock_session_id: 'ses_internal_test'
+    };
+
+    const report = inspectEnvRegistry({
+      env,
+      context: {
+        cliValues: {
+          AGENTDOCK_LOCAL_ONLY: 'true',
+          AGENTDOCK_DISABLE_LARK_LISTENER: 'true'
+        },
+        storedValues: {
+          AGENTDOCK_PUBLIC_URL: 'https://db.example.com',
+          AGENTDOCK_DEFAULT_ENGINE: 'herder',
+          AGENTDOCK_UPDATE_REGISTRY: 'https://db-registry.example.com'
+        }
+      },
+      includeInternal: true,
+      includeOutbound: true,
+      includeDeprecated: true
+    });
+
+    const byKey = new Map(report.entries.map(item => [item.key, item]));
+
+    // Precedence verification
+    expect(byKey.get('AGENTDOCK_LOCAL_ONLY')).toMatchObject({ source: 'cli', configured: true, effectiveValue: 'true', redacted: false });
+    expect(byKey.get('AGENTDOCK_DISABLE_LARK_LISTENER')).toMatchObject({ source: 'cli', configured: true, effectiveValue: 'true', redacted: false });
+    expect(byKey.get('AGENTDOCK_PUBLIC_URL')).toMatchObject({ source: 'env', configured: true, effectiveValue: 'https://env.example.com', redacted: false });
+    expect(byKey.get('AGENTDOCK_DEFAULT_ENGINE')).toMatchObject({ source: 'db', configured: true, effectiveValue: 'herder', redacted: false });
+    expect(byKey.get('AGENTDOCK_UPDATE_REGISTRY')).toMatchObject({ source: 'db', configured: true, effectiveValue: 'https://db-registry.example.com', redacted: false });
+    expect(byKey.get('AGENTDOCK_PORT')).toMatchObject({ source: 'env', configured: true, effectiveValue: '4510', redacted: false });
+    expect(byKey.get('AGENTDOCK_HOST')).toMatchObject({ source: 'builtin', configured: false, effectiveValue: '0.0.0.0', redacted: false });
+    expect(byKey.get('AGENTDOCK_HERDR_SOCKET_PATH')).toMatchObject({
+      source: 'alias',
+      matchedAlias: 'HERDR_SOCKET_PATH',
+      configured: true,
+      effectiveValue: '/tmp/legacy-herdr.sock',
+      redacted: false
+    });
+
+    // Ironclad redaction: sensitive & never-expose variables NEVER return plaintext
+    for (const blockedKey of [
+      'LARK_APP_SECRET',
+      'AGENTDOCK_AGENTS_JSON',
+      'GITHUB_TOKEN',
+      'AGENTDOCK_DESKTOP_INSTANCE',
+      'agentdock_group_tools_token',
+      'AGENTDOCK_GROUP_TOOLS_TOKEN',
+      'AGENTDOCK_DAEMONIZED',
+      'agentdock_session_id'
+    ]) {
+      const item = byKey.get(blockedKey);
+      expect(item, `Missing ${blockedKey} in full inspection report`).toBeDefined();
+      expect(item?.configured, `${blockedKey} should be marked configured`).toBe(true);
+      expect(item?.redacted, `${blockedKey} must be marked redacted`).toBe(true);
+      expect(item?.effectiveValue, `${blockedKey} must NEVER expose effectiveValue`).toBeUndefined();
+    }
+
+    const serializedJson = JSON.stringify(report);
+    const formattedText = formatEnvInspectionText(report, { modeLabel: 'local' });
+    expect(formattedText).toContain(ENV_REDACTED_PLACEHOLDER);
+    expect(formattedText).toContain('[alias:HERDR_SOCKET_PATH]');
+    for (const secret of secrets) {
+      expect(serializedJson).not.toContain(secret);
+      expect(formattedText).not.toContain(secret);
+    }
+    expect(serializedJson).not.toContain('ses_internal_test');
+    expect(formattedText).not.toContain('ses_internal_test');
+
+    // Default inspection hides internal, outbound, and deprecated entries
+    const defaultReport = inspectEnvRegistry({ env });
+    expect(defaultReport.entries.some(item => item.category === 'internal')).toBe(false);
+    expect(defaultReport.entries.some(item => item.category === 'outbound')).toBe(false);
+    expect(defaultReport.entries.some(item => item.deprecated)).toBe(false);
+
+    // onlySet filter shows only configured entries
+    const onlySetReport = inspectEnvRegistry({ env, onlySet: true });
+    expect(onlySetReport.entries.length).toBeGreaterThan(0);
+    expect(onlySetReport.entries.every(item => item.configured)).toBe(true);
+    expect(onlySetReport.summary.total).toBe(onlySetReport.summary.configured);
   });
 });

@@ -1,6 +1,7 @@
 import {
   LOCAL_NODE_ID,
   pickFinalAssistantText,
+  readEnvNumber,
   RuntimeError,
   type AgentEvent,
   type NodeCapabilities,
@@ -71,11 +72,9 @@ export interface RemoteTaskTimeoutBudgets {
   cliTaskControlTimeoutMs: number;
 }
 
-function parsePositiveMs(raw: string | undefined): number | undefined {
-  if (!raw?.trim()) return undefined;
-  const parsed = Number(raw.trim());
-  if (!Number.isFinite(parsed) || parsed <= 0) return undefined;
-  return Math.floor(parsed);
+function parsePositiveMs(env: Record<string, string | undefined>, key: string): number | undefined {
+  const parsed = readEnvNumber(key, env, { positive: true });
+  return parsed !== undefined ? Math.floor(parsed) : undefined;
 }
 
 /**
@@ -87,27 +86,27 @@ export function resolveRemoteTaskTimeouts(
   overrides: Partial<RemoteTaskTimeoutBudgets> = {}
 ): RemoteTaskTimeoutBudgets {
   const createSessionTimeoutMs = overrides.createSessionTimeoutMs
-    ?? parsePositiveMs(env[REMOTE_TASK_TIMEOUT_ENV_KEYS.createSessionMs])
+    ?? parsePositiveMs(env, REMOTE_TASK_TIMEOUT_ENV_KEYS.createSessionMs)
     ?? REMOTE_SESSION_CREATE_TIMEOUT_MS;
   const restartSessionTimeoutMs = overrides.restartSessionTimeoutMs
     ?? Math.max(REMOTE_SESSION_RESTART_TIMEOUT_MS, createSessionTimeoutMs);
   const titleTimeoutMs = overrides.titleTimeoutMs ?? REMOTE_SESSION_TITLE_TIMEOUT_MS;
   const bindTaskTimeoutMs = overrides.bindTaskTimeoutMs ?? REMOTE_TASK_BIND_TIMEOUT_MS;
   const sendPromptTimeoutMs = overrides.sendPromptTimeoutMs
-    ?? parsePositiveMs(env[REMOTE_TASK_TIMEOUT_ENV_KEYS.sendPromptMs])
+    ?? parsePositiveMs(env, REMOTE_TASK_TIMEOUT_ENV_KEYS.sendPromptMs)
     ?? REMOTE_SESSION_SEND_TIMEOUT_MS;
   const cleanupTimeoutMs = overrides.cleanupTimeoutMs ?? REMOTE_SESSION_CLEANUP_TIMEOUT_MS;
 
   const serialStepsBudget = createSessionTimeoutMs + titleTimeoutMs + bindTaskTimeoutMs + sendPromptTimeoutMs;
   const requestedDaemonMs = overrides.daemonDispatchTimeoutMs
-    ?? parsePositiveMs(env[REMOTE_TASK_TIMEOUT_ENV_KEYS.daemonDispatchMs]);
+    ?? parsePositiveMs(env, REMOTE_TASK_TIMEOUT_ENV_KEYS.daemonDispatchMs);
   const daemonDispatchTimeoutMs = requestedDaemonMs !== undefined
     ? Math.max(requestedDaemonMs, serialStepsBudget)
     : serialStepsBudget;
 
   const minCliTaskStartMs = daemonDispatchTimeoutMs + CLI_TASK_TIMEOUT_MARGIN_MS;
   const requestedCliStartMs = overrides.cliTaskStartTimeoutMs
-    ?? parsePositiveMs(env[REMOTE_TASK_TIMEOUT_ENV_KEYS.cliTaskStartMs]);
+    ?? parsePositiveMs(env, REMOTE_TASK_TIMEOUT_ENV_KEYS.cliTaskStartMs);
   const cliTaskStartTimeoutMs = requestedCliStartMs !== undefined
     ? Math.max(requestedCliStartMs, minCliTaskStartMs)
     : minCliTaskStartMs;

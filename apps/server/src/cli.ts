@@ -35,6 +35,7 @@ import {
 } from './themes/cli.js';
 import { runHerderInstall, runHerderStatus } from './herder-cli.js';
 import { runApiCommand } from './api-cli.js';
+import { runConfigInspect } from './config-inspect.js';
 import {
   runNodeAdd, runNodeJoin, runNodeLeave, runNodeList, runNodePair, runNodeRemove, runNodeRevoke,
   runNodeStatus, runNodeTest, runNodeTokenCreate, runNodeTokenList, runNodeTokenRevoke
@@ -507,7 +508,8 @@ async function main() {
     nodeTokenCreate: async options => { process.stdout.write(await runNodeTokenCreate(options)); },
     nodeTokenList: async options => { process.stdout.write(await runNodeTokenList(options)); },
     nodeTokenRevoke: async (id, options) => { process.stdout.write(await runNodeTokenRevoke(id, options)); },
-    genuiGuide: options => { process.stdout.write(`${buildGenUiL2Guide({ compact: Boolean(options.compact) })}\n`); }
+    genuiGuide: options => { process.stdout.write(`${buildGenUiL2Guide({ compact: Boolean(options.compact) })}\n`); },
+    configInspect: async options => { process.stdout.write(await runConfigInspect(options)); }
   });
   await program.parseAsync();
 }

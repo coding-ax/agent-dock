@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { readEnvNumber } from './env-registry.js';
 import type { Locale } from './i18n/index.js';
 
 /** 默认等待模型响应无输出超时（秒）：10 分钟。 */
@@ -77,19 +78,13 @@ function parsePositiveEnvSeconds(
   secondsKey: string
 ): number | undefined {
   if (!env) return undefined;
-  const rawMs = env[msKey]?.trim();
-  if (rawMs) {
-    const parsedMs = Number(rawMs);
-    if (Number.isFinite(parsedMs) && parsedMs > 0) {
-      return Math.max(1, Math.round(parsedMs / 1_000));
-    }
+  const parsedMs = readEnvNumber(msKey, env, { positive: true });
+  if (parsedMs !== undefined) {
+    return Math.max(1, Math.round(parsedMs / 1_000));
   }
-  const rawSeconds = env[secondsKey]?.trim();
-  if (rawSeconds) {
-    const parsedSeconds = Number(rawSeconds);
-    if (Number.isFinite(parsedSeconds) && parsedSeconds > 0) {
-      return Math.max(1, Math.round(parsedSeconds));
-    }
+  const parsedSeconds = readEnvNumber(secondsKey, env, { positive: true });
+  if (parsedSeconds !== undefined) {
+    return Math.max(1, Math.round(parsedSeconds));
   }
   return undefined;
 }

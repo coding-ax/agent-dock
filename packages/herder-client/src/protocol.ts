@@ -1,5 +1,6 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { readEnvString } from '@agent-dock/agent-dock-shared';
 
 /**
  * Wire protocol definitions aligned 1:1 with `herdrdev/herdr` v0.9.5 Unix Socket NDJSON API
@@ -210,8 +211,9 @@ export function resolveHerdrSocketPath(options: ResolveHerdrSocketPathOptions = 
   if (explicit) return explicit;
   const env = options.env ?? process.env;
   const sessionName = options.sessionName?.trim();
-  if (!sessionName && env.HERDR_SOCKET_PATH?.trim()) {
-    return env.HERDR_SOCKET_PATH.trim();
+  const envSocketPath = !sessionName ? readEnvString('HERDR_SOCKET_PATH', env) : undefined;
+  if (envSocketPath) {
+    return envSocketPath;
   }
   const home = options.homeDir ?? env.HOME ?? homedir();
   const xdgConfig = env.XDG_CONFIG_HOME?.trim() || join(home, '.config');

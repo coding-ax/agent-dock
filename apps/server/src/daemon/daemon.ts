@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { spawn, type ChildProcess } from 'node:child_process';
+import { readEnvString } from '@agent-dock/agent-dock-shared';
 import type { AccessUrl } from '../access-urls.js';
 import { parseLogRotationConfig, rotateLogFileIfNeeded } from './log-rotation.js';
 
@@ -153,7 +154,7 @@ export function resolveDaemonDir(
   options: ResolveDaemonDirOptions = {}
 ): string {
   const env = options.env ?? process.env;
-  const pinnedDir = env[DAEMON_DIR_ENV]?.trim();
+  const pinnedDir = readEnvString(DAEMON_DIR_ENV, env);
   if (pinnedDir && existsSync(pinnedDir)) return pinnedDir;
   const localDir = defaultDaemonDir(cwd);
   if (isDaemonRunning(localDir)) return localDir;
@@ -278,7 +279,7 @@ export function daemonCwd(dir: string, fallback = process.cwd()): string {
 
 /** Whether this process is the daemonized child spawned by `agent-dock start`. */
 export function isDaemonChild(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env[DAEMON_ENV_FLAG] === '1';
+  return readEnvString(DAEMON_ENV_FLAG, env, { trim: false }) === '1';
 }
 
 /** Metadata captured by the parent `start` command and passed via env. */
@@ -289,8 +290,8 @@ export interface DaemonChildMeta {
 
 export function childMeta(env: NodeJS.ProcessEnv = process.env): DaemonChildMeta {
   return {
-    cwd: env[DAEMON_CWD_ENV] ?? process.cwd(),
-    startedAt: env[DAEMON_STARTED_AT_ENV] ?? new Date().toISOString()
+    cwd: readEnvString(DAEMON_CWD_ENV, env, { trim: false, allowEmpty: true, fallback: process.cwd() }) ?? process.cwd(),
+    startedAt: readEnvString(DAEMON_STARTED_AT_ENV, env, { trim: false, allowEmpty: true }) ?? new Date().toISOString()
   };
 }
 

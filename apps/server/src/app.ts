@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { INSTANCE_HEADER } from './port-ownership.js';
-import { DEFAULT_AROUND_RADIUS_TURNS, isAllowedNodeProxyPath, isExecutionEngineId, isSessionOrchestratorMode, MAX_AROUND_RADIUS_TURNS, MAX_NODE_PROXY_HOPS, MAX_ORCHESTRATION_MAX_DEPTH, MAX_TURN_PREVIEW_BATCH, NODE_HOP_HEADER, NODE_MUTUAL_REGISTER_PATH, NODE_ORIGIN_HEADER, parseNodeProxyHop, resolveEffectiveEngine, RuntimeError, steerQueuedModes, type AgentConfig, type ConfigRepository, type ExecutionEngineId, type Session, type SessionOrchestratorMode, type SteerQueuedMode, type SteerQueuedOptions, type TimelineEventsPage } from '@agent-dock/agent-dock-shared';
+import { DEFAULT_AROUND_RADIUS_TURNS, isAllowedNodeProxyPath, isExecutionEngineId, isSessionOrchestratorMode, MAX_AROUND_RADIUS_TURNS, MAX_NODE_PROXY_HOPS, MAX_ORCHESTRATION_MAX_DEPTH, MAX_TURN_PREVIEW_BATCH, NODE_HOP_HEADER, NODE_MUTUAL_REGISTER_PATH, NODE_ORIGIN_HEADER, parseNodeProxyHop, readEnvBoolean, readEnvString, resolveEffectiveEngine, RuntimeError, steerQueuedModes, type AgentConfig, type ConfigRepository, type ExecutionEngineId, type Session, type SessionOrchestratorMode, type StartupFlagSource, type SteerQueuedMode, type SteerQueuedOptions, type TimelineEventsPage } from '@agent-dock/agent-dock-shared';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { builtinAgents } from '@agent-dock/agent-dock-config';
 import { getActiveServerLocale } from './locale-service.js';
@@ -23,6 +23,7 @@ import {
   type TraceRedactionRuleId
 } from './trace-export/index.js';
 import { registerExecutionEngineRoutes, type ExecutionEngineService } from './execution-engine-service.js';
+import { registerConfigInspectRoutes } from './config-inspect.js';
 import { registerLarkRoutes, type LarkRoutesOptions } from './lark/routes.js';
 import { larkKittenAvatarPath } from './lark/kitten-handover.js';
 import { registerLarkAvatarRoutes } from './lark-avatar/routes.js';
@@ -190,6 +191,13 @@ export interface BuildAppOptions {
   discoverBuiltinAgents?: () => AgentConfig[] | Promise<AgentConfig[]>;
   /** 可选：daemon 模式下传入的异步轮转日志流，直接接管 Fastify / pino 日志输出。 */
   loggerStream?: Writable;
+  /** 可选：服务端环境变量上下文（供 Master-only 环境诊断接口只读使用）。 */
+  env?: NodeJS.ProcessEnv;
+  /** 可选：启动时进程级限制开关来源（CLI / env / both），供诊断接口展示来源归因。 */
+  startupFlags?: {
+    listeningDisabledSource?: StartupFlagSource;
+    localOnlySource?: StartupFlagSource;
+  };
 }
 
 const QUIET_POLL_PATTERNS = [
@@ -538,7 +546,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   // succeeded" does not prove the process we just spawned owns the port. The
   // shell passes a per-launch nonce and only loads the UI after this returns it.
   app.get('/api/desktop/instance', async (_request, reply) => {
-    const token = process.env.AGENTDOCK_DESKTOP_INSTANCE?.trim();
+    const token = readEnvString('AGENTDOCK_DESKTOP_INSTANCE', process.env);
     if (!token) return reply.code(404).send({ error: { code: 'NOT_DESKTOP', message: 'Not running under the desktop shell' } });
     return { token, pid: process.pid };
   });
@@ -561,6 +569,14 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     return value;
   });
   await registerSystemRoutes(app, options.system, streams);
+  registerConfigInspectRoutes(app, {
+    env: options.env ?? process.env,
+    webAuthEnabled,
+    config: options.config,
+    selfUpdate: options.selfUpdate,
+    ...(options.startupFlags?.listeningDisabledSource ? { listeningDisabledSource: options.startupFlags.listeningDisabledSource } : {}),
+    ...(options.startupFlags?.localOnlySource ? { localOnlySource: options.startupFlags.localOnlySource } : {})
+  });
   registerExecutionEngineRoutes(app, options.executionEngine, runtime);
   if (options.nodes) registerNodeRoutes(app, options.nodes, streams);
   if (options.shareLinks) registerShareLinkRoutes(app, options.shareLinks, runtime);
@@ -569,18 +585,21 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   if (options.assistant) registerAssistantRoutes(app, options.assistant, { getSessionsVersion: () => (typeof runtime.getSessionsVersion === 'function' ? runtime.getSessionsVersion() : undefined) });
   if (options.taskRecovery) registerTaskRecoveryRoutes(app, options.taskRecovery);
   if (options.sourcesRouter) registerSourceRouterRoutes(app, options.sourcesRouter);
+  const devSandboxEnabled = readEnvBoolean('AGENTDOCK_DEV_SANDBOX', process.env, { mode: 'strict-true', fallback: false }) === true;
+  const allowReactionTestFromEnv = devSandboxEnabled
+    && readEnvBoolean('AGENTDOCK_ALLOW_REACTION_TEST', process.env, { mode: 'strict-true', fallback: false }) === true;
+  const allowMessageTestFromEnv = devSandboxEnabled
+    && readEnvBoolean('AGENTDOCK_ALLOW_MESSAGE_TEST', process.env, { mode: 'strict-true', fallback: false }) === true;
   if (options.larkAvatar) {
     registerLarkAvatarRoutes(app, options.larkAvatar, {
       // fake reaction 注入口只给隔离沙箱（dev up 会同时设置 SANDBOX + ALLOW_REACTION_TEST）。
       // 只认 ALLOW_REACTION_TEST 会让正式实例在外层环境意外带上变量时暴露伪造触发入口。
-      allowReactionTest: process.env.AGENTDOCK_DEV_SANDBOX === 'true'
-        && process.env.AGENTDOCK_ALLOW_REACTION_TEST === 'true',
+      allowReactionTest: allowReactionTestFromEnv,
       // message-test 用 mock 客户端注入模拟推送，同样只认沙箱硬前置 + 独立开关。
-      allowMessageTest: process.env.AGENTDOCK_DEV_SANDBOX === 'true'
-        && process.env.AGENTDOCK_ALLOW_MESSAGE_TEST === 'true'
+      allowMessageTest: allowMessageTestFromEnv
     });
   }
-  await registerLarkRoutes(app, { ...options.lark, allowReactionTest: options.lark?.allowReactionTest ?? (process.env.AGENTDOCK_DEV_SANDBOX === 'true' && process.env.AGENTDOCK_ALLOW_REACTION_TEST === 'true'), streams, assistant: options.lark?.assistant ?? options.assistant, runtime: options.lark?.runtime ?? runtime, ...(options.projectSummaries ? { projectSummaries: options.lark?.projectSummaries ?? options.projectSummaries } : {}), ...(options.llm?.service ? { llmService: options.lark?.llmService ?? options.llm.service } : {}), ...(options.outputPlugins ? { outputPlugins: options.lark?.outputPlugins ?? options.outputPlugins } : {}), ...(options.askUserQuestion ? { askUserQuestion: options.lark?.askUserQuestion ?? options.askUserQuestion } : {}), ...(options.larkAvatar ? { larkAvatar: options.larkAvatar } : {}), ...(options.taskRecovery ? { taskRecovery: options.lark?.taskRecovery ?? options.taskRecovery } : {}) });
+  await registerLarkRoutes(app, { ...options.lark, allowReactionTest: options.lark?.allowReactionTest ?? allowReactionTestFromEnv, streams, assistant: options.lark?.assistant ?? options.assistant, runtime: options.lark?.runtime ?? runtime, ...(options.projectSummaries ? { projectSummaries: options.lark?.projectSummaries ?? options.projectSummaries } : {}), ...(options.llm?.service ? { llmService: options.lark?.llmService ?? options.llm.service } : {}), ...(options.outputPlugins ? { outputPlugins: options.lark?.outputPlugins ?? options.outputPlugins } : {}), ...(options.askUserQuestion ? { askUserQuestion: options.lark?.askUserQuestion ?? options.askUserQuestion } : {}), ...(options.larkAvatar ? { larkAvatar: options.larkAvatar } : {}), ...(options.taskRecovery ? { taskRecovery: options.lark?.taskRecovery ?? options.taskRecovery } : {}) });
   app.get('/api/agents', async request => {
     // 停用的内置 agent 与环境变量仅在管理面板展示，仅 master token / 本机所有者可见；
     // 会话分享令牌拿到的列表不含停用项，且剥离 env（可能包含 API Key / 代理凭据等敏感值）。
