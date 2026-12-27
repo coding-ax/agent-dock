@@ -232,23 +232,23 @@ export class CopilotHubStore {
     return map;
   }
 
-  /** 记录用户点开直达轮次：不把项移除，仅标为 opened（已查收项保持 reviewed 仅更新 opened_at）。 */
+  /** 记录用户点开直达轮次：看过即自动标为已读（reviewed），同时记录 opened_at 与 reviewed_at。 */
   markInboxReviewOpened(sessionId: string, taskId: string): { state: InboxReviewItemState; openedAt: string } {
     const at = now();
-    const existing = this.sqlite.prepare('SELECT state FROM hub_inbox_reviews WHERE session_id = ? AND task_id = ?')
-      .get(sessionId, taskId) as { state: string } | undefined;
+    const existing = this.sqlite.prepare('SELECT state, reviewed_at FROM hub_inbox_reviews WHERE session_id = ? AND task_id = ?')
+      .get(sessionId, taskId) as { state: string; reviewed_at: string | null } | undefined;
     if (existing) {
-      const nextState: InboxReviewItemState = existing.state === 'reviewed' ? 'reviewed' : 'opened';
-      this.sqlite.prepare('UPDATE hub_inbox_reviews SET state = ?, opened_at = ?, updated_at = ? WHERE session_id = ? AND task_id = ?')
-        .run(nextState, at, at, sessionId, taskId);
-      return { state: nextState, openedAt: at };
+      const reviewedAt = existing.reviewed_at ?? at;
+      this.sqlite.prepare('UPDATE hub_inbox_reviews SET state = ?, opened_at = ?, reviewed_at = ?, updated_at = ? WHERE session_id = ? AND task_id = ?')
+        .run('reviewed', at, reviewedAt, at, sessionId, taskId);
+      return { state: 'reviewed', openedAt: at };
     }
     this.sqlite.prepare(`INSERT INTO hub_inbox_reviews (session_id, task_id, state, opened_at, reviewed_at, updated_at)
-      VALUES (?, ?, 'opened', ?, NULL, ?)`).run(sessionId, taskId, at, at);
-    return { state: 'opened', openedAt: at };
+      VALUES (?, ?, 'reviewed', ?, ?, ?)`).run(sessionId, taskId, at, at, at);
+    return { state: 'reviewed', openedAt: at };
   }
 
-  /** 批量显式标为已查收（0 Token 持久化），保留已有 opened_at 便于撤销恢复原状。 */
+  /** 批量标为已读/已忽略（0 Token 持久化），保留已有 opened_at。 */
   markInboxReviewsReviewed(items: ReadonlyArray<InboxReviewItemRef>): number {
     if (!items.length) return 0;
     const at = now();
@@ -277,13 +277,13 @@ export class CopilotHubStore {
     })();
   }
 
-  /** 撤销/恢复已查收项：若此前打开过则还原为 opened，否则还原为 pending。 */
+  /** 撤销忽略 / 从最近已忽略恢复到新结果列表（显式落库为 pending）。 */
   restoreInboxReviews(items: ReadonlyArray<InboxReviewItemRef>): number {
     if (!items.length) return 0;
     const at = now();
     const stmt = this.sqlite.prepare(`
       UPDATE hub_inbox_reviews
-      SET state = CASE WHEN opened_at IS NOT NULL THEN 'opened' ELSE 'pending' END,
+      SET state = 'pending',
           reviewed_at = NULL,
           updated_at = ?
       WHERE session_id = ? AND task_id = ?

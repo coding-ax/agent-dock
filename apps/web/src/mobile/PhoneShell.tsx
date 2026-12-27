@@ -28,7 +28,7 @@ import { useWorkstreams } from '../copilot-hub/useWorkstreams';
 import { useHubStore } from '../copilot-hub/hub-store';
 import { countWorkstreams, mentionFromWorkstream } from '../copilot-hub/workstream-model';
 import { formatPartialFailureToast, useDecisionInbox } from '../decision-inbox/useDecisionInbox';
-import { cardKey, isDraftComplete, resolveInitialInboxTab, type InboxTab } from '../decision-inbox/inbox-model';
+import { cardKey, countBackgroundReviewItems, isDraftComplete, resolveInitialInboxTab, type InboxTab } from '../decision-inbox/inbox-model';
 import { sessionLabel } from '../session-groups';
 import { busyStates, sessionStateLabel } from '../session-states';
 import { MobileKittenIcon, MobileTabBar, type MobileRootTab } from './MobileTabBar';
@@ -231,6 +231,12 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
     sessionState: inboxTargetSession?.state
   });
   const [mobileInboxTab, setMobileInboxTab] = useState<InboxTab>('decisions');
+  // 手机底部 Tab 轻提示仅统计非当前正在查看会话的后台新结果。
+  const activeViewingSessionId = activeTab === 'chat' && pushStack.length === 0 ? primarySession?.id : undefined;
+  const backgroundReviewCount = useMemo(
+    () => countBackgroundReviewItems(inbox.reviewItems, activeViewingSessionId),
+    [inbox.reviewItems, activeViewingSessionId]
+  );
 
   const pushPage = useCallback((entry: MobilePushEntry) => {
     blurActiveEditableElement();
@@ -437,8 +443,8 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
     });
     showToast(
       items.length === 1
-        ? L(`已查收「${items[0]!.title}」`, `Marked "${items[0]!.title}" reviewed`)
-        : L(`已标为已查收（${items.length} 条）`, `Marked ${items.length} reviewed`),
+        ? L(`已忽略「${items[0]!.title}」`, `Dismissed "${items[0]!.title}"`)
+        : L(`已忽略 ${items.length} 条`, `Dismissed ${items.length} results`),
       () => inbox.restoreReviews.mutate(items, {
         onError: error => showToast(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
       })
@@ -449,7 +455,7 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
     inbox.restoreReviews.mutate([item], {
       onError: error => showToast(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
     });
-    showToast(L(`已恢复「${item.title}」到待查看`, `Restored "${item.title}" to review`));
+    showToast(L(`已恢复「${item.title}」`, `Restored "${item.title}"`));
   }, [inbox.restoreReviews, L, showToast]);
 
   const handleSkipInboxCard = useCallback((card: DecisionInboxCard) => {
@@ -909,7 +915,7 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
         mainBusy={mainBusy}
         workNeedsUser={workstreamCounts.mine > 0}
         pendingDecisionCount={inbox.active.length}
-        pendingReviewCount={inbox.reviewItems.length}
+        pendingReviewCount={backgroundReviewCount}
         onSelectTab={handleSelectTab}
       />
 

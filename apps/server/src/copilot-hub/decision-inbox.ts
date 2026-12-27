@@ -15,7 +15,7 @@ import {
 import type { AssistantTask } from '../assistant/types.js';
 import { isMainSystemTurnOrigin } from '../assistant/user-pause.js';
 import type { OutputPluginService } from '../output-plugins/index.js';
-import { classifyReviewConclusion, isReviewCandidateSession } from './review-classifier.js';
+import { classifyReviewConclusion, isReviewCandidateSession, isUserFollowUpTask } from './review-classifier.js';
 import type { CopilotHubStore } from './store.js';
 import type {
   DecisionInboxCard,
@@ -31,6 +31,8 @@ const MAX_REVIEW_SESSIONS_SCAN = 40;
 const MAX_REVIEWS_PER_SESSION = 5;
 const MAX_PENDING_REVIEW_ITEMS = 50;
 const MAX_RECENTLY_REVIEWED_ITEMS = 12;
+/** 超过 72 小时的旧结果自动沉淀过期，不再作为未读「新结果」打扰用户。 */
+export const REVIEW_ITEM_MAX_AGE_MS = 72 * 60 * 60 * 1000;
 
 export interface ReviewSessionMetadata {
   id: string;
@@ -73,6 +75,8 @@ export interface DecisionInboxDeps {
   listPendingStewardProposals?(): StewardActionProposal[];
   dismissStewardProposal?(proposalId: string, comment?: string): Promise<unknown> | unknown;
   restoreStewardProposal?(proposalId: string): unknown;
+  /** 可选：注入当前毫秒时间戳（测试确定性验证 72h 过期策略）。 */
+  now?(): number;
 }
 
 function projectStewardProposalCard(proposal: StewardActionProposal, currentTurn: number): DecisionInboxCard {
@@ -412,8 +416,9 @@ export class DecisionInboxService {
       }
     }
 
-    const recentWindowAll: InboxReviewItem[] = [];
-    const explicitlyActiveAll: InboxReviewItem[] = [];
+    const nowMs = this.deps.now ? this.deps.now() : Date.now();
+    const recentWindowAll: Array<{ item: InboxReviewItem; activeUnread: boolean }> = [];
+    const explicitlyRestoredAll: InboxReviewItem[] = [];
     const reviewedAll: InboxReviewItem[] = [];
 
     for (const session of candidateSessions) {
@@ -431,13 +436,23 @@ export class DecisionInboxService {
         }
       }
 
+      // 自动已读 ②：找出该会话里最新一条人类用户发言索引；早于该索引的旧轮次视为用户已看过并继续推进。
+      let latestUserTaskIndex = -1;
+      for (let i = sessionTasks.length - 1; i >= 0; i--) {
+        if (isUserFollowUpTask(sessionTasks[i]!)) {
+          latestUserTaskIndex = i;
+          break;
+        }
+      }
+
       const assistantTask = assistantTaskBySession.get(session.id);
       const sessionTitle = resolveReviewSessionTitle(session, session.id, assistantTask);
       const workstream = resolveSessionWorkstream?.(session.id, assistantTask?.id);
 
       let turn = 0;
-      const sessionClassified: Array<{ item: InboxReviewItem; trackedNonReviewed: boolean }> = [];
-      for (const task of sessionTasks) {
+      const sessionClassified: Array<{ item: InboxReviewItem; activeUnread: boolean; explicitlyRestored: boolean }> = [];
+      for (let taskIndex = 0; taskIndex < sessionTasks.length; taskIndex++) {
+        const task = sessionTasks[taskIndex]!;
         const origin = task.origin?.trim();
         if (origin && HIDDEN_ORIGINS.has(origin)) continue;
         if (!isMainSystemTurnOrigin(origin)) turn += 1;
@@ -450,7 +465,16 @@ export class DecisionInboxService {
         if (!classified) continue;
 
         const stored = reviewStates.get(`${session.id}:${task.id}`);
-        const state = stored?.state ?? 'pending';
+        // 自动已读 ①：点直达（历史遗留 opened 态或新 reviewed 态）均视为已读，不再滞留占数；
+        // 仅当用户在「最近已忽略」中显式点「恢复」写回 pending 时，才作为显式恢复项保留展示。
+        const isAlreadyRead = stored?.state === 'reviewed' || stored?.state === 'opened';
+        const explicitlyRestored = stored?.state === 'pending';
+        const state = isAlreadyRead ? 'reviewed' : 'pending';
+        const createdAt = task.updatedAt ?? task.createdAt;
+        const createdAtMs = Date.parse(createdAt);
+        // 自动已读 ④：超过 72 小时的陈年结果自动过期沉淀。
+        const isExpired = Number.isFinite(createdAtMs) && (nowMs - createdAtMs) > REVIEW_ITEM_MAX_AGE_MS;
+        const supersededByUserFollowUp = latestUserTaskIndex > taskIndex;
         const item: InboxReviewItem = {
           sessionId: session.id,
           sessionTitle,
@@ -462,34 +486,35 @@ export class DecisionInboxService {
           excerpt: classified.excerpt,
           signal: classified.signal,
           state,
-          createdAt: task.updatedAt ?? task.createdAt,
+          createdAt,
           ...(stored?.openedAt ? { openedAt: stored.openedAt } : {}),
-          ...(stored?.reviewedAt ? { reviewedAt: stored.reviewedAt } : {}),
+          ...(stored?.reviewedAt ? { reviewedAt: stored.reviewedAt } : isAlreadyRead && stored?.openedAt ? { reviewedAt: stored.openedAt } : {}),
           ...(assistantTask ? {
             assistantTaskId: assistantTask.id,
             assistantTaskTitle: assistantTask.stageTitle?.trim() || assistantTask.title
           } : {}),
           ...(workstream ? { workstreamId: workstream.id, workstreamTitle: workstream.title } : {})
         };
-        if (state === 'reviewed') {
+        if (isAlreadyRead) {
           reviewedAll.push(item);
         }
         sessionClassified.push({
           item,
-          trackedNonReviewed: Boolean(stored && stored.state !== 'reviewed')
+          activeUnread: !isAlreadyRead && !supersededByUserFollowUp && !isExpired,
+          explicitlyRestored
         });
       }
-      // 先按时间切出每个会话最近 N 条「全量结论窗口」（含已查收与未查收），再过滤已查收项：
-      // 避免超长会话点击「已查收 / 全部已查收」后不断把更早的历史轮次递补回列表。
+      // 先按时间切出每个会话最近 N 条「全量结论窗口」（含已读、已过期与未读），再过滤已读项：
+      // 避免超长会话点击「忽略 / 全部忽略」后不断把更早的历史轮次递补回列表。
       const windowStart = Math.max(0, sessionClassified.length - MAX_REVIEWS_PER_SESSION);
       for (let i = 0; i < sessionClassified.length; i++) {
         const entry = sessionClassified[i]!;
         if (i >= windowStart) {
-          recentWindowAll.push(entry.item);
+          recentWindowAll.push({ item: entry.item, activeUnread: entry.activeUnread });
         }
-        // 已显式打开或从「最近已查收」手动恢复的轮次不受最近窗口裁切，直到用户显式标为已查收。
-        if (entry.trackedNonReviewed) {
-          explicitlyActiveAll.push(entry.item);
+        // 从「最近已忽略」手动恢复的轮次不受窗口/超期/后续轮次裁切，直到用户再次直达或忽略。
+        if (entry.explicitlyRestored) {
+          explicitlyRestoredAll.push(entry.item);
         }
       }
     }
@@ -500,15 +525,15 @@ export class DecisionInboxService {
       || a.sessionId.localeCompare(b.sessionId)
       || a.taskId.localeCompare(b.taskId);
 
-    // 全局上限同样先切「最近全量结论窗口」再过滤 reviewed，防止批量全部已查收后第 51+ 条旧结论立即顶出。
-    recentWindowAll.sort(compareByRecency);
+    // 全局上限同样先切「最近全量结论窗口」再过滤已读项，防止批量「全部忽略」后第 51+ 条旧结论立即顶出。
+    recentWindowAll.sort((a, b) => compareByRecency(a.item, b.item));
     const pendingByKey = new Map<string, InboxReviewItem>();
-    for (const item of recentWindowAll.slice(0, MAX_PENDING_REVIEW_ITEMS)) {
-      if (item.state !== 'reviewed') {
-        pendingByKey.set(`${item.sessionId}:${item.taskId}`, item);
+    for (const entry of recentWindowAll.slice(0, MAX_PENDING_REVIEW_ITEMS)) {
+      if (entry.activeUnread) {
+        pendingByKey.set(`${entry.item.sessionId}:${entry.item.taskId}`, entry.item);
       }
     }
-    for (const item of explicitlyActiveAll) {
+    for (const item of explicitlyRestoredAll) {
       const key = `${item.sessionId}:${item.taskId}`;
       if (!pendingByKey.has(key)) {
         pendingByKey.set(key, item);
@@ -524,7 +549,7 @@ export class DecisionInboxService {
     };
   }
 
-  /** 记录点击「直达轮次」：不自动移除，仅标记为已打开。 */
+  /** 记录点击「直达轮次」：看过即自动标为已读（reviewed），从新结果移除。 */
   markReviewOpened(sessionId: string, taskId: string): { opened: true; state: 'opened' | 'reviewed'; openedAt: string } {
     const sid = sessionId.trim();
     const tid = taskId.trim();

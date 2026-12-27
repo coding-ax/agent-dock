@@ -54,19 +54,27 @@ export function deduplicateReviewRefs(items: readonly Pick<InboxReviewItem, 'ses
   return unique;
 }
 
+/** 点「直达轮次」看过即自动已读：乐观移出新结果列表并归入最近已忽略/已读区。 */
 export function applyReviewOpenedOptimistic(
   snapshot: DecisionInboxSnapshot,
   item: Pick<InboxReviewItem, 'sessionId' | 'taskId'>,
   openedAt: string
 ): DecisionInboxSnapshot {
   const targetKey = reviewItemKey(item);
+  const prevPending = snapshot.reviewItems ?? [];
+  const prevRecent = snapshot.recentlyReviewed ?? [];
+  const moved = prevPending
+    .filter(entry => reviewItemKey(entry) === targetKey)
+    .map(entry => ({ ...entry, state: 'reviewed' as const, openedAt, reviewedAt: openedAt }));
+  const nextPending = prevPending.filter(entry => reviewItemKey(entry) !== targetKey);
+  const nextRecent = [
+    ...moved,
+    ...prevRecent.filter(entry => reviewItemKey(entry) !== targetKey)
+  ].slice(0, 12);
   return {
     ...snapshot,
-    reviewItems: (snapshot.reviewItems ?? []).map(entry => (
-      reviewItemKey(entry) === targetKey
-        ? { ...entry, state: entry.state === 'reviewed' ? 'reviewed' : 'opened', openedAt }
-        : entry
-    ))
+    reviewItems: nextPending,
+    recentlyReviewed: nextRecent
   };
 }
 
@@ -105,7 +113,7 @@ export function applyReviewsRestoreOptimistic(
     .filter(entry => !existingPendingKeys.has(reviewItemKey(entry)))
     .map(entry => ({
       ...entry,
-      state: entry.openedAt ? ('opened' as const) : ('pending' as const),
+      state: 'pending' as const,
       reviewedAt: undefined
     }));
   const nextPending = [...restored, ...prevPending]
@@ -116,6 +124,60 @@ export function applyReviewsRestoreOptimistic(
     reviewItems: nextPending,
     recentlyReviewed: nextRecent
   };
+}
+
+/**
+ * 统计「非当前正在浏览会话」的后台新结果数：
+ * 入口轻提示仅提示其他后台/侧边会话的新交付，当前正在看的会话不亮提示点。
+ */
+export function countBackgroundReviewItems(
+  items: readonly InboxReviewItem[],
+  currentSessionId?: string
+): number {
+  const sid = currentSessionId?.trim();
+  if (!sid || sid === GLOBAL_DECISION_INBOX_SESSION_ID) return items.length;
+  let count = 0;
+  for (const item of items) {
+    if (item.sessionId !== sid) count += 1;
+  }
+  return count;
+}
+
+/**
+ * 自动已读 ③：筛选当前前台会话底部已经看到完成输出、应静默标为已读的新结果。
+ * 仅在页面可见、位于底部跟随态、未展开收件箱且未刚被用户手动恢复时触发。
+ */
+export function selectForegroundAutoReadReviews(input: {
+  sessionId: string;
+  items: readonly InboxReviewItem[];
+  pageVisible: boolean;
+  isFollowing: boolean;
+  isDetached: boolean;
+  inboxOpen: boolean;
+  secondary: boolean;
+  timelineLoaded: boolean;
+  visibleTerminalTurnIds: ReadonlySet<string>;
+  completedTaskIds: ReadonlySet<string>;
+  restoredKeys: ReadonlySet<string>;
+  attemptedKeys: ReadonlySet<string>;
+}): InboxReviewItem[] {
+  if (
+    !input.sessionId
+    || !input.pageVisible
+    || !input.isFollowing
+    || input.isDetached
+    || input.inboxOpen
+    || input.secondary
+    || !input.timelineLoaded
+  ) {
+    return [];
+  }
+  return input.items.filter(item => {
+    if (item.sessionId !== input.sessionId) return false;
+    const key = reviewItemKey(item);
+    if (input.restoredKeys.has(key) || input.attemptedKeys.has(key)) return false;
+    return input.visibleTerminalTurnIds.has(item.turnId) || input.completedTaskIds.has(item.taskId);
+  });
 }
 
 /** 紧迫度分层：有待拍板优先开「待拍板」；无待拍板但有待查看结论时直接聚焦「待查看」。 */

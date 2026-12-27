@@ -464,7 +464,7 @@ export function useDecisionInbox(sessionId: string, options: {
     onSettled: () => refresh()
   });
 
-  /** 点击「直达轮次」时乐观标为 opened（不从列表消失），并持久化到服务端。 */
+  /** 点击「直达轮次」时乐观自动已读并移出新结果列表，同时持久化到服务端。 */
   const markReviewOpened = useMutation({
     mutationFn: (item: InboxReviewItem) => api.markInboxReviewOpened({ sessionId: item.sessionId, taskId: item.taskId }),
     onMutate: async item => {
@@ -492,7 +492,7 @@ export function useDecisionInbox(sessionId: string, options: {
     }
   });
 
-  /** 显式标为「已查收」（单条或全部）：乐观归档进最近已查收区，取消在途轮询防回弹，失败自动回滚。 */
+  /** 忽略新结果（单条、批量或前台静默自动已读）：乐观归档进最近已忽略区，取消在途轮询防回弹，失败自动回滚。 */
   const ackReviews = useMutation({
     mutationFn: async (items: InboxReviewItem[]) => {
       const refs = deduplicateReviewRefs(items);
@@ -524,7 +524,7 @@ export function useDecisionInbox(sessionId: string, options: {
     }
   });
 
-  /** 撤销已查收 / 从最近已查收恢复回待查看列表。 */
+  /** 撤销忽略 / 从最近已忽略恢复回新结果列表。 */
   const restoreReviews = useMutation({
     mutationFn: async (items: InboxReviewItem[]) => {
       const refs = deduplicateReviewRefs(items);

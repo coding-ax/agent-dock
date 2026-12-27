@@ -107,8 +107,11 @@ import { Spinner } from './Loaders';
 import { workstreamsQueryKey } from './copilot-hub/useWorkstreams';
 import {
   cardKey as inboxCardKey,
+  countBackgroundReviewItems,
   findTimelineCard,
   resolveInitialInboxTab,
+  reviewItemKey,
+  selectForegroundAutoReadReviews,
   type InboxTab
 } from './decision-inbox/inbox-model';
 import { useHubStore } from './copilot-hub/hub-store';
@@ -2237,15 +2240,94 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   const narrowViewport = useNarrowViewport();
   const inboxMode = panelModeFor(paneWidth, narrowViewport, 960);
   const hubToast = useHubToast(timelineWrapperRef);
-  // 胶囊是面板收起时的唯一入口；面板展开后底栏已有进度与发送，避免两个发送入口并存。
+  // 胶囊仅服务真正阻塞的「待拍板」：纯「新结果」绝不在输入框上方浮层挡眼催人。
   const inboxSending = decisionInbox.batch.isPending || Boolean(decisionInbox.batchProgress);
   const inboxCapsuleVisible = inboxEnabled && !inboxOpen && (
     decisionInbox.active.length > 0
     || decisionInbox.ready.length > 0
-    || decisionInbox.reviewItems.length > 0
     || inboxSending
   );
-  useEffect(() => { setInboxOpen(false); setInboxFocusKey(undefined); }, [session.id]);
+  // 入口轻提示仅统计「非当前正在浏览会话」的后台新结果，避免当前正在看的会话亮未读点。
+  const backgroundReviewCount = useMemo(
+    () => countBackgroundReviewItems(decisionInbox.reviewItems, session.id),
+    [decisionInbox.reviewItems, session.id]
+  );
+  const [pageVisible, setPageVisible] = useState(() => (typeof document === 'undefined' ? true : document.visibilityState === 'visible'));
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => setPageVisible(document.visibilityState === 'visible');
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+  const autoReadAttemptedKeysRef = useRef<Set<string>>(new Set());
+  const restoredReviewKeysRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    setInboxOpen(false);
+    setInboxFocusKey(undefined);
+    autoReadAttemptedKeysRef.current.clear();
+    restoredReviewKeysRef.current.clear();
+  }, [session.id]);
+  const visibleTerminalTurnIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const turn of visibleTurnsWindow.visibleTurns) {
+      if (turn.terminal) ids.add(turn.turnId);
+    }
+    return ids;
+  }, [visibleTurnsWindow.visibleTurns]);
+  const completedTaskIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const task of tasks.data ?? []) {
+      if (task.status === 'completed') ids.add(task.id);
+    }
+    return ids;
+  }, [tasks.data]);
+  const foregroundAutoReadTargets = useMemo(
+    () => selectForegroundAutoReadReviews({
+      sessionId: session.id,
+      items: decisionInbox.reviewItems,
+      pageVisible,
+      isFollowing: timelineScroll.isFollowing,
+      isDetached,
+      inboxOpen,
+      secondary: Boolean(secondary),
+      timelineLoaded: !events.isPending && !tasks.isPending,
+      visibleTerminalTurnIds,
+      completedTaskIds,
+      restoredKeys: restoredReviewKeysRef.current,
+      attemptedKeys: autoReadAttemptedKeysRef.current
+    }),
+    [
+      session.id,
+      decisionInbox.reviewItems,
+      pageVisible,
+      timelineScroll.isFollowing,
+      isDetached,
+      inboxOpen,
+      secondary,
+      events.isPending,
+      tasks.isPending,
+      visibleTerminalTurnIds,
+      completedTaskIds
+    ]
+  );
+  const foregroundAutoReadTargetsRef = useRef(foregroundAutoReadTargets);
+  foregroundAutoReadTargetsRef.current = foregroundAutoReadTargets;
+  const foregroundAutoReadKey = foregroundAutoReadTargets.map(reviewItemKey).join(',');
+  const silentAckForegroundReviews = useMemoizedFn((targets: InboxReviewItem[]) => {
+    decisionInbox.ackReviews.mutate(targets);
+  });
+  // 自动已读 ③：用户正停留在当前会话底部看到完成输出后，静默自动已读（无 Toast、不打扰）。
+  useEffect(() => {
+    if (!inboxEnabled || !foregroundAutoReadKey) return;
+    const targets = foregroundAutoReadTargetsRef.current.slice();
+    if (!targets.length) return;
+    const timer = window.setTimeout(() => {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+      for (const item of targets) autoReadAttemptedKeysRef.current.add(reviewItemKey(item));
+      silentAckForegroundReviews(targets);
+    }, 600);
+    return () => window.clearTimeout(timer);
+  }, [inboxEnabled, foregroundAutoReadKey, silentAckForegroundReviews]);
   // 面板展开时让出右侧：右缘浮动的小猫便签边条暂时退场（见 copilot-hub.css），避免压住卡片内容。
   const inboxPanelShown = !secondary && inboxEnabled && inboxOpen;
   useEffect(() => {
@@ -2587,26 +2669,37 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
 
   const ackReviewItems = useMemoizedFn((items: InboxReviewItem[]) => {
     if (!items.length) return;
+    for (const item of items) restoredReviewKeysRef.current.delete(reviewItemKey(item));
     decisionInbox.ackReviews.mutate(items, {
       onError: error => hubToast.show(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
     });
     hubToast.show(
       items.length === 1
-        ? L(`已查收「${items[0]!.title}」`, `Marked "${items[0]!.title}" reviewed`)
-        : L(`已标为已查收（${items.length} 条）`, `Marked ${items.length} reviewed`),
+        ? L(`已忽略「${items[0]!.title}」`, `Dismissed "${items[0]!.title}"`)
+        : L(`已忽略 ${items.length} 条`, `Dismissed ${items.length} results`),
       {
-        undo: () => decisionInbox.restoreReviews.mutate(items, {
-          onError: error => hubToast.show(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
-        })
+        undo: () => {
+          for (const item of items) {
+            const key = reviewItemKey(item);
+            restoredReviewKeysRef.current.add(key);
+            autoReadAttemptedKeysRef.current.delete(key);
+          }
+          decisionInbox.restoreReviews.mutate(items, {
+            onError: error => hubToast.show(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
+          });
+        }
       }
     );
   });
 
   const restoreReviewItem = useMemoizedFn((item: InboxReviewItem) => {
+    const key = reviewItemKey(item);
+    restoredReviewKeysRef.current.add(key);
+    autoReadAttemptedKeysRef.current.delete(key);
     decisionInbox.restoreReviews.mutate([item], {
       onError: error => hubToast.show(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
     });
-    hubToast.show(L(`已恢复「${item.title}」到待查看`, `Restored "${item.title}" to review`));
+    hubToast.show(L(`已恢复「${item.title}」`, `Restored "${item.title}"`));
   });
   const searchInputRef = useRef<HTMLInputElement>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -5219,37 +5312,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
 
   const phoneInboxCapsule = isPhoneShell && phoneCallbacks && inboxCapsuleVisible ? (() => {
     const hasDecisions = decisionInbox.active.length > 0 || decisionInbox.ready.length > 0 || inboxSending;
-    const reviewCount = decisionInbox.reviewItems.length;
-    if (!hasDecisions && reviewCount > 0) {
-      return (
-        <div
-          data-testid="phone-inbox-capsule"
-          data-capsule-kind="reviews"
-          className="flex h-[36px] w-full items-center gap-2 rounded-xl bg-zinc-100 px-3 text-[13.5px] text-zinc-700"
-        >
-          <button
-            type="button"
-            data-testid="phone-inbox-capsule-open"
-            onClick={() => phoneCallbacks.onOpenInboxTab('reviews')}
-            className="flex min-w-0 flex-1 items-center gap-2 text-left"
-          >
-            <i aria-hidden="true" className="ui-review-dot h-2 w-2 shrink-0 rounded-full"/>
-            <span className="truncate">
-              <b className="font-semibold tabular-nums text-zinc-900">{reviewCount}</b>{' '}
-              {L('条待查看结论', reviewCount === 1 ? 'result to review' : 'results to review')}
-            </span>
-          </button>
-          <button
-            type="button"
-            onClick={() => phoneCallbacks.onOpenInboxTab('reviews')}
-            className="inline-flex shrink-0 items-center gap-0.5 text-[13px] text-zinc-500"
-          >
-            <span>{L('去查看', 'Review')}</span>
-            <ChevronRight size={14}/>
-          </button>
-        </div>
-      );
-    }
+    if (!hasDecisions) return null;
     return (
       <div
         data-testid="phone-inbox-capsule"
@@ -5268,8 +5331,6 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             {L('项待拍板', decisionInbox.active.length === 1 ? 'decision' : 'decisions')}
             {!inboxSending && decisionInbox.ready.length > 0 ? (
               <span className="tabular-nums text-zinc-500"> · {L(`已填 ${decisionInbox.ready.length}`, `${decisionInbox.ready.length} ready`)}</span>
-            ) : !inboxSending && reviewCount > 0 ? (
-              <span className="tabular-nums text-zinc-500"> · {L(`${reviewCount} 待查看`, `${reviewCount} to review`)}</span>
             ) : null}
           </span>
         </button>
@@ -5564,16 +5625,16 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
           {inboxEnabled && !secondary && (
             <IconButton
               testId="decision-inbox-trigger"
-              label={decisionInbox.active.length > 0 && decisionInbox.reviewItems.length > 0
+              label={decisionInbox.active.length > 0 && backgroundReviewCount > 0
                 ? L(
-                  `${decisionInbox.active.length} 项待拍板 · ${decisionInbox.reviewItems.length} 条待查看（${shortcutLabel('d', true)}）`,
-                  `${decisionInbox.active.length} decisions · ${decisionInbox.reviewItems.length} to review (${shortcutLabel('d', true)})`
+                  `${decisionInbox.active.length} 项待拍板 · ${backgroundReviewCount} 条新结果（${shortcutLabel('d', true)}）`,
+                  `${decisionInbox.active.length} decisions · ${backgroundReviewCount} new results (${shortcutLabel('d', true)})`
                 )
                 : decisionInbox.active.length > 0
                   ? L(`${decisionInbox.active.length} 项待拍板（${shortcutLabel('d', true)}）`, `${decisionInbox.active.length} decisions waiting (${shortcutLabel('d', true)})`)
-                  : decisionInbox.reviewItems.length > 0
-                    ? L(`${decisionInbox.reviewItems.length} 条待查看结论（${shortcutLabel('d', true)}）`, `${decisionInbox.reviewItems.length} results to review (${shortcutLabel('d', true)})`)
-                    : L(`收件箱 · 暂无待处理（${shortcutLabel('d', true)}）`, `Inbox · All caught up (${shortcutLabel('d', true)})`)}
+                  : backgroundReviewCount > 0
+                    ? L(`${backgroundReviewCount} 条新结果（${shortcutLabel('d', true)}）`, backgroundReviewCount === 1 ? `1 new result (${shortcutLabel('d', true)})` : `${backgroundReviewCount} new results (${shortcutLabel('d', true)})`)
+                    : L(`收件箱（${shortcutLabel('d', true)}）`, `Inbox (${shortcutLabel('d', true)})`)}
               active={inboxOpen}
               onClick={() => {
                 if (inboxOpen) setInboxOpen(false);
@@ -5584,7 +5645,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                 <Inbox size={15}/>
                 {decisionInbox.active.length > 0 ? (
                   <i aria-hidden="true" data-testid="decision-inbox-trigger-attn-dot" className="ui-attn-dot absolute -right-[3px] -top-[2px] h-1.5 w-1.5 rounded-full"/>
-                ) : decisionInbox.reviewItems.length > 0 ? (
+                ) : backgroundReviewCount > 0 ? (
                   <i aria-hidden="true" data-testid="decision-inbox-trigger-review-dot" className="ui-review-dot absolute -right-[3px] -top-[2px] h-1.5 w-1.5 rounded-full"/>
                 ) : null}
               </span>

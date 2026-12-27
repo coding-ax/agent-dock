@@ -17,10 +17,11 @@ import {
 import { CopilotHubStore } from './store.js';
 
 export { CopilotHubStore } from './store.js';
-export { DecisionInboxService } from './decision-inbox.js';
+export { DecisionInboxService, REVIEW_ITEM_MAX_AGE_MS } from './decision-inbox.js';
 export {
   classifyReviewConclusion,
   isReviewCandidateSession,
+  isUserFollowUpTask,
   weightedInfoLength,
   type ReviewCandidateSession,
   type ReviewClassification
@@ -62,6 +63,7 @@ export interface CopilotHubServiceOptions {
   defaultCwd?: string;
   acp?: StewardAcpAdapter;
   git?: GitProbe;
+  now?(): number;
   log?: { warn(message: string): void };
 }
 
@@ -129,7 +131,8 @@ export class CopilotHubService {
       },
       listPendingStewardProposals: () => this.steward.listPendingProposals(),
       dismissStewardProposal: (proposalId, comment) => this.steward.dismissProposal(proposalId, comment),
-      restoreStewardProposal: proposalId => this.steward.restoreProposal(proposalId)
+      restoreStewardProposal: proposalId => this.steward.restoreProposal(proposalId),
+      ...(options.now ? { now: options.now } : {})
     });
     this.steward = new BoardStewardService({
       store: this.store,
@@ -277,21 +280,21 @@ export function registerCopilotHubRoutes(app: FastifyInstance, hub: CopilotHubSe
   });
 
   app.post('/api/copilot-hub/decision-inbox/reviews/open', async request => {
-    const body = parse(reviewRefSchema, request.body, '定位待查看结论');
+    const body = parse(reviewRefSchema, request.body, '定位新结果');
     const result = hub.inbox.markReviewOpened(body.sessionId, body.taskId);
     hub.bump();
     return result;
   });
 
   app.post('/api/copilot-hub/decision-inbox/reviews/ack', async request => {
-    const body = parse(reviewBatchSchema, request.body, '标为已查收');
+    const body = parse(reviewBatchSchema, request.body, '忽略新结果');
     const result = hub.inbox.markReviewsReviewed(body.items);
     hub.bump();
     return result;
   });
 
   app.post('/api/copilot-hub/decision-inbox/reviews/restore', async request => {
-    const body = parse(reviewBatchSchema, request.body, '恢复待查看结论');
+    const body = parse(reviewBatchSchema, request.body, '恢复新结果');
     const result = hub.inbox.restoreReviews(body.items);
     hub.bump();
     return result;
