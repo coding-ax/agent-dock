@@ -4,7 +4,8 @@ import {
   GLOBAL_DECISION_INBOX_SESSION_ID,
   isStewardProposalCard,
   type DecisionInboxCard,
-  type DecisionInboxSnapshot
+  type DecisionInboxSnapshot,
+  type InboxReviewItem
 } from '@agent-dock/agent-dock-shared';
 import { api } from '../api';
 import { workstreamsQueryKey } from '../copilot-hub/useWorkstreams';
@@ -19,6 +20,7 @@ import {
   cardKey,
   isDraftComplete,
   loadInboxDrafts,
+  reviewItemKey,
   saveInboxDrafts,
   type InboxDraft
 } from './inbox-model';
@@ -133,6 +135,14 @@ export function useDecisionInbox(sessionId: string, options: {
   const stale = useMemo(
     () => (snapshot?.possiblyStale ?? []).filter(card => !isHiddenKey(cardKey(card))),
     [snapshot, isHiddenKey]
+  );
+  const reviewItems = useMemo<InboxReviewItem[]>(
+    () => snapshot?.reviewItems ?? [],
+    [snapshot]
+  );
+  const recentlyReviewed = useMemo<InboxReviewItem[]>(
+    () => snapshot?.recentlyReviewed ?? [],
+    [snapshot]
   );
 
   // 卡片已答 / 失效后自动清理残留草稿；正在提交中的卡片草稿必须保护，绝不误清。
@@ -450,11 +460,95 @@ export function useDecisionInbox(sessionId: string, options: {
     onSettled: () => refresh()
   });
 
+  /** 点击「直达轮次」时乐观标为 opened（不从列表消失），并持久化到服务端。 */
+  const markReviewOpened = useMutation({
+    mutationFn: (item: InboxReviewItem) => api.markInboxReviewOpened({ sessionId: item.sessionId, taskId: item.taskId }),
+    onMutate: item => {
+      const targetKey = reviewItemKey(item);
+      const openedAt = new Date().toISOString();
+      qc.setQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] }, current => current ? {
+        ...current,
+        reviewItems: (current.reviewItems ?? []).map(entry => (
+          reviewItemKey(entry) === targetKey
+            ? { ...entry, state: entry.state === 'reviewed' ? 'reviewed' : 'opened', openedAt }
+            : entry
+        ))
+      } : current);
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ['decision-inbox'] });
+    }
+  });
+
+  /** 显式标为「已查收」（单条或全部）：乐观归档进最近已查收区，支持 4 秒撤销。 */
+  const ackReviews = useMutation({
+    mutationFn: (items: InboxReviewItem[]) => api.ackInboxReviews(items.map(item => ({ sessionId: item.sessionId, taskId: item.taskId }))),
+    onMutate: items => {
+      const targetKeys = new Set(items.map(reviewItemKey));
+      const reviewedAt = new Date().toISOString();
+      qc.setQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] }, current => {
+        if (!current) return current;
+        const prevPending = current.reviewItems ?? [];
+        const prevRecent = current.recentlyReviewed ?? [];
+        const moved = prevPending
+          .filter(entry => targetKeys.has(reviewItemKey(entry)))
+          .map(entry => ({ ...entry, state: 'reviewed' as const, reviewedAt }));
+        const nextPending = prevPending.filter(entry => !targetKeys.has(reviewItemKey(entry)));
+        const nextRecent = [
+          ...moved,
+          ...prevRecent.filter(entry => !targetKeys.has(reviewItemKey(entry)))
+        ].slice(0, 12);
+        return {
+          ...current,
+          reviewItems: nextPending,
+          recentlyReviewed: nextRecent
+        };
+      });
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ['decision-inbox'] });
+    }
+  });
+
+  /** 撤销已查收 / 从最近已查收恢复回待查看列表。 */
+  const restoreReviews = useMutation({
+    mutationFn: (items: InboxReviewItem[]) => api.restoreInboxReviews(items.map(item => ({ sessionId: item.sessionId, taskId: item.taskId }))),
+    onMutate: items => {
+      const targetKeys = new Set(items.map(reviewItemKey));
+      qc.setQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] }, current => {
+        if (!current) return current;
+        const prevPending = current.reviewItems ?? [];
+        const prevRecent = current.recentlyReviewed ?? [];
+        const existingPendingKeys = new Set(prevPending.map(reviewItemKey));
+        const restored = items
+          .filter(entry => !existingPendingKeys.has(reviewItemKey(entry)))
+          .map(entry => ({
+            ...entry,
+            state: entry.openedAt ? ('opened' as const) : ('pending' as const),
+            reviewedAt: undefined
+          }));
+        const nextPending = [...restored, ...prevPending]
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.turnIndex - a.turnIndex);
+        const nextRecent = prevRecent.filter(entry => !targetKeys.has(reviewItemKey(entry)));
+        return {
+          ...current,
+          reviewItems: nextPending,
+          recentlyReviewed: nextRecent
+        };
+      });
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ['decision-inbox'] });
+    }
+  });
+
   return {
     query,
     snapshot,
     active,
     stale,
+    reviewItems,
+    recentlyReviewed,
     drafts,
     setDraft,
     ready,
@@ -464,6 +558,9 @@ export function useDecisionInbox(sessionId: string, options: {
     clearCardError,
     dismiss,
     restore,
+    markReviewOpened,
+    ackReviews,
+    restoreReviews,
     refresh
   };
 }

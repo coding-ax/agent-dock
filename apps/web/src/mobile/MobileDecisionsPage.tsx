@@ -1,6 +1,11 @@
 import { memo, useMemo, useState } from 'react';
-import { AlertCircle, Check, CheckCircle2, ChevronRight, MoreHorizontal, RefreshCw, X } from 'lucide-react';
-import type { DecisionInboxCard, StewardApplyProposalInput } from '@agent-dock/agent-dock-shared';
+import { AlertCircle, Check, CheckCheck, CheckCircle2, ChevronRight, CornerUpLeft, Eye, MoreHorizontal, RefreshCw, RotateCcw, X } from 'lucide-react';
+import {
+  GLOBAL_DECISION_INBOX_SESSION_ID,
+  type DecisionInboxCard,
+  type InboxReviewItem,
+  type StewardApplyProposalInput
+} from '@agent-dock/agent-dock-shared';
 import { useBi, useLocale } from '../i18n';
 import { Spinner } from '../Loaders';
 import { resolveAskOtherPlaceholder } from '../ask-user-question-input';
@@ -12,12 +17,18 @@ import {
   confirmSpec,
   declarativeSpec,
   emptyDraft,
+  filterReviewItemsByScope,
+  formatReviewRelativeTime,
   isDraftComplete,
   pickOption,
+  reviewItemKey,
+  reviewSignalLabel,
   selectedProposalRisk,
   selectedProposalWorkstreamIds,
   stewardProposalOf,
-  type InboxDraft
+  type InboxDraft,
+  type InboxReviewScope,
+  type InboxTab
 } from '../decision-inbox/inbox-model';
 import {
   formatDecisionBatchProgressLabel,
@@ -43,16 +54,23 @@ export interface RecentMobileDecision {
 export const MobileDecisionsPage = memo(function MobileDecisionsPage({
   sessionId,
   inbox,
+  activeTab: controlledTab,
+  onTabChange,
   recentAnswered,
   onGoChat,
   onLocateCard,
   onSkipCard,
   onSkipAllCards,
   onSendBatch,
-  onDirectApplySteward
+  onDirectApplySteward,
+  onLocateReview,
+  onAckReviews,
+  onRestoreReview
 }: {
   sessionId?: string;
   inbox: DecisionInboxController;
+  activeTab?: InboxTab;
+  onTabChange?(tab: InboxTab): void;
   recentAnswered: readonly RecentMobileDecision[];
   onGoChat(): void;
   onLocateCard(card: DecisionInboxCard): void;
@@ -60,13 +78,42 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
   onSkipAllCards(cards: DecisionInboxCard[]): void;
   onSendBatch(cards: DecisionInboxCard[], note?: string, options?: { onAllSucceeded?: () => void }): void;
   onDirectApplySteward(card: DecisionInboxCard, input: StewardApplyProposalInput): void;
+  onLocateReview?(item: InboxReviewItem): void;
+  onAckReviews?(items: InboxReviewItem[]): void;
+  onRestoreReview?(item: InboxReviewItem): void;
 }) {
   const L = useBi();
+  const [uncontrolledTab, setUncontrolledTab] = useState<InboxTab>('decisions');
+  const activeTab = controlledTab ?? uncontrolledTab;
+  const setTab = (next: InboxTab) => {
+    if (onTabChange) onTabChange(next);
+    else setUncontrolledTab(next);
+  };
+  const [reviewScope, setReviewScope] = useState<InboxReviewScope>('all');
+  const [recentReviewsOpen, setRecentReviewsOpen] = useState(false);
   const [staleOpen, setStaleOpen] = useState(false);
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState('');
 
   const { active, stale, drafts, ready } = inbox;
+  const allReviewItems = useMemo(() => inbox.reviewItems ?? [], [inbox.reviewItems]);
+  const allRecentlyReviewed = useMemo(() => inbox.recentlyReviewed ?? [], [inbox.recentlyReviewed]);
+  const hasScopedSession = Boolean(sessionId && sessionId !== GLOBAL_DECISION_INBOX_SESSION_ID);
+  const effectiveReviewScope: InboxReviewScope = hasScopedSession ? reviewScope : 'all';
+  const visibleReviews = useMemo(
+    () => filterReviewItemsByScope(allReviewItems, effectiveReviewScope, sessionId),
+    [allReviewItems, effectiveReviewScope, sessionId]
+  );
+  const currentSessionReviewCount = useMemo(
+    () => (hasScopedSession ? filterReviewItemsByScope(allReviewItems, 'current', sessionId).length : 0),
+    [allReviewItems, hasScopedSession, sessionId]
+  );
+  const visibleRecentlyReviewed = useMemo(
+    () => filterReviewItemsByScope(allRecentlyReviewed, effectiveReviewScope, sessionId),
+    [allRecentlyReviewed, effectiveReviewScope, sessionId]
+  );
+  const ackingReviews = Boolean(inbox.ackReviews?.isPending);
+  const nowMs = Date.now();
   const batchProgress = inbox.batchProgress ?? null;
   const failedCardErrors = inbox.failedCardErrors ?? {};
   const visible = useMemo(() => [...active, ...(staleOpen ? stale : [])], [active, stale, staleOpen]);
@@ -84,23 +131,39 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
   const openMoreSheet = () => {
     useMobileSheetStore.getState().openSheet({
       id: 'inbox-more',
-      title: L('待拍板', 'Decisions'),
+      title: activeTab === 'reviews' ? L('待查看结论', 'Results to review') : L('待拍板', 'Decisions'),
       testId: 'mobile-inbox-more-sheet',
       content: (
         <div className="flex flex-col divide-y divide-zinc-200/70">
-          <button
-            type="button"
-            disabled={active.length === 0 || sending}
-            onClick={() => {
-              useMobileSheetStore.getState().closeSheet();
-              onSkipAllCards(active);
-            }}
-            className="flex min-h-[52px] w-full items-center gap-3 text-left text-[15.5px] text-zinc-900 active:bg-zinc-100 disabled:opacity-40"
-          >
-            <X size={19} className="text-zinc-500"/>
-            <span className="flex-1">{L('全部跳过', 'Skip all')}</span>
-            <span className="text-[13px] text-zinc-400">0 token</span>
-          </button>
+          {activeTab === 'reviews' ? (
+            <button
+              type="button"
+              disabled={visibleReviews.length === 0 || ackingReviews}
+              onClick={() => {
+                useMobileSheetStore.getState().closeSheet();
+                onAckReviews?.(visibleReviews);
+              }}
+              className="flex min-h-[52px] w-full items-center gap-3 text-left text-[15.5px] text-zinc-900 active:bg-zinc-100 disabled:opacity-40"
+            >
+              <CheckCheck size={19} className="text-zinc-500"/>
+              <span className="flex-1">{L('全部标为已查收', 'Mark all reviewed')}</span>
+              <span className="text-[13px] text-zinc-400">0 token</span>
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={active.length === 0 || sending}
+              onClick={() => {
+                useMobileSheetStore.getState().closeSheet();
+                onSkipAllCards(active);
+              }}
+              className="flex min-h-[52px] w-full items-center gap-3 text-left text-[15.5px] text-zinc-900 active:bg-zinc-100 disabled:opacity-40"
+            >
+              <X size={19} className="text-zinc-500"/>
+              <span className="flex-1">{L('全部跳过', 'Skip all')}</span>
+              <span className="text-[13px] text-zinc-400">0 token</span>
+            </button>
+          )}
           <button
             type="button"
             onClick={() => {
@@ -110,7 +173,7 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
             className="flex min-h-[52px] w-full items-center gap-3 text-left text-[15.5px] text-zinc-900 active:bg-zinc-100"
           >
             <RefreshCw size={19} className="text-zinc-500"/>
-            <span className="flex-1">{L('刷新待拍板', 'Refresh decisions')}</span>
+            <span className="flex-1">{L('刷新收件箱', 'Refresh inbox')}</span>
           </button>
         </div>
       )
@@ -127,39 +190,271 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
     });
   };
 
-  const subtitle = sending && batchProgress
-    ? batchProgress.total > 1
-      ? L(`正在提交 ${batchProgress.completed} / ${batchProgress.total} 项`, `Submitting ${batchProgress.completed} / ${batchProgress.total}`)
-      : L('正在提交 1 项…', 'Submitting 1 item…')
-    : active.length > 0
-      ? L(`${active.length} 项等你 · 已填 ${visibleReady}`, `${active.length} waiting · ${visibleReady} ready`)
-      : !sessionId
-        ? L('当前无待拍板项', 'No pending decisions')
-        : L('全部处理完了', 'All caught up');
+  const subtitle = activeTab === 'reviews'
+    ? visibleReviews.length > 0
+      ? L(`${visibleReviews.length} 条待查看 · 左滑或点已查收收口`, `${visibleReviews.length} to review · swipe left or tap Reviewed`)
+      : L('暂无待查看结论', 'All conclusions reviewed')
+    : sending && batchProgress
+      ? batchProgress.total > 1
+        ? L(`正在提交 ${batchProgress.completed} / ${batchProgress.total} 项`, `Submitting ${batchProgress.completed} / ${batchProgress.total}`)
+        : L('正在提交 1 项…', 'Submitting 1 item…')
+      : active.length > 0
+        ? L(`${active.length} 项等你 · 已填 ${visibleReady}`, `${active.length} waiting · ${visibleReady} ready`)
+        : !sessionId
+          ? L('当前无待拍板项', 'No pending decisions')
+          : L('全部处理完了', 'All caught up');
 
   return (
     <section
       data-testid="mobile-inbox-page"
+      data-inbox-tab={activeTab}
       className="flex h-full min-h-0 flex-col bg-canvas text-zinc-900"
     >
-      <header className="ui-phone-large-head shrink-0 bg-canvas px-4 pb-2">
+      <header className="ui-phone-large-head shrink-0 bg-canvas px-4 pb-2.5">
         <div className="flex h-11 items-center gap-2">
           <h1 className="m-0 flex-1 text-[30px] font-bold tracking-[-0.02em] text-zinc-900">
-            {L('待拍板', 'Decisions')}
+            {activeTab === 'reviews' ? L('待查看', 'To review') : L('待拍板', 'Decisions')}
           </h1>
           <button
             type="button"
             data-testid="mobile-inbox-more-btn"
             onClick={openMoreSheet}
-            aria-label={L('待拍板更多操作', 'More decision actions')}
+            aria-label={L('收件箱更多操作', 'More inbox actions')}
             className="-mr-2 grid h-11 w-11 shrink-0 place-items-center rounded-xl text-zinc-600 active:bg-zinc-100"
           >
             <MoreHorizontal size={22}/>
           </button>
         </div>
-        <div className="mt-0.5 text-[13px] tabular-nums text-zinc-500">{subtitle}</div>
+        <div
+          role="tablist"
+          aria-label={L('收件箱视图', 'Inbox views')}
+          className="mt-1.5 grid grid-cols-2 gap-1 rounded-xl bg-zinc-100 p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'decisions'}
+            data-testid="mobile-inbox-tab-decisions"
+            onClick={() => setTab('decisions')}
+            className={`inline-flex h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-[9px] text-[14px] transition-colors ${
+              activeTab === 'decisions'
+                ? 'bg-white font-semibold text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.08)] dark:bg-zinc-300/45'
+                : 'text-zinc-500 active:text-zinc-900'
+            }`}
+          >
+            {active.length > 0 && activeTab !== 'decisions' && (
+              <i aria-hidden="true" className="ui-attn-dot h-1.5 w-1.5 rounded-full"/>
+            )}
+            <span>{L('待拍板', 'Decisions')}</span>
+            {active.length > 0 && (
+              <span className="text-[12.5px] tabular-nums text-zinc-400">{active.length}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'reviews'}
+            data-testid="mobile-inbox-tab-reviews"
+            onClick={() => setTab('reviews')}
+            className={`inline-flex h-9 items-center justify-center gap-1.5 whitespace-nowrap rounded-[9px] text-[14px] transition-colors ${
+              activeTab === 'reviews'
+                ? 'bg-white font-semibold text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.08)] dark:bg-zinc-300/45'
+                : 'text-zinc-500 active:text-zinc-900'
+            }`}
+          >
+            {allReviewItems.length > 0 && activeTab !== 'reviews' && (
+              <i aria-hidden="true" className="ui-review-dot h-1.5 w-1.5 rounded-full"/>
+            )}
+            <span>{L('待查看', 'To review')}</span>
+            {allReviewItems.length > 0 && (
+              <span className="text-[12.5px] tabular-nums text-zinc-400">{allReviewItems.length}</span>
+            )}
+          </button>
+        </div>
+        <div className="mt-1.5 text-[13px] tabular-nums text-zinc-500">{subtitle}</div>
+        {activeTab === 'reviews' && hasScopedSession && (
+          <div role="radiogroup" aria-label={L('查看范围', 'Review scope')} className="mt-2 flex items-center gap-1.5">
+            <button
+              type="button"
+              role="radio"
+              aria-checked={effectiveReviewScope === 'all'}
+              data-testid="mobile-inbox-review-scope-all"
+              onClick={() => setReviewScope('all')}
+              className={`inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 text-[13px] transition-colors ${
+                effectiveReviewScope === 'all'
+                  ? 'bg-accent font-medium text-accent-fg'
+                  : 'bg-zinc-100 text-zinc-600 active:bg-zinc-200'
+              }`}
+            >
+              <span>{L('全部会话', 'All sessions')}</span>
+              <span className="tabular-nums opacity-75">{allReviewItems.length}</span>
+            </button>
+            <button
+              type="button"
+              role="radio"
+              aria-checked={effectiveReviewScope === 'current'}
+              data-testid="mobile-inbox-review-scope-current"
+              onClick={() => setReviewScope('current')}
+              className={`inline-flex h-8 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2.5 text-[13px] transition-colors ${
+                effectiveReviewScope === 'current'
+                  ? 'bg-accent font-medium text-accent-fg'
+                  : 'bg-zinc-100 text-zinc-600 active:bg-zinc-200'
+              }`}
+            >
+              <span>{L('当前会话', 'This session')}</span>
+              <span className="tabular-nums opacity-75">{currentSessionReviewCount}</span>
+            </button>
+          </div>
+        )}
       </header>
 
+      {activeTab === 'reviews' ? (
+        <>
+          <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+            {visibleReviews.length === 0 ? (
+              <div data-testid="mobile-inbox-reviews-empty" className="flex flex-col items-center px-6 pb-8 pt-14 text-center">
+                <div className="mb-4 grid h-16 w-16 place-items-center rounded-full bg-zinc-100 text-zinc-500">
+                  <CheckCircle2 size={30} strokeWidth={1.6}/>
+                </div>
+                <h2 className="m-0 text-[19px] font-semibold tracking-tight text-zinc-900">
+                  {effectiveReviewScope === 'current' && allReviewItems.length > 0
+                    ? L('当前会话暂无待查看', 'No results in this session')
+                    : L('结论都已查收', 'All results reviewed')}
+                </h2>
+                <p className="mt-1.5 max-w-[280px] text-[14.5px] leading-[1.55] text-zinc-500">
+                  {L(
+                    '并行任务或会话产出结构化报告、富文本排版块与交付结论时，会自动汇总到这里。',
+                    'Structured reports, rich blocks, and deliverables from active sessions gather here automatically.'
+                  )}
+                </p>
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
+                  {effectiveReviewScope === 'current' && allReviewItems.length > 0 ? (
+                    <button
+                      type="button"
+                      data-testid="mobile-inbox-reviews-switch-all"
+                      onClick={() => setReviewScope('all')}
+                      className="inline-flex h-11 items-center gap-1 rounded-xl bg-accent px-4 text-[14.5px] font-semibold text-accent-fg active:opacity-85"
+                    >
+                      <span>{L(`查看全部 ${allReviewItems.length} 条`, `View all ${allReviewItems.length}`)}</span>
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onGoChat}
+                      className="inline-flex h-11 items-center gap-1 rounded-xl bg-accent px-4 text-[14.5px] font-semibold text-accent-fg active:opacity-85"
+                    >
+                      <span>{L('回到对话', 'Back to Chat')}</span>
+                      <ChevronRight size={16}/>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={inbox.query.isFetching}
+                    onClick={() => inbox.refresh()}
+                    className="inline-flex h-11 items-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 text-[14px] font-medium text-zinc-700 active:bg-zinc-100 disabled:opacity-45"
+                  >
+                    <RefreshCw size={14} className={inbox.query.isFetching ? 'animate-spin' : ''}/>
+                    <span>{L('刷新', 'Refresh')}</span>
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div>
+                {visibleReviews.map(item => (
+                  <MobileReviewRow
+                    key={reviewItemKey(item)}
+                    item={item}
+                    isCurrentSession={Boolean(sessionId && item.sessionId === sessionId)}
+                    nowMs={nowMs}
+                    busy={ackingReviews}
+                    onLocate={() => onLocateReview?.(item)}
+                    onAck={() => onAckReviews?.([item])}
+                  />
+                ))}
+                <p className="px-4 py-4 text-center text-[12.5px] text-zinc-400">
+                  {L('左滑卡片可标为已查收 · 点击直达不自动消失', 'Swipe left to mark reviewed · locating keeps item')}
+                </p>
+              </div>
+            )}
+
+            {visibleRecentlyReviewed.length > 0 && (
+              <div className="border-t border-zinc-200">
+                <button
+                  type="button"
+                  data-testid="mobile-inbox-recent-reviews-toggle"
+                  aria-expanded={recentReviewsOpen}
+                  onClick={() => setRecentReviewsOpen(v => !v)}
+                  className="flex min-h-[48px] w-full items-center gap-2 px-4 text-left text-[13.5px] text-zinc-500 active:bg-zinc-100"
+                >
+                  <ChevronRight size={15} className={`transition-transform ${recentReviewsOpen ? 'rotate-90' : ''}`}/>
+                  <span>{L('最近已查收', 'Recently reviewed')}</span>
+                  <span className="tabular-nums text-zinc-400">{visibleRecentlyReviewed.length}</span>
+                </button>
+                {recentReviewsOpen && (
+                  <div className="divide-y divide-zinc-200/70 bg-zinc-50/70">
+                    {visibleRecentlyReviewed.map(item => (
+                      <div key={reviewItemKey(item)} className="flex items-center gap-2 px-4 py-3">
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[14px] font-medium text-zinc-700">{item.title}</div>
+                          <div className="mt-0.5 truncate text-[12px] text-zinc-400">
+                            {item.sessionTitle} · {L(`第 ${item.turnIndex} 轮`, `Turn ${item.turnIndex}`)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onLocateReview?.(item)}
+                          aria-label={L('直达轮次', 'Go to turn')}
+                          className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-200/70"
+                        >
+                          <CornerUpLeft size={16}/>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => onRestoreReview?.(item)}
+                          aria-label={L('恢复到待查看', 'Restore to review')}
+                          className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-200/70"
+                        >
+                          <RotateCcw size={16}/>
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+
+            <div className="h-6"/>
+          </div>
+
+          {visibleReviews.length > 0 ? (
+            <footer
+              data-testid="mobile-inbox-reviews-bar"
+              className="shrink-0 border-t border-zinc-200 bg-canvas px-4 py-2.5"
+              style={{ marginBottom: 'calc(var(--m-tab) + var(--m-sab))' }}
+            >
+              <div className="flex items-center gap-2.5">
+                <span className="text-[13.5px] tabular-nums text-zinc-500">
+                  {L(`${visibleReviews.length} 条待查看`, `${visibleReviews.length} to review`)}
+                </span>
+                <span className="flex-1"/>
+                <button
+                  type="button"
+                  data-testid="mobile-inbox-reviews-ack-all"
+                  disabled={ackingReviews}
+                  onClick={() => onAckReviews?.(visibleReviews)}
+                  className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-zinc-200 bg-canvas px-3.5 text-[14px] font-semibold text-zinc-800 active:bg-zinc-100 disabled:opacity-45"
+                >
+                  <CheckCheck size={16}/>
+                  <span>{L('全部已查收', 'Mark all reviewed')}</span>
+                </button>
+              </div>
+            </footer>
+          ) : (
+            <div style={{ height: 'calc(var(--m-tab) + var(--m-sab))' }} className="shrink-0"/>
+          )}
+        </>
+      ) : (
+      <>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         {active.length === 0 ? (
           <div data-testid="mobile-inbox-empty" className="flex flex-col items-center px-6 pb-8 pt-16 text-center">
@@ -383,7 +678,103 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
       ) : (
         <div style={{ height: 'calc(var(--m-tab) + var(--m-sab))' }} className="shrink-0"/>
       )}
+      </>
+      )}
     </section>
+  );
+});
+
+const MobileReviewRow = memo(function MobileReviewRow({
+  item,
+  isCurrentSession,
+  nowMs,
+  busy,
+  onLocate,
+  onAck
+}: {
+  item: InboxReviewItem;
+  isCurrentSession: boolean;
+  nowMs: number;
+  busy: boolean;
+  onLocate(): void;
+  onAck(): void;
+}) {
+  const L = useBi();
+  const opened = item.state === 'opened';
+  const relTime = formatReviewRelativeTime(item.createdAt, nowMs, L);
+  return (
+    <SwipeRow
+      rowId={`review:${reviewItemKey(item)}`}
+      actions={busy ? [] : [
+        {
+          id: 'ack',
+          label: L('已查收', 'Reviewed'),
+          icon: <Check size={18}/>,
+          tone: 'muted',
+          testId: `mobile-inbox-review-swipe-ack-${item.taskId}`,
+          onSelect: onAck
+        }
+      ]}
+    >
+      <article
+        data-testid="mobile-inbox-review-card"
+        data-review-key={reviewItemKey(item)}
+        data-review-state={item.state}
+        className="border-b border-zinc-200/80 bg-canvas px-4 py-3.5"
+      >
+        <div className="mb-1.5 flex min-w-0 items-center gap-1.5 text-[12px] text-zinc-500">
+          <span className="max-w-[140px] truncate rounded bg-zinc-100 px-1.5 py-0.5 text-[11.5px] font-medium text-zinc-700">
+            {isCurrentSession ? L('当前会话', 'This session') : item.sessionTitle}
+          </span>
+          <span className="shrink-0 tabular-nums">{L(`第 ${item.turnIndex} 轮`, `Turn ${item.turnIndex}`)}</span>
+          <span className="shrink-0">·</span>
+          <span className="min-w-0 truncate">{reviewSignalLabel(item.signal, L)}</span>
+          {relTime && (
+            <>
+              <span className="shrink-0">·</span>
+              <span className="shrink-0 tabular-nums">{relTime}</span>
+            </>
+          )}
+          {opened && (
+            <span className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-500">
+              <Eye size={11}/>
+              {L('已打开', 'Opened')}
+            </span>
+          )}
+        </div>
+        <button type="button" onClick={onLocate} className="block w-full text-left">
+          <h3 className={`m-0 text-[16px] font-semibold leading-[1.38] tracking-[-0.01em] ${opened ? 'text-zinc-700' : 'text-zinc-900'}`}>
+            {item.title}
+          </h3>
+          {item.excerpt && (
+            <p className="mt-1 line-clamp-3 text-[13.5px] leading-[1.5] text-zinc-500">
+              {item.excerpt}
+            </p>
+          )}
+        </button>
+        <div className="mt-3 flex items-center gap-2">
+          <button
+            type="button"
+            data-testid={`mobile-inbox-review-locate-${item.taskId}`}
+            onClick={onLocate}
+            className="inline-flex h-10 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl bg-zinc-100 px-3 text-[14px] font-medium text-zinc-800 active:bg-zinc-200"
+          >
+            <CornerUpLeft size={15}/>
+            <span>{L('直达轮次', 'Go to turn')}</span>
+          </button>
+          <button
+            type="button"
+            data-testid={`mobile-inbox-review-ack-${item.taskId}`}
+            disabled={busy}
+            onClick={onAck}
+            className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 text-[14px] font-medium text-zinc-700 active:bg-zinc-100 disabled:opacity-45"
+          >
+            <Check size={15}/>
+            <span>{L('已查收', 'Reviewed')}</span>
+          </button>
+        </div>
+      </article>
+    </SwipeRow>
   );
 });
 

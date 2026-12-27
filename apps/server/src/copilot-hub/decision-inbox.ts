@@ -7,22 +7,58 @@ import {
   GLOBAL_DECISION_INBOX_SESSION_ID,
   normalizeOutputPluginId,
   RuntimeError,
+  sanitizeAgentTitle,
   STEWARD_PROPOSAL_PLUGIN_ID,
   type ConfirmActionSpec,
   type TaskRecord
 } from '@agent-dock/agent-dock-shared';
+import type { AssistantTask } from '../assistant/types.js';
 import { isMainSystemTurnOrigin } from '../assistant/user-pause.js';
 import type { OutputPluginService } from '../output-plugins/index.js';
+import { classifyReviewConclusion, isReviewCandidateSession } from './review-classifier.js';
 import type { CopilotHubStore } from './store.js';
-import type { DecisionInboxCard, DecisionInboxSnapshot, StewardActionProposal } from './types.js';
+import type {
+  DecisionInboxCard,
+  DecisionInboxSnapshot,
+  InboxReviewItem,
+  InboxReviewItemRef,
+  StewardActionProposal
+} from './types.js';
 
 /** 内部整理 / 交接轮次：既不计入主会话轮次，也不会向用户出卡。 */
 const HIDDEN_ORIGINS = new Set(['maintenance', 'handoff']);
+const MAX_REVIEW_SESSIONS_SCAN = 40;
+const MAX_REVIEWS_PER_SESSION = 5;
+const MAX_PENDING_REVIEW_ITEMS = 50;
+const MAX_RECENTLY_REVIEWED_ITEMS = 12;
+
+export interface ReviewSessionMetadata {
+  id: string;
+  title?: string | null;
+  customTitle?: string | null;
+  agentTitle?: string | null;
+  agentId?: string;
+  cwd?: string;
+  source?: string | null;
+  archivedAt?: string | null;
+  updatedAt: string;
+  lastMessageAt?: string | null;
+  nodeId?: string | null;
+}
+
+export interface DecisionInboxSnapshotOptions {
+  /** 为 false 时仅扫描当前 sessionId，避免会话级分享凭证泄漏跨会话结论。 */
+  includeCrossSessionReviews?: boolean;
+}
 
 export interface DecisionInboxDeps {
   store: CopilotHubStore;
   outputPlugins: OutputPluginService;
   listTasks(sessionId: string): Promise<TaskRecord[]>;
+  /** 可选：提供活跃会话列表，支持「待查看结论」跨会话聚合（自动过滤归档/管家/远端/内部会话）。 */
+  listReviewSessions?(): Promise<ReviewSessionMetadata[]> | ReviewSessionMetadata[];
+  /** 可选：提供全量侧边任务便签列表，用于直通 review 交付与补充标题。 */
+  listAssistantTasks?(): AssistantTask[];
   /** 卡片正文里提到的侧边便签是否已关闭（关联事件自动失效）。 */
   isAssistantTaskClosed?(taskId: string): boolean;
   /** 可选批量提供当前侧边便签状态，避免 snapshot 循环内重复克隆全量任务列表。 */
@@ -31,6 +67,8 @@ export interface DecisionInboxDeps {
   resolveWorkstream?(card: { pluginId: string; instanceId: string; title: string; text: string }): { id: string; title: string } | undefined;
   /** 可选：每次 snapshot 仅准备一次批量解析器，避免循环内重复全表扫 workstreams。 */
   createWorkstreamResolver?(): (card: { pluginId: string; instanceId: string; title: string; text: string }) => { id: string; title: string } | undefined;
+  /** 可选：每次 snapshot 预索引 sessionId / assistantTaskId → Workstream 展示信息。 */
+  createSessionWorkstreamResolver?(): (sessionId: string, assistantTaskId?: string) => { id: string; title: string } | undefined;
   /** 原生聚合看板管家待确认 Agentic 提案到「待拍板」。 */
   listPendingStewardProposals?(): StewardActionProposal[];
   dismissStewardProposal?(proposalId: string, comment?: string): Promise<unknown> | unknown;
@@ -126,19 +164,32 @@ function normalizeTitle(title: string) {
   return title.replace(/\s+/g, '').toLowerCase();
 }
 
+function resolveReviewSessionTitle(
+  session: ReviewSessionMetadata | undefined,
+  sessionId: string,
+  assistantTask?: Pick<AssistantTask, 'title' | 'stageTitle'>
+): string {
+  const explicit = session?.customTitle?.trim()
+    || sanitizeAgentTitle(session?.title)
+    || sanitizeAgentTitle(session?.agentTitle)
+    || assistantTask?.stageTitle?.trim()
+    || assistantTask?.title?.trim();
+  return explicit || sessionId;
+}
+
 /**
- * 决策收件箱：只聚合「尚未作答」的交互卡片。
+ * 决策收件箱：统一承载「待拍板」（未作答交互卡 + 管家提案）与「待查看结论/结果」（跨活跃会话聚合）。
  *
- * 真源是主会话每轮的终态文本（卡片协议要求 XML 位于回复最末尾）+ 幂等映射（已答/已跳过），
- * 本服务在每次读取时增量写入 `hub_inbox_cards` 索引，只额外持久化「手动跳过 / 自动失效」这类
- * 不会落到幂等映射里的状态。过时判断按主会话轮次距离（默认 N=6，高风险 2N），不用死时间 TTL。
+ * 真源是会话每轮的终态文本 + 交互幂等映射 + 显式查收表（`hub_inbox_reviews`）；
+ * 读取 `snapshot()` 时对待查看结论严格 0 SQLite 写放大，仅在用户显式点击定位/已查收/恢复时持久化。
  */
 export class DecisionInboxService {
   constructor(private readonly deps: DecisionInboxDeps) {}
 
-  async snapshot(sessionId: string): Promise<DecisionInboxSnapshot> {
+  async snapshot(sessionId: string, options: DecisionInboxSnapshotOptions = {}): Promise<DecisionInboxSnapshot> {
     const trimmed = sessionId.trim();
     const isGlobal = !trimmed || trimmed === GLOBAL_DECISION_INBOX_SESSION_ID;
+    const includeCrossSessionReviews = options.includeCrossSessionReviews ?? true;
     const tasks = isGlobal ? [] : await this.deps.listTasks(trimmed).catch(() => [] as TaskRecord[]);
     const registry = this.deps.outputPlugins.registry;
     const answered = isGlobal
@@ -286,14 +337,189 @@ export class DecisionInboxService {
     };
     active.sort(order);
     possiblyStale.sort((a, b) => b.turnIndex - a.turnIndex);
+
+    const { reviewItems, recentlyReviewed } = await this.collectReviewItems({
+      currentSessionId: isGlobal ? undefined : trimmed,
+      currentSessionTasks: isGlobal ? undefined : tasks,
+      includeCrossSessionReviews
+    });
+
     return {
       sessionId: isGlobal ? GLOBAL_DECISION_INBOX_SESSION_ID : trimmed,
       currentTurn,
       staleAfterTurns: DECISION_INBOX_STALE_AFTER_TURNS,
       active,
       possiblyStale,
-      invalidated: invalidated.slice(-10)
+      invalidated: invalidated.slice(-10),
+      reviewItems,
+      recentlyReviewed
     };
+  }
+
+  private async collectReviewItems(input: {
+    currentSessionId?: string;
+    currentSessionTasks?: TaskRecord[];
+    includeCrossSessionReviews: boolean;
+  }): Promise<{ reviewItems: InboxReviewItem[]; recentlyReviewed: InboxReviewItem[] }> {
+    const registry = this.deps.outputPlugins.registry;
+    const reviewStates = this.deps.store.listInboxReviewStates();
+    const assistantTasks = this.deps.listAssistantTasks?.() ?? [];
+    const assistantTaskBySession = new Map<string, AssistantTask>();
+    for (const at of assistantTasks) {
+      if (!at.sessionId) continue;
+      const existing = assistantTaskBySession.get(at.sessionId);
+      if (!existing || at.updatedAt > existing.updatedAt) {
+        assistantTaskBySession.set(at.sessionId, at);
+      }
+    }
+    const resolveSessionWorkstream = this.deps.createSessionWorkstreamResolver?.();
+
+    const candidateSessions: ReviewSessionMetadata[] = [];
+    const seenSessionIds = new Set<string>();
+
+    if (input.includeCrossSessionReviews && this.deps.listReviewSessions) {
+      const allSessions = await Promise.resolve(this.deps.listReviewSessions()).catch(() => [] as ReviewSessionMetadata[]);
+      const eligible = allSessions
+        .filter(session => isReviewCandidateSession(session))
+        .sort((a, b) => (b.lastMessageAt ?? b.updatedAt).localeCompare(a.lastMessageAt ?? a.updatedAt));
+      for (const session of eligible) {
+        if (candidateSessions.length >= MAX_REVIEW_SESSIONS_SCAN) break;
+        seenSessionIds.add(session.id);
+        candidateSessions.push(session);
+      }
+      if (input.currentSessionId && !seenSessionIds.has(input.currentSessionId)) {
+        const matchedCurrent = allSessions.find(session => session.id === input.currentSessionId);
+        if (!matchedCurrent || isReviewCandidateSession(matchedCurrent)) {
+          seenSessionIds.add(input.currentSessionId);
+          candidateSessions.push(matchedCurrent ?? {
+            id: input.currentSessionId,
+            updatedAt: new Date(0).toISOString()
+          });
+        }
+      }
+    } else if (input.currentSessionId) {
+      let currentMeta: ReviewSessionMetadata | undefined;
+      if (this.deps.listReviewSessions) {
+        const allSessions = await Promise.resolve(this.deps.listReviewSessions()).catch(() => [] as ReviewSessionMetadata[]);
+        currentMeta = allSessions.find(session => session.id === input.currentSessionId);
+      }
+      if (!currentMeta || isReviewCandidateSession(currentMeta)) {
+        seenSessionIds.add(input.currentSessionId);
+        candidateSessions.push(currentMeta ?? {
+          id: input.currentSessionId,
+          updatedAt: new Date(0).toISOString()
+        });
+      }
+    }
+
+    const pendingAll: InboxReviewItem[] = [];
+    const reviewedAll: InboxReviewItem[] = [];
+
+    for (const session of candidateSessions) {
+      const sessionTasks = session.id === input.currentSessionId && input.currentSessionTasks
+        ? input.currentSessionTasks
+        : await this.deps.listTasks(session.id).catch(() => [] as TaskRecord[]);
+      if (!sessionTasks.length) continue;
+
+      let latestCompletedTaskId: string | undefined;
+      for (let i = sessionTasks.length - 1; i >= 0; i--) {
+        const t = sessionTasks[i]!;
+        if (t.status === 'completed' && t.finalText?.trim()) {
+          latestCompletedTaskId = t.id;
+          break;
+        }
+      }
+
+      const assistantTask = assistantTaskBySession.get(session.id);
+      const sessionTitle = resolveReviewSessionTitle(session, session.id, assistantTask);
+      const workstream = resolveSessionWorkstream?.(session.id, assistantTask?.id);
+
+      let turn = 0;
+      const sessionPending: InboxReviewItem[] = [];
+      for (const task of sessionTasks) {
+        const origin = task.origin?.trim();
+        if (origin && HIDDEN_ORIGINS.has(origin)) continue;
+        if (!isMainSystemTurnOrigin(origin)) turn += 1;
+        const classified = classifyReviewConclusion({
+          task,
+          registry,
+          ...(assistantTask ? { assistantTask } : {}),
+          isLatestCompletedTurn: task.id === latestCompletedTaskId
+        });
+        if (!classified) continue;
+
+        const stored = reviewStates.get(`${session.id}:${task.id}`);
+        const state = stored?.state ?? 'pending';
+        const item: InboxReviewItem = {
+          sessionId: session.id,
+          sessionTitle,
+          ...(session.agentId ? { agentId: session.agentId } : {}),
+          taskId: task.id,
+          turnId: `turn-${task.id}`,
+          turnIndex: Math.max(1, turn),
+          title: classified.title,
+          excerpt: classified.excerpt,
+          signal: classified.signal,
+          state,
+          createdAt: task.updatedAt ?? task.createdAt,
+          ...(stored?.openedAt ? { openedAt: stored.openedAt } : {}),
+          ...(stored?.reviewedAt ? { reviewedAt: stored.reviewedAt } : {}),
+          ...(assistantTask ? {
+            assistantTaskId: assistantTask.id,
+            assistantTaskTitle: assistantTask.stageTitle?.trim() || assistantTask.title
+          } : {}),
+          ...(workstream ? { workstreamId: workstream.id, workstreamTitle: workstream.title } : {})
+        };
+        if (state === 'reviewed') {
+          reviewedAll.push(item);
+        } else {
+          sessionPending.push(item);
+        }
+      }
+      // 每个会话仅保留最近 N 条待查看结论，避免超长历史会话一次涌入数十条旧回复。
+      if (sessionPending.length > MAX_REVIEWS_PER_SESSION) {
+        pendingAll.push(...sessionPending.slice(-MAX_REVIEWS_PER_SESSION));
+      } else {
+        pendingAll.push(...sessionPending);
+      }
+    }
+
+    pendingAll.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.turnIndex - a.turnIndex);
+    reviewedAll.sort((a, b) => (b.reviewedAt ?? b.createdAt).localeCompare(a.reviewedAt ?? a.createdAt));
+
+    return {
+      reviewItems: pendingAll.slice(0, MAX_PENDING_REVIEW_ITEMS),
+      recentlyReviewed: reviewedAll.slice(0, MAX_RECENTLY_REVIEWED_ITEMS)
+    };
+  }
+
+  /** 记录点击「直达轮次」：不自动移除，仅标记为已打开。 */
+  markReviewOpened(sessionId: string, taskId: string): { opened: true; state: 'opened' | 'reviewed'; openedAt: string } {
+    const sid = sessionId.trim();
+    const tid = taskId.trim();
+    if (!sid || !tid) {
+      throw new RuntimeError('INVALID_INBOX_REVIEW_REF', 'sessionId 与 taskId 不能为空', 400);
+    }
+    const result = this.deps.store.markInboxReviewOpened(sid, tid);
+    return { opened: true, state: result.state === 'reviewed' ? 'reviewed' : 'opened', openedAt: result.openedAt };
+  }
+
+  /** 显式标为「已查收」（单条或批量），严格 0 Token 持久化。 */
+  markReviewsReviewed(items: ReadonlyArray<InboxReviewItemRef>): { reviewedCount: number } {
+    const valid = items.filter(item => item.sessionId.trim() && item.taskId.trim());
+    if (!valid.length) {
+      throw new RuntimeError('INVALID_INBOX_REVIEW_REF', '请至少指定一条待查收项', 400);
+    }
+    return { reviewedCount: this.deps.store.markInboxReviewsReviewed(valid) };
+  }
+
+  /** 撤销已查收 / 从最近已查收恢复到待查看列表。 */
+  restoreReviews(items: ReadonlyArray<InboxReviewItemRef>): { restoredCount: number } {
+    const valid = items.filter(item => item.sessionId.trim() && item.taskId.trim());
+    if (!valid.length) {
+      throw new RuntimeError('INVALID_INBOX_REVIEW_REF', '请至少指定一条恢复项', 400);
+    }
+    return { restoredCount: this.deps.store.restoreInboxReviews(valid) };
   }
 
   /**
