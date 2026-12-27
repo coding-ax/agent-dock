@@ -210,7 +210,8 @@ describe('adopt-model pure logic', () => {
       )
     );
     expect(adoptDialogEnHtml).toContain('Hand over to Mochi');
-    expect(adoptDialogEnHtml).toContain('Hand Over Now');
+    expect(adoptDialogEnHtml).toContain('data-testid="adopt-session-details-toggle"');
+    expect(adoptDialogEnHtml).toContain('data-testid="adopt-session-submit"');
     expect(CJK_RE.test(adoptDialogEnHtml), `CJK leaked into en-US AdoptSessionDialog: ${adoptDialogEnHtml}`).toBe(false);
 
     const releaseDialogEnHtml = renderToStaticMarkup(

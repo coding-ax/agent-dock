@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Folder, LoaderCircle, PawPrint, Sparkles, X } from 'lucide-react';
+import { ChevronDown, Folder, LoaderCircle, PawPrint, X } from 'lucide-react';
+import { Disclosure } from '../Disclosure';
 import { api, type Agent, type AssistantTask, type Session } from '../api';
 import { AgentIcon } from '../AgentIcon';
 import { sessionLabel, workspaceLabel } from '../session-groups';
@@ -38,6 +39,7 @@ export function AdoptSessionDialog({
   const [title, setTitle] = useState(defaultTitle);
   const [notes, setNotes] = useState('');
   const [doneWhenText, setDoneWhenText] = useState('');
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const panelRef = useRef<HTMLDivElement>(null);
   const submitBtnRef = useRef<HTMLButtonElement>(null);
 
@@ -141,91 +143,89 @@ export function AdoptSessionDialog({
               </div>
             </div>
 
-            {/* Title */}
+            {/* 按需展开补充交接要求（默认零表单直接一键接管，去掉道歉黄条） */}
             <div>
-              <label htmlFor="adopt-session-title" className="mb-1 block text-[12px] font-medium text-zinc-700">
-                {L('便签标题', 'Note Title')}
-              </label>
-              <input
-                id="adopt-session-title"
-                data-testid="adopt-session-title-input"
-                type="text"
-                maxLength={120}
-                value={title}
+              <button
+                type="button"
+                data-testid="adopt-session-details-toggle"
+                aria-expanded={detailsOpen}
                 disabled={adopt.isPending}
-                onChange={event => setTitle(event.target.value)}
-                placeholder={L('默认沿用当前会话标题', 'Defaults to current session title')}
-                className="ui-field h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 text-[13px] text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 focus:border-zinc-400"
-              />
-            </div>
+                onClick={() => setDetailsOpen(open => !open)}
+                className="inline-flex items-center gap-1 rounded-md py-0.5 text-[12px] font-medium text-zinc-500 transition-colors hover:text-zinc-900 disabled:opacity-50"
+              >
+                <ChevronDown size={13} className={`transition-transform duration-200 ${detailsOpen ? 'rotate-180' : ''}`}/>
+                <span>{L('补充交接要求（可选）', 'Add handover details (optional)')}</span>
+              </button>
+              <Disclosure open={detailsOpen}>
+                <div className="mt-3 space-y-3 border-t border-zinc-100 pt-3">
+                  <div>
+                    <label htmlFor="adopt-session-title" className="mb-1 block text-[12px] font-medium text-zinc-700">
+                      {L('子任务标题', 'Task Title')}
+                    </label>
+                    <input
+                      id="adopt-session-title"
+                      data-testid="adopt-session-title-input"
+                      type="text"
+                      maxLength={120}
+                      value={title}
+                      disabled={adopt.isPending}
+                      onChange={event => setTitle(event.target.value)}
+                      placeholder={L('默认沿用当前会话标题', 'Defaults to current session title')}
+                      className="ui-field h-9 w-full rounded-lg border border-zinc-200 bg-white px-3 text-[13px] text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 focus:border-zinc-400"
+                    />
+                  </div>
 
-            {/* Goal / Notes (optional) */}
-            <div>
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <label htmlFor="adopt-session-notes" className="text-[12px] font-medium text-zinc-700">
-                  {L('交接目标 / 说明', 'Handoff Goal / Notes')}
-                </label>
-                <span className="text-[11px] text-zinc-400">{L('选填', 'Optional')}</span>
-              </div>
-              <textarea
-                id="adopt-session-notes"
-                data-testid="adopt-session-notes-input"
-                rows={3}
-                value={notes}
-                disabled={adopt.isPending}
-                onChange={event => setNotes(event.target.value)}
-                onKeyDown={event => {
-                  if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-                    event.preventDefault();
-                    handleSubmit();
-                  }
-                }}
-                placeholder={L(
-                  '可留空直接一键接管；也可补充当前背景、期望结果或注意事项…',
-                  'Optional — leave blank for one-click handover, or add goals and constraints…'
-                )}
-                className="ui-field w-full resize-none rounded-lg border border-zinc-200 bg-white px-3 py-2 text-[13px] leading-5 text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 focus:border-zinc-400"
-              />
-            </div>
+                  <div>
+                    <label htmlFor="adopt-session-notes" className="mb-1 block text-[12px] font-medium text-zinc-700">
+                      {L('交接说明', 'Handover Notes')}
+                    </label>
+                    <textarea
+                      id="adopt-session-notes"
+                      data-testid="adopt-session-notes-input"
+                      rows={3}
+                      value={notes}
+                      disabled={adopt.isPending}
+                      onChange={event => setNotes(event.target.value)}
+                      onKeyDown={event => {
+                        if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                          event.preventDefault();
+                          handleSubmit();
+                        }
+                      }}
+                      placeholder={L(
+                        '补充当前背景、期望结果或注意事项…',
+                        'Add goals, context, or constraints…'
+                      )}
+                      className="ui-field w-full resize-none rounded-lg border border-zinc-200 bg-white px-3 py-2 text-[13px] leading-5 text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 focus:border-zinc-400"
+                    />
+                  </div>
 
-            {/* Done when (optional) */}
-            <div>
-              <div className="mb-1 flex items-center justify-between gap-2">
-                <label htmlFor="adopt-session-done-when" className="text-[12px] font-medium text-zinc-700">
-                  {L('验收标准（每行一条）', 'Acceptance Criteria (one per line)')}
-                </label>
-                <span className="text-[11px] text-zinc-400">{L('选填', 'Optional')}</span>
-              </div>
-              <textarea
-                id="adopt-session-done-when"
-                data-testid="adopt-session-done-when-input"
-                rows={2}
-                value={doneWhenText}
-                disabled={adopt.isPending}
-                onChange={event => setDoneWhenText(event.target.value)}
-                onKeyDown={event => {
-                  if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
-                    event.preventDefault();
-                    handleSubmit();
-                  }
-                }}
-                placeholder={L(
-                  '可留空；如需小猫按条目逐条验收，每行写一条标准',
-                  'Optional — enter one verifiable criterion per line for checklist review'
-                )}
-                className="ui-field w-full resize-none rounded-lg border border-zinc-200 bg-white px-3 py-2 text-[13px] leading-5 text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 focus:border-zinc-400"
-              />
-            </div>
-
-            {/* Reassurance hint */}
-            <div className="flex items-start gap-2 rounded-lg border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-[11.5px] leading-5 text-amber-800">
-              <Sparkles size={13} className="mt-0.5 shrink-0 text-amber-600"/>
-              <span>
-                {L(
-                  `不填任何字段也可以直接点「一键接管」，${companionName}会在首次督办中读取历史上下文接手并持续跟进。`,
-                  `You can leave optional fields blank and click "Hand Over Now" — ${companionName} will read this session's context on first supervision.`
-                )}
-              </span>
+                  <div>
+                    <label htmlFor="adopt-session-done-when" className="mb-1 block text-[12px] font-medium text-zinc-700">
+                      {L('验收标准（每行一条）', 'Acceptance Criteria (one per line)')}
+                    </label>
+                    <textarea
+                      id="adopt-session-done-when"
+                      data-testid="adopt-session-done-when-input"
+                      rows={2}
+                      value={doneWhenText}
+                      disabled={adopt.isPending}
+                      onChange={event => setDoneWhenText(event.target.value)}
+                      onKeyDown={event => {
+                        if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') {
+                          event.preventDefault();
+                          handleSubmit();
+                        }
+                      }}
+                      placeholder={L(
+                        '每行写一条可验证的完成标准',
+                        'One verifiable criterion per line'
+                      )}
+                      className="ui-field w-full resize-none rounded-lg border border-zinc-200 bg-white px-3 py-2 text-[13px] leading-5 text-zinc-900 outline-none transition-colors placeholder:text-zinc-400 focus:border-zinc-400"
+                    />
+                  </div>
+                </div>
+              </Disclosure>
             </div>
 
             {adopt.error && (
@@ -253,7 +253,7 @@ export function AdoptSessionDialog({
               className="ui-press inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-accent px-4 text-[13px] font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-50"
             >
               {adopt.isPending ? <LoaderCircle size={14} className="animate-spin"/> : <PawPrint size={14}/>}
-              <span>{adopt.isPending ? L('接管中…', 'Handing over…') : L('一键接管', 'Hand Over Now')}</span>
+              <span>{adopt.isPending ? L('接管中…', 'Handing over…') : L(`交给 ${companionName}`, `Hand over to ${companionName}`)}</span>
             </button>
           </div>
         </form>

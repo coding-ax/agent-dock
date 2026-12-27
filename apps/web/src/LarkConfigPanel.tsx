@@ -2990,12 +2990,14 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
   return <>
     <ExitGate open={registrationOpen}>
       <LarkRegistrationDialog
+        agents={agents}
+        defaultWorkspace={defaultWorkspace}
         onClose={() => { setRegistrationOpen(false); void qc.invalidateQueries({ queryKey: ['lark-config'] }); }}
-        onComplete={result => {
-          qc.setQueryData(['lark-config'], result.config);
+        onComplete={(result, options) => {
+          qc.setQueryData(['lark-config'], options?.updatedConfig ?? result.config);
           hydratedSelection.current = null;
           setSelectedAppId(result.appId);
-          setStep(1);
+          setStep(options?.openAdvanced ? 2 : 1);
           setRegistrationOpen(false);
         }}
       />
