@@ -13,8 +13,8 @@ export function supervisionSystemRoundCopy(locale: Locale = getCurrentLocale()):
     title: bi('系统自动开了一轮 · 督办', 'Auto System Turn · Supervision', locale),
     badge: bi('系统轮次', 'System Turn', locale),
     description: bi(
-      'daemon 在侧边会话完成后自动注入，不是用户消息',
-      'Automatically injected by the daemon after a side session finishes — not a user message',
+      '后台服务在侧边会话完成后自动注入，不是用户消息',
+      'Automatically injected by AgentDock after a side session finishes — not a user message',
       locale
     )
   };

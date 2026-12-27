@@ -366,7 +366,7 @@ export function NodesSettingsPanel({
             `已双向连入 Hub（${link.hubName ?? link.hubUrl}），现已在节点清单可见并支持反向派活`,
             `Joined Hub (${link.hubName ?? link.hubUrl}) with bidirectional access enabled`
           )
-          : L(`已连入 Hub（${link.hubUrl}），daemon 重启后会自动重连`, `Joined Hub (${link.hubUrl}); auto-reconnects after daemon restart`)
+          : L(`已连入 Hub（${link.hubUrl}），服务重启后会自动重连`, `Joined Hub (${link.hubUrl}); auto-reconnects after restart`)
       });
       invalidateAll();
     },

@@ -299,7 +299,7 @@ function WorkspaceRouteCard({
               status={hasAliasesIssue ? 'error' : undefined}
               maxLength={240}
               value={aliasesDraft}
-              placeholder={L('例如：agentdock, 主仓, daemon', 'e.g. agentdock, backend, api')}
+              placeholder={L('例如：agentdock, 主仓, 服务端', 'e.g. agentdock, backend, api')}
               aria-label={L('别名关键词', 'Aliases')}
               data-testid={`cwd-workspace-aliases-${index}`}
               data-validation-field={`cwd-workspace-aliases-${index}`}

@@ -416,8 +416,8 @@ function LarkGroupMemberPicker({
                 {search
                   ? L("没有匹配的群成员", "No matching members")
                   : membersError
-                    ? L("未获取到群成员列表（可能缺少通讯录/群成员权限），可在下方手动添加 open_id", "Could not fetch group members (missing scope); add an open_id manually below")
-                    : L("暂未发现可选成员，可在下方手动添加 open_id", "No members found yet; add an open_id manually below")}
+                    ? L("未获取到群成员列表（可能缺少通讯录/群成员权限），可在下方手动添加飞书用户 ID", "Could not fetch group members (missing scope); add a Lark user ID manually below")
+                    : L("暂未发现可选成员，可在下方手动添加飞书用户 ID", "No members found yet; add a Lark user ID manually below")}
               </p>
             )}
           </div>
@@ -434,7 +434,7 @@ function LarkGroupMemberPicker({
                   handleAddManual();
                 }
               }}
-              placeholder={L("或手动输入飞书 open_id（ou_…）回车添加", "Or enter Lark open_id (ou_…) and press Enter")}
+              placeholder={L("或手动输入飞书用户 ID（ou_…）回车添加", "Or enter Lark user ID (ou_…) and press Enter")}
               className="h-11 min-w-0 flex-1 rounded-xl border border-zinc-200 bg-white px-3 font-mono text-[16px] text-zinc-800 placeholder:font-sans placeholder:text-zinc-400 sm:h-7 sm:rounded-md sm:px-2 sm:text-[11px]"
             />
             <button
@@ -2474,7 +2474,7 @@ export function LarkRegexTriggerDialog({
                           tone="allow"
                           title={L("允许触发的群成员", "Allowed Group Members")}
                           description={L(
-                            "仅列表内的群成员消息命中正则时会自动唤起（按飞书 open_id 稳定匹配；高危门禁仍以机器人白名单为准）。",
+                            "仅列表内的群成员消息命中正则时会自动唤起（按飞书成员 ID 稳定匹配；高危门禁仍以机器人白名单为准）。",
                             "Only messages from listed members trigger this rule (matched by Lark open_id; high-risk gates still follow bot allowlist)."
                           )}
                           required
@@ -2860,7 +2860,7 @@ export function LarkRegexTriggerDialog({
                     groupId="regex-filter-advanced"
                     icon={UserX}
                     title={L('高级过滤与同话题策略', 'Sender Filters & Same-Thread Policy')}
-                    description={L('忽略机器人消息、排除指定群成员 open_id，并控制已唤起话题内后续消息的触发频率。', 'Ignore bot messages, exclude specific group members by open_id, and tune same-thread follow-up triggers.')}
+                    description={L('忽略机器人消息、排除指定群成员，并控制已唤起话题内后续消息的触发频率。', 'Ignore bot messages, exclude specific group members, and tune same-thread follow-up triggers.')}
                     customizedCount={filterAdvancedCustomizedCount}
                     summaryChips={[
                       ignoreBotMessages ? L('忽略机器人', 'Ignore bots') : L('允许机器人触发', 'Allow bots'),
@@ -2882,8 +2882,8 @@ export function LarkRegexTriggerDialog({
                         tone="ignore"
                         title={L("忽略指定成员（黑名单优先）", "Ignore Specific Members (Takes Precedence)")}
                         description={L(
-                          "被忽略成员发送的群消息即使命中正则或处于放行策略内也不会触发（按飞书 open_id 稳定匹配）。",
-                          "Messages from excluded members are always skipped even when matching the regex or allowed by sender policy (matched by Lark open_id)."
+                          "被忽略成员发送的群消息即使命中正则或处于放行策略内也不会触发（按飞书成员 ID 稳定匹配）。",
+                          "Messages from excluded members are always skipped even when matching the regex or allowed by sender policy."
                         )}
                         selectedIds={ignoredSenderIds}
                         memberNameById={memberNameById}

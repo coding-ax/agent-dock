@@ -1708,7 +1708,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                       className="space-y-2.5 rounded-xl border border-blue-200/80 bg-blue-50/45 px-3.5 py-3"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-blue-900">
-                        <span className="font-medium">{L("无密钥 RFC 7523（Client Assertion / JWT）必填凭据", "Keyless RFC 7523 (Client Assertion / JWT) Required Credential")}</span>
+                        <span className="font-medium">{L("无密钥 JWT 签名鉴权必填凭据", "Keyless JWT Auth Required Credential")}</span>
                         <button
                           type="button"
                           onClick={() => setAuthDomainOpen(true)}
@@ -2034,7 +2034,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                 groupId="lark-auth-domain-advanced"
                 icon={KeyRound}
                 title={L('JWT 无密钥鉴权与私有化域名（高级）', 'JWT Keyless Auth & Custom Domains')}
-                description={L('切换 RFC 7523 Client Assertion（PEM 私钥 / Exec 命令插件）或设置 Lark 国际版 / 私有部署域名。', 'Configure RFC 7523 Client Assertion (PEM / Exec) or custom Lark Global / private domains.')}
+                description={L('配置无密钥 JWT 签名鉴权（PEM 私钥 / 命令插件）或设置 Lark 国际版 / 私有部署域名。', 'Configure keyless JWT signing auth (PEM / Exec) or custom Lark Global / private domains.')}
                 open={authDomainOpen}
                 onOpenChange={setAuthDomainOpen}
                 customizedCount={authDomainCustomizedCount}
@@ -2048,7 +2048,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                     <SettingRow
                       title={L("鉴权方式", "Authentication Mode")}
                       description={authForm.authMode === 'client_assertion'
-                        ? L("无密钥 RFC 7523（private_key_jwt）：通过短期签名断言换取令牌，无需静态 App Secret。", "Keyless RFC 7523 (private_key_jwt): exchanges short-lived signed assertions without a static App Secret.")
+                        ? L("无密钥 JWT 签名鉴权：通过短期签名换取令牌，无需静态 App Secret。", "Keyless JWT signing auth: exchanges short-lived signed assertions without a static App Secret.")
                         : L("使用飞书应用静态 App Secret 鉴权（默认，兼容全部自建应用）。", "Authenticate with a static Lark App Secret (default).")}
                     >
                       <RowSegmented
@@ -2504,7 +2504,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                 groupId="lark-workspace-projects-advanced"
                 icon={FolderOpen}
                 title={L('自动建项目与群项目绑定', 'Project Root & Chat Bindings')}
-                description={L('配置 /project new 受控根目录、项目绑定管理员 open_id 以及查看/解绑当前群项目映射。', 'Configure /project new root directory, project binding owner open_id, and manage bound Lark chats.')}
+                description={L('配置 /project new 受控根目录、项目绑定管理员 ID 以及查看/解绑当前群项目映射。', 'Configure /project new root directory, project binding owner ID, and manage bound Lark chats.')}
                 open={projectBindingsOpen}
                 onOpenChange={setProjectBindingsOpen}
                 customizedCount={projectBindingsCustomizedCount}
@@ -2528,7 +2528,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                   </div>
 
                   <div data-settings-field="lark-project-owner-open-id">
-                    <span className="text-[12px] font-medium text-zinc-700">{L("项目绑定管理员 open_id", "Project Binding Owner open_id")} <span className="font-normal text-zinc-400">{L("可选（留空自动识别飞书应用创建者）", "Optional (auto-detects app owner if blank)")}</span></span>
+                    <span className="text-[12px] font-medium text-zinc-700">{L("项目绑定管理员 ID", "Project Binding Owner ID")} <span className="font-normal text-zinc-400">{L("可选（留空自动识别飞书应用创建者）", "Optional (auto-detects app owner if blank)")}</span></span>
                     <Input
                       size="large"
                       value={projectOwnerOpenId}
@@ -2536,7 +2536,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                       placeholder={L("留空自动获取应用创建者；如需指定请填 ou_xxxx", "Auto-detect app owner, or enter ou_xxxx")}
                       className="mt-1.5 font-mono text-[16px] sm:text-[12px]"
                     />
-                    <p className="mt-1 text-[12px] leading-4 text-zinc-400">{L("仅本人（应用创建者或此处指定的 open_id）可执行 /project bind、/project new、/project unbind 及卡片绑定/解绑按钮；查看与刷新总结按白名单放行。", "Only the app owner (or specified open_id) can bind, switch, create, or unbind projects; summary view/refresh follows the allowlist.")}</p>
+                    <p className="mt-1 text-[12px] leading-4 text-zinc-400">{L("仅本人（应用创建者或此处指定的飞书成员 ID）可执行 /project bind、/project new、/project unbind 及卡片绑定/解绑按钮；查看与刷新总结按白名单放行。", "Only the app owner (or specified Lark user ID) can bind, switch, create, or unbind projects; summary view/refresh follows the allowlist.")}</p>
                   </div>
 
                   {current?.appId && (botProjectBindings.data?.bindings?.length ?? 0) > 0 && (

@@ -124,8 +124,8 @@ function RescanResultBanner({
         </ul>}
         {!hasAdded && <p className="text-[11px] text-zinc-500">
           {L(
-            "扫描依赖当前 daemon 进程的 PATH；若刚安装 CLI 并改过 shell PATH，请确认可执行文件位于标准 PATH 目录或重启 daemon 后再扫。",
-            "Scanning uses the running daemon's PATH. If you just updated shell PATH after installing a CLI, place it in a standard PATH directory or restart the daemon."
+            "扫描依赖当前后台服务的 PATH；若刚安装 CLI 并改过终端环境变量，请确认可执行文件位于标准 PATH 目录或重启服务后再扫。",
+            "Scanning uses the background service's PATH. If you just updated shell PATH after installing a CLI, place it in a standard PATH directory or restart the service."
           )}
         </p>}
       </div>
@@ -639,7 +639,7 @@ export function AgentsManagePanel({
                     `Execution engine inherits global default: ${globalEngineLabel}`
                   )}
                   overrideSummary={L(
-                    `当前 Agent 单独覆写为 ${selected!.engine === 'herder' ? 'Herdr (Direct CLI)' : 'ACPX'}（全局默认：${globalEngineLabel}）`,
+                    `当前 Agent 单独覆写为 ${selected!.engine === 'herder' ? '终端直连模式' : '结构化模式'}（全局默认：${globalEngineLabel}）`,
                     `This Agent overrides engine to ${selected!.engine === 'herder' ? 'Herdr (Direct CLI)' : 'ACPX'} (global default: ${globalEngineLabel})`
                   )}
                   onJumpToGlobal={() => navigateDeep({
@@ -785,7 +785,7 @@ export function AgentsManagePanel({
                       `Execution engine inherits global default: ${globalEngineLabel}`
                     )}
                     overrideSummary={L(
-                      `当前 Agent 单独覆写为 ${selected.engine === 'herder' ? 'Herdr (Direct CLI)' : 'ACPX'}（全局默认：${globalEngineLabel}）`,
+                      `当前 Agent 单独覆写为 ${selected.engine === 'herder' ? '终端直连模式' : '结构化模式'}（全局默认：${globalEngineLabel}）`,
                       `This Agent overrides engine to ${selected.engine === 'herder' ? 'Herdr (Direct CLI)' : 'ACPX'} (global default: ${globalEngineLabel})`
                     )}
                     onJumpToGlobal={() => navigateDeep({

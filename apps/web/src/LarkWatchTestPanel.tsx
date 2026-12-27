@@ -472,7 +472,7 @@ export function LarkWatchTestPanel({
                             ) : (
                               <span className="tabular-nums">
                                 {L(
-                                  `实际注入 ${win.injectedCount} 条（旁路 ${win.ambientInjectedCount} 条 · 最早 ${formatWatchAgeSeconds(win.oldestInjectedAgeSeconds, L)}）`,
+                                  `实际注入 ${win.injectedCount} 条（周围群消息 ${win.ambientInjectedCount} 条 · 最早 ${formatWatchAgeSeconds(win.oldestInjectedAgeSeconds, L)}）`,
                                   `Injected ${win.injectedCount} msgs (${win.ambientInjectedCount} ambient · oldest ${formatWatchAgeSeconds(win.oldestInjectedAgeSeconds, L)})`
                                 )}
                               </span>

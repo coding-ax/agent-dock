@@ -302,11 +302,11 @@ export function HandoverDialog({ session, agent, onClose }: { session: Session; 
                   const selected = effectivePicked.includes(user.openId);
                   const avatar = avatarFor(user.openId);
                   return <button key={user.openId} type="button" aria-pressed={selected} onClick={() => toggle(user.openId)} className={`flex h-8 items-center gap-1.5 rounded-full border py-0.5 pl-0.5 pr-2.5 text-[12px] transition-colors ${selected ? 'border-blue-500 bg-blue-50 text-blue-700' : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300'}`}>{avatar ? <img src={avatar} alt="" className="h-6 w-6 rounded-full object-cover"/> : <span className="grid h-6 w-6 place-items-center rounded-full bg-zinc-100 text-[12px] text-zinc-500">{(user.name || '?').slice(0, 1)}</span>}{user.name}{selected && <span aria-hidden="true" className="ml-0.5 text-[10px] font-semibold">✓</span>}</button>;
-                })}</div> : <p className="text-[12px] text-zinc-400">{members.isError && originChatId ? L("读取原群成员失败（机器人可能不在该群）；用上面的搜索按姓名找人，或在下面填 open_id。", "Could not fetch members; search by name above or enter an open_id below.") : L("没有匹配的成员：换个名字搜索，或在下面填 open_id。", "No matching members; try another name or enter an open_id below.")}</p>}
+                })}</div> : <p className="text-[12px] text-zinc-400">{members.isError && originChatId ? L("读取原群成员失败（机器人可能不在该群）；用上面的搜索按姓名找人，或在下面填飞书用户 ID。", "Could not fetch members; search by name above or enter a Lark user ID below.") : L("没有匹配的成员：换个名字搜索，或在下面填飞书用户 ID。", "No matching members; try another name or enter a Lark user ID below.")}</p>}
               </div>
             </div>
-            <Input value={manual} status={manualValid ? undefined : 'error'} onChange={event => setManual(event.target.value)} placeholder={L("补充一个 open_id（ou_ 开头，可选）", "Add open_id (starts with ou_, optional)")} className="mt-2 font-mono text-[12px]"/>
-            {!manualValid && <p className="mt-1 text-[12px] text-red-600">{L("open_id 必须以 ou_ 开头。", "open_id must start with ou_.")}</p>}
+            <Input value={manual} status={manualValid ? undefined : 'error'} onChange={event => setManual(event.target.value)} placeholder={L("补充一个飞书用户 ID（ou_ 开头，可选）", "Add Lark user ID (starts with ou_, optional)")} className="mt-2 font-mono text-[12px]"/>
+            {!manualValid && <p className="mt-1 text-[12px] text-red-600">{L("飞书用户 ID 必须以 ou_ 开头。", "Lark user ID must start with ou_.")}</p>}
 
             <div className="mt-4">
               <div className="mb-1.5 text-[12px] font-medium text-zinc-700">{L("全轮次同步策略", "Full-Turn Sync Policy")}</div>

@@ -566,7 +566,7 @@ describe('Execution Engine timeline & degradation UI', () => {
         })
       )
     );
-    expect(html).toContain('Herdr PTY mode records turn duration only');
+    expect(html).toContain('terminal mode records turn duration only');
     expect(CJK_RE.test(html)).toBe(false);
   });
 

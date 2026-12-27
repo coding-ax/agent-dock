@@ -273,7 +273,7 @@ function ConnectView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-[16px] font-semibold text-zinc-900">{status?.connected ? L("重新连接账号", "Reconnect Account") : L("扫码连接飞书账号", "Scan QR to Connect Lark")}</h2>
-              <p className="mt-0.5 text-[12px] text-zinc-500">{L("无需 App ID / App Secret，凭证仅保存在本机 SQLite。", "No App ID/Secret needed; credentials stay in local SQLite.")}</p>
+              <p className="mt-0.5 text-[12px] text-zinc-500">{L("无需 App ID / App Secret，凭证仅保存在本机。", "No App ID/Secret needed; credentials stay stored locally.")}</p>
             </div>
             <StatusPill status={status}/>
           </div>
@@ -307,7 +307,7 @@ function ConnectView({
                 {message || (waiting ? L("打开飞书 App 扫一扫确认登录", "Open Feishu / Lark app and scan to sign in") : L("正在准备登录…", "Preparing sign-in…"))}
               </p>
               <p className="mt-1 text-[12px] leading-5 text-zinc-500">
-                {L("无需 App ID 或创建机器人；凭证仅保存在本机 SQLite，会话失效时重新扫码即可。", "No bot setup required; credentials remain strictly in local SQLite and can be refreshed anytime.")}
+                {L("无需 App ID 或创建机器人；凭证仅保存在本机，会话失效时重新扫码即可。", "No bot setup required; credentials stay strictly local and can be refreshed anytime.")}
               </p>
               <p className="mt-1.5 text-[11px] text-zinc-400">
                 {login?.attempt ? L(`第 ${login.attempt} / 6 次刷新`, `Refresh ${login.attempt} / 6`) : L("扫码后请在手机端确认", "Confirm on your phone after scanning")}
@@ -1765,7 +1765,7 @@ export function LarkAvatarPanel() {
                     <Button size="small" icon={listening ? <Pause size={12}/> : <Play size={12}/>} loading={setListening.isPending} disabled={connectionMeta.kind === 'disabled' && !listening} onClick={() => setListening.mutate(!listening)}>{listening ? L("暂停监听", "Pause") : L("恢复监听", "Resume")}</Button>
                     <Button size="small" onClick={() => { setShowConnect(true); startLogin.mutate(region); }}>{L("重新扫码", "Re-scan QR")}</Button>
                     <Button size="small" danger loading={disconnect.isPending} onClick={() => disconnect.mutate()}>{L("断开账号", "Disconnect")}</Button>
-                    <span className="ml-auto text-[10.5px] text-zinc-400">{L("凭证仅保存在本机 SQLite", "Credentials stored locally in SQLite only")}</span>
+                    <span className="ml-auto text-[10.5px] text-zinc-400">{L("凭证仅保存在本机", "Credentials stored locally only")}</span>
                   </div>
                 </SettingsCard>
 

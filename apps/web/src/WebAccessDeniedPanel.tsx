@@ -59,7 +59,7 @@ export function WebAccessDeniedPanel({ denied }: { denied: WebAccessDeniedError 
           cookie 又绑死在那个字面 IP 上，换个网段就得重输一次。这里直接给出该换的地址。 */}
       <p className="mt-4 border-t border-zinc-100 pt-3 text-[12px] leading-5 text-zinc-400">
         
-        {L("若浏览器与 daemon 同机，或这条地址是你自己用 SSH 隧道 / 端口转发出来的，改用", "If your browser runs on the same machine as the daemon or via SSH port-forwarding, open")} <code className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[12px] text-zinc-600">{localUrl}</code>  {L("打开即可免密进入，且换网段也不用重输。", "to sign in password-free without re-authenticating on network changes.")}
+        {L("若浏览器与服务同机，或这条地址是你自己用 SSH 隧道 / 端口转发出来的，改用", "If your browser runs on the same machine as AgentDock or via SSH port-forwarding, open")} <code className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[12px] text-zinc-600">{localUrl}</code>  {L("打开即可免密进入，且换网段也不用重输。", "to sign in password-free without re-authenticating on network changes.")}
       </p>
       {status.isSuccess && !passwordEnabled && <p className="mt-3 border-t border-zinc-100 pt-3 text-[12px] leading-5 text-zinc-400">{L("也可以在本机终端运行", "You can also run")} <code className="rounded bg-zinc-100 px-1 py-0.5 font-mono text-[12px] text-zinc-600">agent-dock password set</code>  {L("设置访问密码，之后在这里输入密码即可进入。", "in your local terminal to set a password and sign in here.")}</p>}
     </div>

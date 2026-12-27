@@ -800,7 +800,7 @@ export function LarkWatchWizard({
             {draftSpec.reply === 'quiet' && (
               <label className="block space-y-1">
                 <span className="text-[11.5px] font-medium text-zinc-600">
-                  {L('可选：安静摘要接收人 open_id（留空则在群内安静文本回复）', 'Optional quiet summary recipient open_id (leave blank for quiet in-chat text)')}
+                  {L('可选：安静摘要接收人 ID（留空则在群内安静文本回复）', 'Optional quiet summary recipient ID (leave blank for quiet in-chat text)')}
                 </span>
                 <input
                   type="text"

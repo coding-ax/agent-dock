@@ -4820,16 +4820,16 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   const engineBadgeTooltip = effectiveEngine === 'herder'
     ? (isHerdrJsonl
         ? L(
-            `Herdr 执行引擎（JSONL 混合读面${session.engineMeta?.transcriptSource ? ` · ${session.engineMeta.transcriptSource}` : ''}）：支持原生 CLI、结构化思考/工具流与实时终端接管；会话创建后不可中途热切模型，且不支持 ACP 前置工具拦截。`,
-            `Herdr engine (JSONL hybrid read plane${session.engineMeta?.transcriptSource ? ` · ${session.engineMeta.transcriptSource}` : ''}): native CLI with structured thinking/tools and live terminal attach. Mid-session model switching and ACP pre-tool interception are unavailable.`
+            `终端增强模式${session.engineMeta?.transcriptSource ? ` · ${session.engineMeta.transcriptSource}` : ''}：支持原生命令行、结构化思考/工具流与实时终端接管；会话创建后不可中途切换模型。`,
+            `Enhanced terminal mode${session.engineMeta?.transcriptSource ? ` · ${session.engineMeta.transcriptSource}` : ''}: native CLI with structured thinking/tools and live terminal attach. Mid-session model switching is unavailable.`
           )
         : L(
-            "Herdr 执行引擎（通用 PTY 读面）：支持全部原生 CLI 与实时终端接管；思考流、结构化工具卡与 Token 用量已优雅降级为终端文本输出，会话创建后不可中途热切模型。",
-            "Herdr engine (generic PTY read plane): supports all native CLIs with live terminal attach. Thinking stream, structured tool cards, and token telemetry gracefully degrade to terminal output; mid-session model switching is unavailable."
+            "终端模式：支持全部原生命令行与实时终端接管；思考流、工具卡与用量以终端文本展示，会话创建后不可中途切换模型。",
+            "Terminal mode: supports all native CLIs with live terminal attach. Thinking, tool cards, and token stats appear as terminal text; mid-session model switching is unavailable."
           ))
     : L(
-        "ACPX 执行引擎：全血 ACP 协议模式，支持流式思考、结构化工具调用、会话内热切模型/思考深度与完整 Token 统计。",
-        "ACPX engine: full ACP protocol with streaming thoughts, structured tool calls, live model/reasoning switching, and full token telemetry."
+        "结构化模式：支持流式思考、结构化工具调用、会话内切换模型与思考深度及完整用量统计。",
+        "Structured mode: streaming thoughts, structured tool calls, live model/reasoning switching, and full token telemetry."
       );
   const engineBadge = (
     <HoverTooltip content={engineBadgeTooltip}>
@@ -4846,7 +4846,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         }`}
       >
         {effectiveEngine === 'herder' && <Terminal size={10} className="shrink-0"/>}
-        <span>{effectiveEngine === 'herder' ? (isHerdrJsonl ? 'Herdr · JSONL' : 'Herdr · PTY') : 'ACPX'}</span>
+        <span>{effectiveEngine === 'herder' ? L('终端模式', 'Terminal') : L('结构化模式', 'Structured')}</span>
       </span>
     </HoverTooltip>
   );

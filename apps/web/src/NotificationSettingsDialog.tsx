@@ -1571,7 +1571,7 @@ export function NotificationSettingsDialog({
                           </SettingRow>
                         ) : (
                           <SettingRow
-                            title={draft.lark.mode === 'direct_user' ? L("私聊接收人（open_id）", "DM Recipient (open_id)") : L("未托管会话的兜底目标", "Fallback Target for Non-Hosted Sessions")}
+                            title={draft.lark.mode === 'direct_user' ? L("私聊接收人 ID", "DM Recipient ID") : L("未托管会话的兜底目标", "Fallback Target for Non-Hosted Sessions")}
                             description={
                               larkOwnerQuery.data?.owner
                                 ? L(`留空将自动私聊机器人创建者：${larkOwnerQuery.data.owner.name}（${larkOwnerQuery.data.owner.openId.slice(0, 12)}…）`, `Leave blank to auto-DM bot creator: ${larkOwnerQuery.data.owner.name} (${larkOwnerQuery.data.owner.openId.slice(0, 12)}…)`)

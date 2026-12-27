@@ -6,7 +6,7 @@ describe('supervision system round copy', () => {
     expect(supervisionSystemRoundCopy()).toEqual({
       title: '系统自动开了一轮 · 督办',
       badge: '系统轮次',
-      description: 'daemon 在侧边会话完成后自动注入，不是用户消息'
+      description: '后台服务在侧边会话完成后自动注入，不是用户消息'
     });
   });
 });
