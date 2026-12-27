@@ -47,6 +47,7 @@ export interface CopilotHubServiceOptions {
   archiveSession?(sessionId: string): Promise<void>;
   unarchiveSession?(sessionId: string): Promise<void>;
   reworkAssistantTask?(taskId: string, reason: string): Promise<{ taskId: string; sessionId?: string }>;
+  closeAssistantTask?(taskId: string, note: string): Promise<boolean>;
   dispatchSessionMessage?(sessionId: string, prompt: string): Promise<void>;
   mainSessionId(): string | undefined;
   defaultCwd?: string;
@@ -109,6 +110,7 @@ export class CopilotHubService {
       ...(options.archiveSession ? { archiveSession: options.archiveSession } : {}),
       ...(options.unarchiveSession ? { unarchiveSession: options.unarchiveSession } : {}),
       ...(options.reworkAssistantTask ? { reworkAssistantTask: options.reworkAssistantTask } : {}),
+      ...(options.closeAssistantTask ? { closeAssistantTask: options.closeAssistantTask } : {}),
       ...(options.dispatchSessionMessage ? { dispatchSessionMessage: options.dispatchSessionMessage } : {}),
       mainSessionId: () => options.mainSessionId(),
       pendingCards: async sessionId => (await this.inbox.snapshot(sessionId)).active,
@@ -180,7 +182,10 @@ const configSchema = z.object({
   confirmed: z.boolean().optional()
 });
 const patchSchema = z.object({ title: z.string().trim().min(1).max(80).optional(), pinned: z.boolean().optional() });
-const closeSchema = z.object({ force: z.boolean().optional() });
+const closeSchema = z.object({
+  force: z.boolean().optional(),
+  closeLinkedTasks: z.boolean().optional()
+});
 const reworkSchema = z.object({
   reason: z.string().trim().min(1).max(2000),
   targetTaskId: z.string().trim().min(1).max(120).optional(),
@@ -351,8 +356,8 @@ export function registerCopilotHubRoutes(app: FastifyInstance, hub: CopilotHubSe
     return hub.steward.snapshotWithModel();
   });
   app.post<{ Params: { wsId: string } }>('/api/copilot-hub/workstreams/:wsId/close', async request => {
-    hub.steward.close(request.params.wsId, parse(closeSchema, request.body, '完结').force ?? false);
-    return hub.steward.snapshotWithModel();
+    const body = parse(closeSchema, request.body, '完结');
+    return hub.steward.closeWorkstream(request.params.wsId, body);
   });
   app.post<{ Params: { wsId: string } }>('/api/copilot-hub/workstreams/:wsId/reopen', async request => {
     hub.steward.reopen(request.params.wsId);

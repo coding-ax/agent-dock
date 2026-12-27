@@ -40,7 +40,7 @@ export function CompanionCard({ active }: { active: boolean }) {
   const attention = info.counts.needsUser + info.counts.planned + info.pendingDrafts;
   const alerting = info.counts.needsUser > 0;
   const attentionLabel = [
-    info.counts.needsUser ? L(`${info.counts.needsUser} 件事等你拍板`, `${info.counts.needsUser} need your input`) : '',
+    info.counts.needsUser ? L(`${info.counts.needsUser} 张便签需处理`, `${info.counts.needsUser} note(s) need attention`) : '',
     info.counts.planned ? L(`${info.counts.planned} 张计划等你点头`, `${info.counts.planned} plan(s) to approve`) : '',
     info.pendingDrafts ? L(`${info.pendingDrafts} 份草稿等你确认`, `${info.pendingDrafts} draft(s) to approve`) : ''
   ].filter(Boolean).join('，');
@@ -69,7 +69,7 @@ export function CompanionCard({ active }: { active: boolean }) {
     {attention > 0 && <HoverTooltip content={attentionLabel}>
       <button type="button" onClick={event => { event.stopPropagation(); useCompanionStore.getState().openDrawer({ filter: alerting || info.counts.planned > 0 ? 'needs_user' : 'all' }); }} className="ui-mini-badge shrink-0" data-tone={alerting ? 'needs' : undefined} aria-label={L(`查看 ${attention} 件待你处理的事`, `View ${attention} item(s) needing attention`)}>{attention}</button>
     </HoverTooltip>}
-    <HoverTooltip content={L(`${info.name}的便签${open ? `（${open} 张进行中）` : ''}`, `${info.name}'s Notes${open ? ` (${open} active)` : ''}`)}>
+    <HoverTooltip content={L(`${info.name}的便签 · 单次派发${open ? `（${open} 张进行中）` : ''}`, `${info.name}'s Notes · Delegated${open ? ` (${open} active)` : ''}`)}>
       <button type="button" onClick={event => { event.stopPropagation(); useCompanionStore.getState().toggleDrawer(); }} aria-label={L(`${info.name}的便签`, `${info.name}'s Notes`)} className="relative grid h-8 w-8 shrink-0 place-items-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-200/70 hover:text-zinc-900">
         <StickyNote size={15}/>
         {open > 0 && <span className="absolute -right-0.5 -top-0.5 min-w-[15px] rounded-full bg-zinc-900 px-1 text-center text-[9.5px] font-semibold leading-[15px] text-white tabular-nums">{open > 99 ? '99+' : open}</span>}

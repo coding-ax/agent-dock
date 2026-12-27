@@ -5,7 +5,8 @@ import { formatLocalizedRelativeTime, useBi, useLocale } from '../i18n';
 import { registerSessionNode } from '../nodes/node-routing';
 import { copyText } from '../session-context-menu';
 import type { WorkstreamsController } from '../copilot-hub/useWorkstreams';
-import { ballTone, groupOf, logVerb, sessionStateLabel, taskStateLabel, unmergedOf } from '../copilot-hub/workstream-model';
+import { resolveWorkstreamCloseGuard } from '../copilot-hub/ia-model';
+import { ballTone, groupOf, logVerb, sessionStateLabel, taskStateLabel } from '../copilot-hub/workstream-model';
 import { useMobileSheetStore } from './sheet-store';
 
 const DELIVERABLE_ICON: Record<WorkstreamDeliverable['kind'], typeof GitBranch> = {
@@ -52,23 +53,30 @@ export const MobileWorkstreamDetailPage = memo(function MobileWorkstreamDetailPa
   const L = useBi();
   const locale = useLocale();
   const [guardOpen, setGuardOpen] = useState(false);
+  const [closeLinkedTasks, setCloseLinkedTasks] = useState(true);
   const [renaming, setRenaming] = useState(false);
   const [titleDraft, setTitleDraft] = useState(workstream.title);
 
-  const unmerged = unmergedOf(workstream);
+  const closeGuard = resolveWorkstreamCloseGuard(workstream);
+  const unmerged = closeGuard.unmerged;
+  const openLinkedTasks = closeGuard.openTasks;
   const group = groupOf(workstream);
   const tone = ballTone(workstream.ball);
   const wsLogs = logs.filter(entry => entry.workstreamId === workstream.id).slice(0, 8);
   const isClosed = workstream.status !== 'open';
   const rel = formatLocalizedRelativeTime(workstream.updatedAt, Date.now(), locale);
 
-  const handleClose = (force = false) => {
-    hub.close.mutate({ id: workstream.id, force }, {
-      onSuccess: () => {
+  const handleClose = (options: { force?: boolean; closeLinkedTasks?: boolean } = {}) => {
+    hub.close.mutate({ id: workstream.id, ...options }, {
+      onSuccess: next => {
         setGuardOpen(false);
         onBack();
+        const closedCount = next.closed?.closedTaskIds.length ?? 0;
+        const message = closedCount > 0
+          ? L(`「${workstream.title}」已完结，并同步验收 ${closedCount} 张关联便签`, `"${workstream.title}" closed & accepted ${closedCount} linked note(s)`)
+          : L(`「${workstream.title}」已完结`, `"${workstream.title}" closed`);
         onToast(
-          L(`「${workstream.title}」已完结`, `"${workstream.title}" closed`),
+          message,
           () => hub.reopen.mutate(workstream.id)
         );
       },
@@ -86,11 +94,12 @@ export const MobileWorkstreamDetailPage = memo(function MobileWorkstreamDetailPa
       });
       return;
     }
-    if (unmerged) {
+    if (closeGuard.needsPrompt) {
+      setCloseLinkedTasks(openLinkedTasks.length > 0);
       setGuardOpen(true);
       return;
     }
-    handleClose(false);
+    handleClose();
   };
 
   const openReworkSheet = () => {
@@ -233,7 +242,7 @@ export const MobileWorkstreamDetailPage = memo(function MobileWorkstreamDetailPa
           className="inline-flex h-11 items-center gap-0.5 rounded-xl px-2 text-[15.5px] font-medium text-zinc-900 active:bg-zinc-100"
         >
           <ChevronLeft size={22}/>
-          <span>{L('事项', 'Work')}</span>
+          <span>{L('工作台', 'Work')}</span>
         </button>
         <span className="pointer-events-none absolute inset-x-24 truncate text-center text-[15.5px] font-semibold text-zinc-900">
           {workstream.title}
@@ -345,7 +354,7 @@ export const MobileWorkstreamDetailPage = memo(function MobileWorkstreamDetailPa
         {workstream.tasks.length > 0 && (
           <div className="mt-6">
             <div className="mb-1.5 text-[12.5px] font-medium text-zinc-400">
-              {L(`执行便签 · ${workstream.tasks.length}`, `Execution notes · ${workstream.tasks.length}`)}
+              {L(`关联便签 · ${workstream.tasks.length}`, `Linked notes · ${workstream.tasks.length}`)}
             </div>
             <div className="divide-y divide-zinc-200/70">
               {workstream.tasks.map(task => (
@@ -436,17 +445,48 @@ export const MobileWorkstreamDetailPage = memo(function MobileWorkstreamDetailPa
           </div>
         )}
 
-        {guardOpen && unmerged && (
+        {guardOpen && (unmerged || openLinkedTasks.length > 0) && (
           <div
             data-testid="mobile-workstream-close-guard"
-            className="mt-5 rounded-2xl p-3.5 text-[14px] leading-[1.5] text-zinc-900"
-            style={{ background: 'var(--m-amber-soft)' }}
+            className={`mt-5 space-y-2.5 rounded-2xl p-3.5 text-[14px] leading-[1.5] text-zinc-900 ${
+              unmerged ? '' : 'border border-zinc-200 bg-zinc-50'
+            }`}
+            style={unmerged ? { background: 'var(--m-amber-soft)' } : undefined}
           >
-            <div>
-              <b className="font-mono">{unmerged.label}</b>{' '}
-              {L('还没合入主分支，确定现在完结？', 'is not merged yet. Close this workstream anyway?')}
-            </div>
-            <div className="mt-3 flex gap-2.5">
+            {unmerged && (
+              <div>
+                <b className="font-mono">{unmerged.label}</b>{' '}
+                {L('还没合入主分支，确定现在完结？', 'is not merged yet. Close this workstream anyway?')}
+              </div>
+            )}
+            {openLinkedTasks.length > 0 && (
+              <button
+                type="button"
+                role="checkbox"
+                aria-checked={closeLinkedTasks}
+                data-testid="mobile-workstream-close-linked-toggle"
+                onClick={() => setCloseLinkedTasks(v => !v)}
+                className="flex min-h-[44px] w-full items-center gap-2.5 rounded-xl px-1 py-1 text-left text-[13.5px] text-zinc-800 active:bg-zinc-200/50"
+              >
+                <span
+                  aria-hidden="true"
+                  className={`grid h-5 w-5 shrink-0 place-items-center rounded-md border transition-colors ${
+                    closeLinkedTasks
+                      ? 'border-accent bg-accent text-accent-fg'
+                      : 'border-zinc-300 bg-canvas text-transparent'
+                  }`}
+                >
+                  <Check size={12} strokeWidth={3}/>
+                </span>
+                <span className="min-w-0 flex-1">
+                  {L(
+                    `同时将 ${openLinkedTasks.length} 张未关闭的关联便签标记为已验收`,
+                    `Also mark ${openLinkedTasks.length} open linked note(s) as accepted`
+                  )}
+                </span>
+              </button>
+            )}
+            <div className="flex gap-2.5 pt-0.5">
               <button
                 type="button"
                 onClick={() => setGuardOpen(false)}
@@ -458,10 +498,13 @@ export const MobileWorkstreamDetailPage = memo(function MobileWorkstreamDetailPa
                 type="button"
                 data-testid="mobile-workstream-force-close"
                 disabled={hub.close.isPending}
-                onClick={() => handleClose(true)}
+                onClick={() => handleClose({
+                  force: Boolean(unmerged),
+                  closeLinkedTasks: closeLinkedTasks && openLinkedTasks.length > 0
+                })}
                 className="h-10 flex-1 rounded-xl bg-accent text-[14px] font-semibold text-accent-fg active:opacity-85 disabled:opacity-45"
               >
-                {L('仍然完结', 'Close anyway')}
+                {unmerged ? L('仍然完结', 'Close anyway') : L('确认完结', 'Confirm close')}
               </button>
             </div>
           </div>

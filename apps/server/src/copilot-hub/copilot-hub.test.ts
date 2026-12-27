@@ -1539,4 +1539,113 @@ describe('CopilotHubService 触发分级', () => {
     hub.notifyTaskMutated({ id: 'atask_a', state: 'running' });
     expect(notify.mock.calls.map(call => call[0])).toEqual([true, false, true, true, false]);
   });
+
+  it('Issue #177：closeWorkstream 支持可选联动验收关闭关联未完成便签，并在未合入护栏阻断时绝不误关便签', async () => {
+    const { outputPlugins } = harness([]);
+    const tasks: AssistantTask[] = [
+      {
+        id: 'atask_open_1',
+        title: '实现工作台默认落点',
+        notes: '',
+        doneWhen: ['测试通过'],
+        state: 'review',
+        round: 1,
+        plan: false,
+        createdAt: '2026-12-24T01:00:00.000Z',
+        updatedAt: '2026-12-24T02:00:00.000Z'
+      },
+      {
+        id: 'atask_open_2',
+        title: '补齐双向回链',
+        notes: '',
+        doneWhen: [],
+        state: 'running',
+        round: 1,
+        plan: false,
+        createdAt: '2026-12-24T01:10:00.000Z',
+        updatedAt: '2026-12-24T02:10:00.000Z'
+      },
+      {
+        id: 'atask_already_closed',
+        title: '前期调研已完成',
+        notes: '',
+        doneWhen: [],
+        state: 'closed',
+        outcome: 'accepted',
+        round: 1,
+        plan: false,
+        createdAt: '2026-12-24T00:10:00.000Z',
+        updatedAt: '2026-12-24T00:30:00.000Z',
+        closedAt: '2026-12-24T00:30:00.000Z'
+      }
+    ];
+    const closeAssistantTask = vi.fn(async (taskId: string) => {
+      const target = tasks.find(item => item.id === taskId);
+      if (!target || target.state === 'closed') return false;
+      target.state = 'closed';
+      target.outcome = 'accepted';
+      target.closedAt = '2026-12-24T03:00:00.000Z';
+      return true;
+    });
+
+    const hub = new CopilotHubService({
+      databaseUrl: ':memory:',
+      outputPlugins,
+      listSessionTasks: async () => [],
+      listAssistantTasks: () => tasks,
+      closeAssistantTask,
+      mainSessionId: () => undefined
+    });
+    cleanups.push(() => hub.stop());
+
+    // 场景 1：存在未合入分支且未传 force 时，409 阻断且不关闭任何便签
+    const riskyWs = hub.store.createWorkstream({
+      title: 'IA 重构方案实现',
+      ball: 'ready_to_close',
+      deliverables: [{ kind: 'branch', label: 'feat/ia-177', unmerged: true, aheadCount: 2 }]
+    });
+    hub.store.addLink({ workstreamId: riskyWs.id, entityKind: 'task', entityId: 'atask_open_1', role: 'primary', linkedBy: 'steward' });
+    hub.store.addLink({ workstreamId: riskyWs.id, entityKind: 'task', entityId: 'atask_open_2', role: 'primary', linkedBy: 'steward' });
+    hub.store.addLink({ workstreamId: riskyWs.id, entityKind: 'task', entityId: 'atask_already_closed', role: 'primary', linkedBy: 'steward' });
+
+    await expect(
+      hub.steward.closeWorkstream(riskyWs.id, { force: false, closeLinkedTasks: true })
+    ).rejects.toThrow(/force/);
+    expect(closeAssistantTask).not.toHaveBeenCalled();
+    expect(tasks.find(t => t.id === 'atask_open_1')?.state).toBe('review');
+
+    // 场景 2：传 force=true + closeLinkedTasks=true → 仅关闭未关闭便签，跳过已关闭便签并写入审计日志
+    const res = await hub.steward.closeWorkstream(riskyWs.id, { force: true, closeLinkedTasks: true });
+    expect(res.closed).toEqual({
+      workstreamId: riskyWs.id,
+      closedTaskIds: ['atask_open_1', 'atask_open_2']
+    });
+    expect(closeAssistantTask).toHaveBeenCalledTimes(2);
+    expect(closeAssistantTask.mock.calls[0]![1]).toContain('IA 重构方案实现');
+    expect(tasks.find(t => t.id === 'atask_open_1')?.state).toBe('closed');
+    expect(tasks.find(t => t.id === 'atask_open_2')?.state).toBe('closed');
+    expect(res.logs.some(log => log.action === 'close_linked_tasks' && log.workstreamId === riskyWs.id)).toBe(true);
+
+    // 场景 3：closeLinkedTasks 未勾选（false）时仅完结事项，不触碰关联未完成便签
+    const keepTask: AssistantTask = {
+      id: 'atask_keep_open',
+      title: '仍需后台跑完的压测',
+      notes: '',
+      doneWhen: [],
+      state: 'running',
+      round: 1,
+      plan: false,
+      createdAt: '2026-12-24T04:00:00.000Z',
+      updatedAt: '2026-12-24T04:05:00.000Z'
+    };
+    tasks.push(keepTask);
+    const keepWs = hub.store.createWorkstream({ title: '独立收尾事项', ball: 'ready_to_close' });
+    hub.store.addLink({ workstreamId: keepWs.id, entityKind: 'task', entityId: keepTask.id, role: 'primary', linkedBy: 'steward' });
+
+    closeAssistantTask.mockClear();
+    const keepRes = await hub.steward.closeWorkstream(keepWs.id, { closeLinkedTasks: false });
+    expect(keepRes.closed).toEqual({ workstreamId: keepWs.id, closedTaskIds: [] });
+    expect(closeAssistantTask).not.toHaveBeenCalled();
+    expect(keepTask.state).toBe('running');
+  });
 });

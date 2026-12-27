@@ -12,6 +12,8 @@ import { useAssistantState, useCompanion, useCompanionNav } from './useCompanion
 import { useCompanionStore, type DrawerScope } from './companion-store';
 import { HoverTooltip } from '../HoverTooltip';
 import { sessionLabel } from '../session-groups';
+import { buildTaskWorkstreamIndex, type LinkedWorkstreamSummary } from '../copilot-hub/ia-model';
+import { workstreamsQueryKey } from '../copilot-hub/useWorkstreams';
 import { bi, useBi } from '../i18n';
 
 const FILTERS: Array<{ key: NoteFilter; label: string; count(counts: NoteCounts): number; hot?(counts: NoteCounts): boolean }> = [
@@ -107,7 +109,8 @@ function DrawerBody({
   onToggle,
   highlight,
   now,
-  ownerTitleBySessionId
+  ownerTitleBySessionId,
+  workstreamByTaskId
 }: {
   scope: DrawerScope;
   tasks: AssistantTask[];
@@ -117,6 +120,7 @@ function DrawerBody({
   highlight?: { taskId: string; nonce: number };
   now: number;
   ownerTitleBySessionId: ReadonlyMap<string, string>;
+  workstreamByTaskId: ReadonlyMap<string, LinkedWorkstreamSummary>;
 }) {
   const L = useBi();
   const info = useCompanion();
@@ -182,6 +186,7 @@ function DrawerBody({
               kittenName={info.name}
               ownerLabel={task.ownerSessionId ? ownerTitleBySessionId.get(task.ownerSessionId) : undefined}
               showOwnerBadge={scope.kind === 'all'}
+              linkedWorkstream={workstreamByTaskId.get(task.id)}
               agent={agents?.find(agent => agent.id === task.agentId)}
               now={now}
               onToggle={onToggle}
@@ -212,6 +217,11 @@ export function StickyDrawer() {
   const nav = useCompanionNav();
   const sessions = useQuery({ queryKey: ['sessions'], queryFn: api.sessions, staleTime: 10_000, enabled: open }).data;
   const agents = useQuery({ queryKey: ['agents'], queryFn: () => api.agents(), staleTime: 60_000, enabled: open }).data;
+  const workstreamsSnap = useQuery({ queryKey: workstreamsQueryKey, queryFn: api.workstreams, staleTime: 15_000, retry: false, enabled: open }).data;
+  const workstreamByTaskId = useMemo(
+    () => buildTaskWorkstreamIndex(workstreamsSnap?.workstreams),
+    [workstreamsSnap?.workstreams]
+  );
   const [expandedId, setExpandedId] = useState<string>();
   const [now, setNow] = useState(() => Date.now());
   const [dragging, setDragging] = useState(false);
@@ -335,18 +345,24 @@ export function StickyDrawer() {
           </span>
         )}
         <div className="min-w-0 flex-1">
-          <h2 className="truncate text-[15px] font-semibold tracking-[-.01em] text-zinc-900">{drawerTitle}</h2>
+          <div className="flex min-w-0 items-center gap-1.5">
+            <h2 className="truncate text-[15px] font-semibold tracking-[-.01em] text-zinc-900">{drawerTitle}</h2>
+            <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-[10px] font-medium text-zinc-500">
+              {L("单次派发", "Delegated")}
+            </span>
+          </div>
           <p className="truncate text-[12px] text-zinc-500">{summary}</p>
         </div>
-        <HoverTooltip content={L("打开任务看板视图", "Open Kanban board view")} side="bottom" align="end">
+        <HoverTooltip content={L("在全屏实时看板中查看全部便签与会话", "Open all notes & sessions in Live Board")} side="bottom" align="end">
           <button
             type="button"
-            onClick={() => { close(); nav.openBoard(); }}
-            aria-label={L("打开看板", "Open board")}
+            data-testid="sticky-drawer-open-board"
+            onClick={() => { close(); nav.openBoard(undefined, { view: 'lanes' }); }}
+            aria-label={L("打开实时看板", "Open Live Board")}
             className="inline-flex h-7 shrink-0 items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2 text-[11.5px] font-medium text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900"
           >
             <Columns3 size={12}/>
-            <span>{L("看板", "Board")}</span>
+            <span>{L("实时看板", "Live Board")}</span>
             <ArrowUpRight size={11} className="text-zinc-400"/>
           </button>
         </HoverTooltip>
@@ -414,7 +430,7 @@ export function StickyDrawer() {
           return <button key={item.key} type="button" data-filter={item.key} aria-pressed={filter === item.key} data-hot={item.hot?.(counts) ? '' : undefined} onClick={() => { useCompanionStore.getState().setFilter(item.key); setExpandedId(undefined); }} className="ui-filter-chip">{item.label}{count > 0 && <span className="ui-filter-count">{count}</span>}</button>;
         })}
       </div>}
-      <DrawerBody key={`${nonce}-${scope.kind}-${scope.kind === 'session' ? scope.sessionId : ''}`} scope={scope} tasks={scopedTasks} filter={filter} expandedId={expandedId} onToggle={toggleNote} highlight={highlight} now={now} ownerTitleBySessionId={ownerTitleBySessionId}/>
+      <DrawerBody key={`${nonce}-${scope.kind}-${scope.kind === 'session' ? scope.sessionId : ''}`} scope={scope} tasks={scopedTasks} filter={filter} expandedId={expandedId} onToggle={toggleNote} highlight={highlight} now={now} ownerTitleBySessionId={ownerTitleBySessionId} workstreamByTaskId={workstreamByTaskId}/>
       {isMainScope && info.adopted && <div className="ui-drawer-foot">
         <HoverTooltip content={L("配置小猫督办、验收与交接设置", "Configure companion supervision, review & handover settings")} side="top" align="start">
           <button type="button" onClick={() => { close(); nav.openSettings(); }} aria-label={L("督办设置", "Companion Settings")} className="inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-[12.5px] text-zinc-500 transition-colors hover:bg-zinc-200/60 hover:text-zinc-900"><Settings2 size={14}/>{L("督办设置", "Companion Settings")}</button>

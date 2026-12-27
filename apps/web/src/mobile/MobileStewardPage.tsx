@@ -543,7 +543,7 @@ export const MobileStewardPage = memo(function MobileStewardPage({
           className="inline-flex h-11 items-center gap-0.5 rounded-xl px-2 text-[15.5px] font-medium text-zinc-900 active:bg-zinc-100"
         >
           <ChevronLeft size={22}/>
-          <span>{L('事项', 'Work')}</span>
+          <span>{L('工作台', 'Work')}</span>
         </button>
         <span className="pointer-events-none absolute inset-x-24 truncate text-center text-[15.5px] font-semibold text-zinc-900">
           {L('看板管家', 'Board Steward')}

@@ -125,6 +125,8 @@ import { withViewTransition } from './companion/effects';
 import { BrandLogo } from './BrandLogo';
 import { BoardViewTabs } from './copilot-hub/BoardViewTabs';
 import { useHubStore } from './copilot-hub/hub-store';
+import { resolveWorkspaceDefaultView } from './copilot-hub/ia-model';
+import { workstreamsQueryKey } from './copilot-hub/useWorkstreams';
 import { upsertSessionSnapshot } from './new-session-handoff';
 import {
   filterProjectBoardSessions,
@@ -510,10 +512,28 @@ export default function App() {
   /** 当前打开的项目总结看板定位（含所属节点，支持本机与远端项目）。 */
   const [activeProjectBoard, setActiveProjectBoard] = useState<{ key: string; cwd: string; nodeId?: string; nodeName?: string } | undefined>(undefined);
   const boardView = useHubStore(state => state.boardView);
+  const boardViewExplicit = useHubStore(state => state.boardViewExplicit);
   const [boardRoute, setBoardRoute] = useState<{ active: boolean; boardId?: string }>(() => {
     const parsed = parseBoardRoute(window.location.pathname);
     return parsed ? { active: true, ...(parsed.boardId ? { boardId: parsed.boardId } : {}) } : { active: false };
   });
+  // 仅当进入工作台且用户尚未显式固定视图时，探测管家状态与事项数量决定默认落点（未开管家且无事项默认停在「实时看板」零空屏）。
+  const workspaceProbe = useQuery({
+    queryKey: workstreamsQueryKey,
+    queryFn: api.workstreams,
+    enabled: !webDenied && boardRoute.active && !boardViewExplicit && !boardRoute.boardId,
+    staleTime: 10_000,
+    retry: false
+  });
+  const probedStewardEnabled = workspaceProbe.data?.steward.enabled;
+  const probedWorkstreamCount = workspaceProbe.data?.workstreams.length;
+  useEffect(() => {
+    if (!boardRoute.active || boardViewExplicit || boardRoute.boardId) return;
+    if (probedStewardEnabled === undefined || probedWorkstreamCount === undefined) return;
+    useHubStore.getState().applyAutoBoardView(
+      resolveWorkspaceDefaultView({ stewardEnabled: probedStewardEnabled, workstreamCount: probedWorkstreamCount })
+    );
+  }, [boardRoute.active, boardRoute.boardId, boardViewExplicit, probedStewardEnabled, probedWorkstreamCount]);
   const shellMode = useShellMode();
   const [mobileTabRoute, setMobileTabRoute] = useState<'inbox' | 'sessions' | null>(() => {
     const parsed = parseAppRoute(window.location.pathname);
@@ -1003,8 +1023,16 @@ export default function App() {
     setHome(); setSidebarCollapsed(false); setSidebarOpen(false); setPaneMenuAnchor(undefined);
     requestAnimationFrame(() => draftTextareaRef.current?.focus());
   });
-  const openBoard = useMemoizedFn((boardId?: string) => {
+  const openBoard = useMemoizedFn((boardId?: string, options?: { view?: 'workstreams' | 'lanes'; focusWorkstreamId?: string }) => {
     useCompanionStore.getState().closeDrawer();
+    if (options?.focusWorkstreamId) {
+      useHubStore.getState().requestWorkstreamFocus(options.focusWorkstreamId);
+      useHubStore.getState().setBoardView('workstreams');
+    } else if (options?.view) {
+      useHubStore.getState().setBoardView(options.view);
+    } else if (boardId) {
+      useHubStore.getState().setBoardView('lanes');
+    }
     historyActionRef.current = 'push';
     setBoardRoute(cur => ({ active: true, ...(boardId ? { boardId } : cur.boardId ? { boardId: cur.boardId } : {}) }));
     setActiveProjectBoard(undefined);
@@ -2348,11 +2376,13 @@ export default function App() {
       </div>
       <div className="flex min-w-0 flex-col gap-1 px-2.5">
         <button onClick={startNewConversation} aria-label={L('新建对话', 'New Chat')} className="ui-press flex h-9 w-full min-w-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 text-[14px] font-medium text-zinc-700 hover:bg-zinc-100 active:bg-zinc-200/60"><Plus size={16} className="shrink-0"/><span className="truncate">{L('新建对话', 'New Chat')}</span></button>
+        <HoverTooltip content={L('工作台：事项总览与实时看板（⌘⇧B）', 'Workspace: Workstreams & Live Board (⌘⇧B)')} side="right">
         <button
           type="button"
+          data-testid="sidebar-workspace-btn"
           onClick={() => openBoard()}
           aria-current={boardRoute.active ? 'page' : undefined}
-          aria-label={L('任务看板（⌘⇧B）', 'Task Board (⌘⇧B)')}
+          aria-label={L('工作台（⌘⇧B）', 'Workspace (⌘⇧B)')}
           className={`ui-press flex h-9 w-full min-w-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 text-[14px] font-medium ${
             boardRoute.active
               ? 'bg-accent text-accent-fg shadow-sm'
@@ -2360,7 +2390,7 @@ export default function App() {
           }`}
         >
           <Columns3 size={16} className="shrink-0"/>
-          <span className="truncate">{L('任务看板', 'Board')}</span>
+          <span className="truncate">{L('工作台', 'Workspace')}</span>
           {boardRunningCount > 0 && (
             <span className={`ml-1 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-[10.5px] font-semibold tabular-nums ${boardRoute.active ? 'bg-blue-500 text-white' : 'bg-blue-100 text-blue-700'}`}>
               {boardRunningCount}
@@ -2370,6 +2400,7 @@ export default function App() {
             ⌘⇧B
           </span>
         </button>
+        </HoverTooltip>
         <div className="flex min-w-0 items-center gap-1.5">
           <button type="button" onClick={openSearch} aria-label={L('搜索会话（⌘K）', 'Search Sessions (⌘K)')} className="ui-press flex h-9 min-w-0 flex-1 items-center gap-2 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-2.5 text-[13px] text-zinc-500 hover:border-zinc-300 hover:text-zinc-700"><Search size={14} className="shrink-0"/><span className="truncate">{L('搜索会话', 'Search')}</span><span className="ml-auto shrink-0 rounded border border-zinc-200 bg-zinc-50 px-1 py-0.5 font-sans text-[12px] leading-none text-zinc-400">⌘K</span></button>
           <SessionFilterSelect compact value={sessionFilter} bots={larkConfig.data?.bots ?? []} agents={agents.data ?? []} onChange={setSessionFilter}/>
@@ -2643,7 +2674,7 @@ export default function App() {
                       <div
                         role="separator"
                         aria-orientation="horizontal"
-                        aria-label={L('调整新建会话与主会话任务高度比例（双击重置）', 'Resize Conversations and Main Tasks split (double-click to reset)')}
+                        aria-label={L('调整新建会话与便签会话高度比例（双击重置）', 'Resize Conversations and Note Sessions split (double-click to reset)')}
                         aria-valuemin={22}
                         aria-valuemax={78}
                         aria-valuenow={Math.round(timeSplitRatio * 100)}
@@ -2709,21 +2740,21 @@ export default function App() {
                               className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 text-left text-[12px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100/70 hover:text-zinc-900"
                             >
                               <ChevronRight size={12} className={`shrink-0 text-zinc-400 transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${collapsed ? '' : 'rotate-90'}`}/>
-                              <KittenGlyph size={12} label={L('主会话任务', 'Main Tasks')} className="shrink-0 text-amber-600"/>
-                              <span className="min-w-0 flex-1 truncate">{L('主会话任务', 'Main Tasks')}</span>
+                              <KittenGlyph size={12} label={L('便签会话', 'Note Sessions')} className="shrink-0 text-amber-600"/>
+                              <span className="min-w-0 flex-1 truncate">{L('便签会话', 'Note Sessions')}</span>
                               {mainTasksBusyCount > 0 && <span className="ui-status-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"/>}
                               {collapsed && <SectionHeaderUnreadDot sessions={timeViewSections.mainTasks} enabled={localNotifyPrefs.sidebarUnreadDot}/>}
                               <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-[11px] tabular-nums text-zinc-500">{timeViewSections.mainTasks.length}</span>
                             </button>
                             {showFocusBtn && (
                               <HoverTooltip
-                                content={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看主会话任务', 'Focus Main Tasks')}
+                                content={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看便签会话', 'Focus Note Sessions')}
                                 side="top"
                               >
                                 <button
                                   type="button"
                                   data-testid="sidebar-section-mainTasks-focus"
-                                  aria-label={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看主会话任务', 'Focus Main Tasks')}
+                                  aria-label={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看便签会话', 'Focus Note Sessions')}
                                   aria-pressed={focusMeta.isFocusedSolo}
                                   onClick={() => focusSidebarSection('mainTasks')}
                                   className={`ui-press grid h-6 w-6 shrink-0 place-items-center rounded-md transition-colors ${focusMeta.isFocusedSolo ? 'bg-zinc-200/80 text-zinc-900' : 'text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700'}`}
@@ -2857,7 +2888,7 @@ export default function App() {
       <div data-testid="collapsed-sidebar-strip" className={`hidden h-full w-full flex-col items-center gap-1 py-3 ${sidebarCollapsed ? 'md:flex' : ''}`}>
         <HoverTooltip content={L('展开会话列表', 'Expand sidebar')} side="right"><button type="button" onClick={() => setSidebarCollapsed(false)} aria-label={L('展开会话列表', 'Expand sidebar')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-600 hover:bg-white hover:text-zinc-900"><PanelLeftOpen size={16}/></button></HoverTooltip>
         <HoverTooltip content={L('新建对话', 'New Chat')} side="right"><button type="button" onClick={startNewConversation} aria-label={L('新建对话', 'New Chat')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-600 hover:bg-white hover:text-zinc-900"><Plus size={16}/></button></HoverTooltip>
-        <HoverTooltip content={L('任务看板（⌘⇧B）', 'Task Board (⌘⇧B)')} side="right"><button type="button" onClick={() => openBoard()} aria-label={L('任务看板', 'Task Board')} aria-current={boardRoute.active ? 'page' : undefined} className={`ui-press grid h-8 w-8 place-items-center rounded-lg transition-colors ${boardRoute.active ? 'bg-zinc-900 text-white' : 'text-zinc-600 hover:bg-white hover:text-zinc-900'}`}><Columns3 size={16}/></button></HoverTooltip>
+        <HoverTooltip content={L('工作台：事项总览与实时看板（⌘⇧B）', 'Workspace: Workstreams & Live Board (⌘⇧B)')} side="right"><button type="button" onClick={() => openBoard()} aria-label={L('工作台', 'Workspace')} aria-current={boardRoute.active ? 'page' : undefined} className={`ui-press grid h-8 w-8 place-items-center rounded-lg transition-colors ${boardRoute.active ? 'bg-zinc-900 text-white' : 'text-zinc-600 hover:bg-white hover:text-zinc-900'}`}><Columns3 size={16}/></button></HoverTooltip>
         <HoverTooltip content={L('搜索会话（⌘K）', 'Search Sessions (⌘K)')} side="right"><button type="button" onClick={openSearch} aria-label={L('搜索会话', 'Search Sessions')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-600 hover:bg-white hover:text-zinc-900"><Search size={16}/></button></HoverTooltip>
         <CompanionStripButton/>
 
@@ -2880,7 +2911,7 @@ export default function App() {
             scope={boardView === 'workstreams' ? 'workstreams' : 'board'}
             resetKey={`${boardView}:${boardRoute.boardId ?? ''}`}
           >
-            <Suspense fallback={<div className="grid h-full w-full place-items-center text-[12px] text-zinc-400">{L('正在加载看板工作台…', 'Loading board workspace…')}</div>}>
+            <Suspense fallback={<div className="grid h-full w-full place-items-center text-[12px] text-zinc-400">{L('正在加载工作台…', 'Loading workspace…')}</div>}>
             {boardView === 'workstreams' ? (
               <WorkstreamsView
                 onOpenSidebar={() => setSidebarOpen(true)}
