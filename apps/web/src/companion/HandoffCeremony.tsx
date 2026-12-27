@@ -202,7 +202,7 @@ function CeremonyDialog({ initialId, onSkipTurn }: { initialId?: string; onSkipT
   const busy = start.isPending || isCeremonyRunning(handoff?.state);
 
   return <div className="ui-overlay fixed inset-0 z-[70] grid place-items-center bg-scrim/35 p-2 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) close(); }}>
-    <div ref={panelRef} role="dialog" aria-modal="true" aria-label={L("交接仪式", "Handover Ceremony")} data-phase={phase} className="ui-dialog flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-[16px] border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.24)]">
+    <div ref={panelRef} role="dialog" aria-modal="true" aria-label={L("交接仪式", "Handover Ceremony")} data-phase={phase} className="ui-dialog flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.24)]">
       <div className="flex h-12 shrink-0 items-center gap-2 border-b border-zinc-100 px-4">
         <PawPrint size={16} className="text-zinc-700"/>
         <h2 className="text-[15px] font-semibold text-zinc-900">{ceremonyPhaseTitle[phase]}</h2>

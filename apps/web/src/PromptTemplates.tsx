@@ -210,7 +210,7 @@ function TemplateDialog({ state, onClose, onApply, onFork, onSave, onDelete }: {
       aria-modal="true"
       aria-label={title}
       data-testid="prompt-template-dialog"
-      className="ui-dialog flex max-h-[88dvh] w-full max-w-xl flex-col overflow-hidden rounded-[14px] border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.2)]"
+      className="ui-dialog flex max-h-[88dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.2)]"
     >
       <div className="flex shrink-0 items-center gap-3 border-b border-zinc-100 px-4 py-2.5">
         <div className="min-w-0 flex-1">

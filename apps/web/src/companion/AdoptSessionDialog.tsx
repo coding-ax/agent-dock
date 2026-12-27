@@ -91,7 +91,7 @@ export function AdoptSessionDialog({
         aria-modal="true"
         aria-labelledby="adopt-session-dialog-title"
         data-testid="adopt-session-dialog"
-        className="ui-dialog flex max-h-[90dvh] w-full max-w-[460px] flex-col overflow-hidden rounded-[16px] border border-zinc-200 bg-white shadow-[0_28px_90px_rgba(24,24,27,.24)]"
+        className="ui-dialog flex max-h-[90dvh] w-full max-w-[460px] flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_28px_90px_rgba(24,24,27,.24)]"
       >
         {/* Header */}
         <div className="flex items-start gap-3 border-b border-zinc-100 px-4 pb-3.5 pt-4 sm:px-5">

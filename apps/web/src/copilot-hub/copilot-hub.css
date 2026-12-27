@@ -150,7 +150,6 @@ html[data-theme="dark"] .ui-ws-pill-active .ui-ws-pill-dot-attn { background: #b
   content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 1px; background: rgb(var(--zinc-200));
 }
 .ui-steward-ring { background: rgb(var(--bg)); box-shadow: inset 0 0 0 1.5px rgb(var(--zinc-400)); }
-html[data-theme="dark"] .ui-steward-ring { background: rgb(28 28 28); }
 
 /* 顶部居中的墨色提示条 */
 .ui-hub-toast {
@@ -158,7 +157,7 @@ html[data-theme="dark"] .ui-steward-ring { background: rgb(28 28 28); }
   box-shadow: 0 10px 30px -10px rgb(0 0 0 / .45);
 }
 html[data-theme="dark"] .ui-hub-toast { box-shadow: 0 0 0 1px rgb(255 255 255 / .08), 0 10px 30px -10px rgb(0 0 0 / .7); }
-.ui-hub-toast-error { background: #b91c1c; color: #fff; }
+.ui-hub-toast-error { background: rgb(var(--danger)); color: #fff; }
 
 /* 时间线里被定位的原卡片：一次柔和描边脉冲（outline 不受卡片自身 overflow-hidden 裁剪，也不触发重排） */
 .ui-locate-flash { outline: 2px solid transparent; outline-offset: 4px; }
@@ -269,7 +268,10 @@ html[data-hub-panel="open"] .ui-edge { opacity: 0; pointer-events: none; visibil
   .ui-quote-row-in, .ui-hub-row-in { animation: ui-hub-rise 260ms cubic-bezier(.16, 1, .3, 1) backwards; }
   .ui-quote-row-flash { animation: ui-hub-blink 900ms cubic-bezier(.2, 0, 0, 1); }
   .ui-block-quote-btn { animation: ui-hub-fade-x 120ms cubic-bezier(.2, 0, 0, 1) backwards; }
-  .ui-hub-toast { animation: ui-hub-drop 260ms cubic-bezier(.22, 1.22, .36, 1) backwards; }
+  .ui-hub-toast { animation: ui-hub-drop 220ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) backwards; }
+  .ui-hub-toast[data-leaving="true"] { animation: ui-hub-drop-out 160ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) forwards; }
+  .ui-mobile-toast { animation: ui-mobile-toast-in 200ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) backwards; }
+  .ui-mobile-toast[data-leaving="true"] { animation: ui-mobile-toast-out 160ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) forwards; }
   .ui-ws-dot-ai::after { animation: ui-hub-ripple 2.4s cubic-bezier(.2, 0, 0, 1) infinite; }
   .ui-hub-breathe { animation: ui-hub-breathe 1s ease-in-out infinite; }
   .ui-locate-flash { animation: ui-hub-locate 1400ms cubic-bezier(.2, 0, 0, 1); }
@@ -298,6 +300,9 @@ html[data-hub-panel="open"] .ui-edge { opacity: 0; pointer-events: none; visibil
 @keyframes ui-hub-sheet-in { from { transform: translateY(100%); } to { transform: none; } }
 @keyframes ui-hub-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @keyframes ui-hub-drop { from { opacity: 0; transform: translate(-50%, -8px); } to { opacity: 1; transform: translate(-50%, 0); } }
+@keyframes ui-hub-drop-out { from { opacity: 1; transform: translate(-50%, 0); } to { opacity: 0; transform: translate(-50%, -8px); } }
+@keyframes ui-mobile-toast-in { from { opacity: 0; transform: translateY(-8px) scale(.98); } to { opacity: 1; transform: none; } }
+@keyframes ui-mobile-toast-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(-8px) scale(.98); } }
 @keyframes ui-hub-pop { from { opacity: 0; transform: scale(.6); } to { opacity: 1; transform: none; } }
 @keyframes ui-hub-blink { 0%, 30% { opacity: .35; } 100% { opacity: 1; } }
 @keyframes ui-hub-fade-x { from { opacity: 0; transform: translateX(3px); } to { opacity: 1; transform: none; } }

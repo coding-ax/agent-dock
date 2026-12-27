@@ -154,7 +154,7 @@ export function TraceExportDialog({
         aria-modal="true"
         aria-labelledby="trace-export-dialog-title"
         data-testid="trace-export-dialog"
-        className="ui-dialog flex max-h-[90dvh] w-full max-w-[520px] flex-col overflow-hidden rounded-[16px] border border-zinc-200 bg-white shadow-[0_24px_72px_rgba(24,24,27,.22)] outline-none"
+        className="ui-dialog flex max-h-[90dvh] w-full max-w-[520px] flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_72px_rgba(24,24,27,.22)] outline-none"
       >
         {/* Header */}
         <div className="flex shrink-0 items-start justify-between gap-3 border-b border-zinc-100 px-4 pb-3 pt-3.5 sm:px-5">

@@ -85,7 +85,7 @@ export function ShareAppDialog({ onClose }: { onClose(): void }) {
     : undefined;
 
   return <div className="ui-overlay fixed inset-0 z-50 grid place-items-center bg-scrim/35 p-4" onMouseDown={event => { if (event.currentTarget === event.target && !restarting) onClose(); }}>
-    <div role="dialog" aria-modal="true" aria-label={L("在手机上打开", "Open on Mobile")} className="ui-dialog flex max-h-[88dvh] w-full max-w-[460px] flex-col overflow-hidden rounded-[14px] border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.22)]">
+    <div role="dialog" aria-modal="true" aria-label={L("在手机上打开", "Open on Mobile")} className="ui-dialog flex max-h-[88dvh] w-full max-w-[460px] flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.22)]">
       <div className="flex items-center border-b border-zinc-100 px-4 py-3">
         <div className="min-w-0">
           <h2 className="text-[16px] font-semibold text-zinc-900">{L("在手机上打开", "Open on Mobile")}</h2>

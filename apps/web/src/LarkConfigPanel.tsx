@@ -1412,7 +1412,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
     <div
       className={embedded
         ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
-        : 'ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white shadow-[0_20px_64px_rgba(24,24,27,.18)] sm:h-auto sm:max-h-[calc(100dvh-2rem)] sm:max-w-[680px] sm:rounded-[14px] sm:border'}
+        : 'ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white shadow-[0_20px_64px_rgba(24,24,27,.18)] sm:h-auto sm:max-h-[calc(100dvh-2rem)] sm:max-w-[680px] sm:rounded-2xl sm:border'}
     >
       {!embedded && (
         <div className="grid grid-cols-[minmax(0,1fr)_auto] items-center gap-y-2 border-b border-zinc-100 px-3.5 py-2.5 sm:px-4 sm:py-3">

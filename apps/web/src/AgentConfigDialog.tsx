@@ -969,7 +969,7 @@ export function AgentConfigDialog({ onClose, initialTab = 'llm' }: { onClose(): 
   useModalFocusTrap({ panel: panelRef, initial: panelRef, dismissible: true, onDismiss: () => requestClose() });
 
   return <div className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-scrim/30 p-0 sm:p-4">
-    <div ref={panelRef} role="dialog" aria-modal="true" aria-label={L("Agent 设置", "Agent Settings")} className="ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.2)] sm:h-[86dvh] sm:max-w-4xl sm:rounded-[14px] sm:border">
+    <div ref={panelRef} role="dialog" aria-modal="true" aria-label={L("Agent 设置", "Agent Settings")} className="ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.2)] sm:h-[86dvh] sm:max-w-4xl sm:rounded-2xl sm:border">
       <div className="flex shrink-0 flex-col gap-2 border-b border-zinc-100 px-3.5 py-2.5 md:min-h-12 md:flex-row md:items-center md:px-4 md:py-2">
         <div className="flex items-center justify-between gap-2 md:contents">
           <div className="flex items-center gap-2 text-[16px] font-semibold text-zinc-900"><Bot size={16}/>{L("Agent 设置", "Agent Settings")}</div>

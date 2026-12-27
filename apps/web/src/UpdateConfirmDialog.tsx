@@ -386,7 +386,7 @@ function QuickUpdateConfirmPanel({
         aria-describedby="quick-update-dialog-desc"
         data-testid="quick-update-confirm-dialog"
         data-desktop-phase={desktopPhase ?? ''}
-        className="ui-dialog w-full max-w-[420px] overflow-hidden rounded-[16px] border border-zinc-200 bg-white text-zinc-900 shadow-[0_28px_90px_rgba(24,24,27,.24)]"
+        className="ui-dialog w-full max-w-[420px] overflow-hidden rounded-2xl border border-zinc-200 bg-white text-zinc-900 shadow-[0_28px_90px_rgba(24,24,27,.24)]"
       >
         <div className="space-y-3.5 px-5 pb-4 pt-5">
           <div className="flex items-start gap-3">

@@ -6104,8 +6104,6 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       </div>
     </section>
 
-    {syncToast.toast}
-    {hubToast.node}
     <ConfirmDialog open={archiveConfirm} tone="danger" title={L("归档此会话？", "Archive this session?")} description={session.sshHost ? L(`归档将立即终止远端主机「${session.sshHost}」上的会话进程，会话变为只读且无法恢复。仅关闭或重启本地 AgentDock 不会中断远端任务。`, `Archiving will terminate the remote process on "${session.sshHost}" and make this session read-only. Simply closing or restarting local AgentDock keeps remote tasks running.`) : L("归档后会话将变为只读且无法恢复。历史消息和执行记录会保留在归档列表中。", "Archived sessions become read-only and cannot be unarchived. History remains in the Archive list.")} confirmLabel={L("确认归档", "Archive")} busy={archive.isPending} error={archive.error?.message} onCancel={() => { if (!archive.isPending) setArchiveConfirm(false); }} onConfirm={() => archive.mutate()}/>
     <ConfirmDialog open={mainArchiveBlocked} tone="warning" title={L("主会话不能直接归档", "Main Session Cannot Be Archived Directly")} description={L("主会话还在岗，归档后会停掉对话，也不能再发起交接。请先「退休并交接」：交接完成后旧主会话会自动归档，新主会话会收到完整交接包。如果只是想暂时停下，可以在设置里「让它休息」。", "The main session is active. Please use \"Retire & Hand Over\" first so the previous main session archives automatically once the new one receives the full handover package. To pause temporarily, use \"Put to rest\" in Settings.")}
       confirmLabel={L("去交接 / 退休", "Retire / Hand Over")}

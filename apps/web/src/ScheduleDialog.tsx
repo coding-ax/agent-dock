@@ -1758,7 +1758,7 @@ export function ScheduleDialog({
       aria-label={embedded ? undefined : L('定时任务', 'Schedules')}
       className={embedded
         ? 'flex min-h-0 flex-1 flex-col overflow-hidden'
-        : 'ui-dialog flex h-[100dvh] w-full max-w-4xl flex-col overflow-hidden rounded-none border-0 bg-white shadow-[0_24px_80px_rgba(24,24,27,.2)] sm:h-[min(780px,88dvh)] sm:rounded-[14px] sm:border sm:border-zinc-200'}
+        : 'ui-dialog flex h-[100dvh] w-full max-w-4xl flex-col overflow-hidden rounded-none border-0 bg-white shadow-[0_24px_80px_rgba(24,24,27,.2)] sm:h-[min(780px,88dvh)] sm:rounded-2xl sm:border sm:border-zinc-200'}
     >
       {showTopChrome && (
         <div className="flex min-h-12 shrink-0 items-center gap-2 border-b border-zinc-100 px-3.5 py-1.5 sm:h-12 sm:px-5 sm:py-0">

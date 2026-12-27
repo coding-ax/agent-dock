@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import App from './App';
 import { AntdScope } from './AntdScope';
+import { GlobalToastViewport } from './Toast';
 import { I18nProvider } from './i18n';
 import { WebAccessDeniedError } from './api';
 import { initPwaInstall, registerPwaServiceWorker } from './pwa-install';
@@ -83,6 +84,7 @@ if (!rootEl) {
             <I18nProvider>
               <AntdScope>
                 <App/>
+                <GlobalToastViewport/>
               </AntdScope>
             </I18nProvider>
           </QueryClientProvider>

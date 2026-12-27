@@ -1684,7 +1684,7 @@ export function LarkRegexTriggerDialog({
         aria-label={embedded ? undefined : L("飞书群消息自动触发", "Lark Group Auto-Triggers")}
         className={embedded
           ? 'flex min-h-0 flex-1 flex-col overflow-hidden bg-white'
-          : 'ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white shadow-[0_24px_72px_rgba(12,13,16,.2)] sm:h-[min(880px,calc(100dvh-2rem))] sm:max-w-[1320px] sm:rounded-[16px] sm:border'}
+          : 'ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white shadow-[0_24px_72px_rgba(12,13,16,.2)] sm:h-[min(880px,calc(100dvh-2rem))] sm:max-w-[1320px] sm:rounded-2xl sm:border'}
       >
         {/* 顶层模式切换条：经典正则唤起（核心默认首屏） vs 智能值守向导 */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-200/75 bg-zinc-50/55 px-4 py-2 sm:px-6">

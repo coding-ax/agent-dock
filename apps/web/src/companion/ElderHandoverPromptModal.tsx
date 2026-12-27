@@ -96,7 +96,7 @@ export function ElderHandoverPromptModal({
         aria-modal="true"
         aria-label={L('老年阶段交接提醒', 'Elder Stage Handover Reminder')}
         data-testid="elder-handover-prompt-modal"
-        className="ui-dialog flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-[16px] border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.24)]"
+        className="ui-dialog flex max-h-[90dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.24)]"
       >
         <div className="flex h-12 shrink-0 items-center gap-2 border-b border-zinc-100 px-4">
           <PawPrint size={16} className="shrink-0 text-orange-600" />

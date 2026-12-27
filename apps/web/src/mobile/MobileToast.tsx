@@ -1,4 +1,4 @@
-import { memo } from 'react';
+import { memo, useEffect, useRef, useState } from 'react';
 import { useBi } from '../i18n';
 
 export interface MobileToastState {
@@ -8,7 +8,9 @@ export interface MobileToastState {
   undo?: () => void;
 }
 
-/** Top-floating undoable toast (`z-[90]`), matching Opus's minimal monochrome capsule. */
+const EXIT_MS = 160;
+
+/** Top-floating undoable toast (`z-[90]`) with paired enter/exit transition. */
 export const MobileToast = memo(function MobileToast({
   toast,
   onDismiss
@@ -17,27 +19,55 @@ export const MobileToast = memo(function MobileToast({
   onDismiss(): void;
 }) {
   const L = useBi();
-  if (!toast) return null;
-  const isError = toast.tone === 'error';
+  const [rendered, setRendered] = useState<MobileToastState | null>(toast);
+  const [leaving, setLeaving] = useState(false);
+  const timerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    if (timerRef.current) {
+      clearTimeout(timerRef.current);
+      timerRef.current = undefined;
+    }
+    if (toast) {
+      setRendered(toast);
+      setLeaving(false);
+      return;
+    }
+    if (!rendered) return;
+    setLeaving(true);
+    timerRef.current = setTimeout(() => {
+      setRendered(null);
+      setLeaving(false);
+      timerRef.current = undefined;
+    }, EXIT_MS);
+  }, [toast]);
+
+  useEffect(() => () => {
+    if (timerRef.current) clearTimeout(timerRef.current);
+  }, []);
+
+  if (!rendered) return null;
+  const isError = rendered.tone === 'error';
   return (
     <div
       role={isError ? 'alert' : 'status'}
       aria-live={isError ? 'assertive' : 'polite'}
       data-testid="mobile-toast"
-      data-tone={toast.tone ?? 'info'}
-      className="pointer-events-none absolute inset-x-4 z-[90] flex justify-center"
+      data-tone={rendered.tone ?? 'info'}
+      data-leaving={leaving ? 'true' : undefined}
+      className="ui-mobile-toast pointer-events-none absolute inset-x-4 z-[90] flex justify-center"
       style={{ top: 'calc(var(--m-sat) + 52px)' }}
     >
       <div className={`pointer-events-auto flex max-w-full items-center gap-2.5 rounded-2xl px-3.5 py-2.5 text-[13.5px] font-medium shadow-[0_8px_24px_rgba(0,0,0,0.2)] ${
         isError ? 'ui-hub-toast-error' : 'bg-accent text-accent-fg'
       }`}>
-        <span className="truncate">{toast.text}</span>
-        {toast.undo && (
+        <span className="truncate">{rendered.text}</span>
+        {rendered.undo && (
           <button
             type="button"
             data-testid="mobile-toast-undo"
             onClick={() => {
-              const fn = toast.undo;
+              const fn = rendered.undo;
               onDismiss();
               fn?.();
             }}
