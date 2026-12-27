@@ -97,7 +97,8 @@ describe('New session sending UX: instant loading pill & bilingual copy', () => 
   it('renders instant spinner pill, aria-busy, data-submitting, and locks controls when draft Composer is sending (zh-CN)', () => {
     const html = renderDraftComposer({
       sending: true,
-      sendingLabel: resolveDraftSubmitLabel('creating', false, 'zh-CN')
+      sendingLabel: resolveDraftSubmitLabel('creating', false, 'zh-CN'),
+      initialPanel: 'tools'
     }, 'zh-CN');
 
     expect(html).toContain('data-testid="composer-submit-loading"');
@@ -105,7 +106,9 @@ describe('New session sending UX: instant loading pill & bilingual copy', () => 
     expect(html).toContain('data-submitting=""');
     expect(html).toContain('animate-spin');
     expect(html).toContain('创建中…');
-    // Toolbar controls must be disabled during submission
+    // Toolbar controls (tools, model, engine, system prompt) must ALL be disabled during submission
+    expect(html).toMatch(/data-testid="composer-tools-trigger"[^>]*disabled/);
+    expect(html).toMatch(/data-testid="composer-model-trigger"[^>]*disabled/);
     expect(html).toMatch(/data-testid="composer-engine-trigger"[^>]*disabled/);
     expect(html).toMatch(/data-testid="draft-system-prompt-trigger"[^>]*disabled/);
   });

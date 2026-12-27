@@ -312,7 +312,8 @@ describe('AskUserQuestion frontend rendering', () => {
       askUserQuestionEnabled: true,
       askUserQuestionOverride: null,
       askUserQuestionJustSwitched: true,
-      onToggleAskUserQuestion: () => undefined
+      onToggleAskUserQuestion: () => undefined,
+      initialPanel: 'tools'
     })));
     expect(onHtml).toContain('data-testid="composer-output-plugins-trigger"');
     expect(onHtml).toContain('data-state="on"');
@@ -327,14 +328,15 @@ describe('AskUserQuestion frontend rendering', () => {
       ...baseComposerProps,
       askUserQuestionEnabled: false,
       askUserQuestionOverride: false,
-      onToggleAskUserQuestion: () => undefined
+      onToggleAskUserQuestion: () => undefined,
+      initialPanel: 'tools'
     })));
     expect(offHtml).toContain('data-state="off"');
     expect(offHtml).toContain('data-enabled-count="0"');
     expect(offHtml).toContain('data-override-count="1"');
     expect(offHtml).toContain('交互插件：本会话已启用 0 / 1（含 1 项独立覆写）');
 
-    // DraftComposer 草稿栏默认继承全局开关（支持传入全局 false / true）
+    // DraftComposer 草稿栏默认渲染精简工具按钮（非默认覆写时高亮圆点），完整插件项收纳于 ⚙︎ 输入设置面板
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const draftHtml = renderToStaticMarkup(
       createElement(QueryClientProvider, { client: qc },
@@ -348,11 +350,8 @@ describe('AskUserQuestion frontend rendering', () => {
         )
       )
     );
-    expect(draftHtml).toContain('data-testid="composer-output-plugins-trigger"');
-    // 内置插件 #1 ask-user-question 关闭，内置插件 #2 confirm-action 仍默认开启，#3 rich-blocks 与 #4 gen-ui 默认关闭（1 / 4）
-    expect(draftHtml).toContain('data-state="on"');
-    expect(draftHtml).toContain('data-enabled-count="1"');
-    expect(draftHtml).toContain('交互插件：新会话已启用 1 / 4');
+    expect(draftHtml).toContain('data-testid="composer-tools-trigger"');
+    expect(draftHtml).toContain('data-testid="composer-model-capsule"');
 
     // 草稿偏好覆写与恢复跟随全局
     const overridden = withDraftAskUserQuestionEnabled(EMPTY_DRAFT_COMPOSER_PREFS, false);

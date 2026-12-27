@@ -670,8 +670,10 @@ describe('Web Output Plugins system', () => {
       onEditQueued: () => undefined,
       onModelChange: () => undefined,
       onReasoningEffortChange: () => undefined,
-      onRefreshModels: () => undefined
+      onRefreshModels: () => undefined,
+      initialPanel: 'tools'
     })));
+    expect(html).toContain('data-testid="composer-tools-dot"');
     expect(html).toContain('data-testid="composer-output-plugins-trigger"');
     expect(html).toContain('data-enabled-count="2"');
     expect(html).toContain('data-override-count="1"');
@@ -878,83 +880,79 @@ describe('Web Output Plugins system', () => {
       }
     };
 
-    // 1. Both plugins + engine (draft mode, zh-CN & en-US): left plugin pill & right engine pill in top-bar, absent from bottom-bar
-    const draftBothZh = renderWithLocale('zh-CN', {
+    // 1. Both plugins + engine (draft mode, zh-CN & en-US): default hides composer-top-bar; tools popover exposes plugins + engine rows
+    const draftDefaultZh = renderWithLocale('zh-CN', {
       draft: true,
       engine: 'acpx',
       onEngineChange: () => undefined,
       outputPlugins: samplePlugins,
       onSetOutputPlugin: () => undefined
     });
-    const topBarIdx = draftBothZh.indexOf('data-testid="composer-top-bar"');
-    const pluginsIdx = draftBothZh.indexOf('data-testid="composer-output-plugins-trigger"');
-    const engineIdx = draftBothZh.indexOf('data-testid="composer-engine-trigger"');
-    const editorIdx = draftBothZh.indexOf('class="composer-editor"');
-    const bottomBarIdx = draftBothZh.indexOf('data-testid="composer-bottom-bar"');
-    expect(topBarIdx).toBeGreaterThan(-1);
-    expect(pluginsIdx).toBeGreaterThan(topBarIdx);
-    expect(engineIdx).toBeGreaterThan(pluginsIdx);
-    expect(editorIdx).toBeGreaterThan(engineIdx);
-    expect(bottomBarIdx).toBeGreaterThan(editorIdx);
-    expect(draftBothZh.slice(bottomBarIdx)).not.toContain('composer-output-plugins-trigger');
-    expect(draftBothZh).toContain('data-has-top-bar="true"');
+    expect(draftDefaultZh).not.toContain('data-testid="composer-top-bar"');
+    expect(draftDefaultZh).toContain('data-testid="composer-tools-trigger"');
+    expect(draftDefaultZh).toContain('data-state="customized"');
+
+    const draftBothZh = renderWithLocale('zh-CN', {
+      draft: true,
+      engine: 'acpx',
+      onEngineChange: () => undefined,
+      outputPlugins: samplePlugins,
+      onSetOutputPlugin: () => undefined,
+      initialPanel: 'tools'
+    });
+    expect(draftBothZh).toContain('data-testid="composer-tools-popover"');
+    expect(draftBothZh).toContain('data-testid="composer-output-plugins-trigger"');
     expect(draftBothZh).toContain('data-testid="composer-output-plugins-count"');
-    expect(draftBothZh).toContain('>插件<');
-    expect(draftBothZh).toContain('bg-sky-500');
-    // Both corner pills share the compact h-6 rounded-full capsule geometry
-    expect(draftBothZh.slice(pluginsIdx, engineIdx)).toContain('h-6');
-    expect(draftBothZh.slice(pluginsIdx, engineIdx)).toContain('rounded-full');
-    expect(draftBothZh.slice(engineIdx, editorIdx)).toContain('h-6');
-    expect(draftBothZh.slice(engineIdx, editorIdx)).toContain('rounded-full');
+    expect(draftBothZh).toContain('data-testid="composer-engine-trigger"');
+    expect(draftBothZh).toContain('>交互插件<');
+    expect(draftBothZh).not.toContain('data-has-top-bar="true"');
 
     const draftBothEn = renderWithLocale('en-US', {
       draft: true,
       engine: 'acpx',
       onEngineChange: () => undefined,
       outputPlugins: samplePlugins,
-      onSetOutputPlugin: () => undefined
+      onSetOutputPlugin: () => undefined,
+      initialPanel: 'tools'
     });
     expect(draftBothEn).toContain('>Plugins<');
     expect(/[\u3400-\u9fff]/.test(draftBothEn)).toBe(false);
 
-    // 2. Both plugins + locked engine badge (active session mode)
+    // 2. Active session mode: plugins trigger inside tools popover; no raw engine badge cluttering Composer
     const sessionBoth = renderWithLocale('zh-CN', {
       draft: false,
       engine: 'herder',
       engineTranscriptSource: 'claude-jsonl',
       outputPlugins: samplePlugins,
-      onSetOutputPlugin: () => undefined
+      onSetOutputPlugin: () => undefined,
+      initialPanel: 'tools'
     });
-    expect(sessionBoth.indexOf('data-testid="composer-top-bar"')).toBeLessThan(sessionBoth.indexOf('data-testid="composer-output-plugins-trigger"'));
-    expect(sessionBoth.indexOf('data-testid="composer-output-plugins-trigger"')).toBeLessThan(sessionBoth.indexOf('data-testid="session-engine-badge"'));
-    expect(sessionBoth.slice(sessionBoth.indexOf('data-testid="composer-bottom-bar"'))).not.toContain('composer-output-plugins-trigger');
+    expect(sessionBoth).not.toContain('data-testid="composer-top-bar"');
+    expect(sessionBoth).toContain('data-testid="composer-output-plugins-trigger"');
 
     // 3. Plugins only (companion lockedTarget draft without engine selector)
     const pluginsOnly = renderWithLocale('zh-CN', {
       draft: true,
       lockedTarget: createElement('span', null, '团子 · 主会话'),
       outputPlugins: samplePlugins.map(item => ({ ...item, enabled: false, override: null })),
-      onSetOutputPlugin: () => undefined
+      onSetOutputPlugin: () => undefined,
+      initialPanel: 'tools'
     });
-    expect(pluginsOnly).toContain('data-testid="composer-top-bar"');
     expect(pluginsOnly).toContain('data-testid="composer-output-plugins-trigger"');
     expect(pluginsOnly).toContain('data-state="off"');
     expect(pluginsOnly).not.toContain('data-testid="composer-output-plugins-count"');
     expect(pluginsOnly).not.toContain('data-testid="composer-engine-trigger"');
-    expect(pluginsOnly).not.toContain('data-testid="session-engine-badge"');
-    expect(pluginsOnly).toContain('data-has-top-bar="true"');
-    expect(pluginsOnly.slice(pluginsOnly.indexOf('data-testid="composer-bottom-bar"'))).not.toContain('composer-output-plugins-trigger');
+    expect(pluginsOnly).not.toContain('data-testid="composer-top-bar"');
 
-    // 4. Engine only (no plugins) keeps right-aligned engine via ml-auto
+    // 4. Engine only (no plugins) inside tools popover
     const engineOnly = renderWithLocale('zh-CN', {
       draft: true,
       engine: 'acpx',
-      onEngineChange: () => undefined
+      onEngineChange: () => undefined,
+      initialPanel: 'tools'
     });
-    expect(engineOnly).toContain('data-testid="composer-top-bar"');
     expect(engineOnly).not.toContain('data-testid="composer-output-plugins-trigger"');
     expect(engineOnly).toContain('data-testid="composer-engine-trigger"');
-    expect(engineOnly.slice(engineOnly.indexOf('data-testid="composer-top-bar"'), engineOnly.indexOf('class="composer-editor"'))).toContain('ml-auto');
 
     // 5. Neither plugins nor engine: no empty top-bar row rendered
     const neither = renderWithLocale('zh-CN', {
@@ -964,7 +962,7 @@ describe('Web Output Plugins system', () => {
     expect(neither).not.toContain('data-testid="composer-top-bar"');
     expect(neither).not.toContain('data-has-top-bar="true"');
 
-    // 6. Quote / attachment banner below top-bar preserves normal editor padding
+    // 6. Quote banner sits cleanly above editor without top-bar
     const withQuote = renderWithLocale('zh-CN', {
       draft: false,
       engine: 'acpx',
@@ -973,14 +971,15 @@ describe('Web Output Plugins system', () => {
       outputPlugins: samplePlugins,
       onSetOutputPlugin: () => undefined
     });
-    expect(withQuote.indexOf('data-testid="composer-top-bar"')).toBeLessThan(withQuote.indexOf('data-testid="composer-quote-bar"'));
+    expect(withQuote).not.toContain('data-testid="composer-top-bar"');
     expect(withQuote.indexOf('data-testid="composer-quote-bar"')).toBeLessThan(withQuote.indexOf('class="composer-editor"'));
     expect(withQuote).not.toContain('data-has-top-bar="true"');
 
-    // 7. Source guard: left-aligned plugins popover + viewport-safe placement
+    // 7. Source guard: plugins & tools popover + viewport-safe placement
     const here = dirname(fileURLToPath(import.meta.url));
     const composerSource = readFileSync(join(here, '..', 'Composer.tsx'), 'utf8');
     expect(composerSource).toContain("panel === 'plugins' ? 'left-0 sm:left-1 sm:w-[min(440px,100%)]'");
+    expect(composerSource).toContain("panel === 'tools' ? 'right-0 sm:right-1 sm:w-[280px]'");
     expect(composerSource).toContain('resolveTopLeftPopoverPlacement');
     expect(composerSource).toContain("isPluginsDown ? 'bottom-start' : 'top-start'");
   });
