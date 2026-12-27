@@ -23,6 +23,7 @@ export * from './cwd-routing.js';
 export * from './agent-env.js';
 export * from './agent-extra-models.js';
 export * from './agent-model-value.js';
+export * from './usage-model.js';
 export * from './agent-timeouts.js';
 export * from './cache-hit-rate.js';
 export * from './nodes.js';
@@ -901,6 +902,85 @@ export interface UsageQueryFilter {
   project?: string;
   sessionId?: string;
   model?: string;
+  /** 规范化后的模型键（含 '__unrecorded__'），跨渠道/变体匹配。 */
+  modelKey?: string;
+}
+
+export type UsageGranularity = 'hour' | 'day' | 'week' | 'month';
+export type UsageGranularityParam = 'auto' | UsageGranularity;
+export type UsageDimension = 'model' | 'agent' | 'project';
+
+export interface UsageLatency {
+  ttftP50Ms: number | null;
+  ttftP90Ms: number | null;
+  avgDurationMs: number | null;
+}
+
+export interface UsageSliceBase {
+  key: string;
+  label: string;
+  sublabel?: string;
+  kind: 'item' | 'other' | 'unrecorded';
+}
+
+export interface UsageCompositionSlice extends UsageSliceBase {
+  totalTokens: number;
+  turnCount: number;
+  costUsd: number;
+  share: number;
+  cacheHitRate?: number | null;
+  avgTps?: number | null;
+  members?: Array<{ key: string; label: string; totalTokens: number; turnCount: number }>;
+  agents?: Array<{ agentId: string; label: string; totalTokens: number }>;
+  rawModels?: string[];
+}
+
+export interface UsageSeries extends UsageSliceBase {
+  values: number[];
+}
+
+export interface UsageEfficiencyRow extends UsageSliceBase {
+  freshInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  totalInputTokens: number;
+  cacheHitRate: number | null;
+  avgTps: number | null;
+  turnCount: number;
+  latency: UsageLatency;
+}
+
+export interface UsageInsights {
+  range: { from?: string; to?: string; granularity: UsageGranularity; buckets: string[] };
+  kpis: {
+    current: UsageTotals & UsageLatency;
+    previous: (UsageTotals & UsageLatency) | null;
+    spark: number[];
+  };
+  composition: Record<UsageDimension, UsageCompositionSlice[]>;
+  series: {
+    byModel: UsageSeries[];
+    byAgent: UsageSeries[];
+    byTokenType: {
+      freshInput: number[];
+      cacheRead: number[];
+      cacheWrite: number[];
+      output: number[];
+      thought: number[];
+    };
+    cacheHitRate: Array<number | null>;
+    turns: number[];
+  };
+  efficiency: UsageEfficiencyRow[];
+  activity: { turns: number[][]; tokens: number[][] } | null;
+  coverage: { totalTurns: number; withModel: number; withCost: number; withTiming: number };
+}
+
+export interface UsageInsightsQuery extends UsageQueryFilter {
+  granularity?: UsageGranularityParam;
+  top?: number;
 }
 
 export interface UsageTotals {
@@ -923,6 +1003,12 @@ export interface UsageTotals {
   avgTps: number | null;
   /** 最近一轮生成速度；仅会话级统计返回。 */
   lastTps?: number | null;
+  /** 首字延迟 P50（毫秒）；无有效 ttft_ms 数据时为 null。 */
+  ttftP50Ms?: number | null;
+  /** 首字延迟 P90（毫秒）；无有效 ttft_ms 数据时为 null。 */
+  ttftP90Ms?: number | null;
+  /** 平均整轮耗时（毫秒，仅统计 duration_ms > 0 的轮次）。 */
+  avgDurationMs?: number | null;
 }
 
 export interface UsageDailyPoint {
@@ -951,6 +1037,24 @@ export interface UsageSummary {
 
 export type UsageBreakdownGroup = 'project' | 'agent' | 'session' | 'model';
 
+export interface UsageBreakdownModelMixItem {
+  key: string;
+  label?: string;
+  totalTokens: number;
+  kind?: 'item' | 'other' | 'unrecorded';
+}
+
+export interface UsageBreakdownChild {
+  key: string;
+  label: string;
+  route?: string;
+  agentId: string;
+  agentLabel: string;
+  rawModel?: string | null;
+  variant?: string;
+  totals: UsageTotals;
+}
+
 export interface UsageBreakdownItem {
   key: string;
   label: string;
@@ -959,6 +1063,13 @@ export interface UsageBreakdownItem {
   cwd?: string;
   sessionId?: string;
   model?: string;
+  modelKey?: string;
+  rawModels?: string[];
+  routes?: string[];
+  unrecorded?: boolean;
+  agents?: Array<{ agentId: string; label: string; totalTokens: number }>;
+  children?: UsageBreakdownChild[];
+  modelMix?: UsageBreakdownModelMixItem[];
   lastActiveAt?: string;
   totals: UsageTotals;
 }
@@ -995,16 +1106,23 @@ export interface SessionUsageDetail {
   agentId?: string;
   cwd?: string;
   model?: string | null;
+  /** 实际生效模型：优先 session.model，否则取最近一轮非空 turn_usage.model。 */
+  effectiveModel?: string | null;
   totals: UsageTotals;
   turns: SessionUsageTurn[];
 }
 
 export interface UsageRepository {
-  /** 写入一条单轮用量；若 (sessionId, requestId) 已存在则忽略（幂等，便于历史回填）。 */
+  /** 写入一条单轮用量；若 (sessionId, requestId) 已存在且原 model 为空而新记录带真实 model 时补写 model，否则幂等忽略。 */
   save(record: TurnUsageRecord): Promise<boolean>;
   getSessionUsage(sessionId: string): Promise<SessionUsageDetail>;
   summary(filter?: UsageQueryFilter): Promise<UsageSummary>;
   breakdown(groupBy: UsageBreakdownGroup, filter?: UsageQueryFilter, limit?: number): Promise<UsageBreakdown>;
+  insights(query?: UsageInsightsQuery): Promise<UsageInsights>;
+  /** 仅填补该会话 model 为空的历史轮次，绝不覆盖已有非空 model。 */
+  backfillSessionModel(sessionId: string, model: string): Promise<number>;
+  /** 列出仍存在 model 为空记录的会话 ID，供增量无损扫盘回填使用。 */
+  listSessionIdsWithMissingModel(): Promise<string[]>;
 }
 
 export interface RepositoryBundle {

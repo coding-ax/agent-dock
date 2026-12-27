@@ -91,6 +91,22 @@ function nonNegativeInt(value: unknown): number {
   return Number.isFinite(n) && n > 0 ? Math.trunc(n) : 0;
 }
 
+function nonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
+}
+
+function formatPiStyleModel(provider: unknown, model: unknown): string | undefined {
+  const modelStr = nonEmptyString(model);
+  if (!modelStr) return undefined;
+  const providerStr = nonEmptyString(provider);
+  if (!providerStr || modelStr.toLowerCase().startsWith(`${providerStr.toLowerCase()}/`)) {
+    return modelStr;
+  }
+  return `${providerStr}/${modelStr}`;
+}
+
 function parseJsonArgs(raw: unknown): unknown {
   if (typeof raw !== 'string') return raw;
   const trimmed = raw.trim();
@@ -324,6 +340,7 @@ function emitTurnUsage(
   dedupeKey: string,
   usage: {
     requestId?: string;
+    model?: string;
     inputTokens: number;
     outputTokens: number;
     cacheReadTokens?: number;
@@ -342,10 +359,12 @@ function emitTurnUsage(
   if (totalTokens <= 0 && inputTokens <= 0 && outputTokens <= 0) return;
   if (state.seenKeys.has(dedupeKey)) return;
   state.seenKeys.add(dedupeKey);
+  const model = nonEmptyString(usage.model);
   events.push({
     type: 'turn_usage',
     data: {
       ...(usage.requestId ? { requestId: usage.requestId } : {}),
+      ...(model ? { model } : {}),
       inputTokens,
       outputTokens,
       cacheReadTokens,
@@ -468,6 +487,7 @@ function parseClaudeStyleLine(
       const reqKey = `${adapterId}_usage:${String(msg.id ?? obj.uuid ?? '')}`;
       emitTurnUsage(events, state, reqKey, {
         requestId: typeof msg.id === 'string' ? msg.id : undefined,
+        model: nonEmptyString(msg.model) ?? nonEmptyString(obj.model),
         inputTokens: nonNegativeInt(usage.input_tokens),
         outputTokens: nonNegativeInt(usage.output_tokens),
         cacheReadTokens: nonNegativeInt(usage.cache_read_input_tokens),
@@ -556,6 +576,13 @@ function parseCodexRolloutLine(
   const payload = asRecord(obj.payload);
   const lastTextKey = `${adapterId}:lastAssistantText`;
   const recordUsageKey = `${adapterId}:usageFromRecord`;
+  const currentModelKey = `${adapterId}:currentModel`;
+
+  if ((obj.type === 'turn_context' || obj.type === 'session_meta') && payload) {
+    const capturedModel = nonEmptyString(payload.model) ?? nonEmptyString(asRecord(payload.info)?.model);
+    if (capturedModel) state.extra[currentModelKey] = capturedModel;
+    return events;
+  }
 
   if (obj.type === 'response_item' && payload) {
     const kind = payload.type;
@@ -630,6 +657,7 @@ function parseCodexRolloutLine(
         const totalTokens = nonNegativeInt(usage.total_tokens) || (inputTokens + outputTokens);
         const reqKey = `${adapterId}_token_count:${inputTokens}:${outputTokens}:${totalTokens}`;
         emitTurnUsage(events, state, reqKey, {
+          model: nonEmptyString(payload.model) ?? nonEmptyString(info.model) ?? nonEmptyString(state.extra[currentModelKey]),
           inputTokens,
           outputTokens,
           cacheReadTokens,
@@ -655,6 +683,7 @@ function parseCodexRolloutLine(
       const totalTokens = nonNegativeInt(usage.total_tokens) || (inputTokens + outputTokens);
       emitTurnUsage(events, state, reqKey, {
         requestId: typeof payload.response_id === 'string' ? payload.response_id : undefined,
+        model: nonEmptyString(payload.model) ?? nonEmptyString(usage.model) ?? nonEmptyString(state.extra[currentModelKey]),
         inputTokens,
         outputTokens,
         cacheReadTokens,
@@ -724,6 +753,14 @@ function parsePiStyleSessionLine(
   if (!obj) return [];
   const events: TranscriptNormalizedEvent[] = [];
 
+  const currentModelKey = `${adapterId}:currentModel`;
+
+  if (obj.type === 'model_change') {
+    const changedModel = formatPiStyleModel(obj.provider, obj.modelId ?? obj.model);
+    if (changedModel) state.extra[currentModelKey] = changedModel;
+    return events;
+  }
+
   if ((obj.type === 'title' || obj.type === 'title_change') && typeof obj.title === 'string') {
     const cleaned = sanitizeAgentTitle(obj.title);
     if (cleaned) events.push({ type: 'session_title', data: { title: cleaned } });
@@ -764,8 +801,11 @@ function parsePiStyleSessionLine(
     if (usage) {
       const reqId = typeof msg.responseId === 'string' ? msg.responseId : typeof obj.id === 'string' ? obj.id : '';
       const dedupeKey = `${adapterId}_usage:${reqId || `${usage.input}:${usage.output}:${usage.totalTokens}`}`;
+      const msgModel = formatPiStyleModel(msg.provider, msg.model) ?? nonEmptyString(state.extra[currentModelKey]);
+      if (msgModel) state.extra[currentModelKey] = msgModel;
       emitTurnUsage(events, state, dedupeKey, {
         requestId: reqId || undefined,
+        model: msgModel,
         inputTokens: nonNegativeInt(usage.input ?? usage.inputTokens),
         outputTokens: nonNegativeInt(usage.output ?? usage.outputTokens),
         cacheReadTokens: nonNegativeInt(usage.cacheRead ?? usage.cacheReadTokens),
@@ -1013,6 +1053,7 @@ export const antigravityTranscriptAdapter: TranscriptSidecarAdapter = {
       const usageKey = `agy_usage:${stepIndex ?? ''}`;
       emitTurnUsage(events, state, usageKey, {
         requestId: stepIndex !== undefined ? `agy_step_${stepIndex}` : undefined,
+        model: nonEmptyString(obj.model),
         inputTokens: nonNegativeInt(obj.input_tokens),
         outputTokens: nonNegativeInt(obj.output_tokens),
         cacheReadTokens: nonNegativeInt(obj.cache_read_tokens),
@@ -1471,6 +1512,7 @@ export const grokTranscriptAdapter: TranscriptSidecarAdapter = {
         const promptId = typeof update.prompt_id === 'string' && update.prompt_id ? update.prompt_id : String(obj.timestamp ?? '');
         emitTurnUsage(events, state, `grok_usage:${promptId}`, {
           requestId: typeof update.prompt_id === 'string' ? update.prompt_id : undefined,
+          model: nonEmptyString(update.model) ?? nonEmptyString(usage.model) ?? nonEmptyString(obj.model),
           inputTokens: nonNegativeInt(usage.inputTokens),
           outputTokens: nonNegativeInt(usage.outputTokens),
           cacheReadTokens: nonNegativeInt(usage.cachedReadTokens ?? usage.cacheReadTokens),
@@ -1624,6 +1666,7 @@ export const kimiTranscriptAdapter: TranscriptSidecarAdapter = {
           const msgId = typeof attrs?.messageId === 'string' ? attrs.messageId : String(obj.time ?? '');
           emitTurnUsage(events, state, `kimi_msg_usage:${msgId}`, {
             requestId: typeof attrs?.messageId === 'string' ? attrs.messageId : undefined,
+            model: nonEmptyString(attrs?.model) ?? nonEmptyString(msg.model) ?? nonEmptyString(obj.model),
             inputTokens: nonNegativeInt(usage.inputOther ?? usage.input_other ?? usage.input_tokens),
             outputTokens: nonNegativeInt(usage.output ?? usage.output_tokens),
             cacheReadTokens: nonNegativeInt(usage.inputCacheRead ?? usage.input_cache_read),
@@ -1653,6 +1696,7 @@ export const kimiTranscriptAdapter: TranscriptSidecarAdapter = {
       if (usage) {
         const key = `kimi_usage:${String(obj.time ?? '')}:${usage.inputOther ?? 0}:${usage.output ?? 0}`;
         emitTurnUsage(events, state, key, {
+          model: nonEmptyString(obj.model) ?? nonEmptyString(usage.model),
           inputTokens: nonNegativeInt(usage.inputOther ?? usage.input_other),
           outputTokens: nonNegativeInt(usage.output),
           cacheReadTokens: nonNegativeInt(usage.inputCacheRead ?? usage.input_cache_read),
@@ -1723,6 +1767,7 @@ export const kimiTranscriptAdapter: TranscriptSidecarAdapter = {
       if (usage) {
         const key = `kimi_status_usage:${String(obj.timestamp ?? '')}:${usage.input_other ?? usage.input_tokens ?? 0}:${usage.output ?? usage.output_tokens ?? 0}`;
         emitTurnUsage(events, state, key, {
+          model: nonEmptyString(payload.model) ?? nonEmptyString(obj.model),
           inputTokens: nonNegativeInt(usage.input_other ?? usage.input_tokens),
           outputTokens: nonNegativeInt(usage.output ?? usage.output_tokens),
           cacheReadTokens: nonNegativeInt(usage.input_cache_read ?? usage.cache_read_input_tokens),
@@ -1844,6 +1889,7 @@ export const qwenTranscriptAdapter: TranscriptSidecarAdapter = {
         const key = `qwen_usage:${String(obj.uuid ?? obj.timestamp ?? '')}`;
         emitTurnUsage(events, state, key, {
           requestId: typeof obj.uuid === 'string' ? obj.uuid : undefined,
+          model: nonEmptyString(obj.model) ?? nonEmptyString(msg?.model),
           inputTokens: nonNegativeInt(usage.promptTokenCount),
           outputTokens: nonNegativeInt(usage.candidatesTokenCount),
           cacheReadTokens: nonNegativeInt(usage.cachedContentTokenCount),
@@ -2077,6 +2123,7 @@ export const copilotTranscriptAdapter: TranscriptSidecarAdapter = {
       const key = `copilot_usage:${String(obj.id ?? data.messageId ?? obj.timestamp ?? '')}`;
       emitTurnUsage(events, state, key, {
         requestId: typeof obj.id === 'string' ? obj.id : undefined,
+        model: nonEmptyString(data.model) ?? nonEmptyString(usage.model) ?? nonEmptyString(obj.model),
         inputTokens: nonNegativeInt(usage.inputTokens ?? usage.input_tokens),
         outputTokens: nonNegativeInt(usage.outputTokens ?? usage.output_tokens),
         cacheReadTokens: nonNegativeInt(usage.cacheReadTokens ?? usage.cache_read_tokens),
@@ -2212,6 +2259,7 @@ export const droidTranscriptAdapter: TranscriptSidecarAdapter = {
         const reqKey = `droid_usage:${String(obj.id ?? obj.uuid ?? obj.timestamp ?? '')}`;
         emitTurnUsage(events, state, reqKey, {
           requestId: typeof obj.id === 'string' ? obj.id : typeof obj.uuid === 'string' ? obj.uuid : undefined,
+          model: nonEmptyString(msg.model) ?? nonEmptyString(obj.model),
           inputTokens: nonNegativeInt(usage.inputTokens ?? usage.input_tokens),
           outputTokens: nonNegativeInt(usage.outputTokens ?? usage.output_tokens),
           cacheReadTokens: nonNegativeInt(usage.cacheReadTokens ?? usage.cache_read_input_tokens),

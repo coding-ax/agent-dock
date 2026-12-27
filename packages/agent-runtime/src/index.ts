@@ -1,9 +1,11 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
-import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventTextTransformOptions, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectMetaPatch, ProjectRecord, RemoveProjectResult, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionFastModeStatus, SessionInterruptIntent, SessionOrchestratorMode, SessionTurnPreview, SessionTurnsIndex, SessionUsageDetail, StartSessionInput, SteerQueuedOptions, SteerQueuedOutcome, TaskRecord, TimelineEventsPage, TimelinePageOptions, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
+import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventTextTransformOptions, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectMetaPatch, ProjectRecord, RemoveProjectResult, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionFastModeStatus, SessionInterruptIntent, SessionOrchestratorMode, SessionTurnPreview, SessionTurnsIndex, SessionUsageDetail, StartSessionInput, SteerQueuedOptions, SteerQueuedOutcome, TaskRecord, TimelineEventsPage, TimelinePageOptions, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageInsights, UsageInsightsQuery, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
 import { basename } from 'node:path';
+import { homedir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import { resolveProjectPath } from './project-path.js';
-import { ACP_ASYNC_UPDATE_ORIGIN, ACP_IDLE_ASYNC_EVENT_SOURCE, ACPX_SYNC_GUARD_MAX_RETRIES, agentConfigSchema, areEnvRecordsEqual, buildAcpxDeferredWaitCorrectionPrompt, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, detectDeferredAsyncTurn, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, findUnrecoveredStatusFailure, formatModelDisplayId, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, isAgentAuthErrorText, isDesktopIdeLauncherCommand, isExecutionEngineId, isSessionOrchestratorActive, isSessionOrchestratorMode, isValidAgentExtraModelId, makeId, MAX_ORCHESTRATION_MAX_DEPTH, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeAgentExtraModels, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, redactAsyncNoticeText, resolveAdvertisedModelValue, resolveEffectiveEngine, resolveEngineCapabilities, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
+import { ACP_ASYNC_UPDATE_ORIGIN, ACP_IDLE_ASYNC_EVENT_SOURCE, ACPX_SYNC_GUARD_MAX_RETRIES, agentConfigSchema, areEnvRecordsEqual, buildAcpxDeferredWaitCorrectionPrompt, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, detectDeferredAsyncTurn, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, findUnrecoveredStatusFailure, formatModelDisplayId, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, isAgentAuthErrorText, isDesktopIdeLauncherCommand, isExecutionEngineId, isSessionOrchestratorActive, isSessionOrchestratorMode, isValidAgentExtraModelId, makeId, MAX_ORCHESTRATION_MAX_DEPTH, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeAgentExtraModels, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, redactAsyncNoticeText, resolveAdvertisedModelValue, resolveClaudeSlotFromEnv, resolveEffectiveEngine, resolveEngineCapabilities, resolveUsageModelFromTurn, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
 export type { AgentConfig };
 import { AcpModelSwitchError, AcpxAdapter, cancelRemoteSshSession, computeAgentRuntimeFingerprint, describeAcpError, SshRemoteHostLostError, SshSessionDetachedError, terminateRemoteSshSession, type AcpIdleAsyncToolSummary, type AcpIdleAsyncUpdateData, type AcpSetModelResult, type AcpSteerResult, type NormalizedDriverEvent, type SshDetachedTransportOptions } from '@agent-dock/agent-dock-acp-client';
 import { HerdrSocketClient, resolveHerdrSocketPath } from '@agent-dock/agent-dock-herder-client';
@@ -1210,6 +1212,12 @@ export class AgentDockRuntime {
   saveTurnUsage(record: TurnUsageRecord): Promise<boolean> {
     return this.repos.usage.save(record);
   }
+  backfillSessionModel(sessionId: string, model: string): Promise<number> {
+    return this.repos.usage.backfillSessionModel(sessionId, model);
+  }
+  listSessionIdsWithMissingModel(): Promise<string[]> {
+    return this.repos.usage.listSessionIdsWithMissingModel();
+  }
   getSessionUsage(sessionId: string): Promise<SessionUsageDetail> {
     return this.repos.usage.getSessionUsage(sessionId);
   }
@@ -1218,6 +1226,43 @@ export class AgentDockRuntime {
   }
   getUsageBreakdown(groupBy: UsageBreakdownGroup, filter?: UsageQueryFilter, limit?: number): Promise<UsageBreakdown> {
     return this.repos.usage.breakdown(groupBy, filter, limit);
+  }
+  getUsageInsights(query?: UsageInsightsQuery): Promise<UsageInsights> {
+    return this.repos.usage.insights(query);
+  }
+  private claudeSettingsCache?: { loadedAt: number; env: Record<string, unknown>; model?: string };
+  private async readClaudeSettingsEnv(): Promise<{ env: Record<string, unknown>; model?: string }> {
+    const nowMs = Date.now();
+    if (this.claudeSettingsCache && nowMs - this.claudeSettingsCache.loadedAt < 30_000) {
+      return this.claudeSettingsCache;
+    }
+    try {
+      const raw = await readFile(join(homedir(), '.claude', 'settings.json'), 'utf8');
+      const parsed = JSON.parse(raw) as { env?: Record<string, unknown>; model?: unknown };
+      const env = parsed?.env && typeof parsed.env === 'object' ? parsed.env : {};
+      const model = typeof parsed?.model === 'string' && parsed.model.trim() ? parsed.model.trim() : undefined;
+      this.claudeSettingsCache = { loadedAt: nowMs, env, ...(model ? { model } : {}) };
+      return this.claudeSettingsCache;
+    } catch {
+      this.claudeSettingsCache = { loadedAt: nowMs, env: {} };
+      return this.claudeSettingsCache;
+    }
+  }
+  private async buildClaudeSlotResolverForAgent(agentId: string): Promise<((alias: string) => string | undefined) | undefined> {
+    const normalized = agentId.trim().toLowerCase();
+    if (normalized !== 'claude' && !normalized.startsWith('claude-') && !normalized.startsWith('cc-')) {
+      return undefined;
+    }
+    const [agent, settings] = await Promise.all([
+      this.repos.agents.get(agentId).catch(() => undefined),
+      this.readClaudeSettingsEnv()
+    ]);
+    const mergedEnv: Record<string, unknown> = {
+      ...process.env,
+      ...settings.env,
+      ...(agent?.env ?? {})
+    };
+    return (alias: string) => resolveClaudeSlotFromEnv(alias, mergedEnv, settings.model);
   }
   /**
    * 登记用户导入的项目。路径统一 realpath（`~` 展开、相对路径拒绝、macOS /private 别名归一），
@@ -2021,6 +2066,16 @@ export class AgentDockRuntime {
         const durationMs = typeof d.durationMs === 'number' && Number.isFinite(d.durationMs) && d.durationMs > 0 ? Math.round(d.durationMs) : null;
         const ttftMs = typeof d.ttftMs === 'number' && Number.isFinite(d.ttftMs) && d.ttftMs >= 0 ? Math.round(d.ttftMs) : null;
         const costUsd = typeof d.costUsd === 'number' && Number.isFinite(d.costUsd) && d.costUsd >= 0 ? d.costUsd : null;
+        const liveDriver = this.drivers.get(session.id);
+        const slotResolver = await this.buildClaudeSlotResolverForAgent(session.agentId);
+        const resolvedModel = resolveUsageModelFromTurn({
+          eventModel: d.model,
+          configOptions: liveDriver?.getConfigOptions?.(),
+          driverModel: liveDriver?.getCurrentModel?.(),
+          sessionModel: session.model,
+          agentId: session.agentId,
+          slotResolver
+        }) ?? null;
         await this.repos.usage.save({
           id: makeId('tu'),
           sessionId: session.id,
@@ -2028,7 +2083,7 @@ export class AgentDockRuntime {
           requestId: typeof d.requestId === 'string' && d.requestId.trim() ? d.requestId.trim() : null,
           agentId: session.agentId,
           cwd: session.cwd,
-          model: session.model ?? null,
+          model: resolvedModel,
           inputTokens,
           outputTokens,
           cacheReadTokens,
@@ -2046,6 +2101,7 @@ export class AgentDockRuntime {
         });
         await this.emit(session.id, 'status', {
           state: 'turn_usage',
+          ...(resolvedModel ? { model: resolvedModel } : {}),
           inputTokens,
           outputTokens,
           cacheReadTokens,
