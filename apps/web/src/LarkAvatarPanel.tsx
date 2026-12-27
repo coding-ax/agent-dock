@@ -27,7 +27,6 @@ import {
   createWakeCommandRule,
   describeLarkAvatarReplyForwardMode,
   formatWakeCommandTabLabel,
-  normalizeLarkAvatarReactionBotAppIds,
   normalizeLarkAvatarReplyForwardMode,
   normalizeWakeCommandForEditor,
   prepareWakeCommandsForSave,
@@ -45,7 +44,6 @@ import {
   parseRetentionInput,
   resolveQuickKeepLatest
 } from './lark-avatar-retention';
-import { resolveReactionTriggerEmojis } from './lark-avatar-emoji';
 import { ReactionEmojiPicker } from './ReactionEmojiPicker';
 import { describeLarkAvatarConnection } from './lark-avatar-status';
 import {
@@ -455,7 +453,6 @@ export function LarkAvatarPanel() {
   const companion = useCompanion();
   const status = useQuery({ queryKey: ['lark-avatar-status'], queryFn: api.larkAvatarStatus, refetchInterval: 5_000 });
   const config = useQuery({ queryKey: ['lark-avatar-config'], queryFn: api.larkAvatarConfig });
-  const larkConfig = useQuery({ queryKey: ['lark-config'], queryFn: api.larkConfig, staleTime: 30_000 });
   const agents = useQuery({ queryKey: ['agents'], queryFn: () => api.agents() });
   const capabilities = useQuery({ queryKey: ['system-capabilities'], queryFn: api.systemCapabilities });
   const connected = Boolean(status.data?.connected);
@@ -1248,26 +1245,6 @@ export function LarkAvatarPanel() {
   };
   const inMobileChatDetail = tab === 'chats' && mobileChatView === 'detail' && Boolean(selected);
 
-  // 只读摘要：表情触发已下沉为飞书机器人独立维度配置（#159），此处仅展示只读汇总与跳转引导
-  const larkBots = larkConfig.data?.bots ?? [];
-  const botEnabledReactions = larkBots
-    .map(bot => ({ bot, cfg: bot.reactionTrigger }))
-    .filter(item => item.cfg?.enabled === true);
-  const hasExplicitBotReactions = larkBots.some(bot => bot.reactionTrigger !== undefined);
-  const savedReactionEnabled = hasExplicitBotReactions
-    ? botEnabledReactions.length > 0
-    : Boolean(config.data?.config.reactionTriggerEnabled);
-  const savedReactionEmoji = hasExplicitBotReactions
-    ? [...new Set(botEnabledReactions.flatMap(item => item.cfg?.emojis ?? []))].join(', ')
-    : resolveReactionTriggerEmojis(config.data?.config).join(', ');
-  const savedReactionBotIds = hasExplicitBotReactions
-    ? botEnabledReactions.map(item => item.bot.appId)
-    : normalizeLarkAvatarReactionBotAppIds(config.data?.config.reactionTriggerBotAppIds);
-  const savedReactionBoundNames = hasExplicitBotReactions
-    ? botEnabledReactions.map(item => item.bot.name || item.bot.appId)
-    : savedReactionBotIds.map(
-        id => larkBots.find(bot => bot.appId === id)?.name || id
-      );
   const hasMainSession = Boolean(companion.adopted && companion.mainSession);
   const anyEnabledCommandRoutesToMain = enabledWakeCommands.some(cmd => cmd.messageRoute === 'main');
   const allEnabledCommandRouteToMain = enabledWakeCommands.length > 0 && enabledWakeCommands.every(cmd => cmd.messageRoute === 'main');
@@ -1423,7 +1400,6 @@ export function LarkAvatarPanel() {
             )}
             <Button size="small" className="!h-10 flex-1 sm:!h-auto sm:flex-none" icon={<RefreshCw size={12}/>} loading={poll.isPending} disabled={!listening || connectionMeta.kind === 'disabled'} onClick={() => poll.mutate()}>{L("立即同步", "Sync")}</Button>
             <Button size="small" className="!h-10 flex-1 sm:!h-auto sm:flex-none" icon={listening ? <Pause size={12}/> : <Play size={12}/>} loading={setListening.isPending} disabled={connectionMeta.kind === 'disabled' && !listening} onClick={() => setListening.mutate(!listening)}>{listening ? L("暂停监听", "Pause") : L("恢复监听", "Resume")}</Button>
-            <Button size="small" className="!h-10 flex-1 sm:!h-auto sm:flex-none" onClick={() => openTab('settings')}>{L("设置", "Settings")}</Button>
           </div>
         </div>
         <div className="mt-2.5 grid grid-cols-3 gap-1 rounded-xl bg-zinc-100 p-1 sm:mt-3 sm:flex sm:w-auto sm:items-center sm:gap-1 sm:rounded-none sm:bg-transparent sm:p-0">
@@ -2239,7 +2215,7 @@ export function LarkAvatarPanel() {
                               key={val}
                               type="button"
                               onClick={() => setInboxMaxItemsInput(val)}
-                              className={`inline-flex h-10 items-center rounded-lg px-3 text-[12px] font-medium transition-colors sm:h-6 sm:rounded-md sm:px-2 sm:text-[11px] ${inboxMaxItemsInput.trim() === val ? 'bg-zinc-900 text-white' : 'bg-white text-zinc-600 ring-1 ring-zinc-200 hover:bg-zinc-100 hover:text-zinc-900'}`}
+                              className={`inline-flex h-10 items-center rounded-lg px-3 text-[12px] font-medium transition-colors sm:h-6 sm:rounded-md sm:px-2 sm:text-[11px] ${inboxMaxItemsInput.trim() === val ? 'bg-accent text-accent-fg' : 'bg-white text-zinc-600 ring-1 ring-zinc-200 hover:bg-zinc-100 hover:text-zinc-900'}`}
                             >
                               {label}
                             </button>
@@ -2270,7 +2246,7 @@ export function LarkAvatarPanel() {
                               key={val}
                               type="button"
                               onClick={() => setInboxCleanupWarnThresholdInput(val)}
-                              className={`inline-flex h-10 items-center rounded-lg px-3 text-[12px] font-medium transition-colors sm:h-6 sm:rounded-md sm:px-2 sm:text-[11px] ${inboxCleanupWarnThresholdInput.trim() === val ? 'bg-zinc-900 text-white' : 'bg-white text-zinc-600 ring-1 ring-zinc-200 hover:bg-zinc-100 hover:text-zinc-900'}`}
+                              className={`inline-flex h-10 items-center rounded-lg px-3 text-[12px] font-medium transition-colors sm:h-6 sm:rounded-md sm:px-2 sm:text-[11px] ${inboxCleanupWarnThresholdInput.trim() === val ? 'bg-accent text-accent-fg' : 'bg-white text-zinc-600 ring-1 ring-zinc-200 hover:bg-zinc-100 hover:text-zinc-900'}`}
                             >
                               {label}
                             </button>
@@ -2281,7 +2257,7 @@ export function LarkAvatarPanel() {
                           : <p className="mt-1.5 text-[11px] leading-4 text-zinc-400">{L("推荐 200 条；设为 0 关闭打开面板时的清理提醒。", "Recommended 200; set to 0 to disable cleanup warning.")}</p>}
                       </label>
                     </div>
-                    <div className="rounded-xl border border-zinc-200 bg-white px-3.5 py-2.5">
+                    <div className="border-t border-zinc-100 pt-3">
                       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
                         <p className="text-[11.5px] font-medium text-zinc-700">
                           {L(`当前本地共 ${currentInboxCount} 条记录 · ${formatRetentionSummary(savedInboxMaxItems, locale)}`, `Stored locally: ${currentInboxCount} messages · ${formatRetentionSummary(savedInboxMaxItems, locale)}`)}
@@ -2316,56 +2292,11 @@ export function LarkAvatarPanel() {
                     </div>
                   </div>
                 </SettingsDisclosureSection>
-
-                {/* 表情触发已归位至「飞书机器人 › 表情触发」只读跳转 */}
-                <SettingsCard variant="subtle" padding="sm" data-testid="avatar-reaction-moved-card">
-                  <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="inline-flex shrink-0 items-center justify-center text-accent" aria-hidden="true">
-                          <Sparkles size={15}/>
-                        </span>
-                        <h4 className="text-[13px] font-semibold text-zinc-900">
-                          {L("表情触发任务已归位至「飞书机器人」", "Emoji Trigger Moved to Lark Bots")}
-                        </h4>
-                        <SettingsStatusPill tone={savedReactionEnabled ? 'ok' : 'neutral'} dot={savedReactionEnabled} size="xs">
-                          {savedReactionEnabled
-                            ? L(`已开启${savedReactionEmoji ? ` · ${savedReactionEmoji}` : ''}`, `Enabled${savedReactionEmoji ? ` · ${savedReactionEmoji}` : ''}`)
-                            : L("未开启", "Off")}
-                        </SettingsStatusPill>
-                      </div>
-                      <p className="mt-1 text-[11.5px] leading-5 text-zinc-500">
-                        {L(
-                          "表情触发已改为每个飞书机器人独立配置（并支持在飞书内发 /reaction 快捷调整），监听链路与事件诊断也拆分为独立面板。",
-                          "Emoji Trigger is now configured per Lark Bot (also editable inside Lark via /reaction), with a dedicated Listener Pipeline panel."
-                        )}
-                      </p>
-                      {savedReactionEnabled && (
-                        <p className="mt-1 text-[11px] text-zinc-400">
-                          {savedReactionBoundNames.length > 0
-                            ? L(`已开启机器人：${savedReactionBoundNames.join(' / ')}`, `Active bot(s): ${savedReactionBoundNames.join(' / ')}`)
-                            : L("已开启（按机器人独立生效）", "Enabled (per-bot rules)")}
-                        </p>
-                      )}
-                    </div>
-                    {inSettingsCenter && (
-                      <button
-                        type="button"
-                        data-testid="avatar-jump-lark-reaction-btn"
-                        onClick={() => navigateDeep({ category: 'lark', subTab: 'reaction-trigger', fieldAnchor: 'reaction-trigger-enabled' })}
-                        className="ui-press inline-flex min-h-[44px] shrink-0 items-center justify-center gap-1 rounded-xl border border-zinc-200 bg-white px-3.5 text-[12.5px] font-medium text-zinc-800 shadow-[0_1px_1px_rgba(24,24,27,.04)] transition-colors hover:bg-zinc-50 hover:text-zinc-950 sm:min-h-0 sm:h-8 sm:rounded-lg sm:px-3 sm:text-[12px]"
-                      >
-                        <span>{L("去飞书机器人配置", "Open in Lark Bots")}</span>
-                        <ChevronRight size={13}/>
-                      </button>
-                    )}
-                  </div>
-                </SettingsCard>
               </section>
 
               <SettingsCard variant="warning" padding="sm" className="flex items-start gap-2.5">
                 <CircleAlert size={15} className="mt-0.5 shrink-0 text-amber-600"/>
-                <div><h4 className="text-[12px] font-semibold text-amber-900">{L("使用风险", "Risk Notice")}</h4><p className="mt-0.5 text-[11px] leading-5 text-amber-800">{L("替身以你的飞书身份读取和发送消息，Agent 输出会直接发出。请只监听可信会话，并确认 Agent 的权限边界。", "AI Avatar reads and sends messages as you. Monitor trusted chats only and review Agent permissions.")}</p></div>
+                <div><h4 className="text-[12px] font-semibold text-amber-900">{L("使用风险", "Risk Notice")}</h4><p className="mt-0.5 text-[11px] leading-5 text-amber-800">{L("分身以你的飞书身份读取和发送消息，Agent 输出会直接发出。请只监听可信会话，并确认 Agent 的权限边界。", "Lark Avatar reads and sends messages as you. Monitor trusted chats only and review Agent permissions.")}</p></div>
               </SettingsCard>
 
               <SettingsDirtyBar

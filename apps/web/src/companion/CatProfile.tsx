@@ -155,7 +155,7 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
         <button type="button" disabled={!cat || maintenanceRunning || runNow.isPending || Boolean(runningHandoff)} onClick={() => runNow.mutate()} className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-[12.5px] text-zinc-700 hover:bg-zinc-50 disabled:opacity-40 sm:h-8 sm:px-2.5 sm:text-[12px]">
           {maintenanceRunning || runNow.isPending ? <LoaderCircle size={13} className="animate-spin"/> : <Brush size={13}/>}{maintenanceRunning ? L("正在整理…", "Tidying…") : L("立即整理", "Tidy Now")}
         </button>
-        <button type="button" disabled={!cat} onClick={() => onOpenCeremony(proposal?.id ?? runningHandoff?.id)} className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12.5px] font-medium text-white hover:bg-zinc-700 disabled:opacity-40 sm:h-8 sm:px-2.5 sm:text-[12px]">
+        <button type="button" disabled={!cat} onClick={() => onOpenCeremony(proposal?.id ?? runningHandoff?.id)} className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-accent px-3 text-[12.5px] font-medium text-accent-fg hover:opacity-90 disabled:opacity-40 sm:h-8 sm:px-2.5 sm:text-[12px]">
           {runningHandoff ? L("查看交接进度", "View Handover") : proposal ? L("交接提议待确认", "Handover Pending") : L("交接仪式", "Handover Ceremony")}
         </button>
       </div>
@@ -175,12 +175,57 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
       </p>
     </div>}
 
+    {/* 直观三档保养节奏（日常无需面对 16 格数字矩阵） */}
+    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-zinc-200/80 bg-zinc-50/50 px-3.5 py-2.5" data-testid="cat-rhythm-presets">
+      <div className="min-w-0">
+        <div className="text-[12.5px] font-medium text-zinc-900">{L('整理与交接节奏', 'Care & Handover Rhythm')}</div>
+        <p className="text-[11px] text-zinc-500">{L('按你的使用强度一键设定整理和换代提醒频率', 'Pick a preset cadence for tidying and handover reminders')}</p>
+      </div>
+      <div className="flex shrink-0 items-center gap-1">
+        {([
+          {
+            id: 'relaxed',
+            label: L('轻松', 'Relaxed'),
+            active: !config.autoMaintenance && !config.autoProposeHandoff,
+            patch: { autoMaintenance: false, autoProposeHandoff: false, set: { 'rounds.tidy': 120, 'rounds.handoff': 300, 'compactions.tidy': 6, 'compactions.handoff': 14 } }
+          },
+          {
+            id: 'balanced',
+            label: L('均衡', 'Balanced'),
+            active: config.autoMaintenance && config.autoProposeHandoff && (config.thresholds.rounds?.tidy ?? 60) >= 50,
+            patch: { autoMaintenance: true, autoProposeHandoff: true, set: { 'rounds.tidy': 60, 'rounds.handoff': 180, 'compactions.tidy': 3, 'compactions.handoff': 8 } }
+          },
+          {
+            id: 'strict',
+            label: L('严谨', 'Strict'),
+            active: config.autoMaintenance && config.autoProposeHandoff && (config.thresholds.rounds?.tidy ?? 60) < 50,
+            patch: { autoMaintenance: true, autoProposeHandoff: true, set: { 'rounds.tidy': 30, 'rounds.handoff': 100, 'compactions.tidy': 2, 'compactions.handoff': 5 } }
+          }
+        ] as const).map(preset => (
+          <button
+            key={preset.id}
+            type="button"
+            disabled={save.isPending}
+            data-testid={`cat-rhythm-${preset.id}`}
+            onClick={() => save.mutate(preset.patch)}
+            className={`ui-press h-8 rounded-lg border px-2.5 text-[12px] font-medium transition-colors disabled:opacity-50 ${
+              preset.active
+                ? 'border-accent bg-accent text-accent-fg'
+                : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 hover:text-zinc-900'
+            }`}
+          >
+            {preset.label}
+          </button>
+        ))}
+      </div>
+    </div>
+
     <div className="mt-3 space-y-2.5">
       <SettingsDisclosureSection
         groupId="cat-lifecycle-advanced"
         icon={SlidersHorizontal}
-        title={L('生命周期阈值与自动整理动作', 'Lifecycle Thresholds & Auto-Maintenance')}
-        description={L(`调整 ${METRIC_KEYS.length} 项指标的整理档 / 交接档阈值（累计 Token 支持 200m / 1b 简写）及自动整理、交接提议与超期便签开关。`, `Tune tidy/handover thresholds across ${METRIC_KEYS.length} metrics (tokens accept 200m / 1b) and toggle automatic maintenance or handover proposals.`)}
+        title={L('高级：自定义阈值与整理开关', 'Advanced: Custom Thresholds & Maintenance')}
+        description={L(`按需微调 ${METRIC_KEYS.length} 项指标的整理档与交接档阈值（累计 Token 支持 200m / 1b 简写）。`, `Fine-tune tidy/handover thresholds across ${METRIC_KEYS.length} metrics (tokens accept 200m / 1b).`)}
         customizedCount={Object.keys(changed).length}
         customizedLabel={L(`待保存 ${Object.keys(changed).length} 项`, `${Object.keys(changed).length} unsaved`)}
         summaryChips={[
@@ -190,8 +235,7 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
         ]}
       >
         <div className="space-y-3">
-          <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white">
-            <div className="overflow-x-auto">
+          <div className="-mx-4 overflow-x-auto border-y border-zinc-100">
               <table className="w-full min-w-[440px] border-collapse text-left text-[12px]">
                 <thead>
                   <tr className="border-b border-zinc-200/80 bg-zinc-50/80 text-[11px] font-medium text-zinc-500">
@@ -224,7 +268,6 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
                   })}
                 </tbody>
               </table>
-            </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-zinc-600">

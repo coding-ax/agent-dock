@@ -2540,13 +2540,13 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                   </div>
 
                   {current?.appId && (botProjectBindings.data?.bindings?.length ?? 0) > 0 && (
-                    <div className="rounded-xl border border-zinc-200 bg-zinc-50/60 p-3">
+                    <div className="border-t border-zinc-100 pt-3">
                       <div className="mb-2 text-[11.5px] font-medium text-zinc-700">
                         {L(`当前已绑定的飞书群 / 私聊（${botProjectBindings.data!.bindings.length}）`, `Bound Lark Chats (${botProjectBindings.data!.bindings.length})`)}
                       </div>
-                      <div className="space-y-1.5">
+                      <div className="-mx-4 border-t border-zinc-100 divide-y divide-zinc-100">
                         {botProjectBindings.data!.bindings.map(binding => (
-                          <div key={`${binding.appId}:${binding.chatId}`} className="flex items-center justify-between gap-2 rounded-lg border border-zinc-200/80 bg-white px-2.5 py-1.5 text-[11.5px]">
+                          <div key={`${binding.appId}:${binding.chatId}`} className="flex items-center justify-between gap-2 px-4 py-2 text-[11.5px]">
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1.5 truncate font-medium text-zinc-800">
                                 <span className="truncate">
@@ -2631,7 +2631,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                       : L('仅编排汇总', 'Silent')
                 ]}
               >
-                <div data-testid="lark-superagent-settings" className="overflow-hidden rounded-xl border border-zinc-200 bg-white">
+                <div data-testid="lark-superagent-settings" className="-mx-4 -mb-3.5 border-t border-zinc-100 divide-y divide-zinc-100">
                   <SettingRow
                     title={L("默认编排模式", "Default Orchestrator Mode")}
                     description={superagent.defaultMode === 'on'
@@ -2761,7 +2761,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                 ]}
               >
                 <div className="space-y-3.5">
-                  <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white" data-settings-field="lark-group-tools">
+                  <div className="-mx-4 border-y border-zinc-100 divide-y divide-zinc-100" data-settings-field="lark-group-tools">
                     <SettingRow inline title={L("启用 Agent 群协作工具", "Enable Group Collaboration Tools")} description={L("允许 Agent 在当前飞书群发现其他已配置 Agent，并读取增量消息。", "Allows the Agent to discover peer bots and read incremental group messages.")}>
                       <Switch className="shrink-0" size="small" checked={groupToolsEnabled} onChange={() => { const next = !groupToolsEnabled; setGroupToolsEnabled(next); if (!next) setGroupToolsAllowSend(false); }}/>
                     </SettingRow>
@@ -2870,7 +2870,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                       {!highRiskPatternValidation.valid && <p className="mt-1.5 flex items-start gap-1 text-[12px] leading-5 text-red-600"><AlertTriangle size={12} className="mt-0.5 shrink-0"/>{highRiskPatternValidation.error}</p>}
                     </div>
 
-                    <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white">
+                    <div className="-mx-4 border-y border-zinc-100 divide-y divide-zinc-100">
                       <SettingRow inline title={L("软门禁", "Soft Gate")} description={L("门禁启用后固定开启，隐式注入禁止绕过的安全 Prompt。", "Always active when gating is enabled; injects strict safety rules.")}>
                         <Switch className="shrink-0" size="small" checked disabled/>
                       </SettingRow>

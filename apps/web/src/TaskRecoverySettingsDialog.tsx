@@ -204,7 +204,7 @@ export function TaskRecoverySettingsDialog({
       aria-labelledby={embedded ? undefined : 'task-recovery-dialog-title'}
       data-testid="task-recovery-settings-dialog"
       className={embedded
-        ? (flat ? 'flex flex-col rounded-xl border border-zinc-200/80 bg-white' : 'flex min-h-0 flex-1 flex-col overflow-hidden')
+        ? (flat ? 'flex flex-col' : 'flex min-h-0 flex-1 flex-col overflow-hidden')
         : 'ui-dialog flex max-h-[90dvh] w-full max-w-[580px] flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-[rgb(var(--surface))] shadow-[0_24px_60px_rgba(12,13,16,.24)]'}
     >
       {!flat ? (
@@ -259,7 +259,7 @@ export function TaskRecoverySettingsDialog({
         </div>
       ) : null}
 
-      <div className={flat ? 'space-y-4 px-4 py-4 sm:px-5' : 'min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5'}>
+      <div className={flat ? 'space-y-3.5' : 'min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4 sm:px-5'}>
           {saveMutation.isError && (
             <div role="alert" className="rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">
               
@@ -293,7 +293,7 @@ export function TaskRecoverySettingsDialog({
                   >
                     <span className={`mt-1 grid h-4 w-4 shrink-0 place-items-center rounded-full border ${
                       selected
-                        ? 'border-zinc-900 bg-zinc-900 text-white'
+                        ? 'border-accent bg-accent text-accent-fg'
                         : 'border-zinc-300 bg-white'
                     }`}>
                       {selected && <Check size={10} strokeWidth={3}/>}
@@ -329,14 +329,14 @@ export function TaskRecoverySettingsDialog({
             ]}
           >
             <div className="space-y-4">
-              {/* 安全护栏 */}
-              <section className={`overflow-hidden rounded-xl border border-zinc-200 bg-white transition-opacity ${disabledGuardrails ? 'opacity-55' : ''}`}>
-            <div className="flex items-center gap-2 border-b border-zinc-100 px-3.5 py-2.5">
-              <ShieldCheck size={15} className="shrink-0 text-emerald-600 dark:text-emerald-400"/>
-              <h3 className="text-[13px] font-semibold text-zinc-900">{L("安全护栏", "Safety Guardrails")}</h3>
+              {/* 安全护栏（直接平铺，无内层套娃卡片） */}
+              <section className={`transition-opacity ${disabledGuardrails ? 'opacity-55' : ''}`}>
+            <div className="flex items-center gap-2 pb-2">
+              <ShieldCheck size={14} className="shrink-0 text-emerald-600 dark:text-emerald-400"/>
+              <h3 className="text-[12.5px] font-semibold text-zinc-900">{L("安全护栏", "Safety Guardrails")}</h3>
             </div>
 
-            <div className="divide-y divide-zinc-100">
+            <div className="-mx-4 border-t border-zinc-100 divide-y divide-zinc-100">
               {/* 时间窗口 */}
               <div className="space-y-2 px-3.5 py-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -445,12 +445,12 @@ export function TaskRecoverySettingsDialog({
           </section>
 
           {/* 3. 内置保护原则 */}
-          <section className="rounded-xl border border-zinc-200/85 bg-zinc-50/75 px-3.5 py-3">
+          <section className="border-t border-zinc-100 pt-3.5">
             <div className="flex items-center gap-1.5 text-[12px] font-semibold text-zinc-800">
               <ShieldAlert size={13} className="shrink-0 text-amber-600 dark:text-amber-400"/>
               <span>{L("内置硬性排除与防重复副作用机制", "Built-in Exclusions & Side-Effect Guards")}</span>
             </div>
-            <ul className="mt-1.5 space-y-1 text-[11.5px] leading-5 text-zinc-600">
+            <ul className="mt-1.5 space-y-1 text-[11.5px] leading-5 text-zinc-500">
               <li>{L("• 严格排除手动停止与已完成任务，绝不擅自重启已取消的工作。", "• Strictly excludes manually stopped and completed tasks — never restarts cancelled work.")}</li>
               <li>{L("• 严格排除主小猫自身及跟进中的子任务，避免重复恢复。", "• Excludes the companion and supervised subtasks to prevent double recovery.")}</li>
               <li>{L("• 续跑轮次自动注入断点自检 Prompt，要求先核对工作区状态，严禁重复发消息/发版/删除等外部副作用操作。", "• Injects a checkpoint verification prompt so the Agent inspects workspace state and never repeats side-effect actions.")}</li>
@@ -458,25 +458,25 @@ export function TaskRecoverySettingsDialog({
           </section>
 
           {/* 4. 最近审计与恢复记录 */}
-          <section className="overflow-hidden rounded-xl border border-zinc-200 bg-white">
-            <div className="flex items-center gap-2 border-b border-zinc-100 px-3.5 py-2.5">
+          <section className="border-t border-zinc-100 pt-3.5">
+            <div className="flex items-center gap-2 pb-2">
               <Clock size={14} className="shrink-0 text-zinc-500"/>
-              <h3 className="text-[13px] font-semibold text-zinc-900">{L("最近恢复审计记录", "Recent Recovery Audit Log")}</h3>
+              <h3 className="text-[12.5px] font-semibold text-zinc-900">{L("最近恢复审计记录", "Recent Recovery Audit Log")}</h3>
               <span className="ml-auto text-[11px] tabular-nums text-zinc-400">{records.length}  {L("条", " entries")}</span>
             </div>
             {recordsQuery.isLoading ? (
-              <div className="flex items-center justify-center gap-2 py-5 text-[12px] text-zinc-400">
+              <div className="flex items-center justify-center gap-2 py-4 text-[12px] text-zinc-400">
                 <Spinner size={13} label={L("加载恢复记录", "Loading recovery records")} className="text-zinc-400"/>
                 
                 {L("加载中…", "Loading…")}
               </div>
             ) : records.length === 0 ? (
-              <div className="flex items-center gap-2 px-3.5 py-4 text-[12px] text-zinc-500">
+              <div className="flex items-center gap-2 py-2 text-[12px] text-zinc-500">
                 <Sparkles size={13} className="shrink-0 text-zinc-400"/>
                 <span>{L("暂无因服务重启触发的普通会话恢复记录。", "No restart-triggered recovery records yet.")}</span>
               </div>
             ) : (
-              <div className="divide-y divide-zinc-100">
+              <div className="-mx-4 border-t border-zinc-100 divide-y divide-zinc-100">
                 {records.map(item => {
                   const badge = statusBadgeMeta(item);
                   const title = stripRecoveryVisiblePrefix(item.originalPrompt) || item.interruptedTaskId;

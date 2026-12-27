@@ -363,12 +363,11 @@ describe('LarkAvatarPanel arrival ack emoji (read receipt)', () => {
     const wakeIdx = html.indexOf('data-testid="avatar-wake-rules-section"');
     const maintIdx = html.indexOf('data-testid="avatar-maintenance-section"');
     const retentionIdx = html.indexOf('data-settings-disclosure="avatar-runtime-advanced"');
-    const movedIdx = html.indexOf('data-testid="avatar-reaction-moved-card"');
     expect(basicIdx).toBeGreaterThan(-1);
     expect(wakeIdx).toBeGreaterThan(basicIdx);
     expect(maintIdx).toBeGreaterThan(wakeIdx);
     expect(retentionIdx).toBeGreaterThan(wakeIdx);
-    expect(movedIdx).toBeGreaterThan(wakeIdx);
+    expect(html).not.toContain('data-testid="avatar-reaction-moved-card"');
 
     const scopeHit = searchSettingsItems('收消息范围').find(item => item.id === 'avatar-listening-scope');
     expect(scopeHit).toBeDefined();

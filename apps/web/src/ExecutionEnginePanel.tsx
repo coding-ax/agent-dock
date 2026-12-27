@@ -257,10 +257,10 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
           />
         )}
 
-        {/* 1. 全局默认执行引擎（极简二选一，无胶囊轰炸） */}
-        <SettingsCard fieldId="execution-engine-default" padding="md">
+        {/* 1. 全局默认执行引擎（直接平铺两张选择卡，无外层套娃卡片） */}
+        <section data-settings-field="execution-engine-default" className="scroll-mt-4">
           {(!flat || saveFeedback) && (
-            <div className="mb-3 flex items-center justify-between gap-2">
+            <div className="mb-2.5 flex items-center justify-between gap-2">
               {!flat && (
                 <div className="text-[13px] font-semibold text-zinc-900">
                   {L('全局默认执行引擎', 'Default Execution Engine')}
@@ -390,7 +390,7 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
               />
             </div>
           )}
-        </SettingsCard>
+        </section>
 
         {/* 2. Herdr 运行时状态与一键安装（精简单层卡片，Socket 路径收进下方高级区） */}
         <div ref={runtimeSectionRef}>
@@ -696,7 +696,7 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
               </div>
             )}
 
-            <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200/80 bg-white">
+            <div className="-mx-4 border-t border-zinc-100 divide-y divide-zinc-100">
               {agents.length === 0 ? (
                 <div className="px-4 py-6 text-center text-[12px] text-zinc-400">
                   {L('暂无已启用的 Agent', 'No enabled Agents available')}
@@ -835,7 +835,7 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
                     onClick={() => setSessionName('')}
                     className={`ui-press min-h-[44px] flex-1 rounded-lg border px-2.5 py-1.5 text-[12.5px] font-medium transition-colors sm:min-h-0 sm:text-[12px] ${
                       isolationMode === 'shared'
-                        ? 'border-zinc-900 bg-zinc-900 text-white'
+                        ? 'border-accent bg-accent text-accent-fg'
                         : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50'
                     }`}
                   >
@@ -847,7 +847,7 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
                     onClick={() => { if (!sessionName.trim()) setSessionName('agentdock'); }}
                     className={`ui-press min-h-[44px] flex-1 rounded-lg border px-2.5 py-1.5 text-[12.5px] font-medium transition-colors sm:min-h-0 sm:text-[12px] ${
                       isolationMode === 'isolated'
-                        ? 'border-zinc-900 bg-zinc-900 text-white'
+                        ? 'border-accent bg-accent text-accent-fg'
                         : 'border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50'
                     }`}
                   >
@@ -917,7 +917,7 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
             />
 
             {/* Toggle rows: Transcript Sidecar + Auto-Start */}
-            <div className="divide-y divide-zinc-100 rounded-xl border border-zinc-200/80 bg-zinc-50/50">
+            <div className="-mx-4 border-t border-zinc-100 divide-y divide-zinc-100">
               <div className="flex items-center justify-between gap-3 px-3.5 py-2.5">
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-900">
@@ -981,7 +981,7 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
           ]}
         >
           <div className="space-y-3" data-settings-field="herder-adapters">
-            <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/50 px-3.5 py-3">
+            <div className="space-y-2.5">
               <div className="flex flex-wrap items-center justify-between gap-2 text-[12px]">
                 <span className="font-medium text-zinc-800">
                   {L(`已注册结构化旁路适配器（${overview?.transcriptAdapters.length ?? 15} 个）`, `Registered Transcript Sidecar Adapters (${overview?.transcriptAdapters.length ?? 15})`)}

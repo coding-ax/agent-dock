@@ -296,6 +296,50 @@ export function LlmEndpointPanel({ flat = false }: { flat?: boolean } = {}) {
 
   const canTest = dirty ? canSave : Boolean(saved?.configured);
 
+  const formatAdvancedDisclosure = (
+    <SettingsDisclosureSection
+      groupId="llm-format-advanced"
+      title={L('接口格式与鉴权方式（高级）', 'API Format & Auth Header')}
+      description={L('按目标接口切换 OpenAI / Anthropic 接口格式与鉴权方式。', 'Switch API format (OpenAI / Anthropic) and custom auth header.')}
+      customizedCount={formatCustomizedCount}
+      summaryChips={[
+        activeFormat?.label ?? draft.format,
+        ...(draft.format === 'anthropic-messages' ? [draft.auth] : [])
+      ]}
+    >
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div data-settings-field="llm-format">
+          <span className={labelClass}>{L('接口格式', 'API Format')}</span>
+          <CompactSelect
+            popupWidth={360}
+            options={formats.map(option => ({ value: option.value, label: option.label, meta: option.value }))}
+            value={draft.format}
+            placeholder={L('选择格式', 'Select format')}
+            disabledText={L('读取中…', 'Loading…')}
+            onChange={value => patch({ format: value as LlmFormat })}
+          />
+        </div>
+
+        {draft.format === 'anthropic-messages' && authTypes.length > 0 && (
+          <div data-settings-field="llm-auth-header">
+            <span className={labelClass}>{L('鉴权头', 'Auth Header')}</span>
+            <CompactSelect
+              popupWidth={420}
+              options={authTypes.map(option => ({ value: option.value, label: option.label }))}
+              value={draft.auth}
+              placeholder={L('选择鉴权方式', 'Select auth header')}
+              disabledText=""
+              onChange={value => patch({ auth: value as LlmAuthType })}
+            />
+            <p className={hintClass}>
+              {L('官方 API Key 用 x-api-key；Claude Code 代理凭证用 Bearer。', 'Use x-api-key for official Anthropic keys; use Bearer for proxy tokens.')}
+            </p>
+          </div>
+        )}
+      </div>
+    </SettingsDisclosureSection>
+  );
+
   const innerContent = (
     <div className="space-y-4">
       {!flat ? (
@@ -353,14 +397,14 @@ export function LlmEndpointPanel({ flat = false }: { flat?: boolean } = {}) {
       )}
 
       {candidates.length > 0 ? (
-        <div className="rounded-xl border border-emerald-200/80 bg-emerald-50/45 p-3">
-          <div className="flex items-center gap-1.5 text-[12px] font-medium text-emerald-800">
+        <div className="overflow-hidden rounded-xl border border-emerald-200/80 bg-emerald-50/45">
+          <div className="flex items-center gap-1.5 border-b border-emerald-200/60 px-3 py-2 text-[12px] font-medium text-emerald-800">
             <Wand2 size={13}/>
             <span>{L('检测到本机已有的模型端点', 'Detected local model endpoints')}</span>
           </div>
-          <div className="mt-2 space-y-1.5">
+          <div className="divide-y divide-emerald-200/50 bg-white/80">
             {candidates.map(candidate => (
-              <div key={candidate.id} className="flex items-center gap-2 rounded-lg border border-emerald-200/70 bg-white px-2.5 py-2">
+              <div key={candidate.id} className="flex items-center gap-2 px-3 py-2">
                 <div className="min-w-0 flex-1">
                   <div className="truncate text-[12px] font-medium text-emerald-900" title={`${candidate.label} · ${candidate.baseUrl} · ${candidate.model}`}>{candidate.label}</div>
                   <div className="truncate font-mono text-[11.5px] text-emerald-700/80" title={`${candidate.baseUrl} · ${candidate.model}`}>{candidate.baseUrl} · {candidate.model}</div>
@@ -468,49 +512,6 @@ export function LlmEndpointPanel({ flat = false }: { flat?: boolean } = {}) {
         </div>
       </div>
 
-      {/* 折叠高级区：接口格式与鉴权方式 */}
-      <SettingsDisclosureSection
-        groupId="llm-format-advanced"
-        title={L('接口格式与鉴权方式（高级）', 'API Format & Auth Header')}
-        description={L('按目标接口切换 OpenAI / Anthropic 接口格式与鉴权方式。', 'Switch API format (OpenAI / Anthropic) and custom auth header.')}
-        customizedCount={formatCustomizedCount}
-        summaryChips={[
-          activeFormat?.label ?? draft.format,
-          ...(draft.format === 'anthropic-messages' ? [draft.auth] : [])
-        ]}
-      >
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-          <div data-settings-field="llm-format">
-            <span className={labelClass}>{L('接口格式', 'API Format')}</span>
-            <CompactSelect
-              popupWidth={360}
-              options={formats.map(option => ({ value: option.value, label: option.label, meta: option.value }))}
-              value={draft.format}
-              placeholder={L('选择格式', 'Select format')}
-              disabledText={L('读取中…', 'Loading…')}
-              onChange={value => patch({ format: value as LlmFormat })}
-            />
-          </div>
-
-          {draft.format === 'anthropic-messages' && authTypes.length > 0 && (
-            <div data-settings-field="llm-auth-header">
-              <span className={labelClass}>{L('鉴权头', 'Auth Header')}</span>
-              <CompactSelect
-                popupWidth={420}
-                options={authTypes.map(option => ({ value: option.value, label: option.label }))}
-                value={draft.auth}
-                placeholder={L('选择鉴权方式', 'Select auth header')}
-                disabledText=""
-                onChange={value => patch({ auth: value as LlmAuthType })}
-              />
-              <p className={hintClass}>
-                {L('官方 API Key 用 x-api-key；Claude Code 代理凭证用 Bearer。', 'Use x-api-key for official Anthropic keys; use Bearer for proxy tokens.')}
-              </p>
-            </div>
-          )}
-        </div>
-      </SettingsDisclosureSection>
-
       {/* 操作与验证闭环条 */}
       <div className="flex flex-wrap items-center gap-2 pt-0.5">
         <button
@@ -607,9 +608,10 @@ export function LlmEndpointPanel({ flat = false }: { flat?: boolean } = {}) {
 
   if (flat) {
     return (
-      <SettingsCard data-testid="llm-endpoint-panel">
-        {innerContent}
-      </SettingsCard>
+      <div data-testid="llm-endpoint-panel" className="space-y-3">
+        <SettingsCard>{innerContent}</SettingsCard>
+        {formatAdvancedDisclosure}
+      </div>
     );
   }
 
@@ -618,7 +620,10 @@ export function LlmEndpointPanel({ flat = false }: { flat?: boolean } = {}) {
       data-testid="llm-endpoint-panel"
       className="min-h-0 flex-1 overflow-y-auto px-3.5 py-4 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-5"
     >
-      <SettingsCard>{innerContent}</SettingsCard>
+      <div className="space-y-3">
+        <SettingsCard>{innerContent}</SettingsCard>
+        {formatAdvancedDisclosure}
+      </div>
     </div>
   );
 }

@@ -444,8 +444,8 @@ export function LarkListenerPipelinePanel({
                       </div>
                     </div>
 
-                    {/* 第二行：权限与订阅 + 表情回应 + 覆盖群数 */}
-                    <div className="grid grid-cols-1 gap-2 rounded-lg border border-zinc-200/80 bg-zinc-50/70 px-3 py-2 text-[11px] sm:grid-cols-3">
+                    {/* 第二行：权限与订阅 + 表情回应 + 覆盖群数（无内层套娃边框） */}
+                    <div className="grid grid-cols-1 gap-2 border-t border-zinc-100 pt-2.5 text-[11px] sm:grid-cols-3">
                       <div className="min-w-0">
                         <div className="text-[10.5px] text-zinc-400">
                           {L('事件与读消息权限', 'Reaction & Read Scope')}

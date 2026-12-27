@@ -72,6 +72,7 @@ import {
   SettingsCard,
   SettingsDisclosureSection,
   SettingsEmptyOrErrorCard,
+  SettingsRow,
   SettingsSectionHeader,
   SettingsStatusPill
 } from './settings/SettingsPrimitives';
@@ -804,106 +805,107 @@ export function LarkReactionTriggerPanel({
                 </div>
               )}
 
-              {/* 核心策略卡片：仅保留高频 4 项（开关 / 触发表情 / 命中路由 / 回发飞书） */}
-              <SettingsCard data-testid="lark-reaction-core-card">
-                <SettingsSectionHeader
-                  icon={Sparkles}
-                  title={L(
-                    `${activeBot?.name || activeBot?.appId} · 表情触发任务`,
-                    `${activeBot?.name || activeBot?.appId} · Emoji Trigger`
-                  )}
-                  description={L(
-                    '哪个机器人收到消息表情，就按该机器人自己的规则评估与派发；修改本机器人不会影响其他机器人。',
-                    'Whichever bot receives the reaction evaluates and dispatches with its own rules; editing this bot does not affect other bots.'
-                  )}
-                  badge={
-                    <SettingsStatusPill
-                      tone={enabled ? (activeBotOffline ? 'warn' : 'ok') : 'neutral'}
-                      dot
-                      size="xs"
-                    >
-                      {enabled
-                        ? activeBotOffline
-                          ? L('链路待恢复', 'Link Needs Fix')
-                          : L('已开启', 'Enabled')
-                        : L('未开启', 'Off')}
-                    </SettingsStatusPill>
-                  }
-                />
-
-                <div className="space-y-3">
-                  {activeBot && activeBotOffline && (
-                    <div data-testid="lark-reaction-bot-warning">
-                      <SettingsEmptyOrErrorCard
-                        kind="warning"
-                        compact
-                        title={
-                          larkConfig?.listeningDisabled
-                            ? L('当前实例已禁用机器人监听', 'Bot Listening Disabled on Instance')
-                            : activeBot.reactionResponseEnabled === false
-                              ? L('当前机器人关闭了「表情回应」', 'Emoji Reactions Turned Off on This Bot')
-                              : L('当前机器人尚未开启监听', 'This Bot Is Not Listening')
-                        }
-                        description={
-                          larkConfig?.listeningDisabled
-                            ? formatLarkListeningDisabledCopy(larkConfig.listeningDisabledSource, locale).reactionTriggerBannerDescription
-                            : L(
-                                '请先开启此机器人的连接与表情监听，否则无法收到表情触发。',
-                                'Enable this bot\'s connection and emoji listening first to receive emoji triggers.'
-                              )
-                        }
-                        actionLabel={
-                          onOpenListenerPipeline
-                            ? L('前往监听链路一键恢复', 'Open Listener Pipeline')
-                            : L('前往机器人设置', 'Open Bot Settings')
-                        }
-                        onAction={() => {
-                          if (onOpenListenerPipeline) {
-                            onOpenListenerPipeline();
-                          } else {
-                            onOpenBot(activeBot.appId, 1, { openDisplay: activeBot.reactionResponseEnabled === false });
-                          }
-                        }}
-                      />
-                    </div>
-                  )}
-
-                  {mainSessionMissing && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[12px] font-medium text-amber-900">
-                          {L('路由指向主会话，但尚未认领主会话', 'Route targets Main Session, which is not adopted')}
-                        </p>
-                        <p className="mt-0.5 text-[11px] leading-4 text-amber-800">
-                          {L('请先认领主会话，或将下方命中后路由改选「先询问 / 独立轮次」。', 'Adopt a Main Session first, or choose Ask / Independent below.')}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        data-testid="diag-fix-adopt-main-btn"
-                        onClick={triggerAdoptMain}
-                        className="inline-flex min-h-[40px] shrink-0 items-center gap-0.5 rounded-lg border border-amber-300 bg-white px-2.5 text-[11.5px] font-semibold text-amber-900 hover:bg-amber-50 sm:min-h-0 sm:h-7 sm:text-[11px]"
+              {/* 核心策略分区（单层边框 divide-y，消除卡片套卡片） */}
+              <SettingsCard padding="none" data-testid="lark-reaction-core-card" className="overflow-hidden">
+                <div className="border-b border-zinc-100 px-4 pt-3.5 pb-1">
+                  <SettingsSectionHeader
+                    icon={Sparkles}
+                    title={L(
+                      `${activeBot?.name || activeBot?.appId} · 表情触发任务`,
+                      `${activeBot?.name || activeBot?.appId} · Emoji Trigger`
+                    )}
+                    description={L(
+                      '按机器人独立生效，修改本机器人不会影响其他机器人。',
+                      'Configured per bot; editing this bot does not affect other bots.'
+                    )}
+                    badge={
+                      <SettingsStatusPill
+                        tone={enabled ? (activeBotOffline ? 'warn' : 'ok') : 'neutral'}
+                        dot
+                        size="xs"
                       >
-                        <span>{L('去认领主会话', 'Adopt Main Session')}</span>
-                        <ChevronRight size={11} />
-                      </button>
-                    </div>
-                  )}
+                        {enabled
+                          ? activeBotOffline
+                            ? L('链路待恢复', 'Link Needs Fix')
+                            : L('已开启', 'Enabled')
+                          : L('未开启', 'Off')}
+                      </SettingsStatusPill>
+                    }
+                  />
+                </div>
 
-                  {/* 1. 启用开关 */}
-                  <div className="rounded-xl border border-zinc-200 px-3.5 py-3" data-settings-field="reaction-trigger-enabled">
-                    <div className="flex items-center justify-between gap-4">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[13px] font-medium text-zinc-900">
-                          {L('启用表情触发', 'Enable Emoji Trigger')}
-                        </p>
-                        <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-                          {L(
-                            '开启后，对本机器人所在群聊/私聊的任意消息贴指定表情即可自动派发任务（不影响机器人的消息已读表情）。',
-                            'When on, reacting to any message in this bot\'s chats dispatches a turn (does not affect the bot\'s read-receipt emoji).'
-                          )}
-                        </p>
+                {(activeBot && activeBotOffline || mainSessionMissing) && (
+                  <div className="space-y-2.5 border-b border-zinc-100 px-4 py-3">
+                    {activeBot && activeBotOffline && (
+                      <div data-testid="lark-reaction-bot-warning">
+                        <SettingsEmptyOrErrorCard
+                          kind="warning"
+                          compact
+                          title={
+                            larkConfig?.listeningDisabled
+                              ? L('当前实例已禁用机器人监听', 'Bot Listening Disabled on Instance')
+                              : activeBot.reactionResponseEnabled === false
+                                ? L('当前机器人关闭了「表情回应」', 'Emoji Reactions Turned Off on This Bot')
+                                : L('当前机器人尚未开启监听', 'This Bot Is Not Listening')
+                          }
+                          description={
+                            larkConfig?.listeningDisabled
+                              ? formatLarkListeningDisabledCopy(larkConfig.listeningDisabledSource, locale).reactionTriggerBannerDescription
+                              : L(
+                                  '请先开启此机器人的连接与表情监听，否则无法收到表情触发。',
+                                  'Enable this bot\'s connection and emoji listening first to receive emoji triggers.'
+                                )
+                          }
+                          actionLabel={
+                            onOpenListenerPipeline
+                              ? L('前往监听链路一键恢复', 'Open Listener Pipeline')
+                              : L('前往机器人设置', 'Open Bot Settings')
+                          }
+                          onAction={() => {
+                            if (onOpenListenerPipeline) {
+                              onOpenListenerPipeline();
+                            } else {
+                              onOpenBot(activeBot.appId, 1, { openDisplay: activeBot.reactionResponseEnabled === false });
+                            }
+                          }}
+                        />
                       </div>
+                    )}
+
+                    {mainSessionMissing && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <p className="text-[12px] font-medium text-amber-900">
+                            {L('路由指向主会话，但尚未认领主会话', 'Route targets Main Session, which is not adopted')}
+                          </p>
+                          <p className="mt-0.5 text-[11px] leading-4 text-amber-800">
+                            {L('请先认领主会话，或将下方命中后路由改选「先询问 / 独立轮次」。', 'Adopt a Main Session first, or choose Ask / Independent below.')}
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          data-testid="diag-fix-adopt-main-btn"
+                          onClick={triggerAdoptMain}
+                          className="inline-flex min-h-[40px] shrink-0 items-center gap-0.5 rounded-lg border border-amber-300 bg-white px-2.5 text-[11.5px] font-semibold text-amber-900 hover:bg-amber-50 sm:min-h-0 sm:h-7 sm:text-[11px]"
+                        >
+                          <span>{L('去认领主会话', 'Adopt Main Session')}</span>
+                          <ChevronRight size={11} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="divide-y divide-zinc-100">
+                  {/* 1. 启用开关 */}
+                  <SettingsRow
+                    fieldId="reaction-trigger-enabled"
+                    title={L('启用表情触发', 'Enable Emoji Trigger')}
+                    description={L(
+                      '开启后，对本机器人所在群聊/私聊的任意消息贴指定表情即可自动派发任务。',
+                      'When on, reacting to any message in this bot\'s chats dispatches a turn.'
+                    )}
+                    control={
                       <Switch
                         size="small"
                         className="shrink-0"
@@ -917,38 +919,40 @@ export function LarkReactionTriggerPanel({
                           }
                         }}
                       />
-                    </div>
-                  </div>
+                    }
+                  />
 
                   {/* 2. 触发 Emoji（多选，作默认兜底） */}
-                  <ReactionTriggerEmojiCard
-                    values={emojis}
-                    onChange={values => {
-                      setSavedNotice(undefined);
-                      setEmojiValidationError(undefined);
-                      setEmojis(values);
-                    }}
-                    enabled={enabled}
-                    required={enabled && enabledRuleEmojiCount === 0}
-                    title={
-                      emojiRules.length > 0
-                        ? L('通用触发表情（默认兜底）', 'General Trigger Emojis (Fallback)')
-                        : undefined
-                    }
-                    description={
-                      emojiRules.length > 0
-                        ? L(
-                            '未命中下方专属指令映射的表情将按默认路由处理；同一表情同时存在时优先走专属映射。',
-                            'Emojis not matched by any rule below fall back to the default route. Per-emoji rules take priority.'
-                          )
-                        : undefined
-                    }
-                    error={emojiValidationError}
-                  />
+                  <div className="px-4 py-3">
+                    <ReactionTriggerEmojiCard
+                      values={emojis}
+                      onChange={values => {
+                        setSavedNotice(undefined);
+                        setEmojiValidationError(undefined);
+                        setEmojis(values);
+                      }}
+                      enabled={enabled}
+                      required={enabled && enabledRuleEmojiCount === 0}
+                      title={
+                        emojiRules.length > 0
+                          ? L('通用触发表情（默认兜底）', 'General Trigger Emojis (Fallback)')
+                          : undefined
+                      }
+                      description={
+                        emojiRules.length > 0
+                          ? L(
+                              '未命中下方专属指令映射的表情将按默认路由处理；同一表情同时存在时优先走专属映射。',
+                              'Emojis not matched by any rule below fall back to the default route. Per-emoji rules take priority.'
+                            )
+                          : undefined
+                      }
+                      error={emojiValidationError}
+                    />
+                  </div>
 
                   {/* 2.5 按表情分别触发不同指令（可选） */}
                   <div
-                    className="rounded-xl border border-zinc-200 px-3.5 py-3"
+                    className="px-4 py-3"
                     data-settings-field="reaction-trigger-emoji-rules"
                     data-testid="lark-reaction-emoji-rules-section"
                   >
@@ -1238,20 +1242,17 @@ export function LarkReactionTriggerPanel({
                   </div>
 
                   {/* 3. 命中后路由（先询问 / 主会话 / 独立轮次） */}
-                  <div className="rounded-xl border border-zinc-200 px-3.5 py-3" data-settings-field="reaction-trigger-route">
-                    <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                      <div className="min-w-0">
-                        <p className="text-[13px] font-medium text-zinc-900">
-                          {L('命中后路由', 'Dispatch Route')}
-                        </p>
-                        <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-                          {route === 'ask'
-                            ? L('先询问：发轻量选择卡，由你决定发到主会话还是独立处理。', 'Ask first: sends a quick card to pick Main Session or Independent.')
-                            : route === 'independent'
-                              ? L('独立轮次：按高级区设置的复用粒度在独立会话中处理。', 'Independent: runs in an isolated session (scope configurable in Advanced).')
-                              : L(`主会话：直接汇入当前主会话（${companion.name}）处理。`, `Main session: dispatches directly into Main Session (${companion.name}).`)}
-                        </p>
-                      </div>
+                  <SettingsRow
+                    fieldId="reaction-trigger-route"
+                    title={L('命中后路由', 'Dispatch Route')}
+                    description={
+                      route === 'ask'
+                        ? L('先询问：发轻量选择卡，由你决定发到主会话还是独立处理。', 'Ask first: sends a quick card to pick Main Session or Independent.')
+                        : route === 'independent'
+                          ? L('独立轮次：按高级区设置的复用粒度在独立会话中处理。', 'Independent: runs in an isolated session (scope configurable in Advanced).')
+                          : L(`主会话：直接汇入当前主会话（${companion.name}）处理。`, `Main session: dispatches directly into Main Session (${companion.name}).`)
+                    }
+                    control={
                       <div className="w-full shrink-0 sm:w-[316px]">
                         <ReactionSegmented<LarkAvatarReactionRoute>
                           ariaLabel={L('命中后路由', 'Dispatch Route')}
@@ -1263,23 +1264,18 @@ export function LarkReactionTriggerPanel({
                           options={reactionRouteOptions}
                         />
                       </div>
-                    </div>
-                  </div>
+                    }
+                  />
 
                   {/* 4. 结果是否回发飞书 */}
-                  <div className="rounded-xl border border-zinc-200 px-3.5 py-3" data-settings-field="reaction-reply-enabled">
-                    <div className="flex items-center justify-between gap-4">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[13px] font-medium text-zinc-900">
-                          {L('将结果发回飞书', 'Reply Back to Lark')}
-                        </p>
-                        <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-                          {L(
-                            '任务完成后由本机器人将最终答复静默回复到原消息（不含思考与工具过程）；关闭时结果仅保存在 AgentDock 本地。',
-                            'Quietly posts the final answer back to the reacted message via this bot (without reasoning/tool chatter). Off = local only.'
-                          )}
-                        </p>
-                      </div>
+                  <SettingsRow
+                    fieldId="reaction-reply-enabled"
+                    title={L('将结果发回飞书', 'Reply Back to Lark')}
+                    description={L(
+                      '任务完成后将最终答复静默回复到原消息；关闭时结果仅留在本地。',
+                      'Quietly posts the final answer back to the reacted message. Off = local only.'
+                    )}
+                    control={
                       <Switch
                         size="small"
                         className="shrink-0"
@@ -1290,21 +1286,22 @@ export function LarkReactionTriggerPanel({
                           setReplyEnabled(checked);
                         }}
                       />
-                    </div>
+                    }
+                  >
                     {enabled && !replyEnabled && (
-                      <p className="mt-2 rounded-lg border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] leading-4 text-amber-800">
+                      <p className="rounded-lg border border-amber-200/80 bg-amber-50/70 px-2.5 py-1.5 text-[11px] leading-4 text-amber-800">
                         {L(
                           '提示：已开启表情触发，但「发回飞书」关闭——回答只会留在本地 AgentDock，不会回复到飞书群。',
                           'Note: Trigger is on while Reply Back is off — answers stay in AgentDock without posting to Lark.'
                         )}
                       </p>
                     )}
-                  </div>
+                  </SettingsRow>
 
                   {/* 飞书内快捷配置闭环提示 */}
                   <div
                     data-testid="lark-reaction-feishu-command-tip"
-                    className="flex items-start gap-2.5 rounded-xl border border-zinc-200/80 bg-zinc-50/70 px-3.5 py-2.5 text-[11.5px] leading-5 text-zinc-600"
+                    className="flex items-start gap-2.5 bg-zinc-50/55 px-4 py-2.5 text-[11.5px] leading-5 text-zinc-600"
                   >
                     <Terminal size={14} className="mt-0.5 shrink-0 text-zinc-400" />
                     <div className="min-w-0 flex-1">
@@ -1323,15 +1320,15 @@ export function LarkReactionTriggerPanel({
                         {L('/表情触发', '/emoji-trigger')}
                       </code>
                       {L(
-                        ' 即可唤起快捷设置卡或用指令调整以上 4 项（仅应用创建者 / 项目管理员 / 高权限白名单可改，变更自动记审计日志）。',
-                        ' to this bot to open the quick settings card or run commands for these 4 items (admin-only with audit log).'
+                        ' 即可唤起快捷设置卡。',
+                        ' to this bot to open the quick settings card.'
                       )}
                     </div>
                   </div>
                 </div>
               </SettingsCard>
 
-              {/* 高级策略折叠区：回发位置、独立会话复用粒度、目标范围、多机器人定向/仲裁、忽略机器人表情 */}
+              {/* 高级策略折叠区：扁平 divide-y 行，消除内层边框卡片套娃 */}
               <SettingsDisclosureSection
                 groupId="reaction-trigger-advanced"
                 icon={SlidersHorizontal}
@@ -1351,21 +1348,14 @@ export function LarkReactionTriggerPanel({
                       : L('全部消息', 'All messages')
                 ]}
               >
-                <div className="space-y-3" data-settings-field="reaction-trigger-advanced">
-                  {/* 回发位置（引用回复 / 开话题） */}
-                  <div className="rounded-xl border border-zinc-200 px-3.5 py-3">
-                    <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                      <div className="min-w-0">
-                        <p className="text-[13px] font-medium text-zinc-900">
-                          {L('飞书回发方式', 'Lark Reply Placement')}
-                        </p>
-                        <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-                          {L(
-                            '引用回复：引用原消息回复（若原消息在话题内则留在原话题）；开话题：以原消息为根开启新话题。',
-                            'Quote reply stays in original thread if any; Thread opens a new thread rooted at the reacted message.'
-                          )}
-                        </p>
-                      </div>
+                <div className="-mx-4 -my-3.5 divide-y divide-zinc-100" data-settings-field="reaction-trigger-advanced">
+                  <SettingsRow
+                    title={L('飞书回发方式', 'Lark Reply Placement')}
+                    description={L(
+                      '引用回复留在原话题内；开话题以原消息为根开启新话题。',
+                      'Quote reply stays in original thread if any; Thread opens a new thread.'
+                    )}
+                    control={
                       <div className="w-full shrink-0 sm:w-[240px]">
                         <ReactionSegmented<'reply' | 'thread'>
                           ariaLabel={L('飞书回发方式', 'Lark Reply Placement')}
@@ -1380,24 +1370,20 @@ export function LarkReactionTriggerPanel({
                           ]}
                         />
                       </div>
-                    </div>
-                  </div>
+                    }
+                  />
 
-                  {/* 独立会话复用粒度 */}
-                  <div className="rounded-xl border border-zinc-200 px-3.5 py-3" data-settings-field="reaction-session-scope">
-                    <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                      <div className="min-w-0">
-                        <p className="text-[13px] font-medium text-zinc-900">
-                          {L('独立会话复用粒度', 'Independent Session Scope')}
-                        </p>
-                        <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-                          {sessionScope === 'chat'
-                            ? L('同群共用一个该机器人的表情触发会话（推荐默认），连续贴表情保持上下文连贯。', 'Shares one reaction session per chat for this bot (default).')
-                            : sessionScope === 'thread'
-                              ? L('话题内按话题复用，主消息流按群复用。', 'Reuses per thread inside threads, and per chat in the main stream.')
-                              : L('每条被贴表情的消息单独新建一个独立会话。', 'Creates a fresh session for every reacted message.')}
-                        </p>
-                      </div>
+                  <SettingsRow
+                    fieldId="reaction-session-scope"
+                    title={L('独立会话复用粒度', 'Independent Session Scope')}
+                    description={
+                      sessionScope === 'chat'
+                        ? L('同群共用一个表情触发会话，连续贴表情保持上下文连贯。', 'Shares one reaction session per chat for this bot.')
+                        : sessionScope === 'thread'
+                          ? L('话题内按话题复用，主消息流按群复用。', 'Reuses per thread inside threads, and per chat in main stream.')
+                          : L('每条被贴表情的消息单独新建一个独立会话。', 'Creates a fresh session for every reacted message.')
+                    }
+                    control={
                       <div className="w-full shrink-0 sm:w-[316px]">
                         <ReactionSegmented<LarkAvatarReactionSessionScope>
                           ariaLabel={L('独立会话复用粒度', 'Independent Session Scope')}
@@ -1409,25 +1395,18 @@ export function LarkReactionTriggerPanel({
                           options={reactionSessionScopeOptions}
                         />
                       </div>
-                    </div>
-                  </div>
+                    }
+                  />
 
-                  {/* 目标消息范围、隐式定向与同群多机器人仲裁 */}
-                  <div
-                    className="space-y-3 rounded-xl border border-zinc-200 px-3.5 py-3"
-                    data-settings-field="reaction-multi-bot-direction"
-                  >
-                    <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                      <div className="min-w-0">
-                        <p className="text-[13px] font-medium text-zinc-900">
-                          {L('目标消息范围', 'Target Message Scope')}
-                        </p>
-                        <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-                          {targetScope === 'own_bot_messages'
-                            ? L('仅当被贴表情的消息由本机器人自己发出时触发，忽略人类和其他机器人的消息。', 'Triggers only on messages sent by this bot itself.')
-                            : L('支持对人类消息和本机器人消息贴表情触发（默认）。', 'Triggers on human messages and this bot\'s own messages (default).')}
-                        </p>
-                      </div>
+                  <SettingsRow
+                    fieldId="reaction-multi-bot-direction"
+                    title={L('目标消息范围', 'Target Message Scope')}
+                    description={
+                      targetScope === 'own_bot_messages'
+                        ? L('仅当被贴表情的消息由本机器人自己发出时触发。', 'Triggers only on messages sent by this bot itself.')
+                        : L('支持对人类消息和本机器人消息贴表情触发。', 'Triggers on human messages and this bot\'s own messages.')
+                    }
+                    control={
                       <div className="w-full shrink-0 sm:w-[300px]">
                         <ReactionSegmented<LarkAvatarReactionTargetScope>
                           ariaLabel={L('目标消息范围', 'Target Message Scope')}
@@ -1439,20 +1418,16 @@ export function LarkReactionTriggerPanel({
                           options={reactionTargetScopeOptions}
                         />
                       </div>
-                    </div>
+                    }
+                  />
 
-                    <div className="flex items-center justify-between gap-4 border-t border-zinc-100 pt-3">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[12.5px] font-medium text-zinc-900">
-                          {L('多机器人隐式定向（推荐）', 'Implicit Bot Direction (Recommended)')}
-                        </p>
-                        <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-                          {L(
-                            '目标消息由某个机器人发出时，仅对应发送方机器人响应，其余机器人按 target_not_self 忽略，消除同群抢答。',
-                            'When reacting to a bot-authored message, only that sending bot responds; others skip as target_not_self.'
-                          )}
-                        </p>
-                      </div>
+                  <SettingsRow
+                    title={L('多机器人隐式定向（推荐）', 'Implicit Bot Direction (Recommended)')}
+                    description={L(
+                      '目标消息由某个机器人发出时，仅对应发送方机器人响应，消除同群抢答。',
+                      'When reacting to a bot-authored message, only that sending bot responds.'
+                    )}
+                    control={
                       <Switch
                         size="small"
                         className="shrink-0"
@@ -1463,19 +1438,17 @@ export function LarkReactionTriggerPanel({
                           setDirected(checked);
                         }}
                       />
-                    </div>
+                    }
+                  />
 
-                    <div className="flex flex-col gap-2.5 border-t border-zinc-100 pt-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
-                      <div className="min-w-0">
-                        <p className="text-[12.5px] font-medium text-zinc-900">
-                          {L('同群多机器人仲裁', 'Same-Group Multi-Bot Arbitration')}
-                        </p>
-                        <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-                          {multiBotMode === 'ask'
-                            ? L('当同群多个机器人均命中同一条人类消息时，发轻量选择卡由你指定承接机器人。', 'When multiple bots match the same human message, sends one card to pick the bot.')
-                            : L('同群多机器人同时命中时，按配置顺序由首位机器人确定性承接，其余忽略。', 'Highest-priority matching bot runs deterministically; others skip.')}
-                        </p>
-                      </div>
+                  <SettingsRow
+                    title={L('同群多机器人仲裁', 'Same-Group Multi-Bot Arbitration')}
+                    description={
+                      multiBotMode === 'ask'
+                        ? L('同群多个机器人同时命中时，发轻量选择卡由你指定承接机器人。', 'When multiple bots match the same message, sends a card to pick one.')
+                        : L('同群多机器人同时命中时，按配置顺序由首位机器人确定性承接。', 'Highest-priority matching bot runs deterministically.')
+                    }
+                    control={
                       <div className="w-full shrink-0 sm:w-[300px]">
                         <ReactionSegmented<LarkAvatarReactionMultiBotMode>
                           ariaLabel={L('同群多机器人仲裁', 'Same-Group Multi-Bot Arbitration')}
@@ -1487,23 +1460,16 @@ export function LarkReactionTriggerPanel({
                           options={reactionMultiBotOptions}
                         />
                       </div>
-                    </div>
-                  </div>
+                    }
+                  />
 
-                  {/* 忽略机器人表情 */}
-                  <div className="rounded-xl border border-zinc-200 px-3.5 py-3">
-                    <div className="flex items-center justify-between gap-4">
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[13px] font-medium text-zinc-900">
-                          {L('忽略机器人添加的表情', 'Ignore Bot Reactions')}
-                        </p>
-                        <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-                          {L(
-                            '其他机器人/应用贴的表情不触发；系统自身添加的反馈表情始终排除。',
-                            'Ignores reactions added by bots or apps; system ack reactions are always excluded.'
-                          )}
-                        </p>
-                      </div>
+                  <SettingsRow
+                    title={L('忽略机器人添加的表情', 'Ignore Bot Reactions')}
+                    description={L(
+                      '其他机器人或应用贴的表情不触发；系统确认表情始终排除。',
+                      'Ignores reactions added by bots or apps; system ack reactions are always excluded.'
+                    )}
+                    control={
                       <Switch
                         size="small"
                         className="shrink-0"
@@ -1514,8 +1480,8 @@ export function LarkReactionTriggerPanel({
                           setIgnoreBots(checked);
                         }}
                       />
-                    </div>
-                  </div>
+                    }
+                  />
                 </div>
               </SettingsDisclosureSection>
 
@@ -1638,7 +1604,7 @@ export function LarkReactionTriggerPanel({
                     if (!validateBeforeSubmit()) return;
                     saveBotTrigger.mutate();
                   }}
-                  className="ui-press h-11 min-w-[96px] flex-1 rounded-xl bg-zinc-900 px-4 text-[14px] font-medium text-white hover:bg-zinc-700 active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-35 sm:h-auto sm:min-w-20 sm:flex-none sm:rounded-md sm:px-3 sm:py-1.5 sm:text-xs"
+                  className="ui-press h-11 min-w-[96px] flex-1 rounded-xl bg-accent px-4 text-[14px] font-medium text-accent-fg hover:opacity-90 active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-35 sm:h-auto sm:min-w-20 sm:flex-none sm:rounded-md sm:px-3 sm:py-1.5 sm:text-xs"
                 >
                   {saveBotTrigger.isPending ? L('保存中', 'Saving') : L('保存规则', 'Save Rules')}
                 </button>
