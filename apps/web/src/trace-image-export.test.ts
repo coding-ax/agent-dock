@@ -550,8 +550,8 @@ describe('TraceImageExportDialog bilingual UI & theme parity', () => {
     expect(sessionPane).not.toContain('turn-select-export-btn-');
     expect(sessionPane).not.toContain("id: 'select-share-image'");
 
-    // Restrained single entry + select-first flow wired cleanly
-    expect(sessionPane).toContain('testId="session-export-image-btn"');
+    // Restrained single entry + select-first flow wired cleanly (in ⋯ More menu)
+    expect(sessionPane).toContain("testId: 'session-export-image-btn'");
     expect(sessionPane).toContain('data-testid="timeline-multi-select-bar"');
     expect(sessionPane).toContain("id: 'export-image'");
   });

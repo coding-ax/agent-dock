@@ -11,7 +11,7 @@ import { triggerPwaInstall, usePwaInstall } from './pwa-install';
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type HTMLAttributes, type ReactNode } from 'react';
 import { useMount, useEventListener, useUpdateEffect, useLocalStorageState, useMemoizedFn } from 'ahooks';
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Archive, BarChart3, Bot, ChevronRight, Columns3, Folder, FolderPlus, GripVertical, LayoutDashboard, LoaderCircle, Maximize2, Menu, MessageSquare, Minimize2, MonitorDown, MoreHorizontal, PanelLeftOpen, Pin, Plus, RefreshCw, RotateCcw, Search, Settings, Smartphone, X, Zap } from 'lucide-react';
+import { AlertTriangle, Bot, ChevronRight, Columns3, Folder, FolderPlus, GripVertical, LayoutDashboard, LoaderCircle, Maximize2, Menu, MessageSquare, Minimize2, MoreHorizontal, PanelLeftOpen, Pin, Plus, RefreshCw, RotateCcw, Search, Settings, SquarePen, X, Zap } from 'lucide-react';
 import { isStewardSession } from '@agent-dock/agent-dock-shared';
 import { api, WebAccessDeniedError, type Agent, type AssistantState, type AssistantTask, type Project, type Session } from './api';
 import { useDockStore, type PaneTab, type PaneTabKind } from './store';
@@ -327,12 +327,12 @@ const SessionRow = memo(function SessionRow({ session, agent, botName, active, u
   const suffixTag = resolveSessionSuffixTag(session, { botName, locale, inMainTasksSection });
   const attention = !isOffline && (busyStates.has(session.state) || session.state === 'failed');
   const unreadDotTone = unread?.kind === 'waiting_approval' || unread?.kind === 'lifecycle_handoff'
-    ? 'bg-orange-500 ui-live-dot'
+    ? 'bg-warning ui-live-dot'
     : unread?.kind === 'failed'
-      ? 'bg-red-500'
+      ? 'bg-danger'
       : unread?.kind === 'notify' || unread?.kind === 'lifecycle_tidy'
-        ? 'bg-blue-500'
-        : 'bg-emerald-500';
+        ? 'bg-info'
+        : 'bg-success';
   const unreadLabel = unread?.kind === 'lifecycle_handoff'
     ? L('建议交接退休', 'Handover suggested')
     : unread?.kind === 'lifecycle_tidy'
@@ -343,15 +343,12 @@ const SessionRow = memo(function SessionRow({ session, agent, botName, active, u
           ? L('运行失败', 'Run failed')
           : L('有新完成回复', 'New completed reply');
   const trailing = isOffline
-    ? <span data-testid={`session-offline-badge-${session.id}`} className="text-[10.5px] font-medium text-zinc-400">{L('离线', 'Offline')}</span>
+    ? <span data-testid={`session-offline-badge-${session.id}`} className="text-micro font-medium text-zinc-400">{L('离线', 'Offline')}</span>
     : attention
       ? <SessionStateIndicator session={session} size={12}/>
       : unread
-        ? <span className="flex items-center gap-1.5">
-            <span className="text-[12px] tabular-nums text-zinc-400 max-md:hidden">{relativeTimeLabel(sessionActivityTime(session), Date.now(), locale)}</span>
-            <span aria-label={unreadLabel} className={`h-2 w-2 shrink-0 rounded-full ${unreadDotTone}`}/>
-          </span>
-        : <span className="text-[12px] tabular-nums text-zinc-400 max-md:hidden">{relativeTimeLabel(sessionActivityTime(session), Date.now(), locale)}</span>;
+        ? <span aria-label={unreadLabel} className={`h-1.5 w-1.5 shrink-0 rounded-full ${unreadDotTone}`}/>
+        : <span className="text-micro tabular-nums text-zinc-400 max-md:hidden">{relativeTimeLabel(sessionActivityTime(session), Date.now(), locale)}</span>;
   const rowRef = useRef<HTMLDivElement>(null);
   const longPress = useRef<{ timer?: ReturnType<typeof setTimeout>; start?: { x: number; y: number } }>({});
   const longPressed = useRef(false);
@@ -432,11 +429,11 @@ const SessionRow = memo(function SessionRow({ session, agent, botName, active, u
     data-session-id={session.id}
     data-node-id={session.nodeId ?? LOCAL_NODE_ID}
     data-node-offline={isOffline ? 'true' : undefined}
-    className={`group relative flex h-[34px] w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-left transition-[color,background-color,opacity] duration-150 ${active ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-700 hover:bg-zinc-100/60'} ${isOffline ? 'opacity-65' : ''} ${drag?.dragging ? 'opacity-40' : ''} ${drag?.over ? 'ring-1 ring-zinc-300' : ''}`}
+    className={`group relative flex h-8 w-full cursor-pointer items-center gap-2 rounded-lg px-2 text-left transition-[color,background-color,opacity] duration-150 ${active ? 'bg-zinc-100 font-medium text-zinc-900' : 'text-zinc-700 hover:bg-zinc-100/60'} ${isOffline ? 'opacity-65' : ''} ${drag?.dragging ? 'opacity-40' : ''} ${drag?.over ? 'ring-1 ring-zinc-300' : ''}`}
   >
     <SessionRowLeadingIcons session={session} agent={agent} noteOf={noteOf} adopted={adopted} showAgentIcon={showAgentIcon} active={active}/>
     {/* 行内不再放任何操作图标：重命名和归档都收进右键/长按菜单，避免 hover 时堆一排按钮。 */}
-    <SessionTitleEditor session={session} label={primary} nameClassName="min-w-0 flex-1 truncate text-[14px]" editRequest={renameRequest}/>
+    <SessionTitleEditor session={session} label={primary} nameClassName="min-w-0 flex-1 truncate text-body" editRequest={renameRequest}/>
     {suffixTag && (
       <span
         data-testid={`session-source-badge-${session.id}`}
@@ -2341,7 +2338,7 @@ export default function App() {
       onClick={() => setSidebarOpen(false)}
       className={`ui-mobile-scrim fixed inset-0 z-40 bg-scrim/25 md:hidden ${sidebarOpen ? 'visible opacity-100 pointer-events-auto' : 'invisible opacity-0 pointer-events-none'}`}
     />
-    <aside style={{ ['--sb-w' as string]: `${clampedSidebarWidth}px` }} className={`ui-sidebar-safe fixed inset-y-0 left-0 z-50 flex shrink-0 flex-col overflow-hidden border-r border-zinc-200 bg-rail shadow-[12px_0_36px_rgba(24,24,27,.08)] transition-transform duration-[260ms] ease-[cubic-bezier(.16,1,.3,1)] w-[286px] md:static md:z-20 md:translate-x-0 md:shadow-none ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'} ${sidebarCollapsed ? 'md:w-11' : 'md:w-[var(--sb-w)]'}`}>
+    <aside style={{ ['--sb-w' as string]: `${clampedSidebarWidth}px` }} className={`ui-sidebar-safe fixed inset-y-0 left-0 z-50 flex shrink-0 flex-col overflow-hidden border-r border-zinc-200 bg-rail shadow-3 transition-transform duration-[260ms] ease-[cubic-bezier(.16,1,.3,1)] w-[286px] md:static md:z-20 md:translate-x-0 md:shadow-none ${sidebarOpen ? 'translate-x-0' : '-translate-x-full'} ${sidebarCollapsed ? 'md:w-11' : 'md:w-[var(--sb-w)]'}`}>
       {!sidebarCollapsed && <div onPointerDown={event => { event.preventDefault(); resizeStart.current = { x: event.clientX, width: clampedSidebarWidth }; setResizingSidebar(true); }} title={L('拖拽调整宽度，拖到最窄可收起', 'Drag to resize; drag narrowest to collapse')} className="absolute inset-y-0 right-0 z-20 hidden w-1.5 cursor-col-resize touch-none bg-transparent hover:bg-blue-400/30 md:block"/>}
       <div className={`flex h-full w-full min-w-0 flex-col ${sidebarCollapsed ? 'md:hidden' : ''}`}>
       <div className="flex h-14 w-full min-w-[200px] items-center gap-1.5 pl-2 pr-2.5">
@@ -2385,7 +2382,7 @@ export default function App() {
         <SidebarPwaInstallButton pwa={pwa}/>
       </div>
       <div className="flex min-w-0 flex-col gap-1 px-2.5">
-        <button onClick={startNewConversation} aria-label={L('新建对话', 'New Chat')} className="ui-press flex h-9 w-full min-w-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 text-[14px] font-medium text-zinc-700 hover:bg-zinc-100 active:bg-zinc-200/60"><Plus size={16} className="shrink-0"/><span className="truncate">{L('新建对话', 'New Chat')}</span></button>
+        <button onClick={startNewConversation} aria-label={L('新建对话', 'New Chat')} className="ui-press flex h-8 w-full min-w-0 items-center gap-2 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-2.5 text-body font-medium text-zinc-800 hover:bg-zinc-50 active:bg-zinc-100"><SquarePen size={16} className="shrink-0 text-zinc-600"/><span className="truncate">{L('新建对话', 'New Chat')}</span><span className="ml-auto shrink-0 font-sans text-micro text-zinc-400">⌘N</span></button>
         <HoverTooltip content={L('工作台：事项总览与实时看板（⌘⇧B）', 'Workspace: Workstreams & Live Board (⌘⇧B)')} side="right">
         <button
           type="button"
@@ -2638,20 +2635,20 @@ export default function App() {
                             >
                               <ChevronRight size={12} className={`shrink-0 text-zinc-400 transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${collapsed ? '' : 'rotate-90'}`}/>
                               <MessageSquare size={12} className="shrink-0 text-zinc-400"/>
-                              <span className="min-w-0 flex-1 truncate">{L('新建会话', 'Conversations')}</span>
-                              {regularBusyCount > 0 && collapsed && <span className="ui-status-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500"/>}
+                              <span className="min-w-0 flex-1 truncate">{L('对话', 'Conversations')}</span>
+                              {regularBusyCount > 0 && collapsed && <span className="ui-status-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-info"/>}
                               {collapsed && <SectionHeaderUnreadDot sessions={timeViewSections.regular} enabled={localNotifyPrefs.sidebarUnreadDot}/>}
-                              <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-[11px] tabular-nums text-zinc-500">{timeViewSections.regular.length}</span>
+                              <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-micro tabular-nums text-zinc-500">{timeViewSections.regular.length}</span>
                             </button>
                             {showFocusBtn && (
                               <HoverTooltip
-                                content={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看新建会话', 'Focus Conversations')}
+                                content={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看对话', 'Focus Conversations')}
                                 side="top"
                               >
                                 <button
                                   type="button"
                                   data-testid="sidebar-section-regular-focus"
-                                  aria-label={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看新建会话', 'Focus Conversations')}
+                                  aria-label={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看对话', 'Focus Conversations')}
                                   aria-pressed={focusMeta.isFocusedSolo}
                                   onClick={() => focusSidebarSection('regular')}
                                   className={`ui-press grid h-6 w-6 shrink-0 place-items-center rounded-md transition-colors ${focusMeta.isFocusedSolo ? 'bg-zinc-200/80 text-zinc-900' : 'text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700'}`}
@@ -2830,10 +2827,10 @@ export default function App() {
                         >
                           <ChevronRight size={12} className={`shrink-0 text-zinc-400 transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${collapsed ? '' : 'rotate-90'}`}/>
                           <Bot size={12} className="shrink-0 text-zinc-400"/>
-                          <span className="min-w-0 flex-1 truncate">{L('自动 / 机器会话', 'Automated')}</span>
-                          {machineBusyCount > 0 && <span className="ui-status-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500"/>}
+                          <span className="min-w-0 flex-1 truncate">{L('自动任务', 'Automated')}</span>
+                          {machineBusyCount > 0 && <span className="ui-status-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-info"/>}
                           {collapsed && <SectionHeaderUnreadDot sessions={timeViewSections.machine} enabled={localNotifyPrefs.sidebarUnreadDot}/>}
-                          <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-[11px] tabular-nums text-zinc-500">{timeViewSections.machine.length}</span>
+                          <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-micro tabular-nums text-zinc-500">{timeViewSections.machine.length}</span>
                         </button>
                         {!collapsed && (
                           <VirtualScrollArea
@@ -2894,23 +2891,16 @@ export default function App() {
         onShare={() => { setSidebarOpen(false); openAppDialog('share'); }}
       />
       </div>
-      {/* 收起态细条（仅桌面）：展开 + 快捷新建 + 精简设置与飞书/工具入口 */}
+      {/* 收起态细条（仅桌面）：精简为 6 个核心图标（展开 / 新建对话 / 工作台 / 搜索 + 底部永不休眠指示点与设置） */}
       <div data-testid="collapsed-sidebar-strip" className={`hidden h-full w-full flex-col items-center gap-1 py-3 ${sidebarCollapsed ? 'md:flex' : ''}`}>
         <HoverTooltip content={L('展开会话列表', 'Expand sidebar')} side="right"><button type="button" onClick={() => setSidebarCollapsed(false)} aria-label={L('展开会话列表', 'Expand sidebar')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-600 hover:bg-white hover:text-zinc-900"><PanelLeftOpen size={16}/></button></HoverTooltip>
-        <HoverTooltip content={L('新建对话', 'New Chat')} side="right"><button type="button" onClick={startNewConversation} aria-label={L('新建对话', 'New Chat')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-600 hover:bg-white hover:text-zinc-900"><Plus size={16}/></button></HoverTooltip>
-        <HoverTooltip content={L('工作台：事项总览与实时看板（⌘⇧B）', 'Workspace: Workstreams & Live Board (⌘⇧B)')} side="right"><button type="button" onClick={() => openBoard()} aria-label={L('工作台', 'Workspace')} aria-current={boardRoute.active ? 'page' : undefined} className={`ui-press grid h-8 w-8 place-items-center rounded-lg transition-colors ${boardRoute.active ? 'bg-zinc-900 text-white' : 'text-zinc-600 hover:bg-white hover:text-zinc-900'}`}><Columns3 size={16}/></button></HoverTooltip>
+        <HoverTooltip content={L('新建对话', 'New Chat')} side="right"><button type="button" onClick={startNewConversation} aria-label={L('新建对话', 'New Chat')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-600 hover:bg-white hover:text-zinc-900"><SquarePen size={16}/></button></HoverTooltip>
+        <HoverTooltip content={L('工作台：事项总览与实时看板（⌘⇧B）', 'Workspace: Workstreams & Live Board (⌘⇧B)')} side="right"><button type="button" onClick={() => openBoard()} aria-label={L('工作台', 'Workspace')} aria-current={boardRoute.active ? 'page' : undefined} className={`ui-press grid h-8 w-8 place-items-center rounded-lg transition-colors ${boardRoute.active ? 'bg-accent text-accent-fg' : 'text-zinc-600 hover:bg-white hover:text-zinc-900'}`}><Columns3 size={16}/></button></HoverTooltip>
         <HoverTooltip content={L('搜索会话（⌘K）', 'Search Sessions (⌘K)')} side="right"><button type="button" onClick={openSearch} aria-label={L('搜索会话', 'Search Sessions')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-600 hover:bg-white hover:text-zinc-900"><Search size={16}/></button></HoverTooltip>
-        <CompanionStripButton/>
 
         <span className="mt-auto flex flex-col items-center gap-1">
-          <HoverTooltip content={t('settings.center.footer.usageTooltip')} side="right"><button type="button" onClick={() => openAppDialog('usage')} aria-label={t('settings.center.footer.usage')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-white hover:text-zinc-900"><BarChart3 size={15}/></button></HoverTooltip>
-          <HoverTooltip content={archivedSessions.length > 0 ? t('settings.center.footer.archivedTooltip', { count: archivedSessions.length }) : L('归档会话（查看或恢复历史对话）', 'Archived Sessions (Browse or restore archived chats)')} side="right"><button type="button" onClick={() => openAppDialog('archived')} aria-label={L('归档会话', 'Archived Sessions')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-white hover:text-zinc-900"><Archive size={15}/></button></HoverTooltip>
           <KeepAwakeMenuButton enabled={!webDenied} compact side="right" testId="collapsed-keep-awake-trigger"/>
-          <LarkQuickTriggerButton compact side="right" larkConfig={larkConfig.data} onClick={() => openAppDialog('lark')} testId="collapsed-lark-trigger"/>
-          <QuickThemeToggleButton compact side="right"/>
           <HoverTooltip content={t('settings.menu.tooltipDefault')} side="right"><button type="button" data-testid="collapsed-settings-trigger" aria-haspopup="dialog" onClick={() => openAppDialog('settings')} aria-label={L('打开设置中心', 'Open Settings Center')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-white hover:text-zinc-900"><Settings size={15}/></button></HoverTooltip>
-          {pwa.visible && pwa.canPrompt && <HoverTooltip content={pwa.installing ? L('等待确认安装…', 'Waiting for install confirmation…') : L('安装为桌面应用（独立窗口运行 PWA）', 'Install as Desktop App (Standalone PWA window)')} side="right"><button type="button" disabled={pwa.installing} onClick={() => void triggerPwaInstall()} aria-label={L('安装为桌面应用', 'Install as Desktop App')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-white hover:text-zinc-900 disabled:opacity-50"><MonitorDown size={15}/></button></HoverTooltip>}
-          <HoverTooltip content={t('settings.menu.shareTooltip')} side="right"><button type="button" onClick={() => openAppDialog('share')} aria-label={t('settings.menu.shareAria')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-white hover:text-zinc-900"><Smartphone size={15}/></button></HoverTooltip>
         </span>
       </div>
     </aside>

@@ -407,14 +407,14 @@ function PaneToggleButton({ open, onToggle }: { open: boolean; onToggle(): void 
   return <IconButton label={open ? L("隐藏副屏", "Hide Side Pane") : L("显示副屏", "Show Side Pane")} active={open} onClick={onToggle}><PanelRight size={15}/></IconButton>;
 }
 
-type SessionMenuItem = { id: string; label: string; icon: ReactNode; trailing?: ReactNode; danger?: boolean; disabled?: boolean; mobileOnly?: boolean; onSelect(): void };
+type SessionMenuItem = { id: string; testId?: string; label: string; icon: ReactNode; trailing?: ReactNode; danger?: boolean; disabled?: boolean; readOnly?: boolean; mobileOnly?: boolean; onSelect(): void };
 type SessionMenuGroup = { items: SessionMenuItem[] };
 type MenuIndicatorTone = 'alert' | 'warning' | 'active';
 
 const menuIndicatorDotClass: Record<MenuIndicatorTone, string> = {
-  alert: 'bg-red-500',
-  warning: 'bg-amber-500',
-  active: 'bg-emerald-500'
+  alert: 'bg-danger',
+  warning: 'bg-warning',
+  active: 'bg-success'
 };
 
 /** 会话标题栏的 ⋯ 菜单：分组收纳所有会话级与主会话辅助操作，支持上下键、回车、Esc 与轻微状态点感知。 */
@@ -456,17 +456,25 @@ function SessionMenu({ groups, indicator, tooltip }: { groups: SessionMenuGroup[
       </button>
     </HoverTooltip>
     <ExitGate open={open} ms={150}>
-      <div ref={menu} role="menu" aria-label={L("会话操作", "Session Actions")} data-placement="top-end" className="ui-popover absolute right-0 top-[calc(100%+6px)] z-50 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl border border-zinc-200 bg-white p-1.5 shadow-[0_16px_48px_rgba(0,0,0,.16)]">
+      <div ref={menu} role="menu" aria-label={L("会话操作", "Session Actions")} data-placement="top-end" className="ui-popover absolute right-0 top-[calc(100%+6px)] z-50 w-72 max-w-[calc(100vw-1.5rem)] rounded-xl border border-zinc-200 bg-elevated p-1.5 shadow-2">
         {groups.map((group, index) => {
           const groupIsMobileOnly = group.items.every(item => item.mobileOnly);
           const allPrecedingMobileOnly = index > 0 && groups.slice(0, index).every(prev => prev.items.every(item => item.mobileOnly));
           return <div key={index} className={groupIsMobileOnly ? 'sm:hidden' : undefined}>
             {index > 0 && <div className={`my-1 border-t border-zinc-100 ${allPrecedingMobileOnly ? 'sm:hidden' : ''}`}/>}
-            {group.items.map(item => <button key={item.id} type="button" role="menuitem" data-testid={`session-menu-item-${item.id}`} disabled={item.disabled} onClick={() => { close(); item.onSelect(); }} className={`ui-press h-[34px] w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13.5px] disabled:cursor-not-allowed disabled:opacity-40 ${item.mobileOnly ? 'flex sm:hidden' : 'flex'} ${item.danger ? 'text-red-600 hover:bg-red-50' : 'text-zinc-700 hover:bg-zinc-100'}`}>
-              <span className={`shrink-0 ${item.danger ? 'text-red-500' : 'text-zinc-500'}`}>{item.icon}</span>
-              <span className="min-w-0 flex-1 truncate">{item.label}</span>
-              {item.trailing}
-            </button>)}
+            {group.items.map(item => item.readOnly ? (
+              <div key={item.id} data-testid={item.testId ?? `session-menu-item-${item.id}`} className={`h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-caption text-zinc-500 ${item.mobileOnly ? 'flex sm:hidden' : 'flex'}`}>
+                <span className="shrink-0 text-zinc-400">{item.icon}</span>
+                <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                {item.trailing}
+              </div>
+            ) : (
+              <button key={item.id} type="button" role="menuitem" data-testid={item.testId ?? `session-menu-item-${item.id}`} disabled={item.disabled} onClick={() => { close(); item.onSelect(); }} className={`ui-press h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-body disabled:cursor-not-allowed disabled:opacity-40 ${item.mobileOnly ? 'flex sm:hidden' : 'flex'} ${item.danger ? 'text-danger hover:bg-red-50' : 'text-zinc-700 hover:bg-zinc-100'}`}>
+                <span className={`shrink-0 ${item.danger ? 'text-danger' : 'text-zinc-500'}`}>{item.icon}</span>
+                <span className="min-w-0 flex-1 truncate">{item.label}</span>
+                {item.trailing}
+              </button>
+            ))}
           </div>;
         })}
       </div>
@@ -4643,7 +4651,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         onSelect: () => openAppDialog('schedule', { sessionId: session.id })
       } satisfies SessionMenuItem] : []),
       ...(session.systemPrompt ? [{ id: 'system-prompt', label: L("查看系统提示词", "View System Prompt"), icon: <BookOpen size={16}/>, onSelect: () => openAppDialog('system-prompt', { sessionId: session.id }) } satisfies SessionMenuItem] : []),
-      { id: 'export-image', label: shareSelectMode ? L("退出图片选择", "Exit Image Selection") : L("导出对话图片", "Export as Image"), icon: <ImageDown size={16}/>, disabled: selectableShareItems.length === 0, onSelect: () => { if (shareSelectMode) exitShareSelectMode(); else enterShareSelectMode(); } },
+      { id: 'export-image', testId: 'session-export-image-btn', label: shareSelectMode ? L("退出图片选择", "Exit Image Selection") : L("导出对话图片", "Export as Image"), icon: <ImageDown size={16}/>, disabled: selectableShareItems.length === 0, onSelect: () => { if (shareSelectMode) exitShareSelectMode(); else enterShareSelectMode(); } },
       { id: 'export-trace', label: L("导出 Trace", "Export Trace"), icon: <FileDown size={16}/>, onSelect: () => openAppDialog('export-trace', { sessionId: session.id }) },
       ...(secondary && onOpenRawLog ? [{ id: 'raw-log', label: L("原始日志", "Raw Logs"), icon: <ScrollText size={16}/>, onSelect: () => onOpenRawLog(session.id) } satisfies SessionMenuItem] : [])
     ] },
@@ -4660,8 +4668,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     ...(!isMain && (adoptState.canAdopt || adoptState.task) ? [{ items: [
       ...(adoptState.canAdopt ? [{
         id: 'adopt-session',
-        label: L(`交给${adoptState.companionName}接管`, `Hand over to ${adoptState.companionName}`),
-        icon: <PawPrint size={16} className="text-amber-600"/>,
+        testId: 'session-adopt-trigger',
+        label: L(`交给${adoptState.companionName}跟进`, `Hand over to ${adoptState.companionName}`),
+        icon: <PawPrint size={16} className="text-warning"/>,
         onSelect: () => openAppDialog('adopt-session', { sessionId: session.id })
       } satisfies SessionMenuItem] : []),
       ...(adoptState.task ? [{
@@ -4677,7 +4686,23 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         icon: <Unlink size={16}/>,
         onSelect: () => setReleaseConfirm(true)
       } satisfies SessionMenuItem] : [])
-    ] }] : [])
+    ] }] : []),
+    { items: [
+      {
+        id: 'session-runtime-info',
+        readOnly: true,
+        label: effectiveEngine === 'herder'
+          ? L('运行方式：终端模式', 'Mode: Terminal')
+          : L('运行方式：结构化模式', 'Mode: Structured'),
+        icon: <Server size={15}/>,
+        trailing: (
+          <span className="max-w-[100px] truncate text-micro text-zinc-400">
+            {isRemoteSession ? (session.nodeName ?? session.nodeId) : session.sshHost ? `SSH · ${session.sshHost}` : L('本机', 'Local')}
+          </span>
+        ),
+        onSelect: () => undefined
+      }
+    ] }
   ];
   const sshConnectionState = session.sshHost ? session.engineMeta?.remoteConnectionState : undefined;
   const sshRemoteError = session.sshHost ? session.engineMeta?.remoteError : undefined;
@@ -5385,7 +5410,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   // 表现为右栏内容只占左上角一块。
   return <div ref={paneRootRef} data-session-pane={pane} className={`flex h-full min-w-0 w-full overflow-hidden ${secondary ? 'border-l border-zinc-200' : ''}`}>
     <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
-      {phoneHeader ?? <header className="ui-session-topbar flex min-w-0 shrink-0 items-center gap-1.5 border-b border-zinc-200 bg-canvas px-2.5 sm:px-4">
+      {phoneHeader ?? <header className="ui-session-topbar flex h-12 min-w-0 shrink-0 items-center gap-1.5 border-b border-zinc-200 bg-canvas px-2.5 sm:px-4">
         <span className="mr-0.5 md:hidden"><IconButton label={L("打开会话列表", "Open Session List")} onClick={onOpenSidebar}><Menu size={16}/></IconButton></span>
         {isMain ? <CompanionHeader agentId={session.agentId} agentName={agent?.name} agentSlot={agentUsageTrigger}/> : <div className="min-w-0 flex-1 overflow-hidden">
           <div className="flex min-w-0 items-center gap-1.5">
@@ -5403,18 +5428,23 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                 }}
                 placeholder={sessionLabel(session, agent?.name)}
                 aria-label={L("编辑会话标题", "Edit Session Title")}
-                className={`ui-field h-6 min-w-0 flex-1 rounded-md border border-zinc-300 bg-white px-2 text-[13px] font-semibold text-zinc-900 ${titleFlash.flashClass}`}
+                className={`ui-field h-7 min-w-0 flex-1 rounded-md border border-zinc-300 bg-white px-2 text-title font-semibold text-zinc-900 ${titleFlash.flashClass}`}
               />
             ) : (
-              <div
+              <button
+                type="button"
+                onClick={() => {
+                  setHeaderTitleDraft(session.customTitle ?? '');
+                  setEditingHeaderTitle(true);
+                }}
                 onDoubleClick={() => {
                   setHeaderTitleDraft(session.customTitle ?? '');
                   setEditingHeaderTitle(true);
                 }}
-                className={`min-w-0 truncate rounded px-0.5 text-[14px] font-semibold leading-tight text-zinc-900 ${titleFlash.flashClass}`}
+                className={`min-w-0 truncate rounded px-0.5 text-left text-title font-semibold leading-tight text-zinc-900 transition-colors hover:text-zinc-700 ${titleFlash.flashClass}`}
               >
                 {sessionLabel(session, agent?.name)}
-              </div>
+              </button>
             )}
             <AiTextAssistControl
               mode="title_generate"
@@ -5473,13 +5503,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                       highlight: adoptState.task!.id,
                       ...(isNonMainTaskOwner && taskOwnerId ? { scope: { kind: 'session', sessionId: taskOwnerId } } : {})
                     })}
-                    className={`ui-press inline-flex h-[20px] shrink-0 items-center gap-1 rounded-full border px-1.5 text-[11px] font-medium leading-none transition-colors ${
-                      isNonMainTaskOwner
-                        ? 'border-sky-200 bg-sky-50 text-sky-700 hover:border-sky-300 hover:bg-sky-100 dark:text-sky-300'
-                        : 'border-amber-200 bg-amber-50 text-amber-700 hover:border-amber-300 hover:bg-amber-100'
-                    }`}
+                    className="ui-press inline-flex h-5 shrink-0 items-center gap-1 rounded-md bg-zinc-100 px-1.5 text-micro font-medium text-zinc-600 transition-colors hover:bg-zinc-200/70 hover:text-zinc-900"
                   >
-                    {isNonMainTaskOwner ? <Zap size={10} className="shrink-0 text-sky-600 dark:text-sky-400"/> : <PawPrint size={10} className="shrink-0 text-amber-600"/>}
+                    {isNonMainTaskOwner ? <Zap size={10} className="shrink-0 text-info"/> : <PawPrint size={10} className="shrink-0 text-warning"/>}
                     <span className="max-sm:hidden">
                       {isNonMainTaskOwner
                         ? L("SuperAgent 便签", "SuperAgent Note")
@@ -5490,38 +5516,28 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               );
             })()}
             {(session.archivedAt || mainNeedsRestart) && engineBadge}
-            {isRemoteSession && (
+            {isRemoteSession ? (
               <HoverTooltip content={isRemoteNodeOffline
                 ? L(`远端节点「${session.nodeName ?? session.nodeId}」当前离线`, `Remote node "${session.nodeName ?? session.nodeId}" is offline`)
                 : L(`运行于远端节点「${session.nodeName ?? session.nodeId}」`, `Running on remote node "${session.nodeName ?? session.nodeId}"`)}
               >
                 <span
                   data-testid="session-header-node-badge"
-                  className={`inline-flex h-[20px] max-w-[84px] shrink-0 items-center gap-1 rounded-full border px-1.5 text-[11px] font-medium leading-none sm:max-w-[140px] ${
-                    isRemoteNodeOffline
-                      ? 'border-zinc-200 bg-zinc-100/90 text-zinc-500'
-                      : 'border-zinc-200/90 bg-zinc-50 text-zinc-600'
-                  }`}
+                  className="inline-flex h-5 max-w-[96px] shrink-0 items-center gap-1 rounded-md bg-zinc-100 px-1.5 text-micro font-medium text-zinc-600 sm:max-w-[140px]"
                 >
-                  <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${isRemoteNodeOffline ? 'bg-zinc-400' : 'bg-emerald-500'}`}/>
+                  <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${isRemoteNodeOffline ? 'bg-zinc-400' : 'bg-success'}`}/>
                   <Server size={10} className="shrink-0 text-zinc-400"/>
                   <span className="truncate">{session.nodeName ?? session.nodeId}</span>
                 </span>
               </HoverTooltip>
-            )}
-            {session.sshHost && (() => {
-              const badgeTone = sshConnectionState === 'unreachable'
-                ? 'border-red-200 bg-red-50 text-red-700'
-                : sshConnectionState === 'reconnecting'
-                  ? 'border-amber-200 bg-amber-50 text-amber-800'
-                  : 'border-sky-200 bg-sky-50 text-sky-700';
+            ) : session.sshHost ? (() => {
               const dotTone = sshConnectionState === 'unreachable'
-                ? 'bg-red-500'
+                ? 'bg-danger'
                 : sshConnectionState === 'reconnecting'
-                  ? 'bg-amber-500 animate-pulse'
+                  ? 'bg-warning ui-status-pulse'
                   : sshConnectionState === 'connected'
-                    ? 'bg-emerald-500'
-                    : 'bg-sky-500';
+                    ? 'bg-success'
+                    : 'bg-info';
               const statusSuffix = sshConnectionState === 'unreachable'
                 ? L(' · 暂未连上', ' · Unreachable')
                 : sshConnectionState === 'reconnecting'
@@ -5548,16 +5564,16 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                   <span
                     data-testid="ssh-session-badge"
                     data-ssh-state={sshConnectionState ?? 'detached'}
-                    className={`inline-flex shrink-0 items-center gap-1 rounded border px-1.5 py-px text-[11px] font-medium leading-4 max-sm:hidden ${badgeTone}`}
+                    className="inline-flex h-5 shrink-0 items-center gap-1 rounded-md bg-zinc-100 px-1.5 text-micro font-medium text-zinc-600 max-sm:hidden"
                   >
                     <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotTone}`}/>
                     <span>SSH · {session.sshHost}{statusSuffix}</span>
                   </span>
                 </HoverTooltip>
               );
-            })()}
+            })() : null}
           </div>
-          <div className="mt-0.5 flex min-w-0 items-center gap-1 text-[12px] leading-4 text-zinc-500 sm:gap-1.5">
+          <div className="mt-0.5 flex min-w-0 items-center gap-1 text-caption leading-4 text-zinc-500 sm:gap-1.5">
             {agentUsageTrigger}
             <span className="shrink-0 text-zinc-300">·</span>
             <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${stateTone[session.state] ?? 'bg-zinc-400'} ${sessionBusy ? 'ui-live-ring' : ''}`}/>
@@ -5569,7 +5585,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             </span>
           </div>
         </div>}
-        <div className="ml-auto flex shrink-0 items-center gap-1">
+        <div data-testid="session-header-slots" className="ml-auto flex shrink-0 items-center gap-1">
           {!isMain && (isSessionOrchestratorActive(session) || ownedTasks.length > 0) && (
             <HoverTooltip content={L(`查看本会话派出的便签任务（共 ${ownedTasks.length} 条）`, `View sticky notes dispatched by this session (${ownedTasks.length})`)}>
               <button
@@ -5579,48 +5595,17 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                 onClick={() => useCompanionStore.getState().openDrawer({
                   scope: { kind: 'session', sessionId: session.id, title: sessionLabel(session, agent?.name) }
                 })}
-                className="ui-press hidden h-8 shrink-0 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2 text-[12px] font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 sm:inline-flex"
+                className="ui-press hidden h-8 shrink-0 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2 text-caption font-medium text-zinc-700 transition-[width,opacity,background-color,border-color,color] duration-180 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 sm:inline-flex"
               >
-                <StickyNote size={13} className="shrink-0 text-sky-600 dark:text-sky-400"/>
+                <StickyNote size={14} className="shrink-0 text-zinc-500"/>
                 <span className="hidden md:inline">{L("便签", "Notes")}</span>
-                <span className={`inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-[10.5px] font-semibold tabular-nums ${
-                  ownedRunningCount > 0 ? 'bg-blue-500 text-white' : 'bg-zinc-100 text-zinc-600'
+                <span className={`inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-micro font-semibold tabular-nums ${
+                  ownedRunningCount > 0 ? 'bg-info text-white' : 'bg-zinc-100 text-zinc-600'
                 }`}>
                   {ownedTasks.length}
                 </span>
               </button>
             </HoverTooltip>
-          )}
-          {adoptState.canAdopt && (
-            <HoverTooltip content={L(`交给${adoptState.companionName}接管（无损纳编为便签子会话）`, `Hand over to ${adoptState.companionName} (enroll as sticky note)`)}>
-              <button
-                type="button"
-                data-testid="session-adopt-trigger"
-                aria-label={L(`交给${adoptState.companionName}接管`, `Hand over to ${adoptState.companionName}`)}
-                onClick={() => openAppDialog('adopt-session', { sessionId: session.id })}
-                className={`ui-press mr-0.5 hidden h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/80 text-[12px] font-medium text-amber-700 transition-colors hover:border-amber-300 hover:bg-amber-100 sm:inline-flex ${paneOpen || secondary ? '2xl:w-auto 2xl:px-2.5' : 'lg:w-auto lg:px-2.5'}`}
-              >
-                <PawPrint size={14} className="shrink-0 text-amber-600"/>
-                <span className={paneOpen || secondary ? 'hidden 2xl:inline' : 'hidden lg:inline'}>{L("小猫接管", "Adopt")}</span>
-              </button>
-            </HoverTooltip>
-          )}
-          <div className="hidden sm:block">
-            <OpenWorkspaceButton
-              cwd={session.cwd}
-              nodeId={session.nodeId}
-              sshHost={session.sshHost}
-              accessKind={systemCapabilities.data?.accessKind}
-              openers={systemOpeners.data}
-              onError={message => syncToastRef.current.show(message, 'error')}
-            />
-          </div>
-          {effectiveCapabilities.liveTerminalAttach && !secondary && onOpenTerminal && (
-            <span className="hidden sm:contents">
-              <IconButton label={L("打开实时 Agent 终端", "Open Live Agent Terminal")} onClick={onOpenTerminal}>
-                <Terminal size={15}/>
-              </IconButton>
-            </span>
           )}
           {inboxEnabled && !secondary && (
             <IconButton
@@ -5644,25 +5629,37 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               <span className="relative grid place-items-center">
                 <Inbox size={15}/>
                 {decisionInbox.active.length > 0 ? (
-                  <i aria-hidden="true" data-testid="decision-inbox-trigger-attn-dot" className="ui-attn-dot absolute -right-[3px] -top-[2px] h-1.5 w-1.5 rounded-full"/>
+                  <span
+                    aria-hidden="true"
+                    data-testid="decision-inbox-trigger-attn-dot"
+                    className="absolute -right-1.5 -top-1.5 grid h-3.5 min-w-3.5 place-items-center rounded-full bg-warning px-0.5 text-[9px] font-semibold leading-none tabular-nums text-white"
+                  >
+                    {decisionInbox.active.length > 9 ? '9+' : decisionInbox.active.length}
+                  </span>
                 ) : backgroundReviewCount > 0 ? (
                   <i aria-hidden="true" data-testid="decision-inbox-trigger-review-dot" className="ui-review-dot absolute -right-[3px] -top-[2px] h-1.5 w-1.5 rounded-full"/>
                 ) : null}
               </span>
             </IconButton>
           )}
+          <div className="hidden sm:block">
+            <OpenWorkspaceButton
+              cwd={session.cwd}
+              nodeId={session.nodeId}
+              sshHost={session.sshHost}
+              accessKind={systemCapabilities.data?.accessKind}
+              openers={systemOpeners.data}
+              onError={message => syncToastRef.current.show(message, 'error')}
+            />
+          </div>
+          {effectiveCapabilities.liveTerminalAttach && !secondary && onOpenTerminal && (
+            <span className="hidden sm:contents">
+              <IconButton label={L("打开实时 Agent 终端", "Open Live Agent Terminal")} onClick={onOpenTerminal}>
+                <Terminal size={15}/>
+              </IconButton>
+            </span>
+          )}
           <IconButton label={L(`搜索对话内容（${shortcutLabel('f')}）`, `Search conversation (${shortcutLabel('f')})`)} active={searchOpen} onClick={() => { if (searchOpen) closeTimelineSearch(); else openTimelineSearch(); }}><Search size={15}/></IconButton>
-          <span className="hidden sm:contents">
-            <IconButton
-              testId="session-export-image-btn"
-              label={shareSelectMode ? L("退出图片选择", "Exit Image Selection") : L("导出对话图片", "Export as Image")}
-              disabled={selectableShareItems.length === 0}
-              active={shareSelectMode || Boolean(imageExportState)}
-              onClick={() => { if (shareSelectMode) exitShareSelectMode(); else enterShareSelectMode(); }}
-            >
-              <ImageDown size={15}/>
-            </IconButton>
-          </span>
           {!secondary && onTogglePane && <PaneToggleButton open={Boolean(paneOpen)} onToggle={onTogglePane}/>}
           {isMain
             ? <MainSessionMoreMenu regularGroups={regularMenuGroups} dangerGroups={dangerMenuGroups} baseIndicator={baseMenuIndicator} baseTooltip={baseMenuTooltip}/>

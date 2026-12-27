@@ -159,7 +159,7 @@ const ToolCard = memo(function ToolCard({ event, ongoing = true }: { event: Time
   const elapsed = unresolved
     ? undefined
     : formatElapsed(elapsedMilliseconds(event.data.startedAt ?? event.timestamp, terminal ? event.data.completedAt ?? event.timestamp : undefined));
-  return <div className="ui-timeline-item">
+  return <div className="ui-timeline-item my-1 overflow-hidden rounded-xl border border-zinc-200 bg-white">
     <button
       type="button"
       data-timeline-disclosure
@@ -168,12 +168,23 @@ const ToolCard = memo(function ToolCard({ event, ongoing = true }: { event: Time
       aria-expanded={open}
       disabled={!hasDetails}
       onClick={() => setOpen(value => !value)}
-      className="group/tool flex min-h-8 w-full items-center gap-2 rounded-md px-1 py-1 text-left text-[12px] text-zinc-500 transition-colors hover:bg-zinc-50 disabled:cursor-default disabled:hover:bg-transparent"
+      className="group/tool flex h-8 w-full items-center gap-2 px-3 text-left text-body text-zinc-600 transition-colors hover:bg-zinc-50 disabled:cursor-default disabled:hover:bg-transparent"
     >
-      <ToolKindIcon kind={presentation.kind} size={13}/><span className="min-w-0 flex-1 truncate">{presentation.label}{presentation.detail && presentation.detail !== presentation.label && <span title={presentation.detail} className="ml-1.5 font-mono text-zinc-400">{presentation.detail}</span>}</span>
-      <span className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap tabular-nums ${failed ? 'text-red-500' : 'text-zinc-400'}`}>{elapsed && <span>{elapsed}</span>}{running && <Spinner size={12}/>}{unresolved && <span data-tool-unresolved="" className="text-amber-600">{L("状态未回传", "No final status")}</span>}{failed && <span>{L("失败", "Failed")}</span>}{hasDetails && <ChevronRight size={12} className={`transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${open ? 'rotate-90' : ''}`}/>}</span>
+      <span className="shrink-0 text-zinc-500"><ToolKindIcon kind={presentation.kind} size={14}/></span>
+      <span className="min-w-0 flex-1 truncate">
+        <span className="font-medium text-zinc-800">{presentation.label}</span>
+        {presentation.detail && presentation.detail !== presentation.label && <span title={presentation.detail} className="ml-1.5 font-mono text-caption text-zinc-500">{presentation.detail}</span>}
+      </span>
+      <span className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap text-micro tabular-nums ${failed ? 'text-danger' : 'text-zinc-400'}`}>
+        {running && <span aria-hidden="true" className="ui-status-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-info"/>}
+        {unresolved && <span data-tool-unresolved="" className="text-warning">{L("状态未回传", "No final status")}</span>}
+        {failed && <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger"/>}
+        {failed && <span>{L("失败", "Failed")}</span>}
+        {elapsed && <span>{elapsed}</span>}
+        {hasDetails && <ChevronRight size={12} className={`transition-transform duration-200 ease-out ${open ? 'rotate-90' : ''}`}/>}
+      </span>
     </button>
-    <Disclosure open={open}>{hasDetails && <div className="mb-1 pl-2.5"><div className="border-l border-zinc-200 pl-3"><ToolDetail view={toolDetailView(event.data)}/></div></div>}</Disclosure>
+    <Disclosure open={open}>{hasDetails && <div className="border-t border-zinc-200 bg-zinc-50/50 px-3 py-2"><ToolDetail view={toolDetailView(event.data)}/></div>}</Disclosure>
   </div>;
 }, (prev, next) => prev.ongoing === next.ongoing && eventRenderSignature(prev.event) === eventRenderSignature(next.event));
 
@@ -330,10 +341,7 @@ const RawTerminalStep = memo(function RawTerminalStep({
   }, [event.data.text]);
   const lines = useMemo(() => cleanText.split('\n').filter(line => line.trim().length > 0), [cleanText]);
   const lastLine = lines.at(-1)?.trim();
-  const meta = <>
-    <span>{L(`${lines.length} 行`, `${lines.length} lines`)}</span>
-    {event.data.source === 'herder' && <><span className="mx-1 text-zinc-300">·</span><span>Herdr PTY</span></>}
-  </>;
+  const meta = <span>{L(`${lines.length} 行`, `${lines.length} lines`)}</span>;
   return <StepDisclosure
     icon={<Terminal size={15}/>}
     running={live}
@@ -347,8 +355,8 @@ const RawTerminalStep = memo(function RawTerminalStep({
       <CommandOutput text={cleanText}/>
       {onOpenLiveTerminal && (
         <div className="flex items-center justify-between gap-2 pt-0.5">
-          <span className="text-[11px] text-zinc-400">
-            {L("展示已降级为终端文本；如需完整 TUI 交互请附着实时终端。", "Degraded terminal preview; attach to live terminal for full TUI interaction.")}
+          <span className="text-caption text-zinc-400">
+            {L("此处仅显示纯文本，打开右侧终端可完整交互。", "Plain text preview only. Open the right terminal for full interaction.")}
           </span>
           <button
             type="button"

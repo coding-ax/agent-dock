@@ -82,6 +82,37 @@ describe('会话标题栏精简与聚合布局', () => {
     expect(settings).toContain('onShare');
     const app = readFileSync(join(here, 'App.tsx'), 'utf8');
     expect(app).toContain("openAppDialog('share')");
-    expect(app).toContain('<Smartphone size={15}/>');
+  });
+
+  it('G10: 顶栏右侧固定槽位顺序稳定、收件箱 0 条也常驻挂载、接管与导出收敛进 ⋯ 菜单且无 hover-only 显隐', () => {
+    const headerStart = source.indexOf('<header className="ui-session-topbar');
+    const headerEnd = source.indexOf('</header>', headerStart);
+    const headerBlock = source.slice(headerStart, headerEnd);
+
+    // 无 hover 才显隐的隐藏交互按钮
+    expect(headerBlock).not.toContain('group-hover:opacity-100');
+    expect(headerBlock).not.toContain('opacity-0');
+
+    // 固定槽位顺序：便签 -> 待拍板 -> 在编辑器打开 -> 实时终端 -> 搜索 -> 副屏 -> 更多
+    const idxNotes = headerBlock.indexOf('data-testid="session-local-notes-btn"');
+    const idxInbox = headerBlock.indexOf('testId="decision-inbox-trigger"');
+    const idxOpenWs = headerBlock.indexOf('<OpenWorkspaceButton');
+    const idxTerminal = headerBlock.indexOf('onClick={onOpenTerminal}');
+    const idxSearch = headerBlock.indexOf('<Search size={15}/>');
+    const idxPane = headerBlock.indexOf('<PaneToggleButton');
+    const idxMore = headerBlock.indexOf('<MainSessionMoreMenu');
+    expect(idxNotes).toBeGreaterThan(-1);
+    expect(idxInbox).toBeGreaterThan(idxNotes);
+    expect(idxOpenWs).toBeGreaterThan(idxInbox);
+    expect(idxTerminal).toBeGreaterThan(idxOpenWs);
+    expect(idxSearch).toBeGreaterThan(idxTerminal);
+    expect(idxPane).toBeGreaterThan(idxSearch);
+    expect(idxMore).toBeGreaterThan(idxPane);
+
+    // 小猫接管与导出图片不再占顶栏，已统一收敛进 ⋯ 菜单并保留原 testId
+    expect(headerBlock).not.toContain('session-adopt-trigger');
+    expect(headerBlock).not.toContain('session-export-image-btn');
+    expect(source).toContain("testId: 'session-adopt-trigger'");
+    expect(source).toContain("testId: 'session-export-image-btn'");
   });
 });

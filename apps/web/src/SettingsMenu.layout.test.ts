@@ -263,9 +263,8 @@ describe('SettingsMenu, Lark quick shortcut & Tooltip alignment', () => {
     const settingsMenuSource = readFileSync(join(sourceDir, 'SettingsMenu.tsx'), 'utf8');
     const settingsDialogSource = readFileSync(join(sourceDir, 'settings', 'SettingsCenterDialog.tsx'), 'utf8');
 
-    // 展开态与收起态均直达 openAppDialog('lark') -> SettingsCenterDialog('lark')
+    // 展开态直达 openAppDialog('lark') -> SettingsCenterDialog('lark')，收起态收敛为 6 枚核心图标
     expect(appSource).toContain("onOpenLark={() => { setSidebarOpen(false); openAppDialog('lark'); }}");
-    expect(appSource).toContain("onClick={() => openAppDialog('lark')} testId=\"collapsed-lark-trigger\"");
     expect(resolveDialogKindToSettingsTarget('lark')).toEqual({ category: 'lark' });
 
     // 左侧新版本标签点击直接唤起二次确认更新弹窗，不再跳转到「总览与体检」
@@ -285,10 +284,10 @@ describe('SettingsMenu, Lark quick shortcut & Tooltip alignment', () => {
     expect(settingsMenuSource).toContain('<QuickThemeToggleButton');
     expect(settingsMenuSource).toContain("t('settings.menu.shareTooltip')");
 
-    // 收起态细条全部右侧 HoverTooltip（含永不休眠常驻入口）
+    // 收起态细条收敛为 6 个核心图标（含永不休眠指示点与设置入口，全部右侧 HoverTooltip）
     expect(appSource).toContain('data-testid="collapsed-sidebar-strip"');
     expect(appSource).toContain('testId="collapsed-keep-awake-trigger"');
-    expect(appSource).toContain('<QuickThemeToggleButton compact side="right"/>');
+    expect(appSource).toContain('data-testid="collapsed-settings-trigger"');
     expect(appSource).toContain("t('settings.menu.tooltipDefault')");
 
     // 设置中心底部「消耗看板 / 归档」同样包裹 HoverTooltip
