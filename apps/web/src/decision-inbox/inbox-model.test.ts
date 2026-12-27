@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
@@ -5,6 +8,7 @@ import {
   GLOBAL_DECISION_INBOX_SESSION_ID,
   STEWARD_PROPOSAL_PLUGIN_ID,
   type DecisionInboxCard,
+  type DecisionInboxSnapshot,
   type InboxReviewItem,
   type StewardActionProposal
 } from '@agent-dock/agent-dock-shared';
@@ -14,9 +18,14 @@ import { MobileDecisionsPage } from '../mobile/MobileDecisionsPage';
 import { MobileTabBar } from '../mobile/MobileTabBar';
 import { DecisionInboxCapsule, DecisionInboxPanel } from './DecisionInboxPanel';
 import {
+  applyReviewOpenedOptimistic,
+  applyReviewsAckOptimistic,
+  applyReviewsRestoreOptimistic,
   archivableSessionCountForSelection,
   canAnswerInline,
   cardKey,
+  countBackgroundReviewItems,
+  deduplicateReviewRefs,
   emptyDraft,
   filterReviewItemsByScope,
   findTimelineCard,
@@ -29,9 +38,12 @@ import {
   reviewSignalLabel,
   selectedProposalRisk,
   selectedProposalWorkstreamIds,
+  selectForegroundAutoReadReviews,
   toBatchItem
 } from './inbox-model';
 import type { DecisionInboxController } from './useDecisionInbox';
+
+const testDir = dirname(fileURLToPath(import.meta.url));
 
 const base = { taskId: 'task_1', turnIndex: 1, distance: 0, staleAfter: 6, createdAt: '2026-12-01T00:00:00.000Z' };
 
@@ -211,7 +223,7 @@ describe('决策收件箱草稿模型', () => {
   });
 });
 
-describe('收件箱「待查看结论」前端模型、紧迫度分层与双语渲染 (Issue #176)', () => {
+describe('收件箱「新结果」前端模型、防强迫症降噪与双语渲染 (Issue #176 / Plan B)', () => {
   const sampleReviews: InboxReviewItem[] = [
     {
       sessionId: 'ses_main',
@@ -234,8 +246,7 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
       title: '虚拟滚动压测指标',
       excerpt: '首屏渲染耗时降至 19ms，滚动掉帧率 0%。',
       signal: 'rich_blocks',
-      state: 'opened',
-      openedAt: '2026-12-20T10:07:00.000Z',
+      state: 'pending',
       createdAt: '2026-12-20T10:06:00.000Z',
       workstreamId: 'ws_perf',
       workstreamTitle: '长会话性能治理'
@@ -258,7 +269,7 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
     }
   ];
 
-  it('紧迫度分层默认 Tab、跨会话/单会话作用域筛选与双语信号/相对时间', () => {
+  it('紧迫度分层默认 Tab、跨会话/后台轻提示统计与双语信号/相对时间', () => {
     expect(resolveInitialInboxTab(2, 3)).toBe('decisions');
     expect(resolveInitialInboxTab(0, 3)).toBe('reviews');
     expect(resolveInitialInboxTab(0, 0)).toBe('decisions');
@@ -267,6 +278,13 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
     expect(filterReviewItemsByScope(sampleReviews, 'all', 'ses_main')).toHaveLength(2);
     expect(filterReviewItemsByScope(sampleReviews, 'current', 'ses_main').map(i => i.taskId)).toEqual(['t_main_2']);
     expect(filterReviewItemsByScope(sampleReviews, 'current', GLOBAL_DECISION_INBOX_SESSION_ID)).toHaveLength(2);
+
+    // 入口轻提示只统计「非当前正在浏览会话」的后台新结果
+    expect(countBackgroundReviewItems(sampleReviews, 'ses_main')).toBe(1);
+    expect(countBackgroundReviewItems(sampleReviews, 'ses_worker')).toBe(1);
+    expect(countBackgroundReviewItems([sampleReviews[0]!], 'ses_main')).toBe(0);
+    expect(countBackgroundReviewItems(sampleReviews, 'ses_other')).toBe(2);
+    expect(countBackgroundReviewItems(sampleReviews, GLOBAL_DECISION_INBOX_SESSION_ID)).toBe(2);
 
     const zh = (z: string) => z;
     const en = (_z: string, e: string) => e;
@@ -280,7 +298,8 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
     expect(formatReviewRelativeTime('2026-12-20T08:05:00.000Z', nowMs, zh)).toBe('2 小时前');
   });
 
-  it('胶囊与移动端 TabBar 严格按紧迫度分层：数字琥珀角标专属于待拍板，纯待查看走柔和中性提示', () => {
+  it('浮层胶囊仅为待拍板出现（纯新结果绝不悬浮挡眼，也不拼副药丸），移动端 TabBar 仅轻提示后台新结果', () => {
+    // 0 待拍板 + 2 条新结果：DecisionInboxCapsule 必须返回空，绝不浮在输入框上方
     const reviewOnlyCapsuleZh = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'zh-CN' },
         createElement(TooltipProvider, null,
@@ -295,11 +314,9 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
         )
       )
     );
-    expect(reviewOnlyCapsuleZh).toContain('data-capsule-kind="reviews"');
-    expect(reviewOnlyCapsuleZh).toContain('ui-review-dot');
-    expect(reviewOnlyCapsuleZh).not.toContain('ui-attn-dot');
-    expect(reviewOnlyCapsuleZh).toContain('条待查看结论');
+    expect(reviewOnlyCapsuleZh).toBe('');
 
+    // 有待拍板时只聚焦待拍板，不拼接「N 待查看 / to review」副药丸
     const bothCapsuleEn = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'en-US' },
         createElement(TooltipProvider, null,
@@ -316,9 +333,11 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
     );
     expect(bothCapsuleEn).toContain('data-capsule-kind="decisions"');
     expect(bothCapsuleEn).toContain('ui-attn-dot');
-    expect(bothCapsuleEn).toContain('3 to review');
+    expect(bothCapsuleEn).not.toContain('decision-inbox-capsule-reviews');
+    expect(bothCapsuleEn).not.toContain('to review');
+    expect(bothCapsuleEn).not.toContain('待查看');
 
-    // 移动端 TabBar：无待拍板但有待查看时仅显示柔和圆点，绝不显示琥珀数字角标
+    // 移动端 TabBar：无待拍板但有后台新结果时仅显示柔和圆点，绝不显示琥珀数字角标
     const mobileReviewOnly = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'zh-CN' },
         createElement(MobileTabBar, {
@@ -334,7 +353,7 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
     expect(mobileReviewOnly).toContain('data-testid="mobile-tab-inbox-review-dot"');
     expect(mobileReviewOnly).not.toContain('data-testid="mobile-tab-inbox-badge"');
 
-    // 移动端 TabBar：有待拍板时保留唯一琥珀数字角标（不混入待查看计数）
+    // 移动端 TabBar：有待拍板时保留唯一琥珀数字角标（不混入新结果计数）
     const mobileWithDecisions = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'en-US' },
         createElement(MobileTabBar, {
@@ -352,7 +371,7 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
     expect(mobileWithDecisions).not.toContain('data-testid="mobile-tab-inbox-review-dot"');
   });
 
-  it('Desktop 与 Mobile 双分段「待查看」视图中英双语渲染完整，呈现具体作用域且无虚拟默认项', () => {
+  it('Desktop 与 Mobile「新结果」双语去压迫感文案完整且彻底消除旧签收催促词', () => {
     const controller = {
       query: { isFetching: false },
       snapshot: {
@@ -409,15 +428,21 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
     expect(desktopZh).toContain('data-inbox-tab="reviews"');
     expect(desktopZh).toContain('data-testid="inbox-review-scope-all"');
     expect(desktopZh).toContain('data-testid="inbox-review-scope-current"');
+    expect(desktopZh).toContain('新结果');
     expect(desktopZh).toContain('全部会话');
     expect(desktopZh).toContain('当前会话');
     expect(desktopZh).not.toContain('跟随默认');
     expect(desktopZh).toContain('架构方案对比结论');
     expect(desktopZh).toContain('虚拟滚动压测指标');
-    expect(desktopZh).toContain('已打开');
     expect(desktopZh).toContain('直达轮次');
-    expect(desktopZh).toContain('全部已查收');
-    expect(desktopZh).toContain('最近已查收');
+    expect(desktopZh).toContain('忽略');
+    expect(desktopZh).toContain('全部忽略');
+    expect(desktopZh).toContain('最近已忽略');
+    // 禁止出现旧签收/压迫感文案
+    expect(desktopZh).not.toContain('待查看');
+    expect(desktopZh).not.toContain('已查收');
+    expect(desktopZh).not.toContain('已打开');
+    expect(desktopZh).not.toContain('收口');
 
     const desktopEn = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'en-US' },
@@ -441,12 +466,43 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
         )
       )
     );
-    expect(desktopEn).toContain('To review');
+    expect(desktopEn).toContain('New results');
     expect(desktopEn).toContain('All sessions');
     expect(desktopEn).toContain('This session');
     expect(desktopEn).toContain('Go to turn');
-    expect(desktopEn).toContain('Mark all reviewed');
-    expect(desktopEn).toContain('Recently reviewed');
+    expect(desktopEn).toContain('Dismiss');
+    expect(desktopEn).toContain('Dismiss all');
+    expect(desktopEn).toContain('Recently dismissed');
+    expect(desktopEn).not.toContain('To review');
+    expect(desktopEn).not.toContain('Mark all reviewed');
+    expect(desktopEn).not.toContain('Recently reviewed');
+
+    const mobileZh = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(MobileDecisionsPage, {
+          sessionId: 'ses_main',
+          inbox: controller,
+          activeTab: 'reviews',
+          recentAnswered: [],
+          onGoChat: vi.fn(),
+          onLocateCard: vi.fn(),
+          onSkipCard: vi.fn(),
+          onSkipAllCards: vi.fn(),
+          onSendBatch: vi.fn(),
+          onDirectApplySteward: vi.fn(),
+          onLocateReview: vi.fn(),
+          onAckReviews: vi.fn(),
+          onRestoreReview: vi.fn()
+        })
+      )
+    );
+    expect(mobileZh).toContain('新结果');
+    expect(mobileZh).toContain('全部忽略');
+    expect(mobileZh).toContain('最近已忽略');
+    expect(mobileZh).not.toContain('左滑或点已查收收口');
+    expect(mobileZh).not.toContain('左滑卡片可标为已查收');
+    expect(mobileZh).not.toContain('待查看');
+    expect(mobileZh).not.toContain('已查收');
 
     const mobileEn = renderToStaticMarkup(
       createElement(I18nProvider, { locale: 'en-US' },
@@ -469,7 +525,109 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
     );
     expect(mobileEn).toContain('data-inbox-tab="reviews"');
     expect(mobileEn).toContain('data-testid="mobile-inbox-review-card"');
+    expect(mobileEn).toContain('New results');
     expect(mobileEn).toContain('Go to turn');
-    expect(mobileEn).toContain('Mark all reviewed');
+    expect(mobileEn).toContain('Dismiss all');
+    expect(mobileEn).not.toContain('Mark all reviewed');
+    expect(mobileEn).not.toContain('Swipe left to mark reviewed');
+  });
+
+  it('直达即消、前台底部自动静默已读（自动已读 ① & ③）、5 条忽略归零与防回弹守卫', () => {
+    const fiveItems: InboxReviewItem[] = Array.from({ length: 5 }, (_, index) => {
+      const turn = 71 - index;
+      return {
+        sessionId: index === 4 ? 'ses_bg' : 'ses_main',
+        sessionTitle: index === 4 ? '后台任务' : '小A同学',
+        taskId: `task_${turn}`,
+        turnId: `turn-task_${turn}`,
+        turnIndex: turn,
+        title: `结果 #${turn}`,
+        excerpt: `第 ${turn} 轮摘要`,
+        signal: 'structured_report',
+        state: 'pending',
+        createdAt: `2026-12-27T08:${String(20 - index).padStart(2, '0')}:00.000Z`
+      };
+    });
+    const baseSnapshot: DecisionInboxSnapshot = {
+      sessionId: 'ses_main',
+      currentTurn: 71,
+      staleAfterTurns: 6,
+      active: [],
+      possiblyStale: [],
+      invalidated: [],
+      reviewItems: fiveItems,
+      recentlyReviewed: []
+    };
+
+    // 自动已读 ①：点「直达轮次」立即移出 reviewItems 并归入 recentlyReviewed（5 -> 4）
+    const afterOpen = applyReviewOpenedOptimistic(baseSnapshot, fiveItems[0]!, '2026-12-27T08:25:00.000Z');
+    expect(afterOpen.reviewItems?.map(i => i.taskId)).toEqual(['task_70', 'task_69', 'task_68', 'task_67']);
+    expect(afterOpen.recentlyReviewed?.[0]).toMatchObject({ taskId: 'task_71', state: 'reviewed', openedAt: '2026-12-27T08:25:00.000Z' });
+
+    // 单条忽略：4 -> 3
+    const afterOne = applyReviewsAckOptimistic(afterOpen, [fiveItems[1]!], '2026-12-27T08:25:10.000Z');
+    expect(afterOne.reviewItems?.map(i => i.taskId)).toEqual(['task_69', 'task_68', 'task_67']);
+
+    // 全部忽略剩余 3 条：3 -> 0
+    const afterAll = applyReviewsAckOptimistic(afterOne, afterOne.reviewItems!, '2026-12-27T08:25:20.000Z');
+    expect(afterAll.reviewItems).toEqual([]);
+    expect(afterAll.recentlyReviewed?.map(i => i.taskId)).toEqual(['task_69', 'task_68', 'task_67', 'task_70', 'task_71']);
+
+    // 恢复最近已忽略项 -> 回到新结果列表且状态还原为 pending
+    const dismissedItem = afterAll.recentlyReviewed!.find(i => i.taskId === 'task_71')!;
+    const afterRestore = applyReviewsRestoreOptimistic(afterAll, [dismissedItem]);
+    expect(afterRestore.reviewItems?.map(i => `${i.taskId}:${i.state}`)).toEqual(['task_71:pending']);
+    expect(afterRestore.recentlyReviewed?.some(i => i.taskId === 'task_71')).toBe(false);
+
+    // 自动已读 ③：仅当前会话 + 页面前台可见 + 底部跟随 + 已加载终态轮次 + 非刚恢复项才触发
+    const autoReadBase = {
+      sessionId: 'ses_main',
+      items: fiveItems,
+      pageVisible: true,
+      isFollowing: true,
+      isDetached: false,
+      inboxOpen: false,
+      secondary: false,
+      timelineLoaded: true,
+      visibleTerminalTurnIds: new Set(['turn-task_71', 'turn-task_70']),
+      completedTaskIds: new Set(['task_69']),
+      restoredKeys: new Set(['ses_main:task_70']),
+      attemptedKeys: new Set<string>()
+    };
+    // 命中 task_71（可见终态）与 task_69（已完成任务），跳过 task_70（刚恢复）、task_68（未终态）、task_67（其他后台会话）
+    expect(selectForegroundAutoReadReviews(autoReadBase).map(i => i.taskId)).toEqual(['task_71', 'task_69']);
+    // 切后台标签页 / 上滑看历史 / 打开收件箱抽屉 / 未加载完成时均不触发
+    expect(selectForegroundAutoReadReviews({ ...autoReadBase, pageVisible: false })).toEqual([]);
+    expect(selectForegroundAutoReadReviews({ ...autoReadBase, isFollowing: false })).toEqual([]);
+    expect(selectForegroundAutoReadReviews({ ...autoReadBase, inboxOpen: true })).toEqual([]);
+    expect(selectForegroundAutoReadReviews({ ...autoReadBase, timelineLoaded: false })).toEqual([]);
+
+    // 引用去重与空白清洗
+    expect(deduplicateReviewRefs([
+      { sessionId: ' ses_main ', taskId: ' task_71 ' },
+      { sessionId: 'ses_main', taskId: 'task_71' },
+      { sessionId: '', taskId: 'task_bad' },
+      { sessionId: 'ses_main', taskId: 'task_70' }
+    ])).toEqual([
+      { sessionId: 'ses_main', taskId: 'task_71' },
+      { sessionId: 'ses_main', taskId: 'task_70' }
+    ]);
+
+    // 静态守卫：取消在途轮询防回弹、胶囊不因 reviewItems 出现、顶部/手机入口仅统计后台新结果并接入前台自动已读
+    const hookSrc = readFileSync(resolve(testDir, './useDecisionInbox.ts'), 'utf8');
+    expect(hookSrc).toContain('reviewMutationsInFlightRef');
+    expect(hookSrc).toContain('applyReviewsAckOptimistic');
+    expect(hookSrc).toContain('applyReviewsRestoreOptimistic');
+    expect(hookSrc).toContain('deduplicateReviewRefs');
+    expect(hookSrc.match(/await qc\.cancelQueries\(\{ queryKey: \['decision-inbox'\] \}\)/g)?.length).toBeGreaterThanOrEqual(3);
+
+    const sessionPaneSrc = readFileSync(resolve(testDir, '../SessionPane.tsx'), 'utf8');
+    expect(sessionPaneSrc).toContain('countBackgroundReviewItems');
+    expect(sessionPaneSrc).toContain('selectForegroundAutoReadReviews');
+    expect(sessionPaneSrc).not.toContain('data-capsule-kind="reviews"');
+
+    const phoneShellSrc = readFileSync(resolve(testDir, '../mobile/PhoneShell.tsx'), 'utf8');
+    expect(phoneShellSrc).toContain('countBackgroundReviewItems');
+    expect(phoneShellSrc).toContain('pendingReviewCount={backgroundReviewCount}');
   });
 });

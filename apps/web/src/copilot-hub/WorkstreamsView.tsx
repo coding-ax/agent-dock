@@ -457,12 +457,12 @@ export function WorkstreamsView({
         {(mainSessionId || inboxCount > 0 || reviewCount > 0) && (
           <HoverTooltip content={
             inboxCount > 0 && reviewCount > 0
-              ? L(`${inboxCount} 项待拍板 · ${reviewCount} 条待查看`, `${inboxCount} decisions · ${reviewCount} to review`)
+              ? L(`${inboxCount} 项待拍板 · ${reviewCount} 条新结果`, `${inboxCount} decisions · ${reviewCount} new results`)
               : inboxCount > 0
                 ? L(`有 ${inboxCount} 项待拍板`, `${inboxCount} decisions waiting`)
                 : reviewCount > 0
-                  ? L(`有 ${reviewCount} 条待查看结论`, `${reviewCount} results to review`)
-                  : L('收件箱（暂无待处理）', 'Inbox (all caught up)')
+                  ? L(`${reviewCount} 条新结果`, reviewCount === 1 ? '1 new result' : `${reviewCount} new results`)
+                  : L('收件箱', 'Inbox')
           }>
             <button
               type="button"

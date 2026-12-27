@@ -27,7 +27,7 @@ export function isStewardProposalCard(card: { pluginId?: string | null } | null 
 export type CopilotInboxCardState = 'pending' | 'answered' | 'skipped' | 'auto_invalidated';
 export type DecisionInboxCardKind = 'ask' | 'confirm' | 'declarative';
 
-/** 收件箱「待查看结论」收录信号类型（双轨混合：显式富文本/交付直通 + 0-Token 结构化兜底）。 */
+/** 收件箱「新结果」收录信号类型（双轨混合：显式富文本/交付直通 + 0-Token 结构化兜底）。 */
 export type InboxReviewSignal =
   | 'rich_blocks'
   | 'gen_ui'
@@ -36,7 +36,7 @@ export type InboxReviewSignal =
   | 'structured_report'
   | 'long_conclusion';
 
-/** 单条待查看结论的查收状态（显式收口：点直达后变为 opened 不自动消失，点已查收后变为 reviewed）。 */
+/** 单条新结果的状态（直达即自动已读为 reviewed；手点忽略为 reviewed；手动恢复为 pending）。 */
 export type InboxReviewItemState = 'pending' | 'opened' | 'reviewed';
 
 export interface InboxReviewItemRef {
@@ -105,9 +105,9 @@ export interface DecisionInboxSnapshot {
   possiblyStale: DecisionInboxCard[];
   /** 最近因关联事件自动失效的卡片（仅供回溯，不计入计数）。 */
   invalidated: Array<Pick<DecisionInboxCard, 'pluginId' | 'instanceId' | 'title'> & { reason: string }>;
-  /** 跨活跃会话聚合的「待查看结论/结果」（含 pending 与 opened 态；按产出时间倒序）。 */
+  /** 跨活跃会话聚合的未读「新结果」（按产出时间倒序，已过滤自动已读与超期项）。 */
   reviewItems?: InboxReviewItem[];
-  /** 最近已显式标为「已查收」的结论（供折叠回看、直达轮次与一键恢复）。 */
+  /** 最近已读或已忽略的结果（供折叠回看、直达轮次与一键恢复）。 */
   recentlyReviewed?: InboxReviewItem[];
 }
 

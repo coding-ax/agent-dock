@@ -17,10 +17,13 @@ import {
   type DecisionBatchSubmitResult
 } from './batch-executor';
 import {
+  applyReviewOpenedOptimistic,
+  applyReviewsAckOptimistic,
+  applyReviewsRestoreOptimistic,
   cardKey,
+  deduplicateReviewRefs,
   isDraftComplete,
   loadInboxDrafts,
-  reviewItemKey,
   saveInboxDrafts,
   type InboxDraft
 } from './inbox-model';
@@ -68,6 +71,7 @@ export function useDecisionInbox(sessionId: string, options: {
   });
 
   const batchLockRef = useRef(false);
+  const reviewMutationsInFlightRef = useRef(0);
   const lastBatchSyncAtRef = useRef(0);
   const activeSessionIdRef = useRef(effectiveSessionId);
   activeSessionIdRef.current = effectiveSessionId;
@@ -460,85 +464,94 @@ export function useDecisionInbox(sessionId: string, options: {
     onSettled: () => refresh()
   });
 
-  /** 点击「直达轮次」时乐观标为 opened（不从列表消失），并持久化到服务端。 */
+  /** 点击「直达轮次」时乐观自动已读并移出新结果列表，同时持久化到服务端。 */
   const markReviewOpened = useMutation({
     mutationFn: (item: InboxReviewItem) => api.markInboxReviewOpened({ sessionId: item.sessionId, taskId: item.taskId }),
-    onMutate: item => {
-      const targetKey = reviewItemKey(item);
+    onMutate: async item => {
+      reviewMutationsInFlightRef.current += 1;
+      await qc.cancelQueries({ queryKey: ['decision-inbox'] });
+      const previous = qc.getQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] });
       const openedAt = new Date().toISOString();
-      qc.setQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] }, current => current ? {
-        ...current,
-        reviewItems: (current.reviewItems ?? []).map(entry => (
-          reviewItemKey(entry) === targetKey
-            ? { ...entry, state: entry.state === 'reviewed' ? 'reviewed' : 'opened', openedAt }
-            : entry
-        ))
-      } : current);
+      qc.setQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] }, current => (
+        current ? applyReviewOpenedOptimistic(current, item, openedAt) : current
+      ));
+      return { previous };
+    },
+    onError: (_error, _item, context) => {
+      if (reviewMutationsInFlightRef.current <= 1 && context?.previous) {
+        for (const [key, data] of context.previous) {
+          qc.setQueryData(key, data);
+        }
+      }
     },
     onSettled: () => {
-      void qc.invalidateQueries({ queryKey: ['decision-inbox'] });
+      reviewMutationsInFlightRef.current = Math.max(0, reviewMutationsInFlightRef.current - 1);
+      if (reviewMutationsInFlightRef.current === 0) {
+        void qc.invalidateQueries({ queryKey: ['decision-inbox'] });
+      }
     }
   });
 
-  /** 显式标为「已查收」（单条或全部）：乐观归档进最近已查收区，支持 4 秒撤销。 */
+  /** 忽略新结果（单条、批量或前台静默自动已读）：乐观归档进最近已忽略区，取消在途轮询防回弹，失败自动回滚。 */
   const ackReviews = useMutation({
-    mutationFn: (items: InboxReviewItem[]) => api.ackInboxReviews(items.map(item => ({ sessionId: item.sessionId, taskId: item.taskId }))),
-    onMutate: items => {
-      const targetKeys = new Set(items.map(reviewItemKey));
+    mutationFn: async (items: InboxReviewItem[]) => {
+      const refs = deduplicateReviewRefs(items);
+      if (!refs.length) return { reviewedCount: 0 };
+      return api.ackInboxReviews(refs);
+    },
+    onMutate: async items => {
+      reviewMutationsInFlightRef.current += 1;
+      await qc.cancelQueries({ queryKey: ['decision-inbox'] });
+      const previous = qc.getQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] });
       const reviewedAt = new Date().toISOString();
-      qc.setQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] }, current => {
-        if (!current) return current;
-        const prevPending = current.reviewItems ?? [];
-        const prevRecent = current.recentlyReviewed ?? [];
-        const moved = prevPending
-          .filter(entry => targetKeys.has(reviewItemKey(entry)))
-          .map(entry => ({ ...entry, state: 'reviewed' as const, reviewedAt }));
-        const nextPending = prevPending.filter(entry => !targetKeys.has(reviewItemKey(entry)));
-        const nextRecent = [
-          ...moved,
-          ...prevRecent.filter(entry => !targetKeys.has(reviewItemKey(entry)))
-        ].slice(0, 12);
-        return {
-          ...current,
-          reviewItems: nextPending,
-          recentlyReviewed: nextRecent
-        };
-      });
+      qc.setQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] }, current => (
+        current ? applyReviewsAckOptimistic(current, items, reviewedAt) : current
+      ));
+      return { previous };
+    },
+    onError: (_error, _items, context) => {
+      if (reviewMutationsInFlightRef.current <= 1 && context?.previous) {
+        for (const [key, data] of context.previous) {
+          qc.setQueryData(key, data);
+        }
+      }
     },
     onSettled: () => {
-      void qc.invalidateQueries({ queryKey: ['decision-inbox'] });
+      reviewMutationsInFlightRef.current = Math.max(0, reviewMutationsInFlightRef.current - 1);
+      if (reviewMutationsInFlightRef.current === 0) {
+        void qc.invalidateQueries({ queryKey: ['decision-inbox'] });
+      }
     }
   });
 
-  /** 撤销已查收 / 从最近已查收恢复回待查看列表。 */
+  /** 撤销忽略 / 从最近已忽略恢复回新结果列表。 */
   const restoreReviews = useMutation({
-    mutationFn: (items: InboxReviewItem[]) => api.restoreInboxReviews(items.map(item => ({ sessionId: item.sessionId, taskId: item.taskId }))),
-    onMutate: items => {
-      const targetKeys = new Set(items.map(reviewItemKey));
-      qc.setQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] }, current => {
-        if (!current) return current;
-        const prevPending = current.reviewItems ?? [];
-        const prevRecent = current.recentlyReviewed ?? [];
-        const existingPendingKeys = new Set(prevPending.map(reviewItemKey));
-        const restored = items
-          .filter(entry => !existingPendingKeys.has(reviewItemKey(entry)))
-          .map(entry => ({
-            ...entry,
-            state: entry.openedAt ? ('opened' as const) : ('pending' as const),
-            reviewedAt: undefined
-          }));
-        const nextPending = [...restored, ...prevPending]
-          .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.turnIndex - a.turnIndex);
-        const nextRecent = prevRecent.filter(entry => !targetKeys.has(reviewItemKey(entry)));
-        return {
-          ...current,
-          reviewItems: nextPending,
-          recentlyReviewed: nextRecent
-        };
-      });
+    mutationFn: async (items: InboxReviewItem[]) => {
+      const refs = deduplicateReviewRefs(items);
+      if (!refs.length) return { restoredCount: 0 };
+      return api.restoreInboxReviews(refs);
+    },
+    onMutate: async items => {
+      reviewMutationsInFlightRef.current += 1;
+      await qc.cancelQueries({ queryKey: ['decision-inbox'] });
+      const previous = qc.getQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] });
+      qc.setQueriesData<DecisionInboxSnapshot>({ queryKey: ['decision-inbox'] }, current => (
+        current ? applyReviewsRestoreOptimistic(current, items) : current
+      ));
+      return { previous };
+    },
+    onError: (_error, _items, context) => {
+      if (reviewMutationsInFlightRef.current <= 1 && context?.previous) {
+        for (const [key, data] of context.previous) {
+          qc.setQueryData(key, data);
+        }
+      }
     },
     onSettled: () => {
-      void qc.invalidateQueries({ queryKey: ['decision-inbox'] });
+      reviewMutationsInFlightRef.current = Math.max(0, reviewMutationsInFlightRef.current - 1);
+      if (reviewMutationsInFlightRef.current === 0) {
+        void qc.invalidateQueries({ queryKey: ['decision-inbox'] });
+      }
     }
   });
 

@@ -1,5 +1,5 @@
 import { memo, useMemo, useState } from 'react';
-import { AlertCircle, Check, CheckCheck, CheckCircle2, ChevronRight, CornerUpLeft, Eye, MoreHorizontal, RefreshCw, RotateCcw, X } from 'lucide-react';
+import { AlertCircle, Check, CheckCheck, CheckCircle2, ChevronRight, CornerUpLeft, MoreHorizontal, RefreshCw, RotateCcw, X } from 'lucide-react';
 import {
   GLOBAL_DECISION_INBOX_SESSION_ID,
   type DecisionInboxCard,
@@ -131,7 +131,7 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
   const openMoreSheet = () => {
     useMobileSheetStore.getState().openSheet({
       id: 'inbox-more',
-      title: activeTab === 'reviews' ? L('待查看结论', 'Results to review') : L('待拍板', 'Decisions'),
+      title: activeTab === 'reviews' ? L('新结果', 'New results') : L('待拍板', 'Decisions'),
       testId: 'mobile-inbox-more-sheet',
       content: (
         <div className="flex flex-col divide-y divide-zinc-200/70">
@@ -146,8 +146,7 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
               className="flex min-h-[52px] w-full items-center gap-3 text-left text-[15.5px] text-zinc-900 active:bg-zinc-100 disabled:opacity-40"
             >
               <CheckCheck size={19} className="text-zinc-500"/>
-              <span className="flex-1">{L('全部标为已查收', 'Mark all reviewed')}</span>
-              <span className="text-[13px] text-zinc-400">0 token</span>
+              <span className="flex-1">{L('全部忽略', 'Dismiss all')}</span>
             </button>
           ) : (
             <button
@@ -192,8 +191,8 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
 
   const subtitle = activeTab === 'reviews'
     ? visibleReviews.length > 0
-      ? L(`${visibleReviews.length} 条待查看 · 左滑或点已查收收口`, `${visibleReviews.length} to review · swipe left or tap Reviewed`)
-      : L('暂无待查看结论', 'All conclusions reviewed')
+      ? L(`${visibleReviews.length} 条新结果`, visibleReviews.length === 1 ? '1 new result' : `${visibleReviews.length} new results`)
+      : L('暂无新结果', 'No new results')
     : sending && batchProgress
       ? batchProgress.total > 1
         ? L(`正在提交 ${batchProgress.completed} / ${batchProgress.total} 项`, `Submitting ${batchProgress.completed} / ${batchProgress.total}`)
@@ -213,7 +212,7 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
       <header className="ui-phone-large-head shrink-0 bg-canvas px-4 pb-2.5">
         <div className="flex h-11 items-center gap-2">
           <h1 className="m-0 flex-1 text-[30px] font-bold tracking-[-0.02em] text-zinc-900">
-            {activeTab === 'reviews' ? L('待查看', 'To review') : L('待拍板', 'Decisions')}
+            {activeTab === 'reviews' ? L('新结果', 'New results') : L('待拍板', 'Decisions')}
           </h1>
           <button
             type="button"
@@ -265,7 +264,7 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
             {allReviewItems.length > 0 && activeTab !== 'reviews' && (
               <i aria-hidden="true" className="ui-review-dot h-1.5 w-1.5 rounded-full"/>
             )}
-            <span>{L('待查看', 'To review')}</span>
+            <span>{L('新结果', 'New results')}</span>
             {allReviewItems.length > 0 && (
               <span className="text-[12.5px] tabular-nums text-zinc-400">{allReviewItems.length}</span>
             )}
@@ -318,13 +317,13 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
                 </div>
                 <h2 className="m-0 text-[19px] font-semibold tracking-tight text-zinc-900">
                   {effectiveReviewScope === 'current' && allReviewItems.length > 0
-                    ? L('当前会话暂无待查看', 'No results in this session')
-                    : L('结论都已查收', 'All results reviewed')}
+                    ? L('当前会话暂无新结果', 'No new results in this session')
+                    : L('暂无新结果', 'No new results')}
                 </h2>
                 <p className="mt-1.5 max-w-[280px] text-[14.5px] leading-[1.55] text-zinc-500">
                   {L(
-                    '并行任务或会话产出结构化报告、富文本排版块与交付结论时，会自动汇总到这里。',
-                    'Structured reports, rich blocks, and deliverables from active sessions gather here automatically.'
+                    '其他会话产出报告或交付结果时会汇总到这里，点直达后自动清除。',
+                    'Reports and deliverables from active sessions gather here and clear once opened.'
                   )}
                 </p>
                 <div className="mt-5 flex flex-wrap items-center justify-center gap-2.5">
@@ -371,9 +370,6 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
                     onAck={() => onAckReviews?.([item])}
                   />
                 ))}
-                <p className="px-4 py-4 text-center text-[12.5px] text-zinc-400">
-                  {L('左滑卡片可标为已查收 · 点击直达不自动消失', 'Swipe left to mark reviewed · locating keeps item')}
-                </p>
               </div>
             )}
 
@@ -387,7 +383,7 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
                   className="flex min-h-[48px] w-full items-center gap-2 px-4 text-left text-[13.5px] text-zinc-500 active:bg-zinc-100"
                 >
                   <ChevronRight size={15} className={`transition-transform ${recentReviewsOpen ? 'rotate-90' : ''}`}/>
-                  <span>{L('最近已查收', 'Recently reviewed')}</span>
+                  <span>{L('最近已忽略', 'Recently dismissed')}</span>
                   <span className="tabular-nums text-zinc-400">{visibleRecentlyReviewed.length}</span>
                 </button>
                 {recentReviewsOpen && (
@@ -411,7 +407,7 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
                         <button
                           type="button"
                           onClick={() => onRestoreReview?.(item)}
-                          aria-label={L('恢复到待查看', 'Restore to review')}
+                          aria-label={L('恢复到新结果', 'Restore to new results')}
                           className="grid h-10 w-10 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-200/70"
                         >
                           <RotateCcw size={16}/>
@@ -434,7 +430,7 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
             >
               <div className="flex items-center gap-2.5">
                 <span className="text-[13.5px] tabular-nums text-zinc-500">
-                  {L(`${visibleReviews.length} 条待查看`, `${visibleReviews.length} to review`)}
+                  {L(`${visibleReviews.length} 条新结果`, visibleReviews.length === 1 ? '1 new result' : `${visibleReviews.length} new results`)}
                 </span>
                 <span className="flex-1"/>
                 <button
@@ -445,7 +441,7 @@ export const MobileDecisionsPage = memo(function MobileDecisionsPage({
                   className="inline-flex h-10 items-center gap-1.5 rounded-xl border border-zinc-200 bg-canvas px-3.5 text-[14px] font-semibold text-zinc-800 active:bg-zinc-100 disabled:opacity-45"
                 >
                   <CheckCheck size={16}/>
-                  <span>{L('全部已查收', 'Mark all reviewed')}</span>
+                  <span>{L('全部忽略', 'Dismiss all')}</span>
                 </button>
               </div>
             </footer>
@@ -700,7 +696,6 @@ const MobileReviewRow = memo(function MobileReviewRow({
   onAck(): void;
 }) {
   const L = useBi();
-  const opened = item.state === 'opened';
   const relTime = formatReviewRelativeTime(item.createdAt, nowMs, L);
   return (
     <SwipeRow
@@ -708,8 +703,8 @@ const MobileReviewRow = memo(function MobileReviewRow({
       actions={busy ? [] : [
         {
           id: 'ack',
-          label: L('已查收', 'Reviewed'),
-          icon: <Check size={18}/>,
+          label: L('忽略', 'Dismiss'),
+          icon: <X size={18}/>,
           tone: 'muted',
           testId: `mobile-inbox-review-swipe-ack-${item.taskId}`,
           onSelect: onAck
@@ -735,15 +730,9 @@ const MobileReviewRow = memo(function MobileReviewRow({
               <span className="shrink-0 tabular-nums">{relTime}</span>
             </>
           )}
-          {opened && (
-            <span className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-500">
-              <Eye size={11}/>
-              {L('已打开', 'Opened')}
-            </span>
-          )}
         </div>
         <button type="button" onClick={onLocate} className="block w-full text-left">
-          <h3 className={`m-0 text-[16px] font-semibold leading-[1.38] tracking-[-0.01em] ${opened ? 'text-zinc-700' : 'text-zinc-900'}`}>
+          <h3 className="m-0 text-[16px] font-semibold leading-[1.38] tracking-[-0.01em] text-zinc-900">
             {item.title}
           </h3>
           {item.excerpt && (
@@ -769,8 +758,8 @@ const MobileReviewRow = memo(function MobileReviewRow({
             onClick={onAck}
             className="inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border border-zinc-200 px-3.5 text-[14px] font-medium text-zinc-700 active:bg-zinc-100 disabled:opacity-45"
           >
-            <Check size={15}/>
-            <span>{L('已查收', 'Reviewed')}</span>
+            <X size={15}/>
+            <span>{L('忽略', 'Dismiss')}</span>
           </button>
         </div>
       </article>

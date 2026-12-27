@@ -7,9 +7,56 @@ import {
   type TaskRecord
 } from '@agent-dock/agent-dock-shared';
 import type { AssistantTask } from '../assistant/types.js';
+import { isSideSessionDirectUserMessage } from '../assistant/user-pause.js';
 
-/** 内部自动整理 / 交接 / 恢复轮次：既不向用户出拍板卡，也不进入待查看结论。 */
+/** 内部自动整理 / 交接 / 恢复轮次：既不向用户出拍板卡，也不进入新结果。 */
 const HIDDEN_REVIEW_ORIGINS = new Set(['maintenance', 'handoff', 'recovery']);
+
+/** 属于系统/定时/自动化而非人类直接发起的 task.origin。 */
+const NON_USER_FOLLOWUP_ORIGINS = new Set([
+  'injected',
+  'assistant_reply',
+  'maintenance',
+  'handoff',
+  'recovery',
+  'schedule',
+  'webhook',
+  'sources-router',
+  'system',
+  'board-mention'
+]);
+
+const NON_USER_FOLLOWUP_ORIGIN_PREFIXES = ['steward:', 'lark-avatar:', 'router:', 'delegated:'];
+
+const MAIN_SYSTEM_PROMPT_MARKERS = [
+  '以下是 daemon 汇总的督办信号',
+  '以下是 daemon 发起的整理轮次',
+  '以下是上一代小猫的交接说明'
+];
+
+/** 判断一条 TaskRecord 是否属于人类在该会话里发出的后续消息（用于自动将更早轮次标为已读）。 */
+export function isUserFollowUpTask(task: TaskRecord): boolean {
+  if (task.status === 'cancelled') return false;
+  const origin = task.origin?.trim();
+  if (origin) {
+    if (NON_USER_FOLLOWUP_ORIGINS.has(origin)) return false;
+    if (NON_USER_FOLLOWUP_ORIGIN_PREFIXES.some(prefix => origin.startsWith(prefix))) return false;
+    if (
+      origin === 'ask-user-question-answer'
+      || origin === 'ask_user_question_answer'
+      || origin === 'confirm_action_interaction'
+      || origin === 'emoji'
+      || origin.startsWith('output-plugin:')
+    ) {
+      return true;
+    }
+  }
+  const prompt = task.prompt?.trim() ?? '';
+  if (!prompt) return false;
+  if (!isSideSessionDirectUserMessage(prompt, origin)) return false;
+  if (MAIN_SYSTEM_PROMPT_MARKERS.some(marker => prompt.includes(marker))) return false;
+  return true;
+}
 
 /** 内部非用户会话前缀（飞书替身 / 路由 / 内部代理会话）：与通知中心口径保持一致。 */
 const INTERNAL_SESSION_SOURCE_PREFIXES = ['lark-avatar', 'router', 'delegated'];
@@ -259,8 +306,8 @@ export function classifyReviewConclusion(input: {
     return { signal: 'task_delivery', title, excerpt };
   }
 
-  // 5. 轨道 2（0-Token 自动降噪兜底）
-  if (wLen < 44) return null;
+  // 5. 轨道 2（0-Token 自动降噪兜底：适度收紧门槛，避免普通短列表或日常聊天误入「新结果」）
+  if (wLen < 80) return null;
 
   const hasHeading = MARKDOWN_HEADING_RE.test(rawText);
   const boldSectionCount = [...rawText.matchAll(BOLD_SECTION_RE)].length;
@@ -269,28 +316,29 @@ export function classifyReviewConclusion(input: {
   const hasCodeFence = ANY_FENCE_RE.test(rawText);
   ANY_FENCE_RE.lastIndex = 0;
 
-  // 强结构化交付（标题+清单/表格/代码块，或独立 Markdown 表格）：约 22 汉字 / 44 英文字符起即视为结论摘要；
-  // 常规结构化交付（单标题 / 3+ 条目 / 2+ 加粗分节 / 带说明的代码块）：约 55 汉字 / 110 英文字符起收录。
+  // 强结构化交付：独立 Markdown 表格或「标题 + 3+ 清单项 / 2+ 加粗分节 / 代码块」（约 40 汉字起）；
+  // 无标题常规结构化交付：需具备更明确的报告结构（3+ 加粗分节 / 4+ 条目配加粗 / 代码块配列表）且约 120 汉字起。
   const hasStrongStructure = hasTable
-    || (hasHeading && (listItemCount >= 2 || boldSectionCount >= 2 || hasCodeFence));
-  const hasStandardStructure = hasHeading
-    || boldSectionCount >= 2
-    || listItemCount >= 3
-    || (hasCodeFence && wLen >= 160);
+    || (hasHeading && (listItemCount >= 3 || boldSectionCount >= 2 || hasCodeFence));
+  const hasStandardStructure = (
+    boldSectionCount >= 3
+    || (listItemCount >= 4 && boldSectionCount >= 2)
+    || (hasCodeFence && listItemCount >= 2)
+  ) && wLen >= 240;
 
-  if (hasStrongStructure || (hasStandardStructure && wLen >= 110)) {
+  if (hasStrongStructure || hasStandardStructure) {
     const title = extractTitle({ proseText: rawText, assistantTaskTitle, prompt: task.prompt });
     const excerpt = extractExcerpt({ proseText: rawText, title });
     return { signal: 'structured_report', title, excerpt };
   }
 
   // 过滤无结构的反问 / 澄清追问（避免把「你想要哪种方式？」当成结论）
-  if (/[?？]\s*$/.test(plainProse) && wLen < 320) {
+  if (/[?？]\s*$/.test(plainProse) && wLen < 600) {
     return null;
   }
 
-  // daemon 自动注入轮（如督办汇总）若没有结构化排版，提高长度阈值避免过程性口水话刷屏
-  const longThreshold = origin === 'injected' ? 520 : 320;
+  // 无结构纯文本仅收录真正详尽的长分析（约 300 汉字 / 600 非空白英文字符起；daemon 自动注入轮进一步提高到 840）
+  const longThreshold = origin === 'injected' ? 840 : 600;
   if (wLen >= longThreshold) {
     const title = extractTitle({ proseText: rawText, assistantTaskTitle, prompt: task.prompt });
     const excerpt = extractExcerpt({ proseText: rawText, title });
