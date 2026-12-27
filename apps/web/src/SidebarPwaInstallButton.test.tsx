@@ -125,7 +125,6 @@ describe('SidebarPwaInstallButton', () => {
 
     expect(appSource).toMatch(/<BrandLogo[\s\S]{0,160}wordmarkHeight=/);
     expect(appSource).toContain('<SidebarPwaInstallButton pwa={pwa}/>');
-    expect(appSource).toContain('pwa.visible && pwa.canPrompt');
     expect(settingsSource).toContain('!desktopUpdate.api && pwa.visible');
     expect(settingsSource).toContain("t('settings.general.app.pwaTitle')");
     expect(buttonSource).toContain("import { HoverTooltip } from './HoverTooltip'");

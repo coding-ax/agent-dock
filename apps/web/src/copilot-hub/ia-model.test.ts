@@ -186,7 +186,7 @@ describe('Issue #177：工作台 / 事项 / 便签心智模型与防回归守卫
 
     const appSrc = read('../App.tsx');
     expect(appSrc).toContain("L('工作台', 'Workspace')");
-    expect(appSrc).toContain("L('便签会话', 'Note Sessions')");
+    expect(appSrc).toContain("L('子任务', 'Subtasks')");
     expect(appSrc).toContain('resolveWorkspaceDefaultView');
 
     const stickyDrawerSrc = read('../companion/StickyDrawer.tsx');
@@ -218,6 +218,6 @@ describe('Issue #177：工作台 / 事项 / 便签心智模型与防回归守卫
     expect(mobileWorkSrc).toContain('mobile-work-goto-lanes');
 
     const boardCardSrc = read('../board/BoardCard.tsx');
-    expect(boardCardSrc).toContain('L("备忘卡", "Memo")');
+    expect(boardCardSrc).toContain('remainingTagSlots');
   });
 });

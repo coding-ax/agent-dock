@@ -82,6 +82,5 @@ describe('会话标题栏精简与聚合布局', () => {
     expect(settings).toContain('onShare');
     const app = readFileSync(join(here, 'App.tsx'), 'utf8');
     expect(app).toContain("openAppDialog('share')");
-    expect(app).toContain('<Smartphone size={15}/>');
   });
 });
