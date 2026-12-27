@@ -942,7 +942,7 @@ export function AgentsManagePanel({
             save.mutate();
           }}
           data-testid="agent-save-btn"
-          className="flex h-11 items-center justify-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-800 disabled:opacity-40 sm:h-9 sm:rounded-md sm:text-[12px]"
+          className="flex h-11 items-center justify-center gap-1.5 rounded-lg bg-accent px-4 text-[13px] font-medium text-accent-fg hover:opacity-90 disabled:opacity-40 sm:h-9 sm:rounded-md sm:text-[12px]"
         >
           {save.isPending && <Spinner size={13}/>}{L("保存", "Save")}
         </button>

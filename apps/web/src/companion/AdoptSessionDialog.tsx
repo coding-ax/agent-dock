@@ -250,7 +250,7 @@ export function AdoptSessionDialog({
               type="submit"
               data-testid="adopt-session-submit"
               disabled={adopt.isPending}
-              className="ui-press inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[13px] font-medium text-white transition-colors hover:bg-zinc-700 disabled:opacity-50"
+              className="ui-press inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-accent px-4 text-[13px] font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-50"
             >
               {adopt.isPending ? <LoaderCircle size={14} className="animate-spin"/> : <PawPrint size={14}/>}
               <span>{adopt.isPending ? L('接管中…', 'Handing over…') : L('一键接管', 'Hand Over Now')}</span>

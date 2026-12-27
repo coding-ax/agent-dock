@@ -277,7 +277,7 @@ function CeremonyDialog({ initialId, onSkipTurn }: { initialId?: string; onSkipT
           )}
           {handoff?.state === 'proposed' && <button type="button" disabled={decline.isPending || start.isPending || skipThisTurn.isPending} onClick={() => decline.mutate()} className="h-9 rounded-lg px-3 text-[13px] text-zinc-600 hover:bg-zinc-100 disabled:opacity-40">{L("再陪我一阵", "Stay a bit longer")}</button>}
           {!onSkipTurn && <button type="button" onClick={close} className="h-9 rounded-lg px-3 text-[13px] text-zinc-500 hover:bg-zinc-100">{L("以后再说", "Later")}</button>}
-          <button type="button" disabled={start.isPending || skipThisTurn.isPending || !info.adopted} onClick={() => start.mutate()} className="ml-auto inline-flex h-9 items-center gap-1.5 rounded-full bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-700 disabled:opacity-40">
+          <button type="button" disabled={start.isPending || skipThisTurn.isPending || !info.adopted} onClick={() => start.mutate()} className="ml-auto inline-flex h-9 items-center gap-1.5 rounded-full bg-accent px-4 text-[13px] font-medium text-accent-fg hover:opacity-90 disabled:opacity-40">
             {start.isPending ? <LoaderCircle size={14} className="animate-spin"/> : <PawPrint size={14}/>}{L("开始交接", "Start Handover")}
           </button>
         </>}
@@ -286,9 +286,9 @@ function CeremonyDialog({ initialId, onSkipTurn }: { initialId?: string; onSkipT
           <button type="button" onClick={() => { close(); nav.openSession(handoff.fromSessionId); }} className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-[13px] text-zinc-600 hover:bg-zinc-100"><Eye size={14}/>{L("前任的会话（只读）", "Predecessor Session (Read-only)")}</button>
           <button type="button" disabled={syncBot.isPending} onClick={() => syncBot.mutate()} className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-[13px] text-zinc-600 hover:bg-zinc-100 disabled:opacity-40"><RefreshCw size={14} className={syncBot.isPending ? 'animate-spin' : ''}/>{syncBot.isPending ? L("同步中…", "Syncing…") : L("同步飞书机器人", "Sync Lark Bot")}</button>
           {handoff.outcome === 'partial' && !handoff.briefingTaskId && <button type="button" disabled={resend.isPending} onClick={() => resend.mutate()} className="inline-flex h-9 items-center gap-1.5 rounded-lg px-3 text-[13px] text-zinc-600 hover:bg-zinc-100 disabled:opacity-40"><Send size={14}/>{L("重发交接说明", "Resend Handover Brief")}</button>}
-          <button type="button" onClick={() => { close(); nav.openMain(handoff.toSessionId ?? undefined); }} className="ml-auto inline-flex h-9 items-center gap-1.5 rounded-full bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-700">{L("去见", "Meet ")}{handoff.successorName ?? L("新猫", "Successor")}<ArrowRight size={14}/></button>
+          <button type="button" onClick={() => { close(); nav.openMain(handoff.toSessionId ?? undefined); }} className="ml-auto inline-flex h-9 items-center gap-1.5 rounded-full bg-accent px-4 text-[13px] font-medium text-accent-fg hover:opacity-90">{L("去见", "Meet ")}{handoff.successorName ?? L("新猫", "Successor")}<ArrowRight size={14}/></button>
         </>}
-        {(phase === 'rolled_back' || phase === 'cancelled') && <button type="button" onClick={close} className="ml-auto h-9 rounded-full bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-700">{L("知道了", "Got it")}</button>}
+        {(phase === 'rolled_back' || phase === 'cancelled') && <button type="button" onClick={close} className="ml-auto h-9 rounded-full bg-accent px-4 text-[13px] font-medium text-accent-fg hover:opacity-90">{L("知道了", "Got it")}</button>}
       </div>
     </div>
   </div>;

@@ -269,7 +269,7 @@ export function HomeStage({ agents, sessions, nodes, defaultNodeId, editorRef, o
         <p className="text-[14px] font-medium text-zinc-900">{L("喵～带我回家吧？", "Meow~ Adopt me as your companion?")}</p>
         <p className="mt-0.5 text-[12.5px] leading-5 text-zinc-500">{L("认领后我就是你的主会话：你说要做什么，我派侧边会话去干、盯进度、做完帮你验收，每件事都贴成便签。", "Once adopted, I'll be your main session: tell me what you need, and I'll dispatch side sessions, track progress, and review results as sticky notes.")}</p>
         <div className="mt-2.5 flex justify-center gap-2">
-          <button type="button" onClick={() => setPhase('form')} className="inline-flex h-8 items-center gap-1.5 rounded-full bg-zinc-900 px-3.5 text-[12.5px] font-medium text-white transition-[background-color,transform] hover:bg-zinc-700 active:scale-95"><PawPrint size={13}/>{L("认领它", "Adopt")}</button>
+          <button type="button" onClick={() => setPhase('form')} className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3.5 text-[12.5px] font-medium text-accent-fg transition-[opacity,transform] hover:opacity-90 active:scale-95"><PawPrint size={13}/>{L("认领它", "Adopt")}</button>
           <button type="button" onClick={declineInvite} className="inline-flex h-8 items-center rounded-full px-3 text-[12.5px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-800">{L("先不了", "Not now")}</button>
         </div>
       </div>}
@@ -355,7 +355,7 @@ export function HomeStage({ agents, sessions, nodes, defaultNodeId, editorRef, o
           </div>
           <div className="mt-4 flex min-w-0 flex-wrap items-center justify-end gap-2 border-t border-zinc-100 px-4 py-3">
             <button type="button" disabled={phase === 'adopting'} onClick={() => setPhase(inviteDismissed ? 'idle' : 'invite')} className="h-9 rounded-full px-3.5 text-[13px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-50">{L("先不了", "Not now")}</button>
-            <button type="submit" disabled={phase === 'adopting' || !effectiveAgentId} className="inline-flex h-9 min-w-[8.5rem] items-center justify-center gap-1.5 rounded-full bg-zinc-900 px-4 text-[13px] font-medium text-white transition-[background-color,transform] hover:bg-zinc-700 active:scale-95 disabled:opacity-60">{phase === 'adopting' ? <><PawWalk/>{L("正在带它回家…", "Adopting…")}</> : <><PawPrint size={14}/>{L("带它回家", "Adopt Companion")}</>}</button>
+            <button type="submit" disabled={phase === 'adopting' || !effectiveAgentId} className="inline-flex h-9 min-w-[8.5rem] items-center justify-center gap-1.5 rounded-full bg-accent px-4 text-[13px] font-medium text-accent-fg transition-[opacity,transform] hover:opacity-90 active:scale-95 disabled:opacity-60">{phase === 'adopting' ? <><PawWalk/>{L("正在带它回家…", "Adopting…")}</> : <><PawPrint size={14}/>{L("带它回家", "Adopt Companion")}</>}</button>
           </div>
         </form>
       </div>}

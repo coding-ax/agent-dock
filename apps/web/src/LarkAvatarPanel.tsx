@@ -240,7 +240,7 @@ function ConnectView({
           <p className="mt-1.5 text-[12.5px] leading-5 text-zinc-500">{L("扫码登录飞书网页端，以本人身份常驻接收消息并在触发后自动回复，无需创建机器人。", "Scan to sign in to Lark Web as yourself. Receives messages over WebSocket with no bot setup needed.")}</p>
           {status?.lastError && <p className="mt-3 rounded-lg border border-red-200/80 bg-red-50/70 px-3 py-2 text-left text-[12px] text-red-700">{status.lastError}</p>}
           {config?.account && <p className="mt-3 text-[11.5px] text-zinc-400">{L("上次连接", "Last connected")}：{config.account.name}</p>}
-          <Button type="primary" size="middle" className="mt-5 !h-10 !w-full !rounded-lg !bg-zinc-900 !px-5 !text-[13px] sm:!h-9 sm:!w-auto" onClick={onOpen}>{config?.account ? L("重新扫码连接", "Reconnect via QR") : L("扫码连接", "Connect via QR")}</Button>
+          <Button type="primary" size="middle" className="mt-5 !h-10 !w-full !rounded-lg !px-5 !text-[13px] sm:!h-9 sm:!w-auto" onClick={onOpen}>{config?.account ? L("重新扫码连接", "Reconnect via QR") : L("扫码连接", "Connect via QR")}</Button>
           {inSettingsCenter && onOpenReactionTrigger && (
             <div data-testid="avatar-connect-reaction-moved" className="mt-5 flex flex-wrap items-center justify-center gap-1.5 border-t border-zinc-100 pt-4 text-[11.5px] text-zinc-500">
               <span>{L("找「表情触发任务」？已归位至「飞书机器人」，无需扫码登录分身。", "Looking for Emoji Trigger? Moved to Lark Bots — no QR sign-in needed.")}</span>
@@ -1413,7 +1413,7 @@ export function LarkAvatarPanel() {
                 size="small"
                 type="primary"
                 data-testid="lark-avatar-reconnect-btn"
-                className="!h-10 flex-1 !bg-zinc-900 sm:!h-auto sm:flex-none"
+                className="!h-10 flex-1 sm:!h-auto sm:flex-none"
                 icon={<Wifi size={12}/>}
                 loading={reconnect.isPending}
                 onClick={() => reconnect.mutate()}
@@ -1496,7 +1496,7 @@ export function LarkAvatarPanel() {
                 <button
                   type="button"
                   onClick={() => setBannerCleanupConfirmOpen(true)}
-                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-zinc-900 px-2.5 text-[11px] font-medium text-white transition-opacity hover:opacity-90"
+                  className="inline-flex h-7 items-center gap-1 rounded-lg bg-accent px-2.5 text-[11px] font-medium text-accent-fg transition-opacity hover:opacity-90"
                 >
                   <Trash2 size={12}/>{L("立即清理", "Clean Up")}
                 </button>
@@ -1524,7 +1524,7 @@ export function LarkAvatarPanel() {
                     loading={cleanupInbox.isPending && cleanupInbox.variables === quickKeepLatest}
                     disabled={cleanupInbox.isPending}
                     onClick={() => cleanupInbox.mutate(quickKeepLatest)}
-                    className="!rounded-lg !bg-zinc-900"
+                    className="!rounded-lg"
                   >
                     {L(`保留最近 ${quickKeepLatest} 条`, `Keep latest ${quickKeepLatest}`)}
                   </Button>
@@ -1692,7 +1692,7 @@ export function LarkAvatarPanel() {
                     })}
                     testId="lark-avatar-composer-ai"
                   />
-                  <button type="button" aria-label={L("发送消息", "Send message")} disabled={!composer.trim() || manualSend.isPending} onClick={() => manualSend.mutate({ conversation: selected, body: composer })} className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-zinc-900 text-white transition-opacity hover:bg-zinc-800 disabled:opacity-30 sm:h-8 sm:w-8"><Send size={15} className="sm:h-[13px] sm:w-[13px]"/></button>
+                  <button type="button" aria-label={L("发送消息", "Send message")} disabled={!composer.trim() || manualSend.isPending} onClick={() => manualSend.mutate({ conversation: selected, body: composer })} className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-accent text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-30 sm:h-8 sm:w-8"><Send size={15} className="sm:h-[13px] sm:w-[13px]"/></button>
                 </div>
               </div>
             </> : <div className="grid h-full place-items-center text-center"><div><MessageCircle size={28} className="mx-auto text-zinc-300"/><p className="mt-2 text-[12px] text-zinc-400">{L("选择左侧会话查看消息", "Select a chat on the left to view messages")}</p></div></div>}
@@ -1760,7 +1760,7 @@ export function LarkAvatarPanel() {
                   </div>
                   <div className="mt-3 flex flex-wrap items-center gap-2">
                     {connectionMeta.canReconnect && (
-                      <Button size="small" type="primary" className="!bg-zinc-900" icon={<Wifi size={12}/>} loading={reconnect.isPending} onClick={() => reconnect.mutate()}>{L("立即重连", "Reconnect")}</Button>
+                      <Button size="small" type="primary" icon={<Wifi size={12}/>} loading={reconnect.isPending} onClick={() => reconnect.mutate()}>{L("立即重连", "Reconnect")}</Button>
                     )}
                     <Button size="small" icon={listening ? <Pause size={12}/> : <Play size={12}/>} loading={setListening.isPending} disabled={connectionMeta.kind === 'disabled' && !listening} onClick={() => setListening.mutate(!listening)}>{listening ? L("暂停监听", "Pause") : L("恢复监听", "Resume")}</Button>
                     <Button size="small" onClick={() => { setShowConnect(true); startLogin.mutate(region); }}>{L("重新扫码", "Re-scan QR")}</Button>
@@ -2304,7 +2304,7 @@ export function LarkAvatarPanel() {
                                 ? L(`确认清空全部 ${currentInboxCount} 条？`, `Clear all ${currentInboxCount} messages?`)
                                 : L(`确认删除更早的 ${Math.max(0, currentInboxCount - settingsCleanupConfirm.keepLatest)} 条？`, `Delete ${Math.max(0, currentInboxCount - settingsCleanupConfirm.keepLatest)} older message(s)?`)}
                             </span>
-                            <Button size="small" type="primary" danger={settingsCleanupConfirm.keepLatest === 0} loading={cleanupInbox.isPending} onClick={() => cleanupInbox.mutate(settingsCleanupConfirm.keepLatest)} className={settingsCleanupConfirm.keepLatest === 0 ? '' : '!rounded-lg !bg-zinc-900'}>
+                            <Button size="small" type="primary" danger={settingsCleanupConfirm.keepLatest === 0} loading={cleanupInbox.isPending} onClick={() => cleanupInbox.mutate(settingsCleanupConfirm.keepLatest)} className={settingsCleanupConfirm.keepLatest === 0 ? '' : '!rounded-lg'}>
                               {L("确认清理", "Confirm Clean")}
                             </Button>
                             <Button size="small" disabled={cleanupInbox.isPending} onClick={() => setSettingsCleanupConfirm(null)}>

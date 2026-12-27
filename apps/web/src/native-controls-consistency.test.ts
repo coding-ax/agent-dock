@@ -53,7 +53,7 @@ function lineNumberAt(text: string, index: number): number {
   return text.slice(0, index).split('\n').length;
 }
 
-const FORBIDDEN_INPUT_TYPES = ['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range'] as const;
+const FORBIDDEN_INPUT_TYPES = ['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range', 'checkbox'] as const;
 // JSX 区分大小写：小写 <select / <datalist / <input 才是浏览器原生 HTML 控件，大写 <Select / <Input 是 antd 组件。
 const FORBIDDEN_INPUT_TYPE_RE = new RegExp(
   `<input\\b[^>]*\\btype\\s*=\\s*(?:["'](${FORBIDDEN_INPUT_TYPES.join('|')})["']|\\{\\s*["'](${FORBIDDEN_INPUT_TYPES.join('|')})["']\\s*\\})`,
@@ -91,7 +91,7 @@ describe('全仓零浏览器原生控件静态守卫', () => {
     ).toEqual([]);
   });
 
-  it('apps/web/src 全范围零原生 date/time/datetime-local/month/week/color/range 输入控件', () => {
+  it('apps/web/src 全范围零原生 date/time/datetime-local/month/week/color/range/checkbox 输入控件', () => {
     const offenders: string[] = [];
     for (const { rel, cleaned } of cleanedSources) {
       for (const m of cleaned.matchAll(FORBIDDEN_INPUT_TYPE_RE)) {
@@ -101,7 +101,7 @@ describe('全仓零浏览器原生控件静态守卫', () => {
     }
     expect(
       offenders,
-      `禁止使用浏览器原生日期/时间/取色/滑块 <input>，请改用 antd DatePicker / TimePicker / ColorPicker / Slider：${offenders.join(', ')}`
+      `禁止使用浏览器原生日期/时间/取色/滑块/复选框 <input>，请改用 CustomCheckbox / Switch / antd 封装控件：${offenders.join(', ')}`
     ).toEqual([]);
   });
 

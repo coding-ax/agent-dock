@@ -351,7 +351,7 @@ export function ProjectSummaryBoard({
         <AlertTriangle size={24} className="text-amber-500"/>
         <div className="text-[14px] font-medium text-zinc-800">{L('加载项目总结看板失败', 'Failed to load project summary board')}</div>
         <div className="max-w-md text-[12px] text-zinc-500">{boardQuery.error instanceof Error ? boardQuery.error.message : cwd}</div>
-        <button type="button" onClick={() => void boardQuery.refetch()} className="h-8 rounded-lg bg-zinc-900 px-3.5 text-[12px] font-medium text-white hover:bg-zinc-800">{L('重试', 'Retry')}</button>
+        <button type="button" onClick={() => void boardQuery.refetch()} className="h-8 rounded-lg bg-accent px-3.5 text-[12px] font-medium text-accent-fg hover:opacity-90">{L('重试', 'Retry')}</button>
       </div>
     );
   }
@@ -477,7 +477,7 @@ export function ProjectSummaryBoard({
                 type="button"
                 disabled={writeDisabled || !selectedNewAgentId}
                 onClick={() => selectedNewAgentId && onCreateSession({ agentId: selectedNewAgentId, cwd: project.cwd, ...(effectiveNodeId ? { nodeId: effectiveNodeId } : {}) })}
-                className="flex h-8 items-center gap-1 border-l border-zinc-200 bg-zinc-900 px-2.5 text-[12px] font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
+                className="flex h-8 items-center gap-1 border-l border-zinc-200 bg-accent px-2.5 text-[12px] font-medium text-accent-fg hover:opacity-90 disabled:opacity-50"
               >
                 <Plus size={13}/>{L('新建会话', 'New Session')}
               </button>
@@ -695,7 +695,7 @@ export function ProjectSummaryBoard({
                     summaryModel: summaryModelDraft,
                     summaryEffort: summaryEffortDraft
                   })}
-                  className="h-8 rounded-lg bg-zinc-900 px-3.5 text-[12px] font-medium text-white hover:bg-zinc-800 disabled:opacity-50"
+                  className="h-8 rounded-lg bg-accent px-3.5 text-[12px] font-medium text-accent-fg hover:opacity-90 disabled:opacity-50"
                 >
                   {updateSettingsMutation.isPending ? L('保存中…', 'Saving…') : L('保存设置', 'Save')}
                 </button>
@@ -1110,7 +1110,7 @@ export function ProjectSummaryBoard({
                           }
                           bindLarkMutation.mutate();
                         }}
-                        className="h-9 shrink-0 rounded-lg bg-zinc-900 px-3.5 text-[12px] font-medium text-white hover:bg-zinc-800 disabled:opacity-40"
+                        className="h-9 shrink-0 rounded-lg bg-accent px-3.5 text-[12px] font-medium text-accent-fg hover:opacity-90 disabled:opacity-40"
                       >
                         {bindLarkMutation.isPending ? L('绑定中…', 'Linking…') : L('确认绑定', 'Link')}
                       </button>

@@ -11,6 +11,7 @@ import {
   type WorkstreamsSnapshot
 } from '@agent-dock/agent-dock-shared';
 import { formatLocalizedRelativeTime, useBi, useLocale } from '../i18n';
+import { CustomCheckbox } from '../ui-controls';
 import type { WorkstreamsController } from '../copilot-hub/useWorkstreams';
 import { StewardComposer } from '../copilot-hub/StewardComposer';
 import { StewardProposalCard } from '../copilot-hub/StewardProposalCard';
@@ -336,29 +337,27 @@ export const MobileStewardPage = memo(function MobileStewardPage({
             );
           })()}
 
-          <label className="flex min-h-[44px] items-center gap-3 rounded-xl bg-zinc-100/80 px-3 py-2 text-[14px] text-zinc-800">
-            <input
-              type="checkbox"
-              checked={includeReg}
-              onChange={event => {
-                setIncludeReg(event.target.checked);
-                localIncludeRegular = event.target.checked;
-              }}
-              className="h-4 w-4 accent-zinc-900"
-            />
-            <span>{L('同时纳管普通会话列表（独立于主会话模式）', 'Also track ordinary sessions (decoupled from main session)')}</span>
-          </label>
+          <CustomCheckbox
+            size="md"
+            checked={includeReg}
+            onChange={checked => {
+              setIncludeReg(checked);
+              localIncludeRegular = checked;
+            }}
+            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl bg-zinc-100/80 px-3 py-2 text-[14px] text-zinc-800"
+          >
+            {L('同时纳管普通会话列表（独立于主会话模式）', 'Also track ordinary sessions (decoupled from main session)')}
+          </CustomCheckbox>
 
-          <label className="flex min-h-[44px] items-center gap-3 rounded-xl bg-zinc-100/80 px-3 py-2 text-[14px] text-zinc-800">
-            <input
-              type="checkbox"
-              data-testid="mobile-steward-enable-autotrack-checkbox"
-              checked={enableAutoTrack}
-              onChange={event => setEnableAutoTrack(event.target.checked)}
-              className="h-4 w-4 accent-zinc-900"
-            />
-            <span>{L('同时开启后台自动会话追踪（变更时自动梳理）', 'Also enable background auto-tracking')}</span>
-          </label>
+          <CustomCheckbox
+            size="md"
+            testId="mobile-steward-enable-autotrack-checkbox"
+            checked={enableAutoTrack}
+            onChange={setEnableAutoTrack}
+            className="flex min-h-[44px] w-full items-center gap-3 rounded-xl bg-zinc-100/80 px-3 py-2 text-[14px] text-zinc-800"
+          >
+            {L('同时开启后台自动会话追踪（变更时自动梳理）', 'Also enable background auto-tracking')}
+          </CustomCheckbox>
 
           <div className="flex gap-2.5 pt-1">
             <button

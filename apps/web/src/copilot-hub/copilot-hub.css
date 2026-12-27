@@ -6,16 +6,16 @@
  * 动效只驱动 transform / opacity（折叠用 grid-template-rows），并在 prefers-reduced-motion 下整体降级为瞬时切换。
  */
 
-.ui-attn-dot { background: #d97706; }
-.ui-attn-text { color: #b45309; }
-html[data-theme="dark"] .ui-attn-dot { background: #eea43c; box-shadow: 0 0 0 3px rgba(238, 164, 60, .14); }
-html[data-theme="dark"] .ui-attn-text { color: #f2b65e; }
-.ui-attn-soft { background: rgba(217, 119, 6, .09); }
-html[data-theme="dark"] .ui-attn-soft { background: rgba(238, 164, 60, .12); }
-.ui-danger-text { color: #dc2626; }
-html[data-theme="dark"] .ui-danger-text { color: #f87171; }
-.ui-danger-soft { background: rgba(220, 38, 38, .08); }
-html[data-theme="dark"] .ui-danger-soft { background: rgba(248, 113, 113, .13); }
+.ui-attn-dot { background: rgb(var(--warning)); }
+.ui-attn-text { color: rgb(var(--warning-text)); }
+html[data-theme="dark"] .ui-attn-dot { background: rgb(var(--warning)); box-shadow: 0 0 0 3px rgb(var(--warning) / .14); }
+html[data-theme="dark"] .ui-attn-text { color: rgb(var(--warning-text)); }
+.ui-attn-soft { background: rgb(var(--warning) / .09); }
+html[data-theme="dark"] .ui-attn-soft { background: rgb(var(--warning) / .12); }
+.ui-danger-text { color: rgb(var(--danger)); }
+html[data-theme="dark"] .ui-danger-text { color: rgb(var(--danger)); }
+.ui-danger-soft { background: rgb(var(--danger) / .08); }
+html[data-theme="dark"] .ui-danger-soft { background: rgb(var(--danger) / .13); }
 
 /* 紧迫度分层：待查看结论使用柔和中性圆点，严防与「待拍板」琥珀警示混淆 */
 .ui-review-dot { background: rgb(var(--zinc-500)); }
@@ -39,13 +39,13 @@ html[data-theme="dark"] .ui-inbox-sheet { box-shadow: 0 -1px 0 rgb(255 255 255 /
 html[data-theme="dark"] .ui-inbox-dock,
 html[data-theme="dark"] .ui-inbox-overlay,
 html[data-theme="dark"] .ui-steward-drawer,
-html[data-theme="dark"] .ui-inbox-sheet { background: rgb(28 28 28); }
+html[data-theme="dark"] .ui-inbox-sheet { background: rgb(var(--surface)); }
 
 /* 事项行：球权圆点（唯一映射见 workstream-model.ballTone） */
-.ui-ws-dot-attn { background: #d97706; }
-html[data-theme="dark"] .ui-ws-dot-attn { background: #eea43c; box-shadow: 0 0 0 3px rgba(238, 164, 60, .14); }
-.ui-ws-dot-danger { background: #ef4444; }
-html[data-theme="dark"] .ui-ws-dot-danger { background: #f87171; box-shadow: 0 0 0 3px rgba(248, 113, 113, .14); }
+.ui-ws-dot-attn { background: rgb(var(--warning)); }
+html[data-theme="dark"] .ui-ws-dot-attn { background: rgb(var(--warning)); box-shadow: 0 0 0 3px rgb(var(--warning) / .14); }
+.ui-ws-dot-danger { background: rgb(var(--danger)); }
+html[data-theme="dark"] .ui-ws-dot-danger { background: rgb(var(--danger)); box-shadow: 0 0 0 3px rgb(var(--danger) / .14); }
 .ui-ws-dot-ai { background: rgb(var(--zinc-400)); }
 .ui-ws-dot-ai::after {
   content: ""; position: absolute; inset: -3px; border-radius: 9999px; border: 1px solid rgb(var(--zinc-400));
@@ -84,9 +84,9 @@ html[data-theme="dark"] .ui-ws-dot-danger { background: #f87171; box-shadow: 0 0
   color: rgb(var(--zinc-700));
 }
 .ui-ws-pill-attn {
-  border-color: rgba(217, 119, 6, .28);
-  background: rgba(217, 119, 6, .08);
-  color: #92400e;
+  border-color: rgb(var(--warning) / .28);
+  background: rgb(var(--warning) / .08);
+  color: rgb(var(--warning-text));
 }
 .ui-ws-pill-attn:hover {
   border-color: rgba(217, 119, 6, .45);

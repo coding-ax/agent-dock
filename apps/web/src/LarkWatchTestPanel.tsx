@@ -23,6 +23,7 @@ import {
 } from './api';
 import { useBi } from './i18n';
 import { SettingsStatusPill } from './settings/SettingsPrimitives';
+import { CustomCheckbox } from './ui-controls';
 import {
   buildMatchFromEditableFields,
   buildSampleMessagesForTemplate,
@@ -204,20 +205,16 @@ export function LarkWatchTestPanel({
           </div>
         </div>
         {usesLlm && (
-          <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11.5px] text-zinc-600">
-            <input
-              type="checkbox"
-              checked={withLlm}
-              disabled={!llmConfigured}
-              onChange={e => setWithLlm(e.target.checked)}
-              className="h-3.5 w-3.5 rounded border-zinc-300"
-            />
-            <span>
-              {llmConfigured
-                ? L('试跑时执行 LLM 精判（--with-llm）', 'Run LLM judge (--with-llm)')
-                : L('未配置模型端点（跳过 LLM 精判）', 'No LLM endpoint (skipping LLM judge)')}
-            </span>
-          </label>
+          <CustomCheckbox
+            checked={withLlm}
+            disabled={!llmConfigured}
+            onChange={setWithLlm}
+            className="text-[11.5px] text-zinc-600"
+          >
+            {llmConfigured
+              ? L('试跑时执行模型精判', 'Run LLM judge')
+              : L('未配置模型端点（跳过精判）', 'No LLM endpoint (skipping judge)')}
+          </CustomCheckbox>
         )}
       </div>
 

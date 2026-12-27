@@ -1841,7 +1841,7 @@ export function LarkRegexTriggerDialog({
                 <button
                   type="button"
                   onClick={() => openBotSetupTarget(undefined, 1)}
-                  className="ui-press mt-4 inline-flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[13px] font-medium text-white transition-opacity hover:opacity-90 sm:h-9 sm:text-[12.5px]"
+                  className="ui-press mt-4 inline-flex h-10 items-center gap-1.5 rounded-lg bg-accent px-4 text-[13px] font-medium text-accent-fg transition-opacity hover:opacity-90 sm:h-9 sm:text-[12.5px]"
                 >
                   {L("前往飞书机器人设置", "Open Lark Bot Settings")}
                 </button>
@@ -1992,7 +1992,7 @@ export function LarkRegexTriggerDialog({
                   <button
                     type="button"
                     onClick={() => openBotSetupTarget(undefined, 1)}
-                    className="mt-4 inline-flex h-11 items-center gap-1.5 rounded-xl bg-zinc-900 px-5 text-[13px] font-medium text-white transition-opacity hover:opacity-90 sm:h-9 sm:rounded-lg sm:px-4 sm:text-[12px]"
+                    className="mt-4 inline-flex h-11 items-center gap-1.5 rounded-xl bg-accent px-5 text-[13px] font-medium text-accent-fg transition-opacity hover:opacity-90 sm:h-9 sm:rounded-lg sm:px-4 sm:text-[12px]"
                   >
                     {L("前往飞书设置", "Go to Lark Settings")}
                   </button>
@@ -3006,7 +3006,7 @@ export function LarkRegexTriggerDialog({
                             setSelectedMessageIds(new Set(selectionStats.uncompensatedMatchedIds));
                             setBatchBackfillConfirmOpen(true);
                           }}
-                          className="ui-press inline-flex h-9 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12px] font-medium text-white hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40"
+                          className="ui-press inline-flex h-9 items-center gap-1.5 rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-fg hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40"
                         >
                           {anyBatchBusy ? <LoaderCircle size={12} className="animate-spin" /> : <Zap size={12} />}
                           <span>{L(`批量补偿未命中 (${selectionStats.uncompensatedMatchedIds.length})`, `Backfill Pending (${selectionStats.uncompensatedMatchedIds.length})`)}</span>
@@ -3085,7 +3085,7 @@ export function LarkRegexTriggerDialog({
                   data-testid="lark-regex-save-btn"
                   disabled={saveRule.isPending}
                   onClick={handleAttemptSave}
-                  className="inline-flex h-11 min-w-[100px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-zinc-900 px-4 text-[14px] font-medium text-white transition-all hover:bg-zinc-800 active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-35 sm:h-8 sm:min-w-[92px] sm:flex-none sm:rounded-lg sm:px-3.5 sm:text-[12px]"
+                  className="inline-flex h-11 min-w-[100px] flex-1 items-center justify-center gap-1.5 rounded-xl bg-accent px-4 text-[14px] font-medium text-accent-fg transition-all hover:opacity-90 active:scale-[.98] disabled:cursor-not-allowed disabled:opacity-35 sm:h-8 sm:min-w-[92px] sm:flex-none sm:rounded-lg sm:px-3.5 sm:text-[12px]"
                 >
                   {saveRule.isPending ? (
                     <>
@@ -3421,7 +3421,7 @@ export function LarkRegexTriggerDialog({
             <button
               type="button"
               onClick={() => setPromptModalOpen(false)}
-              className="inline-flex h-10 items-center gap-1 rounded-xl bg-zinc-900 px-3.5 text-[13px] font-medium text-white hover:bg-zinc-800 sm:h-8 sm:rounded-lg sm:px-3 sm:text-[12px]"
+              className="inline-flex h-10 items-center gap-1 rounded-xl bg-accent px-3.5 text-[13px] font-medium text-accent-fg hover:opacity-90 sm:h-8 sm:rounded-lg sm:px-3 sm:text-[12px]"
             >
               <Check size={14} className="sm:h-[13px] sm:w-[13px]" />
               <span>{L("完成", "Done")}</span>

@@ -1,5 +1,5 @@
 import { ExitGate } from './ExitGate';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, Check } from 'lucide-react';
 import { Button } from 'antd';
 import { useRef, type MouseEvent, type ReactNode } from 'react';
 import { useModalFocusTrap } from './useModalFocusTrap';
@@ -17,6 +17,78 @@ import { useBi } from './i18n';
 export function IconButton({ label, disabled, active, testId, onClick, children }: { label: string; disabled?: boolean; active?: boolean; testId?: string; onClick(event: MouseEvent<HTMLButtonElement>): void; children: ReactNode }) {
   const button = <button type="button" data-testid={testId} aria-label={label} aria-pressed={active} disabled={disabled} onClick={onClick} className={`ui-press grid h-11 w-11 place-items-center rounded-xl touch-manipulation hover:bg-zinc-100 hover:text-zinc-900 active:scale-[.95] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50 disabled:pointer-events-none disabled:opacity-30 sm:h-8 sm:w-8 sm:rounded-lg ${active ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-500'}`}>{children}</button>;
   return <HoverTooltip content={label}>{button}</HoverTooltip>;
+}
+
+/**
+ * 统一自定义复选框（禁止使用裸浏览器原生 `<input type="checkbox">`）。
+ * 100% 消费主题 Token（`bg-accent` / `text-accent-fg`），兼顾键盘焦点、暗色与触屏尺寸。
+ */
+export function CustomCheckbox({
+  checked,
+  onChange,
+  disabled = false,
+  size = 'sm',
+  testId,
+  ariaLabel,
+  className = '',
+  children
+}: {
+  checked: boolean;
+  onChange(checked: boolean): void;
+  disabled?: boolean;
+  size?: 'sm' | 'md';
+  testId?: string;
+  ariaLabel?: string;
+  className?: string;
+  children?: ReactNode;
+}) {
+  const boxSize = size === 'md' ? 'h-[18px] w-[18px] rounded-[5px]' : 'h-4 w-4 rounded-[4.5px] sm:h-3.5 sm:w-3.5';
+  const iconSize = size === 'md' ? 12 : 10;
+  const box = (
+    <span
+      aria-hidden="true"
+      className={`grid shrink-0 place-items-center border transition-colors ${boxSize} ${
+        checked
+          ? 'border-accent bg-accent text-accent-fg'
+          : 'border-zinc-300 bg-surface text-transparent hover:border-zinc-400'
+      }`}
+    >
+      <Check key={checked ? 'on' : 'off'} size={iconSize} strokeWidth={3} className={checked ? 'ui-icon-pop' : ''}/>
+    </span>
+  );
+
+  if (!children) {
+    return (
+      <button
+        type="button"
+        role="checkbox"
+        aria-checked={checked}
+        aria-label={ariaLabel}
+        data-testid={testId}
+        disabled={disabled}
+        onClick={() => onChange(!checked)}
+        className={`ui-press inline-flex shrink-0 items-center justify-center disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
+      >
+        {box}
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      data-testid={testId}
+      disabled={disabled}
+      onClick={() => onChange(!checked)}
+      className={`group inline-flex cursor-pointer items-center gap-2 text-left disabled:cursor-not-allowed disabled:opacity-50 ${className}`}
+    >
+      {box}
+      <span className="min-w-0 flex-1">{children}</span>
+    </button>
+  );
 }
 
 export interface SlidingSegmentedOption<T extends string = string> {

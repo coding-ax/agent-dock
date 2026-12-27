@@ -43,7 +43,7 @@ import {
 import { DeferredMount, DeferredSkeleton } from './DeferredMount';
 import { HoverTooltip } from './HoverTooltip';
 import { Spinner } from './Loaders';
-import { IconButton, SettingRow } from './ui-controls';
+import { CustomCheckbox, IconButton, SettingRow } from './ui-controls';
 import { useModalFocusTrap } from './useModalFocusTrap';
 import {
   DEFAULT_SERVER_NOTIFICATION_CONFIG,
@@ -1986,11 +1986,9 @@ export function NotificationSettingsDialog({
                                 {L("命令将以当前守护进程权限在本机 Shell 中执行。为防止命令注入，会话标题和摘要", "Runs with daemon shell permissions. To prevent injection, titles and summaries are ")}<strong>{L("不会拼接到命令行", "never interpolated into command arguments")}</strong>{L("，而是全部通过只读环境变量与标准输入 JSON 传入。", " — they are passed via read-only environment variables and stdin JSON.")}
                               </p>
                               <label className="mt-2 inline-flex min-h-[44px] cursor-pointer items-center gap-2 font-medium text-amber-900 sm:min-h-0">
-                                <input
-                                  type="checkbox"
+                                <CustomCheckbox
                                   checked={draft.commandHook.trustConfirmed}
-                                  onChange={event => {
-                                    const trusted = event.target.checked;
+                                  onChange={trusted => {
                                     patchDraft(c => ({
                                       ...c,
                                       commandHook: {
@@ -2000,7 +1998,7 @@ export function NotificationSettingsDialog({
                                       }
                                     }));
                                   }}
-                                  className="h-4 w-4 rounded border-amber-400 accent-zinc-900 sm:h-3.5 sm:w-3.5"
+                                  ariaLabel={L("我了解风险，仅配置自己信任的本地命令或脚本", "I understand the risks and only run commands/scripts I trust")}
                                 />
                                 {L("我了解风险，仅配置自己信任的本地命令或脚本", "I understand the risks and only run commands/scripts I trust")}
                               </label>

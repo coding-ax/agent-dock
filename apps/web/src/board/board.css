@@ -9,35 +9,35 @@
  */
 
 :root {
-  --board-canvas: #f6f7f9;
-  --board-lane: #eef0f4;
-  --board-lane-hover: #e7ebf2;
-  --board-card: #ffffff;
-  --board-card-border: rgba(24, 24, 27, 0.08);
-  --board-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.045), 0 0 0 1px rgba(15, 23, 42, 0.03);
-  --board-card-hover-shadow: 0 6px 18px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
-  --board-overlay-shadow: 0 18px 40px rgba(15, 23, 42, 0.16), 0 4px 12px rgba(15, 23, 42, 0.08);
-  --board-dock-bg: rgba(255, 255, 255, 0.86);
-  --board-dock-border: rgba(24, 24, 27, 0.1);
-  --board-dock-shadow: 0 16px 40px rgba(15, 23, 42, 0.12), 0 2px 8px rgba(15, 23, 42, 0.06);
-  --board-kitten-note-bg: rgba(254, 243, 199, 0.52);
-  --board-kitten-note-border: rgba(217, 119, 6, 0.22);
+  --board-canvas: rgb(var(--bg));
+  --board-lane: rgb(var(--rail));
+  --board-lane-hover: rgb(var(--zinc-100));
+  --board-card: rgb(var(--surface));
+  --board-card-border: rgb(var(--zinc-200) / 0.9);
+  --board-card-shadow: 0 1px 2px rgb(var(--scrim) / 0.045), 0 0 0 1px rgb(var(--scrim) / 0.03);
+  --board-card-hover-shadow: 0 6px 18px rgb(var(--scrim) / 0.08), 0 1px 3px rgb(var(--scrim) / 0.05);
+  --board-overlay-shadow: 0 18px 40px rgb(var(--scrim) / 0.16), 0 4px 12px rgb(var(--scrim) / 0.08);
+  --board-dock-bg: rgb(var(--elevated) / 0.88);
+  --board-dock-border: rgb(var(--zinc-200) / 0.92);
+  --board-dock-shadow: 0 16px 40px rgb(var(--scrim) / 0.12), 0 2px 8px rgb(var(--scrim) / 0.06);
+  --board-kitten-note-bg: rgb(var(--amber-50) / 0.72);
+  --board-kitten-note-border: rgb(var(--warning) / 0.24);
 }
 
 html[data-theme="dark"] {
-  --board-canvas: #19191b;
-  --board-lane: #202023;
-  --board-lane-hover: #26262b;
-  --board-card: #2a2a2e;
-  --board-card-border: rgba(255, 255, 255, 0.07);
-  --board-card-shadow: 0 1px 2px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.045);
-  --board-card-hover-shadow: 0 10px 24px rgba(0, 0, 0, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  --board-overlay-shadow: 0 22px 48px rgba(0, 0, 0, 0.56), inset 0 1px 0 rgba(255, 255, 255, 0.1);
-  --board-dock-bg: rgba(34, 34, 38, 0.88);
-  --board-dock-border: rgba(255, 255, 255, 0.11);
-  --board-dock-shadow: 0 18px 46px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.08);
-  --board-kitten-note-bg: rgba(120, 82, 20, 0.24);
-  --board-kitten-note-border: rgba(245, 158, 11, 0.26);
+  --board-canvas: rgb(var(--bg));
+  --board-lane: rgb(var(--rail));
+  --board-lane-hover: rgb(var(--zinc-100));
+  --board-card: rgb(var(--surface));
+  --board-card-border: rgb(var(--zinc-200) / 0.85);
+  --board-card-shadow: 0 1px 2px rgb(var(--scrim) / 0.28), inset 0 1px 0 rgb(255 255 255 / 0.045);
+  --board-card-hover-shadow: 0 10px 24px rgb(var(--scrim) / 0.36), inset 0 1px 0 rgb(255 255 255 / 0.08);
+  --board-overlay-shadow: 0 22px 48px rgb(var(--scrim) / 0.56), inset 0 1px 0 rgb(255 255 255 / 0.1);
+  --board-dock-bg: rgb(var(--elevated) / 0.9);
+  --board-dock-border: rgb(var(--zinc-200) / 0.9);
+  --board-dock-shadow: 0 18px 46px rgb(var(--scrim) / 0.48), inset 0 1px 0 rgb(255 255 255 / 0.08);
+  --board-kitten-note-bg: rgb(var(--amber-50) / 0.52);
+  --board-kitten-note-border: rgb(var(--warning) / 0.28);
 }
 
 .ui-board-canvas {
@@ -51,7 +51,7 @@ html[data-theme="dark"] {
 
 .ui-board-lane[data-drop-over="true"] {
   background: var(--board-lane-hover);
-  box-shadow: inset 0 0 0 1.5px rgba(59, 130, 246, 0.42);
+  box-shadow: inset 0 0 0 1.5px rgb(var(--accent) / 0.42);
 }
 
 .ui-board-card {
@@ -78,13 +78,13 @@ html[data-theme="dark"] {
 }
 
 .ui-board-card[data-selected="true"] {
-  border-color: rgba(59, 130, 246, 0.58);
-  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.18), var(--board-card-shadow);
+  border-color: rgb(var(--accent) / 0.58);
+  box-shadow: 0 0 0 2px rgb(var(--accent) / 0.18), var(--board-card-shadow);
 }
 
 .ui-board-card[data-active-drawer="true"] {
-  border-color: rgba(59, 130, 246, 0.5);
-  box-shadow: 0 0 0 2px rgba(59, 130, 246, 0.16), var(--board-card-hover-shadow);
+  border-color: rgb(var(--accent) / 0.5);
+  box-shadow: 0 0 0 2px rgb(var(--accent) / 0.16), var(--board-card-hover-shadow);
 }
 
 .ui-board-card[data-dragging="true"] {
@@ -94,7 +94,7 @@ html[data-theme="dark"] {
 
 .ui-board-card-overlay {
   background: var(--board-card);
-  border: 1px solid rgba(59, 130, 246, 0.35);
+  border: 1px solid rgb(var(--accent) / 0.38);
   box-shadow: var(--board-overlay-shadow);
   transform: rotate(1.35deg) scale(1.024);
   cursor: grabbing;
@@ -171,20 +171,20 @@ html[data-theme="dark"] {
 /* 任意卡片被拖起时：小猫 Dock 轻轻上浮发出柔和邀请 */
 .ui-kitten-dock[data-drag-active="true"] {
   transform: translateY(-4px);
-  border-color: rgba(245, 158, 11, 0.45);
+  border-color: rgb(var(--warning) / 0.45);
   box-shadow:
-    0 0 0 3px rgba(245, 158, 11, 0.12),
-    0 18px 42px rgba(245, 158, 11, 0.14),
+    0 0 0 3px rgb(var(--warning) / 0.12),
+    0 18px 42px rgb(var(--warning) / 0.14),
     var(--board-dock-shadow);
 }
 
 /* 卡片拖到小猫 Dock 上方：张开暖色磁性光环 + 小猫放大探头 */
 .ui-kitten-dock[data-drop-over="true"] {
   transform: translateY(-8px) scale(1.028);
-  border-color: rgba(245, 158, 11, 0.82);
+  border-color: rgb(var(--warning) / 0.82);
   box-shadow:
-    0 0 0 5px rgba(245, 158, 11, 0.2),
-    0 0 34px rgba(245, 158, 11, 0.32),
+    0 0 0 5px rgb(var(--warning) / 0.2),
+    0 0 34px rgb(var(--warning) / 0.32),
     var(--board-dock-shadow);
 }
 
@@ -207,13 +207,13 @@ html[data-theme="dark"] {
 }
 
 .ui-kitten-dock[data-drag-active="true"] .ui-kitten-dock-ring {
-  border-color: rgba(245, 158, 11, 0.45);
+  border-color: rgb(var(--warning) / 0.45);
   animation: ui-kitten-halo 1.4s ease-in-out infinite;
 }
 
 .ui-kitten-dock[data-drop-over="true"] .ui-kitten-dock-ring {
-  border-color: rgba(245, 158, 11, 0.92);
-  box-shadow: 0 0 18px rgba(245, 158, 11, 0.48);
+  border-color: rgb(var(--warning) / 0.92);
+  box-shadow: 0 0 18px rgb(var(--warning) / 0.48);
   animation: ui-kitten-halo-magnet 1.05s var(--ease-out-expo, ease-out) infinite;
 }
 

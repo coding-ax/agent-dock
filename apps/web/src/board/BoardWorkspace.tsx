@@ -701,7 +701,7 @@ export function BoardWorkspace({
                 }}
                 className={`ui-press inline-flex h-8 shrink-0 items-center gap-1.5 rounded-xl px-3 text-[12.5px] font-medium transition-colors ${
                   active
-                    ? 'bg-zinc-900 text-white shadow-sm'
+                    ? 'bg-accent text-accent-fg shadow-sm'
                     : 'bg-zinc-100/80 text-zinc-600 hover:bg-zinc-200/70 hover:text-zinc-900'
                 }`}
               >
@@ -869,7 +869,7 @@ export function BoardWorkspace({
                       <button
                         type="button"
                         onClick={() => { if (renameDraft.trim()) updateBoardMutation.mutate({ name: renameDraft.trim() }); }}
-                        className="ui-press h-7 rounded-md bg-zinc-900 px-2 text-[11.5px] font-medium text-white"
+                        className="ui-press h-7 rounded-md bg-accent px-2 text-[11.5px] font-medium text-accent-fg hover:opacity-90"
                       >
                         
                         {L("保存", "Save")}
@@ -1071,7 +1071,7 @@ export function BoardWorkspace({
                 <button
                   type="button"
                   onClick={() => void boardQuery.refetch()}
-                  className="h-8 rounded-lg bg-zinc-900 px-3.5 text-[12.5px] font-medium text-white"
+                  className="h-8 rounded-lg bg-accent px-3.5 text-[12.5px] font-medium text-accent-fg hover:opacity-90"
                 >
                   
                   {L("重试", "Retry")}
@@ -1093,7 +1093,7 @@ export function BoardWorkspace({
                             onClick={() => activeBoard && setMobileColumn(activeBoard.id, col.id)}
                             className={`ui-press inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full px-3 text-[12.5px] font-medium transition-colors ${
                               active
-                                ? 'bg-zinc-900 text-white'
+                                ? 'bg-accent text-accent-fg'
                                 : 'bg-zinc-100 text-zinc-600'
                             }`}
                           >

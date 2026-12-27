@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
-import { Checkbox } from 'antd';
+import { CustomCheckbox } from '../ui-controls';
 import { Archive, Brush, Eye, History, Hourglass, LoaderCircle, RefreshCw, RotateCcw, SlidersHorizontal } from 'lucide-react';
 import { api, type AssistantLifecycle, type CatRecord, type LifecycleConfig, type MaintenanceRun } from '../api';
 import { sinceLabel } from './companion-model';
@@ -228,16 +228,24 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
           </div>
 
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-zinc-600">
-            <label className="flex min-h-[38px] items-center gap-2 sm:min-h-0 sm:gap-1.5"><input type="checkbox" checked={config.autoMaintenance} disabled={save.isPending} onChange={event => save.mutate({ autoMaintenance: event.target.checked })} className="h-4 w-4 accent-zinc-900 sm:h-3.5 sm:w-3.5"/>{L("到整理档自动开整理轮次", "Auto-run maintenance turn at Tidy threshold")}</label>
-            <label className="flex min-h-[38px] items-center gap-2 sm:min-h-0 sm:gap-1.5"><input type="checkbox" checked={config.autoProposeHandoff} disabled={save.isPending} onChange={event => save.mutate({ autoProposeHandoff: event.target.checked })} className="h-4 w-4 accent-zinc-900 sm:h-3.5 sm:w-3.5"/>{L("到交接档提议交接（仍要你确认）", "Propose handover at Handover threshold (requires your approval)")}</label>
-            <label className="flex min-h-[38px] items-center gap-2 sm:min-h-0 sm:gap-1.5"><input type="checkbox" checked={config.autoFoldClosedNotes !== false} disabled={save.isPending} onChange={event => save.mutate({ autoFoldClosedNotes: event.target.checked })} className="h-4 w-4 accent-zinc-900 sm:h-3.5 sm:w-3.5"/>{L("已完成超期便签按 TTL 自动折叠", "Auto-fold closed notes past TTL")}</label>
-            <label className="flex min-h-[38px] items-center gap-2 sm:min-h-0 sm:gap-1.5"><input type="checkbox" checked={config.staleWaitingSignal !== false} disabled={save.isPending} onChange={event => save.mutate({ staleWaitingSignal: event.target.checked })} className="h-4 w-4 accent-zinc-900 sm:h-3.5 sm:w-3.5"/>{L("等待超期发送一次复查提醒", "Send one-time stale waiting reminder")}</label>
-            <Checkbox checked={config.elderNagCountEmojiTurns !== false} disabled={save.isPending} onChange={event => save.mutate({ elderNagCountEmojiTurns: event.target.checked })}>
-              <span className="text-[12px] text-zinc-600">{L("老年提醒计入飞书表情触发", "Count Lark emoji triggers as owner turns")}</span>
-            </Checkbox>
-            <Checkbox checked={config.elderNagCountRegexTurns === true} disabled={save.isPending} onChange={event => save.mutate({ elderNagCountRegexTurns: event.target.checked })}>
-              <span className="text-[12px] text-zinc-600">{L("老年提醒计入正则自动触发", "Count regex auto-triggers as owner turns")}</span>
-            </Checkbox>
+            <CustomCheckbox checked={config.autoMaintenance} disabled={save.isPending} onChange={checked => save.mutate({ autoMaintenance: checked })} className="min-h-[38px] sm:min-h-0">
+              {L("到整理档自动开整理轮次", "Auto-run maintenance turn at Tidy threshold")}
+            </CustomCheckbox>
+            <CustomCheckbox checked={config.autoProposeHandoff} disabled={save.isPending} onChange={checked => save.mutate({ autoProposeHandoff: checked })} className="min-h-[38px] sm:min-h-0">
+              {L("到交接档提议交接（仍要你确认）", "Propose handover at Handover threshold (requires your approval)")}
+            </CustomCheckbox>
+            <CustomCheckbox checked={config.autoFoldClosedNotes !== false} disabled={save.isPending} onChange={checked => save.mutate({ autoFoldClosedNotes: checked })} className="min-h-[38px] sm:min-h-0">
+              {L("已完成超期便签按 TTL 自动折叠", "Auto-fold closed notes past TTL")}
+            </CustomCheckbox>
+            <CustomCheckbox checked={config.staleWaitingSignal !== false} disabled={save.isPending} onChange={checked => save.mutate({ staleWaitingSignal: checked })} className="min-h-[38px] sm:min-h-0">
+              {L("等待超期发送一次复查提醒", "Send one-time stale waiting reminder")}
+            </CustomCheckbox>
+            <CustomCheckbox checked={config.elderNagCountEmojiTurns !== false} disabled={save.isPending} onChange={checked => save.mutate({ elderNagCountEmojiTurns: checked })} className="min-h-[38px] sm:min-h-0">
+              {L("老年提醒计入飞书表情触发", "Count Lark emoji triggers as owner turns")}
+            </CustomCheckbox>
+            <CustomCheckbox checked={config.elderNagCountRegexTurns === true} disabled={save.isPending} onChange={checked => save.mutate({ elderNagCountRegexTurns: checked })} className="min-h-[38px] sm:min-h-0">
+              {L("老年提醒计入正则自动触发", "Count regex auto-triggers as owner turns")}
+            </CustomCheckbox>
             <span className="text-zinc-400">{L("每天最多自动整理", "Max auto-tidy/day: ")} {config.maxAutoRunsPerDay} {L("次；关闭超", "; fold after ")} {config.foldClosedAfterHours} {L("小时自动折叠；等待超", "h; stale after ")} {config.staleWaitingAfterHours ?? 24} {L("小时提醒", "h")}</span>
           </div>
 

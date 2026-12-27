@@ -21,6 +21,7 @@
   --sky-50: 240 249 255; --sky-100: 224 242 254; --sky-200: 186 230 253;
   --blue-50: 239 246 255; --blue-100: 219 234 254; --blue-200: 191 219 254;
   --accent: 13 13 13; --accent-soft: 236 236 236; --accent-fg: 255 255 255; --link: 37 99 235; --bubble: 244 244 244; --code-bg: 247 247 247;
+  --warning: 217 119 6; --warning-text: 180 83 9; --danger: 220 38 38;
   --chart-1: 13 13 13; --chart-2: 37 99 235; --chart-3: 5 150 105; --chart-4: 217 119 6; --chart-5: 147 51 234; --chart-6: 13 148 136; --chart-other: 163 163 163; --chart-unrecorded: 212 212 212;
   /* 弹窗遮罩：独立于 zinc 阶，暗色下不随 --zinc-950 反色变白 */
   --scrim: 0 0 0;
@@ -37,6 +38,7 @@
   --sky-50: 18 42 62; --sky-100: 22 58 86; --sky-200: 30 82 118;
   --blue-50: 22 38 70; --blue-100: 28 52 96; --blue-200: 38 70 126;
   --accent: 236 236 236; --accent-soft: 53 53 53; --accent-fg: 23 23 23; --link: 122 167 255; --bubble: 47 47 47; --code-bg: 26 26 26;
+  --warning: 238 164 60; --warning-text: 242 182 94; --danger: 248 113 113;
   --chart-1: 236 236 236; --chart-2: 122 167 255; --chart-3: 52 211 153; --chart-4: 251 191 36; --chart-5: 192 132 252; --chart-6: 45 212 191; --chart-other: 111 111 111; --chart-unrecorded: 69 69 69;
   --scrim: 0 0 0;
 }

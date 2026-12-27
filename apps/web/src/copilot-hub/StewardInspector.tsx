@@ -14,6 +14,7 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import { formatLocalizedRelativeTime, useBi, useLocale } from '../i18n';
 import { HoverTooltip } from '../HoverTooltip';
+import { CustomCheckbox } from '../ui-controls';
 import { StewardComposer } from './StewardComposer';
 import { StewardSelect } from './StewardSelect';
 import { StewardSessionTrace } from './StewardSessionTrace';
@@ -559,25 +560,21 @@ export function StewardInspector({
                 />
               </div>
             )}
-            <label className="mt-2 flex cursor-pointer items-center gap-2 text-[12px] text-zinc-700">
-              <input
-                type="checkbox"
-                checked={enableRegularWithMaster}
-                onChange={event => setEnableRegularWithMaster(event.target.checked)}
-                className="h-3.5 w-3.5 rounded border-zinc-300 accent-zinc-900"
-              />
-              <span>{L('同时纳管普通会话列表（不用主会话模式也可用）', 'Also organize regular sessions (works without main session)')}</span>
-            </label>
-            <label className="mt-1.5 flex cursor-pointer items-center gap-2 text-[12px] text-zinc-700">
-              <input
-                type="checkbox"
-                data-testid="steward-confirm-enable-autotrack-checkbox"
-                checked={enableAutoTrackWithMaster}
-                onChange={event => setEnableAutoTrackWithMaster(event.target.checked)}
-                className="h-3.5 w-3.5 rounded border-zinc-300 accent-zinc-900"
-              />
-              <span>{L('同时开启后台自动会话追踪（会产生后台梳理 Token 消耗）', 'Also enable background auto-tracking (uses tokens on changes)')}</span>
-            </label>
+            <CustomCheckbox
+              checked={enableRegularWithMaster}
+              onChange={setEnableRegularWithMaster}
+              className="mt-2 flex w-full text-[12px] text-zinc-700"
+            >
+              {L('同时纳管普通会话列表（不用主会话模式也可用）', 'Also organize regular sessions (works without main session)')}
+            </CustomCheckbox>
+            <CustomCheckbox
+              testId="steward-confirm-enable-autotrack-checkbox"
+              checked={enableAutoTrackWithMaster}
+              onChange={setEnableAutoTrackWithMaster}
+              className="mt-1.5 flex w-full text-[12px] text-zinc-700"
+            >
+              {L('同时开启后台自动会话追踪（会产生后台梳理 Token 消耗）', 'Also enable background auto-tracking (uses tokens on changes)')}
+            </CustomCheckbox>
             {enableAutoTrackWithMaster && (
               <div className="mt-2 flex items-center justify-between gap-2 text-[12px] text-zinc-600">
                 <span>{L('触发策略', 'Trigger policy')}</span>
