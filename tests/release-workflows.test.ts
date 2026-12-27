@@ -69,7 +69,7 @@ describe('release workflows (publish.yml -> desktop.yml)', () => {
 
   it('enforces two-stage verify-release -> publish hard gating in publish.yml and release-version.mjs', () => {
     expect(PUBLISH_YML).toMatch(
-      /  verify-release:\n(?:(?:    .*)?\n)*?      - name: Run full release verification suite\n        run: pnpm verify:release/
+      /  verify-release:\n(?:(?:    .*)?\n)*?    timeout-minutes: 30\n(?:(?:    .*)?\n)*?      - name: Run full release verification suite\n        run: pnpm verify:release/
     );
     expect(PUBLISH_YML).toMatch(/  publish:\n    needs: verify-release\n/);
     expect(PUBLISH_YML).toContain('actions/upload-artifact@v4');
@@ -81,6 +81,7 @@ describe('release workflows (publish.yml -> desktop.yml)', () => {
     const header = beforeJobs(CI_YML);
     expect(header).toMatch(/^  pull_request:\n    branches:\n      - main/m);
     expect(header).toMatch(/^  workflow_dispatch:/m);
+    expect(CI_YML).toMatch(/  verify:\n(?:(?:    .*)?\n)*?    timeout-minutes: 30\n/);
     for (const marker of [
       'pnpm-lock\\.yaml',
       'pnpm-workspace\\.yaml',

@@ -454,7 +454,7 @@ describe('Companion UI resilience across initial load, background refetch failur
     const recoveredStripHtml = renderWithQueryClient(qc, createElement(CompanionStripButton));
     const recoveredEdgeHtml = renderWithQueryClient(qc, createElement(CompanionEdge, { view: 'session' }));
 
-    expect(recoveredCardHtml).toContain('1 件事等你拍板');
+    expect(recoveredCardHtml).toContain('1 张便签需处理');
     expect(recoveredCardHtml).not.toContain('companion-sync-error');
     expect(recoveredCardHtml).not.toContain('data-sync-error');
     expect(recoveredStripHtml).not.toContain('data-sync-error');

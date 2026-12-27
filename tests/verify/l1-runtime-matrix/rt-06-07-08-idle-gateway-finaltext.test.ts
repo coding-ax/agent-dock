@@ -4,7 +4,9 @@ import {
   ACP_ASYNC_UPDATE_ORIGIN,
   ACP_IDLE_ASYNC_EVENT_SOURCE,
   antigravityAuthErrorPattern,
-  extractUnmanagedBackgroundNotice
+  extractUnmanagedBackgroundNotice,
+  extractUnmanagedBackgroundNoticeData,
+  type TaskRecord
 } from '@agent-dock/agent-dock-shared';
 import {
   buildSessionContextBridge,
@@ -208,8 +210,8 @@ describe('L1 RT-07: gateway/model switching, 403/400 recovery boundaries & Antig
   });
 });
 
-describe('L1 RT-08: task.finalText & unmanaged_background systemNotice boundary (#203 baseline on main)', () => {
-  it('emits structured acpx_sync_guard status event, keeps systemNotice isolated from normal text stream, and preserves trailing XML cleanliness', async () => {
+describe('L1 RT-08: task.finalText purity & structured unmanaged_background notice (#203 / PR #204)', () => {
+  it('emits only structured acpx_sync_guard status event, never emits assistant/systemNotice text or pollutes task.finalText, and strips legacy notices in context bridge while preserving model-authored examples', async () => {
     let emitXmlMode = false;
     const h = createL1RuntimeHarness({
       onSend: async ({ prompt, emit }) => {
@@ -246,35 +248,97 @@ describe('L1 RT-08: task.finalText & unmanaged_background systemNotice boundary 
       expect(tPlain.status).toBe('completed');
       const eventsPlain = await h.runtime.getEvents(session.id);
 
-      // 1. Canonical structured status event is emitted and readable by extractUnmanagedBackgroundNotice()
+      // 1. Canonical structured status(state='acpx_sync_guard', phase='unmanaged_background_notice') is emitted
+      const noticeStatusEvents = eventsPlain.filter(
+        e => e.type === 'status'
+          && (e.data as any)?.state === 'acpx_sync_guard'
+          && (e.data as any)?.phase === 'unmanaged_background_notice'
+      );
+      expect(noticeStatusEvents.length).toBeGreaterThanOrEqual(1);
+      const extractedData = extractUnmanagedBackgroundNoticeData(eventsPlain);
+      expect(extractedData).toBeDefined();
+      expect(extractedData?.tools).toMatchObject([
+        { id: 'bg-cmd-1', name: 'run_command', kind: 'daemon_command', command: 'python train.py' }
+      ]);
       const extractedNotice = extractUnmanagedBackgroundNotice(eventsPlain);
       expect(extractedNotice).toBeTruthy();
-      expect(extractedNotice).toContain('AgentDock 后台任务提醒');
+      expect(extractedNotice).toContain('AgentDock 系统提醒');
+      expect(extractedNotice).toContain('不会**自动同步到会话');
 
-      // 2. Notice text chunk (when emitted on current main) carries explicit systemNotice='unmanaged_background'
-      //    and is NEVER coalesced into the model's own assistant text event.
-      const assistantTextEvents = eventsPlain.filter(
+      // 2. Runtime NEVER emits a fake role:'assistant' or systemNotice text event for the notice
+      const nonUserTextEvents = eventsPlain.filter(
         e => e.type === 'text' && (e.data as any)?.role !== 'user'
       );
-      const noticeEvents = assistantTextEvents.filter(e => (e.data as any)?.systemNotice === 'unmanaged_background');
-      const pureModelEvents = assistantTextEvents.filter(e => !(e.data as any)?.systemNotice);
-      expect(pureModelEvents.some(e => String((e.data as any)?.text ?? '').includes('Started training in background.'))).toBe(true);
-      expect(pureModelEvents.every(e => !String((e.data as any)?.text ?? '').includes('AgentDock 后台任务提醒'))).toBe(true);
-      expect(noticeEvents.length).toBeLessThanOrEqual(1);
+      expect(nonUserTextEvents.some(e => (e.data as any)?.systemNotice === 'unmanaged_background')).toBe(false);
+      expect(nonUserTextEvents.some(e => (e.data as any)?.role === 'assistant')).toBe(false);
+      expect(nonUserTextEvents.every(e => {
+        const text = String((e.data as any)?.text ?? '');
+        return !text.includes('AgentDock 系统提醒')
+          && !text.includes('AgentDock 后台任务提醒')
+          && !text.trimStart().startsWith('Warning:');
+      })).toBe(true);
+      expect(nonUserTextEvents.some(e => String((e.data as any)?.text ?? '').includes('Started training in background.'))).toBe(true);
 
-      // PR #204 tightening hook: once PR #204 merges (separating unmanaged_background notice from task.finalText
-      // and stripping legacy notices in buildSessionContextBridge), enable strict purity assertions below:
-      // expect(tPlain.finalText).not.toContain('AgentDock 后台任务提醒');
-      // expect(buildSessionContextBridge([tPlain])).not.toContain('AgentDock 后台任务提醒');
-      expect(typeof tPlain.finalText).toBe('string');
-      expect(tPlain.finalText).toContain('Started training in background.');
+      // 3. Strict task.finalText purity: never polluted by the notice
+      expect(tPlain.finalText).toBe('Started training in background.');
+      expect(tPlain.finalText).not.toContain('AgentDock 系统提醒');
+      expect(tPlain.finalText).not.toContain('AgentDock 后台任务提醒');
+      const plainBridge = buildSessionContextBridge([tPlain]);
+      expect(plainBridge).toContain('Started training in background.');
+      expect(plainBridge).not.toContain('AgentDock 系统提醒');
+      expect(plainBridge).not.toContain('AgentDock 后台任务提醒');
 
-      // Case B: trailing output-plugin XML keeps task.finalText strictly clean even on current main
+      // Case B: trailing output-plugin XML keeps task.finalText strictly clean and status-only
       const tXml = await h.runtime.send(session.id, 'start training with-xml');
       expect(tXml.status).toBe('completed');
-      expect(tXml.finalText).toContain('</agentdock-confirm-action>');
+      expect(tXml.finalText?.trim().endsWith('</agentdock-confirm-action>')).toBe(true);
+      expect(tXml.finalText).not.toContain('AgentDock 系统提醒');
       expect(tXml.finalText).not.toContain('AgentDock 后台任务提醒');
+      expect(buildSessionContextBridge([tXml])).not.toContain('AgentDock 系统提醒');
       expect(buildSessionContextBridge([tXml])).not.toContain('AgentDock 后台任务提醒');
+
+      const eventsAll = await h.runtime.getEvents(session.id);
+      expect(eventsAll.some(e => e.type === 'text' && (e.data as any)?.systemNotice === 'unmanaged_background')).toBe(false);
+      expect(eventsAll.some(e => e.type === 'text' && String((e.data as any)?.text ?? '').trimStart().startsWith('Warning:'))).toBe(false);
+
+      // Case C: historical pre-#204 task.finalText data is stripped cleanly in buildSessionContextBridge
+      //         while genuine model-authored example notices remain intact
+      const legacyNotice = '> **⚠ AgentDock 后台任务提醒**：检测到本轮可能依赖宿主内置后台异步通知。ACPX 按轮次收口，本轮结束后该后台任务的退出、报错或完成事件**不会**自动同步到当前会话，也**不会**推送飞书通知。如需长时间无人值守并自动回报，请改用 `agent-dock task start` 或 `agent-dock schedule`，或稍后主动查询日志/进度。';
+      const legacyTasks: TaskRecord[] = [
+        {
+          id: 't-legacy-polluted',
+          sessionId: session.id,
+          prompt: '启动评估脚本',
+          finalText: `已在后台启动 eval.py。\n\n${legacyNotice}`,
+          status: 'completed',
+          createdAt: '2026-01-01T00:00:01Z',
+          updatedAt: '2026-01-01T00:00:02Z'
+        },
+        {
+          id: 't-legacy-notice-only',
+          sessionId: session.id,
+          prompt: '仅含旧提醒的异常轮次',
+          finalText: legacyNotice,
+          status: 'interrupted',
+          createdAt: '2026-01-01T00:00:03Z',
+          updatedAt: '2026-01-01T00:00:04Z'
+        },
+        {
+          id: 't-model-authored-example',
+          sessionId: session.id,
+          prompt: '帮我写一条系统提醒示例文案',
+          finalText: '⚠ AgentDock 系统提醒：请先备份数据库，再运行 agent-dock task start。',
+          status: 'completed',
+          createdAt: '2026-01-01T00:00:05Z',
+          updatedAt: '2026-01-01T00:00:06Z'
+        }
+      ];
+      const legacyBridge = buildSessionContextBridge(legacyTasks);
+      expect(legacyBridge).toContain('已在后台启动 eval.py。');
+      expect(legacyBridge).not.toContain('AgentDock 后台任务提醒');
+      expect(legacyBridge).not.toContain('ACPX 按轮次收口');
+      expect(legacyBridge).not.toContain('仅含旧提醒的异常轮次');
+      expect(legacyBridge).toContain('⚠ AgentDock 系统提醒：请先备份数据库，再运行 agent-dock task start。');
     } finally {
       await h.cleanup();
     }
