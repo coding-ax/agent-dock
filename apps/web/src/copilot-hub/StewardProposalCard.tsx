@@ -8,6 +8,7 @@ import {
   selectedProposalWorkstreamIds
 } from '../decision-inbox/inbox-model';
 import { useHoldToConfirm } from '../mobile/gestures';
+import { CustomCheckbox } from '../ui-controls';
 
 function formatInactiveLabel(hours: number, L: (zh: string, en: string) => string): string | undefined {
   if (hours >= 48) {
@@ -174,20 +175,21 @@ export function StewardProposalItemsList({
           const idleLabel = formatInactiveLabel(item.inactiveHours, L);
           const hasRisk = item.unmerged || item.activeTaskCount > 0 || item.activeSessionCount > 0;
           return (
-            <label
+            <div
               key={item.id}
               data-testid={`steward-proposal-item-${item.id}`}
+              onClick={() => !disabled && toggleItem(item.id)}
               className={`flex cursor-pointer items-start gap-2.5 transition-colors hover:bg-zinc-50/80 ${
                 touch ? 'min-h-[44px] py-2.5' : 'py-1.5'
               }`}
             >
-              <input
-                type="checkbox"
-                data-testid={`steward-proposal-check-${item.id}`}
+              <CustomCheckbox
+                testId={`steward-proposal-check-${item.id}`}
                 disabled={disabled}
                 checked={checked}
                 onChange={() => toggleItem(item.id)}
-                className={`shrink-0 rounded border-zinc-300 accent-zinc-900 disabled:opacity-50 ${touch ? 'mt-0.5 h-4 w-4' : 'mt-0.5 h-3.5 w-3.5'}`}
+                ariaLabel={item.title}
+                className="mt-0.5"
               />
               <span className="min-w-0 flex-1">
                 <span className={`flex flex-wrap items-center gap-x-1.5 gap-y-0.5 ${touch ? 'text-[14px]' : 'text-[12.5px]'}`}>
@@ -219,7 +221,7 @@ export function StewardProposalItemsList({
                   </span>
                 )}
               </span>
-            </label>
+            </div>
           );
         })}
       </div>
@@ -245,18 +247,18 @@ export function StewardProposalItemsList({
       )}
 
       {proposal.kind === 'close_workstreams' && archivableCount > 0 && (
-        <label
+        <div
           data-testid="steward-proposal-archive-linked"
+          onClick={() => !disabled && onArchiveLinkedChange(!archiveLinkedSessions)}
           className={`flex cursor-pointer items-center gap-2 text-zinc-600 ${
-            touch ? 'mt-2 min-h-[40px] text-[13.5px]' : 'mt-2 text-[12px]'
+            touch ? 'mt-2 min-h-[40px] text-[13.5px]' : 'mt-2 text-caption'
           }`}
         >
-          <input
-            type="checkbox"
+          <CustomCheckbox
             disabled={disabled}
             checked={archiveLinkedSessions}
-            onChange={event => onArchiveLinkedChange(event.target.checked)}
-            className={`shrink-0 rounded border-zinc-300 accent-zinc-900 disabled:opacity-50 ${touch ? 'h-4 w-4' : 'h-3.5 w-3.5'}`}
+            onChange={onArchiveLinkedChange}
+            ariaLabel={L(`同时归档 ${archivableCount} 条已结束关联普通会话`, `Also archive ${archivableCount} finished regular session(s)`)}
           />
           <span>
             {L(
@@ -264,7 +266,7 @@ export function StewardProposalItemsList({
               `Also archive ${archivableCount} finished regular session(s) (undoable)`
             )}
           </span>
-        </label>
+        </div>
       )}
     </div>
   );

@@ -1,5 +1,5 @@
 import { ExitGate } from './ExitGate';
-import { AlertTriangle } from 'lucide-react';
+import { AlertTriangle, Check } from 'lucide-react';
 import { Button } from 'antd';
 import { useRef, type MouseEvent, type ReactNode } from 'react';
 import { useModalFocusTrap } from './useModalFocusTrap';
@@ -146,6 +146,51 @@ type ConfirmDialogProps = {
   onConfirm(): void;
   onCancel(): void;
 };
+
+export function CustomCheckbox({
+  checked,
+  onChange,
+  disabled = false,
+  testId,
+  ariaLabel,
+  className = ''
+}: {
+  checked: boolean;
+  onChange(checked: boolean): void;
+  disabled?: boolean;
+  testId?: string;
+  ariaLabel?: string;
+  className?: string;
+}) {
+  return (
+    <button
+      type="button"
+      role="checkbox"
+      aria-checked={checked}
+      aria-label={ariaLabel}
+      data-testid={testId}
+      disabled={disabled}
+      onClick={event => {
+        event.stopPropagation();
+        if (!disabled) onChange(!checked);
+      }}
+      onKeyDown={event => {
+        if (event.key === ' ' || event.key === 'Enter') {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!disabled) onChange(!checked);
+        }
+      }}
+      className={`ui-press inline-grid h-4 w-4 shrink-0 place-items-center rounded border transition-colors focus-visible:outline-none focus-visible:ring-[3px] focus-visible:ring-accent/20 disabled:cursor-not-allowed disabled:opacity-50 ${
+        checked
+          ? 'border-accent bg-accent text-accent-fg'
+          : 'border-zinc-300 bg-white text-transparent hover:border-zinc-400'
+      } ${className}`}
+    >
+      <Check size={11} strokeWidth={2.5} aria-hidden="true" className={checked ? 'opacity-100' : 'opacity-0'}/>
+    </button>
+  );
+}
 
 export function ConfirmDialog({ open, ...props }: ConfirmDialogProps) {
   // 只在打开时挂载内层：焦点陷阱的生命周期就此等同于对话框本身。

@@ -31,7 +31,7 @@ import { AgentIcon } from '../AgentIcon';
 import { CustomSelect } from '../CustomSelect';
 import { AiFieldHeader, AiTextAssistControl, useAiFlash } from '../AiTextAssist';
 import { ExitGate } from '../ExitGate';
-import { SlidingSegmented } from '../ui-controls';
+import { CustomCheckbox, SlidingSegmented } from '../ui-controls';
 import { sessionLabel } from '../session-groups';
 import { getBoardColumnColorOptions, localizeBoardColumnName, matchColumnRulePreset, RULE_PRESETS } from './board-utils';
 import { useBi, useLocale } from '../i18n';
@@ -313,16 +313,10 @@ export function CreateBoardModal({
             </div>
           )}
 
-          <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-zinc-600">
-            <input
-              type="checkbox"
-              checked={isDefault}
-              onChange={e => setIsDefault(e.target.checked)}
-              className="h-4 w-4 rounded border-zinc-300"
-            />
-            
-            {L("创建后立即切换到此看板并记忆为默认视角", "Switch to this board immediately and remember as default")}
-          </label>
+          <div onClick={() => setIsDefault(v => !v)} className="flex cursor-pointer items-center gap-2 text-body text-zinc-600">
+            <CustomCheckbox checked={isDefault} onChange={setIsDefault} ariaLabel={L("创建后立即切换到此看板并记忆为默认视角", "Switch to this board immediately and remember as default")}/>
+            <span>{L("创建后立即切换到此看板并记忆为默认视角", "Switch to this board immediately and remember as default")}</span>
+          </div>
         </div>
 
         <div className="flex items-center justify-end gap-2 border-t border-zinc-200 bg-zinc-50/70 px-5 py-3">
@@ -768,11 +762,10 @@ export function AddCardModal({
                   className="ui-field mt-1 h-8 w-full rounded-lg border border-zinc-200 bg-white px-2.5 text-[12.5px] text-zinc-900"
                 />
               </div>
-              <label className="flex cursor-pointer items-center gap-2 text-[12.5px] text-zinc-600">
-                <input type="checkbox" checked={pinned} onChange={e => setPinned(e.target.checked)} className="h-4 w-4 rounded border-zinc-300"/>
-                
-                {L("置顶到列首", "Pin to top")}
-              </label>
+              <div onClick={() => setPinned(v => !v)} className="flex cursor-pointer items-center gap-2 text-body text-zinc-600">
+                <CustomCheckbox checked={pinned} onChange={setPinned} ariaLabel={L("置顶到列首", "Pin to top")}/>
+                <span>{L("置顶到列首", "Pin to top")}</span>
+              </div>
               <div className="flex justify-end pt-1">
                 <button
                   type="button"

@@ -53,7 +53,7 @@ function lineNumberAt(text: string, index: number): number {
   return text.slice(0, index).split('\n').length;
 }
 
-const FORBIDDEN_INPUT_TYPES = ['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range'] as const;
+const FORBIDDEN_INPUT_TYPES = ['date', 'time', 'datetime-local', 'month', 'week', 'color', 'range', 'checkbox', 'radio'] as const;
 // JSX 区分大小写：小写 <select / <datalist / <input 才是浏览器原生 HTML 控件，大写 <Select / <Input 是 antd 组件。
 const FORBIDDEN_INPUT_TYPE_RE = new RegExp(
   `<input\\b[^>]*\\btype\\s*=\\s*(?:["'](${FORBIDDEN_INPUT_TYPES.join('|')})["']|\\{\\s*["'](${FORBIDDEN_INPUT_TYPES.join('|')})["']\\s*\\})`,
@@ -101,8 +101,20 @@ describe('全仓零浏览器原生控件静态守卫', () => {
     }
     expect(
       offenders,
-      `禁止使用浏览器原生日期/时间/取色/滑块 <input>，请改用 antd DatePicker / TimePicker / ColorPicker / Slider：${offenders.join(', ')}`
+      `禁止使用浏览器原生表单 <input>（含 checkbox / radio / date / time / color / range），请改用 CustomCheckbox 或 antd 控件：${offenders.join(', ')}`
     ).toEqual([]);
+  });
+
+  it('G1: apps/web/src 全范围零原生 checkbox / radio 输入控件', () => {
+    const nativeCheckRadioRe = /<input\b[^>]*\btype\s*=\s*(?:["'](checkbox|radio)["']|\{\s*["'](checkbox|radio)["']\s*\})/g;
+    const offenders: string[] = [];
+    for (const { rel, cleaned } of cleanedSources) {
+      for (const m of cleaned.matchAll(nativeCheckRadioRe)) {
+        const typeName = m[1] ?? m[2] ?? 'unknown';
+        offenders.push(`${rel}:${lineNumberAt(cleaned, m.index!)} (<input type="${typeName}">)`);
+      }
+    }
+    expect(offenders).toEqual([]);
   });
 
   it('apps/web/src 全范围零 window.alert / window.confirm / window.prompt 原生阻塞弹窗', () => {

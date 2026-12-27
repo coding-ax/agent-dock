@@ -13,7 +13,7 @@ import { bi, useBi } from '../i18n';
 import { focusInvalidField } from '../settings/form-validation';
 import { SettingsDirtyBar, SettingsDisclosureSection, SettingsStatusPill } from '../settings/SettingsPrimitives';
 import { useSettingsDirtyGuard } from '../settings/settings-context';
-import { SlidingSegmented } from '../ui-controls';
+import { CustomCheckbox, SlidingSegmented } from '../ui-controls';
 
 type CatRhythmPreset = 'relaxed' | 'balanced' | 'strict';
 const CAT_RHYTHM_MULTIPLIER: Record<CatRhythmPreset, number> = {
@@ -260,10 +260,10 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
           </div>
 
           <div className="flex flex-wrap items-center gap-x-4 gap-y-2 text-[12px] text-zinc-600">
-            <label className="flex min-h-[38px] items-center gap-2 sm:min-h-0 sm:gap-1.5"><input type="checkbox" checked={config.autoMaintenance} disabled={save.isPending} onChange={event => save.mutate({ autoMaintenance: event.target.checked })} className="h-4 w-4 accent-zinc-900 sm:h-3.5 sm:w-3.5"/>{L("到整理档自动开整理轮次", "Auto-run maintenance turn at Tidy threshold")}</label>
-            <label className="flex min-h-[38px] items-center gap-2 sm:min-h-0 sm:gap-1.5"><input type="checkbox" checked={config.autoProposeHandoff} disabled={save.isPending} onChange={event => save.mutate({ autoProposeHandoff: event.target.checked })} className="h-4 w-4 accent-zinc-900 sm:h-3.5 sm:w-3.5"/>{L("到交接档提议交接（仍要你确认）", "Propose handover at Handover threshold (requires your approval)")}</label>
-            <label className="flex min-h-[38px] items-center gap-2 sm:min-h-0 sm:gap-1.5"><input type="checkbox" checked={config.autoFoldClosedNotes !== false} disabled={save.isPending} onChange={event => save.mutate({ autoFoldClosedNotes: event.target.checked })} className="h-4 w-4 accent-zinc-900 sm:h-3.5 sm:w-3.5"/>{L("已完成超期便签按 TTL 自动折叠", "Auto-fold closed notes past TTL")}</label>
-            <label className="flex min-h-[38px] items-center gap-2 sm:min-h-0 sm:gap-1.5"><input type="checkbox" checked={config.staleWaitingSignal !== false} disabled={save.isPending} onChange={event => save.mutate({ staleWaitingSignal: event.target.checked })} className="h-4 w-4 accent-zinc-900 sm:h-3.5 sm:w-3.5"/>{L("等待超期发送一次复查提醒", "Send one-time stale waiting reminder")}</label>
+            <div onClick={() => !save.isPending && save.mutate({ autoMaintenance: !config.autoMaintenance })} className="flex min-h-[38px] cursor-pointer items-center gap-2 sm:min-h-0 sm:gap-1.5"><CustomCheckbox checked={config.autoMaintenance} disabled={save.isPending} onChange={checked => save.mutate({ autoMaintenance: checked })} ariaLabel={L("到整理档自动开整理轮次", "Auto-run maintenance turn at Tidy threshold")}/><span>{L("到整理档自动开整理轮次", "Auto-run maintenance turn at Tidy threshold")}</span></div>
+            <div onClick={() => !save.isPending && save.mutate({ autoProposeHandoff: !config.autoProposeHandoff })} className="flex min-h-[38px] cursor-pointer items-center gap-2 sm:min-h-0 sm:gap-1.5"><CustomCheckbox checked={config.autoProposeHandoff} disabled={save.isPending} onChange={checked => save.mutate({ autoProposeHandoff: checked })} ariaLabel={L("到交接档提议交接（仍要你确认）", "Propose handover at Handover threshold (requires your approval)")}/><span>{L("到交接档提议交接（仍要你确认）", "Propose handover at Handover threshold (requires your approval)")}</span></div>
+            <div onClick={() => !save.isPending && save.mutate({ autoFoldClosedNotes: !(config.autoFoldClosedNotes !== false) })} className="flex min-h-[38px] cursor-pointer items-center gap-2 sm:min-h-0 sm:gap-1.5"><CustomCheckbox checked={config.autoFoldClosedNotes !== false} disabled={save.isPending} onChange={checked => save.mutate({ autoFoldClosedNotes: checked })} ariaLabel={L("已完成超期便签按 TTL 自动折叠", "Auto-fold closed notes past TTL")}/><span>{L("已完成超期便签按 TTL 自动折叠", "Auto-fold closed notes past TTL")}</span></div>
+            <div onClick={() => !save.isPending && save.mutate({ staleWaitingSignal: !(config.staleWaitingSignal !== false) })} className="flex min-h-[38px] cursor-pointer items-center gap-2 sm:min-h-0 sm:gap-1.5"><CustomCheckbox checked={config.staleWaitingSignal !== false} disabled={save.isPending} onChange={checked => save.mutate({ staleWaitingSignal: checked })} ariaLabel={L("等待超期发送一次复查提醒", "Send one-time stale waiting reminder")}/><span>{L("等待超期发送一次复查提醒", "Send one-time stale waiting reminder")}</span></div>
             <Checkbox checked={config.elderNagCountEmojiTurns !== false} disabled={save.isPending} onChange={event => save.mutate({ elderNagCountEmojiTurns: event.target.checked })}>
               <span className="text-[12px] text-zinc-600">{L("老年提醒计入飞书表情触发", "Count Lark emoji triggers as owner turns")}</span>
             </Checkbox>

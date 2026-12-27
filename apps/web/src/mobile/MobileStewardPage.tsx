@@ -24,6 +24,7 @@ import {
   unmergedOf
 } from '../copilot-hub/workstream-model';
 import { useMobileSheetStore } from './sheet-store';
+import { CustomCheckbox } from '../ui-controls';
 
 function clock(iso: string) {
   const date = new Date(iso);
@@ -336,29 +337,37 @@ export const MobileStewardPage = memo(function MobileStewardPage({
             );
           })()}
 
-          <label className="flex min-h-[44px] items-center gap-3 rounded-xl bg-zinc-100/80 px-3 py-2 text-[14px] text-zinc-800">
-            <input
-              type="checkbox"
+          <div
+            onClick={() => {
+              const next = !includeReg;
+              setIncludeReg(next);
+              localIncludeRegular = next;
+            }}
+            className="flex min-h-[44px] cursor-pointer items-center gap-3 rounded-xl bg-zinc-100/80 px-3 py-2 text-[14px] text-zinc-800"
+          >
+            <CustomCheckbox
               checked={includeReg}
-              onChange={event => {
-                setIncludeReg(event.target.checked);
-                localIncludeRegular = event.target.checked;
+              onChange={next => {
+                setIncludeReg(next);
+                localIncludeRegular = next;
               }}
-              className="h-4 w-4 accent-zinc-900"
+              ariaLabel={L('同时纳管普通会话列表（独立于主会话模式）', 'Also track ordinary sessions (decoupled from main session)')}
             />
             <span>{L('同时纳管普通会话列表（独立于主会话模式）', 'Also track ordinary sessions (decoupled from main session)')}</span>
-          </label>
+          </div>
 
-          <label className="flex min-h-[44px] items-center gap-3 rounded-xl bg-zinc-100/80 px-3 py-2 text-[14px] text-zinc-800">
-            <input
-              type="checkbox"
-              data-testid="mobile-steward-enable-autotrack-checkbox"
+          <div
+            onClick={() => setEnableAutoTrack(v => !v)}
+            className="flex min-h-[44px] cursor-pointer items-center gap-3 rounded-xl bg-zinc-100/80 px-3 py-2 text-[14px] text-zinc-800"
+          >
+            <CustomCheckbox
+              testId="mobile-steward-enable-autotrack-checkbox"
               checked={enableAutoTrack}
-              onChange={event => setEnableAutoTrack(event.target.checked)}
-              className="h-4 w-4 accent-zinc-900"
+              onChange={setEnableAutoTrack}
+              ariaLabel={L('同时开启后台自动会话追踪（变更时自动梳理）', 'Also enable background auto-tracking')}
             />
             <span>{L('同时开启后台自动会话追踪（变更时自动梳理）', 'Also enable background auto-tracking')}</span>
-          </label>
+          </div>
 
           <div className="flex gap-2.5 pt-1">
             <button
