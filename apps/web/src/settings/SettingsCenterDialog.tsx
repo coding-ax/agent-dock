@@ -45,6 +45,7 @@ import {
   Smartphone,
   Sparkles,
   UserRound,
+  Volume2,
   X
 } from 'lucide-react';
 import { api, type Agent, type Session, type TaskRecoveryMode } from '../api';
@@ -76,6 +77,7 @@ import { useComposerEditorMode, useComposerSendShortcut } from '../composer-pref
 import { setCustomContextMenuEnabled, useCustomContextMenuEnabled } from '../context-menu/prefs';
 import { isMac } from '../useShortcuts';
 import { SideChatConfigPanel } from '../SideChatConfigPanel';
+import { VoiceSettingsPanel } from '../voice/VoiceSettingsPanel';
 import { TaskRecoverySettingsDialog } from '../TaskRecoverySettingsDialog';
 import { ThemeStudioDialog } from '../ThemeStudioDialog';
 import { ThemeSegmented } from '../ThemeToggle';
@@ -197,6 +199,7 @@ function searchItemIcon(item: SettingsSearchItem): SettingsIconComponent {
     case 'side-chat-open-mode': return MessagesSquare;
     case 'output-plugins':
     case 'output-plugins-reload': return Puzzle;
+    case 'voice': return Volume2;
     case 'schedules':
     case 'schedule-advanced': return AlarmClock;
     case 'assistant':
@@ -871,6 +874,14 @@ function SettingsCenterDialogInner({
   const taskRecoveryQuery = useQuery({
     queryKey: ['task-recovery-config'],
     queryFn: api.taskRecoveryConfig,
+    enabled: !webDenied,
+    retry: false,
+    staleTime: 30_000,
+    refetchOnWindowFocus: false
+  });
+  const voiceQuery = useQuery({
+    queryKey: ['voice-config'],
+    queryFn: api.voiceConfig,
     enabled: !webDenied,
     retry: false,
     staleTime: 30_000,
@@ -1599,6 +1610,27 @@ function SettingsCenterDialogInner({
             highlighted={highlightedSection === 'output-plugins'}
           >
             <OutputPluginsCenterPanel flat/>
+          </SettingsFlatSection>
+
+          <SettingsFlatSection
+            sectionId="voice"
+            icon={Volume2}
+            title={t('settings.section.voice.title')}
+            description={t('settings.section.voice.desc')}
+            divided
+            badge={voiceQuery.data?.config ? (
+              <SettingsStatusPill
+                tone={voiceQuery.data.config.enabled ? (voiceQuery.data.config.ttsConfigured ? 'ok' : 'warn') : 'neutral'}
+                size="xs"
+              >
+                {voiceQuery.data.config.enabled
+                  ? (voiceQuery.data.config.ttsConfigured ? L('已启用', 'Active') : L('待配密钥', 'Key Needed'))
+                  : L('未启用', 'Off')}
+              </SettingsStatusPill>
+            ) : undefined}
+            highlighted={highlightedSection === 'voice'}
+          >
+            <VoiceSettingsPanel flat/>
           </SettingsFlatSection>
         </div>
       );

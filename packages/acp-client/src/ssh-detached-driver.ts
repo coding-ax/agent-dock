@@ -4,12 +4,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import type {
-  AgentConfig,
-  PermissionMode,
-  SessionEngineMeta,
-  SshRemoteConnectionState,
-  ToolRiskPolicy
+import {
+  extractWireModelFromConfigOptions,
+  type AgentConfig,
+  type PermissionMode,
+  type SessionEngineMeta,
+  type SshRemoteConnectionState,
+  type ToolRiskPolicy
 } from '@agent-dock/agent-dock-shared';
 import {
   ACP_CONTROL_TIMEOUT_MS,
@@ -365,6 +366,8 @@ export class SshDetachedAcpDriver {
   private permissionMode: PermissionMode;
   private riskPolicy?: ToolRiskPolicy;
   private cachedConfigOptions?: Array<Record<string, any>>;
+  private remoteModels?: { currentModelId?: string; availableModelIds?: string[] } | null;
+  private remoteCurrentModel?: string;
   private steeringSupported?: boolean;
   private reportedTitle?: string;
   private sessionRebuiltOnLastStart = false;
@@ -423,7 +426,10 @@ export class SshDetachedAcpDriver {
   }
 
   getCurrentModel(): string | undefined {
-    return this.agent.model;
+    return this.agent.model
+      || extractWireModelFromConfigOptions(this.cachedConfigOptions)
+      || (typeof this.remoteModels?.currentModelId === 'string' && this.remoteModels.currentModelId.trim() ? this.remoteModels.currentModelId.trim() : undefined)
+      || this.remoteCurrentModel;
   }
 
   getCurrentReasoningEffort(): string | undefined {
@@ -500,6 +506,12 @@ export class SshDetachedAcpDriver {
     this.lastAttachedState = state;
     if (Array.isArray(state.configOptions) && state.configOptions.length > 0) {
       this.cachedConfigOptions = state.configOptions;
+    }
+    if (state.models !== undefined) {
+      this.remoteModels = state.models;
+    }
+    if (typeof state.currentModel === 'string' && state.currentModel.trim()) {
+      this.remoteCurrentModel = state.currentModel.trim();
     }
     if (typeof state.steeringSupported === 'boolean') {
       this.steeringSupported = state.steeringSupported;

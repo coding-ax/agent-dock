@@ -305,7 +305,9 @@ describe('Web i18n catalog integrity, AntD/dayjs sync & bilingual Settings searc
       'mobile/MobileDecisionsPage.tsx',
       'mobile/MobileNodesPage.tsx',
       'mobile/MobileSettingsPage.tsx',
-      'mobile/MobileSessionsPage.tsx'
+      'mobile/MobileSessionsPage.tsx',
+      'voice/VoiceSettingsPanel.tsx',
+      'voice/LiveVoicePanel.tsx'
     ];
     const webSrc = resolve(__dirname, '..');
     const violations: string[] = [];

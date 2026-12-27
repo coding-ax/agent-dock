@@ -35,6 +35,8 @@ import type {
   StewardWorkstreamFilter,
   StewardWorkstreamsQueryResult,
   WorkstreamBall,
+  WorkstreamCloseInput,
+  WorkstreamCloseOutcome,
   WorkstreamDeliverable,
   WorkstreamRecord,
   WorkstreamReworkInput,
@@ -160,6 +162,8 @@ export interface BoardStewardDeps {
   unarchiveSession?(sessionId: string): Promise<void>;
   /** 打回重看 / 返工：向绑定的 AssistantTask 派发返工续做指令。 */
   reworkAssistantTask?(taskId: string, reason: string): Promise<{ taskId: string; sessionId?: string }>;
+  /** 事项完结时可选联动验收关闭关联的未完成便签（幂等：已关闭便签返回 false）。 */
+  closeAssistantTask?(taskId: string, note: string): Promise<boolean>;
   /** 打回重看 / 返工：向关联的普通会话派发打回重查指令（若已归档应自动恢复）。 */
   dispatchSessionMessage?(sessionId: string, prompt: string): Promise<void>;
   mainSessionId(): string | undefined;
@@ -2635,6 +2639,52 @@ export class BoardStewardService {
     this.reconcilePendingProposals();
     this.changed();
     return this.snapshot();
+  }
+
+  /**
+   * 完结事项并按用户勾选可选联动验收关闭关联未完成便签：
+   * - 先执行标准完结与未合入分支护栏（不通过时不改动任何便签）；
+   * - 仅在本次由 open -> done 且 closeLinkedTasks=true 时联动标记关联未关闭便签为已验收。
+   */
+  async closeWorkstream(id: string, input: WorkstreamCloseInput = {}): Promise<WorkstreamsSnapshot> {
+    const existing = this.requireWorkstream(id);
+    const wasOpen = existing.status === 'open';
+    this.close(id, Boolean(input.force));
+
+    const closedTaskIds: string[] = [];
+    if (wasOpen && input.closeLinkedTasks && this.deps.closeAssistantTask) {
+      const linkedTaskIds = new Set(
+        this.deps.store
+          .listLinks(id)
+          .filter(link => link.entityKind === 'task')
+          .map(link => link.entityId)
+      );
+      const openTasks = this.deps
+        .listTasks()
+        .filter(task => linkedTaskIds.has(task.id) && task.state !== 'closed' && !task.archivedAt);
+      const reviewNote = `随事项「${existing.title}」一并完结验收`;
+      for (const task of openTasks) {
+        try {
+          const closed = await this.deps.closeAssistantTask(task.id, reviewNote);
+          if (closed) closedTaskIds.push(task.id);
+        } catch (error) {
+          this.deps.log?.warn?.(`联动验收便签 ${task.id} 失败：${error instanceof Error ? error.message : String(error)}`);
+        }
+      }
+      if (closedTaskIds.length > 0) {
+        this.log({
+          action: 'close_linked_tasks',
+          workstreamId: id,
+          actor: 'user',
+          summary: `随事项完结同步验收关闭 ${closedTaskIds.length} 张关联便签。`
+        });
+        this.changed();
+      }
+    }
+
+    const snap = await this.snapshotWithModel();
+    const closed: WorkstreamCloseOutcome = { workstreamId: id, closedTaskIds };
+    return { ...snap, closed };
   }
 
   reopen(id: string) {

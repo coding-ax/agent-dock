@@ -21,6 +21,8 @@ export type {
   StewardWorkstreamFilter,
   StewardWorkstreamsQueryResult,
   WorkstreamBall,
+  WorkstreamCloseInput,
+  WorkstreamCloseOutcome,
   WorkstreamDeliverable,
   WorkstreamLink,
   WorkstreamLinkEntityKind,
@@ -34,6 +36,10 @@ export type {
   WorkstreamsSnapshot,
   DecisionInboxCard,
   DecisionInboxSnapshot,
+  InboxReviewItem,
+  InboxReviewItemRef,
+  InboxReviewItemState,
+  InboxReviewSignal,
   BatchInteractionItemInput,
   BatchInteractionResult
 } from '@agent-dock/agent-dock-shared';

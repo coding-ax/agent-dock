@@ -5,6 +5,7 @@ import {
   isStewardProposalCard,
   isStewardSession,
   type DecisionInboxCard,
+  type InboxReviewItem,
   type OutputPluginCatalogItem,
   type OutputPluginRegistry,
   type OutputPluginsGlobalConfig,
@@ -27,7 +28,7 @@ import { useWorkstreams } from '../copilot-hub/useWorkstreams';
 import { useHubStore } from '../copilot-hub/hub-store';
 import { countWorkstreams, mentionFromWorkstream } from '../copilot-hub/workstream-model';
 import { formatPartialFailureToast, useDecisionInbox } from '../decision-inbox/useDecisionInbox';
-import { cardKey, findTimelineCard, isDraftComplete } from '../decision-inbox/inbox-model';
+import { cardKey, isDraftComplete, resolveInitialInboxTab, type InboxTab } from '../decision-inbox/inbox-model';
 import { sessionLabel } from '../session-groups';
 import { busyStates, sessionStateLabel } from '../session-states';
 import { MobileKittenIcon, MobileTabBar, type MobileRootTab } from './MobileTabBar';
@@ -229,6 +230,7 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
     enabled: true,
     sessionState: inboxTargetSession?.state
   });
+  const [mobileInboxTab, setMobileInboxTab] = useState<InboxTab>('decisions');
 
   const pushPage = useCallback((entry: MobilePushEntry) => {
     blurActiveEditableElement();
@@ -264,8 +266,11 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
       }
       return;
     }
+    if (tab === 'inbox') {
+      setMobileInboxTab(resolveInitialInboxTab(inbox.active.length, inbox.reviewItems.length));
+    }
     onSelectTab(tab);
-  }, [activeTab, clearPush, mainSessionId, onOpenMain, onSelectTab, primarySession?.id]);
+  }, [activeTab, clearPush, inbox.active.length, inbox.reviewItems.length, mainSessionId, onOpenMain, onSelectTab, primarySession?.id]);
 
   // Strict layering: opening long-press menu always closes any open sheet first.
   const handleOpenLongPress = useCallback((payload: MobileLongPressPayload) => {
@@ -393,21 +398,53 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
       return;
     }
     clearPush();
-    if (inboxSessionId && primarySession?.id !== inboxSessionId) {
-      if (inboxSessionId === mainSessionId) onOpenMain();
-      else onSelectSession(inboxSessionId);
+    if (inboxSessionId) {
+      useHubStore.getState().requestTurnJump({
+        sessionId: inboxSessionId,
+        taskId: card.taskId,
+        turnId: card.taskId ? `turn-${card.taskId}` : undefined,
+        turnIndex: card.turnIndex,
+        cardInstanceId: card.instanceId
+      });
+      if (primarySession?.id !== inboxSessionId) {
+        if (inboxSessionId === mainSessionId) onOpenMain();
+        else onSelectSession(inboxSessionId);
+      }
     }
     onSelectTab('chat');
-    setTimeout(() => {
-      const el = findTimelineCard(document, card.instanceId);
-      if (!el) return;
-      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      el.animate?.(
-        [{ boxShadow: '0 0 0 3px #e0920f' }, { boxShadow: '0 0 0 0 transparent' }],
-        { duration: 1400 }
-      );
-    }, 120);
   }, [clearPush, inboxSessionId, mainSessionId, onOpenMain, onSelectSession, onSelectTab, primarySession?.id, pushPage]);
+
+  const handleLocateReviewItem = useCallback((item: InboxReviewItem) => {
+    inbox.markReviewOpened.mutate(item);
+    clearPush();
+    useHubStore.getState().requestTurnJump({
+      sessionId: item.sessionId,
+      taskId: item.taskId,
+      turnId: item.turnId,
+      turnIndex: item.turnIndex
+    });
+    if (primarySession?.id !== item.sessionId) {
+      if (mainSessionId && item.sessionId === mainSessionId) onOpenMain();
+      else onSelectSession(item.sessionId);
+    }
+    onSelectTab('chat');
+  }, [clearPush, inbox.markReviewOpened, mainSessionId, onOpenMain, onSelectSession, onSelectTab, primarySession?.id]);
+
+  const handleAckReviewItems = useCallback((items: InboxReviewItem[]) => {
+    if (!items.length) return;
+    inbox.ackReviews.mutate(items);
+    showToast(
+      items.length === 1
+        ? L(`已查收「${items[0]!.title}」`, `Marked "${items[0]!.title}" reviewed`)
+        : L(`已标为已查收（${items.length} 条）`, `Marked ${items.length} reviewed`),
+      () => inbox.restoreReviews.mutate(items)
+    );
+  }, [inbox.ackReviews, inbox.restoreReviews, L, showToast]);
+
+  const handleRestoreReviewItem = useCallback((item: InboxReviewItem) => {
+    inbox.restoreReviews.mutate([item]);
+    showToast(L(`已恢复「${item.title}」到待查看`, `Restored "${item.title}" to review`));
+  }, [inbox.restoreReviews, L, showToast]);
 
   const handleSkipInboxCard = useCallback((card: DecisionInboxCard) => {
     inbox.dismiss.mutate(card, {
@@ -582,7 +619,19 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
                   keyboardOpen,
                   scrollBottomNonce,
                   onOpenSwitcher: openSessionSwitcherSheet,
-                  onOpenInboxTab: () => handleSelectTab('inbox'),
+                  onOpenInboxTab: tab => {
+                    if (tab) {
+                      blurActiveEditableElement();
+                      useMobileSheetStore.getState().closeSheet();
+                      setLongPressPayload(null);
+                      closeAllSwipeRows();
+                      clearPush();
+                      setMobileInboxTab(tab);
+                      onSelectTab('inbox');
+                    } else {
+                      handleSelectTab('inbox');
+                    }
+                  },
                   onOpenSubpage: kind => handleOpenSubpage(kind, primarySession.id),
                   onOpenLongPress: handleOpenLongPress,
                   onToast: showToast
@@ -654,6 +703,8 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
           <MobileDecisionsPage
             sessionId={inboxSessionId}
             inbox={inbox}
+            activeTab={mobileInboxTab}
+            onTabChange={setMobileInboxTab}
             recentAnswered={recentAnswered}
             onGoChat={() => handleSelectTab('chat')}
             onLocateCard={handleLocateInboxCard}
@@ -661,6 +712,9 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
             onSkipAllCards={handleSkipAllInboxCards}
             onSendBatch={handleSendInboxBatch}
             onDirectApplySteward={handleDirectApplySteward}
+            onLocateReview={handleLocateReviewItem}
+            onAckReviews={handleAckReviewItems}
+            onRestoreReview={handleRestoreReviewItem}
           />
         )}
 
@@ -849,6 +903,7 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
         mainBusy={mainBusy}
         workNeedsUser={workstreamCounts.mine > 0}
         pendingDecisionCount={inbox.active.length}
+        pendingReviewCount={inbox.reviewItems.length}
         onSelectTab={handleSelectTab}
       />
 

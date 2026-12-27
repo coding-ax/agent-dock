@@ -7,6 +7,7 @@ import type { EChartsCoreOption } from 'echarts/core';
 import type { GenUIChartSeries } from '@agent-dock/agent-dock-shared/genui';
 import { useActiveTheme, useResolvedTheme } from '../../themes';
 import { useActiveShellMode } from '../../mobile/shell-mode';
+import { readThemePalette, type ResolvedChartPalette } from '../../charts/chart-theme';
 
 echarts.use([
   BarChart,
@@ -33,67 +34,6 @@ export interface GenUIChartProps {
   unit?: string;
   themeMode?: 'light' | 'dark';
   staticExport?: boolean;
-}
-
-interface ResolvedChartPalette {
-  colors: string[];
-  textPrimary: string;
-  textMuted: string;
-  gridLine: string;
-  axisLine: string;
-  tooltipBg: string;
-  tooltipBorder: string;
-  surfaceBg: string;
-  dark: boolean;
-}
-
-function cssRgbVar(style: CSSStyleDeclaration, varName: string, fallback: string, alpha?: number): string {
-  const raw = style.getPropertyValue(varName).trim();
-  if (!raw) return fallback;
-  if (raw.startsWith('#') || raw.startsWith('rgb') || raw.startsWith('hsl')) return raw;
-  return alpha !== undefined ? `rgb(${raw} / ${alpha})` : `rgb(${raw})`;
-}
-
-function readThemePalette(dark: boolean): ResolvedChartPalette {
-  if (typeof window === 'undefined' || typeof document === 'undefined') {
-    return {
-      colors: dark
-        ? ['#e4e4e7', '#60a5fa', '#34d399', '#fbbf24', '#f87171', '#a1a1aa']
-        : ['#18181b', '#2563eb', '#059669', '#d97706', '#dc2626', '#71717a'],
-      textPrimary: dark ? '#ececec' : '#18181b',
-      textMuted: dark ? '#a1a1aa' : '#6b6b6b',
-      gridLine: dark ? 'rgba(255,255,255,0.08)' : 'rgba(24,24,27,0.08)',
-      axisLine: dark ? 'rgba(255,255,255,0.16)' : 'rgba(24,24,27,0.14)',
-      tooltipBg: dark ? '#2a2a2a' : '#ffffff',
-      tooltipBorder: dark ? '#454545' : '#e4e4e7',
-      surfaceBg: dark ? '#2a2a2a' : '#ffffff',
-      dark
-    };
-  }
-
-  const cs = window.getComputedStyle(document.documentElement);
-  const accent = cssRgbVar(cs, '--accent', dark ? '#ececec' : '#18181b');
-  const link = cssRgbVar(cs, '--link', dark ? '#7aa7ff' : '#2563eb');
-  const info = cs.getPropertyValue('--theme-info').trim() || link;
-  const success = cs.getPropertyValue('--theme-success').trim() || (dark ? '#34d399' : '#059669');
-  const warning = cs.getPropertyValue('--theme-warning').trim() || (dark ? '#fbbf24' : '#d97706');
-  const danger = cs.getPropertyValue('--theme-danger').trim() || (dark ? '#f87171' : '#dc2626');
-  const neutralMid = cssRgbVar(cs, '--zinc-500', dark ? '#9b9b9b' : '#6b6b6b');
-
-  // AgentDock v2 monochrome-led series palette: primary ink/accent + amber highlight + restrained semantic tones
-  const colors = [accent, warning, info, success, danger, neutralMid];
-
-  return {
-    colors,
-    textPrimary: cssRgbVar(cs, '--zinc-900', dark ? '#ececec' : '#18181b'),
-    textMuted: cssRgbVar(cs, '--zinc-500', dark ? '#9b9b9b' : '#6b6b6b'),
-    gridLine: cssRgbVar(cs, '--zinc-200', dark ? '#333333' : '#ececec', dark ? 0.7 : 0.9),
-    axisLine: cssRgbVar(cs, '--zinc-300', dark ? '#454545' : '#d4d4d4'),
-    tooltipBg: cssRgbVar(cs, '--elevated', dark ? '#2f2f2f' : '#ffffff'),
-    tooltipBorder: cssRgbVar(cs, '--zinc-200', dark ? '#3f3f46' : '#e4e4e7'),
-    surfaceBg: cssRgbVar(cs, '--surface', dark ? '#2a2a2a' : '#ffffff'),
-    dark
-  };
 }
 
 function buildChartOption(

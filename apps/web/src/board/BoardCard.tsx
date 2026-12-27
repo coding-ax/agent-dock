@@ -243,7 +243,7 @@ export const BoardCardSurface = memo(function BoardCardSurface({
             )}
             <span className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${item.live.adopted ? 'bg-amber-50 text-amber-700' : 'bg-zinc-100 text-zinc-500'}`}>
               {item.live.adopted && <PawPrint size={9.5} className="shrink-0 text-amber-600"/>}
-              {item.entityKind === 'task' ? (item.live.adopted ? L("已接管", "Adopted") : L("便签", "Note")) : item.entityKind === 'session' ? L("会话", "Session") : L("文字", "Text")}
+              {item.entityKind === 'task' ? (item.live.adopted ? L("已接管", "Adopted") : L("便签", "Note")) : item.entityKind === 'session' ? L("会话", "Session") : L("备忘卡", "Memo")}
             </span>
             {item.entityKind === 'task' && item.live.ownerSessionId && item.live.ownerSessionTitle && item.live.ownerSessionId !== mainSessionId && (
               <span

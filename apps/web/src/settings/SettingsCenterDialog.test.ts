@@ -87,6 +87,10 @@ vi.mock('../output-plugins/OutputPluginsCenterPanel', () => ({
   OutputPluginsCenterPanel: ({ flat }: { flat?: boolean }) =>
     createElement('div', { 'data-testid': 'mock-output-plugins-panel', 'data-flat': String(Boolean(flat)) }, '全局交互插件中心')
 }));
+vi.mock('../voice/VoiceSettingsPanel', () => ({
+  VoiceSettingsPanel: ({ flat }: { flat?: boolean }) =>
+    createElement('div', { 'data-testid': 'mock-voice-panel', 'data-flat': String(Boolean(flat)) }, '语音对话面板')
+}));
 vi.mock('../LarkConfigPanel', () => ({
   LarkConfigPanel: () => createElement('div', { 'data-testid': 'mock-lark-bots-panel' }, '飞书机器人面板')
 }));

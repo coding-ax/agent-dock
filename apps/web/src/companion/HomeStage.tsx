@@ -46,7 +46,7 @@ function PawWalk() {
 function stageLine(info: CompanionInfo) {
   const hello = greeting();
   if (info.mood === 'error') return bi(`${hello}～遇到点小状况，点我进来一起排查吧`, `${hello}~ Hit a small snag — click to troubleshoot together`);
-  if (info.counts.needsUser) return bi(`${hello}～有 ${info.counts.needsUser} 件事等你拍板，右边的便签里看看吧`, `${hello}~ ${info.counts.needsUser} item(s) need your decision in the sticky drawer`);
+  if (info.counts.needsUser) return bi(`${hello}～有 ${info.counts.needsUser} 张便签需要你处理，右边的便签抽屉里看看吧`, `${hello}~ ${info.counts.needsUser} note(s) need your attention in the sticky drawer`);
   if (info.counts.planned) return bi(`${hello}～有 ${info.counts.planned} 张计划等你点头，右边的便签里看看`, `${hello}~ ${info.counts.planned} plan(s) await your approval in the sticky drawer`);
   if (info.pendingDrafts) return bi(`${hello}～有 ${info.pendingDrafts} 份草稿等你确认发送`, `${hello}~ ${info.pendingDrafts} draft(s) await your confirmation`);
   if (info.mood === 'tidying') return bi(`${hello}～我正在收拾便签和记忆，马上整理好`, `${hello}~ Tidying up sticky notes and memory, almost done`);

@@ -42,6 +42,7 @@ describe('web-access tokens', () => {
     expect(sessionTokenAllows('GET', '/api/antigravity/usage', claim!.sessionId!)).toBe(false);
     expect(sessionTokenAllows('GET', '/api/usage/summary', claim!.sessionId!)).toBe(false);
     expect(sessionTokenAllows('GET', '/api/usage/breakdown', claim!.sessionId!)).toBe(false);
+    expect(sessionTokenAllows('GET', '/api/usage/insights', claim!.sessionId!)).toBe(false);
     expect(sessionTokenAllows('GET', '/api/sessions/ses_1/usage', claim!.sessionId!)).toBe(true);
     expect(sessionTokenAllows('GET', '/api/sessions/ses_2/usage', claim!.sessionId!)).toBe(false);
     expect(sessionTokenAllows('GET', '/api/sessions/ses_1/recoveries', claim!.sessionId!)).toBe(true);

@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { INSTANCE_HEADER } from './port-ownership.js';
-import { DEFAULT_AROUND_RADIUS_TURNS, isAllowedNodeProxyPath, isExecutionEngineId, isSessionOrchestratorMode, MAX_AROUND_RADIUS_TURNS, MAX_NODE_PROXY_HOPS, MAX_ORCHESTRATION_MAX_DEPTH, MAX_TURN_PREVIEW_BATCH, NODE_HOP_HEADER, NODE_MUTUAL_REGISTER_PATH, NODE_ORIGIN_HEADER, parseNodeProxyHop, readEnvBoolean, readEnvString, resolveEffectiveEngine, RuntimeError, steerQueuedModes, type AgentConfig, type ConfigRepository, type ExecutionEngineId, type Session, type SessionOrchestratorMode, type StartupFlagSource, type SteerQueuedMode, type SteerQueuedOptions, type TimelineEventsPage } from '@agent-dock/agent-dock-shared';
+import { buildVoiceTurnStyleHint, DEFAULT_AROUND_RADIUS_TURNS, isAllowedNodeProxyPath, isExecutionEngineId, isLocale, isSessionOrchestratorMode, MAX_AROUND_RADIUS_TURNS, MAX_NODE_PROXY_HOPS, MAX_ORCHESTRATION_MAX_DEPTH, MAX_TURN_PREVIEW_BATCH, NODE_HOP_HEADER, NODE_MUTUAL_REGISTER_PATH, NODE_ORIGIN_HEADER, parseNodeProxyHop, readEnvBoolean, readEnvString, resolveEffectiveEngine, RuntimeError, steerQueuedModes, type AgentConfig, type ConfigRepository, type ExecutionEngineId, type Locale, type Session, type SessionOrchestratorMode, type StartupFlagSource, type SteerQueuedMode, type SteerQueuedOptions, type TimelineEventsPage, type VoiceConversationMode } from '@agent-dock/agent-dock-shared';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { builtinAgents } from '@agent-dock/agent-dock-config';
 import { getActiveServerLocale } from './locale-service.js';
@@ -55,6 +55,8 @@ import { expandPaperReadingAgentPrompt, hasPaperReadingTag, registerPaperReading
 import { isSessionShareRequest, redactEventForShare, redactInternalAgentText, redactTaskForShare } from './share-view.js';
 import { PaperReadingStore, writeJsonAtomic } from './paper-reading/store.js';
 import { registerLlmRoutes, type LlmRoutesOptions } from './llm/service.js';
+import { registerVoiceRoutes } from './voice/routes.js';
+import type { VoiceService } from './voice/service.js';
 import { registerSideChatConfigRoutes, type SideChatConfigService } from './side-chat-config.js';
 import { registerAskUserQuestionRoutes, type AskUserQuestionService } from './ask-user-question.js';
 import { registerOutputPluginRoutes, type OutputPluginService } from './output-plugins/index.js';
@@ -147,6 +149,8 @@ export interface BuildAppOptions {
   system?: SystemRoutesOptions;
   /** 模型端点（平台拿模型能力的唯一来源）；不传表示这套路由不挂。 */
   llm?: LlmRoutesOptions;
+  /** 轻量级语音对话配置、商业 TTS/STT 服务端代理服务；不传表示不挂。 */
+  voice?: VoiceService;
   /** 侧边对话与 /btw 共享配置；不传表示这套路由不挂。 */
   sideChatConfig?: SideChatConfigService;
   /** 纯 XML 协议版 AskUserQuestion 兼容路由；不传表示不挂。 */
@@ -205,6 +209,7 @@ const QUIET_POLL_PATTERNS = [
   /^\/api\/sessions$/,
   /^\/api\/sessions\/[^/]+\/tasks$/,
   /^\/api\/sessions\/[^/]+\/decision-inbox$/,
+  /^\/api\/copilot-hub\/decision-inbox$/,
   /^\/api\/assistant\/state$/,
   /^\/api\/lark\/config$/,
   /^\/api\/copilot-hub\/version$/,
@@ -687,20 +692,35 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   });
 
   const usageBackfiller = createUsageBackfiller(runtime);
-  const parseUsageFilter = (query: { from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string }) => ({
+  const parseUsageFilter = (query: { from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string; modelKey?: string }) => ({
     ...(query.from?.trim() ? { from: query.from.trim() } : {}),
     ...(query.to?.trim() ? { to: query.to.trim() } : {}),
     ...(query.agentId?.trim() ? { agentId: query.agentId.trim() } : {}),
     ...(query.project?.trim() ? { project: query.project.trim() } : {}),
     ...(query.sessionId?.trim() ? { sessionId: query.sessionId.trim() } : {}),
-    ...(query.model?.trim() ? { model: query.model.trim() } : {})
+    ...(query.model?.trim() ? { model: query.model.trim() } : {}),
+    ...(query.modelKey?.trim() ? { modelKey: query.modelKey.trim() } : {})
   });
-  // 多维消耗看板汇总与分组接口（全库维度，仅 master token 可访问）。
-  app.get<{ Querystring: { from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string } }>('/api/usage/summary', async request => {
+  // 多维消耗看板汇总、洞察与分组接口（全库维度，仅 master token 可访问）。
+  app.get<{ Querystring: { from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string; modelKey?: string } }>('/api/usage/summary', async request => {
     await usageBackfiller.sync();
     return runtime.getUsageSummary(parseUsageFilter(request.query));
   });
-  app.get<{ Querystring: { groupBy?: string; from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string; limit?: string } }>('/api/usage/breakdown', async request => {
+  app.get<{ Querystring: { from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string; modelKey?: string; granularity?: string; top?: string } }>('/api/usage/insights', async request => {
+    const rawGranularity = request.query.granularity?.trim();
+    if (rawGranularity && !['auto', 'hour', 'day', 'week', 'month'].includes(rawGranularity)) {
+      throw new RuntimeError('INVALID_GRANULARITY', 'granularity 必须是 auto、hour、day、week 或 month', 400);
+    }
+    const rawTop = request.query.top ? Number(request.query.top) : undefined;
+    const top = rawTop !== undefined && Number.isFinite(rawTop) && rawTop > 0 ? Math.min(20, Math.round(rawTop)) : 5;
+    await usageBackfiller.sync();
+    return runtime.getUsageInsights({
+      ...parseUsageFilter(request.query),
+      ...(rawGranularity ? { granularity: rawGranularity as 'auto' | 'hour' | 'day' | 'week' | 'month' } : {}),
+      top
+    });
+  });
+  app.get<{ Querystring: { groupBy?: string; from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string; modelKey?: string; limit?: string } }>('/api/usage/breakdown', async request => {
     const rawGroup = (request.query.groupBy?.trim() || 'project') as 'project' | 'agent' | 'session' | 'model';
     if (!['project', 'agent', 'session', 'model'].includes(rawGroup)) {
       throw new RuntimeError('INVALID_GROUP_BY', 'groupBy 必须是 project、agent、session 或 model', 400);
@@ -1105,12 +1125,15 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       eventsTruncated: eventTotal > events.length
     };
   });
-  app.post<{ Params: { id: string }; Body: { prompt: string; mode?: 'queue' | 'interrupt'; origin?: string; clientMessageId?: string } }>('/api/sessions/:id/send', async (request, reply) => {
+  app.post<{ Params: { id: string }; Body: { prompt: string; mode?: 'queue' | 'interrupt'; origin?: string; clientMessageId?: string; voiceMode?: VoiceConversationMode; voiceLocale?: Locale } }>('/api/sessions/:id/send', async (request, reply) => {
     const prompt = request.body?.prompt?.trim();
     const mode = request.body?.mode ?? 'queue';
     if (!prompt) throw new RuntimeError('INVALID_PROMPT', 'Prompt must not be empty', 400);
     if (mode !== 'queue' && mode !== 'interrupt') throw new RuntimeError('INVALID_SEND_MODE', `Unknown send mode: ${String(mode)}`, 400);
     const origin = typeof request.body?.origin === 'string' && request.body.origin.trim() ? request.body.origin.trim() : undefined;
+    const rawVoiceMode = request.body?.voiceMode;
+    const voiceMode: VoiceConversationMode | undefined = rawVoiceMode === 'direct' || rawVoiceMode === 'discuss' ? rawVoiceMode : undefined;
+    const voiceLocale: Locale = isLocale(request.body?.voiceLocale) ? request.body.voiceLocale : getActiveServerLocale();
     const assistantSendGuard = options.assistant
       ? await options.assistant.prepareAssistantSessionSend(request.params.id, prompt, origin)
       : undefined;
@@ -1139,10 +1162,13 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       prompt,
       targetSshHost ? { sshHost: targetSshHost } : undefined
     );
-    // 不带 origin / clientMessageId / paperId 展开时保持原来的三参调用：既避免无谓地把 prompt 复制成
+    const voiceDecoratedPrompt = voiceMode
+      ? `${buildVoiceTurnStyleHint(voiceMode, voiceLocale)}\n\n${expandedAgentPrompt ?? prompt}`
+      : expandedAgentPrompt;
+    // 不带 origin / clientMessageId / paperId / voiceMode 展开时保持原来的三参调用：既避免无谓地把 prompt 复制成
     // agentPrompt，也让既有调用方/测试看到的 dispatch 形态不变。
-    const task = origin || clientMessageId || expandedAgentPrompt
-      ? await runtime.dispatch(request.params.id, prompt, mode, expandedAgentPrompt ?? prompt, undefined, origin, clientMessageId)
+    const task = origin || clientMessageId || voiceDecoratedPrompt
+      ? await runtime.dispatch(request.params.id, prompt, mode, voiceDecoratedPrompt ?? prompt, undefined, origin, clientMessageId)
       : await runtime.dispatch(request.params.id, prompt, mode);
     assistantSendGuard?.onDispatched?.(task.id);
     return reply.code(202).send({ accepted: true, task: share ? redactTaskForShare(task) : task });
@@ -1761,6 +1787,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   await registerFsRoutes(app, runtime);
   await registerPaperReadingRoutes(app, runtime, { store: paperReadingStore, llmService: options.llm?.service, streams });
   await registerLlmRoutes(app, options.llm, streams);
+  await registerVoiceRoutes(app, options.voice);
   if (options.sideChatConfig) registerSideChatConfigRoutes(app, options.sideChatConfig);
   if (options.outputPlugins) registerOutputPluginRoutes(app, options.outputPlugins);
   if (options.askUserQuestion) registerAskUserQuestionRoutes(app, options.askUserQuestion);

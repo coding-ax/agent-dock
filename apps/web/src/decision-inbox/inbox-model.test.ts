@@ -1,18 +1,37 @@
-import { describe, expect, it } from 'vitest';
-import { STEWARD_PROPOSAL_PLUGIN_ID, type DecisionInboxCard, type StewardActionProposal } from '@agent-dock/agent-dock-shared';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it, vi } from 'vitest';
+import {
+  GLOBAL_DECISION_INBOX_SESSION_ID,
+  STEWARD_PROPOSAL_PLUGIN_ID,
+  type DecisionInboxCard,
+  type InboxReviewItem,
+  type StewardActionProposal
+} from '@agent-dock/agent-dock-shared';
+import { TooltipProvider } from '../HoverTooltip';
+import { I18nProvider } from '../i18n';
+import { MobileDecisionsPage } from '../mobile/MobileDecisionsPage';
+import { MobileTabBar } from '../mobile/MobileTabBar';
+import { DecisionInboxCapsule, DecisionInboxPanel } from './DecisionInboxPanel';
 import {
   archivableSessionCountForSelection,
   canAnswerInline,
   cardKey,
   emptyDraft,
+  filterReviewItemsByScope,
   findTimelineCard,
+  formatReviewRelativeTime,
   isDraftComplete,
   keyQuestionId,
   pickOption,
+  resolveInitialInboxTab,
+  reviewItemKey,
+  reviewSignalLabel,
   selectedProposalRisk,
   selectedProposalWorkstreamIds,
   toBatchItem
 } from './inbox-model';
+import type { DecisionInboxController } from './useDecisionInbox';
 
 const base = { taskId: 'task_1', turnIndex: 1, distance: 0, staleAfter: 6, createdAt: '2026-12-01T00:00:00.000Z' };
 
@@ -189,5 +208,268 @@ describe('决策收件箱草稿模型', () => {
     expect(isDraftComplete(stewardCard, { ...emptyDraft(), decision: 'confirm', selectedWorkstreamIds: [] })).toBe(false);
     expect(isDraftComplete(stewardCard, { ...emptyDraft(), decision: 'cancel', selectedWorkstreamIds: [] })).toBe(true);
     expect(isDraftComplete(stewardCard, { ...emptyDraft(), decision: 'confirm', selectedWorkstreamIds: ['ws_clean'] })).toBe(true);
+  });
+});
+
+describe('收件箱「待查看结论」前端模型、紧迫度分层与双语渲染 (Issue #176)', () => {
+  const sampleReviews: InboxReviewItem[] = [
+    {
+      sessionId: 'ses_main',
+      sessionTitle: '主会话小猫',
+      taskId: 't_main_2',
+      turnId: 'turn-t_main_2',
+      turnIndex: 2,
+      title: '架构方案对比结论',
+      excerpt: '推荐采用双分段收件箱与双轨防噪收录策略，零额外提示词开销。',
+      signal: 'structured_report',
+      state: 'pending',
+      createdAt: '2026-12-20T10:05:00.000Z'
+    },
+    {
+      sessionId: 'ses_worker',
+      sessionTitle: '性能优化排查',
+      taskId: 't_worker_1',
+      turnId: 'turn-t_worker_1',
+      turnIndex: 4,
+      title: '虚拟滚动压测指标',
+      excerpt: '首屏渲染耗时降至 19ms，滚动掉帧率 0%。',
+      signal: 'rich_blocks',
+      state: 'opened',
+      openedAt: '2026-12-20T10:07:00.000Z',
+      createdAt: '2026-12-20T10:06:00.000Z',
+      workstreamId: 'ws_perf',
+      workstreamTitle: '长会话性能治理'
+    }
+  ];
+
+  const sampleRecent: InboxReviewItem[] = [
+    {
+      sessionId: 'ses_done',
+      sessionTitle: '发版预检',
+      taskId: 't_done_1',
+      turnId: 'turn-t_done_1',
+      turnIndex: 1,
+      title: 'v0.4.46 预检通过',
+      excerpt: '全部 11 个包构建和单测全绿。',
+      signal: 'info_card',
+      state: 'reviewed',
+      reviewedAt: '2026-12-20T10:09:00.000Z',
+      createdAt: '2026-12-20T10:00:00.000Z'
+    }
+  ];
+
+  it('紧迫度分层默认 Tab、跨会话/单会话作用域筛选与双语信号/相对时间', () => {
+    expect(resolveInitialInboxTab(2, 3)).toBe('decisions');
+    expect(resolveInitialInboxTab(0, 3)).toBe('reviews');
+    expect(resolveInitialInboxTab(0, 0)).toBe('decisions');
+
+    expect(reviewItemKey(sampleReviews[0]!)).toBe('ses_main:t_main_2');
+    expect(filterReviewItemsByScope(sampleReviews, 'all', 'ses_main')).toHaveLength(2);
+    expect(filterReviewItemsByScope(sampleReviews, 'current', 'ses_main').map(i => i.taskId)).toEqual(['t_main_2']);
+    expect(filterReviewItemsByScope(sampleReviews, 'current', GLOBAL_DECISION_INBOX_SESSION_ID)).toHaveLength(2);
+
+    const zh = (z: string) => z;
+    const en = (_z: string, e: string) => e;
+    expect(reviewSignalLabel('rich_blocks', zh)).toBe('富文本结果');
+    expect(reviewSignalLabel('rich_blocks', en)).toBe('Rich blocks');
+    expect(reviewSignalLabel('task_delivery', en)).toBe('Task delivery');
+
+    const nowMs = Date.parse('2026-12-20T10:10:00.000Z');
+    expect(formatReviewRelativeTime('2026-12-20T10:09:40.000Z', nowMs, zh)).toBe('刚刚');
+    expect(formatReviewRelativeTime('2026-12-20T10:05:00.000Z', nowMs, en)).toBe('5m ago');
+    expect(formatReviewRelativeTime('2026-12-20T08:05:00.000Z', nowMs, zh)).toBe('2 小时前');
+  });
+
+  it('胶囊与移动端 TabBar 严格按紧迫度分层：数字琥珀角标专属于待拍板，纯待查看走柔和中性提示', () => {
+    const reviewOnlyCapsuleZh = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(DecisionInboxCapsule, {
+            activeCount: 0,
+            reviewCount: 2,
+            readyCount: 0,
+            sending: false,
+            onOpen: vi.fn(),
+            onSend: vi.fn()
+          })
+        )
+      )
+    );
+    expect(reviewOnlyCapsuleZh).toContain('data-capsule-kind="reviews"');
+    expect(reviewOnlyCapsuleZh).toContain('ui-review-dot');
+    expect(reviewOnlyCapsuleZh).not.toContain('ui-attn-dot');
+    expect(reviewOnlyCapsuleZh).toContain('条待查看结论');
+
+    const bothCapsuleEn = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' },
+        createElement(TooltipProvider, null,
+          createElement(DecisionInboxCapsule, {
+            activeCount: 1,
+            reviewCount: 3,
+            readyCount: 0,
+            sending: false,
+            onOpen: vi.fn(),
+            onSend: vi.fn()
+          })
+        )
+      )
+    );
+    expect(bothCapsuleEn).toContain('data-capsule-kind="decisions"');
+    expect(bothCapsuleEn).toContain('ui-attn-dot');
+    expect(bothCapsuleEn).toContain('3 to review');
+
+    // 移动端 TabBar：无待拍板但有待查看时仅显示柔和圆点，绝不显示琥珀数字角标
+    const mobileReviewOnly = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(MobileTabBar, {
+          activeTab: 'chat',
+          mainBusy: false,
+          workNeedsUser: false,
+          pendingDecisionCount: 0,
+          pendingReviewCount: 4,
+          onSelectTab: vi.fn()
+        })
+      )
+    );
+    expect(mobileReviewOnly).toContain('data-testid="mobile-tab-inbox-review-dot"');
+    expect(mobileReviewOnly).not.toContain('data-testid="mobile-tab-inbox-badge"');
+
+    // 移动端 TabBar：有待拍板时保留唯一琥珀数字角标（不混入待查看计数）
+    const mobileWithDecisions = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' },
+        createElement(MobileTabBar, {
+          activeTab: 'chat',
+          mainBusy: false,
+          workNeedsUser: false,
+          pendingDecisionCount: 2,
+          pendingReviewCount: 5,
+          onSelectTab: vi.fn()
+        })
+      )
+    );
+    expect(mobileWithDecisions).toContain('data-testid="mobile-tab-inbox-badge"');
+    expect(mobileWithDecisions).toContain('>2<');
+    expect(mobileWithDecisions).not.toContain('data-testid="mobile-tab-inbox-review-dot"');
+  });
+
+  it('Desktop 与 Mobile 双分段「待查看」视图中英双语渲染完整，呈现具体作用域且无虚拟默认项', () => {
+    const controller = {
+      query: { isFetching: false },
+      snapshot: {
+        sessionId: 'ses_main',
+        currentTurn: 4,
+        staleAfterTurns: 6,
+        active: [],
+        possiblyStale: [],
+        invalidated: [],
+        reviewItems: sampleReviews,
+        recentlyReviewed: sampleRecent
+      },
+      active: [],
+      stale: [],
+      reviewItems: sampleReviews,
+      recentlyReviewed: sampleRecent,
+      drafts: {},
+      setDraft: vi.fn(),
+      ready: [],
+      batch: { isPending: false, mutate: vi.fn(), mutateAsync: vi.fn() },
+      batchProgress: null,
+      failedCardErrors: {},
+      clearCardError: vi.fn(),
+      dismiss: { mutate: vi.fn() },
+      restore: { mutate: vi.fn() },
+      markReviewOpened: { mutate: vi.fn() },
+      ackReviews: { isPending: false, mutate: vi.fn() },
+      restoreReviews: { mutate: vi.fn() },
+      refresh: vi.fn()
+    } as unknown as DecisionInboxController;
+
+    const desktopZh = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(DecisionInboxPanel, {
+            mode: 'docked',
+            inbox: controller,
+            currentSessionId: 'ses_main',
+            activeTab: 'reviews',
+            onFocusKeyChange: vi.fn(),
+            onClose: vi.fn(),
+            onLocate: vi.fn(),
+            onSkip: vi.fn(),
+            onSkipAll: vi.fn(),
+            onSendOne: vi.fn(),
+            onSendBatch: vi.fn(),
+            onLocateReview: vi.fn(),
+            onAckReviews: vi.fn(),
+            onRestoreReview: vi.fn()
+          })
+        )
+      )
+    );
+    expect(desktopZh).toContain('data-inbox-tab="reviews"');
+    expect(desktopZh).toContain('data-testid="inbox-review-scope-all"');
+    expect(desktopZh).toContain('data-testid="inbox-review-scope-current"');
+    expect(desktopZh).toContain('全部会话');
+    expect(desktopZh).toContain('当前会话');
+    expect(desktopZh).not.toContain('跟随默认');
+    expect(desktopZh).toContain('架构方案对比结论');
+    expect(desktopZh).toContain('虚拟滚动压测指标');
+    expect(desktopZh).toContain('已打开');
+    expect(desktopZh).toContain('直达轮次');
+    expect(desktopZh).toContain('全部已查收');
+    expect(desktopZh).toContain('最近已查收');
+
+    const desktopEn = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' },
+        createElement(TooltipProvider, null,
+          createElement(DecisionInboxPanel, {
+            mode: 'docked',
+            inbox: controller,
+            currentSessionId: 'ses_main',
+            activeTab: 'reviews',
+            onFocusKeyChange: vi.fn(),
+            onClose: vi.fn(),
+            onLocate: vi.fn(),
+            onSkip: vi.fn(),
+            onSkipAll: vi.fn(),
+            onSendOne: vi.fn(),
+            onSendBatch: vi.fn(),
+            onLocateReview: vi.fn(),
+            onAckReviews: vi.fn(),
+            onRestoreReview: vi.fn()
+          })
+        )
+      )
+    );
+    expect(desktopEn).toContain('To review');
+    expect(desktopEn).toContain('All sessions');
+    expect(desktopEn).toContain('This session');
+    expect(desktopEn).toContain('Go to turn');
+    expect(desktopEn).toContain('Mark all reviewed');
+    expect(desktopEn).toContain('Recently reviewed');
+
+    const mobileEn = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' },
+        createElement(MobileDecisionsPage, {
+          sessionId: 'ses_main',
+          inbox: controller,
+          activeTab: 'reviews',
+          recentAnswered: [],
+          onGoChat: vi.fn(),
+          onLocateCard: vi.fn(),
+          onSkipCard: vi.fn(),
+          onSkipAllCards: vi.fn(),
+          onSendBatch: vi.fn(),
+          onDirectApplySteward: vi.fn(),
+          onLocateReview: vi.fn(),
+          onAckReviews: vi.fn(),
+          onRestoreReview: vi.fn()
+        })
+      )
+    );
+    expect(mobileEn).toContain('data-inbox-tab="reviews"');
+    expect(mobileEn).toContain('data-testid="mobile-inbox-review-card"');
+    expect(mobileEn).toContain('Go to turn');
+    expect(mobileEn).toContain('Mark all reviewed');
   });
 });

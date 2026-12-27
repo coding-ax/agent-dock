@@ -5,7 +5,9 @@ import {
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
   BUILTIN_GEN_UI_PLUGIN_ID,
   BUILTIN_RICH_BLOCKS_PLUGIN_ID,
+  cleanUnmanagedBackgroundNoticeText,
   defaultOutputPluginRegistry,
+  formatUnmanagedBackgroundNoticeBody,
   isAssistantReplyOrigin,
   outputPluginInstanceKey,
   parseAssistantReplyOrigin,
@@ -16,7 +18,8 @@ import {
   type AskUserQuestionSpec,
   type OutputPluginMetadata,
   type OutputPluginRegistry,
-  type TaskRecoveryRecord
+  type TaskRecoveryRecord,
+  type UnmanagedBackgroundNoticeToolSummary
 } from '@agent-dock/agent-dock-shared';
 import { Spinner } from './Loaders';
 import { buildActivitySteps, isTerminalToolStatus, thinkingTitle, EMOJI_TRIGGER_ORIGIN, eventRenderSignature, groupRenderSignature, sanitizeTerminalPreviewText, type ActivityStep, type TimelineActivityGroup, type TimelineEvent } from './timeline';
@@ -999,6 +1002,7 @@ export const TimelineItem = memo(function TimelineItem({
   liveTerminalActive?: boolean;
 }) {
   const L = useBi();
+  const locale = useLocale();
   const paperReadingAllowed = usePaperReadingAllowed();
   if (event.type === 'tool_call' || event.type === 'tool_result') return <ToolCard event={event}/>;
   if (event.type === 'raw_terminal') return <RawTerminalStep event={event} live={streaming} onOpenLiveTerminal={onOpenLiveTerminal}/>;
@@ -1014,11 +1018,14 @@ export const TimelineItem = memo(function TimelineItem({
   );
   if (event.type === 'warning') {
     const isToolLoop = event.data.warningKind === 'tool_loop';
+    const isUnmanagedBackground = event.data.warningKind === 'unmanaged_background';
     const warningTitle = isToolLoop
       ? L("连续工具调用失败告警", "Repeated Tool Failures Detected")
-      : event.data.warningKind === 'skill'
-        ? L("Skill 提示", "Skill Prompt")
-        : L("Agent 警告", "Agent Warning");
+      : isUnmanagedBackground
+        ? L("AgentDock 系统提醒", "AgentDock System Notice")
+        : event.data.warningKind === 'skill'
+          ? L("Skill 提示", "Skill Prompt")
+          : L("Agent 警告", "Agent Warning");
     const warningBody = isToolLoop
       ? (() => {
           const count = typeof event.data.consecutiveCount === 'number' ? event.data.consecutiveCount : 0;
@@ -1044,9 +1051,29 @@ export const TimelineItem = memo(function TimelineItem({
                 `${count} consecutive tool call failures. Check whether the agent is stuck retrying and stop if needed.`
               );
         })()
-      : (event.data.text ?? '');
-    return <aside role="status" data-warning-kind={typeof event.data.warningKind === 'string' ? event.data.warningKind : undefined} className="ui-timeline-item my-4 overflow-hidden rounded-xl border border-amber-200 bg-amber-50/60">
-      <div className="flex items-start gap-2.5 px-4 py-3"><AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-700"/><div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><div className="text-[13px] font-semibold text-amber-950">{warningTitle}</div><div className="mt-1 text-[13px] leading-5 text-amber-800"><MarkdownContent sessionId={sessionId}>{warningBody}</MarkdownContent></div></div></div>
+      : isUnmanagedBackground
+        ? (() => {
+            const hasStructuredPayload = typeof event.data.reason === 'string' || Array.isArray(event.data.tools);
+            if (hasStructuredPayload) {
+              const tools = Array.isArray(event.data.tools)
+                ? (event.data.tools as UnmanagedBackgroundNoticeToolSummary[])
+                : undefined;
+              return formatUnmanagedBackgroundNoticeBody(
+                {
+                  ...(typeof event.data.reason === 'string' ? { reason: event.data.reason } : {}),
+                  ...(tools ? { tools } : {})
+                },
+                locale
+              );
+            }
+            const fallbackRaw = typeof event.data.message === 'string' && event.data.message.trim()
+              ? event.data.message
+              : (typeof event.data.text === 'string' ? event.data.text : '');
+            return cleanUnmanagedBackgroundNoticeText(fallbackRaw);
+          })()
+        : (event.data.text ?? '');
+    return <aside role="status" data-warning-kind={typeof event.data.warningKind === 'string' ? event.data.warningKind : undefined} data-notice-source={isUnmanagedBackground ? 'runtime' : undefined} className="ui-timeline-item my-4 overflow-hidden rounded-xl border border-amber-200 bg-amber-50/60">
+      <div className="flex items-start gap-2.5 px-4 py-3"><AlertTriangle size={15} className="mt-0.5 shrink-0 text-amber-700"/><div className="min-w-0 flex-1 [overflow-wrap:anywhere]"><div className="flex flex-wrap items-center gap-2 text-[13px] font-semibold text-amber-950"><span>{warningTitle}</span>{isUnmanagedBackground && <span data-testid="runtime-notice-badge" className="inline-flex items-center rounded-md border border-amber-300/80 bg-amber-100/80 px-1.5 py-0.5 text-[11px] font-medium text-amber-900">{L("仅展示 · 不进入上下文", "Display only · Not in context")}</span>}</div><div className="mt-1 text-[13px] leading-5 text-amber-800"><MarkdownContent sessionId={sessionId}>{warningBody}</MarkdownContent></div></div></div>
     </aside>;
   }
   if (event.type === 'error') return <aside role="alert" className="ui-timeline-item my-4 overflow-hidden rounded-xl border border-red-200 bg-red-50/60">

@@ -183,6 +183,7 @@ export function logVerb(action: string, L: (zh: string, en: string) => string): 
     case 'regenerate': return L('静默换代', 'Silent handoff');
     case 'correction': return L('收到纠偏', 'Correction noted');
     case 'close': return L('你确认完结', 'You closed it');
+    case 'close_linked_tasks': return L('联动验收便签', 'Accepted linked notes');
     case 'batch_close': return L('确认批量完结', 'Batch closed');
     case 'archive_sessions': return L('归档关联会话', 'Archived sessions');
     case 'reopen': return L('撤回完结', 'Reopened');

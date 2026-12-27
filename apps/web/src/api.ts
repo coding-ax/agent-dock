@@ -113,6 +113,13 @@ import type {
   TaskRecoveryDecisionSource,
   TaskRecoveryMode,
   TaskRecoveryRecord,
+  PublicVoiceConfig,
+  VoiceCodeBlockMode,
+  VoiceConversationMode,
+  VoiceSpeakerPreset,
+  VoiceSttProvider,
+  VoiceTtsProvider,
+  VoiceVolcengineAuthMode,
   TaskRecoverySkipReason,
   TaskRecoveryStatus,
   TaskSupersession,
@@ -152,12 +159,14 @@ import type {
   BatchInteractionItemInput,
   BatchInteractionResult,
   DecisionInboxSnapshot,
+  InboxReviewItemRef,
   StewardApplyProposalInput,
   StewardConfigPatch,
   StewardProposalByFilterInput,
   StewardTriggerMode,
   StewardWorkstreamFilter,
   StewardWorkstreamsQueryResult,
+  WorkstreamCloseInput,
   WorkstreamReworkInput,
   WorkstreamsSnapshot
 } from '@agent-dock/agent-dock-shared';
@@ -261,6 +270,13 @@ export type {
   TaskRecoveryDecisionSource,
   TaskRecoveryMode,
   TaskRecoveryRecord,
+  PublicVoiceConfig,
+  VoiceCodeBlockMode,
+  VoiceConversationMode,
+  VoiceSpeakerPreset,
+  VoiceSttProvider,
+  VoiceTtsProvider,
+  VoiceVolcengineAuthMode,
   TaskRecoverySkipReason,
   TaskRecoveryStatus,
   TaskSupersession,
@@ -1965,6 +1981,81 @@ export interface UsageTotals {
   totalDurationMs: number;
   avgTps: number | null;
   lastTps?: number | null;
+  ttftP50Ms?: number | null;
+  ttftP90Ms?: number | null;
+  avgDurationMs?: number | null;
+}
+
+export type UsageGranularity = 'hour' | 'day' | 'week' | 'month';
+export type UsageGranularityParam = 'auto' | UsageGranularity;
+export type UsageDimension = 'model' | 'agent' | 'project';
+
+export interface UsageLatency {
+  ttftP50Ms: number | null;
+  ttftP90Ms: number | null;
+  avgDurationMs: number | null;
+}
+
+export interface UsageSliceBase {
+  key: string;
+  label: string;
+  sublabel?: string;
+  kind: 'item' | 'other' | 'unrecorded';
+}
+
+export interface UsageCompositionSlice extends UsageSliceBase {
+  totalTokens: number;
+  turnCount: number;
+  costUsd: number;
+  share: number;
+  cacheHitRate?: number | null;
+  avgTps?: number | null;
+  members?: Array<{ key: string; label: string; totalTokens: number; turnCount: number }>;
+  agents?: Array<{ agentId: string; label: string; totalTokens: number }>;
+  rawModels?: string[];
+}
+
+export interface UsageSeries extends UsageSliceBase {
+  values: number[];
+}
+
+export interface UsageEfficiencyRow extends UsageSliceBase {
+  freshInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  totalInputTokens: number;
+  cacheHitRate: number | null;
+  avgTps: number | null;
+  turnCount: number;
+  latency: UsageLatency;
+}
+
+export interface UsageInsights {
+  range: { from?: string; to?: string; granularity: UsageGranularity; buckets: string[] };
+  kpis: {
+    current: UsageTotals & UsageLatency;
+    previous: (UsageTotals & UsageLatency) | null;
+    spark: number[];
+  };
+  composition: Record<UsageDimension, UsageCompositionSlice[]>;
+  series: {
+    byModel: UsageSeries[];
+    byAgent: UsageSeries[];
+    byTokenType: {
+      freshInput: number[];
+      cacheRead: number[];
+      cacheWrite: number[];
+      output: number[];
+      thought: number[];
+    };
+    cacheHitRate: Array<number | null>;
+    turns: number[];
+  };
+  efficiency: UsageEfficiencyRow[];
+  activity: { turns: number[][]; tokens: number[][] } | null;
+  coverage: { totalTurns: number; withModel: number; withCost: number; withTiming: number };
 }
 
 export interface UsageDailyPoint {
@@ -1991,6 +2082,24 @@ export interface UsageSummary {
 
 export type UsageBreakdownGroup = 'project' | 'agent' | 'session' | 'model';
 
+export interface UsageBreakdownModelMixItem {
+  key: string;
+  label?: string;
+  totalTokens: number;
+  kind?: 'item' | 'other' | 'unrecorded';
+}
+
+export interface UsageBreakdownChild {
+  key: string;
+  label: string;
+  route?: string;
+  agentId: string;
+  agentLabel: string;
+  rawModel?: string | null;
+  variant?: string;
+  totals: UsageTotals;
+}
+
 export interface UsageBreakdownItem {
   key: string;
   label: string;
@@ -1999,6 +2108,13 @@ export interface UsageBreakdownItem {
   cwd?: string;
   sessionId?: string;
   model?: string;
+  modelKey?: string;
+  rawModels?: string[];
+  routes?: string[];
+  unrecorded?: boolean;
+  agents?: Array<{ agentId: string; label: string; totalTokens: number }>;
+  children?: UsageBreakdownChild[];
+  modelMix?: UsageBreakdownModelMixItem[];
   lastActiveAt?: string;
   totals: UsageTotals;
 }
@@ -2035,6 +2151,7 @@ export interface SessionUsageDetail {
   agentId?: string;
   cwd?: string;
   model?: string | null;
+  effectiveModel?: string | null;
   totals: UsageTotals;
   turns: SessionUsageTurn[];
 }
@@ -2046,6 +2163,9 @@ export interface UsageQueryParams {
   project?: string;
   sessionId?: string;
   model?: string;
+  modelKey?: string;
+  granularity?: UsageGranularityParam;
+  top?: number;
   limit?: number;
 }
 
@@ -2057,6 +2177,9 @@ const buildUsageQuery = (params?: UsageQueryParams, extra?: Record<string, strin
   if (params?.project) qs.set('project', params.project);
   if (params?.sessionId) qs.set('sessionId', params.sessionId);
   if (params?.model) qs.set('model', params.model);
+  if (params?.modelKey) qs.set('modelKey', params.modelKey);
+  if (params?.granularity) qs.set('granularity', params.granularity);
+  if (params?.top) qs.set('top', String(params.top));
   if (params?.limit) qs.set('limit', String(params.limit));
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
@@ -2133,6 +2256,7 @@ export const api = {
   antigravityUsage: (refresh = false) => json<AgentUsage>(`/api/antigravity/usage${refresh ? '?refresh=1' : ''}`, undefined, true),
   agentQuota: (params: UsageQuotaParams) => json<AgentUsage>(`/api/usage/quota${buildQuotaQuery(params)}`, undefined, true),
   usageSummary: (params?: UsageQueryParams) => json<UsageSummary>(`/api/usage/summary${buildUsageQuery(params)}`, undefined, true),
+  usageInsights: (params?: UsageQueryParams) => json<UsageInsights>(`/api/usage/insights${buildUsageQuery(params)}`, undefined, true),
   usageBreakdown: (groupBy: UsageBreakdownGroup, params?: UsageQueryParams) => json<UsageBreakdown>(`/api/usage/breakdown${buildUsageQuery(params, { groupBy })}`, undefined, true),
   sessionUsage: (sessionId: string) => json<SessionUsageDetail>(buildSessionApiUrl(sessionId, '/usage'), undefined, true),
   agents: (includeDisabled = false) => json<Agent[]>(`/api/agents${includeDisabled ? '?includeDisabled=1' : ''}`),
@@ -2158,6 +2282,77 @@ export const api = {
   sshHosts: () => json<SshHostsResult>('/api/ssh/hosts'),
   probeSshHost: (host: string) => json<SshProbeResult>('/api/ssh/probe', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ host }), timeoutMs: 45_000 }),
   llm: () => json<LlmEndpointState>('/api/llm'),
+  voiceConfig: () => json<{
+    config: PublicVoiceConfig;
+    presets: {
+      volcengine: readonly VoiceSpeakerPreset[];
+      openai: readonly VoiceSpeakerPreset[];
+      volcengineEndpoints: ReadonlyArray<{ id: string; url: string; labelZh: string; labelEn: string }>;
+    };
+  }>('/api/system/voice/config', undefined, true),
+  saveVoiceConfig: (body: {
+    enabled?: boolean;
+    ttsProvider?: VoiceTtsProvider;
+    autoSpeak?: boolean;
+    speed?: number;
+    codeBlockMode?: VoiceCodeBlockMode;
+    injectVoiceStyleHint?: boolean;
+    volcengine?: {
+      baseUrl?: string;
+      authMode?: VoiceVolcengineAuthMode;
+      appId?: string;
+      accessToken?: string;
+      resourceId?: string;
+      speaker?: string;
+    };
+    openai?: {
+      baseUrl?: string;
+      apiKey?: string;
+      model?: string;
+      voice?: string;
+    };
+    stt?: {
+      provider?: VoiceSttProvider;
+      baseUrl?: string;
+      apiKey?: string;
+      model?: string;
+      language?: string;
+      volcengineAppId?: string;
+      volcengineResourceId?: string;
+    };
+  }) => json<{
+    config: PublicVoiceConfig;
+    presets: {
+      volcengine: readonly VoiceSpeakerPreset[];
+      openai: readonly VoiceSpeakerPreset[];
+      volcengineEndpoints: ReadonlyArray<{ id: string; url: string; labelZh: string; labelEn: string }>;
+    };
+  }>('/api/system/voice/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  testVoiceTts: async (body: { text?: string; locale?: Locale; draft?: Record<string, unknown> }, signal?: AbortSignal): Promise<Blob> => {
+    const response = await fetch('/api/system/voice/test', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal
+    });
+    if (!response.ok) {
+      let msg = `TTS HTTP ${response.status}`;
+      try {
+        const data = await response.json() as { error?: { message?: string }; message?: string };
+        msg = data.error?.message ?? data.message ?? msg;
+      } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    return response.blob();
+  },
+  transcribeVoiceStt: (body: { audioBase64: string; mimeType: string; language?: string }, signal?: AbortSignal) =>
+    json<{ text: string }>('/api/system/voice/stt', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {})
+    }),
   /** apiKey 留空表示沿用已存的那把——只改模型名时不必重新粘贴密钥。 */
   saveLlm: (body: { format: LlmFormat; baseUrl: string; model: string; apiKey?: string; auth?: LlmAuthType; systemPrompt?: string; maxTokens?: number; timeoutMs?: number }) => json<LlmEndpointState>('/api/llm', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   clearLlm: () => json<LlmEndpointState>('/api/llm', { method: 'DELETE' }),
@@ -2437,7 +2632,25 @@ export const api = {
    * clientMessageId 由「一次用户提交」生成，不在重试时换新：网络层把 POST 原样重放时
    * 服务端凭它认出是同一轮，返回同一个 task，而不是再跑一轮。
    */
-  send: (id: string, prompt: string, mode: 'queue' | 'interrupt' = 'queue', origin?: string, clientMessageId?: string) => json<{ accepted: true; task: Task }>(buildSessionApiUrl(id, '/send'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt, mode, ...(origin ? { origin } : {}), ...(clientMessageId ? { clientMessageId } : {}) }) }),
+  send: (
+    id: string,
+    prompt: string,
+    mode: 'queue' | 'interrupt' = 'queue',
+    origin?: string,
+    clientMessageId?: string,
+    voice?: { voiceMode?: VoiceConversationMode; voiceLocale?: Locale }
+  ) => json<{ accepted: true; task: Task }>(buildSessionApiUrl(id, '/send'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      prompt,
+      mode,
+      ...(origin ? { origin } : {}),
+      ...(clientMessageId ? { clientMessageId } : {}),
+      ...(voice?.voiceMode ? { voiceMode: voice.voiceMode } : {}),
+      ...(voice?.voiceLocale ? { voiceLocale: voice.voiceLocale } : {})
+    })
+  }),
   setSessionModel: (id: string, model: string) => json<Session & { discoveredModels?: AgentModelsResult; sessionRebuilt?: boolean }>(buildSessionApiUrl(id, '/config'), { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }),
   setSessionReasoningEffort: (id: string, reasoningEffort: string) => json<Session & { discoveredModels?: AgentModelsResult }>(buildSessionApiUrl(id, '/config'), { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reasoningEffort }) }),
   // 传 null 表示恢复跟随全局默认；纯元数据极速切换，不触发 CLI 冷启动。
@@ -2638,6 +2851,24 @@ export const api = {
   askUserQuestionConfig: () => json<{ configured: boolean; config: AskUserQuestionConfig }>('/api/ask-user-question/config', undefined, true),
   decisionInbox: (sessionId: string) => json<DecisionInboxSnapshot>(buildSessionApiUrl(sessionId, '/decision-inbox')),
   globalDecisionInbox: () => json<DecisionInboxSnapshot>('/api/copilot-hub/decision-inbox'),
+  markInboxReviewOpened: (ref: InboxReviewItemRef) =>
+    json<{ opened: true; state: 'opened' | 'reviewed'; openedAt: string }>('/api/copilot-hub/decision-inbox/reviews/open', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(ref)
+    }),
+  ackInboxReviews: (items: InboxReviewItemRef[]) =>
+    json<{ reviewedCount: number }>('/api/copilot-hub/decision-inbox/reviews/ack', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ items })
+    }),
+  restoreInboxReviews: (items: InboxReviewItemRef[]) =>
+    json<{ restoredCount: number }>('/api/copilot-hub/decision-inbox/reviews/restore', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ items })
+    }),
   dismissDecisionCard: (sessionId: string, pluginId: string, instanceId: string, title?: string) =>
     json<{ dismissed: true }>(buildSessionApiUrl(sessionId, `/decision-inbox/${encodeURIComponent(pluginId)}/${encodeURIComponent(instanceId)}/dismiss`), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(title ? { title } : {}) }),
   restoreDecisionCard: (sessionId: string, pluginId: string, instanceId: string) =>
@@ -2702,7 +2933,14 @@ export const api = {
   ),
   stewardToggleLog: (logId: string) => json<WorkstreamsSnapshot>(`/api/copilot-hub/steward/logs/${encodeURIComponent(logId)}/toggle`, { method: 'POST' }),
   updateWorkstream: (wsId: string, patch: { title?: string; pinned?: boolean }) => json<WorkstreamsSnapshot>(`/api/copilot-hub/workstreams/${encodeURIComponent(wsId)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(patch) }),
-  closeWorkstream: (wsId: string, force = false) => json<WorkstreamsSnapshot>(`/api/copilot-hub/workstreams/${encodeURIComponent(wsId)}/close`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ force }) }),
+  closeWorkstream: (wsId: string, input: boolean | WorkstreamCloseInput = false) => {
+    const body: WorkstreamCloseInput = typeof input === 'boolean' ? { force: input } : input;
+    return json<WorkstreamsSnapshot>(`/api/copilot-hub/workstreams/${encodeURIComponent(wsId)}/close`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+  },
   reopenWorkstream: (wsId: string) => json<WorkstreamsSnapshot>(`/api/copilot-hub/workstreams/${encodeURIComponent(wsId)}/reopen`, { method: 'POST' }),
   reworkWorkstream: (wsId: string, body: WorkstreamReworkInput) => json<WorkstreamsSnapshot>(`/api/copilot-hub/workstreams/${encodeURIComponent(wsId)}/rework`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   saveAskUserQuestionConfig: (body: AskUserQuestionConfig) => json<{ configured: boolean; config: AskUserQuestionConfig }>('/api/ask-user-question/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),

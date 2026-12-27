@@ -1,7 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from 'react';
 import { createPortal } from 'react-dom';
-import { AlertCircle, Check, ChevronRight, ChevronUp, CornerUpLeft, RefreshCw, X } from 'lucide-react';
-import { isStewardProposalCard, type DecisionInboxCard } from '@agent-dock/agent-dock-shared';
+import { AlertCircle, Check, CheckCheck, ChevronRight, ChevronUp, CornerUpLeft, Eye, RefreshCw, RotateCcw, X } from 'lucide-react';
+import {
+  GLOBAL_DECISION_INBOX_SESSION_ID,
+  isStewardProposalCard,
+  type DecisionInboxCard,
+  type InboxReviewItem
+} from '@agent-dock/agent-dock-shared';
 import { useBi, useLocale } from '../i18n';
 import { HoverTooltip } from '../HoverTooltip';
 import { Spinner } from '../Loaders';
@@ -27,20 +32,27 @@ import {
   confirmSpec,
   declarativeSpec,
   emptyDraft,
+  filterReviewItemsByScope,
+  formatReviewRelativeTime,
   isDraftComplete,
   keyQuestionId,
   pickOption,
+  reviewItemKey,
+  reviewSignalLabel,
   selectedProposalRisk,
   selectedProposalWorkstreamIds,
   stewardProposalOf,
-  type InboxDraft
+  type InboxDraft,
+  type InboxReviewScope,
+  type InboxTab
 } from './inbox-model';
 
 export type InboxPanelMode = 'docked' | 'overlay' | 'sheet';
 
-/** 输入框上方的唯一计数入口：有已填草稿时直接给「发送 N 项」，不必打开抽屉。 */
+/** 输入框上方的唯一计数入口：紧迫度分层（待拍板用琥珀点，纯待查看结论用柔和中性点）。 */
 export function DecisionInboxCapsule({
   activeCount,
+  reviewCount = 0,
   readyCount,
   sending,
   batchProgress,
@@ -48,36 +60,74 @@ export function DecisionInboxCapsule({
   onSend
 }: {
   activeCount: number;
+  reviewCount?: number;
   readyCount: number;
   sending: boolean;
   batchProgress?: DecisionBatchProgress | null;
-  onOpen(): void;
+  onOpen(tab?: InboxTab): void;
   onSend(): void;
 }) {
   const L = useBi();
   const shortcut = isMac() ? '⌘⇧D' : 'Ctrl+Shift+D';
-  if (!activeCount && !readyCount && !sending) return null;
+  if (!activeCount && !reviewCount && !readyCount && !sending) return null;
+  const hasDecisions = activeCount > 0 || readyCount > 0 || sending;
   const showSend = readyCount > 0 || sending;
   const sendLabel = sending
     ? formatDecisionBatchProgressLabel(batchProgress, L)
     : L(`发送 ${readyCount} 项`, `Send ${readyCount}`);
+  if (!hasDecisions && reviewCount > 0) {
+    return (
+      <div className="pointer-events-none flex justify-center pb-2">
+        <div data-testid="decision-inbox-capsule" data-capsule-kind="reviews" className="ui-inbox-capsule pointer-events-auto inline-flex h-[34px] items-center gap-0.5 rounded-full px-1">
+          <HoverTooltip content={L(`打开待查看结论（${shortcut}）`, `Open conclusions to review (${shortcut})`)}>
+            <button
+              type="button"
+              data-testid="decision-inbox-capsule-open"
+              onClick={() => onOpen('reviews')}
+              className="inline-flex h-7 items-center gap-2 rounded-full pl-2.5 pr-2 text-[13px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+            >
+              <span aria-hidden="true" className="ui-review-dot h-1.5 w-1.5 rounded-full"/>
+              <span>
+                <b className="font-semibold tabular-nums text-zinc-900">{reviewCount}</b>{' '}
+                {L('条待查看结论', reviewCount === 1 ? 'result to review' : 'results to review')}
+              </span>
+              <ChevronUp size={14} className="text-zinc-400"/>
+            </button>
+          </HoverTooltip>
+        </div>
+      </div>
+    );
+  }
   return (
     <div className="pointer-events-none flex justify-center pb-2">
-      <div data-testid="decision-inbox-capsule" className="ui-inbox-capsule pointer-events-auto inline-flex h-[34px] items-center gap-0.5 rounded-full px-1">
+      <div data-testid="decision-inbox-capsule" data-capsule-kind="decisions" className="ui-inbox-capsule pointer-events-auto inline-flex h-[34px] items-center gap-0.5 rounded-full px-1">
         <HoverTooltip content={L(`打开待拍板（${shortcut}）`, `Open decisions (${shortcut})`)}>
         <button
           type="button"
           data-testid="decision-inbox-capsule-open"
-          onClick={onOpen}
+          onClick={() => onOpen('decisions')}
           className="inline-flex h-7 items-center gap-2 rounded-full pl-2.5 pr-2 text-[13px] text-zinc-800 transition-colors hover:bg-zinc-100"
         >
           <span aria-hidden="true" className="ui-attn-dot h-1.5 w-1.5 rounded-full"/>
           <span><b className="font-semibold tabular-nums">{activeCount}</b> {L('项待拍板', activeCount === 1 ? 'decision' : 'decisions')}</span>
           {!sending && (readyCount > 0
             ? <span className="tabular-nums text-zinc-500">· {L(`已填 ${readyCount}`, `${readyCount} ready`)}</span>
-            : <ChevronUp size={14} className="text-zinc-400"/>)}
+            : reviewCount === 0 && <ChevronUp size={14} className="text-zinc-400"/>)}
         </button>
         </HoverTooltip>
+        {!sending && readyCount === 0 && reviewCount > 0 && (
+          <HoverTooltip content={L(`切换到待查看结论（${reviewCount} 条）`, `Switch to results to review (${reviewCount})`)}>
+            <button
+              type="button"
+              data-testid="decision-inbox-capsule-reviews"
+              onClick={() => onOpen('reviews')}
+              className="inline-flex h-7 items-center gap-1.5 rounded-full px-2 text-[12.5px] tabular-nums text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
+            >
+              <span aria-hidden="true" className="ui-review-dot h-1.5 w-1.5 rounded-full"/>
+              <span>{L(`${reviewCount} 待查看`, `${reviewCount} to review`)}</span>
+            </button>
+          </HoverTooltip>
+        )}
         {showSend && (
           <HoverTooltip content={L('一次发送，只触发 1 轮', 'Send together in one turn')}>
           <button
@@ -99,12 +149,17 @@ export function DecisionInboxCapsule({
 }
 
 /**
- * 决策收件箱面板：宽屏停靠在会话右侧（无模糊、不打断阅读），中屏浅遮罩浮层，窄屏底部 Sheet。
- * 卡片之间只有一条发丝线；草稿态用一枚墨色对勾表达；键盘 ↑↓ 切换、1–9 作答、⌘↵ 聚合发送、Esc 关闭。
+ * 统一收件箱面板（双分段：待拍板｜待查看）：
+ * - 宽屏停靠在会话右侧（无模糊、不打断阅读），中屏浅遮罩浮层，窄屏底部 Sheet；
+ * - 「待拍板」保留草稿态、键盘 ↑↓ / 1–9 / ⌘↵ 聚合作答与 0 Token 跳过；
+ * - 「待查看」默认跨活跃会话聚合结论，支持「全部会话 / 当前会话」切换、直达轮次高亮、显式标为已查收与最近已查收恢复。
  */
 export function DecisionInboxPanel({
   mode,
   inbox,
+  currentSessionId,
+  activeTab: controlledTab,
+  onTabChange,
   focusKey,
   onFocusKeyChange,
   onClose,
@@ -112,10 +167,16 @@ export function DecisionInboxPanel({
   onSkip,
   onSkipAll,
   onSendOne,
-  onSendBatch
+  onSendBatch,
+  onLocateReview,
+  onAckReviews,
+  onRestoreReview
 }: {
   mode: InboxPanelMode;
   inbox: DecisionInboxController;
+  currentSessionId?: string;
+  activeTab?: InboxTab;
+  onTabChange?(tab: InboxTab): void;
   focusKey?: string;
   onFocusKeyChange(key?: string): void;
   onClose(): void;
@@ -125,21 +186,54 @@ export function DecisionInboxPanel({
   onSkipAll(cards: DecisionInboxCard[]): void;
   onSendOne(card: DecisionInboxCard): void;
   onSendBatch(note?: string, options?: { onAllSucceeded?: () => void }): void;
+  onLocateReview?(item: InboxReviewItem): void;
+  onAckReviews?(items: InboxReviewItem[]): void;
+  onRestoreReview?(item: InboxReviewItem): void;
 }) {
   const L = useBi();
   const panelRef = useRef<HTMLElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const [uncontrolledTab, setUncontrolledTab] = useState<InboxTab>('decisions');
+  const activeTab = controlledTab ?? uncontrolledTab;
+  const setTab = (next: InboxTab) => {
+    if (onTabChange) onTabChange(next);
+    else setUncontrolledTab(next);
+  };
+  const [reviewScope, setReviewScope] = useState<InboxReviewScope>('all');
   const [staleOpen, setStaleOpen] = useState(false);
+  const [recentReviewsOpen, setRecentReviewsOpen] = useState(false);
   const [noteOpen, setNoteOpen] = useState(false);
   const [note, setNote] = useState('');
   const { active, stale, drafts, ready } = inbox;
+  const allReviewItems = useMemo(() => inbox.reviewItems ?? [], [inbox.reviewItems]);
+  const allRecentlyReviewed = useMemo(() => inbox.recentlyReviewed ?? [], [inbox.recentlyReviewed]);
+  const hasScopedSession = Boolean(currentSessionId && currentSessionId !== GLOBAL_DECISION_INBOX_SESSION_ID);
+  const effectiveReviewScope: InboxReviewScope = hasScopedSession ? reviewScope : 'all';
+  const visibleReviews = useMemo(
+    () => filterReviewItemsByScope(allReviewItems, effectiveReviewScope, currentSessionId),
+    [allReviewItems, effectiveReviewScope, currentSessionId]
+  );
+  const currentSessionReviewCount = useMemo(
+    () => (hasScopedSession ? filterReviewItemsByScope(allReviewItems, 'current', currentSessionId).length : 0),
+    [allReviewItems, hasScopedSession, currentSessionId]
+  );
+  const visibleRecentlyReviewed = useMemo(
+    () => filterReviewItemsByScope(allRecentlyReviewed, effectiveReviewScope, currentSessionId),
+    [allRecentlyReviewed, effectiveReviewScope, currentSessionId]
+  );
+  const openedReviewCount = useMemo(
+    () => visibleReviews.filter(item => item.state === 'opened').length,
+    [visibleReviews]
+  );
   const batchProgress = inbox.batchProgress ?? null;
   const failedCardErrors = inbox.failedCardErrors ?? {};
   const visible = useMemo(() => [...active, ...(staleOpen ? stale : [])], [active, stale, staleOpen]);
   // 底栏进度只统计眼前看得到的卡：沉底的过时卡展开后才计入。
   const visibleReady = visible.filter(card => isDraftComplete(card, drafts[cardKey(card)])).length;
   const sending = inbox.batch.isPending || Boolean(batchProgress);
+  const ackingReviews = Boolean(inbox.ackReviews?.isPending);
   const mod = isMac() ? '⌘' : 'Ctrl';
+  const nowMs = Date.now();
   const submitStateOf = (key: string): 'submitting' | 'collapsing' | undefined => {
     if (batchProgress?.collapsingKeys.has(key)) return 'collapsing';
     if (batchProgress?.submittingKeys.has(key)) return 'submitting';
@@ -205,11 +299,12 @@ export function DecisionInboxPanel({
       return;
     }
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+      if (activeTab !== 'decisions') return;
       event.preventDefault();
       sendBatch();
       return;
     }
-    if (typing) return;
+    if (typing || activeTab !== 'decisions') return;
     const keys = visible.map(cardKey);
     if (['ArrowDown', 'ArrowUp', 'j', 'k'].includes(event.key) && keys.length) {
       event.preventDefault();
@@ -244,9 +339,10 @@ export function DecisionInboxPanel({
       tabIndex={-1}
       role="dialog"
       aria-modal={mode !== 'docked'}
-      aria-label={L('待拍板', 'Decisions')}
+      aria-label={activeTab === 'reviews' ? L('待查看结论', 'Results to review') : L('待拍板', 'Decisions')}
       data-testid="decision-inbox-panel"
       data-mode={mode}
+      data-inbox-tab={activeTab}
       onKeyDown={onKeyDown}
       className={
         mode === 'docked'
@@ -257,18 +353,257 @@ export function DecisionInboxPanel({
       }
     >
       {mode === 'sheet' && <div aria-hidden="true" className="mx-auto mt-2 h-1 w-9 shrink-0 rounded-full bg-zinc-300"/>}
-      <header className="flex shrink-0 items-start gap-2 pb-2.5 pl-5 pr-3 pt-4">
-        <h2 className="flex items-baseline gap-2 text-[15px] font-semibold tracking-tight text-zinc-900">
-          {L('待拍板', 'Decisions')}
-          {active.length > 0 && <span className="text-[14px] font-medium tabular-nums text-zinc-400">{active.length}</span>}
-        </h2>
+      <header className="flex shrink-0 items-center gap-2 border-b border-zinc-200/80 pb-2.5 pl-4 pr-3 pt-3.5">
+        <div
+          role="tablist"
+          aria-label={L('收件箱视图', 'Inbox views')}
+          className="inline-flex items-center gap-0.5 rounded-[10px] bg-zinc-100 p-0.5"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'decisions'}
+            data-testid="inbox-tab-decisions"
+            onClick={() => setTab('decisions')}
+            className={`inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[13px] transition-colors ${
+              activeTab === 'decisions'
+                ? 'bg-white font-semibold text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.07)] dark:bg-zinc-300/45'
+                : 'text-zinc-500 hover:text-zinc-900'
+            }`}
+          >
+            {active.length > 0 && activeTab !== 'decisions' && (
+              <span aria-hidden="true" className="ui-attn-dot h-1.5 w-1.5 rounded-full"/>
+            )}
+            <span>{L('待拍板', 'Decisions')}</span>
+            {active.length > 0 && (
+              <span className={`text-[12px] tabular-nums ${activeTab === 'decisions' ? 'text-zinc-500' : 'text-zinc-400'}`}>
+                {active.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'reviews'}
+            data-testid="inbox-tab-reviews"
+            onClick={() => setTab('reviews')}
+            className={`inline-flex h-7 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 text-[13px] transition-colors ${
+              activeTab === 'reviews'
+                ? 'bg-white font-semibold text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.07)] dark:bg-zinc-300/45'
+                : 'text-zinc-500 hover:text-zinc-900'
+            }`}
+          >
+            {allReviewItems.length > 0 && activeTab !== 'reviews' && (
+              <span aria-hidden="true" className="ui-review-dot h-1.5 w-1.5 rounded-full"/>
+            )}
+            <span>{L('待查看', 'To review')}</span>
+            {allReviewItems.length > 0 && (
+              <span className={`text-[12px] tabular-nums ${activeTab === 'reviews' ? 'text-zinc-500' : 'text-zinc-400'}`}>
+                {allReviewItems.length}
+              </span>
+            )}
+          </button>
+        </div>
         <span className="flex-1"/>
+        <HoverTooltip content={L('刷新', 'Refresh')}>
+          <button
+            type="button"
+            data-testid="decision-inbox-header-refresh"
+            disabled={inbox.query.isFetching}
+            onClick={() => inbox.refresh()}
+            aria-label={L('刷新收件箱', 'Refresh inbox')}
+            className="grid h-8 w-8 place-items-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-45"
+          >
+            <RefreshCw size={14} className={inbox.query.isFetching ? 'animate-spin' : ''}/>
+          </button>
+        </HoverTooltip>
         <HoverTooltip content={L('关闭  Esc', 'Close  Esc')}>
           <button type="button" data-testid="decision-inbox-close" onClick={onClose} aria-label={L('关闭（Esc）', 'Close (Esc)')} className="grid h-8 w-8 place-items-center rounded-lg text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800">
             <X size={17}/>
           </button>
         </HoverTooltip>
       </header>
+      {activeTab === 'reviews' ? (
+        <>
+          {hasScopedSession && (
+            <div className="flex shrink-0 items-center gap-1.5 border-b border-zinc-200/70 px-4 py-2 text-[12px]">
+              <div role="radiogroup" aria-label={L('查看范围', 'Review scope')} className="inline-flex shrink-0 items-center gap-1">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={effectiveReviewScope === 'all'}
+                  data-testid="inbox-review-scope-all"
+                  onClick={() => setReviewScope('all')}
+                  className={`inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 text-[12px] transition-colors ${
+                    effectiveReviewScope === 'all'
+                      ? 'bg-accent font-medium text-accent-fg'
+                      : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'
+                  }`}
+                >
+                  <span>{L('全部会话', 'All sessions')}</span>
+                  <span className="tabular-nums opacity-75">{allReviewItems.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={effectiveReviewScope === 'current'}
+                  data-testid="inbox-review-scope-current"
+                  onClick={() => setReviewScope('current')}
+                  className={`inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md px-2.5 text-[12px] transition-colors ${
+                    effectiveReviewScope === 'current'
+                      ? 'bg-accent font-medium text-accent-fg'
+                      : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'
+                  }`}
+                >
+                  <span>{L('当前会话', 'This session')}</span>
+                  <span className="tabular-nums opacity-75">{currentSessionReviewCount}</span>
+                </button>
+              </div>
+            </div>
+          )}
+          <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
+            {visibleReviews.length === 0 ? (
+              <div data-testid="inbox-review-empty" className="px-6 pb-8 pt-14 text-center">
+                <div className="ui-pop-in mx-auto mb-3 grid h-10 w-10 place-items-center rounded-full border border-zinc-200 bg-zinc-50 text-zinc-500">
+                  <Check size={17}/>
+                </div>
+                <div className="text-[14.5px] font-medium text-zinc-800">
+                  {effectiveReviewScope === 'current' && allReviewItems.length > 0
+                    ? L('当前会话暂无待查看结论', 'No conclusions in this session')
+                    : L('当前没有待查看结论', 'No conclusions to review')}
+                </div>
+                <p className="mx-auto mt-1 max-w-[290px] text-[12.5px] leading-[1.6] text-zinc-400">
+                  {L(
+                    '各会话或并行任务产出结构化分析、富文本排版块或交付报告后会自动汇总到这里，方便集中查收并直达产出轮次。',
+                    'Structured reports, rich blocks, and task deliverables across active sessions appear here so you can jump straight to each turn.'
+                  )}
+                </p>
+                <div className="mt-4 flex flex-wrap justify-center gap-2">
+                  {effectiveReviewScope === 'current' && allReviewItems.length > 0 && (
+                    <button
+                      type="button"
+                      data-testid="inbox-review-switch-all"
+                      onClick={() => setReviewScope('all')}
+                      className="inline-flex h-8 items-center gap-1.5 rounded-[9px] bg-accent px-3 text-[12.5px] font-medium text-accent-fg transition-opacity hover:opacity-90"
+                    >
+                      {L(`查看全部会话的 ${allReviewItems.length} 条`, `View ${allReviewItems.length} across all sessions`)}
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    data-testid="inbox-review-refresh"
+                    disabled={inbox.query.isFetching}
+                    onClick={() => inbox.refresh()}
+                    className="inline-flex h-8 items-center gap-1.5 rounded-[9px] border border-zinc-200 px-3 text-[12.5px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900 disabled:opacity-50"
+                  >
+                    <RefreshCw size={12} className={inbox.query.isFetching ? 'animate-spin' : ''}/>
+                    {L('刷新检查', 'Refresh')}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div>
+                {visibleReviews.map((item, index) => (
+                  <ReviewInboxRow
+                    key={reviewItemKey(item)}
+                    item={item}
+                    first={index === 0}
+                    isCurrentSession={Boolean(currentSessionId && item.sessionId === currentSessionId)}
+                    nowMs={nowMs}
+                    busy={ackingReviews}
+                    onLocate={() => onLocateReview?.(item)}
+                    onAck={() => onAckReviews?.([item])}
+                  />
+                ))}
+              </div>
+            )}
+            {visibleRecentlyReviewed.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  data-testid="inbox-review-recent-toggle"
+                  aria-expanded={recentReviewsOpen}
+                  onClick={() => setRecentReviewsOpen(v => !v)}
+                  className="flex w-full items-center gap-2 border-t border-zinc-200 px-5 py-3 text-left text-[12.5px] text-zinc-500 transition-colors hover:bg-zinc-50 hover:text-zinc-800"
+                >
+                  <ChevronRight size={12} className={`text-zinc-400 transition-transform duration-200 ${recentReviewsOpen ? 'rotate-90' : ''}`}/>
+                  <span>{L('最近已查收', 'Recently reviewed')}</span>
+                  <span className="tabular-nums text-zinc-400">{visibleRecentlyReviewed.length}</span>
+                  <span className="flex-1"/>
+                  <span className="text-[11.5px] text-zinc-400">{L('可直达或恢复', 'Jump or restore')}</span>
+                </button>
+                {recentReviewsOpen && (
+                  <div data-testid="inbox-review-recent-list" className="divide-y divide-zinc-200/70 border-t border-zinc-200/70 bg-zinc-50/70">
+                    {visibleRecentlyReviewed.map(item => (
+                      <div key={reviewItemKey(item)} data-testid="inbox-review-recent-item" className="flex items-start gap-2 px-5 py-2.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[13px] font-medium text-zinc-700">{item.title}</div>
+                          <div className="mt-0.5 flex items-center gap-1.5 text-[11.5px] text-zinc-400">
+                            <span className="min-w-0 truncate">{item.sessionTitle}</span>
+                            <span>·</span>
+                            <span className="shrink-0 tabular-nums">{L(`第 ${item.turnIndex} 轮`, `Turn ${item.turnIndex}`)}</span>
+                          </div>
+                        </div>
+                        <div className="flex shrink-0 items-center gap-0.5">
+                          <HoverTooltip content={L('直达产出轮次', 'Go to turn')}>
+                            <button
+                              type="button"
+                              data-testid="inbox-review-recent-locate"
+                              aria-label={L('直达产出轮次', 'Go to turn')}
+                              onClick={() => onLocateReview?.(item)}
+                              className="grid h-7 w-7 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
+                            >
+                              <CornerUpLeft size={13}/>
+                            </button>
+                          </HoverTooltip>
+                          <HoverTooltip content={L('恢复到待查看', 'Restore to review')}>
+                            <button
+                              type="button"
+                              data-testid="inbox-review-restore"
+                              aria-label={L('恢复到待查看', 'Restore to review')}
+                              onClick={() => onRestoreReview?.(item)}
+                              className="grid h-7 w-7 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
+                            >
+                              <RotateCcw size={13}/>
+                            </button>
+                          </HoverTooltip>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+          {visibleReviews.length > 0 && (
+            <footer
+              className="flex shrink-0 items-center gap-2 border-t border-zinc-200 bg-canvas px-4 pb-3 pt-2.5 sm:pl-5"
+              style={{ paddingBottom: mode === 'sheet' ? 'max(12px, env(safe-area-inset-bottom))' : undefined }}
+            >
+              <span className="text-[12.5px] tabular-nums text-zinc-500">
+                {L(`${visibleReviews.length} 条待查看`, `${visibleReviews.length} to review`)}
+                {openedReviewCount > 0 && (
+                  <span className="text-zinc-400"> · {L(`${openedReviewCount} 已打开`, `${openedReviewCount} opened`)}</span>
+                )}
+              </span>
+              <span className="flex-1"/>
+              <HoverTooltip content={L('全部标为已查收（0 token，可撤销）', 'Mark all as reviewed (0 tokens, undoable)')}>
+                <button
+                  type="button"
+                  data-testid="inbox-review-ack-all"
+                  disabled={ackingReviews}
+                  onClick={() => onAckReviews?.(visibleReviews)}
+                  className="inline-flex h-8 items-center gap-1.5 rounded-[9px] border border-zinc-200 px-3 text-[12.5px] font-medium text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45"
+                >
+                  <CheckCheck size={14}/>
+                  <span>{L('全部已查收', 'Mark all reviewed')}</span>
+                </button>
+              </HoverTooltip>
+            </footer>
+          )}
+        </>
+      ) : (
+      <>
       <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto overscroll-contain">
         {active.length === 0 && (
           <div data-testid="decision-inbox-empty" className="px-6 pb-8 pt-14 text-center">
@@ -454,6 +789,8 @@ export function DecisionInboxPanel({
           </div>
         </footer>
       )}
+      </>
+      )}
     </section>
   );
 
@@ -467,6 +804,105 @@ export function DecisionInboxPanel({
   );
   if (mode === 'sheet') return createPortal(<>{scrim}{body}</>, document.body);
   return <>{scrim}{body}</>;
+}
+
+function ReviewInboxRow({
+  item,
+  first = false,
+  isCurrentSession,
+  nowMs,
+  busy,
+  onLocate,
+  onAck
+}: {
+  item: InboxReviewItem;
+  first?: boolean;
+  isCurrentSession: boolean;
+  nowMs: number;
+  busy: boolean;
+  onLocate(): void;
+  onAck(): void;
+}) {
+  const L = useBi();
+  const opened = item.state === 'opened';
+  const relTime = formatReviewRelativeTime(item.createdAt, nowMs, L);
+  return (
+    <article
+      data-testid="inbox-review-card"
+      data-review-key={reviewItemKey(item)}
+      data-review-state={item.state}
+      data-review-signal={item.signal}
+      className={`group/review relative px-5 py-3.5 transition-colors hover:bg-zinc-50/70 ${first ? '' : 'border-t border-zinc-200'}`}
+    >
+      <div className="flex min-w-0 items-center gap-1.5 text-[11.5px] text-zinc-400">
+        <span className="inline-flex max-w-[140px] shrink-0 items-center truncate rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-600">
+          {isCurrentSession ? L('当前会话', 'This session') : item.sessionTitle}
+        </span>
+        <span className="shrink-0 tabular-nums">{L(`第 ${item.turnIndex} 轮`, `Turn ${item.turnIndex}`)}</span>
+        <span className="shrink-0">·</span>
+        <span className="min-w-0 truncate">{reviewSignalLabel(item.signal, L)}</span>
+        {relTime && (
+          <>
+            <span className="shrink-0">·</span>
+            <span className="shrink-0 tabular-nums">{relTime}</span>
+          </>
+        )}
+        {opened && (
+          <span
+            data-testid="inbox-review-opened-badge"
+            className="ml-auto inline-flex shrink-0 items-center gap-1 rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-500"
+          >
+            <Eye size={10}/>
+            {L('已打开', 'Opened')}
+          </span>
+        )}
+      </div>
+      <button
+        type="button"
+        onClick={onLocate}
+        className="mt-1.5 block w-full text-left"
+      >
+        <h3 className={`m-0 text-[14.5px] font-semibold leading-[1.4] tracking-tight transition-colors group-hover/review:text-zinc-950 ${opened ? 'text-zinc-700' : 'text-zinc-900'}`}>
+          {item.title}
+        </h3>
+        {item.excerpt && (
+          <p className="mt-1 line-clamp-3 text-[12.5px] leading-[1.55] text-zinc-500">
+            {item.excerpt}
+          </p>
+        )}
+      </button>
+      {item.workstreamTitle && (
+        <div className="mt-1.5 truncate text-[11.5px] text-zinc-400">
+          {L('事项', 'Workstream')} · {item.workstreamTitle}
+        </div>
+      )}
+      <div className="mt-2.5 flex items-center gap-2">
+        <HoverTooltip content={isCurrentSession ? L('跳转到产出该结论的具体轮次', 'Jump to the turn that produced this result') : L(`切到「${item.sessionTitle}」并直达第 ${item.turnIndex} 轮`, `Open "${item.sessionTitle}" and jump to turn ${item.turnIndex}`)}>
+          <button
+            type="button"
+            data-testid="inbox-review-locate"
+            onClick={onLocate}
+            className="inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-lg bg-zinc-100 px-2.5 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-200/80 hover:text-zinc-900"
+          >
+            <CornerUpLeft size={12}/>
+            <span>{L('直达轮次', 'Go to turn')}</span>
+          </button>
+        </HoverTooltip>
+        <HoverTooltip content={L('标为已查收（0 token，可撤销）', 'Mark as reviewed (0 tokens, undoable)')}>
+          <button
+            type="button"
+            data-testid="inbox-review-ack"
+            disabled={busy}
+            onClick={onAck}
+            className="inline-flex h-7 items-center gap-1 rounded-lg border border-zinc-200 px-2.5 text-[12px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45"
+          >
+            <Check size={12}/>
+            <span>{L('已查收', 'Mark reviewed')}</span>
+          </button>
+        </HoverTooltip>
+      </div>
+    </article>
+  );
 }
 
 function InboxItem({

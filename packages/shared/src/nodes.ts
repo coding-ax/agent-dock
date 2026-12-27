@@ -480,6 +480,7 @@ const ALLOWED_NODE_PROXY_EXACT = new Set([
   '/api/system/autostart',
   '/api/usage/summary',
   '/api/usage/breakdown',
+  '/api/usage/insights',
   '/api/usage/quota',
   '/api/usage/quotas',
   '/api/codex/usage',

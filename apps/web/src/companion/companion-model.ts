@@ -297,8 +297,8 @@ export function companionStatus(input: {
   if (mainState === 'failed' || (mainState === 'idle' && Boolean(mainError))) return bi('出了点状况', 'Hit an issue', locale);
   if (counts.needsUser > 0) {
     return hasFailedNeedsUser
-      ? bi(`${counts.needsUser} 件事出错待排查`, `${counts.needsUser} failed to check`, locale)
-      : bi(`${counts.needsUser} 件事等你拍板`, `${counts.needsUser} need${counts.needsUser > 1 ? '' : 's'} you`, locale);
+      ? bi(`${counts.needsUser} 张便签出错待排查`, `${counts.needsUser} failed note${counts.needsUser > 1 ? 's' : ''}`, locale)
+      : bi(`${counts.needsUser} 张便签需处理`, `${counts.needsUser} ${counts.needsUser > 1 ? 'notes need' : 'note needs'} attention`, locale);
   }
   if (counts.planned > 0) return bi(`${counts.planned} 张计划等你点头`, `${counts.planned} plan${counts.planned > 1 ? '' : 's'} to OK`, locale);
   if (pendingDrafts > 0) return bi(`${pendingDrafts} 份草稿等你确认`, `${pendingDrafts} draft${pendingDrafts > 1 ? '' : 's'} to send`, locale);

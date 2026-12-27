@@ -109,6 +109,73 @@ describe('session-cli transcript formatting', () => {
     expect(output).toContain('### 系统 · 后台通知\n⚠️ **后台任务异常通知**');
   });
 
+  it('renders status-only unmanaged_background_notice as a system notice and deduplicates legacy dual-emit events (#203)', () => {
+    // 1. 新版仅发出 status(phase='unmanaged_background_notice')，不发文本事件
+    const statusOnlyEvents = [
+      event({ sequence: 1, type: 'text', data: { text: '跑个评估', role: 'user' } }),
+      event({ sequence: 2, type: 'text', data: { text: '已在后台启动。', role: 'assistant' } }),
+      event({
+        sequence: 3,
+        type: 'status',
+        data: {
+          state: 'acpx_sync_guard',
+          phase: 'unmanaged_background_notice',
+          reason: 'unmanaged_background_tool',
+          tools: [{ id: 'tc1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py' }],
+          message: '**⚠ AgentDock 系统提醒**（仅展示，不进入模型上下文）：检测到未由 AgentDock 托管的后台进程。'
+        }
+      })
+    ];
+    const statusOnly = formatTranscript(statusOnlyEvents);
+    expect(statusOnly).toContain('### 助手\n已在后台启动。');
+    expect(statusOnly).toContain('### 系统 · 运行提醒\n**⚠ AgentDock 系统提醒**（仅展示，不进入模型上下文）：检测到未由 AgentDock 托管的后台进程。');
+    const streamed: string[] = [];
+    writeTranscript(statusOnlyEvents, chunk => { streamed.push(chunk); });
+    expect(streamed.join('')).toBe(statusOnly);
+
+    // 2. 旧版同轮双发（status + text systemNotice）只渲染一次，不重复
+    const legacyDualEmit = formatTranscript([
+      event({ sequence: 1, type: 'text', data: { text: '跑个评估', role: 'user' } }),
+      event({ sequence: 2, type: 'text', data: { text: '已在后台启动。', role: 'assistant' } }),
+      event({
+        sequence: 3,
+        type: 'status',
+        data: {
+          state: 'acpx_sync_guard',
+          phase: 'unmanaged_background_notice',
+          reason: 'unmanaged_background_tool',
+          message: '> **⚠ AgentDock 后台任务提醒**：测试'
+        }
+      }),
+      event({ sequence: 4, type: 'text', data: { text: '\n\n> **⚠ AgentDock 后台任务提醒**：测试', role: 'assistant', systemNotice: 'unmanaged_background' } }),
+      // 下一轮新触发同类提醒仍能正常输出
+      event({ sequence: 5, type: 'text', data: { text: '再跑一轮', role: 'user' } }),
+      event({ sequence: 6, type: 'text', data: { text: '再次启动。', role: 'assistant' } }),
+      event({
+        sequence: 7,
+        type: 'status',
+        data: {
+          state: 'acpx_sync_guard',
+          phase: 'unmanaged_background_notice',
+          reason: 'deferred_async_wait',
+          message: '**⚠ AgentDock 系统提醒**：第二轮提醒'
+        }
+      })
+    ]);
+    expect(legacyDualEmit.match(/### 系统 · 运行提醒/g)).toHaveLength(2);
+    expect(legacyDualEmit.match(/AgentDock 后台任务提醒/g)).toHaveLength(1);
+    expect(legacyDualEmit).toContain('第二轮提醒');
+
+    // 3. 仅有旧版 systemNotice 文本事件（无前置 status）时仍独立归类为系统提醒，绝不并入助手
+    const legacyTextOnly = formatTranscript([
+      event({ sequence: 1, type: 'text', data: { text: '跑个评估', role: 'user' } }),
+      event({ sequence: 2, type: 'text', data: { text: '已在后台启动。', role: 'assistant' } }),
+      event({ sequence: 3, type: 'text', data: { text: '\n\n> **⚠ AgentDock 后台任务提醒**：测试', role: 'assistant', systemNotice: 'unmanaged_background' } })
+    ]);
+    expect(legacyTextOnly).toContain('### 助手\n已在后台启动。');
+    expect(legacyTextOnly).toContain('### 系统 · 运行提醒\n> **⚠ AgentDock 后台任务提醒**：测试');
+  });
+
   it('lists sessions one per line with stable fields', () => {
     const output = formatSessionList([
       { id: 'ses_1', agentId: 'claude', state: 'idle', cwd: '/tmp/a', updatedAt: '2026-09-17T00:00:00Z' },

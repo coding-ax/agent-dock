@@ -732,10 +732,13 @@ describe('runtime lifecycle acceptance', () => {
     expect(task.status).toBe('completed');
     // 严格遵守重试上限 1 次，绝不陷入死循环
     expect(h.driver.send).toHaveBeenCalledTimes(2);
-    expect(task.finalText).toContain('AgentDock 后台任务提醒');
-    expect(task.finalText).toContain('不会**自动同步到当前会话');
-    expect(task.finalText).toContain('不会**推送飞书通知');
+    // Issue #203：task.finalText 必须保持纯净的模型原文，绝不混入 runtime 系统提醒，避免污染下游摘要与上下文桥接
+    expect(task.finalText).toBe('该任务预计运行 3 小时，当前仍在后台运行中（task-413），请稍后查看日志。');
+    expect(task.finalText).not.toContain('AgentDock 系统提醒');
+    expect(task.finalText).not.toContain('AgentDock 后台任务提醒');
     const events = await h.runtime.getEvents(session.id);
+    // 绝不发出伪造的 role:'assistant' systemNotice 文本事件或 Warning: 文本事件
+    expect(events.some(e => e.type === 'text' && (e.data as any)?.systemNotice === 'unmanaged_background')).toBe(false);
     const noticeStatus = events.find(e => e.type === 'status' && (e.data as any)?.state === 'acpx_sync_guard' && (e.data as any)?.phase === 'unmanaged_background_notice');
     expect(noticeStatus?.data).toMatchObject({
       state: 'acpx_sync_guard',
@@ -744,6 +747,12 @@ describe('runtime lifecycle acceptance', () => {
       attempt: 1,
       maxRetries: 1
     });
+    expect(String((noticeStatus?.data as any)?.message ?? '')).toContain('AgentDock 系统提醒');
+    expect(String((noticeStatus?.data as any)?.message ?? '')).toContain('不会**自动同步到会话');
+    expect(String((noticeStatus?.data as any)?.message ?? '')).toContain('不会**推送飞书通知');
+    expect((noticeStatus?.data as any)?.tools).toMatchObject([
+      { id: 'tc-413', name: 'run_command', kind: 'daemon_command', command: 'python3 -u -m eval.runner --cycles 20' }
+    ]);
     await h.runtime.shutdown(); h.repos.close();
   });
 
@@ -771,11 +780,13 @@ describe('runtime lifecycle acceptance', () => {
     const task = await h.runtime.send(session.id, '跑长任务');
     expect(task.status).toBe('completed');
     expect(h.driver.send).toHaveBeenCalledTimes(2);
-    // 末尾 XML 块未被破坏
+    // 末尾 XML 块未被破坏，且不再发伪造的 Warning: 助手文本事件（改由结构化 status 统一呈现，Issue #203）
     expect(task.finalText?.trim().endsWith('</agentdock-ask-user-question>')).toBe(true);
+    expect(task.finalText).not.toContain('AgentDock 系统提醒');
     const events = await h.runtime.getEvents(session.id);
     expect(events.some(e => e.type === 'status' && (e.data as any)?.phase === 'unmanaged_background_notice')).toBe(true);
-    expect(events.some(e => e.type === 'text' && String((e.data as any)?.text ?? '').startsWith('Warning:') && String((e.data as any)?.text ?? '').includes('AgentDock 后台任务提醒'))).toBe(true);
+    expect(events.some(e => e.type === 'text' && (e.data as any)?.systemNotice === 'unmanaged_background')).toBe(false);
+    expect(events.some(e => e.type === 'text' && String((e.data as any)?.text ?? '').startsWith('Warning:'))).toBe(false);
     await h.runtime.shutdown(); h.repos.close();
   });
 

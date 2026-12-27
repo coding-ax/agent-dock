@@ -19,6 +19,13 @@ import { CopilotHubStore } from './store.js';
 export { CopilotHubStore } from './store.js';
 export { DecisionInboxService } from './decision-inbox.js';
 export {
+  classifyReviewConclusion,
+  isReviewCandidateSession,
+  weightedInfoLength,
+  type ReviewCandidateSession,
+  type ReviewClassification
+} from './review-classifier.js';
+export {
   BoardStewardService,
   buildStewardSystemPrompt,
   cardMatches,
@@ -42,11 +49,14 @@ export interface CopilotHubServiceOptions {
   listAssistantTasks(): AssistantTask[];
   /** 解耦主会话：提供全量会话列表（可含跨节点远端会话），管家按可逆开关决定是否纳管普通会话。 */
   listSessions?(): Promise<StewardSessionRecord[]> | StewardSessionRecord[];
+  /** 仅本机活跃会话列表（零远端网络开销），供收件箱「待查看结论」高频快照使用。 */
+  listLocalSessions?(): Promise<StewardSessionRecord[]> | StewardSessionRecord[];
   /** 可选：根据远端 nodeId 解析友好节点名，供事项总览展示 `@节点名`。 */
   resolveNodeName?(nodeId: string): string | undefined;
   archiveSession?(sessionId: string): Promise<void>;
   unarchiveSession?(sessionId: string): Promise<void>;
   reworkAssistantTask?(taskId: string, reason: string): Promise<{ taskId: string; sessionId?: string }>;
+  closeAssistantTask?(taskId: string, note: string): Promise<boolean>;
   dispatchSessionMessage?(sessionId: string, prompt: string): Promise<void>;
   mainSessionId(): string | undefined;
   defaultCwd?: string;
@@ -72,6 +82,8 @@ export class CopilotHubService {
       store: this.store,
       outputPlugins: options.outputPlugins,
       listTasks: sessionId => options.listSessionTasks(sessionId),
+      ...((options.listLocalSessions ?? options.listSessions) ? { listReviewSessions: (options.listLocalSessions ?? options.listSessions)! } : {}),
+      listAssistantTasks: () => options.listAssistantTasks(),
       listAssistantTaskStates: () => {
         const map = new Map<string, string>();
         for (const task of options.listAssistantTasks()) map.set(task.id, task.state);
@@ -97,6 +109,24 @@ export class CopilotHubService {
           return best ? { id: best.id, title: best.title } : undefined;
         };
       },
+      createSessionWorkstreamResolver: () => {
+        const openById = new Map(
+          this.store.listWorkstreams()
+            .filter(ws => ws.status === 'open')
+            .map(ws => [ws.id, { id: ws.id, title: ws.title }])
+        );
+        const bySession = new Map<string, { id: string; title: string }>();
+        const byTask = new Map<string, { id: string; title: string }>();
+        for (const link of this.store.listLinks()) {
+          const ws = openById.get(link.workstreamId);
+          if (!ws) continue;
+          if (link.entityKind === 'session' && !bySession.has(link.entityId)) bySession.set(link.entityId, ws);
+          if (link.entityKind === 'task' && !byTask.has(link.entityId)) byTask.set(link.entityId, ws);
+        }
+        return (sessionId, assistantTaskId) => (
+          (assistantTaskId ? byTask.get(assistantTaskId) : undefined) ?? bySession.get(sessionId)
+        );
+      },
       listPendingStewardProposals: () => this.steward.listPendingProposals(),
       dismissStewardProposal: (proposalId, comment) => this.steward.dismissProposal(proposalId, comment),
       restoreStewardProposal: proposalId => this.steward.restoreProposal(proposalId)
@@ -109,6 +139,7 @@ export class CopilotHubService {
       ...(options.archiveSession ? { archiveSession: options.archiveSession } : {}),
       ...(options.unarchiveSession ? { unarchiveSession: options.unarchiveSession } : {}),
       ...(options.reworkAssistantTask ? { reworkAssistantTask: options.reworkAssistantTask } : {}),
+      ...(options.closeAssistantTask ? { closeAssistantTask: options.closeAssistantTask } : {}),
       ...(options.dispatchSessionMessage ? { dispatchSessionMessage: options.dispatchSessionMessage } : {}),
       mainSessionId: () => options.mainSessionId(),
       pendingCards: async sessionId => (await this.inbox.snapshot(sessionId)).active,
@@ -166,6 +197,13 @@ export class CopilotHubService {
 }
 
 const dismissSchema = z.object({ title: z.string().trim().max(300).optional() });
+const reviewRefSchema = z.object({
+  sessionId: z.string().trim().min(1).max(200),
+  taskId: z.string().trim().min(1).max(200)
+});
+const reviewBatchSchema = z.object({
+  items: z.array(reviewRefSchema).min(1).max(100)
+});
 const prefSchema = z.object({ text: z.string().trim().min(1).max(400) });
 const chatSchema = z.object({ message: z.string().trim().min(1).max(2000) });
 const modeSchema = z.object({ mode: z.enum(['hybrid', 'event_debounced', 'periodic_batch', 'manual_only']) });
@@ -180,7 +218,10 @@ const configSchema = z.object({
   confirmed: z.boolean().optional()
 });
 const patchSchema = z.object({ title: z.string().trim().min(1).max(80).optional(), pinned: z.boolean().optional() });
-const closeSchema = z.object({ force: z.boolean().optional() });
+const closeSchema = z.object({
+  force: z.boolean().optional(),
+  closeLinkedTasks: z.boolean().optional()
+});
 const reworkSchema = z.object({
   reason: z.string().trim().min(1).max(2000),
   targetTaskId: z.string().trim().min(1).max(120).optional(),
@@ -229,7 +270,32 @@ function parse<T>(schema: z.ZodType<T>, body: unknown, label: string): T {
 
 export function registerCopilotHubRoutes(app: FastifyInstance, hub: CopilotHubService): void {
   app.get('/api/copilot-hub/decision-inbox', async () => hub.inbox.snapshot(GLOBAL_DECISION_INBOX_SESSION_ID));
-  app.get<{ Params: { id: string } }>('/api/sessions/:id/decision-inbox', async request => hub.inbox.snapshot(request.params.id));
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/decision-inbox', async request => {
+    const webClaim = (request as unknown as { webClaim?: { kind?: string } | null }).webClaim;
+    const isSessionScoped = webClaim?.kind === 'session';
+    return hub.inbox.snapshot(request.params.id, { includeCrossSessionReviews: !isSessionScoped });
+  });
+
+  app.post('/api/copilot-hub/decision-inbox/reviews/open', async request => {
+    const body = parse(reviewRefSchema, request.body, '定位待查看结论');
+    const result = hub.inbox.markReviewOpened(body.sessionId, body.taskId);
+    hub.bump();
+    return result;
+  });
+
+  app.post('/api/copilot-hub/decision-inbox/reviews/ack', async request => {
+    const body = parse(reviewBatchSchema, request.body, '标为已查收');
+    const result = hub.inbox.markReviewsReviewed(body.items);
+    hub.bump();
+    return result;
+  });
+
+  app.post('/api/copilot-hub/decision-inbox/reviews/restore', async request => {
+    const body = parse(reviewBatchSchema, request.body, '恢复待查看结论');
+    const result = hub.inbox.restoreReviews(body.items);
+    hub.bump();
+    return result;
+  });
 
   app.post<{ Params: { id: string; pluginId: string; instanceId: string } }>(
     '/api/sessions/:id/decision-inbox/:pluginId/:instanceId/dismiss',
@@ -351,8 +417,8 @@ export function registerCopilotHubRoutes(app: FastifyInstance, hub: CopilotHubSe
     return hub.steward.snapshotWithModel();
   });
   app.post<{ Params: { wsId: string } }>('/api/copilot-hub/workstreams/:wsId/close', async request => {
-    hub.steward.close(request.params.wsId, parse(closeSchema, request.body, '完结').force ?? false);
-    return hub.steward.snapshotWithModel();
+    const body = parse(closeSchema, request.body, '完结');
+    return hub.steward.closeWorkstream(request.params.wsId, body);
   });
   app.post<{ Params: { wsId: string } }>('/api/copilot-hub/workstreams/:wsId/reopen', async request => {
     hub.steward.reopen(request.params.wsId);

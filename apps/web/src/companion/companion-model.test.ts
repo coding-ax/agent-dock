@@ -139,8 +139,11 @@ describe('mood and status', () => {
     expect(companionStatus({ mainState: 'idle', counts, mood: 'reviewing' })).toBe('1 张便签待验收');
     expect(companionStatus({ mainState: 'idle', counts: countNotes([task({ id: 'r' })]), mood: 'idle' })).toBe('在盯着 1 张便签');
     expect(companionStatus({ mainState: 'idle', counts: countNotes([task({ id: 'r1' }), task({ id: 'r2' })]), mood: 'delegating' })).toBe('并行盯着 2 张便签');
-    expect(companionStatus({ mainState: 'idle', counts: countNotes([task({ id: 'n', state: 'needs_user' })]), mood: 'waiting' })).toBe('1 件事等你拍板');
-    expect(companionStatus({ mainState: 'idle', counts: countNotes([task({ id: 'n', state: 'needs_user', lastStopReason: 'failed' })]), hasFailedNeedsUser: true, mood: 'error' })).toBe('1 件事出错待排查');
+    expect(companionStatus({ mainState: 'idle', counts: countNotes([task({ id: 'n', state: 'needs_user' })]), mood: 'waiting' })).toBe('1 张便签需处理');
+    expect(companionStatus({ mainState: 'idle', counts: countNotes([task({ id: 'n', state: 'needs_user' })]), mood: 'waiting' }, 'en-US')).toBe('1 note needs attention');
+    expect(companionStatus({ mainState: 'idle', counts: countNotes([task({ id: 'n1', state: 'needs_user' }), task({ id: 'n2', state: 'needs_user' })]), mood: 'waiting' }, 'en-US')).toBe('2 notes need attention');
+    expect(companionStatus({ mainState: 'idle', counts: countNotes([task({ id: 'n', state: 'needs_user', lastStopReason: 'failed' })]), hasFailedNeedsUser: true, mood: 'error' })).toBe('1 张便签出错待排查');
+    expect(companionStatus({ mainState: 'idle', counts: countNotes([task({ id: 'n', state: 'needs_user', lastStopReason: 'failed' })]), hasFailedNeedsUser: true, mood: 'error' }, 'en-US')).toBe('1 failed note');
     expect(companionStatus({ mainState: 'idle', counts: countNotes([task({ id: 'p', state: 'review', plan: true })]), mood: 'waiting' })).toBe('1 张计划等你点头');
     expect(companionStatus({ mainState: 'idle', counts: countNotes([]), pendingDrafts: 2, mood: 'waiting' })).toBe('2 份草稿等你确认');
     expect(companionStatus({ mainState: 'idle', counts: countNotes([]), maintenanceRunning: true, mood: 'tidying' })).toBe('在收拾便签和记忆');

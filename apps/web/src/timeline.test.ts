@@ -782,4 +782,79 @@ describe('send time on terminal segments', () => {
     expect(turns[1]!.sections).toHaveLength(1);
     expect(turns[1]!.sections[0]!.kind === 'event' && turns[1]!.sections[0]!.final).toBe(true);
   });
+
+  it('renders acpx_sync_guard unmanaged_background_notice status as a standalone runtime notice outside the assistant bubble and deduplicates legacy systemNotice text (#203)', () => {
+    const tasks = [{ id: 't-bg', sessionId: 's1', prompt: '跑评估', status: 'completed', createdAt: '2026-12-26T00:00:00.000Z', updatedAt: '2026-12-26T00:00:10.000Z' }];
+    // 1. 新版仅发结构化 status 事件
+    const timeline = buildTimeline([
+      { ...event(1, 'text', { text: '跑评估', role: 'user', taskId: 't-bg' }), timestamp: '2026-12-26T00:00:00.000Z' },
+      { ...event(2, 'text', { text: '已在后台启动 eval.py。', role: 'assistant' }), timestamp: '2026-12-26T00:00:08.000Z' },
+      {
+        ...event(3, 'status', {
+          state: 'acpx_sync_guard',
+          phase: 'unmanaged_background_notice',
+          reason: 'unmanaged_background_tool',
+          tools: [{ id: 'tc1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py' }],
+          message: '**⚠ AgentDock 系统提醒**（仅展示，不进入模型上下文）：检测到未由 AgentDock 托管的后台进程。'
+        }),
+        timestamp: '2026-12-26T00:00:09.000Z'
+      }
+    ]);
+    const assistantTexts = timeline.filter(item => item.type === 'text' && item.data.role !== 'user');
+    expect(assistantTexts).toHaveLength(1);
+    expect(assistantTexts[0]!.data.text).toBe('已在后台启动 eval.py。');
+    const notices = timeline.filter(item => item.type === 'warning' && item.data.warningKind === 'unmanaged_background');
+    expect(notices).toHaveLength(1);
+
+    const sections = buildTimelineSections(timeline, tasks);
+    const eventSections = sections.filter((section): section is Extract<typeof section, { kind: 'event' }> => section.kind === 'event');
+    expect(eventSections.map(s => [s.event.type, s.event.data.role ?? s.event.data.warningKind, s.final])).toEqual([
+      ['text', 'user', false],
+      ['text', 'assistant', true],
+      ['warning', 'unmanaged_background', false]
+    ]);
+
+    // 2. 兼容历史 v0.4.48–v0.4.50 事件流：status + 普通/Warning systemNotice 文本事件去重为单张 runtime notice 卡，不并入正文也不标为 agent warning
+    const legacyTimeline = buildTimeline([
+      { ...event(1, 'text', { text: '跑评估', role: 'user', taskId: 't-bg' }), timestamp: '2026-12-26T00:00:00.000Z' },
+      { ...event(2, 'text', { text: '已在后台启动 eval.py。', role: 'assistant' }), timestamp: '2026-12-26T00:00:08.000Z' },
+      {
+        ...event(3, 'status', {
+          state: 'acpx_sync_guard',
+          phase: 'unmanaged_background_notice',
+          reason: 'unmanaged_background_tool',
+          message: '> **⚠ AgentDock 后台任务提醒**：测试'
+        }),
+        timestamp: '2026-12-26T00:00:09.000Z'
+      },
+      {
+        ...event(4, 'text', {
+          role: 'assistant',
+          text: '\n\n> **⚠ AgentDock 后台任务提醒**：测试',
+          systemNotice: 'unmanaged_background'
+        }),
+        timestamp: '2026-12-26T00:00:09.500Z'
+      }
+    ]);
+    expect(legacyTimeline.filter(item => item.type === 'text' && item.data.role !== 'user').map(item => item.data.text)).toEqual(['已在后台启动 eval.py。']);
+    expect(legacyTimeline.filter(item => item.type === 'warning')).toHaveLength(1);
+    expect(legacyTimeline.find(item => item.type === 'warning')?.data.warningKind).toBe('unmanaged_background');
+
+    // 3. 兼容仅有历史 Warning: systemNotice 文本事件（无前置 status）时同样归为 unmanaged_background 而非 agent warning
+    const standaloneLegacy = buildTimeline([
+      { ...event(1, 'text', { text: '跑评估', role: 'user', taskId: 't-bg' }), timestamp: '2026-12-26T00:00:00.000Z' },
+      { ...event(2, 'text', { text: '请选择\n<agentdock-ask-user-question id="q1"></agentdock-ask-user-question>', role: 'assistant' }), timestamp: '2026-12-26T00:00:08.000Z' },
+      {
+        ...event(3, 'text', {
+          role: 'assistant',
+          text: 'Warning: ⚠ AgentDock 后台任务提醒：检测到未由 AgentDock 托管的后台进程。',
+          systemNotice: 'unmanaged_background'
+        }),
+        timestamp: '2026-12-26T00:00:09.000Z'
+      }
+    ]);
+    expect(standaloneLegacy.filter(item => item.type === 'text' && item.data.role !== 'user')).toHaveLength(1);
+    expect(standaloneLegacy.filter(item => item.type === 'warning')).toHaveLength(1);
+    expect(standaloneLegacy.find(item => item.type === 'warning')?.data.warningKind).toBe('unmanaged_background');
+  });
 });

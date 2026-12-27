@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { AtSign, Check, ChevronRight, Copy, CornerUpLeft, FileText, FolderGit, GitBranch, GitPullRequest, Image as ImageIcon, Inbox, ListFilter, Menu, MessageSquare, Pin, RefreshCw, RotateCcw, ShieldAlert, Square, X } from 'lucide-react';
+import { AtSign, Check, ChevronRight, Columns3, Copy, CornerUpLeft, FileText, FolderGit, GitBranch, GitPullRequest, Image as ImageIcon, Inbox, ListFilter, Menu, MessageSquare, Pin, RefreshCw, RotateCcw, ShieldAlert, Square, StickyNote, X } from 'lucide-react';
 import {
   GLOBAL_DECISION_INBOX_SESSION_ID,
   STEWARD_PROPOSAL_PLUGIN_ID,
@@ -14,12 +14,14 @@ import { formatLocalizedRelativeTime, useBi, useLocale } from '../i18n';
 import { HoverTooltip } from '../HoverTooltip';
 import { copyText } from '../session-context-menu';
 import { useMainSessionId } from '../companion/CompanionHeader';
+import { useCompanionStore } from '../companion/companion-store';
 import { decisionInboxQueryKey } from '../decision-inbox/useDecisionInbox';
 import type { WorkstreamMention } from '../multi-quote';
 import { registerSessionNode } from '../nodes/node-routing';
 import { BoardViewTabs } from './BoardViewTabs';
 import { useHubStore } from './hub-store';
 import { useHubToast } from './HubToast';
+import { resolveWorkstreamCloseGuard } from './ia-model';
 import { StewardInspector, type StewardInspectorTab } from './StewardInspector';
 import { StewardProposalCard } from './StewardProposalCard';
 import { panelModeFor, useElementWidth, useNarrowViewport } from './use-element-width';
@@ -95,13 +97,16 @@ export function WorkstreamsView({
     refetchInterval: 20_000
   });
   const inboxCount = inbox.data?.active.length ?? 0;
+  const reviewCount = inbox.data?.reviewItems?.length ?? 0;
   const pendingStewardOpen = useHubStore(state => state.pendingStewardOpen);
+  const pendingWorkstreamFocus = useHubStore(state => state.pendingWorkstreamFocus);
 
   const [filter, setFilter] = useState<WorkstreamFilter>(initialFilter);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [selectedId, setSelectedId] = useState<string>();
   const [renamingId, setRenamingId] = useState<string>();
   const [guardId, setGuardId] = useState<string>();
+  const [guardCloseLinkedTasks, setGuardCloseLinkedTasks] = useState(true);
   const [reworkId, setReworkId] = useState<string>();
   const [doneOpen, setDoneOpen] = useState(false);
   const [inspector, setInspector] = useState<{ open: boolean; focusId?: string; tab?: StewardInspectorTab; confirmEnable?: boolean }>({ open: false });
@@ -114,6 +119,23 @@ export function WorkstreamsView({
 
   const snapshot = hub.snapshot;
   const list = useMemo(() => snapshot?.workstreams ?? [], [snapshot]);
+
+  useEffect(() => {
+    if (!pendingWorkstreamFocus || !snapshot) return;
+    useHubStore.getState().consumeWorkstreamFocus(pendingWorkstreamFocus.nonce);
+    const target = list.find(ws => ws.id === pendingWorkstreamFocus.workstreamId);
+    if (!target) return;
+    setFilter('all');
+    if (groupOf(target) === 'done') setDoneOpen(true);
+    setSelectedId(target.id);
+    setExpanded(current => new Set(current).add(target.id));
+    requestAnimationFrame(() => {
+      rootRef.current?.querySelector<HTMLElement>(`[data-ws-id="${CSS.escape(target.id)}"]`)?.scrollIntoView({
+        block: 'center',
+        behavior: 'smooth'
+      });
+    });
+  }, [pendingWorkstreamFocus, snapshot, list]);
   const counts = useMemo(() => countWorkstreams(list), [list]);
   const groups = useMemo(() => groupWorkstreams(list, filter), [list, filter]);
   const flatIds = useMemo(
@@ -187,11 +209,15 @@ export function WorkstreamsView({
     }
   };
 
-  const closeWorkstream = (ws: WorkstreamView, force = false) => {
-    hub.close.mutate({ id: ws.id, force }, {
-      onSuccess: () => {
+  const closeWorkstream = (ws: WorkstreamView, options: { force?: boolean; closeLinkedTasks?: boolean } = {}) => {
+    hub.close.mutate({ id: ws.id, ...options }, {
+      onSuccess: next => {
         setGuardId(undefined);
-        toast.show(L(`「${ws.title}」已完结`, `"${ws.title}" closed`), { undo: () => hub.reopen.mutate(ws.id) });
+        const closedTaskCount = next.closed?.closedTaskIds.length ?? 0;
+        const msg = closedTaskCount > 0
+          ? L(`「${ws.title}」已完结，并同步验收 ${closedTaskCount} 张关联便签`, `"${ws.title}" closed & accepted ${closedTaskCount} linked note(s)`)
+          : L(`「${ws.title}」已完结`, `"${ws.title}" closed`);
+        toast.show(msg, { undo: () => hub.reopen.mutate(ws.id) });
       },
       onError: error => toast.show(error instanceof Error ? error.message : String(error), { tone: 'error' })
     });
@@ -215,8 +241,10 @@ export function WorkstreamsView({
   };
 
   const requestClose = (ws: WorkstreamView) => {
-    if (unmergedOf(ws)) {
+    const guardInfo = resolveWorkstreamCloseGuard(ws);
+    if (guardInfo.needsPrompt) {
       setGuardId(ws.id);
+      setGuardCloseLinkedTasks(guardInfo.openTasks.length > 0);
       setExpanded(current => new Set(current).add(ws.id));
       return;
     }
@@ -426,19 +454,29 @@ export function WorkstreamsView({
             </HoverTooltip>
           </span>
         )}
-        {(mainSessionId || inboxCount > 0) && (
-          <HoverTooltip content={inboxCount ? L(`有 ${inboxCount} 项待拍板`, `${inboxCount} decisions waiting`) : L('待拍板（暂无待处理）', 'Decisions (all caught up)')}>
+        {(mainSessionId || inboxCount > 0 || reviewCount > 0) && (
+          <HoverTooltip content={
+            inboxCount > 0 && reviewCount > 0
+              ? L(`${inboxCount} 项待拍板 · ${reviewCount} 条待查看`, `${inboxCount} decisions · ${reviewCount} to review`)
+              : inboxCount > 0
+                ? L(`有 ${inboxCount} 项待拍板`, `${inboxCount} decisions waiting`)
+                : reviewCount > 0
+                  ? L(`有 ${reviewCount} 条待查看结论`, `${reviewCount} results to review`)
+                  : L('收件箱（暂无待处理）', 'Inbox (all caught up)')
+          }>
             <button
               type="button"
               data-testid="ws-inbox-button"
-              aria-label={L('打开待拍板', 'Open decisions')}
+              aria-label={L('打开收件箱', 'Open inbox')}
               onClick={() => onOpenInbox()}
               className="relative grid h-8 w-8 place-items-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
             >
               <Inbox size={16}/>
-              {inboxCount > 0 && (
+              {inboxCount > 0 ? (
                 <span className="absolute -right-0.5 -top-0.5 grid h-4 min-w-4 place-items-center rounded-full bg-accent px-1 text-[10.5px] font-semibold tabular-nums text-accent-fg">{inboxCount}</span>
-              )}
+              ) : reviewCount > 0 ? (
+                <i aria-hidden="true" data-testid="ws-inbox-review-dot" className="ui-review-dot absolute right-1 top-1 h-1.5 w-1.5 rounded-full"/>
+              ) : null}
             </button>
           </HoverTooltip>
         )}
@@ -472,20 +510,30 @@ export function WorkstreamsView({
                         'Enable "Include regular sessions" to organize regular chats and branches even without main-session mode, with live trace and token usage.'
                       )
                     : L(
-                        '为避免后台静默消耗 Token，看板管家默认关闭且 0 后台调用。确认开启后即可按需梳理主会话便签或普通会话列表，所有开关随时无损可逆。',
-                        'To prevent silent background token burn, the board steward starts off (0 background calls). Confirm to enable on-demand sync for tasks or regular sessions; every toggle is 100% reversible.'
+                        '实时看板可直接查看全部便签与会话（0 Token）；为避免后台静默消耗，看板管家默认关闭，开启后将自动跨会话与分支汇总事项，所有开关随时无损可逆。',
+                        'Live Board shows all sticky notes and sessions with 0 tokens. Board steward starts off by default; enable it anytime to summarize cross-session workstreams (100% reversible).'
                       )}
                 </p>
                 <div className="mt-4 flex flex-wrap justify-center gap-2">
                   {!steward?.enabled ? (
-                    <button
-                      type="button"
-                      data-testid="ws-enable-steward-cta"
-                      onClick={() => setInspector({ open: true, tab: 'trace', confirmEnable: true })}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-[9px] bg-accent px-3.5 text-[12.5px] font-medium text-accent-fg transition-opacity hover:opacity-90"
-                    >
-                      {L('确认开启看板管家…', 'Enable board steward…')}
-                    </button>
+                    <>
+                      <button
+                        type="button"
+                        data-testid="ws-enable-steward-cta"
+                        onClick={() => setInspector({ open: true, tab: 'trace', confirmEnable: true })}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-[9px] bg-accent px-3.5 text-[12.5px] font-medium text-accent-fg transition-opacity hover:opacity-90"
+                      >
+                        {L('确认开启看板管家…', 'Enable board steward…')}
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="ws-goto-live-board-cta"
+                        onClick={() => useHubStore.getState().setBoardView('lanes')}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-[9px] border border-zinc-200 px-3 text-[12.5px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900"
+                      >
+                        <Columns3 size={13}/>{L('先看实时看板（0 Token）', 'View Live Board (0 tokens)')}
+                      </button>
+                    </>
                   ) : (
                     <>
                       <button
@@ -705,6 +753,8 @@ export function WorkstreamsView({
                         expanded={expanded.has(ws.id)}
                         renaming={renamingId === ws.id}
                         guard={guardId === ws.id}
+                        closeLinkedTasks={guardCloseLinkedTasks}
+                        onToggleCloseLinkedTasks={() => setGuardCloseLinkedTasks(v => !v)}
                         reworking={reworkId === ws.id}
                         onSelect={() => setSelectedId(ws.id)}
                         onToggle={() => { setSelectedId(ws.id); toggleExpanded(ws.id); }}
@@ -717,9 +767,12 @@ export function WorkstreamsView({
                         onAsk={() => ask(ws)}
                         onOpenInbox={cardKey => onOpenInbox(cardKey)}
                         onRequestClose={() => requestClose(ws)}
-                        onForceClose={() => closeWorkstream(ws, true)}
+                        onForceClose={() => closeWorkstream(ws, {
+                          force: Boolean(unmergedOf(ws)),
+                          closeLinkedTasks: guardCloseLinkedTasks && resolveWorkstreamCloseGuard(ws).openTasks.length > 0
+                        })}
                         onCancelGuard={() => setGuardId(undefined)}
-                        onConfirmClose={() => closeWorkstream(ws)}
+                        onConfirmClose={() => requestClose(ws)}
                         onStartRework={() => setReworkId(current => (current === ws.id ? undefined : ws.id))}
                         onSubmitRework={reason => reworkWorkstream(ws, reason)}
                         onCancelRework={() => setReworkId(undefined)}
@@ -759,6 +812,8 @@ function WorkstreamRow({
   expanded,
   renaming,
   guard,
+  closeLinkedTasks,
+  onToggleCloseLinkedTasks,
   reworking,
   onSelect,
   onToggle,
@@ -787,6 +842,8 @@ function WorkstreamRow({
   expanded: boolean;
   renaming: boolean;
   guard: boolean;
+  closeLinkedTasks: boolean;
+  onToggleCloseLinkedTasks(): void;
   reworking: boolean;
   onSelect(): void;
   onToggle(): void;
@@ -817,7 +874,9 @@ function WorkstreamRow({
   }, [reworking]);
   const tone = ballTone(ws.ball);
   const group = groupOf(ws);
-  const unmerged = unmergedOf(ws);
+  const closeGuard = resolveWorkstreamCloseGuard(ws);
+  const unmerged = closeGuard.unmerged;
+  const openLinkedTasks = closeGuard.openTasks;
   const remoteNodes = workstreamRemoteNodes(ws);
   const stalled = stalledDays(ws.stalledSince);
   const pendingCount = ws.pendingCards.length;
@@ -1111,35 +1170,50 @@ function WorkstreamRow({
                 </DetailSection>
               )}
               {ws.tasks.length > 0 && (
-                <DetailSection title={L(`执行便签 · ${accepted}/${ws.tasks.length} 已验收`, `Tasks · ${accepted}/${ws.tasks.length} accepted`)}>
+                <DetailSection title={L(`关联便签 · ${accepted}/${ws.tasks.length} 已验收`, `Linked notes · ${accepted}/${ws.tasks.length} accepted`)}>
                   {ws.tasks.map(task => {
                     const state = taskStateLabel(task, L);
                     const sessionId = task.sessionId;
                     return (
-                      <button
+                      <div
                         key={task.id}
-                        type="button"
-                        disabled={!sessionId}
-                        onClick={() => {
-                          if (!sessionId) return;
-                          if (task.nodeId && task.nodeId !== 'local') {
-                            registerSessionNode(sessionId, { nodeId: task.nodeId, nodeName: task.nodeName || task.nodeId });
-                          }
-                          onOpenSession(sessionId);
-                        }}
-                        className="-mx-2 flex min-h-[30px] w-[calc(100%+16px)] min-w-0 items-center gap-2.5 rounded-lg px-2 py-[3px] text-left text-[13px] hover:bg-zinc-50 disabled:cursor-default disabled:hover:bg-transparent"
+                        className="-mx-2 flex min-h-[30px] w-[calc(100%+16px)] min-w-0 items-center gap-1 rounded-lg px-2 py-[3px] text-[13px] hover:bg-zinc-50"
                       >
-                        <span className="min-w-0 truncate text-zinc-700">{task.title}</span>
-                        {task.nodeId && task.nodeId !== 'local' && (
-                          <span className="shrink-0 whitespace-nowrap rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-500">
-                            @{task.nodeName || task.nodeId}
+                        <button
+                          type="button"
+                          disabled={!sessionId}
+                          onClick={() => {
+                            if (!sessionId) return;
+                            if (task.nodeId && task.nodeId !== 'local') {
+                              registerSessionNode(sessionId, { nodeId: task.nodeId, nodeName: task.nodeName || task.nodeId });
+                            }
+                            onOpenSession(sessionId);
+                          }}
+                          className="flex min-w-0 flex-1 items-center gap-2.5 text-left disabled:cursor-default"
+                        >
+                          <span className="min-w-0 truncate text-zinc-700">{task.title}</span>
+                          {task.nodeId && task.nodeId !== 'local' && (
+                            <span className="shrink-0 whitespace-nowrap rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-500">
+                              @{task.nodeName || task.nodeId}
+                            </span>
+                          )}
+                          {task.agentId && <span className="shrink-0 whitespace-nowrap text-[12px] text-zinc-400">{task.agentId}</span>}
+                          <span className={`ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[12px] ${state.danger ? 'text-red-600' : state.attn ? 'ui-attn-text' : 'text-zinc-500'}`}>
+                            {state.done && <Check size={12}/>}{state.text}
                           </span>
-                        )}
-                        {task.agentId && <span className="shrink-0 whitespace-nowrap text-[12px] text-zinc-400">{task.agentId}</span>}
-                        <span className={`ml-auto inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-[12px] ${state.danger ? 'text-red-600' : state.attn ? 'ui-attn-text' : 'text-zinc-500'}`}>
-                          {state.done && <Check size={12}/>}{state.text}
-                        </span>
-                      </button>
+                        </button>
+                        <HoverTooltip content={L('在便签抽屉中定位此便签', 'Reveal this note in Sticky Drawer')} side="top" align="end">
+                          <button
+                            type="button"
+                            data-testid={`ws-reveal-note-${task.id}`}
+                            aria-label={L(`在便签抽屉中查看「${task.title}」`, `View "${task.title}" in Sticky Drawer`)}
+                            onClick={() => useCompanionStore.getState().openDrawer({ highlight: task.id })}
+                            className="grid h-6 w-6 shrink-0 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-200/70 hover:text-zinc-800"
+                          >
+                            <StickyNote size={12}/>
+                          </button>
+                        </HoverTooltip>
+                      </div>
                     );
                   })}
                 </DetailSection>
@@ -1193,14 +1267,61 @@ function WorkstreamRow({
                   ))}
                 </DetailSection>
               )}
-              {guard && unmerged && (
-                <div data-testid="ws-close-guard" className="ui-attn-soft mb-1 mt-1.5 flex flex-wrap items-center gap-x-2.5 gap-y-2 rounded-[10px] px-3 py-2.5 text-[13px] text-zinc-900">
-                  <GitBranch size={14} className="ui-attn-text shrink-0"/>
-                  <span className="min-w-0 flex-1 basis-[180px]"><code className="font-mono text-[12px]">{unmerged.label}</code>{L(' 还没合入，确定现在完结？', ' is not merged yet — close anyway?')}</span>
-                  <span className="ml-auto flex shrink-0 items-center gap-1.5">
-                    <button type="button" onClick={onCancelGuard} className="h-7 rounded-md px-2 text-[12.5px] text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900">{L('再想想', 'Not yet')}</button>
-                    <button type="button" data-testid="ws-force-close" onClick={onForceClose} className="h-7 rounded-lg border border-zinc-300 bg-canvas px-2.5 text-[12.5px] font-medium text-zinc-900 hover:bg-zinc-50">{L('仍然完结', 'Close anyway')}</button>
-                  </span>
+              {guard && (unmerged || openLinkedTasks.length > 0) && (
+                <div
+                  data-testid="ws-close-guard"
+                  className={`mb-1 mt-1.5 space-y-2 rounded-[10px] px-3 py-2.5 text-[13px] text-zinc-900 ${
+                    unmerged ? 'ui-attn-soft' : 'border border-zinc-200 bg-zinc-50/90'
+                  }`}
+                >
+                  {unmerged && (
+                    <div className="flex items-center gap-2">
+                      <GitBranch size={14} className="ui-attn-text shrink-0"/>
+                      <span className="min-w-0 flex-1">
+                        <code className="font-mono text-[12px]">{unmerged.label}</code>
+                        {L(' 还没合入，确定现在完结？', ' is not merged yet — close anyway?')}
+                      </span>
+                    </div>
+                  )}
+                  {openLinkedTasks.length > 0 && (
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={closeLinkedTasks}
+                      data-testid="ws-close-linked-tasks-toggle"
+                      onClick={onToggleCloseLinkedTasks}
+                      className="flex w-full items-start gap-2 rounded-lg py-0.5 text-left text-[12.5px] text-zinc-800 transition-colors hover:text-zinc-900"
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`mt-0.5 grid h-4 w-4 shrink-0 place-items-center rounded border transition-colors ${
+                          closeLinkedTasks
+                            ? 'border-accent bg-accent text-accent-fg'
+                            : 'border-zinc-300 bg-canvas text-transparent'
+                        }`}
+                      >
+                        <Check size={11} strokeWidth={3}/>
+                      </span>
+                      <span className="min-w-0 flex-1 leading-[1.45]">
+                        {L(
+                          `同时将 ${openLinkedTasks.length} 张未关闭的关联便签标记为已验收（取消勾选则仅完结此事项）`,
+                          `Also mark ${openLinkedTasks.length} open linked sticky note(s) as accepted (uncheck to close this workstream only)`
+                        )}
+                      </span>
+                    </button>
+                  )}
+                  <div className="flex items-center justify-end gap-1.5 pt-0.5">
+                    <button type="button" onClick={onCancelGuard} className="h-7 rounded-md px-2 text-[12.5px] text-zinc-600 hover:bg-zinc-200/60 hover:text-zinc-900">{L('再想想', 'Not yet')}</button>
+                    <button
+                      type="button"
+                      data-testid="ws-force-close"
+                      disabled={hub.close.isPending}
+                      onClick={onForceClose}
+                      className="h-7 rounded-lg bg-accent px-3 text-[12.5px] font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-45"
+                    >
+                      {unmerged ? L('仍然完结', 'Close anyway') : L('确认完结', 'Confirm close')}
+                    </button>
+                  </div>
                 </div>
               )}
               <div className="-mx-2 mt-1 flex flex-wrap gap-1">

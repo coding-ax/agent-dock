@@ -1,13 +1,17 @@
+import { useEffect } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import type {
   StewardApplyProposalInput,
   StewardConfigPatch,
   StewardProposalByFilterInput,
   StewardTriggerMode,
+  WorkstreamCloseInput,
   WorkstreamReworkInput,
   WorkstreamsSnapshot
 } from '@agent-dock/agent-dock-shared';
 import { api } from '../api';
+import { useHubStore } from './hub-store';
+import { resolveWorkspaceDefaultView } from './ia-model';
 
 export const workstreamsQueryKey = ['copilot-hub', 'workstreams'] as const;
 
@@ -26,11 +30,25 @@ export function useWorkstreams(options: { enabled?: boolean } = {}) {
     refetchOnWindowFocus: true,
     refetchInterval: current => (current.state.data?.steward.syncing ? 1_200 : 12_000)
   });
+
+  // 管家已开或已有历史事项且用户未显式固定视图时，自动落入「事项总览」；未开管家且无事项时停在「实时看板」零空屏。
+  const stewardEnabled = query.data?.steward.enabled;
+  const workstreamCount = query.data?.workstreams.length;
+  useEffect(() => {
+    if (stewardEnabled === undefined || workstreamCount === undefined) return;
+    const store = useHubStore.getState();
+    if (store.boardViewExplicit) return;
+    store.applyAutoBoardView(resolveWorkspaceDefaultView({ stewardEnabled, workstreamCount }));
+  }, [stewardEnabled, workstreamCount]);
+
   const write = (snapshot: WorkstreamsSnapshot) => {
     qc.setQueryData(workstreamsQueryKey, snapshot);
-    // 双向实时同步：任何管家提案创建/确认/忽略、事项手工完结或撤销操作，立刻刷新全部决策收件箱视图。
+    // 双向实时同步：任何管家提案创建/确认/忽略、事项手工完结（含联动验收便签）或打回返工，立刻刷新收件箱、便签与看板。
     void qc.invalidateQueries({ queryKey: ['decision-inbox'] });
     void qc.invalidateQueries({ queryKey: ['sessions'] });
+    void qc.invalidateQueries({ queryKey: ['assistant-state'] });
+    void qc.invalidateQueries({ queryKey: ['boards'] });
+    void qc.invalidateQueries({ queryKey: ['board'] });
     if (snapshot.steward.sessionId) {
       void qc.invalidateQueries({ queryKey: ['events', snapshot.steward.sessionId] });
       void qc.invalidateQueries({ queryKey: ['tasks', snapshot.steward.sessionId] });
@@ -100,7 +118,11 @@ export function useWorkstreams(options: { enabled?: boolean } = {}) {
     onError
   });
   const close = useMutation({
-    mutationFn: ({ id, force }: { id: string; force?: boolean }) => api.closeWorkstream(id, force),
+    mutationFn: ({ id, force, closeLinkedTasks }: { id: string } & WorkstreamCloseInput) =>
+      api.closeWorkstream(id, {
+        ...(force !== undefined ? { force } : {}),
+        ...(closeLinkedTasks !== undefined ? { closeLinkedTasks } : {})
+      }),
     onSuccess: write,
     onError
   });

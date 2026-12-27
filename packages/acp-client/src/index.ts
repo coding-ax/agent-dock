@@ -10,10 +10,12 @@ import {
   DEFAULT_AGENT_MODEL_TIMEOUT_SECONDS,
   DEFAULT_AGENT_MODEL_TIMEOUT_XHIGH_EFFORT_SECONDS,
   DEFAULT_AGENT_TOOL_TIMEOUT_SECONDS,
+  extractWireModelFromConfigOptions,
   formatModelDisplayId,
   isAgentStreamErrorText,
   readEnvNumber,
   resolveAdvertisedModelValue,
+  resolveEffectiveModelFromConfigOptions,
   sanitizeAgentTitle,
   type AgentConfig,
   type EventType,
@@ -1253,6 +1255,7 @@ export class AcpxAdapter {
   private riskPolicy?: ToolRiskPolicy;
   private permissionMode: PermissionMode;
   private cachedConfigOptions?: Array<Record<string, any>>;
+  private detectedModelId?: string;
   private steeringSupported?: boolean;
   private readonly controlTimeoutMs: number;
   private startedConfigFingerprint?: string;
@@ -1387,6 +1390,9 @@ export class AcpxAdapter {
       return { syncedReasoning: false, syncedFastMode: false };
     }
     const acpxState: Record<string, any> = { ...(record.acpx ?? {}) };
+    if (typeof acpxState.current_model_id === 'string' && acpxState.current_model_id.trim()) {
+      this.detectedModelId = acpxState.current_model_id.trim();
+    }
     let changed = false;
 
     const desiredSessionOptions = buildAcpxSessionOptions(this.agent);
@@ -1527,13 +1533,21 @@ export class AcpxAdapter {
     const status = await this.withControlTimeout('getStatus', signal => Promise.resolve(this.runtime.getStatus!({ handle, signal })));
     const options = Array.isArray(status?.details?.configOptions) ? status.details.configOptions as Array<Record<string, any>> : [];
     if (options.length) this.cachedConfigOptions = options;
+    const statusDetails = status?.details as Record<string, any> | undefined;
+    const statusModelId = extractWireModelFromConfigOptions(options)
+      ?? (typeof statusDetails?.currentModelId === 'string' && statusDetails.currentModelId.trim() ? statusDetails.currentModelId.trim() : undefined)
+      ?? (typeof statusDetails?.models?.currentModelId === 'string' && statusDetails.models.currentModelId.trim() ? statusDetails.models.currentModelId.trim() : undefined)
+      ?? (typeof statusDetails?.model === 'string' && statusDetails.model.trim() ? statusDetails.model.trim() : undefined);
+    if (statusModelId) this.detectedModelId = statusModelId;
     return options;
   }
   getConfigOptions(): Array<Record<string, any>> | undefined {
     return this.cachedConfigOptions;
   }
   getCurrentModel(): string | undefined {
-    return this.agent.model;
+    return this.agent.model
+      || extractWireModelFromConfigOptions(this.cachedConfigOptions)
+      || this.detectedModelId;
   }
   getCurrentReasoningEffort(): string | undefined {
     return this.agent.reasoningEffort;
@@ -2167,10 +2181,28 @@ export class AcpxAdapter {
       ? Math.round((afterCost - prevCostUsd) * 1_000_000) / 1_000_000
       : undefined;
 
+    const recordAcpx = record?.acpx as {
+      current_model_id?: unknown;
+      config_options?: Array<Record<string, unknown>>;
+    } | undefined;
+    const recordModelId = typeof recordAcpx?.current_model_id === 'string' && recordAcpx.current_model_id.trim()
+      ? recordAcpx.current_model_id.trim()
+      : undefined;
+    if (recordModelId) this.detectedModelId = recordModelId;
+    if (Array.isArray(recordAcpx?.config_options) && recordAcpx.config_options.length > 0) {
+      this.cachedConfigOptions = recordAcpx.config_options;
+    }
+    const effectiveModel = resolveEffectiveModelFromConfigOptions(
+      recordAcpx?.config_options ?? this.cachedConfigOptions,
+      recordModelId ?? this.agent.model ?? this.detectedModelId,
+      this.agent.id
+    );
+
     this.options.onEvent({
       type: 'turn_usage',
       data: {
         requestId: newKeys[newKeys.length - 1] ?? fallbackRequestId,
+        ...(effectiveModel ? { model: effectiveModel } : {}),
         inputTokens,
         outputTokens,
         cacheReadTokens,
