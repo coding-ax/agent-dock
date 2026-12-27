@@ -78,6 +78,10 @@ export function useTimelineAutoScroll(scopeKey: string | undefined, contentVersi
   const navPausedAtRef = useRef<number | null>(null);
   // 是否有待处理的帧末决策（RO 与 scroll 都汇聚到这里，去重、延后到帧末执行一次）。
   const pendingFrameRef = useRef<number | null>(null);
+  // 待执行的 stickToBottomNextFrame rAF 句柄与递增代数：
+  // pauseFollowing / 卸载 / 重新排队时立即取消并推进代数，防止已入队或同步回调的旧强制贴底帧覆盖用户暂停/跳转。
+  const stickFrameRef = useRef<number | null>(null);
+  const stickGenRef = useRef(0);
 
   const updateFollowing = useMemoizedFn((next: boolean) => {
     if (followingRef.current === next) return;
@@ -85,13 +89,34 @@ export function useTimelineAutoScroll(scopeKey: string | undefined, contentVersi
     setIsFollowing(next);
   });
 
+  const cancelPendingStick = useMemoizedFn(() => {
+    stickGenRef.current += 1;
+    if (stickFrameRef.current !== null) {
+      cancelAnimationFrame(stickFrameRef.current);
+      stickFrameRef.current = null;
+    }
+  });
+
   // 内容高度要等这一帧绘制完才是最终值，所以贴底统一放到 rAF 里做。
   const stickToBottomNextFrame = useMemoizedFn((force: boolean) => {
+    cancelPendingStick();
+    const gen = stickGenRef.current;
+    let ran = false;
     const frame = requestAnimationFrame(() => {
+      ran = true;
+      if (stickFrameRef.current === frame) stickFrameRef.current = null;
+      if (stickGenRef.current !== gen) return;
       const container = containerRef.current;
       if (container && (force || followingRef.current)) container.scrollTop = container.scrollHeight;
     });
-    return () => cancelAnimationFrame(frame);
+    if (!ran) stickFrameRef.current = frame;
+    return () => {
+      if (stickFrameRef.current === frame) {
+        cancelPendingStick();
+      } else {
+        cancelAnimationFrame(frame);
+      }
+    };
   });
 
   // 切换会话：无条件回到底部，并重置跟随状态。
@@ -162,8 +187,12 @@ export function useTimelineAutoScroll(scopeKey: string | undefined, contentVersi
   });
   // 卸载/换帧时清理。
   useEffect(() => () => {
-    if (pendingFrameRef.current !== null) cancelAnimationFrame(pendingFrameRef.current);
-  }, [flush]);
+    cancelPendingStick();
+    if (pendingFrameRef.current !== null) {
+      cancelAnimationFrame(pendingFrameRef.current);
+      pendingFrameRef.current = null;
+    }
+  }, [cancelPendingStick]);
 
   // 观察高度变化：内容区（折叠/展开/新内容）和滚动容器自身（输入框长高、软键盘弹出导致
   // 可用高度变化）都要看。
@@ -254,6 +283,7 @@ export function useTimelineAutoScroll(scopeKey: string | undefined, contentVersi
   // 传 lockUntilUserScroll 时，即使落点距底部 <= 32px 也不会被自动跟随拉回，
   // 直到用户主动滚动回底部或点击「回到最新消息」才恢复。
   const pauseFollowing = useMemoizedFn((options?: { lockUntilUserScroll?: boolean }) => {
+    cancelPendingStick();
     if (options?.lockUntilUserScroll) {
       navPausedAtRef.current = performance.now();
       lastUserInputAtRef.current = 0;
