@@ -1010,8 +1010,31 @@ async function runDaemon(sessionDir) {
         const finalUsage = extractUsageFromRecord(result?._meta?.usage) ?? turn.usage;
         if (finalUsage) {
           const durationMs = Math.max(1, finishedAtMs - turn.startedAtMs);
+          const modelOpt = Array.isArray(state.configOptions)
+            ? state.configOptions.find(opt => opt && typeof opt === 'object' && (opt.id === 'model' || opt.category === 'model'))
+            : null;
+          let resolvedModel = (typeof modelOpt?.currentValue === 'string' && modelOpt.currentValue.trim())
+            || (typeof state.models?.currentModelId === 'string' && state.models.currentModelId.trim())
+            || (typeof state.currentModel === 'string' && state.currentModel.trim())
+            || null;
+          if (resolvedModel && /^(?:opus|sonnet|haiku|default)$/i.test(resolvedModel) && Array.isArray(modelOpt?.options)) {
+            const flatOpts = [];
+            for (const entry of modelOpt.options) {
+              if (entry && Array.isArray(entry.options)) flatOpts.push(...entry.options);
+              else if (entry) flatOpts.push(entry);
+            }
+            const matched = flatOpts.find(item => typeof item?.value === 'string' && item.value.toLowerCase() === resolvedModel.toLowerCase());
+            if (typeof matched?.name === 'string') {
+              const stripped = matched.name.replace(/\s*\((?:opus|sonnet|haiku|default|recommended)\)\s*$/ig, '').trim();
+              if (stripped && !/^(?:default|recommended|opus|sonnet|haiku|auto)$/i.test(stripped)) {
+                resolvedModel = stripped;
+              }
+            }
+          }
+          if (resolvedModel && resolvedModel.toLowerCase() === 'default') resolvedModel = null;
           appendEvent('turn_usage', {
             requestId: turnId,
+            ...(resolvedModel ? { model: resolvedModel } : {}),
             ...finalUsage,
             ...(turn.costUsd !== null ? { costUsd: turn.costUsd } : {}),
             durationMs,

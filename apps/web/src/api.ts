@@ -1965,6 +1965,81 @@ export interface UsageTotals {
   totalDurationMs: number;
   avgTps: number | null;
   lastTps?: number | null;
+  ttftP50Ms?: number | null;
+  ttftP90Ms?: number | null;
+  avgDurationMs?: number | null;
+}
+
+export type UsageGranularity = 'hour' | 'day' | 'week' | 'month';
+export type UsageGranularityParam = 'auto' | UsageGranularity;
+export type UsageDimension = 'model' | 'agent' | 'project';
+
+export interface UsageLatency {
+  ttftP50Ms: number | null;
+  ttftP90Ms: number | null;
+  avgDurationMs: number | null;
+}
+
+export interface UsageSliceBase {
+  key: string;
+  label: string;
+  sublabel?: string;
+  kind: 'item' | 'other' | 'unrecorded';
+}
+
+export interface UsageCompositionSlice extends UsageSliceBase {
+  totalTokens: number;
+  turnCount: number;
+  costUsd: number;
+  share: number;
+  cacheHitRate?: number | null;
+  avgTps?: number | null;
+  members?: Array<{ key: string; label: string; totalTokens: number; turnCount: number }>;
+  agents?: Array<{ agentId: string; label: string; totalTokens: number }>;
+  rawModels?: string[];
+}
+
+export interface UsageSeries extends UsageSliceBase {
+  values: number[];
+}
+
+export interface UsageEfficiencyRow extends UsageSliceBase {
+  freshInputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  thoughtTokens: number;
+  totalInputTokens: number;
+  cacheHitRate: number | null;
+  avgTps: number | null;
+  turnCount: number;
+  latency: UsageLatency;
+}
+
+export interface UsageInsights {
+  range: { from?: string; to?: string; granularity: UsageGranularity; buckets: string[] };
+  kpis: {
+    current: UsageTotals & UsageLatency;
+    previous: (UsageTotals & UsageLatency) | null;
+    spark: number[];
+  };
+  composition: Record<UsageDimension, UsageCompositionSlice[]>;
+  series: {
+    byModel: UsageSeries[];
+    byAgent: UsageSeries[];
+    byTokenType: {
+      freshInput: number[];
+      cacheRead: number[];
+      cacheWrite: number[];
+      output: number[];
+      thought: number[];
+    };
+    cacheHitRate: Array<number | null>;
+    turns: number[];
+  };
+  efficiency: UsageEfficiencyRow[];
+  activity: { turns: number[][]; tokens: number[][] } | null;
+  coverage: { totalTurns: number; withModel: number; withCost: number; withTiming: number };
 }
 
 export interface UsageDailyPoint {
@@ -1991,6 +2066,24 @@ export interface UsageSummary {
 
 export type UsageBreakdownGroup = 'project' | 'agent' | 'session' | 'model';
 
+export interface UsageBreakdownModelMixItem {
+  key: string;
+  label?: string;
+  totalTokens: number;
+  kind?: 'item' | 'other' | 'unrecorded';
+}
+
+export interface UsageBreakdownChild {
+  key: string;
+  label: string;
+  route?: string;
+  agentId: string;
+  agentLabel: string;
+  rawModel?: string | null;
+  variant?: string;
+  totals: UsageTotals;
+}
+
 export interface UsageBreakdownItem {
   key: string;
   label: string;
@@ -1999,6 +2092,13 @@ export interface UsageBreakdownItem {
   cwd?: string;
   sessionId?: string;
   model?: string;
+  modelKey?: string;
+  rawModels?: string[];
+  routes?: string[];
+  unrecorded?: boolean;
+  agents?: Array<{ agentId: string; label: string; totalTokens: number }>;
+  children?: UsageBreakdownChild[];
+  modelMix?: UsageBreakdownModelMixItem[];
   lastActiveAt?: string;
   totals: UsageTotals;
 }
@@ -2035,6 +2135,7 @@ export interface SessionUsageDetail {
   agentId?: string;
   cwd?: string;
   model?: string | null;
+  effectiveModel?: string | null;
   totals: UsageTotals;
   turns: SessionUsageTurn[];
 }
@@ -2046,6 +2147,9 @@ export interface UsageQueryParams {
   project?: string;
   sessionId?: string;
   model?: string;
+  modelKey?: string;
+  granularity?: UsageGranularityParam;
+  top?: number;
   limit?: number;
 }
 
@@ -2057,6 +2161,9 @@ const buildUsageQuery = (params?: UsageQueryParams, extra?: Record<string, strin
   if (params?.project) qs.set('project', params.project);
   if (params?.sessionId) qs.set('sessionId', params.sessionId);
   if (params?.model) qs.set('model', params.model);
+  if (params?.modelKey) qs.set('modelKey', params.modelKey);
+  if (params?.granularity) qs.set('granularity', params.granularity);
+  if (params?.top) qs.set('top', String(params.top));
   if (params?.limit) qs.set('limit', String(params.limit));
   if (extra) {
     for (const [k, v] of Object.entries(extra)) {
@@ -2133,6 +2240,7 @@ export const api = {
   antigravityUsage: (refresh = false) => json<AgentUsage>(`/api/antigravity/usage${refresh ? '?refresh=1' : ''}`, undefined, true),
   agentQuota: (params: UsageQuotaParams) => json<AgentUsage>(`/api/usage/quota${buildQuotaQuery(params)}`, undefined, true),
   usageSummary: (params?: UsageQueryParams) => json<UsageSummary>(`/api/usage/summary${buildUsageQuery(params)}`, undefined, true),
+  usageInsights: (params?: UsageQueryParams) => json<UsageInsights>(`/api/usage/insights${buildUsageQuery(params)}`, undefined, true),
   usageBreakdown: (groupBy: UsageBreakdownGroup, params?: UsageQueryParams) => json<UsageBreakdown>(`/api/usage/breakdown${buildUsageQuery(params, { groupBy })}`, undefined, true),
   sessionUsage: (sessionId: string) => json<SessionUsageDetail>(buildSessionApiUrl(sessionId, '/usage'), undefined, true),
   agents: (includeDisabled = false) => json<Agent[]>(`/api/agents${includeDisabled ? '?includeDisabled=1' : ''}`),

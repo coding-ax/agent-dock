@@ -1405,6 +1405,13 @@ export function themeToCssVariables(theme: CustomTheme): Record<string, string> 
   const boardLane = dark ? mixHex(t.bgCanvas, t.bgSurface, 0.25) : mixHex(t.bgSidebar, t.bgSurfaceHover, 0.45);
   const boardLaneHover = dark ? mixHex(t.bgSurface, t.bgSurfaceHover, 0.6) : mixHex(t.bgSurfaceHover, t.borderSubtle, 0.5);
 
+  const chart1 = isAchromatic(t.accent) ? t.textPrimary : t.accent;
+  const chart2 = t.info;
+  const chart3 = t.success;
+  const chart4 = t.warning;
+  const chart5 = mixHex(t.info, t.danger, 0.5);
+  const chart6 = mixHex(t.success, t.info, 0.5);
+
   return {
     // 核心 AgentDock / Tailwind RGB 三元组
     '--bg': hexToRgbTriplet(t.bgCanvas),
@@ -1418,6 +1425,16 @@ export function themeToCssVariables(theme: CustomTheme): Record<string, string> 
     '--accent-soft': hexToRgbTriplet(t.accentSoft),
     '--accent-fg': hexToRgbTriplet(t.accentForeground),
     '--link': hexToRgbTriplet(linkColor),
+
+    // 图表系列色（20 套主题 + 亮暗双模自动派生）
+    '--chart-1': hexToRgbTriplet(chart1),
+    '--chart-2': hexToRgbTriplet(chart2),
+    '--chart-3': hexToRgbTriplet(chart3),
+    '--chart-4': hexToRgbTriplet(chart4),
+    '--chart-5': hexToRgbTriplet(chart5),
+    '--chart-6': hexToRgbTriplet(chart6),
+    '--chart-other': hexToRgbTriplet(zinc400),
+    '--chart-unrecorded': hexToRgbTriplet(zinc300),
 
     // zinc 11 阶单调中性色
     '--zinc-50': hexToRgbTriplet(zinc50),

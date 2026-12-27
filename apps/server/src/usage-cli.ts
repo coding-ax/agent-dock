@@ -129,7 +129,8 @@ export async function runUsageBreakdown(options: UsageBreakdownCliOptions = {}):
   if (!data.items.length) return '当前筛选范围内没有真实消耗记录。\n';
   const lines = data.items.map((item, idx) => {
     const t = item.totals;
-    return `${idx + 1}. ${item.label}${item.sublabel && item.sublabel !== item.label ? ` (${item.sublabel})` : ''}\n   ${fmtTokens(t.totalTokens)} tok（输入 ${fmtTokens(t.inputTokens)} · 缓存 ${fmtTokens(t.cacheReadTokens)}${fmtCacheHitSuffix(t)} · 输出 ${fmtTokens(t.outputTokens)}）· ${fmtTps(t.avgTps)} · ${t.turnCount} 轮${t.costUsd > 0 ? ` · ${fmtCost(t.costUsd)}` : ''}`;
+    const displayLabel = item.unrecorded ? '未记录模型' : item.label;
+    return `${idx + 1}. ${displayLabel}${item.sublabel && item.sublabel !== displayLabel ? ` (${item.sublabel})` : ''}\n   ${fmtTokens(t.totalTokens)} tok（输入 ${fmtTokens(t.inputTokens)} · 缓存 ${fmtTokens(t.cacheReadTokens)}${fmtCacheHitSuffix(t)} · 输出 ${fmtTokens(t.outputTokens)}）· ${fmtTps(t.avgTps)} · ${t.turnCount} 轮${t.costUsd > 0 ? ` · ${fmtCost(t.costUsd)}` : ''}`;
   });
   return `${lines.join('\n')}\n`;
 }

@@ -687,20 +687,35 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   });
 
   const usageBackfiller = createUsageBackfiller(runtime);
-  const parseUsageFilter = (query: { from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string }) => ({
+  const parseUsageFilter = (query: { from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string; modelKey?: string }) => ({
     ...(query.from?.trim() ? { from: query.from.trim() } : {}),
     ...(query.to?.trim() ? { to: query.to.trim() } : {}),
     ...(query.agentId?.trim() ? { agentId: query.agentId.trim() } : {}),
     ...(query.project?.trim() ? { project: query.project.trim() } : {}),
     ...(query.sessionId?.trim() ? { sessionId: query.sessionId.trim() } : {}),
-    ...(query.model?.trim() ? { model: query.model.trim() } : {})
+    ...(query.model?.trim() ? { model: query.model.trim() } : {}),
+    ...(query.modelKey?.trim() ? { modelKey: query.modelKey.trim() } : {})
   });
-  // 多维消耗看板汇总与分组接口（全库维度，仅 master token 可访问）。
-  app.get<{ Querystring: { from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string } }>('/api/usage/summary', async request => {
+  // 多维消耗看板汇总、洞察与分组接口（全库维度，仅 master token 可访问）。
+  app.get<{ Querystring: { from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string; modelKey?: string } }>('/api/usage/summary', async request => {
     await usageBackfiller.sync();
     return runtime.getUsageSummary(parseUsageFilter(request.query));
   });
-  app.get<{ Querystring: { groupBy?: string; from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string; limit?: string } }>('/api/usage/breakdown', async request => {
+  app.get<{ Querystring: { from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string; modelKey?: string; granularity?: string; top?: string } }>('/api/usage/insights', async request => {
+    const rawGranularity = request.query.granularity?.trim();
+    if (rawGranularity && !['auto', 'hour', 'day', 'week', 'month'].includes(rawGranularity)) {
+      throw new RuntimeError('INVALID_GRANULARITY', 'granularity 必须是 auto、hour、day、week 或 month', 400);
+    }
+    const rawTop = request.query.top ? Number(request.query.top) : undefined;
+    const top = rawTop !== undefined && Number.isFinite(rawTop) && rawTop > 0 ? Math.min(20, Math.round(rawTop)) : 5;
+    await usageBackfiller.sync();
+    return runtime.getUsageInsights({
+      ...parseUsageFilter(request.query),
+      ...(rawGranularity ? { granularity: rawGranularity as 'auto' | 'hour' | 'day' | 'week' | 'month' } : {}),
+      top
+    });
+  });
+  app.get<{ Querystring: { groupBy?: string; from?: string; to?: string; agentId?: string; project?: string; sessionId?: string; model?: string; modelKey?: string; limit?: string } }>('/api/usage/breakdown', async request => {
     const rawGroup = (request.query.groupBy?.trim() || 'project') as 'project' | 'agent' | 'session' | 'model';
     if (!['project', 'agent', 'session', 'model'].includes(rawGroup)) {
       throw new RuntimeError('INVALID_GROUP_BY', 'groupBy 必须是 project、agent、session 或 model', 400);
