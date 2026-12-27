@@ -700,7 +700,7 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
   {
     id: 'agent-engine-scope',
     kind: 'field',
-    titleBi: ['Agent 执行引擎继承与局部覆写（ACPX / Herdr）', 'Agent Execution Engine Inheritance & Override'],
+    titleBi: ['Agent 运行引擎继承与局部覆写', 'Agent Execution Engine Inheritance & Override'],
     descriptionBi: ['查看当前 Agent 是沿用全局默认引擎还是单独覆写，一键跳往引擎设置或恢复沿用全局', 'Check whether this Agent inherits the global execution engine or overrides it, and reset in one click'],
     breadcrumbBi: ['AI 助手 › 执行引擎继承', 'Agents › Execution Engine'],
     category: 'agents',

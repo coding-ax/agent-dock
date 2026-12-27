@@ -1,4 +1,4 @@
-import { AlertTriangle, ArrowUpCircle, AtSign, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, MessageCircleQuestion, MessageSquare, Plug, Search, ShieldCheck, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, AtSign, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, Loader2, MessageCircleQuestion, MessageSquare, Plug, Search, ShieldCheck, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
 import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import {
@@ -176,7 +176,7 @@ const ToolCard = memo(function ToolCard({ event, ongoing = true }: { event: Time
         {presentation.detail && presentation.detail !== presentation.label && <span title={presentation.detail} className="ml-1.5 font-mono text-caption text-zinc-500">{presentation.detail}</span>}
       </span>
       <span className={`flex shrink-0 items-center gap-1.5 whitespace-nowrap text-micro tabular-nums ${failed ? 'text-danger' : 'text-zinc-400'}`}>
-        {running && <span aria-hidden="true" className="ui-status-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-info"/>}
+        {running && <Loader2 size={12} aria-hidden="true" className="animate-spin shrink-0 text-info"/>}
         {unresolved && <span data-tool-unresolved="" className="text-warning">{L("状态未回传", "No final status")}</span>}
         {failed && <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-danger"/>}
         {failed && <span>{L("失败", "Failed")}</span>}

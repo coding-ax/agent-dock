@@ -135,7 +135,7 @@ export const BoardCardSurface = memo(function BoardCardSurface({
           <div className="relative mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center">
             <span className={!isOverlay && handlers && selected ? 'opacity-0' : !isOverlay && handlers ? 'transition-opacity group-hover/card:opacity-0' : ''}>
               {item.entityKind === 'note' ? (
-                <span className="grid h-4 w-4 place-items-center rounded bg-zinc-100 text-zinc-500">
+                <span title={L("备忘卡", "Memo")} className="grid h-4 w-4 place-items-center rounded bg-zinc-100 text-zinc-500">
                   <FileText size={11}/>
                 </span>
               ) : (

@@ -836,7 +836,7 @@ export function LarkWatchDialog({
                   <div data-testid="lark-watch-quiet-group-note" className="rounded-lg border border-zinc-200/80 bg-white px-3 py-2 text-[11.5px] leading-relaxed text-zinc-600">
                     <strong className="font-semibold text-zinc-800">{L('安静群不回退策略：', 'Quiet-Group No-Fallback Policy: ')}</strong>
                     {L(
-                      '条数与时间窗同时生效、取更紧上限。当群内最近窗口不足设定条数甚至为 0 条时，系统按实际条数带入（0 条即只带触发消息），不回退去捞更老的历史消息。若触发消息引用了某条原消息，该原消息不受时间窗裁切，时间窗仅裁剪周围群历史。',
+                      '条数与时间窗同时生效、取更紧上限。当群内最近窗口不足设定条数甚至为 0 条时，系统按实际条数带入（0 条即只带触发消息），绝不回退去捞更老的历史消息。若触发消息引用了某条原消息，该原消息不受时间窗裁切，时间窗仅裁剪周围群历史。',
                       'Both caps apply together (tighter wins). When fewer or 0 messages exist in the window, the engine never falls back to older stale messages. If the trigger message explicitly quotes a parent message (parentId), that quoted parent is exempt from the time window.'
                     )}
                   </div>
