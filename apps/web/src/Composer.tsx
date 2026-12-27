@@ -1787,6 +1787,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                 }}
                 className="flex min-h-[52px] w-full items-center gap-3 py-2 text-left active:bg-zinc-100"
               >
+                <ModelVendorLogo modelId={item.id} modelName={item.name} agentHint={activeAgentId} size={16} className="shrink-0 text-zinc-600"/>
                 <span className="min-w-0 flex-1">
                   <span className="block truncate text-title font-medium text-zinc-900">{item.name || displayId}</span>
                   {item.name && item.name !== displayId && <span className="block truncate font-mono text-[12px] text-zinc-500">{displayId}</span>}
@@ -1887,6 +1888,115 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
     )
   }), [L, draft, superagentOptions, effectiveOrchestratorMode, switchingOrchestrator, onOrchestratorModeChange]);
 
+  const buildPhoneCascadeSheetFrame = useCallback((asPush: boolean, initialStep: 'agent' | 'model' | 'reasoning' = 'model') => ({
+    id: 'phone-composer-cascade',
+    title: showAgentControl
+      ? L('选择 Agent 与模型', 'Agent & Model')
+      : cascadeLayout.hasReasoningLevel
+        ? L('模型与思考深度', 'Model & Reasoning')
+        : L('选择模型', 'Select Model'),
+    detent: 'full' as const,
+    testId: 'mobile-cascade-model-sheet',
+    content: (
+      <div className="-mx-4 -my-2 flex min-h-0 flex-1 flex-col">
+        <ComposerModelCascadePicker
+          showAgentColumn={showAgentControl}
+          agents={agents ?? []}
+          activeAgentId={activeAgentId}
+          switchingAgent={switchingAgent}
+          pendingAgentId={pendingAgentId}
+          onAgentChange={onAgentChange}
+          models={models}
+          modelQuery={modelQuery}
+          onModelQueryChange={setModelQuery}
+          activeModelId={activeModelId}
+          switchingModel={switchingModel}
+          pendingModel={pendingModel}
+          refreshingModels={refreshingModels}
+          allowCustomModel={allowCustomModel}
+          effectiveEngine={effectiveEngine}
+          modelReadiness={modelReadiness}
+          onModelChange={onModelChange}
+          onSaveExtraModel={onSaveExtraModel}
+          savingExtraModel={savingExtraModel}
+          onRefreshModels={onRefreshModels}
+          reasoningEfforts={reasoningEfforts}
+          activeReasoningId={activeReasoningId}
+          switchingReasoningEffort={switchingReasoningEffort}
+          pendingReasoningEffort={pendingReasoningEffort}
+          reasoningCatalogLoading={reasoningCatalogLoading}
+          liveReasoningSwitchDisabled={liveReasoningSwitchDisabled}
+          onReasoningEffortChange={onReasoningEffortChange}
+          onClose={() => {
+            if (asPush) useMobileSheetStore.getState().popSheet();
+            else useMobileSheetStore.getState().closeSheet();
+          }}
+          autoFocusSearch={false}
+          mobileSheet={true}
+          initialStep={initialStep}
+        />
+      </div>
+    )
+  }), [
+    L, showAgentControl, cascadeLayout.hasReasoningLevel, agents, activeAgentId, switchingAgent, pendingAgentId, onAgentChange,
+    models, modelQuery, activeModelId, switchingModel, pendingModel, refreshingModels, allowCustomModel, effectiveEngine, modelReadiness,
+    onModelChange, onSaveExtraModel, savingExtraModel, onRefreshModels, reasoningEfforts, activeReasoningId, switchingReasoningEffort,
+    pendingReasoningEffort, reasoningCatalogLoading, liveReasoningSwitchDisabled, onReasoningEffortChange
+  ]);
+
+  const buildPhoneEngineSheetFrame = useCallback((asPush: boolean) => ({
+    id: 'phone-composer-engine',
+    title: L('选择运行方式', 'Run Mode'),
+    subtitle: L('创建会话后固定', 'Fixed on creation'),
+    detent: 'half' as const,
+    testId: 'mobile-engine-sheet',
+    content: (
+      <div className="divide-y divide-zinc-200/70">
+        <button
+          type="button"
+          data-testid="mobile-engine-option-acpx"
+          onClick={() => {
+            onEngineChange?.('acpx');
+            if (asPush) useMobileSheetStore.getState().popSheet();
+            else useMobileSheetStore.getState().closeSheet();
+          }}
+          className="flex min-h-[60px] w-full items-start gap-3 py-3 text-left active:bg-zinc-100"
+        >
+          <Cpu size={18} className="mt-0.5 shrink-0 text-zinc-500"/>
+          <span className="min-w-0 flex-1">
+            <span className="block text-[15px] font-medium text-zinc-900">{L('结构化模式', 'Structured Mode')}</span>
+            <span className="mt-0.5 block text-caption text-zinc-500">{L('结构化工具卡、思考流与运行中随时切换模型。', 'Structured tool cards, thinking stream & live model switch.')}</span>
+          </span>
+          {effectiveEngine === 'acpx' && <Check size={18} className="mt-0.5 shrink-0 text-accent"/>}
+        </button>
+        <button
+          type="button"
+          data-testid="mobile-engine-option-herder"
+          onClick={() => {
+            onEngineChange?.('herder');
+            if (asPush) useMobileSheetStore.getState().popSheet();
+            else useMobileSheetStore.getState().closeSheet();
+          }}
+          className="flex min-h-[60px] w-full items-start gap-3 py-3 text-left active:bg-zinc-100"
+        >
+          <TerminalIcon size={18} className="mt-0.5 shrink-0 text-zinc-500"/>
+          <span className="min-w-0 flex-1">
+            <span className="flex flex-wrap items-center gap-1.5 text-[15px] font-medium text-zinc-900">
+              <span>{L('终端模式', 'Terminal Mode')}</span>
+              {!herderAvailable && (
+                <span className="rounded-md bg-zinc-100 px-1.5 py-px text-micro text-warning">
+                  {L('未安装', 'Not installed')}
+                </span>
+              )}
+            </span>
+            <span className="mt-0.5 block text-caption text-zinc-500">{L('直接驱动本地 CLI 工具，支持实时终端完整交互。', 'Runs local CLI tools directly with live terminal interaction.')}</span>
+          </span>
+          {effectiveEngine === 'herder' && <Check size={18} className="mt-0.5 shrink-0 text-accent"/>}
+        </button>
+      </div>
+    )
+  }), [L, effectiveEngine, herderAvailable, onEngineChange]);
+
   // 移动端单例 Sheet 打开期间，若异步模型目录/Agent 列表刷新到达则就地更新顶层 Sheet 内容，避免一直停在加载态。
   useEffect(() => {
     if (!isPhoneShell) return;
@@ -1894,7 +2004,9 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
     const top = sheetState.stack.at(-1);
     if (!top) return;
     const asPush = sheetState.stack.length > 1;
-    if (top.id === 'phone-composer-agent') {
+    if (top.id === 'phone-composer-cascade') {
+      sheetState.updateTopSheet(buildPhoneCascadeSheetFrame(asPush));
+    } else if (top.id === 'phone-composer-agent') {
       sheetState.updateTopSheet(buildPhoneAgentSheetFrame());
     } else if (top.id === 'phone-composer-models') {
       sheetState.updateTopSheet(buildPhoneModelSheetFrame(asPush));
@@ -1902,14 +2014,31 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
       sheetState.updateTopSheet(buildPhoneReasoningSheetFrame(asPush));
     } else if (top.id === 'phone-composer-superagent') {
       sheetState.updateTopSheet(buildPhoneSuperagentSheetFrame(asPush));
+    } else if (top.id === 'phone-composer-engine') {
+      sheetState.updateTopSheet(buildPhoneEngineSheetFrame(asPush));
     }
-  }, [isPhoneShell, buildPhoneAgentSheetFrame, buildPhoneModelSheetFrame, buildPhoneReasoningSheetFrame, buildPhoneSuperagentSheetFrame]);
+  }, [isPhoneShell, buildPhoneCascadeSheetFrame, buildPhoneAgentSheetFrame, buildPhoneModelSheetFrame, buildPhoneReasoningSheetFrame, buildPhoneSuperagentSheetFrame, buildPhoneEngineSheetFrame]);
 
   // Phone Shell dedicated 3-segment minimal composer: `[+] [Input] [↑]`, focus-only chip strip,
   // and singleton SheetHost Add Tray with in-sheet Agent / Model / Reasoning / Plugins drill-down (zero nested sheets!).
   if (isPhoneShell) {
     const phoneEditorMode: ComposerEditorMode = editorModeOverride ?? 'plain';
     const showPhoneChips = Boolean(alwaysShowPhoneChips || phoneFocused || phoneKeyboardOpen);
+
+    const openPhoneCascadePicker = (asPush = false, initialStep: 'agent' | 'model' | 'reasoning' = 'model') => {
+      dismissEditorKeyboard();
+      setModelQuery('');
+      const frame = buildPhoneCascadeSheetFrame(asPush, initialStep);
+      if (asPush) useMobileSheetStore.getState().pushSheet(frame);
+      else useMobileSheetStore.getState().openSheet(frame);
+    };
+
+    const openPhoneEnginePicker = (asPush = false) => {
+      dismissEditorKeyboard();
+      const frame = buildPhoneEngineSheetFrame(asPush);
+      if (asPush) useMobileSheetStore.getState().pushSheet(frame);
+      else useMobileSheetStore.getState().openSheet(frame);
+    };
 
     const openPhoneAgentPicker = (asPush = false) => {
       dismissEditorKeyboard();
@@ -2287,12 +2416,91 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
               </div>
             )}
 
+            {/* Monochrome mobile Composer Header — 1:1 parity with Desktop (Plugins, SuperAgent, Engine) */}
+            {showComposerHeader && (
+              <div
+                data-testid="phone-composer-header"
+                className="flex h-8 min-w-0 items-center justify-between gap-1.5 border-b border-zinc-200/60 px-2.5 text-caption text-zinc-500"
+              >
+                <div className="flex min-w-0 items-center gap-1 overflow-hidden">
+                  {showTopLeftPlugins && (
+                    <button
+                      type="button"
+                      data-testid="phone-header-plugins"
+                      disabled={sending}
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={() => openPhonePluginsPicker(false)}
+                      className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-1.5 text-caption text-zinc-500 active:bg-zinc-100 disabled:opacity-45"
+                    >
+                      <Puzzle size={12} strokeWidth={1.75} className="shrink-0"/>
+                      <span>{L('插件', 'Plugins')}</span>
+                      {enabledPluginCount > 0 && (
+                        <span className="tabular-nums text-zinc-400">{enabledPluginCount}</span>
+                      )}
+                      {overriddenPluginCount > 0 && (
+                        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent"/>
+                      )}
+                    </button>
+                  )}
+                  {showTopRightSuperagent && onOrchestratorModeChange && (
+                    <button
+                      type="button"
+                      data-testid="phone-header-superagent"
+                      data-orchestrator-mode={effectiveOrchestratorMode}
+                      disabled={draftSubmitting || switchingOrchestrator}
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={() => openPhoneSuperagentPicker(false)}
+                      className={`ui-press inline-flex h-6 min-w-0 shrink items-center gap-1 rounded-lg px-1.5 text-caption active:bg-zinc-100 disabled:opacity-45 ${
+                        superagentActive ? 'text-zinc-800' : 'text-zinc-500'
+                      }`}
+                    >
+                      <Zap size={12} strokeWidth={1.75} className={`shrink-0 ${superagentActive ? 'text-accent' : ''}`}/>
+                      <span className="truncate">SuperAgent</span>
+                      {superagentActive && (
+                        <span className="shrink-0 text-micro text-zinc-400">· {superagentStatusShort}</span>
+                      )}
+                    </button>
+                  )}
+                </div>
+                <div className="flex shrink-0 items-center">
+                  {showDraftEngineSelector ? (
+                    <button
+                      type="button"
+                      data-testid="phone-header-engine"
+                      data-engine={effectiveEngine}
+                      disabled={draftSubmitting}
+                      onMouseDown={e => e.preventDefault()}
+                      onClick={() => openPhoneEnginePicker(false)}
+                      className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-1.5 text-caption text-zinc-500 active:bg-zinc-100 disabled:opacity-45"
+                    >
+                      {effectiveEngine === 'herder'
+                        ? <TerminalIcon size={12} strokeWidth={1.75} className="shrink-0"/>
+                        : <Cpu size={12} strokeWidth={1.75} className="shrink-0"/>}
+                      <span>{effectiveEngine === 'herder' ? L('终端', 'Terminal') : L('结构化', 'Structured')}</span>
+                      <ChevronDown size={11} className="shrink-0 text-zinc-400"/>
+                    </button>
+                  ) : showSessionEngineBadge ? (
+                    <span
+                      data-testid="phone-header-engine-badge"
+                      data-engine={effectiveEngine}
+                      className="inline-flex h-6 select-none items-center gap-1 px-1.5 text-caption text-zinc-400"
+                    >
+                      {effectiveEngine === 'herder'
+                        ? <TerminalIcon size={11} strokeWidth={1.75} className="shrink-0"/>
+                        : <Cpu size={11} strokeWidth={1.75} className="shrink-0"/>}
+                      <span>{effectiveEngine === 'herder' ? L('终端', 'Terminal') : L('结构化', 'Structured')}</span>
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            )}
+
             {/* Editor row */}
             <div className="min-w-0 px-2.5 pt-2">
               <ComposerEditor
                 ref={node => { editor.current = node; if (externalEditorRef) externalEditorRef.current = node; }}
                 mode={phoneEditorMode}
-                hasTopBar={false}
+                hasTopBar={showComposerHeader}
                 enterInsertsNewline={true}
                 value={value}
                 ariaLabel={L('消息', 'Message')}
@@ -2307,17 +2515,23 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
               />
             </div>
 
-            {/* Mobile single-row toolbar: [📎] [Model] ... [⚙︎•] [↑] */}
-            <div className="flex items-center gap-1 px-1.5 pb-1.5 pt-0.5">
+            {aiUndo?.canUndo && (
+              <div className="mx-2.5 mb-1 flex items-center justify-end">
+                <AiUndoCapsule undoDepth={aiUndo.undoDepth} lastLabel={aiUndo.lastLabel} undoing={aiUndo.undoing} onUndo={aiUndo.undo} onDismiss={aiUndo.clearUndo}/>
+              </div>
+            )}
+
+            {/* Mobile single-row toolbar: [📎] [Logo Model · Effort ⌄] ... [✨] [🎙] [⚙︎] [↑] */}
+            <div className="flex min-w-0 items-center gap-1 px-1.5 pb-1.5 pt-0.5">
               <button
                 type="button"
                 data-testid="phone-composer-attach-btn"
                 disabled={draftSubmitting}
                 onClick={() => imageInput.current?.click()}
                 aria-label={L('上传文件', 'Upload File')}
-                className="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-100 disabled:opacity-40"
+                className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-100 disabled:opacity-40"
               >
-                <Paperclip size={18} strokeWidth={1.75}/>
+                <Paperclip size={17} strokeWidth={1.75}/>
               </button>
               <input
                 ref={imageInput}
@@ -2336,18 +2550,68 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                 <button
                   type="button"
                   data-testid="phone-chip-model"
+                  data-cascade-levels={String(cascadeLayout.levelCount)}
+                  data-has-reasoning={cascadeLayout.hasReasoningLevel ? 'true' : 'false'}
                   data-state={liveModelSwitchDisabled ? 'locked' : modelChipState}
-                  disabled={liveModelSwitchDisabled || draftSubmitting}
+                  disabled={(liveModelSwitchDisabled && !showAgentControl) || draftSubmitting}
                   aria-busy={switchingModel || modelCatalogLoading || undefined}
                   onMouseDown={e => e.preventDefault()}
-                  onClick={() => openPhoneModelPicker(false)}
-                  className="inline-flex h-8 min-w-0 max-w-[168px] shrink items-center gap-1 rounded-lg bg-zinc-100 px-2 text-body text-zinc-700 active:bg-zinc-200 disabled:opacity-45"
+                  onClick={() => openPhoneCascadePicker(false, 'model')}
+                  className="inline-flex h-8 min-w-0 flex-1 max-w-[186px] items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-zinc-50/70 px-2 text-caption text-zinc-700 active:bg-zinc-200 disabled:opacity-45"
                 >
-                  <span className="truncate">{modelCompactDisplay}</span>
-                  <ChevronDown size={14} strokeWidth={1.75} className="shrink-0 text-zinc-400"/>
+                  <ModelVendorLogo modelId={activeModelId} modelName={modelName} agentHint={activeAgentId} size={13} className="shrink-0 text-zinc-600"/>
+                  <span className="min-w-0 truncate font-medium">{modelCompactDisplay}</span>
+                  {showReasoningControl && reasoningTriggerDisplay && (
+                    <>
+                      <span aria-hidden="true" className="shrink-0 text-zinc-300">·</span>
+                      <span data-testid="phone-chip-reasoning-label" className="max-w-[54px] shrink-0 truncate text-micro text-zinc-500">
+                        {reasoningTriggerDisplay}
+                      </span>
+                    </>
+                  )}
+                  <ChevronDown size={12} strokeWidth={1.75} className="shrink-0 text-zinc-400"/>
                 </button>
               )}
-              <div className="ml-auto flex shrink-0 items-center gap-1">
+              <div className="ml-auto flex shrink-0 items-center gap-0.5">
+                <AiTextAssistControl
+                  mode="message_polish"
+                  variant="icon"
+                  size="xs"
+                  popoverSide="top"
+                  popoverAlign="end"
+                  value={value}
+                  getValue={() => composerSubmitValue(editor.current?.getValue(), value)}
+                  onChange={applyComposerAiText}
+                  context={resolvedComposerAiContext}
+                  resetKey={`${sessionId}:${submitEpoch}`}
+                  hideInlineUndo
+                  onUndoStateChange={handleAiUndoState}
+                  onFlash={composerFlash.triggerFlash}
+                  disabled={sending}
+                  ariaLabel={L("AI 润色或帮写消息", "AI polish or draft message")}
+                  testId="phone-composer-ai-assist"
+                />
+                {!draft && onToggleVoice && (
+                  <button
+                    type="button"
+                    data-testid="phone-composer-voice-toggle"
+                    data-voice-enabled={voiceEnabled ? 'true' : 'false'}
+                    aria-pressed={voiceEnabled && voiceOpen}
+                    aria-label={voiceOpen ? L('收起语音条', 'Hide voice bar') : L('语音输入', 'Voice input')}
+                    onClick={onToggleVoice}
+                    className={`grid h-9 w-9 shrink-0 place-items-center rounded-xl transition-colors active:bg-zinc-100 ${
+                      voiceEnabled && (voiceOpen || voiceSpeaking)
+                        ? 'bg-zinc-100 text-zinc-900'
+                        : voiceEnabled
+                          ? 'text-zinc-500'
+                          : 'text-zinc-400'
+                    }`}
+                  >
+                    {voiceEnabled && voiceSpeaking
+                      ? <span className="ui-voice-bars" data-active="true" aria-hidden="true"><i/><i/><i/></span>
+                      : <AudioLines size={17} strokeWidth={1.75}/>}
+                  </button>
+                )}
                 <button
                   type="button"
                   data-testid="phone-composer-add-btn"
@@ -2355,11 +2619,11 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   disabled={draftSubmitting}
                   onClick={openPhoneAddTray}
                   aria-label={L('输入设置', 'Input Settings')}
-                  className="relative grid h-11 w-11 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-100 disabled:opacity-40"
+                  className="relative grid h-9 w-9 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-100 disabled:opacity-40"
                 >
-                  <Settings2 size={18} strokeWidth={1.75}/>
+                  <Settings2 size={17} strokeWidth={1.75}/>
                   {hasCustomizedTools && (
-                    <span aria-hidden="true" className="absolute right-2 top-2 h-1.5 w-1.5 rounded-full bg-accent"/>
+                    <span aria-hidden="true" className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-accent"/>
                   )}
                 </button>
                 {interruptingSend ? (
@@ -2449,11 +2713,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                       ? <Spinner size={12} label={L('正在切换模型', 'Switching model')} className="shrink-0 text-sky-600"/>
                       : modelCatalogLoading
                         ? <Spinner size={12} label={L('正在读取模型列表', 'Loading models')} className="shrink-0 text-zinc-400"/>
-                        : !compactCascadeChips && modelJustSwitched
-                          ? <Check size={12} className="shrink-0 text-emerald-600"/>
-                          : !compactCascadeChips
-                            ? <Sparkles size={13} className="shrink-0 text-zinc-500"/>
-                            : null}
+                        : <ModelVendorLogo modelId={activeModelId} modelName={modelName} agentHint={activeAgentId} size={13} className="shrink-0 text-zinc-600"/>}
                     <span className={compactCascadeChips ? 'max-w-[152px] truncate' : 'max-w-[140px] truncate'}>{modelCompactDisplay}</span>
                     <ChevronDown size={compactCascadeChips ? 11 : 12} className="shrink-0 text-zinc-400"/>
                   </button>

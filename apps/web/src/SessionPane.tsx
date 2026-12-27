@@ -142,6 +142,7 @@ import { findMessageContextMeta } from './context-menu/dom-registries';
 import { findQuotableBlock, quotableBlockLabel } from './quote-blocks';
 import { copyText } from './session-context-menu';
 import { AgentIcon } from './AgentIcon';
+import { ModelVendorLogo } from './ModelVendorLogo';
 import { setThemeMode, useResolvedTheme } from './theme';
 import { useActiveShellMode } from './mobile/shell-mode';
 import { useMobileSheetStore } from './mobile/sheet-store';
@@ -5310,14 +5311,22 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                       : 'bg-zinc-400'
                 }`}
               />
-              <span className="truncate">
-                {isMain ? L('主会话', 'Main') : (agent?.name ?? session.agentId)}
-                {pendingCount > 0
-                  ? ` · ${L(`等你 ${pendingCount} 项`, `${pendingCount} waiting`)}`
-                  : sessionBusy
-                    ? ` · ${sessionStateLabel(session.state, session.interruptIntent, locale)}`
-                    : ''}
-                {modelShort ? ` · ${modelShort}` : ''}
+              <span className="inline-flex min-w-0 items-center gap-1 truncate">
+                <span className="truncate">
+                  {isMain ? L('主会话', 'Main') : (agent?.name ?? session.agentId)}
+                  {pendingCount > 0
+                    ? ` · ${L(`等你 ${pendingCount} 项`, `${pendingCount} waiting`)}`
+                    : sessionBusy
+                      ? ` · ${sessionStateLabel(session.state, session.interruptIntent, locale)}`
+                      : ''}
+                </span>
+                {modelShort && (
+                  <>
+                    <span aria-hidden="true" className="shrink-0 text-zinc-300">·</span>
+                    <ModelVendorLogo modelId={resolvedCurrentModel} agentHint={session.agentId} size={11} className="shrink-0 text-zinc-500"/>
+                    <span className="truncate">{modelShort}</span>
+                  </>
+                )}
               </span>
             </span>
           </span>
