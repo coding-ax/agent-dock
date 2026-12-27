@@ -317,11 +317,8 @@ export const MobileWorkstreamDetailPage = memo(function MobileWorkstreamDetailPa
         )}
 
         {workstream.nextAction && (
-          <div
-            className="mt-4 rounded-2xl px-3.5 py-3 text-[14.5px] leading-[1.5] text-zinc-900"
-            style={{ background: 'var(--m-amber-soft)' }}
-          >
-            <div className="mb-0.5 text-[12px] font-semibold" style={{ color: 'var(--m-amber)' }}>
+          <div className="mt-4 rounded-2xl bg-amber-50 px-3.5 py-3 text-[14.5px] leading-[1.5] text-zinc-900">
+            <div className="mb-0.5 text-caption font-semibold text-warning">
               {L('下一步 · 需要你', 'Next step · Your turn')}
             </div>
             <div>{workstream.nextAction}</div>
@@ -340,7 +337,7 @@ export const MobileWorkstreamDetailPage = memo(function MobileWorkstreamDetailPa
                     <Icon size={16} className="shrink-0 text-zinc-400"/>
                     <span className="min-w-0 flex-1 truncate font-mono text-[13.5px] text-zinc-800">{item.label}</span>
                     {isUnmerged && (
-                      <span className="shrink-0 text-[12.5px] font-medium tabular-nums" style={{ color: 'var(--m-amber)' }}>
+                      <span className="shrink-0 text-caption font-medium tabular-nums text-warning">
                         {item.aheadCount ? `+${item.aheadCount} · ` : ''}{L('未合入', 'Unmerged')}
                       </span>
                     )}
@@ -449,9 +446,8 @@ export const MobileWorkstreamDetailPage = memo(function MobileWorkstreamDetailPa
           <div
             data-testid="mobile-workstream-close-guard"
             className={`mt-5 space-y-2.5 rounded-2xl p-3.5 text-[14px] leading-[1.5] text-zinc-900 ${
-              unmerged ? '' : 'border border-zinc-200 bg-zinc-50'
+              unmerged ? 'bg-amber-50' : 'border border-zinc-200 bg-zinc-50'
             }`}
-            style={unmerged ? { background: 'var(--m-amber-soft)' } : undefined}
           >
             {unmerged && (
               <div>

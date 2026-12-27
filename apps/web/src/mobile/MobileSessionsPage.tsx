@@ -625,9 +625,9 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
                 }`}
               >
                 <MessageSquare size={12} className="shrink-0"/>
-                <span>{L('新建会话', 'Chats')}</span>
-                {regularTabBusy && <i aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500"/>}
-                <span className="text-[11.5px] tabular-nums text-current opacity-75">{regularTabCount}</span>
+                <span>{L('对话', 'Chats')}</span>
+                {regularTabBusy && <i aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-info"/>}
+                <span className="text-micro tabular-nums text-current opacity-75">{regularTabCount}</span>
               </button>
             )}
             {timeViewSections.mainTasks.length > 0 && (
@@ -657,7 +657,7 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
                 type="button"
                 role="tab"
                 aria-selected={activeTimeTab === 'machine'}
-                aria-label={L('自动 / 机器会话', 'Automated')}
+                aria-label={L('自动任务', 'Automated')}
                 data-testid="mobile-section-machine-toggle"
                 onClick={() => {
                   closeAllSwipeRows();
@@ -670,9 +670,9 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
                 }`}
               >
                 <Bot size={12} className="shrink-0"/>
-                <span>{L('自动', 'Auto')}</span>
-                {machineTabBusy && <i aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500"/>}
-                <span className="text-[11.5px] tabular-nums text-current opacity-75">{timeViewSections.machine.length}</span>
+                <span>{L('自动任务', 'Auto')}</span>
+                {machineTabBusy && <i aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-info"/>}
+                <span className="text-micro tabular-nums text-current opacity-75">{timeViewSections.machine.length}</span>
               </button>
             )}
           </div>
@@ -829,29 +829,29 @@ const MobileSessionListRow = memo(function MobileSessionListRow({
           event.preventDefault();
           onLongPress(session);
         }}
-        className={`relative flex h-[68px] w-full items-center gap-3 overflow-hidden px-4 py-2 text-left active:bg-zinc-100 ${
+        className={`relative flex h-16 w-full items-center gap-3 overflow-hidden px-4 py-2 text-left active:bg-zinc-100 ${
           active ? 'bg-zinc-100/70' : 'bg-canvas'
         } ${session.nodeOffline ? 'opacity-65' : ''}`}
       >
-        <span className="relative grid h-[42px] w-[42px] shrink-0 place-items-center rounded-full bg-zinc-100 text-[15px] font-semibold text-zinc-700">
+        <span className="relative grid h-10 w-10 shrink-0 place-items-center rounded-full bg-zinc-100 text-[15px] font-semibold text-zinc-700">
           <AgentIcon agentId={session.agentId} agentName={agent?.name} size={20}/>
           {(waiting || failed || running) && (
             <i
               aria-hidden="true"
-              className={`absolute -bottom-0.5 -right-0.5 h-[13px] w-[13px] rounded-full border-[2.5px] border-[rgb(var(--bg))] ${
+              className={`absolute -bottom-0.5 -right-0.5 h-3 w-3 rounded-full border-2 border-[rgb(var(--bg))] ${
                 waiting
-                  ? 'ui-attn-dot'
+                  ? 'bg-warning'
                   : failed
-                    ? 'bg-red-500'
-                    : 'ui-hub-breathe bg-zinc-500'
+                    ? 'bg-danger'
+                    : 'ui-status-pulse bg-info'
               }`}
             />
           )}
         </span>
-        <span className="min-w-0 flex-1 border-b border-zinc-200/70 pb-2.5 pt-0.5">
+        <span className="min-w-0 flex-1 border-b border-zinc-200/70 pb-2 pt-0.5">
           <span className="flex items-baseline gap-2">
             <span className="min-w-0 flex-1 truncate text-[16px] font-medium text-zinc-900">{title}</span>
-            <span className="shrink-0 text-[12.5px] tabular-nums text-zinc-400">{rel}</span>
+            <span className="shrink-0 text-micro tabular-nums text-zinc-400">{rel}</span>
           </span>
           <span className="mt-0.5 flex items-center gap-1.5">
             {isRemoteNodeId(session.nodeId) && (

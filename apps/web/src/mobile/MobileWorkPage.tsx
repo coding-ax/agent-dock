@@ -775,7 +775,7 @@ const MobileWorkstreamRow = memo(function MobileWorkstreamRow({
           {unmerged && (
             <>
               <span>·</span>
-              <span className="inline-flex shrink-0 items-center gap-1 font-medium" style={{ color: 'var(--m-amber)' }}>
+              <span className="inline-flex shrink-0 items-center gap-1 font-medium text-warning">
                 <GitBranch size={13}/>
                 <span>{L('未合入', 'Unmerged')}</span>
               </span>

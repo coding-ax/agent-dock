@@ -70,21 +70,21 @@ export const MobileSettingsPage = memo(function MobileSettingsPage({
       type="button"
       data-testid={testId}
       onClick={onClick}
-      className="relative flex min-h-[50px] w-full items-center gap-3 px-3.5 text-left text-[15.5px] text-zinc-900 active:bg-zinc-200/60"
+      className="relative flex min-h-[52px] w-full items-center gap-3 px-4 text-left text-[16px] text-zinc-900 active:bg-zinc-100"
     >
-      <span className="grid h-[26px] w-[26px] shrink-0 place-items-center rounded-[7px] bg-zinc-200/80 text-zinc-700">
+      <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[7px] bg-zinc-100 text-zinc-700">
         {icon}
       </span>
       <span className="min-w-0 flex-1 truncate">{label}</span>
-      <span className="flex shrink-0 items-center gap-1 text-[14.5px] text-zinc-400">
+      <span className="flex shrink-0 items-center gap-1 text-[15px] text-zinc-500">
         {value && <span>{value}</span>}
-        <ChevronRight size={16}/>
+        <ChevronRight size={14} className="text-zinc-400"/>
       </span>
     </button>
   );
 
   return (
-    <div data-testid="mobile-settings-page" className="flex h-full min-h-0 flex-col bg-canvas text-zinc-900">
+    <div data-testid="mobile-settings-page" className="flex h-full min-h-0 flex-col bg-rail text-zinc-900">
       <header className="ui-phone-topbar relative flex shrink-0 items-center border-b border-zinc-200/80 bg-canvas px-1">
         <button
           type="button"
@@ -106,36 +106,36 @@ export const MobileSettingsPage = memo(function MobileSettingsPage({
             type="button"
             data-testid="mobile-settings-update-trigger"
             onClick={() => setUpdateConfirmOpen(true)}
-            className="mb-5 flex min-h-[52px] w-full items-center justify-between gap-3 rounded-2xl border border-emerald-200/80 bg-emerald-50/75 px-3.5 py-2.5 text-left text-emerald-800 active:opacity-85"
+            className="mb-5 flex min-h-[52px] w-full items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-white px-4 py-2.5 text-left active:bg-zinc-100"
           >
             <span className="flex min-w-0 items-center gap-2.5">
-              <span className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-emerald-100/90 text-emerald-700">
+              <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[7px] bg-emerald-50 text-success">
                 {updateBadge === 'updating' ? <Spinner size={14}/> : <RefreshCw size={14}/>}
               </span>
               <span className="min-w-0">
-                <span className="block truncate text-[14.5px] font-semibold text-zinc-900">
+                <span className="block truncate text-[15px] font-semibold text-zinc-900">
                   {updateBadge === 'updating'
                     ? L('正在更新…', 'Updating…')
                     : L(`发现新版本 ${latestVersion ? `v${latestVersion}` : ''}`.trim(), `Update Available ${latestVersion ? `v${latestVersion}` : ''}`.trim())}
                 </span>
-                <span className="block truncate text-[12px] text-emerald-700">
+                <span className="block truncate text-caption text-success">
                   {updateBadge === 'updating'
                     ? L('点击查看更新状态', 'Tap to view status')
                     : L('点击确认更新', 'Tap to review & update')}
                 </span>
               </span>
             </span>
-            <ChevronRight size={16} className="shrink-0 text-emerald-600"/>
+            <ChevronRight size={14} className="shrink-0 text-zinc-400"/>
           </button>
         )}
-        <div className="text-[13px] text-zinc-400">{L('外观与语言', 'Appearance & Language')}</div>
-        <div className="mt-1.5 divide-y divide-zinc-200/70 overflow-hidden rounded-2xl bg-zinc-100/80">
-          <div className="flex min-h-[50px] items-center gap-3 px-3.5">
-            <span className="grid h-[26px] w-[26px] shrink-0 place-items-center rounded-[7px] bg-zinc-200/80 text-zinc-700">
+        <div className="mb-1.5 px-4 text-[13px] text-zinc-500">{L('外观与语言', 'Appearance & Language')}</div>
+        <div className="divide-y divide-zinc-200 overflow-hidden rounded-xl bg-white">
+          <div className="flex min-h-[52px] items-center gap-3 px-4">
+            <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[7px] bg-zinc-100 text-zinc-700">
               <Moon size={15}/>
             </span>
-            <span className="min-w-0 flex-1 text-[15.5px] text-zinc-900">{L('主题', 'Theme')}</span>
-            <div className="flex rounded-[9px] bg-zinc-200/80 p-0.5">
+            <span className="min-w-0 flex-1 text-[16px] text-zinc-900">{L('主题', 'Theme')}</span>
+            <div className="flex rounded-[9px] bg-zinc-100 p-0.5">
               {themeOptions.map(opt => (
                 <button
                   key={opt.value}
@@ -144,7 +144,7 @@ export const MobileSettingsPage = memo(function MobileSettingsPage({
                   onClick={() => setThemeMode(opt.value)}
                   className={`h-7 rounded-[7px] px-2.5 text-[13px] font-medium transition-colors ${
                     themeMode === opt.value
-                      ? 'bg-canvas text-zinc-900 shadow-sm'
+                      ? 'bg-white text-zinc-900 shadow-1'
                       : 'text-zinc-500'
                   }`}
                 >
@@ -153,12 +153,12 @@ export const MobileSettingsPage = memo(function MobileSettingsPage({
               ))}
             </div>
           </div>
-          <div className="flex min-h-[50px] items-center gap-3 px-3.5">
-            <span className="grid h-[26px] w-[26px] shrink-0 place-items-center rounded-[7px] bg-zinc-200/80 text-zinc-700">
+          <div className="flex min-h-[52px] items-center gap-3 px-4">
+            <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[7px] bg-zinc-100 text-zinc-700">
               <Globe size={15}/>
             </span>
-            <span className="min-w-0 flex-1 text-[15.5px] text-zinc-900">{L('语言', 'Language')}</span>
-            <div className="flex rounded-[9px] bg-zinc-200/80 p-0.5">
+            <span className="min-w-0 flex-1 text-[16px] text-zinc-900">{L('语言', 'Language')}</span>
+            <div className="flex rounded-[9px] bg-zinc-100 p-0.5">
               {([
                 ['zh-CN', '中文'],
                 ['en-US', 'EN']
@@ -168,7 +168,7 @@ export const MobileSettingsPage = memo(function MobileSettingsPage({
                   type="button"
                   onClick={() => setLocalePreference(val)}
                   className={`h-7 rounded-[7px] px-2.5 text-[13px] font-medium transition-colors ${
-                    locale === val ? 'bg-canvas text-zinc-900 shadow-sm' : 'text-zinc-500'
+                    locale === val ? 'bg-white text-zinc-900 shadow-1' : 'text-zinc-500'
                   }`}
                 >
                   {lab}
@@ -179,14 +179,14 @@ export const MobileSettingsPage = memo(function MobileSettingsPage({
           {row(<Palette size={15}/>, L('主题工坊', 'Theme Studio'), undefined, () => openAppDialog('theme-studio'))}
         </div>
 
-        <div className="mt-6 text-[13px] text-zinc-400">{L('智能体与插件', 'Agents & Plugins')}</div>
-        <div className="mt-1.5 divide-y divide-zinc-200/70 overflow-hidden rounded-2xl bg-zinc-100/80">
+        <div className="mb-1.5 mt-6 px-4 text-[13px] text-zinc-500">{L('智能体与插件', 'Agents & Plugins')}</div>
+        <div className="divide-y divide-zinc-200 overflow-hidden rounded-xl bg-white">
           {row(<Sparkles size={15}/>, L('模型与执行引擎', 'Models & Engines'), undefined, () => openAppDialog('settings', { settingsCategory: 'models-engines' }), 'mobile-settings-models-row')}
           {row(<Puzzle size={15}/>, L('输出插件中心', 'Output Plugins'), L(`${outputPluginsEnabledCount} 个启用`, `${outputPluginsEnabledCount} on`), () => openAppDialog('output-plugins'))}
         </div>
 
-        <div className="mt-6 text-[13px] text-zinc-400">{L('协作与设备', 'Collaboration & Mobile')}</div>
-        <div className="mt-1.5 divide-y divide-zinc-200/70 overflow-hidden rounded-2xl bg-zinc-100/80">
+        <div className="mb-1.5 mt-6 px-4 text-[13px] text-zinc-500">{L('协作与设备', 'Collaboration & Mobile')}</div>
+        <div className="divide-y divide-zinc-200 overflow-hidden rounded-xl bg-white">
           {row(
             <Server size={15}/>,
             L('节点互联', 'Multi-Node Federation'),
@@ -204,13 +204,13 @@ export const MobileSettingsPage = memo(function MobileSettingsPage({
           {row(<Smartphone size={15}/>, L('手机扫码 · 安装到主屏幕', 'Mobile QR & PWA'), undefined, () => openAppDialog('share'))}
         </div>
 
-        <div className="mt-6 text-[13px] text-zinc-400">{L('数据与诊断', 'Data & Diagnostics')}</div>
-        <div className="mt-1.5 divide-y divide-zinc-200/70 overflow-hidden rounded-2xl bg-zinc-100/80">
+        <div className="mb-1.5 mt-6 px-4 text-[13px] text-zinc-500">{L('数据与诊断', 'Data & Diagnostics')}</div>
+        <div className="divide-y divide-zinc-200 overflow-hidden rounded-xl bg-white">
           {row(<BarChart3 size={15}/>, L('用量统计', 'Usage Dashboard'), undefined, () => openAppDialog('usage'))}
           {row(<Archive size={15}/>, L('归档会话', 'Archived Sessions'), String(archivedCount), () => openAppDialog('archived'))}
         </div>
 
-        <p className="mt-6 text-center font-mono text-[12px] tabular-nums text-zinc-400">
+        <p className="mt-6 text-center font-mono text-caption tabular-nums text-zinc-400">
           {currentVersion ? `AgentDock v${currentVersion}` : 'AgentDock'}
         </p>
       </div>

@@ -12,23 +12,10 @@
   --m-sab: env(safe-area-inset-bottom, 0px);
   --m-tab: 50px;
   --m-top: 44px;
-  --m-amber: rgb(var(--warning));
-  --m-amber-dot: rgb(var(--warning));
-  --m-amber-soft: rgb(var(--warning) / .12);
-  --m-red: rgb(var(--danger));
-  --m-red-soft: rgb(var(--danger) / .08);
 
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", system-ui, sans-serif;
   -webkit-tap-highlight-color: transparent;
   isolation: isolate;
-}
-
-html[data-theme="dark"] .ui-phone-shell {
-  --m-amber: rgb(var(--warning));
-  --m-amber-dot: rgb(var(--warning));
-  --m-amber-soft: rgb(var(--warning) / .14);
-  --m-red: rgb(var(--danger));
-  --m-red-soft: rgb(var(--danger) / .12);
 }
 
 .ui-phone-shell code,
@@ -185,7 +172,7 @@ html[data-theme="dark"] .ui-phone-tab-soft-dot {
 .ui-phone-hold-fill {
   position: absolute;
   inset: 0;
-  background: var(--m-red);
+  background: rgb(var(--danger));
   transform: scaleX(0);
   transform-origin: left center;
   opacity: 0.92;
