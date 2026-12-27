@@ -21,7 +21,49 @@ permissions:
   id-token: write
 
 jobs:
+  verify-release:
+    name: Release Verification Gate
+    # Mirror publish's skip-release guard so automated version-bump commits do
+    # not trigger redundant verification runs.
+    if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip release]') }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.16.0
+          cache: pnpm
+
+      - name: Install dependencies
+        env:
+          AGENT_DOCK_SKIP_NATIVE_CHECK: "1"
+        run: pnpm install --frozen-lockfile
+
+      - name: Run full release verification suite
+        run: pnpm verify:release -- --report-dir .agentdock/verify-reports/ci
+
+      - name: Upload release verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-verify-report
+          path: .agentdock/verify-reports/ci
+          if-no-files-found: ignore
+          retention-days: 14
+
   publish:
+    needs: verify-release
     # The version-bump commit carries [skip release], so its push to main does
     # not publish again. A manual dispatch always publishes.
     if: ${{ github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip release]') }}
@@ -59,19 +101,10 @@ jobs:
           AGENT_DOCK_SKIP_NATIVE_CHECK: "1"
         run: pnpm install --frozen-lockfile
 
-      - name: Lint
-        run: pnpm lint
-
       - name: Build workspace
         env:
           NODE_OPTIONS: --max-old-space-size=4096
         run: pnpm build
-
-      - name: Typecheck
-        run: pnpm typecheck
-
-      - name: Test
-        run: pnpm test
 
       - name: Bump version
         id: version

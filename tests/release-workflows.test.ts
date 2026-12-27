@@ -4,8 +4,10 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const CI_YML = readFileSync(resolve(ROOT, '.github/workflows/ci.yml'), 'utf8');
 const PUBLISH_YML = readFileSync(resolve(ROOT, '.github/workflows/publish.yml'), 'utf8');
 const DESKTOP_YML = readFileSync(resolve(ROOT, '.github/workflows/desktop.yml'), 'utf8');
+const RELEASE_VERSION_SCRIPT = readFileSync(resolve(ROOT, 'scripts/release-version.mjs'), 'utf8');
 
 function beforeJobs(yaml: string): string {
   const idx = yaml.indexOf('\njobs:\n');
@@ -63,5 +65,34 @@ describe('release workflows (publish.yml -> desktop.yml)', () => {
     expect(PUBLISH_YML).toMatch(
       /- name: Build workspace\n(?:        .*\n)*?          NODE_OPTIONS: --max-old-space-size=4096\n        run: pnpm build/
     );
+  });
+
+  it('enforces two-stage verify-release -> publish hard gating in publish.yml and release-version.mjs', () => {
+    expect(PUBLISH_YML).toMatch(
+      /  verify-release:\n(?:(?:    .*)?\n)*?      - name: Run full release verification suite\n        run: pnpm verify:release/
+    );
+    expect(PUBLISH_YML).toMatch(/  publish:\n    needs: verify-release\n/);
+    expect(PUBLISH_YML).toContain('actions/upload-artifact@v4');
+    expect(PUBLISH_YML).toContain('name: release-verify-report');
+    expect(RELEASE_VERSION_SCRIPT).toContain('pnpm verify:release && (cd apps/server && npm publish --tag ${tag})');
+  });
+
+  it('enforces PR ci.yml with path-sensitive escalation to verify:release on ACP/runtime/packaging changes', () => {
+    const header = beforeJobs(CI_YML);
+    expect(header).toMatch(/^  pull_request:\n    branches:\n      - main/m);
+    expect(header).toMatch(/^  workflow_dispatch:/m);
+    for (const marker of [
+      'pnpm-lock\\.yaml',
+      'pnpm-workspace\\.yaml',
+      'patches/',
+      'packages/(acp-client|agent-runtime|herder-client|storage)/',
+      'apps/server/(package\\.json|scripts/build\\.mjs)',
+      'tests/verify/'
+    ]) {
+      expect(CI_YML).toContain(marker);
+    }
+    expect(CI_YML).toContain('pnpm verify:release -- --report-dir .agentdock/verify-reports/ci');
+    expect(CI_YML).toContain('node scripts/verify-runner.mjs ci-fast --report-dir .agentdock/verify-reports/ci');
+    expect(CI_YML).toContain('actions/upload-artifact@v4');
   });
 });

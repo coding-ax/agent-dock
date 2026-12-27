@@ -92,7 +92,10 @@ describe('ACP-first Agent model discovery', () => {
   });
 
   it('keeps the local acpx patch limited to the 3 hunks upstream has not absorbed yet', () => {
-    const patch = readFileSync(new URL('../../../patches/acpx@0.27.4.patch', import.meta.url), 'utf8');
+    const workspaceYaml = readFileSync(new URL('../../../pnpm-workspace.yaml', import.meta.url), 'utf8');
+    const patchRel = /acpx@[^\s:'"]+\s*:\s*["']?([^"'\s#]+)["']?/.exec(workspaceYaml)?.[1];
+    expect(patchRel, 'pnpm-workspace.yaml must declare an acpx patch entry').toBeTruthy();
+    const patch = readFileSync(new URL(`../../../${patchRel}`, import.meta.url), 'utf8');
     const buildScript = readFileSync(new URL('../scripts/build.mjs', import.meta.url), 'utf8');
     // 1. Codex 的 app-server 释放 session writer 需要时间，stdin 关闭后的宽限期必须放宽到 4s。
     expect(patch).toContain('basenameToken(arg) === "codex-acp.mjs"');

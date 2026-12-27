@@ -17,7 +17,12 @@
     "lint": "node scripts/lint-repo.mjs",
     "typecheck": "pnpm -r typecheck",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:watch": "vitest",
+    "verify:fast": "node scripts/verify-runner.mjs fast",
+    "verify:runtime": "node scripts/verify-runner.mjs runtime",
+    "verify:acpx": "node scripts/verify-runner.mjs acpx",
+    "verify:sandbox": "node scripts/verify-runner.mjs sandbox",
+    "verify:release": "node scripts/verify-runner.mjs release"
   },
   "devDependencies": {
     "@agent-dock/agent-dock-acp-client": "workspace:*",

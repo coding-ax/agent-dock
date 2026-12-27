@@ -1,0 +1,58 @@
+{
+  "schema": "acpx.session.v1",
+  "acpxRecordId": "legacy-acpx-020-session",
+  "acpSessionId": "old-acp-thread-020",
+  "agentCommand": "node mock-acp.mjs",
+  "cwd": "__CWD__",
+  "createdAt": "2026-03-15T08:00:00.000Z",
+  "lastUsedAt": "2026-03-15T08:05:00.000Z",
+  "lastSeq": 2,
+  "eventLog": {
+    "active_path": "__STATE_DIR__/legacy-acpx-020-session.stream.ndjson",
+    "segment_count": 1,
+    "max_segment_bytes": 67108864,
+    "max_segments": 1
+  },
+  "closed": false,
+  "title": "Legacy acpx@0.20 Session",
+  "messages": [],
+  "updated_at": "2026-03-15T08:05:00.000Z",
+  "cumulative_token_usage": {},
+  "request_token_usage": {},
+  "acpx": {
+    "session_options": {
+      "model": "sonnet",
+      "system_prompt": "legacy prompt",
+      "env": {
+        "LEGACY_FLAG": "1"
+      }
+    },
+    "desired_config_options": {
+      "fast-mode": "on"
+    },
+    "config_options": [
+      {
+        "id": "model",
+        "category": "model",
+        "type": "select",
+        "name": "Model",
+        "currentValue": "sonnet",
+        "options": [
+          { "value": "sonnet", "name": "Sonnet" }
+        ]
+      },
+      {
+        "id": "fast-mode",
+        "category": "speed",
+        "type": "select",
+        "name": "Speed",
+        "currentValue": "off",
+        "options": [
+          { "value": "off", "name": "Standard" },
+          { "value": "fast", "name": "Fast" }
+        ]
+      }
+    ],
+    "current_model_id": "sonnet"
+  }
+}

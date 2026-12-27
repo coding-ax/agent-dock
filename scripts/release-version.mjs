@@ -107,7 +107,7 @@ function main() {
     nextVersion,
     tag,
     written: write,
-    publishCommand: `pnpm build && (cd apps/server && npm publish --tag ${tag})`
+    publishCommand: `pnpm verify:release && (cd apps/server && npm publish --tag ${tag})`
   }, null, 2)}\n`);
 }
 

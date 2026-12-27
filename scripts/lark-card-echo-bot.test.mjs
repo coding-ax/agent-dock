@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vitest';
 import { createEchoHandler, extractP2pText, MessageDedupe } from './lark-card-echo-bot.mjs';
 
 const event = overrides => ({

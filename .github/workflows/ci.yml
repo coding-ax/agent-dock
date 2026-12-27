@@ -1,0 +1,97 @@
+name: CI Verification
+
+on:
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'Verification profile (auto, ci-fast, or release)'
+        type: choice
+        options:
+          - auto
+          - ci-fast
+          - release
+        default: auto
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (${{ github.event_name }})
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24.16.0
+          cache: pnpm
+
+      - name: Install dependencies
+        env:
+          AGENT_DOCK_SKIP_NATIVE_CHECK: "1"
+        run: pnpm install --frozen-lockfile
+
+      - name: Resolve verification tier (path-sensitive escalation)
+        id: scope
+        env:
+          MANUAL_PROFILE: ${{ inputs.profile || 'auto' }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$MANUAL_PROFILE" = "release" ] || [ "$MANUAL_PROFILE" = "ci-fast" ]; then
+            echo "profile=$MANUAL_PROFILE" >> "$GITHUB_OUTPUT"
+            echo "Selected manual profile: $MANUAL_PROFILE"
+            exit 0
+          fi
+
+          if [ -z "$BASE_SHA" ]; then
+            echo "profile=release" >> "$GITHUB_OUTPUT"
+            echo "No PR base SHA; escalating to full release verification."
+            exit 0
+          fi
+
+          CHANGED=$(git diff --name-only "${BASE_SHA}...HEAD" || true)
+          echo "Changed files:"
+          echo "$CHANGED"
+
+          if echo "$CHANGED" | grep -qE '^(pnpm-lock\.yaml|pnpm-workspace\.yaml|patches/|packages/(acp-client|agent-runtime|herder-client|storage)/|apps/server/(package\.json|scripts/build\.mjs)$|tests/verify/|scripts/verify-runner\.mjs$)'; then
+            echo "profile=release" >> "$GITHUB_OUTPUT"
+            echo "Sensitive path matched -> escalating CI to full verify:release."
+          else
+            echo "profile=ci-fast" >> "$GITHUB_OUTPUT"
+            echo "Standard PR diff -> running verify-runner ci-fast."
+          fi
+
+      - name: Run full release verification suite
+        if: steps.scope.outputs.profile == 'release'
+        run: pnpm verify:release -- --report-dir .agentdock/verify-reports/ci
+
+      - name: Run fast CI verification suite
+        if: steps.scope.outputs.profile != 'release'
+        run: node scripts/verify-runner.mjs ci-fast --report-dir .agentdock/verify-reports/ci
+
+      - name: Upload verification report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-verify-report-${{ steps.scope.outputs.profile }}
+          path: .agentdock/verify-reports/ci
+          if-no-files-found: ignore
+          retention-days: 14

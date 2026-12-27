@@ -16,8 +16,13 @@ export default defineConfig({
     }
   },
   test: {
-    include: ['packages/**/*.test.ts', 'apps/**/*.test.ts', 'tests/**/*.test.ts'],
-    exclude: ['**/node_modules/**', '**/dist/**', '**/bench/**'],
+    include: [
+      'packages/**/*.test.{ts,tsx}',
+      'apps/**/*.test.{ts,tsx}',
+      'tests/**/*.test.{ts,tsx}',
+      'scripts/**/*.test.mjs'
+    ],
+    exclude: ['**/node_modules/**', '**/dist/**', '**/bench/**', 'apps/desktop/runtime/**'],
     testTimeout: 15_000,
     hookTimeout: 15_000
   }

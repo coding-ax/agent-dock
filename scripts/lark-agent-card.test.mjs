@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vitest';
 import { buildAgentCard, AgentCardTurn } from './lark-agent-card.mjs';
 
 test('running card passes caller Markdown through unchanged', () => {
