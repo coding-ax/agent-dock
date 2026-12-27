@@ -222,52 +222,14 @@
   to { opacity: 1; transform: translateX(0) scale(1); }
 }
 @keyframes ui-ai-flash-ring {
-  0% {
-    box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.36), 0 0 0 6px rgba(56, 189, 248, 0.13);
-    background-color: rgba(255, 251, 235, 0.76);
-  }
-  45% {
-    box-shadow: 0 0 0 1.5px rgba(245, 158, 11, 0.22), 0 0 0 4px rgba(56, 189, 248, 0.06);
-    background-color: rgba(255, 251, 235, 0.3);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(245, 158, 11, 0), 0 0 0 0 rgba(56, 189, 248, 0);
-  }
-}
-@keyframes ui-ai-flash-ring-dark {
-  0% {
-    box-shadow: 0 0 0 2px rgba(251, 191, 36, 0.44), 0 0 0 6px rgba(56, 189, 248, 0.16);
-    background-color: rgba(60, 43, 14, 0.66);
-  }
-  45% {
-    box-shadow: 0 0 0 1.5px rgba(251, 191, 36, 0.24), 0 0 0 4px rgba(56, 189, 248, 0.08);
-    background-color: rgba(60, 43, 14, 0.28);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(251, 191, 36, 0), 0 0 0 0 rgba(56, 189, 248, 0);
-  }
+  0% { opacity: 0.95; transform: scale(1); }
+  55% { opacity: 0.45; transform: scale(1); }
+  100% { opacity: 0; transform: scale(1); }
 }
 @keyframes ui-validation-flash-ring {
-  0% {
-    box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.52), 0 0 0 6px rgba(239, 68, 68, 0.18);
-  }
-  55% {
-    box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.3), 0 0 0 4px rgba(239, 68, 68, 0.09);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(220, 38, 38, 0), 0 0 0 0 rgba(239, 68, 68, 0);
-  }
-}
-@keyframes ui-validation-flash-ring-dark {
-  0% {
-    box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.62), 0 0 0 6px rgba(239, 68, 68, 0.22);
-  }
-  55% {
-    box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.34), 0 0 0 4px rgba(239, 68, 68, 0.1);
-  }
-  100% {
-    box-shadow: 0 0 0 0 rgba(248, 113, 113, 0), 0 0 0 0 rgba(239, 68, 68, 0);
-  }
+  0% { opacity: 0.95; transform: scale(1); }
+  55% { opacity: 0.45; transform: scale(1); }
+  100% { opacity: 0; transform: scale(1); }
 }
 
 /* Toast 弹性进退场 */
@@ -407,7 +369,33 @@ html[data-theme="dark"] .ui-settings-scrollbar-thumb {
   opacity: 0;
 }
 .ui-live-orbit::after {
-  background: rgba(217, 119, 6, 0.55);
+  background: rgb(var(--warning) / 0.55);
+}
+
+/* AI 闪光与表单校验定位脉冲：用伪元素承载静态环并仅驱动 opacity，杜绝 box-shadow 重绘 */
+.ui-ai-flash,
+[data-validation-flash="true"] {
+  position: relative;
+}
+.ui-ai-flash::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  border: 2px solid rgb(var(--warning) / 0.55);
+  background: rgb(var(--warning) / 0.08);
+  pointer-events: none;
+  opacity: 0;
+}
+[data-validation-flash="true"]::after {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: 12px;
+  border: 2px solid rgb(var(--danger) / 0.62);
+  background: rgb(var(--danger) / 0.07);
+  pointer-events: none;
+  opacity: 0;
 }
 
 /* 配置中心深链命中脉冲（伪元素承载 2px 强调描边，零重排、零 box-shadow 动画） */
@@ -475,14 +463,9 @@ html[data-theme="dark"] .ui-settings-scrollbar-thumb {
 .ui-chip-loading {
   position: relative;
   overflow: hidden;
-  border-color: rgba(14, 165, 233, 0.36);
-  background: rgba(240, 249, 255, 0.92);
-  color: rgb(3, 105, 161);
-}
-html[data-theme="dark"] .ui-chip-loading {
-  border-color: rgba(56, 189, 248, 0.42);
-  background: rgba(12, 74, 110, 0.34);
-  color: rgb(125, 211, 252);
+  border-color: rgb(var(--info) / 0.36);
+  background: rgb(var(--sky-50));
+  color: rgb(var(--info));
 }
 .ui-chip-loading::after {
   content: '';
@@ -490,21 +473,13 @@ html[data-theme="dark"] .ui-chip-loading {
   inset: 0;
   border-radius: inherit;
   pointer-events: none;
-  background: linear-gradient(100deg, transparent 15%, rgba(56, 189, 248, 0.22) 50%, transparent 85%);
+  background: linear-gradient(100deg, transparent 15%, rgb(var(--info) / 0.2) 50%, transparent 85%);
   opacity: 0;
 }
-html[data-theme="dark"] .ui-chip-loading::after {
-  background: linear-gradient(100deg, transparent 15%, rgba(125, 211, 252, 0.18) 50%, transparent 85%);
-}
 .ui-chip-saved {
-  border-color: rgba(16, 185, 129, 0.34);
-  background: rgba(236, 253, 245, 0.88);
-  color: rgb(4, 120, 87);
-}
-html[data-theme="dark"] .ui-chip-saved {
-  border-color: rgba(52, 211, 153, 0.38);
-  background: rgba(6, 78, 59, 0.34);
-  color: rgb(110, 231, 183);
+  border-color: rgb(var(--success) / 0.34);
+  background: rgb(var(--emerald-50));
+  color: rgb(var(--success));
 }
 
 /* Antd Button 统一触感按压 */
@@ -555,19 +530,16 @@ html[data-theme="dark"] .ui-chip-saved {
   padding: 8px 14px !important;
   font-size: 12.5px !important;
   font-weight: 500 !important;
-  box-shadow: 0 12px 34px rgba(15, 23, 42, 0.14), 0 2px 6px rgba(15, 23, 42, 0.06) !important;
+  box-shadow: var(--shadow-2) !important;
 }
 html[data-theme="dark"] .ant-message .ant-message-notice-content {
   border-color: rgb(var(--zinc-200)) !important;
-  box-shadow: 0 16px 42px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.05) !important;
+  box-shadow: var(--shadow-2) !important;
 }
 
-/* 全局自定义右键菜单：亮/暗双阴影体系（暗色附 1px 微亮内边线提升层次感） */
+/* 全局自定义右键菜单：亮/暗双阴影体系（走语义 --shadow-2） */
 .ui-context-menu {
-  box-shadow: 0 12px 32px rgba(24, 24, 27, 0.14), 0 2px 6px rgba(24, 24, 27, 0.06);
-}
-html[data-theme="dark"] .ui-context-menu {
-  box-shadow: 0 16px 44px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.06);
+  box-shadow: var(--shadow-2);
 }
 
 /* ============================================================================
@@ -584,24 +556,24 @@ html[data-theme="dark"] .ui-context-menu {
     transform-origin: 50% 42%;
   }
   [data-closing] .ui-overlay {
-    animation: ui-overlay-out var(--dur-base) var(--ease-swift) forwards;
+    animation: ui-overlay-out var(--dur-base) var(--ease-in-quick) forwards;
   }
   [data-closing] .ui-dialog {
-    animation: ui-dialog-out var(--dur-base) var(--ease-swift) forwards;
+    animation: ui-dialog-out var(--dur-base) var(--ease-in-quick) forwards;
   }
   @media (max-width: 639px) {
     .ui-overlay.ui-overlay-sheet > .ui-dialog {
       animation: ui-sheet-in var(--dur-panel) var(--ease-out-expo) backwards;
     }
     [data-closing] .ui-overlay.ui-overlay-sheet > .ui-dialog {
-      animation: ui-sheet-out var(--dur-base) var(--ease-swift) forwards;
+      animation: ui-sheet-out var(--dur-base) var(--ease-in-quick) forwards;
     }
   }
   .ui-bottom-sheet {
     animation: ui-sheet-in var(--dur-panel) var(--ease-out-expo) backwards;
   }
   [data-closing] .ui-bottom-sheet {
-    animation: ui-sheet-out var(--dur-base) var(--ease-swift) forwards;
+    animation: ui-sheet-out var(--dur-base) var(--ease-in-quick) forwards;
   }
 
   /* 方向化 Popover / 菜单进退场 */
@@ -759,18 +731,11 @@ html[data-theme="dark"] .ui-context-menu {
   .ui-ai-sparkle-busy {
     animation: ui-ai-sparkle-breathe 1.25s ease-in-out infinite;
   }
-  .ui-ai-flash {
+  .ui-ai-flash::after {
     animation: ui-ai-flash-ring 820ms var(--ease-out-expo) backwards;
   }
-  html[data-theme="dark"] .ui-ai-flash {
-    animation: ui-ai-flash-ring-dark 820ms var(--ease-out-expo) backwards;
-  }
-  [data-validation-flash="true"] {
-    border-radius: 12px;
+  [data-validation-flash="true"]::after {
     animation: ui-validation-flash-ring 1.6s var(--ease-out-expo) backwards;
-  }
-  html[data-theme="dark"] [data-validation-flash="true"] {
-    animation: ui-validation-flash-ring-dark 1.6s var(--ease-out-expo) backwards;
   }
   .ui-ai-undo-pill {
     animation: ui-ai-undo-in var(--dur-base) var(--ease-spring) backwards;
@@ -793,6 +758,7 @@ html[data-theme="dark"] .ui-context-menu {
 
 /* ============================================================================
  * 5. 无障碍与减动效降级（prefers-reduced-motion: reduce）
+ *    覆盖本文件全部 @keyframes ui-*：transform 位移时长压至 0.01ms，循环脉冲/扫光全部停为静态态。
  * ============================================================================ */
 
 @media (prefers-reduced-motion: reduce) {
@@ -820,18 +786,65 @@ html[data-theme="dark"] .ui-context-menu {
     background: none;
     animation: none;
   }
-  .ui-ai-flash {
-    box-shadow: 0 0 0 1.5px rgba(245, 158, 11, 0.32);
+  /* 覆盖全部 ui-* 动画名：ui-overlay-in ui-overlay-out ui-dialog-in ui-dialog-out
+     ui-sheet-in ui-sheet-out ui-popover-in-down ui-popover-in-up ui-popover-out-down
+     ui-popover-out-up ui-tooltip-in ui-tooltip-from-bottom ui-tooltip-from-top
+     ui-tooltip-from-left ui-tooltip-from-right ui-side-panel-in ui-timeline-in
+     ui-empty-in ui-view-enter ui-view-fade ui-disclosure-in ui-typewriter-in
+     ui-fab-pop-in ui-fab-pop-out ui-queue-panel-in ui-queue-row-in
+     ui-status-banner-in ui-icon-pop ui-status-pulse ui-live-dot ui-live-ring-pulse
+     ui-settings-flash-pulse ui-pane-tab-attention-pulse ui-pane-body-attention-pulse
+     ui-thinking-caret ui-shimmer ui-ai-shimmer-sweep ui-chip-shimmer
+     ui-ai-sparkle-breathe ui-ai-undo-in ui-ai-flash-ring ui-validation-flash-ring
+     ui-toast-in ui-toast-out */
+  .ui-overlay,
+  [data-closing] .ui-overlay,
+  .ui-dialog,
+  [data-closing] .ui-dialog,
+  .ui-bottom-sheet,
+  [data-closing] .ui-bottom-sheet,
+  .ui-popover,
+  .ui-popover-up,
+  [data-closing] .ui-popover,
+  [data-closing] .ui-popover-up,
+  .ui-tooltip,
+  .ui-tooltip-surface,
+  .ui-side-panel,
+  .ui-view-enter,
+  .ui-view-fade,
+  .ui-timeline-fade,
+  .ui-disclosure-body,
+  .ui-typewriter,
+  .ui-timeline-item,
+  .ui-empty-state,
+  .ui-session-row,
+  .ui-fab-in,
+  [data-closing] .ui-fab-in,
+  .ui-queue-panel,
+  .ui-queue-row,
+  .ui-status-banner-in,
+  .ui-icon-pop,
+  .ui-status-pulse,
+  .ui-live-dot,
+  .ui-thinking-caret,
+  .ui-ai-trigger-busy,
+  .ui-ai-shimmer-bar,
+  .ui-ai-sparkle-busy,
+  .ui-ai-undo-pill,
+  .ui-ai-popover,
+  [data-closing] .ui-ai-popover,
+  .ui-global-toast,
+  [data-closing] .ui-global-toast {
+    animation: none !important;
+    transform: none !important;
   }
-  html[data-theme="dark"] .ui-ai-flash {
-    box-shadow: 0 0 0 1.5px rgba(251, 191, 36, 0.38);
+  .ui-ai-flash::after {
+    animation: none;
+    opacity: 0.72;
   }
-  [data-validation-flash="true"] {
-    border-radius: 12px;
-    box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.45);
-  }
-  html[data-theme="dark"] [data-validation-flash="true"] {
-    box-shadow: 0 0 0 2px rgba(248, 113, 113, 0.55);
+  [data-validation-flash="true"]::after {
+    animation: none;
+    opacity: 0.78;
   }
   .ui-settings-flash::after,
   [data-settings-flash="true"]::after {

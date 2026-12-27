@@ -43,6 +43,7 @@ import { MobileLongPressMenu, type MobileLongPressPayload } from './MobileLongPr
 import { isRemoteNodeId } from '../nodes/node-routing';
 import { summarizeNodeConnections } from '../nodes/node-onboarding';
 import { showToast as showGlobalToast } from '../Toast';
+import { ExitGate } from '../ExitGate';
 import { SheetHost } from './SheetHost';
 import { useMobileSheetStore } from './sheet-store';
 import { closeAllSwipeRows } from './SwipeRow';
@@ -579,7 +580,7 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
       className="ui-phone-shell relative flex h-full w-full flex-col overflow-hidden bg-canvas text-zinc-900"
     >
       {/* Root Tab Area (`z-10`) */}
-      <div className="relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden">
+      <div className="ui-phone-root-stage relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden">
         <SectionErrorBoundary
           scope={`phone-tab:${activeTab}`}
           resetKey={`${activeTab}:${primarySession?.id ?? ''}`}
@@ -752,12 +753,14 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
       </div>
 
       {/* Push Detail Stack (`z-30+`) */}
-      {topPush && (
-        <div
-          key={`${topPush.kind}:${'workstreamId' in topPush ? topPush.workstreamId : 'sessionId' in topPush ? topPush.sessionId : 'root'}`}
-          className="ui-phone-push-page absolute inset-0 bg-canvas"
-          style={{ zIndex: 30 + pushStack.length }}
-        >
+      <ExitGate open={Boolean(topPush)} ms={180}>
+        {topPush && (
+          <div
+            key={`${topPush.kind}:${'workstreamId' in topPush ? topPush.workstreamId : 'sessionId' in topPush ? topPush.sessionId : 'root'}`}
+            data-testid="mobile-push-page"
+            className="ui-phone-push-page absolute inset-0 bg-canvas"
+            style={{ zIndex: 30 + pushStack.length }}
+          >
           <SectionErrorBoundary
             scope={`phone-push:${topPush.kind}`}
             resetKey={`${topPush.kind}:${'workstreamId' in topPush ? topPush.workstreamId : 'sessionId' in topPush ? topPush.sessionId : 'root'}`}
@@ -884,8 +887,9 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
             );
           })()}
           </SectionErrorBoundary>
-        </div>
-      )}
+          </div>
+        )}
+      </ExitGate>
 
       {/* Bottom 4-Tab Bar (`z-40`) */}
       <MobileTabBar

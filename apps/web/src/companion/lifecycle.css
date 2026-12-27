@@ -34,13 +34,13 @@ html[data-theme="dark"] .ui-handoff-flag { color: rgb(253 186 116); }
 /* ---------- 年龄条 ---------- */
 .ui-age-bar { position: relative; height: 6px; border-radius: 999px; background: linear-gradient(90deg, rgb(254 243 199) 0 15%, rgb(228 228 231) 15% 45%, rgb(224 231 255) 45% 80%, rgb(237 233 254) 80% 100%); }
 html[data-theme="dark"] .ui-age-bar { background: linear-gradient(90deg, rgb(116 82 20 / .75) 0 15%, rgb(69 69 69) 15% 45%, rgb(55 48 163 / .7) 45% 80%, rgb(91 33 182 / .7) 80% 100%); }
-.ui-age-bar-fill { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: rgb(var(--zinc-800)); transition: width .6s var(--ease-out-quint, ease-out); }
+.ui-age-bar-fill { position: absolute; inset: 0 auto 0 0; border-radius: inherit; background: rgb(var(--zinc-800)); transition: width .6s var(--ease-out-expo, ease-out); }
 .ui-age-bar-tick { position: absolute; top: -2px; width: 1px; height: 10px; background: rgb(var(--zinc-400)); }
 
 /* ---------- 交接仪式 ---------- */
 .ui-ceremony-stage { position: relative; display: flex; align-items: flex-end; justify-content: center; gap: 28px; height: 150px; overflow: hidden; border-radius: 14px; background: radial-gradient(120% 90% at 50% 100%, rgb(var(--zinc-50)) 0%, rgb(var(--zinc-100)) 60%, rgb(var(--rail)) 100%); }
 .ui-ceremony-ground { position: absolute; left: 10%; right: 10%; bottom: 28px; height: 1px; background: rgb(var(--zinc-300)); }
-.ui-ceremony-cat { position: relative; z-index: 1; margin-bottom: 26px; transition: opacity .6s ease, transform .6s var(--ease-out-quint, ease-out); }
+.ui-ceremony-cat { position: relative; z-index: 1; margin-bottom: 26px; transition: opacity .6s ease, transform .6s var(--ease-out-expo, ease-out); }
 .ui-ceremony-cat[data-hidden] { opacity: 0; transform: translateY(16px) scale(.6); }
 .ui-ceremony-tag { position: absolute; left: 50%; bottom: -14px; translate: -50% 0; white-space: nowrap; font-size: 10.5px; color: rgb(var(--zinc-500)); transition: opacity .4s ease; }
 /* 老猫走远时名牌先淡出，免得缩小后压在地平线上。 */
@@ -48,7 +48,7 @@ html[data-theme="dark"] .ui-age-bar { background: linear-gradient(90deg, rgb(116
 .ui-ceremony-notes { position: absolute; left: 0; right: 0; top: 30px; height: 24px; pointer-events: none; }
 .ui-ceremony-note { position: absolute; left: 34%; top: 0; width: 18px; height: 14px; border-radius: 2px; opacity: 0; box-shadow: 0 1px 2px rgb(0 0 0 / .12); }
 .ui-ceremony-paws { display: flex; justify-content: center; gap: 10px; }
-.ui-ceremony-paw { color: rgb(var(--zinc-300)); transition: color .35s ease, transform .35s var(--spring-soft, ease-out); }
+.ui-ceremony-paw { color: rgb(var(--zinc-300)); transition: color .35s ease, transform .35s var(--ease-spring, ease-out); }
 .ui-ceremony-paw[data-status="done"] { color: rgb(var(--zinc-800)); }
 .ui-ceremony-paw[data-status="active"] { color: rgb(245 158 11); }
 .ui-ceremony-paw[data-status="failed"] { color: rgb(220 38 38); }
@@ -57,7 +57,7 @@ html[data-theme="dark"] .ui-ceremony-paw[data-status="failed"] { color: rgb(248 
 @media (prefers-reduced-motion: no-preference) {
   .ui-ceremony-cat[data-act="wave"] { animation: ui-ceremony-wave 1.4s ease-in-out infinite; transform-origin: 50% 100%; }
   .ui-ceremony-cat[data-act="leave"] { animation: ui-ceremony-leave 2.4s ease-in forwards; }
-  .ui-ceremony-cat[data-act="pop"] { animation: ui-ceremony-pop .9s var(--spring-soft, ease-out) both; transform-origin: 50% 100%; }
+  .ui-ceremony-cat[data-act="pop"] { animation: ui-ceremony-pop .9s var(--ease-spring, ease-out) both; transform-origin: 50% 100%; }
   .ui-ceremony-cat[data-act="bounce"] { animation: ui-ceremony-bounce 1.6s ease-in-out infinite; transform-origin: 50% 100%; }
   .ui-ceremony-note[data-flying] { animation: ui-ceremony-fly 1.8s ease-in-out infinite; }
   .ui-ceremony-paw[data-status="active"] { animation: ui-ceremony-paw 1s ease-in-out infinite; }

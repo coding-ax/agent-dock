@@ -10,6 +10,7 @@ import {
   type WorkstreamView
 } from '@agent-dock/agent-dock-shared';
 import { api } from '../api';
+import { ExitGate } from '../ExitGate';
 import { formatLocalizedRelativeTime, useBi, useLocale } from '../i18n';
 import { HoverTooltip } from '../HoverTooltip';
 import { copyText } from '../session-context-menu';
@@ -320,21 +321,26 @@ export function WorkstreamsView({
     );
   };
 
-  const inspectorNode = inspector.open && snapshot ? (
-    <StewardInspector
-      mode={panelMode}
-      snapshot={snapshot}
-      hub={hub}
-      {...(inspector.focusId ? { focusWorkstreamId: inspector.focusId } : {})}
-      {...(inspector.tab ? { initialTab: inspector.tab } : {})}
-      {...(inspector.confirmEnable ? { initialConfirmEnable: true } : {})}
-      onClearFocus={() => setInspector({ open: true, tab: 'changes' })}
-      onClose={() => setInspector({ open: false })}
-      {...((mainSessionId || inboxCount > 0) ? { onOpenInbox: cardKey => onOpenInbox(cardKey) } : {})}
-      {...(onOpenStewardInPane ? { onOpenStewardInPane: sessionId => { setInspector({ open: false }); onOpenStewardInPane(sessionId); } } : {})}
-      onUndoHint={(text, undo) => toast.show(text, undo ? { undo } : undefined)}
-    />
-  ) : null;
+  const inspectorOpen = Boolean(inspector.open && snapshot);
+  const inspectorNode = (
+    <ExitGate open={inspectorOpen} ms={180}>
+      {inspectorOpen && snapshot && (
+        <StewardInspector
+          mode={panelMode}
+          snapshot={snapshot}
+          hub={hub}
+          {...(inspector.focusId ? { focusWorkstreamId: inspector.focusId } : {})}
+          {...(inspector.tab ? { initialTab: inspector.tab } : {})}
+          {...(inspector.confirmEnable ? { initialConfirmEnable: true } : {})}
+          onClearFocus={() => setInspector({ open: true, tab: 'changes' })}
+          onClose={() => setInspector({ open: false })}
+          {...((mainSessionId || inboxCount > 0) ? { onOpenInbox: cardKey => onOpenInbox(cardKey) } : {})}
+          {...(onOpenStewardInPane ? { onOpenStewardInPane: sessionId => { setInspector({ open: false }); onOpenStewardInPane(sessionId); } } : {})}
+          onUndoHint={(text, undo) => toast.show(text, undo ? { undo } : undefined)}
+        />
+      )}
+    </ExitGate>
+  );
 
   return (
     <div ref={rootRef} data-testid="workstreams-view" className="relative flex h-full min-w-0 flex-1 flex-col overflow-clip bg-canvas">

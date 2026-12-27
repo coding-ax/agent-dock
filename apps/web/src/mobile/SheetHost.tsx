@@ -1,5 +1,6 @@
 import { memo, useCallback, useEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react';
 import { ChevronLeft, X } from 'lucide-react';
+import { ExitGate } from '../ExitGate';
 import { useBi } from '../i18n';
 import { useMobileSheetStore } from './sheet-store';
 
@@ -83,8 +84,6 @@ export const SheetHost = memo(function SheetHost() {
     }
   }, [closeSheet, detent, setDetent, topFrame?.expandable]);
 
-  if (!topFrame) return null;
-
   const heightClass = detent === 'full'
     ? 'h-[calc(100%-var(--m-sat)-8px)]'
     : detent === 'half'
@@ -92,73 +91,77 @@ export const SheetHost = memo(function SheetHost() {
       : 'max-h-[calc(100%-var(--m-sat)-16px)]';
 
   return (
-    <div
-      data-testid="mobile-sheet-host"
-      data-sheet-id={topFrame.id}
-      data-sheet-depth={stack.length}
-      className="absolute inset-0 z-[70] flex flex-col justify-end"
-    >
-      <div
-        data-testid="mobile-sheet-scrim"
-        onClick={closeSheet}
-        className="absolute inset-0 bg-scrim/30 dark:bg-scrim/55"
-      />
-      <div
-        ref={sheetRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label={topFrame.title}
-        data-testid={topFrame.testId ?? 'mobile-sheet-surface'}
-        className={`ui-phone-sheet relative flex w-full flex-col overflow-hidden rounded-t-[22px] bg-[rgb(var(--elevated))] text-zinc-900 ${heightClass}`}
-      >
+    <ExitGate open={Boolean(topFrame)} ms={220}>
+      {topFrame && (
         <div
-          data-testid="mobile-sheet-grabber"
-          onPointerDown={onGrabPointerDown}
-          onPointerMove={onGrabPointerMove}
-          onPointerUp={endGrabDrag}
-          onPointerCancel={endGrabDrag}
-          className="grid h-6 shrink-0 cursor-grab touch-none place-items-center active:cursor-grabbing"
-          aria-hidden="true"
+          data-testid="mobile-sheet-host"
+          data-sheet-id={topFrame.id}
+          data-sheet-depth={stack.length}
+          className="absolute inset-0 z-[70] flex flex-col justify-end"
         >
-          <span className="h-[5px] w-9 rounded-full bg-zinc-300 dark:bg-zinc-600"/>
-        </div>
-        <header className="flex shrink-0 items-center gap-1.5 px-4 pb-2">
-          {canGoBack && (
-            <button
-              type="button"
-              data-testid="mobile-sheet-back"
-              onClick={popSheet}
-              aria-label={L('返回上一层', 'Back')}
-              className="-ml-2 grid h-11 w-11 shrink-0 place-items-center rounded-xl text-zinc-600 active:bg-zinc-100"
-            >
-              <ChevronLeft size={22}/>
-            </button>
-          )}
-          <div className="flex min-w-0 flex-1 items-baseline gap-2">
-            <h3 className="m-0 truncate text-[17px] font-semibold tracking-tight text-zinc-900">
-              {topFrame.title}
-            </h3>
-            {topFrame.subtitle && (
-              <span className="truncate text-[12.5px] font-normal text-zinc-500">
-                {topFrame.subtitle}
-              </span>
-            )}
-          </div>
-          {topFrame.headerRight}
-          <button
-            type="button"
-            data-testid="mobile-sheet-close"
+          <div
+            data-testid="mobile-sheet-scrim"
             onClick={closeSheet}
-            aria-label={L('关闭面板', 'Close sheet')}
-            className="-mr-2 grid h-11 w-11 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-100"
+            className="ui-phone-sheet-scrim absolute inset-0 bg-scrim/35"
+          />
+          <div
+            ref={sheetRef}
+            role="dialog"
+            aria-modal="true"
+            aria-label={topFrame.title}
+            data-testid={topFrame.testId ?? 'mobile-sheet-surface'}
+            className={`ui-phone-sheet relative flex w-full flex-col overflow-hidden rounded-t-2xl bg-elevated text-zinc-900 shadow-3 ${heightClass}`}
           >
-            <X size={20}/>
-          </button>
-        </header>
-        <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-3">
-          {topFrame.content}
+            <div
+              data-testid="mobile-sheet-grabber"
+              onPointerDown={onGrabPointerDown}
+              onPointerMove={onGrabPointerMove}
+              onPointerUp={endGrabDrag}
+              onPointerCancel={endGrabDrag}
+              className="grid h-6 shrink-0 cursor-grab touch-none place-items-center active:cursor-grabbing"
+              aria-hidden="true"
+            >
+              <span className="h-1 w-9 rounded-full bg-zinc-300"/>
+            </div>
+            <header className="flex shrink-0 items-center gap-1.5 px-4 pb-2">
+              {canGoBack && (
+                <button
+                  type="button"
+                  data-testid="mobile-sheet-back"
+                  onClick={popSheet}
+                  aria-label={L('返回上一层', 'Back')}
+                  className="-ml-2 grid h-11 w-11 shrink-0 place-items-center rounded-xl text-zinc-600 active:bg-zinc-100"
+                >
+                  <ChevronLeft size={20} strokeWidth={1.75}/>
+                </button>
+              )}
+              <div className="flex min-w-0 flex-1 items-baseline gap-2">
+                <h3 className="m-0 truncate text-title text-zinc-900">
+                  {topFrame.title}
+                </h3>
+                {topFrame.subtitle && (
+                  <span className="truncate text-caption text-zinc-500">
+                    {topFrame.subtitle}
+                  </span>
+                )}
+              </div>
+              {topFrame.headerRight}
+              <button
+                type="button"
+                data-testid="mobile-sheet-close"
+                onClick={closeSheet}
+                aria-label={L('关闭面板', 'Close sheet')}
+                className="-mr-2 grid h-11 w-11 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-100"
+              >
+                <X size={20} strokeWidth={1.75}/>
+              </button>
+            </header>
+            <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-3">
+              {topFrame.content}
+            </div>
+          </div>
         </div>
-      </div>
-    </div>
+      )}
+    </ExitGate>
   );
 });

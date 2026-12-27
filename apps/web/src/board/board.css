@@ -242,9 +242,16 @@ html[data-theme="dark"] {
   0% { opacity: 0; transform: translate(-50%, -8px) scale(0.96); }
   100% { opacity: 1; transform: translate(-50%, 0) scale(1); }
 }
+@keyframes ui-tidy-banner-out {
+  0% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+  100% { opacity: 0; transform: translate(-50%, -8px) scale(0.96); }
+}
 
 .ui-board-tidy-banner {
-  animation: ui-tidy-banner-in var(--dur-panel, 240ms) var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1));
+  animation: ui-tidy-banner-in var(--dur-panel, 240ms) var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) backwards;
+}
+[data-closing] .ui-board-tidy-banner {
+  animation: ui-tidy-banner-out var(--dur-base, 180ms) var(--ease-in-quick, cubic-bezier(.4, 0, 1, 1)) forwards;
 }
 
 /* 看板详情侧滑抽屉进退场（配合 ExitGate 实现丝滑阻尼滑入滑出） */
@@ -269,7 +276,7 @@ html[data-theme="dark"] {
   animation: ui-board-drawer-in var(--dur-panel, 240ms) var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) backwards;
 }
 [data-closing] .ui-board-drawer {
-  animation: ui-board-drawer-out var(--dur-base, 180ms) var(--ease-swift, cubic-bezier(.2, 0, 0, 1)) forwards;
+  animation: ui-board-drawer-out var(--dur-base, 180ms) var(--ease-in-quick, cubic-bezier(.4, 0, 1, 1)) forwards;
 }
 .ui-board-drawer-scrim {
   -webkit-backdrop-filter: blur(3px);
@@ -277,7 +284,7 @@ html[data-theme="dark"] {
   animation: ui-board-scrim-in var(--dur-panel, 240ms) var(--ease-out-expo, ease-out) backwards;
 }
 [data-closing] .ui-board-drawer-scrim {
-  animation: ui-board-scrim-out var(--dur-base, 180ms) var(--ease-swift, ease-in) forwards;
+  animation: ui-board-scrim-out var(--dur-base, 180ms) var(--ease-in-quick, ease-in) forwards;
 }
 
 /* 减少动态效果的无障碍兜底 */
