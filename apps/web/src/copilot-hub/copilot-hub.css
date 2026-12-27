@@ -6,16 +6,16 @@
  * 动效只驱动 transform / opacity（折叠用 grid-template-rows），并在 prefers-reduced-motion 下整体降级为瞬时切换。
  */
 
-.ui-attn-dot { background: #d97706; }
-.ui-attn-text { color: #b45309; }
-html[data-theme="dark"] .ui-attn-dot { background: #eea43c; box-shadow: 0 0 0 3px rgba(238, 164, 60, .14); }
-html[data-theme="dark"] .ui-attn-text { color: #f2b65e; }
-.ui-attn-soft { background: rgba(217, 119, 6, .09); }
-html[data-theme="dark"] .ui-attn-soft { background: rgba(238, 164, 60, .12); }
-.ui-danger-text { color: #dc2626; }
-html[data-theme="dark"] .ui-danger-text { color: #f87171; }
-.ui-danger-soft { background: rgba(220, 38, 38, .08); }
-html[data-theme="dark"] .ui-danger-soft { background: rgba(248, 113, 113, .13); }
+.ui-attn-dot { background: rgb(var(--warning)); }
+.ui-attn-text { color: rgb(var(--warning)); }
+html[data-theme="dark"] .ui-attn-dot { background: rgb(var(--warning)); box-shadow: 0 0 0 3px rgb(var(--warning) / .14); }
+html[data-theme="dark"] .ui-attn-text { color: rgb(var(--warning)); }
+.ui-attn-soft { background: rgb(var(--warning) / .09); }
+html[data-theme="dark"] .ui-attn-soft { background: rgb(var(--warning) / .12); }
+.ui-danger-text { color: rgb(var(--danger)); }
+html[data-theme="dark"] .ui-danger-text { color: rgb(var(--danger)); }
+.ui-danger-soft { background: rgb(var(--danger) / .08); }
+html[data-theme="dark"] .ui-danger-soft { background: rgb(var(--danger) / .13); }
 
 /* 紧迫度分层：待查看结论使用柔和中性圆点，严防与「待拍板」琥珀警示混淆 */
 .ui-review-dot { background: rgb(var(--zinc-500)); }
@@ -24,28 +24,22 @@ html[data-theme="dark"] .ui-review-dot { background: rgb(var(--zinc-400)); box-s
 /* 输入框上方的唯一计数胶囊 */
 .ui-inbox-capsule {
   background: rgb(var(--elevated));
-  box-shadow: 0 0 0 1px rgb(0 0 0 / .08), 0 6px 18px -8px rgb(0 0 0 / .18);
-}
-html[data-theme="dark"] .ui-inbox-capsule {
-  box-shadow: 0 0 0 1px rgb(255 255 255 / .09), inset 0 1px 0 rgb(255 255 255 / .05), 0 8px 22px -8px rgb(0 0 0 / .6);
+  box-shadow: var(--shadow-2);
 }
 
 /* 停靠 / 浮层 / Sheet 三态面板 */
-.ui-inbox-overlay, .ui-steward-drawer { box-shadow: -28px 0 56px -32px rgb(0 0 0 / .18); }
-html[data-theme="dark"] .ui-inbox-overlay,
-html[data-theme="dark"] .ui-steward-drawer { box-shadow: -1px 0 0 rgb(255 255 255 / .06), -32px 0 64px -32px rgb(0 0 0 / .75); }
-.ui-inbox-sheet { box-shadow: 0 -1px 0 rgb(0 0 0 / .06), 0 -24px 48px -24px rgb(0 0 0 / .3); }
-html[data-theme="dark"] .ui-inbox-sheet { box-shadow: 0 -1px 0 rgb(255 255 255 / .07), inset 0 1px 0 rgb(255 255 255 / .04), 0 -24px 48px -24px rgb(0 0 0 / .7); }
+.ui-inbox-overlay, .ui-steward-drawer { box-shadow: var(--shadow-3); }
+.ui-inbox-sheet { box-shadow: var(--shadow-3); }
 html[data-theme="dark"] .ui-inbox-dock,
 html[data-theme="dark"] .ui-inbox-overlay,
 html[data-theme="dark"] .ui-steward-drawer,
-html[data-theme="dark"] .ui-inbox-sheet { background: rgb(28 28 28); }
+html[data-theme="dark"] .ui-inbox-sheet { background: rgb(var(--elevated)); }
 
 /* 事项行：球权圆点（唯一映射见 workstream-model.ballTone） */
-.ui-ws-dot-attn { background: #d97706; }
-html[data-theme="dark"] .ui-ws-dot-attn { background: #eea43c; box-shadow: 0 0 0 3px rgba(238, 164, 60, .14); }
-.ui-ws-dot-danger { background: #ef4444; }
-html[data-theme="dark"] .ui-ws-dot-danger { background: #f87171; box-shadow: 0 0 0 3px rgba(248, 113, 113, .14); }
+.ui-ws-dot-attn { background: rgb(var(--warning)); }
+html[data-theme="dark"] .ui-ws-dot-attn { background: rgb(var(--warning)); box-shadow: 0 0 0 3px rgb(var(--warning) / .14); }
+.ui-ws-dot-danger { background: rgb(var(--danger)); }
+html[data-theme="dark"] .ui-ws-dot-danger { background: rgb(var(--danger)); box-shadow: 0 0 0 3px rgb(var(--danger) / .14); }
 .ui-ws-dot-ai { background: rgb(var(--zinc-400)); }
 .ui-ws-dot-ai::after {
   content: ""; position: absolute; inset: -3px; border-radius: 9999px; border: 1px solid rgb(var(--zinc-400));
@@ -84,14 +78,14 @@ html[data-theme="dark"] .ui-ws-dot-danger { background: #f87171; box-shadow: 0 0
   color: rgb(var(--zinc-700));
 }
 .ui-ws-pill-attn {
-  border-color: rgba(217, 119, 6, .28);
-  background: rgba(217, 119, 6, .08);
-  color: #92400e;
+  border-color: rgb(var(--warning) / .28);
+  background: rgb(var(--warning) / .08);
+  color: rgb(var(--warning));
 }
 .ui-ws-pill-attn:hover {
-  border-color: rgba(217, 119, 6, .45);
-  background: rgba(217, 119, 6, .14);
-  color: #78350f;
+  border-color: rgb(var(--warning) / .45);
+  background: rgb(var(--warning) / .14);
+  color: rgb(var(--warning));
 }
 html[data-theme="dark"] .ui-ws-pill {
   border-color: rgb(var(--zinc-300) / .85);
@@ -114,14 +108,14 @@ html[data-theme="dark"] .ui-ws-pill-zero:hover {
   color: rgb(var(--zinc-700));
 }
 html[data-theme="dark"] .ui-ws-pill-attn {
-  border-color: rgba(238, 164, 60, .30);
-  background: rgba(238, 164, 60, .11);
-  color: #f3c178;
+  border-color: rgb(var(--warning) / .30);
+  background: rgb(var(--warning) / .11);
+  color: rgb(var(--warning));
 }
 html[data-theme="dark"] .ui-ws-pill-attn:hover {
-  border-color: rgba(238, 164, 60, .48);
-  background: rgba(238, 164, 60, .18);
-  color: #fad398;
+  border-color: rgb(var(--warning) / .48);
+  background: rgb(var(--warning) / .18);
+  color: rgb(var(--warning));
 }
 .ui-ws-pill-active,
 .ui-ws-pill-active:hover,
@@ -132,10 +126,10 @@ html[data-theme="dark"] .ui-ws-pill-active:hover {
   color: rgb(var(--accent-fg));
   transition: none;
 }
-.ui-ws-pill-dot-attn { background: #d97706; }
-html[data-theme="dark"] .ui-ws-pill-dot-attn { background: #eea43c; }
-.ui-ws-pill-active .ui-ws-pill-dot-attn { background: #f59e0b; }
-html[data-theme="dark"] .ui-ws-pill-active .ui-ws-pill-dot-attn { background: #b45309; }
+.ui-ws-pill-dot-attn { background: rgb(var(--warning)); }
+html[data-theme="dark"] .ui-ws-pill-dot-attn { background: rgb(var(--warning)); }
+.ui-ws-pill-active .ui-ws-pill-dot-attn { background: rgb(var(--warning)); }
+html[data-theme="dark"] .ui-ws-pill-active .ui-ws-pill-dot-attn { background: rgb(var(--warning)); }
 
 /* 阶段轨迹：细线连接 */
 .ui-ws-trail li + li::before {
@@ -150,15 +144,14 @@ html[data-theme="dark"] .ui-ws-pill-active .ui-ws-pill-dot-attn { background: #b
   content: ""; position: absolute; left: 3px; top: 8px; bottom: 8px; width: 1px; background: rgb(var(--zinc-200));
 }
 .ui-steward-ring { background: rgb(var(--bg)); box-shadow: inset 0 0 0 1.5px rgb(var(--zinc-400)); }
-html[data-theme="dark"] .ui-steward-ring { background: rgb(28 28 28); }
+html[data-theme="dark"] .ui-steward-ring { background: rgb(var(--elevated)); }
 
 /* 顶部居中的墨色提示条 */
 .ui-hub-toast {
   background: rgb(var(--accent)); color: rgb(var(--accent-fg));
-  box-shadow: 0 10px 30px -10px rgb(0 0 0 / .45);
+  box-shadow: var(--shadow-3);
 }
-html[data-theme="dark"] .ui-hub-toast { box-shadow: 0 0 0 1px rgb(255 255 255 / .08), 0 10px 30px -10px rgb(0 0 0 / .7); }
-.ui-hub-toast-error { background: #b91c1c; color: #fff; }
+.ui-hub-toast-error { background: rgb(var(--danger)); color: rgb(var(--on-danger)); }
 
 /* 时间线里被定位的原卡片：一次柔和描边脉冲（outline 不受卡片自身 overflow-hidden 裁剪，也不触发重排） */
 .ui-locate-flash { outline: 2px solid transparent; outline-offset: 4px; }

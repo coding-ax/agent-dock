@@ -1060,7 +1060,7 @@ html[data-theme="dark"] .ui-rich-table-wrap[data-table-viewer="true"] {
   padding: 0 7px;
   border-radius: 7px;
   border: 1px solid rgb(var(--zinc-200));
-  background: rgb(var(--white) / 0.92);
+  background: rgb(var(--surface) / 0.92);
   color: rgb(var(--zinc-600));
   font-family: var(--font-sans, system-ui, sans-serif);
   font-size: 11px;
@@ -1082,7 +1082,7 @@ html[data-theme="dark"] .ui-rich-table-wrap[data-table-viewer="true"] {
 .ui-rich-math-copy:hover {
   color: rgb(var(--zinc-900));
   border-color: rgb(var(--zinc-300));
-  background: rgb(var(--white));
+  background: rgb(var(--surface));
 }
 
 .ui-rich-math-copy[data-copied="true"] {

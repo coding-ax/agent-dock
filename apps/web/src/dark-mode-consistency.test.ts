@@ -75,4 +75,16 @@ describe('暗色模式一致性', () => {
     expect(richCss).toContain('html[data-theme="dark"] .ui-rich-callout');
     expect(richCss).toContain('html[data-theme="dark"] .ui-rich-callout[data-callout="important"]');
   });
+
+  it('index.css 在亮暗双模式下都定义语义状态色与三阶阴影 Token (G11)', () => {
+    const css = readFileSync(join(sourceDir, 'index.css'), 'utf8');
+    const darkIdx = css.indexOf(':root[data-theme="dark"]');
+    expect(darkIdx).toBeGreaterThan(0);
+    const lightPart = css.slice(0, darkIdx);
+    const darkPart = css.slice(darkIdx);
+    for (const token of ['--success:', '--warning:', '--danger:', '--info:', '--on-danger:', '--shadow-1:', '--shadow-2:', '--shadow-3:']) {
+      expect(lightPart, `:root 缺少 ${token}`).toContain(token);
+      expect(darkPart, `:root[data-theme="dark"] 缺少 ${token}`).toContain(token);
+    }
+  });
 });

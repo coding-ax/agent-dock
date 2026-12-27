@@ -148,6 +148,20 @@ describe('semantic theme token engine & WCAG contrast guard', () => {
     expect(defaultLightVars['--link']).toBe('37 99 235');
   });
 
+  it('emits semantic status RGB triplets (--success/--warning/--danger/--info/--on-danger) and shadow tokens for all 20 builtin themes', () => {
+    const rgbTripletRe = /^\d{1,3} \d{1,3} \d{1,3}$/;
+    for (const theme of BUILTIN_THEMES) {
+      const vars = themeToCssVariables(theme);
+      for (const key of ['--success', '--warning', '--danger', '--info', '--on-danger'] as const) {
+        expect(vars[key], `Theme ${theme.id} missing or invalid ${key}`).toMatch(rgbTripletRe);
+      }
+      expect(vars['--on-danger']).toBe('255 255 255');
+      expect(vars['--shadow-1']).toContain('var(--scrim)');
+      expect(vars['--shadow-2']).toContain('var(--scrim)');
+      expect(vars['--shadow-3']).toContain('var(--scrim)');
+    }
+  });
+
   it('resolves active theme across system polarity and explicit light/dark memory', () => {
     const prefs = {
       ...DEFAULT_THEME_PREFERENCES,

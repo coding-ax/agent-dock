@@ -161,4 +161,20 @@ describe('frontend theme engine & ThemeStudioDialog', () => {
     setPreviewTheme(BUILTIN_THEMES[2]!);
     setPreviewTheme(null);
   });
+
+  it('outputs valid RGB triplets for --success/--warning/--danger/--info across all 20 builtin themes (G11)', () => {
+    const rgbTripletRe = /^\d{1,3} \d{1,3} \d{1,3}$/;
+    expect(BUILTIN_THEMES).toHaveLength(20);
+    for (const theme of BUILTIN_THEMES) {
+      const vars = themeToCssVariables(theme);
+      expect(vars['--success'], `${theme.id} --success`).toMatch(rgbTripletRe);
+      expect(vars['--warning'], `${theme.id} --warning`).toMatch(rgbTripletRe);
+      expect(vars['--danger'], `${theme.id} --danger`).toMatch(rgbTripletRe);
+      expect(vars['--info'], `${theme.id} --info`).toMatch(rgbTripletRe);
+      expect(vars['--on-danger'], `${theme.id} --on-danger`).toBe('255 255 255');
+      expect(vars['--shadow-1'], `${theme.id} --shadow-1`).toBeTruthy();
+      expect(vars['--shadow-2'], `${theme.id} --shadow-2`).toBeTruthy();
+      expect(vars['--shadow-3'], `${theme.id} --shadow-3`).toBeTruthy();
+    }
+  });
 });

@@ -21,9 +21,13 @@
   --sky-50: 240 249 255; --sky-100: 224 242 254; --sky-200: 186 230 253;
   --blue-50: 239 246 255; --blue-100: 219 234 254; --blue-200: 191 219 254;
   --accent: 13 13 13; --accent-soft: 236 236 236; --accent-fg: 255 255 255; --link: 37 99 235; --bubble: 244 244 244; --code-bg: 247 247 247;
+  --success: 22 163 74; --warning: 217 119 6; --danger: 220 38 38; --info: 37 99 235; --on-danger: 255 255 255;
   --chart-1: 13 13 13; --chart-2: 37 99 235; --chart-3: 5 150 105; --chart-4: 217 119 6; --chart-5: 147 51 234; --chart-6: 13 148 136; --chart-other: 163 163 163; --chart-unrecorded: 212 212 212;
   /* 弹窗遮罩：独立于 zinc 阶，暗色下不随 --zinc-950 反色变白 */
   --scrim: 0 0 0;
+  --shadow-1: 0 1px 2px rgb(var(--scrim) / .05);
+  --shadow-2: 0 8px 24px -8px rgb(var(--scrim) / .14), 0 0 0 1px rgb(var(--zinc-200));
+  --shadow-3: 0 24px 64px -16px rgb(var(--scrim) / .24), 0 0 0 1px rgb(var(--zinc-200));
 }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -37,8 +41,12 @@
   --sky-50: 18 42 62; --sky-100: 22 58 86; --sky-200: 30 82 118;
   --blue-50: 22 38 70; --blue-100: 28 52 96; --blue-200: 38 70 126;
   --accent: 236 236 236; --accent-soft: 53 53 53; --accent-fg: 23 23 23; --link: 122 167 255; --bubble: 47 47 47; --code-bg: 26 26 26;
+  --success: 74 222 128; --warning: 251 191 36; --danger: 248 113 113; --info: 122 167 255; --on-danger: 255 255 255;
   --chart-1: 236 236 236; --chart-2: 122 167 255; --chart-3: 52 211 153; --chart-4: 251 191 36; --chart-5: 192 132 252; --chart-6: 45 212 191; --chart-other: 111 111 111; --chart-unrecorded: 69 69 69;
   --scrim: 0 0 0;
+  --shadow-1: 0 1px 2px rgb(var(--scrim) / .35);
+  --shadow-2: 0 12px 32px -8px rgb(var(--scrim) / .55), 0 0 0 1px rgb(var(--zinc-300) / .6);
+  --shadow-3: 0 28px 72px -12px rgb(var(--scrim) / .7), 0 0 0 1px rgb(var(--zinc-300) / .7);
 }
 
 * { box-sizing: border-box; }
@@ -90,7 +98,7 @@ input:focus, input:focus-visible, textarea:focus, textarea:focus-visible, select
 .ui-field:hover:not(:disabled):not(:focus), .ui-field-within:hover:not(:focus-within) { border-color: rgb(var(--zinc-400)); }
 .ui-field:focus, .ui-field:focus-visible, .ui-field-within:focus-within,
 button.ui-field[aria-expanded="true"] { border-color: rgb(var(--accent)) !important; box-shadow: 0 0 0 3px rgb(var(--accent) / .14) !important; }
-.ui-field[aria-invalid="true"], .ui-field[aria-invalid="true"]:focus { border-color: #fca5a5 !important; box-shadow: 0 0 0 3px rgba(248, 113, 113, .16) !important; }
+.ui-field[aria-invalid="true"], .ui-field[aria-invalid="true"]:focus { border-color: rgb(var(--danger)) !important; box-shadow: 0 0 0 3px rgb(var(--danger) / .16) !important; }
 /* iOS Safari：聚焦字号 <16px 的输入控件时会自动放大整页（focus zoom，实测 scale≈1.14），
    导致气泡被裁、composer 被顶出可视区。移动端（<=767px）及触屏小屏下统一把可编辑控件字号锁到 16px，
    含原生表单、ProseMirror、CodeMirror 与 AntD 输入控件，从源头禁止聚焦缩放；桌面端仍沿用各处设计字号。 */

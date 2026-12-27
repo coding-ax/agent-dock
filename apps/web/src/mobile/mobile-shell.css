@@ -15,11 +15,11 @@
   --m-ease: cubic-bezier(.16, 1, .3, 1);
   --m-spring: cubic-bezier(.34, 1.56, .64, 1);
   --m-swift: cubic-bezier(.4, 0, .2, 1);
-  --m-amber: #c97a06;
-  --m-amber-dot: #e0920f;
-  --m-amber-soft: rgba(224, 146, 15, .12);
-  --m-red: #d92d20;
-  --m-red-soft: rgba(217, 45, 32, .08);
+  --m-amber: rgb(var(--warning));
+  --m-amber-dot: rgb(var(--warning));
+  --m-amber-soft: rgb(var(--warning) / .12);
+  --m-red: rgb(var(--danger));
+  --m-red-soft: rgb(var(--danger) / .08);
 
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Helvetica Neue", system-ui, sans-serif;
   -webkit-tap-highlight-color: transparent;
@@ -27,11 +27,11 @@
 }
 
 html[data-theme="dark"] .ui-phone-shell {
-  --m-amber: #eea43c;
-  --m-amber-dot: #eea43c;
-  --m-amber-soft: rgba(238, 164, 60, .14);
-  --m-red: #f87171;
-  --m-red-soft: rgba(248, 113, 113, .12);
+  --m-amber: rgb(var(--warning));
+  --m-amber-dot: rgb(var(--warning));
+  --m-amber-soft: rgb(var(--warning) / .14);
+  --m-red: rgb(var(--danger));
+  --m-red-soft: rgb(var(--danger) / .12);
 }
 
 .ui-phone-shell code,
@@ -69,13 +69,9 @@ html[data-theme="dark"] .ui-phone-shell {
 }
 
 .ui-phone-tab-badge {
-  background: var(--m-amber-dot);
-  color: #ffffff;
+  background: rgb(var(--danger));
+  color: rgb(var(--on-danger));
   box-shadow: 0 0 0 2px rgb(var(--bg));
-}
-
-html[data-theme="dark"] .ui-phone-tab-badge {
-  color: #171717;
 }
 
 /* 移动端紧迫度分层：仅「待查看结论」无待拍板时用柔和中性圆点，数字琥珀角标专属于「待拍板」 */
@@ -91,7 +87,7 @@ html[data-theme="dark"] .ui-phone-tab-soft-dot {
 /* ---------- Push Stack (z-30+) ---------- */
 .ui-phone-push-page {
   animation: ui-phone-push-in 300ms var(--m-ease) both;
-  box-shadow: -10px 0 28px rgba(0, 0, 0, 0.1);
+  box-shadow: var(--shadow-3);
 }
 
 @keyframes ui-phone-push-in {
@@ -110,12 +106,8 @@ html[data-theme="dark"] .ui-phone-tab-soft-dot {
 /* ---------- Singleton Bottom Sheet (Safe-area surface #4, z-70) ---------- */
 .ui-phone-sheet {
   padding-bottom: max(12px, var(--m-sab));
-  box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.14);
+  box-shadow: var(--shadow-3);
   animation: ui-phone-sheet-up 320ms var(--m-ease) both;
-}
-
-html[data-theme="dark"] .ui-phone-sheet {
-  box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.5), inset 0 1px 0 rgba(255, 255, 255, 0.06);
 }
 
 @keyframes ui-phone-sheet-up {
@@ -160,8 +152,8 @@ html[data-theme="dark"] .ui-phone-sheet {
 
 /* ---------- Composer Phone Mode ---------- */
 .ui-phone-chips-scroll {
-  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
-  mask-image: linear-gradient(to right, #000 calc(100% - 22px), transparent);
+  -webkit-mask-image: linear-gradient(to right, black calc(100% - 22px), transparent);
+  mask-image: linear-gradient(to right, black calc(100% - 22px), transparent);
 }
 
 /* ---------- Wide Tables on Phone: Unified Sticky + Full-Height Cover ---------- */
@@ -237,13 +229,13 @@ html[data-theme="dark"] .ui-phone-sheet {
   width: 27px;
   height: 27px;
   border-radius: 9999px;
-  background: #ffffff;
-  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.18);
+  background: rgb(var(--surface));
+  box-shadow: var(--shadow-1);
   transition: transform 240ms var(--m-spring);
 }
 
 html[data-theme="dark"] .ui-phone-switch[aria-checked="true"]::after {
-  background: #171717;
+  background: rgb(var(--accent-fg));
 }
 
 .ui-phone-switch[aria-checked="true"]::after {

@@ -19,7 +19,21 @@ export default {
         white: v('surface'),
         zinc: scale('zinc', [50, 100, 200, 300, 400, 500, 600, 700, 800, 900, 950]),
         red: tinted('red'), amber: tinted('amber'), orange: tinted('orange'), emerald: tinted('emerald'), blue: tinted('blue'), sky: tinted('sky'),
-        accent: v('accent'), 'accent-soft': v('accent-soft'), 'accent-fg': v('accent-fg'), canvas: v('bg'), rail: v('rail'), elevated: v('elevated'), link: v('link'), ink: v('ink'), scrim: v('scrim')
+        accent: v('accent'), 'accent-soft': v('accent-soft'), 'accent-fg': v('accent-fg'), canvas: v('bg'), rail: v('rail'), elevated: v('elevated'), link: v('link'), ink: v('ink'), scrim: v('scrim'),
+        success: v('success'), warning: v('warning'), danger: v('danger'), info: v('info'), 'on-danger': v('on-danger')
+      },
+      boxShadow: {
+        1: 'var(--shadow-1)',
+        2: 'var(--shadow-2)',
+        3: 'var(--shadow-3)'
+      },
+      fontSize: {
+        micro: ['11px', { lineHeight: '16px', fontWeight: '500' }],
+        caption: ['12px', { lineHeight: '18px' }],
+        body: ['13px', { lineHeight: '20px' }],
+        title: ['15px', { lineHeight: '22px', fontWeight: '600' }],
+        heading: ['18px', { lineHeight: '26px', fontWeight: '600', letterSpacing: '-0.01em' }],
+        display: ['24px', { lineHeight: '32px', fontWeight: '600', letterSpacing: '-0.015em' }]
       },
       fontFamily: { sans: ['"Fira Code"', '-apple-system', 'BlinkMacSystemFont', '"PingFang SC"', '"Segoe UI"', '"Helvetica Neue"', '"Microsoft YaHei"', 'sans-serif'], mono: ['"Fira Code"', 'SFMono-Regular', 'ui-monospace', 'Menlo', 'monospace'] }
     }

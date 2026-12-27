@@ -1426,6 +1426,22 @@ export function themeToCssVariables(theme: CustomTheme): Record<string, string> 
     '--accent-fg': hexToRgbTriplet(t.accentForeground),
     '--link': hexToRgbTriplet(linkColor),
 
+    // 语义状态 RGB 三元组与层级阴影（与 index.css 兜底声明一一对齐，覆盖 20 套内置与自定义主题）
+    '--success': hexToRgbTriplet(t.success),
+    '--warning': hexToRgbTriplet(t.warning),
+    '--danger': hexToRgbTriplet(t.danger),
+    '--info': hexToRgbTriplet(t.info),
+    '--on-danger': '255 255 255',
+    '--shadow-1': dark
+      ? '0 1px 2px rgb(var(--scrim) / .35)'
+      : '0 1px 2px rgb(var(--scrim) / .05)',
+    '--shadow-2': dark
+      ? '0 12px 32px -8px rgb(var(--scrim) / .55), 0 0 0 1px rgb(var(--zinc-300) / .6)'
+      : '0 8px 24px -8px rgb(var(--scrim) / .14), 0 0 0 1px rgb(var(--zinc-200))',
+    '--shadow-3': dark
+      ? '0 28px 72px -12px rgb(var(--scrim) / .7), 0 0 0 1px rgb(var(--zinc-300) / .7)'
+      : '0 24px 64px -16px rgb(var(--scrim) / .24), 0 0 0 1px rgb(var(--zinc-200))',
+
     // 图表系列色（20 套主题 + 亮暗双模自动派生）
     '--chart-1': hexToRgbTriplet(chart1),
     '--chart-2': hexToRgbTriplet(chart2),
