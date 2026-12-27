@@ -43,6 +43,7 @@ import { MobileLongPressMenu, type MobileLongPressPayload } from './MobileLongPr
 import { isRemoteNodeId } from '../nodes/node-routing';
 import { summarizeNodeConnections } from '../nodes/node-onboarding';
 import { MobileToast, type MobileToastState } from './MobileToast';
+import { ExitGate } from '../ExitGate';
 import { SheetHost } from './SheetHost';
 import { useMobileSheetStore } from './sheet-store';
 import { closeAllSwipeRows } from './SwipeRow';
@@ -773,7 +774,8 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
         </SectionErrorBoundary>
       </div>
 
-      {/* Push Detail Stack (`z-30+`) */}
+      {/* Push Detail Stack (`z-30+`) with paired slide-out exit */}
+      <ExitGate open={Boolean(topPush)} ms={240}>
       {topPush && (
         <div
           key={`${topPush.kind}:${'workstreamId' in topPush ? topPush.workstreamId : 'sessionId' in topPush ? topPush.sessionId : 'root'}`}
@@ -908,6 +910,7 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
           </SectionErrorBoundary>
         </div>
       )}
+      </ExitGate>
 
       {/* Bottom 4-Tab Bar (`z-40`) */}
       <MobileTabBar

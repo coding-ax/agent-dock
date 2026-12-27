@@ -5,6 +5,7 @@ import { ArrowRight, ChevronDown, CircleAlert, CircleCheck, Dices, Eye, LoaderCi
 import { formatModelDisplayId } from '@agent-dock/agent-dock-shared';
 import { api, type Agent, type AgentModel, type AssistantState, type HandoffSuccessorConfig, type HandoffView, type LifecycleReason, type Session } from '../api';
 import { CompactSelect } from '../CompactSelect';
+import { Disclosure } from '../Disclosure';
 import { buildConcreteModelSelectState, buildConcreteReasoningEffortState } from '../ModelSelect';
 import { agentModelsQueryKey, loadAgentModels, readCachedAgentModels } from '../model-cache';
 import { useModalFocusTrap } from '../useModalFocusTrap';
@@ -357,6 +358,7 @@ function InviteBody({
     value: reasoningEffort,
     locale
   });
+  const [configOpen, setConfigOpen] = useState(false);
   const agentLabel = agents.find(agent => agent.id === agentId)?.name ?? (agentId || L("当前 Agent", "Current Agent"));
   const modelLabel = modelState.displayValue
     ? (models.find(item => item.id === modelState.displayValue)?.name || formatModelDisplayId(modelState.displayValue))
@@ -387,55 +389,64 @@ function InviteBody({
       <button type="button" onClick={() => onName(pickKittenName(name.trim() || currentName))} aria-label={L("随机换一个名字", "Randomize name")} title={L("随机换一个名字", "Randomize name")} className="ui-dice grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"><Dices size={15}/></button>
       {name.trim() === currentName && <span className="text-[11.5px] text-zinc-400">{L("沿用原来的名字", "Keep same name")}</span>}
     </label>
-    <details className="group rounded-lg border border-zinc-200 bg-zinc-50/70 px-2.5 py-2" data-testid="successor-config">
-      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[12px] font-semibold text-zinc-600">
-        <ChevronDown size={13} className="shrink-0 transition-transform group-open:rotate-180"/>
+    <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 px-2.5 py-2" data-testid="successor-config">
+      <button
+        type="button"
+        aria-expanded={configOpen}
+        onClick={() => setConfigOpen(open => !open)}
+        className="flex w-full cursor-pointer items-center gap-1.5 text-left text-[12px] font-semibold text-zinc-600"
+      >
+        <ChevronDown size={13} className={`shrink-0 transition-transform duration-200 ${configOpen ? 'rotate-180' : ''}`}/>
         <span className="shrink-0">{L("接班配置", "Successor Configuration")}</span>
         <span className="truncate font-normal text-zinc-400">· {agentLabel} · {modelLabel} · {reasoningLabel}</span>
-      </summary>
-      <p className="mt-1 text-[11.5px] leading-5 text-zinc-500">{L("只影响新主会话，旧会话仍归档只读；不改就沿用当前配置。", "Applies only to the new main session; leave unchanged to inherit current settings.")}{modelsLoading ? L(" 正在读取可选模型…", " Loading available models…") : ''}</p>
-      <div className="mt-1.5 grid gap-2">
-        <label className="grid gap-1">
-          <span className="text-[11.5px] font-medium text-zinc-500">Agent</span>
-          <CompactSelect size="sm" value={agentId} placeholder={L("选择 Agent", "Select Agent")} disabledText={L("没有可用 Agent", "No available Agents")}
-            options={agents.map(agent => ({ value: agent.id, label: agent.name, agentId: agent.id }))} onChange={onAgent}/>
-        </label>
-        <label className="grid gap-1">
-          <span className="text-[11.5px] font-medium text-zinc-500">{L("模型", "Model")}</span>
-          <CompactSelect size="sm" value={modelState.displayValue} placeholder={L("选择模型", "Select model")} disabledText={L("该 Agent 暂未提供模型", "No models provided by this Agent")}
-            options={modelState.options}
-            onChange={onModel}/>
-        </label>
-        <label className="grid gap-1">
-          <span className="text-[11.5px] font-medium text-zinc-500">{L("思考深度", "Reasoning Effort")}</span>
-          <CompactSelect size="sm" value={reasoningState.displayValue} placeholder={L("选择思考深度", "Select reasoning effort")} disabledText={L("该 Agent 暂未提供可选强度", "No reasoning options provided")}
-            options={reasoningState.options}
-            onChange={onReasoning}/>
-        </label>
-        <label className="grid gap-1">
-          <span className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-zinc-500">
-            <span>{L("工作目录", "Workspace Directory")}</span>
-            {homeDirectory && cwd.trim() !== homeDirectory && (
-              <button type="button" onClick={() => onCwd(homeDirectory)} className="text-[11px] font-normal text-zinc-500 underline underline-offset-2 hover:text-zinc-900">
-                {L("切到主目录 (~)", "Switch to home (~)")}
-              </button>
-            )}
-          </span>
-          <input
-            value={cwd}
-            onChange={event => onCwd(event.target.value)}
-            placeholder={currentCwd || homeDirectory || '~'}
-            aria-label={L("接班工作目录", "Successor Workspace Directory")}
-            data-testid="handoff-successor-cwd"
-            spellCheck={false}
-            className="ui-field h-8 rounded-lg border border-zinc-300 bg-white px-2.5 font-mono text-[12px] text-zinc-800 outline-none"
-          />
-        </label>
-      </div>
-      <p className={`mt-1.5 text-[11.5px] ${customized ? 'text-amber-700' : 'text-zinc-400'}`}>
-        {customized ? L(`新主会话将使用 ${agentLabel} · ${modelLabel} · ${reasoningLabel}。`, `New main session will use ${agentLabel} · ${modelLabel} · ${reasoningLabel}.`) : L("未改动时逐项继承当前小猫。", "Unchanged fields inherit from the current companion.")}
-      </p>
-    </details>
+      </button>
+      <Disclosure open={configOpen}>
+        <div className="pt-1">
+          <p className="text-[11.5px] leading-5 text-zinc-500">{L("只影响新主会话，旧会话仍归档只读；不改就沿用当前配置。", "Applies only to the new main session; leave unchanged to inherit current settings.")}{modelsLoading ? L(" 正在读取可选模型…", " Loading available models…") : ''}</p>
+          <div className="mt-1.5 grid gap-2">
+            <label className="grid gap-1">
+              <span className="text-[11.5px] font-medium text-zinc-500">Agent</span>
+              <CompactSelect size="sm" value={agentId} placeholder={L("选择 Agent", "Select Agent")} disabledText={L("没有可用 Agent", "No available Agents")}
+                options={agents.map(agent => ({ value: agent.id, label: agent.name, agentId: agent.id }))} onChange={onAgent}/>
+            </label>
+            <label className="grid gap-1">
+              <span className="text-[11.5px] font-medium text-zinc-500">{L("模型", "Model")}</span>
+              <CompactSelect size="sm" value={modelState.displayValue} placeholder={L("选择模型", "Select model")} disabledText={L("该 Agent 暂未提供模型", "No models provided by this Agent")}
+                options={modelState.options}
+                onChange={onModel}/>
+            </label>
+            <label className="grid gap-1">
+              <span className="text-[11.5px] font-medium text-zinc-500">{L("思考深度", "Reasoning Effort")}</span>
+              <CompactSelect size="sm" value={reasoningState.displayValue} placeholder={L("选择思考深度", "Select reasoning effort")} disabledText={L("该 Agent 暂未提供可选强度", "No reasoning options provided")}
+                options={reasoningState.options}
+                onChange={onReasoning}/>
+            </label>
+            <label className="grid gap-1">
+              <span className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-zinc-500">
+                <span>{L("工作目录", "Workspace Directory")}</span>
+                {homeDirectory && cwd.trim() !== homeDirectory && (
+                  <button type="button" onClick={() => onCwd(homeDirectory)} className="text-[11px] font-normal text-zinc-500 underline underline-offset-2 hover:text-zinc-900">
+                    {L("切到主目录 (~)", "Switch to home (~)")}
+                  </button>
+                )}
+              </span>
+              <input
+                value={cwd}
+                onChange={event => onCwd(event.target.value)}
+                placeholder={currentCwd || homeDirectory || '~'}
+                aria-label={L("接班工作目录", "Successor Workspace Directory")}
+                data-testid="handoff-successor-cwd"
+                spellCheck={false}
+                className="ui-field h-8 rounded-lg border border-zinc-300 bg-white px-2.5 font-mono text-[12px] text-zinc-800 outline-none"
+              />
+            </label>
+          </div>
+          <p className={`mt-1.5 text-[11.5px] ${customized ? 'text-amber-700' : 'text-zinc-400'}`}>
+            {customized ? L(`新主会话将使用 ${agentLabel} · ${modelLabel} · ${reasoningLabel}。`, `New main session will use ${agentLabel} · ${modelLabel} · ${reasoningLabel}.`) : L("未改动时逐项继承当前小猫。", "Unchanged fields inherit from the current companion.")}
+          </p>
+        </div>
+      </Disclosure>
+    </div>
   </div>;
 }
 

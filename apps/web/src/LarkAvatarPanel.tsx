@@ -15,6 +15,7 @@ import {
   type Locale
 } from '@agent-dock/agent-dock-shared';
 import { AiTextAssistControl, AiUndoCapsule, useAiFlash } from './AiTextAssist';
+import { Disclosure } from './Disclosure';
 import { SlidingSegmented } from './ui-controls';
 import { useToast } from './Toast';
 import { useCompanion } from './companion/useCompanion';
@@ -163,7 +164,7 @@ function StatusPill({ status }: { status?: LarkAvatarStatus }) {
       data-connection-kind={meta.kind}
       className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ${meta.pillClass}`}
     >
-      <span className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}${meta.pulse ? ' animate-pulse' : ''}`}/>
+      <span className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}${meta.pulse ? ' ui-status-pulse' : ''}`}/>
       {meta.pillLabel}
     </span>
   );
@@ -528,6 +529,7 @@ export function LarkAvatarPanel() {
 
   // 控制消息留存折叠区展开态（便于内部定位与深链展开）
   const [retentionAdvOpen, setRetentionAdvOpen] = useState(false);
+  const [manualChatIdsOpen, setManualChatIdsOpen] = useState(false);
 
   // BUG-02：脏状态快照与远端更新提示
   const [baselineSnapshot, setBaselineSnapshot] = useState<string | null>(null);
@@ -1775,11 +1777,23 @@ export function LarkAvatarPanel() {
                           {!filteredChatOptions.length && <div className="px-3 py-8 text-center text-[11px] text-zinc-400">{availableChats.isFetching ? L("正在读取飞书会话…", "Loading Lark chats…") : chatSearch ? L("没有匹配的会话", "No matching chats") : L("暂无可选会话，可使用下方手动输入", "No chats found; enter a Chat ID manually below")}</div>}
                         </div>
                       </div>
-                      <details className="group rounded-xl border border-zinc-200 px-3 py-2">
-                        <summary className="flex cursor-pointer list-none items-center justify-between text-[11px] font-medium text-zinc-500"><span className="inline-flex items-center gap-1.5"><Hash size={12}/>{L("手动输入 Chat ID", "Enter Chat ID manually")}</span><span className="text-[10px] text-zinc-400 group-open:hidden">{L("展开", "Expand")}</span><span className="hidden text-[10px] text-zinc-400 group-open:inline">{L("收起", "Collapse")}</span></summary>
-                        <input className={`${input} font-mono`} value={manualChatIds} placeholder="oc_1, oc_2" onChange={event => setManualChatIds(event.target.value)} onBlur={() => setListenChats(splitList(manualChatIds))}/>
-                        <p className="mt-1 text-[10px] leading-4 text-zinc-400">{L("留空并切到「全部会话」可监听所有会话。", "Leave blank and switch to \"All Chats\" to monitor everything.")}</p>
-                      </details>
+                      <div className="rounded-xl border border-zinc-200 px-3 py-2">
+                        <button
+                          type="button"
+                          aria-expanded={manualChatIdsOpen}
+                          onClick={() => setManualChatIdsOpen(open => !open)}
+                          className="flex w-full cursor-pointer items-center justify-between text-[11px] font-medium text-zinc-500"
+                        >
+                          <span className="inline-flex items-center gap-1.5"><Hash size={12}/>{L("手动输入群 ID", "Enter Chat ID manually")}</span>
+                          <span className="text-[10px] text-zinc-400">{manualChatIdsOpen ? L("收起", "Collapse") : L("展开", "Expand")}</span>
+                        </button>
+                        <Disclosure open={manualChatIdsOpen}>
+                          <div className="pt-1">
+                            <input className={`${input} font-mono`} value={manualChatIds} placeholder="oc_1, oc_2" onChange={event => setManualChatIds(event.target.value)} onBlur={() => setListenChats(splitList(manualChatIds))}/>
+                            <p className="mt-1 text-[10px] leading-4 text-zinc-400">{L("留空并切到「全部会话」可监听所有会话。", "Leave blank and switch to \"All Chats\" to monitor everything.")}</p>
+                          </div>
+                        </Disclosure>
+                      </div>
                     </div>
                   )}
                 </SettingsCard>

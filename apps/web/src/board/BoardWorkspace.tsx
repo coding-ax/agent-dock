@@ -1041,13 +1041,15 @@ export function BoardWorkspace({
         </div>
       </Disclosure>
 
-      {/* CLI / 主小猫刚刚自动整理看板的轻量浮动提示条 */}
-      {tidyBanner && (
-        <div className="ui-board-tidy-banner pointer-events-none fixed left-1/2 top-16 z-40 inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-white/95 px-3.5 py-1.5 text-[12px] font-medium text-sky-800 shadow-[0_10px_28px_rgba(15,23,42,.12)] backdrop-blur-md dark:text-sky-300">
-          <Sparkles size={13} className="text-sky-500"/>
-          {tidyBanner.text}
-        </div>
-      )}
+      {/* CLI / 主小猫刚刚自动整理看板的轻量浮动提示条（配合 ExitGate 对称退场） */}
+      <ExitGate open={Boolean(tidyBanner)} ms={180}>
+        {tidyBanner ? (
+          <div className="ui-board-tidy-banner pointer-events-none fixed left-1/2 top-16 z-40 inline-flex items-center gap-1.5 rounded-full border border-sky-200 bg-white/95 px-3.5 py-1.5 text-[12px] font-medium text-sky-800 shadow-[0_10px_28px_rgba(15,23,42,.12)] backdrop-blur-md dark:text-sky-300">
+            <Sparkles size={13} className="text-sky-500"/>
+            {tidyBanner.text}
+          </div>
+        ) : null}
+      </ExitGate>
 
       {/* ---------- 主体区：看板画布 + 可选右侧并排主小猫对话面板 ---------- */}
       <DndContext

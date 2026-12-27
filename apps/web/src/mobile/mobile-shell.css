@@ -12,9 +12,9 @@
   --m-sab: env(safe-area-inset-bottom, 0px);
   --m-tab: 50px;
   --m-top: 44px;
-  --m-ease: cubic-bezier(.16, 1, .3, 1);
-  --m-spring: cubic-bezier(.34, 1.56, .64, 1);
-  --m-swift: cubic-bezier(.4, 0, .2, 1);
+  --m-ease: var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1));
+  --m-spring: var(--ease-spring-snappy, cubic-bezier(.34, 1.42, .64, 1));
+  --m-swift: var(--ease-swift, cubic-bezier(.2, 0, 0, 1));
   --m-amber: rgb(var(--warning-text));
   --m-amber-dot: rgb(var(--warning));
   --m-amber-soft: rgb(var(--warning) / .12);
@@ -90,8 +90,13 @@ html[data-theme="dark"] .ui-phone-tab-soft-dot {
 
 /* ---------- Push Stack (z-30+) ---------- */
 .ui-phone-push-page {
-  animation: ui-phone-push-in 300ms var(--m-ease) both;
+  animation: ui-phone-push-in 280ms var(--m-ease) backwards;
   box-shadow: -10px 0 28px rgba(0, 0, 0, 0.1);
+}
+.ui-phone-push-page[data-leaving="true"],
+[data-closing] .ui-phone-push-page {
+  animation: ui-phone-push-out 240ms var(--m-ease) forwards;
+  pointer-events: none;
 }
 
 @keyframes ui-phone-push-in {
@@ -103,15 +108,36 @@ html[data-theme="dark"] .ui-phone-tab-soft-dot {
   }
 }
 
+@keyframes ui-phone-push-out {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(100%, 0, 0);
+  }
+}
+
 .ui-phone-actionbar {
   padding-bottom: calc(var(--m-sab) + 8px);
 }
 
 /* ---------- Singleton Bottom Sheet (Safe-area surface #4, z-70) ---------- */
+.ui-phone-sheet-scrim {
+  animation: ui-overlay-in 200ms var(--m-ease) backwards;
+}
+.ui-phone-sheet-scrim[data-leaving="true"] {
+  animation: ui-overlay-out 200ms var(--m-swift) forwards;
+  pointer-events: none;
+}
+
 .ui-phone-sheet {
   padding-bottom: max(12px, var(--m-sab));
   box-shadow: 0 -10px 36px rgba(0, 0, 0, 0.14);
-  animation: ui-phone-sheet-up 320ms var(--m-ease) both;
+  animation: ui-phone-sheet-up 280ms var(--m-ease) backwards;
+}
+.ui-phone-sheet[data-leaving="true"] {
+  animation: ui-phone-sheet-down 220ms var(--m-ease) forwards;
+  pointer-events: none;
 }
 
 html[data-theme="dark"] .ui-phone-sheet {
@@ -124,6 +150,15 @@ html[data-theme="dark"] .ui-phone-sheet {
   }
   to {
     transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes ui-phone-sheet-down {
+  from {
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    transform: translate3d(0, 100%, 0);
   }
 }
 
@@ -281,8 +316,10 @@ html[data-theme="dark"] .ui-phone-switch[aria-checked="true"]::after {
 @media (prefers-reduced-motion: reduce) {
   .ui-phone-push-page,
   .ui-phone-sheet,
+  .ui-phone-sheet-scrim,
   .ui-phone-lp-pop,
-  .ui-phone-cover {
+  .ui-phone-cover,
+  .ui-mobile-toast {
     animation: none !important;
   }
   .ui-phone-breathe-ring::after {

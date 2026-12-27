@@ -259,36 +259,40 @@ html[data-hub-panel="open"] .ui-edge { opacity: 0; pointer-events: none; visibil
 
 @media (prefers-reduced-motion: no-preference) {
   .ui-overlay-in { animation: ui-overlay-in var(--dur-base, 180ms) var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) backwards; }
-  .ui-inbox-dock { animation: ui-hub-dock-in 260ms cubic-bezier(.16, 1, .3, 1) backwards; }
-  .ui-inbox-overlay, .ui-steward-drawer { animation: ui-hub-slide-in 260ms cubic-bezier(.16, 1, .3, 1) backwards; }
-  .ui-inbox-sheet { animation: ui-hub-sheet-in 300ms cubic-bezier(.16, 1, .3, 1) backwards; }
-  .ui-inbox-capsule { animation: ui-hub-rise 320ms cubic-bezier(.22, 1.22, .36, 1) backwards; }
-  .ui-pop-in { animation: ui-hub-pop 180ms cubic-bezier(.22, 1.22, .36, 1) backwards; }
-  .ui-chip-in { animation: ui-hub-pop 200ms cubic-bezier(.22, 1.22, .36, 1) backwards; }
-  .ui-quote-row-in, .ui-hub-row-in { animation: ui-hub-rise 260ms cubic-bezier(.16, 1, .3, 1) backwards; }
-  .ui-quote-row-flash { animation: ui-hub-blink 900ms cubic-bezier(.2, 0, 0, 1); }
-  .ui-block-quote-btn { animation: ui-hub-fade-x 120ms cubic-bezier(.2, 0, 0, 1) backwards; }
+  [data-closing] .ui-overlay-in { animation: ui-overlay-out var(--dur-base, 180ms) var(--ease-swift, cubic-bezier(.2, 0, 0, 1)) forwards; }
+  .ui-inbox-dock { animation: ui-hub-dock-in var(--dur-panel, 240ms) var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) backwards; }
+  [data-closing] .ui-inbox-dock { animation: ui-hub-dock-out var(--dur-base, 180ms) var(--ease-swift, cubic-bezier(.2, 0, 0, 1)) forwards; }
+  .ui-inbox-overlay, .ui-steward-drawer { animation: ui-hub-slide-in var(--dur-panel, 240ms) var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) backwards; }
+  [data-closing] .ui-inbox-overlay, [data-closing] .ui-steward-drawer { animation: ui-hub-slide-out 200ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) forwards; }
+  .ui-inbox-sheet { animation: ui-hub-sheet-in 280ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) backwards; }
+  [data-closing] .ui-inbox-sheet { animation: ui-hub-sheet-out 200ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) forwards; }
+  .ui-inbox-capsule { animation: ui-hub-rise var(--dur-spring, 320ms) var(--ease-spring, cubic-bezier(.22, 1.22, .36, 1)) backwards; }
+  .ui-pop-in { animation: ui-hub-pop var(--dur-base, 180ms) var(--ease-spring, cubic-bezier(.22, 1.22, .36, 1)) backwards; }
+  .ui-chip-in { animation: ui-hub-pop 200ms var(--ease-spring, cubic-bezier(.22, 1.22, .36, 1)) backwards; }
+  .ui-quote-row-in, .ui-hub-row-in { animation: ui-hub-rise var(--dur-panel, 240ms) var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) backwards; }
+  .ui-quote-row-flash { animation: ui-hub-blink 900ms var(--ease-swift, cubic-bezier(.2, 0, 0, 1)); }
+  .ui-block-quote-btn { animation: ui-hub-fade-x var(--dur-fast, 120ms) var(--ease-swift, cubic-bezier(.2, 0, 0, 1)) backwards; }
   .ui-hub-toast { animation: ui-hub-drop 220ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) backwards; }
   .ui-hub-toast[data-leaving="true"] { animation: ui-hub-drop-out 160ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) forwards; }
   .ui-mobile-toast { animation: ui-mobile-toast-in 200ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) backwards; }
   .ui-mobile-toast[data-leaving="true"] { animation: ui-mobile-toast-out 160ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)) forwards; }
-  .ui-ws-dot-ai::after { animation: ui-hub-ripple 2.4s cubic-bezier(.2, 0, 0, 1) infinite; }
+  .ui-ws-dot-ai::after { animation: ui-hub-ripple 2.4s var(--ease-swift, cubic-bezier(.2, 0, 0, 1)) infinite; }
   .ui-hub-breathe { animation: ui-hub-breathe 1s ease-in-out infinite; }
-  .ui-locate-flash { animation: ui-hub-locate 1400ms cubic-bezier(.2, 0, 0, 1); }
-  .ui-steward-confirm-flash { animation: ui-hub-locate 1100ms cubic-bezier(.2, 0, 0, 1); }
-  .ui-steward-meter { transition: transform 600ms cubic-bezier(.16, 1, .3, 1); }
+  .ui-locate-flash { animation: ui-hub-locate 1400ms var(--ease-swift, cubic-bezier(.2, 0, 0, 1)); }
+  .ui-steward-confirm-flash { animation: ui-hub-locate 1100ms var(--ease-swift, cubic-bezier(.2, 0, 0, 1)); }
+  .ui-steward-meter { transition: transform 600ms var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)); }
   .ui-hub-shimmer {
     background: linear-gradient(90deg, rgb(var(--zinc-400)) 0%, rgb(var(--zinc-900)) 50%, rgb(var(--zinc-400)) 100%);
     background-size: 200% 100%; -webkit-background-clip: text; background-clip: text; color: transparent;
     animation: ui-hub-shimmer 1.4s linear infinite;
   }
-  .ui-hub-collapse { transition: grid-template-rows 260ms cubic-bezier(.16, 1, .3, 1); }
-  .ui-inbox-card-shell { transition: grid-template-rows 180ms cubic-bezier(.16, 1, .3, 1), opacity 150ms ease-out; }
-  .ui-inbox-card-body { transition: grid-template-rows 180ms cubic-bezier(.16, 1, .3, 1), opacity 130ms ease-out; }
+  .ui-hub-collapse { transition: grid-template-rows var(--dur-panel, 240ms) var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)); }
+  .ui-inbox-card-shell { transition: grid-template-rows var(--dur-base, 180ms) var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)), opacity 150ms ease-out; }
+  .ui-inbox-card-body { transition: grid-template-rows var(--dur-base, 180ms) var(--ease-out-expo, cubic-bezier(.16, 1, .3, 1)), opacity 130ms ease-out; }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .ui-ws-dot-ai::after, .ui-hub-breathe, .ui-hub-shimmer { animation: none; }
+  .ui-ws-dot-ai::after, .ui-hub-breathe, .ui-hub-shimmer, .ui-hub-toast, .ui-mobile-toast { animation: none !important; }
   .ui-locate-flash { outline-color: rgb(var(--zinc-500)); }
   .ui-steward-confirm-flash { outline-color: rgb(var(--zinc-500)); }
   .ui-hub-collapse, .ui-steward-meter, .ui-inbox-card-shell, .ui-inbox-card-body { transition: none; }
@@ -296,8 +300,11 @@ html[data-hub-panel="open"] .ui-edge { opacity: 0; pointer-events: none; visibil
 }
 
 @keyframes ui-hub-dock-in { from { opacity: 0; transform: translateX(16px); } to { opacity: 1; transform: none; } }
+@keyframes ui-hub-dock-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateX(16px); } }
 @keyframes ui-hub-slide-in { from { opacity: .4; transform: translateX(100%); } to { opacity: 1; transform: none; } }
+@keyframes ui-hub-slide-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateX(100%); } }
 @keyframes ui-hub-sheet-in { from { transform: translateY(100%); } to { transform: none; } }
+@keyframes ui-hub-sheet-out { from { opacity: 1; transform: none; } to { opacity: 0; transform: translateY(100%); } }
 @keyframes ui-hub-rise { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 @keyframes ui-hub-drop { from { opacity: 0; transform: translate(-50%, -8px); } to { opacity: 1; transform: translate(-50%, 0); } }
 @keyframes ui-hub-drop-out { from { opacity: 1; transform: translate(-50%, 0); } to { opacity: 0; transform: translate(-50%, -8px); } }

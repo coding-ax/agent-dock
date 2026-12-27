@@ -417,7 +417,7 @@ html[data-theme="dark"] .ui-note-action[data-danger]:hover, html[data-theme="dar
 .ui-note-stamp { position: absolute; right: 9px; top: -10px; z-index: 3; display: inline-flex; align-items: center; gap: 3px; padding: 2px 7px; border: 2px solid currentColor; border-radius: 6px; font-size: 11px; font-weight: 800; letter-spacing: .12em; color: rgb(var(--paper-ink)); opacity: .82; rotate: -9deg; pointer-events: none; mix-blend-mode: multiply; }
 html[data-theme="dark"] .ui-note-stamp { mix-blend-mode: normal; }
 @keyframes ui-stamp-in { 0% { opacity: 0; transform: scale(2.4) rotate(-14deg); } 55% { opacity: .9; transform: scale(.9) rotate(2deg); } 75% { transform: scale(1.04); } 100% { opacity: .82; transform: none; } }
-@keyframes ui-note-highlight { 0% { box-shadow: 0 0 0 0 rgb(var(--paper-ink) / .45), 0 6px 14px -6px rgba(24, 24, 27, .22); } 35% { box-shadow: 0 0 0 7px rgb(var(--paper-ink) / .16), 0 18px 30px -12px rgba(24, 24, 27, .3); } 100% { box-shadow: 0 0 0 0 rgb(var(--paper-ink) / 0), 0 6px 14px -6px rgba(24, 24, 27, .22); } }
+@keyframes ui-note-highlight { 0% { transform: scale(1); } 35% { transform: scale(1.018); } 100% { transform: scale(1); } }
 @keyframes ui-note-wiggle { 0%, 100% { rotate: 0deg; } 20% { rotate: -2.5deg; } 40% { rotate: 2deg; } 60% { rotate: -1.2deg; } 80% { rotate: .6deg; } }
 @media (prefers-reduced-motion: no-preference) {
   .ui-note-stamp[data-fresh] { animation: ui-stamp-in .6s var(--ease-out-quint) both; }

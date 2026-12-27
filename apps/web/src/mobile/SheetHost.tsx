@@ -1,7 +1,9 @@
-import { memo, useCallback, useEffect, useRef, type PointerEvent as ReactPointerEvent } from 'react';
+import { memo, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from 'react';
 import { ChevronLeft, X } from 'lucide-react';
 import { useBi } from '../i18n';
-import { useMobileSheetStore } from './sheet-store';
+import { useMobileSheetStore, type MobileSheetDetent, type MobileSheetFrame } from './sheet-store';
+
+const SHEET_EXIT_MS = 220;
 
 /**
  * Global Singleton Bottom Sheet Host (`z-[70]`):
@@ -22,7 +24,41 @@ export const SheetHost = memo(function SheetHost() {
   const dragRef = useRef<{ pointerId: number; y0: number; h0: number; lastDy: number } | null>(null);
 
   const topFrame = stack.length > 0 ? stack[stack.length - 1] : null;
-  const canGoBack = stack.length > 1;
+  const [renderedFrame, setRenderedFrame] = useState<MobileSheetFrame | null>(topFrame);
+  const [renderedDepth, setRenderedDepth] = useState(stack.length);
+  const [renderedDetent, setRenderedDetent] = useState<MobileSheetDetent>(detent);
+  const [leaving, setLeaving] = useState(false);
+  const exitTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  useEffect(() => {
+    if (exitTimerRef.current) {
+      clearTimeout(exitTimerRef.current);
+      exitTimerRef.current = undefined;
+    }
+    if (topFrame) {
+      setRenderedFrame(topFrame);
+      setRenderedDepth(stack.length);
+      setRenderedDetent(detent);
+      setLeaving(false);
+      return;
+    }
+    if (!renderedFrame) return;
+    setLeaving(true);
+    exitTimerRef.current = setTimeout(() => {
+      setRenderedFrame(null);
+      setLeaving(false);
+      exitTimerRef.current = undefined;
+    }, SHEET_EXIT_MS);
+  }, [topFrame, stack.length, detent]);
+
+  useEffect(() => () => {
+    if (exitTimerRef.current) clearTimeout(exitTimerRef.current);
+  }, []);
+
+  const activeFrame = topFrame ?? renderedFrame;
+  const activeDepth = topFrame ? stack.length : renderedDepth;
+  const activeDetent = topFrame ? detent : renderedDetent;
+  const canGoBack = activeDepth > 1;
 
   useEffect(() => {
     if (!topFrame) return;
@@ -83,32 +119,35 @@ export const SheetHost = memo(function SheetHost() {
     }
   }, [closeSheet, detent, setDetent, topFrame?.expandable]);
 
-  if (!topFrame) return null;
+  if (!activeFrame) return null;
 
-  const heightClass = detent === 'full'
+  const heightClass = activeDetent === 'full'
     ? 'h-[calc(100%-var(--m-sat)-8px)]'
-    : detent === 'half'
+    : activeDetent === 'half'
       ? 'h-[60%]'
       : 'max-h-[calc(100%-var(--m-sat)-16px)]';
 
   return (
     <div
       data-testid="mobile-sheet-host"
-      data-sheet-id={topFrame.id}
-      data-sheet-depth={stack.length}
+      data-sheet-id={activeFrame.id}
+      data-sheet-depth={activeDepth}
+      data-leaving={leaving ? 'true' : undefined}
       className="absolute inset-0 z-[70] flex flex-col justify-end"
     >
       <div
         data-testid="mobile-sheet-scrim"
+        data-leaving={leaving ? 'true' : undefined}
         onClick={closeSheet}
-        className="absolute inset-0 bg-scrim/30 dark:bg-scrim/55"
+        className="ui-phone-sheet-scrim absolute inset-0 bg-scrim/30 dark:bg-scrim/55"
       />
       <div
         ref={sheetRef}
         role="dialog"
         aria-modal="true"
-        aria-label={topFrame.title}
-        data-testid={topFrame.testId ?? 'mobile-sheet-surface'}
+        aria-label={activeFrame.title}
+        data-testid={activeFrame.testId ?? 'mobile-sheet-surface'}
+        data-leaving={leaving ? 'true' : undefined}
         className={`ui-phone-sheet relative flex w-full flex-col overflow-hidden rounded-t-[22px] bg-[rgb(var(--elevated))] text-zinc-900 ${heightClass}`}
       >
         <div
@@ -136,15 +175,15 @@ export const SheetHost = memo(function SheetHost() {
           )}
           <div className="flex min-w-0 flex-1 items-baseline gap-2">
             <h3 className="m-0 truncate text-[17px] font-semibold tracking-tight text-zinc-900">
-              {topFrame.title}
+              {activeFrame.title}
             </h3>
-            {topFrame.subtitle && (
+            {activeFrame.subtitle && (
               <span className="truncate text-[12.5px] font-normal text-zinc-500">
-                {topFrame.subtitle}
+                {activeFrame.subtitle}
               </span>
             )}
           </div>
-          {topFrame.headerRight}
+          {activeFrame.headerRight}
           <button
             type="button"
             data-testid="mobile-sheet-close"
@@ -156,7 +195,7 @@ export const SheetHost = memo(function SheetHost() {
           </button>
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pb-3">
-          {topFrame.content}
+          {activeFrame.content}
         </div>
       </div>
     </div>
