@@ -1933,6 +1933,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
           }}
           autoFocusSearch={false}
           mobileSheet={true}
+          hideMobileHeader={true}
           initialStep={initialStep}
         />
       </div>

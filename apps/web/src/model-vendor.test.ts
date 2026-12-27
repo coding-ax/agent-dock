@@ -52,6 +52,9 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
   it('matches Google Antigravity codenames from display names and handles agent fallback only when modelId is empty', () => {
     expect(resolveModelVendor('custom-id', 'Gemini Neon')).toBe('google');
     expect(resolveModelVendor('custom-id', 'Orchestrator (Carbon)')).toBe('google');
+    expect(resolveModelVendor('claude-3-5-haiku')).toBe('anthropic');
+    expect(resolveModelVendor('fable', 'Fable 5.2')).toBe('anthropic');
+    expect(resolveModelVendor('default', 'Default (recommended)', 'claude')).toBe('anthropic');
     expect(resolveModelVendor('', '默认模型', 'claude')).toBe('anthropic');
     expect(resolveModelVendor('', '默认模型', 'codex')).toBe('openai');
     expect(resolveModelVendor('', '默认模型', 'antigravity')).toBe('google');

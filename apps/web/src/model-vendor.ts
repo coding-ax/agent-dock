@@ -26,7 +26,7 @@ interface VendorMatcher {
 const VENDOR_MATCHERS: readonly VendorMatcher[] = [
   {
     vendor: 'anthropic',
-    modelPattern: /(?:^|[\s._:/()-])(?:claude|opus|sonnet|haiku)(?:$|[\s._:/()-]|[0-9])/i,
+    modelPattern: /(?:^|[\s._:/()-])(?:claude|opus|sonnet|haiku|fable)(?:$|[\s._:/()-]|[0-9])/i,
     providerPattern: /(?:^|[\s._:/()-])(?:anthropic|claudecode)(?:$|[\s._:/()-])/i
   },
   {
@@ -174,8 +174,9 @@ export function resolveModelVendor(
     if (byNameProvider) return byNameProvider;
   }
 
-  // 5. 无明确模型 ID 时按 Agent 身份做温和推断，但若已有未知自定义模型 ID 则回退默认兜底 Logo
-  if (!id && agentHint?.trim()) {
+  // 5. 无明确模型 ID（或 generic 占位 default / auto）时按 Agent 身份做温和推断，但若已有未知自定义模型 ID 则回退默认兜底 Logo
+  const isGenericPlaceholder = !id || /^(?:default|auto|recommended)$/i.test(id);
+  if (isGenericPlaceholder && agentHint?.trim()) {
     const hint = agentHint.trim();
     const byHintProvider = matchProviderSegment(hint) ?? matchModelSegment(hint);
     if (byHintProvider) return byHintProvider;

@@ -51,6 +51,8 @@ export interface ComposerModelCascadePickerProps {
   onClose(): void;
   autoFocusSearch: boolean;
   mobileSheet?: boolean;
+  /** 当外部 SheetHost 已经渲染顶栏标题与关闭按钮时，隐藏内部重复标题栏 */
+  hideMobileHeader?: boolean;
   /** 初始高亮步（移动端步进或旧入口兼容） */
   initialStep?: 'agent' | 'model' | 'reasoning';
 }
@@ -126,6 +128,7 @@ export function ComposerModelCascadePicker({
   onClose,
   autoFocusSearch,
   mobileSheet = false,
+  hideMobileHeader = false,
   initialStep
 }: ComposerModelCascadePickerProps) {
   const L = useBi();
@@ -522,21 +525,23 @@ export function ComposerModelCascadePicker({
           }
         }}
       >
-        <div className="flex shrink-0 items-center gap-2 border-b border-zinc-200/70 px-4 py-2.5">
-          <ModelVendorLogo modelId={activeModelId} modelName={activeModel?.name} agentHint={activeAgentId} size={16} className="text-zinc-700"/>
-          <span className="min-w-0 flex-1 truncate text-title font-semibold text-zinc-900">
-            {hasAgentLevel ? L('选择 Agent 与模型', 'Select Agent & Model') : hasReasoningLevel ? L('模型与思考深度', 'Model & Reasoning') : L('选择模型', 'Select Model')}
-          </span>
-          <button
-            type="button"
-            onClick={onClose}
-            data-testid="composer-sheet-close"
-            aria-label={L('关闭选择面板', 'Close picker')}
-            className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-100"
-          >
-            <X size={18}/>
-          </button>
-        </div>
+        {!hideMobileHeader && (
+          <div className="flex shrink-0 items-center gap-2 border-b border-zinc-200/70 px-4 py-2.5">
+            <ModelVendorLogo modelId={activeModelId} modelName={activeModel?.name} agentHint={activeAgentId} size={16} className="text-zinc-700"/>
+            <span className="min-w-0 flex-1 truncate text-title font-semibold text-zinc-900">
+              {hasAgentLevel ? L('选择 Agent 与模型', 'Select Agent & Model') : hasReasoningLevel ? L('模型与思考深度', 'Model & Reasoning') : L('选择模型', 'Select Model')}
+            </span>
+            <button
+              type="button"
+              onClick={onClose}
+              data-testid="composer-sheet-close"
+              aria-label={L('关闭选择面板', 'Close picker')}
+              className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-100"
+            >
+              <X size={18}/>
+            </button>
+          </div>
+        )}
 
         {showStepTabs && (
           <div
