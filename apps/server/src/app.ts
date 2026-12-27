@@ -7,7 +7,7 @@ import { homedir } from 'node:os';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { INSTANCE_HEADER } from './port-ownership.js';
-import { DEFAULT_AROUND_RADIUS_TURNS, isAllowedNodeProxyPath, isExecutionEngineId, isSessionOrchestratorMode, MAX_AROUND_RADIUS_TURNS, MAX_NODE_PROXY_HOPS, MAX_ORCHESTRATION_MAX_DEPTH, MAX_TURN_PREVIEW_BATCH, NODE_HOP_HEADER, NODE_MUTUAL_REGISTER_PATH, NODE_ORIGIN_HEADER, parseNodeProxyHop, readEnvBoolean, readEnvString, resolveEffectiveEngine, RuntimeError, steerQueuedModes, type AgentConfig, type ConfigRepository, type ExecutionEngineId, type Session, type SessionOrchestratorMode, type StartupFlagSource, type SteerQueuedMode, type SteerQueuedOptions, type TimelineEventsPage } from '@agent-dock/agent-dock-shared';
+import { buildVoiceTurnStyleHint, DEFAULT_AROUND_RADIUS_TURNS, isAllowedNodeProxyPath, isExecutionEngineId, isLocale, isSessionOrchestratorMode, MAX_AROUND_RADIUS_TURNS, MAX_NODE_PROXY_HOPS, MAX_ORCHESTRATION_MAX_DEPTH, MAX_TURN_PREVIEW_BATCH, NODE_HOP_HEADER, NODE_MUTUAL_REGISTER_PATH, NODE_ORIGIN_HEADER, parseNodeProxyHop, readEnvBoolean, readEnvString, resolveEffectiveEngine, RuntimeError, steerQueuedModes, type AgentConfig, type ConfigRepository, type ExecutionEngineId, type Locale, type Session, type SessionOrchestratorMode, type StartupFlagSource, type SteerQueuedMode, type SteerQueuedOptions, type TimelineEventsPage, type VoiceConversationMode } from '@agent-dock/agent-dock-shared';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { builtinAgents } from '@agent-dock/agent-dock-config';
 import { getActiveServerLocale } from './locale-service.js';
@@ -55,6 +55,8 @@ import { expandPaperReadingAgentPrompt, hasPaperReadingTag, registerPaperReading
 import { isSessionShareRequest, redactEventForShare, redactInternalAgentText, redactTaskForShare } from './share-view.js';
 import { PaperReadingStore, writeJsonAtomic } from './paper-reading/store.js';
 import { registerLlmRoutes, type LlmRoutesOptions } from './llm/service.js';
+import { registerVoiceRoutes } from './voice/routes.js';
+import type { VoiceService } from './voice/service.js';
 import { registerSideChatConfigRoutes, type SideChatConfigService } from './side-chat-config.js';
 import { registerAskUserQuestionRoutes, type AskUserQuestionService } from './ask-user-question.js';
 import { registerOutputPluginRoutes, type OutputPluginService } from './output-plugins/index.js';
@@ -147,6 +149,8 @@ export interface BuildAppOptions {
   system?: SystemRoutesOptions;
   /** 模型端点（平台拿模型能力的唯一来源）；不传表示这套路由不挂。 */
   llm?: LlmRoutesOptions;
+  /** 轻量级语音对话配置、商业 TTS/STT 服务端代理服务；不传表示不挂。 */
+  voice?: VoiceService;
   /** 侧边对话与 /btw 共享配置；不传表示这套路由不挂。 */
   sideChatConfig?: SideChatConfigService;
   /** 纯 XML 协议版 AskUserQuestion 兼容路由；不传表示不挂。 */
@@ -1106,12 +1110,15 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       eventsTruncated: eventTotal > events.length
     };
   });
-  app.post<{ Params: { id: string }; Body: { prompt: string; mode?: 'queue' | 'interrupt'; origin?: string; clientMessageId?: string } }>('/api/sessions/:id/send', async (request, reply) => {
+  app.post<{ Params: { id: string }; Body: { prompt: string; mode?: 'queue' | 'interrupt'; origin?: string; clientMessageId?: string; voiceMode?: VoiceConversationMode; voiceLocale?: Locale } }>('/api/sessions/:id/send', async (request, reply) => {
     const prompt = request.body?.prompt?.trim();
     const mode = request.body?.mode ?? 'queue';
     if (!prompt) throw new RuntimeError('INVALID_PROMPT', 'Prompt must not be empty', 400);
     if (mode !== 'queue' && mode !== 'interrupt') throw new RuntimeError('INVALID_SEND_MODE', `Unknown send mode: ${String(mode)}`, 400);
     const origin = typeof request.body?.origin === 'string' && request.body.origin.trim() ? request.body.origin.trim() : undefined;
+    const rawVoiceMode = request.body?.voiceMode;
+    const voiceMode: VoiceConversationMode | undefined = rawVoiceMode === 'direct' || rawVoiceMode === 'discuss' ? rawVoiceMode : undefined;
+    const voiceLocale: Locale = isLocale(request.body?.voiceLocale) ? request.body.voiceLocale : getActiveServerLocale();
     const assistantSendGuard = options.assistant
       ? await options.assistant.prepareAssistantSessionSend(request.params.id, prompt, origin)
       : undefined;
@@ -1140,10 +1147,13 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       prompt,
       targetSshHost ? { sshHost: targetSshHost } : undefined
     );
-    // 不带 origin / clientMessageId / paperId 展开时保持原来的三参调用：既避免无谓地把 prompt 复制成
+    const voiceDecoratedPrompt = voiceMode
+      ? `${buildVoiceTurnStyleHint(voiceMode, voiceLocale)}\n\n${expandedAgentPrompt ?? prompt}`
+      : expandedAgentPrompt;
+    // 不带 origin / clientMessageId / paperId / voiceMode 展开时保持原来的三参调用：既避免无谓地把 prompt 复制成
     // agentPrompt，也让既有调用方/测试看到的 dispatch 形态不变。
-    const task = origin || clientMessageId || expandedAgentPrompt
-      ? await runtime.dispatch(request.params.id, prompt, mode, expandedAgentPrompt ?? prompt, undefined, origin, clientMessageId)
+    const task = origin || clientMessageId || voiceDecoratedPrompt
+      ? await runtime.dispatch(request.params.id, prompt, mode, voiceDecoratedPrompt ?? prompt, undefined, origin, clientMessageId)
       : await runtime.dispatch(request.params.id, prompt, mode);
     assistantSendGuard?.onDispatched?.(task.id);
     return reply.code(202).send({ accepted: true, task: share ? redactTaskForShare(task) : task });
@@ -1762,6 +1772,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   await registerFsRoutes(app, runtime);
   await registerPaperReadingRoutes(app, runtime, { store: paperReadingStore, llmService: options.llm?.service, streams });
   await registerLlmRoutes(app, options.llm, streams);
+  await registerVoiceRoutes(app, options.voice);
   if (options.sideChatConfig) registerSideChatConfigRoutes(app, options.sideChatConfig);
   if (options.outputPlugins) registerOutputPluginRoutes(app, options.outputPlugins);
   if (options.askUserQuestion) registerAskUserQuestionRoutes(app, options.askUserQuestion);

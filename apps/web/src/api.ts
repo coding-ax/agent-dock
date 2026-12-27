@@ -113,6 +113,13 @@ import type {
   TaskRecoveryDecisionSource,
   TaskRecoveryMode,
   TaskRecoveryRecord,
+  PublicVoiceConfig,
+  VoiceCodeBlockMode,
+  VoiceConversationMode,
+  VoiceSpeakerPreset,
+  VoiceSttProvider,
+  VoiceTtsProvider,
+  VoiceVolcengineAuthMode,
   TaskRecoverySkipReason,
   TaskRecoveryStatus,
   TaskSupersession,
@@ -263,6 +270,13 @@ export type {
   TaskRecoveryDecisionSource,
   TaskRecoveryMode,
   TaskRecoveryRecord,
+  PublicVoiceConfig,
+  VoiceCodeBlockMode,
+  VoiceConversationMode,
+  VoiceSpeakerPreset,
+  VoiceSttProvider,
+  VoiceTtsProvider,
+  VoiceVolcengineAuthMode,
   TaskRecoverySkipReason,
   TaskRecoveryStatus,
   TaskSupersession,
@@ -2160,6 +2174,77 @@ export const api = {
   sshHosts: () => json<SshHostsResult>('/api/ssh/hosts'),
   probeSshHost: (host: string) => json<SshProbeResult>('/api/ssh/probe', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ host }), timeoutMs: 45_000 }),
   llm: () => json<LlmEndpointState>('/api/llm'),
+  voiceConfig: () => json<{
+    config: PublicVoiceConfig;
+    presets: {
+      volcengine: readonly VoiceSpeakerPreset[];
+      openai: readonly VoiceSpeakerPreset[];
+      volcengineEndpoints: ReadonlyArray<{ id: string; url: string; labelZh: string; labelEn: string }>;
+    };
+  }>('/api/system/voice/config', undefined, true),
+  saveVoiceConfig: (body: {
+    enabled?: boolean;
+    ttsProvider?: VoiceTtsProvider;
+    autoSpeak?: boolean;
+    speed?: number;
+    codeBlockMode?: VoiceCodeBlockMode;
+    injectVoiceStyleHint?: boolean;
+    volcengine?: {
+      baseUrl?: string;
+      authMode?: VoiceVolcengineAuthMode;
+      appId?: string;
+      accessToken?: string;
+      resourceId?: string;
+      speaker?: string;
+    };
+    openai?: {
+      baseUrl?: string;
+      apiKey?: string;
+      model?: string;
+      voice?: string;
+    };
+    stt?: {
+      provider?: VoiceSttProvider;
+      baseUrl?: string;
+      apiKey?: string;
+      model?: string;
+      language?: string;
+      volcengineAppId?: string;
+      volcengineResourceId?: string;
+    };
+  }) => json<{
+    config: PublicVoiceConfig;
+    presets: {
+      volcengine: readonly VoiceSpeakerPreset[];
+      openai: readonly VoiceSpeakerPreset[];
+      volcengineEndpoints: ReadonlyArray<{ id: string; url: string; labelZh: string; labelEn: string }>;
+    };
+  }>('/api/system/voice/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  testVoiceTts: async (body: { text?: string; locale?: Locale; draft?: Record<string, unknown> }, signal?: AbortSignal): Promise<Blob> => {
+    const response = await fetch('/api/system/voice/test', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      signal
+    });
+    if (!response.ok) {
+      let msg = `TTS HTTP ${response.status}`;
+      try {
+        const data = await response.json() as { error?: { message?: string }; message?: string };
+        msg = data.error?.message ?? data.message ?? msg;
+      } catch { /* ignore */ }
+      throw new Error(msg);
+    }
+    return response.blob();
+  },
+  transcribeVoiceStt: (body: { audioBase64: string; mimeType: string; language?: string }, signal?: AbortSignal) =>
+    json<{ text: string }>('/api/system/voice/stt', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {})
+    }),
   /** apiKey 留空表示沿用已存的那把——只改模型名时不必重新粘贴密钥。 */
   saveLlm: (body: { format: LlmFormat; baseUrl: string; model: string; apiKey?: string; auth?: LlmAuthType; systemPrompt?: string; maxTokens?: number; timeoutMs?: number }) => json<LlmEndpointState>('/api/llm', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   clearLlm: () => json<LlmEndpointState>('/api/llm', { method: 'DELETE' }),
@@ -2439,7 +2524,25 @@ export const api = {
    * clientMessageId 由「一次用户提交」生成，不在重试时换新：网络层把 POST 原样重放时
    * 服务端凭它认出是同一轮，返回同一个 task，而不是再跑一轮。
    */
-  send: (id: string, prompt: string, mode: 'queue' | 'interrupt' = 'queue', origin?: string, clientMessageId?: string) => json<{ accepted: true; task: Task }>(buildSessionApiUrl(id, '/send'), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt, mode, ...(origin ? { origin } : {}), ...(clientMessageId ? { clientMessageId } : {}) }) }),
+  send: (
+    id: string,
+    prompt: string,
+    mode: 'queue' | 'interrupt' = 'queue',
+    origin?: string,
+    clientMessageId?: string,
+    voice?: { voiceMode?: VoiceConversationMode; voiceLocale?: Locale }
+  ) => json<{ accepted: true; task: Task }>(buildSessionApiUrl(id, '/send'), {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      prompt,
+      mode,
+      ...(origin ? { origin } : {}),
+      ...(clientMessageId ? { clientMessageId } : {}),
+      ...(voice?.voiceMode ? { voiceMode: voice.voiceMode } : {}),
+      ...(voice?.voiceLocale ? { voiceLocale: voice.voiceLocale } : {})
+    })
+  }),
   setSessionModel: (id: string, model: string) => json<Session & { discoveredModels?: AgentModelsResult; sessionRebuilt?: boolean }>(buildSessionApiUrl(id, '/config'), { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ model }) }),
   setSessionReasoningEffort: (id: string, reasoningEffort: string) => json<Session & { discoveredModels?: AgentModelsResult }>(buildSessionApiUrl(id, '/config'), { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reasoningEffort }) }),
   // 传 null 表示恢复跟随全局默认；纯元数据极速切换，不触发 CLI 冷启动。
