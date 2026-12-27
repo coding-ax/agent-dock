@@ -71,7 +71,7 @@ function pluginSupportsLarkChannel(plugin: ComposerOutputPluginItem): boolean {
 
 type SendMode = 'queue' | 'interrupt';
 type ComposerCommand = { name: string; description: string };
-type ComposerPanel = 'commands' | 'models' | 'reasoning' | 'agent' | 'engine' | 'superagent' | 'workspace' | 'systemPrompt' | 'plugins' | undefined;
+type ComposerPanel = 'more' | 'commands' | 'models' | 'reasoning' | 'agent' | 'engine' | 'superagent' | 'workspace' | 'systemPrompt' | 'plugins' | undefined;
 
 const supportedCommands = new Set(['goal', 'plan', 'fast']);
 const EMPTY_WORKSPACE_OPTIONS: readonly string[] = [];
@@ -1115,12 +1115,22 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   const effectiveOrchestratorMode: SessionOrchestratorMode = orchestratorMode ?? 'off';
   const superagentActive = effectiveOrchestratorMode === 'on' || effectiveOrchestratorMode === 'once';
   const showDraftEngineSelector = Boolean(draft && !lockedTarget && onEngineChange);
-  const showSessionEngineBadge = Boolean(!draft && engine);
-  const showTopRightEngine = showDraftEngineSelector || showSessionEngineBadge;
   const showTopRightSuperagent = Boolean(!lockedTarget && onOrchestratorModeChange);
-  const showTopRightGroup = showTopRightEngine || showTopRightSuperagent;
   const showTopLeftPlugins = effectiveOutputPlugins.length > 0;
-  const showTopBar = showTopLeftPlugins || showTopRightGroup;
+  const hasMoreOptionsActive = Boolean(
+    superagentActive
+    || editorMode === 'plain'
+    || (draft && systemPrompt?.trim())
+    || (showDraftEngineSelector && effectiveEngine === 'herder')
+    || overriddenPluginCount > 0
+  );
+  const showStatusStrip = Boolean(
+    superagentActive
+    || editorMode === 'plain'
+    || (draft && systemPrompt?.trim())
+    || (showDraftEngineSelector && effectiveEngine === 'herder')
+  );
+  const showTopBar = showStatusStrip;
   const superagentTooltip = getSuperagentTooltip(L, effectiveOrchestratorMode, Boolean(draft));
   const superagentOptions = useMemo(() => getSuperagentModeOptions(L, Boolean(draft)), [L, draft]);
   const superagentStatusShort = getSuperagentShortStatus(L, effectiveOrchestratorMode);
@@ -1148,172 +1158,86 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
         '标准模式（ACPX）：支持流式思考、结构化工具调用、会话内切换模型与完整用量统计。',
         'Standard mode (ACPX): supports streaming thoughts, structured tools, live model switching, and full usage stats.'
       );
-  const pluginsCornerControl = showTopLeftPlugins ? (
-    <HoverTooltip content={panel === 'plugins' ? undefined : pluginsTriggerTooltip} side="top" align="start">
-      <button
-        type="button"
-        data-composer-panel-trigger
-        data-testid="composer-output-plugins-trigger"
-        data-state={enabledPluginCount > 0 ? 'on' : 'off'}
-        data-enabled-count={enabledPluginCount}
-        data-override-count={overriddenPluginCount}
-        aria-haspopup="dialog"
-        aria-expanded={panel === 'plugins'}
-        aria-busy={pluginsBusy || undefined}
-        aria-label={pluginsTriggerTooltip}
-        disabled={sending}
-        onPointerDown={handleTriggerPointerDown}
-        onClick={() => toggleComposerPanel('plugins')}
-        onKeyDown={event => {
-          if (event.key === 'Escape' && panel === 'plugins') {
-            event.preventDefault();
-            setPanel(undefined);
-          }
-        }}
-        className={`ui-press inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium leading-none transition-colors touch-manipulation disabled:opacity-45 sm:h-6 sm:gap-1 sm:px-2 sm:text-[11px] ${
-          enabledPluginCount > 0
-            ? (panel === 'plugins'
-                ? 'border-sky-200 bg-sky-100/95 text-sky-800'
-                : 'border-sky-200 bg-sky-50/85 text-sky-700 hover:bg-sky-100/80 hover:text-sky-800')
-            : (panel === 'plugins'
-                ? 'border-zinc-300 bg-zinc-100 text-zinc-900 dark:border-zinc-300 dark:bg-zinc-200/80'
-                : 'border-zinc-200/90 bg-zinc-50/90 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-300/70 dark:bg-zinc-100/80 dark:text-zinc-700 dark:hover:bg-zinc-200/70 dark:hover:text-zinc-900')
-        }`}
-      >
-        {overriddenPluginCount > 0 && (
-          <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-sky-500"/>
-        )}
-        <Puzzle
-          key={pluginsJustSwitched ? `plugins-${enabledPluginCount}` : 'plugins-idle'}
-          size={11}
-          className={`shrink-0 ${pluginsJustSwitched ? 'ui-icon-pop' : ''}`}
-        />
-        <span className="whitespace-nowrap">{L("插件", "Plugins")}</span>
-        {enabledPluginCount > 0 && (
-          <span
-            data-testid="composer-output-plugins-count"
-            className="inline-flex h-3.5 min-w-[14px] shrink-0 items-center justify-center rounded-full bg-sky-500/15 px-1 text-[10px] font-semibold tabular-nums leading-none text-sky-700 dark:bg-sky-400/20"
+  const activeStatusChips = showStatusStrip ? (
+    <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+      {superagentActive && showTopRightSuperagent && (
+        <HoverTooltip content={panel === 'superagent' ? undefined : superagentTooltip} side="top" align="start">
+          <button
+            type="button"
+            data-composer-panel-trigger
+            data-testid="composer-superagent-trigger"
+            data-orchestrator-mode={effectiveOrchestratorMode}
+            aria-haspopup="menu"
+            aria-expanded={panel === 'superagent'}
+            aria-busy={switchingOrchestrator || undefined}
+            aria-label={superagentTooltip}
+            disabled={draftSubmitting || switchingOrchestrator}
+            onPointerDown={handleTriggerPointerDown}
+            onClick={() => toggleComposerPanel('superagent')}
+            className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors disabled:opacity-45 ${
+              effectiveOrchestratorMode === 'on'
+                ? 'border-sky-200 bg-sky-50/90 text-sky-700 hover:bg-sky-100/85'
+                : 'border-amber-200 bg-amber-50/90 text-amber-700 hover:bg-amber-100/85'
+            }`}
           >
-            {enabledPluginCount}
-          </span>
-        )}
-        <ChevronDown size={10} className={`shrink-0 opacity-75 transition-transform duration-150 ${panel === 'plugins' ? 'rotate-180' : ''}`}/>
-      </button>
-    </HoverTooltip>
-  ) : null;
-  const engineCornerControl = showDraftEngineSelector ? (
-    <HoverTooltip content={panel === 'engine' ? undefined : draftEngineTooltip} side="top" align="end">
-      <button
-        type="button"
-        data-composer-panel-trigger
-        data-testid="composer-engine-trigger"
-        data-engine={effectiveEngine}
-        data-herder-available={herderAvailable ? 'true' : 'false'}
-        aria-haspopup="dialog"
-        aria-expanded={panel === 'engine'}
-        aria-label={L(
-          `执行引擎：${effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}，点击切换`,
-          `Execution Engine: ${effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}, click to switch`
-        )}
-        disabled={draftSubmitting}
-        onPointerDown={handleTriggerPointerDown}
-        onClick={() => toggleComposerPanel('engine')}
-        onKeyDown={event => {
-          if (event.key === 'Escape' && panel === 'engine') {
-            event.preventDefault();
-            setPanel(undefined);
-          }
-        }}
-        className={`ui-press ml-auto inline-flex h-9 shrink-0 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium leading-none transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-45 sm:h-6 sm:gap-1 sm:px-2 sm:text-[11px] ${
-          effectiveEngine === 'herder'
-            ? (!herderAvailable
-                ? (panel === 'engine'
-                    ? 'border-amber-200 bg-amber-100 text-amber-900'
-                    : 'border-amber-200 bg-amber-50/90 text-amber-800 hover:bg-amber-100/85')
-                : (panel === 'engine'
-                    ? 'border-emerald-200 bg-emerald-100/95 text-emerald-800'
-                    : 'border-emerald-200 bg-emerald-50/85 text-emerald-700 hover:bg-emerald-100/80'))
-            : (panel === 'engine'
-                ? 'border-zinc-300 bg-zinc-100 text-zinc-900 dark:border-zinc-300 dark:bg-zinc-200/80'
-                : 'border-zinc-200/90 bg-zinc-50/90 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-900 dark:border-zinc-300/70 dark:bg-zinc-100/80 dark:text-zinc-700 dark:hover:bg-zinc-200/70 dark:hover:text-zinc-900')
-        }`}
-      >
-        {effectiveEngine === 'herder' && !herderAvailable && (
-          <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"/>
-        )}
-        {effectiveEngine === 'herder'
-          ? <TerminalIcon size={11} className="shrink-0"/>
-          : <Cpu size={11} className="shrink-0"/>}
-        <span className="whitespace-nowrap">{effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}</span>
-        <ChevronDown size={10} className={`shrink-0 opacity-75 transition-transform duration-150 ${panel === 'engine' ? 'rotate-180' : ''}`}/>
-      </button>
-    </HoverTooltip>
-  ) : showSessionEngineBadge ? (
-    <HoverTooltip content={sessionEngineTooltip} side="top" align="end">
-      <span
-        data-testid="session-engine-badge"
-        data-engine={effectiveEngine}
-        data-read-mode={engineCapabilities?.effectiveReadMode}
-        className={`ml-auto inline-flex h-6 shrink-0 select-none items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none ${
-          effectiveEngine === 'herder'
-            ? (isHerdrJsonl
-                ? 'border-emerald-200 bg-emerald-50/85 text-emerald-700'
-                : 'border-amber-200 bg-amber-50/90 text-amber-700')
-            : 'border-zinc-200/85 bg-zinc-50/85 text-zinc-500 dark:border-zinc-300/60 dark:bg-zinc-100/70 dark:text-zinc-600'
-        }`}
-      >
-        {effectiveEngine === 'herder'
-          ? <TerminalIcon size={11} className="shrink-0"/>
-          : <Cpu size={11} className="shrink-0"/>}
-        <span className="whitespace-nowrap">{effectiveEngine === 'herder' ? (isHerdrJsonl ? 'Herdr · JSONL' : 'Herdr · PTY') : 'ACPX'}</span>
-      </span>
-    </HoverTooltip>
-  ) : null;
-  const superagentCornerControl = showTopRightSuperagent ? (
-    <HoverTooltip content={panel === 'superagent' ? undefined : superagentTooltip} side="top" align="end">
-      <button
-        type="button"
-        data-composer-panel-trigger
-        data-testid="composer-superagent-trigger"
-        data-orchestrator-mode={effectiveOrchestratorMode}
-        aria-haspopup="menu"
-        aria-expanded={panel === 'superagent'}
-        aria-busy={switchingOrchestrator || undefined}
-        aria-label={superagentTooltip}
-        disabled={draftSubmitting || switchingOrchestrator}
-        onPointerDown={handleTriggerPointerDown}
-        onClick={() => toggleComposerPanel('superagent')}
-        onKeyDown={event => {
-          if (event.key === 'Escape' && panel === 'superagent') {
-            event.preventDefault();
-            setPanel(undefined);
-          }
-        }}
-        className={`ui-press inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full border transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-45 sm:h-6 sm:w-6 ${
-          effectiveOrchestratorMode === 'on'
-            ? (panel === 'superagent'
-                ? 'border-sky-200 bg-sky-100/95 text-sky-800'
-                : 'border-sky-200 bg-sky-50/90 text-sky-700 hover:bg-sky-100/85 hover:text-sky-800')
-            : effectiveOrchestratorMode === 'once'
-              ? (panel === 'superagent'
-                  ? 'border-amber-200 bg-amber-100/95 text-amber-800'
-                  : 'border-amber-200 bg-amber-50/90 text-amber-700 hover:bg-amber-100/85 hover:text-amber-800')
-              : (panel === 'superagent'
-                  ? 'border-zinc-300 bg-zinc-100 text-zinc-900 dark:border-zinc-300 dark:bg-zinc-200/80'
-                  : 'border-zinc-200/85 bg-zinc-50/80 text-zinc-400 hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-700 dark:border-zinc-300/65 dark:bg-zinc-100/75 dark:text-zinc-500 dark:hover:bg-zinc-200/75 dark:hover:text-zinc-900')
-        }`}
-      >
-        {switchingOrchestrator ? (
-          <Spinner size={11} label={L('切换 SuperAgent 模式中', 'Updating SuperAgent mode')} className="text-sky-600 dark:text-sky-400"/>
-        ) : (
-          <Zap
-            size={12}
-            strokeWidth={effectiveOrchestratorMode === 'once' ? 2.25 : 2}
-            className={`shrink-0 ${effectiveOrchestratorMode === 'on' ? 'fill-current' : ''}`}
-          />
-        )}
-      </button>
-    </HoverTooltip>
+            {switchingOrchestrator ? (
+              <Spinner size={10} label={L('切换 SuperAgent 模式中', 'Updating SuperAgent mode')} className="text-sky-600 dark:text-sky-400"/>
+            ) : (
+              <Zap size={10} className={`shrink-0 ${effectiveOrchestratorMode === 'on' ? 'fill-current' : ''}`}/>
+            )}
+            <span>{superagentStatusShort}</span>
+          </button>
+        </HoverTooltip>
+      )}
+      {editorMode === 'plain' && (
+        <button
+          type="button"
+          disabled={draftSubmitting}
+          data-testid="composer-plain-mode-chip"
+          onClick={toggleEditorMode}
+          className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-zinc-200/90 bg-zinc-100/80 px-2 text-[11px] font-medium leading-none text-zinc-700 transition-colors hover:bg-zinc-200/70 disabled:opacity-45"
+        >
+          <FileText size={10} className="shrink-0"/>
+          <span>{L('纯文本', 'Plain text')}</span>
+          <X size={10} className="opacity-60"/>
+        </button>
+      )}
+      {draft && onSystemPromptChange && systemPrompt?.trim() && (
+        <button
+          type="button"
+          data-composer-panel-trigger
+          data-testid="draft-system-prompt-active-chip"
+          disabled={draftSubmitting}
+          onPointerDown={handleTriggerPointerDown}
+          onClick={() => toggleComposerPanel('systemPrompt')}
+          className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-full border border-emerald-200/85 bg-emerald-50/80 px-2 text-[11px] font-medium leading-none text-emerald-700 transition-colors hover:bg-emerald-100/70 disabled:opacity-45"
+        >
+          <BookOpen size={10} className="shrink-0"/>
+          <span>{L('已设系统提示词', 'System Prompt')}</span>
+        </button>
+      )}
+      {showDraftEngineSelector && effectiveEngine === 'herder' && (
+        <button
+          type="button"
+          data-composer-panel-trigger
+          data-testid="composer-engine-trigger"
+          data-engine={effectiveEngine}
+          data-herder-available={herderAvailable ? 'true' : 'false'}
+          disabled={draftSubmitting}
+          onPointerDown={handleTriggerPointerDown}
+          onClick={() => toggleComposerPanel('engine')}
+          className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-full border px-2 text-[11px] font-medium leading-none transition-colors disabled:opacity-45 ${
+            herderAvailable
+              ? 'border-emerald-200 bg-emerald-50/85 text-emerald-700 hover:bg-emerald-100/80'
+              : 'border-amber-200 bg-amber-50/90 text-amber-800 hover:bg-amber-100/85'
+          }`}
+        >
+          <TerminalIcon size={10} className="shrink-0"/>
+          <span>{L('终端直连 · Herdr', 'Direct Terminal · Herdr')}</span>
+          {!herderAvailable && <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-amber-500"/>}
+        </button>
+      )}
+    </div>
   ) : null;
   const isPluginsDown = panel === 'plugins' && pluginsPopoverPlacement.direction === 'down';
   const isSuperagentDown = panel === 'superagent' && superagentPopoverPlacement.direction === 'down';
@@ -1322,7 +1246,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
     : panel === 'superagent'
       ? (isSuperagentDown ? 'bottom-end' : 'top-end')
       : 'top';
-  const anyPanelOpen = Boolean(commandPanel || panel === 'models' || panel === 'reasoning' || panel === 'agent' || panel === 'engine' || panel === 'superagent' || panel === 'workspace' || panel === 'systemPrompt' || panel === 'plugins');
+  const anyPanelOpen = Boolean(commandPanel || panel === 'more' || panel === 'models' || panel === 'reasoning' || panel === 'agent' || panel === 'engine' || panel === 'superagent' || panel === 'workspace' || panel === 'systemPrompt' || panel === 'plugins');
   const [embeddedPopoverRect, setEmbeddedPopoverRect] = useState<{ left: number; bottom: number; width: number; maxHeight: number }>();
   const useEmbeddedPortalPopover = Boolean(embedded && !isPhoneShell && !useMobileSheet && anyPanelOpen);
   useLayoutEffect(() => {
@@ -1358,6 +1282,131 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   ) : null;
   const panelContent = (
     <>
+      {panel === 'more' && (
+        <div
+          role="menu"
+          data-testid="composer-more-popover"
+          aria-label={L('更多输入选项', 'More composer options')}
+          className={useMobileSheet ? 'flex min-h-0 flex-1 flex-col' : 'p-1.5'}
+          onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setPanel(undefined); } }}
+        >
+          {useMobileSheet && (
+            <div className="flex shrink-0 items-center border-b border-zinc-100 px-4 py-2.5">
+              <Plus size={15} className="mr-2 shrink-0 text-zinc-500"/>
+              <span className="text-[14px] font-semibold text-zinc-900">{L('更多选项', 'More Options')}</span>
+              {sheetCloseButton}
+            </div>
+          )}
+          <div className={useMobileSheet ? 'min-h-0 flex-1 space-y-0.5 overflow-y-auto p-2.5' : 'space-y-0.5'}>
+            <button
+              type="button"
+              role="menuitem"
+              data-testid="composer-more-commands"
+              disabled={draftSubmitting}
+              onClick={() => setPanel('commands')}
+              className="ui-press flex min-h-[42px] w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45 sm:min-h-0 sm:py-1.5"
+            >
+              <span className="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-zinc-100 font-mono text-[13px] font-medium text-zinc-600">/</span>
+              <span className="min-w-0 flex-1 font-medium">{L('命令与 Skill', 'Commands & Skills')}</span>
+              <span className="text-[11px] text-zinc-400">/</span>
+            </button>
+            {showTopLeftPlugins && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="composer-output-plugins-trigger"
+                data-state={enabledPluginCount > 0 ? 'on' : 'off'}
+                data-enabled-count={enabledPluginCount}
+                data-override-count={overriddenPluginCount}
+                disabled={sending}
+                onClick={() => setPanel('plugins')}
+                className="ui-press flex min-h-[42px] w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45 sm:min-h-0 sm:py-1.5"
+              >
+                <span className="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-zinc-100 text-zinc-600"><Puzzle size={13}/></span>
+                <span className="min-w-0 flex-1 font-medium">{L('交互插件', 'Output Plugins')}</span>
+                <span data-testid="composer-output-plugins-count" className="rounded-full bg-zinc-100 px-1.5 py-px text-[11px] font-medium tabular-nums text-zinc-600">{enabledPluginCount}</span>
+              </button>
+            )}
+            <button
+              type="button"
+              role="menuitemcheckbox"
+              aria-checked={editorMode === 'plain'}
+              data-testid="composer-editor-mode-toggle"
+              data-mode={editorMode}
+              disabled={draftSubmitting}
+              onClick={() => { toggleEditorMode(); setPanel(undefined); }}
+              className="ui-press flex min-h-[42px] w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45 sm:min-h-0 sm:py-1.5"
+            >
+              <span className="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-zinc-100 text-zinc-600"><FileText size={13}/></span>
+              <span className="min-w-0 flex-1">
+                <span className="block font-medium">{L('纯文本输入', 'Plain Text Mode')}</span>
+                <span className="block text-[11px] text-zinc-400">{editorMode === 'plain' ? L('当前：纯文本（不转换 Markdown）', 'Active: raw plain text') : L('当前：富文本 Markdown', 'Active: rich Markdown')}</span>
+              </span>
+              {editorMode === 'plain' && <Check size={13} className="shrink-0 text-accent"/>}
+            </button>
+            {showTopRightSuperagent && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid={superagentActive ? 'composer-more-superagent' : 'composer-superagent-trigger'}
+                data-orchestrator-mode={effectiveOrchestratorMode}
+                aria-busy={switchingOrchestrator || undefined}
+                disabled={draftSubmitting || switchingOrchestrator}
+                onClick={() => setPanel('superagent')}
+                className="ui-press flex min-h-[42px] w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45 sm:min-h-0 sm:py-1.5"
+              >
+                <span className={`grid h-6 w-6 shrink-0 place-items-center rounded-md ${superagentActive ? 'bg-sky-50 text-sky-600' : 'bg-zinc-100 text-zinc-600'}`}><Zap size={13}/></span>
+                <span className="min-w-0 flex-1 font-medium">{L('SuperAgent 编排', 'SuperAgent Mode')}</span>
+                <span className="text-[11px] text-zinc-400">{superagentActive ? superagentStatusShort : L('关闭', 'Off')}</span>
+              </button>
+            )}
+            {draft && onSystemPromptChange && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="draft-system-prompt-trigger"
+                disabled={draftSubmitting}
+                onClick={() => setPanel('systemPrompt')}
+                className="ui-press flex min-h-[42px] w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45 sm:min-h-0 sm:py-1.5"
+              >
+                <span className="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-zinc-100 text-zinc-600"><BookOpen size={13}/></span>
+                <span className="min-w-0 flex-1 font-medium">{L('系统提示词', 'System Prompt')}</span>
+                {Boolean(systemPrompt?.trim()) && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"/>}
+              </button>
+            )}
+            {showDraftEngineSelector && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid={effectiveEngine === 'herder' ? 'composer-more-engine' : 'composer-engine-trigger'}
+                data-engine={effectiveEngine}
+                data-herder-available={herderAvailable ? 'true' : 'false'}
+                disabled={draftSubmitting}
+                onClick={() => setPanel('engine')}
+                className="ui-press flex min-h-[42px] w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-45 sm:min-h-0 sm:py-1.5"
+              >
+                <span className="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-zinc-100 text-zinc-600">{effectiveEngine === 'herder' ? <TerminalIcon size={13}/> : <Cpu size={13}/>}</span>
+                <span className="min-w-0 flex-1 font-medium">{L('运行模式', 'Execution Mode')}</span>
+                <span className="text-[11px] text-zinc-400">{effectiveEngine === 'herder' ? L('终端直连', 'Direct Terminal') : L('标准模式', 'Standard')}</span>
+              </button>
+            )}
+            {!draft && onToggleVoice && !voiceEnabled && (
+              <button
+                type="button"
+                role="menuitem"
+                data-testid="composer-voice-toggle"
+                data-voice-enabled="false"
+                onClick={() => { setPanel(undefined); onToggleVoice(); }}
+                className="ui-press flex min-h-[42px] w-full items-center gap-2.5 rounded-lg px-2.5 py-2 text-left text-[12.5px] text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 sm:min-h-0 sm:py-1.5"
+              >
+                <span className="grid h-6 w-6 shrink-0 place-items-center rounded-md bg-zinc-100 text-zinc-600"><AudioLines size={13}/></span>
+                <span className="min-w-0 flex-1 font-medium">{L('语音对话', 'Voice Conversation')}</span>
+                <span className="text-[11px] text-zinc-400">{L('去开启', 'Enable')}</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
       {commandPanel && (
         <div data-testid="composer-slash-menu" className={useMobileSheet ? 'flex min-h-0 flex-1 flex-col' : undefined}>
           {useMobileSheet && (
@@ -2704,15 +2753,9 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
           onClick={event => {
             if (event.target === event.currentTarget && !isTouchOrMobileViewport()) editor.current?.focus();
           }}
-          className="flex min-w-0 cursor-text items-center justify-between gap-1.5 px-1 pb-1 pt-0.5 sm:pb-0.5"
+          className="flex min-w-0 cursor-text items-center justify-between gap-1.5 px-1.5 pb-1 pt-0.5 sm:pb-0.5"
         >
-          {pluginsCornerControl}
-          {showTopRightGroup && (
-            <div className="ml-auto flex shrink-0 items-center gap-1">
-              {engineCornerControl}
-              {superagentCornerControl}
-            </div>
-          )}
+          {activeStatusChips}
         </div>
       )}
       {uploadError && <div className={`ui-status-banner-in mx-2.5 mb-1 flex items-center gap-1.5 rounded-lg border border-red-100 bg-red-50 px-2.5 py-1.5 text-[12px] text-red-700 ${showTopBar ? 'mt-1' : ''}`}><AlertCircle size={12} className="shrink-0"/><span className="min-w-0 flex-1 truncate" title={uploadError}>{uploadError}</span><button type="button" onClick={() => setUploadError(undefined)} aria-label={L("关闭上传错误提示", "Dismiss upload error")} className="shrink-0 text-red-400 hover:text-red-700"><X size={11}/></button></div>}
@@ -2783,25 +2826,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
       {aiUndo?.canUndo && <div className="mx-1.5 mb-1 flex items-center justify-end">
         <AiUndoCapsule undoDepth={aiUndo.undoDepth} lastLabel={aiUndo.lastLabel} undoing={aiUndo.undoing} onUndo={aiUndo.undo} onDismiss={aiUndo.clearUndo}/>
       </div>}
-      <div data-testid="composer-bottom-bar" data-wrap-selectors={!lockedTarget ? 'true' : undefined} className={`mt-1 flex min-w-0 items-center gap-x-1 gap-y-1.5 border-t border-zinc-100 px-0.5 pb-1 pt-1.5 ${embedded && showAgentControl && !lockedTarget ? 'flex-wrap' : `sm:mt-0 sm:flex-nowrap sm:gap-1 sm:border-t-0 sm:px-1 sm:pt-0 ${!lockedTarget ? 'flex-wrap' : ''}`}`}><button type="button" data-composer-panel-trigger disabled={draftSubmitting} onPointerDown={handleTriggerPointerDown} onClick={() => toggleComposerPanel('commands')} className="ui-press grid h-11 w-11 shrink-0 place-items-center rounded-xl font-mono text-[17px] text-zinc-500 touch-manipulation hover:bg-zinc-100 hover:text-zinc-800 disabled:cursor-not-allowed disabled:opacity-45 sm:h-8 sm:w-8 sm:rounded-lg sm:text-[16px]" aria-label={L("打开命令与 Skill 菜单", "Open commands & Skills menu")} title={L("命令与 Skill（/）", "Commands & Skills (/)")}>/</button><button type="button" disabled={draftSubmitting} onPointerDown={handleTriggerPointerDown} onClick={() => imageInput.current?.click()} className="ui-press grid h-11 w-11 shrink-0 place-items-center rounded-xl text-zinc-500 touch-manipulation hover:bg-zinc-100 hover:text-zinc-800 disabled:cursor-not-allowed disabled:opacity-45 sm:h-8 sm:w-8 sm:rounded-lg" aria-label={L("上传文件", "Upload File")} title={uploading.length ? L("文件上传中…", "Uploading files…") : L("上传文件", "Upload File")}>{uploading.length > 0 ? <RefreshCw size={15} className="animate-spin sm:h-[14px] sm:w-[14px]"/> : <Paperclip size={16} className="sm:h-[14px] sm:w-[14px]"/>}</button><input ref={imageInput} type="file" multiple className="hidden" onChange={event => { const files = event.target.files; if (files) { for (const file of files) void uploadFile(file); } event.target.value = ''; }}/><div data-composer-selectors={!lockedTarget ? 'true' : undefined} className={!lockedTarget ? (embedded && showAgentControl ? 'order-first flex w-full min-w-0 flex-nowrap items-center gap-1 overflow-x-auto border-b border-zinc-100 pb-1.5 no-scrollbar' : 'order-first flex w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-zinc-100 pb-1.5 sm:order-none sm:w-auto sm:flex-1 sm:gap-1 sm:border-b-0 sm:pb-0 no-scrollbar') : 'no-scrollbar flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto sm:gap-1'}>{lockedTarget}{!lockedTarget && <>{showAgentControl && <button type="button" data-composer-panel-trigger data-testid="composer-agent-trigger" data-state={agentChipState} disabled={draftSubmitting || switchingAgent} aria-busy={switchingAgent || undefined} onPointerDown={handleTriggerPointerDown} onClick={() => toggleComposerPanel('agent')} title={agentTitle} className={`ui-press flex h-11 min-w-0 max-w-[148px] shrink-0 items-center gap-1.5 rounded-xl border px-2.5 text-[13px] transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-45 sm:h-8 ${embedded ? 'sm:max-w-[11rem]' : 'sm:max-w-[8.5rem]'} sm:gap-1 sm:rounded-lg sm:px-1.5 sm:text-[12px] ${switchingAgent ? 'ui-chip-loading' : agentJustSwitched ? 'ui-chip-saved' : panel === 'agent' ? 'border-zinc-200/80 bg-zinc-100 text-zinc-900 sm:border-transparent' : 'border-zinc-200/70 bg-zinc-50/70 text-zinc-700 hover:bg-zinc-100 hover:text-zinc-800 sm:border-transparent sm:bg-transparent sm:text-zinc-500'}`}>{switchingAgent ? <Spinner size={13} label={L("正在切换 Agent", "Switching Agent")} className="shrink-0 text-sky-600"/> : agentJustSwitched ? <Check key="agent-saved" size={13} className="ui-icon-pop shrink-0 text-emerald-600"/> : <AgentIcon agentId={activeAgentId} agentName={currentAgent?.name} size={14}/>}<span className="truncate">{agentDisplay}</span><ChevronDown size={12} className={`shrink-0 transition-transform duration-150 sm:h-[10px] sm:w-[10px] ${panel === 'agent' ? 'rotate-180' : ''}`}/></button>}{draft && <button type="button" data-composer-panel-trigger data-testid="composer-workspace-trigger" disabled={draftSubmitting} onPointerDown={handleTriggerPointerDown} onClick={() => toggleComposerPanel('workspace', () => setWsDraft(''))} title={workspacePath || L("工作目录", "Workspace")} className={`ui-press flex h-11 min-w-0 max-w-[144px] shrink-0 items-center gap-1.5 rounded-xl px-2.5 text-[13px] touch-manipulation hover:bg-zinc-100 hover:text-zinc-800 disabled:cursor-not-allowed disabled:opacity-45 sm:h-8 sm:max-w-[7.25rem] sm:gap-1 sm:rounded-lg sm:px-1.5 sm:text-[12px] ${panel === 'workspace' ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-600 sm:text-zinc-500'}`}><Folder size={14} className="shrink-0 sm:h-[12px] sm:w-[12px]"/><span className="truncate">{workspaceLabel}</span><ChevronDown size={12} className={`shrink-0 transition-transform duration-150 sm:h-[10px] sm:w-[10px] ${panel === 'workspace' ? 'rotate-180' : ''}`}/></button>}<HoverTooltip content={liveModelSwitchDisabled ? modelSwitchDisabledTooltip : undefined} side="top"><button type="button" data-composer-panel-trigger data-testid="composer-model-trigger" data-state={liveModelSwitchDisabled ? 'locked' : modelChipState} disabled={liveModelSwitchDisabled || draftSubmitting} aria-busy={switchingModel || modelCatalogLoading || undefined} onPointerDown={handleTriggerPointerDown} onClick={() => { if (liveModelSwitchDisabled || draftSubmitting) return; toggleComposerPanel('models', () => setModelQuery('')); }} title={liveModelSwitchDisabled ? undefined : modelTitle} className={`ui-press flex h-11 min-w-0 shrink-0 items-center rounded-xl border text-[13px] transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-55 sm:h-8 sm:rounded-lg sm:text-[12px] ${draft || (embedded && showAgentControl) ? 'gap-1.5 px-2.5 sm:max-w-[9.5rem] sm:gap-1 sm:px-1.5' : 'gap-1.5 px-2.5 sm:max-w-[16rem] sm:gap-1.5 sm:px-2'} ${liveModelSwitchDisabled ? 'max-w-[180px] cursor-not-allowed border-zinc-200/70 bg-zinc-50 text-zinc-400 opacity-75' : switchingModel ? (draft ? 'ui-chip-loading max-w-[184px]' : 'ui-chip-loading max-w-[204px]') : modelJustSwitched ? (draft ? 'ui-chip-saved max-w-[184px]' : 'ui-chip-saved max-w-[204px]') : modelCatalogLoading ? 'max-w-[152px] border-zinc-200/80 bg-zinc-50 text-zinc-500' : panel === 'models' ? (draft ? 'max-w-[184px] border-zinc-200/80 bg-zinc-100 text-zinc-900 sm:border-transparent' : 'max-w-[204px] border-zinc-200/80 bg-zinc-100 text-zinc-900 sm:border-transparent') : (draft ? 'max-w-[184px] border-zinc-200/70 bg-zinc-50/70 text-zinc-700 hover:bg-zinc-100 hover:text-zinc-800 sm:border-transparent sm:bg-transparent sm:text-zinc-500' : 'max-w-[204px] border-zinc-200/70 bg-zinc-50/70 text-zinc-700 hover:bg-zinc-100 hover:text-zinc-800 sm:border-transparent sm:bg-transparent sm:text-zinc-500')}`}>{switchingModel ? <Spinner size={13} label={L("正在切换模型", "Switching model")} className="shrink-0 text-sky-600"/> : modelCatalogLoading ? <Spinner size={13} label={L("正在读取模型列表", "Loading models")} className="shrink-0 text-zinc-400"/> : modelJustSwitched ? <Check key="model-saved" size={13} className="ui-icon-pop shrink-0 text-emerald-600"/> : <Gauge size={14} className="shrink-0 sm:h-[12px] sm:w-[12px]"/>}<span className="truncate sm:hidden">{modelCompactDisplay}</span><span className="hidden truncate sm:inline">{modelDisplay}</span>{!liveModelSwitchDisabled && <ChevronDown size={12} className={`shrink-0 transition-transform duration-150 sm:h-[10px] sm:w-[10px] ${panel === 'models' ? 'rotate-180' : ''}`}/>}</button></HoverTooltip>{showReasoningControl && <HoverTooltip content={liveReasoningSwitchDisabled ? reasoningSwitchDisabledTooltip : undefined} side="top"><button type="button" data-composer-panel-trigger data-testid="composer-reasoning-trigger" data-state={liveReasoningSwitchDisabled ? 'locked' : reasoningChipState} disabled={liveReasoningSwitchDisabled || draftSubmitting} aria-busy={switchingReasoningEffort || reasoningCatalogLoading || undefined} onPointerDown={handleTriggerPointerDown} onClick={() => { if (liveReasoningSwitchDisabled || draftSubmitting) return; toggleComposerPanel('reasoning'); }} title={liveReasoningSwitchDisabled ? undefined : reasoningTitle} className={`ui-press flex h-11 min-w-0 shrink-0 items-center rounded-xl border text-[13px] transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-55 sm:h-8 sm:rounded-lg sm:text-[12px] ${draft || (embedded && showAgentControl) ? 'gap-1.5 px-2.5 sm:max-w-[8rem] sm:gap-1 sm:px-1.5' : 'gap-1.5 px-2.5 sm:max-w-[10rem] sm:gap-1.5 sm:px-2'} ${liveReasoningSwitchDisabled ? 'max-w-[152px] cursor-not-allowed border-zinc-200/70 bg-zinc-50 text-zinc-400 opacity-75' : switchingReasoningEffort ? 'ui-chip-loading max-w-[152px]' : reasoningJustSwitched ? 'ui-chip-saved max-w-[152px]' : reasoningCatalogLoading ? 'max-w-[132px] border-zinc-200/80 bg-zinc-50 text-zinc-500' : panel === 'reasoning' ? 'max-w-[152px] border-zinc-200/80 bg-zinc-100 text-zinc-900 sm:border-transparent' : 'max-w-[152px] border-zinc-200/70 bg-zinc-50/70 text-zinc-700 hover:bg-zinc-100 hover:text-zinc-800 sm:border-transparent sm:bg-transparent sm:text-zinc-500'}`}>{switchingReasoningEffort ? <Spinner size={13} label={L("正在切换思考深度", "Switching reasoning effort")} className="shrink-0 text-sky-600"/> : reasoningCatalogLoading ? <Spinner size={13} label={L("正在读取思考深度", "Loading reasoning effort")} className="shrink-0 text-zinc-400"/> : reasoningJustSwitched ? <Check key="reasoning-saved" size={13} className="ui-icon-pop shrink-0 text-emerald-600"/> : <BrainCircuit size={14} className="shrink-0 sm:h-[12px] sm:w-[12px]"/>}<span className="truncate">{reasoningTriggerDisplay}</span>{!liveReasoningSwitchDisabled && <ChevronDown size={12} className={`shrink-0 transition-transform duration-150 sm:h-[10px] sm:w-[10px] ${panel === 'reasoning' ? 'rotate-180' : ''}`}/>}</button></HoverTooltip>}{draft && onSystemPromptChange && <HoverTooltip content={L("会话 System Prompt", "Session System Prompt")} side="top"><button type="button" data-composer-panel-trigger data-testid="draft-system-prompt-trigger" disabled={draftSubmitting} onPointerDown={handleTriggerPointerDown} onClick={() => toggleComposerPanel('systemPrompt')} className={`ui-press flex h-11 min-w-0 shrink-0 items-center gap-1.5 rounded-xl px-2.5 text-[13px] touch-manipulation disabled:cursor-not-allowed disabled:opacity-45 sm:h-8 sm:gap-1 sm:rounded-lg sm:px-1.5 sm:text-[12px] ${panel === 'systemPrompt' || systemPrompt?.trim() ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-800 sm:text-zinc-500'}`}><BookOpen size={14} className="shrink-0 sm:h-[12px] sm:w-[12px]"/><span className="whitespace-nowrap">{L("系统提示词", "System Prompt")}</span>{Boolean(systemPrompt?.trim()) && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"/>}</button></HoverTooltip>}</>}</div><div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
-        <HoverTooltip content={editorMode === 'plain' ? L("当前为纯文本模式（不转换 Markdown），点击切回富文本", "Plain text mode active (no Markdown conversion). Click for rich text") : L("切换为纯文本模式（避免代码符号被转为 Markdown）", "Switch to plain text mode (keep code symbols raw)")} side="top">
-          <button
-            type="button"
-            disabled={draftSubmitting}
-            data-testid="composer-editor-mode-toggle"
-            data-mode={editorMode}
-            aria-pressed={editorMode === 'plain'}
-            aria-label={editorMode === 'plain' ? L("切回富文本输入模式", "Switch to rich text input mode") : L("切换为纯文本输入模式", "Switch to plain text input mode")}
-            onClick={toggleEditorMode}
-            className={`ui-press grid h-11 w-11 shrink-0 place-items-center rounded-xl transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-45 sm:h-8 sm:w-8 sm:rounded-lg ${
-              editorMode === 'plain'
-                ? 'bg-zinc-100 text-zinc-900 ring-1 ring-inset ring-zinc-200/80'
-                : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800'
-            }`}
-          >
-            <FileText size={16} className="sm:h-[14px] sm:w-[14px]"/>
-          </button>
-        </HoverTooltip>
+      <div data-testid="composer-bottom-bar" data-wrap-selectors={!lockedTarget ? 'true' : undefined} className={`mt-1 flex min-w-0 items-center gap-x-1 gap-y-1.5 border-t border-zinc-100 px-0.5 pb-1 pt-1.5 ${embedded && showAgentControl && !lockedTarget ? 'flex-wrap' : `sm:mt-0 sm:flex-nowrap sm:gap-1 sm:border-t-0 sm:px-1 sm:pt-0 ${!lockedTarget ? 'flex-wrap' : ''}`}`}><HoverTooltip content={panel === 'more' ? undefined : L("更多选项（命令、插件、纯文本、编排）", "More options (commands, plugins, plain text, orchestration)")} side="top"><button type="button" data-composer-panel-trigger data-testid="composer-more-trigger" data-enabled-plugins={showTopLeftPlugins ? enabledPluginCount : undefined} data-override-plugins={showTopLeftPlugins ? overriddenPluginCount : undefined} data-engine={showDraftEngineSelector ? effectiveEngine : undefined} data-orchestrator-mode={showTopRightSuperagent ? effectiveOrchestratorMode : undefined} aria-haspopup="menu" aria-expanded={panel === 'more'} disabled={draftSubmitting} onPointerDown={handleTriggerPointerDown} onClick={() => toggleComposerPanel('more')} className={`ui-press relative grid h-11 w-11 shrink-0 place-items-center rounded-xl transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-45 sm:h-8 sm:w-8 sm:rounded-lg ${panel === 'more' ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800'}`} aria-label={L("更多输入选项", "More composer options")}><Plus size={16} className={`transition-transform duration-150 sm:h-[15px] sm:w-[15px] ${panel === 'more' ? 'rotate-45' : ''}`}/>{hasMoreOptionsActive && panel !== 'more' && <span aria-hidden="true" className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-accent"/>}</button></HoverTooltip><button type="button" disabled={draftSubmitting} onPointerDown={handleTriggerPointerDown} onClick={() => imageInput.current?.click()} className="ui-press grid h-11 w-11 shrink-0 place-items-center rounded-xl text-zinc-500 touch-manipulation hover:bg-zinc-100 hover:text-zinc-800 disabled:cursor-not-allowed disabled:opacity-45 sm:h-8 sm:w-8 sm:rounded-lg" aria-label={L("上传文件", "Upload File")} title={uploading.length ? L("文件上传中…", "Uploading files…") : L("上传文件", "Upload File")}>{uploading.length > 0 ? <RefreshCw size={15} className="animate-spin sm:h-[14px] sm:w-[14px]"/> : <Paperclip size={16} className="sm:h-[14px] sm:w-[14px]"/>}</button><input ref={imageInput} type="file" multiple className="hidden" onChange={event => { const files = event.target.files; if (files) { for (const file of files) void uploadFile(file); } event.target.value = ''; }}/><div data-composer-selectors={!lockedTarget ? 'true' : undefined} className={!lockedTarget ? (embedded && showAgentControl ? 'order-first flex w-full min-w-0 flex-nowrap items-center gap-1 overflow-x-auto border-b border-zinc-100 pb-1.5 no-scrollbar' : 'order-first flex w-full min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-zinc-100 pb-1.5 sm:order-none sm:w-auto sm:flex-1 sm:gap-1 sm:border-b-0 sm:pb-0 no-scrollbar') : 'no-scrollbar flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto sm:gap-1'}>{lockedTarget}{!lockedTarget && <>{showAgentControl && <button type="button" data-composer-panel-trigger data-testid="composer-agent-trigger" data-state={agentChipState} disabled={draftSubmitting || switchingAgent} aria-busy={switchingAgent || undefined} onPointerDown={handleTriggerPointerDown} onClick={() => toggleComposerPanel('agent')} title={agentTitle} className={`ui-press flex h-11 min-w-0 max-w-[148px] shrink-0 items-center gap-1.5 rounded-xl border px-2.5 text-[13px] transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-45 sm:h-8 ${embedded ? 'sm:max-w-[11rem]' : 'sm:max-w-[8.5rem]'} sm:gap-1 sm:rounded-lg sm:px-1.5 sm:text-[12px] ${switchingAgent ? 'ui-chip-loading' : agentJustSwitched ? 'ui-chip-saved' : panel === 'agent' ? 'border-zinc-200/80 bg-zinc-100 text-zinc-900 sm:border-transparent' : 'border-zinc-200/70 bg-zinc-50/70 text-zinc-700 hover:bg-zinc-100 hover:text-zinc-800 sm:border-transparent sm:bg-transparent sm:text-zinc-500'}`}>{switchingAgent ? <Spinner size={13} label={L("正在切换 Agent", "Switching Agent")} className="shrink-0 text-sky-600"/> : agentJustSwitched ? <Check key="agent-saved" size={13} className="ui-icon-pop shrink-0 text-emerald-600"/> : <AgentIcon agentId={activeAgentId} agentName={currentAgent?.name} size={14}/>}<span className="truncate">{agentDisplay}</span><ChevronDown size={12} className={`shrink-0 transition-transform duration-150 sm:h-[10px] sm:w-[10px] ${panel === 'agent' ? 'rotate-180' : ''}`}/></button>}{draft && <button type="button" data-composer-panel-trigger data-testid="composer-workspace-trigger" disabled={draftSubmitting} onPointerDown={handleTriggerPointerDown} onClick={() => toggleComposerPanel('workspace', () => setWsDraft(''))} title={workspacePath || L("工作目录", "Workspace")} className={`ui-press flex h-11 min-w-0 max-w-[144px] shrink-0 items-center gap-1.5 rounded-xl px-2.5 text-[13px] touch-manipulation hover:bg-zinc-100 hover:text-zinc-800 disabled:cursor-not-allowed disabled:opacity-45 sm:h-8 sm:max-w-[7.25rem] sm:gap-1 sm:rounded-lg sm:px-1.5 sm:text-[12px] ${panel === 'workspace' ? 'bg-zinc-100 text-zinc-900' : 'text-zinc-600 sm:text-zinc-500'}`}><Folder size={14} className="shrink-0 sm:h-[12px] sm:w-[12px]"/><span className="truncate">{workspaceLabel}</span><ChevronDown size={12} className={`shrink-0 transition-transform duration-150 sm:h-[10px] sm:w-[10px] ${panel === 'workspace' ? 'rotate-180' : ''}`}/></button>}<div data-testid="composer-model-capsule" className={`inline-flex min-w-0 shrink-0 items-center rounded-xl sm:rounded-lg ${showReasoningControl ? 'border border-zinc-200/70 bg-zinc-50/60 sm:border-zinc-200/60 sm:bg-zinc-50/50' : ''}`}><HoverTooltip content={liveModelSwitchDisabled ? modelSwitchDisabledTooltip : undefined} side="top"><button type="button" data-composer-panel-trigger data-testid="composer-model-trigger" data-state={liveModelSwitchDisabled ? 'locked' : modelChipState} disabled={liveModelSwitchDisabled || draftSubmitting} aria-busy={switchingModel || modelCatalogLoading || undefined} onPointerDown={handleTriggerPointerDown} onClick={() => { if (liveModelSwitchDisabled || draftSubmitting) return; toggleComposerPanel('models', () => setModelQuery('')); }} title={liveModelSwitchDisabled ? undefined : modelTitle} className={`ui-press flex h-11 min-w-0 shrink-0 items-center rounded-xl border text-[13px] transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-55 sm:h-8 sm:rounded-lg sm:text-[12px] ${draft || (embedded && showAgentControl) ? 'gap-1.5 px-2.5 sm:max-w-[9.5rem] sm:gap-1 sm:px-1.5' : 'gap-1.5 px-2.5 sm:max-w-[16rem] sm:gap-1.5 sm:px-2'} ${liveModelSwitchDisabled ? 'max-w-[180px] cursor-not-allowed border-transparent bg-transparent text-zinc-400 opacity-75' : switchingModel ? (draft ? 'ui-chip-loading max-w-[184px]' : 'ui-chip-loading max-w-[204px]') : modelJustSwitched ? (draft ? 'ui-chip-saved max-w-[184px]' : 'ui-chip-saved max-w-[204px]') : modelCatalogLoading ? 'max-w-[152px] border-transparent text-zinc-500' : panel === 'models' ? (draft ? 'max-w-[184px] border-transparent bg-zinc-100 text-zinc-900' : 'max-w-[204px] border-transparent bg-zinc-100 text-zinc-900') : (draft ? 'max-w-[184px] border-transparent text-zinc-700 hover:bg-zinc-100 hover:text-zinc-800 sm:text-zinc-500' : 'max-w-[204px] border-transparent text-zinc-700 hover:bg-zinc-100 hover:text-zinc-800 sm:text-zinc-500')}`}>{switchingModel ? <Spinner size={13} label={L("正在切换模型", "Switching model")} className="shrink-0 text-sky-600"/> : modelCatalogLoading ? <Spinner size={13} label={L("正在读取模型列表", "Loading models")} className="shrink-0 text-zinc-400"/> : modelJustSwitched ? <Check key="model-saved" size={13} className="ui-icon-pop shrink-0 text-emerald-600"/> : <Gauge size={14} className="shrink-0 sm:h-[12px] sm:w-[12px]"/>}<span className="truncate sm:hidden">{modelCompactDisplay}</span><span className="hidden truncate sm:inline">{modelDisplay}</span>{!liveModelSwitchDisabled && <ChevronDown size={12} className={`shrink-0 transition-transform duration-150 sm:h-[10px] sm:w-[10px] ${panel === 'models' ? 'rotate-180' : ''}`}/>}</button></HoverTooltip>{showReasoningControl && <><span aria-hidden="true" className="h-3.5 w-px shrink-0 bg-zinc-200/80"/><HoverTooltip content={liveReasoningSwitchDisabled ? reasoningSwitchDisabledTooltip : undefined} side="top"><button type="button" data-composer-panel-trigger data-testid="composer-reasoning-trigger" data-state={liveReasoningSwitchDisabled ? 'locked' : reasoningChipState} disabled={liveReasoningSwitchDisabled || draftSubmitting} aria-busy={switchingReasoningEffort || reasoningCatalogLoading || undefined} onPointerDown={handleTriggerPointerDown} onClick={() => { if (liveReasoningSwitchDisabled || draftSubmitting) return; toggleComposerPanel('reasoning'); }} title={liveReasoningSwitchDisabled ? undefined : reasoningTitle} className={`ui-press flex h-11 min-w-0 shrink-0 items-center rounded-xl border text-[13px] transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-55 sm:h-8 sm:rounded-lg sm:text-[12px] ${draft || (embedded && showAgentControl) ? 'gap-1 px-2 sm:max-w-[7.5rem] sm:px-1.5' : 'gap-1 px-2 sm:max-w-[9rem] sm:px-2'} ${liveReasoningSwitchDisabled ? 'max-w-[140px] cursor-not-allowed border-transparent text-zinc-400 opacity-75' : switchingReasoningEffort ? 'ui-chip-loading max-w-[140px]' : reasoningJustSwitched ? 'ui-chip-saved max-w-[140px]' : reasoningCatalogLoading ? 'max-w-[120px] border-transparent text-zinc-500' : panel === 'reasoning' ? 'max-w-[140px] border-transparent bg-zinc-100 text-zinc-900' : 'max-w-[140px] border-transparent text-zinc-600 hover:bg-zinc-100 hover:text-zinc-800 sm:text-zinc-500'}`}>{switchingReasoningEffort ? <Spinner size={12} label={L("正在切换思考深度", "Switching reasoning effort")} className="shrink-0 text-sky-600"/> : reasoningCatalogLoading ? <Spinner size={12} label={L("正在读取思考深度", "Loading reasoning effort")} className="shrink-0 text-zinc-400"/> : reasoningJustSwitched ? <Check key="reasoning-saved" size={12} className="ui-icon-pop shrink-0 text-emerald-600"/> : null}<span className="truncate">{reasoningTriggerDisplay}</span>{!liveReasoningSwitchDisabled && <ChevronDown size={11} className={`shrink-0 transition-transform duration-150 sm:h-[10px] sm:w-[10px] ${panel === 'reasoning' ? 'rotate-180' : ''}`}/>}</button></HoverTooltip></>}</div></>}</div><div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-1.5">
         <AiTextAssistControl
           mode="message_polish"
           variant="icon"
@@ -2820,39 +2845,29 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
           ariaLabel={L("AI 润色或帮写消息", "AI polish or draft message")}
           testId="composer-ai-assist"
         />
-        {!draft && onToggleVoice && (
+        {!draft && onToggleVoice && voiceEnabled && (
           <HoverTooltip
             content={
-              !voiceEnabled
-                ? L("开启语音对话（前往设置）", "Enable Voice Conversation (Settings)")
-                : voiceOpen
-                  ? L("收起语音条", "Hide voice bar")
-                  : L("打开语音对话条", "Open voice bar")
+              voiceOpen
+                ? L("收起语音条", "Hide voice bar")
+                : L("打开语音对话条", "Open voice bar")
             }
             side="top"
           >
             <button
               type="button"
               data-testid="composer-voice-toggle"
-              data-voice-enabled={voiceEnabled ? 'true' : 'false'}
-              aria-pressed={voiceEnabled && voiceOpen}
-              aria-label={
-                !voiceEnabled
-                  ? L("开启语音对话", "Enable Voice Conversation")
-                  : voiceOpen
-                    ? L("收起语音条", "Hide voice bar")
-                    : L("打开语音对话条", "Open voice bar")
-              }
+              data-voice-enabled="true"
+              aria-pressed={voiceOpen}
+              aria-label={voiceOpen ? L("收起语音条", "Hide voice bar") : L("打开语音对话条", "Open voice bar")}
               onClick={onToggleVoice}
               className={`ui-press grid h-11 w-11 shrink-0 place-items-center rounded-xl transition-colors touch-manipulation sm:h-8 sm:w-8 sm:rounded-lg ${
-                voiceEnabled && (voiceOpen || voiceSpeaking)
+                voiceOpen || voiceSpeaking
                   ? 'bg-zinc-100 text-zinc-800 ring-1 ring-inset ring-zinc-200/80'
-                  : voiceEnabled
-                    ? 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800'
-                    : 'text-zinc-400/70 hover:bg-zinc-100 hover:text-zinc-700'
+                  : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800'
               }`}
             >
-              {voiceEnabled && voiceSpeaking
+              {voiceSpeaking
                 ? <span className="ui-voice-bars" data-active="true" aria-hidden="true"><i/><i/><i/></span>
                 : <AudioLines size={15} className="sm:h-[14px] sm:w-[14px]"/>}
             </button>

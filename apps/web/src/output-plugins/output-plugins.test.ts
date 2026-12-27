@@ -672,9 +672,9 @@ describe('Web Output Plugins system', () => {
       onReasoningEffortChange: () => undefined,
       onRefreshModels: () => undefined
     })));
-    expect(html).toContain('data-testid="composer-output-plugins-trigger"');
-    expect(html).toContain('data-enabled-count="2"');
-    expect(html).toContain('data-override-count="1"');
+    expect(html).toContain('data-testid="composer-more-trigger"');
+    expect(html).toContain('data-enabled-plugins="2"');
+    expect(html).toContain('data-override-plugins="1"');
 
     // 草稿偏好兼容旧 askUserQuestionEnabled 并支持多插件覆写与一键清空
     const migrated = normalizeDraftComposerPrefs({ version: 1, askUserQuestionEnabled: false, byAgent: {} });
@@ -806,7 +806,7 @@ describe('Web Output Plugins system', () => {
     expect(detectInjectionTags('[AgentDock 富文本排版块指引]\n...')).toContain('富文本排版块');
   });
 
-  it('positions the output plugins pill in Composer top-bar left across all four top-bar combinations without duplicating it in the bottom bar', () => {
+  it('keeps Composer decluttered at rest while exposing plugins & engine via the + menu and active status pills', () => {
     const baseProps = {
       sessionId: 'ses_top_left_plugins',
       state: 'idle',
@@ -878,7 +878,7 @@ describe('Web Output Plugins system', () => {
       }
     };
 
-    // 1. Both plugins + engine (draft mode, zh-CN & en-US): left plugin pill & right engine pill in top-bar, absent from bottom-bar
+    // 1. Default ACPX draft keeps top-bar clean and folds plugins/engine into the + menu
     const draftBothZh = renderWithLocale('zh-CN', {
       draft: true,
       engine: 'acpx',
@@ -886,26 +886,11 @@ describe('Web Output Plugins system', () => {
       outputPlugins: samplePlugins,
       onSetOutputPlugin: () => undefined
     });
-    const topBarIdx = draftBothZh.indexOf('data-testid="composer-top-bar"');
-    const pluginsIdx = draftBothZh.indexOf('data-testid="composer-output-plugins-trigger"');
-    const engineIdx = draftBothZh.indexOf('data-testid="composer-engine-trigger"');
-    const editorIdx = draftBothZh.indexOf('class="composer-editor"');
-    const bottomBarIdx = draftBothZh.indexOf('data-testid="composer-bottom-bar"');
-    expect(topBarIdx).toBeGreaterThan(-1);
-    expect(pluginsIdx).toBeGreaterThan(topBarIdx);
-    expect(engineIdx).toBeGreaterThan(pluginsIdx);
-    expect(editorIdx).toBeGreaterThan(engineIdx);
-    expect(bottomBarIdx).toBeGreaterThan(editorIdx);
-    expect(draftBothZh.slice(bottomBarIdx)).not.toContain('composer-output-plugins-trigger');
-    expect(draftBothZh).toContain('data-has-top-bar="true"');
-    expect(draftBothZh).toContain('data-testid="composer-output-plugins-count"');
-    expect(draftBothZh).toContain('>插件<');
-    expect(draftBothZh).toContain('bg-sky-500');
-    // Both corner pills share the compact h-6 rounded-full capsule geometry
-    expect(draftBothZh.slice(pluginsIdx, engineIdx)).toContain('h-6');
-    expect(draftBothZh.slice(pluginsIdx, engineIdx)).toContain('rounded-full');
-    expect(draftBothZh.slice(engineIdx, editorIdx)).toContain('h-6');
-    expect(draftBothZh.slice(engineIdx, editorIdx)).toContain('rounded-full');
+    expect(draftBothZh).not.toContain('data-testid="composer-top-bar"');
+    expect(draftBothZh).toContain('data-testid="composer-more-trigger"');
+    expect(draftBothZh).toContain('data-enabled-plugins="2"');
+    expect(draftBothZh).toContain('data-override-plugins="1"');
+    expect(draftBothZh).toContain('data-engine="acpx"');
 
     const draftBothEn = renderWithLocale('en-US', {
       draft: true,
@@ -914,10 +899,9 @@ describe('Web Output Plugins system', () => {
       outputPlugins: samplePlugins,
       onSetOutputPlugin: () => undefined
     });
-    expect(draftBothEn).toContain('>Plugins<');
     expect(/[\u3400-\u9fff]/.test(draftBothEn)).toBe(false);
 
-    // 2. Both plugins + locked engine badge (active session mode)
+    // 2. Active session mode never clutters Composer with read-only protocol badges
     const sessionBoth = renderWithLocale('zh-CN', {
       draft: false,
       engine: 'herder',
@@ -925,38 +909,11 @@ describe('Web Output Plugins system', () => {
       outputPlugins: samplePlugins,
       onSetOutputPlugin: () => undefined
     });
-    expect(sessionBoth.indexOf('data-testid="composer-top-bar"')).toBeLessThan(sessionBoth.indexOf('data-testid="composer-output-plugins-trigger"'));
-    expect(sessionBoth.indexOf('data-testid="composer-output-plugins-trigger"')).toBeLessThan(sessionBoth.indexOf('data-testid="session-engine-badge"'));
-    expect(sessionBoth.slice(sessionBoth.indexOf('data-testid="composer-bottom-bar"'))).not.toContain('composer-output-plugins-trigger');
+    expect(sessionBoth).not.toContain('data-testid="session-engine-badge"');
+    expect(sessionBoth).toContain('data-testid="composer-more-trigger"');
+    expect(sessionBoth).toContain('data-enabled-plugins="2"');
 
-    // 3. Plugins only (companion lockedTarget draft without engine selector)
-    const pluginsOnly = renderWithLocale('zh-CN', {
-      draft: true,
-      lockedTarget: createElement('span', null, '团子 · 主会话'),
-      outputPlugins: samplePlugins.map(item => ({ ...item, enabled: false, override: null })),
-      onSetOutputPlugin: () => undefined
-    });
-    expect(pluginsOnly).toContain('data-testid="composer-top-bar"');
-    expect(pluginsOnly).toContain('data-testid="composer-output-plugins-trigger"');
-    expect(pluginsOnly).toContain('data-state="off"');
-    expect(pluginsOnly).not.toContain('data-testid="composer-output-plugins-count"');
-    expect(pluginsOnly).not.toContain('data-testid="composer-engine-trigger"');
-    expect(pluginsOnly).not.toContain('data-testid="session-engine-badge"');
-    expect(pluginsOnly).toContain('data-has-top-bar="true"');
-    expect(pluginsOnly.slice(pluginsOnly.indexOf('data-testid="composer-bottom-bar"'))).not.toContain('composer-output-plugins-trigger');
-
-    // 4. Engine only (no plugins) keeps right-aligned engine via ml-auto
-    const engineOnly = renderWithLocale('zh-CN', {
-      draft: true,
-      engine: 'acpx',
-      onEngineChange: () => undefined
-    });
-    expect(engineOnly).toContain('data-testid="composer-top-bar"');
-    expect(engineOnly).not.toContain('data-testid="composer-output-plugins-trigger"');
-    expect(engineOnly).toContain('data-testid="composer-engine-trigger"');
-    expect(engineOnly.slice(engineOnly.indexOf('data-testid="composer-top-bar"'), engineOnly.indexOf('class="composer-editor"'))).toContain('ml-auto');
-
-    // 5. Neither plugins nor engine: no empty top-bar row rendered
+    // 3. Companion lockedTarget draft without non-default modes has no top-bar
     const neither = renderWithLocale('zh-CN', {
       draft: true,
       lockedTarget: createElement('span', null, '团子 · 主会话')

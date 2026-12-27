@@ -183,30 +183,17 @@ describe('Composer SuperAgent top-right restrained icon toggle & DraftComposer c
     });
   });
 
-  it('renders restrained icon-only SuperAgent switch in composer-top-bar adjacent to engine in draft & session modes (zh-CN & en-US)', () => {
-    // 1. Draft off (default): sits in composer-top-bar next to engine trigger, NOT in bottom bar, no native title
+  it('folds SuperAgent into the composer + menu when off and surfaces an active status pill when on/once (zh-CN & en-US)', () => {
+    // 1. Draft off (default): clean zero-top-bar Composer with + menu carrying orchestrator metadata
     const draftOffZh = renderComposer({ draft: true, orchestratorMode: 'off' }, { locale: 'zh-CN' });
-    const topBarIdx = draftOffZh.indexOf('data-testid="composer-top-bar"');
-    const engineIdx = draftOffZh.indexOf('data-testid="composer-engine-trigger"');
-    const superIdx = draftOffZh.indexOf('data-testid="composer-superagent-trigger"');
-    const editorIdx = draftOffZh.indexOf('class="composer-editor"');
-    const bottomBarIdx = draftOffZh.indexOf('data-testid="composer-bottom-bar"');
-    expect(topBarIdx).toBeGreaterThan(-1);
-    expect(engineIdx).toBeGreaterThan(topBarIdx);
-    expect(superIdx).toBeGreaterThan(engineIdx);
-    expect(editorIdx).toBeGreaterThan(superIdx);
-    expect(bottomBarIdx).toBeGreaterThan(editorIdx);
-    expect(draftOffZh.slice(bottomBarIdx)).not.toContain('composer-superagent-trigger');
-    const triggerTag = draftOffZh.slice(superIdx - 120, draftOffZh.indexOf('</button>', superIdx) + 9);
-    expect(triggerTag).toContain('data-orchestrator-mode="off"');
-    expect(triggerTag).toContain('aria-haspopup="menu"');
-    expect(triggerTag).toContain('aria-label=');
-    expect(triggerTag).not.toMatch(/\btitle="/);
-    expect(triggerTag).toContain('sm:h-6 sm:w-6');
-    expect(triggerTag).toContain('rounded-full');
+    expect(draftOffZh).not.toContain('data-testid="composer-top-bar"');
+    expect(draftOffZh).toContain('data-testid="composer-more-trigger"');
+    expect(draftOffZh).toContain('data-orchestrator-mode="off"');
 
-    // 2. Draft on: sky active state + filled lightning + draft SuperAgent placeholder
+    // 2. Draft on: sky active status pill in composer-top-bar + draft SuperAgent placeholder
     const draftOnZh = renderComposer({ draft: true, orchestratorMode: 'on' }, { locale: 'zh-CN' });
+    expect(draftOnZh).toContain('data-testid="composer-top-bar"');
+    expect(draftOnZh).toContain('data-testid="composer-superagent-trigger"');
     expect(draftOnZh).toContain('data-orchestrator-mode="on"');
     expect(draftOnZh).toContain('bg-sky-50/90');
     expect(draftOnZh).toContain('fill-current');
@@ -227,11 +214,11 @@ describe('Composer SuperAgent top-right restrained icon toggle & DraftComposer c
     expect(draftOnceEn).toContain('first message will delegate side tasks');
     expect(CJK_RE.test(draftOnceEn)).toBe(false);
 
-    // 4. Draft submitting locks the SuperAgent trigger
+    // 4. Draft submitting locks the active SuperAgent trigger
     const draftBusy = renderComposer({ draft: true, sending: true, orchestratorMode: 'on' }, { locale: 'zh-CN' });
     expect(draftBusy).toMatch(/data-testid="composer-superagent-trigger"[^>]*disabled/);
 
-    // 5. Existing session mode: sits adjacent to locked session-engine-badge and reflects switching spinner
+    // 5. Existing session mode: no permanent technical engine badge, shows active SuperAgent status pill
     const sessionOnEn = renderComposer({
       draft: false,
       engine: 'acpx',
@@ -239,10 +226,8 @@ describe('Composer SuperAgent top-right restrained icon toggle & DraftComposer c
       orchestratorMode: 'on',
       onOrchestratorModeChange: () => undefined
     }, { locale: 'en-US' });
-    expect(sessionOnEn.indexOf('data-testid="session-engine-badge"')).toBeGreaterThan(-1);
-    expect(sessionOnEn.indexOf('data-testid="composer-superagent-trigger"')).toBeGreaterThan(
-      sessionOnEn.indexOf('data-testid="session-engine-badge"')
-    );
+    expect(sessionOnEn).not.toContain('data-testid="session-engine-badge"');
+    expect(sessionOnEn).toContain('data-testid="composer-superagent-trigger"');
     expect(sessionOnEn).toContain('SuperAgent active: complex tasks will dispatch side sessions');
     expect(CJK_RE.test(sessionOnEn)).toBe(false);
 
@@ -308,11 +293,11 @@ describe('Composer SuperAgent top-right restrained icon toggle & DraftComposer c
     };
 
     const draftZh = renderDraft('zh-CN');
-    expect(draftZh).toContain('data-testid="composer-superagent-trigger"');
+    expect(draftZh).toContain('data-testid="composer-more-trigger"');
     expect(draftZh).toContain('data-orchestrator-mode="off"');
 
     const draftEn = renderDraft('en-US');
-    expect(draftEn).toContain('data-testid="composer-superagent-trigger"');
+    expect(draftEn).toContain('data-testid="composer-more-trigger"');
     expect(CJK_RE.test(draftEn)).toBe(false);
 
     // SessionPane no longer duplicates the bulky header SuperAgent button; it passes orchestratorMode to Composer

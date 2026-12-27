@@ -4644,7 +4644,22 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       } satisfies SessionMenuItem] : []),
       ...(session.systemPrompt ? [{ id: 'system-prompt', label: L("查看系统提示词", "View System Prompt"), icon: <BookOpen size={16}/>, onSelect: () => openAppDialog('system-prompt', { sessionId: session.id }) } satisfies SessionMenuItem] : []),
       { id: 'export-image', label: shareSelectMode ? L("退出图片选择", "Exit Image Selection") : L("导出对话图片", "Export as Image"), icon: <ImageDown size={16}/>, disabled: selectableShareItems.length === 0, onSelect: () => { if (shareSelectMode) exitShareSelectMode(); else enterShareSelectMode(); } },
+      ...(inboxEnabled && !secondary ? [{
+        id: 'decision-inbox',
+        label: L("待拍板收件箱", "Decision Inbox"),
+        icon: <Inbox size={16}/>,
+        trailing: decisionInbox.active.length > 0 ? <span className="shrink-0 rounded-full bg-amber-100 px-1.5 py-0.5 text-[11px] font-medium tabular-nums text-amber-800">{decisionInbox.active.length}</span> : undefined,
+        onSelect: () => { if (inboxOpen) setInboxOpen(false); else openInboxPanel(); }
+      } satisfies SessionMenuItem] : []),
       { id: 'export-trace', label: L("导出 Trace", "Export Trace"), icon: <FileDown size={16}/>, onSelect: () => openAppDialog('export-trace', { sessionId: session.id }) },
+      {
+        id: 'session-engine-info',
+        label: L('运行模式', 'Execution Mode'),
+        icon: effectiveEngine === 'herder' ? <Terminal size={16}/> : <SlidersHorizontal size={16}/>,
+        trailing: <span className="shrink-0 text-[11px] text-zinc-400">{effectiveEngine === 'herder' ? L('终端直连 (Herdr)', 'Direct Terminal (Herdr)') : L('标准模式 (ACPX)', 'Standard (ACPX)')}</span>,
+        disabled: true,
+        onSelect: () => undefined
+      } satisfies SessionMenuItem,
       ...(secondary && onOpenRawLog ? [{ id: 'raw-log', label: L("原始日志", "Raw Logs"), icon: <ScrollText size={16}/>, onSelect: () => onOpenRawLog(session.id) } satisfies SessionMenuItem] : [])
     ] },
     { items: [
@@ -5385,7 +5400,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   // 表现为右栏内容只占左上角一块。
   return <div ref={paneRootRef} data-session-pane={pane} className={`flex h-full min-w-0 w-full overflow-hidden ${secondary ? 'border-l border-zinc-200' : ''}`}>
     <section className="flex min-w-0 flex-1 flex-col overflow-hidden">
-      {phoneHeader ?? <header className="ui-session-topbar flex min-w-0 shrink-0 items-center gap-1.5 border-b border-zinc-200 bg-canvas px-2.5 sm:px-4">
+      {phoneHeader ?? <header className="ui-session-topbar group/header flex min-w-0 shrink-0 items-center gap-1.5 border-b border-zinc-200 bg-canvas px-2.5 sm:px-4">
         <span className="mr-0.5 md:hidden"><IconButton label={L("打开会话列表", "Open Session List")} onClick={onOpenSidebar}><Menu size={16}/></IconButton></span>
         {isMain ? <CompanionHeader agentId={session.agentId} agentName={agent?.name} agentSlot={agentUsageTrigger}/> : <div className="min-w-0 flex-1 overflow-hidden">
           <div className="flex min-w-0 items-center gap-1.5">
@@ -5450,9 +5465,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               ariaLabel={L("AI 生成会话标题", "Generate Title with AI")}
               tooltip={L("AI 根据会话内容生成标题（生成后可一键撤销）", "Generate a title from conversation context (one-click undo)")}
               testId="session-title-ai-assist"
-              className={editingHeaderTitle ? '' : 'max-sm:hidden'}
+              className={editingHeaderTitle ? '' : 'max-sm:hidden opacity-0 transition-opacity group-hover/header:opacity-100 focus-within:opacity-100'}
             />
-            {adoptState.task && (() => {
+            {!isRemoteSession && !session.sshHost && adoptState.task && (() => {
               const taskOwnerId = adoptState.task.ownerSessionId;
               const isNonMainTaskOwner = Boolean(taskOwnerId && taskOwnerId !== mainSessionId);
               const badgeTooltip = isNonMainTaskOwner
@@ -5489,7 +5504,6 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                 </HoverTooltip>
               );
             })()}
-            {(session.archivedAt || mainNeedsRestart) && engineBadge}
             {isRemoteSession && (
               <HoverTooltip content={isRemoteNodeOffline
                 ? L(`远端节点「${session.nodeName ?? session.nodeId}」当前离线`, `Remote node "${session.nodeName ?? session.nodeId}" is offline`)
@@ -5591,20 +5605,6 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               </button>
             </HoverTooltip>
           )}
-          {adoptState.canAdopt && (
-            <HoverTooltip content={L(`交给 ${adoptState.companionName} 跟进`, `Hand over to ${adoptState.companionName}`)}>
-              <button
-                type="button"
-                data-testid="session-adopt-trigger"
-                aria-label={L(`交给${adoptState.companionName}接管`, `Hand over to ${adoptState.companionName}`)}
-                onClick={() => openAppDialog('adopt-session', { sessionId: session.id })}
-                className={`ui-press mr-0.5 hidden h-8 w-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50/80 text-[12px] font-medium text-amber-700 transition-colors hover:border-amber-300 hover:bg-amber-100 sm:inline-flex ${paneOpen || secondary ? '2xl:w-auto 2xl:px-2.5' : 'lg:w-auto lg:px-2.5'}`}
-              >
-                <PawPrint size={14} className="shrink-0 text-amber-600"/>
-                <span className={paneOpen || secondary ? 'hidden 2xl:inline' : 'hidden lg:inline'}>{L("小猫接管", "Adopt")}</span>
-              </button>
-            </HoverTooltip>
-          )}
           <div className="hidden sm:block">
             <OpenWorkspaceButton
               cwd={session.cwd}
@@ -5622,7 +5622,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               </IconButton>
             </span>
           )}
-          {inboxEnabled && !secondary && (
+          {inboxEnabled && !secondary && (decisionInbox.active.length > 0 || decisionInbox.reviewItems.length > 0 || inboxOpen) && (
             <IconButton
               testId="decision-inbox-trigger"
               label={decisionInbox.active.length > 0 && backgroundReviewCount > 0
@@ -5652,17 +5652,18 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             </IconButton>
           )}
           <IconButton label={L(`搜索对话内容（${shortcutLabel('f')}）`, `Search conversation (${shortcutLabel('f')})`)} active={searchOpen} onClick={() => { if (searchOpen) closeTimelineSearch(); else openTimelineSearch(); }}><Search size={15}/></IconButton>
-          <span className="hidden sm:contents">
-            <IconButton
-              testId="session-export-image-btn"
-              label={shareSelectMode ? L("退出图片选择", "Exit Image Selection") : L("导出对话图片", "Export as Image")}
-              disabled={selectableShareItems.length === 0}
-              active={shareSelectMode || Boolean(imageExportState)}
-              onClick={() => { if (shareSelectMode) exitShareSelectMode(); else enterShareSelectMode(); }}
-            >
-              <ImageDown size={15}/>
-            </IconButton>
-          </span>
+          {shareSelectMode && (
+            <span className="hidden sm:contents">
+              <IconButton
+                testId="session-export-image-btn"
+                label={L("退出图片选择", "Exit Image Selection")}
+                active
+                onClick={exitShareSelectMode}
+              >
+                <ImageDown size={15}/>
+              </IconButton>
+            </span>
+          )}
           {!secondary && onTogglePane && <PaneToggleButton open={Boolean(paneOpen)} onToggle={onTogglePane}/>}
           {isMain
             ? <MainSessionMoreMenu regularGroups={regularMenuGroups} dangerGroups={dangerMenuGroups} baseIndicator={baseMenuIndicator} baseTooltip={baseMenuTooltip}/>

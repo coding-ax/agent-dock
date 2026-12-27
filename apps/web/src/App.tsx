@@ -2903,14 +2903,10 @@ export default function App() {
         <CompanionStripButton/>
 
         <span className="mt-auto flex flex-col items-center gap-1">
-          <HoverTooltip content={t('settings.center.footer.usageTooltip')} side="right"><button type="button" onClick={() => openAppDialog('usage')} aria-label={t('settings.center.footer.usage')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-white hover:text-zinc-900"><BarChart3 size={15}/></button></HoverTooltip>
-          <HoverTooltip content={archivedSessions.length > 0 ? t('settings.center.footer.archivedTooltip', { count: archivedSessions.length }) : L('归档会话（查看或恢复历史对话）', 'Archived Sessions (Browse or restore archived chats)')} side="right"><button type="button" onClick={() => openAppDialog('archived')} aria-label={L('归档会话', 'Archived Sessions')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-white hover:text-zinc-900"><Archive size={15}/></button></HoverTooltip>
           <KeepAwakeMenuButton enabled={!webDenied} compact side="right" testId="collapsed-keep-awake-trigger"/>
           <LarkQuickTriggerButton compact side="right" larkConfig={larkConfig.data} onClick={() => openAppDialog('lark')} testId="collapsed-lark-trigger"/>
           <QuickThemeToggleButton compact side="right"/>
-          <HoverTooltip content={t('settings.menu.tooltipDefault')} side="right"><button type="button" data-testid="collapsed-settings-trigger" aria-haspopup="dialog" onClick={() => openAppDialog('settings')} aria-label={L('打开设置中心', 'Open Settings Center')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-white hover:text-zinc-900"><Settings size={15}/></button></HoverTooltip>
-          {pwa.visible && pwa.canPrompt && <HoverTooltip content={pwa.installing ? L('等待确认安装…', 'Waiting for install confirmation…') : L('安装为桌面应用（独立窗口运行 PWA）', 'Install as Desktop App (Standalone PWA window)')} side="right"><button type="button" disabled={pwa.installing} onClick={() => void triggerPwaInstall()} aria-label={L('安装为桌面应用', 'Install as Desktop App')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-white hover:text-zinc-900 disabled:opacity-50"><MonitorDown size={15}/></button></HoverTooltip>}
-          <HoverTooltip content={t('settings.menu.shareTooltip')} side="right"><button type="button" onClick={() => openAppDialog('share')} aria-label={t('settings.menu.shareAria')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-white hover:text-zinc-900"><Smartphone size={15}/></button></HoverTooltip>
+          <HoverTooltip content={t('settings.menu.tooltipDefault')} side="right"><button type="button" data-testid="collapsed-settings-trigger" aria-haspopup="dialog" onClick={() => openAppDialog('settings')} aria-label={L('打开设置', 'Open Settings')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-white hover:text-zinc-900"><Settings size={15}/></button></HoverTooltip>
         </span>
       </div>
     </aside>

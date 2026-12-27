@@ -314,14 +314,11 @@ describe('AskUserQuestion frontend rendering', () => {
       askUserQuestionJustSwitched: true,
       onToggleAskUserQuestion: () => undefined
     })));
-    expect(onHtml).toContain('data-testid="composer-output-plugins-trigger"');
-    expect(onHtml).toContain('data-state="on"');
-    expect(onHtml).toContain('data-enabled-count="1"');
-    expect(onHtml).toContain('data-override-count="0"');
-    expect(onHtml).toContain('交互插件：本会话已启用 1 / 1 · 跟随全局');
-    expect(onHtml).toContain('ui-icon-pop');
+    expect(onHtml).toContain('data-testid="composer-more-trigger"');
+    expect(onHtml).toContain('data-enabled-plugins="1"');
+    expect(onHtml).toContain('data-override-plugins="0"');
     // 严格遵守 tooltip-consistency：绝不在该按钮上渲染原生 title
-    expect(onHtml).not.toMatch(/data-testid="composer-output-plugins-trigger"[^>]*title="/);
+    expect(onHtml).not.toMatch(/data-testid="composer-more-trigger"[^>]*title="/);
 
     const offHtml = renderToStaticMarkup(createElement(TooltipProvider, null, createElement(Composer, {
       ...baseComposerProps,
@@ -329,10 +326,8 @@ describe('AskUserQuestion frontend rendering', () => {
       askUserQuestionOverride: false,
       onToggleAskUserQuestion: () => undefined
     })));
-    expect(offHtml).toContain('data-state="off"');
-    expect(offHtml).toContain('data-enabled-count="0"');
-    expect(offHtml).toContain('data-override-count="1"');
-    expect(offHtml).toContain('交互插件：本会话已启用 0 / 1（含 1 项独立覆写）');
+    expect(offHtml).toContain('data-enabled-plugins="0"');
+    expect(offHtml).toContain('data-override-plugins="1"');
 
     // DraftComposer 草稿栏默认继承全局开关（支持传入全局 false / true）
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -348,11 +343,9 @@ describe('AskUserQuestion frontend rendering', () => {
         )
       )
     );
-    expect(draftHtml).toContain('data-testid="composer-output-plugins-trigger"');
+    expect(draftHtml).toContain('data-testid="composer-more-trigger"');
     // 内置插件 #1 ask-user-question 关闭，内置插件 #2 confirm-action 仍默认开启，#3 rich-blocks 与 #4 gen-ui 默认关闭（1 / 4）
-    expect(draftHtml).toContain('data-state="on"');
-    expect(draftHtml).toContain('data-enabled-count="1"');
-    expect(draftHtml).toContain('交互插件：新会话已启用 1 / 4');
+    expect(draftHtml).toContain('data-enabled-plugins="1"');
 
     // 草稿偏好覆写与恢复跟随全局
     const overridden = withDraftAskUserQuestionEnabled(EMPTY_DRAFT_COMPOSER_PREFS, false);

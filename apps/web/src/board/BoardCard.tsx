@@ -175,8 +175,8 @@ export const BoardCardSurface = memo(function BoardCardSurface({
 
           <div className="min-w-0 flex-1">
             <h4
-              className={`font-medium leading-snug text-zinc-900 ${
-                compact ? 'truncate text-[13px]' : 'line-clamp-2 text-[13.5px]'
+              className={`font-semibold leading-snug text-zinc-900 ${
+                compact ? 'truncate text-[13.5px]' : 'line-clamp-2 text-[14px]'
               }`}
               title={item.live.originalTitle ? L(`${item.live.title}（原标题：${item.live.originalTitle}）`, `${item.live.title} (Original: ${item.live.originalTitle})`) : item.live.title}
             >
@@ -190,12 +190,6 @@ export const BoardCardSurface = memo(function BoardCardSurface({
                 <span className="text-amber-500"><Pin size={11} className="ui-icon-pop fill-current"/></span>
               </HoverTooltip>
             )}
-            {hasRework && (
-              <span className="rounded bg-amber-100 px-1 py-0.5 text-[10px] font-medium tabular-nums text-amber-800">
-                
-                {L("返工×", "Rework ×")}{reworkRounds}
-              </span>
-            )}
             {elapsedLabel ? (
               <span className={`font-mono text-[11px] tabular-nums ${stateMeta.pulse ? stateMeta.textClass : 'text-zinc-400'}`}>
                 {elapsedLabel}
@@ -206,12 +200,25 @@ export const BoardCardSurface = memo(function BoardCardSurface({
           </div>
         </div>
 
-        {/* Row 2: 实时单行进度摘要 / 工具步 */}
+        {/* Row 2: 关键状态单行（谁的回合 / 活动 + 等待时长） */}
         <div className="mt-1.5 flex items-center gap-1.5 pl-0.5">
           <span className={`h-1.5 w-1.5 shrink-0 rounded-full ${stateMeta.dotClass}`}/>
           <p className="min-w-0 flex-1 truncate text-[12px] leading-5 text-zinc-600" title={item.live.activity}>
             {item.live.activity || stateMeta.label}
           </p>
+          {waitingBadge && (
+            <span
+              data-waiting-age=""
+              data-stale={item.live.stale ? 'true' : undefined}
+              title={item.live.waitingSince ? L(`等待起点：${item.live.waitingSince}`, `Waiting since ${item.live.waitingSince}`) : undefined}
+              className={`inline-flex shrink-0 items-center gap-0.5 text-[11px] font-medium tabular-nums ${
+                item.live.stale ? 'text-orange-700' : 'text-amber-700'
+              }`}
+            >
+              <Hourglass size={10} className="shrink-0"/>
+              {waitingBadge}
+            </span>
+          )}
           {doneTotal > 0 && (
             <span className="shrink-0 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums text-zinc-500">
               {doneMet}/{doneTotal}
@@ -232,67 +239,59 @@ export const BoardCardSurface = memo(function BoardCardSurface({
           <p className="mt-1.5 line-clamp-2 text-[11.5px] leading-4 text-zinc-500">{item.userNote}</p>
         )}
 
-        {/* Row 3: 来源 / 项目 / 标签 + 悬停微操作条 */}
+        {/* Row 3: 最多 2 个有效标签 + 悬停微操作条（目录/已取代等低频信息归入详情抽屉） */}
         <div className="mt-2 flex items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
-            {columnBadge && colStyle && (
-              <span className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${colStyle.badge}`}>
-                <span className={`h-1.5 w-1.5 rounded-full ${colStyle.dot}`}/>
-                {columnBadge.name}
-              </span>
-            )}
-            <span className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${item.live.adopted ? 'bg-amber-50 text-amber-700' : 'bg-zinc-100 text-zinc-500'}`}>
-              {item.live.adopted && <PawPrint size={9.5} className="shrink-0 text-amber-600"/>}
-              {item.entityKind === 'task' ? (item.live.adopted ? L("已接管", "Adopted") : L("便签", "Note")) : item.entityKind === 'session' ? L("会话", "Session") : L("备忘卡", "Memo")}
-            </span>
-            {item.entityKind === 'task' && item.live.ownerSessionId && item.live.ownerSessionTitle && item.live.ownerSessionId !== mainSessionId && (
-              <span
-                data-testid="board-card-owner-badge"
-                title={L(`由 ${item.live.ownerSessionTitle} 编排派发`, `Orchestrated by ${item.live.ownerSessionTitle}`)}
-                className="inline-flex max-w-[120px] items-center gap-0.5 truncate rounded-md bg-sky-50 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 dark:text-sky-300"
-              >
-                <Zap size={9.5} className="shrink-0"/>
-                <span className="truncate">{item.live.ownerSessionTitle}</span>
-              </span>
-            )}
-            {waitingBadge && (
-              <span
-                data-waiting-age=""
-                data-stale={item.live.stale ? 'true' : undefined}
-                title={item.live.waitingSince ? L(`等待起点：${item.live.waitingSince}`, `Waiting since ${item.live.waitingSince}`) : undefined}
-                className={`inline-flex items-center gap-0.5 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium tabular-nums ${
-                  item.live.stale
-                    ? 'bg-orange-100 text-orange-800'
-                    : 'bg-amber-50 text-amber-700'
-                }`}
-              >
-                <Hourglass size={9.5} className="shrink-0"/>
-                {waitingBadge}
-              </span>
-            )}
-            {hasSupersession && (
-              <span
-                data-superseded-badge=""
-                className="inline-flex items-center gap-0.5 rounded-md bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-600"
-              >
-                <ArrowRight size={9.5} className="shrink-0"/>
-                {L("已取代", "Superseded")}
-              </span>
-            )}
-            {project && (
-              <span className="inline-flex max-w-[116px] items-center gap-0.5 truncate rounded-md bg-zinc-100/80 px-1.5 py-0.5 text-[10.5px] text-zinc-500" title={item.live.cwd ?? undefined}>
-                <Folder size={10} className="shrink-0 text-zinc-400"/>
-                <span className="truncate">{project}</span>
-              </span>
-            )}
-            {item.tags.slice(0, compact ? 1 : 3).map(tag => (
-              <span key={tag} className="max-w-[78px] truncate rounded-md bg-sky-50 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700">
-                #{tag}
-              </span>
-            ))}
-            {item.tags.length > (compact ? 1 : 3) && (
-              <span className="text-[10.5px] text-zinc-400">+{item.tags.length - (compact ? 1 : 3)}</span>
-            )}
+            {(() => {
+              const maxChips = compact ? 1 : 2;
+              const chips: React.ReactNode[] = [];
+              if (columnBadge && colStyle && chips.length < maxChips) {
+                chips.push(
+                  <span key="col" className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[10.5px] font-medium ${colStyle.badge}`}>
+                    <span className={`h-1.5 w-1.5 rounded-full ${colStyle.dot}`}/>
+                    {columnBadge.name}
+                  </span>
+                );
+              }
+              if (item.entityKind === 'task' && item.live.ownerSessionId && item.live.ownerSessionTitle && item.live.ownerSessionId !== mainSessionId && chips.length < maxChips) {
+                chips.push(
+                  <span
+                    key="owner"
+                    data-testid="board-card-owner-badge"
+                    title={L(`由 ${item.live.ownerSessionTitle} 编排派发`, `Orchestrated by ${item.live.ownerSessionTitle}`)}
+                    className="inline-flex max-w-[120px] items-center gap-0.5 truncate rounded-md bg-sky-50 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700 dark:text-sky-300"
+                  >
+                    <Zap size={9.5} className="shrink-0"/>
+                    <span className="truncate">{item.live.ownerSessionTitle}</span>
+                  </span>
+                );
+              } else if (item.live.adopted && chips.length < maxChips) {
+                chips.push(
+                  <span key="adopted" className="inline-flex items-center gap-0.5 rounded-md bg-amber-50 px-1.5 py-0.5 text-[10.5px] font-medium text-amber-700">
+                    <PawPrint size={9.5} className="shrink-0 text-amber-600"/>
+                    {L("已接管", "Adopted")}
+                  </span>
+                );
+              }
+              const remainingTagSlots = Math.max(0, maxChips - chips.length);
+              const visibleTags = item.tags.slice(0, remainingTagSlots);
+              for (const tag of visibleTags) {
+                chips.push(
+                  <span key={`tag-${tag}`} className="max-w-[84px] truncate rounded-md bg-sky-50 px-1.5 py-0.5 text-[10.5px] font-medium text-sky-700">
+                    #{tag}
+                  </span>
+                );
+              }
+              const overflowTags = item.tags.length - visibleTags.length;
+              return (
+                <>
+                  {chips}
+                  {overflowTags > 0 && (
+                    <span className="text-[10.5px] text-zinc-400">+{overflowTags}</span>
+                  )}
+                </>
+              );
+            })()}
           </div>
 
           {!isOverlay && handlers && (

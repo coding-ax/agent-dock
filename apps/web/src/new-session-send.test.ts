@@ -106,8 +106,8 @@ describe('New session sending UX: instant loading pill & bilingual copy', () => 
     expect(html).toContain('animate-spin');
     expect(html).toContain('创建中…');
     // Toolbar controls must be disabled during submission
-    expect(html).toMatch(/data-testid="composer-engine-trigger"[^>]*disabled/);
-    expect(html).toMatch(/data-testid="draft-system-prompt-trigger"[^>]*disabled/);
+    expect(html).toMatch(/data-testid="composer-more-trigger"[^>]*disabled/);
+    expect(html).toMatch(/data-testid="composer-model-trigger"[^>]*disabled/);
   });
 
   it('renders clean English loading states with zero CJK leaks in en-US', () => {
