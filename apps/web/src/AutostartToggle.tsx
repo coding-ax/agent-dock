@@ -1,8 +1,8 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Switch } from 'antd';
 import { api } from './api';
-import { HoverTooltip } from './HoverTooltip';
 import { useT } from './i18n';
+import { FieldInfoTip } from './settings/SettingsPrimitives';
 import { useToast } from './Toast';
 
 /**
@@ -25,10 +25,11 @@ export function AutostartToggle({ enabled }: { enabled: boolean }) {
   if (!data?.supported) return null;
   const checked = toggle.isPending ? Boolean(toggle.variables) : data.enabled;
   const label = t('power.autostart.label');
-  return <div className="flex min-h-[44px] items-center gap-2 py-1 text-[13px] sm:min-h-0 sm:h-[34px] sm:py-0 sm:text-[12px]">
-    <HoverTooltip content={data.enabled ? t('power.autostart.tooltipOn', { path: data.plistPath ?? '' }) : t('power.autostart.tooltipOff')}>
-      <span className="min-w-0 flex-1 truncate">{label}</span>
-    </HoverTooltip>
+  return <div className="flex min-h-[44px] items-center gap-2 py-1 text-[13px] sm:min-h-0 sm:h-[36px] sm:py-0 sm:text-body">
+    <span className="flex min-w-0 flex-1 items-center gap-1.5">
+      <span className="truncate font-medium text-zinc-900">{label}</span>
+      <FieldInfoTip content={data.enabled ? t('power.autostart.tooltipOn', { path: data.plistPath ?? '' }) : t('power.autostart.tooltipOff')}/>
+    </span>
     <Switch size="small" className="!ml-auto shrink-0" aria-label={label} checked={checked} loading={toggle.isPending} onChange={value => toggle.mutate(value)}/>
   </div>;
 }

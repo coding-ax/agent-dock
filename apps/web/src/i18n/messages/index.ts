@@ -154,7 +154,7 @@ export const webZhCN = {
   'settings.cat.models-engines.label': '模型与运行引擎',
   'settings.cat.models-engines.mobile': '模型引擎',
   'settings.cat.models-engines.desc': 'AI 辅助模型接口与后台运行方式',
-  'settings.cat.agents.label': 'AI 助手（Agents）',
+  'settings.cat.agents.label': 'AI 助手',
   'settings.cat.agents.mobile': 'AI 助手',
   'settings.cat.agents.desc': '管理 Claude、Codex、Gemini 等 CLI 助手、用量、环境变量与额外模型',
   'settings.cat.capabilities.label': '旁聊与输出插件',

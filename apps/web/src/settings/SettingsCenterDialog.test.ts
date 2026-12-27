@@ -244,7 +244,7 @@ describe('settings-registry 5-group / 13-category IA, legacy mapping & field-lev
       '外观与主题',
       '节点互联',
       '模型与运行引擎',
-      'AI 助手（Agents）',
+      'AI 助手',
       '旁聊与输出插件',
       '主会话与托管策略',
       '定时任务',

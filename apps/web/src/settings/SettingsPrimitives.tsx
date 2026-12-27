@@ -1,6 +1,7 @@
 import {
   isValidElement,
   useEffect,
+  useRef,
   useState,
   type ComponentType,
   type HTMLAttributes,
@@ -13,11 +14,13 @@ import {
   Check,
   ChevronRight,
   Inbox,
+  Info,
   Layers,
   RotateCcw,
   Save
 } from 'lucide-react';
 import { Disclosure } from '../Disclosure';
+import { HoverTooltip, type TooltipSide } from '../HoverTooltip';
 import { useBi } from '../i18n';
 import { Spinner } from '../Loaders';
 import { useSettingsDeepLink } from './settings-context';
@@ -83,6 +86,77 @@ export function InlineFieldError({ message, testId, className = '' }: InlineFiel
       <AlertCircle size={12} className="mt-0.5 shrink-0"/>
       <span className="min-w-0 break-words">{message}</span>
     </p>
+  );
+}
+
+/* ============================================================================
+ * 1C. FieldInfoTip — 克制的 14px ⓘ 提示图标（桌面 HoverTooltip，移动端轻点浮层）
+ *     遵循「让布局说话」：零常驻占行高，仅在用户需要了解注意事项时按需呈现。
+ * ============================================================================ */
+
+export interface FieldInfoTipProps {
+  content?: ReactNode;
+  side?: TooltipSide;
+  ariaLabel?: string;
+  className?: string;
+}
+
+export function FieldInfoTip({
+  content,
+  side = 'top',
+  ariaLabel,
+  className = ''
+}: FieldInfoTipProps) {
+  const L = useBi();
+  const [tapOpen, setTapOpen] = useState(false);
+  const rootRef = useRef<HTMLSpanElement>(null);
+
+  useEffect(() => {
+    if (!tapOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (rootRef.current?.contains(event.target as Node)) return;
+      setTapOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') setTapOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [tapOpen]);
+
+  if (!content) return null;
+
+  return (
+    <span ref={rootRef} className={`relative inline-flex shrink-0 items-center align-middle ${className}`}>
+      <HoverTooltip content={tapOpen ? undefined : content} side={side}>
+        <button
+          type="button"
+          data-testid="field-info-tip"
+          aria-label={ariaLabel ?? L('查看说明', 'More info')}
+          aria-expanded={tapOpen}
+          onClick={event => {
+            event.stopPropagation();
+            setTapOpen(open => !open);
+          }}
+          className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-zinc-400 transition-colors hover:text-zinc-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/40"
+        >
+          <Info size={13} strokeWidth={1.75} aria-hidden="true"/>
+        </button>
+      </HoverTooltip>
+      {tapOpen && (
+        <span
+          role="note"
+          data-testid="field-info-tip-popover"
+          className="ui-popover absolute left-0 top-[calc(100%+6px)] z-50 w-[min(280px,calc(100vw-3rem))] whitespace-normal break-words rounded-xl border border-zinc-200 bg-elevated px-3 py-2 text-caption font-normal leading-5 text-zinc-700 shadow-2"
+        >
+          {content}
+        </span>
+      )}
+    </span>
   );
 }
 
@@ -213,6 +287,7 @@ export function SettingsCard({
 export interface SettingsGroupProps {
   title?: ReactNode;
   description?: ReactNode;
+  info?: ReactNode;
   actions?: ReactNode;
   sectionId?: SettingsSectionId | string;
   fieldId?: string;
@@ -223,6 +298,7 @@ export interface SettingsGroupProps {
 export function SettingsGroup({
   title,
   description,
+  info,
   actions,
   sectionId,
   fieldId,
@@ -239,7 +315,10 @@ export function SettingsGroup({
         <div className="flex flex-wrap items-center justify-between gap-2 px-0.5">
           <div className="min-w-0">
             {title && (
-              <h3 className="text-[12.5px] font-semibold tracking-[-.01em] text-zinc-700">{title}</h3>
+              <div className="flex items-center gap-1.5">
+                <h3 className="text-[12.5px] font-semibold tracking-[-.01em] text-zinc-700">{title}</h3>
+                {info && <FieldInfoTip content={info}/>}
+              </div>
             )}
             {description && (
               <p className="mt-0.5 text-[11.5px] leading-[1.45] text-zinc-500">{description}</p>
@@ -258,6 +337,7 @@ export function SettingsGroup({
 export interface SettingsRowProps {
   title: ReactNode;
   description?: ReactNode;
+  info?: ReactNode;
   control?: ReactNode;
   fieldId?: string;
   className?: string;
@@ -267,6 +347,7 @@ export interface SettingsRowProps {
 export function SettingsRow({
   title,
   description,
+  info,
   control,
   fieldId,
   className = '',
@@ -279,7 +360,10 @@ export function SettingsRow({
     >
       <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
         <div className="min-w-0 flex-1">
-          <div className="text-[13px] font-medium leading-[1.35] text-zinc-900">{title}</div>
+          <div className="flex items-center gap-1.5 text-[13px] font-medium leading-[1.35] text-zinc-900">
+            <span>{title}</span>
+            {info && <FieldInfoTip content={info}/>}
+          </div>
           {description && (
             <p className="mt-0.5 text-[11.5px] leading-[1.45] text-zinc-500">{description}</p>
           )}

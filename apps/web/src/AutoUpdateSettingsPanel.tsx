@@ -25,7 +25,7 @@ import {
   SELF_UPDATE_REFETCH_INTERVAL_MS,
   shortVersion
 } from './self-update-progress';
-import { SettingsStatusPill, type SettingsStatusTone } from './settings/SettingsPrimitives';
+import { FieldInfoTip, SettingsStatusPill, type SettingsStatusTone } from './settings/SettingsPrimitives';
 import { useToast } from './Toast';
 
 const CHECK_INTERVAL_OPTIONS = [15, 30, 60, 180, 360, 720, 1440] as const;
@@ -261,15 +261,13 @@ function ServerAutoUpdateSettingsPanel({ enabled }: { enabled: boolean }) {
   };
 
   return (
-    <div data-testid="auto-update-settings-panel" className="space-y-3 text-[12px]">
-      {/* 头部标题与运行态胶囊 */}
-      <div className="flex items-start justify-between gap-2">
-        <div className="min-w-0">
-          <div className="flex items-center gap-1.5">
-            <ShieldCheck size={14} className="shrink-0 text-zinc-500"/>
-            <span className="text-[13px] font-medium text-zinc-900">{t('settings.autoUpdate.title')}</span>
-          </div>
-          <p className="mt-0.5 text-[12px] leading-5 text-zinc-500">{t('settings.autoUpdate.desc')}</p>
+    <div data-testid="auto-update-settings-panel" className="space-y-2 text-[12px]">
+      {/* 头部标题与运行态胶囊（无嵌套内卡片，与外层 SettingsCard 保持单层平整） */}
+      <div className="flex items-center justify-between gap-2 pb-1">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <ShieldCheck size={14} className="shrink-0 text-zinc-500"/>
+          <span className="text-body font-medium text-zinc-900">{t('settings.autoUpdate.title')}</span>
+          <FieldInfoTip content={t('settings.autoUpdate.desc')}/>
         </div>
         <SettingsStatusPill tone={badge.tone} dot={Boolean(badge.dot)} pulse={Boolean(badge.pulse)} size="xs">
           {badge.label}
@@ -280,137 +278,139 @@ function ServerAutoUpdateSettingsPanel({ enabled }: { enabled: boolean }) {
       {data.runtime === 'foreground' && (
         <div
           data-testid="auto-update-foreground-warning"
-          className="flex items-start gap-2 rounded-xl border border-amber-200/80 bg-amber-50/75 px-3 py-2 text-[12px] leading-5 text-amber-800"
+          className="flex items-start gap-2 rounded-lg border border-amber-200/80 bg-amber-50/75 px-3 py-2 text-caption leading-5 text-amber-800"
         >
           <AlertTriangle size={14} className="mt-0.5 shrink-0 text-amber-600"/>
           <span className="min-w-0 flex-1">{t('settings.autoUpdate.foregroundWarn')}</span>
         </div>
       )}
 
-      {/* 开关 1：后台定时检查 */}
-      <div className="space-y-2.5 rounded-xl border border-zinc-200/80 bg-white px-3 py-2.5">
-        <div className="flex min-h-[40px] items-center justify-between gap-3 sm:min-h-0">
-          <div className="min-w-0 flex-1">
-            <div className="text-[12.5px] font-medium text-zinc-900">{t('settings.autoUpdate.autoCheckLabel')}</div>
-            <div className="mt-0.5 text-[11.5px] leading-4 text-zinc-500">{t('settings.autoUpdate.autoCheckDesc')}</div>
-          </div>
-          <Switch
-            size="small"
-            className="shrink-0"
-            data-testid="auto-update-check-switch"
-            aria-label={t('settings.autoUpdate.autoCheckLabel')}
-            checked={policy.autoCheck}
-            disabled={busy}
-            onChange={checked => saveMutation.mutate({ autoCheck: checked })}
-          />
-        </div>
-
-        {policy.autoCheck && (
-          <div className="space-y-2.5 border-t border-zinc-100 pt-2.5">
-            <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
-              <label htmlFor="auto-update-interval" className="text-[12px] text-zinc-700">
-                {t('settings.autoUpdate.intervalLabel')}
-              </label>
-              <CustomSelect
-                id="auto-update-interval"
-                testId="auto-update-interval-select"
-                ariaLabel={t('settings.autoUpdate.intervalLabel')}
-                value={String(policy.checkIntervalMinutes)}
-                disabled={busy}
-                onChange={val => saveMutation.mutate({ checkIntervalMinutes: Number(val) })}
-                options={CHECK_INTERVAL_OPTIONS.map(minutes => ({
-                  value: String(minutes),
-                  label: formatIntervalLabel(minutes, locale)
-                }))}
-                className="h-9 w-full text-[12px] text-zinc-800 sm:h-7 sm:w-auto sm:min-w-[140px]"
-              />
+      {/* 扁平分隔行：开关 1（后台定时检查）+ 开关 2（空闲自动安装）+ 高级设置 */}
+      <div className="divide-y divide-zinc-100 border-t border-zinc-100">
+        {/* 行 1：后台定时检查 */}
+        <div className="space-y-2.5 py-2.5">
+          <div className="flex min-h-[36px] items-center justify-between gap-3 sm:min-h-0">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span className="text-body font-medium text-zinc-900">{t('settings.autoUpdate.autoCheckLabel')}</span>
+              <FieldInfoTip content={t('settings.autoUpdate.autoCheckDesc')}/>
             </div>
-
-            <div className="flex min-h-[36px] items-center justify-between gap-3 sm:min-h-0">
-              <div className="min-w-0 flex-1">
-                <div className="text-[12px] font-medium text-zinc-800">{t('settings.autoUpdate.notifyLabel')}</div>
-                <div className="text-[11px] leading-4 text-zinc-500">{t('settings.autoUpdate.notifyDesc')}</div>
-              </div>
-              <Switch
-                size="small"
-                className="shrink-0"
-                data-testid="auto-update-notify-switch"
-                aria-label={t('settings.autoUpdate.notifyLabel')}
-                checked={policy.notifyOnAvailable}
-                disabled={busy}
-                onChange={checked => saveMutation.mutate({ notifyOnAvailable: checked })}
-              />
-            </div>
+            <Switch
+              size="small"
+              className="shrink-0"
+              data-testid="auto-update-check-switch"
+              aria-label={t('settings.autoUpdate.autoCheckLabel')}
+              checked={policy.autoCheck}
+              disabled={busy}
+              onChange={checked => saveMutation.mutate({ autoCheck: checked })}
+            />
           </div>
-        )}
-      </div>
 
-      {/* 开关 2：空闲/时间窗自动安装重启（仅 daemon） */}
-      <div className={`space-y-2.5 rounded-xl border border-zinc-200/80 bg-white px-3 py-2.5 ${!isDaemon ? 'opacity-65' : ''}`}>
-        <div className="flex min-h-[40px] items-center justify-between gap-3 sm:min-h-0">
-          <div className="min-w-0 flex-1">
-            <div className="text-[12.5px] font-medium text-zinc-900">{t('settings.autoUpdate.autoInstallLabel')}</div>
-            <div className="mt-0.5 text-[11.5px] leading-4 text-zinc-500">{t('settings.autoUpdate.autoInstallDesc')}</div>
-          </div>
-          <Switch
-            size="small"
-            className="shrink-0"
-            data-testid="auto-update-install-switch"
-            aria-label={t('settings.autoUpdate.autoInstallLabel')}
-            checked={policy.autoInstall && isDaemon}
-            disabled={busy || !isDaemon}
-            onChange={checked => saveMutation.mutate({ autoInstall: checked })}
-          />
-        </div>
-
-        {policy.autoInstall && isDaemon && (
-          <div className="space-y-2.5 border-t border-zinc-100 pt-2.5">
-            {/* 空闲静默阈值 */}
-            <div className="flex min-h-[36px] items-center justify-between gap-3 sm:min-h-0">
-              <div className="min-w-0 flex-1">
-                <div className="text-[12px] font-medium text-zinc-800">{t('settings.autoUpdate.onlyWhenIdleLabel')}</div>
-                <div className="text-[11px] leading-4 text-zinc-500">{t('settings.autoUpdate.onlyWhenIdleDesc')}</div>
-              </div>
-              <Switch
-                size="small"
-                className="shrink-0"
-                data-testid="auto-update-idle-switch"
-                aria-label={t('settings.autoUpdate.onlyWhenIdleLabel')}
-                checked={policy.onlyWhenIdle}
-                disabled={busy}
-                onChange={checked => saveMutation.mutate({ onlyWhenIdle: checked })}
-              />
-            </div>
-
-            {policy.onlyWhenIdle && (
-              <div className="flex flex-col gap-1.5 pl-0 sm:flex-row sm:items-center sm:justify-between">
-                <label htmlFor="auto-update-idle-minutes" className="text-[12px] text-zinc-700">
-                  {t('settings.autoUpdate.idleMinutesLabel')}
+          {policy.autoCheck && (
+            <div className="space-y-2.5 border-t border-zinc-100/80 pl-3 pt-2.5">
+              <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
+                <label htmlFor="auto-update-interval" className="text-caption text-zinc-700">
+                  {t('settings.autoUpdate.intervalLabel')}
                 </label>
                 <CustomSelect
-                  id="auto-update-idle-minutes"
-                  testId="auto-update-idle-select"
-                  ariaLabel={t('settings.autoUpdate.idleMinutesLabel')}
-                  value={String(policy.idleMinutes)}
+                  id="auto-update-interval"
+                  testId="auto-update-interval-select"
+                  ariaLabel={t('settings.autoUpdate.intervalLabel')}
+                  value={String(policy.checkIntervalMinutes)}
                   disabled={busy}
-                  onChange={val => saveMutation.mutate({ idleMinutes: Number(val) })}
-                  options={IDLE_MINUTE_OPTIONS.map(minutes => ({
+                  onChange={val => saveMutation.mutate({ checkIntervalMinutes: Number(val) })}
+                  options={CHECK_INTERVAL_OPTIONS.map(minutes => ({
                     value: String(minutes),
-                    label: minutes === 0
-                      ? t('settings.autoUpdate.idleImmediate')
-                      : t('settings.autoUpdate.idleMinutes', { minutes })
+                    label: formatIntervalLabel(minutes, locale)
                   }))}
                   className="h-9 w-full text-[12px] text-zinc-800 sm:h-7 sm:w-auto sm:min-w-[140px]"
                 />
               </div>
-            )}
 
-            {/* 安装时间窗 */}
-            <div className="border-t border-zinc-100 pt-2.5">
-              <div className="flex min-h-[36px] items-center justify-between gap-3 sm:min-h-0">
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="text-[12px] font-medium text-zinc-800">{t('settings.autoUpdate.windowLabel')}</span>
+              <div className="flex min-h-[32px] items-center justify-between gap-3 sm:min-h-0">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span className="text-caption font-medium text-zinc-800">{t('settings.autoUpdate.notifyLabel')}</span>
+                  <FieldInfoTip content={t('settings.autoUpdate.notifyDesc')}/>
+                </div>
+                <Switch
+                  size="small"
+                  className="shrink-0"
+                  data-testid="auto-update-notify-switch"
+                  aria-label={t('settings.autoUpdate.notifyLabel')}
+                  checked={policy.notifyOnAvailable}
+                  disabled={busy}
+                  onChange={checked => saveMutation.mutate({ notifyOnAvailable: checked })}
+                />
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* 行 2：空闲/时间窗自动安装重启（仅 daemon） */}
+        <div className={`space-y-2.5 py-2.5 ${!isDaemon ? 'opacity-65' : ''}`}>
+          <div className="flex min-h-[36px] items-center justify-between gap-3 sm:min-h-0">
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span className="text-body font-medium text-zinc-900">{t('settings.autoUpdate.autoInstallLabel')}</span>
+              <FieldInfoTip content={t('settings.autoUpdate.autoInstallDesc')}/>
+            </div>
+            <Switch
+              size="small"
+              className="shrink-0"
+              data-testid="auto-update-install-switch"
+              aria-label={t('settings.autoUpdate.autoInstallLabel')}
+              checked={policy.autoInstall && isDaemon}
+              disabled={busy || !isDaemon}
+              onChange={checked => saveMutation.mutate({ autoInstall: checked })}
+            />
+          </div>
+
+          {policy.autoInstall && isDaemon && (
+            <div className="space-y-2.5 border-t border-zinc-100/80 pl-3 pt-2.5">
+              {/* 空闲静默阈值 */}
+              <div className="flex min-h-[32px] items-center justify-between gap-3 sm:min-h-0">
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span className="text-caption font-medium text-zinc-800">{t('settings.autoUpdate.onlyWhenIdleLabel')}</span>
+                  <FieldInfoTip content={t('settings.autoUpdate.onlyWhenIdleDesc')}/>
+                </div>
+                <Switch
+                  size="small"
+                  className="shrink-0"
+                  data-testid="auto-update-idle-switch"
+                  aria-label={t('settings.autoUpdate.onlyWhenIdleLabel')}
+                  checked={policy.onlyWhenIdle}
+                  disabled={busy}
+                  onChange={checked => saveMutation.mutate({ onlyWhenIdle: checked })}
+                />
+              </div>
+
+              {policy.onlyWhenIdle && (
+                <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
+                  <label htmlFor="auto-update-idle-minutes" className="text-caption text-zinc-700">
+                    {t('settings.autoUpdate.idleMinutesLabel')}
+                  </label>
+                  <CustomSelect
+                    id="auto-update-idle-minutes"
+                    testId="auto-update-idle-select"
+                    ariaLabel={t('settings.autoUpdate.idleMinutesLabel')}
+                    value={String(policy.idleMinutes)}
+                    disabled={busy}
+                    onChange={val => saveMutation.mutate({ idleMinutes: Number(val) })}
+                    options={IDLE_MINUTE_OPTIONS.map(minutes => ({
+                      value: String(minutes),
+                      label: minutes === 0
+                        ? t('settings.autoUpdate.idleImmediate')
+                        : t('settings.autoUpdate.idleMinutes', { minutes })
+                    }))}
+                    className="h-9 w-full text-[12px] text-zinc-800 sm:h-7 sm:w-auto sm:min-w-[140px]"
+                  />
+                </div>
+              )}
+
+              {/* 安装时间窗 */}
+              <div className="border-t border-zinc-100/80 pt-2.5">
+                <div className="flex min-h-[32px] items-center justify-between gap-3 sm:min-h-0">
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+                    <span className="text-caption font-medium text-zinc-800">{t('settings.autoUpdate.windowLabel')}</span>
+                    <FieldInfoTip content={t('settings.autoUpdate.windowDesc')}/>
                     {policy.window.enabled && overnight && (
                       <SettingsStatusPill tone="accent" size="xs">{t('settings.autoUpdate.windowOvernight')}</SettingsStatusPill>
                     )}
@@ -420,104 +420,102 @@ function ServerAutoUpdateSettingsPanel({ enabled }: { enabled: boolean }) {
                       </SettingsStatusPill>
                     )}
                   </div>
-                  <div className="text-[11px] leading-4 text-zinc-500">{t('settings.autoUpdate.windowDesc')}</div>
+                  <Switch
+                    size="small"
+                    className="shrink-0"
+                    data-testid="auto-update-window-switch"
+                    aria-label={t('settings.autoUpdate.windowLabel')}
+                    checked={policy.window.enabled}
+                    disabled={busy}
+                    onChange={checked => saveMutation.mutate({ window: { enabled: checked } })}
+                  />
                 </div>
-                <Switch
-                  size="small"
-                  className="shrink-0"
-                  data-testid="auto-update-window-switch"
-                  aria-label={t('settings.autoUpdate.windowLabel')}
-                  checked={policy.window.enabled}
-                  disabled={busy}
-                  onChange={checked => saveMutation.mutate({ window: { enabled: checked } })}
-                />
-              </div>
 
-              {policy.window.enabled && (
-                <div className="mt-2 flex flex-wrap items-center gap-2">
-                  <div className="flex items-center gap-1.5">
-                    <Clock size={13} className="shrink-0 text-zinc-400"/>
-                    <TimePicker
-                      data-testid="auto-update-window-start"
-                      aria-label={t('settings.autoUpdate.windowStartAria')}
-                      format="HH:mm"
-                      minuteStep={5}
-                      needConfirm={false}
-                      allowClear={false}
-                      showNow={false}
-                      size="small"
-                      disabled={busy}
-                      inputReadOnly={isTouchOrMobile}
-                      placeholder="00:00"
-                      value={windowStartDraft ? dayjs(windowStartDraft, 'HH:mm') : null}
-                      onChange={val => {
-                        const value = val ? val.format('HH:mm') : '';
-                        setWindowStartDraft(value);
-                        commitWindowTime(value, windowEndDraft);
-                      }}
-                      className="h-9 w-[108px] font-mono sm:h-7 sm:w-[96px]"
-                    />
-                    <span className="text-zinc-400">–</span>
-                    <TimePicker
-                      data-testid="auto-update-window-end"
-                      aria-label={t('settings.autoUpdate.windowEndAria')}
-                      format="HH:mm"
-                      minuteStep={5}
-                      needConfirm={false}
-                      allowClear={false}
-                      showNow={false}
-                      size="small"
-                      disabled={busy}
-                      inputReadOnly={isTouchOrMobile}
-                      placeholder="06:00"
-                      value={windowEndDraft ? dayjs(windowEndDraft, 'HH:mm') : null}
-                      onChange={val => {
-                        const value = val ? val.format('HH:mm') : '';
-                        setWindowEndDraft(value);
-                        commitWindowTime(windowStartDraft, value);
-                      }}
-                      className="h-9 w-[108px] font-mono sm:h-7 sm:w-[96px]"
-                    />
+                {policy.window.enabled && (
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <Clock size={13} className="shrink-0 text-zinc-400"/>
+                      <TimePicker
+                        data-testid="auto-update-window-start"
+                        aria-label={t('settings.autoUpdate.windowStartAria')}
+                        format="HH:mm"
+                        minuteStep={5}
+                        needConfirm={false}
+                        allowClear={false}
+                        showNow={false}
+                        size="small"
+                        disabled={busy}
+                        inputReadOnly={isTouchOrMobile}
+                        placeholder="00:00"
+                        value={windowStartDraft ? dayjs(windowStartDraft, 'HH:mm') : null}
+                        onChange={val => {
+                          const value = val ? val.format('HH:mm') : '';
+                          setWindowStartDraft(value);
+                          commitWindowTime(value, windowEndDraft);
+                        }}
+                        className="h-9 w-[108px] font-mono sm:h-7 sm:w-[96px]"
+                      />
+                      <span className="text-zinc-400">–</span>
+                      <TimePicker
+                        data-testid="auto-update-window-end"
+                        aria-label={t('settings.autoUpdate.windowEndAria')}
+                        format="HH:mm"
+                        minuteStep={5}
+                        needConfirm={false}
+                        allowClear={false}
+                        showNow={false}
+                        size="small"
+                        disabled={busy}
+                        inputReadOnly={isTouchOrMobile}
+                        placeholder="06:00"
+                        value={windowEndDraft ? dayjs(windowEndDraft, 'HH:mm') : null}
+                        onChange={val => {
+                          const value = val ? val.format('HH:mm') : '';
+                          setWindowEndDraft(value);
+                          commitWindowTime(windowStartDraft, value);
+                        }}
+                        className="h-9 w-[108px] font-mono sm:h-7 sm:w-[96px]"
+                      />
+                    </div>
+                    <span className="text-[11px] text-zinc-500">
+                      {t('settings.autoUpdate.windowTimezone', { timezone: effectiveTimezone })}
+                    </span>
                   </div>
-                  <span className="text-[11px] text-zinc-500">
-                    {t('settings.autoUpdate.windowTimezone', { timezone: effectiveTimezone })}
-                  </span>
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-      </div>
-
-      {/* 高级设置（最长排空等待 / 自定义通道 / 自定义 npm/bnpm 源 / 自定义时区） */}
-      <div className="rounded-xl border border-zinc-200/80 bg-white">
-        <button
-          type="button"
-          data-testid="auto-update-advanced-toggle"
-          aria-expanded={advancedOpen}
-          onClick={() => setAdvancedOpen(open => !open)}
-          className="flex min-h-[40px] w-full items-center justify-between gap-2 px-3 py-2 text-left text-[12px] font-medium text-zinc-700 transition-colors hover:text-zinc-900 sm:min-h-0"
-        >
-          <span className="truncate">{t('settings.autoUpdate.advancedTitle')}</span>
-          <ChevronDown size={14} className={`shrink-0 text-zinc-400 transition-transform duration-150 ${advancedOpen ? 'rotate-180' : ''}`}/>
-        </button>
-        <Disclosure open={advancedOpen}>
-          <div className="space-y-3 border-t border-zinc-100 px-3 py-3">
-            <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
-              <div className="min-w-0">
-                <label htmlFor="auto-update-max-defer" className="text-[12px] font-medium text-zinc-800">
-                  {t('settings.autoUpdate.maxDeferLabel')}
-                </label>
-                <div className="text-[11px] leading-4 text-zinc-500">{t('settings.autoUpdate.maxDeferDesc')}</div>
+                )}
               </div>
-              <CustomSelect
-                id="auto-update-max-defer"
-                testId="auto-update-max-defer-select"
-                ariaLabel={t('settings.autoUpdate.maxDeferLabel')}
-                value={String(policy.maxDeferMinutes)}
-                disabled={busy}
-                onChange={val => saveMutation.mutate({ maxDeferMinutes: Number(val) })}
-                options={MAX_DEFER_OPTIONS.map(minutes => ({
+            </div>
+          )}
+        </div>
+
+        {/* 行 3：高级设置（扁平折叠行，无套娃内卡片） */}
+        <div className="pt-1">
+          <button
+            type="button"
+            data-testid="auto-update-advanced-toggle"
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen(open => !open)}
+            className="flex min-h-[36px] w-full items-center justify-between gap-2 py-1.5 text-left text-caption font-medium text-zinc-600 transition-colors hover:text-zinc-900 sm:min-h-0"
+          >
+            <span className="truncate">{t('settings.autoUpdate.advancedTitle')}</span>
+            <ChevronDown size={14} className={`shrink-0 text-zinc-400 transition-transform duration-150 ${advancedOpen ? 'rotate-180' : ''}`}/>
+          </button>
+          <Disclosure open={advancedOpen}>
+            <div className="space-y-3 border-t border-zinc-100/80 pl-3 py-3">
+              <div className="flex flex-col gap-1.5 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <label htmlFor="auto-update-max-defer" className="text-caption font-medium text-zinc-800">
+                    {t('settings.autoUpdate.maxDeferLabel')}
+                  </label>
+                  <FieldInfoTip content={t('settings.autoUpdate.maxDeferDesc')}/>
+                </div>
+                <CustomSelect
+                  id="auto-update-max-defer"
+                  testId="auto-update-max-defer-select"
+                  ariaLabel={t('settings.autoUpdate.maxDeferLabel')}
+                  value={String(policy.maxDeferMinutes)}
+                  disabled={busy}
+                  onChange={val => saveMutation.mutate({ maxDeferMinutes: Number(val) })}
+                  options={MAX_DEFER_OPTIONS.map(minutes => ({
                   value: String(minutes),
                   label: minutes === 0
                     ? t('settings.autoUpdate.maxDeferUnlimited')
@@ -590,12 +588,13 @@ function ServerAutoUpdateSettingsPanel({ enabled }: { enabled: boolean }) {
             </div>
           </div>
         </Disclosure>
+        </div>
       </div>
 
-      {/* 可观测状态摘要 */}
+      {/* 可观测状态摘要（单层轻量分隔，无套娃子卡片） */}
       <div
         data-testid="auto-update-status-summary"
-        className="grid grid-cols-1 gap-x-4 gap-y-2 rounded-xl border border-zinc-200/75 bg-zinc-50/75 px-3 py-2.5 text-[11.5px] sm:grid-cols-2"
+        className="grid grid-cols-1 gap-x-4 gap-y-2 border-t border-zinc-100 pt-2.5 text-caption sm:grid-cols-2"
       >
         <div className="flex items-center justify-between gap-2 sm:flex-col sm:items-start sm:gap-0.5">
           <span className="text-zinc-400">{t('settings.autoUpdate.statusChannel')}</span>

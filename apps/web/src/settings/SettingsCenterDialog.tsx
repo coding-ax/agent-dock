@@ -101,7 +101,7 @@ import {
 } from './settings-context';
 import { evaluateSettingsHealth, getEnabledLarkBots } from './settings-health';
 import { SettingsOverviewPanel } from './SettingsOverviewPanel';
-import { SettingsCard, SettingsStatusPill } from './SettingsPrimitives';
+import { FieldInfoTip, SettingsCard, SettingsStatusPill } from './SettingsPrimitives';
 import {
   getSettingsCategories,
   getSettingsCategoryMap,
@@ -328,6 +328,7 @@ function SettingsFlatSection({
   sectionId,
   title,
   description,
+  info,
   badge,
   divided = false,
   highlighted = false,
@@ -337,6 +338,7 @@ function SettingsFlatSection({
   sectionId: SettingsSectionId;
   title: string;
   description?: string;
+  info?: ReactNode;
   icon?: SettingsIconComponent;
   badge?: ReactNode;
   divided?: boolean;
@@ -350,10 +352,11 @@ function SettingsFlatSection({
       data-testid={testId}
       className={`scroll-mt-4 ${divided ? 'border-t border-zinc-100 pt-5' : ''}`}
     >
-      <div className="mb-2.5 flex flex-wrap items-baseline justify-between gap-2 px-0.5">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2 px-0.5">
         <div className="min-w-0">
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
             <h4 className="text-[12.5px] font-semibold tracking-[-.01em] text-zinc-700">{title}</h4>
+            {info && <FieldInfoTip content={info}/>}
             {badge}
           </div>
           {description && (
@@ -451,7 +454,7 @@ function GeneralFlatPanel({
           testId="settings-power-section"
           icon={Power}
           title={t('settings.general.power.title')}
-          description={t('settings.general.power.desc')}
+          info={t('settings.general.power.desc')}
           highlighted={highlightedSection === 'power'}
         >
           <SettingsCard padding="none" className="overflow-hidden">
@@ -473,7 +476,7 @@ function GeneralFlatPanel({
         testId="settings-app-version-section"
         icon={Sparkles}
         title={t('settings.general.app.title')}
-        description={t('settings.general.app.desc')}
+        info={t('settings.general.app.desc')}
         badge={versionBadge}
         highlighted={highlightedSection === 'app'}
       >
@@ -496,18 +499,16 @@ function GeneralFlatPanel({
                       ? <Spinner size={14} label={L('正在打开安装弹窗', 'Opening install prompt')} className="text-zinc-500"/>
                       : <MonitorDown size={15}/>}
                   </span>
-                  <div className="min-w-0">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[13px] font-medium text-zinc-900">
-                        {pwa.installing ? L('等待确认安装…', 'Waiting for install confirmation…') : t('settings.general.app.pwaTitle')}
+                  <div className="min-w-0 flex items-center gap-1.5">
+                    <span className="truncate text-[13px] font-medium text-zinc-900">
+                      {pwa.installing ? L('等待确认安装…', 'Waiting for install confirmation…') : t('settings.general.app.pwaTitle')}
+                    </span>
+                    {pwa.canPrompt && (
+                      <span className="shrink-0 whitespace-nowrap rounded bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-500">
+                        PWA
                       </span>
-                      {pwa.canPrompt && (
-                        <span className="shrink-0 whitespace-nowrap rounded bg-zinc-100 px-1.5 py-0.5 text-[10.5px] font-medium text-zinc-500">
-                          PWA
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 truncate text-[12px] text-zinc-500">{t('settings.general.app.pwaDesc')}</div>
+                    )}
+                    <FieldInfoTip content={t('settings.general.app.pwaDesc')}/>
                   </div>
                 </div>
                 <button
@@ -534,22 +535,28 @@ function GeneralFlatPanel({
         sectionId="appearance"
         icon={Globe}
         title={t('settings.section.langAppearance.title')}
-        description={t('settings.section.langAppearance.desc')}
         highlighted={highlightedSection === 'appearance'}
       >
         <SettingsCard padding="none" className="overflow-hidden divide-y divide-zinc-100">
           <div
             data-testid="settings-language-section"
             data-settings-field="language-region"
-            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
           >
-            <div className="min-w-0 flex-1">
-              <div className="text-body font-medium text-zinc-900">{t('locale.row.title')}</div>
-              <div className="mt-0.5 text-caption text-zinc-500">
-                {localePreference === 'system'
-                  ? t('locale.row.descSystem', { resolved: resolvedLocaleLabel })
-                  : t('locale.row.descFixed')}
-              </div>
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span className="text-body font-medium text-zinc-900">{t('locale.row.title')}</span>
+              {localePreference === 'system' && (
+                <span className="rounded-full bg-zinc-100 px-1.5 py-px text-micro text-zinc-500">
+                  {resolvedLocaleLabel}
+                </span>
+              )}
+              <FieldInfoTip
+                content={
+                  localePreference === 'system'
+                    ? t('locale.row.descSystem', { resolved: resolvedLocaleLabel })
+                    : t('locale.row.descFixed')
+                }
+              />
             </div>
             <div className="w-full sm:w-[280px] sm:shrink-0">
               <LanguageSegmented/>
@@ -558,28 +565,23 @@ function GeneralFlatPanel({
 
           <div
             data-settings-field="appearance-mode"
-            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
           >
             <div className="min-w-0 flex-1">
               <div className="text-body font-medium text-zinc-900">{t('settings.general.appearance.modeLabel')}</div>
-              <div className="mt-0.5 text-caption text-zinc-500">{t('settings.general.appearance.modeDesc')}</div>
             </div>
             <div className="w-full sm:w-[280px] sm:shrink-0">
               <ThemeSegmented/>
             </div>
           </div>
 
-          <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-            <div className="min-w-0 flex-1">
-              <div className="flex flex-wrap items-center gap-1.5">
-                <span className="truncate text-body font-medium text-zinc-900">{localizedActiveTheme.name}</span>
-                <span className="rounded-full bg-zinc-100 px-1.5 py-px text-micro tabular-nums text-zinc-500">
-                  {t('settings.general.appearance.themeCount', { count: themes.length })}
-                </span>
-              </div>
-              <div className="mt-0.5 text-caption text-zinc-500">
-                {t('settings.general.appearance.studioDesc')}
-              </div>
+          <div className="flex flex-col gap-3 px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
+              <span className="truncate text-body font-medium text-zinc-900">{localizedActiveTheme.name}</span>
+              <span className="rounded-full bg-zinc-100 px-1.5 py-px text-micro tabular-nums text-zinc-500">
+                {t('settings.general.appearance.themeCount', { count: themes.length })}
+              </span>
+              <FieldInfoTip content={t('settings.general.appearance.studioDesc')}/>
             </div>
             <button
               type="button"
@@ -601,22 +603,23 @@ function GeneralFlatPanel({
         testId="settings-input-section"
         icon={CornerDownLeft}
         title={t('settings.general.input.title')}
-        description={t('settings.general.input.desc')}
         highlighted={highlightedSection === 'input'}
       >
         <SettingsCard padding="none" className="overflow-hidden divide-y divide-zinc-100">
           <div
             data-testid="settings-editor-mode-row"
             data-settings-field="editor-mode"
-            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
           >
-            <div className="min-w-0 flex-1">
-              <div className="text-body font-medium text-zinc-900">{t('settings.general.input.editorModeLabel')}</div>
-              <div className="mt-0.5 text-caption text-zinc-500">
-                {editorMode === 'plain'
-                  ? t('settings.general.input.editorModeDescPlain')
-                  : t('settings.general.input.editorModeDescRich')}
-              </div>
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span className="text-body font-medium text-zinc-900">{t('settings.general.input.editorModeLabel')}</span>
+              <FieldInfoTip
+                content={
+                  editorMode === 'plain'
+                    ? t('settings.general.input.editorModeDescPlain')
+                    : t('settings.general.input.editorModeDescRich')
+                }
+              />
             </div>
             <div className="w-full sm:w-[280px] sm:shrink-0">
               <EditorModeSegmented/>
@@ -625,17 +628,19 @@ function GeneralFlatPanel({
           <div
             data-testid="settings-send-shortcut-row"
             data-settings-field="send-shortcut"
-            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
           >
-            <div className="min-w-0 flex-1">
-              <div className="text-body font-medium text-zinc-900">{t('settings.general.input.sendShortcutLabel')}</div>
-              <div className="mt-0.5 text-caption text-zinc-500">
-                {sendShortcut === 'mod-enter'
-                  ? t('settings.general.input.sendShortcutDescModEnter', { mod: modKey })
-                  : sendShortcut === 'button-only'
-                    ? t('settings.general.input.sendShortcutDescButtonOnly')
-                    : t('settings.general.input.sendShortcutDescEnter')}
-              </div>
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span className="text-body font-medium text-zinc-900">{t('settings.general.input.sendShortcutLabel')}</span>
+              <FieldInfoTip
+                content={
+                  sendShortcut === 'mod-enter'
+                    ? t('settings.general.input.sendShortcutDescModEnter', { mod: modKey })
+                    : sendShortcut === 'button-only'
+                      ? t('settings.general.input.sendShortcutDescButtonOnly')
+                      : t('settings.general.input.sendShortcutDescEnter')
+                }
+              />
             </div>
             <div className="w-full sm:w-[280px] sm:shrink-0">
               <SendShortcutSegmented/>
@@ -644,15 +649,17 @@ function GeneralFlatPanel({
           <div
             data-testid="settings-custom-context-menu-row"
             data-settings-field="custom-context-menu"
-            className="flex scroll-mt-4 items-center justify-between gap-3 px-4 py-3.5"
+            className="flex scroll-mt-4 items-center justify-between gap-3 px-4 py-3"
           >
-            <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-medium text-zinc-900">{t('settings.general.input.contextMenuLabel')}</div>
-              <div className="mt-0.5 text-[12px] text-zinc-500">
-                {customContextMenuEnabled
-                  ? t('settings.general.input.contextMenuDescOn')
-                  : t('settings.general.input.contextMenuDescOff')}
-              </div>
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <span className="text-body font-medium text-zinc-900">{t('settings.general.input.contextMenuLabel')}</span>
+              <FieldInfoTip
+                content={
+                  customContextMenuEnabled
+                    ? t('settings.general.input.contextMenuDescOn')
+                    : t('settings.general.input.contextMenuDescOff')
+                }
+              />
             </div>
             <Switch
               size="small"
@@ -671,7 +678,6 @@ function GeneralFlatPanel({
         testId="settings-workspace-tools"
         icon={FolderOpen}
         title={t('settings.general.tools.title')}
-        description={t('settings.general.tools.desc')}
         highlighted={highlightedSection === 'tools'}
       >
         <SettingsCard padding="none" className="overflow-hidden divide-y divide-zinc-100">
@@ -683,19 +689,16 @@ function GeneralFlatPanel({
                 type="button"
                 data-testid={`settings-tool-${tool.id}`}
                 onClick={() => onQuickAction(tool.id)}
-                className="ui-press group flex min-h-[52px] w-full min-w-0 items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-zinc-50"
+                className="ui-press group flex min-h-[46px] w-full min-w-0 items-center gap-3 px-4 py-2.5 text-left transition-colors hover:bg-zinc-50"
               >
-                <Icon size={16} className="shrink-0 text-zinc-500 transition-colors group-hover:text-zinc-900"/>
-                <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-1.5">
-                    <span className="truncate text-body font-medium text-zinc-900">{tool.title}</span>
-                    {tool.badge !== undefined && (
-                      <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-micro tabular-nums text-zinc-500">
-                        {tool.badge}
-                      </span>
-                    )}
-                  </div>
-                  <div className="mt-0.5 truncate text-caption text-zinc-500">{tool.description}</div>
+                <Icon size={15} className="shrink-0 text-zinc-500 transition-colors group-hover:text-zinc-900"/>
+                <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                  <span className="truncate text-body font-medium text-zinc-900">{tool.title}</span>
+                  {tool.badge !== undefined && (
+                    <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-micro tabular-nums text-zinc-500">
+                      {tool.badge}
+                    </span>
+                  )}
                 </div>
                 <ChevronRight size={14} className="shrink-0 text-zinc-400 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-700"/>
               </button>
@@ -1548,7 +1551,7 @@ function SettingsCenterDialogInner({
             sectionId="llm"
             icon={Plug}
             title={t('settings.section.llm.title')}
-            description={t('settings.section.llm.desc')}
+            info={t('settings.section.llm.desc')}
             highlighted={highlightedSection === 'llm'}
           >
             <LlmEndpointPanel flat/>
@@ -1558,7 +1561,7 @@ function SettingsCenterDialogInner({
             sectionId="engines"
             icon={Cpu}
             title={t('settings.section.engines.title')}
-            description={t('settings.section.engines.desc')}
+            info={t('settings.section.engines.desc')}
             divided
             highlighted={highlightedSection === 'engines'}
           >
@@ -1579,7 +1582,7 @@ function SettingsCenterDialogInner({
             sectionId="side-chat"
             icon={MessagesSquare}
             title={t('settings.section.sideChat.title')}
-            description={t('settings.section.sideChat.desc')}
+            info={t('settings.section.sideChat.desc')}
             highlighted={highlightedSection === 'side-chat'}
           >
             <SideChatConfigPanel flat/>
@@ -1589,7 +1592,7 @@ function SettingsCenterDialogInner({
             sectionId="output-plugins"
             icon={Puzzle}
             title={t('settings.section.outputPlugins.title')}
-            description={t('settings.section.outputPlugins.desc')}
+            info={t('settings.section.outputPlugins.desc')}
             divided
             badge={outputPluginsTotalCount !== undefined && outputPluginsTotalCount > 0 ? (
               <SettingsStatusPill tone="neutral" size="xs">
@@ -1605,7 +1608,7 @@ function SettingsCenterDialogInner({
             sectionId="voice"
             icon={Volume2}
             title={t('settings.section.voice.title')}
-            description={t('settings.section.voice.desc')}
+            info={t('settings.section.voice.desc')}
             divided
             badge={voiceQuery.data?.config ? (
               <SettingsStatusPill
@@ -1632,7 +1635,7 @@ function SettingsCenterDialogInner({
             sectionId="assistant"
             icon={PawPrint}
             title={t('settings.section.assistant.title')}
-            description={t('settings.section.assistant.desc')}
+            info={t('settings.section.assistant.desc')}
             badge={companionAttention > 0 ? (
               <SettingsStatusPill tone="warn" size="xs">
                 {companionAttention}
@@ -1654,7 +1657,7 @@ function SettingsCenterDialogInner({
             sectionId="task-recovery"
             icon={RotateCcw}
             title={t('settings.section.taskRecovery.title')}
-            description={t('settings.section.taskRecovery.desc')}
+            info={t('settings.section.taskRecovery.desc')}
             divided
             highlighted={highlightedSection === 'task-recovery'}
           >
@@ -1750,7 +1753,7 @@ function SettingsCenterDialogInner({
             {/* ==================== 桌面 / 平板横屏：左侧 5 组 12 分类单层扁平导航栏 ==================== */}
             <aside
               aria-label={L('设置导航', 'Settings Navigation')}
-              className="hidden w-[220px] shrink-0 flex-col border-r border-zinc-200/80 bg-rail md:flex"
+              className="hidden w-[232px] shrink-0 flex-col border-r border-zinc-200/80 bg-rail md:flex"
             >
               <div className="flex items-center gap-2.5 px-4 pb-2.5 pt-3.5">
                 <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-accent-soft text-accent ring-1 ring-inset ring-zinc-200/70">
@@ -2064,38 +2067,31 @@ function SettingsCenterDialogInner({
             {/* ==================== 右侧内容区（无二级 Tab 条，平铺 + 渐进式披露） ==================== */}
             <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
               {/* 桌面 / 平板横屏内容顶栏 */}
-              <header className="hidden shrink-0 items-center justify-between gap-3 border-b border-zinc-200/80 bg-canvas px-8 py-4 md:flex">
+              <header className="hidden shrink-0 items-center justify-between gap-3 border-b border-zinc-200/80 bg-canvas px-8 py-3.5 md:flex">
                 <div className="min-w-0 flex-1">
                   {searching ? (
-                    <>
+                    <div className="flex items-center gap-2.5">
                       <h3 className="truncate text-heading font-semibold text-zinc-900">
                         {L(`搜索结果：${searchQuery.trim()}`, `Search Results: ${searchQuery.trim()}`)}
                       </h3>
-                      <p className="mt-0.5 truncate text-caption text-zinc-500">
-                        {L(
-                          `找到 ${searchResults.length} 项匹配设置`,
-                          `Found ${searchResults.length} matching setting(s)`
-                        )}
-                      </p>
-                    </>
+                      <span className="shrink-0 text-caption tabular-nums text-zinc-400">
+                        {L(`${searchResults.length} 项`, `${searchResults.length} match(es)`)}
+                      </span>
+                    </div>
                   ) : (
-                    <>
-                      <div className="flex items-center gap-2">
-                        <h3 className="truncate text-heading font-semibold text-zinc-900">
-                          {activeCategoryMeta.label}
-                        </h3>
-                        {dirtyGuard.hasDirty && (
-                          <SettingsStatusPill tone="warn" dot size="xs">
-                            {L('有未保存改动', 'Unsaved edits')}
-                          </SettingsStatusPill>
-                        )}
-                      </div>
+                    <div className="flex items-center gap-2">
+                      <h3 className="truncate text-heading font-semibold text-zinc-900">
+                        {activeCategoryMeta.label}
+                      </h3>
                       {activeCategoryMeta.description && (
-                        <p className="mt-0.5 truncate text-caption text-zinc-500">
-                          {activeCategoryMeta.description}
-                        </p>
+                        <FieldInfoTip content={activeCategoryMeta.description} side="bottom"/>
                       )}
-                    </>
+                      {dirtyGuard.hasDirty && (
+                        <SettingsStatusPill tone="warn" dot size="xs">
+                          {L('有未保存改动', 'Unsaved edits')}
+                        </SettingsStatusPill>
+                      )}
+                    </div>
                   )}
                 </div>
                 <HoverTooltip content={L('关闭设置中心（Esc）', 'Close Settings Center (Esc)')} hoverOnly>

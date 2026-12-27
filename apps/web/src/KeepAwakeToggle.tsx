@@ -7,6 +7,7 @@ import type { Locale } from '@agent-dock/agent-dock-shared';
 import { api, type KeepAwakeStatus } from './api';
 import { HoverTooltip } from './HoverTooltip';
 import { getCurrentLocale, tWeb, useLocale, useT } from './i18n';
+import { FieldInfoTip } from './settings/SettingsPrimitives';
 import { useToast } from './Toast';
 
 export type KeepAwakeVisualState = 'on' | 'off' | 'unsupported' | 'loading' | 'error';
@@ -168,16 +169,18 @@ export function KeepAwakeToggle({ enabled }: { enabled: boolean }) {
   const displayPending = pending && toggle.variables?.keepDisplay !== undefined;
 
   return <>
-    <div className="flex min-h-[44px] items-center gap-2 py-1 text-[13px] sm:min-h-0 sm:h-[34px] sm:py-0 sm:text-[12px]" data-keep-awake-state={checked ? 'on' : 'off'}>
-      <HoverTooltip content={t('power.keepAwake.tooltip')}>
-        <span className="min-w-0 flex-1 truncate">{keepAwakeLabel}</span>
-      </HoverTooltip>
+    <div className="flex min-h-[44px] items-center gap-2 py-1 text-[13px] sm:min-h-0 sm:h-[36px] sm:py-0 sm:text-body" data-keep-awake-state={checked ? 'on' : 'off'}>
+      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span className="truncate font-medium text-zinc-900">{keepAwakeLabel}</span>
+        <FieldInfoTip content={t('power.keepAwake.tooltip')}/>
+      </span>
       <Switch size="small" className="!ml-auto shrink-0" aria-label={keepAwakeLabel} checked={checked} loading={mainPending} disabled={displayPending} onChange={value => toggle.mutate({ enabled: value })}/>
     </div>
-    <div className={`flex min-h-[44px] items-center gap-2 py-1 text-[13px] transition-opacity sm:min-h-0 sm:h-[34px] sm:py-0 sm:text-[12px] ${checked ? '' : 'opacity-50'}`}>
-      <HoverTooltip content={t('power.keepDisplay.tooltip')}>
-        <span className="min-w-0 flex-1 truncate">{keepDisplayLabel}</span>
-      </HoverTooltip>
+    <div className={`flex min-h-[44px] items-center gap-2 py-1 text-[13px] transition-opacity sm:min-h-0 sm:h-[36px] sm:py-0 sm:text-body ${checked ? '' : 'opacity-50'}`}>
+      <span className="flex min-w-0 flex-1 items-center gap-1.5">
+        <span className="truncate font-medium text-zinc-900">{keepDisplayLabel}</span>
+        <FieldInfoTip content={t('power.keepDisplay.tooltip')}/>
+      </span>
       <Switch size="small" className="!ml-auto shrink-0" aria-label={t('power.keepDisplay.aria')} disabled={!checked || mainPending} checked={keepDisplay} loading={displayPending} onChange={value => toggle.mutate({ keepDisplay: value })}/>
     </div>
     {toast.toast}
