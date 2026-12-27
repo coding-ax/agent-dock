@@ -1,0 +1,269 @@
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import { describe, expect, it } from 'vitest';
+import { Composer } from './Composer';
+import { ComposerModelCascadePicker, resolveCascadePickerLayout } from './ComposerModelCascadePicker';
+import { TooltipProvider } from './HoverTooltip';
+import { I18nProvider, setLocalePreference } from './i18n';
+
+const SAMPLE_AGENTS = [
+  { id: 'codex', name: 'Codex' },
+  { id: 'claude', name: 'Claude Code' },
+  { id: 'antigravity', name: 'Google Antigravity' }
+] as const;
+
+const CODEX_MODELS = [
+  { id: 'openai/gpt-5.3-codex', name: 'GPT-5.3 Codex' },
+  { id: 'openai/o3', name: 'o3' }
+] as const;
+
+const CLAUDE_MODELS = [
+  { id: 'claude-opus-4-6', name: 'Claude Opus 4.6' },
+  { id: 'claude-sonnet-4-6', name: 'Claude Sonnet 4.6' }
+] as const;
+
+const EFFORTS = [
+  { id: 'low', name: 'Low' },
+  { id: 'medium', name: 'Medium' },
+  { id: 'high', name: 'High' }
+] as const;
+
+function makeBaseComposerProps(overrides: Record<string, unknown> = {}) {
+  return {
+    sessionId: 'ses_cascade_test',
+    state: 'idle',
+    value: '',
+    references: [],
+    sending: false,
+    mode: 'queue' as const,
+    queuedTasks: [],
+    skills: [],
+    models: [...CODEX_MODELS],
+    reasoningEfforts: [...EFFORTS],
+    currentModel: 'openai/gpt-5.3-codex',
+    currentReasoningEffort: 'high',
+    advertisedCommands: [],
+    modelReadiness: { kind: 'ready' as const },
+    switchingModel: false,
+    switchingReasoningEffort: false,
+    refreshingModels: false,
+    agents: [...SAMPLE_AGENTS],
+    currentAgentId: 'codex',
+    onAgentChange: () => undefined,
+    engine: 'acpx' as const,
+    onEngineChange: () => undefined,
+    onChange: () => undefined,
+    onReferencesChange: () => undefined,
+    onModeChange: () => undefined,
+    onSubmit: () => undefined,
+    onInterrupt: () => undefined,
+    onCancelQueued: () => undefined,
+    onSteerQueued: () => undefined,
+    onEditQueued: () => undefined,
+    onModelChange: () => undefined,
+    onReasoningEffortChange: () => undefined,
+    onRefreshModels: () => undefined,
+    ...overrides
+  };
+}
+
+describe('Codex-style unified cascading model picker & graceful degradation', () => {
+  it('computes 3-level, 2-level, and 1-level layouts cleanly based on Agent column & reasoning effort availability', () => {
+    // Draft + Codex (has reasoning efforts) -> 3 levels: Agent -> Model -> Reasoning
+    expect(resolveCascadePickerLayout({
+      showAgentColumn: true,
+      agentCount: 3,
+      reasoningEffortsCount: 3,
+      reasoningCatalogLoading: false,
+      switchingReasoningEffort: false,
+      liveReasoningSwitchDisabled: false
+    })).toEqual({ hasAgentLevel: true, hasReasoningLevel: true, levelCount: 3 });
+
+    // Draft + Claude (no independent reasoning efforts) -> graceful 2 levels: Agent -> Model
+    expect(resolveCascadePickerLayout({
+      showAgentColumn: true,
+      agentCount: 3,
+      reasoningEffortsCount: 0,
+      reasoningCatalogLoading: false,
+      switchingReasoningEffort: false,
+      liveReasoningSwitchDisabled: false
+    })).toEqual({ hasAgentLevel: true, hasReasoningLevel: false, levelCount: 2 });
+
+    // Active session + Codex (has reasoning efforts) -> 2 levels: Model -> Reasoning
+    expect(resolveCascadePickerLayout({
+      showAgentColumn: false,
+      agentCount: 3,
+      reasoningEffortsCount: 3,
+      reasoningCatalogLoading: false,
+      switchingReasoningEffort: false,
+      liveReasoningSwitchDisabled: false
+    })).toEqual({ hasAgentLevel: false, hasReasoningLevel: true, levelCount: 2 });
+
+    // Active session + Claude (no independent reasoning efforts) -> graceful 1 level: Model only
+    expect(resolveCascadePickerLayout({
+      showAgentColumn: false,
+      agentCount: 3,
+      reasoningEffortsCount: 0,
+      reasoningCatalogLoading: false,
+      switchingReasoningEffort: false,
+      liveReasoningSwitchDisabled: false
+    })).toEqual({ hasAgentLevel: false, hasReasoningLevel: false, levelCount: 1 });
+  });
+
+  it('renders unified 3-level desktop cascade (Agent -> Model -> Reasoning) with ModelVendorLogo on capsule and options', () => {
+    setLocalePreference('zh-CN');
+    const html = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(Composer, makeBaseComposerProps({
+            draft: true,
+            initialPanel: 'models'
+          }))
+        )
+      )
+    );
+    expect(html).toContain('data-testid="composer-model-capsule"');
+    expect(html).toContain('data-cascade-levels="3"');
+    expect(html).toContain('data-has-reasoning="true"');
+    expect(html).toContain('data-testid="composer-model-cascade-popover"');
+    expect(html).toContain('data-testid="composer-cascade-agent-pane"');
+    expect(html).toContain('data-testid="composer-cascade-model-pane"');
+    expect(html).toContain('data-testid="composer-cascade-reasoning-pane"');
+    expect(html).toContain('data-testid="model-vendor-logo-openai"');
+    expect(html).toContain('data-vendor="openai"');
+    expect(html).toContain('data-testid="composer-reasoning-trigger"');
+  });
+
+  it('gracefully degrades to 2-level (draft) and 1-level (active session) without empty reasoning column for Claude / custom models', () => {
+    setLocalePreference('zh-CN');
+    // Draft + Claude (no reasoning efforts)
+    const draftClaude = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(Composer, makeBaseComposerProps({
+            draft: true,
+            currentAgentId: 'claude',
+            models: [...CLAUDE_MODELS],
+            currentModel: 'claude-opus-4-6',
+            reasoningEfforts: [],
+            currentReasoningEffort: undefined,
+            initialPanel: 'models'
+          }))
+        )
+      )
+    );
+    expect(draftClaude).toContain('data-cascade-levels="2"');
+    expect(draftClaude).toContain('data-has-reasoning="false"');
+    expect(draftClaude).toContain('data-testid="composer-cascade-agent-pane"');
+    expect(draftClaude).toContain('data-testid="composer-cascade-model-pane"');
+    expect(draftClaude).not.toContain('data-testid="composer-cascade-reasoning-pane"');
+    expect(draftClaude).not.toContain('data-testid="composer-reasoning-trigger"');
+    expect(draftClaude).toContain('data-vendor="anthropic"');
+
+    // Active session + Claude (no reasoning efforts) -> 1 level, capsule shows only [Anthropic Logo] ModelName
+    const sessionClaude = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(Composer, makeBaseComposerProps({
+            draft: false,
+            currentAgentId: 'claude',
+            models: [...CLAUDE_MODELS],
+            currentModel: 'claude-opus-4-6',
+            reasoningEfforts: [],
+            currentReasoningEffort: undefined,
+            initialPanel: 'models'
+          }))
+        )
+      )
+    );
+    expect(sessionClaude).toContain('data-cascade-levels="1"');
+    expect(sessionClaude).toContain('data-has-reasoning="false"');
+    expect(sessionClaude).not.toContain('data-testid="composer-cascade-agent-pane"');
+    expect(sessionClaude).toContain('data-testid="composer-cascade-model-pane"');
+    expect(sessionClaude).not.toContain('data-testid="composer-cascade-reasoning-pane"');
+    expect(sessionClaude).not.toContain('data-testid="composer-reasoning-trigger"');
+    expect(sessionClaude).toContain('data-vendor="anthropic"');
+  });
+
+  it('renders mobile stepped Sheet with 3 steps for Codex and omits Reasoning step for Claude (zero en-US CJK leaks)', () => {
+    try {
+      setLocalePreference('en-US');
+      const mobileCodex = renderToStaticMarkup(
+        createElement(I18nProvider, { locale: 'en-US' },
+          createElement(TooltipProvider, null,
+            createElement(ComposerModelCascadePicker, {
+              showAgentColumn: true,
+              agents: [...SAMPLE_AGENTS],
+              activeAgentId: 'codex',
+              switchingAgent: false,
+              models: [...CODEX_MODELS],
+              modelQuery: '',
+              onModelQueryChange: () => undefined,
+              activeModelId: 'openai/gpt-5.3-codex',
+              switchingModel: false,
+              refreshingModels: false,
+              allowCustomModel: true,
+              effectiveEngine: 'acpx',
+              modelReadiness: { kind: 'ready' },
+              onModelChange: () => undefined,
+              onRefreshModels: () => undefined,
+              reasoningEfforts: [...EFFORTS],
+              activeReasoningId: 'high',
+              switchingReasoningEffort: false,
+              reasoningCatalogLoading: false,
+              liveReasoningSwitchDisabled: false,
+              onReasoningEffortChange: () => undefined,
+              onClose: () => undefined,
+              autoFocusSearch: false,
+              mobileSheet: true
+            })
+          )
+        )
+      );
+      expect(mobileCodex).toContain('data-testid="composer-cascade-mobile-steps"');
+      expect(mobileCodex).toContain('data-testid="composer-cascade-step-agent"');
+      expect(mobileCodex).toContain('data-testid="composer-cascade-step-model"');
+      expect(mobileCodex).toContain('data-testid="composer-cascade-step-reasoning"');
+      expect(/[\u4e00-\u9fff]/.test(mobileCodex)).toBe(false);
+
+      const mobileClaude = renderToStaticMarkup(
+        createElement(I18nProvider, { locale: 'en-US' },
+          createElement(TooltipProvider, null,
+            createElement(ComposerModelCascadePicker, {
+              showAgentColumn: false,
+              agents: [...SAMPLE_AGENTS],
+              activeAgentId: 'claude',
+              switchingAgent: false,
+              models: [...CLAUDE_MODELS],
+              modelQuery: '',
+              onModelQueryChange: () => undefined,
+              activeModelId: 'claude-opus-4-6',
+              switchingModel: false,
+              refreshingModels: false,
+              allowCustomModel: true,
+              effectiveEngine: 'acpx',
+              modelReadiness: { kind: 'ready' },
+              onModelChange: () => undefined,
+              onRefreshModels: () => undefined,
+              reasoningEfforts: [],
+              activeReasoningId: undefined,
+              switchingReasoningEffort: false,
+              reasoningCatalogLoading: false,
+              liveReasoningSwitchDisabled: false,
+              onReasoningEffortChange: () => undefined,
+              onClose: () => undefined,
+              autoFocusSearch: false,
+              mobileSheet: true
+            })
+          )
+        )
+      );
+      expect(mobileClaude).toContain('data-cascade-levels="1"');
+      expect(mobileClaude).not.toContain('data-testid="composer-cascade-mobile-steps"');
+      expect(mobileClaude).not.toContain('data-testid="composer-cascade-step-reasoning"');
+      expect(/[\u4e00-\u9fff]/.test(mobileClaude)).toBe(false);
+    } finally {
+      setLocalePreference('zh-CN');
+    }
+  });
+});

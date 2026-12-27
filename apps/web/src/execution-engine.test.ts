@@ -822,38 +822,28 @@ describe('Execution Engine timeline & degradation UI', () => {
       );
     };
 
-    // 1. Draft mode: default omits composer-top-bar; engine selector lives in ⚙︎ tools popover with humanized labels
+    // 1. Draft mode: monochrome composer-top-bar directly exposes 1-click engine selector with humanized labels
     const draftAcpxDefaultZh = renderComposer('zh-CN', {
       draft: true,
       engine: 'acpx',
       onEngineChange: () => undefined
     });
-    expect(draftAcpxDefaultZh).not.toContain('data-testid="composer-top-bar"');
+    expect(draftAcpxDefaultZh).toContain('data-testid="composer-top-bar"');
+    expect(draftAcpxDefaultZh).toContain('data-testid="composer-engine-trigger"');
+    expect(draftAcpxDefaultZh).toContain('data-engine="acpx"');
+    expect(draftAcpxDefaultZh).toContain('结构化模式');
     expect(draftAcpxDefaultZh).toContain('data-testid="composer-tools-trigger"');
-
-    const draftAcpxZh = renderComposer('zh-CN', {
-      draft: true,
-      engine: 'acpx',
-      onEngineChange: () => undefined,
-      initialPanel: 'tools'
-    });
-    expect(draftAcpxZh).toContain('data-testid="composer-engine-trigger"');
-    expect(draftAcpxZh).toContain('data-engine="acpx"');
-    expect(draftAcpxZh).toContain('结构化模式');
-    expect(draftAcpxZh).not.toContain('data-has-top-bar="true"');
 
     // 2. Draft mode terminal mode (herder) available vs missing + en-US zero CJK
     const draftHerdrReadyEn = renderComposer('en-US', {
       draft: true,
       engine: 'herder',
       herderAvailable: true,
-      onEngineChange: () => undefined,
-      initialPanel: 'tools'
+      onEngineChange: () => undefined
     });
     expect(draftHerdrReadyEn).toContain('data-testid="composer-engine-trigger"');
     expect(draftHerdrReadyEn).toContain('data-engine="herder"');
     expect(draftHerdrReadyEn).toContain('data-herder-available="true"');
-    expect(draftHerdrReadyEn).toContain('data-state="customized"');
     expect(draftHerdrReadyEn).toContain('Terminal');
     expect(CJK_RE.test(draftHerdrReadyEn)).toBe(false);
 
@@ -861,14 +851,13 @@ describe('Execution Engine timeline & degradation UI', () => {
       draft: true,
       engine: 'herder',
       herderAvailable: false,
-      onEngineChange: () => undefined,
-      initialPanel: 'tools'
+      onEngineChange: () => undefined
     });
     expect(draftHerdrMissingEn).toContain('data-herder-available="false"');
     expect(draftHerdrMissingEn).toContain('bg-warning');
     expect(CJK_RE.test(draftHerdrMissingEn)).toBe(false);
 
-    // 3. Draft with quotedText renders quote bar above editor without top-bar
+    // 3. Draft with quotedText renders quote bar between monochrome top-bar and editor
     const draftWithQuote = renderComposer('zh-CN', {
       draft: true,
       engine: 'acpx',
@@ -876,27 +865,28 @@ describe('Execution Engine timeline & degradation UI', () => {
       onClearQuote: () => undefined,
       onEngineChange: () => undefined
     });
-    expect(draftWithQuote).not.toContain('data-testid="composer-top-bar"');
+    expect(draftWithQuote).toContain('data-testid="composer-top-bar"');
+    expect(draftWithQuote.indexOf('data-testid="composer-top-bar"')).toBeLessThan(draftWithQuote.indexOf('data-testid="composer-quote-bar"'));
     expect(draftWithQuote.indexOf('data-testid="composer-quote-bar"')).toBeLessThan(draftWithQuote.indexOf('class="composer-editor"'));
-    expect(draftWithQuote).not.toContain('data-has-top-bar="true"');
 
     // 4. Draft with lockedTarget (companion mode) hides engine selector completely
     const companionLocked = renderComposer('zh-CN', {
       draft: true,
-      lockedTarget: createElement('span', null, '团子 · 主会话'),
-      initialPanel: 'tools'
+      lockedTarget: createElement('span', null, '团子 · 主会话')
     });
     expect(companionLocked).not.toContain('data-testid="composer-top-bar"');
     expect(companionLocked).not.toContain('data-testid="composer-engine-trigger"');
 
-    // 5. Active session Composer (!draft): no engine jargon badge on Composer (engine info lives in header More menu)
+    // 5. Active session Composer (!draft): quiet monochrome engine indicator with humanized label (zero raw Herdr · JSONL jargon)
     const sessionHerdrJsonlEn = renderComposer('en-US', {
       draft: false,
       engine: 'herder',
       engineCapabilities: resolveEngineCapabilities('herder', undefined, { agentId: 'claude' }),
       engineTranscriptSource: 'claude-jsonl'
     });
-    expect(sessionHerdrJsonlEn).not.toContain('data-testid="composer-top-bar"');
+    expect(sessionHerdrJsonlEn).toContain('data-testid="composer-top-bar"');
+    expect(sessionHerdrJsonlEn).toContain('data-testid="composer-session-engine-badge"');
+    expect(sessionHerdrJsonlEn).toContain('Terminal');
     expect(sessionHerdrJsonlEn).not.toContain('Herdr · JSONL');
     expect(CJK_RE.test(sessionHerdrJsonlEn)).toBe(false);
 
@@ -905,7 +895,8 @@ describe('Execution Engine timeline & degradation UI', () => {
       engine: 'acpx',
       engineCapabilities: resolveEngineCapabilities('acpx')
     });
-    expect(sessionAcpxEn).not.toContain('data-testid="composer-top-bar"');
+    expect(sessionAcpxEn).toContain('data-testid="composer-session-engine-badge"');
+    expect(sessionAcpxEn).toContain('Structured');
     expect(CJK_RE.test(sessionAcpxEn)).toBe(false);
 
     // 6. Full DraftComposer SSR check (zh-CN & en-US)
@@ -928,11 +919,13 @@ describe('Execution Engine timeline & degradation UI', () => {
       );
     };
     const draftPageZh = renderDraft('zh-CN');
-    expect(draftPageZh).not.toContain('data-testid="composer-top-bar"');
+    expect(draftPageZh).toContain('data-testid="composer-top-bar"');
+    expect(draftPageZh).toContain('data-testid="composer-engine-trigger"');
     expect(draftPageZh).toContain('data-testid="composer-tools-trigger"');
     expect(draftPageZh).toContain('data-testid="composer-model-capsule"');
 
     const draftPageEn = renderDraft('en-US');
+    expect(draftPageEn).toContain('data-testid="composer-engine-trigger"');
     expect(draftPageEn).toContain('data-testid="composer-tools-trigger"');
     expect(CJK_RE.test(draftPageEn)).toBe(false);
 
@@ -940,7 +933,7 @@ describe('Execution Engine timeline & degradation UI', () => {
     const composerSrc = readFileSync(new URL('./Composer.tsx', import.meta.url), 'utf8');
     const sessionPaneSrc = readFileSync(new URL('./SessionPane.tsx', import.meta.url), 'utf8');
     expect(composerSrc).toContain("panel === 'engine' ? 'right-0 sm:right-1 sm:w-[360px]'");
-    expect(composerSrc).toContain("panel === 'tools' ? 'right-0 sm:right-1 sm:w-[280px]'");
+    expect(composerSrc).toContain("panel === 'tools' ? 'right-0 sm:right-1 sm:w-[240px]'");
     expect(sessionPaneSrc).toContain('engineTranscriptSource={session.engineMeta?.transcriptSource}');
   });
 
