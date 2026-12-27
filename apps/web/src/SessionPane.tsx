@@ -5830,7 +5830,31 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
               )}
             </button>
           </div>
-        )}{showFirstOutputPlaceholder && <ActivityPanel groups={[]} sessionId={session.id} ongoing sessionState={session.state} modelLabel={outputLabel} startedAt={timeline[latestUserIndex]?.timestamp}/>}</> : isMain ? <CompanionWelcome onPick={text => { setPrompt(text); requestAnimationFrame(() => composerTextarea.current?.focus()); }}/> : <div className="ui-empty-state flex flex-col items-center justify-center text-center"><div className="grid h-12 w-12 place-items-center rounded-2xl border border-zinc-200/80 bg-white/80 text-zinc-600 shadow-[0_3px_12px_rgba(24,24,27,.05)]"><MessageSquare size={19}/></div><p className="mt-5 text-[12px] font-medium tracking-[.08em] text-zinc-400">{L("工作区已就绪", "Workspace Ready")}</p><h2 className="mt-1.5 text-[18px] font-semibold tracking-tight text-zinc-800">{L("从一个问题开始", "Start with a question")}</h2><p className="mt-2 max-w-xs leading-5 text-xs text-zinc-500">{L("让 Agent 检查代码、实现改动或讲解当前项目。", "Ask the Agent to inspect code, implement changes, or explain this project.")}</p><div className="mt-6 flex max-w-sm flex-wrap justify-center gap-2">{getSessionStarterPrompts(locale).map(suggestion => <button key={suggestion.id} type="button" onClick={() => { if (composerTextarea.current) composerTextarea.current.setValue(suggestion.prompt); else setPrompt(suggestion.prompt); requestAnimationFrame(() => composerTextarea.current?.focus()); }} className="rounded-full border border-zinc-200/90 bg-white/75 px-3 py-1.5 text-[12px] text-zinc-600 transition-colors hover:border-zinc-300 hover:bg-white hover:text-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50">{suggestion.label}</button>)}</div></div>}
+        )}{showFirstOutputPlaceholder && <ActivityPanel groups={[]} sessionId={session.id} ongoing sessionState={session.state} modelLabel={outputLabel} startedAt={timeline[latestUserIndex]?.timestamp}/>}</> : isMain ? <CompanionWelcome onPick={text => { setPrompt(text); requestAnimationFrame(() => composerTextarea.current?.focus()); }}/> : (
+          <div data-testid="session-empty-state" className="ui-empty-state mx-auto flex w-full max-w-[400px] flex-col items-center pb-12 text-center">
+            <h2 className="max-w-full truncate text-heading font-semibold text-zinc-900">{workspaceLabel(session.cwd)}</h2>
+            {session.cwd && (
+              <p className="mt-1 max-w-full truncate font-mono text-caption text-zinc-500">{session.cwd}</p>
+            )}
+            <div className="mt-6 flex w-[360px] max-w-full flex-col gap-1 text-left">
+              {getSessionStarterPrompts(locale).slice(0, 3).map(suggestion => (
+                <button
+                  key={suggestion.id}
+                  type="button"
+                  onClick={() => {
+                    if (composerTextarea.current) composerTextarea.current.setValue(suggestion.prompt);
+                    else setPrompt(suggestion.prompt);
+                    requestAnimationFrame(() => composerTextarea.current?.focus());
+                  }}
+                  className="ui-press flex h-10 w-full items-center gap-2.5 rounded-lg px-3 text-body text-zinc-700 transition-colors hover:bg-zinc-100 hover:text-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50"
+                >
+                  <MessageSquare size={16} strokeWidth={1.75} className="shrink-0 text-zinc-400"/>
+                  <span className="min-w-0 flex-1 truncate">{suggestion.label}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
         <InlineAnnotationLayer
           paneKey={`annotation:${searchPaneKey}`}
           sessionId={session.id}

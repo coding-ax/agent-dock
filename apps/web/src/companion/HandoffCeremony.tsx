@@ -5,6 +5,7 @@ import { ArrowRight, ChevronDown, CircleAlert, CircleCheck, Dices, Eye, LoaderCi
 import { formatModelDisplayId } from '@agent-dock/agent-dock-shared';
 import { api, type Agent, type AgentModel, type AssistantState, type HandoffSuccessorConfig, type HandoffView, type LifecycleReason, type Session } from '../api';
 import { CompactSelect } from '../CompactSelect';
+import { Disclosure } from '../Disclosure';
 import { buildConcreteModelSelectState, buildConcreteReasoningEffortState } from '../ModelSelect';
 import { agentModelsQueryKey, loadAgentModels, readCachedAgentModels } from '../model-cache';
 import { useModalFocusTrap } from '../useModalFocusTrap';
@@ -202,7 +203,7 @@ function CeremonyDialog({ initialId, onSkipTurn }: { initialId?: string; onSkipT
   const busy = start.isPending || isCeremonyRunning(handoff?.state);
 
   return <div className="ui-overlay fixed inset-0 z-[70] grid place-items-center bg-scrim/35 p-2 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) close(); }}>
-    <div ref={panelRef} role="dialog" aria-modal="true" aria-label={L("交接仪式", "Handover Ceremony")} data-phase={phase} className="ui-dialog flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-[16px] border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.24)]">
+    <div ref={panelRef} role="dialog" aria-modal="true" aria-label={L("交接仪式", "Handover Ceremony")} data-phase={phase} className="ui-dialog flex max-h-[90dvh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-elevated shadow-3">
       <div className="flex h-12 shrink-0 items-center gap-2 border-b border-zinc-100 px-4">
         <PawPrint size={16} className="text-zinc-700"/>
         <h2 className="text-[15px] font-semibold text-zinc-900">{ceremonyPhaseTitle[phase]}</h2>
@@ -375,9 +376,9 @@ function InviteBody({
       <h3 className="text-[12px] font-semibold text-zinc-500">{L("交接会做什么", "What happens during handover")}</h3>
       <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[12.5px] text-zinc-600">
         <li>{L("交接会保留并提炼之前的信息：任务、便签、文件引用、要点与对话摘要都会进入交接包，下一代无缝接续。", "Handover preserves and distills prior context: active tasks, sticky notes, file references, key points, and conversation summaries enter the handover package for seamless continuation.")}</li>
-        <li>{L("旧主会话归档成只读：对话、事件、便签、草稿、watch、文件索引一条不删。", "The previous main session is archived as read-only — all chats, events, notes, drafts, watches, and file indexes stay intact.")}</li>
-        <li>{L("新猫默认继承 Agent / 模型 / 思考深度 / 工作目录，也可以在「接班配置」里换；交接说明是系统轮次，不冒充你说话。", "The successor inherits Agent, model, reasoning, and workspace by default (customizable below); the handover brief runs as a system turn.")}</li>
-        <li>{L("没做完的事项、watch、待确认草稿与飞书托管群绑定自动转给新猫；已完成的便签折叠进归档区，随时能取出。", "Active tasks, watches, pending drafts, and hosted Lark group bindings transfer automatically to the successor; completed notes fold into the archive shelf.")}</li>
+        <li>{L("旧主会话归档成只读：对话、便签、草稿与持续关注规则全部保留。", "The previous main session is archived as read-only — all chats, notes, drafts, and watches stay intact.")}</li>
+        <li>{L("新猫默认沿用当前的 Agent、模型、思考深度与工作目录，也可以在下方调整；交接说明会在自动整理时写入。", "The successor inherits Agent, model, reasoning, and workspace by default (customizable below); the handover summary is prepared automatically.")}</li>
+        <li>{L("没做完的事项、持续关注、待确认草稿与飞书托管群自动转给新猫；已完成便签折叠进归档区，随时可取出。", "Active tasks, watches, pending drafts, and hosted Lark groups transfer automatically to the successor; completed notes fold into the archive.")}</li>
         <li>{L("任何一步失败都会自动回滚，旧主会话不会丢。", "Any failure rolls back automatically with zero data loss.")}</li>
       </ul>
     </section>
@@ -387,55 +388,24 @@ function InviteBody({
       <button type="button" onClick={() => onName(pickKittenName(name.trim() || currentName))} aria-label={L("随机换一个名字", "Randomize name")} title={L("随机换一个名字", "Randomize name")} className="ui-dice grid h-8 w-8 place-items-center rounded-lg text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900"><Dices size={15}/></button>
       {name.trim() === currentName && <span className="text-[11.5px] text-zinc-400">{L("沿用原来的名字", "Keep same name")}</span>}
     </label>
-    <details className="group rounded-lg border border-zinc-200 bg-zinc-50/70 px-2.5 py-2" data-testid="successor-config">
-      <summary className="flex cursor-pointer list-none items-center gap-1.5 text-[12px] font-semibold text-zinc-600">
-        <ChevronDown size={13} className="shrink-0 transition-transform group-open:rotate-180"/>
-        <span className="shrink-0">{L("接班配置", "Successor Configuration")}</span>
-        <span className="truncate font-normal text-zinc-400">· {agentLabel} · {modelLabel} · {reasoningLabel}</span>
-      </summary>
-      <p className="mt-1 text-[11.5px] leading-5 text-zinc-500">{L("只影响新主会话，旧会话仍归档只读；不改就沿用当前配置。", "Applies only to the new main session; leave unchanged to inherit current settings.")}{modelsLoading ? L(" 正在读取可选模型…", " Loading available models…") : ''}</p>
-      <div className="mt-1.5 grid gap-2">
-        <label className="grid gap-1">
-          <span className="text-[11.5px] font-medium text-zinc-500">Agent</span>
-          <CompactSelect size="sm" value={agentId} placeholder={L("选择 Agent", "Select Agent")} disabledText={L("没有可用 Agent", "No available Agents")}
-            options={agents.map(agent => ({ value: agent.id, label: agent.name, agentId: agent.id }))} onChange={onAgent}/>
-        </label>
-        <label className="grid gap-1">
-          <span className="text-[11.5px] font-medium text-zinc-500">{L("模型", "Model")}</span>
-          <CompactSelect size="sm" value={modelState.displayValue} placeholder={L("选择模型", "Select model")} disabledText={L("该 Agent 暂未提供模型", "No models provided by this Agent")}
-            options={modelState.options}
-            onChange={onModel}/>
-        </label>
-        <label className="grid gap-1">
-          <span className="text-[11.5px] font-medium text-zinc-500">{L("思考深度", "Reasoning Effort")}</span>
-          <CompactSelect size="sm" value={reasoningState.displayValue} placeholder={L("选择思考深度", "Select reasoning effort")} disabledText={L("该 Agent 暂未提供可选强度", "No reasoning options provided")}
-            options={reasoningState.options}
-            onChange={onReasoning}/>
-        </label>
-        <label className="grid gap-1">
-          <span className="flex items-center justify-between gap-2 text-[11.5px] font-medium text-zinc-500">
-            <span>{L("工作目录", "Workspace Directory")}</span>
-            {homeDirectory && cwd.trim() !== homeDirectory && (
-              <button type="button" onClick={() => onCwd(homeDirectory)} className="text-[11px] font-normal text-zinc-500 underline underline-offset-2 hover:text-zinc-900">
-                {L("切到主目录 (~)", "Switch to home (~)")}
-              </button>
-            )}
-          </span>
-          <input
-            value={cwd}
-            onChange={event => onCwd(event.target.value)}
-            placeholder={currentCwd || homeDirectory || '~'}
-            aria-label={L("接班工作目录", "Successor Workspace Directory")}
-            data-testid="handoff-successor-cwd"
-            spellCheck={false}
-            className="ui-field h-8 rounded-lg border border-zinc-300 bg-white px-2.5 font-mono text-[12px] text-zinc-800 outline-none"
-          />
-        </label>
-      </div>
-      <p className={`mt-1.5 text-[11.5px] ${customized ? 'text-amber-700' : 'text-zinc-400'}`}>
-        {customized ? L(`新主会话将使用 ${agentLabel} · ${modelLabel} · ${reasoningLabel}。`, `New main session will use ${agentLabel} · ${modelLabel} · ${reasoningLabel}.`) : L("未改动时逐项继承当前小猫。", "Unchanged fields inherit from the current companion.")}
-      </p>
-    </details>
+    <SuccessorConfigDisclosure
+      agentLabel={agentLabel}
+      modelLabel={modelLabel}
+      reasoningLabel={reasoningLabel}
+      modelsLoading={modelsLoading}
+      agentId={agentId}
+      agents={agents}
+      onAgent={onAgent}
+      modelState={modelState}
+      onModel={onModel}
+      reasoningState={reasoningState}
+      onReasoning={onReasoning}
+      cwd={cwd}
+      currentCwd={currentCwd}
+      homeDirectory={homeDirectory}
+      onCwd={onCwd}
+      customized={customized}
+    />
   </div>;
 }
 
@@ -455,7 +425,7 @@ function ProgressBody({ handoff, phase }: { handoff: HandoffView; phase: Ceremon
     </ol>
     {phase === 'rolled_back' && <div className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[12px] leading-5 text-amber-800">
       <RotateCcw size={14} className="mt-0.5 shrink-0"/>
-      <span>{handoff.error ? `${handoff.error}。` : L("交接没成功，已经回滚，主会话还是原来那只。", "Handover failed and rolled back; your original companion remains active.")}{L("便签、草稿和 watch 都回到了原处。", "All notes, drafts, and watches were restored.")}</span>
+      <span>{handoff.error ? `${handoff.error}。` : L("交接没成功，已经回滚，主会话还是原来那只。", "Handover failed and rolled back; your original companion remains active.")}{L("便签、草稿与持续关注都回到了原处。", "All notes, drafts, and watches were restored.")}</span>
     </div>}
     {handoff.transfers.length > 0 && <section>
       <h3 className="text-[12px] font-semibold text-zinc-500">{L("便签交接 · 转交", "Notes transferred: ")} {summary.transferred}{summary.needsConfirmation ? L(` · 待你确认 ${summary.needsConfirmation}`, ` · ${summary.needsConfirmation} need confirmation`) : ''}{summary.failed ? L(` · 失败 ${summary.failed}`, ` · ${summary.failed} failed`) : ''}{summary.reverted ? L(` · 已回滚 ${summary.reverted}`, ` · ${summary.reverted} reverted`) : ''}</h3>
@@ -466,11 +436,109 @@ function ProgressBody({ handoff, phase }: { handoff: HandoffView; phase: Ceremon
         </li>)}
       </ul>
     </section>}
-    {phase === 'done' && <p className="text-[12px] leading-5 text-zinc-500">
-      
-      {L("第", "Gen ")} {handoff.fromCat?.generation ?? '?'}  {L("代", "")}{handoff.fromCat?.name ?? ''}{L("退休时是", "retired as ")}{stageCatLabel[handoff.fromCat?.lifeStage ?? 'elder']}{L("，旧会话", "; previous session ")} <code className="rounded bg-zinc-100 px-1 font-mono text-[11px]">{handoff.fromSessionId}</code>  {L("已归档只读。", "is archived read-only.")}
+    {phase === 'done' && <p className="text-caption leading-5 text-zinc-500">
+      {L("第", "Gen ")} {handoff.fromCat?.generation ?? '?'} {L("代", "")}{handoff.fromCat?.name ?? ''}{L("退休时是", " retired as ")}{stageCatLabel[handoff.fromCat?.lifeStage ?? 'elder']}{L("，旧会话已归档只读。", "; previous session is archived read-only.")}
       {handoff.package?.closedNotes.archived ? L(` 已完成的 ${handoff.package.closedNotes.archived} 张便签折叠进了归档区。`, ` ${handoff.package.closedNotes.archived} completed note(s) folded into archive.`) : ''}
       {handoff.error ? ` ${handoff.error}` : ''}
     </p>}
   </div>;
+}
+
+function SuccessorConfigDisclosure({
+  agentLabel,
+  modelLabel,
+  reasoningLabel,
+  modelsLoading,
+  agentId,
+  agents,
+  onAgent,
+  modelState,
+  onModel,
+  reasoningState,
+  onReasoning,
+  cwd,
+  currentCwd,
+  homeDirectory,
+  onCwd,
+  customized
+}: {
+  agentLabel: string;
+  modelLabel: string;
+  reasoningLabel: string;
+  modelsLoading: boolean;
+  agentId: string;
+  agents: Agent[];
+  onAgent(value: string): void;
+  modelState: ReturnType<typeof buildConcreteModelSelectState>;
+  onModel(value: string): void;
+  reasoningState: ReturnType<typeof buildConcreteReasoningEffortState>;
+  onReasoning(value: string): void;
+  cwd: string;
+  currentCwd?: string;
+  homeDirectory?: string;
+  onCwd(value: string): void;
+  customized: boolean;
+}) {
+  const L = useBi();
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 px-3 py-2" data-testid="successor-config">
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setOpen(v => !v)}
+        className="flex w-full items-center gap-1.5 text-left text-caption font-semibold text-zinc-700"
+      >
+        <ChevronDown size={13} className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}/>
+        <span className="shrink-0">{L("接班配置", "Successor Configuration")}</span>
+        <span className="truncate font-normal text-zinc-400">· {agentLabel} · {modelLabel} · {reasoningLabel}</span>
+      </button>
+      <Disclosure open={open}>
+        <div className="pt-2">
+          <p className="text-micro leading-5 text-zinc-500">{L("只影响新主会话，旧会话仍归档只读；不改就沿用当前配置。", "Applies only to the new main session; leave unchanged to inherit current settings.")}{modelsLoading ? L(" 正在读取可选模型…", " Loading available models…") : ''}</p>
+          <div className="mt-2 grid gap-2">
+            <label className="grid gap-1">
+              <span className="text-micro font-medium text-zinc-500">Agent</span>
+              <CompactSelect size="sm" value={agentId} placeholder={L("选择 Agent", "Select Agent")} disabledText={L("没有可用 Agent", "No available Agents")}
+                options={agents.map(agent => ({ value: agent.id, label: agent.name, agentId: agent.id }))} onChange={onAgent}/>
+            </label>
+            <label className="grid gap-1">
+              <span className="text-micro font-medium text-zinc-500">{L("模型", "Model")}</span>
+              <CompactSelect size="sm" value={modelState.displayValue} placeholder={L("选择模型", "Select model")} disabledText={L("该 Agent 暂未提供模型", "No models provided by this Agent")}
+                options={modelState.options}
+                onChange={onModel}/>
+            </label>
+            <label className="grid gap-1">
+              <span className="text-micro font-medium text-zinc-500">{L("思考深度", "Reasoning Effort")}</span>
+              <CompactSelect size="sm" value={reasoningState.displayValue} placeholder={L("选择思考深度", "Select reasoning effort")} disabledText={L("该 Agent 暂未提供可选强度", "No reasoning options provided")}
+                options={reasoningState.options}
+                onChange={onReasoning}/>
+            </label>
+            <label className="grid gap-1">
+              <span className="flex items-center justify-between gap-2 text-micro font-medium text-zinc-500">
+                <span>{L("工作目录", "Workspace Directory")}</span>
+                {homeDirectory && cwd.trim() !== homeDirectory && (
+                  <button type="button" onClick={() => onCwd(homeDirectory)} className="text-micro font-normal text-zinc-500 underline underline-offset-2 hover:text-zinc-900">
+                    {L("切到主目录 (~)", "Switch to home (~)")}
+                  </button>
+                )}
+              </span>
+              <input
+                value={cwd}
+                onChange={event => onCwd(event.target.value)}
+                placeholder={currentCwd || homeDirectory || '~'}
+                aria-label={L("接班工作目录", "Successor Workspace Directory")}
+                data-testid="handoff-successor-cwd"
+                spellCheck={false}
+                className="ui-field h-8 rounded-lg border border-zinc-300 bg-white px-2.5 font-mono text-caption text-zinc-800 outline-none"
+              />
+            </label>
+          </div>
+          <p className={`mt-1.5 text-micro ${customized ? 'text-warning' : 'text-zinc-400'}`}>
+            {customized ? L(`新主会话将使用 ${agentLabel} · ${modelLabel} · ${reasoningLabel}。`, `New main session will use ${agentLabel} · ${modelLabel} · ${reasoningLabel}.`) : L("未改动时逐项继承当前小猫。", "Unchanged fields inherit from the current companion.")}
+          </p>
+        </div>
+      </Disclosure>
+    </div>
+  );
 }

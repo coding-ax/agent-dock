@@ -1,11 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { AutoComplete, Input } from 'antd';
-import { Dices, FolderOpen, LoaderCircle, MessageSquarePlus, PawPrint, RefreshCw } from 'lucide-react';
+import { ChevronDown, Dices, FolderOpen, MessageSquarePlus, PawPrint, RefreshCw } from 'lucide-react';
 import type { OutputPluginCatalogItem, OutputPluginsGlobalConfig } from '@agent-dock/agent-dock-shared';
 import { api, type Agent, type AssistantState, type NodeDescriptor, type Session } from '../api';
 import { AgentIcon } from '../AgentIcon';
 import { CompactSelect } from '../CompactSelect';
+import { Disclosure } from '../Disclosure';
 import { buildConcreteModelSelectState, buildConcreteReasoningEffortState } from '../ModelSelect';
 import type { ComposerEditorHandle } from '../ComposerEditor';
 import { workspaceLabel } from '../composer-utils';
@@ -104,6 +105,7 @@ export function HomeStage({ agents, sessions, nodes, defaultNodeId, editorRef, o
   const [error, setError] = useState<string>();
   const [moodOverride, setMoodOverride] = useState<KittenMood>();
   const [adoptedName, setAdoptedName] = useState('');
+  const [customizeOpen, setCustomizeOpen] = useState(false);
   const anchor = useAnchor<HTMLDivElement>('kitten-hero');
   const nameInput = useRef<HTMLInputElement>(null);
   const card = useRef<HTMLDivElement>(null);
@@ -269,93 +271,108 @@ export function HomeStage({ agents, sessions, nodes, defaultNodeId, editorRef, o
         <p className="text-[14px] font-medium text-zinc-900">{L("喵～带我回家吧？", "Meow~ Adopt me as your companion?")}</p>
         <p className="mt-0.5 text-[12.5px] leading-5 text-zinc-500">{L("认领后我就是你的主会话：你说要做什么，我派侧边会话去干、盯进度、做完帮你验收，每件事都贴成便签。", "Once adopted, I'll be your main session: tell me what you need, and I'll dispatch side sessions, track progress, and review results as sticky notes.")}</p>
         <div className="mt-2.5 flex justify-center gap-2">
-          <button type="button" onClick={() => setPhase('form')} className="inline-flex h-8 items-center gap-1.5 rounded-full bg-zinc-900 px-3.5 text-[12.5px] font-medium text-white transition-[background-color,transform] hover:bg-zinc-700 active:scale-95"><PawPrint size={13}/>{L("认领它", "Adopt")}</button>
-          <button type="button" onClick={declineInvite} className="inline-flex h-8 items-center rounded-full px-3 text-[12.5px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-800">{L("先不了", "Not now")}</button>
+          <button type="button" onClick={() => setPhase('form')} className="inline-flex h-8 items-center gap-1.5 rounded-full bg-accent px-3.5 text-body font-medium text-accent-fg transition-[background-color,transform] hover:bg-accent/90 active:scale-95"><PawPrint size={13}/>{L("认领它", "Adopt")}</button>
+          <button type="button" onClick={declineInvite} className="inline-flex h-8 items-center rounded-full px-3 text-body text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-800">{L("先不了", "Not now")}</button>
         </div>
       </div>}
       {phase === 'celebrate' && <div className="ui-speech text-center">
-        <p className="text-[14px] font-medium text-zinc-900">{L("喵！我是", "Meow! I'm ")}{adoptedName}{L("，以后请多指教～", ", ready to help!")}</p>
-        <p className="mt-1 inline-flex items-center gap-1.5 text-[12px] text-zinc-500"><PawWalk/>{L("正在去主会话…", "Opening main session…")}</p>
+        <p className="text-body font-medium text-zinc-900">{L("喵！我是", "Meow! I'm ")}{adoptedName}{L("，以后请多指教～", ", ready to help!")}</p>
+        <p className="mt-1 inline-flex items-center gap-1.5 text-caption text-zinc-500"><PawWalk/>{L("正在去主会话…", "Opening main session…")}</p>
       </div>}
       {kitten}
       {phase === 'celebrate' && <span className="ui-name-tag">{adoptedName}</span>}
       {(phase === 'form' || phase === 'adopting') && <div ref={card} className="ui-adopt-card mt-4">
         <form className="min-w-0" onSubmit={event => { event.preventDefault(); if (!adopt.isPending && effectiveAgentId) startAdopt(); }}>
-          <div className="min-w-0 px-5 pt-5">
-            <label className="block min-w-0">
-              <span className="text-[14px] font-semibold text-zinc-900">{L("给它起个名字", "Give it a name")}</span>
-              <span className="mt-2 flex min-w-0 items-center gap-2">
-                <input ref={nameInput} value={name} maxLength={16} disabled={phase === 'adopting'} onChange={event => setName(event.target.value)} placeholder={DEFAULT_KITTEN_NAME} aria-label={L("小猫的名字", "Companion name")} className="ui-field h-10 min-w-0 flex-1 rounded-xl border border-zinc-300 bg-white px-3 text-[15px] font-semibold text-zinc-900 outline-none placeholder:font-normal placeholder:text-zinc-400 disabled:opacity-60"/>
-                <HoverTooltip content={L("随机换一个名字", "Randomize name")} side="top">
-                  <button type="button" disabled={phase === 'adopting'} onClick={() => setName(current => pickKittenName(current.trim()))} aria-label={L("随机换一个名字", "Randomize name")} className="ui-dice grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-zinc-200 text-zinc-500 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-50"><Dices size={17}/></button>
-                </HoverTooltip>
-              </span>
-            </label>
-            <div className="mt-4 text-[12.5px] font-medium text-zinc-600">{L("它用哪个 Agent 思考", "Which Agent powers it")}</div>
-            <div className="mt-2 flex min-w-0 max-w-full flex-wrap gap-1.5">
-              {usableAgents.map(agent => <button key={agent.id} type="button" disabled={phase === 'adopting'} aria-pressed={agent.id === effectiveAgentId} onClick={() => { setAgentId(agent.id); setModel(''); setReasoningEffort(''); setError(undefined); }} className="ui-pill-choice"><AgentIcon agentId={agent.id} agentName={agent.name} size={13}/><span className="min-w-0 truncate">{agent.name}</span></button>)}
-              {!usableAgents.length && <span className="text-[12.5px] text-zinc-400">{L("还没有可用的 Agent，先到设置里配一个。", "No available Agents yet. Configure one in Settings first.")}</span>}
+          <div className="min-w-0 px-5 pb-4 pt-5">
+            <h2 className="text-center text-display font-semibold text-zinc-900">{L("给它起个名字", "Give it a name")}</h2>
+            <div className="mt-4 flex min-w-0 items-center gap-2">
+              <input ref={nameInput} value={name} maxLength={16} disabled={phase === 'adopting'} onChange={event => setName(event.target.value)} placeholder={DEFAULT_KITTEN_NAME} aria-label={L("小猫的名字", "Companion name")} className="ui-field h-10 min-w-0 flex-1 rounded-xl border border-zinc-300 bg-white px-3 text-center text-title font-semibold text-zinc-900 outline-none placeholder:font-normal placeholder:text-zinc-400 disabled:opacity-60"/>
+              <HoverTooltip content={L("随机换一个名字", "Randomize name")} side="top">
+                <button type="button" disabled={phase === 'adopting'} onClick={() => setName(current => pickKittenName(current.trim()))} aria-label={L("随机换一个名字", "Randomize name")} className="ui-dice grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-zinc-200 text-zinc-500 hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-50"><Dices size={17}/></button>
+              </HoverTooltip>
             </div>
-            <div className="mt-4 grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3">
-              <div className="min-w-0">
-                <div className="text-[12.5px] font-medium text-zinc-600">{L("模型", "Model")} <span className="font-normal text-zinc-400">{L("可选", "Optional")}</span></div>
-                <CompactSelect size="sm" options={modelState.options} value={modelState.displayValue} placeholder={L("选择模型", "Select model")} disabledText={modelsLoading ? L("正在读取模型…", "Loading models…") : models.isError ? L("模型列表读取失败，可先不选", "Failed to load models; leave blank for default") : L("这个 Agent 没有提供模型选项", "This Agent provides no model options")} disabled={phase === 'adopting'} onChange={value => { setModel(value); setReasoningEffort(''); }}/>
+            <div className="mt-4 flex flex-col items-center gap-2.5">
+              <div className="flex w-full items-center justify-center gap-2">
+                <button type="button" disabled={phase === 'adopting'} onClick={() => setPhase(inviteDismissed ? 'idle' : 'invite')} className="h-9 rounded-full px-3.5 text-body text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-50">{L("先不了", "Not now")}</button>
+                <button type="submit" data-testid="adopt-companion-submit" disabled={phase === 'adopting' || !effectiveAgentId} className="inline-flex h-9 min-w-[7.5rem] items-center justify-center gap-1.5 rounded-full bg-accent px-5 text-body font-medium text-accent-fg transition-[background-color,transform] hover:bg-accent/90 active:scale-95 disabled:opacity-60">{phase === 'adopting' ? <><PawWalk/>{L("正在带它回家…", "Adopting…")}</> : <><PawPrint size={14}/>{L("认领", "Adopt")}</>}</button>
               </div>
-              <div className="min-w-0">
-                <div className="text-[12.5px] font-medium text-zinc-600">{L("思考深度", "Reasoning")} <span className="font-normal text-zinc-400">{L("可选", "Optional")}</span></div>
-                <CompactSelect size="sm" options={reasoningState.options} value={reasoningState.displayValue} placeholder={L("选择思考深度", "Select reasoning")} disabledText={modelsLoading ? L("正在读取…", "Loading…") : models.isError ? L("读取失败，可先不选", "Failed to load; leave blank for default") : L("这个模型没有思考深度选项", "No reasoning options for this model")} disabled={phase === 'adopting'} onChange={setReasoningEffort}/>
-              </div>
-            </div>
-            {models.data?.warning && <p className="mt-1.5 break-words text-[11px] leading-4 text-amber-600 [overflow-wrap:anywhere]">{L("这个 Agent 的配置没读出来：", "Could not read Agent config:")}{models.data.warning}  {L("如果一直这样，先检查它是否已登录。", "If this persists, verify the Agent CLI is logged in.")}</p>}
-            <div className="mt-4 flex items-center justify-between gap-2 text-[12.5px] font-medium text-zinc-600">
-              <span>{L("常驻目录", "Default Workspace")} <span className="font-normal text-zinc-400">{L("可选，主会话与侧边任务默认使用此目录", "Optional; used by the main session and side tasks by default")}</span></span>
-              {homeDirectory && cwd.trim() !== homeDirectory && (
-                <button type="button" disabled={phase === 'adopting'} onClick={() => setCwd(homeDirectory)} className="shrink-0 text-[11.5px] font-normal text-zinc-500 underline underline-offset-2 hover:text-zinc-900 disabled:opacity-50">
-                  {L("使用 ~", "Use ~")}
-                </button>
-              )}
-            </div>
-            <div className="mt-2 flex min-w-0 max-w-full items-center gap-1.5">
-              <AutoComplete
-                className="min-w-0 flex-1"
-                value={cwd}
-                disabled={phase === 'adopting'}
-                onChange={value => setCwd(value)}
-                options={workspaceOptions.map(path => ({
-                  value: path,
-                  label: (
-                    <span className="flex min-w-0 flex-col py-0.5">
-                      <span className="truncate text-[12px] font-medium text-zinc-800">{workspaceLabel(path, homeDirectory)}</span>
-                      <span className="truncate font-mono text-[11px] text-zinc-400">{path}</span>
-                    </span>
-                  )
-                }))}
-                filterOption={(input, option) =>
-                  String(option?.value ?? '').toLowerCase().includes(input.trim().toLowerCase())
-                }
-                popupMatchSelectWidth
+              <button
+                type="button"
+                data-testid="adopt-customize-toggle"
+                aria-expanded={customizeOpen}
+                onClick={() => setCustomizeOpen(open => !open)}
+                className="inline-flex items-center gap-1 text-caption text-zinc-500 transition-colors hover:text-zinc-800"
               >
-                <Input
-                  aria-label={L("常驻目录", "Default Workspace")}
-                  placeholder={defaultWorkspace ?? L("绝对路径，例如 /Users/you/project 或 D:\\code", "Absolute path, e.g., /Users/you/project or D:\\code")}
-                  spellCheck={false}
-                  className="!h-9 rounded-xl font-mono text-[12.5px]"
-                />
-              </AutoComplete>
-              {capabilities.data?.directoryPicker && (
-                <HoverTooltip content={pickDirectory.isPending ? L("选择中…", "Selecting…") : L("选择目录", "Browse")} side="top">
-                  <button type="button" disabled={phase === 'adopting' || pickDirectory.isPending} onClick={() => pickDirectory.mutate()} aria-label={L("选择目录", "Browse")} className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-zinc-200 text-zinc-500 transition-colors hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-50">{pickDirectory.isPending ? <RefreshCw size={14} className="animate-spin"/> : <FolderOpen size={14}/>}</button>
-                </HoverTooltip>
-              )}
+                <span>{L("自定义 Agent 与工作目录", "Customize Agent & workspace")}</span>
+                <ChevronDown size={13} className={`transition-transform duration-200 ${customizeOpen ? 'rotate-180' : ''}`}/>
+              </button>
             </div>
-            {cwd.trim() && <p className="mt-1.5 break-all font-mono text-[11.5px] leading-4 text-zinc-400" title={cwd.trim()}>{cwd.trim()}</p>}
-            <p className="mt-1.5 text-[11.5px] leading-4 text-zinc-400">{L("可以直接粘贴任意绝对路径，或从最近用过的目录里挑；留空就用 Agent 自己的默认目录。", "Paste any absolute path or pick a recent folder; leave blank for the Agent's default directory.")}</p>
-            <p className="mt-4 rounded-xl bg-zinc-50 px-3 py-2.5 text-[12px] leading-5 text-zinc-500">{L("它会成为你的", "It becomes your ")}<b className="font-medium text-zinc-700">{L("主会话", "Main Session")}</b>{L("：听你说要做什么，派侧边会话去干、盯进度、验收结果。派出去的每件事都是一张便签，贴在屏幕右边，随时划出来看。", ": tell it what you need, and it dispatches side sessions, tracks progress, and reviews results as sticky notes on the right.")}</p>
-            {error && <p role="alert" className="mt-3 break-words text-[12px] text-red-600 [overflow-wrap:anywhere]">{error}</p>}
-          </div>
-          <div className="mt-4 flex min-w-0 flex-wrap items-center justify-end gap-2 border-t border-zinc-100 px-4 py-3">
-            <button type="button" disabled={phase === 'adopting'} onClick={() => setPhase(inviteDismissed ? 'idle' : 'invite')} className="h-9 rounded-full px-3.5 text-[13px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-50">{L("先不了", "Not now")}</button>
-            <button type="submit" disabled={phase === 'adopting' || !effectiveAgentId} className="inline-flex h-9 min-w-[8.5rem] items-center justify-center gap-1.5 rounded-full bg-zinc-900 px-4 text-[13px] font-medium text-white transition-[background-color,transform] hover:bg-zinc-700 active:scale-95 disabled:opacity-60">{phase === 'adopting' ? <><PawWalk/>{L("正在带它回家…", "Adopting…")}</> : <><PawPrint size={14}/>{L("带它回家", "Adopt Companion")}</>}</button>
+            <Disclosure open={customizeOpen}>
+              <div className="mt-4 space-y-3 border-t border-zinc-100 pt-4 text-left">
+                <div>
+                  <div className="text-caption font-medium text-zinc-600">{L("使用的 Agent", "Agent")}</div>
+                  <div className="mt-2 flex min-w-0 max-w-full flex-wrap gap-1.5">
+                    {usableAgents.map(agent => <button key={agent.id} type="button" disabled={phase === 'adopting'} aria-pressed={agent.id === effectiveAgentId} onClick={() => { setAgentId(agent.id); setModel(''); setReasoningEffort(''); setError(undefined); }} className="ui-pill-choice"><AgentIcon agentId={agent.id} agentName={agent.name} size={13}/><span className="min-w-0 truncate">{agent.name}</span></button>)}
+                    {!usableAgents.length && <span className="text-caption text-zinc-400">{L("还没有可用的 Agent，先到设置里配一个。", "No available Agents yet. Configure one in Settings first.")}</span>}
+                  </div>
+                </div>
+                <div className="grid min-w-0 grid-cols-[minmax(0,1fr)] gap-3">
+                  <div className="min-w-0">
+                    <div className="text-caption font-medium text-zinc-600">{L("模型", "Model")}</div>
+                    <CompactSelect size="sm" options={modelState.options} value={modelState.displayValue} placeholder={L("选择模型", "Select model")} disabledText={modelsLoading ? L("正在读取模型…", "Loading models…") : models.isError ? L("模型列表读取失败，可先不选", "Failed to load models; leave blank for default") : L("这个 Agent 没有提供模型选项", "This Agent provides no model options")} disabled={phase === 'adopting'} onChange={value => { setModel(value); setReasoningEffort(''); }}/>
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-caption font-medium text-zinc-600">{L("思考深度", "Reasoning")}</div>
+                    <CompactSelect size="sm" options={reasoningState.options} value={reasoningState.displayValue} placeholder={L("选择思考深度", "Select reasoning")} disabledText={modelsLoading ? L("正在读取…", "Loading…") : models.isError ? L("读取失败，可先不选", "Failed to load; leave blank for default") : L("这个模型没有思考深度选项", "No reasoning options for this model")} disabled={phase === 'adopting'} onChange={setReasoningEffort}/>
+                  </div>
+                </div>
+                {models.data?.warning && <p className="break-words text-micro leading-4 text-warning [overflow-wrap:anywhere]">{L("这个 Agent 的配置没读出来：", "Could not read Agent config:")}{models.data.warning} {L("如果一直这样，先检查它是否已登录。", "If this persists, verify the Agent CLI is logged in.")}</p>}
+                <div>
+                  <div className="flex items-center justify-between gap-2 text-caption font-medium text-zinc-600">
+                    <span>{L("工作目录", "Default Workspace")}</span>
+                    {homeDirectory && cwd.trim() !== homeDirectory && (
+                      <button type="button" disabled={phase === 'adopting'} onClick={() => setCwd(homeDirectory)} className="shrink-0 text-micro font-normal text-zinc-500 underline underline-offset-2 hover:text-zinc-900 disabled:opacity-50">
+                        {L("使用 ~", "Use ~")}
+                      </button>
+                    )}
+                  </div>
+                  <div className="mt-1.5 flex min-w-0 max-w-full items-center gap-1.5">
+                    <AutoComplete
+                      className="min-w-0 flex-1"
+                      value={cwd}
+                      disabled={phase === 'adopting'}
+                      onChange={value => setCwd(value)}
+                      options={workspaceOptions.map(path => ({
+                        value: path,
+                        label: (
+                          <span className="flex min-w-0 flex-col py-0.5">
+                            <span className="truncate text-caption font-medium text-zinc-800">{workspaceLabel(path, homeDirectory)}</span>
+                            <span className="truncate font-mono text-micro text-zinc-400">{path}</span>
+                          </span>
+                        )
+                      }))}
+                      filterOption={(input, option) =>
+                        String(option?.value ?? '').toLowerCase().includes(input.trim().toLowerCase())
+                      }
+                      popupMatchSelectWidth
+                    >
+                      <Input
+                        aria-label={L("常驻目录", "Default Workspace")}
+                        placeholder={defaultWorkspace ?? L("绝对路径，例如 /Users/you/project 或 D:\\code", "Absolute path, e.g., /Users/you/project or D:\\code")}
+                        spellCheck={false}
+                        className="!h-9 rounded-xl font-mono text-body"
+                      />
+                    </AutoComplete>
+                    {capabilities.data?.directoryPicker && (
+                      <HoverTooltip content={pickDirectory.isPending ? L("选择中…", "Selecting…") : L("选择目录", "Browse")} side="top">
+                        <button type="button" disabled={phase === 'adopting' || pickDirectory.isPending} onClick={() => pickDirectory.mutate()} aria-label={L("选择目录", "Browse")} className="grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-zinc-200 text-zinc-500 transition-colors hover:border-zinc-300 hover:text-zinc-900 disabled:opacity-50">{pickDirectory.isPending ? <RefreshCw size={14} className="animate-spin"/> : <FolderOpen size={14}/>}</button>
+                      </HoverTooltip>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </Disclosure>
+            {error && <p role="alert" className="mt-3 break-words text-caption text-danger [overflow-wrap:anywhere]">{error}</p>}
           </div>
         </form>
       </div>}
