@@ -124,8 +124,8 @@ function RescanResultBanner({
         </ul>}
         {!hasAdded && <p className="text-[11px] text-zinc-500">
           {L(
-            "扫描依赖当前 daemon 进程的 PATH；若刚安装 CLI 并改过 shell PATH，请确认可执行文件位于标准 PATH 目录或重启 daemon 后再扫。",
-            "Scanning uses the running daemon's PATH. If you just updated shell PATH after installing a CLI, place it in a standard PATH directory or restart the daemon."
+            "扫描依赖当前服务的环境变量；若刚安装 CLI 并改过 PATH，请确认可执行文件位于标准目录或重启服务后再扫。",
+            "Scanning uses the running service's PATH. If you just updated shell PATH after installing a CLI, place it in a standard PATH directory or restart the service."
           )}
         </p>}
       </div>
@@ -584,10 +584,10 @@ export function AgentsManagePanel({
         <AgentGroup label={L("内置", "Built-in")} agents={builtins} selectedId={isNew ? null : selectedId} onSelect={selectAgentGuarded}/>
         <AgentGroup label={L("自定义", "Custom")} agents={customs} selectedId={isNew ? null : selectedId} onSelect={selectAgentGuarded}/>
         {agents.isLoading && <div className="flex items-center gap-2 px-2 py-2 text-[12px] text-zinc-400"><Spinner size={12}/>{L("读取中…", "Loading…")}</div>}
-        {agents.error && <div className="px-2 py-2 text-[12px] text-red-600">{agents.error instanceof Error ? agents.error.message : L("读取失败（会话链接无权打开 Agent 设置，请用 master 地址）", "Failed to load (session link cannot access Agent settings — use the admin console URL)")}</div>}
+        {agents.error && <div className="px-2 py-2 text-[12px] text-red-600">{agents.error instanceof Error ? agents.error.message : L("读取失败（会话链接无权打开 Agent 设置，请填写服务地址）", "Failed to load (session link cannot access Agent settings — use the service URL)")}</div>}
       </div>
       <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 py-5 sm:px-6">
-        {agents.error && <div className="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-600 md:hidden">{agents.error instanceof Error ? agents.error.message : L("读取失败（会话链接无权打开 Agent 设置，请用 master 地址）", "Failed to load (session link cannot access Agent settings — use the admin console URL)")}</div>}
+        {agents.error && <div className="mb-3 rounded-md border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-600 md:hidden">{agents.error instanceof Error ? agents.error.message : L("读取失败（会话链接无权打开 Agent 设置，请填写服务地址）", "Failed to load (session link cannot access Agent settings — use the service URL)")}</div>}
         <RescanResultBanner result={rescanResult} error={rescanError} onDismiss={() => { setRescanResult(undefined); setRescanError(undefined); }} onSelectAgent={selectAgentGuarded}/>
         {(isNew || selected) ? <div className="mx-auto max-w-3xl space-y-4">
           {isBuiltin ? (
@@ -949,7 +949,7 @@ export function AgentsManagePanel({
       </div>
     </div>}
     {isBuiltin
-      ? <ConfirmDialog open={deleteConfirm} tone={selected?.disabled ? undefined : 'danger'} title={selected?.disabled ? L("重新启用此内置 Agent？", "Re-enable this built-in Agent?") : L("停用此内置 Agent？", "Disable this built-in Agent?")} description={selected?.disabled ? L("启用后可以在新建会话时再次选择它。", "Once enabled, it will be selectable when creating new sessions.") : L("停用后新建会话将无法选择它，配置保留在数据库中；下次启动不会自动复活。", "Disabled Agents cannot be selected for new sessions; configuration stays stored.")} confirmLabel={selected?.disabled ? L("重新启用", "Re-enable") : L("停用", "Disable")} busy={toggleDisabled.isPending} error={toggleDisabled.error instanceof Error ? toggleDisabled.error.message : undefined} onCancel={() => setDeleteConfirm(false)} onConfirm={() => toggleDisabled.mutate(!selected?.disabled)}/>
+      ? <ConfirmDialog open={deleteConfirm} tone={selected?.disabled ? undefined : 'danger'} title={selected?.disabled ? L("重新启用此内置 Agent？", "Re-enable this built-in Agent?") : L("停用此内置 Agent？", "Disable this built-in Agent?")} description={selected?.disabled ? L("启用后可以在新建会话时再次选择它。", "Once enabled, it will be selectable when creating new sessions.") : L("停用后保留配置，随时可重新启用。", "Configuration is preserved and can be re-enabled anytime.")} confirmLabel={selected?.disabled ? L("重新启用", "Re-enable") : L("停用", "Disable")} busy={toggleDisabled.isPending} error={toggleDisabled.error instanceof Error ? toggleDisabled.error.message : undefined} onCancel={() => setDeleteConfirm(false)} onConfirm={() => toggleDisabled.mutate(!selected?.disabled)}/>
       : <ConfirmDialog open={deleteConfirm} tone="danger" title={L("删除此自定义 Agent？", "Delete this custom Agent?")} description={L("删除后不可恢复，已有历史会话保留但无法再启动该 Agent。", "This cannot be undone. Existing sessions remain viewable but cannot be resumed.")} confirmLabel={L("删除", "Delete")} busy={remove.isPending} error={remove.error instanceof Error ? remove.error.message : undefined} onCancel={() => setDeleteConfirm(false)} onConfirm={() => remove.mutate()}/>}
   </div>;
 }

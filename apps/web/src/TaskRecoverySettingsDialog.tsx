@@ -52,7 +52,7 @@ const MODE_OPTIONS: ReadonlyArray<{
     value: 'auto',
     get title() { return bi("自动安全断点续跑", "Automatic Safe Checkpoint Resume"); },
     get badge() { return bi("默认推荐", "Recommended"); },
-    get description() { return bi("服务重启后对满足护栏的普通会话任务错峰自动拉起断点自检续跑，并实时同步到绑定飞书群/私聊。", "Automatically resumes eligible interrupted tasks with staggered delays after restart and syncs to bound Lark chats."); }
+    get description() { return bi("重启后自动恢复中断的普通任务，并同步到已绑定的飞书会话。", "Automatically resumes interrupted tasks after a restart and syncs to bound Lark chats."); }
   },
   {
     value: 'confirm',
@@ -233,7 +233,7 @@ export function TaskRecoverySettingsDialog({
               )}
             </div>
             <p className="mt-0.5 text-[12px] leading-5 text-zinc-500">
-              {L("覆盖 Web 端、飞书群聊/私聊、普通托管群及非小猫定时任务；守护进程重启导致被动中断时按护栏安全恢复。", "Covers Web, Lark group/DM, hosted groups, and non-companion schedules when passively interrupted by daemon restarts.")}
+              {L("覆盖网页端、飞书对话与定时任务；服务重启导致任务中断时按安全规则自动恢复。", "Covers Web, Lark chats, and schedules when interrupted by a service restart.")}
             </p>
           </div>
           {!embedded && (
@@ -334,7 +334,6 @@ export function TaskRecoverySettingsDialog({
             <div className="flex items-center gap-2 border-b border-zinc-100 px-3.5 py-2.5">
               <ShieldCheck size={15} className="shrink-0 text-emerald-600 dark:text-emerald-400"/>
               <h3 className="text-[13px] font-semibold text-zinc-900">{L("安全护栏", "Safety Guardrails")}</h3>
-              <span className="ml-auto text-[11px] text-zinc-400">{L("防重启风暴 · 防重复副作用", "Anti-loop · Idempotency guard")}</span>
             </div>
 
             <div className="divide-y divide-zinc-100">
@@ -452,8 +451,8 @@ export function TaskRecoverySettingsDialog({
               <span>{L("内置硬性排除与防重复副作用机制", "Built-in Exclusions & Side-Effect Guards")}</span>
             </div>
             <ul className="mt-1.5 space-y-1 text-[11.5px] leading-5 text-zinc-600">
-              <li>{L("• 严格排除「用户手动停止」（user_stopped）与已完成任务，绝不擅自重启用户取消的工作。", "• Strictly excludes user-stopped and completed tasks — never restarts cancelled work.")}</li>
-              <li>{L("• 严格排除主小猫自身及小猫督办（assistant_tasks）接管的侧边任务，避免双重恢复冲突。", "• Excludes the companion and companion-supervised side tasks to prevent double recovery.")}</li>
+              <li>{L("• 严格排除手动停止与已完成任务，绝不擅自重启已取消的工作。", "• Strictly excludes manually stopped and completed tasks — never restarts cancelled work.")}</li>
+              <li>{L("• 严格排除主小猫自身及跟进中的子任务，避免重复恢复。", "• Excludes the companion and supervised subtasks to prevent double recovery.")}</li>
               <li>{L("• 续跑轮次自动注入断点自检 Prompt，要求先核对工作区状态，严禁重复发消息/发版/删除等外部副作用操作。", "• Injects a checkpoint verification prompt so the Agent inspects workspace state and never repeats side-effect actions.")}</li>
             </ul>
           </section>

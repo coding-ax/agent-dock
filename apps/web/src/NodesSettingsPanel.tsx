@@ -636,8 +636,8 @@ export function NodesSettingsPanel({
                       {isHubTunnelSpoke && node.status !== 'revoked' && (
                         <HoverTooltip
                           content={L(
-                            '开启后该 Spoke 可复用同一条 WSS 隧道反向查看并向本机派活；关闭后立即切断所有在途反向流',
-                            'Allow this Spoke to reuse the same WSS tunnel for reverse queries and dispatch; disabling immediately terminates reverse streams'
+                            '开启后对方也能查看并向本机派发任务；关闭后立即断开当前连接。',
+                            'Allow this remote node to view and dispatch tasks to this machine; disabling immediately disconnects active links.'
                           )}
                         >
                           <div className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-zinc-200 bg-canvas px-2 text-[11.5px] text-zinc-600">

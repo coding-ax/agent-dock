@@ -701,12 +701,12 @@ export function getLarkAvatarWakeSessionScopeOptions(
     {
       value: 'chat',
       label: bi('同群共用', 'Per Chat', locale),
-      hint: bi('该规则在同一聊天内复用同一个替身会话，不同话题共享上下文', 'Reuses one Avatar session per chat across all threads for this rule', locale)
+      hint: bi('该规则在同一聊天内复用同一个分身会话，不同话题共享上下文', 'Reuses one Avatar session per chat across all threads for this rule', locale)
     },
     {
       value: 'thread',
       label: bi('按话题独立', 'Per Thread', locale),
-      hint: bi('该规则按飞书话题独立维护替身会话，互不串线（推荐）', 'Maintains an isolated Avatar session per Lark thread (recommended)', locale)
+      hint: bi('该规则按飞书话题独立维护分身会话，互不串线（推荐）', 'Maintains an isolated Avatar session per Lark thread (recommended)', locale)
     },
     {
       value: 'message',
@@ -734,10 +734,10 @@ export function formatWakeCommandEffectiveSummary(
   const routeText = normalized.messageRoute === 'main'
     ? bi('主会话', 'Main', locale)
     : scope === 'message'
-      ? bi('独立替身 · 每条新开', 'Avatar · Per msg', locale)
+      ? bi('独立分身 · 每条新开', 'Avatar · Per msg', locale)
       : scope === 'chat'
-        ? bi('独立替身 · 同群共用', 'Avatar · Per chat', locale)
-        : bi('独立替身 · 按话题', 'Avatar · Per thread', locale);
+        ? bi('独立分身 · 同群共用', 'Avatar · Per chat', locale)
+        : bi('独立分身 · 按话题', 'Avatar · Per thread', locale);
   const forwardText = describeLarkAvatarReplyForwardMode(
     normalizeLarkAvatarReplyForwardMode(normalized.replyForwardMode),
     locale

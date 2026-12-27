@@ -265,7 +265,7 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
                       <span className="block text-[10px] leading-4 text-zinc-500">
                         {customOccupiedBy
                           ? L('同一表情只能绑定一条规则，请更换其他表情', 'Each emoji can bind to one rule only; pick another')
-                          : L('按飞书 emoji_type 原样保存，与 /reaction emoji add 一致', 'Saved as raw Lark emoji_type, matching /reaction emoji add')}
+                          : L('按飞书表情代码原样保存，与 /reaction emoji add 一致', 'Saved as raw Lark emoji code, matching /reaction emoji add')}
                       </span>
                     </span>
                     <span className="shrink-0 font-mono text-[10px] text-zinc-500">{customCandidate.code}</span>
@@ -276,8 +276,8 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
           )}
           <p className="px-2.5 pb-1 pt-1.5 text-[10px] leading-4 text-zinc-400">
             {props.helperText ?? L(
-              '可勾选多个触发表情，命中任意一个即触发；可直接输入飞书 emoji_type 代码添加自定义表情。',
-              'Select multiple trigger emojis; any match fires a turn. Type any valid Lark emoji_type code to add a custom emoji.'
+              '可勾选多个触发表情，命中任意一个即触发；可直接输入表情代码添加自定义表情。',
+              'Select multiple trigger emojis; any match fires a turn. Type a custom Lark emoji code to add one.'
             )}
           </p>
         </div>
@@ -462,7 +462,7 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
                         )}
                       </span>
                       <span className="block text-[10px] leading-4 text-zinc-500">
-                        {L('按飞书 emoji_type 原样保存', 'Saved as raw Lark emoji_type')}
+                        {L('按飞书表情代码原样保存', 'Saved as raw Lark emoji code')}
                       </span>
                     </span>
                     <span className="shrink-0 font-mono text-[10px] text-zinc-500">{customCandidate.code}</span>
@@ -473,8 +473,8 @@ export function ReactionEmojiOptionList(props: ReactionEmojiOptionListProps) {
           )}
           <p className="px-2.5 pb-1 pt-1.5 text-[10px] leading-4 text-zinc-400">
             {L(
-              '支持从常用飞书表情选择，或直接输入任意合法飞书 emoji_type 代码。',
-              'Pick a preset Lark emoji or type any valid Lark emoji_type code.'
+              '支持从常用飞书表情选择，或直接输入自定义表情代码。',
+              'Pick a preset Lark emoji or type a custom emoji code.'
             )}
           </p>
         </div>

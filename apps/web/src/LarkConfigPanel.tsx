@@ -1708,7 +1708,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                       className="space-y-2.5 rounded-xl border border-blue-200/80 bg-blue-50/45 px-3.5 py-3"
                     >
                       <div className="flex flex-wrap items-center justify-between gap-2 text-[12px] text-blue-900">
-                        <span className="font-medium">{L("无密钥 RFC 7523（Client Assertion / JWT）必填凭据", "Keyless RFC 7523 (Client Assertion / JWT) Required Credential")}</span>
+                        <span className="font-medium">{L("密钥证书鉴权（JWT）必填凭据", "Key Certificate Auth (JWT) Required Credential")}</span>
                         <button
                           type="button"
                           onClick={() => setAuthDomainOpen(true)}
@@ -1807,7 +1807,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                 onOpenChange={setDisplayOpen}
                 customizedCount={displayCustomizedCount}
                 summaryChips={[
-                  quietReply ? L('静默终稿', 'Quiet Reply') : L('Trace 过程卡', 'Trace Cards'),
+                  quietReply ? L('仅发最终结果', 'Final Result Only') : L('实时进度卡', 'Live Progress Cards'),
                   ackReactionEnabled
                     ? L(`确认表情 ${ackReactionEmoji}`, `Ack ${ackReactionEmoji}`)
                     : L('确认表情关', 'Ack Off'),
@@ -1818,7 +1818,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                 <div className="space-y-3.5">
                   <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white" data-settings-field="lark-trace-display">
                     <div data-settings-field="lark-quiet-reply" className="scroll-mt-4">
-                    <SettingRow inline title={L("静默回复（不显示 trace 卡片）", "Quiet Reply (hide trace cards)")} description={L("不发送 trace 卡片，任务结束时由服务自动把最终回复以文本发送到会话；Agent 会被提示如何在本模式下 @ 他人。", "Skips live trace cards and sends only the final plain reply when done.")}>
+                    <SettingRow inline title={L("仅发最终结果（不显示实时进度卡）", "Final Result Only (hide progress cards)")} description={L("不发送实时进度卡，任务结束时直接将最终回复以纯文本发送到会话。", "Skips live progress cards and sends only the final plain reply when done.")}>
                       <Switch className="shrink-0" size="small" checked={quietReply} onChange={() => setQuietReply(value => !value)}/>
                     </SettingRow>
                     </div>
@@ -1845,7 +1845,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                       {ackReactionEnabled && (
                         <SettingRow
                           title={L("收到消息确认表情", "Arrival Ack Emoji")}
-                          description={L("选择收到消息时固定贴的飞书表情；支持搜索常用表情或输入自定义飞书 emoji_type 代码。", "Pick the fixed Lark emoji added on arrival; search presets or enter any valid Lark emoji_type code.")}
+                          description={L("选择收到消息时固定贴的飞书表情；支持搜索常用表情或输入自定义表情代码。", "Pick the fixed Lark emoji added on arrival; search presets or enter a custom emoji code.")}
                         >
                           <div className="w-full sm:w-[280px]" data-testid="lark-ack-reaction-emoji-field">
                             <ReactionEmojiPicker
@@ -1989,13 +1989,13 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                       </div>
                       {showQueuedCard && <>
                         <SettingRow
-                          title={L("排队卡片「引导」行为", "Queued Card \"Steer\" Behavior")}
+                          title={L("运行中插话策略", "Mid-Turn Guidance Behavior")}
                           description={queuedSteerMode === 'mid-turn'
-                            ? L("优先通过 ACP 轮中引导直接向当前执行轮次注入新指引，不打断运行中的任务。", "Injects queued guidance into the active turn via ACP without interrupting it.")
-                            : L("点击「引导」时直接打断当前执行轮次，并立刻将排队消息置顶作为新一轮执行。", "Interrupts the active turn and immediately promotes the queued message.")}
+                            ? L("优先在当前运行中直接补充新指引，不打断正在执行的任务。", "Injects new guidance into the active turn without interrupting it.")
+                            : L("点击「引导」时直接打断当前任务，立刻处理新消息。", "Interrupts the active turn and immediately handles the new message.")}
                         >
                           <RowSegmented
-                            ariaLabel={L("排队卡片「引导」行为", "Queued Card \"Steer\" Behavior")}
+                            ariaLabel={L("运行中插话策略", "Mid-Turn Guidance Behavior")}
                             value={queuedSteerMode}
                             onChange={value => {
                               const next = value === 'mid-turn' ? 'mid-turn' : 'interrupt';
@@ -2033,13 +2033,13 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
               <SettingsDisclosureSection
                 groupId="lark-auth-domain-advanced"
                 icon={KeyRound}
-                title={L('JWT 无密钥鉴权与私有化域名（高级）', 'JWT Keyless Auth & Custom Domains')}
-                description={L('切换 RFC 7523 Client Assertion（PEM 私钥 / Exec 命令插件）或设置 Lark 国际版 / 私有部署域名。', 'Configure RFC 7523 Client Assertion (PEM / Exec) or custom Lark Global / private domains.')}
+                title={L('密钥证书鉴权（JWT）与私有化域名（高级）', 'Key Certificate Auth (JWT) & Custom Domains')}
+                description={L('切换密钥证书鉴权（PEM 私钥 / 命令插件）或设置 Lark 国际版 / 私有部署域名。', 'Configure Key Certificate Auth (PEM / Exec) or custom Lark Global / private domains.')}
                 open={authDomainOpen}
                 onOpenChange={setAuthDomainOpen}
                 customizedCount={authDomainCustomizedCount}
                 summaryChips={[
-                  authForm.authMode === 'client_assertion' ? 'Client Assertion (JWT)' : 'App Secret',
+                  authForm.authMode === 'client_assertion' ? L('密钥证书（JWT）', 'Key Cert (JWT)') : 'App Secret',
                   authForm.domain.trim() ? authForm.domain.trim() : L('默认官方域名', 'Default Domain')
                 ]}
               >
@@ -2048,7 +2048,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                     <SettingRow
                       title={L("鉴权方式", "Authentication Mode")}
                       description={authForm.authMode === 'client_assertion'
-                        ? L("无密钥 RFC 7523（private_key_jwt）：通过短期签名断言换取令牌，无需静态 App Secret。", "Keyless RFC 7523 (private_key_jwt): exchanges short-lived signed assertions without a static App Secret.")
+                        ? L("密钥证书鉴权（JWT）：通过短期签名凭证换取令牌，无需静态 App Secret。", "Key Certificate Auth (JWT): exchanges short-lived signed tokens without a static App Secret.")
                         : L("使用飞书应用静态 App Secret 鉴权（默认，兼容全部自建应用）。", "Authenticate with a static Lark App Secret (default).")}
                     >
                       <RowSegmented
@@ -2107,7 +2107,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                                   autoComplete="off"
                                   className="mt-1.5 font-mono text-[16px] sm:text-[12px]"
                                 />
-                                <p className="mt-1 text-[12px] leading-4 text-zinc-400">{L("绝对路径（位于 AgentDock 宿主机）；不落库，建议权限设为 chmod 600，轮换文件即自动生效。", "Absolute path on the AgentDock host; never stored in SQLite. Recommend chmod 600.")}</p>
+                                <p className="mt-1 text-[12px] leading-4 text-zinc-400">{L("绝对路径（位于本机）；不落库，建议权限设为 chmod 600，轮换文件即自动生效。", "Absolute path on this machine; stored on disk only. Recommend chmod 600.")}</p>
                               </label>
                             ) : (
                               <label className="block">
@@ -2291,14 +2291,14 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                 </div>
 
                 <div className="border-t border-zinc-100 px-3.5 py-3 sm:px-4" data-settings-field="lark-workspace" data-validation-field="lark-workspace">
-                  <span className="text-[12px] font-medium text-zinc-700">{L("默认工作区（工作目录）", "Default Workspace")} <span className="font-normal text-zinc-400">{L("可选 · 配置硬门禁 Hook 时必填", "Optional · required for Hard Gate Hook")}</span></span>
+                  <span className="text-[12px] font-medium text-zinc-700">{L("默认工作区（工作目录）", "Default Workspace")} <span className="font-normal text-zinc-400">{L("可选 · 配置审批拦截规则时必填", "Optional · required for Approval Guard")}</span></span>
                   <div className="flex items-start gap-2">
                     <div className="min-w-0 flex-1">
                       <SuggestedValueInput value={workspace} onChange={setWorkspace} label={L("默认工作区", "Default Workspace")} placeholder={defaultWorkspace ? L(`留空则使用 ${defaultWorkspace}`, `Blank uses ${defaultWorkspace}`) : L("输入宿主机绝对路径", "Enter host absolute path")} suggestion={defaultWorkspace} suggestionLabel={L("填入当前 Agent 工作目录", "Fill Agent workspace")}/>
                     </div>
                     <button type="button" disabled={!capabilities.data?.directoryPicker || pickWorkspace.isPending} onClick={() => pickWorkspace.mutate()} className="mt-1.5 flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-3 text-[12.5px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-40 sm:h-10 sm:rounded-lg sm:text-[12px]"><FolderOpen size={14} className="sm:h-[13px] sm:w-[13px]"/>{capabilities.data?.directoryPicker ? L("选择", "Browse") : L("仅支持 Mac", "macOS only")}</button>
                   </div>
-                  <p className="mt-1 text-[12px] leading-4 text-zinc-400">{L("指定该机器人新建飞书会话时 Agent 执行的宿主机目录；留空时使用所选 Agent 的工作目录，安装下方本地硬门禁 Hook 需先填写明确路径。", "Host directory where the selected Agent executes new Lark sessions; uses the Agent workspace when empty, and is required before installing the local Hard Gate Hook below.")}</p>
+                  <p className="mt-1 text-[12px] leading-4 text-zinc-400">{L("指定该机器人新建飞书会话时使用的工作目录；留空时使用所选 Agent 的默认目录，开启审批拦截规则时需填写明确路径。", "Directory where the selected Agent runs new Lark sessions; uses the Agent workspace when empty, and is required before enabling Approval Guard below.")}</p>
                 </div>
 
                 <div className="border-t border-zinc-100" data-settings-field="lark-session-route">
@@ -2504,7 +2504,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                 groupId="lark-workspace-projects-advanced"
                 icon={FolderOpen}
                 title={L('自动建项目与群项目绑定', 'Project Root & Chat Bindings')}
-                description={L('配置 /project new 受控根目录、项目绑定管理员 open_id 以及查看/解绑当前群项目映射。', 'Configure /project new root directory, project binding owner open_id, and manage bound Lark chats.')}
+                description={L('配置 /project new 受控根目录、项目绑定管理员用户 ID 以及查看/解绑当前群项目映射。', 'Configure /project new root directory, project binding owner User ID, and manage bound Lark chats.')}
                 open={projectBindingsOpen}
                 onOpenChange={setProjectBindingsOpen}
                 customizedCount={projectBindingsCustomizedCount}
@@ -2528,7 +2528,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                   </div>
 
                   <div data-settings-field="lark-project-owner-open-id">
-                    <span className="text-[12px] font-medium text-zinc-700">{L("项目绑定管理员 open_id", "Project Binding Owner open_id")} <span className="font-normal text-zinc-400">{L("可选（留空自动识别飞书应用创建者）", "Optional (auto-detects app owner if blank)")}</span></span>
+                    <span className="text-[12px] font-medium text-zinc-700">{L("项目绑定管理员用户 ID", "Project Binding Owner User ID")} <span className="font-normal text-zinc-400">{L("可选（留空自动识别飞书应用创建者）", "Optional (auto-detects app owner if blank)")}</span></span>
                     <Input
                       size="large"
                       value={projectOwnerOpenId}
@@ -2536,7 +2536,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                       placeholder={L("留空自动获取应用创建者；如需指定请填 ou_xxxx", "Auto-detect app owner, or enter ou_xxxx")}
                       className="mt-1.5 font-mono text-[16px] sm:text-[12px]"
                     />
-                    <p className="mt-1 text-[12px] leading-4 text-zinc-400">{L("仅本人（应用创建者或此处指定的 open_id）可执行 /project bind、/project new、/project unbind 及卡片绑定/解绑按钮；查看与刷新总结按白名单放行。", "Only the app owner (or specified open_id) can bind, switch, create, or unbind projects; summary view/refresh follows the allowlist.")}</p>
+                    <p className="mt-1 text-[12px] leading-4 text-zinc-400">{L("仅本人（应用创建者或此处指定的用户 ID）可执行 /project bind、/project new、/project unbind 及卡片绑定/解绑按钮；查看与刷新总结按白名单放行。", "Only the app owner (or specified User ID) can bind, switch, create, or unbind projects; summary view/refresh follows the allowlist.")}</p>
                   </div>
 
                   {current?.appId && (botProjectBindings.data?.bindings?.length ?? 0) > 0 && (
@@ -2614,7 +2614,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                 fieldId="lark-superagent-settings"
                 icon={Zap}
                 title={L('SuperAgent 编排模式与输出可见性', 'SuperAgent Orchestration & Output Visibility')}
-                description={L('配置该机器人会话是否默认启用 SuperAgent 拆活编排，以及编排者 agent_text 回复与派生子会话过程如何回推到飞书（群内也可随时发送 /superagent on|off|once 临时切换）。', 'Configure default SuperAgent task delegation for this bot, how orchestrator agent_text replies push back asynchronously, and whether derived side-session progress is sent to Lark (/superagent on|off|once also works in chat).')}
+                description={L('配置该机器人会话是否默认启用 SuperAgent 任务拆解，以及回复与子任务进度如何同步到飞书（群内也可发 /superagent on|off|once 切换）。', 'Configure default SuperAgent task delegation for this bot, how replies sync asynchronously, and whether subtask progress is sent to Lark (/superagent on|off|once also works in chat).')}
                 open={superagentOpen}
                 onOpenChange={setSuperagentOpen}
                 customizedCount={superagentCustomizedCount}
@@ -2655,28 +2655,18 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                   </SettingRow>
                   <SettingRow
                     title={L("编排者输出形式", "Orchestrator Delivery Format")}
-                    description={superagent.deliveryFormat === 'agent_text'
-                      ? L("将编排者每轮回复以纯文本 agent_text 推送到飞书（含派活说明与督办整理结论），避免冗余卡片。", "Sends orchestrator replies as clean agent_text messages (dispatch acks & async conclusions) without card chrome.")
-                      : superagent.deliveryFormat === 'card'
-                        ? L("强制以飞书卡片展示编排者进度与结论。", "Always render orchestrator updates and conclusions as Lark cards.")
-                        : quietReply
-                          ? L("沿用第 1 步回复风格：当前为「静默文本」，直接发送纯文本结论。", "Matches Step 1 reply style: currently Quiet Text.")
-                          : L("沿用第 1 步回复风格：当前为「Trace 卡片」，以卡片展示进度与结论。", "Matches Step 1 reply style: currently Trace Cards.")}
+                    description={(superagent.deliveryFormat === 'inherit' ? (quietReply ? 'agent_text' : 'card') : superagent.deliveryFormat) === 'agent_text'
+                      ? L("将编排者每轮回复以纯文本推送到飞书，简洁不刷屏。", "Sends orchestrator replies as clean plain text without card chrome.")
+                      : L("以实时进度卡展示编排者进度与结论。", "Renders orchestrator updates and conclusions as live progress cards.")}
                   >
                     <div data-testid="lark-superagent-delivery-format" className="w-full min-[520px]:w-auto">
                       <RowSegmented
                         ariaLabel={L("编排者输出形式", "Orchestrator Delivery Format")}
-                        value={superagent.deliveryFormat}
-                        onChange={value => setSuperagent(prev => ({ ...prev, deliveryFormat: value === 'agent_text' || value === 'card' ? value : 'inherit' }))}
+                        value={superagent.deliveryFormat === 'inherit' ? (quietReply ? 'agent_text' : 'card') : superagent.deliveryFormat}
+                        onChange={value => setSuperagent(prev => ({ ...prev, deliveryFormat: value === 'agent_text' ? 'agent_text' : 'card' }))}
                         options={[
-                          {
-                            value: 'inherit',
-                            label: quietReply
-                              ? L("沿用（静默文本）", "Match (Quiet)")
-                              : L("沿用（Trace 卡）", "Match (Card)")
-                          },
-                          { value: 'agent_text', label: L("纯文本", "agent_text") },
-                          { value: 'card', label: L("卡片", "Card") }
+                          { value: 'agent_text', label: L("纯文本", "Plain Text") },
+                          { value: 'card', label: L("实时进度卡", "Progress Card") }
                         ]}
                       />
                     </div>
@@ -2684,8 +2674,8 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                   <SettingRow
                     title={L("编排者回复同步", "Orchestrator Reply Sync")}
                     description={superagent.orchestratorReplyMode === 'final_only'
-                      ? L("跳过中间派活确认，待本批派生子任务全部收敛验收后，仅回推编排者整理出的最终结论。", "Skips intermediate dispatch acks and pushes only the final summarized conclusion once all tasks settle.")
-                      : L("同步编排者全部 agent_text 回复（包括接单派活确认、阶段汇总与最终验收结论）。", "Sends all orchestrator agent_text replies (dispatch acks, progress summaries, and final conclusions).")}
+                      ? L("跳过中间确认，待子任务全部验收后仅发送最终结论。", "Skips intermediate updates and sends only the final conclusion once all tasks settle.")
+                      : L("同步编排者全部纯文本回复（包括派活确认、阶段汇总与最终结论）。", "Sends all orchestrator plain-text replies (dispatch acks, progress summaries, and final conclusions).")}
                   >
                     <div data-testid="lark-superagent-reply-mode" className="w-full min-[520px]:w-auto">
                       <RowSegmented
@@ -2806,19 +2796,19 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
               <SettingsDisclosureSection
                 groupId="lark-gate-advanced"
                 icon={Shield}
-                title={L('精细门禁、高危白名单与 Hook 配置', 'Fine-Grained Gates, High-Risk Regex & Hooks')}
-                description={L('管理高危操作豁免名单、拦截正则表达式与原生工具调用 Hook 硬门禁。', 'Configure high-risk allowlist, command regex patterns, and native Hook Hard Gate.')}
+                title={L('高危白名单与审批拦截规则', 'High-Risk Allowlist & Approval Guard')}
+                description={L('管理高危操作豁免名单、拦截正则表达式与审批拦截规则。', 'Configure high-risk allowlist, command regex patterns, and approval guard rules.')}
                 open={gateAdvOpen}
                 onOpenChange={setGateAdvOpen}
                 customizedCount={gateAdvCustomizedCount}
                 summaryChips={[
-                  gateEnabled ? (hardGateEnabled ? L('硬门禁已开启', 'Hard Gate On') : L('软门禁已开启', 'Soft Gate On')) : L('门禁未启用', 'Gate Off'),
+                  gateEnabled ? (hardGateEnabled ? L('强拦截已开启', 'Strict Guard On') : L('提示拦截已开启', 'Soft Guard On')) : L('未启用', 'Off'),
                   highRiskPattern.trim() ? L('已配高危正则', 'Regex configured') : L('默认高危规则', 'Default regex')
                 ]}
               >
                 {!gateEnabled ? (
                   <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-zinc-200 bg-zinc-50/60 px-3.5 py-3 text-[12px] text-zinc-600">
-                    <span>{L('当前未开启高危操作安全门禁；开启后可自定义高危豁免白名单、拦截正则与本地 Hook 硬门禁。', 'High-Risk Safety Gate is currently off. Enable it to configure allowlists, regex rules, and Hard Gate Hooks.')}</span>
+                    <span>{L('当前未开启高危操作保护；开启后可自定义豁免名单、拦截正则与审批拦截规则。', 'High-Risk Protection is currently off. Enable it to configure allowlists, regex rules, and approval guards.')}</span>
                     <button
                       type="button"
                       onClick={() => setGateEnabled(true)}
@@ -2884,12 +2874,12 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                       <SettingRow inline title={L("软门禁", "Soft Gate")} description={L("门禁启用后固定开启，隐式注入禁止绕过的安全 Prompt。", "Always active when gating is enabled; injects strict safety rules.")}>
                         <Switch className="shrink-0" size="small" checked disabled/>
                       </SettingRow>
-                      <SettingRow inline className={!hookStatus.data?.installed && !hardGateEnabled ? 'opacity-60' : ''} title={L("硬门禁", "Hard Gate")} description={hookStatus.data?.installed ? L("Hook 已配置，可以开启硬门禁。", "Hook configured — Hard Gate is ready to enable.") : agentSelectionSaved ? hookStatus.data?.reason ?? L("请先检测并配置 Hook。", "Detect and configure Hook first.") : L("点击下方按钮会先保存当前默认 Agent，再检测并配置 Hook。", "Saves the default Agent first, then detects and installs the Hook.")}>
+                      <SettingRow inline className={!hookStatus.data?.installed && !hardGateEnabled ? 'opacity-60' : ''} title={L("审批拦截规则", "Approval Guard")} description={hookStatus.data?.installed ? L("审批拦截规则已就绪，可直接开启。", "Approval Guard is ready to enable.") : agentSelectionSaved ? hookStatus.data?.reason ?? L("请先检测并配置拦截规则。", "Detect and configure the guard first.") : L("点击下方按钮会先保存当前默认 Agent，再检测并配置拦截规则。", "Saves the default Agent first, then detects and configures the guard.")}>
                         <Switch className="shrink-0" size="small" checked={hardGateEnabled} disabled={!hardGateCanToggle} onChange={() => setHardGateEnabled(value => !value)}/>
                       </SettingRow>
                     </div>
 
-                    {hardGateHookMissing && <div className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-[12px] leading-5 text-amber-800">{L("已保存的硬门禁 Hook 当前未检测到。其他设置仍可保存；如需恢复硬门禁，请先关闭上方开关，再重新检测并配置 Hook。", "Saved Hard Gate hook was not detected. Toggle off above and re-run detection to restore it.")}</div>}
+                    {hardGateHookMissing && <div className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-[12px] leading-5 text-amber-800">{L("已保存的审批拦截规则当前未检测到。其他设置仍可保存；如需恢复，请先关闭上方开关再重新配置。", "Saved Approval Guard was not detected. Toggle off above and re-run detection to restore it.")}</div>}
 
                     <HoverTooltip content={hookDisabledReason}>
                       <span className="block w-full">

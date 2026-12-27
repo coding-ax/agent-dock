@@ -375,9 +375,9 @@ function InviteBody({
       <h3 className="text-[12px] font-semibold text-zinc-500">{L("交接会做什么", "What happens during handover")}</h3>
       <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[12.5px] text-zinc-600">
         <li>{L("交接会保留并提炼之前的信息：任务、便签、文件引用、要点与对话摘要都会进入交接包，下一代无缝接续。", "Handover preserves and distills prior context: active tasks, sticky notes, file references, key points, and conversation summaries enter the handover package for seamless continuation.")}</li>
-        <li>{L("旧主会话归档成只读：对话、事件、便签、草稿、watch、文件索引一条不删。", "The previous main session is archived as read-only — all chats, events, notes, drafts, watches, and file indexes stay intact.")}</li>
-        <li>{L("新猫默认继承 Agent / 模型 / 思考深度 / 工作目录，也可以在「接班配置」里换；交接说明是系统轮次，不冒充你说话。", "The successor inherits Agent, model, reasoning, and workspace by default (customizable below); the handover brief runs as a system turn.")}</li>
-        <li>{L("没做完的事项、watch、待确认草稿与飞书托管群绑定自动转给新猫；已完成的便签折叠进归档区，随时能取出。", "Active tasks, watches, pending drafts, and hosted Lark group bindings transfer automatically to the successor; completed notes fold into the archive shelf.")}</li>
+        <li>{L("旧主会话归档成只读：对话、事件、子任务、草稿、持续关注与文件索引一条不删。", "The previous main session is archived as read-only — all chats, events, tasks, drafts, watches, and file indexes stay intact.")}</li>
+        <li>{L("新猫默认继承 Agent / 模型 / 思考深度 / 工作目录，也可以在「接班配置」里换；交接说明由自动整理生成，不冒充你说话。", "The successor inherits Agent, model, reasoning, and workspace by default (customizable below); the handover brief is generated automatically.")}</li>
+        <li>{L("没做完的事项、持续关注、待确认草稿与飞书托管群绑定自动转给新猫；已完成的记录折叠进归档区，随时能取出。", "Active items, watches, pending drafts, and hosted Lark group bindings transfer automatically to the successor; completed items fold into the archive shelf.")}</li>
         <li>{L("任何一步失败都会自动回滚，旧主会话不会丢。", "Any failure rolls back automatically with zero data loss.")}</li>
       </ul>
     </section>
@@ -455,7 +455,7 @@ function ProgressBody({ handoff, phase }: { handoff: HandoffView; phase: Ceremon
     </ol>
     {phase === 'rolled_back' && <div className="flex items-start gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-[12px] leading-5 text-amber-800">
       <RotateCcw size={14} className="mt-0.5 shrink-0"/>
-      <span>{handoff.error ? `${handoff.error}。` : L("交接没成功，已经回滚，主会话还是原来那只。", "Handover failed and rolled back; your original companion remains active.")}{L("便签、草稿和 watch 都回到了原处。", "All notes, drafts, and watches were restored.")}</span>
+      <span>{handoff.error ? `${handoff.error}。` : L("交接没成功，已经回滚，主会话还是原来那只。", "Handover failed and rolled back; your original companion remains active.")}{L("事项、草稿和持续关注都回到了原处。", "All items, drafts, and watches were restored.")}</span>
     </div>}
     {handoff.transfers.length > 0 && <section>
       <h3 className="text-[12px] font-semibold text-zinc-500">{L("便签交接 · 转交", "Notes transferred: ")} {summary.transferred}{summary.needsConfirmation ? L(` · 待你确认 ${summary.needsConfirmation}`, ` · ${summary.needsConfirmation} need confirmation`) : ''}{summary.failed ? L(` · 失败 ${summary.failed}`, ` · ${summary.failed} failed`) : ''}{summary.reverted ? L(` · 已回滚 ${summary.reverted}`, ` · ${summary.reverted} reverted`) : ''}</h3>
@@ -467,9 +467,8 @@ function ProgressBody({ handoff, phase }: { handoff: HandoffView; phase: Ceremon
       </ul>
     </section>}
     {phase === 'done' && <p className="text-[12px] leading-5 text-zinc-500">
-      
-      {L("第", "Gen ")} {handoff.fromCat?.generation ?? '?'}  {L("代", "")}{handoff.fromCat?.name ?? ''}{L("退休时是", "retired as ")}{stageCatLabel[handoff.fromCat?.lifeStage ?? 'elder']}{L("，旧会话", "; previous session ")} <code className="rounded bg-zinc-100 px-1 font-mono text-[11px]">{handoff.fromSessionId}</code>  {L("已归档只读。", "is archived read-only.")}
-      {handoff.package?.closedNotes.archived ? L(` 已完成的 ${handoff.package.closedNotes.archived} 张便签折叠进了归档区。`, ` ${handoff.package.closedNotes.archived} completed note(s) folded into archive.`) : ''}
+      {L(`第 ${handoff.fromCat?.generation ?? '?'} 代${handoff.fromCat?.name ?? ''}退休时是${stageCatLabel[handoff.fromCat?.lifeStage ?? 'elder']}，旧对话已归档为只读。`, `Gen ${handoff.fromCat?.generation ?? '?'} ${handoff.fromCat?.name ?? ''} retired as ${stageCatLabel[handoff.fromCat?.lifeStage ?? 'elder']}; previous conversation is archived read-only.`)}
+      {handoff.package?.closedNotes.archived ? L(` 已完成的 ${handoff.package.closedNotes.archived} 项记录折叠进了归档区。`, ` ${handoff.package.closedNotes.archived} completed item(s) folded into archive.`) : ''}
       {handoff.error ? ` ${handoff.error}` : ''}
     </p>}
   </div>;

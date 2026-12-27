@@ -461,18 +461,18 @@ export function LlmEndpointPanel({ flat = false }: { flat?: boolean } = {}) {
               <p className={missingInitialKey && (draft.baseUrl.trim() || draft.model.trim()) ? 'mt-1 text-[11.5px] leading-4 text-amber-700' : hintClass}>
                 {missingInitialKey && (draft.baseUrl.trim() || draft.model.trim())
                   ? L('首次配置必须填写 API Key 才能保存。', 'API Key is required for initial configuration.')
-                  : L('仅存于本机数据库，绝不下发浏览器。', 'Stored locally in SQLite and never exposed to the browser.')}
+                  : L('仅保存在本机，绝不暴露给浏览器。', 'Stored locally on this machine and never exposed to the browser.')}
               </p>
             )}
           </div>
         </div>
       </div>
 
-      {/* 折叠高级区：协议格式与鉴权头 */}
+      {/* 折叠高级区：接口格式与鉴权方式 */}
       <SettingsDisclosureSection
         groupId="llm-format-advanced"
-        title={L('协议格式与鉴权头（高级）', 'Protocol Format & Auth Header')}
-        description={L('按目标接口切换 OpenAI / Anthropic 线协议与鉴权头方式。', 'Switch wire format (OpenAI / Anthropic) and custom auth header.')}
+        title={L('接口格式与鉴权方式（高级）', 'API Format & Auth Header')}
+        description={L('按目标接口切换 OpenAI / Anthropic 接口格式与鉴权方式。', 'Switch API format (OpenAI / Anthropic) and custom auth header.')}
         customizedCount={formatCustomizedCount}
         summaryChips={[
           activeFormat?.label ?? draft.format,
@@ -481,7 +481,7 @@ export function LlmEndpointPanel({ flat = false }: { flat?: boolean } = {}) {
       >
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div data-settings-field="llm-format">
-            <span className={labelClass}>{L('接口协议格式', 'Wire Format')}</span>
+            <span className={labelClass}>{L('接口格式', 'API Format')}</span>
             <CompactSelect
               popupWidth={360}
               options={formats.map(option => ({ value: option.value, label: option.label, meta: option.value }))}

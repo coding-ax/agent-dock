@@ -566,7 +566,7 @@ describe('Execution Engine timeline & degradation UI', () => {
         })
       )
     );
-    expect(html).toContain('Herdr PTY mode records turn duration only');
+    expect(html).toContain('Direct Terminal mode records turn duration only');
     expect(CJK_RE.test(html)).toBe(false);
   });
 
@@ -764,7 +764,7 @@ describe('Execution Engine timeline & degradation UI', () => {
       isInstalling: true,
       liveInstallState: { phase: 'verifying', inProgress: true, progress: 92, targetVersion: '0.9.5' }
     });
-    expect(bannerInstallingEn).toContain('Verifying SHA-256');
+    expect(bannerInstallingEn).toContain('Verifying package');
     expect(bannerInstallingEn).toContain('92%');
     expect(CJK_RE.test(bannerInstallingEn)).toBe(false);
 

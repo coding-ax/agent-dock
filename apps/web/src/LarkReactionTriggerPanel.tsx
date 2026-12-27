@@ -817,22 +817,17 @@ export function LarkReactionTriggerPanel({
                     'Whichever bot receives the reaction evaluates and dispatches with its own rules; editing this bot does not affect other bots.'
                   )}
                   badge={
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <SettingsStatusPill tone="neutral" size="xs">
-                        {L('机器人独立规则', 'Per-Bot Rule')}
-                      </SettingsStatusPill>
-                      <SettingsStatusPill
-                        tone={enabled ? (activeBotOffline ? 'warn' : 'ok') : 'neutral'}
-                        dot
-                        size="xs"
-                      >
-                        {enabled
-                          ? activeBotOffline
-                            ? L('链路待恢复', 'Link Needs Fix')
-                            : L('已开启', 'Enabled')
-                          : L('未开启', 'Off')}
-                      </SettingsStatusPill>
-                    </div>
+                    <SettingsStatusPill
+                      tone={enabled ? (activeBotOffline ? 'warn' : 'ok') : 'neutral'}
+                      dot
+                      size="xs"
+                    >
+                      {enabled
+                        ? activeBotOffline
+                          ? L('链路待恢复', 'Link Needs Fix')
+                          : L('已开启', 'Enabled')
+                        : L('未开启', 'Off')}
+                    </SettingsStatusPill>
                   }
                 />
 
@@ -853,8 +848,8 @@ export function LarkReactionTriggerPanel({
                           larkConfig?.listeningDisabled
                             ? formatLarkListeningDisabledCopy(larkConfig.listeningDisabledSource, locale).reactionTriggerBannerDescription
                             : L(
-                                '请先恢复本机器人的 WS 长连接与「表情回应」开关，否则入站表情事件无法到达。',
-                                'Restore this bot\'s WebSocket listener and Emoji Reactions switch so inbound reaction events can arrive.'
+                                '请先开启此机器人的连接与表情监听，否则无法收到表情触发。',
+                                'Enable this bot\'s connection and emoji listening first to receive emoji triggers.'
                               )
                         }
                         actionLabel={
@@ -904,8 +899,8 @@ export function LarkReactionTriggerPanel({
                         </p>
                         <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
                           {L(
-                            '开启后，对本机器人所在群聊/私聊的任意消息贴指定表情即可自动派发任务（与机器人第 1 步「表情回应与交互确认」互不干扰）。',
-                            'When on, reacting to any message in this bot\'s chats dispatches a turn (independent from Step 1 Emoji Reactions & Confirmation).'
+                            '开启后，对本机器人所在群聊/私聊的任意消息贴指定表情即可自动派发任务（不影响机器人的消息已读表情）。',
+                            'When on, reacting to any message in this bot\'s chats dispatches a turn (does not affect the bot\'s read-receipt emoji).'
                           )}
                         </p>
                       </div>
@@ -1340,11 +1335,7 @@ export function LarkReactionTriggerPanel({
               <SettingsDisclosureSection
                 groupId="reaction-trigger-advanced"
                 icon={SlidersHorizontal}
-                title={L('高级规则：回发方式、多机器人定向与会话复用', 'Advanced: Reply Placement, Multi-Bot Direction & Scope')}
-                description={L(
-                  '配置引用/话题回复方式、独立会话复用粒度、目标消息范围、多机器人隐式定向与仲裁及忽略机器人表情。',
-                  'Configure reply placement, independent session reuse scope, target scope, multi-bot direction/arbitration, and bot-reaction filtering.'
-                )}
+                title={L('高级规则', 'Advanced Rules')}
                 open={advOpen}
                 onOpenChange={setAdvOpen}
                 customizedCount={advCustomized}

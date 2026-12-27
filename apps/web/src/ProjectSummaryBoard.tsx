@@ -28,7 +28,7 @@ import { api, type Agent, type Session } from './api';
 import { AgentIcon } from './AgentIcon';
 import { CustomSelect } from './CustomSelect';
 import { buildConcreteModelSelectState, buildConcreteReasoningEffortState } from './ModelSelect';
-import { useBi, useLocale } from './i18n';
+import { formatLocalizedRelativeTime, useBi, useLocale } from './i18n';
 import { agentModelsQueryKey } from './model-cache';
 import { isRemoteNodeId, LOCAL_NODE_ID, matchesProjectNode, registerSessionNode } from './nodes/node-routing';
 import { InlineFieldError, RequiredMark } from './settings/SettingsPrimitives';
@@ -48,17 +48,21 @@ function formatCost(usd: number): string {
 
 function relativeShortTime(iso?: string | null, locale: Locale = 'zh-CN'): string {
   if (!iso) return '';
-  const diffSec = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 1000));
-  if (locale === 'en-US') {
-    if (diffSec < 60) return 'just now';
-    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
-    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
-    return `${Math.floor(diffSec / 86400)}d ago`;
+  return formatLocalizedRelativeTime(iso, Date.now(), locale);
+}
+
+function localizedWorkStatus(status: string, locale: Locale): string {
+  const zh = locale !== 'en-US';
+  switch (status) {
+    case 'running': return zh ? '进行中' : 'Running';
+    case 'waiting': return zh ? '等待中' : 'Waiting';
+    case 'blocked': return zh ? '已阻塞' : 'Blocked';
+    case 'completed':
+    case 'done': return zh ? '已完成' : 'Completed';
+    case 'idle': return zh ? '空闲' : 'Idle';
+    case 'failed': return zh ? '失败' : 'Failed';
+    default: return status;
   }
-  if (diffSec < 60) return '刚刚';
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  return `${Math.floor(diffSec / 86400)} 天前`;
 }
 
 export function ProjectSummaryBoard({
@@ -387,9 +391,9 @@ export function ProjectSummaryBoard({
     setEditingMeta(prev => !prev);
   };
   const sourceLabel = summary.source === 'llm'
-    ? `LLM${summary.modelUsed ? ` · ${summary.modelUsed}` : ''}`
+    ? L(`AI 整理${summary.modelUsed ? ` · ${summary.modelUsed}` : ''}`, `AI Summary${summary.modelUsed ? ` · ${summary.modelUsed}` : ''}`)
     : summary.source === 'acp'
-      ? `ACP${summary.modelUsed ? ` · ${summary.modelUsed}` : ''}`
+      ? L(`AI 整理${summary.modelUsed ? ` · ${summary.modelUsed}` : ''}`, `AI Summary${summary.modelUsed ? ` · ${summary.modelUsed}` : ''}`)
       : L('实时聚合', 'Live Synthesis');
 
   return (
@@ -564,10 +568,10 @@ export function ProjectSummaryBoard({
                       checked={autoSummarizeDraft}
                       disabled={writeDisabled}
                       onChange={setAutoSummarizeDraft}
-                      aria-label={L('任务完成后自动防抖刷新总结看板', 'Auto-refresh summary after tasks complete')}
+                      aria-label={L('任务完成后自动更新总结', 'Auto-update summary after tasks complete')}
                       className="shrink-0"
                     />
-                    <span>{L('任务完成后自动防抖刷新总结看板', 'Auto-refresh summary after tasks complete')}</span>
+                    <span>{L('任务完成后自动更新总结', 'Auto-update summary after tasks complete')}</span>
                   </div>
                 </div>
 
@@ -713,8 +717,8 @@ export function ProjectSummaryBoard({
               {!llmConfigured && (
                 <span className="ml-auto flex items-center gap-2 text-[11px] text-zinc-500">
                   {isRemote
-                    ? L('该远端节点未配置独立 LLM 端点，点击「立即总结」将由远端 ACP Agent 提炼', 'No LLM endpoint on this remote node; manual refresh uses remote ACP Agent')
-                    : L('未配置独立 LLM 端点，点击「立即总结」将由本地 ACP Agent 提炼', 'No LLM endpoint configured; manual refresh uses local ACP Agent')}
+                    ? L('未配置独立模型接口，点击「立即总结」将由远端 AI 整理', 'No dedicated model API on this node; manual refresh uses remote AI summary')
+                    : L('未配置独立模型接口，点击「立即总结」将由 AI 整理', 'No dedicated model API configured; manual refresh uses AI summary')}
                   {!isRemote && onOpenLlmSettings && (
                     <button type="button" onClick={onOpenLlmSettings} className="font-medium text-blue-600 hover:underline">{L('去配置', 'Configure')}</button>
                   )}
@@ -767,7 +771,7 @@ export function ProjectSummaryBoard({
               </div>
             </div>
             <div className="rounded-xl border border-zinc-200/80 bg-white p-3.5">
-              <div className="flex items-center gap-1.5 text-[11px] text-zinc-500"><Coins size={12}/>{L('Token 消耗与成本（含回填）', 'Tokens & Cost (Backfilled)')}</div>
+              <div className="flex items-center gap-1.5 text-[11px] text-zinc-500"><Coins size={12}/>{L('Token 消耗与成本', 'Tokens & Cost')}</div>
               <div className="mt-1.5 text-[20px] font-semibold tabular-nums text-zinc-900">{formatTokens(usage.totalTokens)}</div>
               <div className="mt-1 text-[11px] text-zinc-500">{formatCost(usage.costUsd)} · {usage.turns} {L('轮记账', 'turns')}</div>
             </div>
@@ -842,7 +846,7 @@ export function ProjectSummaryBoard({
                         {item.agentId && <AgentIcon agentId={item.agentId} agentName={agentName(item.agentId)} size={14}/>}
                         <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-zinc-900">{item.title}</span>
                         <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${item.status === 'running' ? 'bg-blue-50 text-blue-700' : item.status === 'waiting' ? 'bg-amber-50 text-amber-700' : item.status === 'blocked' ? 'bg-red-50 text-red-700' : 'bg-zinc-200/70 text-zinc-600'}`}>
-                          {item.status}
+                          {localizedWorkStatus(item.status, locale)}
                         </span>
                       </div>
                       {item.summary && <p className="mt-1 text-[12px] leading-5 text-zinc-600">{item.summary}</p>}

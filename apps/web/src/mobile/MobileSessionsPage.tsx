@@ -625,7 +625,7 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
                 }`}
               >
                 <MessageSquare size={12} className="shrink-0"/>
-                <span>{L('新建会话', 'Chats')}</span>
+                <span>{L('对话', 'Chats')}</span>
                 {regularTabBusy && <i aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500"/>}
                 <span className="text-[11.5px] tabular-nums text-current opacity-75">{regularTabCount}</span>
               </button>
@@ -647,7 +647,7 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
                 }`}
               >
                 <PawPrint size={12} className={activeTimeTab === 'mainTasks' ? 'shrink-0 text-current' : 'shrink-0 text-amber-600'}/>
-                <span>{L('便签会话', 'Note Sessions')}</span>
+                <span>{L('子任务', 'Subtasks')}</span>
                 {mainTasksTabBusy && <i aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"/>}
                 <span className="text-[11.5px] tabular-nums text-current opacity-75">{timeViewSections.mainTasks.length}</span>
               </button>
@@ -657,7 +657,7 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
                 type="button"
                 role="tab"
                 aria-selected={activeTimeTab === 'machine'}
-                aria-label={L('自动 / 机器会话', 'Automated')}
+                aria-label={L('自动任务', 'Automated')}
                 data-testid="mobile-section-machine-toggle"
                 onClick={() => {
                   closeAllSwipeRows();

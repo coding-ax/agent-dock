@@ -2638,20 +2638,20 @@ export default function App() {
                             >
                               <ChevronRight size={12} className={`shrink-0 text-zinc-400 transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${collapsed ? '' : 'rotate-90'}`}/>
                               <MessageSquare size={12} className="shrink-0 text-zinc-400"/>
-                              <span className="min-w-0 flex-1 truncate">{L('新建会话', 'Conversations')}</span>
+                              <span className="min-w-0 flex-1 truncate">{L('对话', 'Conversations')}</span>
                               {regularBusyCount > 0 && collapsed && <span className="ui-status-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500"/>}
                               {collapsed && <SectionHeaderUnreadDot sessions={timeViewSections.regular} enabled={localNotifyPrefs.sidebarUnreadDot}/>}
                               <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-[11px] tabular-nums text-zinc-500">{timeViewSections.regular.length}</span>
                             </button>
                             {showFocusBtn && (
                               <HoverTooltip
-                                content={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看新建会话', 'Focus Conversations')}
+                                content={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看对话', 'Focus Conversations')}
                                 side="top"
                               >
                                 <button
                                   type="button"
                                   data-testid="sidebar-section-regular-focus"
-                                  aria-label={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看新建会话', 'Focus Conversations')}
+                                  aria-label={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看对话', 'Focus Conversations')}
                                   aria-pressed={focusMeta.isFocusedSolo}
                                   onClick={() => focusSidebarSection('regular')}
                                   className={`ui-press grid h-6 w-6 shrink-0 place-items-center rounded-md transition-colors ${focusMeta.isFocusedSolo ? 'bg-zinc-200/80 text-zinc-900' : 'text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700'}`}
@@ -2684,7 +2684,7 @@ export default function App() {
                       <div
                         role="separator"
                         aria-orientation="horizontal"
-                        aria-label={L('调整新建会话与便签会话高度比例（双击重置）', 'Resize Conversations and Note Sessions split (double-click to reset)')}
+                        aria-label={L('调整对话与子任务高度比例（双击重置）', 'Resize Conversations and Subtasks split (double-click to reset)')}
                         aria-valuemin={22}
                         aria-valuemax={78}
                         aria-valuenow={Math.round(timeSplitRatio * 100)}
@@ -2750,21 +2750,21 @@ export default function App() {
                               className="flex h-7 min-w-0 flex-1 items-center gap-1.5 rounded-lg px-2 text-left text-[12px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100/70 hover:text-zinc-900"
                             >
                               <ChevronRight size={12} className={`shrink-0 text-zinc-400 transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${collapsed ? '' : 'rotate-90'}`}/>
-                              <KittenGlyph size={12} label={L('便签会话', 'Note Sessions')} className="shrink-0 text-amber-600"/>
-                              <span className="min-w-0 flex-1 truncate">{L('便签会话', 'Note Sessions')}</span>
+                              <KittenGlyph size={12} label={L('子任务', 'Subtasks')} className="shrink-0 text-amber-600"/>
+                              <span className="min-w-0 flex-1 truncate">{L('子任务', 'Subtasks')}</span>
                               {mainTasksBusyCount > 0 && <span className="ui-status-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500"/>}
                               {collapsed && <SectionHeaderUnreadDot sessions={timeViewSections.mainTasks} enabled={localNotifyPrefs.sidebarUnreadDot}/>}
                               <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-[11px] tabular-nums text-zinc-500">{timeViewSections.mainTasks.length}</span>
                             </button>
                             {showFocusBtn && (
                               <HoverTooltip
-                                content={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看便签会话', 'Focus Note Sessions')}
+                                content={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看子任务', 'Focus Subtasks')}
                                 side="top"
                               >
                                 <button
                                   type="button"
                                   data-testid="sidebar-section-mainTasks-focus"
-                                  aria-label={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看便签会话', 'Focus Note Sessions')}
+                                  aria-label={focusMeta.isFocusedSolo ? L('恢复双区同屏', 'Show both sections') : L('仅看子任务', 'Focus Subtasks')}
                                   aria-pressed={focusMeta.isFocusedSolo}
                                   onClick={() => focusSidebarSection('mainTasks')}
                                   className={`ui-press grid h-6 w-6 shrink-0 place-items-center rounded-md transition-colors ${focusMeta.isFocusedSolo ? 'bg-zinc-200/80 text-zinc-900' : 'text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700'}`}
@@ -2830,7 +2830,7 @@ export default function App() {
                         >
                           <ChevronRight size={12} className={`shrink-0 text-zinc-400 transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${collapsed ? '' : 'rotate-90'}`}/>
                           <Bot size={12} className="shrink-0 text-zinc-400"/>
-                          <span className="min-w-0 flex-1 truncate">{L('自动 / 机器会话', 'Automated')}</span>
+                          <span className="min-w-0 flex-1 truncate">{L('自动任务', 'Automated')}</span>
                           {machineBusyCount > 0 && <span className="ui-status-pulse h-1.5 w-1.5 shrink-0 rounded-full bg-blue-500"/>}
                           {collapsed && <SectionHeaderUnreadDot sessions={timeViewSections.machine} enabled={localNotifyPrefs.sidebarUnreadDot}/>}
                           <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-[11px] tabular-nums text-zinc-500">{timeViewSections.machine.length}</span>

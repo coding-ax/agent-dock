@@ -104,8 +104,8 @@ export function AdoptSessionDialog({
             </h2>
             <p className="mt-0.5 text-[12px] leading-5 text-zinc-500">
               {L(
-                '无损纳编为便签子会话，完整保留历史对话与运行态；你仍可随时直接在该会话发言。',
-                'Enrolls this session as a supervised sticky note while preserving all history and state. You can still chat here anytime.'
+                `交给 ${companionName} 持续跟进，保留全部对话记录；你仍可随时在这里发言。`,
+                `Hands this conversation over to ${companionName} with full history intact. You can still reply anytime.`
               )}
             </p>
           </div>
@@ -137,8 +137,6 @@ export function AdoptSessionDialog({
                     <Folder size={11} className="shrink-0"/>
                     <span className="truncate">{workspaceLabel(session.cwd)}</span>
                   </span>
-                  <span className="shrink-0 text-zinc-300">·</span>
-                  <span className="shrink-0 font-mono text-zinc-400">{session.id}</span>
                 </div>
               </div>
             </div>
@@ -307,8 +305,8 @@ export function ReleaseSessionDialog({
       tone="warning"
       title={L('解除小猫接管？', 'Release from Companion?')}
       description={L(
-        `确认后，会话「${sessionTitle}」将与便签（${task?.id ?? ''}）解绑并回归普通会话，不再由 ${companionName} 督办。原有历史对话、工作目录与运行态都会完整保留，不会被删除。`,
-        `Unlinks "${sessionTitle}" from sticky note (${task?.id ?? ''}) and returns it to a normal session no longer supervised by ${companionName}. All conversation history, workspace, and runtime state remain intact.`
+        `确认后，对话「${sessionTitle}」将回归普通对话，不再由 ${companionName} 跟进。原有历史记录与工作目录都会完整保留。`,
+        `Returns "${sessionTitle}" to a normal conversation no longer followed by ${companionName}. All history and workspace state remain intact.`
       )}
       confirmLabel={L('确认解除', 'Release')}
       busy={release.isPending}

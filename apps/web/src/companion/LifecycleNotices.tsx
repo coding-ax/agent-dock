@@ -19,11 +19,11 @@ export function SystemRoundNotice({ origin, text, detail, timestamp, taskId, ses
   const [open, setOpen] = useState(false);
   const time = timestamp ? new Date(timestamp).toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '';
   const Icon = origin === 'maintenance' ? Brush : PawPrint;
-  return <div className="ui-timeline-item ui-system-round px-4 py-3" data-kind={origin} role="note" aria-label={L(`${copy.title}（系统轮次）`, `${copy.title} (System Turn)`)}>
+  return <div className="ui-timeline-item ui-system-round px-4 py-3" data-kind={origin} role="note" aria-label={L(`${copy.title}（自动整理）`, `${copy.title} (Automated)`)}>
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
       <Icon size={14} className="shrink-0 text-zinc-600"/>
       <span className="text-[13px] font-semibold text-zinc-800">{copy.title}</span>
-      <span className="ui-system-badge">{L("系统轮次 · 不是你发的", "System Turn · Automated")}</span>
+      <span className="ui-system-badge">{L("自动整理", "Automated")}</span>
       {time && <span className="ml-auto shrink-0 text-[11px] tabular-nums text-zinc-400">{time}</span>}
     </div>
     {copy.subtitle && <p className="mt-1 text-[12.5px] leading-5 text-zinc-700">{copy.subtitle}</p>}
@@ -76,6 +76,5 @@ function HandoffLinks({ sessionId }: { sessionId?: string }) {
   if (!handoff) return null;
   return <div className="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
     <button type="button" onClick={() => nav.openSession(handoff.fromSessionId)} className="ui-handoff-link"><Eye size={11}/>{L("前任的会话（只读）", "Predecessor Session (Read-only)")}</button>
-    <code className="truncate font-mono text-[10.5px] text-zinc-500" title={handoff.fromSessionId}>{handoff.fromSessionId}</code>
   </div>;
 }

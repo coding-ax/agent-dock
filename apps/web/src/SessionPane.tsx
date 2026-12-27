@@ -4795,16 +4795,16 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   const engineBadgeTooltip = effectiveEngine === 'herder'
     ? (isHerdrJsonl
         ? L(
-            `Herdr 执行引擎（JSONL 混合读面${session.engineMeta?.transcriptSource ? ` · ${session.engineMeta.transcriptSource}` : ''}）：支持原生 CLI、结构化思考/工具流与实时终端接管；会话创建后不可中途热切模型，且不支持 ACP 前置工具拦截。`,
-            `Herdr engine (JSONL hybrid read plane${session.engineMeta?.transcriptSource ? ` · ${session.engineMeta.transcriptSource}` : ''}): native CLI with structured thinking/tools and live terminal attach. Mid-session model switching and ACP pre-tool interception are unavailable.`
+            '终端直连模式（Herdr）：支持原生 CLI 与实时终端交互；会话创建后不可中途切换模型。',
+            'Direct Terminal mode (Herdr): supports native CLIs with live terminal access. Mid-session model switching is unavailable.'
           )
         : L(
-            "Herdr 执行引擎（通用 PTY 读面）：支持全部原生 CLI 与实时终端接管；思考流、结构化工具卡与 Token 用量已优雅降级为终端文本输出，会话创建后不可中途热切模型。",
-            "Herdr engine (generic PTY read plane): supports all native CLIs with live terminal attach. Thinking stream, structured tool cards, and token telemetry gracefully degrade to terminal output; mid-session model switching is unavailable."
+            "终端直连模式（Herdr）：支持全部原生 CLI 与实时终端交互；输出以纯文本展示，会话创建后不可中途切换模型。",
+            "Direct Terminal mode (Herdr): supports all native CLIs with live terminal access. Output displays as terminal text; mid-session model switching is unavailable."
           ))
     : L(
-        "ACPX 执行引擎：全血 ACP 协议模式，支持流式思考、结构化工具调用、会话内热切模型/思考深度与完整 Token 统计。",
-        "ACPX engine: full ACP protocol with streaming thoughts, structured tool calls, live model/reasoning switching, and full token telemetry."
+        "标准模式（ACPX）：支持流式思考、结构化工具调用、会话内切换模型与完整用量统计。",
+        "Standard mode (ACPX): supports streaming thoughts, structured tools, live model switching, and full usage stats."
       );
   const engineBadge = (
     <HoverTooltip content={engineBadgeTooltip}>
@@ -5592,7 +5592,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             </HoverTooltip>
           )}
           {adoptState.canAdopt && (
-            <HoverTooltip content={L(`交给${adoptState.companionName}接管（无损纳编为便签子会话）`, `Hand over to ${adoptState.companionName} (enroll as sticky note)`)}>
+            <HoverTooltip content={L(`交给 ${adoptState.companionName} 跟进`, `Hand over to ${adoptState.companionName}`)}>
               <button
                 type="button"
                 data-testid="session-adopt-trigger"
@@ -6031,7 +6031,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       ) : session.archivedAt || mainNeedsRestart
         ? mainNeedsRestart
           ? <div className="flex flex-wrap items-center justify-center gap-2 border-t border-amber-200 bg-amber-50/80 px-4 py-3 text-center text-xs text-amber-800">
-            <span>{session.archivedAt ? L("当前主会话被归档了：现在既不能继续对话，也不能发起交接。", "The current main session is archived: you cannot continue chatting or initiate a handover.") : L("主会话已停止，输入框不可用；重新启动后可以继续对话。", "The main session is stopped. Restart it to continue chatting.")}</span>
+            <span>{session.archivedAt ? L("主会话已归档，恢复后可继续对话。", "Main session is archived. Restore it to continue chatting.") : L("主会话已停止，重启后可继续对话。", "Main session is stopped. Restart it to continue chatting.")}</span>
             <button type="button" disabled={restoreMain.isPending} onClick={() => restoreMain.mutate()} className="inline-flex h-7 items-center gap-1 rounded-md border border-amber-300 bg-white px-2.5 text-[12px] font-medium text-amber-900 hover:bg-amber-100 disabled:opacity-50">
               <RotateCcw size={12} className={restoreMain.isPending ? 'animate-spin' : ''}/>{restoreMain.isPending ? L("正在恢复…", "Restoring…") : session.archivedAt ? L("恢复主会话", "Restore Main Session") : L("重新启动", "Restart")}
             </button>

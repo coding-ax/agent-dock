@@ -273,7 +273,7 @@ function ConnectView({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
               <h2 className="text-[16px] font-semibold text-zinc-900">{status?.connected ? L("重新连接账号", "Reconnect Account") : L("扫码连接飞书账号", "Scan QR to Connect Lark")}</h2>
-              <p className="mt-0.5 text-[12px] text-zinc-500">{L("无需 App ID / App Secret，凭证仅保存在本机 SQLite。", "No App ID/Secret needed; credentials stay in local SQLite.")}</p>
+              <p className="mt-0.5 text-[12px] text-zinc-500">{L("无需 App ID / App Secret，凭证仅保存在本机。", "No App ID/Secret needed; credentials stay locally on this machine.")}</p>
             </div>
             <StatusPill status={status}/>
           </div>
@@ -307,7 +307,7 @@ function ConnectView({
                 {message || (waiting ? L("打开飞书 App 扫一扫确认登录", "Open Feishu / Lark app and scan to sign in") : L("正在准备登录…", "Preparing sign-in…"))}
               </p>
               <p className="mt-1 text-[12px] leading-5 text-zinc-500">
-                {L("无需 App ID 或创建机器人；凭证仅保存在本机 SQLite，会话失效时重新扫码即可。", "No bot setup required; credentials remain strictly in local SQLite and can be refreshed anytime.")}
+                {L("无需创建机器人；凭证仅保存在本机，失效时重新扫码即可。", "No bot setup required; credentials stay locally on this machine and can be refreshed anytime.")}
               </p>
               <p className="mt-1.5 text-[11px] text-zinc-400">
                 {login?.attempt ? L(`第 ${login.attempt} / 6 次刷新`, `Refresh ${login.attempt} / 6`) : L("扫码后请在手机端确认", "Confirm on your phone after scanning")}
@@ -1369,7 +1369,7 @@ export function LarkAvatarPanel() {
     + (inboxCleanupWarnThresholdInput !== String(DEFAULT_INBOX_CLEANUP_WARN_THRESHOLD) ? 1 : 0);
 
   if (config.isPending || status.isPending) {
-    return <div className="grid h-full place-items-center text-[12px] text-zinc-500">{L("正在读取飞书替身状态…", "Loading Lark Avatar status…")}</div>;
+    return <div className="grid h-full place-items-center text-[12px] text-zinc-500">{L("正在读取飞书分身状态…", "Loading Lark Avatar status…")}</div>;
   }
 
   if (!sessionReady || showConnect) {
@@ -1553,7 +1553,7 @@ export function LarkAvatarPanel() {
 
       {tab === 'overview' && (
         <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain p-3.5 sm:p-5">
-          {!listening && <div className="mb-3.5 flex items-start gap-2.5 rounded-xl border border-amber-200/70 bg-amber-50/70 px-3.5 py-3 text-[12px] leading-5 text-amber-900 sm:mb-4 sm:px-4"><Pause size={15} className="mt-0.5 shrink-0"/><div><p className="font-medium">{L("当前处于暂停状态", "Currently Paused")}</p><p className="mt-0.5 text-amber-800">{L("新的飞书消息不会被读取，也不会触发 Agent。点击上方「恢复监听」后会重新连接 WebSocket 并继续定时补拉。", "New Lark messages won't be read or trigger Agents. Click \"Resume\" above to reconnect.")}</p></div></div>}
+          {!listening && <div className="mb-3.5 flex items-start gap-2.5 rounded-xl border border-amber-200/70 bg-amber-50/70 px-3.5 py-3 text-[12px] leading-5 text-amber-900 sm:mb-4 sm:px-4"><Pause size={15} className="mt-0.5 shrink-0"/><div><p className="font-medium">{L("当前处于暂停状态", "Currently Paused")}</p><p className="mt-0.5 text-amber-800">{L("新的飞书消息不会被读取，也不会触发 Agent。点击上方「恢复监听」后会继续自动同步消息。", "New Lark messages won't be read or trigger Agents. Click \"Resume\" above to resume syncing messages automatically.")}</p></div></div>}
           <div className="mb-3.5 rounded-xl border border-sky-100 bg-sky-50/60 px-3.5 py-3 text-[12px] leading-5 text-sky-900 sm:mb-4 sm:px-4">
             {enabledRuleLabels.length > 0
               ? L(
@@ -1765,7 +1765,7 @@ export function LarkAvatarPanel() {
                     <Button size="small" icon={listening ? <Pause size={12}/> : <Play size={12}/>} loading={setListening.isPending} disabled={connectionMeta.kind === 'disabled' && !listening} onClick={() => setListening.mutate(!listening)}>{listening ? L("暂停监听", "Pause") : L("恢复监听", "Resume")}</Button>
                     <Button size="small" onClick={() => { setShowConnect(true); startLogin.mutate(region); }}>{L("重新扫码", "Re-scan QR")}</Button>
                     <Button size="small" danger loading={disconnect.isPending} onClick={() => disconnect.mutate()}>{L("断开账号", "Disconnect")}</Button>
-                    <span className="ml-auto text-[10.5px] text-zinc-400">{L("凭证仅保存在本机 SQLite", "Credentials stored locally in SQLite only")}</span>
+                    <span className="ml-auto text-[10.5px] text-zinc-400">{L("凭证仅保存在本机", "Credentials stored locally only")}</span>
                   </div>
                 </SettingsCard>
 
@@ -1816,7 +1816,7 @@ export function LarkAvatarPanel() {
                         <p className="text-[13px] font-medium text-zinc-900">{L("收到消息贴确认表情（已读回执）", "Arrival Ack Emoji (Read Receipt)")}</p>
                         <SettingsStatusPill tone="neutral" size="xs">{L("仅作已读回执，非表情触发任务", "Read receipt only · Not a trigger")}</SettingsStatusPill>
                       </div>
-                      <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">{L("触发后由替身在原消息上贴 1 个指定表情作为「已收到」反馈；这与「飞书机器人 › 表情触发」完全独立。", "Reacts with 1 chosen emoji as an acknowledgement receipt after trigger; completely independent from Lark Bots › Emoji Trigger.")}</p>
+                      <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">{L("触发后由分身在原消息上贴 1 个指定表情作为「已收到」反馈；这与「飞书机器人 › 表情触发」完全独立。", "Reacts with 1 chosen emoji as an acknowledgement receipt after trigger; completely independent from Lark Bots › Emoji Trigger.")}</p>
                     </div>
                     <Switch
                       size="small"
@@ -1835,7 +1835,7 @@ export function LarkAvatarPanel() {
                       <div className="min-w-0 flex-1">
                         <p className="text-[12px] font-medium text-zinc-800">{L("确认表情", "Ack Emoji")}</p>
                         <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-                          {L("触发后固定贴此单个飞书表情；支持搜索常用预设或直接输入合法飞书 emoji_type 代码。", "Posts this single fixed Lark emoji on trigger; search presets or enter any valid Lark emoji_type code.")}
+                          {L("触发后固定贴此单个飞书表情；支持搜索常用预设或直接输入自定义表情代码。", "Posts this single fixed Lark emoji on trigger; search presets or enter a custom emoji code.")}
                         </p>
                       </div>
                       <div className="w-full shrink-0 sm:w-[280px]">

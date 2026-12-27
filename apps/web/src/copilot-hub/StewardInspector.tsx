@@ -714,7 +714,7 @@ export function StewardInspector({
                 </button>
               </HoverTooltip>
             )}
-            <HoverTooltip content={L('归档旧代管家会话并从 SQLite 重载事项与偏好，零失忆', 'Archive old steward session and reload state from SQLite with zero memory loss')}>
+            <HoverTooltip content={L('归档旧代管家会话并重新加载事项与偏好，记忆完整保留', 'Archive old steward session and reload state with zero memory loss')}>
               <button
                 type="button"
                 data-testid="steward-regenerate"

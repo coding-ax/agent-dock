@@ -186,7 +186,7 @@ describe('SettingsMenu, Lark quick shortcut & Tooltip alignment', () => {
     const none = summarizeLarkQuickEntry({ bots: [], listeningDisabled: false });
     expect(none.statusTone).toBe('none');
     expect(none.dotClass).toBeUndefined();
-    expect(none.tooltip).toBe('飞书与协同设置（机器人、群聊正则唤起、AI 飞书替身）');
+    expect(none.tooltip).toBe('飞书与协同设置（机器人、群聊正则唤起、飞书分身）');
 
     const allOnline = summarizeLarkQuickEntry({
       bots: [fakeBot({ appId: 'cli_1', activeListening: true }), fakeBot({ appId: 'cli_2', activeListening: true })],
@@ -236,7 +236,7 @@ describe('SettingsMenu, Lark quick shortcut & Tooltip alignment', () => {
   });
 
   it('produces clear, descriptive HoverTooltip labels for Settings, Theme toggle, and Share controls', () => {
-    expect(settingsCenterTooltipLabel(null)).toBe('打开设置中心（外观、Agent、小猫、飞书、通知）');
+    expect(settingsCenterTooltipLabel(null)).toBe('打开设置（外观、Agent、小猫、飞书、通知）');
     expect(settingsCenterTooltipLabel('available')).toContain('有新版本可升级');
     expect(settingsCenterTooltipLabel('updating')).toContain('正在升级中');
 

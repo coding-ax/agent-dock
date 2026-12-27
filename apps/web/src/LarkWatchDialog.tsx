@@ -906,7 +906,7 @@ export function LarkWatchDialog({
                 </div>
 
                 <label className="block space-y-1">
-                  <span className="text-[12px] font-medium text-zinc-700">{L('排除发送人 open_id（逗号分隔）', 'Ignored Sender IDs (comma-separated)')}</span>
+                  <span className="text-[12px] font-medium text-zinc-700">{L('排除发送人用户 ID（逗号分隔）', 'Ignored Sender IDs (comma-separated)')}</span>
                   <input
                     type="text"
                     value={ignoredSendersInput}

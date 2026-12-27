@@ -545,8 +545,8 @@ export const MobileNodesPage = memo(function MobileNodesPage({
         <div data-testid="mobile-nodes-tunnel-body" className="space-y-3.5 pb-3">
           <p className="text-[13.5px] leading-[1.5] text-zinc-500">
             {L(
-              '生成一次性配对命令在目标机器运行，出站 WSS 隧道自动重连；跨公网可填入本机 tcf 公网地址。',
-              'Generate a one-time pairing command to run on the target machine. Supports tcf public URLs across networks.'
+              '生成一次性配对命令在目标机器运行，连接断开会自动重连；跨公网可填入本机公网隧道地址。',
+              'Generate a one-time pairing command to run on the target machine with auto-reconnect. Supports public tunnel URLs across networks.'
             )}
           </p>
           {err && (
@@ -585,8 +585,8 @@ export const MobileNodesPage = memo(function MobileNodesPage({
                 <AlertTriangle size={14} className="mt-0.5 shrink-0"/>
                 <span>
                   {L(
-                    'localhost 仅本机可达，请点选下方局域网地址一键填入，或改填 tcf 公网地址。',
-                    'localhost only works locally. Tap a LAN IP below or paste a tcf public URL.'
+                    'localhost 仅本机可达，请点选下方局域网地址一键填入，或改填公网隧道地址。',
+                    'localhost only works locally. Tap a LAN IP below or paste a public tunnel URL.'
                   )}
                 </span>
               </div>

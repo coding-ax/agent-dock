@@ -249,7 +249,7 @@ describe('settings-registry 5-group / 13-category IA, legacy mapping & field-lev
       '主会话与托管策略',
       '定时任务',
       '飞书机器人',
-      'AI 飞书分身',
+      '飞书分身',
       '群消息自动触发',
       '消息与打扰控制'
     ]);
@@ -501,7 +501,7 @@ describe('SettingsCenterDialog 5-group / 12-category rendering, Overview, Genera
   it('renders 13 flat top-level categories in 5 visual groups, defaults to streamlined Overview & Health without presets/active-setup cards, and renders zero 2nd-level tabs', () => {
     const html = renderDialog();
     expect(html).toContain('data-testid="settings-center-dialog"');
-    expect(html).toContain('设置中心');
+    expect(html).toContain('>设置<');
     expect(html).toContain('data-testid="settings-search-input"');
     expect(html).toContain('data-testid="settings-search-input-mobile"');
     expect(html).toContain('data-testid="settings-overview-panel"');
@@ -755,7 +755,7 @@ describe('SettingsCenterDialog 5-group / 12-category rendering, Overview, Genera
         )
       )
     );
-    expect(enOverviewHtml).toContain('Settings Center');
+    expect(enOverviewHtml).toContain('>Settings<');
     expect(enOverviewHtml).toContain('Overview &amp; Health');
     expect(enOverviewHtml).toContain('General');
     expect(enOverviewHtml).toContain('Appearance');

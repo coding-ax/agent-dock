@@ -294,7 +294,7 @@ export function SessionUsagePopoverBody({
           {!hasAnySessionMetric && (
             <div className="rounded-xl border border-dashed border-zinc-200 bg-zinc-50/50 px-3 py-2.5 text-[12px] leading-5 text-zinc-500">
               {engineCapabilities && !engineCapabilities.usageMetrics
-                ? L("当前 Herdr PTY 终端模式仅记录任务耗时，不含结构化 Token / 上下文用量（开启或命中 JSONL 旁路后将自动升级）。", "Current Herdr PTY mode records turn duration only without structured token or context telemetry (upgrades automatically when JSONL sidecar is active).")
+                ? L("当前终端直连模式仅记录任务耗时，开启日志同步后可自动统计 Token 用量。", "Direct Terminal mode records turn duration only without token stats (upgrades automatically when log sync is enabled).")
                 : L("暂无本会话 Token 记录，发送消息后将自动统计。", "No token telemetry yet — stats appear after your first turn.")}
             </div>
           )}

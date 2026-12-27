@@ -1131,22 +1131,22 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   );
   const draftEngineTooltip = effectiveEngine === 'herder'
     ? (herderAvailable
-        ? L('执行引擎：Herdr（直驱原生 CLI · PTY + JSONL 混合读面）', 'Execution Engine: Herdr (Direct CLI · PTY + JSONL Hybrid)')
-        : L('执行引擎：Herdr（尚未安装 herdr CLI，可在下方一键安装）', 'Execution Engine: Herdr (herdr CLI not installed yet — install below)'))
-    : L('执行引擎：ACPX（全血 ACP 协议）', 'Execution Engine: ACPX (Full ACP Protocol)');
+        ? L('运行模式：终端直连模式（Herdr）', 'Execution Mode: Direct Terminal (Herdr)')
+        : L('运行模式：终端直连模式（尚未安装 Herdr，可一键安装）', 'Execution Mode: Direct Terminal (Herdr not installed yet)'))
+    : L('运行模式：标准模式（ACPX）', 'Execution Mode: Standard (ACPX)');
   const sessionEngineTooltip = effectiveEngine === 'herder'
     ? (isHerdrJsonl
         ? L(
-            `Herdr 执行引擎（JSONL 混合读面${engineTranscriptSource ? ` · ${engineTranscriptSource}` : ''}）：支持原生 CLI、结构化思考/工具流与实时终端接管；会话创建后不可中途热切模型，且不支持 ACP 前置工具拦截。`,
-            `Herdr engine (JSONL hybrid read plane${engineTranscriptSource ? ` · ${engineTranscriptSource}` : ''}): native CLI with structured thinking/tools and live terminal attach. Mid-session model switching and ACP pre-tool interception are unavailable.`
+            '终端直连模式（Herdr）：支持原生 CLI 与实时终端交互；会话创建后不可中途切换模型。',
+            'Direct Terminal mode (Herdr): supports native CLIs with live terminal access. Mid-session model switching is unavailable.'
           )
         : L(
-            'Herdr 执行引擎（通用 PTY 读面）：支持全部原生 CLI 与实时终端接管；思考流、结构化工具卡与 Token 用量已优雅降级为终端文本输出，会话创建后不可中途热切模型。',
-            'Herdr engine (generic PTY read plane): supports all native CLIs with live terminal attach. Thinking stream, structured tool cards, and token telemetry gracefully degrade to terminal output; mid-session model switching is unavailable.'
+            '终端直连模式（Herdr）：支持全部原生 CLI 与实时终端交互；输出以纯文本展示，会话创建后不可中途切换模型。',
+            'Direct Terminal mode (Herdr): supports all native CLIs with live terminal access. Output displays as terminal text; mid-session model switching is unavailable.'
           ))
     : L(
-        'ACPX 执行引擎：全血 ACP 协议模式，支持流式思考、结构化工具调用、会话内热切模型/思考深度与完整 Token 统计。',
-        'ACPX engine: full ACP protocol with streaming thoughts, structured tool calls, live model/reasoning switching, and full token telemetry.'
+        '标准模式（ACPX）：支持流式思考、结构化工具调用、会话内切换模型与完整用量统计。',
+        'Standard mode (ACPX): supports streaming thoughts, structured tools, live model switching, and full usage stats.'
       );
   const pluginsCornerControl = showTopLeftPlugins ? (
     <HoverTooltip content={panel === 'plugins' ? undefined : pluginsTriggerTooltip} side="top" align="start">
@@ -1440,9 +1440,9 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
               <span className="min-w-0 flex-1">
                 <span className={`flex flex-wrap items-center gap-1.5 font-semibold text-zinc-900 ${useMobileSheet ? 'text-[14px]' : 'text-[12.5px]'}`}>
                   <span>ACPX</span>
-                  <span className="rounded bg-sky-50 px-1.5 py-px text-[10px] font-medium text-sky-700">{L("全血 ACP", "Full ACP")}</span>
+                  <span className="rounded bg-sky-50 px-1.5 py-px text-[10px] font-medium text-sky-700">{L("标准模式", "Standard")}</span>
                 </span>
-                <span className={`mt-0.5 block leading-4 text-zinc-500 ${useMobileSheet ? 'text-[12.5px] leading-5' : 'text-[11.5px]'}`}>{L("结构化工具卡、思考流、动态模型与运行中热切模型。", "Structured tool cards, thinking stream, dynamic models & live switching.")}</span>
+                <span className={`mt-0.5 block leading-4 text-zinc-500 ${useMobileSheet ? 'text-[12.5px] leading-5' : 'text-[11.5px]'}`}>{L("结构化工具卡、思考流、动态模型与运行中切换模型。", "Structured tool cards, thinking stream, dynamic models & live switching.")}</span>
               </span>
             </button>
             <button type="button" data-testid="composer-engine-option-herder" onClick={() => { onEngineChange('herder'); setPanel(undefined); }} className={`ui-press flex w-full items-start gap-2.5 text-left transition-colors ${useMobileSheet ? 'min-h-[56px] rounded-xl px-3 py-3' : 'rounded-lg px-2.5 py-2'} ${effectiveEngine === 'herder' ? 'bg-emerald-50/55 hover:bg-emerald-50/90' : 'hover:bg-zinc-100'}`}>
@@ -1450,14 +1450,14 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
               <span className="min-w-0 flex-1">
                 <span className={`flex flex-wrap items-center gap-1.5 font-semibold text-zinc-900 ${useMobileSheet ? 'text-[14px]' : 'text-[12.5px]'}`}>
                   <span>Herdr</span>
-                  <span className="rounded bg-emerald-50 px-1.5 py-px text-[10px] font-medium text-emerald-700">{L("直驱 CLI · PTY + JSONL", "Direct CLI · PTY + JSONL")}</span>
+                  <span className="rounded bg-emerald-50 px-1.5 py-px text-[10px] font-medium text-emerald-700">{L("终端直连模式", "Direct Terminal")}</span>
                   {!herderAvailable && (
                     <span className="rounded bg-amber-50 px-1.5 py-px text-[10px] font-medium text-amber-700">
                       {L("未安装 · 可一键安装", "Not installed · 1-Click")}
                     </span>
                   )}
                 </span>
-                <span className={`mt-0.5 block leading-4 text-zinc-500 ${useMobileSheet ? 'text-[12.5px] leading-5' : 'text-[11.5px]'}`}>{L("绕过 ACP 直接驱动 25+ 原生 CLI（含 Trae CLI），支持实时终端直连与多 Agent JSONL 旁路。", "Drives 25+ native CLIs (incl. Trae CLI) directly with live PTY attach and multi-agent JSONL sidecars.")}</span>
+                <span className={`mt-0.5 block leading-4 text-zinc-500 ${useMobileSheet ? 'text-[12.5px] leading-5' : 'text-[11.5px]'}`}>{L("直接运行 25+ 本地 CLI（含 Trae CLI），支持打开实时终端交互与日志同步。", "Runs 25+ native CLIs directly (incl. Trae CLI) with live terminal access and log sync.")}</span>
               </span>
             </button>
           </div>

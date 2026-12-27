@@ -58,7 +58,7 @@ describe('sessionSourceLabel', () => {
   it('飞书会话带上机器人名，取不到名字就只写来源；支持飞书替身与表情触发来源', () => {
     expect(sessionSourceLabel({ source: 'lark' }, { botName: '小助手' })).toBe('飞书 · 小助手');
     expect(sessionSourceLabel({ source: 'lark' })).toBe('飞书');
-    expect(sessionSourceLabel({ source: 'lark-avatar' })).toBe('飞书替身');
+    expect(sessionSourceLabel({ source: 'lark-avatar' })).toBe('飞书分身');
     expect(sessionSourceLabel({ source: 'lark-avatar-reaction' })).toBe('飞书表情触发');
   });
 

@@ -62,7 +62,7 @@ export function formatHerdrInstallPhaseLabel(
     case 'extracting':
       return L(`正在准备 Herdr${ver} 可执行文件…`, `Preparing Herdr${ver} binary…`);
     case 'verifying':
-      return L(`正在校验 SHA-256 与 --version 自检…`, `Verifying SHA-256 & --version…`);
+      return L(`正在校验安装包并自检…`, `Verifying package & self-check…`);
     case 'completed':
       return L(`Herdr${ver} 已自动安装就绪`, `Herdr${ver} installed and ready`);
     case 'failed':

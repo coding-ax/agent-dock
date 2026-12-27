@@ -348,7 +348,7 @@ const RawTerminalStep = memo(function RawTerminalStep({
       {onOpenLiveTerminal && (
         <div className="flex items-center justify-between gap-2 pt-0.5">
           <span className="text-[11px] text-zinc-400">
-            {L("展示已降级为终端文本；如需完整 TUI 交互请附着实时终端。", "Degraded terminal preview; attach to live terminal for full TUI interaction.")}
+            {L("此处仅显示纯文本输出，打开右侧终端可完整交互。", "Showing plain text output here. Open the live terminal on the right for full interaction.")}
           </span>
           <button
             type="button"

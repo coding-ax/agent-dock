@@ -341,8 +341,8 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
               </div>
               <p className="mt-1.5 text-[12px] leading-[1.45] text-zinc-500">
                 {L(
-                  `直驱 ${totalCliCount}+ 原生 CLI，支持 Web 实时接管终端 PTY 与 JSONL 旁路读面。`,
-                  `Direct PTY hosting for ${totalCliCount}+ native CLIs with live terminal takeover.`
+                  `直接运行 ${totalCliCount}+ 本地 CLI，支持实时终端交互与日志同步。`,
+                  `Runs ${totalCliCount}+ native CLIs directly with live terminal takeover and log sync.`
                 )}
               </p>
             </button>
@@ -429,7 +429,7 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
                       {herderStatus?.reachable
                         ? L(`Herdr 已连接（v${herderStatus.serverVersion ?? '0.9.5'}）`, `Herdr Connected (v${herderStatus.serverVersion ?? '0.9.5'})`)
                         : herderStatus?.binaryFound
-                          ? L('已检测到 herdr CLI，Socket 未活跃', 'herdr CLI found, socket idle')
+                          ? L('已检测到 Herdr，服务未运行', 'Herdr CLI found, service not running')
                           : L('Herdr 运行时未安装', 'Herdr runtime not installed')}
                     </span>
                     {herderStatus?.binaryFound && herderStatus.binarySource !== 'none' && (
@@ -452,7 +452,7 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
                   </div>
                   <p className="mt-0.5 text-[11.5px] text-zinc-500">
                     {!herderStatus?.binaryFound && !herderStatus?.reachable
-                      ? L('托管安装至 ~/.agentdock/bin/herdr，校验 SHA-256，无需 sudo。', 'Managed install to ~/.agentdock/bin/herdr with SHA-256 verification, no sudo.')
+                      ? L('自动安全安装至 ~/.agentdock/bin/herdr，无需管理员权限。', 'Auto-installs safely to ~/.agentdock/bin/herdr, no sudo required.')
                       : herderStatus?.isolationMode === 'custom'
                         ? L('自定义 Socket 连接', 'Custom Socket')
                         : herderStatus?.isolationMode === 'isolated'
@@ -476,7 +476,7 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
                   </HoverTooltip>
 
                   {herderStatus?.binaryFound && herderStatus.canAutoInstall && (
-                    <HoverTooltip content={L('检查官方最新版本并原子更新 AgentDock 托管路径下的 herdr 二进制', 'Check latest official release and atomically update the AgentDock-managed herdr binary')}>
+                    <HoverTooltip content={L('检查官方最新版本并一键更新本机 Herdr', 'Check latest official release and update the managed Herdr binary')}>
                       <button
                         type="button"
                         data-testid="herder-reinstall-btn"
@@ -807,10 +807,10 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
         <SettingsDisclosureSection
           groupId="engines-socket-advanced"
           defaultOpen={defaultOpenAdvanced}
-          title={L('Herdr Socket 与连接参数（高级）', 'Herdr Socket & Connection Parameters')}
+          title={L('Herdr 连接与日志同步（高级）', 'Herdr Connection & Log Sync')}
           description={L(
-            '自定义 Socket 隔离模式、二进制路径、JSONL 转录旁路与后台自动拉起开关。',
-            'Configure socket isolation, binary path, JSONL transcript sidecar, and daemon auto-start.'
+            '自定义会话隔离、安装路径、日志同步与后台自动启动。',
+            'Configure session isolation, binary path, log sync, and auto-start.'
           )}
           customizedCount={socketCustomizedCount}
           summaryChips={[
@@ -818,8 +818,8 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
               ? L(`隔离会话：${sessionName}`, `Isolated: ${sessionName}`)
               : L('共享默认会话', 'Shared Default'),
             (herderSettings?.enableTranscriptSidecar ?? true)
-              ? L('JSONL 旁路开', 'JSONL Sidecar On')
-              : L('JSONL 旁路关', 'JSONL Sidecar Off')
+              ? L('日志同步开', 'Log Sync On')
+              : L('日志同步关', 'Log Sync Off')
           ]}
         >
           <div className="space-y-3.5" data-settings-field="herder-socket">
@@ -922,12 +922,12 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
                 <div className="min-w-0 flex-1">
                   <div className="flex items-center gap-1.5 text-[12.5px] font-medium text-zinc-900">
                     <FileCode2 size={13} className="shrink-0 text-emerald-600"/>
-                    <span>{L('多 Agent 结构化 JSONL 转录旁路（混合读面）', 'Multi-Agent JSONL Transcript Sidecar (Hybrid Read Plane)')}</span>
+                    <span>{L('多 Agent 结构化日志同步', 'Multi-Agent Structured Log Sync')}</span>
                   </div>
                   <p className="mt-0.5 text-[11.5px] text-zinc-500">
                     {L(
-                      '自动旁路解析 Claude Code、Codex、Antigravity (agy)、Cursor、Trae CLI、OMP、Pi、Grok、Kimi、Qwen、Copilot、Droid、Qoder、Gemini、OpenCode 等本地 JSONL 日志以恢复思考流、工具卡片与精确 Token 统计；其余 CLI 自动无缝回落到通用 Herdr PTY 读面。',
-                      'Automatically tails local JSONL transcripts for Claude Code, Codex, Antigravity (agy), Cursor, Trae CLI, OMP, Pi, Grok, Kimi, Qwen, Copilot, Droid, Qoder, Gemini, OpenCode, and more to restore thinking, tool cards, and usage; all other CLIs fall back to generic Herdr PTY.'
+                      '自动同步 Claude Code、Codex、Antigravity (agy)、Cursor、Trae CLI 等本地会话日志以展示思考过程、工具卡片与精确用量；其余 CLI 自动回退为纯终端输出。',
+                      'Automatically syncs local session logs for Claude Code, Codex, Antigravity (agy), Cursor, Trae CLI, and more to show thinking, tool cards, and usage; all other CLIs fall back to plain terminal output.'
                     )}
                   </p>
                 </div>
@@ -936,7 +936,7 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
                   size="small"
                   checked={herderSettings?.enableTranscriptSidecar ?? true}
                   disabled={saveSettings.isPending}
-                  aria-label={L('切换多 Agent JSONL 转录旁路', 'Toggle JSONL transcript sidecar')}
+                  aria-label={L('切换结构化日志同步', 'Toggle structured log sync')}
                   onChange={checked => saveSettings.mutate({ herder: { enableTranscriptSidecar: checked } })}
                 />
               </div>
@@ -970,10 +970,10 @@ export function ExecutionEnginePanel({ initialOverview, agents: propAgents, flat
         <SettingsDisclosureSection
           groupId="engines-adapters-advanced"
           defaultOpen={defaultOpenAdvanced}
-          title={L('CLI 旁路适配器兼容矩阵与风控说明', 'CLI Sidecar Adapters & Risk Policy Note')}
+          title={L('支持的 CLI 兼容列表', 'CLI Compatibility Matrix')}
           description={L(
-            '查看已注册的结构化 JSONL 旁路适配器列表以及 Herdr 原生模式下的交互降级机制。',
-            'Inspect registered JSONL sidecar adapters and native CLI permission degradation behavior.'
+            '查看各本地 CLI 的日志同步支持与交互模式说明。',
+            'Inspect log sync support and interactive mode behavior across supported CLIs.'
           )}
           summaryChips={[
             L(`${overview?.transcriptAdapters.length ?? 15} 个适配器`, `${overview?.transcriptAdapters.length ?? 15} adapters`),
