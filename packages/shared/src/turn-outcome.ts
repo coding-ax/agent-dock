@@ -998,16 +998,42 @@ export interface UnmanagedBackgroundNoticeData {
 const UNMANAGED_BACKGROUND_NOTICE_PREFIX_RE =
   /^(?:warning:\s*)?(?:>\s*)?(?:\*\*⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)\*\*(?:\s*(?:（[^）\n]*）|\([^)\n]*\)))?|⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)(?:\s*(?:（[^）\n]*）|\([^)\n]*\)))?)[：:]\s*/i;
 
-const LEGACY_UNMANAGED_BACKGROUND_NOTICE_TAIL_RE = new RegExp(
-  '(?:(?:\\r?\\n){1,2}|^)(?:>\\s*)?'
-    + '(?:\\*\\*⚠\\s*AgentDock\\s*(?:后台任务提醒|系统提醒|System Notice)\\*\\*(?:\\s*(?:（[^）\\n]*）|\\([^)\\n]*\\)))?|⚠\\s*AgentDock\\s*(?:后台任务提醒|系统提醒|System Notice)(?:\\s*(?:（[^）\\n]*）|\\([^)\\n]*\\)))?)'
-    + '[：:]\\s*(?:'
-    + '检测到(?:未由\\s*AgentDock\\s*托管的[^\\n]*?|本轮可能依赖宿主内置后台异步通知|本次任务可能依赖宿主内置后台异步通知)。(?:ACPX\\s*按轮次收口，本轮结束后|对话结束后，)该后台任务的退出、报错或完成事件(?:\\*\\*不会\\*\\*|不会)自动同步到(?:当前)?会话，也(?:\\*\\*不会\\*\\*|不会)推送飞书通知。(?:如需长时间无人值守并自动回报，请改用\\s*`agent-dock task start`\\s*或\\s*`agent-dock schedule`，或稍后主动查询日志/进度。)?'
-    + '|'
-    + 'Detected\\s+(?:unmanaged\\s+[^\\n]*?|a\\s+task\\s+that\\s+may\\s+rely\\s+on\\s+host-native\\s+background\\s+async\\s+notifications)\\.\\s*After\\s+this\\s+turn\\s+ends,\\s+exit,\\s+error,\\s+or\\s+completion\\s+events\\s+from\\s+that\\s+background\\s+task\\s+will\\s+(?:\\*\\*not\\*\\*|not)\\s+automatically\\s+sync\\s+to\\s+this\\s+session\\s+or\\s+push\\s+Lark\\s+notifications\\.(?:\\s*For\\s+unattended\\s+runs\\s+with\\s+automatic\\s+reporting,\\s+use\\s+`agent-dock task start`\\s+or\\s+`agent-dock schedule`,\\s+or\\s+check\\s+progress\\s+manually\\s+later\\.)?'
-    + ')\\s*$',
-  'i'
-);
+const LEGACY_UNMANAGED_BACKGROUND_NOTICE_LINE_PREFIX_RE =
+  /^(?:\*\*⚠[ \t]*AgentDock[ \t]*(?:后台任务提醒|系统提醒|System Notice)\*\*(?:[ \t]*(?:（[^）\n]*）|\([^)\n]*\)))?|⚠[ \t]*AgentDock[ \t]*(?:后台任务提醒|系统提醒|System Notice)(?:[ \t]*(?:（[^）\n]*）|\([^)\n]*\)))?)[：:][ \t]*/i;
+
+const LEGACY_ZH_NOTICE_MARKER = '该后台任务的退出、报错或完成事件';
+const LEGACY_ZH_LEAD_SUFFIX_RE = /。(?:ACPX[ \t]*按轮次收口，本轮结束后|对话结束后，)$/i;
+const LEGACY_ZH_LEAD_RE =
+  /^检测到(?:未由[ \t]*AgentDock[ \t]*托管的|本轮可能依赖宿主内置后台异步通知$|本次任务可能依赖宿主内置后台异步通知$)/i;
+const LEGACY_ZH_TAIL_RE =
+  /^该后台任务的退出、报错或完成事件(?:\*\*不会\*\*|不会)自动同步到(?:当前)?会话，也(?:\*\*不会\*\*|不会)推送飞书通知。(?:如需长时间无人值守并自动回报，请改用[ \t]*`agent-dock task start`[ \t]*或[ \t]*`agent-dock schedule`，或稍后主动查询日志\/进度。)?$/i;
+
+const LEGACY_EN_NOTICE_MARKER = 'after this turn ends, exit, error, or completion events from that background task will ';
+const LEGACY_EN_LEAD_RE =
+  /^Detected[ \t]+(?:unmanaged[ \t]+\S|a[ \t]+task[ \t]+that[ \t]+may[ \t]+rely[ \t]+on[ \t]+host-native[ \t]+background[ \t]+async[ \t]+notifications$)/i;
+const LEGACY_EN_TAIL_RE =
+  /^After this turn ends, exit, error, or completion events from that background task will (?:\*\*not\*\*|not) automatically sync to this session or push Lark notifications\.(?:[ \t]+For unattended runs with automatic reporting, use `agent-dock task start` or `agent-dock schedule`, or check progress manually later\.)?$/i;
+
+function isLegacyUnmanagedBackgroundNoticeBody(body: string): boolean {
+  const zhMarkerIdx = body.indexOf(LEGACY_ZH_NOTICE_MARKER);
+  if (zhMarkerIdx > 0) {
+    const beforeMarker = body.slice(0, zhMarkerIdx);
+    const suffixMatch = LEGACY_ZH_LEAD_SUFFIX_RE.exec(beforeMarker);
+    if (!suffixMatch) return false;
+    const lead = beforeMarker.slice(0, suffixMatch.index);
+    return LEGACY_ZH_LEAD_RE.test(lead) && LEGACY_ZH_TAIL_RE.test(body.slice(zhMarkerIdx));
+  }
+
+  const enMarkerIdx = body.toLowerCase().indexOf(LEGACY_EN_NOTICE_MARKER);
+  if (enMarkerIdx > 0) {
+    const beforeMarker = body.slice(0, enMarkerIdx).trimEnd();
+    if (!beforeMarker.endsWith('.')) return false;
+    const lead = beforeMarker.slice(0, -1);
+    return LEGACY_EN_LEAD_RE.test(lead) && LEGACY_EN_TAIL_RE.test(body.slice(enMarkerIdx));
+  }
+
+  return false;
+}
 
 /**
  * 清理旧版/带标题前缀的非托管后台提示文案，供带独立标题栏的系统提示卡片复用。
@@ -1022,8 +1048,16 @@ export function cleanUnmanagedBackgroundNoticeText(raw: string): string {
  */
 export function stripLegacyUnmanagedBackgroundNotice(text: string): string {
   if (!text) return text;
-  if (!/AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)/i.test(text)) return text;
-  return text.replace(LEGACY_UNMANAGED_BACKGROUND_NOTICE_TAIL_RE, '').trimEnd();
+  const trimmedEnd = text.trimEnd();
+  if (!trimmedEnd) return text;
+  const lastNewlineIdx = trimmedEnd.lastIndexOf('\n');
+  const rawLastLine = trimmedEnd.slice(lastNewlineIdx + 1);
+  const lastLine = rawLastLine.startsWith('>') ? rawLastLine.slice(1).trimStart() : rawLastLine;
+  const prefixMatch = LEGACY_UNMANAGED_BACKGROUND_NOTICE_LINE_PREFIX_RE.exec(lastLine);
+  if (!prefixMatch) return text;
+  const body = lastLine.slice(prefixMatch[0].length);
+  if (!isLegacyUnmanagedBackgroundNoticeBody(body)) return text;
+  return lastNewlineIdx < 0 ? '' : trimmedEnd.slice(0, lastNewlineIdx).trimEnd();
 }
 
 /**

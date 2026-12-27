@@ -578,6 +578,14 @@ describe('后台进程的进度推送', () => {
     expect(cleanUnmanagedBackgroundNoticeText(legacyNoticeBlock)).toContain('检测到本轮可能依赖宿主内置后台异步通知');
     expect(cleanUnmanagedBackgroundNoticeText(legacyNoticeBlock)).not.toContain('AgentDock 后台任务提醒');
     expect(formatUnmanagedBackgroundNoticeBody({ reason: 'unmanaged_background_tool', tools: [{ kind: 'daemon_command', command: 'python3 eval.py' }] }, 'en-US')).toContain('python3 eval.py');
+
+    // 线性解析回归：英文/中文构造大量连续空格的非匹配输入绝不发生二次回溯（ReDoS）
+    const enSpacesProbe = `**⚠ AgentDock System Notice**: Detected unmanaged ${' '.repeat(40_000)}x`;
+    const zhSpacesProbe = `> **⚠ AgentDock 后台任务提醒**：检测到未由 ${' '.repeat(40_000)}x`;
+    const t0 = performance.now();
+    expect(stripLegacyUnmanagedBackgroundNotice(enSpacesProbe)).toBe(enSpacesProbe);
+    expect(stripLegacyUnmanagedBackgroundNotice(zhSpacesProbe)).toBe(zhSpacesProbe);
+    expect(performance.now() - t0).toBeLessThan(100);
   });
 });
 
