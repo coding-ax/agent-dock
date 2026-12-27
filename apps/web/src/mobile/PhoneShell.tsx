@@ -42,7 +42,7 @@ import { MobileNodesPage } from './MobileNodesPage';
 import { MobileLongPressMenu, type MobileLongPressPayload } from './MobileLongPressMenu';
 import { isRemoteNodeId } from '../nodes/node-routing';
 import { summarizeNodeConnections } from '../nodes/node-onboarding';
-import { MobileToast, type MobileToastState } from './MobileToast';
+import { showToast as showGlobalToast } from '../Toast';
 import { SheetHost } from './SheetHost';
 import { useMobileSheetStore } from './sheet-store';
 import { closeAllSwipeRows } from './SwipeRow';
@@ -171,37 +171,16 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
   const { keyboardOpen } = useKeyboardState(true, { navigationKey });
 
   const [longPressPayload, setLongPressPayload] = useState<MobileLongPressPayload | null>(null);
-  const [toast, setToast] = useState<MobileToastState | null>(null);
   const [recentAnswered, setRecentAnswered] = useState<RecentMobileDecision[]>([]);
   const [scrollBottomNonce, setScrollBottomNonce] = useState(0);
-  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   const edgeSwipeRef = useRef<{ pointerId: number; x0: number; y0: number } | null>(null);
 
   const showToast = useCallback((
     text: string,
-    undoOrOptions?: (() => void) | { undo?: () => void; tone?: 'info' | 'error'; durationMs?: number }
+    undoOrOptions?: (() => void) | { undo?: () => void; tone?: 'info' | 'success' | 'error'; durationMs?: number }
   ) => {
     const opts = typeof undoOrOptions === 'function' ? { undo: undoOrOptions } : (undoOrOptions ?? {});
-    if (toastTimerRef.current !== undefined) clearTimeout(toastTimerRef.current);
-    setToast({
-      id: Date.now(),
-      text,
-      ...(opts.tone ? { tone: opts.tone } : {}),
-      ...(opts.undo ? { undo: opts.undo } : {})
-    });
-    const duration = opts.durationMs ?? (opts.undo || opts.tone === 'error' ? 4_000 : 2_200);
-    toastTimerRef.current = setTimeout(() => {
-      toastTimerRef.current = undefined;
-      setToast(null);
-    }, duration);
-  }, []);
-
-  const dismissToast = useCallback(() => {
-    if (toastTimerRef.current !== undefined) {
-      clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = undefined;
-    }
-    setToast(null);
+    showGlobalToast(text, opts);
   }, []);
 
   useEffect(() => {
@@ -211,7 +190,6 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
     window.addEventListener('popstate', onPopState, { passive: true });
     return () => {
       window.removeEventListener('popstate', onPopState);
-      if (toastTimerRef.current !== undefined) clearTimeout(toastTimerRef.current);
       useMobileSheetStore.getState().closeSheet();
       useMobileCoverStore.getState().closeTableCover();
     };
@@ -924,9 +902,6 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
 
       {/* Long-Press Message Action Menu (`z-[80]`) */}
       <MobileLongPressMenu payload={longPressPayload} onClose={() => setLongPressPayload(null)}/>
-
-      {/* Undoable Top Toast (`z-[90]`) */}
-      <MobileToast toast={toast} onDismiss={dismissToast}/>
 
       {/* Shared App Dialogs (Settings sub-dialogs, Usage, Archive, Share QR, Export Trace, etc.) */}
       {dialogsSlot}
