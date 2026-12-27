@@ -1,5 +1,7 @@
 import {
   ACP_IDLE_ASYNC_EVENT_SOURCE,
+  extractUnmanagedBackgroundNoticeData,
+  formatUnmanagedBackgroundNotice,
   isSystemNoticeTextEvent,
   resolveSessionTitle,
   RuntimeError,
@@ -590,7 +592,8 @@ function formatEventMarkdown(
   event: TraceExportEventRecord,
   strings: TraceExportStrings,
   taskIndexById: ReadonlyMap<string, number>,
-  taskSentPromptById: ReadonlyMap<string, { prompt: string; sentPrompt?: string }>
+  taskSentPromptById: ReadonlyMap<string, { prompt: string; sentPrompt?: string }>,
+  lang: TraceExportMetadata['lang']
 ): string {
   const seq = formatSeqSpan(event);
   const timeRange = event.endTimestamp && event.endTimestamp !== event.timestamp
@@ -607,7 +610,7 @@ function formatEventMarkdown(
     const headingRole = isUser
       ? (origin ? strings.roleSystem(origin) : strings.roleUser)
       : isSystemNotice
-        ? strings.roleSystem(String(data?.systemNotice ?? 'system_notice'))
+        ? strings.roleSystemNotice(String(data?.systemNotice ?? 'system_notice'))
         : strings.roleAssistant;
     const mergedTag = event.mergedCount && event.mergedCount > 1 ? ` (${strings.mergedChunksNote(event.mergedCount)})` : '';
     const lines: string[] = [`#### [${timeRange}] ${seq} · ${headingRole}${mergedTag}`, ''];
@@ -717,6 +720,26 @@ function formatEventMarkdown(
   }
 
   if (event.type === 'status') {
+    const unmanagedNotice = extractUnmanagedBackgroundNoticeData([event]);
+    if (unmanagedNotice) {
+      const noticeLocale = lang === 'en' ? 'en-US' : 'zh-CN';
+      const unmanagedTools = (unmanagedNotice.tools ?? []).map(tool => ({
+        id: tool.id ?? '',
+        name: tool.name ?? '',
+        kind: (tool.kind ?? 'background_command') as any,
+        ...(tool.command ? { command: tool.command } : {}),
+        ...(tool.backgroundTaskId ? { backgroundTaskId: tool.backgroundTaskId } : {}),
+        isPersistentService: false
+      }));
+      const noticeBody = (noticeLocale === 'en-US' && (unmanagedNotice.tools !== undefined || unmanagedNotice.reason !== undefined))
+        ? formatUnmanagedBackgroundNotice({ reason: unmanagedNotice.reason as any, unmanagedTools }, 'en-US')
+        : (unmanagedNotice.message ?? formatUnmanagedBackgroundNotice({ reason: unmanagedNotice.reason as any, unmanagedTools }, noticeLocale));
+      return [
+        `#### [${timeRange}] ${seq} · ${strings.roleSystemNotice('unmanaged_background')} (\`status\`)`,
+        '',
+        formatBlock(noticeBody, 'markdown')
+      ].join('\n') + '\n';
+    }
     const state = typeof data?.state === 'string' ? data.state : undefined;
     const summaryText = state ? `\`state=${state}\`` : '';
     const detailKeys = data ? Object.keys(data).filter(k => k !== 'state') : [];
@@ -915,13 +938,33 @@ async function* streamMarkdownDocument(params: {
 
   let yieldedAnyEvent = false;
   let lastTurnHeadingTaskId: string | undefined;
+  let lastNoticeTaskId: string | undefined;
+  let emittedUnmanagedNoticeInTurn = false;
   for await (const event of eventStream()) {
     yieldedAnyEvent = true;
-    if (metadata.scope === 'session' && event.taskId && event.taskId !== lastTurnHeadingTaskId && event.type === 'text' && isRecord(event.data) && event.data.role === 'user') {
+    if (event.taskId) {
+      if (lastNoticeTaskId && event.taskId !== lastNoticeTaskId) {
+        emittedUnmanagedNoticeInTurn = false;
+      }
+      lastNoticeTaskId = event.taskId;
+    }
+    const eventData = isRecord(event.data) ? event.data : undefined;
+    if (event.type === 'text' && eventData?.role === 'user' && eventData?.steered !== true) {
+      emittedUnmanagedNoticeInTurn = false;
+    }
+    if (metadata.scope === 'session' && event.taskId && event.taskId !== lastTurnHeadingTaskId && event.type === 'text' && eventData?.role === 'user') {
       lastTurnHeadingTaskId = event.taskId;
       yield `### ${strings.turnAnchorLabel(taskIndexById.get(event.taskId), event.taskId)}\n\n`;
     }
-    const rendered = formatEventMarkdown(event, strings, taskIndexById, taskSentPromptById);
+    if (event.type === 'status' && extractUnmanagedBackgroundNoticeData([event])) {
+      if (emittedUnmanagedNoticeInTurn) continue;
+      emittedUnmanagedNoticeInTurn = true;
+    } else if (isSystemNoticeTextEvent(event) && eventData?.systemNotice === 'unmanaged_background') {
+      // 兼容旧版 v0.4.48–v0.4.50 同轮双发（status + text）：Markdown 视图避免重复渲染同一条系统提醒。
+      if (emittedUnmanagedNoticeInTurn) continue;
+      emittedUnmanagedNoticeInTurn = true;
+    }
+    const rendered = formatEventMarkdown(event, strings, taskIndexById, taskSentPromptById, metadata.lang);
     if (rendered) yield rendered;
   }
 

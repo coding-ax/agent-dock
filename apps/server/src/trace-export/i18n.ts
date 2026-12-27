@@ -63,6 +63,7 @@ export interface TraceExportStrings {
   roleUser: string;
   roleAssistant: string;
   roleSystem: (origin: string) => string;
+  roleSystemNotice: (kind: string) => string;
   thinkingSummary: (chars: number, mergedCount?: number) => string;
   toolCallHeading: (name: string, status?: string) => string;
   toolCarriedOver: string;
@@ -189,6 +190,7 @@ const ZH_STRINGS: TraceExportStrings = {
   roleUser: '用户输入',
   roleAssistant: '助手输出',
   roleSystem: origin => `系统轮次（\`${origin}\`）`,
+  roleSystemNotice: kind => `系统提醒（\`${kind}\`）`,
   thinkingSummary: (chars, mergedCount) =>
     mergedCount && mergedCount > 1
       ? `思考过程（${chars} 字符，合并 ${mergedCount} 条流式分片）`
@@ -299,6 +301,7 @@ const EN_STRINGS: TraceExportStrings = {
   roleUser: 'User Input',
   roleAssistant: 'Assistant Output',
   roleSystem: origin => `System Turn (\`${origin}\`)`,
+  roleSystemNotice: kind => `System Notice (\`${kind}\`)`,
   thinkingSummary: (chars, mergedCount) =>
     mergedCount && mergedCount > 1
       ? `Thinking (${chars} chars, merged ${mergedCount} streaming chunks)`

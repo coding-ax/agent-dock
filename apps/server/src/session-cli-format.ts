@@ -1,4 +1,4 @@
-import { ACP_IDLE_ASYNC_EVENT_SOURCE, isCarriedOverToolCall, isSystemNoticeTextEvent, type AgentEvent, type Session, type TaskRecord } from '@agent-dock/agent-dock-shared';
+import { ACP_IDLE_ASYNC_EVENT_SOURCE, extractUnmanagedBackgroundNoticeData, formatUnmanagedBackgroundNotice, isCarriedOverToolCall, isSystemNoticeTextEvent, type AgentEvent, type Session, type TaskRecord } from '@agent-dock/agent-dock-shared';
 
 /** daemon 开出来的轮次：底层都是 role=user，但都不是用户说的话。 */
 const systemOriginLabels: Record<string, string> = {
@@ -37,6 +37,8 @@ export function writeTranscript(events: Iterable<AgentEvent>, write: (chunk: str
   // 同一角色相邻的 text 事件是 token 流落库后的碎片（合并逻辑原本只在 web 端
   // buildTimeline 里做），转录必须自己拼回整段，否则输出几十上百个「### 助手」。
   let pending: { speaker: string; parts: string[] } | undefined;
+  let emittedUnmanagedNoticeInTurn = false;
+  let lastTurnTaskId: string | undefined;
   const flush = () => {
     if (!pending) return;
     const text = pending.parts.join('').trim();
@@ -51,21 +53,57 @@ export function writeTranscript(events: Iterable<AgentEvent>, write: (chunk: str
     // 更早轮次起在后台的进程每秒一条进度推送：每条都会多一行「工具调用」，还会把回答切成好几段。
     if (isCarriedOverToolCall(event)) continue;
     const data = (event.data ?? {}) as Record<string, unknown>;
+    const eventTaskId = typeof data.taskId === 'string' && data.taskId ? data.taskId : undefined;
+    if (eventTaskId) {
+      if (lastTurnTaskId && eventTaskId !== lastTurnTaskId) {
+        emittedUnmanagedNoticeInTurn = false;
+      }
+      lastTurnTaskId = eventTaskId;
+    }
     if (event.type === 'text') {
+      if (data.role === 'user' && data.steered !== true) {
+        emittedUnmanagedNoticeInTurn = false;
+      }
+      const isSystemNotice = isSystemNoticeTextEvent(event);
+      if (isSystemNotice && data.systemNotice === 'unmanaged_background') {
+        // 兼容旧版 v0.4.48–v0.4.50 同轮双发（status + text）：已由 status 渲染则去重跳过。
+        if (emittedUnmanagedNoticeInTurn) continue;
+        emittedUnmanagedNoticeInTurn = true;
+      }
       const text = typeof data.text === 'string' ? data.text : '';
       // 督办、整理、交接说明的锚点底层也是 role=user，但它们不是用户说的话：
       // 显式标成 daemon 自动开的轮次，避免读转录时误认成用户指令。
       const origin = typeof data.origin === 'string' ? data.origin : '';
       const speaker = data.source === ACP_IDLE_ASYNC_EVENT_SOURCE
         ? '系统 · 后台通知'
-        : isSystemNoticeTextEvent(event)
+        : isSystemNotice
           ? '系统 · 运行提醒'
           : (systemOriginLabels[origin] ?? (data.role === 'user' ? '用户' : '助手'));
       if (!pending || pending.speaker !== speaker) { flush(); pending = { speaker, parts: [] }; }
       pending.parts.push(text);
     } else {
       flush();
-      if (event.type === 'tool_call' || event.type === 'tool_result') {
+      if (event.type === 'status') {
+        const noticeData = extractUnmanagedBackgroundNoticeData([event]);
+        if (noticeData && !emittedUnmanagedNoticeInTurn) {
+          const noticeText = noticeData.message?.trim() || formatUnmanagedBackgroundNotice({
+            reason: noticeData.reason as any,
+            unmanagedTools: (noticeData.tools ?? []).map(tool => ({
+              id: tool.id ?? '',
+              name: tool.name ?? '',
+              kind: (tool.kind ?? 'background_command') as any,
+              ...(tool.command ? { command: tool.command } : {}),
+              ...(tool.backgroundTaskId ? { backgroundTaskId: tool.backgroundTaskId } : {}),
+              isPersistentService: false
+            }))
+          });
+          if (noticeText) {
+            pending = { speaker: '系统 · 运行提醒', parts: [noticeText] };
+            flush();
+            emittedUnmanagedNoticeInTurn = true;
+          }
+        }
+      } else if (event.type === 'tool_call' || event.type === 'tool_result') {
         const name = typeof data.name === 'string' ? data.name : '工具';
         const status = typeof data.status === 'string' ? `（${data.status}）` : '';
         put(`- 工具调用：${name}${status}\n`);

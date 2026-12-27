@@ -554,8 +554,26 @@ describe('后台进程的进度推送', () => {
       { type: 'text', data: { role: 'assistant', text: '模型真实回复。' } },
       { type: 'text', data: { role: 'assistant', text: `\n\n${legacyNoticeBlock}`, systemNotice: 'unmanaged_background' } }
     ])).toBe('模型真实回复。');
+    const legacyToolNoticeBlock = '> **⚠ AgentDock 后台任务提醒**：检测到未由 AgentDock 托管的后台进程（`IsDaemon=true`：`python3 -u eval.py`）。ACPX 按轮次收口，本轮结束后该后台任务的退出、报错或完成事件**不会**自动同步到当前会话，也**不会**推送飞书通知。如需长时间无人值守并自动回报，请改用 `agent-dock task start` 或 `agent-dock schedule`，或稍后主动查询日志/进度。';
     expect(stripLegacyUnmanagedBackgroundNotice(`模型真实回复。\n\n${legacyNoticeBlock}`)).toBe('模型真实回复。');
+    expect(stripLegacyUnmanagedBackgroundNotice(`模型真实回复。\n\n${legacyToolNoticeBlock}`)).toBe('模型真实回复。');
     expect(stripLegacyUnmanagedBackgroundNotice(legacyNoticeBlock)).toBe('');
+    const newNoticeZh = formatUnmanagedBackgroundNotice({
+      reason: 'unmanaged_background_tool',
+      unmanagedTools: [{ id: 'tc1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py', isPersistentService: false }]
+    }, 'zh-CN');
+    const newNoticeEn = formatUnmanagedBackgroundNotice({
+      reason: 'unmanaged_background_tool',
+      unmanagedTools: [{ id: 'tc1', name: 'run_command', kind: 'daemon_command', command: 'python3 -u eval.py', isPersistentService: false }]
+    }, 'en-US');
+    expect(stripLegacyUnmanagedBackgroundNotice(`模型真实回复。\n\n${newNoticeZh}`)).toBe('模型真实回复。');
+    expect(stripLegacyUnmanagedBackgroundNotice(`Model reply.\n\n${newNoticeEn}`)).toBe('Model reply.');
+    expect(cleanUnmanagedBackgroundNoticeText(newNoticeEn)).toMatch(/^Detected unmanaged background process/);
+    // 模型按用户要求撰写的自定义提醒文案绝不可仅凭标题或命令名被误删
+    const modelAuthoredReminder = '⚠ AgentDock 系统提醒：请先备份，再运行 agent-dock task start。';
+    expect(stripLegacyUnmanagedBackgroundNotice(modelAuthoredReminder)).toBe(modelAuthoredReminder);
+    const modelAuthoredQuotedReminder = '> **⚠ AgentDock 后台任务提醒**：示例说明——请先保存现场，再使用 `agent-dock task start`。';
+    expect(stripLegacyUnmanagedBackgroundNotice(`以下是示例文案：\n\n${modelAuthoredQuotedReminder}`)).toBe(`以下是示例文案：\n\n${modelAuthoredQuotedReminder}`);
     expect(stripLegacyUnmanagedBackgroundNotice('模型讨论：我们在排查 AgentDock 后台任务提醒的归属问题。')).toBe('模型讨论：我们在排查 AgentDock 后台任务提醒的归属问题。');
     expect(cleanUnmanagedBackgroundNoticeText(legacyNoticeBlock)).toContain('检测到本轮可能依赖宿主内置后台异步通知');
     expect(cleanUnmanagedBackgroundNoticeText(legacyNoticeBlock)).not.toContain('AgentDock 后台任务提醒');

@@ -69,6 +69,15 @@ describe('session-context-bridge & error classification', () => {
         status: 'interrupted',
         createdAt: '2026-01-01T00:00:03Z',
         updatedAt: '2026-01-01T00:00:04Z'
+      },
+      {
+        id: 't-model-authored-example',
+        sessionId: 's1',
+        prompt: '帮我写一条提醒示例',
+        finalText: '⚠ AgentDock 系统提醒：请先备份，再运行 agent-dock task start。',
+        status: 'completed',
+        createdAt: '2026-01-01T00:00:05Z',
+        updatedAt: '2026-01-01T00:00:06Z'
       }
     ];
     const bridge = buildSessionContextBridge(tasks, {});
@@ -76,6 +85,7 @@ describe('session-context-bridge & error classification', () => {
     expect(bridge).not.toContain('AgentDock 后台任务提醒');
     expect(bridge).not.toContain('ACPX 按轮次收口');
     expect(bridge).not.toContain('仅触发提醒的旧轮次');
+    expect(bridge).toContain('⚠ AgentDock 系统提醒：请先备份，再运行 agent-dock task start。');
   });
 
   it('distinguishes cross-gateway/thinking-signature incompatibility from quota/auth/network errors', () => {

@@ -829,7 +829,7 @@ describe('granular redaction rule isolation', () => {
     expect(fieldsOnly.countsByRule.fields).toBeGreaterThanOrEqual(3);
   });
 
-  it('labels legacy systemNotice text events as system entries rather than assistant output in Markdown trace export (#203)', async () => {
+  it('renders status-only and legacy unmanaged_background notices as deduplicated System Notice sections in Markdown trace export (#203)', async () => {
     const repos = createRepositories(':memory:');
     try {
       await repos.sessions.save({
@@ -840,32 +840,100 @@ describe('granular redaction rule isolation', () => {
         model: 'gpt-5.3-codex',
         runId: 'run_sys_1',
         createdAt: '2026-12-26T10:00:00.000Z',
-        updatedAt: '2026-12-26T10:01:00.000Z'
+        updatedAt: '2026-12-26T10:02:00.000Z'
       });
       await repos.tasks.save({
         id: 'task_sys_1',
         sessionId: 'ses_sys_notice',
-        prompt: '跑评估',
-        finalText: '已在后台启动。',
+        prompt: '跑评估（新版 status-only）',
+        finalText: '已在后台启动 eval.py。',
         status: 'completed',
         createdAt: '2026-12-26T10:00:00.000Z',
-        updatedAt: '2026-12-26T10:01:00.000Z'
+        updatedAt: '2026-12-26T10:00:30.000Z'
       });
-      await repos.events.append({ id: 'es1', sessionId: 'ses_sys_notice', sequence: 1, type: 'text', timestamp: '2026-12-26T10:00:00.000Z', data: { role: 'user', taskId: 'task_sys_1', text: '跑评估' } });
-      await repos.events.append({ id: 'es2', sessionId: 'ses_sys_notice', sequence: 2, type: 'text', timestamp: '2026-12-26T10:00:05.000Z', data: { role: 'assistant', text: '已在后台启动。' } });
-      await repos.events.append({ id: 'es3', sessionId: 'ses_sys_notice', sequence: 3, type: 'text', timestamp: '2026-12-26T10:00:06.000Z', data: { role: 'assistant', text: '> **⚠ AgentDock 后台任务提醒**：测试', systemNotice: 'unmanaged_background' } });
+      await repos.tasks.save({
+        id: 'task_sys_2',
+        sessionId: 'ses_sys_notice',
+        prompt: '跑评估（旧版双发去重）',
+        finalText: '已启动旧版任务。',
+        status: 'completed',
+        createdAt: '2026-12-26T10:01:00.000Z',
+        updatedAt: '2026-12-26T10:01:30.000Z'
+      });
+      await repos.tasks.save({
+        id: 'task_sys_3',
+        sessionId: 'ses_sys_notice',
+        prompt: '跑评估（仅旧版文本）',
+        finalText: '已启动纯文本旧版任务。',
+        status: 'completed',
+        createdAt: '2026-12-26T10:02:00.000Z',
+        updatedAt: '2026-12-26T10:02:30.000Z'
+      });
+
+      // Turn 1: status-only (post-#203)
+      await repos.events.append({ id: 'es1', sessionId: 'ses_sys_notice', sequence: 1, type: 'text', timestamp: '2026-12-26T10:00:00.000Z', data: { role: 'user', taskId: 'task_sys_1', text: '跑评估（新版 status-only）' } });
+      await repos.events.append({ id: 'es2', sessionId: 'ses_sys_notice', sequence: 2, type: 'text', timestamp: '2026-12-26T10:00:05.000Z', data: { role: 'assistant', text: '已在后台启动 eval.py。' } });
+      await repos.events.append({
+        id: 'es3',
+        sessionId: 'ses_sys_notice',
+        sequence: 3,
+        type: 'status',
+        timestamp: '2026-12-26T10:00:06.000Z',
+        data: {
+          state: 'acpx_sync_guard',
+          phase: 'unmanaged_background_notice',
+          reason: 'unmanaged_background_tool',
+          tools: [{ id: 'tc1', name: 'run_command', kind: 'daemon_command', command: 'python3 runner.py --cycles 20' }],
+          message: '**⚠ AgentDock 系统提醒**（仅展示，不进入模型上下文）：检测到未由 AgentDock 托管的后台进程（`IsDaemon=true`：`python3 runner.py --cycles 20`）。'
+        }
+      });
+
+      // Turn 2: legacy dual-emit (status + systemNotice text) -> deduplicated in Markdown
+      await repos.events.append({ id: 'es4', sessionId: 'ses_sys_notice', sequence: 4, type: 'text', timestamp: '2026-12-26T10:01:00.000Z', data: { role: 'user', taskId: 'task_sys_2', text: '跑评估（旧版双发去重）' } });
+      await repos.events.append({ id: 'es5', sessionId: 'ses_sys_notice', sequence: 5, type: 'text', timestamp: '2026-12-26T10:01:05.000Z', data: { role: 'assistant', text: '已启动旧版任务。' } });
+      await repos.events.append({
+        id: 'es6',
+        sessionId: 'ses_sys_notice',
+        sequence: 6,
+        type: 'status',
+        timestamp: '2026-12-26T10:01:06.000Z',
+        data: { state: 'acpx_sync_guard', phase: 'unmanaged_background_notice', reason: 'deferred_async_wait', message: '> **⚠ AgentDock 后台任务提醒**：旧版提醒' }
+      });
+      await repos.events.append({ id: 'es7', sessionId: 'ses_sys_notice', sequence: 7, type: 'text', timestamp: '2026-12-26T10:01:07.000Z', data: { role: 'assistant', text: '\n\n> **⚠ AgentDock 后台任务提醒**：旧版提醒', systemNotice: 'unmanaged_background' } });
+
+      // Turn 3: standalone legacy text event without preceding status
+      await repos.events.append({ id: 'es8', sessionId: 'ses_sys_notice', sequence: 8, type: 'text', timestamp: '2026-12-26T10:02:00.000Z', data: { role: 'user', taskId: 'task_sys_3', text: '跑评估（仅旧版文本）' } });
+      await repos.events.append({ id: 'es9', sessionId: 'ses_sys_notice', sequence: 9, type: 'text', timestamp: '2026-12-26T10:02:05.000Z', data: { role: 'assistant', text: '已启动纯文本旧版任务。' } });
+      await repos.events.append({ id: 'es10', sessionId: 'ses_sys_notice', sequence: 10, type: 'text', timestamp: '2026-12-26T10:02:06.000Z', data: { role: 'assistant', text: '> **⚠ AgentDock 后台任务提醒**：纯文本旧版提醒', systemNotice: 'unmanaged_background' } });
 
       const ds = createReposTraceDataSource(repos, { appVersion: '0.4.50' });
-      const { content: md } = await exportTraceToString(ds, {
+      const { content: enMd } = await exportTraceToString(ds, {
         sessionId: 'ses_sys_notice',
         scope: 'session',
         format: 'md',
         lang: 'en',
         now: () => FIXED_NOW
       });
-      expect(md).toContain('#2 · Assistant');
-      expect(md).toContain('#3 · System Turn (`unmanaged_background`)');
-      expect(md).not.toContain('#3 · Assistant');
+      expect(enMd).toContain('#2 · Assistant Output');
+      expect(enMd).toContain('#3 · System Notice (`unmanaged_background`) (`status`)');
+      expect(enMd).toContain('AgentDock System Notice');
+      expect(enMd).toContain('python3 runner.py --cycles 20');
+      expect(enMd).toContain('#6 · System Notice (`unmanaged_background`) (`status`)');
+      expect(enMd).not.toContain('#7 · ');
+      expect(enMd).toContain('#10 · System Notice (`unmanaged_background`)');
+      expect(enMd).not.toContain('#10 · Assistant');
+
+      const { content: zhMd } = await exportTraceToString(ds, {
+        sessionId: 'ses_sys_notice',
+        scope: 'session',
+        format: 'md',
+        lang: 'zh',
+        now: () => FIXED_NOW
+      });
+      expect(zhMd).toContain('#3 · 系统提醒（`unmanaged_background`） (`status`)');
+      expect(zhMd).toContain('AgentDock 系统提醒');
+      expect(zhMd).not.toContain('#7 · ');
+      expect(zhMd).toContain('#10 · 系统提醒（`unmanaged_background`）');
     } finally {
       repos.close();
     }

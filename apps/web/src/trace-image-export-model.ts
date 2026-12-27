@@ -183,6 +183,41 @@ export function sanitizeAssistantOutputForImage(text: string, locale: Locale = g
   return text;
 }
 
+function resolveWarningExportContent(
+  event: TimelineEvent,
+  locale: Locale
+): { speakerLabel: string; itemLabel: string; rawText: string; isRuntimeNotice: boolean } {
+  const isUnmanagedBackground = event.data.warningKind === 'unmanaged_background';
+  const isToolLoop = event.data.warningKind === 'tool_loop';
+  if (isUnmanagedBackground) {
+    const hasStructuredPayload = typeof event.data.reason === 'string' || Array.isArray(event.data.tools);
+    const rawText = hasStructuredPayload
+      ? formatUnmanagedBackgroundNoticeBody(
+          {
+            ...(typeof event.data.reason === 'string' ? { reason: event.data.reason } : {}),
+            ...(Array.isArray(event.data.tools) ? { tools: event.data.tools as UnmanagedBackgroundNoticeToolSummary[] } : {})
+          },
+          locale
+        )
+      : cleanUnmanagedBackgroundNoticeText(
+          typeof event.data.message === 'string' && event.data.message.trim()
+            ? event.data.message
+            : (event.data.text ?? '')
+        );
+    const label = bi('AgentDock 系统提醒', 'AgentDock System Notice', locale);
+    return { speakerLabel: label, itemLabel: label, rawText, isRuntimeNotice: true };
+  }
+  if (isToolLoop) {
+    const label = bi('连续工具调用失败告警', 'Repeated Tool Failures Detected', locale);
+    return { speakerLabel: label, itemLabel: label, rawText: String(event.data.text ?? event.data.message ?? ''), isRuntimeNotice: true };
+  }
+  const speakerLabel = event.data.warningKind === 'skill'
+    ? bi('Skill 提示', 'Skill Prompt', locale)
+    : bi('Agent 警告', 'Agent Warning', locale);
+  const itemLabel = bi('警告提示', 'Warning', locale);
+  return { speakerLabel, itemLabel, rawText: String(event.data.text ?? ''), isRuntimeNotice: false };
+}
+
 export function isExportableSection(section: TimelineSection): boolean {
   if (section.kind === 'activity') {
     return buildActivitySteps(section.groups).length > 0;
@@ -195,7 +230,17 @@ export function isExportableSection(section: TimelineSection): boolean {
     const cleaned = event.data.role === 'user' ? stripUploadImageReferenceLines(raw) : raw;
     return cleaned.trim().length > 0;
   }
-  if (event.type === 'warning') return Boolean((event.data.text ?? '').trim());
+  if (event.type === 'warning') {
+    if (event.data.warningKind === 'unmanaged_background') {
+      return Boolean(
+        typeof event.data.reason === 'string'
+        || Array.isArray(event.data.tools)
+        || (typeof event.data.message === 'string' && event.data.message.trim())
+        || (typeof event.data.text === 'string' && event.data.text.trim())
+      );
+    }
+    return Boolean((event.data.text ?? '').trim());
+  }
   if (event.type === 'error') return Boolean((event.data.message ?? event.data.text ?? '').trim());
   if (event.type === 'tool_call' || event.type === 'tool_result') return true;
   if (event.type === 'raw_terminal') return Boolean(sanitizeTerminalPreviewText(String(event.data.text ?? '')).trim());
@@ -266,6 +311,8 @@ type CachedEventState = {
   message: unknown;
   status: unknown;
   warningKind: unknown;
+  reason: unknown;
+  tools: unknown;
   completedAt: unknown;
   input: unknown;
   output: unknown;
@@ -312,6 +359,8 @@ function captureSectionState(section: TimelineSection): CachedSectionState {
     message: event.data.message,
     status: event.data.status,
     warningKind: event.data.warningKind,
+    reason: event.data.reason,
+    tools: event.data.tools,
     completedAt: event.data.completedAt,
     input: event.data.input,
     output: event.data.output,
@@ -346,6 +395,8 @@ function isSectionStateEqual(prev: CachedSectionState, section: TimelineSection)
     && Object.is(prev.message, event.data.message)
     && Object.is(prev.status, event.data.status)
     && Object.is(prev.warningKind, event.data.warningKind)
+    && Object.is(prev.reason, event.data.reason)
+    && Object.is(prev.tools, event.data.tools)
     && Object.is(prev.completedAt, event.data.completedAt)
     && Object.is(prev.input, event.data.input)
     && Object.is(prev.output, event.data.output)
@@ -476,8 +527,9 @@ function buildSelectableTraceItem(
   }
 
   if (event.type === 'warning') {
-    const raw = event.data.text ?? '';
-    const label = bi('警告提示', 'Warning', locale);
+    const resolved = resolveWarningExportContent(event, locale);
+    const raw = resolved.rawText;
+    const label = resolved.itemLabel;
     const preview = compactPreview(raw);
     return {
       id,
@@ -487,7 +539,13 @@ function buildSelectableTraceItem(
       isMessage: false,
       label,
       preview,
-      searchText: buildSearchCorpus([label, preview, raw, stripMarkdownForSearch(raw), 'warning 警告提示']),
+      searchText: buildSearchCorpus([
+        label,
+        preview,
+        raw,
+        stripMarkdownForSearch(raw),
+        resolved.isRuntimeNotice ? 'warning notice runtime 系统提醒 后台任务提醒' : 'warning 警告提示'
+      ]),
       timestamp: event.timestamp,
       section,
       taskId
@@ -1649,36 +1707,14 @@ function buildSingleTraceShareSection(
         blocks
       };
     } else if (event.type === 'warning') {
-      const isUnmanagedBackground = event.data.warningKind === 'unmanaged_background';
-      const isToolLoop = event.data.warningKind === 'tool_loop';
-      const rawWarningText = isUnmanagedBackground
-        ? ((typeof event.data.reason === 'string' || Array.isArray(event.data.tools))
-            ? formatUnmanagedBackgroundNoticeBody(
-                {
-                  ...(typeof event.data.reason === 'string' ? { reason: event.data.reason } : {}),
-                  ...(Array.isArray(event.data.tools) ? { tools: event.data.tools as UnmanagedBackgroundNoticeToolSummary[] } : {})
-                },
-                locale
-              )
-            : cleanUnmanagedBackgroundNoticeText(
-                typeof event.data.message === 'string' && event.data.message.trim()
-                  ? event.data.message
-                  : (event.data.text ?? '')
-              ))
-        : (event.data.text ?? event.data.message ?? '');
-      const markdown = redact(rawWarningText);
+      const resolved = resolveWarningExportContent(event, locale);
+      const markdown = redact(resolved.rawText);
       entry = {
         id,
         turnId: section.turnId,
         kind: 'warning',
         role: 'system',
-        speakerLabel: isUnmanagedBackground
-          ? bi('AgentDock 系统提醒', 'AgentDock System Notice', locale)
-          : isToolLoop
-            ? bi('连续工具调用失败告警', 'Repeated Tool Failures Detected', locale)
-            : event.data.warningKind === 'skill'
-              ? bi('Skill 提示', 'Skill Prompt', locale)
-              : bi('Agent 警告', 'Agent Warning', locale),
+        speakerLabel: resolved.speakerLabel,
         anonymizedSpeakerLabel: bi('提示', 'Notice', locale),
         timestamp: event.timestamp,
         markdown,

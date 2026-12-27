@@ -996,10 +996,18 @@ export interface UnmanagedBackgroundNoticeData {
 }
 
 const UNMANAGED_BACKGROUND_NOTICE_PREFIX_RE =
-  /^(?:warning:\s*)?(?:>\s*)?(?:\*\*⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)\*\*(?:（[^）\n]*）|\([^)\n]*\))?|⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)(?:（[^）\n]*）|\([^)\n]*\))?)[：:]\s*/i;
+  /^(?:warning:\s*)?(?:>\s*)?(?:\*\*⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)\*\*(?:\s*(?:（[^）\n]*）|\([^)\n]*\)))?|⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)(?:\s*(?:（[^）\n]*）|\([^)\n]*\)))?)[：:]\s*/i;
 
-const LEGACY_UNMANAGED_BACKGROUND_NOTICE_TAIL_RE =
-  /(?:(?:\r?\n){1,2}|^)(?:>\s*)?(?:\*\*⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)\*\*(?:（[^）\n]*）|\([^)\n]*\))?|⚠\s*AgentDock\s*(?:后台任务提醒|系统提醒|System Notice)(?:（[^）\n]*）|\([^)\n]*\))?)[：:][^\n]*(?:不会\*?\*?自动同步|will\s+\*?\*?not\*?\*?\s+automatically\s+sync|agent-dock\s+task\s+start)[^\n]*\s*$/i;
+const LEGACY_UNMANAGED_BACKGROUND_NOTICE_TAIL_RE = new RegExp(
+  '(?:(?:\\r?\\n){1,2}|^)(?:>\\s*)?'
+    + '(?:\\*\\*⚠\\s*AgentDock\\s*(?:后台任务提醒|系统提醒|System Notice)\\*\\*(?:\\s*(?:（[^）\\n]*）|\\([^)\\n]*\\)))?|⚠\\s*AgentDock\\s*(?:后台任务提醒|系统提醒|System Notice)(?:\\s*(?:（[^）\\n]*）|\\([^)\\n]*\\)))?)'
+    + '[：:]\\s*(?:'
+    + '检测到(?:未由\\s*AgentDock\\s*托管的[^\\n]*?|本轮可能依赖宿主内置后台异步通知|本次任务可能依赖宿主内置后台异步通知)。(?:ACPX\\s*按轮次收口，本轮结束后|对话结束后，)该后台任务的退出、报错或完成事件(?:\\*\\*不会\\*\\*|不会)自动同步到(?:当前)?会话，也(?:\\*\\*不会\\*\\*|不会)推送飞书通知。(?:如需长时间无人值守并自动回报，请改用\\s*`agent-dock task start`\\s*或\\s*`agent-dock schedule`，或稍后主动查询日志/进度。)?'
+    + '|'
+    + 'Detected\\s+(?:unmanaged\\s+[^\\n]*?|a\\s+task\\s+that\\s+may\\s+rely\\s+on\\s+host-native\\s+background\\s+async\\s+notifications)\\.\\s*After\\s+this\\s+turn\\s+ends,\\s+exit,\\s+error,\\s+or\\s+completion\\s+events\\s+from\\s+that\\s+background\\s+task\\s+will\\s+(?:\\*\\*not\\*\\*|not)\\s+automatically\\s+sync\\s+to\\s+this\\s+session\\s+or\\s+push\\s+Lark\\s+notifications\\.(?:\\s*For\\s+unattended\\s+runs\\s+with\\s+automatic\\s+reporting,\\s+use\\s+`agent-dock task start`\\s+or\\s+`agent-dock schedule`,\\s+or\\s+check\\s+progress\\s+manually\\s+later\\.)?'
+    + ')\\s*$',
+  'i'
+);
 
 /**
  * 清理旧版/带标题前缀的非托管后台提示文案，供带独立标题栏的系统提示卡片复用。
