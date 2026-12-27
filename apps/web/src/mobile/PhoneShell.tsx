@@ -432,17 +432,23 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
 
   const handleAckReviewItems = useCallback((items: InboxReviewItem[]) => {
     if (!items.length) return;
-    inbox.ackReviews.mutate(items);
+    inbox.ackReviews.mutate(items, {
+      onError: error => showToast(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
+    });
     showToast(
       items.length === 1
         ? L(`已查收「${items[0]!.title}」`, `Marked "${items[0]!.title}" reviewed`)
         : L(`已标为已查收（${items.length} 条）`, `Marked ${items.length} reviewed`),
-      () => inbox.restoreReviews.mutate(items)
+      () => inbox.restoreReviews.mutate(items, {
+        onError: error => showToast(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
+      })
     );
   }, [inbox.ackReviews, inbox.restoreReviews, L, showToast]);
 
   const handleRestoreReviewItem = useCallback((item: InboxReviewItem) => {
-    inbox.restoreReviews.mutate([item]);
+    inbox.restoreReviews.mutate([item], {
+      onError: error => showToast(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
+    });
     showToast(L(`已恢复「${item.title}」到待查看`, `Restored "${item.title}" to review`));
   }, [inbox.restoreReviews, L, showToast]);
 

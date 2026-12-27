@@ -202,7 +202,7 @@ const reviewRefSchema = z.object({
   taskId: z.string().trim().min(1).max(200)
 });
 const reviewBatchSchema = z.object({
-  items: z.array(reviewRefSchema).min(1).max(100)
+  items: z.array(reviewRefSchema).min(1).max(500)
 });
 const prefSchema = z.object({ text: z.string().trim().min(1).max(400) });
 const chatSchema = z.object({ message: z.string().trim().min(1).max(2000) });

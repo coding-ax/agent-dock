@@ -5,8 +5,10 @@ import {
   type BatchInteractionItemInput,
   type ConfirmActionSpec,
   type DecisionInboxCard,
+  type DecisionInboxSnapshot,
   type DeclarativeOutputPluginSpec,
   type InboxReviewItem,
+  type InboxReviewItemRef,
   type InboxReviewSignal,
   type StewardActionProposal
 } from '@agent-dock/agent-dock-shared';
@@ -35,6 +37,85 @@ export function cardKey(card: Pick<DecisionInboxCard, 'pluginId' | 'instanceId'>
 
 export function reviewItemKey(item: Pick<InboxReviewItem, 'sessionId' | 'taskId'>): string {
   return `${item.sessionId}:${item.taskId}`;
+}
+
+export function deduplicateReviewRefs(items: readonly Pick<InboxReviewItem, 'sessionId' | 'taskId'>[]): InboxReviewItemRef[] {
+  const seen = new Set<string>();
+  const unique: InboxReviewItemRef[] = [];
+  for (const item of items) {
+    const sessionId = item.sessionId.trim();
+    const taskId = item.taskId.trim();
+    if (!sessionId || !taskId) continue;
+    const key = `${sessionId}:${taskId}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push({ sessionId, taskId });
+  }
+  return unique;
+}
+
+export function applyReviewOpenedOptimistic(
+  snapshot: DecisionInboxSnapshot,
+  item: Pick<InboxReviewItem, 'sessionId' | 'taskId'>,
+  openedAt: string
+): DecisionInboxSnapshot {
+  const targetKey = reviewItemKey(item);
+  return {
+    ...snapshot,
+    reviewItems: (snapshot.reviewItems ?? []).map(entry => (
+      reviewItemKey(entry) === targetKey
+        ? { ...entry, state: entry.state === 'reviewed' ? 'reviewed' : 'opened', openedAt }
+        : entry
+    ))
+  };
+}
+
+export function applyReviewsAckOptimistic(
+  snapshot: DecisionInboxSnapshot,
+  items: readonly Pick<InboxReviewItem, 'sessionId' | 'taskId'>[],
+  reviewedAt: string
+): DecisionInboxSnapshot {
+  const targetKeys = new Set(items.map(reviewItemKey));
+  const prevPending = snapshot.reviewItems ?? [];
+  const prevRecent = snapshot.recentlyReviewed ?? [];
+  const moved = prevPending
+    .filter(entry => targetKeys.has(reviewItemKey(entry)))
+    .map(entry => ({ ...entry, state: 'reviewed' as const, reviewedAt }));
+  const nextPending = prevPending.filter(entry => !targetKeys.has(reviewItemKey(entry)));
+  const nextRecent = [
+    ...moved,
+    ...prevRecent.filter(entry => !targetKeys.has(reviewItemKey(entry)))
+  ].slice(0, 12);
+  return {
+    ...snapshot,
+    reviewItems: nextPending,
+    recentlyReviewed: nextRecent
+  };
+}
+
+export function applyReviewsRestoreOptimistic(
+  snapshot: DecisionInboxSnapshot,
+  items: readonly InboxReviewItem[]
+): DecisionInboxSnapshot {
+  const targetKeys = new Set(items.map(reviewItemKey));
+  const prevPending = snapshot.reviewItems ?? [];
+  const prevRecent = snapshot.recentlyReviewed ?? [];
+  const existingPendingKeys = new Set(prevPending.map(reviewItemKey));
+  const restored = items
+    .filter(entry => !existingPendingKeys.has(reviewItemKey(entry)))
+    .map(entry => ({
+      ...entry,
+      state: entry.openedAt ? ('opened' as const) : ('pending' as const),
+      reviewedAt: undefined
+    }));
+  const nextPending = [...restored, ...prevPending]
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.turnIndex - a.turnIndex);
+  const nextRecent = prevRecent.filter(entry => !targetKeys.has(reviewItemKey(entry)));
+  return {
+    ...snapshot,
+    reviewItems: nextPending,
+    recentlyReviewed: nextRecent
+  };
 }
 
 /** 紧迫度分层：有待拍板优先开「待拍板」；无待拍板但有待查看结论时直接聚焦「待查看」。 */

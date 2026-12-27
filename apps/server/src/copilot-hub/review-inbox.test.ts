@@ -401,4 +401,202 @@ describe('DecisionInboxService & HTTP 路由：跨会话聚合、显式查收、
     expect(snap.reviewItems).toHaveLength(1);
     expect(snap.reviewItems?.[0]).toMatchObject({ sessionId: 'ses_only', taskId: 't_only_1', signal: 'structured_report' });
   });
+
+  it('超长历史会话点击单条与批量「已查收」后计数直接归零，绝不递补更早的历史轮次（复现最后 5 条关不掉 Bug）', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdock-review-long-session-'));
+    const repos = createRepositories(join(dir, 'dock.db'));
+    const longTasks: TaskRecord[] = Array.from({ length: 12 }, (_, idx) => {
+      const n = idx + 1;
+      const minute = String(n).padStart(2, '0');
+      return makeTask(
+        'ses_main_long',
+        `## 历史阶段报告 #${n}\n- 指标汇总：完成第 ${n} 轮排查\n- 验证结果：全部单测通过\n- 下一步：继续保持稳定性监控。`,
+        {
+          id: `t_hist_${n}`,
+          createdAt: `2026-12-25T10:${minute}:00.000Z`,
+          updatedAt: `2026-12-25T10:${minute}:30.000Z`
+        }
+      );
+    });
+    const sessions: StewardSessionRecord[] = [
+      makeSession('ses_main_long', { title: '小A同学', lastMessageAt: '2026-12-25T10:12:30.000Z' })
+    ];
+    const outputPlugins = new OutputPluginService({
+      config: repos.config,
+      channelMappings: repos.channelMappings,
+      runtime: { getSession: async () => undefined, getTasks: async () => longTasks, dispatch: vi.fn() },
+      disableLocalPlugins: true
+    });
+    const hub = new CopilotHubService({
+      databaseUrl: ':memory:',
+      outputPlugins,
+      listSessionTasks: async () => longTasks,
+      listAssistantTasks: () => [],
+      listLocalSessions: () => sessions,
+      mainSessionId: () => 'ses_main_long'
+    });
+    const app = Fastify();
+    registerCopilotHubRoutes(app, hub);
+    cleanups.push(() => {
+      void app.close();
+      hub.stop();
+      repos.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    // 1. 初始仅展示该会话最近 5 条结论（#12..#8），不涌入更早的 #1..#7
+    const snap0 = await hub.inbox.snapshot('ses_main_long');
+    expect(snap0.reviewItems?.map(i => i.taskId)).toEqual([
+      't_hist_12', 't_hist_11', 't_hist_10', 't_hist_9', 't_hist_8'
+    ]);
+
+    // 2. 单条点「已查收」：5 -> 4，绝不把 #7 递补上来
+    const ackOne = await app.inject({
+      method: 'POST',
+      url: '/api/copilot-hub/decision-inbox/reviews/ack',
+      payload: { items: [{ sessionId: 'ses_main_long', taskId: 't_hist_12' }] }
+    });
+    expect(ackOne.statusCode).toBe(200);
+    const snap1 = await hub.inbox.snapshot('ses_main_long');
+    expect(snap1.reviewItems?.map(i => i.taskId)).toEqual([
+      't_hist_11', 't_hist_10', 't_hist_9', 't_hist_8'
+    ]);
+
+    // 3. 批量点「全部已查收」剩余 4 条：4 -> 0，刷新后保持 0，不递补 #7..#1
+    const ackRest = await app.inject({
+      method: 'POST',
+      url: '/api/copilot-hub/decision-inbox/reviews/ack',
+      payload: {
+        items: snap1.reviewItems!.map(item => ({ sessionId: item.sessionId, taskId: item.taskId }))
+      }
+    });
+    expect(ackRest.statusCode).toBe(200);
+    expect(ackRest.json()).toEqual({ reviewedCount: 4 });
+    const snap2 = await hub.inbox.snapshot('ses_main_long');
+    expect(snap2.reviewItems).toEqual([]);
+    expect(snap2.recentlyReviewed?.map(i => i.taskId)).toEqual([
+      't_hist_11', 't_hist_10', 't_hist_9', 't_hist_8', 't_hist_12'
+    ]);
+
+    // 4. 若更早轮次此前被显式打开过（opened 态，如真实库中点开排障的旧轮次），仍可见且点击已查收后可彻底关闭
+    hub.store.markInboxReviewOpened('ses_main_long', 't_hist_3');
+    const snapWithOpened = await hub.inbox.snapshot('ses_main_long');
+    expect(snapWithOpened.reviewItems?.map(i => `${i.taskId}:${i.state}`)).toEqual(['t_hist_3:opened']);
+    const ackOpened = await app.inject({
+      method: 'POST',
+      url: '/api/copilot-hub/decision-inbox/reviews/ack',
+      payload: { items: [{ sessionId: 'ses_main_long', taskId: 't_hist_3' }] }
+    });
+    expect(ackOpened.statusCode).toBe(200);
+    expect((await hub.inbox.snapshot('ses_main_long')).reviewItems).toEqual([]);
+
+    // 5. 后续产出第 13 条新结论时，仅新增第 13 条，且从「最近已查收」手动恢复窗口外旧结论（#8）后仍可正常展示并再次查收
+    longTasks.push(makeTask(
+      'ses_main_long',
+      '## 历史阶段报告 #13\n- 新增结论：最新验证完成\n- 覆盖回归：无递补回弹\n- 状态：待用户查收。',
+      {
+        id: 't_hist_13',
+        createdAt: '2026-12-25T10:13:00.000Z',
+        updatedAt: '2026-12-25T10:13:30.000Z'
+      }
+    ));
+    const snapNew = await hub.inbox.snapshot('ses_main_long');
+    expect(snapNew.reviewItems?.map(i => i.taskId)).toEqual(['t_hist_13']);
+
+    const restoreOlder = await app.inject({
+      method: 'POST',
+      url: '/api/copilot-hub/decision-inbox/reviews/restore',
+      payload: { items: [{ sessionId: 'ses_main_long', taskId: 't_hist_8' }] }
+    });
+    expect(restoreOlder.statusCode).toBe(200);
+    const snapRestored = await hub.inbox.snapshot('ses_main_long');
+    expect(snapRestored.reviewItems?.map(i => i.taskId)).toEqual(['t_hist_13', 't_hist_8']);
+
+    await app.inject({
+      method: 'POST',
+      url: '/api/copilot-hub/decision-inbox/reviews/ack',
+      payload: {
+        items: [
+          { sessionId: 'ses_main_long', taskId: 't_hist_13' },
+          { sessionId: 'ses_main_long', taskId: 't_hist_8' }
+        ]
+      }
+    });
+    expect((await hub.inbox.snapshot('ses_main_long')).reviewItems).toEqual([]);
+  });
+
+  it('跨多会话总数超过全局上限 50 条时，单条与「全部已查收」同样不递补第 51+ 条旧结论', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdock-review-global-cap-'));
+    const repos = createRepositories(join(dir, 'dock.db'));
+    const tasksBySession = new Map<string, TaskRecord[]>();
+    const sessions: StewardSessionRecord[] = [];
+    // 12 个活跃会话 × 5 条结论 = 60 条（超过 MAX_PENDING_REVIEW_ITEMS = 50）
+    let tsCounter = 0;
+    for (let s = 1; s <= 12; s++) {
+      const sid = `ses_cap_${String(s).padStart(2, '0')}`;
+      const list: TaskRecord[] = [];
+      for (let t = 1; t <= 5; t++) {
+        tsCounter += 1;
+        const at = new Date(Date.UTC(2026, 11, 25, 10, tsCounter, 0)).toISOString();
+        list.push(makeTask(
+          sid,
+          `## 会话 ${s} 结论 ${t}\n- 要点一：完成第 ${t} 轮核验\n- 要点二：无阻塞项\n- 要点三：产出结构化总结。`,
+          { id: `t_cap_${s}_${t}`, createdAt: at, updatedAt: at }
+        ));
+      }
+      tasksBySession.set(sid, list);
+      sessions.push(makeSession(sid, {
+        title: `并发会话 ${s}`,
+        lastMessageAt: list[list.length - 1]!.updatedAt
+      }));
+    }
+    const outputPlugins = new OutputPluginService({
+      config: repos.config,
+      channelMappings: repos.channelMappings,
+      runtime: { getSession: async () => undefined, getTasks: async sid => tasksBySession.get(sid) ?? [], dispatch: vi.fn() },
+      disableLocalPlugins: true
+    });
+    const hub = new CopilotHubService({
+      databaseUrl: ':memory:',
+      outputPlugins,
+      listSessionTasks: async sid => tasksBySession.get(sid) ?? [],
+      listAssistantTasks: () => [],
+      listLocalSessions: () => sessions,
+      mainSessionId: () => 'ses_cap_12'
+    });
+    const app = Fastify();
+    registerCopilotHubRoutes(app, hub);
+    cleanups.push(() => {
+      void app.close();
+      hub.stop();
+      repos.close();
+      rmSync(dir, { recursive: true, force: true });
+    });
+
+    const snap0 = await hub.inbox.snapshot(GLOBAL_DECISION_INBOX_SESSION_ID);
+    expect(snap0.reviewItems).toHaveLength(50);
+
+    // 单条已查收：50 -> 49，不递补第 51 条
+    const first = snap0.reviewItems![0]!;
+    await app.inject({
+      method: 'POST',
+      url: '/api/copilot-hub/decision-inbox/reviews/ack',
+      payload: { items: [{ sessionId: first.sessionId, taskId: first.taskId }] }
+    });
+    const snap1 = await hub.inbox.snapshot(GLOBAL_DECISION_INBOX_SESSION_ID);
+    expect(snap1.reviewItems).toHaveLength(49);
+
+    // 全部已查收剩余 49 条：49 -> 0，不递补第 51..60 条
+    const ackAll = await app.inject({
+      method: 'POST',
+      url: '/api/copilot-hub/decision-inbox/reviews/ack',
+      payload: {
+        items: snap1.reviewItems!.map(item => ({ sessionId: item.sessionId, taskId: item.taskId }))
+      }
+    });
+    expect(ackAll.statusCode).toBe(200);
+    expect(ackAll.json()).toEqual({ reviewedCount: 49 });
+    const snap2 = await hub.inbox.snapshot(GLOBAL_DECISION_INBOX_SESSION_ID);
+    expect(snap2.reviewItems).toEqual([]);
+  });
 });

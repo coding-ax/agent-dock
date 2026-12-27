@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it, vi } from 'vitest';
@@ -5,6 +8,7 @@ import {
   GLOBAL_DECISION_INBOX_SESSION_ID,
   STEWARD_PROPOSAL_PLUGIN_ID,
   type DecisionInboxCard,
+  type DecisionInboxSnapshot,
   type InboxReviewItem,
   type StewardActionProposal
 } from '@agent-dock/agent-dock-shared';
@@ -14,9 +18,13 @@ import { MobileDecisionsPage } from '../mobile/MobileDecisionsPage';
 import { MobileTabBar } from '../mobile/MobileTabBar';
 import { DecisionInboxCapsule, DecisionInboxPanel } from './DecisionInboxPanel';
 import {
+  applyReviewOpenedOptimistic,
+  applyReviewsAckOptimistic,
+  applyReviewsRestoreOptimistic,
   archivableSessionCountForSelection,
   canAnswerInline,
   cardKey,
+  deduplicateReviewRefs,
   emptyDraft,
   filterReviewItemsByScope,
   findTimelineCard,
@@ -32,6 +40,8 @@ import {
   toBatchItem
 } from './inbox-model';
 import type { DecisionInboxController } from './useDecisionInbox';
+
+const testDir = dirname(fileURLToPath(import.meta.url));
 
 const base = { taskId: 'task_1', turnIndex: 1, distance: 0, staleAfter: 6, createdAt: '2026-12-01T00:00:00.000Z' };
 
@@ -471,5 +481,74 @@ describe('收件箱「待查看结论」前端模型、紧迫度分层与双语�
     expect(mobileEn).toContain('data-testid="mobile-inbox-review-card"');
     expect(mobileEn).toContain('Go to turn');
     expect(mobileEn).toContain('Mark all reviewed');
+  });
+
+  it('待查看结论乐观查收 / 全部已查收 / 恢复与防回弹守卫：5 条可干净清零且去重无残留', () => {
+    const fiveItems: InboxReviewItem[] = Array.from({ length: 5 }, (_, index) => {
+      const turn = 71 - index;
+      return {
+        sessionId: 'ses_main',
+        sessionTitle: '小A同学',
+        taskId: `task_${turn}`,
+        turnId: `turn-task_${turn}`,
+        turnIndex: turn,
+        title: `结论 #${turn}`,
+        excerpt: `第 ${turn} 轮摘要`,
+        signal: 'structured_report',
+        state: index === 2 ? 'opened' : 'pending',
+        createdAt: `2026-12-27T08:${String(20 - index).padStart(2, '0')}:00.000Z`,
+        ...(index === 2 ? { openedAt: '2026-12-27T08:19:07.000Z' } : {})
+      };
+    });
+    const baseSnapshot: DecisionInboxSnapshot = {
+      sessionId: 'ses_main',
+      currentTurn: 71,
+      staleAfterTurns: 6,
+      active: [],
+      possiblyStale: [],
+      invalidated: [],
+      reviewItems: fiveItems,
+      recentlyReviewed: []
+    };
+
+    // 单条已查收：5 -> 4
+    const afterOne = applyReviewsAckOptimistic(baseSnapshot, [fiveItems[0]!], '2026-12-27T08:25:00.000Z');
+    expect(afterOne.reviewItems?.map(i => i.taskId)).toEqual(['task_70', 'task_69', 'task_68', 'task_67']);
+    expect(afterOne.recentlyReviewed?.map(i => i.taskId)).toEqual(['task_71']);
+
+    // 标记打开：仅切换 opened 不移除
+    const afterOpen = applyReviewOpenedOptimistic(afterOne, fiveItems[1]!, '2026-12-27T08:25:10.000Z');
+    expect(afterOpen.reviewItems?.find(i => i.taskId === 'task_70')?.state).toBe('opened');
+    expect(afterOpen.reviewItems).toHaveLength(4);
+
+    // 全部已查收剩余 4 条：4 -> 0
+    const afterAll = applyReviewsAckOptimistic(afterOpen, afterOpen.reviewItems!, '2026-12-27T08:25:20.000Z');
+    expect(afterAll.reviewItems).toEqual([]);
+    expect(afterAll.recentlyReviewed?.map(i => i.taskId)).toEqual(['task_70', 'task_69', 'task_68', 'task_67', 'task_71']);
+
+    // 恢复此前 opened 的项：回到待查看且保留 opened 态
+    const openedReviewed = afterAll.recentlyReviewed!.find(i => i.taskId === 'task_69')!;
+    const afterRestore = applyReviewsRestoreOptimistic(afterAll, [openedReviewed]);
+    expect(afterRestore.reviewItems?.map(i => `${i.taskId}:${i.state}`)).toEqual(['task_69:opened']);
+    expect(afterRestore.recentlyReviewed?.some(i => i.taskId === 'task_69')).toBe(false);
+
+    // 引用去重与空白清洗
+    expect(deduplicateReviewRefs([
+      { sessionId: ' ses_main ', taskId: ' task_71 ' },
+      { sessionId: 'ses_main', taskId: 'task_71' },
+      { sessionId: '', taskId: 'task_bad' },
+      { sessionId: 'ses_main', taskId: 'task_70' }
+    ])).toEqual([
+      { sessionId: 'ses_main', taskId: 'task_71' },
+      { sessionId: 'ses_main', taskId: 'task_70' }
+    ]);
+
+    // Hook 静态守卫：查收/恢复前必须先取消在途轮询防旧快照覆写，并在失败时回滚
+    const hookSrc = readFileSync(resolve(testDir, './useDecisionInbox.ts'), 'utf8');
+    expect(hookSrc).toContain('reviewMutationsInFlightRef');
+    expect(hookSrc).toContain('applyReviewsAckOptimistic');
+    expect(hookSrc).toContain('applyReviewsRestoreOptimistic');
+    expect(hookSrc).toContain('deduplicateReviewRefs');
+    expect(hookSrc.match(/await qc\.cancelQueries\(\{ queryKey: \['decision-inbox'\] \}\)/g)?.length).toBeGreaterThanOrEqual(3);
   });
 });

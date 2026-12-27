@@ -412,7 +412,8 @@ export class DecisionInboxService {
       }
     }
 
-    const pendingAll: InboxReviewItem[] = [];
+    const recentWindowAll: InboxReviewItem[] = [];
+    const explicitlyActiveAll: InboxReviewItem[] = [];
     const reviewedAll: InboxReviewItem[] = [];
 
     for (const session of candidateSessions) {
@@ -435,7 +436,7 @@ export class DecisionInboxService {
       const workstream = resolveSessionWorkstream?.(session.id, assistantTask?.id);
 
       let turn = 0;
-      const sessionPending: InboxReviewItem[] = [];
+      const sessionClassified: Array<{ item: InboxReviewItem; trackedNonReviewed: boolean }> = [];
       for (const task of sessionTasks) {
         const origin = task.origin?.trim();
         if (origin && HIDDEN_ORIGINS.has(origin)) continue;
@@ -472,23 +473,53 @@ export class DecisionInboxService {
         };
         if (state === 'reviewed') {
           reviewedAll.push(item);
-        } else {
-          sessionPending.push(item);
         }
+        sessionClassified.push({
+          item,
+          trackedNonReviewed: Boolean(stored && stored.state !== 'reviewed')
+        });
       }
-      // 每个会话仅保留最近 N 条待查看结论，避免超长历史会话一次涌入数十条旧回复。
-      if (sessionPending.length > MAX_REVIEWS_PER_SESSION) {
-        pendingAll.push(...sessionPending.slice(-MAX_REVIEWS_PER_SESSION));
-      } else {
-        pendingAll.push(...sessionPending);
+      // 先按时间切出每个会话最近 N 条「全量结论窗口」（含已查收与未查收），再过滤已查收项：
+      // 避免超长会话点击「已查收 / 全部已查收」后不断把更早的历史轮次递补回列表。
+      const windowStart = Math.max(0, sessionClassified.length - MAX_REVIEWS_PER_SESSION);
+      for (let i = 0; i < sessionClassified.length; i++) {
+        const entry = sessionClassified[i]!;
+        if (i >= windowStart) {
+          recentWindowAll.push(entry.item);
+        }
+        // 已显式打开或从「最近已查收」手动恢复的轮次不受最近窗口裁切，直到用户显式标为已查收。
+        if (entry.trackedNonReviewed) {
+          explicitlyActiveAll.push(entry.item);
+        }
       }
     }
 
-    pendingAll.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.turnIndex - a.turnIndex);
-    reviewedAll.sort((a, b) => (b.reviewedAt ?? b.createdAt).localeCompare(a.reviewedAt ?? a.createdAt));
+    const compareByRecency = (a: InboxReviewItem, b: InboxReviewItem) =>
+      b.createdAt.localeCompare(a.createdAt)
+      || b.turnIndex - a.turnIndex
+      || a.sessionId.localeCompare(b.sessionId)
+      || a.taskId.localeCompare(b.taskId);
+
+    // 全局上限同样先切「最近全量结论窗口」再过滤 reviewed，防止批量全部已查收后第 51+ 条旧结论立即顶出。
+    recentWindowAll.sort(compareByRecency);
+    const pendingByKey = new Map<string, InboxReviewItem>();
+    for (const item of recentWindowAll.slice(0, MAX_PENDING_REVIEW_ITEMS)) {
+      if (item.state !== 'reviewed') {
+        pendingByKey.set(`${item.sessionId}:${item.taskId}`, item);
+      }
+    }
+    for (const item of explicitlyActiveAll) {
+      const key = `${item.sessionId}:${item.taskId}`;
+      if (!pendingByKey.has(key)) {
+        pendingByKey.set(key, item);
+      }
+    }
+    const reviewItems = [...pendingByKey.values()].sort(compareByRecency);
+
+    reviewedAll.sort((a, b) => (b.reviewedAt ?? b.createdAt).localeCompare(a.reviewedAt ?? a.createdAt) || compareByRecency(a, b));
 
     return {
-      reviewItems: pendingAll.slice(0, MAX_PENDING_REVIEW_ITEMS),
+      reviewItems,
       recentlyReviewed: reviewedAll.slice(0, MAX_RECENTLY_REVIEWED_ITEMS)
     };
   }

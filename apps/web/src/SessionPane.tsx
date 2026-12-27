@@ -2587,19 +2587,25 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
 
   const ackReviewItems = useMemoizedFn((items: InboxReviewItem[]) => {
     if (!items.length) return;
-    decisionInbox.ackReviews.mutate(items);
+    decisionInbox.ackReviews.mutate(items, {
+      onError: error => hubToast.show(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
+    });
     hubToast.show(
       items.length === 1
         ? L(`已查收「${items[0]!.title}」`, `Marked "${items[0]!.title}" reviewed`)
         : L(`已标为已查收（${items.length} 条）`, `Marked ${items.length} reviewed`),
       {
-        undo: () => decisionInbox.restoreReviews.mutate(items)
+        undo: () => decisionInbox.restoreReviews.mutate(items, {
+          onError: error => hubToast.show(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
+        })
       }
     );
   });
 
   const restoreReviewItem = useMemoizedFn((item: InboxReviewItem) => {
-    decisionInbox.restoreReviews.mutate([item]);
+    decisionInbox.restoreReviews.mutate([item], {
+      onError: error => hubToast.show(error instanceof Error ? error.message : String(error), { tone: 'error', durationMs: 4_500 })
+    });
     hubToast.show(L(`已恢复「${item.title}」到待查看`, `Restored "${item.title}" to review`));
   });
   const searchInputRef = useRef<HTMLInputElement>(null);
