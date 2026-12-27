@@ -935,7 +935,7 @@ export function TraceImageExportDialog({
         aria-modal="true"
         aria-labelledby="trace-image-export-title"
         data-testid="trace-image-export-dialog"
-        className="ui-dialog flex h-[min(92dvh,880px)] w-full max-w-[min(96vw,1360px)] flex-col overflow-hidden rounded-[18px] border border-zinc-200 bg-white shadow-[0_28px_88px_rgba(24,24,27,.26)] outline-none"
+        className="ui-dialog flex h-[min(92dvh,880px)] w-full max-w-[min(96vw,1360px)] flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-elevated shadow-3 outline-none"
       >
         {/* Top Modal Header */}
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-zinc-200/80 px-4 py-3 sm:px-5">

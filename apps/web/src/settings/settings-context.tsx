@@ -336,7 +336,7 @@ export function SettingsDirtyGuardProvider({ children }: { children: ReactNode }
         aria-labelledby="settings-dirty-guard-title"
         aria-describedby="settings-dirty-guard-desc"
         data-testid="settings-dirty-guard-dialog"
-        className="ui-dialog w-full max-w-[440px] min-w-0 overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_64px_rgba(0,0,0,.24)]"
+        className="ui-dialog w-full max-w-[440px] min-w-0 overflow-hidden rounded-2xl border border-zinc-200 bg-elevated shadow-3"
       >
         <div className="flex items-start gap-3 px-5 pb-3 pt-5">
           <span className="mt-0.5 grid h-9 w-9 shrink-0 place-items-center rounded-xl border border-amber-200 bg-amber-50 text-amber-700">

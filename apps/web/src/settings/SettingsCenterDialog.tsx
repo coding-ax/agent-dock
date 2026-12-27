@@ -541,62 +541,55 @@ function GeneralFlatPanel({
           <div
             data-testid="settings-language-section"
             data-settings-field="language-region"
-            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4 md:flex-col md:items-stretch lg:flex-row lg:items-center lg:justify-between lg:gap-4"
+            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
           >
             <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-medium text-zinc-900">{t('locale.row.title')}</div>
-              <div className="mt-0.5 text-[12px] text-zinc-500">
+              <div className="text-body font-medium text-zinc-900">{t('locale.row.title')}</div>
+              <div className="mt-0.5 text-caption text-zinc-500">
                 {localePreference === 'system'
                   ? t('locale.row.descSystem', { resolved: resolvedLocaleLabel })
                   : t('locale.row.descFixed')}
               </div>
             </div>
-            <div className="w-full sm:w-[280px] sm:shrink-0 md:w-full md:max-w-[340px] lg:w-[280px] lg:max-w-none lg:shrink-0">
+            <div className="w-full sm:w-[280px] sm:shrink-0">
               <LanguageSegmented/>
             </div>
           </div>
 
           <div
             data-settings-field="appearance-mode"
-            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4 md:flex-col md:items-stretch lg:flex-row lg:items-center lg:justify-between lg:gap-4"
+            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
           >
             <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-medium text-zinc-900">{t('settings.general.appearance.modeLabel')}</div>
-              <div className="mt-0.5 text-[12px] text-zinc-500">{t('settings.general.appearance.modeDesc')}</div>
+              <div className="text-body font-medium text-zinc-900">{t('settings.general.appearance.modeLabel')}</div>
+              <div className="mt-0.5 text-caption text-zinc-500">{t('settings.general.appearance.modeDesc')}</div>
             </div>
-            <div className="w-full sm:w-[280px] sm:shrink-0 md:w-full md:max-w-[340px] lg:w-[280px] lg:max-w-none lg:shrink-0">
+            <div className="w-full sm:w-[280px] sm:shrink-0">
               <ThemeSegmented/>
             </div>
           </div>
 
           <div className="flex flex-col gap-3 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between">
-            <div className="flex min-w-0 items-center gap-3">
-              <div className="flex shrink-0 items-center gap-1 rounded-xl border border-zinc-200 bg-zinc-50 p-1.5" aria-hidden="true">
-                <span className="h-4 w-4 rounded-md ring-1 ring-zinc-300/80" style={{ backgroundColor: activeTheme.tokens.bgCanvas }}/>
-                <span className="h-4 w-4 rounded-md ring-1 ring-zinc-300/80" style={{ backgroundColor: activeTheme.tokens.bgSidebar }}/>
-                <span className="h-4 w-4 rounded-md ring-1 ring-zinc-300/80" style={{ backgroundColor: activeTheme.tokens.accent }}/>
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="truncate text-body font-medium text-zinc-900">{localizedActiveTheme.name}</span>
+                <span className="rounded-full bg-zinc-100 px-1.5 py-px text-micro tabular-nums text-zinc-500">
+                  {t('settings.general.appearance.themeCount', { count: themes.length })}
+                </span>
               </div>
-              <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="truncate text-[13px] font-medium text-zinc-900">{localizedActiveTheme.name}</span>
-                  <span className="rounded-full border border-zinc-200 bg-zinc-50 px-1.5 py-px text-[10.5px] tabular-nums text-zinc-500">
-                    {t('settings.general.appearance.themeCount', { count: themes.length })}
-                  </span>
-                </div>
-                <div className="mt-0.5 text-[12px] leading-[1.45] text-zinc-500">
-                  {t('settings.general.appearance.studioDesc')}
-                </div>
+              <div className="mt-0.5 text-caption text-zinc-500">
+                {t('settings.general.appearance.studioDesc')}
               </div>
             </div>
             <button
               type="button"
               data-testid="settings-open-theme-studio"
               onClick={onOpenThemeStudio}
-              className="ui-press inline-flex h-11 w-full shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-zinc-200 bg-white px-3 text-[13px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900 sm:h-8 sm:w-auto sm:rounded-lg sm:text-[12px]"
+              className="ui-press inline-flex h-11 w-full shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl border border-zinc-200 bg-white px-3 text-body font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900 sm:h-8 sm:w-auto sm:rounded-lg"
             >
-              <Palette size={14} className="text-accent sm:h-[13px] sm:w-[13px]"/>
+              <Palette size={14} className="text-accent"/>
               <span>{t('settings.general.appearance.openStudio')}</span>
-              <ChevronRight size={14} className="text-zinc-400 sm:h-[13px] sm:w-[13px]"/>
+              <ChevronRight size={14} className="text-zinc-400"/>
             </button>
           </div>
         </SettingsCard>
@@ -615,28 +608,28 @@ function GeneralFlatPanel({
           <div
             data-testid="settings-editor-mode-row"
             data-settings-field="editor-mode"
-            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4 md:flex-col md:items-stretch lg:flex-row lg:items-center lg:justify-between lg:gap-4"
+            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
           >
             <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-medium text-zinc-900">{t('settings.general.input.editorModeLabel')}</div>
-              <div className="mt-0.5 text-[12px] text-zinc-500">
+              <div className="text-body font-medium text-zinc-900">{t('settings.general.input.editorModeLabel')}</div>
+              <div className="mt-0.5 text-caption text-zinc-500">
                 {editorMode === 'plain'
                   ? t('settings.general.input.editorModeDescPlain')
                   : t('settings.general.input.editorModeDescRich')}
               </div>
             </div>
-            <div className="w-full sm:w-[280px] sm:shrink-0 md:w-full md:max-w-[340px] lg:w-[280px] lg:max-w-none lg:shrink-0">
+            <div className="w-full sm:w-[280px] sm:shrink-0">
               <EditorModeSegmented/>
             </div>
           </div>
           <div
             data-testid="settings-send-shortcut-row"
             data-settings-field="send-shortcut"
-            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4 md:flex-col md:items-stretch lg:flex-row lg:items-center lg:justify-between lg:gap-4"
+            className="flex scroll-mt-4 flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
           >
             <div className="min-w-0 flex-1">
-              <div className="text-[13px] font-medium text-zinc-900">{t('settings.general.input.sendShortcutLabel')}</div>
-              <div className="mt-0.5 text-[12px] text-zinc-500">
+              <div className="text-body font-medium text-zinc-900">{t('settings.general.input.sendShortcutLabel')}</div>
+              <div className="mt-0.5 text-caption text-zinc-500">
                 {sendShortcut === 'mod-enter'
                   ? t('settings.general.input.sendShortcutDescModEnter', { mod: modKey })
                   : sendShortcut === 'button-only'
@@ -644,7 +637,7 @@ function GeneralFlatPanel({
                     : t('settings.general.input.sendShortcutDescEnter')}
               </div>
             </div>
-            <div className="w-full sm:w-[280px] sm:shrink-0 md:w-full md:max-w-[340px] lg:w-[280px] lg:max-w-none lg:shrink-0">
+            <div className="w-full sm:w-[280px] sm:shrink-0">
               <SendShortcutSegmented/>
             </div>
           </div>
@@ -681,37 +674,33 @@ function GeneralFlatPanel({
         description={t('settings.general.tools.desc')}
         highlighted={highlightedSection === 'tools'}
       >
-        <SettingsCard padding="sm">
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            {quickTools.map(tool => {
-              const Icon = tool.icon;
-              return (
-                <button
-                  key={tool.id}
-                  type="button"
-                  data-testid={`settings-tool-${tool.id}`}
-                  onClick={() => onQuickAction(tool.id)}
-                  className="ui-press group flex min-h-[56px] min-w-0 items-center gap-3 rounded-xl border border-zinc-200/90 bg-white px-3.5 py-3 text-left transition-colors hover:border-zinc-300 hover:bg-zinc-50/80 sm:min-h-0 sm:px-3 sm:py-2.5"
-                >
-                  <span className="grid h-8 w-8 shrink-0 place-items-center rounded-lg border border-zinc-200/80 bg-zinc-50 text-zinc-600 transition-colors group-hover:text-zinc-900">
-                    <Icon size={15}/>
-                  </span>
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[13px] font-medium text-zinc-900">{tool.title}</span>
-                      {tool.badge !== undefined && (
-                        <span className="shrink-0 rounded-full border border-zinc-200 bg-zinc-50 px-1.5 py-px text-[10.5px] tabular-nums text-zinc-500">
-                          {tool.badge}
-                        </span>
-                      )}
-                    </div>
-                    <div className="mt-0.5 truncate text-[11.5px] text-zinc-500">{tool.description}</div>
+        <SettingsCard padding="none" className="overflow-hidden divide-y divide-zinc-100">
+          {quickTools.map(tool => {
+            const Icon = tool.icon;
+            return (
+              <button
+                key={tool.id}
+                type="button"
+                data-testid={`settings-tool-${tool.id}`}
+                onClick={() => onQuickAction(tool.id)}
+                className="ui-press group flex min-h-[52px] w-full min-w-0 items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-zinc-50"
+              >
+                <Icon size={16} className="shrink-0 text-zinc-500 transition-colors group-hover:text-zinc-900"/>
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-body font-medium text-zinc-900">{tool.title}</span>
+                    {tool.badge !== undefined && (
+                      <span className="shrink-0 rounded-full bg-zinc-100 px-1.5 py-px text-micro tabular-nums text-zinc-500">
+                        {tool.badge}
+                      </span>
+                    )}
                   </div>
-                  <ChevronRight size={14} className="shrink-0 text-zinc-300 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-500"/>
-                </button>
-              );
-            })}
-          </div>
+                  <div className="mt-0.5 truncate text-caption text-zinc-500">{tool.description}</div>
+                </div>
+                <ChevronRight size={14} className="shrink-0 text-zinc-400 transition-transform group-hover:translate-x-0.5 group-hover:text-zinc-700"/>
+              </button>
+            );
+          })}
         </SettingsCard>
       </SettingsFlatSection>
     </div>
@@ -1498,9 +1487,9 @@ function SettingsCenterDialogInner({
   const renderFlatScrollPane = (content: ReactNode) => (
     <SettingsScrollPane
       scrollRef={contentScrollRef}
-      className="overflow-y-auto overflow-x-hidden overscroll-contain px-4 py-4 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-6 sm:py-5"
+      className="overflow-y-auto overflow-x-hidden overscroll-contain bg-canvas px-4 py-5 pb-[max(1.25rem,env(safe-area-inset-bottom))] sm:px-8 sm:py-6"
     >
-      {content}
+      <div className="mx-auto w-full max-w-[720px]">{content}</div>
     </SettingsScrollPane>
   );
 
@@ -1748,7 +1737,7 @@ function SettingsCenterDialogInner({
       >
         {/* 投影放在不裁剪的外层，入退场动画（ui-dialog）也挂在这一层。
             max-sm:bg-white 与面板同色，桌面外层保持透明只承载投影与独立绘制边界。 */}
-        <div className="ui-dialog flex h-[100dvh] w-full min-w-0 rounded-none shadow-[0_28px_90px_rgba(0,0,0,.28)] [contain:paint] [transform:translateZ(0)] max-sm:bg-white md:h-[min(820px,calc(100dvh-2rem))] md:w-[min(1160px,calc(100vw-2rem))] md:rounded-2xl">
+        <div className="ui-dialog flex h-[100dvh] w-full min-w-0 rounded-none shadow-3 [contain:paint] [transform:translateZ(0)] max-sm:bg-white md:h-[min(820px,calc(100dvh-2rem))] md:w-[min(1120px,calc(100vw-2rem))] md:rounded-2xl">
           <div
             ref={panelRef}
             tabIndex={-1}
@@ -1756,12 +1745,12 @@ function SettingsCenterDialogInner({
             aria-modal="true"
             aria-labelledby="settings-center-title"
             data-testid="settings-center-dialog"
-            className="flex h-full w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white text-zinc-900 outline-none md:flex-row md:rounded-2xl md:border"
+            className="flex h-full w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-canvas text-zinc-900 outline-none md:flex-row md:rounded-2xl md:border"
           >
             {/* ==================== 桌面 / 平板横屏：左侧 5 组 12 分类单层扁平导航栏 ==================== */}
             <aside
               aria-label={L('设置导航', 'Settings Navigation')}
-              className="hidden w-[228px] shrink-0 flex-col border-r border-zinc-200/80 bg-rail md:flex lg:w-[268px]"
+              className="hidden w-[220px] shrink-0 flex-col border-r border-zinc-200/80 bg-rail md:flex"
             >
               <div className="flex items-center gap-2.5 px-4 pb-2.5 pt-3.5">
                 <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl bg-accent-soft text-accent ring-1 ring-inset ring-zinc-200/70">
@@ -1812,7 +1801,7 @@ function SettingsCenterDialogInner({
               >
                 {groups.map((group, groupIdx) => (
                   <div key={group.id} className={groupIdx > 0 ? 'mt-3' : 'mt-0.5'} data-testid={`settings-nav-group-${group.id}`}>
-                    <div className="px-2.5 pb-1 text-[10.5px] font-semibold tracking-[.04em] text-zinc-400">
+                    <div className="px-2.5 pb-1 text-caption font-medium text-zinc-500">
                       {group.label}
                     </div>
                     <div className="space-y-0.5">
@@ -1827,19 +1816,13 @@ function SettingsCenterDialogInner({
                             aria-selected={active}
                             data-testid={`settings-nav-${cat.id}`}
                             onClick={() => navigate(cat.id)}
-                            className={`ui-press relative flex h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2.5 text-left text-[12.5px] transition-colors ${
+                            className={`ui-press relative flex h-8 w-full min-w-0 items-center gap-2 rounded-lg px-2.5 text-left text-body transition-colors ${
                               active
-                                ? 'bg-white font-semibold text-zinc-900 shadow-[0_1px_2px_rgba(0,0,0,.05)] ring-1 ring-zinc-200/90'
-                                : 'font-medium text-zinc-600 hover:bg-white/70 hover:text-zinc-900'
+                                ? 'bg-zinc-200/60 font-medium text-zinc-900'
+                                : 'text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900'
                             }`}
                           >
-                            {active && (
-                              <span
-                                aria-hidden="true"
-                                className="absolute left-1 top-1/2 h-3.5 w-[2.5px] -translate-y-1/2 rounded-full bg-accent"
-                              />
-                            )}
-                            <Icon size={14} className={`shrink-0 ${active ? 'text-accent' : 'text-zinc-400'}`}/>
+                            <Icon size={14} className={`shrink-0 ${active ? 'text-zinc-900' : 'text-zinc-400'}`}/>
                             <span className="min-w-0 flex-1 truncate">{cat.label}</span>
                             {renderCategoryBadge(cat.id, active)}
                           </button>
@@ -1997,7 +1980,7 @@ function SettingsCenterDialogInner({
                   aria-modal="true"
                   aria-label={L('全部设置分类', 'All Settings Categories')}
                   data-testid="settings-mobile-directory-sheet"
-                  className="ui-bottom-sheet flex max-h-[82dvh] w-full flex-col overflow-hidden rounded-t-[20px] border-t border-zinc-200 bg-white pb-[max(0.75rem,env(safe-area-inset-bottom))] shadow-[0_-16px_48px_rgba(0,0,0,0.2)]"
+                  className="ui-bottom-sheet flex max-h-[82dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-zinc-200 bg-elevated pb-[max(0.75rem,env(safe-area-inset-bottom))] shadow-3"
                 >
                   <div className="flex shrink-0 justify-center pb-1 pt-2.5" aria-hidden="true">
                     <span className="h-1 w-9 rounded-full bg-zinc-300/90"/>
@@ -2079,26 +2062,26 @@ function SettingsCenterDialogInner({
             )}
 
             {/* ==================== 右侧内容区（无二级 Tab 条，平铺 + 渐进式披露） ==================== */}
-            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-white">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas">
               {/* 桌面 / 平板横屏内容顶栏 */}
-              <header className="hidden shrink-0 items-center justify-between gap-3 border-b border-zinc-100 px-5 py-3 md:flex">
+              <header className="hidden shrink-0 items-center justify-between gap-3 border-b border-zinc-200/80 bg-canvas px-8 py-4 md:flex">
                 <div className="min-w-0 flex-1">
                   {searching ? (
                     <>
-                      <h3 className="truncate text-[15px] font-semibold text-zinc-900">
+                      <h3 className="truncate text-heading font-semibold text-zinc-900">
                         {L(`搜索结果：${searchQuery.trim()}`, `Search Results: ${searchQuery.trim()}`)}
                       </h3>
-                      <p className="mt-0.5 truncate text-[12px] text-zinc-500">
+                      <p className="mt-0.5 truncate text-caption text-zinc-500">
                         {L(
-                          `找到 ${searchResults.length} 项匹配设置，回车或点击直达并自动展开对应高级区`,
-                          `Found ${searchResults.length} matching setting(s) — click or press Enter to jump and expand`
+                          `找到 ${searchResults.length} 项匹配设置`,
+                          `Found ${searchResults.length} matching setting(s)`
                         )}
                       </p>
                     </>
                   ) : (
                     <>
                       <div className="flex items-center gap-2">
-                        <h3 className="truncate text-[15px] font-semibold text-zinc-900">
+                        <h3 className="truncate text-heading font-semibold text-zinc-900">
                           {activeCategoryMeta.label}
                         </h3>
                         {dirtyGuard.hasDirty && (
@@ -2107,9 +2090,11 @@ function SettingsCenterDialogInner({
                           </SettingsStatusPill>
                         )}
                       </div>
-                      <p className="mt-0.5 truncate text-[12px] text-zinc-500">
-                        {activeCategoryMeta.description}
-                      </p>
+                      {activeCategoryMeta.description && (
+                        <p className="mt-0.5 truncate text-caption text-zinc-500">
+                          {activeCategoryMeta.description}
+                        </p>
+                      )}
                     </>
                   )}
                 </div>

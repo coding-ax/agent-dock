@@ -118,7 +118,7 @@ export function AssistantSettingsDialog({ onClose, onOpenMain, onAdopt, onOpenSe
   }
 
   return <div className="ui-overlay ui-overlay-sheet fixed inset-0 z-[60] grid place-items-center bg-scrim/30 p-0 sm:p-4" onMouseDown={event => { if (event.currentTarget === event.target) onClose(); }}>
-    <div ref={panelRef} role="dialog" aria-modal="true" aria-label={L("小猫与督办", "Companion & Supervision")} className="ui-dialog flex h-[100dvh] max-h-[100dvh] w-full max-w-2xl flex-col overflow-hidden rounded-none border-0 bg-white shadow-[0_24px_80px_rgba(24,24,27,.2)] sm:h-auto sm:max-h-[86dvh] sm:rounded-[14px] sm:border sm:border-zinc-200">
+    <div ref={panelRef} role="dialog" aria-modal="true" aria-label={L("小猫与督办", "Companion & Supervision")} className="ui-dialog flex h-[100dvh] max-h-[100dvh] w-full max-w-2xl flex-col overflow-hidden rounded-none border-0 bg-elevated shadow-3 sm:h-auto sm:max-h-[86dvh] sm:rounded-2xl sm:border sm:border-zinc-200">
       <div className="flex h-12 shrink-0 items-center gap-3 border-b border-zinc-100 px-4">
         <div className="flex items-center gap-2 text-[16px] font-semibold text-zinc-900"><PawPrint size={16}/>{L("小猫与督办", "Companion & Supervision")}</div>
         {attention > 0 && <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[11px] leading-none text-amber-700">{attention}  {L("项待你处理", " need attention")}</span>}

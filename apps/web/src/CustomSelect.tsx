@@ -335,7 +335,7 @@ export function CustomSelect({
             transform: coords.placeAbove ? 'translateY(-100%)' : undefined,
             zIndex: 1150
           }}
-          className="overflow-hidden rounded-xl border border-zinc-200 bg-[rgb(var(--elevated))] shadow-[0_14px_38px_rgba(0,0,0,0.16)]"
+          className="overflow-hidden rounded-xl border border-zinc-200 bg-elevated shadow-2"
         >
           {showSearch && (
             <div className="flex items-center gap-1.5 border-b border-zinc-200/80 px-2.5 py-2">

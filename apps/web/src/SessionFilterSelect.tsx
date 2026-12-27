@@ -96,7 +96,7 @@ export function SessionFilterSelect({ value, bots, agents, onChange, compact = f
     {typeof document !== 'undefined' && createPortal(
       <ExitGate open={open && Boolean(position)} ms={150}>
         {open && position ? (
-          <div ref={menu} role="listbox" aria-label={L("会话来源", "Session Source")} data-placement={position.flipped ? 'top-start' : 'bottom-start'} className="ui-popover fixed z-50 overflow-y-auto overscroll-contain rounded-xl border border-zinc-200 bg-white p-1.5 shadow-[0_18px_48px_rgba(24,24,27,.18)]" style={{ top: position.top, left: position.left, width: position.width, maxHeight: position.maxHeight }}>
+          <div ref={menu} role="listbox" aria-label={L("会话来源", "Session Source")} data-placement={position.flipped ? 'top-start' : 'bottom-start'} className="ui-popover fixed z-50 overflow-y-auto overscroll-contain rounded-xl border border-zinc-200 bg-elevated p-1.5 shadow-2" style={{ top: position.top, left: position.left, width: position.width, maxHeight: position.maxHeight }}>
             {options.map(option => <button key={option.value} type="button" role="option" aria-selected={option.value === value} onClick={() => { onChange(option.value); setOpen(false); trigger.current?.focus(); }} className={`ui-press flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left outline-none transition-colors hover:bg-zinc-100 focus-visible:bg-zinc-100 ${option.value === value ? 'bg-zinc-50' : ''}`}>
               <span className={`mt-0.5 grid h-7 w-7 shrink-0 place-items-center overflow-hidden rounded-md ${option.value === value ? 'ui-selected-tile bg-zinc-900 text-white' : 'bg-zinc-100 text-zinc-500'}`}>{optionIcon(option, 15)}</span>
               <span className="min-w-0 flex-1">

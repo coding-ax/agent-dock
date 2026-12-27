@@ -165,7 +165,7 @@ function StatusPill({ status }: { status?: LarkAvatarStatus }) {
       data-connection-kind={meta.kind}
       className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-1 text-[11px] font-medium ${meta.pillClass}`}
     >
-      <span className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}${meta.pulse ? ' animate-pulse' : ''}`}/>
+      <span className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}${meta.pulse ? ' ui-status-pulse' : ''}`}/>
       {meta.pillLabel}
     </span>
   );

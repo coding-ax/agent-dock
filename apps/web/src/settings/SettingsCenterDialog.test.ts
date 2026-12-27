@@ -700,7 +700,7 @@ describe('SettingsCenterDialog 5-group / 12-category rendering, Overview, Genera
     const html = renderDialog();
     const wrapper = html.match(/<div class="ui-dialog[^"]*"/)?.[0] ?? '';
     expect(wrapper).toContain('min-w-0');
-    expect(wrapper).toContain('shadow-[0_28px_90px');
+    expect(wrapper).toContain('shadow-3');
     expect(wrapper).toContain('[contain:paint]');
     expect(wrapper).toContain('[transform:translateZ(0)]');
     const panelStart = html.indexOf('data-testid="settings-center-dialog"');

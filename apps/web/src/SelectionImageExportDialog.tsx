@@ -356,7 +356,7 @@ export function SelectionImageExportDialog({
         role="dialog"
         aria-modal="true"
         aria-label={L('导出选中片段为图片', 'Export Selection as Image')}
-        className="ui-dialog relative z-10 flex h-[100dvh] w-full max-w-none flex-col overflow-hidden bg-white shadow-[0_24px_72px_rgba(0,0,0,.22)] sm:h-auto sm:max-h-[calc(100dvh-2rem)] sm:max-w-[min(94vw,1120px)] sm:rounded-2xl sm:border sm:border-zinc-200"
+        className="ui-dialog relative z-10 flex h-[100dvh] w-full max-w-none flex-col overflow-hidden bg-elevated shadow-3 sm:h-auto sm:max-h-[calc(100dvh-2rem)] sm:max-w-[min(94vw,1120px)] sm:rounded-2xl sm:border sm:border-zinc-200"
       >
         {/* Header */}
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-zinc-200/80 px-4 py-3 sm:px-5">

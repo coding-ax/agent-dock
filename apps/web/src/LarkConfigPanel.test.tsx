@@ -403,7 +403,6 @@ describe('LarkConfigPanel profile sync UI', () => {
     expect(zhHtml).toContain('data-testid="reaction-emoji-chip-DONE"');
     expect(zhHtml).toContain('data-settings-field="reaction-reply-enabled"');
     expect(zhHtml).toContain('data-settings-disclosure="reaction-trigger-advanced"');
-    expect(zhHtml).toContain('机器人独立规则');
     expect(zhHtml).not.toContain('全局共享策略');
     expect(zhHtml).not.toContain('绑定监听机器人');
     expect(zhHtml).not.toContain('<select');
@@ -413,7 +412,6 @@ describe('LarkConfigPanel profile sync UI', () => {
     expect(enHtml).toContain('data-testid="lark-reaction-bot-selector"');
     expect(enHtml).toContain('data-testid="reaction-emoji-chip-OK"');
     expect(enHtml).toContain('data-testid="reaction-emoji-chip-DONE"');
-    expect(enHtml).toContain('Per-Bot Rule');
     expect(enHtml).toContain('Save Rules');
     expect(enHtml).toContain('Apply to All Bots');
     expect(enHtml).toContain('/emoji-trigger');

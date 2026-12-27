@@ -384,7 +384,7 @@ export function SessionOutputPluginsDialog({
         aria-label={L("当前会话 · 交互插件", "Session · Output Plugins")}
         data-testid="session-output-plugins-dialog"
         data-session-id={session.id}
-        className="ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.2)] sm:h-auto sm:max-h-[calc(100dvh-2rem)] sm:max-w-xl sm:rounded-[14px] sm:border"
+        className="ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-elevated shadow-3 sm:h-auto sm:max-h-[calc(100dvh-2rem)] sm:max-w-xl sm:rounded-2xl sm:border"
       >
         <div className="flex shrink-0 items-center gap-2.5 border-b border-zinc-100 px-4 py-3">
           <span className="grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-sky-200/80 bg-sky-50 text-sky-700 dark:text-sky-300">

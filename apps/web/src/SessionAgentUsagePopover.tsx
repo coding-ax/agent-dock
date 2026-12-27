@@ -157,7 +157,7 @@ export function SessionUsagePopoverBody({
                 data-live-tps-badge=""
                 className="inline-flex h-5 min-w-[100px] shrink-0 items-center justify-center gap-1 whitespace-nowrap rounded-full bg-amber-50 px-2 text-[11px] font-medium leading-none tabular-nums text-amber-700"
               >
-                <Zap size={10} className={`shrink-0 text-amber-500 ${isHolding ? '' : 'animate-pulse'}`}/>
+                <Zap size={10} className={`shrink-0 text-warning ${isHolding ? '' : 'ui-status-pulse'}`}/>
                 <span>{isLive ? `~${liveTps!.tps!.toFixed(1)} t/s` : L("生成中…", "Streaming")}</span>
               </span>
             ) : totals && totals.turnCount > 0 ? (
@@ -483,7 +483,7 @@ export function SessionAgentUsagePopover({
         data-agent-usage-popover=""
         data-placement="bottom-start"
         style={panelStyle}
-        className="ui-popover z-50 flex flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_18px_50px_rgba(12,13,16,.16)]"
+        className="ui-popover z-50 flex flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-elevated shadow-2"
       >
         <SessionUsagePopoverBody
           agentId={agentId}
@@ -548,7 +548,7 @@ export function SessionAgentUsagePopover({
               data-trigger-live-tps=""
               className="hidden min-w-[82px] shrink-0 items-center justify-end gap-0.5 whitespace-nowrap text-[11px] tabular-nums text-amber-600 sm:inline-flex"
             >
-              <Zap size={10} className={`shrink-0 text-amber-500 ${isHolding ? '' : 'animate-pulse'}`}/>
+              <Zap size={10} className={`shrink-0 text-warning ${isHolding ? '' : 'ui-status-pulse'}`}/>
               ~{liveTps!.tps!.toFixed(1)} t/s
             </span>
           ) : hasTokens ? (

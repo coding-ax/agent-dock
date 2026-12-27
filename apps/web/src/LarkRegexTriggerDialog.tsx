@@ -1684,7 +1684,7 @@ export function LarkRegexTriggerDialog({
         aria-label={embedded ? undefined : L("飞书群消息自动触发", "Lark Group Auto-Triggers")}
         className={embedded
           ? 'flex min-h-0 flex-1 flex-col overflow-hidden bg-white'
-          : 'ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white shadow-[0_24px_72px_rgba(12,13,16,.2)] sm:h-[min(880px,calc(100dvh-2rem))] sm:max-w-[1320px] sm:rounded-[16px] sm:border'}
+          : 'ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-elevated shadow-3 sm:h-[min(880px,calc(100dvh-2rem))] sm:max-w-[1320px] sm:rounded-2xl sm:border'}
       >
         {/* 顶层模式切换条：经典正则唤起（核心默认首屏） vs 智能值守向导 */}
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-zinc-200/75 bg-zinc-50/55 px-4 py-2 sm:px-6">
@@ -3404,7 +3404,7 @@ export function LarkRegexTriggerDialog({
       className="ui-overlay fixed inset-0 z-[70] grid place-items-center bg-scrim/45 p-3 sm:p-6"
       onMouseDown={event => { if (event.currentTarget === event.target) setPromptModalOpen(false); }}
     >
-      <div className="ui-dialog flex h-[min(700px,calc(100dvh-2rem))] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_64px_rgba(12,13,16,.28)]">
+      <div className="ui-dialog flex h-[min(700px,calc(100dvh-2rem))] w-full max-w-[820px] flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-elevated shadow-3">
         <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-200/80 px-5 py-3.5">
           <div className="min-w-0">
             <h3 className="truncate text-[14px] font-semibold text-zinc-900">

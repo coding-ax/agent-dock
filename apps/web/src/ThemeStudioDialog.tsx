@@ -801,7 +801,7 @@ export function ThemeStudioDialog({
         data-testid="theme-studio-dialog"
         className={embedded
           ? 'flex min-h-0 flex-1 flex-col overflow-hidden bg-white text-zinc-900'
-          : 'ui-dialog flex h-[100dvh] w-full flex-col overflow-hidden bg-white text-zinc-900 shadow-[0_28px_90px_rgba(0,0,0,.28)] sm:h-[min(86dvh,760px)] sm:max-w-[940px] sm:rounded-2xl sm:border sm:border-zinc-200'}
+          : 'ui-dialog flex h-[100dvh] w-full flex-col overflow-hidden bg-elevated text-zinc-900 shadow-3 sm:h-[min(86dvh,760px)] sm:max-w-[940px] sm:rounded-2xl sm:border sm:border-zinc-200'}
       >
         {/* 顶栏：仅独立弹窗保留大顶栏；嵌入设置中心时直接呈现单一工作区工具条，零重复标题 */}
         {!embedded && (

@@ -817,22 +817,17 @@ export function LarkReactionTriggerPanel({
                     'Whichever bot receives the reaction evaluates and dispatches with its own rules; editing this bot does not affect other bots.'
                   )}
                   badge={
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <SettingsStatusPill tone="neutral" size="xs">
-                        {L('机器人独立规则', 'Per-Bot Rule')}
-                      </SettingsStatusPill>
-                      <SettingsStatusPill
-                        tone={enabled ? (activeBotOffline ? 'warn' : 'ok') : 'neutral'}
-                        dot
-                        size="xs"
-                      >
-                        {enabled
-                          ? activeBotOffline
-                            ? L('链路待恢复', 'Link Needs Fix')
-                            : L('已开启', 'Enabled')
-                          : L('未开启', 'Off')}
-                      </SettingsStatusPill>
-                    </div>
+                    <SettingsStatusPill
+                      tone={enabled ? (activeBotOffline ? 'warn' : 'ok') : 'neutral'}
+                      dot
+                      size="xs"
+                    >
+                      {enabled
+                        ? activeBotOffline
+                          ? L('链路待恢复', 'Link Needs Fix')
+                          : L('已开启', 'Enabled')
+                        : L('未开启', 'Off')}
+                    </SettingsStatusPill>
                   }
                 />
 

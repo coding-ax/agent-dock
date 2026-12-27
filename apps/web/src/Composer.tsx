@@ -1358,6 +1358,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
               </span>
               <Switch
                 size="small"
+                className="shrink-0"
                 checked={editorMode === 'plain'}
                 disabled={draftSubmitting}
                 aria-label={editorMode === 'plain' ? L('切回富文本输入模式', 'Switch to rich text input mode') : L('切换为纯文本输入模式', 'Switch to plain text input mode')}

@@ -104,19 +104,19 @@ export interface SettingsStatusPillProps {
 const STATUS_PILL_STYLES: Record<SettingsStatusTone, { pill: string; dot: string }> = {
   ok: {
     pill: 'border-emerald-200/80 bg-emerald-50 text-emerald-700',
-    dot: 'bg-emerald-500'
+    dot: 'bg-success'
   },
   warn: {
     pill: 'border-amber-200/85 bg-amber-50 text-amber-800',
-    dot: 'bg-amber-500'
+    dot: 'bg-warning'
   },
   error: {
     pill: 'border-red-200/85 bg-red-50 text-red-700',
-    dot: 'bg-red-500'
+    dot: 'bg-danger'
   },
   info: {
     pill: 'border-blue-200/80 bg-blue-50 text-blue-700',
-    dot: 'bg-blue-500'
+    dot: 'bg-info'
   },
   accent: {
     pill: 'border-accent/25 bg-accent-soft text-accent',

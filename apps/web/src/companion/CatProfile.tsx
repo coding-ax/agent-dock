@@ -13,6 +13,14 @@ import { bi, useBi } from '../i18n';
 import { focusInvalidField } from '../settings/form-validation';
 import { SettingsDirtyBar, SettingsDisclosureSection, SettingsStatusPill } from '../settings/SettingsPrimitives';
 import { useSettingsDirtyGuard } from '../settings/settings-context';
+import { SlidingSegmented } from '../ui-controls';
+
+type CatRhythmPreset = 'relaxed' | 'balanced' | 'strict';
+const CAT_RHYTHM_MULTIPLIER: Record<CatRhythmPreset, number> = {
+  relaxed: 1.5,
+  balanced: 1,
+  strict: 0.7
+};
 
 const errorText = (error: unknown) => error instanceof Error ? error.message : bi("操作失败", "Action failed");
 const catStateLabel: Record<CatRecord['state'], string> = { get active() { return bi("在岗", "Active"); }, get retired() { return bi("已退休", "Retired"); }, get released() { return bi("已解除", "Released"); }, get aborted() { return bi("没接上班", "Did not start"); } };
@@ -155,7 +163,7 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
         <button type="button" disabled={!cat || maintenanceRunning || runNow.isPending || Boolean(runningHandoff)} onClick={() => runNow.mutate()} className="inline-flex h-10 items-center gap-1.5 rounded-lg border border-zinc-200 px-3 text-[12.5px] text-zinc-700 hover:bg-zinc-50 disabled:opacity-40 sm:h-8 sm:px-2.5 sm:text-[12px]">
           {maintenanceRunning || runNow.isPending ? <LoaderCircle size={13} className="animate-spin"/> : <Brush size={13}/>}{maintenanceRunning ? L("正在整理…", "Tidying…") : L("立即整理", "Tidy Now")}
         </button>
-        <button type="button" disabled={!cat} onClick={() => onOpenCeremony(proposal?.id ?? runningHandoff?.id)} className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-[12.5px] font-medium text-white hover:bg-zinc-700 disabled:opacity-40 sm:h-8 sm:px-2.5 sm:text-[12px]">
+        <button type="button" disabled={!cat} onClick={() => onOpenCeremony(proposal?.id ?? runningHandoff?.id)} className="inline-flex h-10 items-center gap-1.5 rounded-lg bg-accent px-3 text-body font-medium text-accent-fg hover:bg-accent/90 disabled:opacity-40 sm:h-8 sm:px-2.5">
           {runningHandoff ? L("查看交接进度", "View Handover") : proposal ? L("交接提议待确认", "Handover Pending") : L("交接仪式", "Handover Ceremony")}
         </button>
       </div>
@@ -176,10 +184,34 @@ export function CatProfile({ onOpenSession, onOpenCeremony }: { onOpenSession(id
     </div>}
 
     <div className="mt-3 space-y-2.5">
+      <div className="flex flex-col gap-2 rounded-xl border border-zinc-200/80 bg-white px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+        <div className="min-w-0">
+          <div className="text-body font-medium text-zinc-900">{L('维护节奏预设', 'Maintenance Rhythm')}</div>
+          <div className="mt-0.5 text-caption text-zinc-500">{L('按节奏一键调节整理与交接频率，需要精细数值可在下方展开自定义。', 'Pick a rhythm preset for tidying and handover, or customize exact thresholds below.')}</div>
+        </div>
+        <div className="w-full shrink-0 sm:w-[216px]">
+          <SlidingSegmented<CatRhythmPreset>
+            ariaLabel={L('维护节奏预设', 'Maintenance Rhythm')}
+            size="sm"
+            value={config.maxAutoRunsPerDay <= 2 ? 'relaxed' : config.maxAutoRunsPerDay >= 5 ? 'strict' : 'balanced'}
+            onChange={preset => {
+              const runs = preset === 'relaxed' ? 2 : preset === 'strict' ? 5 : 3;
+              const foldHours = Math.round(48 * CAT_RHYTHM_MULTIPLIER[preset]);
+              save.mutate({ maxAutoRunsPerDay: runs, foldClosedAfterHours: foldHours });
+            }}
+            options={[
+              { value: 'relaxed', label: L('轻松', 'Relaxed') },
+              { value: 'balanced', label: L('均衡', 'Balanced') },
+              { value: 'strict', label: L('严谨', 'Strict') }
+            ]}
+          />
+        </div>
+      </div>
+
       <SettingsDisclosureSection
         groupId="cat-lifecycle-advanced"
         icon={SlidersHorizontal}
-        title={L('生命周期阈值与自动整理动作', 'Lifecycle Thresholds & Auto-Maintenance')}
+        title={L('自定义阈值与自动动作', 'Custom Thresholds & Auto-Actions')}
         description={L(`调整 ${METRIC_KEYS.length} 项指标的整理档 / 交接档阈值（累计 Token 支持 200m / 1b 简写）及自动整理、交接提议与超期便签开关。`, `Tune tidy/handover thresholds across ${METRIC_KEYS.length} metrics (tokens accept 200m / 1b) and toggle automatic maintenance or handover proposals.`)}
         customizedCount={Object.keys(changed).length}
         customizedLabel={L(`待保存 ${Object.keys(changed).length} 项`, `${Object.keys(changed).length} unsaved`)}

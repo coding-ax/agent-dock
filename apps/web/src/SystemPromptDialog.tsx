@@ -62,7 +62,7 @@ export function SystemPromptDialog({ session, onClose }: { session: Session; onC
       role="dialog"
       aria-modal="true"
       aria-label={L("系统提示词", "System Prompt")}
-      className="ui-dialog flex max-h-[84dvh] w-full max-w-2xl flex-col overflow-hidden rounded-[14px] border border-zinc-200 bg-white shadow-[0_24px_80px_rgba(24,24,27,.2)] outline-none"
+      className="ui-dialog flex max-h-[84dvh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-elevated shadow-3 outline-none"
     >
       <div className="flex shrink-0 items-start gap-2 border-b border-zinc-100 px-4 py-3">
         <div className="min-w-0 flex-1">

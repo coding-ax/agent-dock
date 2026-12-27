@@ -309,7 +309,7 @@ export function UsageDashboardDialog({
         role="dialog"
         aria-modal="true"
         aria-label={L('消耗看板', 'Usage Dashboard')}
-        className="ui-dialog flex h-[100dvh] max-h-[100dvh] w-full max-w-[1200px] flex-col overflow-hidden rounded-none border-0 bg-white text-zinc-900 shadow-2xl sm:h-[min(92dvh,980px)] sm:rounded-2xl sm:border sm:border-zinc-200"
+        className="ui-dialog flex h-[100dvh] max-h-[100dvh] w-full max-w-[1200px] flex-col overflow-hidden rounded-none border-0 bg-elevated text-zinc-900 shadow-3 sm:h-[min(92dvh,980px)] sm:rounded-2xl sm:border sm:border-zinc-200"
       >
         {/* Header：仅留标题 + 刷新/关闭，零冗余副标题 */}
         <header className="flex shrink-0 items-center justify-between gap-3 border-b border-zinc-200 px-3.5 py-3 sm:px-5 sm:py-3.5">

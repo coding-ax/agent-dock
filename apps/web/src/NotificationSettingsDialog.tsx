@@ -763,7 +763,7 @@ export function NotificationSettingsDialog({
         aria-label={embedded ? undefined : L("通知设置", "Notification Settings")}
         className={embedded
           ? 'flex min-h-0 flex-1 flex-col bg-white'
-          : 'ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-white shadow-[0_24px_80px_rgba(0,0,0,.28)] sm:h-[min(740px,calc(100dvh-2.5rem))] sm:max-w-[760px] sm:rounded-[14px] sm:border'}
+          : 'ui-dialog flex h-[100dvh] w-full max-w-none flex-col overflow-hidden rounded-none border-0 border-zinc-200 bg-elevated shadow-3 sm:h-[min(740px,calc(100dvh-2.5rem))] sm:max-w-[760px] sm:rounded-2xl sm:border'}
       >
         {/* 顶栏（仅独立弹窗保留大顶栏；嵌入配置中心时移除重复顶栏改由紧凑 SectionHeader 承载） */}
         {!embedded && (

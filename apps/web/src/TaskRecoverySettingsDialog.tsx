@@ -205,7 +205,7 @@ export function TaskRecoverySettingsDialog({
       data-testid="task-recovery-settings-dialog"
       className={embedded
         ? (flat ? 'flex flex-col rounded-xl border border-zinc-200/80 bg-white' : 'flex min-h-0 flex-1 flex-col overflow-hidden')
-        : 'ui-dialog flex max-h-[90dvh] w-full max-w-[580px] flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-[rgb(var(--surface))] shadow-[0_24px_60px_rgba(12,13,16,.24)]'}
+        : 'ui-dialog flex max-h-[90dvh] w-full max-w-[580px] flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-elevated shadow-3'}
     >
       {!flat ? (
         <header className={`flex items-start gap-3 border-b ${embedded ? 'border-zinc-100 px-4 py-3 sm:px-5' : 'border-zinc-200 px-4 py-3.5 sm:px-5'}`}>
@@ -232,8 +232,8 @@ export function TaskRecoverySettingsDialog({
                 </span>
               )}
             </div>
-            <p className="mt-0.5 text-[12px] leading-5 text-zinc-500">
-              {L("覆盖 Web 端、飞书群聊/私聊、普通托管群及非小猫定时任务；守护进程重启导致被动中断时按护栏安全恢复。", "Covers Web, Lark group/DM, hosted groups, and non-companion schedules when passively interrupted by daemon restarts.")}
+            <p className="mt-0.5 text-caption leading-5 text-zinc-500">
+              {L("覆盖 Web 端、飞书群聊/私聊与非小猫定时任务；服务重启中断时按策略安全恢复。", "Covers Web, Lark chats, and scheduled tasks when interrupted by a service restart.")}
             </p>
           </div>
           {!embedded && (
@@ -293,7 +293,7 @@ export function TaskRecoverySettingsDialog({
                   >
                     <span className={`mt-1 grid h-4 w-4 shrink-0 place-items-center rounded-full border ${
                       selected
-                        ? 'border-zinc-900 bg-zinc-900 text-white'
+                        ? 'border-accent bg-accent text-accent-fg'
                         : 'border-zinc-300 bg-white'
                     }`}>
                       {selected && <Check size={10} strokeWidth={3}/>}
@@ -332,9 +332,8 @@ export function TaskRecoverySettingsDialog({
               {/* 安全护栏 */}
               <section className={`overflow-hidden rounded-xl border border-zinc-200 bg-white transition-opacity ${disabledGuardrails ? 'opacity-55' : ''}`}>
             <div className="flex items-center gap-2 border-b border-zinc-100 px-3.5 py-2.5">
-              <ShieldCheck size={15} className="shrink-0 text-emerald-600 dark:text-emerald-400"/>
-              <h3 className="text-[13px] font-semibold text-zinc-900">{L("安全护栏", "Safety Guardrails")}</h3>
-              <span className="ml-auto text-[11px] text-zinc-400">{L("防重启风暴 · 防重复副作用", "Anti-loop · Idempotency guard")}</span>
+              <ShieldCheck size={15} className="shrink-0 text-success"/>
+              <h3 className="text-body font-semibold text-zinc-900">{L("安全护栏", "Safety Guardrails")}</h3>
             </div>
 
             <div className="divide-y divide-zinc-100">
@@ -451,10 +450,10 @@ export function TaskRecoverySettingsDialog({
               <ShieldAlert size={13} className="shrink-0 text-amber-600 dark:text-amber-400"/>
               <span>{L("内置硬性排除与防重复副作用机制", "Built-in Exclusions & Side-Effect Guards")}</span>
             </div>
-            <ul className="mt-1.5 space-y-1 text-[11.5px] leading-5 text-zinc-600">
-              <li>{L("• 严格排除「用户手动停止」（user_stopped）与已完成任务，绝不擅自重启用户取消的工作。", "• Strictly excludes user-stopped and completed tasks — never restarts cancelled work.")}</li>
-              <li>{L("• 严格排除主小猫自身及小猫督办（assistant_tasks）接管的侧边任务，避免双重恢复冲突。", "• Excludes the companion and companion-supervised side tasks to prevent double recovery.")}</li>
-              <li>{L("• 续跑轮次自动注入断点自检 Prompt，要求先核对工作区状态，严禁重复发消息/发版/删除等外部副作用操作。", "• Injects a checkpoint verification prompt so the Agent inspects workspace state and never repeats side-effect actions.")}</li>
+            <ul className="mt-1.5 space-y-1 text-caption leading-5 text-zinc-600">
+              <li>{L("• 排除手动停止与已完成任务，不会重启你主动取消的工作。", "• Excludes manually stopped and completed tasks — never restarts cancelled work.")}</li>
+              <li>{L("• 排除小猫主会话及其督办任务，避免重复恢复冲突。", "• Excludes the companion and companion-supervised side tasks to prevent double recovery.")}</li>
+              <li>{L("• 续跑前先核对当前工作区状态，避免重复发消息、发版或删除。", "• Verifies workspace state before resuming so side-effect actions are not repeated.")}</li>
             </ul>
           </section>
 
