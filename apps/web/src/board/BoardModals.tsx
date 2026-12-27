@@ -123,7 +123,7 @@ export function CreateBoardModal({
     <ExitGate open={open}>
       {open ? (
         <div className="ui-overlay fixed inset-0 z-50 flex items-center justify-center bg-scrim/35 p-4">
-          <div role="dialog" aria-modal="true" aria-label={L("新建看板", "New Board")} className="ui-dialog w-full max-w-[520px] overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_64px_rgba(15,23,42,.22)]">
+          <div role="dialog" aria-modal="true" aria-label={L("新建看板", "New Board")} className="ui-dialog w-full max-w-[520px] overflow-hidden rounded-2xl border border-zinc-200 bg-elevated shadow-3">
             <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-3.5">
               <div className="flex items-center gap-2">
                 <h2 className="text-[15px] font-semibold text-zinc-900">{L("新建看板", "New Board")}</h2>
@@ -338,7 +338,7 @@ export function CreateBoardModal({
             type="button"
             disabled={busy || (tab === 'create' ? !name.trim() : !importJson.trim())}
             onClick={tab === 'create' ? submitCreate : submitImport}
-            className="ui-press inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[12.5px] font-medium text-white hover:bg-zinc-700 disabled:opacity-45"
+            className="ui-press inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent px-4 text-body font-medium text-accent-fg hover:bg-accent/90 disabled:opacity-45"
           >
             {busy && <LoaderCircle size={13} className="animate-spin"/>}
             {tab === 'create' ? L("创建看板", "Create Board") : L("导入并打开", "Import & Open")}
@@ -440,7 +440,7 @@ export function ColumnEditorModal({
     <ExitGate open={open}>
       {open ? (
         <div className="ui-overlay fixed inset-0 z-50 flex items-center justify-center bg-scrim/35 p-4">
-          <div role="dialog" aria-modal="true" aria-label={editing ? L("编辑列", "Edit Column") : L("新建列", "Add Column")} className="ui-dialog w-full max-w-[480px] overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_64px_rgba(15,23,42,.22)]">
+          <div role="dialog" aria-modal="true" aria-label={editing ? L("编辑列", "Edit Column") : L("新建列", "Add Column")} className="ui-dialog w-full max-w-[480px] overflow-hidden rounded-2xl border border-zinc-200 bg-elevated shadow-3">
             <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-3.5">
               <h2 className="text-[15px] font-semibold text-zinc-900">{editing ? L(`编辑列「${editing.name}」`, `Edit Column "${editing.name}"`) : L("新建自定义列", "New Custom Column")}</h2>
               <button type="button" aria-label={L("关闭", "Close")} onClick={onClose} className="ui-press grid h-7 w-7 place-items-center rounded-lg text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800">
@@ -485,7 +485,7 @@ export function ColumnEditorModal({
                   onClick={() => setColor(opt.value)}
                   className={`inline-flex h-8 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors ${
                     color === opt.value
-                      ? 'border-zinc-900 bg-zinc-900 text-white'
+                      ? 'border-accent bg-accent text-accent-fg'
                       : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
                   }`}
                 >
@@ -605,7 +605,7 @@ export function ColumnEditorModal({
             type="button"
             disabled={busy || !name.trim() || recencyInvalid}
             onClick={submit}
-            className="ui-press inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[12.5px] font-medium text-white hover:bg-zinc-700 disabled:opacity-45"
+            className="ui-press inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent px-4 text-body font-medium text-accent-fg hover:bg-accent/90 disabled:opacity-45"
           >
             {busy && <LoaderCircle size={13} className="animate-spin"/>}
             {editing ? L("保存列设置", "Save Column") : L("添加列", "Add Column")}
@@ -695,7 +695,7 @@ export function AddCardModal({
     <ExitGate open={open && Boolean(column)}>
       {open && column ? (
         <div className="ui-overlay fixed inset-0 z-50 flex items-center justify-center bg-scrim/35 p-4">
-          <div role="dialog" aria-modal="true" aria-label={L(`向「${localizeBoardColumnName(column.name, locale)}」添加卡片`, `Add card to "${localizeBoardColumnName(column.name, locale)}"`)} className="ui-dialog w-full max-w-[480px] overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-[0_24px_64px_rgba(15,23,42,.22)]">
+          <div role="dialog" aria-modal="true" aria-label={L(`向「${localizeBoardColumnName(column.name, locale)}」添加卡片`, `Add card to "${localizeBoardColumnName(column.name, locale)}"`)} className="ui-dialog w-full max-w-[480px] overflow-hidden rounded-2xl border border-zinc-200 bg-elevated shadow-3">
             <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-3.5">
               <h2 className="truncate text-[14.5px] font-semibold text-zinc-900">{L(`添加到「${localizeBoardColumnName(column.name, locale)}」`, `Add to "${localizeBoardColumnName(column.name, locale)}"`)}</h2>
               <button type="button" aria-label={L("关闭", "Close")} onClick={onClose} className="ui-press grid h-7 w-7 place-items-center rounded-lg text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800">
@@ -778,7 +778,7 @@ export function AddCardModal({
                   type="button"
                   disabled={busy || !noteTitle.trim()}
                   onClick={submitNote}
-                  className="ui-press inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[12.5px] font-medium text-white hover:bg-zinc-700 disabled:opacity-45"
+                  className="ui-press inline-flex h-8 items-center gap-1.5 rounded-lg bg-accent px-4 text-body font-medium text-accent-fg hover:bg-accent/90 disabled:opacity-45"
                 >
                   {busy && <LoaderCircle size={13} className="animate-spin"/>}
                   

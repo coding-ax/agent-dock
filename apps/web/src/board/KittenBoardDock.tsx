@@ -194,7 +194,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
           <button
             type="button"
             onClick={nav.goAdopt}
-            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-zinc-900 px-3.5 text-[12.5px] font-medium text-white transition-transform hover:bg-zinc-700 active:scale-95"
+            className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-full bg-accent px-3.5 text-body font-medium text-accent-fg transition-transform hover:bg-accent/90 active:scale-95"
           >
             <PawPrint size={13}/>
             
@@ -369,7 +369,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
                   aria-label={L("发送给主小猫", "Send to companion")}
                   disabled={!prompt.trim() || askMutation.isPending}
                   onClick={() => submitPrompt()}
-                  className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-zinc-900 text-white transition-all hover:bg-zinc-700 active:scale-95 disabled:opacity-35"
+                  className="grid h-7 w-7 shrink-0 place-items-center rounded-lg bg-accent text-accent-fg transition-all hover:bg-accent/90 active:scale-95 disabled:opacity-35"
                 >
                   {askMutation.isPending ? <LoaderCircle size={13} className="animate-spin"/> : <Send size={12.5}/>}
                 </button>
@@ -384,7 +384,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
                 onClick={toggleKittenChat}
                 className={`ui-press inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border px-2.5 text-[12px] font-medium transition-colors ${
                   kittenChatOpen
-                    ? 'border-zinc-900 bg-zinc-900 text-white'
+                    ? 'border-accent bg-accent text-accent-fg'
                     : 'border-zinc-200 bg-white/85 text-zinc-700 hover:bg-zinc-100'
                 }`}
               >
@@ -489,7 +489,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
                 aria-label={L("发送", "Send")}
                 disabled={!prompt.trim() || askMutation.isPending}
                 onClick={() => submitPrompt()}
-                className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-zinc-900 text-white disabled:opacity-40"
+                className="grid h-10 w-10 shrink-0 place-items-center rounded-xl bg-accent text-accent-fg disabled:opacity-40"
               >
                 {askMutation.isPending ? <LoaderCircle size={15} className="animate-spin"/> : <Send size={15}/>}
               </button>
@@ -520,7 +520,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
             <button
               type="button"
               onClick={toggleKittenChat}
-              className="ui-press inline-flex h-8 shrink-0 items-center gap-1 rounded-full bg-zinc-900 px-3 text-[12px] font-medium text-white"
+              className="ui-press inline-flex h-8 shrink-0 items-center gap-1 rounded-full bg-accent px-3 text-caption font-medium text-accent-fg"
             >
               <MessageSquare size={12}/>
               

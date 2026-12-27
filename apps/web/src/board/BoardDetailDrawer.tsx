@@ -523,7 +523,7 @@ export function BoardDetailDrawer({
                         onClick={() => moveColMutation.mutate(col.id)}
                         className={`inline-flex h-7 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors ${
                           active
-                            ? 'border-zinc-900 bg-zinc-900 text-white'
+                            ? 'border-accent bg-accent text-accent-fg'
                             : 'border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-50'
                         }`}
                       >
@@ -540,7 +540,7 @@ export function BoardDetailDrawer({
                   type="button"
                   disabled={saveNoteMutation.isPending}
                   onClick={() => saveNoteMutation.mutate()}
-                  className="ui-press inline-flex h-9 items-center gap-1.5 rounded-xl bg-zinc-900 px-4 text-[13px] font-medium text-white hover:bg-zinc-700 disabled:opacity-50"
+                  className="ui-press inline-flex h-9 items-center gap-1.5 rounded-xl bg-accent px-4 text-body font-medium text-accent-fg hover:bg-accent/90 disabled:opacity-50"
                 >
                   {saveNoteMutation.isPending
                     ? <LoaderCircle size={13} className="animate-spin"/>

@@ -7,5 +7,6 @@ export const REFACTORED_TSX_FILES: readonly string[] = [
   'copilot-hub/HubToast.tsx',
   'mobile/MobileToast.tsx',
   'mobile/SheetHost.tsx',
-  'Composer.tsx'
+  'Composer.tsx',
+  'board/BoardCard.tsx'
 ];

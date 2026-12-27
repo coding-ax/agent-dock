@@ -139,13 +139,13 @@ export const BoardColumn = memo(function BoardColumn({
           </button>
         </HoverTooltip>
         <span className={`mt-2 h-2 w-2 rounded-full ${colorStyle.dot}`}/>
-        <span className={`mt-1.5 rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums ${wipExceeded ? 'bg-red-100 text-red-700' : colorStyle.badge}`}>
+        <span className={`mt-1.5 rounded-full px-1.5 py-0.5 text-micro font-medium tabular-nums ${wipExceeded ? 'bg-red-100 text-danger' : 'bg-zinc-100 text-zinc-500'}`}>
           {column.items.length}
         </span>
         <button
           type="button"
           onClick={() => onToggleCollapse(column)}
-          className="mt-3 flex-1 overflow-hidden text-[12.5px] font-medium tracking-wide text-zinc-600 transition-colors hover:text-zinc-900 [writing-mode:vertical-rl]"
+          className="mt-3 flex-1 overflow-hidden text-body font-medium tracking-wide text-zinc-600 transition-colors hover:text-zinc-900 [writing-mode:vertical-rl]"
         >
           {displayName}
         </button>
@@ -167,7 +167,7 @@ export const BoardColumn = memo(function BoardColumn({
       } ${isColumnDragging ? 'opacity-45' : ''}`}
     >
       {/* 列头 */}
-      <header className="relative z-10 flex shrink-0 items-center gap-1 px-2.5 pb-2 pt-2.5">
+      <header className="relative z-10 flex h-9 shrink-0 items-center gap-1.5 px-2.5">
         {!mobileFullWidth && (
           <button
             type="button"
@@ -184,15 +184,15 @@ export const BoardColumn = memo(function BoardColumn({
 
         <h3
           onDoubleClick={() => onEditColumn(column)}
-          className="min-w-0 flex-1 truncate text-[13px] font-semibold text-zinc-800"
+          className="min-w-0 flex-1 truncate text-body font-medium text-zinc-800"
           title={displayName}
         >
           {displayName}
         </h3>
 
         <span
-          className={`inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-[11px] font-semibold tabular-nums ${
-            wipExceeded ? 'bg-red-100 text-red-700' : colorStyle.badge
+          className={`inline-flex shrink-0 items-center gap-0.5 rounded-full px-1.5 py-0.5 text-micro font-medium tabular-nums ${
+            wipExceeded ? 'bg-red-100 text-danger' : 'text-zinc-500'
           }`}
         >
           {wipExceeded && <AlertTriangle size={10}/>}
