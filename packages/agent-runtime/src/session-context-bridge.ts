@@ -1,4 +1,4 @@
-import type { TaskRecord } from '@agent-dock/agent-dock-shared';
+import { stripLegacyUnmanagedBackgroundNotice, type TaskRecord } from '@agent-dock/agent-dock-shared';
 
 export interface ContextBridgeOptions {
   /** 正在重试/发起的当前任务 ID，不能把自己写进历史摘要。 */
@@ -40,7 +40,7 @@ export function buildSessionContextBridge(
 
   const eligible = [...tasks]
     .filter(task => task.id !== options.excludeTaskId)
-    .filter(task => task.status === 'completed' || (task.status === 'interrupted' && Boolean(task.finalText?.trim())))
+    .filter(task => task.status === 'completed' || (task.status === 'interrupted' && Boolean(stripLegacyUnmanagedBackgroundNotice(task.finalText ?? '').trim())))
     .filter(task => Boolean(task.prompt?.trim()))
     .sort((left, right) => left.createdAt.localeCompare(right.createdAt));
 
@@ -55,8 +55,9 @@ export function buildSessionContextBridge(
     const task = recent[i]!;
     const turnNumber = eligible.length - recent.length + i + 1;
     const userText = truncateMiddleOrTail(task.prompt, maxUserChars);
-    const assistantText = task.finalText?.trim()
-      ? truncateMiddleOrTail(task.finalText, maxAssistantChars)
+    const sanitizedFinalText = task.finalText ? stripLegacyUnmanagedBackgroundNotice(task.finalText).trim() : '';
+    const assistantText = sanitizedFinalText
+      ? truncateMiddleOrTail(sanitizedFinalText, maxAssistantChars)
       : undefined;
     const block = assistantText
       ? `[第 ${turnNumber} 轮 · 用户]\n${userText}\n[第 ${turnNumber} 轮 · 助手]\n${assistantText}`

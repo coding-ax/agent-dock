@@ -3139,6 +3139,9 @@ export class AgentDockRuntime {
             }
             if (currentGuard.detected && outcome.status === 'completed' && !this.interruptedTurns.has(id)) {
               const noticeMarkdown = formatUnmanagedBackgroundNotice(currentGuard);
+              // 仅落盘结构化 status 事件，绝不伪造 role:'assistant' text 事件，也绝不污染 outcome.finalText / task.finalText，
+              // 确保前端/飞书按 AgentDock 系统提醒独立呈现，且不会经由上下文衔接回流到后续模型 prompt（Issue #203）。
+              await this.flushStream(id);
               await this.emit(id, 'status', {
                 state: 'acpx_sync_guard',
                 phase: 'unmanaged_background_notice',
@@ -3148,20 +3151,6 @@ export class AgentDockRuntime {
                 message: noticeMarkdown,
                 ...(currentGuard.unmanagedTools.length > 0 ? { tools: serializeTools(currentGuard.unmanagedTools) } : {})
               });
-              const hasTrailingOutputPluginXml = /<\/agentdock-[a-z][a-z0-9-]*>\s*$/i.test(outcome.finalText ?? '');
-              if (hasTrailingOutputPluginXml) {
-                const plainNotice = noticeMarkdown.replace(/^>\s*/, '').replace(/\*\*/g, '');
-                await this.emit(id, 'text', { role: 'assistant', text: `Warning: ${plainNotice}`, systemNotice: 'unmanaged_background' });
-                await this.flushStream(id);
-              } else {
-                const appendedChunk = outcome.finalText ? `\n\n${noticeMarkdown}` : noticeMarkdown;
-                await this.emit(id, 'text', { role: 'assistant', text: appendedChunk, systemNotice: 'unmanaged_background' });
-                await this.flushStream(id);
-                outcome = {
-                  ...outcome,
-                  finalText: outcome.finalText ? `${outcome.finalText}\n\n${noticeMarkdown}` : noticeMarkdown
-                };
-              }
             }
           }
         }

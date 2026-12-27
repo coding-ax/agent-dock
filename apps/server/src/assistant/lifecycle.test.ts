@@ -513,6 +513,18 @@ describe('handoff package', () => {
     const kitten = renderHandoffBriefing(buildHandoffPackage(packageInput({ predecessor: { ...packageInput().predecessor, lifeStage: 'kitten' } })));
     expect(kitten).toContain('退休时是幼猫');
     expect(kitten).not.toContain('幼猫猫');
+
+    // Issue #203：历史 task.finalText 末尾误拼的 runtime 提醒在交接包里必须被剥离，不污染下代 prompt
+    const legacyNotice = '> **⚠ AgentDock 后台任务提醒**：检测到本轮可能依赖宿主内置后台异步通知。ACPX 按轮次收口，本轮结束后该后台任务的退出、报错或完成事件**不会**自动同步到当前会话，也**不会**推送飞书通知。如需长时间无人值守并自动回报，请改用 `agent-dock task start` 或 `agent-dock schedule`，或稍后主动查询日志/进度。';
+    const sanitizedPkg = buildHandoffPackage(packageInput({
+      tasks: [
+        { id: 't_legacy', prompt: '启动长评估', finalText: `已启动脚本。\n\n${legacyNotice}`, status: 'completed', createdAt: iso(1) },
+        { id: 't_custom_example', prompt: '写一个提醒示例', finalText: '⚠ AgentDock 系统提醒：请先备份，再运行 agent-dock task start。', status: 'completed', createdAt: iso(2) }
+      ]
+    }));
+    expect(sanitizedPkg.recentTurns[0]?.reply).toBe('已启动脚本。');
+    expect(sanitizedPkg.recentTurns[0]?.reply).not.toContain('AgentDock 后台任务提醒');
+    expect(sanitizedPkg.recentTurns[1]?.reply).toBe('⚠ AgentDock 系统提醒：请先备份，再运行 agent-dock task start。');
   });
 });
 

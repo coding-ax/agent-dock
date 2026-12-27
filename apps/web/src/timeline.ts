@@ -1,7 +1,7 @@
 import type { DockEvent, Task } from './api';
 import { bi, getCurrentLocale } from './i18n';
 import { busyStates } from './session-states';
-import { ACP_IDLE_ASYNC_EVENT_SOURCE, agentWarningPrefix, isAgentStreamErrorText, isCarriedOverToolCall, isTurnActivity, isTurnStatusFailure, pickFinalAssistantEntry, stripAgentStreamErrorSuffix, summarizeHerderBlockedPrompt, type Locale } from '@agent-dock/agent-dock-shared';
+import { ACP_IDLE_ASYNC_EVENT_SOURCE, agentWarningPrefix, isAgentStreamErrorText, isCarriedOverToolCall, isSystemNoticeTextEvent, isTurnActivity, isTurnStatusFailure, pickFinalAssistantEntry, stripAgentStreamErrorSuffix, summarizeHerderBlockedPrompt, type Locale } from '@agent-dock/agent-dock-shared';
 
 /** 表情触发的轮次（飞书 reaction；也用于兼容历史静默触发记录）：没有用户气泡。 */
 export const EMOJI_TRIGGER_ORIGIN = 'emoji';
@@ -423,6 +423,33 @@ function applyTimelineEvent(state: TimelineBuildState, event: DockEvent, showRaw
         }
       }
     }
+    if (event.data?.state === 'acpx_sync_guard' && event.data?.phase === 'unmanaged_background_notice') {
+      state.breakAssistantTextMerge = true;
+      let existingIdx = -1;
+      for (let idx = timeline.length - 1; idx >= 0; idx -= 1) {
+        const item = timeline[idx]!;
+        if (item.type === 'text' && item.data.role === 'user') break;
+        if (item.type === 'warning' && item.data.warningKind === 'unmanaged_background') {
+          existingIdx = idx;
+          break;
+        }
+      }
+      const noticeEvent: TimelineEvent = {
+        ...event,
+        type: 'warning',
+        data: {
+          ...event.data,
+          warningKind: 'unmanaged_background',
+          systemNotice: 'unmanaged_background'
+        }
+      };
+      if (existingIdx >= 0) {
+        timeline[existingIdx] = noticeEvent;
+        renderSignatureCache.delete(noticeEvent);
+      } else {
+        timeline.push(noticeEvent);
+      }
+    }
     return;
   }
   if (event.type === 'task' || event.type === 'completed') return;
@@ -453,6 +480,30 @@ function applyTimelineEvent(state: TimelineBuildState, event: DockEvent, showRaw
   // 把回答切成两段，最终输出只剩后半句。原始日志面板里照样看得到。
   if (isCarriedOverToolCall(event)) return;
   const current = { ...event, data: { ...event.data } } as TimelineEvent;
+  // 兼容旧版（v0.4.48–v0.4.50）落盘的 systemNotice:'unmanaged_background' 文本事件：
+  // 绝不并入模型正文，也绝不走 Warning: 分支误标为「Agent 警告」；若本轮 status 已渲染独立系统提醒卡则直接去重。
+  if (current.type === 'text' && current.data.role !== 'user' && current.data.systemNotice === 'unmanaged_background') {
+    state.breakAssistantTextMerge = true;
+    let alreadyRendered = false;
+    for (let idx = timeline.length - 1; idx >= 0; idx -= 1) {
+      const item = timeline[idx]!;
+      if (item.type === 'text' && item.data.role === 'user') break;
+      if (item.type === 'warning' && item.data.warningKind === 'unmanaged_background') {
+        alreadyRendered = true;
+        break;
+      }
+    }
+    if (alreadyRendered) return;
+    const rawNoticeText = typeof current.data.text === 'string' ? current.data.text.replace(agentWarningPrefix, '').trim() : '';
+    current.type = 'warning';
+    current.data = {
+      ...current.data,
+      warningKind: 'unmanaged_background',
+      message: rawNoticeText
+    };
+    timeline.push(current);
+    return;
+  }
   const warning = warningText(current);
   if (warning) {
     const fingerprint = warning.toLocaleLowerCase();
@@ -487,7 +538,9 @@ function applyTimelineEvent(state: TimelineBuildState, event: DockEvent, showRaw
     const rawText = typeof current.data.text === 'string' ? current.data.text : '';
     const isAsyncNotice = current.data.source === ACP_IDLE_ASYNC_EVENT_SOURCE;
     const prevIsAsyncNotice = previous?.data?.source === ACP_IDLE_ASYNC_EVENT_SOURCE;
-    if (!state.breakAssistantTextMerge && !isAsyncNotice && !prevIsAsyncNotice && previous?.type === 'text' && (previous.data.role ?? 'assistant') !== 'user') {
+    const isSystemNotice = isSystemNoticeTextEvent(current);
+    const prevIsSystemNotice = previous ? isSystemNoticeTextEvent(previous) : false;
+    if (!state.breakAssistantTextMerge && !isAsyncNotice && !prevIsAsyncNotice && !isSystemNotice && !prevIsSystemNotice && previous?.type === 'text' && (previous.data.role ?? 'assistant') !== 'user') {
       previous.data.text = `${previous.data.text ?? ''}${rawText}`;
       previous.sequence = current.sequence;
       previous.timestamp = current.timestamp;
