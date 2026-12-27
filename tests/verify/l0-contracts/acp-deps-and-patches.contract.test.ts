@@ -1,5 +1,6 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { existsSync, readdirSync, readFileSync, realpathSync } from 'node:fs';
+import { chmod, copyFile, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -7,6 +8,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
+const REQUIRE_ARTIFACTS = process.env.VERIFY_REQUIRE_BUILD_ARTIFACTS === '1';
 const acpClientRequire = createRequire(resolve(REPO_ROOT, 'packages/acp-client/package.json'));
 const serverRequire = createRequire(resolve(REPO_ROOT, 'apps/server/package.json'));
 
@@ -268,8 +270,109 @@ rl.on('close', () => {
     verifyLarkModule(serverRequire('@larksuiteoapi/node-sdk'), 'workspace @larksuiteoapi/node-sdk');
 
     const vendoredLarkPath = resolve(REPO_ROOT, 'apps/server/dist/vendor/lark-sdk.cjs');
-    if (existsSync(vendoredLarkPath)) {
-      verifyLarkModule(serverRequire(vendoredLarkPath), 'dist/vendor/lark-sdk.cjs');
+    if (!existsSync(vendoredLarkPath)) {
+      if (REQUIRE_ARTIFACTS) {
+        throw new Error(`Missing required build artifact: ${vendoredLarkPath}. Run "pnpm build" first.`);
+      }
+      return;
     }
+    verifyLarkModule(serverRequire(vendoredLarkPath), 'dist/vendor/lark-sdk.cjs');
+  });
+
+  it('loads dist/vendor/lark-sdk.cjs without NODE_PATH in strict pnpm layout and preserves reconnect patches (#206)', async () => {
+    const vendoredLarkPath = resolve(REPO_ROOT, 'apps/server/dist/vendor/lark-sdk.cjs');
+    if (!existsSync(vendoredLarkPath)) {
+      if (REQUIRE_ARTIFACTS) {
+        throw new Error(`Missing required build artifact: ${vendoredLarkPath}. Run "pnpm build" first.`);
+      }
+      return;
+    }
+
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env };
+    delete cleanEnv.NODE_PATH;
+
+    const probeScript = `
+      const sdk = require(process.argv[1]);
+      for (const name of ['WSClient', 'EventDispatcher', 'LoggerLevel', 'registerApp', 'Client']) {
+        if (!(name in sdk)) throw new Error('Missing export: ' + name);
+      }
+      const httpClient = new sdk.Client({ appId: 'cli_l0_probe', appSecret: 'sec_l0_probe' });
+      if (!httpClient || typeof httpClient.httpInstance !== 'function') {
+        throw new Error('Client missing axios-backed httpInstance');
+      }
+      const wsClient = new sdk.WSClient({
+        appId: 'cli_l0_probe',
+        appSecret: 'sec_l0_probe',
+        wsConfig: {
+          reconnectMaxAttempts: 3,
+          reconnectBaseIntervalMs: 500,
+          reconnectMaxIntervalMs: 4000,
+          reconnectMultiplier: 2
+        }
+      });
+      if (typeof wsClient.applyReconnectOverrides !== 'function' || typeof wsClient.reconnectDelayMs !== 'function') {
+        throw new Error('Missing patched WSClient reconnect methods');
+      }
+      if (
+        wsClient.reconnectDelayMs(1, 500) !== 500
+        || wsClient.reconnectDelayMs(2, 500) !== 1000
+        || wsClient.reconnectDelayMs(3, 500) !== 2000
+        || wsClient.reconnectDelayMs(6, 500) !== 4000
+      ) {
+        throw new Error('Unexpected patched reconnectDelayMs schedule');
+      }
+      const ws = wsClient.wsConfig.getWS();
+      if (ws.reconnectCount !== 3 || ws.reconnectInterval !== 500) {
+        throw new Error('Unexpected wsConfig overrides: ' + JSON.stringify(ws));
+      }
+      process.stdout.write('LARK_VENDOR_ISOLATED_OK');
+    `;
+
+    const runIsolatedProbe = (targetPath: string, extraNodeArgs: string[], label: string) => {
+      const res = spawnSync(process.execPath, [...extraNodeArgs, '-e', probeScript, targetPath], {
+        cwd: tmpdir(),
+        env: cleanEnv,
+        encoding: 'utf8',
+        timeout: 15_000
+      });
+      expect(
+        res.status,
+        `${label} failed (status=${res.status}):\nstdout=${res.stdout}\nstderr=${res.stderr}`
+      ).toBe(0);
+      expect(res.stdout, `${label} missing probe marker`).toContain('LARK_VENDOR_ISOLATED_OK');
+    };
+
+    // 1. Direct load from workspace build output with NODE_PATH stripped (default & --preserve-symlinks)
+    runIsolatedProbe(vendoredLarkPath, [], 'workspace dist/vendor/lark-sdk.cjs (no NODE_PATH)');
+    runIsolatedProbe(
+      vendoredLarkPath,
+      ['--preserve-symlinks'],
+      'workspace dist/vendor/lark-sdk.cjs (no NODE_PATH, --preserve-symlinks)'
+    );
+
+    // 2. Detached strict-pnpm simulation in tmpdir where ONLY the direct dep symlink
+    //    @larksuiteoapi/node-sdk exists (no hoisted axios/qs/lodash/ws/protobufjs).
+    const isolatedRoot = await mkdtemp(join(tmpdir(), 'ad-l0-lark-strict-'));
+    tempDirs.push(isolatedRoot);
+    const isolatedVendorDir = join(isolatedRoot, 'dist', 'vendor');
+    const isolatedScopeDir = join(isolatedRoot, 'node_modules', '@larksuiteoapi');
+    await mkdir(isolatedVendorDir, { recursive: true });
+    await mkdir(isolatedScopeDir, { recursive: true });
+    const isolatedVendorPath = join(isolatedVendorDir, 'lark-sdk.cjs');
+    await copyFile(vendoredLarkPath, isolatedVendorPath);
+
+    const realLarkPkgDir = dirname(realpathSync(serverRequire.resolve('@larksuiteoapi/node-sdk/package.json')));
+    await symlink(
+      realLarkPkgDir,
+      join(isolatedScopeDir, 'node-sdk'),
+      process.platform === 'win32' ? 'junction' : 'dir'
+    );
+
+    runIsolatedProbe(isolatedVendorPath, [], 'detached strict-pnpm dir (no NODE_PATH)');
+    runIsolatedProbe(
+      isolatedVendorPath,
+      ['--preserve-symlinks'],
+      'detached strict-pnpm dir (no NODE_PATH, --preserve-symlinks)'
+    );
   });
 });

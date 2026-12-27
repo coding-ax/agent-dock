@@ -12,9 +12,46 @@ const localRequire = createRequire(import.meta.url);
 // 飞书 SDK 携带本地补丁（patches/@larksuiteoapi__node-sdk@*.patch：WS 重连次数上限 + 指数退避）。
 // pnpm patch 只在本 workspace 生效，全局安装的用户会拿到未打补丁的 SDK，因此补丁必须随包分发。
 // 方案：把已打补丁的 SDK 单独打成 dist/vendor/lark-sdk.cjs（CJS 格式，axios/ws 等依赖保持
-// external，在全局扁平化 node_modules 下可正常 require），业务代码通过 src/lark/sdk.ts 加载它。
+// external；通过 CJS banner 把 @larksuiteoapi/node-sdk 的真实 enclosing node_modules 追加到
+// module.paths，确保扁平 npm 与严格 pnpm workspace 下都无需 NODE_PATH 即可解析传递依赖），
+// 业务代码通过 src/lark/sdk.ts 加载它。
 // 不能直接打进 ESM 主 bundle：SDK 产物混用 require 与顶层 await，会触发模块格式冲突。
 const larkSdkEntry = join(dirname(localRequire.resolve('@larksuiteoapi/node-sdk/package.json')), 'lib', 'index.js');
+const larkSdkBanner = [
+  '"use strict";',
+  '(() => {',
+  '  if (typeof module === "undefined" || !Array.isArray(module.paths)) return;',
+  '  try {',
+  '    const fs = require("node:fs");',
+  '    const path = require("node:path");',
+  '    let resolvedPkg;',
+  '    try {',
+  '      resolvedPkg = require.resolve("@larksuiteoapi/node-sdk/package.json");',
+  '    } catch {',
+  '      resolvedPkg = require.resolve("@larksuiteoapi/node-sdk");',
+  '    }',
+  '    const candidates = [];',
+  '    try {',
+  '      candidates.push(fs.realpathSync(resolvedPkg));',
+  '    } catch {}',
+  '    if (!candidates.includes(resolvedPkg)) candidates.push(resolvedPkg);',
+  '    for (const pkgPath of candidates) {',
+  '      let dir = path.dirname(pkgPath);',
+  '      while (true) {',
+  '        if (path.basename(dir).toLowerCase() !== "node_modules") {',
+  '          const nodeModulesDir = path.join(dir, "node_modules");',
+  '          if (!module.paths.includes(nodeModulesDir) && fs.existsSync(nodeModulesDir)) {',
+  '            module.paths.push(nodeModulesDir);',
+  '          }',
+  '        }',
+  '        const parent = path.dirname(dir);',
+  '        if (parent === dir) break;',
+  '        dir = parent;',
+  '      }',
+  '    }',
+  '  } catch {}',
+  '})();'
+].join('\n');
 // claude-agent-acp 从 0.103 起只导出 "." 和 "./package.json"，不能再 deep import
 // dist/*。构建入口统一从 package.json 的 bin 字段解析，避免依赖内部目录结构。
 function packageBin(packageName, binName) {
@@ -61,7 +98,8 @@ await build({
 });
 
 // 单独把打补丁的飞书 SDK 打成 CJS vendor。SDK 的依赖（axios/ws/protobufjs/qs 等）保持 external：
-// 它们会从安装后的顶层 node_modules 解析。业务侧通过 src/lark/sdk.ts 加载该 vendor。
+// banner 在首条外部 require 前把 @larksuiteoapi/node-sdk 的 enclosing node_modules 追加到 module.paths，
+// 兼容扁平 npm 安装与严格 pnpm 隔离布局（不依赖 hoisted NODE_PATH）。业务侧通过 src/lark/sdk.ts 加载。
 const vendorDir = resolve(serverRoot, 'dist', 'vendor');
 mkdirSync(vendorDir, { recursive: true });
 await build({
@@ -71,7 +109,8 @@ await build({
   format: 'cjs',
   platform: 'node',
   target: 'node22',
-  packages: 'external'
+  packages: 'external',
+  banner: { js: larkSdkBanner }
 });
 
 // 内置 ACP 适配器（Claude / Codex）随包分发。两者及其纯 JS 依赖都能完整打进单个 ESM，
