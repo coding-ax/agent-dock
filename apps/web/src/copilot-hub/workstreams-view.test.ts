@@ -12,6 +12,15 @@ vi.mock('./useWorkstreams', () => ({
   useWorkstreams: () => makeHubStub(mockSnapshot),
   workstreamsQueryKey: ['copilot-hub', 'workstreams']
 }));
+vi.mock('./hub-store', async importOriginal => {
+  const actual = await importOriginal<typeof import('./hub-store')>();
+  const mockUseHubStore = ((selector?: (state: ReturnType<typeof actual.useHubStore.getState>) => unknown) => {
+    const state = { ...actual.useHubStore.getState(), boardView: 'workstreams' as const };
+    return selector ? selector(state) : state;
+  }) as typeof actual.useHubStore;
+  Object.assign(mockUseHubStore, actual.useHubStore);
+  return { ...actual, useHubStore: mockUseHubStore };
+});
 vi.mock('../companion/CompanionHeader', () => ({
   useMainSessionId: () => undefined
 }));

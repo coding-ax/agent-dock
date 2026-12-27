@@ -383,6 +383,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
             <Switch
               checked={draft.enabled}
               onChange={checked => patch({ enabled: checked })}
+              className="shrink-0"
               aria-label={L('启用语音对话开关', 'Toggle voice conversation')}
             />
           </div>
@@ -683,11 +684,11 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
           <div className="flex flex-col justify-center gap-2.5 pt-1">
             <label className="flex items-center justify-between gap-3 text-[12.5px] text-zinc-700">
               <span>{L('Live 面板自动流式播报正文', 'Auto-speak prose in Live panel')}</span>
-              <Switch size="small" checked={draft.autoSpeak} onChange={checked => patch({ autoSpeak: checked })}/>
+              <Switch size="small" className="shrink-0" checked={draft.autoSpeak} onChange={checked => patch({ autoSpeak: checked })}/>
             </label>
             <label className="flex items-center justify-between gap-3 text-[12.5px] text-zinc-700">
               <span>{L('语音模式静默注入简短口语提示', 'Inject hidden concise voice style hint')}</span>
-              <Switch size="small" checked={draft.injectVoiceStyleHint} onChange={checked => patch({ injectVoiceStyleHint: checked })}/>
+              <Switch size="small" className="shrink-0" checked={draft.injectVoiceStyleHint} onChange={checked => patch({ injectVoiceStyleHint: checked })}/>
             </label>
           </div>
         </div>
