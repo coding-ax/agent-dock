@@ -1,8 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import {
   ACP_IDLE_ASYNC_EVENT_SOURCE,
+  isIdleDiagnosticWarningLine,
+  isStandaloneIdleDiagnosticChunk,
   pickFinalAssistantText,
-  redactAsyncNoticeText
+  redactAsyncNoticeText,
+  stripIdleAsyncNoticeHeader,
+  stripLeadingIdleDiagnosticLines
 } from './index.js';
 
 describe('acp-async helpers (#160 stage 2)', () => {
@@ -29,5 +33,33 @@ describe('acp-async helpers (#160 stage 2)', () => {
       { type: 'text', data: { role: 'assistant', source: ACP_IDLE_ASYNC_EVENT_SOURCE, text: '后台异步通知' } }
     ]);
     expect(finalText).toBe('正常回答');
+  });
+
+  it('strips idle async markdown headers and identifies/strips leading CLI diagnostic warnings (#209)', () => {
+    expect(stripIdleAsyncNoticeHeader('🔔 **后台任务进展通知**\n\nWarning: clamping SessionEnd hook timeout to 3s')).toBe(
+      'Warning: clamping SessionEnd hook timeout to 3s'
+    );
+    expect(stripIdleAsyncNoticeHeader('⚠️ **后台任务异常通知**\n\n渲染进程 OOM。')).toBe('渲染进程 OOM。');
+    expect(stripIdleAsyncNoticeHeader('🔔 **后台任务完成通知**\n\n后台构建已完成。')).toBe('后台构建已完成。');
+    expect(stripIdleAsyncNoticeHeader('普通消息文本')).toBe('普通消息文本');
+
+    expect(isIdleDiagnosticWarningLine('Warning: clamping SessionEnd hook timeout to 3s in /Users/x/.codex/hooks.json')).toBe(true);
+    expect(isIdleDiagnosticWarningLine('⚠ Warning: deprecated flag')).toBe(true);
+    expect(isIdleDiagnosticWarningLine('[WARN] fallback to default profile')).toBe(true);
+    expect(isIdleDiagnosticWarningLine('(node:4123) [DEP0040] DeprecationWarning: punycode is deprecated')).toBe(true);
+    expect(isIdleDiagnosticWarningLine('后台构建已完成（含 1 条 Warning: unused var）')).toBe(false);
+
+    // 完整单条/多条诊断警告块被识别为独立诊断块；仅含前缀的分片返回 false 留待聚拢后剥离
+    expect(isStandaloneIdleDiagnosticChunk('Warning: clamping SessionEnd hook timeout to 3s')).toBe(true);
+    expect(isStandaloneIdleDiagnosticChunk('Warning: ')).toBe(false);
+    expect(isStandaloneIdleDiagnosticChunk('Warning:')).toBe(false);
+    expect(isStandaloneIdleDiagnosticChunk('(node:4123) [DEP0040] DeprecationWarning: punycode\n(Use `node --trace-deprecation ...` to show where the warning was created)')).toBe(true);
+    expect(isStandaloneIdleDiagnosticChunk('Warning: hook clamped\n后台构建已完成')).toBe(false);
+
+    // 仅剥离开头诊断行，保留后续真实通知与多行正文中的 Warning 行
+    expect(stripLeadingIdleDiagnosticLines('Warning: clamping SessionEnd hook timeout to 3s')).toBe('');
+    expect(stripLeadingIdleDiagnosticLines('Warning: clamping SessionEnd hook timeout to 3s\n\n后台构建已完成。')).toBe('后台构建已完成。');
+    const multiLineReport = '后台构建已完成，但有以下提示：\nWarning: bundle size exceeds 500KB';
+    expect(stripLeadingIdleDiagnosticLines(multiLineReport)).toBe(multiLineReport);
   });
 });

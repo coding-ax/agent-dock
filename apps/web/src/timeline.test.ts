@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { ACP_IDLE_ASYNC_EVENT_SOURCE } from '@agent-dock/agent-dock-shared';
-import { activityLabel, buildActivitySteps, thinkingTitle, buildTimeline, buildTimelineSections, eventRenderSignature, groupTimelineSections, hasLatestTurnOutput, isStreamingSection, isTurnOngoing, toolDisplayName, turnTimeBadge, type TimelineEvent } from './timeline';
+import { activityLabel, buildActivitySteps, thinkingTitle, buildTimeline, buildTimelineSections, eventRenderSignature, groupTimelineSections, hasLatestTurnOutput, isAsyncNoticeTurn, isCompactNoticeTurn, isStreamingSection, isTurnOngoing, toolDisplayName, turnTimeBadge, type TimelineEvent } from './timeline';
 
 const event = (sequence: number, type: string, data: any) => ({ id: `e${sequence}`, sequence, type, timestamp: '', data });
 
@@ -856,5 +856,74 @@ describe('send time on terminal segments', () => {
     expect(standaloneLegacy.filter(item => item.type === 'text' && item.data.role !== 'user')).toHaveLength(1);
     expect(standaloneLegacy.filter(item => item.type === 'warning')).toHaveLength(1);
     expect(standaloneLegacy.find(item => item.type === 'warning')?.data.warningKind).toBe('unmanaged_background');
+  });
+
+  it('strips async notice header before warning extraction & deduplicates historical idle Warning against formal-turn Warning (#209)', () => {
+    const warningBody = 'clamping SessionEnd hook timeout to 3s in /Users/codeax/.codex/hooks.json';
+    const rawEvents = [
+      {
+        ...event(1, 'text', {
+          text: `🔔 **后台任务进展通知**\n\nWarning: ${warningBody}`,
+          role: 'assistant',
+          source: ACP_IDLE_ASYNC_EVENT_SOURCE,
+          outcome: 'update',
+          taskId: 'async_warn_1'
+        }),
+        timestamp: '2026-12-28T07:00:00.000Z'
+      },
+      { ...event(2, 'text', { text: '检查状态', role: 'user', taskId: 'task-1' }), timestamp: '2026-12-28T07:00:05.000Z' },
+      { ...event(3, 'text', { text: `Warning: ${warningBody}`, role: 'assistant' }), timestamp: '2026-12-28T07:00:06.000Z' },
+      { ...event(4, 'text', { text: '状态正常。', role: 'assistant' }), timestamp: '2026-12-28T07:00:08.000Z' }
+    ];
+    const tasks = [{ id: 'task-1', sessionId: 's1', prompt: '检查状态', status: 'completed', createdAt: '2026-12-28T07:00:05.000Z', updatedAt: '2026-12-28T07:00:08.000Z' }];
+
+    // 1. 全量构建：两条同源 Warning 收敛为唯一 1 张 Agent 警告卡，不再保留「🔔 后台任务进展通知」纯文本
+    const full = buildTimeline(rawEvents, tasks);
+    expect(full.filter(item => item.type === 'warning')).toHaveLength(1);
+    expect(full.find(item => item.type === 'warning')).toMatchObject({
+      type: 'warning',
+      data: { warningKind: 'agent', text: warningBody }
+    });
+    expect(full.find(item => item.type === 'warning')?.data.source).toBeUndefined();
+    expect(full.filter(item => item.type === 'text' && item.data.role !== 'user').map(item => item.data.text)).toEqual(['状态正常。']);
+
+    // 2. 增量构建（事件流逐步到达）同样严格去重
+    const prefix = rawEvents.slice(0, 2);
+    const inc1 = buildTimeline(prefix, tasks);
+    expect(inc1.filter(item => item.type === 'warning')).toHaveLength(1);
+    const inc2 = buildTimeline(rawEvents, tasks);
+    expect(inc2.filter(item => item.type === 'warning')).toHaveLength(1);
+
+    // 3. 合成异步通知轮与独立警告轮不挂底栏时间槽（避免 mb-10 与模型元信息），正常轮次保留底栏时间
+    const sections = buildTimelineSections(full, tasks);
+    const turns = groupTimelineSections(sections);
+    expect(turns).toHaveLength(2);
+    expect(isCompactNoticeTurn(turns[0]!)).toBe(true);
+    expect(turnTimeBadge(turns[0]!)).toBeUndefined();
+    expect(isCompactNoticeTurn(turns[1]!)).toBe(false);
+    expect(turnTimeBadge(turns[1]!)).toEqual({ timestamp: '2026-12-28T07:00:08.000Z', align: 'left', kind: '完成' });
+
+    // 4. 真实后台异步通知仍独立成 turn-async-*，但作为紧凑通知轮不挂 turnTimeBadge
+    const realAsyncTimeline = buildTimeline([
+      { ...event(1, 'text', { text: '启动构建', role: 'user', taskId: 'task-a' }), timestamp: '2026-12-28T07:01:00.000Z' },
+      { ...event(2, 'text', { text: '已启动。', role: 'assistant' }), timestamp: '2026-12-28T07:01:02.000Z' },
+      {
+        ...event(3, 'text', {
+          text: '🔔 **后台任务完成通知**\n\n构建产物已就绪。',
+          role: 'assistant',
+          source: ACP_IDLE_ASYNC_EVENT_SOURCE,
+          outcome: 'completed',
+          taskId: 'async_ok_1'
+        }),
+        timestamp: '2026-12-28T07:01:20.000Z'
+      }
+    ]);
+    const realAsyncTurns = groupTimelineSections(buildTimelineSections(realAsyncTimeline, [
+      { id: 'task-a', sessionId: 's1', prompt: '启动构建', status: 'completed', createdAt: '2026-12-28T07:01:00.000Z', updatedAt: '2026-12-28T07:01:02.000Z' }
+    ]));
+    expect(realAsyncTurns).toHaveLength(2);
+    expect(isAsyncNoticeTurn(realAsyncTurns[1]!)).toBe(true);
+    expect(isCompactNoticeTurn(realAsyncTurns[1]!)).toBe(true);
+    expect(turnTimeBadge(realAsyncTurns[1]!)).toBeUndefined();
   });
 });

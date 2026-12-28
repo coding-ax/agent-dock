@@ -2,7 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { ACP_IDLE_ASYNC_EVENT_SOURCE } from '@agent-dock/agent-dock-shared';
 import { formatModelDisplayName, formatTurnExecutionMeta, SendTimeHint, TimelineTurn, UserMessageTime } from './SendTimeHint';
+import { TimelineItem } from './TimelineItems';
 import { formatSendTime } from './send-time';
 
 // 组件内部用 new Date() 判断「是不是今天」。夹具和冻结时钟都用本机时区构造，
@@ -114,12 +116,61 @@ describe('SendTimeHint', () => {
   });
 
   it('omits executionMeta gracefully when neither model nor reasoningEffort is present', () => {
-    expect(formatTurnExecutionMeta({ model: '', reasoningEffort: undefined })).toBeUndefined();
     expect(formatModelDisplayName('custom/model-x', [])).toBe('custom/model-x');
+    expect(formatTurnExecutionMeta({ model: '', reasoningEffort: undefined })).toBeUndefined();
     expect(formatTurnExecutionMeta({ model: 'gpt-5.4', locale: 'en' })).toEqual({
       label: 'gpt-5.4',
       title: 'Model: gpt-5.4'
     });
+  });
+
+  it('normalizes turn boundary margins for content-visibility: auto virtualization and renders compact async notice turns without mb-10 (#209)', () => {
+    const compactHtml = renderToStaticMarkup(createElement(TimelineTurn, {
+      turnId: 'turn-async-1',
+      containOffscreen: true,
+      compact: true,
+      children: createElement(TimelineItem, {
+        event: {
+          id: 'ev-async-1',
+          sequence: 10,
+          type: 'text',
+          timestamp,
+          data: {
+            role: 'assistant',
+            source: ACP_IDLE_ASYNC_EVENT_SOURCE,
+            outcome: 'completed',
+            text: '🔔 **后台任务完成通知**\n\n构建已完成，产物校验通过。'
+          }
+        },
+        final: true
+      })
+    }));
+    expect(compactHtml).toContain('data-timeline-turn="turn-async-1"');
+    expect(compactHtml).toContain('ui-timeline-turn-virtual');
+    expect(compactHtml).toContain('ui-timeline-turn-body');
+    expect(compactHtml).toContain('mb-4');
+    expect(compactHtml).not.toContain('ui-send-time-row');
+    expect(compactHtml).not.toContain('mb-10');
+    expect(compactHtml).toContain('data-async-notice=""');
+    expect(compactHtml).toContain('data-async-outcome="completed"');
+    expect(compactHtml).toContain('后台任务已完成');
+    expect(compactHtml).toContain('构建已完成，产物校验通过。');
+    expect(compactHtml).not.toContain('data-assistant-output');
+    expect(compactHtml).not.toContain('🔔');
+
+    const ongoingHtml = renderToStaticMarkup(createElement(TimelineTurn, {
+      turnId: 'turn-running-2',
+      children: createElement('p', null, '运行中')
+    }));
+    expect(ongoingHtml).toContain('ui-timeline-turn-body');
+    expect(ongoingHtml).toContain('mb-6');
+    expect(ongoingHtml).not.toContain('mb-10');
+
+    const css = readFileSync(new URL('./index.css', import.meta.url), 'utf8');
+    expect(css).toMatch(/\.ui-timeline-turn-virtual\s*\{[^}]*content-visibility:\s*auto/);
+    expect(css).toMatch(/\.ui-timeline-turn-virtual\s*\{[^}]*overflow-clip-margin:\s*36px/);
+    expect(css).toMatch(/\.ui-timeline-turn-body\s*>\s*:first-child[\s\S]*?margin-top:\s*0/);
+    expect(css).toMatch(/\.ui-timeline-turn-body\s*>\s*:last-child[\s\S]*?margin-bottom:\s*0/);
   });
 });
 

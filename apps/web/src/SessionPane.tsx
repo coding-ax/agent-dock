@@ -36,7 +36,7 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import { api, type Agent, type AgentModelsResult, type AggregatedSessionsResponse, type AssistantState, type AssistantTask, type DockEvent, type EngineCapabilities, type ExecutionEngineId, type LlmAssistContext, type Session, type SessionEngineMeta, type SessionUsageTurn, type SkillReference, type Task } from './api';
 import { AiTextAssistControl, useAiFlash } from './AiTextAssist';
-import { awaitsFirstOutput, bindOptimisticTask, buildTimeline, buildTimelineSections, EMOJI_TRIGGER_ORIGIN, groupTimelineSections, hasLatestTurnOutput, isStreamingSection, isTurnOngoing, optimisticRowKeys, startsImmediately, timelineRowKey, turnTimeBadge, waitingQueuedTasks, type OptimisticMessage, type TimelineSection, type TimelineTurn as TimelineTurnGroup } from './timeline';
+import { awaitsFirstOutput, bindOptimisticTask, buildTimeline, buildTimelineSections, EMOJI_TRIGGER_ORIGIN, groupTimelineSections, hasLatestTurnOutput, isCompactNoticeTurn, isStreamingSection, isTurnOngoing, optimisticRowKeys, startsImmediately, timelineRowKey, turnTimeBadge, waitingQueuedTasks, type OptimisticMessage, type TimelineSection, type TimelineTurn as TimelineTurnGroup } from './timeline';
 import { countRemainingHiddenTurns, countUserTurnsInEvents, createJumpRequestController, DETACHED_AROUND_RADIUS_TURNS, DETACHED_STEP_TURNS, expandVisibleCountForTurn, filterTasksForEventsWindow, findTurnIdForQuoteInEvents, findTurnIndexEntryForInboxCard, INITIAL_SERVER_TAIL_TURNS, INITIAL_VISIBLE_TURNS, mergeLoadedTurnsForNav, mergeNewerEventsPage, mergeOlderEventsPage, OLDER_SERVER_PAGE_TURNS, resolveOmitHistoricalTasksBefore, resolvePreservedVisibleTurnCount, sliceVisibleTurns, VISIBLE_TURN_STEP, type DetachedHistoryWindow } from './timeline-window';
 import { buildOptimisticInteractionPreview, collectPluginInteractions, samePluginInteractionsMap, type OptimisticPluginInteraction, type PersistedPluginInteraction } from './queued-task-display';
 import { ActivityPanel, SystemPromptBubble, TimelineItem } from './TimelineItems';
@@ -770,6 +770,7 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
   onSpeakMessage
 }: MemoizedTimelineTurnProps) {
   const L = useBi();
+  const compactTurn = isCompactNoticeTurn(turn);
   const time = turnTimeBadge(turn);
   let turnUserText: string | undefined;
   let turnFirstTaskId: string | undefined;
@@ -864,7 +865,7 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
 
   const lastSection = turn.sections.at(-1);
   let speakTarget: { id: string; text: string } | undefined;
-  if (!secondary && voiceEnabled) {
+  if (!secondary && voiceEnabled && !compactTurn) {
     for (let i = turn.sections.length - 1; i >= 0; i--) {
       const sec = turn.sections[i]!;
       if (sec.kind !== 'event') continue;
@@ -942,7 +943,7 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
           <span aria-hidden="true" className="h-px flex-1 bg-zinc-200/60"/>
         </div>
       )}
-      <TimelineTurn turnId={turn.turnId} time={time} executionMeta={turnExecutionMeta} containOffscreen={containOffscreen} voiceAction={turnVoiceAction}>
+      <TimelineTurn turnId={turn.turnId} time={time} executionMeta={turnExecutionMeta} containOffscreen={containOffscreen} compact={compactTurn} voiceAction={turnVoiceAction}>
         {turn.sections.map(section => {
           const selectionId = sectionSelectionId(section);
           const exportable = isExportableSection(section);

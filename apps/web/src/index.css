@@ -213,12 +213,27 @@ html[data-theme="dark"] .ui-user-bubble .ui-inline-code {
    触摸屏没有 hover，直接常驻成一行 11px 小字，不把信息锁在悬停里。 */
 .ui-send-time,
 .ui-turn-execution-meta { opacity: 1; }
-/* 已收口的历史轮次：离屏时跳过布局与绘制，记忆首次测量后的真实高度，显著降低超长对话滚动与重排开销。 */
+/* 已收口的历史轮次：离屏时跳过布局与绘制，记忆首次测量后的真实高度，显著降低超长对话滚动与重排开销。
+   设置 overflow-clip-margin 避免 contain: paint 裁切悬停底栏时间角标（-bottom-7 = 28px）与跳窗柔光高亮。 */
 @supports (content-visibility: auto) {
   .ui-timeline-turn-virtual {
     content-visibility: auto;
     contain-intrinsic-size: auto 240px;
+    overflow-clip-margin: 36px;
   }
+}
+/* 统一收敛轮次容器首尾子元素的边界外边距：.ui-timeline-turn-virtual（content-visibility: auto）
+   建立独立布局 containment 后会阻断相邻轮次间的 CSS margin 合并，若不归一化，轮内末元素 mb-6（24px）
+   + 轮容器 mb-10（40px）+ 下一轮首元素 mt-4/mt-6（16/24px）会硬叠加至 80~88px。
+   清零首尾边界外边距后，无论是否开启 content-visibility: auto，轮间距均由 TimelineTurn 外层 mb-* 单一控制
+   （正常终态轮 40px、紧凑通知轮 16px），轮内元素间距不变，且悬停时间角标（-bottom-7）始终距轮末内容 12px。 */
+.ui-timeline-turn-body > :first-child,
+.ui-timeline-turn-body > :first-child [data-search-item-key] > :first-child {
+  margin-top: 0;
+}
+.ui-timeline-turn-body > :last-child,
+.ui-timeline-turn-body > :last-child [data-search-item-key] > :last-child {
+  margin-bottom: 0;
 }
 @media (hover: hover) and (pointer: fine) {
   /* 时间与执行元信息本身不再进 Tab 序列，键盘停靠点由整轮容器承载。只压 opacity、不加 visibility:hidden。 */

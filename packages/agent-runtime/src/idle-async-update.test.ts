@@ -87,6 +87,15 @@ const poller = setInterval(() => {
         update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '后台编译已完成，产物校验通过。' } }
       }
     });
+  } else if (cmd.kind === 'warning') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Warning: clamping SessionEnd hook timeout to 3s in /Users/test/.codex/hooks.json' } }
+      }
+    });
   }
 }, 15);
 poller.unref?.();
@@ -214,5 +223,17 @@ process.on('SIGTERM', () => { clearInterval(poller); for (const t of timers) cle
     expect(allAsyncTurns[1]!.sessionId).toBe(session2.id);
     expect(allAsyncTurns[1]!.kind).toBe('completed');
     expect(allAsyncTurns[1]!.summary).toContain('后台编译已完成');
+
+    // 3. 验证 Issue #209：空闲态收到 Warning: 诊断文本时，既不落库 acp_idle_async 文本也不触发 acp-async 外部通知
+    await writeFile(triggerPath, JSON.stringify({ kind: 'warning' }));
+    await new Promise(resolve => setTimeout(resolve, 250));
+    await runtime.send(session2.id, 'after-idle-warning');
+
+    const eventsAfterWarning = await runtime.getEvents(session2.id);
+    const asyncAfterWarning = eventsAfterWarning.filter(
+      e => e.type === 'text' && (e.data as any)?.source === ACP_IDLE_ASYNC_EVENT_SOURCE
+    );
+    expect(asyncAfterWarning).toHaveLength(1);
+    expect(turnEvents.filter(e => e.taskOrigin === ACP_ASYNC_UPDATE_ORIGIN)).toHaveLength(2);
   });
 });
