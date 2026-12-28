@@ -92,6 +92,9 @@ import { clearSessionDraft, getBrowserDraftStorage, loadSessionDraft, MAX_DRAFT_
 import { useSessionDraftWriter } from './use-session-draft';
 import { useElapsedNow } from './useElapsedNow';
 import { SelectionQuotePopover } from './SelectionQuotePopover';
+import { SelectionTranslatePopover } from './SelectionTranslatePopover';
+import type { SelectionTranslateRequest } from './selection-translate';
+import type { SelectionRect, SelectionSourceKind } from './selection-quote';
 import { BlockQuoteHover } from './BlockQuoteHover';
 import { MultiQuoteSlot } from './MultiQuoteSlot';
 import { InlineAnnotationLayer } from './InlineAnnotationLayer';
@@ -3742,6 +3745,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       });
     },
     onExportSelectionImage: payload => setSelectionExportPayload(payload),
+    onTranslateSelection: payload => handleTranslateSelection(payload),
     onOpenShareImageStudio: options => openShareImageStudio(options),
     onEnterShareSelectMode: (initialIds, anchor) => enterShareSelectMode(initialIds, anchor),
     onExportTrace: () => openAppDialog('export-trace', { sessionId: session.id }),
@@ -3778,6 +3782,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
       onRefillInput: text => sessionContextMenuScopeRef.current?.onRefillInput(text),
       onSearchInSession: query => sessionContextMenuScopeRef.current?.onSearchInSession(query),
       onExportSelectionImage: payload => sessionContextMenuScopeRef.current?.onExportSelectionImage(payload),
+      onTranslateSelection: payload => sessionContextMenuScopeRef.current?.onTranslateSelection?.(payload),
       onOpenShareImageStudio: options => sessionContextMenuScopeRef.current?.onOpenShareImageStudio(options),
       onEnterShareSelectMode: (initialIds, anchor) => sessionContextMenuScopeRef.current?.onEnterShareSelectMode(initialIds, anchor),
       onExportTrace: () => sessionContextMenuScopeRef.current?.onExportTrace(),
@@ -4357,6 +4362,26 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     initialTraceDetail?: TraceDetailLevel;
   } | null>(null);
   const [selectionExportPayload, setSelectionExportPayload] = useState<SelectionExportPayload | null>(null);
+  const [translateRequest, setTranslateRequest] = useState<SelectionTranslateRequest | null>(null);
+  const translateSeqRef = useRef(0);
+  const handleTranslateSelection = useMemoizedFn((payload: { text: string; rect: SelectionRect; sourceKind: SelectionSourceKind }) => {
+    translateSeqRef.current += 1;
+    setTranslateRequest({
+      id: translateSeqRef.current,
+      text: payload.text,
+      rect: payload.rect,
+      sourceKind: payload.sourceKind
+    });
+  });
+  const handleCloseTranslate = useMemoizedFn(() => {
+    setTranslateRequest(null);
+  });
+  const handleOpenLlmSettings = useMemoizedFn(() => {
+    openAppDialog('settings', { settingsCategory: 'models-engines', settingsSection: 'llm' });
+  });
+  useEffect(() => {
+    if (shareSelectMode) setTranslateRequest(null);
+  }, [shareSelectMode]);
   const shareSelectModeRef = useRef(shareSelectMode);
   shareSelectModeRef.current = shareSelectMode;
   const selectedShareIdsRef = useRef(selectedShareIds);
@@ -6036,7 +6061,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
             </button>
           </div>
         </ExitGate>
-        <ExitGate open={!isDetached && showScrollToBottom && !shareSelectMode} ms={150}><div className={`pointer-events-none absolute inset-x-0 z-10 flex justify-center ${inboxCapsuleVisible && !(!secondary && voiceOpen) ? 'bottom-[52px]' : 'bottom-3'}`}><button type="button" onClick={timelineScroll.scrollToBottom} className="ui-fab-in ui-press pointer-events-auto grid h-8 w-8 place-items-center rounded-full border border-zinc-200 bg-elevated/95 text-zinc-600 shadow-[0_6px_18px_rgba(0,0,0,.13)] hover:-translate-y-0.5 hover:border-accent/40 hover:text-accent active:scale-95 dark:border-zinc-300/70 dark:shadow-[0_8px_22px_rgba(0,0,0,.45)]" aria-label={L("回到最新消息", "Jump to latest")}><ArrowDown size={15}/></button></div></ExitGate><SelectionQuotePopover containerRef={timelineScroll.containerRef} enabled={!shareSelectMode} canQuote={!session.archivedAt && !mainNeedsRestart} quoteCount={quoteDrafts.length} onQuote={(text, anchor) => handleQuoteReply(text, L('划词', 'Selection'), anchor)} onExportImage={payload => setSelectionExportPayload(payload)}/>{!isPhoneShell && <BlockQuoteHover containerRef={timelineScroll.containerRef} enabled={!shareSelectMode && !session.archivedAt && !mainNeedsRestart} quotedExcerpts={quotedExcerpts} onQuote={(text, label, anchor) => handleQuoteReply(text, label, anchor)}/>}
+        <ExitGate open={!isDetached && showScrollToBottom && !shareSelectMode} ms={150}><div className={`pointer-events-none absolute inset-x-0 z-10 flex justify-center ${inboxCapsuleVisible && !(!secondary && voiceOpen) ? 'bottom-[52px]' : 'bottom-3'}`}><button type="button" onClick={timelineScroll.scrollToBottom} className="ui-fab-in ui-press pointer-events-auto grid h-8 w-8 place-items-center rounded-full border border-zinc-200 bg-elevated/95 text-zinc-600 shadow-[0_6px_18px_rgba(0,0,0,.13)] hover:-translate-y-0.5 hover:border-accent/40 hover:text-accent active:scale-95 dark:border-zinc-300/70 dark:shadow-[0_8px_22px_rgba(0,0,0,.45)]" aria-label={L("回到最新消息", "Jump to latest")}><ArrowDown size={15}/></button></div></ExitGate><SelectionQuotePopover containerRef={timelineScroll.containerRef} enabled={!shareSelectMode} suppressed={Boolean(translateRequest)} canQuote={!session.archivedAt && !mainNeedsRestart} quoteCount={quoteDrafts.length} onQuote={(text, anchor) => handleQuoteReply(text, L('划词', 'Selection'), anchor)} onTranslate={handleTranslateSelection} onExportImage={payload => setSelectionExportPayload(payload)}/><SelectionTranslatePopover request={translateRequest} sessionId={session.id} onClose={handleCloseTranslate} onOpenLlmSettings={handleOpenLlmSettings}/>{!isPhoneShell && <BlockQuoteHover containerRef={timelineScroll.containerRef} enabled={!shareSelectMode && !session.archivedAt && !mainNeedsRestart} quotedExcerpts={quotedExcerpts} onQuote={(text, label, anchor) => handleQuoteReply(text, label, anchor)}/>}
         </div>
       {!session.archivedAt && prompt.length > MAX_DRAFT_CHARS && <div role="status" className="border-t border-amber-200 bg-amber-50 px-4 py-2 text-center text-[12px] text-amber-700">{L("草稿超过", "Draft exceeds ")} {MAX_DRAFT_CHARS.toLocaleString()}  {L("字符，超出部分不会保存，刷新后会丢失。", " chars; the excess will not be saved across refresh.")}</div>}
       {isRemoteNodeOffline ? (

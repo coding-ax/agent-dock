@@ -308,7 +308,7 @@ const ThinkingStep = memo(function ThinkingStep({ event, live, replay, sessionId
   const main = live ? (title ?? L("思考中", "Thinking")) : (title ?? (elapsedValue ? L(`已思考 ${elapsedValue}`, `Thought for ${elapsedValue}`) : L("已思考", "Thought")));
   const meta = title && elapsedValue ? elapsedValue : undefined;
   return <StepDisclosure icon={<BrainCircuit size={16}/>} running={live} forceOpen={forceOpen} stepId={stepId} title={main} meta={meta}>
-    <div className="max-h-80 overflow-y-auto"><ThinkingMarkdown text={event.data.text ?? ''} active={live} replay={replay || !live} sessionId={sessionId}/></div>
+    <div data-thinking-scroll="" className="max-h-80 overflow-y-auto"><ThinkingMarkdown text={event.data.text ?? ''} active={live} replay={replay || !live} sessionId={sessionId}/></div>
   </StepDisclosure>;
 }, (prev, next) => prev.live === next.live && prev.replay === next.replay && prev.sessionId === next.sessionId
   && prev.forceOpen === next.forceOpen && prev.stepId === next.stepId

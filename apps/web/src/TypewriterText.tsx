@@ -65,7 +65,7 @@ export const AssistantMarkdown = memo(function AssistantMarkdown({ text, active,
 /** 思考过程。折叠体里同样走逐字，只在 live 时挂光标。 */
 export const ThinkingMarkdown = memo(function ThinkingMarkdown({ text, active, replay = false, sessionId }: { text: string; active: boolean; replay?: boolean; sessionId: string | undefined }) {
   const { revealed, caret, animating, animateUnits } = useAnimatedText(text, active, replay);
-  return <div className={`markdown pl-5 pt-1 text-[13px] leading-[1.7] text-zinc-500 ${caret ? 'ui-typewriter-caret' : ''}`}>
+  return <div data-thinking-output="" className={`markdown pl-5 pt-1 text-[13px] leading-[1.7] text-zinc-500 ${caret ? 'ui-typewriter-caret' : ''}`}>
     <MarkdownContent sessionId={sessionId} animateUnits={animateUnits} isStreaming={animating}>{revealed}</MarkdownContent>
   </div>;
 }, (prev, next) => prev.text === next.text && prev.active === next.active && prev.replay === next.replay && prev.sessionId === next.sessionId);
