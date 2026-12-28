@@ -418,12 +418,14 @@ export function createCliProgram(version: string, handlers: CliHandlers = {}) {
     .option('--reply-to <target>', 'om_* 消息 ID、数字 rootId 或最近消息关键字（卡片仅支持配合 --in-thread 转发到已有话题）')
     .option('--in-thread', '回到原话题内回复（默认引用回复；卡片转发到已有话题时必须与 --reply-to 同用）')
     .option('--at <user>', '要 @ 的姓名、ou_* open_id 或数字 userId，可重复（仅正文消息）', collect, [])
+    .option('--markdown', '按飞书原生富文本 Markdown 渲染正文（支持原生无序/有序列表，网关拒绝时自动降级纯文本）')
     .option('--match <mode>', '群名匹配：exact 或 fuzzy')
     .option('--json', '输出 JSON')
     .action(options => handlers.larkAvatarSend?.(options))
     .addHelpText('after', `
 Examples:
   $ agent-dock lark avatar send --chat "发布群" --text "构建完成"
+  $ agent-dock lark avatar send --chat "发布群" --markdown --text $'更新内容：\\n- 修复问题\\n- 补充单测'
   $ agent-dock lark avatar send --chat "发布群" --image ./chart.png --text "周报结果" --json
   $ agent-dock lark avatar send --chat oc_xxx --file ./report.pdf --file ./logs.zip --reply-to om_1 --in-thread
   $ agent-dock lark avatar send --chat oc_xxx --reply-to "发布计划" --in-thread --at 张三 --text "@张三 已更到预发"

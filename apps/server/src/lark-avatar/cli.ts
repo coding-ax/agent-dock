@@ -41,6 +41,7 @@ export interface LarkAvatarSendCliOptions {
   inThread?: boolean;
   at?: string[];
   match?: string;
+  markdown?: boolean;
   json?: boolean;
   cwd?: string;
 }
@@ -59,6 +60,7 @@ export interface LarkAvatarSendRequest {
   inThread?: boolean;
   at?: string[];
   match?: 'exact' | 'fuzzy';
+  markdown?: boolean;
 }
 
 export interface LarkAvatarDownloadImageCliOptions {
@@ -157,6 +159,13 @@ export function buildLarkAvatarSendInput(
         { hint: '如需在卡片内 @ 成员，请在卡片 JSON 中使用 <at id="ou_xxx"></at>。' }
       );
     }
+    if (options.markdown === true) {
+      throw new LarkAvatarCardError(
+        'CARD_INCOMPATIBLE_OPTIONS',
+        '交互卡片发送不支持 --markdown 参数',
+        { hint: '如需在卡片内使用 Markdown，请在卡片 JSON 中使用 markdown 元素。' }
+      );
+    }
     const replyTo = options.replyTo?.trim();
     if (replyTo && options.inThread !== true) {
       throw new LarkAvatarCardError(
@@ -226,7 +235,8 @@ export function buildLarkAvatarSendInput(
     ...(options.replyTo?.trim() ? { replyTo: options.replyTo.trim() } : {}),
     ...(options.inThread === true ? { inThread: true } : {}),
     ...(at.length ? { at } : {}),
-    ...(options.match ? { match: options.match } : {})
+    ...(options.match ? { match: options.match } : {}),
+    ...(options.markdown === true ? { markdown: true } : {})
   };
 }
 

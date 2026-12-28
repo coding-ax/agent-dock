@@ -186,6 +186,27 @@ describe('AgentDock CLI', () => {
     }));
   });
 
+  it('parses lark avatar send --markdown flag and documents it in help output (#212)', async () => {
+    const larkAvatarSend = vi.fn();
+    const program = createCliProgram('0.4.56', { larkAvatarSend });
+    await program.parseAsync([
+      'node', 'agent-dock', 'lark', 'avatar', 'send',
+      '--chat', '发布群', '--markdown', '--text', '变更：\n- 项目一\n- 项目二', '--json'
+    ]);
+    expect(larkAvatarSend).toHaveBeenCalledWith(expect.objectContaining({
+      chat: '发布群',
+      text: '变更：\n- 项目一\n- 项目二',
+      markdown: true,
+      json: true
+    }));
+
+    const sendCmd = program.commands
+      .find(cmd => cmd.name() === 'lark')?.commands
+      .find(cmd => cmd.name() === 'avatar')?.commands
+      .find(cmd => cmd.name() === 'send');
+    expect(sendCmd?.helpInformation()).toContain('--markdown');
+  });
+
   it('parses lark avatar send text files without --text', async () => {
     const larkAvatarSend = vi.fn();
     await createCliProgram('0.0.6', { larkAvatarSend }).parseAsync([

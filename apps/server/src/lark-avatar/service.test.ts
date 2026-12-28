@@ -1480,6 +1480,75 @@ describe('Lark avatar service', () => {
     expect(fake.sent).toHaveLength(0);
   });
 
+  it('compiles markdown lists to native TAG.UL/OL/LI with mentions and falls back on HTTP 400 in sendMessage (#212)', async () => {
+    const fake = fakeClient();
+    const service = createService({ client: fake.client });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+    // 1) 无序 + 有序列表 + @ 提及 -> 编码为富文本 type=2 且含 TAG.UL(26)/TAG.OL(27)/TAG.LI(28)/TAG.AT(5)
+    await service.sendMessage({
+      chat: '900001',
+      text: '@小肥鱼 更新如下：\n- 第一条\n- 第二条\n\n1. 步骤一\n2. 步骤二',
+      at: ['100'],
+      markdown: true
+    });
+    expect(fake.sent[0]).toEqual({
+      chatId: '900001',
+      text: '@小肥鱼 更新如下：\n- 第一条\n- 第二条\n\n1. 步骤一\n2. 步骤二',
+      mentions: [{ userId: '100', content: '小肥鱼' }],
+      markdown: true
+    });
+    const decoded = decodePutMessage(fake.sent[0]!);
+    const dictionary = decoded.content?.richText?.elements?.dictionary ?? {};
+    const tags = Object.values(dictionary).map(el => el.tag);
+    expect(tags).toContain(26); // TAG.UL
+    expect(tags).toContain(27); // TAG.OL
+    expect(tags).toContain(28); // TAG.LI
+    expect(tags).toContain(5);  // TAG.AT
+    expect(decoded.atUserIdList).toEqual(['100']);
+
+    // 2) 未传 markdown 时维持纯文本（不含 TAG.UL/OL/LI）
+    await service.sendMessage({
+      chat: '900001',
+      text: '- 裸文本'
+    });
+    expect(fake.sent[1]).toEqual({
+      chatId: '900001',
+      text: '- 裸文本'
+    });
+    const plainDecoded = decodePutMessage(fake.sent[1]!);
+    const plainTags = Object.values(plainDecoded.content?.richText?.elements?.dictionary ?? {}).map(el => el.tag);
+    expect(plainTags).not.toContain(26);
+    expect(plainTags).not.toContain(27);
+
+    // 3) 卡片模式拒绝 markdown: true
+    await expect(service.sendMessage({
+      chat: '900001',
+      card: { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'ok' }] } },
+      markdown: true
+    })).rejects.toMatchObject({ code: 'CARD_INCOMPATIBLE_OPTIONS' });
+
+    // 4) HTTP 400 自动降级纯文本
+    const calls: Array<{ text: string; markdown?: boolean }> = [];
+    fake.client.sendText = async input => {
+      calls.push({ text: input.text, markdown: input.markdown });
+      if (input.markdown) {
+        throw new LarkProtocolError('LARK_GATEWAY_HTTP', '飞书网关请求失败：HTTP 400：unmarshal failed', 400);
+      }
+      return { messageId: 'om_fb_send' };
+    };
+    const fbSent = await service.sendMessage({
+      chat: '900001',
+      text: '- 降级测试',
+      markdown: true
+    });
+    expect(fbSent.messageId).toBe('om_fb_send');
+    expect(calls).toEqual([
+      { text: '- 降级测试', markdown: true },
+      { text: '- 降级测试', markdown: false }
+    ]);
+  });
+
   it('sends 19-digit chat, root and user ids without JS number rounding', async () => {
     const chatId = '7246718914305097756';
     const rootId = '7246718914305097758';

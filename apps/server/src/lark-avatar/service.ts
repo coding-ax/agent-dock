@@ -1567,6 +1567,13 @@ export class LarkAvatarService {
         { hint: '如需在卡片内 @ 成员，请在卡片 JSON 的 markdown 元素中使用 <at id="ou_xxx"></at>。' }
       );
     }
+    if (input.markdown === true) {
+      throw new LarkAvatarCardError(
+        'CARD_INCOMPATIBLE_OPTIONS',
+        '交互卡片发送不支持 markdown 参数',
+        { hint: '如需在卡片内使用 Markdown，请在卡片 JSON 中使用 markdown 元素。' }
+      );
+    }
     const replyTo = input.replyTo?.trim();
     if (replyTo && input.inThread !== true) {
       throw new LarkAvatarCardError(

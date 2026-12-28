@@ -159,6 +159,7 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
       inThread?: boolean;
       at?: string[];
       match?: LarkChatMatchMode;
+      markdown?: boolean;
     };
   }>('/api/lark-avatar/send', async (request, reply) => {
     try {
@@ -210,6 +211,9 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
       if (body.match !== undefined && body.match !== 'exact' && body.match !== 'fuzzy') {
         throw new RuntimeError('INVALID_INPUT', 'match 只能是 exact 或 fuzzy', 400);
       }
+      if (body.markdown !== undefined && typeof body.markdown !== 'boolean') {
+        throw new RuntimeError('INVALID_INPUT', 'markdown 必须是布尔值', 400);
+      }
       const sent = await service.sendMessage({
         chat: body.chat,
         ...(body.text !== undefined ? { text: body.text } : {}),
@@ -223,7 +227,8 @@ export function registerLarkAvatarRoutes(app: FastifyInstance, service: LarkAvat
         ...(body.replyTo ? { replyTo: body.replyTo } : {}),
         ...(body.inThread === true ? { inThread: true } : {}),
         ...(body.at?.length ? { at: body.at } : {}),
-        ...(body.match ? { match: body.match } : {})
+        ...(body.match ? { match: body.match } : {}),
+        ...(body.markdown !== undefined ? { markdown: body.markdown } : {})
       });
       return { ok: true, ...sent };
     } catch (error) { return handleError(reply, error); }
