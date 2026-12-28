@@ -35,8 +35,9 @@ export function buildBoardCardContextMenuSpec(params: {
   handlers: BoardCardMenuHandlers;
   point: ContextMenuPoint;
   locale: Locale;
+  kittenEnabled?: boolean;
 }): ContextMenuSpec {
-  const { item, columns, selected, handlers, point, locale } = params;
+  const { item, columns, selected, handlers, point, locale, kittenEnabled = true } = params;
 
   const moveSubEntries: ContextMenuEntry[] = columns.map(col => {
     const isCurrent = col.id === item.columnId;
@@ -60,15 +61,17 @@ export function buildBoardCardContextMenuSpec(params: {
       icon: Eye,
       onSelect: () => handlers.onOpenDrawer(item)
     },
-    {
-      kind: 'item',
-      id: 'board-ask-kitten',
-      testId: 'cm-board-ask-kitten',
-      label: bi('投喂给小猫处理', 'Send to Companion', locale),
-      icon: PawPrint,
-      iconClassName: 'text-amber-600',
-      onSelect: () => handlers.onAskKitten(item)
-    },
+    ...(kittenEnabled
+      ? [{
+          kind: 'item' as const,
+          id: 'board-ask-kitten',
+          testId: 'cm-board-ask-kitten',
+          label: bi('投喂给小猫处理', 'Send to Companion', locale),
+          icon: PawPrint,
+          iconClassName: 'text-amber-600',
+          onSelect: () => handlers.onAskKitten(item)
+        }]
+      : []),
     {
       kind: 'item',
       id: 'board-toggle-pin',

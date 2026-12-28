@@ -6,6 +6,7 @@ import { subscribeGlobalChannel } from '../global-event-stream';
 export const NODES_QUERY_KEY = ['nodes'] as const;
 export const NODES_SESSIONS_QUERY_KEY = ['nodes-sessions'] as const;
 export const NODES_AGENTS_QUERY_KEY = ['nodes-agents'] as const;
+export const NODES_BOARDS_QUERY_KEY = ['nodes-boards'] as const;
 export const NODE_PAIRINGS_QUERY_KEY = ['node-pairings'] as const;
 export const NODE_ACCESS_TOKENS_QUERY_KEY = ['node-access-tokens'] as const;
 export const NODE_HUB_LINKS_QUERY_KEY = ['node-hub-links'] as const;
@@ -68,6 +69,7 @@ export function useNodesStream(enabled: boolean): void {
         void qc.invalidateQueries({ queryKey: NODES_QUERY_KEY });
         void qc.invalidateQueries({ queryKey: NODES_SESSIONS_QUERY_KEY });
         void qc.invalidateQueries({ queryKey: NODES_AGENTS_QUERY_KEY });
+        void qc.invalidateQueries({ queryKey: NODES_BOARDS_QUERY_KEY });
         void qc.invalidateQueries({ queryKey: NODE_PAIRINGS_QUERY_KEY });
         if (refreshHubLinks) {
           void qc.invalidateQueries({ queryKey: NODE_HUB_LINKS_QUERY_KEY });

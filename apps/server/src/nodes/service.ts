@@ -19,8 +19,12 @@ import {
   now,
   RuntimeError,
   sanitizeAgentTitle,
+  type AggregatedBoardsResponse,
   type AggregatedSessionsResponse,
+  type BoardRecord,
+  type FederatedNodeBoardEntry,
   type FederatedSessionItem,
+  type HydratedBoard,
   type NodeAccessTokenCreated,
   type NodeAccessTokenRecord,
   type NodeAgentSummary,
@@ -37,6 +41,7 @@ import {
   type NodeSelfIdentity,
   type NodeSessionSummary,
   type NodeStatus,
+  type NodeTransportMode,
   type Session,
   type SpokeHubLinkStatus
 } from '@agent-dock/agent-dock-shared';
@@ -73,6 +78,11 @@ export interface NodeChangeEvent {
   nodeId?: string;
   revision: number;
   timestamp: string;
+}
+
+export interface LocalBoardProvider {
+  listBoards(includeArchived?: boolean): BoardRecord[];
+  getHydratedBoard(boardId?: string): Promise<HydratedBoard>;
 }
 
 export interface NodeServiceOptions {
@@ -2274,6 +2284,227 @@ export class NodeService {
     return {
       nodes: refreshedNodes,
       sessions: aggregated,
+      degradedNodeIds
+    };
+  }
+
+  /**
+   * 聚合本机与全部远端（含直连、反向隧道与双向 Hub）的看板清单及默认水合态：
+   * - 本机看板优先直读本地服务，毫秒级返回；
+   * - 在线远端并发拉取 `/api/boards` 与 `/api/boards/default`（单节点独立 5s 超时）；
+   * - 离线、超时、吊销或未升级开放看板代理的旧版节点优雅降级并记入 `degradedNodeIds`，绝不阻断本机或其他在线节点。
+   */
+  async getAggregatedBoards(options: {
+    nodeId?: string;
+    includeArchived?: boolean;
+    hydrated?: boolean;
+    localBoards?: LocalBoardProvider;
+  } = {}): Promise<AggregatedBoardsResponse> {
+    const filterKey = options.nodeId?.trim();
+    const includeArchived = Boolean(options.includeArchived);
+    const includeHydrated = options.hydrated !== false;
+    const localNode = await this.getLocalDescriptor();
+    const remoteRecords = this.store.listNodes();
+    const bidirectionalLinks = this.listBidirectionalHubLinks();
+    const degradedNodeIds: string[] = [];
+    const entries: FederatedNodeBoardEntry[] = [];
+
+    const wantLocal = !filterKey || filterKey === LOCAL_NODE_ID || filterKey.toLowerCase() === localNode.name.toLowerCase();
+    if (wantLocal) {
+      if (options.localBoards) {
+        try {
+          const boards = options.localBoards.listBoards(includeArchived);
+          const defaultBoard = boards.find(b => b.isDefault) ?? boards[0] ?? null;
+          const hydrated = includeHydrated
+            ? await options.localBoards.getHydratedBoard(defaultBoard?.id)
+            : undefined;
+          entries.push({
+            nodeId: LOCAL_NODE_ID,
+            nodeName: localNode.name,
+            isLocal: true,
+            status: 'online',
+            transport: 'local',
+            platform: localNode.capabilities?.platform,
+            boards,
+            defaultBoardId: defaultBoard?.id ?? hydrated?.board.id ?? null,
+            ...(hydrated ? { hydrated } : {})
+          });
+        } catch (error) {
+          entries.push({
+            nodeId: LOCAL_NODE_ID,
+            nodeName: localNode.name,
+            isLocal: true,
+            status: 'online',
+            transport: 'local',
+            platform: localNode.capabilities?.platform,
+            boards: [],
+            defaultBoardId: null,
+            degraded: true,
+            error: redactNodeSecrets(error instanceof Error ? error.message : String(error))
+          });
+        }
+      } else {
+        entries.push({
+          nodeId: LOCAL_NODE_ID,
+          nodeName: localNode.name,
+          isLocal: true,
+          status: 'online',
+          transport: 'local',
+          platform: localNode.capabilities?.platform,
+          boards: [],
+          defaultBoardId: null
+        });
+      }
+    }
+
+    const fetchRemoteNodeBoard = async (params: {
+      nodeId: string;
+      nodeName: string;
+      transportMode: NodeTransportMode;
+      descriptorStatus: NodeStatus;
+      platform?: string;
+      revoked?: boolean;
+      canLiveFetch: boolean;
+      onLiveSuccess?: () => void;
+      onLiveError?: (message: string) => void;
+      resolveStatusAfterError?: () => NodeStatus;
+    }): Promise<FederatedNodeBoardEntry> => {
+      if (!params.canLiveFetch) {
+        degradedNodeIds.push(params.nodeId);
+        return {
+          nodeId: params.nodeId,
+          nodeName: params.nodeName,
+          isLocal: false,
+          status: params.descriptorStatus,
+          transport: params.transportMode,
+          platform: params.platform,
+          boards: [],
+          defaultBoardId: null,
+          degraded: true,
+          error: params.revoked ? '节点已吊销' : '节点当前离线'
+        };
+      }
+
+      try {
+        const transport = this.getTransport(params.nodeId);
+        const listPath = `/api/boards${includeArchived ? '?includeArchived=1' : ''}`;
+        const listReq = transport.requestJson<{ boards?: BoardRecord[]; defaultBoardId?: string | null }>({
+          method: 'GET',
+          path: listPath,
+          timeoutMs: 5_000
+        });
+        const hydratedReq = includeHydrated
+          ? transport.requestJson<HydratedBoard>({
+              method: 'GET',
+              path: '/api/boards/default',
+              timeoutMs: 5_000
+            })
+          : Promise.resolve(undefined);
+        const [listData, hydrated] = await Promise.all([listReq, hydratedReq]);
+        const boards = Array.isArray(listData?.boards) ? listData.boards : [];
+        const defaultBoardId = listData?.defaultBoardId ?? hydrated?.board.id ?? boards[0]?.id ?? null;
+        params.onLiveSuccess?.();
+        return {
+          nodeId: params.nodeId,
+          nodeName: params.nodeName,
+          isLocal: false,
+          status: 'online',
+          transport: params.transportMode,
+          platform: params.platform,
+          boards,
+          defaultBoardId,
+          ...(hydrated ? { hydrated } : {})
+        };
+      } catch (error) {
+        const rawMessage = redactNodeSecrets(error instanceof Error ? error.message : String(error));
+        const isProxyDenied = error instanceof RuntimeError && (error.code === 'NODE_PROXY_PATH_DENIED' || error.statusCode === 403);
+        const friendlyMessage = isProxyDenied
+          ? '对端节点版本较旧，尚未开放看板代理接口，请升级该节点 AgentDock'
+          : rawMessage;
+        if (!isProxyDenied) {
+          params.onLiveError?.(rawMessage);
+        }
+        degradedNodeIds.push(params.nodeId);
+        const nextStatus = isProxyDenied
+          ? 'online'
+          : (params.resolveStatusAfterError ? params.resolveStatusAfterError() : params.descriptorStatus);
+        return {
+          nodeId: params.nodeId,
+          nodeName: params.nodeName,
+          isLocal: false,
+          status: nextStatus,
+          transport: params.transportMode,
+          platform: params.platform,
+          boards: [],
+          defaultBoardId: null,
+          degraded: true,
+          error: friendlyMessage
+        };
+      }
+    };
+
+    const targetRemotes = filterKey
+      ? remoteRecords.filter(r => r.id === filterKey || r.name === filterKey || r.name.toLowerCase() === filterKey.toLowerCase())
+      : remoteRecords;
+
+    const targetHubLinks = filterKey
+      ? bidirectionalLinks.filter(link => {
+        const displayName = link.hubName || fallbackHubDisplayName(link.hubUrl);
+        return link.id === filterKey || displayName === filterKey || displayName.toLowerCase() === filterKey.toLowerCase();
+      })
+      : bidirectionalLinks;
+
+    const remoteEntries = await Promise.all([
+      ...targetRemotes.map(record => {
+        const descriptor = this.toNodeDescriptor(record);
+        const canLiveFetch = !record.revokedAt && (
+          record.transport === 'direct'
+          || Boolean(this.tunnelTransports.get(record.id)?.isConnected())
+        );
+        return fetchRemoteNodeBoard({
+          nodeId: record.id,
+          nodeName: record.name,
+          transportMode: record.transport,
+          descriptorStatus: descriptor.status,
+          platform: descriptor.capabilities?.platform,
+          revoked: Boolean(record.revokedAt),
+          canLiveFetch,
+          onLiveSuccess: () => {
+            if (record.transport === 'direct') {
+              const currentLive = this.liveStates.get(record.id);
+              this.liveStates.set(record.id, { status: 'online', latencyMs: currentLive?.latencyMs ?? null });
+            }
+          },
+          onLiveError: message => {
+            if (record.transport === 'direct') {
+              this.liveStates.set(record.id, { status: 'offline', latencyMs: null });
+            }
+            this.store.updateNodeMetadata(record.id, { lastError: message });
+          },
+          resolveStatusAfterError: () => this.toNodeDescriptor(this.store.getNode(record.id) ?? record).status
+        });
+      }),
+      ...targetHubLinks.map(link => {
+        const descriptor = this.toBidirectionalHubDescriptor(link);
+        const client = this.spokeClients.get(link.id);
+        const canLiveFetch = !link.revokedAt && Boolean(client?.isConnected() && client.bidirectional);
+        return fetchRemoteNodeBoard({
+          nodeId: link.id,
+          nodeName: descriptor.name,
+          transportMode: 'tunnel',
+          descriptorStatus: descriptor.status,
+          platform: descriptor.capabilities?.platform,
+          revoked: Boolean(link.revokedAt),
+          canLiveFetch
+        });
+      })
+    ]);
+
+    entries.push(...remoteEntries);
+
+    return {
+      generatedAt: now(),
+      nodes: entries,
       degradedNodeIds
     };
   }

@@ -23,7 +23,7 @@ import {
 import { openSseStream } from '../sse-stream.js';
 import { resolveRemoteTaskTimeouts } from '../assistant/remote-nodes.js';
 import { firstHeaderValue, sanitizeProxyRequestHeaders } from './security.js';
-import type { NodeService } from './service.js';
+import type { LocalBoardProvider, NodeService } from './service.js';
 
 function badInput(message: string): RuntimeError {
   return new RuntimeError('INVALID_NODE_INPUT', message, 400);
@@ -47,7 +47,8 @@ function serializeRequestBody(body: unknown, contentType: string | undefined): B
 export function registerNodeRoutes(
   app: FastifyInstance,
   nodes: NodeService,
-  streams?: Set<ServerResponse>
+  streams?: Set<ServerResponse>,
+  boards?: LocalBoardProvider
 ): void {
   // 1. 本机身份与能力声明（直连探活与控制面板共用；不含任何明文密钥）
   app.get('/api/nodes/identity', async () => nodes.getSelfIdentity());
@@ -75,6 +76,18 @@ export function registerNodeRoutes(
     return await nodes.getAggregatedSessions({
       ...(request.query?.nodeId?.trim() ? { nodeId: request.query.nodeId.trim() } : {}),
       includeArchived
+    });
+  });
+
+  // 4b. 聚合跨节点看板列表与默认水合态（本机 + 在线远端并发拉取，离线/旧版节点优雅降级不阻断本机）
+  app.get<{ Querystring: { nodeId?: string; includeArchived?: string; hydrated?: string } }>('/api/nodes/boards', async request => {
+    const includeArchived = request.query?.includeArchived === '1' || request.query?.includeArchived === 'true';
+    const hydrated = request.query?.hydrated !== '0' && request.query?.hydrated !== 'false';
+    return await nodes.getAggregatedBoards({
+      ...(request.query?.nodeId?.trim() ? { nodeId: request.query.nodeId.trim() } : {}),
+      includeArchived,
+      hydrated,
+      localBoards: boards
     });
   });
 

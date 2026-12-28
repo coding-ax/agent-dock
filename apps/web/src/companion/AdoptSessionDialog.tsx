@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { ChevronDown, Folder, LoaderCircle, PawPrint, X } from 'lucide-react';
 import { api, type Agent, type AssistantTask, type Session } from '../api';
+import { isRemoteNodeId } from '../nodes/node-routing';
+import { NODES_BOARDS_QUERY_KEY, NODES_SESSIONS_QUERY_KEY } from '../nodes/useNodes';
 import { AgentIcon } from '../AgentIcon';
 import { Disclosure } from '../Disclosure';
 import { sessionLabel, workspaceLabel } from '../session-groups';
@@ -257,6 +259,7 @@ export function AdoptSessionDialog({
 export function ReleaseSessionDialog({
   open,
   task,
+  nodeId,
   sessionTitle,
   companionName,
   onClose,
@@ -264,6 +267,7 @@ export function ReleaseSessionDialog({
 }: {
   open: boolean;
   task?: AssistantTask;
+  nodeId?: string;
   sessionTitle: string;
   companionName: string;
   onClose(): void;
@@ -274,13 +278,22 @@ export function ReleaseSessionDialog({
   const release = useMutation({
     mutationFn: async () => {
       if (!task) throw new Error(L('没有可解除接管的便签', 'No linked note to release'));
-      return api.assistantReleaseTask(task.id);
+      return api.assistantReleaseTask(task.id, nodeId);
     },
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['assistant-state'] });
-      void qc.invalidateQueries({ queryKey: ['boards'] });
-      void qc.invalidateQueries({ queryKey: ['board'] });
-      void qc.invalidateQueries({ queryKey: ['sessions'] });
+      if (isRemoteNodeId(nodeId)) {
+        void qc.invalidateQueries({ queryKey: ['assistant-state', nodeId] });
+        void qc.invalidateQueries({ queryKey: ['boards', nodeId] });
+        void qc.invalidateQueries({ queryKey: ['board', nodeId] });
+        void qc.invalidateQueries({ queryKey: NODES_BOARDS_QUERY_KEY });
+        void qc.invalidateQueries({ queryKey: NODES_SESSIONS_QUERY_KEY });
+      } else {
+        void qc.invalidateQueries({ queryKey: ['assistant-state'] });
+        void qc.invalidateQueries({ queryKey: ['boards'] });
+        void qc.invalidateQueries({ queryKey: ['board'] });
+        void qc.invalidateQueries({ queryKey: NODES_BOARDS_QUERY_KEY });
+        void qc.invalidateQueries({ queryKey: ['sessions'] });
+      }
       onReleased?.();
       onClose();
     }

@@ -216,7 +216,10 @@ const QUIET_POLL_PATTERNS = [
   /^\/api\/copilot-hub\/version$/,
   /^\/api\/nodes$/,
   /^\/api\/notifications\/presence$/,
+  /^\/api\/boards$/,
   /^\/api\/boards\/[^/]+$/,
+  /^\/api\/nodes\/boards$/,
+  /^\/api\/nodes\/[^/]+\/proxy\/api\/boards(?:\/[^/]+)?$/,
   /^\/assets\//
 ];
 
@@ -597,7 +600,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
     ...(options.startupFlags?.localOnlySource ? { localOnlySource: options.startupFlags.localOnlySource } : {})
   });
   registerExecutionEngineRoutes(app, options.executionEngine, runtime);
-  if (options.nodes) registerNodeRoutes(app, options.nodes, streams);
+  if (options.nodes) registerNodeRoutes(app, options.nodes, streams, options.boards);
   if (options.shareLinks) registerShareLinkRoutes(app, options.shareLinks, runtime);
   if (options.selfUpdate) registerSelfUpdateRoutes(app, options.selfUpdate);
   if (options.schedules) registerScheduleRoutes(app, options.schedules);

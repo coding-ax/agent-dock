@@ -34,6 +34,8 @@ import { formatWaitingAge, isSafeHttpUrl, taskDisplayTitle } from '../companion/
 import { useCompanionStore } from '../companion/companion-store';
 import { useCompanion } from '../companion/useCompanion';
 import { SessionPane } from '../SessionPane';
+import { isRemoteNodeId } from '../nodes/node-routing';
+import { boardListQueryKey, boardQueryKey, NODES_BOARDS_QUERY_KEY } from './board-federation';
 import { nextClientMutationId, useBoardStore } from './board-store';
 import {
   COLUMN_COLOR_STYLES,
@@ -46,6 +48,15 @@ import { useBi, useLocale } from '../i18n';
 
 interface BoardDetailDrawerProps {
   boardId: string;
+  /** 所属远端节点 ID（本机为 undefined）。 */
+  nodeId?: string;
+  /** 所属远端节点展示名（仅远端节点展示归属徽标）。 */
+  nodeName?: string;
+  /** 源节点上的真实卡片 ID（跨节点聚合视图下 item.id 为复合键，写操作必须使用源 ID）。 */
+  rawItemId?: string;
+  /** 源节点上的真实列 ID（跨节点聚合视图下 item.columnId 为聚合列 ID）。 */
+  currentColumnId?: string;
+  kittenEnabled?: boolean;
   item: HydratedBoardItem;
   columns: HydratedBoardColumn[];
   session?: Session;
@@ -59,6 +70,11 @@ interface BoardDetailDrawerProps {
 
 export function BoardDetailDrawer({
   boardId,
+  nodeId,
+  nodeName,
+  rawItemId,
+  currentColumnId,
+  kittenEnabled = true,
   item,
   columns,
   session,
@@ -82,7 +98,12 @@ export function BoardDetailDrawer({
   const savedTimerRef = useRef<number | undefined>(undefined);
   const noteFlash = useAiFlash();
   const kittenNoteFlash = useAiFlash();
-  const currentColumnName = columns.find(col => col.id === item.columnId)?.name;
+  const isRemote = isRemoteNodeId(nodeId);
+  const targetItemId = rawItemId ?? item.id;
+  const activeColumnId = currentColumnId ?? item.columnId;
+  const targetBoardQueryKey = boardQueryKey(boardId, nodeId);
+  const targetAssistantQueryKey = isRemote ? (['assistant-state', nodeId] as const) : (['assistant-state'] as const);
+  const currentColumnName = columns.find(col => col.id === activeColumnId)?.name;
 
   useEffect(() => {
     setNoteDraft(item.userNote ?? '');
@@ -126,10 +147,12 @@ export function BoardDetailDrawer({
     : undefined;
 
   const startPlanMutation = useMutation({
-    mutationFn: () => api.assistantStartPlanned(item.entityId),
+    mutationFn: () => api.assistantStartPlanned(item.entityId, undefined, nodeId),
     onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['board', boardId] });
-      void qc.invalidateQueries({ queryKey: ['assistant-state'] });
+      void qc.invalidateQueries({ queryKey: targetBoardQueryKey });
+      void qc.invalidateQueries({ queryKey: boardListQueryKey(nodeId) });
+      void qc.invalidateQueries({ queryKey: NODES_BOARDS_QUERY_KEY });
+      void qc.invalidateQueries({ queryKey: targetAssistantQueryKey });
       useBoardStore.getState().flashKitten('delegating', L("已启动该计划任务", "Started planned task"), 3_200);
       onNotice(L("计划已启动执行", "Plan started"), 'info');
     },
@@ -141,10 +164,12 @@ export function BoardDetailDrawer({
       api.assistantReviewTask(item.entityId, {
         verdict,
         note: verdict === 'accepted' ? L("在看板详情抽屉确认验收通过", "Approved in board detail drawer") : L("在看板详情抽屉退回返工", "Sent back for rework in board detail drawer")
-      }),
+      }, nodeId),
     onSuccess: (_res, verdict) => {
-      void qc.invalidateQueries({ queryKey: ['board', boardId] });
-      void qc.invalidateQueries({ queryKey: ['assistant-state'] });
+      void qc.invalidateQueries({ queryKey: targetBoardQueryKey });
+      void qc.invalidateQueries({ queryKey: boardListQueryKey(nodeId) });
+      void qc.invalidateQueries({ queryKey: NODES_BOARDS_QUERY_KEY });
+      void qc.invalidateQueries({ queryKey: targetAssistantQueryKey });
       if (verdict === 'accepted') {
         useBoardStore.getState().triggerCelebrate(L("任务已验收通过！", "Task approved!"));
         onNotice(L("已验收通过", "Approved"), 'success');
@@ -158,13 +183,14 @@ export function BoardDetailDrawer({
 
   const saveNoteMutation = useMutation({
     mutationFn: () =>
-      api.updateBoardItem(boardId, item.id, {
+      api.updateBoardItem(boardId, targetItemId, {
         userNote: noteDraft.trim() || null,
         kittenNote: kittenNoteDraft.trim() || null,
         clientMutationId: nextClientMutationId()
-      }),
+      }, nodeId),
     onSuccess: res => {
-      if (res.board) qc.setQueryData(['board', boardId], res.board);
+      if (res.board) qc.setQueryData(targetBoardQueryKey, res.board);
+      void qc.invalidateQueries({ queryKey: NODES_BOARDS_QUERY_KEY });
       setSavedNotice(true);
       window.clearTimeout(savedTimerRef.current);
       savedTimerRef.current = window.setTimeout(() => setSavedNotice(false), 1600);
@@ -175,13 +201,14 @@ export function BoardDetailDrawer({
 
   const moveColMutation = useMutation({
     mutationFn: (toColumnId: string) =>
-      api.moveBoardItem(boardId, item.id, {
+      api.moveBoardItem(boardId, targetItemId, {
         toColumnId,
         placement: 'top',
         clientMutationId: nextClientMutationId()
-      }),
+      }, nodeId),
     onSuccess: res => {
-      if (res.board) qc.setQueryData(['board', boardId], res.board);
+      if (res.board) qc.setQueryData(targetBoardQueryKey, res.board);
+      void qc.invalidateQueries({ queryKey: NODES_BOARDS_QUERY_KEY });
       onNotice(L("已移动到新列", "Moved to column"), 'info');
     },
     onError: err => onNotice(err instanceof Error ? err.message : String(err), 'error')
@@ -226,6 +253,14 @@ export function BoardDetailDrawer({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-1.5">
               <h3 className="truncate text-[14px] font-semibold text-zinc-900">{item.live.title}</h3>
+              {isRemote && (
+                <span
+                  data-testid="board-drawer-node-badge"
+                  className="max-w-[104px] shrink-0 truncate rounded-md bg-zinc-100 px-1.5 py-0.5 text-micro font-medium text-zinc-600"
+                >
+                  @{nodeName || nodeId}
+                </span>
+              )}
               {item.pinned && <Pin size={12} className="shrink-0 fill-current text-amber-500"/>}
             </div>
             <div className="flex items-center gap-2 text-[11.5px] text-zinc-500">
@@ -236,7 +271,7 @@ export function BoardDetailDrawer({
               {elapsed && <span className="font-mono tabular-nums">{elapsed}</span>}
               <CustomSelect
                 ariaLabel={L("切换卡片所属列", "Change card column")}
-                value={item.columnId}
+                value={activeColumnId}
                 onChange={colId => moveColMutation.mutate(colId)}
                 options={columns.map(col => ({ value: col.id, label: localizeBoardColumnName(col.name, locale) }))}
                 popupMinWidth={156}
@@ -245,19 +280,21 @@ export function BoardDetailDrawer({
             </div>
           </div>
 
-          <HoverTooltip content={L("投喂给主小猫", "Send to companion")}>
-            <button
-              type="button"
-              aria-label={L("投喂给主小猫", "Send to companion")}
-              onClick={() => {
-                useBoardStore.getState().addDockMentionCard(toMentionedCard(item));
-                onNotice(L(`已把「${item.live.title}」放进小猫指令栏`, `Added "${item.live.title}" to companion command bar`), 'info');
-              }}
-              className="ui-press grid h-8 w-8 shrink-0 place-items-center rounded-lg text-amber-600 transition-colors hover:bg-amber-50"
-            >
-              <PawPrint size={15}/>
-            </button>
-          </HoverTooltip>
+          {kittenEnabled && (
+            <HoverTooltip content={L("投喂给主小猫", "Send to companion")}>
+              <button
+                type="button"
+                aria-label={L("投喂给主小猫", "Send to companion")}
+                onClick={() => {
+                  useBoardStore.getState().addDockMentionCard(toMentionedCard(item));
+                  onNotice(L(`已把「${item.live.title}」放进小猫指令栏`, `Added "${item.live.title}" to companion command bar`), 'info');
+                }}
+                className="ui-press grid h-8 w-8 shrink-0 place-items-center rounded-lg text-amber-600 transition-colors hover:bg-amber-50"
+              >
+                <PawPrint size={15}/>
+              </button>
+            </HoverTooltip>
+          )}
 
           {session && (
             <HoverTooltip content={L("全屏打开完整会话", "Open full session")}>
@@ -515,7 +552,7 @@ export function BoardDetailDrawer({
                 <div className="mt-1.5 flex flex-wrap gap-1.5">
                   {columns.map(col => {
                     const style = COLUMN_COLOR_STYLES[col.color] ?? COLUMN_COLOR_STYLES.zinc;
-                    const active = col.id === item.columnId;
+                    const active = col.id === activeColumnId;
                     return (
                       <button
                         key={col.id}
@@ -549,19 +586,21 @@ export function BoardDetailDrawer({
                       : <Save key="save" size={13}/>}
                   {savedNotice ? L("已保存", "Saved") : L("保存修改", "Save Changes")}
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    useBoardStore.getState().addDockMentionCard(toMentionedCard(item));
-                    onClose();
-                    onNotice(L(`已把「${item.live.title}」投喂到小猫指令栏`, `Sent "${item.live.title}" to companion command bar`), 'info');
-                  }}
-                  className="ui-press inline-flex h-9 items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 text-[13px] font-medium text-amber-800 hover:bg-amber-100"
-                >
-                  <PawPrint size={13}/>
-                  
-                  {L("派给主小猫执行", "Delegate to Companion")}
-                </button>
+                {kittenEnabled && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      useBoardStore.getState().addDockMentionCard(toMentionedCard(item));
+                      onClose();
+                      onNotice(L(`已把「${item.live.title}」投喂到小猫指令栏`, `Sent "${item.live.title}" to companion command bar`), 'info');
+                    }}
+                    className="ui-press inline-flex h-9 items-center gap-1.5 rounded-xl border border-amber-300 bg-amber-50 px-3.5 text-[13px] font-medium text-amber-800 hover:bg-amber-100"
+                  >
+                    <PawPrint size={13}/>
+                    
+                    {L("派给主小猫执行", "Delegate to Companion")}
+                  </button>
+                )}
               </div>
             </div>
           )}
@@ -570,6 +609,7 @@ export function BoardDetailDrawer({
       <ReleaseSessionDialog
         open={releaseConfirm}
         task={task}
+        nodeId={nodeId}
         sessionTitle={item.live.title}
         companionName={companion.name}
         onClose={() => setReleaseConfirm(false)}

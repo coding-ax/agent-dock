@@ -14,7 +14,7 @@ export type AppRoute =
   | { kind: 'main' }
   | { kind: 'home' }
   | { kind: 'session'; sessionId: string }
-  | { kind: 'board'; boardId?: string }
+  | { kind: 'board'; boardId?: string; nodeId?: string }
   | { kind: 'inbox' }
   | { kind: 'sessions' };
 
@@ -66,8 +66,16 @@ export function parseRightParam(search: string, primaryId?: string): ParsedRight
   return undefined;
 }
 
-export function boardUrl(boardId?: string): string {
-  return boardId ? `/boards/${encodeURIComponent(boardId)}` : '/boards';
+export function boardUrl(boardId?: string, nodeId?: string): string {
+  const base = boardId ? `/boards/${encodeURIComponent(boardId)}` : '/boards';
+  const trimmedNode = nodeId?.trim();
+  if (!trimmedNode || trimmedNode === 'local') return base;
+  return `${base}?node=${encodeURIComponent(trimmedNode)}`;
+}
+
+export function parseBoardNodeParam(search: string): string | undefined {
+  const raw = new URLSearchParams(search).get('node')?.trim();
+  return raw || undefined;
 }
 
 export function parseBoardRoute(pathname: string): { isBoard: true; boardId?: string } | null {
@@ -116,7 +124,7 @@ export function appRouteUrl(route: AppRoute, options?: { tab?: PaneTab; mainSess
     case 'home': return NEW_CHAT_ROUTE_PATH;
     case 'main': return mainSessionUrl(options?.tab, options?.mainSessionId);
     case 'session': return sessionUrl(route.sessionId, options?.tab);
-    case 'board': return boardUrl(route.boardId);
+    case 'board': return boardUrl(route.boardId, route.nodeId);
     case 'inbox': return INBOX_ROUTE_PATH;
     case 'sessions': return SESSIONS_ROUTE_PATH;
   }

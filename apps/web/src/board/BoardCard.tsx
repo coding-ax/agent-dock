@@ -52,6 +52,10 @@ interface BoardCardSurfaceProps {
   landed?: boolean;
   isOverlay?: boolean;
   columnBadge?: { name: string; color: HydratedBoardColumn['color'] };
+  /** 多节点聚合视图下展示远端卡片归属节点标签（单机/本机卡不传，保持零噪音）。 */
+  nodeBadge?: { name: string; isLocal?: boolean };
+  /** 目标节点未认领小猫时隐藏投喂入口，避免 409 报错。 */
+  kittenEnabled?: boolean;
   handlers?: BoardCardActionHandlers;
 }
 
@@ -67,6 +71,8 @@ export const BoardCardSurface = memo(function BoardCardSurface({
   landed = false,
   isOverlay = false,
   columnBadge,
+  nodeBadge,
+  kittenEnabled = true,
   handlers
 }: BoardCardSurfaceProps) {
   const L = useBi();
@@ -100,10 +106,11 @@ export const BoardCardSurface = memo(function BoardCardSurface({
           selected,
           handlers,
           point,
-          locale
+          locale,
+          kittenEnabled
         });
       },
-      [isOverlay, handlers, item, columns, selected, locale]
+      [isOverlay, handlers, item, columns, selected, locale, kittenEnabled]
     ),
     { disabled: isOverlay || !handlers }
   );
@@ -174,6 +181,16 @@ export const BoardCardSurface = memo(function BoardCardSurface({
             </h4>
           </div>
 
+          {nodeBadge && !nodeBadge.isLocal && (
+            <span
+              data-testid="board-card-node-badge"
+              title={nodeBadge.name}
+              className="mt-0.5 max-w-[88px] shrink-0 truncate rounded-md bg-zinc-100 px-1.5 py-0.5 text-micro font-medium text-zinc-600"
+            >
+              @{nodeBadge.name}
+            </span>
+          )}
+
           {item.pinned && (
             <HoverTooltip content={L("已置顶", "Pinned")}>
               <span className="mt-0.5 shrink-0 text-zinc-400"><Pin size={12} className="ui-icon-pop"/></span>
@@ -234,16 +251,18 @@ export const BoardCardSurface = memo(function BoardCardSurface({
                   <Eye size={13}/>
                 </button>
               </HoverTooltip>
-              <HoverTooltip content={L("投喂给小猫处理", "Send to companion")}>
-                <button
-                  type="button"
-                  aria-label={L("投喂给小猫处理", "Send to companion")}
-                  onClick={() => handlers.onAskKitten(item)}
-                  className="ui-press grid h-6 w-6 place-items-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
-                >
-                  <PawPrint size={13}/>
-                </button>
-              </HoverTooltip>
+              {kittenEnabled && (
+                <HoverTooltip content={L("投喂给小猫处理", "Send to companion")}>
+                  <button
+                    type="button"
+                    aria-label={L("投喂给小猫处理", "Send to companion")}
+                    onClick={() => handlers.onAskKitten(item)}
+                    className="ui-press grid h-6 w-6 place-items-center rounded-md text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    <PawPrint size={13}/>
+                  </button>
+                </HoverTooltip>
+              )}
               <HoverTooltip content={item.pinned ? L("取消置顶", "Unpin") : L("置顶到列首", "Pin to top")}>
                 <button
                   type="button"
@@ -363,6 +382,8 @@ export interface SortableBoardCardProps {
   activeDrawer: boolean;
   landed: boolean;
   columnBadge?: { name: string; color: HydratedBoardColumn['color'] };
+  nodeBadge?: { name: string; isLocal?: boolean };
+  kittenEnabled?: boolean;
   handlers: BoardCardActionHandlers;
 }
 
@@ -398,6 +419,8 @@ export const SortableBoardCard = memo(function SortableBoardCard(props: Sortable
         dragging={isDragging}
         landed={props.landed}
         columnBadge={props.columnBadge}
+        nodeBadge={props.nodeBadge}
+        kittenEnabled={props.kittenEnabled}
         handlers={props.handlers}
       />
     </div>

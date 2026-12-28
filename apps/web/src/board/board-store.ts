@@ -3,6 +3,7 @@ import type { KittenMood } from '../companion/kitten-moods';
 import type { MentionedBoardCard } from './board-utils';
 
 const ACTIVE_BOARD_STORAGE_KEY = 'agentdock:last-active-board-id';
+const ACTIVE_BOARD_BY_NODE_STORAGE_KEY = 'agentdock:last-active-board-by-node';
 const MOBILE_COLUMN_STORAGE_KEY = 'agentdock:board-mobile-col';
 
 function readStoredBoardId(): string | undefined {
@@ -18,6 +19,25 @@ function writeStoredBoardId(id?: string) {
   try {
     if (id) window.localStorage.setItem(ACTIVE_BOARD_STORAGE_KEY, id);
     else window.localStorage.removeItem(ACTIVE_BOARD_STORAGE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+function readStoredBoardsByNode(): Record<string, string> {
+  try {
+    const raw = window.localStorage.getItem(ACTIVE_BOARD_BY_NODE_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function writeStoredBoardsByNode(map: Record<string, string>) {
+  try {
+    window.localStorage.setItem(ACTIVE_BOARD_BY_NODE_STORAGE_KEY, JSON.stringify(map));
   } catch {
     /* ignore */
   }
@@ -51,6 +71,11 @@ export interface TransientKittenState {
 interface BoardStoreState {
   /** 本地记忆的上次打开的看板 ID（与服务端 default 双向同步，保证刷新/重开秒级切回） */
   lastActiveBoardId?: string;
+  /** 按节点作用域记忆的上次打开看板 ID（防止切节点时拿本机自定义 boardId 去请求远端导致 404） */
+  lastActiveBoardIdByNode: Record<string, string>;
+  /** 跨节点「全部」聚合视图下的本地展示模式与密度偏好 */
+  allNodesViewMode: 'lanes' | 'grid';
+  allNodesDensity: 'compact' | 'comfortable';
   /** 移动端每个看板上次停留在哪一列 */
   mobileColumnByBoard: Record<string, string>;
   /** 批量选中的卡片 ID（支持批量 @小猫 或批量移列） */
@@ -73,6 +98,9 @@ interface BoardStoreState {
   ownMutationIds: string[];
 
   setLastActiveBoardId(id?: string): void;
+  setLastActiveBoardIdForNode(nodeScope: string, id?: string): void;
+  setAllNodesViewMode(mode: 'lanes' | 'grid'): void;
+  setAllNodesDensity(density: 'compact' | 'comfortable'): void;
   setMobileColumn(boardId: string, columnId: string): void;
   toggleCardSelected(cardId: string): void;
   clearSelectedCards(): void;
@@ -97,6 +125,9 @@ let kittenTimer: number | undefined;
 
 export const useBoardStore = create<BoardStoreState>((set, get) => ({
   lastActiveBoardId: readStoredBoardId(),
+  lastActiveBoardIdByNode: readStoredBoardsByNode(),
+  allNodesViewMode: 'lanes',
+  allNodesDensity: 'compact',
   mobileColumnByBoard: readStoredMobileColumns(),
   selectedCardIds: [],
   dockMentionCards: [],
@@ -110,8 +141,32 @@ export const useBoardStore = create<BoardStoreState>((set, get) => ({
 
   setLastActiveBoardId: id => {
     writeStoredBoardId(id);
-    set({ lastActiveBoardId: id });
+    set(state => {
+      const next = { ...state.lastActiveBoardIdByNode };
+      if (id) next.local = id;
+      else delete next.local;
+      writeStoredBoardsByNode(next);
+      return { lastActiveBoardId: id, lastActiveBoardIdByNode: next };
+    });
   },
+
+  setLastActiveBoardIdForNode: (nodeScope, id) => {
+    if (!nodeScope || nodeScope === 'local') {
+      get().setLastActiveBoardId(id);
+      return;
+    }
+    set(state => {
+      const next = { ...state.lastActiveBoardIdByNode };
+      if (id) next[nodeScope] = id;
+      else delete next[nodeScope];
+      writeStoredBoardsByNode(next);
+      return { lastActiveBoardIdByNode: next };
+    });
+  },
+
+  setAllNodesViewMode: mode => set({ allNodesViewMode: mode }),
+
+  setAllNodesDensity: density => set({ allNodesDensity: density }),
 
   setMobileColumn: (boardId, columnId) => set(state => {
     const next = { ...state.mobileColumnByBoard, [boardId]: columnId };

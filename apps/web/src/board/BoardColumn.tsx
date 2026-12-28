@@ -31,6 +31,10 @@ export interface BoardColumnProps {
   landedCardId?: string;
   draggingSidebarSessionId?: string;
   mobileFullWidth?: boolean;
+  /** 跨节点聚合视图下锁定列结构编辑（不展示加卡/改列/删列与列拖拽手柄），卡片自身仍支持点击/移列/置顶。 */
+  readOnlyLayout?: boolean;
+  kittenEnabled?: boolean;
+  resolveCardNodeBadge?: (item: HydratedBoardItem) => { name: string; isLocal?: boolean } | undefined;
   cardHandlers: BoardCardActionHandlers;
   onAddCard(column: HydratedBoardColumn): void;
   onEditColumn(column: HydratedBoardColumn): void;
@@ -50,6 +54,9 @@ export const BoardColumn = memo(function BoardColumn({
   landedCardId,
   draggingSidebarSessionId,
   mobileFullWidth = false,
+  readOnlyLayout = false,
+  kittenEnabled = true,
+  resolveCardNodeBadge,
   cardHandlers,
   onAddCard,
   onEditColumn,
@@ -74,7 +81,7 @@ export const BoardColumn = memo(function BoardColumn({
   } = useSortable({
     id: `col:${column.id}`,
     data: { type: 'column', column },
-    disabled: mobileFullWidth
+    disabled: mobileFullWidth || readOnlyLayout
   });
 
   const { setNodeRef: setDropRef, isOver: isCardOver } = useDroppable({
@@ -168,7 +175,7 @@ export const BoardColumn = memo(function BoardColumn({
     >
       {/* 列头 */}
       <header className="relative z-10 flex h-9 shrink-0 items-center gap-1.5 px-2.5">
-        {!mobileFullWidth && (
+        {!mobileFullWidth && !readOnlyLayout && (
           <button
             type="button"
             aria-label={L(`拖拽调整「${displayName}」列顺序`, `Drag to reorder "${displayName}"`)}
@@ -183,7 +190,7 @@ export const BoardColumn = memo(function BoardColumn({
         <span className={`h-2 w-2 shrink-0 rounded-full ${colorStyle.dot}`}/>
 
         <h3
-          onDoubleClick={() => onEditColumn(column)}
+          onDoubleClick={readOnlyLayout ? undefined : () => onEditColumn(column)}
           className="min-w-0 flex-1 truncate text-body font-medium text-zinc-800"
           title={displayName}
         >
@@ -208,16 +215,18 @@ export const BoardColumn = memo(function BoardColumn({
           </HoverTooltip>
         )}
 
-        <HoverTooltip content={L(`向「${displayName}」添加卡片`, `Add card to "${displayName}"`)}>
-          <button
-            type="button"
-            aria-label={L(`向「${displayName}」添加卡片`, `Add card to "${displayName}"`)}
-            onClick={() => onAddCard(column)}
-            className="ui-press grid h-6 w-6 shrink-0 place-items-center rounded-lg text-zinc-500 transition-colors hover:bg-white hover:text-zinc-900"
-          >
-            <Plus size={14}/>
-          </button>
-        </HoverTooltip>
+        {!readOnlyLayout && (
+          <HoverTooltip content={L(`向「${displayName}」添加卡片`, `Add card to "${displayName}"`)}>
+            <button
+              type="button"
+              aria-label={L(`向「${displayName}」添加卡片`, `Add card to "${displayName}"`)}
+              onClick={() => onAddCard(column)}
+              className="ui-press grid h-6 w-6 shrink-0 place-items-center rounded-lg text-zinc-500 transition-colors hover:bg-white hover:text-zinc-900"
+            >
+              <Plus size={14}/>
+            </button>
+          </HoverTooltip>
+        )}
 
         {!mobileFullWidth && (
           <HoverTooltip content={L("折叠为细条", "Collapse column")}>
@@ -232,71 +241,73 @@ export const BoardColumn = memo(function BoardColumn({
           </HoverTooltip>
         )}
 
-        <div ref={menuRef} className="relative shrink-0">
-          <HoverTooltip content={menuOpen ? undefined : L("列设置", "Column settings")} hoverOnly>
-            <button
-              type="button"
-              aria-label={L(`列 ${displayName} 设置`, `Column ${displayName} settings`)}
-              aria-haspopup="menu"
-              aria-expanded={menuOpen}
-              onClick={() => setMenuOpen(open => !open)}
-              className={`ui-press grid h-6 w-6 place-items-center rounded-lg transition-colors ${
-                menuOpen ? 'bg-white text-zinc-900' : 'text-zinc-400 hover:bg-white hover:text-zinc-900'
-              }`}
+        {!readOnlyLayout && (
+          <div ref={menuRef} className="relative shrink-0">
+            <HoverTooltip content={menuOpen ? undefined : L("列设置", "Column settings")} hoverOnly>
+              <button
+                type="button"
+                aria-label={L(`列 ${displayName} 设置`, `Column ${displayName} settings`)}
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                onClick={() => setMenuOpen(open => !open)}
+                className={`ui-press grid h-6 w-6 place-items-center rounded-lg transition-colors ${
+                  menuOpen ? 'bg-white text-zinc-900' : 'text-zinc-400 hover:bg-white hover:text-zinc-900'
+                }`}
+              >
+                <MoreHorizontal size={14}/>
+              </button>
+            </HoverTooltip>
+            <BoardPopoverMenu
+              open={menuOpen}
+              anchorRef={menuRef}
+              width={176}
+              ariaLabel={L(`列 ${displayName} 设置`, `Column ${displayName} settings`)}
+              onClose={() => setMenuOpen(false)}
             >
-              <MoreHorizontal size={14}/>
-            </button>
-          </HoverTooltip>
-          <BoardPopoverMenu
-            open={menuOpen}
-            anchorRef={menuRef}
-            width={176}
-            ariaLabel={L(`列 ${displayName} 设置`, `Column ${displayName} settings`)}
-            onClose={() => setMenuOpen(false)}
-          >
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setMenuOpen(false);
-                onEditColumn(column);
-              }}
-              className="ui-press flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[12.5px] text-zinc-700 hover:bg-zinc-100"
-            >
-              <Pencil size={13} className="text-zinc-400"/>
-              
-              {L("编辑名称 / 规则", "Edit Name / Rules")}
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setMenuOpen(false);
-                onAddCard(column);
-              }}
-              className="ui-press flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[12.5px] text-zinc-700 hover:bg-zinc-100"
-            >
-              <Plus size={13} className="text-zinc-400"/>
-              
-              {L("添加会话 / 卡片", "Add Session / Card")}
-            </button>
-            <div className="my-1 border-t border-zinc-100"/>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={allColumns.length <= 1}
-              onClick={() => {
-                setMenuOpen(false);
-                onDeleteColumn(column);
-              }}
-              className="ui-press flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[12.5px] text-red-600 hover:bg-red-50 disabled:opacity-40"
-            >
-              <Trash2 size={13}/>
-              
-              {L("删除此列", "Delete Column")}
-            </button>
-          </BoardPopoverMenu>
-        </div>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onEditColumn(column);
+                }}
+                className="ui-press flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[12.5px] text-zinc-700 hover:bg-zinc-100"
+              >
+                <Pencil size={13} className="text-zinc-400"/>
+                
+                {L("编辑名称 / 规则", "Edit Name / Rules")}
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setMenuOpen(false);
+                  onAddCard(column);
+                }}
+                className="ui-press flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[12.5px] text-zinc-700 hover:bg-zinc-100"
+              >
+                <Plus size={13} className="text-zinc-400"/>
+                
+                {L("添加会话 / 卡片", "Add Session / Card")}
+              </button>
+              <div className="my-1 border-t border-zinc-100"/>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={allColumns.length <= 1}
+                onClick={() => {
+                  setMenuOpen(false);
+                  onDeleteColumn(column);
+                }}
+                className="ui-press flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-left text-[12.5px] text-red-600 hover:bg-red-50 disabled:opacity-40"
+              >
+                <Trash2 size={13}/>
+                
+                {L("删除此列", "Delete Column")}
+              </button>
+            </BoardPopoverMenu>
+          </div>
+        )}
       </header>
 
       {/* 卡片列表滚动区 */}
@@ -316,6 +327,8 @@ export const BoardColumn = memo(function BoardColumn({
               selected={selectedIds.has(item.id)}
               activeDrawer={drawerCardId === item.id}
               landed={landedCardId === item.id}
+              nodeBadge={resolveCardNodeBadge?.(item)}
+              kittenEnabled={kittenEnabled}
               handlers={cardHandlers}
             />
           ))}
@@ -333,7 +346,11 @@ export const BoardColumn = memo(function BoardColumn({
               {dropHighlight ? L("松手放到这一列", "Drop card here") : ruleSummary ? L("暂无匹配的实时任务", "No matching live tasks") : L("这一列还是空的", "This column is empty")}
             </p>
             <p className="mt-1 text-[11px] opacity-80">
-              {draggingSidebarSessionId ? L("松手将左侧会话加入此列", "Drop sidebar session here") : L("拖拽卡片进来，或点上方 + 添加", "Drag cards here or click + above")}
+              {readOnlyLayout
+                ? L("切换到单个节点可自由建卡与编排列", "Switch to a single node to add cards or edit columns")
+                : draggingSidebarSessionId
+                  ? L("松手将左侧会话加入此列", "Drop sidebar session here")
+                  : L("拖拽卡片进来，或点上方 + 添加", "Drag cards here or click + above")}
             </p>
           </div>
         )}

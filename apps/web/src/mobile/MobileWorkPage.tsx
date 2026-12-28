@@ -1,10 +1,18 @@
 import { memo, useMemo, useRef, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
 import { Archive, AtSign, ChevronDown, ChevronRight, Columns3, CornerUpLeft, GitBranch, ListFilter, RotateCcw, X } from 'lucide-react';
-import type { StewardActionProposal, StewardApplyProposalInput, WorkstreamView } from '@agent-dock/agent-dock-shared';
+import type { NodeDescriptor, StewardActionProposal, StewardApplyProposalInput, WorkstreamView } from '@agent-dock/agent-dock-shared';
 import { api, type HydratedBoardColumn } from '../api';
 import { formatLocalizedRelativeTime, useBi, useLocale } from '../i18n';
 import { localizeBoardColumnName } from '../board/board-utils';
+import {
+  boardListQueryKey,
+  boardQueryKey,
+  mergeFederatedBoards,
+  NODES_BOARDS_QUERY_KEY,
+  resolveBoardNodeScope
+} from '../board/board-federation';
+import { hasRemoteNodes, isRemoteNodeId, LOCAL_NODE_ID, registerSessionNode } from '../nodes/node-routing';
 import { useHubStore } from '../copilot-hub/hub-store';
 import { StewardProposalCard } from '../copilot-hub/StewardProposalCard';
 import type { WorkstreamsController } from '../copilot-hub/useWorkstreams';
@@ -35,6 +43,9 @@ import { SwipeRow } from './SwipeRow';
  */
 export const MobileWorkPage = memo(function MobileWorkPage({
   hub,
+  nodes,
+  nodeFilter = 'all',
+  onNodeFilterChange,
   onOpenSteward,
   onOpenStewardTrace,
   onOpenWorkstream,
@@ -44,6 +55,9 @@ export const MobileWorkPage = memo(function MobileWorkPage({
   onToast
 }: {
   hub: WorkstreamsController;
+  nodes?: NodeDescriptor[];
+  nodeFilter?: string;
+  onNodeFilterChange?(next: string): void;
   onOpenSteward(): void;
   onOpenStewardTrace(): void;
   onOpenWorkstream(ws: WorkstreamView): void;
@@ -183,21 +197,44 @@ export const MobileWorkPage = memo(function MobileWorkPage({
     });
   };
 
+  const hasRemote = useMemo(() => hasRemoteNodes(nodes), [nodes]);
+  const boardNodeScope = useMemo(
+    () => resolveBoardNodeScope({ hasRemote, nodeFilter, nodes }),
+    [hasRemote, nodeFilter, nodes]
+  );
+  const isAllBoardMode = boardNodeScope.mode === 'all';
+  const effectiveBoardNodeId = boardNodeScope.effectiveNodeId;
+
   // Lazy-fetch real board lanes only when user switches to 执行看板!
   const boardsQuery = useQuery({
-    queryKey: ['boards'],
-    queryFn: () => api.boards(),
-    enabled: boardView === 'lanes',
-    staleTime: 10_000
+    queryKey: boardListQueryKey(effectiveBoardNodeId),
+    queryFn: () => api.boards(false, effectiveBoardNodeId),
+    enabled: boardView === 'lanes' && !isAllBoardMode && !boardNodeScope.isOffline,
+    staleTime: 10_000,
+    retry: boardNodeScope.mode === 'remote' ? false : undefined
   });
   const activeBoardId = boardsQuery.data?.defaultBoardId ?? boardsQuery.data?.boards[0]?.id;
   const hydratedBoardQuery = useQuery({
-    queryKey: ['board', activeBoardId],
-    queryFn: () => api.board(activeBoardId!),
-    enabled: boardView === 'lanes' && Boolean(activeBoardId),
-    staleTime: 6_000
+    queryKey: boardQueryKey(activeBoardId ?? 'default', effectiveBoardNodeId),
+    queryFn: () => api.board(activeBoardId!, effectiveBoardNodeId),
+    enabled: boardView === 'lanes' && !isAllBoardMode && !boardNodeScope.isOffline && Boolean(activeBoardId),
+    staleTime: 6_000,
+    retry: boardNodeScope.mode === 'remote' ? false : undefined
   });
-  const columns: HydratedBoardColumn[] = hydratedBoardQuery.data?.columns ?? [];
+  const aggregatedBoardsQuery = useQuery({
+    queryKey: NODES_BOARDS_QUERY_KEY,
+    queryFn: () => api.nodesBoards({ hydrated: true }),
+    enabled: boardView === 'lanes' && isAllBoardMode,
+    staleTime: 6_000,
+    retry: false
+  });
+  const mergedFederated = useMemo(
+    () => (isAllBoardMode ? mergeFederatedBoards(aggregatedBoardsQuery.data) : undefined),
+    [isAllBoardMode, aggregatedBoardsQuery.data]
+  );
+  const columns: HydratedBoardColumn[] = isAllBoardMode
+    ? (mergedFederated?.columns ?? [])
+    : (hydratedBoardQuery.data?.columns ?? []);
 
   const groupTitle = (key: WorkstreamGroupKey) => (
     key === 'mine'
@@ -569,9 +606,73 @@ export const MobileWorkPage = memo(function MobileWorkPage({
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">
-          {columns.length === 0 ? (
+          {hasRemote && nodes && onNodeFilterChange && (
+            <div
+              data-testid="mobile-board-node-filter"
+              role="tablist"
+              aria-label={L('按节点切换看板', 'Switch board by node')}
+              className="no-scrollbar flex shrink-0 items-center gap-1.5 overflow-x-auto border-b border-zinc-200/80 px-4 py-2"
+            >
+              <button
+                type="button"
+                role="tab"
+                aria-selected={boardNodeScope.scopeKey === 'all'}
+                onClick={() => { setLaneIdx(0); onNodeFilterChange('all'); }}
+                className={`inline-flex h-7 shrink-0 items-center whitespace-nowrap rounded-full px-3 text-[12.5px] font-medium ${
+                  boardNodeScope.scopeKey === 'all'
+                    ? 'bg-accent text-accent-fg'
+                    : 'bg-zinc-100 text-zinc-600'
+                }`}
+              >
+                {L('全部', 'All')}
+              </button>
+              {nodes.map(node => {
+                const active = boardNodeScope.scopeKey === node.id;
+                const dotClass = node.isLocal || node.status === 'online'
+                  ? 'bg-emerald-500'
+                  : node.status === 'connecting'
+                    ? 'bg-amber-500'
+                    : node.status === 'revoked'
+                      ? 'bg-red-500'
+                      : 'bg-zinc-400';
+                return (
+                  <button
+                    key={node.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => { setLaneIdx(0); onNodeFilterChange(node.id); }}
+                    className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full px-2.5 text-[12.5px] font-medium ${
+                      active
+                        ? 'bg-accent text-accent-fg'
+                        : 'bg-zinc-100 text-zinc-600'
+                    }`}
+                  >
+                    <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`}/>
+                    <span className="max-w-[104px] truncate">{node.isLocal ? L('本机', 'Local') : node.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+          {boardNodeScope.mode === 'remote' && boardNodeScope.isOffline ? (
+            <div data-testid="mobile-board-remote-offline" className="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+              <p className="text-[14.5px] font-medium text-zinc-800">
+                {L(`节点「${boardNodeScope.activeNode?.name ?? effectiveBoardNodeId}」当前离线`, `Node "${boardNodeScope.activeNode?.name ?? effectiveBoardNodeId}" is offline`)}
+              </p>
+              {onNodeFilterChange && (
+                <button
+                  type="button"
+                  onClick={() => onNodeFilterChange(LOCAL_NODE_ID)}
+                  className="inline-flex h-9 items-center rounded-xl bg-accent px-4 text-[13.5px] font-medium text-accent-fg"
+                >
+                  {L('切回本机看板', 'Switch to Local Board')}
+                </button>
+              )}
+            </div>
+          ) : columns.length === 0 ? (
             <div className="flex flex-1 items-center justify-center px-6 text-center text-[14px] text-zinc-400">
-              {boardsQuery.isLoading || hydratedBoardQuery.isLoading
+              {(isAllBoardMode ? aggregatedBoardsQuery.isLoading : (boardsQuery.isLoading || hydratedBoardQuery.isLoading))
                 ? L('正在加载实时看板…', 'Loading live board…')
                 : L('暂无看板列', 'No board columns yet')}
             </div>
@@ -626,12 +727,29 @@ export const MobileWorkPage = memo(function MobileWorkPage({
                         {L('这一列暂时为空', 'No cards in this column')}
                       </div>
                     ) : (
-                      col.items.map(item => (
+                      col.items.map(item => {
+                        const prov = isAllBoardMode ? mergedFederated?.provenanceByItemId.get(item.id) : undefined;
+                        const itemNodeId = isAllBoardMode
+                          ? (prov && !prov.isLocal ? prov.nodeId : undefined)
+                          : effectiveBoardNodeId;
+                        const itemNodeName = isAllBoardMode
+                          ? (prov && !prov.isLocal ? prov.nodeName : undefined)
+                          : (boardNodeScope.mode === 'remote' ? (boardNodeScope.activeNode?.name ?? effectiveBoardNodeId) : undefined);
+                        return (
                         <button
                           key={item.id}
                           type="button"
                           onClick={() => {
-                            if (item.live.sessionId) onOpenSession(item.live.sessionId);
+                            if (item.live.sessionId) {
+                              if (itemNodeId && isRemoteNodeId(itemNodeId)) {
+                                registerSessionNode(item.live.sessionId, {
+                                  nodeId: itemNodeId,
+                                  nodeName: itemNodeName || itemNodeId,
+                                  nodeStatus: 'online'
+                                });
+                              }
+                              onOpenSession(item.live.sessionId);
+                            }
                           }}
                           className="mb-2.5 block w-full rounded-2xl border border-zinc-200/90 bg-[rgb(var(--surface))] p-3.5 text-left active:bg-zinc-100/70"
                         >
@@ -640,6 +758,14 @@ export const MobileWorkPage = memo(function MobileWorkPage({
                               <i aria-hidden="true" className="ui-attn-dot h-2 w-2 shrink-0 rounded-full"/>
                             )}
                             <span className="min-w-0 flex-1 truncate">{item.live.title || item.id}</span>
+                            {isAllBoardMode && itemNodeName && (
+                              <span
+                                data-testid="mobile-board-card-node-badge"
+                                className="max-w-[88px] shrink-0 truncate rounded-md bg-zinc-100 px-1.5 py-0.5 text-[11px] font-medium text-zinc-600"
+                              >
+                                @{itemNodeName}
+                              </span>
+                            )}
                           </div>
                           {item.live.activity && (
                             <p className="mt-1 line-clamp-2 text-[13px] leading-[1.45] text-zinc-500">
@@ -668,7 +794,8 @@ export const MobileWorkPage = memo(function MobileWorkPage({
                             )}
                           </div>
                         </button>
-                      ))
+                        );
+                      })
                     )}
                   </div>
                 ))}

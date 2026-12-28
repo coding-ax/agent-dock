@@ -38,6 +38,7 @@ import {
 import {
   appRouteUrl,
   parseAppRoute,
+  parseBoardNodeParam,
   parseBoardRoute,
   parseRightParam,
   readPersistedRoute,
@@ -131,6 +132,7 @@ import { upsertSessionSnapshot } from './new-session-handoff';
 import {
   filterProjectBoardSessions,
   filterSessionsByNode,
+  getSessionNodeBinding,
   hasRemoteNodes,
   isNodeOffline,
   isRemoteNodeFilter,
@@ -507,7 +509,12 @@ export default function App() {
     void qc.cancelQueries({ predicate: shouldCancelOnAccessDenied });
   }, { target: () => window });
   const [sidebarOpen, setSidebarOpen] = useState(false); const [collapsedWorkspaces, setCollapsedWorkspaces] = useState<Set<string>>(new Set()); const [collapsedAgentGroups, setCollapsedAgentGroups] = useState<Set<string>>(new Set()); const [sessionFilter, setSessionFilter] = useState('all');
-  const [nodeFilter, setNodeFilter] = useState<string>('all');
+  const [nodeFilter, setNodeFilter] = useState<string>(() => {
+    if (typeof window === 'undefined') return 'all';
+    const parsed = parseBoardRoute(window.location.pathname);
+    const urlNode = parsed ? parseBoardNodeParam(window.location.search) : undefined;
+    return urlNode || 'all';
+  });
   // 侧栏默认按时间分组；「项目」视图复用 groupSessions 的工作区树，并支持打开每个项目的总结看板。选择持久化。
   const [sidebarGrouping, setSidebarGrouping] = useLocalStorageState<'time' | 'project'>('agentdock:sidebar-grouping', { defaultValue: 'time' });
   // localStorage 可能残留旧值，未知值一律回到时间分组，而不是渲染出空白列表。
@@ -516,9 +523,12 @@ export default function App() {
   const [activeProjectBoard, setActiveProjectBoard] = useState<{ key: string; cwd: string; nodeId?: string; nodeName?: string } | undefined>(undefined);
   const boardView = useHubStore(state => state.boardView);
   const boardViewExplicit = useHubStore(state => state.boardViewExplicit);
-  const [boardRoute, setBoardRoute] = useState<{ active: boolean; boardId?: string }>(() => {
+  const [boardRoute, setBoardRoute] = useState<{ active: boolean; boardId?: string; nodeId?: string }>(() => {
     const parsed = parseBoardRoute(window.location.pathname);
-    return parsed ? { active: true, ...(parsed.boardId ? { boardId: parsed.boardId } : {}) } : { active: false };
+    const urlNode = parsed ? parseBoardNodeParam(window.location.search) : undefined;
+    return parsed
+      ? { active: true, ...(parsed.boardId ? { boardId: parsed.boardId } : {}), ...(urlNode ? { nodeId: urlNode } : {}) }
+      : { active: false };
   });
   // 仅当进入工作台且用户尚未显式固定视图时，探测管家状态与事项数量决定默认落点（未开管家且无事项默认停在「实时看板」零空屏）。
   const workspaceProbe = useQuery({
@@ -628,11 +638,12 @@ export default function App() {
     return resolveFallbackAgentsForNode(activeProjectBoard?.nodeId);
   }, [activeProjectBoard?.nodeId, agents.data, activeBoardRemoteAgentsQuery.data, resolveFallbackAgentsForNode]);
   useEffect(() => {
+    if (allNodes === undefined) return;
     if (!hasRemote) {
       if (nodeFilter !== 'all') setNodeFilter('all');
       return;
     }
-    if (nodeFilter !== 'all' && nodeFilter !== LOCAL_NODE_ID && !allNodes?.some(node => node.id === nodeFilter)) {
+    if (nodeFilter !== 'all' && nodeFilter !== LOCAL_NODE_ID && !allNodes.some(node => node.id === nodeFilter)) {
       setNodeFilter('all');
     }
   }, [hasRemote, allNodes, nodeFilter]);
@@ -692,7 +703,13 @@ export default function App() {
     setMobileTabRoute(null);
     if (parsed.kind === 'board') {
       pendingMainRightRef.current = undefined;
-      setBoardRoute({ active: true, ...(parsed.boardId ? { boardId: parsed.boardId } : {}) });
+      const urlNode = parseBoardNodeParam(window.location.search);
+      if (urlNode) setNodeFilter(urlNode);
+      setBoardRoute({
+        active: true,
+        ...(parsed.boardId ? { boardId: parsed.boardId } : {}),
+        ...(urlNode ? { nodeId: urlNode } : {})
+      });
       return;
     }
     setBoardRoute({ active: false });
@@ -769,12 +786,18 @@ export default function App() {
   }, [urlApplied, routeMode, boardRoute.active, primarySessionId, mainSessionId, assistantLoaded, setMainSession, restoreFromUrl, promoteCurrentToMain, buildRightPaneTab]);
   const currentAppRoute = useMemo<AppRoute>(() => {
     if (shellMode === 'phone' && mobileTabRoute) return { kind: mobileTabRoute };
-    if (boardRoute.active) return { kind: 'board', ...(boardRoute.boardId ? { boardId: boardRoute.boardId } : {}) };
+    if (boardRoute.active) {
+      return {
+        kind: 'board',
+        ...(boardRoute.boardId ? { boardId: boardRoute.boardId } : {}),
+        ...(boardRoute.nodeId ? { nodeId: boardRoute.nodeId } : {})
+      };
+    }
     if (routeMode === 'main') return { kind: 'main' };
     if (routeMode === 'home') return { kind: 'home' };
     if (routeMode === 'session' && primarySessionId) return { kind: 'session', sessionId: primarySessionId };
     return { kind: 'root' };
-  }, [shellMode, mobileTabRoute, boardRoute.active, boardRoute.boardId, routeMode, primarySessionId]);
+  }, [shellMode, mobileTabRoute, boardRoute.active, boardRoute.boardId, boardRoute.nodeId, routeMode, primarySessionId]);
   // store → 地址栏：显式切换主视图走 pushState 支持浏览器前进/后退；
   // 自动规范化与右栏面板切换走 replaceState；popstate 还原后不改写历史栈。
   useEffect(() => {
@@ -1083,11 +1106,40 @@ export default function App() {
     workspacesInitialized.current = true;
     setCollapsedWorkspaces(new Set(workspaceGroups.slice(1).map(workspace => resolveWorkspaceGroupKey(workspace))));
   }, [workspaceGroups]);
+  const primaryRemoteBinding = routeMode === 'session' && primarySessionId
+    ? getSessionNodeBinding(primarySessionId)
+    : undefined;
+  const needsRemotePrimarySessionFallback = Boolean(
+    !webDenied
+    && routeMode === 'session'
+    && primarySessionId
+    && primaryRemoteBinding
+    && isRemoteNodeId(primaryRemoteBinding.nodeId)
+    && !sortedSessions.some(session => session.id === primarySessionId)
+    && assistantState.data?.mainSession?.id !== primarySessionId
+  );
+  const remotePrimarySessionQuery = useQuery({
+    queryKey: ['remote-session-detail', primaryRemoteBinding?.nodeId, primarySessionId],
+    queryFn: async () => {
+      const detail = await api.session(primarySessionId!);
+      const binding = primaryRemoteBinding!;
+      return {
+        ...detail,
+        nodeId: binding.nodeId,
+        nodeName: binding.nodeName,
+        nodeStale: binding.stale,
+        nodeOffline: Boolean(binding.stale || (binding.nodeStatus && binding.nodeStatus !== 'online'))
+      } satisfies Session;
+    },
+    enabled: needsRemotePrimarySessionFallback,
+    retry: false
+  });
   const primarySession = useMemo(() => {
     if (!primarySessionId) return undefined;
     return sortedSessions.find(session => session.id === primarySessionId)
-      ?? (assistantState.data?.mainSession?.id === primarySessionId ? assistantState.data.mainSession : undefined);
-  }, [primarySessionId, sortedSessions, assistantState.data?.mainSession]);
+      ?? (assistantState.data?.mainSession?.id === primarySessionId ? assistantState.data.mainSession : undefined)
+      ?? (remotePrimarySessionQuery.data?.id === primarySessionId ? remotePrimarySessionQuery.data : undefined);
+  }, [primarySessionId, sortedSessions, assistantState.data?.mainSession, remotePrimarySessionQuery.data]);
   const activeSessionIdSet = useMemo(() => {
     const set = new Set<string>();
     if (primarySessionId) set.add(primarySessionId);
@@ -1679,7 +1731,7 @@ export default function App() {
     !urlApplied
     || ((routeMode === 'root' || routeMode === 'main') && assistantState.isPending)
     || (routeMode === 'main' && Boolean(mainSessionId) && !primarySession && (assistantState.isFetching || sessions.isPending || sessions.isFetching))
-    || (routeMode === 'session' && Boolean(primarySessionId) && !primarySession && (sessions.isPending || nodesOverview.isPending || (hasRemote && nodesSessions.isPending)))
+    || (routeMode === 'session' && Boolean(primarySessionId) && !primarySession && (sessions.isPending || nodesOverview.isPending || (hasRemote && nodesSessions.isPending) || (needsRemotePrimarySessionFallback && remotePrimarySessionQuery.isPending)))
   );
   const boardRunningCount = useMemo(() => visibleSessions.filter(s => busyStates.has(s.state)).length, [visibleSessions]);
   // 所有 Hook 必须在 webDenied 早退之前无条件调用，防止 401/403 访问态与正常态切换时触发 React Error #300/#310 导致白屏。
@@ -2523,23 +2575,31 @@ export default function App() {
       )}
       {!hasRemote && nodeConnections.inboundControllerCount > 0 && (
         <div data-testid="sidebar-inbound-hub-bar" className="mt-1.5 flex min-w-0 items-center px-2.5 pb-0.5">
-          <button
-            type="button"
-            data-testid="sidebar-inbound-hub-btn"
-            onClick={() => openAppDialog('settings', { settingsCategory: 'nodes' })}
-            className="ui-press inline-flex h-6 max-w-full items-center gap-1.5 rounded-full border border-zinc-200/85 bg-zinc-100/80 px-2.5 text-[11.5px] font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-200/60 hover:text-zinc-900"
+          <HoverTooltip
+            side="right"
+            content={L(
+              '已接入的控制端可跨节点查看与操作本机会话及看板；开启双向互通后也可在本机查看控制端',
+              'Connected Hub can view & manage this host’s sessions and boards; enable bidirectional mode to access Hub from here'
+            )}
           >
-            <span
-              aria-hidden="true"
-              className={`h-1.5 w-1.5 shrink-0 rounded-full ${nodeConnections.onlineInboundControllerCount > 0 ? 'bg-emerald-500' : 'bg-zinc-400'}`}
-            />
-            <span className="truncate">
-              {L(
-                `已接入控制端 ${nodeConnections.onlineInboundControllerCount}/${nodeConnections.inboundControllerCount}`,
-                `Hub connected ${nodeConnections.onlineInboundControllerCount}/${nodeConnections.inboundControllerCount}`
-              )}
-            </span>
-          </button>
+            <button
+              type="button"
+              data-testid="sidebar-inbound-hub-btn"
+              onClick={() => openAppDialog('settings', { settingsCategory: 'nodes' })}
+              className="ui-press inline-flex h-6 max-w-full items-center gap-1.5 rounded-full border border-zinc-200/85 bg-zinc-100/80 px-2.5 text-[11.5px] font-medium text-zinc-700 transition-colors hover:border-zinc-300 hover:bg-zinc-200/60 hover:text-zinc-900"
+            >
+              <span
+                aria-hidden="true"
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${nodeConnections.onlineInboundControllerCount > 0 ? 'bg-emerald-500' : 'bg-zinc-400'}`}
+              />
+              <span className="truncate">
+                {L(
+                  `已接入控制端 ${nodeConnections.onlineInboundControllerCount}/${nodeConnections.inboundControllerCount}`,
+                  `Hub connected ${nodeConnections.onlineInboundControllerCount}/${nodeConnections.inboundControllerCount}`
+                )}
+              </span>
+            </button>
+          </HoverTooltip>
         </div>
       )}
       {sidebarGroupingMode === 'project' && <div className="ui-view-fade mt-1 min-w-0 space-y-1 px-2">
@@ -2958,17 +3018,49 @@ export default function App() {
             ) : <BoardWorkspace
               viewSwitcher={<BoardViewTabs/>}
               routeBoardId={boardRoute.boardId}
+              routeNodeId={boardRoute.nodeId}
+              nodes={hasRemote ? allNodes : undefined}
+              nodeFilter={hasRemote ? nodeFilter : LOCAL_NODE_ID}
+              onNodeFilterChange={nextNode => {
+                setNodeFilter(nextNode);
+                setBoardRoute(cur => {
+                  if (!cur.active) return cur;
+                  historyActionRef.current = 'replace';
+                  return {
+                    active: true,
+                    ...(nextNode !== LOCAL_NODE_ID ? { nodeId: nextNode } : {})
+                  };
+                });
+              }}
+              resolveAgentsForNode={resolveFallbackAgentsForNode}
               agents={agents.data ?? []}
               sessions={ordinarySortedSessions}
               tasks={assistantState.data?.tasks ?? []}
               draggingSidebarSessionId={dragItem?.sessionId}
               onClearSidebarDrag={() => { setDragItem(undefined); setDragOverItem(undefined); }}
-              onBoardRouteChange={boardId => setBoardRoute(cur => {
-                if (cur.active && cur.boardId === boardId) return cur;
+              onBoardRouteChange={(boardId, nodeId) => setBoardRoute(cur => {
+                if (cur.active && cur.boardId === boardId && cur.nodeId === nodeId) return cur;
                 historyActionRef.current = cur.boardId ? 'push' : 'replace';
-                return { active: true, boardId };
+                return {
+                  active: true,
+                  ...(boardId ? { boardId } : {}),
+                  ...(nodeId ? { nodeId } : {})
+                };
               })}
-              onOpenFullSession={selectSession}
+              onOpenFullSession={(sessionId, remoteTarget) => {
+                if (remoteTarget && isRemoteNodeId(remoteTarget.nodeId)) {
+                  registerSessionNode(sessionId, {
+                    nodeId: remoteTarget.nodeId,
+                    nodeName: remoteTarget.nodeName,
+                    nodeStatus: remoteTarget.nodeStatus ?? 'online',
+                    stale: remoteTarget.stale
+                  });
+                  if (!sortedSessionsById.has(sessionId)) {
+                    void qc.invalidateQueries({ queryKey: NODES_SESSIONS_QUERY_KEY });
+                  }
+                }
+                selectSession(sessionId);
+              }}
               onOpenSidebar={() => setSidebarOpen(true)}
             />}
             </Suspense>
