@@ -551,7 +551,7 @@ export function FileExplorerPanel({
   const gitStatus = useQuery({
     queryKey: ['fs-git-status', sessionId],
     queryFn: () => api.fsGitStatus(sessionId),
-    enabled: !disabledReason && treeOpen,
+    enabled: !disabledReason,
     refetchOnWindowFocus: false,
     staleTime: 8_000,
     retry: false
