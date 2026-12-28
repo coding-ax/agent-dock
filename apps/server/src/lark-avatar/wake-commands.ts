@@ -20,6 +20,7 @@ import {
   type LarkAvatarWakeCommand,
   type LarkAvatarWakeCommandKind,
   type LarkAvatarWakeCommandMatch,
+  type LarkAvatarWakeCommandMatchMode,
   type LarkAvatarWakeReactionMatch,
   type LarkAvatarWakeSessionScope
 } from './types.js';
@@ -93,6 +94,9 @@ export function materializeWakeCommand(
     id: command.id,
     kind: command.kind,
     token: command.token,
+    ...(command.kind === 'prefix' && parseOptionalMatchMode(command.matchMode)
+      ? { matchMode: parseOptionalMatchMode(command.matchMode)! }
+      : {}),
     ...(command.label?.trim() ? { label: command.label.trim() } : {}),
     enabled: command.enabled !== false,
     ...(command.reactionEmojis?.length ? { reactionEmojis: [...command.reactionEmojis] } : {}),
@@ -128,6 +132,7 @@ export function cloneWakeCommand(command: LarkAvatarWakeCommand): LarkAvatarWake
     id: command.id,
     kind: command.kind,
     token: command.token,
+    ...(command.matchMode !== undefined ? { matchMode: command.matchMode } : {}),
     ...(command.label ? { label: command.label } : {}),
     enabled: command.enabled,
     ...(command.reactionEmojis?.length ? { reactionEmojis: [...command.reactionEmojis] } : {}),
@@ -161,6 +166,17 @@ function normalizeOptionalOverrideText(value: unknown): string | undefined {
 function normalizeOptionalNonEmptyText(value: unknown): string | undefined {
   const text = normalizeOptionalOverrideText(value);
   return text ? text : undefined;
+}
+
+function parseOptionalMatchMode(value: unknown): LarkAvatarWakeCommandMatchMode | undefined {
+  return value === 'prefix' || value === 'suffix' || value === 'contains' ? value : undefined;
+}
+
+export function resolveWakeCommandMatchMode(
+  command: Pick<LarkAvatarWakeCommand, 'kind' | 'matchMode'>
+): LarkAvatarWakeCommandMatchMode {
+  if (command.kind === 'mention') return 'prefix';
+  return parseOptionalMatchMode(command.matchMode) ?? 'prefix';
 }
 
 function parseOptionalContextScope(value: unknown): LarkAvatarContextScope | undefined {
@@ -294,6 +310,7 @@ export function normalizeWakeCommandsForRead(
     }
 
     seenIds.add(id);
+    const matchMode = kind === 'prefix' ? parseOptionalMatchMode(entry.matchMode) : undefined;
     const label = typeof entry.label === 'string' && entry.label.trim()
       ? entry.label.trim().slice(0, MAX_WAKE_LABEL_LENGTH)
       : undefined;
@@ -342,6 +359,7 @@ export function normalizeWakeCommandsForRead(
       id,
       kind,
       token,
+      ...(matchMode !== undefined ? { matchMode } : {}),
       ...(label ? { label } : {}),
       enabled,
       ...(reactionEmojis ? { reactionEmojis } : {}),
@@ -440,6 +458,17 @@ export function parseWakeCommandsForSave(
         throw new RuntimeError('INVALID_WAKE_COMMANDS', `触发前缀重复：${token}`, 400);
       }
       seenPrefixes.add(token);
+    }
+
+    let matchMode: LarkAvatarWakeCommandMatchMode | undefined;
+    if (entry.matchMode !== undefined && entry.matchMode !== null) {
+      const parsedMode = parseOptionalMatchMode(entry.matchMode);
+      if (!parsedMode) {
+        throw new RuntimeError('INVALID_WAKE_COMMANDS', `唤醒指令 ${id} 的 matchMode 只能是 prefix、suffix 或 contains`, 400);
+      }
+      if (kind === 'prefix') {
+        matchMode = parsedMode;
+      }
     }
 
     let label: string | undefined;
@@ -619,6 +648,7 @@ export function parseWakeCommandsForSave(
       id,
       kind,
       token,
+      ...(matchMode !== undefined ? { matchMode } : {}),
       ...(label ? { label } : {}),
       enabled,
       ...(reactionEmojis ? { reactionEmojis } : {}),
@@ -844,12 +874,108 @@ export function resolveEffectiveWakeConfig(
   };
 }
 
+const WAKE_WORD_CHAR_RE = /[A-Za-z0-9_-]/;
+const WAKE_URL_LEFT_CHAR_RE = /[A-Za-z0-9_\\/?&#=-]/;
+const WAKE_CJK_CHAR_RE = /[\u3400-\u9fff]/;
+const WAKE_CLOSING_PUNCT_RE = /^[.。!！?？;；、)）\]】」』]/;
+const WAKE_OPENING_PUNCT_RE = /[(\[【「『（]$/;
+
+const WAKE_MATCH_MODE_PRIORITY: Record<LarkAvatarWakeCommandMatchMode, number> = {
+  prefix: 0,
+  suffix: 1,
+  contains: 2
+};
+
+function hasValidWakeLeftBoundary(text: string, startIndex: number, token: string): boolean {
+  if (startIndex <= 0) return true;
+  const prev = text[startIndex - 1]!;
+  if (WAKE_WORD_CHAR_RE.test(prev)) return false;
+  if (token.startsWith('/') && WAKE_URL_LEFT_CHAR_RE.test(prev)) return false;
+  if (token.startsWith('/') && (prev === ':' || prev === '.')) {
+    const beforePrev = startIndex >= 2 ? text[startIndex - 2]! : '';
+    if (/[A-Za-z0-9]/.test(beforePrev)) return false;
+  }
+  return true;
+}
+
+function hasValidWakeRightBoundary(text: string, endIndex: number, token: string): boolean {
+  if (endIndex >= text.length) return true;
+  const next = text[endIndex]!;
+  if (WAKE_WORD_CHAR_RE.test(next)) return false;
+  if (token.startsWith('/') && next === '/') return false;
+  if (token.startsWith('/') && next === '.') {
+    const afterNext = endIndex + 1 < text.length ? text[endIndex + 1]! : '';
+    if (/[A-Za-z0-9]/.test(afterNext)) return false;
+  }
+  return true;
+}
+
+function findWakeTokenMatchIndex(
+  text: string,
+  token: string,
+  matchMode: LarkAvatarWakeCommandMatchMode
+): number {
+  if (matchMode === 'prefix') {
+    if (!text.startsWith(token)) return -1;
+    const rest = text.slice(token.length);
+    if (rest && !/^\s/.test(rest) && /^[A-Za-z0-9_-]/.test(rest)) return -1;
+    return 0;
+  }
+  if (matchMode === 'suffix') {
+    if (!text.endsWith(token)) return -1;
+    const startIndex = text.length - token.length;
+    return hasValidWakeLeftBoundary(text, startIndex, token) ? startIndex : -1;
+  }
+  let fromIndex = 0;
+  while (fromIndex <= text.length - token.length) {
+    const found = text.indexOf(token, fromIndex);
+    if (found < 0) return -1;
+    if (
+      hasValidWakeLeftBoundary(text, found, token)
+      && hasValidWakeRightBoundary(text, found + token.length, token)
+    ) {
+      return found;
+    }
+    fromIndex = found + 1;
+  }
+  return -1;
+}
+
+function stripMatchedWakeToken(text: string, startIndex: number, tokenLength: number): string {
+  const endIndex = startIndex + tokenLength;
+  if (startIndex === 0) {
+    return text.slice(endIndex).replace(/^[\s:：,，]+/, '').trim();
+  }
+  if (endIndex >= text.length) {
+    return text.slice(0, startIndex).replace(/[\s:：,，]+$/, '').trim();
+  }
+  const rawBefore = text.slice(0, startIndex);
+  const rawAfter = text.slice(endIndex);
+  const before = rawBefore.replace(/[\s:：,，]+$/, '');
+  const after = rawAfter.replace(/^[\s:：,，]+/, '');
+  if (!before) return after.trim();
+  if (!after) return before.trim();
+
+  const removed = `${rawBefore.slice(before.length)}${rawAfter.slice(0, rawAfter.length - after.length)}`;
+  if (/[\r\n]/.test(removed)) {
+    return `${before}\n${after}`.trim();
+  }
+  if (WAKE_OPENING_PUNCT_RE.test(before) || WAKE_CLOSING_PUNCT_RE.test(after)) {
+    return `${before}${after}`.trim();
+  }
+  if (!removed && WAKE_CJK_CHAR_RE.test(before[before.length - 1]!) && WAKE_CJK_CHAR_RE.test(after[0]!)) {
+    return `${before}${after}`.trim();
+  }
+  return `${before} ${after}`.trim();
+}
+
 /**
- * 确定性多指令唤醒匹配（Issue #167）：
+ * 确定性多指令唤醒匹配（Issue #167 / #216）：
  * 1. 仅匹配 `enabled === true` 的指令；
- * 2. 优先级：**最长前缀优先 > 精确前缀 > @提及**；
- *    - 前缀指令按 token 长度降序排列（同长度保持配置顺序），且保留词边界判断，
- *      避免 `/ai` 吞掉 `/ai-fast` 或 `/ai2`；
+ * 2. 优先级：**更长 token 优先 > 同长度按 prefix / suffix / contains > 同模式按配置顺序 > @提及**；
+ *    - `prefix`（默认）：保留现有前缀与词边界判断，避免 `/ai` 吞掉 `/ai-fast` 或 `/ai2`；
+ *    - `suffix`：消息以目标 token 结尾且满足前置边界（避免 URL 路径或单词结尾误触）；
+ *    - `contains`：消息任意位置出现目标 token 且满足前后边界（避免 URL 路径片段、复合词或 `/ai-fast` 误触）；
  * 3. `@提及` 仅在协议确认提及当前登录用户本人（`atMe` 或 `atUserIds` 含 `selfId`）时生效。
  */
 export function matchWakeCommand(
@@ -861,17 +987,20 @@ export function matchWakeCommand(
   const text = message.content.trim();
   if (!text) return undefined;
 
-  const enabledPrefixes = commands
-    .map((command, index) => ({ command, index }))
+  const enabledTextCommands = commands
+    .map((command, index) => ({ command, index, matchMode: resolveWakeCommandMatchMode(command) }))
     .filter(({ command }) => command.enabled && command.kind === 'prefix' && Boolean(command.token.trim()))
-    .sort((left, right) => right.command.token.length - left.command.token.length || left.index - right.index);
+    .sort((left, right) => (
+      right.command.token.trim().length - left.command.token.trim().length
+      || WAKE_MATCH_MODE_PRIORITY[left.matchMode] - WAKE_MATCH_MODE_PRIORITY[right.matchMode]
+      || left.index - right.index
+    ));
 
-  for (const { command } of enabledPrefixes) {
+  for (const { command, matchMode } of enabledTextCommands) {
     const token = command.token.trim();
-    if (!text.startsWith(token)) continue;
-    const rest = text.slice(token.length);
-    if (rest && !/^\s/.test(rest) && /^[A-Za-z0-9_-]/.test(rest)) continue;
-    const prompt = rest.replace(/^[\s:：,，]+/, '').trim();
+    const startIndex = findWakeTokenMatchIndex(text, token, matchMode);
+    if (startIndex < 0) continue;
+    const prompt = stripMatchedWakeToken(text, startIndex, token.length);
     return { command, prompt, matchedBy: 'prefix' };
   }
 

@@ -437,4 +437,61 @@ describe('LarkAvatarPanel arrival ack emoji (read receipt)', () => {
     expect(searchSettingsItems('emoji command', { locale: 'en-US' }).some(i => i.id === 'avatar-wake-reaction-emojis')).toBe(true);
     expect(searchSettingsItems('emoji mapping', { locale: 'en-US' }).some(i => i.id === 'lark-reaction-emoji-rules')).toBe(true);
   });
+
+  it('renders wake command matchMode selector with concrete options, contains risk hint, tab badge, hidden for @mention, and zero CJK in en-US (#216)', () => {
+    const prefixCmd: LarkAvatarWakeCommand = {
+      id: 'prefix-ai',
+      kind: 'prefix',
+      token: '/ai',
+      enabled: true,
+      agentId: 'codex',
+      workspace: '/workspace/demo'
+    };
+    const zhPrefix = renderEditor(prefixCmd, 'zh-CN');
+    expect(zhPrefix).toContain('data-testid="wake-command-match-mode"');
+    expect(zhPrefix).toContain('前缀匹配');
+    expect(zhPrefix).toContain('后缀匹配');
+    expect(zhPrefix).toContain('任意包含');
+    expect(zhPrefix).not.toContain('data-testid="wake-command-match-mode-contains-warning"');
+    expect(zhPrefix).not.toContain('前缀匹配（默认）');
+    expect(zhPrefix).not.toMatch(/<select(?:\s|>)/i);
+
+    const containsCmd: LarkAvatarWakeCommand = { ...prefixCmd, matchMode: 'contains' };
+    const zhContains = renderEditor(containsCmd, 'zh-CN');
+    expect(zhContains).toContain('data-testid="wake-command-match-mode-contains-warning"');
+    expect(zhContains).toContain('任意位置出现该指令都会触发替身');
+    expect(zhContains).not.toMatch(/<select(?:\s|>)/i);
+
+    const enContains = renderEditor(containsCmd, 'en-US');
+    expect(enContains).toContain('data-testid="wake-command-match-mode"');
+    expect(enContains).toContain('data-testid="wake-command-match-mode-contains-warning"');
+    expect(CJK_RE.test(enContains), `en-US contains editor leaked CJK: ${enContains}`).toBe(false);
+
+    // @mention rule hides matchMode selector
+    const mentionCmd: LarkAvatarWakeCommand = {
+      id: 'mention-self',
+      kind: 'mention',
+      token: '@self',
+      enabled: true,
+      agentId: 'codex',
+      workspace: '/workspace/demo'
+    };
+    const zhMention = renderEditor(mentionCmd, 'zh-CN');
+    expect(zhMention).not.toContain('data-testid="wake-command-match-mode"');
+
+    // Panel tab shows compact badge for non-prefix matchMode and stays CJK-free in en-US
+    const enPanel = renderAvatarSettingsPanel('en-US', {
+      wakeCommands: [
+        { ...prefixCmd, id: 'prefix-suffix', token: '/end', matchMode: 'suffix' },
+        { ...prefixCmd, id: 'prefix-any', token: '/any', matchMode: 'contains' }
+      ]
+    });
+    expect(enPanel).toContain('data-testid="wake-command-tab-mode-prefix-suffix"');
+    expect(enPanel).toContain('data-testid="wake-command-tab-mode-prefix-any"');
+    expect(CJK_RE.test(enPanel), `en-US panel with matchMode leaked CJK: ${enPanel}`).toBe(false);
+
+    // Settings Center search finds matchMode keywords
+    expect(searchSettingsItems('匹配方式', { locale: 'zh-CN' }).some(i => i.id === 'avatar-wake-commands')).toBe(true);
+    expect(searchSettingsItems('matchMode', { locale: 'en-US' }).some(i => i.id === 'avatar-wake-commands')).toBe(true);
+  });
 });

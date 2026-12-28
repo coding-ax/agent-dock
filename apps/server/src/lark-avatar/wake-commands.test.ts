@@ -20,6 +20,7 @@ import {
   propagateLegacyFlatPatchToWakeCommands,
   renderWakePromptTemplate,
   resolveEffectiveWakeConfig,
+  resolveWakeCommandMatchMode,
   syncPrimaryPrefixToken
 } from './wake-commands.js';
 
@@ -631,5 +632,143 @@ describe('lark-avatar wake-commands normalization, validation, merge & matching 
     // resolveEffectiveWakeConfig forwards promptTemplate
     const effective = resolveEffectiveWakeConfig(makeBaseConfig(), saved[0]!);
     expect(effective.promptTemplate).toBe('请按严格标准评审以下代码变更：\n{{content}}');
+  });
+
+  it('supports configurable matchMode (prefix / suffix / contains) with boundary checks, prompt stripping, priority, and strict save validation (#216)', () => {
+    // Default / omitted matchMode resolves to 'prefix'
+    expect(resolveWakeCommandMatchMode({ kind: 'prefix' })).toBe('prefix');
+    expect(resolveWakeCommandMatchMode({ kind: 'mention', matchMode: 'contains' })).toBe('prefix');
+
+    // Save validation accepts valid values, null clears, mention drops matchMode, invalid throws 400
+    const saved = parseWakeCommandsForSave([
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, matchMode: 'suffix' },
+      { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, matchMode: 'contains' },
+      { id: 'prefix-go', kind: 'prefix', token: '/go', enabled: true, matchMode: null },
+      { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, matchMode: 'contains' }
+    ]);
+    expect(saved[0]?.matchMode).toBe('suffix');
+    expect(saved[1]?.matchMode).toBe('contains');
+    expect(saved[2]?.matchMode).toBeUndefined();
+    expect(saved[3]?.matchMode).toBeUndefined();
+
+    // Clone & materialize preserve matchMode on prefix rules only
+    expect(cloneWakeCommand(saved[0]!).matchMode).toBe('suffix');
+    expect(materializeWakeCommand(saved[1]!, makeBaseConfig()).matchMode).toBe('contains');
+    expect(materializeWakeCommand(saved[2]!, makeBaseConfig()).matchMode).toBeUndefined();
+
+    // Read normalization preserves valid matchMode and drops invalid legacy values gracefully
+    const read = normalizeWakeCommandsForRead([
+      { id: 'prefix-a', kind: 'prefix', token: '/a', enabled: true, matchMode: 'suffix' },
+      { id: 'prefix-b', kind: 'prefix', token: '/b', enabled: true, matchMode: 'invalid' },
+      { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, matchMode: 'contains' }
+    ], { schemaVersion: 2 });
+    expect(read[0]?.matchMode).toBe('suffix');
+    expect(read[1]?.matchMode).toBeUndefined();
+    expect(read[2]?.matchMode).toBeUndefined();
+
+    // Invalid matchMode on save throws 400 INVALID_WAKE_COMMANDS (including on mention)
+    expect(() => parseWakeCommandsForSave([
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, matchMode: 'regex' }
+    ])).toThrow(/matchMode 只能是 prefix、suffix 或 contains/);
+    expect(() => parseWakeCommandsForSave([
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, matchMode: '' }
+    ])).toThrow(/matchMode/);
+    expect(() => parseWakeCommandsForSave([
+      { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, matchMode: 'fuzzy' }
+    ])).toThrow(/matchMode/);
+
+    // Suffix matching & boundary checks
+    const suffixCmds: LarkAvatarWakeCommand[] = [
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, matchMode: 'suffix' }
+    ];
+    expect(matchWakeCommand({ content: '帮我看下这个问题 /ai', atMe: false, atUserIds: [] }, suffixCmds, '42')).toMatchObject({
+      command: { id: 'prefix-ai' },
+      prompt: '帮我看下这个问题',
+      matchedBy: 'prefix'
+    });
+    expect(matchWakeCommand({ content: '帮我看下这个问题，/ai', atMe: false, atUserIds: [] }, suffixCmds, '42')).toMatchObject({
+      command: { id: 'prefix-ai' },
+      prompt: '帮我看下这个问题'
+    });
+    expect(matchWakeCommand({ content: '帮我看下这个问题/ai', atMe: false, atUserIds: [] }, suffixCmds, '42')).toMatchObject({
+      command: { id: 'prefix-ai' },
+      prompt: '帮我看下这个问题'
+    });
+    expect(matchWakeCommand({ content: '帮我看下这个问题：/ai', atMe: false, atUserIds: [] }, suffixCmds, '42')).toMatchObject({
+      command: { id: 'prefix-ai' },
+      prompt: '帮我看下这个问题'
+    });
+    expect(matchWakeCommand({ content: '/ai', atMe: false, atUserIds: [] }, suffixCmds, '42')).toMatchObject({
+      command: { id: 'prefix-ai' },
+      prompt: ''
+    });
+    // Suffix rejects mid-string, URL paths, double slash, and word-attached endings
+    expect(matchWakeCommand({ content: '/ai 帮我看下', atMe: false, atUserIds: [] }, suffixCmds, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: 'https://example.com/foo/ai', atMe: false, atUserIds: [] }, suffixCmds, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: 'https://example.com/ai', atMe: false, atUserIds: [] }, suffixCmds, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: 'file:/ai', atMe: false, atUserIds: [] }, suffixCmds, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: 'dir//ai', atMe: false, atUserIds: [] }, suffixCmds, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: 'hello/ai', atMe: false, atUserIds: [] }, suffixCmds, '42')).toBeUndefined();
+
+    // Non-slash token suffix rejects compound English word endings
+    const wordSuffix: LarkAvatarWakeCommand[] = [
+      { id: 'prefix-word', kind: 'prefix', token: 'ai', enabled: true, matchMode: 'suffix' }
+    ];
+    expect(matchWakeCommand({ content: 'helloai', atMe: false, atUserIds: [] }, wordSuffix, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: 'my-ai', atMe: false, atUserIds: [] }, wordSuffix, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: '帮我总结 ai', atMe: false, atUserIds: [] }, wordSuffix, '42')).toMatchObject({
+      prompt: '帮我总结'
+    });
+
+    // Contains matching, boundary checks, and clean prompt stripping
+    const containsCmds: LarkAvatarWakeCommand[] = [
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, matchMode: 'contains' }
+    ];
+    expect(matchWakeCommand({ content: '帮我看下 /ai 这个报错', atMe: false, atUserIds: [] }, containsCmds, '42')).toMatchObject({
+      command: { id: 'prefix-ai' },
+      prompt: '帮我看下 这个报错',
+      matchedBy: 'prefix'
+    });
+    expect(matchWakeCommand({ content: '帮我看下，/ai，这个报错', atMe: false, atUserIds: [] }, containsCmds, '42')).toMatchObject({
+      prompt: '帮我看下 这个报错'
+    });
+    expect(matchWakeCommand({ content: '帮我/ai看下', atMe: false, atUserIds: [] }, containsCmds, '42')).toMatchObject({
+      prompt: '帮我看下'
+    });
+    expect(matchWakeCommand({ content: 'check /ai this error', atMe: false, atUserIds: [] }, containsCmds, '42')).toMatchObject({
+      prompt: 'check this error'
+    });
+    expect(matchWakeCommand({ content: '第一行 /ai\n第二行', atMe: false, atUserIds: [] }, containsCmds, '42')).toMatchObject({
+      prompt: '第一行\n第二行'
+    });
+    expect(matchWakeCommand({ content: '看看 /ai？', atMe: false, atUserIds: [] }, containsCmds, '42')).toMatchObject({
+      prompt: '看看？'
+    });
+    // Contains rejects URL fragments, path segments, file extensions, and /ai-fast / /ai2
+    expect(matchWakeCommand({ content: '看看 https://example.com/ai/docs 这里', atMe: false, atUserIds: [] }, containsCmds, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: '看看 https://example.com/foo/ai?x=1', atMe: false, atUserIds: [] }, containsCmds, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: '请查看 /ai/config.yaml', atMe: false, atUserIds: [] }, containsCmds, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: '修改 /ai.ts 文件', atMe: false, atUserIds: [] }, containsCmds, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: '试试 /ai-fast 模式', atMe: false, atUserIds: [] }, containsCmds, '42')).toBeUndefined();
+    expect(matchWakeCommand({ content: '升级到 /ai2 了', atMe: false, atUserIds: [] }, containsCmds, '42')).toBeUndefined();
+    // Skips invalid URL match and finds later valid standalone token
+    expect(matchWakeCommand({ content: '看看 https://example.com/foo/ai 然后 /ai 总结', atMe: false, atUserIds: [] }, containsCmds, '42')).toMatchObject({
+      prompt: '看看 https://example.com/foo/ai 然后 总结'
+    });
+
+    // Priority: longer token wins; same length prefers prefix > suffix > contains > config order
+    const mixedCmds: LarkAvatarWakeCommand[] = [
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, matchMode: 'contains' },
+      { id: 'prefix-go', kind: 'prefix', token: '/go', enabled: true, matchMode: 'prefix' },
+      { id: 'prefix-ai-fast', kind: 'prefix', token: '/ai-fast', enabled: true, matchMode: 'suffix' }
+    ];
+    expect(matchWakeCommand({ content: '/go 帮我看下 /ai', atMe: false, atUserIds: [] }, mixedCmds, '42')).toMatchObject({
+      command: { id: 'prefix-go' },
+      prompt: '帮我看下 /ai'
+    });
+    expect(matchWakeCommand({ content: '/go 帮我查下 /ai-fast', atMe: false, atUserIds: [] }, mixedCmds, '42')).toMatchObject({
+      command: { id: 'prefix-ai-fast' },
+      prompt: '/go 帮我查下'
+    });
   });
 });

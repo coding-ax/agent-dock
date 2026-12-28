@@ -3694,6 +3694,39 @@ describe('Lark avatar service', () => {
       expect(fake.sent[1]).toMatchObject({ markdown: true, quoteFooter: '—— AI' });
     });
 
+    it('dispatches suffix and contains wake commands with stripped prompt and blocks URL false positives (#216)', async () => {
+      const fake = fakeClient();
+      const runtime = fakeRuntime();
+      const service = createService({ client: fake.client, runtime: runtime.runtime });
+      await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+      await service.saveConfig({
+        agentId: 'codex',
+        wakeCommands: [
+          { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, matchMode: 'suffix', replySignature: '—— END' },
+          { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, matchMode: 'contains', replySignature: '—— ANY' }
+        ]
+      });
+
+      // URL ending in /ai does NOT trigger
+      await fake.emit(message({ messageId: 'om_url_skip', fromId: '42', chatId: 'oc_group', chatType: 2, content: 'https://example.com/foo/ai' }));
+      await new Promise(resolve => setTimeout(resolve, 40));
+      expect(runtime.dispatched).toHaveLength(0);
+
+      // Suffix matches and strips trailing token
+      await fake.emit(message({ messageId: 'om_suffix_hit', fromId: '42', chatId: 'oc_group', chatType: 2, content: '帮我看下这个问题 /ai' }));
+      await vi.waitFor(() => expect(runtime.dispatched).toHaveLength(1));
+      expect(runtime.dispatched[0]?.origin).toBe('lark-avatar:prefix-ai');
+      expect(runtime.dispatched[0]?.agentPrompt).toContain('帮我看下这个问题');
+      expect(runtime.dispatched[0]?.agentPrompt).not.toContain('本次请求：\n帮我看下这个问题 /ai');
+
+      // Contains matches mid-message and strips token cleanly
+      await fake.emit(message({ messageId: 'om_contains_hit', fromId: '42', chatId: 'oc_group', chatType: 2, content: '这段代码，/ask，帮我检查边界条件' }));
+      await vi.waitFor(() => expect(runtime.dispatched).toHaveLength(2));
+      expect(runtime.dispatched[1]?.origin).toBe('lark-avatar:prefix-ask');
+      expect(runtime.dispatched[1]?.agentPrompt).toContain('这段代码 帮我检查边界条件');
+    });
+
     it('stops triggering deleted built-in /ai and @self while dispatching only user custom rules (#171)', async () => {
       const fake = fakeClient();
       const runtime = fakeRuntime();

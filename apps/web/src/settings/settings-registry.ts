@@ -1265,7 +1265,7 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     category: 'lark-avatar',
     subTab: 'settings',
     fieldAnchor: 'avatar-wake-commands',
-    keywords: ['唤醒规则', '唤醒指令', '分指令', '按指令', '指令tab', '表情指令', '专属触发表情', '表情映射', '/ai', '/ask', '@我', '@自己', 'huanxingguize', 'huanxingzhiling', 'fenzhiling', 'biaoqingzhiling', 'wakeCommands', 'wake command', 'wake rules', 'trigger tabs', 'mention', 'reactionEmojis', 'emoji command']
+    keywords: ['唤醒规则', '唤醒指令', '分指令', '按指令', '指令tab', '匹配方式', '前缀匹配', '后缀匹配', '任意包含', '表情指令', '专属触发表情', '表情映射', '/ai', '/ask', '@我', '@自己', 'huanxingguize', 'huanxingzhiling', 'fenzhiling', 'pipeifangshi', 'biaoqingzhiling', 'wakeCommands', 'wake command', 'wake rules', 'matchMode', 'prefix', 'suffix', 'contains', 'trigger tabs', 'mention', 'reactionEmojis', 'emoji command']
   },
   {
     id: 'avatar-wake-reaction-emojis',

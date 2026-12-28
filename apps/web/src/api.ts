@@ -1063,11 +1063,13 @@ export type LarkAvatarReactionMultiBotMode = 'ask' | 'first';
 export type LarkAvatarReactionSessionScope = 'chat' | 'thread' | 'message';
 export type LarkAvatarReplyForwardMode = 'all' | 'final_only' | 'none';
 export type LarkAvatarWakeCommandKind = 'prefix' | 'mention';
+export type LarkAvatarWakeCommandMatchMode = 'prefix' | 'suffix' | 'contains';
 export type LarkAvatarWakeSessionScope = 'chat' | 'thread' | 'message';
 export type LarkAvatarWakeCommand = {
   id: string;
   kind: LarkAvatarWakeCommandKind;
   token: string;
+  matchMode?: LarkAvatarWakeCommandMatchMode;
   label?: string;
   enabled: boolean;
   reactionEmojis?: string[];

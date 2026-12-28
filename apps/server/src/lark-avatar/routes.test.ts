@@ -1742,4 +1742,46 @@ describe('Lark avatar routes', () => {
     expect(invalid.statusCode).toBe(400);
     expect(invalid.json().error.code).toBe('INVALID_WAKE_COMMANDS');
   });
+
+  it('persists wake command matchMode (prefix/suffix/contains) and rejects invalid matchMode with 400 (#216)', async () => {
+    const { app } = await buildApp(makeClient().client);
+    const save = await app.inject({
+      method: 'PUT',
+      url: '/api/lark-avatar/config',
+      payload: {
+        wakeCommands: [
+          { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, matchMode: 'suffix' },
+          { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, matchMode: 'contains' },
+          { id: 'prefix-fast', kind: 'prefix', token: '/fast', enabled: true }
+        ]
+      }
+    });
+    expect(save.statusCode).toBe(200);
+    expect(save.json().config.wakeCommands).toMatchObject([
+      { id: 'prefix-ai', matchMode: 'suffix' },
+      { id: 'prefix-ask', matchMode: 'contains' },
+      { id: 'prefix-fast' }
+    ]);
+    expect(save.json().config.wakeCommands[2]?.matchMode).toBeUndefined();
+
+    const loaded = await app.inject({ method: 'GET', url: '/api/lark-avatar/config' });
+    expect(loaded.statusCode).toBe(200);
+    expect(loaded.json().config.wakeCommands).toMatchObject([
+      { id: 'prefix-ai', matchMode: 'suffix' },
+      { id: 'prefix-ask', matchMode: 'contains' },
+      { id: 'prefix-fast' }
+    ]);
+
+    const badMode = await app.inject({
+      method: 'PUT',
+      url: '/api/lark-avatar/config',
+      payload: {
+        wakeCommands: [
+          { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, matchMode: 'fuzzy' }
+        ]
+      }
+    });
+    expect(badMode.statusCode).toBe(400);
+    expect(badMode.json().error.code).toBe('INVALID_WAKE_COMMANDS');
+  });
 });

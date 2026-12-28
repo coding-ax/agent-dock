@@ -30,9 +30,11 @@ import {
   formatWakeCommandEffectiveSummary,
   formatWakeCommandTabLabel,
   getLarkAvatarReplyForwardOptions,
+  getLarkAvatarWakeMatchModeOptions,
   getLarkAvatarWakeSessionScopeOptions,
   normalizeLarkAvatarReplyForwardMode,
   normalizeWakeCommandForEditor,
+  resolveWakeCommandMatchMode,
   resolveWakeCommandSessionScope
 } from './lark-avatar-config-form';
 import { ReactionEmojiPicker } from './ReactionEmojiPicker';
@@ -40,6 +42,7 @@ import {
   api,
   type LarkAvatarReplyForwardMode,
   type LarkAvatarWakeCommand,
+  type LarkAvatarWakeCommandMatchMode,
   type LarkAvatarWakeSessionScope
 } from './api';
 import { bi } from './i18n';
@@ -176,6 +179,8 @@ export function LarkAvatarWakeCommandEditor({
 
   const isMention = command.kind === 'mention';
   const displayName = formatWakeCommandTabLabel(normalized, locale);
+  const matchModeOptions = useMemo(() => getLarkAvatarWakeMatchModeOptions(locale), [locale]);
+  const activeMatchMode: LarkAvatarWakeCommandMatchMode = resolveWakeCommandMatchMode(normalized);
 
   return (
     <div className="space-y-4" data-testid={`wake-command-editor-${command.id}`}>
@@ -194,10 +199,20 @@ export function LarkAvatarWakeCommandEditor({
                   '本人发送以 @自己 开头的消息时触发（若同时匹配前缀规则，按最长前缀优先于 @我）。以下均为本规则独立生效的完整配置。',
                   'Triggered when you send a message starting with @yourself (longest prefix takes precedence over @Me). All settings below apply directly to this rule.'
                 )
-              : L(
-                  '本人发送以该前缀开头的消息时触发。以下均为本规则独立生效的完整配置，互不继承、所见即所得。',
-                  'Triggered when you send a message starting with this prefix. All settings below are self-contained for this rule.'
-                )
+              : activeMatchMode === 'suffix'
+                ? L(
+                    '本人发送以该指令结尾的消息时触发。以下均为本规则独立生效的完整配置，互不继承、所见即所得。',
+                    'Triggered when you send a message ending with this command. All settings below are self-contained for this rule.'
+                  )
+                : activeMatchMode === 'contains'
+                  ? L(
+                      '本人消息任意位置包含该指令时触发。以下均为本规则独立生效的完整配置，互不继承、所见即所得。',
+                      'Triggered when your message contains this command anywhere. All settings below are self-contained for this rule.'
+                    )
+                  : L(
+                      '本人发送以该指令开头的消息时触发。以下均为本规则独立生效的完整配置，互不继承、所见即所得。',
+                      'Triggered when you send a message starting with this command. All settings below are self-contained for this rule.'
+                    )
           }
           badge={
             <SettingsStatusPill tone={normalized.enabled ? 'ok' : 'neutral'} dot size="xs">
@@ -295,7 +310,7 @@ export function LarkAvatarWakeCommandEditor({
             <div data-settings-field="avatar-trigger-prefix" data-validation-field="avatar-trigger-prefix">
               <label className="flex flex-col">
                 <span className={fieldLabelClass}>
-                  {L('触发前缀（仅本人消息触发）', 'Trigger Prefix (Your Messages Only)')}
+                  {L('触发指令（仅本人消息触发）', 'Trigger Command (Your Messages Only)')}
                   <RequiredMark />
                 </span>
                 <input
@@ -346,6 +361,42 @@ export function LarkAvatarWakeCommandEditor({
             </p>
           </label>
         </div>
+
+        {/* 匹配方式（仅文本指令可配置：前缀 / 后缀 / 任意包含） */}
+        {!isMention && (
+          <div
+            className="mt-3.5 border-t border-zinc-100 pt-3.5"
+            data-settings-field="avatar-wake-match-mode"
+            data-testid="wake-command-match-mode"
+          >
+            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
+              <span className={fieldLabelClass}>{L('匹配方式', 'Match Mode')}</span>
+              <div className="w-full shrink-0 sm:w-[290px]">
+                <SlidingSegmented<LarkAvatarWakeCommandMatchMode>
+                  ariaLabel={L('唤醒指令匹配方式', 'Wake command match mode')}
+                  size="sm"
+                  className="w-full sm:h-9"
+                  itemClassName="px-2"
+                  value={activeMatchMode}
+                  onChange={matchMode => update({ matchMode })}
+                  options={matchModeOptions}
+                />
+              </div>
+            </div>
+            {activeMatchMode === 'contains' && (
+              <p
+                role="note"
+                data-testid="wake-command-match-mode-contains-warning"
+                className="mt-2 rounded-xl border border-amber-200/80 bg-amber-50/70 px-3 py-2 text-[11.5px] leading-5 text-amber-900"
+              >
+                {L(
+                  '任意位置出现该指令都会触发替身，记 TODO 或讨论指令文本时可能误触。',
+                  'Triggers whenever this command appears anywhere in a message; TODO notes or discussing the token may trigger it.'
+                )}
+              </p>
+            )}
+          </div>
+        )}
 
         {/* 专属触发表情（可选，跨规则互斥）与提示词模板（可选） */}
         <div className="mt-3.5 space-y-3 border-t border-zinc-100 pt-3.5">
