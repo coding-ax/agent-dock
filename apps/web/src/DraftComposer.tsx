@@ -12,8 +12,10 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import { api, type Agent, type DockEvent, type ExecutionEngineId, type HerdrInstallState, type HerdrProbeStatus, type NodeDescriptor, type Session, type Task } from './api';
 import { hasRemoteNodes, isRemoteNodeId, LOCAL_NODE_ID, nodeAgentSummaryToFallbackAgent } from './nodes/node-routing';
+import { formatNodeLatency, formatPlatformLabel } from './nodes/node-onboarding';
 import { NODES_SESSIONS_QUERY_KEY } from './nodes/useNodes';
 import { Composer, type ComposerOutputPluginItem } from './Composer';
+import { HoverTooltip } from './HoverTooltip';
 import { openAppDialog } from './dialog-store';
 import { formatDisplayHerdrPath, formatHerdrInstallPhaseLabel, useHerdrAutoInstall } from './herder-install';
 import { Spinner } from './Loaders';
@@ -172,6 +174,94 @@ export function DraftHerdrInstallBanner({
   );
 }
 
+export function draftNodeStatusDotClass(node: NodeDescriptor): string {
+  if (node.isLocal || node.status === 'online') return 'bg-success';
+  if (node.status === 'connecting') return 'bg-warning';
+  if (node.status === 'revoked') return 'bg-danger';
+  return 'bg-zinc-400';
+}
+
+export function formatDraftNodeTooltip(
+  node: NodeDescriptor,
+  L: (zh: string, en: string) => string
+): string {
+  if (node.isLocal) {
+    return L('本机 · 在线（当前电脑）', 'Local · Online (this machine)');
+  }
+  const statusLabel = node.status === 'online'
+    ? L('在线', 'Online')
+    : node.status === 'connecting'
+      ? L('连接中', 'Connecting')
+      : node.status === 'revoked'
+        ? L('已吊销', 'Revoked')
+        : L('离线', 'Offline');
+  const parts: string[] = [node.name, statusLabel];
+  const platform = formatPlatformLabel(node.capabilities?.platform);
+  if (platform) parts.push(platform);
+  const latency = node.status === 'online' ? formatNodeLatency(node.latencyMs) : '';
+  if (latency) parts.push(latency);
+  if (node.status !== 'online') {
+    parts.push(L('暂不可发起新会话', 'unavailable for new chat'));
+  }
+  return parts.join(' · ');
+}
+
+/**
+ * 计算草稿栏在节点列表或侧栏筛选变化后的目标运行节点：
+ * - 远端节点清空或当前所选远端节点离线时自动回落至本机；
+ * - 仅当 `defaultNodeId` 发生实质变化（或首次加载到位且用户未手动改选）时同步，
+ *   避免 15s 节点状态轮询刷新数组引用时把用户手选节点重置回 `defaultNodeId`。
+ */
+export function resolveSyncedDraftNodeId(input: {
+  selectedNodeId: string;
+  defaultNodeId?: string;
+  prevDefaultNodeId?: string;
+  syncedDefaultNodeId?: string;
+  userPicked: boolean;
+  hasRemote: boolean;
+  nodes?: readonly NodeDescriptor[];
+}): {
+  nextNodeId: string;
+  nextSyncedDefaultNodeId?: string;
+  nextUserPicked: boolean;
+} {
+  if (!input.hasRemote) {
+    return {
+      nextNodeId: LOCAL_NODE_ID,
+      nextSyncedDefaultNodeId: undefined,
+      nextUserPicked: false
+    };
+  }
+
+  let nextNodeId = input.selectedNodeId;
+  if (nextNodeId !== LOCAL_NODE_ID) {
+    const currentTarget = input.nodes?.find(node => node.id === nextNodeId);
+    if (!currentTarget || currentTarget.status !== 'online') {
+      nextNodeId = LOCAL_NODE_ID;
+    }
+  }
+
+  let nextUserPicked = input.userPicked;
+  let nextSyncedDefaultNodeId = input.syncedDefaultNodeId;
+  if (input.defaultNodeId !== input.prevDefaultNodeId) {
+    nextUserPicked = false;
+    nextSyncedDefaultNodeId = undefined;
+  }
+
+  if (
+    input.defaultNodeId
+    && !nextUserPicked
+    && nextSyncedDefaultNodeId !== input.defaultNodeId
+    && (input.defaultNodeId === LOCAL_NODE_ID
+      || input.nodes?.some(node => node.id === input.defaultNodeId && node.status === 'online'))
+  ) {
+    nextNodeId = input.defaultNodeId;
+    nextSyncedDefaultNodeId = input.defaultNodeId;
+  }
+
+  return { nextNodeId, nextSyncedDefaultNodeId, nextUserPicked };
+}
+
 export function buildDraftSessionCreatePayload(input: {
   agentId: string;
   engine: ExecutionEngineId;
@@ -295,28 +385,36 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
     }
     return LOCAL_NODE_ID;
   });
+  // 记录用户在当前 defaultNodeId 下是否已手动选定或已同步过节点，避免 15s 轮询刷新 nodes 引用时把用户手选重置回 defaultNodeId。
+  const syncedDefaultNodeRef = useRef<string | undefined>(
+    defaultNodeId && (defaultNodeId === LOCAL_NODE_ID || nodes?.some(node => node.id === defaultNodeId && node.status === 'online'))
+      ? defaultNodeId
+      : undefined
+  );
+  const userPickedNodeRef = useRef(false);
+  const prevDefaultNodeIdRef = useRef(defaultNodeId);
   const [remoteAgentIdByNode, setRemoteAgentIdByNode] = useState<Record<string, string>>({});
   const [remoteCwdByNode, setRemoteCwdByNode] = useState<Record<string, string>>({});
   const [remoteModelByNodeAgent, setRemoteModelByNodeAgent] = useState<Record<string, string>>({});
   const [remoteReasoningByNodeAgent, setRemoteReasoningByNodeAgent] = useState<Record<string, string>>({});
 
   useEffect(() => {
-    if (!hasRemote) {
-      if (selectedNodeId !== LOCAL_NODE_ID) setSelectedNodeId(LOCAL_NODE_ID);
-      return;
+    const resolved = resolveSyncedDraftNodeId({
+      selectedNodeId,
+      defaultNodeId,
+      prevDefaultNodeId: prevDefaultNodeIdRef.current,
+      syncedDefaultNodeId: syncedDefaultNodeRef.current,
+      userPicked: userPickedNodeRef.current,
+      hasRemote,
+      nodes
+    });
+    prevDefaultNodeIdRef.current = defaultNodeId;
+    syncedDefaultNodeRef.current = resolved.nextSyncedDefaultNodeId;
+    userPickedNodeRef.current = resolved.nextUserPicked;
+    if (resolved.nextNodeId !== selectedNodeId) {
+      setSelectedNodeId(resolved.nextNodeId);
     }
-    if (selectedNodeId !== LOCAL_NODE_ID) {
-      const target = nodes?.find(node => node.id === selectedNodeId);
-      if (!target || target.status !== 'online') setSelectedNodeId(LOCAL_NODE_ID);
-    }
-  }, [hasRemote, nodes, selectedNodeId]);
-
-  useEffect(() => {
-    if (!hasRemote || !defaultNodeId) return;
-    if (defaultNodeId === LOCAL_NODE_ID || nodes?.some(node => node.id === defaultNodeId && node.status === 'online')) {
-      setSelectedNodeId(defaultNodeId);
-    }
-  }, [defaultNodeId, hasRemote, nodes]);
+  }, [defaultNodeId, hasRemote, nodes, selectedNodeId]);
 
   const activeNodeDescriptor = useMemo(
     () => (hasRemote ? nodes?.find(node => node.id === selectedNodeId) : undefined),
@@ -485,7 +583,7 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
   useEffect(() => {
     if (!effectiveAgentId || !preferredModel || preferredModelIsCustom || models.isFetching || models.isPlaceholderData || effectiveEngine === 'herder') return;
     if (models.data && models.dataUpdatedAt > 0 && !models.data.warning && models.data.models.length > 0) {
-      if (!models.data.models.some(item => item.id === preferredModel)) {
+      if (!models.data.models.some(item => item.id === preferredModel) && !isRemoteSelected) {
         updatePrefs(current => withoutStaleAgentModel(current, effectiveAgentId, preferredModel));
       }
       return;
@@ -498,14 +596,14 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
         return next;
       });
     }
-  }, [effectiveAgentId, effectiveEngine, preferredModel, preferredModelIsCustom, probeKey, rejectedProbeKeys, models.data, models.dataUpdatedAt, models.isError, models.isFetching, models.isPlaceholderData]);
+  }, [effectiveAgentId, effectiveEngine, isRemoteSelected, preferredModel, preferredModelIsCustom, probeKey, rejectedProbeKeys, models.data, models.dataUpdatedAt, models.isError, models.isFetching, models.isPlaceholderData]);
 
   useEffect(() => {
     if (!effectiveAgentId || !preferredReasoningEffort || effectiveReasoningEffort || models.isFetching || models.isPlaceholderData || awaitingExactCatalog || effectiveEngine === 'herder') return;
-    if (models.data && models.dataUpdatedAt > 0 && !models.data.warning) {
+    if (models.data && models.dataUpdatedAt > 0 && !models.data.warning && !isRemoteSelected) {
       updatePrefs(current => withoutStaleAgentReasoning(current, effectiveAgentId, preferredReasoningEffort, activeModelForReasoning || undefined));
     }
-  }, [effectiveAgentId, effectiveEngine, preferredReasoningEffort, effectiveReasoningEffort, activeModelForReasoning, awaitingExactCatalog, models.data, models.dataUpdatedAt, models.isFetching, models.isPlaceholderData]);
+  }, [effectiveAgentId, effectiveEngine, isRemoteSelected, preferredReasoningEffort, effectiveReasoningEffort, activeModelForReasoning, awaitingExactCatalog, models.data, models.dataUpdatedAt, models.isFetching, models.isPlaceholderData]);
 
   const skills = useQuery({
     queryKey: ['skills', effectiveNodeId ?? 'local', effectiveCwd],
@@ -920,43 +1018,60 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
         aria-label={L('运行节点', 'Target Node')}
         className="mb-2 flex min-w-0 items-center gap-1.5 overflow-x-auto pb-0.5 no-scrollbar"
       >
-        <span className="inline-flex shrink-0 items-center gap-1 pr-0.5 text-[11.5px] font-medium text-zinc-500">
-          <Server size={12} className="text-zinc-400"/>
-          <span>{L('运行节点', 'Node')}</span>
-        </span>
+        <HoverTooltip content={L('运行节点：选择新对话在哪台机器运行', 'Target Node: choose which machine runs this new chat')} side="top">
+          <span
+            data-testid="draft-node-selector-icon"
+            aria-hidden="true"
+            className="inline-flex h-8 w-7 shrink-0 items-center justify-center rounded-lg text-zinc-400 sm:h-7"
+          >
+            <Server size={14} strokeWidth={1.75}/>
+          </span>
+        </HoverTooltip>
         {nodes.map(node => {
           const online = node.isLocal || node.status === 'online';
           const selected = selectedNodeId === node.id;
+          const displayName = node.isLocal ? L('本机', 'Local') : node.name;
+          const tooltipText = formatDraftNodeTooltip(node, L);
           return (
-            <button
-              key={node.id}
-              type="button"
-              role="radio"
-              aria-checked={selected}
-              disabled={!online || creating}
-              data-testid={`draft-node-option-${node.id}`}
-              onClick={() => {
-                setSelectedNodeId(node.id);
-                setSelectedEngineOverride(undefined);
-                setError(undefined);
-              }}
-              className={`ui-press inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-[12px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 sm:h-7 ${
-                selected
-                  ? 'border-accent bg-accent text-accent-fg'
-                  : 'border-zinc-200/90 bg-canvas text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50'
-              }`}
-            >
-              <span
-                aria-hidden="true"
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${
-                  online ? 'bg-emerald-500' : 'bg-zinc-400'
-                }`}
-              />
-              <span className="max-w-[120px] truncate">{node.isLocal ? L('本机', 'Local') : node.name}</span>
-              {!online && (
-                <span className="text-[10.5px] opacity-75">{L('离线', 'Offline')}</span>
-              )}
-            </button>
+            <HoverTooltip key={node.id} content={tooltipText} side="top" hoverOnly>
+              <span className="inline-flex shrink-0">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={selected}
+                  aria-label={tooltipText}
+                  disabled={!online || creating}
+                  data-testid={`draft-node-option-${node.id}`}
+                  data-node-status={node.isLocal ? 'online' : node.status}
+                  onClick={() => {
+                    userPickedNodeRef.current = true;
+                    setSelectedNodeId(node.id);
+                    setSelectedEngineOverride(undefined);
+                    setError(undefined);
+                  }}
+                  className={`ui-press inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 text-caption font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45 sm:h-7 ${
+                    selected
+                      ? 'border-accent bg-accent text-accent-fg'
+                      : 'border-zinc-200/80 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${draftNodeStatusDotClass(node)}`}
+                  />
+                  <span className="max-w-[120px] truncate">{displayName}</span>
+                  {!online && (
+                    <span className="text-micro opacity-75">
+                      {node.status === 'connecting'
+                        ? L('连接中', 'Connecting')
+                        : node.status === 'revoked'
+                          ? L('已吊销', 'Revoked')
+                          : L('离线', 'Offline')}
+                    </span>
+                  )}
+                </button>
+              </span>
+            </HoverTooltip>
           );
         })}
       </div>
