@@ -10,6 +10,7 @@ import type { QueuedTask } from './timeline';
 import { describeQueuedTask, type QueuedTaskDisplayTone } from './queued-task-display';
 import { AgentIcon } from './AgentIcon';
 import { AiTextAssistControl, AiUndoCapsule, useAiFlash } from './AiTextAssist';
+import { ComposerCascadePopover } from './ComposerCascadePopover';
 import { ComposerEditor, type ComposerEditorHandle } from './ComposerEditor';
 import { ComposerModelCascadePicker, resolveCascadePickerLayout } from './ComposerModelCascadePicker';
 import { ExitGate } from './ExitGate';
@@ -1306,6 +1307,41 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
       <X size={18}/>
     </button>
   ) : null;
+  const cascadePickerCommonProps = {
+    showAgentColumn: showAgentControl,
+    agents: agents ?? [],
+    activeAgentId,
+    switchingAgent,
+    pendingAgentId,
+    onAgentChange,
+    models,
+    modelQuery,
+    onModelQueryChange: setModelQuery,
+    activeModelId,
+    switchingModel,
+    pendingModel,
+    refreshingModels,
+    allowCustomModel,
+    effectiveEngine,
+    modelReadiness,
+    modelWarning,
+    modelWarningDetail,
+    onModelChange,
+    onSaveExtraModel,
+    savingExtraModel,
+    onRefreshModels,
+    reasoningEfforts,
+    activeReasoningId,
+    switchingReasoningEffort,
+    pendingReasoningEffort,
+    reasoningCatalogLoading,
+    liveReasoningSwitchDisabled,
+    onReasoningEffortChange,
+    onClose: () => setPanel(undefined),
+    autoFocusSearch: autoFocusInput,
+    initialStep: (panel === 'agent' ? 'agent' : panel === 'reasoning' ? 'reasoning' : 'model') as 'agent' | 'model' | 'reasoning'
+  };
+
   const panelContent = (
     <>
       {commandPanel && (
@@ -1356,41 +1392,10 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
           </div>
         </div>
       )}
-      {isCascadePanel && (
+      {isCascadePanel && useMobileSheet && (
         <ComposerModelCascadePicker
-          showAgentColumn={showAgentControl}
-          agents={agents ?? []}
-          activeAgentId={activeAgentId}
-          switchingAgent={switchingAgent}
-          pendingAgentId={pendingAgentId}
-          onAgentChange={onAgentChange}
-          models={models}
-          modelQuery={modelQuery}
-          onModelQueryChange={setModelQuery}
-          activeModelId={activeModelId}
-          switchingModel={switchingModel}
-          pendingModel={pendingModel}
-          refreshingModels={refreshingModels}
-          allowCustomModel={allowCustomModel}
-          effectiveEngine={effectiveEngine}
-          modelReadiness={modelReadiness}
-          modelWarning={modelWarning}
-          modelWarningDetail={modelWarningDetail}
-          onModelChange={onModelChange}
-          onSaveExtraModel={onSaveExtraModel}
-          savingExtraModel={savingExtraModel}
-          onRefreshModels={onRefreshModels}
-          reasoningEfforts={reasoningEfforts}
-          activeReasoningId={activeReasoningId}
-          switchingReasoningEffort={switchingReasoningEffort}
-          pendingReasoningEffort={pendingReasoningEffort}
-          reasoningCatalogLoading={reasoningCatalogLoading}
-          liveReasoningSwitchDisabled={liveReasoningSwitchDisabled}
-          onReasoningEffortChange={onReasoningEffortChange}
-          onClose={() => setPanel(undefined)}
-          autoFocusSearch={autoFocusInput}
-          mobileSheet={useMobileSheet}
-          initialStep={panel === 'agent' ? 'agent' : panel === 'reasoning' ? 'reasoning' : 'model'}
+          {...cascadePickerCommonProps}
+          mobileSheet={true}
         />
       )}
       {panel === 'tools' && (
@@ -2938,30 +2943,54 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
       {!useMobileSheet && (embedded && typeof document !== 'undefined' ? (
         createPortal(
           <ExitGate open={anyPanelOpen} ms={150}>
-            <div
-              ref={popover}
-              data-placement={popoverPlacement}
-              data-popover-align={panel === 'engine' || panel === 'superagent' || panel === 'tools' ? 'end' : 'start'}
-              style={embeddedPopoverRect ? {
-                position: 'fixed',
-                left: `${embeddedPopoverRect.left}px`,
-                bottom: `${embeddedPopoverRect.bottom}px`,
-                width: `${embeddedPopoverRect.width}px`,
-                maxHeight: `${embeddedPopoverRect.maxHeight}px`,
-                zIndex: 85
-              } : { position: 'fixed', left: '-9999px', bottom: '0px', zIndex: 85 }}
-              className="ui-popover flex flex-col overflow-hidden rounded-xl bg-elevated shadow-2"
-            >
-              {panelContent}
-            </div>
+            {isCascadePanel ? (
+              <ComposerCascadePopover
+                popoverRef={popover}
+                anchorRef={cardRef}
+                embedded={true}
+                popoverPlacement={popoverPlacement}
+                hasAgentLevel={cascadeLayout.hasAgentLevel}
+                hasReasoningLevel={cascadeLayout.hasReasoningLevel}
+                pickerProps={cascadePickerCommonProps}
+              />
+            ) : (
+              <div
+                ref={popover}
+                data-placement={popoverPlacement}
+                data-popover-align={panel === 'engine' || panel === 'superagent' || panel === 'tools' ? 'end' : 'start'}
+                style={embeddedPopoverRect ? {
+                  position: 'fixed',
+                  left: `${embeddedPopoverRect.left}px`,
+                  bottom: `${embeddedPopoverRect.bottom}px`,
+                  width: `${embeddedPopoverRect.width}px`,
+                  maxHeight: `${embeddedPopoverRect.maxHeight}px`,
+                  zIndex: 85
+                } : { position: 'fixed', left: '-9999px', bottom: '0px', zIndex: 85 }}
+                className="ui-popover flex flex-col overflow-hidden rounded-xl bg-elevated shadow-2"
+              >
+                {panelContent}
+              </div>
+            )}
           </ExitGate>,
           document.body
         )
       ) : (
         <ExitGate open={anyPanelOpen} ms={150}>
-          <div ref={popover} data-placement={popoverPlacement} data-popover-align={panel === 'engine' || panel === 'superagent' || panel === 'tools' ? 'end' : 'start'} style={panel === 'plugins' && pluginsPopoverPlacement.maxHeight ? { maxHeight: `${pluginsPopoverPlacement.maxHeight}px` } : panel === 'superagent' && superagentPopoverPlacement.maxHeight ? { maxHeight: `${superagentPopoverPlacement.maxHeight}px` } : undefined} className={`ui-popover absolute z-40 flex w-full max-w-full flex-col overflow-hidden rounded-xl border border-zinc-200/80 bg-elevated shadow-2 ${isPluginsDown || isSuperagentDown ? 'top-[2.5rem] sm:top-[2.625rem]' : 'bottom-[calc(100%+8px)]'} ${(panel === 'plugins' && !isPluginsDown) || (panel === 'superagent' && !isSuperagentDown) ? 'ui-popover-up' : ''} ${panel === 'tools' ? 'right-0 sm:right-1 sm:w-[240px]' : panel === 'engine' ? 'right-0 sm:right-1 sm:w-[360px]' : panel === 'superagent' ? 'right-0 sm:right-1 sm:w-[316px]' : panel === 'plugins' ? 'left-0 sm:left-1 sm:w-[min(440px,100%)]' : isCascadePanel ? (cascadeLayout.levelCount === 3 ? 'left-0 sm:left-1 sm:w-[min(640px,calc(100vw-2rem))]' : cascadeLayout.levelCount === 2 ? 'left-0 sm:left-1 sm:w-[min(490px,100%)]' : 'left-0 sm:left-1 sm:w-[min(340px,100%)]') : 'left-0 sm:left-2 sm:w-[min(460px,100%)]'}`}>
-            {panelContent}
-          </div>
+          {isCascadePanel ? (
+            <ComposerCascadePopover
+              popoverRef={popover}
+              anchorRef={cardRef}
+              embedded={false}
+              popoverPlacement={popoverPlacement}
+              hasAgentLevel={cascadeLayout.hasAgentLevel}
+              hasReasoningLevel={cascadeLayout.hasReasoningLevel}
+              pickerProps={cascadePickerCommonProps}
+            />
+          ) : (
+            <div ref={popover} data-placement={popoverPlacement} data-popover-align={panel === 'engine' || panel === 'superagent' || panel === 'tools' ? 'end' : 'start'} style={panel === 'plugins' && pluginsPopoverPlacement.maxHeight ? { maxHeight: `${pluginsPopoverPlacement.maxHeight}px` } : panel === 'superagent' && superagentPopoverPlacement.maxHeight ? { maxHeight: `${superagentPopoverPlacement.maxHeight}px` } : undefined} className={`ui-popover absolute z-40 flex w-full max-w-full flex-col overflow-hidden rounded-xl border border-zinc-200/80 bg-elevated shadow-2 ${isPluginsDown || isSuperagentDown ? 'top-[2.5rem] sm:top-[2.625rem]' : 'bottom-[calc(100%+8px)]'} ${(panel === 'plugins' && !isPluginsDown) || (panel === 'superagent' && !isSuperagentDown) ? 'ui-popover-up' : ''} ${panel === 'tools' ? 'right-0 sm:right-1 sm:w-[240px]' : panel === 'engine' ? 'right-0 sm:right-1 sm:w-[360px]' : panel === 'superagent' ? 'right-0 sm:right-1 sm:w-[316px]' : panel === 'plugins' ? 'left-0 sm:left-1 sm:w-[min(440px,100%)]' : 'left-0 sm:left-2 sm:w-[min(460px,100%)]'}`}>
+              {panelContent}
+            </div>
+          )}
         </ExitGate>
       ))}
       {mobileSheetPortal}
@@ -3196,7 +3225,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   onPointerDown={handleTriggerPointerDown}
                   onClick={() => toggleComposerPanel('agent', () => setModelQuery(''))}
                   title={agentTitle}
-                  className={`ui-press flex h-full min-w-0 max-w-[132px] shrink-0 items-center gap-1.5 pl-2 pr-1 text-body transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-45 ${switchingAgent ? 'ui-chip-loading' : agentJustSwitched ? 'ui-chip-saved' : 'text-zinc-600 hover:text-zinc-900'}`}
+                  className={`ui-press flex h-full min-w-0 shrink-0 items-center gap-1.5 pl-2 pr-1 text-body transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-45 ${embedded ? 'max-w-[132px]' : 'max-w-[132px] sm:max-w-[200px]'} ${switchingAgent ? 'ui-chip-loading' : agentJustSwitched ? 'ui-chip-saved' : 'text-zinc-600 hover:text-zinc-900'}`}
                 >
                   {switchingAgent ? <Spinner size={13} label={L("正在切换 Agent", "Switching Agent")} className="shrink-0 text-info"/> : agentJustSwitched ? <Check key="agent-saved" size={13} strokeWidth={1.75} className="ui-icon-pop shrink-0 text-success"/> : <AgentIcon agentId={activeAgentId} agentName={currentAgent?.name} size={14}/>}
                   <span className="truncate">{agentDisplay}</span>
