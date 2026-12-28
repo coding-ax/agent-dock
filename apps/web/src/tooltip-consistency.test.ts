@@ -98,6 +98,8 @@ const files = [
   'copilot-hub/BoardViewTabs.tsx',
   'NodesSettingsPanel.tsx',
   'AgentDefaultModelField.tsx',
+  'voice/LiveVoicePanel.tsx',
+  'voice/VoiceSettingsPanel.tsx',
   'mobile/MobileNodesPage.tsx'
 ];
 

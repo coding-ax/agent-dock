@@ -1616,7 +1616,11 @@ function SettingsCenterDialogInner({
                 size="xs"
               >
                 {voiceQuery.data.config.enabled
-                  ? (voiceQuery.data.config.ttsConfigured ? L('已启用', 'Active') : L('待配密钥', 'Key Needed'))
+                  ? (voiceQuery.data.config.ttsConfigured
+                    ? L('已启用', 'Active')
+                    : voiceQuery.data.config.ttsProvider === 'local'
+                      ? L('待下载模型', 'Model Needed')
+                      : L('待填密钥', 'Key Needed'))
                   : L('未启用', 'Off')}
               </SettingsStatusPill>
             ) : undefined}

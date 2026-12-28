@@ -19,6 +19,7 @@ import {
   SentenceChunker,
   summarizeHerderBlockedPrompt,
   TASK_RECOVERY_ORIGIN,
+  VOICE_PROGRESS_CUE_MESSAGE_ID,
   type AskUserQuestionAnswerItem,
   type AskUserQuestionAnswerPayload,
   type DeclarativeInteractionField,
@@ -1178,9 +1179,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
 
   useEffect(() => {
     voicePlaybackController.setVoiceProfileFingerprint(
-      `${voiceConfig.ttsProvider}:${voiceConfig.volcengine.speaker}:${voiceConfig.openai.voice}:${voiceConfig.speed}:${voiceConfig.codeBlockMode}`
+      `${voiceConfig.ttsProvider}:${voiceConfig.local?.ttsModelId ?? ''}:${voiceConfig.local?.ttsSpeakerId ?? ''}:${voiceConfig.volcengine.speaker}:${voiceConfig.openai.voice}:${voiceConfig.speed}:${voiceConfig.codeBlockMode}`
     );
-  }, [voiceConfig.ttsProvider, voiceConfig.volcengine.speaker, voiceConfig.openai.voice, voiceConfig.speed, voiceConfig.codeBlockMode]);
+  }, [voiceConfig.ttsProvider, voiceConfig.local?.ttsModelId, voiceConfig.local?.ttsSpeakerId, voiceConfig.volcengine.speaker, voiceConfig.openai.voice, voiceConfig.speed, voiceConfig.codeBlockMode]);
 
   useEffect(() => {
     voicePlaybackController.interrupt();
@@ -3514,6 +3515,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
           }
           const sentences = voiceChunkerRef.current.push(event.data.text);
           if (sentences.length > 0) {
+            if (voicePlaybackController.getSnapshot().activeMessageId === VOICE_PROGRESS_CUE_MESSAGE_ID) {
+              voicePlaybackController.interrupt();
+            }
             voicePlaybackController.enqueue(sentences, { locale: localeRef.current, messageId: event.id });
           }
         } else if (event.type === 'completed' && voiceChunkerRef.current) {
@@ -4189,7 +4193,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
     }
     if (!voiceConfig.enabled || !voiceConfig.ttsConfigured) {
       syncToastRef.current.show(
-        L('请先在设置中心启用语音对话并配置商业 TTS 密钥', 'Enable Voice Conversation and configure a TTS key in Settings first'),
+        L('请先在设置中心启用语音对话并下载内置模型或配置云端密钥', 'Enable Voice Conversation and download a local model or configure a cloud key in Settings first'),
         'info'
       );
       openAppDialog('settings', { settingsCategory: 'capabilities', settingsSection: 'voice' });
@@ -6149,6 +6153,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
               onModeChange={handleVoiceModeChange}
               sessionBusy={sessionBusy}
               thinkingOrToolActive={session.state === 'thinking' || session.state === 'running_tool'}
+              agentStage={session.state === 'running_tool' ? 'tool' : session.state === 'thinking' ? 'thinking' : null}
+              queuedCount={queuedTasks.length}
               discussionTurns={discussionTurns}
               onSendVoiceMessage={handleSendVoiceMessage}
               onHandoffBrief={handleHandoffBrief}

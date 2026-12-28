@@ -760,7 +760,7 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     category: 'capabilities',
     section: 'voice',
     fieldAnchor: 'voice-tts-provider',
-    keywords: ['语音', '语音对话', '播报', '朗读', '火山引擎', '豆包', '音色', '打断', '麦克风', 'tts', 'stt', 'asr', 'voice', 'speech', 'volcengine', 'doubao', 'barge-in', 'live', 'yuyin', 'yuyinduihua', 'bobao', 'langdu', 'huoshan', 'doubao']
+    keywords: ['语音', '语音对话', '免手', '连续通话', '连续对话', '播报', '朗读', '本地模型', '内置模型', '离线', '模型下载', '停顿', '火山引擎', '豆包', '音色', '打断', '麦克风', 'sensevoice', 'kokoro', 'tts', 'stt', 'asr', 'vad', 'voice', 'speech', 'handsfree', 'hands-free', 'local', 'offline', 'volcengine', 'doubao', 'barge-in', 'live', 'yuyin', 'yuyinduihua', 'bobao', 'langdu', 'huoshan', 'bendimoxing', 'mianshou']
   },
 
   // ==================== 3. 接管与自动化（Automation & Schedules） ====================

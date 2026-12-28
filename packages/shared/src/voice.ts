@@ -2,10 +2,10 @@ import { defaultOutputPluginRegistry } from './output-plugins/registry.js';
 import type { Locale } from './i18n/index.js';
 import { isAgentStreamErrorText, isAgentWarningText } from './turn-outcome.js';
 
-export const voiceTtsProviders = ['volcengine', 'openai'] as const;
+export const voiceTtsProviders = ['local', 'volcengine', 'openai'] as const;
 export type VoiceTtsProvider = (typeof voiceTtsProviders)[number];
 
-export const voiceSttProviders = ['none', 'openai', 'volcengine'] as const;
+export const voiceSttProviders = ['none', 'local', 'openai', 'volcengine'] as const;
 export type VoiceSttProvider = (typeof voiceSttProviders)[number];
 
 export const voiceVolcengineAuthModes = ['api-key', 'app-access'] as const;
@@ -17,7 +17,24 @@ export type VoiceCodeBlockMode = (typeof voiceCodeBlockModes)[number];
 export const voiceConversationModes = ['direct', 'discuss'] as const;
 export type VoiceConversationMode = (typeof voiceConversationModes)[number];
 
+export const voiceBargeInSensitivities = ['sensitive', 'balanced', 'conservative'] as const;
+export type VoiceBargeInSensitivity = (typeof voiceBargeInSensitivities)[number];
+
+export const voiceInterruptPolicies = ['interrupt', 'queue'] as const;
+export type VoiceInterruptPolicy = (typeof voiceInterruptPolicies)[number];
+
+export const voiceLocalDownloadMirrors = ['auto', 'github', 'ghproxy'] as const;
+export type VoiceLocalDownloadMirror = (typeof voiceLocalDownloadMirrors)[number];
+
 export const VOICE_SECRET_KEEP_SENTINEL = '__AGENTDOCK_KEEP_VOICE_SECRET__';
+
+export const DEFAULT_VOICE_SILENCE_COMMIT_MS = 2400;
+export const MIN_VOICE_SILENCE_COMMIT_MS = 1000;
+export const MAX_VOICE_SILENCE_COMMIT_MS = 6000;
+
+export const DEFAULT_LOCAL_TTS_MODEL_ID = 'kokoro-int8-multi-lang-v1_1';
+export const DEFAULT_LOCAL_STT_MODEL_ID = 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17';
+export const DEFAULT_LOCAL_TTS_SPEAKER_ID = 3;
 
 export const DEFAULT_VOLCENGINE_TTS_URL = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
 export const BYTEPLUS_SG_VOLCENGINE_TTS_URL = 'https://voice.ap-southeast-1.bytepluses.com/api/v3/tts/unidirectional';
@@ -32,6 +49,187 @@ export const DEFAULT_VOLCENGINE_STT_URL = 'https://openspeech.bytedance.com/api/
 export const DEFAULT_VOLCENGINE_STT_RESOURCE_ID = 'volc.bigasr.auc_turbo';
 export const DEFAULT_OPENAI_STT_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_OPENAI_STT_MODEL = 'gpt-4o-mini-transcribe';
+
+export const VOLCENGINE_CONSOLE_LINKS = {
+  appList: 'https://console.volcengine.com/speech/app',
+  ttsService: 'https://console.volcengine.com/speech/service/10007',
+  asrService: 'https://console.volcengine.com/speech/service/10011'
+} as const;
+
+export interface VoiceSilencePreset {
+  ms: number;
+  labelZh: string;
+  labelEn: string;
+  descriptionZh: string;
+  descriptionEn: string;
+}
+
+export const VOICE_SILENCE_PRESETS: readonly VoiceSilencePreset[] = [
+  {
+    ms: 1800,
+    labelZh: '紧凑 · 1.8 秒',
+    labelEn: 'Snappy · 1.8s',
+    descriptionZh: '语速较快、很少中途停顿时使用',
+    descriptionEn: 'For brisk, continuous speech with short pauses'
+  },
+  {
+    ms: 2400,
+    labelZh: '自然 · 2.4 秒',
+    labelEn: 'Natural · 2.4s',
+    descriptionZh: '日常交流与开车盲操均衡推荐',
+    descriptionEn: 'Balanced for natural hands-free conversation'
+  },
+  {
+    ms: 3200,
+    labelZh: '从容 · 3.2 秒',
+    labelEn: 'Relaxed · 3.2s',
+    descriptionZh: '适合边想边说，不易被换气打断',
+    descriptionEn: 'Extra breathing room while thinking mid-sentence'
+  },
+  {
+    ms: 4200,
+    labelZh: '深度思考 · 4.2 秒',
+    labelEn: 'Deep Thought · 4.2s',
+    descriptionZh: '长停顿组织复杂思路时不提前发送',
+    descriptionEn: 'Long pause tolerance for complex requirements'
+  }
+];
+
+export type LocalVoiceModelKind = 'tts' | 'stt';
+
+export interface LocalVoiceModelSpec {
+  id: string;
+  kind: LocalVoiceModelKind;
+  nameZh: string;
+  nameEn: string;
+  descriptionZh: string;
+  descriptionEn: string;
+  languages: readonly string[];
+  approxBytes: number;
+  archiveExt: '.tar.bz2';
+  extractedDirName: string;
+  primaryUrl: string;
+  mirrorUrls: readonly string[];
+  requiredFiles: readonly string[];
+  recommended: boolean;
+}
+
+export const LOCAL_VOICE_MODEL_CATALOG: readonly LocalVoiceModelSpec[] = [
+  {
+    id: DEFAULT_LOCAL_STT_MODEL_ID,
+    kind: 'stt',
+    nameZh: 'SenseVoice Small（中英多语识别）',
+    nameEn: 'SenseVoice Small (Multilingual STT)',
+    descriptionZh: '轻量高准度本地语音转文字，支持中英混说与自动标点',
+    descriptionEn: 'Fast local speech recognition supporting Chinese/English code-switching with punctuation',
+    languages: ['zh', 'en', 'yue', 'ja', 'ko'],
+    approxBytes: 163_002_883,
+    archiveExt: '.tar.bz2',
+    extractedDirName: 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17',
+    primaryUrl: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2',
+    mirrorUrls: [
+      'https://gh-proxy.org/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2',
+      'https://ghfast.top/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2'
+    ],
+    requiredFiles: ['model.int8.onnx', 'tokens.txt'],
+    recommended: true
+  },
+  {
+    id: DEFAULT_LOCAL_TTS_MODEL_ID,
+    kind: 'tts',
+    nameZh: 'Kokoro v1.1（中英自然音色）',
+    nameEn: 'Kokoro v1.1 (Bilingual Natural TTS)',
+    descriptionZh: '轻量离线中英双语语音合成，内置多款自然男女声',
+    descriptionEn: 'Compact offline Chinese & English neural speech synthesis with multiple natural voices',
+    languages: ['zh', 'en'],
+    approxBytes: 147_082_503,
+    archiveExt: '.tar.bz2',
+    extractedDirName: 'kokoro-int8-multi-lang-v1_1',
+    primaryUrl: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2',
+    mirrorUrls: [
+      'https://gh-proxy.org/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2',
+      'https://ghfast.top/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2'
+    ],
+    requiredFiles: ['model.int8.onnx', 'voices.bin', 'tokens.txt'],
+    recommended: true
+  }
+];
+
+export interface LocalTtsSpeakerPreset {
+  id: number;
+  code: string;
+  labelZh: string;
+  labelEn: string;
+  descriptionZh: string;
+  descriptionEn: string;
+}
+
+export const LOCAL_TTS_SPEAKER_PRESETS: readonly LocalTtsSpeakerPreset[] = [
+  { id: 3, code: 'zf_001', labelZh: '小晴（自然中文女声）', labelEn: 'Xiaoqing (Natural Chinese Female)', descriptionZh: '清晰温和，适合日常中文与中英混读', descriptionEn: 'Clear and warm bilingual female voice' },
+  { id: 14, code: 'zf_021', labelZh: '知夏（柔润中文女声）', labelEn: 'Zhixia (Gentle Chinese Female)', descriptionZh: '语气柔和舒缓，久听不累', descriptionEn: 'Soft, soothing female tone' },
+  { id: 25, code: 'zf_040', labelZh: '思语（明快中文女声）', labelEn: 'Siyu (Crisp Chinese Female)', descriptionZh: '节奏利落，适合快速沟通进度', descriptionEn: 'Crisp and upbeat pacing' },
+  { id: 58, code: 'zm_009', labelZh: '沉舟（稳重中文男声）', labelEn: 'Chenzhou (Steady Chinese Male)', descriptionZh: '沉稳低缓，适合播报结论与建议', descriptionEn: 'Steady, composed male voice' },
+  { id: 70, code: 'zm_027', labelZh: '明远（清爽中文男声）', labelEn: 'Mingyuan (Clear Chinese Male)', descriptionZh: '干净清晰的青年男声', descriptionEn: 'Clean, articulate male voice' },
+  { id: 0, code: 'af_maple', labelZh: 'Maple（自然美式女声）', labelEn: 'Maple (US English Female)', descriptionZh: '自然流畅的美式英语女声', descriptionEn: 'Natural US English female voice' },
+  { id: 2, code: 'bf_vale', labelZh: 'Vale（优雅英式女声）', labelEn: 'Vale (UK English Female)', descriptionZh: '温和清晰的英式英语女声', descriptionEn: 'Warm UK English female voice' }
+];
+
+export type LocalVoiceModelDownloadStatus = 'not_installed' | 'downloading' | 'extracting' | 'ready' | 'error';
+
+export type LocalVoiceModelPhase = 'idle' | 'runtime' | 'downloading' | 'extracting' | 'verifying' | 'ready' | 'error';
+
+export interface LocalVoiceModelState {
+  id: string;
+  kind: LocalVoiceModelKind;
+  nameZh: string;
+  nameEn: string;
+  descriptionZh: string;
+  descriptionEn: string;
+  languages: readonly string[];
+  approxBytes: number;
+  recommended: boolean;
+  status: LocalVoiceModelDownloadStatus;
+  phase: LocalVoiceModelPhase;
+  downloadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBytesPerSec: number;
+  installedBytes: number;
+  installedAt?: string;
+  sourceUrl?: string;
+  attempt?: number;
+  maxAttempts?: number;
+  error?: string;
+}
+
+export interface LocalVoiceRuntimeState {
+  ready: boolean;
+  installing: boolean;
+  packageName: string;
+  error?: string;
+}
+
+export interface LocalVoiceModelsSnapshot {
+  modelsDir: string;
+  runtime: LocalVoiceRuntimeState;
+  models: readonly LocalVoiceModelState[];
+  totalInstalledBytes: number;
+  allRecommendedReady: boolean;
+}
+
+export interface VoiceConnectivityCheckItem {
+  ready: boolean;
+  provider: string;
+  latencyMs?: number;
+  messageZh: string;
+  messageEn: string;
+}
+
+export interface VoiceConnectivityCheckResult {
+  ok: boolean;
+  tts: VoiceConnectivityCheckItem;
+  stt: VoiceConnectivityCheckItem;
+}
 
 export interface VoiceSpeakerPreset {
   id: string;
@@ -100,15 +298,27 @@ export interface PublicVoiceConfig {
   enabled: boolean;
   ttsProvider: VoiceTtsProvider;
   autoSpeak: boolean;
+  handsFree: boolean;
+  silenceCommitMs: number;
+  bargeInSensitivity: VoiceBargeInSensitivity;
+  progressFeedback: boolean;
+  interruptPolicy: VoiceInterruptPolicy;
   speed: number;
   codeBlockMode: VoiceCodeBlockMode;
   injectVoiceStyleHint: boolean;
+  local: {
+    ttsModelId: string;
+    ttsSpeakerId: number;
+    sttModelId: string;
+    downloadMirror: VoiceLocalDownloadMirror;
+  };
   volcengine: {
     baseUrl: string;
     authMode: VoiceVolcengineAuthMode;
     appId: string;
     resourceId: string;
     speaker: string;
+    reuseKeyForStt: boolean;
     hasAccessToken: boolean;
     maskedAccessToken?: string;
   };
@@ -135,17 +345,29 @@ export interface PublicVoiceConfig {
 
 export const DEFAULT_PUBLIC_VOICE_CONFIG: PublicVoiceConfig = {
   enabled: false,
-  ttsProvider: 'volcengine',
+  ttsProvider: 'local',
   autoSpeak: true,
+  handsFree: true,
+  silenceCommitMs: DEFAULT_VOICE_SILENCE_COMMIT_MS,
+  bargeInSensitivity: 'balanced',
+  progressFeedback: true,
+  interruptPolicy: 'interrupt',
   speed: 1.05,
   codeBlockMode: 'brief',
   injectVoiceStyleHint: true,
+  local: {
+    ttsModelId: DEFAULT_LOCAL_TTS_MODEL_ID,
+    ttsSpeakerId: DEFAULT_LOCAL_TTS_SPEAKER_ID,
+    sttModelId: DEFAULT_LOCAL_STT_MODEL_ID,
+    downloadMirror: 'auto'
+  },
   volcengine: {
     baseUrl: DEFAULT_VOLCENGINE_TTS_URL,
-    authMode: 'app-access',
+    authMode: 'api-key',
     appId: '',
     resourceId: DEFAULT_VOLCENGINE_RESOURCE_ID,
     speaker: DEFAULT_VOLCENGINE_SPEAKER,
+    reuseKeyForStt: true,
     hasAccessToken: false
   },
   openai: {
@@ -155,7 +377,7 @@ export const DEFAULT_PUBLIC_VOICE_CONFIG: PublicVoiceConfig = {
     hasApiKey: false
   },
   stt: {
-    provider: 'none',
+    provider: 'local',
     baseUrl: DEFAULT_OPENAI_STT_BASE_URL,
     model: DEFAULT_OPENAI_STT_MODEL,
     language: 'zh',
@@ -166,6 +388,48 @@ export const DEFAULT_PUBLIC_VOICE_CONFIG: PublicVoiceConfig = {
   ttsConfigured: false,
   sttConfigured: false
 };
+
+export function findLocalVoiceModelSpec(modelId: string): LocalVoiceModelSpec | undefined {
+  return LOCAL_VOICE_MODEL_CATALOG.find(item => item.id === modelId);
+}
+
+export const VOICE_PROGRESS_CUE_MESSAGE_ID = '__agentdock_voice_progress_cue__';
+
+const PROGRESS_CUES_ZH = {
+  thinking: [
+    '好，我想一下。',
+    '还在分析中，稍等一下。',
+    '这个问题有点细节，我继续梳理一下。'
+  ],
+  tool: [
+    '好，我查一下。',
+    '正在处理中，马上就好。',
+    '工具还在执行，请稍等片刻。'
+  ]
+} as const;
+
+const PROGRESS_CUES_EN = {
+  thinking: [
+    'Got it, let me think for a moment.',
+    'Still working through the details, one second.',
+    'Almost there, wrapping up my thoughts.'
+  ],
+  tool: [
+    'Sure, checking that now.',
+    'Still running the task, hang on a moment.',
+    'Taking a bit longer, continuing to process.'
+  ]
+} as const;
+
+export function pickVoiceProgressCue(
+  stage: 'thinking' | 'tool',
+  stepIndex: number,
+  locale: Locale = 'zh-CN'
+): string {
+  const pool = locale === 'en-US' ? PROGRESS_CUES_EN[stage] : PROGRESS_CUES_ZH[stage];
+  const clamped = Math.max(0, Math.min(pool.length - 1, Math.floor(stepIndex)));
+  return pool[clamped]!;
+}
 
 export interface SpeakableEventLike {
   type?: string;

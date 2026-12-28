@@ -11,7 +11,9 @@ import { TooltipProvider } from '../HoverTooltip';
 import { TimelineTurn } from '../SendTimeHint';
 import { searchSettingsItems } from '../settings/settings-registry';
 import { VoicePlaybackController, type AudioPlayerLike } from './playback-controller';
-import { computeRmsLevel, EnergyVadTracker } from './vad';
+import { VoiceProgressReassuranceController } from './progress-reassurance';
+import { computeRmsLevel, EnergyVadTracker, resolveVadOptionsForConfig } from './vad';
+import { encodeMonoPcm16WavBytes } from './wav-encode';
 import { VoiceSettingsPanel } from './VoiceSettingsPanel';
 import { LiveVoicePanel } from './LiveVoicePanel';
 
@@ -153,6 +155,98 @@ describe('EnergyVadTracker & RMS computation', () => {
     expect(vad.step(0.01, 600, false).utteranceEnded).toBe(false);
     expect(vad.step(0.01, 500, false).utteranceEnded).toBe(true);
   });
+
+  it('protects natural mid-sentence thinking pauses with >=2.4s default window, hesitation grace, and tail continuation', () => {
+    const vad = new EnergyVadTracker();
+    // Brief opening phrase like "但是……" (~260ms of speech)
+    expect(vad.step(0.06, 130, false).speaking).toBe(true);
+    expect(vad.step(0.06, 130, false).speaking).toBe(true);
+
+    // 1.8s thinking pause must NOT cut the user off (previously 1.25s truncated here!)
+    const midPause = vad.step(0.005, 1800, false);
+    expect(midPause.utteranceEnded).toBe(false);
+    expect(midPause.speaking).toBe(true);
+    expect(midPause.pausing).toBe(true);
+    expect(midPause.silenceProgress).toBeGreaterThan(0);
+    expect(midPause.silenceProgress).toBeLessThan(1);
+
+    // Resuming speech extends the same utterance seamlessly (tail continuation)
+    const resumed = vad.step(0.06, 400, false);
+    expect(resumed.speaking).toBe(true);
+    expect(resumed.pausing).toBe(false);
+    expect(resumed.silenceProgress).toBe(0);
+
+    // Even after 2.4s of silence on a short (<950ms) utterance, hesitation grace (+700ms) keeps listening
+    expect(vad.step(0.005, 2500, false).utteranceEnded).toBe(false);
+    // Commits cleanly once full silence + hesitation grace (3.1s) elapses
+    expect(vad.step(0.005, 700, false).utteranceEnded).toBe(true);
+  });
+
+  it('supports manual commitPendingUtterance and calibrated barge-in sensitivity profiles', () => {
+    const sensitive = resolveVadOptionsForConfig({ silenceCommitMs: 2400, bargeInSensitivity: 'sensitive' });
+    const balanced = resolveVadOptionsForConfig({ silenceCommitMs: 2400, bargeInSensitivity: 'balanced' });
+    const conservative = resolveVadOptionsForConfig({ silenceCommitMs: 2400, bargeInSensitivity: 'conservative' });
+    expect(sensitive.speechThreshold!).toBeLessThan(balanced.speechThreshold!);
+    expect(balanced.speechThreshold!).toBeLessThan(conservative.speechThreshold!);
+
+    // Normal speaking volume (rms = 0.045) cleanly interrupts TTS on balanced profile
+    const vad = new EnergyVadTracker(balanced);
+    expect(vad.step(0.045, 80, true).bargeInTriggered).toBe(false);
+    expect(vad.step(0.045, 70, true).bargeInTriggered).toBe(true);
+    expect(vad.commitPendingUtterance()).toBe(true);
+    expect(vad.commitPendingUtterance()).toBe(false);
+  });
+});
+
+describe('VoiceProgressReassuranceController & browser WAV encoder', () => {
+  it('emits calm reassurance cues only when thinking/tool exceeds 2.5s and suppresses while user speaks', () => {
+    vi.useFakeTimers();
+    try {
+      const emitted: string[] = [];
+      let userSpeaking = false;
+      const ctrl = new VoiceProgressReassuranceController({
+        initialDelayMs: 2500,
+        followUpDelayMs: 12000,
+        maxCuesPerTurn: 2,
+        shouldSuppressAudio: () => userSpeaking,
+        onEmitCue: cue => emitted.push(cue)
+      });
+
+      // Fast response (<2.5s) never emits filler
+      ctrl.start('tool', 'zh-CN');
+      vi.advanceTimersByTime(2000);
+      ctrl.stop();
+      expect(emitted).toEqual([]);
+
+      // Slow tool run emits initial cue at 2.5s and calm follow-up at 14.5s, capped at 2
+      ctrl.start('tool', 'zh-CN');
+      vi.advanceTimersByTime(2500);
+      expect(emitted).toEqual(['好，我查一下。']);
+
+      userSpeaking = true;
+      vi.advanceTimersByTime(12000);
+      // Suppressed while user is speaking
+      expect(emitted).toHaveLength(1);
+
+      userSpeaking = false;
+      vi.advanceTimersByTime(4000);
+      expect(emitted).toEqual(['好，我查一下。', '正在处理中，马上就好。']);
+
+      // Capped at maxCuesPerTurn
+      vi.advanceTimersByTime(30000);
+      expect(emitted).toHaveLength(2);
+      ctrl.stop();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('encodes valid 16kHz mono PCM16 WAV headers for built-in local STT', () => {
+    const bytes = encodeMonoPcm16WavBytes(new Float32Array([0, 0.5, -0.5, 1]), 16000);
+    expect(bytes.byteLength).toBe(44 + 8);
+    expect(String.fromCharCode(...bytes.slice(0, 4))).toBe('RIFF');
+    expect(String.fromCharCode(...bytes.slice(8, 12))).toBe('WAVE');
+  });
 });
 
 describe('Voice Settings & LiveVoicePanel bilingual rendering (zero CJK leak in en-US)', () => {
@@ -197,7 +291,11 @@ describe('Voice Settings & LiveVoicePanel bilingual rendering (zero CJK leak in 
 
   it('renders LiveVoicePanel in Direct & Discuss->Handoff modes with Thinking-muted badge and zero CJK in en-US', () => {
     const qc = new QueryClient();
-    const renderPanel = (locale: 'zh-CN' | 'en-US', mode: 'direct' | 'discuss') => renderToStaticMarkup(
+    const renderPanel = (
+      locale: 'zh-CN' | 'en-US',
+      mode: 'direct' | 'discuss',
+      progressFeedback = false
+    ) => renderToStaticMarkup(
       createElement(
         QueryClientProvider,
         { client: qc },
@@ -214,7 +312,7 @@ describe('Voice Settings & LiveVoicePanel bilingual rendering (zero CJK leak in 
               open: true,
               session: sampleSession,
               sessions: [sampleSession],
-              voiceConfig: { ...DEFAULT_PUBLIC_VOICE_CONFIG, enabled: true, ttsConfigured: true },
+              voiceConfig: { ...DEFAULT_PUBLIC_VOICE_CONFIG, enabled: true, ttsConfigured: true, progressFeedback },
               mode,
               onModeChange: () => undefined,
               sessionBusy: true,
@@ -234,17 +332,40 @@ describe('Voice Settings & LiveVoicePanel bilingual rendering (zero CJK leak in 
       )
     );
 
-    const enDiscuss = renderPanel('en-US', 'discuss');
+    const enDiscuss = renderPanel('en-US', 'discuss', false);
     expect(enDiscuss).toContain('Thinking (muted)');
     expect(enDiscuss).toContain('Hand off to Delivery Agent');
     expect(enDiscuss).toContain('voice-discuss-brief-card');
     expect(CJK_RE.test(enDiscuss)).toBe(false);
 
-    const zhDirect = renderPanel('zh-CN', 'direct');
+    const enProgress = renderPanel('en-US', 'direct', true);
+    expect(enProgress).toContain('Thinking…');
+    expect(CJK_RE.test(enProgress)).toBe(false);
+
+    const zhDirect = renderPanel('zh-CN', 'direct', false);
     expect(zhDirect).toContain('data-mode="direct"');
     expect(zhDirect).toContain('思考中（已静音 Thinking）');
     expect(zhDirect).toContain('先聊需求');
     expect(zhDirect).not.toContain('voice-discuss-brief-card');
+
+    const zhProgress = renderPanel('zh-CN', 'direct', true);
+    expect(zhProgress).toContain('正在思考中…');
+    expect(zhProgress).toContain('通话');
+  });
+
+  it('guards continuous hands-free hook source: never tears down mic on turn commit and exposes commitNow()', () => {
+    const hookSrc = readFileSync(new URL('./useVoiceInput.ts', import.meta.url), 'utf8');
+    expect(hookSrc).toContain('startRecorderSegment(streamRef.current)');
+    expect(hookSrc).toContain('commitNow');
+    expect(hookSrc).toContain('callActiveRef.current && handsFreeRef.current');
+    expect(hookSrc).toContain('convertBlobToWav16k');
+
+    const settingsSrc = readFileSync(new URL('./VoiceSettingsPanel.tsx', import.meta.url), 'utf8');
+    expect(settingsSrc).toContain('RequiredMark');
+    expect(settingsSrc).toContain('InlineFieldError');
+    expect(settingsSrc).toContain('focusInvalidField');
+    expect(settingsSrc).toContain('voice-local-models-section');
+    expect(settingsSrc).toContain('voice-check-button');
   });
 
   it('enforces low-intrusion hover-reveal CSS for turn speak action without occupying extra layout rows', () => {
