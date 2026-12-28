@@ -316,7 +316,7 @@ const SectionHeaderUnreadDot = memo(function SectionHeaderUnreadDot({
   return <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"/>;
 });
 
-const SessionRow = memo(function SessionRow({ session, agent, botName, active, unreadDotEnabled = true, drag, noteOf, adopted = false, inMainTasksSection = false, showAgentIcon = true, showNodeBadge = false, renameRequest, onSelect, onOpenContextMenu }: { session: Session; agent?: Agent; botName?: string; active: boolean; /** 是否启用侧栏未读红点（由本行直接精细订阅，避免单个会话未读变化重渲染整棵侧栏树）。 */ unreadDotEnabled?: boolean; /** 传入即表示这一行可拖拽：项目树里用于排序，时间列表里只用于拖到副屏。 */ drag?: ItemDrag; /** 小猫（主会话）派出或接管的便签会话：行首叠放便签微角标。 */ noteOf?: string; /** 是否由普通会话经小猫接管（纳编）绑定。 */ adopted?: boolean; /** 是否位于「主会话任务」类目内（省略冗余的「侧聊」尾标）。 */ inMainTasksSection?: boolean; /** 是否在行首展示 Agent 图标（时间视图展示，项目视图同组会话由分组头承载）。 */ showAgentIcon?: boolean; /** 多节点聚合视图下在远端会话旁展示克制的节点小标。 */ showNodeBadge?: boolean; /** 右键菜单发起改名的请求号。 */ renameRequest?: number; onSelect(sessionId: string): void; onOpenContextMenu(sessionId: string, point: { x: number; y: number }, anchor: HTMLElement): void }) {
+const SessionRow = memo(function SessionRow({ session, agent, botName, active, unreadDotEnabled = true, drag, noteOf, adopted = false, inMainTasksSection = false, showAgentIcon = true, showNodeBadge = false, renameRequest, onSelect, onOpenContextMenu, onRenameRequestHandled }: { session: Session; agent?: Agent; botName?: string; active: boolean; /** 是否启用侧栏未读红点（由本行直接精细订阅，避免单个会话未读变化重渲染整棵侧栏树）。 */ unreadDotEnabled?: boolean; /** 传入即表示这一行可拖拽：项目树里用于排序，时间列表里只用于拖到副屏。 */ drag?: ItemDrag; /** 小猫（主会话）派出或接管的便签会话：行首叠放便签微角标。 */ noteOf?: string; /** 是否由普通会话经小猫接管（纳编）绑定。 */ adopted?: boolean; /** 是否位于「主会话任务」类目内（省略冗余的「侧聊」尾标）。 */ inMainTasksSection?: boolean; /** 是否在行首展示 Agent 图标（时间视图展示，项目视图同组会话由分组头承载）。 */ showAgentIcon?: boolean; /** 多节点聚合视图下在远端会话旁展示克制的节点小标。 */ showNodeBadge?: boolean; /** 右键菜单发起改名的请求号。 */ renameRequest?: number; onSelect(sessionId: string): void; onOpenContextMenu(sessionId: string, point: { x: number; y: number }, anchor: HTMLElement): void; onRenameRequestHandled?(sessionId: string, nonce: number): void }) {
   const locale = useLocale();
   const L = useBi();
   const { shouldBypassEvent } = useContextMenu();
@@ -433,7 +433,13 @@ const SessionRow = memo(function SessionRow({ session, agent, botName, active, u
   >
     <SessionRowLeadingIcons session={session} agent={agent} noteOf={noteOf} adopted={adopted} showAgentIcon={showAgentIcon} active={active}/>
     {/* 行内不再放任何操作图标：重命名和归档都收进右键/长按菜单，避免 hover 时堆一排按钮。 */}
-    <SessionTitleEditor session={session} label={primary} nameClassName="min-w-0 flex-1 truncate text-body" editRequest={renameRequest}/>
+    <SessionTitleEditor
+      session={session}
+      label={primary}
+      nameClassName="min-w-0 flex-1 truncate text-body"
+      editRequest={renameRequest}
+      onEditRequestHandled={nonce => onRenameRequestHandled?.(session.id, nonce)}
+    />
     {suffixTag && (
       <span
         data-testid={`session-source-badge-${session.id}`}
@@ -1381,8 +1387,16 @@ export default function App() {
     enabled: !webDenied && Boolean(removeProjectTarget),
     retry: isRemoteNodeId(removeProjectTarget?.nodeId) ? false : undefined
   });
-  // 右键菜单选中「重命名会话」后，用递增请求号让对应行进入就地编辑。
+  // 右键菜单选中「重命名会话」后，用单调递增请求号让对应行进入就地编辑；消费后精确清空避免切视图重放。
   const [renameRequest, setRenameRequest] = useState<{ sessionId: string; nonce: number }>();
+  const renameRequestNonceRef = useRef(0);
+  const handleRenameRequestHandled = useMemoizedFn((sessionId: string, nonce: number) => {
+    setRenameRequest(current => (
+      current?.sessionId === sessionId && current.nonce === nonce
+        ? undefined
+        : current
+    ));
+  });
   const copyToast = useToast(1_800);
   const paneFeedbackToast = useToast(2_200);
   const groupToolsToast = useToast(10_000);
@@ -1763,6 +1777,11 @@ export default function App() {
     machineListRef.current?.scrollToKey(key, { align: 'auto' });
   }, [renameRequest, shellMode, sidebarGroupingMode]);
 
+  // 切换时间/项目视图时兜底清空未消费的重命名请求，避免残留请求号在新视图中重放。
+  useUpdateEffect(() => {
+    setRenameRequest(undefined);
+  }, [sidebarGroupingMode]);
+
   const resolveHoverMeta = useMemoizedFn((sessionId: string) => {
     const session = sortedSessionsById.get(sessionId);
     if (!session) return undefined;
@@ -1862,7 +1881,7 @@ export default function App() {
           : undefined);
     const larkSep = session.sourceId ? session.sourceId.indexOf(':') : -1;
     const botName = larkSep > 0 ? larkBotNameByAppId.get(session.sourceId!.slice(0, larkSep)) : undefined;
-    return <SessionRow key={session.id} session={session} drag={drag} noteOf={noteOf} adopted={Boolean(boundTask?.adopted)} inMainTasksSection={Boolean(options?.inMainTasksSection)} showAgentIcon={options?.showAgentIcon ?? true} showNodeBadge={options?.showNodeBadge ?? hasRemote} agent={findAgentForSession(session)} botName={botName} active={activeSessionIdSet.has(session.id)} unreadDotEnabled={localNotifyPrefs.sidebarUnreadDot} renameRequest={renameRequest?.sessionId === session.id ? renameRequest.nonce : undefined} onSelect={selectSession} onOpenContextMenu={handleSessionContextMenu}/>;
+    return <SessionRow key={session.id} session={session} drag={drag} noteOf={noteOf} adopted={Boolean(boundTask?.adopted)} inMainTasksSection={Boolean(options?.inMainTasksSection)} showAgentIcon={options?.showAgentIcon ?? true} showNodeBadge={options?.showNodeBadge ?? hasRemote} agent={findAgentForSession(session)} botName={botName} active={activeSessionIdSet.has(session.id)} unreadDotEnabled={localNotifyPrefs.sidebarUnreadDot} renameRequest={renameRequest?.sessionId === session.id ? renameRequest.nonce : undefined} onSelect={selectSession} onOpenContextMenu={handleSessionContextMenu} onRenameRequestHandled={handleRenameRequestHandled}/>;
   };
   const renderDesktopRegularRow = (row: DesktopRegularVirtualRow) => {
     if (row.kind === 'time-header') {
@@ -3160,7 +3179,7 @@ export default function App() {
           ...(adoptState.task ? { taskId: adoptState.task.id } : {})
         }}
         onClose={() => setSessionMenu(undefined)}
-        onRename={() => { setSessionMenu(undefined); setRenameRequest(current => ({ sessionId: session.id, nonce: (current?.nonce ?? 0) + 1 })); }}
+        onRename={() => { setSessionMenu(undefined); setRenameRequest({ sessionId: session.id, nonce: (renameRequestNonceRef.current += 1) }); }}
         onArchive={() => { setSessionMenu(undefined); quickArchiveController.open(session.id); }}
         onTogglePin={() => { setSessionMenu(undefined); toggleSessionPin.mutate({ id: session.id, pinned: !session.pinnedAt }); }}
         onAdopt={() => { setSessionMenu(undefined); openAppDialog('adopt-session', { sessionId: session.id }); }}

@@ -196,6 +196,10 @@ describe('菜单接线', () => {
     expect(titleSource).not.toContain('Sparkles');
     expect(app).toContain('onRename={() => { setSessionMenu(undefined); setRenameRequest(');
     expect(app).toContain('renameRequest={renameRequest?.sessionId === session.id ? renameRequest.nonce : undefined}');
+    expect(app).toContain('onRenameRequestHandled={handleRenameRequestHandled}');
+    expect(app).toContain('renameRequestNonceRef');
+    expect(rowSource).toContain('onEditRequestHandled={nonce => onRenameRequestHandled?.(session.id, nonce)}');
+    expect(titleSource).not.toMatch(/\}, \[editRequest,\s*session\.customTitle\]\);/);
   });
 
   it('右键（遵守逃生闸门）、Shift+F10/菜单键和移动端长按都能打开同一个菜单', () => {

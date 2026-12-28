@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Input } from 'antd';
 import { useMutation, useQueryClient } from '@tanstack/react-query';
 import { api, type Session } from './api';
@@ -15,7 +15,7 @@ import { useBi } from './i18n';
  * 提交后把返回的会话**原样替换**进 `['sessions']` 缓存——本地自己拼一遍 title 就会
  * 和服务端的口径分叉（比如清空后到底回落到 Agent 名还是 prompt）。
  */
-export function SessionTitleEditor({ session, label, nameClassName, editRequest }: {
+export function SessionTitleEditor({ session, label, nameClassName, editRequest, onEditRequestHandled }: {
   session: Session;
   /** 服务端算好的展示名（`session.title` 的最终形态，可能已回落到 Agent 名）。 */
   label: string;
@@ -23,11 +23,18 @@ export function SessionTitleEditor({ session, label, nameClassName, editRequest 
   nameClassName: string;
   /** 右键菜单「重命名会话」递增的请求号；变化时进入行内编辑。 */
   editRequest?: number;
+  /** 消费请求并进入编辑态后回调，用于外层按请求号精确清空残留状态。 */
+  onEditRequestHandled?(nonce: number): void;
 }) {
   const L = useBi();
   const qc = useQueryClient();
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+  const customTitleRef = useRef(session.customTitle);
+  customTitleRef.current = session.customTitle;
+  const onEditRequestHandledRef = useRef(onEditRequestHandled);
+  onEditRequestHandledRef.current = onEditRequestHandled;
+  const handledEditRequestRef = useRef<number | undefined>(undefined);
   const save = useMutation({
     mutationFn: (title: string | null) => api.setSessionTitle(session.id, title),
     onSuccess: result => {
@@ -46,10 +53,16 @@ export function SessionTitleEditor({ session, label, nameClassName, editRequest 
     setEditing(true);
   };
   useEffect(() => {
-    if (!editRequest) return;
-    setDraft(session.customTitle ?? '');
+    if (!editRequest) {
+      handledEditRequestRef.current = undefined;
+      return;
+    }
+    if (handledEditRequestRef.current === editRequest) return;
+    handledEditRequestRef.current = editRequest;
+    setDraft(customTitleRef.current ?? '');
     setEditing(true);
-  }, [editRequest, session.customTitle]);
+    onEditRequestHandledRef.current?.(editRequest);
+  }, [editRequest]);
   const cancel = () => { setEditing(false); save.reset(); };
 
   const commit = () => {
