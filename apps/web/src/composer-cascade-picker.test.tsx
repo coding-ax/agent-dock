@@ -2,7 +2,7 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { Composer, ComposerModelPanel } from './Composer';
-import { ComposerModelCascadePicker, resolveCascadePickerLayout } from './ComposerModelCascadePicker';
+import { ComposerModelCascadePicker, resolveCascadePickerLayout, resolveReasoningEffortLevel } from './ComposerModelCascadePicker';
 import { TooltipProvider } from './HoverTooltip';
 import { I18nProvider, setLocalePreference } from './i18n';
 import { localizeModelProbeWarning } from './ModelProbeWarningBanner';
@@ -458,5 +458,44 @@ describe('Codex-style unified cascading model picker & graceful degradation', ()
     } finally {
       setLocalePreference('zh-CN');
     }
+  });
+
+  it('renders cohesive rounded micro-square topbar pills (plugins + ACPX) and tiered high-contrast Extra thinking badge', () => {
+    expect(resolveReasoningEffortLevel('low', 'Low')).toBe(1);
+    expect(resolveReasoningEffortLevel('medium', 'Medium')).toBe(2);
+    expect(resolveReasoningEffortLevel('high', 'High')).toBe(3);
+    expect(resolveReasoningEffortLevel('extra', 'Extra')).toBe(4);
+    expect(resolveReasoningEffortLevel('xhigh', 'XHigh')).toBe(4);
+    expect(resolveReasoningEffortLevel('max', 'Max')).toBe(4);
+
+    setLocalePreference('zh-CN');
+    const htmlExtra = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(Composer, makeBaseComposerProps({
+            draft: false,
+            reasoningEfforts: [
+              { id: 'low', name: 'Low' },
+              { id: 'medium', name: 'Medium' },
+              { id: 'high', name: 'High' },
+              { id: 'extra', name: 'Extra' }
+            ],
+            currentReasoningEffort: 'extra',
+            outputPlugins: [
+              { id: 'ask-user-question', name: 'Ask', description: 'Ask', builtin: true, enabled: true, globalEnabled: true },
+              { id: 'confirm-action', name: 'Confirm', description: 'Confirm', builtin: true, enabled: true, globalEnabled: true }
+            ],
+            onSetOutputPlugin: () => undefined
+          }))
+        )
+      )
+    );
+    expect(htmlExtra).toContain('data-testid="composer-output-plugins-trigger"');
+    expect(htmlExtra).toContain('border-accent/25 bg-accent/[0.08]');
+    expect(htmlExtra).toContain('data-testid="composer-session-engine-badge"');
+    expect(htmlExtra).toContain('border-zinc-200/85 bg-zinc-100/70');
+    expect(htmlExtra).toContain('data-testid="composer-reasoning-trigger"');
+    expect(htmlExtra).toContain('data-reasoning-level="4"');
+    expect(htmlExtra).toContain('border-accent bg-accent text-accent-fg');
   });
 });

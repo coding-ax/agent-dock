@@ -353,6 +353,92 @@ describe('Voice Settings & LiveVoicePanel bilingual rendering (zero CJK leak in 
     const zhProgress = renderPanel('zh-CN', 'direct', true);
     expect(zhProgress).toContain('正在思考中…');
     expect(zhProgress).toContain('通话');
+
+    // In-place 1-click local model download button & live progress bar when models are missing / downloading
+    const renderLocalDownloadState = (
+      locale: 'zh-CN' | 'en-US',
+      downloading: boolean
+    ) => renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(
+          I18nProvider,
+          { locale },
+          createElement(
+            AntdScope,
+            null,
+            createElement(
+              TooltipProvider,
+              null,
+              createElement(LiveVoicePanel, {
+                open: true,
+                session: sampleSession,
+                sessions: [sampleSession],
+                voiceConfig: {
+                  ...DEFAULT_PUBLIC_VOICE_CONFIG,
+                  enabled: false,
+                  ttsProvider: 'local',
+                  ttsConfigured: false,
+                  sttConfigured: false
+                },
+                localModels: {
+                  modelsDir: '/tmp/voice-models',
+                  runtime: { ready: false, installing: false, packageName: 'sherpa-onnx-node' },
+                  models: [
+                    {
+                      id: 'sensevoice-small-int8',
+                      kind: 'stt',
+                      nameZh: 'SenseVoice Small',
+                      nameEn: 'SenseVoice Small',
+                      descriptionZh: 'STT',
+                      descriptionEn: 'STT',
+                      languages: ['zh', 'en'],
+                      approxBytes: 228 * 1024 * 1024,
+                      recommended: true,
+                      status: downloading ? 'downloading' : 'not_installed',
+                      phase: downloading ? 'downloading' : 'idle',
+                      downloadedBytes: downloading ? 95 * 1024 * 1024 : 0,
+                      totalBytes: 228 * 1024 * 1024,
+                      percent: downloading ? 42 : 0,
+                      speedBytesPerSec: downloading ? 8.4 * 1024 * 1024 : 0,
+                      installedBytes: 0
+                    }
+                  ],
+                  totalInstalledBytes: 0,
+                  allRecommendedReady: false
+                },
+                mode: 'direct',
+                onModeChange: () => undefined,
+                sessionBusy: false,
+                thinkingOrToolActive: false,
+                discussionTurns: [],
+                onSendVoiceMessage: () => undefined,
+                onHandoffBrief: () => undefined,
+                onInterruptAgent: () => undefined,
+                onOpenVoiceSettings: () => undefined,
+                onClose: () => undefined
+              })
+            )
+          )
+        )
+      )
+    );
+
+    const zhDownloadBtn = renderLocalDownloadState('zh-CN', false);
+    expect(zhDownloadBtn).toContain('data-testid="live-voice-download-models-btn"');
+    expect(zhDownloadBtn).toContain('一键下载模型');
+
+    const zhDownloading = renderLocalDownloadState('zh-CN', true);
+    expect(zhDownloading).toContain('data-testid="live-voice-download-progress"');
+    expect(zhDownloading).toContain('data-testid="live-voice-cancel-download"');
+    expect(zhDownloading).toContain('42%');
+    expect(zhDownloading).toContain('8.4 MB/s');
+
+    const enDownloadBtn = renderLocalDownloadState('en-US', false);
+    expect(enDownloadBtn).toContain('data-testid="live-voice-download-models-btn"');
+    expect(enDownloadBtn).toContain('Download models');
+    expect(CJK_RE.test(enDownloadBtn)).toBe(false);
   });
 
   it('guards continuous hands-free hook source: never tears down mic on turn commit and exposes commitNow()', () => {

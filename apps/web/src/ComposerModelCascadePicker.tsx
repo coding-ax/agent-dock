@@ -97,27 +97,48 @@ function displayModelId(model: AgentModel): string {
   return model.displayId || formatModelDisplayId(model.id);
 }
 
-/** 根据思考深度档位返回 1-3 级视觉信号柱图标，提升图标化直觉辨识度 */
-function ReasoningEffortBars({ effortId, active = false }: { effortId?: string; active?: boolean }) {
-  const norm = (effortId ?? '').trim().toLowerCase();
-  const level = /xhigh|max|ultra|extended|very/.test(norm)
-    ? 4
-    : /high|deep/.test(norm)
-      ? 3
-      : /med|mid|bal|norm|auto|def/.test(norm)
-        ? 2
-        : 1;
-  const filledClass = level === 4 || active ? 'bg-accent' : 'bg-zinc-600';
+/** 统一解析思考深度视觉档位：1=低/关 · 2=中 · 3=高 · 4=极高/Extra/Max。 */
+export function resolveReasoningEffortLevel(effortId?: string, effortLabel?: string): 1 | 2 | 3 | 4 {
+  const norm = `${effortId ?? ''} ${effortLabel ?? ''}`.trim().toLowerCase();
+  if (/xhigh|x-high|extra|max|ultra|extended|very|极高|超高/.test(norm)) return 4;
+  if (/\bhigh\b|deep|高/.test(norm)) return 3;
+  if (/med|mid|bal|norm|auto|def|std|standard|中/.test(norm)) return 2;
+  return 1;
+}
+
+/** 根据思考深度档位返回 1-4 级视觉信号柱图标，提升图标化直觉辨识度与力度感。 */
+export function ReasoningEffortBars({
+  effortId,
+  effortLabel,
+  active = false,
+  inverted = false,
+  compact = false
+}: {
+  effortId?: string;
+  effortLabel?: string;
+  active?: boolean;
+  inverted?: boolean;
+  compact?: boolean;
+}) {
+  const level = resolveReasoningEffortLevel(effortId, effortLabel);
+  const filledClass = inverted
+    ? 'bg-accent-fg'
+    : level === 4 || active
+      ? 'bg-accent'
+      : 'bg-zinc-600';
+  const emptyClass = inverted ? 'bg-accent-fg/35' : 'bg-zinc-300';
+  const barWidth = compact ? 'w-[2px]' : 'w-[2.5px]';
+  const heights = compact ? ['3.5px', '6px', '9px'] : ['4px', '7px', '10px'];
   return (
     <span
       aria-hidden="true"
       data-testid="reasoning-effort-bars"
       data-level={String(level)}
-      className="inline-flex h-3 w-3 shrink-0 items-end justify-center gap-[1.5px]"
+      className={`inline-flex shrink-0 items-end justify-center gap-[1.5px] ${compact ? 'h-2.5 w-2.5' : 'h-3 w-3'}`}
     >
-      <span className={`w-[2.5px] rounded-full ${level >= 1 ? filledClass : 'bg-zinc-300'}`} style={{ height: '4px' }}/>
-      <span className={`w-[2.5px] rounded-full ${level >= 2 ? filledClass : 'bg-zinc-300'}`} style={{ height: '7px' }}/>
-      <span className={`w-[2.5px] rounded-full ${level >= 3 ? filledClass : 'bg-zinc-300'}`} style={{ height: '10px' }}/>
+      <span className={`${barWidth} rounded-full ${level >= 1 ? filledClass : emptyClass}`} style={{ height: heights[0] }}/>
+      <span className={`${barWidth} rounded-full ${level >= 2 ? filledClass : emptyClass}`} style={{ height: heights[1] }}/>
+      <span className={`${barWidth} rounded-full ${level >= 3 ? filledClass : emptyClass}`} style={{ height: heights[2] }}/>
     </span>
   );
 }

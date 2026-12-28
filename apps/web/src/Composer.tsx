@@ -12,7 +12,7 @@ import { AgentIcon } from './AgentIcon';
 import { AiTextAssistControl, AiUndoCapsule, useAiFlash } from './AiTextAssist';
 import { ComposerCascadePopover } from './ComposerCascadePopover';
 import { ComposerEditor, type ComposerEditorHandle } from './ComposerEditor';
-import { ComposerModelCascadePicker, resolveCascadePickerLayout } from './ComposerModelCascadePicker';
+import { ComposerModelCascadePicker, ReasoningEffortBars, resolveCascadePickerLayout, resolveReasoningEffortLevel } from './ComposerModelCascadePicker';
 import { ExitGate } from './ExitGate';
 import { HoverTooltip } from './HoverTooltip';
 import { Spinner } from './Loaders';
@@ -1245,6 +1245,14 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   const showDraftEngineSelector = Boolean(draft && !lockedTarget && onEngineChange);
   const showSessionEngineBadge = Boolean(!draft && !lockedTarget);
   const showTopRightSuperagent = Boolean(!lockedTarget && onOrchestratorModeChange);
+  const reasoningTierLevel = resolveReasoningEffortLevel(activeReasoningId, reasoningTriggerDisplay);
+  const reasoningBadgeClass = reasoningTierLevel === 4
+    ? 'border-accent bg-accent text-accent-fg font-semibold'
+    : reasoningTierLevel === 3
+      ? 'border-accent/30 bg-accent/[0.11] text-accent font-semibold'
+      : reasoningTierLevel === 2
+        ? 'border-zinc-300/85 bg-zinc-100 text-zinc-700 font-medium'
+        : 'border-zinc-200/80 bg-zinc-100/70 text-zinc-500 font-medium';
   const showTopLeftPlugins = effectiveOutputPlugins.length > 0;
   const showComposerHeader = Boolean(
     showTopLeftPlugins
@@ -2577,11 +2585,15 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                       disabled={sending}
                       onMouseDown={e => e.preventDefault()}
                       onClick={() => openPhonePluginsPicker(false)}
-                      className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-1.5 text-caption text-zinc-500 active:bg-zinc-100 disabled:opacity-45"
+                      className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 text-caption transition-colors disabled:opacity-45 ${
+                        enabledPluginCount > 0
+                          ? 'border-accent/25 bg-accent/[0.08] text-zinc-900 active:bg-accent/[0.14]'
+                          : 'border-transparent text-zinc-500 active:bg-zinc-100'
+                      }`}
                     >
-                      <Puzzle size={13} strokeWidth={1.75} className="shrink-0"/>
+                      <Puzzle size={13} strokeWidth={1.8} className={`shrink-0 ${enabledPluginCount > 0 ? 'text-accent' : ''}`}/>
                       {enabledPluginCount > 0 && (
-                        <span className="tabular-nums text-zinc-400">{enabledPluginCount}</span>
+                        <span className="text-micro font-semibold tabular-nums text-zinc-900">{enabledPluginCount}</span>
                       )}
                       {overriddenPluginCount > 0 && (
                         <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-accent"/>
@@ -2597,13 +2609,15 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                       disabled={draftSubmitting || switchingOrchestrator}
                       onMouseDown={e => e.preventDefault()}
                       onClick={() => openPhoneSuperagentPicker(false)}
-                      className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-1.5 text-caption active:bg-zinc-100 disabled:opacity-45 ${
-                        superagentActive ? 'text-zinc-800' : 'text-zinc-500'
+                      className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 text-caption transition-colors disabled:opacity-45 ${
+                        superagentActive
+                          ? 'border-accent/25 bg-accent/[0.08] text-zinc-900 active:bg-accent/[0.14]'
+                          : 'border-transparent text-zinc-500 active:bg-zinc-100'
                       }`}
                     >
-                      <Zap size={13} strokeWidth={1.75} className={`shrink-0 ${superagentActive ? 'text-accent' : ''}`}/>
+                      <Zap size={13} strokeWidth={1.8} className={`shrink-0 ${superagentActive ? 'text-accent' : ''}`}/>
                       {superagentActive && (
-                        <span className="shrink-0 text-micro font-medium text-zinc-600">{superagentStatusShort}</span>
+                        <span className="shrink-0 text-micro font-semibold text-zinc-800">{superagentStatusShort}</span>
                       )}
                     </button>
                   )}
@@ -2617,11 +2631,11 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                       disabled={draftSubmitting}
                       onMouseDown={e => e.preventDefault()}
                       onClick={() => openPhoneEnginePicker(false)}
-                      className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-1.5 text-caption text-zinc-500 active:bg-zinc-100 disabled:opacity-45"
+                      className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-zinc-200/90 bg-zinc-100/75 px-1.5 text-micro font-medium tracking-[0.02em] text-zinc-600 active:bg-zinc-200/70 disabled:opacity-45"
                     >
                       {effectiveEngine === 'herder'
-                        ? <TerminalIcon size={12} strokeWidth={1.75} className="shrink-0"/>
-                        : <Cpu size={12} strokeWidth={1.75} className="shrink-0"/>}
+                        ? <TerminalIcon size={11.5} strokeWidth={1.8} className="shrink-0"/>
+                        : <Cpu size={11.5} strokeWidth={1.8} className="shrink-0"/>}
                       <span>{effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}</span>
                       <ChevronDown size={11} className="shrink-0 text-zinc-400"/>
                     </button>
@@ -2629,11 +2643,11 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                     <span
                       data-testid="phone-header-engine-badge"
                       data-engine={effectiveEngine}
-                      className="inline-flex h-6 select-none items-center gap-1 px-1.5 text-caption text-zinc-400"
+                      className="inline-flex h-6 select-none items-center gap-1 rounded-md border border-zinc-200/85 bg-zinc-100/70 px-1.5 text-micro font-medium tracking-[0.02em] text-zinc-600"
                     >
                       {effectiveEngine === 'herder'
-                        ? <TerminalIcon size={11} strokeWidth={1.75} className="shrink-0"/>
-                        : <Cpu size={11} strokeWidth={1.75} className="shrink-0"/>}
+                        ? <TerminalIcon size={11} strokeWidth={1.8} className="shrink-0 text-zinc-500"/>
+                        : <Cpu size={11} strokeWidth={1.8} className="shrink-0 text-zinc-500"/>}
                       <span>{effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}</span>
                     </span>
                   ) : null}
@@ -2711,12 +2725,20 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   <ModelVendorLogo modelId={activeModelId} modelName={modelName} agentHint={activeAgentId} size={14} className="shrink-0"/>
                   <span className="min-w-0 truncate font-medium">{modelCompactDisplay}</span>
                   {showReasoningControl && reasoningTriggerDisplay && (
-                    <>
-                      <span aria-hidden="true" className="shrink-0 text-zinc-300">·</span>
-                      <span data-testid="phone-chip-reasoning-label" className="max-w-[54px] shrink-0 truncate text-micro text-zinc-500">
-                        {reasoningTriggerDisplay}
-                      </span>
-                    </>
+                    <span
+                      data-testid="phone-chip-reasoning-label"
+                      data-reasoning-level={String(reasoningTierLevel)}
+                      className={`inline-flex h-[18px] max-w-[66px] shrink-0 items-center gap-1 truncate rounded-[5px] border px-1.5 text-micro leading-none ${reasoningBadgeClass}`}
+                    >
+                      <ReasoningEffortBars
+                        effortId={activeReasoningId}
+                        effortLabel={reasoningTriggerDisplay}
+                        active={reasoningTierLevel === 3}
+                        inverted={reasoningTierLevel === 4}
+                        compact
+                      />
+                      <span className="truncate">{reasoningTriggerDisplay}</span>
+                    </span>
                   )}
                   {hasModelWarning && !switchingModel && !modelCatalogLoading && (
                     <span aria-hidden="true" data-testid="composer-model-warning-dot" className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"/>
@@ -3016,20 +3038,22 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   disabled={sending}
                   onPointerDown={handleTriggerPointerDown}
                   onClick={() => toggleComposerPanel('plugins')}
-                  className={`ui-press inline-flex h-6 shrink-0 items-center gap-1.5 rounded-lg px-2 text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                  className={`ui-press inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border px-2 text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                     panel === 'plugins'
-                      ? 'bg-zinc-100 text-zinc-900'
-                      : 'text-zinc-500 hover:bg-zinc-100/80 hover:text-zinc-900'
+                      ? 'border-accent/40 bg-accent/[0.14] text-zinc-900'
+                      : enabledPluginCount > 0
+                        ? 'border-accent/25 bg-accent/[0.08] text-zinc-900 hover:border-accent/40 hover:bg-accent/[0.13]'
+                        : 'border-transparent text-zinc-500 hover:border-zinc-200/75 hover:bg-zinc-100/80 hover:text-zinc-900'
                   }`}
                 >
                   <Puzzle
                     key={pluginsJustSwitched ? `plugins-${enabledPluginCount}` : 'plugins-idle'}
-                    size={14}
-                    strokeWidth={1.75}
-                    className={`shrink-0 ${pluginsJustSwitched ? 'ui-icon-pop' : ''}`}
+                    size={13.5}
+                    strokeWidth={1.85}
+                    className={`shrink-0 ${enabledPluginCount > 0 ? 'text-accent' : ''} ${pluginsJustSwitched ? 'ui-icon-pop' : ''}`}
                   />
                   {enabledPluginCount > 0 && (
-                    <span data-testid="composer-output-plugins-count" className="text-micro font-medium tabular-nums text-zinc-500">
+                    <span data-testid="composer-output-plugins-count" className="text-micro font-semibold tabular-nums text-zinc-900">
                       {enabledPluginCount}
                     </span>
                   )}
@@ -3053,21 +3077,21 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   disabled={draftSubmitting || switchingOrchestrator}
                   onPointerDown={handleTriggerPointerDown}
                   onClick={() => toggleComposerPanel('superagent')}
-                  className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-1.5 text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                  className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-1.5 text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                     panel === 'superagent'
-                      ? 'bg-zinc-100 text-zinc-900'
+                      ? 'border-accent/40 bg-accent/[0.14] text-zinc-900'
                       : superagentActive
-                        ? 'text-zinc-800 hover:bg-zinc-100/80'
-                        : 'text-zinc-500 hover:bg-zinc-100/80 hover:text-zinc-900'
+                        ? 'border-accent/25 bg-accent/[0.08] text-zinc-900 hover:border-accent/40 hover:bg-accent/[0.13]'
+                        : 'border-transparent text-zinc-500 hover:border-zinc-200/75 hover:bg-zinc-100/80 hover:text-zinc-900'
                   }`}
                 >
                   {switchingOrchestrator ? (
                     <Spinner size={12} label={L('切换 SuperAgent 模式中', 'Updating SuperAgent mode')} className="shrink-0 text-zinc-500"/>
                   ) : (
-                    <Zap size={14} strokeWidth={1.75} className={`shrink-0 ${superagentActive ? 'text-accent' : ''}`}/>
+                    <Zap size={13.5} strokeWidth={1.85} className={`shrink-0 ${superagentActive ? 'text-accent' : ''}`}/>
                   )}
                   {superagentActive && (
-                    <span className="text-micro font-medium text-zinc-600">{superagentStatusShort}</span>
+                    <span className="text-micro font-semibold text-zinc-800">{superagentStatusShort}</span>
                   )}
                 </button>
               </HoverTooltip>
@@ -3086,15 +3110,15 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                 disabled={draftSubmitting}
                 onPointerDown={handleTriggerPointerDown}
                 onClick={() => toggleComposerPanel('engine')}
-                className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-2 text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-micro font-medium tracking-[0.02em] transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                   panel === 'engine'
-                    ? 'bg-zinc-100 text-zinc-900'
-                    : 'text-zinc-500 hover:bg-zinc-100/80 hover:text-zinc-900'
+                    ? 'border-zinc-300 bg-zinc-100 text-zinc-900'
+                    : 'border-zinc-200/90 bg-zinc-100/75 text-zinc-600 hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-900'
                 }`}
               >
                 {effectiveEngine === 'herder'
-                  ? <TerminalIcon size={13} strokeWidth={1.75} className="shrink-0"/>
-                  : <Cpu size={13} strokeWidth={1.75} className="shrink-0"/>}
+                  ? <TerminalIcon size={12} strokeWidth={1.8} className="shrink-0"/>
+                  : <Cpu size={12} strokeWidth={1.8} className="shrink-0"/>}
                 <span>{effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}</span>
                 {effectiveEngine === 'herder' && !herderAvailable && (
                   <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-warning"/>
@@ -3113,11 +3137,11 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                 <span
                   data-testid="composer-session-engine-badge"
                   data-engine={effectiveEngine}
-                  className="inline-flex h-6 select-none items-center gap-1 rounded-lg px-2 text-caption text-zinc-400"
+                  className="inline-flex h-6 select-none items-center gap-1 rounded-md border border-zinc-200/85 bg-zinc-100/70 px-2 text-micro font-medium tracking-[0.02em] text-zinc-600"
                 >
                   {effectiveEngine === 'herder'
-                    ? <TerminalIcon size={12} strokeWidth={1.75} className="shrink-0"/>
-                    : <Cpu size={12} strokeWidth={1.75} className="shrink-0"/>}
+                    ? <TerminalIcon size={11.5} strokeWidth={1.8} className="shrink-0 text-zinc-500"/>
+                    : <Cpu size={11.5} strokeWidth={1.8} className="shrink-0 text-zinc-500"/>}
                   <span>{effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}</span>
                 </span>
               </HoverTooltip>
@@ -3266,20 +3290,32 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   <span className="max-w-[204px] truncate font-medium sm:hidden">{modelCompactDisplay}</span>
                   <span className="hidden max-w-[16rem] truncate font-medium sm:inline sm:max-w-[16rem]">{modelDisplay}</span>
                   {showReasoningControl && reasoningTriggerDisplay && (
-                    <>
-                      <span aria-hidden="true" className="shrink-0 text-zinc-300">·</span>
-                      <span
-                        data-testid="composer-reasoning-trigger"
-                        data-state={liveReasoningSwitchDisabled ? 'locked' : reasoningChipState}
-                        aria-busy={switchingReasoningEffort || reasoningCatalogLoading || undefined}
-                        className={`inline-flex max-w-[152px] shrink-0 items-center gap-1 truncate text-caption sm:max-w-[10rem] ${
-                          switchingReasoningEffort ? 'ui-chip-loading text-info' : reasoningJustSwitched ? 'ui-chip-saved text-success' : 'text-zinc-500'
-                        }`}
-                      >
-                        {switchingReasoningEffort && <Spinner size={11} label={L("正在切换思考深度", "Switching reasoning effort")} className="shrink-0 text-info"/>}
-                        <span className="truncate">{reasoningTriggerDisplay}</span>
-                      </span>
-                    </>
+                    <span
+                      data-testid="composer-reasoning-trigger"
+                      data-state={liveReasoningSwitchDisabled ? 'locked' : reasoningChipState}
+                      data-reasoning-level={String(reasoningTierLevel)}
+                      aria-busy={switchingReasoningEffort || reasoningCatalogLoading || undefined}
+                      className={`inline-flex h-[19px] max-w-[152px] shrink-0 items-center gap-1 truncate rounded-[5px] border px-1.5 text-micro leading-none transition-colors sm:max-w-[10rem] ${
+                        switchingReasoningEffort
+                          ? 'ui-chip-loading border-zinc-200 bg-zinc-100 text-info'
+                          : reasoningJustSwitched
+                            ? 'ui-chip-saved border-zinc-200 bg-zinc-100 text-success'
+                            : reasoningBadgeClass
+                      }`}
+                    >
+                      {switchingReasoningEffort ? (
+                        <Spinner size={10} label={L("正在切换思考深度", "Switching reasoning effort")} className="shrink-0 text-info"/>
+                      ) : (
+                        <ReasoningEffortBars
+                          effortId={activeReasoningId}
+                          effortLabel={reasoningTriggerDisplay}
+                          active={reasoningTierLevel === 3}
+                          inverted={reasoningTierLevel === 4}
+                          compact
+                        />
+                      )}
+                      <span className="truncate">{reasoningTriggerDisplay}</span>
+                    </span>
                   )}
                   {hasModelWarning && !switchingModel && !modelCatalogLoading && (
                     <span aria-hidden="true" data-testid="composer-model-warning-dot" className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"/>
@@ -3352,7 +3388,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
             <HoverTooltip
               content={
                 !voiceEnabled
-                  ? L("开启语音对话（前往设置）", "Enable Voice Conversation (Settings)")
+                  ? L("打开语音条（支持一键下载内置模型）", "Open voice bar (1-click built-in model setup)")
                   : voiceOpen
                     ? L("收起语音条", "Hide voice bar")
                     : L("打开语音对话条", "Open voice bar")

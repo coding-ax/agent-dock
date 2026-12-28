@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   ArrowRight,
   Check,
+  Download,
   Mic,
   PhoneOff,
   SendHorizontal,
@@ -16,11 +18,12 @@ import {
   buildDiscussHandoffPrompt,
   synthesizeDiscussBrief,
   VOICE_PROGRESS_CUE_MESSAGE_ID,
+  type LocalVoiceModelsSnapshot,
   type PublicVoiceConfig,
   type VoiceConversationMode,
   type VoiceDiscussionTurn
 } from '@agent-dock/agent-dock-shared';
-import type { Session } from '../api';
+import { api, type Session } from '../api';
 import { CompactSelect } from '../CompactSelect';
 import { HoverTooltip } from '../HoverTooltip';
 import { useBi, useLocale } from '../i18n';
@@ -34,6 +37,7 @@ export interface LiveVoicePanelProps {
   session: Session;
   sessions: readonly Session[];
   voiceConfig: PublicVoiceConfig;
+  localModels?: LocalVoiceModelsSnapshot;
   mode: VoiceConversationMode;
   onModeChange(mode: VoiceConversationMode): void;
   sessionBusy: boolean;
@@ -57,6 +61,12 @@ interface SentNoticeState {
   action: 'sent' | 'interrupted' | 'queued';
 }
 
+function formatTransferSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '';
+  if (bytesPerSec >= 1024 * 1024) return `${(bytesPerSec / (1024 * 1024)).toFixed(1)} MB/s`;
+  return `${Math.max(1, Math.round(bytesPerSec / 1024))} KB/s`;
+}
+
 function HairlineWave({ active }: { active: boolean }) {
   return (
     <span className="ui-voice-bars" data-active={active ? 'true' : 'false'} aria-hidden="true">
@@ -76,6 +86,7 @@ export function LiveVoicePanel({
   session,
   sessions,
   voiceConfig,
+  localModels: initialLocalModels,
   mode,
   onModeChange,
   sessionBusy,
@@ -91,6 +102,7 @@ export function LiveVoicePanel({
 }: LiveVoicePanelProps) {
   const L = useBi();
   const locale = useLocale();
+  const queryClient = useQueryClient();
   const playback = useVoicePlaybackState();
 
   const [targetSessionId, setTargetSessionId] = useState(session.id);
@@ -101,9 +113,142 @@ export function LiveVoicePanel({
   const [sentNotice, setSentNotice] = useState<SentNoticeState | null>(null);
   const [progressCueText, setProgressCueText] = useState<string | null>(null);
   const [thinkingElapsedSec, setThinkingElapsedSec] = useState(0);
+  const [liveModels, setLiveModels] = useState<LocalVoiceModelsSnapshot | null>(initialLocalModels ?? null);
+  const [startingDownload, setStartingDownload] = useState(false);
+  const [enablingVoice, setEnablingVoice] = useState(false);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [readyNotice, setReadyNotice] = useState<string | null>(null);
 
   const sentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const readyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const autoEnableAfterDownloadRef = useRef(false);
   const progressControllerRef = useRef<VoiceProgressReassuranceController | null>(null);
+
+  const effectiveLocalModels = liveModels ?? initialLocalModels ?? null;
+  const usesLocalVoice = voiceConfig.ttsProvider === 'local' || voiceConfig.stt.provider === 'local';
+  const activeDownloadingModel = effectiveLocalModels?.models.find(
+    m => m.status === 'downloading' || m.status === 'extracting'
+  ) ?? null;
+  const hasActiveLocalDownload = Boolean(
+    activeDownloadingModel || effectiveLocalModels?.runtime.installing
+  );
+  const localModelsMissing = usesLocalVoice && (
+    effectiveLocalModels
+      ? !effectiveLocalModels.allRecommendedReady
+      : !voiceConfig.ttsConfigured
+  );
+  const localReadyButDisabled = usesLocalVoice && !localModelsMissing && !voiceConfig.enabled;
+
+  useEffect(() => {
+    if (initialLocalModels && !hasActiveLocalDownload) {
+      setLiveModels(initialLocalModels);
+    }
+  }, [initialLocalModels, hasActiveLocalDownload]);
+
+  useEffect(() => {
+    if (!open || !usesLocalVoice) return;
+    let cancelled = false;
+    void api.voiceLocalModels().then(snap => {
+      if (!cancelled) setLiveModels(snap);
+    }).catch(() => { /* fallback to voiceConfig flags */ });
+    return () => { cancelled = true; };
+  }, [open, usesLocalVoice]);
+
+  const enableLocalVoiceIfNeeded = useCallback(async () => {
+    if (voiceConfigRef.current.enabled) {
+      await queryClient.invalidateQueries({ queryKey: ['voice-config'] });
+      return;
+    }
+    setEnablingVoice(true);
+    try {
+      await api.saveVoiceConfig({
+        enabled: true,
+        ttsProvider: 'local',
+        stt: { provider: 'local' }
+      });
+      await queryClient.invalidateQueries({ queryKey: ['voice-config'] });
+      setReadyNotice(L('内置语音模型已就绪，可直接点击「通话」或开口说话', 'Built-in voice models ready — tap Talk to begin'));
+      if (readyTimerRef.current) clearTimeout(readyTimerRef.current);
+      readyTimerRef.current = setTimeout(() => setReadyNotice(null), 4000);
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setEnablingVoice(false);
+    }
+  }, [L, queryClient]);
+
+  useEffect(() => {
+    if (!open || !hasActiveLocalDownload) return;
+    const unsubscribe = api.subscribeVoiceLocalModels(snapshot => {
+      setLiveModels(snapshot);
+      const stillRunning = snapshot.models.some(m => m.status === 'downloading' || m.status === 'extracting')
+        || snapshot.runtime.installing;
+      if (!stillRunning) {
+        const failed = snapshot.models.find(m => m.status === 'error');
+        if (failed?.error) {
+          setDownloadError(failed.error);
+          autoEnableAfterDownloadRef.current = false;
+        } else if (snapshot.runtime.error) {
+          setDownloadError(snapshot.runtime.error);
+          autoEnableAfterDownloadRef.current = false;
+        } else if (snapshot.allRecommendedReady) {
+          setDownloadError(null);
+          if (autoEnableAfterDownloadRef.current || !voiceConfigRef.current.enabled) {
+            autoEnableAfterDownloadRef.current = false;
+            void enableLocalVoiceIfNeeded();
+          } else {
+            void queryClient.invalidateQueries({ queryKey: ['voice-config'] });
+            setReadyNotice(L('内置语音模型已就绪，可直接点击「通话」', 'Built-in voice models ready — tap Talk'));
+            if (readyTimerRef.current) clearTimeout(readyTimerRef.current);
+            readyTimerRef.current = setTimeout(() => setReadyNotice(null), 4000);
+          }
+        } else {
+          void queryClient.invalidateQueries({ queryKey: ['voice-config'] });
+        }
+      }
+    });
+    return unsubscribe;
+  }, [open, hasActiveLocalDownload, enableLocalVoiceIfNeeded, queryClient, L]);
+
+  const handleQuickDownloadModels = useCallback(async () => {
+    setDownloadError(null);
+    setReadyNotice(null);
+    if (!localModelsMissing && localReadyButDisabled) {
+      await enableLocalVoiceIfNeeded();
+      return;
+    }
+    setStartingDownload(true);
+    autoEnableAfterDownloadRef.current = true;
+    try {
+      const snap = await api.downloadVoiceLocalModels({
+        mirror: voiceConfig.local?.downloadMirror || 'auto'
+      });
+      setLiveModels(snap);
+      const stillRunning = snap.models.some(m => m.status === 'downloading' || m.status === 'extracting')
+        || snap.runtime.installing;
+      if (!stillRunning && snap.allRecommendedReady) {
+        autoEnableAfterDownloadRef.current = false;
+        await enableLocalVoiceIfNeeded();
+      }
+    } catch (err) {
+      autoEnableAfterDownloadRef.current = false;
+      setDownloadError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setStartingDownload(false);
+    }
+  }, [enableLocalVoiceIfNeeded, localModelsMissing, localReadyButDisabled, voiceConfig.local?.downloadMirror]);
+
+  const handleCancelLocalDownload = useCallback(async () => {
+    const modelId = activeDownloadingModel?.id;
+    autoEnableAfterDownloadRef.current = false;
+    if (!modelId) return;
+    try {
+      const snap = await api.cancelVoiceLocalModelDownload(modelId);
+      setLiveModels(snap);
+    } catch (err) {
+      setDownloadError(err instanceof Error ? err.message : String(err));
+    }
+  }, [activeDownloadingModel?.id]);
 
   useEffect(() => {
     setTargetSessionId(current => {
@@ -156,6 +301,7 @@ export function LiveVoicePanel({
 
   useEffect(() => () => {
     if (sentTimerRef.current) clearTimeout(sentTimerRef.current);
+    if (readyTimerRef.current) clearTimeout(readyTimerRef.current);
   }, []);
 
   const voiceInput = useVoiceInput({
@@ -352,37 +498,66 @@ export function LiveVoicePanel({
                 : L('聆听中…', 'Listening…'))
               : L('语音待命', 'Voice ready');
 
-  const inlineError = playback.error || voiceInput.error || null;
+  const inlineError = downloadError || playback.error || voiceInput.error || null;
+  const downloadSummary = hasActiveLocalDownload
+    ? (effectiveLocalModels?.runtime.installing && !activeDownloadingModel
+      ? L('正在安装本地语音推理引擎（sherpa-onnx-node）…', 'Installing local voice runtime (sherpa-onnx-node)…')
+      : activeDownloadingModel
+        ? (() => {
+            const name = locale === 'zh-CN' ? activeDownloadingModel.nameZh : activeDownloadingModel.nameEn;
+            const speed = formatTransferSpeed(activeDownloadingModel.speedBytesPerSec);
+            if (activeDownloadingModel.status === 'extracting') {
+              return L(`正在解压 ${name}…`, `Extracting ${name}…`);
+            }
+            const pct = Math.max(0, Math.min(100, Math.round(activeDownloadingModel.percent)));
+            return speed
+              ? L(`正在下载 ${name} · ${pct}% · ${speed}`, `Downloading ${name} · ${pct}% · ${speed}`)
+              : L(`正在下载 ${name} · ${pct}%`, `Downloading ${name} · ${pct}%`);
+          })()
+        : L('正在准备内置语音模型…', 'Preparing built-in voice models…'))
+    : null;
+
   const inlineSummary = inlineError
     ? inlineError
-    : voiceInput.interimText
-      ? voiceInput.interimText
-      : playback.status === 'speaking' && playback.activeSentence
-        ? playback.activeSentence
-        : sentLabel
-          ? sentLabel
-          : !voiceConfig.ttsConfigured
-            ? (voiceConfig.ttsProvider === 'local'
-              ? L('内置语音模型尚未下载', 'Built-in voice model not downloaded')
-              : L('语音播报尚未配置完成', 'Voice output not configured'))
-            : statusLabel;
+    : downloadSummary
+      ? downloadSummary
+      : readyNotice
+        ? readyNotice
+        : voiceInput.interimText
+          ? voiceInput.interimText
+          : playback.status === 'speaking' && playback.activeSentence
+            ? playback.activeSentence
+            : sentLabel
+              ? sentLabel
+              : localModelsMissing
+                ? L('内置离线语音模型尚未下载（SenseVoice + Kokoro）', 'Built-in voice models not downloaded (SenseVoice + Kokoro)')
+                : localReadyButDisabled
+                  ? L('内置语音模型已就绪，点击启用即可开始对话', 'Built-in voice models ready — enable to start')
+                  : !voiceConfig.ttsConfigured
+                    ? L('语音播报尚未配置完成', 'Voice output not configured')
+                    : statusLabel;
 
   const inlineSummaryToneClass = inlineError
     ? 'text-red-600'
-    : sentLabel && !voiceInput.interimText && playback.status !== 'speaking'
+    : (readyNotice || (sentLabel && !voiceInput.interimText && playback.status !== 'speaking'))
       ? 'text-emerald-700'
-      : playback.status === 'speaking' || voiceInput.status === 'speaking' || voiceInput.callActive
+      : hasActiveLocalDownload || playback.status === 'speaking' || voiceInput.status === 'speaking' || voiceInput.callActive
         ? 'text-zinc-800'
         : 'text-zinc-500';
 
-  const setupActionLabel = voiceConfig.ttsProvider === 'local'
-    ? L('去下载', 'Download')
-    : L('去配置', 'Configure');
+  const setupActionLabel = L('去配置', 'Configure');
 
+  const downloadProgressFraction = activeDownloadingModel
+    ? Math.max(0.04, Math.min(1, activeDownloadingModel.percent / 100))
+    : effectiveLocalModels?.runtime.installing
+      ? 0.15
+      : 0;
   const showPauseBar = voiceInput.callActive && voiceInput.pausing && voiceInput.silenceProgress > 0;
-  const bottomScale = showPauseBar
-    ? Math.max(0.04, voiceInput.silenceProgress)
-    : Math.max(0.04, voiceInput.level);
+  const bottomScale = hasActiveLocalDownload
+    ? downloadProgressFraction
+    : showPauseBar
+      ? Math.max(0.04, voiceInput.silenceProgress)
+      : Math.max(0.04, voiceInput.level);
 
   return (
     <div className="relative z-10 -mb-1 px-3 pt-1.5 sm:-mb-5 sm:px-8 sm:pt-2">
@@ -406,11 +581,11 @@ export function LiveVoicePanel({
                 className="flex min-w-0 flex-1 items-center gap-1.5"
                 title={inlineSummary}
               >
-                {playback.status === 'loading' || voiceInput.status === 'transcribing' ? (
+                {hasActiveLocalDownload || startingDownload || enablingVoice || playback.status === 'loading' || voiceInput.status === 'transcribing' ? (
                   <Spinner size={11} label={L('处理中', 'Processing')} className="shrink-0 text-zinc-500"/>
                 ) : inlineError ? (
                   <AlertCircle size={13} className="shrink-0 text-red-600"/>
-                ) : sentLabel && !voiceInput.interimText && playback.status !== 'speaking' ? (
+                ) : (readyNotice || (sentLabel && !voiceInput.interimText && playback.status !== 'speaking')) ? (
                   <Check size={13} className="shrink-0 text-emerald-600"/>
                 ) : thinkingOrToolActive && !isAudioActive && !voiceConfig.progressFeedback ? (
                   <VolumeX size={12} className="shrink-0 text-zinc-400"/>
@@ -441,7 +616,37 @@ export function LiveVoicePanel({
                 )}
               </span>
 
-              {!voiceConfig.ttsConfigured && (
+              {hasActiveLocalDownload && activeDownloadingModel ? (
+                <button
+                  type="button"
+                  data-testid="live-voice-cancel-download"
+                  onClick={() => void handleCancelLocalDownload()}
+                  className="shrink-0 rounded-md border border-zinc-200/90 bg-white px-2 py-0.5 text-[11.5px] font-medium text-zinc-600 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                >
+                  {L('取消', 'Cancel')}
+                </button>
+              ) : localModelsMissing ? (
+                <button
+                  type="button"
+                  data-testid="live-voice-download-models-btn"
+                  disabled={startingDownload}
+                  onClick={() => void handleQuickDownloadModels()}
+                  className="ui-press inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-accent px-2.5 text-[11.5px] font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  {startingDownload ? <Spinner size={11} label={L('下载中', 'Downloading')}/> : <Download size={12} className="shrink-0"/>}
+                  <span>{downloadError ? L('重试下载', 'Retry download') : L('一键下载模型', 'Download models')}</span>
+                </button>
+              ) : localReadyButDisabled ? (
+                <button
+                  type="button"
+                  data-testid="live-voice-enable-btn"
+                  disabled={enablingVoice}
+                  onClick={() => void enableLocalVoiceIfNeeded()}
+                  className="ui-press inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-accent px-2.5 text-[11.5px] font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:opacity-50"
+                >
+                  <span>{L('启用语音', 'Enable voice')}</span>
+                </button>
+              ) : !voiceConfig.ttsConfigured && !usesLocalVoice ? (
                 <button
                   type="button"
                   data-testid="voice-setup-notice"
@@ -450,7 +655,7 @@ export function LiveVoicePanel({
                 >
                   {setupActionLabel}
                 </button>
-              )}
+              ) : null}
             </div>
 
             <div className="flex shrink-0 items-center gap-1.5">
@@ -485,16 +690,25 @@ export function LiveVoicePanel({
                 content={
                   voiceInput.callActive
                     ? L('挂断并关闭麦克风', 'End call and release microphone')
-                    : voiceConfig.handsFree
-                      ? L('开启免手连续通话（说完自动发，播报中可直接开口打断）', 'Start hands-free call (auto-send & live voice barge-in)')
-                      : L('开始单轮语音输入', 'Start single-turn voice input')
+                    : localModelsMissing
+                      ? L('先一键下载内置本地语音模型（SenseVoice + Kokoro），完成后自动就绪', 'Download built-in voice models (SenseVoice + Kokoro) in one click')
+                      : voiceConfig.handsFree
+                        ? L('开启免手连续通话（说完自动发，播报中可直接开口打断）', 'Start hands-free call (auto-send & live voice barge-in)')
+                        : L('开始单轮语音输入', 'Start single-turn voice input')
                 }
                 side="top"
               >
                 <button
                   type="button"
                   data-testid="live-voice-mic-button"
-                  onClick={() => void voiceInput.toggle()}
+                  disabled={hasActiveLocalDownload || startingDownload}
+                  onClick={() => {
+                    if (localModelsMissing || localReadyButDisabled) {
+                      void handleQuickDownloadModels();
+                      return;
+                    }
+                    void voiceInput.toggle();
+                  }}
                   aria-label={voiceInput.callActive ? L('挂断连续通话', 'End voice call') : L('开始语音通话', 'Start voice call')}
                   className={`ui-press inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors ${
                     voiceInput.callActive
@@ -579,11 +793,15 @@ export function LiveVoicePanel({
             </div>
           </div>
 
-          {/* Razor-thin bottom hairline: silence-commit countdown while pausing, or live mic energy while active */}
-          {voiceInput.callActive && (
-            <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-zinc-200/60">
+          {/* Razor-thin bottom hairline: model download progress, silence-commit countdown, or live mic energy */}
+          {(voiceInput.callActive || hasActiveLocalDownload) && (
+            <div
+              data-testid={hasActiveLocalDownload ? 'live-voice-download-progress' : undefined}
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-x-0 bottom-0 h-[2.5px] bg-zinc-200/60"
+            >
               <div
-                className={`h-full origin-left transition-transform duration-75 ${showPauseBar ? 'bg-accent' : 'bg-zinc-500'}`}
+                className={`h-full origin-left transition-transform duration-150 ${hasActiveLocalDownload || showPauseBar ? 'bg-accent' : 'bg-zinc-500'}`}
                 style={{ transform: `scaleX(${bottomScale})` }}
               />
             </div>

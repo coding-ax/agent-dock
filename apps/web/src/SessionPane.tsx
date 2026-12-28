@@ -4148,19 +4148,14 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
   );
 
   useEffect(() => {
-    if (!voiceConfig.enabled && voiceOpen) {
+    if (!voiceConfig.enabled && voicePlayback.status !== 'idle') {
       voicePlaybackController.interrupt();
       voiceChunkerRef.current?.reset();
       voiceStartSeqRef.current = Number.MAX_SAFE_INTEGER;
-      setVoiceOpen(false);
     }
-  }, [voiceConfig.enabled, voiceOpen]);
+  }, [voiceConfig.enabled, voicePlayback.status]);
 
   const handleToggleVoice = useCallback(() => {
-    if (!voiceConfig.enabled) {
-      openAppDialog('settings', { settingsCategory: 'capabilities', settingsSection: 'voice' });
-      return;
-    }
     setVoiceOpen(current => {
       const next = !current;
       if (next) {
@@ -4177,7 +4172,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
       }
       return next;
     });
-  }, [latestEventSequence, locale, voiceConfig.codeBlockMode, voiceConfig.enabled]);
+  }, [latestEventSequence, locale, voiceConfig.codeBlockMode]);
 
   const handleVoiceModeChange = useCallback((nextMode: VoiceConversationMode) => {
     setVoiceMode(nextMode);
@@ -6158,6 +6153,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
               session={session}
               sessions={allSessionsList}
               voiceConfig={voiceConfig}
+              localModels={voiceConfigQuery.data?.localModels}
               mode={voiceMode}
               onModeChange={handleVoiceModeChange}
               sessionBusy={sessionBusy}
