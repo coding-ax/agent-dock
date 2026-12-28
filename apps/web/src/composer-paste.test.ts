@@ -3,8 +3,8 @@ import { linkFromPastedHtml, linkedPasteToken, needsPasteSeparator, pastedLink }
 
 describe('pastedLink', () => {
   it('recognizes a bare URL copied as plain text', () => {
-    expect(pastedLink('https://bits.bytedance.net/devops/a?x=1')).toEqual({
-      url: 'https://bits.bytedance.net/devops/a?x=1', label: 'https://bits.bytedance.net/devops/a?x=1'
+    expect(pastedLink('https://ci.example.com/devops/a?x=1')).toEqual({
+      url: 'https://ci.example.com/devops/a?x=1', label: 'https://ci.example.com/devops/a?x=1'
     });
   });
 

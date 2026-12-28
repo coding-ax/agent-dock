@@ -25,9 +25,9 @@ describe('closeIncompleteMarkdown', () => {
   it('hides a half-streamed link until it closes, so it does not pop into an <a>', () => {
     // 流式截在 [标题](https://… 时，半截语法会先当纯文本渲染，等 ) 到了突然变链接，
     // 宽度/下划线/换行一起变，就是「链接一直跳动」。整段先不显示，闭合那一帧一次性出现。
-    const full = '文档见 [TOM Bridge](https://bits.bytedance.net/devops/a/b?x=1)';
-    expect(closeIncompleteMarkdown('文档见 [TOM Bridge](https://bits.bytedance.net/devops/a')).toBe('文档见 ');
-    expect(closeIncompleteMarkdown('文档见 [TOM Bridge](')).toBe('文档见 ');
+    const full = '文档见 [CI Bridge](https://ci.example.com/devops/a/b?x=1)';
+    expect(closeIncompleteMarkdown('文档见 [CI Bridge](https://ci.example.com/devops/a')).toBe('文档见 ');
+    expect(closeIncompleteMarkdown('文档见 [CI Bridge](')).toBe('文档见 ');
     expect(closeIncompleteMarkdown(full)).toBe(full);
   });
 

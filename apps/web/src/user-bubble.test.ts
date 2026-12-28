@@ -202,12 +202,12 @@ describe('user bubble sending state', () => {
       id: 'u-prose-path', sequence: 7, type: 'text', timestamp: '2026-01-01T00:00:04.000Z',
       data: {
         role: 'user',
-        text: '遵循 `/Users/bytedance/.codex/skills/search-cloud-delivery-autopilot/references/cr-closure-protocol.md`，提交至部门 CR 群 `oc_e6e0d3e590dfdb80113d887b4346f09d` `@Tom CR 助手`。'
+        text: '遵循 `/Users/dev/.codex/skills/search-cloud-delivery-autopilot/references/cr-closure-protocol.md`，提交至部门 CR 群 `oc_e6e0d3e590dfdb80113d887b4346f09d` `@Tom CR 助手`。'
       }
     } as TimelineEvent;
     const html = render(prosePrompt);
     expect(html).not.toContain('ui-slash-command');
     expect(html.match(/ui-inline-code/g)).toHaveLength(3);
-    expect(html).toContain('/Users/bytedance/.codex/skills/search-cloud-delivery-autopilot/references/cr-closure-protocol.md');
+    expect(html).toContain('/Users/dev/.codex/skills/search-cloud-delivery-autopilot/references/cr-closure-protocol.md');
   });
 });
