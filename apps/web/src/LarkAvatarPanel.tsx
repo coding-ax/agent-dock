@@ -27,10 +27,12 @@ import {
   createWakeCommandRule,
   describeLarkAvatarReplyForwardMode,
   formatWakeCommandTabLabel,
+  matchesWakeCommandText,
   normalizeLarkAvatarReactionBotAppIds,
   normalizeLarkAvatarReplyForwardMode,
   normalizeWakeCommandForEditor,
   prepareWakeCommandsForSave,
+  resolveWakeCommandMatchMode,
   validateWakeCommandPrefixToken,
   validateWakeCommandsList
 } from './lark-avatar-config-form';
@@ -1036,7 +1038,7 @@ export function LarkAvatarPanel() {
   const isTriggerItem = (item: LarkAvatarInboxItem) => {
     if (typeof item.payload?.wakeCommandId === 'string' && item.payload.wakeCommandId.trim()) return true;
     const trimmed = item.title.trim();
-    if (wakeCommands.some(cmd => cmd.enabled && cmd.kind === 'prefix' && cmd.token.trim() && trimmed.startsWith(cmd.token.trim()))) return true;
+    if (wakeCommands.some(cmd => matchesWakeCommandText(trimmed, cmd))) return true;
     return wakeCommands.some(cmd => cmd.enabled && cmd.kind === 'mention')
       && item.payload?.atMe === true
       && item.senderId === status.data?.account?.userId;
@@ -1920,6 +1922,16 @@ export function LarkAvatarPanel() {
                           {cmd.kind === 'prefix' && cmd.label?.trim() && (
                             <span className="hidden rounded bg-zinc-100 px-1 py-px font-mono text-[10px] text-zinc-500 sm:inline">
                               {cmd.token.trim()}
+                            </span>
+                          )}
+                          {cmd.kind === 'prefix' && resolveWakeCommandMatchMode(cmd) !== 'prefix' && (
+                            <span
+                              data-testid={`wake-command-tab-mode-${cmd.id}`}
+                              className="hidden rounded bg-zinc-100 px-1 py-px text-[10px] font-medium text-zinc-500 sm:inline"
+                            >
+                              {resolveWakeCommandMatchMode(cmd) === 'suffix'
+                                ? L('后缀', 'Suffix')
+                                : L('包含', 'Contains')}
                             </span>
                           )}
                           {cmd.reactionEmojis && cmd.reactionEmojis.length > 0 && (

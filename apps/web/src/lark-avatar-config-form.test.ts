@@ -18,13 +18,16 @@ import {
   getLarkAvatarReactionRouteOptions,
   getLarkAvatarReplyForwardOptions,
   getLarkAvatarReplyForwardSummary,
+  getLarkAvatarWakeMatchModeOptions,
   getLarkAvatarWakeSessionScopeOptions,
+  matchesWakeCommandText,
   normalizeLarkAvatarReactionRoute,
   normalizeLarkAvatarReplyForwardMode,
   normalizeWakeCommandForEditor,
   prepareWakeCommandsForSave,
   resolveFallbackAgentId,
   resolveSaveAgentId,
+  resolveWakeCommandMatchMode,
   resolveWakeCommandSessionScope,
   validateWakeCommandPrefixToken,
   validateWakeCommandsList
@@ -399,5 +402,45 @@ describe('lark avatar dynamic wake rule helpers (#171)', () => {
     );
     expect(enEmojiSummary).toContain('Emoji 🔥');
     expect(CJK_RE.test(enEmojiSummary), `en-US summary leaked CJK: ${enEmojiSummary}`).toBe(false);
+  });
+
+  it('handles wake command matchMode helpers, boundary checks, clone preservation, and zero-CJK en-US options (#216)', () => {
+    const CJK_RE = /[\u4e00-\u9fff]/;
+
+    expect(resolveWakeCommandMatchMode({ kind: 'prefix' })).toBe('prefix');
+    expect(resolveWakeCommandMatchMode({ kind: 'prefix', matchMode: 'suffix' })).toBe('suffix');
+    expect(resolveWakeCommandMatchMode({ kind: 'prefix', matchMode: 'contains' })).toBe('contains');
+    expect(resolveWakeCommandMatchMode({ kind: 'mention', matchMode: 'contains' })).toBe('prefix');
+
+    const enOpts = getLarkAvatarWakeMatchModeOptions('en-US');
+    expect(enOpts.map(o => o.value)).toEqual(['prefix', 'suffix', 'contains']);
+    for (const opt of enOpts) {
+      expect(CJK_RE.test(opt.label)).toBe(false);
+      expect(opt.label.toLowerCase()).not.toContain('default');
+    }
+
+    const zhOpts = getLarkAvatarWakeMatchModeOptions('zh-CN');
+    expect(zhOpts.map(o => o.label)).toEqual(['前缀匹配', '后缀匹配', '任意包含']);
+
+    // Text matching mirrors server boundaries
+    expect(matchesWakeCommandText('/ai 查日志', { enabled: true, kind: 'prefix', token: '/ai' })).toBe(true);
+    expect(matchesWakeCommandText('/ai-fast 查日志', { enabled: true, kind: 'prefix', token: '/ai' })).toBe(false);
+    expect(matchesWakeCommandText('查日志 /ai', { enabled: true, kind: 'prefix', token: '/ai', matchMode: 'suffix' })).toBe(true);
+    expect(matchesWakeCommandText('https://example.com/foo/ai', { enabled: true, kind: 'prefix', token: '/ai', matchMode: 'suffix' })).toBe(false);
+    expect(matchesWakeCommandText('帮我 /ai 总结', { enabled: true, kind: 'prefix', token: '/ai', matchMode: 'contains' })).toBe(true);
+    expect(matchesWakeCommandText('看看 /ai/docs 这里', { enabled: true, kind: 'prefix', token: '/ai', matchMode: 'contains' })).toBe(false);
+    expect(matchesWakeCommandText('看看 /ai-fast 模式', { enabled: true, kind: 'prefix', token: '/ai', matchMode: 'contains' })).toBe(false);
+
+    // Clone & prepare preserve matchMode; legacy omitted matchMode stays omitted
+    const suffixRule = normalizeWakeCommandForEditor({ id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, matchMode: 'suffix' });
+    const cloned = createWakeCommandRule({ kind: 'prefix', token: '/ask', existingCommands: [suffixRule], cloneFrom: suffixRule });
+    expect(cloned.matchMode).toBe('suffix');
+    expect(prepareWakeCommandsForSave([suffixRule])[0]?.matchMode).toBe('suffix');
+    const legacyRule = normalizeWakeCommandForEditor({ id: 'prefix-legacy', kind: 'prefix', token: '/go', enabled: true });
+    expect(legacyRule.matchMode).toBeUndefined();
+
+    const enSuffixSummary = formatWakeCommandEffectiveSummary(suffixRule, { agentName: 'Codex', locale: 'en-US' });
+    expect(enSuffixSummary).toContain('Suffix');
+    expect(CJK_RE.test(enSuffixSummary)).toBe(false);
   });
 });

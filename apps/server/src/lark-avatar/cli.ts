@@ -679,7 +679,12 @@ export function formatLarkAvatarConfigSummary(record: Record<string, unknown> | 
                   ? '@我'
                   : String(cmd.token ?? cmd.id ?? '');
               const status = cmd.enabled === false ? '停用' : '启用';
-              return `${display}(${status})`;
+              const modeSuffix = cmd.kind === 'prefix' && cmd.matchMode === 'suffix'
+                ? '·后缀'
+                : cmd.kind === 'prefix' && cmd.matchMode === 'contains'
+                  ? '·包含'
+                  : '';
+              return `${display}(${status}${modeSuffix})`;
             })
             .join(' · ')}`
         ]

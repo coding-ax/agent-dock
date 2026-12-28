@@ -41,6 +41,9 @@ export type LarkAvatarContextScope = (typeof contextScopes)[number];
 export const wakeCommandKinds = ['prefix', 'mention'] as const;
 export type LarkAvatarWakeCommandKind = (typeof wakeCommandKinds)[number];
 
+export const wakeCommandMatchModes = ['prefix', 'suffix', 'contains'] as const;
+export type LarkAvatarWakeCommandMatchMode = (typeof wakeCommandMatchModes)[number];
+
 export const wakeCommandSessionScopes = ['chat', 'thread', 'message'] as const;
 export type LarkAvatarWakeSessionScope = (typeof wakeCommandSessionScopes)[number];
 
@@ -65,6 +68,8 @@ export interface LarkAvatarWakeCommand {
   kind: LarkAvatarWakeCommandKind;
   /** prefix 时为 '/ai'、'/ask' 等；mention 固定为 '@self'。 */
   token: string;
+  /** 文本指令匹配方式：prefix（前缀，默认）、suffix（后缀）、contains（任意包含）。仅对 kind: 'prefix' 生效。 */
+  matchMode?: LarkAvatarWakeCommandMatchMode;
   /** 可选展示名。 */
   label?: string;
   /** 是否启用该唤醒指令。 */

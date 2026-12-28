@@ -14,6 +14,7 @@ import type {
   LarkAvatarReplyForwardMode,
   LarkAvatarWakeCommand,
   LarkAvatarWakeCommandKind,
+  LarkAvatarWakeCommandMatchMode,
   LarkAvatarWakeSessionScope
 } from './api';
 import { bi, getCurrentLocale } from './i18n';
@@ -274,12 +275,95 @@ function normalizeWakeReactionEmojisList(raw: readonly string[] | undefined): st
   return out;
 }
 
+export function resolveWakeCommandMatchMode(
+  cmd: Pick<LarkAvatarWakeCommand, 'kind' | 'matchMode'>
+): LarkAvatarWakeCommandMatchMode {
+  if (cmd.kind === 'mention') return 'prefix';
+  if (cmd.matchMode === 'suffix' || cmd.matchMode === 'contains' || cmd.matchMode === 'prefix') {
+    return cmd.matchMode;
+  }
+  return 'prefix';
+}
+
+export function getLarkAvatarWakeMatchModeOptions(
+  locale: Locale = getCurrentLocale()
+): Array<{ value: LarkAvatarWakeCommandMatchMode; label: string }> {
+  return [
+    { value: 'prefix', label: bi('前缀匹配', 'Prefix', locale) },
+    { value: 'suffix', label: bi('后缀匹配', 'Suffix', locale) },
+    { value: 'contains', label: bi('任意包含', 'Contains', locale) }
+  ];
+}
+
+const WAKE_WORD_CHAR_RE = /[A-Za-z0-9_-]/;
+const WAKE_URL_LEFT_CHAR_RE = /[A-Za-z0-9_\\/?&#=-]/;
+
+function hasValidWakeLeftBoundary(text: string, startIndex: number, token: string): boolean {
+  if (startIndex <= 0) return true;
+  const prev = text[startIndex - 1]!;
+  if (WAKE_WORD_CHAR_RE.test(prev)) return false;
+  if (token.startsWith('/') && WAKE_URL_LEFT_CHAR_RE.test(prev)) return false;
+  if (token.startsWith('/') && (prev === ':' || prev === '.')) {
+    const beforePrev = startIndex >= 2 ? text[startIndex - 2]! : '';
+    if (/[A-Za-z0-9]/.test(beforePrev)) return false;
+  }
+  return true;
+}
+
+function hasValidWakeRightBoundary(text: string, endIndex: number, token: string): boolean {
+  if (endIndex >= text.length) return true;
+  const next = text[endIndex]!;
+  if (WAKE_WORD_CHAR_RE.test(next)) return false;
+  if (token.startsWith('/') && next === '/') return false;
+  if (token.startsWith('/') && next === '.') {
+    const afterNext = endIndex + 1 < text.length ? text[endIndex + 1]! : '';
+    if (/[A-Za-z0-9]/.test(afterNext)) return false;
+  }
+  return true;
+}
+
+export function matchesWakeCommandText(
+  text: string,
+  cmd: Pick<LarkAvatarWakeCommand, 'enabled' | 'kind' | 'token' | 'matchMode'>
+): boolean {
+  if (!cmd.enabled || cmd.kind !== 'prefix') return false;
+  const trimmed = text.trim();
+  const token = cmd.token.trim();
+  if (!trimmed || !token) return false;
+  const mode = resolveWakeCommandMatchMode(cmd);
+  if (mode === 'prefix') {
+    if (!trimmed.startsWith(token)) return false;
+    const rest = trimmed.slice(token.length);
+    return !(rest && !/^\s/.test(rest) && /^[A-Za-z0-9_-]/.test(rest));
+  }
+  if (mode === 'suffix') {
+    if (!trimmed.endsWith(token)) return false;
+    return hasValidWakeLeftBoundary(trimmed, trimmed.length - token.length, token);
+  }
+  let fromIndex = 0;
+  while (fromIndex <= trimmed.length - token.length) {
+    const found = trimmed.indexOf(token, fromIndex);
+    if (found < 0) return false;
+    if (
+      hasValidWakeLeftBoundary(trimmed, found, token)
+      && hasValidWakeRightBoundary(trimmed, found + token.length, token)
+    ) {
+      return true;
+    }
+    fromIndex = found + 1;
+  }
+  return false;
+}
+
 export function cloneLarkAvatarWakeCommand(cmd: LarkAvatarWakeCommand): LarkAvatarWakeCommand {
   const reactionEmojis = normalizeWakeReactionEmojisList(cmd.reactionEmojis);
   return {
     id: cmd.id,
     kind: cmd.kind,
     token: cmd.token,
+    ...(cmd.kind === 'prefix' && (cmd.matchMode === 'prefix' || cmd.matchMode === 'suffix' || cmd.matchMode === 'contains')
+      ? { matchMode: cmd.matchMode }
+      : {}),
     ...(cmd.label ? { label: cmd.label } : {}),
     enabled: cmd.enabled !== false,
     ...(reactionEmojis.length > 0 ? { reactionEmojis } : {}),
@@ -355,6 +439,9 @@ export function normalizeWakeCommandForEditor(
     id: cmd.id,
     kind: cmd.kind,
     token: cmd.kind === 'mention' ? '@self' : cmd.token,
+    ...(cmd.kind === 'prefix' && (cmd.matchMode === 'prefix' || cmd.matchMode === 'suffix' || cmd.matchMode === 'contains')
+      ? { matchMode: cmd.matchMode }
+      : {}),
     ...(cmd.label?.trim() ? { label: cmd.label.trim() } : {}),
     enabled: cmd.enabled !== false,
     ...(reactionEmojis.length > 0 ? { reactionEmojis } : {}),
@@ -753,6 +840,14 @@ export function formatWakeCommandEffectiveSummary(
         .map(code => findLarkReactionEmoji(code)?.emoji || code)
         .join(' ') + (normalized.reactionEmojis.length > 3 ? ` +${normalized.reactionEmojis.length - 3}` : '')
     : undefined;
+  const matchModeText = normalized.kind === 'prefix'
+    ? resolveWakeCommandMatchMode(normalized) === 'suffix'
+      ? bi('后缀匹配', 'Suffix', locale)
+      : resolveWakeCommandMatchMode(normalized) === 'contains'
+        ? bi('任意包含', 'Contains', locale)
+        : bi('前缀匹配', 'Prefix', locale)
+    : undefined;
+  const matchModePart = matchModeText ? `${matchModeText} · ` : '';
   const emojiPart = emojiPreview ? `${bi('表情', 'Emoji', locale)} ${emojiPreview} · ` : '';
-  return `${emojiPart}${agentText} · ${modelText} · ${ctxText} · ${routeText} · ${forwardText} · ${replyModeText}`;
+  return `${matchModePart}${emojiPart}${agentText} · ${modelText} · ${ctxText} · ${routeText} · ${forwardText} · ${replyModeText}`;
 }
