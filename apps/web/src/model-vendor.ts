@@ -12,11 +12,13 @@ export type ModelVendorId =
   | 'minimax'
   | 'cohere'
   | 'perplexity'
+  | 'ollama'
   | 'default';
 
-/** 具体模型品牌标识（区分 Gemini vs Gemma、Claude 星芒、GPT/Codex、Llama、Grok 等模型自身视觉标志） */
+/** 具体模型/厂商官方品牌标识（区分 Gemini vs Gemma、Claude vs Anthropic、Kimi vs Moonshot、GLM vs Zhipu、Grok vs xAI 等） */
 export type ModelBrandId =
   | 'claude'
+  | 'anthropic'
   | 'openai'
   | 'gemini'
   | 'gemma'
@@ -24,12 +26,16 @@ export type ModelBrandId =
   | 'qwen'
   | 'llama'
   | 'grok'
+  | 'xai'
   | 'mistral'
   | 'glm'
+  | 'zhipu'
   | 'kimi'
+  | 'moonshot'
   | 'minimax'
   | 'cohere'
   | 'perplexity'
+  | 'ollama'
   | 'default';
 
 interface VendorMatcher {
@@ -64,7 +70,7 @@ const VENDOR_MATCHERS: readonly VendorMatcher[] = [
   {
     vendor: 'qwen',
     modelPattern: /(?:^|[\s._:/-])(?:qwen|qwq|qvq)(?:$|[\s._:/-]|[0-9])/i,
-    providerPattern: /(?:^|[\s._:/-])(?:qwen|qwencode|alibaba|aliyun|dashscope|tongyi)(?:$|[\s._:/-])/i
+    providerPattern: /(?:^|[\s._:/-])(?:qwen|qwencode|alibaba|aliyun|dashscope|tongyi|bailian)(?:$|[\s._:/-])/i
   },
   {
     vendor: 'meta',
@@ -105,6 +111,11 @@ const VENDOR_MATCHERS: readonly VendorMatcher[] = [
     vendor: 'perplexity',
     modelPattern: /(?:^|[\s._:/-])(?:sonar)(?:$|[\s._:/-]|[0-9])/i,
     providerPattern: /(?:^|[\s._:/-])(?:perplexity|pplx)(?:$|[\s._:/-])/i
+  },
+  {
+    vendor: 'ollama',
+    modelPattern: /(?:^|[\s._:/-])(?:ollama)(?:$|[\s._:/-]|[0-9])/i,
+    providerPattern: /(?:^|[\s._:/-])(?:ollama)(?:$|[\s._:/-])/i
   }
 ];
 
@@ -122,11 +133,13 @@ const VENDOR_DISPLAY_NAMES: Record<ModelVendorId, string> = {
   minimax: 'MiniMax',
   cohere: 'Cohere',
   perplexity: 'Perplexity',
+  ollama: 'Ollama',
   default: 'Model'
 };
 
 const BRAND_DISPLAY_NAMES: Record<ModelBrandId, string> = {
   claude: 'Claude',
+  anthropic: 'Anthropic',
   openai: 'OpenAI',
   gemini: 'Gemini',
   gemma: 'Gemma',
@@ -134,12 +147,16 @@ const BRAND_DISPLAY_NAMES: Record<ModelBrandId, string> = {
   qwen: 'Qwen',
   llama: 'Llama',
   grok: 'Grok',
+  xai: 'xAI',
   mistral: 'Mistral',
   glm: 'GLM',
+  zhipu: 'Zhipu',
   kimi: 'Kimi',
+  moonshot: 'Moonshot',
   minimax: 'MiniMax',
   cohere: 'Cohere',
   perplexity: 'Perplexity',
+  ollama: 'Ollama',
   default: 'Model'
 };
 
@@ -157,10 +174,19 @@ const VENDOR_TO_BRAND: Record<ModelVendorId, ModelBrandId> = {
   minimax: 'minimax',
   cohere: 'cohere',
   perplexity: 'perplexity',
+  ollama: 'ollama',
   default: 'default'
 };
 
 const GEMMA_PATTERN = /(?:^|[\s._:/()-])gemma(?:$|[\s._:/()-]|[0-9])/i;
+const CLAUDE_FAMILY_PATTERN = /(?:^|[\s._:/()-])(?:claude|opus|sonnet|haiku|fable|claudecode)(?:$|[\s._:/()-]|[0-9])/i;
+const ANTHROPIC_ONLY_PATTERN = /(?:^|[\s._:/()-])anthropic(?:$|[\s._:/()-])/i;
+const KIMI_PATTERN = /(?:^|[\s._:/-])(?:kimi|kimicli)(?:$|[\s._:/-]|[0-9])/i;
+const MOONSHOT_PATTERN = /(?:^|[\s._:/-])moonshot(?:$|[\s._:/-]|[0-9])/i;
+const GLM_MODEL_PATTERN = /(?:^|[\s._:/-])(?:glm|chatglm|codegeex)(?:$|[\s._:/-]|[0-9])/i;
+const ZHIPU_ONLY_PATTERN = /(?:^|[\s._:/-])(?:zhipu|zhipuai|bigmodel)(?:$|[\s._:/-])/i;
+const GROK_PATTERN = /(?:^|[\s._:/-])(?:grok|grokbuild)(?:$|[\s._:/-]|[0-9])/i;
+const XAI_ONLY_PATTERN = /(?:^|[\s._:/-])(?:xai|x-ai)(?:$|[\s._:/-])/i;
 
 function matchModelSegment(raw: string): Exclude<ModelVendorId, 'default'> | undefined {
   for (const matcher of VENDOR_MATCHERS) {
@@ -178,11 +204,11 @@ function matchProviderSegment(raw: string): Exclude<ModelVendorId, 'default'> | 
 
 /**
  * 解析模型真实厂商：
- * 1. 先拆解 `provider/model-id`（含 `openrouter/anthropic/claude-sonnet-4`、`provider:model` 多级路由），
+ * 1. 先拆解 `provider/model-id`（含 `openrouter/anthropic/claude-sonnet-4`、`provider:model`、`ollama/deepseek-r1:14b` 多级路由），
  *    优先识别末段模型家族（避免把反代/路由名误认成厂商）；
- * 2. 模型本体未命中时，自右向左匹配路径中的厂商段（兼容 `openai/ft-custom`）；
+ * 2. 模型本体未命中时，自右向左匹配路径中的厂商段（兼容 `openai/ft-custom`、`ollama/custom-7b`）；
  * 3. 再尝试展示名 `modelName`（如 `Gemini Neon`、`Claude Opus 4.6`）；
- * 4. 仅当模型 ID 与名称均未命中时，才按可选 `agentHint`（如 `claude` / `codex`）兜底，否则返回 `'default'`。
+ * 4. 仅当模型 ID 与名称均未命中时，才按可选 `agentHint`（如 `claude` / `codex` / `ollama`）兜底，否则返回 `'default'`。
  */
 export function resolveModelVendor(
   modelId?: string,
@@ -239,13 +265,32 @@ export function resolveModelBrand(
   agentHint?: string
 ): ModelBrandId {
   const vendor = resolveModelVendor(modelId, modelName, agentHint);
-  if (vendor === 'google') {
-    if (GEMMA_PATTERN.test(modelId ?? '') || GEMMA_PATTERN.test(modelName ?? '')) {
-      return 'gemma';
-    }
-    return 'gemini';
+  const combined = `${modelId ?? ''} ${modelName ?? ''}`;
+
+  switch (vendor) {
+    case 'google':
+      return GEMMA_PATTERN.test(combined) ? 'gemma' : 'gemini';
+    case 'anthropic':
+      if (CLAUDE_FAMILY_PATTERN.test(combined) || CLAUDE_FAMILY_PATTERN.test(agentHint ?? '')) {
+        return 'claude';
+      }
+      return ANTHROPIC_ONLY_PATTERN.test(combined) ? 'anthropic' : 'claude';
+    case 'moonshot':
+      if (KIMI_PATTERN.test(combined) || KIMI_PATTERN.test(agentHint ?? '')) {
+        return 'kimi';
+      }
+      return MOONSHOT_PATTERN.test(combined) ? 'moonshot' : 'kimi';
+    case 'zhipu':
+      if (GLM_MODEL_PATTERN.test(combined)) return 'glm';
+      return ZHIPU_ONLY_PATTERN.test(combined) ? 'zhipu' : 'glm';
+    case 'xai':
+      if (GROK_PATTERN.test(combined) || GROK_PATTERN.test(agentHint ?? '')) {
+        return 'grok';
+      }
+      return XAI_ONLY_PATTERN.test(combined) ? 'xai' : 'grok';
+    default:
+      return VENDOR_TO_BRAND[vendor];
   }
-  return VENDOR_TO_BRAND[vendor];
 }
 
 export function modelVendorDisplayName(vendor: ModelVendorId): string {

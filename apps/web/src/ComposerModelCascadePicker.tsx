@@ -603,7 +603,7 @@ export function ComposerModelCascadePicker({
       >
         {!hideMobileHeader && (
           <div className="flex shrink-0 items-center gap-2 border-b border-zinc-200/70 px-4 py-2.5">
-            <ModelVendorLogo modelId={activeModelId} modelName={activeModel?.name} agentHint={activeAgentId} size={16} className="text-zinc-700"/>
+            <ModelVendorLogo modelId={activeModelId} modelName={activeModel?.name} agentHint={activeAgentId} size={16}/>
             <span className="min-w-0 flex-1 truncate text-title font-semibold text-zinc-900">
               {hasAgentLevel ? L('选择 Agent 与模型', 'Select Agent & Model') : hasReasoningLevel ? L('模型与思考深度', 'Model & Reasoning') : L('选择模型', 'Select Model')}
             </span>
