@@ -5,7 +5,7 @@ import { homedir, tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { promisify } from 'node:util';
 import { createAcpRuntime, createAgentRegistry, createRuntimeStore, type AcpRuntime, type AcpRuntimeEnsureInput, type AcpRuntimeHandle, type AcpRuntimeStatus } from 'acpx/runtime';
-import { formatModelDisplayId, isCursorDesktopIdeCommand, isDesktopIdeLauncherCommand, type AgentConfig, type ExecutionEngineId } from '@agent-dock/agent-dock-shared';
+import { formatModelDisplayId, isCursorDesktopIdeCommand, isDesktopIdeLauncherCommand, redactAsyncNoticeText, type AgentConfig, type ExecutionEngineId } from '@agent-dock/agent-dock-shared';
 import { buildAcpxSessionOptions, computeAgentExternalConfigFingerprint, isModelUnavailableError, parseUnadvertisedModelFallback, resolveAcpxAgentArgv, resolveModelAgainstAvailable } from '@agent-dock/agent-dock-acp-client';
 import { antigravitySpawnEnv } from './antigravity-usage.js';
 
@@ -22,7 +22,16 @@ export const ACP_MODEL_BREAKER_COOLDOWN_MS = 120_000;
 const ACP_PROBE_SHUTDOWN_TIMEOUT_MS = 5_000;
 
 export interface AgentModel { id: string; name: string; displayId?: string }
-export interface AgentModelsResult { models: AgentModel[]; defaultModel?: string; reasoningEfforts: AgentModel[]; defaultReasoningEffort?: string; source?: 'acp' | 'cli' | 'agent'; warning?: string }
+export interface AgentModelsResult {
+  models: AgentModel[];
+  defaultModel?: string;
+  reasoningEfforts: AgentModel[];
+  defaultReasoningEffort?: string;
+  source?: 'acp' | 'cli' | 'agent';
+  warning?: string;
+  /** 探测失败时的简短、已脱敏底层错误摘要，便于前端展开排障定位配置或网关问题。 */
+  warningDetail?: string;
+}
 export interface CliModelsDiscoveryResult {
   models: AgentModel[];
   defaultModel?: string;
@@ -37,11 +46,191 @@ export class AgentModelProbeTimeoutError extends Error {
   }
 }
 
+const ANSI_PROBE_ESCAPE_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const PROBE_DETAIL_MAX_CHARS = 320;
+const PROBE_DETAIL_MAX_LINES = 3;
+const GENERIC_ERROR_SUMMARY_RE = /^(?:internal error|unknown error|request failed|error|acp error|acp_session_init_failed|session\/new failed|failed to initialize)$/i;
+const SENSITIVE_ENV_KEY_RE = /(?:key|token|secret|password|passwd|auth|cookie|credential|bearer)/i;
+const INFORMATIVE_ERROR_LINE_RE = /(?:error|failed|missing field|invalid|parse|schema|catalog|config|unauthorized|forbidden|denied|not found|timed?\s*out|enoent|eacces|econn|cannot|unknown|rejected|unsupported|exit=\d+|\b40[134]\b|\b50[0234]\b)/i;
+const STACK_OR_NOISE_LINE_RE = /^(?:at\s+.+\(.+\)|at\s+\S+:\d+:\d+|stack backtrace:|note:\s*run with\s+`?RUST_BACKTRACE=1`?|[-=─━]{4,})$/i;
+
+function stringifyErrorFragment(value: unknown): string | undefined {
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed || undefined;
+  }
+  if (Buffer.isBuffer(value)) {
+    const trimmed = value.toString('utf8').trim();
+    return trimmed || undefined;
+  }
+  return undefined;
+}
+
+function collectProbeErrorCandidates(error: unknown): { specific: string[]; fallback: string[] } {
+  const specific: string[] = [];
+  const fallback: string[] = [];
+  const seen = new Set<string>();
+  const pushUnique = (bucket: string[], raw: unknown) => {
+    const text = stringifyErrorFragment(raw);
+    if (!text || seen.has(text)) return;
+    seen.add(text);
+    bucket.push(text);
+  };
+  const pushDataObject = (value: unknown) => {
+    const direct = stringifyErrorFragment(value);
+    if (direct) {
+      pushUnique(specific, direct);
+      return;
+    }
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return;
+    const rec = value as Record<string, unknown>;
+    const before = specific.length;
+    for (const key of ['details', 'detail', 'error', 'message', 'reason', 'stderrSummary', 'stderr']) {
+      const val = rec[key];
+      if (typeof val === 'string' || Buffer.isBuffer(val)) {
+        pushUnique(specific, val);
+      } else if (val && typeof val === 'object' && !Array.isArray(val)) {
+        const nested = val as Record<string, unknown>;
+        for (const nestedKey of ['details', 'message', 'error', 'reason']) {
+          pushUnique(specific, nested[nestedKey]);
+        }
+      }
+    }
+    if (specific.length === before) {
+      try {
+        const serialized = JSON.stringify(rec);
+        if (serialized && serialized !== '{}' && serialized.length <= 600) {
+          pushUnique(specific, serialized);
+        }
+      } catch { /* ignore unserializable objects */ }
+    }
+  };
+
+  for (let current: unknown = error, depth = 0; current && depth < 6; depth += 1) {
+    if (typeof current === 'string') {
+      pushUnique(fallback, current);
+      break;
+    }
+    if (typeof current === 'object' && current !== null) {
+      const rec = current as {
+        message?: unknown;
+        data?: unknown;
+        stderrSummary?: unknown;
+        stderr?: unknown;
+        acp?: { code?: unknown; message?: unknown; data?: unknown };
+        cause?: unknown;
+      };
+      pushUnique(specific, rec.stderrSummary);
+      pushDataObject(rec.acp?.data);
+      pushDataObject(rec.data);
+      pushUnique(specific, rec.stderr);
+      const acpMsg = stringifyErrorFragment(rec.acp?.message);
+      if (acpMsg) {
+        pushUnique(GENERIC_ERROR_SUMMARY_RE.test(acpMsg) ? fallback : specific, acpMsg);
+      }
+      const msg = stringifyErrorFragment(current instanceof Error ? current.message : rec.message);
+      if (msg) {
+        pushUnique(GENERIC_ERROR_SUMMARY_RE.test(msg) ? fallback : specific, msg);
+      }
+      current = current instanceof Error ? current.cause : rec.cause;
+      continue;
+    }
+    break;
+  }
+
+  return { specific, fallback };
+}
+
+/**
+ * 清洗、脱敏并截断底层 ACP / CLI 错误文本：
+ * - 去除 ANSI 转义符、回车覆盖与无意义的堆栈/backtrace 噪声；
+ * - 脱敏 Bearer Token、API Key、JWT、Cookie、URL 认证/查询凭据及 Agent 敏感环境变量值；
+ * - 提炼最关键的 1~3 行错误摘要并限制最大长度，便于前端直接展示排障。
+ */
+export function sanitizeAgentModelProbeErrorDetail(raw: string, agentEnv?: Record<string, string>): string | undefined {
+  if (!raw) return undefined;
+  let cleaned = raw
+    .replace(ANSI_PROBE_ESCAPE_RE, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '');
+
+  // 先替换当前 Agent 环境中已知的敏感凭据明文（含 URL 编码形式）。
+  if (agentEnv) {
+    for (const [envKey, envVal] of Object.entries(agentEnv)) {
+      if (!SENSITIVE_ENV_KEY_RE.test(envKey)) continue;
+      const trimmedVal = envVal?.trim();
+      if (!trimmedVal || trimmedVal.length < 6) continue;
+      cleaned = cleaned.split(trimmedVal).join('[REDACTED]');
+      try {
+        const encoded = encodeURIComponent(trimmedVal);
+        if (encoded && encoded !== trimmedVal) {
+          cleaned = cleaned.split(encoded).join('[REDACTED]');
+        }
+      } catch { /* ignore encode errors */ }
+    }
+  }
+
+  // 通用凭据与令牌脱敏（复用全局 redactAsyncNoticeText + 补充 Header / JWT / URL / JSON/TOML 凭据模式）。
+  cleaned = redactAsyncNoticeText(cleaned)
+    .replace(/(\b(?:x-api-key|x-auth-token|anthropic-api-key|openai-api-key|cookie|set-cookie)\s*[:=]\s*['"]?)(?!\[REDACTED\])([^\s'",}\])）;；。\n]+)/gi, '$1[REDACTED]')
+    .replace(/(["']?(?:api_?key|secret|token|password|passwd|private_?key|client_?secret|access_?token|refresh_?token|auth_?token|bearer_?token|session_?token)["']?\s*[:=]\s*["']?)(?!\[REDACTED\])([^\s'",}\])）;；。\n]{4,})/gi, '$1[REDACTED]')
+    .replace(/(https?:\/\/)([^:@/\s]+):([^@/\s]+)@/gi, '$1[REDACTED]@')
+    .replace(/([?&](?:api_?key|token|access_token|auth|secret|key|t)=)([^&\s"'<>]+)/gi, '$1[REDACTED]')
+    .replace(/\b(?:sk-(?:ant|proj|or)-[A-Za-z0-9_-]{8,}|rk-[A-Za-z0-9_-]{12,}|pk_(?:live|test)_[A-Za-z0-9_-]{12,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b/g, '[REDACTED]');
+
+  const rawLines = cleaned
+    .split('\n')
+    .map(line => line.replace(/[ \t]+/g, ' ').trim())
+    .filter(line => line.length > 0 && !STACK_OR_NOISE_LINE_RE.test(line));
+
+  if (rawLines.length === 0) return undefined;
+
+  const deduped: string[] = [];
+  const seenLines = new Set<string>();
+  for (const line of rawLines) {
+    const normalized = line.toLowerCase();
+    if (seenLines.has(normalized)) continue;
+    if (deduped.some(existing => {
+      const existingLower = existing.toLowerCase();
+      return existingLower.includes(normalized) || normalized.includes(existingLower);
+    })) {
+      continue;
+    }
+    seenLines.add(normalized);
+    deduped.push(line);
+  }
+
+  const informative = deduped.filter(line => INFORMATIVE_ERROR_LINE_RE.test(line));
+  const selected = (informative.length > 0 ? informative : deduped).slice(0, PROBE_DETAIL_MAX_LINES);
+  let summary = selected.join('\n').trim();
+  if (!summary) return undefined;
+  if (summary.length > PROBE_DETAIL_MAX_CHARS) {
+    summary = `${summary.slice(0, PROBE_DETAIL_MAX_CHARS - 1).trimEnd()}…`;
+  }
+  return summary;
+}
+
+export function extractAgentModelProbeErrorDetail(error: unknown, agentEnv?: Record<string, string>): string | undefined {
+  if (!error) return undefined;
+  if (error instanceof AgentModelProbeTimeoutError) {
+    return sanitizeAgentModelProbeErrorDetail(error.message, agentEnv);
+  }
+  const { specific, fallback } = collectProbeErrorCandidates(error);
+  const ordered = specific.length > 0 ? specific : fallback;
+  if (ordered.length === 0) return undefined;
+  return sanitizeAgentModelProbeErrorDetail(ordered.join('\n'), agentEnv);
+}
+
 export function agentModelProbeWarning(error: unknown): string {
   if (error instanceof AgentModelProbeTimeoutError) return 'Agent 配置读取超时，暂时使用备用信息，可重新读取。';
   if (isModelUnavailableError(error)) return '当前默认模型不被网关或 Agent 支持，未能读取可用模型列表，请清空或更换默认模型后重试。';
-  const detail = error && typeof error === 'object' && 'data' in error ? (error as { data: unknown }).data : undefined;
-  if (typeof detail === 'string' && detail.includes('failed to load configuration')) {
+  const { specific, fallback } = collectProbeErrorCandidates(error);
+  const combined = [...specific, ...fallback].join('\n').toLowerCase();
+  if (
+    combined.includes('failed to load configuration')
+    || combined.includes('failed to parse model_catalog_json')
+  ) {
     return 'Agent 配置加载失败，请检查配置格式与 CLI 版本是否兼容后重新读取。';
   }
   return '未能通过 ACP 读取 Agent 配置，暂时使用备用信息，可重新读取。';
@@ -918,8 +1107,8 @@ interface LastGoodAgentModelsEntry {
 const cache = new Map<string, CachedAgentModelsEntry>();
 /** 最近一次成功 ACP 探测结果的备份，熔断或短暂超时时优先返回可用模型目录。 */
 const lastGoodCache = new Map<string, LastGoodAgentModelsEntry>();
-/** 按 agent.id 记录连续超时次数与熔断截止时间戳。 */
-const probeBreakers = new Map<string, { consecutiveTimeouts: number; openUntil: number }>();
+/** 按 agent.id 记录连续超时次数、熔断截止时间戳与最近一次错误摘要。 */
+const probeBreakers = new Map<string, { consecutiveTimeouts: number; openUntil: number; lastErrorDetail?: string }>();
 // 同一个 (agent, model) 的并发探测合流（single-flight），避免连切模型或并发打开页面时
 // 同时拉起多个重复的 oneshot CLI 子进程抢 CPU。
 const inFlight = new Map<string, Promise<AgentModelsResult>>();
@@ -1130,6 +1319,7 @@ export async function discoverAgentModels(
   const pending = (async (): Promise<AgentModelsResult> => {
     let value: AgentModelsResult | undefined;
     let warning: string | undefined;
+    let warningDetail: string | undefined;
     let acpProbeFailed = false;
     let acpProbeRejectedModel = false;
     const goodEntry = lastGoodCache.get(cacheKey);
@@ -1142,6 +1332,7 @@ export async function discoverAgentModels(
       if (!forceRefresh && breaker && breaker.openUntil > now()) {
         acpProbeFailed = true;
         warning = 'Agent 配置探测连续超时，已暂缓自动探测并优先使用缓存/备用信息，稍后可手动重新读取。';
+        warningDetail = breaker.lastErrorDetail;
         if (usableGood) value = { ...usableGood };
       } else {
         try {
@@ -1156,13 +1347,14 @@ export async function discoverAgentModels(
           acpProbeFailed = true;
           acpProbeRejectedModel = isModelUnavailableError(error);
           warning = agentModelProbeWarning(error);
+          warningDetail = extractAgentModelProbeErrorDetail(error, agent.env);
           if (error instanceof AgentModelProbeTimeoutError) {
             const prev = probeBreakers.get(agent.id);
             const consecutiveTimeouts = (prev?.consecutiveTimeouts ?? 0) + 1;
             const openUntil = consecutiveTimeouts >= ACP_MODEL_BREAKER_THRESHOLD
               ? now() + ACP_MODEL_BREAKER_COOLDOWN_MS
               : 0;
-            probeBreakers.set(agent.id, { consecutiveTimeouts, openUntil });
+            probeBreakers.set(agent.id, { consecutiveTimeouts, openUntil, lastErrorDetail: warningDetail });
           }
           if (usableGood) value = { ...usableGood };
         }
@@ -1222,7 +1414,7 @@ export async function discoverAgentModels(
       lastGoodCache.set(cacheKey, { agentId: agent.id, runtimeConfigKey, value, externalFingerprint, discoveredModelIds });
       syncBaseCatalogCache(agent, engine, value, expiresAt, externalFingerprint, cacheKey, discoveredModelIds);
     }
-    if (warning) value = { ...value, warning };
+    if (warning) value = { ...value, warning, ...(warningDetail ? { warningDetail } : {}) };
     cache.set(cacheKey, { agentId: agent.id, runtimeConfigKey, expiresAt, value, externalFingerprint, discoveredModelIds });
     return value;
   })();

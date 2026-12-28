@@ -487,7 +487,7 @@ export type UsageQuotaParams = {
   source?: 'auto' | UsageSourceKind;
   refresh?: boolean;
 };
-export type AgentModelsResult = { models: AgentModel[]; defaultModel?: string; reasoningEfforts: AgentModel[]; defaultReasoningEffort?: string; source?: 'acp' | 'cli' | 'agent'; warning?: string };
+export type AgentModelsResult = { models: AgentModel[]; defaultModel?: string; reasoningEfforts: AgentModel[]; defaultReasoningEffort?: string; source?: 'acp' | 'cli' | 'agent'; warning?: string; warningDetail?: string };
 export type SkillReference = { name: string; description: string; path: string; source: 'workspace' | 'user' };
 export type LarkAllowedUser = { openId: string; name: string };
 export type LarkAllowlistCandidate = { openId: string; name: string; chatNames: string[] };

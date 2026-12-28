@@ -15,6 +15,7 @@ import { AgentIcon } from './AgentIcon';
 import { HoverTooltip } from './HoverTooltip';
 import { useBi } from './i18n';
 import { Spinner } from './Loaders';
+import { ModelProbeWarningBanner } from './ModelProbeWarningBanner';
 import { ModelVendorLogo } from './ModelVendorLogo';
 import type { ModelReadiness } from './composer-utils';
 
@@ -36,6 +37,8 @@ export interface ComposerModelCascadePickerProps {
   allowCustomModel: boolean;
   effectiveEngine: ExecutionEngineId;
   modelReadiness: ModelReadiness;
+  modelWarning?: string;
+  modelWarningDetail?: string;
   onModelChange(modelId: string): void;
   onSaveExtraModel?(modelId: string): Promise<void> | void;
   savingExtraModel?: boolean;
@@ -139,6 +142,8 @@ export function ComposerModelCascadePicker({
   allowCustomModel,
   effectiveEngine,
   modelReadiness,
+  modelWarning,
+  modelWarningDetail,
   onModelChange,
   onSaveExtraModel,
   savingExtraModel = false,
@@ -212,6 +217,7 @@ export function ComposerModelCascadePicker({
   const activeModelDisplayId = activeModelId ? formatModelDisplayId(activeModelId) : undefined;
   const activeCustomModel = Boolean(activeModelId && !models.some(item => item.id === activeModelId));
   const activeModelAwaitingCatalog = Boolean(activeCustomModel && refreshingModels && models.length === 0);
+  const hasModelWarning = Boolean(modelWarning?.trim() || modelWarningDetail?.trim());
 
   const applyCustomAndSave = (id: string) => {
     onModelChange(id);
@@ -416,19 +422,23 @@ export function ComposerModelCascadePicker({
       )}
 
       {!visibleModels.length && !canApplyCustomModel && !activeCustomModel && (
-        <div className={`mx-1 my-1 rounded-xl px-3 py-5 text-center text-caption ${modelReadiness.kind === 'blocked' ? 'bg-red-50 text-danger' : 'text-zinc-500'}`}>
-          {trimmedQuery
-            ? L('没有匹配的模型', 'No matching models')
-            : refreshingModels && effectiveEngine !== 'herder'
-              ? L('正在读取模型列表…', 'Loading available models…')
-              : effectiveEngine === 'herder'
-                ? L('Herdr 模式下可直接输入任意模型 ID，或在 Agent 设置中补充常用模型', 'Herdr supports entering any model ID above or adding Extra Models in Agent Settings')
-                : modelReadiness.kind === 'ready'
-                  ? (allowCustomModel
-                      ? L('可在上方直接输入模型 ID，或在 Agent 设置中添加常用模型', 'Enter any model ID above or add Extra Models in Settings')
-                      : L('当前 Agent 暂无可切换模型', 'No switchable models from Agent'))
-                  : modelReadiness.reason}
-        </div>
+        (!hasModelWarning || Boolean(trimmedQuery) || (refreshingModels && effectiveEngine !== 'herder') || allowCustomModel) && (
+          <div className={`mx-1 my-1 rounded-xl px-3 py-5 text-center text-caption ${modelReadiness.kind === 'blocked' ? 'bg-red-50 text-danger' : 'text-zinc-500'}`}>
+            {trimmedQuery
+              ? L('没有匹配的模型', 'No matching models')
+              : refreshingModels && effectiveEngine !== 'herder'
+                ? L('正在读取模型列表…', 'Loading available models…')
+                : hasModelWarning
+                  ? L('仍可在上方输入自定义模型 ID', 'You can still enter a custom model ID above')
+                  : effectiveEngine === 'herder'
+                    ? L('Herdr 模式下可直接输入任意模型 ID，或在 Agent 设置中补充常用模型', 'Herdr supports entering any model ID above or adding Extra Models in Agent Settings')
+                    : modelReadiness.kind === 'ready'
+                      ? (allowCustomModel
+                          ? L('可在上方直接输入模型 ID，或在 Agent 设置中添加常用模型', 'Enter any model ID above or add Extra Models in Settings')
+                          : L('当前 Agent 暂无可切换模型', 'No switchable models from Agent'))
+                      : modelReadiness.reason}
+          </div>
+        )
       )}
     </div>
   );
@@ -601,6 +611,9 @@ export function ComposerModelCascadePicker({
             >
               <ModelVendorLogo modelId={activeModelId} modelName={activeModel?.name} agentHint={activeAgentId} size={13}/>
               <span className="max-w-[116px] truncate">{activeModel?.name || activeModelDisplayId || L('模型', 'Model')}</span>
+              {hasModelWarning && (
+                <span aria-hidden="true" data-testid="composer-cascade-step-model-warning-dot" className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"/>
+              )}
             </button>
             {hasReasoningLevel && (
               <>
@@ -626,6 +639,14 @@ export function ComposerModelCascadePicker({
         {mobileStep === 'model' && (
           <div className="flex min-h-0 flex-1 flex-col">
             {modelSearchBox}
+            <ModelProbeWarningBanner
+              warning={modelWarning}
+              warningDetail={modelWarningDetail}
+              usingCachedModels={models.length > 0}
+              refreshing={refreshingModels}
+              onRetry={onRefreshModels}
+              mobileSheet={true}
+            />
             {renderModelList(true)}
           </div>
         )}
@@ -651,6 +672,14 @@ export function ComposerModelCascadePicker({
       {hasAgentLevel && renderAgentList(false)}
       <div data-testid="composer-cascade-model-pane" className="flex min-w-0 flex-1 flex-col">
         {modelSearchBox}
+        <ModelProbeWarningBanner
+          warning={modelWarning}
+          warningDetail={modelWarningDetail}
+          usingCachedModels={models.length > 0}
+          refreshing={refreshingModels}
+          onRetry={onRefreshModels}
+          mobileSheet={false}
+        />
         {renderModelList(false)}
       </div>
       {hasReasoningLevel && renderReasoningList(false)}

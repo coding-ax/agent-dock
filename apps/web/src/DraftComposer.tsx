@@ -28,7 +28,7 @@ import type { ComposerEditorHandle } from './ComposerEditor';
 import { useComposerSendShortcut } from './composer-prefs';
 import { isMac } from './useShortcuts';
 import { buildPrompt, getModelReadiness, referenceFromUpload, uploadSessionFile, type ComposerReference } from './composer-utils';
-import { AGENT_MODELS_STALE_TIME_MS, agentModelsQueryKey, clearCachedAgentModels, loadAgentModels, readCachedAgentModels, readInitialAgentModelsEntry, readMemoryAgentModels, writeCachedAgentModels } from './model-cache';
+import { AGENT_MODELS_STALE_TIME_MS, agentModelsQueryKey, clearCachedAgentModels, extractClientModelProbeError, loadAgentModels, readCachedAgentModels, readInitialAgentModelsEntry, readMemoryAgentModels, writeCachedAgentModels } from './model-cache';
 import {
   buildWorkspaceOptions,
   DRAFT_COMPOSER_PREFS_STORAGE_KEY,
@@ -538,6 +538,20 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
     onError: err => setError(err instanceof Error ? err.message : String(err))
   });
 
+  const modelWarning = models.data?.warning ?? (
+    models.isError
+      ? L('Agent 配置请求失败，暂时未能读取最新模型列表。', 'Failed to fetch Agent models from server.')
+      : refreshModels.isError
+        ? L('模型列表刷新失败，请检查服务或 Agent 配置后重试。', 'Failed to refresh Agent models.')
+        : undefined
+  );
+  const modelWarningDetail = models.data?.warningDetail ?? (
+    models.isError
+      ? extractClientModelProbeError(models.error)
+      : refreshModels.isError
+        ? extractClientModelProbeError(refreshModels.error)
+        : undefined
+  );
   const knownDraftModel = Boolean((effectiveModel || selectedAgent?.model)?.trim());
   const modelReadiness = getModelReadiness({
     loaded: models.data !== undefined || knownDraftModel,
@@ -982,6 +996,8 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
       reasoningEfforts={models.data?.reasoningEfforts ?? []}
       currentModel={effectiveModel || models.data?.defaultModel || selectedAgent?.model}
       currentReasoningEffort={effectiveReasoningEffort || models.data?.defaultReasoningEffort}
+      modelWarning={modelWarning}
+      modelWarningDetail={modelWarningDetail}
       context={{}}
       advertisedCommands={[]}
       modelReadiness={modelReadiness}

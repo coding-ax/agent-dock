@@ -9,6 +9,7 @@ export const REFACTORED_TSX_FILES: readonly string[] = [
   'mobile/SheetHost.tsx',
   'Composer.tsx',
   'ComposerModelCascadePicker.tsx',
+  'ModelProbeWarningBanner.tsx',
   'ModelVendorLogo.tsx',
   'board/BoardCard.tsx',
   'LarkRegistrationDialog.tsx',
