@@ -1,4 +1,10 @@
-import { useEffect, useMemo, useState } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useState,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent
+} from 'react';
 import {
   Bot,
   BrainCircuit,
@@ -12,6 +18,15 @@ import {
 import { formatModelDisplayId, type ExecutionEngineId } from '@agent-dock/agent-dock-shared';
 import type { Agent, AgentModel } from './api';
 import { AgentIcon } from './AgentIcon';
+import {
+  CASCADE_AGENT_DEFAULT_WIDTH,
+  CASCADE_AGENT_MAX_WIDTH,
+  CASCADE_AGENT_MIN_WIDTH,
+  CASCADE_REASONING_DEFAULT_WIDTH,
+  CASCADE_REASONING_MAX_WIDTH,
+  CASCADE_REASONING_MIN_WIDTH,
+  type CascadeResizeHandleKind
+} from './composer-cascade-resize';
 import { HoverTooltip } from './HoverTooltip';
 import { useBi } from './i18n';
 import { Spinner } from './Loaders';
@@ -58,6 +73,22 @@ export interface ComposerModelCascadePickerProps {
   hideMobileHeader?: boolean;
   /** 初始高亮步（移动端步进或旧入口兼容） */
   initialStep?: 'agent' | 'model' | 'reasoning';
+  /** 桌面端 Agent 列当前宽度（px），默认 224px */
+  agentColumnWidth?: number;
+  /** 桌面端思考深度列当前宽度（px），默认 188px */
+  reasoningColumnWidth?: number;
+  /** 桌面端内部列分隔条的合法宽度区间，用于无障碍属性 */
+  columnBounds?: {
+    agentMin: number;
+    agentMax: number;
+    reasoningMin: number;
+    reasoningMax: number;
+  };
+  /** 当前正在拖拽的手柄标识 */
+  draggingHandle?: CascadeResizeHandleKind | null;
+  onResizeHandlePointerDown?(handle: CascadeResizeHandleKind, event: ReactPointerEvent<HTMLDivElement>): void;
+  onResizeHandleDoubleClick?(handle: CascadeResizeHandleKind): void;
+  onResizeHandleKeyDown?(handle: CascadeResizeHandleKind, event: ReactKeyboardEvent<HTMLDivElement>): void;
 }
 
 type MobileStep = 'agent' | 'model' | 'reasoning';
@@ -159,7 +190,14 @@ export function ComposerModelCascadePicker({
   autoFocusSearch,
   mobileSheet = false,
   hideMobileHeader = false,
-  initialStep
+  initialStep,
+  agentColumnWidth = CASCADE_AGENT_DEFAULT_WIDTH,
+  reasoningColumnWidth = CASCADE_REASONING_DEFAULT_WIDTH,
+  columnBounds,
+  draggingHandle = null,
+  onResizeHandlePointerDown,
+  onResizeHandleDoubleClick,
+  onResizeHandleKeyDown
 }: ComposerModelCascadePickerProps) {
   const L = useBi();
   const { hasAgentLevel, hasReasoningLevel, levelCount } = resolveCascadePickerLayout({
@@ -242,7 +280,7 @@ export function ComposerModelCascadePicker({
   };
 
   const modelSearchBox = (
-    <div className={`flex shrink-0 items-center gap-1.5 border-b border-zinc-200/70 ${mobileSheet ? 'px-3.5 py-2.5' : 'px-2.5 py-2'}`}>
+    <div className={`flex shrink-0 items-center gap-1.5 border-b border-zinc-200/70 ${mobileSheet ? 'px-3.5 py-2.5' : `h-11 pl-2.5 ${hasReasoningLevel ? 'pr-2.5' : 'pr-3.5'}`}`}>
       <Search size={mobileSheet ? 15 : 13} className="shrink-0 text-zinc-400"/>
       <input
         autoFocus={autoFocusSearch}
@@ -296,7 +334,7 @@ export function ComposerModelCascadePicker({
   );
 
   const renderModelList = (isMobile: boolean) => (
-    <div className={`overflow-y-auto overscroll-contain ${isMobile ? 'min-h-0 flex-1 space-y-0.5 p-2.5' : 'max-h-[284px] space-y-0.5 p-1.5'}`}>
+    <div className={`min-h-0 space-y-0.5 overflow-y-auto overscroll-contain ${isMobile ? 'flex-1 p-2.5' : 'flex-auto p-1.5'}`}>
       {canApplyCustomModel && (
         <div className="mb-1 flex flex-wrap items-center gap-1.5 rounded-xl border border-zinc-200 bg-zinc-50 p-1.5">
           <button
@@ -398,7 +436,7 @@ export function ComposerModelCascadePicker({
               size={isMobile ? 17 : 15}
             />
             <span className="min-w-0 flex-1">
-              <span className={`block truncate ${isSelected ? 'font-medium text-zinc-900' : ''}`}>{model.name}</span>
+              <span className={`block truncate ${isSelected ? 'font-medium text-zinc-900' : ''}`} title={model.name}>{model.name}</span>
               {showIdMeta && !isPendingRow && (
                 <span className="block truncate font-mono text-micro text-zinc-400" title={dispId}>{dispId}</span>
               )}
@@ -446,24 +484,26 @@ export function ComposerModelCascadePicker({
   const renderReasoningList = (isMobile: boolean) => (
     <div
       data-testid="composer-cascade-reasoning-pane"
-      className={isMobile ? 'min-h-0 flex-1 overflow-y-auto overscroll-contain p-2.5 space-y-1' : 'flex w-[164px] shrink-0 flex-col bg-zinc-50/40'}
+      style={isMobile ? undefined : { width: `${reasoningColumnWidth}px` }}
+      className={isMobile ? 'min-h-0 flex-1 overflow-y-auto overscroll-contain p-2.5 space-y-1' : 'flex min-h-0 shrink-0 flex-col bg-zinc-50/40'}
     >
       {!isMobile && (
-        <div className="flex shrink-0 items-center gap-1.5 border-b border-zinc-200/70 px-3 py-2.5">
+        <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-zinc-200/70 pl-3 pr-4">
           <BrainCircuit size={13} className="shrink-0 text-zinc-400"/>
           <span className="truncate text-caption font-medium text-zinc-600">{L('深度', 'Effort')}</span>
         </div>
       )}
-      <div className={isMobile ? 'space-y-1' : 'max-h-[284px] flex-1 space-y-0.5 overflow-y-auto overscroll-contain p-1.5'}>
+      <div className={isMobile ? 'space-y-1' : 'min-h-0 flex-auto space-y-0.5 overflow-y-auto overscroll-contain p-1.5'}>
         {!isMobile && focusedModel && (
           <div className="mb-1 flex items-center gap-1.5 rounded-lg bg-zinc-100/70 px-2 py-1 text-micro text-zinc-500">
             <ModelVendorLogo modelId={focusedModel.id} modelName={focusedModel.name} agentHint={activeAgentId} size={13}/>
-            <span className="truncate">{focusedModel.name}</span>
+            <span className="min-w-0 flex-1 truncate" title={focusedModel.name}>{focusedModel.name}</span>
           </div>
         )}
         {reasoningEfforts.map(effort => {
           const isSelected = effort.id === activeReasoningId && (!focusedModelId || focusedModelId === activeModelId);
           const isPendingRow = switchingReasoningEffort && effort.id === pendingReasoningEffort;
+          const effortLabel = effort.name || effort.id;
           return (
             <button
               key={effort.id}
@@ -478,7 +518,7 @@ export function ComposerModelCascadePicker({
               }`}
             >
               <ReasoningEffortBars effortId={effort.id} active={isSelected}/>
-              <span className="min-w-0 flex-1 truncate">{effort.name || effort.id}</span>
+              <span className="min-w-0 flex-1 truncate" title={effortLabel}>{effortLabel}</span>
               {isPendingRow ? (
                 <Spinner size={12} label={L('切换中', 'Switching')} className="shrink-0 text-info"/>
               ) : isSelected ? (
@@ -500,15 +540,16 @@ export function ComposerModelCascadePicker({
   const renderAgentList = (isMobile: boolean) => (
     <div
       data-testid="composer-cascade-agent-pane"
-      className={isMobile ? 'min-h-0 flex-1 overflow-y-auto overscroll-contain p-2.5 space-y-1' : 'flex w-[160px] shrink-0 flex-col bg-zinc-50/40'}
+      style={isMobile ? undefined : { width: `${agentColumnWidth}px` }}
+      className={isMobile ? 'min-h-0 flex-1 overflow-y-auto overscroll-contain p-2.5 space-y-1' : 'flex min-h-0 shrink-0 flex-col bg-zinc-50/40'}
     >
       {!isMobile && (
-        <div className="flex shrink-0 items-center gap-1.5 border-b border-zinc-200/70 px-3 py-2.5">
+        <div className="flex h-11 shrink-0 items-center gap-1.5 border-b border-zinc-200/70 px-3">
           <Bot size={13} className="shrink-0 text-zinc-400"/>
           <span className="truncate text-caption font-medium text-zinc-600">Agent</span>
         </div>
       )}
-      <div className={isMobile ? 'space-y-1' : 'max-h-[284px] flex-1 space-y-0.5 overflow-y-auto overscroll-contain p-1.5'}>
+      <div className={isMobile ? 'space-y-1' : 'min-h-0 flex-auto space-y-0.5 overflow-y-auto overscroll-contain p-1.5'}>
         {agents.map(agent => {
           const isSelected = agent.id === activeAgentId;
           const isPendingRow = switchingAgent && agent.id === pendingAgentId;
@@ -529,7 +570,7 @@ export function ComposerModelCascadePicker({
               }`}
             >
               <AgentIcon agentId={agent.id} agentName={agent.name} size={isMobile ? 18 : 15}/>
-              <span className="min-w-0 flex-1 truncate">{agent.name}</span>
+              <span className="min-w-0 flex-1 truncate" title={agent.name}>{agent.name}</span>
               {isPendingRow ? (
                 <Spinner size={12} label={L('切换中', 'Switching')} className="shrink-0 text-info"/>
               ) : isSelected ? (
@@ -595,7 +636,7 @@ export function ComposerModelCascadePicker({
                   }`}
                 >
                   <AgentIcon agentId={activeAgentId} agentName={activeAgent?.name} size={13}/>
-                  <span className="max-w-[92px] truncate">{activeAgent?.name || 'Agent'}</span>
+                  <span className="max-w-[132px] truncate">{activeAgent?.name || 'Agent'}</span>
                 </button>
                 <ChevronRight size={12} className="shrink-0 text-zinc-300"/>
               </>
@@ -610,7 +651,7 @@ export function ComposerModelCascadePicker({
               }`}
             >
               <ModelVendorLogo modelId={activeModelId} modelName={activeModel?.name} agentHint={activeAgentId} size={13}/>
-              <span className="max-w-[116px] truncate">{activeModel?.name || activeModelDisplayId || L('模型', 'Model')}</span>
+              <span className="max-w-[148px] truncate">{activeModel?.name || activeModelDisplayId || L('模型', 'Model')}</span>
               {hasModelWarning && (
                 <span aria-hidden="true" data-testid="composer-cascade-step-model-warning-dot" className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"/>
               )}
@@ -628,7 +669,7 @@ export function ComposerModelCascadePicker({
                   }`}
                 >
                   <ReasoningEffortBars effortId={activeReasoningId} active={mobileStep === 'reasoning'}/>
-                  <span className="max-w-[84px] truncate">{activeReasoning?.name || activeReasoningId || L('深度', 'Effort')}</span>
+                  <span className="max-w-[96px] truncate">{activeReasoning?.name || activeReasoningId || L('深度', 'Effort')}</span>
                 </button>
               </>
             )}
@@ -655,13 +696,61 @@ export function ComposerModelCascadePicker({
     );
   }
 
-  // === 桌面端：统一多级级联浮层（自动 1 / 2 / 3 列优雅适配） ===
+  const renderColumnDivider = (handle: 'agent-col' | 'reasoning-col') => {
+    const active = draggingHandle === handle;
+    if (!onResizeHandlePointerDown) {
+      return <div aria-hidden="true" className="w-px shrink-0 bg-zinc-200/70"/>;
+    }
+    const isAgentCol = handle === 'agent-col';
+    const min = isAgentCol ? (columnBounds?.agentMin ?? CASCADE_AGENT_MIN_WIDTH) : (columnBounds?.reasoningMin ?? CASCADE_REASONING_MIN_WIDTH);
+    const max = isAgentCol ? (columnBounds?.agentMax ?? CASCADE_AGENT_MAX_WIDTH) : (columnBounds?.reasoningMax ?? CASCADE_REASONING_MAX_WIDTH);
+    const now = isAgentCol ? agentColumnWidth : reasoningColumnWidth;
+    const label = isAgentCol
+      ? L('拖拽调整 Agent 列宽度，双击恢复默认', 'Drag to resize Agent column, double-click to reset')
+      : L('拖拽调整思考深度列宽度，双击恢复默认', 'Drag to resize Effort column, double-click to reset');
+    return (
+      <div className="relative w-px shrink-0 bg-zinc-200/70">
+        <HoverTooltip
+          content={L('拖拽调整列宽，双击恢复默认', 'Drag to resize column · Double-click to reset')}
+          side="top"
+          hoverOnly
+        >
+          <div
+            role="separator"
+            tabIndex={0}
+            aria-orientation="vertical"
+            aria-label={label}
+            aria-valuemin={min}
+            aria-valuemax={max}
+            aria-valuenow={now}
+            data-testid={isAgentCol ? 'cascade-resize-agent-col' : 'cascade-resize-reasoning-col'}
+            data-resizing={active ? 'true' : undefined}
+            onPointerDown={event => onResizeHandlePointerDown(handle, event)}
+            onDoubleClick={() => onResizeHandleDoubleClick?.(handle)}
+            onKeyDown={event => onResizeHandleKeyDown?.(handle, event)}
+            className="group/col-resize absolute inset-y-0 -left-1 z-20 hidden w-[9px] cursor-col-resize touch-none select-none items-center justify-center focus-visible:outline-none sm:flex"
+          >
+            <span
+              aria-hidden="true"
+              className={`h-full w-[2px] transition-colors ${
+                active
+                  ? 'bg-accent/70'
+                  : 'bg-transparent group-hover/col-resize:bg-accent/45 group-focus-visible/col-resize:bg-accent/60'
+              }`}
+            />
+          </div>
+        </HoverTooltip>
+      </div>
+    );
+  };
+
+  // === 桌面端：统一多级级联浮层（自动 1 / 2 / 3 列优雅适配，支持列宽与外框拉伸） ===
   return (
     <div
       data-testid="composer-model-cascade-popover"
       data-cascade-levels={String(levelCount)}
       data-has-reasoning={hasReasoningLevel ? 'true' : 'false'}
-      className="flex min-w-0 divide-x divide-zinc-200/70"
+      className="flex min-h-0 min-w-0 flex-auto items-stretch"
       onKeyDown={event => {
         if (event.key === 'Escape') {
           event.preventDefault();
@@ -670,7 +759,8 @@ export function ComposerModelCascadePicker({
       }}
     >
       {hasAgentLevel && renderAgentList(false)}
-      <div data-testid="composer-cascade-model-pane" className="flex min-w-0 flex-1 flex-col">
+      {hasAgentLevel && renderColumnDivider('agent-col')}
+      <div data-testid="composer-cascade-model-pane" className="flex min-h-0 min-w-0 flex-1 flex-col">
         {modelSearchBox}
         <ModelProbeWarningBanner
           warning={modelWarning}
@@ -682,6 +772,7 @@ export function ComposerModelCascadePicker({
         />
         {renderModelList(false)}
       </div>
+      {hasReasoningLevel && renderColumnDivider('reasoning-col')}
       {hasReasoningLevel && renderReasoningList(false)}
     </div>
   );

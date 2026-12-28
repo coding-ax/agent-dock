@@ -47,6 +47,8 @@ const files = [
   'FileExplorerPanel.tsx',
   'HtmlFilePreview.tsx',
   'Composer.tsx',
+  'ComposerCascadePopover.tsx',
+  'ComposerModelCascadePicker.tsx',
   'composer-superagent.tsx',
   'PromptTemplates.tsx',
   'AiTextAssist.tsx',
