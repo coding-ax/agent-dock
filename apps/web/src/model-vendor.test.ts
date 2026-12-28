@@ -12,7 +12,7 @@ import {
 import { ModelVendorLogo } from './ModelVendorLogo';
 
 describe('model-vendor resolution & ModelVendorLogo', () => {
-  it('resolves all 14 major vendors from model IDs and display names', () => {
+  it('resolves all 14 major vendors (including Ollama) from model IDs and display names', () => {
     const cases: Array<[string, ModelVendorId]> = [
       ['gpt-5.4', 'openai'],
       ['o3-mini', 'openai'],
@@ -38,10 +38,10 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
       ['moonshot-v1-128k', 'moonshot'],
       ['minimax-m1', 'minimax'],
       ['abab6.5s-chat', 'minimax'],
-      ['doubao-1.5-pro-32k', 'bytedance'],
-      ['seed-thinking-pro', 'bytedance'],
       ['command-r-plus', 'cohere'],
-      ['sonar-pro', 'perplexity']
+      ['sonar-pro', 'perplexity'],
+      ['ollama/custom-7b', 'ollama'],
+      ['ollama:phi4-mini', 'ollama']
     ];
     for (const [modelId, expected] of cases) {
       expect(resolveModelVendor(modelId), `modelId=${modelId}`).toBe(expected);
@@ -54,6 +54,9 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
     expect(resolveModelVendor('proxy-gw/google/gemini-2.5-flash')).toBe('google');
     expect(resolveModelVendor('openai/ft-internal-v2')).toBe('openai');
     expect(resolveModelVendor('bedrock:anthropic.claude-3-7-sonnet')).toBe('anthropic');
+    expect(resolveModelVendor('ollama/llama-3.3-70b')).toBe('meta');
+    expect(resolveModelVendor('ollama/deepseek-r1:14b')).toBe('deepseek');
+    expect(resolveModelVendor('ollama/qwen2.5-coder:32b')).toBe('qwen');
   });
 
   it('matches Google Antigravity codenames from display names and handles agent fallback only when modelId is empty', () => {
@@ -65,29 +68,33 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
     expect(resolveModelVendor('', '默认模型', 'claude')).toBe('anthropic');
     expect(resolveModelVendor('', '默认模型', 'codex')).toBe('openai');
     expect(resolveModelVendor('', '默认模型', 'antigravity')).toBe('google');
+    expect(resolveModelVendor('', '默认模型', 'ollama')).toBe('ollama');
     // 明确给出未知自定义模型 ID 时返回默认兜底 Logo，不强行误标为 Agent 厂商
     expect(resolveModelVendor('my-local-custom-llm-7b', 'My Local LLM', 'claude')).toBe('default');
   });
 
-  it('renders crisp inline SVG logos for every vendor plus default fallback with zero external URLs', () => {
+  it('renders crisp official inline SVG logos for every vendor plus default fallback with zero external URLs', () => {
     const vendors: ModelVendorId[] = [
       'openai', 'anthropic', 'google', 'deepseek', 'qwen', 'meta', 'xai',
-      'mistral', 'zhipu', 'moonshot', 'minimax', 'bytedance', 'cohere', 'perplexity', 'default'
+      'mistral', 'zhipu', 'moonshot', 'minimax', 'cohere', 'perplexity', 'ollama', 'default'
     ];
     for (const vendor of vendors) {
       const html = renderToStaticMarkup(createElement(ModelVendorLogo, { vendor, size: 15 }));
       expect(html).toContain(`data-testid="model-vendor-logo-${vendor}"`);
       expect(html).toContain('data-color-mode="brand"');
+      expect(html).toContain(vendor === 'default' ? 'data-icon-source="lucide"' : 'data-icon-source="lobehub"');
       expect(html).toContain('<svg');
+      expect(html).not.toContain('<title');
       expect(html).not.toContain('http://');
       expect(html).not.toContain('https://');
       expect(modelVendorDisplayName(vendor)).toBeTruthy();
     }
   });
 
-  it('resolves model-specific brands (Claude spark, Gemini 4-point star vs Gemma crystal, Mistral multicolor) with unique gradient IDs', () => {
+  it('resolves model-specific official LobeHub brands (color & monochrome variants) with unique gradient IDs', () => {
     const brandCases: Array<[string, string | undefined, ModelBrandId]> = [
       ['claude-opus-4-6', 'Claude Opus 4.6', 'claude'],
+      ['anthropic/custom-ft', 'Anthropic Custom', 'anthropic'],
       ['gemini-2.5-pro', 'Gemini 2.5 Pro', 'gemini'],
       ['gemma-3-27b', 'Gemma 3 27B', 'gemma'],
       ['openai/gpt-5.4', 'GPT-5.4', 'openai'],
@@ -95,13 +102,16 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
       ['qwen3-coder', 'Qwen3 Coder', 'qwen'],
       ['llama-3.3-70b', 'Llama 3.3', 'llama'],
       ['grok-3', 'Grok 3', 'grok'],
+      ['xai/custom-model', 'xAI Custom', 'xai'],
       ['mistral-large', 'Mistral Large', 'mistral'],
       ['glm-4.5', 'GLM 4.5', 'glm'],
+      ['zhipu/custom-model', 'Zhipu Custom', 'zhipu'],
       ['kimi-k2', 'Kimi K2', 'kimi'],
+      ['moonshot-v1-128k', 'Moonshot v1', 'moonshot'],
       ['minimax-m1', 'MiniMax M1', 'minimax'],
-      ['doubao-1.5-pro', 'Doubao Pro', 'doubao'],
       ['command-r-plus', 'Command R+', 'cohere'],
       ['sonar-pro', 'Sonar Pro', 'perplexity'],
+      ['ollama/custom-7b', 'Ollama Custom 7B', 'ollama'],
       ['my-custom-7b', 'Custom 7B', 'default']
     ];
     for (const [modelId, modelName, expectedBrand] of brandCases) {
@@ -109,35 +119,66 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
       expect(modelBrandDisplayName(expectedBrand)).toBeTruthy();
     }
 
-    // Claude uses warm coral-orange spark, Gemini uses tricolor gradient star, Mistral uses multicolor bars
+    // Official LobeHub .Color brand marks
     const claudeHtml = renderToStaticMarkup(createElement(ModelVendorLogo, { modelId: 'claude-opus-4-6', size: 15 }));
     expect(claudeHtml).toContain('data-brand="claude"');
+    expect(claudeHtml).toContain('data-icon-variant="color"');
     expect(claudeHtml).toContain('#D97757');
 
     const geminiHtml = renderToStaticMarkup(createElement(ModelVendorLogo, { modelId: 'gemini-2.5-pro', size: 15 }));
     expect(geminiHtml).toContain('data-brand="gemini"');
-    expect(geminiHtml).toContain('#4285F4');
-    expect(geminiHtml).toContain('#9B72CB');
-    expect(geminiHtml).toContain('#D96570');
+    expect(geminiHtml).toContain('data-icon-variant="color"');
+    expect(geminiHtml).toContain('#3186FF');
+    expect(geminiHtml).toContain('#08B962');
+    expect(geminiHtml).toContain('#F94543');
+    expect(geminiHtml).toContain('#FABC12');
 
     const gemmaHtml = renderToStaticMarkup(createElement(ModelVendorLogo, { modelId: 'gemma-3-27b', size: 15 }));
     expect(gemmaHtml).toContain('data-brand="gemma"');
-    expect(gemmaHtml).toContain('#38BDF8');
+    expect(gemmaHtml).toContain('#446EFF');
+    expect(gemmaHtml).toContain('#2E96FF');
+
+    const deepseekHtml = renderToStaticMarkup(createElement(ModelVendorLogo, { modelId: 'deepseek-r1', size: 15 }));
+    expect(deepseekHtml).toContain('data-brand="deepseek"');
+    expect(deepseekHtml).toContain('#4D6BFE');
 
     const mistralHtml = renderToStaticMarkup(createElement(ModelVendorLogo, { modelId: 'mistral-large', size: 15 }));
     expect(mistralHtml).toContain('data-brand="mistral"');
-    expect(mistralHtml).toContain('#FACC15');
-    expect(mistralHtml).toContain('#EF4444');
+    expect(mistralHtml).toContain('#FFAF00');
+    expect(mistralHtml).toContain('#E10500');
 
-    // Two sibling Gemini logos must never collide on linearGradient ID
-    const pairHtml = renderToStaticMarkup(
-      createElement('div', null,
-        createElement(ModelVendorLogo, { modelId: 'gemini-2.5-pro', size: 15 }),
-        createElement(ModelVendorLogo, { modelId: 'gemini-2.5-flash', size: 15 })
-      )
-    );
-    const ids = [...pairHtml.matchAll(/id="(mv-[^"]+)"/g)].map(m => m[1]);
-    expect(ids.length).toBe(2);
-    expect(new Set(ids).size).toBe(2);
+    // Kimi color mark combines official blue dot (#1783FF) with theme-adaptive currentColor K
+    const kimiHtml = renderToStaticMarkup(createElement(ModelVendorLogo, { modelId: 'kimi-k2', size: 15 }));
+    expect(kimiHtml).toContain('data-brand="kimi"');
+    expect(kimiHtml).toContain('#1783FF');
+    expect(kimiHtml).toContain('currentColor');
+    expect(kimiHtml).toContain('text-zinc-800');
+
+    // Pure monochrome marks (OpenAI, Grok, xAI, Ollama, Moonshot, Anthropic) MUST use currentColor + semantic foreground for light/dark/Tokyo Night contrast
+    const monoBrands: ModelBrandId[] = ['openai', 'grok', 'xai', 'ollama', 'moonshot', 'anthropic'];
+    for (const brand of monoBrands) {
+      const html = renderToStaticMarkup(createElement(ModelVendorLogo, { brand, size: 15 }));
+      expect(html, brand).toContain(`data-brand="${brand}"`);
+      expect(html, brand).toContain('data-icon-variant="mono"');
+      expect(html, brand).toContain('fill="currentColor"');
+      expect(html, brand).toContain('text-zinc-800');
+    }
+
+    // Sibling gradient icons (Gemini, Gemma, Meta/Llama, MiniMax, GLM) must never collide on linearGradient IDs
+    for (const modelId of ['gemini-2.5-pro', 'gemma-3-27b', 'llama-3.3-70b', 'minimax-m1', 'glm-4.5']) {
+      const pairHtml = renderToStaticMarkup(
+        createElement('div', null,
+          createElement(ModelVendorLogo, { modelId, size: 15 }),
+          createElement(ModelVendorLogo, { modelId, size: 15 })
+        )
+      );
+      const ids = [...pairHtml.matchAll(/id="(mv-[^"]+)"/g)].map(m => m[1]!);
+      expect(ids.length, modelId).toBeGreaterThanOrEqual(2);
+      expect(ids.length % 2, modelId).toBe(0);
+      expect(new Set(ids).size, modelId).toBe(ids.length);
+      for (const id of ids) {
+        expect(pairHtml, `${modelId} missing url(#${id})`).toContain(`url(#${id})`);
+      }
+    }
   });
 });

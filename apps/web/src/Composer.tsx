@@ -434,7 +434,7 @@ export function ComposerModelPanel({
               <span className="flex w-5 shrink-0 items-center">
                 {isPendingRow ? <Spinner size={mobileSheet ? 14 : 11} label={L("切换中", "Switching")} className="text-sky-600"/> : isSelected ? <Check size={mobileSheet ? 15 : 12}/> : null}
               </span>
-              <ModelVendorLogo modelId={model.id} modelName={model.name} size={mobileSheet ? 15 : 14} className="mr-2 shrink-0 text-zinc-500"/>
+              <ModelVendorLogo modelId={model.id} modelName={model.name} size={mobileSheet ? 15 : 14} className="mr-2 shrink-0"/>
               {mobileSheet ? (
                 <span className="min-w-0 flex-1">
                   <span className="block truncate">{model.name}</span>
@@ -1923,7 +1923,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   }}
                   className="flex min-h-[52px] w-full items-center gap-3 py-2 text-left active:bg-zinc-100"
                 >
-                  <ModelVendorLogo modelId={item.id} modelName={item.name} agentHint={activeAgentId} size={16} className="shrink-0 text-zinc-600"/>
+                  <ModelVendorLogo modelId={item.id} modelName={item.name} agentHint={activeAgentId} size={16} className="shrink-0"/>
                   <span className="min-w-0 flex-1">
                     <span className="block truncate text-title font-medium text-zinc-900">{item.name || displayId}</span>
                     {item.name && item.name !== displayId && <span className="block truncate font-mono text-[12px] text-zinc-500">{displayId}</span>}
@@ -2867,7 +2867,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                       ? <Spinner size={12} label={L('正在切换模型', 'Switching model')} className="shrink-0 text-sky-600"/>
                       : modelCatalogLoading
                         ? <Spinner size={12} label={L('正在读取模型列表', 'Loading models')} className="shrink-0 text-zinc-400"/>
-                        : <ModelVendorLogo modelId={activeModelId} modelName={modelName} agentHint={activeAgentId} size={13} className="shrink-0 text-zinc-600"/>}
+                        : <ModelVendorLogo modelId={activeModelId} modelName={modelName} agentHint={activeAgentId} size={13} className="shrink-0"/>}
                     <span className={compactCascadeChips ? 'max-w-[152px] truncate' : 'max-w-[140px] truncate'}>{modelCompactDisplay}</span>
                     {hasModelWarning && !switchingModel && !modelCatalogLoading && (
                       <span aria-hidden="true" data-testid="composer-model-warning-dot" className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"/>
