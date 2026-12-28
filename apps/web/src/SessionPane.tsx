@@ -5395,6 +5395,15 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
         </button>
         <button
           type="button"
+          data-testid="phone-chat-files-btn"
+          onClick={() => phoneCallbacks.onOpenSubpage('files')}
+          aria-label={L('工作区文件', 'Workspace files')}
+          className="grid h-11 w-11 shrink-0 place-items-center rounded-xl text-zinc-600 active:bg-zinc-100"
+        >
+          <FolderOpen size={20}/>
+        </button>
+        <button
+          type="button"
           data-testid="phone-chat-more-btn"
           onClick={openPhoneMoreSheet}
           aria-label={L('更多会话操作', 'More session actions')}

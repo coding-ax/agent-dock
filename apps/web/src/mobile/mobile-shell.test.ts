@@ -249,4 +249,24 @@ describe('Mobile Shell v1 — Performance, Isolation & Steward 2A Guards', () =>
     expect(phoneSrc).toContain('ui-phone-push-page absolute inset-0');
     expect(phoneSrc).not.toContain('ui-phone-push-page fixed');
   });
+
+  it('wires full mobile file preview parity (direct header entry, store preview/paper signals, tool-card links, single unified header)', () => {
+    const phoneSrc = readFileSync(join(mobileDir, 'PhoneShell.tsx'), 'utf8');
+    expect(phoneSrc).toContain('filePreviewRequest');
+    expect(phoneSrc).toContain('paperReaderRequest');
+    expect(phoneSrc).toContain("lazy(() => import('../paper-reading/PaperReaderPanel'))");
+    expect(phoneSrc).toContain('data-testid="mobile-subpage-files"');
+    expect(phoneSrc).toContain('data-testid="mobile-subpage-paper"');
+    expect(phoneSrc).toContain('mobileMode');
+
+    const sessionPaneSrc = readFileSync(join(webSrcDir, 'SessionPane.tsx'), 'utf8');
+    expect(sessionPaneSrc).toContain('data-testid="phone-chat-files-btn"');
+
+    const timelineSrc = readFileSync(join(webSrcDir, 'TimelineItems.tsx'), 'utf8');
+    expect(timelineSrc).toContain('data-testid="tool-detail-file-link"');
+
+    const storeSrc = readFileSync(join(webSrcDir, 'store.ts'), 'utf8');
+    expect(storeSrc).toContain('filePreviewRequest');
+    expect(storeSrc).toContain('paperReaderRequest');
+  });
 });

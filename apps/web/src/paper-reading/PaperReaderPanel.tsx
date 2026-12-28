@@ -1135,14 +1135,15 @@ export function PaperReaderPanel({
       />
 
       {/* Top Toolbar */}
-      <div className="flex h-10 shrink-0 items-center gap-1 border-b border-zinc-200 bg-white px-2 text-[12px]">
+      <div className="ui-phone-topbar lg:h-10 lg:pt-0 flex shrink-0 items-center gap-1 overflow-x-auto border-b border-zinc-200 bg-white px-2 text-[12px]">
         {onClose && (
           <button
             type="button"
+            data-testid="mobile-push-back"
             onClick={onClose}
-            className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md px-1.5 text-[12px] font-medium text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 lg:hidden"
+            className="inline-flex h-10 shrink-0 items-center gap-1 rounded-xl px-1.5 text-[13.5px] font-medium text-zinc-700 hover:bg-zinc-100 hover:text-zinc-900 lg:hidden"
           >
-            <ArrowLeft size={14} />
+            <ArrowLeft size={16} />
             <span>{L('返回', 'Back')}</span>
           </button>
         )}

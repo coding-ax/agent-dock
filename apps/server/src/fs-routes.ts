@@ -1,8 +1,10 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
+import { execFile } from 'node:child_process';
 import { createReadStream, realpathSync } from 'node:fs';
 import { readdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { promisify } from 'node:util';
 import type { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { RuntimeError } from '@agent-dock/agent-dock-shared';
 import { computeWeakEtag, matchesIfNoneMatch } from './http-cache.js';
@@ -45,7 +47,61 @@ export interface FsRoutesOptions {
   maxDirEntries?: number;
 }
 
+const execFileAsync = promisify(execFile);
 const DEFAULT_MAX_DIR_ENTRIES = 500;
+const MAX_GIT_STATUS_ENTRIES = 500;
+const MAX_GIT_DIFF_BYTES = 512 * 1024;
+const GIT_CMD_TIMEOUT_MS = 4_000;
+
+export type FsGitFileStatus = 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflicted';
+
+export interface FsGitStatusEntry {
+  path: string;
+  status: FsGitFileStatus;
+  code: string;
+  staged: boolean;
+  unstaged: boolean;
+}
+
+function classifyGitPorcelainStatus(indexCode: string, workTreeCode: string): { status: FsGitFileStatus; staged: boolean; unstaged: boolean } {
+  const pair = `${indexCode}${workTreeCode}`;
+  if (pair === '??') return { status: 'untracked', staged: false, unstaged: true };
+  if (pair === 'UU' || pair === 'AA' || pair === 'DD' || indexCode === 'U' || workTreeCode === 'U') {
+    return { status: 'conflicted', staged: true, unstaged: true };
+  }
+  const staged = indexCode !== ' ' && indexCode !== '?';
+  const unstaged = workTreeCode !== ' ' && workTreeCode !== '?';
+  if (indexCode === 'R' || workTreeCode === 'R') return { status: 'renamed', staged, unstaged };
+  if (indexCode === 'D' || workTreeCode === 'D') return { status: 'deleted', staged, unstaged };
+  if (indexCode === 'A' || workTreeCode === 'A') return { status: 'added', staged, unstaged };
+  return { status: 'modified', staged, unstaged };
+}
+
+function countDiffChanges(diffText: string): { additions: number; deletions: number } {
+  let additions = 0;
+  let deletions = 0;
+  for (const line of diffText.split('\n')) {
+    if (line.startsWith('+++') || line.startsWith('---')) continue;
+    if (line.startsWith('+')) additions += 1;
+    else if (line.startsWith('-')) deletions += 1;
+  }
+  return { additions, deletions };
+}
+
+async function runGitInCwd(cwd: string, args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string }> {
+  try {
+    const { stdout, stderr } = await execFileAsync('git', args, {
+      cwd,
+      timeout: GIT_CMD_TIMEOUT_MS,
+      maxBuffer: 4 * 1024 * 1024,
+      encoding: 'utf8'
+    });
+    return { ok: true, stdout, stderr };
+  } catch (error) {
+    const err = error as { stdout?: string; stderr?: string };
+    return { ok: false, stdout: String(err.stdout ?? ''), stderr: String(err.stderr ?? '') };
+  }
+}
 
 function compareEntryName(left: string, right: string): number {
   return left.localeCompare(right, undefined, { numeric: true, sensitivity: 'base' });
@@ -425,6 +481,180 @@ export async function registerFsRoutes(app: FastifyInstance, runtime: AgentDockR
       size: fileSize,
       mtime: info.mtime.toISOString(),
       content: buffer.toString('utf8')
+    });
+  });
+
+  /**
+   * 工作区 Git 变更文件列表（只读）：
+   * 仅展示当前会话工作区内的非敏感变更文件；非 Git 目录时安静返回 `{ isGitRepo: false, entries: [] }`。
+   */
+  app.get<{ Params: { id: string } }>('/api/sessions/:id/fs/git-status', async (request, reply) => {
+    const session = await runtime.getSession(request.params.id);
+    if (!session) throw new RuntimeError('SESSION_NOT_FOUND', 'Session not found', 404);
+    if (session.sshHost) {
+      throw new RuntimeError('REMOTE_SESSION_UNSUPPORTED', `SSH 远端会话（${session.sshHost}）暂不支持本机 Git 变更查看`, 400);
+    }
+
+    const inside = await runGitInCwd(session.cwd, ['rev-parse', '--is-inside-work-tree']);
+    if (!inside.ok || inside.stdout.trim() !== 'true') {
+      return sendPrivateCachedJson(request, reply, { cwd: session.cwd, isGitRepo: false, entries: [], truncated: false });
+    }
+
+    const statusRes = await runGitInCwd(session.cwd, ['status', '--porcelain=v1', '-z', '-uall', '--', '.']);
+    if (!statusRes.ok) {
+      return sendPrivateCachedJson(request, reply, { cwd: session.cwd, isGitRepo: true, entries: [], truncated: false });
+    }
+
+    const [prefixRes, branchRes] = await Promise.all([
+      runGitInCwd(session.cwd, ['rev-parse', '--show-prefix']),
+      runGitInCwd(session.cwd, ['rev-parse', '--abbrev-ref', 'HEAD'])
+    ]);
+    const repoPrefix = prefixRes.ok ? prefixRes.stdout.trim().replace(/\\/g, '/') : '';
+    const branch = branchRes.ok && branchRes.stdout.trim() && branchRes.stdout.trim() !== 'HEAD'
+      ? branchRes.stdout.trim()
+      : undefined;
+
+    const entries: FsGitStatusEntry[] = [];
+    const tokens = statusRes.stdout.split('\0');
+    let truncated = false;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (!token || token.length < 4) continue;
+      const indexCode = token[0]!;
+      const workTreeCode = token[1]!;
+      let rawPath = token.slice(3).replace(/\\/g, '/');
+      if (indexCode === 'R' || indexCode === 'C') {
+        // Under -z, rename emits "R  new_path\0old_path\0"
+        i += 1;
+      }
+      if (repoPrefix && rawPath.startsWith(repoPrefix)) {
+        rawPath = rawPath.slice(repoPrefix.length);
+      }
+      rawPath = rawPath.replace(/\/+$/, '');
+      if (!rawPath || rawPath.startsWith('../') || isAbsolute(rawPath)) continue;
+      if (rawPath.startsWith('.agentdock/') || rawPath === '.agentdock') continue;
+      if (isSensitivePath(rawPath) || isSensitivePath(join(session.cwd, rawPath))) continue;
+      const meta = classifyGitPorcelainStatus(indexCode, workTreeCode);
+      entries.push({
+        path: rawPath,
+        status: meta.status,
+        code: `${indexCode}${workTreeCode}`.trim() || 'M',
+        staged: meta.staged,
+        unstaged: meta.unstaged
+      });
+      if (entries.length >= MAX_GIT_STATUS_ENTRIES) {
+        truncated = true;
+        break;
+      }
+    }
+
+    return sendPrivateCachedJson(request, reply, {
+      cwd: session.cwd,
+      isGitRepo: true,
+      ...(branch ? { branch } : {}),
+      entries,
+      truncated
+    });
+  });
+
+  /**
+   * 工作区单文件只读 Git Diff：
+   * 支持已跟踪改动、暂存改动、删除文件与未跟踪新文本文件；严守工作区边界与敏感文件黑名单。
+   */
+  app.get<{ Params: { id: string }; Querystring: { path?: string } }>('/api/sessions/:id/fs/git-diff', async (request, reply) => {
+    const session = await runtime.getSession(request.params.id);
+    if (!session) throw new RuntimeError('SESSION_NOT_FOUND', 'Session not found', 404);
+    if (session.sshHost) {
+      throw new RuntimeError('REMOTE_SESSION_UNSUPPORTED', `SSH 远端会话（${session.sshHost}）暂不支持本机 Git Diff 查看`, 400);
+    }
+    const rawPath = (request.query.path ?? '').trim().replace(/\\/g, '/');
+    if (!rawPath || isAbsolute(rawPath) || rawPath.includes('\0') || rawPath.split('/').some(seg => seg === '..')) {
+      throw new RuntimeError('INVALID_PATH', '仅支持工作区相对文件路径', 400);
+    }
+    if (isSensitivePath(rawPath) || isSensitivePath(join(session.cwd, rawPath))) {
+      throw new RuntimeError('SENSITIVE_FILE_BLOCKED', '禁止预览敏感文件的 Git Diff', 403);
+    }
+
+    // 若文件存在于磁盘，做 realpath 防软链逃逸复检；已删除文件跳过存在性校验直接读 git diff HEAD。
+    let existsOnDisk = false;
+    try {
+      const resolved = resolveExistingInside(session.cwd, rawPath);
+      if (isSensitivePath(resolved.absolute)) {
+        throw new RuntimeError('SENSITIVE_FILE_BLOCKED', '禁止预览敏感文件的 Git Diff', 403);
+      }
+      existsOnDisk = true;
+    } catch (error) {
+      if (error instanceof RuntimeError) throw error;
+      if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') badPath(error);
+    }
+
+    let diffText = '';
+    let status: FsGitFileStatus = existsOnDisk ? 'modified' : 'deleted';
+    let binary = false;
+
+    const headDiff = await runGitInCwd(session.cwd, ['diff', '--no-color', 'HEAD', '--', rawPath]);
+    if (headDiff.ok && headDiff.stdout.trim()) {
+      diffText = headDiff.stdout;
+    } else {
+      const workDiff = await runGitInCwd(session.cwd, ['diff', '--no-color', '--', rawPath]);
+      const cachedDiff = await runGitInCwd(session.cwd, ['diff', '--no-color', '--cached', '--', rawPath]);
+      if (workDiff.ok && workDiff.stdout.trim()) {
+        diffText = workDiff.stdout;
+      } else if (cachedDiff.ok && cachedDiff.stdout.trim()) {
+        diffText = cachedDiff.stdout;
+      } else if (existsOnDisk) {
+        // Untracked new file: synthesize a clean unified diff preview if text and within size limit
+        status = 'untracked';
+        const resolved = resolveExistingInside(session.cwd, rawPath);
+        const info = await stat(resolved.absolute);
+        if (info.isFile()) {
+          if (info.size > MAX_GIT_DIFF_BYTES) {
+            return sendPrivateCachedJson(request, reply, {
+              path: rawPath,
+              status,
+              diff: '',
+              additions: 0,
+              deletions: 0,
+              truncated: true,
+              binary: false
+            });
+          }
+          const buf = await readFile(resolved.absolute);
+          if (isBinaryBuffer(buf)) {
+            binary = true;
+          } else {
+            const lines = buf.toString('utf8').split('\n');
+            diffText = [
+              `diff --git a/${rawPath} b/${rawPath}`,
+              'new file mode 100644',
+              '--- /dev/null',
+              `+++ b/${rawPath}`,
+              `@@ -0,0 +1,${lines.length} @@`,
+              ...lines.map(line => `+${line}`)
+            ].join('\n');
+          }
+        }
+      }
+    }
+
+    if (/^Binary files .+ differ$/m.test(diffText)) {
+      binary = true;
+    }
+
+    let truncated = false;
+    if (Buffer.byteLength(diffText, 'utf8') > MAX_GIT_DIFF_BYTES) {
+      diffText = `${Buffer.from(diffText, 'utf8').subarray(0, MAX_GIT_DIFF_BYTES).toString('utf8')}\n`;
+      truncated = true;
+    }
+    const { additions, deletions } = countDiffChanges(diffText);
+    return sendPrivateCachedJson(request, reply, {
+      path: rawPath,
+      status,
+      diff: diffText,
+      additions,
+      deletions,
+      truncated,
+      binary
     });
   });
 

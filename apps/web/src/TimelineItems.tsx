@@ -105,7 +105,16 @@ function CollapsibleOutput({ text }: { text: string }) {
   </div>;
 }
 
-function ToolDetail({ view }: { view: ToolDetailView }) {
+function ToolDetail({ view, sessionId }: { view: ToolDetailView; sessionId?: string }) {
+  const openToolFilePath = (targetPath: string) => {
+    if (!sessionId) return;
+    if (/\.pdf$/i.test(targetPath)) {
+      useDockStore.getState().openPaperReader({ sessionId, filePath: targetPath });
+      return;
+    }
+    useDockStore.getState().openFilePreview({ sessionId, filePath: targetPath });
+  };
+
   if (view.kind === 'command') return <div className="space-y-1.5 py-1">
     <div className="flex items-start gap-2">
       <span aria-hidden="true" className="shrink-0 font-mono text-[12px] leading-5 text-zinc-400">$</span>
@@ -116,7 +125,20 @@ function ToolDetail({ view }: { view: ToolDetailView }) {
   </div>;
 
   if (view.kind === 'diff') return <div className="space-y-1.5 py-1">
-    {view.path && <div data-file-path={view.path} data-file-kind="file" className="truncate font-mono text-[12px] text-zinc-500">{view.path}</div>}
+    {view.path && (sessionId ? (
+      <button
+        type="button"
+        data-testid="tool-detail-file-link"
+        data-file-path={view.path}
+        data-file-kind="file"
+        onClick={() => openToolFilePath(view.path!)}
+        className="block max-w-full truncate text-left font-mono text-[12px] text-link underline decoration-link/40 underline-offset-2 transition-colors hover:decoration-link"
+      >
+        {view.path}
+      </button>
+    ) : (
+      <div data-file-path={view.path} data-file-kind="file" className="truncate font-mono text-[12px] text-zinc-500">{view.path}</div>
+    ))}
     {view.note ? <div className="text-[12px] text-zinc-500">{view.note}</div> : <div className="max-h-60 overflow-auto rounded-md border border-zinc-200 bg-zinc-50 py-1 font-mono text-[12px] leading-5">
       {view.lines.map((line, index) => <div key={index} className={`whitespace-pre-wrap break-words px-2.5 ${line.kind === 'add' ? 'bg-emerald-500/10 text-emerald-800' : line.kind === 'remove' ? 'bg-red-500/10 text-red-700' : line.kind === 'meta' ? 'text-zinc-400' : 'text-zinc-600'}`}>{line.kind === 'add' ? '+' : line.kind === 'remove' ? '-' : ' '}{line.text}</div>)}
     </div>}
@@ -129,6 +151,18 @@ function ToolDetail({ view }: { view: ToolDetailView }) {
         : view.mode === 'search'
           ? parseTimelineCandidatePath(item, { allowSingleSegment: false, source: 'text' })
           : undefined;
+      if (candidatePath && sessionId) {
+        return <button
+          key={item}
+          type="button"
+          title={item}
+          data-testid="tool-detail-file-link"
+          data-file-path={candidatePath.path}
+          data-file-kind={candidatePath.isDirectory ? 'directory' : 'file'}
+          onClick={() => openToolFilePath(candidatePath.path)}
+          className="max-w-full truncate rounded bg-zinc-100 px-1.5 py-0.5 text-left font-mono text-[12px] text-link underline decoration-link/35 underline-offset-2 transition-colors hover:bg-blue-50/70 hover:decoration-link"
+        >{item}</button>;
+      }
       return <code
         key={item}
         title={item}
@@ -143,7 +177,7 @@ function ToolDetail({ view }: { view: ToolDetailView }) {
   return <pre className="m-0 my-1 max-h-60 overflow-auto whitespace-pre-wrap break-words rounded-md border border-zinc-200 bg-zinc-50 p-2.5 font-mono text-[12px] leading-5 text-zinc-600">{JSON.stringify({ ...(view.input !== undefined ? { input: view.input } : {}), ...(view.output !== undefined ? { output: view.output } : {}) }, null, 2)}</pre>;
 }
 
-const ToolCard = memo(function ToolCard({ event, ongoing = true }: { event: TimelineEvent; ongoing?: boolean }) {
+const ToolCard = memo(function ToolCard({ event, ongoing = true, sessionId }: { event: TimelineEvent; ongoing?: boolean; sessionId?: string }) {
   const L = useBi();
   const [open, setOpen] = useState(false);
   const terminal = isToolTerminal(event);
@@ -187,9 +221,9 @@ const ToolCard = memo(function ToolCard({ event, ongoing = true }: { event: Time
         {hasDetails && <ChevronRight size={12} className={`transition-transform duration-200 ease-out ${open ? 'rotate-90' : ''}`}/>}
       </span>
     </button>
-    <Disclosure open={open}>{hasDetails && <div className="border-t border-zinc-200 bg-zinc-50/50 px-3 py-2"><ToolDetail view={toolDetailView(event.data)}/></div>}</Disclosure>
+    <Disclosure open={open}>{hasDetails && <div className="border-t border-zinc-200 bg-zinc-50/50 px-3 py-2"><ToolDetail view={toolDetailView(event.data)} sessionId={sessionId}/></div>}</Disclosure>
   </div>;
-}, (prev, next) => prev.ongoing === next.ongoing && eventRenderSignature(prev.event) === eventRenderSignature(next.event));
+}, (prev, next) => prev.ongoing === next.ongoing && prev.sessionId === next.sessionId && eventRenderSignature(prev.event) === eventRenderSignature(next.event));
 
 /** 一行可展开的步骤：只露一句话描述 + 状态，点开才看细节。展开状态完全由用户决定，不随流式输出自动开合。 */
 function StepDisclosure({ icon, title, subtitle, subtitleFilePath, subtitleFileKind, meta, running, failed, warning, forceOpen = false, stepId, children }: { icon: ReactNode; title: ReactNode; subtitle?: ReactNode; subtitleFilePath?: string; subtitleFileKind?: 'file' | 'directory'; meta?: ReactNode; running: boolean; failed?: boolean; warning?: boolean; forceOpen?: boolean; stepId?: string; children?: ReactNode }) {
@@ -242,7 +276,7 @@ function useStepElapsed(live: boolean) {
   return (end ?? now) - start.current;
 }
 
-const ToolsStep = memo(function ToolsStep({ events, ongoing = true, forceOpen = false, stepId }: { events: TimelineEvent[]; ongoing?: boolean; forceOpen?: boolean; stepId?: string }) {
+const ToolsStep = memo(function ToolsStep({ events, ongoing = true, forceOpen = false, stepId, sessionId }: { events: TimelineEvent[]; ongoing?: boolean; forceOpen?: boolean; stepId?: string; sessionId?: string }) {
   const L = useBi();
   const unresolvedEvents = events.filter(event => !isToolTerminal(event));
   const runningEvent = ongoing ? unresolvedEvents[0] : undefined;
@@ -298,9 +332,9 @@ const ToolsStep = memo(function ToolsStep({ events, ongoing = true, forceOpen = 
     subtitleFilePath={focusPrimaryPath?.path}
     subtitleFileKind={focusPathKind}
     meta={meta}>
-    <div className="space-y-0.5 py-0.5">{events.map(event => <ToolCard key={event.id} event={event} ongoing={ongoing}/>)}</div>
+    <div className="space-y-0.5 py-0.5">{events.map(event => <ToolCard key={event.id} event={event} ongoing={ongoing} sessionId={sessionId}/>)}</div>
   </StepDisclosure>;
-}, (prev, next) => prev.ongoing === next.ongoing && prev.forceOpen === next.forceOpen && prev.stepId === next.stepId && prev.events.length === next.events.length
+}, (prev, next) => prev.ongoing === next.ongoing && prev.forceOpen === next.forceOpen && prev.stepId === next.stepId && prev.sessionId === next.sessionId && prev.events.length === next.events.length
   && prev.events.every((event, index) => eventRenderSignature(event) === eventRenderSignature(next.events[index]!)));
 
 const ThinkingStep = memo(function ThinkingStep({ event, live, replay, sessionId, forceOpen = false, stepId }: { event: TimelineEvent; live: boolean; replay: boolean; sessionId: string | undefined; forceOpen?: boolean; stepId?: string }) {
@@ -406,7 +440,7 @@ function ActivitySteps({ steps, ongoing, replay, sessionId, activeStepId, askUse
     {steps.map(step => {
       const isLast = step === last;
       if (step.kind === 'thinking') return <ThinkingStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} event={step.event} live={ongoing && isLast} replay={replay} sessionId={sessionId}/>;
-      if (step.kind === 'tools') return <ToolsStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} events={step.events} ongoing={ongoing}/>;
+      if (step.kind === 'tools') return <ToolsStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} events={step.events} ongoing={ongoing} sessionId={sessionId}/>;
       if (step.kind === 'terminal') return <RawTerminalStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} event={step.event} live={ongoing && isLast} onOpenLiveTerminal={onOpenLiveTerminal}/>;
       const streaming = ongoing && isLast;
       const rawText = step.event.data.text ?? '';
@@ -1015,7 +1049,7 @@ export const TimelineItem = memo(function TimelineItem({
   const L = useBi();
   const locale = useLocale();
   const paperReadingAllowed = usePaperReadingAllowed();
-  if (event.type === 'tool_call' || event.type === 'tool_result') return <ToolCard event={event}/>;
+  if (event.type === 'tool_call' || event.type === 'tool_result') return <ToolCard event={event} sessionId={sessionId}/>;
   if (event.type === 'raw_terminal') return <RawTerminalStep event={event} live={streaming} onOpenLiveTerminal={onOpenLiveTerminal}/>;
   if (event.type === 'permission_request') return (
     <PermissionCard

@@ -34,6 +34,22 @@ export function isHtmlFilePath(path: string | undefined): boolean {
   return Boolean(path && /\.html?$/i.test(path));
 }
 
+export function isCsvFilePath(path: string | undefined): boolean {
+  return Boolean(path && /\.(csv|tsv)$/i.test(path));
+}
+
+export function isTsvFilePath(path: string | undefined): boolean {
+  return Boolean(path && /\.tsv$/i.test(path));
+}
+
+export function isJsonFilePath(path: string | undefined): boolean {
+  return Boolean(path && /\.json$/i.test(path));
+}
+
+export function isDiffFilePath(path: string | undefined): boolean {
+  return Boolean(path && /\.(diff|patch)$/i.test(path));
+}
+
 export function formatLineRange(startLine?: number, endLine?: number): string | undefined {
   if (!startLine || startLine < 1) return undefined;
   if (endLine && endLine > startLine) return `L${startLine}-L${endLine}`;

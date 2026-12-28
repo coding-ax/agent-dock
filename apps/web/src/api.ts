@@ -1320,6 +1320,30 @@ export type FsReadDirectoryResult = {
   includeHidden: boolean;
 };
 export type FsReadResult = FsReadFileResult | FsReadDirectoryResult;
+export type FsGitFileStatus = 'modified' | 'added' | 'deleted' | 'renamed' | 'untracked' | 'conflicted';
+export type FsGitStatusEntry = {
+  path: string;
+  status: FsGitFileStatus;
+  code: string;
+  staged: boolean;
+  unstaged: boolean;
+};
+export type FsGitStatusResult = {
+  cwd: string;
+  isGitRepo: boolean;
+  branch?: string;
+  entries: FsGitStatusEntry[];
+  truncated: boolean;
+};
+export type FsGitDiffResult = {
+  path: string;
+  status: FsGitFileStatus;
+  diff: string;
+  additions: number;
+  deletions: number;
+  truncated: boolean;
+  binary: boolean;
+};
 export type Task = { id: string; sessionId: string; prompt: string; sentPrompt?: string | null; finalText?: string | null; status: string; origin?: string | null; createdAt: string; updatedAt: string };
 export type AssistantTaskState = 'running' | 'review' | 'needs_user' | 'closed';
 export type AssistantTask = {
@@ -3266,6 +3290,20 @@ export const api = {
     if (options?.allowScripts === false) query.set('scripts', '0');
     return buildSessionApiUrl(id, `/fs/preview-html?${query.toString()}`);
   },
+  fsGitStatus: (id: string) => fetchJsonWithEtag<FsGitStatusResult>(
+    fsEtagResponseCache,
+    FS_ETAG_CACHE_MAX_ENTRIES,
+    buildSessionApiUrl(id, '/fs/git-status'),
+    { cache: 'no-cache' },
+    true
+  ),
+  fsGitDiff: (id: string, path: string) => fetchJsonWithEtag<FsGitDiffResult>(
+    fsEtagResponseCache,
+    FS_ETAG_CACHE_MAX_ENTRIES,
+    buildSessionApiUrl(id, `/fs/git-diff?path=${encodeURIComponent(path)}`),
+    { cache: 'no-cache' },
+    true
+  ),
 
   // ---- 看板（Kanban，全链路兼容本机与远端节点透明代理） ----
   nodesBoards: (options?: { nodeId?: string; includeArchived?: boolean; hydrated?: boolean }) => {

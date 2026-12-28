@@ -74,6 +74,25 @@ export interface PaneTabAttention {
   nonce: number;
 }
 
+export interface FilePreviewRequest {
+  seq: number;
+  sessionId: string;
+  filePath: string;
+  startLine?: number;
+  endLine?: number;
+  title?: string;
+}
+
+export interface PaperReaderRequest {
+  seq: number;
+  sessionId: string;
+  filePath?: string;
+  paperId?: string;
+  title?: string;
+  page?: number;
+  anchorText?: string;
+}
+
 export type TerminalTargetMode = 'agent' | 'shell';
 
 interface PaneView {
@@ -144,6 +163,10 @@ type Store = {
   terminalModes: Record<string, TerminalTargetMode>;
   /** 论文伴读发往主会话的快捷指令（翻译/解释立即发送，或引用填入输入框）。 */
   paperDispatches: Record<string, PaperChatDispatch>;
+  /** 跨壳层文件预览请求信号：移动端 PhoneShell 监听此单调递增序号以压入全屏文件预览页。 */
+  filePreviewRequest?: FilePreviewRequest;
+  /** 跨壳层 PDF 阅读模式请求信号：移动端 PhoneShell 监听此单调递增序号以压入全屏阅读器。 */
+  paperReaderRequest?: PaperReaderRequest;
   setSession(id?: string): void;
   /** 进入/绑定固定主会话主路由 `/main`；传入 resolvedId 指向当前活跃主会话（未加载或未认领时可为 undefined）。 */
   setMainSession(resolvedId?: string): void;
@@ -354,7 +377,15 @@ export const useDockStore = create<Store>(set => ({
       }];
     }
     const view: PaneView = { paneOpen: true, activeTabId: tabId };
-    return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
+    const filePreviewRequest: FilePreviewRequest = {
+      seq: (state.filePreviewRequest?.seq ?? 0) + 1,
+      sessionId: input.sessionId,
+      filePath: input.filePath,
+      ...(input.startLine !== undefined ? { startLine: input.startLine } : {}),
+      ...(input.endLine !== undefined ? { endLine: input.endLine } : {}),
+      title
+    };
+    return { tabs, paneViews: { ...state.paneViews, [key]: view }, filePreviewRequest, ...(owner === state.primarySessionId ? view : {}) };
   }),
   openPaperReader: input => set(state => {
     const owner = state.primarySessionId ?? input.sessionId;
@@ -458,7 +489,16 @@ export const useDockStore = create<Store>(set => ({
         ...(input.page !== undefined ? { page: input.page } : {})
       });
     }
-    return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
+    const paperReaderRequest: PaperReaderRequest = {
+      seq: (state.paperReaderRequest?.seq ?? 0) + 1,
+      sessionId: input.sessionId,
+      ...(input.filePath !== undefined ? { filePath: input.filePath } : {}),
+      ...(input.paperId !== undefined ? { paperId: input.paperId } : {}),
+      ...(input.title !== undefined ? { title: input.title } : { title }),
+      ...(input.page !== undefined ? { page: input.page } : {}),
+      ...(input.anchorText !== undefined ? { anchorText: input.anchorText } : {})
+    };
+    return { tabs, paneViews: { ...state.paneViews, [key]: view }, paperReaderRequest, ...(owner === state.primarySessionId ? view : {}) };
   }),
   syncPaperTab: (tabId, info) => set(state => {
     const index = state.tabs.findIndex(tab => tab.id === tabId && tab.kind === 'paper');
@@ -582,7 +622,16 @@ export const useDockStore = create<Store>(set => ({
         }];
         const view: PaneView = { paneOpen: true, activeTabId: tabId };
         saveSessionReadingState(owner, { open: true, ...(resolvedPaperId ? { paperId: resolvedPaperId } : {}), page: nextPage });
-        return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
+        const paperReaderRequest: PaperReaderRequest = {
+          seq: (state.paperReaderRequest?.seq ?? 0) + 1,
+          sessionId,
+          ...(resolvedPaperId ? { paperId: resolvedPaperId } : {}),
+          ...(!resolvedPaperId && paperPath ? { filePath: paperPath } : {}),
+          ...(reopenTitle ? { title: reopenTitle } : {}),
+          page: nextPage,
+          ...(cleanAnchor ? { anchorText: cleanAnchor } : {})
+        };
+        return { tabs, paneViews: { ...state.paneViews, [key]: view }, paperReaderRequest, ...(owner === state.primarySessionId ? view : {}) };
       }
       // 显式指定了标题但既未打开也查不到 paperId/path：复用同标题 missing: 占位，避免连点堆标签
       if (reopenTitle) {
@@ -642,7 +691,16 @@ export const useDockStore = create<Store>(set => ({
     };
     const view: PaneView = { paneOpen: true, activeTabId: existing.id };
     saveSessionReadingState(owner, { open: true, page: nextPage, ...(nextPaperId ? { paperId: nextPaperId } : {}) });
-    return { tabs, paneViews: { ...state.paneViews, [key]: view }, ...(owner === state.primarySessionId ? view : {}) };
+    const paperReaderRequest: PaperReaderRequest = {
+      seq: (state.paperReaderRequest?.seq ?? 0) + 1,
+      sessionId,
+      ...(nextPaperId ? { paperId: nextPaperId } : {}),
+      ...(!nextPaperId && (pathKey ? paperPath : existing.paperPath) ? { filePath: pathKey ? paperPath : existing.paperPath } : {}),
+      title: citationTitle?.trim() || paperTitle?.trim() || existing.title,
+      page: nextPage,
+      ...(cleanAnchor ? { anchorText: cleanAnchor } : {})
+    };
+    return { tabs, paneViews: { ...state.paneViews, [key]: view }, paperReaderRequest, ...(owner === state.primarySessionId ? view : {}) };
   }),
   dispatchPaperPrompt: (sessionId, prompt, autoSend = true) => set(state => ({
     paperDispatches: {

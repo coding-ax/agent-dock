@@ -1,6 +1,7 @@
 import Fastify from 'fastify';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { registerFsRoutes } from './fs-routes.js';
@@ -574,6 +575,89 @@ describe('session file preview security & formats', () => {
       expect((await sshApp.inject({ url: '/api/sessions/ses_1/fs/stat?path=watch.txt' })).statusCode).toBe(400);
     } finally {
       await app.close();
+      await sshApp.close();
+    }
+  });
+
+  it('exposes read-only /fs/git-status & /fs/git-diff with sensitive-file filtering, untracked diff synthesis, and path traversal guard', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'agentdock-fs-git-'));
+    directories.push(root);
+    const homeDir = join(root, 'home');
+    const repoDir = join(root, 'repo');
+    const plainDir = join(root, 'plain');
+    await mkdir(homeDir, { recursive: true });
+    await mkdir(repoDir, { recursive: true });
+    await mkdir(plainDir, { recursive: true });
+
+    const git = (args: string[]) => execFileSync('git', args, {
+      cwd: repoDir,
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test',
+        GIT_AUTHOR_EMAIL: 'test@example.com',
+        GIT_COMMITTER_NAME: 'Test',
+        GIT_COMMITTER_EMAIL: 'test@example.com'
+      }
+    });
+
+    git(['init', '-b', 'main']);
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 1;\n');
+    await writeFile(join(repoDir, 'notes.md'), '# Notes\n');
+    git(['add', 'app.ts', 'notes.md']);
+    git(['commit', '-m', 'init']);
+
+    // Modify tracked file, add untracked text file, and create sensitive .env file
+    await writeFile(join(repoDir, 'app.ts'), 'export const version = 2;\nexport const mobile = true;\n');
+    await writeFile(join(repoDir, 'new-feature.ts'), 'export const added = 42;\n');
+    await writeFile(join(repoDir, '.env'), 'API_SECRET=do_not_expose\n');
+
+    const repoApp = await buildApp({ cwd: repoDir, homeDir, tempDir: root });
+    const plainApp = await buildApp({ cwd: plainDir, homeDir, tempDir: root });
+    const sshApp = await buildApp({ cwd: repoDir, sshHost: 'remote-box', homeDir, tempDir: root });
+    try {
+      // Non-git directory degrades gracefully
+      const nonGit = await plainApp.inject({ url: '/api/sessions/ses_1/fs/git-status' });
+      expect(nonGit.statusCode).toBe(200);
+      expect(nonGit.json()).toMatchObject({ isGitRepo: false, entries: [] });
+
+      // Git repo status includes modified + untracked, excludes .env
+      const statusRes = await repoApp.inject({ url: '/api/sessions/ses_1/fs/git-status' });
+      expect(statusRes.statusCode).toBe(200);
+      const statusBody = statusRes.json();
+      expect(statusBody.isGitRepo).toBe(true);
+      expect(statusBody.branch).toBe('main');
+      const byPath = new Map(statusBody.entries.map((e: any) => [e.path, e]));
+      expect(byPath.get('app.ts')).toMatchObject({ status: 'modified' });
+      expect(byPath.get('new-feature.ts')).toMatchObject({ status: 'untracked' });
+      expect(byPath.has('.env')).toBe(false);
+
+      // Modified tracked file diff
+      const modDiff = await repoApp.inject({ url: '/api/sessions/ses_1/fs/git-diff?path=app.ts' });
+      expect(modDiff.statusCode).toBe(200);
+      const modBody = modDiff.json();
+      expect(modBody.additions).toBeGreaterThanOrEqual(2);
+      expect(modBody.deletions).toBeGreaterThanOrEqual(1);
+      expect(modBody.diff).toContain('-export const version = 1;');
+      expect(modBody.diff).toContain('+export const mobile = true;');
+
+      // Untracked file synthesizes unified diff
+      const untrackedDiff = await repoApp.inject({ url: '/api/sessions/ses_1/fs/git-diff?path=new-feature.ts' });
+      expect(untrackedDiff.statusCode).toBe(200);
+      const untrackedBody = untrackedDiff.json();
+      expect(untrackedBody.status).toBe('untracked');
+      expect(untrackedBody.additions).toBeGreaterThanOrEqual(1);
+      expect(untrackedBody.diff).toContain('+export const added = 42;');
+
+      // Security: sensitive file blocked (403), traversal/absolute blocked (400), SSH remote blocked (400)
+      expect((await repoApp.inject({ url: '/api/sessions/ses_1/fs/git-diff?path=.env' })).statusCode).toBe(403);
+      expect((await repoApp.inject({ url: '/api/sessions/ses_1/fs/git-diff?path=../etc/passwd' })).statusCode).toBe(400);
+      expect((await repoApp.inject({ url: '/api/sessions/ses_1/fs/git-diff?path=/etc/hosts' })).statusCode).toBe(400);
+      expect((await sshApp.inject({ url: '/api/sessions/ses_1/fs/git-status' })).statusCode).toBe(400);
+      expect((await sshApp.inject({ url: '/api/sessions/ses_1/fs/git-diff?path=app.ts' })).statusCode).toBe(400);
+    } finally {
+      await repoApp.close();
+      await plainApp.close();
       await sshApp.close();
     }
   });

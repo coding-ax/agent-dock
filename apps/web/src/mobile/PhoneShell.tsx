@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
+import { lazy, memo, Suspense, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode, type RefObject } from 'react';
 import { Check, ChevronLeft, ChevronRight, MessageSquarePlus } from 'lucide-react';
 import {
   GLOBAL_DECISION_INBOX_SESSION_ID,
@@ -50,7 +50,11 @@ import { closeAllSwipeRows } from './SwipeRow';
 import { useKeyboardState } from './useKeyboardState';
 import { useMobileCoverStore } from './shell-mode';
 import { SectionErrorBoundary } from '../error-boundary';
+import { useDockStore } from '../store';
+import { Spinner } from '../Loaders';
 import './mobile-shell.css';
+
+const PaperReaderPanel = lazy(() => import('../paper-reading/PaperReaderPanel'));
 
 export type MobilePushEntry =
   | { kind: 'workstream-detail'; workstreamId: string }
@@ -58,7 +62,26 @@ export type MobilePushEntry =
   | { kind: 'settings' }
   | { kind: 'nodes' }
   | { kind: 'terminal'; sessionId: string }
-  | { kind: 'files'; sessionId: string }
+  | {
+      kind: 'files';
+      sessionId: string;
+      filePath?: string;
+      startLine?: number;
+      endLine?: number;
+      previewNonce?: number;
+      title?: string;
+      fromDirectLink?: boolean;
+    }
+  | {
+      kind: 'paper';
+      sessionId: string;
+      filePath?: string;
+      paperId?: string;
+      title?: string;
+      page?: number;
+      anchorText?: string;
+      openNonce?: number;
+    }
   | { kind: 'raw'; sessionId: string };
 
 export interface PhoneShellProps {
@@ -175,6 +198,66 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
   const [recentAnswered, setRecentAnswered] = useState<RecentMobileDecision[]>([]);
   const [scrollBottomNonce, setScrollBottomNonce] = useState(0);
   const edgeSwipeRef = useRef<{ pointerId: number; x0: number; y0: number } | null>(null);
+
+  // Bridge shared desktop/chat file & PDF preview triggers (Markdown links, tool paths, attachments, citations) into Mobile Push pages.
+  const filePreviewRequest = useDockStore(state => state.filePreviewRequest);
+  const paperReaderRequest = useDockStore(state => state.paperReaderRequest);
+  const lastHandledFileSeqRef = useRef<number>(filePreviewRequest?.seq ?? 0);
+  const lastHandledPaperSeqRef = useRef<number>(paperReaderRequest?.seq ?? 0);
+
+  useEffect(() => {
+    if (!filePreviewRequest || filePreviewRequest.seq <= lastHandledFileSeqRef.current) return;
+    lastHandledFileSeqRef.current = filePreviewRequest.seq;
+    blurActiveEditableElement();
+    useMobileSheetStore.getState().closeSheet();
+    useMobileCoverStore.getState().closeTableCover();
+    setLongPressPayload(null);
+    closeAllSwipeRows();
+    const nextEntry: MobilePushEntry = {
+      kind: 'files',
+      sessionId: filePreviewRequest.sessionId,
+      filePath: filePreviewRequest.filePath,
+      startLine: filePreviewRequest.startLine,
+      endLine: filePreviewRequest.endLine,
+      previewNonce: filePreviewRequest.seq,
+      title: filePreviewRequest.title,
+      fromDirectLink: true
+    };
+    setPushStack(prev => {
+      const top = prev.at(-1);
+      if (top?.kind === 'files' && top.sessionId === nextEntry.sessionId) {
+        return [...prev.slice(0, -1), nextEntry];
+      }
+      return [...prev, nextEntry];
+    });
+  }, [filePreviewRequest]);
+
+  useEffect(() => {
+    if (!paperReaderRequest || paperReaderRequest.seq <= lastHandledPaperSeqRef.current) return;
+    lastHandledPaperSeqRef.current = paperReaderRequest.seq;
+    blurActiveEditableElement();
+    useMobileSheetStore.getState().closeSheet();
+    useMobileCoverStore.getState().closeTableCover();
+    setLongPressPayload(null);
+    closeAllSwipeRows();
+    const nextEntry: MobilePushEntry = {
+      kind: 'paper',
+      sessionId: paperReaderRequest.sessionId,
+      filePath: paperReaderRequest.filePath,
+      paperId: paperReaderRequest.paperId,
+      title: paperReaderRequest.title,
+      page: paperReaderRequest.page,
+      anchorText: paperReaderRequest.anchorText,
+      openNonce: paperReaderRequest.seq
+    };
+    setPushStack(prev => {
+      const top = prev.at(-1);
+      if (top?.kind === 'paper' && top.sessionId === nextEntry.sessionId) {
+        return [...prev.slice(0, -1), nextEntry];
+      }
+      return [...prev, nextEntry];
+    });
+  }, [paperReaderRequest]);
 
   const showToast = useCallback((
     text: string,
@@ -834,14 +917,121 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
             />
           )}
 
-          {(topPush.kind === 'terminal' || topPush.kind === 'files' || topPush.kind === 'raw') && (() => {
+          {(topPush.kind === 'terminal' || topPush.kind === 'files' || topPush.kind === 'paper' || topPush.kind === 'raw') && (() => {
             const target = sessions.find(s => s.id === topPush.sessionId)
               ?? (mainSession?.id === topPush.sessionId ? mainSession : primarySession);
+            const sshDisabledReason = target?.sshHost
+              ? L(
+                  `SSH 远端会话（${target.sshHost}）暂不支持文件浏览；请使用终端直接访问。`,
+                  `File preview is not yet supported for SSH remote sessions (${target.sshHost}); use Terminal instead.`
+                )
+              : undefined;
+
+            // Files & Paper Reader own a single unified touch-first topbar (no double header wasted space!)
+            if (topPush.kind === 'files') {
+              return (
+                <div data-testid="mobile-subpage-files" className="flex h-full min-h-0 flex-col overflow-hidden bg-canvas">
+                  {target ? (
+                    <FileExplorerPanel
+                      sessionId={target.id}
+                      cwd={target.cwd}
+                      initialPath={topPush.filePath}
+                      targetLine={topPush.startLine}
+                      targetEndLine={topPush.endLine}
+                      previewNonce={topPush.previewNonce}
+                      disabledReason={sshDisabledReason}
+                      mobileMode
+                      mobileOrigin={topPush.fromDirectLink ? 'direct-link' : 'browser'}
+                      onClose={popPage}
+                    />
+                  ) : (
+                    <>
+                      <header className="ui-phone-topbar relative flex shrink-0 items-center border-b border-zinc-200 bg-canvas px-1">
+                        <button
+                          type="button"
+                          data-testid="mobile-push-back"
+                          onClick={popPage}
+                          className="inline-flex h-11 items-center gap-0.5 rounded-xl px-2 text-[15.5px] font-medium text-zinc-900 active:bg-zinc-100"
+                        >
+                          <ChevronLeft size={22}/>
+                          <span>{L('对话', 'Chat')}</span>
+                        </button>
+                      </header>
+                      <div className="grid flex-1 place-items-center text-[14px] text-zinc-400">
+                        {L('会话已不存在', 'Session not found')}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            }
+
+            if (topPush.kind === 'paper') {
+              return (
+                <div data-testid="mobile-subpage-paper" className="flex h-full min-h-0 flex-col overflow-hidden bg-canvas">
+                  {target ? (
+                    <Suspense
+                      fallback={(
+                        <div className="flex h-full flex-col bg-canvas">
+                          <header className="ui-phone-topbar relative flex shrink-0 items-center border-b border-zinc-200 bg-canvas px-1">
+                            <button
+                              type="button"
+                              data-testid="mobile-push-back"
+                              onClick={popPage}
+                              className="inline-flex h-11 items-center gap-0.5 rounded-xl px-2 text-[15.5px] font-medium text-zinc-900 active:bg-zinc-100"
+                            >
+                              <ChevronLeft size={22}/>
+                              <span>{L('返回', 'Back')}</span>
+                            </button>
+                            <span className="pointer-events-none absolute inset-x-24 truncate text-center text-[15.5px] font-semibold">
+                              {topPush.title || L('阅读模式', 'Reading Mode')}
+                            </span>
+                          </header>
+                          <div className="grid flex-1 place-items-center">
+                            <Spinner size={18} label={L('加载 PDF 阅读器…', 'Loading PDF reader…')}/>
+                          </div>
+                        </div>
+                      )}
+                    >
+                      <PaperReaderPanel
+                        sessionId={target.id}
+                        chatSessionId={primarySession?.id ?? target.id}
+                        initialPath={topPush.filePath}
+                        initialPaperId={topPush.paperId}
+                        initialTitle={topPush.title}
+                        targetPage={topPush.page}
+                        targetAnchorText={topPush.anchorText}
+                        openNonce={topPush.openNonce}
+                        autoResume={false}
+                        disabledReason={sshDisabledReason}
+                        onClose={popPage}
+                      />
+                    </Suspense>
+                  ) : (
+                    <>
+                      <header className="ui-phone-topbar relative flex shrink-0 items-center border-b border-zinc-200 bg-canvas px-1">
+                        <button
+                          type="button"
+                          data-testid="mobile-push-back"
+                          onClick={popPage}
+                          className="inline-flex h-11 items-center gap-0.5 rounded-xl px-2 text-[15.5px] font-medium text-zinc-900 active:bg-zinc-100"
+                        >
+                          <ChevronLeft size={22}/>
+                          <span>{L('对话', 'Chat')}</span>
+                        </button>
+                      </header>
+                      <div className="grid flex-1 place-items-center text-[14px] text-zinc-400">
+                        {L('会话已不存在', 'Session not found')}
+                      </div>
+                    </>
+                  )}
+                </div>
+              );
+            }
+
             const title = topPush.kind === 'terminal'
               ? L('实时终端', 'Terminal')
-              : topPush.kind === 'files'
-                ? L('文件', 'Files')
-                : L('原始日志', 'Raw Logs');
+              : L('原始日志', 'Raw Logs');
             return (
               <div data-testid={`mobile-subpage-${topPush.kind}`} className="flex h-full flex-col bg-canvas">
                 <header className="ui-phone-topbar relative flex shrink-0 items-center border-b border-zinc-200 bg-canvas px-1">
@@ -870,12 +1060,6 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
                         herdrPaneId={target.engineMeta?.paneId}
                         active
                         focusNonce={1}
-                      />
-                    ) : topPush.kind === 'files' ? (
-                      <FileExplorerPanel
-                        sessionId={target.id}
-                        cwd={target.cwd}
-                        onClose={popPage}
                       />
                     ) : (
                       <RawLogPanel sessionId={target.id} active/>
