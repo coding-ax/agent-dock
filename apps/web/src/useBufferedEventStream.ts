@@ -5,7 +5,8 @@ import type { DockEvent, TaskRecoveryRecord } from './api';
 import { mergeEventBatch, prunePendingEvents } from './event-buffer';
 import { trackExternalEventSource } from './global-event-stream';
 import { buildSessionStreamUrl, getSessionNodeId } from './nodes/node-routing';
-import { createVisibilitySuspendController } from './visibility-suspend';
+import { getRealtimeWsClient, type RealtimeTransportMode } from './realtime-ws-client';
+import { createManagedStreamLifecycle, type ManagedStreamLifecycle } from './sse-slot-coordinator';
 import {
   createToolCallTracker,
   detectFileMutationFromToolEvent,
@@ -54,8 +55,9 @@ export function shouldEnableSessionEventStream(input: {
   isSuccess: boolean;
   hasData: boolean;
   isRemoteNodeOffline: boolean;
+  active?: boolean;
 }): boolean {
-  return (input.isSuccess || input.hasData) && !input.isRemoteNodeOffline;
+  return input.active !== false && (input.isSuccess || input.hasData) && !input.isRemoteNodeOffline;
 }
 
 /**
@@ -171,10 +173,15 @@ export function useBufferedEventStream(options: {
   const pluginInteractionHandler = useMemoizedFn(onOutputPluginInteraction ?? (() => undefined));
   const reconnect = useMemoizedFn(onReconnect ?? (() => undefined));
 
-  // 这里保留 useEffect：订阅 EventSource 属于「与 React 外部系统同步」，是 Effect 的
+  // 这里保留 useEffect：订阅实时事件流（WS 优先 + SSE 降级）属于「与 React 外部系统同步」，是 Effect 的
   // 正当用途，ahooks 没有语义更贴切的封装（useRequest / useMount 都不匹配长连接生命周期）。
   useEffect(() => {
-    if (!sessionId || !enabled || typeof EventSource === 'undefined') return;
+    if (!sessionId || !enabled) return;
+    const wsClient = getRealtimeWsClient();
+    const wsAvailable = wsClient.isAvailable();
+    const sseAvailable = typeof EventSource !== 'undefined';
+    if (!wsAvailable && !sseAvailable) return;
+
     const queryKey = ['events', sessionId];
     const cached = queryClient.getQueryData<DockEvent[]>(queryKey) ?? [];
     const initialLastSequence = cached.reduce(
@@ -182,6 +189,10 @@ export function useBufferedEventStream(options: {
       0
     );
     let stream: EventSource | null = null;
+    let lifecycle: ManagedStreamLifecycle | null = null;
+    let wsUnsub: (() => void) | null = null;
+    let wsModeUnsub: (() => void) | null = null;
+    let hadSseFallback = false;
     let disposed = false;
     let denied = false;
 
@@ -222,11 +233,17 @@ export function useBufferedEventStream(options: {
       queue.applySnapshotFloor(upToSequence);
     });
 
-    const receive = (message: MessageEvent<string>) => {
-      if (typeof message.data !== 'string' || !message.data) return;
-      let event: DockEvent;
-      try { event = JSON.parse(message.data) as DockEvent; }
-      catch { return; }
+    const getLatestCursor = (): number => {
+      const latestCached = queryClient.getQueryData<DockEvent[]>(queryKey) ?? [];
+      for (const event of latestCached) {
+        if (typeof event.sequence === 'number') {
+          queue.advanceLastSequence(event.sequence);
+        }
+      }
+      return queue.getLastSequence();
+    };
+
+    const handleSessionEvent = (event: DockEvent) => {
       const enqueued = queue.enqueue(event);
       if (enqueued && !frame) frame = requestAnimationFrame(flush);
       if (event.type === 'tool_call') {
@@ -244,6 +261,14 @@ export function useBufferedEventStream(options: {
         }
       }
       sidecar(event);
+    };
+
+    const receive = (message: MessageEvent<string>) => {
+      if (typeof message.data !== 'string' || !message.data) return;
+      let event: DockEvent;
+      try { event = JSON.parse(message.data) as DockEvent; }
+      catch { return; }
+      handleSessionEvent(event);
     };
 
     const receiveRecovery = (message: MessageEvent<string>) => {
@@ -287,14 +312,8 @@ export function useBufferedEventStream(options: {
     };
 
     const openStream = () => {
-      if (disposed || denied || stream) return;
-      const latestCached = queryClient.getQueryData<DockEvent[]>(queryKey) ?? [];
-      for (const event of latestCached) {
-        if (typeof event.sequence === 'number') {
-          queue.advanceLastSequence(event.sequence);
-        }
-      }
-      const nextStream = new EventSource(buildSessionStreamUrl(sessionId, queue.getLastSequence(), effectiveNodeId));
+      if (disposed || denied || stream || !sseAvailable) return;
+      const nextStream = new EventSource(buildSessionStreamUrl(sessionId, getLatestCursor(), effectiveNodeId));
       stream = nextStream;
       trackExternalEventSource('session', 1);
       activeOnOpen = createReconnectNotifier(reconnect);
@@ -304,32 +323,126 @@ export function useBufferedEventStream(options: {
       nextStream.addEventListener('output_plugin_interaction', receiveOutputPluginInteraction as EventListener);
     };
 
+    const stopSseFallback = () => {
+      if (lifecycle) {
+        lifecycle.dispose();
+        lifecycle = null;
+      }
+      closeStream();
+    };
+
+    const startSseFallback = () => {
+      if (disposed || denied || !sseAvailable || lifecycle) return;
+      // 跨标签页槽位协调 + 后台挂起（#25 / #211）：
+      // - 同源新标签页激活时，后台标签页立即让出会话 SSE 槽位；单标签页切去其他应用保留 15s 宽限期；
+      // - plain HTTP/1.1 下全源外部 SSE 严格封顶，始终为上传与 /send 留出空闲连接槽位；
+      // - 回到前台或重新聚焦时带最新 after 增量续连并触发 onReconnect 同步任务态。
+      lifecycle = createManagedStreamLifecycle({
+        kind: 'session',
+        onSuspend: () => {
+          if (frame) {
+            cancelAnimationFrame(frame);
+            frame = 0;
+          }
+          flush();
+          closeStream();
+        },
+        onResume: () => {
+          if (disposed || denied) return;
+          openStream();
+          reconnect();
+        }
+      });
+
+      if (lifecycle.isActive()) {
+        openStream();
+      }
+    };
+
+    const stopWsSubscription = () => {
+      if (wsModeUnsub) {
+        wsModeUnsub();
+        wsModeUnsub = null;
+      }
+      if (wsUnsub) {
+        wsUnsub();
+        wsUnsub = null;
+      }
+    };
+
     // 访问门拒绝（401/403）后立刻断开：否则 EventSource 会按浏览器内置退避无限重连，
     // 凭证不会凭空恢复，重连只是持续制造 401。拒绝事件由 api 层 fetch 统一派发。
     const closeOnDenied = () => {
       denied = true;
-      closeStream();
+      stopWsSubscription();
+      stopSseFallback();
     };
     window.addEventListener('agentdock:web-access-denied', closeOnDenied);
 
-    // 后台标签页停留超过宽限期后主动释放会话 SSE 槽位，回到前台后带最新 after 增量续连并刷新任务态（#25）。
-    const visibility = createVisibilitySuspendController({
-      onSuspend: () => {
-        if (frame) {
-          cancelAnimationFrame(frame);
-          frame = 0;
-        }
-        flush();
-        closeStream();
-      },
-      onResume: () => {
+    if (wsAvailable) {
+      const syncWithWsMode = (nextMode: RealtimeTransportMode) => {
         if (disposed || denied) return;
-        openStream();
-        reconnect();
-      }
-    });
+        if (nextMode === 'sse-fallback') {
+          hadSseFallback = true;
+          startSseFallback();
+        } else if (nextMode === 'ws') {
+          if (hadSseFallback) {
+            hadSseFallback = false;
+            stopSseFallback();
+            reconnect();
+          } else {
+            stopSseFallback();
+          }
+        }
+      };
 
-    openStream();
+      try {
+        wsModeUnsub = wsClient.onModeChange(syncWithWsMode);
+        wsUnsub = wsClient.subscribeSession({
+          sessionId,
+          nodeId: effectiveNodeId,
+          getAfter: getLatestCursor,
+          onEvent: (eventName, data) => {
+            if (disposed || denied) return;
+            if (eventName === 'recovery') {
+              const record = data as TaskRecoveryRecord;
+              if (record && typeof record.id === 'string') recoveryHandler(record);
+              return;
+            }
+            if (eventName === 'output_plugin_interaction') {
+              const record = data as OutputPluginInteractionStreamEvent;
+              if (record && typeof record.pluginId === 'string' && typeof record.instanceId === 'string') {
+                pluginInteractionHandler(record);
+              }
+              return;
+            }
+            if (data && typeof data === 'object') {
+              handleSessionEvent(data as DockEvent);
+            }
+          },
+          onReconnect: () => {
+            if (!disposed && !denied) reconnect();
+          },
+          onError: code => {
+            if (disposed || denied) return;
+            // 除权限拒绝外，任何单会话 WS 订阅异常（远端流错误/背压溢出/回放异常等）立即无感退化到既有 SSE 链路
+            if (code !== 'FORBIDDEN') {
+              stopWsSubscription();
+              hadSseFallback = true;
+              startSseFallback();
+              reconnect();
+            }
+          }
+        });
+        syncWithWsMode(wsClient.getMode());
+      } catch {
+        stopWsSubscription();
+        hadSseFallback = true;
+        startSseFallback();
+      }
+    } else {
+      startSseFallback();
+    }
 
     return () => {
       disposed = true;
@@ -339,13 +452,13 @@ export function useBufferedEventStream(options: {
       }
       toolTracker.clear();
       unregisterSnapshotListener();
-      visibility.dispose();
+      stopWsSubscription();
+      stopSseFallback();
       window.removeEventListener('agentdock:web-access-denied', closeOnDenied);
       if (frame) cancelAnimationFrame(frame);
       // 收尾时把残余事件写进**本次订阅的** queryKey：sessionId 变化时这个 cleanup
       // 先于新 effect 执行，闭包里的 queryKey 仍指向旧会话，不会串台。
       flush();
-      closeStream();
     };
   }, [sessionId, effectiveNodeId, enabled, runId, queryClient]);
 }

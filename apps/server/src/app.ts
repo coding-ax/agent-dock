@@ -70,6 +70,7 @@ import type { ProjectSummaryService } from './project-summary/service.js';
 import { registerThemeRoutes } from './themes/routes.js';
 import type { ThemeService } from './themes/service.js';
 import { registerGlobalEventsStreamRoute } from './events-stream.js';
+import { registerRealtimeEventsWebSocket } from './realtime-ws.js';
 import { closeAllSseStreams, openSseStream, parseStreamAfter, streamSessionEvents } from './sse-stream.js';
 import { registerTaskRecoveryRoutes } from './task-recovery/routes.js';
 import type { TaskRecoveryService } from './task-recovery/service.js';
@@ -349,6 +350,18 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   // 可交互终端走 WebSocket（upgrade 不经 Fastify onRequest，鉴权在 registerTerminalWebSockets 内手工完成）。
   const terminalManager = registerTerminalWebSockets(app.server, runtime, { webAuth: options.webAuth, nodes: options.nodes });
   if (options.nodes) registerNodeWebSockets(app.server, options.nodes, { webAuth: options.webAuth });
+  // 多路复用实时事件 WebSocket（WS /api/events/ws，严格按路径与终端/节点联邦 WS 隔离，并保留全部既有 SSE 端点）。
+  const realtimeWs = registerRealtimeEventsWebSocket(app.server, {
+    runtime,
+    notifications: options.notifications,
+    themes: options.themes,
+    locale: options.system?.locale,
+    nodes: options.nodes,
+    boards: options.boards,
+    taskRecovery: options.taskRecovery,
+    outputPlugins: options.outputPlugins ?? options.askUserQuestion?.outputPlugins,
+    webAuth: options.webAuth
+  });
   // 兜底 parser：任何未显式注册的类型都按原始 Buffer 交给路由。
   app.addContentTypeParser('*', { parseAs: 'buffer' }, (_request, body, done) => done(null, body));
   // Fastify 内置的 text/plain parser 默认会解析成 string；上传与节点代理透传路由必须拿到原始 Buffer，
@@ -371,7 +384,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       done(failure);
     }
   });
-  app.addHook('preClose', async () => { loopDelay.disable(); closeAllSseStreams(streams); terminalManager.closeAll(); });
+  app.addHook('preClose', async () => { loopDelay.disable(); closeAllSseStreams(streams); realtimeWs.closeAll(); terminalManager.closeAll(); });
 
   // 节点级入站鉴权与防环路守卫（无论是否启用 webAuth，携带节点专用头时一律 fail-closed 严格校验）
   app.addHook('onRequest', async (request, reply) => {
@@ -542,6 +555,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
       uptimeSec: Math.max(0, Math.floor((Date.now() - startedAtMs) / 1000)),
       eventLoopLagMs: Number((meanNs / 1e6).toFixed(2)),
       openSseStreams: streams.size,
+      openWsStreams: realtimeWs.getOpenCount(),
       activeDrivers: runtimeDiag.activeDrivers,
       activeTurns: runtimeDiag.activeTurns
     };

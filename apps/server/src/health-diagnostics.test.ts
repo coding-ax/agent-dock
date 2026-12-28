@@ -3,6 +3,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { AddressInfo } from 'node:net';
+import { WebSocket } from 'ws';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { buildApp } from './app.js';
@@ -38,12 +39,14 @@ describe('GET /health runtime diagnostics (#26)', () => {
       'eventLoopLagMs',
       'ok',
       'openSseStreams',
+      'openWsStreams',
       'uptimeSec'
     ]);
     expect(before.ok).toBe(true);
     expect(typeof before.uptimeSec).toBe('number');
     expect(typeof before.eventLoopLagMs).toBe('number');
     expect(before.openSseStreams).toBe(0);
+    expect(before.openWsStreams).toBe(0);
     expect(before.activeDrivers).toBe(0);
     expect(before.activeTurns).toBe(0);
 
@@ -53,15 +56,35 @@ describe('GET /health runtime diagnostics (#26)', () => {
     const reader = sse.body!.getReader();
     await reader.read();
 
-    const during = await (await fetch(`${baseUrl}/health`)).json() as { openSseStreams: number };
+    const during = await (await fetch(`${baseUrl}/health`)).json() as { openSseStreams: number; openWsStreams: number };
     expect(during.openSseStreams).toBe(1);
+    expect(during.openWsStreams).toBe(0);
 
     controller.abort();
     await reader.cancel().catch(() => undefined);
     await new Promise(resolve => setTimeout(resolve, 60));
 
-    const after = await (await fetch(`${baseUrl}/health`)).json() as { openSseStreams: number };
+    const after = await (await fetch(`${baseUrl}/health`)).json() as { openSseStreams: number; openWsStreams: number };
     expect(after.openSseStreams).toBe(0);
+    expect(after.openWsStreams).toBe(0);
+
+    // Open a multiplexed realtime WebSocket stream and verify openWsStreams increments to 1 and openSseStreams stays 0
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/api/events/ws`);
+    await new Promise<void>((resolve, reject) => {
+      ws.once('open', () => resolve());
+      ws.once('error', reject);
+    });
+    const duringWs = await (await fetch(`${baseUrl}/health`)).json() as { openSseStreams: number; openWsStreams: number };
+    expect(duringWs.openWsStreams).toBe(1);
+    expect(duringWs.openSseStreams).toBe(0);
+
+    ws.close();
+    await new Promise<void>(resolve => ws.once('close', () => resolve()));
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    const afterWs = await (await fetch(`${baseUrl}/health`)).json() as { openSseStreams: number; openWsStreams: number };
+    expect(afterWs.openWsStreams).toBe(0);
+    expect(afterWs.openSseStreams).toBe(0);
     await runtime.shutdown();
   });
 });

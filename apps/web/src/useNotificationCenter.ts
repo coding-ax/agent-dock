@@ -143,34 +143,121 @@ export function useNotificationCenter(options: {
     };
   }, [navigate]);
 
-  // 周期性上报活跃心跳（供服务端「仅离开电脑时推远程」使用）
+  // 周期性上报活跃心跳（供服务端「仅离开电脑时推远程」使用）：
+  // - 严格单在途（in-flight guard）+ 10s 超时中止，阻断网络/连接池抖动时的队列堆积（#211）；
+  // - 失焦/后台标签页状态变化立即上报一次 `focused: false`，之后不再每 15s 空转重复心跳；
+  // - 仅卸载/关闭前最终离焦信标使用 `keepalive: true`。
   useEffect(() => {
     if (!enabled) return;
     const clientId = getOrCreateClientId();
-    const report = (focusedOverride?: boolean) => {
+    type PresenceBody = { clientId: string; focused: boolean; activeSessionId?: string };
+    const samePresence = (a: PresenceBody | null, b: PresenceBody | null) => Boolean(
+      a && b && a.focused === b.focused && a.activeSessionId === b.activeSessionId
+    );
+
+    let disposed = false;
+    let inFlight = false;
+    let inFlightBody: PresenceBody | null = null;
+    let inFlightAbort: AbortController | null = null;
+    let inFlightTimeout: ReturnType<typeof setTimeout> | null = null;
+    let pendingBody: PresenceBody | null = null;
+
+    const clearInFlightTimeout = () => {
+      if (inFlightTimeout !== null) {
+        clearTimeout(inFlightTimeout);
+        inFlightTimeout = null;
+      }
+    };
+
+    const buildBody = (focused: boolean): PresenceBody => ({
+      clientId,
+      focused,
+      ...(viewRef.current.primarySessionId ? { activeSessionId: viewRef.current.primarySessionId } : {})
+    });
+
+    const flush = (body: PresenceBody) => {
+      if (disposed) return;
+      inFlight = true;
+      inFlightBody = body;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      inFlightAbort = controller;
+      clearInFlightTimeout();
+      if (controller) {
+        inFlightTimeout = setTimeout(() => {
+          inFlightTimeout = null;
+          try { controller.abort(); } catch { /* ignore */ }
+        }, 10_000);
+      }
+
+      void Promise.resolve(
+        api.reportNotificationPresence(body, controller ? { signal: controller.signal } : undefined)
+      )
+        .catch(() => undefined)
+        .finally(() => {
+          if (inFlightAbort === controller) {
+            clearInFlightTimeout();
+            inFlightAbort = null;
+          }
+          const finishedBody = inFlightBody;
+          inFlight = false;
+          inFlightBody = null;
+          if (disposed) return;
+          const next = pendingBody;
+          pendingBody = null;
+          if (next && !samePresence(next, finishedBody)) {
+            flush(next);
+          }
+        });
+    };
+
+    const report = (focusedOverride?: boolean, periodic = false) => {
       const focused = focusedOverride ?? (
         desktopFocusedRef.current ?? (document.visibilityState === 'visible' && document.hasFocus())
       );
-      void api.reportNotificationPresence({
-        clientId,
-        focused,
-        ...(viewRef.current.primarySessionId ? { activeSessionId: viewRef.current.primarySessionId } : {})
-      });
+      if (periodic && !focused) return;
+      const body = buildBody(focused);
+      if (inFlight) {
+        if (!periodic) {
+          pendingBody = samePresence(body, inFlightBody) ? null : body;
+        }
+        return;
+      }
+      flush(body);
     };
+
+    const sendUnloadAway = () => {
+      pendingBody = null;
+      clearInFlightTimeout();
+      if (inFlightAbort) {
+        try { inFlightAbort.abort(); } catch { /* ignore */ }
+        inFlightAbort = null;
+      }
+      const alreadySendingAway = inFlight && inFlightBody?.focused === false;
+      inFlight = false;
+      inFlightBody = null;
+      if (!alreadySendingAway) {
+        void api.reportNotificationPresence(buildBody(false), { keepalive: true });
+      }
+    };
+
     report();
-    const timer = window.setInterval(() => report(), 15_000);
+    const timer = window.setInterval(() => report(undefined, true), 15_000);
     const onFocus = () => report(true);
     const onBlur = () => report(false);
     const onVisibility = () => report(document.visibilityState === 'visible' && document.hasFocus());
+    const onPageHide = () => sendUnloadAway();
     window.addEventListener('focus', onFocus);
     window.addEventListener('blur', onBlur);
+    window.addEventListener('pagehide', onPageHide);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      disposed = true;
       window.clearInterval(timer);
       window.removeEventListener('focus', onFocus);
       window.removeEventListener('blur', onBlur);
+      window.removeEventListener('pagehide', onPageHide);
       document.removeEventListener('visibilitychange', onVisibility);
-      report(false);
+      sendUnloadAway();
     };
   }, [enabled]);
 

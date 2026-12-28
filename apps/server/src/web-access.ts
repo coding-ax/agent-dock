@@ -224,5 +224,6 @@ export function sessionTokenAllows(method: string, pathname: string, sessionId: 
     || pathname === '/api/themes/stream'
     || pathname === '/api/notifications/stream'
     || pathname === '/api/events/stream'
+    || pathname === '/api/events/ws'
     || pathname === '/api/task-recovery/config';
 }

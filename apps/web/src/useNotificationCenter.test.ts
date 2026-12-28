@@ -92,11 +92,11 @@ vi.mock('ahooks', () => ({
   }
 }));
 
-const reportNotificationPresenceMock = vi.fn(async (_input?: unknown) => ({ ok: true }));
+const reportNotificationPresenceMock = vi.fn(async (_input?: unknown, _options?: unknown) => ({ ok: true }));
 
 vi.mock('./api', () => ({
   api: {
-    reportNotificationPresence: (input: unknown) => reportNotificationPresenceMock(input)
+    reportNotificationPresence: (input: unknown, options?: unknown) => reportNotificationPresenceMock(input, options)
   }
 }));
 
@@ -318,7 +318,7 @@ describe('useNotificationCenter + useDocumentTitle: 解耦页签标题提醒、�
     expect(env.doc.title).toBe('会话 A - AgentDock');
 
     const sse = FakeEventSource.instances[0]!;
-    expect(sse.url).toBe('/api/events/stream?channels=notifications,themes,locale');
+    expect(sse.url).toBe('/api/events/stream?channels=notifications,themes,locale,nodes');
 
     // 1. 切到后台标签页，此时没有后台通知 → 标题保持清爽
     env.setBackgroundTab();
@@ -612,5 +612,46 @@ describe('useNotificationCenter + useDocumentTitle: 解耦页签标题提醒、�
     expect(navigate).toHaveBeenCalledWith('ses-main');
     expect(useCompanionStore.getState().ceremony?.handoffId).toBe('ahand_99');
     useCompanionStore.getState().closeCeremony();
+  });
+
+  it('guards reportNotificationPresence with single in-flight limit, coalesces state changes, and skips unfocused periodic polls (#211)', async () => {
+    const env = createBrowserEnv();
+    const deferredResolvers: Array<() => void> = [];
+    reportNotificationPresenceMock.mockImplementation(() => new Promise<{ ok: true }>(resolve => {
+      deferredResolvers.push(() => resolve({ ok: true }));
+    }));
+
+    hookRuntime.render(() => {
+      useNotificationCenter({ enabled: true, primarySessionId: 'ses-a', onNavigateSession: vi.fn() });
+    });
+
+    // Initial mount sends exactly 1 presence POST
+    expect(reportNotificationPresenceMock).toHaveBeenCalledTimes(1);
+    expect(reportNotificationPresenceMock.mock.calls[0]?.[0]).toMatchObject({ focused: true, activeSessionId: 'ses-a' });
+    expect((reportNotificationPresenceMock.mock.calls[0]?.[1] as { keepalive?: boolean } | undefined)?.keepalive).toBeUndefined();
+
+    // While the first request is stalled in-flight: 60s of 15s ticks + rapid focus/blur events must NOT pile up requests!
+    vi.advanceTimersByTime(60_000);
+    env.setFocus(false);
+    env.setFocus(true);
+    env.setFocus(false);
+    expect(reportNotificationPresenceMock).toHaveBeenCalledTimes(1);
+
+    // Once the first request settles, at most 1 coalesced latest state (focused: false) is sent
+    deferredResolvers.shift()?.();
+    await flushMicrotasks();
+    expect(reportNotificationPresenceMock).toHaveBeenCalledTimes(2);
+    expect(reportNotificationPresenceMock.mock.calls[1]?.[0]).toMatchObject({ focused: false });
+
+    // Settle the away report, then advance 45s while unfocused: background tab must NOT spam periodic focused:false POSTs
+    deferredResolvers.shift()?.();
+    await flushMicrotasks();
+    vi.advanceTimersByTime(45_000);
+    expect(reportNotificationPresenceMock).toHaveBeenCalledTimes(2);
+
+    // Unmount uses keepalive:true for final unload beacon
+    hookRuntime.reset();
+    expect(reportNotificationPresenceMock).toHaveBeenCalledTimes(3);
+    expect(reportNotificationPresenceMock.mock.calls[2]?.[1]).toMatchObject({ keepalive: true });
   });
 });

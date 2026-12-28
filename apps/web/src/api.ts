@@ -2974,7 +2974,16 @@ export const api = {
   notificationsConfig: () => json<NotificationConfigState>('/api/notifications/config', undefined, true),
   saveNotificationsConfig: (body: NotificationServerConfig) => json<NotificationConfigState>('/api/notifications/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   testNotificationChannel: (body: { channel: 'lark' | 'webhook' | 'command'; webhookId?: string; draftConfig?: NotificationServerConfig }) => json<NotificationTestResult>('/api/notifications/test', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  reportNotificationPresence: (body: { clientId: string; focused: boolean; activeSessionId?: string }) => fetch('/api/notifications/presence', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), keepalive: true }).catch(() => undefined),
+  reportNotificationPresence: (
+    body: { clientId: string; focused: boolean; activeSessionId?: string },
+    options?: { keepalive?: boolean; signal?: AbortSignal }
+  ) => fetch('/api/notifications/presence', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    ...(options?.keepalive ? { keepalive: true } : {}),
+    ...(options?.signal ? { signal: options.signal } : {})
+  }).catch(() => undefined),
   larkBotChats: (appId: string, options?: { all?: boolean; refresh?: boolean; pageToken?: string }, nodeId?: string) => {
     const query = new URLSearchParams();
     if (options?.all) query.set('all', '1');
