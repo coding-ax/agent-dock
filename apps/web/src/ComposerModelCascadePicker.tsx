@@ -398,7 +398,7 @@ export function ComposerModelCascadePicker({
             : refreshingModels && effectiveEngine !== 'herder'
               ? L('正在读取模型列表…', 'Loading available models…')
               : effectiveEngine === 'herder'
-                ? L('终端模式支持直接输入任意模型 ID，或在 Agent 设置中补充常用模型', 'Enter any model ID above or add Extra Models in Agent Settings')
+                ? L('Herdr 模式下可直接输入任意模型 ID，或在 Agent 设置中补充常用模型', 'Herdr supports entering any model ID above or adding Extra Models in Agent Settings')
                 : modelReadiness.kind === 'ready'
                   ? (allowCustomModel
                       ? L('可在上方直接输入模型 ID，或在 Agent 设置中添加常用模型', 'Enter any model ID above or add Extra Models in Settings')

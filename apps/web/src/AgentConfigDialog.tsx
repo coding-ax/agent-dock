@@ -639,7 +639,7 @@ export function AgentsManagePanel({
                     `Execution engine inherits global default: ${globalEngineLabel}`
                   )}
                   overrideSummary={L(
-                    `当前 Agent 单独覆写为 ${selected!.engine === 'herder' ? '终端直连模式' : '结构化模式'}（全局默认：${globalEngineLabel}）`,
+                    `当前 Agent 单独覆写为 ${selected!.engine === 'herder' ? 'Herdr' : 'ACPX'}（全局默认：${globalEngineLabel}）`,
                     `This Agent overrides engine to ${selected!.engine === 'herder' ? 'Herdr (Direct CLI)' : 'ACPX'} (global default: ${globalEngineLabel})`
                   )}
                   onJumpToGlobal={() => navigateDeep({
@@ -785,7 +785,7 @@ export function AgentsManagePanel({
                       `Execution engine inherits global default: ${globalEngineLabel}`
                     )}
                     overrideSummary={L(
-                      `当前 Agent 单独覆写为 ${selected.engine === 'herder' ? '终端直连模式' : '结构化模式'}（全局默认：${globalEngineLabel}）`,
+                      `当前 Agent 单独覆写为 ${selected.engine === 'herder' ? 'Herdr' : 'ACPX'}（全局默认：${globalEngineLabel}）`,
                       `This Agent overrides engine to ${selected.engine === 'herder' ? 'Herdr (Direct CLI)' : 'ACPX'} (global default: ${globalEngineLabel})`
                     )}
                     onJumpToGlobal={() => navigateDeep({

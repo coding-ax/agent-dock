@@ -1109,12 +1109,12 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   }, [onChange]);
 
   const modelSwitchDisabledTooltip = L(
-    '终端模式不支持会话运行中切换模型；请新建或重启会话时指定',
-    'Terminal mode does not support live model switching; pick a model when starting a new session'
+    'Herdr 引擎不支持会话运行中切换模型；请在新建或重启会话时指定',
+    'Herdr does not support live model switching; pick a model when starting a new session'
   );
   const reasoningSwitchDisabledTooltip = L(
-    '终端模式不支持会话运行中切换思考深度；请新建或重启会话时指定',
-    'Terminal mode does not support live reasoning switching; pick it when starting a new session'
+    'Herdr 引擎不支持会话运行中切换思考深度；请在新建或重启会话时指定',
+    'Herdr does not support live reasoning switching; pick it when starting a new session'
   );
   const effectiveEngine: ExecutionEngineId = engine ?? 'acpx';
   const effectiveOrchestratorMode: SessionOrchestratorMode = orchestratorMode ?? 'off';
@@ -1332,7 +1332,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
         <div data-testid="composer-engine-popover" className={useMobileSheet ? 'flex min-h-0 flex-1 flex-col' : undefined} onKeyDown={event => { if (event.key === 'Escape') { event.preventDefault(); setPanel(undefined); } }}>
           <div className={`flex shrink-0 items-center border-b border-zinc-200 ${useMobileSheet ? 'px-4 py-2.5' : 'px-3 py-2.5'}`}>
             <Cpu size={14} strokeWidth={1.75} className="mr-2 shrink-0 text-zinc-500"/>
-            <span className="text-body font-semibold text-zinc-900">{L('选择运行方式（创建会话后固定）', 'Select Run Mode (fixed on creation)')}</span>
+            <span className="text-body font-semibold text-zinc-900">{L('执行引擎', 'Execution Engine')}</span>
             {sheetCloseButton}
           </div>
           <div className={`overflow-y-auto overscroll-contain ${useMobileSheet ? 'min-h-0 flex-1 space-y-1.5 p-3' : 'space-y-1 p-1.5'}`}>
@@ -1340,23 +1340,23 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
               <span className="mt-0.5 w-4 shrink-0 text-accent">{effectiveEngine === 'acpx' && <Check size={14} strokeWidth={1.75}/>}</span>
               <span className="min-w-0 flex-1">
                 <span className="flex flex-wrap items-center gap-1.5 text-body font-semibold text-zinc-900">
-                  <span>{L('结构化模式', 'Structured Mode')}</span>
+                  <span>ACPX</span>
                 </span>
-                <span className="mt-0.5 block text-caption text-zinc-500">{L('结构化工具卡、思考流、动态模型与运行中随时切换模型。', 'Structured tool cards, thinking stream, and live model switching.')}</span>
+                <span className="mt-0.5 block text-caption text-zinc-500">{L('结构化工具卡、思考流与会话内热切模型。', 'Structured tool cards, thinking stream, and live model switching.')}</span>
               </span>
             </button>
             <button type="button" data-testid="composer-engine-option-herder" onClick={() => { onEngineChange('herder'); setPanel(undefined); }} className={`ui-press flex w-full items-start gap-2.5 text-left transition-colors ${useMobileSheet ? 'min-h-[56px] rounded-xl px-3 py-3' : 'rounded-lg px-2.5 py-2'} ${effectiveEngine === 'herder' ? 'bg-zinc-100' : 'hover:bg-zinc-100'}`}>
               <span className="mt-0.5 w-4 shrink-0 text-accent">{effectiveEngine === 'herder' && <Check size={14} strokeWidth={1.75}/>}</span>
               <span className="min-w-0 flex-1">
                 <span className="flex flex-wrap items-center gap-1.5 text-body font-semibold text-zinc-900">
-                  <span>{L('终端模式', 'Terminal Mode')}</span>
+                  <span>Herdr</span>
                   {!herderAvailable && (
                     <span className="rounded-md bg-zinc-100 px-1.5 py-px text-micro text-warning">
                       {L('未安装 · 可一键安装', 'Not installed · 1-Click')}
                     </span>
                   )}
                 </span>
-                <span className="mt-0.5 block text-caption text-zinc-500">{L('直接驱动本地 CLI 工具，支持实时终端完整交互。', 'Runs local CLI tools directly with full live terminal interaction.')}</span>
+                <span className="mt-0.5 block text-caption text-zinc-500">{L('直驱本地原生 CLI，支持实时终端完整交互。', 'Runs local native CLIs directly with live terminal interaction.')}</span>
               </span>
             </button>
           </div>
@@ -1947,7 +1947,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
 
   const buildPhoneEngineSheetFrame = useCallback((asPush: boolean) => ({
     id: 'phone-composer-engine',
-    title: L('选择运行方式', 'Run Mode'),
+    title: L('执行引擎', 'Execution Engine'),
     subtitle: L('创建会话后固定', 'Fixed on creation'),
     detent: 'half' as const,
     testId: 'mobile-engine-sheet',
@@ -1965,8 +1965,8 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
         >
           <Cpu size={18} className="mt-0.5 shrink-0 text-zinc-500"/>
           <span className="min-w-0 flex-1">
-            <span className="block text-[15px] font-medium text-zinc-900">{L('结构化模式', 'Structured Mode')}</span>
-            <span className="mt-0.5 block text-caption text-zinc-500">{L('结构化工具卡、思考流与运行中随时切换模型。', 'Structured tool cards, thinking stream & live model switch.')}</span>
+            <span className="block text-[15px] font-medium text-zinc-900">ACPX</span>
+            <span className="mt-0.5 block text-caption text-zinc-500">{L('结构化工具卡、思考流与会话内热切模型。', 'Structured tool cards, thinking stream & live model switch.')}</span>
           </span>
           {effectiveEngine === 'acpx' && <Check size={18} className="mt-0.5 shrink-0 text-accent"/>}
         </button>
@@ -1983,14 +1983,14 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
           <TerminalIcon size={18} className="mt-0.5 shrink-0 text-zinc-500"/>
           <span className="min-w-0 flex-1">
             <span className="flex flex-wrap items-center gap-1.5 text-[15px] font-medium text-zinc-900">
-              <span>{L('终端模式', 'Terminal Mode')}</span>
+              <span>Herdr</span>
               {!herderAvailable && (
                 <span className="rounded-md bg-zinc-100 px-1.5 py-px text-micro text-warning">
                   {L('未安装', 'Not installed')}
                 </span>
               )}
             </span>
-            <span className="mt-0.5 block text-caption text-zinc-500">{L('直接驱动本地 CLI 工具，支持实时终端完整交互。', 'Runs local CLI tools directly with live terminal interaction.')}</span>
+            <span className="mt-0.5 block text-caption text-zinc-500">{L('直驱本地原生 CLI，支持实时终端完整交互。', 'Runs local native CLIs directly with live terminal interaction.')}</span>
           </span>
           {effectiveEngine === 'herder' && <Check size={18} className="mt-0.5 shrink-0 text-accent"/>}
         </button>
@@ -2477,7 +2477,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                       {effectiveEngine === 'herder'
                         ? <TerminalIcon size={12} strokeWidth={1.75} className="shrink-0"/>
                         : <Cpu size={12} strokeWidth={1.75} className="shrink-0"/>}
-                      <span>{effectiveEngine === 'herder' ? L('终端', 'Terminal') : L('结构化', 'Structured')}</span>
+                      <span>{effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}</span>
                       <ChevronDown size={11} className="shrink-0 text-zinc-400"/>
                     </button>
                   ) : showSessionEngineBadge ? (
@@ -2489,7 +2489,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                       {effectiveEngine === 'herder'
                         ? <TerminalIcon size={11} strokeWidth={1.75} className="shrink-0"/>
                         : <Cpu size={11} strokeWidth={1.75} className="shrink-0"/>}
-                      <span>{effectiveEngine === 'herder' ? L('终端', 'Terminal') : L('结构化', 'Structured')}</span>
+                      <span>{effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}</span>
                     </span>
                   ) : null}
                 </div>
@@ -2912,7 +2912,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                 {effectiveEngine === 'herder'
                   ? <TerminalIcon size={13} strokeWidth={1.75} className="shrink-0"/>
                   : <Cpu size={13} strokeWidth={1.75} className="shrink-0"/>}
-                <span>{effectiveEngine === 'herder' ? L('终端模式', 'Terminal') : L('结构化模式', 'Structured')}</span>
+                <span>{effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}</span>
                 {effectiveEngine === 'herder' && !herderAvailable && (
                   <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-warning"/>
                 )}
@@ -2922,8 +2922,8 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
               <HoverTooltip
                 content={
                   effectiveEngine === 'herder'
-                    ? L('当前会话以终端模式运行（创建后固定）', 'This session runs in Terminal Mode (fixed on creation)')
-                    : L('当前会话以结构化模式运行（创建后固定）', 'This session runs in Structured Mode (fixed on creation)')
+                    ? L('当前会话以 Herdr 引擎运行（创建后固定）', 'This session runs on Herdr (fixed on creation)')
+                    : L('当前会话以 ACPX 引擎运行（创建后固定）', 'This session runs on ACPX (fixed on creation)')
                 }
                 side="top"
               >
@@ -2935,7 +2935,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   {effectiveEngine === 'herder'
                     ? <TerminalIcon size={12} strokeWidth={1.75} className="shrink-0"/>
                     : <Cpu size={12} strokeWidth={1.75} className="shrink-0"/>}
-                  <span>{effectiveEngine === 'herder' ? L('终端模式', 'Terminal') : L('结构化模式', 'Structured')}</span>
+                  <span>{effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}</span>
                 </span>
               </HoverTooltip>
             ) : null}

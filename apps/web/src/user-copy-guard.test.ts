@@ -9,10 +9,11 @@ const SRC_ROOT = dirname(fileURLToPath(import.meta.url));
 /**
  * G9: 面向普通用户的界面文案守卫。
  * 禁止将内部实现术语、协议名、Issue 编号或数据库名直接暴露给普通用户。
+ * 注：ACPX 与 Herdr 为行业知名开源执行引擎项目名，明确允许面向用户展示（不得替换为令人困惑的“结构化模式”）。
  * 允许白名单仅限：引擎高级诊断面板（ExecutionEnginePanel.tsx）与搜索关键词索引（settings-registry.ts）。
  */
 const FORBIDDEN_USER_COPY_RE =
-  /(caffeinate|\bdaemon\b|JSONL|\bPTY\b|ACPX|SQLite|RFC 7523|open_id|#76|无损纳编|防重启风暴|全血|旁路)/;
+  /(caffeinate|\bdaemon\b|JSONL|\bPTY\b|SQLite|RFC 7523|open_id|#76|无损纳编|防重启风暴|全血|旁路|结构化模式)/;
 
 const ALLOWLIST_FILES = new Set([
   'ExecutionEnginePanel.tsx',

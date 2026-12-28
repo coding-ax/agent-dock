@@ -4693,8 +4693,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         id: 'session-runtime-info',
         readOnly: true,
         label: effectiveEngine === 'herder'
-          ? L('运行方式：终端模式', 'Mode: Terminal')
-          : L('运行方式：结构化模式', 'Mode: Structured'),
+          ? L('引擎：Herdr', 'Engine: Herdr')
+          : L('引擎：ACPX', 'Engine: ACPX'),
         icon: <Server size={15}/>,
         trailing: (
           <span className="max-w-[100px] truncate text-micro text-zinc-400">
@@ -4821,16 +4821,16 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   const engineBadgeTooltip = effectiveEngine === 'herder'
     ? (isHerdrJsonl
         ? L(
-            `终端增强模式${session.engineMeta?.transcriptSource ? ` · ${session.engineMeta.transcriptSource}` : ''}：支持原生命令行、结构化思考/工具流与实时终端接管；会话创建后不可中途切换模型。`,
-            `Enhanced terminal mode${session.engineMeta?.transcriptSource ? ` · ${session.engineMeta.transcriptSource}` : ''}: native CLI with structured thinking/tools and live terminal attach. Mid-session model switching is unavailable.`
+            `Herdr 引擎${session.engineMeta?.transcriptSource ? ` · ${session.engineMeta.transcriptSource}` : ''}：直驱原生 CLI，支持结构化思考/工具流与实时终端接管；会话创建后不可中途切换模型。`,
+            `Herdr engine${session.engineMeta?.transcriptSource ? ` · ${session.engineMeta.transcriptSource}` : ''}: native CLI with structured thinking/tools and live terminal attach. Mid-session model switching is unavailable.`
           )
         : L(
-            "终端模式：支持全部原生命令行与实时终端接管；思考流、工具卡与用量以终端文本展示，会话创建后不可中途切换模型。",
-            "Terminal mode: supports all native CLIs with live terminal attach. Thinking, tool cards, and token stats appear as terminal text; mid-session model switching is unavailable."
+            "Herdr 引擎：直驱原生 CLI 并支持实时终端接管；思考流、工具卡与用量以终端文本展示，会话创建后不可中途切换模型。",
+            "Herdr engine: hosts native CLIs with live terminal attach. Thinking, tool cards, and token stats appear as terminal text; mid-session model switching is unavailable."
           ))
     : L(
-        "结构化模式：支持流式思考、结构化工具调用、会话内切换模型与思考深度及完整用量统计。",
-        "Structured mode: streaming thoughts, structured tool calls, live model/reasoning switching, and full token telemetry."
+        "ACPX 引擎：支持流式思考、结构化工具调用、会话内热切模型与思考深度及完整用量统计。",
+        "ACPX engine: streaming thoughts, structured tool calls, live model/reasoning switching, and full token telemetry."
       );
   const engineBadge = (
     <HoverTooltip content={engineBadgeTooltip}>
@@ -4847,7 +4847,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
         }`}
       >
         {effectiveEngine === 'herder' && <Terminal size={10} className="shrink-0"/>}
-        <span>{effectiveEngine === 'herder' ? L('终端模式', 'Terminal') : L('结构化模式', 'Structured')}</span>
+        <span>{effectiveEngine === 'herder' ? 'Herdr' : 'ACPX'}</span>
       </span>
     </HoverTooltip>
   );

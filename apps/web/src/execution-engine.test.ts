@@ -566,7 +566,7 @@ describe('Execution Engine timeline & degradation UI', () => {
         })
       )
     );
-    expect(html).toContain('terminal mode records turn duration only');
+    expect(html).toContain('Herdr session records turn duration only');
     expect(CJK_RE.test(html)).toBe(false);
   });
 
@@ -822,7 +822,7 @@ describe('Execution Engine timeline & degradation UI', () => {
       );
     };
 
-    // 1. Draft mode: monochrome composer-top-bar directly exposes 1-click engine selector with humanized labels
+    // 1. Draft mode: monochrome composer-top-bar directly exposes 1-click engine selector with ACPX / Herdr labels
     const draftAcpxDefaultZh = renderComposer('zh-CN', {
       draft: true,
       engine: 'acpx',
@@ -831,10 +831,11 @@ describe('Execution Engine timeline & degradation UI', () => {
     expect(draftAcpxDefaultZh).toContain('data-testid="composer-top-bar"');
     expect(draftAcpxDefaultZh).toContain('data-testid="composer-engine-trigger"');
     expect(draftAcpxDefaultZh).toContain('data-engine="acpx"');
-    expect(draftAcpxDefaultZh).toContain('结构化模式');
+    expect(draftAcpxDefaultZh).toContain('ACPX');
+    expect(draftAcpxDefaultZh).not.toContain('结构化模式');
     expect(draftAcpxDefaultZh).toContain('data-testid="composer-tools-trigger"');
 
-    // 2. Draft mode terminal mode (herder) available vs missing + en-US zero CJK
+    // 2. Draft mode Herdr available vs missing + en-US zero CJK
     const draftHerdrReadyEn = renderComposer('en-US', {
       draft: true,
       engine: 'herder',
@@ -844,7 +845,7 @@ describe('Execution Engine timeline & degradation UI', () => {
     expect(draftHerdrReadyEn).toContain('data-testid="composer-engine-trigger"');
     expect(draftHerdrReadyEn).toContain('data-engine="herder"');
     expect(draftHerdrReadyEn).toContain('data-herder-available="true"');
-    expect(draftHerdrReadyEn).toContain('Terminal');
+    expect(draftHerdrReadyEn).toContain('Herdr');
     expect(CJK_RE.test(draftHerdrReadyEn)).toBe(false);
 
     const draftHerdrMissingEn = renderComposer('en-US', {
@@ -877,7 +878,7 @@ describe('Execution Engine timeline & degradation UI', () => {
     expect(companionLocked).not.toContain('data-testid="composer-top-bar"');
     expect(companionLocked).not.toContain('data-testid="composer-engine-trigger"');
 
-    // 5. Active session Composer (!draft): quiet monochrome engine indicator with humanized label (zero raw Herdr · JSONL jargon)
+    // 5. Active session Composer (!draft): quiet monochrome engine indicator with ACPX / Herdr label (zero raw Herdr · JSONL jargon)
     const sessionHerdrJsonlEn = renderComposer('en-US', {
       draft: false,
       engine: 'herder',
@@ -886,7 +887,7 @@ describe('Execution Engine timeline & degradation UI', () => {
     });
     expect(sessionHerdrJsonlEn).toContain('data-testid="composer-top-bar"');
     expect(sessionHerdrJsonlEn).toContain('data-testid="composer-session-engine-badge"');
-    expect(sessionHerdrJsonlEn).toContain('Terminal');
+    expect(sessionHerdrJsonlEn).toContain('Herdr');
     expect(sessionHerdrJsonlEn).not.toContain('Herdr · JSONL');
     expect(CJK_RE.test(sessionHerdrJsonlEn)).toBe(false);
 
@@ -896,7 +897,7 @@ describe('Execution Engine timeline & degradation UI', () => {
       engineCapabilities: resolveEngineCapabilities('acpx')
     });
     expect(sessionAcpxEn).toContain('data-testid="composer-session-engine-badge"');
-    expect(sessionAcpxEn).toContain('Structured');
+    expect(sessionAcpxEn).toContain('ACPX');
     expect(CJK_RE.test(sessionAcpxEn)).toBe(false);
 
     // 6. Full DraftComposer SSR check (zh-CN & en-US)
