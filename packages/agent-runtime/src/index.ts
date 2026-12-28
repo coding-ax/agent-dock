@@ -5,7 +5,7 @@ import { basename } from 'node:path';
 import { homedir } from 'node:os';
 import { readFile } from 'node:fs/promises';
 import { resolveProjectPath } from './project-path.js';
-import { ACP_ASYNC_UPDATE_ORIGIN, ACP_IDLE_ASYNC_EVENT_SOURCE, ACPX_SYNC_GUARD_MAX_RETRIES, agentConfigSchema, areEnvRecordsEqual, buildAcpxDeferredWaitCorrectionPrompt, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, detectDeferredAsyncTurn, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, findUnrecoveredStatusFailure, formatModelDisplayId, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, isAgentAuthErrorText, isDesktopIdeLauncherCommand, isExecutionEngineId, isSessionOrchestratorActive, isSessionOrchestratorMode, isValidAgentExtraModelId, makeId, MAX_ORCHESTRATION_MAX_DEPTH, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeAgentExtraModels, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, redactAsyncNoticeText, resolveAdvertisedModelValue, resolveClaudeSlotFromEnv, resolveEffectiveEngine, resolveEngineCapabilities, resolveUsageModelFromTurn, RuntimeError, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
+import { ACP_ASYNC_UPDATE_ORIGIN, ACP_IDLE_ASYNC_EVENT_SOURCE, ACPX_SYNC_GUARD_MAX_RETRIES, agentConfigSchema, areEnvRecordsEqual, buildAcpxDeferredWaitCorrectionPrompt, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, detectDeferredAsyncTurn, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, findUnrecoveredStatusFailure, formatModelDisplayId, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, isAgentAuthErrorText, isDesktopIdeLauncherCommand, isExecutionEngineId, isSessionOrchestratorActive, isSessionOrchestratorMode, isValidAgentExtraModelId, makeId, MAX_ORCHESTRATION_MAX_DEPTH, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeAgentExtraModels, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, redactAsyncNoticeText, resolveAdvertisedModelValue, resolveClaudeSlotFromEnv, resolveEffectiveEngine, resolveEngineCapabilities, resolveUsageModelFromTurn, RuntimeError, stripLeadingIdleDiagnosticLines, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
 export type { AgentConfig };
 import { AcpModelSwitchError, AcpxAdapter, cancelRemoteSshSession, computeAgentRuntimeFingerprint, describeAcpError, SshRemoteHostLostError, SshSessionDetachedError, terminateRemoteSshSession, type AcpIdleAsyncToolSummary, type AcpIdleAsyncUpdateData, type AcpSetModelResult, type AcpSteerResult, type NormalizedDriverEvent, type SshDetachedTransportOptions } from '@agent-dock/agent-dock-acp-client';
 import { HerdrSocketClient, resolveHerdrSocketPath } from '@agent-dock/agent-dock-herder-client';
@@ -1864,7 +1864,9 @@ export class AgentDockRuntime {
     const outcome: AcpIdleAsyncUpdateData['outcome'] = raw.outcome === 'failed' || raw.outcome === 'completed' || raw.outcome === 'update'
       ? raw.outcome
       : 'update';
-    const text = typeof raw.text === 'string' ? redactAsyncNoticeText(raw.text).trim() : '';
+    const text = typeof raw.text === 'string'
+      ? redactAsyncNoticeText(stripLeadingIdleDiagnosticLines(raw.text)).trim()
+      : '';
     const error = typeof raw.error === 'string' && raw.error.trim()
       ? redactAsyncNoticeText(raw.error).trim()
       : undefined;

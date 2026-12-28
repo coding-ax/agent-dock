@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { isAgentStreamErrorText, redactAsyncNoticeText } from '@agent-dock/agent-dock-shared';
+import { isAgentStreamErrorText, isStandaloneIdleDiagnosticChunk, redactAsyncNoticeText, stripLeadingIdleDiagnosticLines } from '@agent-dock/agent-dock-shared';
 
 export type AcpWireDirection = 'inbound' | 'outbound';
 
@@ -231,7 +231,9 @@ export class AcpIdleAsyncBridge {
   }
 
   hasPending(): boolean {
-    return this.buffer !== undefined;
+    if (!this.buffer) return false;
+    if (this.buffer.tools.size > 0 || this.buffer.explicitError || this.buffer.streamError) return true;
+    return stripLeadingIdleDiagnosticLines(this.buffer.textChunks.join('')).trim().length > 0;
   }
 
   /**
@@ -304,14 +306,18 @@ export class AcpIdleAsyncBridge {
       const rawText = extractTextFromContent(update.content)
         || (typeof update.text === 'string' ? update.text : '')
         || (typeof update.message === 'string' ? update.message : '');
-      if (!rawText || isCompactionBannerText(rawText)) return;
+      if (!rawText || isCompactionBannerText(rawText) || isStandaloneIdleDiagnosticChunk(rawText)) return;
+      const incomingText = (!this.buffer || this.buffer.textChars === 0) && /[\r\n]/.test(rawText)
+        ? stripLeadingIdleDiagnosticLines(rawText)
+        : rawText;
+      if (!incomingText || !incomingText.trim() && (!this.buffer || this.buffer.textChars === 0)) return;
       const buf = this.ensureBuffer(sessionId);
       buf.chunkCount += 1;
-      if (isAgentStreamErrorText(rawText)) {
-        buf.streamError = redactAsyncNoticeText(rawText.trim());
+      if (isAgentStreamErrorText(incomingText)) {
+        buf.streamError = redactAsyncNoticeText(incomingText.trim());
       } else if (buf.textChars < MAX_TEXT_BUFFER_CHARS) {
         const remaining = MAX_TEXT_BUFFER_CHARS - buf.textChars;
-        const slice = rawText.length <= remaining ? rawText : rawText.slice(0, remaining);
+        const slice = incomingText.length <= remaining ? incomingText : incomingText.slice(0, remaining);
         buf.textChunks.push(slice);
         buf.textChars += slice.length;
       }
@@ -406,7 +412,8 @@ export class AcpIdleAsyncBridge {
       || this.buffer.streamError
       || tools.some(tool => tool.status === 'failed')
     );
-    const hasText = this.buffer.textChars > 0;
+    const hasText = this.buffer.textChars > 0
+      && stripLeadingIdleDiagnosticLines(this.buffer.textChunks.join('')).trim().length > 0;
 
     let delayMs: number;
     let reason: AcpIdleAsyncFlushReason;
@@ -477,7 +484,7 @@ export class AcpIdleAsyncBridge {
   }
 
   private buildPayload(pending: PendingIdleBuffer, reason: AcpIdleAsyncFlushReason): AcpIdleAsyncUpdateData | undefined {
-    const rawText = pending.textChunks.join('');
+    const rawText = stripLeadingIdleDiagnosticLines(pending.textChunks.join(''));
     const text = redactAsyncNoticeText(rawText).trim();
     const tools = [...pending.tools.values()];
     const failedTools = tools.filter(tool => tool.status === 'failed');

@@ -1,7 +1,7 @@
 import type { DockEvent, Task } from './api';
 import { bi, getCurrentLocale } from './i18n';
 import { busyStates } from './session-states';
-import { ACP_IDLE_ASYNC_EVENT_SOURCE, agentWarningPrefix, isAgentStreamErrorText, isCarriedOverToolCall, isSystemNoticeTextEvent, isTurnActivity, isTurnStatusFailure, pickFinalAssistantEntry, stripAgentStreamErrorSuffix, summarizeHerderBlockedPrompt, type Locale } from '@agent-dock/agent-dock-shared';
+import { ACP_IDLE_ASYNC_EVENT_SOURCE, agentWarningPrefix, isAgentStreamErrorText, isCarriedOverToolCall, isSystemNoticeTextEvent, isTurnActivity, isTurnStatusFailure, pickFinalAssistantEntry, stripAgentStreamErrorSuffix, stripIdleAsyncNoticeHeader, summarizeHerderBlockedPrompt, type Locale } from '@agent-dock/agent-dock-shared';
 
 /** 表情触发的轮次（飞书 reaction；也用于兼容历史静默触发记录）：没有用户气泡。 */
 export const EMOJI_TRIGGER_ORIGIN = 'emoji';
@@ -139,7 +139,12 @@ function mergedToolName(previous: unknown, current: unknown) {
 
 function warningText(event: TimelineEvent) {
   if (event.type !== 'text' || event.data.role === 'user' || typeof event.data.text !== 'string') return;
-  const text = event.data.text.trim();
+  const raw = event.data.text.trim();
+  // 历史库中已落盘的 acp_idle_async 事件可能外包了「🔔 **后台任务进展通知**\n\n」标题，
+  // 先剥离包装前缀再识别 Warning:，确保统一转为 Agent 警告卡片并与后续同指纹警告去重。
+  const text = event.data.source === ACP_IDLE_ASYNC_EVENT_SOURCE
+    ? stripIdleAsyncNoticeHeader(raw)
+    : raw;
   if (!agentWarningPrefix.test(text)) return;
   return text.replace(agentWarningPrefix, '').trim();
 }
@@ -509,8 +514,17 @@ function applyTimelineEvent(state: TimelineBuildState, event: DockEvent, showRaw
     const fingerprint = warning.toLocaleLowerCase();
     if (seenWarnings.has(fingerprint)) return;
     seenWarnings.add(fingerprint);
+    const nextData: TimelineEvent['data'] = {
+      ...current.data,
+      text: warning,
+      warningKind: /\bskills?\b/i.test(warning) ? 'skill' : 'agent'
+    };
+    if (nextData.source === ACP_IDLE_ASYNC_EVENT_SOURCE) {
+      delete nextData.source;
+      delete nextData.outcome;
+    }
     current.type = 'warning';
-    current.data = { ...current.data, text: warning, warningKind: /\bskills?\b/i.test(warning) ? 'skill' : 'agent' };
+    current.data = nextData;
   }
   if (current.type === 'text' && current.data.role !== 'user' && typeof current.data.text === 'string') {
     if (isAgentStreamErrorText(current.data.text)) return;
@@ -827,15 +841,36 @@ export function groupTimelineSections(sections: TimelineSection[]): TimelineTurn
   return turns;
 }
 
+/** 判断该轮是否为合成的空闲态后台异步通知轮次（`turn-async-*`）。 */
+export function isAsyncNoticeTurn(turn: TimelineTurn): boolean {
+  if (turn.turnId.startsWith('turn-async-')) return true;
+  return turn.sections.length === 1
+    && turn.sections[0]!.kind === 'event'
+    && turn.sections[0]!.event.type === 'text'
+    && turn.sections[0]!.event.data.source === ACP_IDLE_ASYNC_EVENT_SOURCE;
+}
+
+/**
+ * 判断该轮是否为无需底部「完成时间 + 模型元信息」留白槽的紧凑通知轮次
+ * （如合成后台通知轮 `turn-async-*` 或独立浮动告警轮），避免叠加 `ui-send-time-row mb-10`。
+ */
+export function isCompactNoticeTurn(turn: TimelineTurn): boolean {
+  if (isAsyncNoticeTurn(turn)) return true;
+  return turn.sections.length > 0 && turn.sections.every(
+    section => section.kind === 'event' && section.event.type === 'warning'
+  );
+}
+
 /**
  * 一轮末尾的时间角标：只给终态轮次，进行中（含最后一行仍在跑）一律不给。
  *
  * 用户气泡自己常驻显示「发送」时间后，轮末不再重复同一个值：有完成时间就标「完成」，
- * 早期没有 task.updatedAt 的数据才退回发送时间并标「发送」。纯用户消息轮没有可看的
- * 轮末内容，气泡旁的时间已经足够，不再多挂一个角标。
+ * 早期没有 task.updatedAt 的数据才退回发送时间并标「发送」。纯用户消息轮与紧凑系统/异步通知轮
+ * 不需要底部悬停时间槽，避免多挂冗余角标与 40px 留白。
  */
 export function turnTimeBadge(turn: TimelineTurn): { timestamp: string; align: 'left' | 'right'; kind: string } | undefined {
   if (!turn.terminal) return undefined;
+  if (isCompactNoticeTurn(turn)) return undefined;
   const onlyUserMessage = turn.sections.length === 1 && turn.sections[0]!.kind === 'event'
     && turn.sections[0]!.event.data.role === 'user';
   if (onlyUserMessage) return undefined;
@@ -944,7 +979,7 @@ export function buildTimelineSections(timeline: TimelineEvent[], tasks: Task[] =
   for (const event of timeline) {
     const userMessage = event.type === 'text' && event.data.role === 'user';
     const asyncNotice = event.type === 'text' && event.data.source === ACP_IDLE_ASYNC_EVENT_SOURCE;
-    const prevTurnIsAsyncNotice = turns.at(-1)?.[0]?.data?.source === ACP_IDLE_ASYNC_EVENT_SOURCE;
+    const prevTurnIsAsyncNotice = turns.at(-1)?.[0]?.type === 'text' && turns.at(-1)?.[0]?.data?.source === ACP_IDLE_ASYNC_EVENT_SOURCE;
     if (userMessage || asyncNotice || prevTurnIsAsyncNotice || !turns.length) turns.push([]);
     turns.at(-1)!.push(event);
   }

@@ -1,7 +1,8 @@
-import { AlertTriangle, ArrowUpCircle, AtSign, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, Loader2, MessageCircleQuestion, MessageSquare, Plug, Search, ShieldCheck, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
+import { AlertTriangle, ArrowUpCircle, AtSign, Bell, BookOpen, BrainCircuit, Check, ChevronRight, CircleStop, CircleX, Clock, Compass, Database, FilePenLine, FlaskConical, FolderOpen, GitBranch, Globe2, Image, ListTodo, Loader2, MessageCircleQuestion, MessageSquare, Plug, Search, ShieldCheck, Sparkles, Square, StickyNote, Terminal, Users, Workflow, Wrench, X, Zap } from 'lucide-react';
 import { memo, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import {
+  ACP_IDLE_ASYNC_EVENT_SOURCE,
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
   BUILTIN_GEN_UI_PLUGIN_ID,
   BUILTIN_RICH_BLOCKS_PLUGIN_ID,
@@ -11,6 +12,7 @@ import {
   isAssistantReplyOrigin,
   outputPluginInstanceKey,
   parseAssistantReplyOrigin,
+  stripIdleAsyncNoticeHeader,
   summarizeHerderBlockedPrompt,
   TASK_RECOVERY_ORIGIN,
   type AskUserQuestionAnswerItem,
@@ -36,6 +38,7 @@ import { SystemRoundNotice } from './companion/LifecycleNotices';
 import { isSystemRoundOrigin } from './companion/lifecycle-model';
 import { TaskRecoveryNotice } from './TaskRecoveryTimeline';
 import { UserMessageTime } from './SendTimeHint';
+import { formatSendTime, formatSendTimeTitle } from './send-time';
 import { Disclosure } from './Disclosure';
 import { resolveActivityPendingLabel } from './new-session-handoff';
 import { usePaperReadingAllowed } from './paper-reading/paper-access';
@@ -1292,6 +1295,75 @@ export const TimelineItem = memo(function TimelineItem({
       </div>
     </div>;
   }
+  // 空闲态后台任务异步通知（`source === 'acp_idle_async'`）：渲染为紧凑的独立提示卡，
+  // 将通知时间收进标题行右侧，避免套用助手正文 mb-6 与轮次底栏 mb-10 造成异常大空白。
+  if (event.data.source === ACP_IDLE_ASYNC_EVENT_SOURCE) {
+    const rawNotice = typeof event.data.text === 'string' ? event.data.text : '';
+    const outcome = event.data.outcome === 'failed' || event.data.outcome === 'completed' ? event.data.outcome : 'update';
+    const strippedBody = stripIdleAsyncNoticeHeader(rawNotice);
+    const bodyText = strippedBody || (typeof event.data.summary === 'string' && event.data.summary.trim() ? event.data.summary.trim() : rawNotice.trim());
+    const noticeTime = formatSendTime(event.timestamp);
+    const noticeTitle = outcome === 'failed'
+      ? L('后台任务异常', 'Background Task Failed')
+      : outcome === 'completed'
+        ? L('后台任务已完成', 'Background Task Completed')
+        : L('后台任务进展', 'Background Task Update');
+    const cardToneClass = outcome === 'failed'
+      ? 'border-amber-200 bg-amber-50/60'
+      : outcome === 'completed'
+        ? 'border-emerald-200 bg-emerald-50/60'
+        : 'border-zinc-200 bg-zinc-50/70';
+    const iconToneClass = outcome === 'failed'
+      ? 'text-amber-700'
+      : outcome === 'completed'
+        ? 'text-emerald-700'
+        : 'text-zinc-500';
+    const titleToneClass = outcome === 'failed'
+      ? 'text-amber-950'
+      : outcome === 'completed'
+        ? 'text-emerald-950'
+        : 'text-zinc-900';
+    const bodyToneClass = outcome === 'failed'
+      ? 'text-amber-800'
+      : outcome === 'completed'
+        ? 'text-emerald-800'
+        : 'text-zinc-700';
+    return (
+      <aside
+        role="status"
+        data-async-notice=""
+        data-async-outcome={outcome}
+        className={`ui-timeline-item my-3 overflow-hidden rounded-xl border ${cardToneClass}`}
+      >
+        <div className="flex items-start gap-2.5 px-4 py-3">
+          {outcome === 'failed'
+            ? <AlertTriangle size={15} className={`mt-0.5 shrink-0 ${iconToneClass}`}/>
+            : outcome === 'completed'
+              ? <Check size={15} className={`mt-0.5 shrink-0 ${iconToneClass}`}/>
+              : <Bell size={14} className={`mt-0.5 shrink-0 ${iconToneClass}`}/>}
+          <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+            <div className={`flex items-center gap-2 text-[13px] font-semibold ${titleToneClass}`}>
+              <span>{noticeTitle}</span>
+              {noticeTime && (
+                <time
+                  dateTime={event.timestamp}
+                  title={formatSendTimeTitle(event.timestamp)}
+                  className="ml-auto shrink-0 text-[11px] font-normal tabular-nums text-zinc-400"
+                >
+                  {noticeTime}
+                </time>
+              )}
+            </div>
+            {bodyText && (
+              <div className={`mt-1 text-[13px] leading-5 ${bodyToneClass}`}>
+                <MarkdownContent sessionId={sessionId}>{bodyText}</MarkdownContent>
+              </div>
+            )}
+          </div>
+        </div>
+      </aside>
+    );
+  }
   // 挂载时已不在流式输出的正文直接给全文。轮次结束时最终回答会从执行面板搬成独立的 final 行（重新挂载），
   // tasks 刷新的空档也可能让它短暂搬回去再搬出来；否则这些早就返回过的内容会从 0 重新打一遍。
   const settled = replay || !streaming;
@@ -1390,6 +1462,8 @@ export const TimelineItem = memo(function TimelineItem({
   && eventRenderSignature(prev.event) === eventRenderSignature(next.event)
   // error/warning/permission 卡片的 payload 变化也要刷新；text 长度已在签名内。
   && (prev.event.data.origin ?? '') === (next.event.data.origin ?? '')
+  && (prev.event.data.source ?? '') === (next.event.data.source ?? '')
+  && (prev.event.data.outcome ?? '') === (next.event.data.outcome ?? '')
   && sameEventStatus(prev.event.data.status, next.event.data.status)
   && (prev.event.data.message ?? '') === (next.event.data.message ?? '')
   && (prev.event.data.title ?? '') === (next.event.data.title ?? '')

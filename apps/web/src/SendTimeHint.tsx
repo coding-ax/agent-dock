@@ -99,6 +99,7 @@ export const TimelineTurn = memo(function TimelineTurn({
   time,
   executionMeta,
   containOffscreen = false,
+  compact = false,
   voiceAction,
   children
 }: {
@@ -107,6 +108,8 @@ export const TimelineTurn = memo(function TimelineTurn({
   executionMeta?: TurnExecutionMeta;
   /** 已收口历史轮次开启 CSS content-visibility: auto，离屏跳过布局与绘制。 */
   containOffscreen?: boolean;
+  /** 合成异步通知/独立警告等无真实对话底栏的紧凑轮次，仅保留紧凑下间距。 */
+  compact?: boolean;
   /** 仅在启用语音后挂载于底栏同行的低侵入朗读按钮（桌面 hover/focus-within 淡入，不占额外行高）。 */
   voiceAction?: ReactNode;
   children: ReactNode;
@@ -116,12 +119,15 @@ export const TimelineTurn = memo(function TimelineTurn({
   const kind = time?.kind === '完成' || time?.kind === 'Done' ? L("完成", "Done") : (time?.kind === '发送' || time?.kind === 'Sent' || !time?.kind ? L("发送", "Sent") : time.kind);
   const hasFooterRow = Boolean(time || executionMeta || voiceAction);
   const metaAlignClass = time?.align === 'right' ? 'left-0' : 'right-0';
+  const spacingClass = hasFooterRow ? 'ui-send-time-row mb-10' : compact ? 'mb-4' : 'mb-6';
   return <div
-    className={`relative ${containOffscreen ? 'ui-timeline-turn-virtual' : ''} ${hasFooterRow ? 'ui-send-time-row mb-10' : ''} ${time ? 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/40 focus-visible:ring-offset-4 focus-visible:ring-offset-canvas' : ''}`}
+    className={`relative ${containOffscreen ? 'ui-timeline-turn-virtual' : ''} ${spacingClass} ${time ? 'focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/40 focus-visible:ring-offset-4 focus-visible:ring-offset-canvas' : ''}`}
     data-timeline-turn={turnId}
     {...(time ? { tabIndex: 0, role: 'group', 'aria-label': L(`${kind}于 ${title}`, `${kind} at ${title}`) } : {})}
   >
-    {children}
+    <div className="ui-timeline-turn-body">
+      {children}
+    </div>
     {voiceAction ? (
       <div className={`pointer-events-none absolute -bottom-7 ${time?.align === 'right' ? 'right-0' : 'left-0'} z-10 flex items-center gap-2`}>
         {time && <SendTimeHint timestamp={time.timestamp} align={time.align} kind={time.kind} inline/>}
@@ -142,6 +148,7 @@ export const TimelineTurn = memo(function TimelineTurn({
   </div>;
 }, (prev, next) => prev.turnId === next.turnId
   && prev.containOffscreen === next.containOffscreen
+  && prev.compact === next.compact
   && prev.voiceAction === next.voiceAction
   && prev.children === next.children
   && prev.time?.timestamp === next.time?.timestamp

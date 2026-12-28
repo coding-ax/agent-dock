@@ -183,6 +183,94 @@ describe('AcpIdleAsyncBridge unit invariants', () => {
     expect(updates).toHaveLength(1);
     bridge.dispose();
   });
+
+  it('ignores idle CLI Warning/diagnostic chunks (single, multi-chunk, and mixed with real async updates) without dropping real notices (#209)', () => {
+    vi.useFakeTimers();
+    const updates: AcpIdleAsyncUpdateData[] = [];
+    const bridge = new AcpIdleAsyncBridge({
+      debounceMs: 200,
+      onUpdate: data => updates.push(data)
+    });
+    bridge.setActiveSessionId('sess-warn');
+    bridge.setReady(true);
+
+    const pushText = (text: string) => {
+      bridge.observeWireMessage('inbound', {
+        jsonrpc: '2.0',
+        method: 'session/update',
+        params: {
+          sessionId: 'sess-warn',
+          update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } }
+        }
+      });
+    };
+
+    // 1. 完整单条 Warning / 同类 CLI 诊断前缀：立即可丢弃，不进入待发送缓冲也不触发通知
+    for (const diagnostic of [
+      'Warning: clamping SessionEnd hook timeout to 3s in /Users/codeax/.codex/hooks.json',
+      '  WARNING: Skill descriptions were shortened to fit context budget',
+      '⚠ Warning: deprecated config option',
+      '[WARN] hook output truncated',
+      '(node:12345) [DEP0040] DeprecationWarning: punycode is deprecated\n(Use `node --trace-deprecation ...` to show where the warning was created)'
+    ]) {
+      pushText(diagnostic);
+      expect(bridge.hasPending()).toBe(false);
+    }
+    vi.advanceTimersByTime(1_000);
+    expect(updates).toHaveLength(0);
+
+    // 2. 分片到达的 Warning（前缀与正文拆分、甚至单词内拆分）：聚拢后同样被剥离，绝不误发后台通知
+    pushText('Warning: ');
+    pushText('clamping SessionEnd hook timeout to 3s');
+    expect(bridge.hasPending()).toBe(false);
+    vi.advanceTimersByTime(500);
+    expect(updates).toHaveLength(0);
+
+    pushText('Warn');
+    pushText('ing: another split diagnostic');
+    expect(bridge.hasPending()).toBe(false);
+    bridge.flush('new_turn');
+    expect(updates).toHaveLength(0);
+
+    // 3. 空闲 Warning 紧接着合法后台任务通知：诊断行被滤掉，真实异步消息完好送达
+    pushText('Warning: clamping SessionEnd hook timeout to 3s in /Users/codeax/.codex/hooks.json');
+    pushText('后台构建已完成，产物已生成。');
+    expect(bridge.hasPending()).toBe(true);
+    vi.advanceTimersByTime(300);
+    expect(updates).toHaveLength(1);
+    expect(updates[0]!.outcome).toBe('completed');
+    expect(updates[0]!.text).toBe('后台构建已完成，产物已生成。');
+
+    // 4. 同一空闲窗口里同时有工具失败与 Warning 诊断：工具失败完整保留，诊断文本不污染正文
+    bridge.observeWireMessage('inbound', {
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: 'sess-warn',
+        update: {
+          sessionUpdate: 'tool_call_update',
+          toolCallId: 'bg-warn-1',
+          title: '索引构建',
+          status: 'failed',
+          content: [{ type: 'content', content: { type: 'text', text: 'exit code 1' } }]
+        }
+      }
+    });
+    pushText('Warning: clamping SessionEnd hook timeout to 3s');
+    vi.advanceTimersByTime(300);
+    expect(updates).toHaveLength(2);
+    expect(updates[1]!.outcome).toBe('failed');
+    expect(updates[1]!.text).toBe('');
+    expect(updates[1]!.tools).toHaveLength(1);
+
+    // 5. 合法后台通知在正文中提及 Warning:（非行首）必须完整保留
+    pushText('后台构建已完成（含 1 条 Warning: unused var）');
+    vi.advanceTimersByTime(300);
+    expect(updates).toHaveLength(3);
+    expect(updates[2]!.text).toBe('后台构建已完成（含 1 条 Warning: unused var）');
+
+    bridge.dispose();
+  });
 });
 
 describe('AcpxAdapter onAcpMessage E2E with real acpx@0.27.4 + Mock ACP Agent', () => {
@@ -267,6 +355,15 @@ const poller = setInterval(() => {
       params: {
         sessionId: sid,
         update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '后台构建已完成，产物已生成。' } }
+      }
+    });
+  } else if (cmd.kind === 'warning') {
+    send({
+      jsonrpc: '2.0',
+      method: 'session/update',
+      params: {
+        sessionId: sid,
+        update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Warning: clamping SessionEnd hook timeout to 3s in /Users/test/.codex/hooks.json' } }
       }
     });
   }
@@ -434,6 +531,54 @@ process.on('SIGTERM', () => { clearInterval(poller); for (const t of timers) cle
       // 停机后再次调用 stop 幂等且不重复触发
       await adapter.stop();
       expect(events.filter(e => e.type === 'idle_async_update')).toHaveLength(2);
+    } finally {
+      await adapter.stop({ discardSession: true }).catch(() => undefined);
+    }
+  });
+
+  it('does not emit idle_async_update when Codex-like ACP agent sends Warning: diagnostic text while idle (#209)', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-idle-warning-e2e-'));
+    dirs.push(cwd);
+    const { fixture, triggerPath } = await createAsyncMockFixture(cwd);
+
+    const events: NormalizedDriverEvent[] = [];
+    const adapter = new AcpxAdapter(
+      {
+        id: 'codex-mock',
+        name: 'Codex Mock',
+        command: process.execPath,
+        args: [fixture],
+        protocol: 'acp',
+        cwd,
+        env: {},
+        permissionMode: 'full-trust',
+        timeout: 15,
+        capabilities: { pause: false, resume: true },
+        builtin: false
+      },
+      {
+        sessionKey: 'idle-warning-e2e-1',
+        idleUpdateDebounceMs: 100,
+        onEvent: event => events.push(event)
+      }
+    );
+
+    try {
+      await adapter.start();
+      await adapter.send('first-turn');
+
+      // 空闲就绪态收到 hook Warning: 诊断文本 -> 绝不应产出 idle_async_update
+      await writeFile(triggerPath, JSON.stringify({ kind: 'warning' }));
+      await new Promise(resolve => setTimeout(resolve, 300));
+      expect(events.filter(e => e.type === 'idle_async_update')).toHaveLength(0);
+
+      // 紧接着发起新一轮：flush('new_turn') 同样不产出伪后台通知，且正常回复完好
+      await adapter.send('second-turn');
+      expect(events.filter(e => e.type === 'idle_async_update')).toHaveLength(0);
+      expect(events.filter(e => e.type === 'text').map(e => e.data.text)).toEqual([
+        '收到指令：first-turn',
+        '收到指令：second-turn'
+      ]);
     } finally {
       await adapter.stop({ discardSession: true }).catch(() => undefined);
     }
