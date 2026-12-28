@@ -200,6 +200,19 @@ export function buildSessionTerminalWsUrl(
   return buildSessionApiUrl(sessionId, `/terminal${query}`, explicitNodeId);
 }
 
+/** 看板多路复用 SSE 实时流 URL（透明兼容本机与远端节点代理）。 */
+export function buildBoardStreamUrl(options?: {
+  nodeId?: string | null;
+  boardId?: string;
+  after?: string;
+}): string {
+  const params = new URLSearchParams();
+  if (options?.boardId) params.set('boardId', options.boardId);
+  if (options?.after) params.set('after', options.after);
+  const qs = params.toString();
+  return buildNodeApiUrl(`/api/boards/stream${qs ? `?${qs}` : ''}`, options?.nodeId);
+}
+
 /** 判断是否已接入至少一台远端节点（单机态为 false，确保零额外 UI 噪音）。 */
 export function hasRemoteNodes(nodes?: readonly NodeDescriptor[]): boolean {
   if (!nodes || nodes.length === 0) return false;

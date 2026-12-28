@@ -31,15 +31,22 @@ export const KITTEN_DOCK_DROPPABLE_ID = 'kitten-dock';
 
 interface KittenBoardDockProps {
   boardId: string;
+  /** 远端节点看板时透传节点 ID，将 ask-kitten 精准发往该节点的主小猫。 */
+  nodeId?: string;
+  /** 远端节点主小猫名称覆盖（本机缺省使用 useCompanion）。 */
+  companionNameOverride?: string;
   hydrated?: HydratedBoard;
   isDraggingCard: boolean;
   onNotice(text: string, tone?: 'info' | 'error' | 'success'): void;
 }
 
-export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }: KittenBoardDockProps) {
+export function KittenBoardDock({ boardId, nodeId, companionNameOverride, hydrated, isDraggingCard, onNotice }: KittenBoardDockProps) {
   const L = useBi();
   const locale = useLocale();
   const companion = useCompanion();
+  const companionName = companionNameOverride?.trim() || companion.name;
+  const companionAdopted = Boolean(companionNameOverride) || companion.adopted;
+  const companionLoaded = Boolean(companionNameOverride) || companion.loaded;
   const nav = useCompanionNav();
   const kittenRef = useRef<KittenHandle>(null);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -104,8 +111,8 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
   }, [activeCards.length]);
 
   const effectiveMood = deriveBoardKittenMood({
-    baseMood: companion.mood,
-    adopted: companion.adopted,
+    baseMood: companionNameOverride ? 'idle' : companion.mood,
+    adopted: companionAdopted,
     isDraggingCard,
     isOverKittenDock: isOver,
     transientMood: transientKitten,
@@ -119,7 +126,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
       api.askBoardKitten(boardId, {
         itemIds: payload.cards.map(c => c.id),
         prompt: payload.text
-      }),
+      }, nodeId),
     onSuccess: (_res, vars) => {
       setPrompt('');
       setSendEpoch(n => n + 1);
@@ -128,11 +135,11 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
       kittenRef.current?.hop();
       const el = kittenRef.current?.element;
       if (el) burst(el.getBoundingClientRect(), 'sparkles', 6);
-      flashKitten('delegating', L(`${companion.name}已接手处理`, `${companion.name} is on it`), 3_800);
+      flashKitten('delegating', L(`${companionName}已接手处理`, `${companionName} is on it`), 3_800);
       onNotice(
         vars.cards.length
-          ? L(`已将 ${vars.cards.length} 张卡片交给${companion.name}处理`, `Sent ${vars.cards.length} card(s) to ${companion.name}`)
-          : L(`已发送指令给${companion.name}`, `Instruction sent to ${companion.name}`),
+          ? L(`已将 ${vars.cards.length} 张卡片交给${companionName}处理`, `Sent ${vars.cards.length} card(s) to ${companionName}`)
+          : L(`已发送指令给${companionName}`, `Instruction sent to ${companionName}`),
         'info'
       );
       setMobileExpanded(false);
@@ -145,7 +152,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
   const submitPrompt = (textOverride?: string) => {
     const text = (textOverride ?? prompt).trim();
     if (!text || askMutation.isPending) return;
-    if (!companion.adopted) {
+    if (!companionAdopted) {
       nav.goAdopt();
       return;
     }
@@ -166,9 +173,9 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
   );
 
   const liveStatusText = isDraggingCard && isOver
-    ? L(`松手把卡片喂给${companion.name} ✨`, `Drop to feed card to ${companion.name} ✨`)
+    ? L(`松手把卡片喂给${companionName} ✨`, `Drop to feed card to ${companionName} ✨`)
     : isDraggingCard
-      ? L(`拖到这里交给${companion.name}督办或验收`, `Drag here to ask ${companion.name} to supervise or review`)
+      ? L(`拖到这里交给${companionName}督办或验收`, `Drag here to ask ${companionName} to supervise or review`)
       : transientKitten?.message
         || (hydrated?.summary
           ? [
@@ -179,7 +186,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
           : moodMeta.label);
 
   // 未认领小猫的轻量温柔邀请条
-  if (companion.loaded && !companion.adopted) {
+  if (companionLoaded && !companionAdopted) {
     return (
       <div className="pointer-events-none fixed inset-x-0 bottom-4 z-30 flex justify-center px-3">
         <div
@@ -222,7 +229,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
               {isDraggingCard && activeCards.length === 0 ? (
                 <span className="inline-flex items-center gap-1.5 text-[12px] font-medium text-amber-700 dark:text-amber-300">
                   <Sparkles size={13}/>
-                  {isOver ? L(`松手！${companion.name}立刻接住这张卡`, `Drop now! ${companion.name} will catch it`) : L(`把卡片拖到此处，直接 @${companion.name} 督办 / 验收 / 整理`, `Drop cards here to @${companion.name} for review or triage`)}
+                  {isOver ? L(`松手！${companionName}立刻接住这张卡`, `Drop now! ${companionName} will catch it`) : L(`把卡片拖到此处，直接 @${companionName} 督办 / 验收 / 整理`, `Drop cards here to @${companionName} for review or triage`)}
                 </span>
               ) : (
                 <>
@@ -284,7 +291,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
           <div className="flex items-center gap-2.5">
             <div className="ui-kitten-dock-avatar shrink-0">
               <span className="ui-kitten-dock-ring" aria-hidden="true"/>
-              <HoverTooltip content={`${companion.name} · ${moodMeta.label}（${moodMeta.hint}）`}>
+              <HoverTooltip content={`${companionName} · ${moodMeta.label}（${moodMeta.hint}）`}>
                 <div>
                   <Kitten
                     ref={kittenRef}
@@ -296,7 +303,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
                     track
                     typingAware
                     celebrateKey={celebrateNonce}
-                    label={`${companion.name}（${moodMeta.label}）`}
+                    label={`${companionName}（${moodMeta.label}）`}
                     onClick={() => toggleKittenChat()}
                   />
                 </div>
@@ -305,7 +312,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
 
             <div className="hidden shrink-0 flex-col sm:flex">
               <div className="flex items-center gap-1.5">
-                <span className="text-[12.5px] font-semibold text-zinc-900">{companion.name}</span>
+                <span className="text-[12.5px] font-semibold text-zinc-900">{companionName}</span>
                 <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium text-zinc-600">
                   {moodMeta.label}
                 </span>
@@ -322,10 +329,10 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
                 onKeyDown={onKeyDown}
                 placeholder={
                   activeCards.length
-                    ? L(`对这 ${activeCards.length} 张卡下达指令，Enter 交给${companion.name}…`, `Instruct ${companion.name} on these ${activeCards.length} card(s) (Enter)…`)
-                    : L(`拖卡片喂给${companion.name}，或直接说「帮我理一下看板」…`, `Drag cards to ${companion.name}, or ask to organize the board…`)
+                    ? L(`对这 ${activeCards.length} 张卡下达指令，Enter 交给${companionName}…`, `Instruct ${companionName} on these ${activeCards.length} card(s) (Enter)…`)
+                    : L(`拖卡片喂给${companionName}，或直接说「帮我理一下看板」…`, `Drag cards to ${companionName}, or ask to organize the board…`)
                 }
-                aria-label={L(`向${companion.name}下达看板指令`, `Send board command to ${companion.name}`)}
+                aria-label={L(`向${companionName}下达看板指令`, `Send board command to ${companionName}`)}
                 className="h-full min-w-0 flex-1 bg-transparent text-[13px] text-zinc-900 placeholder:text-zinc-400"
               />
               {activeCards.length === 0 && !prompt.trim() && (
@@ -353,9 +360,9 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
                 onUndoStateChange={setDockUndo}
                 resetKey={`${boardId}:${sendEpoch}`}
                 disabled={askMutation.isPending}
-                ariaLabel={L(`AI 润色发给${companion.name}的指令`, `AI polish instruction for ${companion.name}`)}
+                ariaLabel={L(`AI 润色发给${companionName}的指令`, `AI polish instruction for ${companionName}`)}
                 context={() => ({
-                  field: L(`看板主小猫「${companion.name}」指令输入框`, `Command input for ${companion.name}`),
+                  field: L(`看板主小猫「${companionName}」指令输入框`, `Command input for ${companionName}`),
                   purpose: L("向任务看板的主小猫下达清晰具体的督办、验收、整理或拆解指令", "Give clear instructions to your companion to review, organize, or break down board cards"),
                   ...(hydrated?.board.name ? { boardName: hydrated.board.name } : {}),
                   ...(activeCards.length ? { cards: activeCards.map(c => c.title) } : {}),
@@ -376,10 +383,10 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
               </HoverTooltip>
             </div>
 
-            <HoverTooltip content={kittenChatOpen ? L("收起小猫对话抽屉", "Close companion chat drawer") : L(`并排打开${companion.name}对话`, `Open ${companion.name} side chat`)}>
+            <HoverTooltip content={kittenChatOpen ? L("收起小猫对话抽屉", "Close companion chat drawer") : L(`并排打开${companionName}对话`, `Open ${companionName} side chat`)}>
               <button
                 type="button"
-                aria-label={kittenChatOpen ? L("收起小猫对话抽屉", "Close companion chat drawer") : L(`并排打开${companion.name}对话`, `Open ${companion.name} side chat`)}
+                aria-label={kittenChatOpen ? L("收起小猫对话抽屉", "Close companion chat drawer") : L(`并排打开${companionName}对话`, `Open ${companionName} side chat`)}
                 aria-pressed={kittenChatOpen}
                 onClick={toggleKittenChat}
                 className={`ui-press inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl border px-2.5 text-[12px] font-medium transition-colors ${
@@ -404,9 +411,9 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
         {mobileExpanded ? (
           <div className="ui-status-banner-in flex flex-col gap-2.5 p-3">
             <div className="flex items-center justify-between">
-              <div className="flex items-center gap-2">
-                <Kitten variant="face" size={28} mood={effectiveMood} stage={companion.stage} interactive={false}/>
-                <span className="text-[13px] font-semibold text-zinc-900">{companion.name}</span>
+                <div className="flex items-center gap-2">
+                  <Kitten variant="face" size={28} mood={effectiveMood} stage={companion.stage} interactive={false}/>
+                  <span className="text-[13px] font-semibold text-zinc-900">{companionName}</span>
                 <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[10.5px] text-zinc-500">{moodMeta.label}</span>
               </div>
               <button
@@ -458,7 +465,7 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
                 value={prompt}
                 onChange={e => setPrompt(e.target.value)}
                 onKeyDown={onKeyDown}
-                placeholder={L(`让${companion.name}督办、验收或整理看板…`, `Ask ${companion.name} to review or organize the board…`)}
+                placeholder={L(`让${companionName}督办、验收或整理看板…`, `Ask ${companionName} to review or organize the board…`)}
                 className={`h-10 min-w-0 flex-1 rounded-xl border border-zinc-200 bg-white px-3 text-[14px] text-zinc-900 ${dockFlash.flashClass}`}
               />
               <AiTextAssistControl
@@ -474,9 +481,9 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
                 onUndoStateChange={setDockUndo}
                 resetKey={`${boardId}:${sendEpoch}`}
                 disabled={askMutation.isPending}
-                ariaLabel={L(`AI 润色发给${companion.name}的指令`, `AI polish instruction for ${companion.name}`)}
+                ariaLabel={L(`AI 润色发给${companionName}的指令`, `AI polish instruction for ${companionName}`)}
                 context={() => ({
-                  field: L(`看板主小猫「${companion.name}」指令输入框`, `Command input for ${companion.name}`),
+                  field: L(`看板主小猫「${companionName}」指令输入框`, `Command input for ${companionName}`),
                   purpose: L("向任务看板的主小猫下达清晰具体的督办、验收、整理或拆解指令", "Give clear instructions to your companion to review, organize, or break down board cards"),
                   ...(hydrated?.board.name ? { boardName: hydrated.board.name } : {}),
                   ...(activeCards.length ? { cards: activeCards.map(c => c.title) } : {}),
@@ -504,8 +511,8 @@ export function KittenBoardDock({ boardId, hydrated, isDraggingCard, onNotice }:
             >
               <Kitten variant="face" size={28} mood={effectiveMood} stage={companion.stage} interactive={false}/>
               <div className="min-w-0 flex-1">
-                <div className="flex items-center gap-1.5">
-                  <span className="truncate text-[12.5px] font-semibold text-zinc-900">{companion.name}</span>
+                  <div className="flex items-center gap-1.5">
+                    <span className="truncate text-[12.5px] font-semibold text-zinc-900">{companionName}</span>
                   {activeCards.length > 0 && (
                     <span className="rounded-full bg-amber-100 px-1.5 py-0.5 text-[10px] font-semibold text-amber-800">
                       

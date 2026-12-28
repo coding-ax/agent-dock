@@ -14,6 +14,8 @@ import {
   now,
   type AgentConfig,
   type AgentEvent,
+  type AggregatedBoardsResponse,
+  type HydratedBoard,
   type NodeDescriptor,
   type NodeInboundPeer,
   type NodeSelfIdentity,
@@ -24,6 +26,7 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import { buildApp } from '../app.js';
 import { AssistantService } from '../assistant/service.js';
+import { BoardService } from '../boards/service.js';
 import { larkBotsConfigKey } from '../lark/config.js';
 import { OutputPluginService } from '../output-plugins/service.js';
 import { issueMasterToken, webAccessCookieNameFor } from '../web-access.js';
@@ -42,6 +45,7 @@ interface TestNodeInstance {
   runtime: ReturnType<typeof createFakeRuntime>;
   nodes: NodeService;
   assistant: AssistantService;
+  boards: BoardService;
   outputPlugins: OutputPluginService;
   app: Awaited<ReturnType<typeof buildApp>>;
   close(): Promise<void>;
@@ -200,6 +204,12 @@ function createFakeRuntime(repos: RepositoryBundle, defaultCwd: string, agents: 
     onStatus(listener: (event: { sessionId: string; state: SessionState; error?: string; interruptIntent?: 'user' | 'agent_cancelled' | 'daemon_restart'; queued?: boolean }) => void) {
       statusListeners.add(listener);
       return () => { statusListeners.delete(listener); };
+    },
+    onActivity() {
+      return () => {};
+    },
+    onTurnEvent() {
+      return () => {};
     }
   };
   return runtime;
@@ -276,10 +286,17 @@ async function startTestNode(options: {
   });
   await assistant.initialize();
 
+  const boards = new BoardService({
+    repos,
+    runtime: runtime as never,
+    assistant
+  });
+
   const app = await buildApp(runtime as never, {
     webAuth: { enabled: true, secret },
     nodes,
     assistant,
+    boards,
     outputPlugins,
     config: repos.config
   });
@@ -290,6 +307,7 @@ async function startTestNode(options: {
 
   nodes.start();
   assistant.start();
+  boards.start();
 
   let closed = false;
   const instance: TestNodeInstance = {
@@ -305,11 +323,13 @@ async function startTestNode(options: {
     runtime,
     nodes,
     assistant,
+    boards,
     outputPlugins,
     app,
     async close() {
       if (closed) return;
       closed = true;
+      boards.close();
       await nodes.close();
       await assistant.close();
       await app.close();
@@ -1075,5 +1095,217 @@ describe('Multi-node federation dual-instance E2E', () => {
       headers: authedHeaders(spoke2)
     });
     expect(revAfterRevoke.status).toBe(403);
+  });
+
+  it('Issue #214: proxies /api/boards CRUD & SSE over Direct and Reverse Tunnel, aggregates /api/nodes/boards, and degrades cleanly when offline', async () => {
+    const hub = await startTestNode({ name: 'hub-mac-boards' });
+    const directWorker = await startTestNode({ name: 'worker-linux-direct' });
+    const tunnelWorker = await startTestNode({ name: 'worker-nas-tunnel' });
+
+    // 各自创建可区分的会话与看板卡片（复现 Hub 17 卡 vs node 14 卡独立本地库场景）
+    const hubSession = await hub.runtime.start({ agentId: 'codex', cwd: hub.dir });
+    await hub.runtime.setSessionTitle(hubSession.id, 'Hub 本机研发会话');
+    const hubBoardDefault = await hub.boards.getHydratedBoard();
+    await hub.boards.addItem(hubBoardDefault.board.id, {
+      columnId: hubBoardDefault.columns[1]!.id,
+      entityKind: 'note',
+      title: 'Hub 本地备忘卡'
+    });
+
+    const directSession = await directWorker.runtime.start({ agentId: 'codex', cwd: directWorker.dir });
+    await directWorker.runtime.setSessionTitle(directSession.id, 'Linux 节点远端构建会话');
+    const directBoardDefault = await directWorker.boards.getHydratedBoard();
+    await directWorker.boards.addItem(directBoardDefault.board.id, {
+      columnId: directBoardDefault.columns[1]!.id,
+      entityKind: 'note',
+      title: 'Linux 节点专属待办'
+    });
+
+    const tunnelSession = await tunnelWorker.runtime.start({ agentId: 'codex', cwd: tunnelWorker.dir });
+    await tunnelWorker.runtime.setSessionTitle(tunnelSession.id, 'NAS 隧道节点任务');
+    const tunnelBoardDefault = await tunnelWorker.boards.getHydratedBoard();
+    await tunnelWorker.boards.addItem(tunnelBoardDefault.board.id, {
+      columnId: tunnelBoardDefault.columns[0]!.id,
+      entityKind: 'note',
+      title: 'NAS 节点专属备忘卡'
+    });
+
+    // 1. 建立 Direct 直连与 Reverse WSS Tunnel 连接
+    const directToken = directWorker.nodes.createAccessToken('hub-direct-boards');
+    const directNode = await hub.nodes.addDirectNode({
+      url: directWorker.baseUrl,
+      token: directToken.token,
+      name: 'worker-linux-direct'
+    });
+    expect(directNode.status).toBe('online');
+
+    const pair = hub.nodes.createPairing({ name: 'worker-nas-tunnel', hubUrl: hub.baseUrl });
+    const tunnelLink = await tunnelWorker.nodes.joinHub({
+      hubUrl: hub.baseUrl,
+      pairToken: pair.pairToken,
+      name: 'worker-nas-tunnel'
+    });
+    expect(tunnelLink.status).toBe('connected');
+    await waitForCondition(
+      () => hub.nodes.listRemoteNodes().some(n => n.id === tunnelLink.nodeId && n.status === 'online'),
+      5_000
+    );
+
+    // 2. Direct 代理完整验证：GET /api/boards + GET /api/boards/default + CRUD + SSE
+    const directBoardsRes = await fetch(`${hub.baseUrl}/api/nodes/${directNode.id}/proxy/api/boards`, {
+      headers: authedHeaders(hub)
+    });
+    expect(directBoardsRes.status).toBe(200);
+    const directBoardsJson = await directBoardsRes.json() as { boards: Array<{ id: string }>; defaultBoardId: string | null };
+    expect(directBoardsJson.boards.length).toBeGreaterThanOrEqual(1);
+    expect(directBoardsJson.defaultBoardId).toBe(directBoardDefault.board.id);
+
+    const directHydratedRes = await fetch(`${hub.baseUrl}/api/nodes/${directNode.id}/proxy/api/boards/default`, {
+      headers: authedHeaders(hub)
+    });
+    expect(directHydratedRes.status).toBe(200);
+    const directHydrated = await directHydratedRes.json() as HydratedBoard;
+    const directCardTitles = directHydrated.columns.flatMap(col => col.items.map(item => item.live.title));
+    expect(directCardTitles).toContain('Linux 节点专属待办');
+    expect(directCardTitles).not.toContain('Hub 本地备忘卡');
+
+    // 通过代理在远端创建新看板、列与卡片，并验证仅落盘在远端节点（零串库）
+    const createBoardRes = await fetch(`${hub.baseUrl}/api/nodes/${directNode.id}/proxy/api/boards`, {
+      method: 'POST',
+      headers: authedHeaders(hub, { 'content-type': 'application/json' }),
+      body: JSON.stringify({ name: 'Linux 迭代看板', template: 'blank' })
+    });
+    expect(createBoardRes.status).toBe(201);
+    const createdRemoteBoard = await createBoardRes.json() as HydratedBoard;
+    expect(directWorker.boards.listBoards().some(b => b.id === createdRemoteBoard.board.id)).toBe(true);
+    expect(hub.boards.listBoards().some(b => b.id === createdRemoteBoard.board.id)).toBe(false);
+
+    const addItemRes = await fetch(`${hub.baseUrl}/api/nodes/${directNode.id}/proxy/api/boards/${createdRemoteBoard.board.id}/items`, {
+      method: 'POST',
+      headers: authedHeaders(hub, { 'content-type': 'application/json' }),
+      body: JSON.stringify({
+        columnId: createdRemoteBoard.columns[0]!.id,
+        entityKind: 'note',
+        title: '代理写入的远端卡片'
+      })
+    });
+    expect(addItemRes.status).toBe(201);
+    const addedItemJson = await addItemRes.json() as { item: { id: string }; board: HydratedBoard };
+
+    const moveItemRes = await fetch(
+      `${hub.baseUrl}/api/nodes/${directNode.id}/proxy/api/boards/${createdRemoteBoard.board.id}/items/${addedItemJson.item.id}/move`,
+      {
+        method: 'POST',
+        headers: authedHeaders(hub, { 'content-type': 'application/json' }),
+        body: JSON.stringify({ toColumnId: createdRemoteBoard.columns[1]!.id, placement: 'top' })
+      }
+    );
+    expect(moveItemRes.status).toBe(200);
+    const movedJson = await moveItemRes.json() as { item: { columnId: string } };
+    expect(movedJson.item.columnId).toBe(createdRemoteBoard.columns[1]!.id);
+
+    // Direct 代理 SSE /api/boards/stream 实时推送验证
+    const directSseAbort = new AbortController();
+    const directSseRes = await fetch(`${hub.baseUrl}/api/nodes/${directNode.id}/proxy/api/boards/stream`, {
+      headers: authedHeaders(hub),
+      signal: directSseAbort.signal
+    });
+    expect(directSseRes.status).toBe(200);
+    expect(directSseRes.headers.get('content-type')).toContain('text/event-stream');
+    const directReader = directSseRes.body!.getReader();
+    const decoder = new TextDecoder();
+    await directWorker.boards.addItem(createdRemoteBoard.board.id, {
+      columnId: createdRemoteBoard.columns[0]!.id,
+      entityKind: 'note',
+      title: 'SSE 实时事件触发卡',
+      actor: 'cli'
+    });
+    let directSseBuf = '';
+    const directDeadline = Date.now() + 4_000;
+    while (!directSseBuf.includes('event: board.mutated') && Date.now() < directDeadline) {
+      const { value, done } = await directReader.read();
+      if (done) break;
+      directSseBuf += decoder.decode(value, { stream: true });
+    }
+    expect(directSseBuf).toContain('event: board.mutated');
+    directSseAbort.abort();
+    await directReader.cancel().catch(() => undefined);
+
+    // 3. Reverse WSS Tunnel 代理验证：GET /api/boards + SSE
+    const tunnelBoardsRes = await fetch(`${hub.baseUrl}/api/nodes/${tunnelLink.nodeId}/proxy/api/boards/default`, {
+      headers: authedHeaders(hub)
+    });
+    expect(tunnelBoardsRes.status).toBe(200);
+    const tunnelHydrated = await tunnelBoardsRes.json() as HydratedBoard;
+    expect(tunnelHydrated.columns.flatMap(col => col.items.map(i => i.live.title))).toContain('NAS 节点专属备忘卡');
+
+    const tunnelSseAbort = new AbortController();
+    const tunnelSseRes = await fetch(`${hub.baseUrl}/api/nodes/${tunnelLink.nodeId}/proxy/api/boards/stream`, {
+      headers: authedHeaders(hub),
+      signal: tunnelSseAbort.signal
+    });
+    expect(tunnelSseRes.status).toBe(200);
+    const tunnelReader = tunnelSseRes.body!.getReader();
+    await tunnelWorker.boards.addItem(tunnelBoardDefault.board.id, {
+      columnId: tunnelBoardDefault.columns[0]!.id,
+      entityKind: 'note',
+      title: '隧道 SSE 广播卡',
+      actor: 'cli'
+    });
+    let tunnelSseBuf = '';
+    const tunnelDeadline = Date.now() + 4_000;
+    while (!tunnelSseBuf.includes('event: board.mutated') && Date.now() < tunnelDeadline) {
+      const { value, done } = await tunnelReader.read();
+      if (done) break;
+      tunnelSseBuf += decoder.decode(value, { stream: true });
+    }
+    expect(tunnelSseBuf).toContain('event: board.mutated');
+    tunnelSseAbort.abort();
+    await tunnelReader.cancel().catch(() => undefined);
+
+    // 4. Hub 聚合接口 GET /api/nodes/boards?hydrated=1（返回 local + direct + tunnel 三端看板）
+    const aggRes = await fetch(`${hub.baseUrl}/api/nodes/boards?hydrated=1`, {
+      headers: authedHeaders(hub)
+    });
+    expect(aggRes.status).toBe(200);
+    const aggJson = await aggRes.json() as AggregatedBoardsResponse;
+    expect(aggJson.degradedNodeIds).toEqual([]);
+    expect(aggJson.nodes).toHaveLength(3);
+    const localEntry = aggJson.nodes.find(n => n.isLocal);
+    const directEntry = aggJson.nodes.find(n => n.nodeId === directNode.id);
+    const tunnelEntry = aggJson.nodes.find(n => n.nodeId === tunnelLink.nodeId);
+    expect(localEntry?.hydrated?.columns.flatMap(c => c.items.map(i => i.live.title))).toContain('Hub 本地备忘卡');
+    expect(directEntry?.hydrated?.columns.flatMap(c => c.items.map(i => i.live.title))).toContain('Linux 节点专属待办');
+    expect(tunnelEntry?.hydrated?.columns.flatMap(c => c.items.map(i => i.live.title))).toContain('NAS 节点专属备忘卡');
+
+    // 5. 安全边界：路径穿越 / 递归聚合 / 跳数超限一律拒访
+    const traversalDenied = await fetch(`${hub.baseUrl}/api/nodes/${directNode.id}/proxy/api/boards/%2e%2e/auth/login`, {
+      headers: authedHeaders(hub)
+    });
+    expect(traversalDenied.status).toBe(403);
+
+    const recursiveAggDenied = await fetch(`${hub.baseUrl}/api/nodes/${directNode.id}/proxy/api/nodes/boards`, {
+      headers: authedHeaders(hub)
+    });
+    expect(recursiveAggDenied.status).toBe(403);
+
+    const hopDenied = await fetch(`${hub.baseUrl}/api/nodes/${directNode.id}/proxy/api/boards`, {
+      headers: authedHeaders(hub, { [NODE_HOP_HEADER]: '1' })
+    });
+    expect(hopDenied.status).toBe(508);
+
+    // 6. 离线优雅降级：directWorker 停机后 /api/nodes/boards 仍返回 200，本机与 tunnelWorker 正常，离线节点清晰标记 degraded
+    await directWorker.close();
+    const degradedRes = await fetch(`${hub.baseUrl}/api/nodes/boards?hydrated=1`, {
+      headers: authedHeaders(hub)
+    });
+    expect(degradedRes.status).toBe(200);
+    const degradedJson = await degradedRes.json() as AggregatedBoardsResponse;
+    expect(degradedJson.degradedNodeIds).toContain(directNode.id);
+    expect(degradedJson.nodes.find(n => n.isLocal)?.hydrated).toBeDefined();
+    expect(degradedJson.nodes.find(n => n.nodeId === tunnelLink.nodeId)?.hydrated).toBeDefined();
+    const offlineDirectEntry = degradedJson.nodes.find(n => n.nodeId === directNode.id);
+    expect(offlineDirectEntry?.degraded).toBe(true);
+    expect(offlineDirectEntry?.status).toBe('offline');
   });
 });

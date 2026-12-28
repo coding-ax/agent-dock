@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { BoardRecord, HydratedBoard } from './boards.js';
 import type { SessionInterruptIntent, SessionState } from './index.js';
 
 /** 本机节点固定保留 ID。 */
@@ -252,6 +253,28 @@ export interface AggregatedSessionsResponse {
   degradedNodeIds: string[];
 }
 
+/** 单节点看板聚合条目（本地与远端同构；离线/超时/旧版节点优雅降级，不阻断本机看板）。 */
+export interface FederatedNodeBoardEntry {
+  nodeId: string;
+  nodeName: string;
+  isLocal: boolean;
+  status: NodeStatus;
+  transport: NodeTransportMode | 'local';
+  platform?: string;
+  boards: BoardRecord[];
+  defaultBoardId: string | null;
+  hydrated?: HydratedBoard;
+  degraded?: boolean;
+  error?: string;
+}
+
+/** `/api/nodes/boards` 跨节点看板聚合响应。 */
+export interface AggregatedBoardsResponse {
+  generatedAt: string;
+  nodes: FederatedNodeBoardEntry[];
+  degradedNodeIds: string[];
+}
+
 export interface NodeRemoteTaskReportPayload {
   id?: string;
   taskId: string;
@@ -462,6 +485,7 @@ const ALLOWED_NODE_PROXY_EXACT = new Set([
   '/api/agents',
   '/api/projects',
   '/api/schedules',
+  '/api/boards',
   '/api/llm',
   '/api/output-plugins',
   '/api/side-chat/config',
@@ -496,6 +520,7 @@ const ALLOWED_NODE_PROXY_PREFIXES = [
   '/api/projects/',
   '/api/fs/',
   '/api/schedules/',
+  '/api/boards/',
   '/api/assistant/',
   '/api/lark/',
   '/api/llm/',

@@ -129,7 +129,9 @@ import type {
   ThemePreferences,
   ThemesStateSnapshot,
   VsCodeThemeMeta,
+  AggregatedBoardsResponse,
   AggregatedSessionsResponse,
+  FederatedNodeBoardEntry,
   FederatedSessionItem,
   NodeAccessTokenCreated,
   NodeAccessTokenRecord,
@@ -286,7 +288,9 @@ export type {
   ThemePreferences,
   ThemesStateSnapshot,
   VsCodeThemeMeta,
+  AggregatedBoardsResponse,
   AggregatedSessionsResponse,
+  FederatedNodeBoardEntry,
   FederatedSessionItem,
   NodeAccessTokenCreated,
   NodeAccessTokenRecord,
@@ -2723,6 +2727,7 @@ export const api = {
   discardLarkAvatarDraft: (id: string) => json<LarkAvatarDraft>(`/api/lark-avatar/drafts/${encodeURIComponent(id)}/discard`, { method: 'POST' }),
   // quietDenied：飞书卡片打开的会话级令牌没有主会话权限，查不到就不显示小猫，不能把整页打成「访问被拒」。
   assistantState: () => jsonWithEtag<AssistantState>('/api/assistant/state?view=slim', undefined, true),
+  assistantStateForNode: (nodeId?: string) => json<AssistantState>(buildNodeApiUrl('/api/assistant/state?view=slim', nodeId), undefined, true),
   assistantSetMain: (body: { sessionId?: string; agentId?: string; cwd?: string; model?: string; reasoningEffort?: string; name?: string }) => json<{ session: Session; companion?: AssistantCompanion | null }>('/api/assistant/main', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantRenameCompanion: (name: string) => json<{ companion: AssistantCompanion }>('/api/assistant/companion', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }) }),
   assistantCompanionPets: () => json<{ active: AssistantCompanionPet; pets: AssistantCompanionPet[]; brandLogo?: AssistantBrandLogoPet | null }>('/api/assistant/companion/pets'),
@@ -2751,8 +2756,8 @@ export const api = {
   assistantClearMain: () => json<{ ok: boolean }>('/api/assistant/main', { method: 'DELETE' }),
   assistantStartTask: (body: { title: string; notes?: string; doneWhen: string[]; expectMinutes?: number; profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string; nodeId?: string; plan?: boolean }) => json<{ task: AssistantTask; warnings?: TaskCwdMismatchWarning[] }>('/api/assistant/tasks', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantAdoptSession: (body: { sessionId: string; title?: string; notes?: string; doneWhen?: string[]; expectMinutes?: number }) => json<{ task: AssistantTask; session: Session; pendingInteraction?: unknown }>('/api/assistant/tasks/adopt', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  assistantReleaseTask: (id: string) => json<{ released: true; task: AssistantTask; sessionId: string }>(`/api/assistant/tasks/${encodeURIComponent(id)}/release`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
-  assistantStartPlanned: (id: string, body?: { profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string; nodeId?: string }) => json<{ task: AssistantTask; warnings?: TaskCwdMismatchWarning[] }>(`/api/assistant/tasks/${encodeURIComponent(id)}/start`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) }),
+  assistantReleaseTask: (id: string, nodeId?: string) => json<{ released: true; task: AssistantTask; sessionId: string }>(buildNodeApiUrl(`/api/assistant/tasks/${encodeURIComponent(id)}/release`, nodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }, isRemoteNodeId(nodeId)),
+  assistantStartPlanned: (id: string, body?: { profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string; nodeId?: string }, targetNodeId?: string) => json<{ task: AssistantTask; warnings?: TaskCwdMismatchWarning[] }>(buildNodeApiUrl(`/api/assistant/tasks/${encodeURIComponent(id)}/start`, targetNodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body ?? {}) }, isRemoteNodeId(targetNodeId)),
   assistantRoutingPolicy: (refresh = false) => json<AssistantRoutingPolicyState>(refresh ? '/api/assistant/routing-policy?refresh=1' : '/api/assistant/routing-policy', undefined, true),
   saveAssistantRoutingPolicy: (policy: AssistantRoutingPolicy) => json<AssistantRoutingPolicyState>('/api/assistant/routing-policy', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(policy) }),
   resetAssistantRoutingPolicy: () => json<AssistantRoutingPolicyState>('/api/assistant/routing-policy', { method: 'DELETE' }),
@@ -2760,7 +2765,7 @@ export const api = {
   assistantCwdPolicy: () => json<AssistantCwdPolicyState>('/api/assistant/cwd-policy', undefined, true),
   saveAssistantCwdPolicy: (policy: AssistantCwdPolicy) => json<AssistantCwdPolicyState>('/api/assistant/cwd-policy', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(policy) }),
   resetAssistantCwdPolicy: () => json<AssistantCwdPolicyState>('/api/assistant/cwd-policy', { method: 'DELETE' }),
-  assistantReviewTask: (id: string, body: { verdict: 'accepted' | 'rework' | 'needs_user' | 'cancelled'; checks?: Array<{ criterion: string; met: boolean; evidence?: string }>; note?: string; supersededBy?: TaskSupersession | string; externalRef?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/review`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  assistantReviewTask: (id: string, body: { verdict: 'accepted' | 'rework' | 'needs_user' | 'cancelled'; checks?: Array<{ criterion: string; met: boolean; evidence?: string }>; note?: string; supersededBy?: TaskSupersession | string; externalRef?: string }, nodeId?: string) => json<{ task: AssistantTask }>(buildNodeApiUrl(`/api/assistant/tasks/${encodeURIComponent(id)}/review`, nodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
   assistantCancelTask: (id: string, reason?: string, closure?: { supersededBy?: TaskSupersession | string; externalRef?: string }) => json<{ task: AssistantTask }>(`/api/assistant/tasks/${encodeURIComponent(id)}/cancel`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ reason, ...(closure ?? {}) }) }),
   assistantAddWatch: (body: { name: string; command: string; cwd?: string; every?: string; timeout?: string; mode?: 'once' | 'repeat'; cooldown?: string; expires?: string }) => json<{ watch: AssistantWatch }>('/api/assistant/watches', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   assistantWatchAction: (id: string, action: 'pause' | 'resume' | 'run') => json<{ watch: AssistantWatch }>(`/api/assistant/watches/${encodeURIComponent(id)}/${action}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }),
@@ -3116,41 +3121,51 @@ export const api = {
     return buildSessionApiUrl(id, `/fs/preview-html?${query.toString()}`);
   },
 
-  // ---- 看板（Kanban） ----
-  boards: (includeArchived = false) => json<{ boards: BoardRecord[]; defaultBoardId: string | null }>(`/api/boards${includeArchived ? '?includeArchived=1' : ''}`, undefined, true),
-  board: (boardId = 'default') => json<HydratedBoard>(`/api/boards/${encodeURIComponent(boardId)}`, undefined, true),
-  createBoard: (body: { name: string; description?: string; template?: BoardTemplate; viewMode?: BoardViewMode; density?: BoardDensity; isDefault?: boolean; clientMutationId?: string }) =>
-    json<HydratedBoard>('/api/boards', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  updateBoard: (boardId: string, body: { name?: string; description?: string; viewMode?: BoardViewMode; density?: BoardDensity; isDefault?: boolean; archived?: boolean; clientMutationId?: string }) =>
-    json<{ board: BoardRecord }>(`/api/boards/${encodeURIComponent(boardId)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  useBoard: (boardId: string, clientMutationId?: string) =>
-    json<{ board: BoardRecord }>(`/api/boards/${encodeURIComponent(boardId)}/use`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(clientMutationId ? { clientMutationId } : {}) }),
-  deleteBoard: (boardId: string, archive = false) =>
-    json<{ ok: boolean; archived?: boolean; deleted?: boolean }>(`/api/boards/${encodeURIComponent(boardId)}${archive ? '?archive=1' : ''}`, { method: 'DELETE' }),
-  addBoardColumn: (boardId: string, body: { name: string; color?: BoardColumnColor; wipLimit?: number | null; collapsed?: boolean; rule?: BoardColumnRule | null; onDropAction?: BoardDropAction; beforeColumnId?: string; afterColumnId?: string; clientMutationId?: string }) =>
-    json<{ column: BoardColumnRecord; board: HydratedBoard }>(`/api/boards/${encodeURIComponent(boardId)}/columns`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  updateBoardColumn: (colId: string, body: { name?: string; color?: BoardColumnColor; wipLimit?: number | null; collapsed?: boolean; rule?: BoardColumnRule | null; onDropAction?: BoardDropAction; clientMutationId?: string }) =>
-    json<{ column: BoardColumnRecord; board: HydratedBoard }>(`/api/boards/columns/${encodeURIComponent(colId)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  moveBoardColumn: (colId: string, body: { beforeColumnId?: string; afterColumnId?: string; index?: number; clientMutationId?: string }) =>
-    json<{ column: BoardColumnRecord; board: HydratedBoard }>(`/api/boards/columns/${encodeURIComponent(colId)}/move`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  deleteBoardColumn: (colId: string, moveCardsTo?: string) =>
-    json<{ deleted: boolean; board: HydratedBoard }>(`/api/boards/columns/${encodeURIComponent(colId)}${moveCardsTo ? `?moveCardsTo=${encodeURIComponent(moveCardsTo)}` : ''}`, { method: 'DELETE' }),
-  addBoardItem: (boardId: string, body: { columnId: string; entityKind: BoardEntityKind; entityId?: string; title?: string; userNote?: string; kittenNote?: string; tags?: string[]; pinned?: boolean; placement?: 'top' | 'bottom'; beforeItemId?: string; afterItemId?: string; clientMutationId?: string }) =>
-    json<{ item: BoardItemRecord; board: HydratedBoard }>(`/api/boards/${encodeURIComponent(boardId)}/items`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  moveBoardItem: (boardId: string, itemId: string, body: { toColumnId: string; beforeItemId?: string; afterItemId?: string; placement?: 'top' | 'bottom'; applyAction?: boolean; clientMutationId?: string }) =>
-    json<{ item: BoardItemRecord; board: HydratedBoard }>(`/api/boards/${encodeURIComponent(boardId)}/items/${encodeURIComponent(itemId)}/move`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  batchMoveBoardItems: (boardId: string, body: { itemIds: string[]; toColumnId: string; pin?: boolean; applyAction?: boolean; clientMutationId?: string }) =>
-    json<{ moved: BoardItemRecord[]; board: HydratedBoard }>(`/api/boards/${encodeURIComponent(boardId)}/items/batch`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  updateBoardItem: (boardId: string, itemId: string, body: { userNote?: string | null; kittenNote?: string | null; pinned?: boolean; tags?: string[]; addTags?: string[]; removeTags?: string[]; manualOverride?: boolean; clientMutationId?: string }) =>
-    json<{ item: BoardItemRecord; board: HydratedBoard }>(`/api/boards/${encodeURIComponent(boardId)}/items/${encodeURIComponent(itemId)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  removeBoardItem: (boardId: string, itemId: string) =>
-    json<{ removed: boolean; board?: HydratedBoard }>(`/api/boards/${encodeURIComponent(boardId)}/items/${encodeURIComponent(itemId)}`, { method: 'DELETE' }),
-  askBoardKitten: (boardId: string, body: { itemIds?: string[]; prompt: string }) =>
-    json<{ ok: boolean; sessionId: string; cardCount: number; message: string }>(`/api/boards/${encodeURIComponent(boardId)}/ask-kitten`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  exportBoard: (boardId: string, includeItems = false) =>
-    json<BoardTemplatePayload>(`/api/boards/${encodeURIComponent(boardId)}/export${includeItems ? '?includeItems=1' : ''}`),
-  importBoard: (body: { template: BoardTemplatePayload; name?: string; isDefault?: boolean }) =>
-    json<HydratedBoard>('/api/boards/import', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  // ---- 看板（Kanban，全链路兼容本机与远端节点透明代理） ----
+  nodesBoards: (options?: { nodeId?: string; includeArchived?: boolean; hydrated?: boolean }) => {
+    const query = new URLSearchParams();
+    if (options?.nodeId) query.set('nodeId', options.nodeId);
+    if (options?.includeArchived) query.set('includeArchived', '1');
+    if (options?.hydrated === false) query.set('hydrated', '0');
+    const qs = query.toString();
+    return json<AggregatedBoardsResponse>(`/api/nodes/boards${qs ? `?${qs}` : ''}`, undefined, true);
+  },
+  boards: (includeArchived = false, nodeId?: string) =>
+    json<{ boards: BoardRecord[]; defaultBoardId: string | null }>(buildNodeApiUrl(`/api/boards${includeArchived ? '?includeArchived=1' : ''}`, nodeId), undefined, true),
+  board: (boardId = 'default', nodeId?: string) =>
+    json<HydratedBoard>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}`, nodeId), undefined, true),
+  createBoard: (body: { name: string; description?: string; template?: BoardTemplate; viewMode?: BoardViewMode; density?: BoardDensity; isDefault?: boolean; clientMutationId?: string }, nodeId?: string) =>
+    json<HydratedBoard>(buildNodeApiUrl('/api/boards', nodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
+  updateBoard: (boardId: string, body: { name?: string; description?: string; viewMode?: BoardViewMode; density?: BoardDensity; isDefault?: boolean; archived?: boolean; clientMutationId?: string }, nodeId?: string) =>
+    json<{ board: BoardRecord }>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}`, nodeId), { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
+  useBoard: (boardId: string, clientMutationId?: string, nodeId?: string) =>
+    json<{ board: BoardRecord }>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}/use`, nodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(clientMutationId ? { clientMutationId } : {}) }, isRemoteNodeId(nodeId)),
+  deleteBoard: (boardId: string, archive = false, nodeId?: string) =>
+    json<{ ok: boolean; archived?: boolean; deleted?: boolean }>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}${archive ? '?archive=1' : ''}`, nodeId), { method: 'DELETE' }, isRemoteNodeId(nodeId)),
+  addBoardColumn: (boardId: string, body: { name: string; color?: BoardColumnColor; wipLimit?: number | null; collapsed?: boolean; rule?: BoardColumnRule | null; onDropAction?: BoardDropAction; beforeColumnId?: string; afterColumnId?: string; clientMutationId?: string }, nodeId?: string) =>
+    json<{ column: BoardColumnRecord; board: HydratedBoard }>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}/columns`, nodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
+  updateBoardColumn: (colId: string, body: { name?: string; color?: BoardColumnColor; wipLimit?: number | null; collapsed?: boolean; rule?: BoardColumnRule | null; onDropAction?: BoardDropAction; clientMutationId?: string }, nodeId?: string) =>
+    json<{ column: BoardColumnRecord; board: HydratedBoard }>(buildNodeApiUrl(`/api/boards/columns/${encodeURIComponent(colId)}`, nodeId), { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
+  moveBoardColumn: (colId: string, body: { beforeColumnId?: string; afterColumnId?: string; index?: number; clientMutationId?: string }, nodeId?: string) =>
+    json<{ column: BoardColumnRecord; board: HydratedBoard }>(buildNodeApiUrl(`/api/boards/columns/${encodeURIComponent(colId)}/move`, nodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
+  deleteBoardColumn: (colId: string, moveCardsTo?: string, nodeId?: string) =>
+    json<{ deleted: boolean; board: HydratedBoard }>(buildNodeApiUrl(`/api/boards/columns/${encodeURIComponent(colId)}${moveCardsTo ? `?moveCardsTo=${encodeURIComponent(moveCardsTo)}` : ''}`, nodeId), { method: 'DELETE' }, isRemoteNodeId(nodeId)),
+  addBoardItem: (boardId: string, body: { columnId: string; entityKind: BoardEntityKind; entityId?: string; title?: string; userNote?: string; kittenNote?: string; tags?: string[]; pinned?: boolean; placement?: 'top' | 'bottom'; beforeItemId?: string; afterItemId?: string; clientMutationId?: string }, nodeId?: string) =>
+    json<{ item: BoardItemRecord; board: HydratedBoard }>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}/items`, nodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
+  moveBoardItem: (boardId: string, itemId: string, body: { toColumnId: string; beforeItemId?: string; afterItemId?: string; placement?: 'top' | 'bottom'; applyAction?: boolean; clientMutationId?: string }, nodeId?: string) =>
+    json<{ item: BoardItemRecord; board: HydratedBoard }>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}/items/${encodeURIComponent(itemId)}/move`, nodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
+  batchMoveBoardItems: (boardId: string, body: { itemIds: string[]; toColumnId: string; pin?: boolean; applyAction?: boolean; clientMutationId?: string }, nodeId?: string) =>
+    json<{ moved: BoardItemRecord[]; board: HydratedBoard }>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}/items/batch`, nodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
+  updateBoardItem: (boardId: string, itemId: string, body: { userNote?: string | null; kittenNote?: string | null; pinned?: boolean; tags?: string[]; addTags?: string[]; removeTags?: string[]; manualOverride?: boolean; clientMutationId?: string }, nodeId?: string) =>
+    json<{ item: BoardItemRecord; board: HydratedBoard }>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}/items/${encodeURIComponent(itemId)}`, nodeId), { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
+  removeBoardItem: (boardId: string, itemId: string, nodeId?: string) =>
+    json<{ removed: boolean; board?: HydratedBoard }>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}/items/${encodeURIComponent(itemId)}`, nodeId), { method: 'DELETE' }, isRemoteNodeId(nodeId)),
+  askBoardKitten: (boardId: string, body: { itemIds?: string[]; prompt: string }, nodeId?: string) =>
+    json<{ ok: boolean; sessionId: string; cardCount: number; message: string }>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}/ask-kitten`, nodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
+  exportBoard: (boardId: string, includeItems = false, nodeId?: string) =>
+    json<BoardTemplatePayload>(buildNodeApiUrl(`/api/boards/${encodeURIComponent(boardId)}/export${includeItems ? '?includeItems=1' : ''}`, nodeId), undefined, isRemoteNodeId(nodeId)),
+  importBoard: (body: { template: BoardTemplatePayload; name?: string; isDefault?: boolean }, nodeId?: string) =>
+    json<HydratedBoard>(buildNodeApiUrl('/api/boards/import', nodeId), { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, isRemoteNodeId(nodeId)),
 
   // ---- 自定义主题配色与 VS Code 导入 ----
   themes: () => json<ThemesStateSnapshot>('/api/themes', undefined, true),

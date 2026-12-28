@@ -677,6 +677,9 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
         {activeTab === 'work' && (
           <MobileWorkPage
             hub={hub}
+            nodes={nodes}
+            nodeFilter={nodeFilter}
+            onNodeFilterChange={onNodeFilterChange}
             onOpenSteward={() => pushPage({ kind: 'steward' })}
             onOpenStewardTrace={() => pushPage({ kind: 'steward', openTrace: true })}
             onOpenWorkstream={ws => pushPage({ kind: 'workstream-detail', workstreamId: ws.id })}

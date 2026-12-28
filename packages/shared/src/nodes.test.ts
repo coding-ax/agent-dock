@@ -21,11 +21,26 @@ describe('shared node federation protocol guards', () => {
     expect(isAllowedNodeProxyPath('/api/nodes/remote-tasks/bind')).toBe(true);
     expect(isAllowedNodeProxyPath('/api/nodes/remote-tasks/ses_1/reports?undelivered=1')).toBe(true);
     expect(isAllowedNodeProxyPath('/api/lark/config')).toBe(true);
+    // Issue #214: /api/boards 及其子路径与 SSE 事件流纳入跨节点代理白名单
+    expect(isAllowedNodeProxyPath('/api/boards')).toBe(true);
+    expect(isAllowedNodeProxyPath('/api/boards?includeArchived=1')).toBe(true);
+    expect(isAllowedNodeProxyPath('/api/boards/default')).toBe(true);
+    expect(isAllowedNodeProxyPath('/api/boards/brd_123/columns')).toBe(true);
+    expect(isAllowedNodeProxyPath('/api/boards/columns/bcol_1/move')).toBe(true);
+    expect(isAllowedNodeProxyPath('/api/boards/brd_123/items/bitem_1/move')).toBe(true);
+    expect(isAllowedNodeProxyPath('/api/boards/brd_123/items/batch')).toBe(true);
+    expect(isAllowedNodeProxyPath('/api/boards/brd_123/export?includeItems=1')).toBe(true);
+    expect(isAllowedNodeProxyPath('/api/boards/import')).toBe(true);
+    expect(isAllowedNodeProxyPath('/api/boards/brd_123/ask-kitten')).toBe(true);
+    expect(isAllowedNodeProxyPath('/api/boards/stream?after=12')).toBe(true);
 
     // Denied sensitive / recursive / SSRF paths
     expect(isAllowedNodeProxyPath('/api/auth/login')).toBe(false);
     expect(isAllowedNodeProxyPath('/api/auth/status')).toBe(false);
     expect(isAllowedNodeProxyPath('/api/nodes')).toBe(false);
+    expect(isAllowedNodeProxyPath('/api/nodes/boards')).toBe(false);
+    expect(isAllowedNodeProxyPath('/api/boards/../auth/login')).toBe(false);
+    expect(isAllowedNodeProxyPath('/api/boards/%2e%2e/nodes/pair')).toBe(false);
     expect(isAllowedNodeProxyPath('/api/nodes/pair')).toBe(false);
     expect(isAllowedNodeProxyPath('/api/nodes/join')).toBe(false);
     expect(isAllowedNodeProxyPath('/api/nodes/access-tokens')).toBe(false);
@@ -51,6 +66,7 @@ describe('shared node federation protocol guards', () => {
     expect(isAllowedNodeProxyWsPath('/api/sessions/ses_1/terminal?mode=shell')).toBe(true);
     expect(isAllowedNodeProxyWsPath('/api/nodes/tunnel')).toBe(false);
     expect(isAllowedNodeProxyWsPath('/api/sessions/ses_1/stream')).toBe(false);
+    expect(isAllowedNodeProxyWsPath('/api/boards/stream')).toBe(false);
     expect(isAllowedNodeProxyWsPath('/api/sessions/../nodes/tunnel')).toBe(false);
   });
 

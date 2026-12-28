@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import type { BoardItemLiveDigest, HydratedBoard } from '../api';
+import type { AggregatedBoardsResponse, BoardItemLiveDigest, HydratedBoard } from '../api';
 import { trackExternalEventSource } from '../global-event-stream';
-import { bi } from '../i18n';
+import { buildBoardStreamUrl, isRemoteNodeId, LOCAL_NODE_ID } from '../nodes/node-routing';
 import { createVisibilitySuspendController } from '../visibility-suspend';
+import { boardListQueryKey, boardQueryKey, NODES_BOARDS_QUERY_KEY } from './board-federation';
 import { useBoardStore } from './board-store';
 
 export type BoardStreamStatus = 'connecting' | 'live' | 'reconnecting';
@@ -40,18 +41,57 @@ interface BoardKittenStateEvent {
   message?: string;
 }
 
+function patchHydratedBoardProgress(
+  current: HydratedBoard | undefined,
+  bySession: ReadonlyMap<string, BoardProgressEvent['items'][number]>
+): HydratedBoard | undefined {
+  if (!current) return current;
+  let touched = false;
+  const columns = current.columns.map(col => {
+    let colTouched = false;
+    const items = col.items.map(item => {
+      if (!item.live.sessionId) return item;
+      const patch = bySession.get(item.live.sessionId);
+      if (!patch) return item;
+      colTouched = true;
+      touched = true;
+      const nextLive: BoardItemLiveDigest = {
+        ...item.live,
+        ...(patch.state ? { sessionState: patch.state } : {}),
+        ...(patch.activity ? { activity: patch.activity } : {}),
+        ...(patch.activeToolName !== undefined ? { activeToolName: patch.activeToolName } : {}),
+        ...(patch.activeToolInput !== undefined ? { activeToolInput: patch.activeToolInput } : {}),
+        ...(patch.pendingPermissionTitle !== undefined ? { pendingPermissionTitle: patch.pendingPermissionTitle } : {}),
+        updatedAt: patch.updatedAt || item.live.updatedAt
+      };
+      return {
+        ...item,
+        live: nextLive
+      };
+    });
+    return colTouched ? { ...col, items } : col;
+  });
+  return touched ? { ...current, columns } : current;
+}
+
 /**
- * 看板单连接多路复用 SSE（/api/boards/stream）：
- * - card.progress：直接原地合并进 ['board', activeBoardId] 缓存，300ms 节流实时更新单行工具步与耗时，零闪屏；
+ * 看板单连接多路复用 SSE（本机 `/api/boards/stream` 或远端 `/api/nodes/:nodeId/proxy/api/boards/stream`）：
+ * - card.progress：直接原地合并进对应节点的看板缓存（及聚合看板的对应节点快照），300ms 节流实时更新单行工具步与耗时，零闪屏；
  * - board.mutated：CLI / 主小猫 / 另一标签页改动看板时实时刷新，并触发主小猫「整理看板」动效与提示条；
  * - task.updated：便签验收通过时触发主小猫庆祝特效；
- * - 跳过本客户端刚刚发出的 clientMutationId 回声。
+ * - 切换目标节点时干净关闭旧流并重置 `lastEventId`，严格保证全站最多同时保持 1 条看板 SSE 连接。
  */
-export function useBoardStream(activeBoardId: string | undefined, enabled = true) {
+export function useBoardStream(
+  activeBoardId: string | undefined,
+  enabled = true,
+  nodeId?: string
+) {
   const qc = useQueryClient();
   const [status, setStatus] = useState<BoardStreamStatus>('connecting');
   const activeIdRef = useRef(activeBoardId);
   activeIdRef.current = activeBoardId;
+  const scopeNodeId = isRemoteNodeId(nodeId) ? nodeId : LOCAL_NODE_ID;
+  const isRemoteScope = scopeNodeId !== LOCAL_NODE_ID;
 
   useEffect(() => {
     if (!enabled || typeof EventSource === 'undefined') return;
@@ -77,10 +117,23 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
       trackExternalEventSource('board', -1);
     };
 
+    const invalidateScope = (extraBoardId?: string) => {
+      void qc.invalidateQueries({ queryKey: boardListQueryKey(scopeNodeId) });
+      const curId = activeIdRef.current;
+      if (curId) void qc.invalidateQueries({ queryKey: boardQueryKey(curId, scopeNodeId) });
+      if (extraBoardId && extraBoardId !== curId) {
+        void qc.invalidateQueries({ queryKey: boardQueryKey(extraBoardId, scopeNodeId) });
+      }
+      void qc.invalidateQueries({ queryKey: NODES_BOARDS_QUERY_KEY });
+    };
+
     const connect = () => {
       if (closed || denied || suspended || source) return;
       setStatus(prev => (prev === 'live' ? 'live' : 'connecting'));
-      const url = lastEventId ? `/api/boards/stream?after=${encodeURIComponent(lastEventId)}` : '/api/boards/stream';
+      const url = buildBoardStreamUrl({
+        nodeId: scopeNodeId,
+        ...(lastEventId ? { after: lastEventId } : {})
+      });
       const nextSource = new EventSource(url);
       source = nextSource;
       trackExternalEventSource('board', 1);
@@ -95,40 +148,27 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
 
       nextSource.addEventListener('card.progress', event => {
         recordLastEventId(event);
-        const boardKeyId = activeIdRef.current;
-        if (!boardKeyId) return;
         try {
           const payload = JSON.parse((event as MessageEvent<string>).data) as BoardProgressEvent;
           if (!payload.items?.length) return;
           const bySession = new Map(payload.items.map(item => [item.sessionId, item]));
-          qc.setQueryData<HydratedBoard>(['board', boardKeyId], current => {
+          const boardKeyId = activeIdRef.current;
+          if (boardKeyId) {
+            qc.setQueryData<HydratedBoard>(boardQueryKey(boardKeyId, scopeNodeId), current =>
+              patchHydratedBoardProgress(current, bySession)
+            );
+          }
+          qc.setQueryData<AggregatedBoardsResponse>(NODES_BOARDS_QUERY_KEY, current => {
             if (!current) return current;
             let touched = false;
-            const columns = current.columns.map(col => {
-              let colTouched = false;
-              const items = col.items.map(item => {
-                if (!item.live.sessionId) return item;
-                const patch = bySession.get(item.live.sessionId);
-                if (!patch) return item;
-                colTouched = true;
-                touched = true;
-                const nextLive: BoardItemLiveDigest = {
-                  ...item.live,
-                  ...(patch.state ? { sessionState: patch.state } : {}),
-                  ...(patch.activity ? { activity: patch.activity } : {}),
-                  ...(patch.activeToolName !== undefined ? { activeToolName: patch.activeToolName } : {}),
-                  ...(patch.activeToolInput !== undefined ? { activeToolInput: patch.activeToolInput } : {}),
-                  ...(patch.pendingPermissionTitle !== undefined ? { pendingPermissionTitle: patch.pendingPermissionTitle } : {}),
-                  updatedAt: patch.updatedAt || item.live.updatedAt
-                };
-                return {
-                  ...item,
-                  live: nextLive
-                };
-              });
-              return colTouched ? { ...col, items } : col;
+            const nodes = current.nodes.map(entry => {
+              if (entry.nodeId !== scopeNodeId || !entry.hydrated) return entry;
+              const patched = patchHydratedBoardProgress(entry.hydrated, bySession);
+              if (patched === entry.hydrated) return entry;
+              touched = true;
+              return { ...entry, hydrated: patched };
             });
-            return touched ? { ...current, columns } : current;
+            return touched ? { ...current, nodes } : current;
           });
         } catch {
           /* ignore malformed SSE frames */
@@ -141,12 +181,7 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
           const payload = JSON.parse((event as MessageEvent<string>).data) as BoardMutatedEvent;
           const store = useBoardStore.getState();
           if (store.consumeOwnMutation(payload.clientMutationId)) return;
-          void qc.invalidateQueries({ queryKey: ['boards'] });
-          const curId = activeIdRef.current;
-          if (curId) void qc.invalidateQueries({ queryKey: ['board', curId] });
-          if (payload.boardId && payload.boardId !== curId) {
-            void qc.invalidateQueries({ queryKey: ['board', payload.boardId] });
-          }
+          invalidateScope(payload.boardId);
           if (payload.actor === 'kitten') {
             store.flashKitten('tidying', payload.summary || '小猫刚整理了看板', 4_000);
             store.showTidyBanner(payload.summary || '主小猫刚刚调整了看板布局');
@@ -163,10 +198,10 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
         recordLastEventId(event);
         try {
           const payload = JSON.parse((event as MessageEvent<string>).data) as BoardTaskUpdatedEvent;
-          const curId = activeIdRef.current;
-          if (curId) void qc.invalidateQueries({ queryKey: ['board', curId] });
-          void qc.invalidateQueries({ queryKey: ['boards'] });
-          void qc.invalidateQueries({ queryKey: ['assistant-state'] });
+          invalidateScope();
+          void qc.invalidateQueries({
+            queryKey: isRemoteScope ? ['assistant-state', scopeNodeId] : ['assistant-state']
+          });
           if (payload.state === 'closed') {
             useBoardStore.getState().triggerCelebrate('任务已验收完成！');
           }
@@ -211,9 +246,7 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
         suspended = false;
         if (closed || denied) return;
         connect();
-        void qc.invalidateQueries({ queryKey: ['boards'] });
-        const curId = activeIdRef.current;
-        if (curId) void qc.invalidateQueries({ queryKey: ['board', curId] });
+        invalidateScope();
       }
     });
 
@@ -224,7 +257,7 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
       window.removeEventListener('agentdock:web-access-denied', closeOnDenied);
       closeSource();
     };
-  }, [enabled, qc]);
+  }, [enabled, qc, scopeNodeId, isRemoteScope]);
 
   return status;
 }
