@@ -105,6 +105,12 @@ import {
   shouldEnableSessionEventStream,
   useBufferedEventStream
 } from './useBufferedEventStream';
+import {
+  resetRealtimeWsClientForTest,
+  WS_READY_CLOSED,
+  WS_READY_CONNECTING,
+  WS_READY_OPEN
+} from './realtime-ws-client';
 
 class FakeEventSource {
   static instances: FakeEventSource[] = [];
@@ -446,5 +452,161 @@ describe('session SSE survives transient events.refetch() failures (Issue #172)'
     expect(shouldEnableSessionEventStream({ isSuccess: true, hasData: true, isRemoteNodeOffline: false, active: false })).toBe(false);
     expect(shouldEnableSessionEventStream({ isSuccess: true, hasData: true, isRemoteNodeOffline: false, active: true })).toBe(true);
     expect(shouldEnableSessionEventStream({ isSuccess: false, hasData: true, isRemoteNodeOffline: false })).toBe(true);
+  });
+
+  it('prefers single multiplexed WebSocket (ws:// on http LAN) and silently falls back to SSE with latest after cursor on handshake failure', () => {
+    class HookFakeWebSocket {
+      static instances: HookFakeWebSocket[] = [];
+      readyState: number = WS_READY_CONNECTING;
+      readonly sent: unknown[] = [];
+      private readonly listeners = new Map<string, Set<EventListener>>();
+
+      constructor(readonly url: string) {
+        HookFakeWebSocket.instances.push(this);
+      }
+
+      addEventListener(type: string, listener: EventListener): void {
+        let set = this.listeners.get(type);
+        if (!set) { set = new Set(); this.listeners.set(type, set); }
+        set.add(listener);
+      }
+
+      removeEventListener(type: string, listener: EventListener): void {
+        this.listeners.get(type)?.delete(listener);
+      }
+
+      send(data: string): void {
+        this.sent.push(JSON.parse(data));
+      }
+
+      close(): void {
+        this.readyState = WS_READY_CLOSED;
+        this.emit('close', {});
+      }
+
+      triggerOpen(): void {
+        this.readyState = WS_READY_OPEN;
+        this.emit('open', {});
+      }
+
+      triggerMessage(payload: unknown): void {
+        this.emit('message', { data: JSON.stringify(payload) });
+      }
+
+      triggerHandshakeFail(): void {
+        this.readyState = WS_READY_CLOSED;
+        this.emit('error', {});
+        this.emit('close', { code: 1006 });
+      }
+
+      private emit(type: string, event: Record<string, unknown>): void {
+        for (const fn of [...(this.listeners.get(type) ?? [])]) {
+          fn(event as unknown as Event);
+        }
+      }
+    }
+
+    resetRealtimeWsClientForTest();
+    HookFakeWebSocket.instances = [];
+    FakeEventSource.instances = [];
+
+    // Configure non-HTTPS LAN window with real WebSocket constructor
+    vi.stubGlobal('window', {
+      location: { protocol: 'http:', host: '192.168.1.60:4310', pathname: '/sessions/ses_ws_hook' },
+      WebSocket: HookFakeWebSocket,
+      addEventListener(type: string, listener: EventListener) {
+        let set = windowListeners.get(type);
+        if (!set) { set = new Set(); windowListeners.set(type, set); }
+        set.add(listener);
+      },
+      removeEventListener(type: string, listener: EventListener) {
+        windowListeners.get(type)?.delete(listener);
+      }
+    });
+
+    const queryClient = new QueryClient();
+    const sessionId = 'ses_ws_hook';
+    queryClient.setQueryData<DockEvent[]>(['events', sessionId], [evt(1, 'hello'), evt(2, 'world')]);
+
+    try {
+      // 1. Happy path: WS connects over ws://192.168.1.60:4310/api/events/ws with 0 EventSources
+      hookRuntime.render(() => {
+        useBufferedEventStream({
+          sessionId,
+          enabled: true,
+          runId: 'run_ws_1',
+          queryClient,
+          onSidecarEvent: () => {}
+        });
+      });
+      expect(HookFakeWebSocket.instances).toHaveLength(1);
+      expect(HookFakeWebSocket.instances[0]!.url).toBe('ws://192.168.1.60:4310/api/events/ws');
+      expect(FakeEventSource.instances).toHaveLength(0);
+
+      const ws1 = HookFakeWebSocket.instances[0]!;
+      ws1.triggerOpen();
+      expect(ws1.sent[0]).toMatchObject({ type: 'subscribe', topic: 'session', sessionId, after: 2 });
+      const subId = (ws1.sent[0] as { subId: string }).subId;
+      ws1.triggerMessage({ type: 'event', subId, topic: 'session', event: 'text', seq: 3, data: evt(3, 'over-ws') });
+      flushFrames();
+      expect(queryClient.getQueryData<DockEvent[]>(['events', sessionId])?.map(e => e.sequence)).toEqual([1, 2, 3]);
+
+      hookRuntime.reset();
+      resetRealtimeWsClientForTest();
+
+      // 2. Fallback path: WS handshake rejected -> seamlessly opens EventSource with after=3 and streams seq 4
+      HookFakeWebSocket.instances = [];
+      FakeEventSource.instances = [];
+      hookRuntime.render(() => {
+        useBufferedEventStream({
+          sessionId,
+          enabled: true,
+          runId: 'run_ws_2',
+          queryClient,
+          onSidecarEvent: () => {}
+        });
+      });
+      expect(HookFakeWebSocket.instances).toHaveLength(1);
+      expect(FakeEventSource.instances).toHaveLength(0);
+
+      HookFakeWebSocket.instances[0]!.triggerHandshakeFail();
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(FakeEventSource.instances[0]!.url).toBe(`/api/sessions/${sessionId}/stream?after=3`);
+
+      FakeEventSource.instances[0]!.emit('text', evt(4, 'over-sse-fallback'));
+      flushFrames();
+      expect(queryClient.getQueryData<DockEvent[]>(['events', sessionId])?.map(e => e.sequence)).toEqual([1, 2, 3, 4]);
+
+      hookRuntime.reset();
+      resetRealtimeWsClientForTest();
+
+      // 3. Per-session server error (e.g. REMOTE_STREAM_ERROR / STREAM_OVERFLOW) also degrades cleanly to SSE
+      HookFakeWebSocket.instances = [];
+      FakeEventSource.instances = [];
+      hookRuntime.render(() => {
+        useBufferedEventStream({
+          sessionId,
+          enabled: true,
+          runId: 'run_ws_3',
+          queryClient,
+          onSidecarEvent: () => {}
+        });
+      });
+      const ws3 = HookFakeWebSocket.instances[0]!;
+      ws3.triggerOpen();
+      const subId3 = (ws3.sent[0] as { subId: string }).subId;
+      expect(FakeEventSource.instances).toHaveLength(0);
+
+      ws3.triggerMessage({ type: 'error', subId: subId3, code: 'STREAM_OVERFLOW', message: 'reset' });
+      expect(FakeEventSource.instances).toHaveLength(1);
+      expect(FakeEventSource.instances[0]!.url).toBe(`/api/sessions/${sessionId}/stream?after=4`);
+      FakeEventSource.instances[0]!.emit('text', evt(5, 'recovered-via-sse'));
+      flushFrames();
+      expect(queryClient.getQueryData<DockEvent[]>(['events', sessionId])?.map(e => e.sequence)).toEqual([1, 2, 3, 4, 5]);
+    } finally {
+      hookRuntime.reset();
+      resetRealtimeWsClientForTest();
+      queryClient.clear();
+    }
   });
 });

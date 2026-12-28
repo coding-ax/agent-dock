@@ -12,6 +12,11 @@
  */
 
 import {
+  getRealtimeWsClient,
+  type RealtimeTransportMode,
+  type RealtimeWsClient
+} from './realtime-ws-client';
+import {
   createVisibilitySuspendController,
   type VisibilityDocumentLike,
   type VisibilitySuspendController
@@ -27,12 +32,17 @@ export interface GlobalEventFrame {
 }
 
 export type GlobalEventListener = (frame: GlobalEventFrame) => void;
-export type GlobalStreamRole = 'idle' | 'leader' | 'follower' | 'direct';
+export type GlobalStreamRole = 'idle' | 'leader' | 'follower' | 'direct' | 'ws';
 export type GlobalStreamElectionMode = 'none' | 'web-locks' | 'lease' | 'direct';
+export type GlobalStreamTransport = 'idle' | 'ws' | 'sse';
 
 export interface GlobalEventStreamDiagnostics {
   role: GlobalStreamRole;
   electionMode: GlobalStreamElectionMode;
+  transport: GlobalStreamTransport;
+  wsMode?: RealtimeTransportMode;
+  wsUrl?: string | null;
+  wsSubscriptions?: number;
   globalEventSources: number;
   sessionEventSources: number;
   boardEventSources: number;
@@ -71,6 +81,7 @@ export interface StorageLike {
 }
 
 export interface GlobalEventStreamDeps {
+  realtimeClient?: RealtimeWsClient | null;
   createEventSource?: (url: string) => EventSourceLike;
   createBroadcastChannel?: ((name: string) => BroadcastChannelLike) | null;
   locks?: LockManagerLike | null;
@@ -244,10 +255,15 @@ export function createGlobalEventStreamManager(deps: GlobalEventStreamDeps = {})
     return null;
   };
 
+  const realtimeClient = deps.realtimeClient ?? null;
+  let managedActive = false;
   let active = false;
   let denied = false;
   let role: GlobalStreamRole = 'idle';
   let electionMode: GlobalStreamElectionMode = 'none';
+  let transportMode: GlobalStreamTransport = 'idle';
+  let wsUnsub: (() => void) | null = null;
+  let wsModeUnsub: (() => void) | null = null;
   let eventSource: EventSourceLike | null = null;
   let channel: BroadcastChannelLike | null = null;
   let lockAbort: AbortController | null = null;
@@ -863,7 +879,7 @@ export function createGlobalEventStreamManager(deps: GlobalEventStreamDeps = {})
     }
   };
 
-  const stopTransport = () => {
+  const stopSseTransport = () => {
     const wasLeaseLeader = electionMode === 'lease' && role === 'leader';
     active = false;
     role = 'idle';
@@ -906,6 +922,25 @@ export function createGlobalEventStreamManager(deps: GlobalEventStreamDeps = {})
     knownLeader = null;
   };
 
+  const stopWsTransport = () => {
+    if (wsModeUnsub) {
+      wsModeUnsub();
+      wsModeUnsub = null;
+    }
+    if (wsUnsub) {
+      wsUnsub();
+      wsUnsub = null;
+    }
+  };
+
+  const stopTransport = () => {
+    managedActive = false;
+    stopWsTransport();
+    stopSseTransport();
+    transportMode = 'idle';
+    role = 'idle';
+  };
+
   const onAccessDenied = () => {
     denied = true;
     postMessageSafe({ type: 'denied', senderId: myTabId });
@@ -913,12 +948,12 @@ export function createGlobalEventStreamManager(deps: GlobalEventStreamDeps = {})
   };
 
   const onPageHide = () => {
-    if (active) stopTransport();
+    if (managedActive || active) stopTransport();
   };
 
   const onPageShow = (event: Event) => {
     const persisted = Boolean((event as PageTransitionEvent).persisted);
-    if (persisted && !active && !denied && totalSubscribers() > 0) {
+    if (persisted && !managedActive && !denied && totalSubscribers() > 0) {
       startTransport();
     }
   };
@@ -1023,10 +1058,11 @@ export function createGlobalEventStreamManager(deps: GlobalEventStreamDeps = {})
     sendLeaderProbe(claimVerifyMs);
   };
 
-  const startTransport = () => {
+  const startSseTransport = () => {
     const createEs = resolveCreateEs();
     if (active || denied || !createEs) return;
     active = true;
+    transportMode = 'sse';
     attachWindowListeners();
 
     const createBc = resolveCreateBc();
@@ -1086,6 +1122,46 @@ export function createGlobalEventStreamManager(deps: GlobalEventStreamDeps = {})
     startDirect();
   };
 
+  const startTransport = () => {
+    if (managedActive || denied) return;
+
+    if (realtimeClient && realtimeClient.isAvailable()) {
+      managedActive = true;
+      attachWindowListeners();
+
+      const syncWithWsMode = (nextMode: RealtimeTransportMode) => {
+        if (!managedActive || denied) return;
+        if (nextMode === 'sse-fallback') {
+          transportMode = 'sse';
+          if (!active) startSseTransport();
+        } else {
+          if (active) stopSseTransport();
+          transportMode = 'ws';
+          role = 'ws';
+        }
+      };
+
+      try {
+        wsModeUnsub = realtimeClient.onModeChange(syncWithWsMode);
+        wsUnsub = realtimeClient.subscribeGlobal({
+          channels: ['notifications', 'themes', 'locale', 'nodes'],
+          onFrame: dispatchFrame
+        });
+        syncWithWsMode(realtimeClient.getMode());
+      } catch {
+        // 兜底防线：任何 WS 初始化异常都静默退回 #211 SSE 链路
+        stopWsTransport();
+        startSseTransport();
+      }
+      return;
+    }
+
+    const createEs = resolveCreateEs();
+    if (!createEs) return;
+    managedActive = true;
+    startSseTransport();
+  };
+
   return {
     subscribe(channelKey, listener) {
       let set = listeners.get(channelKey);
@@ -1094,7 +1170,7 @@ export function createGlobalEventStreamManager(deps: GlobalEventStreamDeps = {})
         listeners.set(channelKey, set);
       }
       set.add(listener);
-      if (!active && !denied) startTransport();
+      if (!managedActive && !denied) startTransport();
 
       let unsubscribed = false;
       return () => {
@@ -1120,9 +1196,16 @@ export function createGlobalEventStreamManager(deps: GlobalEventStreamDeps = {})
 
     getDiagnostics() {
       const globalEventSources = eventSource ? 1 : 0;
+      const wsDiag = realtimeClient?.getDiagnostics();
       return {
         role,
         electionMode,
+        transport: transportMode,
+        ...(wsDiag ? {
+          wsMode: wsDiag.mode,
+          wsUrl: wsDiag.wsUrl,
+          wsSubscriptions: wsDiag.activeSubscriptions
+        } : {}),
         globalEventSources,
         sessionEventSources,
         boardEventSources,
@@ -1149,13 +1232,23 @@ let singleton: GlobalEventStreamManager | null = null;
 
 function getSingleton(): GlobalEventStreamManager {
   if (!singleton) {
-    singleton = createGlobalEventStreamManager();
+    singleton = createGlobalEventStreamManager({
+      realtimeClient: getRealtimeWsClient()
+    });
     if (typeof window !== 'undefined') {
       (window as unknown as { __agentdockSseDiagnostics?: () => GlobalEventStreamDiagnostics }).__agentdockSseDiagnostics = () =>
         singleton!.getDiagnostics();
     }
   }
   return singleton;
+}
+
+/** 仅测试用：重置全局事件流单例，避免跨用例污染状态。 */
+export function resetGlobalEventStreamForTest(): void {
+  if (singleton) {
+    singleton.dispose();
+    singleton = null;
+  }
 }
 
 export function subscribeGlobalChannel(
