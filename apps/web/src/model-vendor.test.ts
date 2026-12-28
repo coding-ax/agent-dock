@@ -12,7 +12,7 @@ import {
 import { ModelVendorLogo } from './ModelVendorLogo';
 
 describe('model-vendor resolution & ModelVendorLogo', () => {
-  it('resolves all 14 major vendors (including Ollama) from model IDs and display names', () => {
+  it('resolves all 15 major vendors (including ByteDance/Volcengine and Ollama) from model IDs and display names', () => {
     const cases: Array<[string, ModelVendorId]> = [
       ['gpt-5.4', 'openai'],
       ['o3-mini', 'openai'],
@@ -40,6 +40,9 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
       ['abab6.5s-chat', 'minimax'],
       ['command-r-plus', 'cohere'],
       ['sonar-pro', 'perplexity'],
+      ['doubao-1.5-pro-32k', 'bytedance'],
+      ['doubao-seed-1-6-thinking', 'bytedance'],
+      ['volcengine/custom-endpoint', 'bytedance'],
       ['ollama/custom-7b', 'ollama'],
       ['ollama:phi4-mini', 'ollama']
     ];
@@ -76,7 +79,7 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
   it('renders crisp official inline SVG logos for every vendor plus default fallback with zero external URLs', () => {
     const vendors: ModelVendorId[] = [
       'openai', 'anthropic', 'google', 'deepseek', 'qwen', 'meta', 'xai',
-      'mistral', 'zhipu', 'moonshot', 'minimax', 'cohere', 'perplexity', 'ollama', 'default'
+      'mistral', 'zhipu', 'moonshot', 'minimax', 'cohere', 'perplexity', 'bytedance', 'ollama', 'default'
     ];
     for (const vendor of vendors) {
       const html = renderToStaticMarkup(createElement(ModelVendorLogo, { vendor, size: 15 }));
@@ -111,6 +114,8 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
       ['minimax-m1', 'MiniMax M1', 'minimax'],
       ['command-r-plus', 'Command R+', 'cohere'],
       ['sonar-pro', 'Sonar Pro', 'perplexity'],
+      ['doubao-1.5-pro', 'Doubao 1.5 Pro', 'doubao'],
+      ['volcengine/custom-model', 'Volcengine Custom', 'volcengine'],
       ['ollama/custom-7b', 'Ollama Custom 7B', 'ollama'],
       ['my-custom-7b', 'Custom 7B', 'default']
     ];
@@ -146,6 +151,18 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
     expect(mistralHtml).toContain('data-brand="mistral"');
     expect(mistralHtml).toContain('#FFAF00');
     expect(mistralHtml).toContain('#E10500');
+
+    const doubaoHtml = renderToStaticMarkup(createElement(ModelVendorLogo, { modelId: 'doubao-1.5-pro', size: 15 }));
+    expect(doubaoHtml).toContain('data-brand="doubao"');
+    expect(doubaoHtml).toContain('data-icon-variant="color"');
+    expect(doubaoHtml).toContain('#1E37FC');
+    expect(doubaoHtml).toContain('#37E1BE');
+
+    const volcHtml = renderToStaticMarkup(createElement(ModelVendorLogo, { modelId: 'volcengine/custom-ft', size: 15 }));
+    expect(volcHtml).toContain('data-brand="volcengine"');
+    expect(volcHtml).toContain('data-icon-variant="color"');
+    expect(volcHtml).toContain('#006EFF');
+    expect(volcHtml).toContain('#00E5E5');
 
     // Kimi color mark combines official blue dot (#1783FF) with theme-adaptive currentColor K
     const kimiHtml = renderToStaticMarkup(createElement(ModelVendorLogo, { modelId: 'kimi-k2', size: 15 }));

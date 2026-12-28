@@ -5,6 +5,7 @@ import chatglmColorSvg from '@lobehub/icons-static-svg/icons/chatglm-color.svg?r
 import claudeColorSvg from '@lobehub/icons-static-svg/icons/claude-color.svg?raw';
 import cohereColorSvg from '@lobehub/icons-static-svg/icons/cohere-color.svg?raw';
 import deepseekColorSvg from '@lobehub/icons-static-svg/icons/deepseek-color.svg?raw';
+import doubaoColorSvg from '@lobehub/icons-static-svg/icons/doubao-color.svg?raw';
 import geminiColorSvg from '@lobehub/icons-static-svg/icons/gemini-color.svg?raw';
 import gemmaColorSvg from '@lobehub/icons-static-svg/icons/gemma-color.svg?raw';
 import grokSvg from '@lobehub/icons-static-svg/icons/grok.svg?raw';
@@ -17,6 +18,7 @@ import ollamaSvg from '@lobehub/icons-static-svg/icons/ollama.svg?raw';
 import openaiSvg from '@lobehub/icons-static-svg/icons/openai.svg?raw';
 import perplexityColorSvg from '@lobehub/icons-static-svg/icons/perplexity-color.svg?raw';
 import qwenColorSvg from '@lobehub/icons-static-svg/icons/qwen-color.svg?raw';
+import volcengineColorSvg from '@lobehub/icons-static-svg/icons/volcengine-color.svg?raw';
 import xaiSvg from '@lobehub/icons-static-svg/icons/xai.svg?raw';
 import zhipuColorSvg from '@lobehub/icons-static-svg/icons/zhipu-color.svg?raw';
 import {
@@ -67,6 +69,7 @@ const EXPLICIT_VENDOR_TO_BRAND: Record<ModelVendorId, ModelBrandId> = {
   minimax: 'minimax',
   cohere: 'cohere',
   perplexity: 'perplexity',
+  bytedance: 'doubao',
   ollama: 'ollama',
   default: 'default'
 };
@@ -145,6 +148,8 @@ const OFFICIAL_BRAND_SVGS: Record<OfficialBrandId, ParsedOfficialSvg> = {
   minimax: parseOfficialSvg(minimaxColorSvg, 'color'),
   cohere: parseOfficialSvg(cohereColorSvg, 'color'),
   perplexity: parseOfficialSvg(perplexityColorSvg, 'color'),
+  doubao: parseOfficialSvg(doubaoColorSvg, 'color'),
+  volcengine: parseOfficialSvg(volcengineColorSvg, 'color'),
   ollama: parseOfficialSvg(ollamaSvg, 'mono')
 };
 

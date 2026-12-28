@@ -1179,9 +1179,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
 
   useEffect(() => {
     voicePlaybackController.setVoiceProfileFingerprint(
-      `${voiceConfig.ttsProvider}:${voiceConfig.local?.ttsModelId ?? ''}:${voiceConfig.local?.ttsSpeakerId ?? ''}:${voiceConfig.openai.voice}:${voiceConfig.speed}:${voiceConfig.codeBlockMode}`
+      `${voiceConfig.ttsProvider}:${voiceConfig.local?.ttsModelId ?? ''}:${voiceConfig.local?.ttsSpeakerId ?? ''}:${voiceConfig.volcengine.speaker}:${voiceConfig.openai.voice}:${voiceConfig.speed}:${voiceConfig.codeBlockMode}`
     );
-  }, [voiceConfig.ttsProvider, voiceConfig.local?.ttsModelId, voiceConfig.local?.ttsSpeakerId, voiceConfig.openai.voice, voiceConfig.speed, voiceConfig.codeBlockMode]);
+  }, [voiceConfig.ttsProvider, voiceConfig.local?.ttsModelId, voiceConfig.local?.ttsSpeakerId, voiceConfig.volcengine.speaker, voiceConfig.openai.voice, voiceConfig.speed, voiceConfig.codeBlockMode]);
 
   useEffect(() => {
     voicePlaybackController.interrupt();

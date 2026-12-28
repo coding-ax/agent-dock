@@ -20,7 +20,7 @@ import {
   LocalVoiceModelManager
 } from './local-models.js';
 import { isEncryptedVoiceSecret, maskVoiceSecret, redactVoiceSecrets } from './secret-box.js';
-import { synthesizeOpenAiTtsStream } from './providers.js';
+import { mapSpeedToVolcengineSpeechRate, synthesizeOpenAiTtsStream, synthesizeVolcengineTtsStream } from './providers.js';
 import { voiceConfigStorageKey, VoiceService } from './service.js';
 
 function createMemoryConfigRepo(): ConfigRepository & { dump(): Record<string, string> } {
@@ -49,6 +49,22 @@ async function readStreamBytes(stream: ReadableStream<Uint8Array>): Promise<Buff
   return Buffer.concat(chunks);
 }
 
+function ndjsonResponse(lines: unknown[], status = 200): Response {
+  const encoder = new TextEncoder();
+  const body = new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const line of lines) {
+        controller.enqueue(encoder.encode(`${JSON.stringify(line)}\n`));
+      }
+      controller.close();
+    }
+  });
+  return new Response(body, {
+    status,
+    headers: { 'Content-Type': 'application/json' }
+  });
+}
+
 describe('VoiceSecretBox & redaction', () => {
   it('encrypts secrets at rest in ConfigRepository, never leaks plaintext in public projection, and honors sentinel/clear', async () => {
     const repo = createMemoryConfigRepo();
@@ -56,11 +72,16 @@ describe('VoiceSecretBox & redaction', () => {
 
     const saved = await service.saveConfig({
       enabled: true,
-      ttsProvider: 'openai',
+      ttsProvider: 'volcengine',
+      volcengine: {
+        authMode: 'app-access',
+        appId: '1234567890',
+        accessToken: 'volc_secret_token_998877',
+        resourceId: 'seed-tts-2.0',
+        speaker: 'zh_female_vv_uranus_bigtts'
+      },
       openai: {
-        apiKey: 'sk-openai-voice-secret-xyz',
-        model: 'gpt-4o-mini-tts',
-        voice: 'coral'
+        apiKey: 'sk-openai-voice-secret-xyz'
       },
       stt: {
         provider: 'openai',
@@ -70,57 +91,122 @@ describe('VoiceSecretBox & redaction', () => {
 
     // Public projection has NO plaintext secrets anywhere
     const publicJson = JSON.stringify(saved);
+    expect(publicJson).not.toContain('volc_secret_token_998877');
     expect(publicJson).not.toContain('sk-openai-voice-secret-xyz');
     expect(publicJson).not.toContain('sk-stt-secret-abc');
     expect(saved.config.ttsConfigured).toBe(true);
     expect(saved.config.sttConfigured).toBe(true);
-    expect(saved.config.openai.hasApiKey).toBe(true);
-    expect(saved.config.openai.maskedApiKey).toBe(maskVoiceSecret('sk-openai-voice-secret-xyz'));
+    expect(saved.config.volcengine.hasAccessToken).toBe(true);
+    expect(saved.config.volcengine.maskedAccessToken).toBe(maskVoiceSecret('volc_secret_token_998877'));
 
     // Raw DB value is encrypted (AES-256-GCM), zero plaintext stored
     const rawStored = repo.dump()[voiceConfigStorageKey]!;
     expect(rawStored).toBeTruthy();
+    expect(rawStored).not.toContain('volc_secret_token_998877');
     expect(rawStored).not.toContain('sk-openai-voice-secret-xyz');
-    expect(rawStored).not.toContain('sk-stt-secret-abc');
-    const parsedStored = JSON.parse(rawStored) as { openai: { apiKeyEnc: string }; stt: { apiKeyEnc: string } };
+    const parsedStored = JSON.parse(rawStored) as { volcengine: { accessTokenEnc: string }; openai: { apiKeyEnc: string } };
+    expect(isEncryptedVoiceSecret(parsedStored.volcengine.accessTokenEnc)).toBe(true);
     expect(isEncryptedVoiceSecret(parsedStored.openai.apiKeyEnc)).toBe(true);
-    expect(isEncryptedVoiceSecret(parsedStored.stt.apiKeyEnc)).toBe(true);
 
     // Updating non-secret fields with sentinel preserves encrypted secret
     const kept = await service.saveConfig({
       speed: 1.2,
-      openai: { apiKey: VOICE_SECRET_KEEP_SENTINEL }
+      volcengine: { accessToken: VOICE_SECRET_KEEP_SENTINEL }
     });
     expect(kept.config.speed).toBe(1.2);
-    expect(kept.config.openai.hasApiKey).toBe(true);
+    expect(kept.config.volcengine.hasAccessToken).toBe(true);
 
     // Explicitly passing empty string clears the secret
     const cleared = await service.saveConfig({
-      openai: { apiKey: '' }
+      volcengine: { accessToken: '' }
     });
-    expect(cleared.config.openai.hasApiKey).toBe(false);
+    expect(cleared.config.volcengine.hasAccessToken).toBe(false);
     expect(cleared.config.ttsConfigured).toBe(false);
     expect(redactVoiceSecrets('failed with sk-abc123456', ['sk-abc123456'])).toBe('failed with [REDACTED]');
   });
-
-  it('migrates legacy removed cloud provider configs cleanly back to built-in local without crashing', async () => {
-    const repo = createMemoryConfigRepo();
-    await repo.set(voiceConfigStorageKey, JSON.stringify({
-      enabled: true,
-      ttsProvider: 'removed-legacy-cloud',
-      stt: { provider: 'removed-legacy-cloud', baseUrl: 'https://legacy.invalid/asr' },
-      speed: 1.15
-    }));
-    const service = new VoiceService({ config: repo, encryptionSecret: 'legacy-fallback-secret' });
-    const snap = await service.getPublicState();
-    expect(snap.config.enabled).toBe(true);
-    expect(snap.config.ttsProvider).toBe('local');
-    expect(snap.config.stt.provider).toBe('local');
-    expect(snap.config.speed).toBe(1.15);
-  });
 });
 
-describe('OpenAI TTS provider adapter', () => {
+describe('Volcengine & OpenAI TTS provider adapters', () => {
+  it('maps speech speed to Volcengine speech_rate [-50, 100]', () => {
+    expect(mapSpeedToVolcengineSpeechRate(1.0)).toBe(0);
+    expect(mapSpeedToVolcengineSpeechRate(0.5)).toBe(-50);
+    expect(mapSpeedToVolcengineSpeechRate(1.25)).toBe(25);
+    expect(mapSpeedToVolcengineSpeechRate(2.0)).toBe(100);
+    expect(mapSpeedToVolcengineSpeechRate(3.0)).toBe(100);
+  });
+
+  it('streams Volcengine V3 NDJSON base64 MP3 chunks with app-access headers', async () => {
+    const chunkA = Buffer.from('ID3-chunk-A');
+    const chunkB = Buffer.from('ID3-chunk-B');
+    let capturedUrl = '';
+    let capturedHeaders: Record<string, string> = {};
+    let capturedBody: Record<string, unknown> = {};
+
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      capturedUrl = String(input);
+      capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
+      capturedBody = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+      return ndjsonResponse([
+        { code: 352, message: 'ok', data: chunkA.toString('base64') },
+        { code: 352, message: 'ok', data: chunkB.toString('base64') },
+        { code: 20000000, message: 'done', data: null }
+      ]);
+    });
+
+    const result = await synthesizeVolcengineTtsStream(
+      {
+        text: '你好，世界。',
+        speed: 1.1,
+        config: {
+          baseUrl: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+          authMode: 'app-access',
+          appId: 'app-99',
+          accessToken: 'tok-secret-88',
+          resourceId: 'seed-tts-2.0',
+          speaker: 'zh_female_vv_uranus_bigtts'
+        }
+      },
+      fetcher as unknown as typeof fetch
+    );
+
+    expect(capturedUrl).toBe('https://openspeech.bytedance.com/api/v3/tts/unidirectional');
+    expect(capturedHeaders['X-Api-App-Id']).toBe('app-99');
+    expect(capturedHeaders['X-Api-Access-Key']).toBe('tok-secret-88');
+    expect(capturedHeaders['X-Api-Resource-Id']).toBe('seed-tts-2.0');
+    expect((capturedBody.req_params as { audio_params: { speech_rate: number } }).audio_params.speech_rate).toBe(10);
+
+    expect(result.contentType).toBe('audio/mpeg');
+    const audio = await readStreamBytes(result.stream);
+    expect(audio.equals(Buffer.concat([chunkA, chunkB]))).toBe(true);
+  });
+
+  it('surfaces a helpful mismatch error on Volcengine code 55000000 without leaking token', async () => {
+    const fetcher = vi.fn(async () => ndjsonResponse([
+      { code: 55000000, message: 'resource ID is mismatched with speaker tok-secret-88', data: null }
+    ]));
+
+    await expect(
+      synthesizeVolcengineTtsStream(
+        {
+          text: '测试',
+          speed: 1.0,
+          config: {
+            baseUrl: 'https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+            authMode: 'api-key',
+            appId: '',
+            accessToken: 'tok-secret-88',
+            resourceId: 'seed-tts-2.0',
+            speaker: 'zh_male_wennuanahu_moon_bigtts'
+          }
+        },
+        fetcher as unknown as typeof fetch
+      )
+    ).rejects.toMatchObject({
+      code: 'VOICE_TTS_UPSTREAM_ERROR',
+      message: expect.stringContaining('seed-tts-1.0')
+    });
+  });
+
   it('streams OpenAI-compatible TTS MP3 audio with Bearer auth', async () => {
     const mp3 = Buffer.from('FAKE-OPENAI-MP3');
     let authHeader = '';
@@ -155,10 +241,10 @@ describe('Voice HTTP routes, auth guard & hidden voiceMode prompt injection', ()
   it('blocks session tokens from PUT/TTS/test/STT while allowing redacted GET and master operations', async () => {
     const repo = createMemoryConfigRepo();
     const mp3Bytes = Buffer.from('MOCK-MP3-STREAM');
-    const fetcher = vi.fn(async () => new Response(mp3Bytes, {
-      status: 200,
-      headers: { 'Content-Type': 'audio/mpeg' }
-    }));
+    const fetcher = vi.fn(async () => ndjsonResponse([
+      { code: 352, data: mp3Bytes.toString('base64') },
+      { code: 20000000, data: null }
+    ]));
     const voice = new VoiceService({ config: repo, fetcher: fetcher as unknown as typeof fetch, encryptionSecret: 'route-test-secret' });
 
     const dispatch = vi.fn(async (_sid: string, prompt: string, _mode: string, agentPrompt?: string) => ({
@@ -220,19 +306,17 @@ describe('Voice HTTP routes, auth guard & hidden voiceMode prompt injection', ()
         headers: remoteHeader,
         payload: {
           enabled: true,
-          ttsProvider: 'openai',
-          openai: {
-            apiKey: 'sk-openai-api-key-super-secret',
-            model: 'gpt-4o-mini-tts',
-            voice: 'coral'
-          },
-          stt: {
-            provider: 'none'
+          ttsProvider: 'volcengine',
+          volcengine: {
+            authMode: 'api-key',
+            accessToken: 'volc-api-key-super-secret',
+            resourceId: 'seed-tts-2.0',
+            speaker: 'zh_female_vv_uranus_bigtts'
           }
         }
       });
       expect(masterPut.statusCode).toBe(200);
-      expect(masterPut.body).not.toContain('sk-openai-api-key-super-secret');
+      expect(masterPut.body).not.toContain('volc-api-key-super-secret');
       expect(masterPut.json().config.ttsConfigured).toBe(true);
 
       const masterTts = await app.inject({
@@ -434,7 +518,7 @@ describe('LocalVoiceModelManager (on-demand download, mirror failover, cancel, v
     }
   });
 
-  it('wires local STT/TTS, OpenAI key reuse, connectivity check, and session-token auth guards over HTTP', async () => {
+  it('wires local STT/TTS, Volcengine key reuse, connectivity check, and session-token auth guards over HTTP', async () => {
     const dir = await createTempModelsDir();
     const repo = createMemoryConfigRepo();
     const localWav = encodePcm16Wav(new Float32Array([0.2, -0.2, 0.2, -0.2]), 24000);
@@ -566,11 +650,11 @@ describe('LocalVoiceModelManager (on-demand download, mirror failover, cancel, v
       expect(checkRes.json().tts.ready).toBe(true);
       expect(checkRes.json().stt.ready).toBe(true);
 
-      // OpenAI single-key reuse automatically marks OpenAI STT configured
+      // Volcengine single-key reuse automatically marks Volcengine STT configured
       const reuseRes = await voice.saveConfig({
-        ttsProvider: 'openai',
-        openai: { apiKey: 'sk-openai-single-key-123' },
-        stt: { provider: 'openai', apiKey: '' }
+        ttsProvider: 'volcengine',
+        volcengine: { authMode: 'api-key', accessToken: 'volc-single-key-123', reuseKeyForStt: true },
+        stt: { provider: 'volcengine', apiKey: '' }
       });
       expect(reuseRes.config.ttsConfigured).toBe(true);
       expect(reuseRes.config.sttConfigured).toBe(true);

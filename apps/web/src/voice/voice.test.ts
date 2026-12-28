@@ -286,8 +286,8 @@ describe('Voice Settings & LiveVoicePanel bilingual rendering (zero CJK leak in 
     expect(html).toContain('data-testid="voice-settings-panel"');
     expect(html).toContain('Test Voice');
     expect(html).toContain('Built-in Local');
+    expect(html).toContain('Volcengine');
     expect(html).toContain('OpenAI-Compatible');
-    expect(html).not.toContain('Volcengine');
     expect(CJK_RE.test(html)).toBe(false);
   });
 

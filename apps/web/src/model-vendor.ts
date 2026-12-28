@@ -12,10 +12,11 @@ export type ModelVendorId =
   | 'minimax'
   | 'cohere'
   | 'perplexity'
+  | 'bytedance'
   | 'ollama'
   | 'default';
 
-/** 具体模型/厂商官方品牌标识（区分 Gemini vs Gemma、Claude vs Anthropic、Kimi vs Moonshot、GLM vs Zhipu、Grok vs xAI 等） */
+/** 具体模型/厂商官方品牌标识（区分 Gemini vs Gemma、Claude vs Anthropic、Kimi vs Moonshot、GLM vs Zhipu、Grok vs xAI、Doubao vs Volcengine 等） */
 export type ModelBrandId =
   | 'claude'
   | 'anthropic'
@@ -35,6 +36,8 @@ export type ModelBrandId =
   | 'minimax'
   | 'cohere'
   | 'perplexity'
+  | 'doubao'
+  | 'volcengine'
   | 'ollama'
   | 'default';
 
@@ -113,6 +116,11 @@ const VENDOR_MATCHERS: readonly VendorMatcher[] = [
     providerPattern: /(?:^|[\s._:/-])(?:perplexity|pplx)(?:$|[\s._:/-])/i
   },
   {
+    vendor: 'bytedance',
+    modelPattern: /(?:^|[\s._:/-])(?:doubao|skylark|seed(?:-(?:thinking|coder|oss|1|2)))(?:$|[\s._:/-]|[0-9])/i,
+    providerPattern: /(?:^|[\s._:/-])(?:bytedance|volcengine|volc|ark|doubao)(?:$|[\s._:/-])/i
+  },
+  {
     vendor: 'ollama',
     modelPattern: /(?:^|[\s._:/-])(?:ollama)(?:$|[\s._:/-]|[0-9])/i,
     providerPattern: /(?:^|[\s._:/-])(?:ollama)(?:$|[\s._:/-])/i
@@ -133,6 +141,7 @@ const VENDOR_DISPLAY_NAMES: Record<ModelVendorId, string> = {
   minimax: 'MiniMax',
   cohere: 'Cohere',
   perplexity: 'Perplexity',
+  bytedance: 'Volcengine',
   ollama: 'Ollama',
   default: 'Model'
 };
@@ -156,6 +165,8 @@ const BRAND_DISPLAY_NAMES: Record<ModelBrandId, string> = {
   minimax: 'MiniMax',
   cohere: 'Cohere',
   perplexity: 'Perplexity',
+  doubao: 'Doubao',
+  volcengine: 'Volcengine',
   ollama: 'Ollama',
   default: 'Model'
 };
@@ -174,6 +185,7 @@ const VENDOR_TO_BRAND: Record<ModelVendorId, ModelBrandId> = {
   minimax: 'minimax',
   cohere: 'cohere',
   perplexity: 'perplexity',
+  bytedance: 'doubao',
   ollama: 'ollama',
   default: 'default'
 };
@@ -187,6 +199,8 @@ const GLM_MODEL_PATTERN = /(?:^|[\s._:/-])(?:glm|chatglm|codegeex)(?:$|[\s._:/-]
 const ZHIPU_ONLY_PATTERN = /(?:^|[\s._:/-])(?:zhipu|zhipuai|bigmodel)(?:$|[\s._:/-])/i;
 const GROK_PATTERN = /(?:^|[\s._:/-])(?:grok|grokbuild)(?:$|[\s._:/-]|[0-9])/i;
 const XAI_ONLY_PATTERN = /(?:^|[\s._:/-])(?:xai|x-ai)(?:$|[\s._:/-])/i;
+const DOUBAO_MODEL_PATTERN = /(?:^|[\s._:/-])(?:doubao|skylark|seed(?:-(?:thinking|coder|oss|1|2)))(?:$|[\s._:/-]|[0-9])/i;
+const VOLCENGINE_ONLY_PATTERN = /(?:^|[\s._:/-])(?:bytedance|volcengine|volc|ark)(?:$|[\s._:/-])/i;
 
 function matchModelSegment(raw: string): Exclude<ModelVendorId, 'default'> | undefined {
   for (const matcher of VENDOR_MATCHERS) {
@@ -288,6 +302,9 @@ export function resolveModelBrand(
         return 'grok';
       }
       return XAI_ONLY_PATTERN.test(combined) ? 'xai' : 'grok';
+    case 'bytedance':
+      if (DOUBAO_MODEL_PATTERN.test(combined)) return 'doubao';
+      return VOLCENGINE_ONLY_PATTERN.test(combined) ? 'volcengine' : 'doubao';
     default:
       return VENDOR_TO_BRAND[vendor];
   }

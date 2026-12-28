@@ -2,6 +2,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { z } from 'zod';
 import {
+  BYTEPLUS_SG_VOLCENGINE_TTS_URL,
   DEFAULT_LOCAL_STT_MODEL_ID,
   DEFAULT_LOCAL_TTS_MODEL_ID,
   DEFAULT_LOCAL_TTS_SPEAKER_ID,
@@ -11,6 +12,11 @@ import {
   DEFAULT_OPENAI_TTS_MODEL,
   DEFAULT_OPENAI_TTS_VOICE,
   DEFAULT_VOICE_SILENCE_COMMIT_MS,
+  DEFAULT_VOLCENGINE_RESOURCE_ID,
+  DEFAULT_VOLCENGINE_SPEAKER,
+  DEFAULT_VOLCENGINE_STT_RESOURCE_ID,
+  DEFAULT_VOLCENGINE_STT_URL,
+  DEFAULT_VOLCENGINE_TTS_URL,
   filterSpokenText,
   findLocalVoiceModelSpec,
   LOCAL_TTS_SPEAKER_PRESETS,
@@ -20,12 +26,14 @@ import {
   RuntimeError,
   VOICE_SECRET_KEEP_SENTINEL,
   VOICE_SILENCE_PRESETS,
+  VOLCENGINE_SPEAKER_PRESETS,
   voiceBargeInSensitivities,
   voiceCodeBlockModes,
   voiceInterruptPolicies,
   voiceLocalDownloadMirrors,
   voiceSttProviders,
   voiceTtsProviders,
+  voiceVolcengineAuthModes,
   type ConfigRepository,
   type Locale,
   type LocalVoiceModelsSnapshot,
@@ -36,7 +44,8 @@ import {
   type VoiceInterruptPolicy,
   type VoiceLocalDownloadMirror,
   type VoiceSttProvider,
-  type VoiceTtsProvider
+  type VoiceTtsProvider,
+  type VoiceVolcengineAuthMode
 } from '@agent-dock/agent-dock-shared';
 import {
   LocalVoiceModelManager,
@@ -85,6 +94,15 @@ const voiceConfigInputSchema = z.object({
     sttModelId: z.string().trim().max(128).optional(),
     downloadMirror: z.enum(voiceLocalDownloadMirrors).optional()
   }).optional(),
+  volcengine: z.object({
+    baseUrl: httpUrlField(DEFAULT_VOLCENGINE_TTS_URL).optional(),
+    authMode: z.enum(voiceVolcengineAuthModes).optional(),
+    appId: z.string().trim().max(128).optional(),
+    accessToken: z.string().max(1024).optional(),
+    resourceId: z.string().trim().max(128).optional(),
+    speaker: z.string().trim().max(200).optional(),
+    reuseKeyForStt: z.boolean().optional()
+  }).optional(),
   openai: z.object({
     baseUrl: httpUrlField(DEFAULT_OPENAI_TTS_BASE_URL).optional(),
     apiKey: z.string().max(1024).optional(),
@@ -96,7 +114,9 @@ const voiceConfigInputSchema = z.object({
     baseUrl: z.string().trim().max(2048).optional(),
     apiKey: z.string().max(1024).optional(),
     model: z.string().trim().max(128).optional(),
-    language: z.string().trim().max(32).optional()
+    language: z.string().trim().max(32).optional(),
+    volcengineAppId: z.string().trim().max(128).optional(),
+    volcengineResourceId: z.string().trim().max(128).optional()
   }).optional()
 });
 
@@ -120,6 +140,15 @@ interface StoredVoiceConfig {
     sttModelId: string;
     downloadMirror: VoiceLocalDownloadMirror;
   };
+  volcengine: {
+    baseUrl: string;
+    authMode: VoiceVolcengineAuthMode;
+    appId: string;
+    accessTokenEnc: string;
+    resourceId: string;
+    speaker: string;
+    reuseKeyForStt: boolean;
+  };
   openai: {
     baseUrl: string;
     apiKeyEnc: string;
@@ -132,6 +161,8 @@ interface StoredVoiceConfig {
     apiKeyEnc: string;
     model: string;
     language: string;
+    volcengineAppId: string;
+    volcengineResourceId: string;
   };
 }
 
@@ -153,6 +184,15 @@ interface DecryptedVoiceConfig {
     sttModelId: string;
     downloadMirror: VoiceLocalDownloadMirror;
   };
+  volcengine: {
+    baseUrl: string;
+    authMode: VoiceVolcengineAuthMode;
+    appId: string;
+    accessToken: string;
+    resourceId: string;
+    speaker: string;
+    reuseKeyForStt: boolean;
+  };
   openai: {
     baseUrl: string;
     apiKey: string;
@@ -165,6 +205,8 @@ interface DecryptedVoiceConfig {
     apiKey: string;
     model: string;
     language: string;
+    volcengineAppId: string;
+    volcengineResourceId: string;
   };
 }
 
@@ -173,10 +215,27 @@ export interface VoiceConfigResponse {
   localModels: LocalVoiceModelsSnapshot;
   presets: {
     localTtsSpeakers: typeof LOCAL_TTS_SPEAKER_PRESETS;
+    volcengine: typeof VOLCENGINE_SPEAKER_PRESETS;
     openai: typeof OPENAI_VOICE_PRESETS;
+    volcengineEndpoints: ReadonlyArray<{ id: string; url: string; labelZh: string; labelEn: string }>;
     silencePresets: typeof VOICE_SILENCE_PRESETS;
   };
 }
+
+const VOLCENGINE_ENDPOINTS = [
+  {
+    id: 'cn',
+    url: DEFAULT_VOLCENGINE_TTS_URL,
+    labelZh: '火山引擎中国区（openspeech.bytedance.com）',
+    labelEn: 'Volcengine China (openspeech.bytedance.com)'
+  },
+  {
+    id: 'sg',
+    url: BYTEPLUS_SG_VOLCENGINE_TTS_URL,
+    labelZh: 'BytePlus 新加坡节点（ap-southeast-1）',
+    labelEn: 'BytePlus Singapore (ap-southeast-1)'
+  }
+] as const;
 
 function defaultStoredConfig(): StoredVoiceConfig {
   return {
@@ -197,6 +256,15 @@ function defaultStoredConfig(): StoredVoiceConfig {
       sttModelId: DEFAULT_LOCAL_STT_MODEL_ID,
       downloadMirror: 'auto'
     },
+    volcengine: {
+      baseUrl: DEFAULT_VOLCENGINE_TTS_URL,
+      authMode: 'api-key',
+      appId: '',
+      accessTokenEnc: '',
+      resourceId: DEFAULT_VOLCENGINE_RESOURCE_ID,
+      speaker: DEFAULT_VOLCENGINE_SPEAKER,
+      reuseKeyForStt: true
+    },
     openai: {
       baseUrl: DEFAULT_OPENAI_TTS_BASE_URL,
       apiKeyEnc: '',
@@ -208,7 +276,9 @@ function defaultStoredConfig(): StoredVoiceConfig {
       baseUrl: DEFAULT_OPENAI_STT_BASE_URL,
       apiKeyEnc: '',
       model: DEFAULT_OPENAI_STT_MODEL,
-      language: 'zh'
+      language: 'zh',
+      volcengineAppId: '',
+      volcengineResourceId: DEFAULT_VOLCENGINE_STT_RESOURCE_ID
     }
   };
 }
@@ -243,7 +313,7 @@ export class VoiceService {
     } else {
       this.localModels = new LocalVoiceModelManager({
         modelsDir,
-        ...(options.fetcher ? { fetcher: options.fetcher } : {}),
+        fetcher: this.fetcher,
         ...(options.localModels ?? {})
       });
     }
@@ -254,16 +324,18 @@ export class VoiceService {
     const raw = await this.options.config.get(voiceConfigStorageKey);
     if (!raw || !raw.trim()) return base;
     try {
-      const parsed = JSON.parse(raw) as Partial<StoredVoiceConfig> & { ttsProvider?: string; stt?: { provider?: string; baseUrl?: string; apiKeyEnc?: string; model?: string; language?: string } };
-      // Silently migrate removed legacy providers (e.g. legacy cloud providers) safely back to built-in local.
+      const parsed = JSON.parse(raw) as Partial<StoredVoiceConfig>;
       const ttsProvider: VoiceTtsProvider =
-        parsed.ttsProvider === 'openai' ? 'openai' : 'local';
+        parsed.ttsProvider === 'local' || parsed.ttsProvider === 'openai' || parsed.ttsProvider === 'volcengine'
+          ? parsed.ttsProvider
+          : 'volcengine';
       const sttProvider: VoiceSttProvider =
         parsed.stt?.provider === 'local'
         || parsed.stt?.provider === 'openai'
+        || parsed.stt?.provider === 'volcengine'
         || parsed.stt?.provider === 'none'
           ? parsed.stt.provider
-          : 'local';
+          : 'none';
       const bargeInSensitivity: VoiceBargeInSensitivity =
         parsed.bargeInSensitivity === 'sensitive'
         || parsed.bargeInSensitivity === 'conservative'
@@ -276,6 +348,12 @@ export class VoiceService {
         parsed.local?.downloadMirror === 'github' || parsed.local?.downloadMirror === 'ghproxy'
           ? parsed.local.downloadMirror
           : 'auto';
+      const volcAuthMode: VoiceVolcengineAuthMode =
+        parsed.volcengine?.authMode === 'api-key'
+          ? 'api-key'
+          : parsed.volcengine?.authMode === 'app-access'
+            ? 'app-access'
+            : (parsed.volcengine?.appId?.trim() ? 'app-access' : base.volcengine.authMode);
 
       const localTtsModelId = typeof parsed.local?.ttsModelId === 'string' && findLocalVoiceModelSpec(parsed.local.ttsModelId)?.kind === 'tts'
         ? parsed.local.ttsModelId
@@ -306,6 +384,23 @@ export class VoiceService {
           sttModelId: localSttModelId,
           downloadMirror
         },
+        volcengine: {
+          baseUrl: typeof parsed.volcengine?.baseUrl === 'string' && isValidHttpUrl(parsed.volcengine.baseUrl)
+            ? parsed.volcengine.baseUrl
+            : base.volcengine.baseUrl,
+          authMode: volcAuthMode,
+          appId: typeof parsed.volcengine?.appId === 'string' ? parsed.volcengine.appId : base.volcengine.appId,
+          accessTokenEnc: typeof parsed.volcengine?.accessTokenEnc === 'string' ? parsed.volcengine.accessTokenEnc : '',
+          resourceId: typeof parsed.volcengine?.resourceId === 'string' && parsed.volcengine.resourceId.trim()
+            ? parsed.volcengine.resourceId.trim()
+            : base.volcengine.resourceId,
+          speaker: typeof parsed.volcengine?.speaker === 'string' && parsed.volcengine.speaker.trim()
+            ? parsed.volcengine.speaker.trim()
+            : base.volcengine.speaker,
+          reuseKeyForStt: typeof parsed.volcengine?.reuseKeyForStt === 'boolean'
+            ? parsed.volcengine.reuseKeyForStt
+            : base.volcengine.reuseKeyForStt
+        },
         openai: {
           baseUrl: typeof parsed.openai?.baseUrl === 'string' && isValidHttpUrl(parsed.openai.baseUrl)
             ? parsed.openai.baseUrl
@@ -327,7 +422,11 @@ export class VoiceService {
           model: typeof parsed.stt?.model === 'string' && parsed.stt.model.trim()
             ? parsed.stt.model.trim()
             : base.stt.model,
-          language: typeof parsed.stt?.language === 'string' ? parsed.stt.language.trim() : base.stt.language
+          language: typeof parsed.stt?.language === 'string' ? parsed.stt.language.trim() : base.stt.language,
+          volcengineAppId: typeof parsed.stt?.volcengineAppId === 'string' ? parsed.stt.volcengineAppId : '',
+          volcengineResourceId: typeof parsed.stt?.volcengineResourceId === 'string' && parsed.stt.volcengineResourceId.trim()
+            ? parsed.stt.volcengineResourceId.trim()
+            : base.stt.volcengineResourceId
         }
       };
     } catch {
@@ -337,7 +436,8 @@ export class VoiceService {
 
   private async readDecrypted(): Promise<DecryptedVoiceConfig> {
     const stored = await this.readStored();
-    const [openaiKey, sttKey] = await Promise.all([
+    const [volcToken, openaiKey, sttKey] = await Promise.all([
+      this.secretBox.decrypt(stored.volcengine.accessTokenEnc),
       this.secretBox.decrypt(stored.openai.apiKeyEnc),
       this.secretBox.decrypt(stored.stt.apiKeyEnc)
     ]);
@@ -354,6 +454,15 @@ export class VoiceService {
       codeBlockMode: stored.codeBlockMode,
       injectVoiceStyleHint: stored.injectVoiceStyleHint,
       local: { ...stored.local },
+      volcengine: {
+        baseUrl: stored.volcengine.baseUrl,
+        authMode: stored.volcengine.authMode,
+        appId: stored.volcengine.appId,
+        accessToken: volcToken,
+        resourceId: stored.volcengine.resourceId,
+        speaker: stored.volcengine.speaker,
+        reuseKeyForStt: stored.volcengine.reuseKeyForStt
+      },
       openai: {
         baseUrl: stored.openai.baseUrl,
         apiKey: openaiKey,
@@ -365,16 +474,21 @@ export class VoiceService {
         baseUrl: stored.stt.baseUrl,
         apiKey: sttKey,
         model: stored.stt.model,
-        language: stored.stt.language
+        language: stored.stt.language,
+        volcengineAppId: stored.stt.volcengineAppId,
+        volcengineResourceId: stored.stt.volcengineResourceId
       }
     };
   }
 
   private resolveEffectiveSttConfig(config: DecryptedVoiceConfig): DecryptedVoiceConfig['stt'] {
-    if (config.stt.provider === 'openai' && !config.stt.apiKey.trim() && config.openai.apiKey.trim()) {
+    if (config.stt.provider === 'volcengine' && config.volcengine.reuseKeyForStt) {
       return {
         ...config.stt,
-        apiKey: config.openai.apiKey.trim()
+        apiKey: config.stt.apiKey.trim() || config.volcengine.accessToken.trim(),
+        volcengineAppId: config.stt.volcengineAppId.trim() || (
+          config.volcengine.authMode === 'app-access' ? config.volcengine.appId.trim() : ''
+        )
       };
     }
     return config.stt;
@@ -389,16 +503,23 @@ export class VoiceService {
     const localSttReady = localModels.runtime.ready
       && localModels.models.some(m => m.id === config.local.sttModelId && m.status === 'ready');
 
+    const volcConfigured = Boolean(
+      config.volcengine.accessToken.trim()
+      && (config.volcengine.authMode === 'api-key' || config.volcengine.appId.trim())
+    );
     const openaiConfigured = Boolean(config.openai.apiKey.trim());
     const ttsConfigured = config.ttsProvider === 'local'
       ? localTtsReady
-      : openaiConfigured;
+      : config.ttsProvider === 'openai'
+        ? openaiConfigured
+        : volcConfigured;
 
     const effectiveStt = this.resolveEffectiveSttConfig(config);
     const sttConfigured = config.stt.provider === 'local'
       ? localSttReady
       : config.stt.provider !== 'none' && Boolean(effectiveStt.apiKey.trim());
 
+    const maskedVolc = maskVoiceSecret(config.volcengine.accessToken);
     const maskedOpenai = maskVoiceSecret(config.openai.apiKey);
     const maskedStt = maskVoiceSecret(config.stt.apiKey);
 
@@ -420,6 +541,16 @@ export class VoiceService {
         sttModelId: config.local.sttModelId,
         downloadMirror: config.local.downloadMirror
       },
+      volcengine: {
+        baseUrl: config.volcengine.baseUrl,
+        authMode: config.volcengine.authMode,
+        appId: config.volcengine.appId,
+        resourceId: config.volcengine.resourceId,
+        speaker: config.volcengine.speaker,
+        reuseKeyForStt: config.volcengine.reuseKeyForStt,
+        hasAccessToken: Boolean(config.volcengine.accessToken.trim()),
+        ...(maskedVolc ? { maskedAccessToken: maskedVolc } : {})
+      },
       openai: {
         baseUrl: config.openai.baseUrl,
         model: config.openai.model,
@@ -432,6 +563,8 @@ export class VoiceService {
         baseUrl: config.stt.baseUrl,
         model: config.stt.model,
         language: config.stt.language,
+        volcengineAppId: config.stt.volcengineAppId,
+        volcengineResourceId: config.stt.volcengineResourceId,
         hasApiKey: Boolean(config.stt.apiKey.trim()),
         ...(maskedStt ? { maskedApiKey: maskedStt } : {})
       },
@@ -450,7 +583,9 @@ export class VoiceService {
       localModels,
       presets: {
         localTtsSpeakers: LOCAL_TTS_SPEAKER_PRESETS,
+        volcengine: VOLCENGINE_SPEAKER_PRESETS,
         openai: OPENAI_VOICE_PRESETS,
+        volcengineEndpoints: VOLCENGINE_ENDPOINTS,
         silencePresets: VOICE_SILENCE_PRESETS
       }
     };
@@ -479,10 +614,12 @@ export class VoiceService {
 
     const nextSttProvider = input.stt?.provider ?? prev.stt.provider;
     let nextSttBaseUrl = input.stt?.baseUrl?.trim() || prev.stt.baseUrl;
-    if (nextSttProvider === 'openai' && !input.stt?.baseUrl?.trim() && prev.stt.provider !== 'openai') {
+    if (nextSttProvider === 'volcengine' && !input.stt?.baseUrl?.trim() && prev.stt.provider !== 'volcengine') {
+      nextSttBaseUrl = DEFAULT_VOLCENGINE_STT_URL;
+    } else if (nextSttProvider === 'openai' && !input.stt?.baseUrl?.trim() && prev.stt.provider !== 'openai') {
       nextSttBaseUrl = DEFAULT_OPENAI_STT_BASE_URL;
     }
-    if (nextSttProvider === 'openai' && !isValidHttpUrl(nextSttBaseUrl)) {
+    if ((nextSttProvider === 'openai' || nextSttProvider === 'volcengine') && !isValidHttpUrl(nextSttBaseUrl)) {
       throw new RuntimeError('INVALID_VOICE_CONFIG', 'STT 接口地址必须是合法的 http:// 或 https:// URL', 400);
     }
 
@@ -493,7 +630,8 @@ export class VoiceService {
       ? input.local.sttModelId
       : prev.local.sttModelId;
 
-    const [openaiKeyEnc, sttKeyEnc] = await Promise.all([
+    const [volcTokenEnc, openaiKeyEnc, sttKeyEnc] = await Promise.all([
+      this.mergeSecret(input.volcengine?.accessToken, prev.volcengine.accessTokenEnc),
       this.mergeSecret(input.openai?.apiKey, prev.openai.apiKeyEnc),
       this.mergeSecret(input.stt?.apiKey, prev.stt.apiKeyEnc)
     ]);
@@ -516,6 +654,15 @@ export class VoiceService {
         sttModelId: nextLocalSttId,
         downloadMirror: input.local?.downloadMirror ?? prev.local.downloadMirror
       },
+      volcengine: {
+        baseUrl: input.volcengine?.baseUrl ?? prev.volcengine.baseUrl,
+        authMode: input.volcengine?.authMode ?? prev.volcengine.authMode,
+        appId: input.volcengine?.appId ?? prev.volcengine.appId,
+        accessTokenEnc: volcTokenEnc,
+        resourceId: input.volcengine?.resourceId || prev.volcengine.resourceId,
+        speaker: input.volcengine?.speaker || prev.volcengine.speaker,
+        reuseKeyForStt: input.volcengine?.reuseKeyForStt ?? prev.volcengine.reuseKeyForStt
+      },
       openai: {
         baseUrl: input.openai?.baseUrl ?? prev.openai.baseUrl,
         apiKeyEnc: openaiKeyEnc,
@@ -527,7 +674,9 @@ export class VoiceService {
         baseUrl: nextSttBaseUrl,
         apiKeyEnc: sttKeyEnc,
         model: input.stt?.model || prev.stt.model,
-        language: input.stt?.language ?? prev.stt.language
+        language: input.stt?.language ?? prev.stt.language,
+        volcengineAppId: input.stt?.volcengineAppId ?? prev.stt.volcengineAppId,
+        volcengineResourceId: input.stt?.volcengineResourceId || prev.stt.volcengineResourceId
       }
     };
 
@@ -556,6 +705,15 @@ export class VoiceService {
         sttModelId: d.local?.sttModelId || saved.local.sttModelId,
         downloadMirror: d.local?.downloadMirror ?? saved.local.downloadMirror
       },
+      volcengine: {
+        baseUrl: d.volcengine?.baseUrl ?? saved.volcengine.baseUrl,
+        authMode: d.volcengine?.authMode ?? saved.volcengine.authMode,
+        appId: d.volcengine?.appId ?? saved.volcengine.appId,
+        accessToken: resolveDraftSecret(d.volcengine?.accessToken, saved.volcengine.accessToken),
+        resourceId: d.volcengine?.resourceId || saved.volcengine.resourceId,
+        speaker: d.volcengine?.speaker || saved.volcengine.speaker,
+        reuseKeyForStt: d.volcengine?.reuseKeyForStt ?? saved.volcengine.reuseKeyForStt
+      },
       openai: {
         baseUrl: d.openai?.baseUrl ?? saved.openai.baseUrl,
         apiKey: resolveDraftSecret(d.openai?.apiKey, saved.openai.apiKey),
@@ -567,7 +725,9 @@ export class VoiceService {
         baseUrl: d.stt?.baseUrl?.trim() || saved.stt.baseUrl,
         apiKey: resolveDraftSecret(d.stt?.apiKey, saved.stt.apiKey),
         model: d.stt?.model || saved.stt.model,
-        language: d.stt?.language ?? saved.stt.language
+        language: d.stt?.language ?? saved.stt.language,
+        volcengineAppId: d.stt?.volcengineAppId ?? saved.stt.volcengineAppId,
+        volcengineResourceId: d.stt?.volcengineResourceId || saved.stt.volcengineResourceId
       }
     };
   }
@@ -608,6 +768,7 @@ export class VoiceService {
         provider: config.ttsProvider,
         text: bounded,
         speed,
+        volcengine: config.volcengine,
         openai: config.openai,
         signal
       },
@@ -648,6 +809,7 @@ export class VoiceService {
         provider: effective.ttsProvider,
         text: sampleText,
         speed: effective.speed,
+        volcengine: effective.volcengine,
         openai: effective.openai,
         signal
       },
@@ -734,6 +896,7 @@ export class VoiceService {
             provider: effective.ttsProvider,
             text: input.locale === 'en-US' ? 'Ready.' : '你好。',
             speed: effective.speed,
+            volcengine: effective.volcengine,
             openai: effective.openai,
             signal
           },
@@ -748,8 +911,8 @@ export class VoiceService {
             ready: false,
             provider: effective.ttsProvider,
             latencyMs,
-            messageZh: '服务已响应但未返回音频，请核对音色与模型配置。',
-            messageEn: 'Service responded without audio bytes. Check voice and model settings.'
+            messageZh: '服务已响应但未返回音频，请核对音色与资源配置。',
+            messageEn: 'Service responded without audio bytes. Check voice and resource settings.'
           };
         } else {
           ttsResult = {
@@ -804,11 +967,11 @@ export class VoiceService {
         ? {
             ready: true,
             provider: effective.stt.provider,
-            messageZh: !effective.stt.apiKey.trim() && effective.openai.apiKey.trim()
-              ? '已复用 OpenAI 兼容 API Key，云端语音识别就绪。'
+            messageZh: effective.stt.provider === 'volcengine' && effective.volcengine.reuseKeyForStt && !effective.stt.apiKey.trim()
+              ? '已复用火山引擎 API Key，免手语音识别就绪。'
               : '云端语音识别凭据已配置。',
-            messageEn: !effective.stt.apiKey.trim() && effective.openai.apiKey.trim()
-              ? 'Reusing OpenAI-compatible API key for speech recognition.'
+            messageEn: effective.stt.provider === 'volcengine' && effective.volcengine.reuseKeyForStt && !effective.stt.apiKey.trim()
+              ? 'Reusing Volcengine API key for speech recognition.'
               : 'Cloud speech recognition credentials are configured.'
           }
         : {

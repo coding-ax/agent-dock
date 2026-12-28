@@ -221,7 +221,7 @@ describe('useVoiceInput hands-free continuous conversation state machine', () =>
       const opts: UseVoiceInputOptions = {
         locale: 'zh-CN',
         serverSttConfigured: true,
-        sttProvider: 'openai',
+        sttProvider: 'volcengine',
         handsFree: true,
         silenceCommitMs: 2400,
         bargeInSensitivity: 'balanced',
