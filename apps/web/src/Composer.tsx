@@ -2426,13 +2426,15 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                     <button
                       type="button"
                       data-testid="phone-header-plugins"
+                      data-state={enabledPluginCount > 0 ? 'on' : 'off'}
+                      data-enabled-count={enabledPluginCount}
+                      aria-label={pluginsTriggerTooltip}
                       disabled={sending}
                       onMouseDown={e => e.preventDefault()}
                       onClick={() => openPhonePluginsPicker(false)}
                       className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-1.5 text-caption text-zinc-500 active:bg-zinc-100 disabled:opacity-45"
                     >
-                      <Puzzle size={12} strokeWidth={1.75} className="shrink-0"/>
-                      <span>{L('插件', 'Plugins')}</span>
+                      <Puzzle size={13} strokeWidth={1.75} className="shrink-0"/>
                       {enabledPluginCount > 0 && (
                         <span className="tabular-nums text-zinc-400">{enabledPluginCount}</span>
                       )}
@@ -2446,17 +2448,17 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                       type="button"
                       data-testid="phone-header-superagent"
                       data-orchestrator-mode={effectiveOrchestratorMode}
+                      aria-label={superagentTooltip}
                       disabled={draftSubmitting || switchingOrchestrator}
                       onMouseDown={e => e.preventDefault()}
                       onClick={() => openPhoneSuperagentPicker(false)}
-                      className={`ui-press inline-flex h-6 min-w-0 shrink items-center gap-1 rounded-lg px-1.5 text-caption active:bg-zinc-100 disabled:opacity-45 ${
+                      className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-1.5 text-caption active:bg-zinc-100 disabled:opacity-45 ${
                         superagentActive ? 'text-zinc-800' : 'text-zinc-500'
                       }`}
                     >
-                      <Zap size={12} strokeWidth={1.75} className={`shrink-0 ${superagentActive ? 'text-accent' : ''}`}/>
-                      <span className="truncate">SuperAgent</span>
+                      <Zap size={13} strokeWidth={1.75} className={`shrink-0 ${superagentActive ? 'text-accent' : ''}`}/>
                       {superagentActive && (
-                        <span className="shrink-0 text-micro text-zinc-400">· {superagentStatusShort}</span>
+                        <span className="shrink-0 text-micro font-medium text-zinc-600">{superagentStatusShort}</span>
                       )}
                     </button>
                   )}
@@ -2558,7 +2560,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   onClick={() => openPhoneCascadePicker(false, 'model')}
                   className="inline-flex h-8 min-w-0 flex-1 max-w-[186px] items-center gap-1.5 rounded-lg border border-zinc-200/80 bg-zinc-50/70 px-2 text-caption text-zinc-700 active:bg-zinc-200 disabled:opacity-45"
                 >
-                  <ModelVendorLogo modelId={activeModelId} modelName={modelName} agentHint={activeAgentId} size={13} className="shrink-0 text-zinc-600"/>
+                  <ModelVendorLogo modelId={activeModelId} modelName={modelName} agentHint={activeAgentId} size={14} className="shrink-0"/>
                   <span className="min-w-0 truncate font-medium">{modelCompactDisplay}</span>
                   {showReasoningControl && reasoningTriggerDisplay && (
                     <>
@@ -2837,13 +2839,12 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                 >
                   <Puzzle
                     key={pluginsJustSwitched ? `plugins-${enabledPluginCount}` : 'plugins-idle'}
-                    size={13}
+                    size={14}
                     strokeWidth={1.75}
                     className={`shrink-0 ${pluginsJustSwitched ? 'ui-icon-pop' : ''}`}
                   />
-                  <span>{L('插件', 'Plugins')}</span>
                   {enabledPluginCount > 0 && (
-                    <span data-testid="composer-output-plugins-count" className="tabular-nums text-zinc-400">
+                    <span data-testid="composer-output-plugins-count" className="text-micro font-medium tabular-nums text-zinc-500">
                       {enabledPluginCount}
                     </span>
                   )}
@@ -2867,7 +2868,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   disabled={draftSubmitting || switchingOrchestrator}
                   onPointerDown={handleTriggerPointerDown}
                   onClick={() => toggleComposerPanel('superagent')}
-                  className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-2 text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
+                  className={`ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-lg px-1.5 text-caption transition-colors disabled:cursor-not-allowed disabled:opacity-45 ${
                     panel === 'superagent'
                       ? 'bg-zinc-100 text-zinc-900'
                       : superagentActive
@@ -2878,11 +2879,10 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   {switchingOrchestrator ? (
                     <Spinner size={12} label={L('切换 SuperAgent 模式中', 'Updating SuperAgent mode')} className="shrink-0 text-zinc-500"/>
                   ) : (
-                    <Zap size={13} strokeWidth={1.75} className={`shrink-0 ${superagentActive ? 'text-accent' : ''}`}/>
+                    <Zap size={14} strokeWidth={1.75} className={`shrink-0 ${superagentActive ? 'text-accent' : ''}`}/>
                   )}
-                  <span>SuperAgent</span>
                   {superagentActive && (
-                    <span className="text-micro text-zinc-400">· {superagentStatusShort}</span>
+                    <span className="text-micro font-medium text-zinc-600">{superagentStatusShort}</span>
                   )}
                 </button>
               </HoverTooltip>
@@ -3071,8 +3071,8 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                       modelId={activeModelId}
                       modelName={modelName}
                       agentHint={activeAgentId}
-                      size={14}
-                      className="shrink-0 text-zinc-600"
+                      size={15}
+                      className="shrink-0"
                     />
                   )}
                   <span className="max-w-[204px] truncate font-medium sm:hidden">{modelCompactDisplay}</span>
@@ -3195,7 +3195,24 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
               </button>
             </HoverTooltip>
           )}
-          {showSendModeToggle && <button type="button" data-testid="composer-send-mode-toggle" disabled={sending} onPointerDown={handleTriggerPointerDown} onClick={() => setModeOpen(open => !open)} title={L(`发送方式：${mode === 'interrupt' ? '打断并发送' : '排队发送'}`, `Send mode: ${mode === 'interrupt' ? 'Interrupt & Send' : 'Queue'}`)} aria-haspopup="menu" aria-expanded={modeOpen} className={`ui-press flex h-8 shrink-0 items-center gap-1 rounded-lg px-2 text-body font-medium touch-manipulation disabled:opacity-50 ${mode === 'interrupt' ? 'bg-amber-50 text-warning' : 'text-zinc-600 hover:bg-zinc-100'}`}>{mode === 'interrupt' ? <Zap size={14} strokeWidth={1.75}/> : <ListEnd size={14} strokeWidth={1.75}/>}<span>{mode === 'interrupt' ? L("打断", "Interrupt") : L("排队", "Queue")}</span><ChevronDown size={14} strokeWidth={1.75} className={`transition-transform duration-150 ${modeOpen ? 'rotate-180' : ''}`}/></button>}
+          {showSendModeToggle && (
+            <HoverTooltip content={modeOpen ? undefined : L(`发送方式：${mode === 'interrupt' ? '打断并发送' : '排队发送'}`, `Send mode: ${mode === 'interrupt' ? 'Interrupt & Send' : 'Queue'}`)} side="top">
+              <button
+                type="button"
+                data-testid="composer-send-mode-toggle"
+                disabled={sending}
+                onPointerDown={handleTriggerPointerDown}
+                onClick={() => setModeOpen(open => !open)}
+                aria-label={L(`发送方式：${mode === 'interrupt' ? '打断并发送' : '排队发送'}`, `Send mode: ${mode === 'interrupt' ? 'Interrupt & Send' : 'Queue'}`)}
+                aria-haspopup="menu"
+                aria-expanded={modeOpen}
+                className={`ui-press inline-flex h-8 shrink-0 items-center gap-0.5 rounded-lg px-1.5 text-body font-medium touch-manipulation disabled:opacity-50 ${mode === 'interrupt' ? 'bg-amber-50 text-warning' : 'text-zinc-500 hover:bg-zinc-100 hover:text-zinc-900'}`}
+              >
+                {mode === 'interrupt' ? <Zap size={15} strokeWidth={1.75}/> : <ListEnd size={15} strokeWidth={1.75}/>}
+                <ChevronDown size={11} strokeWidth={1.75} className={`text-zinc-400 transition-transform duration-150 ${modeOpen ? 'rotate-180' : ''}`}/>
+              </button>
+            </HoverTooltip>
+          )}
           <ExitGate open={showSendModeToggle && modeOpen} ms={150}><div role="menu" data-placement="top" className="ui-popover absolute bottom-12 right-4 z-40 w-52 rounded-xl bg-elevated p-1.5 shadow-2"><button type="button" role="menuitemradio" aria-checked={mode === 'queue'} onClick={() => { onModeChange('queue'); setModeOpen(false); }} className="ui-press flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-body hover:bg-zinc-100"><ListEnd size={14} strokeWidth={1.75}/><span className="flex-1 text-left">{L("排队发送", "Queue Message")}</span>{mode === 'queue' && <Check size={14} strokeWidth={1.75} className="ui-icon-pop"/>}</button><button type="button" role="menuitemradio" aria-checked={mode === 'interrupt'} onClick={() => { onModeChange('interrupt'); setModeOpen(false); }} className="ui-press flex h-8 w-full items-center gap-2 rounded-lg px-2.5 text-body hover:bg-zinc-100"><Zap size={14} strokeWidth={1.75}/><span className="flex-1 text-left">{L("打断并发送", "Interrupt & Send")}</span>{mode === 'interrupt' && <Check size={14} strokeWidth={1.75} className="ui-icon-pop"/>}</button></div></ExitGate>
           {interruptingSend
             ? <button type="button" disabled aria-busy="true" aria-label={L("正在打断并发送", "Interrupting & sending")} className="inline-flex h-8 shrink-0 cursor-wait items-center gap-1.5 whitespace-nowrap rounded-full bg-amber-100 px-3 text-body font-medium text-warning"><Spinner size={14} label={L("正在打断", "Interrupting")}/><span>{L("正在打断…", "Interrupting…")}</span></button>

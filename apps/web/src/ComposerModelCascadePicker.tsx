@@ -63,6 +63,31 @@ function displayModelId(model: AgentModel): string {
   return model.displayId || formatModelDisplayId(model.id);
 }
 
+/** 根据思考深度档位返回 1-3 级视觉信号柱图标，提升图标化直觉辨识度 */
+function ReasoningEffortBars({ effortId, active = false }: { effortId?: string; active?: boolean }) {
+  const norm = (effortId ?? '').trim().toLowerCase();
+  const level = /xhigh|max|ultra|extended|very/.test(norm)
+    ? 4
+    : /high|deep/.test(norm)
+      ? 3
+      : /med|mid|bal|norm|auto|def/.test(norm)
+        ? 2
+        : 1;
+  const filledClass = level === 4 || active ? 'bg-accent' : 'bg-zinc-600';
+  return (
+    <span
+      aria-hidden="true"
+      data-testid="reasoning-effort-bars"
+      data-level={String(level)}
+      className="inline-flex h-3 w-3 shrink-0 items-end justify-center gap-[1.5px]"
+    >
+      <span className={`w-[2.5px] rounded-full ${level >= 1 ? filledClass : 'bg-zinc-300'}`} style={{ height: '4px' }}/>
+      <span className={`w-[2.5px] rounded-full ${level >= 2 ? filledClass : 'bg-zinc-300'}`} style={{ height: '7px' }}/>
+      <span className={`w-[2.5px] rounded-full ${level >= 3 ? filledClass : 'bg-zinc-300'}`} style={{ height: '10px' }}/>
+    </span>
+  );
+}
+
 /**
  * 统一计算多级选择器的有效层级数与是否展示思考深度列：
  * - 无思考深度选项且非加载/切换中时返回 `hasReasoning: false`，绝不展示空列或禁用占位；
@@ -278,7 +303,7 @@ export function ComposerModelCascadePicker({
             }}
             className={`ui-press flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left text-zinc-800 hover:bg-zinc-100 disabled:cursor-default disabled:opacity-75 ${isMobile ? 'min-h-[44px] px-2.5 py-2 text-body' : 'px-2 py-1.5 text-caption'}`}
           >
-            <ModelVendorLogo modelId={trimmedQuery} size={isMobile ? 16 : 14} className="text-zinc-600"/>
+            <ModelVendorLogo modelId={trimmedQuery} size={isMobile ? 16 : 15}/>
             <span className="min-w-0 flex-1 truncate font-mono">
               {customMatchesActive
                 ? L(`当前使用：${trimmedQuery}`, `Active: ${trimmedQuery}`)
@@ -305,7 +330,7 @@ export function ComposerModelCascadePicker({
           data-testid="composer-active-custom-model"
           className={`mb-1 flex flex-wrap items-center gap-2 rounded-xl border border-zinc-200 bg-zinc-50 text-zinc-700 ${isMobile ? 'min-h-[46px] px-3 py-2 text-body' : 'rounded-lg px-2.5 py-1.5 text-caption'}`}
         >
-          <ModelVendorLogo modelId={activeModelId} agentHint={activeAgentId} size={isMobile ? 16 : 14} className="text-zinc-600"/>
+          <ModelVendorLogo modelId={activeModelId} agentHint={activeAgentId} size={isMobile ? 16 : 15}/>
           <span className="min-w-0 flex-1 truncate font-mono" title={activeModelDisplayId}>{activeModelDisplayId}</span>
           <span className="shrink-0 rounded-full bg-zinc-200/75 px-1.5 py-px text-micro font-medium text-zinc-600">
             {activeModelAwaitingCatalog ? L('当前', 'Active') : L('自定义', 'Custom')}
@@ -364,8 +389,7 @@ export function ComposerModelCascadePicker({
               modelId={model.id}
               modelName={model.name}
               agentHint={activeAgentId}
-              size={isMobile ? 16 : 15}
-              className="text-zinc-600"
+              size={isMobile ? 17 : 15}
             />
             <span className="min-w-0 flex-1">
               <span className={`block truncate ${isSelected ? 'font-medium text-zinc-900' : ''}`}>{model.name}</span>
@@ -417,13 +441,13 @@ export function ComposerModelCascadePicker({
       {!isMobile && (
         <div className="flex shrink-0 items-center gap-1.5 border-b border-zinc-200/70 px-3 py-2.5">
           <BrainCircuit size={13} className="shrink-0 text-zinc-400"/>
-          <span className="truncate text-caption font-medium text-zinc-600">{L('思考深度', 'Reasoning')}</span>
+          <span className="truncate text-caption font-medium text-zinc-600">{L('深度', 'Effort')}</span>
         </div>
       )}
       <div className={isMobile ? 'space-y-1' : 'max-h-[284px] flex-1 space-y-0.5 overflow-y-auto overscroll-contain p-1.5'}>
         {!isMobile && focusedModel && (
           <div className="mb-1 flex items-center gap-1.5 rounded-lg bg-zinc-100/70 px-2 py-1 text-micro text-zinc-500">
-            <ModelVendorLogo modelId={focusedModel.id} modelName={focusedModel.name} agentHint={activeAgentId} size={12} className="text-zinc-500"/>
+            <ModelVendorLogo modelId={focusedModel.id} modelName={focusedModel.name} agentHint={activeAgentId} size={13}/>
             <span className="truncate">{focusedModel.name}</span>
           </div>
         )}
@@ -443,6 +467,7 @@ export function ComposerModelCascadePicker({
                   : `rounded-lg px-2.5 py-1.5 text-body ${isSelected ? 'bg-zinc-100 font-medium text-zinc-900' : 'text-zinc-700 hover:bg-zinc-100/80'}`
               }`}
             >
+              <ReasoningEffortBars effortId={effort.id} active={isSelected}/>
               <span className="min-w-0 flex-1 truncate">{effort.name || effort.id}</span>
               {isPendingRow ? (
                 <Spinner size={12} label={L('切换中', 'Switching')} className="shrink-0 text-info"/>
@@ -589,7 +614,7 @@ export function ComposerModelCascadePicker({
                     mobileStep === 'reasoning' ? 'bg-white text-zinc-900 shadow-1' : 'text-zinc-500'
                   }`}
                 >
-                  <BrainCircuit size={13}/>
+                  <ReasoningEffortBars effortId={activeReasoningId} active={mobileStep === 'reasoning'}/>
                   <span className="max-w-[84px] truncate">{activeReasoning?.name || activeReasoningId || L('深度', 'Effort')}</span>
                 </button>
               </>

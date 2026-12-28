@@ -34,6 +34,7 @@ import {
   Download,
   Filter,
   LayoutGrid,
+  ListPlus,
   LoaderCircle,
   Menu,
   MoreHorizontal,
@@ -45,7 +46,8 @@ import {
   Sparkles,
   Star,
   Trash2,
-  X
+  X,
+  Zap
 } from 'lucide-react';
 import { CustomSelect } from '../CustomSelect';
 import {
@@ -718,12 +720,12 @@ export function BoardWorkspace({
           <HoverTooltip content={L("新建自定义看板或导入模板", "Create custom board or import template")}>
             <button
               type="button"
+              data-testid="board-new-btn"
               aria-label={L("新建看板", "New Board")}
               onClick={() => setCreateBoardOpen(true)}
-              className="ui-press inline-flex h-8 shrink-0 items-center gap-1 rounded-xl border border-dashed border-zinc-300 px-2.5 text-[12px] font-medium text-zinc-500 transition-colors hover:border-zinc-400 hover:bg-zinc-100 hover:text-zinc-800"
+              className="ui-press grid h-8 w-8 shrink-0 place-items-center rounded-xl border border-dashed border-zinc-300 text-zinc-500 transition-colors hover:border-zinc-400 hover:bg-zinc-100 hover:text-zinc-800"
             >
-              <Plus size={13}/>
-              <span className="hidden sm:inline">{L("新看板", "New")}</span>
+              <Plus size={14} strokeWidth={1.75}/>
             </button>
           </HoverTooltip>
         </div>
@@ -731,14 +733,27 @@ export function BoardWorkspace({
         {/* 右侧控制组 */}
         <div className="flex shrink-0 items-center gap-1.5">
           {/* 实时 SSE 呼吸指示 */}
-          <HoverTooltip content={streamStatus === 'live' ? L("实时同步已连接（拖拽与 CLI 秒级双向同步）", "Live sync connected (instant drag & CLI two-way sync)") : L("正在重连实时同步…", "Reconnecting live sync…")}>
-            <span className="hidden items-center gap-1.5 rounded-full bg-zinc-100 px-2.5 py-1 text-[11px] font-medium text-zinc-600 xl:inline-flex">
-              <span className={`h-1.5 w-1.5 rounded-full ${streamStatus === 'live' ? 'bg-emerald-500 ui-board-dot-pulse' : 'bg-amber-400'}`}/>
-              {summary ? L(`${summary.totalItems} 卡${summary.running ? ` · ${summary.running} 运行` : ''}`, `${summary.totalItems} cards${summary.running ? ` · ${summary.running} running` : ''}`) : L("实时同步", "Live Sync")}
+          <HoverTooltip content={
+            summary
+              ? L(
+                  `实时同步${streamStatus === 'live' ? '已连接' : '重连中'} · ${summary.totalItems} 张卡片${summary.running ? `，${summary.running} 个运行中` : ''}`,
+                  `Live sync ${streamStatus === 'live' ? 'connected' : 'reconnecting'} · ${summary.totalItems} cards${summary.running ? `, ${summary.running} running` : ''}`
+                )
+              : (streamStatus === 'live' ? L("实时同步已连接", "Live sync connected") : L("正在重连实时同步…", "Reconnecting live sync…"))
+          }>
+            <span className="hidden items-center gap-1.5 rounded-full bg-zinc-100 px-2 py-1 text-micro font-medium tabular-nums text-zinc-600 xl:inline-flex">
+              <span className={`h-1.5 w-1.5 rounded-full ${streamStatus === 'live' ? 'bg-success ui-board-dot-pulse' : 'bg-warning'}`}/>
+              <span>{summary ? summary.totalItems : '·'}</span>
+              {summary && summary.running > 0 && (
+                <span className="inline-flex items-center gap-0.5 text-info">
+                  <Zap size={10} strokeWidth={2}/>
+                  <span>{summary.running}</span>
+                </span>
+              )}
             </span>
           </HoverTooltip>
 
-          {/* 视图切换：列视图 | 盯盘矩阵 */}
+          {/* 视图切换：纯图标 [列视图 | 盯盘矩阵] */}
           <div className="hidden sm:block">
             <SlidingSegmented
               ariaLabel={L("看板视图模式", "Board view mode")}
@@ -753,23 +768,13 @@ export function BoardWorkspace({
                   value: 'lanes' as const,
                   ariaLabel: L("列视图", "Columns"),
                   tooltip: L("列视图（按列自由拖拽编排）", "Column view (drag and organize freely across columns)"),
-                  label: (
-                    <>
-                      <Columns3 size={13}/>
-                      <span className="hidden lg:inline">{L("列视图", "Columns")}</span>
-                    </>
-                  )
+                  label: <Columns3 size={14} strokeWidth={1.75}/>
                 },
                 {
                   value: 'grid' as const,
                   ariaLabel: L("盯盘矩阵", "Matrix"),
                   tooltip: L("盯盘矩阵（一屏高密度平铺盯多任务）", "Monitoring matrix (high-density grid for tracking many tasks)"),
-                  label: (
-                    <>
-                      <LayoutGrid size={13}/>
-                      <span className="hidden lg:inline">{L("矩阵", "Matrix")}</span>
-                    </>
-                  )
+                  label: <LayoutGrid size={14} strokeWidth={1.75}/>
                 }
               ]}
             />
@@ -804,16 +809,16 @@ export function BoardWorkspace({
             </button>
           </HoverTooltip>
 
-          {/* 新建列 */}
-          <HoverTooltip content={L("新建一列（手动列或智能规则列）", "Add column (manual or smart-rule)")}>
+          {/* 新建列（图标化按钮） */}
+          <HoverTooltip content={L("新建列（手动列或智能规则列）", "Add column (manual or smart-rule)")}>
             <button
               type="button"
+              data-testid="board-add-column-btn"
               aria-label={L("新建列", "Add Column")}
               onClick={() => setColumnModal({ open: true, editing: null })}
-              className="ui-press inline-flex h-8 items-center gap-1 rounded-xl border border-zinc-200 bg-white px-2.5 text-[12px] font-medium text-zinc-700 transition-colors hover:bg-zinc-50 hover:text-zinc-900"
+              className="ui-press grid h-8 w-8 place-items-center rounded-xl border border-zinc-200 bg-white text-zinc-600 transition-colors hover:bg-zinc-50 hover:text-zinc-900"
             >
-              <Plus size={13}/>
-              <span className="hidden md:inline">{L("新建列", "Add Column")}</span>
+              <ListPlus size={15} strokeWidth={1.75}/>
             </button>
           </HoverTooltip>
 

@@ -891,7 +891,7 @@ describe('Web Output Plugins system', () => {
     expect(draftBothZh).toContain('data-testid="composer-output-plugins-trigger"');
     expect(draftBothZh).toContain('data-testid="composer-output-plugins-count"');
     expect(draftBothZh).toContain('data-testid="composer-engine-trigger"');
-    expect(draftBothZh).toContain('>插件<');
+    expect(draftBothZh).toMatch(/data-testid="composer-output-plugins-trigger"[^>]*aria-label="[^"]*插件/);
     expect(draftBothZh.indexOf('data-testid="composer-output-plugins-trigger"')).toBeLessThan(draftBothZh.indexOf('data-testid="composer-engine-trigger"'));
 
     const draftBothEn = renderWithLocale('en-US', {
@@ -901,7 +901,7 @@ describe('Web Output Plugins system', () => {
       outputPlugins: samplePlugins,
       onSetOutputPlugin: () => undefined
     });
-    expect(draftBothEn).toContain('>Plugins<');
+    expect(draftBothEn).toMatch(/data-testid="composer-output-plugins-trigger"[^>]*aria-label="[^"]*Plugins/);
     expect(/[\u3400-\u9fff]/.test(draftBothEn)).toBe(false);
 
     // 2. Active session mode: plugins trigger + quiet session engine badge directly in monochrome composer-top-bar

@@ -5323,7 +5323,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                 {modelShort && (
                   <>
                     <span aria-hidden="true" className="shrink-0 text-zinc-300">·</span>
-                    <ModelVendorLogo modelId={resolvedCurrentModel} agentHint={session.agentId} size={11} className="shrink-0 text-zinc-500"/>
+                    <ModelVendorLogo modelId={resolvedCurrentModel} agentHint={session.agentId} size={12} className="shrink-0"/>
                     <span className="truncate">{modelShort}</span>
                   </>
                 )}
@@ -5517,8 +5517,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                     {isNonMainTaskOwner ? <Zap size={10} className="shrink-0 text-info"/> : <PawPrint size={10} className="shrink-0 text-warning"/>}
                     <span className="max-sm:hidden">
                       {isNonMainTaskOwner
-                        ? L("SuperAgent 便签", "SuperAgent Note")
-                        : (adoptState.task.adopted ? L("小猫已接管", "Adopted") : L("小猫便签", "Kitten Note"))}
+                        ? L("编排", "Orch")
+                        : (adoptState.task.adopted ? L("接管", "Adopted") : L("便签", "Note"))}
                     </span>
                   </button>
                 </HoverTooltip>
@@ -5604,10 +5604,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
                 onClick={() => useCompanionStore.getState().openDrawer({
                   scope: { kind: 'session', sessionId: session.id, title: sessionLabel(session, agent?.name) }
                 })}
-                className="ui-press hidden h-8 shrink-0 items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-2 text-caption font-medium text-zinc-700 transition-[width,opacity,background-color,border-color,color] duration-180 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 sm:inline-flex"
+                className="ui-press hidden h-8 shrink-0 items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2 text-caption font-medium text-zinc-700 transition-[width,opacity,background-color,border-color,color] duration-180 hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 sm:inline-flex"
               >
-                <StickyNote size={14} className="shrink-0 text-zinc-500"/>
-                <span className="hidden md:inline">{L("便签", "Notes")}</span>
+                <StickyNote size={14} strokeWidth={1.75} className="shrink-0 text-zinc-500"/>
                 <span className={`inline-flex h-4 min-w-4 items-center justify-center rounded-full px-1 text-micro font-semibold tabular-nums ${
                   ownedRunningCount > 0 ? 'bg-info text-white' : 'bg-zinc-100 text-zinc-600'
                 }`}>

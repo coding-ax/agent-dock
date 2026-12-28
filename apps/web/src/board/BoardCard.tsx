@@ -204,9 +204,12 @@ export const BoardCardSurface = memo(function BoardCardSurface({
             {hasRework && (
               <>
                 <span aria-hidden="true" className="shrink-0 text-zinc-300">·</span>
-                <span className="shrink-0 tabular-nums text-warning">
-                  {L(`返工 ${reworkRounds}`, `Rework ${reworkRounds}`)}
-                </span>
+                <HoverTooltip content={L(`已返工 ${reworkRounds} 轮`, `Reworked ${reworkRounds} round(s)`)}>
+                  <span className="inline-flex shrink-0 items-center gap-0.5 tabular-nums text-warning">
+                    <RotateCcw size={10} strokeWidth={2}/>
+                    <span>{reworkRounds}</span>
+                  </span>
+                </HoverTooltip>
               </>
             )}
           </div>

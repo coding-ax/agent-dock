@@ -11,7 +11,7 @@ import { triggerPwaInstall, usePwaInstall } from './pwa-install';
 import { lazy, memo, Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type HTMLAttributes, type ReactNode } from 'react';
 import { useMount, useEventListener, useUpdateEffect, useLocalStorageState, useMemoizedFn } from 'ahooks';
 import { useMutation, useQueries, useQuery, useQueryClient } from '@tanstack/react-query';
-import { AlertTriangle, Bot, ChevronRight, Columns3, Folder, FolderPlus, GripVertical, LayoutDashboard, LoaderCircle, Maximize2, Menu, MessageSquare, Minimize2, MoreHorizontal, PanelLeftOpen, Pin, Plus, RefreshCw, RotateCcw, Search, Settings, SquarePen, X, Zap } from 'lucide-react';
+import { AlertTriangle, Bot, ChevronRight, Clock, Columns3, Folder, FolderPlus, GripVertical, LayoutDashboard, LoaderCircle, Maximize2, Menu, MessageSquare, Minimize2, MoreHorizontal, PanelLeftOpen, Pin, Plus, RefreshCw, RotateCcw, Search, Settings, SquarePen, X, Zap } from 'lucide-react';
 import { isStewardSession } from '@agent-dock/agent-dock-shared';
 import { api, WebAccessDeniedError, type Agent, type AssistantState, type AssistantTask, type Project, type Session } from './api';
 import { useDockStore, type PaneTab, type PaneTabKind } from './store';
@@ -2390,26 +2390,26 @@ export default function App() {
           onClick={() => openBoard()}
           aria-current={boardRoute.active ? 'page' : undefined}
           aria-label={L('工作台（⌘⇧B）', 'Workspace (⌘⇧B)')}
-          className={`ui-press flex h-9 w-full min-w-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 text-[14px] font-medium ${
+          className={`ui-press flex h-8 w-full min-w-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 text-body font-medium ${
             boardRoute.active
-              ? 'bg-accent text-accent-fg shadow-sm'
+              ? 'bg-accent text-accent-fg shadow-1'
               : 'text-zinc-700 hover:bg-zinc-100 active:bg-zinc-200/60'
           }`}
         >
-          <Columns3 size={16} className="shrink-0"/>
+          <Columns3 size={15} className="shrink-0"/>
           <span className="truncate">{L('工作台', 'Workspace')}</span>
           {boardRunningCount > 0 && (
-            <span className={`ml-1 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-[10.5px] font-semibold tabular-nums ${boardRoute.active ? 'bg-blue-500 text-white' : 'bg-blue-100 text-blue-700'}`}>
+            <span className={`ml-1 inline-flex h-4 min-w-4 shrink-0 items-center justify-center rounded-full px-1 text-micro font-semibold tabular-nums ${boardRoute.active ? 'bg-white/20 text-accent-fg' : 'bg-zinc-200/80 text-zinc-700'}`}>
               {boardRunningCount}
             </span>
           )}
-          <span className={`ml-auto shrink-0 rounded border px-1 py-0.5 font-sans text-[11px] leading-none ${boardRoute.active ? 'border-white/20 bg-white/10 text-white/80' : 'border-zinc-200 bg-zinc-50 text-zinc-400'}`}>
+          <span className={`ml-auto shrink-0 font-sans text-micro ${boardRoute.active ? 'text-accent-fg/75' : 'text-zinc-400'}`}>
             ⌘⇧B
           </span>
         </button>
         </HoverTooltip>
         <div className="flex min-w-0 items-center gap-1.5">
-          <button type="button" onClick={openSearch} aria-label={L('搜索会话（⌘K）', 'Search Sessions (⌘K)')} className="ui-press flex h-9 min-w-0 flex-1 items-center gap-2 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-2.5 text-[13px] text-zinc-500 hover:border-zinc-300 hover:text-zinc-700"><Search size={14} className="shrink-0"/><span className="truncate">{L('搜索会话', 'Search')}</span><span className="ml-auto shrink-0 rounded border border-zinc-200 bg-zinc-50 px-1 py-0.5 font-sans text-[12px] leading-none text-zinc-400">⌘K</span></button>
+          <button type="button" onClick={openSearch} aria-label={L('搜索会话（⌘K）', 'Search Sessions (⌘K)')} className="ui-press flex h-8 min-w-0 flex-1 items-center gap-2 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-2.5 text-body text-zinc-500 hover:border-zinc-300 hover:text-zinc-700"><Search size={14} className="shrink-0"/><span className="truncate">{L('搜索', 'Search')}</span><span className="ml-auto shrink-0 font-sans text-micro text-zinc-400">⌘K</span></button>
           <SessionFilterSelect compact value={sessionFilter} bots={larkConfig.data?.bots ?? []} agents={agents.data ?? []} onChange={setSessionFilter}/>
         </div>
       </div>
@@ -2428,9 +2428,20 @@ export default function App() {
             size="xs"
             value={sidebarGroupingMode}
             onChange={mode => setSidebarGrouping(mode)}
+            itemClassName="px-2"
             options={[
-              { value: 'time', label: L('时间', 'Time') },
-              { value: 'project', label: L('项目', 'Project') }
+              {
+                value: 'time',
+                ariaLabel: L('按时间分组', 'Group by time'),
+                tooltip: L('按时间排序', 'Sort by time'),
+                label: <Clock size={12} strokeWidth={1.75}/>
+              },
+              {
+                value: 'project',
+                ariaLabel: L('按项目分组', 'Group by project'),
+                tooltip: L('按项目目录分组', 'Group by project'),
+                label: <Folder size={12} strokeWidth={1.75}/>
+              }
             ]}
           />
         </div>

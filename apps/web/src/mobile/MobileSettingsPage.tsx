@@ -1,6 +1,6 @@
 import { memo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { Archive, BarChart3, Bell, ChevronLeft, ChevronRight, Globe, Moon, Palette, PawPrint, Puzzle, RefreshCw, Send, Server, Smartphone, Sparkles } from 'lucide-react';
+import { Archive, BarChart3, Bell, ChevronLeft, ChevronRight, Globe, Monitor, Moon, Palette, PawPrint, Puzzle, RefreshCw, Send, Server, Smartphone, Sparkles, Sun } from 'lucide-react';
 import { api } from '../api';
 import { setLocalePreference, useBi, useLocale } from '../i18n';
 import { Spinner } from '../Loaders';
@@ -59,10 +59,10 @@ export const MobileSettingsPage = memo(function MobileSettingsPage({
     ? shortVersion((selfUpdateClient.watch?.targetVersion ?? updateQuery.data?.latestVersion)!)
     : undefined;
 
-  const themeOptions: Array<{ value: ThemeMode; label: string }> = [
-    { value: 'light', label: L('浅色', 'Light') },
-    { value: 'dark', label: L('深色', 'Dark') },
-    { value: 'system', label: L('跟随', 'Auto') }
+  const themeOptions: Array<{ value: ThemeMode; label: string; icon: typeof Sun }> = [
+    { value: 'light', label: L('浅色主题', 'Light theme'), icon: Sun },
+    { value: 'dark', label: L('深色主题', 'Dark theme'), icon: Moon },
+    { value: 'system', label: L('跟随系统', 'System theme'), icon: Monitor }
   ];
 
   const row = (icon: React.ReactNode, label: string, value: string | undefined, onClick: () => void, testId?: string) => (
@@ -128,27 +128,30 @@ export const MobileSettingsPage = memo(function MobileSettingsPage({
             <ChevronRight size={14} className="shrink-0 text-zinc-400"/>
           </button>
         )}
-        <div className="mb-1.5 px-4 text-[13px] text-zinc-500">{L('外观与语言', 'Appearance & Language')}</div>
+        <div className="mb-1.5 px-4 text-caption text-zinc-500">{L('外观', 'Appearance')}</div>
         <div className="divide-y divide-zinc-200 overflow-hidden rounded-xl bg-white">
           <div className="flex min-h-[52px] items-center gap-3 px-4">
             <span className="grid h-7 w-7 shrink-0 place-items-center rounded-[7px] bg-zinc-100 text-zinc-700">
               <Moon size={15}/>
             </span>
             <span className="min-w-0 flex-1 text-[16px] text-zinc-900">{L('主题', 'Theme')}</span>
-            <div className="flex rounded-[9px] bg-zinc-100 p-0.5">
-              {themeOptions.map(opt => (
+            <div role="radiogroup" aria-label={L('主题模式', 'Theme mode')} className="flex rounded-[9px] bg-zinc-100 p-0.5">
+              {themeOptions.map(({ value, label, icon: Icon }) => (
                 <button
-                  key={opt.value}
+                  key={value}
                   type="button"
-                  data-testid={`mobile-settings-theme-${opt.value}`}
-                  onClick={() => setThemeMode(opt.value)}
-                  className={`h-7 rounded-[7px] px-2.5 text-[13px] font-medium transition-colors ${
-                    themeMode === opt.value
+                  role="radio"
+                  aria-checked={themeMode === value}
+                  aria-label={label}
+                  data-testid={`mobile-settings-theme-${value}`}
+                  onClick={() => setThemeMode(value)}
+                  className={`grid h-7 w-9 place-items-center rounded-[7px] transition-colors ${
+                    themeMode === value
                       ? 'bg-white text-zinc-900 shadow-1'
                       : 'text-zinc-500'
                   }`}
                 >
-                  {opt.label}
+                  <Icon size={15} strokeWidth={1.75}/>
                 </button>
               ))}
             </div>
@@ -179,35 +182,35 @@ export const MobileSettingsPage = memo(function MobileSettingsPage({
           {row(<Palette size={15}/>, L('主题工坊', 'Theme Studio'), undefined, () => openAppDialog('theme-studio'))}
         </div>
 
-        <div className="mb-1.5 mt-6 px-4 text-[13px] text-zinc-500">{L('智能体与插件', 'Agents & Plugins')}</div>
+        <div className="mb-1.5 mt-6 px-4 text-caption text-zinc-500">{L('引擎与插件', 'Engines & Plugins')}</div>
         <div className="divide-y divide-zinc-200 overflow-hidden rounded-xl bg-white">
-          {row(<Sparkles size={15}/>, L('模型与执行引擎', 'Models & Engines'), undefined, () => openAppDialog('settings', { settingsCategory: 'models-engines' }), 'mobile-settings-models-row')}
-          {row(<Puzzle size={15}/>, L('输出插件中心', 'Output Plugins'), L(`${outputPluginsEnabledCount} 个启用`, `${outputPluginsEnabledCount} on`), () => openAppDialog('output-plugins'))}
+          {row(<Sparkles size={15}/>, L('模型与引擎', 'Models & Engines'), undefined, () => openAppDialog('settings', { settingsCategory: 'models-engines' }), 'mobile-settings-models-row')}
+          {row(<Puzzle size={15}/>, L('输出插件', 'Plugins'), String(outputPluginsEnabledCount), () => openAppDialog('output-plugins'))}
         </div>
 
-        <div className="mb-1.5 mt-6 px-4 text-[13px] text-zinc-500">{L('协作与设备', 'Collaboration & Mobile')}</div>
+        <div className="mb-1.5 mt-6 px-4 text-caption text-zinc-500">{L('协作', 'Collaboration')}</div>
         <div className="divide-y divide-zinc-200 overflow-hidden rounded-xl bg-white">
           {row(
             <Server size={15}/>,
-            L('节点互联', 'Multi-Node Federation'),
+            L('节点互联', 'Nodes'),
             remoteNodeCount > 0
-              ? L(`${onlineRemoteNodeCount}/${remoteNodeCount} 在线`, `${onlineRemoteNodeCount}/${remoteNodeCount} online`)
+              ? `${onlineRemoteNodeCount}/${remoteNodeCount}`
               : inboundControllerCount > 0
-                ? L(`${onlineInboundControllerCount}/${inboundControllerCount} 控制端`, `${onlineInboundControllerCount}/${inboundControllerCount} hubs`)
-                : L('仅本机', 'Local only'),
+                ? `${onlineInboundControllerCount}/${inboundControllerCount}`
+                : L('本机', 'Local'),
             onOpenNodes,
             'mobile-settings-nodes-row'
           )}
-          {row(<Send size={15}/>, L('飞书机器人', 'Lark Bots'), larkConnected ? L('已连接', 'Connected') : undefined, () => openAppDialog('lark'))}
-          {row(<PawPrint size={15}/>, L('主会话与托管策略', 'Main Session & Policies'), undefined, () => openAppDialog('assistant'), 'mobile-settings-assistant-row')}
-          {row(<Bell size={15}/>, L('消息与打扰控制', 'Notifications'), undefined, () => openAppDialog('notifications'), 'mobile-settings-notifications-row')}
-          {row(<Smartphone size={15}/>, L('手机扫码 · 安装到主屏幕', 'Mobile QR & PWA'), undefined, () => openAppDialog('share'))}
+          {row(<Send size={15}/>, L('飞书机器人', 'Lark Bots'), larkConnected ? L('已连', 'On') : undefined, () => openAppDialog('lark'))}
+          {row(<PawPrint size={15}/>, L('主会话策略', 'Main Session'), undefined, () => openAppDialog('assistant'), 'mobile-settings-assistant-row')}
+          {row(<Bell size={15}/>, L('通知', 'Notifications'), undefined, () => openAppDialog('notifications'), 'mobile-settings-notifications-row')}
+          {row(<Smartphone size={15}/>, L('移动访问', 'Mobile & PWA'), undefined, () => openAppDialog('share'))}
         </div>
 
-        <div className="mb-1.5 mt-6 px-4 text-[13px] text-zinc-500">{L('数据与诊断', 'Data & Diagnostics')}</div>
+        <div className="mb-1.5 mt-6 px-4 text-caption text-zinc-500">{L('数据', 'Data')}</div>
         <div className="divide-y divide-zinc-200 overflow-hidden rounded-xl bg-white">
-          {row(<BarChart3 size={15}/>, L('用量统计', 'Usage Dashboard'), undefined, () => openAppDialog('usage'))}
-          {row(<Archive size={15}/>, L('归档会话', 'Archived Sessions'), String(archivedCount), () => openAppDialog('archived'))}
+          {row(<BarChart3 size={15}/>, L('用量', 'Usage'), undefined, () => openAppDialog('usage'))}
+          {row(<Archive size={15}/>, L('归档', 'Archived'), String(archivedCount), () => openAppDialog('archived'))}
         </div>
 
         <p className="mt-6 text-center font-mono text-caption tabular-nums text-zinc-400">
