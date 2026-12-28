@@ -15,6 +15,25 @@ export type ModelVendorId =
   | 'perplexity'
   | 'default';
 
+/** 具体模型品牌标识（区分 Gemini vs Gemma、Claude 星芒、GPT/Codex、Llama、Grok 等模型自身视觉标志） */
+export type ModelBrandId =
+  | 'claude'
+  | 'openai'
+  | 'gemini'
+  | 'gemma'
+  | 'deepseek'
+  | 'qwen'
+  | 'llama'
+  | 'grok'
+  | 'mistral'
+  | 'glm'
+  | 'kimi'
+  | 'minimax'
+  | 'doubao'
+  | 'cohere'
+  | 'perplexity'
+  | 'default';
+
 interface VendorMatcher {
   vendor: Exclude<ModelVendorId, 'default'>;
   /** 模型名/模型 ID 主体特征（优先于路由/代理前缀匹配） */
@@ -114,6 +133,45 @@ const VENDOR_DISPLAY_NAMES: Record<ModelVendorId, string> = {
   default: 'Model'
 };
 
+const BRAND_DISPLAY_NAMES: Record<ModelBrandId, string> = {
+  claude: 'Claude',
+  openai: 'OpenAI',
+  gemini: 'Gemini',
+  gemma: 'Gemma',
+  deepseek: 'DeepSeek',
+  qwen: 'Qwen',
+  llama: 'Llama',
+  grok: 'Grok',
+  mistral: 'Mistral',
+  glm: 'GLM',
+  kimi: 'Kimi',
+  minimax: 'MiniMax',
+  doubao: 'Doubao',
+  cohere: 'Cohere',
+  perplexity: 'Perplexity',
+  default: 'Model'
+};
+
+const VENDOR_TO_BRAND: Record<ModelVendorId, ModelBrandId> = {
+  anthropic: 'claude',
+  openai: 'openai',
+  google: 'gemini',
+  deepseek: 'deepseek',
+  qwen: 'qwen',
+  meta: 'llama',
+  xai: 'grok',
+  mistral: 'mistral',
+  zhipu: 'glm',
+  moonshot: 'kimi',
+  minimax: 'minimax',
+  bytedance: 'doubao',
+  cohere: 'cohere',
+  perplexity: 'perplexity',
+  default: 'default'
+};
+
+const GEMMA_PATTERN = /(?:^|[\s._:/()-])gemma(?:$|[\s._:/()-]|[0-9])/i;
+
 function matchModelSegment(raw: string): Exclude<ModelVendorId, 'default'> | undefined {
   for (const matcher of VENDOR_MATCHERS) {
     if (matcher.modelPattern.test(raw)) return matcher.vendor;
@@ -185,6 +243,25 @@ export function resolveModelVendor(
   return 'default';
 }
 
+export function resolveModelBrand(
+  modelId?: string,
+  modelName?: string,
+  agentHint?: string
+): ModelBrandId {
+  const vendor = resolveModelVendor(modelId, modelName, agentHint);
+  if (vendor === 'google') {
+    if (GEMMA_PATTERN.test(modelId ?? '') || GEMMA_PATTERN.test(modelName ?? '')) {
+      return 'gemma';
+    }
+    return 'gemini';
+  }
+  return VENDOR_TO_BRAND[vendor];
+}
+
 export function modelVendorDisplayName(vendor: ModelVendorId): string {
   return VENDOR_DISPLAY_NAMES[vendor];
+}
+
+export function modelBrandDisplayName(brand: ModelBrandId): string {
+  return BRAND_DISPLAY_NAMES[brand];
 }

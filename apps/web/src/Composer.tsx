@@ -2197,9 +2197,9 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
         {
           id: 'model',
           label: L('模型', 'Model'),
-          icon: <Sparkles size={20} strokeWidth={1.75}/>,
+          icon: <ModelVendorLogo modelId={activeModelId} modelName={modelName} agentHint={activeAgentId} size={20}/>,
           disabled: liveModelSwitchDisabled,
-          onTap: () => openPhoneModelPicker(true)
+          onTap: () => openPhoneCascadePicker(true, 'model')
         },
         ...(showReasoningControl ? [{
           id: 'reasoning',
@@ -2298,9 +2298,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
             <div className="border-t border-zinc-200 pt-3">
               <div className="text-caption text-zinc-400">{L('当前配置', 'Current')}</div>
               <div className="mt-1 flex items-center gap-2.5 text-body text-zinc-900">
-                {showAgentControl
-                  ? <AgentIcon agentId={activeAgentId} agentName={currentAgent?.name} size={18}/>
-                  : <Sparkles size={16} strokeWidth={1.75} className="shrink-0 text-zinc-400"/>}
+                <ModelVendorLogo modelId={activeModelId} modelName={modelName} agentHint={activeAgentId} size={18}/>
                 <div className="min-w-0 flex-1">
                   <div className="truncate font-medium">
                     {showAgentControl && currentAgent?.name ? `${currentAgent.name} · ${modelDisplay}` : modelDisplay}
