@@ -7,6 +7,7 @@ import { createRepositories } from '@agent-dock/agent-dock-storage';
 import { AgentDockRuntime } from '@agent-dock/agent-dock-runtime';
 import { buildApp } from './app.js';
 import { LocaleService } from './locale-service.js';
+import { NodeService } from './nodes/service.js';
 import { NotificationService } from './notifications/service.js';
 import { ThemeService } from './themes/service.js';
 import { issueSessionToken } from './web-access.js';
@@ -222,6 +223,67 @@ describe('GET /api/events/stream multiplexed global SSE (#25)', () => {
     expect((frame.data as { id: string }).id).toBe('notif-allowed');
 
     await sse.close();
+    await runtime.shutdown();
+  });
+
+  it('multiplexes nodes events on /api/events/stream?channels=...,nodes and hides nodes from session-scoped tokens (#211)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'agentdock-mux-nodes-'));
+    dirs.push(dir);
+    const repos = createRepositories(join(dir, 'agentdock.db'));
+    const runtime = new AgentDockRuntime(repos, { workspaceRoot: dir, builtinAgents: [] });
+    const notifications = new NotificationService({ repos, runtime });
+    const themes = new ThemeService({ config: repos.config });
+    const locale = new LocaleService({ config: repos.config });
+    const nodes = new NodeService({ repos, runtime, port: 0, version: '0.4.56' });
+    const secret = 'test-secret-for-mux-nodes';
+
+    const app = await buildApp(runtime, {
+      notifications,
+      themes,
+      nodes,
+      system: { locale },
+      webAuth: { enabled: true, secret }
+    });
+    apps.push(app);
+    await app.listen({ host: '127.0.0.1', port: 0 });
+    const { port } = app.server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // Full-access localhost stream gets nodes channel
+    const fullSse = await openSseReader(`${baseUrl}/api/events/stream?channels=notifications,themes,locale,nodes`);
+    const fullReady = await fullSse.nextEvent();
+    expect(fullReady.event).toBe('ready');
+    expect(JSON.parse(fullReady.data!)).toEqual({ channels: ['notifications', 'themes', 'locale', 'nodes'] });
+
+    // Trigger real nodes events via NodeService.emitChange
+    const emitNodeChange = (nodes as unknown as { emitChange(type: 'node.updated' | 'node.removed' | 'hub_link.updated', nodeId?: string): void }).emitChange.bind(nodes);
+    emitNodeChange('node.updated', 'node-remote-1');
+    const nodeMsg = await fullSse.nextEvent();
+    expect(nodeMsg.event).toBe('mux');
+    const nodeFrame = JSON.parse(nodeMsg.data!) as GlobalEventsMuxFrame;
+    expect(nodeFrame.channel).toBe('nodes');
+    expect(nodeFrame.event).toBe('node.updated');
+
+    emitNodeChange('hub_link.updated', 'hub-link-1');
+    const linkMsg = await fullSse.nextEvent();
+    expect(linkMsg.event).toBe('mux');
+    const linkFrame = JSON.parse(linkMsg.data!) as GlobalEventsMuxFrame;
+    expect(linkFrame.channel).toBe('nodes');
+    expect(linkFrame.event).toBe('hub_link.updated');
+
+    // Session-scoped token must NOT receive nodes channel
+    const sessionToken = issueSessionToken('sess-scoped-only', secret);
+    const scopedSse = await openSseReader(
+      `${baseUrl}/api/events/stream?channels=notifications,themes,locale,nodes&t=${encodeURIComponent(sessionToken)}`,
+      { 'x-forwarded-for': '203.0.113.10' }
+    );
+    const scopedReady = await scopedSse.nextEvent();
+    expect(scopedReady.event).toBe('ready');
+    expect(JSON.parse(scopedReady.data!)).toEqual({ channels: ['notifications', 'themes', 'locale'] });
+
+    await scopedSse.close();
+    await fullSse.close();
+    await nodes.close().catch(() => undefined);
     await runtime.shutdown();
   });
 });

@@ -5,7 +5,7 @@ import type { DockEvent, TaskRecoveryRecord } from './api';
 import { mergeEventBatch, prunePendingEvents } from './event-buffer';
 import { trackExternalEventSource } from './global-event-stream';
 import { buildSessionStreamUrl, getSessionNodeId } from './nodes/node-routing';
-import { createVisibilitySuspendController } from './visibility-suspend';
+import { createManagedStreamLifecycle } from './sse-slot-coordinator';
 import {
   createToolCallTracker,
   detectFileMutationFromToolEvent,
@@ -54,8 +54,9 @@ export function shouldEnableSessionEventStream(input: {
   isSuccess: boolean;
   hasData: boolean;
   isRemoteNodeOffline: boolean;
+  active?: boolean;
 }): boolean {
-  return (input.isSuccess || input.hasData) && !input.isRemoteNodeOffline;
+  return input.active !== false && (input.isSuccess || input.hasData) && !input.isRemoteNodeOffline;
 }
 
 /**
@@ -312,8 +313,12 @@ export function useBufferedEventStream(options: {
     };
     window.addEventListener('agentdock:web-access-denied', closeOnDenied);
 
-    // 后台标签页停留超过宽限期后主动释放会话 SSE 槽位，回到前台后带最新 after 增量续连并刷新任务态（#25）。
-    const visibility = createVisibilitySuspendController({
+    // 跨标签页槽位协调 + 后台挂起（#25 / #211）：
+    // - 同源新标签页激活时，后台标签页立即让出会话 SSE 槽位；单标签页切去其他应用保留 15s 宽限期；
+    // - plain HTTP/1.1 下全源外部 SSE 严格封顶，始终为上传与 /send 留出空闲连接槽位；
+    // - 回到前台或重新聚焦时带最新 after 增量续连并触发 onReconnect 同步任务态。
+    const lifecycle = createManagedStreamLifecycle({
+      kind: 'session',
       onSuspend: () => {
         if (frame) {
           cancelAnimationFrame(frame);
@@ -329,7 +334,9 @@ export function useBufferedEventStream(options: {
       }
     });
 
-    openStream();
+    if (lifecycle.isActive()) {
+      openStream();
+    }
 
     return () => {
       disposed = true;
@@ -339,7 +346,7 @@ export function useBufferedEventStream(options: {
       }
       toolTracker.clear();
       unregisterSnapshotListener();
-      visibility.dispose();
+      lifecycle.dispose();
       window.removeEventListener('agentdock:web-access-denied', closeOnDenied);
       if (frame) cancelAnimationFrame(frame);
       // 收尾时把残余事件写进**本次订阅的** queryKey：sessionId 变化时这个 cleanup

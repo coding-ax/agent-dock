@@ -441,4 +441,10 @@ describe('session SSE survives transient events.refetch() failures (Issue #172)'
     expect(sessionPaneSrc).toContain('hasData: events.data !== undefined');
     expect(sessionPaneSrc).toContain('if (heal && activeSessionIdRef.current === sessionId)');
   });
+
+  it('pauses session SSE when secondary pane is inactive (active: false) and keeps it enabled when active (#211)', () => {
+    expect(shouldEnableSessionEventStream({ isSuccess: true, hasData: true, isRemoteNodeOffline: false, active: false })).toBe(false);
+    expect(shouldEnableSessionEventStream({ isSuccess: true, hasData: true, isRemoteNodeOffline: false, active: true })).toBe(true);
+    expect(shouldEnableSessionEventStream({ isSuccess: false, hasData: true, isRemoteNodeOffline: false })).toBe(true);
+  });
 });

@@ -3,7 +3,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import type { BoardItemLiveDigest, HydratedBoard } from '../api';
 import { trackExternalEventSource } from '../global-event-stream';
 import { bi } from '../i18n';
-import { createVisibilitySuspendController } from '../visibility-suspend';
+import { createManagedStreamLifecycle } from '../sse-slot-coordinator';
 import { useBoardStore } from './board-store';
 
 export type BoardStreamStatus = 'connecting' | 'live' | 'reconnecting';
@@ -201,8 +201,9 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
     };
     window.addEventListener('agentdock:web-access-denied', closeOnDenied);
 
-    // 后台标签页挂起看板 SSE 释放连接槽位，切回前台时带 after 增量续连并刷新看板快照（#25）。
-    const visibility = createVisibilitySuspendController({
+    // 跨标签页槽位协调 + 后台挂起（#25 / #211）：切回前台或重新获得槽位时带 after 增量续连并刷新看板快照。
+    const lifecycle = createManagedStreamLifecycle({
+      kind: 'board',
       onSuspend: () => {
         suspended = true;
         closeSource();
@@ -217,10 +218,14 @@ export function useBoardStream(activeBoardId: string | undefined, enabled = true
       }
     });
 
-    connect();
+    if (lifecycle.isActive()) {
+      connect();
+    } else {
+      suspended = true;
+    }
     return () => {
       closed = true;
-      visibility.dispose();
+      lifecycle.dispose();
       window.removeEventListener('agentdock:web-access-denied', closeOnDenied);
       closeSource();
     };

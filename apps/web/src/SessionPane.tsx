@@ -1067,10 +1067,12 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
     && prev.containOffscreen === next.containOffscreen;
 });
 
-export const SessionPane = memo(function SessionPane({ session, agent, pane, onOpenSidebar, paneOpen, onTogglePane, onOpenTerminal, liveTerminalActive = false, onOpenRawLog, btwEnabled = false, btwTriggerPrefix = DEFAULT_SIDE_CHAT_TRIGGER_PREFIX, askUserQuestionXmlEnabled = true, outputPluginItems, outputPluginsGlobalConfig, outputPluginRegistry = defaultOutputPluginRegistry, onSideChat, phoneCallbacks }: {
+export const SessionPane = memo(function SessionPane({ session, agent, pane, active = true, onOpenSidebar, paneOpen, onTogglePane, onOpenTerminal, liveTerminalActive = false, onOpenRawLog, btwEnabled = false, btwTriggerPrefix = DEFAULT_SIDE_CHAT_TRIGGER_PREFIX, askUserQuestionXmlEnabled = true, outputPluginItems, outputPluginsGlobalConfig, outputPluginRegistry = defaultOutputPluginRegistry, onSideChat, phoneCallbacks }: {
   session: Session;
   agent?: Agent;
   pane: PaneKind;
+  /** 副屏内多标签页驻留挂载时标记当前会话是否可见活跃；非活跃副屏暂停会话 SSE 避免占满连接池。 */
+  active?: boolean;
   onOpenSidebar(): void;
   paneOpen?: boolean;
   onTogglePane?(): void;
@@ -3344,26 +3346,38 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
     failed: models.data === undefined && !hasKnownModel && models.isError
   });
 
+  const reconcileOnStreamResume = useMemoizedFn(() => {
+    // 断线或副屏从后台标签切回期间漏掉的 task/status 事件不会补发：立刻重取任务、会话状态并自愈本轮事件。
+    void tasks.refetch();
+    void sessionRecoveries.refetch();
+    void sessionPluginInteractions.refetch();
+    void qc.invalidateQueries({ queryKey: ['sessions'] });
+    if (isRemoteSession) void qc.invalidateQueries({ queryKey: NODES_SESSIONS_QUERY_KEY });
+    healNextFetch.current = true;
+    void events.refetch();
+  });
+
+  const prevPaneActiveRef = useRef(active);
+  useEffect(() => {
+    const wasActive = prevPaneActiveRef.current;
+    prevPaneActiveRef.current = active;
+    if (!wasActive && active) {
+      reconcileOnStreamResume();
+    }
+  }, [active, reconcileOnStreamResume]);
+
   useBufferedEventStream({
     sessionId: session.id,
     nodeId: session.nodeId,
     enabled: shouldEnableSessionEventStream({
       isSuccess: events.isSuccess,
       hasData: events.data !== undefined,
-      isRemoteNodeOffline
+      isRemoteNodeOffline,
+      active
     }),
     runId: session.runId,
     queryClient: qc,
-    onReconnect: () => {
-      // 断线期间漏掉的 task/status 事件不会补发：重连后立刻重取任务、会话状态并自愈本轮事件。
-      void tasks.refetch();
-      void sessionRecoveries.refetch();
-      void sessionPluginInteractions.refetch();
-      void qc.invalidateQueries({ queryKey: ['sessions'] });
-      if (isRemoteSession) void qc.invalidateQueries({ queryKey: NODES_SESSIONS_QUERY_KEY });
-      healNextFetch.current = true;
-      void events.refetch();
-    },
+    onReconnect: reconcileOnStreamResume,
     onOutputPluginInteraction: record => {
       if (record.sessionId !== session.id) return;
       upsertPersistedPluginInteraction({
@@ -6212,4 +6226,4 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, onO
   // 会话数据更新（流式消息、任务轮询）会带着新的 props 渲染本组件。不在这里兜住的话，
   // 长会话会把整条时间线上千个节点全部重新 diff 一遍。弹窗开关已移到 dialog-store，
   // 打开弹窗不再经过 App/SessionPane；这里只兜住父子数据更新。
-}, (prev, next) => prev.session === next.session && prev.agent === next.agent && prev.pane === next.pane && prev.paneOpen === next.paneOpen && Boolean(prev.liveTerminalActive) === Boolean(next.liveTerminalActive) && prev.btwEnabled === next.btwEnabled && prev.btwTriggerPrefix === next.btwTriggerPrefix && prev.askUserQuestionXmlEnabled === next.askUserQuestionXmlEnabled && prev.outputPluginItems === next.outputPluginItems && prev.outputPluginsGlobalConfig === next.outputPluginsGlobalConfig && prev.outputPluginRegistry === next.outputPluginRegistry && Boolean(prev.phoneCallbacks?.keyboardOpen) === Boolean(next.phoneCallbacks?.keyboardOpen) && prev.phoneCallbacks?.scrollBottomNonce === next.phoneCallbacks?.scrollBottomNonce);
+}, (prev, next) => prev.session === next.session && prev.agent === next.agent && prev.pane === next.pane && (prev.active !== false) === (next.active !== false) && prev.paneOpen === next.paneOpen && Boolean(prev.liveTerminalActive) === Boolean(next.liveTerminalActive) && prev.btwEnabled === next.btwEnabled && prev.btwTriggerPrefix === next.btwTriggerPrefix && prev.askUserQuestionXmlEnabled === next.askUserQuestionXmlEnabled && prev.outputPluginItems === next.outputPluginItems && prev.outputPluginsGlobalConfig === next.outputPluginsGlobalConfig && prev.outputPluginRegistry === next.outputPluginRegistry && Boolean(prev.phoneCallbacks?.keyboardOpen) === Boolean(next.phoneCallbacks?.keyboardOpen) && prev.phoneCallbacks?.scrollBottomNonce === next.phoneCallbacks?.scrollBottomNonce);

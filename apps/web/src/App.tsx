@@ -3104,7 +3104,7 @@ export default function App() {
                 if (session) {
                   return (
                     <SectionErrorBoundary key={tab.id} scope="pane-session" resetKey={`${tab.id}:${session.id}`} onClose={() => closeTab(tab.id)}>
-                      <SessionPane session={session} agent={findAgentForSession(session)} pane="secondary" onOpenSidebar={handleOpenSidebar} onOpenRawLog={openRawLog} btwEnabled={sideChatConfig.btwEnabled} btwTriggerPrefix={sideChatConfig.triggerPrefix} askUserQuestionXmlEnabled={askUserQuestionXmlEnabled} outputPluginItems={outputPluginsCatalog.plugins} outputPluginsGlobalConfig={outputPluginsCatalog.globalConfig} outputPluginRegistry={outputPluginsCatalog.registry} onSideChat={handleSessionSideChat}/>
+                      <SessionPane session={session} agent={findAgentForSession(session)} pane="secondary" active={paneOpen && tab.id === activeTabId} onOpenSidebar={handleOpenSidebar} onOpenRawLog={openRawLog} btwEnabled={sideChatConfig.btwEnabled} btwTriggerPrefix={sideChatConfig.triggerPrefix} askUserQuestionXmlEnabled={askUserQuestionXmlEnabled} outputPluginItems={outputPluginsCatalog.plugins} outputPluginsGlobalConfig={outputPluginsCatalog.globalConfig} outputPluginRegistry={outputPluginsCatalog.registry} onSideChat={handleSessionSideChat}/>
                     </SectionErrorBoundary>
                   );
                 }
