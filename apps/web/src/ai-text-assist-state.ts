@@ -159,6 +159,15 @@ export function getAiModeMeta(mode: LlmAssistMode, locale: Locale = getCurrentLo
         busyText: bi('正在撰写精炼文案…', 'Writing concise copy…', locale),
         allowEmptyRun: true
       };
+    case 'translate':
+      return {
+        title: bi('AI 翻译', 'AI Translate', locale),
+        emptyButtonLabel: bi('翻译', 'Translate', locale),
+        filledButtonLabel: bi('翻译', 'Translate', locale),
+        placeholder: bi('选择文本即可翻译…', 'Select text to translate…', locale),
+        busyText: bi('正在翻译…', 'Translating…', locale),
+        allowEmptyRun: false
+      };
   }
 }
 
@@ -172,6 +181,10 @@ export function getAiAssistPresets(mode: LlmAssistMode, hasText: boolean, locale
       : [
           { id: 'regex-gen', label: bi('根据示例生成', 'Generate from samples', locale), description: bi('结合上下文和示例消息自动生成安全正则', 'Generate a safe regex from context and sample messages', locale), mode: 'regex_generate', action: 'generate', resultLabel: bi('已根据示例生成', 'Generated', locale) }
         ];
+  }
+
+  if (mode === 'translate') {
+    return [];
   }
 
   if (mode === 'title_generate') {

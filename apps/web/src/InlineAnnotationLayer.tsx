@@ -367,6 +367,7 @@ export const InlineAnnotationLayer = memo(function InlineAnnotationLayer({
         || target.closest('[data-annotation-badge]')
         || target.closest('[data-testid="multi-quote-slot"]')
         || target.closest('[data-testid="selection-quote-popover"]')
+        || target.closest('[data-selection-translate-popover]')
         || target.closest('[data-block-quote-button]')
       ) {
         return;

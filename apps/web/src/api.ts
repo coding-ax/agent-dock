@@ -1553,8 +1553,13 @@ export type LlmEndpointState = {
   authTypes?: Array<{ value: LlmAuthType; label: string }>;
 };
 export type LlmRunResult = { format: LlmFormat; model: string; baseUrl: string; text: string; truncated?: boolean };
-export const llmAssistModes = ['prompt_write', 'prompt_optimize', 'message_polish', 'title_generate', 'regex_generate', 'description_polish'] as const;
+export const llmAssistModes = ['prompt_write', 'prompt_optimize', 'message_polish', 'title_generate', 'regex_generate', 'description_polish', 'translate'] as const;
 export type LlmAssistMode = (typeof llmAssistModes)[number];
+export const llmTranslateTargetLangs = ['auto', 'zh-CN', 'en-US'] as const;
+export type LlmTranslateTargetLang = (typeof llmTranslateTargetLangs)[number];
+export type ResolvedTranslateTargetLang = 'zh-CN' | 'en-US';
+export const llmTranslateSourceKinds = ['thinking', 'assistant', 'user', 'general'] as const;
+export type LlmTranslateSourceKind = (typeof llmTranslateSourceKinds)[number];
 export const llmAssistActions = ['write', 'optimize', 'concise', 'structure', 'generate'] as const;
 export type LlmAssistAction = (typeof llmAssistActions)[number];
 export type LlmAssistContext = {
@@ -1575,6 +1580,9 @@ export type LlmAssistContext = {
   cards?: string[];
   scheduleSummary?: string;
   maxChars?: number;
+  targetLang?: LlmTranslateTargetLang;
+  sourceKind?: LlmTranslateSourceKind;
+  uiLocale?: 'zh-CN' | 'en-US';
   extra?: string;
   [key: string]: unknown;
 };
@@ -1588,9 +1596,17 @@ export type LlmAssistInput = {
 };
 export type LlmAssistResult = LlmRunResult & {
   mode: LlmAssistMode;
+  targetLang?: ResolvedTranslateTargetLang;
   pattern?: string;
   flags?: string;
   explanation?: string;
+};
+export type LlmTranslateStreamInput = {
+  text: string;
+  targetLang?: LlmTranslateTargetLang;
+  sourceKind?: LlmTranslateSourceKind;
+  uiLocale?: 'zh-CN' | 'en-US';
+  timeoutMs?: number;
 };
 /** 从本机 Agent 配置探测到的候选端点；永远不含密钥。 */
 export type DetectedLlmEndpoint = {
@@ -2356,8 +2372,75 @@ export const api = {
   /** apiKey 留空表示沿用已存的那把——只改模型名时不必重新粘贴密钥。 */
   saveLlm: (body: { format: LlmFormat; baseUrl: string; model: string; apiKey?: string; auth?: LlmAuthType; systemPrompt?: string; maxTokens?: number; timeoutMs?: number }) => json<LlmEndpointState>('/api/llm', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   clearLlm: () => json<LlmEndpointState>('/api/llm', { method: 'DELETE' }),
-  /** 全站统一的结构化 AI 文本辅助接口（写/优化 Prompt、润色消息、自动标题、生成正则、优化描述）。 */
+  /** 全站统一的结构化 AI 文本辅助接口（写/优化 Prompt、润色消息、自动标题、生成正则、优化描述、翻译）。 */
   assistLlm: (body: LlmAssistInput, options: { signal?: AbortSignal } = {}) => json<LlmAssistResult>('/api/llm/assist', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), ...(options.signal ? { signal: options.signal } : {}) }, true),
+  /** 划词流式翻译接口（复用平台已配置 LLM 节点，返回 Abort 取消函数，不触发全局访问拒绝页）。 */
+  translateLlmStream: (
+    body: LlmTranslateStreamInput,
+    handlers: {
+      onMeta?: (meta: { targetLang: ResolvedTranslateTargetLang; model?: string }) => void;
+      onDelta: (text: string) => void;
+      onDone: (result: LlmAssistResult) => void;
+      onFailed: (error: { code: string; message: string }) => void;
+    }
+  ): (() => void) => {
+    const controller = new AbortController();
+    void (async () => {
+      try {
+        const response = await fetch('/api/llm/translate/stream', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(body),
+          signal: controller.signal
+        });
+        if (!response.ok || !response.body) {
+          const data = await response.json().catch(() => ({})) as { error?: { code?: string; message?: string } };
+          const fallbackCode = response.status === 403
+            ? 'FORBIDDEN'
+            : response.status === 503
+              ? 'LLM_NOT_CONFIGURED'
+              : response.status === 400
+                ? 'INVALID_ASSIST_INPUT'
+                : 'TRANSLATE_FAILED';
+          handlers.onFailed({
+            code: data.error?.code ?? fallbackCode,
+            message: data.error?.message ?? response.statusText
+          });
+          return;
+        }
+        let settled = false;
+        await readEventStream(response.body, (event, data) => {
+          if (controller.signal.aborted) return;
+          if (event === 'meta') {
+            const meta = data as { targetLang?: ResolvedTranslateTargetLang; model?: string };
+            if (meta.targetLang === 'zh-CN' || meta.targetLang === 'en-US') {
+              handlers.onMeta?.({ targetLang: meta.targetLang, model: meta.model });
+            }
+          } else if (event === 'delta') {
+            handlers.onDelta(String((data as { text?: string })?.text ?? ''));
+          } else if (event === 'done') {
+            settled = true;
+            handlers.onDone(data as LlmAssistResult);
+          } else if (event === 'failed') {
+            settled = true;
+            handlers.onFailed(data as { code: string; message: string });
+          }
+        });
+        if (!settled && !controller.signal.aborted) {
+          handlers.onFailed({ code: 'LLM_STREAM_INTERRUPTED', message: 'Translation stream ended unexpectedly' });
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) {
+          handlers.onFailed({
+            code: 'TRANSLATE_FAILED',
+            message: error instanceof Error ? error.message : String(error)
+          });
+        }
+      }
+    })();
+    return () => controller.abort();
+  },
   /** 平台功能的一次性补全；prompt 由功能自己构造。 */
   completeLlm: (prompt: string, timeoutMs?: number, options: { signal?: AbortSignal } = {}) => json<LlmRunResult>('/api/llm/complete', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ prompt, ...(timeoutMs ? { timeoutMs } : {}) }), ...(options.signal ? { signal: options.signal } : {}) }, true),
   detectLlm: () => json<{ candidates: DetectedLlmEndpoint[] }>('/api/llm/detect', undefined, true),

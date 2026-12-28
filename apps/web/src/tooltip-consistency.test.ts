@@ -77,6 +77,7 @@ const files = [
   'TraceShareCard.tsx',
   'ShareImageWidthControl.tsx',
   'SelectionQuotePopover.tsx',
+  'SelectionTranslatePopover.tsx',
   'SelectionImageExportDialog.tsx',
   'rich-markdown/RichBlocks.tsx',
   'rich-markdown/TableFullscreenModal.tsx',

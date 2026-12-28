@@ -4,7 +4,8 @@ import {
   computeSelectionPopoverPosition,
   formatQuoteBlock,
   normalizeQuotedText,
-  resolveAssistantSelection
+  resolveAssistantSelection,
+  resolveTimelineSelection
 } from './selection-quote';
 
 describe('selection quote formatting', () => {
@@ -123,5 +124,131 @@ describe('resolveAssistantSelection', () => {
 
     const outside = makeMockNode({ insideContainer: false, insideAssistant: true });
     expect(resolveAssistantSelection(makeSelection('other pane', outside.textNode), outside.container)).toBeNull();
+  });
+});
+
+describe('resolveTimelineSelection (ThinkingStep + assistant + user)', () => {
+  function makeRegionMock(options: {
+    region: 'assistant' | 'thinking' | 'user' | 'none' | 'input';
+    insideContainer?: boolean;
+    thinkingScrollRect?: { top: number; bottom: number; left: number; right: number; width: number; height: number };
+    containerRect?: { top: number; bottom: number; left: number; right: number; width: number; height: number };
+  }) {
+    const insideContainer = options.insideContainer ?? true;
+    const assistantEl = options.region === 'assistant' ? ({ __kind: 'assistant' } as unknown as Element) : null;
+    const thinkingEl = options.region === 'thinking' ? ({ __kind: 'thinking' } as unknown as Element) : null;
+    const thinkingScrollEl = options.region === 'thinking' && options.thinkingScrollRect
+      ? ({
+          __kind: 'thinking-scroll',
+          getBoundingClientRect: () => options.thinkingScrollRect!
+        } as unknown as Element)
+      : null;
+    const userEl = options.region === 'user' ? ({ __kind: 'user' } as unknown as Element) : null;
+    const inputEl = options.region === 'input' ? ({ __kind: 'input' } as unknown as Element) : null;
+
+    const parentEl = {
+      closest: (selector: string) => {
+        if (selector.includes('input') && inputEl) return inputEl;
+        if (selector === '[data-assistant-output]') return assistantEl;
+        if (selector === '[data-thinking-output]') return thinkingEl;
+        if (selector === '[data-thinking-scroll]') return thinkingScrollEl;
+        if (selector === '.ui-user-bubble') return userEl;
+        return null;
+      }
+    } as unknown as Element;
+    const textNode = { nodeType: 3, parentElement: parentEl } as unknown as Node;
+    const validNodes = new Set<unknown>([parentEl, assistantEl, thinkingEl, thinkingScrollEl, userEl, inputEl].filter(Boolean));
+    const container = {
+      contains: (node: Node | null) => insideContainer && Boolean(node && validNodes.has(node)),
+      getBoundingClientRect: () => options.containerRect ?? { top: 52, bottom: 700, left: 0, right: 900, width: 900, height: 648 }
+    } as unknown as HTMLElement;
+    return { textNode, container };
+  }
+
+  function makeSelection(text: string, node: Node, rect = { top: 200, bottom: 224, left: 120, right: 340, width: 220, height: 24 }, collapsed = false) {
+    return {
+      isCollapsed: collapsed,
+      rangeCount: 1,
+      toString: () => text,
+      getRangeAt: () => ({
+        startContainer: node,
+        endContainer: node,
+        getBoundingClientRect: () => rect
+      })
+    } as unknown as Selection;
+  }
+
+  it('resolves ThinkingStep selections and clips anchor rect to the inner max-h-80 scrollport', () => {
+    const { textNode, container } = makeRegionMock({
+      region: 'thinking',
+      thinkingScrollRect: { top: 180, bottom: 420, left: 80, right: 760, width: 680, height: 240 }
+    });
+    const result = resolveTimelineSelection(
+      makeSelection('  Let me inspect ThinkingStep first.  ', textNode, {
+        top: 140,
+        bottom: 240,
+        left: 110,
+        right: 460,
+        width: 350,
+        height: 100
+      }),
+      container
+    );
+    expect(result).toEqual({
+      text: 'Let me inspect ThinkingStep first.',
+      rect: { top: 180, bottom: 240, left: 110, right: 460, width: 350, height: 60 },
+      sourceKind: 'thinking',
+      canQuote: false,
+      canExportImage: false,
+      canTranslate: true
+    });
+  });
+
+  it('returns null when ThinkingStep selection is completely scrolled out of its inner scrollport', () => {
+    const { textNode, container } = makeRegionMock({
+      region: 'thinking',
+      thinkingScrollRect: { top: 240, bottom: 420, left: 80, right: 760, width: 680, height: 180 }
+    });
+    expect(
+      resolveTimelineSelection(
+        makeSelection('Scrolled above thinking box', textNode, {
+          top: 120,
+          bottom: 200,
+          left: 110,
+          right: 360,
+          width: 250,
+          height: 80
+        }),
+        container
+      )
+    ).toBeNull();
+  });
+
+  it('enables quote, translate, and image export for assistant output and translate-only for user bubbles', () => {
+    const assistant = makeRegionMock({ region: 'assistant' });
+    expect(resolveTimelineSelection(makeSelection('Assistant response', assistant.textNode), assistant.container)).toMatchObject({
+      text: 'Assistant response',
+      sourceKind: 'assistant',
+      canQuote: true,
+      canExportImage: true,
+      canTranslate: true
+    });
+
+    const user = makeRegionMock({ region: 'user' });
+    expect(resolveTimelineSelection(makeSelection('User message text', user.textNode), user.container)).toMatchObject({
+      text: 'User message text',
+      sourceKind: 'user',
+      canQuote: false,
+      canExportImage: false,
+      canTranslate: true
+    });
+  });
+
+  it('ignores selections inside inputs or unrelated timeline chrome', () => {
+    const input = makeRegionMock({ region: 'input' });
+    expect(resolveTimelineSelection(makeSelection('typed input', input.textNode), input.container)).toBeNull();
+
+    const none = makeRegionMock({ region: 'none' });
+    expect(resolveTimelineSelection(makeSelection('12:00 PM', none.textNode), none.container)).toBeNull();
   });
 });

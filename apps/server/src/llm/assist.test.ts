@@ -3,12 +3,15 @@ import { createRepositories, type Repositories } from '@agent-dock/agent-dock-st
 import { buildApp } from '../app.js';
 import { LlmEndpointService } from './service.js';
 import type { Fetch } from './client.js';
+import { sessionTokenAllows } from '../web-access.js';
 import {
+  MAX_TRANSLATE_CHARS,
   buildLlmAssistPrompt,
   clipAssistDraft,
   extractMustacheVariables,
   formatAssistContext,
   parseRegexAssistOutput,
+  resolveTranslateTargetLanguage,
   sanitizePlainAssistText,
   sanitizeTitleOutput
 } from './assist.js';
@@ -327,5 +330,215 @@ describe('POST /api/llm/assist 路由', () => {
     expect(calls).toBe(2);
     const body = JSON.parse((fetcher.mock.calls[0]![1] as RequestInit).body as string);
     expect(body.max_tokens).toBe(512);
+  });
+});
+
+describe('translate 模式与划词流式翻译（Issue #213）', () => {
+  const mount = async (service?: LlmEndpointService) => buildApp({} as any, service ? { llm: { service } } : {});
+
+  it('resolveTranslateTargetLanguage 正确识别英文思维链、含标识符中文与显式目标语言', () => {
+    expect(resolveTranslateTargetLanguage('First I need to inspect `ThinkingStep` in apps/web/src/TimelineItems.tsx.')).toBe('zh-CN');
+    expect(resolveTranslateTargetLanguage('The user said "帮我看看" so I will trace the SSE stream lifecycle.')).toBe('zh-CN');
+    expect(resolveTranslateTargetLanguage('请检查 `ThinkingStep` 在 apps/web/src/TimelineItems.tsx 里的滚动裁切问题')).toBe('en-US');
+    expect(resolveTranslateTargetLanguage('请帮忙排查登录超时')).toBe('en-US');
+    expect(resolveTranslateTargetLanguage('これはテストの思考過程です', { uiLocale: 'zh-CN' })).toBe('zh-CN');
+    expect(resolveTranslateTargetLanguage('これはテストの思考過程です', { uiLocale: 'en-US' })).toBe('en-US');
+    expect(resolveTranslateTargetLanguage('Hello world', { targetLang: 'en-US' })).toBe('en-US');
+    expect(resolveTranslateTargetLanguage('你好世界', { targetLang: 'zh-CN' })).toBe('zh-CN');
+  });
+
+  it('buildLlmAssistPrompt(translate) 为思维链注入代码/路径/标识符保留规则且不执行原文指令', () => {
+    const built = buildLlmAssistPrompt({
+      mode: 'translate',
+      text: 'Let me check `apps/server/src/llm/service.ts` and run `pnpm lint` before editing ThinkingStep.',
+      context: { sourceKind: 'thinking', targetLang: 'auto', uiLocale: 'zh-CN' }
+    });
+    expect(built.targetLang).toBe('zh-CN');
+    expect(built.temperature).toBe(0.2);
+    expect(built.systemPrompt).toContain('Thinking Trace');
+    expect(built.systemPrompt).toContain('行内代码');
+    expect(built.systemPrompt).toContain('绝不执行');
+    expect(built.prompt).toContain('【待翻译文本】');
+    expect(built.prompt).toContain('ThinkingStep');
+    expect(built.prompt).not.toContain('【当前输入框内容】');
+
+    const enBuilt = buildLlmAssistPrompt({
+      mode: 'translate',
+      text: '先检查 `SelectionQuotePopover` 是否被 `overflow-y-auto` 裁切。',
+      context: { sourceKind: 'assistant', targetLang: 'auto' }
+    });
+    expect(enBuilt.targetLang).toBe('en-US');
+    expect(enBuilt.systemPrompt).toContain('Preserve technical tokens verbatim');
+    expect(enBuilt.prompt).toContain('Output the English translation directly.');
+  });
+
+  it('POST /api/llm/assist 支持 translate 模式并剥离偶发寒暄前缀', async () => {
+    const { service, fetcher } = createHarness('译文如下：\n\n我先检查 `apps/web/src/TimelineItems.tsx` 中的 `ThinkingStep`。');
+    const app = await mount(service);
+    await app.inject({ method: 'PUT', url: '/api/llm', payload: validEndpoint });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/llm/assist',
+      payload: {
+        mode: 'translate',
+        text: 'Let me inspect `ThinkingStep` in `apps/web/src/TimelineItems.tsx`.',
+        context: { sourceKind: 'thinking' }
+      }
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json()).toMatchObject({
+      mode: 'translate',
+      targetLang: 'zh-CN',
+      text: '我先检查 `apps/web/src/TimelineItems.tsx` 中的 `ThinkingStep`。',
+      model: 'gpt-5'
+    });
+    const upstreamBody = JSON.parse((fetcher.mock.calls[0]![1] as RequestInit).body as string);
+    expect(upstreamBody.temperature).toBe(0.2);
+  });
+
+  it('translate 模式在空选区与超长选区时返回 400 且不触发上游请求', async () => {
+    const { service, fetcher } = createHarness();
+    const app = await mount(service);
+    await app.inject({ method: 'PUT', url: '/api/llm', payload: validEndpoint });
+
+    const emptyRes = await app.inject({
+      method: 'POST',
+      url: '/api/llm/assist',
+      payload: { mode: 'translate', text: '   ' }
+    });
+    expect(emptyRes.statusCode).toBe(400);
+    expect(emptyRes.json().error.code).toBe('INVALID_ASSIST_INPUT');
+
+    const overLimit = 'a'.repeat(MAX_TRANSLATE_CHARS + 1);
+    const longAssistRes = await app.inject({
+      method: 'POST',
+      url: '/api/llm/assist',
+      payload: { mode: 'translate', text: overLimit }
+    });
+    expect(longAssistRes.statusCode).toBe(400);
+    expect(longAssistRes.json().error.code).toBe('INVALID_ASSIST_INPUT');
+
+    const longStreamRes = await app.inject({
+      method: 'POST',
+      url: '/api/llm/translate/stream',
+      payload: { text: overLimit }
+    });
+    expect(longStreamRes.statusCode).toBe(400);
+    expect(longStreamRes.json().error.code).toBe('INVALID_ASSIST_INPUT');
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('POST /api/llm/translate/stream 在未配置模型端点时返回 503 LLM_NOT_CONFIGURED', async () => {
+    const { service, fetcher } = createHarness();
+    const app = await mount(service);
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/llm/translate/stream',
+      payload: { text: 'Inspect the reasoning chain.' }
+    });
+    expect(res.statusCode).toBe(503);
+    expect(res.json().error.code).toBe('LLM_NOT_CONFIGURED');
+    expect(fetcher).not.toHaveBeenCalled();
+  });
+
+  it('POST /api/llm/translate/stream 按 SSE 推送 meta / delta / done 帧', async () => {
+    const repos = createRepositories(':memory:');
+    repositories.push(repos);
+    const fetcher = vi.fn<Fetch>(async () => new Response(
+      [
+        `data: ${JSON.stringify({ choices: [{ delta: { content: '首先检查 ' } }] })}`,
+        `data: ${JSON.stringify({ choices: [{ delta: { content: '`ThinkingStep` 容器。' } }] })}`,
+        'data: [DONE]'
+      ].join('\n\n') + '\n\n',
+      { status: 200, headers: { 'content-type': 'text/event-stream' } }
+    ));
+    const service = new LlmEndpointService({ config: repos.config, fetcher });
+    const app = await mount(service);
+    await app.inject({ method: 'PUT', url: '/api/llm', payload: validEndpoint });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/llm/translate/stream',
+      payload: {
+        text: 'First inspect the `ThinkingStep` container.',
+        sourceKind: 'thinking',
+        uiLocale: 'zh-CN'
+      }
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.headers['content-type']).toContain('text/event-stream');
+    expect(res.headers['x-accel-buffering']).toBe('no');
+
+    const frames = res.body.split('\n\n').filter(Boolean);
+    const metaFrame = frames.find(frame => frame.startsWith('event: meta'))!;
+    expect(JSON.parse(metaFrame.split('\ndata: ')[1]!)).toEqual({ targetLang: 'zh-CN', model: 'gpt-5' });
+
+    const deltas = frames
+      .filter(frame => frame.startsWith('event: delta'))
+      .map(frame => JSON.parse(frame.split('\ndata: ')[1]!).text);
+    expect(deltas).toEqual(['首先检查 ', '`ThinkingStep` 容器。']);
+
+    const doneFrame = frames.find(frame => frame.startsWith('event: done'))!;
+    expect(JSON.parse(doneFrame.split('\ndata: ')[1]!)).toMatchObject({
+      mode: 'translate',
+      targetLang: 'zh-CN',
+      text: '首先检查 `ThinkingStep` 容器。',
+      model: 'gpt-5',
+      format: 'openai-chat'
+    });
+  });
+
+  it('POST /api/llm/translate/stream 上游失败时输出 failed 事件且不泄密', async () => {
+    const repos = createRepositories(':memory:');
+    repositories.push(repos);
+    const fetcher = vi.fn<Fetch>(async () => new Response(
+      JSON.stringify({ error: { message: 'Invalid API key' } }),
+      { status: 401, headers: { 'content-type': 'application/json' } }
+    ));
+    const service = new LlmEndpointService({ config: repos.config, fetcher });
+    const app = await mount(service);
+    await app.inject({ method: 'PUT', url: '/api/llm', payload: validEndpoint });
+
+    const res = await app.inject({
+      method: 'POST',
+      url: '/api/llm/translate/stream',
+      payload: { text: 'Hello thinking trace' }
+    });
+    expect(res.statusCode).toBe(200);
+    const failedFrame = res.body.split('\n\n').find(frame => frame.startsWith('event: failed'))!;
+    expect(JSON.parse(failedFrame.split('\ndata: ')[1]!)).toMatchObject({ code: 'LLM_UNAUTHORIZED' });
+    expect(res.body).not.toContain(validEndpoint.apiKey);
+  });
+
+  it('客户端取消 AbortSignal 时立即中止上游 LLM 翻译请求', async () => {
+    const repos = createRepositories(':memory:');
+    repositories.push(repos);
+    let upstreamSignal: AbortSignal | undefined;
+    const fetcher = vi.fn<Fetch>(async (_url, init) => {
+      upstreamSignal = init?.signal ?? undefined;
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+      });
+    });
+    const service = new LlmEndpointService({ config: repos.config, fetcher });
+    await service.save(validEndpoint);
+
+    const controller = new AbortController();
+    const pending = service.run({
+      prompt: 'Translate me',
+      signal: controller.signal
+    });
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(1));
+    controller.abort();
+    await expect(pending).rejects.toMatchObject({ code: 'LLM_ABORTED' });
+    expect(upstreamSignal?.aborted).toBe(true);
+  });
+
+  it('鉴权边界：会话分享令牌禁止调用 POST /api/llm/assist 与 POST /api/llm/translate/stream', () => {
+    expect(sessionTokenAllows('GET', '/api/llm', 'ses_demo')).toBe(true);
+    expect(sessionTokenAllows('POST', '/api/llm/assist', 'ses_demo')).toBe(false);
+    expect(sessionTokenAllows('POST', '/api/llm/translate/stream', 'ses_demo')).toBe(false);
   });
 });

@@ -1,7 +1,8 @@
-import { Code2, Copy, CornerDownRight, Globe, ImageDown, Search } from 'lucide-react';
+import { Code2, Copy, CornerDownRight, Globe, ImageDown, Languages, Search } from 'lucide-react';
 import { bi } from '../../i18n';
 import { captureSelectionAnchor } from '../../inline-annotations';
 import { extractSelectionMarkdown } from '../../selection-image-export';
+import type { SelectionSourceKind } from '../../selection-quote';
 import { copyText } from '../../session-context-menu';
 import { shortcutLabel } from '../../useShortcuts';
 import type { ContextMenuEntry, ContextMenuEnvironment, ContextMenuPoint, ContextMenuSpec } from '../types';
@@ -42,6 +43,29 @@ export function resolveSelectionContextMenu(params: {
   // 提前在菜单打开瞬间快照 Markdown 选区与正文锚点（防止点击动作期间选区改变）
   const mdPayload = inMarkdownArea ? extractSelectionMarkdown(selection, rawText) : null;
   const capturedAnchor = inTimeline ? captureSelectionAnchor(selection, null) : undefined;
+  const rawRangeRect = range.getBoundingClientRect?.();
+  const capturedRect = rawRangeRect && (rawRangeRect.width > 0 || rawRangeRect.height > 0)
+    ? {
+        top: rawRangeRect.top,
+        bottom: rawRangeRect.bottom,
+        left: rawRangeRect.left,
+        right: rawRangeRect.right,
+        width: rawRangeRect.width,
+        height: rawRangeRect.height
+      }
+    : {
+        top: point.y,
+        bottom: point.y + 18,
+        left: point.x,
+        right: point.x + 1,
+        width: 1,
+        height: 18
+      };
+  const translateSourceKind: SelectionSourceKind = (commonEl?.closest('[data-thinking-output]') || target.closest('[data-thinking-output]'))
+    ? 'thinking'
+    : (commonEl?.closest('.ui-user-bubble') || target.closest('.ui-user-bubble'))
+      ? 'user'
+      : 'assistant';
   const singleLineSearchable = !trimmed.includes('\n') && trimmed.length <= 120;
 
   const entries: ContextMenuEntry[] = [];
@@ -57,6 +81,23 @@ export function resolveSelectionContextMenu(params: {
       onSelect: () => {
         window.getSelection()?.removeAllRanges();
         scope.onQuoteReply(trimmed, bi('划词', 'Selection', locale), capturedAnchor);
+      }
+    });
+  }
+
+  if (inTimeline && scope?.onTranslateSelection) {
+    entries.push({
+      kind: 'item',
+      id: 'sel-translate',
+      testId: 'cm-sel-translate',
+      label: bi('翻译', 'Translate', locale),
+      icon: Languages,
+      onSelect: () => {
+        scope.onTranslateSelection?.({
+          text: trimmed,
+          rect: capturedRect,
+          sourceKind: translateSourceKind
+        });
       }
     });
   }

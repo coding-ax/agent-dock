@@ -1,6 +1,7 @@
 import type { ComponentType, ReactNode } from 'react';
 import type { Locale, SystemOpenersResponse } from '@agent-dock/agent-dock-shared';
 import type { QuoteAnchor } from '../multi-quote';
+import type { SelectionRect, SelectionSourceKind } from '../selection-quote';
 import type { SelectionExportPayload } from '../selection-image-export';
 import type { TraceDetailLevel, TraceImageScope } from '../trace-image-export-model';
 
@@ -98,6 +99,7 @@ export interface SessionContextMenuScope {
   onRefillInput(text: string): void;
   onSearchInSession(query: string): void;
   onExportSelectionImage(payload: SelectionExportPayload): void;
+  onTranslateSelection?(payload: { text: string; rect: SelectionRect; sourceKind: SelectionSourceKind }): void;
   onOpenShareImageStudio(options: {
     scope: TraceImageScope;
     anchorTurnId?: string;

@@ -15,7 +15,7 @@ import { openSseStream } from '../sse-stream.js';
 import { LlmClient, type LlmClientOptions, type Fetch } from './client.js';
 import { llmFormatOptions } from './adapters.js';
 import { detectLlmEndpoints, publicDetectedLlmEndpoint, type DetectedLlmEndpoint } from './detect.js';
-import { runLlmAssist } from './assist.js';
+import { prepareLlmTranslateStream, runLlmAssist, sanitizePlainAssistText } from './assist.js';
 import {
   llmEndpointInputSchema, normalizeBaseUrl,
   type LlmEndpoint, type LlmAuthType, type PublicLlmEndpoint, type StoredLlmEndpoint
@@ -179,7 +179,82 @@ export async function registerLlmRoutes(
   const detect = options?.detect ?? detectLlmEndpoints;
   app.get('/api/llm', async () => service.state());
   // 全站统一的结构化 AI 文本辅助入口：按 mode 注入严谨系统提示词与场景上下文，返回干净文本或校验过的正则。
-  app.post('/api/llm/assist', async request => runLlmAssist(service, request.body));
+  // 客户端提前断开时中止上游 LLM 请求，避免继续计费或空跑至超时。
+  app.post('/api/llm/assist', async (request, reply) => {
+    const upstreamAbort = new AbortController();
+    const onClose = () => {
+      if (!reply.raw.writableEnded) upstreamAbort.abort();
+    };
+    reply.raw.once('close', onClose);
+    try {
+      return await runLlmAssist(service, request.body, { signal: upstreamAbort.signal });
+    } finally {
+      reply.raw.off('close', onClose);
+    }
+  });
+  // 划词流式翻译入口：复用统一 translate 模式提示词与平台 LLM 端点，保持 master-only 鉴权边界。
+  // 参数非法（400）与未配置模型端点（503）在开启 SSE 前直接返回精准状态码；建连后流式推送 meta/delta/done/failed。
+  app.post('/api/llm/translate/stream', async (request, reply) => {
+    const prepared = await prepareLlmTranslateStream(service, request.body);
+    const stream = openSseStream({
+      request,
+      reply,
+      streams,
+      closeOnRequestClose: false,
+      headers: { 'Content-Type': 'text/event-stream; charset=utf-8' },
+      initialPayload: false,
+      heartbeatMs: 0
+    });
+    if (stream.isClosed()) return;
+
+    const upstreamAbort = new AbortController();
+    stream.onClose(() => upstreamAbort.abort());
+
+    const send = (event: string, data: unknown) => {
+      stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    send('meta', {
+      targetLang: prepared.built.targetLang,
+      model: prepared.endpoint.model
+    });
+
+    try {
+      const result = await service.run({
+        prompt: prepared.built.prompt,
+        systemPrompt: prepared.built.systemPrompt,
+        temperature: prepared.built.temperature,
+        ...(prepared.built.maxTokens !== undefined ? { maxTokens: prepared.built.maxTokens } : {}),
+        timeoutMs: prepared.timeoutMs,
+        signal: upstreamAbort.signal,
+        onDelta: delta => send('delta', { text: delta })
+      });
+      if (upstreamAbort.signal.aborted) return;
+      const text = sanitizePlainAssistText(result.text);
+      if (!text) {
+        send('failed', { code: 'LLM_EMPTY_REPLY', message: '模型返回了空译文，请稍后重试。' });
+        return;
+      }
+      send('done', {
+        mode: 'translate',
+        text,
+        targetLang: prepared.built.targetLang,
+        model: result.model,
+        format: result.format,
+        baseUrl: result.baseUrl,
+        ...(result.truncated ? { truncated: true } : {})
+      });
+    } catch (error) {
+      if (upstreamAbort.signal.aborted) return;
+      const runtimeError = error as { code?: string; message?: string };
+      send('failed', {
+        code: runtimeError?.code ?? 'LLM_ERROR',
+        message: runtimeError?.message ?? String(error)
+      });
+    } finally {
+      stream.end();
+    }
+  });
   // 平台功能（自动写描述等）的一次性补全入口。与 /test 的区别是不带试跑语义，
   // 但仍然只挂在管理面，不向会话 token 开放。
   app.post<{ Body: { prompt?: string; timeoutMs?: number } }>('/api/llm/complete', async request => {
