@@ -21,7 +21,7 @@ import { composerKeyAction, createCompositionGuard } from './composer-keyboard';
 import { getSuperagentModeOptions, getSuperagentShortStatus, getSuperagentTooltip, SuperagentPlaceholder } from './composer-superagent';
 import { useComposerEditorMode, useComposerSendShortcut, type ComposerEditorMode } from './composer-prefs';
 import { isMac } from './useShortcuts';
-import { composerSubmitValue, filterAgentModels, filterWorkspaceOptions, isExplicitWorkspacePath, referenceFromUpload, replaceSlashQuery, resolveTopLeftPopoverPlacement, resolveWorkspaceEnterTarget, shouldDismissComposerPanel, slashQuery, uploadSessionFile, workspaceLabel as displayWorkspaceLabel, type ComposerPopoverPlacement, type ComposerReference, type ContextStats, type ModelReadiness } from './composer-utils';
+import { composerSubmitValue, filterAgentModels, filterWorkspaceOptions, isExplicitWorkspacePath, isUploadAbortError, referenceFromUpload, replaceSlashQuery, resolveTopLeftPopoverPlacement, resolveWorkspaceEnterTarget, shouldDismissComposerPanel, slashQuery, uploadSessionFile, workspaceLabel as displayWorkspaceLabel, type ComposerPopoverPlacement, type ComposerReference, type ContextStats, type ModelReadiness, type PendingUpload } from './composer-utils';
 import { useApproxTokens } from './token-count';
 import { isPdfFilePath } from './paper-reading/paper-utils';
 import { useDockStore, type PaperQuotePayload } from './store';
@@ -527,7 +527,7 @@ export function resolveComposerReasoningState(input: {
   };
 }
 
-export function Composer({ sessionId, sshHost, state, value, references, quotedText, onClearQuote, aboveSlot, contextSlot, hasContext = false, paperQuote, onClearPaperQuote, sending, sendingMode, sendingLabel, mode, queuedTasks, cancellingTaskId, steeringTaskId, editingTaskId, skills, models, reasoningEfforts, currentModel, currentReasoningEffort, advertisedCommands, builtinCommands = [], modelReadiness, switchingModel, switchingReasoningEffort, pendingModel, pendingReasoningEffort, modelJustSwitched = false, reasoningJustSwitched = false, refreshingModels, editorRef: externalEditorRef, draft, embedded = false, showAgentSelector = false, alwaysShowPhoneChips = false, placeholder, sendLabel: sendLabelOverride, lockedTarget, agents, currentAgentId, onAgentChange, switchingAgent = false, pendingAgentId, agentJustSwitched = false, engine, onEngineChange, herderAvailable = true, engineCapabilities, engineTranscriptSource, orchestratorMode, onOrchestratorModeChange, switchingOrchestrator = false, allowCustomModel = false, onSaveExtraModel, savingExtraModel = false, workspace, onWorkspaceChange, workspaceSuggestion, workspaceOptions, homeDirectory, directoryPickerAvailable, pickingDirectory, onPickDirectory, onAttachFile, aiContext, systemPrompt, onSystemPromptChange, outputPlugins, outputPluginRegistry = defaultOutputPluginRegistry, outputPluginsScope, outputPluginsScopeName, larkBound = false, switchingOutputPluginId, outputPluginsJustSwitched = false, onSetOutputPlugin, onResetAllOutputPlugins, onOpenOutputPluginsCenter, askUserQuestionEnabled, askUserQuestionOverride, switchingAskUserQuestion = false, askUserQuestionJustSwitched = false, onToggleAskUserQuestion, phoneKeyboardOpen = false, voiceEnabled = false, voiceOpen = false, voiceSpeaking = false, onToggleVoice, initialPanel, onChange, onReferencesChange, onModeChange, onSubmit, onInterrupt, onCancelQueued, onSteerQueued, onEditQueued, onModelChange, onReasoningEffortChange, onRefreshModels }: {
+export function Composer({ sessionId, sshHost, state, value, references, quotedText, onClearQuote, aboveSlot, contextSlot, hasContext = false, paperQuote, onClearPaperQuote, sending, sendingMode, sendingLabel, mode, queuedTasks, cancellingTaskId, steeringTaskId, editingTaskId, skills, models, reasoningEfforts, currentModel, currentReasoningEffort, advertisedCommands, builtinCommands = [], modelReadiness, switchingModel, switchingReasoningEffort, pendingModel, pendingReasoningEffort, modelJustSwitched = false, reasoningJustSwitched = false, refreshingModels, editorRef: externalEditorRef, draft, embedded = false, showAgentSelector = false, alwaysShowPhoneChips = false, placeholder, sendLabel: sendLabelOverride, lockedTarget, agents, currentAgentId, onAgentChange, switchingAgent = false, pendingAgentId, agentJustSwitched = false, engine, onEngineChange, herderAvailable = true, engineCapabilities, engineTranscriptSource, orchestratorMode, onOrchestratorModeChange, switchingOrchestrator = false, allowCustomModel = false, onSaveExtraModel, savingExtraModel = false, workspace, onWorkspaceChange, workspaceSuggestion, workspaceOptions, homeDirectory, directoryPickerAvailable, pickingDirectory, onPickDirectory, onAttachFile, onUploadingChange, aiContext, systemPrompt, onSystemPromptChange, outputPlugins, outputPluginRegistry = defaultOutputPluginRegistry, outputPluginsScope, outputPluginsScopeName, larkBound = false, switchingOutputPluginId, outputPluginsJustSwitched = false, onSetOutputPlugin, onResetAllOutputPlugins, onOpenOutputPluginsCenter, askUserQuestionEnabled, askUserQuestionOverride, switchingAskUserQuestion = false, askUserQuestionJustSwitched = false, onToggleAskUserQuestion, phoneKeyboardOpen = false, voiceEnabled = false, voiceOpen = false, voiceSpeaking = false, onToggleVoice, initialPanel, onChange, onReferencesChange, onModeChange, onSubmit, onInterrupt, onCancelQueued, onSteerQueued, onEditQueued, onModelChange, onReasoningEffortChange, onRefreshModels }: {
   sessionId: string; sshHost?: string; state: string; value: string; references: ComposerReference[]; quotedText?: string; onClearQuote?(): void; /** 多段引用构造器 + @事项胶囊（结构化插槽）。 */ contextSlot?: ReactNode; /** 浮在输入框正上方的轻量入口（如决策收件箱胶囊），不占布局高度。 */ aboveSlot?: ReactNode; /** 结构化插槽里已有内容：允许正文为空直接发送。 */ hasContext?: boolean; paperQuote?: PaperQuotePayload; onClearPaperQuote?(): void; sending: boolean; sendingMode?: SendMode; /** 草稿态提交中的按钮文案（如「创建中…」「上传附件…」「发送中…」）。 */ sendingLabel?: string; mode: SendMode; queuedTasks: QueuedTask[]; cancellingTaskId?: string; steeringTaskId?: string; editingTaskId?: string;
   // 输入框由 CodeMirror 承载（Markdown 实时编辑）；光标位置由编辑器回报，用于 / 命令查询。
   skills: SkillReference[]; models: AgentModel[]; reasoningEfforts: AgentModel[]; currentModel?: string; currentReasoningEffort?: string; context?: ContextStats; sessionUsage?: SessionUsageDetail; liveTps?: LiveStreamTpsResult; advertisedCommands: Array<{ name: string; description: string }>; builtinCommands?: Array<{ name: string; description: string }>; modelReadiness: ModelReadiness; switchingModel: boolean; switchingReasoningEffort: boolean; pendingModel?: string; pendingReasoningEffort?: string; modelJustSwitched?: boolean; reasoningJustSwitched?: boolean; refreshingModels: boolean;
@@ -584,7 +584,9 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   pickingDirectory?: boolean;
   onPickDirectory?(): void;
   /** 草稿态没有 sessionId：文件先交给上层暂存，返回一枚引用 chip 展示。 */
-  onAttachFile?(file: File | Blob): Promise<ComposerReference | void>;
+  onAttachFile?(file: File | Blob, options?: { signal?: AbortSignal }): Promise<ComposerReference | void>;
+  /** 附件上传中状态变化通知，供父级同步拦截多段引用快捷提交等旁路。 */
+  onUploadingChange?(uploading: boolean): void;
   /** 供全站 AI 润色/帮写使用的会话或草稿上下文。 */
   aiContext?: LlmAssistContext | (() => LlmAssistContext);
   /** 草稿态可选的系统提示词，创建会话时一并传入。 */
@@ -633,7 +635,40 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   const paperReadingAllowed = usePaperReadingAllowed();
   const [modelQuery, setModelQuery] = useState('');
   const [uploadError, setUploadError] = useState<string>();
-  const [uploading, setUploading] = useState<string[]>([]);
+  const [uploading, setUploading] = useState<PendingUpload[]>([]);
+  const uploadSeqRef = useRef(0);
+  const activeUploadsRef = useRef<Map<string, AbortController>>(new Map());
+  const hasPendingUploads = uploading.length > 0;
+  const abortAllUploads = useCallback(() => {
+    const controllers = [...activeUploadsRef.current.values()];
+    activeUploadsRef.current.clear();
+    for (const controller of controllers) {
+      controller.abort();
+    }
+    setUploading(current => (current.length ? [] : current));
+  }, []);
+  const cancelUpload = useCallback((id: string) => {
+    const controller = activeUploadsRef.current.get(id);
+    if (controller) {
+      activeUploadsRef.current.delete(id);
+      controller.abort();
+    }
+    setUploading(current => (current.some(item => item.id === id) ? current.filter(item => item.id !== id) : current));
+  }, []);
+  useEffect(() => {
+    return () => {
+      abortAllUploads();
+      setUploadError(undefined);
+    };
+  }, [sessionId, abortAllUploads]);
+  const onUploadingChangeRef = useRef(onUploadingChange);
+  onUploadingChangeRef.current = onUploadingChange;
+  useEffect(() => {
+    onUploadingChangeRef.current?.(hasPendingUploads);
+  }, [hasPendingUploads]);
+  useEffect(() => () => {
+    onUploadingChangeRef.current?.(false);
+  }, []);
   const [modeOpen, setModeOpen] = useState(false);
   const [submitEpoch, setSubmitEpoch] = useState(0);
   const [aiUndo, setAiUndo] = useState<{
@@ -798,6 +833,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   const hasSendableContent = hasSendablePayload(hasComposerText);
   const canSubmitWith = (hasText: boolean) =>
     modelReadiness.kind !== 'blocked'
+    && !hasPendingUploads
     && hasSendablePayload(hasText)
     && !sending
     && (draft ? Boolean(currentAgentId) : !['starting', 'interrupting', 'stopped', 'failed'].includes(state));
@@ -919,7 +955,22 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
       onToggleAskUserQuestion();
     }
   };
-  const sendLabel = modelReadiness.kind === 'blocked' && !lockedTarget ? modelReadiness.reason : sendLabelOverride ?? (draft ? L("创建会话并发送", "Create & Send") : L("发送消息", "Send Message"));
+  const uploadingSendBlockedReason = L(
+    "附件上传中，完成后可发送",
+    "Uploading attachments — wait until finished to send"
+  );
+  const sendBlockedReason = modelReadiness.kind === 'blocked' && !lockedTarget
+    ? modelReadiness.reason
+    : hasPendingUploads
+      ? uploadingSendBlockedReason
+      : undefined;
+  const sendLabel = sendBlockedReason ?? sendLabelOverride ?? (draft ? L("创建会话并发送", "Create & Send") : L("发送消息", "Send Message"));
+  const sendTooltip = sendBlockedReason
+    ?? (sendShortcut === 'mod-enter'
+      ? L(`${sendLabel}（${modKeyLabel}+Enter 发送，Enter 换行）`, `${sendLabel} (${modKeyLabel}+Enter to send, Enter for newline)`)
+      : sendShortcut === 'button-only'
+        ? L(`${sendLabel}（仅点击发送，已禁用快捷键发送）`, `${sendLabel} (Click to send, keyboard shortcut disabled)`)
+        : L(`${sendLabel}（Enter 发送，Shift+Enter 换行）`, `${sendLabel} (Enter to send, Shift+Enter for newline)`));
   const query = slashQuery(beforeCaret, beforeCaret.length);
   const commands = useMemo(() => {
     // ACP command updates vary by Agent: Codex advertises /plan, Claude advertises /fast.
@@ -1040,27 +1091,75 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
 
   const uploadFile = async (file: File | Blob) => {
     if (draftSubmitting) return;
-    const name = 'name' in file ? file.name : L("（未命名文件）", "(Untitled file)");
-    setUploading(current => [...current, name]);
+    const id = `upload-${++uploadSeqRef.current}`;
+    const name = 'name' in file && file.name ? file.name : L("（未命名文件）", "(Untitled file)");
+    const controller = new AbortController();
+    activeUploadsRef.current.set(id, controller);
+    setUploading(current => [...current, { id, name, controller }]);
     try {
       // 草稿态没有可上传的 sessionId：交给上层暂存，先展示一枚引用 chip。
       if (onAttachFile) {
-        const reference = await onAttachFile(file);
+        const reference = await onAttachFile(file, { signal: controller.signal });
+        if (controller.signal.aborted || !activeUploadsRef.current.has(id)) return;
         if (reference) onReferencesChange(current => [...current, reference]);
         setUploadError(undefined);
         return;
       }
-      const result = await uploadSessionFile(sessionId, file);
+      const result = await uploadSessionFile(sessionId, file, { signal: controller.signal });
+      if (controller.signal.aborted || !activeUploadsRef.current.has(id)) return;
       // 用函数式更新：并行上传时避免读到过期的 references 互相覆盖。
       onReferencesChange(current => [...current, referenceFromUpload(result, file.type.startsWith('image/'))]);
       setUploadError(undefined);
     } catch (error) {
+      if (isUploadAbortError(error, controller.signal) || !activeUploadsRef.current.has(id)) return;
       console.error('File upload failed', error);
       setUploadError(L(`文件上传失败：${error instanceof Error ? error.message : String(error)}`, `Upload failed: ${error instanceof Error ? error.message : String(error)}`));
     } finally {
-      setUploading(current => current.filter(item => item !== name));
+      activeUploadsRef.current.delete(id);
+      setUploading(current => (current.some(item => item.id === id) ? current.filter(item => item.id !== id) : current));
     }
   };
+
+  const renderUploadingRows = (phoneLayout: boolean) => (
+    uploading.length > 0 ? (
+      <div
+        data-testid="composer-uploading-list"
+        role="status"
+        aria-live="polite"
+        className={phoneLayout ? 'flex flex-col gap-1 px-3 pt-1.5' : 'flex flex-col gap-1 px-2.5 pb-1.5 pt-0.5'}
+      >
+        {uploading.map(item => (
+          <div
+            key={item.id}
+            data-testid="composer-uploading-item"
+            data-upload-id={item.id}
+            className="ui-status-banner-in flex min-w-0 items-center justify-between gap-2 rounded-lg border border-dashed border-zinc-200 bg-zinc-50/80 px-2 py-1 text-caption text-zinc-600"
+          >
+            <div className="flex min-w-0 flex-1 items-center gap-1.5">
+              <RefreshCw size={13} strokeWidth={1.75} aria-hidden="true" className="shrink-0 animate-spin text-zinc-400"/>
+              <span className="min-w-0 truncate" title={item.name}>
+                {L(`正在上传 ${item.name}…`, `Uploading ${item.name}…`)}
+              </span>
+            </div>
+            <HoverTooltip content={L("取消上传", "Cancel upload")} side="top">
+              <button
+                type="button"
+                data-testid="composer-upload-cancel"
+                data-upload-id={item.id}
+                onClick={() => cancelUpload(item.id)}
+                aria-label={L(`取消上传 ${item.name}`, `Cancel upload ${item.name}`)}
+                className={phoneLayout
+                  ? 'ui-press grid h-7 w-7 shrink-0 place-items-center rounded-md text-zinc-400 transition-colors touch-manipulation active:bg-zinc-200 active:text-zinc-800'
+                  : 'ui-press grid h-5 w-5 shrink-0 place-items-center rounded-md text-zinc-400 transition-colors touch-manipulation hover:bg-zinc-200/70 hover:text-zinc-800 active:bg-zinc-200'}
+              >
+                <X size={13} strokeWidth={1.75}/>
+              </button>
+            </HoverTooltip>
+          </div>
+        ))}
+      </div>
+    ) : null
+  );
 
   // 编辑器内部的文件粘贴 / 拖放由 ComposerEditor 处理（它会 preventDefault，避免 CodeMirror 把文件当文本读入）。
   // 这里兜底处理落在卡片其他区域（内边距、底栏）的拖放。
@@ -2496,6 +2595,8 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
               </div>
             )}
 
+            {renderUploadingRows(true)}
+
             {/* Editor row */}
             <div className="min-w-0 px-2.5 pt-2">
               <ComposerEditor
@@ -2532,7 +2633,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                 aria-label={L('上传文件', 'Upload File')}
                 className="grid h-9 w-9 shrink-0 place-items-center rounded-xl text-zinc-500 active:bg-zinc-100 disabled:opacity-40"
               >
-                <Paperclip size={17} strokeWidth={1.75}/>
+                {hasPendingUploads ? <RefreshCw size={17} strokeWidth={1.75} className="animate-spin"/> : <Paperclip size={17} strokeWidth={1.75}/>}
               </button>
               <input
                 ref={imageInput}
@@ -2648,19 +2749,25 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                     <Square size={14} fill="currentColor"/>
                   </button>
                 ) : (
-                  <button
-                    type="button"
-                    data-testid="phone-composer-send-btn"
-                    disabled={!canSend}
-                    onClick={() => {
-                      setSubmitEpoch(epoch => epoch + 1);
-                      onSubmit(composerSubmitValue(editor.current?.getValue(), value));
-                    }}
-                    aria-label={sendLabel}
-                    className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-accent text-accent-fg active:scale-95 disabled:bg-zinc-200 disabled:text-zinc-400"
-                  >
-                    <ArrowUp size={16} strokeWidth={2}/>
-                  </button>
+                  <HoverTooltip content={sendTooltip} side="top">
+                    <span className="inline-flex shrink-0">
+                      <button
+                        type="button"
+                        data-testid="phone-composer-send-btn"
+                        data-blocked-reason={hasPendingUploads ? 'uploading' : undefined}
+                        disabled={!canSend}
+                        onClick={() => {
+                          if (!canSend) return;
+                          setSubmitEpoch(epoch => epoch + 1);
+                          onSubmit(composerSubmitValue(editor.current?.getValue(), value));
+                        }}
+                        aria-label={sendLabel}
+                        className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-accent text-accent-fg active:scale-95 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400"
+                      >
+                        <ArrowUp size={16} strokeWidth={2}/>
+                      </button>
+                    </span>
+                  </HoverTooltip>
                 )}
               </div>
             </div>
@@ -3001,7 +3108,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
           <button type="button" disabled={draftSubmitting} onClick={() => onReferencesChange(current => current.filter(item => item.id !== reference.id))} aria-label={L(`移除引用 ${reference.label}`, `Remove reference ${reference.label}`)} className="text-zinc-400 hover:text-zinc-800 disabled:cursor-not-allowed disabled:opacity-45"><X size={14} strokeWidth={1.75}/></button>
         </span>;
       })}</div>}
-      {uploading.length > 0 && <div className="flex items-center gap-1.5 px-2.5 pb-1 text-caption text-zinc-500"><RefreshCw size={14} strokeWidth={1.75} className="shrink-0 animate-spin text-zinc-400"/><span className="truncate">{L("正在上传", "Uploading")} {uploading.length > 1 ? L(`${uploading.length} 个文件`, `${uploading.length} file(s)`) : uploading[0]}…</span></div>}
+      {renderUploadingRows(false)}
       <div className={draftSubmitting ? 'pointer-events-none opacity-75 transition-opacity duration-150' : undefined}>
         <ComposerEditor ref={node => { editor.current = node; if (externalEditorRef) externalEditorRef.current = node; }} mode={editorMode} hasTopBar={showComposerHeader} enterInsertsNewline={sendShortcut !== 'enter'} value={value} ariaLabel={L("消息", "Message")} placeholder={paperQuote ? (sendShortcut === 'mod-enter' ? L(`输入你的问题，或直接按 ${modKeyLabel}+Enter 翻译并解释这段内容…`, `Ask a question, or press ${modKeyLabel}+Enter to translate & explain…`) : sendShortcut === 'button-only' ? L("输入你的问题，或直接点击发送按钮翻译并解释这段内容…", "Ask a question, or click Send to translate & explain…") : L("输入你的问题，或直接按 Enter 翻译并解释这段内容…", "Ask a question, or press Enter to translate & explain…")) : (placeholder ?? (superagentActive ? <SuperagentPlaceholder mode={effectiveOrchestratorMode} draft={Boolean(draft)}/> : L('给 Agent 发消息，输入 / 使用命令', 'Message Agent, type / for commands')))} onChange={next => { onChange(next); if (panel !== 'models' && panel !== 'reasoning' && panel !== 'agent' && panel !== 'engine' && panel !== 'superagent' && panel !== 'systemPrompt' && panel !== 'plugins' && panel !== 'tools') setPanel(undefined); }} onCaretChange={setBeforeCaret} onContentChange={setEditorHasContent} onKeydown={keyboard} compositionGuard={compositionGuard} onCompositionEnd={() => applyPendingEditorModeSwitch(true)} onFiles={files => { for (const file of files) void uploadFile(file); }}/>
       </div>
@@ -3009,7 +3116,9 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
         <AiUndoCapsule undoDepth={aiUndo.undoDepth} lastLabel={aiUndo.lastLabel} undoing={aiUndo.undoing} onUndo={aiUndo.undo} onDismiss={aiUndo.clearUndo}/>
       </div>}
       <div data-testid="composer-bottom-bar" data-wrap-selectors={!lockedTarget ? 'true' : undefined} className="mt-1 flex min-w-0 flex-nowrap items-center gap-1 px-1 pb-0.5 pt-1 sm:mt-0 sm:pt-0">
-        <button type="button" data-testid="composer-attach-trigger" disabled={draftSubmitting} onPointerDown={handleTriggerPointerDown} onClick={() => imageInput.current?.click()} className="ui-press grid h-8 w-8 shrink-0 place-items-center rounded-lg text-zinc-500 touch-manipulation hover:bg-zinc-100 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-45" aria-label={L("上传文件", "Upload File")} title={uploading.length ? L("文件上传中…", "Uploading files…") : L("上传文件", "Upload File")}>{uploading.length > 0 ? <RefreshCw size={16} strokeWidth={1.75} className="animate-spin"/> : <Paperclip size={16} strokeWidth={1.75}/>}</button>
+        <HoverTooltip content={hasPendingUploads ? L("附件上传中，可继续添加或取消", "Uploading attachments — add more or cancel") : L("上传文件", "Upload File")} side="top">
+          <button type="button" data-testid="composer-attach-trigger" disabled={draftSubmitting} onPointerDown={handleTriggerPointerDown} onClick={() => imageInput.current?.click()} className="ui-press grid h-8 w-8 shrink-0 place-items-center rounded-lg text-zinc-500 touch-manipulation hover:bg-zinc-100 hover:text-zinc-900 disabled:cursor-not-allowed disabled:opacity-45" aria-label={L("上传文件", "Upload File")}>{hasPendingUploads ? <RefreshCw size={16} strokeWidth={1.75} className="animate-spin"/> : <Paperclip size={16} strokeWidth={1.75}/>}</button>
+        </HoverTooltip>
         <input ref={imageInput} type="file" multiple className="hidden" onChange={event => { const files = event.target.files; if (files) { for (const file of files) void uploadFile(file); } event.target.value = ''; }}/>
         {lockedTarget ? (
           <div className="no-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">{lockedTarget}</div>
@@ -3220,7 +3329,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
               ? <button type="button" disabled aria-busy="true" data-testid="composer-submit-loading" aria-label={sendingLabel ?? L("正在创建会话并发送", "Creating session and sending")} className="inline-flex h-8 shrink-0 cursor-wait items-center gap-1.5 whitespace-nowrap rounded-full bg-accent px-3 text-body font-medium text-accent-fg opacity-90"><Spinner size={14} label={sendingLabel ?? L("创建中…", "Creating…")} className="opacity-95"/><span>{sendingLabel ?? L("创建中…", "Creating…")}</span></button>
               : showInterruptButton
                 ? <button type="button" onClick={onInterrupt} aria-label={sshHost ? L('主动取消远端任务（关闭本地 AgentDock 不会中断）', 'Cancel remote task (closing local AgentDock keeps it running)') : L("中断当前任务", "Stop current task")} title={sshHost ? L('主动取消远端任务（关闭/重启本地 AgentDock 不会中断）', 'Cancel remote task (closing/restarting local AgentDock keeps it running)') : L("中断当前任务", "Stop current task")} className="ui-press grid h-8 w-8 place-items-center rounded-full bg-accent text-accent-fg touch-manipulation hover:bg-accent/90 active:scale-95"><Square size={14} fill="currentColor"/></button>
-                : <span className="shrink-0" title={modelReadiness.kind === 'blocked' ? modelReadiness.reason : undefined}><button type="button" data-testid="composer-send-trigger" disabled={!canSend} onClick={() => { setSubmitEpoch(epoch => epoch + 1); onSubmit(composerSubmitValue(editor.current?.getValue(), value)); }} aria-label={sendLabel} aria-keyshortcuts={sendShortcut === 'enter' ? 'Enter' : sendShortcut === 'mod-enter' ? (mac ? 'Meta+Enter' : 'Control+Enter') : undefined} title={sendShortcut === 'mod-enter' ? L(`${sendLabel}（${modKeyLabel}+Enter 发送，Enter 换行）`, `${sendLabel} (${modKeyLabel}+Enter to send, Enter for newline)`) : sendShortcut === 'button-only' ? L(`${sendLabel}（仅点击发送，已禁用快捷键发送）`, `${sendLabel} (Click to send, keyboard shortcut disabled)`) : L(`${sendLabel}（Enter 发送，Shift+Enter 换行）`, `${sendLabel} (Enter to send, Shift+Enter for newline)`)} className="ui-press grid h-8 w-8 place-items-center rounded-full bg-accent text-accent-fg touch-manipulation hover:bg-accent/90 active:scale-95 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400 disabled:opacity-100"><ArrowUp size={16} strokeWidth={2}/></button></span>}
+                : <HoverTooltip content={sendTooltip} side="top"><span className="inline-flex shrink-0"><button type="button" data-testid="composer-send-trigger" data-blocked-reason={hasPendingUploads ? 'uploading' : undefined} disabled={!canSend} onClick={() => { if (!canSend) return; setSubmitEpoch(epoch => epoch + 1); onSubmit(composerSubmitValue(editor.current?.getValue(), value)); }} aria-label={sendLabel} aria-keyshortcuts={sendShortcut === 'enter' ? 'Enter' : sendShortcut === 'mod-enter' ? (mac ? 'Meta+Enter' : 'Control+Enter') : undefined} className="ui-press grid h-8 w-8 place-items-center rounded-full bg-accent text-accent-fg touch-manipulation hover:bg-accent/90 active:scale-95 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400 disabled:opacity-100"><ArrowUp size={16} strokeWidth={2}/></button></span></HoverTooltip>}
         </div>
       </div>
     </div></div></div>;

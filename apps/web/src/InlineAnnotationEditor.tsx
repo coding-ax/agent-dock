@@ -30,13 +30,15 @@ import type { WorkstreamView } from '@agent-dock/agent-dock-shared';
 import { api, type SkillReference } from './api';
 import { createCompositionGuard } from './composer-keyboard';
 import {
+  isUploadAbortError,
   mentionQuery,
   referenceFromUpload,
   replaceMentionQuery,
   replaceSlashQuery,
   slashQuery,
   uploadSessionFile,
-  type ComposerReference
+  type ComposerReference,
+  type PendingUpload
 } from './composer-utils';
 import { registerFilePasteHandler } from './context-menu/dom-registries';
 import { mentionFromWorkstream } from './copilot-hub/workstream-model';
@@ -129,8 +131,33 @@ export function InlineAnnotationEditor({
   const [manualPicker, setManualPicker] = useState<PickerMode>(null);
   const [browseDir, setBrowseDir] = useState('');
   const [activeOptionIdx, setActiveOptionIdx] = useState(0);
-  const [uploading, setUploading] = useState<string[]>([]);
+  const [uploading, setUploading] = useState<PendingUpload[]>([]);
+  const uploadSeqRef = useRef(0);
+  const activeUploadsRef = useRef<Map<string, AbortController>>(new Map());
+  const hasPendingUploads = uploading.length > 0;
   const [uploadError, setUploadError] = useState<string>();
+  const abortAllUploads = useCallback(() => {
+    const controllers = [...activeUploadsRef.current.values()];
+    activeUploadsRef.current.clear();
+    for (const controller of controllers) {
+      controller.abort();
+    }
+    setUploading(current => (current.length ? [] : current));
+  }, []);
+  const cancelUpload = useCallback((id: string) => {
+    const controller = activeUploadsRef.current.get(id);
+    if (controller) {
+      activeUploadsRef.current.delete(id);
+      controller.abort();
+    }
+    setUploading(current => (current.some(item => item.id === id) ? current.filter(item => item.id !== id) : current));
+  }, []);
+  useEffect(() => {
+    return () => {
+      abortAllUploads();
+      setUploadError(undefined);
+    };
+  }, [sessionId, abortAllUploads]);
   const [excerptExpanded, setExcerptExpanded] = useState(false);
   const [popoverCoords, setPopoverCoords] = useState<{ left: number; top: number; width: number; maxHeight: number; placement: 'up' | 'down' } | null>(null);
 
@@ -158,26 +185,36 @@ export function InlineAnnotationEditor({
     el.style.height = `${Math.max(isSheet ? 48 : 34, heightPx)}px`;
   }, [draft.reply, isSheet]);
 
-  const uploadFiles = useCallback(async (files: File[]) => {
-    for (const file of files) {
-      const name = file.name || L('（未命名文件）', '(Untitled file)');
-      setUploading(current => [...current, name]);
-      try {
-        const result = await uploadSessionFile(sessionId, file);
-        onAddReference(referenceFromUpload(result, file.type.startsWith('image/')));
-        setUploadError(undefined);
-      } catch (error) {
-        setUploadError(
-          L(
-            `上传失败：${error instanceof Error ? error.message : String(error)}`,
-            `Upload failed: ${error instanceof Error ? error.message : String(error)}`
-          )
-        );
-      } finally {
-        setUploading(current => current.filter(item => item !== name));
-      }
+  const uploadSingleFile = useCallback(async (file: File) => {
+    const id = `annotation-upload-${++uploadSeqRef.current}`;
+    const name = file.name || L('（未命名文件）', '(Untitled file)');
+    const controller = new AbortController();
+    activeUploadsRef.current.set(id, controller);
+    setUploading(current => [...current, { id, name, controller }]);
+    try {
+      const result = await uploadSessionFile(sessionId, file, { signal: controller.signal });
+      if (controller.signal.aborted || !activeUploadsRef.current.has(id)) return;
+      onAddReference(referenceFromUpload(result, file.type.startsWith('image/')));
+      setUploadError(undefined);
+    } catch (error) {
+      if (isUploadAbortError(error, controller.signal) || !activeUploadsRef.current.has(id)) return;
+      setUploadError(
+        L(
+          `上传失败：${error instanceof Error ? error.message : String(error)}`,
+          `Upload failed: ${error instanceof Error ? error.message : String(error)}`
+        )
+      );
+    } finally {
+      activeUploadsRef.current.delete(id);
+      setUploading(current => (current.some(item => item.id === id) ? current.filter(item => item.id !== id) : current));
     }
   }, [L, onAddReference, sessionId]);
+
+  const uploadFiles = useCallback((files: File[]) => {
+    for (const file of files) {
+      void uploadSingleFile(file);
+    }
+  }, [uploadSingleFile]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -454,6 +491,7 @@ export function InlineAnnotationEditor({
 
     if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
       event.preventDefault();
+      if (hasPendingUploads) return;
       onDone();
       onSubmitAll?.();
       return;
@@ -461,6 +499,7 @@ export function InlineAnnotationEditor({
 
     if (!isSheet && event.key === 'Enter' && !event.shiftKey && !event.altKey) {
       event.preventDefault();
+      if (hasPendingUploads) return;
       onDone();
     }
   };
@@ -771,11 +810,41 @@ export function InlineAnnotationEditor({
       )}
 
       {uploading.length > 0 && (
-        <div className={`flex items-center gap-1.5 text-[11.5px] text-zinc-500 ${isSheet ? '' : 'px-3 pt-1.5'}`}>
-          <RefreshCw size={11} className="shrink-0 animate-spin text-zinc-400"/>
-          <span className="truncate">
-            {L('正在上传', 'Uploading')} {uploading.length > 1 ? L(`${uploading.length} 个文件`, `${uploading.length} files`) : uploading[0]}…
-          </span>
+        <div
+          data-testid="inline-annotation-uploading-list"
+          role="status"
+          aria-live="polite"
+          className={`flex flex-col gap-1 ${isSheet ? '' : 'px-3 pt-1.5'}`}
+        >
+          {uploading.map(item => (
+            <div
+              key={item.id}
+              data-testid="inline-annotation-uploading-item"
+              data-upload-id={item.id}
+              className="flex min-w-0 items-center justify-between gap-2 rounded-lg border border-dashed border-zinc-200 bg-zinc-50/80 px-2 py-1 text-caption text-zinc-600"
+            >
+              <div className="flex min-w-0 flex-1 items-center gap-1.5">
+                <RefreshCw size={11} aria-hidden="true" className="shrink-0 animate-spin text-zinc-400"/>
+                <span className="min-w-0 truncate" title={item.name}>
+                  {L(`正在上传 ${item.name}…`, `Uploading ${item.name}…`)}
+                </span>
+              </div>
+              <HoverTooltip content={L('取消上传', 'Cancel upload')} side="top">
+                <button
+                  type="button"
+                  data-testid="inline-annotation-upload-cancel"
+                  data-upload-id={item.id}
+                  onClick={() => cancelUpload(item.id)}
+                  aria-label={L(`取消上传 ${item.name}`, `Cancel upload ${item.name}`)}
+                  className={isSheet
+                    ? 'ui-press grid h-7 w-7 shrink-0 place-items-center rounded-md text-zinc-400 transition-colors active:bg-zinc-200 active:text-zinc-800'
+                    : 'ui-press grid h-5 w-5 shrink-0 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-200/70 hover:text-zinc-800'}
+                >
+                  <X size={11}/>
+                </button>
+              </HoverTooltip>
+            </div>
+          ))}
         </div>
       )}
 
@@ -904,18 +973,26 @@ export function InlineAnnotationEditor({
           </button>
         )}
 
-        <HoverTooltip content={L('收起为正文序号角标（与底部输入框实时同步）', 'Collapse into numbered badge (live-synced with composer)')} side="top">
-          <button
-            type="button"
-            data-testid="inline-annotation-done"
-            onClick={onDone}
-            className={`ui-press inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-accent font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.12)] transition-opacity hover:opacity-90 ${
-              isSheet ? 'h-10 rounded-xl px-4 text-[13.5px]' : 'h-7 px-2.5 text-[12px]'
-            }`}
-          >
-            <Check size={isSheet ? 15 : 12.5} strokeWidth={2.5}/>
-            <span>{L('完成', 'Done')}</span>
-          </button>
+        <HoverTooltip
+          content={hasPendingUploads
+            ? L('附件上传中，完成后可收起', 'Uploading attachments — wait until finished')
+            : L('收起为正文序号角标（与底部输入框实时同步）', 'Collapse into numbered badge (live-synced with composer)')}
+          side="top"
+        >
+          <span className="inline-flex shrink-0">
+            <button
+              type="button"
+              data-testid="inline-annotation-done"
+              disabled={hasPendingUploads}
+              onClick={() => { if (!hasPendingUploads) onDone(); }}
+              className={`ui-press inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-accent font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.12)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none ${
+                isSheet ? 'h-10 rounded-xl px-4 text-[13.5px]' : 'h-7 px-2.5 text-[12px]'
+              }`}
+            >
+              <Check size={isSheet ? 15 : 12.5} strokeWidth={2.5}/>
+              <span>{L('完成', 'Done')}</span>
+            </button>
+          </span>
         </HoverTooltip>
       </div>
 
