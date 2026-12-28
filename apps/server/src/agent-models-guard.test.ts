@@ -123,6 +123,7 @@ describe('agent-models probe pressure guard (#26)', () => {
     expect(probeAcp).toHaveBeenCalledTimes(2);
     expect(fail1.models).toEqual([{ id: 'good-model', name: 'Good Model' }]);
     expect(fail1.warning).toBeTruthy();
+    expect(fail1.warningDetail).toContain('timed out after 30000ms');
 
     // 3. Within 90s negative TTL (e.g. +30s, previously would have expired at 15s!), cache hit without spawning
     clock += 30_000;
@@ -142,6 +143,7 @@ describe('agent-models probe pressure guard (#26)', () => {
     expect(probeAcp).toHaveBeenCalledTimes(3);
     expect(duringBreaker.models).toEqual([{ id: 'good-model', name: 'Good Model' }]);
     expect(duringBreaker.warning).toContain('连续超时');
+    expect(duringBreaker.warningDetail).toContain('timed out after 30000ms');
 
     // 6. Advance past 120s breaker cooldown + negative cache -> recovers when probe succeeds again
     clock += ACP_MODEL_BREAKER_COOLDOWN_MS + ACP_MODEL_NEGATIVE_CACHE_TTL_MS;
@@ -149,6 +151,7 @@ describe('agent-models probe pressure guard (#26)', () => {
     const recovered = await discoverAgentModels(agent, undefined, false, 'acpx', { probeAcp, probeCli, now });
     expect(probeAcp).toHaveBeenCalledTimes(4);
     expect(recovered.warning).toBeUndefined();
+    expect(recovered.warningDetail).toBeUndefined();
     expect(recovered.models).toEqual([{ id: 'good-model', name: 'Good Model' }]);
   });
 });

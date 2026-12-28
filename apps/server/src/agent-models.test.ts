@@ -11,6 +11,7 @@ import {
   agentModelProbeWarning,
   AgentModelProbeTimeoutError,
   discoverAgentModels,
+  extractAgentModelProbeErrorDetail,
   extractOmpConfigDefaults,
   getCachedAgentModels,
   getVerifiedCachedAgentModelIds,
@@ -22,6 +23,7 @@ import {
   probeModelsThroughAcpRuntime,
   resetAgentModelsProbeStateForTests,
   resolveCursorCliInvocations,
+  sanitizeAgentModelProbeErrorDetail,
   seedAgentModelsCache
 } from './agent-models.js';
 
@@ -1177,5 +1179,106 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
         name: 'provider-a/custom-model'
       }
     ]);
+  });
+});
+
+describe('ACP model probe underlying error summary extraction & redaction (Issue #207)', () => {
+  it('extracts concrete JSON-RPC data/stderr errors, strips ANSI/backtraces, and drops generic wrappers', () => {
+    const jsonRpcErr = {
+      code: -32603,
+      message: 'Internal error',
+      data: "\x1b[31mfailed to parse model_catalog_json at ~/.codex/models.json: missing field `description` at line 12 column 5\x1b[0m\nnote: run with `RUST_BACKTRACE=1` for a backtrace\n    at Object.parse (/app/index.js:10:2)"
+    };
+    expect(agentModelProbeWarning(jsonRpcErr)).toBe('Agent 配置加载失败，请检查配置格式与 CLI 版本是否兼容后重新读取。');
+    expect(extractAgentModelProbeErrorDetail(jsonRpcErr)).toBe(
+      'failed to parse model_catalog_json at ~/.codex/models.json: missing field `description` at line 12 column 5'
+    );
+
+    const startupErr = Object.assign(
+      new Error("ACP agent exited before initialize completed (exit=1, signal=null): Error: failed to parse model_catalog_json: missing field 'description'"),
+      { stderrSummary: "Error: failed to parse model_catalog_json: missing field 'description'" }
+    );
+    expect(extractAgentModelProbeErrorDetail(startupErr)).toBe(
+      "Error: failed to parse model_catalog_json: missing field 'description'"
+    );
+  });
+
+  it('redacts tokens, API keys, JWTs, URL credentials, and agent.env secrets while preserving schema errors and length bounds', () => {
+    const raw = [
+      'failed to parse model_catalog_json: missing field `description`',
+      'Authorization: Bearer super_secret_bearer_token_123456',
+      'x-api-key: sk-proj-secretValue9876543210',
+      'https://alice:topsecretpw@proxy.example.com/v1?api_key=query_secret_999&model=gpt-5',
+      'env leaked value: my_custom_env_secret_value_xyz'
+    ].join('\n');
+
+    const sanitized = sanitizeAgentModelProbeErrorDetail(raw, {
+      OPENAI_API_KEY: 'my_custom_env_secret_value_xyz',
+      SAFE_FLAG: 'enabled'
+    });
+    expect(sanitized).toBeTruthy();
+    expect(sanitized).toContain('failed to parse model_catalog_json: missing field `description`');
+    expect(sanitized).not.toContain('super_secret_bearer_token_123456');
+    expect(sanitized).not.toContain('sk-proj-secretValue9876543210');
+    expect(sanitized).not.toContain('topsecretpw');
+    expect(sanitized).not.toContain('query_secret_999');
+    expect(sanitized).not.toContain('my_custom_env_secret_value_xyz');
+
+    const veryLong = `Error: ${'x'.repeat(500)}`;
+    const truncated = sanitizeAgentModelProbeErrorDetail(veryLong);
+    expect(truncated).toBeTruthy();
+    expect(truncated!.length).toBeLessThanOrEqual(320);
+    expect(truncated!.endsWith('…')).toBe(true);
+  });
+
+  it('surfaces warningDetail end-to-end when an ACP child fails session/new with a JSON-RPC schema error', async () => {
+    resetAgentModelsProbeStateForTests();
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-probe-detail-'));
+    const fixture = join(cwd, 'codex-broken-catalog.mjs');
+    await writeFile(fixture, `import readline from 'node:readline';
+const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  if (method === 'initialize') {
+    return send({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, agentCapabilities: {}, authMethods: [] } });
+  }
+  if (method === 'session/new') {
+    return send({
+      jsonrpc: '2.0',
+      id,
+      error: {
+        code: -32603,
+        message: 'Internal error',
+        data: "failed to parse model_catalog_json: missing field 'description' (Authorization: Bearer sk-live-secret-token-99999)"
+      }
+    });
+  }
+});`, 'utf8');
+
+    const agent = {
+      id: 'codex-broken-catalog',
+      name: 'Codex Broken',
+      command: process.execPath,
+      args: [fixture],
+      protocol: 'acp' as const,
+      cwd,
+      env: {},
+      permissionMode: 'deny-all' as const,
+      timeout: 10,
+      capabilities: { pause: false, resume: true },
+      builtin: false
+    };
+
+    try {
+      const result = await discoverAgentModels(agent, undefined, true, 'acpx');
+      expect(result.source).toBe('agent');
+      expect(result.models).toEqual([]);
+      expect(result.warning).toBe('Agent 配置加载失败，请检查配置格式与 CLI 版本是否兼容后重新读取。');
+      expect(result.warningDetail).toContain("failed to parse model_catalog_json: missing field 'description'");
+      expect(result.warningDetail).not.toContain('sk-live-secret-token-99999');
+    } finally {
+      resetAgentModelsProbeStateForTests();
+      await rm(cwd, { recursive: true, force: true });
+    }
   });
 });

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { agentModelsQueryKey, clearCachedAgentModels, normalizeProbedAgentModelsDefault, readCachedAgentModels, readInitialAgentModels, readInitialAgentModelsEntry, readMemoryAgentModels, writeCachedAgentModels, reconcileAgentModels } from './model-cache';
+import { agentModelsQueryKey, clearCachedAgentModels, extractClientModelProbeError, normalizeProbedAgentModelsDefault, readCachedAgentModels, readInitialAgentModels, readInitialAgentModelsEntry, readMemoryAgentModels, writeCachedAgentModels, reconcileAgentModels } from './model-cache';
 
 const memoryStorage = () => {
   const values = new Map<string, string>();
@@ -184,5 +184,22 @@ describe('model discovery fallback', () => {
   it('uses CLI model choices when no successful ACP cache exists', () => {
     const fallback = { models: [{ id: 'cli-model', name: 'CLI model' }], reasoningEfforts: [], source: 'cli' as const };
     expect(reconcileAgentModels(fallback)).toBe(fallback);
+  });
+  it('preserves warningDetail when reconciling degraded probe responses with cached ACP models (Issue #207)', () => {
+    const degraded = {
+      models: [],
+      reasoningEfforts: [],
+      source: 'agent' as const,
+      warning: 'Agent 配置加载失败，请检查配置格式与 CLI 版本是否兼容后重新读取。',
+      warningDetail: "failed to parse model_catalog_json: missing field 'description'"
+    };
+    const reconciled = reconcileAgentModels(degraded, result);
+    expect(reconciled).toMatchObject({
+      ...result,
+      warning: expect.stringContaining('上次成功'),
+      warningDetail: "failed to parse model_catalog_json: missing field 'description'"
+    });
+    expect(extractClientModelProbeError(new Error('  HTTP 502   Bad Gateway  '))).toBe('HTTP 502 Bad Gateway');
+    expect(extractClientModelProbeError(new Error('x'.repeat(350)))?.length).toBeLessThanOrEqual(280);
   });
 });

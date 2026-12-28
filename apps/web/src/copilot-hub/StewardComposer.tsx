@@ -6,6 +6,7 @@ import { Composer } from '../Composer';
 import type { ComposerEditorHandle } from '../ComposerEditor';
 import { type ComposerReference, type ModelReadiness } from '../composer-utils';
 import { useBi } from '../i18n';
+import { extractClientModelProbeError } from '../model-cache';
 import { useActiveShellMode } from '../mobile/shell-mode';
 import type { WorkstreamsController } from './useWorkstreams';
 
@@ -169,6 +170,20 @@ export function StewardComposer({
 
   const models = modelsQuery.data?.models ?? [];
   const reasoningEfforts = modelsQuery.data?.reasoningEfforts ?? [];
+  const modelWarning = modelsQuery.data?.warning ?? (
+    modelsQuery.isError
+      ? L('Agent 配置请求失败，暂时未能读取最新模型列表。', 'Failed to fetch Agent models from server.')
+      : refreshModels.isError
+        ? L('模型列表刷新失败，请检查服务或 Agent 配置后重试。', 'Failed to refresh Agent models.')
+        : undefined
+  );
+  const modelWarningDetail = modelsQuery.data?.warningDetail ?? (
+    modelsQuery.isError
+      ? extractClientModelProbeError(modelsQuery.error)
+      : refreshModels.isError
+        ? extractClientModelProbeError(refreshModels.error)
+        : undefined
+  );
   const { currentModel, currentReasoningEffort } = useMemo(
     () => resolveStewardCascadeSelection({
       steward,
@@ -362,6 +377,8 @@ export function StewardComposer({
         reasoningEfforts={reasoningEfforts}
         currentModel={currentModel}
         currentReasoningEffort={currentReasoningEffort}
+        modelWarning={modelWarning}
+        modelWarningDetail={modelWarningDetail}
         advertisedCommands={EMPTY_COMMANDS}
         modelReadiness={modelReadiness}
         switchingModel={Boolean(pendingModel)}

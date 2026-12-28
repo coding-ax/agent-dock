@@ -38,8 +38,16 @@ const validResult = (value: unknown): value is AgentModelsResult => {
     && (result.defaultModel === undefined || typeof result.defaultModel === 'string')
     && (result.defaultReasoningEffort === undefined || typeof result.defaultReasoningEffort === 'string')
     && (result.warning === undefined || typeof result.warning === 'string')
+    && (result.warningDetail === undefined || typeof result.warningDetail === 'string')
     && (result.source === undefined || result.source === 'acp' || result.source === 'cli' || result.source === 'agent');
 };
+
+export function extractClientModelProbeError(error: unknown): string | undefined {
+  const raw = error instanceof Error ? error.message : typeof error === 'string' ? error : '';
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > 280 ? `${cleaned.slice(0, 279).trimEnd()}…` : cleaned;
+}
 
 export const agentModelsQueryKey = (agentId?: string, model?: string, sshHost?: string, engine?: ExecutionEngineId, nodeId?: string) => {
   const hostScope = isRemoteNodeId(nodeId) ? `node:${nodeId}` : (sshHost ?? 'local');
@@ -221,10 +229,15 @@ export function clearCachedAgentModels(agentId: string, storage: ModelCacheStora
   } catch { /* ignore storage cleanup errors */ }
 }
 
-/** 降级信息不能覆盖上次成功的 ACP 能力；缓存内容也必须明确标记。 */
+/** 降级信息不能覆盖上次成功的 ACP 能力；缓存内容也必须明确标记并保留最新底层错误摘要。 */
 export function reconcileAgentModels(result: AgentModelsResult, cached?: AgentModelsResult): AgentModelsResult {
   if (cached?.source === 'acp' && !cached.warning && (result.source !== 'acp' || result.warning)) {
-    return { ...cached, warning: bi(`${result.warning ?? '本次未能读取完整 Agent 配置。'} 正在显示上次成功读取的选项。`, `${result.warning ?? 'Could not load full Agent configuration.'} Showing last cached options.`) };
+    const { warning: _staleWarning, warningDetail: _staleDetail, ...cleanCached } = cached;
+    return {
+      ...cleanCached,
+      warning: bi(`${result.warning ?? '本次未能读取完整 Agent 配置。'} 正在显示上次成功读取的选项。`, `${result.warning ?? 'Could not load full Agent configuration.'} Showing last cached options.`),
+      ...(result.warningDetail ? { warningDetail: result.warningDetail } : {})
+    };
   }
   return result;
 }
@@ -237,13 +250,26 @@ export async function loadAgentModels(agentId: string, model?: string, refresh =
   const baseCached = (!isRemoteTarget && model)
     ? readCachedAgentModels(agentId, undefined, undefined, now, engine)
     : undefined;
+  // 若按具体 model 探测失败但该 model 已存在于上次成功的基础目录中，沿用基础缓存展示选项并附带本次告警与错误摘要，
+  // 避免切换列表内已缓存模型时下拉突然闪空或静默吞掉报错（Issue #207）。
+  const fallbackCached = cached ?? (
+    model && baseCached?.source === 'acp' && !baseCached.warning && baseCached.models.some(item => item.id === model)
+      ? baseCached
+      : undefined
+  );
   let result: AgentModelsResult;
   try { result = await api.agentModels(agentId, model, refresh, sshHost, engine, nodeId); }
   catch (error) {
-    if (cached?.source !== 'acp') throw error;
-    return { ...cached, warning: bi("Agent 配置请求失败，正在显示上次成功读取的选项，可重新读取。", "Failed to fetch Agent options; showing last cached options. You can refresh to retry.") };
+    if (fallbackCached?.source !== 'acp') throw error;
+    const detail = extractClientModelProbeError(error);
+    const { warning: _staleWarning, warningDetail: _staleDetail, ...cleanCached } = fallbackCached;
+    return {
+      ...cleanCached,
+      warning: bi("Agent 配置请求失败，正在显示上次成功读取的选项，可重新读取。", "Failed to fetch Agent options; showing last cached options. You can refresh to retry."),
+      ...(detail ? { warningDetail: detail } : {})
+    };
   }
-  const rawReconciled = engine === 'herder' ? result : reconcileAgentModels(result, cached);
+  const rawReconciled = engine === 'herder' ? result : reconcileAgentModels(result, fallbackCached);
   const reconciled = normalizeProbedAgentModelsDefault(rawReconciled, model, refresh ? undefined : baseCached);
   if (!isRemoteTarget && !reconciled.warning) {
     if (refresh && reconciled.models.length > 0) {

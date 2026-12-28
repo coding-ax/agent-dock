@@ -1,10 +1,11 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { Composer } from './Composer';
+import { Composer, ComposerModelPanel } from './Composer';
 import { ComposerModelCascadePicker, resolveCascadePickerLayout } from './ComposerModelCascadePicker';
 import { TooltipProvider } from './HoverTooltip';
 import { I18nProvider, setLocalePreference } from './i18n';
+import { localizeModelProbeWarning } from './ModelProbeWarningBanner';
 
 const SAMPLE_AGENTS = [
   { id: 'codex', name: 'Codex' },
@@ -310,5 +311,152 @@ describe('Codex-style unified cascading model picker & graceful degradation', ()
     expect(html).toContain('data-level="1"');
     expect(html).toContain('data-level="2"');
     expect(html).toContain('data-level="3"');
+  });
+
+  it('shows explicit warning banner, cached indicator, error summary preview, retry button, and trigger dot when probe fails with cached models (Issue #207)', () => {
+    setLocalePreference('zh-CN');
+    const html = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(Composer, makeBaseComposerProps({
+            draft: true,
+            initialPanel: 'models',
+            modelWarning: 'Agent 配置加载失败，请检查配置格式与 CLI 版本是否兼容后重新读取。 正在显示上次成功读取的选项。',
+            modelWarningDetail: "failed to parse model_catalog_json: missing field 'description' at line 12"
+          }))
+        )
+      )
+    );
+    expect(html).toContain('data-testid="composer-model-warning-dot"');
+    expect(html).toContain('data-warning="true"');
+    expect(html).toContain('data-testid="composer-model-warning"');
+    expect(html).toContain('data-using-cached="true"');
+    expect(html).toContain('实时探测失败 · 当前为上次缓存');
+    expect(html).toContain('data-testid="composer-model-warning-retry"');
+    expect(html).toContain('data-testid="composer-model-warning-detail-toggle"');
+    expect(html).toContain('data-testid="composer-model-warning-detail-preview"');
+    expect(html).toContain('failed to parse model_catalog_json');
+    // Cached model list stays selectable beneath the warning banner
+    expect(html).toContain('GPT-5.3 Codex');
+  });
+
+  it('auto-expands error detail with copy affordance and hides misleading empty copy when probe fails with zero models', () => {
+    setLocalePreference('zh-CN');
+    const html = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(ComposerModelCascadePicker, {
+            showAgentColumn: true,
+            agents: [...SAMPLE_AGENTS],
+            activeAgentId: 'codex',
+            switchingAgent: false,
+            models: [],
+            modelQuery: '',
+            onModelQueryChange: () => undefined,
+            activeModelId: undefined,
+            switchingModel: false,
+            refreshingModels: false,
+            allowCustomModel: false,
+            effectiveEngine: 'acpx',
+            modelReadiness: { kind: 'ready' },
+            modelWarning: '未能通过 ACP 读取 Agent 配置，暂时使用备用信息，可重新读取。',
+            modelWarningDetail: "failed to parse model_catalog_json: missing field 'description'",
+            onModelChange: () => undefined,
+            onRefreshModels: () => undefined,
+            reasoningEfforts: [],
+            activeReasoningId: undefined,
+            switchingReasoningEffort: false,
+            reasoningCatalogLoading: false,
+            liveReasoningSwitchDisabled: false,
+            onReasoningEffortChange: () => undefined,
+            onClose: () => undefined,
+            autoFocusSearch: false
+          })
+        )
+      )
+    );
+    expect(html).toContain('data-testid="composer-model-warning"');
+    expect(html).toContain('data-using-cached="false"');
+    expect(html).toContain('模型列表探测失败');
+    expect(html).toContain('data-testid="composer-model-warning-detail"');
+    expect(html).toContain('data-testid="composer-model-warning-copy"');
+    expect(html).toContain('failed to parse model_catalog_json');
+    expect(html).not.toContain('当前 Agent 暂无可切换模型');
+  });
+
+  it('localizes server probe warnings cleanly in en-US with zero CJK leaks on mobile sheet and ComposerModelPanel', () => {
+    try {
+      setLocalePreference('en-US');
+      expect(localizeModelProbeWarning('Agent 配置加载失败，请检查配置格式与 CLI 版本是否兼容后重新读取。', 'en-US'))
+        .toContain('Failed to load Agent configuration');
+      expect(/[\u4e00-\u9fff]/.test(localizeModelProbeWarning('Agent 配置探测连续超时，已暂缓自动探测。', 'en-US'))).toBe(false);
+
+      const mobileHtml = renderToStaticMarkup(
+        createElement(I18nProvider, { locale: 'en-US' },
+          createElement(TooltipProvider, null,
+            createElement(ComposerModelCascadePicker, {
+              showAgentColumn: true,
+              agents: [...SAMPLE_AGENTS],
+              activeAgentId: 'codex',
+              switchingAgent: false,
+              models: [...CODEX_MODELS],
+              modelQuery: '',
+              onModelQueryChange: () => undefined,
+              activeModelId: 'openai/gpt-5.3-codex',
+              switchingModel: false,
+              refreshingModels: false,
+              allowCustomModel: true,
+              effectiveEngine: 'acpx',
+              modelReadiness: { kind: 'ready' },
+              modelWarning: 'Agent 配置加载失败，请检查配置格式与 CLI 版本是否兼容后重新读取。',
+              modelWarningDetail: "failed to parse model_catalog_json: missing field 'description'",
+              onModelChange: () => undefined,
+              onRefreshModels: () => undefined,
+              reasoningEfforts: [...EFFORTS],
+              activeReasoningId: 'high',
+              switchingReasoningEffort: false,
+              reasoningCatalogLoading: false,
+              liveReasoningSwitchDisabled: false,
+              onReasoningEffortChange: () => undefined,
+              onClose: () => undefined,
+              autoFocusSearch: false,
+              mobileSheet: true
+            })
+          )
+        )
+      );
+      expect(mobileHtml).toContain('data-testid="composer-model-warning"');
+      expect(mobileHtml).toContain('data-testid="composer-cascade-step-model-warning-dot"');
+      expect(mobileHtml).toContain('Live check failed · Cached list');
+      expect(/[\u4e00-\u9fff]/.test(mobileHtml)).toBe(false);
+
+      const panelHtml = renderToStaticMarkup(
+        createElement(I18nProvider, { locale: 'en-US' },
+          createElement(TooltipProvider, null,
+            createElement(ComposerModelPanel, {
+              models: [...CODEX_MODELS],
+              modelQuery: '',
+              onModelQueryChange: () => undefined,
+              activeModelId: 'openai/gpt-5.3-codex',
+              switchingModel: false,
+              refreshingModels: false,
+              allowCustomModel: true,
+              effectiveEngine: 'acpx',
+              modelReadiness: { kind: 'ready' },
+              modelWarning: '未能通过 ACP 读取 Agent 配置，暂时使用备用信息，可重新读取。',
+              modelWarningDetail: "failed to parse model_catalog_json: missing field 'description'",
+              onModelChange: () => undefined,
+              onRefreshModels: () => undefined,
+              onClose: () => undefined
+            })
+          )
+        )
+      );
+      expect(panelHtml).toContain('data-testid="composer-model-warning"');
+      expect(panelHtml).toContain('failed to parse model_catalog_json');
+      expect(/[\u4e00-\u9fff]/.test(panelHtml)).toBe(false);
+    } finally {
+      setLocalePreference('zh-CN');
+    }
   });
 });

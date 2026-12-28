@@ -15,6 +15,7 @@ import { ComposerModelCascadePicker, resolveCascadePickerLayout } from './Compos
 import { ExitGate } from './ExitGate';
 import { HoverTooltip } from './HoverTooltip';
 import { Spinner } from './Loaders';
+import { ModelProbeWarningBanner } from './ModelProbeWarningBanner';
 import { ModelVendorLogo } from './ModelVendorLogo';
 import { PluginIcon } from './output-plugins/PluginIcon';
 import { composerKeyAction, createCompositionGuard } from './composer-keyboard';
@@ -196,6 +197,8 @@ export interface ComposerModelPanelProps {
   allowCustomModel: boolean;
   effectiveEngine: ExecutionEngineId;
   modelReadiness: ModelReadiness;
+  modelWarning?: string;
+  modelWarningDetail?: string;
   onModelChange(model: string): void;
   onSaveExtraModel?(model: string): Promise<void> | void;
   savingExtraModel?: boolean;
@@ -222,6 +225,8 @@ export function ComposerModelPanel({
   allowCustomModel,
   effectiveEngine,
   modelReadiness,
+  modelWarning,
+  modelWarningDetail,
   onModelChange,
   onSaveExtraModel,
   savingExtraModel = false,
@@ -254,6 +259,7 @@ export function ComposerModelPanel({
     canApplyCustomModel
     && (trimmedCustomModel === activeModelId || trimmedCustomModel === activeModelDisplayId)
   );
+  const hasModelWarning = Boolean(modelWarning?.trim() || modelWarningDetail?.trim());
 
   const applyCustomAndSave = (modelId: string) => {
     if (onSaveExtraModel) void onSaveExtraModel(modelId);
@@ -332,6 +338,14 @@ export function ComposerModelPanel({
           </button>
         )}
       </div>
+      <ModelProbeWarningBanner
+        warning={modelWarning}
+        warningDetail={modelWarningDetail}
+        usingCachedModels={models.length > 0}
+        refreshing={refreshingModels}
+        onRetry={onRefreshModels}
+        mobileSheet={mobileSheet}
+      />
       <div className={`overflow-y-auto overscroll-contain ${mobileSheet ? 'min-h-0 flex-1 space-y-0.5 p-2.5' : 'max-h-72 p-1.5'}`}>
         {canApplyCustomModel && (
           <div className="mb-1 flex flex-wrap items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50/70 p-1.5">
@@ -446,19 +460,23 @@ export function ComposerModelPanel({
           </div>
         )}
         {!visibleModels.length && !canApplyCustomModel && !activeCustomModel && (
-          <div className={`mx-1 my-1 rounded-xl px-3 py-6 text-center ${mobileSheet ? 'text-[13px] leading-5' : 'rounded-lg py-5 text-xs'} ${modelReadiness.kind === 'blocked' ? 'bg-red-50 text-red-700' : 'text-zinc-500'}`}>
-            {trimmedCustomModel
-              ? L("没有匹配的模型", "No matching models")
-              : refreshingModels && effectiveEngine !== 'herder'
-                ? L("正在读取可切换的模型列表…", "Loading available models…")
-                : effectiveEngine === 'herder'
-                  ? L("Herdr 模式下跳过 ACP 模型探测；可直接在上方输入任意模型 ID，或在 Agent 设置中补充额外模型", "ACP probe skipped in Herdr mode; enter any model ID above or configure Extra Models in Agent Settings")
-                  : modelReadiness.kind === 'ready'
-                    ? (allowCustomModel
-                        ? L("Agent 未提供可切换模型；可直接在上方输入任意模型 ID，或在 Agent 设置中补充额外模型", "No switchable models from Agent. Enter any model ID above or add Extra Models in Agent Settings.")
-                        : L("Agent 未提供可切换模型", "No switchable models from Agent"))
-                    : modelReadiness.reason}
-          </div>
+          (!hasModelWarning || Boolean(trimmedCustomModel) || (refreshingModels && effectiveEngine !== 'herder') || allowCustomModel) && (
+            <div className={`mx-1 my-1 rounded-xl px-3 py-6 text-center ${mobileSheet ? 'text-[13px] leading-5' : 'rounded-lg py-5 text-xs'} ${modelReadiness.kind === 'blocked' ? 'bg-red-50 text-red-700' : 'text-zinc-500'}`}>
+              {trimmedCustomModel
+                ? L("没有匹配的模型", "No matching models")
+                : refreshingModels && effectiveEngine !== 'herder'
+                  ? L("正在读取可切换的模型列表…", "Loading available models…")
+                  : hasModelWarning
+                    ? L("仍可在上方直接输入自定义模型 ID", "You can still enter a custom model ID above")
+                    : effectiveEngine === 'herder'
+                      ? L("Herdr 模式下跳过 ACP 模型探测；可直接在上方输入任意模型 ID，或在 Agent 设置中补充额外模型", "ACP probe skipped in Herdr mode; enter any model ID above or configure Extra Models in Agent Settings")
+                      : modelReadiness.kind === 'ready'
+                        ? (allowCustomModel
+                            ? L("Agent 未提供可切换模型；可直接在上方输入任意模型 ID，或在 Agent 设置中补充额外模型", "No switchable models from Agent. Enter any model ID above or add Extra Models in Settings.")
+                            : L("Agent 未提供可切换模型", "No switchable models from Agent"))
+                        : modelReadiness.reason}
+            </div>
+          )
         )}
       </div>
     </div>
@@ -527,10 +545,10 @@ export function resolveComposerReasoningState(input: {
   };
 }
 
-export function Composer({ sessionId, sshHost, state, value, references, quotedText, onClearQuote, aboveSlot, contextSlot, hasContext = false, paperQuote, onClearPaperQuote, sending, sendingMode, sendingLabel, mode, queuedTasks, cancellingTaskId, steeringTaskId, editingTaskId, skills, models, reasoningEfforts, currentModel, currentReasoningEffort, advertisedCommands, builtinCommands = [], modelReadiness, switchingModel, switchingReasoningEffort, pendingModel, pendingReasoningEffort, modelJustSwitched = false, reasoningJustSwitched = false, refreshingModels, editorRef: externalEditorRef, draft, embedded = false, showAgentSelector = false, alwaysShowPhoneChips = false, placeholder, sendLabel: sendLabelOverride, lockedTarget, agents, currentAgentId, onAgentChange, switchingAgent = false, pendingAgentId, agentJustSwitched = false, engine, onEngineChange, herderAvailable = true, engineCapabilities, engineTranscriptSource, orchestratorMode, onOrchestratorModeChange, switchingOrchestrator = false, allowCustomModel = false, onSaveExtraModel, savingExtraModel = false, workspace, onWorkspaceChange, workspaceSuggestion, workspaceOptions, homeDirectory, directoryPickerAvailable, pickingDirectory, onPickDirectory, onAttachFile, aiContext, systemPrompt, onSystemPromptChange, outputPlugins, outputPluginRegistry = defaultOutputPluginRegistry, outputPluginsScope, outputPluginsScopeName, larkBound = false, switchingOutputPluginId, outputPluginsJustSwitched = false, onSetOutputPlugin, onResetAllOutputPlugins, onOpenOutputPluginsCenter, askUserQuestionEnabled, askUserQuestionOverride, switchingAskUserQuestion = false, askUserQuestionJustSwitched = false, onToggleAskUserQuestion, phoneKeyboardOpen = false, voiceEnabled = false, voiceOpen = false, voiceSpeaking = false, onToggleVoice, initialPanel, onChange, onReferencesChange, onModeChange, onSubmit, onInterrupt, onCancelQueued, onSteerQueued, onEditQueued, onModelChange, onReasoningEffortChange, onRefreshModels }: {
+export function Composer({ sessionId, sshHost, state, value, references, quotedText, onClearQuote, aboveSlot, contextSlot, hasContext = false, paperQuote, onClearPaperQuote, sending, sendingMode, sendingLabel, mode, queuedTasks, cancellingTaskId, steeringTaskId, editingTaskId, skills, models, reasoningEfforts, currentModel, currentReasoningEffort, modelWarning, modelWarningDetail, advertisedCommands, builtinCommands = [], modelReadiness, switchingModel, switchingReasoningEffort, pendingModel, pendingReasoningEffort, modelJustSwitched = false, reasoningJustSwitched = false, refreshingModels, editorRef: externalEditorRef, draft, embedded = false, showAgentSelector = false, alwaysShowPhoneChips = false, placeholder, sendLabel: sendLabelOverride, lockedTarget, agents, currentAgentId, onAgentChange, switchingAgent = false, pendingAgentId, agentJustSwitched = false, engine, onEngineChange, herderAvailable = true, engineCapabilities, engineTranscriptSource, orchestratorMode, onOrchestratorModeChange, switchingOrchestrator = false, allowCustomModel = false, onSaveExtraModel, savingExtraModel = false, workspace, onWorkspaceChange, workspaceSuggestion, workspaceOptions, homeDirectory, directoryPickerAvailable, pickingDirectory, onPickDirectory, onAttachFile, aiContext, systemPrompt, onSystemPromptChange, outputPlugins, outputPluginRegistry = defaultOutputPluginRegistry, outputPluginsScope, outputPluginsScopeName, larkBound = false, switchingOutputPluginId, outputPluginsJustSwitched = false, onSetOutputPlugin, onResetAllOutputPlugins, onOpenOutputPluginsCenter, askUserQuestionEnabled, askUserQuestionOverride, switchingAskUserQuestion = false, askUserQuestionJustSwitched = false, onToggleAskUserQuestion, phoneKeyboardOpen = false, voiceEnabled = false, voiceOpen = false, voiceSpeaking = false, onToggleVoice, initialPanel, onChange, onReferencesChange, onModeChange, onSubmit, onInterrupt, onCancelQueued, onSteerQueued, onEditQueued, onModelChange, onReasoningEffortChange, onRefreshModels }: {
   sessionId: string; sshHost?: string; state: string; value: string; references: ComposerReference[]; quotedText?: string; onClearQuote?(): void; /** 多段引用构造器 + @事项胶囊（结构化插槽）。 */ contextSlot?: ReactNode; /** 浮在输入框正上方的轻量入口（如决策收件箱胶囊），不占布局高度。 */ aboveSlot?: ReactNode; /** 结构化插槽里已有内容：允许正文为空直接发送。 */ hasContext?: boolean; paperQuote?: PaperQuotePayload; onClearPaperQuote?(): void; sending: boolean; sendingMode?: SendMode; /** 草稿态提交中的按钮文案（如「创建中…」「上传附件…」「发送中…」）。 */ sendingLabel?: string; mode: SendMode; queuedTasks: QueuedTask[]; cancellingTaskId?: string; steeringTaskId?: string; editingTaskId?: string;
   // 输入框由 CodeMirror 承载（Markdown 实时编辑）；光标位置由编辑器回报，用于 / 命令查询。
-  skills: SkillReference[]; models: AgentModel[]; reasoningEfforts: AgentModel[]; currentModel?: string; currentReasoningEffort?: string; context?: ContextStats; sessionUsage?: SessionUsageDetail; liveTps?: LiveStreamTpsResult; advertisedCommands: Array<{ name: string; description: string }>; builtinCommands?: Array<{ name: string; description: string }>; modelReadiness: ModelReadiness; switchingModel: boolean; switchingReasoningEffort: boolean; pendingModel?: string; pendingReasoningEffort?: string; modelJustSwitched?: boolean; reasoningJustSwitched?: boolean; refreshingModels: boolean;
+  skills: SkillReference[]; models: AgentModel[]; reasoningEfforts: AgentModel[]; currentModel?: string; currentReasoningEffort?: string; modelWarning?: string; modelWarningDetail?: string; context?: ContextStats; sessionUsage?: SessionUsageDetail; liveTps?: LiveStreamTpsResult; advertisedCommands: Array<{ name: string; description: string }>; builtinCommands?: Array<{ name: string; description: string }>; modelReadiness: ModelReadiness; switchingModel: boolean; switchingReasoningEffort: boolean; pendingModel?: string; pendingReasoningEffort?: string; modelJustSwitched?: boolean; reasoningJustSwitched?: boolean; refreshingModels: boolean;
   /** 分屏时父级需要精确聚焦本 pane 的输入框（不能再用 document.querySelector）。 */
   editorRef?: RefObject<ComposerEditorHandle | null>;
   /** 草稿态：尚未创建会话。显示 Agent / 工作目录选择，隐藏排队 / 中断等会话内控件。 */
@@ -868,6 +886,11 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
       ? L("正在读取可选思考深度…", "Loading reasoning efforts…")
       : L(`思考深度：${reasoningDisplay}`, `Reasoning: ${reasoningDisplay}`);
   const modelChipState = switchingModel ? 'switching' : modelCatalogLoading ? 'loading' : modelJustSwitched ? 'saved' : 'idle';
+  const hasModelWarning = Boolean(modelWarning?.trim() || modelWarningDetail?.trim());
+  const modelWarningTooltip = L(
+    '模型探测失败，点击查看原因或重试',
+    'Model probe failed — click for details or retry'
+  );
   const reasoningChipState = switchingReasoningEffort ? 'switching' : reasoningCatalogLoading ? 'loading' : reasoningJustSwitched ? 'saved' : 'idle';
   const effectiveOutputPlugins = useMemo<ComposerOutputPluginItem[]>(() => {
     if (outputPlugins && outputPlugins.length > 0) return outputPlugins;
@@ -1252,6 +1275,8 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
           allowCustomModel={allowCustomModel}
           effectiveEngine={effectiveEngine}
           modelReadiness={modelReadiness}
+          modelWarning={modelWarning}
+          modelWarningDetail={modelWarningDetail}
           onModelChange={onModelChange}
           onSaveExtraModel={onSaveExtraModel}
           savingExtraModel={savingExtraModel}
@@ -1763,43 +1788,56 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
       </button>
     ),
     content: (
-      <div className="divide-y divide-zinc-200/70">
-        {models.length === 0 ? (
-          <div className="py-6 text-center text-[14px] text-zinc-400">
-            {refreshingModels
-              ? L('正在读取可选模型列表…', 'Loading available models…')
-              : L('当前 Agent 暂无可切换模型', 'No switchable models available')}
-          </div>
-        ) : (
-          models.map(item => {
-            const selected = item.id === activeModelId;
-            const displayId = getModelDisplayId(item);
-            return (
-              <button
-                key={item.id}
-                type="button"
-                data-testid={`mobile-model-option-${item.id}`}
-                data-selected={selected ? 'true' : undefined}
-                onClick={() => {
-                  onModelChange(item.id);
-                  if (asPush) useMobileSheetStore.getState().popSheet();
-                  else useMobileSheetStore.getState().closeSheet();
-                }}
-                className="flex min-h-[52px] w-full items-center gap-3 py-2 text-left active:bg-zinc-100"
-              >
-                <ModelVendorLogo modelId={item.id} modelName={item.name} agentHint={activeAgentId} size={16} className="shrink-0 text-zinc-600"/>
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate text-title font-medium text-zinc-900">{item.name || displayId}</span>
-                  {item.name && item.name !== displayId && <span className="block truncate font-mono text-[12px] text-zinc-500">{displayId}</span>}
-                </span>
-                {selected && <Check size={18} className="shrink-0 text-zinc-900"/>}
-              </button>
-            );
-          })
-        )}
+      <div>
+        <ModelProbeWarningBanner
+          warning={modelWarning}
+          warningDetail={modelWarningDetail}
+          usingCachedModels={models.length > 0}
+          refreshing={refreshingModels}
+          onRetry={onRefreshModels}
+          mobileSheet={true}
+          variant="card"
+        />
+        <div className="divide-y divide-zinc-200/70">
+          {models.length === 0 ? (
+            !hasModelWarning && (
+              <div className="py-6 text-center text-[14px] text-zinc-400">
+                {refreshingModels
+                  ? L('正在读取可选模型列表…', 'Loading available models…')
+                  : L('当前 Agent 暂无可切换模型', 'No switchable models available')}
+              </div>
+            )
+          ) : (
+            models.map(item => {
+              const selected = item.id === activeModelId;
+              const displayId = getModelDisplayId(item);
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  data-testid={`mobile-model-option-${item.id}`}
+                  data-selected={selected ? 'true' : undefined}
+                  onClick={() => {
+                    onModelChange(item.id);
+                    if (asPush) useMobileSheetStore.getState().popSheet();
+                    else useMobileSheetStore.getState().closeSheet();
+                  }}
+                  className="flex min-h-[52px] w-full items-center gap-3 py-2 text-left active:bg-zinc-100"
+                >
+                  <ModelVendorLogo modelId={item.id} modelName={item.name} agentHint={activeAgentId} size={16} className="shrink-0 text-zinc-600"/>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate text-title font-medium text-zinc-900">{item.name || displayId}</span>
+                    {item.name && item.name !== displayId && <span className="block truncate font-mono text-[12px] text-zinc-500">{displayId}</span>}
+                  </span>
+                  {selected && <Check size={18} className="shrink-0 text-zinc-900"/>}
+                </button>
+              );
+            })
+          )}
+        </div>
       </div>
     )
-  }), [L, showAgentControl, currentAgent?.name, refreshingModels, onRefreshModels, models, activeModelId, onModelChange]);
+  }), [L, showAgentControl, currentAgent?.name, refreshingModels, onRefreshModels, models, activeModelId, activeAgentId, onModelChange, modelWarning, modelWarningDetail, hasModelWarning]);
 
   const buildPhoneReasoningSheetFrame = useCallback((asPush: boolean) => ({
     id: 'phone-composer-reasoning',
@@ -1916,6 +1954,8 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
           allowCustomModel={allowCustomModel}
           effectiveEngine={effectiveEngine}
           modelReadiness={modelReadiness}
+          modelWarning={modelWarning}
+          modelWarningDetail={modelWarningDetail}
           onModelChange={onModelChange}
           onSaveExtraModel={onSaveExtraModel}
           savingExtraModel={savingExtraModel}
@@ -1941,6 +1981,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   }), [
     L, showAgentControl, cascadeLayout.hasReasoningLevel, agents, activeAgentId, switchingAgent, pendingAgentId, onAgentChange,
     models, modelQuery, activeModelId, switchingModel, pendingModel, refreshingModels, allowCustomModel, effectiveEngine, modelReadiness,
+    modelWarning, modelWarningDetail,
     onModelChange, onSaveExtraModel, savingExtraModel, onRefreshModels, reasoningEfforts, activeReasoningId, switchingReasoningEffort,
     pendingReasoningEffort, reasoningCatalogLoading, liveReasoningSwitchDisabled, onReasoningEffortChange
   ]);
@@ -2554,6 +2595,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   data-cascade-levels={String(cascadeLayout.levelCount)}
                   data-has-reasoning={cascadeLayout.hasReasoningLevel ? 'true' : 'false'}
                   data-state={liveModelSwitchDisabled ? 'locked' : modelChipState}
+                  data-warning={hasModelWarning ? 'true' : undefined}
                   disabled={(liveModelSwitchDisabled && !showAgentControl) || draftSubmitting}
                   aria-busy={switchingModel || modelCatalogLoading || undefined}
                   onMouseDown={e => e.preventDefault()}
@@ -2569,6 +2611,9 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                         {reasoningTriggerDisplay}
                       </span>
                     </>
+                  )}
+                  {hasModelWarning && !switchingModel && !modelCatalogLoading && (
+                    <span aria-hidden="true" data-testid="composer-model-warning-dot" className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"/>
                   )}
                   <ChevronDown size={12} strokeWidth={1.75} className="shrink-0 text-zinc-400"/>
                 </button>
@@ -2704,6 +2749,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                     type="button"
                     data-testid="phone-chip-model"
                     data-state={liveModelSwitchDisabled ? 'locked' : modelChipState}
+                    data-warning={hasModelWarning ? 'true' : undefined}
                     disabled={liveModelSwitchDisabled || draftSubmitting}
                     aria-busy={switchingModel || modelCatalogLoading || undefined}
                     onMouseDown={e => e.preventDefault()}
@@ -2716,6 +2762,9 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                         ? <Spinner size={12} label={L('正在读取模型列表', 'Loading models')} className="shrink-0 text-zinc-400"/>
                         : <ModelVendorLogo modelId={activeModelId} modelName={modelName} agentHint={activeAgentId} size={13} className="shrink-0 text-zinc-600"/>}
                     <span className={compactCascadeChips ? 'max-w-[152px] truncate' : 'max-w-[140px] truncate'}>{modelCompactDisplay}</span>
+                    {hasModelWarning && !switchingModel && !modelCatalogLoading && (
+                      <span aria-hidden="true" data-testid="composer-model-warning-dot" className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"/>
+                    )}
                     <ChevronDown size={compactCascadeChips ? 11 : 12} className="shrink-0 text-zinc-400"/>
                   </button>
                   {showReasoningControl && (
@@ -3045,19 +3094,20 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                   <span aria-hidden="true" className="ml-0.5 text-zinc-300">/</span>
                 </button>
               )}
-              <HoverTooltip content={liveModelSwitchDisabled ? modelSwitchDisabledTooltip : undefined} side="top">
+              <HoverTooltip content={liveModelSwitchDisabled ? modelSwitchDisabledTooltip : (!isCascadePanel && hasModelWarning ? modelWarningTooltip : undefined)} side="top">
                 <button
                   type="button"
                   data-composer-panel-trigger
                   data-testid="composer-model-trigger"
                   data-state={liveModelSwitchDisabled ? 'locked' : modelChipState}
+                  data-warning={hasModelWarning ? 'true' : undefined}
                   disabled={liveModelSwitchDisabled || draftSubmitting}
                   aria-haspopup="dialog"
                   aria-expanded={isCascadePanel}
                   aria-busy={switchingModel || modelCatalogLoading || undefined}
                   onPointerDown={handleTriggerPointerDown}
                   onClick={() => { if (liveModelSwitchDisabled || draftSubmitting) return; toggleComposerPanel('models', () => setModelQuery('')); }}
-                  title={liveModelSwitchDisabled ? undefined : (showReasoningControl && reasoningTriggerDisplay ? `${modelTitle} · ${reasoningTitle}` : modelTitle)}
+                  title={liveModelSwitchDisabled || (!isCascadePanel && hasModelWarning) ? undefined : (showReasoningControl && reasoningTriggerDisplay ? `${modelTitle} · ${reasoningTitle}` : modelTitle)}
                   className={`ui-press flex h-full min-w-0 max-w-[260px] shrink items-center gap-1.5 text-body transition-colors touch-manipulation disabled:cursor-not-allowed disabled:opacity-55 sm:max-w-[22rem] ${showAgentControl ? 'pl-1 pr-2' : 'px-2.5'} ${liveModelSwitchDisabled ? 'text-zinc-400' : switchingModel ? 'ui-chip-loading' : modelJustSwitched ? 'ui-chip-saved' : 'text-zinc-700 hover:text-zinc-900'}`}
                 >
                   {switchingModel ? (
@@ -3092,6 +3142,9 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                         <span className="truncate">{reasoningTriggerDisplay}</span>
                       </span>
                     </>
+                  )}
+                  {hasModelWarning && !switchingModel && !modelCatalogLoading && (
+                    <span aria-hidden="true" data-testid="composer-model-warning-dot" className="h-1.5 w-1.5 shrink-0 rounded-full bg-warning"/>
                   )}
                   <ChevronDown size={13} strokeWidth={1.75} className={`ml-0.5 shrink-0 text-zinc-400 transition-transform duration-150 ${isCascadePanel ? 'rotate-180' : ''}`}/>
                 </button>
