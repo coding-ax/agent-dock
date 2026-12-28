@@ -3,7 +3,12 @@ import { createPortal } from 'react-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Switch } from 'antd';
 import { Coffee, RefreshCw } from 'lucide-react';
-import type { Locale } from '@agent-dock/agent-dock-shared';
+import {
+  isKeepDisplayActive,
+  resolveKeepAwakeCapabilities,
+  type KeepAwakeReasonCode,
+  type Locale
+} from '@agent-dock/agent-dock-shared';
 import { api, type KeepAwakeStatus } from './api';
 import { HoverTooltip } from './HoverTooltip';
 import { getCurrentLocale, tWeb, useLocale, useT } from './i18n';
@@ -11,6 +16,41 @@ import { FieldInfoTip } from './settings/SettingsPrimitives';
 import { useToast } from './Toast';
 
 export type KeepAwakeVisualState = 'on' | 'off' | 'unsupported' | 'loading' | 'error';
+
+export function resolveKeepAwakeUnsupportedMessage(
+  data?: KeepAwakeStatus | null,
+  locale: Locale = getCurrentLocale()
+): string {
+  const code: KeepAwakeReasonCode | undefined = data?.reasonCode;
+  switch (code) {
+    case 'unsupported_platform':
+      return tWeb('power.keepAwake.reason.unsupportedPlatform', undefined, locale);
+    case 'runtime_mode_unsupported':
+      return tWeb('power.keepAwake.reason.runtimeUnsupported', undefined, locale);
+    case 'missing_macos_helper':
+      return tWeb('power.keepAwake.reason.missingMacosHelper', undefined, locale);
+    case 'missing_windows_helper':
+      return tWeb('power.keepAwake.reason.missingWindowsHelper', undefined, locale);
+    case 'missing_linux_inhibitor':
+      return tWeb('power.keepAwake.reason.missingLinuxInhibitor', undefined, locale);
+    default:
+      return data?.reason || tWeb('power.keepAwake.unsupportedHint', undefined, locale);
+  }
+}
+
+export function resolveKeepDisplayUnsupportedMessage(
+  data?: KeepAwakeStatus | null,
+  locale: Locale = getCurrentLocale()
+): string {
+  const caps = resolveKeepAwakeCapabilities(data);
+  if (caps.keepDisplayReasonCode === 'linux_headless_no_display') {
+    return tWeb('power.keepDisplay.unsupportedHeadless', undefined, locale);
+  }
+  if (caps.keepDisplayReasonCode === 'linux_display_inhibitor_unavailable') {
+    return tWeb('power.keepDisplay.unsupportedGeneric', undefined, locale);
+  }
+  return caps.keepDisplayReason || tWeb('power.keepDisplay.unsupportedGeneric', undefined, locale);
+}
 
 export function summarizeKeepAwakeState(
   input: {
@@ -58,7 +98,7 @@ export function summarizeKeepAwakeState(
   if (input.data.enabled) {
     return {
       state: 'on',
-      tooltip: input.data.keepDisplay
+      tooltip: isKeepDisplayActive(input.data)
         ? tWeb('power.keepAwake.tooltipOnDisplay', undefined, locale)
         : tWeb('power.keepAwake.tooltipOn', undefined, locale),
       badge: tWeb('power.keepAwake.statusOn', undefined, locale),
@@ -73,13 +113,16 @@ export function summarizeKeepAwakeState(
 }
 
 /**
- * 「永不休眠」（macOS caffeinate）与「屏幕常亮」控制块。
+ * 跨平台「永不休眠」与「屏幕常亮」控制块（覆盖 macOS / Windows / 主流 Linux 与桌面端）。
  * 复用于侧栏左下角常驻快捷菜单与设置中心「系统与电源」区块：
- * - 不再在 loading / 查询失败 / 不支持环境下静默 `return null`，始终展示明确状态与原因；
+ * - 不在 loading / 查询失败 / 不支持环境下静默 `return null`，始终展示明确状态与原因；
+ * - 区分「永不休眠」与「屏幕常亮」两项能力：例如无桌面 Linux 服务器可正常开启「永不休眠」，
+ *   同时如实展示「屏幕常亮：暂不支持」与简明说明；
  * - 两个开关共享串行 mutation scope，避免并发响应后写覆盖前写。
  */
 export function KeepAwakeToggle({ enabled }: { enabled: boolean }) {
   const t = useT();
+  const locale = useLocale();
   const toast = useToast(8_000);
   const qc = useQueryClient();
   const status = useQuery({
@@ -155,12 +198,14 @@ export function KeepAwakeToggle({ enabled }: { enabled: boolean }) {
           </span>
         </div>
         <p className="mt-1 text-[11px] leading-4 text-zinc-400">
-          {data?.reason || t('power.keepAwake.unsupportedHint')}
+          {resolveKeepAwakeUnsupportedMessage(data, locale)}
         </p>
       </div>
     );
   }
 
+  const caps = resolveKeepAwakeCapabilities(data);
+  const displaySupported = caps.keepDisplay;
   const pending = toggle.isPending;
   // 请求回来前先用刚提交的目标值，避免开关闪回旧状态。
   const checked = pending && toggle.variables?.enabled !== undefined ? toggle.variables.enabled : data.enabled;
@@ -176,13 +221,33 @@ export function KeepAwakeToggle({ enabled }: { enabled: boolean }) {
       </span>
       <Switch size="small" className="!ml-auto shrink-0" aria-label={keepAwakeLabel} checked={checked} loading={mainPending} disabled={displayPending} onChange={value => toggle.mutate({ enabled: value })}/>
     </div>
-    <div className={`flex min-h-[44px] items-center gap-2 py-1 text-[13px] transition-opacity sm:min-h-0 sm:h-[36px] sm:py-0 sm:text-body ${checked ? '' : 'opacity-50'}`}>
-      <span className="flex min-w-0 flex-1 items-center gap-1.5">
-        <span className="truncate font-medium text-zinc-900">{keepDisplayLabel}</span>
-        <FieldInfoTip content={t('power.keepDisplay.tooltip')}/>
-      </span>
-      <Switch size="small" className="!ml-auto shrink-0" aria-label={t('power.keepDisplay.aria')} disabled={!checked || mainPending} checked={keepDisplay} loading={displayPending} onChange={value => toggle.mutate({ keepDisplay: value })}/>
-    </div>
+    {displaySupported ? (
+      <div
+        className={`flex min-h-[44px] items-center gap-2 py-1 text-[13px] transition-opacity sm:min-h-0 sm:h-[36px] sm:py-0 sm:text-body ${checked ? '' : 'opacity-50'}`}
+        data-keep-display-state={checked && keepDisplay ? 'on' : 'off'}
+      >
+        <span className="flex min-w-0 flex-1 items-center gap-1.5">
+          <span className="truncate font-medium text-zinc-900">{keepDisplayLabel}</span>
+          <FieldInfoTip content={t('power.keepDisplay.tooltip')}/>
+        </span>
+        <Switch size="small" className="!ml-auto shrink-0" aria-label={t('power.keepDisplay.aria')} disabled={!checked || mainPending} checked={keepDisplay} loading={displayPending} onChange={value => toggle.mutate({ keepDisplay: value })}/>
+      </div>
+    ) : (
+      <div className="py-1.5 text-[13px] sm:text-body" data-keep-display-state="unsupported">
+        <div className="flex items-center gap-2">
+          <span className="flex min-w-0 flex-1 items-center gap-1.5">
+            <span className="truncate font-medium text-zinc-500">{keepDisplayLabel}</span>
+            <FieldInfoTip content={resolveKeepDisplayUnsupportedMessage(data, locale)}/>
+          </span>
+          <span className="shrink-0 rounded-full bg-zinc-100 px-2 py-0.5 text-[10.5px] font-medium text-zinc-500">
+            {t('power.keepAwake.statusUnsupported')}
+          </span>
+        </div>
+        <p className="mt-0.5 text-[11px] leading-4 text-zinc-400">
+          {resolveKeepDisplayUnsupportedMessage(data, locale)}
+        </p>
+      </div>
+    )}
     {toast.toast}
   </>;
 }

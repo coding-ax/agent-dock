@@ -313,16 +313,57 @@ describe('SettingsMenu, Lark quick shortcut & Tooltip alignment', () => {
     expect(offHtml).not.toContain('pl-4');
 
     // #32: 不支持环境也绝不静默返回 null，明确展示原因与常驻入口按钮
-    queryValues.set('keep-awake', { supported: false, enabled: false, keepDisplay: false, reason: '当前为 Linux 环境，缺少 caffeinate' });
+    queryValues.set('keep-awake', {
+      supported: false,
+      enabled: false,
+      keepDisplay: false,
+      reasonCode: 'missing_linux_inhibitor',
+      reason: '当前 Linux 环境未检测到可用的电源保持能力，暂无法开启。'
+    });
     const unsupportedToggleHtml = render(createElement(KeepAwakeToggle, { enabled: true }));
     expect(unsupportedToggleHtml).toContain('永不休眠');
     expect(unsupportedToggleHtml).toContain('暂不支持');
-    expect(unsupportedToggleHtml).toContain('当前为 Linux 环境，缺少 caffeinate');
+    expect(unsupportedToggleHtml).toContain('当前 Linux 环境未检测到可用的电源保持能力');
+
+    // 无桌面 Linux 服务器：支持「永不休眠」，如实标注「屏幕常亮：暂不支持」且保持左对齐零缩进
+    queryValues.set('keep-awake', {
+      supported: true,
+      enabled: true,
+      keepDisplay: true,
+      keepDisplayActive: false,
+      platform: 'linux',
+      capabilities: {
+        preventSleep: true,
+        keepDisplay: false,
+        keepDisplayReasonCode: 'linux_headless_no_display'
+      }
+    });
+    const headlessHtml = render(createElement(KeepAwakeToggle, { enabled: true }));
+    expect(headlessHtml).toContain('data-keep-awake-state="on"');
+    expect(headlessHtml).toContain('data-keep-display-state="unsupported"');
+    expect(headlessHtml).toContain('当前为无桌面环境，仅支持永不休眠');
+    expect(headlessHtml).not.toMatch(/\b(?:pl|ml)-[1-9]/);
+    expect(
+      summarizeKeepAwakeState({
+        enabled: true,
+        data: {
+          supported: true,
+          enabled: true,
+          keepDisplay: true,
+          keepDisplayActive: false,
+          capabilities: { preventSleep: true, keepDisplay: false }
+        }
+      }).tooltip
+    ).not.toContain('屏幕常亮');
 
     const unsupportedBtnHtml = render(createElement(KeepAwakeMenuButton, { enabled: true, compact: true, side: 'right', testId: 'collapsed-keep-awake-trigger' }));
     expect(unsupportedBtnHtml).toContain('data-testid="collapsed-keep-awake-trigger"');
-    expect(unsupportedBtnHtml).toContain('data-keep-awake-status="unsupported"');
+    expect(unsupportedBtnHtml).toContain('data-keep-awake-status="on"');
     expect(unsupportedBtnHtml).not.toContain('title=');
+
+    queryValues.set('keep-awake', { supported: false, enabled: false, keepDisplay: false, reasonCode: 'unsupported_platform' });
+    const trulyUnsupportedBtnHtml = render(createElement(KeepAwakeMenuButton, { enabled: true, compact: true, side: 'right', testId: 'collapsed-keep-awake-trigger' }));
+    expect(trulyUnsupportedBtnHtml).toContain('data-keep-awake-status="unsupported"');
 
     expect(summarizeKeepAwakeState({ enabled: true, data: { supported: true, enabled: true, keepDisplay: true } }).tooltip).toContain('屏幕常亮');
     expect(summarizeKeepAwakeState({ enabled: true, isError: true }).state).toBe('error');

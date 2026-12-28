@@ -1619,6 +1619,30 @@ export const ENV_REGISTRY: readonly EnvVarDefinition[] = [
     descriptionZh: '内部标记：指示是否写入全局 desktop-daemon-dir 指针文件（隔离配置实例下关闭）。',
     descriptionEn: 'Internal marker controlling whether the global desktop-daemon-dir pointer file is written.'
   },
+  {
+    key: 'AGENTDOCK_DESKTOP_KEEP_AWAKE_URL',
+    category: 'internal',
+    valueType: 'url',
+    precedence: 'runtime-managed',
+    scope: ['desktop', 'server'],
+    sensitive: false,
+    exposure: 'never',
+    inEnvExample: false,
+    descriptionZh: '内部标记：Electron 桌面壳本地回环防休眠桥接地址（供内置服务端联动原生 powerSaveBlocker）。',
+    descriptionEn: 'Internal loopback URL exposed by the Electron desktop shell for native powerSaveBlocker coordination.'
+  },
+  {
+    key: 'AGENTDOCK_DESKTOP_KEEP_AWAKE_TOKEN',
+    category: 'internal',
+    valueType: 'string',
+    precedence: 'runtime-managed',
+    scope: ['desktop', 'server'],
+    sensitive: true,
+    exposure: 'never',
+    inEnvExample: false,
+    descriptionZh: '内部标记：Electron 桌面壳本地防休眠桥接接口的随机鉴权令牌。',
+    descriptionEn: 'Internal per-launch secret token authenticating requests to the desktop keep-awake loopback bridge.'
+  },
 
   // =========================================================================
   // 10. Outbound Context Injection (Agent Runtime, Hooks & Notifications)

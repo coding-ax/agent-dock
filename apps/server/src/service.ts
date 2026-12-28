@@ -679,8 +679,8 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
       }
     });
     const autostart = options.cliEntrypoint ? new AutostartService({ entrypoint: options.cliEntrypoint, env }) : undefined;
-    // 偏好存库：daemon 重启后按上次的选择恢复；caffeinate 用 -w 绑定本进程，异常退出时不会留孤儿。
-    keepAwake = new KeepAwakeService({ config: repos.config });
+    // 偏好存库：服务重启后按上次选择恢复；各平台防休眠均绑定进程/句柄生命周期，异常退出时自动释放。
+    keepAwake = new KeepAwakeService({ config: repos.config, env });
     await keepAwake.restore();
     localeService = new LocaleService({ config: repos.config });
     await localeService.load();

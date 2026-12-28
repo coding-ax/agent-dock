@@ -77,6 +77,7 @@ const cliBridge = requireCjs('./cli-bridge.cjs') as {
     isolatedProfile?: boolean;
     useElectronRunAsNode?: boolean;
     shellPathValue?: string;
+    keepAwakeBridge?: { url: string; token: string } | null;
   }): NodeJS.ProcessEnv;
   clearDesktopDaemonStateIfOwned(daemonDir: string, pid?: number): void;
 };
@@ -291,6 +292,8 @@ describe('desktop CLI bridge (macOS + Windows)', () => {
         AGENTDOCK_DAEMONIZED: '1',
         AGENTDOCK_DAEMON_CWD: 'C:\\OldDaemon',
         AGENTDOCK_DAEMON_DIR: 'C:\\OldDaemon\\.agentdock\\daemon',
+        AGENTDOCK_DESKTOP_KEEP_AWAKE_URL: 'http://127.0.0.1:11111',
+        AGENTDOCK_DESKTOP_KEEP_AWAKE_TOKEN: 'stale-token',
         agentdock_session_id: 'ses_parent',
         agentdock_database: 'C:\\OldDaemon\\.agentdock\\agentdock.db',
         agentdock_group_tools_token: 'v1.secret'
@@ -319,10 +322,27 @@ describe('desktop CLI bridge (macOS + Windows)', () => {
     expect(serverEnv.AGENTDOCK_WEB_AUTH).toBe('on');
     expect(serverEnv).not.toHaveProperty('AGENTDOCK_DAEMONIZED');
     expect(serverEnv).not.toHaveProperty('AGENTDOCK_DAEMON_CWD');
+    expect(serverEnv).not.toHaveProperty('AGENTDOCK_DESKTOP_KEEP_AWAKE_URL');
+    expect(serverEnv).not.toHaveProperty('AGENTDOCK_DESKTOP_KEEP_AWAKE_TOKEN');
     expect(serverEnv).not.toHaveProperty('agentdock_session_id');
     expect(serverEnv).not.toHaveProperty('agentdock_database');
     expect(serverEnv).not.toHaveProperty('agentdock_group_tools_token');
     expect(serverEnv).not.toHaveProperty('ELECTRON_RUN_AS_NODE');
+
+    const withKeepAwake = cliBridge.buildDesktopServerEnv({
+      platform: 'win32',
+      home: 'C:\\Users\\Alice',
+      baseEnv: {},
+      bridge: {
+        shimDir: 'C:\\Users\\Alice\\AppData\\Roaming\\AgentDock\\data\\bin',
+        daemonDir: 'C:\\Users\\Alice\\AppData\\Roaming\\AgentDock\\data\\daemon',
+        boundCliCommand: 'agent-dock'
+      },
+      instanceToken: 'inst-456',
+      keepAwakeBridge: { url: 'http://127.0.0.1:49210', token: 'fresh-keep-awake-token' }
+    });
+    expect(withKeepAwake.AGENTDOCK_DESKTOP_KEEP_AWAKE_URL).toBe('http://127.0.0.1:49210');
+    expect(withKeepAwake.AGENTDOCK_DESKTOP_KEEP_AWAKE_TOKEN).toBe('fresh-keep-awake-token');
   });
 
   it('clears desktop daemon state only when owned by the exiting server PID', () => {

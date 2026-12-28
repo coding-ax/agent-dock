@@ -452,13 +452,13 @@ describe('env-registry query, grouping, formatting & reading helpers', () => {
 
     const sensitiveVars = listEnvVars({ sensitive: true });
     expect(sensitiveVars.map(entry => entry.key)).toEqual(
-      expect.arrayContaining(['LARK_APP_SECRET', 'AGENTDOCK_AGENTS_JSON', 'AGENTDOCK_DESKTOP_INSTANCE', 'agentdock_group_tools_token'])
+      expect.arrayContaining(['LARK_APP_SECRET', 'AGENTDOCK_AGENTS_JSON', 'AGENTDOCK_DESKTOP_INSTANCE', 'AGENTDOCK_DESKTOP_KEEP_AWAKE_TOKEN', 'agentdock_group_tools_token'])
     );
 
     const byCategory = groupEnvVarsByCategory();
     const sumByCategory = Object.values(byCategory).reduce((acc, items) => acc + items.length, 0);
     expect(sumByCategory).toBe(ENV_REGISTRY.length);
-    expect(byCategory.internal).toHaveLength(12);
+    expect(byCategory.internal).toHaveLength(14);
     expect(byCategory.outbound).toHaveLength(22);
 
     const byScope = groupEnvVarsByScope();

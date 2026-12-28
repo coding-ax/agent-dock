@@ -18,12 +18,16 @@ const DESKTOP_SHIM_DIR_ENV = 'AGENTDOCK_DESKTOP_SHIM_DIR';
 const DESKTOP_CLI_COMMAND_ENV = 'AGENTDOCK_DESKTOP_CLI_COMMAND';
 const DESKTOP_LOG_FILE_ENV = 'AGENTDOCK_DESKTOP_LOG_FILE';
 const DESKTOP_POINTER_ENABLED_ENV = 'AGENTDOCK_DESKTOP_POINTER_ENABLED';
+const DESKTOP_KEEP_AWAKE_URL_ENV = 'AGENTDOCK_DESKTOP_KEEP_AWAKE_URL';
+const DESKTOP_KEEP_AWAKE_TOKEN_ENV = 'AGENTDOCK_DESKTOP_KEEP_AWAKE_TOKEN';
 
 const INHERITED_ENV_KEYS_TO_STRIP = [
   'AGENTDOCK_DAEMONIZED',
   'AGENTDOCK_DAEMON_CWD',
   'AGENTDOCK_DAEMON_STARTED_AT',
   'AGENTDOCK_DAEMON_DIR',
+  'AGENTDOCK_DESKTOP_KEEP_AWAKE_URL',
+  'AGENTDOCK_DESKTOP_KEEP_AWAKE_TOKEN',
   'agentdock_session_id',
   'agentdock_database',
   'agentdock_group_tools_url',
@@ -454,7 +458,8 @@ function buildDesktopServerEnv({
   logPath,
   isolatedProfile = false,
   useElectronRunAsNode = false,
-  shellPathValue
+  shellPathValue,
+  keepAwakeBridge
 }) {
   const pathApi = pathModuleFor(platform);
   const next = { ...baseEnv };
@@ -477,6 +482,10 @@ function buildDesktopServerEnv({
   withPath[DESKTOP_CLI_COMMAND_ENV] = bridge.boundCliCommand;
   withPath[DESKTOP_POINTER_ENABLED_ENV] = isolatedProfile ? '0' : '1';
   if (logPath) withPath[DESKTOP_LOG_FILE_ENV] = logPath;
+  if (keepAwakeBridge && keepAwakeBridge.url && keepAwakeBridge.token) {
+    withPath[DESKTOP_KEEP_AWAKE_URL_ENV] = keepAwakeBridge.url;
+    withPath[DESKTOP_KEEP_AWAKE_TOKEN_ENV] = keepAwakeBridge.token;
+  }
   if (useElectronRunAsNode) {
     withPath.ELECTRON_RUN_AS_NODE = '1';
   }
@@ -508,6 +517,8 @@ module.exports = {
   DESKTOP_CLI_COMMAND_ENV,
   DESKTOP_LOG_FILE_ENV,
   DESKTOP_POINTER_ENABLED_ENV,
+  DESKTOP_KEEP_AWAKE_URL_ENV,
+  DESKTOP_KEEP_AWAKE_TOKEN_ENV,
   posixShellQuote,
   isElectronExecutable,
   resolvePathEnvKey,

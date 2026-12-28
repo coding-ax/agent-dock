@@ -30,6 +30,11 @@ import {
 import { quickThemeTooltipLabel, ThemeSegmented } from '../ThemeToggle';
 import { settingsCenterTooltipLabel } from '../SettingsMenu';
 import { summarizeLarkQuickEntry } from '../LarkIcon';
+import {
+  resolveKeepAwakeUnsupportedMessage,
+  resolveKeepDisplayUnsupportedMessage,
+  summarizeKeepAwakeState
+} from '../KeepAwakeToggle';
 
 const CJK_RE = /[\u4e00-\u9fff]/;
 const EN_CJK_ALLOWLIST = new Set<WebMessageKey>([
@@ -207,6 +212,10 @@ describe('Web i18n catalog integrity, AntD/dayjs sync & bilingual Settings searc
     expect(CJK_RE.test(settingsCenterTooltipLabel('available', 'en-US'))).toBe(false);
     expect(CJK_RE.test(quickThemeTooltipLabel('system', 'light', 'Default Light', 'en-US'))).toBe(false);
     expect(CJK_RE.test(summarizeLarkQuickEntry({ bots: [], listeningDisabled: false }, 'en-US').tooltip)).toBe(false);
+    expect(CJK_RE.test(resolveKeepAwakeUnsupportedMessage({ supported: false, enabled: false, keepDisplay: false, reasonCode: 'missing_linux_inhibitor' }, 'en-US'))).toBe(false);
+    expect(CJK_RE.test(resolveKeepAwakeUnsupportedMessage({ supported: false, enabled: false, keepDisplay: false, reasonCode: 'missing_windows_helper' }, 'en-US'))).toBe(false);
+    expect(CJK_RE.test(resolveKeepDisplayUnsupportedMessage({ supported: true, enabled: true, keepDisplay: false, capabilities: { preventSleep: true, keepDisplay: false, keepDisplayReasonCode: 'linux_headless_no_display' } }, 'en-US'))).toBe(false);
+    expect(CJK_RE.test(summarizeKeepAwakeState({ enabled: true, data: { supported: true, enabled: true, keepDisplay: true, keepDisplayActive: true } }, 'en-US').tooltip)).toBe(false);
 
     // Relative time formatting
     const now = Date.parse('2026-11-28T12:00:00Z');

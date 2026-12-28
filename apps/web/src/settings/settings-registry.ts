@@ -340,7 +340,7 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     category: 'general',
     section: 'power',
     fieldAnchor: 'keep-awake',
-    keywords: ['永不休眠', '休眠', '屏幕常亮', '常亮', '熄屏', '电源', '防休眠', 'xiumian', 'yongbuxiumian', 'pingmuchangliang', 'changliang', 'xiping', 'dianyuan', 'ybxm', 'pmcl', 'xm', 'caffeinate', 'awake', 'display', 'sleep', 'power']
+    keywords: ['永不休眠', '休眠', '屏幕常亮', '常亮', '熄屏', '息屏', '永不息屏', '不息屏', '电源', '防休眠', 'xiumian', 'yongbuxiumian', 'pingmuchangliang', 'changliang', 'xiping', 'yongbuxiping', 'buxiping', 'dianyuan', 'ybxm', 'ybxp', 'pmcl', 'xm', 'caffeinate', 'awake', 'display', 'screen', 'screensaver', 'sleep', 'power', 'windows', 'linux', 'macos']
   },
   {
     id: 'autostart',

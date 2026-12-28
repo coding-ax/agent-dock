@@ -19,7 +19,7 @@ export interface SystemRoutesOptions {
   discoverSkills?: typeof discoverSkills;
   /** 开机自启（macOS launchd）；未提供时接口返回 supported:false。 */
   autostart?: AutostartService;
-  /** 运行时永不休眠（macOS caffeinate）；未提供时接口返回 supported:false。 */
+  /** 运行时永不休眠（跨平台 macOS / Windows / Linux / 桌面端）；未提供时接口返回 supported:false。 */
   keepAwake?: KeepAwakeService;
   /** 全局界面与飞书卡片语言偏好持久化服务。 */
   locale?: LocaleService;
@@ -119,7 +119,16 @@ export async function registerSystemRoutes(
     try { return enabled ? await options.autostart.enable() : await options.autostart.disable(); }
     catch (error) { return reply.code(409).send({ error: { code: 'AUTOSTART_FAILED', message: error instanceof Error ? error.message : String(error) } }); }
   });
-  app.get('/api/system/keep-awake', async () => options.keepAwake?.status() ?? { supported: false, enabled: false, keepDisplay: false, reason: '当前运行方式不支持' });
+  app.get('/api/system/keep-awake', async () => options.keepAwake?.status() ?? {
+    supported: false,
+    enabled: false,
+    keepDisplay: false,
+    keepDisplayActive: false,
+    reasonCode: 'runtime_mode_unsupported',
+    reason: '当前运行方式暂不支持防休眠控制。',
+    capabilities: { preventSleep: false, keepDisplay: false },
+    backend: 'none'
+  });
   app.put<{ Body: { enabled?: unknown; keepDisplay?: unknown } }>('/api/system/keep-awake', async (request, reply) => {
     const body = request.body ?? {};
     const { enabled, keepDisplay } = body;

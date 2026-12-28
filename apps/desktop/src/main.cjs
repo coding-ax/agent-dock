@@ -15,7 +15,7 @@
  * installers and code-signing hooks in electron-builder with no extra work.
  */
 
-const { app, BrowserWindow, Menu, Notification, clipboard, dialog, ipcMain, shell, screen } = require('electron');
+const { app, BrowserWindow, Menu, Notification, clipboard, dialog, ipcMain, powerSaveBlocker, shell, screen } = require('electron');
 const { spawn, spawnSync } = require('node:child_process');
 const crypto = require('node:crypto');
 const fs = require('node:fs');
@@ -23,6 +23,7 @@ const http = require('node:http');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { createDesktopKeepAwakeBridge } = require('./keep-awake.cjs');
 const { buildReleaseUrl, createUpdaterController, inspectMacSigning } = require('./updater.cjs');
 const {
   buildDesktopServerEnv,
@@ -66,6 +67,7 @@ const state = {
   starting: null,
   installingUpdate: false,
   updater: null,
+  keepAwakeBridge: null,
   recentLog: [],
   activeNotifications: new Map()
 };
@@ -654,7 +656,8 @@ async function startDaemon() {
         logPath: state.logPath,
         isolatedProfile,
         useElectronRunAsNode,
-        shellPathValue: PATH
+        shellPathValue: PATH,
+        keepAwakeBridge: state.keepAwakeBridge?.connectionInfo?.() ?? null
       });
       const child = spawn(node, args, {
         cwd: app.isPackaged ? dataDir : path.dirname(cli),
@@ -679,7 +682,10 @@ async function startDaemon() {
       child.once('exit', (code, signal) => {
         log(`服务进程退出：code=${code ?? 'null'} signal=${signal ?? 'null'}`);
         clearDesktopDaemonStateIfOwned(bridge.daemonDir, child.pid);
-        if (state.child === child) state.child = null;
+        if (state.child === child) {
+          state.child = null;
+          state.keepAwakeBridge?.release();
+        }
         // During startup the boot/restart path owns the error dialog; showing one
         // here as well would stack two dialogs for the same exit.
         if (state.quitting || state.restarting || state.starting || state.installingUpdate) return;
@@ -716,6 +722,7 @@ async function stopDaemon({ forRestart = false } = {}) {
   if (forRestart) state.restarting = true;
   const child = state.child;
   state.child = null;
+  state.keepAwakeBridge?.release();
   if (!child || child.exitCode !== null) {
     if (forRestart) state.restarting = false;
     return;
@@ -985,6 +992,19 @@ async function boot() {
   registerProjectIpc();
   registerClipboardIpc();
   registerNotificationIpc();
+  try {
+    state.keepAwakeBridge = await createDesktopKeepAwakeBridge({
+      powerSaveBlocker,
+      platform: process.platform,
+      log
+    });
+    if (state.keepAwakeBridge.supported) {
+      log('[keep-awake] 已启用桌面原生防休眠桥接');
+    }
+  } catch (error) {
+    log(`[keep-awake] 启动桌面防休眠桥接失败，将回退服务端策略：${error instanceof Error ? error.message : String(error)}`);
+    state.keepAwakeBridge = null;
+  }
   setUpdater();
   const win = createWindow();
   try {
@@ -1065,10 +1085,12 @@ if (!gotLock) {
     event.preventDefault();
     state.quitting = true;
     log('退出：停止本地服务');
-    void stopDaemon().finally(() => {
-      try { state.logStream?.end(); } catch { /* ignore */ }
-      app.exit(0);
-    });
+    void stopDaemon()
+      .then(() => state.keepAwakeBridge?.close())
+      .finally(() => {
+        try { state.logStream?.end(); } catch { /* ignore */ }
+        app.exit(0);
+      });
   });
 
   for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
