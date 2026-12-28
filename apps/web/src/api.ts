@@ -50,6 +50,12 @@ import type {
   HerdrInstallPhase,
   HerdrInstallState,
   HerdrProbeStatus,
+  KeepAwakeBackendId,
+  KeepAwakeCapabilities,
+  KeepAwakePlatform,
+  KeepAwakeReasonCode,
+  KeepAwakeStatus,
+  KeepAwakeUpdateInput,
   LarkSuperagentConfig,
   LarkSuperagentConfigInput,
   LarkSuperagentDeliveryFormat,
@@ -216,6 +222,12 @@ export type {
   HerdrInstallPhase,
   HerdrInstallState,
   HerdrProbeStatus,
+  KeepAwakeBackendId,
+  KeepAwakeCapabilities,
+  KeepAwakePlatform,
+  KeepAwakeReasonCode,
+  KeepAwakeStatus,
+  KeepAwakeUpdateInput,
   LarkSuperagentConfig,
   LarkSuperagentConfigInput,
   LarkSuperagentDeliveryFormat,
@@ -1248,7 +1260,6 @@ export type FsDirsResponse = {
 export type RegisterProjectResult = { project: Project; created: boolean };
 export type RemoveProjectResult = { removed: boolean; cwd: string; archivedSessions: Session[] };
 export type AutostartStatus = { supported: boolean; enabled: boolean; reason?: string; plistPath?: string; entrypoint?: string };
-export type KeepAwakeStatus = { supported: boolean; enabled: boolean; keepDisplay: boolean; reason?: string };
 export type {
   AutoUpdateLastAction,
   AutoUpdatePolicy,

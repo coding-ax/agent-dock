@@ -32,6 +32,7 @@ export * from './project-summary.js';
 export * from './startup-flags.js';
 export * from './env-registry.js';
 export * from './voice.js';
+export * from './keep-awake.js';
 import type { BoardRepository } from './boards.js';
 import type { ProjectMetaPatch, ProjectSummaryRecord } from './project-summary.js';
 import type { TaskRecoveryRepository } from './task-recovery.js';

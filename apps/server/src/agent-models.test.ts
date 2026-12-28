@@ -347,21 +347,21 @@ describe('OMP CLI model discovery (#112)', () => {
       '┌────────────────────┬─────────┬─────────┬────────────────┬────────┐',
       '│ model              │ context │ max-out │ thinking       │ images │',
       '├────────────────────┼─────────┼─────────┼────────────────┼────────┤',
-      '│ doubao/glm-5-3     │    300K │    131K │ low,high,max   │ yes    │',
-      '│ doubao/plain-chat  │    128K │     16K │ -              │ no     │',
+      '│ openrouter/glm-5-3 │    300K │    131K │ low,high,max   │ yes    │',
+      '│ openrouter/plain   │    128K │     16K │ -              │ no     │',
       '└────────────────────┴─────────┴─────────┴────────────────┴────────┘'
     ].join('\n');
     const fallbackParsed = parseOmpModelsOutput(tableOutput);
     expect(fallbackParsed.models).toEqual([
-      { id: 'magpie/doubao/glm-5-3', name: 'doubao/glm-5-3' },
-      { id: 'magpie/doubao/plain-chat', name: 'doubao/plain-chat' }
+      { id: 'magpie/openrouter/glm-5-3', name: 'openrouter/glm-5-3' },
+      { id: 'magpie/openrouter/plain', name: 'openrouter/plain' }
     ]);
-    expect(fallbackParsed.thinkingByKey.get('magpie/doubao/glm-5-3')).toEqual([
+    expect(fallbackParsed.thinkingByKey.get('magpie/openrouter/glm-5-3')).toEqual([
       { id: 'low', name: 'low' },
       { id: 'high', name: 'high' },
       { id: 'max', name: 'max' }
     ]);
-    expect(fallbackParsed.thinkingByKey.has('magpie/doubao/plain-chat')).toBe(false);
+    expect(fallbackParsed.thinkingByKey.has('magpie/openrouter/plain')).toBe(false);
   });
 
   it('extracts defaultModel and defaultThinkingLevel from OMP config.yml', () => {
@@ -369,7 +369,7 @@ describe('OMP CLI model discovery (#112)', () => {
 # OMP config
 modelRoles:
   default: "magpie/cpa/claude-sonnet-5-5" # comment
-  fast: magpie/doubao/auto
+  fast: magpie/openrouter/auto
 defaultThinkingLevel: high
 `)).toEqual({
       defaultModel: 'magpie/cpa/claude-sonnet-5-5',
@@ -403,8 +403,8 @@ defaultThinkingLevel: high
           {
             provider: 'magpie',
             kind: 'chat',
-            id: 'doubao/auto',
-            selector: 'magpie/doubao/auto',
+            id: 'openrouter/auto',
+            selector: 'magpie/openrouter/auto',
             name: '自动',
             thinking: ['low', 'medium']
           }
@@ -443,7 +443,7 @@ exit 1
       expect(first).toEqual({
         models: [
           { id: 'magpie/cpa/claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
-          { id: 'magpie/doubao/auto', name: '自动' }
+          { id: 'magpie/openrouter/auto', name: '自动' }
         ],
         defaultModel: 'magpie/cpa/claude-sonnet-5-5',
         reasoningEfforts: [
@@ -464,8 +464,8 @@ exit 1
       expect(cachedHit).toEqual(first);
       expect((await readFile(spawnLog, 'utf8')).trim().split('\n')).toHaveLength(1);
 
-      // 请求指定模型时返回该模型对应的 thinking 列表（doubao/auto 仅支持 low/medium，不返回不匹配的 high 默认值）。
-      const specific = await discoverAgentModels(agent, 'magpie/doubao/auto', false, 'herder', { now });
+      // 请求指定模型时返回该模型对应的 thinking 列表（openrouter/auto 仅支持 low/medium，不返回不匹配的 high 默认值）。
+      const specific = await discoverAgentModels(agent, 'magpie/openrouter/auto', false, 'herder', { now });
       expect(specific.reasoningEfforts).toEqual([
         { id: 'low', name: 'low' },
         { id: 'medium', name: 'medium' }
@@ -518,7 +518,7 @@ magpie (1)
 ┌────────────────────┬─────────┬─────────┬──────────────┬────────┐
 │ model              │ context │ max-out │ thinking     │ images │
 ├────────────────────┼─────────┼─────────┼──────────────┼────────┤
-│ doubao/glm-5-3     │    300K │    131K │ low,high     │ yes    │
+│ openrouter/glm-5-3 │    300K │    131K │ low,high     │ yes    │
 └────────────────────┴─────────┴─────────┴──────────────┴────────┘
 EOF
 `, 'utf8');
@@ -541,7 +541,7 @@ EOF
       const result = await discoverAgentModels(agent, undefined, true, 'herder');
       expect(result).toMatchObject({
         source: 'cli',
-        models: [{ id: 'magpie/doubao/glm-5-3', name: 'doubao/glm-5-3' }],
+        models: [{ id: 'magpie/openrouter/glm-5-3', name: 'openrouter/glm-5-3' }],
         reasoningEfforts: [{ id: 'low', name: 'low' }, { id: 'high', name: 'high' }]
       });
     } finally {

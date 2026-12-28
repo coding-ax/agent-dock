@@ -472,6 +472,8 @@ describe('settings-registry 5-group / 13-category IA, legacy mapping & field-lev
     expect(searchSettingsItems('飞书 正则')[0]?.category).toBe('lark-regex');
     expect(searchSettingsItems('主题工坊')[0]?.id).toBe('theme-studio');
     expect(searchSettingsItems('屏幕常亮')[0]?.id).toBe('keep-awake');
+    expect(searchSettingsItems('永不息屏')[0]?.id).toBe('keep-awake');
+    expect(searchSettingsItems('keep display', { locale: 'en-US' })[0]?.id).toBe('keep-awake');
     expect(searchSettingsItems('AskUserQuestion')[0]?.id).toBe('output-plugins');
     expect(searchSettingsItems('Herdr')[0]?.id).toBe('execution-engines');
     expect(searchSettingsItems('归档')[0]?.quickAction).toBe('archived');
