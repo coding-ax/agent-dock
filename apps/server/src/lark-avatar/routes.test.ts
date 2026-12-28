@@ -534,6 +534,118 @@ describe('Lark avatar routes', () => {
       });
       expect(badAt.statusCode).toBe(400);
       expect(badAt.json().error.code).toBe('INVALID_INPUT');
+
+      const badMarkdown = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', text: 'hi', markdown: 'true' }
+      });
+      expect(badMarkdown.statusCode).toBe(400);
+      expect(badMarkdown.json().error.code).toBe('INVALID_INPUT');
+
+      const badMarkdownNum = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', text: 'hi', markdown: 1 }
+      });
+      expect(badMarkdownNum.statusCode).toBe(400);
+      expect(badMarkdownNum.json().error.code).toBe('INVALID_INPUT');
+    });
+
+    it('passes markdown flag through, preserves plain text default, supports mixed media, and falls back on HTTP 400 (#212)', async () => {
+      const fake = makeClient();
+      const { app } = await buildApp(fake.client);
+      await login(app);
+
+      // 1) markdown: true 透传
+      const mdResp = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', text: '更新：\n- 项目一\n- 项目二', markdown: true }
+      });
+      expect(mdResp.statusCode).toBe(200);
+      expect(fake.sent[0]).toEqual({
+        chatId: '900001',
+        text: '更新：\n- 项目一\n- 项目二',
+        markdown: true
+      });
+
+      // 2) markdown: false 与缺省保持纯文本行为（不带 markdown 字段）
+      const plainExplicit = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', text: '- 字面量', markdown: false }
+      });
+      expect(plainExplicit.statusCode).toBe(200);
+      expect(fake.sent[1]).toEqual({ chatId: '900001', text: '- 字面量' });
+
+      const plainDefault = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', text: '- 默认纯文本' }
+      });
+      expect(plainDefault.statusCode).toBe(200);
+      expect(fake.sent[2]).toEqual({ chatId: '900001', text: '- 默认纯文本' });
+
+      // 3) 图文混排开启 markdown 时，文本部分同样按富文本发送
+      const mixedResp = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: {
+          chat: '900001',
+          text: '列表：\n1. 第一项',
+          images: ['img_v3_passthrough_md'],
+          markdown: true
+        }
+      });
+      expect(mixedResp.statusCode).toBe(200);
+      expect(fake.sent[3]).toEqual({
+        chatId: '900001',
+        text: '列表：\n1. 第一项',
+        markdown: true
+      });
+
+      // 4) 卡片模式互斥校验（card / stagedMessageId + markdown: true -> 400 CARD_INCOMPATIBLE_OPTIONS）
+      const cardV2 = { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'ok' }] } };
+      const cardConflict = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', card: cardV2, markdown: true }
+      });
+      expect(cardConflict.statusCode).toBe(400);
+      expect(cardConflict.json().error.code).toBe('CARD_INCOMPATIBLE_OPTIONS');
+
+      const stagedConflict = await app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', stagedMessageId: '7900101', markdown: true }
+      });
+      expect(stagedConflict.statusCode).toBe(400);
+      expect(stagedConflict.json().error.code).toBe('CARD_INCOMPATIBLE_OPTIONS');
+
+      // 5) 网关 HTTP 400 拒绝富文本 -> 自动降级纯文本重发并返回 200
+      const fbCalls: Array<{ text: string; markdown?: boolean }> = [];
+      const fbFake = makeClient();
+      fbFake.client.sendText = async body => {
+        fbCalls.push({ text: body.text, markdown: body.markdown });
+        if (body.markdown) {
+          throw new LarkProtocolError('LARK_GATEWAY_HTTP', 'HTTP 400: unmarshal failed', 400);
+        }
+        return { messageId: 'om_fb_ok' };
+      };
+      const fbApp = await buildApp(fbFake.client);
+      await login(fbApp.app);
+      const fbResp = await fbApp.app.inject({
+        method: 'POST',
+        url: '/api/lark-avatar/send',
+        payload: { chat: '900001', text: '- 降级测试', markdown: true }
+      });
+      expect(fbResp.statusCode).toBe(200);
+      expect(fbResp.json()).toMatchObject({ ok: true, messageId: 'om_fb_ok' });
+      expect(fbCalls).toEqual([
+        { text: '- 降级测试', markdown: true },
+        { text: '- 降级测试', markdown: false }
+      ]);
     });
 
     it('maps missing login, missing chats, ambiguity and unmappable oc ids to 401/404/409/404', async () => {

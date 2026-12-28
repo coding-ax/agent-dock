@@ -182,6 +182,8 @@ describe('lark avatar send CLI', () => {
     expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, image: ['./a.png'] })).toThrow(/不能与/);
     expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, file: ['./a.pdf'] })).toThrow(/不能与/);
     expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, at: ['张三'] })).toThrow(/不支持 --at/);
+    expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, markdown: true })).toThrow(/不支持 --markdown/);
+    expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', stagedMessageId: '7900101', markdown: true })).toThrow(/不支持 --markdown/);
     expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, replyTo: 'om_1' })).toThrow(/不支持引用回复/);
     expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', card: validCard, inThread: true })).toThrow(/需要同时提供 --reply-to/);
     expect(() => buildLarkAvatarSendInput({ chat: 'oc_1', text: 'hi', bot: 'cli_1' })).toThrow(/仅支持在发送交互卡片/);
@@ -190,6 +192,47 @@ describe('lark avatar send CLI', () => {
       chat: 'oc_1',
       card: '{"schema":"2.0","config":{"enable_forward":false},"body":{"elements":[{"tag":"markdown","content":"x"}]}}'
     })).toThrow(/enable_forward/);
+  });
+
+  it('maps --markdown only when enabled and preserves plain text default (#212)', () => {
+    expect(buildLarkAvatarSendInput({
+      chat: '发布群',
+      text: '变更：\n- 修复问题\n- 补充单测',
+      markdown: true
+    })).toEqual({
+      chat: '发布群',
+      text: '变更：\n- 修复问题\n- 补充单测',
+      markdown: true
+    });
+
+    expect(buildLarkAvatarSendInput({
+      chat: '发布群',
+      text: '列表：\n1. 第一项',
+      image: ['img_v3_key_1'],
+      markdown: true
+    })).toEqual({
+      chat: '发布群',
+      text: '列表：\n1. 第一项',
+      images: ['img_v3_key_1'],
+      markdown: true
+    });
+
+    expect(buildLarkAvatarSendInput({
+      chat: '发布群',
+      text: '- 保持纯文本'
+    })).toEqual({
+      chat: '发布群',
+      text: '- 保持纯文本'
+    });
+
+    expect(buildLarkAvatarSendInput({
+      chat: '发布群',
+      text: '- 显式关闭',
+      markdown: false
+    })).toEqual({
+      chat: '发布群',
+      text: '- 显式关闭'
+    });
   });
 
   it('formats card send results with staged message metadata and callback guidance', () => {
