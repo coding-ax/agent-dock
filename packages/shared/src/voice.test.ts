@@ -2,10 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   buildDiscussHandoffPrompt,
   buildVoiceTurnStyleHint,
+  DEFAULT_LOCAL_STT_MODEL_ID,
+  DEFAULT_LOCAL_TTS_MODEL_ID,
+  DEFAULT_PUBLIC_VOICE_CONFIG,
   filterSpokenText,
+  findLocalVoiceModelSpec,
   isSpeakableAssistantEvent,
+  LOCAL_TTS_SPEAKER_PRESETS,
+  LOCAL_VOICE_MODEL_CATALOG,
+  pickVoiceProgressCue,
   SentenceChunker,
-  synthesizeDiscussBrief
+  synthesizeDiscussBrief,
+  VOICE_SILENCE_PRESETS
 } from './voice.js';
 
 describe('isSpeakableAssistantEvent', () => {
@@ -146,5 +154,25 @@ describe('Voice style hints & Discuss->Handoff brief helpers', () => {
     const handoff = buildDiscussHandoffPrompt(brief.markdown, 'zh-CN');
     expect(handoff).toContain('请按以下语音讨论对齐的需求摘要直接落地执行');
     expect(handoff).toContain('核心诉求');
+  });
+
+  it('exposes built-in local STT/TTS model catalog, hands-free defaults, and bilingual progress cues', () => {
+    expect(DEFAULT_PUBLIC_VOICE_CONFIG.handsFree).toBe(true);
+    expect(DEFAULT_PUBLIC_VOICE_CONFIG.silenceCommitMs).toBeGreaterThanOrEqual(2200);
+    expect(DEFAULT_PUBLIC_VOICE_CONFIG.progressFeedback).toBe(true);
+    expect(VOICE_SILENCE_PRESETS.some(p => p.ms === DEFAULT_PUBLIC_VOICE_CONFIG.silenceCommitMs)).toBe(true);
+    expect(LOCAL_TTS_SPEAKER_PRESETS.length).toBeGreaterThanOrEqual(5);
+
+    const sttSpec = findLocalVoiceModelSpec(DEFAULT_LOCAL_STT_MODEL_ID);
+    const ttsSpec = findLocalVoiceModelSpec(DEFAULT_LOCAL_TTS_MODEL_ID);
+    expect(sttSpec?.kind).toBe('stt');
+    expect(ttsSpec?.kind).toBe('tts');
+    expect(sttSpec?.mirrorUrls.length).toBeGreaterThan(0);
+    expect(ttsSpec?.mirrorUrls.length).toBeGreaterThan(0);
+    expect(LOCAL_VOICE_MODEL_CATALOG).toHaveLength(2);
+
+    expect(pickVoiceProgressCue('tool', 0, 'zh-CN')).toBe('好，我查一下。');
+    expect(pickVoiceProgressCue('thinking', 0, 'en-US')).toContain('think');
+    expect(pickVoiceProgressCue('tool', 99, 'en-US')).toBeTruthy();
   });
 });

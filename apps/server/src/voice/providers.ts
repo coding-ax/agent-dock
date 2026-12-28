@@ -416,6 +416,9 @@ export async function synthesizeTtsStream(
   req: SynthesizeTtsRequest,
   fetcher: VoiceFetch = globalThis.fetch
 ): Promise<SynthesizedAudioStream> {
+  if (req.provider === 'local') {
+    throw new RuntimeError('VOICE_LOCAL_MODEL_NOT_READY', '内置本地语音合成需由本地模型引擎处理。', 409);
+  }
   if (req.provider === 'openai') {
     return synthesizeOpenAiTtsStream(
       { text: req.text, speed: req.speed, config: req.openai, signal: req.signal },
@@ -438,6 +441,9 @@ export async function transcribeVoiceAudio(
   const { config, audioBuffer, mimeType, language, signal } = req;
   if (config.provider === 'none') {
     throw new RuntimeError('VOICE_STT_NOT_CONFIGURED', '未启用服务端语音转文字（STT），可直接使用浏览器语音识别或系统语音输入法。', 409);
+  }
+  if (config.provider === 'local') {
+    throw new RuntimeError('VOICE_LOCAL_MODEL_NOT_READY', '内置本地语音识别需由本地模型引擎处理。', 409);
   }
   const apiKey = config.apiKey.trim();
   if (!apiKey) {

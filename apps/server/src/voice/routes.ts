@@ -1,6 +1,10 @@
 import { Readable } from 'node:stream';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { RuntimeError, type Locale } from '@agent-dock/agent-dock-shared';
+import {
+  RuntimeError,
+  type Locale,
+  type VoiceLocalDownloadMirror
+} from '@agent-dock/agent-dock-shared';
 import type { VoiceConfigInput, VoiceService } from './service.js';
 
 function createRequestAbortController(request: FastifyRequest, reply: FastifyReply): {
@@ -69,6 +73,95 @@ export async function registerVoiceRoutes(
     reply.header('Cache-Control', 'no-store');
     return service.saveConfig(request.body);
   });
+
+  app.post<{ Body: { locale?: Locale; draft?: VoiceConfigInput } }>(
+    '/api/system/voice/check',
+    async (request, reply) => {
+      assertMasterAccess(request);
+      reply.header('Cache-Control', 'no-store');
+      const { controller, cleanup } = createRequestAbortController(request, reply);
+      try {
+        return await service.checkConnectivity(request.body ?? {}, controller.signal);
+      } finally {
+        cleanup();
+      }
+    }
+  );
+
+  app.get('/api/system/voice/models', async (_request, reply) => {
+    reply.header('Cache-Control', 'no-store');
+    return service.getLocalModelsState();
+  });
+
+  app.get('/api/system/voice/models/events', async (request, reply) => {
+    reply.hijack();
+    const res = reply.raw;
+    res.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    });
+
+    const writeEvent = (snapshot: unknown) => {
+      if (res.writableEnded || res.destroyed) return;
+      try {
+        res.write(`event: models_state\ndata: ${JSON.stringify(snapshot)}\n\n`);
+      } catch { /* client disconnected */ }
+    };
+
+    const initial = await service.getLocalModelsState();
+    writeEvent(initial);
+
+    const unsubscribe = service.subscribeLocalModels(snapshot => {
+      writeEvent(snapshot);
+    });
+    const heartbeat = setInterval(() => {
+      if (res.writableEnded || res.destroyed) return;
+      try { res.write(': ping\n\n'); } catch { /* ignore */ }
+    }, 15_000);
+    heartbeat.unref?.();
+
+    const cleanup = () => {
+      clearInterval(heartbeat);
+      unsubscribe();
+    };
+    request.raw.once('close', cleanup);
+    res.once('close', cleanup);
+  });
+
+  app.post('/api/system/voice/models/check', async (request, reply) => {
+    assertMasterAccess(request);
+    reply.header('Cache-Control', 'no-store');
+    return service.checkLocalModels();
+  });
+
+  app.post<{ Body: { modelId?: string; modelIds?: string[]; mirror?: VoiceLocalDownloadMirror; force?: boolean } }>(
+    '/api/system/voice/models/download',
+    async (request, reply) => {
+      assertMasterAccess(request);
+      reply.header('Cache-Control', 'no-store');
+      return service.startLocalModelDownload(request.body ?? {});
+    }
+  );
+
+  app.post<{ Params: { id: string } }>(
+    '/api/system/voice/models/:id/cancel',
+    async (request, reply) => {
+      assertMasterAccess(request);
+      reply.header('Cache-Control', 'no-store');
+      return service.cancelLocalModelDownload(request.params.id);
+    }
+  );
+
+  app.delete<{ Params: { id: string } }>(
+    '/api/system/voice/models/:id',
+    async (request, reply) => {
+      assertMasterAccess(request);
+      reply.header('Cache-Control', 'no-store');
+      return service.deleteLocalModel(request.params.id);
+    }
+  );
 
   app.post<{ Body: { text?: string; locale?: Locale; speed?: number; filter?: boolean } }>(
     '/api/system/voice/tts',

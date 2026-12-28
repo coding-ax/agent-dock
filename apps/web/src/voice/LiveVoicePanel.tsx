@@ -1,18 +1,21 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowRight,
-  Hand,
+  Check,
   Mic,
-  MicOff,
+  PhoneOff,
+  SendHorizontal,
   Settings2,
   Sparkles,
+  Square,
   VolumeX,
   X
 } from 'lucide-react';
 import {
   buildDiscussHandoffPrompt,
   synthesizeDiscussBrief,
+  VOICE_PROGRESS_CUE_MESSAGE_ID,
   type PublicVoiceConfig,
   type VoiceConversationMode,
   type VoiceDiscussionTurn
@@ -23,6 +26,7 @@ import { HoverTooltip } from '../HoverTooltip';
 import { useBi, useLocale } from '../i18n';
 import { Spinner } from '../Loaders';
 import { useVoicePlaybackState, voicePlaybackController } from './playback-controller';
+import { VoiceProgressReassuranceController, type VoiceProgressStage } from './progress-reassurance';
 import { useVoiceInput } from './useVoiceInput';
 
 export interface LiveVoicePanelProps {
@@ -33,8 +37,12 @@ export interface LiveVoicePanelProps {
   mode: VoiceConversationMode;
   onModeChange(mode: VoiceConversationMode): void;
   sessionBusy: boolean;
-  /** True when the agent is currently thinking or executing tools (always muted). */
+  /** True when the agent is currently thinking or executing tools. */
   thinkingOrToolActive: boolean;
+  /** Optional fine-grained stage when thinking/running a tool. */
+  agentStage?: VoiceProgressStage | null;
+  /** Optional count of queued tasks waiting behind the active run. */
+  queuedCount?: number;
   /** Recent turns collected during Discuss mode for live Brief synthesis. */
   discussionTurns: readonly VoiceDiscussionTurn[];
   onSendVoiceMessage(prompt: string, options: { mode: VoiceConversationMode; interruptAgent: boolean }): void;
@@ -42,6 +50,11 @@ export interface LiveVoicePanelProps {
   onInterruptAgent(): void;
   onOpenVoiceSettings(): void;
   onClose(): void;
+}
+
+interface SentNoticeState {
+  text: string;
+  action: 'sent' | 'interrupted' | 'queued';
 }
 
 function HairlineWave({ active }: { active: boolean }) {
@@ -53,11 +66,10 @@ function HairlineWave({ active }: { active: boolean }) {
 }
 
 /**
- * Ultra-slim, low-intrusion Live Voice floating bar sitting quietly above AgentDock's Composer.
- * - Closed by default; never steals visual focus from the primary conversation.
- * - In "Direct" mode: collapses to a single ~38px hairline strip showing a 6px status dot,
- *   inline spoken caption / interim mic transcript, and ghost icon controls (no loud solid pills).
- * - Only expands smoothly into an editable Requirement Brief card when "Discuss" mode is selected.
+ * Slim, hands-free Live Voice control bar sitting cleanly above AgentDock's Composer.
+ * - Keeps mic & VAD continuously online across turns when hands-free is enabled.
+ * - Provides explicit "Send now", instant sent/queued/interrupted confirmation,
+ *   natural thinking/tool progress reassurance, and balanced button alignment on desktop & mobile.
  */
 export function LiveVoicePanel({
   open,
@@ -68,6 +80,8 @@ export function LiveVoicePanel({
   onModeChange,
   sessionBusy,
   thinkingOrToolActive,
+  agentStage = null,
+  queuedCount = 0,
   discussionTurns,
   onSendVoiceMessage,
   onHandoffBrief,
@@ -84,6 +98,12 @@ export function LiveVoicePanel({
   const [briefMarkdown, setBriefMarkdown] = useState('');
   const [handingOff, setHandingOff] = useState(false);
   const [handoffMessage, setHandoffMessage] = useState<string | null>(null);
+  const [sentNotice, setSentNotice] = useState<SentNoticeState | null>(null);
+  const [progressCueText, setProgressCueText] = useState<string | null>(null);
+  const [thinkingElapsedSec, setThinkingElapsedSec] = useState(0);
+
+  const sentTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const progressControllerRef = useRef<VoiceProgressReassuranceController | null>(null);
 
   useEffect(() => {
     setTargetSessionId(current => {
@@ -104,9 +124,11 @@ export function LiveVoicePanel({
   }, [synthesizedBrief.markdown, briefEdited]);
 
   const isAudioActive = playback.status === 'speaking' || playback.status === 'loading';
+  const isSpeakingRealProse = isAudioActive && playback.activeMessageId !== VOICE_PROGRESS_CUE_MESSAGE_ID;
 
   const handleBargeIn = useCallback((alsoInterruptAgent = false) => {
     voicePlaybackController.interrupt();
+    setProgressCueText(null);
     if (alsoInterruptAgent && sessionBusy) {
       onInterruptAgent();
     }
@@ -116,17 +138,104 @@ export function LiveVoicePanel({
     const trimmed = rawText.trim();
     if (!trimmed) return;
     voicePlaybackController.interrupt();
-    onSendVoiceMessage(trimmed, { mode, interruptAgent: sessionBusy });
+    setProgressCueText(null);
+    const shouldInterrupt = sessionBusy && voiceConfig.interruptPolicy === 'interrupt';
+    onSendVoiceMessage(trimmed, { mode, interruptAgent: shouldInterrupt });
     setHandoffMessage(null);
-  }, [mode, onSendVoiceMessage, sessionBusy]);
+
+    if (sentTimerRef.current) clearTimeout(sentTimerRef.current);
+    setSentNotice({
+      text: trimmed,
+      action: !sessionBusy ? 'sent' : shouldInterrupt ? 'interrupted' : 'queued'
+    });
+    sentTimerRef.current = setTimeout(() => {
+      setSentNotice(null);
+      sentTimerRef.current = null;
+    }, 3200);
+  }, [mode, onSendVoiceMessage, sessionBusy, voiceConfig.interruptPolicy]);
+
+  useEffect(() => () => {
+    if (sentTimerRef.current) clearTimeout(sentTimerRef.current);
+  }, []);
 
   const voiceInput = useVoiceInput({
     locale,
     serverSttConfigured: voiceConfig.sttConfigured,
+    sttProvider: voiceConfig.stt.provider,
+    handsFree: voiceConfig.handsFree,
+    silenceCommitMs: voiceConfig.silenceCommitMs,
+    bargeInSensitivity: voiceConfig.bargeInSensitivity,
     isAssistantSpeaking: isAudioActive,
     onBargeIn: () => handleBargeIn(false),
     onTranscript: handleTranscriptReady
   });
+
+  const userSpeakingRef = useRef(false);
+  userSpeakingRef.current = voiceInput.status === 'speaking' || voiceInput.hasCapturedSpeech;
+  const speakingRealProseRef = useRef(false);
+  speakingRealProseRef.current = isSpeakingRealProse;
+  const voiceConfigRef = useRef(voiceConfig);
+  voiceConfigRef.current = voiceConfig;
+  const localeRef = useRef(locale);
+  localeRef.current = locale;
+
+  // Progress reassurance scheduler while Agent is thinking / running tools
+  useEffect(() => {
+    if (!progressControllerRef.current) {
+      progressControllerRef.current = new VoiceProgressReassuranceController({
+        initialDelayMs: 2500,
+        followUpDelayMs: 12000,
+        maxCuesPerTurn: 3,
+        shouldSuppressAudio: () => userSpeakingRef.current || speakingRealProseRef.current,
+        onEmitCue: cue => {
+          setProgressCueText(cue);
+          const cfg = voiceConfigRef.current;
+          if (cfg.enabled && cfg.ttsConfigured && cfg.autoSpeak && cfg.progressFeedback) {
+            voicePlaybackController.enqueue([cue], {
+              locale: localeRef.current,
+              messageId: VOICE_PROGRESS_CUE_MESSAGE_ID
+            });
+          }
+        }
+      });
+    }
+    return () => {
+      progressControllerRef.current?.stop();
+    };
+  }, []);
+
+  const resolvedStage: VoiceProgressStage = agentStage
+    ?? (session.state === 'running_tool' ? 'tool' : 'thinking');
+
+  useEffect(() => {
+    const controller = progressControllerRef.current;
+    if (!controller) return;
+    if (open && voiceConfig.enabled && voiceConfig.progressFeedback && thinkingOrToolActive && !isSpeakingRealProse) {
+      controller.updateContext(resolvedStage, locale);
+      if (!controller.isActive()) {
+        controller.start(resolvedStage, locale);
+      }
+      return;
+    }
+    controller.stop();
+    if (!thinkingOrToolActive) {
+      setProgressCueText(null);
+    }
+  }, [open, voiceConfig.enabled, voiceConfig.progressFeedback, thinkingOrToolActive, isSpeakingRealProse, resolvedStage, locale]);
+
+  // Isolated 1-second elapsed timer solely while thinking/tool stage is active and panel is open
+  useEffect(() => {
+    if (!open || !thinkingOrToolActive) {
+      setThinkingElapsedSec(0);
+      return;
+    }
+    const startedAt = Date.now();
+    setThinkingElapsedSec(0);
+    const id = setInterval(() => {
+      setThinkingElapsedSec(Math.floor((Date.now() - startedAt) / 1000));
+    }, 1000);
+    return () => clearInterval(id);
+  }, [open, thinkingOrToolActive]);
 
   useEffect(() => {
     if (!open) return;
@@ -154,6 +263,9 @@ export function LiveVoicePanel({
   useEffect(() => {
     if (!open) {
       voiceInput.stop();
+      progressControllerRef.current?.stop();
+      setProgressCueText(null);
+      setSentNotice(null);
     }
   }, [open, voiceInput.stop]);
 
@@ -189,43 +301,88 @@ export function LiveVoicePanel({
 
   if (!open) return null;
 
-  const waveActive = playback.status === 'speaking' || voiceInput.status === 'listening';
+  const canCommitNow = voiceInput.callActive && (voiceInput.hasCapturedSpeech || Boolean(voiceInput.interimText.trim()));
+  const waveActive = playback.status === 'speaking' || voiceInput.status === 'speaking' || voiceInput.status === 'listening';
+
   const dotClass = playback.status === 'speaking'
     ? 'bg-emerald-500'
-    : voiceInput.status === 'listening'
+    : voiceInput.status === 'speaking'
       ? 'bg-red-500 animate-pulse'
-      : thinkingOrToolActive
-        ? 'bg-zinc-400'
-        : 'bg-zinc-300';
+      : voiceInput.callActive
+        ? 'bg-emerald-500'
+        : thinkingOrToolActive
+          ? 'bg-amber-500'
+          : 'bg-zinc-300';
+
+  const sentLabel = sentNotice
+    ? (sentNotice.action === 'interrupted'
+      ? L(`已插队发送：${sentNotice.text}`, `Interrupted & sent: ${sentNotice.text}`)
+      : sentNotice.action === 'queued'
+        ? L(`已加入队列：${sentNotice.text}`, `Queued: ${sentNotice.text}`)
+        : L(`已发送：${sentNotice.text}`, `Sent: ${sentNotice.text}`))
+    : null;
+
+  const thinkingLabel = !voiceConfig.progressFeedback
+    ? L('思考中（已静音 Thinking）', 'Thinking (muted)')
+    : progressCueText
+      ? `${progressCueText}${thinkingElapsedSec >= 2 ? ` · ${thinkingElapsedSec}s` : ''}`
+      : resolvedStage === 'tool'
+        ? (thinkingElapsedSec >= 1
+          ? L(`正在执行工具 · ${thinkingElapsedSec}s`, `Running tool · ${thinkingElapsedSec}s`)
+          : L('正在执行工具…', 'Running tool…'))
+        : (thinkingElapsedSec >= 1
+          ? L(`正在思考中 · ${thinkingElapsedSec}s`, `Thinking · ${thinkingElapsedSec}s`)
+          : L('正在思考中…', 'Thinking…'));
 
   const statusLabel = playback.status === 'speaking'
     ? L('播报中', 'Speaking')
     : playback.status === 'loading'
       ? L('合成中…', 'Synthesizing…')
-      : thinkingOrToolActive
-        ? L('思考中（已静音 Thinking）', 'Thinking (muted)')
-        : voiceInput.status === 'listening'
-          ? L('聆听中…', 'Listening…')
-          : voiceInput.status === 'transcribing'
-            ? L('转写中…', 'Transcribing…')
-            : L('语音待命', 'Voice ready');
+      : voiceInput.status === 'transcribing'
+        ? L('转写中…', 'Transcribing…')
+        : voiceInput.status === 'speaking'
+          ? (voiceInput.pausing
+            ? L('停顿思考中… 可继续说或点立即发送', 'Pausing… keep speaking or send now')
+            : L('正在听你说…', 'Listening to you…'))
+          : thinkingOrToolActive
+            ? thinkingLabel
+            : voiceInput.callActive
+              ? (voiceConfig.handsFree
+                ? L('连续通话中 · 直接开口即可', 'Hands-free live · just speak')
+                : L('聆听中…', 'Listening…'))
+              : L('语音待命', 'Voice ready');
 
   const inlineError = playback.error || voiceInput.error || null;
   const inlineSummary = inlineError
     ? inlineError
-    : voiceInput.status === 'listening' && voiceInput.interimText
+    : voiceInput.interimText
       ? voiceInput.interimText
       : playback.status === 'speaking' && playback.activeSentence
         ? playback.activeSentence
-        : !voiceConfig.ttsConfigured
-          ? L('尚未配置商业 TTS 密钥', 'TTS key not configured')
-          : statusLabel;
+        : sentLabel
+          ? sentLabel
+          : !voiceConfig.ttsConfigured
+            ? (voiceConfig.ttsProvider === 'local'
+              ? L('内置语音模型尚未下载', 'Built-in voice model not downloaded')
+              : L('语音播报尚未配置完成', 'Voice output not configured'))
+            : statusLabel;
 
   const inlineSummaryToneClass = inlineError
     ? 'text-red-600'
-    : playback.status === 'speaking' || voiceInput.status === 'listening'
-      ? 'text-zinc-700'
-      : 'text-zinc-500';
+    : sentLabel && !voiceInput.interimText && playback.status !== 'speaking'
+      ? 'text-emerald-700'
+      : playback.status === 'speaking' || voiceInput.status === 'speaking' || voiceInput.callActive
+        ? 'text-zinc-800'
+        : 'text-zinc-500';
+
+  const setupActionLabel = voiceConfig.ttsProvider === 'local'
+    ? L('去下载', 'Download')
+    : L('去配置', 'Configure');
+
+  const showPauseBar = voiceInput.callActive && voiceInput.pausing && voiceInput.silenceProgress > 0;
+  const bottomScale = showPauseBar
+    ? Math.max(0.04, voiceInput.silenceProgress)
+    : Math.max(0.04, voiceInput.level);
 
   return (
     <div className="relative z-10 -mb-1 px-3 pt-1.5 sm:-mb-5 sm:px-8 sm:pt-2">
@@ -233,11 +390,12 @@ export function LiveVoicePanel({
         <section
           data-testid="live-voice-panel"
           data-mode={mode}
+          data-call-active={voiceInput.callActive ? 'true' : 'false'}
           aria-label={L('Live 语音条', 'Live Voice Bar')}
-          className="ui-voice-dock ui-popover relative overflow-hidden rounded-[14px] border border-zinc-200/90 px-2.5 py-1.5 backdrop-blur-xl sm:px-3"
+          className="ui-voice-dock ui-popover relative overflow-hidden rounded-xl border border-zinc-200/90 px-3 py-2 backdrop-blur-xl"
         >
-          {/* Single ultra-slim horizontal row (~38px) */}
-          <div className="flex min-h-[26px] items-center justify-between gap-2">
+          {/* Balanced single horizontal row: status | primary call & context action | divider | utilities */}
+          <div className="flex min-h-[28px] items-center justify-between gap-2">
             <div className="flex min-w-0 flex-1 items-center gap-2">
               <span className={`shrink-0 transition-colors ${waveActive ? 'text-zinc-800' : 'text-zinc-400'}`}>
                 <HairlineWave active={waveActive}/>
@@ -249,21 +407,38 @@ export function LiveVoicePanel({
                 title={inlineSummary}
               >
                 {playback.status === 'loading' || voiceInput.status === 'transcribing' ? (
-                  <Spinner size={10} label={L('处理中', 'Processing')} className="shrink-0 text-zinc-500"/>
+                  <Spinner size={11} label={L('处理中', 'Processing')} className="shrink-0 text-zinc-500"/>
                 ) : inlineError ? (
-                  <AlertCircle size={12} className="shrink-0 text-red-600"/>
-                ) : thinkingOrToolActive && !isAudioActive ? (
-                  <VolumeX size={11.5} className="shrink-0 text-zinc-400"/>
+                  <AlertCircle size={13} className="shrink-0 text-red-600"/>
+                ) : sentLabel && !voiceInput.interimText && playback.status !== 'speaking' ? (
+                  <Check size={13} className="shrink-0 text-emerald-600"/>
+                ) : thinkingOrToolActive && !isAudioActive && !voiceConfig.progressFeedback ? (
+                  <VolumeX size={12} className="shrink-0 text-zinc-400"/>
                 ) : (
                   <span aria-hidden="true" className={`h-1.5 w-1.5 shrink-0 rounded-full ${dotClass}`}/>
                 )}
 
                 <span
-                  data-testid={playback.status === 'speaking' && playback.activeSentence ? 'live-voice-caption' : undefined}
+                  data-testid={
+                    playback.status === 'speaking' && playback.activeSentence
+                      ? 'live-voice-caption'
+                      : sentLabel && !voiceInput.interimText
+                        ? 'live-voice-sent-notice'
+                        : undefined
+                  }
                   className={`min-w-0 truncate text-[12px] leading-4 ${inlineSummaryToneClass}`}
                 >
                   {inlineSummary}
                 </span>
+
+                {queuedCount > 0 && (
+                  <span
+                    data-testid="live-voice-queue-pill"
+                    className="hidden shrink-0 rounded-full border border-zinc-200/85 bg-zinc-50 px-1.5 py-px text-[10.5px] font-medium text-zinc-600 tabular-nums sm:inline-flex"
+                  >
+                    {L(`排队 ${queuedCount}`, `${queuedCount} queued`)}
+                  </span>
+                )}
               </span>
 
               {!voiceConfig.ttsConfigured && (
@@ -271,60 +446,48 @@ export function LiveVoicePanel({
                   type="button"
                   data-testid="voice-setup-notice"
                   onClick={onOpenVoiceSettings}
-                  className="shrink-0 text-[11.5px] font-medium text-zinc-700 underline decoration-zinc-300 underline-offset-2 hover:text-zinc-900"
+                  className="shrink-0 rounded-md px-1.5 py-0.5 text-[11.5px] font-medium text-accent transition-colors hover:bg-accent-soft"
                 >
-                  {L('去配置', 'Configure')}
+                  {setupActionLabel}
                 </button>
               )}
             </div>
 
-            <div className="flex shrink-0 items-center gap-0.5 sm:gap-1">
-              {isAudioActive && (
-                <button
-                  type="button"
-                  data-testid="live-voice-barge-in"
-                  onClick={() => handleBargeIn(false)}
-                  className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-zinc-200/90 bg-transparent px-1.5 text-[11.5px] font-medium text-zinc-700 transition-colors hover:border-red-200 hover:bg-red-50/70 hover:text-red-700 sm:px-2"
-                >
-                  <Hand size={11}/>
-                  <span>{L('打断', 'Stop')}</span>
-                  <span className="hidden font-mono text-[10px] text-zinc-400 sm:inline">Esc</span>
-                </button>
-              )}
-
-              {mode === 'discuss' ? (
-                <button
-                  type="button"
-                  data-testid="voice-mode-direct"
-                  onClick={() => onModeChange('direct')}
-                  className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md bg-zinc-100 px-2 text-[11.5px] font-medium text-zinc-800 transition-colors hover:bg-zinc-200/70"
-                >
-                  <Sparkles size={11} className="shrink-0"/>
-                  <span>{L('先聊需求', 'Discuss')}</span>
-                </button>
-              ) : (
-                <HoverTooltip content={L('切到「先聊需求」整理摘要并一键交给交付 Agent', 'Switch to Discuss mode to draft a brief and hand off')} side="top">
+            <div className="flex shrink-0 items-center gap-1.5">
+              {canCommitNow ? (
+                <HoverTooltip content={L('立刻发送当前说完的话并继续聆听', 'Send current speech immediately and keep listening')} side="top">
                   <button
                     type="button"
-                    data-testid="voice-mode-discuss"
-                    onClick={() => onModeChange('discuss')}
-                    className="ui-press inline-flex h-6 shrink-0 items-center gap-1 rounded-md px-1.5 text-[11.5px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900 sm:px-2"
+                    data-testid="live-voice-commit-now"
+                    onClick={voiceInput.commitNow}
+                    className="ui-press inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-accent px-2.5 text-[12px] font-medium text-accent-fg transition-opacity hover:opacity-90"
                   >
-                    <Sparkles size={11} className="shrink-0"/>
-                    <span>{L('先聊需求', 'Discuss')}</span>
+                    <SendHorizontal size={12}/>
+                    <span>{L('立即发送', 'Send')}</span>
                   </button>
                 </HoverTooltip>
-              )}
+              ) : isAudioActive ? (
+                <HoverTooltip content={L('停止当前播报（Esc 或直接开口也可打断）', 'Stop speaking (or press Esc / just speak)')} side="top">
+                  <button
+                    type="button"
+                    data-testid="live-voice-barge-in"
+                    onClick={() => handleBargeIn(false)}
+                    aria-label={L('停止当前播报', 'Stop speaking')}
+                    className="ui-press inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border border-red-200/80 bg-red-50/75 px-2.5 text-[12px] font-medium text-red-700 transition-colors hover:bg-red-100/80"
+                  >
+                    <Square size={10} fill="currentColor" className="shrink-0"/>
+                    <span>{L('打断', 'Stop')}</span>
+                  </button>
+                </HoverTooltip>
+              ) : null}
 
               <HoverTooltip
                 content={
-                  voiceInput.status === 'listening'
-                    ? L('停止实时收音', 'Stop microphone')
-                    : voiceInput.mode === 'server-stt'
-                      ? L('开启麦克风（VAD 打断 + 商业 STT）', 'Live mic (VAD barge-in + BYOK STT)')
-                      : voiceInput.mode === 'browser-sr'
-                        ? L('开启麦克风（浏览器识别 + 开口打断）', 'Live mic (Browser SR + Barge-in)')
-                        : L('可直接在下方输入框使用系统语音输入法或遥控器', 'Use system voice IME or remote in the composer below')
+                  voiceInput.callActive
+                    ? L('挂断并关闭麦克风', 'End call and release microphone')
+                    : voiceConfig.handsFree
+                      ? L('开启免手连续通话（说完自动发，播报中可直接开口打断）', 'Start hands-free call (auto-send & live voice barge-in)')
+                      : L('开始单轮语音输入', 'Start single-turn voice input')
                 }
                 side="top"
               >
@@ -332,54 +495,96 @@ export function LiveVoicePanel({
                   type="button"
                   data-testid="live-voice-mic-button"
                   onClick={() => void voiceInput.toggle()}
-                  aria-label={voiceInput.status === 'listening' ? L('停止录音', 'Stop microphone') : L('开始语音输入', 'Start voice input')}
-                  className={`ui-press grid h-6 w-6 shrink-0 place-items-center rounded-md transition-colors ${
-                    voiceInput.status === 'listening'
-                      ? 'bg-red-50 text-red-600 ring-1 ring-inset ring-red-200/80'
-                      : 'text-zinc-400 hover:bg-zinc-100 hover:text-zinc-800'
+                  aria-label={voiceInput.callActive ? L('挂断连续通话', 'End voice call') : L('开始语音通话', 'Start voice call')}
+                  className={`ui-press inline-flex h-7 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-[12px] font-medium transition-colors ${
+                    voiceInput.callActive
+                      ? 'border-red-200/85 bg-red-50 text-red-700 hover:bg-red-100/80'
+                      : 'border-zinc-200/90 bg-zinc-50 text-zinc-800 hover:bg-zinc-100'
                   }`}
                 >
-                  {voiceInput.status === 'transcribing'
-                    ? <Spinner size={11} label={L('转写', 'Transcribing')}/>
-                    : voiceInput.status === 'listening'
-                      ? <MicOff size={13}/>
-                      : <Mic size={13}/>}
+                  {voiceInput.status === 'transcribing' && !voiceInput.callActive ? (
+                    <Spinner size={11} label={L('转写', 'Transcribing')}/>
+                  ) : voiceInput.callActive ? (
+                    <PhoneOff size={12.5} className="shrink-0"/>
+                  ) : (
+                    <Mic size={12.5} className="shrink-0"/>
+                  )}
+                  <span className="hidden sm:inline">
+                    {voiceInput.callActive
+                      ? L('挂断', 'End')
+                      : voiceConfig.handsFree
+                        ? L('通话', 'Talk')
+                        : L('说话', 'Speak')}
+                  </span>
                 </button>
               </HoverTooltip>
 
-              <HoverTooltip content={L('语音设置', 'Voice settings')} side="top">
-                <button
-                  type="button"
-                  onClick={onOpenVoiceSettings}
-                  aria-label={L('打开语音设置', 'Open voice settings')}
-                  className="ui-press grid h-6 w-6 shrink-0 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
-                >
-                  <Settings2 size={13}/>
-                </button>
-              </HoverTooltip>
+              <span aria-hidden="true" className="h-4 w-px shrink-0 bg-zinc-200/80"/>
 
-              <HoverTooltip content={L('收起语音条', 'Hide voice bar')} side="top">
-                <button
-                  type="button"
-                  onClick={() => {
-                    voicePlaybackController.interrupt();
-                    onClose();
-                  }}
-                  aria-label={L('关闭语音面板', 'Close voice panel')}
-                  className="ui-press grid h-6 w-6 shrink-0 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-800"
-                >
-                  <X size={13}/>
-                </button>
-              </HoverTooltip>
+              <div className="flex shrink-0 items-center gap-0.5">
+                {mode === 'discuss' ? (
+                  <HoverTooltip content={L('退出「先聊需求」并收起摘要卡', 'Switch back to Direct voice mode')} side="top">
+                    <button
+                      type="button"
+                      data-testid="voice-mode-direct"
+                      onClick={() => onModeChange('direct')}
+                      aria-label={L('切换回直接对话', 'Switch to Direct mode')}
+                      className="ui-press inline-flex h-7 shrink-0 items-center gap-1 rounded-lg bg-accent-soft px-2 text-[12px] font-medium text-accent transition-colors"
+                    >
+                      <Sparkles size={12} className="shrink-0"/>
+                      <span className="hidden sm:inline">{L('先聊需求', 'Discuss')}</span>
+                    </button>
+                  </HoverTooltip>
+                ) : (
+                  <HoverTooltip content={L('切到「先聊需求」整理摘要并一键交给交付 Agent', 'Switch to Discuss mode to draft a brief and hand off')} side="top">
+                    <button
+                      type="button"
+                      data-testid="voice-mode-discuss"
+                      onClick={() => onModeChange('discuss')}
+                      aria-label={L('切到先聊需求模式', 'Switch to Discuss mode')}
+                      className="ui-press inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[12px] text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                    >
+                      <Sparkles size={12} className="shrink-0"/>
+                      <span className="hidden sm:inline">{L('先聊需求', 'Discuss')}</span>
+                    </button>
+                  </HoverTooltip>
+                )}
+
+                <HoverTooltip content={L('语音设置', 'Voice settings')} side="top">
+                  <button
+                    type="button"
+                    onClick={onOpenVoiceSettings}
+                    aria-label={L('打开语音设置', 'Open voice settings')}
+                    className="ui-press grid h-7 w-7 shrink-0 place-items-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    <Settings2 size={13.5}/>
+                  </button>
+                </HoverTooltip>
+
+                <HoverTooltip content={L('收起语音条', 'Hide voice bar')} side="top">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      voiceInput.stop();
+                      voicePlaybackController.interrupt();
+                      onClose();
+                    }}
+                    aria-label={L('关闭语音面板', 'Close voice panel')}
+                    className="ui-press grid h-7 w-7 shrink-0 place-items-center rounded-lg text-zinc-500 transition-colors hover:bg-zinc-100 hover:text-zinc-900"
+                  >
+                    <X size={13.5}/>
+                  </button>
+                </HoverTooltip>
+              </div>
             </div>
           </div>
 
-          {/* Razor-thin bottom VAD energy hairline while listening (zero extra box height) */}
-          {voiceInput.status === 'listening' && (
-            <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-[1.5px] bg-zinc-200/60">
+          {/* Razor-thin bottom hairline: silence-commit countdown while pausing, or live mic energy while active */}
+          {voiceInput.callActive && (
+            <div aria-hidden="true" className="pointer-events-none absolute inset-x-0 bottom-0 h-[2px] bg-zinc-200/60">
               <div
-                className="h-full origin-left bg-zinc-600 transition-transform duration-75"
-                style={{ transform: `scaleX(${Math.max(0.05, voiceInput.level)})` }}
+                className={`h-full origin-left transition-transform duration-75 ${showPauseBar ? 'bg-accent' : 'bg-zinc-500'}`}
+                style={{ transform: `scaleX(${bottomScale})` }}
               />
             </div>
           )}
@@ -392,7 +597,7 @@ export function LiveVoicePanel({
             >
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5">
-                  <span className="text-[11.5px] font-medium text-zinc-700">
+                  <span className="text-[12px] font-medium text-zinc-700">
                     {L('需求摘要 Brief', 'Requirement Brief')}
                   </span>
                   <span className="hidden text-[11px] text-zinc-400 sm:inline">
@@ -453,7 +658,7 @@ export function LiveVoicePanel({
                   data-testid="voice-handoff-button"
                   disabled={handingOff || !briefMarkdown.trim()}
                   onClick={() => void handleHandoff()}
-                  className="ui-press inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-fg shadow-[0_1px_2px_rgba(0,0,0,.12)] transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400 disabled:shadow-none"
+                  className="ui-press inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg bg-accent px-3 text-[12px] font-medium text-accent-fg transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:bg-zinc-200 disabled:text-zinc-400"
                 >
                   {handingOff ? <Spinner size={12} label={L('交付中', 'Handing off')}/> : <ArrowRight size={13}/>}
                   <span>{L('交给交付 Agent 执行', 'Hand off to Delivery Agent')}</span>

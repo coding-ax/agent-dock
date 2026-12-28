@@ -9,7 +9,7 @@ import { builtinAgents, loadConfig, type AppConfig } from '@agent-dock/agent-doc
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import type { Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import {
@@ -216,6 +216,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
   let boards: BoardService | undefined;
   let copilotHub: CopilotHubService | undefined;
   let projectSummaries: ProjectSummaryService | undefined;
+  let voice: VoiceService | undefined;
   let themes: ThemeService | undefined;
   let larkAvatar: LarkAvatarService | undefined;
   let keepAwake: KeepAwakeService | undefined;
@@ -239,7 +240,10 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     const webRoot = options.webRoot ?? fileURLToPath(new URL('../public', import.meta.url));
     const llm = new LlmEndpointService({ config: repos.config });
     projectSummaries = new ProjectSummaryService({ runtime, repos, llm });
-    const voice = new VoiceService({ config: repos.config });
+    const voiceModelsDir = readEnvString('AGENTDOCK_VOICE_MODELS_DIR', env)?.trim()
+      ? resolve(config.defaultCwd, readEnvString('AGENTDOCK_VOICE_MODELS_DIR', env)!.trim())
+      : join(dirname(config.databaseUrl), 'models', 'voice');
+    voice = new VoiceService({ config: repos.config, modelsDir: voiceModelsDir });
     themes = new ThemeService({ config: repos.config, llm });
     const sideChatConfig = new SideChatConfigService({ config: repos.config, listAgents: () => runtime.listAgents() });
     const packageJson = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8')) as { name: string; version: string };
@@ -747,6 +751,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     localeService?.close();
     boards?.close();
     projectSummaries?.close();
+    voice?.dispose();
     themes?.close();
     const results = await Promise.allSettled([
       selfUpdate?.close() ?? Promise.resolve(),
@@ -784,6 +789,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
       boards?.close();
       copilotHub?.stop();
       projectSummaries?.close();
+      voice?.dispose();
       themes?.close();
       await selfUpdate?.close();
       await nodes?.close();

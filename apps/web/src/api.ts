@@ -113,9 +113,17 @@ import type {
   TaskRecoveryDecisionSource,
   TaskRecoveryMode,
   TaskRecoveryRecord,
+  LocalTtsSpeakerPreset,
+  LocalVoiceModelsSnapshot,
+  LocalVoiceModelState,
   PublicVoiceConfig,
+  VoiceBargeInSensitivity,
   VoiceCodeBlockMode,
+  VoiceConnectivityCheckResult,
   VoiceConversationMode,
+  VoiceInterruptPolicy,
+  VoiceLocalDownloadMirror,
+  VoiceSilencePreset,
   VoiceSpeakerPreset,
   VoiceSttProvider,
   VoiceTtsProvider,
@@ -272,9 +280,17 @@ export type {
   TaskRecoveryDecisionSource,
   TaskRecoveryMode,
   TaskRecoveryRecord,
+  LocalTtsSpeakerPreset,
+  LocalVoiceModelsSnapshot,
+  LocalVoiceModelState,
   PublicVoiceConfig,
+  VoiceBargeInSensitivity,
   VoiceCodeBlockMode,
+  VoiceConnectivityCheckResult,
   VoiceConversationMode,
+  VoiceInterruptPolicy,
+  VoiceLocalDownloadMirror,
+  VoiceSilencePreset,
   VoiceSpeakerPreset,
   VoiceSttProvider,
   VoiceTtsProvider,
@@ -2304,19 +2320,33 @@ export const api = {
   llm: () => json<LlmEndpointState>('/api/llm'),
   voiceConfig: () => json<{
     config: PublicVoiceConfig;
+    localModels: LocalVoiceModelsSnapshot;
     presets: {
+      localTtsSpeakers: readonly LocalTtsSpeakerPreset[];
       volcengine: readonly VoiceSpeakerPreset[];
       openai: readonly VoiceSpeakerPreset[];
       volcengineEndpoints: ReadonlyArray<{ id: string; url: string; labelZh: string; labelEn: string }>;
+      silencePresets: readonly VoiceSilencePreset[];
     };
   }>('/api/system/voice/config', undefined, true),
   saveVoiceConfig: (body: {
     enabled?: boolean;
     ttsProvider?: VoiceTtsProvider;
     autoSpeak?: boolean;
+    handsFree?: boolean;
+    silenceCommitMs?: number;
+    bargeInSensitivity?: VoiceBargeInSensitivity;
+    progressFeedback?: boolean;
+    interruptPolicy?: VoiceInterruptPolicy;
     speed?: number;
     codeBlockMode?: VoiceCodeBlockMode;
     injectVoiceStyleHint?: boolean;
+    local?: {
+      ttsModelId?: string;
+      ttsSpeakerId?: number;
+      sttModelId?: string;
+      downloadMirror?: VoiceLocalDownloadMirror;
+    };
     volcengine?: {
       baseUrl?: string;
       authMode?: VoiceVolcengineAuthMode;
@@ -2324,6 +2354,7 @@ export const api = {
       accessToken?: string;
       resourceId?: string;
       speaker?: string;
+      reuseKeyForStt?: boolean;
     };
     openai?: {
       baseUrl?: string;
@@ -2342,12 +2373,50 @@ export const api = {
     };
   }) => json<{
     config: PublicVoiceConfig;
+    localModels: LocalVoiceModelsSnapshot;
     presets: {
+      localTtsSpeakers: readonly LocalTtsSpeakerPreset[];
       volcengine: readonly VoiceSpeakerPreset[];
       openai: readonly VoiceSpeakerPreset[];
       volcengineEndpoints: ReadonlyArray<{ id: string; url: string; labelZh: string; labelEn: string }>;
+      silencePresets: readonly VoiceSilencePreset[];
     };
   }>('/api/system/voice/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
+  checkVoiceConnectivity: (body: { locale?: Locale; draft?: Record<string, unknown> }, signal?: AbortSignal) =>
+    json<VoiceConnectivityCheckResult>('/api/system/voice/check', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+      ...(signal ? { signal } : {})
+    }),
+  voiceLocalModels: () => json<LocalVoiceModelsSnapshot>('/api/system/voice/models', undefined, true),
+  checkVoiceLocalModels: () => json<LocalVoiceModelsSnapshot>('/api/system/voice/models/check', { method: 'POST' }),
+  downloadVoiceLocalModels: (body: { modelId?: string; modelIds?: readonly string[]; mirror?: VoiceLocalDownloadMirror; force?: boolean }) =>
+    json<LocalVoiceModelsSnapshot>('/api/system/voice/models/download', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body)
+    }),
+  cancelVoiceLocalModelDownload: (modelId: string) =>
+    json<LocalVoiceModelsSnapshot>(`/api/system/voice/models/${encodeURIComponent(modelId)}/cancel`, { method: 'POST' }),
+  deleteVoiceLocalModel: (modelId: string) =>
+    json<LocalVoiceModelsSnapshot>(`/api/system/voice/models/${encodeURIComponent(modelId)}`, { method: 'DELETE' }),
+  subscribeVoiceLocalModels: (onSnapshot: (snapshot: LocalVoiceModelsSnapshot) => void): (() => void) => {
+    if (typeof EventSource === 'undefined') return () => undefined;
+    const es = new EventSource('/api/system/voice/models/events');
+    const handleEvent = (event: Event) => {
+      const msg = event as MessageEvent<string>;
+      if (!msg.data) return;
+      try {
+        onSnapshot(JSON.parse(msg.data) as LocalVoiceModelsSnapshot);
+      } catch { /* ignore malformed frame */ }
+    };
+    es.addEventListener('models_state', handleEvent);
+    return () => {
+      es.removeEventListener('models_state', handleEvent);
+      es.close();
+    };
+  },
   testVoiceTts: async (body: { text?: string; locale?: Locale; draft?: Record<string, unknown> }, signal?: AbortSignal): Promise<Blob> => {
     const response = await fetch('/api/system/voice/test', {
       method: 'POST',
