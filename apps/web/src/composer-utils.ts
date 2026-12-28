@@ -6,6 +6,11 @@ import { buildSessionApiUrl } from './nodes/node-routing';
 export { estimateApproxTokenCount, formatApproxTokens, formatTokenCountLabel, useApproxTokens } from './token-count';
 
 export type ComposerReference = { id: string; kind: 'file' | 'skill' | 'image'; label: string; value: string; url?: string };
+export interface PendingUpload {
+  id: string;
+  name: string;
+  controller: AbortController;
+}
 export type ContextStats = { used?: number; size?: number; compacted?: number; percentage?: number };
 export type ModelReadiness =
   | { kind: 'ready' }
@@ -277,12 +282,31 @@ export function formatTokens(value?: number) {
   return `${(value / 1_000_000).toFixed(1)}m`;
 }
 
+export function isUploadAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (error instanceof DOMException && error.name === 'AbortError') return true;
+  if (error instanceof Error && error.name === 'AbortError') return true;
+  return typeof error === 'object' && error !== null && 'name' in error && (error as { name?: unknown }).name === 'AbortError';
+}
+
+function createUploadAbortError(): Error {
+  return typeof DOMException !== 'undefined'
+    ? new DOMException('Upload aborted', 'AbortError')
+    : Object.assign(new Error('Upload aborted'), { name: 'AbortError' });
+}
+
 /**
  * 上传一个文件到指定会话。Composer（已有会话）与 DraftComposer（草稿态先建会话再上传）
  * 共用这一段，避免两处各写一遍 fetch 与错误解析。
  */
-export async function uploadSessionFile(sessionId: string, file: File | Blob): Promise<{ path: string; url: string; filename: string; originalName?: string }> {
-  const name = 'name' in file ? file.name : bi("（未命名文件）", "(Untitled file)");
+export async function uploadSessionFile(
+  sessionId: string,
+  file: File | Blob,
+  options?: { signal?: AbortSignal }
+): Promise<{ path: string; url: string; filename: string; originalName?: string }> {
+  const signal = options?.signal;
+  if (signal?.aborted) throw createUploadAbortError();
+  const name = 'name' in file && file.name ? file.name : bi("（未命名文件）", "(Untitled file)");
   const response = await fetch(buildSessionApiUrl(sessionId, '/uploads'), {
     method: 'POST',
     headers: {
@@ -290,13 +314,17 @@ export async function uploadSessionFile(sessionId: string, file: File | Blob): P
       // 浏览器对 .md/.heic/.zip/.vsix/.jsonc 等类型上报不一致，带上原始文件名让服务端按扩展名兜底。
       ...(name ? { 'X-Upload-Filename': encodeURIComponent(name) } : {})
     },
-    body: file
+    body: file,
+    ...(signal ? { signal } : {})
   });
+  if (signal?.aborted) throw createUploadAbortError();
   if (!response.ok) {
     const detail = await response.json().catch(() => undefined) as { error?: { message?: string } } | undefined;
     throw new Error(detail?.error?.message ?? bi(`上传失败（HTTP ${response.status}）`, `Upload failed (HTTP ${response.status})`));
   }
-  return await response.json() as { path: string; url: string; filename: string; originalName?: string };
+  const uploaded = await response.json() as { path: string; url: string; filename: string; originalName?: string };
+  if (signal?.aborted) throw createUploadAbortError();
+  return uploaded;
 }
 
 export function referenceFromUpload(result: { path: string; url: string; filename: string; originalName?: string }, isImage: boolean): ComposerReference {

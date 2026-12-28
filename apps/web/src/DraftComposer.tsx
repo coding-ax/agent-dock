@@ -27,7 +27,7 @@ import { translateUnmodifiedBuiltinPrompt } from './prompt-templates';
 import type { ComposerEditorHandle } from './ComposerEditor';
 import { useComposerSendShortcut } from './composer-prefs';
 import { isMac } from './useShortcuts';
-import { buildPrompt, getModelReadiness, referenceFromUpload, uploadSessionFile, type ComposerReference } from './composer-utils';
+import { buildPrompt, getModelReadiness, isUploadAbortError, referenceFromUpload, uploadSessionFile, type ComposerReference } from './composer-utils';
 import { AGENT_MODELS_STALE_TIME_MS, agentModelsQueryKey, clearCachedAgentModels, extractClientModelProbeError, loadAgentModels, readCachedAgentModels, readInitialAgentModelsEntry, readMemoryAgentModels, writeCachedAgentModels } from './model-cache';
 import {
   buildWorkspaceOptions,
@@ -265,7 +265,10 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
   const [submitPhase, setSubmitPhase] = useState<DraftSubmitPhase>();
   // 同步单飞锁：React 批处理生效前，同一帧里的 Enter + 点击或连点会被立刻挡住，绝不建出重复会话。
   const submittingRef = useRef(false);
+  const submitUploadAbortRef = useRef<AbortController | null>(null);
   useEffect(() => () => {
+    submitUploadAbortRef.current?.abort();
+    submitUploadAbortRef.current = null;
     window.clearTimeout(modelSavedTimerRef.current);
     window.clearTimeout(reasoningSavedTimerRef.current);
     window.clearTimeout(askSavedTimerRef.current);
@@ -280,7 +283,7 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
   }, []);
-  const stashed = useRef(new Map<string, File>());
+  const stashed = useRef(new Map<string, File | Blob>());
   const objectUrls = useRef(new Set<string>());
   const seq = useRef(0);
   const promptRef = useRef(prompt);
@@ -560,11 +563,12 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
     failed: models.data === undefined && !knownDraftModel && models.isError
   });
 
-  const attach = async (file: File | Blob): Promise<ComposerReference> => {
+  const attach = async (file: File | Blob, options?: { signal?: AbortSignal }): Promise<ComposerReference | void> => {
+    if (options?.signal?.aborted) return;
     const id = `draft-${++seq.current}`;
-    const name = 'name' in file ? file.name : L("（未命名文件）", "(Untitled file)");
+    const name = 'name' in file && file.name ? file.name : L("（未命名文件）", "(Untitled file)");
     const isImage = file.type.startsWith('image/');
-    if (file instanceof File) stashed.current.set(id, file);
+    stashed.current.set(id, file);
     const url = isImage ? URL.createObjectURL(file) : undefined;
     if (url) objectUrls.current.add(url);
     return { id, kind: isImage ? 'image' : 'file', label: name, value: id, ...(url ? { url } : {}) };
@@ -613,6 +617,9 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
     const draftReferences = references;
     const hasStashedFiles = draftReferences.some(reference => stashed.current.has(reference.id));
     const clientMessageId = createClientMessageId();
+    const uploadAbortController = new AbortController();
+    submitUploadAbortRef.current?.abort();
+    submitUploadAbortRef.current = uploadAbortController;
     submittingRef.current = true;
     setSubmitPhase(hasStashedFiles ? 'uploading' : 'sending');
     setCreating(true);
@@ -621,9 +628,10 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
         const uploaded = await Promise.all(draftReferences.map(async reference => {
           const file = stashed.current.get(reference.id);
           if (!file) return reference;
-          const result = await uploadSessionFile(target.sessionId, file);
+          const result = await uploadSessionFile(target.sessionId, file, { signal: uploadAbortController.signal });
           return referenceFromUpload(result, file.type.startsWith('image/'));
         }));
+        if (uploadAbortController.signal.aborted) return;
         const message = buildPrompt(draftPrompt, uploaded);
         if (message) {
           setSubmitPhase('sending');
@@ -661,8 +669,10 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
         clearAttachments();
         target.onSent();
       } catch (err) {
+        if (isUploadAbortError(err, uploadAbortController.signal)) return;
         setError(err instanceof Error ? err.message : String(err));
       } finally {
+        if (submitUploadAbortRef.current === uploadAbortController) submitUploadAbortRef.current = null;
         submittingRef.current = false;
         setCreating(false);
         setSubmitPhase(undefined);
@@ -813,6 +823,9 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
     const targetNodeOption = isRemoteSelected && activeNodeDescriptor
       ? { nodeId: activeNodeDescriptor.id, nodeName: activeNodeDescriptor.name }
       : undefined;
+    const uploadAbortController = new AbortController();
+    submitUploadAbortRef.current?.abort();
+    submitUploadAbortRef.current = uploadAbortController;
     submittingRef.current = true;
     setSubmitPhase('creating');
     setCreating(true);
@@ -854,9 +867,10 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
           const uploaded = await Promise.all(draftReferences.map(async reference => {
             const file = stashed.current.get(reference.id);
             if (!file) return reference;
-            const result = await uploadSessionFile(session!.id, file);
+            const result = await uploadSessionFile(session!.id, file, { signal: uploadAbortController.signal });
             return referenceFromUpload(result, file.type.startsWith('image/'));
           }));
+          if (uploadAbortController.signal.aborted) return;
           message = buildPrompt(draftPrompt, uploaded);
           if (message) {
             setSubmitPhase('sending');
@@ -901,6 +915,7 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
         clearAttachments();
         onCreated(session);
       } catch (err) {
+        if (isUploadAbortError(err, uploadAbortController.signal)) return;
         setError(err instanceof Error ? err.message : String(err));
         // 会话已建好但上传/发送失败：先同步进 sessions 缓存再切过去，避免用户丢掉草稿又卡在空白首页。
         if (session) {
@@ -911,6 +926,7 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
           onCreated(session);
         }
       } finally {
+        if (submitUploadAbortRef.current === uploadAbortController) submitUploadAbortRef.current = null;
         submittingRef.current = false;
         setCreating(false);
         setSubmitPhase(undefined);
