@@ -460,7 +460,7 @@ describe('Codex-style unified cascading model picker & graceful degradation', ()
     }
   });
 
-  it('renders cohesive rounded micro-square topbar pills (plugins + ACPX) and tiered high-contrast Extra thinking badge', () => {
+  it('renders cohesive rounded micro-square topbar pills (plugins + ACPX) and translucent iridescent Extra thinking styling', () => {
     expect(resolveReasoningEffortLevel('low', 'Low')).toBe(1);
     expect(resolveReasoningEffortLevel('medium', 'Medium')).toBe(2);
     expect(resolveReasoningEffortLevel('high', 'High')).toBe(3);
@@ -474,6 +474,7 @@ describe('Codex-style unified cascading model picker & graceful degradation', ()
         createElement(TooltipProvider, null,
           createElement(Composer, makeBaseComposerProps({
             draft: false,
+            initialPanel: 'models',
             reasoningEfforts: [
               { id: 'low', name: 'Low' },
               { id: 'medium', name: 'Medium' },
@@ -496,6 +497,10 @@ describe('Codex-style unified cascading model picker & graceful degradation', ()
     expect(htmlExtra).toContain('border-zinc-200/85 bg-zinc-100/70');
     expect(htmlExtra).toContain('data-testid="composer-reasoning-trigger"');
     expect(htmlExtra).toContain('data-reasoning-level="4"');
-    expect(htmlExtra).toContain('border-accent bg-accent text-accent-fg');
+    expect(htmlExtra).toContain('ui-reasoning-badge');
+    expect(htmlExtra).toContain('ui-reasoning-extra-text');
+    expect(htmlExtra).toContain('data-variant="prismatic"');
+    expect(htmlExtra).toContain('ui-reasoning-option-extra');
+    expect(htmlExtra).not.toContain('border-accent bg-accent text-accent-fg');
   });
 });

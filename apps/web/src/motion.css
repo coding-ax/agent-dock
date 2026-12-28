@@ -217,6 +217,25 @@
   0%, 100% { opacity: 0.65; transform: scale(0.92) rotate(0deg); }
   50% { opacity: 1; transform: scale(1.08) rotate(12deg); }
 }
+/* 思考深度拉满（Extra / Max）流光溢彩动效：平滑珠光流彩 + 周期性丝绸扫光 + 微呼吸星芒 */
+@keyframes ui-reasoning-iridescent-flow {
+  0% { background-position: 0% 50%; }
+  100% { background-position: 200% 50%; }
+}
+@keyframes ui-reasoning-border-flow {
+  0% { background-position: 0% 50%, 0% 50%; }
+  100% { background-position: 0% 50%, 200% 50%; }
+}
+@keyframes ui-reasoning-sheen {
+  0%, 60% { transform: translateX(-140%); opacity: 0; }
+  72% { opacity: 1; }
+  92% { opacity: 1; }
+  100% { transform: translateX(140%); opacity: 0; }
+}
+@keyframes ui-reasoning-sparkle-glow {
+  0%, 100% { transform: scale(0.95) rotate(0deg); opacity: 0.9; }
+  50% { transform: scale(1.07) rotate(6deg); opacity: 1; }
+}
 @keyframes ui-ai-undo-in {
   from { opacity: 0; transform: translateX(-5px) scale(0.95); }
   to { opacity: 1; transform: translateX(0) scale(1); }
@@ -731,6 +750,19 @@ html[data-theme="dark"] .ant-message .ant-message-notice-content {
   .ui-ai-sparkle-busy {
     animation: ui-ai-sparkle-breathe 1.25s ease-in-out infinite;
   }
+  .ui-reasoning-extra-text {
+    animation: ui-reasoning-iridescent-flow 5.4s linear infinite;
+  }
+  .ui-reasoning-badge:not(.ui-chip-loading):not(.ui-chip-saved)[data-reasoning-level="4"],
+  .ui-reasoning-option-extra[data-selected="true"] {
+    animation: ui-reasoning-border-flow 5.4s linear infinite;
+  }
+  .ui-reasoning-badge:not(.ui-chip-loading):not(.ui-chip-saved)[data-reasoning-level="4"]::after {
+    animation: ui-reasoning-sheen 5.4s ease-in-out infinite;
+  }
+  .ui-reasoning-sparkle {
+    animation: ui-reasoning-sparkle-glow 4.6s ease-in-out infinite;
+  }
   .ui-ai-flash::after {
     animation: ui-ai-flash-ring 820ms var(--ease-out-expo) backwards;
   }
@@ -781,6 +813,9 @@ html[data-theme="dark"] .ant-message .ant-message-notice-content {
   .ui-chip-loading::after {
     display: none;
   }
+  .ui-reasoning-badge[data-reasoning-level="4"]::after {
+    display: none;
+  }
   .ui-shimmer-text {
     color: rgb(var(--zinc-500));
     background: none;
@@ -796,6 +831,7 @@ html[data-theme="dark"] .ant-message .ant-message-notice-content {
      ui-settings-flash-pulse ui-pane-tab-attention-pulse ui-pane-body-attention-pulse
      ui-thinking-caret ui-shimmer ui-ai-shimmer-sweep ui-chip-shimmer
      ui-ai-sparkle-breathe ui-ai-undo-in ui-ai-flash-ring ui-validation-flash-ring
+     ui-reasoning-iridescent-flow ui-reasoning-border-flow ui-reasoning-sheen ui-reasoning-sparkle-glow
      ui-toast-in ui-toast-out */
   .ui-overlay,
   [data-closing] .ui-overlay,
@@ -830,6 +866,10 @@ html[data-theme="dark"] .ant-message .ant-message-notice-content {
   .ui-ai-trigger-busy,
   .ui-ai-shimmer-bar,
   .ui-ai-sparkle-busy,
+  .ui-reasoning-extra-text,
+  .ui-reasoning-badge[data-reasoning-level="4"],
+  .ui-reasoning-option-extra[data-selected="true"],
+  .ui-reasoning-sparkle,
   .ui-ai-undo-pill,
   .ui-ai-popover,
   [data-closing] .ui-ai-popover,

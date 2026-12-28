@@ -1246,13 +1246,6 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   const showSessionEngineBadge = Boolean(!draft && !lockedTarget);
   const showTopRightSuperagent = Boolean(!lockedTarget && onOrchestratorModeChange);
   const reasoningTierLevel = resolveReasoningEffortLevel(activeReasoningId, reasoningTriggerDisplay);
-  const reasoningBadgeClass = reasoningTierLevel === 4
-    ? 'border-accent bg-accent text-accent-fg font-semibold'
-    : reasoningTierLevel === 3
-      ? 'border-accent/30 bg-accent/[0.11] text-accent font-semibold'
-      : reasoningTierLevel === 2
-        ? 'border-zinc-300/85 bg-zinc-100 text-zinc-700 font-medium'
-        : 'border-zinc-200/80 bg-zinc-100/70 text-zinc-500 font-medium';
   const showTopLeftPlugins = effectiveOutputPlugins.length > 0;
   const showComposerHeader = Boolean(
     showTopLeftPlugins
@@ -2728,16 +2721,15 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                     <span
                       data-testid="phone-chip-reasoning-label"
                       data-reasoning-level={String(reasoningTierLevel)}
-                      className={`inline-flex h-[18px] max-w-[66px] shrink-0 items-center gap-1 truncate rounded-[5px] border px-1.5 text-micro leading-none ${reasoningBadgeClass}`}
+                      className="ui-reasoning-badge inline-flex h-[19px] max-w-[76px] shrink-0 items-center gap-1 rounded-full px-1.5 text-micro leading-none"
                     >
                       <ReasoningEffortBars
                         effortId={activeReasoningId}
                         effortLabel={reasoningTriggerDisplay}
-                        active={reasoningTierLevel === 3}
-                        inverted={reasoningTierLevel === 4}
+                        active={reasoningTierLevel >= 3}
                         compact
                       />
-                      <span className="truncate">{reasoningTriggerDisplay}</span>
+                      <span className={`truncate ${reasoningTierLevel === 4 ? 'ui-reasoning-extra-text' : ''}`}>{reasoningTriggerDisplay}</span>
                     </span>
                   )}
                   {hasModelWarning && !switchingModel && !modelCatalogLoading && (
@@ -3295,12 +3287,12 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                       data-state={liveReasoningSwitchDisabled ? 'locked' : reasoningChipState}
                       data-reasoning-level={String(reasoningTierLevel)}
                       aria-busy={switchingReasoningEffort || reasoningCatalogLoading || undefined}
-                      className={`inline-flex h-[19px] max-w-[152px] shrink-0 items-center gap-1 truncate rounded-[5px] border px-1.5 text-micro leading-none transition-colors sm:max-w-[10rem] ${
+                      className={`ui-reasoning-badge inline-flex h-[20px] max-w-[152px] shrink-0 items-center gap-1 rounded-full px-2 text-micro leading-none sm:max-w-[10rem] ${
                         switchingReasoningEffort
-                          ? 'ui-chip-loading border-zinc-200 bg-zinc-100 text-info'
+                          ? 'ui-chip-loading border border-zinc-200 bg-zinc-100 text-info'
                           : reasoningJustSwitched
-                            ? 'ui-chip-saved border-zinc-200 bg-zinc-100 text-success'
-                            : reasoningBadgeClass
+                            ? 'ui-chip-saved border border-zinc-200 bg-zinc-100 text-success'
+                            : ''
                       }`}
                     >
                       {switchingReasoningEffort ? (
@@ -3309,12 +3301,19 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
                         <ReasoningEffortBars
                           effortId={activeReasoningId}
                           effortLabel={reasoningTriggerDisplay}
-                          active={reasoningTierLevel === 3}
-                          inverted={reasoningTierLevel === 4}
+                          active={reasoningTierLevel >= 3}
                           compact
                         />
                       )}
-                      <span className="truncate">{reasoningTriggerDisplay}</span>
+                      <span
+                        className={`truncate ${
+                          !switchingReasoningEffort && !reasoningJustSwitched && reasoningTierLevel === 4
+                            ? 'ui-reasoning-extra-text'
+                            : ''
+                        }`}
+                      >
+                        {reasoningTriggerDisplay}
+                      </span>
                     </span>
                   )}
                   {hasModelWarning && !switchingModel && !modelCatalogLoading && (

@@ -1,5 +1,6 @@
 import {
   useEffect,
+  useId,
   useMemo,
   useState,
   type KeyboardEvent as ReactKeyboardEvent,
@@ -106,28 +107,64 @@ export function resolveReasoningEffortLevel(effortId?: string, effortLabel?: str
   return 1;
 }
 
-/** 根据思考深度档位返回 1-4 级视觉信号柱图标，提升图标化直觉辨识度与力度感。 */
+/** 根据思考深度档位返回 1-4 级视觉图标：1-3 级使用纤细阶梯柱，4 级（Extra/Max）切换为流光溢彩棱镜星芒。 */
 export function ReasoningEffortBars({
   effortId,
   effortLabel,
   active = false,
-  inverted = false,
   compact = false
 }: {
   effortId?: string;
   effortLabel?: string;
   active?: boolean;
-  inverted?: boolean;
   compact?: boolean;
 }) {
+  const uid = useId().replace(/[^a-zA-Z0-9_-]/g, '');
   const level = resolveReasoningEffortLevel(effortId, effortLabel);
-  const filledClass = inverted
-    ? 'bg-accent-fg'
-    : level === 4 || active
-      ? 'bg-accent'
-      : 'bg-zinc-600';
-  const emptyClass = inverted ? 'bg-accent-fg/35' : 'bg-zinc-300';
-  const barWidth = compact ? 'w-[2px]' : 'w-[2.5px]';
+
+  if (level === 4) {
+    const gradId = `re-prism-${uid}`;
+    const size = compact ? 11 : 13;
+    return (
+      <span
+        aria-hidden="true"
+        data-testid="reasoning-effort-bars"
+        data-level="4"
+        data-variant="prismatic"
+        className="ui-reasoning-sparkle inline-flex shrink-0 items-center justify-center"
+      >
+        <svg width={size} height={size} viewBox="0 0 16 16" fill="none" className="shrink-0">
+          <defs>
+            <linearGradient id={gradId} x1="0%" y1="0%" x2="100%" y2="100%">
+              <stop offset="0%" stopColor="rgb(var(--reasoning-extra-1))"/>
+              <stop offset="35%" stopColor="rgb(var(--reasoning-extra-2))"/>
+              <stop offset="70%" stopColor="rgb(var(--reasoning-extra-3))"/>
+              <stop offset="100%" stopColor="rgb(var(--reasoning-extra-4))"/>
+            </linearGradient>
+          </defs>
+          <path
+            d="M7.2 1.2C7.42 4.18 8.82 5.58 11.8 5.8C8.82 6.02 7.42 7.42 7.2 10.4C6.98 7.42 5.58 6.02 2.6 5.8C5.58 5.58 6.98 4.18 7.2 1.2Z"
+            fill={`url(#${gradId})`}
+          />
+          <path
+            d="M12.3 9.2C12.44 10.62 13.12 11.3 14.54 11.44C13.12 11.58 12.44 12.26 12.3 13.68C12.16 12.26 11.48 11.58 10.06 11.44C11.48 11.3 12.16 10.62 12.3 9.2Z"
+            fill={`url(#${gradId})`}
+            opacity="0.92"
+          />
+        </svg>
+      </span>
+    );
+  }
+
+  const filledClass = level === 3
+    ? 'ui-reasoning-high-bar'
+    : active
+      ? 'bg-zinc-800'
+      : level === 2
+        ? 'bg-zinc-600'
+        : 'bg-zinc-400';
+  const emptyClass = 'bg-zinc-300/80';
+  const barWidth = compact ? 'w-[1.75px]' : 'w-[2px]';
   const heights = compact ? ['3.5px', '6px', '9px'] : ['4px', '7px', '10px'];
   return (
     <span
@@ -525,25 +562,30 @@ export function ComposerModelCascadePicker({
           const isSelected = effort.id === activeReasoningId && (!focusedModelId || focusedModelId === activeModelId);
           const isPendingRow = switchingReasoningEffort && effort.id === pendingReasoningEffort;
           const effortLabel = effort.name || effort.id;
+          const effortLevel = resolveReasoningEffortLevel(effort.id, effortLabel);
+          const isExtraTier = effortLevel === 4;
           return (
             <button
               key={effort.id}
               type="button"
               data-testid={`composer-reasoning-option-${effort.id}`}
               data-selected={isSelected ? 'true' : undefined}
+              data-reasoning-level={String(effortLevel)}
               onClick={() => handleSelectReasoning(effort.id)}
               className={`ui-press flex w-full items-center gap-2 text-left transition-colors ${
-                isMobile
-                  ? `min-h-[48px] rounded-xl px-3.5 py-2.5 text-body ${isSelected ? 'bg-zinc-100 font-medium text-zinc-900' : 'text-zinc-800 active:bg-zinc-100'}`
-                  : `rounded-lg px-2.5 py-1.5 text-body ${isSelected ? 'bg-zinc-100 font-medium text-zinc-900' : 'text-zinc-700 hover:bg-zinc-100/80'}`
+                isExtraTier
+                  ? `ui-reasoning-option-extra ${isMobile ? 'min-h-[48px] rounded-xl px-3.5 py-2.5 text-body' : 'rounded-lg px-2.5 py-1.5 text-body'}`
+                  : isMobile
+                    ? `min-h-[48px] rounded-xl px-3.5 py-2.5 text-body ${isSelected ? 'bg-zinc-100 font-medium text-zinc-900' : 'text-zinc-800 active:bg-zinc-100'}`
+                    : `rounded-lg px-2.5 py-1.5 text-body ${isSelected ? 'bg-zinc-100 font-medium text-zinc-900' : 'text-zinc-700 hover:bg-zinc-100/80'}`
               }`}
             >
-              <ReasoningEffortBars effortId={effort.id} active={isSelected}/>
-              <span className="min-w-0 flex-1 truncate" title={effortLabel}>{effortLabel}</span>
+              <ReasoningEffortBars effortId={effort.id} effortLabel={effortLabel} active={isSelected}/>
+              <span className={`min-w-0 flex-1 truncate ${isExtraTier ? 'ui-reasoning-extra-text' : ''}`} title={effortLabel}>{effortLabel}</span>
               {isPendingRow ? (
                 <Spinner size={12} label={L('切换中', 'Switching')} className="shrink-0 text-info"/>
               ) : isSelected ? (
-                <Check size={14} strokeWidth={2} className="shrink-0 text-accent"/>
+                <Check size={14} strokeWidth={2} className={`shrink-0 ${effortLevel >= 3 ? 'ui-reasoning-high-check' : 'text-accent'}`}/>
               ) : null}
             </button>
           );
@@ -689,8 +731,8 @@ export function ComposerModelCascadePicker({
                     mobileStep === 'reasoning' ? 'bg-white text-zinc-900 shadow-1' : 'text-zinc-500'
                   }`}
                 >
-                  <ReasoningEffortBars effortId={activeReasoningId} active={mobileStep === 'reasoning'}/>
-                  <span className="max-w-[96px] truncate">{activeReasoning?.name || activeReasoningId || L('深度', 'Effort')}</span>
+                  <ReasoningEffortBars effortId={activeReasoningId} effortLabel={activeReasoning?.name || activeReasoningId} active={mobileStep === 'reasoning'}/>
+                  <span className={`max-w-[96px] truncate ${resolveReasoningEffortLevel(activeReasoningId, activeReasoning?.name) === 4 ? 'ui-reasoning-extra-text' : ''}`}>{activeReasoning?.name || activeReasoningId || L('深度', 'Effort')}</span>
                 </button>
               </>
             )}
