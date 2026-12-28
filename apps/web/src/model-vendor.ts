@@ -10,7 +10,6 @@ export type ModelVendorId =
   | 'zhipu'
   | 'moonshot'
   | 'minimax'
-  | 'bytedance'
   | 'cohere'
   | 'perplexity'
   | 'default';
@@ -29,7 +28,6 @@ export type ModelBrandId =
   | 'glm'
   | 'kimi'
   | 'minimax'
-  | 'doubao'
   | 'cohere'
   | 'perplexity'
   | 'default';
@@ -99,11 +97,6 @@ const VENDOR_MATCHERS: readonly VendorMatcher[] = [
     providerPattern: /(?:^|[\s._:/-])(?:minimax|mcode)(?:$|[\s._:/-])/i
   },
   {
-    vendor: 'bytedance',
-    modelPattern: /(?:^|[\s._:/-])(?:doubao|seed|skylark)(?:$|[\s._:/-]|[0-9])/i,
-    providerPattern: /(?:^|[\s._:/-])(?:bytedance|volcengine|volces|ark|doubao)(?:$|[\s._:/-])/i
-  },
-  {
     vendor: 'cohere',
     modelPattern: /(?:^|[\s._:/-])(?:command|aya)(?:$|[\s._:/-]|[0-9])/i,
     providerPattern: /(?:^|[\s._:/-])(?:cohere)(?:$|[\s._:/-])/i
@@ -127,7 +120,6 @@ const VENDOR_DISPLAY_NAMES: Record<ModelVendorId, string> = {
   zhipu: 'Zhipu',
   moonshot: 'Moonshot',
   minimax: 'MiniMax',
-  bytedance: 'ByteDance',
   cohere: 'Cohere',
   perplexity: 'Perplexity',
   default: 'Model'
@@ -146,7 +138,6 @@ const BRAND_DISPLAY_NAMES: Record<ModelBrandId, string> = {
   glm: 'GLM',
   kimi: 'Kimi',
   minimax: 'MiniMax',
-  doubao: 'Doubao',
   cohere: 'Cohere',
   perplexity: 'Perplexity',
   default: 'Model'
@@ -164,7 +155,6 @@ const VENDOR_TO_BRAND: Record<ModelVendorId, ModelBrandId> = {
   zhipu: 'glm',
   moonshot: 'kimi',
   minimax: 'minimax',
-  bytedance: 'doubao',
   cohere: 'cohere',
   perplexity: 'perplexity',
   default: 'default'

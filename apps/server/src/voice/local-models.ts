@@ -1,6 +1,8 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createWriteStream, existsSync } from 'node:fs';
-import { mkdir, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { request as httpRequest, type IncomingMessage } from 'node:http';
+import { request as httpsRequest } from 'node:https';
 import { dirname, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import {
@@ -307,6 +309,7 @@ async function computeDirectoryBytes(dir: string): Promise<number> {
 function buildWorkerScriptSource(): string {
   return `'use strict';
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
 const { createRequire } = require('node:module');
@@ -314,6 +317,8 @@ const { createRequire } = require('node:module');
 const runtimeDir = process.env.AGENTDOCK_VOICE_RUNTIME_DIR || __dirname;
 const localRequire = createRequire(path.join(runtimeDir, 'package.json'));
 const sherpaOnnx = localRequire('sherpa-onnx-node');
+const cpuCount = Array.isArray(os.cpus()) ? os.cpus().length : 4;
+const numThreads = Math.max(2, Math.min(6, Math.floor(cpuCount / 2) || 2));
 
 const ttsCache = new Map();
 const sttCache = new Map();
@@ -378,7 +383,7 @@ function getOrCreateTts(modelDir) {
         lengthScale: 1.0
       },
       debug: 0,
-      numThreads: 2,
+      numThreads,
       provider: 'cpu'
     },
     ...(fsts.length ? { ruleFsts: fsts.join(',') } : {}),
@@ -406,7 +411,7 @@ function getOrCreateStt(modelDir, language) {
         useItn: 1
       },
       tokens: tokensPath,
-      numThreads: 2,
+      numThreads,
       provider: 'cpu',
       debug: 0
     },
@@ -850,6 +855,7 @@ export class LocalVoiceModelManager {
   readonly downloadsDir: string;
 
   private readonly fetcher: VoiceFetch;
+  private readonly useSegmentedIpv4Download: boolean;
   private readonly runtimeInstaller: (runtimeDir: string, signal: AbortSignal) => Promise<void>;
   private readonly extractor: (archivePath: string, stagingDir: string, signal: AbortSignal) => Promise<void>;
   private readonly runner: LocalVoiceInferenceRunner;
@@ -872,6 +878,7 @@ export class LocalVoiceModelManager {
     this.runtimeDir = join(this.modelsDir, 'runtime');
     this.downloadsDir = join(this.modelsDir, 'downloads');
     this.fetcher = options.fetcher ?? globalThis.fetch;
+    this.useSegmentedIpv4Download = !options.fetcher;
     this.runtimeInstaller = options.runtimeInstaller ?? defaultInstallRuntime;
     this.extractor = options.extractor ?? defaultExtractTarBz2;
     this.runner = options.inferenceRunner ?? new SubprocessLocalVoiceRunner(
@@ -1314,12 +1321,223 @@ export class LocalVoiceModelManager {
     }
   }
 
+  private async probeIpv4RangeSupport(
+    initialUrl: string,
+    signal: AbortSignal
+  ): Promise<{ finalUrl: string; totalBytes: number; acceptsRanges: boolean } | null> {
+    let currentUrl = initialUrl;
+    for (let hop = 0; hop < 8; hop += 1) {
+      if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
+      const parsed = new URL(currentUrl);
+      const reqFn = parsed.protocol === 'http:' ? httpRequest : httpsRequest;
+      const res = await new Promise<IncomingMessage | null>(resolvePromise => {
+        const req = reqFn(
+          parsed,
+          { method: 'HEAD', family: 4, headers: { 'user-agent': 'agent-dock-voice-downloader/1.0' } },
+          incoming => {
+            incoming.resume();
+            resolvePromise(incoming);
+          }
+        );
+        const onAbort = () => {
+          req.destroy();
+          resolvePromise(null);
+        };
+        signal.addEventListener('abort', onAbort, { once: true });
+        req.setTimeout(12_000, () => {
+          req.destroy();
+          resolvePromise(null);
+        });
+        req.on('error', () => {
+          signal.removeEventListener('abort', onAbort);
+          resolvePromise(null);
+        });
+        req.on('close', () => signal.removeEventListener('abort', onAbort));
+        req.end();
+      });
+      if (!res) return null;
+      const status = res.statusCode ?? 0;
+      const loc = res.headers.location;
+      if (status >= 300 && status < 400 && typeof loc === 'string' && loc) {
+        currentUrl = new URL(loc, currentUrl).toString();
+        continue;
+      }
+      if (status !== 200) return null;
+      const totalBytes = Number(res.headers['content-length'] ?? '0');
+      const acceptsRanges = String(res.headers['accept-ranges'] ?? '').toLowerCase().includes('bytes');
+      if (!Number.isFinite(totalBytes) || totalBytes <= 0) return null;
+      return { finalUrl: currentUrl, totalBytes, acceptsRanges };
+    }
+    return null;
+  }
+
+  private async downloadSegmentedIpv4(
+    spec: LocalVoiceModelSpec,
+    finalUrl: string,
+    totalBytes: number,
+    destPath: string,
+    parentSignal: AbortSignal
+  ): Promise<void> {
+    const segments = 8;
+    const chunkSize = Math.ceil(totalBytes / segments);
+    const localAbort = new AbortController();
+    const onParentAbort = () => localAbort.abort();
+    parentSignal.addEventListener('abort', onParentAbort, { once: true });
+
+    const fh = await open(destPath, 'w');
+    const startedAt = Date.now();
+    let downloadedBytes = 0;
+
+    const downloadSlice = async (start: number, end: number): Promise<void> => {
+      const expected = end - start + 1;
+      for (let attempt = 1; attempt <= 3; attempt += 1) {
+        if (localAbort.signal.aborted) throw new DOMException('Aborted', 'AbortError');
+        let writtenInAttempt = 0;
+        try {
+          await new Promise<void>((resolveSlice, rejectSlice) => {
+            const parsed = new URL(finalUrl);
+            const reqFn = parsed.protocol === 'http:' ? httpRequest : httpsRequest;
+            const req = reqFn(
+              parsed,
+              {
+                method: 'GET',
+                family: 4,
+                headers: {
+                  Range: `bytes=${start}-${end}`,
+                  'user-agent': 'agent-dock-voice-downloader/1.0'
+                }
+              },
+              incoming => {
+                const status = incoming.statusCode ?? 0;
+                if (status !== 206 && status !== 200) {
+                  incoming.resume();
+                  rejectSlice(new Error(`HTTP ${status}`));
+                  return;
+                }
+                let writeOffset = start;
+                let chain: Promise<void> = Promise.resolve();
+                let failed = false;
+                let stallTimer: ReturnType<typeof setTimeout> | null = null;
+                const resetStall = () => {
+                  if (stallTimer) clearTimeout(stallTimer);
+                  stallTimer = setTimeout(() => {
+                    failed = true;
+                    req.destroy(new Error('segment stall timeout'));
+                  }, DOWNLOAD_STALL_TIMEOUT_MS);
+                  stallTimer.unref?.();
+                };
+                resetStall();
+
+                incoming.on('data', (buf: Buffer) => {
+                  if (failed || localAbort.signal.aborted) return;
+                  resetStall();
+                  const offset = writeOffset;
+                  writeOffset += buf.length;
+                  writtenInAttempt += buf.length;
+                  downloadedBytes += buf.length;
+                  const elapsedSec = Math.max(0.1, (Date.now() - startedAt) / 1000);
+                  const speedBytesPerSec = Math.round(downloadedBytes / elapsedSec);
+                  const percent = Math.min(95, Math.round((downloadedBytes / totalBytes) * 95));
+                  this.updateModelState(spec.id, {
+                    downloadedBytes: Math.min(downloadedBytes, totalBytes),
+                    totalBytes,
+                    percent,
+                    speedBytesPerSec
+                  });
+                  chain = chain.then(async () => {
+                    if (failed || localAbort.signal.aborted) return;
+                    await fh.write(buf, 0, buf.length, offset);
+                  }).catch(err => {
+                    failed = true;
+                    req.destroy();
+                    rejectSlice(err instanceof Error ? err : new Error(String(err)));
+                  });
+                });
+
+                incoming.on('end', () => {
+                  if (stallTimer) clearTimeout(stallTimer);
+                  if (failed) return;
+                  void chain.then(() => {
+                    if (writtenInAttempt !== expected) {
+                      rejectSlice(new Error(`segment size mismatch (${writtenInAttempt} != ${expected})`));
+                    } else {
+                      resolveSlice();
+                    }
+                  });
+                });
+
+                incoming.on('error', err => {
+                  if (stallTimer) clearTimeout(stallTimer);
+                  failed = true;
+                  rejectSlice(err);
+                });
+              }
+            );
+            const onLocalAbort = () => {
+              req.destroy();
+              rejectSlice(new DOMException('Aborted', 'AbortError'));
+            };
+            localAbort.signal.addEventListener('abort', onLocalAbort, { once: true });
+            req.on('error', err => {
+              localAbort.signal.removeEventListener('abort', onLocalAbort);
+              rejectSlice(err);
+            });
+            req.on('close', () => localAbort.signal.removeEventListener('abort', onLocalAbort));
+            req.end();
+          });
+          return;
+        } catch (err) {
+          downloadedBytes = Math.max(0, downloadedBytes - writtenInAttempt);
+          if (parentSignal.aborted || localAbort.signal.aborted) {
+            throw new DOMException('Aborted', 'AbortError');
+          }
+          if (attempt === 3) {
+            localAbort.abort();
+            throw err;
+          }
+          await new Promise(r => setTimeout(r, 800 * attempt));
+        }
+      }
+    };
+
+    try {
+      const sliceTasks: Promise<void>[] = [];
+      for (let i = 0; i < segments; i += 1) {
+        const s = i * chunkSize;
+        const e = Math.min(totalBytes - 1, (i + 1) * chunkSize - 1);
+        if (s <= e) sliceTasks.push(downloadSlice(s, e));
+      }
+      await Promise.all(sliceTasks);
+    } finally {
+      parentSignal.removeEventListener('abort', onParentAbort);
+      await fh.close().catch(() => undefined);
+    }
+  }
+
   private async streamUrlToFile(
     spec: LocalVoiceModelSpec,
     url: string,
     destPath: string,
     parentSignal: AbortSignal
   ): Promise<void> {
+    // Prefer IPv4 + parallel HTTP Range streams for large model archives when using the default
+    // production transport (avoids IPv6 / single-stream HTTP/1.1 throttling on GitHub Releases).
+    if (this.useSegmentedIpv4Download) {
+      const probe = await this.probeIpv4RangeSupport(url, parentSignal).catch(() => null);
+      if (probe && probe.acceptsRanges && probe.totalBytes >= 8 * 1024 * 1024) {
+        try {
+          await this.downloadSegmentedIpv4(spec, probe.finalUrl, probe.totalBytes, destPath, parentSignal);
+          return;
+        } catch (err) {
+          if (parentSignal.aborted || (err instanceof DOMException && err.name === 'AbortError')) {
+            throw err;
+          }
+          // Fall back gracefully to standard single-stream fetch below
+          await rm(destPath, { force: true }).catch(() => undefined);
+        }
+      }
+    }
+
     const localAbort = new AbortController();
     const onParentAbort = () => localAbort.abort();
     parentSignal.addEventListener('abort', onParentAbort, { once: true });

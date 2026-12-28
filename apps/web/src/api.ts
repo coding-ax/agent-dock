@@ -127,7 +127,6 @@ import type {
   VoiceSpeakerPreset,
   VoiceSttProvider,
   VoiceTtsProvider,
-  VoiceVolcengineAuthMode,
   TaskRecoverySkipReason,
   TaskRecoveryStatus,
   TaskSupersession,
@@ -294,7 +293,6 @@ export type {
   VoiceSpeakerPreset,
   VoiceSttProvider,
   VoiceTtsProvider,
-  VoiceVolcengineAuthMode,
   TaskRecoverySkipReason,
   TaskRecoveryStatus,
   TaskSupersession,
@@ -2325,9 +2323,7 @@ export const api = {
     localModels: LocalVoiceModelsSnapshot;
     presets: {
       localTtsSpeakers: readonly LocalTtsSpeakerPreset[];
-      volcengine: readonly VoiceSpeakerPreset[];
       openai: readonly VoiceSpeakerPreset[];
-      volcengineEndpoints: ReadonlyArray<{ id: string; url: string; labelZh: string; labelEn: string }>;
       silencePresets: readonly VoiceSilencePreset[];
     };
   }>('/api/system/voice/config', undefined, true),
@@ -2349,15 +2345,6 @@ export const api = {
       sttModelId?: string;
       downloadMirror?: VoiceLocalDownloadMirror;
     };
-    volcengine?: {
-      baseUrl?: string;
-      authMode?: VoiceVolcengineAuthMode;
-      appId?: string;
-      accessToken?: string;
-      resourceId?: string;
-      speaker?: string;
-      reuseKeyForStt?: boolean;
-    };
     openai?: {
       baseUrl?: string;
       apiKey?: string;
@@ -2370,17 +2357,13 @@ export const api = {
       apiKey?: string;
       model?: string;
       language?: string;
-      volcengineAppId?: string;
-      volcengineResourceId?: string;
     };
   }) => json<{
     config: PublicVoiceConfig;
     localModels: LocalVoiceModelsSnapshot;
     presets: {
       localTtsSpeakers: readonly LocalTtsSpeakerPreset[];
-      volcengine: readonly VoiceSpeakerPreset[];
       openai: readonly VoiceSpeakerPreset[];
-      volcengineEndpoints: ReadonlyArray<{ id: string; url: string; labelZh: string; labelEn: string }>;
       silencePresets: readonly VoiceSilencePreset[];
     };
   }>('/api/system/voice/config', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),

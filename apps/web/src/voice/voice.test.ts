@@ -262,7 +262,7 @@ describe('Voice Settings & LiveVoicePanel bilingual rendering (zero CJK leak in 
   };
 
   it('finds Voice settings in bilingual Settings Center search', () => {
-    const zhHits = searchSettingsItems('火山引擎', { locale: 'en-US' });
+    const zhHits = searchSettingsItems('本地模型', { locale: 'en-US' });
     expect(zhHits.some(item => item.id === 'voice')).toBe(true);
     expect(CJK_RE.test(zhHits[0]!.title)).toBe(false);
 
@@ -285,7 +285,9 @@ describe('Voice Settings & LiveVoicePanel bilingual rendering (zero CJK leak in 
     );
     expect(html).toContain('data-testid="voice-settings-panel"');
     expect(html).toContain('Test Voice');
-    expect(html).toContain('Volcengine Doubao');
+    expect(html).toContain('Built-in Local');
+    expect(html).toContain('OpenAI-Compatible');
+    expect(html).not.toContain('Volcengine');
     expect(CJK_RE.test(html)).toBe(false);
   });
 

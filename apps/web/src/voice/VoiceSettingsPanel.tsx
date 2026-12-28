@@ -7,7 +7,6 @@ import {
   Cloud,
   Cpu,
   Download,
-  ExternalLink,
   Play,
   RefreshCw,
   ShieldCheck,
@@ -28,18 +27,11 @@ import {
   DEFAULT_OPENAI_TTS_VOICE,
   DEFAULT_PUBLIC_VOICE_CONFIG,
   DEFAULT_VOICE_SILENCE_COMMIT_MS,
-  DEFAULT_VOLCENGINE_RESOURCE_ID,
-  DEFAULT_VOLCENGINE_SPEAKER,
-  DEFAULT_VOLCENGINE_STT_RESOURCE_ID,
-  DEFAULT_VOLCENGINE_STT_URL,
-  DEFAULT_VOLCENGINE_TTS_URL,
   LOCAL_TTS_SPEAKER_PRESETS,
   LOCAL_VOICE_MODEL_CATALOG,
   OPENAI_VOICE_PRESETS,
   VOICE_SECRET_KEEP_SENTINEL,
   VOICE_SILENCE_PRESETS,
-  VOLCENGINE_CONSOLE_LINKS,
-  VOLCENGINE_SPEAKER_PRESETS,
   type LocalVoiceModelsSnapshot,
   type LocalVoiceModelState,
   type PublicVoiceConfig,
@@ -49,8 +41,7 @@ import {
   type VoiceInterruptPolicy,
   type VoiceLocalDownloadMirror,
   type VoiceSttProvider,
-  type VoiceTtsProvider,
-  type VoiceVolcengineAuthMode
+  type VoiceTtsProvider
 } from '@agent-dock/agent-dock-shared';
 import { api } from '../api';
 import { CompactSelect } from '../CompactSelect';
@@ -102,14 +93,6 @@ interface VoiceDraft {
   localTtsSpeakerId: number;
   localSttModelId: string;
   localDownloadMirror: VoiceLocalDownloadMirror;
-  volcBaseUrl: string;
-  volcAuthMode: VoiceVolcengineAuthMode;
-  volcAppId: string;
-  volcAccessToken: string;
-  clearVolcToken: boolean;
-  volcResourceId: string;
-  volcSpeaker: string;
-  volcReuseKeyForStt: boolean;
   openaiBaseUrl: string;
   openaiApiKey: string;
   clearOpenaiKey: boolean;
@@ -121,14 +104,9 @@ interface VoiceDraft {
   clearSttKey: boolean;
   sttModel: string;
   sttLanguage: string;
-  sttVolcAppId: string;
-  sttVolcResourceId: string;
 }
 
 type VoiceFieldErrorKey =
-  | 'voice-volc-key'
-  | 'voice-volc-appid'
-  | 'voice-volc-url'
   | 'voice-openai-key'
   | 'voice-openai-url'
   | 'voice-stt-url';
@@ -159,14 +137,6 @@ function toDraft(cfg: PublicVoiceConfig): VoiceDraft {
     localTtsSpeakerId: cfg.local?.ttsSpeakerId ?? DEFAULT_LOCAL_TTS_SPEAKER_ID,
     localSttModelId: cfg.local?.sttModelId || DEFAULT_LOCAL_STT_MODEL_ID,
     localDownloadMirror: cfg.local?.downloadMirror || 'auto',
-    volcBaseUrl: cfg.volcengine.baseUrl || DEFAULT_VOLCENGINE_TTS_URL,
-    volcAuthMode: cfg.volcengine.authMode || 'api-key',
-    volcAppId: cfg.volcengine.appId || '',
-    volcAccessToken: '',
-    clearVolcToken: false,
-    volcResourceId: cfg.volcengine.resourceId || DEFAULT_VOLCENGINE_RESOURCE_ID,
-    volcSpeaker: cfg.volcengine.speaker || DEFAULT_VOLCENGINE_SPEAKER,
-    volcReuseKeyForStt: cfg.volcengine.reuseKeyForStt ?? true,
     openaiBaseUrl: cfg.openai.baseUrl || DEFAULT_OPENAI_TTS_BASE_URL,
     openaiApiKey: '',
     clearOpenaiKey: false,
@@ -177,9 +147,7 @@ function toDraft(cfg: PublicVoiceConfig): VoiceDraft {
     sttApiKey: '',
     clearSttKey: false,
     sttModel: cfg.stt.model || DEFAULT_OPENAI_STT_MODEL,
-    sttLanguage: cfg.stt.language || 'zh',
-    sttVolcAppId: cfg.stt.volcengineAppId || '',
-    sttVolcResourceId: cfg.stt.volcengineResourceId || DEFAULT_VOLCENGINE_STT_RESOURCE_ID
+    sttLanguage: cfg.stt.language || 'zh'
   };
 }
 
@@ -229,9 +197,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
   const saved = query.data?.config ?? DEFAULT_PUBLIC_VOICE_CONFIG;
   const presets = query.data?.presets;
   const localSpeakerPresets = presets?.localTtsSpeakers ?? LOCAL_TTS_SPEAKER_PRESETS;
-  const volcPresets = presets?.volcengine ?? VOLCENGINE_SPEAKER_PRESETS;
   const openaiPresets = presets?.openai ?? OPENAI_VOICE_PRESETS;
-  const volcEndpoints = presets?.volcengineEndpoints ?? [];
   const silencePresets = presets?.silencePresets ?? VOICE_SILENCE_PRESETS;
 
   const [draft, setDraft] = useState<VoiceDraft>(() => toDraft(saved));
@@ -243,7 +209,6 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
   const [checkingConn, setCheckingConn] = useState(false);
   const [checkingModels, setCheckingModels] = useState(false);
   const [testing, setTesting] = useState(false);
-  const [volcAdvancedOpen, setVolcAdvancedOpen] = useState(false);
   const [openaiAdvancedOpen, setOpenaiAdvancedOpen] = useState(false);
   const [sttAdvancedOpen, setSttAdvancedOpen] = useState(false);
   const [liveLocalModels, setLiveLocalModels] = useState<LocalVoiceModelsSnapshot | null>(null);
@@ -322,14 +287,6 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
     || draft.localTtsSpeakerId !== baseline.localTtsSpeakerId
     || draft.localSttModelId !== baseline.localSttModelId
     || draft.localDownloadMirror !== baseline.localDownloadMirror
-    || draft.volcBaseUrl.trim() !== baseline.volcBaseUrl.trim()
-    || draft.volcAuthMode !== baseline.volcAuthMode
-    || draft.volcAppId.trim() !== baseline.volcAppId.trim()
-    || draft.volcAccessToken.trim().length > 0
-    || draft.clearVolcToken
-    || draft.volcResourceId.trim() !== baseline.volcResourceId.trim()
-    || draft.volcSpeaker.trim() !== baseline.volcSpeaker.trim()
-    || draft.volcReuseKeyForStt !== baseline.volcReuseKeyForStt
     || draft.openaiBaseUrl.trim() !== baseline.openaiBaseUrl.trim()
     || draft.openaiApiKey.trim().length > 0
     || draft.clearOpenaiKey
@@ -341,8 +298,6 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
     || draft.clearSttKey
     || draft.sttModel.trim() !== baseline.sttModel.trim()
     || draft.sttLanguage.trim() !== baseline.sttLanguage.trim()
-    || draft.sttVolcAppId.trim() !== baseline.sttVolcAppId.trim()
-    || draft.sttVolcResourceId.trim() !== baseline.sttVolcResourceId.trim()
   ), [draft, baseline]);
 
   const patch = (partial: Partial<VoiceDraft>, clearErrorKey?: VoiceFieldErrorKey) => {
@@ -378,19 +333,6 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
       sttModelId: draft.localSttModelId || DEFAULT_LOCAL_STT_MODEL_ID,
       downloadMirror: draft.localDownloadMirror
     },
-    volcengine: {
-      baseUrl: draft.volcBaseUrl.trim() || DEFAULT_VOLCENGINE_TTS_URL,
-      authMode: draft.volcAuthMode,
-      appId: draft.volcAppId.trim(),
-      accessToken: draft.clearVolcToken
-        ? ''
-        : draft.volcAccessToken.trim()
-          ? draft.volcAccessToken.trim()
-          : VOICE_SECRET_KEEP_SENTINEL,
-      resourceId: draft.volcResourceId.trim() || DEFAULT_VOLCENGINE_RESOURCE_ID,
-      speaker: draft.volcSpeaker.trim() || DEFAULT_VOLCENGINE_SPEAKER,
-      reuseKeyForStt: draft.volcReuseKeyForStt
-    },
     openai: {
       baseUrl: draft.openaiBaseUrl.trim() || DEFAULT_OPENAI_TTS_BASE_URL,
       apiKey: draft.clearOpenaiKey
@@ -403,38 +345,20 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
     },
     stt: {
       provider: draft.sttProvider,
-      baseUrl: draft.sttBaseUrl.trim() || (draft.sttProvider === 'volcengine' ? DEFAULT_VOLCENGINE_STT_URL : DEFAULT_OPENAI_STT_BASE_URL),
+      baseUrl: draft.sttBaseUrl.trim() || DEFAULT_OPENAI_STT_BASE_URL,
       apiKey: draft.clearSttKey
         ? ''
         : draft.sttApiKey.trim()
           ? draft.sttApiKey.trim()
           : VOICE_SECRET_KEEP_SENTINEL,
       model: draft.sttModel.trim() || DEFAULT_OPENAI_STT_MODEL,
-      language: draft.sttLanguage.trim() || 'zh',
-      volcengineAppId: draft.sttVolcAppId.trim(),
-      volcengineResourceId: draft.sttVolcResourceId.trim() || DEFAULT_VOLCENGINE_STT_RESOURCE_ID
+      language: draft.sttLanguage.trim() || 'zh'
     }
   }), [draft]);
 
   const validateDraft = useCallback((): VoiceFieldErrorKey | null => {
     const errors: Partial<Record<VoiceFieldErrorKey, string>> = {};
-    const hasVolcKey = Boolean(draft.volcAccessToken.trim() || (saved.volcengine.hasAccessToken && !draft.clearVolcToken));
     const hasOpenaiKey = Boolean(draft.openaiApiKey.trim() || (saved.openai.hasApiKey && !draft.clearOpenaiKey));
-
-    if (draft.enabled && draft.ttsProvider === 'volcengine') {
-      if (draft.volcAuthMode === 'app-access' && !draft.volcAppId.trim()) {
-        errors['voice-volc-appid'] = L('请填写火山引擎 AppID', 'Please enter your Volcengine AppID');
-      }
-      if (!hasVolcKey) {
-        errors['voice-volc-key'] = draft.volcAuthMode === 'api-key'
-          ? L('请填写火山引擎 API Key', 'Please enter your Volcengine API Key')
-          : L('请填写火山引擎 Access Token', 'Please enter your Volcengine Access Token');
-      }
-    }
-    if (draft.ttsProvider === 'volcengine' && draft.volcBaseUrl.trim() && !isValidHttpUrl(draft.volcBaseUrl)) {
-      errors['voice-volc-url'] = L('请输入合法的 http:// 或 https:// 地址', 'Enter a valid http:// or https:// URL');
-      setVolcAdvancedOpen(true);
-    }
 
     if (draft.enabled && draft.ttsProvider === 'openai' && !hasOpenaiKey) {
       errors['voice-openai-key'] = L('请填写 OpenAI 兼容接口的 API Key', 'Please enter your OpenAI-compatible API Key');
@@ -444,7 +368,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
       setOpenaiAdvancedOpen(true);
     }
 
-    if ((draft.sttProvider === 'openai' || draft.sttProvider === 'volcengine') && draft.sttBaseUrl.trim() && !isValidHttpUrl(draft.sttBaseUrl)) {
+    if (draft.sttProvider === 'openai' && draft.sttBaseUrl.trim() && !isValidHttpUrl(draft.sttBaseUrl)) {
       errors['voice-stt-url'] = L('请输入合法的 http:// 或 https:// 地址', 'Enter a valid http:// or https:// URL');
       setSttAdvancedOpen(true);
     }
@@ -456,7 +380,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
       setFeedback({ ok: false, message: errors[firstKey]! });
     }
     return firstKey;
-  }, [draft, saved.openai.hasApiKey, saved.volcengine.hasAccessToken, L]);
+  }, [draft, saved.openai.hasApiKey, L]);
 
   const saveMutation = useMutation({
     mutationFn: () => api.saveVoiceConfig(buildSavePayload()),
@@ -468,7 +392,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
       setDraft(toDraft(result.config));
       setHydrated(true);
       voicePlaybackController.setVoiceProfileFingerprint(
-        `${result.config.ttsProvider}:${result.config.local.ttsModelId}:${result.config.local.ttsSpeakerId}:${result.config.volcengine.speaker}:${result.config.openai.voice}:${result.config.speed}`
+        `${result.config.ttsProvider}:${result.config.local.ttsModelId}:${result.config.local.ttsSpeakerId}:${result.config.openai.voice}:${result.config.speed}`
       );
       setFeedback({
         ok: true,
@@ -626,7 +550,6 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
 
   const serviceModeOptions = useMemo(() => [
     { value: 'local' as const, label: L('内置本地', 'Built-in Local'), icon: <Cpu size={13}/> },
-    { value: 'volcengine' as const, label: L('火山引擎豆包', 'Volcengine Doubao'), icon: <Cloud size={13}/> },
     { value: 'openai' as const, label: L('OpenAI 兼容', 'OpenAI-Compatible'), icon: <Cloud size={13}/> }
   ], [L]);
 
@@ -638,15 +561,6 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
       });
       return;
     }
-    if (nextProvider === 'volcengine') {
-      patch({
-        ttsProvider: 'volcengine',
-        ...(draft.volcReuseKeyForStt && draft.sttProvider === 'none'
-          ? { sttProvider: 'volcengine', sttBaseUrl: DEFAULT_VOLCENGINE_STT_URL }
-          : {})
-      });
-      return;
-    }
     patch({ ttsProvider: 'openai' });
   };
 
@@ -654,16 +568,6 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
     value: String(p.id),
     label: locale === 'en-US' ? p.labelEn : p.labelZh
   })), [localSpeakerPresets, locale]);
-
-  const volcSpeakerOptions = useMemo(() => [
-    ...volcPresets.map(p => ({
-      value: p.id,
-      label: locale === 'en-US' ? p.labelEn : p.labelZh
-    })),
-    ...(volcPresets.some(p => p.id === draft.volcSpeaker)
-      ? []
-      : [{ value: draft.volcSpeaker, label: `${L('自定义', 'Custom')} · ${draft.volcSpeaker}` }])
-  ], [volcPresets, locale, draft.volcSpeaker, L]);
 
   const openaiVoiceOptions = useMemo(() => [
     ...openaiPresets.map(p => ({
@@ -700,11 +604,6 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
     { value: 'queue' as const, label: L('排队等待', 'Queue') }
   ], [L]);
 
-  const volcAuthOptions = useMemo(() => [
-    { value: 'api-key' as const, label: L('单 API Key（新版推荐）', 'Single API Key (Recommended)') },
-    { value: 'app-access' as const, label: L('AppID + Access Token（旧版）', 'AppID + Access Token (Legacy)') }
-  ], [L]);
-
   const codeBlockOptions = useMemo(() => [
     { value: 'brief' as const, label: L('简短提示（播报「代码已输出在屏幕上」）', 'Brief cue ("Code shown on screen")') },
     { value: 'skip' as const, label: L('静默跳过代码块与表格', 'Skip code blocks & tables silently') }
@@ -712,7 +611,6 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
 
   const sttProviderOptions = useMemo(() => [
     { value: 'local' as const, label: L('内置本地 SenseVoice（离线免费）', 'Built-in Local SenseVoice (Offline Free)') },
-    { value: 'volcengine' as const, label: L('火山引擎极速语音识别', 'Volcengine Flash ASR') },
     { value: 'openai' as const, label: L('OpenAI 兼容语音识别', 'OpenAI-Compatible Transcription') },
     { value: 'none' as const, label: L('仅浏览器识别 / 系统语音输入法', 'Browser Speech / System Voice IME Only') }
   ], [L]);
@@ -965,226 +863,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
           </div>
         )}
 
-        {/* Mode B: Volcengine Doubao (1-Step Simplified Guide) */}
-        {draft.ttsProvider === 'volcengine' && (
-          <div className="space-y-3.5 border-t border-zinc-100 pt-3.5" data-testid="voice-volcengine-section">
-            <div className="rounded-xl border border-zinc-200/80 bg-zinc-50/60 px-3.5 py-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-[12px] font-medium text-zinc-800">
-                  {L('快速上手：只需一个 API Key 即可跑通', 'Quick Setup: Just One API Key')}
-                </span>
-                <div className="flex flex-wrap items-center gap-2">
-                  <a
-                    href={VOLCENGINE_CONSOLE_LINKS.ttsService}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-[11.5px] font-medium text-accent hover:underline"
-                  >
-                    <span>{L('开通语音合成 2.0', 'Enable TTS 2.0')}</span>
-                    <ExternalLink size={11}/>
-                  </a>
-                  <a
-                    href={VOLCENGINE_CONSOLE_LINKS.appList}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-center gap-1 text-[11.5px] font-medium text-accent hover:underline"
-                  >
-                    <span>{L('获取 API Key', 'Get API Key')}</span>
-                    <ExternalLink size={11}/>
-                  </a>
-                </div>
-              </div>
-              <p className="mt-1 text-[11.5px] leading-5 text-zinc-500">
-                {L(
-                  '打开火山引擎控制台开通「豆包语音合成 2.0」，复制新版 API Key 粘贴到下方即可，无需手填地址或资源 ID。',
-                  'Enable Doubao TTS 2.0 in Volcengine Console and paste a single API Key below. Endpoint and resource defaults are preconfigured.'
-                )}
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-              {draft.volcAuthMode === 'app-access' && (
-                <div data-validation-field="voice-volc-appid">
-                  <div className="flex h-5 items-center">
-                    <label className={labelClass}>
-                      {L('AppID', 'AppID')}
-                      {draft.enabled && <RequiredMark/>}
-                    </label>
-                  </div>
-                  <Input
-                    className="mt-1.5"
-                    status={fieldErrors['voice-volc-appid'] ? 'error' : undefined}
-                    value={draft.volcAppId}
-                    onChange={e => patch({ volcAppId: e.target.value }, 'voice-volc-appid')}
-                    placeholder="1234567890"
-                  />
-                  <InlineFieldError message={fieldErrors['voice-volc-appid']}/>
-                </div>
-              )}
-
-              <div data-settings-field="voice-api-key" data-validation-field="voice-volc-key">
-                <div className="flex h-5 items-center justify-between gap-2">
-                  <label className={labelClass}>
-                    {draft.volcAuthMode === 'api-key' ? L('火山引擎 API Key', 'Volcengine API Key') : L('Access Token', 'Access Token')}
-                    {draft.enabled && <RequiredMark/>}
-                  </label>
-                  {saved.volcengine.hasAccessToken && !draft.clearVolcToken && (
-                    <button
-                      type="button"
-                      onClick={() => patch({ volcAccessToken: '', clearVolcToken: true }, 'voice-volc-key')}
-                      className="inline-flex items-center gap-1 text-[11px] text-zinc-400 hover:text-red-600"
-                    >
-                      <Trash2 size={11}/>
-                      {L('清除', 'Clear')}
-                    </button>
-                  )}
-                </div>
-                <Input.Password
-                  className="mt-1.5"
-                  status={fieldErrors['voice-volc-key'] ? 'error' : undefined}
-                  value={draft.volcAccessToken}
-                  onChange={e => patch({ volcAccessToken: e.target.value, clearVolcToken: false }, 'voice-volc-key')}
-                  placeholder={
-                    saved.volcengine.hasAccessToken && !draft.clearVolcToken
-                      ? L(`已保存（${saved.volcengine.maskedAccessToken ?? '••••'}），留空沿用`, `Saved (${saved.volcengine.maskedAccessToken ?? '••••'}), leave blank to keep`)
-                      : L('粘贴火山引擎 API Key', 'Paste Volcengine API Key')
-                  }
-                />
-                <InlineFieldError message={fieldErrors['voice-volc-key']}/>
-              </div>
-
-              <div>
-                <div className="flex h-5 items-center">
-                  <label className={labelClass}>{L('豆包音色', 'Doubao Voice')}</label>
-                </div>
-                <div className="mt-1.5">
-                  <CompactSelect
-                    size="sm"
-                    value={draft.volcSpeaker}
-                    options={volcSpeakerOptions}
-                    placeholder={L('选择豆包音色', 'Select Doubao voice')}
-                    disabledText={L('暂无音色', 'No voices')}
-                    onChange={value => {
-                      const matched = volcPresets.find(p => p.id === value);
-                      patch({
-                        volcSpeaker: value,
-                        ...(matched?.resourceId ? { volcResourceId: matched.resourceId } : {})
-                      });
-                    }}
-                  />
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-between gap-3 pt-0.5">
-              <div className="min-w-0">
-                <p className="text-[12.5px] text-zinc-700">{L('同时使用此 Key 进行语音识别', 'Also use this Key for speech recognition')}</p>
-                <p className="text-[11.5px] text-zinc-400">{L('免去重复粘贴，开启后自动接入火山极速识别', 'Skip pasting a second key for Volcengine Flash ASR')}</p>
-              </div>
-              <Switch
-                size="small"
-                className="shrink-0"
-                checked={draft.volcReuseKeyForStt && draft.sttProvider === 'volcengine'}
-                onChange={checked => patch({
-                  volcReuseKeyForStt: checked,
-                  sttProvider: checked ? 'volcengine' : 'local',
-                  ...(checked ? { sttBaseUrl: DEFAULT_VOLCENGINE_STT_URL } : {})
-                })}
-                aria-label={L('同时使用此 Key 进行语音识别', 'Reuse key for speech recognition')}
-              />
-            </div>
-
-            <SettingsDisclosureSection
-              groupId="voice-volc-advanced"
-              open={volcAdvancedOpen}
-              onOpenChange={setVolcAdvancedOpen}
-              title={L('高级连接与旧版鉴权', 'Advanced Connection & Legacy Auth')}
-              description={L('仅在需要切换新加坡节点、旧版 AppID+Token 或自定义音色 ID 时展开', 'Expand only for Singapore endpoint, legacy AppID+Token, or custom speaker IDs')}
-              summaryChips={[
-                draft.volcAuthMode === 'api-key' ? L('单 Key', 'Single Key') : 'AppID+Token',
-                draft.volcBaseUrl.includes('bytepluses') ? L('新加坡节点', 'Singapore') : L('中国区节点', 'China')
-              ]}
-            >
-              <div className="space-y-3 pt-1">
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <div className="flex h-5 items-center">
-                      <label className={labelClass}>{L('鉴权模式', 'Auth Mode')}</label>
-                    </div>
-                    <div className="mt-1.5">
-                      <CompactSelect
-                        size="sm"
-                        value={draft.volcAuthMode}
-                        options={volcAuthOptions}
-                        placeholder={L('选择鉴权模式', 'Select auth mode')}
-                        disabledText={L('不可用', 'Unavailable')}
-                        onChange={value => patch({ volcAuthMode: value as VoiceVolcengineAuthMode })}
-                      />
-                    </div>
-                  </div>
-                  <div>
-                    <div className="flex h-5 items-center">
-                      <label className={labelClass}>{L('Resource ID', 'Resource ID')}</label>
-                    </div>
-                    <Input
-                      className="mt-1.5"
-                      value={draft.volcResourceId}
-                      onChange={e => patch({ volcResourceId: e.target.value })}
-                      placeholder="seed-tts-2.0"
-                    />
-                  </div>
-                </div>
-
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                  <div>
-                    <div className="flex h-5 items-center">
-                      <label className={labelClass}>{L('自定义音色 ID', 'Custom Speaker ID')}</label>
-                    </div>
-                    <Input
-                      className="mt-1.5"
-                      value={draft.volcSpeaker}
-                      onChange={e => patch({ volcSpeaker: e.target.value })}
-                      placeholder={DEFAULT_VOLCENGINE_SPEAKER}
-                    />
-                  </div>
-                  <div data-validation-field="voice-volc-url">
-                    <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <label className={labelClass}>{L('服务端点', 'Endpoint URL')}</label>
-                      {volcEndpoints.length > 0 && (
-                        <div className="flex gap-1">
-                          {volcEndpoints.map(ep => (
-                            <button
-                              key={ep.id}
-                              type="button"
-                              onClick={() => patch({ volcBaseUrl: ep.url }, 'voice-volc-url')}
-                              className={`rounded-md border px-1.5 py-px text-[10.5px] font-medium transition-colors ${
-                                draft.volcBaseUrl.trim() === ep.url
-                                  ? 'border-accent bg-accent text-accent-fg'
-                                  : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300'
-                              }`}
-                            >
-                              {ep.id === 'sg' ? L('新加坡', 'Singapore') : L('中国区', 'China')}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </div>
-                    <Input
-                      className="mt-1.5"
-                      status={fieldErrors['voice-volc-url'] ? 'error' : undefined}
-                      value={draft.volcBaseUrl}
-                      onChange={e => patch({ volcBaseUrl: e.target.value }, 'voice-volc-url')}
-                      placeholder={DEFAULT_VOLCENGINE_TTS_URL}
-                    />
-                    <InlineFieldError message={fieldErrors['voice-volc-url']}/>
-                  </div>
-                </div>
-              </div>
-            </SettingsDisclosureSection>
-          </div>
-        )}
-
-        {/* Mode C: OpenAI-Compatible */}
+        {/* Mode B: OpenAI-Compatible */}
         {draft.ttsProvider === 'openai' && (
           <div className="space-y-3.5 border-t border-zinc-100 pt-3.5" data-testid="voice-openai-section">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
@@ -1468,11 +1147,9 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
         summaryChips={[
           draft.sttProvider === 'local'
             ? L('本地识别', 'Local STT')
-            : draft.sttProvider === 'volcengine'
-              ? L('火山识别', 'Volcengine STT')
-              : draft.sttProvider === 'openai'
-                ? L('OpenAI 识别', 'OpenAI STT')
-                : L('浏览器识别', 'Browser SR')
+            : draft.sttProvider === 'openai'
+              ? L('OpenAI 识别', 'OpenAI STT')
+              : L('浏览器识别', 'Browser SR')
         ]}
       >
         <div className="space-y-3.5 pt-1">
@@ -1492,11 +1169,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                     const next = value as VoiceSttProvider;
                     patch({
                       sttProvider: next,
-                      ...(next === 'volcengine'
-                        ? { sttBaseUrl: DEFAULT_VOLCENGINE_STT_URL }
-                        : next === 'openai'
-                          ? { sttBaseUrl: DEFAULT_OPENAI_STT_BASE_URL }
-                          : {})
+                      ...(next === 'openai' ? { sttBaseUrl: DEFAULT_OPENAI_STT_BASE_URL } : {})
                     });
                   }}
                 />
@@ -1520,7 +1193,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
             </div>
           </div>
 
-          {(draft.sttProvider === 'openai' || draft.sttProvider === 'volcengine') && (
+          {draft.sttProvider === 'openai' && (
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div data-validation-field="voice-stt-url">
                 <div className="flex h-5 items-center">
@@ -1531,7 +1204,7 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                   status={fieldErrors['voice-stt-url'] ? 'error' : undefined}
                   value={draft.sttBaseUrl}
                   onChange={e => patch({ sttBaseUrl: e.target.value }, 'voice-stt-url')}
-                  placeholder={draft.sttProvider === 'volcengine' ? DEFAULT_VOLCENGINE_STT_URL : DEFAULT_OPENAI_STT_BASE_URL}
+                  placeholder={DEFAULT_OPENAI_STT_BASE_URL}
                 />
                 <InlineFieldError message={fieldErrors['voice-stt-url']}/>
               </div>
@@ -1556,64 +1229,33 @@ export function VoiceSettingsPanel({ flat = false }: { flat?: boolean }) {
                   placeholder={
                     saved.stt.hasApiKey && !draft.clearSttKey
                       ? L(`已保存（${saved.stt.maskedApiKey ?? '••••'}）`, `Saved (${saved.stt.maskedApiKey ?? '••••'})`)
-                      : draft.sttProvider === 'volcengine' && draft.volcReuseKeyForStt
-                        ? L('留空将自动复用火山 API Key', 'Leave blank to reuse Volcengine API Key')
-                        : L('粘贴识别 API Key', 'Paste STT API Key')
+                      : L('留空将自动复用 OpenAI API Key', 'Leave blank to reuse OpenAI API Key')
                   }
                 />
               </div>
 
-              {draft.sttProvider === 'volcengine' ? (
-                <>
-                  <div>
-                    <div className="flex h-5 items-center">
-                      <label className={labelClass}>{L('火山识别 AppID（可选）', 'Volcengine ASR AppID (Optional)')}</label>
-                    </div>
-                    <Input
-                      className="mt-1.5"
-                      value={draft.sttVolcAppId}
-                      onChange={e => patch({ sttVolcAppId: e.target.value })}
-                      placeholder="1234567890"
-                    />
-                  </div>
-                  <div>
-                    <div className="flex h-5 items-center">
-                      <label className={labelClass}>{L('识别 Resource ID', 'ASR Resource ID')}</label>
-                    </div>
-                    <Input
-                      className="mt-1.5"
-                      value={draft.sttVolcResourceId}
-                      onChange={e => patch({ sttVolcResourceId: e.target.value })}
-                      placeholder={DEFAULT_VOLCENGINE_STT_RESOURCE_ID}
-                    />
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div>
-                    <div className="flex h-5 items-center">
-                      <label className={labelClass}>{L('识别模型', 'Transcription Model')}</label>
-                    </div>
-                    <Input
-                      className="mt-1.5"
-                      value={draft.sttModel}
-                      onChange={e => patch({ sttModel: e.target.value })}
-                      placeholder={DEFAULT_OPENAI_STT_MODEL}
-                    />
-                  </div>
-                  <div>
-                    <div className="flex h-5 items-center">
-                      <label className={labelClass}>{L('识别语言提示', 'Language Hint')}</label>
-                    </div>
-                    <Input
-                      className="mt-1.5"
-                      value={draft.sttLanguage}
-                      onChange={e => patch({ sttLanguage: e.target.value })}
-                      placeholder="zh"
-                    />
-                  </div>
-                </>
-              )}
+              <div>
+                <div className="flex h-5 items-center">
+                  <label className={labelClass}>{L('识别模型', 'Transcription Model')}</label>
+                </div>
+                <Input
+                  className="mt-1.5"
+                  value={draft.sttModel}
+                  onChange={e => patch({ sttModel: e.target.value })}
+                  placeholder={DEFAULT_OPENAI_STT_MODEL}
+                />
+              </div>
+              <div>
+                <div className="flex h-5 items-center">
+                  <label className={labelClass}>{L('识别语言提示', 'Language Hint')}</label>
+                </div>
+                <Input
+                  className="mt-1.5"
+                  value={draft.sttLanguage}
+                  onChange={e => patch({ sttLanguage: e.target.value })}
+                  placeholder="zh"
+                />
+              </div>
             </div>
           )}
 

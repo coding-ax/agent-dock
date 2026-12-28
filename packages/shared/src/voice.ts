@@ -2,14 +2,11 @@ import { defaultOutputPluginRegistry } from './output-plugins/registry.js';
 import type { Locale } from './i18n/index.js';
 import { isAgentStreamErrorText, isAgentWarningText } from './turn-outcome.js';
 
-export const voiceTtsProviders = ['local', 'volcengine', 'openai'] as const;
+export const voiceTtsProviders = ['local', 'openai'] as const;
 export type VoiceTtsProvider = (typeof voiceTtsProviders)[number];
 
-export const voiceSttProviders = ['none', 'local', 'openai', 'volcengine'] as const;
+export const voiceSttProviders = ['none', 'local', 'openai'] as const;
 export type VoiceSttProvider = (typeof voiceSttProviders)[number];
-
-export const voiceVolcengineAuthModes = ['api-key', 'app-access'] as const;
-export type VoiceVolcengineAuthMode = (typeof voiceVolcengineAuthModes)[number];
 
 export const voiceCodeBlockModes = ['brief', 'skip'] as const;
 export type VoiceCodeBlockMode = (typeof voiceCodeBlockModes)[number];
@@ -36,25 +33,12 @@ export const DEFAULT_LOCAL_TTS_MODEL_ID = 'kokoro-int8-multi-lang-v1_1';
 export const DEFAULT_LOCAL_STT_MODEL_ID = 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17';
 export const DEFAULT_LOCAL_TTS_SPEAKER_ID = 3;
 
-export const DEFAULT_VOLCENGINE_TTS_URL = 'https://openspeech.bytedance.com/api/v3/tts/unidirectional';
-export const BYTEPLUS_SG_VOLCENGINE_TTS_URL = 'https://voice.ap-southeast-1.bytepluses.com/api/v3/tts/unidirectional';
-export const DEFAULT_VOLCENGINE_RESOURCE_ID = 'seed-tts-2.0';
-export const DEFAULT_VOLCENGINE_SPEAKER = 'zh_female_vv_uranus_bigtts';
-
 export const DEFAULT_OPENAI_TTS_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_OPENAI_TTS_MODEL = 'gpt-4o-mini-tts';
 export const DEFAULT_OPENAI_TTS_VOICE = 'coral';
 
-export const DEFAULT_VOLCENGINE_STT_URL = 'https://openspeech.bytedance.com/api/v3/auc/bigmodel/recognize/flash';
-export const DEFAULT_VOLCENGINE_STT_RESOURCE_ID = 'volc.bigasr.auc_turbo';
 export const DEFAULT_OPENAI_STT_BASE_URL = 'https://api.openai.com/v1';
 export const DEFAULT_OPENAI_STT_MODEL = 'gpt-4o-mini-transcribe';
-
-export const VOLCENGINE_CONSOLE_LINKS = {
-  appList: 'https://console.volcengine.com/speech/app',
-  ttsService: 'https://console.volcengine.com/speech/service/10007',
-  asrService: 'https://console.volcengine.com/speech/service/10011'
-} as const;
 
 export interface VoiceSilencePreset {
   ms: number;
@@ -128,8 +112,7 @@ export const LOCAL_VOICE_MODEL_CATALOG: readonly LocalVoiceModelSpec[] = [
     extractedDirName: 'sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17',
     primaryUrl: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2',
     mirrorUrls: [
-      'https://gh-proxy.org/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2',
-      'https://ghfast.top/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2'
+      'https://gh-proxy.org/https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2'
     ],
     requiredFiles: ['model.int8.onnx', 'tokens.txt'],
     recommended: true
@@ -147,8 +130,7 @@ export const LOCAL_VOICE_MODEL_CATALOG: readonly LocalVoiceModelSpec[] = [
     extractedDirName: 'kokoro-int8-multi-lang-v1_1',
     primaryUrl: 'https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2',
     mirrorUrls: [
-      'https://gh-proxy.org/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2',
-      'https://ghfast.top/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2'
+      'https://gh-proxy.org/https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-int8-multi-lang-v1_1.tar.bz2'
     ],
     requiredFiles: ['model.int8.onnx', 'voices.bin', 'tokens.txt'],
     recommended: true
@@ -237,52 +219,7 @@ export interface VoiceSpeakerPreset {
   labelEn: string;
   descriptionZh: string;
   descriptionEn: string;
-  /** Volcengine speaker generation requires matching X-Api-Resource-Id (2.0 vs 1.0). */
-  resourceId?: string;
 }
-
-export const VOLCENGINE_SPEAKER_PRESETS: readonly VoiceSpeakerPreset[] = [
-  {
-    id: 'zh_female_vv_uranus_bigtts',
-    labelZh: 'Vivi 2.0（自然女声）',
-    labelEn: 'Vivi 2.0 (Natural Female)',
-    descriptionZh: '豆包 2.0 通用中英混读，语气自然亲切',
-    descriptionEn: 'Doubao 2.0 bilingual voice with natural cadence',
-    resourceId: 'seed-tts-2.0'
-  },
-  {
-    id: 'zh_female_xiaohe_uranus_bigtts',
-    labelZh: '小何 2.0（知性女声）',
-    labelEn: 'Xiaohe 2.0 (Calm Female)',
-    descriptionZh: '豆包 2.0 温润知性，适合日常沟通汇报',
-    descriptionEn: 'Doubao 2.0 warm & steady tone for briefings',
-    resourceId: 'seed-tts-2.0'
-  },
-  {
-    id: 'zh_female_shuangkuaisisi_uranus_bigtts',
-    labelZh: '爽快思思 2.0（干练女声）',
-    labelEn: 'Sisi 2.0 (Crisp Female)',
-    descriptionZh: '豆包 2.0 明快利落，适合快速讨论需求',
-    descriptionEn: 'Doubao 2.0 crisp & upbeat for fast brainstorming',
-    resourceId: 'seed-tts-2.0'
-  },
-  {
-    id: 'zh_female_cancan_mars_bigtts',
-    labelZh: '灿灿 1.0（通用女声）',
-    labelEn: 'Cancan 1.0 (General Female)',
-    descriptionZh: '豆包 1.0 经典音色（需 seed-tts-1.0）',
-    descriptionEn: 'Doubao 1.0 classic timbre (uses seed-tts-1.0)',
-    resourceId: 'seed-tts-1.0'
-  },
-  {
-    id: 'zh_male_wennuanahu_moon_bigtts',
-    labelZh: '温暖阿虎 1.0（沉稳男声）',
-    labelEn: 'Warm Ahu 1.0 (Calm Male)',
-    descriptionZh: '豆包 1.0 亲和沉稳男声（需 seed-tts-1.0）',
-    descriptionEn: 'Doubao 1.0 warm male voice (uses seed-tts-1.0)',
-    resourceId: 'seed-tts-1.0'
-  }
-];
 
 export const OPENAI_VOICE_PRESETS: readonly VoiceSpeakerPreset[] = [
   { id: 'coral', labelZh: 'Coral（自然明亮）', labelEn: 'Coral (Bright & Natural)', descriptionZh: '自然对话女声', descriptionEn: 'Natural conversational voice' },
@@ -312,16 +249,6 @@ export interface PublicVoiceConfig {
     sttModelId: string;
     downloadMirror: VoiceLocalDownloadMirror;
   };
-  volcengine: {
-    baseUrl: string;
-    authMode: VoiceVolcengineAuthMode;
-    appId: string;
-    resourceId: string;
-    speaker: string;
-    reuseKeyForStt: boolean;
-    hasAccessToken: boolean;
-    maskedAccessToken?: string;
-  };
   openai: {
     baseUrl: string;
     model: string;
@@ -334,8 +261,6 @@ export interface PublicVoiceConfig {
     baseUrl: string;
     model: string;
     language: string;
-    volcengineAppId: string;
-    volcengineResourceId: string;
     hasApiKey: boolean;
     maskedApiKey?: string;
   };
@@ -361,15 +286,6 @@ export const DEFAULT_PUBLIC_VOICE_CONFIG: PublicVoiceConfig = {
     sttModelId: DEFAULT_LOCAL_STT_MODEL_ID,
     downloadMirror: 'auto'
   },
-  volcengine: {
-    baseUrl: DEFAULT_VOLCENGINE_TTS_URL,
-    authMode: 'api-key',
-    appId: '',
-    resourceId: DEFAULT_VOLCENGINE_RESOURCE_ID,
-    speaker: DEFAULT_VOLCENGINE_SPEAKER,
-    reuseKeyForStt: true,
-    hasAccessToken: false
-  },
   openai: {
     baseUrl: DEFAULT_OPENAI_TTS_BASE_URL,
     model: DEFAULT_OPENAI_TTS_MODEL,
@@ -381,8 +297,6 @@ export const DEFAULT_PUBLIC_VOICE_CONFIG: PublicVoiceConfig = {
     baseUrl: DEFAULT_OPENAI_STT_BASE_URL,
     model: DEFAULT_OPENAI_STT_MODEL,
     language: 'zh',
-    volcengineAppId: '',
-    volcengineResourceId: DEFAULT_VOLCENGINE_STT_RESOURCE_ID,
     hasApiKey: false
   },
   ttsConfigured: false,

@@ -12,7 +12,7 @@ import {
 import { ModelVendorLogo } from './ModelVendorLogo';
 
 describe('model-vendor resolution & ModelVendorLogo', () => {
-  it('resolves all 14 major vendors from model IDs and display names', () => {
+  it('resolves all 13 major vendors from model IDs and display names', () => {
     const cases: Array<[string, ModelVendorId]> = [
       ['gpt-5.4', 'openai'],
       ['o3-mini', 'openai'],
@@ -38,8 +38,6 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
       ['moonshot-v1-128k', 'moonshot'],
       ['minimax-m1', 'minimax'],
       ['abab6.5s-chat', 'minimax'],
-      ['doubao-1.5-pro-32k', 'bytedance'],
-      ['seed-thinking-pro', 'bytedance'],
       ['command-r-plus', 'cohere'],
       ['sonar-pro', 'perplexity']
     ];
@@ -72,7 +70,7 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
   it('renders crisp inline SVG logos for every vendor plus default fallback with zero external URLs', () => {
     const vendors: ModelVendorId[] = [
       'openai', 'anthropic', 'google', 'deepseek', 'qwen', 'meta', 'xai',
-      'mistral', 'zhipu', 'moonshot', 'minimax', 'bytedance', 'cohere', 'perplexity', 'default'
+      'mistral', 'zhipu', 'moonshot', 'minimax', 'cohere', 'perplexity', 'default'
     ];
     for (const vendor of vendors) {
       const html = renderToStaticMarkup(createElement(ModelVendorLogo, { vendor, size: 15 }));
@@ -99,7 +97,6 @@ describe('model-vendor resolution & ModelVendorLogo', () => {
       ['glm-4.5', 'GLM 4.5', 'glm'],
       ['kimi-k2', 'Kimi K2', 'kimi'],
       ['minimax-m1', 'MiniMax M1', 'minimax'],
-      ['doubao-1.5-pro', 'Doubao Pro', 'doubao'],
       ['command-r-plus', 'Command R+', 'cohere'],
       ['sonar-pro', 'Sonar Pro', 'perplexity'],
       ['my-custom-7b', 'Custom 7B', 'default']

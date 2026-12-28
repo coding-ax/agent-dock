@@ -1001,6 +1001,20 @@ export const ENV_REGISTRY: readonly EnvVarDefinition[] = [
     descriptionZh: '覆盖内置 claude-acp 桥接脚本启动参数的 JSON 字符串数组。',
     descriptionEn: 'JSON string array overriding arguments passed by the bundled claude-acp bridge launcher.'
   },
+  {
+    key: 'AGENTDOCK_VOICE_MODELS_DIR',
+    category: 'infra',
+    valueType: 'path',
+    precedence: 'env > builtin',
+    scope: ['server'],
+    sensitive: false,
+    exposure: 'public',
+    inEnvExample: true,
+    exampleSection: 'ops_infra',
+    exampleValue: '/absolute/path/to/.agentdock/models/voice',
+    descriptionZh: '自定义内置本地语音模型（SenseVoice / Kokoro）与推理运行时缓存目录（默认 ~/.agentdock/models/voice）。',
+    descriptionEn: 'Override the local voice models (SenseVoice / Kokoro) and runtime cache directory (default: ~/.agentdock/models/voice).'
+  },
 
   // =========================================================================
   // 6. Desktop Shell & Local Development (User-facing Infra)
@@ -1473,7 +1487,7 @@ export const ENV_REGISTRY: readonly EnvVarDefinition[] = [
   },
 
   // =========================================================================
-  // 9. Internal Process-Tree & Bridge Markers (12 entries; never in .env.example)
+  // 9. Internal Process-Tree & Bridge Markers (13 entries; never in .env.example)
   // =========================================================================
   {
     key: 'AGENTDOCK_DAEMONIZED',
@@ -1618,6 +1632,18 @@ export const ENV_REGISTRY: readonly EnvVarDefinition[] = [
     inEnvExample: false,
     descriptionZh: '内部标记：指示是否写入全局 desktop-daemon-dir 指针文件（隔离配置实例下关闭）。',
     descriptionEn: 'Internal marker controlling whether the global desktop-daemon-dir pointer file is written.'
+  },
+  {
+    key: 'AGENTDOCK_VOICE_RUNTIME_DIR',
+    category: 'internal',
+    valueType: 'path',
+    precedence: 'runtime-managed',
+    scope: ['server'],
+    sensitive: false,
+    exposure: 'never',
+    inEnvExample: false,
+    descriptionZh: '内部标记：向内置本地语音推理子进程传递的 sherpa-onnx-node 运行时目录路径。',
+    descriptionEn: 'Internal marker passing the sherpa-onnx-node runtime directory into the local voice worker subprocess.'
   },
 
   // =========================================================================

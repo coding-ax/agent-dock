@@ -33,7 +33,6 @@ const EXPLICIT_VENDOR_TO_BRAND: Record<ModelVendorId, ModelBrandId> = {
   zhipu: 'glm',
   moonshot: 'kimi',
   minimax: 'minimax',
-  bytedance: 'doubao',
   cohere: 'cohere',
   perplexity: 'perplexity',
   default: 'default'
@@ -322,17 +321,6 @@ export const ModelVendorLogo = memo(function ModelVendorLogo({
             strokeWidth="2"
             strokeLinecap="round"
           />
-        </svg>
-      );
-
-    case 'doubao':
-      // 字节豆包 / Seed 蓝青绿四柱律动
-      return (
-        <svg {...common}>
-          <rect x="4" y="10" width="2.8" height="8" rx="1.4" fill="#3B82F6"/>
-          <rect x="8.8" y="6" width="2.8" height="12" rx="1.4" fill="#0EA5E9"/>
-          <rect x="13.6" y="8.5" width="2.8" height="9.5" rx="1.4" fill="#06B6D4"/>
-          <rect x="18.4" y="5" width="2.8" height="10" rx="1.4" fill="#10B981"/>
         </svg>
       );
 

@@ -62,7 +62,7 @@ describe('filterSpokenText', () => {
     const raw = [
       '## 核心进度',
       '- 修改了 [voice.ts](file:///Users/codeax/workspace/agent-dock/packages/shared/src/voice.ts#L10-L20) 与 `/Users/codeax/workspace/agent-dock/apps/server/src/voice/service.ts`',
-      '- 参考文档：https://openspeech.bytedance.com/api/v3/tts/unidirectional',
+      '- 参考文档：https://api.openai.com/v1/audio/speech',
       '',
       '| 项目 | 状态 |',
       '| --- | --- |',
@@ -106,8 +106,8 @@ describe('SentenceChunker', () => {
     expect(chunker.push('你好，我已')).toEqual([]);
     const first = chunker.push('经检查完仓库了。接下来我们');
     expect(first).toEqual(['你好，我已经检查完仓库了。']);
-    const second = chunker.push('直接接入火山引擎！');
-    expect(second).toEqual(['接下来我们直接接入火山引擎！']);
+    const second = chunker.push('直接启用本地语音引擎！');
+    expect(second).toEqual(['接下来我们直接启用本地语音引擎！']);
     expect(chunker.flush()).toEqual([]);
   });
 
@@ -142,7 +142,7 @@ describe('Voice style hints & Discuss->Handoff brief helpers', () => {
     expect(buildVoiceTurnStyleHint('discuss', 'en-US')).toContain('Brainstorm Mode');
 
     const brief = synthesizeDiscussBrief([
-      { role: 'user', text: '想做一个只读正文、支持火山 TTS 和随时打断的语音模式' },
+      { role: 'user', text: '想做一个只读正文、支持本地 TTS 和随时打断的语音模式' },
       { role: 'assistant', text: '收到，我们用轻量悬浮面板实现，思考过程保持静音。' },
       { role: 'user', text: '还要能先聊需求再交给交付 Agent' }
     ], 'zh-CN');

@@ -458,7 +458,7 @@ describe('env-registry query, grouping, formatting & reading helpers', () => {
     const byCategory = groupEnvVarsByCategory();
     const sumByCategory = Object.values(byCategory).reduce((acc, items) => acc + items.length, 0);
     expect(sumByCategory).toBe(ENV_REGISTRY.length);
-    expect(byCategory.internal).toHaveLength(12);
+    expect(byCategory.internal).toHaveLength(13);
     expect(byCategory.outbound).toHaveLength(22);
 
     const byScope = groupEnvVarsByScope();

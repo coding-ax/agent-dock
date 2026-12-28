@@ -296,7 +296,7 @@ describe('空流式响应精准诊断与安全重试（#30）', () => {
       sse([
         { id: 'chatcmpl-r1', choices: [{ delta: { reasoning_content: '让我仔细思考一下标题应该怎么起……' } }] },
         { id: 'chatcmpl-r1', choices: [{ delta: {}, finish_reason: 'length' }] },
-        // 模拟方舟/OpenAI 尾包 usage chunk，确保之前的 finish_reason=length 不被覆盖
+        // 模拟 OpenAI 兼容尾包 usage chunk，确保之前的 finish_reason=length 不被覆盖
         { id: 'chatcmpl-r1', choices: [], usage: { prompt_tokens: 100, completion_tokens: 96 } }
       ]),
       { headers: { 'x-tt-logid': 'ark-trace-999' } }
