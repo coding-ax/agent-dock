@@ -266,4 +266,49 @@ describe('Codex-style unified cascading model picker & graceful degradation', ()
       setLocalePreference('zh-CN');
     }
   });
+
+  it('renders reasoning effort signal-bar icons and full-color model brand marks in desktop cascade picker', () => {
+    setLocalePreference('zh-CN');
+    const html = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(ComposerModelCascadePicker, {
+            showAgentColumn: true,
+            agents: [...SAMPLE_AGENTS],
+            activeAgentId: 'antigravity',
+            switchingAgent: false,
+            models: [
+              { id: 'gemini-3-pro', name: 'Gemini 3 Pro' },
+              { id: 'claude-opus-4-6', name: 'Claude Opus 4.6' }
+            ],
+            modelQuery: '',
+            onModelQueryChange: () => undefined,
+            activeModelId: 'gemini-3-pro',
+            switchingModel: false,
+            refreshingModels: false,
+            allowCustomModel: true,
+            effectiveEngine: 'acpx',
+            modelReadiness: { kind: 'ready' },
+            onModelChange: () => undefined,
+            onRefreshModels: () => undefined,
+            reasoningEfforts: [...EFFORTS],
+            activeReasoningId: 'high',
+            switchingReasoningEffort: false,
+            reasoningCatalogLoading: false,
+            liveReasoningSwitchDisabled: false,
+            onReasoningEffortChange: () => undefined,
+            onClose: () => undefined,
+            autoFocusSearch: false
+          })
+        )
+      )
+    );
+    expect(html).toContain('data-brand="gemini"');
+    expect(html).toContain('data-brand="claude"');
+    expect(html).toContain('data-color-mode="brand"');
+    expect(html).toContain('data-testid="reasoning-effort-bars"');
+    expect(html).toContain('data-level="1"');
+    expect(html).toContain('data-level="2"');
+    expect(html).toContain('data-level="3"');
+  });
 });

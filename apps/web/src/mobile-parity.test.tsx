@@ -105,4 +105,22 @@ describe('Mobile 390px visual & functional parity with Desktop', () => {
       setLocalePreference('zh-CN');
     }
   });
+
+  it('uses icon-first header controls with ACPX/Herdr naming and full-color model brand logo on mobile', () => {
+    const html = renderPhoneComposer({
+      draft: false,
+      engine: 'acpx',
+      orchestratorMode: 'off',
+      currentModel: 'gemini-3-pro',
+      models: [{ id: 'gemini-3-pro', name: 'Gemini 3 Pro' }]
+    });
+    expect(html).toContain('data-testid="phone-header-engine-badge"');
+    expect(html).toContain('>ACPX<');
+    expect(html).not.toContain('结构化');
+    expect(html).toContain('data-brand="gemini"');
+    expect(html).toContain('data-color-mode="brand"');
+    // SuperAgent off state is icon-only (no verbose "SuperAgent" label crowding 390px header)
+    expect(html).toMatch(/data-testid="phone-header-superagent"[^>]*aria-label=/);
+    expect(html).not.toContain('>SuperAgent<');
+  });
 });
