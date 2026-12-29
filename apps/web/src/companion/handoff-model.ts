@@ -56,6 +56,7 @@ export interface ParsedDispatchCall {
   targetSessionId?: string;
   targetAgentId?: string;
   targetModel?: string;
+  profile?: string;
   doneWhen: string[];
   notes?: string;
   reworkNote?: string;
@@ -178,19 +179,24 @@ export function buildActorIdentity(input: {
 
 function compactModelBadgeLabel(modelLabel: string | undefined, actorName: string): string | undefined {
   if (!modelLabel) return undefined;
-  const trimmed = modelLabel.trim();
-  if (!trimmed) return undefined;
+  let compact = modelLabel.trim();
+  if (!compact) return undefined;
+  // 去掉网关提供商前缀（如 workbuddy/deepseek-v4.1-flash → deepseek-v4.1-flash；完整模型 ID 保留在 title 提示里）
+  if (compact.includes('/')) {
+    const tail = compact.split('/').pop()?.trim();
+    if (tail) compact = tail;
+  }
   const lowerActor = actorName.toLowerCase();
-  if (lowerActor.includes('claude') && /^claude-/i.test(trimmed)) {
-    return trimmed.replace(/^claude-/i, '');
+  if (lowerActor.includes('claude') && /^claude-/i.test(compact)) {
+    return compact.replace(/^claude-/i, '');
   }
-  if (lowerActor.includes('gemini') && /^gemini-/i.test(trimmed)) {
-    return trimmed.replace(/^gemini-/i, '');
+  if (lowerActor.includes('gemini') && /^gemini-/i.test(compact)) {
+    return compact.replace(/^gemini-/i, '');
   }
-  if (lowerActor.includes('codex') && /-codex$/i.test(trimmed)) {
-    return trimmed.replace(/-codex$/i, '');
+  if (lowerActor.includes('codex') && /-codex$/i.test(compact)) {
+    return compact.replace(/-codex$/i, '');
   }
-  return trimmed;
+  return compact;
 }
 
 function formatAgentShortName(agentId: string | undefined): string | undefined {
@@ -209,24 +215,172 @@ function formatAgentShortName(agentId: string | undefined): string | undefined {
   return raw;
 }
 
+/** 过滤纯 shell 变量占位符（如 `$NOTES` / `${MSG}`），避免把未展开的变量名直接展示给用户。 */
+function cleanLiteralFlagValue(value: string | undefined): string | undefined {
+  const trimmed = value?.trim();
+  if (!trimmed) return undefined;
+  if (/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
 /** 提取命令行标志值：兼容 `--flag "a b"`、`--flag 'a b'`、`--flag=val` 与转义引号。 */
 function extractFlagValue(command: string, flagName: string): string | undefined {
-  const re = new RegExp(`--${flagName}(?:=|\\s+)(?:"((?:[^"\\\\]|\\\\.)*)"|'([^']*)'|([^\\s"']+))`);
+  const re = new RegExp(`(?:^|\\s)--${flagName}(?:=|\\s+)(?:"((?:[^"\\\\]|\\\\.)*)"|'([^']*)'|([^\\s"']+))`);
   const match = command.match(re);
   const raw = match?.[1] ?? match?.[2] ?? match?.[3];
-  return raw?.replace(/\\(["\\])/g, '$1').trim() || undefined;
+  return cleanLiteralFlagValue(raw?.replace(/\\(["\\])/g, '$1'));
 }
 
 /** 提取可重复标志的全部值（例如多条 `--done-when "..."`）。 */
 function extractAllFlagValues(command: string, flagName: string): string[] {
-  const re = new RegExp(`--${flagName}(?:=|\\s+)(?:"((?:[^"\\\\]|\\\\.)*)"|'([^']*)'|([^\\s"']+))`, 'g');
+  const re = new RegExp(`(?:^|\\s)--${flagName}(?:=|\\s+)(?:"((?:[^"\\\\]|\\\\.)*)"|'([^']*)'|([^\\s"']+))`, 'g');
   const results: string[] = [];
   for (const match of command.matchAll(re)) {
     const raw = match[1] ?? match[2] ?? match[3];
-    const clean = raw?.replace(/\\(["\\])/g, '$1').trim();
+    const clean = cleanLiteralFlagValue(raw?.replace(/\\(["\\])/g, '$1'));
     if (clean) results.push(clean);
   }
   return results;
+}
+
+/** 读取未压扁换行符的原始命令文本（用于准确剥离 heredoc 与多行续行）。 */
+function rawToolCommand(input: unknown): string | undefined {
+  if (typeof input === 'string') return input.trim() || undefined;
+  if (!input || typeof input !== 'object' || Array.isArray(input)) return undefined;
+  const record = input as Record<string, unknown>;
+  for (const key of ['command', 'cmd', 'CommandLine']) {
+    const value = record[key];
+    if (typeof value === 'string' && value.trim()) return value;
+    if (Array.isArray(value) && value.every(part => ['string', 'number', 'boolean'].includes(typeof part))) {
+      const joined = value.map(String).join(' ').trim();
+      if (joined) return joined;
+    }
+  }
+  return undefined;
+}
+
+/** 剥离 shell heredoc 正文（如 `NOTES=$(cat <<'EOF' ... EOF)`），防止任务说明里的文字干扰命令解析与 `--help` 过滤。 */
+function stripShellHeredocs(raw: string): string {
+  const lines = raw.split(/\r?\n/);
+  const kept: string[] = [];
+  let activeDelimiter: string | null = null;
+  let stripTabs = false;
+
+  for (const line of lines) {
+    if (activeDelimiter !== null) {
+      const candidate = stripTabs ? line.replace(/^\t+/, '') : line;
+      if (candidate.trim() === activeDelimiter) {
+        activeDelimiter = null;
+        stripTabs = false;
+      }
+      continue;
+    }
+    kept.push(line);
+    const heredocMatch = line.match(/<<(-?)\s*(?:\\?['"]?)([A-Za-z_][A-Za-z0-9_]*)(?:['"]?)(?:\s|$|\)|;)/);
+    if (heredocMatch) {
+      stripTabs = heredocMatch[1] === '-';
+      activeDelimiter = heredocMatch[2]!;
+    }
+  }
+  return kept.join('\n');
+}
+
+/** 移除双引号/单引号内的字面内容，仅保留命令骨架用于 `--help` / `-h` 识别。 */
+function stripQuotedStrings(segment: string): string {
+  return segment
+    .replace(/"(?:[^"\\]|\\.)*"/g, '""')
+    .replace(/'[^']*'/g, "''");
+}
+
+const IGNORED_COMMAND_HEAD_RE = /^\s*(?:rg|grep|egrep|fgrep|git|echo|printf|cat|sed|awk|python3?|perl|ruby|sqlite3)\b/i;
+const DIRECT_CLI_TASK_RE = /(?:^|[\s;&|(])(?:agent-dock|agentdock)\s+task\s+(start|plan|review|append)\b/;
+const NODE_CLI_TASK_RE = /(?:^|[\s;&|(])(?:['"]?[^\s'"|&;]*node(?:\.exe)?['"]?\s+['"]?[^\s'"|&;]*(?:@agent-dock[\\/]cli|agent-dock)[\\/\w.-]*cli\.(?:m?js|cjs)['"]?|npx\s+(?:-y\s+)?@agent-dock\/cli)\s+task\s+(start|plan|review|append)\b/;
+const VAR_CLI_TASK_RE = /(?:^|[\s;&|(])(?:["']?\$\{?[A-Za-z_][A-Za-z0-9_]*\}?["']?\s+){1,2}task\s+(start|plan|review|append)\b/;
+const SCRIPT_BINDS_AGENTDOCK_CLI_RE = /(?:@agent-dock[\\/]cli[\\/\w.-]*cli\.(?:m?js|cjs)|apps[\\/]server[\\/]dist[\\/]cli\.js|(?:^|[\s;'"])agent-dock(?:['"\s]|$))/;
+
+function findDispatchInvocation(rawCommand: string, outputText: string | undefined): {
+  sub: 'start' | 'plan' | 'review' | 'append';
+  tail: string;
+  matchedLine: string;
+} | null {
+  const withoutHeredocs = stripShellHeredocs(rawCommand);
+  // 合并反斜杠多行续行，保留独立命令换行边界
+  const normalized = withoutHeredocs.replace(/\\\r?\n\s*/g, ' ');
+  const hasCliBinding = SCRIPT_BINDS_AGENTDOCK_CLI_RE.test(normalized)
+    || Boolean(outputText && /\batask_[a-zA-Z0-9_-]+\b/.test(outputText) && /(?:状态：|会话：|"id"\s*:\s*"atask_)/.test(outputText));
+
+  const lines = normalized.split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    if (IGNORED_COMMAND_HEAD_RE.test(line)) continue;
+    // 跳过 `node -e '...'` 之类的行内脚本
+    if (/^\s*['"]?[^\s'"]*node(?:\.exe)?['"]?\s+(?:-e|--eval)\b/.test(line)) continue;
+
+    // 按顶层命令分隔符（; / && / ||）拆分，避免同屏里前一条命令干扰
+    const segments = splitShellStatements(line);
+    for (const seg of segments) {
+      const trimmedSeg = seg.trim();
+      if (!trimmedSeg || IGNORED_COMMAND_HEAD_RE.test(trimmedSeg)) continue;
+      if (/^\s*['"]?[^\s'"]*node(?:\.exe)?['"]?\s+(?:-e|--eval)\b/.test(trimmedSeg)) continue;
+
+      const match = trimmedSeg.match(DIRECT_CLI_TASK_RE)
+        ?? trimmedSeg.match(NODE_CLI_TASK_RE)
+        ?? (hasCliBinding ? trimmedSeg.match(VAR_CLI_TASK_RE) : null);
+      if (!match) continue;
+
+      const sub = match[1] as 'start' | 'plan' | 'review' | 'append';
+      const tail = trimmedSeg.slice((match.index ?? 0) + match[0].length);
+      return { sub, tail, matchedLine: trimmedSeg };
+    }
+  }
+  return null;
+}
+
+/** 在不拆破引号的前提下按 `;` / `&&` / `||` 拆分单行 shell 语句。 */
+function splitShellStatements(line: string): string[] {
+  const parts: string[] = [];
+  let buf = '';
+  let quote: '"' | "'" | null = null;
+  let escape = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (escape) {
+      buf += ch;
+      escape = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      buf += ch;
+      escape = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      buf += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      buf += ch;
+      continue;
+    }
+    if (ch === ';') {
+      parts.push(buf);
+      buf = '';
+      continue;
+    }
+    if ((ch === '&' && line[i + 1] === '&') || (ch === '|' && line[i + 1] === '|')) {
+      parts.push(buf);
+      buf = '';
+      i++;
+      continue;
+    }
+    buf += ch;
+  }
+  if (buf) parts.push(buf);
+  return parts;
 }
 
 function extractToolOutputText(output: unknown): string | undefined {
@@ -281,7 +435,7 @@ function parseTaskFromOutput(outputText: string | undefined): {
   const modelMatch = trimmed.match(/模型：([^\s]+)/);
   let title: string | undefined;
   if (taskIdMatch) {
-    const titleLine = trimmed.split('\n').find(line => line.includes(taskIdMatch[1]!));
+    const titleLine = trimmed.split(/\r?\n/).find(line => line.includes(taskIdMatch[1]!));
     if (titleLine) {
       const afterId = titleLine.slice(titleLine.indexOf(taskIdMatch[1]!) + taskIdMatch[1]!.length).trim();
       const cleaned = afterId.replace(/^「([^」]+)」.*/, '$1').trim();
@@ -301,47 +455,52 @@ function parseTaskFromOutput(outputText: string | undefined): {
 
 /**
  * 识别时间线中的「派出便签 / 计划便签 / 打回返工 / 追加指令」工具调用事件。
+ * 兼容直接调用 `agent-dock`、直接 `node .../cli.js`、`npx @agent-dock/cli` 以及
+ * Antigravity 等宿主使用的多行 shell 变量脚本（`NODE='...'` / `CLI='...'` / `"$NODE" "$CLI" task start \`）。
  * 返回 null 表示普通工具调用，继续沿用常规 ToolsStep/ToolCard 呈现。
  */
 export function parseDispatchToolEvent(event: TimelineEvent): ParsedDispatchCall | null {
   if (event.type !== 'tool_call' && event.type !== 'tool_result') return null;
-  const command = toolCommand(event.data.input)
-    ?? (typeof event.data.input === 'string' ? event.data.input.trim() : undefined);
-  if (!command) return null;
-  if (/(?:^|\s)(?:--help|-h)(?:\s|$)/.test(command)) return null;
+  const rawCommand = rawToolCommand(event.data.input)
+    ?? toolCommand(event.data.input);
+  if (!rawCommand) return null;
 
-  const cmdMatch = command.match(/(?:^|[\s;&|(])agent-dock\s+task\s+(start|plan|review|append)\b/);
-  if (!cmdMatch) return null;
+  const outputText = extractToolOutputText(event.data.output);
+  const invocation = findDispatchInvocation(rawCommand, outputText);
+  if (!invocation) return null;
 
-  const sub = cmdMatch[1] as 'start' | 'plan' | 'review' | 'append';
+  const { sub, tail, matchedLine } = invocation;
+  // 仅当 task 子命令自身携带裸 `--help` / `-h` 参数（排除引号内正文）时视为帮助查询
+  const unquotedTail = stripQuotedStrings(tail);
+  if (/(?:^|\s)(?:--help|-h)(?:\s|$)/.test(unquotedTail)) return null;
+
   let action: DispatchToolAction | null = null;
   if (sub === 'start') action = 'start';
   else if (sub === 'plan') action = 'plan';
   else if (sub === 'append') action = 'append';
   else if (sub === 'review') {
-    const verdict = extractFlagValue(command, 'verdict');
+    const verdict = extractFlagValue(tail, 'verdict');
     if (verdict === 'rework') action = 'rework';
     else return null;
   }
   if (!action) return null;
 
-  const rest = command.slice((cmdMatch.index ?? 0) + cmdMatch[0].length);
-  const positionalMatch = rest.match(/^\s+(?:"([^"]+)"|'([^']+)'|([^\s-][^\s]*))/);
+  const positionalMatch = tail.match(/^\s+(?:"([^"]+)"|'([^']+)'|([^\s-][^\s]*))/);
   const positional = positionalMatch?.[1] ?? positionalMatch?.[2] ?? positionalMatch?.[3];
   const positionalTaskId = positional && positional.startsWith('atask_') ? positional : undefined;
 
-  const outputText = extractToolOutputText(event.data.output);
   const fromOutput = parseTaskFromOutput(outputText);
 
-  const title = extractFlagValue(command, 'title') ?? extractFlagValue(command, 'stage') ?? fromOutput.title;
-  const targetAgentId = extractFlagValue(command, 'agent') ?? fromOutput.agentId;
-  const targetModel = extractFlagValue(command, 'model') ?? fromOutput.model;
-  const doneWhen = extractAllFlagValues(command, 'done-when');
-  const notes = extractFlagValue(command, 'notes');
+  const title = extractFlagValue(tail, 'title') ?? extractFlagValue(tail, 'stage') ?? fromOutput.title;
+  const targetAgentId = extractFlagValue(tail, 'agent') ?? fromOutput.agentId;
+  const targetModel = extractFlagValue(tail, 'model') ?? fromOutput.model;
+  const profile = extractFlagValue(tail, 'profile');
+  const doneWhen = extractAllFlagValues(tail, 'done-when');
+  const notes = extractFlagValue(tail, 'notes');
   const reworkNote = action === 'rework'
-    ? extractFlagValue(command, 'note')
+    ? extractFlagValue(tail, 'note')
     : action === 'append'
-      ? extractFlagValue(command, 'text')
+      ? extractFlagValue(tail, 'text')
       : undefined;
 
   const statusRaw = typeof event.data.status === 'string' ? event.data.status.trim().toLowerCase() : '';
@@ -361,6 +520,7 @@ export function parseDispatchToolEvent(event: TimelineEvent): ParsedDispatchCall
     targetSessionId: fromOutput.sessionId,
     targetAgentId,
     targetModel,
+    profile,
     doneWhen,
     notes,
     reworkNote,
@@ -369,13 +529,13 @@ export function parseDispatchToolEvent(event: TimelineEvent): ParsedDispatchCall
     completedAt: typeof event.data.completedAt === 'string' ? event.data.completedAt : undefined,
     terminal,
     failed,
-    command,
+    command: matchedLine,
     outputText
   };
 }
 
-/** 从一轮活动分组中提取去重后的派活/交接事件列表（供收口态长期留存与进行中实时渲染）。 */
-export function extractDispatchCallsFromGroups(groups: readonly TimelineActivityGroup[]): ParsedDispatchCall[] {
+/** 从一组事件中提取去重后的派活/交接事件列表（供进行中与收口态共用）。 */
+export function extractDispatchCallsFromEvents(events: readonly TimelineEvent[]): ParsedDispatchCall[] {
   const calls: ParsedDispatchCall[] = [];
   const indexByKey = new Map<string, number>();
 
@@ -386,56 +546,64 @@ export function extractDispatchCallsFromGroups(groups: readonly TimelineActivity
     indexByKey.set(`ev:${call.eventId}`, idx);
   };
 
-  for (const group of groups) {
-    for (const event of group.events) {
-      const parsed = parseDispatchToolEvent(event);
-      if (!parsed) continue;
-      const candidateKeys = [
-        parsed.toolCallId ? `call:${parsed.toolCallId}` : null,
-        parsed.taskId ? `task:${parsed.action}:${parsed.taskId}` : null,
-        `cmd:${parsed.action}:${parsed.command.trim()}`,
-        `ev:${parsed.eventId}`
-      ].filter((key): key is string => Boolean(key));
+  for (const event of events) {
+    const parsed = parseDispatchToolEvent(event);
+    if (!parsed) continue;
+    const candidateKeys = [
+      parsed.toolCallId ? `call:${parsed.toolCallId}` : null,
+      parsed.taskId ? `task:${parsed.action}:${parsed.taskId}` : null,
+      `cmd:${parsed.action}:${parsed.command.trim()}`,
+      `ev:${parsed.eventId}`
+    ].filter((key): key is string => Boolean(key));
 
-      let existingIdx: number | undefined;
-      for (const key of candidateKeys) {
-        const found = indexByKey.get(key);
-        if (found !== undefined) {
-          existingIdx = found;
-          break;
-        }
+    let existingIdx: number | undefined;
+    for (const key of candidateKeys) {
+      const found = indexByKey.get(key);
+      if (found !== undefined) {
+        existingIdx = found;
+        break;
       }
+    }
 
-      if (existingIdx !== undefined) {
-        const prev = calls[existingIdx]!;
-        const merged: ParsedDispatchCall = {
-          ...prev,
-          ...parsed,
-          toolCallId: parsed.toolCallId ?? prev.toolCallId,
-          taskId: parsed.taskId ?? prev.taskId,
-          title: parsed.title ?? prev.title,
-          targetSessionId: parsed.targetSessionId ?? prev.targetSessionId,
-          targetAgentId: parsed.targetAgentId ?? prev.targetAgentId,
-          targetModel: parsed.targetModel ?? prev.targetModel,
-          doneWhen: parsed.doneWhen.length > 0 ? parsed.doneWhen : prev.doneWhen,
-          notes: parsed.notes ?? prev.notes,
-          reworkNote: parsed.reworkNote ?? prev.reworkNote,
-          startedAt: prev.startedAt ?? parsed.startedAt,
-          completedAt: parsed.completedAt ?? prev.completedAt,
-          terminal: prev.terminal || parsed.terminal,
-          failed: parsed.failed || prev.failed,
-          outputText: parsed.outputText ?? prev.outputText
-        };
-        calls[existingIdx] = merged;
-        registerKeys(merged, existingIdx);
-      } else {
-        const idx = calls.length;
-        calls.push(parsed);
-        registerKeys(parsed, idx);
-      }
+    if (existingIdx !== undefined) {
+      const prev = calls[existingIdx]!;
+      const merged: ParsedDispatchCall = {
+        ...prev,
+        ...parsed,
+        toolCallId: parsed.toolCallId ?? prev.toolCallId,
+        taskId: parsed.taskId ?? prev.taskId,
+        title: parsed.title ?? prev.title,
+        targetSessionId: parsed.targetSessionId ?? prev.targetSessionId,
+        targetAgentId: parsed.targetAgentId ?? prev.targetAgentId,
+        targetModel: parsed.targetModel ?? prev.targetModel,
+        profile: parsed.profile ?? prev.profile,
+        doneWhen: parsed.doneWhen.length > 0 ? parsed.doneWhen : prev.doneWhen,
+        notes: parsed.notes ?? prev.notes,
+        reworkNote: parsed.reworkNote ?? prev.reworkNote,
+        startedAt: prev.startedAt ?? parsed.startedAt,
+        completedAt: parsed.completedAt ?? prev.completedAt,
+        terminal: prev.terminal || parsed.terminal,
+        failed: parsed.failed || prev.failed,
+        outputText: parsed.outputText ?? prev.outputText
+      };
+      calls[existingIdx] = merged;
+      registerKeys(merged, existingIdx);
+    } else {
+      const idx = calls.length;
+      calls.push(parsed);
+      registerKeys(parsed, idx);
     }
   }
   return calls;
+}
+
+/** 从一轮活动分组中提取去重后的派活/交接事件列表（供收口态长期留存与进行中实时渲染）。 */
+export function extractDispatchCallsFromGroups(groups: readonly TimelineActivityGroup[]): ParsedDispatchCall[] {
+  const flat: TimelineEvent[] = [];
+  for (const group of groups) {
+    for (const event of group.events) flat.push(event);
+  }
+  return extractDispatchCallsFromEvents(flat);
 }
 
 /**
@@ -566,6 +734,29 @@ export function sanitizeHumanSummary(raw: string | undefined): string {
     .trim();
 }
 
+/**
+ * 提炼主卡片表面专用的一句话精简结论：
+ * - 剔除长证据括注（`（证据：…）` / `(evidence: …)`）与 Markdown 装饰符；
+ * - 仅截取首句/首行并严格收敛长度，避免主时间线里出现刷屏长段文字；完整内容留在按需展开的详情抽屉中。
+ */
+export function compactOneLineSummary(raw: string | undefined, maxChars = 76): string {
+  const cleaned = sanitizeHumanSummary(raw)
+    .replace(/（\s*证据\s*[：:][\s\S]*?）/g, '')
+    .replace(/\(\s*evidence\s*[:：][\s\S]*?\)/gi, '')
+    .replace(/^#+\s*/gm, '')
+    .replace(/[*`>]+/g, '')
+    .replace(/\s*\r?\n+\s*/g, ' ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  if (!cleaned) return '';
+  const sentenceBreak = cleaned.search(/[。！？!?](?:\s|$)|(?:\.\s)/);
+  const firstClause = sentenceBreak > 0 && sentenceBreak <= maxChars
+    ? cleaned.slice(0, sentenceBreak + 1).trim()
+    : cleaned;
+  if (firstClause.length <= maxChars) return firstClause;
+  return `${firstClause.slice(0, Math.max(12, maxChars - 1)).replace(/[，,；;：:、\s]+$/, '')}…`;
+}
+
 /** 诚实耗时格式化：mm:ss 或 h:mm:ss，无虚构进度。 */
 export function formatDurationClock(ms: number | undefined): string {
   if (ms === undefined || !Number.isFinite(ms) || ms < 0) return '';
@@ -647,6 +838,7 @@ export function handoffPayloadTag(anim: HandoffAnimKind | null, locale: Locale =
 export function liveSessionActionCopy(input: {
   state: HandoffCardState;
   targetName: string;
+  sourceName?: string;
   targetSessionState?: string;
   task?: AssistantTask;
   reworkNote?: string;
@@ -654,46 +846,49 @@ export function liveSessionActionCopy(input: {
   locale?: Locale;
 }): string {
   const locale = input.locale ?? getCurrentLocale();
-  const cleanSummary = sanitizeHumanSummary(input.summary);
+  const briefSummary = compactOneLineSummary(input.summary);
   if (input.state === 'dispatching') {
-    return bi(`正在向 ${input.targetName} 同步任务上下文与验收要求…`, `Syncing brief and criteria to ${input.targetName}…`, locale);
+    return bi(`正在交接给 ${input.targetName}…`, `Handing off to ${input.targetName}…`, locale);
   }
   if (input.state === 'waiting') {
-    return bi(`计划便签已就绪，等你确认后交给 ${input.targetName} 开工`, `Plan ready — awaiting approval before ${input.targetName} starts`, locale);
+    return bi(`待你确认后交给 ${input.targetName} 开工`, `Waiting to start with ${input.targetName}`, locale);
   }
   if (input.state === 'rework') {
-    const note = sanitizeHumanSummary(input.reworkNote);
+    const note = compactOneLineSummary(input.reworkNote, 56);
     if (note) {
-      return bi(`按返工要点继续推进：${note}`, `Reworking per feedback: ${note}`, locale);
+      return bi(`返工：${note}`, `Rework: ${note}`, locale);
     }
     const round = Math.max(2, (input.task?.round ?? 1) + 1);
-    return bi(`${input.targetName} 正在执行第 ${round} 轮返工…`, `${input.targetName} is running round ${round} rework…`, locale);
+    return bi(`${input.targetName} 第 ${round} 轮返工中…`, `${input.targetName} running round ${round}…`, locale);
   }
   if (input.state === 'running') {
     if (input.targetSessionState === 'running_tool') {
-      return bi(`${input.targetName} 正在调用工具推进任务…`, `${input.targetName} is running tools on this task…`, locale);
+      return bi(`${input.targetName} 正在调用工具…`, `${input.targetName} is running tools…`, locale);
     }
     if (input.targetSessionState === 'thinking') {
-      return bi(`${input.targetName} 正在分析上下文与方案…`, `${input.targetName} is reasoning through the task…`, locale);
+      return bi(`${input.targetName} 正在分析方案…`, `${input.targetName} is thinking…`, locale);
     }
     if (input.targetSessionState === 'starting') {
-      return bi(`正在唤醒 ${input.targetName} 侧边会话…`, `Starting ${input.targetName} side session…`, locale);
+      return bi(`正在唤醒 ${input.targetName}…`, `Starting ${input.targetName}…`, locale);
     }
-    return cleanSummary || bi(`${input.targetName} 正在侧边会话执行中…`, `${input.targetName} is working in a side session…`, locale);
+    return bi(`${input.targetName} 正在执行…`, `${input.targetName} is working…`, locale);
   }
   if (input.state === 'needs') {
-    return cleanSummary || bi(`${input.targetName} 需要你拍板或补充方向后继续`, `${input.targetName} needs your input to proceed`, locale);
+    return briefSummary || bi(`需要你拍板后继续`, `Needs your input to continue`, locale);
   }
   if (input.state === 'review') {
-    return cleanSummary || bi(`${input.targetName} 已提交结果，等待验收`, `${input.targetName} submitted results for review`, locale);
+    const reviewer = input.sourceName?.trim();
+    return briefSummary || (reviewer
+      ? bi(`已提交结果，${reviewer} 正在核对验收…`, `Result submitted — ${reviewer} reviewing…`, locale)
+      : bi(`已提交结果，正在核对验收…`, `Result submitted — reviewing…`, locale));
   }
   if (input.state === 'succeeded') {
-    return cleanSummary || bi('已验收通过并闭环归档', 'Accepted and completed', locale);
+    return briefSummary || bi('已验收归档', 'Accepted', locale);
   }
   if (input.state === 'failed') {
-    return cleanSummary || bi(`${input.targetName} 执行受阻或中断，可展开查看详情`, `${input.targetName} encountered an issue — expand for details`, locale);
+    return briefSummary || bi(`${input.targetName} 执行异常，点详情查看`, `${input.targetName} hit an error`, locale);
   }
-  return cleanSummary || bi('该事项已取消停止', 'This task was cancelled', locale);
+  return briefSummary || bi('已取消', 'Cancelled', locale);
 }
 
 /** 匹配 dispatch 事件对应的真实任务（优先 taskId，其次同调度会话下标题最贴近的事项）。 */

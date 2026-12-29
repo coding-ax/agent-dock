@@ -22,6 +22,7 @@ import { useCompanionStore } from './companion-store';
 import { useCompanionNav } from './useCompanion';
 import {
   buildActorIdentity,
+  compactOneLineSummary,
   formatDurationClock,
   handoffStateLabel,
   liveSessionActionCopy,
@@ -33,7 +34,7 @@ import {
   type HandoffAnimKind,
   type HandoffCardState
 } from './handoff-model';
-import { HandoffActorAvatar, HandoffRelayCard, type HandoffMilestone } from './HandoffRelayCard';
+import { HandoffActorAvatar, HandoffRelayCard } from './HandoffRelayCard';
 import './companion.css';
 
 function formatShortTime(timestamp: string | undefined, locale: string): string {
@@ -261,15 +262,17 @@ function SupervisionNoticeInner({
     const state = resolveSupervisionCardState(item.kind, task);
     const displayTitle = sanitizeHumanSummary(task ? taskDisplayTitle(task) : item.title)
       || (task ? taskDisplayTitle(task) : item.title);
-    const cleanSummary = sanitizeHumanSummary(item.detail)
+    const fullSummary = sanitizeHumanSummary(item.detail);
+    const briefSummary = compactOneLineSummary(item.detail)
       || liveSessionActionCopy({
         state,
         targetName: targetActor.name,
+        sourceName: sourceActor.name,
         targetSessionState: targetSession?.state,
         task,
         locale
       });
-    return { task, targetSession, targetActor, state, displayTitle, cleanSummary };
+    return { task, targetSession, targetActor, state, displayTitle, briefSummary, fullSummary };
   };
 
   const openNote = (task: AssistantTask) => {
@@ -290,23 +293,10 @@ function SupervisionNoticeInner({
     nav.openMain();
   };
 
-  // 形态 1：单条督办回报 → 复用精密光学交接卡（与派出便签 100% 同源设计语言）
+  // 形态 1：单条督办回报 → 复用超紧凑精密光学交接微卡（表面仅一句话结论，完整细节与手动介入收进「详情 ›」）
   if (items.length === 1) {
     const item = items[0]!;
-    const { task, targetActor, state, displayTitle, cleanSummary } = resolveItemContext(item);
-    const milestones: HandoffMilestone[] = [];
-    if (task?.doneWhen?.length) {
-      milestones.push({
-        label: state === 'succeeded'
-          ? L(`${task.doneWhen.length}/${task.doneWhen.length} 项达标`, `${task.doneWhen.length}/${task.doneWhen.length} met`)
-          : L(`${task.doneWhen.length} 项核验要点`, `${task.doneWhen.length} criteria`),
-        tone: state === 'succeeded' ? 'done' : state === 'failed' ? 'error' : 'neutral'
-      });
-    }
-    const showNoticeBadge = noticeMode === 'notice';
-    if (showNoticeBadge) {
-      milestones.push({ label: L('用户主动停止', 'Stopped by user'), tone: 'neutral' });
-    }
+    const { task, targetActor, state, displayTitle, briefSummary, fullSummary } = resolveItemContext(item);
     const round = Math.max(1, (task?.round ?? 0) + 1);
 
     return (
@@ -317,12 +307,12 @@ function SupervisionNoticeInner({
           source={sourceActor}
           target={targetActor}
           title={displayTitle}
-          summary={cleanSummary}
+          summary={briefSummary}
+          fullSummary={fullSummary || undefined}
           round={round}
           anim={singleAnim}
           reverse={state !== 'rework' && state !== 'running'}
           compactDone={state === 'succeeded'}
-          milestones={milestones}
           checks={task?.doneWhen ?? []}
           rawDetail={sanitizeHumanSummary(detail) || undefined}
           task={task}
@@ -432,7 +422,8 @@ function BatchSupervisionDigest({
     targetActor: HandoffActorIdentity;
     state: HandoffCardState;
     displayTitle: string;
-    cleanSummary: string;
+    briefSummary: string;
+    fullSummary: string;
   };
   canMutate: boolean;
   busy: boolean;
@@ -537,7 +528,7 @@ function BatchSupervisionDigest({
                     <span className="ui-digest-row-sub">
                       {isOpen
                         ? `${ctx.targetActor.name}${ctx.targetActor.modelLabel ? ` · ${ctx.targetActor.modelLabel}` : ''}`
-                        : `${ctx.targetActor.name} · ${ctx.cleanSummary}`}
+                        : `${ctx.targetActor.name} · ${ctx.briefSummary}`}
                     </span>
                   </span>
                   <span className="ui-digest-row-meta">
@@ -551,7 +542,7 @@ function BatchSupervisionDigest({
 
                 <Disclosure open={isOpen}>
                   <div className="ui-digest-expand-body">
-                    <p className="text-caption leading-5 text-zinc-700">{ctx.cleanSummary}</p>
+                    <p className="ui-handoff-drawer-summary">{ctx.fullSummary || ctx.briefSummary}</p>
                     {ctx.task?.doneWhen && ctx.task.doneWhen.length > 0 && (
                       <div className="ui-handoff-checks">
                         {ctx.task.doneWhen.map((criterion, idx) => (
@@ -606,60 +597,60 @@ function BatchSupervisionDigest({
                         </div>
                       </div>
                     ) : (
-                      <div className="ui-handoff-actions">
+                      <div className="ui-handoff-drawer-foot">
+                        <span className="inline-flex flex-wrap items-center gap-1.5">
+                          {ctx.task && ctx.state === 'needs' && (
+                            <button
+                              type="button"
+                              onClick={() => onReply(ctx.task!, ctx.displayTitle)}
+                              data-variant="primary"
+                              className="ui-handoff-inline-cta"
+                            >
+                              {L('回复指示', 'Respond')}
+                            </button>
+                          )}
+                          {ctx.task?.sessionId && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenSidePane(ctx.task!)}
+                              className="ui-handoff-link-btn"
+                            >
+                              <PanelRightOpen size={12}/>
+                              <span>{L('侧边分屏', 'Side Pane')}</span>
+                            </button>
+                          )}
+                          {ctx.task && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenNote(ctx.task!)}
+                              className="ui-handoff-link-btn"
+                            >
+                              <StickyNote size={12}/>
+                              <span>{L('便签墙', 'Notes')}</span>
+                            </button>
+                          )}
+                        </span>
                         {canMutate && ctx.task && ctx.state === 'review' && (
-                          <>
+                          <span className="ui-handoff-override-row">
                             <button
                               type="button"
                               disabled={busy}
                               onClick={() => onApprove(ctx.task!)}
-                              data-variant="success"
-                              className="ui-handoff-btn"
+                              className="ui-handoff-link-btn"
                             >
-                              <Check size={12} strokeWidth={2.5}/>
-                              <span>{L('验收通过', 'Approve')}</span>
+                              <Check size={12} strokeWidth={2.4}/>
+                              <span>{L('手动验收', 'Manual Approve')}</span>
                             </button>
                             <button
                               type="button"
                               disabled={busy}
                               onClick={() => { setReworkRowKey(key); setReworkNote(''); }}
-                              data-variant="rework"
-                              className="ui-handoff-btn"
+                              className="ui-handoff-link-btn"
                             >
                               <RotateCcw size={12}/>
-                              <span>{L('打回返工', 'Rework')}</span>
+                              <span>{L('手动打回', 'Manual Rework')}</span>
                             </button>
-                          </>
-                        )}
-                        {ctx.task && ctx.state === 'needs' && (
-                          <button
-                            type="button"
-                            onClick={() => onReply(ctx.task!, ctx.displayTitle)}
-                            data-variant="primary"
-                            className="ui-handoff-btn"
-                          >
-                            {L('回复指示', 'Respond')}
-                          </button>
-                        )}
-                        {ctx.task?.sessionId && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenSidePane(ctx.task!)}
-                            className="ui-handoff-btn"
-                          >
-                            <PanelRightOpen size={12}/>
-                            <span>{L('侧边打开', 'Side Pane')}</span>
-                          </button>
-                        )}
-                        {ctx.task && (
-                          <button
-                            type="button"
-                            onClick={() => onOpenNote(ctx.task!)}
-                            className="ui-handoff-btn"
-                          >
-                            <StickyNote size={12}/>
-                            <span>{L('定位便签', 'Sticky Note')}</span>
-                          </button>
+                          </span>
                         )}
                       </div>
                     )}

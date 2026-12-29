@@ -12,6 +12,8 @@ import { ActivityPanel, TimelineItem } from '../TimelineItems';
 import type { TimelineActivityGroup, TimelineEvent } from '../timeline';
 import {
   buildActorIdentity,
+  compactOneLineSummary,
+  extractDispatchCallsFromEvents,
   extractDispatchCallsFromGroups,
   formatDurationClock,
   markHandoffAnimationPlayed,
@@ -127,6 +129,118 @@ describe('v5 handoff-model pure logic & replay guardrails', () => {
     expect(parseDispatchToolEvent(acceptedReview)).toBeNull();
   });
 
+  it('matches real Antigravity multi-line bound-CLI dispatch scripts ($NODE/$CLI, heredoc containing --help, CRLF output) without false positives', () => {
+    // Real production regression sample from main session ses_83d4bda0 / atask_c488ee58
+    const realAntigravityCmd = [
+      "NODE='/Users/codeax/.nvm/versions/node/v24.16.0/bin/node'",
+      "CLI='/Users/codeax/.nvm/versions/node/v24.16.0/lib/node_modules/@agent-dock/cli/dist/cli.js'",
+      '',
+      "NOTES=$(cat <<'EOF'",
+      '用户要求：「看下我本地 magpie 现在还有些啥」',
+      '1. 运行 `which magpie`、`magpie --version`、`magpie --help`（注意 heredoc 中含 --help 与 --title "伪标题"）。',
+      'EOF',
+      ')',
+      '',
+      '"$NODE" "$CLI" task start \\',
+      '  --profile lightweight \\',
+      '  --cwd /Users/codeax \\',
+      '  --title "只读盘点本机 magpie 当前状态与托管资产清单" \\',
+      '  --done-when "纯只读检查本机 magpie 并对照 --help 核验，调用 agent-dock task report --kind done 汇报结果" \\',
+      '  --notes "$NOTES"'
+    ].join('\n');
+
+    const realOutput = [
+      'Command exited with code 0.',
+      '',
+      'Command output:',
+      'atask_c488ee58-f11b-430d-9bea-6cf8d51a04cc  只读盘点本机 magpie 当前状态与托管资产清单\r',
+      '状态：running  返工：0 轮  会话：ses_64975f84-efa1-415c-8a40-e6f030dea9e3  调度：ses_83d4bda0-acaa-4fc8-8fe8-965142b73c5e\r',
+      '路由：lightweight  Agent：codex  目录：/Users/codeax  模型：workbuddy/deepseek-v4.1-flash  思考深度：low\r'
+    ].join('\n');
+
+    // Initial tool_call (before output arrives) MUST already match to show live dispatching card!
+    const callEvent = makeEvent({
+      id: 'evt_call',
+      type: 'tool_call',
+      data: {
+        id: 'call_4585287513251059399',
+        kind: 'execute',
+        status: 'running',
+        input: { CommandLine: realAntigravityCmd, WaitMsBeforeAsync: 10000 }
+      }
+    });
+    const parsedCall = parseDispatchToolEvent(callEvent);
+    expect(parsedCall).not.toBeNull();
+    expect(parsedCall!.action).toBe('start');
+    expect(parsedCall!.toolCallId).toBe('call_4585287513251059399');
+    expect(parsedCall!.title).toBe('只读盘点本机 magpie 当前状态与托管资产清单');
+    expect(parsedCall!.profile).toBe('lightweight');
+    expect(parsedCall!.notes).toBeUndefined(); // MUST NOT leak literal "$NOTES"
+    expect(parsedCall!.terminal).toBe(false);
+
+    const resultEvent = makeEvent({
+      id: 'evt_result',
+      type: 'tool_result',
+      data: {
+        id: 'call_4585287513251059399',
+        kind: 'execute',
+        status: 'completed',
+        input: { CommandLine: realAntigravityCmd, WaitMsBeforeAsync: 10000 },
+        output: realOutput
+      }
+    });
+    const merged = extractDispatchCallsFromEvents([callEvent, resultEvent]);
+    expect(merged).toHaveLength(1);
+    expect(merged[0]!.taskId).toBe('atask_c488ee58-f11b-430d-9bea-6cf8d51a04cc');
+    expect(merged[0]!.targetSessionId).toBe('ses_64975f84-efa1-415c-8a40-e6f030dea9e3');
+    expect(merged[0]!.targetAgentId).toBe('codex');
+    expect(merged[0]!.targetModel).toBe('workbuddy/deepseek-v4.1-flash');
+    expect(merged[0]!.terminal).toBe(true);
+
+    // Direct quoted node + cli.js & npx & bound-CLI append/rework
+    const directNode = parseDispatchToolEvent(makeEvent({
+      data: {
+        status: 'completed',
+        input: { CommandLine: `'/opt/node/bin/node' '/opt/lib/node_modules/@agent-dock/cli/dist/cli.js' task plan --title "方案评审"` }
+      }
+    }));
+    expect(directNode?.action).toBe('plan');
+    expect(directNode?.title).toBe('方案评审');
+
+    const varAppend = parseDispatchToolEvent(makeEvent({
+      data: {
+        status: 'completed',
+        input: { CommandLine: "NODE=/usr/bin/node\nCLI=/opt/@agent-dock/cli/dist/cli.js\n\"$NODE\" \"$CLI\" task append atask_d223 --text \"$MSG\"" }
+      }
+    }));
+    expect(varAppend?.action).toBe('append');
+    expect(varAppend?.taskId).toBe('atask_d223');
+    expect(varAppend?.reworkNote).toBeUndefined(); // MUST NOT leak literal "$MSG"
+
+    // False-positive guards: help flags, grep/rg/git/node -e, task show, review accepted
+    expect(parseDispatchToolEvent(makeEvent({ data: { input: { CommandLine: 'agent-dock task start --help' } } }))).toBeNull();
+    expect(parseDispatchToolEvent(makeEvent({ data: { input: { CommandLine: 'rg "agent-dock task start" apps/web/src' } } }))).toBeNull();
+    expect(parseDispatchToolEvent(makeEvent({ data: { input: { CommandLine: 'git commit -m "fix agent-dock task start"' } } }))).toBeNull();
+    expect(parseDispatchToolEvent(makeEvent({ data: { input: { CommandLine: 'node -e "console.log(\'agent-dock task start\')"' } } }))).toBeNull();
+    expect(parseDispatchToolEvent(makeEvent({
+      data: {
+        input: { CommandLine: "NODE=/usr/bin/node\nCLI=/opt/@agent-dock/cli/dist/cli.js\n\"$NODE\" \"$CLI\" task show atask_c488ee58" }
+      }
+    }))).toBeNull();
+    expect(parseDispatchToolEvent(makeEvent({
+      data: {
+        input: { CommandLine: "NODE=/usr/bin/node\nCLI=/opt/@agent-dock/cli/dist/cli.js\n\"$NODE\" \"$CLI\" task review atask_c488ee58 --verdict accepted --note \"ok\"" }
+      }
+    }))).toBeNull();
+
+    // compactOneLineSummary trims verbose production reports + evidence blocks cleanly
+    const verboseReport = '已完成本机 magpie 纯只读盘点：CLI 0.1.7448（~/.local/bin/magpie），桌面 App 正在运行，Library 共 5 个 skills，共享 MCP 为空，12 个 provider、3 个插件包、7 份备份。（证据：magpie --version; magpie status; ps aux | grep magpie）（atask_c488ee58）';
+    const compact = compactOneLineSummary(verboseReport);
+    expect(compact.length).toBeLessThanOrEqual(76);
+    expect(compact).not.toContain('证据');
+    expect(compact).not.toContain('atask_');
+  });
+
   it('strictly blocks launch animations during historical replay or duplicate mounts', () => {
     expect(shouldPlayHandoffLaunchAnimation({
       key: 'launch:ev_1',
@@ -227,8 +341,11 @@ describe('v5 handoff-model pure logic & replay guardrails', () => {
 
     const claudeActor = buildActorIdentity({ agentId: 'claude', model: 'claude-sonnet-4-6', locale: 'en-US' });
     const codexActor = buildActorIdentity({ agentId: 'codex', model: 'gpt-5.4-codex', locale: 'en-US' });
+    const gatewayActor = buildActorIdentity({ agentId: 'codex', model: 'workbuddy/deepseek-v4.1-flash', locale: 'en-US' });
     expect(claudeActor.modelLabel).toBe('sonnet-4-6');
     expect(codexActor.modelLabel).toBe('gpt-5.4');
+    expect(gatewayActor.modelLabel).toBe('deepseek-v4.1-flash');
+    expect(gatewayActor.model).toBe('workbuddy/deepseek-v4.1-flash');
   });
 });
 
@@ -360,8 +477,12 @@ describe('v5 optical components rendering, i18n parity & CSS guards', () => {
     );
     expect(singleHtml).toContain('data-supervision-mode="single"');
     expect(singleHtml).toContain('ui-handoff-card');
-    expect(singleHtml).toContain('验收通过');
-    expect(singleHtml).toContain('打回返工');
+    expect(singleHtml).toContain('ui-handoff-subline');
+    // Restraint-first: main surface NEVER pushes intrusive Approve/Rework buttons; manual override stays unmounted inside the collapsed Details drawer until expanded.
+    expect(singleHtml).not.toContain('>验收通过<');
+    expect(singleHtml).not.toContain('>打回返工<');
+    expect(singleHtml).not.toContain('data-testid="handoff-approve-btn"');
+    expect(singleHtml).toContain('ui-handoff-expand-btn');
     expect(singleHtml).not.toContain('系统自动开了一轮');
     expect(singleHtml).not.toContain('atask_1');
     expect(singleHtml).not.toContain('daemon');

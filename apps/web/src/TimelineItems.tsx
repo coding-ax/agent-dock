@@ -36,7 +36,7 @@ import { extractPrimaryToolPath, parseTimelineCandidatePath } from './timeline-p
 import { SupervisionNotice } from './companion/SupervisionNotice';
 import { SystemRoundNotice } from './companion/LifecycleNotices';
 import { HandoffDispatchCard } from './companion/HandoffRelayCard';
-import { extractDispatchCallsFromGroups, parseDispatchToolEvent } from './companion/handoff-model';
+import { extractDispatchCallsFromEvents, extractDispatchCallsFromGroups, parseDispatchToolEvent } from './companion/handoff-model';
 import { isSystemRoundOrigin } from './companion/lifecycle-model';
 import { TaskRecoveryNotice } from './TaskRecoveryTimeline';
 import { UserMessageTime } from './SendTimeHint';
@@ -444,9 +444,7 @@ function ActivitySteps({ steps, ongoing, replay, sessionId, sessionAgentId, sess
       if (step.kind === 'thinking') return <ThinkingStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} event={step.event} live={ongoing && isLast} replay={replay} sessionId={sessionId}/>;
       if (step.kind === 'tools') {
         if (renderInlineDispatches) {
-          const dispatchCalls = step.events
-            .map(ev => parseDispatchToolEvent(ev))
-            .filter((item): item is NonNullable<typeof item> => item !== null);
+          const dispatchCalls = extractDispatchCallsFromEvents(step.events);
           const nonDispatchEvents = step.events.filter(ev => parseDispatchToolEvent(ev) === null);
           if (dispatchCalls.length > 0) {
             return (
@@ -464,7 +462,7 @@ function ActivitySteps({ steps, ongoing, replay, sessionId, sessionAgentId, sess
                   <div className="ui-handoff-stack">
                     {dispatchCalls.map(call => (
                       <HandoffDispatchCard
-                        key={call.eventId}
+                        key={call.toolCallId ?? call.taskId ?? call.eventId}
                         dispatch={call}
                         turnOngoing={ongoing}
                         replay={replay}
@@ -567,7 +565,7 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
       <div className="ui-handoff-stack" data-persistent-handoffs="">
         {persistentDispatches.map(call => (
           <HandoffDispatchCard
-            key={call.eventId}
+            key={call.toolCallId ?? call.taskId ?? call.eventId}
             dispatch={call}
             turnOngoing={false}
             replay={replay}
