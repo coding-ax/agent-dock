@@ -56,7 +56,14 @@ export function resolveStewardCascadeSelection(input: {
   } else {
     const candidateEffort = (pendingReasoning ?? steward.reasoningEffort)?.trim() || undefined;
     if (!candidateEffort) {
-      currentReasoningEffort = catalog?.defaultReasoningEffort;
+      currentReasoningEffort = reasoningEfforts.length > 0 ? catalog?.defaultReasoningEffort : undefined;
+    } else if (
+      catalog
+      && !isPlaceholderCatalog
+      && !catalog.warning
+      && reasoningEfforts.length === 0
+    ) {
+      currentReasoningEffort = undefined;
     } else if (
       reasoningEfforts.length > 0
       && !isPlaceholderCatalog
@@ -214,8 +221,8 @@ export function StewardComposer({
       return;
     }
     const staleEffort = steward.reasoningEffort?.trim();
-    if (!staleEffort || reasoningEfforts.length === 0) return;
-    if (reasoningEfforts.some(item => item.id === staleEffort)) return;
+    if (!staleEffort) return;
+    if (reasoningEfforts.length > 0 && reasoningEfforts.some(item => item.id === staleEffort)) return;
     const cleanKey = `${activeAgentId}\0${sanitizedServerModel ?? ''}\0${staleEffort}`;
     if (cleanedIncompatibleKeyRef.current === cleanKey) return;
     cleanedIncompatibleKeyRef.current = cleanKey;

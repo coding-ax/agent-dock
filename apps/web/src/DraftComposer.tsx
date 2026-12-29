@@ -1126,7 +1126,7 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
       models={models.data?.models ?? []}
       reasoningEfforts={models.data?.reasoningEfforts ?? []}
       currentModel={effectiveModel || models.data?.defaultModel || selectedAgent?.model}
-      currentReasoningEffort={effectiveReasoningEffort || models.data?.defaultReasoningEffort}
+      currentReasoningEffort={models.data && !models.data.warning && models.data.reasoningEfforts.length === 0 ? undefined : (effectiveReasoningEffort || models.data?.defaultReasoningEffort)}
       modelWarning={modelWarning}
       modelWarningDetail={modelWarningDetail}
       context={{}}

@@ -197,7 +197,7 @@ function CeremonyDialog({ initialId, onSkipTurn }: { initialId?: string; onSkipT
   const successorName = handoff?.successorName ?? (name.trim() || info.name);
   const agentOptions = (agentsQuery.data ?? []).filter(agent => !agent.disabled);
   const pickAgent = (next: string) => { setCustomized(true); setSuccessor(current => ({ ...(current.cwd !== undefined ? { cwd: current.cwd } : {}), agentId: next })); };
-  const pickModel = (next: string) => { setCustomized(true); setSuccessor(current => ({ ...current, agentId: current.agentId ?? agentId, model: next })); };
+  const pickModel = (next: string) => { setCustomized(true); setSuccessor(current => ({ ...current, agentId: current.agentId ?? agentId, model: next, reasoningEffort: '' })); };
   const pickReasoning = (next: string) => { setCustomized(true); setSuccessor(current => ({ ...current, agentId: current.agentId ?? agentId, reasoningEffort: next })); };
   const pickCwd = (next: string) => { setCustomized(true); setSuccessor(current => ({ ...current, cwd: next })); };
   const busy = start.isPending || isCeremonyRunning(handoff?.state);
@@ -491,7 +491,7 @@ function SuccessorConfigDisclosure({
       >
         <ChevronDown size={13} className={`shrink-0 transition-transform duration-200 ${open ? 'rotate-180' : ''}`}/>
         <span className="shrink-0">{L("接班配置", "Successor Configuration")}</span>
-        <span className="truncate font-normal text-zinc-400">· {agentLabel} · {modelLabel} · {reasoningLabel}</span>
+        <span className="truncate font-normal text-zinc-400">· {agentLabel} · {modelLabel}{reasoningState.options.length > 0 ? ` · ${reasoningLabel}` : ''}</span>
       </button>
       <Disclosure open={open}>
         <div className="pt-2">
@@ -508,12 +508,14 @@ function SuccessorConfigDisclosure({
                 options={modelState.options}
                 onChange={onModel}/>
             </label>
-            <label className="grid gap-1">
-              <span className="text-micro font-medium text-zinc-500">{L("思考深度", "Reasoning Effort")}</span>
-              <CompactSelect size="sm" value={reasoningState.displayValue} placeholder={L("选择思考深度", "Select reasoning effort")} disabledText={L("该 Agent 暂未提供可选强度", "No reasoning options provided")}
-                options={reasoningState.options}
-                onChange={onReasoning}/>
-            </label>
+            {reasoningState.options.length > 0 && (
+              <label className="grid gap-1">
+                <span className="text-micro font-medium text-zinc-500">{L("思考深度", "Reasoning Effort")}</span>
+                <CompactSelect size="sm" value={reasoningState.displayValue} placeholder={L("选择思考深度", "Select reasoning effort")} disabledText={L("该 Agent 暂未提供可选强度", "No reasoning options provided")}
+                  options={reasoningState.options}
+                  onChange={onReasoning}/>
+              </label>
+            )}
             <label className="grid gap-1">
               <span className="flex items-center justify-between gap-2 text-micro font-medium text-zinc-500">
                 <span>{L("工作目录", "Workspace Directory")}</span>
@@ -535,7 +537,11 @@ function SuccessorConfigDisclosure({
             </label>
           </div>
           <p className={`mt-1.5 text-micro ${customized ? 'text-warning' : 'text-zinc-400'}`}>
-            {customized ? L(`新主会话将使用 ${agentLabel} · ${modelLabel} · ${reasoningLabel}。`, `New main session will use ${agentLabel} · ${modelLabel} · ${reasoningLabel}.`) : L("未改动时逐项继承当前小猫。", "Unchanged fields inherit from the current companion.")}
+            {customized
+              ? (reasoningState.options.length > 0
+                  ? L(`新主会话将使用 ${agentLabel} · ${modelLabel} · ${reasoningLabel}。`, `New main session will use ${agentLabel} · ${modelLabel} · ${reasoningLabel}.`)
+                  : L(`新主会话将使用 ${agentLabel} · ${modelLabel}。`, `New main session will use ${agentLabel} · ${modelLabel}.`))
+              : L("未改动时逐项继承当前小猫。", "Unchanged fields inherit from the current companion.")}
           </p>
         </div>
       </Disclosure>

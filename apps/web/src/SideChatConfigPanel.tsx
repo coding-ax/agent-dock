@@ -211,7 +211,7 @@ export function SideChatConfigPanel({ flat = false }: { flat?: boolean } = {}) {
                     />
                   </div>
 
-                  <div className="grid gap-3 sm:grid-cols-2">
+                  <div className={`grid gap-3 ${reasoningState.options.length > 0 ? 'sm:grid-cols-2' : ''}`}>
                     <div className="flex flex-col">
                       <div className="flex h-5 items-center justify-between gap-2">
                         <label className={labelClass}>{L("模型（可选）", "Model (Optional)")}</label>
@@ -229,25 +229,27 @@ export function SideChatConfigPanel({ flat = false }: { flat?: boolean } = {}) {
                       </div>
                       <CompactSelect
                         value={modelState.displayValue}
-                        onChange={value => patch({ model: value || undefined })}
+                        onChange={value => patch({ model: value || undefined, reasoningEffort: undefined })}
                         options={modelState.options}
                         placeholder={L("选择模型", "Select model")}
                         disabledText={L("暂无可选模型", "No available models")}
                       />
                     </div>
 
-                    <div className="flex flex-col">
-                      <div className="flex h-5 items-center">
-                        <label className={labelClass}>{L("思考深度（可选）", "Reasoning (Optional)")}</label>
+                    {reasoningState.options.length > 0 && (
+                      <div className="flex flex-col">
+                        <div className="flex h-5 items-center">
+                          <label className={labelClass}>{L("思考深度（可选）", "Reasoning (Optional)")}</label>
+                        </div>
+                        <CompactSelect
+                          value={reasoningState.displayValue}
+                          onChange={value => patch({ reasoningEffort: value || undefined })}
+                          options={reasoningState.options}
+                          placeholder={L("选择思考深度", "Select reasoning effort")}
+                          disabledText={L("暂无可选深度", "No options")}
+                        />
                       </div>
-                      <CompactSelect
-                        value={reasoningState.displayValue}
-                        onChange={value => patch({ reasoningEffort: value || undefined })}
-                        options={reasoningState.options}
-                        placeholder={L("选择思考深度", "Select reasoning effort")}
-                        disabledText={L("暂无可选深度", "No options")}
-                      />
-                    </div>
+                    )}
                   </div>
                 </div>
               )}

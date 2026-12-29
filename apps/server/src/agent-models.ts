@@ -21,7 +21,7 @@ export const ACP_MODEL_BREAKER_THRESHOLD = 2;
 export const ACP_MODEL_BREAKER_COOLDOWN_MS = 120_000;
 const ACP_PROBE_SHUTDOWN_TIMEOUT_MS = 5_000;
 
-export interface AgentModel { id: string; name: string; displayId?: string }
+export interface AgentModel { id: string; name: string; displayId?: string; reasoningEfforts?: AgentModel[] }
 export interface AgentModelsResult {
   models: AgentModel[];
   defaultModel?: string;
@@ -672,8 +672,12 @@ const cliCommands: Record<string, CliCommandDefinition> = {
         ? (resolveModelAgainstAvailable(rawTarget, modelIds)?.model ?? rawTarget)
         : parsed.models[0]?.id;
       const reasoningEfforts = (resolvedTarget ? parsed.effortsByModel.get(resolvedTarget) : undefined) ?? [];
+      const modelsWithEfforts: AgentModel[] = parsed.models.map(item => ({
+        ...item,
+        reasoningEfforts: parsed.effortsByModel.get(item.id) ?? []
+      }));
       return {
-        models: parsed.models,
+        models: modelsWithEfforts,
         ...(parsed.models[0]?.id ? { defaultModel: parsed.models[0].id } : {}),
         ...(reasoningEfforts.length ? { reasoningEfforts } : {})
       };
@@ -729,8 +733,12 @@ const cliCommands: Record<string, CliCommandDefinition> = {
         && reasoningEfforts.some(effort => effort.id === defaults.defaultReasoningEffort)
         ? defaults.defaultReasoningEffort
         : undefined;
+      const modelsWithEfforts: AgentModel[] = parsed.models.map(item => ({
+        ...item,
+        reasoningEfforts: lookupOmpThinking(parsed.thinkingByKey, item.id)
+      }));
       return {
-        models: parsed.models,
+        models: modelsWithEfforts,
         ...(defaults.defaultModel ? { defaultModel: defaults.defaultModel } : {}),
         ...(reasoningEfforts.length ? { reasoningEfforts } : {}),
         ...(defaultReasoningEffort ? { defaultReasoningEffort } : {})

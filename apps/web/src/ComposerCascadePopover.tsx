@@ -28,6 +28,7 @@ import {
 } from './composer-cascade-resize';
 import {
   ComposerModelCascadePicker,
+  resolveCascadePickerLayout,
   type ComposerModelCascadePickerProps
 } from './ComposerModelCascadePicker';
 import { HoverTooltip } from './HoverTooltip';
@@ -84,7 +85,24 @@ export function ComposerCascadePopover({
   pickerProps
 }: ComposerCascadePopoverProps) {
   const L = useBi();
-  const variant = resolveCascadeLayoutVariant({ hasAgentLevel, hasReasoningLevel });
+  const [focusedModelId, setFocusedModelId] = useState<string | undefined>(pickerProps.activeModelId);
+  useEffect(() => {
+    setFocusedModelId(pickerProps.activeModelId);
+  }, [pickerProps.activeModelId]);
+  const focusedModel = pickerProps.models.find(m => m.id === focusedModelId)
+    ?? pickerProps.models.find(m => m.id === pickerProps.activeModelId);
+  const effectiveReasoningEfforts = focusedModel?.reasoningEfforts !== undefined
+    ? focusedModel.reasoningEfforts
+    : pickerProps.reasoningEfforts;
+  const effectiveHasReasoningLevel = resolveCascadePickerLayout({
+    showAgentColumn: hasAgentLevel,
+    agentCount: pickerProps.agents.length,
+    reasoningEffortsCount: effectiveReasoningEfforts.length,
+    reasoningCatalogLoading: pickerProps.reasoningCatalogLoading,
+    switchingReasoningEffort: pickerProps.switchingReasoningEffort,
+    liveReasoningSwitchDisabled: pickerProps.liveReasoningSwitchDisabled
+  }).hasReasoningLevel;
+  const variant = resolveCascadeLayoutVariant({ hasAgentLevel, hasReasoningLevel: effectiveHasReasoningLevel });
   const localShellRef = useRef<HTMLDivElement | null>(null);
   const [persistedSize, setPersistedSize] = useState<CascadePickerPersistedSize>(() => readCascadePickerSize());
   const persistedSizeRef = useRef(persistedSize);
@@ -150,7 +168,7 @@ export function ComposerCascadePopover({
   const columnWidths = resolveCascadeColumnWidths({
     totalWidth: widthState.width,
     hasAgentLevel,
-    hasReasoningLevel,
+    hasReasoningLevel: effectiveHasReasoningLevel,
     preferredAgentWidth: persistedSize.agentWidth,
     preferredReasoningWidth: persistedSize.reasoningWidth
   });
@@ -210,7 +228,7 @@ export function ComposerCascadePopover({
       currentAgentWidth: columnWidths.agentWidth,
       currentReasoningWidth: columnWidths.reasoningWidth,
       hasAgentLevel,
-      hasReasoningLevel,
+      hasReasoningLevel: effectiveHasReasoningLevel,
       availableMaxWidth: viewportBoundsRef.current.availableMaxWidth,
       availableMaxHeight: viewportBoundsRef.current.availableMaxHeight
     });
@@ -224,7 +242,7 @@ export function ComposerCascadePopover({
     columnWidths.agentWidth,
     columnWidths.reasoningWidth,
     hasAgentLevel,
-    hasReasoningLevel,
+    effectiveHasReasoningLevel,
     heightState.height,
     heightState.maxHeight,
     variant,
@@ -255,7 +273,7 @@ export function ComposerCascadePopover({
           startAgentWidth: session.startAgentWidth,
           startReasoningWidth: session.startReasoningWidth,
           hasAgentLevel,
-          hasReasoningLevel,
+          hasReasoningLevel: effectiveHasReasoningLevel,
           availableMaxWidth: viewportBoundsRef.current.availableMaxWidth,
           availableMaxHeight: viewportBoundsRef.current.availableMaxHeight
         });
@@ -281,7 +299,7 @@ export function ComposerCascadePopover({
         setDraggingHandle(null);
       }
     });
-  }, [draggingHandle, hasAgentLevel, hasReasoningLevel, variant]);
+  }, [draggingHandle, hasAgentLevel, effectiveHasReasoningLevel, variant]);
 
   const shellStyle: CSSProperties = (() => {
     if (embedded) {
@@ -330,8 +348,8 @@ export function ComposerCascadePopover({
   })();
 
   const shellClassName = embedded
-    ? 'ui-popover fixed z-[85] flex flex-col'
-    : 'ui-popover absolute bottom-[calc(100%+8px)] left-0 z-40 flex flex-col';
+    ? `ui-popover fixed z-[85] flex flex-col${draggingHandle ? '' : ' transition-[width] duration-150 ease-out'}`
+    : `ui-popover absolute bottom-[calc(100%+8px)] left-0 z-40 flex flex-col${draggingHandle ? '' : ' transition-[width] duration-150 ease-out'}`;
 
   return (
     <div
@@ -350,6 +368,8 @@ export function ComposerCascadePopover({
         <ComposerModelCascadePicker
           {...pickerProps}
           mobileSheet={false}
+          focusedModelId={focusedModelId}
+          onFocusedModelChange={setFocusedModelId}
           agentColumnWidth={columnWidths.agentWidth}
           reasoningColumnWidth={columnWidths.reasoningWidth}
           columnBounds={{

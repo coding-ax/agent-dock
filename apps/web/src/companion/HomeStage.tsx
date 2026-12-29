@@ -321,10 +321,12 @@ export function HomeStage({ agents, sessions, nodes, defaultNodeId, editorRef, o
                     <div className="text-caption font-medium text-zinc-600">{L("模型", "Model")}</div>
                     <CompactSelect size="sm" options={modelState.options} value={modelState.displayValue} placeholder={L("选择模型", "Select model")} disabledText={modelsLoading ? L("正在读取模型…", "Loading models…") : models.isError ? L("模型列表读取失败，可先不选", "Failed to load models; leave blank for default") : L("这个 Agent 没有提供模型选项", "This Agent provides no model options")} disabled={phase === 'adopting'} onChange={value => { setModel(value); setReasoningEffort(''); }}/>
                   </div>
-                  <div className="min-w-0">
-                    <div className="text-caption font-medium text-zinc-600">{L("思考深度", "Reasoning")}</div>
-                    <CompactSelect size="sm" options={reasoningState.options} value={reasoningState.displayValue} placeholder={L("选择思考深度", "Select reasoning")} disabledText={modelsLoading ? L("正在读取…", "Loading…") : models.isError ? L("读取失败，可先不选", "Failed to load; leave blank for default") : L("这个模型没有思考深度选项", "No reasoning options for this model")} disabled={phase === 'adopting'} onChange={setReasoningEffort}/>
-                  </div>
+                  {reasoningState.options.length > 0 && (
+                    <div className="min-w-0">
+                      <div className="text-caption font-medium text-zinc-600">{L("思考深度", "Reasoning")}</div>
+                      <CompactSelect size="sm" options={reasoningState.options} value={reasoningState.displayValue} placeholder={L("选择思考深度", "Select reasoning")} disabledText={modelsLoading ? L("正在读取…", "Loading…") : models.isError ? L("读取失败，可先不选", "Failed to load; leave blank for default") : L("这个模型没有思考深度选项", "No reasoning options for this model")} disabled={phase === 'adopting'} onChange={setReasoningEffort}/>
+                    </div>
+                  )}
                 </div>
                 {models.data?.warning && <p className="break-words text-micro leading-4 text-warning [overflow-wrap:anywhere]">{L("这个 Agent 的配置没读出来：", "Could not read Agent config:")}{models.data.warning} {L("如果一直这样，先检查它是否已登录。", "If this persists, verify the Agent CLI is logged in.")}</p>}
                 <div>

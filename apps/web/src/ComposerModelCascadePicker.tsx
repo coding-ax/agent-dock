@@ -74,6 +74,9 @@ export interface ComposerModelCascadePickerProps {
   hideMobileHeader?: boolean;
   /** 初始高亮步（移动端步进或旧入口兼容） */
   initialStep?: 'agent' | 'model' | 'reasoning';
+  /** 受控：桌面端当前 hover / 聚焦的模型 ID，供外层 Popover 实时同步 3/2/1 栏宽度 */
+  focusedModelId?: string;
+  onFocusedModelChange?(modelId: string | undefined): void;
   /** 桌面端 Agent 列当前宽度（px），默认 224px */
   agentColumnWidth?: number;
   /** 桌面端思考深度列当前宽度（px），默认 188px */
@@ -182,7 +185,7 @@ export function ReasoningEffortBars({
 
 /**
  * 统一计算多级选择器的有效层级数与是否展示思考深度列：
- * - 无思考深度选项且非加载/切换中时返回 `hasReasoning: false`，绝不展示空列或禁用占位；
+ * - 无思考深度选项且非切换中时返回 `hasReasoningLevel: false`，绝不展示空列、空占位或冗余分隔条；
  * - 草稿态有思考深度 = 3 级（Agent → Model → Reasoning），无思考深度 = 2 级（Agent → Model）；
  * - 已建会话态有思考深度 = 2 级（Model → Reasoning），无思考深度 = 1 级（Model）。
  */
@@ -201,7 +204,6 @@ export function resolveCascadePickerLayout(input: {
   const hasAgentLevel = Boolean(input.showAgentColumn && input.agentCount > 0);
   const hasReasoningLevel = !input.liveReasoningSwitchDisabled && Boolean(
     input.reasoningEffortsCount > 0
-    || input.reasoningCatalogLoading
     || input.switchingReasoningEffort
   );
   const levelCount = (1 + (hasAgentLevel ? 1 : 0) + (hasReasoningLevel ? 1 : 0)) as 1 | 2 | 3;
@@ -249,6 +251,8 @@ export function ComposerModelCascadePicker({
   mobileSheet = false,
   hideMobileHeader = false,
   initialStep,
+  focusedModelId: controlledFocusedModelId,
+  onFocusedModelChange,
   agentColumnWidth = CASCADE_AGENT_DEFAULT_WIDTH,
   reasoningColumnWidth = CASCADE_REASONING_DEFAULT_WIDTH,
   columnBounds,
@@ -258,20 +262,34 @@ export function ComposerModelCascadePicker({
   onResizeHandleKeyDown
 }: ComposerModelCascadePickerProps) {
   const L = useBi();
+
+  // 桌面端：记录当前 hover 或点选聚焦的模型，使右侧思考深度列实时联动（支持外层 Popover 受控同步栏宽）
+  const [uncontrolledFocusedModelId, setUncontrolledFocusedModelId] = useState<string | undefined>(activeModelId);
+  const focusedModelId = controlledFocusedModelId !== undefined ? controlledFocusedModelId : uncontrolledFocusedModelId;
+  const setFocusedModelId = (nextId: string | undefined) => {
+    setUncontrolledFocusedModelId(nextId);
+    onFocusedModelChange?.(nextId);
+  };
+  useEffect(() => {
+    setUncontrolledFocusedModelId(activeModelId);
+    onFocusedModelChange?.(activeModelId);
+  }, [activeModelId]);
+
+  const activeModel = models.find(m => m.id === activeModelId);
+  const focusedModel = models.find(m => m.id === focusedModelId) ?? activeModel;
+  const effectiveReasoningEfforts = focusedModel?.reasoningEfforts !== undefined
+    ? focusedModel.reasoningEfforts
+    : reasoningEfforts;
+  const canHoverPreviewReasoning = reasoningEfforts.length > 0 || models.some(m => (m.reasoningEfforts?.length ?? 0) > 0);
+
   const { hasAgentLevel, hasReasoningLevel, levelCount } = resolveCascadePickerLayout({
     showAgentColumn,
     agentCount: agents.length,
-    reasoningEffortsCount: reasoningEfforts.length,
+    reasoningEffortsCount: effectiveReasoningEfforts.length,
     reasoningCatalogLoading,
     switchingReasoningEffort,
     liveReasoningSwitchDisabled
   });
-
-  // 桌面端：记录当前 hover 或点选聚焦的模型，使右侧思考深度列实时联动
-  const [focusedModelId, setFocusedModelId] = useState<string | undefined>(activeModelId);
-  useEffect(() => {
-    setFocusedModelId(activeModelId);
-  }, [activeModelId]);
 
   // 移动端：单一 Sheet 内的步进步骤
   const resolveDefaultStep = (): MobileStep => {
@@ -299,10 +317,8 @@ export function ComposerModelCascadePicker({
     });
   }, [models, normalizedQuery]);
 
-  const activeModel = models.find(m => m.id === activeModelId);
-  const focusedModel = models.find(m => m.id === focusedModelId) ?? activeModel;
   const activeAgent = agents.find(a => a.id === activeAgentId);
-  const activeReasoning = reasoningEfforts.find(e => e.id === activeReasoningId);
+  const activeReasoning = effectiveReasoningEfforts.find(e => e.id === activeReasoningId);
 
   const queryMatchesExisting = Boolean(
     trimmedQuery
@@ -454,7 +470,10 @@ export function ComposerModelCascadePicker({
 
       {visibleModels.map(model => {
         const isSelected = model.id === activeModelId;
-        const isFocused = !isMobile && hasReasoningLevel && model.id === focusedModelId;
+        const isFocused = !isMobile && canHoverPreviewReasoning && model.id === focusedModelId;
+        const modelHasOwnReasoning = model.reasoningEfforts !== undefined
+          ? model.reasoningEfforts.length > 0
+          : hasReasoningLevel;
         const isPendingRow = switchingModel && model.id === pendingModel;
         const dispId = displayModelId(model);
         const showIdMeta = model.name !== dispId;
@@ -466,12 +485,12 @@ export function ComposerModelCascadePicker({
             data-model-id={model.id}
             data-selected={isSelected ? 'true' : undefined}
             onMouseEnter={() => {
-              if (!isMobile && hasReasoningLevel) setFocusedModelId(model.id);
+              if (!isMobile && canHoverPreviewReasoning) setFocusedModelId(model.id);
             }}
             onClick={() => {
               if (isMobile) {
                 if (model.id !== activeModelId) onModelChange(model.id);
-                if (hasReasoningLevel) {
+                if (!liveReasoningSwitchDisabled && modelHasOwnReasoning) {
                   setFocusedModelId(model.id);
                   setMobileStep('reasoning');
                 } else {
@@ -503,7 +522,7 @@ export function ComposerModelCascadePicker({
               <Spinner size={12} label={L('切换中', 'Switching')} className="shrink-0 text-info"/>
             ) : isSelected ? (
               <Check size={14} strokeWidth={2} className="shrink-0 text-accent"/>
-            ) : hasReasoningLevel ? (
+            ) : !liveReasoningSwitchDisabled && modelHasOwnReasoning ? (
               <ChevronRight size={13} className="shrink-0 text-zinc-300"/>
             ) : null}
           </button>
@@ -558,7 +577,7 @@ export function ComposerModelCascadePicker({
             <span className="min-w-0 flex-1 truncate" title={focusedModel.name}>{focusedModel.name}</span>
           </div>
         )}
-        {reasoningEfforts.map(effort => {
+        {effectiveReasoningEfforts.map(effort => {
           const isSelected = effort.id === activeReasoningId && (!focusedModelId || focusedModelId === activeModelId);
           const isPendingRow = switchingReasoningEffort && effort.id === pendingReasoningEffort;
           const effortLabel = effort.name || effort.id;
@@ -590,7 +609,7 @@ export function ComposerModelCascadePicker({
             </button>
           );
         })}
-        {!reasoningEfforts.length && reasoningCatalogLoading && (
+        {!effectiveReasoningEfforts.length && reasoningCatalogLoading && (
           <div className="flex items-center justify-center gap-1.5 px-2 py-6 text-caption text-zinc-400">
             <Spinner size={12} label={L('读取中', 'Loading')}/>
             <span>{L('读取中…', 'Loading…')}</span>

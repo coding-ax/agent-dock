@@ -352,6 +352,12 @@ describe('stale / deleted configuration graceful fallback', () => {
       reasoningEfforts: [],
       source: 'acp'
     };
+    const cliCatalogWithoutEfforts: AgentModelsResult = {
+      models: [{ id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)', reasoningEfforts: [] }],
+      defaultModel: 'gemini-pro-orchestrator-neon',
+      reasoningEfforts: [],
+      source: 'cli'
+    };
     const warningCatalog: AgentModelsResult = {
       models: [],
       reasoningEfforts: [],
@@ -362,6 +368,7 @@ describe('stale / deleted configuration graceful fallback', () => {
     expect(resolveEffectiveReasoningEffort('low', catalogWithEfforts)).toBe('low');
     expect(resolveEffectiveReasoningEffort('xhigh', catalogWithEfforts)).toBe('');
     expect(resolveEffectiveReasoningEffort('xhigh', catalogWithoutEfforts)).toBe('');
+    expect(resolveEffectiveReasoningEffort('xhigh', cliCatalogWithoutEfforts)).toBe('');
     // 探测占位或临时降级告警时保留原选择，不误删用户偏好。
     expect(resolveEffectiveReasoningEffort('xhigh', catalogWithEfforts, { isPlaceholderData: true })).toBe('xhigh');
     expect(resolveEffectiveReasoningEffort('xhigh', catalogWithEfforts, { awaitingExactCatalog: true })).toBe('xhigh');

@@ -352,4 +352,42 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     ]);
     expect(await adapter.getFastModeStatus()).toEqual({ supported: true, enabled: true });
   });
+
+  it('clears stale agent.reasoningEffort when switching to a model whose returned configOptions omit reasoning effort', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-clear-effort-on-model-switch-')); dirs.push(cwd);
+    const fixture = join(cwd, 'agent.mjs');
+    await writeFile(fixture, `import readline from 'node:readline';
+const send = value => process.stdout.write(JSON.stringify(value) + '\\n');
+const neonOptions = [
+  { id: 'model', category: 'model', type: 'select', currentValue: 'gemini-4-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini Neon' }, { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }] },
+  { id: 'thought_level', category: 'thought_level', type: 'select', currentValue: 'high', options: [{ value: 'low', name: 'Low' }, { value: 'high', name: 'High' }] }
+];
+const orchestratorOptions = [
+  { id: 'model', category: 'model', type: 'select', currentValue: 'gemini-pro-orchestrator-neon', options: [{ value: 'gemini-4-neon', name: 'Gemini Neon' }, { value: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }] }
+];
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params = {} } = JSON.parse(line);
+  if (method === 'initialize') return send({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, agentCapabilities: { loadSession: true }, authMethods: [] } });
+  if (method === 'session/new' || method === 'session/load') return send({ jsonrpc: '2.0', id, result: { sessionId: params.sessionId || 'effort-clear-session', configOptions: neonOptions } });
+  if (method === 'session/set_config_option') {
+    if (params.configId === 'model' && params.value === 'gemini-pro-orchestrator-neon') {
+      return send({ jsonrpc: '2.0', id, result: { configOptions: orchestratorOptions } });
+    }
+    return send({ jsonrpc: '2.0', id, result: { configOptions: neonOptions } });
+  }
+});`);
+    const adapter = new AcpxAdapter(
+      { id: 'antigravity', name: 'Antigravity', command: process.execPath, args: [fixture], protocol: 'acp', cwd, env: {}, model: 'gemini-4-neon', reasoningEffort: 'high', permissionMode: 'deny-all', timeout: 10, capabilities: { pause: false, resume: true }, builtin: false },
+      { sessionKey: 'clear-effort-on-switch', onEvent() {} }
+    );
+    try {
+      await adapter.start();
+      expect(adapter.getCurrentReasoningEffort()).toBe('high');
+      await adapter.setModel('gemini-pro-orchestrator-neon');
+      expect(adapter.getCurrentModel()).toBe('gemini-pro-orchestrator-neon');
+      expect(adapter.getCurrentReasoningEffort()).toBeUndefined();
+    } finally {
+      await adapter.stop({ discardSession: true });
+    }
+  });
 });

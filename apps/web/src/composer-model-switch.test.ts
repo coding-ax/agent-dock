@@ -219,7 +219,28 @@ describe('Composer model & reasoning loading/saved micro-interactions', () => {
       setLocalePreference('zh-CN');
     }
 
-    // 4. Static guard: Composer.tsx must not regress to virtual "默认深度"
+    // 4. Stale currentReasoningEffort from previous model must never render when new model has no reasoning options
+    const staleEmpty = resolveComposerReasoningState({
+      reasoningEfforts: [],
+      currentReasoningEffort: 'high',
+      switchingReasoningEffort: false,
+      liveReasoningSwitchDisabled: false,
+      refreshingModels: false
+    });
+    expect(staleEmpty.activeReasoningId).toBeUndefined();
+    expect(staleEmpty.showReasoningControl).toBe(false);
+
+    const htmlStaleEmpty = renderComposer({
+      models: [{ id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }],
+      reasoningEfforts: [],
+      currentModel: 'gemini-pro-orchestrator-neon',
+      currentReasoningEffort: 'high',
+      refreshingModels: false
+    });
+    expect(htmlStaleEmpty).not.toContain('data-testid="composer-reasoning-trigger"');
+    expect(htmlStaleEmpty).not.toContain('data-testid="composer-cascade-reasoning-pane"');
+
+    // 5. Static guard: Composer.tsx must not regress to virtual "默认深度"
     const composerSrc = readFileSync(new URL('./Composer.tsx', import.meta.url), 'utf8');
     expect(composerSrc).not.toContain('默认深度');
   });

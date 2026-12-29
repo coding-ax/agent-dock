@@ -442,8 +442,24 @@ exit 1
       const first = await discoverAgentModels(agent, undefined, false, 'herder', { now });
       expect(first).toEqual({
         models: [
-          { id: 'magpie/cpa/claude-sonnet-5-5', name: 'Claude Sonnet 5.5' },
-          { id: 'magpie/openrouter/auto', name: '自动' }
+          {
+            id: 'magpie/cpa/claude-sonnet-5-5',
+            name: 'Claude Sonnet 5.5',
+            reasoningEfforts: [
+              { id: 'low', name: 'low' },
+              { id: 'medium', name: 'medium' },
+              { id: 'high', name: 'high' },
+              { id: 'max', name: 'max' }
+            ]
+          },
+          {
+            id: 'magpie/openrouter/auto',
+            name: '自动',
+            reasoningEfforts: [
+              { id: 'low', name: 'low' },
+              { id: 'medium', name: 'medium' }
+            ]
+          }
         ],
         defaultModel: 'magpie/cpa/claude-sonnet-5-5',
         reasoningEfforts: [
@@ -489,13 +505,27 @@ exit 1
       const future = new Date(Date.now() + 3_000);
       await utimes(modelsYml, future, future);
       const afterModelsChange = await discoverAgentModels(agent, undefined, false, 'herder', { now });
-      expect(afterModelsChange.models).toEqual([{ id: 'magpie/cpa/claude-opus-5-5', name: 'Claude Opus 5.5' }]);
+      expect(afterModelsChange.models).toEqual([{
+        id: 'magpie/cpa/claude-opus-5-5',
+        name: 'Claude Opus 5.5',
+        reasoningEfforts: [
+          { id: 'high', name: 'high' },
+          { id: 'max', name: 'max' }
+        ]
+      }]);
 
       // 自定义 Agent ID（如 my-oh-my-pi）只要 command 指向 omp，同样走 OMP 探测逻辑。
       const customAgent = { ...agent, id: 'my-oh-my-pi', model: 'magpie/cpa/claude-opus-5-5' };
       const customRes = await discoverAgentModels(customAgent, undefined, false, 'herder', { now });
       expect(customRes.source).toBe('cli');
-      expect(customRes.models).toEqual([{ id: 'magpie/cpa/claude-opus-5-5', name: 'Claude Opus 5.5' }]);
+      expect(customRes.models).toEqual([{
+        id: 'magpie/cpa/claude-opus-5-5',
+        name: 'Claude Opus 5.5',
+        reasoningEfforts: [
+          { id: 'high', name: 'high' },
+          { id: 'max', name: 'max' }
+        ]
+      }]);
       expect(customRes.defaultModel).toBe('magpie/cpa/claude-opus-5-5');
     } finally {
       resetAgentModelsProbeStateForTests();
