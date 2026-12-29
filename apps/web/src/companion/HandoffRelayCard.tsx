@@ -28,10 +28,10 @@ import { useCompanionStore } from './companion-store';
 import { useCompanionNav } from './useCompanion';
 import {
   buildActorIdentity,
+  compactOneLineSummary,
   formatDurationClock,
   handoffPayloadTag,
   handoffStateLabel,
-  isHandoffCardLive,
   liveSessionActionCopy,
   markHandoffAnimationPlayed,
   matchDispatchTask,
@@ -129,6 +129,8 @@ export interface HandoffRelayCardProps {
   target: HandoffActorIdentity;
   title: string;
   summary: string;
+  /** 展开详情抽屉后显示的完整清洗摘要；主卡片表面始终只显示严格单行的 `summary`。 */
+  fullSummary?: string;
   round?: number;
   anim?: HandoffAnimKind | null;
   reverse?: boolean;
@@ -152,12 +154,11 @@ export interface HandoffRelayCardProps {
 }
 
 /**
- * v5 精密光学交接卡片（主会话派出便签 + 灵动督办单条回执共用同一套视觉原语）：
- * - 1px @property --beam-angle 棱镜流光描边（结单后收敛静框）
- * - 发起方 / 目标 Agent 全息扫描环 + 正版 @lobehub/icons / Kitten 图标
- * - 3 节点光学电路轨 + 双层流光脉动 + 单次交接光束与双声呐涟漪
- * - 4 柱纯 GPU 均衡器遥测 + 诚实耗时计时（零假百分比）
- * - 验收通过翠绿光波扫卡并优雅收拢为极简完成态
+ * v5 精密光学交接微卡（主会话派出便签 + 灵动督办单条回执共用同一套视觉原语）：
+ * - 顶行：1px @property --beam-angle 棱镜流光描边 + 全息扫描环 + 3 节点光学轨 + 状态徽章与诚实耗时
+ * - 次行：4 柱 GPU 均衡器 / 状态图标 + 单行省略标题 + 严格一句话摘要 + 轻巧「详情 ›」入口
+ * - 克制原则：常规验收默认由主 Agent（小猫）自主决定，主卡片不摆「验收通过 / 打回返工」大按钮；
+ *   完整报告、核验标准与用户手动介入（手动验收 / 手动打回 / 取消）统一收进按需展开的详情抽屉。
  */
 export const HandoffRelayCard = memo(function HandoffRelayCard({
   id: _id,
@@ -166,11 +167,12 @@ export const HandoffRelayCard = memo(function HandoffRelayCard({
   target,
   title,
   summary,
+  fullSummary,
   round = 1,
   anim = null,
   reverse = false,
   compactDone = false,
-  milestones = [],
+  milestones: _milestones = [],
   checks = [],
   rawDetail,
   task,
@@ -221,7 +223,19 @@ export const HandoffRelayCard = memo(function HandoffRelayCard({
   const stateLabel = handoffStateLabel(state, locale);
   const isTelemetryLive = state === 'running' || state === 'dispatching' || state === 'rework';
   const isCompactCompleted = state === 'succeeded' && compactDone;
-  const hasDrawerContent = checks.length > 0 || Boolean(rawDetail) || Boolean(onOpenSidePane) || Boolean(onOpenNoteDrawer);
+  const briefSummary = compactOneLineSummary(summary);
+  const cleanFullSummary = sanitizeHumanSummary(fullSummary);
+  const showFullInDrawer = Boolean(cleanFullSummary && cleanFullSummary !== briefSummary);
+  const hasManualOverride = Boolean(
+    (state === 'review' && (onApprove || onRework))
+    || (onCancel && (state === 'running' || state === 'rework' || state === 'waiting' || state === 'needs'))
+  );
+  const hasDrawerContent = showFullInDrawer
+    || checks.length > 0
+    || Boolean(rawDetail)
+    || Boolean(onOpenSidePane)
+    || Boolean(onOpenNoteDrawer)
+    || hasManualOverride;
 
   const reworkPresets = useMemo(() => [
     L('补齐边界回归单测', 'Add edge-case regression tests'),
@@ -244,7 +258,7 @@ export const HandoffRelayCard = memo(function HandoffRelayCard({
           <svg className="ui-handoff-orbit-svg" viewBox="0 0 32 32" aria-hidden="true">
             <circle className="ui-handoff-orbit-ring" cx="16" cy="16" r="13.5"/>
           </svg>
-          <HandoffActorAvatar actor={source} size={16}/>
+          <HandoffActorAvatar actor={source} size={15}/>
         </span>
         <span className="ui-handoff-actor-name">{source.name}</span>
         <span className="ui-handoff-sonar ui-handoff-sonar-1" aria-hidden="true"/>
@@ -284,7 +298,7 @@ export const HandoffRelayCard = memo(function HandoffRelayCard({
           <svg className="ui-handoff-orbit-svg" viewBox="0 0 32 32" aria-hidden="true">
             <circle className="ui-handoff-orbit-ring" cx="16" cy="16" r="13.5"/>
           </svg>
-          <HandoffActorAvatar actor={target} size={16}/>
+          <HandoffActorAvatar actor={target} size={15}/>
         </span>
         <span className="ui-handoff-actor-name">{target.name}</span>
         {target.modelLabel && <span className="ui-handoff-actor-model" title={target.model ?? target.modelLabel}>{target.modelLabel}</span>}
@@ -321,63 +335,76 @@ export const HandoffRelayCard = memo(function HandoffRelayCard({
     >
       {relayBar}
 
-      {isCompactCompleted ? (
-        <div className="ui-handoff-body">
-          <div className="ui-handoff-compact-row">
-            <div className="ui-handoff-compact-left">
+      <div className="ui-handoff-body">
+        <div className="ui-handoff-main-row">
+          <div className="ui-handoff-main-left">
+            {isTelemetryLive ? (
+              <span className="ui-handoff-eq" aria-hidden="true"><i/><i/><i/><i/></span>
+            ) : state === 'review' || state === 'succeeded' ? (
               <span className={anim === 'approve-sweep' ? 'ui-handoff-check-pop inline-flex shrink-0 text-success' : 'inline-flex shrink-0 text-success'} aria-hidden="true">
                 <Check size={13} strokeWidth={2.5}/>
               </span>
-              <button
-                type="button"
-                onClick={() => hasDrawerContent && setOpen(v => !v)}
-                aria-expanded={hasDrawerContent ? open : undefined}
-                className="ui-handoff-title"
-              >
-                {title}
-              </button>
-            </div>
-            <div className="ui-handoff-pills">
-              {milestones.map((item, idx) => (
-                <span key={idx} className="ui-handoff-ms-pill" data-tone={item.tone ?? 'done'}>
-                  {item.tone === 'done' && <Check size={11} strokeWidth={2.4} aria-hidden="true"/>}
-                  <span>{item.label}</span>
-                </span>
-              ))}
-              {hasDrawerContent && (
-                <button
-                  type="button"
-                  onClick={() => setOpen(v => !v)}
-                  aria-expanded={open}
-                  className="ui-handoff-expand-btn"
-                >
-                  <span>{open ? L('收起', 'Hide') : L('证据', 'Details')}</span>
-                  <span className="ui-handoff-chev" data-open={open ? 'true' : 'false'}>
-                    <ChevronRight size={13}/>
-                  </span>
-                </button>
-              )}
-            </div>
+            ) : state === 'needs' ? (
+              <span className="inline-flex shrink-0 text-warning" aria-hidden="true"><HelpCircle size={13}/></span>
+            ) : state === 'failed' ? (
+              <span className="inline-flex shrink-0 text-danger" aria-hidden="true"><AlertCircle size={13}/></span>
+            ) : state === 'waiting' ? (
+              <span className="inline-flex shrink-0 text-zinc-500" aria-hidden="true"><Clock size={13}/></span>
+            ) : (
+              <span className="inline-flex shrink-0 text-zinc-400" aria-hidden="true"><Ban size={13}/></span>
+            )}
+            <button
+              type="button"
+              onClick={() => hasDrawerContent && setOpen(v => !v)}
+              aria-expanded={hasDrawerContent ? open : undefined}
+              title={title}
+              className="ui-handoff-title"
+            >
+              {title}
+            </button>
+            {round > 1 && (
+              <span className="ui-handoff-round-badge">
+                {L(`第 ${round} 轮`, `R${round}`)}
+              </span>
+            )}
           </div>
-        </div>
-      ) : (
-        <div className="ui-handoff-body">
-          <div className="ui-handoff-title-row">
-            <div className="ui-handoff-title-left">
+
+          <div className="ui-handoff-main-right">
+            {state === 'needs' && onReplyInMain && (
               <button
                 type="button"
-                onClick={() => hasDrawerContent && setOpen(v => !v)}
-                aria-expanded={hasDrawerContent ? open : undefined}
-                className="ui-handoff-title"
+                disabled={busy}
+                onClick={onReplyInMain}
+                data-variant="primary"
+                className="ui-handoff-inline-cta"
               >
-                {title}
+                <Send size={11}/>
+                <span>{L('回复', 'Reply')}</span>
               </button>
-              {round > 1 && (
-                <span className="ui-handoff-round-badge">
-                  {L(`第 ${round} 轮`, `Round ${round}`)}
-                </span>
-              )}
-            </div>
+            )}
+            {state === 'waiting' && onStartPlan && (
+              <button
+                type="button"
+                disabled={busy}
+                onClick={onStartPlan}
+                data-variant="primary"
+                className="ui-handoff-inline-cta"
+              >
+                {busy ? <Loader2 size={11} className="animate-spin"/> : <Play size={11}/>}
+                <span>{L('开工', 'Start')}</span>
+              </button>
+            )}
+            {onOpenSidePane && state !== 'waiting' && (
+              <button
+                type="button"
+                onClick={onOpenSidePane}
+                title={L('侧边分屏打开', 'Open in Side Pane')}
+                aria-label={L('侧边分屏打开', 'Open in Side Pane')}
+                className="ui-handoff-icon-btn"
+              >
+                <PanelRightOpen size={13}/>
+              </button>
+            )}
             {hasDrawerContent && (
               <button
                 type="button"
@@ -392,187 +419,25 @@ export const HandoffRelayCard = memo(function HandoffRelayCard({
               </button>
             )}
           </div>
-
-          <div className="ui-handoff-live-strip">
-            <div className="ui-handoff-action-line">
-              {isTelemetryLive ? (
-                <span className="ui-handoff-eq" aria-hidden="true"><i/><i/><i/><i/></span>
-              ) : state === 'review' || state === 'succeeded' ? (
-                <span className="inline-flex shrink-0 text-success" aria-hidden="true"><Check size={13} strokeWidth={2.4}/></span>
-              ) : state === 'needs' ? (
-                <span className="inline-flex shrink-0 text-warning" aria-hidden="true"><HelpCircle size={13}/></span>
-              ) : state === 'failed' ? (
-                <span className="inline-flex shrink-0 text-danger" aria-hidden="true"><AlertCircle size={13}/></span>
-              ) : state === 'waiting' ? (
-                <span className="inline-flex shrink-0 text-zinc-500" aria-hidden="true"><Clock size={13}/></span>
-              ) : (
-                <span className="inline-flex shrink-0 text-zinc-400" aria-hidden="true"><Ban size={13}/></span>
-              )}
-              <span className="ui-handoff-action-text">
-                <span key={summary} className="ui-handoff-ticker">{summary}</span>
-              </span>
-            </div>
-
-            {milestones.length > 0 && (
-              <div className="ui-handoff-pills">
-                {milestones.map((item, idx) => (
-                  <span key={idx} className="ui-handoff-ms-pill" data-tone={item.tone ?? 'neutral'}>
-                    {item.tone === 'done' && <Check size={11} strokeWidth={2.4} aria-hidden="true"/>}
-                    {item.tone === 'active' && <span className="ui-handoff-dot" data-live="true" aria-hidden="true"/>}
-                    <span>{item.label}</span>
-                  </span>
-                ))}
-              </div>
-            )}
-          </div>
-
-          {reworkOpen && onRework ? (
-            <div className="ui-handoff-composer" data-testid="handoff-rework-composer">
-              <div className="ui-handoff-presets">
-                {reworkPresets.map(preset => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => setReworkDraft(preset)}
-                    className="ui-handoff-preset"
-                  >
-                    {preset}
-                  </button>
-                ))}
-              </div>
-              <div className="ui-handoff-composer-row">
-                <input
-                  type="text"
-                  value={reworkDraft}
-                  onChange={event => setReworkDraft(event.target.value)}
-                  onKeyDown={event => { if (event.key === 'Enter' && reworkDraft.trim()) submitRework(); }}
-                  placeholder={L(`输入返工意见，直接交给 ${target.name}…`, `Enter rework note for ${target.name}…`)}
-                  aria-label={L('返工意见', 'Rework feedback')}
-                  className="ui-field ui-handoff-input"
-                />
-                <button
-                  type="button"
-                  disabled={busy || !reworkDraft.trim()}
-                  onClick={submitRework}
-                  data-variant="primary"
-                  className="ui-handoff-btn"
-                >
-                  {busy ? <Loader2 size={12} className="animate-spin"/> : <Send size={12}/>}
-                  <span>{L('发送返工', 'Send Rework')}</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => { setReworkOpen(false); setReworkDraft(''); }}
-                  className="ui-handoff-btn"
-                >
-                  {L('取消', 'Cancel')}
-                </button>
-              </div>
-            </div>
-          ) : (
-            <div className="ui-handoff-actions">
-              {state === 'review' && onApprove && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={onApprove}
-                  data-variant="success"
-                  data-testid="handoff-approve-btn"
-                  className="ui-handoff-btn"
-                >
-                  {busy ? <Loader2 size={12} className="animate-spin"/> : <Check size={12} strokeWidth={2.5}/>}
-                  <span>{L('验收通过', 'Approve')}</span>
-                </button>
-              )}
-              {state === 'review' && onRework && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => setReworkOpen(true)}
-                  data-variant="rework"
-                  data-testid="handoff-rework-btn"
-                  className="ui-handoff-btn"
-                >
-                  <RotateCcw size={12}/>
-                  <span>{L('打回返工', 'Rework')}</span>
-                </button>
-              )}
-              {state === 'waiting' && onStartPlan && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={onStartPlan}
-                  data-variant="primary"
-                  className="ui-handoff-btn"
-                >
-                  {busy ? <Loader2 size={12} className="animate-spin"/> : <Play size={12}/>}
-                  <span>{L('按计划开工', 'Start Plan')}</span>
-                </button>
-              )}
-              {state === 'needs' && onReplyInMain && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={onReplyInMain}
-                  data-variant="primary"
-                  className="ui-handoff-btn"
-                >
-                  <Send size={12}/>
-                  <span>{L('回复指示', 'Respond')}</span>
-                </button>
-              )}
-              {onOpenSidePane && state !== 'waiting' && (
-                <button
-                  type="button"
-                  onClick={onOpenSidePane}
-                  className="ui-handoff-btn"
-                >
-                  <PanelRightOpen size={12}/>
-                  <span>{L('侧边打开', 'Side Pane')}</span>
-                </button>
-              )}
-              {onOpenNoteDrawer && (
-                <button
-                  type="button"
-                  onClick={onOpenNoteDrawer}
-                  className="ui-handoff-btn"
-                >
-                  <StickyNote size={12}/>
-                  <span>{L('定位便签', 'Sticky Note')}</span>
-                </button>
-              )}
-              {onCancel && (state === 'running' || state === 'rework' || state === 'waiting' || state === 'needs') && (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    if (confirmCancel) {
-                      setConfirmCancel(false);
-                      onCancel();
-                    } else {
-                      setConfirmCancel(true);
-                    }
-                  }}
-                  data-variant={confirmCancel ? 'danger' : undefined}
-                  className="ui-handoff-btn"
-                >
-                  <Ban size={12}/>
-                  <span>{confirmCancel ? L('再点确认取消', 'Click again to cancel') : L('取消', 'Cancel')}</span>
-                </button>
-              )}
-            </div>
-          )}
-
-          {actionError && (
-            <p role="alert" className="text-caption text-danger">{actionError}</p>
-          )}
         </div>
-      )}
+
+        {!isCompactCompleted && briefSummary && (
+          <div className="ui-handoff-subline" title={cleanFullSummary || briefSummary}>
+            <span key={briefSummary} className="ui-handoff-ticker">{briefSummary}</span>
+          </div>
+        )}
+
+        {actionError && (
+          <p role="alert" className="text-caption text-danger">{actionError}</p>
+        )}
+      </div>
 
       {hasDrawerContent && (
         <Disclosure open={open}>
           <div className="ui-handoff-drawer">
+            {showFullInDrawer && (
+              <p className="ui-handoff-drawer-summary">{cleanFullSummary}</p>
+            )}
             {checks.length > 0 && (
               <div className="ui-handoff-checks">
                 {checks.map((criterion, idx) => (
@@ -593,7 +458,7 @@ export const HandoffRelayCard = memo(function HandoffRelayCard({
                   aria-expanded={rawOpen}
                   className="ui-handoff-link-btn"
                 >
-                  <span>{rawOpen ? L('收起记录详情', 'Hide raw details') : L('展开记录详情', 'Show raw details')}</span>
+                  <span>{rawOpen ? L('收起原始记录', 'Hide raw log') : L('查看原始记录', 'Show raw log')}</span>
                   <span className="ui-handoff-chev" data-open={rawOpen ? 'true' : 'false'}>
                     <ChevronRight size={12}/>
                   </span>
@@ -603,22 +468,116 @@ export const HandoffRelayCard = memo(function HandoffRelayCard({
                 </Disclosure>
               </div>
             )}
-            <div className="ui-handoff-drawer-foot">
-              <span>{`${source.name} → ${target.name}${target.modelLabel ? ` · ${target.modelLabel}` : ''}`}</span>
-              <span className="inline-flex items-center gap-1.5">
-                {onOpenNoteDrawer && (
-                  <button type="button" onClick={onOpenNoteDrawer} className="ui-handoff-link-btn">
-                    <StickyNote size={12}/>
-                    <span>{L('在便签墙查看', 'Open in Notes')}</span>
+
+            {reworkOpen && onRework && (
+              <div className="ui-handoff-composer" data-testid="handoff-rework-composer">
+                <div className="ui-handoff-presets">
+                  {reworkPresets.map(preset => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setReworkDraft(preset)}
+                      className="ui-handoff-preset"
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+                <div className="ui-handoff-composer-row">
+                  <input
+                    type="text"
+                    value={reworkDraft}
+                    onChange={event => setReworkDraft(event.target.value)}
+                    onKeyDown={event => { if (event.key === 'Enter' && reworkDraft.trim()) submitRework(); }}
+                    placeholder={L(`输入返工意见，直接交给 ${target.name}…`, `Enter rework note for ${target.name}…`)}
+                    aria-label={L('返工意见', 'Rework feedback')}
+                    className="ui-field ui-handoff-input"
+                  />
+                  <button
+                    type="button"
+                    disabled={busy || !reworkDraft.trim()}
+                    onClick={submitRework}
+                    data-variant="primary"
+                    className="ui-handoff-btn"
+                  >
+                    {busy ? <Loader2 size={12} className="animate-spin"/> : <Send size={12}/>}
+                    <span>{L('发送返工', 'Send Rework')}</span>
                   </button>
-                )}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => { setReworkOpen(false); setReworkDraft(''); }}
+                    className="ui-handoff-btn"
+                  >
+                    {L('取消', 'Cancel')}
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="ui-handoff-drawer-foot">
+              <span className="inline-flex flex-wrap items-center gap-1.5">
                 {onOpenSidePane && (
                   <button type="button" onClick={onOpenSidePane} className="ui-handoff-link-btn">
                     <PanelRightOpen size={12}/>
-                    <span>{L('侧边分屏打开', 'Open in Side Pane')}</span>
+                    <span>{L('侧边分屏', 'Side Pane')}</span>
+                  </button>
+                )}
+                {onOpenNoteDrawer && (
+                  <button type="button" onClick={onOpenNoteDrawer} className="ui-handoff-link-btn">
+                    <StickyNote size={12}/>
+                    <span>{L('便签墙', 'Notes')}</span>
                   </button>
                 )}
               </span>
+
+              {hasManualOverride && !reworkOpen && (
+                <span className="ui-handoff-override-row" data-testid="handoff-manual-override">
+                  {state === 'review' && onApprove && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={onApprove}
+                      data-testid="handoff-approve-btn"
+                      className="ui-handoff-link-btn"
+                    >
+                      {busy ? <Loader2 size={12} className="animate-spin"/> : <Check size={12} strokeWidth={2.4}/>}
+                      <span>{L('手动验收', 'Manual Approve')}</span>
+                    </button>
+                  )}
+                  {state === 'review' && onRework && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => setReworkOpen(true)}
+                      data-testid="handoff-rework-btn"
+                      className="ui-handoff-link-btn"
+                    >
+                      <RotateCcw size={12}/>
+                      <span>{L('手动打回', 'Manual Rework')}</span>
+                    </button>
+                  )}
+                  {onCancel && (state === 'running' || state === 'rework' || state === 'waiting' || state === 'needs') && (
+                    <button
+                      type="button"
+                      disabled={busy}
+                      onClick={() => {
+                        if (confirmCancel) {
+                          setConfirmCancel(false);
+                          onCancel();
+                        } else {
+                          setConfirmCancel(true);
+                        }
+                      }}
+                      data-danger={confirmCancel ? 'true' : undefined}
+                      className="ui-handoff-link-btn"
+                    >
+                      <Ban size={12}/>
+                      <span>{confirmCancel ? L('再点确认取消', 'Confirm Cancel') : L('取消任务', 'Cancel')}</span>
+                    </button>
+                  )}
+                </span>
+              )}
             </div>
           </div>
         </Disclosure>
@@ -709,30 +668,27 @@ function HandoffDispatchCardStatic({
   const summary = liveSessionActionCopy({
     state,
     targetName: target.name,
+    sourceName: source.name,
     reworkNote: dispatch.reworkNote,
-    summary: dispatch.notes,
     locale
   });
-  const milestones: HandoffMilestone[] = dispatch.doneWhen.length > 0
-    ? [{ label: L(`${dispatch.doneWhen.length} 项验收标准`, `${dispatch.doneWhen.length} criteria`), tone: state === 'succeeded' ? 'done' : 'neutral' }]
-    : [];
   const anim: HandoffAnimKind | null = !replay && state === 'dispatching'
     ? (dispatch.action === 'rework' ? 'rework' : 'forward')
     : null;
   return (
     <HandoffRelayCard
-      id={dispatch.eventId}
+      id={dispatch.toolCallId ?? dispatch.taskId ?? dispatch.eventId}
       state={state}
       source={source}
       target={target}
       title={title}
       summary={summary}
+      fullSummary={dispatch.notes}
       anim={anim}
       reverse={state === 'review' || state === 'needs' || state === 'succeeded'}
       compactDone={state === 'succeeded'}
-      milestones={milestones}
       checks={dispatch.doneWhen}
-      rawDetail={dispatch.outputText}
+      rawDetail={sanitizeHumanSummary(dispatch.outputText) || undefined}
       startedAt={dispatch.startedAt}
       completedAt={dispatch.completedAt}
     />
@@ -842,8 +798,9 @@ function HandoffDispatchCardLive({
   });
 
   // 实时新派发只播一次发射光束与声呐签收；历史回放（replay=true）绝不重播。
+  const stableDispatchKey = dispatch.toolCallId ?? dispatch.taskId ?? dispatch.eventId;
   useEffect(() => {
-    const launchKey = `launch:${dispatch.eventId}`;
+    const launchKey = `launch:${stableDispatchKey}`;
     if (!shouldPlayHandoffLaunchAnimation({
       key: launchKey,
       replay,
@@ -859,7 +816,7 @@ function HandoffDispatchCardLive({
     return () => window.clearTimeout(launchDoneTimer);
     // 仅针对该次派发事件触发一次
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dispatch.eventId, replay]);
+  }, [stableDispatchKey, replay]);
 
   // 实时状态翻转（执行中 → 待验收 / 待拍板 / 失败 / 已验收）触发对应一次性光学回传。
   const prevStateRef = useRef<HandoffCardState>(state);
@@ -929,30 +886,13 @@ function HandoffDispatchCardLive({
   const summary = liveSessionActionCopy({
     state,
     targetName: target.name,
+    sourceName: source.name,
     targetSessionState: targetSession?.state,
     task,
     reworkNote: dispatch.reworkNote,
-    summary: task?.notes || dispatch.notes,
     locale
   });
-
-  const milestones: HandoffMilestone[] = [];
-  if (checks.length > 0) {
-    milestones.push({
-      label: state === 'succeeded'
-        ? L(`${checks.length}/${checks.length} 项达标`, `${checks.length}/${checks.length} met`)
-        : L(`${checks.length} 项验收标准`, `${checks.length} criteria`),
-      tone: state === 'succeeded' ? 'done' : state === 'failed' ? 'error' : 'neutral'
-    });
-  }
-  if (targetSession?.state === 'running_tool' && isHandoffCardLive(state)) {
-    milestones.push({ label: L('调用工具中', 'Running tool'), tone: 'active' });
-  } else if (targetSession?.state === 'thinking' && isHandoffCardLive(state)) {
-    milestones.push({ label: L('思考中', 'Thinking'), tone: 'active' });
-  }
-  if (state === 'rework' && round > 1) {
-    milestones.push({ label: L(`第 ${round} 轮返工`, `Round ${round}`), tone: 'rework' });
-  }
+  const drawerNotes = sanitizeHumanSummary(task?.notes || dispatch.notes) || undefined;
 
   const openNoteDrawer = task
     ? () => useCompanionStore.getState().openDrawer({
@@ -980,17 +920,17 @@ function HandoffDispatchCardLive({
 
   return (
     <HandoffRelayCard
-      id={task?.id ?? dispatch.eventId}
+      id={task?.id ?? stableDispatchKey}
       state={state}
       source={source}
       target={target}
       title={title}
       summary={summary}
+      fullSummary={drawerNotes}
       round={round}
       anim={anim}
       reverse={state === 'review' || state === 'needs' || state === 'succeeded'}
       compactDone={state === 'succeeded'}
-      milestones={milestones}
       checks={checks}
       rawDetail={sanitizeHumanSummary(dispatch.outputText) || undefined}
       task={task}
