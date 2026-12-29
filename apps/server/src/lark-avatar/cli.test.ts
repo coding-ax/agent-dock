@@ -553,4 +553,21 @@ describe('lark avatar send CLI', () => {
     });
     expect(reconnecting).toContain('实时长连接：重连中');
   });
+
+  it('formats per-command ack reaction status in wake command config summary', () => {
+    const summary = formatLarkAvatarConfigSummary({
+      state: 'connected',
+      config: {
+        region: 'feishu',
+        listening: true,
+        wakeCommands: [
+          { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: true, ackReactionEmoji: 'Typing' },
+          { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, emojiReactions: false, ackReactionEmoji: 'OnIt' }
+        ]
+      }
+    });
+    expect(summary).toContain('已读确认表情：按唤醒指令独立配置');
+    expect(summary).toContain('/ai(启用·确认Typing)');
+    expect(summary).toContain('@我(启用·确认关)');
+  });
 });

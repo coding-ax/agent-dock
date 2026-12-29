@@ -2079,6 +2079,22 @@ export class LarkAvatarService {
     const normalizedFlatTriggerPrefix = normalizeTriggerPrefix(
       input.triggerPrefix ?? current?.config.triggerPrefix
     );
+    const resolvedEmojiReactions = typeof input.emojiReactions === 'boolean'
+      ? input.emojiReactions
+      : current?.config.emojiReactions ?? true;
+    const resolvedAckReactionEmoji = (() => {
+      if (input.ackReactionEmoji === undefined) {
+        return normalizeAvatarAckReactionEmoji(current?.config.ackReactionEmoji);
+      }
+      if (typeof input.ackReactionEmoji !== 'string') {
+        throw new RuntimeError('INVALID_REACTION_EMOJI', '确认表情必须是飞书表情代码（如 OnIt / OK / THUMBSUP）或常见 emoji', 400);
+      }
+      const normalized = normalizeReactionEmoji(input.ackReactionEmoji);
+      if (normalized === undefined) {
+        throw new RuntimeError('INVALID_REACTION_EMOJI', '确认表情必须是飞书表情代码（如 OnIt / OK / THUMBSUP）或常见 emoji', 400);
+      }
+      return normalized || DEFAULT_LARK_ACK_REACTION_EMOJI;
+    })();
     const nextBaseDefaults: LarkAvatarWakeBaseDefaults = {
       contextMessages: normalizeContextMessages(input.contextMessages ?? current?.config.contextMessages),
       contextScope: normalizeContextScope(input.contextScope ?? current?.config.contextScope),
@@ -2105,11 +2121,22 @@ export class LarkAvatarService {
       agentId: normalizeOptionalText(input.agentId) || normalizeOptionalText(current?.config.agentId) || this.agentId,
       model: normalizeOptionalText(input.model ?? current?.config.model),
       reasoningEffort: normalizeOptionalText(input.reasoningEffort ?? current?.config.reasoningEffort),
-      workspace: normalizeOptionalText(input.workspace ?? current?.config.workspace)
+      workspace: normalizeOptionalText(input.workspace ?? current?.config.workspace),
+      emojiReactions: resolvedEmojiReactions,
+      ackReactionEmoji: resolvedAckReactionEmoji
     };
     const resolvedWakeCommands = (() => {
       if (input.wakeCommands !== undefined) {
-        return parseWakeCommandsForSave(input.wakeCommands);
+        const parsed = parseWakeCommandsForSave(input.wakeCommands);
+        const fallbackEmojiReactions = input.emojiReactions !== undefined ? resolvedEmojiReactions : true;
+        const fallbackAckReactionEmoji = input.ackReactionEmoji !== undefined
+          ? resolvedAckReactionEmoji
+          : DEFAULT_LARK_ACK_REACTION_EMOJI;
+        return parsed.map(cmd => ({
+          ...cmd,
+          emojiReactions: cmd.emojiReactions !== undefined ? cmd.emojiReactions : fallbackEmojiReactions,
+          ackReactionEmoji: cmd.ackReactionEmoji !== undefined ? cmd.ackReactionEmoji : fallbackAckReactionEmoji
+        }));
       }
       if (!current) {
         return defaultMaterializedWakeCommands(nextBaseDefaults, normalizedFlatTriggerPrefix, {
@@ -2127,19 +2154,18 @@ export class LarkAvatarService {
       resolvedWakeCommands,
       input.wakeCommands !== undefined ? '' : normalizedFlatTriggerPrefix
     );
-    const resolvedAckReactionEmoji = (() => {
-      if (input.ackReactionEmoji === undefined) {
-        return normalizeAvatarAckReactionEmoji(current?.config.ackReactionEmoji);
-      }
-      if (typeof input.ackReactionEmoji !== 'string') {
-        throw new RuntimeError('INVALID_REACTION_EMOJI', '确认表情必须是飞书表情代码（如 OnIt / OK / THUMBSUP）或常见 emoji', 400);
-      }
-      const normalized = normalizeReactionEmoji(input.ackReactionEmoji);
-      if (normalized === undefined) {
-        throw new RuntimeError('INVALID_REACTION_EMOJI', '确认表情必须是飞书表情代码（如 OnIt / OK / THUMBSUP）或常见 emoji', 400);
-      }
-      return normalized || DEFAULT_LARK_ACK_REACTION_EMOJI;
-    })();
+    const derivedCompatEmojiReactions = typeof input.emojiReactions === 'boolean'
+      ? resolvedEmojiReactions
+      : input.wakeCommands !== undefined && resolvedWakeCommands.length > 0
+        ? resolvedWakeCommands.some(cmd => cmd.enabled && cmd.emojiReactions !== false)
+        : resolvedEmojiReactions;
+    const derivedCompatAckReactionEmoji = input.ackReactionEmoji !== undefined
+      ? resolvedAckReactionEmoji
+      : input.wakeCommands !== undefined && resolvedWakeCommands.length > 0
+        ? normalizeAvatarAckReactionEmoji(
+            (resolvedWakeCommands.find(cmd => cmd.enabled && cmd.emojiReactions !== false) ?? resolvedWakeCommands[0])?.ackReactionEmoji
+          )
+        : resolvedAckReactionEmoji;
     const config: LarkAvatarConfig = {
       region: requestedRegion,
       triggerPrefix: resolvedTriggerPrefix,
@@ -2148,10 +2174,8 @@ export class LarkAvatarService {
       replyInTopic: nextBaseDefaults.replyInTopic,
       replyMode: nextBaseDefaults.replyMode,
       replyForwardMode: nextBaseDefaults.replyForwardMode,
-      emojiReactions: typeof input.emojiReactions === 'boolean'
-        ? input.emojiReactions
-        : current?.config.emojiReactions ?? true,
-      ackReactionEmoji: resolvedAckReactionEmoji,
+      emojiReactions: derivedCompatEmojiReactions,
+      ackReactionEmoji: derivedCompatAckReactionEmoji,
       messageRoute: nextBaseDefaults.messageRoute,
       reactionTriggerEnabled: typeof input.reactionTriggerEnabled === 'boolean'
         ? input.reactionTriggerEnabled
@@ -2517,14 +2541,14 @@ export class LarkAvatarService {
       agentId: this.agentId,
       model: '',
       reasoningEffort: '',
-      workspace: ''
+      workspace: '',
+      emojiReactions: true,
+      ackReactionEmoji: DEFAULT_LARK_ACK_REACTION_EMOJI
     };
     return {
       region,
       triggerPrefix: DEFAULT_WAKE_TRIGGER_PREFIX,
       ...baseDefaults,
-      emojiReactions: true,
-      ackReactionEmoji: DEFAULT_LARK_ACK_REACTION_EMOJI,
       reactionTriggerEnabled: false,
       reactionTriggerEmoji: '',
       reactionTriggerEmojis: [],
@@ -3073,13 +3097,15 @@ export class LarkAvatarService {
   }
 
   /**
-   * 在触发消息上贴 1 个固定官方确认表情（默认开启，固定 OnIt）。用户主动关闭开关时跳过，
-   * 失败只记日志与诊断，不影响 Agent 正常回复。
+   * 在触发消息上按命中唤醒规则自身的确认表情配置贴 1 个固定官方确认表情（默认开启，固定 OnIt）。
+   * 该命令关闭开关时跳过；失败只记日志与诊断，不影响 Agent 正常回复。
    */
-  private async reactToTrigger(message: LarkIncomingMessage): Promise<void> {
-    const state = this.store.getState();
-    if (!state?.config.emojiReactions || !this.client?.react || !message.messageId) return;
-    const emoji = normalizeAvatarAckReactionEmoji(state.config.ackReactionEmoji);
+  private async reactToTrigger(
+    message: LarkIncomingMessage,
+    ack: { enabled: boolean; emoji?: string }
+  ): Promise<void> {
+    if (!ack.enabled || !this.client?.react || !message.messageId) return;
+    const emoji = normalizeAvatarAckReactionEmoji(ack.emoji);
     const picked = [emoji];
     // 先登记回声令牌再发请求：飞书的 reaction 事件可能比 HTTP 响应先到，
     // 等 Promise 完成再登记会把自己的反馈表情当成真实用户反应，多跑一轮 Agent。
@@ -3458,10 +3484,36 @@ export class LarkAvatarService {
         this.activeTurnCount += 1;
         this.store.setInboxState(input.item.id, 'running');
 
-        // 真正进入执行阶段后再贴固定确认表情（默认 OnIt），避免排队等待时误导用户以为已在执行。
+        // 真正进入执行阶段后，严格按命中唤醒规则自身的表情确认配置贴固定确认表情，避免排队等待时误导用户。
         const currentState = this.store.getState();
-        if (currentState?.config.emojiReactions) {
-          void this.reactToTrigger(input.message);
+        const liveMatchedCommand = input.matchedWake?.command.id && currentState
+          ? this.readWakeCommands(currentState.config).find(cmd => cmd.id === input.matchedWake!.command.id)
+          : undefined;
+        const effectiveAck = liveMatchedCommand
+          ? {
+              enabled: liveMatchedCommand.emojiReactions !== undefined
+                ? liveMatchedCommand.emojiReactions
+                : (input.effectiveConfig?.emojiReactions ?? true),
+              emoji: normalizeAvatarAckReactionEmoji(
+                liveMatchedCommand.ackReactionEmoji ?? input.effectiveConfig?.ackReactionEmoji
+              )
+            }
+          : input.effectiveConfig && typeof input.effectiveConfig.emojiReactions === 'boolean'
+            ? {
+                enabled: input.effectiveConfig.emojiReactions,
+                emoji: normalizeAvatarAckReactionEmoji(input.effectiveConfig.ackReactionEmoji)
+              }
+            : currentState
+              ? (() => {
+                  const resolved = resolveEffectiveWakeConfig(currentState.config, input.matchedWake?.command, {
+                    agentId: this.agentId,
+                    workspace: this.workspace
+                  });
+                  return { enabled: resolved.emojiReactions, emoji: resolved.ackReactionEmoji };
+                })()
+              : undefined;
+        if (effectiveAck?.enabled) {
+          void this.reactToTrigger(input.message, effectiveAck);
         }
 
         let finalState: 'completed' | 'failed' = 'completed';

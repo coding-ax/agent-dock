@@ -73,9 +73,10 @@ describe('lark-avatar wake-commands normalization, validation, merge & matching 
     ]);
     expect(needsWakeCommandsMigration({ triggerPrefix: '/ai' })).toBe(true);
     expect(needsWakeCommandsMigration({ wakeCommandsVersion: 1, wakeCommands: cmds })).toBe(true);
-    expect(needsWakeCommandsMigration({ wakeCommandsVersion: 2, wakeCommands: cmds })).toBe(false);
-    expect(needsWakeCommandsMigration({ wakeCommandsVersion: 2, wakeCommands: [] })).toBe(false);
-    expect(needsWakeCommandsMigration({ wakeCommandsVersion: 2, wakeCommands: null })).toBe(true);
+    expect(needsWakeCommandsMigration({ wakeCommandsVersion: 2, wakeCommands: cmds })).toBe(true);
+    expect(needsWakeCommandsMigration({ wakeCommandsVersion: 3, wakeCommands: cmds })).toBe(false);
+    expect(needsWakeCommandsMigration({ wakeCommandsVersion: 3, wakeCommands: [] })).toBe(false);
+    expect(needsWakeCommandsMigration({ wakeCommandsVersion: 3, wakeCommands: null })).toBe(true);
 
     // v1 -> v2 materialization fills concrete values without leaking cross-agent model/effort
     const cfg = makeBaseConfig();
@@ -770,5 +771,82 @@ describe('lark-avatar wake-commands normalization, validation, merge & matching 
       command: { id: 'prefix-ai-fast' },
       prompt: '/go 帮我查下'
     });
+  });
+
+  it('migrates legacy global ack reaction into per-command concrete values, validates save input strictly, and resolves independently per command', () => {
+    // 1. v2 -> v3 backfill preserves deleted built-ins & empty list while materializing legacy global ack reaction
+    const legacyGlobalOff = makeBaseConfig({ emojiReactions: false, ackReactionEmoji: 'Typing' });
+    const migratedV2 = normalizeWakeCommandsForRead(
+      [
+        { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, agentId: 'claude' },
+        { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, emojiReactions: true, ackReactionEmoji: 'OK' }
+      ],
+      { fallbackTriggerPrefix: '/ai', schemaVersion: 2, materializeFrom: legacyGlobalOff }
+    );
+    expect(migratedV2).toEqual([
+      { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, agentId: 'claude', emojiReactions: false, ackReactionEmoji: 'Typing' },
+      { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, emojiReactions: true, ackReactionEmoji: 'OK' }
+    ]);
+    expect(normalizeWakeCommandsForRead([], { schemaVersion: 2, materializeFrom: legacyGlobalOff })).toEqual([]);
+
+    // 2. parseWakeCommandsForSave normalizes valid per-command ack reactions and rejects invalid payloads with 400
+    const parsed = parseWakeCommandsForSave([
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: true, ackReactionEmoji: 'onit' },
+      { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, emojiReactions: false, ackReactionEmoji: '' },
+      { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, emojiReactions: true, ackReactionEmoji: '👍' }
+    ]);
+    expect(parsed).toEqual([
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: true, ackReactionEmoji: 'OnIt' },
+      { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, emojiReactions: false, ackReactionEmoji: 'OnIt' },
+      { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, emojiReactions: true, ackReactionEmoji: 'THUMBSUP' }
+    ]);
+
+    expect(() => parseWakeCommandsForSave([
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: 'yes' }
+    ])).toThrow(/emojiReactions/);
+    expect(() => parseWakeCommandsForSave([
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, ackReactionEmoji: '两个表情' }
+    ])).toThrow(/确认表情/);
+    expect(() => parseWakeCommandsForSave([
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, ackReactionEmoji: 123 }
+    ])).toThrow(/确认表情/);
+
+    // 3. resolveEffectiveWakeConfig honors per-command settings over legacy global values
+    const globalOff = makeBaseConfig({ emojiReactions: false, ackReactionEmoji: 'OnIt' });
+    const effectiveOn = resolveEffectiveWakeConfig(globalOff, {
+      id: 'mention-self',
+      kind: 'mention',
+      token: '@self',
+      enabled: true,
+      emojiReactions: true,
+      ackReactionEmoji: 'Typing'
+    });
+    expect(effectiveOn).toMatchObject({ emojiReactions: true, ackReactionEmoji: 'Typing' });
+
+    const globalOn = makeBaseConfig({ emojiReactions: true, ackReactionEmoji: 'Typing' });
+    const effectiveOff = resolveEffectiveWakeConfig(globalOn, {
+      id: 'prefix-ask',
+      kind: 'prefix',
+      token: '/ask',
+      enabled: true,
+      emojiReactions: false,
+      ackReactionEmoji: 'OK'
+    });
+    expect(effectiveOff).toMatchObject({ emojiReactions: false, ackReactionEmoji: 'OK' });
+
+    // 4. propagateLegacyFlatPatchToWakeCommands only updates rules matching prior baseline
+    const prevBase = makeBaseConfig({ emojiReactions: true, ackReactionEmoji: 'OnIt' });
+    const nextBase = makeBaseConfig({ emojiReactions: false, ackReactionEmoji: 'Typing' });
+    const propagated = propagateLegacyFlatPatchToWakeCommands(
+      [
+        { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: true, ackReactionEmoji: 'OnIt' },
+        { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, emojiReactions: true, ackReactionEmoji: 'OK' }
+      ],
+      prevBase,
+      nextBase,
+      { emojiReactions: false, ackReactionEmoji: 'Typing' }
+    );
+    expect(propagated[0]).toMatchObject({ emojiReactions: false, ackReactionEmoji: 'Typing' });
+    expect(propagated[1]).toMatchObject({ emojiReactions: false, ackReactionEmoji: 'OK' });
   });
 });

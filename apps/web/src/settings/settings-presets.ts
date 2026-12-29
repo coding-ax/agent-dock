@@ -443,7 +443,10 @@ export function previewSettingsPreset(
       avatarCfg.contextScope === 'chat' ? L('整群共享', 'Whole chat') : L('锚点记忆', 'Anchor'),
       L('锚点记忆', 'Anchor')
     );
-    pushDiff(diffs, scope, L('已读确认表情回执', 'Arrival ack emoji receipt'), fmtBool(Boolean(avatarCfg.emojiReactions), locale), fmtBool(false, locale));
+    const avatarAckAnyOn = Array.isArray(avatarCfg.wakeCommands) && avatarCfg.wakeCommands.length > 0
+      ? avatarCfg.wakeCommands.some(cmd => cmd.emojiReactions !== false)
+      : Boolean(avatarCfg.emojiReactions);
+    pushDiff(diffs, scope, L('已读确认表情回执', 'Arrival ack emoji receipt'), fmtBool(avatarAckAnyOn, locale), fmtBool(false, locale));
     pushDiff(diffs, reactionScope, L('表情触发任务', 'Emoji trigger'), fmtBool(Boolean(avatarCfg.reactionTriggerEnabled), locale), fmtBool(true, locale));
     const currentTriggerEmojis = resolveLarkReactionTriggerEmojis(avatarCfg);
     pushDiff(diffs, reactionScope, L('触发目标表情', 'Trigger emoji'), currentTriggerEmojis.join(', ') || 'OK', 'OK');

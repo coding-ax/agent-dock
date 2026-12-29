@@ -33,6 +33,7 @@ import {
   getLarkAvatarWakeMatchModeOptions,
   getLarkAvatarWakeSessionScopeOptions,
   normalizeLarkAvatarReplyForwardMode,
+  normalizeWakeAckReactionEmoji,
   normalizeWakeCommandForEditor,
   resolveWakeCommandMatchMode,
   resolveWakeCommandSessionScope
@@ -71,6 +72,7 @@ export interface LarkAvatarWakeCommandEditorProps {
   accountName?: string;
   onAdoptMain(): void;
   tokenError?: string;
+  ackReactionEmojiError?: string;
   occupiedReactionEmojis?: Readonly<Record<string, string>>;
   reactionEmojiError?: string;
   promptTemplateError?: string;
@@ -89,6 +91,7 @@ export function LarkAvatarWakeCommandEditor({
   accountName,
   onAdoptMain,
   tokenError,
+  ackReactionEmojiError,
   occupiedReactionEmojis,
   reactionEmojiError,
   promptTemplateError,
@@ -165,6 +168,8 @@ export function LarkAvatarWakeCommandEditor({
   const activeContextMessages = normalized.contextMessages ?? DEFAULT_WAKE_CONTEXT_MESSAGES;
   const activeTimeoutSeconds = normalized.agentTimeoutSeconds ?? DEFAULT_WAKE_TIMEOUT_SECONDS;
   const activeMessageRoute = normalized.messageRoute ?? 'avatar';
+  const activeEmojiReactions = normalized.emojiReactions !== false;
+  const activeAckReactionEmoji = normalizeWakeAckReactionEmoji(normalized.ackReactionEmoji);
 
   const signatureMode: 'none' | 'custom' = (normalized.replySignature ?? '').trim() ? 'custom' : 'none';
 
@@ -397,6 +402,60 @@ export function LarkAvatarWakeCommandEditor({
             )}
           </div>
         )}
+
+        {/* 表情确认（已读回执，按本规则独立配置与生效） */}
+        <div
+          className={`mt-3.5 border-t border-zinc-100 pt-3.5 ${ackReactionEmojiError ? 'rounded-xl border border-red-300 p-2.5 ring-2 ring-red-500/15' : ''}`}
+          data-settings-field="emoji-reactions"
+          data-validation-field="emoji-reactions"
+          data-testid={`wake-command-ack-reaction-${command.id}`}
+        >
+          <div className="flex items-center justify-between gap-4">
+            <div className="min-w-0 flex-1">
+              <p className={fieldLabelClass}>
+                {L('表情确认（已读回执）', 'Ack Emoji (Read Receipt)')}
+              </p>
+              <p className="mt-0.5 text-[11px] leading-4 text-zinc-500">
+                {L(
+                  '命中此规则后，自动在原消息上贴 1 个固定确认表情。',
+                  'Posts 1 fixed confirmation emoji on the message when this rule triggers.'
+                )}
+              </p>
+            </div>
+            <Switch
+              size="small"
+              className="shrink-0"
+              data-testid={`wake-command-ack-reaction-switch-${command.id}`}
+              aria-label={L('命中此规则后贴确认表情', 'Add ack emoji when this rule triggers')}
+              checked={activeEmojiReactions}
+              onChange={emojiReactions => update({ emojiReactions })}
+            />
+          </div>
+          {activeEmojiReactions && (
+            <div
+              className="mt-2.5 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
+              data-testid={`wake-command-ack-reaction-emoji-field-${command.id}`}
+            >
+              <span className="text-[11.5px] font-medium text-zinc-600">
+                {L('确认表情', 'Ack Emoji')}
+              </span>
+              <div className="w-full shrink-0 sm:w-[290px]">
+                <ReactionEmojiPicker
+                  value={activeAckReactionEmoji}
+                  onChange={code => update({ ackReactionEmoji: normalizeWakeAckReactionEmoji(code) })}
+                  allowEmpty={false}
+                  searchable
+                  className=""
+                  testId={`wake-command-ack-reaction-emoji-picker-${command.id}`}
+                  ariaLabel={L('选择此规则的确认表情', 'Select ack emoji for this rule')}
+                />
+              </div>
+            </div>
+          )}
+          {ackReactionEmojiError && (
+            <InlineFieldError message={ackReactionEmojiError} testId="wake-command-ack-reaction-error" />
+          )}
+        </div>
 
         {/* 专属触发表情（可选，跨规则互斥）与提示词模板（可选） */}
         <div className="mt-3.5 space-y-3 border-t border-zinc-100 pt-3.5">

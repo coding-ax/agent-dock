@@ -652,7 +652,7 @@ describe('Lark avatar store', () => {
       contextMessages: 16,
       replyMode: 'quote',
       replySignature: '—— 老版分身',
-      wakeCommandsVersion: 2,
+      wakeCommandsVersion: 3,
       wakeCommands: [
         {
           id: 'prefix-ai',
@@ -664,7 +664,9 @@ describe('Lark avatar store', () => {
           reasoningEffort: 'high',
           contextMessages: 16,
           replyMode: 'quote',
-          replySignature: '—— 老版分身'
+          replySignature: '—— 老版分身',
+          emojiReactions: false,
+          ackReactionEmoji: 'OnIt'
         },
         {
           id: 'mention-self',
@@ -676,20 +678,24 @@ describe('Lark avatar store', () => {
           reasoningEffort: 'high',
           contextMessages: 16,
           replyMode: 'quote',
-          replySignature: '—— 老版分身'
+          replySignature: '—— 老版分身',
+          emojiReactions: false,
+          ackReactionEmoji: 'OnIt'
         }
       ]
     });
     // Second migration call is a strict no-op (idempotent)
     expect(migratedStore.migrateWakeCommandsIfNeeded()).toEqual({ migrated: false });
 
-    // 3. Simulate a v0.4.44/v0.4.45 v1 row (empty overrides on /ai + different agent on @self) -> materializes cleanly to v2
+    // 3. Simulate a v0.4.44/v0.4.45 v1 row (empty overrides on /ai + different agent on @self) -> materializes cleanly to v3
     const v1Config = {
       ...migratedState!.config,
       agentId: 'codex',
       model: 'gpt-5.4',
       reasoningEffort: 'high',
       replySignature: '—— v1全局',
+      emojiReactions: true,
+      ackReactionEmoji: 'Typing',
       wakeCommandsVersion: 1,
       wakeCommands: [
         { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true },
@@ -701,9 +707,9 @@ describe('Lark avatar store', () => {
       .run(JSON.stringify(v1Config));
     migratedStore.close();
 
-    const upgradedV2 = new LarkAvatarStore(file);
-    const upgradedState = upgradedV2.getState();
-    expect(upgradedState?.config.wakeCommandsVersion).toBe(2);
+    const upgradedV3 = new LarkAvatarStore(file);
+    const upgradedState = upgradedV3.getState();
+    expect(upgradedState?.config.wakeCommandsVersion).toBe(3);
     expect(upgradedState?.config.wakeCommands).toMatchObject([
       {
         id: 'prefix-ai',
@@ -711,7 +717,9 @@ describe('Lark avatar store', () => {
         agentId: 'codex',
         model: 'gpt-5.4',
         reasoningEffort: 'high',
-        replySignature: '—— v1全局'
+        replySignature: '—— v1全局',
+        emojiReactions: true,
+        ackReactionEmoji: 'Typing'
       },
       {
         id: 'mention-self',
@@ -720,36 +728,58 @@ describe('Lark avatar store', () => {
         model: '',
         reasoningEffort: '',
         contextMessages: 3,
-        replySignature: '—— v1全局'
+        replySignature: '—— v1全局',
+        emojiReactions: true,
+        ackReactionEmoji: 'Typing'
       }
     ]);
-    expect(upgradedV2.migrateWakeCommandsIfNeeded()).toEqual({ migrated: false });
+    expect(upgradedV3.migrateWakeCommandsIfNeeded()).toEqual({ migrated: false });
 
     // 4. Deleting built-in /ai & @self (keeping only custom /ask, or even []) persists across restarts without resurrection
-    upgradedV2.saveState({
+    upgradedV3.saveState({
       ...upgradedState!,
       config: {
         ...upgradedState!.config,
-        wakeCommandsVersion: 2,
+        wakeCommandsVersion: 3,
         wakeCommands: [
-          { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, agentId: 'claude', model: 'claude-haiku-4-5', contextMessages: 3 }
+          {
+            id: 'prefix-ask',
+            kind: 'prefix',
+            token: '/ask',
+            enabled: true,
+            agentId: 'claude',
+            model: 'claude-haiku-4-5',
+            contextMessages: 3,
+            emojiReactions: false,
+            ackReactionEmoji: 'OK'
+          }
         ]
       }
     });
-    upgradedV2.close();
+    upgradedV3.close();
 
     const reopenedCustom = new LarkAvatarStore(file);
     try {
       expect(reopenedCustom.migrateWakeCommandsIfNeeded()).toEqual({ migrated: false });
       expect(reopenedCustom.getState()?.config.wakeCommands).toEqual([
-        { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, agentId: 'claude', model: 'claude-haiku-4-5', contextMessages: 3 }
+        {
+          id: 'prefix-ask',
+          kind: 'prefix',
+          token: '/ask',
+          enabled: true,
+          agentId: 'claude',
+          model: 'claude-haiku-4-5',
+          contextMessages: 3,
+          emojiReactions: false,
+          ackReactionEmoji: 'OK'
+        }
       ]);
 
       // Even clearing all rules ([]) persists across restart
       const current = reopenedCustom.getState()!;
       reopenedCustom.saveState({
         ...current,
-        config: { ...current.config, wakeCommandsVersion: 2, wakeCommands: [] }
+        config: { ...current.config, wakeCommandsVersion: 3, wakeCommands: [] }
       });
     } finally {
       reopenedCustom.close();
@@ -758,6 +788,103 @@ describe('Lark avatar store', () => {
     const reopenedEmpty = new LarkAvatarStore(file);
     try {
       expect(reopenedEmpty.migrateWakeCommandsIfNeeded()).toEqual({ migrated: false });
+      expect(reopenedEmpty.getState()?.config.wakeCommands).toEqual([]);
+      expect(reopenedEmpty.getState()?.config.triggerPrefix).toBe('');
+    } finally {
+      reopenedEmpty.close();
+    }
+  });
+
+  it('migrates legacy v2 rows (global ack reaction only) to per-command concrete ack values without resurrecting deleted built-ins', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'avatar-v2-ack-migration-'));
+    tempDirs.push(dir);
+    const file = join(dir, 'avatar.db');
+
+    const store = new LarkAvatarStore(file);
+    store.saveState(sampleState({ emojiReactions: true, ackReactionEmoji: 'Typing' }));
+    store.close();
+
+    // 模拟 v0.4.58 的 v2 数据库记录：已删除内置 /ai，仅保留 /ask 与 @self，命令上无 emojiReactions/ackReactionEmoji
+    const raw = openDatabase(file);
+    const row = raw.prepare('SELECT config FROM avatar_state WHERE id = ?').get('avatar_1') as { config: string };
+    const parsed = JSON.parse(row.config) as Record<string, unknown>;
+    parsed.wakeCommandsVersion = 2;
+    parsed.emojiReactions = false;
+    parsed.ackReactionEmoji = 'Typing';
+    parsed.wakeCommands = [
+      { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, agentId: 'claude', contextMessages: 4 },
+      { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, agentId: 'codex', contextMessages: 8 }
+    ];
+    raw.prepare('UPDATE avatar_state SET config = ? WHERE id = ?').run(JSON.stringify(parsed), 'avatar_1');
+    raw.close();
+
+    const migrated = new LarkAvatarStore(file);
+    try {
+      expect(migrated.getState()?.config.wakeCommandsVersion).toBe(3);
+      expect(migrated.getState()?.config.wakeCommands).toEqual([
+        {
+          id: 'prefix-ask',
+          kind: 'prefix',
+          token: '/ask',
+          enabled: true,
+          agentId: 'claude',
+          contextMessages: 4,
+          emojiReactions: false,
+          ackReactionEmoji: 'Typing'
+        },
+        {
+          id: 'mention-self',
+          kind: 'mention',
+          token: '@self',
+          enabled: true,
+          agentId: 'codex',
+          contextMessages: 8,
+          emojiReactions: false,
+          ackReactionEmoji: 'Typing'
+        }
+      ]);
+      expect(migrated.migrateWakeCommandsIfNeeded()).toEqual({ migrated: false });
+
+      // 独立修改不同命令的确认表情并落库重启验证互不干扰
+      const cur = migrated.getState()!;
+      migrated.saveState({
+        ...cur,
+        config: {
+          ...cur.config,
+          wakeCommandsVersion: 3,
+          wakeCommands: [
+            { ...cur.config.wakeCommands![0]!, emojiReactions: true, ackReactionEmoji: 'OK' },
+            { ...cur.config.wakeCommands![1]!, emojiReactions: false, ackReactionEmoji: 'OnIt' }
+          ]
+        }
+      });
+    } finally {
+      migrated.close();
+    }
+
+    const reopened = new LarkAvatarStore(file);
+    try {
+      expect(reopened.getState()?.config.wakeCommands).toMatchObject([
+        { id: 'prefix-ask', emojiReactions: true, ackReactionEmoji: 'OK' },
+        { id: 'mention-self', emojiReactions: false, ackReactionEmoji: 'OnIt' }
+      ]);
+    } finally {
+      reopened.close();
+    }
+
+    // 额外校验：v2 空规则列表 [] 升级到 v3 后保持 [] 且不恢复 triggerPrefix
+    const rawEmpty = openDatabase(file);
+    const emptyRow = rawEmpty.prepare('SELECT config FROM avatar_state WHERE id = ?').get('avatar_1') as { config: string };
+    const parsedEmpty = JSON.parse(emptyRow.config) as Record<string, unknown>;
+    parsedEmpty.wakeCommandsVersion = 2;
+    parsedEmpty.triggerPrefix = '';
+    parsedEmpty.wakeCommands = [];
+    rawEmpty.prepare('UPDATE avatar_state SET config = ? WHERE id = ?').run(JSON.stringify(parsedEmpty), 'avatar_1');
+    rawEmpty.close();
+
+    const reopenedEmpty = new LarkAvatarStore(file);
+    try {
+      expect(reopenedEmpty.getState()?.config.wakeCommandsVersion).toBe(3);
       expect(reopenedEmpty.getState()?.config.wakeCommands).toEqual([]);
       expect(reopenedEmpty.getState()?.config.triggerPrefix).toBe('');
     } finally {

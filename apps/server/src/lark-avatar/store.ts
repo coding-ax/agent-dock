@@ -158,7 +158,10 @@ const baseWakeDefaultsFromParsed = (parsed: Partial<LarkAvatarState['config']>):
   agentId: typeof parsed.agentId === 'string' && parsed.agentId.trim() ? parsed.agentId.trim() : 'codex',
   model: typeof parsed.model === 'string' ? parsed.model.trim() : '',
   reasoningEffort: typeof parsed.reasoningEffort === 'string' ? parsed.reasoningEffort.trim() : '',
-  workspace: typeof parsed.workspace === 'string' ? parsed.workspace.trim() : ''
+  workspace: typeof parsed.workspace === 'string' ? parsed.workspace.trim() : '',
+  emojiReactions: parsed.emojiReactions !== false,
+  ackReactionEmoji: (typeof parsed.ackReactionEmoji === 'string' && normalizeLarkReactionEmoji(parsed.ackReactionEmoji))
+    || DEFAULT_LARK_ACK_REACTION_EMOJI
 });
 
 const stateFromRow = (row: StateRow): LarkAvatarState => {
@@ -189,7 +192,7 @@ const stateFromRow = (row: StateRow): LarkAvatarState => {
   });
   const triggerPrefix = extractPrimaryTriggerPrefix(
     wakeCommands,
-    storedVersion < WAKE_COMMANDS_SCHEMA_VERSION ? fallbackTriggerPrefix : ''
+    storedVersion < 2 ? fallbackTriggerPrefix : ''
   );
   return {
     id: String(row.id),
@@ -201,9 +204,8 @@ const stateFromRow = (row: StateRow): LarkAvatarState => {
       replyInTopic: baseDefaults.replyInTopic,
       replyMode: baseDefaults.replyMode,
       replyForwardMode: baseDefaults.replyForwardMode,
-      emojiReactions: parsed.emojiReactions !== false,
-      ackReactionEmoji: (typeof parsed.ackReactionEmoji === 'string' && normalizeLarkReactionEmoji(parsed.ackReactionEmoji))
-        || DEFAULT_LARK_ACK_REACTION_EMOJI,
+      emojiReactions: baseDefaults.emojiReactions,
+      ackReactionEmoji: baseDefaults.ackReactionEmoji,
       messageRoute: baseDefaults.messageRoute,
       reactionTriggerEnabled: parsed.reactionTriggerEnabled === true,
       reactionTriggerEmoji: reactionTriggerEmojis[0] ?? '',

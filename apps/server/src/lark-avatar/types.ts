@@ -52,9 +52,10 @@ export const BUILTIN_WAKE_COMMAND_MENTION_SELF_ID = 'mention-self';
 /**
  * 唤醒规则 schema 版本：
  * - v1（#167）：生成内置 /ai + @self，覆盖字段留空依赖全局扁平字段继承；
- * - v2（#171）：去继承层，每条唤醒规则自洽存储具体生效配置，且允许自由增删内置项及清空列表。
+ * - v2（#171）：去继承层，每条唤醒规则自洽存储具体生效配置，且允许自由增删内置项及清空列表；
+ * - v3：将收到消息确认表情（emojiReactions / ackReactionEmoji）拆入每条唤醒规则独立存储与生效。
  */
-export const WAKE_COMMANDS_SCHEMA_VERSION = 2;
+export const WAKE_COMMANDS_SCHEMA_VERSION = 3;
 
 /**
  * 飞书分身唤醒规则配置（Issue #167 / #171）。
@@ -94,6 +95,10 @@ export interface LarkAvatarWakeCommand {
   replyInTopic?: boolean;
   replyForwardMode?: LarkAvatarReplyForwardMode;
   replySignature?: string;
+  /** 触发后在原消息上贴 1 个固定飞书确认表情作为已读回执（默认开启）。 */
+  emojiReactions?: boolean;
+  /** 收到消息确认表情代码（飞书 emoji_type，默认固定为 OnIt）。 */
+  ackReactionEmoji?: string;
 }
 
 export interface LarkAvatarWakeCommandMatch {
@@ -127,6 +132,8 @@ export interface EffectiveLarkAvatarWakeConfig {
   replyInTopic: boolean;
   replyForwardMode: LarkAvatarReplyForwardMode;
   replySignature: string;
+  emojiReactions: boolean;
+  ackReactionEmoji: string;
 }
 
 export const loginStates = ['idle', 'starting', 'waiting', 'scanned', 'success', 'failed', 'expired'] as const;
