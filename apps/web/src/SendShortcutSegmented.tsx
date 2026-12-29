@@ -4,7 +4,7 @@ import {
   type ComposerSendShortcut
 } from './composer-prefs';
 import { useT } from './i18n';
-import { isMac } from './useShortcuts';
+import { modKeyLabel } from './useShortcuts';
 
 const OPTIONS: readonly ComposerSendShortcut[] = ['enter', 'mod-enter', 'button-only'] as const;
 
@@ -24,7 +24,7 @@ export function SendShortcutSegmented() {
   const t = useT();
   const index = Math.max(0, OPTIONS.indexOf(shortcut));
   const thumb = THUMB_METRICS[index] ?? THUMB_METRICS[0];
-  const modKey = isMac() ? '⌘' : 'Ctrl';
+  const modKey = modKeyLabel();
 
   const labels: Record<ComposerSendShortcut, string> = {
     enter: t('settings.general.input.sendShortcut.enter'),

@@ -5,6 +5,7 @@ import { searchSessions, sessionLabel } from './session-groups';
 import { useModalFocusTrap } from './useModalFocusTrap';
 import { DeferredMount, DeferredSkeleton } from './DeferredMount';
 import { AgentIcon } from './AgentIcon';
+import { ShortcutKeys } from './ShortcutKeys';
 import { useBi } from './i18n';
 
 /**
@@ -56,7 +57,11 @@ export function SessionSearchDialog({ agents, sessions, onClose, onOpen }: {
         })}
       </div>
       </DeferredMount>
-      <div className="hidden items-center border-t border-zinc-100 bg-zinc-50/70 px-4 py-2 text-[12px] text-zinc-400 md:flex">{L("↑↓ 选择 · Enter 打开 · Esc 关闭", "↑↓ Select · Enter Open · Esc Close")}</div>
+      <div className="hidden items-center gap-4 border-t border-zinc-100 bg-zinc-50/70 px-4 py-2 text-[12px] text-zinc-400 md:flex">
+        <span className="inline-flex items-center gap-1.5"><ShortcutKeys keys={['↑', '↓']} size="sm"/><span>{L('选择', 'Select')}</span></span>
+        <span className="inline-flex items-center gap-1.5"><ShortcutKeys shortcut={{ key: 'enter' }} size="sm"/><span>{L('打开', 'Open')}</span></span>
+        <span className="inline-flex items-center gap-1.5"><ShortcutKeys keys={['Esc']} size="sm"/><span>{L('关闭', 'Close')}</span></span>
+      </div>
     </div>
   </div>;
 }

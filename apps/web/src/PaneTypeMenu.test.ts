@@ -114,8 +114,10 @@ describe('PaneTypeMenu singleton status & Web shortcut visibility (#157)', () =>
     expect(closedHtml).toContain('data-testid="pane-type-option-terminal"');
     expect(closedHtml).toContain('data-pane-option-status="closed"');
     expect(closedHtml).not.toContain('data-testid="pane-option-badge-terminal"');
-    expect(closedHtml).not.toContain('⌘T');
-    expect(closedHtml).toContain('⌘P');
+    expect(closedHtml).not.toContain('<kbd class="ui-kbd">T</kbd>');
+    expect(closedHtml).toContain('data-testid="pane-option-shortcut-files"');
+    expect(closedHtml).toContain('<kbd class="ui-kbd">⌘</kbd>');
+    expect(closedHtml).toContain('<kbd class="ui-kbd">P</kbd>');
 
     const activeHtml = renderToStaticMarkup(
       createElement(
@@ -167,7 +169,8 @@ describe('PaneTypeMenu singleton status & Web shortcut visibility (#157)', () =>
     expect(enHtml).toContain('Open');
     expect(enHtml).toContain('Click to focus open terminal');
     expect(enHtml).toContain('Switch to open tab');
-    expect(enHtml).toContain('⌘T');
+    expect(enHtml).toContain('data-testid="pane-option-shortcut-terminal"');
+    expect(enHtml).toContain('<kbd class="ui-kbd">T</kbd>');
     expect(CJK_RE.test(enHtml)).toBe(false);
 
     for (const kind of ['terminal', 'files', 'raw'] as const) {

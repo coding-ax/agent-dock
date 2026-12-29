@@ -10,7 +10,8 @@ import {
 import { useBi, useLocale } from '../i18n';
 import { HoverTooltip } from '../HoverTooltip';
 import { Spinner } from '../Loaders';
-import { isMac } from '../useShortcuts';
+import { shortcutLabel } from '../useShortcuts';
+import { ShortcutKeys } from '../ShortcutKeys';
 import { useIsTouchOrMobile } from '../mobile-ui';
 import { createCompositionGuard, type CompositionGuard } from '../composer-keyboard';
 import {
@@ -68,7 +69,7 @@ export function DecisionInboxCapsule({
   onSend(): void;
 }) {
   const L = useBi();
-  const shortcut = isMac() ? '⌘⇧D' : 'Ctrl+Shift+D';
+  const shortcut = shortcutLabel('d', true);
   if (!activeCount && !readyCount && !sending) return null;
   const showSend = readyCount > 0 || sending;
   const sendLabel = sending
@@ -191,7 +192,6 @@ export function DecisionInboxPanel({
   const visibleReady = visible.filter(card => isDraftComplete(card, drafts[cardKey(card)])).length;
   const sending = inbox.batch.isPending || Boolean(batchProgress);
   const ackingReviews = Boolean(inbox.ackReviews?.isPending);
-  const mod = isMac() ? '⌘' : 'Ctrl';
   const nowMs = Date.now();
   const submitStateOf = (key: string): 'submitting' | 'collapsing' | undefined => {
     if (batchProgress?.collapsingKeys.has(key)) return 'collapsing';
@@ -581,11 +581,11 @@ export function DecisionInboxPanel({
               </button>
             </div>
             {mode !== 'sheet' && (
-              <div className="mt-6 flex flex-wrap justify-center gap-x-3.5 gap-y-1 text-[11.5px] text-zinc-400">
-                <span>{mod}⇧D {L('开关', 'toggle')}</span>
-                <span>1–9 {L('快捷作答', 'quick pick')}</span>
-                <span>{mod}↵ {L('聚合作答', 'send batch')}</span>
-                <span>Esc {L('关闭', 'close')}</span>
+              <div className="mt-6 flex flex-wrap items-center justify-center gap-x-4 gap-y-2 text-[11.5px] text-zinc-400">
+                <span className="inline-flex items-center gap-1.5"><ShortcutKeys shortcut={{ mod: true, shift: true, key: 'd' }} size="sm"/><span>{L('开关', 'toggle')}</span></span>
+                <span className="inline-flex items-center gap-1.5"><ShortcutKeys keys={['1–9']} size="sm"/><span>{L('快捷作答', 'quick pick')}</span></span>
+                <span className="inline-flex items-center gap-1.5"><ShortcutKeys shortcut={{ mod: true, key: 'enter' }} size="sm"/><span>{L('聚合作答', 'send batch')}</span></span>
+                <span className="inline-flex items-center gap-1.5"><ShortcutKeys keys={['Esc']} size="sm"/><span>{L('关闭', 'close')}</span></span>
               </div>
             )}
             {(inbox.snapshot?.invalidated.length ?? 0) > 0 && (
@@ -674,11 +674,11 @@ export function DecisionInboxPanel({
           </>
         )}
         {active.length > 0 && mode !== 'sheet' && (
-          <div className="flex flex-wrap gap-3.5 px-5 py-3 text-[11.5px] text-zinc-400">
-            <span>↑↓ {L('切换', 'move')}</span>
-            <span>1–9 {L('作答', 'answer')}</span>
-            <span>{mod}↵ {L('发送', 'send')}</span>
-            <span>Esc {L('关闭', 'close')}</span>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-2 px-5 py-3 text-[11.5px] text-zinc-400">
+            <span className="inline-flex items-center gap-1.5"><ShortcutKeys keys={['↑', '↓']} size="sm"/><span>{L('切换', 'move')}</span></span>
+            <span className="inline-flex items-center gap-1.5"><ShortcutKeys keys={['1–9']} size="sm"/><span>{L('作答', 'answer')}</span></span>
+            <span className="inline-flex items-center gap-1.5"><ShortcutKeys shortcut={{ mod: true, key: 'enter' }} size="sm"/><span>{L('发送', 'send')}</span></span>
+            <span className="inline-flex items-center gap-1.5"><ShortcutKeys keys={['Esc']} size="sm"/><span>{L('关闭', 'close')}</span></span>
           </div>
         )}
       </div>
@@ -738,7 +738,7 @@ export function DecisionInboxPanel({
                     ? L(`发送 ${ready.length} 项`, `Send ${ready.length}`)
                     : L('发送', 'Send')}
               </span>
-              {!sending && mode !== 'sheet' && <kbd className="font-sans text-[11px] opacity-55">{mod}↵</kbd>}
+              {!sending && mode !== 'sheet' && <ShortcutKeys shortcut={{ mod: true, key: 'enter' }} tone="on-accent" size="sm" className="ml-1"/>}
             </button>
           </div>
         </footer>
@@ -1084,7 +1084,14 @@ function CardBody({ card, draft, keyQid, focused, isMobilePanel, sending, disabl
                   }`}
                 >
                   {decision === 'confirm' ? confirmLabel : spec.cancelLabel}
-                  {focused && !disabled && <kbd className="ml-1.5 font-sans text-[11px] opacity-50 max-sm:hidden">{index + 1}</kbd>}
+                  {focused && !disabled && (
+                    <ShortcutKeys
+                      keys={[String(index + 1)]}
+                      tone={draft.decision === decision && decision === 'confirm' ? 'on-accent' : 'default'}
+                      size="sm"
+                      className="ml-1.5 max-sm:hidden"
+                    />
+                  )}
                 </button>
               );
             })}
@@ -1279,7 +1286,7 @@ function OptionRow({ selected, disabled = false, multi = false, label, descripti
         {recommended && <span className="ml-2 text-[11.5px] text-zinc-400">{L('推荐', 'Recommended')}</span>}
         {description && <span className="mt-px block text-[12.5px] leading-[1.5] text-zinc-500">{description}</span>}
       </span>
-      {hint && <kbd className="mt-0.5 grid h-[18px] w-[18px] shrink-0 place-items-center rounded-[5px] border border-zinc-200 font-sans text-[11px] text-zinc-400 max-sm:hidden">{hint}</kbd>}
+      {hint && <ShortcutKeys keys={[hint]} size="sm" className="mt-0.5 max-sm:hidden"/>}
     </button>
   );
 }

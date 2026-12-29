@@ -22,7 +22,7 @@ import { PluginIcon } from './output-plugins/PluginIcon';
 import { composerKeyAction, createCompositionGuard } from './composer-keyboard';
 import { getSuperagentModeOptions, getSuperagentShortStatus, getSuperagentTooltip, SuperagentPlaceholder } from './composer-superagent';
 import { useComposerEditorMode, useComposerSendShortcut, type ComposerEditorMode } from './composer-prefs';
-import { isMac } from './useShortcuts';
+import { isMac, modKeyLabel } from './useShortcuts';
 import { composerSubmitValue, filterAgentModels, filterWorkspaceOptions, isExplicitWorkspacePath, isUploadAbortError, referenceFromUpload, replaceSlashQuery, resolveTopLeftPopoverPlacement, resolveWorkspaceEnterTarget, shouldDismissComposerPanel, slashQuery, uploadSessionFile, workspaceLabel as displayWorkspaceLabel, type ComposerPopoverPlacement, type ComposerReference, type ContextStats, type ModelReadiness, type PendingUpload } from './composer-utils';
 import { useApproxTokens } from './token-count';
 import { isPdfFilePath } from './paper-reading/paper-utils';
@@ -733,7 +733,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   const [compositionGuard] = useState(createCompositionGuard);
   const sendShortcut = useComposerSendShortcut();
   const mac = isMac();
-  const modKeyLabel = mac ? '⌘' : 'Ctrl';
+  const modKeyLabelText = modKeyLabel(mac ? 'mac' : 'windows');
   const globalEditorMode = useComposerEditorMode();
   const [editorModeOverride, setEditorModeOverride] = useState<ComposerEditorMode | undefined>(undefined);
   useEffect(() => { setEditorModeOverride(undefined); }, [globalEditorMode]);
@@ -991,7 +991,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
   const sendLabel = sendBlockedReason ?? sendLabelOverride ?? (draft ? L("创建会话并发送", "Create & Send") : L("发送消息", "Send Message"));
   const sendTooltip = sendBlockedReason
     ?? (sendShortcut === 'mod-enter'
-      ? L(`${sendLabel}（${modKeyLabel}+Enter 发送，Enter 换行）`, `${sendLabel} (${modKeyLabel}+Enter to send, Enter for newline)`)
+      ? L(`${sendLabel}（${modKeyLabelText}+Enter 发送，Enter 换行）`, `${sendLabel} (${modKeyLabelText}+Enter to send, Enter for newline)`)
       : sendShortcut === 'button-only'
         ? L(`${sendLabel}（仅点击发送，已禁用快捷键发送）`, `${sendLabel} (Click to send, keyboard shortcut disabled)`)
         : L(`${sendLabel}（Enter 发送，Shift+Enter 换行）`, `${sendLabel} (Enter to send, Shift+Enter for newline)`));
@@ -3204,7 +3204,7 @@ export function Composer({ sessionId, sshHost, state, value, references, quotedT
       })}</div>}
       {renderUploadingRows(false)}
       <div className={draftSubmitting ? 'pointer-events-none opacity-75 transition-opacity duration-150' : undefined}>
-        <ComposerEditor ref={node => { editor.current = node; if (externalEditorRef) externalEditorRef.current = node; }} mode={editorMode} hasTopBar={showComposerHeader} enterInsertsNewline={sendShortcut !== 'enter'} value={value} ariaLabel={L("消息", "Message")} placeholder={paperQuote ? (sendShortcut === 'mod-enter' ? L(`输入你的问题，或直接按 ${modKeyLabel}+Enter 翻译并解释这段内容…`, `Ask a question, or press ${modKeyLabel}+Enter to translate & explain…`) : sendShortcut === 'button-only' ? L("输入你的问题，或直接点击发送按钮翻译并解释这段内容…", "Ask a question, or click Send to translate & explain…") : L("输入你的问题，或直接按 Enter 翻译并解释这段内容…", "Ask a question, or press Enter to translate & explain…")) : (placeholder ?? (superagentActive ? <SuperagentPlaceholder mode={effectiveOrchestratorMode} draft={Boolean(draft)}/> : L('给 Agent 发消息，输入 / 使用命令', 'Message Agent, type / for commands')))} onChange={next => { onChange(next); if (panel !== 'models' && panel !== 'reasoning' && panel !== 'agent' && panel !== 'engine' && panel !== 'superagent' && panel !== 'systemPrompt' && panel !== 'plugins' && panel !== 'tools') setPanel(undefined); }} onCaretChange={setBeforeCaret} onContentChange={setEditorHasContent} onKeydown={keyboard} compositionGuard={compositionGuard} onCompositionEnd={() => applyPendingEditorModeSwitch(true)} onFiles={files => { for (const file of files) void uploadFile(file); }}/>
+        <ComposerEditor ref={node => { editor.current = node; if (externalEditorRef) externalEditorRef.current = node; }} mode={editorMode} hasTopBar={showComposerHeader} enterInsertsNewline={sendShortcut !== 'enter'} value={value} ariaLabel={L("消息", "Message")} placeholder={paperQuote ? (sendShortcut === 'mod-enter' ? L(`输入你的问题，或直接按 ${modKeyLabelText}+Enter 翻译并解释这段内容…`, `Ask a question, or press ${modKeyLabelText}+Enter to translate & explain…`) : sendShortcut === 'button-only' ? L("输入你的问题，或直接点击发送按钮翻译并解释这段内容…", "Ask a question, or click Send to translate & explain…") : L("输入你的问题，或直接按 Enter 翻译并解释这段内容…", "Ask a question, or press Enter to translate & explain…")) : (placeholder ?? (superagentActive ? <SuperagentPlaceholder mode={effectiveOrchestratorMode} draft={Boolean(draft)}/> : L('给 Agent 发消息，输入 / 使用命令', 'Message Agent, type / for commands')))} onChange={next => { onChange(next); if (panel !== 'models' && panel !== 'reasoning' && panel !== 'agent' && panel !== 'engine' && panel !== 'superagent' && panel !== 'systemPrompt' && panel !== 'plugins' && panel !== 'tools') setPanel(undefined); }} onCaretChange={setBeforeCaret} onContentChange={setEditorHasContent} onKeydown={keyboard} compositionGuard={compositionGuard} onCompositionEnd={() => applyPendingEditorModeSwitch(true)} onFiles={files => { for (const file of files) void uploadFile(file); }}/>
       </div>
       {aiUndo?.canUndo && <div className="mx-1.5 mb-1 flex items-center justify-end">
         <AiUndoCapsule undoDepth={aiUndo.undoDepth} lastLabel={aiUndo.lastLabel} undoing={aiUndo.undoing} onUndo={aiUndo.undo} onDismiss={aiUndo.clearUndo}/>

@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { BookOpen, Folder, ScrollText, Terminal as TerminalIcon } from 'lucide-react';
 import { KittenGlyph } from './KittenGlyph';
 import { useDismissOnOutsidePointer } from './useDismissOnOutsidePointer';
+import { ShortcutKeys } from './ShortcutKeys';
 import type { Shortcut } from './useShortcuts';
 import type { PaneTab, PaneTabKind } from './store';
 import type { Locale } from '@agent-dock/agent-dock-shared';
@@ -229,12 +230,11 @@ export function PaneTypeMenu({
               )}
             </span>
             {option.shortcut && (
-              <span
-                data-testid={`pane-option-shortcut-${option.kind}`}
-                className="shrink-0 whitespace-nowrap pl-1 font-mono text-[11px] leading-none text-zinc-400"
-              >
-                {option.shortcut.label}
-              </span>
+              <ShortcutKeys
+                testId={`pane-option-shortcut-${option.kind}`}
+                label={option.shortcut.label}
+                className="pl-2"
+              />
             )}
           </span>
           {statusMeta.hint && <span className="mt-0.5 block truncate text-[11px] leading-4 text-zinc-500">{statusMeta.hint}</span>}

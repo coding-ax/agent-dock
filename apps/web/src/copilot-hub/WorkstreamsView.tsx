@@ -13,6 +13,8 @@ import { api } from '../api';
 import { ExitGate } from '../ExitGate';
 import { formatLocalizedRelativeTime, useBi, useLocale } from '../i18n';
 import { HoverTooltip } from '../HoverTooltip';
+import { ShortcutKeys } from '../ShortcutKeys';
+import { shortcutLabel } from '../useShortcuts';
 import { copyText } from '../session-context-menu';
 import { useMainSessionId } from '../companion/CompanionHeader';
 import { useCompanionStore } from '../companion/companion-store';
@@ -792,10 +794,10 @@ export function WorkstreamsView({
                   </section>
                   );
                 })}
-                <div className="mt-5 flex flex-wrap gap-3.5 px-3 py-2 text-[11.5px] text-zinc-400 max-md:hidden">
-                  <span>↑↓ {L('选择', 'select')}</span>
-                  <span>↵ {L('展开', 'expand')}</span>
-                  <span>@ {mainSessionId ? L('追问主会话', 'ask main session') : L('打开关联会话', 'open session')}</span>
+                <div className="mt-5 flex flex-wrap items-center gap-x-4 gap-y-2 px-3 py-2 text-[11.5px] text-zinc-400 max-md:hidden">
+                  <span className="inline-flex items-center gap-1.5"><ShortcutKeys keys={['↑', '↓']} size="sm"/><span>{L('选择', 'select')}</span></span>
+                  <span className="inline-flex items-center gap-1.5"><ShortcutKeys shortcut={{ key: 'enter' }} size="sm"/><span>{L('展开', 'expand')}</span></span>
+                  <span className="inline-flex items-center gap-1.5"><ShortcutKeys keys={['@']} size="sm"/><span>{mainSessionId ? L('追问主会话', 'ask main session') : L('打开关联会话', 'open session')}</span></span>
                   <span>{L('双击标题改名', 'double-click a title to rename')}</span>
                 </div>
               </>
@@ -1109,7 +1111,7 @@ function WorkstreamRow({
               if (event.key === 'Escape') { event.preventDefault(); onCancelRework(); }
               else if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) { event.preventDefault(); submitRework(); }
             }}
-            placeholder={L('写明哪里需要重新看或补充修改（⌘↵ / Ctrl+↵ 提交）…', 'Describe what to recheck or fix (⌘↵ / Ctrl+↵ to send)…')}
+            placeholder={L(`写明哪里需要重新看或补充修改（${shortcutLabel('enter')} 提交）…`, `Describe what to recheck or fix (${shortcutLabel('enter')} to send)…`)}
             className="mt-2 block w-full resize-none rounded-lg border border-zinc-200 bg-zinc-50/60 px-2.5 py-2 text-[13px] leading-[1.55] text-zinc-900 outline-none placeholder:text-zinc-400 focus:border-zinc-400"
           />
           <div className="mt-2 flex justify-end gap-1.5">

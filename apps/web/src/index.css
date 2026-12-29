@@ -1360,3 +1360,65 @@ html[data-theme="dark"] .ui-reasoning-option-extra[data-selected="true"] {
     );
   box-shadow: 0 0 14px -3px rgb(var(--reasoning-extra-2) / .34);
 }
+
+/* ---------- 跨平台快捷键键帽（全主题语义 Token，兼容 Light / Dark / Tokyo Night） ---------- */
+.ui-shortcut {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  vertical-align: middle;
+  line-height: 1;
+}
+
+.ui-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  min-width: 19px;
+  height: 19px;
+  padding: 0 4.5px;
+  border-radius: 5px;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "Inter", system-ui, sans-serif;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  color: rgb(var(--zinc-600));
+  background: rgb(var(--zinc-100) / .82);
+  border: 1px solid rgb(var(--zinc-300) / .78);
+  box-shadow: 0 1px 0 rgb(var(--scrim) / .06);
+  user-select: none;
+  flex-shrink: 0;
+}
+
+.ui-kbd-wide {
+  padding: 0 6px;
+}
+
+.ui-kbd-sm {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+}
+
+.ui-kbd-sm.ui-kbd-wide {
+  padding: 0 5.5px;
+}
+
+html[data-theme="dark"] .ui-kbd {
+  color: rgb(var(--zinc-600));
+  background: rgb(var(--elevated) / .95);
+  border-color: rgb(var(--zinc-300) / .9);
+  box-shadow: 0 1px 0 rgb(var(--scrim) / .42);
+}
+
+.ui-kbd-on-accent,
+html[data-theme="dark"] .ui-kbd-on-accent {
+  color: rgb(var(--accent-fg) / .9);
+  background: rgb(var(--accent-fg) / .16);
+  border-color: rgb(var(--accent-fg) / .28);
+  box-shadow: none;
+}
