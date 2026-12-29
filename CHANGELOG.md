@@ -2,6 +2,13 @@
 
 All notable changes to AgentDock (`@agent-dock/cli` & Desktop) are documented in this file.
 
+## [0.4.61] - 2026-12-29
+
+### Fixed
+- **Lark WebSocket Heartbeat Liveness & Connection Reliability (#218)**: Prevented subsequent pings from indefinitely postponing the heartbeat liveness timer, capped server-pushed `PingInterval`, guarded bare/malformed `pong` control frames, enforced socket ownership checks and in-flight handshake cancellation, eliminated `LarkLongConnectionListener` / pool lifecycle generation races, and bundled the SDK's `protobufjs` into `dist/vendor/lark-sdk.cjs` to isolate `protobufjs.util.Long` mutations from the server.
+- **Desktop Voice Read-Aloud & Timestamp Hover Reachability (#217)**: Eliminated the `8px` assistant turn footer and `4px` user bubble timestamp CSS hover dead-zones on desktop fine-pointer viewports so the speaker read-aloud button remains smoothly reachable without fading out, backed by static hover-reachability regression tests.
+- **Handoff Card Trigger Matching & Compact Micro-Card Redesign**: Fixed multi-line bound-CLI dispatch command detection (including heredoc `--help` false-positive filtering) so v5 handoff cards trigger reliably, moved manual approve/reject actions out of the primary card into secondary drawer controls, and slimmed handoff/supervision notices into compact two-line micro-cards.
+
 ## [0.4.60] - 2026-12-29
 
 ### Improved
