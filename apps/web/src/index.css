@@ -240,6 +240,18 @@ html[data-theme="dark"] .ui-user-bubble .ui-inline-code {
   margin-bottom: 0;
 }
 @media (hover: hover) and (pointer: fine) {
+  /* 透明悬停桥接层：覆盖底栏（-bottom-7 = 28px）及其与正文间的 8~12px 空白间距，
+     避免鼠标从消息正文下移至朗读按钮或时间角标时退出 :hover 导致瞬时消失。
+     top: 100% 不上侵正文底行；底栏自身保持 z-10，不被桥接层拦截点击。 */
+  .ui-send-time-row::after {
+    content: '';
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 100%;
+    height: 2rem;
+    pointer-events: auto;
+  }
   /* 时间与执行元信息本身不再进 Tab 序列，键盘停靠点由整轮容器承载。只压 opacity、不加 visibility:hidden。 */
   .ui-send-time,
   .ui-turn-execution-meta { opacity: 0; pointer-events: none; transition: opacity 120ms ease-out; }
@@ -250,10 +262,11 @@ html[data-theme="dark"] .ui-user-bubble .ui-inline-code {
   .ui-send-time-row:focus-within .ui-turn-execution-meta { opacity: 1; pointer-events: auto; }
 }
 /* 用户消息的发送时间：桌面端跟着整条消息悬停/聚焦出现；触摸屏没有 hover，保持常驻。
-   桌面端让整行绝对定位，不占气泡下方的布局高度，出现/消失都不会让后续消息跳动。 */
+   桌面端让整行绝对定位，不占气泡下方的布局高度，出现/消失都不会让后续消息跳动；
+   同时将 mt-1 外边距转为 padding-top，消除气泡到时间角标的 4px 悬停死区。 */
 .ui-user-send-time { opacity: 1; }
 @media (hover: hover) and (pointer: fine) {
-  .ui-user-send-time-slot { position: absolute; top: 100%; right: 0; z-index: 10; }
+  .ui-user-send-time-slot { position: absolute; top: 100%; right: 0; z-index: 10; margin-top: 0; padding-top: 0.25rem; }
   .ui-user-send-time { opacity: 0; pointer-events: none; transition: opacity 120ms ease-out; }
   .ui-user-send-time-row:hover .ui-user-send-time,
   .ui-user-send-time-row:focus-within .ui-user-send-time,

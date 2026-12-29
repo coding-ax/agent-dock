@@ -66,6 +66,69 @@ describe('悬浮交互按钮防死区一致性守卫', () => {
     expect(src).toContain('onBlurCapture=');
   });
 
+  it('轮次底栏与用户消息时间槽在桌面端悬停模式下具备连续零死区命中桥接（防 #217）', () => {
+    const css = readFileSync(join(sourceDir, 'index.css'), 'utf8');
+    const sendTimeHint = readFileSync(join(sourceDir, 'SendTimeHint.tsx'), 'utf8');
+
+    // 提取所有 @media (hover: hover) and (pointer: fine) { ... } 块内容
+    const fineMediaBlocks: string[] = [];
+    const marker = '@media (hover: hover) and (pointer: fine)';
+    let cursor = 0;
+    while (true) {
+      const idx = css.indexOf(marker, cursor);
+      if (idx === -1) break;
+      const openBrace = css.indexOf('{', idx);
+      let depth = 0;
+      let end = openBrace;
+      for (let i = openBrace; i < css.length; i += 1) {
+        if (css[i] === '{') depth += 1;
+        else if (css[i] === '}') {
+          depth -= 1;
+          if (depth === 0) {
+            end = i;
+            break;
+          }
+        }
+      }
+      fineMediaBlocks.push(css.slice(openBrace + 1, end));
+      cursor = end + 1;
+    }
+    const fineCss = fineMediaBlocks.join('\n');
+
+    // 1. .ui-send-time-row::after 透明桥接层无缝覆盖 -bottom-7（1.75rem = 28px）且不上侵正文底行
+    const bridgeMatch = /\.ui-send-time-row::after\s*\{([^}]*)\}/.exec(fineCss);
+    expect(bridgeMatch, '缺少 .ui-send-time-row::after 悬停桥接层').toBeTruthy();
+    const bridgeBody = bridgeMatch![1]!;
+    expect(bridgeBody).toMatch(/content:\s*['"]{2}/);
+    expect(bridgeBody).toMatch(/position:\s*absolute/);
+    expect(bridgeBody).toMatch(/left:\s*0/);
+    expect(bridgeBody).toMatch(/right:\s*0/);
+    expect(bridgeBody).toMatch(/top:\s*100%/);
+    expect(bridgeBody).toMatch(/pointer-events:\s*auto/);
+    const heightRem = /height:\s*([\d.]+)rem/.exec(bridgeBody);
+    expect(heightRem, '桥接层 height 必须覆盖 -bottom-7 (1.75rem)').toBeTruthy();
+    const h = Number(heightRem![1]);
+    expect(h).toBeGreaterThanOrEqual(1.75);
+    expect(h).toBeLessThanOrEqual(2.25);
+
+    // 离屏虚拟化容器的 overflow-clip-margin 必须完整容纳桥接层，不被 contain: paint 裁切
+    const clipMarginMatch = /\.ui-timeline-turn-virtual\s*\{[^}]*overflow-clip-margin:\s*([\d.]+)px/.exec(css);
+    expect(clipMarginMatch).toBeTruthy();
+    expect(Number(clipMarginMatch![1])).toBeGreaterThanOrEqual(h * 16);
+
+    // 底栏容器保持 z-10，确保朗读按钮 / 时间角标 / 执行元信息处于桥接层之上正常响应点击
+    expect(sendTimeHint).toMatch(/className=\{`pointer-events-none absolute -bottom-7 [^`]*z-10/);
+    expect(sendTimeHint).toMatch(/className=\{`ui-turn-execution-meta absolute -bottom-7 [^`]*z-10/);
+
+    // 2. 用户消息时间槽将外边距 mt-1 转为 padding-top，消除气泡到时间角标的 4px 悬停死区
+    const userSlotMatch = /\.ui-user-send-time-slot\s*\{([^}]*)\}/.exec(fineCss);
+    expect(userSlotMatch).toBeTruthy();
+    const userSlotBody = userSlotMatch![1]!;
+    expect(userSlotBody).toMatch(/top:\s*100%/);
+    expect(userSlotBody).toMatch(/margin-top:\s*0/);
+    expect(userSlotBody).toMatch(/padding-top:\s*0\.25rem/);
+  });
+
   it('全仓所有使用 createPortal 且绑定离开事件（onPointerLeave/onMouseLeave）的浮层必须成对绑定进入保活事件', () => {
     const offenders: string[] = [];
     for (const file of collectTsxFiles(sourceDir)) {
