@@ -2,6 +2,12 @@
 
 All notable changes to AgentDock (`@agent-dock/cli` & Desktop) are documented in this file.
 
+## [0.4.60] - 2026-12-29
+
+### Improved
+- **Per-Command Lark Avatar Ack Emoji Reactions**: Moved acknowledgement emoji reaction settings (`emojiReactions` and `ackReactionEmoji`, defaulting to `OnIt`) from the global Lark Avatar panel into each wake command tab so every trigger rule independently configures and executes its own read-receipt reaction.
+- **Seamless Config Schema Migration (`wakeCommandsVersion = 3`)**: Automatically migrates legacy v0/v1/v2 Lark Avatar configs into per-wake-command reaction fields without data loss, with synchronized CLI summary output, API validation, and settings presets.
+
 ## [0.4.59] - 2026-12-29
 
 ### Added
