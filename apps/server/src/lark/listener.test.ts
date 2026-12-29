@@ -3485,6 +3485,180 @@ describe('Lark long-connection listener pool', () => {
     expect(pool.activeAppIds).toEqual(['cli_test']);
     pool.stop();
   });
+
+  it('stop() 或停用 sync 在启动在途时立即取消旧 listener，不泄漏孤儿连接（Issue #218）', async () => {
+    const created: FakeListener[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const pool = new LarkLongConnectionListenerPool(silentLog, {
+      reconnectCooldownMs: 60_000,
+      createListener: (_log, options) => {
+        const listener = new FakeListener(options, async () => gate);
+        created.push(listener);
+        return listener;
+      }
+    });
+
+    const pStart = pool.sync([config]);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(created).toHaveLength(1);
+    expect(pool.activeAppIds).toEqual([]);
+
+    // 启动仍在途时关闭监听：应立刻停止已注册的在途 listener
+    await pool.sync([{ ...config, listening: false }]);
+    expect(created[0]!.stopCount).toBe(1);
+    expect(pool.activeAppIds).toEqual([]);
+
+    release();
+    await pStart;
+    expect(created[0]!.stopCount).toBeGreaterThanOrEqual(2);
+    expect(pool.activeAppIds).toEqual([]);
+    expect(pool.listening).toBe(false);
+    pool.stop();
+  });
+
+  it('启动在途期间凭据重配会立即取消旧尝试并仅应用最新配置，且旧 listener 的 onTerminalFailure 不误杀新实例（Issue #218）', async () => {
+    const created: FakeListener[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const pool = new LarkLongConnectionListenerPool(silentLog, {
+      reconnectCooldownMs: 60_000,
+      createListener: (_log, options) => {
+        const idx = created.length;
+        const listener = new FakeListener(options, async () => {
+          if (idx === 0) await firstGate;
+        });
+        created.push(listener);
+        return listener;
+      }
+    });
+
+    const pOld = pool.sync([config]);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(created).toHaveLength(1);
+
+    const updatedConfig: StoredLarkConfig = { ...config, appSecret: 'rotated_secret_v2' };
+    await pool.sync([updatedConfig]);
+    expect(created).toHaveLength(2);
+    expect(created[0]!.stopCount).toBe(1);
+    expect(created[1]!.lastConfig?.appSecret).toBe('rotated_secret_v2');
+    expect(pool.activeAppIds).toEqual(['cli_test']);
+
+    // 旧启动结束且旧 listener 迟到触发 onTerminalFailure，都不得影响新 listener
+    releaseFirst();
+    await pOld;
+    created[0]!.goTerminal('cli_test', config);
+    expect(created[1]!.stopCount).toBe(0);
+    expect(created[1]!.listening).toBe(true);
+    expect(pool.activeAppIds).toEqual(['cli_test']);
+    pool.stop();
+  });
+
+  it('启动在途期间非凭据配置更新会复用同一 listener 并在启动后补应用最新配置（Issue #218）', async () => {
+    const created: FakeListener[] = [];
+    const appliedWorkspaces: Array<string | undefined> = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const pool = new LarkLongConnectionListenerPool(silentLog, {
+      reconnectCooldownMs: 60_000,
+      createListener: (_log, options) => {
+        let firstCall = true;
+        const listener = new FakeListener(options, async () => {
+          if (firstCall) {
+            firstCall = false;
+            await firstGate;
+          }
+        });
+        const origStart = listener.start.bind(listener);
+        listener.start = async cfg => {
+          appliedWorkspaces.push(cfg.workspace);
+          return origStart(cfg);
+        };
+        created.push(listener);
+        return listener;
+      }
+    });
+
+    const cfg1: StoredLarkConfig = { ...config, workspace: '/tmp/ws-1' };
+    const cfg2: StoredLarkConfig = { ...config, workspace: '/tmp/ws-2' };
+    const p1 = pool.sync([cfg1]);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    const p2 = pool.sync([cfg2]);
+
+    releaseFirst();
+    await Promise.all([p1, p2]);
+    expect(created).toHaveLength(1);
+    expect(appliedWorkspaces).toEqual(['/tmp/ws-1', '/tmp/ws-2']);
+    expect(created[0]!.lastConfig?.workspace).toBe('/tmp/ws-2');
+    pool.stop();
+  });
+
+  it('LarkLongConnectionListener 透传有界 pingTimeout/maxPingInterval，并在 stop() 打断在途启动或旧代 onError 时保持安全（Issue #218）', async () => {
+    let releaseBotInfo!: () => void;
+    let botInfoCalls = 0;
+    const fetcher = vi.fn(async (url: string | URL | Request) => {
+      const target = String(url);
+      if (target.includes('/auth/v3/tenant_access_token')) {
+        return new Response(JSON.stringify({ code: 0, tenant_access_token: 't_tok', expire: 7200 }), { status: 200 });
+      }
+      botInfoCalls += 1;
+      if (botInfoCalls === 1) {
+        await new Promise<void>(resolve => { releaseBotInfo = resolve; });
+      }
+      return new Response(JSON.stringify({ code: 0, bot: { app_name: 'Liveness Bot', open_id: 'ou_live_bot' } }), { status: 200 });
+    });
+
+    const capturedParams: Array<ConstructorParameters<typeof import('./sdk.js').WSClient>[0]> = [];
+    const closeSpies: Array<ReturnType<typeof vi.fn>> = [];
+    const terminalFailures: string[] = [];
+
+    const listener = new LarkLongConnectionListener(silentLog, {
+      fetcher: fetcher as typeof fetch,
+      onTerminalFailure: appId => { terminalFailures.push(appId); },
+      createWSClient: params => {
+        capturedParams.push(params);
+        const closeSpy = vi.fn();
+        closeSpies.push(closeSpy);
+        return {
+          start: async () => {},
+          close: closeSpy
+        } as any;
+      }
+    });
+
+    // 1. stop() while getBotOpenId() is still in-flight: must never construct WSClient or become listening
+    const cancelledStart = listener.start({ ...config, listening: true });
+    await vi.waitFor(() => expect(botInfoCalls).toBe(1));
+    listener.stop();
+    releaseBotInfo();
+    await cancelledStart;
+    expect(capturedParams).toHaveLength(0);
+    expect(listener.listening).toBe(false);
+
+    // 2. Normal start passes bounded pingTimeout=30 and maxPingInterval=120
+    await listener.start({ ...config, listening: true });
+    expect(capturedParams).toHaveLength(1);
+    expect(capturedParams[0]!.wsConfig?.pingTimeout).toBe(30);
+    expect(capturedParams[0]!.wsConfig?.maxPingInterval).toBe(120);
+    expect(listener.listening).toBe(true);
+
+    // 3. Reconfigure with rotated secret starts generation #2; stale generation #1 onError must be ignored
+    const firstOnError = capturedParams[0]!.onError!;
+    await listener.start({ ...config, appSecret: 'rotated_secret_gen2', listening: true });
+    expect(capturedParams).toHaveLength(2);
+    expect(closeSpies[0]).toHaveBeenCalledWith({ force: true });
+    expect(listener.listening).toBe(true);
+
+    firstOnError(new Error('stale generation failure'));
+    expect(listener.listening).toBe(true);
+    expect(terminalFailures).toEqual([]);
+
+    // Active generation onError still propagates as expected
+    capturedParams[1]!.onError!(new Error('active generation failure'));
+    expect(listener.listening).toBe(false);
+    expect(terminalFailures).toEqual(['cli_test']);
+    listener.stop();
+  });
 });
 
 describe('Lark topic root message context injection (Issue #19)', () => {

@@ -482,6 +482,10 @@ const larkReconnectMaxIntervalMs = 60_000;
 const larkReconnectMultiplier = 2;
 /** 单轮重连全部耗尽后的冷却时间：冷却后开新一轮，保证长时间断网恢复后机器人能自愈合。 */
 const larkReconnectCooldownMs = 60_000;
+/** 飞书长连接心跳超时（秒）：从首个未获回应的 ping 起算，超时即强断并触发重连。 */
+const larkPingTimeoutSec = 30;
+/** 飞书长连接心跳间隔上限（秒）：限制服务端下发 PingInterval，防止假死探测窗口被无限拉长。 */
+const larkMaxPingIntervalSec = 120;
 
 const larkCardChannel = (appId: string) => `lark-card:${appId}`;
 export const larkSideChatThreadChannel = (appId: string) => `lark-side-chat:${appId}`;
@@ -8520,6 +8524,7 @@ export class LarkLongConnectionListener implements LarkListener {
   private resolvedBotOpenId?: string;
   private credentials?: string;
   private config?: StoredLarkConfig;
+  private generation = 0;
   listening = false;
 
   constructor(private readonly log: ListenerLog, private readonly options: LarkLongConnectionListenerOptions = {}) {}
@@ -8527,20 +8532,30 @@ export class LarkLongConnectionListener implements LarkListener {
   async start(config: StoredLarkConfig) {
     const credentials = larkCredentialFingerprint(config);
     if (this.listening && this.credentials === credentials) {
+      const currentGeneration = this.generation;
       this.config = config;
       try { await this.coordinator?.startReconciliation(config); }
-      catch (error) { this.log.warn({ error, appId: config.appId }, '飞书卡片终态对账刷新失败，继续保持消息监听'); }
+      catch (error) {
+        if (this.generation === currentGeneration) {
+          this.log.warn({ error, appId: config.appId }, '飞书卡片终态对账刷新失败，继续保持消息监听');
+        }
+      }
       return;
     }
     this.stop();
+    const generation = ++this.generation;
+    const isStale = () => this.generation !== generation;
 
     const env = this.options.env ?? process.env;
     const authInput = toLarkBotAuthInput(config, this.options.baseUrl);
     const service = createLarkCardService(env, this.options.fetcher ?? globalThis.fetch, authInput);
     let botOpenId: string;
     try { botOpenId = await service.getBotOpenId(); }
-    catch (error) { throw new LarkServiceError('LARK_LISTENER_START_FAILED', `Failed to resolve Lark bot identity: ${error instanceof Error ? error.message : String(error)}`, 502); }
-    this.resolvedBotOpenId = botOpenId;
+    catch (error) {
+      if (isStale()) return;
+      throw new LarkServiceError('LARK_LISTENER_START_FAILED', `Failed to resolve Lark bot identity: ${error instanceof Error ? error.message : String(error)}`, 502);
+    }
+    if (isStale()) return;
     const coordinator = this.options.runtime ? new LarkMessageCoordinator(
       this.options.runtime,
       service,
@@ -8565,7 +8580,15 @@ export class LarkLongConnectionListener implements LarkListener {
       this.options.reactionTriggerContext
     ) : undefined;
     try { await coordinator?.startReconciliation(config); }
-    catch (error) { this.log.warn({ error, appId: config.appId }, '飞书卡片终态对账启动失败，继续建立消息监听'); }
+    catch (error) {
+      if (!isStale()) {
+        this.log.warn({ error, appId: config.appId }, '飞书卡片终态对账启动失败，继续建立消息监听');
+      }
+    }
+    if (isStale()) {
+      coordinator?.stop();
+      return;
+    }
     const dispatcher = new EventDispatcher({
       loggerLevel: LoggerLevel.warn,
       ...(this.options.sdkLogger ? { logger: this.options.sdkLogger } : {})
@@ -8574,6 +8597,7 @@ export class LarkLongConnectionListener implements LarkListener {
         // 机器人撤回确认表情或群成员取消表情时飞书会推送 deleted_v1；注册空处理器消除 SDK `no im.message.reaction.deleted_v1 handle` 警告刷屏。
       },
       'im.message.reaction.created_v1': (event: any) => {
+        if (isStale()) return;
         const reaction = parseLarkReactionEvent(event);
         if (!reaction) return;
         this.log.info({ messageId: reaction.messageId, emojiType: reaction.emojiType, operatorType: reaction.operatorType, operatorId: reaction.operatorId }, '收到飞书表情事件');
@@ -8628,6 +8652,7 @@ export class LarkLongConnectionListener implements LarkListener {
         });
       },
       'im.message.receive_v1': event => {
+        if (isStale()) return;
         const message = event.message;
         // mentions 原样打出：@ 相关问题（唤不醒、通知丢失）的第一现场就是这里的原始结构。
         // 注意 at 的 user_id 若为空或填了 app_id，飞书不会生成 mentions 条目（消息仍显示蓝字）。
@@ -8674,6 +8699,7 @@ export class LarkLongConnectionListener implements LarkListener {
         });
       },
       'card.action.trigger': async (event: any) => {
+        if (isStale()) return undefined;
         const startedAt = Date.now();
         const operatorOpenId = event.operator?.open_id;
         const openMessageId = event.context?.open_message_id ?? event.open_message_id;
@@ -8717,9 +8743,11 @@ export class LarkLongConnectionListener implements LarkListener {
               onWarning: message => this.log.warn({ appId: config.appId }, message)
             })
           : (() => {
+              coordinator?.stop();
               throw new LarkServiceError('LARK_LISTENER_START_FAILED', 'Missing client assertion configuration for Lark listener', 400);
             })())
       : undefined;
+    let terminalFailed = false;
     const wsClientParams: ConstructorParameters<typeof WSClient>[0] = {
       appId: config.appId,
       ...(clientAssertionProvider ? { clientAssertionProvider } : { appSecret: config.appSecret }),
@@ -8729,10 +8757,11 @@ export class LarkLongConnectionListener implements LarkListener {
       autoReconnect: true,
       // 握手超时：避免 TCP 已建立但 WebSocket 升级无响应时，重连循环的 connect() 永远挂起。
       handshakeTimeoutMs: 15_000,
-      // 存活检测：超过该时长未收到任何入站帧（含 pong）则主动断开并触发重连，
-      // 防止连接半开（TCP 看起来正常但实际已不通）时监听静默失效。
+      // 存活检测：从首个未获回应的 ping 起算，超过 pingTimeout 未收到任何入站帧（含 pong）
+      // 即主动断开并触发重连，并用 maxPingInterval 给服务端下发的心跳间隔加硬上限。
       wsConfig: {
-        pingTimeout: 120,
+        pingTimeout: larkPingTimeoutSec,
+        maxPingInterval: larkMaxPingIntervalSec,
         // 网络长时间不可用时，SDK 默认按固定间隔无限重试（DNS 失败时约每 30s 一条错误，
         // 整夜刷屏）。改为指数退避 + 20 次硬上限；耗尽后由 onError 安排冷却重启。
         reconnectMaxAttempts: larkReconnectMaxAttempts,
@@ -8740,33 +8769,66 @@ export class LarkLongConnectionListener implements LarkListener {
         reconnectMaxIntervalMs: larkReconnectMaxIntervalMs,
         reconnectMultiplier: larkReconnectMultiplier
       },
-      onReady: () => this.log.info({ appId: config.appId }, '飞书消息监听已连接'),
-      onReconnecting: () => this.log.warn({ appId: config.appId, attempts: larkReconnectMaxAttempts }, `飞书消息监听正在重连（最多 ${larkReconnectMaxAttempts} 次，指数退避）`),
-      onReconnected: () => this.log.info({ appId: config.appId }, '飞书消息监听已恢复'),
+      onReady: () => {
+        if (isStale()) return;
+        this.log.info({ appId: config.appId }, '飞书消息监听已连接');
+      },
+      onReconnecting: () => {
+        if (isStale()) return;
+        this.log.warn({ appId: config.appId, attempts: larkReconnectMaxAttempts }, `飞书消息监听正在重连（最多 ${larkReconnectMaxAttempts} 次，指数退避）`);
+      },
+      onReconnected: () => {
+        if (isStale()) return;
+        this.log.info({ appId: config.appId }, '飞书消息监听已恢复');
+      },
       onError: error => {
+        if (isStale()) return;
+        terminalFailed = true;
         this.listening = false;
         this.log.error({ error, appId: config.appId, maxAttempts: larkReconnectMaxAttempts }, `飞书消息监听重连 ${larkReconnectMaxAttempts} 次后仍失败（或遇到不可恢复错误）`);
         this.options.onTerminalFailure?.(config.appId, config);
       }
     };
+    if (isStale()) {
+      coordinator?.stop();
+      return;
+    }
     const client = this.options.createWSClient
       ? this.options.createWSClient(wsClientParams)
       : new WSClient(wsClientParams);
+    // 先挂载到实例上，确保 await client.start() 期间若被 stop() 或重配打断，可立即 force close 正在握手的连接。
+    this.client = client;
+    this.coordinator = coordinator;
+    this.resolvedBotOpenId = botOpenId;
+    this.credentials = credentials;
+    this.config = config;
     try {
       await client.start({ eventDispatcher: dispatcher });
+      if (isStale()) {
+        client.close({ force: true });
+        coordinator?.stop();
+        return;
+      }
       // 注意：SDK 的 start() 内部是 fire-and-forget 地触发首次连接（未 await reConnect），
       // 返回时连接结果尚未产生，无法在此判定成败。凭据错误 / 网络不可用等失败会在首次连接
       // 尝试完成后经 onError → onTerminalFailure 异步暴露，由 pool 把该 listener 下线并安排
       // 冷却重建。因此这里不做 getConnectionStatus().state === 'failed' 检查（此时恒为非 failed，
       // 检查是死代码），失败处理统一收敛在 onError 回调里。
-      this.client = client;
-      this.coordinator = coordinator;
-      this.credentials = credentials;
-      this.config = config;
-      this.listening = true;
+      if (!terminalFailed) {
+        this.listening = true;
+      }
     } catch (error) {
-      client.close();
+      if (this.client === client) this.client = undefined;
+      if (this.coordinator === coordinator) this.coordinator = undefined;
+      if (!isStale()) {
+        this.resolvedBotOpenId = undefined;
+        this.credentials = undefined;
+        this.config = undefined;
+        this.listening = false;
+      }
+      client.close({ force: true });
       coordinator?.stop();
+      if (isStale()) return;
       throw new LarkServiceError('LARK_LISTENER_START_FAILED', `Failed to start Lark listener: ${error instanceof Error ? error.message : String(error)}`, 502);
     }
   }
@@ -8784,14 +8846,17 @@ export class LarkLongConnectionListener implements LarkListener {
   }
 
   stop() {
-    this.client?.close();
-    this.coordinator?.stop();
+    this.generation += 1;
+    const client = this.client;
+    const coordinator = this.coordinator;
     this.client = undefined;
     this.coordinator = undefined;
     this.resolvedBotOpenId = undefined;
     this.credentials = undefined;
     this.config = undefined;
     this.listening = false;
+    client?.close({ force: true });
+    coordinator?.stop();
   }
 }
 
@@ -8805,21 +8870,39 @@ export interface LarkListenerPool {
   rebindHandoverSession?(change: { fromSessionIds: readonly string[]; toSessionId: string; chatIds?: readonly string[] }): void;
 }
 
+type InflightListenerStart = {
+  credentials: string;
+  promise: Promise<LarkListener | undefined>;
+};
+
 export class LarkLongConnectionListenerPool implements LarkListenerPool {
   private readonly listeners = new Map<string, LarkListener>();
   private readonly configs = new Map<string, StoredLarkConfig>();
   private readonly cooldownTimers = new Map<string, NodeJS.Timeout>();
   /**
-   * 同一 appId 正在进行的启动 Promise。start() 是异步的，listener 在 start 成功前还没进 map；
-   * 若冷却重建与设置页 sync 并发触发，两者都看不到在途 listener 会各自再建一个，导致同一条飞书
-   * 消息被两个 listener 重复处理。这里用 in-flight Promise 去重，保证每个 appId 同时只有一个启动。
+   * 同一 appId 正在进行的启动记录。listener 在 await start() 前就会注册进 listeners，
+   * 配合 appGenerations / poolGeneration 代次守卫：
+   * - stop() 或停用 sync 可立刻取消在途启动，杜绝孤儿连接；
+   * - 同凭据并发 sync 复用同一在途启动，完成后按最新配置自动补应用；
+   * - 凭据变更或重配会立即取消旧在途启动并仅应用最新配置。
    */
-  private readonly inflightStarts = new Map<string, Promise<LarkListener>>();
+  private readonly inflightStarts = new Map<string, InflightListenerStart>();
+  private readonly appGenerations = new Map<string, number>();
+  private poolGeneration = 0;
 
   constructor(private readonly log: ListenerLog, private readonly options: LarkLongConnectionListenerOptions = {}) {}
 
-  get listening() { return this.listeners.size > 0; }
-  get activeAppIds() { return [...this.listeners.keys()]; }
+  get listening() {
+    for (const listener of this.listeners.values()) {
+      if (listener.listening) return true;
+    }
+    return false;
+  }
+  get activeAppIds() {
+    return [...this.listeners.entries()]
+      .filter(([, listener]) => listener.listening)
+      .map(([appId]) => appId);
+  }
   coordinatorFor(appId: string): LarkMessageCoordinator | undefined {
     return this.listeners.get(appId)?.coordinatorFor?.();
   }
@@ -8835,70 +8918,143 @@ export class LarkLongConnectionListenerPool implements LarkListenerPool {
   }
 
   async sync(configs: StoredLarkConfig[]) {
+    const syncPoolGen = this.poolGeneration;
     const enabled = new Map(configs.filter(config => config.listening).map(config => [config.appId, config]));
     this.configs.clear();
     for (const [appId, config] of enabled) this.configs.set(appId, config);
-    for (const [appId, listener] of this.listeners) {
+    const trackedAppIds = new Set<string>([
+      ...this.listeners.keys(),
+      ...this.cooldownTimers.keys(),
+      ...this.inflightStarts.keys()
+    ]);
+    for (const appId of trackedAppIds) {
       if (enabled.has(appId)) continue;
       this.clearCooldown(appId);
-      listener.stop();
-      this.listeners.delete(appId);
+      this.teardownListener(appId);
     }
     const failures: unknown[] = [];
     for (const [appId, config] of enabled) {
+      if (this.poolGeneration !== syncPoolGen) break;
+      if (this.configs.get(appId) !== config) continue;
       try {
         await this.ensureListener(appId, config);
       } catch (error) {
+        if (this.poolGeneration !== syncPoolGen || this.configs.get(appId) !== config) continue;
         failures.push(error);
         // 启动即失败（凭据错误 / 网络不可用）：不保留死 listener，安排冷却重建自愈。
-        this.teardownListener(appId);
         this.scheduleCooldownRebuild(appId);
       }
     }
     if (failures.length) throw failures[0];
   }
 
-  /** 下线并移除一个 listener（含 SDK 定时器/协调节点的资源释放）。 */
+  private nextAppGeneration(appId: string): number {
+    const next = (this.appGenerations.get(appId) ?? 0) + 1;
+    this.appGenerations.set(appId, next);
+    return next;
+  }
+
+  /** 下线并移除一个 listener（含 SDK 定时器/协调节点的资源释放与在途启动取消）。 */
   private teardownListener(appId: string) {
+    this.nextAppGeneration(appId);
+    this.inflightStarts.delete(appId);
     const listener = this.listeners.get(appId);
-    if (listener) { listener.stop(); this.listeners.delete(appId); }
+    this.listeners.delete(appId);
+    listener?.stop();
   }
 
   /**
-   * 为指定 app 建立（或复用）监听器；失败由调用方处理。并发调用按 appId 复用同一个
-   * in-flight Promise，避免重复创建。
+   * 为指定 app 建立（或复用）监听器；失败由调用方处理。
+   * listener 在 await start() 前先注册进 listeners，以保证 stop() / 重配可立刻取消在途启动；
+   * 同凭据并发调用复用同一 in-flight Promise 并在结束后补应用最新配置，凭据变更则立刻取消旧尝试。
    */
-  private ensureListener(appId: string, config: StoredLarkConfig): Promise<LarkListener> {
-    const existing = this.listeners.get(appId);
-    if (existing?.listening) {
-      // 已存活：start() 内部会刷新 config 并触发卡片对账，不需要新建连接。
-      this.clearCooldown(appId);
-      return existing.start(config).then(() => existing);
-    }
+  private ensureListener(appId: string, config: StoredLarkConfig): Promise<LarkListener | undefined> {
+    const credentials = larkCredentialFingerprint(config);
     const inflight = this.inflightStarts.get(appId);
-    if (inflight) return inflight;
+    if (inflight) {
+      if (inflight.credentials === credentials) return inflight.promise;
+      this.teardownListener(appId);
+    }
 
-    const started = (async (): Promise<LarkListener> => {
-      const listener = (this.options.createListener ?? ((l, o) => new LarkLongConnectionListener(l, o)))(this.log, {
+    const existing = this.listeners.get(appId);
+    const poolGen = this.poolGeneration;
+    let appGen: number;
+    let listener: LarkListener;
+    if (existing?.listening) {
+      // 已存活：start() 内部会刷新 config 并触发卡片对账，凭据变化时内部重建连接。
+      this.clearCooldown(appId);
+      appGen = this.appGenerations.get(appId) ?? this.nextAppGeneration(appId);
+      listener = existing;
+    } else {
+      if (existing) {
+        this.teardownListener(appId);
+      }
+      appGen = this.nextAppGeneration(appId);
+      const createdListener = (this.options.createListener ?? ((l, o) => new LarkLongConnectionListener(l, o)))(this.log, {
         ...this.options,
-        // 后台重连耗尽后回调：先 stop 释放 SDK/coordinator 定时器资源，再下线并进入冷却重建，
-        // 避免长断网时每轮（20 次退避 + 冷却）泄漏一份 client/eventDispatcher 闭包。
+        // 后台重连耗尽后回调：按代次与实例身份校验，杜绝旧 listener 的迟到 onError 误杀新实例；
+        // 确认仍为当前实例后 stop 释放 SDK/coordinator 定时器资源，再下线并进入冷却重建。
         onTerminalFailure: failedAppId => {
-          const failed = this.listeners.get(failedAppId);
-          failed?.stop();
+          if (this.poolGeneration !== poolGen || this.appGenerations.get(failedAppId) !== appGen) return;
+          if (this.listeners.get(failedAppId) !== createdListener) return;
+          this.nextAppGeneration(failedAppId);
+          this.inflightStarts.delete(failedAppId);
           this.listeners.delete(failedAppId);
+          createdListener.stop();
           this.scheduleCooldownRebuild(failedAppId);
         }
       });
-      await listener.start(config);
+      listener = createdListener;
       this.listeners.set(appId, listener);
-      this.clearCooldown(appId);
-      return listener;
+    }
+
+    const isStale = () =>
+      this.poolGeneration !== poolGen
+      || this.appGenerations.get(appId) !== appGen
+      || this.listeners.get(appId) !== listener;
+
+    let entry: InflightListenerStart | undefined;
+    const started = (async (): Promise<LarkListener | undefined> => {
+      try {
+        let appliedConfig = config;
+        await listener.start(appliedConfig);
+        while (true) {
+          if (isStale()) {
+            listener.stop();
+            return undefined;
+          }
+          const latest = this.configs.get(appId);
+          if (!latest) {
+            this.listeners.delete(appId);
+            listener.stop();
+            return undefined;
+          }
+          if (latest === appliedConfig) break;
+          const latestCredentials = larkCredentialFingerprint(latest);
+          if (entry && this.inflightStarts.get(appId) === entry) {
+            entry.credentials = latestCredentials;
+          }
+          appliedConfig = latest;
+          await listener.start(appliedConfig);
+        }
+        this.clearCooldown(appId);
+        return listener;
+      } catch (error) {
+        if (this.listeners.get(appId) === listener) {
+          this.listeners.delete(appId);
+        }
+        listener.stop();
+        if (this.poolGeneration !== poolGen || this.appGenerations.get(appId) !== appGen) {
+          return undefined;
+        }
+        throw error;
+      }
     })();
 
-    this.inflightStarts.set(appId, started);
+    entry = { credentials, promise: started };
+    this.inflightStarts.set(appId, entry);
     started.finally(() => {
-      if (this.inflightStarts.get(appId) === started) this.inflightStarts.delete(appId);
+      if (this.inflightStarts.get(appId) === entry) this.inflightStarts.delete(appId);
     }).catch(() => { /* 失败由调用方处理，这里仅保证 in-flight 被清理 */ });
     return started;
   }
@@ -8916,12 +9072,15 @@ export class LarkLongConnectionListenerPool implements LarkListenerPool {
   private scheduleCooldownRebuild(appId: string) {
     const cooldownMs = this.options.reconnectCooldownMs ?? larkReconnectCooldownMs;
     if (this.cooldownTimers.has(appId) || !this.configs.has(appId)) return;
+    const scheduledPoolGen = this.poolGeneration;
     this.log.warn({ appId, cooldownSeconds: Math.round(cooldownMs / 1000) }, '飞书消息监听已离线，等待冷却后自动重建');
     const timer = setTimeout(() => {
       this.cooldownTimers.delete(appId);
+      if (this.poolGeneration !== scheduledPoolGen) return;
       const latest = this.configs.get(appId);
       if (!latest) return;
       void this.ensureListener(appId, latest).catch(error => {
+        if (this.poolGeneration !== scheduledPoolGen || !this.configs.has(appId)) return;
         this.log.error({ error, appId }, '飞书消息监听冷却重建失败，将再次冷却后重试');
         this.scheduleCooldownRebuild(appId);
       });
@@ -8931,11 +9090,14 @@ export class LarkLongConnectionListenerPool implements LarkListenerPool {
   }
 
   stop() {
+    this.poolGeneration += 1;
     for (const timer of this.cooldownTimers.values()) clearTimeout(timer);
     this.cooldownTimers.clear();
     this.inflightStarts.clear();
     this.configs.clear();
-    for (const listener of this.listeners.values()) listener.stop();
+    for (const appId of this.listeners.keys()) this.nextAppGeneration(appId);
+    const listeners = [...this.listeners.values()];
     this.listeners.clear();
+    for (const listener of listeners) listener.stop();
   }
 }

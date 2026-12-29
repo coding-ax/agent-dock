@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { builtinModules, createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -158,7 +159,8 @@ describe('L0 contract: build artifact external dependency audit & #202 artifact-
     const larkRequire = createRequire(larkPkgJsonPath);
     const larkPkg = JSON.parse(readFileSync(larkPkgJsonPath, 'utf8')) as { dependencies?: Record<string, string> };
     const larkAllowed = new Set([...declaredDeps, ...Object.keys(larkPkg.dependencies ?? {})]);
-    const larkExternals = extractExternalSpecifiers(readFileSync(larkVendorPath, 'utf8'), 'lark-sdk.cjs');
+    const larkVendorCode = readFileSync(larkVendorPath, 'utf8');
+    const larkExternals = extractExternalSpecifiers(larkVendorCode, 'lark-sdk.cjs');
     const missingLarkExternals: string[] = [];
     for (const spec of [...larkExternals].sort()) {
       const pkgName = extractPackageName(spec);
@@ -173,6 +175,20 @@ describe('L0 contract: build artifact external dependency audit & #202 artifact-
       expect(ok, `dist/vendor/lark-sdk.cjs external "${spec}" cannot be resolved`).toBe(true);
     }
     expect(missingLarkExternals, `Unresolved externals in dist/vendor/lark-sdk.cjs: ${missingLarkExternals.join(', ')}`).toEqual([]);
+
+    // Issue #218: dist/vendor/lark-sdk.cjs must bundle @larksuiteoapi/node-sdk's own protobufjs runtime
+    // (no external protobufjs / @protobufjs/* / long) and include the patched WSClient liveness/ownership guards.
+    const leakedProtobufExternals = [...larkExternals].filter(spec => /^(?:protobufjs(?:\/|$)|@protobufjs\/|long(?:\/|$))/.test(spec));
+    expect(
+      leakedProtobufExternals,
+      `dist/vendor/lark-sdk.cjs must bundle protobufjs to avoid mutating host protobufjs.util.Long: ${leakedProtobufExternals.join(', ')}`
+    ).toEqual([]);
+    for (const marker of ['applyReconnectOverrides', 'maxPingIntervalMs', 'cancelHandshake', 'livenessWsInstance']) {
+      expect(
+        larkVendorCode.includes(marker),
+        `dist/vendor/lark-sdk.cjs is missing expected @larksuiteoapi/node-sdk patch marker "${marker}"`
+      ).toBe(true);
+    }
 
     for (const vendorBundle of ['claude-agent-acp.mjs', 'codex-acp.mjs'] as const) {
       const bundlePath = resolve(SERVER_ROOT, 'dist/vendor', vendorBundle);
@@ -192,6 +208,51 @@ describe('L0 contract: build artifact external dependency audit & #202 artifact-
         `dist/vendor/${vendorBundle} references undeclared external package(s): ${unresolvable.join(', ')}`
       ).toEqual([]);
     }
+  });
+
+  it('isolates dist/vendor/lark-sdk.cjs protobufjs runtime from host protobufjs v8 int64 serialization (Issue #218)', () => {
+    const larkVendorPath = resolve(SERVER_ROOT, 'dist/vendor/lark-sdk.cjs');
+    if (!existsSync(larkVendorPath)) {
+      if (REQUIRE_ARTIFACTS) {
+        throw new Error(`Missing required build artifact: ${larkVendorPath}. Run "pnpm build" first.`);
+      }
+      return;
+    }
+
+    const probeScript = `
+      const { createRequire } = require('node:module');
+      const serverReq = createRequire(${JSON.stringify(resolve(SERVER_ROOT, 'package.json'))});
+      const hostProtobuf = serverReq('protobufjs');
+      const hostMinimal = serverReq('protobufjs/minimal');
+      const longBefore = hostProtobuf.util.Long;
+      const minimalLongBefore = hostMinimal.util.Long;
+      const sdk = serverReq(${JSON.stringify(larkVendorPath)});
+      const longAfter = hostProtobuf.util.Long;
+      const minimalLongAfter = hostMinimal.util.Long;
+      const root = hostProtobuf.parse('syntax = "proto3"; message M { int64 id = 1; }').root;
+      const M = root.lookupType('M');
+      const bigId = '7312345678901234567';
+      const bytes = M.encode(M.fromObject({ id: bigId })).finish();
+      const decoded = M.toObject(M.decode(bytes), { longs: String });
+      process.stdout.write(JSON.stringify({
+        hasWSClient: typeof sdk.WSClient === 'function',
+        hadLong: typeof longBefore === 'function',
+        keptLong: longAfter === longBefore && typeof longAfter === 'function',
+        keptMinimalLong: minimalLongAfter === minimalLongBefore && typeof minimalLongAfter === 'function',
+        roundTripId: decoded.id
+      }));
+    `;
+    const output = execFileSync(process.execPath, ['-e', probeScript], {
+      cwd: SERVER_ROOT,
+      encoding: 'utf8'
+    });
+    expect(JSON.parse(output)).toEqual({
+      hasWSClient: true,
+      hadLong: true,
+      keptLong: true,
+      keptMinimalLong: true,
+      roundTripId: '7312345678901234567'
+    });
   });
 
   it('guarantees static source scanners (env-registry & native-controls) produce identical file sets pre-build and post-build (#202)', () => {
