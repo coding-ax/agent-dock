@@ -4065,7 +4065,7 @@ export class AgentDockRuntime {
       await this.emit(id, 'status', {
         state: latest.state,
         model: effectiveModel,
-        ...(syncedReasoningEffort.hasUpdate && syncedReasoningEffort.value ? { reasoningEffort: syncedReasoningEffort.value } : {})
+        ...(syncedReasoningEffort.hasUpdate ? { reasoningEffort: syncedReasoningEffort.value ?? null } : {})
       });
       return latest;
     });

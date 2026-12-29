@@ -500,7 +500,7 @@ export function LarkAvatarWakeCommandEditor({
               models={models.data?.models ?? []}
               defaultModel={models.data?.defaultModel}
               value={normalized.model ?? ''}
-              onChange={value => update({ model: value.trim() })}
+              onChange={value => update({ model: value.trim(), reasoningEffort: '' })}
               popupWidth={380}
               showMeta
               locale={locale}
@@ -509,18 +509,20 @@ export function LarkAvatarWakeCommandEditor({
           </div>
 
           {/* Reasoning Effort */}
-          <div className="flex flex-col">
-            <span className={fieldLabelClass}>{L('推理强度', 'Reasoning Effort')}</span>
-            <CompactSelect
-              options={reasoningState.options}
-              value={reasoningState.displayValue}
-              placeholder={L('选择推理强度', 'Select reasoning effort')}
-              disabledText={L('当前 Agent 未提供推理强度', 'No reasoning options available')}
-              disabled={reasoningState.options.length === 0}
-              popupWidth={300}
-              onChange={value => update({ reasoningEffort: value })}
-            />
-          </div>
+          {reasoningState.options.length > 0 && (
+            <div className="flex flex-col">
+              <span className={fieldLabelClass}>{L('推理强度', 'Reasoning Effort')}</span>
+              <CompactSelect
+                options={reasoningState.options}
+                value={reasoningState.displayValue}
+                placeholder={L('选择推理强度', 'Select reasoning effort')}
+                disabledText={L('当前 Agent 未提供推理强度', 'No reasoning options available')}
+                disabled={reasoningState.options.length === 0}
+                popupWidth={300}
+                onChange={value => update({ reasoningEffort: value })}
+              />
+            </div>
+          )}
 
           {/* Turn Timeout */}
           <label className="flex flex-col">

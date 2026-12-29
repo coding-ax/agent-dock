@@ -2463,11 +2463,13 @@ export class AcpxAdapter {
       }
 
       const appliedEffort = await this.applyExtractedEffortOnLiveHandle(extractedEffort).catch(() => undefined);
-      if (!appliedEffort && this.agent.reasoningEffort) {
+      if (!appliedEffort && this.agent.reasoningEffort && Array.isArray(this.cachedConfigOptions) && this.cachedConfigOptions.length > 0) {
         const returnedReasoningOpt = findReasoningConfigOption(this.cachedConfigOptions);
         const supportedEfforts = collectConfigOptionValues(returnedReasoningOpt);
-        if (supportedEfforts.length > 0 && !supportedEfforts.includes(this.agent.reasoningEffort)) {
-          const clamped = typeof returnedReasoningOpt?.currentValue === 'string' && returnedReasoningOpt.currentValue.trim()
+        if (!returnedReasoningOpt || (Array.isArray(returnedReasoningOpt.options) && returnedReasoningOpt.options.length === 0)) {
+          this.agent.reasoningEffort = undefined;
+        } else if (supportedEfforts.length > 0 && !supportedEfforts.includes(this.agent.reasoningEffort)) {
+          const clamped = typeof returnedReasoningOpt.currentValue === 'string' && returnedReasoningOpt.currentValue.trim()
             ? returnedReasoningOpt.currentValue.trim()
             : undefined;
           this.agent.reasoningEffort = clamped;

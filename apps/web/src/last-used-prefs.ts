@@ -577,7 +577,7 @@ export function resolveEffectiveReasoningEffort(
   if (catalog.reasoningEfforts.length > 0) {
     return catalog.reasoningEfforts.some(item => item.id === clean) ? clean : '';
   }
-  if (!catalog.warning && catalog.source === 'acp') {
+  if (!catalog.warning && (catalog.source === 'acp' || catalog.source === 'cli')) {
     return '';
   }
   return clean;

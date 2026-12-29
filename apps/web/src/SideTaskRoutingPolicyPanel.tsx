@@ -297,7 +297,7 @@ function RoutingRuleCard({
     (rule.model || models.data?.defaultModel)
       ? formatModelDisplayId((rule.model || models.data?.defaultModel)!)
       : L('自动模型', 'Auto model'),
-    ...(rule.reasoningEffort || models.data?.defaultReasoningEffort ? [rule.reasoningEffort || models.data?.defaultReasoningEffort!] : []),
+    ...(reasoningState.options.length > 0 && (rule.reasoningEffort || models.data?.defaultReasoningEffort) ? [rule.reasoningEffort || models.data?.defaultReasoningEffort!] : []),
     ...(fallbackChain.length ? [L(`热备 ${fallbackChain.length}`, `${fallbackChain.length} backup`)] : [])
   ].join(' · ');
 
@@ -553,7 +553,7 @@ function RoutingRuleCard({
                     setCustomModelMode(true);
                     return;
                   }
-                  onChange({ model: value || undefined });
+                  onChange({ model: value || undefined, reasoningEffort: undefined });
                 }}
                 options={modelState.options}
                 placeholder={L('选择模型', 'Select model')}
@@ -562,19 +562,21 @@ function RoutingRuleCard({
             )}
           </div>
 
-          <div>
-            <div className="flex h-5 items-center">
-              <label className={labelClass}>{L('思考深度（可选）', 'Reasoning (Optional)')}</label>
+          {reasoningState.options.length > 0 && (
+            <div>
+              <div className="flex h-5 items-center">
+                <label className={labelClass}>{L('思考深度（可选）', 'Reasoning (Optional)')}</label>
+              </div>
+              <CompactSelect
+                size="sm"
+                value={reasoningState.displayValue}
+                onChange={value => onChange({ reasoningEffort: value || undefined })}
+                options={reasoningState.options}
+                placeholder={L('选择思考深度', 'Select effort')}
+                disabledText={L('暂无选项', 'No options')}
+              />
             </div>
-            <CompactSelect
-              size="sm"
-              value={reasoningState.displayValue}
-              onChange={value => onChange({ reasoningEffort: value || undefined })}
-              options={reasoningState.options}
-              placeholder={L('选择思考深度', 'Select effort')}
-              disabledText={L('暂无选项', 'No options')}
-            />
-          </div>
+          )}
         </div>
 
         {/* 热备链（扁平列表，拒绝卡片套卡片） */}

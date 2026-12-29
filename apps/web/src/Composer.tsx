@@ -516,26 +516,33 @@ export function resolveComposerReasoningState(input: {
   } = input;
   const trimmedPending = pendingReasoningEffort?.trim() || undefined;
   const trimmedCurrent = currentReasoningEffort?.trim() || undefined;
-  const concreteFallback = !trimmedPending && !trimmedCurrent && reasoningEfforts.length > 0
-    ? (reasoningEfforts.find(item => /^(?:medium|auto|default|normal|standard)$/i.test(item.id.trim())) ?? reasoningEfforts[0])
-    : undefined;
-  const activeReasoningId = trimmedPending ?? trimmedCurrent ?? concreteFallback?.id;
-  const activeReasoningLabel = activeReasoningId
-    ? (reasoningEfforts.find(item => item.id === activeReasoningId)?.name || activeReasoningId)
-    : '';
-  const pendingReasoningName = trimmedPending
-    ? (reasoningEfforts.find(item => item.id === trimmedPending)?.name || trimmedPending)
-    : undefined;
+  const hasCatalogEfforts = reasoningEfforts.length > 0;
   const reasoningCatalogLoading = !switchingReasoningEffort
     && !liveReasoningSwitchDisabled
     && refreshingModels
-    && reasoningEfforts.length === 0
+    && !hasCatalogEfforts
     && !trimmedCurrent;
+  // 仅当存在真实候选档位（或正在切换）且未禁用实时切换时才保留/展示思考深度；
+  // 模型不支持思考深度（reasoningEfforts 为空）时立即隐藏，绝不残留旧深度值。
+  const effectivePending = !liveReasoningSwitchDisabled && (switchingReasoningEffort || hasCatalogEfforts)
+    ? (trimmedPending && (!hasCatalogEfforts || reasoningEfforts.some(item => item.id === trimmedPending)) ? trimmedPending : undefined)
+    : undefined;
+  const effectiveCurrent = !liveReasoningSwitchDisabled && hasCatalogEfforts
+    ? (trimmedCurrent && reasoningEfforts.some(item => item.id === trimmedCurrent) ? trimmedCurrent : undefined)
+    : undefined;
+  const concreteFallback = !liveReasoningSwitchDisabled && !effectivePending && !effectiveCurrent && hasCatalogEfforts
+    ? (reasoningEfforts.find(item => /^(?:medium|auto|default|normal|standard)$/i.test(item.id.trim())) ?? reasoningEfforts[0])
+    : undefined;
+  const activeReasoningId = effectivePending ?? effectiveCurrent ?? concreteFallback?.id;
+  const activeReasoningLabel = activeReasoningId
+    ? (reasoningEfforts.find(item => item.id === activeReasoningId)?.name || activeReasoningId)
+    : '';
+  const pendingReasoningName = effectivePending
+    ? (reasoningEfforts.find(item => item.id === effectivePending)?.name || effectivePending)
+    : undefined;
   const showReasoningControl = Boolean(
-    activeReasoningId
-    || reasoningEfforts.length > 0
-    || reasoningCatalogLoading
-    || switchingReasoningEffort
+    !liveReasoningSwitchDisabled
+    && (activeReasoningId || hasCatalogEfforts || switchingReasoningEffort)
   );
   return {
     activeReasoningId,

@@ -137,6 +137,20 @@ describe('StewardComposer Agent -> Model -> Reasoning cascade (Issue #133)', () 
       currentModel: 'claude-opus-5-5',
       currentReasoningEffort: 'xhigh'
     });
+
+    // 无思考深度支持的新模型（空 reasoningEfforts 且无告警）不残留旧思考深度
+    expect(resolveStewardCascadeSelection({
+      steward: { model: 'gemini-pro-orchestrator-neon', reasoningEffort: 'high', availableAgents: AGENTS },
+      catalog: {
+        models: [{ id: 'gemini-pro-orchestrator-neon', name: 'Orchestrator (Neon)' }],
+        defaultModel: 'gemini-pro-orchestrator-neon',
+        reasoningEfforts: [],
+        source: 'acp'
+      }
+    })).toEqual({
+      currentModel: 'gemini-pro-orchestrator-neon',
+      currentReasoningEffort: undefined
+    });
   });
 
   it('renders Agent, Model, and Reasoning triggers in exact 3-level cascade order on Desktop without draft-only controls or native <select>', () => {

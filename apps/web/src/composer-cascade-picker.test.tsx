@@ -109,6 +109,16 @@ describe('Codex-style unified cascading model picker & graceful degradation', ()
       switchingReasoningEffort: false,
       liveReasoningSwitchDisabled: false
     })).toEqual({ hasAgentLevel: false, hasReasoningLevel: false, levelCount: 1 });
+
+    // Catalog loading with zero efforts must not show an empty placeholder reasoning column
+    expect(resolveCascadePickerLayout({
+      showAgentColumn: true,
+      agentCount: 3,
+      reasoningEffortsCount: 0,
+      reasoningCatalogLoading: true,
+      switchingReasoningEffort: false,
+      liveReasoningSwitchDisabled: false
+    })).toEqual({ hasAgentLevel: true, hasReasoningLevel: false, levelCount: 2 });
   });
 
   it('renders unified 3-level desktop cascade (Agent -> Model -> Reasoning) with ModelVendorLogo on capsule and options', () => {
@@ -502,5 +512,137 @@ describe('Codex-style unified cascading model picker & graceful degradation', ()
     expect(htmlExtra).toContain('data-variant="prismatic"');
     expect(htmlExtra).toContain('ui-reasoning-option-extra');
     expect(htmlExtra).not.toContain('border-accent bg-accent text-accent-fg');
+  });
+
+  it('hides reasoning column, divider, and stale reasoning capsule when switching to a model without reasoning support (e.g. Orchestrator (Neon))', () => {
+    setLocalePreference('zh-CN');
+    const agyModels = [
+      {
+        id: 'gemini-4-neon',
+        name: 'Gemini Neon',
+        reasoningEfforts: [
+          { id: 'low', name: 'Low' },
+          { id: 'medium', name: 'Medium' },
+          { id: 'high', name: 'High' },
+          { id: 'xhigh', name: 'Extra' }
+        ]
+      },
+      {
+        id: 'gemini-pro-orchestrator-neon',
+        name: 'Orchestrator (Neon)',
+        reasoningEfforts: []
+      }
+    ];
+
+    // Active session switched to Orchestrator (Neon) with a stale currentReasoningEffort="high"
+    const sessionOrchestrator = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(Composer, makeBaseComposerProps({
+            draft: false,
+            currentAgentId: 'antigravity',
+            models: agyModels,
+            currentModel: 'gemini-pro-orchestrator-neon',
+            reasoningEfforts: [],
+            currentReasoningEffort: 'high',
+            initialPanel: 'models'
+          }))
+        )
+      )
+    );
+    expect(sessionOrchestrator).toContain('data-cascade-variant="1-col"');
+    expect(sessionOrchestrator).toContain('data-cascade-levels="1"');
+    expect(sessionOrchestrator).toContain('data-has-reasoning="false"');
+    expect(sessionOrchestrator).not.toContain('data-testid="composer-cascade-reasoning-pane"');
+    expect(sessionOrchestrator).not.toContain('data-testid="cascade-resize-reasoning-col"');
+    expect(sessionOrchestrator).not.toContain('data-testid="composer-reasoning-trigger"');
+    expect(sessionOrchestrator).toContain('Orchestrator (Neon)');
+
+    // Draft mode with Orchestrator (Neon) collapses cleanly to 2-col-agent (Agent | Model) even with stale depth
+    const draftOrchestrator = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(Composer, makeBaseComposerProps({
+            draft: true,
+            currentAgentId: 'antigravity',
+            models: agyModels,
+            currentModel: 'gemini-pro-orchestrator-neon',
+            reasoningEfforts: [],
+            currentReasoningEffort: 'high',
+            initialPanel: 'models'
+          }))
+        )
+      )
+    );
+    expect(draftOrchestrator).toContain('data-cascade-variant="2-col-agent"');
+    expect(draftOrchestrator).toContain('data-cascade-levels="2"');
+    expect(draftOrchestrator).toContain('data-has-reasoning="false"');
+    expect(draftOrchestrator).toContain('data-testid="composer-cascade-agent-pane"');
+    expect(draftOrchestrator).toContain('data-testid="composer-cascade-model-pane"');
+    expect(draftOrchestrator).not.toContain('data-testid="composer-cascade-reasoning-pane"');
+    expect(draftOrchestrator).not.toContain('data-testid="cascade-resize-reasoning-col"');
+    expect(draftOrchestrator).not.toContain('data-testid="composer-reasoning-trigger"');
+
+    // Draft mode where per-model metadata says Orchestrator (Neon) has [] while top-level list still has efforts
+    const pickerFocusedOrchestrator = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(ComposerModelCascadePicker, {
+            showAgentColumn: true,
+            agents: [...SAMPLE_AGENTS],
+            activeAgentId: 'antigravity',
+            switchingAgent: false,
+            models: agyModels,
+            modelQuery: '',
+            onModelQueryChange: () => undefined,
+            activeModelId: 'gemini-4-neon',
+            focusedModelId: 'gemini-pro-orchestrator-neon',
+            switchingModel: false,
+            refreshingModels: false,
+            allowCustomModel: true,
+            effectiveEngine: 'acpx',
+            modelReadiness: { kind: 'ready' },
+            onModelChange: () => undefined,
+            onRefreshModels: () => undefined,
+            reasoningEfforts: agyModels[0]!.reasoningEfforts!,
+            activeReasoningId: 'xhigh',
+            switchingReasoningEffort: false,
+            reasoningCatalogLoading: false,
+            liveReasoningSwitchDisabled: false,
+            onReasoningEffortChange: () => undefined,
+            onClose: () => undefined,
+            autoFocusSearch: false
+          })
+        )
+      )
+    );
+    expect(pickerFocusedOrchestrator).toContain('data-cascade-levels="2"');
+    expect(pickerFocusedOrchestrator).toContain('data-has-reasoning="false"');
+    expect(pickerFocusedOrchestrator).not.toContain('data-testid="composer-cascade-reasoning-pane"');
+    expect(pickerFocusedOrchestrator).not.toContain('data-testid="cascade-resize-reasoning-col"');
+
+    // Switching back to Gemini Neon restores 3-col layout and prismatic Extra option
+    const draftNeon = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null,
+          createElement(Composer, makeBaseComposerProps({
+            draft: true,
+            currentAgentId: 'antigravity',
+            models: agyModels,
+            currentModel: 'gemini-4-neon',
+            reasoningEfforts: agyModels[0]!.reasoningEfforts!,
+            currentReasoningEffort: 'xhigh',
+            initialPanel: 'models'
+          }))
+        )
+      )
+    );
+    expect(draftNeon).toContain('data-cascade-variant="3-col"');
+    expect(draftNeon).toContain('data-cascade-levels="3"');
+    expect(draftNeon).toContain('data-has-reasoning="true"');
+    expect(draftNeon).toContain('data-testid="composer-cascade-reasoning-pane"');
+    expect(draftNeon).toContain('data-testid="cascade-resize-reasoning-col"');
+    expect(draftNeon).toContain('data-testid="composer-reasoning-trigger"');
+    expect(draftNeon).toContain('ui-reasoning-option-extra');
   });
 });
