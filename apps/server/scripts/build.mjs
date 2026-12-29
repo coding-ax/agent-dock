@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
+import { cpSync, existsSync, mkdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -9,14 +9,19 @@ const workspaceRoot = resolve(serverRoot, '../..');
 const webDist = resolve(workspaceRoot, 'apps/web/dist');
 const publicDir = resolve(serverRoot, 'public');
 const localRequire = createRequire(import.meta.url);
-// 飞书 SDK 携带本地补丁（patches/@larksuiteoapi__node-sdk@*.patch：WS 重连次数上限 + 指数退避）。
+// 飞书 SDK 携带本地补丁（patches/@larksuiteoapi__node-sdk@*.patch：心跳活性守护、安全断连、WS 重连次数上限 + 指数退避）。
 // pnpm patch 只在本 workspace 生效，全局安装的用户会拿到未打补丁的 SDK，因此补丁必须随包分发。
-// 方案：把已打补丁的 SDK 单独打成 dist/vendor/lark-sdk.cjs（CJS 格式，axios/ws 等依赖保持
-// external；通过 CJS banner 把 @larksuiteoapi/node-sdk 的真实 enclosing node_modules 追加到
-// module.paths，确保扁平 npm 与严格 pnpm workspace 下都无需 NODE_PATH 即可解析传递依赖），
-// 业务代码通过 src/lark/sdk.ts 加载它。
+// 方案：把已打补丁的 SDK 单独打成 dist/vendor/lark-sdk.cjs（CJS 格式，axios/ws/qs 等依赖保持
+// external，但将 SDK 自带的 protobufjs 一起内联，避免 SDK 顶层清空 protobufjs.util.Long 时污染
+// 宿主 server 的 protobufjs v8 int64 编解码；并通过 CJS banner 把 @larksuiteoapi/node-sdk 的真实
+// enclosing node_modules 追加到 module.paths，确保扁平 npm 与严格 pnpm workspace 下都无需 NODE_PATH
+// 即可解析其余传递依赖），业务代码通过 src/lark/sdk.ts 加载它。
 // 不能直接打进 ESM 主 bundle：SDK 产物混用 require 与顶层 await，会触发模块格式冲突。
-const larkSdkEntry = join(dirname(localRequire.resolve('@larksuiteoapi/node-sdk/package.json')), 'lib', 'index.js');
+const larkSdkPkgPath = localRequire.resolve('@larksuiteoapi/node-sdk/package.json');
+const larkSdkPkg = JSON.parse(readFileSync(larkSdkPkgPath, 'utf8'));
+const larkSdkEntry = join(dirname(larkSdkPkgPath), 'lib', 'index.js');
+const larkSdkRequire = createRequire(larkSdkPkgPath);
+const larkSdkExternals = Object.keys(larkSdkPkg.dependencies ?? {}).filter(dep => dep !== 'protobufjs');
 const larkSdkBanner = [
   '"use strict";',
   '(() => {',
@@ -97,21 +102,50 @@ await build({
   }]
 });
 
-// 单独把打补丁的飞书 SDK 打成 CJS vendor。SDK 的依赖（axios/ws/protobufjs/qs 等）保持 external：
-// banner 在首条外部 require 前把 @larksuiteoapi/node-sdk 的 enclosing node_modules 追加到 module.paths，
-// 兼容扁平 npm 安装与严格 pnpm 隔离布局（不依赖 hoisted NODE_PATH）。业务侧通过 src/lark/sdk.ts 加载。
+// 单独把打补丁的飞书 SDK 打成 CJS vendor。除 protobufjs 外其余依赖（axios/ws/qs 等）保持 external：
+// - protobufjs 必须内联 SDK 自己的依赖版本，防止 SDK 初始化清空 protobufjs.util.Long 污染宿主 protobufjs v8；
+// - banner 在首条外部 require 前把 @larksuiteoapi/node-sdk 的 enclosing node_modules 追加到 module.paths，
+//   兼容扁平 npm 安装与严格 pnpm 隔离布局（不依赖 hoisted NODE_PATH）。业务侧通过 src/lark/sdk.ts 加载。
 const vendorDir = resolve(serverRoot, 'dist', 'vendor');
 mkdirSync(vendorDir, { recursive: true });
-await build({
+const larkSdkOutfile = resolve(vendorDir, 'lark-sdk.cjs');
+const larkSdkBuild = await build({
   entryPoints: [larkSdkEntry],
-  outfile: resolve(vendorDir, 'lark-sdk.cjs'),
+  outfile: larkSdkOutfile,
   bundle: true,
   format: 'cjs',
   platform: 'node',
   target: 'node22',
-  packages: 'external',
+  external: larkSdkExternals,
+  metafile: true,
   banner: { js: larkSdkBanner }
 });
+
+// 构建期自检：确保产物确实内联了 @larksuiteoapi/node-sdk 自带的 protobufjs 且未把 protobufjs 留作 external，
+// 并确保本地 pnpm patch 的关键修复逻辑已经打入产物（防止未打补丁的 SDK 静默混入发布包）。
+const larkSdkOutputMeta = Object.values(larkSdkBuild.metafile.outputs)[0];
+const leakedProtobufExternals = (larkSdkOutputMeta?.imports ?? [])
+  .filter(item => item.external && /^(?:protobufjs(?:\/|$)|@protobufjs\/|long(?:\/|$))/.test(item.path))
+  .map(item => item.path);
+if (leakedProtobufExternals.length > 0) {
+  throw new Error(`dist/vendor/lark-sdk.cjs must bundle @larksuiteoapi/node-sdk's protobufjs runtime, found external: ${leakedProtobufExternals.join(', ')}`);
+}
+const expectedLarkProtobufMinimal = realpathSync(larkSdkRequire.resolve('protobufjs/minimal'));
+const bundledLarkInputs = new Set(
+  Object.keys(larkSdkBuild.metafile.inputs).map(input => {
+    const abs = resolve(process.cwd(), input);
+    try { return realpathSync(abs); } catch { return abs; }
+  })
+);
+if (!bundledLarkInputs.has(expectedLarkProtobufMinimal)) {
+  throw new Error(`dist/vendor/lark-sdk.cjs did not bundle @larksuiteoapi/node-sdk's protobufjs runtime (${expectedLarkProtobufMinimal})`);
+}
+const bundledLarkSdkCode = readFileSync(larkSdkOutfile, 'utf8');
+for (const requiredPatchMarker of ['applyReconnectOverrides', 'maxPingIntervalMs', 'cancelHandshake', 'livenessWsInstance']) {
+  if (!bundledLarkSdkCode.includes(requiredPatchMarker)) {
+    throw new Error(`dist/vendor/lark-sdk.cjs is missing expected @larksuiteoapi/node-sdk patch marker "${requiredPatchMarker}"`);
+  }
+}
 
 // 内置 ACP 适配器（Claude / Codex）随包分发。两者及其纯 JS 依赖都能完整打进单个 ESM，
 // 因此不必再把 @agentclientprotocol/* 以及它们携带的平台二进制（各数百 MB）作为

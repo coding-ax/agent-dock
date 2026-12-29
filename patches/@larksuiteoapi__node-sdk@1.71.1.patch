@@ -1,11 +1,27 @@
 diff --git a/es/index.js b/es/index.js
-index 8196d32573b247aaf3d8b66c6e9cc7df3fcdddc5..cc4f6b78b9f9cc2bf22eff2f0940af3f55bb57a0 100644
+index 8196d32573b247aaf3d8b66c6e9cc7df3fcdddc5..f34cde3ea8acd921e34a1421b59ac31239ad4a17 100644
 --- a/es/index.js
 +++ b/es/index.js
-@@ -94862,6 +94862,48 @@ class WSClient {
+@@ -94817,6 +94817,8 @@ class WSClient {
+         this.wsConfig = new WSConfig();
+         this.reconnectGeneration = 0;
+         this.isConnecting = false;
++        this.cancelHandshake = undefined;
++        this.livenessWsInstance = undefined;
+         this.reconnectInfo = {
+             lastConnectTime: 0,
+             nextConnectTime: 0,
+@@ -94862,6 +94864,95 @@ class WSClient {
          this.onReconnected = onReconnected;
          this.handshakeTimeoutMs = handshakeTimeoutMs;
          this.pingTimeoutSec = (_a = userWsConfig === null || userWsConfig === void 0 ? void 0 : userWsConfig.pingTimeout) !== null && _a !== void 0 ? _a : 0;
++        // [agent-dock patch] upper bound (ms) on server-pushed PingInterval so
++        // endpoint/pong updates cannot stretch heartbeat detection indefinitely.
++        this.maxPingIntervalMs = typeof (userWsConfig === null || userWsConfig === void 0 ? void 0 : userWsConfig.maxPingInterval) === 'number'
++            && Number.isFinite(userWsConfig.maxPingInterval)
++            && userWsConfig.maxPingInterval > 0
++            ? userWsConfig.maxPingInterval * 1000
++            : 0;
 +        // [agent-dock patch] caller-tunable reconnect policy: hard attempt cap
 +        // and exponential backoff. Persisted on the instance and re-applied
 +        // after every successful endpoint pull, since pullConnectConfig
@@ -17,9 +33,10 @@ index 8196d32573b247aaf3d8b66c6e9cc7df3fcdddc5..cc4f6b78b9f9cc2bf22eff2f0940af3f
 +        this.applyReconnectOverrides();
 +    }
 +    /**
-+     * [agent-dock patch] Re-apply caller-supplied reconnect policy over the
-+     * WSConfig. Built-in defaults (and server-pushed ClientConfig) otherwise
-+     * force an infinite, fixed-interval retry loop during long outages.
++     * [agent-dock patch] Re-apply caller-supplied reconnect policy and
++     * maxPingInterval cap over WSConfig. Built-in defaults (and server-pushed
++     * ClientConfig / pong frames) otherwise force an infinite, fixed-interval
++     * retry loop or arbitrarily long heartbeat intervals.
 +     */
 +    applyReconnectOverrides() {
 +        const overrides = {};
@@ -31,8 +48,47 @@ index 8196d32573b247aaf3d8b66c6e9cc7df3fcdddc5..cc4f6b78b9f9cc2bf22eff2f0940af3f
 +            overrides.reconnectMultiplier = this.reconnectMultiplier;
 +        if (typeof this.reconnectMaxIntervalMs === 'number' && this.reconnectMaxIntervalMs > 0)
 +            overrides.reconnectMaxIntervalMs = this.reconnectMaxIntervalMs;
++        if (this.maxPingIntervalMs > 0) {
++            const currentPingInterval = this.wsConfig.getWS('pingInterval');
++            if (typeof currentPingInterval !== 'number' || !Number.isFinite(currentPingInterval) || currentPingInterval <= 0 || currentPingInterval > this.maxPingIntervalMs)
++                overrides.pingInterval = this.maxPingIntervalMs;
++        }
 +        if (Object.keys(overrides).length)
 +            this.wsConfig.updateWs(overrides);
++    }
++    /**
++     * [agent-dock patch] Safely detach listeners, attach a no-op error handler
++     * (ws.terminate()/close() while CONNECTING emits an async 'error' on
++     * nextTick), and close or terminate the socket.
++     */
++    safeCloseSocket(wsInstance, force = true) {
++        if (!wsInstance)
++            return;
++        wsInstance.removeAllListeners();
++        wsInstance.on('error', () => { /* swallow expected close/terminate error */ });
++        try {
++            if (force) {
++                wsInstance.terminate();
++            }
++            else {
++                wsInstance.close();
++            }
++        }
++        catch ( /* best effort */_a) { /* best effort */ }
++    }
++    /**
++     * [agent-dock patch] Cancel any in-flight CONNECTING handshake attempt so
++     * close() or a newer reconnect generation cannot leak an orphan socket.
++     */
++    abortPendingHandshake() {
++        const cancel = this.cancelHandshake;
++        this.cancelHandshake = undefined;
++        if (cancel) {
++            try {
++                cancel();
++            }
++            catch ( /* best effort */_a) { /* best effort */ }
++        }
 +    }
 +    /**
 +     * [agent-dock patch] Delay before the next reconnect attempt:
@@ -51,27 +107,325 @@ index 8196d32573b247aaf3d8b66c6e9cc7df3fcdddc5..cc4f6b78b9f9cc2bf22eff2f0940af3f
      }
      /**
       * Start the pong watchdog after sending a ping. If no inbound frame
-@@ -94972,6 +95014,9 @@ class WSClient {
-                     reconnectInterval: ClientConfig.ReconnectInterval * 1000,
-                     reconnectNonce: ClientConfig.ReconnectNonce * 1000
+@@ -94877,26 +94968,52 @@ class WSClient {
+      * (e.g. ping every 30s, watchdog 3s → fires 3s after pong while the
+      * connection is fine).
+      */
+-    armLiveness() {
+-        if (!this.pingTimeoutSec)
++    armLiveness(wsInstance = this.wsConfig.getWSInstance()) {
++        if (typeof this.pingTimeoutSec !== 'number' || !Number.isFinite(this.pingTimeoutSec) || this.pingTimeoutSec <= 0)
+             return;
+-        if (this.livenessTimer)
+-            clearTimeout(this.livenessTimer);
+-        this.livenessTimer = setTimeout(() => {
+-            var _a;
++        if (!wsInstance || this.wsConfig.getWSInstance() !== wsInstance)
++            return;
++        // [agent-dock patch] Keep the deadline from the first unanswered ping
++        // instead of postponing it when pingInterval < pingTimeout.
++        if (this.livenessTimer) {
++            if (this.livenessWsInstance === wsInstance)
++                return;
++            this.clearLiveness();
++        }
++        this.livenessWsInstance = wsInstance;
++        const timer = setTimeout(() => {
++            if (this.livenessTimer !== timer)
++                return;
+             this.livenessTimer = undefined;
+-            this.logger.warn('[ws]', `no pong/inbound within ${this.pingTimeoutSec}s of last ping, terminating to trigger reconnect`);
++            this.livenessWsInstance = undefined;
++            if (this.wsConfig.getWSInstance() !== wsInstance)
++                return;
++            if (this.pingInterval) {
++                clearTimeout(this.pingInterval);
++                this.pingInterval = undefined;
++            }
++            this.logger.warn('[ws]', `no pong/inbound within ${this.pingTimeoutSec}s of first unanswered ping, terminating to trigger reconnect`);
+             try {
+-                (_a = this.wsConfig.getWSInstance()) === null || _a === void 0 ? void 0 : _a.terminate();
++                wsInstance.terminate();
++            }
++            catch ( /* best effort */_b) {
++                if (this.wsConfig.getWSInstance() === wsInstance) {
++                    this.safeCloseSocket(wsInstance, false);
++                    this.wsConfig.setWSInstance(null);
++                    this.reConnect();
++                }
+             }
+-            catch ( /* best effort */_b) { /* best effort */ }
+         }, this.pingTimeoutSec * 1000);
++        this.livenessTimer = timer;
+     }
+-    clearLiveness() {
++    clearLiveness(wsInstance) {
++        if (wsInstance && this.livenessWsInstance && this.livenessWsInstance !== wsInstance)
++            return;
+         if (this.livenessTimer) {
+             clearTimeout(this.livenessTimer);
+             this.livenessTimer = undefined;
+         }
++        this.livenessWsInstance = undefined;
+     }
+     /**
+      * Invoke a user-supplied callback safely: no-op if undefined, swallow any
+@@ -94912,7 +95029,7 @@ class WSClient {
+             this.logger.error(`[ws] ${label} callback threw`, e);
+         }
+     }
+-    pullConnectConfig() {
++    pullConnectConfig(expectedGeneration = this.reconnectGeneration) {
+         return __awaiter(this, void 0, void 0, function* () {
+             const { appId, appSecret, clientAssertionProvider, domain, } = this.wsConfig.getClient();
+             // Path component of `wsConfig.wsConfigUrl`; needed standalone to build the
+@@ -94943,13 +95060,17 @@ class WSClient {
+                 else {
+                     body.AppSecret = appSecret;
+                 }
+-                const { code, data: { URL, ClientConfig }, msg } = yield this.httpInstance.request({
++                const resp = yield this.httpInstance.request({
+                     method: "post",
+                     url,
+                     data: body,
+                     headers,
+                     timeout: 15000,
                  });
++                if (expectedGeneration !== this.reconnectGeneration) {
++                    return { ok: false, retryable: false, cancelled: true };
++                }
++                const { code, data, msg } = resp || {};
+                 if (code !== ErrorCode.ok) {
+                     const reason = code === ErrorCode.system_busy ? 'system busy' : msg;
+                     this.logger.error('[ws]', `code: ${code}, ${reason}`);
+@@ -94962,16 +95083,30 @@ class WSClient {
+                         error: `pullConnectConfig failed: code=${code}, msg=${reason}`,
+                     };
+                 }
++                const { URL, ClientConfig } = data || {};
++                if (!URL) {
++                    return { ok: false, retryable: true };
++                }
+                 const { device_id, service_id } = qs.parse(URL);
+-                this.wsConfig.updateWs({
++                const wsPatch = {
+                     connectUrl: URL,
+                     deviceId: device_id,
+                     serviceId: service_id,
+-                    pingInterval: ClientConfig.PingInterval * 1000,
+-                    reconnectCount: ClientConfig.ReconnectCount,
+-                    reconnectInterval: ClientConfig.ReconnectInterval * 1000,
+-                    reconnectNonce: ClientConfig.ReconnectNonce * 1000
+-                });
++                };
++                if (ClientConfig && typeof ClientConfig === 'object') {
++                    if (typeof ClientConfig.PingInterval === 'number' && Number.isFinite(ClientConfig.PingInterval) && ClientConfig.PingInterval > 0)
++                        wsPatch.pingInterval = ClientConfig.PingInterval * 1000;
++                    if (typeof ClientConfig.ReconnectCount === 'number' && Number.isFinite(ClientConfig.ReconnectCount))
++                        wsPatch.reconnectCount = ClientConfig.ReconnectCount;
++                    if (typeof ClientConfig.ReconnectInterval === 'number' && Number.isFinite(ClientConfig.ReconnectInterval) && ClientConfig.ReconnectInterval > 0)
++                        wsPatch.reconnectInterval = ClientConfig.ReconnectInterval * 1000;
++                    if (typeof ClientConfig.ReconnectNonce === 'number' && Number.isFinite(ClientConfig.ReconnectNonce) && ClientConfig.ReconnectNonce >= 0)
++                        wsPatch.reconnectNonce = ClientConfig.ReconnectNonce * 1000;
++                }
++                this.wsConfig.updateWs(wsPatch);
 +                // [agent-dock patch] server-pushed ClientConfig must not
-+                // clobber the caller's reconnect policy.
++                // clobber the caller's reconnect policy or maxPingInterval cap.
 +                this.applyReconnectOverrides();
                  this.logger.debug('[ws]', `get connect config success, ws url: ${URL}`);
                  return { ok: true };
              }
-@@ -95016,6 +95061,9 @@ class WSClient {
+@@ -94985,7 +95120,11 @@ class WSClient {
+             }
+         });
+     }
+-    connect() {
++    connect(expectedGeneration = this.reconnectGeneration) {
++        if (expectedGeneration !== this.reconnectGeneration) {
++            return Promise.resolve(false);
++        }
++        this.abortPendingHandshake();
+         const connectUrl = this.wsConfig.getWS('connectUrl');
+         let wsInstance;
+         try {
+@@ -95005,32 +95144,60 @@ class WSClient {
+                 if (settled)
+                     return;
+                 settled = true;
+-                if (timer)
++                if (timer) {
+                     clearTimeout(timer);
++                    timer = undefined;
++                }
++                if (this.cancelHandshake === cancel) {
++                    this.cancelHandshake = undefined;
++                }
+                 resolve(ok);
+             };
++            const cancel = () => {
++                if (settled)
++                    return;
++                this.safeCloseSocket(wsInstance, true);
++                settleOnce(false);
++            };
++            this.cancelHandshake = cancel;
+             // Optional handshake watchdog: if neither 'open' nor 'error' fires
+             // within the configured window (stuck DNS / proxy / NAT path), abort
+             // the attempt and let tryConnect treat it as a retryable failure.
+             if (this.handshakeTimeoutMs && this.handshakeTimeoutMs > 0) {
                  timer = setTimeout(() => {
++                    if (settled)
++                        return;
                      this.logger.error('[ws]', `handshake timeout after ${this.handshakeTimeoutMs}ms`);
-                     wsInstance.removeAllListeners();
-+                    // [agent-dock patch] ws.terminate() while CONNECTING emits an async 'error' event
-+                    // on nextTick; re-attach a no-op handler so it cannot crash the daemon.
-+                    wsInstance.on('error', () => { /* swallow expected abortHandshake error */ });
-                     try {
-                         wsInstance.terminate();
-                     }
-@@ -95149,16 +95197,22 @@ class WSClient {
+-                    wsInstance.removeAllListeners();
+-                    try {
+-                        wsInstance.terminate();
+-                    }
+-                    catch ( /* best effort */_a) { /* best effort */ }
++                    this.safeCloseSocket(wsInstance, true);
+                     settleOnce(false);
+                 }, this.handshakeTimeoutMs);
+             }
+-            wsInstance.on('open', () => {
++            wsInstance.once('open', () => {
++                if (settled || expectedGeneration !== this.reconnectGeneration) {
++                    this.safeCloseSocket(wsInstance, true);
++                    settleOnce(false);
++                    return;
++                }
+                 this.logger.debug('[ws]', 'ws connect success');
++                this.clearLiveness();
++                if (this.pingInterval) {
++                    clearTimeout(this.pingInterval);
++                    this.pingInterval = undefined;
++                }
+                 this.wsConfig.setWSInstance(wsInstance);
+-                this.pingLoop();
++                this.pingLoop(wsInstance);
+                 settleOnce(true);
+             });
+             wsInstance.on('error', () => {
++                if (settled)
++                    return;
+                 this.logger.error('[ws]', 'ws connect failed');
++                this.safeCloseSocket(wsInstance, true);
++                settleOnce(false);
++            });
++            wsInstance.once('close', () => {
++                if (settled)
++                    return;
+                 settleOnce(false);
+             });
+         });
+@@ -95042,36 +95209,63 @@ class WSClient {
+                 return;
+             }
+             this.isConnecting = true;
+-            // Invalidate any in-flight reconnect loops from previous sessions
++            // Invalidate any in-flight reconnect loops and pending handshakes from previous sessions
+             const currentGeneration = ++this.reconnectGeneration;
++            this.abortPendingHandshake();
+             const tryConnect = () => __awaiter(this, void 0, void 0, function* () {
++                if (currentGeneration !== this.reconnectGeneration)
++                    return { ok: false, retryable: false, cancelled: true };
+                 this.reconnectInfo.lastConnectTime = Date.now();
+-                const pullResult = yield this.pullConnectConfig();
++                const pullResult = yield this.pullConnectConfig(currentGeneration);
++                if (currentGeneration !== this.reconnectGeneration || pullResult.cancelled)
++                    return { ok: false, retryable: false, cancelled: true };
+                 if (!pullResult.ok)
+                     return pullResult;
+-                const connected = yield this.connect();
++                const connected = yield this.connect(currentGeneration);
++                if (currentGeneration !== this.reconnectGeneration)
++                    return { ok: false, retryable: false, cancelled: true };
+                 if (!connected)
+                     return { ok: false, retryable: true };
++                const activeWs = this.wsConfig.getWSInstance();
++                if (!activeWs || activeWs.readyState === WebSocket.CLOSED) {
++                    this.clearLiveness(activeWs);
++                    if (this.pingInterval) {
++                        clearTimeout(this.pingInterval);
++                        this.pingInterval = undefined;
++                    }
++                    if (activeWs)
++                        this.wsConfig.setWSInstance(null);
++                    return { ok: false, retryable: true };
++                }
+                 this.communicate();
+                 return { ok: true };
+             });
+             if (this.pingInterval) {
+                 clearTimeout(this.pingInterval);
++                this.pingInterval = undefined;
+             }
+             if (this.reconnectInterval) {
+                 clearTimeout(this.reconnectInterval);
++                this.reconnectInterval = undefined;
+             }
++            this.clearLiveness();
+             const wsInstance = this.wsConfig.getWSInstance();
+             if (isStart) {
+                 if (wsInstance) {
+-                    wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.terminate();
++                    this.safeCloseSocket(wsInstance, true);
++                    this.wsConfig.setWSInstance(null);
+                 }
+                 let result = { ok: false, retryable: true };
+                 try {
+                     result = yield tryConnect();
+                 }
+                 finally {
+-                    this.isConnecting = false;
++                    if (currentGeneration === this.reconnectGeneration) {
++                        this.isConnecting = false;
++                    }
++                }
++                if (currentGeneration !== this.reconnectGeneration || result.cancelled) {
++                    return;
+                 }
+                 if (result.ok) {
+                     this.hasEverConnected = true;
+@@ -95093,8 +95287,11 @@ class WSClient {
+                 this.logger.info('[ws]', 'ws client ready');
+                 return;
+             }
+-            const { autoReconnect, reconnectNonce, reconnectCount, reconnectInterval } = this.wsConfig.getWS();
++            const { autoReconnect, reconnectNonce } = this.wsConfig.getWS();
+             if (!autoReconnect) {
++                if (currentGeneration === this.reconnectGeneration) {
++                    this.isConnecting = false;
++                }
+                 if (!this.hasEverConnected) {
+                     this.terminalError = true;
+                     this.safeInvoke('onError', this.onError, new Error('WebSocket connect failed and autoReconnect is disabled'));
+@@ -95106,11 +95303,15 @@ class WSClient {
+                 this.safeInvoke('onReconnecting', this.onReconnecting);
+             }
+             if (wsInstance) {
+-                wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.terminate();
++                this.safeCloseSocket(wsInstance, true);
+             }
+             this.wsConfig.setWSInstance(null);
++            if (currentGeneration !== this.reconnectGeneration) {
++                return;
++            }
+             const reconnectNonceTime = reconnectNonce ? reconnectNonce * Math.random() : 0;
+             this.reconnectInterval = setTimeout(() => __awaiter(this, void 0, void 0, function* () {
++                this.reconnectInterval = undefined;
+                 (function loopReConnect(count) {
+                     return __awaiter(this, void 0, void 0, function* () {
+                         // Stale loop — a newer reConnect session has started
+@@ -95121,7 +95322,7 @@ class WSClient {
+                         this.currentReconnectAttempts = count;
+                         const result = yield tryConnect();
+                         // Re-check after async operation in case a new session started
+-                        if (currentGeneration !== this.reconnectGeneration) {
++                        if (currentGeneration !== this.reconnectGeneration || result.cancelled) {
+                             return;
+                         }
+                         // if reconnectCount < 0, the reconnect time is infinite
+@@ -95149,85 +95350,152 @@ class WSClient {
                              return;
                          }
                          this.logger.info('ws', `unable to connect to the server after trying ${count} times")`);
@@ -89,6 +443,7 @@ index 8196d32573b247aaf3d8b66c6e9cc7df3fcdddc5..cc4f6b78b9f9cc2bf22eff2f0940af3f
                          }
 +                        const backoffDelay = this.reconnectDelayMs(count, liveWs.reconnectInterval);
                          this.reconnectInterval = setTimeout(() => {
++                            this.reconnectInterval = undefined;
                              loopReConnect.bind(this)(count);
 -                        }, reconnectInterval);
 -                        this.reconnectInfo.nextConnectTime = Date.now() + reconnectInterval;
@@ -97,32 +452,242 @@ index 8196d32573b247aaf3d8b66c6e9cc7df3fcdddc5..cc4f6b78b9f9cc2bf22eff2f0940af3f
                      });
                  }).bind(this)(0);
              }), reconnectNonceTime);
-@@ -95227,6 +95281,8 @@ class WSClient {
-                     reconnectInterval: ReconnectInterval * 1000,
-                     reconnectNonce: ReconnectNonce * 1000,
-                 });
-+                // [agent-dock patch] pong 帧携带的服务端配置同样不能覆盖调用方的重连策略。
-+                this.applyReconnectOverrides();
-                 this.logger.trace('[ws]', 'update wsConfig with pong data');
+             this.reconnectInfo.nextConnectTime = Date.now() + reconnectNonceTime;
+         });
+     }
+-    pingLoop() {
++    pingLoop(ownerWs = this.wsConfig.getWSInstance()) {
++        if (!ownerWs || this.wsConfig.getWSInstance() !== ownerWs)
++            return;
++        if (ownerWs.readyState !== WebSocket.OPEN)
++            return;
+         const { serviceId, pingInterval } = this.wsConfig.getWS();
+-        const wsInstance = this.wsConfig.getWSInstance();
+-        if ((wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.readyState) === WebSocket.OPEN) {
+-            const frame = {
+-                headers: [{
+-                        key: HeaderKey.type,
+-                        value: MessageType.ping
+-                    }],
+-                service: Number(serviceId),
+-                method: FrameType.control,
+-                SeqID: 0,
+-                LogID: 0
+-            };
+-            this.sendMessage(frame);
+-            this.armLiveness();
+-            this.logger.trace('[ws]', 'ping success');
++        const frame = {
++            headers: [{
++                    key: HeaderKey.type,
++                    value: MessageType.ping
++                }],
++            service: Number(serviceId),
++            method: FrameType.control,
++            SeqID: 0,
++            LogID: 0
++        };
++        this.sendMessage(frame, ownerWs);
++        this.armLiveness(ownerWs);
++        this.logger.trace('[ws]', 'ping success');
++        const delayMs = typeof pingInterval === 'number' && Number.isFinite(pingInterval) && pingInterval > 0
++            ? pingInterval
++            : 120 * 1000;
++        if (this.pingInterval) {
++            clearTimeout(this.pingInterval);
++            this.pingInterval = undefined;
+         }
+-        this.pingInterval = setTimeout(this.pingLoop.bind(this), pingInterval);
++        const timer = setTimeout(() => {
++            if (this.pingInterval !== timer)
++                return;
++            this.pingInterval = undefined;
++            this.pingLoop(ownerWs);
++        }, delayMs);
++        this.pingInterval = timer;
+     }
+     communicate() {
+         const wsInstance = this.wsConfig.getWSInstance();
+-        wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.on('message', (buffer) => __awaiter(this, void 0, void 0, function* () {
++        if (!wsInstance)
++            return;
++        wsInstance.on('message', (buffer) => __awaiter(this, void 0, void 0, function* () {
++            if (this.wsConfig.getWSInstance() !== wsInstance)
++                return;
+             // Any inbound frame proves the connection is alive — cancel the pong
+             // watchdog (but don't re-arm; it'll be armed again on the next ping).
+-            this.clearLiveness();
+-            const data = decode(buffer);
+-            const { method } = data;
+-            if (method === FrameType.control) {
+-                yield this.handleControlData(data);
++            this.clearLiveness(wsInstance);
++            try {
++                const data = decode(buffer);
++                const { method } = data;
++                if (method === FrameType.control) {
++                    yield this.handleControlData(data, wsInstance);
++                }
++                if (method === FrameType.data) {
++                    yield this.handleEventData(data);
++                }
+             }
+-            if (method === FrameType.data) {
+-                yield this.handleEventData(data);
++            catch (e) {
++                this.logger.warn('[ws]', `failed to process inbound ws frame: ${(e === null || e === void 0 ? void 0 : e.message) || e}`);
+             }
+         }));
+-        wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.on('error', (e) => {
++        wsInstance.on('error', (e) => {
++            if (this.wsConfig.getWSInstance() !== wsInstance)
++                return;
+             this.logger.error('[ws]', 'ws error');
+         });
+-        wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.on('close', () => {
++        wsInstance.on('close', () => {
++            if (this.wsConfig.getWSInstance() !== wsInstance)
++                return;
+             this.logger.debug('[ws]', 'client closed');
+-            this.clearLiveness();
++            this.clearLiveness(wsInstance);
++            if (this.pingInterval) {
++                clearTimeout(this.pingInterval);
++                this.pingInterval = undefined;
++            }
++            this.wsConfig.setWSInstance(null);
+             this.reConnect();
+         });
+     }
+-    handleControlData(data) {
+-        var _a;
++    handleControlData(data, ownerWs) {
++        var _a, _b;
+         return __awaiter(this, void 0, void 0, function* () {
+-            const type = (_a = data.headers.find(item => item.key === HeaderKey.type)) === null || _a === void 0 ? void 0 : _a.value;
++            if (ownerWs && this.wsConfig.getWSInstance() !== ownerWs) {
++                return;
++            }
++            const type = (_b = (_a = data.headers) === null || _a === void 0 ? void 0 : _a.find(item => item.key === HeaderKey.type)) === null || _b === void 0 ? void 0 : _b.value;
+             const payload = data.payload;
+             if (type === MessageType.ping) {
+                 return;
+             }
+-            if (type === MessageType.pong && payload) {
++            if (type === MessageType.pong) {
+                 this.logger.trace('[ws]', 'receive pong');
+-                const dataString = new TextDecoder("utf-8").decode(payload);
+-                const { PingInterval, ReconnectCount, ReconnectInterval, ReconnectNonce } = JSON.parse(dataString);
+-                this.wsConfig.updateWs({
+-                    pingInterval: PingInterval * 1000,
+-                    reconnectCount: ReconnectCount,
+-                    reconnectInterval: ReconnectInterval * 1000,
+-                    reconnectNonce: ReconnectNonce * 1000,
+-                });
+-                this.logger.trace('[ws]', 'update wsConfig with pong data');
++                if (!payload || payload.byteLength === 0) {
++                    return;
++                }
++                const dataString = new TextDecoder("utf-8").decode(payload).trim();
++                if (!dataString) {
++                    return;
++                }
++                let parsed;
++                try {
++                    parsed = JSON.parse(dataString);
++                }
++                catch (e) {
++                    this.logger.warn('[ws]', `ignore invalid pong payload JSON: ${(e === null || e === void 0 ? void 0 : e.message) || e}`);
++                    return;
++                }
++                if (!parsed || typeof parsed !== 'object') {
++                    return;
++                }
++                const { PingInterval, ReconnectCount, ReconnectInterval, ReconnectNonce } = parsed;
++                const wsPatch = {};
++                if (typeof PingInterval === 'number' && Number.isFinite(PingInterval) && PingInterval > 0)
++                    wsPatch.pingInterval = PingInterval * 1000;
++                if (typeof ReconnectCount === 'number' && Number.isFinite(ReconnectCount))
++                    wsPatch.reconnectCount = ReconnectCount;
++                if (typeof ReconnectInterval === 'number' && Number.isFinite(ReconnectInterval) && ReconnectInterval > 0)
++                    wsPatch.reconnectInterval = ReconnectInterval * 1000;
++                if (typeof ReconnectNonce === 'number' && Number.isFinite(ReconnectNonce) && ReconnectNonce >= 0)
++                    wsPatch.reconnectNonce = ReconnectNonce * 1000;
++                if (Object.keys(wsPatch).length) {
++                    this.wsConfig.updateWs(wsPatch);
++                    // [agent-dock patch] pong 帧携带的服务端配置同样不能覆盖调用方的重连策略与最大心跳间隔上限。
++                    this.applyReconnectOverrides();
++                    this.logger.trace('[ws]', 'update wsConfig with pong data');
++                }
              }
          });
-@@ -95336,6 +95392,8 @@ class WSClient {
+     }
+@@ -95272,12 +95540,10 @@ class WSClient {
+             this.sendMessage(Object.assign(Object.assign({}, data), { headers: [...data.headers, { key: HeaderKey.biz_rt, value: String(startTime - endTime) }], payload: new TextEncoder().encode(JSON.stringify(respPayload)) }));
+         });
+     }
+-    sendMessage(data) {
+-        var _a;
+-        const wsInstance = this.wsConfig.getWSInstance();
+-        if ((wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.readyState) === WebSocket.OPEN) {
++    sendMessage(data, targetWs = this.wsConfig.getWSInstance()) {
++        if ((targetWs === null || targetWs === void 0 ? void 0 : targetWs.readyState) === WebSocket.OPEN) {
+             const resp = pbbp2.Frame.encode(data).finish();
+-            (_a = this.wsConfig.getWSInstance()) === null || _a === void 0 ? void 0 : _a.send(resp, (err) => {
++            targetWs.send(resp, (err) => {
+                 if (err) {
+                     this.logger.error('[ws]', 'send data failed');
+                 }
+@@ -95319,8 +95585,9 @@ class WSClient {
+      */
+     close(params = {}) {
+         const { force = false } = params;
+-        // Invalidate any in-flight reconnect loops
++        // Invalidate any in-flight reconnect loops and pending handshakes
+         this.reconnectGeneration++;
++        this.abortPendingHandshake();
+         if (this.pingInterval) {
+             clearTimeout(this.pingInterval);
+             this.pingInterval = undefined;
+@@ -95335,13 +95602,7 @@ class WSClient {
+         this.currentReconnectAttempts = 0;
          const wsInstance = this.wsConfig.getWSInstance();
          if (wsInstance) {
-             wsInstance.removeAllListeners();
-+            // [agent-dock patch] keep a no-op error handler before terminate/close to avoid unhandled 'error'.
-+            wsInstance.on('error', () => { /* swallow expected close/terminate error */ });
-             if (force) {
-                 wsInstance.terminate();
-             }
+-            wsInstance.removeAllListeners();
+-            if (force) {
+-                wsInstance.terminate();
+-            }
+-            else {
+-                wsInstance.close();
+-            }
++            this.safeCloseSocket(wsInstance, force);
+             this.wsConfig.setWSInstance(null);
+         }
+         this.logger.info('[ws]', `ws client closed manually${force ? ' (force)' : ''}`);
 diff --git a/lib/index.js b/lib/index.js
-index 07f416d716e7d773a0202306d66de41a616cdd8f..f43a827fb1c201acd7ad64aa774e59902880a0e9 100644
+index 07f416d716e7d773a0202306d66de41a616cdd8f..ee86f15b0976736b89ad7d180e302412a8a6f92f 100644
 --- a/lib/index.js
 +++ b/lib/index.js
-@@ -94880,6 +94880,48 @@ class WSClient {
+@@ -94835,6 +94835,8 @@ class WSClient {
+         this.wsConfig = new WSConfig();
+         this.reconnectGeneration = 0;
+         this.isConnecting = false;
++        this.cancelHandshake = undefined;
++        this.livenessWsInstance = undefined;
+         this.reconnectInfo = {
+             lastConnectTime: 0,
+             nextConnectTime: 0,
+@@ -94880,6 +94882,95 @@ class WSClient {
          this.onReconnected = onReconnected;
          this.handshakeTimeoutMs = handshakeTimeoutMs;
          this.pingTimeoutSec = (_a = userWsConfig === null || userWsConfig === void 0 ? void 0 : userWsConfig.pingTimeout) !== null && _a !== void 0 ? _a : 0;
++        // [agent-dock patch] upper bound (ms) on server-pushed PingInterval so
++        // endpoint/pong updates cannot stretch heartbeat detection indefinitely.
++        this.maxPingIntervalMs = typeof (userWsConfig === null || userWsConfig === void 0 ? void 0 : userWsConfig.maxPingInterval) === 'number'
++            && Number.isFinite(userWsConfig.maxPingInterval)
++            && userWsConfig.maxPingInterval > 0
++            ? userWsConfig.maxPingInterval * 1000
++            : 0;
 +        // [agent-dock patch] caller-tunable reconnect policy: hard attempt cap
 +        // and exponential backoff. Persisted on the instance and re-applied
 +        // after every successful endpoint pull, since pullConnectConfig
@@ -134,9 +699,10 @@ index 07f416d716e7d773a0202306d66de41a616cdd8f..f43a827fb1c201acd7ad64aa774e5990
 +        this.applyReconnectOverrides();
 +    }
 +    /**
-+     * [agent-dock patch] Re-apply caller-supplied reconnect policy over the
-+     * WSConfig. Built-in defaults (and server-pushed ClientConfig) otherwise
-+     * force an infinite, fixed-interval retry loop during long outages.
++     * [agent-dock patch] Re-apply caller-supplied reconnect policy and
++     * maxPingInterval cap over WSConfig. Built-in defaults (and server-pushed
++     * ClientConfig / pong frames) otherwise force an infinite, fixed-interval
++     * retry loop or arbitrarily long heartbeat intervals.
 +     */
 +    applyReconnectOverrides() {
 +        const overrides = {};
@@ -148,8 +714,47 @@ index 07f416d716e7d773a0202306d66de41a616cdd8f..f43a827fb1c201acd7ad64aa774e5990
 +            overrides.reconnectMultiplier = this.reconnectMultiplier;
 +        if (typeof this.reconnectMaxIntervalMs === 'number' && this.reconnectMaxIntervalMs > 0)
 +            overrides.reconnectMaxIntervalMs = this.reconnectMaxIntervalMs;
++        if (this.maxPingIntervalMs > 0) {
++            const currentPingInterval = this.wsConfig.getWS('pingInterval');
++            if (typeof currentPingInterval !== 'number' || !Number.isFinite(currentPingInterval) || currentPingInterval <= 0 || currentPingInterval > this.maxPingIntervalMs)
++                overrides.pingInterval = this.maxPingIntervalMs;
++        }
 +        if (Object.keys(overrides).length)
 +            this.wsConfig.updateWs(overrides);
++    }
++    /**
++     * [agent-dock patch] Safely detach listeners, attach a no-op error handler
++     * (ws.terminate()/close() while CONNECTING emits an async 'error' on
++     * nextTick), and close or terminate the socket.
++     */
++    safeCloseSocket(wsInstance, force = true) {
++        if (!wsInstance)
++            return;
++        wsInstance.removeAllListeners();
++        wsInstance.on('error', () => { /* swallow expected close/terminate error */ });
++        try {
++            if (force) {
++                wsInstance.terminate();
++            }
++            else {
++                wsInstance.close();
++            }
++        }
++        catch ( /* best effort */_a) { /* best effort */ }
++    }
++    /**
++     * [agent-dock patch] Cancel any in-flight CONNECTING handshake attempt so
++     * close() or a newer reconnect generation cannot leak an orphan socket.
++     */
++    abortPendingHandshake() {
++        const cancel = this.cancelHandshake;
++        this.cancelHandshake = undefined;
++        if (cancel) {
++            try {
++                cancel();
++            }
++            catch ( /* best effort */_a) { /* best effort */ }
++        }
 +    }
 +    /**
 +     * [agent-dock patch] Delay before the next attempt:
@@ -168,27 +773,325 @@ index 07f416d716e7d773a0202306d66de41a616cdd8f..f43a827fb1c201acd7ad64aa774e5990
      }
      /**
       * Start the pong watchdog after sending a ping. If no inbound frame
-@@ -94990,6 +95032,9 @@ class WSClient {
-                     reconnectInterval: ClientConfig.ReconnectInterval * 1000,
-                     reconnectNonce: ClientConfig.ReconnectNonce * 1000
+@@ -94895,26 +94986,52 @@ class WSClient {
+      * (e.g. ping every 30s, watchdog 3s → fires 3s after pong while the
+      * connection is fine).
+      */
+-    armLiveness() {
+-        if (!this.pingTimeoutSec)
++    armLiveness(wsInstance = this.wsConfig.getWSInstance()) {
++        if (typeof this.pingTimeoutSec !== 'number' || !Number.isFinite(this.pingTimeoutSec) || this.pingTimeoutSec <= 0)
+             return;
+-        if (this.livenessTimer)
+-            clearTimeout(this.livenessTimer);
+-        this.livenessTimer = setTimeout(() => {
+-            var _a;
++        if (!wsInstance || this.wsConfig.getWSInstance() !== wsInstance)
++            return;
++        // [agent-dock patch] Keep the deadline from the first unanswered ping
++        // instead of postponing it when pingInterval < pingTimeout.
++        if (this.livenessTimer) {
++            if (this.livenessWsInstance === wsInstance)
++                return;
++            this.clearLiveness();
++        }
++        this.livenessWsInstance = wsInstance;
++        const timer = setTimeout(() => {
++            if (this.livenessTimer !== timer)
++                return;
+             this.livenessTimer = undefined;
+-            this.logger.warn('[ws]', `no pong/inbound within ${this.pingTimeoutSec}s of last ping, terminating to trigger reconnect`);
++            this.livenessWsInstance = undefined;
++            if (this.wsConfig.getWSInstance() !== wsInstance)
++                return;
++            if (this.pingInterval) {
++                clearTimeout(this.pingInterval);
++                this.pingInterval = undefined;
++            }
++            this.logger.warn('[ws]', `no pong/inbound within ${this.pingTimeoutSec}s of first unanswered ping, terminating to trigger reconnect`);
+             try {
+-                (_a = this.wsConfig.getWSInstance()) === null || _a === void 0 ? void 0 : _a.terminate();
++                wsInstance.terminate();
++            }
++            catch ( /* best effort */_b) {
++                if (this.wsConfig.getWSInstance() === wsInstance) {
++                    this.safeCloseSocket(wsInstance, false);
++                    this.wsConfig.setWSInstance(null);
++                    this.reConnect();
++                }
+             }
+-            catch ( /* best effort */_b) { /* best effort */ }
+         }, this.pingTimeoutSec * 1000);
++        this.livenessTimer = timer;
+     }
+-    clearLiveness() {
++    clearLiveness(wsInstance) {
++        if (wsInstance && this.livenessWsInstance && this.livenessWsInstance !== wsInstance)
++            return;
+         if (this.livenessTimer) {
+             clearTimeout(this.livenessTimer);
+             this.livenessTimer = undefined;
+         }
++        this.livenessWsInstance = undefined;
+     }
+     /**
+      * Invoke a user-supplied callback safely: no-op if undefined, swallow any
+@@ -94930,7 +95047,7 @@ class WSClient {
+             this.logger.error(`[ws] ${label} callback threw`, e);
+         }
+     }
+-    pullConnectConfig() {
++    pullConnectConfig(expectedGeneration = this.reconnectGeneration) {
+         return __awaiter(this, void 0, void 0, function* () {
+             const { appId, appSecret, clientAssertionProvider, domain, } = this.wsConfig.getClient();
+             // Path component of `wsConfig.wsConfigUrl`; needed standalone to build the
+@@ -94961,13 +95078,17 @@ class WSClient {
+                 else {
+                     body.AppSecret = appSecret;
+                 }
+-                const { code, data: { URL, ClientConfig }, msg } = yield this.httpInstance.request({
++                const resp = yield this.httpInstance.request({
+                     method: "post",
+                     url,
+                     data: body,
+                     headers,
+                     timeout: 15000,
                  });
++                if (expectedGeneration !== this.reconnectGeneration) {
++                    return { ok: false, retryable: false, cancelled: true };
++                }
++                const { code, data, msg } = resp || {};
+                 if (code !== ErrorCode.ok) {
+                     const reason = code === ErrorCode.system_busy ? 'system busy' : msg;
+                     this.logger.error('[ws]', `code: ${code}, ${reason}`);
+@@ -94980,16 +95101,30 @@ class WSClient {
+                         error: `pullConnectConfig failed: code=${code}, msg=${reason}`,
+                     };
+                 }
++                const { URL, ClientConfig } = data || {};
++                if (!URL) {
++                    return { ok: false, retryable: true };
++                }
+                 const { device_id, service_id } = qs__default["default"].parse(URL);
+-                this.wsConfig.updateWs({
++                const wsPatch = {
+                     connectUrl: URL,
+                     deviceId: device_id,
+                     serviceId: service_id,
+-                    pingInterval: ClientConfig.PingInterval * 1000,
+-                    reconnectCount: ClientConfig.ReconnectCount,
+-                    reconnectInterval: ClientConfig.ReconnectInterval * 1000,
+-                    reconnectNonce: ClientConfig.ReconnectNonce * 1000
+-                });
++                };
++                if (ClientConfig && typeof ClientConfig === 'object') {
++                    if (typeof ClientConfig.PingInterval === 'number' && Number.isFinite(ClientConfig.PingInterval) && ClientConfig.PingInterval > 0)
++                        wsPatch.pingInterval = ClientConfig.PingInterval * 1000;
++                    if (typeof ClientConfig.ReconnectCount === 'number' && Number.isFinite(ClientConfig.ReconnectCount))
++                        wsPatch.reconnectCount = ClientConfig.ReconnectCount;
++                    if (typeof ClientConfig.ReconnectInterval === 'number' && Number.isFinite(ClientConfig.ReconnectInterval) && ClientConfig.ReconnectInterval > 0)
++                        wsPatch.reconnectInterval = ClientConfig.ReconnectInterval * 1000;
++                    if (typeof ClientConfig.ReconnectNonce === 'number' && Number.isFinite(ClientConfig.ReconnectNonce) && ClientConfig.ReconnectNonce >= 0)
++                        wsPatch.reconnectNonce = ClientConfig.ReconnectNonce * 1000;
++                }
++                this.wsConfig.updateWs(wsPatch);
 +                // [agent-dock patch] server-pushed ClientConfig must not
-+                // clobber the caller's reconnect policy.
++                // clobber the caller's reconnect policy or maxPingInterval cap.
 +                this.applyReconnectOverrides();
                  this.logger.debug('[ws]', `get connect config success, ws url: ${URL}`);
                  return { ok: true };
              }
-@@ -95034,6 +95079,9 @@ class WSClient {
+@@ -95003,7 +95138,11 @@ class WSClient {
+             }
+         });
+     }
+-    connect() {
++    connect(expectedGeneration = this.reconnectGeneration) {
++        if (expectedGeneration !== this.reconnectGeneration) {
++            return Promise.resolve(false);
++        }
++        this.abortPendingHandshake();
+         const connectUrl = this.wsConfig.getWS('connectUrl');
+         let wsInstance;
+         try {
+@@ -95023,32 +95162,60 @@ class WSClient {
+                 if (settled)
+                     return;
+                 settled = true;
+-                if (timer)
++                if (timer) {
+                     clearTimeout(timer);
++                    timer = undefined;
++                }
++                if (this.cancelHandshake === cancel) {
++                    this.cancelHandshake = undefined;
++                }
+                 resolve(ok);
+             };
++            const cancel = () => {
++                if (settled)
++                    return;
++                this.safeCloseSocket(wsInstance, true);
++                settleOnce(false);
++            };
++            this.cancelHandshake = cancel;
+             // Optional handshake watchdog: if neither 'open' nor 'error' fires
+             // within the configured window (stuck DNS / proxy / NAT path), abort
+             // the attempt and let tryConnect treat it as a retryable failure.
+             if (this.handshakeTimeoutMs && this.handshakeTimeoutMs > 0) {
                  timer = setTimeout(() => {
++                    if (settled)
++                        return;
                      this.logger.error('[ws]', `handshake timeout after ${this.handshakeTimeoutMs}ms`);
-                     wsInstance.removeAllListeners();
-+                    // [agent-dock patch] ws.terminate() while CONNECTING emits an async 'error' event
-+                    // on nextTick; re-attach a no-op handler so it cannot crash the daemon.
-+                    wsInstance.on('error', () => { /* swallow expected abortHandshake error */ });
-                     try {
-                         wsInstance.terminate();
-                     }
-@@ -95167,16 +95215,22 @@ class WSClient {
+-                    wsInstance.removeAllListeners();
+-                    try {
+-                        wsInstance.terminate();
+-                    }
+-                    catch ( /* best effort */_a) { /* best effort */ }
++                    this.safeCloseSocket(wsInstance, true);
+                     settleOnce(false);
+                 }, this.handshakeTimeoutMs);
+             }
+-            wsInstance.on('open', () => {
++            wsInstance.once('open', () => {
++                if (settled || expectedGeneration !== this.reconnectGeneration) {
++                    this.safeCloseSocket(wsInstance, true);
++                    settleOnce(false);
++                    return;
++                }
+                 this.logger.debug('[ws]', 'ws connect success');
++                this.clearLiveness();
++                if (this.pingInterval) {
++                    clearTimeout(this.pingInterval);
++                    this.pingInterval = undefined;
++                }
+                 this.wsConfig.setWSInstance(wsInstance);
+-                this.pingLoop();
++                this.pingLoop(wsInstance);
+                 settleOnce(true);
+             });
+             wsInstance.on('error', () => {
++                if (settled)
++                    return;
+                 this.logger.error('[ws]', 'ws connect failed');
++                this.safeCloseSocket(wsInstance, true);
++                settleOnce(false);
++            });
++            wsInstance.once('close', () => {
++                if (settled)
++                    return;
+                 settleOnce(false);
+             });
+         });
+@@ -95060,36 +95227,63 @@ class WSClient {
+                 return;
+             }
+             this.isConnecting = true;
+-            // Invalidate any in-flight reconnect loops from previous sessions
++            // Invalidate any in-flight reconnect loops and pending handshakes from previous sessions
+             const currentGeneration = ++this.reconnectGeneration;
++            this.abortPendingHandshake();
+             const tryConnect = () => __awaiter(this, void 0, void 0, function* () {
++                if (currentGeneration !== this.reconnectGeneration)
++                    return { ok: false, retryable: false, cancelled: true };
+                 this.reconnectInfo.lastConnectTime = Date.now();
+-                const pullResult = yield this.pullConnectConfig();
++                const pullResult = yield this.pullConnectConfig(currentGeneration);
++                if (currentGeneration !== this.reconnectGeneration || pullResult.cancelled)
++                    return { ok: false, retryable: false, cancelled: true };
+                 if (!pullResult.ok)
+                     return pullResult;
+-                const connected = yield this.connect();
++                const connected = yield this.connect(currentGeneration);
++                if (currentGeneration !== this.reconnectGeneration)
++                    return { ok: false, retryable: false, cancelled: true };
+                 if (!connected)
+                     return { ok: false, retryable: true };
++                const activeWs = this.wsConfig.getWSInstance();
++                if (!activeWs || activeWs.readyState === WebSocket__default["default"].CLOSED) {
++                    this.clearLiveness(activeWs);
++                    if (this.pingInterval) {
++                        clearTimeout(this.pingInterval);
++                        this.pingInterval = undefined;
++                    }
++                    if (activeWs)
++                        this.wsConfig.setWSInstance(null);
++                    return { ok: false, retryable: true };
++                }
+                 this.communicate();
+                 return { ok: true };
+             });
+             if (this.pingInterval) {
+                 clearTimeout(this.pingInterval);
++                this.pingInterval = undefined;
+             }
+             if (this.reconnectInterval) {
+                 clearTimeout(this.reconnectInterval);
++                this.reconnectInterval = undefined;
+             }
++            this.clearLiveness();
+             const wsInstance = this.wsConfig.getWSInstance();
+             if (isStart) {
+                 if (wsInstance) {
+-                    wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.terminate();
++                    this.safeCloseSocket(wsInstance, true);
++                    this.wsConfig.setWSInstance(null);
+                 }
+                 let result = { ok: false, retryable: true };
+                 try {
+                     result = yield tryConnect();
+                 }
+                 finally {
+-                    this.isConnecting = false;
++                    if (currentGeneration === this.reconnectGeneration) {
++                        this.isConnecting = false;
++                    }
++                }
++                if (currentGeneration !== this.reconnectGeneration || result.cancelled) {
++                    return;
+                 }
+                 if (result.ok) {
+                     this.hasEverConnected = true;
+@@ -95111,8 +95305,11 @@ class WSClient {
+                 this.logger.info('[ws]', 'ws client ready');
+                 return;
+             }
+-            const { autoReconnect, reconnectNonce, reconnectCount, reconnectInterval } = this.wsConfig.getWS();
++            const { autoReconnect, reconnectNonce } = this.wsConfig.getWS();
+             if (!autoReconnect) {
++                if (currentGeneration === this.reconnectGeneration) {
++                    this.isConnecting = false;
++                }
+                 if (!this.hasEverConnected) {
+                     this.terminalError = true;
+                     this.safeInvoke('onError', this.onError, new Error('WebSocket connect failed and autoReconnect is disabled'));
+@@ -95124,11 +95321,15 @@ class WSClient {
+                 this.safeInvoke('onReconnecting', this.onReconnecting);
+             }
+             if (wsInstance) {
+-                wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.terminate();
++                this.safeCloseSocket(wsInstance, true);
+             }
+             this.wsConfig.setWSInstance(null);
++            if (currentGeneration !== this.reconnectGeneration) {
++                return;
++            }
+             const reconnectNonceTime = reconnectNonce ? reconnectNonce * Math.random() : 0;
+             this.reconnectInterval = setTimeout(() => __awaiter(this, void 0, void 0, function* () {
++                this.reconnectInterval = undefined;
+                 (function loopReConnect(count) {
+                     return __awaiter(this, void 0, void 0, function* () {
+                         // Stale loop — a newer reConnect session has started
+@@ -95139,7 +95340,7 @@ class WSClient {
+                         this.currentReconnectAttempts = count;
+                         const result = yield tryConnect();
+                         // Re-check after async operation in case a new session started
+-                        if (currentGeneration !== this.reconnectGeneration) {
++                        if (currentGeneration !== this.reconnectGeneration || result.cancelled) {
+                             return;
+                         }
+                         // if reconnectCount < 0, the reconnect time is infinite
+@@ -95167,85 +95368,152 @@ class WSClient {
                              return;
                          }
                          this.logger.info('ws', `unable to connect to the server after trying ${count} times")`);
@@ -206,6 +1109,7 @@ index 07f416d716e7d773a0202306d66de41a616cdd8f..f43a827fb1c201acd7ad64aa774e5990
                          }
 +                        const backoffDelay = this.reconnectDelayMs(count, liveWs.reconnectInterval);
                          this.reconnectInterval = setTimeout(() => {
++                            this.reconnectInterval = undefined;
                              loopReConnect.bind(this)(count);
 -                        }, reconnectInterval);
 -                        this.reconnectInfo.nextConnectTime = Date.now() + reconnectInterval;
@@ -214,32 +1118,232 @@ index 07f416d716e7d773a0202306d66de41a616cdd8f..f43a827fb1c201acd7ad64aa774e5990
                      });
                  }).bind(this)(0);
              }), reconnectNonceTime);
-@@ -95245,6 +95299,8 @@ class WSClient {
-                     reconnectInterval: ReconnectInterval * 1000,
-                     reconnectNonce: ReconnectNonce * 1000,
-                 });
-+                // [agent-dock patch] pong 帧携带的服务端配置同样不能覆盖调用方的重连策略。
-+                this.applyReconnectOverrides();
-                 this.logger.trace('[ws]', 'update wsConfig with pong data');
+             this.reconnectInfo.nextConnectTime = Date.now() + reconnectNonceTime;
+         });
+     }
+-    pingLoop() {
++    pingLoop(ownerWs = this.wsConfig.getWSInstance()) {
++        if (!ownerWs || this.wsConfig.getWSInstance() !== ownerWs)
++            return;
++        if (ownerWs.readyState !== WebSocket__default["default"].OPEN)
++            return;
+         const { serviceId, pingInterval } = this.wsConfig.getWS();
+-        const wsInstance = this.wsConfig.getWSInstance();
+-        if ((wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.readyState) === WebSocket__default["default"].OPEN) {
+-            const frame = {
+-                headers: [{
+-                        key: HeaderKey.type,
+-                        value: MessageType.ping
+-                    }],
+-                service: Number(serviceId),
+-                method: FrameType.control,
+-                SeqID: 0,
+-                LogID: 0
+-            };
+-            this.sendMessage(frame);
+-            this.armLiveness();
+-            this.logger.trace('[ws]', 'ping success');
++        const frame = {
++            headers: [{
++                    key: HeaderKey.type,
++                    value: MessageType.ping
++                }],
++            service: Number(serviceId),
++            method: FrameType.control,
++            SeqID: 0,
++            LogID: 0
++        };
++        this.sendMessage(frame, ownerWs);
++        this.armLiveness(ownerWs);
++        this.logger.trace('[ws]', 'ping success');
++        const delayMs = typeof pingInterval === 'number' && Number.isFinite(pingInterval) && pingInterval > 0
++            ? pingInterval
++            : 120 * 1000;
++        if (this.pingInterval) {
++            clearTimeout(this.pingInterval);
++            this.pingInterval = undefined;
+         }
+-        this.pingInterval = setTimeout(this.pingLoop.bind(this), pingInterval);
++        const timer = setTimeout(() => {
++            if (this.pingInterval !== timer)
++                return;
++            this.pingInterval = undefined;
++            this.pingLoop(ownerWs);
++        }, delayMs);
++        this.pingInterval = timer;
+     }
+     communicate() {
+         const wsInstance = this.wsConfig.getWSInstance();
+-        wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.on('message', (buffer) => __awaiter(this, void 0, void 0, function* () {
++        if (!wsInstance)
++            return;
++        wsInstance.on('message', (buffer) => __awaiter(this, void 0, void 0, function* () {
++            if (this.wsConfig.getWSInstance() !== wsInstance)
++                return;
+             // Any inbound frame proves the connection is alive — cancel the pong
+             // watchdog (but don't re-arm; it'll be armed again on the next ping).
+-            this.clearLiveness();
+-            const data = decode(buffer);
+-            const { method } = data;
+-            if (method === FrameType.control) {
+-                yield this.handleControlData(data);
++            this.clearLiveness(wsInstance);
++            try {
++                const data = decode(buffer);
++                const { method } = data;
++                if (method === FrameType.control) {
++                    yield this.handleControlData(data, wsInstance);
++                }
++                if (method === FrameType.data) {
++                    yield this.handleEventData(data);
++                }
+             }
+-            if (method === FrameType.data) {
+-                yield this.handleEventData(data);
++            catch (e) {
++                this.logger.warn('[ws]', `failed to process inbound ws frame: ${(e === null || e === void 0 ? void 0 : e.message) || e}`);
+             }
+         }));
+-        wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.on('error', (e) => {
++        wsInstance.on('error', (e) => {
++            if (this.wsConfig.getWSInstance() !== wsInstance)
++                return;
+             this.logger.error('[ws]', 'ws error');
+         });
+-        wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.on('close', () => {
++        wsInstance.on('close', () => {
++            if (this.wsConfig.getWSInstance() !== wsInstance)
++                return;
+             this.logger.debug('[ws]', 'client closed');
+-            this.clearLiveness();
++            this.clearLiveness(wsInstance);
++            if (this.pingInterval) {
++                clearTimeout(this.pingInterval);
++                this.pingInterval = undefined;
++            }
++            this.wsConfig.setWSInstance(null);
+             this.reConnect();
+         });
+     }
+-    handleControlData(data) {
+-        var _a;
++    handleControlData(data, ownerWs) {
++        var _a, _b;
+         return __awaiter(this, void 0, void 0, function* () {
+-            const type = (_a = data.headers.find(item => item.key === HeaderKey.type)) === null || _a === void 0 ? void 0 : _a.value;
++            if (ownerWs && this.wsConfig.getWSInstance() !== ownerWs) {
++                return;
++            }
++            const type = (_b = (_a = data.headers) === null || _a === void 0 ? void 0 : _a.find(item => item.key === HeaderKey.type)) === null || _b === void 0 ? void 0 : _b.value;
+             const payload = data.payload;
+             if (type === MessageType.ping) {
+                 return;
+             }
+-            if (type === MessageType.pong && payload) {
++            if (type === MessageType.pong) {
+                 this.logger.trace('[ws]', 'receive pong');
+-                const dataString = new TextDecoder("utf-8").decode(payload);
+-                const { PingInterval, ReconnectCount, ReconnectInterval, ReconnectNonce } = JSON.parse(dataString);
+-                this.wsConfig.updateWs({
+-                    pingInterval: PingInterval * 1000,
+-                    reconnectCount: ReconnectCount,
+-                    reconnectInterval: ReconnectInterval * 1000,
+-                    reconnectNonce: ReconnectNonce * 1000,
+-                });
+-                this.logger.trace('[ws]', 'update wsConfig with pong data');
++                if (!payload || payload.byteLength === 0) {
++                    return;
++                }
++                const dataString = new TextDecoder("utf-8").decode(payload).trim();
++                if (!dataString) {
++                    return;
++                }
++                let parsed;
++                try {
++                    parsed = JSON.parse(dataString);
++                }
++                catch (e) {
++                    this.logger.warn('[ws]', `ignore invalid pong payload JSON: ${(e === null || e === void 0 ? void 0 : e.message) || e}`);
++                    return;
++                }
++                if (!parsed || typeof parsed !== 'object') {
++                    return;
++                }
++                const { PingInterval, ReconnectCount, ReconnectInterval, ReconnectNonce } = parsed;
++                const wsPatch = {};
++                if (typeof PingInterval === 'number' && Number.isFinite(PingInterval) && PingInterval > 0)
++                    wsPatch.pingInterval = PingInterval * 1000;
++                if (typeof ReconnectCount === 'number' && Number.isFinite(ReconnectCount))
++                    wsPatch.reconnectCount = ReconnectCount;
++                if (typeof ReconnectInterval === 'number' && Number.isFinite(ReconnectInterval) && ReconnectInterval > 0)
++                    wsPatch.reconnectInterval = ReconnectInterval * 1000;
++                if (typeof ReconnectNonce === 'number' && Number.isFinite(ReconnectNonce) && ReconnectNonce >= 0)
++                    wsPatch.reconnectNonce = ReconnectNonce * 1000;
++                if (Object.keys(wsPatch).length) {
++                    this.wsConfig.updateWs(wsPatch);
++                    // [agent-dock patch] pong 帧携带的服务端配置同样不能覆盖调用方的重连策略与最大心跳间隔上限。
++                    this.applyReconnectOverrides();
++                    this.logger.trace('[ws]', 'update wsConfig with pong data');
++                }
              }
          });
-@@ -95354,6 +95410,8 @@ class WSClient {
+     }
+@@ -95290,12 +95558,10 @@ class WSClient {
+             this.sendMessage(Object.assign(Object.assign({}, data), { headers: [...data.headers, { key: HeaderKey.biz_rt, value: String(startTime - endTime) }], payload: new TextEncoder().encode(JSON.stringify(respPayload)) }));
+         });
+     }
+-    sendMessage(data) {
+-        var _a;
+-        const wsInstance = this.wsConfig.getWSInstance();
+-        if ((wsInstance === null || wsInstance === void 0 ? void 0 : wsInstance.readyState) === WebSocket__default["default"].OPEN) {
++    sendMessage(data, targetWs = this.wsConfig.getWSInstance()) {
++        if ((targetWs === null || targetWs === void 0 ? void 0 : targetWs.readyState) === WebSocket__default["default"].OPEN) {
+             const resp = pbbp2.Frame.encode(data).finish();
+-            (_a = this.wsConfig.getWSInstance()) === null || _a === void 0 ? void 0 : _a.send(resp, (err) => {
++            targetWs.send(resp, (err) => {
+                 if (err) {
+                     this.logger.error('[ws]', 'send data failed');
+                 }
+@@ -95337,8 +95603,9 @@ class WSClient {
+      */
+     close(params = {}) {
+         const { force = false } = params;
+-        // Invalidate any in-flight reconnect loops
++        // Invalidate any in-flight reconnect loops and pending handshakes
+         this.reconnectGeneration++;
++        this.abortPendingHandshake();
+         if (this.pingInterval) {
+             clearTimeout(this.pingInterval);
+             this.pingInterval = undefined;
+@@ -95353,13 +95620,7 @@ class WSClient {
+         this.currentReconnectAttempts = 0;
          const wsInstance = this.wsConfig.getWSInstance();
          if (wsInstance) {
-             wsInstance.removeAllListeners();
-+            // [agent-dock patch] keep a no-op error handler before terminate/close to avoid unhandled 'error'.
-+            wsInstance.on('error', () => { /* swallow expected close/terminate error */ });
-             if (force) {
-                 wsInstance.terminate();
-             }
+-            wsInstance.removeAllListeners();
+-            if (force) {
+-                wsInstance.terminate();
+-            }
+-            else {
+-                wsInstance.close();
+-            }
++            this.safeCloseSocket(wsInstance, force);
+             this.wsConfig.setWSInstance(null);
+         }
+         this.logger.info('[ws]', `ws client closed manually${force ? ' (force)' : ''}`);
 diff --git a/types/index.d.ts b/types/index.d.ts
-index 28fb275dc1d0141b561fd044913364de04cc2da8..4e0269d8a4191e38744b462ecddf956cabd1350a 100644
+index 28fb275dc1d0141b561fd044913364de04cc2da8..2d859dc2ffcaddec2ab1c3e02fca711d7918a3f5 100644
 --- a/types/index.d.ts
 +++ b/types/index.d.ts
-@@ -312307,6 +312307,28 @@ interface WSConfigOverrides {
+@@ -312307,6 +312307,34 @@ interface WSConfigOverrides {
       * errors.
       */
      pingTimeout?: number;
++    /**
++     * [agent-dock patch] Seconds. Upper bound applied to server-pushed
++     * `PingInterval` values (from `pullConnectConfig` and `pong` frames) so
++     * heartbeat detection cannot be stretched arbitrarily long.
++     */
++    maxPingInterval?: number;
 +    /**
 +     * [agent-dock patch] Maximum consecutive reconnect attempts before the
 +     * client gives up and fires `onError`. -1 (or unset) keeps the SDK default

@@ -6,7 +6,7 @@ settings:
 
 patchedDependencies:
   '@larksuiteoapi/node-sdk@1.71.1':
-    hash: 9cec326fc83ff8e409b0833e57d86951d12795108d6e45774d80f79007fc75aa
+    hash: ac92076a5ad52aac48ccfcfd27ef7ec098325daa83397a4edb3cb47654b0944d
     path: patches/@larksuiteoapi__node-sdk@1.71.1.patch
   acpx@0.27.4:
     hash: c0cfce12b03b848885373348ffc390cdc52f919fcb956dcdece3e66ad435f1f6
@@ -36,7 +36,7 @@ importers:
         version: link:packages/storage
       '@larksuiteoapi/node-sdk':
         specifier: ^1.71.1
-        version: 1.71.1(patch_hash=9cec326fc83ff8e409b0833e57d86951d12795108d6e45774d80f79007fc75aa)
+        version: 1.71.1(patch_hash=ac92076a5ad52aac48ccfcfd27ef7ec098325daa83397a4edb3cb47654b0944d)
       '@types/node':
         specifier: 22.20.5
         version: 22.20.5
@@ -73,7 +73,7 @@ importers:
         version: 11.4.1
       '@larksuiteoapi/node-sdk':
         specifier: ^1.71.1
-        version: 1.71.1(patch_hash=9cec326fc83ff8e409b0833e57d86951d12795108d6e45774d80f79007fc75aa)
+        version: 1.71.1(patch_hash=ac92076a5ad52aac48ccfcfd27ef7ec098325daa83397a4edb3cb47654b0944d)
       '@openclaw/fs-safe':
         specifier: 0.32.0
         version: 0.32.0
@@ -6333,7 +6333,7 @@ snapshots:
       '@jridgewell/resolve-uri': 3.1.2
       '@jridgewell/sourcemap-codec': 1.6.0
 
-  '@larksuiteoapi/node-sdk@1.71.1(patch_hash=9cec326fc83ff8e409b0833e57d86951d12795108d6e45774d80f79007fc75aa)':
+  '@larksuiteoapi/node-sdk@1.71.1(patch_hash=ac92076a5ad52aac48ccfcfd27ef7ec098325daa83397a4edb3cb47654b0944d)':
     dependencies:
       axios: 1.18.1
       lodash.identity: 3.0.0
