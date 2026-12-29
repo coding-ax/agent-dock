@@ -68,61 +68,66 @@ function ndjsonResponse(lines: unknown[], status = 200): Response {
 describe('VoiceSecretBox & redaction', () => {
   it('encrypts secrets at rest in ConfigRepository, never leaks plaintext in public projection, and honors sentinel/clear', async () => {
     const repo = createMemoryConfigRepo();
-    const service = new VoiceService({ config: repo, encryptionSecret: 'test-fixed-secret' });
+    const modelsDir = await mkdtemp(join(tmpdir(), 'agentdock-voice-secret-test-'));
+    try {
+      const service = new VoiceService({ config: repo, modelsDir, encryptionSecret: 'test-fixed-secret' });
 
-    const saved = await service.saveConfig({
-      enabled: true,
-      ttsProvider: 'volcengine',
-      volcengine: {
-        authMode: 'app-access',
-        appId: '1234567890',
-        accessToken: 'volc_secret_token_998877',
-        resourceId: 'seed-tts-2.0',
-        speaker: 'zh_female_vv_uranus_bigtts'
-      },
-      openai: {
-        apiKey: 'sk-openai-voice-secret-xyz'
-      },
-      stt: {
-        provider: 'openai',
-        apiKey: 'sk-stt-secret-abc'
-      }
-    });
+      const saved = await service.saveConfig({
+        enabled: true,
+        ttsProvider: 'volcengine',
+        volcengine: {
+          authMode: 'app-access',
+          appId: '1234567890',
+          accessToken: 'volc_secret_token_998877',
+          resourceId: 'seed-tts-2.0',
+          speaker: 'zh_female_vv_uranus_bigtts'
+        },
+        openai: {
+          apiKey: 'sk-openai-voice-secret-xyz'
+        },
+        stt: {
+          provider: 'openai',
+          apiKey: 'sk-stt-secret-abc'
+        }
+      });
 
-    // Public projection has NO plaintext secrets anywhere
-    const publicJson = JSON.stringify(saved);
-    expect(publicJson).not.toContain('volc_secret_token_998877');
-    expect(publicJson).not.toContain('sk-openai-voice-secret-xyz');
-    expect(publicJson).not.toContain('sk-stt-secret-abc');
-    expect(saved.config.ttsConfigured).toBe(true);
-    expect(saved.config.sttConfigured).toBe(true);
-    expect(saved.config.volcengine.hasAccessToken).toBe(true);
-    expect(saved.config.volcengine.maskedAccessToken).toBe(maskVoiceSecret('volc_secret_token_998877'));
+      // Public projection has NO plaintext secrets anywhere
+      const publicJson = JSON.stringify(saved);
+      expect(publicJson).not.toContain('volc_secret_token_998877');
+      expect(publicJson).not.toContain('sk-openai-voice-secret-xyz');
+      expect(publicJson).not.toContain('sk-stt-secret-abc');
+      expect(saved.config.ttsConfigured).toBe(true);
+      expect(saved.config.sttConfigured).toBe(true);
+      expect(saved.config.volcengine.hasAccessToken).toBe(true);
+      expect(saved.config.volcengine.maskedAccessToken).toBe(maskVoiceSecret('volc_secret_token_998877'));
 
-    // Raw DB value is encrypted (AES-256-GCM), zero plaintext stored
-    const rawStored = repo.dump()[voiceConfigStorageKey]!;
-    expect(rawStored).toBeTruthy();
-    expect(rawStored).not.toContain('volc_secret_token_998877');
-    expect(rawStored).not.toContain('sk-openai-voice-secret-xyz');
-    const parsedStored = JSON.parse(rawStored) as { volcengine: { accessTokenEnc: string }; openai: { apiKeyEnc: string } };
-    expect(isEncryptedVoiceSecret(parsedStored.volcengine.accessTokenEnc)).toBe(true);
-    expect(isEncryptedVoiceSecret(parsedStored.openai.apiKeyEnc)).toBe(true);
+      // Raw DB value is encrypted (AES-256-GCM), zero plaintext stored
+      const rawStored = repo.dump()[voiceConfigStorageKey]!;
+      expect(rawStored).toBeTruthy();
+      expect(rawStored).not.toContain('volc_secret_token_998877');
+      expect(rawStored).not.toContain('sk-openai-voice-secret-xyz');
+      const parsedStored = JSON.parse(rawStored) as { volcengine: { accessTokenEnc: string }; openai: { apiKeyEnc: string } };
+      expect(isEncryptedVoiceSecret(parsedStored.volcengine.accessTokenEnc)).toBe(true);
+      expect(isEncryptedVoiceSecret(parsedStored.openai.apiKeyEnc)).toBe(true);
 
-    // Updating non-secret fields with sentinel preserves encrypted secret
-    const kept = await service.saveConfig({
-      speed: 1.2,
-      volcengine: { accessToken: VOICE_SECRET_KEEP_SENTINEL }
-    });
-    expect(kept.config.speed).toBe(1.2);
-    expect(kept.config.volcengine.hasAccessToken).toBe(true);
+      // Updating non-secret fields with sentinel preserves encrypted secret
+      const kept = await service.saveConfig({
+        speed: 1.2,
+        volcengine: { accessToken: VOICE_SECRET_KEEP_SENTINEL }
+      });
+      expect(kept.config.speed).toBe(1.2);
+      expect(kept.config.volcengine.hasAccessToken).toBe(true);
 
-    // Explicitly passing empty string clears the secret
-    const cleared = await service.saveConfig({
-      volcengine: { accessToken: '' }
-    });
-    expect(cleared.config.volcengine.hasAccessToken).toBe(false);
-    expect(cleared.config.ttsConfigured).toBe(false);
-    expect(redactVoiceSecrets('failed with sk-abc123456', ['sk-abc123456'])).toBe('failed with [REDACTED]');
+      // Explicitly passing empty string clears the secret
+      const cleared = await service.saveConfig({
+        volcengine: { accessToken: '' }
+      });
+      expect(cleared.config.volcengine.hasAccessToken).toBe(false);
+      expect(cleared.config.ttsConfigured).toBe(false);
+      expect(redactVoiceSecrets('failed with sk-abc123456', ['sk-abc123456'])).toBe('failed with [REDACTED]');
+    } finally {
+      await rm(modelsDir, { recursive: true, force: true });
+    }
   });
 });
 
@@ -240,12 +245,13 @@ describe('Volcengine & OpenAI TTS provider adapters', () => {
 describe('Voice HTTP routes, auth guard & hidden voiceMode prompt injection', () => {
   it('blocks session tokens from PUT/TTS/test/STT while allowing redacted GET and master operations', async () => {
     const repo = createMemoryConfigRepo();
+    const modelsDir = await mkdtemp(join(tmpdir(), 'agentdock-voice-routes-test-'));
     const mp3Bytes = Buffer.from('MOCK-MP3-STREAM');
     const fetcher = vi.fn(async () => ndjsonResponse([
       { code: 352, data: mp3Bytes.toString('base64') },
       { code: 20000000, data: null }
     ]));
-    const voice = new VoiceService({ config: repo, fetcher: fetcher as unknown as typeof fetch, encryptionSecret: 'route-test-secret' });
+    const voice = new VoiceService({ config: repo, modelsDir, fetcher: fetcher as unknown as typeof fetch, encryptionSecret: 'route-test-secret' });
 
     const dispatch = vi.fn(async (_sid: string, prompt: string, _mode: string, agentPrompt?: string) => ({
       id: 'task_1',
@@ -361,7 +367,9 @@ describe('Voice HTTP routes, auth guard & hidden voiceMode prompt injection', ()
       expect(sentPrompt).toContain('语音讨论模式');
       expect(sentPrompt).toContain('帮我聊聊语音方案');
     } finally {
+      voice.localModels.dispose();
       await app.close();
+      await rm(modelsDir, { recursive: true, force: true });
     }
   });
 });
