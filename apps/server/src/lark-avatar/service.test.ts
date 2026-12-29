@@ -4771,4 +4771,85 @@ describe('Lark avatar service', () => {
       }
     });
   });
+
+  it('applies each matched wake command’s own ack reaction setting independently at runtime (prefix & @self)', async () => {
+    const fake = fakeClient();
+    const service = createService({ client: fake.client });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+
+    // 模拟历史顶层全局字段为关闭，同时三条命令各自配置独立确认表情：
+    // /ai 开启且贴 Typing；/ask 关闭静默；@self 开启且贴 OK。
+    await service.saveConfig({
+      emojiReactions: false,
+      ackReactionEmoji: 'OnIt',
+      wakeCommands: [
+        {
+          id: 'prefix-ai',
+          kind: 'prefix',
+          token: '/ai',
+          enabled: true,
+          emojiReactions: true,
+          ackReactionEmoji: 'Typing'
+        },
+        {
+          id: 'prefix-ask',
+          kind: 'prefix',
+          token: '/ask',
+          enabled: true,
+          emojiReactions: false,
+          ackReactionEmoji: 'OnIt'
+        },
+        {
+          id: 'mention-self',
+          kind: 'mention',
+          token: '@self',
+          enabled: true,
+          emojiReactions: true,
+          ackReactionEmoji: 'OK'
+        }
+      ]
+    });
+
+    await fake.emit({ messageId: 'om_cmd_ai', fromId: '42', chatId: 'oc_chat', content: '/ai 用 Typing 确认' });
+    await vi.waitFor(() => expect(fake.reacted).toEqual([{ messageId: 'om_cmd_ai', type: 'Typing' }]));
+
+    await fake.emit({ messageId: 'om_cmd_ask', fromId: '42', chatId: 'oc_chat', content: '/ask 不贴任何表情' });
+    await vi.waitFor(() => expect(fake.sent).toHaveLength(2));
+    // 等待一拍确认 /ask 没有产生确认表情
+    await new Promise(resolve => setTimeout(resolve, 25));
+    expect(fake.reacted).toEqual([{ messageId: 'om_cmd_ai', type: 'Typing' }]);
+
+    await fake.emit({
+      messageId: 'om_cmd_mention',
+      fromId: '42',
+      chatId: 'oc_chat',
+      content: '@本人 用 OK 确认',
+      atMe: true,
+      atUserIds: ['42']
+    });
+    await vi.waitFor(() => expect(fake.reacted).toHaveLength(2));
+    expect(fake.reacted).toEqual([
+      { messageId: 'om_cmd_ai', type: 'Typing' },
+      { messageId: 'om_cmd_mention', type: 'OK' }
+    ]);
+
+    // 反转开关：/ai 改静默、/ask 改开启且固定 OnIt
+    await service.saveConfig({
+      wakeCommands: [
+        { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: false, ackReactionEmoji: 'Typing' },
+        { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, emojiReactions: true, ackReactionEmoji: 'OnIt' },
+        { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, emojiReactions: false, ackReactionEmoji: 'OK' }
+      ]
+    });
+
+    await fake.emit({ messageId: 'om_cmd_ai_2', fromId: '42', chatId: 'oc_chat', content: '/ai 这次静默' });
+    await fake.emit({ messageId: 'om_cmd_ask_2', fromId: '42', chatId: 'oc_chat', content: '/ask 这次贴 OnIt' });
+    await vi.waitFor(() => expect(fake.sent).toHaveLength(5));
+    await vi.waitFor(() => expect(fake.reacted).toHaveLength(3));
+    expect(fake.reacted).toEqual([
+      { messageId: 'om_cmd_ai', type: 'Typing' },
+      { messageId: 'om_cmd_mention', type: 'OK' },
+      { messageId: 'om_cmd_ask_2', type: 'OnIt' }
+    ]);
+  });
 });

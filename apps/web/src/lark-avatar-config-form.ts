@@ -1,4 +1,5 @@
 import {
+  DEFAULT_LARK_ACK_REACTION_EMOJI,
   MAX_WAKE_COMMAND_REACTION_EMOJIS,
   detectExclusiveReactionEmojiConflicts,
   findLarkReactionEmoji,
@@ -256,6 +257,14 @@ export interface LarkAvatarWakeSeed {
   replyInTopic?: boolean;
   replyForwardMode?: LarkAvatarReplyForwardMode;
   replySignature?: string;
+  emojiReactions?: boolean;
+  ackReactionEmoji?: string;
+}
+
+export function normalizeWakeAckReactionEmoji(value: unknown): string {
+  if (typeof value !== 'string') return DEFAULT_LARK_ACK_REACTION_EMOJI;
+  const normalized = normalizeLarkReactionEmoji(value);
+  return normalized || DEFAULT_LARK_ACK_REACTION_EMOJI;
 }
 
 function normalizeWakeReactionEmojisList(raw: readonly string[] | undefined): string[] {
@@ -380,7 +389,9 @@ export function cloneLarkAvatarWakeCommand(cmd: LarkAvatarWakeCommand): LarkAvat
     ...(cmd.replyMode !== undefined ? { replyMode: cmd.replyMode } : {}),
     ...(cmd.replyInTopic !== undefined ? { replyInTopic: cmd.replyInTopic } : {}),
     ...(cmd.replyForwardMode !== undefined ? { replyForwardMode: cmd.replyForwardMode } : {}),
-    ...(cmd.replySignature !== undefined ? { replySignature: cmd.replySignature } : {})
+    ...(cmd.replySignature !== undefined ? { replySignature: cmd.replySignature } : {}),
+    ...(cmd.emojiReactions !== undefined ? { emojiReactions: cmd.emojiReactions } : {}),
+    ...(cmd.ackReactionEmoji !== undefined ? { ackReactionEmoji: cmd.ackReactionEmoji } : {})
   };
 }
 
@@ -470,7 +481,13 @@ export function normalizeWakeCommandForEditor(
       : normalizeLarkAvatarReplyForwardMode(seed.replyForwardMode),
     replySignature: cmd.replySignature !== undefined
       ? cmd.replySignature
-      : (seed.replySignature ?? '')
+      : (seed.replySignature ?? ''),
+    emojiReactions: typeof cmd.emojiReactions === 'boolean'
+      ? cmd.emojiReactions
+      : (seed.emojiReactions ?? true),
+    ackReactionEmoji: cmd.ackReactionEmoji !== undefined
+      ? normalizeWakeAckReactionEmoji(cmd.ackReactionEmoji)
+      : normalizeWakeAckReactionEmoji(seed.ackReactionEmoji)
   };
 }
 
@@ -561,7 +578,9 @@ export function createWakeCommandRule(input: {
     replyMode: 'direct',
     replyInTopic: true,
     replyForwardMode: DEFAULT_LARK_AVATAR_REPLY_FORWARD_MODE,
-    replySignature: ''
+    replySignature: '',
+    emojiReactions: true,
+    ackReactionEmoji: DEFAULT_LARK_ACK_REACTION_EMOJI
   };
 }
 
@@ -606,6 +625,7 @@ export function validateWakeCommandPrefixToken(
 
 export type WakeCommandValidationFieldId =
   | 'avatar-trigger-prefix'
+  | 'emoji-reactions'
   | 'avatar-wake-reaction-emojis'
   | 'avatar-wake-prompt-template';
 
@@ -618,6 +638,7 @@ export function validateWakeCommandsList(
 ): {
   errorsById: Record<string, string>;
   tokenErrorsById: Record<string, string>;
+  ackReactionEmojiErrorsById: Record<string, string>;
   reactionEmojiErrorsById: Record<string, string>;
   promptTemplateErrorsById: Record<string, string>;
   firstError?: string;
@@ -625,6 +646,7 @@ export function validateWakeCommandsList(
 } {
   const errorsById: Record<string, string> = {};
   const tokenErrorsById: Record<string, string> = {};
+  const ackReactionEmojiErrorsById: Record<string, string> = {};
   const reactionEmojiErrorsById: Record<string, string> = {};
   const promptTemplateErrorsById: Record<string, string> = {};
   let firstError: string | undefined;
@@ -634,6 +656,7 @@ export function validateWakeCommandsList(
   const recordError = (id: string, fieldId: WakeCommandValidationFieldId, message: string) => {
     if (!errorsById[id]) errorsById[id] = message;
     if (fieldId === 'avatar-trigger-prefix' && !tokenErrorsById[id]) tokenErrorsById[id] = message;
+    if (fieldId === 'emoji-reactions' && !ackReactionEmojiErrorsById[id]) ackReactionEmojiErrorsById[id] = message;
     if (fieldId === 'avatar-wake-reaction-emojis' && !reactionEmojiErrorsById[id]) reactionEmojiErrorsById[id] = message;
     if (fieldId === 'avatar-wake-prompt-template' && !promptTemplateErrorsById[id]) promptTemplateErrorsById[id] = message;
     if (!firstError) {
@@ -658,6 +681,18 @@ export function validateWakeCommandsList(
       if (!result.ok) {
         recordError(cmd.id, 'avatar-trigger-prefix', result.error);
       }
+    }
+
+    if (cmd.ackReactionEmoji !== undefined && normalizeLarkReactionEmoji(cmd.ackReactionEmoji) === undefined) {
+      recordError(
+        cmd.id,
+        'emoji-reactions',
+        bi(
+          `无效的确认表情代码「${cmd.ackReactionEmoji}」`,
+          `Invalid ack emoji code "${cmd.ackReactionEmoji}"`,
+          locale
+        )
+      );
     }
 
     if (Array.isArray(cmd.reactionEmojis)) {
@@ -735,6 +770,7 @@ export function validateWakeCommandsList(
   return {
     errorsById,
     tokenErrorsById,
+    ackReactionEmojiErrorsById,
     reactionEmojiErrorsById,
     promptTemplateErrorsById,
     firstError,
@@ -768,6 +804,8 @@ export function prepareWakeCommandsForSave(
     if (cleaned.replySignature !== undefined) {
       cleaned.replySignature = cleaned.replySignature.trim().slice(0, MAX_WAKE_SIGNATURE_LENGTH);
     }
+    cleaned.emojiReactions = cleaned.emojiReactions !== false;
+    cleaned.ackReactionEmoji = normalizeWakeAckReactionEmoji(cleaned.ackReactionEmoji);
     return cleaned;
   });
 }
@@ -849,5 +887,10 @@ export function formatWakeCommandEffectiveSummary(
     : undefined;
   const matchModePart = matchModeText ? `${matchModeText} · ` : '';
   const emojiPart = emojiPreview ? `${bi('表情', 'Emoji', locale)} ${emojiPreview} · ` : '';
-  return `${matchModePart}${emojiPart}${agentText} · ${modelText} · ${ctxText} · ${routeText} · ${forwardText} · ${replyModeText}`;
+  const ackCode = normalizeWakeAckReactionEmoji(normalized.ackReactionEmoji);
+  const ackInfo = findLarkReactionEmoji(ackCode);
+  const ackPart = normalized.emojiReactions === false
+    ? bi('确认表情关', 'Ack off', locale)
+    : `${bi('确认', 'Ack', locale)} ${ackInfo ? `${ackInfo.emoji} ` : ''}${ackCode}`;
+  return `${matchModePart}${emojiPart}${agentText} · ${modelText} · ${ctxText} · ${routeText} · ${forwardText} · ${replyModeText} · ${ackPart}`;
 }

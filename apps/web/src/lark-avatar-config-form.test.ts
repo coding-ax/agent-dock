@@ -163,12 +163,16 @@ describe('lark avatar replyForwardMode options and hydration', () => {
     expect(panelSource).toContain('data-testid="lark-avatar-remote-stale-banner"');
     expect(panelSource).toContain('if (!forceNextHydrateRef.current && dirtyRef.current)');
 
-    // Issue #143 + #148 + #159: reaction trigger stays moved to LarkReactionTriggerPanel;
-    // LarkAvatarPanel only embeds single-select ReactionEmojiPicker for arrival ack emoji (OnIt default)
+    // Issue #143 + #148 + #159 + per-command ack reaction:
+    // reaction trigger stays in LarkReactionTriggerPanel, and arrival ack emoji lives per wake command in LarkAvatarWakeCommandEditor (zero global ack controls)
     expect(panelSource).not.toContain('groupId="reaction-trigger-advanced"');
     expect(panelSource).not.toContain('<ReactionTriggerEmojiCard');
-    expect(panelSource).toContain('testId="avatar-ack-reaction-emoji-picker"');
+    expect(panelSource).not.toContain('testId="avatar-ack-reaction-emoji-picker"');
+    expect(panelSource).not.toContain('data-testid="avatar-ack-reaction-switch"');
     expect(panelSource).not.toContain('随机贴表情');
+    expect(editorSource).toContain('wake-command-ack-reaction-switch-');
+    expect(editorSource).toContain('wake-command-ack-reaction-emoji-picker-');
+    expect(editorSource).toContain('allowEmpty={false}');
     expect(panelSource).toContain('data-testid="avatar-reaction-moved-card"');
     expect(panelSource).toContain('data-testid="avatar-jump-lark-reaction-btn"');
     expect(panelSource).toContain('groupId="avatar-runtime-advanced"');
@@ -302,7 +306,17 @@ describe('lark avatar dynamic wake rule helpers (#171)', () => {
       { id: 'prefix-ask', kind: 'prefix', token: ' /ask ', label: '  Quick  ', enabled: true, model: ' gpt-5.4 ', replySignature: '  -- Bot  ' }
     ]);
     expect(prepared).toEqual([
-      { id: 'prefix-ask', kind: 'prefix', token: '/ask', label: 'Quick', enabled: true, model: 'gpt-5.4', replySignature: '-- Bot' }
+      {
+        id: 'prefix-ask',
+        kind: 'prefix',
+        token: '/ask',
+        label: 'Quick',
+        enabled: true,
+        model: 'gpt-5.4',
+        replySignature: '-- Bot',
+        emojiReactions: true,
+        ackReactionEmoji: 'OnIt'
+      }
     ]);
   });
 
@@ -442,5 +456,76 @@ describe('lark avatar dynamic wake rule helpers (#171)', () => {
     const enSuffixSummary = formatWakeCommandEffectiveSummary(suffixRule, { agentName: 'Codex', locale: 'en-US' });
     expect(enSuffixSummary).toContain('Suffix');
     expect(CJK_RE.test(enSuffixSummary)).toBe(false);
+  });
+
+  it('defaults per-command ack reaction to concrete OnIt, migrates legacy seed values, preserves on clone, and validates invalid codes', () => {
+    const CJK_RE = /[\u4e00-\u9fff]/;
+
+    const freshRule = createWakeCommandRule({
+      kind: 'prefix',
+      token: '/ai',
+      existingCommands: [],
+      fallbackAgentId: 'codex'
+    });
+    expect(freshRule).toMatchObject({
+      emojiReactions: true,
+      ackReactionEmoji: 'OnIt'
+    });
+
+    const clonedRule = createWakeCommandRule({
+      kind: 'prefix',
+      token: '/ask',
+      existingCommands: [freshRule],
+      cloneFrom: { ...freshRule, emojiReactions: false, ackReactionEmoji: 'Typing', reactionEmojis: ['Fire'] }
+    });
+    expect(clonedRule).toMatchObject({
+      emojiReactions: false,
+      ackReactionEmoji: 'Typing'
+    });
+    expect(clonedRule.reactionEmojis).toBeUndefined();
+
+    // Hydrating legacy rule without per-command ack fields inherits concrete seed values
+    const hydratedFromLegacy = normalizeWakeCommandForEditor(
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true },
+      { emojiReactions: false, ackReactionEmoji: 'Typing' }
+    );
+    expect(hydratedFromLegacy).toMatchObject({
+      emojiReactions: false,
+      ackReactionEmoji: 'Typing'
+    });
+
+    // Validation catches invalid ackReactionEmoji cleanly in en-US without CJK leak
+    const invalidAck = validateWakeCommandsList(
+      [{ id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: true, ackReactionEmoji: 'two words!' }],
+      'en-US'
+    );
+    expect(invalidAck.ackReactionEmojiErrorsById['prefix-ai']).toContain('Invalid ack emoji');
+    expect(invalidAck.firstErrorField).toEqual({ id: 'prefix-ai', fieldId: 'emoji-reactions' });
+    expect(CJK_RE.test(invalidAck.firstError ?? '')).toBe(false);
+    expect(
+      validateWakeCommandsList(
+        [{ id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: true, ackReactionEmoji: '两个表情' }],
+        'zh-CN'
+      ).ackReactionEmojiErrorsById['prefix-ai']
+    ).toContain('无效的确认表情代码');
+
+    // Effective summary reflects per-command ack emoji state in zh-CN & en-US
+    const zhOn = formatWakeCommandEffectiveSummary(
+      { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: true, ackReactionEmoji: 'Typing' },
+      { agentName: 'Codex', locale: 'zh-CN' }
+    );
+    expect(zhOn).toContain('确认 Typing');
+    const zhOff = formatWakeCommandEffectiveSummary(
+      { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, emojiReactions: false, ackReactionEmoji: 'OnIt' },
+      { agentName: 'Codex', locale: 'zh-CN' }
+    );
+    expect(zhOff).toContain('确认表情关');
+
+    const enOff = formatWakeCommandEffectiveSummary(
+      { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, emojiReactions: false, ackReactionEmoji: 'OnIt' },
+      { agentName: 'Codex', locale: 'en-US' }
+    );
+    expect(enOff).toContain('Ack off');
+    expect(CJK_RE.test(enOff)).toBe(false);
   });
 });

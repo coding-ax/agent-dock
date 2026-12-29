@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  DEFAULT_LARK_ACK_REACTION_EMOJI,
   MAX_WAKE_COMMAND_REACTION_EMOJIS,
   RuntimeError,
   matchesLarkReactionEmoji,
@@ -49,7 +50,15 @@ export type LarkAvatarWakeBaseDefaults = Pick<
   | 'replyInTopic'
   | 'replyForwardMode'
   | 'replySignature'
+  | 'emojiReactions'
+  | 'ackReactionEmoji'
 >;
+
+export function normalizeWakeAckReactionEmoji(value: unknown): string {
+  if (typeof value !== 'string') return DEFAULT_LARK_ACK_REACTION_EMOJI;
+  const normalized = normalizeLarkReactionEmoji(value);
+  return normalized || DEFAULT_LARK_ACK_REACTION_EMOJI;
+}
 
 export interface NormalizeWakeCommandsOptions {
   fallbackTriggerPrefix?: string;
@@ -113,7 +122,28 @@ export function materializeWakeCommand(
     replyMode: effective.replyMode,
     replyInTopic: effective.replyInTopic,
     replyForwardMode: effective.replyForwardMode,
-    replySignature: effective.replySignature
+    replySignature: effective.replySignature,
+    emojiReactions: effective.emojiReactions,
+    ackReactionEmoji: effective.ackReactionEmoji
+  };
+}
+
+/**
+ * 将 v2 存量唤醒规则平滑补齐命令级确认表情配置（v2 → v3 迁移）：
+ * 仅对缺少 `emojiReactions` / `ackReactionEmoji` 的规则回填旧全局具体生效值，
+ * 绝不覆写已独立定制的字段，也不复活已删除的内置规则。
+ */
+export function backfillWakeCommandAckReaction(
+  command: LarkAvatarWakeCommand,
+  baseConfig: Pick<LarkAvatarWakeBaseDefaults, 'emojiReactions' | 'ackReactionEmoji'>
+): LarkAvatarWakeCommand {
+  const cloned = cloneWakeCommand(command);
+  return {
+    ...cloned,
+    emojiReactions: cloned.emojiReactions !== undefined ? cloned.emojiReactions : baseConfig.emojiReactions !== false,
+    ackReactionEmoji: cloned.ackReactionEmoji !== undefined
+      ? normalizeWakeAckReactionEmoji(cloned.ackReactionEmoji)
+      : normalizeWakeAckReactionEmoji(baseConfig.ackReactionEmoji)
   };
 }
 
@@ -149,7 +179,9 @@ export function cloneWakeCommand(command: LarkAvatarWakeCommand): LarkAvatarWake
     ...(command.replyMode !== undefined ? { replyMode: command.replyMode } : {}),
     ...(command.replyInTopic !== undefined ? { replyInTopic: command.replyInTopic } : {}),
     ...(command.replyForwardMode !== undefined ? { replyForwardMode: command.replyForwardMode } : {}),
-    ...(command.replySignature !== undefined ? { replySignature: command.replySignature } : {})
+    ...(command.replySignature !== undefined ? { replySignature: command.replySignature } : {}),
+    ...(command.emojiReactions !== undefined ? { emojiReactions: command.emojiReactions } : {}),
+    ...(command.ackReactionEmoji !== undefined ? { ackReactionEmoji: command.ackReactionEmoji } : {})
   };
 }
 
@@ -246,9 +278,10 @@ function ensureBuiltinWakeCommands(
 
 /**
  * 读库 / 向后兼容宽容归一化：
- * - v0（无 wakeCommands）自动生成 `/ai` + `@我`，并在提供 `materializeFrom` 时物化所有具体字段；
- * - v1（#167 继承层格式）保留已有规则，并在提供 `materializeFrom` 时把空覆盖字段物化为当前生效值；
- * - v2（#171 自由增删格式）严格尊重用户保存的数组（允许删掉内置 `/ai` / `@我` 或保存为空数组 `[]`），不再强行复活已删项。
+ * - v0（无 wakeCommands）自动生成 `/ai` + `@我`，并在提供 `materializeFrom` 时物化所有具体字段（含确认表情）；
+ * - v1（#167 继承层格式）保留已有规则，并在提供 `materializeFrom` 时把空覆盖字段物化为当前生效值（含确认表情）；
+ * - v2（#171 自由增删格式）严格尊重用户保存的数组（允许删掉内置 `/ai` / `@我` 或保存为空数组 `[]`），并在提供 `materializeFrom` 时将旧全局确认表情平滑回填至各规则；
+ * - v3：每条规则自洽持有完整的具体配置与命令级确认表情。
  */
 export function normalizeWakeCommandsForRead(
   raw: unknown,
@@ -259,17 +292,23 @@ export function normalizeWakeCommandsForRead(
     : (optionsOrFallback ?? {});
   const fallbackTriggerPrefix = options.fallbackTriggerPrefix;
   const schemaVersion = typeof options.schemaVersion === 'number' ? options.schemaVersion : 0;
-  const isV2 = schemaVersion >= WAKE_COMMANDS_SCHEMA_VERSION;
-  const materialize = (commands: LarkAvatarWakeCommand[]) =>
-    options.materializeFrom
-      ? commands.map(cmd => materializeWakeCommand(cmd, options.materializeFrom!))
-      : commands;
+  const isFreeList = schemaVersion >= 2;
+  const materialize = (commands: LarkAvatarWakeCommand[]) => {
+    if (!options.materializeFrom) return commands;
+    if (schemaVersion < 2) {
+      return commands.map(cmd => materializeWakeCommand(cmd, options.materializeFrom!));
+    }
+    if (schemaVersion < WAKE_COMMANDS_SCHEMA_VERSION) {
+      return commands.map(cmd => backfillWakeCommandAckReaction(cmd, options.materializeFrom!));
+    }
+    return commands;
+  };
 
   if (!Array.isArray(raw)) {
     return materialize(defaultWakeCommands(fallbackTriggerPrefix));
   }
   if (raw.length === 0) {
-    return isV2 ? [] : materialize(defaultWakeCommands(fallbackTriggerPrefix));
+    return isFreeList ? [] : materialize(defaultWakeCommands(fallbackTriggerPrefix));
   }
   const seenIds = new Set<string>();
   const seenPrefixes = new Set<string>();
@@ -354,6 +393,11 @@ export function normalizeWakeCommandsForRead(
     const replyInTopic = typeof entry.replyInTopic === 'boolean' ? entry.replyInTopic : undefined;
     const replyForwardMode = parseOptionalReplyForwardMode(entry.replyForwardMode);
     const replySignature = normalizeOptionalOverrideText(entry.replySignature)?.slice(0, MAX_WAKE_SIGNATURE_LENGTH);
+    const emojiReactions = typeof entry.emojiReactions === 'boolean' ? entry.emojiReactions : undefined;
+    const rawAckReaction = typeof entry.ackReactionEmoji === 'string'
+      ? normalizeLarkReactionEmoji(entry.ackReactionEmoji)
+      : undefined;
+    const ackReactionEmoji = rawAckReaction ? rawAckReaction : undefined;
 
     parsed.push({
       id,
@@ -376,11 +420,13 @@ export function normalizeWakeCommandsForRead(
       ...(replyMode !== undefined ? { replyMode } : {}),
       ...(replyInTopic !== undefined ? { replyInTopic } : {}),
       ...(replyForwardMode !== undefined ? { replyForwardMode } : {}),
-      ...(replySignature !== undefined ? { replySignature } : {})
+      ...(replySignature !== undefined ? { replySignature } : {}),
+      ...(emojiReactions !== undefined ? { emojiReactions } : {}),
+      ...(ackReactionEmoji !== undefined ? { ackReactionEmoji } : {})
     });
   }
 
-  if (isV2) {
+  if (isFreeList) {
     return materialize(parsed);
   }
   return materialize(ensureBuiltinWakeCommands(parsed, fallbackTriggerPrefix));
@@ -644,6 +690,34 @@ export function parseWakeCommandsForSave(
       replySignature = entry.replySignature.trim().slice(0, MAX_WAKE_SIGNATURE_LENGTH);
     }
 
+    let emojiReactions: boolean | undefined;
+    if (entry.emojiReactions !== undefined && entry.emojiReactions !== null) {
+      if (typeof entry.emojiReactions !== 'boolean') {
+        throw new RuntimeError('INVALID_WAKE_COMMANDS', `唤醒指令 ${id} 的 emojiReactions 必须是布尔值`, 400);
+      }
+      emojiReactions = entry.emojiReactions;
+    }
+
+    let ackReactionEmoji: string | undefined;
+    if (entry.ackReactionEmoji !== undefined && entry.ackReactionEmoji !== null) {
+      if (typeof entry.ackReactionEmoji !== 'string') {
+        throw new RuntimeError(
+          'INVALID_WAKE_COMMANDS',
+          `唤醒指令「${commandDisplay}」的确认表情必须是飞书表情代码（如 OnIt / OK / THUMBSUP）或常见 emoji`,
+          400
+        );
+      }
+      const normalizedAck = normalizeLarkReactionEmoji(entry.ackReactionEmoji);
+      if (normalizedAck === undefined) {
+        throw new RuntimeError(
+          'INVALID_WAKE_COMMANDS',
+          `唤醒指令「${commandDisplay}」的确认表情必须是飞书表情代码（如 OnIt / OK / THUMBSUP）或常见 emoji`,
+          400
+        );
+      }
+      ackReactionEmoji = normalizedAck || DEFAULT_LARK_ACK_REACTION_EMOJI;
+    }
+
     parsed.push({
       id,
       kind,
@@ -665,7 +739,9 @@ export function parseWakeCommandsForSave(
       ...(replyMode !== undefined ? { replyMode } : {}),
       ...(replyInTopic !== undefined ? { replyInTopic } : {}),
       ...(replyForwardMode !== undefined ? { replyForwardMode } : {}),
-      ...(replySignature !== undefined ? { replySignature } : {})
+      ...(replySignature !== undefined ? { replySignature } : {}),
+      ...(emojiReactions !== undefined ? { emojiReactions } : {}),
+      ...(ackReactionEmoji !== undefined ? { ackReactionEmoji } : {})
     });
   }
 
@@ -782,6 +858,20 @@ export function propagateLegacyFlatPatchToWakeCommands(
     ) {
       cmd.replySignature = nextConfig.replySignature;
     }
+    if (
+      input.emojiReactions !== undefined
+      && (cmd.emojiReactions === undefined || cmd.emojiReactions === previousConfig.emojiReactions)
+    ) {
+      cmd.emojiReactions = nextConfig.emojiReactions;
+    }
+    const prevAckEmoji = normalizeWakeAckReactionEmoji(previousConfig.ackReactionEmoji);
+    const nextAckEmoji = normalizeWakeAckReactionEmoji(nextConfig.ackReactionEmoji);
+    if (
+      input.ackReactionEmoji !== undefined
+      && (cmd.ackReactionEmoji === undefined || normalizeWakeAckReactionEmoji(cmd.ackReactionEmoji) === prevAckEmoji)
+    ) {
+      cmd.ackReactionEmoji = nextAckEmoji;
+    }
     return cmd;
   });
 }
@@ -870,7 +960,13 @@ export function resolveEffectiveWakeConfig(
       : config.replyForwardMode,
     replySignature: command?.replySignature !== undefined
       ? command.replySignature.trim()
-      : config.replySignature.trim()
+      : config.replySignature.trim(),
+    emojiReactions: command?.emojiReactions !== undefined
+      ? command.emojiReactions
+      : config.emojiReactions !== false,
+    ackReactionEmoji: command?.ackReactionEmoji !== undefined
+      ? normalizeWakeAckReactionEmoji(command.ackReactionEmoji)
+      : normalizeWakeAckReactionEmoji(config.ackReactionEmoji)
   };
 }
 

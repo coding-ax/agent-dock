@@ -293,13 +293,18 @@ function renderAvatarSettingsPanel(
   );
 }
 
-describe('LarkAvatarPanel arrival ack emoji (read receipt)', () => {
-  it('renders single concrete OnIt ack emoji picker in zh-CN & en-US with zero random-emoji copy, zero virtual defaults, and zero native <select>', () => {
+describe('LarkAvatarPanel per-command arrival ack emoji (read receipt)', () => {
+  it('removes global ack emoji controls from Basic Settings and renders concrete per-command OnIt controls under wake command tabs in zh-CN & en-US', () => {
     const zhHtml = renderAvatarSettingsPanel('zh-CN', { emojiReactions: true, ackReactionEmoji: undefined });
-    expect(zhHtml).toContain('data-testid="avatar-ack-reaction-switch"');
-    expect(zhHtml).toContain('data-testid="avatar-ack-reaction-emoji-picker"');
-    expect(zhHtml).toContain('收到消息贴确认表情（已读回执）');
-    expect(zhHtml).toContain('贴 1 个指定表情');
+    // Zero global ack reaction controls in Basic Settings
+    expect(zhHtml).not.toContain('data-testid="avatar-ack-reaction-switch"');
+    expect(zhHtml).not.toContain('data-testid="avatar-ack-reaction-emoji-picker"');
+    expect(zhHtml).not.toContain('data-testid="avatar-ack-reaction-emoji-field"');
+    // Per-command ack reaction controls live inside the active wake command tab editor
+    expect(zhHtml).toContain('data-testid="wake-command-ack-reaction-prefix-ai"');
+    expect(zhHtml).toContain('data-testid="wake-command-ack-reaction-switch-prefix-ai"');
+    expect(zhHtml).toContain('data-testid="wake-command-ack-reaction-emoji-picker-prefix-ai"');
+    expect(zhHtml).toContain('表情确认（已读回执）');
     expect(zhHtml).toContain('OnIt');
     expect(zhHtml).toContain('在办了 / 收到');
     expect(zhHtml).not.toContain('随机贴表情');
@@ -308,53 +313,99 @@ describe('LarkAvatarPanel arrival ack emoji (read receipt)', () => {
     expect(zhHtml).not.toContain('2-3 个随机');
     expect(zhHtml).not.toContain('默认 (OnIt)');
     expect(zhHtml).not.toContain('跟随默认');
+    expect(zhHtml).not.toContain('跟随全局');
     expect(zhHtml).not.toMatch(/<select(?:\s|>)/i);
 
     const enHtml = renderAvatarSettingsPanel('en-US', { emojiReactions: true, ackReactionEmoji: undefined });
-    expect(enHtml).toContain('data-testid="avatar-ack-reaction-switch"');
-    expect(enHtml).toContain('data-testid="avatar-ack-reaction-emoji-picker"');
-    expect(enHtml).toContain('Arrival Ack Emoji (Read Receipt)');
-    expect(enHtml).toContain('1 chosen emoji');
+    expect(enHtml).not.toContain('data-testid="avatar-ack-reaction-switch"');
+    expect(enHtml).not.toContain('data-testid="avatar-ack-reaction-emoji-picker"');
+    expect(enHtml).toContain('data-testid="wake-command-ack-reaction-prefix-ai"');
+    expect(enHtml).toContain('data-testid="wake-command-ack-reaction-switch-prefix-ai"');
+    expect(enHtml).toContain('data-testid="wake-command-ack-reaction-emoji-picker-prefix-ai"');
+    expect(enHtml).toContain('Ack Emoji (Read Receipt)');
+    expect(enHtml).toContain('1 fixed confirmation emoji');
     expect(enHtml).toContain('OnIt');
     expect(enHtml).toContain('On it');
     expect(enHtml).not.toContain('Random Emoji');
     expect(enHtml).not.toContain('2–3 random');
+    expect(enHtml).not.toContain('Follow Global');
     expect(enHtml).not.toMatch(/<select(?:\s|>)/i);
     expect(CJK_RE.test(enHtml), `en-US LarkAvatarPanel leaked CJK: ${enHtml}`).toBe(false);
   });
 
-  it('displays saved custom ackReactionEmoji code directly, defaults on when emojiReactions is omitted, and hides picker when switch is explicitly off', () => {
+  it('renders independent ack emoji config per wake command (prefix & @self), hydrates legacy global values smoothly, and hides picker when off', () => {
+    // 1. Legacy config without per-command fields hydrates from top-level config (defaulting on with OnIt)
     const defaultOnHtml = renderAvatarSettingsPanel('zh-CN', {
       emojiReactions: undefined as unknown as boolean,
       ackReactionEmoji: undefined
     });
-    expect(defaultOnHtml).toContain('data-testid="avatar-ack-reaction-switch"');
-    expect(defaultOnHtml).toContain('data-testid="avatar-ack-reaction-emoji-picker"');
+    expect(defaultOnHtml).toContain('data-testid="wake-command-ack-reaction-switch-prefix-ai"');
+    expect(defaultOnHtml).toContain('data-testid="wake-command-ack-reaction-emoji-picker-prefix-ai"');
     expect(defaultOnHtml).toContain('OnIt');
 
-    const customHtml = renderAvatarSettingsPanel('zh-CN', { emojiReactions: true, ackReactionEmoji: 'Typing' });
-    expect(customHtml).toContain('data-testid="avatar-ack-reaction-emoji-picker"');
-    expect(customHtml).toContain('Typing');
+    // 2. Legacy global off / custom emoji migrates cleanly into concrete command values
+    const legacyCustomHtml = renderAvatarSettingsPanel('zh-CN', {
+      emojiReactions: true,
+      ackReactionEmoji: 'Typing'
+    });
+    expect(legacyCustomHtml).toContain('data-testid="wake-command-ack-reaction-emoji-picker-prefix-ai"');
+    expect(legacyCustomHtml).toContain('Typing');
 
-    const offHtml = renderAvatarSettingsPanel('zh-CN', { emojiReactions: false, ackReactionEmoji: 'OnIt' });
-    expect(offHtml).toContain('data-testid="avatar-ack-reaction-switch"');
-    expect(offHtml).not.toContain('data-testid="avatar-ack-reaction-emoji-picker"');
+    const legacyOffHtml = renderAvatarSettingsPanel('zh-CN', {
+      emojiReactions: false,
+      ackReactionEmoji: 'OnIt'
+    });
+    expect(legacyOffHtml).toContain('data-testid="wake-command-ack-reaction-switch-prefix-ai"');
+    expect(legacyOffHtml).not.toContain('data-testid="wake-command-ack-reaction-emoji-picker-prefix-ai"');
+
+    // 3. Per-command independent rendering in editor: /ask ON with OK vs @self OFF
+    const askOnHtml = renderEditor(
+      {
+        id: 'prefix-ask',
+        kind: 'prefix',
+        token: '/ask',
+        enabled: true,
+        emojiReactions: true,
+        ackReactionEmoji: 'OK'
+      },
+      'zh-CN'
+    );
+    expect(askOnHtml).toContain('data-testid="wake-command-ack-reaction-emoji-picker-prefix-ask"');
+    expect(askOnHtml).toContain('OK');
+
+    const mentionOffHtml = renderEditor(
+      {
+        id: 'mention-self',
+        kind: 'mention',
+        token: '@self',
+        enabled: true,
+        emojiReactions: false,
+        ackReactionEmoji: 'Typing'
+      },
+      'zh-CN'
+    );
+    expect(mentionOffHtml).toContain('data-testid="wake-command-ack-reaction-switch-mention-self"');
+    expect(mentionOffHtml).not.toContain('data-testid="wake-command-ack-reaction-emoji-picker-mention-self"');
+    expect(mentionOffHtml).toContain('确认表情关');
   });
 
-  it('indexes avatar arrival ack emoji cleanly in Settings Center search without random-emoji copy', () => {
-    for (const query of ['OnIt', 'ackReactionEmoji', '确认表情']) {
+  it('indexes avatar arrival ack emoji under Wake Rules in Settings Center search without random-emoji copy', () => {
+    for (const query of ['OnIt', 'ackReactionEmoji', '确认表情', '表情确认']) {
       const hits = searchSettingsItems(query, { locale: 'zh-CN' });
       const hit = hits.find(item => item.id === 'avatar-emoji-receipt');
       expect(hit, `Expected avatar-emoji-receipt for query "${query}"`).toBeDefined();
+      expect(hit?.breadcrumb).toContain('唤醒规则');
+      expect(hit?.breadcrumb).not.toContain('分身基础设置');
       expect(hit?.title).not.toContain('随机');
       expect(hit?.description).not.toContain('随机');
     }
     const enHits = searchSettingsItems('ack emoji', { locale: 'en-US' });
     const enHit = enHits.find(item => item.id === 'avatar-emoji-receipt');
     expect(enHit).toBeDefined();
+    expect(enHit?.breadcrumb).toContain('Wake Rules');
     expect(enHit?.title).not.toMatch(/random/i);
     expect(enHit?.description).not.toMatch(/random/i);
-    expect(CJK_RE.test(`${enHit?.title ?? ''} ${enHit?.description ?? ''}`)).toBe(false);
+    expect(CJK_RE.test(`${enHit?.title ?? ''} ${enHit?.description ?? ''} ${enHit?.breadcrumb ?? ''}`)).toBe(false);
   });
 
   it('orders core Wake Rules above Maintenance & Retention and keeps search metadata free of phantom sender allowlist copy', () => {

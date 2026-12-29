@@ -204,9 +204,10 @@ describe('site-wide config form UX governance guards', () => {
     }
   });
 
-  it('contains zero legacy random-emoji ack copy and uses concrete OnIt default in LarkAvatarPanel', () => {
+  it('contains zero legacy random-emoji ack copy and uses concrete per-command OnIt default in LarkAvatarWakeCommandEditor', () => {
     const files = [
       'LarkAvatarPanel.tsx',
+      'LarkAvatarWakeCommandEditor.tsx',
       'settings/settings-registry.ts',
       'settings/settings-presets.ts'
     ];
@@ -215,9 +216,13 @@ describe('site-wide config form UX governance guards', () => {
       expect(src, `${file} must not advertise random ack emoji`).not.toMatch(/随机贴表情|随机表情|2[–-]3\s*个随机|random emoji/i);
     }
     const avatarSrc = readWebSrc('LarkAvatarPanel.tsx');
-    expect(avatarSrc).toContain('DEFAULT_LARK_ACK_REACTION_EMOJI');
-    expect(avatarSrc).toContain('allowEmpty={false}');
-    expect(avatarSrc).toContain('testId="avatar-ack-reaction-emoji-picker"');
+    expect(avatarSrc).not.toContain('testId="avatar-ack-reaction-emoji-picker"');
+    expect(avatarSrc).not.toContain('data-testid="avatar-ack-reaction-switch"');
+    const editorSrc = readWebSrc('LarkAvatarWakeCommandEditor.tsx');
+    expect(editorSrc).toContain('allowEmpty={false}');
+    expect(editorSrc).toContain('wake-command-ack-reaction-emoji-picker-');
+    const formSrc = readWebSrc('lark-avatar-config-form.ts');
+    expect(formSrc).toContain('DEFAULT_LARK_ACK_REACTION_EMOJI');
   });
 
   it('documents configuration form validation & required-field rules in repo AGENTS.md', () => {

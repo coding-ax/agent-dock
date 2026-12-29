@@ -1668,11 +1668,11 @@ describe('Lark avatar routes', () => {
     expect(saved.statusCode).toBe(200);
     expect(saved.json().config).toMatchObject({
       triggerPrefix: '/ai',
-      wakeCommandsVersion: 2,
+      wakeCommandsVersion: 3,
       wakeCommands: [
-        { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, reasoningEffort: 'high', contextMessages: 20, messageRoute: 'main' },
-        { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, agentId: 'claude', model: 'claude-sonnet-4-6', contextMessages: 4, messageRoute: 'avatar', sessionScope: 'thread', replyMode: 'thread', replySignature: '' },
-        { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, contextMessages: 3 }
+        { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, reasoningEffort: 'high', contextMessages: 20, messageRoute: 'main', emojiReactions: true, ackReactionEmoji: 'OnIt' },
+        { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, agentId: 'claude', model: 'claude-sonnet-4-6', contextMessages: 4, messageRoute: 'avatar', sessionScope: 'thread', replyMode: 'thread', replySignature: '', emojiReactions: true, ackReactionEmoji: 'OnIt' },
+        { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, contextMessages: 3, emojiReactions: true, ackReactionEmoji: 'OnIt' }
       ]
     });
 
@@ -1711,9 +1711,9 @@ describe('Lark avatar routes', () => {
     expect(customOnlySave.statusCode).toBe(200);
     expect(customOnlySave.json().config).toMatchObject({
       triggerPrefix: '/ask',
-      wakeCommandsVersion: 2,
+      wakeCommandsVersion: 3,
       wakeCommands: [
-        { id: 'prefix-ask', kind: 'prefix', token: '/ask', label: '问答', enabled: true, agentId: 'claude', contextMessages: 5 }
+        { id: 'prefix-ask', kind: 'prefix', token: '/ask', label: '问答', enabled: true, agentId: 'claude', contextMessages: 5, emojiReactions: true, ackReactionEmoji: 'OnIt' }
       ]
     });
 
@@ -1783,5 +1783,59 @@ describe('Lark avatar routes', () => {
     });
     expect(badMode.statusCode).toBe(400);
     expect(badMode.json().error.code).toBe('INVALID_WAKE_COMMANDS');
+  });
+
+  it('persists independent per-command ack reactions via PUT/GET /api/lark-avatar/config and rejects invalid values with 400', async () => {
+    const { app } = await buildApp(makeClient().client);
+
+    const saved = await app.inject({
+      method: 'PUT',
+      url: '/api/lark-avatar/config',
+      payload: {
+        wakeCommands: [
+          { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: true, ackReactionEmoji: 'Typing' },
+          { id: 'mention-self', kind: 'mention', token: '@self', enabled: true, emojiReactions: false, ackReactionEmoji: 'OnIt' },
+          { id: 'prefix-ask', kind: 'prefix', token: '/ask', enabled: true, emojiReactions: true, ackReactionEmoji: 'ok' }
+        ]
+      }
+    });
+    expect(saved.statusCode).toBe(200);
+    expect(saved.json().config.wakeCommands).toMatchObject([
+      { id: 'prefix-ai', emojiReactions: true, ackReactionEmoji: 'Typing' },
+      { id: 'mention-self', emojiReactions: false, ackReactionEmoji: 'OnIt' },
+      { id: 'prefix-ask', emojiReactions: true, ackReactionEmoji: 'OK' }
+    ]);
+
+    const loaded = await app.inject({ method: 'GET', url: '/api/lark-avatar/config' });
+    expect(loaded.statusCode).toBe(200);
+    expect(loaded.json().config.wakeCommands).toMatchObject([
+      { id: 'prefix-ai', emojiReactions: true, ackReactionEmoji: 'Typing' },
+      { id: 'mention-self', emojiReactions: false, ackReactionEmoji: 'OnIt' },
+      { id: 'prefix-ask', emojiReactions: true, ackReactionEmoji: 'OK' }
+    ]);
+
+    const invalidEmoji = await app.inject({
+      method: 'PUT',
+      url: '/api/lark-avatar/config',
+      payload: {
+        wakeCommands: [
+          { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: true, ackReactionEmoji: '两个表情' }
+        ]
+      }
+    });
+    expect(invalidEmoji.statusCode).toBe(400);
+    expect(invalidEmoji.json().error.code).toBe('INVALID_WAKE_COMMANDS');
+
+    const invalidToggle = await app.inject({
+      method: 'PUT',
+      url: '/api/lark-avatar/config',
+      payload: {
+        wakeCommands: [
+          { id: 'prefix-ai', kind: 'prefix', token: '/ai', enabled: true, emojiReactions: 'yes' }
+        ]
+      }
+    });
+    expect(invalidToggle.statusCode).toBe(400);
+    expect(invalidToggle.json().error.code).toBe('INVALID_WAKE_COMMANDS');
   });
 });

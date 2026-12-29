@@ -1260,12 +1260,12 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     id: 'avatar-wake-commands',
     kind: 'field',
     titleBi: ['飞书分身唤醒规则 Tab 配置（自由增删 /ai、@我、自定义前缀）', 'Lark Avatar Wake Rule Tabs (Add / Edit / Delete Rules)'],
-    descriptionBi: ['自由新增、编辑与删除唤醒规则（/ai、@我、/ask 等），每条规则独立设置 Agent、模型、推理强度、上下文、会话路由与回复方式', 'Freely add, edit, and delete wake rules (/ai, @Me, /ask, etc.), each with independent Agent, model, effort, context, routing, and reply settings'],
+    descriptionBi: ['自由新增、编辑与删除唤醒规则（/ai、@我、/ask 等），每条规则独立设置表情确认、Agent、模型、推理强度、上下文、会话路由与回复方式', 'Freely add, edit, and delete wake rules (/ai, @Me, /ask, etc.), each with independent ack emoji, Agent, model, effort, context, routing, and reply settings'],
     breadcrumbBi: ['AI 飞书分身 › 设置 › 唤醒规则', 'Lark Avatar › Settings › Wake Rules'],
     category: 'lark-avatar',
     subTab: 'settings',
     fieldAnchor: 'avatar-wake-commands',
-    keywords: ['唤醒规则', '唤醒指令', '分指令', '按指令', '指令tab', '匹配方式', '前缀匹配', '后缀匹配', '任意包含', '表情指令', '专属触发表情', '表情映射', '/ai', '/ask', '@我', '@自己', 'huanxingguize', 'huanxingzhiling', 'fenzhiling', 'pipeifangshi', 'biaoqingzhiling', 'wakeCommands', 'wake command', 'wake rules', 'matchMode', 'prefix', 'suffix', 'contains', 'trigger tabs', 'mention', 'reactionEmojis', 'emoji command']
+    keywords: ['唤醒规则', '唤醒指令', '分指令', '按指令', '指令tab', '匹配方式', '前缀匹配', '后缀匹配', '任意包含', '表情确认', '确认表情', '表情指令', '专属触发表情', '表情映射', '/ai', '/ask', '@我', '@自己', 'huanxingguize', 'huanxingzhiling', 'fenzhiling', 'pipeifangshi', 'biaoqingqueren', 'querenbiaoqing', 'biaoqingzhiling', 'wakeCommands', 'wake command', 'wake rules', 'matchMode', 'prefix', 'suffix', 'contains', 'trigger tabs', 'mention', 'reactionEmojis', 'ackReactionEmoji', 'emojiReactions', 'ack emoji', 'emoji command']
   },
   {
     id: 'avatar-wake-reaction-emojis',
@@ -1314,13 +1314,13 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
   {
     id: 'avatar-emoji-receipt',
     kind: 'field',
-    titleBi: ['收到消息贴确认表情回执（仅已读确认，非触发任务）', 'Arrival Ack Emoji Read Receipt (Acknowledgement Only)'],
-    descriptionBi: ['分身触发后在原消息上贴 1 个指定确认表情（如 OnIt）表示已读收到；与「表情触发任务」完全独立', 'Add 1 chosen acknowledgement emoji (such as OnIt) on incoming messages as a read receipt (separate from Emoji Triggers)'],
-    breadcrumbBi: ['AI 飞书分身 › 设置 › 分身基础设置', 'Lark Avatar › Settings › Basic Settings'],
+    titleBi: ['唤醒规则表情确认（已读回执，按指令独立配置）', 'Wake Rule Ack Emoji (Per-Command Read Receipt)'],
+    descriptionBi: ['在每条唤醒规则标签下方独立开关并指定触发后的确认表情（默认固定 OnIt），各规则互不干扰；与「表情触发任务」完全独立', 'Toggle and pick 1 fixed confirmation emoji (defaults to OnIt) independently under each wake rule tab (separate from Emoji Triggers)'],
+    breadcrumbBi: ['AI 飞书分身 › 设置 › 唤醒规则', 'Lark Avatar › Settings › Wake Rules'],
     category: 'lark-avatar',
     subTab: 'settings',
     fieldAnchor: 'emoji-reactions',
-    keywords: ['表情回执', '已读表情', '确认表情', '表情确认', '表情', 'OnIt', 'biaoqinghuizhi', 'yidubiaoqing', 'querenbiaoqing', 'emojiReactions', 'ackReactionEmoji', 'read receipt', 'ack emoji', 'emoji', 'reaction']
+    keywords: ['表情回执', '已读表情', '确认表情', '表情确认', '表情', 'OnIt', '按命令表情确认', 'biaoqinghuizhi', 'yidubiaoqing', 'querenbiaoqing', 'biaoqingqueren', 'emojiReactions', 'ackReactionEmoji', 'read receipt', 'ack emoji', 'emoji', 'reaction']
   },
   {
     id: 'avatar-reply-style',

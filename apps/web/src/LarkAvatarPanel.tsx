@@ -1,17 +1,15 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { Button, Switch } from 'antd';
+import { Button } from 'antd';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   AlertTriangle, ArrowLeft, Check, CheckCircle2, ChevronRight, CircleAlert, Database, Hash, LoaderCircle, MessageCircle,
   Pause, Play, Plus, RefreshCw, Search, Send, Settings2, Sparkles, Terminal, Trash2, Users, Wifi, X
 } from 'lucide-react';
 import {
-  DEFAULT_LARK_ACK_REACTION_EMOJI,
   buildOccupiedReactionEmojiMap,
   findLarkReactionEmoji,
-  normalizeLarkReactionEmoji,
   type Locale
 } from '@agent-dock/agent-dock-shared';
 import { AiTextAssistControl, AiUndoCapsule, useAiFlash } from './AiTextAssist';
@@ -30,6 +28,7 @@ import {
   matchesWakeCommandText,
   normalizeLarkAvatarReactionBotAppIds,
   normalizeLarkAvatarReplyForwardMode,
+  normalizeWakeAckReactionEmoji,
   normalizeWakeCommandForEditor,
   prepareWakeCommandsForSave,
   resolveWakeCommandMatchMode,
@@ -48,7 +47,6 @@ import {
   resolveQuickKeepLatest
 } from './lark-avatar-retention';
 import { resolveReactionTriggerEmojis } from './lark-avatar-emoji';
-import { ReactionEmojiPicker } from './ReactionEmojiPicker';
 import { describeLarkAvatarConnection } from './lark-avatar-status';
 import {
   api,
@@ -92,9 +90,6 @@ type Conversation = {
   latestText: string;
 };
 type ChatOption = LarkAvatarChatSummary & { avatarFallbackUrl?: string };
-
-const normalizeAvatarAckEmojiForm = (value: string | undefined): string =>
-  (value ? normalizeLarkReactionEmoji(value) : undefined) || DEFAULT_LARK_ACK_REACTION_EMOJI;
 
 const LEGACY_REACTION_ANCHORS = new Set([
   'reaction-trigger-enabled',
@@ -475,10 +470,6 @@ export function LarkAvatarPanel() {
   const [showConnect, setShowConnect] = useState(false);
   const [region, setRegion] = useState<LarkAvatarRegion>('feishu');
   const [cookie, setCookie] = useState('');
-  const [emojiReactions, setEmojiReactions] = useState(() => config.data?.config.emojiReactions !== false);
-  const [ackReactionEmoji, setAckReactionEmoji] = useState<string>(() =>
-    normalizeAvatarAckEmojiForm(config.data?.config.ackReactionEmoji)
-  );
   const [listenMode, setListenMode] = useState<'all' | 'selected'>('all');
   const [listenChats, setListenChats] = useState<string[]>([]);
   const [manualChatIds, setManualChatIds] = useState('');
@@ -503,7 +494,9 @@ export function LarkAvatarPanel() {
       replyMode: cfg.replyMode,
       replyInTopic: cfg.replyInTopic,
       replyForwardMode: normalizeLarkAvatarReplyForwardMode(cfg.replyForwardMode),
-      replySignature: cfg.replySignature
+      replySignature: cfg.replySignature,
+      emojiReactions: cfg.emojiReactions !== false,
+      ackReactionEmoji: normalizeWakeAckReactionEmoji(cfg.ackReactionEmoji)
     };
     return cfg.wakeCommands.map(cmd => normalizeWakeCommandForEditor(cmd, seed));
   });
@@ -553,8 +546,6 @@ export function LarkAvatarPanel() {
 
   const serializeConfigForm = useCallback((s: {
     region: LarkAvatarRegion;
-    emojiReactions: boolean;
-    ackReactionEmoji: string;
     listenMode: 'all' | 'selected';
     listenChatsKey: string;
     inboxMaxItemsInput: string;
@@ -598,7 +589,9 @@ export function LarkAvatarPanel() {
       replyMode: cfg.replyMode,
       replyInTopic: cfg.replyInTopic,
       replyForwardMode: normalizeLarkAvatarReplyForwardMode(cfg.replyForwardMode),
-      replySignature: cfg.replySignature
+      replySignature: cfg.replySignature,
+      emojiReactions: cfg.emojiReactions !== false,
+      ackReactionEmoji: normalizeWakeAckReactionEmoji(cfg.ackReactionEmoji)
     };
     const rawList = Array.isArray(cfg.wakeCommands) ? cfg.wakeCommands : [];
     const hydratedCommands = rawList.map(cmd => {
@@ -610,11 +603,7 @@ export function LarkAvatarPanel() {
       return normalized;
     });
 
-    const nextEmojiReactions = cfg.emojiReactions !== false;
-    const nextAckReactionEmoji = normalizeAvatarAckEmojiForm(cfg.ackReactionEmoji);
     setRegion(cfg.region);
-    setEmojiReactions(nextEmojiReactions);
-    setAckReactionEmoji(nextAckReactionEmoji);
     setListenChats(cfg.listenChats);
     setManualChatIds(nextManualChatIds);
     setListenMode(nextListenMode);
@@ -631,8 +620,6 @@ export function LarkAvatarPanel() {
 
     setBaselineSnapshot(serializeConfigForm({
       region: cfg.region,
-      emojiReactions: nextEmojiReactions,
-      ackReactionEmoji: nextAckReactionEmoji,
       listenMode: nextListenMode,
       listenChatsKey: nextListenChatsKey,
       inboxMaxItemsInput: nextInboxMax,
@@ -645,8 +632,6 @@ export function LarkAvatarPanel() {
   const currentSnapshot = useMemo(
     () => serializeConfigForm({
       region,
-      emojiReactions,
-      ackReactionEmoji,
       listenMode,
       listenChatsKey: listenMode === 'all' ? '' : splitList(manualChatIds).join(','),
       inboxMaxItemsInput,
@@ -656,8 +641,6 @@ export function LarkAvatarPanel() {
     [
       serializeConfigForm,
       region,
-      emojiReactions,
-      ackReactionEmoji,
       listenMode,
       manualChatIds,
       inboxMaxItemsInput,
@@ -695,8 +678,6 @@ export function LarkAvatarPanel() {
     setWakeCommands(nextCommands);
     setBaselineSnapshot(serializeConfigForm({
       region,
-      emojiReactions,
-      ackReactionEmoji,
       listenMode,
       listenChatsKey: listenMode === 'all' ? '' : splitList(manualChatIds).join(','),
       inboxMaxItemsInput,
@@ -705,13 +686,11 @@ export function LarkAvatarPanel() {
     }));
     setBaselineWakeMap(buildWakeBaselineMap(nextCommands));
   }, [
-    ackReactionEmoji,
     agents.data,
     capabilities.data?.workingDirectory,
     buildWakeBaselineMap,
     config.data,
     defaultWorkspaceForAgent,
-    emojiReactions,
     inboxCleanupWarnThresholdInput,
     inboxMaxItemsInput,
     listenMode,
@@ -776,6 +755,8 @@ export function LarkAvatarPanel() {
     } else if (deepLink.fieldAnchor === 'avatar-wake-reaction-emojis') {
       const targetWake = wakeCommands.find(cmd => (cmd.reactionEmojis?.length ?? 0) > 0) ?? wakeCommands[0];
       if (targetWake) setActiveWakeTabId(targetWake.id);
+    } else if (deepLink.fieldAnchor === 'emoji-reactions') {
+      if (!activeWakeTabId && wakeCommands[0]) setActiveWakeTabId(wakeCommands[0].id);
     }
     if (deepLink.expandAdvancedGroup === 'avatar-runtime-advanced' || deepLink.fieldAnchor === 'avatar-inbox-retention') {
       setRetentionAdvOpen(true);
@@ -815,8 +796,6 @@ export function LarkAvatarPanel() {
       const preparedWakeCommands = prepareWakeCommandsForSave(wakeCommands);
       return api.saveLarkAvatarConfig({
         region,
-        emojiReactions,
-        ackReactionEmoji,
         listenChats: listenMode === 'all' ? [] : splitList(manualChatIds),
         inboxMaxItems: parsedInboxMaxItems.value,
         inboxCleanupWarnThreshold: parsedCleanupThreshold.value,
@@ -1732,7 +1711,7 @@ export function LarkAvatarPanel() {
               />
 
               {/* =================================================================
-                  区块 1：分身基础设置（账号连接、收消息范围、已读回执、消息留存清理）
+                  区块 1：分身基础设置（账号连接、收消息范围）
                  ================================================================= */}
               <section className="space-y-3" data-testid="avatar-basic-settings-section">
                 <div className="flex flex-wrap items-baseline justify-between gap-2 px-0.5">
@@ -1741,7 +1720,7 @@ export function LarkAvatarPanel() {
                       {L('分身基础设置', 'Basic Avatar Settings')}
                     </h3>
                     <p className="mt-0.5 text-[11.5px] leading-4 text-zinc-500">
-                      {L('管理账号连接、监听范围与已读确认表情；Agent、模型、工作区与回复策略紧随其后按唤醒规则独立配置。', 'Account connection, listening scope, and read-receipt emoji. Agent, model, workspace, and reply rules follow directly below.')}
+                      {L('管理账号连接与收消息范围；表情确认、Agent、模型与回复策略在下方按唤醒规则独立配置。', 'Manage account connection and listening scope. Ack emoji, Agent, model, and reply settings follow per wake rule below.')}
                     </p>
                   </div>
                 </div>
@@ -1809,51 +1788,6 @@ export function LarkAvatarPanel() {
                     </div>
                   )}
                 </SettingsCard>
-
-                {/* 基础 #3：收到消息贴确认表情（已读回执） */}
-                <SettingsCard padding="sm" fieldId="emoji-reactions">
-                  <div className="flex items-center justify-between gap-4">
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <p className="text-[13px] font-medium text-zinc-900">{L("收到消息贴确认表情（已读回执）", "Arrival Ack Emoji (Read Receipt)")}</p>
-                        <SettingsStatusPill tone="neutral" size="xs">{L("仅作已读回执，非表情触发任务", "Read receipt only · Not a trigger")}</SettingsStatusPill>
-                      </div>
-                      <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">{L("触发后由替身在原消息上贴 1 个指定表情作为「已收到」反馈；这与「飞书机器人 › 表情触发」完全独立。", "Reacts with 1 chosen emoji as an acknowledgement receipt after trigger; completely independent from Lark Bots › Emoji Trigger.")}</p>
-                    </div>
-                    <Switch
-                      size="small"
-                      className="shrink-0"
-                      data-testid="avatar-ack-reaction-switch"
-                      aria-label={L("收到消息贴确认表情", "Arrival Ack Emoji")}
-                      checked={emojiReactions}
-                      onChange={setEmojiReactions}
-                    />
-                  </div>
-                  {emojiReactions && (
-                    <div
-                      className="mt-3 flex flex-col gap-2 border-t border-zinc-100 pt-3 sm:flex-row sm:items-center sm:justify-between sm:gap-4"
-                      data-testid="avatar-ack-reaction-emoji-field"
-                    >
-                      <div className="min-w-0 flex-1">
-                        <p className="text-[12px] font-medium text-zinc-800">{L("确认表情", "Ack Emoji")}</p>
-                        <p className="mt-0.5 text-[11px] leading-5 text-zinc-500">
-                          {L("触发后固定贴此单个飞书表情；支持搜索常用预设或直接输入合法飞书 emoji_type 代码。", "Posts this single fixed Lark emoji on trigger; search presets or enter any valid Lark emoji_type code.")}
-                        </p>
-                      </div>
-                      <div className="w-full shrink-0 sm:w-[280px]">
-                        <ReactionEmojiPicker
-                          value={ackReactionEmoji}
-                          onChange={code => setAckReactionEmoji(normalizeAvatarAckEmojiForm(code))}
-                          allowEmpty={false}
-                          searchable
-                          className=""
-                          testId="avatar-ack-reaction-emoji-picker"
-                          ariaLabel={L("收到消息确认表情", "Arrival Ack Emoji")}
-                        />
-                      </div>
-                    </div>
-                  )}
-                </SettingsCard>
               </section>
 
               {/* =================================================================
@@ -1875,7 +1809,7 @@ export function LarkAvatarPanel() {
                       </SettingsStatusPill>
                     </div>
                     <p className="mt-0.5 text-[11.5px] leading-4 text-zinc-500">
-                      {L('自由新增、编辑或删除唤醒规则 Tab（如 /ai、@我、/ask、/code）；每条规则各自独立保存完整配置，最长前缀优先匹配。', 'Freely add, edit, or delete wake rule tabs (e.g. /ai, @Me, /ask, /code). Each tab holds its own concrete settings; longest prefix wins.')}
+                      {L('自由新增、编辑或删除唤醒规则 Tab（如 /ai、@我、/ask、/code）；每条规则各自独立保存表情确认、模型与回复配置，最长前缀优先匹配。', 'Freely add, edit, or delete wake rule tabs (e.g. /ai, @Me, /ask, /code). Each tab holds its own ack emoji, model, and reply settings; longest prefix wins.')}
                     </p>
                   </div>
                 </div>
@@ -2162,6 +2096,7 @@ export function LarkAvatarPanel() {
                     accountName={status.data?.account?.name}
                     onAdoptMain={triggerAdoptMain}
                     tokenError={wakeValidation.tokenErrorsById[activeWakeCommand.id]}
+                    ackReactionEmojiError={wakeValidation.ackReactionEmojiErrorsById[activeWakeCommand.id]}
                     occupiedReactionEmojis={occupiedEmojisForActiveWake}
                     reactionEmojiError={wakeValidation.reactionEmojiErrorsById[activeWakeCommand.id]}
                     promptTemplateError={wakeValidation.promptTemplateErrorsById[activeWakeCommand.id]}
