@@ -480,16 +480,1431 @@ html[data-theme="dark"] .ui-note-stamp { mix-blend-mode: normal; }
 .ui-companion-welcome-tip { display: inline-flex; align-items: center; gap: 6px; padding: 7px 12px; border: 1px solid rgb(var(--zinc-200)); border-radius: 999px; background: rgb(var(--surface) / .8); font-size: 12.5px; color: rgb(var(--zinc-600)); transition: border-color .15s ease, color .15s ease, transform .3s var(--ease-spring-snappy), box-shadow .2s ease; }
 .ui-companion-welcome-tip:hover { border-color: rgb(var(--zinc-300)); color: rgb(var(--zinc-900)); transform: translateY(-1px); box-shadow: var(--shadow-2); }
 
-/* ---------- 时间线里的督办提示 ---------- */
-.ui-supervision { position: relative; margin: 18px 0; padding: 10px 12px 10px 14px; border: 1px solid rgb(var(--zinc-200)); border-radius: 14px; background: rgb(var(--zinc-50) / .7); }
-.ui-supervision::before { content: ''; position: absolute; left: -1px; top: 12px; bottom: 12px; width: 3px; border-radius: 0 3px 3px 0; background: rgb(var(--zinc-300)); }
-.ui-supervision-system { display: flex; min-width: 0; align-items: flex-start; gap: 8px; padding: 8px 9px; border: 1px solid rgb(var(--zinc-300)); border-radius: 10px; background: rgb(var(--zinc-100) / .75); box-shadow: inset 3px 0 0 rgb(var(--zinc-500)); }
-.ui-supervision-system-icon { display: grid; width: 24px; height: 24px; flex-shrink: 0; place-items: center; border-radius: 7px; background: rgb(var(--surface)); color: rgb(var(--zinc-700)); box-shadow: inset 0 0 0 1px rgb(var(--zinc-200)); }
-.ui-supervision-system-badge { display: inline-flex; flex-shrink: 0; align-items: center; height: 18px; padding: 0 6px; border-radius: 999px; background: rgb(var(--surface)); color: rgb(var(--zinc-600)); font-size: 10px; font-weight: 700; letter-spacing: .06em; line-height: 18px; box-shadow: inset 0 0 0 1px rgb(var(--zinc-300)); }
-html[data-theme="dark"] .ui-supervision-system { background: rgb(var(--zinc-100) / .55); box-shadow: inset 3px 0 0 rgb(var(--zinc-400)); }
-html[data-theme="dark"] .ui-supervision-system-badge { color: rgb(var(--zinc-700)); }
-.ui-supervision-chip { position: relative; display: inline-flex; max-width: 100%; align-items: center; gap: 6px; padding: 5px 9px 5px 8px; border-radius: 3px 3px 9px 3px; background: rgb(var(--paper)); box-shadow: var(--shadow-1), inset 0 0 0 1px rgb(var(--paper-edge) / .5); color: rgb(var(--zinc-900)); font-size: 12px; transform: rotate(var(--tilt, 0deg)); transition: transform .4s var(--ease-spring-snappy), box-shadow .2s ease; }
-button.ui-supervision-chip:hover { transform: translateY(-2px) rotate(0); box-shadow: var(--shadow-2), inset 0 0 0 1px rgb(var(--paper-edge) / .6); }
+/* ---------- v5 精密光学交接卡片 × 灵动督办统一视觉体系 ---------- */
+@property --beam-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+.ui-handoff-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin: 10px 0;
+}
+
+.ui-handoff-card {
+  --beam-angle: 0deg;
+  --handoff-beam: rgb(var(--info));
+  --handoff-src: rgb(var(--info));
+  --handoff-tgt: rgb(var(--info));
+  --handoff-return: rgb(var(--success));
+  --handoff-ripple: rgb(var(--info));
+  --handoff-payload-tail: rgb(var(--info));
+  --handoff-eq-color: rgb(var(--info));
+  position: relative;
+  border-radius: 14px;
+  border: 1px solid rgb(var(--zinc-200));
+  background-color: rgb(var(--surface) / .94);
+  background-image: linear-gradient(180deg, rgb(var(--surface) / .98) 0%, rgb(var(--surface) / .86) 100%);
+  box-shadow: var(--shadow-1);
+  overflow: hidden;
+  transition: border-color var(--dur-panel, 240ms) ease, background-color var(--dur-panel, 240ms) ease, box-shadow var(--dur-panel, 240ms) ease, opacity var(--dur-panel, 240ms) ease;
+}
+html[data-theme="dark"] .ui-handoff-card {
+  background-color: rgb(var(--surface) / .92);
+  background-image: linear-gradient(180deg, rgb(var(--zinc-950) / .045) 0%, rgb(var(--zinc-950) / .008) 100%);
+}
+.ui-handoff-card:hover {
+  border-color: rgb(var(--zinc-300));
+}
+
+/* 语义态边框 + 光学微晕（停稳态收敛为克制静框） */
+.ui-handoff-card[data-state="dispatching"],
+.ui-handoff-card[data-state="running"] {
+  --handoff-beam: rgb(var(--info));
+  --handoff-eq-color: rgb(var(--info));
+  border-color: rgb(var(--info) / .38);
+  box-shadow: 0 8px 26px -14px rgb(var(--info) / .24);
+}
+.ui-handoff-card[data-state="review"] {
+  --handoff-beam: rgb(var(--success));
+  border-color: rgb(var(--success) / .42);
+  box-shadow: 0 8px 26px -14px rgb(var(--success) / .24);
+}
+.ui-handoff-card[data-state="needs"] {
+  --handoff-beam: rgb(var(--warning));
+  border-color: rgb(var(--warning) / .46);
+  box-shadow: 0 8px 26px -14px rgb(var(--warning) / .24);
+}
+.ui-handoff-card[data-state="rework"] {
+  --handoff-beam: rgb(var(--chart-5));
+  --handoff-eq-color: rgb(var(--chart-5));
+  border-color: rgb(var(--chart-5) / .45);
+  box-shadow: 0 8px 26px -14px rgb(var(--chart-5) / .26);
+}
+.ui-handoff-card[data-state="succeeded"] {
+  border-color: rgb(var(--success) / .34);
+  box-shadow: var(--shadow-1);
+}
+.ui-handoff-card[data-state="failed"] {
+  border-color: rgb(var(--danger) / .48);
+  box-shadow: 0 8px 24px -14px rgb(var(--danger) / .24);
+}
+.ui-handoff-card[data-state="cancelled"] {
+  border-color: rgb(var(--zinc-200));
+  background-color: rgb(var(--zinc-50) / .82);
+  background-image: none;
+}
+
+/* 厂商语义轨道色（100% 跟随 20 套主题 Token，零硬编码字面量） */
+.ui-handoff-card[data-src-tone="kitten"] { --handoff-src: rgb(var(--warning)); }
+.ui-handoff-card[data-src-tone="claude"] { --handoff-src: rgb(var(--chart-4)); }
+.ui-handoff-card[data-src-tone="gemini"] { --handoff-src: rgb(var(--chart-5)); }
+.ui-handoff-card[data-src-tone="openai"] { --handoff-src: rgb(var(--chart-3)); }
+.ui-handoff-card[data-src-tone="default"] { --handoff-src: rgb(var(--info)); }
+
+.ui-handoff-card[data-tgt-tone="kitten"] { --handoff-tgt: rgb(var(--warning)); }
+.ui-handoff-card[data-tgt-tone="claude"] { --handoff-tgt: rgb(var(--chart-4)); }
+.ui-handoff-card[data-tgt-tone="gemini"] { --handoff-tgt: rgb(var(--chart-5)); }
+.ui-handoff-card[data-tgt-tone="openai"] { --handoff-tgt: rgb(var(--chart-3)); }
+.ui-handoff-card[data-tgt-tone="default"] { --handoff-tgt: rgb(var(--info)); }
+
+/* 1px 棱镜流光描边（仅活跃/待决态开启，结单或降级浏览器平稳收束为静框） */
+@supports (background: conic-gradient(from 0deg, transparent, black)) {
+  .ui-handoff-card[data-state="dispatching"]::before,
+  .ui-handoff-card[data-state="running"]::before,
+  .ui-handoff-card[data-state="review"]::before,
+  .ui-handoff-card[data-state="needs"]::before,
+  .ui-handoff-card[data-state="rework"]::before {
+    content: '';
+    position: absolute;
+    inset: -1px;
+    border-radius: inherit;
+    padding: 1.25px;
+    background: conic-gradient(
+      from var(--beam-angle),
+      transparent 0deg,
+      transparent 232deg,
+      color-mix(in srgb, var(--handoff-beam) 24%, transparent) 282deg,
+      var(--handoff-beam) 338deg,
+      transparent 360deg
+    );
+    -webkit-mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    -webkit-mask-composite: xor;
+    mask: linear-gradient(black 0 0) content-box, linear-gradient(black 0 0);
+    mask-composite: exclude;
+    pointer-events: none;
+    z-index: 4;
+  }
+}
+
+/* 验收通过时的翠绿光学扫描波 */
+.ui-handoff-card::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 8;
+  opacity: 0;
+  transform: translateX(-115%);
+  background: linear-gradient(
+    102deg,
+    transparent 12%,
+    rgb(var(--success) / .08) 38%,
+    rgb(var(--success) / .30) 50%,
+    rgb(var(--success) / .08) 62%,
+    transparent 88%
+  );
+}
+
+@keyframes ui-handoff-beam-orbit {
+  from { --beam-angle: 0deg; }
+  to { --beam-angle: 360deg; }
+}
+@keyframes ui-handoff-approve-sweep {
+  0% { opacity: 0; transform: translateX(-110%); }
+  18% { opacity: 1; }
+  84% { opacity: .9; }
+  100% { opacity: 0; transform: translateX(120%); }
+}
+@keyframes ui-handoff-fail-shake {
+  0%, 100% { transform: translateX(0); }
+  20% { transform: translateX(-4px); }
+  45% { transform: translateX(3.5px); }
+  70% { transform: translateX(-2px); }
+  88% { transform: translateX(1px); }
+}
+
+/* 顶部精密点阵交接轨 */
+.ui-handoff-rail {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 13px;
+  background-color: rgb(var(--zinc-50) / .72);
+  background-image: radial-gradient(rgb(var(--zinc-900) / .055) 1px, transparent 1px);
+  background-size: 12px 12px;
+  border-bottom: 1px solid rgb(var(--zinc-200) / .68);
+}
+html[data-theme="dark"] .ui-handoff-rail {
+  background-image: radial-gradient(rgb(var(--zinc-900) / .075) 1px, transparent 1px);
+}
+.ui-handoff-card[data-state="needs"] .ui-handoff-rail { background-color: rgb(var(--amber-50) / .56); }
+.ui-handoff-card[data-state="failed"] .ui-handoff-rail { background-color: rgb(var(--red-50) / .56); }
+.ui-handoff-card[data-state="review"] .ui-handoff-rail,
+.ui-handoff-card[data-state="succeeded"] .ui-handoff-rail { background-color: rgb(var(--emerald-50) / .44); }
+.ui-handoff-card[data-state="rework"] .ui-handoff-rail { background-color: rgb(var(--chart-5) / .09); }
+.ui-handoff-card[data-state="cancelled"] .ui-handoff-rail { background-color: rgb(var(--zinc-100) / .72); background-image: none; }
+
+/* 发起方 / 目标 Agent 胶囊 + 全息扫描环 + 双声呐涟漪 */
+.ui-handoff-actor {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px 4px 5px;
+  border-radius: 10px;
+  background: rgb(var(--surface) / .96);
+  border: 1px solid rgb(var(--zinc-200));
+  flex-shrink: 0;
+  max-width: 248px;
+  box-shadow: var(--shadow-1);
+}
+.ui-handoff-holo-seat {
+  position: relative;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  display: grid;
+  place-items: center;
+  background: rgb(var(--zinc-50));
+  flex-shrink: 0;
+}
+.ui-handoff-orbit-svg {
+  position: absolute;
+  inset: -4px;
+  width: 32px;
+  height: 32px;
+  pointer-events: none;
+  opacity: 0;
+  transition: opacity var(--dur-panel, 240ms) ease;
+}
+.ui-handoff-orbit-ring {
+  fill: none;
+  stroke-width: 1.35;
+  stroke-linecap: round;
+  stroke-dasharray: 22 46;
+  transform-origin: 16px 16px;
+}
+.ui-handoff-actor-source .ui-handoff-orbit-ring { stroke: var(--handoff-src); }
+.ui-handoff-actor-target .ui-handoff-orbit-ring { stroke: var(--handoff-tgt); }
+
+.ui-handoff-card[data-state="dispatching"] .ui-handoff-orbit-svg,
+.ui-handoff-card[data-state="running"] .ui-handoff-actor-target .ui-handoff-orbit-svg,
+.ui-handoff-card[data-state="rework"] .ui-handoff-actor-target .ui-handoff-orbit-svg,
+.ui-handoff-card[data-state="needs"] .ui-handoff-actor-source .ui-handoff-orbit-svg,
+.ui-handoff-card[data-state="review"] .ui-handoff-actor-source .ui-handoff-orbit-svg {
+  opacity: .92;
+}
+.ui-handoff-card[data-state="failed"] .ui-handoff-actor-target .ui-handoff-orbit-svg {
+  opacity: .95;
+}
+.ui-handoff-card[data-state="failed"] .ui-handoff-actor-target .ui-handoff-orbit-ring {
+  stroke: rgb(var(--danger));
+  stroke-dasharray: 12 10 8 38;
+}
+
+.ui-handoff-actor-name {
+  font-size: 12px;
+  font-weight: 600;
+  color: rgb(var(--zinc-900));
+  white-space: nowrap;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.ui-handoff-actor-model {
+  font-size: 11px;
+  color: rgb(var(--zinc-500));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ui-handoff-sonar {
+  position: absolute;
+  inset: -2px;
+  border-radius: 12px;
+  border: 1.5px solid var(--handoff-ripple);
+  opacity: 0;
+  pointer-events: none;
+}
+.ui-handoff-actor-source { --handoff-ripple: var(--handoff-return); }
+.ui-handoff-actor-target { --handoff-ripple: var(--handoff-tgt); }
+.ui-handoff-card[data-state="rework"] .ui-handoff-actor-target { --handoff-ripple: rgb(var(--chart-5)); }
+.ui-handoff-card[data-state="needs"] .ui-handoff-actor-source { --handoff-ripple: rgb(var(--warning)); }
+
+@keyframes ui-handoff-holo-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes ui-handoff-source-charge {
+  0% { transform: scale(1); }
+  45% { transform: scale(1.06); }
+  100% { transform: scale(1); }
+}
+@keyframes ui-handoff-dock-lock {
+  0% { transform: scale(1); }
+  36% { transform: scale(1.08); }
+  70% { transform: scale(.97); }
+  100% { transform: scale(1); }
+}
+@keyframes ui-handoff-source-nod {
+  0% { transform: translateY(0) scale(1); }
+  36% { transform: translateY(-2px) scale(1.06); }
+  72% { transform: translateY(1px) scale(.98); }
+  100% { transform: translateY(0) scale(1); }
+}
+@keyframes ui-handoff-sonar-wave {
+  0% { transform: scale(.92); opacity: .78; }
+  100% { transform: scale(1.34); opacity: 0; }
+}
+
+/* 光学电路轨道：3 节点 + 双层流光 + 弧线轨迹 + 飞行载荷 */
+.ui-handoff-track {
+  position: relative;
+  flex: 1;
+  min-width: 68px;
+  height: 28px;
+  display: flex;
+  align-items: center;
+}
+.ui-handoff-rail-base {
+  position: relative;
+  width: 100%;
+  height: 2px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: rgb(var(--zinc-200));
+}
+.ui-handoff-card[data-state="waiting"] .ui-handoff-rail-base {
+  background: repeating-linear-gradient(90deg, rgb(var(--zinc-400) / .48) 0 5px, transparent 5px 10px);
+}
+.ui-handoff-card[data-state="running"] .ui-handoff-rail-base,
+.ui-handoff-card[data-state="dispatching"] .ui-handoff-rail-base {
+  background: rgb(var(--info) / .22);
+}
+.ui-handoff-card[data-state="rework"] .ui-handoff-rail-base {
+  background: rgb(var(--chart-5) / .24);
+}
+.ui-handoff-card[data-state="needs"] .ui-handoff-rail-base {
+  background: rgb(var(--warning) / .46);
+}
+.ui-handoff-card[data-state="succeeded"] .ui-handoff-rail-base,
+.ui-handoff-card[data-state="review"] .ui-handoff-rail-base {
+  background: rgb(var(--success) / .62);
+}
+.ui-handoff-card[data-state="failed"] .ui-handoff-rail-base {
+  background: linear-gradient(90deg, rgb(var(--danger) / .58) 0 68%, transparent 68% 82%, rgb(var(--danger) / .28) 82% 100%);
+}
+.ui-handoff-card[data-state="cancelled"] .ui-handoff-rail-base {
+  background: repeating-linear-gradient(90deg, rgb(var(--zinc-400) / .38) 0 4px, transparent 4px 9px);
+}
+
+.ui-handoff-wave {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -45%;
+  width: 45%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--handoff-src) 45%, var(--handoff-tgt) 78%, transparent);
+  opacity: 0;
+}
+.ui-handoff-card[data-state="rework"] .ui-handoff-wave {
+  background: linear-gradient(90deg, transparent, rgb(var(--chart-5)) 60%, transparent);
+}
+.ui-handoff-photon {
+  position: absolute;
+  top: 50%;
+  left: -10px;
+  width: 14px;
+  height: 3px;
+  margin-top: -1.5px;
+  border-radius: 999px;
+  background: linear-gradient(90deg, transparent, var(--handoff-tgt) 58%, rgb(var(--on-danger)) 95%);
+  opacity: 0;
+  pointer-events: none;
+}
+
+@keyframes ui-handoff-wave-flow {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(340%); }
+}
+@keyframes ui-handoff-photon-sprint {
+  0% { transform: translateX(0); opacity: 0; }
+  14% { opacity: 1; }
+  84% { opacity: .95; }
+  100% { transform: translateX(220px); opacity: 0; }
+}
+
+.ui-handoff-nodes {
+  position: absolute;
+  inset: 0 12%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.ui-handoff-node {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: rgb(var(--surface));
+  border: 1px solid rgb(var(--zinc-300));
+  transition: background-color var(--dur-base, 180ms) ease, border-color var(--dur-base, 180ms) ease;
+}
+.ui-handoff-card[data-state="running"] .ui-handoff-node { border-color: rgb(var(--info) / .55); }
+.ui-handoff-card[data-state="review"] .ui-handoff-node,
+.ui-handoff-card[data-state="succeeded"] .ui-handoff-node { background: rgb(var(--success)); border-color: rgb(var(--success)); }
+.ui-handoff-card[data-state="needs"] .ui-handoff-node { background: rgb(var(--warning)); border-color: rgb(var(--warning)); }
+.ui-handoff-card[data-state="rework"] .ui-handoff-node { border-color: rgb(var(--chart-5) / .65); }
+
+@keyframes ui-handoff-node-ignite {
+  0% { transform: scale(1); opacity: .7; }
+  45% { transform: scale(1.85); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+.ui-handoff-rail-break {
+  position: absolute;
+  left: 75%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  background: rgb(var(--red-50));
+  border: 1px solid rgb(var(--red-200));
+  color: rgb(var(--danger));
+  display: grid;
+  place-items: center;
+  z-index: 3;
+}
+.ui-handoff-rail-arrow {
+  position: absolute;
+  right: 0;
+  top: 50%;
+  width: 6px;
+  height: 6px;
+  margin-top: -3px;
+  border-top: 1.6px solid rgb(var(--zinc-400));
+  border-right: 1.6px solid rgb(var(--zinc-400));
+  transform: rotate(45deg);
+}
+.ui-handoff-rail-arrow[data-reverse="true"] {
+  right: auto;
+  left: 0;
+  transform: rotate(-135deg);
+}
+.ui-handoff-card[data-state="running"] .ui-handoff-rail-arrow,
+.ui-handoff-card[data-state="dispatching"] .ui-handoff-rail-arrow { border-color: var(--handoff-tgt); }
+.ui-handoff-card[data-state="rework"] .ui-handoff-rail-arrow { border-color: rgb(var(--chart-5)); }
+.ui-handoff-card[data-state="needs"] .ui-handoff-rail-arrow { border-color: rgb(var(--warning)); }
+.ui-handoff-card[data-state="succeeded"] .ui-handoff-rail-arrow,
+.ui-handoff-card[data-state="review"] .ui-handoff-rail-arrow { border-color: rgb(var(--success)); }
+.ui-handoff-card[data-state="failed"] .ui-handoff-rail-arrow { border-color: rgb(var(--danger) / .55); }
+
+.ui-handoff-trail-svg {
+  position: absolute;
+  inset: -6px 0;
+  width: 100%;
+  height: calc(100% + 12px);
+  overflow: visible;
+  pointer-events: none;
+}
+.ui-handoff-trail-path {
+  fill: none;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-dasharray: 195;
+  stroke-dashoffset: 195;
+  opacity: 0;
+}
+@keyframes ui-handoff-arc-forward {
+  0% { stroke-dashoffset: 195; opacity: 0; }
+  18% { opacity: .95; }
+  75% { stroke-dashoffset: 0; opacity: .82; }
+  100% { stroke-dashoffset: -195; opacity: 0; }
+}
+@keyframes ui-handoff-arc-return {
+  0% { stroke-dashoffset: -195; opacity: 0; }
+  18% { opacity: .95; }
+  75% { stroke-dashoffset: 0; opacity: .82; }
+  100% { stroke-dashoffset: 195; opacity: 0; }
+}
+
+/* 飞行便签载荷胶囊 */
+.ui-handoff-payload {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  margin-top: -11px;
+  height: 22px;
+  padding: 0 7px 0 6px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  background: rgb(var(--surface));
+  border: 1px solid rgb(var(--zinc-300));
+  box-shadow: var(--shadow-2);
+  opacity: 0;
+  pointer-events: none;
+  z-index: 6;
+  white-space: nowrap;
+}
+.ui-handoff-payload::before {
+  content: '';
+  position: absolute;
+  top: 50%;
+  width: 22px;
+  height: 3px;
+  margin-top: -1.5px;
+  border-radius: 999px;
+  opacity: .85;
+  pointer-events: none;
+}
+.ui-handoff-payload[data-anim="forward"]::before,
+.ui-handoff-payload[data-anim="rework"]::before {
+  right: calc(100% + 2px);
+  background: linear-gradient(90deg, transparent, var(--handoff-payload-tail));
+}
+.ui-handoff-payload[data-anim="return-success"]::before,
+.ui-handoff-payload[data-anim="return-needs"]::before,
+.ui-handoff-payload[data-anim="return-failed"]::before {
+  left: calc(100% + 2px);
+  background: linear-gradient(270deg, transparent, var(--handoff-payload-tail));
+}
+.ui-handoff-payload[data-anim="forward"] {
+  --handoff-payload-tail: var(--handoff-src);
+  border-color: var(--handoff-src);
+}
+.ui-handoff-payload[data-anim="rework"] {
+  --handoff-payload-tail: rgb(var(--chart-5));
+  background: rgb(var(--chart-5) / .14);
+  border-color: rgb(var(--chart-5) / .72);
+}
+.ui-handoff-payload[data-anim="return-success"] {
+  --handoff-payload-tail: rgb(var(--success));
+  background: rgb(var(--emerald-50));
+  border-color: rgb(var(--success) / .68);
+}
+.ui-handoff-payload[data-anim="return-needs"] {
+  --handoff-payload-tail: rgb(var(--warning));
+  background: rgb(var(--amber-50));
+  border-color: rgb(var(--warning) / .72);
+}
+.ui-handoff-payload[data-anim="return-failed"] {
+  --handoff-payload-tail: rgb(var(--danger));
+  background: rgb(var(--red-50));
+  border-color: rgb(var(--danger) / .72);
+}
+.ui-handoff-payload-tag {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: .02em;
+  color: rgb(var(--zinc-800));
+}
+.ui-handoff-payload[data-anim="forward"] .ui-handoff-payload-tag { color: var(--handoff-src); }
+.ui-handoff-payload[data-anim="rework"] .ui-handoff-payload-tag { color: rgb(var(--chart-5)); }
+.ui-handoff-payload[data-anim="return-success"] .ui-handoff-payload-tag { color: rgb(var(--success)); }
+.ui-handoff-payload[data-anim="return-needs"] .ui-handoff-payload-tag { color: rgb(var(--warning)); }
+.ui-handoff-payload[data-anim="return-failed"] .ui-handoff-payload-tag { color: rgb(var(--danger)); }
+.ui-handoff-payload-lines { display: flex; flex-direction: column; gap: 2px; }
+.ui-handoff-payload-lines i { display: block; height: 2px; border-radius: 1px; background: rgb(var(--zinc-500) / .6); }
+.ui-handoff-payload-lines i:first-child { width: 12px; }
+.ui-handoff-payload-lines i:last-child { width: 7px; opacity: .65; }
+
+@keyframes ui-handoff-payload-forward {
+  0% { opacity: 0; left: 0%; transform: translate(0, 2px) scale(.62) rotate(-6deg); }
+  16% { opacity: 1; left: 10%; transform: translate(0, -6px) scale(1.05) rotate(-2deg); }
+  62% { opacity: 1; left: 62%; transform: translate(-25%, -7px) scale(1) rotate(2deg); }
+  88% { opacity: 1; left: 90%; transform: translate(-75%, -1px) scale(.88) rotate(0deg); }
+  100% { opacity: 0; left: 98%; transform: translate(-100%, 0) scale(.55); }
+}
+@keyframes ui-handoff-payload-return {
+  0% { opacity: 0; left: 98%; transform: translate(-100%, 2px) scale(.62) rotate(6deg); }
+  18% { opacity: 1; left: 86%; transform: translate(-80%, -6px) scale(1.05) rotate(2deg); }
+  64% { opacity: 1; left: 32%; transform: translate(-25%, -7px) scale(1) rotate(-2deg); }
+  88% { opacity: 1; left: 8%; transform: translate(0, -1px) scale(.88) rotate(0deg); }
+  100% { opacity: 0; left: 0%; transform: translate(0, 0) scale(.55); }
+}
+@keyframes ui-handoff-payload-abort {
+  0% { opacity: 0; left: 94%; transform: translate(-90%, 0) scale(.7); }
+  35% { opacity: 1; left: 76%; transform: translate(-50%, -4px) scale(1.02) rotate(3deg); }
+  75% { opacity: .9; left: 72%; transform: translate(-50%, 2px) scale(.92) rotate(-4deg); }
+  100% { opacity: 0; left: 72%; transform: translate(-50%, 6px) scale(.75); }
+}
+
+/* 4 柱均衡器微遥测（纯 GPU scaleY） */
+.ui-handoff-eq {
+  display: inline-flex;
+  align-items: flex-end;
+  gap: 2px;
+  height: 12px;
+  width: 14px;
+  flex-shrink: 0;
+  color: var(--handoff-eq-color);
+}
+.ui-handoff-eq > i {
+  display: block;
+  width: 2px;
+  height: 100%;
+  border-radius: 1px;
+  background: currentColor;
+  transform-origin: bottom center;
+  transform: scaleY(.45);
+}
+@keyframes ui-handoff-eq-bounce {
+  0%, 100% { transform: scaleY(.28); opacity: .55; }
+  45% { transform: scaleY(1); opacity: 1; }
+  75% { transform: scaleY(.45); opacity: .72; }
+}
+
+/* 动作微淡入滚动 & 验收勾选锁扣弹入 */
+@keyframes ui-handoff-ticker-in {
+  0% { opacity: 0; transform: translateY(5px); }
+  100% { opacity: 1; transform: translateY(0); }
+}
+@keyframes ui-handoff-lock-pop {
+  0% { transform: scale(.52); opacity: 0; }
+  60% { transform: scale(1.2); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+/* 状态胶囊 + 诚实计时器 */
+.ui-handoff-status-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+.ui-handoff-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  background: rgb(var(--zinc-100));
+  color: rgb(var(--zinc-600));
+}
+.ui-handoff-pill[data-state="dispatching"],
+.ui-handoff-pill[data-state="running"] {
+  background: rgb(var(--blue-50));
+  color: rgb(var(--info));
+}
+.ui-handoff-pill[data-state="needs"] {
+  background: rgb(var(--amber-50));
+  color: rgb(var(--warning));
+}
+.ui-handoff-pill[data-state="succeeded"],
+.ui-handoff-pill[data-state="review"] {
+  background: rgb(var(--emerald-50));
+  color: rgb(var(--success));
+}
+.ui-handoff-pill[data-state="failed"] {
+  background: rgb(var(--red-50));
+  color: rgb(var(--danger));
+}
+.ui-handoff-pill[data-state="cancelled"] {
+  background: rgb(var(--zinc-100));
+  color: rgb(var(--zinc-500));
+}
+.ui-handoff-pill[data-state="rework"] {
+  background: rgb(var(--chart-5) / .14);
+  color: rgb(var(--chart-5));
+}
+
+.ui-handoff-dot {
+  position: relative;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: currentColor;
+}
+.ui-handoff-dot[data-live="true"]::after {
+  content: '';
+  position: absolute;
+  inset: -3px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: 0;
+}
+@keyframes ui-handoff-dot-pulse {
+  0% { transform: scale(.8); opacity: .58; }
+  85%, 100% { transform: scale(2.35); opacity: 0; }
+}
+
+.ui-handoff-elapsed {
+  font-family: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  font-size: 11px;
+  color: rgb(var(--zinc-500));
+  min-width: 34px;
+  text-align: right;
+}
+
+/* 卡片主体、紧凑结单态、里程碑与操作条 */
+.ui-handoff-body {
+  position: relative;
+  z-index: 2;
+  padding: 11px 13px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ui-handoff-card[data-compact-done="true"] .ui-handoff-body {
+  padding: 9px 13px;
+  gap: 6px;
+}
+.ui-handoff-compact-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ui-handoff-compact-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.ui-handoff-title-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+.ui-handoff-title-left {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+.ui-handoff-title {
+  min-width: 0;
+  text-align: left;
+  font-size: 13.5px;
+  font-weight: 600;
+  line-height: 1.45;
+  color: rgb(var(--zinc-900));
+  overflow-wrap: anywhere;
+}
+.ui-handoff-card[data-state="cancelled"] .ui-handoff-title {
+  color: rgb(var(--zinc-500));
+  text-decoration: line-through;
+  text-decoration-color: rgb(var(--zinc-400) / .7);
+}
+.ui-handoff-round-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: rgb(var(--chart-5) / .15);
+  color: rgb(var(--chart-5));
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.ui-handoff-expand-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border-radius: 7px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: rgb(var(--zinc-500));
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background-color var(--dur-fast, 120ms) ease, color var(--dur-fast, 120ms) ease;
+}
+.ui-handoff-expand-btn:hover {
+  background: rgb(var(--zinc-100));
+  color: rgb(var(--zinc-900));
+}
+.ui-handoff-chev {
+  display: inline-flex;
+  transition: transform var(--dur-panel, 240ms) var(--ease-spring-snappy);
+}
+.ui-handoff-chev[data-open="true"] {
+  transform: rotate(90deg);
+}
+
+.ui-handoff-live-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px 12px;
+  font-size: 12.5px;
+  color: rgb(var(--zinc-600));
+}
+.ui-handoff-action-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+.ui-handoff-action-text {
+  min-width: 0;
+  color: rgb(var(--zinc-700));
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.ui-handoff-card[data-state="failed"] .ui-handoff-action-text {
+  color: rgb(var(--danger));
+  font-weight: 500;
+}
+.ui-handoff-card[data-state="needs"] .ui-handoff-action-text {
+  color: rgb(var(--zinc-900));
+  font-weight: 500;
+}
+.ui-handoff-card[data-state="cancelled"] .ui-handoff-action-text {
+  color: rgb(var(--zinc-500));
+}
+
+.ui-handoff-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.ui-handoff-ms-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  background: rgb(var(--zinc-100));
+  color: rgb(var(--zinc-600));
+  white-space: nowrap;
+}
+.ui-handoff-ms-pill[data-tone="done"] { color: rgb(var(--zinc-800)); }
+.ui-handoff-ms-pill[data-tone="done"] svg { color: rgb(var(--success)); }
+.ui-handoff-ms-pill[data-tone="active"] { background: rgb(var(--blue-50)); color: rgb(var(--info)); font-weight: 500; }
+.ui-handoff-ms-pill[data-tone="rework"] { background: rgb(var(--chart-5) / .14); color: rgb(var(--chart-5)); font-weight: 500; }
+.ui-handoff-ms-pill[data-tone="error"] { background: rgb(var(--red-50)); color: rgb(var(--danger)); font-weight: 500; }
+
+.ui-handoff-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  padding-top: 2px;
+}
+.ui-handoff-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  border: 1px solid rgb(var(--zinc-200));
+  background: rgb(var(--surface));
+  color: rgb(var(--zinc-700));
+  white-space: nowrap;
+  transition: background-color var(--dur-fast, 120ms) ease, border-color var(--dur-fast, 120ms) ease, color var(--dur-fast, 120ms) ease, transform var(--dur-fast, 120ms) var(--ease-spring-snappy);
+}
+.ui-handoff-btn:hover:not(:disabled) {
+  border-color: rgb(var(--zinc-300));
+  background: rgb(var(--zinc-50));
+  color: rgb(var(--zinc-900));
+}
+.ui-handoff-btn:active:not(:disabled) { transform: scale(.96); }
+.ui-handoff-btn:disabled { opacity: .48; cursor: not-allowed; }
+.ui-handoff-btn[data-variant="primary"] {
+  background: rgb(var(--accent));
+  border-color: rgb(var(--accent));
+  color: rgb(var(--accent-fg));
+  font-weight: 600;
+}
+.ui-handoff-btn[data-variant="primary"]:hover:not(:disabled) {
+  opacity: .92;
+  background: rgb(var(--accent));
+  color: rgb(var(--accent-fg));
+}
+.ui-handoff-btn[data-variant="success"] {
+  background: rgb(var(--success));
+  border-color: rgb(var(--success));
+  color: rgb(var(--on-danger));
+  font-weight: 600;
+}
+html[data-theme="dark"] .ui-handoff-btn[data-variant="success"] {
+  color: rgb(var(--ink));
+}
+.ui-handoff-btn[data-variant="success"]:hover:not(:disabled) {
+  opacity: .92;
+  background: rgb(var(--success));
+}
+.ui-handoff-btn[data-variant="rework"] {
+  border-color: rgb(var(--chart-5) / .42);
+  color: rgb(var(--chart-5));
+  background: rgb(var(--chart-5) / .10);
+}
+.ui-handoff-btn[data-variant="rework"]:hover:not(:disabled) {
+  background: rgb(var(--chart-5) / .18);
+  color: rgb(var(--chart-5));
+}
+.ui-handoff-btn[data-variant="danger"] {
+  border-color: rgb(var(--danger) / .4);
+  color: rgb(var(--danger));
+  background: rgb(var(--red-50));
+}
+.ui-handoff-btn[data-variant="danger"]:hover:not(:disabled) {
+  background: rgb(var(--red-100));
+  color: rgb(var(--danger));
+}
+
+/* 内联返工输入区 */
+.ui-handoff-composer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 11px;
+  border-radius: 10px;
+  background: rgb(var(--zinc-50));
+  border: 1px solid rgb(var(--zinc-200));
+}
+.ui-handoff-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ui-handoff-preset {
+  height: 26px;
+  padding: 0 9px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  border: 1px solid rgb(var(--zinc-200));
+  background: rgb(var(--surface));
+  color: rgb(var(--zinc-600));
+  transition: border-color var(--dur-fast, 120ms) ease, color var(--dur-fast, 120ms) ease, background-color var(--dur-fast, 120ms) ease;
+}
+.ui-handoff-preset:hover {
+  border-color: rgb(var(--chart-5) / .5);
+  color: rgb(var(--chart-5));
+  background: rgb(var(--chart-5) / .1);
+}
+.ui-handoff-composer-row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.ui-handoff-input {
+  flex: 1 1 180px;
+  min-width: 0;
+  height: 32px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid rgb(var(--zinc-300));
+  background: rgb(var(--surface));
+  color: rgb(var(--zinc-900));
+  font-size: 12.5px;
+}
+.ui-handoff-input::placeholder { color: rgb(var(--zinc-400)); }
+
+/* 展开抽屉 */
+.ui-handoff-drawer {
+  border-top: 1px solid rgb(var(--zinc-200) / .72);
+  background: rgb(var(--code-bg));
+  padding: 11px 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.ui-handoff-checks {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.ui-handoff-check-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: rgb(var(--zinc-700));
+}
+.ui-handoff-check-icon {
+  margin-top: 2px;
+  flex-shrink: 0;
+  color: rgb(var(--success));
+}
+.ui-handoff-drawer-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 6px;
+  border-top: 1px solid rgb(var(--zinc-200) / .7);
+  font-size: 11.5px;
+  color: rgb(var(--zinc-500));
+}
+.ui-handoff-link-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 500;
+  color: rgb(var(--zinc-600));
+  padding: 4px 8px;
+  border-radius: 6px;
+  transition: background-color var(--dur-fast, 120ms) ease, color var(--dur-fast, 120ms) ease;
+}
+.ui-handoff-link-btn:hover {
+  background: rgb(var(--zinc-200) / .65);
+  color: rgb(var(--zinc-900));
+}
+.ui-handoff-raw-pre {
+  margin: 0;
+  max-height: 180px;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: rgb(var(--zinc-500));
+}
+
+/* ---------- 并发督办聚合卡（多任务优先级分区，零刷屏） ---------- */
+.ui-supervision {
+  margin: 14px 0;
+}
+.ui-digest-card {
+  border-radius: 14px;
+  border: 1px solid rgb(var(--zinc-200));
+  background-color: rgb(var(--surface) / .94);
+  background-image: linear-gradient(180deg, rgb(var(--surface) / .98) 0%, rgb(var(--surface) / .86) 100%);
+  overflow: hidden;
+  box-shadow: var(--shadow-1);
+}
+html[data-theme="dark"] .ui-digest-card {
+  background-color: rgb(var(--surface) / .92);
+  background-image: linear-gradient(180deg, rgb(var(--zinc-950) / .045) 0%, rgb(var(--zinc-950) / .008) 100%);
+}
+.ui-digest-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 13px;
+  background-color: rgb(var(--zinc-50) / .72);
+  background-image: radial-gradient(rgb(var(--zinc-900) / .055) 1px, transparent 1px);
+  background-size: 12px 12px;
+  border-bottom: 1px solid rgb(var(--zinc-200) / .7);
+  flex-wrap: wrap;
+}
+html[data-theme="dark"] .ui-digest-head {
+  background-image: radial-gradient(rgb(var(--zinc-900) / .075) 1px, transparent 1px);
+}
+.ui-digest-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+.ui-digest-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: rgb(var(--zinc-900));
+}
+.ui-digest-counts {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+.ui-digest-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 21px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ui-digest-chip[data-prio="needs"] { background: rgb(var(--amber-50)); color: rgb(var(--warning)); }
+.ui-digest-chip[data-prio="review"] { background: rgb(var(--emerald-50)); color: rgb(var(--success)); }
+.ui-digest-chip[data-prio="failed"] { background: rgb(var(--red-50)); color: rgb(var(--danger)); }
+.ui-digest-chip[data-prio="done"] { background: rgb(var(--zinc-100)); color: rgb(var(--zinc-500)); }
+
+.ui-digest-list {
+  display: flex;
+  flex-direction: column;
+}
+.ui-digest-item {
+  position: relative;
+  border-top: 1px solid rgb(var(--zinc-200) / .65);
+}
+.ui-digest-item:first-child { border-top: 0; }
+.ui-digest-item::before {
+  content: '';
+  position: absolute;
+  left: 0;
+  top: 8px;
+  bottom: 8px;
+  width: 3px;
+  border-radius: 0 3px 3px 0;
+  background: rgb(var(--zinc-300));
+  transition: opacity var(--dur-base, 180ms) ease;
+}
+.ui-digest-item[data-prio="needs"]::before { background: rgb(var(--warning)); }
+.ui-digest-item[data-prio="review"]::before { background: rgb(var(--success)); }
+.ui-digest-item[data-prio="failed"]::before { background: rgb(var(--danger)); }
+.ui-digest-item[data-prio="rework"]::before { background: rgb(var(--chart-5)); }
+.ui-digest-item[data-resolved="true"]::before { background: rgb(var(--zinc-300)); opacity: .45; }
+
+.ui-digest-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 13px 10px 15px;
+  text-align: left;
+  transition: background-color var(--dur-fast, 120ms) ease;
+}
+.ui-digest-row:hover {
+  background: rgb(var(--zinc-50) / .85);
+}
+.ui-digest-row-main {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.ui-digest-row-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: rgb(var(--zinc-900));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-digest-item[data-resolved="true"] .ui-digest-row-title {
+  color: rgb(var(--zinc-500));
+}
+.ui-digest-row-sub {
+  font-size: 12px;
+  color: rgb(var(--zinc-500));
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-digest-row-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.ui-digest-expand-body {
+  padding: 0 13px 12px 39px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* ---------- 28px 静默巡检呼吸态微徽章（取代旧 153px 虚线大框） ---------- */
+.ui-patrol-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0;
+}
+.ui-patrol-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.ui-patrol-line::before,
+.ui-patrol-line::after {
+  content: '';
+  flex: 1;
+  height: 1px;
+  background: rgb(var(--zinc-200) / .75);
+}
+.ui-patrol-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  height: 28px;
+  padding: 0 12px;
+  border-radius: 999px;
+  border: 1px solid rgb(var(--zinc-200) / .9);
+  background: rgb(var(--surface) / .9);
+  color: rgb(var(--zinc-600));
+  font-size: 11.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  max-width: 100%;
+  transition: border-color var(--dur-fast, 120ms) ease, color var(--dur-fast, 120ms) ease, background-color var(--dur-fast, 120ms) ease, transform var(--dur-base, 180ms) var(--ease-spring-snappy);
+}
+.ui-patrol-pill:hover {
+  border-color: rgb(var(--zinc-300));
+  background: rgb(var(--surface));
+  color: rgb(var(--zinc-900));
+  transform: translateY(-1px);
+}
+.ui-patrol-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.ui-patrol-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: rgb(var(--success));
+  flex-shrink: 0;
+}
+.ui-patrol-dot[data-state="running"] { background: rgb(var(--info)); }
+.ui-patrol-dot[data-state="failed"] { background: rgb(var(--danger)); }
+.ui-patrol-dot[data-state="interrupted"] { background: rgb(var(--warning)); }
+@keyframes ui-patrol-breath {
+  0%, 100% { opacity: .45; transform: scale(.86); }
+  50% { opacity: 1; transform: scale(1.16); }
+}
+
+.ui-patrol-drawer {
+  margin: 0 auto;
+  width: 100%;
+  max-width: 560px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid rgb(var(--zinc-200));
+  background: rgb(var(--surface));
+  box-shadow: var(--shadow-1);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  font-size: 12px;
+  color: rgb(var(--zinc-600));
+}
+
+/* ---------- 仅在 prefers-reduced-motion: no-preference 激活光学与交接动效 ---------- */
+@media (prefers-reduced-motion: no-preference) {
+  .ui-handoff-card[data-state="dispatching"]::before,
+  .ui-handoff-card[data-state="running"]::before,
+  .ui-handoff-card[data-state="review"]::before,
+  .ui-handoff-card[data-state="needs"]::before,
+  .ui-handoff-card[data-state="rework"]::before {
+    animation: ui-handoff-beam-orbit 4.6s linear infinite;
+  }
+  .ui-handoff-card[data-state="dispatching"] .ui-handoff-orbit-ring,
+  .ui-handoff-card[data-state="running"] .ui-handoff-actor-target .ui-handoff-orbit-ring,
+  .ui-handoff-card[data-state="rework"] .ui-handoff-actor-target .ui-handoff-orbit-ring,
+  .ui-handoff-card[data-state="needs"] .ui-handoff-actor-source .ui-handoff-orbit-ring,
+  .ui-handoff-card[data-state="review"] .ui-handoff-actor-source .ui-handoff-orbit-ring {
+    animation: ui-handoff-holo-spin 2.8s linear infinite;
+  }
+  .ui-handoff-card[data-state="running"] .ui-handoff-wave,
+  .ui-handoff-card[data-state="dispatching"] .ui-handoff-wave,
+  .ui-handoff-card[data-state="rework"] .ui-handoff-wave {
+    opacity: .9;
+    animation: ui-handoff-wave-flow 2.1s cubic-bezier(.4, 0, .2, 1) infinite;
+  }
+  .ui-handoff-card[data-state="running"] .ui-handoff-photon,
+  .ui-handoff-card[data-state="dispatching"] .ui-handoff-photon,
+  .ui-handoff-card[data-state="rework"] .ui-handoff-photon {
+    opacity: .95;
+    animation: ui-handoff-photon-sprint 1.45s cubic-bezier(.25, .1, .25, 1) infinite;
+  }
+  .ui-handoff-dot[data-live="true"]::after {
+    animation: ui-handoff-dot-pulse 1.8s var(--ease-out-expo) infinite;
+  }
+  .ui-handoff-eq > i {
+    animation: ui-handoff-eq-bounce 960ms ease-in-out infinite;
+  }
+  .ui-handoff-eq > i:nth-child(1) { animation-delay: 0ms; }
+  .ui-handoff-eq > i:nth-child(2) { animation-delay: 180ms; }
+  .ui-handoff-eq > i:nth-child(3) { animation-delay: 360ms; }
+  .ui-handoff-eq > i:nth-child(4) { animation-delay: 110ms; }
+  .ui-handoff-ticker {
+    display: inline-block;
+    animation: ui-handoff-ticker-in 300ms var(--ease-out-expo) backwards;
+  }
+  .ui-handoff-check-pop {
+    animation: ui-handoff-lock-pop 440ms var(--ease-spring-snappy) backwards;
+  }
+  .ui-patrol-dot {
+    animation: ui-patrol-breath 3.2s ease-in-out infinite;
+  }
+
+  /* 单次交接 / 返工 / 回传 / 验收光波仪轨 */
+  .ui-handoff-card[data-anim="forward"] .ui-handoff-actor-source,
+  .ui-handoff-card[data-anim="rework"] .ui-handoff-actor-source {
+    animation: ui-handoff-source-charge 420ms var(--ease-spring-snappy);
+  }
+  .ui-handoff-card[data-anim="forward"] .ui-handoff-actor-target,
+  .ui-handoff-card[data-anim="rework"] .ui-handoff-actor-target {
+    animation: ui-handoff-dock-lock 520ms var(--ease-spring-snappy) 540ms backwards;
+  }
+  .ui-handoff-card[data-anim="forward"] .ui-handoff-actor-target .ui-handoff-sonar-1,
+  .ui-handoff-card[data-anim="rework"] .ui-handoff-actor-target .ui-handoff-sonar-1 {
+    animation: ui-handoff-sonar-wave 740ms var(--ease-out-expo) 560ms backwards;
+  }
+  .ui-handoff-card[data-anim="forward"] .ui-handoff-actor-target .ui-handoff-sonar-2,
+  .ui-handoff-card[data-anim="rework"] .ui-handoff-actor-target .ui-handoff-sonar-2 {
+    animation: ui-handoff-sonar-wave 900ms var(--ease-out-expo) 680ms backwards;
+  }
+  .ui-handoff-card[data-anim="return-success"] .ui-handoff-actor-source,
+  .ui-handoff-card[data-anim="return-needs"] .ui-handoff-actor-source {
+    animation: ui-handoff-source-nod 500ms var(--ease-spring-snappy) 520ms backwards;
+  }
+  .ui-handoff-card[data-anim="return-success"] .ui-handoff-actor-source .ui-handoff-sonar-1,
+  .ui-handoff-card[data-anim="return-needs"] .ui-handoff-actor-source .ui-handoff-sonar-1 {
+    animation: ui-handoff-sonar-wave 740ms var(--ease-out-expo) 540ms backwards;
+  }
+  .ui-handoff-card[data-anim="return-success"] .ui-handoff-actor-source .ui-handoff-sonar-2,
+  .ui-handoff-card[data-anim="return-needs"] .ui-handoff-actor-source .ui-handoff-sonar-2 {
+    animation: ui-handoff-sonar-wave 900ms var(--ease-out-expo) 660ms backwards;
+  }
+
+  .ui-handoff-card[data-anim="forward"] .ui-handoff-node:nth-child(1),
+  .ui-handoff-card[data-anim="rework"] .ui-handoff-node:nth-child(1) { animation: ui-handoff-node-ignite 440ms var(--ease-spring-snappy) 180ms backwards; }
+  .ui-handoff-card[data-anim="forward"] .ui-handoff-node:nth-child(2),
+  .ui-handoff-card[data-anim="rework"] .ui-handoff-node:nth-child(2) { animation: ui-handoff-node-ignite 440ms var(--ease-spring-snappy) 340ms backwards; }
+  .ui-handoff-card[data-anim="forward"] .ui-handoff-node:nth-child(3),
+  .ui-handoff-card[data-anim="rework"] .ui-handoff-node:nth-child(3) { animation: ui-handoff-node-ignite 440ms var(--ease-spring-snappy) 500ms backwards; }
+
+  .ui-handoff-card[data-anim="return-success"] .ui-handoff-node:nth-child(3),
+  .ui-handoff-card[data-anim="return-needs"] .ui-handoff-node:nth-child(3) { animation: ui-handoff-node-ignite 440ms var(--ease-spring-snappy) 160ms backwards; }
+  .ui-handoff-card[data-anim="return-success"] .ui-handoff-node:nth-child(2),
+  .ui-handoff-card[data-anim="return-needs"] .ui-handoff-node:nth-child(2) { animation: ui-handoff-node-ignite 440ms var(--ease-spring-snappy) 320ms backwards; }
+  .ui-handoff-card[data-anim="return-success"] .ui-handoff-node:nth-child(1),
+  .ui-handoff-card[data-anim="return-needs"] .ui-handoff-node:nth-child(1) { animation: ui-handoff-node-ignite 440ms var(--ease-spring-snappy) 480ms backwards; }
+
+  .ui-handoff-card[data-anim="forward"] .ui-handoff-trail-path,
+  .ui-handoff-card[data-anim="rework"] .ui-handoff-trail-path {
+    animation: ui-handoff-arc-forward 860ms var(--ease-out-expo) backwards;
+  }
+  .ui-handoff-card[data-anim="return-success"] .ui-handoff-trail-path,
+  .ui-handoff-card[data-anim="return-needs"] .ui-handoff-trail-path,
+  .ui-handoff-card[data-anim="return-failed"] .ui-handoff-trail-path {
+    animation: ui-handoff-arc-return 840ms var(--ease-out-expo) backwards;
+  }
+
+  .ui-handoff-payload[data-anim="forward"],
+  .ui-handoff-payload[data-anim="rework"] {
+    animation: ui-handoff-payload-forward 840ms var(--ease-spring) forwards;
+  }
+  .ui-handoff-payload[data-anim="return-success"],
+  .ui-handoff-payload[data-anim="return-needs"] {
+    animation: ui-handoff-payload-return 820ms var(--ease-spring) forwards;
+  }
+  .ui-handoff-payload[data-anim="return-failed"] {
+    animation: ui-handoff-payload-abort 680ms var(--ease-out-expo) forwards;
+  }
+
+  .ui-handoff-card[data-anim="approve-sweep"]::after {
+    animation: ui-handoff-approve-sweep 780ms var(--ease-out-expo) forwards;
+  }
+  .ui-handoff-card[data-anim="return-failed"] {
+    animation: ui-handoff-fail-shake 420ms cubic-bezier(.36, .07, .19, .97);
+  }
+}
+
+/* 390px 移动端触控人体工学（热区 >= 44px，零横向溢出） */
+@media (max-width: 639px) {
+  .ui-handoff-rail {
+    flex-wrap: wrap;
+    row-gap: 8px;
+    column-gap: 6px;
+    padding: 10px 11px;
+  }
+  .ui-handoff-actor {
+    padding: 4px 7px 4px 5px;
+    max-width: 148px;
+    min-width: 0;
+  }
+  .ui-handoff-actor-model { display: none; }
+  .ui-handoff-track { min-width: 48px; }
+  .ui-handoff-status-group {
+    width: 100%;
+    justify-content: space-between;
+    padding-top: 2px;
+  }
+  .ui-handoff-body { padding: 10px 11px 11px; }
+  .ui-handoff-expand-btn { min-height: 36px; }
+  .ui-handoff-btn {
+    min-height: 44px;
+    padding: 0 12px;
+    font-size: 13px;
+    flex: 1 1 auto;
+  }
+  .ui-handoff-preset {
+    min-height: 36px;
+    padding: 0 11px;
+    font-size: 12px;
+  }
+  .ui-handoff-input {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .ui-digest-head { padding: 10px 11px; }
+  .ui-digest-row { padding: 11px 11px 11px 14px; }
+  .ui-digest-expand-body { padding: 0 11px 12px 14px; }
+  .ui-digest-row-meta .ui-handoff-elapsed { display: none; }
+  .ui-patrol-pill {
+    min-height: 34px;
+    padding: 0 10px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-handoff-card::before,
+  .ui-handoff-card::after,
+  .ui-handoff-orbit-ring,
+  .ui-handoff-wave,
+  .ui-handoff-photon,
+  .ui-handoff-dot::after,
+  .ui-handoff-eq > i,
+  .ui-handoff-ticker,
+  .ui-handoff-check-pop,
+  .ui-handoff-actor,
+  .ui-handoff-sonar,
+  .ui-handoff-node,
+  .ui-handoff-trail-path,
+  .ui-handoff-payload,
+  .ui-patrol-dot {
+    animation: none !important;
+  }
+}
 
 /* ---------- 页面间形变（View Transitions） ---------- */
 ::view-transition-group(agentdock-kitten) { animation-duration: .6s; animation-timing-function: var(--ease-spring); z-index: 100; }

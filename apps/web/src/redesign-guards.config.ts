@@ -14,5 +14,8 @@ export const REFACTORED_TSX_FILES: readonly string[] = [
   'ModelVendorLogo.tsx',
   'board/BoardCard.tsx',
   'LarkRegistrationDialog.tsx',
-  'companion/AdoptSessionDialog.tsx'
+  'companion/AdoptSessionDialog.tsx',
+  'companion/HandoffRelayCard.tsx',
+  'companion/SupervisionNotice.tsx',
+  'companion/LifecycleNotices.tsx'
 ];

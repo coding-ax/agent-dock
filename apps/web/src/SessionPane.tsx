@@ -686,6 +686,7 @@ interface MemoizedTimelineTurnProps {
   turnRecoveries: TaskRecoveryRecord[];
   usageTurn?: SessionUsageTurn;
   sessionId: string;
+  sessionAgentId?: string;
   sessionCwd: string;
   sessionModel?: string;
   sessionReasoningEffort?: string;
@@ -736,6 +737,7 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
   turnRecoveries,
   usageTurn,
   sessionId,
+  sessionAgentId,
   sessionCwd,
   sessionModel,
   sessionReasoningEffort,
@@ -979,6 +981,8 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
                       replay={section.event.timestamp < mountedAt}
                       assistantLabel={outputLabel}
                       sessionId={sessionId}
+                      sessionAgentId={sessionAgentId}
+                      sessionModel={sessionModel}
                       askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled}
                       outputPluginRegistry={outputPluginRegistry}
                       enabledOutputPluginIds={enabledOutputPluginIds}
@@ -1005,7 +1009,7 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
           const activityNode = (
             <div data-search-item-key={section.id} data-share-section-id={selectionId} data-search-active={isSearchActive ? 'true' : undefined} className={isSearchActive ? 'ui-search-active-item' : undefined}>
               <InlineErrorBoundary scope="activity-panel" resetKey={section.id}>
-                <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={sessionId} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined} genUiFollowUpDisabled={askDisabled} genUiFollowUpDisabledReason={askDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/>
+                <ActivityPanel groups={section.groups} replay={Boolean(section.startedAt && section.startedAt < mountedAt)} sessionId={sessionId} sessionAgentId={sessionAgentId} sessionModel={sessionModel} hasAnswer={section.hasAnswer} taskStatus={section.taskStatus} ongoing={isTurnOngoing(section, sessionBusy)} modelLabel={outputLabel} startedAt={section.startedAt} completedAt={section.completedAt} forceOpen={isSearchActive} activeStepId={isSearchActive ? activeSearchMatch?.stepId : undefined} askUserQuestionXmlEnabled={effectiveAskUserQuestionEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={!secondary ? onOpenTerminal : undefined} genUiFollowUpDisabled={askDisabled} genUiFollowUpDisabledReason={askDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/>
               </InlineErrorBoundary>
             </div>
           );
@@ -1051,6 +1055,7 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
     && prev.recoveryByRecoveryTaskId === next.recoveryByRecoveryTaskId
     && prev.usageTurn === next.usageTurn
     && prev.sessionId === next.sessionId
+    && prev.sessionAgentId === next.sessionAgentId
     && prev.sessionCwd === next.sessionCwd
     && prev.sessionModel === next.sessionModel
     && prev.sessionReasoningEffort === next.sessionReasoningEffort
@@ -5841,6 +5846,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
                 turnRecoveries={recoveriesByTurnId.get(turn.turnId) ?? EMPTY_RECOVERIES}
                 usageTurn={firstTaskId ? usageTurnByTaskId.get(firstTaskId) : undefined}
                 sessionId={session.id}
+                sessionAgentId={session.agentId}
                 sessionCwd={session.cwd}
                 sessionModel={session.model}
                 sessionReasoningEffort={session.reasoningEffort}

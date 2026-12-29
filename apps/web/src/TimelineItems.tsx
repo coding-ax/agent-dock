@@ -35,6 +35,8 @@ import { toolDetailView, type ToolDetailView } from './tool-detail';
 import { extractPrimaryToolPath, parseTimelineCandidatePath } from './timeline-path-context';
 import { SupervisionNotice } from './companion/SupervisionNotice';
 import { SystemRoundNotice } from './companion/LifecycleNotices';
+import { HandoffDispatchCard } from './companion/HandoffRelayCard';
+import { extractDispatchCallsFromGroups, parseDispatchToolEvent } from './companion/handoff-model';
 import { isSystemRoundOrigin } from './companion/lifecycle-model';
 import { TaskRecoveryNotice } from './TaskRecoveryTimeline';
 import { UserMessageTime } from './SendTimeHint';
@@ -428,7 +430,7 @@ function sameStringSet(a?: ReadonlySet<string>, b?: ReadonlySet<string>): boolea
   return true;
 }
 
-function ActivitySteps({ steps, ongoing, replay, sessionId, activeStepId, askUserQuestionXmlEnabled = true, outputPluginRegistry = defaultOutputPluginRegistry, enabledOutputPluginIds, reservePending = false, pending = false, pendingLabel, onOpenLiveTerminal, genUiFollowUpDisabled = false, genUiFollowUpDisabledReason, onGenUiFollowUp }: { steps: ActivityStep[]; ongoing: boolean; replay: boolean; sessionId: string | undefined; activeStepId?: string; askUserQuestionXmlEnabled?: boolean; outputPluginRegistry?: OutputPluginRegistry; enabledOutputPluginIds?: ReadonlySet<string>; /** 留出「处理中」这一行的位置，即便此刻不显示。 */ reservePending?: boolean; pending?: boolean; pendingLabel?: string; onOpenLiveTerminal?(): void; genUiFollowUpDisabled?: boolean; genUiFollowUpDisabledReason?: string; onGenUiFollowUp?(message: string): void }) {
+function ActivitySteps({ steps, ongoing, replay, sessionId, sessionAgentId, sessionModel, modelLabel, activeStepId, askUserQuestionXmlEnabled = true, outputPluginRegistry = defaultOutputPluginRegistry, enabledOutputPluginIds, reservePending = false, pending = false, pendingLabel, onOpenLiveTerminal, genUiFollowUpDisabled = false, genUiFollowUpDisabledReason, onGenUiFollowUp, renderInlineDispatches = true }: { steps: ActivityStep[]; ongoing: boolean; replay: boolean; sessionId: string | undefined; sessionAgentId?: string; sessionModel?: string; modelLabel?: string; activeStepId?: string; askUserQuestionXmlEnabled?: boolean; outputPluginRegistry?: OutputPluginRegistry; enabledOutputPluginIds?: ReadonlySet<string>; /** 留出「处理中」这一行的位置，即便此刻不显示。 */ reservePending?: boolean; pending?: boolean; pendingLabel?: string; onOpenLiveTerminal?(): void; genUiFollowUpDisabled?: boolean; genUiFollowUpDisabledReason?: string; onGenUiFollowUp?(message: string): void; renderInlineDispatches?: boolean }) {
   const last = steps.at(-1);
   const slot = reservePending || pending;
   const effectiveEnabledIds = resolveEffectivePluginIds(enabledOutputPluginIds, askUserQuestionXmlEnabled);
@@ -440,7 +442,46 @@ function ActivitySteps({ steps, ongoing, replay, sessionId, activeStepId, askUse
     {steps.map(step => {
       const isLast = step === last;
       if (step.kind === 'thinking') return <ThinkingStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} event={step.event} live={ongoing && isLast} replay={replay} sessionId={sessionId}/>;
-      if (step.kind === 'tools') return <ToolsStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} events={step.events} ongoing={ongoing} sessionId={sessionId}/>;
+      if (step.kind === 'tools') {
+        if (renderInlineDispatches) {
+          const dispatchCalls = step.events
+            .map(ev => parseDispatchToolEvent(ev))
+            .filter((item): item is NonNullable<typeof item> => item !== null);
+          const nonDispatchEvents = step.events.filter(ev => parseDispatchToolEvent(ev) === null);
+          if (dispatchCalls.length > 0) {
+            return (
+              <div key={step.id} className="space-y-1.5">
+                {nonDispatchEvents.length > 0 && (
+                  <ToolsStep
+                    stepId={step.id}
+                    forceOpen={activeStepId === step.id}
+                    events={nonDispatchEvents}
+                    ongoing={ongoing}
+                    sessionId={sessionId}
+                  />
+                )}
+                <div className="pl-6">
+                  <div className="ui-handoff-stack">
+                    {dispatchCalls.map(call => (
+                      <HandoffDispatchCard
+                        key={call.eventId}
+                        dispatch={call}
+                        turnOngoing={ongoing}
+                        replay={replay}
+                        sessionId={sessionId}
+                        sessionAgentId={sessionAgentId}
+                        sessionModel={sessionModel}
+                        assistantLabel={modelLabel}
+                      />
+                    ))}
+                  </div>
+                </div>
+              </div>
+            );
+          }
+        }
+        return <ToolsStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} events={step.events} ongoing={ongoing} sessionId={sessionId}/>;
+      }
       if (step.kind === 'terminal') return <RawTerminalStep key={step.id} stepId={step.id} forceOpen={activeStepId === step.id} event={step.event} live={ongoing && isLast} onOpenLiveTerminal={onOpenLiveTerminal}/>;
       const streaming = ongoing && isLast;
       const rawText = step.event.data.text ?? '';
@@ -466,10 +507,11 @@ function ActivitySteps({ steps, ongoing, replay, sessionId, activeStepId, askUse
   </div>;
 }
 
-export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, replay = false, sessionId, hasAnswer = false, taskStatus = 'running', sessionState, modelLabel, startedAt, completedAt, forceOpen = false, activeStepId, askUserQuestionXmlEnabled = true, outputPluginRegistry = defaultOutputPluginRegistry, enabledOutputPluginIds, onOpenLiveTerminal, genUiFollowUpDisabled = false, genUiFollowUpDisabledReason, onGenUiFollowUp }: { groups: TimelineActivityGroup[]; ongoing: boolean; /** 首屏 payload 渲染出来的行：其中的流式文本不做重播动画。 */ replay?: boolean; sessionId: string | undefined; hasAnswer?: boolean; taskStatus?: string; sessionState?: string; modelLabel: string; startedAt?: string; completedAt?: string; forceOpen?: boolean; activeStepId?: string; askUserQuestionXmlEnabled?: boolean; outputPluginRegistry?: OutputPluginRegistry; enabledOutputPluginIds?: ReadonlySet<string>; onOpenLiveTerminal?(): void; genUiFollowUpDisabled?: boolean; genUiFollowUpDisabledReason?: string; onGenUiFollowUp?(message: string): void }) {
+export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, replay = false, sessionId, sessionAgentId, sessionModel, hasAnswer = false, taskStatus = 'running', sessionState, modelLabel, startedAt, completedAt, forceOpen = false, activeStepId, askUserQuestionXmlEnabled = true, outputPluginRegistry = defaultOutputPluginRegistry, enabledOutputPluginIds, onOpenLiveTerminal, genUiFollowUpDisabled = false, genUiFollowUpDisabledReason, onGenUiFollowUp }: { groups: TimelineActivityGroup[]; ongoing: boolean; /** 首屏 payload 渲染出来的行：其中的流式文本不做重播动画。 */ replay?: boolean; sessionId: string | undefined; sessionAgentId?: string; sessionModel?: string; hasAnswer?: boolean; taskStatus?: string; sessionState?: string; modelLabel: string; startedAt?: string; completedAt?: string; forceOpen?: boolean; activeStepId?: string; askUserQuestionXmlEnabled?: boolean; outputPluginRegistry?: OutputPluginRegistry; enabledOutputPluginIds?: ReadonlySet<string>; onOpenLiveTerminal?(): void; genUiFollowUpDisabled?: boolean; genUiFollowUpDisabledReason?: string; onGenUiFollowUp?(message: string): void }) {
   const L = useBi();
   const locale = useLocale();
   const steps = useMemo(() => buildActivitySteps(groups), [groups]);
+  const persistentDispatches = useMemo(() => extractDispatchCallsFromGroups(groups), [groups]);
   const [open, setOpen] = useState(forceOpen);
   useEffect(() => {
     if (forceOpen) setOpen(true);
@@ -497,10 +539,11 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
   if (ongoing) return <section aria-live="polite" aria-label={L(`${modelLabel} 执行过程`, `${modelLabel} trace`)} className="my-3">
     {/* 当前有思考/工具/正文在跑时，「处理中」占位行不显示；耗时挪到过程区右上角，仍然每秒刷新。 */}
     {!idle && elapsed && <div className="mb-1 flex justify-end pr-1 text-[11px] tabular-nums text-zinc-400">{L("已用时", "Elapsed")} {elapsed}</div>}
-    <ActivitySteps steps={steps} ongoing replay={replay} sessionId={sessionId} activeStepId={activeStepId} askUserQuestionXmlEnabled={askUserQuestionXmlEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} reservePending={reservePending} pending={idle} pendingLabel={resolveActivityPendingLabel(steps.length === 0 ? sessionState : undefined, elapsed, locale)} onOpenLiveTerminal={onOpenLiveTerminal} genUiFollowUpDisabled={genUiFollowUpDisabled} genUiFollowUpDisabledReason={genUiFollowUpDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/>
+    <ActivitySteps steps={steps} ongoing replay={replay} sessionId={sessionId} sessionAgentId={sessionAgentId} sessionModel={sessionModel} modelLabel={modelLabel} activeStepId={activeStepId} askUserQuestionXmlEnabled={askUserQuestionXmlEnabled} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} reservePending={reservePending} pending={idle} pendingLabel={resolveActivityPendingLabel(steps.length === 0 ? sessionState : undefined, elapsed, locale)} onOpenLiveTerminal={onOpenLiveTerminal} genUiFollowUpDisabled={genUiFollowUpDisabled} genUiFollowUpDisabledReason={genUiFollowUpDisabledReason} onGenUiFollowUp={onGenUiFollowUp} renderInlineDispatches/>
   </section>;
 
-  // 结束后：中间过程全部收进一行，只留最终输出；点开才看完整过程。
+  // 结束后：中间过程全部收进一行，只留最终输出；但本轮派出的便签交接卡长期留存在主时间线中，
+  // 实时呈现目标 Agent 流式状态、验收闭环或简洁归档态。
   // 中断 / 失败 / 未完成态使用明确不冲突的标题（避免「已处理 38 秒 · 已取消」或「Completed in 38s · Cancelled」自相矛盾）。
   const StatusIcon = interrupted ? Square : failed ? CircleX : incomplete ? AlertTriangle : Check;
   const statusTone = interrupted ? 'text-zinc-400' : failed ? 'text-red-500' : incomplete ? 'text-amber-500' : 'text-emerald-600';
@@ -520,6 +563,22 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
         ? L(`未完成 · 用时 ${elapsed}`, `Incomplete after ${elapsed}`)
         : L(`已处理 ${elapsed}`, `Done in ${elapsed}`);
   return <>
+    {persistentDispatches.length > 0 && (
+      <div className="ui-handoff-stack" data-persistent-handoffs="">
+        {persistentDispatches.map(call => (
+          <HandoffDispatchCard
+            key={call.eventId}
+            dispatch={call}
+            turnOngoing={false}
+            replay={replay}
+            sessionId={sessionId}
+            sessionAgentId={sessionAgentId}
+            sessionModel={sessionModel}
+            assistantLabel={modelLabel}
+          />
+        ))}
+      </div>
+    )}
     {steps.length > 0 && <div className="ui-timeline-item my-3">
       <button type="button" data-timeline-disclosure aria-expanded={open} onClick={() => setOpen(value => !value)} className="flex min-h-8 w-full items-center gap-2 py-1 text-left text-[13px] text-zinc-500 transition-colors hover:text-zinc-900">
         <StatusIcon size={14} className={`shrink-0 ${statusTone}`}/>
@@ -528,12 +587,12 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
         <span className="whitespace-nowrap">{stepCountLabel}</span>
         <ChevronRight size={13} className={`ml-auto shrink-0 text-zinc-400 transition-transform duration-[220ms] ease-[cubic-bezier(.16,1,.3,1)] ${open ? 'rotate-90' : ''}`}/>
       </button>
-      <Disclosure open={open}><div className="pb-1 pt-1"><ActivitySteps steps={steps} ongoing={false} replay sessionId={sessionId} activeStepId={activeStepId} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={onOpenLiveTerminal} genUiFollowUpDisabled={genUiFollowUpDisabled} genUiFollowUpDisabledReason={genUiFollowUpDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/></div></Disclosure>
+      <Disclosure open={open}><div className="pb-1 pt-1"><ActivitySteps steps={steps} ongoing={false} replay sessionId={sessionId} sessionAgentId={sessionAgentId} sessionModel={sessionModel} modelLabel={modelLabel} activeStepId={activeStepId} outputPluginRegistry={outputPluginRegistry} enabledOutputPluginIds={enabledOutputPluginIds} onOpenLiveTerminal={onOpenLiveTerminal} genUiFollowUpDisabled={genUiFollowUpDisabled} genUiFollowUpDisabledReason={genUiFollowUpDisabledReason} onGenUiFollowUp={onGenUiFollowUp} renderInlineDispatches={false}/></div></Disclosure>
     </div>}
     {steps.length === 0 && elapsed && <div className="ui-timeline-item my-3 flex min-h-8 items-center gap-2 text-[13px] text-zinc-500"><StatusIcon size={14} className={`shrink-0 ${statusTone}`}/><span className="whitespace-nowrap">{emptyStepsLabel}</span></div>}
     {missingFinal && <div role="status" className="ui-timeline-item my-4 flex items-center gap-2 text-[13px] text-zinc-500">{failed ? <CircleX size={14} className="text-red-500"/> : interrupted ? <CircleStop size={14} className="text-zinc-400"/> : <MessageSquare size={14} className={incomplete ? 'text-amber-500' : 'text-zinc-400'}/>}<span>{missingFinalText}</span></div>}
   </>;
-}, (prev, next) => prev.ongoing === next.ongoing && prev.sessionId === next.sessionId && prev.hasAnswer === next.hasAnswer
+}, (prev, next) => prev.ongoing === next.ongoing && prev.sessionId === next.sessionId && prev.sessionAgentId === next.sessionAgentId && prev.sessionModel === next.sessionModel && prev.hasAnswer === next.hasAnswer
   && prev.taskStatus === next.taskStatus && prev.sessionState === next.sessionState && prev.modelLabel === next.modelLabel
   && prev.startedAt === next.startedAt && prev.completedAt === next.completedAt
   && prev.forceOpen === next.forceOpen && prev.activeStepId === next.activeStepId
@@ -982,6 +1041,8 @@ export const TimelineItem = memo(function TimelineItem({
   replay = false,
   assistantLabel = 'Agent',
   sessionId,
+  sessionAgentId,
+  sessionModel,
   sentPrompt,
   turnPaperId: turnPaperIdProp,
   turnPaperTitle: turnPaperTitleProp,
@@ -1015,6 +1076,8 @@ export const TimelineItem = memo(function TimelineItem({
   replay?: boolean;
   assistantLabel?: string;
   sessionId?: string;
+  sessionAgentId?: string;
+  sessionModel?: string;
   /** 该轮实际提交给 Agent 的完整文本，用于拆出隐式注入前缀并展示在气泡内。 */
   sentPrompt?: string | null;
   /** 本轮绑定的论文 paperId（由父轮次用户消息提取，多文件并排阅读时确保助理回复精准跳回对应文件）。 */
@@ -1049,7 +1112,25 @@ export const TimelineItem = memo(function TimelineItem({
   const L = useBi();
   const locale = useLocale();
   const paperReadingAllowed = usePaperReadingAllowed();
-  if (event.type === 'tool_call' || event.type === 'tool_result') return <ToolCard event={event} sessionId={sessionId}/>;
+  if (event.type === 'tool_call' || event.type === 'tool_result') {
+    const dispatch = parseDispatchToolEvent(event);
+    if (dispatch) {
+      return (
+        <div className="ui-handoff-stack">
+          <HandoffDispatchCard
+            dispatch={dispatch}
+            turnOngoing={!dispatch.terminal}
+            replay={replay}
+            sessionId={sessionId}
+            sessionAgentId={sessionAgentId}
+            sessionModel={sessionModel}
+            assistantLabel={assistantLabel}
+          />
+        </div>
+      );
+    }
+    return <ToolCard event={event} sessionId={sessionId}/>;
+  }
   if (event.type === 'raw_terminal') return <RawTerminalStep event={event} live={streaming} onOpenLiveTerminal={onOpenLiveTerminal}/>;
   if (event.type === 'permission_request') return (
     <PermissionCard
@@ -1146,11 +1227,21 @@ export const TimelineItem = memo(function TimelineItem({
       <div className="ui-user-send-time-slot mt-1 flex max-w-[80%] items-center justify-end gap-2"><UserMessageTime timestamp={event.timestamp}/></div>
     </div>;
   }
-  // daemon 注入的督办/提醒：不是用户气泡。每条信号画成一张迷你便签，点了在抽屉里定位；全文可展开。
+  // 督办回报：单条复用精密光学交接卡，多条聚合为优先级分区玻璃卡片，去黑话、零旧灰盒。
   if (event.data.origin === 'injected') {
     const baseDetail = typeof event.data.detail === 'string' ? event.data.detail : '';
     const detail = sentPrompt && sentPrompt.length > baseDetail.length ? sentPrompt : baseDetail;
-    return <SupervisionNotice text={event.data.text} detail={detail} timestamp={event.timestamp} sessionId={sessionId}/>;
+    return (
+      <SupervisionNotice
+        text={event.data.text}
+        detail={detail}
+        timestamp={event.timestamp}
+        sessionId={sessionId}
+        sessionAgentId={sessionAgentId}
+        sessionModel={sessionModel}
+        replay={replay}
+      />
+    );
   }
   // 整理轮次 / 交接说明：系统发起的轮次，同样不是用户气泡。
   if (isSystemRoundOrigin(event.data.origin)) {
@@ -1466,7 +1557,7 @@ export const TimelineItem = memo(function TimelineItem({
     ? <AssistantMarkdown text={rawAssistantText} active={streaming} replay={settled} final animateEnter={replay} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks} enableGenUi={enableGenUi} genUiFollowUpDisabled={askDisabled} genUiFollowUpDisabledReason={askDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/>
     : <AssistantMarkdown text={rawAssistantText} active={streaming} replay={settled} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks} enableGenUi={enableGenUi} genUiFollowUpDisabled={askDisabled} genUiFollowUpDisabledReason={askDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/>;
   return assistant;
-}, (prev, next) => prev.final === next.final && prev.streaming === next.streaming && prev.assistantLabel === next.assistantLabel && prev.sessionId === next.sessionId
+}, (prev, next) => prev.final === next.final && prev.streaming === next.streaming && prev.assistantLabel === next.assistantLabel && prev.sessionId === next.sessionId && prev.sessionAgentId === next.sessionAgentId && prev.sessionModel === next.sessionModel
   && prev.sentPrompt === next.sentPrompt
   && prev.turnPaperId === next.turnPaperId
   && prev.turnPaperTitle === next.turnPaperTitle

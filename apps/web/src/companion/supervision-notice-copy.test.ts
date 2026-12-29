@@ -2,11 +2,20 @@ import { describe, expect, it } from 'vitest';
 import { supervisionSystemRoundCopy } from './supervision-notice-copy';
 
 describe('supervision system round copy', () => {
-  it('keeps the visible system-round explanation stable', () => {
-    expect(supervisionSystemRoundCopy()).toEqual({
-      title: '系统自动开了一轮 · 督办',
-      badge: '系统轮次',
-      description: '后台服务在侧边会话完成后自动注入，不是用户消息'
+  it('provides concise human-readable bilingual supervision labels with zero internal jargon', () => {
+    const zh = supervisionSystemRoundCopy('zh-CN');
+    expect(zh).toEqual({
+      title: '督办回报',
+      badge: '自动督办',
+      description: '侧边任务有新进展，已汇总回主会话'
     });
+
+    const en = supervisionSystemRoundCopy('en-US');
+    expect(en).toEqual({
+      title: 'Supervision Update',
+      badge: 'Auto',
+      description: 'Updates from side sessions summarized here'
+    });
+    expect(/[\u4e00-\u9fff]/.test(`${en.title} ${en.badge} ${en.description}`)).toBe(false);
   });
 });

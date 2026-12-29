@@ -7,14 +7,14 @@ export interface SupervisionSystemRoundCopy {
   description: string;
 }
 
-/** 网页上的系统轮次标识文案。抽成纯函数，避免组件改动时悄悄改掉用户看到的解释。 */
+/** 督办回执与系统通知的精简人话文案（纯函数，双语无黑话）。 */
 export function supervisionSystemRoundCopy(locale: Locale = getCurrentLocale()): SupervisionSystemRoundCopy {
   return {
-    title: bi('系统自动开了一轮 · 督办', 'Auto System Turn · Supervision', locale),
-    badge: bi('系统轮次', 'System Turn', locale),
+    title: bi('督办回报', 'Supervision Update', locale),
+    badge: bi('自动督办', 'Auto', locale),
     description: bi(
-      '后台服务在侧边会话完成后自动注入，不是用户消息',
-      'Automatically injected by AgentDock after a side session finishes — not a user message',
+      '侧边任务有新进展，已汇总回主会话',
+      'Updates from side sessions summarized here',
       locale
     )
   };
