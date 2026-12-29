@@ -2,6 +2,16 @@
 
 All notable changes to AgentDock (`@agent-dock/cli` & Desktop) are documented in this file.
 
+## [0.4.59] - 2026-12-29
+
+### Added
+- **Agent Handoff & Relay Animation**: Introduced `HandoffRelayCard` and handoff timeline modeling for agent dispatches, featuring a slip-and-beam handoff animation, 1px CSS `@property` streaming border glow with graceful fallback, and a 4-bar live equalizer telemetry indicator.
+- **Agent-to-Agent Handoff in Regular Sessions**: Extended structured handoff relay rendering and lifecycle notices to regular sessions when agents delegate or transfer work between each other.
+
+### Improved
+- **Polymorphic Supervision & Parallel Dispatch UI**: Redesigned parallel supervision notices and lifecycle states with a single-line emerald collapsed verification summary and a compact 28px silent inspection badge.
+- **Theme & Mobile Responsiveness**: Aligned all handoff and supervision surfaces across all three themes and tuned layout spacing and typography for 390px mobile viewports.
+
 ## [0.4.58] - 2026-12-29
 
 ### Added
