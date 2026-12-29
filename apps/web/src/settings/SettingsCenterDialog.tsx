@@ -75,7 +75,7 @@ import { EditorModeSegmented } from '../EditorModeSegmented';
 import { SendShortcutSegmented } from '../SendShortcutSegmented';
 import { useComposerEditorMode, useComposerSendShortcut } from '../composer-prefs';
 import { setCustomContextMenuEnabled, useCustomContextMenuEnabled } from '../context-menu/prefs';
-import { isMac } from '../useShortcuts';
+import { modKeyLabel } from '../useShortcuts';
 import { SideChatConfigPanel } from '../SideChatConfigPanel';
 import { VoiceSettingsPanel } from '../voice/VoiceSettingsPanel';
 import { TaskRecoverySettingsDialog } from '../TaskRecoverySettingsDialog';
@@ -395,7 +395,7 @@ function GeneralFlatPanel({
   const editorMode = useComposerEditorMode();
   const sendShortcut = useComposerSendShortcut();
   const customContextMenuEnabled = useCustomContextMenuEnabled();
-  const modKey = isMac() ? '⌘' : 'Ctrl';
+  const modKey = modKeyLabel();
   const t = useT();
   const L = useBi();
   const activeTheme = useActiveTheme();

@@ -18,7 +18,9 @@ import { useDockStore, type PaneTab, type PaneTabKind } from './store';
 import { clampSidebarWidthForViewport, PaneHost } from './PaneHost';
 import { AgentIcon } from './AgentIcon';
 import { PaneTypeMenu, paneAlreadyOpenFeedback, resolvePaneOptionAvailability } from './PaneTypeMenu';
-import { shortcutLabel, useShortcuts, type Shortcut } from './useShortcuts';
+import { matchesShortcut, shortcutLabel, useShortcuts, type Shortcut } from './useShortcuts';
+import { ShortcutKeys } from './ShortcutKeys';
+import { isElectronDesktopRuntime } from './pwa-install';
 import { useOutputPluginsCatalog } from './output-plugins/useOutputPlugins';
 import { DEFAULT_SIDE_CHAT_CONFIG, findReusableSideChatSession, resolveSideChatStartOptions } from './side-chat-config';
 import { createClientMessageId } from './client-message-id';
@@ -1077,15 +1079,22 @@ export default function App() {
     setSidebarOpen(false);
     setPaneMenuAnchor(undefined);
   });
-  // ⌘K / Ctrl+K 全局搜索会话；⌘⇧B / Ctrl+Shift+B 秒切看板模式。
+  // ⌘K / Ctrl+K 全局搜索会话；⇧⌘B / Ctrl+Shift+B 秒切看板模式；桌面端支持 ⌘N / Ctrl+N 新建对话。
+  const newChatShortcut = shortcutLabel('n');
+  const workspaceShortcut = shortcutLabel('b', true);
+  const searchShortcut = shortcutLabel('k');
   const openSearch = useMemoizedFn(() => { setSidebarOpen(false); openAppDialog('search'); });
   useEventListener('keydown', event => {
-    if ((event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'k') {
+    if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+    if (matchesShortcut(event, { key: 'k' })) {
       event.preventDefault();
       openSearch();
-    } else if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === 'b') {
+    } else if (matchesShortcut(event, { key: 'b', shift: true })) {
       event.preventDefault();
       toggleBoard();
+    } else if (isElectronDesktopRuntime() && matchesShortcut(event, { key: 'n' })) {
+      event.preventDefault();
+      startNewConversation();
     }
   });
   const toggleWorkspace = (workspaceKey: string) => setCollapsedWorkspaces(current => {
@@ -2453,14 +2462,14 @@ export default function App() {
         <SidebarPwaInstallButton pwa={pwa}/>
       </div>
       <div className="flex min-w-0 flex-col gap-1 px-2.5">
-        <button onClick={startNewConversation} aria-label={L('新建对话', 'New Chat')} className="ui-press flex h-8 w-full min-w-0 items-center gap-2 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-2.5 text-body font-medium text-zinc-800 hover:bg-zinc-50 active:bg-zinc-100"><SquarePen size={16} className="shrink-0 text-zinc-600"/><span className="truncate">{L('新建对话', 'New Chat')}</span><span className="ml-auto shrink-0 font-sans text-micro text-zinc-400">⌘N</span></button>
-        <HoverTooltip content={L('工作台：事项总览与实时看板（⌘⇧B）', 'Workspace: Workstreams & Live Board (⌘⇧B)')} side="right">
+        <button onClick={startNewConversation} aria-label={L(`新建对话（${newChatShortcut}）`, `New Chat (${newChatShortcut})`)} className="ui-press flex h-8 w-full min-w-0 items-center gap-2 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-2.5 text-body font-medium text-zinc-800 hover:bg-zinc-50 active:bg-zinc-100"><SquarePen size={16} className="shrink-0 text-zinc-600"/><span className="truncate">{L('新建对话', 'New Chat')}</span><ShortcutKeys shortcut={{ mod: true, key: 'n' }} className="ml-auto pl-1"/></button>
+        <HoverTooltip content={L(`工作台：事项总览与实时看板（${workspaceShortcut}）`, `Workspace: Workstreams & Live Board (${workspaceShortcut})`)} side="right">
         <button
           type="button"
           data-testid="sidebar-workspace-btn"
           onClick={() => openBoard()}
           aria-current={boardRoute.active ? 'page' : undefined}
-          aria-label={L('工作台（⌘⇧B）', 'Workspace (⌘⇧B)')}
+          aria-label={L(`工作台（${workspaceShortcut}）`, `Workspace (${workspaceShortcut})`)}
           className={`ui-press flex h-8 w-full min-w-0 items-center gap-2 whitespace-nowrap rounded-lg px-2.5 text-body font-medium ${
             boardRoute.active
               ? 'bg-accent text-accent-fg shadow-1'
@@ -2474,13 +2483,11 @@ export default function App() {
               {boardRunningCount}
             </span>
           )}
-          <span className={`ml-auto shrink-0 font-sans text-micro ${boardRoute.active ? 'text-accent-fg/75' : 'text-zinc-400'}`}>
-            ⌘⇧B
-          </span>
+          <ShortcutKeys shortcut={{ mod: true, shift: true, key: 'b' }} tone={boardRoute.active ? 'on-accent' : 'default'} className="ml-auto pl-1"/>
         </button>
         </HoverTooltip>
         <div className="flex min-w-0 items-center gap-1.5">
-          <button type="button" onClick={openSearch} aria-label={L('搜索会话（⌘K）', 'Search Sessions (⌘K)')} className="ui-press flex h-8 min-w-0 flex-1 items-center gap-2 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-2.5 text-body text-zinc-500 hover:border-zinc-300 hover:text-zinc-700"><Search size={14} className="shrink-0"/><span className="truncate">{L('搜索', 'Search')}</span><span className="ml-auto shrink-0 font-sans text-micro text-zinc-400">⌘K</span></button>
+          <button type="button" onClick={openSearch} aria-label={L(`搜索会话（${searchShortcut}）`, `Search Sessions (${searchShortcut})`)} className="ui-press flex h-8 min-w-0 flex-1 items-center gap-2 whitespace-nowrap rounded-lg border border-zinc-200 bg-white px-2.5 text-body text-zinc-500 hover:border-zinc-300 hover:text-zinc-700"><Search size={14} className="shrink-0"/><span className="truncate">{L('搜索', 'Search')}</span><ShortcutKeys shortcut={{ mod: true, key: 'k' }} className="ml-auto pl-1"/></button>
           <SessionFilterSelect compact value={sessionFilter} bots={larkConfig.data?.bots ?? []} agents={agents.data ?? []} onChange={setSessionFilter}/>
         </div>
       </div>
@@ -2985,8 +2992,8 @@ export default function App() {
       <div data-testid="collapsed-sidebar-strip" className={`hidden h-full w-full flex-col items-center gap-1 py-3 ${sidebarCollapsed ? 'md:flex' : ''}`}>
         <HoverTooltip content={L('展开会话列表', 'Expand sidebar')} side="right"><button type="button" onClick={() => setSidebarCollapsed(false)} aria-label={L('展开会话列表', 'Expand sidebar')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-600 hover:bg-white hover:text-zinc-900"><PanelLeftOpen size={16}/></button></HoverTooltip>
         <HoverTooltip content={L('新建对话', 'New Chat')} side="right"><button type="button" onClick={startNewConversation} aria-label={L('新建对话', 'New Chat')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-600 hover:bg-white hover:text-zinc-900"><SquarePen size={16}/></button></HoverTooltip>
-        <HoverTooltip content={L('工作台：事项总览与实时看板（⌘⇧B）', 'Workspace: Workstreams & Live Board (⌘⇧B)')} side="right"><button type="button" onClick={() => openBoard()} aria-label={L('工作台', 'Workspace')} aria-current={boardRoute.active ? 'page' : undefined} className={`ui-press grid h-8 w-8 place-items-center rounded-lg transition-colors ${boardRoute.active ? 'bg-accent text-accent-fg' : 'text-zinc-600 hover:bg-white hover:text-zinc-900'}`}><Columns3 size={16}/></button></HoverTooltip>
-        <HoverTooltip content={L('搜索会话（⌘K）', 'Search Sessions (⌘K)')} side="right"><button type="button" onClick={openSearch} aria-label={L('搜索会话', 'Search Sessions')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-600 hover:bg-white hover:text-zinc-900"><Search size={16}/></button></HoverTooltip>
+        <HoverTooltip content={L(`工作台：事项总览与实时看板（${workspaceShortcut}）`, `Workspace: Workstreams & Live Board (${workspaceShortcut})`)} side="right"><button type="button" onClick={() => openBoard()} aria-label={L('工作台', 'Workspace')} aria-current={boardRoute.active ? 'page' : undefined} className={`ui-press grid h-8 w-8 place-items-center rounded-lg transition-colors ${boardRoute.active ? 'bg-accent text-accent-fg' : 'text-zinc-600 hover:bg-white hover:text-zinc-900'}`}><Columns3 size={16}/></button></HoverTooltip>
+        <HoverTooltip content={L(`搜索会话（${searchShortcut}）`, `Search Sessions (${searchShortcut})`)} side="right"><button type="button" onClick={openSearch} aria-label={L('搜索会话', 'Search Sessions')} className="ui-press grid h-8 w-8 place-items-center rounded-lg text-zinc-600 hover:bg-white hover:text-zinc-900"><Search size={16}/></button></HoverTooltip>
 
         <span className="mt-auto flex flex-col items-center gap-1">
           <KeepAwakeMenuButton enabled={!webDenied} compact side="right" testId="collapsed-keep-awake-trigger"/>

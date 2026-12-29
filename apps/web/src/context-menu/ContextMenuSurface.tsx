@@ -3,6 +3,7 @@ import { createPortal } from 'react-dom';
 import { ChevronRight } from 'lucide-react';
 import { ExitGate } from '../ExitGate';
 import { HoverTooltip } from '../HoverTooltip';
+import { ShortcutKeys } from '../ShortcutKeys';
 import { useBi } from '../i18n';
 import {
   isMovingTowardSubmenu,
@@ -482,9 +483,7 @@ export function ContextMenuSurface({ spec, onClose, onNotify }: ContextMenuSurfa
           <span className="ml-auto shrink-0 pl-3 text-[11px] text-zinc-400">{entry.hint}</span>
         )}
         {entry.kind === 'item' && entry.shortcut && (
-          <span className="ml-auto shrink-0 pl-4 font-mono text-[11px] tabular-nums text-zinc-400">
-            {entry.shortcut}
-          </span>
+          <ShortcutKeys label={entry.shortcut} className="ml-auto pl-4" />
         )}
         {isSubmenuEntry && (
           <ChevronRight size={13} className="ml-auto shrink-0 text-zinc-400" aria-hidden="true" />

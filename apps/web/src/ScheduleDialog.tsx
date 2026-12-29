@@ -1,4 +1,5 @@
 import { Spinner } from './Loaders';
+import { ShortcutKeys } from './ShortcutKeys';
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useInterval, useUpdateEffect } from 'ahooks';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
@@ -1620,8 +1621,9 @@ function ScheduleForm({
           </div>
         )}
         <div className="flex items-center justify-end gap-2">
-          <span className="mr-auto hidden text-[12px] text-zinc-400 sm:inline">
-            ⌘/Ctrl + Enter {editing ? L('保存', 'Save') : L('创建', 'Create')}
+          <span className="mr-auto hidden items-center gap-2 text-[12px] text-zinc-400 sm:inline-flex">
+            <ShortcutKeys shortcut={{ mod: true, key: 'enter' }} size="sm"/>
+            <span>{editing ? L('保存', 'Save') : L('创建', 'Create')}</span>
           </span>
           <Button className="max-sm:!h-11 max-sm:flex-1" onClick={onCancel} disabled={saving}>{L('取消', 'Cancel')}</Button>
           <Button className="max-sm:!h-11 max-sm:flex-1" type="primary" data-testid="schedule-submit-btn" onClick={submit} loading={saving}>

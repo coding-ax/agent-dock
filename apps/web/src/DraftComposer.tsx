@@ -28,7 +28,7 @@ import { PromptTemplates } from './PromptTemplates';
 import { translateUnmodifiedBuiltinPrompt } from './prompt-templates';
 import type { ComposerEditorHandle } from './ComposerEditor';
 import { useComposerSendShortcut } from './composer-prefs';
-import { isMac } from './useShortcuts';
+import { modKeyLabel } from './useShortcuts';
 import { buildPrompt, getModelReadiness, isUploadAbortError, referenceFromUpload, uploadSessionFile, type ComposerReference } from './composer-utils';
 import { AGENT_MODELS_STALE_TIME_MS, agentModelsQueryKey, clearCachedAgentModels, extractClientModelProbeError, loadAgentModels, readCachedAgentModels, readInitialAgentModelsEntry, readMemoryAgentModels, writeCachedAgentModels } from './model-cache';
 import {
@@ -325,7 +325,7 @@ export function DraftComposer({ agents, sessions, nodes, defaultNodeId, onCreate
   const L = useBi();
   const locale = useLocale();
   const sendShortcut = useComposerSendShortcut();
-  const modKey = isMac() ? '⌘' : 'Ctrl';
+  const modKey = modKeyLabel();
   const prevLocaleRef = useRef(locale);
   const qc = useQueryClient();
   const [prompt, setPrompt] = useState('');

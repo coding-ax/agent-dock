@@ -5,6 +5,7 @@ import { HoverTooltip } from './HoverTooltip';
 import { KittenGlyph } from './KittenGlyph';
 import { paneTypeOptions } from './PaneTypeMenu';
 import type { PaneTab, PaneTabAttention } from './store';
+import { ShortcutKeys } from './ShortcutKeys';
 import type { Shortcut } from './useShortcuts';
 import type { Locale } from '@agent-dock/agent-dock-shared';
 import { bi, useBi, useLocale } from './i18n';
@@ -348,7 +349,7 @@ export function PaneHost({ tabs, mountedTabs, activeTabId, attentionTab, onClear
                 {paneTypeOptions(shortcuts, { locale }).filter(option => option.group === group.id).map((option, index) => <button key={option.kind} type="button" onClick={() => onPick(option.kind)} className={`group flex w-full items-center gap-3 px-3.5 py-3 text-left transition-colors hover:bg-zinc-50 focus-visible:relative focus-visible:z-10 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400 ${index > 0 ? 'border-t border-zinc-100' : ''}`}>
                   <span className="grid h-9 w-9 shrink-0 place-items-center rounded-lg border border-zinc-100 bg-zinc-50 text-zinc-600">{paneTabIcon(option.kind, 17)}</span>
                   <span className="min-w-0 flex-1"><span className="block text-[12px] font-medium text-zinc-800">{option.label}</span><span className="mt-0.5 block text-[12px] leading-4 text-zinc-400">{paneDescription(option.kind, locale)}</span></span>
-                  {option.shortcut && <span className="shrink-0 font-mono text-[12px] text-zinc-400">{option.shortcut.label}</span>}
+                  {option.shortcut && <ShortcutKeys label={option.shortcut.label} className="pl-1" />}
                   <ChevronRight size={13} className="shrink-0 text-zinc-300 transition-colors group-hover:text-zinc-500"/>
                 </button>)}
               </div>

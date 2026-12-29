@@ -65,7 +65,7 @@ import { ConfirmDialog, IconButton } from './ui-controls';
 import { HoverTooltip, HoverTooltipText } from './HoverTooltip';
 import { SessionAgentUsagePopover } from './SessionAgentUsagePopover';
 import { getActiveAppDialog, openAppDialog } from './dialog-store';
-import { isMac, shortcutLabel } from './useShortcuts';
+import { matchesShortcut, modKeyLabel, shortcutLabel } from './useShortcuts';
 import { useComposerSendShortcut } from './composer-prefs';
 import { TimelineSearchBar } from './TimelineSearchBar';
 import { isTimelineFindShortcut, normalizeSearchQuery, searchTimeline, shouldHandleTimelineFindShortcut, stepSearchIndex, SYSTEM_PROMPT_SEARCH_KEY, type TimelineSearchMatch } from './timeline-search';
@@ -228,7 +228,7 @@ function CompanionPlaceholder() {
   const L = useBi();
   const name = useCompanionName();
   const sendShortcut = useComposerSendShortcut();
-  const modKey = isMac() ? '⌘' : 'Ctrl';
+  const modKey = modKeyLabel();
   const sendHintZh = sendShortcut === 'mod-enter'
     ? `${modKey}+Enter 发送`
     : sendShortcut === 'button-only'
@@ -2355,7 +2355,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
   useEffect(() => {
     if (secondary || !inboxEnabled) return;
     const onKey = (event: KeyboardEvent) => {
-      if ((event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'd') {
+      if (event.defaultPrevented || event.isComposing || event.keyCode === 229) return;
+      if (matchesShortcut(event, { key: 'd', shift: true })) {
         event.preventDefault();
         setInboxOpen(open => {
           if (!open) {
