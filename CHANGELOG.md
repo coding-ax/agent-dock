@@ -2,6 +2,18 @@
 
 All notable changes to AgentDock (`@agent-dock/cli` & Desktop) are documented in this file.
 
+## [0.4.62-beta.20261230.1] - 2026-12-30
+
+### Added
+- **Lark Proactive Reactions, Native Inline Emotions & Guarded Sticker Library (#219)**: Added agent-initiated message reactions (`group react` / `lark message react`), native Lark inline emotion encoding in post replies, a guarded local sticker library with search, send, and upload caching (`group stickers` / `group sticker` / `--sticker`), inbound sticker boundary handling, and expressive cooldown/rate guardrails while preserving the single `OnIt` default acknowledgement reaction.
+- **Viewer-Aware Plugin Dynamic Data, Chat Member Stats & Read-Only Card Slots (#221)**: Added SQLite-backed per-chat member interaction statistics and deterministic affinity metrics (`group member-stats` / `lark member-stats`), server-authoritative `viewerData` injection for declarative output plugins, and a dual-channel (`Web` + `Lark`) read-only `CARD_SLOT_REGISTRY` with per-plugin context access policies.
+- **Live Self-Update Progress, Elapsed Timer & Sanitized Logs (#224)**: Added live phase indicators (`resolving` / `installing` / `verifying` / `restarting`), elapsed timer, collapsible sanitized update logs (`/api/system/update/log`), and fixed false >5m timeout errors during slower npm upgrades.
+- **Resizable Sidebar Pinned Sessions Section (#227)**: Added drag and keyboard resizing with persisted height preferences for the pinned sessions area in the sidebar.
+
+### Fixed
+- **Long Conversation Upward Scroll Jumps & Flicker (#222)**: Stabilized timeline prepend scroll anchoring and layout sizing to eliminate upward scroll jumps and white flicker in long conversations.
+- **Update & Restart Confirmation Copy Accuracy (#223)**: Aligned Web, Desktop, and quick-update confirmation dialog copy with the actual automatic task recovery mode.
+
 ## [0.4.61] - 2026-12-29
 
 ### Fixed
