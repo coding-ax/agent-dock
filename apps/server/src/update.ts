@@ -1,10 +1,11 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { normalizeAutoUpdateRegistry, readEnvString } from '@agent-dock/agent-dock-shared';
+import { normalizeAutoUpdateRegistry, readEnvString, type SelfUpdatePhase } from '@agent-dock/agent-dock-shared';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_PACKAGE_NAME = '@agent-dock/cli';
+const MAX_NPM_BUFFER_BYTES = 10 * 1024 * 1024;
 
 export interface AgentDockUpdateOptions {
   distTag?: string;
@@ -23,10 +24,22 @@ export interface AgentDockUpdateResult {
   restarted: true;
 }
 
+export interface AgentDockUpdateProgressEvent {
+  phase: SelfUpdatePhase;
+  targetVersion?: string;
+}
+
 export interface AgentDockUpdateDependencies {
   runNpm(args: string[]): Promise<string>;
   restart(installedEntrypoint: string): Promise<void>;
   packageName?: string;
+  /** 可选阶段推进回调：供 CLI 实时落盘 update-progress.json 并写入阶段日志。 */
+  onProgress?: (event: AgentDockUpdateProgressEvent) => void;
+}
+
+export interface RunNpmForAgentDockUpdateOptions {
+  /** 可选实时输出回调：流式转发 npm install 等长耗时步骤的标准输出/错误，避免缓冲到退出才落盘。 */
+  onOutput?: (chunk: string, stream: 'stdout' | 'stderr', args: readonly string[]) => void;
 }
 
 const defaultNpmBinary = process.platform === 'win32' ? 'npm.cmd' : 'npm';
@@ -62,19 +75,84 @@ export function extractNpmErrorReason(error: unknown): string {
   return String(error).split(/\r?\n/)[0]!.slice(0, 300);
 }
 
-export function createRunNpmForAgentDockUpdate(env?: NodeJS.ProcessEnv): (args: string[]) => Promise<string> {
+export function createRunNpmForAgentDockUpdate(
+  env?: NodeJS.ProcessEnv,
+  options?: RunNpmForAgentDockUpdateOptions
+): (args: string[]) => Promise<string> {
   return async (args: string[]) => {
     const command = resolveNpmCommand(env);
-    try {
-      const { stdout } = await execFileAsync(command, args, {
-        encoding: 'utf8',
-        maxBuffer: 10 * 1024 * 1024,
-        ...(env ? { env } : {})
-      });
-      return stdout;
-    } catch (error) {
-      throw new Error(extractNpmErrorReason(error), { cause: error });
+    const onOutput = options?.onOutput;
+    const isWindowsBatch = process.platform === 'win32' && /\.(cmd|bat)$/i.test(command);
+    if (!onOutput || isWindowsBatch) {
+      try {
+        const { stdout } = await execFileAsync(command, args, {
+          encoding: 'utf8',
+          maxBuffer: MAX_NPM_BUFFER_BYTES,
+          ...(env ? { env } : {})
+        });
+        return stdout;
+      } catch (error) {
+        throw new Error(extractNpmErrorReason(error), { cause: error });
+      }
     }
+
+    const childEnv: NodeJS.ProcessEnv = { ...(env ?? process.env) };
+    // install 步骤默认无 TTY 进度条且静默，设为 http 可让 update.log 实时输出下载/解压进度，
+    // 而不干扰 view/list/root 等 --json 命令的标准输出。
+    if (args[0] === 'install' && !childEnv.npm_config_loglevel) {
+      childEnv.npm_config_loglevel = 'http';
+    }
+
+    return await new Promise<string>((resolvePromise, rejectPromise) => {
+      const child = spawn(command, args, {
+        env: childEnv,
+        stdio: ['ignore', 'pipe', 'pipe']
+      });
+      let stdout = '';
+      let stderr = '';
+      let totalBytes = 0;
+      let overflowed = false;
+      let settled = false;
+
+      const fail = (error: unknown) => {
+        if (settled) return;
+        settled = true;
+        rejectPromise(new Error(extractNpmErrorReason(error), { cause: error }));
+      };
+
+      const appendChunk = (chunk: Buffer, stream: 'stdout' | 'stderr') => {
+        const text = chunk.toString('utf8');
+        try { onOutput(text, stream, args); } catch { /* 输出转发失败不影响主流程 */ }
+        totalBytes += chunk.byteLength;
+        if (totalBytes > MAX_NPM_BUFFER_BYTES) {
+          if (!overflowed) {
+            overflowed = true;
+            try { child.kill('SIGTERM'); } catch { /* ignore */ }
+            fail(new Error(`npm output exceeded ${MAX_NPM_BUFFER_BYTES} bytes`));
+          }
+          return;
+        }
+        if (stream === 'stdout') stdout += text;
+        else stderr += text;
+      };
+
+      child.stdout?.on('data', (chunk: Buffer) => appendChunk(chunk, 'stdout'));
+      child.stderr?.on('data', (chunk: Buffer) => appendChunk(chunk, 'stderr'));
+      child.once('error', error => fail(error));
+      child.once('close', (code, signal) => {
+        if (settled) return;
+        if (code === 0) {
+          settled = true;
+          resolvePromise(stdout);
+          return;
+        }
+        fail({
+          message: signal ? `Command terminated by signal ${signal}: ${command} ${args.join(' ')}` : `Command failed with exit code ${code ?? 'unknown'}: ${command} ${args.join(' ')}`,
+          stdout,
+          stderr
+        });
+      });
+    });
   };
 }
 
@@ -117,14 +195,18 @@ export async function updateAgentDock(
   const distTag = normalizeDistTag(options.distTag);
   const registry = normalizeAutoUpdateRegistry(options.registry);
   const registryArgs = registry ? [`--registry=${registry}`] : [];
+  dependencies.onProgress?.({ phase: 'resolving' });
   const targetVersion = publishedVersion(await dependencies.runNpm(['view', `${packageName}@${distTag}`, 'version', '--json', ...registryArgs]));
+  dependencies.onProgress?.({ phase: 'installing', targetVersion });
   await dependencies.runNpm(['install', '--global', `${packageName}@${distTag}`, ...registryArgs]);
+  dependencies.onProgress?.({ phase: 'verifying', targetVersion });
   const version = installedVersion(await dependencies.runNpm(['list', '--global', packageName, '--depth=0', '--json']), packageName);
   if (version !== targetVersion) {
     throw new Error(`AgentDock update verification failed: ${distTag} resolved to ${targetVersion}, but npm installed ${version}. The service was not restarted.`);
   }
   const globalRoot = (await dependencies.runNpm(['root', '--global'])).trim();
   if (!globalRoot) throw new Error('npm did not report its global package directory. The service was not restarted.');
+  dependencies.onProgress?.({ phase: 'restarting', targetVersion: version });
   await dependencies.restart(resolve(globalRoot, packageName, 'dist/cli.js'));
   return {
     action: 'update',

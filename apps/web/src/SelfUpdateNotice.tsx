@@ -10,13 +10,20 @@ import { HoverTooltip } from './HoverTooltip';
 import { useToast } from './Toast';
 import { DesktopUpdateNotice } from './DesktopUpdateNotice';
 import { desktopUpdateApi } from './desktop-update';
+import { SelfUpdateProgressPanel } from './SelfUpdateProgressPanel';
 import {
+  clearSelfUpdateFailure,
+  createSelfUpdateWatchFromStatus,
+  getSelfUpdateClientState,
+  resolveUpdateDisplayState,
   resolveUpdateProgress,
   SELF_UPDATE_QUERY_KEY,
   SELF_UPDATE_REFETCH_INTERVAL_MS,
+  setSelfUpdateFailure,
   setSelfUpdateStarting,
   setSelfUpdateWatch,
   shortVersion,
+  syncSelfUpdateWatchWithPoll,
   useSelfUpdateClientState
 } from './self-update-progress';
 import { useBi } from './i18n';
@@ -54,26 +61,47 @@ export function SelfUpdateWatcher({ enabled }: { enabled: boolean }) {
     if (!active) return;
     const current = status.data;
     if (!current?.updating || watch) return;
-    setSelfUpdateWatch({
-      fromVersion: current.currentVersion,
-      ...(current.latestVersion ? { targetVersion: current.latestVersion } : {}),
-      startedAt: Date.now()
-    });
-  }, [active, status.data?.updating, status.data?.currentVersion, status.data?.latestVersion, watch]);
+    setSelfUpdateWatch(createSelfUpdateWatchFromStatus(current));
+  }, [active, status.data, watch]);
 
   useInterval(async () => {
     if (!active || !watch) return;
     const latest = await api.selfUpdateStatus().catch(() => undefined);
+    const activeWatch = getSelfUpdateClientState().watch;
+    if (!activeWatch) return;
+    const nowMs = Date.now();
     if (latest) qc.setQueryData(SELF_UPDATE_QUERY_KEY, latest);
-    const progress = resolveUpdateProgress(watch.fromVersion, latest, Date.now() - watch.startedAt);
-    if (progress.phase === 'pending') return;
+    const nextWatch = syncSelfUpdateWatchWithPoll(activeWatch, latest, nowMs);
+    const disconnectedMs = nextWatch.disconnectedSince !== undefined ? nowMs - nextWatch.disconnectedSince : 0;
+    const progress = resolveUpdateProgress(
+      nextWatch.fromVersion,
+      latest,
+      nowMs - nextWatch.startedAt,
+      { disconnectedMs }
+    );
+    if (progress.phase === 'pending') {
+      setSelfUpdateWatch(nextWatch);
+      return;
+    }
     setSelfUpdateWatch(undefined);
     if (progress.phase === 'failed') {
+      setSelfUpdateFailure({
+        message: progress.message,
+        ...(nextWatch.targetVersion ? { targetVersion: nextWatch.targetVersion } : {}),
+        failedAt: nowMs,
+        ...((latest?.lastLogTail ?? nextWatch.lastLogTail) !== undefined
+          ? { logTail: latest?.lastLogTail ?? nextWatch.lastLogTail }
+          : {}),
+        ...((latest?.lastLogTruncated ?? nextWatch.lastLogTruncated) !== undefined
+          ? { logTruncated: latest?.lastLogTruncated ?? nextWatch.lastLogTruncated }
+          : {})
+      });
       if (!latest) qc.setQueryData<SelfUpdateStatus>(SELF_UPDATE_QUERY_KEY, prev => prev ? { ...prev, updating: false } : prev);
       toast.show(progress.message);
       void status.refetch();
       return;
     }
+    clearSelfUpdateFailure();
     toast.show(L(`已升级到 ${progress.version}，即将刷新页面`, `Updated to ${progress.version}; reloading…`), 'info');
     window.setTimeout(() => window.location.reload(), 1_500);
   }, active && watch ? 2_000 : undefined);
@@ -123,11 +151,14 @@ function ServerUpdateNotice({ enabled }: { enabled: boolean }) {
   });
   const start = useMutation({
     mutationFn: api.startSelfUpdate,
-    onMutate: () => { setSelfUpdateStarting(true); },
+    onMutate: () => {
+      clearSelfUpdateFailure();
+      setSelfUpdateStarting(true);
+    },
     onSuccess: (next: SelfUpdateStatus) => {
       setConfirmOpen(false);
       qc.setQueryData(SELF_UPDATE_QUERY_KEY, next);
-      setSelfUpdateWatch({ fromVersion: next.currentVersion, ...(next.latestVersion ? { targetVersion: next.latestVersion } : {}), startedAt: Date.now() });
+      setSelfUpdateWatch(createSelfUpdateWatchFromStatus(next));
       setSelfUpdateStarting(false);
     },
     onError: () => { setSelfUpdateStarting(false); }
@@ -137,49 +168,78 @@ function ServerUpdateNotice({ enabled }: { enabled: boolean }) {
   useEffect(() => {
     const current = status.data;
     if (!current?.updating || watch) return;
-    setSelfUpdateWatch({
-      fromVersion: current.currentVersion,
-      ...(current.latestVersion ? { targetVersion: current.latestVersion } : {}),
-      startedAt: Date.now()
-    });
-  }, [status.data?.updating, status.data?.currentVersion, status.data?.latestVersion, watch]);
+    setSelfUpdateWatch(createSelfUpdateWatchFromStatus(current));
+  }, [status.data, watch]);
 
   useInterval(async () => {
     if (!watch || activeExternalWatchers > 0) return;
     const latest = await api.selfUpdateStatus().catch(() => undefined);
+    const activeWatch = getSelfUpdateClientState().watch;
+    if (!activeWatch) return;
+    const nowMs = Date.now();
     if (latest) qc.setQueryData(SELF_UPDATE_QUERY_KEY, latest);
-    const progress = resolveUpdateProgress(watch.fromVersion, latest, Date.now() - watch.startedAt);
-    if (progress.phase === 'pending') return;
+    const nextWatch = syncSelfUpdateWatchWithPoll(activeWatch, latest, nowMs);
+    const disconnectedMs = nextWatch.disconnectedSince !== undefined ? nowMs - nextWatch.disconnectedSince : 0;
+    const progress = resolveUpdateProgress(
+      nextWatch.fromVersion,
+      latest,
+      nowMs - nextWatch.startedAt,
+      { disconnectedMs }
+    );
+    if (progress.phase === 'pending') {
+      setSelfUpdateWatch(nextWatch);
+      return;
+    }
     setSelfUpdateWatch(undefined);
     if (progress.phase === 'failed') {
+      setSelfUpdateFailure({
+        message: progress.message,
+        ...(nextWatch.targetVersion ? { targetVersion: nextWatch.targetVersion } : {}),
+        failedAt: nowMs,
+        ...((latest?.lastLogTail ?? nextWatch.lastLogTail) !== undefined
+          ? { logTail: latest?.lastLogTail ?? nextWatch.lastLogTail }
+          : {}),
+        ...((latest?.lastLogTruncated ?? nextWatch.lastLogTruncated) !== undefined
+          ? { logTruncated: latest?.lastLogTruncated ?? nextWatch.lastLogTruncated }
+          : {})
+      });
       if (!latest) qc.setQueryData<SelfUpdateStatus>(SELF_UPDATE_QUERY_KEY, prev => prev ? { ...prev, updating: false } : prev);
       toast.show(progress.message);
       void status.refetch();
       return;
     }
+    clearSelfUpdateFailure();
     toast.show(L(`已升级到 ${progress.version}，即将刷新页面`, `Updated to ${progress.version}; reloading…`), 'info');
     window.setTimeout(() => window.location.reload(), 1_500);
   }, watch ? 2_000 : undefined);
 
   const data = status.data;
   if (!data) return null;
-  const updating = client.starting || Boolean(watch) || data.updating;
+  const display = resolveUpdateDisplayState(data, client);
+  const updating = display.active;
   const target = watch?.targetVersion ?? data.latestVersion;
-  const showBanner = updating || (data.updateAvailable && data.latestVersion);
+  const showAvailableBanner = !updating && Boolean(data.updateAvailable && data.latestVersion);
   // 前台进程没有被 supervisor 托管，界面没法重启它；不要只禁用按钮，把可执行的
   // 操作原样给出来，否则用户只看到一个灰按钮和一句无法照做的提示。
   const manualHint = data.runtime === 'foreground'
     ? L(`当前是前台运行的 AgentDock 进程，界面无法重启它。请先在终端按 Ctrl-C 停止，再执行 npm install -g @agent-dock/cli@${data.distTag}，然后重新启动；需要后台常驻可改用 agent-dock start。`, `AgentDock is running in the foreground and cannot self-restart. Press Ctrl-C in terminal, run npm install -g @agent-dock/cli@${data.distTag}, and start again (or use agent-dock start for background mode).`)
     : L(`桌面版请在 AgentDock 应用内升级；浏览器访问时请在运行服务的那台机器上执行 npm install -g @agent-dock/cli@${data.distTag} && agent-dock restart。`, `Update via the desktop app, or run npm install -g @agent-dock/cli@${data.distTag} && agent-dock restart on the host machine.`);
   return <>
-    {showBanner && <div className="mb-2 flex min-h-[44px] items-center gap-2 rounded-lg border border-zinc-200 bg-white/80 pl-2.5 pr-1 text-[12.5px] text-zinc-600 shadow-[0_1px_2px_rgba(24,24,27,.04)] sm:min-h-0 sm:h-9 sm:text-[12px]">
-      {updating ? <Spinner size={13} className="shrink-0 text-zinc-400"/> : <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"/>}
+    {(updating || Boolean(display.failure)) && (
+      <SelfUpdateProgressPanel
+        status={data}
+        client={client}
+        onDismissFailure={clearSelfUpdateFailure}
+      />
+    )}
+    {showAvailableBanner && <div className="mb-2 flex min-h-[44px] items-center gap-2 rounded-lg border border-zinc-200 bg-white/80 pl-2.5 pr-1 text-[12.5px] text-zinc-600 shadow-[0_1px_2px_rgba(24,24,27,.04)] sm:min-h-0 sm:h-9 sm:text-[12px]">
+      <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"/>
       <HoverTooltip content={target ? L(`${data.distTag} 通道 ${target}`, `${data.distTag} channel ${target}`) : L("新版本", "New version")}>
-        <span className="min-w-0 flex-1 truncate">{updating ? L("正在升级，完成后自动刷新", "Updating — page will reload automatically") : <>{L("新版本", "New version")} <span className="font-mono text-zinc-800">{shortVersion(target!)}</span>  {L("可用", "available")}</>}</span>
+        <span className="min-w-0 flex-1 truncate">{L("新版本", "New version")} <span className="font-mono text-zinc-800">{shortVersion(target!)}</span>  {L("可用", "available")}</span>
       </HoverTooltip>
-      {!updating && <HoverTooltip content={data.canUpdate ? L("安装新版本并重启服务", "Install update and restart service") : L("查看手动升级方式", "View manual update instructions")}>
+      <HoverTooltip content={data.canUpdate ? L("安装新版本并重启服务", "Install update and restart service") : L("查看手动升级方式", "View manual update instructions")}>
         <button type="button" onClick={() => { if (updating) return; if (!data.canUpdate) { setHintOpen(true); return; } start.reset(); setConfirmOpen(true); }} className="h-10 shrink-0 rounded-md px-3 text-[13px] font-medium text-zinc-900 transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50 sm:h-7 sm:px-2 sm:text-[12px]">{L("升级", "Update")}</button>
-      </HoverTooltip>}
+      </HoverTooltip>
     </div>}
     <div className="flex min-h-[44px] items-center gap-2 text-[13px] sm:min-h-0 sm:h-8 sm:text-[12px]">
       <HoverTooltip content={data.currentVersion}><span className="min-w-0 flex-1 truncate">AgentDock <span className="font-mono">{shortVersion(data.currentVersion)}</span></span></HoverTooltip>

@@ -1434,3 +1434,33 @@ html[data-theme="dark"] .ui-kbd-on-accent {
   border-color: rgb(var(--accent-fg) / .28);
   box-shadow: none;
 }
+
+@keyframes ui-update-sweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(220%); }
+}
+
+.ui-update-segment-active {
+  position: relative;
+  overflow: hidden;
+  background: rgb(var(--zinc-900) / .22);
+}
+
+.ui-update-segment-active::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  width: 48%;
+  border-radius: 9999px;
+  background: rgb(var(--zinc-900));
+  animation: ui-update-sweep 1.35s cubic-bezier(.4, 0, .2, 1) infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ui-update-segment-active {
+    background: rgb(var(--zinc-900));
+  }
+  .ui-update-segment-active::after {
+    display: none;
+  }
+}

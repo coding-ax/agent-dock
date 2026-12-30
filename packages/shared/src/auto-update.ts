@@ -129,6 +129,35 @@ export interface AutoUpdateRuntimeState {
   workload?: AutoUpdateWorkloadSnapshot;
 }
 
+/** 在线升级阶段（与 updateAgentDock 执行步骤一一对应）。 */
+export const SELF_UPDATE_PHASES = ['resolving', 'installing', 'verifying', 'restarting'] as const;
+export type SelfUpdatePhase = (typeof SELF_UPDATE_PHASES)[number];
+
+export interface SelfUpdateProgress {
+  /** 当前升级阶段：解析版本 → 下载并安装 → 校验安装 → 重启服务。 */
+  phase: SelfUpdatePhase;
+  /** 本次升级目标版本（解析完成后写入）。 */
+  targetVersion?: string;
+  /** 服务端记录的升级开始时间戳（ms），刷新页面后耗时不断档。 */
+  startedAt: number;
+  /** 最近一次阶段推进、心跳或日志活动时间戳（ms），用于存活与进展判断。 */
+  updatedAt: number;
+  /** 服务端核验后台升级进程是否存活。 */
+  alive: boolean;
+  /** 受控脱敏后的最近日志尾部（仅管理权限请求可见，受行数/字节数上限约束）。 */
+  logTail?: string[];
+  /** 日志尾部是否被截断（原始日志超过最大返回窗口）。 */
+  logTruncated?: boolean;
+}
+
+export interface SelfUpdateLogResponse {
+  lines: string[];
+  truncated: boolean;
+  updating: boolean;
+  phase?: SelfUpdatePhase;
+  updatedAt?: number;
+}
+
 export interface SelfUpdateStatus {
   currentVersion: string;
   distTag: string;
@@ -144,6 +173,12 @@ export interface SelfUpdateStatus {
   runtime: SelfUpdateRuntime;
   /** 上一次升级失败原因（安装失败时旧服务还活着，能报回来）。 */
   lastError?: string;
+  /** 升级进行中的实时阶段、服务端计时起点、存活状态与受控脱敏日志尾部。 */
+  progress?: SelfUpdateProgress;
+  /** 上一次升级失败时的受控脱敏日志尾部（仅管理权限请求返回，便于排查）。 */
+  lastLogTail?: string[];
+  /** lastLogTail 是否因超过最大返回窗口而被截断。 */
+  lastLogTruncated?: boolean;
   checkedAt?: number;
   checkError?: string;
   /** 自动更新持久化策略（默认关闭）。 */

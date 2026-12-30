@@ -220,6 +220,7 @@ const QUIET_POLL_PATTERNS = [
   /^\/api\/boards\/[^/]+$/,
   /^\/api\/nodes\/boards$/,
   /^\/api\/nodes\/[^/]+\/proxy\/api\/boards(?:\/[^/]+)?$/,
+  /^\/api\/system\/update$/,
   /^\/assets\//
 ];
 
@@ -602,7 +603,7 @@ export async function buildApp(runtime: AgentDockRuntime, options: BuildAppOptio
   registerExecutionEngineRoutes(app, options.executionEngine, runtime);
   if (options.nodes) registerNodeRoutes(app, options.nodes, streams, options.boards);
   if (options.shareLinks) registerShareLinkRoutes(app, options.shareLinks, runtime);
-  if (options.selfUpdate) registerSelfUpdateRoutes(app, options.selfUpdate);
+  if (options.selfUpdate) registerSelfUpdateRoutes(app, options.selfUpdate, { webAuthEnabled });
   if (options.schedules) registerScheduleRoutes(app, options.schedules);
   if (options.assistant) registerAssistantRoutes(app, options.assistant, { getSessionsVersion: () => (typeof runtime.getSessionsVersion === 'function' ? runtime.getSessionsVersion() : undefined) });
   if (options.taskRecovery) registerTaskRecoveryRoutes(app, options.taskRecovery);
