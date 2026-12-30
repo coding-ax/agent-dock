@@ -127,6 +127,14 @@ function VirtualScrollAreaInner<T extends VirtualItemLike>(
     return () => observer.disconnect();
   }, []);
 
+  // 当 ResizeObserver 不可用时，随外部传入的 defaultViewportHeight 同步更新可视高度（例如拖拽缩放置顶区）。
+  useEffect(() => {
+    if (typeof ResizeObserver !== 'undefined') return;
+    if (defaultViewportHeight > 0) {
+      setViewportHeight(prev => (prev === defaultViewportHeight ? prev : defaultViewportHeight));
+    }
+  }, [defaultViewportHeight]);
+
   useEffect(() => () => {
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);

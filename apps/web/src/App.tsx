@@ -86,6 +86,7 @@ import {
   type DesktopProjectVirtualRow,
   type DesktopRegularVirtualRow
 } from './session-virtual-rows';
+import { SidebarPinnedResizer } from './SidebarPinnedResizer';
 import {
   clampSidebarSplitRatio,
   computeSidebarTimeViewPaneLayout,
@@ -96,8 +97,11 @@ import {
   getSidebarFocusToggleMeta,
   MIN_SPLIT_PANE_HEIGHT_PX,
   nudgeSidebarSplitRatio,
+  readSidebarPinnedHeight,
+  SIDEBAR_PINNED_HEIGHT_KEY,
   SIDEBAR_TIME_SPLIT_RATIO_KEY,
-  toggleSidebarFocusSection
+  toggleSidebarFocusSection,
+  writeSidebarPinnedHeight
 } from './sidebar-split-layout';
 import { SessionContextMenu } from './SessionContextMenu';
 import { ProjectContextMenu } from './ProjectContextMenu';
@@ -910,6 +914,43 @@ export default function App() {
     if (resizingTimeSplit) setResizingTimeSplit(false);
   }, { target: () => document, enable: resizingTimeSplit });
 
+  // Issue #227：侧栏置顶会话区高度偏好（持久化）与时间视图外壳高度动态观测。
+  const [preferredPinnedHeightPx, setPreferredPinnedHeightPx] = useState<number | null>(() => readSidebarPinnedHeight());
+  const [timeShellEl, setTimeShellEl] = useState<HTMLDivElement | null>(null);
+  const [timeShellHeightPx, setTimeShellHeightPx] = useState<number | null>(null);
+  useEffect(() => {
+    if (!timeShellEl) return;
+    const syncHeight = () => {
+      const next = Math.round(timeShellEl.getBoundingClientRect().height || timeShellEl.clientHeight);
+      if (next > 0) {
+        setTimeShellHeightPx(prev => (prev === next ? prev : next));
+      }
+    };
+    syncHeight();
+    if (typeof ResizeObserver === 'undefined') {
+      if (typeof window === 'undefined') return;
+      window.addEventListener('resize', syncHeight);
+      return () => window.removeEventListener('resize', syncHeight);
+    }
+    const observer = new ResizeObserver(syncHeight);
+    observer.observe(timeShellEl);
+    return () => observer.disconnect();
+  }, [timeShellEl]);
+  useEventListener('storage', (event: StorageEvent) => {
+    if (event.key !== SIDEBAR_PINNED_HEIGHT_KEY && event.key !== null) return;
+    setPreferredPinnedHeightPx(readSidebarPinnedHeight());
+  }, { target: () => window });
+  const handlePinnedHeightChange = useMemoizedFn((heightPx: number, options: { commit: boolean }) => {
+    setPreferredPinnedHeightPx(heightPx);
+    if (options.commit) {
+      writeSidebarPinnedHeight(heightPx);
+    }
+  });
+  const handlePinnedHeightReset = useMemoizedFn(() => {
+    setPreferredPinnedHeightPx(null);
+    writeSidebarPinnedHeight(null);
+  });
+
   // Issue #151：按独立滚动区分别生成扁平虚拟行模型，仅挂载视口窗口 + 合理 overscan。
   const pinnedVirtualRows = useMemo(() => buildDesktopFlatSessionRows(pinnedSessions), [pinnedSessions]);
   const regularVirtualRows = useMemo(() => buildDesktopRegularRows(regularTimeGroups), [regularTimeGroups]);
@@ -952,7 +993,9 @@ export default function App() {
       mainTasksContentHeightPx,
       machineContentHeightPx,
       sectionCollapsed,
-      splitRatio: timeSplitRatio
+      splitRatio: timeSplitRatio,
+      preferredPinnedHeightPx,
+      timeShellHeightPx
     }),
     [
       pinnedSessions.length,
@@ -963,7 +1006,9 @@ export default function App() {
       mainTasksContentHeightPx,
       machineContentHeightPx,
       sectionCollapsed,
-      timeSplitRatio
+      timeSplitRatio,
+      preferredPinnedHeightPx,
+      timeShellHeightPx
     ]
   );
   const pinnedListRef = useRef<VirtualScrollAreaHandle>(null);
@@ -2656,9 +2701,18 @@ export default function App() {
           ? <div className="space-y-1 px-2 pt-1"><div className="h-[34px] ui-skeleton rounded-lg bg-zinc-200/70"/><div className="h-[34px] ui-skeleton rounded-lg bg-zinc-200/50"/><div className="h-[34px] ui-skeleton rounded-lg bg-zinc-200/40"/></div>
           : (sidebarGroupingMode === 'project' ? orderedProjectGroups.length > 0 : visibleSessions.length > 0)
             ? (sidebarGroupingMode === 'time'
-              ? <div key="time" data-testid="sidebar-time-split-shell" className="ui-view-fade flex min-h-0 flex-1 flex-col overflow-hidden pb-1">
+              ? <div key="time" ref={setTimeShellEl} data-testid="sidebar-time-split-shell" className="ui-view-fade flex min-h-0 flex-1 flex-col overflow-hidden pb-1">
                   {timePaneLayout.showPinned && (
-                    <section data-testid="sidebar-section-pinned" className="mb-1 flex shrink-0 flex-col border-b border-zinc-200/70 pb-1">
+                    <section
+                      data-testid="sidebar-section-pinned"
+                      className={
+                        timePaneLayout.showPinnedResizer
+                          ? 'flex shrink-0 flex-col'
+                          : timePaneLayout.hasLowerSections
+                            ? 'mb-1 flex shrink-0 flex-col border-b border-zinc-200/70 pb-1'
+                            : 'flex shrink-0 flex-col'
+                      }
+                    >
                       <div className="flex h-7 shrink-0 items-center gap-1 px-2 text-[12px] font-medium text-amber-600">
                         <Pin size={11} className="fill-current"/>
                         <span className="min-w-0 flex-1 truncate">{L('置顶', 'Pinned')}</span>
@@ -2679,6 +2733,17 @@ export default function App() {
                         className="pr-0.5"
                       />
                     </section>
+                  )}
+
+                  {timePaneLayout.showPinnedResizer && (
+                    <SidebarPinnedResizer
+                      currentHeightPx={timePaneLayout.pinnedListHeightPx}
+                      minHeightPx={timePaneLayout.minPinnedHeightPx}
+                      maxHeightPx={timePaneLayout.maxPinnedHeightPx}
+                      onChangeHeight={handlePinnedHeightChange}
+                      onResetHeight={handlePinnedHeightReset}
+                      onDragStart={dismissSidebarHover}
+                    />
                   )}
 
                   {/* 中部主双区容器（#152）：普通会话与主会话任务各占固定局部区域、常驻分区头、独立虚拟化滚动，支持拖拽调比与一键聚焦。 */}

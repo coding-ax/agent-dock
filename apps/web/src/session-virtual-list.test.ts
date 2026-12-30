@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { Session } from './api';
 import { groupSessions, groupSessionsByTime } from './session-groups';
 import {
@@ -33,18 +33,36 @@ import {
   MOBILE_TIME_GROUP_HEADER_HEIGHT
 } from './session-virtual-rows';
 import {
+  clampSidebarPinnedHeight,
   clampSidebarSplitRatio,
+  computePinnedHeightFromPointer,
+  computePinnedPaneLayout,
+  computeReservedLowerHeightPx,
   computeSidebarTimeViewPaneLayout,
   computeSplitRatioFromPointer,
   DEFAULT_SIDEBAR_TIME_SPLIT_RATIO,
+  DESKTOP_PINNED_CHROME_PX,
+  DESKTOP_PINNED_KEYBOARD_STEP_ROWS,
   DESKTOP_PINNED_MAX_VISIBLE_ROWS,
+  DESKTOP_PINNED_MIN_VISIBLE_ROWS,
+  DESKTOP_PINNED_RESERVED_LOWER_MIN_PX,
   getSidebarFocusToggleMeta,
   MAX_SIDEBAR_TIME_SPLIT_RATIO,
   MIN_SIDEBAR_TIME_SPLIT_RATIO,
+  nudgeSidebarPinnedHeight,
   nudgeSidebarSplitRatio,
+  parseSidebarPinnedHeight,
+  readSidebarPinnedHeight,
   resolveMobileTimeSectionTab,
-  toggleSidebarFocusSection
+  resolveSidebarPinnedResizeKeyAction,
+  SIDEBAR_PINNED_HEIGHT_KEY,
+  toggleSidebarFocusSection,
+  writeSidebarPinnedHeight,
+  type SidebarStorageLike
 } from './sidebar-split-layout';
+import { TooltipProvider } from './HoverTooltip';
+import { I18nProvider } from './i18n';
+import { bindSidebarPinnedResizeListeners, SidebarPinnedResizer } from './SidebarPinnedResizer';
 import { computeSessionHoverCardPosition } from './SidebarSessionHoverOverlay';
 import { VirtualScrollArea } from './VirtualScrollArea';
 
@@ -481,5 +499,434 @@ describe('Issue #151 + #152: SSR bounded DOM mount, zero-clipping hover portal, 
     expect(mobileSrc).toContain('mobile-time-section-tabs');
     expect(mobileSrc).toContain('mobile-sessions-virtual-list');
     expect(mobileSrc).toContain('mobile-session-search-virtual-list');
+  });
+});
+
+class MemorySidebarStorage implements SidebarStorageLike {
+  private readonly store = new Map<string, string>();
+  getItem(key: string): string | null { return this.store.get(key) ?? null; }
+  setItem(key: string, value: string): void { this.store.set(key, value); }
+  removeItem(key: string): void { this.store.delete(key); }
+  has(key: string): boolean { return this.store.has(key); }
+}
+
+class FakePinnedWindow {
+  private readonly listeners = new Map<string, Set<(event: any) => void>>();
+  addEventListener(type: string, listener: (event: any) => void): void {
+    let set = this.listeners.get(type);
+    if (!set) {
+      set = new Set();
+      this.listeners.set(type, set);
+    }
+    set.add(listener);
+  }
+  removeEventListener(type: string, listener: (event: any) => void): void {
+    this.listeners.get(type)?.delete(listener);
+  }
+  emit(type: string, event: any): void {
+    for (const listener of [...(this.listeners.get(type) ?? [])]) {
+      listener(event);
+    }
+  }
+  listenerCount(type: string): number {
+    return this.listeners.get(type)?.size ?? 0;
+  }
+}
+
+describe('Issue #227: Resizable sidebar pinned sessions pane, keyboard controls, and persistence', () => {
+  it('preserves default 2.5-row pinned height when no custom preference is stored', () => {
+    const layout = computeSidebarTimeViewPaneLayout({
+      pinnedCount: 6,
+      regularCount: 12,
+      mainTasksCount: 4,
+      machineCount: 2,
+      regularContentHeightPx: 12 * 34,
+      mainTasksContentHeightPx: 4 * 34,
+      machineContentHeightPx: 2 * 34,
+      sectionCollapsed: { regular: false, mainTasks: false, machine: true },
+      splitRatio: 0.58,
+      timeShellHeightPx: 640
+    });
+    expect(layout.showPinned).toBe(true);
+    expect(layout.pinnedListHeightPx).toBe(Math.round(DESKTOP_PINNED_MAX_VISIBLE_ROWS * 34));
+    expect(layout.defaultPinnedHeightPx).toBe(85);
+    expect(layout.minPinnedHeightPx).toBe(Math.round(DESKTOP_PINNED_MIN_VISIBLE_ROWS * 34));
+    expect(layout.maxPinnedHeightPx).toBe(6 * 34);
+    expect(layout.showPinnedResizer).toBe(true);
+    expect(layout.isPinnedHeightCustom).toBe(false);
+  });
+
+  it('shows the drag resizer only when pinned rows exceed 2.5 and lower sections exist', () => {
+    const base = {
+      regularContentHeightPx: 200,
+      mainTasksContentHeightPx: 200,
+      machineContentHeightPx: 200,
+      sectionCollapsed: { regular: false, mainTasks: false, machine: true },
+      splitRatio: 0.58,
+      timeShellHeightPx: 600
+    };
+
+    // <= 2.5 rows -> always hidden even with lower sections
+    expect(computeSidebarTimeViewPaneLayout({ ...base, pinnedCount: 0, regularCount: 5, mainTasksCount: 2, machineCount: 1 }).showPinnedResizer).toBe(false);
+    expect(computeSidebarTimeViewPaneLayout({ ...base, pinnedCount: 1, regularCount: 5, mainTasksCount: 2, machineCount: 1 }).showPinnedResizer).toBe(false);
+    expect(computeSidebarTimeViewPaneLayout({ ...base, pinnedCount: 2, regularCount: 5, mainTasksCount: 2, machineCount: 1 }).showPinnedResizer).toBe(false);
+
+    // > 2.5 rows + zero lower sections -> cleanly hidden
+    const pinnedOnly = computeSidebarTimeViewPaneLayout({
+      ...base,
+      pinnedCount: 6,
+      regularCount: 0,
+      mainTasksCount: 0,
+      machineCount: 0
+    });
+    expect(pinnedOnly.showPinned).toBe(true);
+    expect(pinnedOnly.hasLowerSections).toBe(false);
+    expect(pinnedOnly.showPinnedResizer).toBe(false);
+    expect(pinnedOnly.pinnedListHeightPx).toBe(85);
+
+    // > 2.5 rows + ANY single lower section (regular / mainTasks / machine) -> shown
+    expect(computeSidebarTimeViewPaneLayout({ ...base, pinnedCount: 3, regularCount: 1, mainTasksCount: 0, machineCount: 0 }).showPinnedResizer).toBe(true);
+    expect(computeSidebarTimeViewPaneLayout({ ...base, pinnedCount: 3, regularCount: 0, mainTasksCount: 1, machineCount: 0 }).showPinnedResizer).toBe(true);
+    expect(computeSidebarTimeViewPaneLayout({ ...base, pinnedCount: 3, regularCount: 0, mainTasksCount: 0, machineCount: 1 }).showPinnedResizer).toBe(true);
+
+    // Degenerate tiny shell where max === min -> hidden to avoid unusable handle
+    const tinyShell = computeSidebarTimeViewPaneLayout({
+      ...base,
+      pinnedCount: 6,
+      regularCount: 10,
+      mainTasksCount: 5,
+      machineCount: 2,
+      timeShellHeightPx: 180
+    });
+    expect(tinyShell.maxPinnedHeightPx).toBe(tinyShell.minPinnedHeightPx);
+    expect(tinyShell.showPinnedResizer).toBe(false);
+  });
+
+  it('clamps pinned height to [1 row, min(naturalHeight, shellAvailableHeight)] and reserves lower pane space', () => {
+    // Reserved lower height adapts to section open/collapsed states and enforces 148px floor
+    expect(computeReservedLowerHeightPx({
+      hasRegular: false, hasMainTasks: false, hasMachine: false,
+      regularOpen: false, mainTasksOpen: false, machineOpen: false
+    })).toBe(0);
+    expect(computeReservedLowerHeightPx({
+      hasRegular: true, hasMainTasks: false, hasMachine: false,
+      regularOpen: true, mainTasksOpen: false, machineOpen: false
+    })).toBe(DESKTOP_PINNED_RESERVED_LOWER_MIN_PX);
+
+    const dualMachineCollapsed = computeReservedLowerHeightPx({
+      hasRegular: true, hasMainTasks: true, hasMachine: true,
+      regularOpen: true, mainTasksOpen: true, machineOpen: false
+    });
+    const dualMachineExpanded = computeReservedLowerHeightPx({
+      hasRegular: true, hasMainTasks: true, hasMachine: true,
+      regularOpen: true, mainTasksOpen: true, machineOpen: true
+    });
+    expect(dualMachineCollapsed).toBeGreaterThan(DESKTOP_PINNED_RESERVED_LOWER_MIN_PX);
+    expect(dualMachineExpanded).toBeGreaterThan(dualMachineCollapsed);
+
+    // Natural content height cap prevents trailing whitespace on tall viewports
+    const tallShell = computePinnedPaneLayout({
+      pinnedCount: 4,
+      hasLowerSections: true,
+      reservedLowerHeightPx: 175,
+      preferredPinnedHeightPx: 320,
+      timeShellHeightPx: 900
+    });
+    expect(tallShell.maxPinnedHeightPx).toBe(4 * 34);
+    expect(tallShell.pinnedListHeightPx).toBe(4 * 34);
+    expect(tallShell.isCustomHeight).toBe(true);
+
+    // Shell height cap protects lower sections from clipping
+    const compactShellHeight = 420;
+    const expectedCap = compactShellHeight - DESKTOP_PINNED_CHROME_PX - dualMachineCollapsed;
+    const capped = computeSidebarTimeViewPaneLayout({
+      pinnedCount: 12,
+      regularCount: 20,
+      mainTasksCount: 10,
+      machineCount: 5,
+      regularContentHeightPx: 20 * 34,
+      mainTasksContentHeightPx: 10 * 34,
+      machineContentHeightPx: 5 * 34,
+      sectionCollapsed: { regular: false, mainTasks: false, machine: true },
+      splitRatio: 0.58,
+      preferredPinnedHeightPx: 360,
+      timeShellHeightPx: compactShellHeight
+    });
+    expect(capped.maxPinnedHeightPx).toBe(expectedCap);
+    expect(capped.pinnedListHeightPx).toBe(expectedCap);
+
+    // Expanding machine increases reserved lower height and dynamically tightens pinned cap
+    const machineOpened = computeSidebarTimeViewPaneLayout({
+      pinnedCount: 12,
+      regularCount: 20,
+      mainTasksCount: 10,
+      machineCount: 5,
+      regularContentHeightPx: 20 * 34,
+      mainTasksContentHeightPx: 10 * 34,
+      machineContentHeightPx: 5 * 34,
+      sectionCollapsed: { regular: false, mainTasks: false, machine: false },
+      splitRatio: 0.58,
+      preferredPinnedHeightPx: 360,
+      timeShellHeightPx: compactShellHeight
+    });
+    expect(machineOpened.maxPinnedHeightPx).toBeLessThan(capped.maxPinnedHeightPx);
+    expect(machineOpened.pinnedListHeightPx).toBe(machineOpened.maxPinnedHeightPx);
+
+    // Minimum 1 row clamp
+    const tooSmall = computePinnedPaneLayout({
+      pinnedCount: 6,
+      hasLowerSections: true,
+      reservedLowerHeightPx: 148,
+      preferredPinnedHeightPx: 10,
+      timeShellHeightPx: 600
+    });
+    expect(tooSmall.pinnedListHeightPx).toBe(34);
+
+    // Graceful degradation when timeShellHeightPx is unavailable (e.g. no ResizeObserver)
+    const noShellMeasure = computePinnedPaneLayout({
+      pinnedCount: 5,
+      hasLowerSections: true,
+      reservedLowerHeightPx: 148,
+      preferredPinnedHeightPx: 500,
+      timeShellHeightPx: null
+    });
+    expect(noShellMeasure.maxPinnedHeightPx).toBe(5 * 34);
+    expect(noShellMeasure.pinnedListHeightPx).toBe(5 * 34);
+  });
+
+  it('shrinks to fit automatically on unpin without trailing whitespace or trapping collapsed height', () => {
+    // Expanded preference of 180px shrinks cleanly from 6 -> 4 -> 2 -> 1 pinned rows
+    const sixPinned = computePinnedPaneLayout({
+      pinnedCount: 6,
+      hasLowerSections: true,
+      preferredPinnedHeightPx: 180,
+      timeShellHeightPx: 700
+    });
+    expect(sixPinned.pinnedListHeightPx).toBe(180);
+    expect(sixPinned.showPinnedResizer).toBe(true);
+
+    const fourPinned = computePinnedPaneLayout({
+      pinnedCount: 4,
+      hasLowerSections: true,
+      preferredPinnedHeightPx: 180,
+      timeShellHeightPx: 700
+    });
+    expect(fourPinned.pinnedListHeightPx).toBe(4 * 34);
+    expect(fourPinned.showPinnedResizer).toBe(true);
+
+    const twoPinned = computePinnedPaneLayout({
+      pinnedCount: 2,
+      hasLowerSections: true,
+      preferredPinnedHeightPx: 180,
+      timeShellHeightPx: 700
+    });
+    expect(twoPinned.pinnedListHeightPx).toBe(2 * 34);
+    expect(twoPinned.showPinnedResizer).toBe(false);
+
+    // Shrunk preference of 1 row (34px) must NOT trap 2 items when resizer hides at <= 2.5 rows
+    const twoPinnedAfterShrink = computePinnedPaneLayout({
+      pinnedCount: 2,
+      hasLowerSections: true,
+      preferredPinnedHeightPx: 34,
+      timeShellHeightPx: 700
+    });
+    expect(twoPinnedAfterShrink.showPinnedResizer).toBe(false);
+    expect(twoPinnedAfterShrink.pinnedListHeightPx).toBe(2 * 34);
+  });
+
+  it('clamps raw values, computes pointer deltas, and handles keyboard ArrowUp/ArrowDown/Home/End', () => {
+    expect(clampSidebarPinnedHeight(undefined, { minHeightPx: 34, maxHeightPx: 204, defaultHeightPx: 85 })).toBe(85);
+    expect(clampSidebarPinnedHeight(NaN, { minHeightPx: 34, maxHeightPx: 204, defaultHeightPx: 85 })).toBe(85);
+    expect(clampSidebarPinnedHeight('', { minHeightPx: 34, maxHeightPx: 204, defaultHeightPx: 85 })).toBe(85);
+    expect(clampSidebarPinnedHeight(false, { minHeightPx: 34, maxHeightPx: 204, defaultHeightPx: 85 })).toBe(85);
+    expect(clampSidebarPinnedHeight(12, { minHeightPx: 34, maxHeightPx: 204, defaultHeightPx: 85 })).toBe(34);
+    expect(clampSidebarPinnedHeight(999, { minHeightPx: 34, maxHeightPx: 204, defaultHeightPx: 85 })).toBe(204);
+    expect(clampSidebarPinnedHeight(120.6, { minHeightPx: 34, maxHeightPx: 204, defaultHeightPx: 85 })).toBe(121);
+
+    // Pointer drag calculation + clamping
+    expect(computePinnedHeightFromPointer({
+      startHeightPx: 85,
+      startPointerY: 200,
+      pointerY: 260,
+      minHeightPx: 34,
+      maxHeightPx: 204
+    })).toBe(145);
+    expect(computePinnedHeightFromPointer({
+      startHeightPx: 85,
+      startPointerY: 200,
+      pointerY: 50,
+      minHeightPx: 34,
+      maxHeightPx: 204
+    })).toBe(34);
+    expect(computePinnedHeightFromPointer({
+      startHeightPx: 85,
+      startPointerY: 200,
+      pointerY: 900,
+      minHeightPx: 34,
+      maxHeightPx: 204
+    })).toBe(204);
+
+    // Keyboard half-row steps + Home reset + End maximize
+    const stepPx = Math.round(DESKTOP_PINNED_KEYBOARD_STEP_ROWS * 34);
+    expect(stepPx).toBe(17);
+    expect(nudgeSidebarPinnedHeight({ currentHeightPx: 85, deltaRows: 0.5, minHeightPx: 34, maxHeightPx: 204 })).toBe(102);
+    expect(nudgeSidebarPinnedHeight({ currentHeightPx: 85, deltaRows: -0.5, minHeightPx: 34, maxHeightPx: 204 })).toBe(68);
+    expect(nudgeSidebarPinnedHeight({ currentHeightPx: 40, deltaRows: -0.5, minHeightPx: 34, maxHeightPx: 204 })).toBe(34);
+    expect(nudgeSidebarPinnedHeight({ currentHeightPx: 198, deltaRows: 0.5, minHeightPx: 34, maxHeightPx: 204 })).toBe(204);
+
+    expect(resolveSidebarPinnedResizeKeyAction({ key: 'ArrowDown', currentHeightPx: 85, minHeightPx: 34, maxHeightPx: 204 })).toEqual({ kind: 'set', heightPx: 102 });
+    expect(resolveSidebarPinnedResizeKeyAction({ key: 'ArrowUp', currentHeightPx: 85, minHeightPx: 34, maxHeightPx: 204 })).toEqual({ kind: 'set', heightPx: 68 });
+    expect(resolveSidebarPinnedResizeKeyAction({ key: 'Home', currentHeightPx: 150, minHeightPx: 34, maxHeightPx: 204 })).toEqual({ kind: 'reset' });
+    expect(resolveSidebarPinnedResizeKeyAction({ key: 'End', currentHeightPx: 85, minHeightPx: 34, maxHeightPx: 204 })).toEqual({ kind: 'set', heightPx: 204 });
+    expect(resolveSidebarPinnedResizeKeyAction({ key: 'Escape', currentHeightPx: 85, minHeightPx: 34, maxHeightPx: 204 })).toBeNull();
+  });
+
+  it('persists pinned height to localStorage and safely falls back on invalid/corrupted values', () => {
+    const storage = new MemorySidebarStorage();
+    expect(readSidebarPinnedHeight(storage)).toBeNull();
+
+    writeSidebarPinnedHeight(156, storage);
+    expect(storage.getItem(SIDEBAR_PINNED_HEIGHT_KEY)).toBe('156');
+    expect(readSidebarPinnedHeight(storage)).toBe(156);
+
+    // JSON-serialized numeric string compatibility
+    storage.setItem(SIDEBAR_PINNED_HEIGHT_KEY, JSON.stringify('172'));
+    expect(readSidebarPinnedHeight(storage)).toBe(172);
+
+    // Invalid / corrupted storage values all degrade cleanly to null (default 2.5 rows)
+    for (const bad of ['', '   ', 'abc', 'NaN', 'Infinity', '0', '-40', 'null', 'true', '{}', '{broken']) {
+      storage.setItem(SIDEBAR_PINNED_HEIGHT_KEY, bad);
+      expect(readSidebarPinnedHeight(storage), `should reject ${JSON.stringify(bad)}`).toBeNull();
+    }
+    expect(parseSidebarPinnedHeight(null)).toBeNull();
+    expect(parseSidebarPinnedHeight(undefined)).toBeNull();
+    expect(parseSidebarPinnedHeight(false)).toBeNull();
+    expect(parseSidebarPinnedHeight([120])).toBeNull();
+    expect(parseSidebarPinnedHeight(0)).toBeNull();
+    expect(parseSidebarPinnedHeight(-12)).toBeNull();
+
+    // Resetting clears the storage key cleanly
+    writeSidebarPinnedHeight(160, storage);
+    expect(storage.has(SIDEBAR_PINNED_HEIGHT_KEY)).toBe(true);
+    writeSidebarPinnedHeight(null, storage);
+    expect(storage.has(SIDEBAR_PINNED_HEIGHT_KEY)).toBe(false);
+    expect(readSidebarPinnedHeight(storage)).toBeNull();
+
+    // Throwing storage degrades silently
+    const brokenStorage: SidebarStorageLike = {
+      getItem: () => { throw new Error('blocked'); },
+      setItem: () => { throw new Error('quota'); },
+      removeItem: () => { throw new Error('blocked'); }
+    };
+    expect(() => readSidebarPinnedHeight(brokenStorage)).not.toThrow();
+    expect(readSidebarPinnedHeight(brokenStorage)).toBeNull();
+    expect(() => writeSidebarPinnedHeight(150, brokenStorage)).not.toThrow();
+    expect(() => writeSidebarPinnedHeight(null, brokenStorage)).not.toThrow();
+  });
+
+  it('binds pointer drag listeners with cursor/userSelect lock, pointerId filtering, and clean teardown', () => {
+    const win = new FakePinnedWindow();
+    const bodyStyle = { cursor: 'default', userSelect: 'auto' };
+    const onMove = vi.fn();
+    const onEnd = vi.fn();
+
+    const unbind = bindSidebarPinnedResizeListeners({
+      win,
+      pointerId: 7,
+      startY: 200,
+      bodyStyle,
+      onMove,
+      onEnd
+    });
+    expect(bodyStyle).toEqual({ cursor: 'row-resize', userSelect: 'none' });
+    expect(win.listenerCount('pointermove')).toBe(1);
+
+    // Ignores stray pointerId
+    win.emit('pointermove', { pointerId: 99, clientY: 260 });
+    expect(onMove).not.toHaveBeenCalled();
+
+    // Tracks matching pointerId
+    win.emit('pointermove', { pointerId: 7, clientY: 245 });
+    expect(onMove).toHaveBeenCalledWith(245);
+
+    // Ends on pointerup, restores bodyStyle, and removes all listeners
+    win.emit('pointerup', { pointerId: 7 });
+    expect(onEnd).toHaveBeenCalledWith(true);
+    expect(bodyStyle).toEqual({ cursor: 'default', userSelect: 'auto' });
+    expect(win.listenerCount('pointermove')).toBe(0);
+    expect(win.listenerCount('pointerup')).toBe(0);
+    expect(win.listenerCount('pointercancel')).toBe(0);
+    expect(win.listenerCount('blur')).toBe(0);
+    unbind();
+
+    // Click without movement reports hasMoved=false (so double-click reset never races with drag commit)
+    const onEndClick = vi.fn();
+    bindSidebarPinnedResizeListeners({
+      win,
+      pointerId: 3,
+      startY: 180,
+      bodyStyle,
+      onMove: () => {},
+      onEnd: onEndClick
+    });
+    win.emit('pointerup', { pointerId: 3 });
+    expect(onEndClick).toHaveBeenCalledWith(false);
+    expect(bodyStyle).toEqual({ cursor: 'default', userSelect: 'auto' });
+
+    // Early unmount restores bodyStyle and cleans listeners
+    const onEndUnmount = vi.fn();
+    const detach = bindSidebarPinnedResizeListeners({
+      win,
+      pointerId: 4,
+      startY: 180,
+      bodyStyle,
+      onMove: () => {},
+      onEnd: onEndUnmount
+    });
+    expect(bodyStyle.cursor).toBe('row-resize');
+    detach();
+    expect(bodyStyle).toEqual({ cursor: 'default', userSelect: 'auto' });
+    expect(win.listenerCount('pointermove')).toBe(0);
+    expect(onEndUnmount).not.toHaveBeenCalled();
+  });
+
+  it('renders accessible horizontal separator markup and wires ResizeObserver + pointer capture in source', () => {
+    const html = renderToStaticMarkup(
+      createElement(
+        I18nProvider,
+        { locale: 'zh-CN' },
+        createElement(
+          TooltipProvider,
+          null,
+          createElement(SidebarPinnedResizer, {
+            currentHeightPx: 119,
+            minHeightPx: 34,
+            maxHeightPx: 204,
+            onChangeHeight: () => {},
+            onResetHeight: () => {}
+          })
+        )
+      )
+    );
+    expect(html).toContain('role="separator"');
+    expect(html).toContain('aria-orientation="horizontal"');
+    expect(html).toContain('aria-valuemin="34"');
+    expect(html).toContain('aria-valuemax="204"');
+    expect(html).toContain('aria-valuenow="119"');
+    expect(html).toContain('tabindex="0"');
+    expect(html).toContain('data-testid="sidebar-pinned-resizer"');
+    expect(html).toContain('cursor-row-resize');
+    expect(html).not.toContain('<input');
+
+    const resizerSrc = readFileSync(join(sourceDir, 'SidebarPinnedResizer.tsx'), 'utf8');
+    expect(resizerSrc).toContain('setPointerCapture');
+    expect(resizerSrc).toContain('releasePointerCapture');
+
+    const appSrc = readFileSync(join(sourceDir, 'App.tsx'), 'utf8');
+    expect(appSrc).toContain('<SidebarPinnedResizer');
+    expect(appSrc).toContain('ResizeObserver');
+    expect(appSrc).toContain('SIDEBAR_PINNED_HEIGHT_KEY');
+    expect(appSrc).toContain('readSidebarPinnedHeight');
+    expect(appSrc).toContain('writeSidebarPinnedHeight');
   });
 });
