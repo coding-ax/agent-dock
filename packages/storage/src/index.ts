@@ -236,6 +236,7 @@ export function createRepositories(filename: string, options: { nativeFallback?:
   if (!taskColumns.some(column => column.name === 'final_text')) sqlite.exec('ALTER TABLE tasks ADD COLUMN final_text TEXT');
   // 任务来源。`injected` 是 daemon 注入的督办消息；旧库补 ALTER，历史行为 NULL。
   if (!taskColumns.some(column => column.name === 'origin')) sqlite.exec('ALTER TABLE tasks ADD COLUMN origin TEXT');
+  if (!taskColumns.some(column => column.name === 'avatar_delivery')) sqlite.exec('ALTER TABLE tasks ADD COLUMN avatar_delivery TEXT');
   // feat/schedules 开发期的 beta 包建过 session_id NOT NULL 的旧表：空表直接重建放开约束，有数据则整表搬迁。
   const scheduleSessionColumn = (sqlite.pragma('table_info(schedules)') as Array<{ name: string; notnull: number }>).find(column => column.name === 'session_id');
   if (scheduleSessionColumn?.notnull) sqlite.transaction(() => {

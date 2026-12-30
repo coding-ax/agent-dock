@@ -9,7 +9,11 @@ import {
   now,
   RuntimeError,
   type ChannelReplyContext,
+  type LarkAvatarReplyContext,
+  type LarkAvatarTurnDelivery,
   type RepositoryBundle,
+  type RuntimeDispatchOptions,
+  type TaskRecord,
   type Session,
   type SessionOrchestratorMode
 } from '@agent-dock/agent-dock-shared';
@@ -91,17 +95,20 @@ function createHarness(
       await repos.sessions.saveOrchestratorConfig(id, { orchestratorMode: nextMode, orchestratorMaxDepth: nextMaxDepth });
       return (await repos.sessions.get(id))!;
     }),
-    dispatch: vi.fn(async (id: string, prompt: string, _mode?: string, agentPrompt?: string, _risk?: unknown, origin?: string) => ({
+    dispatch: vi.fn(async (id: string, prompt: string, _mode?: string, agentPrompt?: string, _risk?: unknown, origin?: string, _clientMessageId?: string, options?: RuntimeDispatchOptions) => ({
       id: `task_${runtime.dispatch.mock.calls.length}`,
       sessionId: id,
       prompt,
       sentPrompt: agentPrompt ?? prompt,
       status: 'queued',
       origin,
+      ...(options?.avatarDelivery ? { avatarDelivery: options.avatarDelivery } : {}),
       createdAt: now(),
       updatedAt: now()
     })),
-    getTasks: vi.fn(async () => []),
+    getTasks: vi.fn(async (_id: string): Promise<TaskRecord[]> => []),
+    updateQueued: vi.fn(async () => undefined),
+    getActiveAvatarDelivery: vi.fn<(_id: string) => LarkAvatarTurnDelivery | undefined>(),
     getEvents: vi.fn(async () => []),
     stop: vi.fn(async () => undefined)
   };
@@ -325,6 +332,74 @@ describe('Session-level SuperAgent Orchestration', () => {
     const s1Dispatched = dispatchedSupervisions.find(d => d.ownerSessionId === 'ses_s1');
     expect(s1Dispatched?.replyContext).toEqual(replyCtx);
     expect(s1Dispatched?.taskIds).toEqual([tS1.id]);
+  });
+
+  it('persists avatar sources from the calling turn and separates reviews for one owner', async () => {
+    const { repos, service, runtime, notify } = createHarness();
+    await service.initialize();
+    await repos.sessions.save(makeSession('ses_main', { source: 'assistant-main' }));
+    await service.setMainSession('ses_main');
+    const app = Fastify();
+    registerAssistantRoutes(app, service);
+    const sourceFor = (chatId: string): LarkAvatarReplyContext => ({
+      channel: 'lark-avatar',
+      source: {
+        chatId, chatType: 'group', accountRef: 'account_fixture', messageId: `om_${chatId}`,
+        threadKey: `lark:${chatId}`, forwardMode: 'final_only', replyTarget: { rootId: `om_${chatId}`, quote: true }
+      }
+    });
+    const contextA = sourceFor('oc_fixture_a');
+    const contextB = sourceFor('oc_fixture_b');
+    const create = async (title: string, from?: string, fromWatch?: boolean) => {
+      const response = await app.inject({ method: 'POST', url: '/api/assistant/tasks', payload: { title, doneWhen: ['验证通过'], from, fromWatch } });
+      expect(response.statusCode).toBe(200);
+      return response.json<{ task: { id: string; sessionId: string } }>().task;
+    };
+    try {
+      runtime.getActiveAvatarDelivery.mockReturnValue({ kind: 'request', context: contextA });
+      const a = await create('事项 A', 'ses_main');
+      runtime.getActiveAvatarDelivery.mockReturnValue({ kind: 'request', context: contextB });
+      const b = await create('事项 B', 'ses_main');
+      const web = await create('Web 新建事项');
+      const watch = await create('Watch 新建事项', 'ses_main', true);
+      expect(service.getTask(a.id)?.replyContext).toEqual(contextA);
+      expect(service.getTask(b.id)?.replyContext).toEqual(contextB);
+      expect(service.getTask(web.id)?.replyContext).toBeUndefined();
+      expect(service.getTask(watch.id)?.replyContext).toBeUndefined();
+      runtime.getActiveAvatarDelivery.mockReturnValue({ kind: 'review', context: contextA });
+      const blockedNotify = await app.inject({
+        method: 'POST', url: '/api/assistant/notify', payload: { from: 'ses_main', text: '验收结果', ask: true, urgent: true }
+      });
+      expect(blockedNotify.statusCode).toBe(403);
+      expect(notify).not.toHaveBeenCalled();
+      runtime.getActiveAvatarDelivery.mockReturnValue(undefined);
+      // Even with an avatar review already queued, a later unscoped review must not reuse it.
+      runtime.getTasks.mockResolvedValue([{
+        id: 'task_queued_avatar', sessionId: 'ses_main', prompt: '先前的督办', status: 'queued', origin: 'injected',
+        avatarDelivery: { kind: 'review', context: contextA }, createdAt: now(), updatedAt: now()
+      }]);
+      runtime.dispatch.mockClear();
+      for (const [task, text] of [[a, '结果 A'], [b, '结果 B'], [web, 'Web 结果']] as const) {
+        const response = await app.inject({ method: 'POST', url: '/api/assistant/report', payload: { from: task.sessionId, kind: 'done', text } });
+        expect(response.statusCode).toBe(200);
+      }
+      await service.flushNow();
+      expect(runtime.updateQueued).not.toHaveBeenCalled();
+      const batches = runtime.dispatch.mock.calls;
+      expect(batches).toHaveLength(3);
+      expect(batches.every(call => call[0] === 'ses_main' && call[5] === 'injected')).toBe(true);
+      const aBatch = batches.find(call => call[7]?.avatarDelivery?.kind === 'review' && call[7].avatarDelivery.context.source?.chatId === contextA.source?.chatId);
+      const bBatch = batches.find(call => call[7]?.avatarDelivery?.kind === 'review' && call[7].avatarDelivery.context.source?.chatId === contextB.source?.chatId);
+      expect(aBatch?.[7]?.avatarDelivery).toEqual({ kind: 'review', context: contextA });
+      expect(aBatch?.[3]).toContain('结果 A');
+      expect(aBatch?.[3]).not.toContain('结果 B');
+      expect(bBatch?.[7]?.avatarDelivery).toEqual({ kind: 'review', context: contextB });
+      expect(bBatch?.[3]).toContain('结果 B');
+      expect(bBatch?.[3]).not.toContain('结果 A');
+      expect(batches.find(call => !call[7])?.[3]).toContain('Web 结果');
+    } finally {
+      await app.close();
+    }
   });
 
   it('runs the dynamic prompt state machine for ordinary sessions (off -> on -> off, and once auto-consumption)', async () => {

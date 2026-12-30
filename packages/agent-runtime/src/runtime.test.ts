@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
-import type { AgentConfig, Session } from '@agent-dock/agent-dock-shared';
+import type { AgentConfig, LarkAvatarTurnDelivery, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session } from '@agent-dock/agent-dock-shared';
 import { AgentDockRuntime, type AgentDriver, type RuntimeOptions } from './index.js';
 import { SESSION_TITLE_MAX_CHARS } from './session-title.js';
 
@@ -37,6 +37,42 @@ describe('runtime lifecycle acceptance', () => {
     expect((await h.runtime.getSession(session.id))?.state).toBe('completed');
     const events = await h.runtime.getEvents(session.id); expect(events.map(e => e.type)).toEqual(expect.arrayContaining(['thinking', 'tool_call', 'tool_result', 'text', 'completed']));
     expect((events.find(e => e.type === 'tool_result')?.data as any).completedAt).toBeTruthy(); h.repos.close();
+  });
+
+  it('marks the persisted avatar turn before start and does not inherit it in the next queued turn', async () => {
+    const gate = deferred();
+    const h = harness();
+    h.driver.send = vi.fn(async () => { await gate.promise; h.emit({ type: 'text', data: { text: 'review result' } }); });
+    await h.runtime.initialize([agent]);
+    const session = await h.runtime.start({ agentId: 'mock' });
+    const started: RuntimeTurnStartedEvent[] = [];
+    const terminal: RuntimeTurnEvent[] = [];
+    h.runtime.onTurnStart(event => started.push(event));
+    h.runtime.onTurnEvent(event => terminal.push(event));
+    const avatarDelivery: LarkAvatarTurnDelivery = { kind: 'review', context: { channel: 'lark-avatar', source: null } };
+    try {
+      const avatar = await h.runtime.dispatch(session.id, '督办', 'queue', '验收结果', undefined, 'injected', 'fixture-avatar', { avatarDelivery });
+      await vi.waitFor(() => expect(started).toHaveLength(1));
+      expect(started[0]).toMatchObject({ taskId: avatar.id, avatarOwned: true, taskOrigin: 'injected' });
+      expect(h.runtime.getActiveAvatarDelivery(session.id)).toEqual(avatarDelivery);
+      expect((await h.runtime.getTasks(session.id)).find(task => task.id === avatar.id)?.avatarDelivery).toEqual(avatarDelivery);
+      const ordinary = await h.runtime.dispatch(session.id, '普通问题', 'queue');
+      h.driver.steer = vi.fn(async () => true);
+      await expect(h.runtime.steerQueued(session.id, ordinary.id, { mode: 'mid-turn' })).rejects.toMatchObject({ code: 'STEERING_REPLY_SCOPE' });
+      expect(h.driver.steer).not.toHaveBeenCalled();
+      expect(h.runtime.getActiveAvatarDelivery(session.id)).toEqual(avatarDelivery);
+      gate.resolve();
+      await vi.waitFor(() => expect(terminal).toHaveLength(2));
+      expect(terminal[0]).toMatchObject({ taskId: avatar.id, avatarOwned: true, kind: 'completed' });
+      expect(terminal[1]).toMatchObject({ taskId: ordinary.id, kind: 'completed' });
+      expect(started[1]?.avatarOwned).toBeUndefined();
+      expect(terminal[1]?.avatarOwned).toBeUndefined();
+      expect(h.runtime.getActiveAvatarDelivery(session.id)).toBeUndefined();
+    } finally {
+      gate.resolve();
+      await h.runtime.shutdown();
+      h.repos.close();
+    }
   });
 
   it('coalesces token-level thinking and text into one persisted event each without losing live or final text', async () => {

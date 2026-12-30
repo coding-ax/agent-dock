@@ -358,9 +358,12 @@ export function registerAssistantRoutes(
     };
   });
 
-  app.post<{ Body: TaskBody & { from?: string } }>('/api/assistant/tasks', async (request, reply) => {
-    const { ownerId } = await assistant.resolveDispatchOwner(request.body?.from);
-    await assistant.lifecycle.assertNoSystemRound(request.body?.from, request.body?.plan === true ? '记计划卡' : '派活');
+  app.post<{ Body: TaskBody & { from?: string; fromWatch?: boolean } }>('/api/assistant/tasks', async (request, reply) => {
+    const from = request.body?.from?.trim();
+    // Human and watch creates do not belong to the turn that happens to be active.
+    const avatarReplyContext = from && request.body?.fromWatch !== true ? assistant.captureAvatarReplyContext(from) : undefined;
+    const { ownerId } = await assistant.resolveDispatchOwner(from);
+    await assistant.lifecycle.assertNoSystemRound(from, request.body?.plan === true ? '记计划卡' : '派活');
     const body = request.body ?? {};
     const title = body.title?.trim();
     if (!title) throw bad('title 必填');
@@ -383,7 +386,8 @@ export function registerAssistantRoutes(
       ...(body.reasoningEffort?.trim() ? { reasoningEffort: body.reasoningEffort.trim() } : {}),
       ...(targetNode ? { nodeId: targetNode } : {}),
       ...(idempotencyKey ? { idempotencyKey } : {}),
-      ownerSessionId: ownerId
+      ownerSessionId: ownerId,
+      ...(from === ownerId && avatarReplyContext ? { replyContext: avatarReplyContext } : {})
     };
     if (body.plan === true) {
       const task = assistant.planTask(input);

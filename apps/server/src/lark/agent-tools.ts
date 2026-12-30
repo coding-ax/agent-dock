@@ -204,6 +204,7 @@ export interface LarkAgentToolsOptions {
   groupToolsCommand?: string;
   /** Agent 通过 group send 成功向群内发消息后的旁路通知（用于全轮次同步同轮去重与防自激循环）。 */
   onGroupSent?: (record: LarkGroupSendNotification) => void;
+  isAvatarSupervision?: (sessionId: string) => boolean;
 }
 
 type ToolContext = LarkAgentSessionBinding & { config: StoredLarkConfig; client: LarkGroupToolClient };
@@ -709,6 +710,9 @@ export class LarkAgentToolsService {
 
   async send(token: string | undefined, input: { content?: string; to?: string; replyTo?: string; inThread?: boolean; idempotencyKey?: string; final?: boolean }) {
     const context = await this.context(token);
+    if (this.options.isAvatarSupervision?.(context.sessionId)) {
+      throw new AgentGroupToolError('GROUP_SEND_AVATAR_SUPERVISION', '这轮由飞书替身回原会话，不能发到机器人绑定群。', 403);
+    }
     if (!context.config.groupToolsAllowSend) throw new AgentGroupToolError('GROUP_TOOL_SEND_DISABLED', '当前飞书机器人的群协作发送能力已被管理员关闭。', 403);
     const content = input.content?.trim();
     if (!content) throw new AgentGroupToolError('INVALID_GROUP_MESSAGE', 'content 不能为空。', 400);

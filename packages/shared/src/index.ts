@@ -33,6 +33,8 @@ export * from './startup-flags.js';
 export * from './env-registry.js';
 export * from './voice.js';
 export * from './keep-awake.js';
+export * from './lark-avatar-reply.js';
+import type { LarkAvatarTurnDelivery } from './lark-avatar-reply.js';
 import type { BoardRepository } from './boards.js';
 import type { ProjectMetaPatch, ProjectSummaryRecord } from './project-summary.js';
 import type { TaskRecoveryRepository } from './task-recovery.js';
@@ -111,6 +113,7 @@ export interface RuntimeTurnEvent {
   sessionSource?: string;
   sessionSourceId?: string;
   taskOrigin?: string;
+  avatarOwned?: true;
   interruptIntent?: SessionInterruptIntent;
   durationMs?: number;
   summary?: string;
@@ -127,6 +130,7 @@ export interface RuntimeTurnStartedEvent {
   sessionSource?: string;
   sessionSourceId?: string;
   taskOrigin?: string;
+  avatarOwned?: true;
   timestamp: string;
 }
 
@@ -554,7 +558,7 @@ export interface SessionRepository {
   /** 轻量变更版本号（进程内写序号 + SQLite data_version），用于 HTTP ETag 与列表缓存一致校验。 */
   version?(): string;
 }
-export interface TaskRecord { id: string; sessionId: string; prompt: string; /** 实际提交给 ACP Agent 的本轮文本；旧任务或未执行任务为空。 */ sentPrompt?: string | null; /** 本轮最终输出（该轮最后一条 assistant 文本）；未跑完判定流程的轮次为空。 */ finalText?: string | null; status: string; /** 任务来源；`injected` 表示 daemon 注入的督办消息，网页不渲染成用户气泡。 */ origin?: string | null; createdAt: string; updatedAt: string }
+export interface TaskRecord { id: string; sessionId: string; prompt: string; /** 实际提交给 ACP Agent 的本轮文本；旧任务或未执行任务为空。 */ sentPrompt?: string | null; /** 本轮最终输出（该轮最后一条 assistant 文本）；未跑完判定流程的轮次为空。 */ finalText?: string | null; status: string; /** 任务来源；`injected` 表示 daemon 注入的督办消息，网页不渲染成用户气泡。 */ origin?: string | null; avatarDelivery?: LarkAvatarTurnDelivery | null; createdAt: string; updatedAt: string }
 export interface TaskRepository { save(task: TaskRecord): Promise<void>; listBySession(sessionId: string): Promise<TaskRecord[]>; firstPromptBySessions(sessionIds: string[]): Promise<Record<string, string>>; version?(sessionId?: string): string }
 /**
  * 一轮的边界与体积。`segments` 是这一轮锚点之后的事件条数（原始行数，未压缩）——

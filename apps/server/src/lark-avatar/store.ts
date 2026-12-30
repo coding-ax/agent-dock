@@ -636,6 +636,14 @@ export class LarkAvatarStore {
     return row ? draftFromRow(row) : undefined;
   }
 
+  claimDraft(draft: LarkAvatarDraft): boolean {
+    return this.sqlite.transaction(() => {
+      if (this.draftByIdempotencyKey(draft.idempotencyKey)) return false;
+      this.saveDraft(draft);
+      return true;
+    }).immediate();
+  }
+
   draftByIdempotencyKey(key: string): LarkAvatarDraft | undefined {
     const row = this.sqlite.prepare('SELECT * FROM avatar_drafts WHERE idempotency_key = ?').get(key) as StateRow | undefined;
     return row ? draftFromRow(row) : undefined;

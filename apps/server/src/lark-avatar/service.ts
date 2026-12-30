@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import type { LarkAvatarTurnDelivery, RuntimeDispatchOptions } from '@agent-dock/agent-dock-shared';
 import { mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -117,6 +118,8 @@ import {
   type LarkAvatarReplyForwardMode,
   type LarkAvatarReplyMode,
   type LarkAvatarState,
+  type LarkAvatarSupervisionDeliveryInput,
+  type LarkAvatarSupervisionDeliveryResult,
   type LarkAvatarWakeCommand,
   type LarkAvatarWakeCommandMatch,
   type LarkRegionName,
@@ -141,6 +144,10 @@ import {
   type LarkAvatarWakeBaseDefaults
 } from './wake-commands.js';
 
+const avatarAccountRef = ({ region, userId }: Pick<LarkAvatarCredentials, 'region' | 'userId'>) =>
+  createHash('sha256').update(JSON.stringify([region, userId])).digest('hex');
+const supervisionDraftPrefix = 'avatar-supervision:';
+
 type Fetch = typeof globalThis.fetch;
 type RuntimeSession = {
   id: string;
@@ -164,6 +171,7 @@ interface TriggerExecutionInput {
   item: LarkAvatarInboxItem;
   message: LarkIncomingMessage;
   prompt: string;
+  accountRef?: string;
   matchedWake?: LarkAvatarWakeCommandMatch;
   effectiveConfig?: EffectiveLarkAvatarWakeConfig;
   replyTarget?: LarkReplyTarget;
@@ -213,6 +221,7 @@ const parsePendingTriggerSnapshot = (payload: Record<string, unknown>): TriggerE
       raw: message.raw && typeof message.raw === 'object' ? message.raw : {}
     },
     prompt,
+    ...(typeof payload.accountRef === 'string' ? { accountRef: payload.accountRef } : {}),
     ...(matchedWake ? { matchedWake } : {}),
     ...(effectiveConfig ? { effectiveConfig } : {}),
     ...(replyTarget ? { replyTarget } : {})
@@ -292,7 +301,8 @@ export interface LarkAvatarRuntime {
     agentPrompt?: string,
     riskPolicy?: unknown,
     origin?: string,
-    clientMessageId?: string
+    clientMessageId?: string,
+    options?: RuntimeDispatchOptions
   ): Promise<{ id: string; status: string; finalText?: string | null }>;
   getTasks?(id: string): Promise<Array<{ id: string; prompt: string; status: string }>>;
   setFastMode?(id: string, enabled: boolean): Promise<RuntimeSession>;
@@ -2499,6 +2509,13 @@ export class LarkAvatarService {
   }
 
   private adoptCredentials(credentials: LarkAvatarCredentials, account: LarkAvatarAccount): void {
+    // The protocol client closes over the credentials with which it was constructed.
+    const previous = this.client;
+    this.client = undefined;
+    this.stopSyncLoop();
+    if (previous) {
+      try { previous.stop(); } catch { /* Ignore stale client shutdown errors. */ }
+    }
     this.credentials = credentials;
     this.resetReconcileBackoff();
     this.clientLiveState = 'disconnected';
@@ -3046,10 +3063,12 @@ export class LarkAvatarService {
       return { handled: true };
     }
 
+    const accountRef = avatarAccountRef(credentials);
     const triggerInput: TriggerExecutionInput = {
       item,
       message,
       prompt: triggerPrompt,
+      accountRef,
       matchedWake,
       effectiveConfig,
       ...(Object.keys(replyTarget).length ? { replyTarget } : {})
@@ -3071,6 +3090,7 @@ export class LarkAvatarService {
         item,
         message: sanitizeIncomingMessageForStorage(message),
         prompt: triggerPrompt,
+        accountRef,
         matchedWake,
         effectiveConfig,
         ...(Object.keys(replyTarget).length ? { replyTarget } : {})
@@ -3847,6 +3867,22 @@ export class LarkAvatarService {
         item: input.item,
         replyForwardMode,
         replySignature: effective.replySignature,
+        avatarDelivery: {
+          kind: 'request',
+          context: {
+            channel: 'lark-avatar',
+            source: input.accountRef === avatarAccountRef(credentials) && input.item.senderId === credentials.userId ? {
+              accountRef: input.accountRef,
+              chatId: input.item.chatId,
+              chatType: input.item.chatType,
+              messageId: input.item.messageId,
+              threadKey: input.item.threadKey,
+              ...(effective.wakeCommandId ? { wakeCommandId: effective.wakeCommandId } : {}),
+              forwardMode: replyForwardMode,
+              replyTarget: input.replyTarget ?? {}
+            } : null
+          }
+        },
         ...(effective.wakeCommandId ? { origin: `lark-avatar:${effective.wakeCommandId}` } : {}),
         ...(route.routedToMain ? { clientMessageId: `lark-avatar:${input.item.messageId}` } : {}),
         ...(input.replyTarget ? { replyTarget: input.replyTarget } : {}),
@@ -4207,6 +4243,7 @@ export class LarkAvatarService {
     replyTarget?: LarkReplyTarget;
     /** 主会话路由的幂等键：网络/重启重放不会重复投递同一轮。 */
     clientMessageId?: string;
+    avatarDelivery: LarkAvatarTurnDelivery;
     timeoutMs?: number;
   }): Promise<void> {
     const replyForwardMode = input.replyForwardMode ?? DEFAULT_REPLY_FORWARD_MODE;
@@ -4336,7 +4373,8 @@ export class LarkAvatarService {
         input.agentPrompt,
         undefined,
         input.origin,
-        input.clientMessageId
+        input.clientMessageId,
+        { avatarDelivery: input.avatarDelivery }
       );
       taskId = task.id;
       const pending = buffered.splice(0);
@@ -4432,8 +4470,10 @@ export class LarkAvatarService {
       threadChat?: boolean;
       markdown?: boolean;
       quoteFooter?: string;
-    }
+    },
+    beforeSend?: () => void
   ): Promise<{ messageId: string }> {
+    beforeSend?.();
     const wantRichText = Boolean(input.markdown || input.quoteFooter?.trim());
     if (!wantRichText) {
       return client.sendText(input);
@@ -4446,9 +4486,10 @@ export class LarkAvatarService {
       const plainText = footer && !input.text.endsWith(footer)
         ? `${input.text}\n\n${footer}`
         : input.text;
-      this.log.warn(
-        `飞书替身富文本发送被网关拒绝（HTTP 400），自动降级为纯文本重发（chatId=${input.chatId}）：${errorText(error)}`
-      );
+      beforeSend?.();
+      this.log.warn(beforeSend
+        ? '飞书替身督办富文本被拒绝，改用纯文本重试。'
+        : `飞书替身富文本发送被网关拒绝（HTTP 400），自动降级为纯文本重发（chatId=${input.chatId}）：${errorText(error)}`);
       return client.sendText({
         chatId: input.chatId,
         text: plainText,
@@ -4463,12 +4504,96 @@ export class LarkAvatarService {
     }
   }
 
+  async deliverSupervisionReply(input: LarkAvatarSupervisionDeliveryInput): Promise<LarkAvatarSupervisionDeliveryResult> {
+    if (this.storeClosed) return { state: 'failed', reason: 'avatar_delivery_unavailable' };
+    const delivery = input.delivery;
+    const source = delivery && delivery.kind !== 'invalid' ? delivery.context.source : null;
+    const idempotencyKey = `${supervisionDraftPrefix}${input.taskId}`;
+    const now = this.clock().toISOString();
+    const draft: LarkAvatarDraft = {
+      id: `draft_${randomUUID()}`,
+      idempotencyKey,
+      target: source?.chatId ?? '',
+      ...(source ? { threadKey: source.threadKey } : {}),
+      ...(source?.replyTarget.rootId ? { replyRootId: source.replyTarget.rootId } : {}),
+      body: '', state: 'pending', attempts: 0, createdAt: now, updatedAt: now
+    };
+    // Claim before network I/O. A pending claim after restart has an unknown outcome; never resend it.
+    if (!this.store.claimDraft(draft)) return { state: 'skipped', reason: 'avatar_already_claimed' };
+    let attempted = false;
+    let sentChunks = 0;
+    const finish = (result: LarkAvatarSupervisionDeliveryResult, detail?: string) => {
+      const stamp = this.clock().toISOString();
+      if (!this.storeClosed) this.store.saveDraft({
+        ...draft, state: result.state, updatedAt: stamp, attempts: attempted ? 1 : 0,
+        ...(result.state === 'sent' ? { sentAt: stamp } : { lastError: detail })
+      });
+      return result;
+    };
+    if (!delivery || !source || delivery.kind === 'invalid') {
+      return finish({ state: 'failed', reason: 'avatar_source_unavailable' }, '投递失败：找不到原飞书会话。');
+    }
+    if (delivery.kind !== 'review' || !input.completed || source.forwardMode === 'none' || !cleanMarkdownReply(input.text)) {
+      return finish({ state: 'skipped', reason: 'avatar_not_for_reply' }, '未发送：此轮不需要回飞书。');
+    }
+
+    const client = this.client;
+    const identityError = () => new RuntimeError('LARK_AVATAR_REPLY_IDENTITY_CHANGED', '分身账号已变更或未登录。', 409);
+    const checkDelivery = () => {
+      if (this.closed) throw identityError();
+      const state = this.store.getState();
+      const credentials = this.credentials;
+      if (!credentials || avatarAccountRef(credentials) !== source.accountRef || !state
+        || state.state === 'expired' || this.clientLiveState === 'expired') throw identityError();
+      const command = source.wakeCommandId
+        ? this.readWakeCommands(state.config).find(cmd => cmd.id === source.wakeCommandId && cmd.enabled !== false)
+        : undefined;
+      const effective = resolveEffectiveWakeConfig(state.config, command, { agentId: this.agentId, workspace: this.workspace });
+      if (state.config.listening === false || (source.wakeCommandId && !command)
+        || (state.config.listenChats.length && !state.config.listenChats.includes(source.chatId))
+        || effective.replyForwardMode === 'none') {
+        throw new RuntimeError('LARK_AVATAR_REPLY_DISABLED', '已关闭这个会话的分身回复。', 409);
+      }
+      if (!client || client !== this.client) throw identityError();
+      return { userId: credentials.userId, replySignature: effective.replySignature };
+    };
+    try {
+      checkDelivery();
+      const messages = await client?.messagesByIds?.([source.messageId]);
+      const { userId, replySignature } = checkDelivery();
+      const original = messages?.find(message => message.messageId === source.messageId
+        && message.chatId === source.chatId && message.fromId === userId);
+      const rootId = source.replyTarget.rootId;
+      if (!original || (rootId && ![original.messageId, original.rootId, original.threadId].includes(rootId))) {
+        return finish({ state: 'failed', reason: 'avatar_source_unavailable' }, '投递失败：原消息或话题已不可用。');
+      }
+      await this.sendAgentText({
+        item: source, sessionId: input.sessionId, text: input.text, replyTarget: source.replyTarget, replySignature,
+        supervision: {
+          key: idempotencyKey,
+          beforeSend: () => { checkDelivery(); attempted = true; },
+          onSent: () => { sentChunks += 1; }
+        }
+      });
+      return finish({ state: 'sent' });
+    } catch (error) {
+      if (!sentChunks && error instanceof RuntimeError && error.code === 'LARK_AVATAR_REPLY_DISABLED') {
+        return finish({ state: 'skipped', reason: 'avatar_reply_disabled' }, '未发送：已关闭分身回复。');
+      }
+      if (error instanceof RuntimeError && error.code === 'LARK_AVATAR_REPLY_IDENTITY_CHANGED') {
+        return finish({ state: 'failed', reason: 'avatar_identity_unavailable' }, '投递失败：分身账号已变更或未登录。');
+      }
+      return finish({ state: 'failed', reason: 'avatar_send_failed' }, '投递失败：飞书未确认完整送达，不会自动重发。');
+    }
+  }
+
   private async sendAgentText(input: {
-    item: LarkAvatarInboxItem;
+    item: Pick<LarkAvatarInboxItem, 'chatId' | 'chatType' | 'threadKey' | 'messageId'> & { id?: string };
     sessionId?: string;
     text: string;
     replySignature?: string;
     replyTarget?: LarkReplyTarget;
+    supervision?: { key: string; beforeSend(): void; onSent(): void };
   }): Promise<void> {
     const client = this.client;
     if (!client) throw new RuntimeError('LARK_NOT_CONNECTED', '飞书替身未连接，请先扫码登录', 409);
@@ -4495,12 +4620,12 @@ export class LarkAvatarService {
         ...(input.replyTarget?.threadChat ? { replyThreadChat: true } : {}),
         body: draftBody,
         state: 'pending',
-        idempotencyKey: `agent:${input.item.messageId}:${randomUUID()}`,
+        idempotencyKey: input.supervision ? `${input.supervision.key}:${index}` : `agent:${input.item.messageId}:${randomUUID()}`,
         attempts: 0,
         createdAt: now,
         updatedAt: now
       };
-      this.store.saveDraft(draft);
+      if (!input.supervision) this.store.saveDraft(draft);
       try {
         const mentions = await this.resolveInlineMentionsForChat(input.item.chatId, chunk);
         const result = await this.sendTextWithMarkdownFallback(client, {
@@ -4512,7 +4637,8 @@ export class LarkAvatarService {
           ...(input.replyTarget?.threadChat ? { threadChat: true } : {}),
           markdown: true,
           ...(chunkFooter ? { quoteFooter: chunkFooter } : {})
-        });
+        }, input.supervision?.beforeSend);
+        input.supervision?.onSent();
         const sentAt = this.clock().toISOString();
         this.store.saveDraft({ ...draft, state: 'sent', sentMessageId: result.messageId, sentAt, updatedAt: sentAt });
         this.rememberSent(result.messageId, chunk);
@@ -4529,12 +4655,11 @@ export class LarkAvatarService {
           });
         }
       } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        this.store.saveDraft({
+        if (!input.supervision) this.store.saveDraft({
           ...draft,
           state: 'failed',
           attempts: 1,
-          lastError: message,
+          lastError: error instanceof Error ? error.message : String(error),
           updatedAt: this.clock().toISOString()
         });
         throw error;
@@ -6582,8 +6707,10 @@ export class LarkAvatarService {
     return { ok: true, ...result, keepLatest };
   }
 
-  drafts(state?: string) {
-    return this.store.listDrafts(state);
+  drafts(state?: string): LarkAvatarDraft[] {
+    return this.store.listDrafts(state).map(draft =>
+      draft.idempotencyKey.startsWith(supervisionDraftPrefix) ? { ...draft, automatic: true } : draft
+    );
   }
 
   async draftForItem(itemId: string, regenerate = false): Promise<LarkAvatarDraft> {
@@ -6652,6 +6779,9 @@ export class LarkAvatarService {
   updateDraft(id: string, body: string): LarkAvatarDraft {
     const draft = this.store.draft(id);
     if (!draft) throw new RuntimeError('DRAFT_NOT_FOUND', '草稿不存在', 404);
+    if (draft.idempotencyKey.startsWith(supervisionDraftPrefix)) {
+      throw new RuntimeError('DRAFT_AUTOMATIC_DELIVERY', '这条是自动回传记录，不能当作草稿编辑或补发。', 409);
+    }
     if (draft.state === 'sent') throw new RuntimeError('DRAFT_SENT', '已发送的草稿不能再修改', 409);
     if (draft.state === 'discarded') throw new RuntimeError('DRAFT_DISCARDED', '草稿已丢弃', 409);
     const next: LarkAvatarDraft = {
@@ -6668,6 +6798,9 @@ export class LarkAvatarService {
   async sendDraft(id: string, body?: string): Promise<LarkAvatarDraft> {
     let draft = this.store.draft(id);
     if (!draft) throw new RuntimeError('DRAFT_NOT_FOUND', '草稿不存在', 404);
+    if (draft.idempotencyKey.startsWith(supervisionDraftPrefix)) {
+      throw new RuntimeError('DRAFT_AUTOMATIC_DELIVERY', '这条是自动回传记录，不能当作草稿编辑或补发。', 409);
+    }
     if (draft.state === 'sent') return draft;
     if (draft.state === 'discarded') throw new RuntimeError('DRAFT_DISCARDED', '草稿已丢弃', 409);
     if (body !== undefined) draft = this.updateDraft(id, body);
@@ -6728,6 +6861,9 @@ export class LarkAvatarService {
   discardDraft(id: string): LarkAvatarDraft {
     const draft = this.store.draft(id);
     if (!draft) throw new RuntimeError('DRAFT_NOT_FOUND', '草稿不存在', 404);
+    if (draft.idempotencyKey.startsWith(supervisionDraftPrefix)) {
+      throw new RuntimeError('DRAFT_AUTOMATIC_DELIVERY', '这条是自动回传记录，不能当作草稿编辑或补发。', 409);
+    }
     if (draft.state === 'discarded') return draft;
     const next: LarkAvatarDraft = { ...draft, state: 'discarded', updatedAt: this.clock().toISOString() };
     this.store.saveDraft(next);

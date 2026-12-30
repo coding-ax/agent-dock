@@ -1,4 +1,11 @@
-import { integer, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { customType, integer, real, sqliteTable, text } from 'drizzle-orm/sqlite-core';
+import { decodeLarkAvatarTurnDelivery, type LarkAvatarTurnDelivery } from '@agent-dock/agent-dock-shared';
+
+const avatarDelivery = customType<{ data: LarkAvatarTurnDelivery; driverData: string }>({
+  dataType: () => 'text',
+  toDriver: value => JSON.stringify(value),
+  fromDriver: decodeLarkAvatarTurnDelivery
+});
 
 const timestamps = { createdAt: text('created_at').notNull(), updatedAt: text('updated_at').notNull() };
 export const agentConfigs = sqliteTable('agent_configs', { id: text('id').primaryKey(), json: text('json').notNull(), ...timestamps });
@@ -19,7 +26,7 @@ export const projectSummaries = sqliteTable('project_summaries', {
   ...timestamps
 });
 export const sessions = sqliteTable('sessions', { id: text('id').primaryKey(), agentId: text('agent_id').notNull(), state: text('state').notNull(), interruptIntent: text('interrupt_intent'), cwd: text('cwd').notNull(), model: text('model'), reasoningEffort: text('reasoning_effort'), fastMode: integer('fast_mode', { mode: 'boolean' }), systemPrompt: text('system_prompt'), permissionMode: text('permission_mode').default('full-trust'), source: text('source'), sourceId: text('source_id'), sshHost: text('ssh_host'), archivedAt: text('archived_at'), protocol: text('protocol'), engine: text('engine').default('acpx'), engineMeta: text('engine_meta'), lastMessageAt: text('last_message_at'), customTitle: text('custom_title'), agentTitle: text('agent_title'), pinnedAt: text('pinned_at'), askUserQuestionEnabled: integer('ask_user_question_enabled', { mode: 'boolean' }), outputPlugins: text('output_plugins'), orchestratorMode: text('orchestrator_mode'), orchestrationDepth: integer('orchestration_depth').default(0), orchestratorMaxDepth: integer('orchestrator_max_depth'), runId: text('run_id').notNull(), error: text('error'), ...timestamps });
-export const tasks = sqliteTable('tasks', { id: text('id').primaryKey(), sessionId: text('session_id').notNull(), prompt: text('prompt').notNull(), sentPrompt: text('sent_prompt'), finalText: text('final_text'), status: text('status').notNull(), origin: text('origin'), ...timestamps });
+export const tasks = sqliteTable('tasks', { id: text('id').primaryKey(), sessionId: text('session_id').notNull(), prompt: text('prompt').notNull(), sentPrompt: text('sent_prompt'), finalText: text('final_text'), status: text('status').notNull(), origin: text('origin'), avatarDelivery: avatarDelivery('avatar_delivery'), ...timestamps });
 export const events = sqliteTable('events', { id: text('id').primaryKey(), sessionId: text('session_id').notNull(), sequence: integer('sequence').notNull(), type: text('type').notNull(), timestamp: text('timestamp').notNull(), data: text('data').notNull(), raw: text('raw') });
 export const sessionTurns = sqliteTable('session_turns', {
   sessionId: text('session_id').notNull(),

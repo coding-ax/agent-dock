@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { openDatabase } from '@agent-dock/agent-dock-storage';
 import protobuf from 'protobufjs';
-import type { AgentEvent } from '@agent-dock/agent-dock-shared';
+import type { AgentEvent, LarkAvatarTurnDelivery } from '@agent-dock/agent-dock-shared';
+import type { LarkAvatarSupervisionDeliveryInput } from './types.js';
 import { LarkAvatarService, type LarkAvatarMainSession, type LarkAvatarRuntime } from './service.js';
 import type { LarkAvatarCardBridge } from './card.js';
 import { LarkAvatarStore, MAX_INBOX_ITEMS } from './store.js';
@@ -45,11 +46,11 @@ afterEach(async () => {
 const json = (value: unknown, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json', ...headers } });
 
-const authFetcher = () => vi.fn<typeof fetch>().mockImplementation(async (input: RequestInfo | URL) => {
+const authFetcher = (userId = () => 42) => vi.fn<typeof fetch>().mockImplementation(async (input: RequestInfo | URL) => {
   const url = String(input);
   if (url.includes('/suite/passport/frontier_ticket/')) return json({ ticket: 'ticket-1' });
   if (url.includes('/accounts/web/user')) {
-    return json({ data: { user: { id: 42, name: '测试用户', avatar_url: 'https://example.com/me.png', email: 'test@example.com' } } });
+    return json({ data: { user: { id: userId(), name: '测试用户', avatar_url: 'https://example.com/me.png', email: 'test@example.com' } } });
   }
   if (url.includes('/messenger/')) {
     return new Response('window.__feishuMeta={appKey: "app-key", teaAppId: "161471"}', {
@@ -83,7 +84,7 @@ const message = (input: Partial<LarkIncomingMessage> = {}): LarkIncomingMessage 
 const fakeRuntime = () => {
   const sessions = new Map<string, { id: string }>();
   const listeners = new Map<string, Set<(event: AgentEvent) => void>>();
-  const dispatched: Array<{ sessionId: string; prompt: string; agentPrompt?: string; mode?: 'queue' | 'interrupt'; origin?: string; clientMessageId?: string }> = [];
+  const dispatched: Array<{ sessionId: string; prompt: string; agentPrompt?: string; mode?: 'queue' | 'interrupt'; origin?: string; clientMessageId?: string; avatarDelivery?: LarkAvatarTurnDelivery }> = [];
   const started: Array<{ agentId: string; cwd?: string; model?: string; reasoningEffort?: string; source?: string; sourceId?: string; systemPrompt?: string }> = [];
   let sequence = 0;
   const emit = (sessionId: string, type: AgentEvent['type'], data: unknown) => {
@@ -105,7 +106,7 @@ const fakeRuntime = () => {
       sessions.set(session.id, session);
       return session;
     },
-    async dispatch(id, prompt, mode, agentPrompt, _risk, origin, clientMessageId) {
+    async dispatch(id, prompt, mode, agentPrompt, _risk, origin, clientMessageId, options) {
       const taskId = `task_${++sequence}`;
       dispatched.push({
         sessionId: id,
@@ -113,7 +114,8 @@ const fakeRuntime = () => {
         ...(agentPrompt ? { agentPrompt } : {}),
         ...(mode ? { mode } : {}),
         ...(origin ? { origin } : {}),
-        ...(clientMessageId ? { clientMessageId } : {})
+        ...(clientMessageId ? { clientMessageId } : {}),
+        ...(options?.avatarDelivery ? { avatarDelivery: options.avatarDelivery } : {})
       });
       queueMicrotask(() => {
         emit(id, 'task', { task: { id: taskId, status: 'running' } });
@@ -215,6 +217,7 @@ const fakeClient = () => {
 const createService = (input: {
   fetcher?: typeof fetch;
   client?: LarkProtocolClientLike;
+  clientFactory?: () => LarkProtocolClientLike;
   runtime?: LarkAvatarRuntime;
   llm?: { run(input: { prompt: string }): Promise<{ text: string }> };
   existingStore?: LarkAvatarStore;
@@ -235,7 +238,7 @@ const createService = (input: {
     runtime: input.runtime ?? fakeRuntime().runtime,
     store,
     fetcher: input.fetcher ?? authFetcher() as unknown as typeof fetch,
-    clientFactory: () => input.client ?? fakeClient().client,
+    clientFactory: input.clientFactory ?? (() => input.client ?? fakeClient().client),
     ...(input.mediaDir ? { mediaDir: input.mediaDir } : {}),
     clock: input.clock ?? (() => new Date('2026-01-01T00:00:00.000Z')),
     llm: input.llm,
@@ -250,6 +253,140 @@ const createService = (input: {
   services.push(service);
   return service;
 };
+
+describe('Lark avatar supervision delivery', () => {
+  async function setup(store?: LarkAvatarStore) {
+    let userId = 42;
+    const fake = fakeClient();
+    const lookup = fake.client.lookup!.bind(fake.client);
+    fake.client.lookup = async (chats, people) => {
+      const result = await lookup(chats, people);
+      const chat = result.chats.get('oc_group');
+      if (chat) result.chats.set(chat.id, { ...chat, chatMode: 3 });
+      return result;
+    };
+    const { runtime, dispatched } = fakeRuntime();
+    const service = createService({ client: fake.client, runtime, fetcher: authFetcher(() => userId), existingStore: store });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    const original = message({
+      messageId: 'om_avatar_request', fromId: '42', chatId: 'oc_group', chatType: 2,
+      rootId: 'om_topic_root', content: '/ai review this change'
+    });
+    await service.ingestTestMessage(original);
+    expect(dispatched).toHaveLength(1);
+    const request = dispatched[0]!.avatarDelivery;
+    if (request?.kind !== 'request' || !request.context.source) throw new Error('Missing avatar request source');
+    fake.client.messagesByIds = vi.fn(async () => [original]);
+    const input: LarkAvatarSupervisionDeliveryInput = {
+      taskId: 'task_avatar_review', sessionId: dispatched[0]!.sessionId,
+      delivery: { kind: 'review', context: request.context }, text: 'Review finished.', completed: true
+    };
+    return {
+      service, fake, original, input, source: request.context.source,
+      switchUser: async () => {
+        userId = 43;
+        await service.connectWithCookie('session=session-2; passport_web_did=device-2');
+      }
+    };
+  }
+
+  it('captures the account and topic at dispatch, replies after inbox cleanup, and does not deliver twice across a restart', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdock-avatar-supervision-'));
+    tempDirs.push(dir);
+    const filename = join(dir, 'avatar.db');
+    const store = new LarkAvatarStore(filename);
+    stores.push(store);
+    const { service, fake, source, input } = await setup(store);
+    expect(source).toEqual({
+      accountRef: expect.stringMatching(/^[a-f0-9]{64}$/), chatId: 'oc_group', chatType: 'topic',
+      messageId: 'om_avatar_request', threadKey: 'lark:oc_group:om_topic_root',
+      wakeCommandId: expect.any(String), forwardMode: 'final_only',
+      replyTarget: { rootId: 'om_topic_root', threadChat: true }
+    });
+    expect(service.cleanupInbox()).toMatchObject({ remaining: 0 });
+    const before = fake.sent.length;
+    await expect(service.deliverSupervisionReply(input)).resolves.toEqual({ state: 'sent' });
+    expect(fake.client.messagesByIds).toHaveBeenCalledExactlyOnceWith(['om_avatar_request']);
+    expect(fake.sent.slice(before)).toEqual([{
+      chatId: 'oc_group', rootId: 'om_topic_root', threadChat: true, text: 'Review finished.', markdown: true
+    }]);
+    expect(service.drafts('sent')).toContainEqual(expect.objectContaining({
+      automatic: true, target: 'oc_group', replyRootId: 'om_topic_root', sentMessageId: `om_sent_${before + 1}`
+    }));
+    await service.close();
+    const reopened = new LarkAvatarStore(filename);
+    stores.push(reopened);
+    const restarted = createService({ client: fake.client, existingStore: reopened });
+    await expect(restarted.deliverSupervisionReply(input)).resolves.toEqual({ state: 'skipped', reason: 'avatar_already_claimed' });
+    expect(fake.sent).toHaveLength(before + 1);
+  });
+
+  it.each([
+    ['local only at dispatch', 'skipped', 'avatar_not_for_reply'],
+    ['paused', 'skipped', 'avatar_reply_disabled'],
+    ['disabled wake rule reply', 'skipped', 'avatar_reply_disabled'],
+    ['malformed source', 'failed', 'avatar_source_unavailable'],
+    ['different chat', 'failed', 'avatar_source_unavailable'],
+    ['missing topic', 'failed', 'avatar_source_unavailable'],
+    ['disconnected', 'failed', 'avatar_identity_unavailable'],
+    ['gateway failure', 'failed', 'avatar_send_failed']
+  ] as const)('records %s separately from delivery success and does not redirect', async (scenario, state, reason) => {
+    const { service, fake, original, source, input } = await setup();
+    const before = fake.sent.length;
+    if (scenario === 'local only at dispatch') {
+      input.delivery = { kind: 'review', context: { channel: 'lark-avatar', source: { ...source, forwardMode: 'none' } } };
+    }
+    if (scenario === 'paused') service.setListening(false);
+    if (scenario === 'disabled wake rule reply') {
+      await service.saveConfig({ wakeCommands: service.publicState()!.config.wakeCommands.map(rule =>
+        rule.id === source.wakeCommandId ? { ...rule, replyForwardMode: 'none' } : rule
+      ) });
+    }
+    if (scenario === 'malformed source') input.delivery = { kind: 'invalid' };
+    if (scenario === 'different chat') fake.client.messagesByIds = async () => [{ ...original, chatId: 'oc_other' }];
+    if (scenario === 'missing topic') fake.client.messagesByIds = async () => [{ ...original, rootId: '' }];
+    if (scenario === 'disconnected') service.disconnect();
+    const send = vi.spyOn(fake.client, 'sendText');
+    if (scenario === 'gateway failure') send.mockRejectedValue(new Error('fixture gateway failure detail'));
+    await expect(service.deliverSupervisionReply(input)).resolves.toEqual({ state, reason });
+    expect(send).toHaveBeenCalledTimes(scenario === 'gateway failure' ? 1 : 0);
+    expect(fake.sent).toHaveLength(before);
+    const record = service.drafts(state).find(draft => draft.automatic);
+    expect(record?.lastError).toContain(state === 'skipped' ? '未发送' : '投递失败');
+    expect(record?.lastError).not.toContain('fixture gateway failure detail');
+    await expect(service.sendDraft(record!.id, '不能手动补发')).rejects.toMatchObject({ code: 'DRAFT_AUTOMATIC_DELIVERY' });
+  });
+
+  it('replaces a still-running protocol client on account change', async () => {
+    const first = fakeClient();
+    const second = fakeClient();
+    first.client.isRunning = () => true;
+    const stopFirst = vi.spyOn(first.client, 'stop');
+    const startSecond = vi.spyOn(second.client, 'start');
+    let userId = 42;
+    const service = createService({
+      clientFactory: () => userId === 42 ? first.client : second.client,
+      fetcher: authFetcher(() => userId)
+    });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    userId = 43;
+    await service.connectWithCookie('session=session-2; passport_web_did=device-2');
+    expect(stopFirst).toHaveBeenCalledOnce();
+    expect(startSecond).toHaveBeenCalledOnce();
+    expect(service.status().account?.userId).toBe('43');
+  });
+
+  it('rechecks the account after the asynchronous lookup before delivering', async () => {
+    const { service, fake, original, input, switchUser } = await setup();
+    const before = fake.sent.length;
+    fake.client.messagesByIds = async () => {
+      await switchUser();
+      return [original];
+    };
+    await expect(service.deliverSupervisionReply(input)).resolves.toEqual({ state: 'failed', reason: 'avatar_identity_unavailable' });
+    expect(fake.sent).toHaveLength(before);
+  });
+});
 
 describe('Lark avatar service', () => {
   it('saves trigger rules without exposing credentials', async () => {

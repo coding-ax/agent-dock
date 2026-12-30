@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
+import type { RuntimeDispatchOptions } from '@agent-dock/agent-dock-shared';
 import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventTextTransformOptions, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectMetaPatch, ProjectRecord, RemoveProjectResult, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionFastModeStatus, SessionInterruptIntent, SessionOrchestratorMode, SessionTurnPreview, SessionTurnsIndex, SessionUsageDetail, StartSessionInput, SteerQueuedOptions, SteerQueuedOutcome, TaskRecord, TimelineEventsPage, TimelinePageOptions, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageInsights, UsageInsightsQuery, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
 import { basename } from 'node:path';
 import { homedir } from 'node:os';
@@ -1517,6 +1518,10 @@ export class AgentDockRuntime {
   /** 取一轮的事件，已合并连续分片（含正文），两端排他且带条数与字节预算。 */
   getTurnEvents(id: string, range: { after: number; before: number; limit: number; maxBytes?: number; transformText?: (text: string) => string }) { return this.repos.events.listCompactedRange(id, range); }
   getTasks(id: string) { return this.repos.tasks.listBySession(id); }
+  getActiveAvatarDelivery(id: string) {
+    const task = this.activeTasks.get(id);
+    return task?.status === 'running' ? task.avatarDelivery ?? undefined : undefined;
+  }
   /**
    * 取某一轮任务的最终输出文本：该 taskId 的 user prompt 之后、最后一次活动（思考 / 工具调用）
    * 之后的最后一条 assistant 文本；严格规则取不到时退化为该轮最后一条 assistant 文本。
@@ -1777,6 +1782,7 @@ export class AgentDockRuntime {
       ...(session.source ? { sessionSource: session.source } : {}),
       ...(session.sourceId ? { sessionSourceId: session.sourceId } : {}),
       ...(task.origin ? { taskOrigin: task.origin } : {}),
+      ...(task.avatarDelivery ? { avatarOwned: true as const } : {}),
       timestamp: now()
     };
     this.emitter.emit('turn_start', event);
@@ -1953,6 +1959,7 @@ export class AgentDockRuntime {
     try {
       titled = await this.titledSession(session);
     } catch { /* 读取首条 prompt 失败时不阻断通知分发 */ }
+    const activeTask = this.activeTasks.get(session.id);
     const event: RuntimeTurnEvent = {
       id: makeId('tevt'),
       kind: input.kind,
@@ -1963,6 +1970,7 @@ export class AgentDockRuntime {
       ...(session.source ? { sessionSource: session.source } : {}),
       ...(session.sourceId ? { sessionSourceId: session.sourceId } : {}),
       ...(input.taskOrigin ? { taskOrigin: input.taskOrigin } : {}),
+      ...(activeTask && activeTask.id === input.taskId && activeTask.avatarDelivery ? { avatarOwned: true as const } : {}),
       ...(input.interruptIntent ? { interruptIntent: input.interruptIntent } : {}),
       ...(input.durationMs !== undefined ? { durationMs: Math.max(0, Math.round(input.durationMs)) } : {}),
       ...(input.summary ? { summary: input.summary } : {}),
@@ -3410,7 +3418,7 @@ export class AgentDockRuntime {
     return undefined;
   }
 
-  async dispatch(id: string, prompt: string, mode: 'queue' | 'interrupt' = 'queue', agentPrompt = prompt, riskPolicy?: ToolRiskPolicy, origin?: string, clientMessageId?: string) {
+  async dispatch(id: string, prompt: string, mode: 'queue' | 'interrupt' = 'queue', agentPrompt = prompt, riskPolicy?: ToolRiskPolicy, origin?: string, clientMessageId?: string, options?: RuntimeDispatchOptions) {
     const { session } = await this.active(id);
     if (['stopped', 'failed'].includes(session.state)) throw new RuntimeError('INVALID_STATE', `Cannot send while session is ${session.state}`, 409);
     const dedupeKey = sendDedupeKey(id, prompt, agentPrompt, clientMessageId);
@@ -3425,7 +3433,7 @@ export class AgentDockRuntime {
       }
       // 上一轮已被取消/失败/中断：这次是用户主动重发，要真的再跑一遍。
     }
-    const pending = this.enqueueTask(id, prompt, mode, agentPrompt, riskPolicy, origin).then(result => {
+    const pending = this.enqueueTask(id, prompt, mode, agentPrompt, riskPolicy, origin, options).then(result => {
       this.recentSends.set(dedupeKey, { at: Date.now(), task: result.task, queuedAhead: result.queuedAhead });
       return { ...result.task, queuedAhead: result.queuedAhead };
     });
@@ -3445,8 +3453,13 @@ export class AgentDockRuntime {
     for (const [key, entry] of this.recentSends) if (!entry.pending && entry.at < cutoff) this.recentSends.delete(key);
   }
 
-  private async enqueueTask(id: string, prompt: string, mode: 'queue' | 'interrupt', agentPrompt: string, riskPolicy: ToolRiskPolicy | undefined, origin: string | undefined) {
-    const task: TaskRecord = { id: makeId('task'), sessionId: id, prompt, status: 'queued', ...(origin ? { origin } : {}), createdAt: now(), updatedAt: now() };
+  private async enqueueTask(id: string, prompt: string, mode: 'queue' | 'interrupt', agentPrompt: string, riskPolicy: ToolRiskPolicy | undefined, origin: string | undefined, options?: RuntimeDispatchOptions) {
+    const task: TaskRecord = {
+      id: makeId('task'), sessionId: id, prompt, status: 'queued',
+      ...(origin ? { origin } : {}),
+      ...(options?.avatarDelivery ? { avatarDelivery: options.avatarDelivery } : {}),
+      createdAt: now(), updatedAt: now()
+    };
     // 先落库并写 task 事件（同一会话的 emit 已串行化，保持到达顺序），再入内存队列：
     // 1) 若落库/发事件失败，不会在内存队列留下幽灵任务；
     // 2) drainQueue 不会在 queued 事件尚未写完前抢跑并被反写回 queued。
@@ -3593,6 +3606,12 @@ export class AgentDockRuntime {
       this.queues.set(id, queue);
       this.scheduleQueue(id);
       return { ...task!, steerOutcome: 'promoted' };
+    }
+
+    // Do not splice another request into an avatar-owned turn or lose its own reply route.
+    if (queue[index]?.avatarDelivery || this.activeTasks.get(id)?.avatarDelivery) {
+      if (fallbackToInterrupt) return this.promoteQueuedTaskWithInterrupt(id, taskId, 'fallback_interrupt');
+      throw new RuntimeError('STEERING_REPLY_SCOPE', '飞书替身轮次不能合并到其他轮次，请独立发送。', 409);
     }
 
     // 工具风险策略守卫：排队任务与当前运行轮次的风控策略不一致时，严禁注入绕过权限门禁。

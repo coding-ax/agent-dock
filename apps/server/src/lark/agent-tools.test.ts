@@ -98,6 +98,22 @@ describe('Agent group collaboration domain service', () => {
     await expect(tools.self(token)).rejects.toMatchObject({ code: 'GROUP_TOOL_SESSION_EXPIRED', statusCode: 401 });
   });
 
+  it('blocks group send during avatar supervision without changing ordinary sends', async () => {
+    const current = fakeClient();
+    let isSupervision = true;
+    const { tools, token } = await setup({ cli_current: current }, undefined, {
+      isAvatarSupervision: sessionId => sessionId === 'ses_lark' && isSupervision
+    });
+    await expect(tools.send(token, { content: 'review result', final: true })).rejects.toMatchObject({
+      code: 'GROUP_SEND_AVATAR_SUPERVISION', statusCode: 403
+    });
+    expect(current.sendText).not.toHaveBeenCalled();
+    expect(current.sendPost).not.toHaveBeenCalled();
+    isSupervision = false;
+    await tools.send(token, { content: 'ordinary result', final: true });
+    expect(current.sendText).toHaveBeenCalledOnce();
+  });
+
   it('keeps the same scoped token across service restarts with a persisted signing secret', async () => {
     const repos = createRepositories(':memory:'); repositories.push(repos);
     const activeSession = session();

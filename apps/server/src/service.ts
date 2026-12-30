@@ -144,7 +144,11 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
   const agentTools = new LarkAgentToolsService(capabilities, repos.config, {
     env,
     groupToolsCommand: options.groupToolsCommand,
-    onGroupSent: record => larkTurnTracker.recordGroupSend(record)
+    onGroupSent: record => larkTurnTracker.recordGroupSend(record),
+    isAvatarSupervision: sessionId => {
+      const delivery = runtime.getActiveAvatarDelivery(sessionId);
+      return Boolean(delivery && delivery.kind !== 'request');
+    }
   });
   let outputPlugins: OutputPluginService | undefined;
   let askUserQuestion: AskUserQuestionService | undefined;
@@ -156,7 +160,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
   const runtimeMode = isDesktopRuntime(env) ? 'desktop' as const : (isDaemonChild(env) ? 'daemon' as const : 'foreground' as const);
   const effectiveDaemonDir = readEnvString(DAEMON_DIR_ENV, env)
     || (runtimeMode === 'desktop' ? resolveDesktopDaemonDir(config.databaseUrl, env) : undefined);
-  const runtime = new AgentDockRuntime(repos, {
+  const runtime: AgentDockRuntime = new AgentDockRuntime(repos, {
     acpxCommand: config.acpxCommand,
     getExecutionEngineSettings: () => executionEngine.getSettings(),
     getVerifiedAgentModels: async agent => {
@@ -190,7 +194,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     // 先串飞书工具提示，再串编排快照/动态 SuperAgent 提示，最后按开关注入所有启用的纯 XML 交互插件协议；均只影响实际发给 Agent 的文本，不改变时间线用户原话。
     sessionPrompt: async (session, prompt, origin, context) => {
       if (isStewardSession(session)) return prompt;
-      const withTools = await agentTools.promptForSession(session, prompt);
+      const withTools = runtime.getActiveAvatarDelivery(session.id) ? prompt : await agentTools.promptForSession(session, prompt);
       const withAssistant = assistant ? await assistant.composePrompt(session, withTools, origin, context) : withTools;
       return outputPlugins ? outputPlugins.promptForSession(session, withAssistant, origin, { taskId: context?.taskId }) : withAssistant;
     }

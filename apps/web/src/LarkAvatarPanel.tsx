@@ -367,6 +367,8 @@ function ConnectView({
   );
 }
 
+const isPendingDraft = (draft: LarkAvatarDraft) => !draft.automatic && (draft.state === 'pending' || draft.state === 'failed');
+
 function DraftBlock({
   draft,
   body,
@@ -390,8 +392,13 @@ function DraftBlock({
 }) {
   const L = useBi();
   const draftFlash = useAiFlash();
+  if (draft.automatic && draft.state !== 'sent') {
+    const status = draft.state === 'failed' ? L('投递失败', 'Delivery failed')
+      : draft.state === 'skipped' ? L('未发送', 'Not sent') : L('送达未确认', 'Delivery not confirmed');
+    return <div className="mb-4 rounded-lg border border-zinc-200 px-3 py-2 text-xs text-zinc-600">{status}{draft.lastError ? ` · ${draft.lastError}` : ''}</div>;
+  }
   if (draft.state === 'sent') {
-    const agentReply = Boolean(draft.itemId);
+    const agentReply = Boolean(draft.itemId || draft.automatic);
     return (
       <div className="mb-4 flex items-end justify-end gap-2 sm:mb-5 sm:gap-2.5">
         <div className="min-w-0 max-w-[85%] text-right sm:max-w-[78%]">
@@ -943,7 +950,9 @@ export function LarkAvatarPanel() {
   });
 
   const items = inbox.data ?? [];
-  const draftList = drafts.data ?? [];
+  const draftList = useMemo(() => (drafts.data ?? []).filter(draft =>
+    !(draft.automatic && draft.state === 'sent' && !draft.sentMessageId)
+  ), [drafts.data]);
   const itemById = useMemo(() => new Map(items.map(item => [item.id, item])), [items]);
   const conversations = useMemo(() => {
     const map = new Map<string, Conversation>();
@@ -987,7 +996,7 @@ export function LarkAvatarPanel() {
       const key = draft.threadKey || item?.threadKey || `chat:${draft.target}`;
       const conversation = ensure(key, {
         threadKey: draft.threadKey, chatId: item?.chatId || draft.target,
-        title: item?.chatName || item?.senderName || draft.target,
+        title: item?.chatName || item?.senderName || draft.target || L('原会话不可用', 'Original chat unavailable'),
         chatType: item?.chatType,
         avatarUrl: item?.chatAvatarUrl || (item?.chatType === 'p2p' ? item.senderAvatarUrl : undefined),
         avatarFallbackUrl: item?.chatType === 'p2p' ? item.senderAvatarUrl : undefined,
@@ -1012,7 +1021,7 @@ export function LarkAvatarPanel() {
     return !query || conversation.title.toLowerCase().includes(query) || conversation.latestText.toLowerCase().includes(query);
   });
   const selected = conversations.find(conversation => conversation.key === selectedKey);
-  const pendingDrafts = draftList.filter(draft => draft.state === 'pending' || draft.state === 'failed');
+  const pendingDrafts = draftList.filter(isPendingDraft);
   const sentDrafts = draftList.filter(draft => draft.state === 'sent');
   const isTriggerItem = (item: LarkAvatarInboxItem) => {
     if (typeof item.payload?.wakeCommandId === 'string' && item.payload.wakeCommandId.trim()) return true;
@@ -1580,7 +1589,7 @@ export function LarkAvatarPanel() {
           >
             <div className="shrink-0 p-3"><div className="relative"><Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-zinc-400 sm:left-2.5 sm:h-[13px] sm:w-[13px]"/><input value={search} onChange={event => setSearch(event.target.value)} placeholder={L("搜索会话", "Search chats")} className="h-11 w-full rounded-xl bg-zinc-100 pl-9 pr-3 text-[16px] text-zinc-800 outline-none placeholder:text-zinc-400 sm:h-8 sm:rounded-lg sm:pl-8 sm:text-[12px]"/></div></div>
             <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-2">
-              {filtered.map(conversation => <button key={conversation.key} type="button" data-testid={`chat-list-item-${conversation.chatId}`} onClick={() => { setSelectedKey(conversation.key); setMobileChatView('detail'); }} className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-3 text-left transition-colors sm:items-start sm:rounded-lg sm:py-2.5 ${conversation.key === selectedKey ? 'bg-zinc-100' : 'hover:bg-zinc-50'}`}><Avatar name={conversation.title} src={conversation.avatarUrl} fallbackSrc={conversation.avatarFallbackUrl} size={36}/><div className="min-w-0 flex-1"><div className="flex items-center justify-between gap-2"><span className="truncate text-[13px] font-medium text-zinc-800 sm:text-[12px]">{conversation.title}</span><span className="shrink-0 text-[10px] text-zinc-400 sm:text-[9px]">{timeLabel(conversation.latestAt)}</span></div><p className="mt-0.5 truncate text-[12px] text-zinc-500 sm:text-[11px]">{conversation.latestText || L("暂无消息", "No messages")}</p>{conversation.drafts.some(draft => draft.state === 'pending' || draft.state === 'failed') && <span className="mt-1 inline-flex items-center gap-1 text-[10px] text-amber-700"><Sparkles size={10}/>{L("有回复待补发", "Pending draft(s)")}</span>}</div><ChevronRight size={15} className="shrink-0 text-zinc-300 sm:hidden"/></button>)}
+              {filtered.map(conversation => <button key={conversation.key} type="button" data-testid={`chat-list-item-${conversation.chatId}`} onClick={() => { setSelectedKey(conversation.key); setMobileChatView('detail'); }} className={`flex w-full items-center gap-2.5 rounded-xl px-2.5 py-3 text-left transition-colors sm:items-start sm:rounded-lg sm:py-2.5 ${conversation.key === selectedKey ? 'bg-zinc-100' : 'hover:bg-zinc-50'}`}><Avatar name={conversation.title} src={conversation.avatarUrl} fallbackSrc={conversation.avatarFallbackUrl} size={36}/><div className="min-w-0 flex-1"><div className="flex items-center justify-between gap-2"><span className="truncate text-[13px] font-medium text-zinc-800 sm:text-[12px]">{conversation.title}</span><span className="shrink-0 text-[10px] text-zinc-400 sm:text-[9px]">{timeLabel(conversation.latestAt)}</span></div><p className="mt-0.5 truncate text-[12px] text-zinc-500 sm:text-[11px]">{conversation.latestText || L("暂无消息", "No messages")}</p>{conversation.drafts.some(isPendingDraft) && <span className="mt-1 inline-flex items-center gap-1 text-[10px] text-amber-700"><Sparkles size={10}/>{L("有回复待补发", "Pending draft(s)")}</span>}</div><ChevronRight size={15} className="shrink-0 text-zinc-300 sm:hidden"/></button>)}
               {!filtered.length && <p className="px-3 py-10 text-center text-[12px] text-zinc-400 sm:text-[11px]">{search ? L("没有匹配的会话", "No matching chats") : L("还没有会话", "No chats yet")}</p>}
             </div>
           </aside>
@@ -1634,7 +1643,7 @@ export function LarkAvatarPanel() {
                   })}
                 </> : <div className="grid h-full place-items-center text-center"><div><MessageCircle size={26} className="mx-auto text-zinc-300"/><p className="mt-2 text-[12px] text-zinc-400">{L("这个会话还没有消息", "No messages in this chat yet")}</p></div></div>}
               </div>
-              <div className="shrink-0 border-t border-zinc-100 p-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:p-3">
+              {selected.chatId && <div className="shrink-0 border-t border-zinc-100 p-2.5 pb-[max(0.625rem,env(safe-area-inset-bottom))] sm:p-3">
                 {composerUndo?.canUndo && (
                   <div className="mb-1.5 flex justify-end">
                     <AiUndoCapsule
@@ -1675,7 +1684,7 @@ export function LarkAvatarPanel() {
                   />
                   <button type="button" aria-label={L("发送消息", "Send message")} disabled={!composer.trim() || manualSend.isPending} onClick={() => manualSend.mutate({ conversation: selected, body: composer })} className="grid h-11 w-11 shrink-0 place-items-center rounded-full bg-zinc-900 text-white transition-opacity hover:bg-zinc-800 disabled:opacity-30 sm:h-8 sm:w-8"><Send size={15} className="sm:h-[13px] sm:w-[13px]"/></button>
                 </div>
-              </div>
+              </div>}
             </> : <div className="grid h-full place-items-center text-center"><div><MessageCircle size={28} className="mx-auto text-zinc-300"/><p className="mt-2 text-[12px] text-zinc-400">{L("选择左侧会话查看消息", "Select a chat on the left to view messages")}</p></div></div>}
           </section>
         </div>

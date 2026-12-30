@@ -1730,6 +1730,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         cardMappings: options.cardMappings,
         turnTracker,
         resolveService: appId => resolveService(undefined, appId),
+        deliverAvatarSupervision: options.larkAvatar?.deliverSupervisionReply?.bind(options.larkAvatar),
         log: app.log,
         getLineage: lineage,
         resolveRunningTasks,

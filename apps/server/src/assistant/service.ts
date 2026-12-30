@@ -41,6 +41,8 @@ import {
   type AssistantRoutingPolicy,
   type AssistantRoutingPolicyState,
   type ChannelReplyContext,
+  type LarkAvatarReplyContext,
+  type LarkAvatarTurnDelivery,
   type NodeRemoteSessionStatusPayload,
   type NodeRemoteTaskReportPayload,
   type RepositoryBundle,
@@ -121,7 +123,7 @@ import {
 } from './pending-interaction.js';
 import {
   taskDisplayTitle,
-  type AssistantSignal, type AssistantSignalKind, type AssistantStopReason, type AssistantTask, type BrandLogoPetConfig, type CompanionPet, type CompanionProfile, type DraftRecord,
+  type AssistantReplyContext, type AssistantSignal, type AssistantSignalKind, type AssistantStopReason, type AssistantTask, type BrandLogoPetConfig, type CompanionPet, type CompanionProfile, type DraftRecord,
   type NotifyInput, type TaskCheck, type TaskReviewRecord, type WatchRecord
 } from './types.js';
 import {
@@ -201,8 +203,15 @@ interface SessionPromptState {
   needsFullSnapshot?: boolean;
 }
 
-function replyContextKey(ctx?: ChannelReplyContext): string {
+function replyContextKey(ctx?: AssistantReplyContext, kind?: AssistantSignalKind): string {
   if (!ctx) return '';
+  if (ctx.channel === 'lark-avatar') {
+    const source = ctx.source;
+    return JSON.stringify([ctx.channel, kind === 'review' ? 'review' : 'local', source && [
+      source.accountRef, source.chatId, source.chatType, source.messageId, source.threadKey, source.replyTarget.rootId,
+      source.replyTarget.quote, source.replyTarget.threadChat, source.forwardMode, source.wakeCommandId
+    ]]);
+  }
   return `${ctx.channel}:${ctx.appId}:${ctx.chatId}:${ctx.threadId ?? ''}:${ctx.triggerMessageId ?? ''}:${ctx.replyInThread ? '1' : '0'}:${ctx.explicitReplyInThread ? '1' : '0'}`;
 }
 const SIGNAL_THROTTLE_MS: Record<AssistantSignalKind, number> = {
@@ -388,8 +397,7 @@ export interface StartTaskInput {
   nodeId?: string;
   /** 可选：调用方编排会话 ID（CLI `from` 或内部直调传入；缺省按主会话兜底）。 */
   ownerSessionId?: string;
-  /** 可选：外部渠道异步回复上下文（缺省自动通过 `resolveActiveReplyContext` 捕获）。 */
-  replyContext?: ChannelReplyContext;
+  replyContext?: AssistantReplyContext;
   /** 可选：建会话幂等键（重试复用同一远端会话，避免超时重试堆积空会话）。 */
   idempotencyKey?: string;
 }
@@ -2286,7 +2294,7 @@ export class AssistantService {
     detail: string,
     taskId?: string,
     sessionId?: string,
-    options?: { ownerSessionId?: string; replyContext?: ChannelReplyContext }
+    options?: { ownerSessionId?: string; replyContext?: AssistantReplyContext }
   ) {
     const task = taskId ? this.store.getTask(taskId) : undefined;
     const ownerSessionId = options?.ownerSessionId?.trim()
@@ -2359,9 +2367,9 @@ export class AssistantService {
 
       // 同一编排会话（如按 Issue #104 多群共享主会话）可能并行持有不同飞书群/触发消息的 replyContext：
       // 按 replyContextKey 分组，确保每批督办轮次都能精准回推至对应的飞书群与原消息线程。
-      const subBuckets = new Map<string, { replyContext?: ChannelReplyContext; signals: AssistantSignal[] }>();
+      const subBuckets = new Map<string, { replyContext?: AssistantReplyContext; signals: AssistantSignal[] }>();
       for (const sig of ownerSignals) {
-        const key = replyContextKey(sig.replyContext);
+        const key = replyContextKey(sig.replyContext, sig.kind);
         const existing = subBuckets.get(key);
         if (existing) {
           existing.signals.push(sig);
@@ -2373,9 +2381,14 @@ export class AssistantService {
       for (const [ctxKey, group] of subBuckets) {
         const signals = group.signals;
         const taskIds = signals.map(s => s.taskId).filter((id): id is string => Boolean(id));
+        const avatarDelivery: LarkAvatarTurnDelivery | undefined = group.replyContext?.channel === 'lark-avatar'
+          ? { kind: signals.every(signal => signal.kind === 'review') ? 'review' : 'local', context: group.replyContext }
+          : undefined;
         try {
           const tasks = await this.runtime.getTasks(ownerSessionId);
-          const queued = tasks.find(task => task.status === 'queued' && task.origin === 'injected');
+          // Avatar batches already share one exact source within this flush. Never merge them into a
+          // different queued turn or let a bot batch replace an avatar turn's visible payload.
+          const queued = avatarDelivery ? undefined : tasks.find(task => task.status === 'queued' && task.origin === 'injected' && !task.avatarDelivery);
           const cachedBatch = this.queuedInjectedBatch.get(ownerSessionId);
           if (queued && (!cachedBatch || cachedBatch.taskId !== queued.id || cachedBatch.replyContextKey === ctxKey)) {
             const mergedSignals = dedupeSignalsByFingerprint(cachedBatch && cachedBatch.sessionId === ownerSessionId && cachedBatch.taskId === queued.id
@@ -2393,7 +2406,7 @@ export class AssistantService {
               this.onSupervisionDispatched?.({
                 ownerSessionId,
                 runtimeTaskId: queued.id,
-                ...(group.replyContext ? { replyContext: group.replyContext } : {}),
+                ...(group.replyContext?.channel === 'lark' ? { replyContext: group.replyContext } : {}),
                 taskIds: [...new Set(mergedSignals.map(s => s.taskId).filter((id): id is string => Boolean(id)))]
               });
               continue;
@@ -2410,26 +2423,29 @@ export class AssistantService {
             ownerSessionId,
             visible,
             'queue',
-            full,
+            avatarDelivery
+              ? `${full}\n\n这是飞书替身的督办轮。将面向用户的结果写在本轮最终回复，由系统按原会话的配置回传。不要通过 group send 或 notify 转发本轮内容。`
+              : full,
             undefined,
             'injected',
-            `assistant-signal:${randomUUID()}`
+            `assistant-signal:${randomUUID()}`,
+            ...(avatarDelivery ? [{ avatarDelivery }] as const : [])
           );
-          if (dispatched?.status === 'queued') {
+          if (!avatarDelivery && dispatched?.status === 'queued') {
             this.queuedInjectedBatch.set(ownerSessionId, {
               sessionId: ownerSessionId,
               taskId: dispatched.id,
               replyContextKey: ctxKey,
               signals: [...signals]
             });
-          } else {
+          } else if (!avatarDelivery) {
             this.queuedInjectedBatch.delete(ownerSessionId);
           }
-          if (dispatched?.id) {
+          if (!avatarDelivery && dispatched?.id) {
             this.onSupervisionDispatched?.({
               ownerSessionId,
               runtimeTaskId: dispatched.id,
-              ...(group.replyContext ? { replyContext: group.replyContext } : {}),
+              ...(group.replyContext?.channel === 'lark' ? { replyContext: group.replyContext } : {}),
               taskIds
             });
           }
@@ -3361,7 +3377,7 @@ export class AssistantService {
       notes?: string;
       doneWhen: string[];
       expectMinutes?: number;
-      replyContext?: ChannelReplyContext;
+      replyContext?: AssistantReplyContext;
     };
     explicitCwd?: string;
     inheritCwd?: boolean;
@@ -3539,7 +3555,7 @@ export class AssistantService {
       notes?: string;
       doneWhen: string[];
       expectMinutes?: number;
-      replyContext?: ChannelReplyContext;
+      replyContext?: AssistantReplyContext;
     };
     signal?: AbortSignal;
     idempotencyKey?: string;
@@ -3825,6 +3841,16 @@ export class AssistantService {
         this.inFlightRemoteDispatches.delete(remoteSession.id);
       }
     }
+  }
+
+  captureAvatarReplyContext(sessionId: string): LarkAvatarReplyContext | undefined {
+    const delivery = this.runtime.getActiveAvatarDelivery?.(sessionId);
+    if (!delivery) return undefined;
+    if (delivery.kind === 'invalid') return { channel: 'lark-avatar', source: null };
+    const { context } = delivery;
+    return delivery.kind === 'local' && context.source
+      ? { ...context, source: { ...context.source, forwardMode: 'none' } }
+      : context;
   }
 
   async startTask(input: StartTaskInput, options: { signal?: AbortSignal } = {}): Promise<AssistantTask> {
@@ -5295,8 +5321,12 @@ export class AssistantService {
     if (!text) throw new Error('通知内容不能为空');
     const ask = input.ask === true;
     const urgent = input.urgent === true;
-    const sessionId = input.sessionId?.trim() || this.mainSessionIdValue;
-    const sent = await this.sendNotification(text, ask, urgent, sessionId);
+    const callerId = input.sessionId?.trim();
+    const delivery = callerId ? this.runtime.getActiveAvatarDelivery?.(callerId) : undefined;
+    if (delivery && delivery.kind !== 'request') {
+      throw new RuntimeError('NOTIFY_AVATAR_SUPERVISION', '飞书替身督办由原会话专属渠道回传，不能另发通知。', 403);
+    }
+    const sent = await this.sendNotification(text, ask, urgent, callerId || this.mainSessionIdValue);
     const id = this.store.addNotification(text, ask, urgent, sent ? 'sent' : 'failed');
     return { id, sent };
   }

@@ -310,7 +310,8 @@ export async function runTaskStart(taskId: string | undefined, options: TaskStar
     ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
     ...(nodeId ? { nodeId } : {}),
     plan: isPlan,
-    ...fromFields(options.from)
+    ...fromFields(options.from),
+    ...(process.env.agentdock_watch_id?.trim() ? { fromWatch: true } : {})
   }, isPlan ? undefined : { timeoutMs: timeouts.cliTaskStartTimeoutMs });
   return print(result, options.json);
 }
