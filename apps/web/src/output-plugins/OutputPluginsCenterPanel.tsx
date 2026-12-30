@@ -67,6 +67,8 @@ function PluginCatalogCard({
   const locale = useLocale();
   const localized = localizeOutputPluginDisplay(plugin, locale);
   const isMarkdownBlocks = plugin.syntaxKind === 'markdown-blocks';
+  const isCardSlot = plugin.syntaxKind === 'card-slot';
+  const hasCardSlots = Boolean(plugin.cardSlots?.length);
   const larkSupported = isOutputPluginSupportedOnChannel(plugin, 'lark');
   const [expanded, setExpanded] = useState(false);
 
@@ -93,6 +95,22 @@ function PluginCatalogCard({
                   {L("本地扩展", "Local")}
                 </span>
               )}
+              {plugin.viewerData && (
+                <span
+                  data-testid={`plugin-viewer-data-badge-${plugin.id}`}
+                  className="inline-flex shrink-0 items-center rounded-full border border-sky-200 bg-sky-50 px-2 py-px text-[10.5px] font-medium text-sky-700 dark:border-sky-800/60 dark:bg-sky-950/40 dark:text-sky-300"
+                >
+                  {L("动态身份数据", "Viewer data")}
+                </span>
+              )}
+              {hasCardSlots && (
+                <span
+                  data-testid={`plugin-card-slot-badge-${plugin.id}`}
+                  className="inline-flex shrink-0 items-center rounded-full border border-violet-200 bg-violet-50 px-2 py-px text-[10.5px] font-medium text-violet-700 dark:border-violet-800/60 dark:bg-violet-950/40 dark:text-violet-300"
+                >
+                  {L("卡片插槽", "Card slot")}
+                </span>
+              )}
               {!larkSupported && (
                 <span
                   data-testid={`plugin-channel-badge-${plugin.id}`}
@@ -112,7 +130,13 @@ function PluginCatalogCard({
               className="mt-1.5 inline-flex items-center gap-1 text-[11.5px] text-zinc-400 hover:text-zinc-700"
             >
               <ChevronRight size={12} className={`shrink-0 transition-transform duration-150 ${expanded ? 'rotate-90' : ''}`}/>
-              <span>{isMarkdownBlocks ? L("语法与提示词", "Syntax & prompt") : L("协议与提示词", "Protocol & prompt")}</span>
+              <span>
+                {isCardSlot
+                  ? L("插槽挂载详情", "Slot details")
+                  : isMarkdownBlocks
+                    ? L("语法与提示词", "Syntax & prompt")
+                    : L("协议与提示词", "Protocol & prompt")}
+              </span>
             </button>
           </div>
         </div>
@@ -128,11 +152,13 @@ function PluginCatalogCard({
       <Disclosure open={expanded} unmountOnClose>
         <div className="mt-3 space-y-2.5 border-t border-zinc-100 pt-3 pl-6">
           <div className="flex flex-wrap items-center gap-2 text-[11px] text-zinc-500">
-            <code className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-zinc-700">
-              {isMarkdownBlocks
-                ? (plugin.id === BUILTIN_GEN_UI_PLUGIN_ID ? '```openui / ```a2ui' : '```metrics / ```steps')
-                : `<${plugin.tagName}>`}
-            </code>
+            {!isCardSlot && (
+              <code className="rounded bg-zinc-100 px-1.5 py-0.5 font-mono text-zinc-700">
+                {isMarkdownBlocks
+                  ? (plugin.id === BUILTIN_GEN_UI_PLUGIN_ID ? '```openui / ```a2ui' : '```metrics / ```steps')
+                  : `<${plugin.tagName}>`}
+              </code>
+            )}
             <span>v{plugin.version}</span>
             <span className="text-zinc-400">·</span>
             <span>
@@ -144,6 +170,31 @@ function PluginCatalogCard({
               <span className="truncate font-mono text-[10.5px] text-zinc-400">{plugin.sourcePath}</span>
             )}
           </div>
+          {plugin.viewerData && (
+            <div className="text-[11.5px] text-zinc-500">
+              {L("服务端数据：", "Server data: ")}
+              {plugin.viewerData.sources
+                .map(source => source === 'chat_member_stats'
+                  ? L("群成员活跃统计", "Member activity stats")
+                  : L("当前提问者", "Current requester"))
+                .join(' · ')}
+              {plugin.viewerData.callbackOperatorPolicy === 'requester_only' && (
+                <span> · {L("仅原提问者可操作", "Requester-only actions")}</span>
+              )}
+            </div>
+          )}
+          {hasCardSlots && (
+            <div className="text-[11.5px] text-zinc-500">
+              {L("挂载位置：", "Mounted slots: ")}
+              {[...new Set((plugin.cardSlots ?? []).map(item => item.slot))]
+                .map(slot => slot === 'header-extra'
+                  ? L("顶栏标签", "Header badge")
+                  : slot === 'metrics'
+                    ? L("指标条", "Metrics strip")
+                    : L("底部注脚", "Footer note"))
+                .join(' · ')}
+            </div>
+          )}
           {plugin.protocolExample && (
             <div>
               <div className="flex items-center justify-between gap-2">
@@ -160,15 +211,17 @@ function PluginCatalogCard({
               </pre>
             </div>
           )}
-          <div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-medium text-zinc-500">{L("按需注入提示词", "On-demand Prompt")}</span>
-              <CopyMiniButton text={plugin.promptInstruction} label={L("复制提示词", "Copy Prompt")}/>
+          {plugin.promptInstruction && (
+            <div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] font-medium text-zinc-500">{L("按需注入提示词", "On-demand Prompt")}</span>
+                <CopyMiniButton text={plugin.promptInstruction} label={L("复制提示词", "Copy Prompt")}/>
+              </div>
+              <pre className="m-0 mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-200/80 bg-[rgb(var(--bg))] p-2.5 font-mono text-[11px] leading-5 text-zinc-600 [overflow-wrap:anywhere]">
+                {plugin.promptInstruction}
+              </pre>
             </div>
-            <pre className="m-0 mt-1 max-h-40 overflow-auto whitespace-pre-wrap rounded-lg border border-zinc-200/80 bg-[rgb(var(--bg))] p-2.5 font-mono text-[11px] leading-5 text-zinc-600 [overflow-wrap:anywhere]">
-              {plugin.promptInstruction}
-            </pre>
-          </div>
+          )}
         </div>
       </Disclosure>
     </div>

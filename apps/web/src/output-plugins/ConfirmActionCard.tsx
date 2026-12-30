@@ -14,8 +14,10 @@ import type {
   ConfirmActionDecision,
   ConfirmActionInteractionPayload,
   ConfirmActionRisk,
-  ConfirmActionSpec
+  ConfirmActionSpec,
+  ResolvedCardSlotsBundle
 } from '@agent-dock/agent-dock-shared';
+import { CardSlotStrip } from './CardSlotsView';
 import { Disclosure } from '../Disclosure';
 import { Spinner } from '../Loaders';
 import { useActiveShellMode } from '../mobile/shell-mode';
@@ -98,6 +100,7 @@ export const ConfirmActionStreamingPlaceholder = memo(function ConfirmActionStre
 export const ConfirmActionCard = memo(function ConfirmActionCard({
   spec,
   answered,
+  cardSlots,
   disabled = false,
   disabledReason,
   submitting = false,
@@ -106,6 +109,7 @@ export const ConfirmActionCard = memo(function ConfirmActionCard({
 }: {
   spec: ConfirmActionSpec;
   answered?: ConfirmActionInteractionPayload;
+  cardSlots?: ResolvedCardSlotsBundle;
   disabled?: boolean;
   disabledReason?: string;
   submitting?: boolean;
@@ -194,6 +198,8 @@ export const ConfirmActionCard = memo(function ConfirmActionCard({
             dataAttr="confirm"
           />
         </div>
+        <CardSlotStrip bundle={cardSlots} slot="header-extra" className="border-b border-zinc-200/60 bg-zinc-50/40 px-3.5 py-1.5"/>
+        <CardSlotStrip bundle={cardSlots} slot="metrics" className="border-b border-zinc-200/60 bg-zinc-50/35 px-3.5 py-1.5"/>
 
         <div className="space-y-2 px-3.5 py-2.5 text-[12.5px] leading-5">
           <div className="flex flex-wrap items-center gap-1.5">
@@ -220,6 +226,7 @@ export const ConfirmActionCard = memo(function ConfirmActionCard({
             </div>
           )}
         </div>
+        <CardSlotStrip bundle={cardSlots} slot="footer" className="border-t border-zinc-200/60 bg-zinc-50/40 px-3.5 py-2"/>
       </section>
     );
   }
@@ -258,6 +265,7 @@ export const ConfirmActionCard = memo(function ConfirmActionCard({
               {meta.label}
             </span>
           </div>
+          <CardSlotStrip bundle={cardSlots} slot="header-extra" className="mt-1.5"/>
           {spec.summary && (
             <p className="mb-0 mt-1 text-[12.5px] leading-5 text-zinc-600 [overflow-wrap:anywhere]">
               {spec.summary}
@@ -265,6 +273,7 @@ export const ConfirmActionCard = memo(function ConfirmActionCard({
           )}
         </div>
       </header>
+      <CardSlotStrip bundle={cardSlots} slot="metrics" className="border-b border-zinc-200/70 bg-zinc-50/40 px-4 py-2"/>
 
       <div className="space-y-3 px-4 py-3.5">
         {spec.details.length > 0 && (
@@ -398,6 +407,7 @@ export const ConfirmActionCard = memo(function ConfirmActionCard({
           </span>
         )}
       </footer>
+      <CardSlotStrip bundle={cardSlots} slot="footer" className="border-t border-zinc-200/70 bg-zinc-50/40 px-4 py-2"/>
     </section>
   );
 });

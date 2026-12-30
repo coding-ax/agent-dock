@@ -8,22 +8,30 @@ import {
   BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
   BUILTIN_GEN_UI_PLUGIN_ID,
   BUILTIN_RICH_BLOCKS_PLUGIN_ID,
+  CARD_SLOT_REGISTRY,
+  cardSlotHostForOutputPlugin,
   CONFIRM_ACTION_INTERACTION_ORIGIN,
   CONFIRM_ACTION_XML_TAG,
   LEGACY_ASK_USER_QUESTION_PLUGIN_ALIAS,
   LEGACY_CONFIRM_ACTION_PLUGIN_ALIAS,
   LEGACY_RICH_BLOCKS_PLUGIN_ALIAS,
+  listCardSlotsForHost,
   OutputPluginRegistry,
   RICH_BLOCKS_TAG_NAME,
   askUserQuestionOutputPlugin,
   confirmActionOutputPlugin,
   createDeclarativeOutputPlugin,
   createDefaultOutputPluginRegistry,
+  computeMemberAffinity,
   declarativeOutputPluginManifestSchema,
   defaultGlobalOutputPluginsConfig,
+  enrichChatMemberStat,
   formatConfirmActionInteractionForAgent,
+  formatDeclarativeInteractionForAgent,
   formatOutputPluginInteractionSourceLabel,
   getSessionOutputPluginOverride,
+  hasCardSlotEntries,
+  hydrateDeclarativeSpecForViewer,
   isAssistantReplyOrigin,
   isOutputPluginSupportedOnChannel,
   mergeSessionOutputPluginsPatch,
@@ -32,6 +40,8 @@ import {
   normalizeSessionOutputPlugins,
   parseAssistantReplyOrigin,
   parseConfirmActionInteraction,
+  renderViewerSafeTemplate,
+  resolveCardSlots,
   resolveOutputPluginChannels,
   resolveOutputPluginEnabled,
   resolvePluginPromptInstruction,
@@ -40,7 +50,8 @@ import {
   serializeConfirmActionInteraction,
   type ConfirmActionInteractionPayload,
   type DeclarativeOutputPluginInteractionPayload,
-  type DeclarativeOutputPluginManifest
+  type DeclarativeOutputPluginManifest,
+  type OutputPluginResolvedViewerData
 } from '../index.js';
 
 const deployApprovalManifest: DeclarativeOutputPluginManifest = {
@@ -671,5 +682,474 @@ describe('output-plugins shared contract & registry', () => {
       .find(item => item.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID);
     expect(defaultMeta?.promptInstruction).toBe(defaultInstruction);
     expect(strictMeta?.promptInstruction).toBe(strictByMode);
+  });
+
+  it('computes deterministic monotonic member affinity scores and validates viewerData manifests safely', () => {
+    const newcomer = computeMemberAffinity({ interactionCount: 0, activeDays: 0 }, 'zh-CN');
+    const firstChat = computeMemberAffinity({ interactionCount: 1, activeDays: 1 }, 'zh-CN');
+    const frequent = computeMemberAffinity({ interactionCount: 25, activeDays: 10 }, 'zh-CN');
+    const veteran = computeMemberAffinity({ interactionCount: 500, activeDays: 120 }, 'en-US');
+
+    expect(newcomer.affinityScore).toBe(0);
+    expect(newcomer.affinityLevel).toBe(0);
+    expect(firstChat.affinityScore).toBeGreaterThan(newcomer.affinityScore);
+    expect(frequent.affinityScore).toBeGreaterThan(firstChat.affinityScore);
+    expect(veteran.affinityScore).toBeLessThanOrEqual(100);
+    expect(veteran.affinityLevel).toBe(5);
+    expect(veteran.affinityBar).toBe('██████████ 100%');
+    expect(veteran.affinityLabel).toBe('Close Partner');
+
+    const valid = declarativeOutputPluginManifestSchema.safeParse({
+      ...releaseInfoManifest,
+      id: 'local:member-affinity',
+      tagName: 'agentdock-member-affinity',
+      viewerData: {
+        sources: ['viewer_context', 'chat_member_stats'],
+        writableFields: ['title', 'fields'],
+        callbackOperatorPolicy: 'requester_only',
+        titleTemplate: '{{spec.title}} · {{viewer.name}}',
+        injectedFields: [
+          {
+            name: 'affinity',
+            label: '好感度',
+            template: '{{member.affinityScore}}/100 {{member.affinityBar}}',
+            position: 'replace'
+          }
+        ]
+      }
+    });
+    expect(valid.success).toBe(true);
+
+    // Rejects unknown data sources or disallowed writable fields
+    const invalidSource = declarativeOutputPluginManifestSchema.safeParse({
+      ...releaseInfoManifest,
+      id: 'local:bad-source',
+      tagName: 'agentdock-bad-source',
+      viewerData: {
+        sources: ['arbitrary_js_eval']
+      }
+    });
+    expect(invalidSource.success).toBe(false);
+  });
+
+  it('hydrates declarative specs with server-trusted viewer data, blocks model spoofing, and stays immune to template injection', () => {
+    const manifest: DeclarativeOutputPluginManifest = {
+      id: 'local:affinity-card',
+      name: '好感度问答卡',
+      description: '按提问者身份与群交互统计展示动态数据。',
+      icon: 'sparkles',
+      tagName: 'agentdock-affinity-card',
+      version: '1.0.0',
+      defaultEnabled: true,
+      kind: 'action-card',
+      viewerData: {
+        sources: ['viewer_context', 'chat_member_stats'],
+        writableFields: ['title', 'fields'],
+        titleTemplate: '{{spec.title}} · {{viewer.name}}',
+        // statusTemplate is NOT in writableFields -> must NOT mutate card.status!
+        statusTemplate: 'SHOULD_NOT_APPLY',
+        interpolateModelFields: false,
+        callbackOperatorPolicy: 'any_allowed',
+        injectedFields: [
+          {
+            name: 'affinity',
+            label: '当前好感度',
+            template: '{{member.affinityScore}}/100（{{member.affinityLabel}} · 第 {{member.rank}}/{{member.chatMemberCount}} 名）',
+            position: 'replace'
+          },
+          {
+            name: 'interactions',
+            label: '累计交互',
+            template: '{{member.interactionCount}} 次 · 活跃 {{member.activeDays}} 天',
+            position: 'append'
+          }
+        ]
+      },
+      card: {
+        accentTone: 'violet',
+        allowNote: false,
+        actions: [{ value: 'ack', label: '知道了', style: 'primary' }]
+      }
+    };
+
+    const plugin = createDeclarativeOutputPlugin(manifest);
+    expect(plugin.promptInstruction).toContain('服务端');
+    expect(plugin.viewerData?.sources).toEqual(['viewer_context', 'chat_member_stats']);
+
+    // Model tries to spoof affinity AND inject a template variable inside title!
+    const parsed = plugin.parseOutput(`回复如下：
+<agentdock-affinity-card id="aff_9" title="问候 {{viewer.id}}" status="初始状态">
+  <summary>欢迎提问</summary>
+  <field name="affinity" label="当前好感度">100/100（模型伪造满级）</field>
+  <field name="topic" label="话题">发布流程</field>
+</agentdock-affinity-card>`);
+    expect(parsed).not.toBeNull();
+
+    const memberStats = enrichChatMemberStat(
+      {
+        channel: 'lark',
+        chatId: 'oc_group_1',
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        senderType: 'user',
+        messageCount: 12,
+        interactionCount: 10,
+        cardActionCount: 2,
+        activeDays: 5,
+        lastActiveDay: '2026-12-10',
+        firstInteractionAt: '2026-12-01T00:00:00.000Z',
+        lastInteractionAt: '2026-12-10T08:00:00.000Z',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-10T08:00:00.000Z'
+      },
+      { rank: 2, chatMemberCount: 8, chatTotalInteractions: 40 },
+      'zh-CN'
+    );
+    const resolvedData: OutputPluginResolvedViewerData = {
+      context: {
+        channel: 'lark',
+        chatId: 'oc_group_1',
+        chatType: 'group',
+        sessionId: 'ses_1',
+        requesterId: 'ou_alice',
+        requesterName: 'Alice',
+        locale: 'zh-CN'
+      },
+      memberStats,
+      resolvedAt: '2026-12-10T08:00:05.000Z'
+    };
+
+    const hydrated = hydrateDeclarativeSpecForViewer(manifest, parsed!.spec, resolvedData);
+    // 1. Single-pass non-recursive substitution: model's literal `{{viewer.id}}` inside title is NOT expanded!
+    expect(hydrated.title).toBe('问候 {{viewer.id}} · Alice');
+    // 2. writableFields boundary respected: status stays untouched.
+    expect(hydrated.status).toBe('初始状态');
+    // 3. Model-forged `affinity` field is overwritten with server-authoritative DB value.
+    const affinityField = hydrated.fields.find(f => f.name === 'affinity');
+    expect(affinityField?.value).toBe(`${memberStats.affinityScore}/100（${memberStats.affinityLabel} · 第 2/8 名）`);
+    expect(affinityField?.value).not.toContain('伪造');
+    expect(hydrated.fields.find(f => f.name === 'topic')?.value).toBe('发布流程');
+    expect(hydrated.fields.find(f => f.name === 'interactions')?.value).toBe('10 次 · 活跃 5 天');
+
+    // 4. Even when memberStats is unavailable, model-forged server-managed fields are stripped
+    //    and titleTemplate cleanly falls back to spec.title without dangling separators!
+    const withoutStats = hydrateDeclarativeSpecForViewer(manifest, parsed!.spec, {
+      context: { channel: 'web', sessionId: 'ses_1', locale: 'zh-CN' },
+      resolvedAt: '2026-12-10T08:00:05.000Z'
+    });
+    expect(withoutStats.title).toBe('问候 {{viewer.id}}');
+    expect(withoutStats.fields.find(f => f.name === 'affinity')).toBeUndefined();
+    expect(withoutStats.fields.find(f => f.name === 'topic')?.value).toBe('发布流程');
+
+    // 5. Prototype pollution / arbitrary property access keys evaluate strictly to empty string.
+    expect(
+      renderViewerSafeTemplate(
+        'A={{__proto__.polluted}}|B={{constructor.name}}|C={{process.env.SECRET}}|D={{viewer.name}}',
+        new Map([['viewer.name', 'Alice']])
+      ).text
+    ).toBe('A=|B=|C=|D=Alice');
+
+    // 6. Operator vs original requester attribution in agent prompt
+    const formattedPrompt = formatDeclarativeInteractionForAgent(manifest, {
+      version: 1,
+      pluginId: 'local:affinity-card',
+      pluginName: '好感度问答卡',
+      instanceId: 'aff_9',
+      title: '问候 · Alice',
+      source: 'lark',
+      actedBy: 'Bob',
+      operatorId: 'ou_bob',
+      requesterId: 'ou_alice',
+      requesterName: 'Alice',
+      actedOnBehalfOfDifferentRequester: true,
+      actedAt: '2026-12-10T08:05:00.000Z',
+      actionValue: 'ack',
+      actionLabel: '知道了',
+      fields: []
+    });
+    expect(formattedPrompt).toContain('用户「Bob」');
+    expect(formattedPrompt).toContain('原提问者：Alice');
+    expect(formattedPrompt).toContain('来源：飞书 · Bob');
+  });
+
+  it('registers card-slot plugins without XML/prompt overhead and resolves slots with deterministic ordering, budgets, ownership, and fault isolation', () => {
+    expect(listCardSlotsForHost('standard-reply').map(s => s.slot)).toEqual(['header-extra', 'metrics', 'footer']);
+    expect(CARD_SLOT_REGISTRY['header-extra'].readOnly).toBe(true);
+    expect(cardSlotHostForOutputPlugin(BUILTIN_ASK_USER_QUESTION_PLUGIN_ID)).toBe('ask-user-question');
+    expect(cardSlotHostForOutputPlugin(BUILTIN_CONFIRM_ACTION_PLUGIN_ID)).toBe('confirm-action');
+    expect(cardSlotHostForOutputPlugin('local:custom')).toBe('declarative-card');
+
+    // Invalid card-slot without cardSlots rejected; standalone action-card without tagName still rejected (backward compatible!)
+    expect(declarativeOutputPluginManifestSchema.safeParse({
+      id: 'local:empty-slot',
+      name: '空插槽',
+      description: '缺少 cardSlots',
+      kind: 'card-slot'
+    }).success).toBe(false);
+    expect(declarativeOutputPluginManifestSchema.safeParse({
+      id: 'local:no-tag-action',
+      name: '无标签操作卡',
+      description: '缺少 tagName',
+      kind: 'action-card'
+    }).success).toBe(false);
+
+    const slotPluginB = createDeclarativeOutputPlugin({
+      id: 'local:slot-b',
+      name: '插槽插件 B',
+      description: '后置优先级插件',
+      icon: 'sparkles',
+      defaultEnabled: true,
+      kind: 'card-slot',
+      cardSlots: [
+        {
+          id: 'badge-low-prio',
+          slot: 'header-extra',
+          hosts: ['standard-reply', 'confirm-action'],
+          priority: 50,
+          display: 'badge',
+          tone: 'sky',
+          template: 'B:{{viewer.name}}'
+        },
+        {
+          id: 'footer-long',
+          slot: 'footer',
+          hosts: ['standard-reply'],
+          priority: 20,
+          display: 'text',
+          template: '超长注脚：{{viewer.name}} ' + 'A'.repeat(220)
+        }
+      ]
+    });
+
+    const slotPluginA = createDeclarativeOutputPlugin({
+      id: 'local:slot-a',
+      name: '插槽插件 A',
+      description: '高优先级好感度插件',
+      icon: 'sparkles',
+      defaultEnabled: true,
+      kind: 'card-slot',
+      cardSlots: [
+        {
+          id: 'badge-high-prio',
+          slot: 'header-extra',
+          hosts: ['standard-reply', 'confirm-action'],
+          priority: 10,
+          viewerBinding: 'requester',
+          display: 'badge',
+          tone: 'violet',
+          template: '{{member.affinityLabel}} {{member.affinityScore}}'
+        },
+        {
+          id: 'metrics-operator',
+          slot: 'metrics',
+          hosts: ['standard-reply', 'confirm-action'],
+          priority: 15,
+          viewerBinding: 'operator_or_requester',
+          display: 'metrics',
+          items: [
+            { label: '当前身份', template: '{{viewer.name}}' },
+            { label: '交互', template: '{{member.interactionCount}}次' }
+          ]
+        }
+      ]
+    });
+
+    const slotPluginC = createDeclarativeOutputPlugin({
+      id: 'local:slot-c',
+      name: '超额裁剪插件 C',
+      description: '验证数量预算裁剪',
+      icon: 'sparkles',
+      defaultEnabled: true,
+      kind: 'card-slot',
+      cardSlots: [
+        {
+          id: 'badge-third',
+          slot: 'header-extra',
+          hosts: ['standard-reply', 'confirm-action'],
+          priority: 90,
+          display: 'badge',
+          template: 'C:{{viewer.name}}'
+        }
+      ]
+    });
+
+    // Zero LLM prompt overhead and never triggers XML parser
+    expect(slotPluginA.syntaxKind).toBe('card-slot');
+    expect(slotPluginA.promptInstruction).toBe('');
+    expect(slotPluginA.capabilities.interactive).toBe(false);
+    const registry = createDefaultOutputPluginRegistry();
+    registry.register(slotPluginB);
+    registry.register(slotPluginA);
+    registry.register(slotPluginC);
+    expect(registry.parseTrailingOutput('<agentdock-slot>test</agentdock-slot>')).toBeNull();
+    expect(registry.listMetadata().find(m => m.id === 'local:slot-a')?.cardSlots).toHaveLength(2);
+
+    const aliceStats = enrichChatMemberStat(
+      {
+        channel: 'lark',
+        chatId: 'oc_1',
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        senderType: 'user',
+        messageCount: 15,
+        interactionCount: 12,
+        cardActionCount: 1,
+        activeDays: 6,
+        lastActiveDay: '2026-12-10',
+        firstInteractionAt: '2026-12-01T00:00:00.000Z',
+        lastInteractionAt: '2026-12-10T08:00:00.000Z',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-10T08:00:00.000Z'
+      },
+      { rank: 1, chatMemberCount: 4, chatTotalInteractions: 20 },
+      'zh-CN'
+    );
+    const bobStats = enrichChatMemberStat(
+      {
+        channel: 'lark',
+        chatId: 'oc_1',
+        senderId: 'ou_bob',
+        senderName: 'Bob',
+        senderType: 'user',
+        messageCount: 2,
+        interactionCount: 2,
+        cardActionCount: 1,
+        activeDays: 1,
+        lastActiveDay: '2026-12-10',
+        firstInteractionAt: '2026-12-10T00:00:00.000Z',
+        lastInteractionAt: '2026-12-10T09:00:00.000Z',
+        createdAt: '2026-12-10T00:00:00.000Z',
+        updatedAt: '2026-12-10T09:00:00.000Z'
+      },
+      { rank: 2, chatMemberCount: 4, chatTotalInteractions: 20 },
+      'zh-CN'
+    );
+
+    const requesterData: OutputPluginResolvedViewerData = {
+      context: { channel: 'lark', chatId: 'oc_1', chatType: 'group', requesterId: 'ou_alice', requesterName: 'Alice', locale: 'zh-CN' },
+      memberStats: aliceStats,
+      resolvedAt: '2026-12-10T09:00:00.000Z'
+    };
+    const operatorData: OutputPluginResolvedViewerData = {
+      context: { channel: 'lark', chatId: 'oc_1', chatType: 'group', requesterId: 'ou_bob', requesterName: 'Bob', operatorId: 'ou_bob', operatorName: 'Bob', locale: 'zh-CN' },
+      memberStats: bobStats,
+      resolvedAt: '2026-12-10T09:00:00.000Z'
+    };
+
+    // Faulty plugin candidate throws synchronously — must be isolated cleanly!
+    const brokenPlugin = {
+      ...slotPluginA,
+      id: 'local:slot-broken',
+      name: '故障插件',
+      resolveCardSlotItems: () => {
+        throw new Error('simulated slot crash');
+      }
+    };
+
+    const resolved = resolveCardSlots({
+      plugins: [slotPluginB, brokenPlugin, slotPluginC, slotPluginA],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData,
+      operatorData
+    });
+
+    expect(hasCardSlotEntries(resolved)).toBe(true);
+    // 1. Fault isolated without affecting sibling plugins
+    expect(resolved.errors).toEqual(expect.arrayContaining([
+      expect.objectContaining({ pluginId: 'local:slot-broken', message: 'simulated slot crash' })
+    ]));
+    // 2. Deterministic ordering & maxEntries=2 budget on header-extra (A priority 10, B priority 50; C priority 90 truncated!)
+    expect(resolved.slots['header-extra']?.map(e => e.pluginId)).toEqual(['local:slot-a', 'local:slot-b']);
+    expect(resolved.truncated?.['header-extra']).toBe(1);
+    // 3. viewerBinding: requester keeps Alice on header-extra, operator_or_requester switches to Bob on metrics!
+    expect(resolved.slots['header-extra']?.[0]?.items[0]?.text).toBe(`${aliceStats.affinityLabel} ${aliceStats.affinityScore}`);
+    expect(resolved.slots.metrics?.[0]?.items).toEqual([
+      { label: '当前身份', text: 'Bob' },
+      { label: '交互', text: '2次' }
+    ]);
+    // 4. Hard character budget clamps overly long footer cleanly (<= maxCharsPerItem=160)
+    const footerText = resolved.slots.footer?.[0]?.items[0]?.text ?? '';
+    expect(footerText.length).toBeLessThanOrEqual(CARD_SLOT_REGISTRY.footer.maxCharsPerItem);
+    expect(footerText.endsWith('…')).toBe(true);
+
+    // 5. Exclusive ownership mode keeps only the single highest-priority owner
+    const exclusive = resolveCardSlots({
+      plugins: [slotPluginB, slotPluginA, slotPluginC],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData,
+      registryOverrides: {
+        'header-extra': { ownershipMode: 'exclusive' }
+      }
+    });
+    expect(exclusive.slots['header-extra']?.map(e => e.pluginId)).toEqual(['local:slot-a']);
+    expect(exclusive.truncated?.['header-extra']).toBe(2);
+
+    // 6. Explicit slotOwners pinning (OpenClaw plugins.slots.* style) overrides priority ordering cleanly
+    const pinned = resolveCardSlots({
+      plugins: [slotPluginB, slotPluginA, slotPluginC],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData,
+      slotOwners: { 'header-extra': 'local:slot-b' }
+    });
+    expect(pinned.slots['header-extra']?.map(e => e.pluginId)).toEqual(['local:slot-b']);
+    expect(pinned.truncated?.['header-extra']).toBe(2);
+
+    // 7. Per-plugin allowMemberStatsForPlugin denies chat_member_stats cleanly without leaking stats
+    const restricted = resolveCardSlots({
+      plugins: [slotPluginA, slotPluginB],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData,
+      allowMemberStatsForPlugin: id => id !== 'local:slot-a'
+    });
+    // slot-a's member.* items are stripped (zero stats leak!), while safe viewer_context items still render
+    expect(restricted.slots['header-extra']?.map(e => e.pluginId)).toEqual(['local:slot-b']);
+    expect(restricted.slots.metrics?.[0]?.items).toEqual([{ label: '当前身份', text: 'Alice' }]);
+
+    // 8. identityModes distinguishes official lark-bot vs personal lark-user vs web cleanly
+    const botOnlySlot = createDeclarativeOutputPlugin({
+      id: 'local:bot-only-slot',
+      name: '官方 Bot 专属插槽',
+      description: '仅在官方机器人通道渲染',
+      icon: 'sparkles',
+      defaultEnabled: true,
+      kind: 'card-slot',
+      cardSlots: [
+        {
+          id: 'bot-badge',
+          slot: 'header-extra',
+          hosts: ['standard-reply'],
+          identityModes: ['lark-bot'],
+          display: 'badge',
+          template: 'Bot:{{viewer.name}}'
+        }
+      ]
+    });
+    const onLarkBot = resolveCardSlots({
+      plugins: [botOnlySlot],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData
+    });
+    expect(onLarkBot.slots['header-extra']?.[0]?.items[0]?.text).toBe('Bot:Alice');
+    const onLarkUser = resolveCardSlots({
+      plugins: [botOnlySlot],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData: {
+        ...requesterData,
+        context: { ...requesterData.context, identityMode: 'lark-user' }
+      }
+    });
+    expect(onLarkUser.slots['header-extra']).toBeUndefined();
   });
 });

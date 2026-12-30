@@ -22,6 +22,7 @@ import type {
 import type {
   LarkWatchListCliOptions, LarkWatchTestCliOptions
 } from './lark/watch/cli.js';
+import type { LarkMemberStatsCliOptions } from './lark/member-stats-cli.js';
 import type {
   LarkAvatarCommonCliOptions,
   LarkAvatarConfigSetCliOptions,
@@ -98,6 +99,7 @@ export interface AgentGroupCliOptions {
   after?: string;
   limit?: string;
   timeoutMs?: string;
+  sender?: string;
   to?: string;
   replyTo?: string;
   inThread?: boolean;
@@ -174,6 +176,7 @@ export interface CliHandlers {
   larkMessageSticker?(fileKey: string, options: LarkMessageStickerCliOptions): void | Promise<void>;
   larkWatchList?(options: LarkWatchListCliOptions): void | Promise<void>;
   larkWatchTest?(ruleId: string, options: LarkWatchTestCliOptions): void | Promise<void>;
+  larkMemberStats?(options: LarkMemberStatsCliOptions): void | Promise<void>;
   larkAvatarSend?(options: LarkAvatarSendCliOptions): void | Promise<void>;
   larkAvatarDownloadImage?(options: LarkAvatarDownloadImageCliOptions): void | Promise<void>;
   larkAvatarDiagnostics?(options: LarkAvatarDiagnosticsCliOptions): void | Promise<void>;
@@ -182,6 +185,7 @@ export interface CliHandlers {
   groupSelf?(): void | Promise<void>;
   groupPeers?(): void | Promise<void>;
   groupMembers?(): void | Promise<void>;
+  groupMemberStats?(options: AgentGroupCliOptions): void | Promise<void>;
   groupBots?(): void | Promise<void>;
   groupMessages?(options: AgentGroupCliOptions): void | Promise<void>;
   groupMessage?(messageId: string): void | Promise<void>;
@@ -668,6 +672,14 @@ Examples:
     .option('--json', '输出完整 JSON 试跑报告')
     .action((ruleId, options) => handlers.larkWatchTest?.(ruleId, options));
 
+  lark.command('member-stats')
+    .description('只读查看飞书群成员累计交互统计与好感度（按 chatId 隔离）')
+    .option('--chat <chatId>', '指定群/会话 chat_id（如 oc_xxx）；省略则列出已统计会话概览')
+    .option('--sender <openId>', '可选：仅查询指定成员 open_id（ou_xxx）')
+    .option('--limit <count>', '最大返回条数（1-200，默认 50）', '50')
+    .option('--json', '输出 JSON')
+    .action(options => handlers.larkMemberStats?.(options));
+
   const group = program.command('group').description('Collaborate with Agents in the current Lark group');
   group.command('self')
     .description('Show the current Lark Agent and scoped chat')
@@ -678,6 +690,11 @@ Examples:
   group.command('members')
     .description('Discover human members in this Lark group')
     .action(() => handlers.groupMembers?.());
+  group.command('member-stats')
+    .description('Read per-member interaction statistics and deterministic affinity metrics for this Lark chat')
+    .option('--sender <openId>', 'Optional member open_id (ou_*) to inspect')
+    .option('--limit <count>', 'Maximum members to return (1-100)', '20')
+    .action(options => handlers.groupMemberStats?.(options));
   group.command('bots')
     .description('List all bots in this Lark group (agentId present means managed by this AgentDock instance)')
     .action(() => handlers.groupBots?.());

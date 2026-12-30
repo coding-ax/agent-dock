@@ -6,6 +6,7 @@ import {
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
   BUILTIN_GEN_UI_PLUGIN_ID,
   BUILTIN_RICH_BLOCKS_PLUGIN_ID,
+  cardSlotHostForOutputPlugin,
   cleanUnmanagedBackgroundNoticeText,
   defaultOutputPluginRegistry,
   formatUnmanagedBackgroundNoticeBody,
@@ -18,11 +19,14 @@ import {
   type AskUserQuestionAnswerItem,
   type AskUserQuestionAnswerPayload,
   type AskUserQuestionSpec,
+  type CardSlotHostKind,
   type OutputPluginMetadata,
   type OutputPluginRegistry,
+  type ResolvedCardSlotsBundle,
   type TaskRecoveryRecord,
   type UnmanagedBackgroundNoticeToolSummary
 } from '@agent-dock/agent-dock-shared';
+import { CardSlotStrip } from './output-plugins/CardSlotsView';
 import { Spinner } from './Loaders';
 import { buildActivitySteps, isTerminalToolStatus, thinkingTitle, EMOJI_TRIGGER_ORIGIN, eventRenderSignature, groupRenderSignature, sanitizeTerminalPreviewText, type ActivityStep, type TimelineActivityGroup, type TimelineEvent } from './timeline';
 import { extractBubbleInjection, type BubbleInjection } from './bubble-injection';
@@ -1051,6 +1055,8 @@ export const TimelineItem = memo(function TimelineItem({
   enabledOutputPluginIds,
   askAnswersByQuestionId,
   pluginInteractionsByKey,
+  pluginViewerSpecsByKey,
+  cardSlotsByHost,
   submittingAskId,
   submittingPluginKey,
   askSubmitErrors,
@@ -1091,6 +1097,8 @@ export const TimelineItem = memo(function TimelineItem({
   enabledOutputPluginIds?: ReadonlySet<string>;
   askAnswersByQuestionId?: ReadonlyMap<string, AskUserQuestionAnswerPayload>;
   pluginInteractionsByKey?: ReadonlyMap<string, unknown>;
+  pluginViewerSpecsByKey?: ReadonlyMap<string, unknown>;
+  cardSlotsByHost?: Partial<Record<CardSlotHostKind, ResolvedCardSlotsBundle>>;
   submittingAskId?: string;
   submittingPluginKey?: string;
   askSubmitErrors?: Readonly<Record<string, string>>;
@@ -1516,6 +1524,18 @@ export const TimelineItem = memo(function TimelineItem({
       if (plugin) {
         const instanceId = plugin.getInstanceId(split.spec);
         const instanceKey = outputPluginInstanceKey(plugin.id, instanceId);
+        const resolvedSpec = pluginViewerSpecsByKey?.get(instanceKey)
+          ?? (plugin.viewerData && plugin.hydrateSpecForViewer
+            ? plugin.hydrateSpecForViewer(split.spec, {
+                context: {
+                  channel: 'web',
+                  chatType: 'web',
+                  ...(sessionId ? { sessionId } : {}),
+                  locale
+                },
+                resolvedAt: ''
+              })
+            : split.spec);
         const answered = pluginInteractionsByKey?.get(instanceKey)
           ?? (plugin.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID ? askAnswersByQuestionId?.get(instanceId) : undefined);
         const isSubmitting = submittingPluginKey === instanceKey
@@ -1523,22 +1543,24 @@ export const TimelineItem = memo(function TimelineItem({
         const submitError = pluginSubmitErrors?.[instanceKey]
           ?? (plugin.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID ? askSubmitErrors?.[instanceId] : undefined);
         const onInteract = onInteractOutputPlugin
-          ? (input: unknown) => onInteractOutputPlugin(plugin, split.spec, input)
+          ? (input: unknown) => onInteractOutputPlugin(plugin, resolvedSpec, input)
           : (plugin.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID && (onSubmitAskAnswer || onSkipAskQuestion))
             ? (input: unknown) => {
                 const payload = input as { answers?: AskUserQuestionAnswerItem[]; skip?: boolean } | undefined;
-                if (payload?.skip && onSkipAskQuestion) return onSkipAskQuestion(split.spec as AskUserQuestionSpec);
-                if (payload?.answers && onSubmitAskAnswer) return onSubmitAskAnswer(split.spec as AskUserQuestionSpec, payload.answers);
+                if (payload?.skip && onSkipAskQuestion) return onSkipAskQuestion(resolvedSpec as AskUserQuestionSpec);
+                if (payload?.answers && onSubmitAskAnswer) return onSubmitAskAnswer(resolvedSpec as AskUserQuestionSpec, payload.answers);
               }
             : undefined;
+        const pluginCardSlots = cardSlotsByHost?.[cardSlotHostForOutputPlugin(plugin.id)];
         return <>
           {split.proseText && <AssistantMarkdown text={split.proseText} active={false} replay={settled} final={final} animateEnter={replay} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks} enableGenUi={enableGenUi} genUiFollowUpDisabled={askDisabled} genUiFollowUpDisabledReason={askDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/>}
           {streaming && !final
-            ? defaultWebOutputPluginRendererRegistry.renderStreamingPlaceholder(plugin, plugin.getTitle?.(split.spec))
+            ? defaultWebOutputPluginRendererRegistry.renderStreamingPlaceholder(plugin, plugin.getTitle?.(resolvedSpec))
             : defaultWebOutputPluginRendererRegistry.renderCard({
                 plugin,
-                spec: split.spec,
+                spec: resolvedSpec,
                 answered,
+                cardSlots: pluginCardSlots,
                 disabled: askDisabled,
                 disabledReason: askDisabledReason,
                 submitting: isSubmitting,
@@ -1551,8 +1573,16 @@ export const TimelineItem = memo(function TimelineItem({
   }
   // 轮次结束时搬出来的 final 行，内容刚才已经在执行面板里显示过：不重播入场动画，否则回答会先消失再淡入。
   // 首屏历史（replay）照常和其它行一起淡入。
+  const standardReplySlots = final && !streaming ? cardSlotsByHost?.['standard-reply'] : undefined;
   const assistant = final
-    ? <AssistantMarkdown text={rawAssistantText} active={streaming} replay={settled} final animateEnter={replay} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks} enableGenUi={enableGenUi} genUiFollowUpDisabled={askDisabled} genUiFollowUpDisabledReason={askDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/>
+    ? (
+        <>
+          <CardSlotStrip bundle={standardReplySlots} slot="header-extra" className="mb-1.5 max-w-[78ch]"/>
+          <CardSlotStrip bundle={standardReplySlots} slot="metrics" className="mb-2 max-w-[78ch]"/>
+          <AssistantMarkdown text={rawAssistantText} active={streaming} replay={settled} final animateEnter={replay} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks} enableGenUi={enableGenUi} genUiFollowUpDisabled={askDisabled} genUiFollowUpDisabledReason={askDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/>
+          <CardSlotStrip bundle={standardReplySlots} slot="footer" className="mt-1.5 max-w-[78ch] border-t border-zinc-200/70 pt-1.5"/>
+        </>
+      )
     : <AssistantMarkdown text={rawAssistantText} active={streaming} replay={settled} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks} enableGenUi={enableGenUi} genUiFollowUpDisabled={askDisabled} genUiFollowUpDisabledReason={askDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/>;
   return assistant;
 }, (prev, next) => prev.final === next.final && prev.streaming === next.streaming && prev.assistantLabel === next.assistantLabel && prev.sessionId === next.sessionId && prev.sessionAgentId === next.sessionAgentId && prev.sessionModel === next.sessionModel
@@ -1566,6 +1596,8 @@ export const TimelineItem = memo(function TimelineItem({
   && sameStringSet(prev.enabledOutputPluginIds, next.enabledOutputPluginIds)
   && prev.askAnswersByQuestionId === next.askAnswersByQuestionId
   && prev.pluginInteractionsByKey === next.pluginInteractionsByKey
+  && prev.pluginViewerSpecsByKey === next.pluginViewerSpecsByKey
+  && prev.cardSlotsByHost === next.cardSlotsByHost
   && prev.submittingAskId === next.submittingAskId
   && prev.submittingPluginKey === next.submittingPluginKey
   && prev.askSubmitErrors === next.askSubmitErrors

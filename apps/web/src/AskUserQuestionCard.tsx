@@ -14,8 +14,10 @@ import {
   type AskUserQuestionAnswerItem,
   type AskUserQuestionAnswerPayload,
   type AskUserQuestionItem,
-  type AskUserQuestionSpec
+  type AskUserQuestionSpec,
+  type ResolvedCardSlotsBundle
 } from '@agent-dock/agent-dock-shared';
+import { CardSlotStrip } from './output-plugins/CardSlotsView';
 import { AskCardClamp } from './AskCardClamp';
 import { Disclosure } from './Disclosure';
 import { Spinner } from './Loaders';
@@ -312,6 +314,7 @@ function AskCardReveal({ open, id, children }: { open: boolean; id: string; chil
 export const AskUserQuestionCard = memo(function AskUserQuestionCard({
   spec,
   answered,
+  cardSlots,
   disabled = false,
   disabledReason,
   submitting = false,
@@ -321,6 +324,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
 }: {
   spec: AskUserQuestionSpec;
   answered?: AskUserQuestionAnswerPayload;
+  cardSlots?: ResolvedCardSlotsBundle;
   disabled?: boolean;
   disabledReason?: string;
   submitting?: boolean;
@@ -515,6 +519,9 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
           </button>
         </div>
 
+        <CardSlotStrip bundle={cardSlots} slot="header-extra" className="border-b border-zinc-200/60 bg-zinc-50/40 px-3.5 py-1.5"/>
+        <CardSlotStrip bundle={cardSlots} slot="metrics" className="border-b border-zinc-200/60 bg-zinc-50/35 px-3.5 py-1.5"/>
+
         <AskCardReveal open={showOriginal} id={originalDetailId}>
           <div
             data-ask-original=""
@@ -540,6 +547,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
             </AskCardClamp>
           </div>
         </AskCardReveal>
+        <CardSlotStrip bundle={cardSlots} slot="footer" className="border-t border-zinc-200/60 bg-zinc-50/40 px-3.5 py-2"/>
       </section>
     );
   }
@@ -653,6 +661,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
               {multiQuestion ? L(`共 ${spec.questions.length} 题`, `${spec.questions.length} question(s)`) : spec.questions[0]?.multi ? L("多选", "Multi-select") : L("单选", "Single-select")}
             </span>
           </div>
+          <CardSlotStrip bundle={cardSlots} slot="header-extra" className="mt-1.5"/>
           {spec.description && (
             <p className="mb-0 mt-1 select-text text-[12.5px] leading-5 text-zinc-500 [overflow-wrap:anywhere]">
               {spec.description}
@@ -660,6 +669,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
           )}
         </div>
       </header>
+      <CardSlotStrip bundle={cardSlots} slot="metrics" className="border-b border-zinc-200/70 bg-zinc-50/40 px-4 py-2"/>
 
       <div className="divide-y divide-zinc-200/70">
         {spec.questions.map((question, qIndex) => {
@@ -929,6 +939,7 @@ export const AskUserQuestionCard = memo(function AskUserQuestionCard({
           </button>
         </div>
       </footer>
+      <CardSlotStrip bundle={cardSlots} slot="footer" className="border-t border-zinc-200/70 bg-zinc-50/40 px-4 py-2"/>
     </section>
   );
 });

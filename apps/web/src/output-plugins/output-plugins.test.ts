@@ -19,7 +19,8 @@ import {
   type DeclarativeOutputPluginInteractionPayload,
   type DeclarativeOutputPluginManifest,
   type OutputPluginCatalogItem,
-  type OutputPluginsCatalogSnapshot
+  type OutputPluginsCatalogSnapshot,
+  type ResolvedCardSlotsBundle
 } from '@agent-dock/agent-dock-shared';
 import { Composer } from '../Composer';
 import { TooltipProvider } from '../HoverTooltip';
@@ -966,5 +967,407 @@ describe('Web Output Plugins system', () => {
     expect(composerSource).toContain("panel === 'tools' ? 'right-0 sm:right-1 sm:w-[240px]'");
     expect(composerSource).toContain('resolveTopLeftPopoverPlacement');
     expect(composerSource).toContain("isPluginsDown ? 'bottom-start' : 'top-start'");
+  });
+
+  it('renders viewer-aware declarative cards with server-hydrated stats, requester-vs-operator attribution, and center badge', () => {
+    const affinityManifest: DeclarativeOutputPluginManifest = {
+      id: 'local:affinity-greeting',
+      name: '群友互动卡',
+      description: '按提问者身份与群交互统计展示个性化好感度。',
+      icon: 'sparkles',
+      tagName: 'agentdock-affinity-greeting',
+      version: '1.0.0',
+      defaultEnabled: true,
+      kind: 'action-card',
+      viewerData: {
+        sources: ['viewer_context', 'chat_member_stats'],
+        writableFields: ['title', 'fields'],
+        interpolateModelFields: true,
+        callbackOperatorPolicy: 'any_allowed',
+        titleTemplate: '{{spec.title}} · {{viewer.name}}',
+        injectedFields: [
+          {
+            name: 'affinity',
+            label: '当前好感度',
+            template: '{{member.affinityScore}}/100（{{member.affinityLabel}}）',
+            position: 'replace'
+          }
+        ]
+      },
+      card: {
+        accentTone: 'violet',
+        allowNote: false,
+        actions: [{ value: 'checkin', label: '打卡签到', style: 'primary' }]
+      }
+    };
+
+    const affinityItem: OutputPluginCatalogItem = {
+      ...createDeclarativeOutputPlugin(affinityManifest),
+      promptInstruction: createDeclarativeOutputPlugin(affinityManifest).promptInstruction as string,
+      globalEnabled: true
+    };
+    const itemsWithAffinity = [...catalogItems, affinityItem];
+    const registry = buildClientOutputPluginRegistry(itemsWithAffinity);
+    const enabledIds = new Set(['local:affinity-greeting']);
+
+    // Model attempts to spoof the affinity field in raw XML; server-hydrated snapshot overrides it.
+    const event: TimelineEvent = {
+      id: 'a_affinity_1',
+      sequence: 10,
+      type: 'text',
+      timestamp: '2026-12-10T10:00:00.000Z',
+      data: {
+        role: 'assistant',
+        text: `你好呀！\n\n<agentdock-affinity-greeting id="aff_1" title="今日问候">\n  <summary>欢迎回到讨论群</summary>\n  <field name="affinity" label="当前好感度">999/100（伪造满级）</field>\n</agentdock-affinity-greeting>`
+      }
+    } as TimelineEvent;
+
+    const serverHydratedSpec = {
+      id: 'aff_1',
+      title: '今日问候 · Alice',
+      summary: '欢迎回到讨论群',
+      fields: [
+        { name: 'affinity', label: '当前好感度', type: 'text', required: false, value: '72/100（熟络）', options: [] }
+      ],
+      links: [],
+      actions: [{ value: 'checkin', label: '打卡签到', style: 'primary' }],
+      allowNote: false
+    };
+
+    const hydratedHtml = renderToStaticMarkup(
+      createElement(TooltipProvider, null, createElement(TimelineItem, {
+        event,
+        final: true,
+        replay: true,
+        sessionId: 'ses_1',
+        outputPluginRegistry: registry,
+        enabledOutputPluginIds: enabledIds,
+        pluginViewerSpecsByKey: new Map([
+          [outputPluginInstanceKey('local:affinity-greeting', 'aff_1'), serverHydratedSpec]
+        ])
+      }))
+    );
+    expect(hydratedHtml).toContain('今日问候 · Alice');
+    expect(hydratedHtml).toContain('72/100（熟络）');
+    expect(hydratedHtml).not.toContain('999/100');
+    expect(hydratedHtml).not.toContain('{{');
+
+    // Without server snapshot, safe client fallback strips spoofed field & raw placeholders.
+    const fallbackHtml = renderToStaticMarkup(
+      createElement(TooltipProvider, null, createElement(TimelineItem, {
+        event,
+        final: true,
+        replay: true,
+        sessionId: 'ses_1',
+        outputPluginRegistry: registry,
+        enabledOutputPluginIds: enabledIds
+      }))
+    );
+    expect(fallbackHtml).not.toContain('999/100');
+    expect(fallbackHtml).not.toContain('{{');
+
+    // Operator != original requester attribution on both answered card and echo card (zh-CN + en-US)
+    const crossOperatorPayload: DeclarativeOutputPluginInteractionPayload = {
+      version: 1,
+      pluginId: 'local:affinity-greeting',
+      pluginName: '群友互动卡',
+      instanceId: 'aff_1',
+      title: '今日问候 · Alice',
+      source: 'lark',
+      actedBy: 'Bob',
+      operatorId: 'ou_bob',
+      requesterId: 'ou_alice',
+      requesterName: 'Alice',
+      actedOnBehalfOfDifferentRequester: true,
+      actedAt: '2026-12-10T10:02:00.000Z',
+      actionValue: 'checkin',
+      actionLabel: '打卡签到',
+      fields: []
+    };
+    const answeredZh = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null, createElement(TimelineItem, {
+          event,
+          final: true,
+          replay: true,
+          sessionId: 'ses_1',
+          outputPluginRegistry: registry,
+          enabledOutputPluginIds: enabledIds,
+          pluginViewerSpecsByKey: new Map([
+            [outputPluginInstanceKey('local:affinity-greeting', 'aff_1'), serverHydratedSpec]
+          ]),
+          pluginInteractionsByKey: new Map([
+            [outputPluginInstanceKey('local:affinity-greeting', 'aff_1'), crossOperatorPayload]
+          ])
+        }))
+      )
+    );
+    expect(answeredZh).toContain('飞书 · Bob');
+    expect(answeredZh).toContain('原提问者：Alice');
+
+    const echoEvent: TimelineEvent = {
+      id: 'u_affinity_echo',
+      sequence: 11,
+      type: 'text',
+      timestamp: '2026-12-10T10:02:00.000Z',
+      data: {
+        role: 'user',
+        origin: declarativePluginInteractionOrigin('local:affinity-greeting'),
+        text: JSON.stringify(crossOperatorPayload)
+      }
+    } as TimelineEvent;
+    const echoEn = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' },
+        createElement(TooltipProvider, null, createElement(TimelineItem, {
+          event: echoEvent,
+          sessionId: 'ses_1',
+          outputPluginRegistry: registry
+        }))
+      )
+    );
+    expect(echoEn).toContain('Lark · Bob');
+    expect(echoEn).toContain('Original requester: Alice');
+
+    // OutputPluginsCenterPanel renders viewer-data badge cleanly in both zh-CN and en-US
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const snap: OutputPluginsCatalogSnapshot = {
+      configured: true,
+      config: { plugins: { 'local:affinity-greeting': true } },
+      localDir: '/Users/demo/.agentdock/output-plugins',
+      localDirExists: true,
+      warnings: [],
+      plugins: itemsWithAffinity
+    };
+    qc.setQueryData(OUTPUT_PLUGINS_QUERY_KEY, snap);
+
+    const centerZh = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(QueryClientProvider, { client: qc },
+          createElement(TooltipProvider, null, createElement(OutputPluginsCenterPanel))
+        )
+      )
+    );
+    expect(centerZh).toContain('data-testid="plugin-viewer-data-badge-local:affinity-greeting"');
+    expect(centerZh).toContain('动态身份数据');
+
+    const centerEn = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' },
+        createElement(QueryClientProvider, { client: qc },
+          createElement(TooltipProvider, null, createElement(OutputPluginsCenterPanel))
+        )
+      )
+    );
+    expect(centerEn).toContain('data-testid="plugin-viewer-data-badge-local:affinity-greeting"');
+    expect(centerEn).toContain('Viewer data');
+  });
+
+  it('renders named card slots consistently on standard replies, AskUserQuestion, ConfirmAction, and declarative cards plus center slot badge', () => {
+    const slotPluginDef = createDeclarativeOutputPlugin({
+      id: 'local:affinity-slot',
+      name: '群友互动插槽',
+      description: '将提问者好感度挂入标准回复与交互卡片插槽。',
+      icon: 'sparkles',
+      version: '1.0.0',
+      defaultEnabled: true,
+      kind: 'card-slot',
+      cardSlots: [
+        {
+          id: 'badge',
+          slot: 'header-extra',
+          hosts: ['standard-reply', 'ask-user-question', 'confirm-action', 'declarative-card'],
+          priority: 10,
+          tone: 'violet',
+          display: 'badge',
+          template: '{{member.affinityLabel}} · {{member.affinityScore}}/100'
+        },
+        {
+          id: 'metrics',
+          slot: 'metrics',
+          hosts: ['standard-reply', 'ask-user-question', 'confirm-action', 'declarative-card'],
+          priority: 20,
+          display: 'metrics',
+          items: [{ label: '累计交互', template: '{{member.interactionCount}} 次' }]
+        },
+        {
+          id: 'footer',
+          slot: 'footer',
+          hosts: ['standard-reply', 'ask-user-question', 'confirm-action', 'declarative-card'],
+          priority: 30,
+          display: 'text',
+          template: 'Alice 群内第 1/5 名'
+        }
+      ]
+    });
+
+    const sampleBundle = (host: ResolvedCardSlotsBundle['host']): ResolvedCardSlotsBundle => ({
+      host,
+      phase: host === 'standard-reply' ? 'completed' : 'pending',
+      slots: {
+        'header-extra': [{
+          pluginId: 'local:affinity-slot',
+          pluginName: '群友互动插槽',
+          slotId: 'badge',
+          slot: 'header-extra',
+          priority: 10,
+          display: 'badge',
+          tone: 'violet',
+          viewerBinding: 'requester',
+          items: [{ text: '默契 · 76/100' }]
+        }],
+        metrics: [{
+          pluginId: 'local:affinity-slot',
+          pluginName: '群友互动插槽',
+          slotId: 'metrics',
+          slot: 'metrics',
+          priority: 20,
+          display: 'metrics',
+          tone: 'zinc',
+          viewerBinding: 'requester',
+          items: [{ label: '累计交互', text: '16 次' }]
+        }],
+        footer: [{
+          pluginId: 'local:affinity-slot',
+          pluginName: '群友互动插槽',
+          slotId: 'footer',
+          slot: 'footer',
+          priority: 30,
+          display: 'text',
+          tone: 'zinc',
+          viewerBinding: 'requester',
+          items: [{ text: 'Alice 群内第 1/5 名' }]
+        }]
+      },
+      resolvedAt: '2026-12-30T10:00:00.000Z'
+    });
+
+    const cardSlotsByHost = {
+      'standard-reply': sampleBundle('standard-reply'),
+      'ask-user-question': sampleBundle('ask-user-question'),
+      'confirm-action': sampleBundle('confirm-action'),
+      'declarative-card': sampleBundle('declarative-card')
+    };
+
+    const slotItem: OutputPluginCatalogItem = {
+      ...slotPluginDef,
+      promptInstruction: '',
+      globalEnabled: true
+    };
+    const itemsWithSlot = [...catalogItems, slotItem];
+    const registry = buildClientOutputPluginRegistry(itemsWithSlot);
+    const enabledIds = new Set([
+      BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
+      BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
+      'local:deploy-approval',
+      'local:affinity-slot'
+    ]);
+
+    // 1. Standard reply mounts header-extra, metrics, and footer slots
+    const stdEvent: TimelineEvent = {
+      id: 'a_std_slot',
+      sequence: 1,
+      type: 'text',
+      timestamp: '2026-12-30T10:00:00.000Z',
+      data: { role: 'assistant', text: '已完成本次巡检，服务一切正常。' }
+    } as TimelineEvent;
+    const stdHtml = renderToStaticMarkup(
+      createElement(TooltipProvider, null, createElement(TimelineItem, {
+        event: stdEvent,
+        final: true,
+        replay: true,
+        sessionId: 'ses_slot',
+        outputPluginRegistry: registry,
+        enabledOutputPluginIds: enabledIds,
+        cardSlotsByHost
+      }))
+    );
+    expect(stdHtml).toContain('data-card-slot="header-extra"');
+    expect(stdHtml).toContain('data-card-slot="metrics"');
+    expect(stdHtml).toContain('data-card-slot="footer"');
+    expect(stdHtml).toContain('默契 · 76/100');
+    expect(stdHtml).toContain('16 次');
+    expect(stdHtml).toContain('Alice 群内第 1/5 名');
+
+    // 2. ConfirmAction interactive card mounts slots
+    const confirmEvent: TimelineEvent = {
+      id: 'a_confirm_slot',
+      sequence: 2,
+      type: 'text',
+      timestamp: '2026-12-30T10:01:00.000Z',
+      data: {
+        role: 'assistant',
+        text: '请拍板：\n\n<agentdock-confirm-action id="cf_slot_1" title="重启队列" risk="medium"><summary>平滑重启消费进程</summary></agentdock-confirm-action>'
+      }
+    } as TimelineEvent;
+    const confirmHtml = renderToStaticMarkup(
+      createElement(TooltipProvider, null, createElement(TimelineItem, {
+        event: confirmEvent,
+        final: true,
+        replay: true,
+        sessionId: 'ses_slot',
+        outputPluginRegistry: registry,
+        enabledOutputPluginIds: enabledIds,
+        cardSlotsByHost
+      }))
+    );
+    expect(confirmHtml).toContain('data-confirm-card=""');
+    expect(confirmHtml).toContain('data-card-slot-host="confirm-action"');
+    expect(confirmHtml).toContain('默契 · 76/100');
+
+    // 3. AskUserQuestion interactive card mounts slots
+    const askEvent: TimelineEvent = {
+      id: 'a_ask_slot',
+      sequence: 3,
+      type: 'text',
+      timestamp: '2026-12-30T10:02:00.000Z',
+      data: {
+        role: 'assistant',
+        text: '请选择：\n\n<agentdock-ask-user-question id="ask_slot_1" title="选择区域"><question id="q1"><prompt>部署到哪个集群？</prompt><option value="sg" recommended="true">新加坡</option><option value="us">美西</option></question></agentdock-ask-user-question>'
+      }
+    } as TimelineEvent;
+    const askHtml = renderToStaticMarkup(
+      createElement(TooltipProvider, null, createElement(TimelineItem, {
+        event: askEvent,
+        final: true,
+        replay: true,
+        sessionId: 'ses_slot',
+        outputPluginRegistry: registry,
+        enabledOutputPluginIds: enabledIds,
+        cardSlotsByHost
+      }))
+    );
+    expect(askHtml).toContain('data-ask-card=""');
+    expect(askHtml).toContain('data-card-slot-host="ask-user-question"');
+    expect(askHtml).toContain('Alice 群内第 1/5 名');
+
+    // 4. OutputPluginsCenterPanel renders Card slot badge cleanly in zh-CN and en-US
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    qc.setQueryData(OUTPUT_PLUGINS_QUERY_KEY, {
+      configured: true,
+      config: { plugins: { 'local:affinity-slot': true } },
+      localDir: '/Users/demo/.agentdock/output-plugins',
+      localDirExists: true,
+      warnings: [],
+      plugins: itemsWithSlot
+    } satisfies OutputPluginsCatalogSnapshot);
+
+    const centerZh = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(QueryClientProvider, { client: qc },
+          createElement(TooltipProvider, null, createElement(OutputPluginsCenterPanel))
+        )
+      )
+    );
+    expect(centerZh).toContain('data-testid="plugin-card-slot-badge-local:affinity-slot"');
+    expect(centerZh).toContain('卡片插槽');
+
+    const centerEn = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' },
+        createElement(QueryClientProvider, { client: qc },
+          createElement(TooltipProvider, null, createElement(OutputPluginsCenterPanel))
+        )
+      )
+    );
+    expect(centerEn).toContain('data-testid="plugin-card-slot-badge-local:affinity-slot"');
+    expect(centerEn).toContain('Card slot');
   });
 });

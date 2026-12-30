@@ -145,3 +145,29 @@ export const taskRecoveries = sqliteTable('task_recoveries', {
   larkCardId: text('lark_card_id'),
   ...timestamps
 });
+
+export const chatMemberStats = sqliteTable('chat_member_stats', {
+  channel: text('channel').notNull().default('lark'),
+  chatId: text('chat_id').notNull(),
+  senderId: text('sender_id').notNull(),
+  senderName: text('sender_name'),
+  senderType: text('sender_type').notNull().default('user'),
+  messageCount: integer('message_count').notNull().default(0),
+  interactionCount: integer('interaction_count').notNull().default(0),
+  cardActionCount: integer('card_action_count').notNull().default(0),
+  activeDays: integer('active_days').notNull().default(0),
+  lastActiveDay: text('last_active_day'),
+  firstInteractionAt: text('first_interaction_at').notNull(),
+  lastInteractionAt: text('last_interaction_at').notNull(),
+  ...timestamps
+});
+
+export const chatMemberStatEvents = sqliteTable('chat_member_stat_events', {
+  channel: text('channel').notNull().default('lark'),
+  chatId: text('chat_id').notNull(),
+  eventKind: text('event_kind').notNull(),
+  eventId: text('event_id').notNull(),
+  senderId: text('sender_id').notNull(),
+  occurredAt: text('occurred_at').notNull(),
+  createdAt: text('created_at').notNull()
+});

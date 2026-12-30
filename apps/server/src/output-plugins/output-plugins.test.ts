@@ -30,6 +30,7 @@ import {
   type TaskRecord
 } from '@agent-dock/agent-dock-shared';
 import { AskUserQuestionService, registerAskUserQuestionRoutes } from '../ask-user-question.js';
+import { ChatMemberStatsService } from '../chat-member-stats.js';
 import { findPendingSessionInteraction } from '../assistant/pending-interaction.js';
 import { buildApp } from '../app.js';
 import { sessionTokenAllows } from '../web-access.js';
@@ -1277,5 +1278,327 @@ describe('OutputPluginService & local declarative plugin loader', () => {
     expect(overriddenToDefault.resolveAskUserQuestionPromptModeState()).toEqual({ mode: 'default', source: 'config' });
     const overriddenPrompt = await overriddenToDefault.promptForSession(makeSession({ id: 'ses_ovr' }), '确认方向');
     expect(overriddenPrompt).not.toContain('【强制规则】');
+  });
+
+  it('hydrates viewerData plugins from server-trusted DB stats, serves viewer snapshots, and rejects spoofed HTTP identities', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdock-outp-viewer-'));
+    const repos = createRepositories(':memory:');
+    try {
+      const affinityManifest: DeclarativeOutputPluginManifest = {
+        id: 'local:affinity-profile',
+        name: '群友互动卡',
+        description: '按提问者身份与群交互统计动态注入好感度。',
+        icon: 'sparkles',
+        tagName: 'agentdock-affinity-profile',
+        version: '1.0.0',
+        defaultEnabled: true,
+        kind: 'action-card',
+        viewerData: {
+          sources: ['viewer_context', 'chat_member_stats'],
+          writableFields: ['title', 'fields'],
+          interpolateModelFields: true,
+          callbackOperatorPolicy: 'any_allowed',
+          titleTemplate: '{{spec.title}} · {{viewer.name}}',
+          injectedFields: [
+            {
+              name: 'affinity',
+              label: '当前好感度',
+              template: '{{member.affinityScore}}/100（交互 {{member.interactionCount}} 次）',
+              position: 'replace'
+            }
+          ]
+        },
+        card: {
+          accentTone: 'violet',
+          allowNote: false,
+          actions: [{ value: 'ack', label: '打卡', style: 'primary' }]
+        }
+      };
+      writeFileSync(join(dir, 'affinity.json'), JSON.stringify(affinityManifest, null, 2));
+
+      const statsService = new ChatMemberStatsService({
+        repo: repos.chatMemberStats,
+        config: repos.config
+      });
+      await statsService.recordInboundMessage({
+        chatId: 'oc_demo_chat',
+        messageId: 'om_v1',
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        triggeredTurn: true,
+        occurredAt: '2026-12-01T10:00:00.000Z'
+      });
+      await statsService.recordInboundMessage({
+        chatId: 'oc_demo_chat',
+        messageId: 'om_v2',
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        triggeredTurn: true,
+        occurredAt: '2026-12-02T10:00:00.000Z'
+      });
+
+      const tasks: TaskRecord[] = [];
+      const baseSession = makeSession({
+        id: 'ses_viewer_1',
+        source: 'lark',
+        sourceId: 'cli_bot:oc_demo_chat:group'
+      });
+      const runtime: any = {
+        getSession: vi.fn(async (id: string) => (id === baseSession.id ? baseSession : undefined)),
+        getTasks: vi.fn(async () => tasks),
+        dispatch: vi.fn(async (sessionId: string, prompt: string, _mode?: string, agentPrompt?: string, _risk?: unknown, origin?: string) => {
+          const rec: TaskRecord = {
+            id: `task_${tasks.length + 1}`,
+            sessionId,
+            prompt,
+            sentPrompt: agentPrompt,
+            status: 'queued',
+            origin: origin ?? null,
+            createdAt: '2026-12-02T10:05:00.000Z',
+            updatedAt: '2026-12-02T10:05:00.000Z'
+          };
+          tasks.push(rec);
+          return { ...rec, queuedAhead: 0 };
+        })
+      };
+
+      const service = new OutputPluginService({
+        config: repos.config,
+        channelMappings: repos.channelMappings,
+        runtime,
+        localPluginsDir: dir,
+        chatMemberStats: statsService,
+        resolveSessionViewerContext: async sessionId => ({
+          channel: 'lark',
+          chatId: 'oc_demo_chat',
+          chatType: 'group',
+          sessionId,
+          requesterId: 'ou_alice',
+          requesterName: 'Alice',
+          locale: 'zh-CN'
+        })
+      });
+
+      // Resolve spec for viewer: overwrites model-spoofed affinity field with real DB data
+      const parsed = service.registry.parseTrailingOutput(
+        `欢迎！\n<agentdock-affinity-profile id="card_v1" title="问候">\n  <field name="affinity" label="当前好感度">100/100（伪造）</field>\n</agentdock-affinity-profile>`
+      );
+      expect(parsed).not.toBeNull();
+      const resolved = await service.resolveSpecForViewer(parsed!.pluginId, parsed!.spec, {
+        channel: 'lark',
+        chatId: 'oc_demo_chat',
+        chatType: 'group',
+        sessionId: baseSession.id,
+        requesterId: 'ou_alice',
+        requesterName: 'Alice',
+        locale: 'zh-CN'
+      });
+      expect(resolved.hydrated).toBe(true);
+      const spec = resolved.spec as { title: string; fields: Array<{ name?: string; value?: string }> };
+      expect(spec.title).toBe('问候 · Alice');
+      expect(spec.fields[0]?.value).toContain('交互 2 次');
+      expect(spec.fields[0]?.value).not.toContain('伪造');
+
+      // Persist snapshot and verify GET /api/sessions/:id/output-plugins/viewer-data ignores spoofed query params
+      await service.saveViewerCardSnapshot(baseSession.id, {
+        pluginId: 'local:affinity-profile',
+        instanceId: 'card_v1',
+        spec: resolved.spec,
+        viewerContext: resolved.data.context,
+        resolvedAt: resolved.data.resolvedAt
+      });
+
+      const app = Fastify();
+      registerOutputPluginRoutes(app, service);
+
+      const viewerRes = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${baseSession.id}/output-plugins/viewer-data?requesterId=ou_spoofed&chatId=oc_other`
+      });
+      expect(viewerRes.statusCode).toBe(200);
+      const viewerBody = viewerRes.json() as {
+        context?: { chatId?: string; requesterId?: string };
+        items: Array<{ instanceId: string; spec: { title: string } }>;
+      };
+      expect(viewerBody.context?.chatId).toBe('oc_demo_chat');
+      expect(viewerBody.context?.requesterId).toBe('ou_alice');
+      expect(viewerBody.items).toHaveLength(1);
+      expect(viewerBody.items[0]?.spec.title).toBe('问候 · Alice');
+
+      // POST /interact MUST ignore client-supplied spoofed operatorId / requesterId
+      const interactRes = await app.inject({
+        method: 'POST',
+        url: `/api/sessions/${baseSession.id}/output-plugins/${encodeURIComponent('local:affinity-profile')}/interact`,
+        payload: {
+          instanceId: 'card_v1',
+          title: '问候 · Alice',
+          actionValue: 'ack',
+          actionLabel: '打卡',
+          operatorId: 'ou_spoofed_operator',
+          requesterId: 'ou_spoofed_requester',
+          requesterName: 'Spoofed'
+        }
+      });
+      expect(interactRes.statusCode).toBe(202);
+      const storedInteraction = parseDeclarativeInteraction(tasks[0]!.prompt);
+      expect(storedInteraction?.operatorId).toBeUndefined();
+      expect(storedInteraction?.requesterId).toBeUndefined();
+      expect(storedInteraction?.actedOnBehalfOfDifferentRequester).toBeUndefined();
+
+      await app.close();
+    } finally {
+      repos.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('loads local card-slot plugins with zero LLM prompt injection and serves server-resolved cardSlots over /viewer-data', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdock-outp-slots-'));
+    const repos = createRepositories(':memory:');
+    try {
+      writeFileSync(join(dir, 'affinity-slot.json'), JSON.stringify({
+        id: 'local:affinity-slot',
+        name: '群友互动插槽',
+        description: '在标准回复卡与交互卡中展示当前提问者好感度。',
+        icon: 'sparkles',
+        version: '1.0.0',
+        defaultEnabled: true,
+        kind: 'card-slot',
+        cardSlots: [
+          {
+            id: 'badge',
+            slot: 'header-extra',
+            hosts: ['standard-reply', 'confirm-action'],
+            priority: 10,
+            tone: 'violet',
+            display: 'badge',
+            template: '{{member.affinityLabel}} · {{member.affinityScore}}/100'
+          },
+          {
+            id: 'footer',
+            slot: 'footer',
+            hosts: ['standard-reply', 'confirm-action'],
+            priority: 20,
+            display: 'text',
+            template: '{{viewer.name}} 累计交互 {{member.interactionCount}} 次'
+          }
+        ]
+      }, null, 2));
+
+      const statsService = new ChatMemberStatsService({
+        repo: repos.chatMemberStats,
+        config: repos.config
+      });
+      await statsService.recordInboundMessage({
+        chatId: 'oc_slot_chat',
+        messageId: 'om_s1',
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        triggeredTurn: true,
+        occurredAt: '2026-12-10T08:00:00.000Z'
+      });
+
+      const baseSession = makeSession({
+        id: 'ses_slot_1',
+        source: 'lark',
+        sourceId: 'cli_bot:oc_slot_chat:group:user:ou_alice'
+      });
+      const runtime: any = {
+        getSession: vi.fn(async (id: string) => (id === baseSession.id ? baseSession : undefined)),
+        getTasks: vi.fn(async () => [])
+      };
+      const service = new OutputPluginService({
+        config: repos.config,
+        channelMappings: repos.channelMappings,
+        runtime,
+        localPluginsDir: dir,
+        chatMemberStats: statsService,
+        resolveSessionViewerContext: async sessionId => ({
+          channel: 'lark',
+          chatId: 'oc_slot_chat',
+          chatType: 'group',
+          sessionId,
+          requesterId: 'ou_alice',
+          requesterName: 'Alice',
+          locale: 'zh-CN'
+        })
+      });
+
+      // Zero LLM prompt token injection for card-slot plugins
+      const onlySlotSession = makeSession({
+        id: 'ses_slot_only',
+        outputPlugins: {
+          [BUILTIN_ASK_USER_QUESTION_PLUGIN_ID]: false,
+          [BUILTIN_CONFIRM_ACTION_PLUGIN_ID]: false,
+          'local:affinity-slot': true
+        }
+      });
+      expect(await service.initialSystemPromptForSession(onlySlotSession)).toBeUndefined();
+      expect(await service.promptForSession(onlySlotSession, '普通提问')).toBe('普通提问');
+
+      // /viewer-data returns server-resolved cardSlots ignoring spoofed query params
+      const app = Fastify();
+      registerOutputPluginRoutes(app, service);
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${baseSession.id}/output-plugins/viewer-data?requesterId=ou_fake&chatId=oc_fake`
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as {
+        cardSlots?: Record<string, { slots: Record<string, Array<{ items: Array<{ text: string }> }>> }>;
+      };
+      expect(body.cardSlots?.['standard-reply']?.slots['header-extra']?.[0]?.items[0]?.text).toContain('/100');
+      expect(body.cardSlots?.['standard-reply']?.slots.footer?.[0]?.items[0]?.text).toBe('Alice 累计交互 1 次');
+      expect(body.cardSlots?.['confirm-action']?.slots.footer?.[0]?.items[0]?.text).toBe('Alice 累计交互 1 次');
+
+      // Per-plugin sensitive context authorization (fail-closed mode + explicit grant/deny) & slotOwners pinning
+      await statsService.saveConfig({ requireExplicitPluginConsent: true });
+      const deniedRes = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${baseSession.id}/output-plugins/viewer-data`
+      });
+      expect(deniedRes.statusCode).toBe(200);
+      expect((deniedRes.json() as { cardSlots?: unknown }).cardSlots).toBeUndefined();
+
+      // Explicitly grant allowMemberStats + pin footer owner via PUT /api/output-plugins/config
+      const grantRes = await app.inject({
+        method: 'PUT',
+        url: '/api/output-plugins/config',
+        payload: {
+          plugins: { 'local:affinity-slot': true },
+          contextAccess: { 'local:affinity-slot': { allowMemberStats: true } },
+          slotOwners: { footer: 'local:affinity-slot' }
+        }
+      });
+      expect(grantRes.statusCode).toBe(200);
+      expect((grantRes.json() as { config: { slotOwners?: Record<string, string> } }).config.slotOwners?.footer)
+        .toBe('local:affinity-slot');
+
+      const grantedRes = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${baseSession.id}/output-plugins/viewer-data`
+      });
+      expect(grantedRes.statusCode).toBe(200);
+      expect((grantedRes.json() as { cardSlots?: Record<string, { slots: Record<string, Array<{ items: Array<{ text: string }> }>> }> })
+        .cardSlots?.['standard-reply']?.slots.footer?.[0]?.items[0]?.text).toBe('Alice 累计交互 1 次');
+
+      // Explicit deny revokes member stats even when requireExplicitPluginConsent is false
+      await statsService.saveConfig({ requireExplicitPluginConsent: false });
+      await service.saveGlobalConfig({
+        plugins: { 'local:affinity-slot': true },
+        contextAccess: { 'local:affinity-slot': { allowMemberStats: false } }
+      });
+      const revokedRes = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${baseSession.id}/output-plugins/viewer-data`
+      });
+      expect(revokedRes.statusCode).toBe(200);
+      expect((revokedRes.json() as { cardSlots?: unknown }).cardSlots).toBeUndefined();
+
+      await app.close();
+    } finally {
+      repos.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

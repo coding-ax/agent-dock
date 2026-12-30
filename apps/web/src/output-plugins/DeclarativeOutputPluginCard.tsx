@@ -10,8 +10,10 @@ import type {
   DeclarativeOutputPluginInteractionPayload,
   DeclarativeOutputPluginSpec,
   OutputPluginAccentTone,
-  OutputPluginMetadata
+  OutputPluginMetadata,
+  ResolvedCardSlotsBundle
 } from '@agent-dock/agent-dock-shared';
+import { CardSlotStrip } from './CardSlotsView';
 import { CustomSelect } from '../CustomSelect';
 import { Spinner } from '../Loaders';
 import { UserMessageTime } from '../SendTimeHint';
@@ -80,6 +82,7 @@ export const DeclarativeOutputPluginCard = memo(function DeclarativeOutputPlugin
   plugin,
   spec,
   answered,
+  cardSlots,
   disabled = false,
   disabledReason,
   submitting = false,
@@ -89,6 +92,7 @@ export const DeclarativeOutputPluginCard = memo(function DeclarativeOutputPlugin
   plugin: OutputPluginMetadata;
   spec: DeclarativeOutputPluginSpec;
   answered?: DeclarativeOutputPluginInteractionPayload;
+  cardSlots?: ResolvedCardSlotsBundle;
   disabled?: boolean;
   disabledReason?: string;
   submitting?: boolean;
@@ -162,6 +166,8 @@ export const DeclarativeOutputPluginCard = memo(function DeclarativeOutputPlugin
             dataAttr="plugin"
           />
         </div>
+        <CardSlotStrip bundle={cardSlots} slot="header-extra" className="border-b border-zinc-200/60 bg-zinc-50/40 px-3.5 py-1.5"/>
+        <CardSlotStrip bundle={cardSlots} slot="metrics" className="border-b border-zinc-200/60 bg-zinc-50/35 px-3.5 py-1.5"/>
         <div className="space-y-1.5 px-3.5 py-2.5 text-[12.5px] leading-5 text-zinc-700">
           {(answered.actionLabel || answered.actionValue) && (
             <div className="flex flex-wrap items-center gap-1.5">
@@ -189,7 +195,16 @@ export const DeclarativeOutputPluginCard = memo(function DeclarativeOutputPlugin
               {answered.note}
             </div>
           )}
+          {answered.actedOnBehalfOfDifferentRequester && (answered.requesterName?.trim() || answered.requesterId?.trim()) && (
+            <div className="text-[11.5px] text-zinc-500">
+              {L(
+                `原提问者：${answered.requesterName?.trim() || answered.requesterId}`,
+                `Original requester: ${answered.requesterName?.trim() || answered.requesterId}`
+              )}
+            </div>
+          )}
         </div>
+        <CardSlotStrip bundle={cardSlots} slot="footer" className="border-t border-zinc-200/60 bg-zinc-50/40 px-3.5 py-2"/>
       </section>
     );
   }
@@ -252,6 +267,7 @@ export const DeclarativeOutputPluginCard = memo(function DeclarativeOutputPlugin
               {plugin.name}
             </span>
           </div>
+          <CardSlotStrip bundle={cardSlots} slot="header-extra" className="mt-1.5"/>
           {spec.summary && (
             <p className="mb-0 mt-1 text-[12.5px] leading-5 text-zinc-600 [overflow-wrap:anywhere]">
               {spec.summary}
@@ -259,6 +275,7 @@ export const DeclarativeOutputPluginCard = memo(function DeclarativeOutputPlugin
           )}
         </div>
       </header>
+      <CardSlotStrip bundle={cardSlots} slot="metrics" className="border-b border-zinc-200/70 bg-zinc-50/40 px-4 py-2"/>
 
       <div className="space-y-3 px-4 py-3.5">
         {spec.kind !== 'form-card' && spec.fields.length > 0 && (
@@ -403,6 +420,7 @@ export const DeclarativeOutputPluginCard = memo(function DeclarativeOutputPlugin
           </button>
         </footer>
       )}
+      <CardSlotStrip bundle={cardSlots} slot="footer" className="border-t border-zinc-200/70 bg-zinc-50/40 px-4 py-2"/>
     </section>
   );
 });
@@ -417,6 +435,7 @@ export const DeclarativeOutputPluginInteractionCard = memo(function DeclarativeO
   payload: DeclarativeOutputPluginInteractionPayload;
   timestamp: string;
 }) {
+  const L = useBi();
   const isAssistant = payload.source === 'assistant';
   return (
     <div
@@ -481,6 +500,14 @@ export const DeclarativeOutputPluginInteractionCard = memo(function DeclarativeO
           {payload.note?.trim() && (
             <div className="rounded-lg border border-zinc-200/90 bg-zinc-50/90 px-2.5 py-1.5 text-[12.5px] text-zinc-800 whitespace-pre-wrap [overflow-wrap:anywhere]">
               {payload.note}
+            </div>
+          )}
+          {payload.actedOnBehalfOfDifferentRequester && (payload.requesterName?.trim() || payload.requesterId?.trim()) && (
+            <div className="text-[11.5px] text-zinc-500">
+              {L(
+                `原提问者：${payload.requesterName?.trim() || payload.requesterId}`,
+                `Original requester: ${payload.requesterName?.trim() || payload.requesterId}`
+              )}
             </div>
           )}
         </div>

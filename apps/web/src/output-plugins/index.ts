@@ -1,4 +1,5 @@
 export * from './types';
+export * from './CardSlotsView';
 export * from './PluginIcon';
 export * from './ConfirmActionCard';
 export * from './DeclarativeOutputPluginCard';

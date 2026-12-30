@@ -19,6 +19,7 @@ import {
   runLarkMessageSticker
 } from './lark/message-cli.js';
 import { runLarkWatchList, runLarkWatchTest } from './lark/watch/cli.js';
+import { runLarkMemberStats } from './lark/member-stats-cli.js';
 import {
   LarkAvatarCliError,
   runLarkAvatarChats, runLarkAvatarConfigSet, runLarkAvatarConfigShow, runLarkAvatarDiagnostics,
@@ -51,6 +52,7 @@ import {
   AgentGroupToolCliError,
   runGroupBots,
   runGroupMembers,
+  runGroupMemberStats,
   runGroupMessage,
   runGroupMessages,
   runGroupPeers,
@@ -352,6 +354,7 @@ async function main() {
     larkMessageSticker: async (fileKey, options) => { process.stdout.write(await runLarkMessageSticker(fileKey, options)); },
     larkWatchList: async options => { process.stdout.write(await runLarkWatchList(options)); },
     larkWatchTest: async (ruleId, options) => { process.stdout.write(await runLarkWatchTest(ruleId, options)); },
+    larkMemberStats: async options => { process.stdout.write(await runLarkMemberStats(options)); },
     larkAvatarSend: async options => { process.stdout.write(await runLarkAvatarSend(options)); },
     larkAvatarDownloadImage: async options => { process.stdout.write(await runLarkAvatarDownloadImage(options)); },
     larkAvatarDiagnostics: async options => { process.stdout.write(await runLarkAvatarDiagnostics(options)); },
@@ -373,6 +376,7 @@ async function main() {
     groupSelf: async () => { output(await runGroupSelf()); },
     groupPeers: async () => { output(await runGroupPeers()); },
     groupMembers: async () => { output(await runGroupMembers()); },
+    groupMemberStats: async options => { output(await runGroupMemberStats(options)); },
     groupBots: async () => { output(await runGroupBots()); },
     groupMessages: async options => { output(await runGroupMessages(options)); },
     groupMessage: async messageId => { output(await runGroupMessage(messageId)); },

@@ -24,6 +24,8 @@ import { buildApp } from './app.js';
 import { getCachedAgentModels, getVerifiedCachedAgentModelIds, invalidateAgentModelsCache } from './agent-models.js';
 import { createHandoverLookup, createLarkSessionBindingLookup } from './lark/handover-binding.js';
 import { getSessionReplyMode, LarkAgentToolCapabilityRegistry, LarkAgentToolsService, loadOrCreateGroupToolsSigningSecret, resolveActiveLarkReplyContextWithMode } from './lark/agent-tools.js';
+import { ChatMemberStatsService } from './chat-member-stats.js';
+import { readLarkSessionInitiator } from './lark/mention.js';
 import { LarkTurnTracker } from './lark/turn-tracker.js';
 import { toLarkBotAuthInput } from './lark/auth.js';
 import { readLarkConfigs } from './lark/config.js';
@@ -138,13 +140,15 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
   try { groupToolsSigningSecret = await loadOrCreateGroupToolsSigningSecret(repos.config); }
   catch (error) { repos.close(); dbLock.release(); throw error; }
   const larkTurnTracker = new LarkTurnTracker();
+  const chatMemberStats = new ChatMemberStatsService({ repo: repos.chatMemberStats, config: repos.config });
   let assistant: AssistantService | undefined;
   const capabilities = new LarkAgentToolCapabilityRegistry(repos.sessions, localApiBaseUrl(config), groupToolsSigningSecret);
   capabilities.useHandoverLookup(createHandoverLookup(repos.config, repos.channelMappings, () => assistant?.lifecycle.lineage() ?? []));
   const agentTools = new LarkAgentToolsService(capabilities, repos.config, {
     env,
     groupToolsCommand: options.groupToolsCommand,
-    onGroupSent: record => larkTurnTracker.recordGroupSend(record)
+    onGroupSent: record => larkTurnTracker.recordGroupSend(record),
+    chatMemberStats
   });
   let outputPlugins: OutputPluginService | undefined;
   let askUserQuestion: AskUserQuestionService | undefined;
@@ -195,12 +199,56 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
       return outputPlugins ? outputPlugins.promptForSession(session, withAssistant, origin, { taskId: context?.taskId }) : withAssistant;
     }
   });
+  const outputPluginLarkBindingLookup = createLarkSessionBindingLookup(
+    repos.config,
+    repos.channelMappings,
+    id => runtime.getSession(id),
+    () => assistant?.lifecycle.lineage() ?? []
+  );
   outputPlugins = new OutputPluginService({
     config: repos.config,
     channelMappings: repos.channelMappings,
     runtime,
     env,
     askUserQuestionPromptMode: config.askUserQuestionPromptMode,
+    chatMemberStats,
+    resolveSessionViewerContext: async sessionId => {
+      const session = await runtime.getSession(sessionId).catch(() => undefined);
+      if (!session) return undefined;
+      const binding = await outputPluginLarkBindingLookup(sessionId).catch(() => undefined);
+      if (binding) {
+        const scopeRequesterId = binding.scope?.startsWith('user:')
+          ? binding.scope.slice('user:'.length).trim() || undefined
+          : binding.chatType === 'p2p' && binding.receiveIdType === 'open_id' && binding.chatId.startsWith('ou_')
+            ? binding.chatId
+            : undefined;
+        const requesterId = await readLarkSessionInitiator({
+          sessionId,
+          turnTracker: larkTurnTracker,
+          cardMappings: repos.channelMappings,
+          lineage: assistant?.lifecycle.lineage() ?? []
+        }).catch(() => undefined) ?? binding.ownerOpenId ?? scopeRequesterId;
+        const memberStats = requesterId
+          ? await chatMemberStats.getMemberStats('lark', binding.chatId, requesterId).catch(() => undefined)
+          : undefined;
+        return {
+          channel: 'lark',
+          appId: binding.appId,
+          chatId: binding.chatId,
+          chatType: binding.chatType,
+          sessionId,
+          ...(requesterId ? { requesterId } : {}),
+          ...(memberStats?.senderName ? { requesterName: memberStats.senderName } : {}),
+          locale: getActiveServerLocale()
+        };
+      }
+      return {
+        channel: 'web',
+        chatType: 'web',
+        sessionId,
+        locale: getActiveServerLocale()
+      };
+    },
     resolveTurnChannel: (session, origin, context) => {
       if (session.source === 'lark' || origin === 'lark' || origin === 'emoji') return 'lark';
       if (context?.taskId && larkTurnTracker.isLarkOwnedTask(context.taskId)) return 'lark';
@@ -703,7 +751,7 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
         return false;
       }
     });
-    app = await buildApp(runtime, { webRoot, webAuth, shareLinks, schedules, instanceId, config: repos.config, env, startupFlags: { ...(listeningDisabledSource ? { listeningDisabledSource } : {}), ...(localOnlySource ? { localOnlySource } : {}) }, ...(options.loggerStream ? { loggerStream: options.loggerStream } : {}), discoverBuiltinAgents: () => builtinAgents(config.defaultCwd, { refresh: true }), ...(assistant ? { assistant } : {}), ...(selfUpdate ? { selfUpdate } : {}), system: { keepAwake, locale: localeService, ...(autostart ? { autostart } : {}) }, executionEngine, nodes, llm: { service: llm }, voice, sideChatConfig, outputPlugins, askUserQuestion, notifications, boards, copilotHub, projectSummaries, themes, taskRecovery, lark: { env, config: repos.config, agents: repos.agents, cardMappings: repos.channelMappings, runtime, agentTools, turnTracker: larkTurnTracker, listeningDisabled, ...(listeningDisabledSource ? { listeningDisabledSource } : {}), onHandoverCacheSyncReady: sync => { larkHandoverRuntimeSync = sync; }, onTaskMutatedHandlerReady: handler => { larkTaskMutatedHook = handler; } }, larkAvatar });
+    app = await buildApp(runtime, { webRoot, webAuth, shareLinks, schedules, instanceId, config: repos.config, env, startupFlags: { ...(listeningDisabledSource ? { listeningDisabledSource } : {}), ...(localOnlySource ? { localOnlySource } : {}) }, ...(options.loggerStream ? { loggerStream: options.loggerStream } : {}), discoverBuiltinAgents: () => builtinAgents(config.defaultCwd, { refresh: true }), ...(assistant ? { assistant } : {}), ...(selfUpdate ? { selfUpdate } : {}), system: { keepAwake, locale: localeService, ...(autostart ? { autostart } : {}) }, executionEngine, nodes, llm: { service: llm }, voice, sideChatConfig, outputPlugins, askUserQuestion, notifications, boards, copilotHub, projectSummaries, themes, taskRecovery, lark: { env, config: repos.config, agents: repos.agents, cardMappings: repos.channelMappings, runtime, agentTools, turnTracker: larkTurnTracker, chatMemberStats, listeningDisabled, ...(listeningDisabledSource ? { listeningDisabledSource } : {}), onHandoverCacheSyncReady: sync => { larkHandoverRuntimeSync = sync; }, onTaskMutatedHandlerReady: handler => { larkTaskMutatedHook = handler; } }, larkAvatar });
     // 先静默 Fastify 在 listen 回调里自动打印的 "Server listening at ..."，
     // 待回环 /health 实例归属自检真正通过后再恢复日志并输出，杜绝任何假成功日志。
     const previousLogLevel = typeof app.log.level === 'string' ? app.log.level : undefined;

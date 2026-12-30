@@ -39,17 +39,20 @@ export class OutputPluginRegistry {
 
   register<TSpec, TInteraction>(plugin: OutputPluginDefinition<TSpec, TInteraction>): void {
     const id = normalizeOutputPluginId(plugin.id);
+    const isCardSlotOnly = plugin.syntaxKind === 'card-slot';
     const tagLower = plugin.tagName.trim().toLowerCase();
     if (!id) throw new Error('Output plugin id must not be empty');
-    if (!tagLower) throw new Error(`Output plugin ${id} must declare a non-empty tagName`);
+    if (!isCardSlotOnly && !tagLower) throw new Error(`Output plugin ${id} must declare a non-empty tagName`);
 
     const existingId = this.pluginsById.get(id);
     if (existingId) {
       throw new Error(`Duplicate output plugin id: ${id}`);
     }
-    const existingTag = this.pluginsByTag.get(tagLower);
-    if (existingTag) {
-      throw new Error(`Output plugin tagName <${plugin.tagName}> conflicts with existing plugin ${existingTag.id}`);
+    if (!isCardSlotOnly && tagLower) {
+      const existingTag = this.pluginsByTag.get(tagLower);
+      if (existingTag) {
+        throw new Error(`Output plugin tagName <${plugin.tagName}> conflicts with existing plugin ${existingTag.id}`);
+      }
     }
     if (plugin.interactionOrigin) {
       const existingOrigin = this.pluginsByOrigin.get(plugin.interactionOrigin);
@@ -60,7 +63,9 @@ export class OutputPluginRegistry {
 
     const normalizedPlugin = (id === plugin.id ? plugin : { ...plugin, id }) as OutputPluginDefinition;
     this.pluginsById.set(id, normalizedPlugin);
-    this.pluginsByTag.set(tagLower, normalizedPlugin);
+    if (!isCardSlotOnly && tagLower) {
+      this.pluginsByTag.set(tagLower, normalizedPlugin);
+    }
     if (normalizedPlugin.interactionOrigin) {
       this.pluginsByOrigin.set(normalizedPlugin.interactionOrigin, normalizedPlugin);
     }
@@ -71,7 +76,10 @@ export class OutputPluginRegistry {
     const existing = this.pluginsById.get(id);
     if (!existing || existing.builtin) return false;
     this.pluginsById.delete(id);
-    this.pluginsByTag.delete(existing.tagName.trim().toLowerCase());
+    const existingTagLower = existing.tagName.trim().toLowerCase();
+    if (existing.syntaxKind !== 'card-slot' && existingTagLower) {
+      this.pluginsByTag.delete(existingTagLower);
+    }
     if (existing.interactionOrigin) {
       this.pluginsByOrigin.delete(existing.interactionOrigin);
     }
@@ -154,6 +162,8 @@ export class OutputPluginRegistry {
         ...(plugin.protocolExample ? { protocolExample: plugin.protocolExample } : {}),
         ...(plugin.interactionOrigin ? { interactionOrigin: plugin.interactionOrigin } : {}),
         ...(plugin.declarative ? { declarative: plugin.declarative } : {}),
+        ...(plugin.viewerData ? { viewerData: plugin.viewerData } : {}),
+        ...(plugin.cardSlots?.length ? { cardSlots: plugin.cardSlots } : {}),
         ...(plugin.sourcePath ? { sourcePath: plugin.sourcePath } : {}),
         promptInstruction: resolvePluginPromptInstruction(plugin, context)
       };
@@ -179,7 +189,7 @@ export class OutputPluginRegistry {
   ): OutputPluginParseResult | null {
     if (!text) return null;
     const candidates = this.resolveCandidates(enabledPluginIds)
-      .filter(plugin => plugin.syntaxKind !== 'markdown-blocks');
+      .filter(plugin => plugin.syntaxKind !== 'markdown-blocks' && plugin.syntaxKind !== 'card-slot');
     if (!candidates.length) return null;
 
     const lower = text.toLowerCase();
@@ -205,7 +215,7 @@ export class OutputPluginRegistry {
   ): OutputPluginDefinition | undefined {
     if (!text) return undefined;
     const candidates = this.resolveCandidates(enabledPluginIds)
-      .filter(plugin => plugin.syntaxKind !== 'markdown-blocks');
+      .filter(plugin => plugin.syntaxKind !== 'markdown-blocks' && plugin.syntaxKind !== 'card-slot');
     if (!candidates.length) return undefined;
     const lower = text.toLowerCase();
     const masked = maskProtectedMarkdown(text);
@@ -229,7 +239,7 @@ export class OutputPluginRegistry {
   ): OutputPluginStreamingSplit {
     if (!text) return { kind: 'none', proseText: '' };
     const candidates = this.resolveCandidates(enabledPluginIds)
-      .filter(plugin => plugin.syntaxKind !== 'markdown-blocks');
+      .filter(plugin => plugin.syntaxKind !== 'markdown-blocks' && plugin.syntaxKind !== 'card-slot');
     if (!candidates.length) return { kind: 'none', proseText: text };
 
     const masked = maskProtectedMarkdown(text);

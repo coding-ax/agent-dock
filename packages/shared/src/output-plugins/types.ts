@@ -3,6 +3,18 @@ import {
   DEFAULT_ASK_USER_QUESTION_CONFIG,
   type AskUserQuestionPromptMode
 } from '../ask-user-question.js';
+import {
+  cardSlotNames,
+  declarativeCardSlotContributionSchema,
+  type CardSlotHostKind,
+  type CardSlotName,
+  type DeclarativeCardSlotContribution
+} from './card-slots.js';
+import {
+  declarativeViewerDataConfigSchema,
+  type DeclarativeViewerDataConfig,
+  type OutputPluginResolvedViewerData
+} from './viewer-context.js';
 
 /** 首个内置纯 XML 交互插件（AskUserQuestion）的规范 ID。 */
 export const BUILTIN_ASK_USER_QUESTION_PLUGIN_ID = 'builtin:ask-user-question';
@@ -109,7 +121,7 @@ export function formatOutputPluginInteractionSourceLabel(
   return actor ? `网页端 · ${actor}` : '网页端';
 }
 
-export const declarativePluginKinds = ['action-card', 'form-card', 'info-card'] as const;
+export const declarativePluginKinds = ['action-card', 'form-card', 'info-card', 'card-slot'] as const;
 export type DeclarativePluginKind = (typeof declarativePluginKinds)[number];
 
 export const declarativeActionStyles = ['primary', 'default', 'danger'] as const;
@@ -149,7 +161,7 @@ export const declarativeOutputPluginManifestSchema = z.object({
   name: z.string().trim().min(1).max(80),
   description: z.string().trim().min(1).max(400),
   icon: z.string().trim().min(1).max(60).default('puzzle'),
-  tagName: z.string().trim().regex(OUTPUT_PLUGIN_TAG_NAME_REGEX, 'XML 标签名必须以 agentdock- 开头且仅含小写字母、数字和连字符'),
+  tagName: z.string().trim().regex(OUTPUT_PLUGIN_TAG_NAME_REGEX, 'XML 标签名必须以 agentdock- 开头且仅含小写字母、数字和连字符').optional(),
   version: z.string().trim().min(1).max(32).default('1.0.0'),
   defaultEnabled: z.boolean().default(false),
   kind: z.enum(declarativePluginKinds),
@@ -159,10 +171,38 @@ export const declarativeOutputPluginManifestSchema = z.object({
   responseTemplate: z.string().trim().min(1).max(2_000).optional(),
   supportedChannels: z.array(z.enum(outputPluginChannels)).max(outputPluginChannels.length).optional(),
   unsupportedChannels: z.array(z.enum(outputPluginChannels)).max(outputPluginChannels.length).optional(),
-  card: declarativePluginCardDefaultsSchema.optional()
+  card: declarativePluginCardDefaultsSchema.optional(),
+  viewerData: declarativeViewerDataConfigSchema.optional(),
+  /** 挂载到内置/声明式宿主卡片的命名只读插槽列表（零 eval、服务端按可信身份与统计填充）。 */
+  cardSlots: z.array(declarativeCardSlotContributionSchema).max(6).optional()
+}).superRefine((manifest, ctx) => {
+  if (manifest.kind === 'card-slot') {
+    if (!manifest.cardSlots?.length) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['cardSlots'],
+        message: 'kind="card-slot" 插件必须声明至少 1 项 cardSlots'
+      });
+    }
+  } else if (!manifest.tagName?.trim()) {
+    ctx.addIssue({
+      code: z.ZodIssueCode.custom,
+      path: ['tagName'],
+      message: '独立卡片插件必须声明以 agentdock- 开头的 XML tagName'
+    });
+  }
 });
 
 export type DeclarativeOutputPluginManifest = z.infer<typeof declarativeOutputPluginManifestSchema>;
+export type DeclarativeOutputPluginManifestInput = z.input<typeof declarativeOutputPluginManifestSchema>;
+
+/** 按插件 ID 映射到卡片插槽宿主类型。 */
+export function cardSlotHostForOutputPlugin(pluginId: string): CardSlotHostKind {
+  const canonical = normalizeOutputPluginId(pluginId);
+  if (canonical === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID) return 'ask-user-question';
+  if (canonical === BUILTIN_CONFIRM_ACTION_PLUGIN_ID) return 'confirm-action';
+  return 'declarative-card';
+}
 
 export interface OutputPluginCapabilities {
   web: boolean;
@@ -178,8 +218,8 @@ export interface OutputPluginMetadata {
   description: string;
   icon: OutputPluginIconName;
   tagName: string;
-  /** 输出语法形态：默认 `xml`（末尾裸 XML 标签），`markdown-blocks` 表示围栏 Markdown 块（如 ```metrics / ```steps）。 */
-  syntaxKind?: 'xml' | 'markdown-blocks';
+  /** 输出语法形态：默认 `xml`（末尾裸 XML 标签），`markdown-blocks` 表示围栏 Markdown 块，`card-slot` 表示仅挂载宿主卡片命名插槽（零模型提示词注入）。 */
+  syntaxKind?: 'xml' | 'markdown-blocks' | 'card-slot';
   defaultEnabled: boolean;
   version: string;
   builtin: boolean;
@@ -192,6 +232,10 @@ export interface OutputPluginMetadata {
   protocolExample?: string;
   interactionOrigin?: string;
   declarative?: DeclarativeOutputPluginManifest;
+  /** 显式声明本插件卡片的服务端 viewer 数据注入契约（白名单数据源、可写字段与回调操作者策略）。 */
+  viewerData?: DeclarativeViewerDataConfig;
+  /** 显式声明本插件挂载到宿主卡片的命名只读插槽列表。 */
+  cardSlots?: DeclarativeCardSlotContribution[];
   sourcePath?: string;
 }
 
@@ -251,15 +295,38 @@ export interface OutputPluginDefinition<TSpec = unknown, TInteraction = unknown>
   extractSearchText?(spec: TSpec): string;
   /** 供时间线 Cmd+F 提取交互回显可见文本。 */
   extractInteractionSearchText?(payload: TInteraction): string;
+  /**
+   * 可选：基于服务端可信 viewer 上下文与受控只读数据源水合卡片 Spec（零 eval、纯函数、不修改入参）。
+   * 声明式插件根据 manifest.viewerData 自动挂载此契约；Web / Desktop / Lark 共用一致语义。
+   */
+  hydrateSpecForViewer?(spec: TSpec, data: OutputPluginResolvedViewerData): TSpec;
 }
 
-/** 全局默认开关配置（落库 `output_plugins.config`）。 */
+/** 单插件高敏上下文访问授权配置（参照 OpenClaw 按插件粒度授信模型）。 */
+export const outputPluginContextAccessSchema = z.object({
+  allowMemberStats: z.boolean().optional()
+});
+
+export type OutputPluginContextAccess = z.infer<typeof outputPluginContextAccessSchema>;
+
+export const outputPluginSlotOwnersSchema = z.partialRecord(
+  z.enum(cardSlotNames),
+  z.string().trim().min(1).max(160)
+);
+
+/** 全局默认开关与策略配置（落库 `output_plugins.config`）。 */
 export const outputPluginsGlobalConfigSchema = z.object({
-  plugins: z.record(z.string().min(1), z.boolean()).default({})
+  plugins: z.record(z.string().min(1), z.boolean()).default({}),
+  /** 按插件 ID 细粒度控制敏感上下文访问授权（如 `allowMemberStats: true/false`）。 */
+  contextAccess: z.record(z.string().min(1), outputPluginContextAccessSchema).optional(),
+  /** 可选命名卡片插槽的显式独占归属插件 ID（参照 OpenClaw `plugins.slots.<name>`）。 */
+  slotOwners: outputPluginSlotOwnersSchema.optional()
 });
 
 export interface OutputPluginsGlobalConfig {
   plugins: Record<string, boolean>;
+  contextAccess?: Record<string, OutputPluginContextAccess>;
+  slotOwners?: Partial<Record<CardSlotName, string>>;
 }
 
 /** 会话级插件开关覆写映射：boolean 表示显式覆写，null/缺省表示跟随全局默认。 */
@@ -376,6 +443,8 @@ export function normalizeGlobalOutputPluginsConfig(
   legacyAskUserQuestionXmlEnabled?: boolean
 ): OutputPluginsGlobalConfig {
   const plugins: Record<string, boolean> = {};
+  const contextAccess: Record<string, OutputPluginContextAccess> = {};
+  const slotOwners: Partial<Record<CardSlotName, string>> = {};
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     const record = raw as Record<string, unknown>;
     const sourceMap = record.plugins && typeof record.plugins === 'object' && !Array.isArray(record.plugins)
@@ -387,6 +456,27 @@ export function normalizeGlobalOutputPluginsConfig(
         const normalizedId = normalizeOutputPluginId(key);
         if (!normalizedId) continue;
         plugins[normalizedId] = value;
+      }
+    }
+    if (record.contextAccess && typeof record.contextAccess === 'object' && !Array.isArray(record.contextAccess)) {
+      for (const [key, value] of Object.entries(record.contextAccess as Record<string, unknown>)) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+        const normalizedId = normalizeOutputPluginId(key);
+        if (!normalizedId) continue;
+        const allowMemberStats = (value as Record<string, unknown>).allowMemberStats;
+        if (typeof allowMemberStats === 'boolean') {
+          contextAccess[normalizedId] = { allowMemberStats };
+        }
+      }
+    }
+    if (record.slotOwners && typeof record.slotOwners === 'object' && !Array.isArray(record.slotOwners)) {
+      for (const slot of cardSlotNames) {
+        const ownerRaw = (record.slotOwners as Record<string, unknown>)[slot];
+        if (typeof ownerRaw !== 'string' || !ownerRaw.trim()) continue;
+        const normalizedOwner = normalizeOutputPluginId(ownerRaw);
+        if (normalizedOwner) {
+          slotOwners[slot] = normalizedOwner;
+        }
       }
     }
     if (
@@ -402,7 +492,11 @@ export function normalizeGlobalOutputPluginsConfig(
   ) {
     plugins[BUILTIN_ASK_USER_QUESTION_PLUGIN_ID] = legacyAskUserQuestionXmlEnabled;
   }
-  return { plugins };
+  return {
+    plugins,
+    ...(Object.keys(contextAccess).length > 0 ? { contextAccess } : {}),
+    ...(Object.keys(slotOwners).length > 0 ? { slotOwners } : {})
+  };
 }
 
 /**

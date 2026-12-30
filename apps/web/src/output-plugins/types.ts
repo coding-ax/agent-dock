@@ -1,10 +1,11 @@
 import type { ReactNode } from 'react';
-import type { OutputPluginMetadata } from '@agent-dock/agent-dock-shared';
+import type { OutputPluginMetadata, ResolvedCardSlotsBundle } from '@agent-dock/agent-dock-shared';
 
 export interface WebOutputPluginCardProps<TSpec = unknown, TInteraction = unknown> {
   plugin: OutputPluginMetadata;
   spec: TSpec;
   answered?: TInteraction;
+  cardSlots?: ResolvedCardSlotsBundle;
   disabled?: boolean;
   disabledReason?: string;
   submitting?: boolean;

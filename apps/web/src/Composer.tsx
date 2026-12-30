@@ -45,7 +45,7 @@ export interface ComposerOutputPluginItem {
   description: string;
   icon: string;
   tagName: string;
-  syntaxKind?: 'xml' | 'markdown-blocks';
+  syntaxKind?: 'xml' | 'markdown-blocks' | 'card-slot';
   defaultEnabled?: boolean;
   builtin: boolean;
   /** 本会话或草稿当前生效状态。 */

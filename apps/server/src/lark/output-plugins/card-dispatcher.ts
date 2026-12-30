@@ -1,14 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
+  cardSlotHostForOutputPlugin,
   normalizeOutputPluginId,
   now,
+  type CardSlotHostKind,
+  type CardSlotLifecyclePhase,
   type ChannelMappingRepository,
   type Locale,
-  type OutputPluginRegistry
+  type OutputPluginRegistry,
+  type OutputPluginResolvedViewerData,
+  type OutputPluginViewerCardSnapshot,
+  type OutputPluginViewerContext,
+  type ResolvedCardSlotsBundle
 } from '@agent-dock/agent-dock-shared';
 import { getActiveServerLocale } from '../../locale-service.js';
 import { LARK_ASK_CARD_CHANNEL } from '../ask-user-question-card.js';
+import { resolveLarkCardSlotsSafely, withLarkCardSlots } from '../card-slots.js';
 import {
   LarkServiceError,
   normalizeLarkMentionOpenId,
@@ -58,6 +66,26 @@ export interface DispatchLarkOutputPluginCardInput {
   sourceBadge?: LarkCardSourceBadge;
   /** 可选：卡片顶部要精确 @ 的人类用户 open_id（ou_*），并持久化以供跨端锁定同步复用。 */
   mentionOpenId?: string;
+  /** 可选：服务端可信的原始提问者 open_id（ou_*），与后续回调点击操作者区分记录。 */
+  requesterOpenId?: string;
+  /** 可选：服务端可信的原始提问者显示名。 */
+  requesterName?: string;
+  /** 可选：服务端可信的运行时查看者/提问者上下文（供声明式插件注入动态数据）。 */
+  viewerContext?: OutputPluginViewerContext;
+  /** 可选：服务端动态数据水合钩子（通常来自 `OutputPluginService.resolveSpecForViewer`）。 */
+  resolveViewerSpec?: (
+    pluginId: string,
+    spec: unknown,
+    viewerContext: OutputPluginViewerContext
+  ) => Promise<{ spec: unknown; data: OutputPluginResolvedViewerData; hydrated: boolean }>;
+  /** 可选：水合快照落盘钩子（供 Web / Desktop 读取与飞书一致的服务端渲染结果）。 */
+  onViewerSnapshot?: (snapshot: OutputPluginViewerCardSnapshot) => Promise<void> | void;
+  /** 可选：命名卡片插槽解析钩子（挂入 header-extra / metrics / footer，异常隔离绝不阻塞发卡）。 */
+  resolveCardSlots?: (input: {
+    host: CardSlotHostKind;
+    phase: CardSlotLifecyclePhase;
+    requesterContext: OutputPluginViewerContext;
+  }) => Promise<ResolvedCardSlotsBundle | undefined>;
   locale?: Locale;
   /** 可选：主会话当前时刻在途进行中的任务快照（仅主会话传入；轻巧附着在交互卡片底部，不破坏表单/按钮布局）。 */
   runningTasks?: readonly LarkRunningTask[];
@@ -188,23 +216,71 @@ export async function dispatchLarkOutputPluginCard(
     const isAsk = canonicalId === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID;
     const cardId = `${isAsk ? 'askc' : 'outpc'}_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const mentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId);
+    const requesterOpenId = normalizeLarkMentionOpenId(input.requesterOpenId ?? input.viewerContext?.requesterId);
+    const effectiveLocale = input.locale ?? input.viewerContext?.locale ?? getActiveServerLocale();
+    const baseViewerContext: OutputPluginViewerContext = {
+      channel: 'lark',
+      appId: input.appId,
+      chatId: targetChatId,
+      chatType: input.chatType === 'p2p' ? 'p2p' : 'group',
+      ...(input.threadId?.trim() ? { threadId: input.threadId.trim() } : {}),
+      sessionId,
+      ...(taskId ? { taskId } : {}),
+      ...(requesterOpenId ? { requesterId: requesterOpenId } : {}),
+      ...(input.requesterName?.trim() ? { requesterName: input.requesterName.trim() } : {}),
+      ...input.viewerContext,
+      locale: effectiveLocale
+    };
+
+    let effectiveSpec: unknown = input.spec;
+    let resolvedViewerData: OutputPluginResolvedViewerData | undefined;
+    let didHydrateViewerSpec = false;
+    if (plugin.hydrateSpecForViewer && plugin.viewerData) {
+      if (input.resolveViewerSpec) {
+        const resolved = await input.resolveViewerSpec(canonicalId, input.spec, baseViewerContext);
+        effectiveSpec = resolved.spec;
+        resolvedViewerData = resolved.data;
+        didHydrateViewerSpec = resolved.hydrated;
+      } else {
+        resolvedViewerData = {
+          context: baseViewerContext,
+          resolvedAt: now()
+        };
+        effectiveSpec = plugin.hydrateSpecForViewer(input.spec, resolvedViewerData);
+        didHydrateViewerSpec = true;
+      }
+    }
+    const finalViewerContext = resolvedViewerData?.context ?? baseViewerContext;
+    const resolvedRequesterName = finalViewerContext.requesterName?.trim() || input.requesterName?.trim() || undefined;
+
     const cardBuildInput = {
       cardId,
       plugin,
-      spec: input.spec,
+      spec: effectiveSpec,
       sessionId,
       webBaseUrl: input.webBaseUrl,
       ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
       ...(mentionOpenId ? { mentionOpenId } : {}),
-      locale: input.locale ?? getActiveServerLocale()
+      viewerContext: finalViewerContext,
+      locale: effectiveLocale
     };
     const rawCard = withLarkCardMention(adapter.buildCard(cardBuildInput), mentionOpenId);
-    const card = input.runningTasks?.length
+    const withRunning = input.runningTasks?.length
       ? withLarkCardRunningTasks(rawCard, input.runningTasks, {
           webBaseUrl: input.webBaseUrl,
           locale: cardBuildInput.locale
         })
       : rawCard;
+    const resolvedSlots = await resolveLarkCardSlotsSafely(
+      input.resolveCardSlots
+        ? () => input.resolveCardSlots!({
+            host: cardSlotHostForOutputPlugin(canonicalId),
+            phase: 'pending',
+            requesterContext: finalViewerContext
+          })
+        : undefined
+    );
+    const card = resolvedSlots ? withLarkCardSlots(withRunning, resolvedSlots) : withRunning;
     const idempotencyKey = buildLarkOutputPluginCardIdempotencyKey(dedupKey);
 
     const deliverCard = (payloadCard: Record<string, unknown>, idemKey: string) => (
@@ -291,13 +367,31 @@ export async function dispatchLarkOutputPluginCard(
       ...(taskId ? { taskId } : {}),
       instanceId: widgetId,
       ...(isAsk ? { questionId: widgetId } : {}),
-      spec: input.spec,
+      spec: effectiveSpec,
       ...(input.webBaseUrl ? { webBaseUrl: input.webBaseUrl } : {}),
       ...(mentionOpenId ? { mentionOpenId } : {}),
+      ...(requesterOpenId ? { requesterOpenId } : {}),
+      ...(resolvedRequesterName ? { requesterName: resolvedRequesterName } : {}),
+      ...(didHydrateViewerSpec ? { viewerContext: finalViewerContext } : {}),
       createdAt: now()
     };
 
     input.onDispatched?.(record);
+
+    if (didHydrateViewerSpec && input.onViewerSnapshot) {
+      try {
+        await input.onViewerSnapshot({
+          pluginId: canonicalId,
+          instanceId: widgetId,
+          spec: effectiveSpec,
+          viewerContext: finalViewerContext,
+          ...(resolvedViewerData?.memberStats ? { memberStats: resolvedViewerData.memberStats } : {}),
+          resolvedAt: resolvedViewerData?.resolvedAt ?? record.createdAt
+        });
+      } catch {
+        // 快照写入失败不影响已成功发送的飞书卡片
+      }
+    }
 
     if (input.cardMappings) {
       const channel = cardChannelForOutputPlugin(canonicalId);

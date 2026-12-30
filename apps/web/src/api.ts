@@ -31,6 +31,7 @@ import type {
   AutoUpdateSkipReason,
   AutoUpdateWindow,
   AutoUpdateWorkloadSnapshot,
+  CardSlotHostKind,
   ChannelReplyContext,
   CwdPolicyWarning,
   ConfirmActionDecision,
@@ -65,8 +66,11 @@ import type {
   LarkSuperagentSubtaskVisibility,
   ModelRouteRule,
   OutputPluginCatalogItem,
+  OutputPluginViewerCardSnapshot,
+  OutputPluginViewerContext,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
+  ResolvedCardSlotsBundle,
   RouteFallbackEntry,
   RouteFallbackTarget,
   RoutingCircuitBreakerStatus,
@@ -206,6 +210,7 @@ export type {
   AssistantCwdPolicyState,
   AssistantRoutingPolicy,
   AssistantRoutingPolicyState,
+  CardSlotHostKind,
   ChannelReplyContext,
   CwdPolicyWarning,
   ConfirmActionDecision,
@@ -240,8 +245,11 @@ export type {
   LarkSuperagentSubtaskVisibility,
   ModelRouteRule,
   OutputPluginCatalogItem,
+  OutputPluginViewerCardSnapshot,
+  OutputPluginViewerContext,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
+  ResolvedCardSlotsBundle,
   RouteFallbackEntry,
   RouteFallbackTarget,
   RoutingCircuitBreakerStatus,
@@ -3011,6 +3019,12 @@ export const api = {
   reloadOutputPlugins: () => json<OutputPluginsCatalogSnapshot>('/api/output-plugins/reload', { method: 'POST' }),
   sessionOutputPluginInteractions: (sessionId: string) =>
     json<{ items: Array<{ pluginId: string; instanceId: string; payload: unknown }> }>(buildSessionApiUrl(sessionId, '/output-plugins/interactions')),
+  sessionOutputPluginViewerData: (sessionId: string) =>
+    json<{
+      context?: OutputPluginViewerContext;
+      items: OutputPluginViewerCardSnapshot[];
+      cardSlots?: Partial<Record<CardSlotHostKind, ResolvedCardSlotsBundle>>;
+    }>(buildSessionApiUrl(sessionId, '/output-plugins/viewer-data')),
   interactOutputPlugin: async (
     sessionId: string,
     pluginId: string,

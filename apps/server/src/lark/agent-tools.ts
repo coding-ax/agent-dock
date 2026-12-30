@@ -16,6 +16,7 @@ import {
   type Session,
   type SessionRepository
 } from '@agent-dock/agent-dock-shared';
+import type { ChatMemberStatsService } from '../chat-member-stats.js';
 import { DESKTOP_CLI_COMMAND_ENV, isElectronExecutable, posixShellQuote, windowsCmdLiteralQuote } from '../desktop-bridge.js';
 import { parseLarkMessageContent } from './message-content.js';
 import { larkCredentialFingerprint, toLarkBotAuthInput } from './auth.js';
@@ -247,6 +248,8 @@ export interface LarkAgentToolsOptions {
   /** 可选覆盖护栏状态实例或时钟函数（便于单测确定性验证冷却、限频与去重窗口）。 */
   expressiveGuard?: LarkExpressiveGuard;
   now?: () => number;
+  /** 可选群成员交互统计只读服务（严格按当前会话绑定的 chatId 隔离查询）。 */
+  chatMemberStats?: Pick<ChatMemberStatsService, 'listChatMemberStats'>;
 }
 
 type ToolContext = LarkAgentSessionBinding & { config: StoredLarkConfig; client: LarkGroupToolClient };
@@ -564,6 +567,36 @@ export class LarkAgentToolsService {
 
   async members(token?: string) {
     return this.membersFor(await this.context(token));
+  }
+
+  /**
+   * 只读查询当前会话所属群聊的成员交互统计与确定性好感度指标（严格按会话绑定的 chatId 隔离，不接受跨群参数）。
+   */
+  async memberStats(token: string | undefined, input: { senderId?: string; limit?: number } = {}) {
+    const context = await this.context(token);
+    const resolvedLimit = input.limit ?? 20;
+    if (!Number.isInteger(resolvedLimit) || resolvedLimit < 1 || resolvedLimit > 100) {
+      throw new AgentGroupToolError('INVALID_GROUP_MEMBER_STATS_LIMIT', 'limit 必须是 1-100 的整数。', 400);
+    }
+    const senderId = input.senderId?.trim() || undefined;
+    if (senderId && !/^(?:ou_|on_)[A-Za-z0-9_-]{1,128}$/.test(senderId)) {
+      throw new AgentGroupToolError('INVALID_GROUP_SENDER_ID', 'senderId 必须为合法的飞书 open_id（ou_ 开头）。', 400);
+    }
+    if (!this.options.chatMemberStats) {
+      return {
+        channel: 'lark',
+        chatId: context.chatId,
+        enabled: false,
+        retentionDays: 90,
+        totalMembers: 0,
+        totalInteractions: 0,
+        members: []
+      };
+    }
+    return this.options.chatMemberStats.listChatMemberStats('lark', context.chatId, {
+      limit: resolvedLimit,
+      ...(senderId ? { senderId } : {})
+    });
   }
 
   /** 按会话 ID 签发群协作凭证，供环境变量里没有凭证的 CLI 换取。 */
@@ -1617,6 +1650,7 @@ ${allowSend ? '当前会话可读取和发送' : '当前会话可只读访问'}�
 ${allowSend ? `- ${command} group send <内容> [--to <Agent/成员名称、appId 或 openId>] [--reply-to <message_id> [--in-thread]] [--idempotency-key <key>] [--final]${expressive.stickersEnabled ? ' [--sticker <id或关键词>]' : ''}` : '- 当前机器人配置为只读：不要调用 group send。'}${reactLine}${stickerLines}
 - ${command} group reply-mode --mode <thread|direct>：指定本次最终结果卡片的回复方式（thread=话题内回复，direct=群聊直接回复）；不指定时按消息上下文默认决定。
 - （仅群聊）${command} group peers / members / bots：发现群内可协作 Agent 与人类成员。
+- ${command} group member-stats [--sender <ou_* openId>] [--limit 20]：只读查询当前群成员累计交互频次、活跃天数与好感度统计（按当前群隔离）。
 
 协作规则：
 - messages 返回的消息列表中，合并转发（merge_forward）消息只显示占位提示和 message_id，不会自动展开。如需查看转发的具体内容，请调用 ${command} group message <message_id> 按 message_id 拉取。
