@@ -53,4 +53,41 @@ describe('AgentDock updater', () => {
     expect(() => resolveNpmCommand({ AGENTDOCK_NPM_COMMAND: 'bnpm; rm -rf /' })).toThrow(/Invalid AGENTDOCK_NPM_COMMAND/);
     expect(extractNpmErrorReason({ message: 'Command failed: npm view', stderr: 'warn x\nnpm error E404 Not Found\n' })).toBe('npm error E404 Not Found');
   });
+
+  it('reports sequential phases (resolving -> installing -> verifying -> restarting) and halts before restart on verify failure (#224)', async () => {
+    const events: Array<{ phase: string; targetVersion?: string }> = [];
+    const runNpm = vi.fn()
+      .mockResolvedValueOnce('"0.4.62"\n')
+      .mockResolvedValueOnce('added 12 packages')
+      .mockResolvedValueOnce(JSON.stringify({ dependencies: { '@agent-dock/cli': { version: '0.4.62' } } }))
+      .mockResolvedValueOnce('/opt/npm/lib/node_modules\n');
+    const restart = vi.fn(async (_entrypoint: string) => {});
+    await updateAgentDock('0.4.61', { distTag: 'latest' }, {
+      runNpm,
+      restart,
+      onProgress: event => events.push({ ...event })
+    });
+    expect(events).toEqual([
+      { phase: 'resolving' },
+      { phase: 'installing', targetVersion: '0.4.62' },
+      { phase: 'verifying', targetVersion: '0.4.62' },
+      { phase: 'restarting', targetVersion: '0.4.62' }
+    ]);
+
+    const failedEvents: Array<{ phase: string; targetVersion?: string }> = [];
+    const failNpm = vi.fn()
+      .mockResolvedValueOnce('"0.4.62"')
+      .mockResolvedValueOnce('installed')
+      .mockResolvedValueOnce(JSON.stringify({ dependencies: { '@agent-dock/cli': { version: '0.4.61' } } }));
+    await expect(updateAgentDock('0.4.61', {}, {
+      runNpm: failNpm,
+      restart,
+      onProgress: event => failedEvents.push({ ...event })
+    })).rejects.toThrow('service was not restarted');
+    expect(failedEvents).toEqual([
+      { phase: 'resolving' },
+      { phase: 'installing', targetVersion: '0.4.62' },
+      { phase: 'verifying', targetVersion: '0.4.62' }
+    ]);
+  });
 });

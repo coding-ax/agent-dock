@@ -31,6 +31,9 @@ import type {
   AutoUpdateSkipReason,
   AutoUpdateWindow,
   AutoUpdateWorkloadSnapshot,
+  SelfUpdateLogResponse,
+  SelfUpdatePhase,
+  SelfUpdateProgress,
   ChannelReplyContext,
   CwdPolicyWarning,
   ConfirmActionDecision,
@@ -1271,7 +1274,10 @@ export type {
   AutoUpdateRuntimeState,
   AutoUpdateSkipReason,
   AutoUpdateWindow,
-  AutoUpdateWorkloadSnapshot
+  AutoUpdateWorkloadSnapshot,
+  SelfUpdateLogResponse,
+  SelfUpdatePhase,
+  SelfUpdateProgress
 };
 export type SelfUpdateStatus = {
   currentVersion: string;
@@ -1282,6 +1288,9 @@ export type SelfUpdateStatus = {
   updating: boolean;
   runtime?: 'daemon' | 'desktop' | 'foreground';
   lastError?: string;
+  progress?: SelfUpdateProgress;
+  lastLogTail?: string[];
+  lastLogTruncated?: boolean;
   checkedAt?: number;
   checkError?: string;
   policy?: AutoUpdatePolicy;
@@ -2799,6 +2808,7 @@ export const api = {
   },
   // quietDenied：会话 token 没有升级权限，查不到就不显示入口，不能把整页打成「访问被拒」。
   selfUpdateStatus: (refresh = false) => json<SelfUpdateStatus>(`/api/system/update${refresh ? '?refresh=1' : ''}`, undefined, true),
+  selfUpdateLog: (lines?: number) => json<SelfUpdateLogResponse>(`/api/system/update/log${lines ? `?lines=${Math.round(lines)}` : ''}`, undefined, true),
   startSelfUpdate: () => json<SelfUpdateStatus>('/api/system/update', { method: 'POST' }),
   saveAutoUpdatePolicy: (patch: AutoUpdatePolicyInput) => json<SelfUpdateStatus>('/api/system/update/policy', {
     method: 'PUT',

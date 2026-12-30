@@ -102,6 +102,9 @@ export function formatSelfUpdateStatusText(status: SelfUpdateStatus): string {
     `  上次检查      ${formatTs(status.checkedAt)}`,
     `  下次计划      ${formatTs(autoUpdate.nextAttemptAt ?? autoUpdate.nextCheckAt)}`,
     `  最近动作      ${autoUpdate.lastAction}${autoUpdate.lastSkipReason ? `（${autoUpdate.lastSkipReason}${autoUpdate.lastSkipDetail ? `: ${autoUpdate.lastSkipDetail}` : ''}）` : ''}`,
+    ...(status.updating && status.progress
+      ? [`  升级阶段      ${status.progress.phase}${status.progress.targetVersion ? ` -> ${status.progress.targetVersion}` : ''}（开始于 ${formatTs(status.progress.startedAt)}，最近活动 ${formatTs(status.progress.updatedAt)}）`]
+      : []),
     ...(autoUpdate.blockedVersion ? [`  已暂停坏版本  ${autoUpdate.blockedVersion}（连续失败 ${autoUpdate.consecutiveFailures} 次）`] : []),
     ...(status.lastError ? [`  上次失败      ${status.lastError}`] : [])
   ];

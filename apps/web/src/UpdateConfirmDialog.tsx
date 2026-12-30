@@ -16,7 +16,10 @@ import {
 import { ExitGate } from './ExitGate';
 import { useBi, useLocale } from './i18n';
 import { Spinner } from './Loaders';
+import { SelfUpdateProgressPanel } from './SelfUpdateProgressPanel';
 import {
+  clearSelfUpdateFailure,
+  createSelfUpdateWatchFromStatus,
   SELF_UPDATE_QUERY_KEY,
   setSelfUpdateStarting,
   setSelfUpdateWatch,
@@ -112,16 +115,14 @@ function QuickUpdateConfirmPanel({
 
   const startServerUpdate = useMutation({
     mutationFn: api.startSelfUpdate,
-    onMutate: () => { setSelfUpdateStarting(true); },
+    onMutate: () => {
+      clearSelfUpdateFailure();
+      setSelfUpdateStarting(true);
+    },
     onSuccess: (next: SelfUpdateStatus) => {
       qc.setQueryData(SELF_UPDATE_QUERY_KEY, next);
-      setSelfUpdateWatch({
-        fromVersion: next.currentVersion,
-        ...(next.latestVersion ? { targetVersion: next.latestVersion } : {}),
-        startedAt: Date.now()
-      });
+      setSelfUpdateWatch(createSelfUpdateWatchFromStatus(next));
       setSelfUpdateStarting(false);
-      onClose();
     },
     onError: () => { setSelfUpdateStarting(false); }
   });
@@ -453,6 +454,15 @@ function QuickUpdateConfirmPanel({
                 </span>
               )}
             </div>
+          )}
+
+          {(isServerUpdating || (!isDesktop && Boolean(selfUpdateClient.lastFailure || serverStatus?.lastError))) && (
+            <SelfUpdateProgressPanel
+              status={serverStatus}
+              client={selfUpdateClient}
+              compact
+              onDismissFailure={clearSelfUpdateFailure}
+            />
           )}
 
           {isDesktopDownloading && (

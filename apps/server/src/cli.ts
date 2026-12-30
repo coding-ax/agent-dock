@@ -65,8 +65,14 @@ import {
   type DesktopCliBridgePaths
 } from './desktop-bridge.js';
 import { selfRestartBlockReason, targetDaemonDatabase, type SelfRestartAction } from './daemon/self-guard.js';
+import {
+  clearUpdateProgressFile,
+  readUpdateProgressFile,
+  sanitizeUpdateLogText,
+  writeUpdateProgressFile
+} from './self-update-progress.js';
 import { runUpdatePolicySet, runUpdatePolicyShow, runUpdateStatus } from './update-cli.js';
-import { runNpmForAgentDockUpdate, updateAgentDock } from './update.js';
+import { createRunNpmForAgentDockUpdate, updateAgentDock } from './update.js';
 import { runSessionCancel, runSessionInterrupt, runSessionList, runSessionPeers, runSessionSend, runSessionShow, runSessionSuperagent, streamSessionExport, streamSessionShow } from './session-cli.js';
 import { devDown, devEnv, devRun, devUp } from './dev-sandbox.js';
 import { runPasswordClear, runPasswordSet, runPasswordStatus } from './password-cli.js';
@@ -314,11 +320,67 @@ async function main() {
       if (isDesktopRuntime(process.env) || (readDaemonStatus(targetDir)?.managedBy === 'desktop' && isDaemonRunning(targetDir))) {
         throw new Error('当前 AgentDock 服务由桌面客户端托管，请使用桌面客户端内置的「检查更新」升级。');
       }
-      output(await updateAgentDock(packageJson.version, options, {
-        packageName: packageJson.name,
-        runNpm: runNpmForAgentDockUpdate,
-        restart: restartWithInstalledCli
-      }));
+      const existingProgress = readUpdateProgressFile(targetDir);
+      const startedAt = existingProgress && Date.now() - existingProgress.startedAt < 15 * 60_000
+        ? existingProgress.startedAt
+        : Date.now();
+      let currentPhase: 'resolving' | 'installing' | 'verifying' | 'restarting' = 'resolving';
+      let currentTargetVersion = existingProgress?.targetVersion;
+      const persistProgress = () => {
+        writeUpdateProgressFile(targetDir, {
+          phase: currentPhase,
+          fromVersion: packageJson.version,
+          ...(currentTargetVersion ? { targetVersion: currentTargetVersion } : {}),
+          pid: process.pid,
+          startedAt,
+          updatedAt: Date.now()
+        });
+      };
+      const logStage = (message: string) => {
+        process.stderr.write(`[update] ${sanitizeUpdateLogText(message)}\n`);
+      };
+      const heartbeat = setInterval(() => {
+        persistProgress();
+      }, 5_000);
+      heartbeat.unref?.();
+      const streamingRunNpm = createRunNpmForAgentDockUpdate(process.env, {
+        onOutput: (chunk, stream, args) => {
+          // view / list / root 的 stdout 为 JSON，不写进日志；install 的 stdout/stderr 与其余 stderr 实时脱敏写入。
+          if (stream === 'stdout' && args[0] !== 'install') return;
+          const sanitized = sanitizeUpdateLogText(chunk);
+          if (sanitized) process.stderr.write(sanitized);
+        }
+      });
+      try {
+        const result = await updateAgentDock(packageJson.version, options, {
+          packageName: packageJson.name,
+          runNpm: streamingRunNpm,
+          restart: restartWithInstalledCli,
+          onProgress: event => {
+            currentPhase = event.phase;
+            if (event.targetVersion) currentTargetVersion = event.targetVersion;
+            persistProgress();
+            if (event.phase === 'resolving') {
+              logStage(`Resolving ${packageJson.name}@${options.distTag ?? 'latest'}...`);
+            } else if (event.phase === 'installing') {
+              logStage(`Resolved target version ${event.targetVersion ?? ''}; installing package...`.trim());
+            } else if (event.phase === 'verifying') {
+              logStage(`Verifying installed version ${event.targetVersion ?? ''}...`.trim());
+            } else if (event.phase === 'restarting') {
+              logStage(`Verified ${event.targetVersion ?? ''}; restarting AgentDock service...`.trim());
+            }
+          }
+        });
+        logStage(`Service restarted on ${result.version}.`);
+        clearUpdateProgressFile(targetDir);
+        output(result);
+      } catch (error) {
+        logStage(`Update failed: ${error instanceof Error ? error.message : String(error)}`);
+        clearUpdateProgressFile(targetDir);
+        throw error;
+      } finally {
+        clearInterval(heartbeat);
+      }
     },
     updateStatus: async options => { process.stdout.write(await runUpdateStatus(options)); },
     updatePolicyShow: async options => { process.stdout.write(await runUpdatePolicyShow(options)); },

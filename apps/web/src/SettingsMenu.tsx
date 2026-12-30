@@ -1,17 +1,20 @@
 import { useState } from 'react';
+import { useInterval } from 'ahooks';
 import { useQuery } from '@tanstack/react-query';
 import type { Locale } from '@agent-dock/agent-dock-shared';
 import { ChevronRight, Settings, Smartphone } from 'lucide-react';
-import { api, type LarkConfig } from './api';
+import { api, type LarkConfig, type SelfUpdatePhase } from './api';
 import { resolveDesktopUpdateBadge, useDesktopUpdate } from './desktop-update';
 import { HoverTooltip } from './HoverTooltip';
-import { getCurrentLocale, tWeb, useLocale, useT } from './i18n';
+import { getCurrentLocale, tWeb, useBi, useLocale, useT } from './i18n';
 import { KeepAwakeMenuButton } from './KeepAwakeToggle';
 import { LarkQuickTriggerButton } from './LarkIcon';
 import { Spinner } from './Loaders';
 import { SelfUpdateWatcher } from './SelfUpdateNotice';
 import {
+  formatUpdateElapsed,
   resolveServerUpdateBadge,
+  resolveUpdateDisplayState,
   SELF_UPDATE_QUERY_KEY,
   SELF_UPDATE_REFETCH_INTERVAL_MS,
   shortVersion,
@@ -88,6 +91,21 @@ export function settingsCenterTooltipLabel(
  * - 极窄侧栏隐藏「设置 / Settings」文本收口为 5 枚对称图标按钮，避免任何半字裁切与图标重叠；
  * - 右侧保留 4 枚高频快捷图标：保持唤醒、飞书与协同直达、浅/暗外观速切、手机扫码访问，全量统一 HoverTooltip。
  */
+function compactSidebarUpdateStageLabel(
+  L: (zh: string, en: string) => string,
+  phase: SelfUpdatePhase | undefined,
+  reconnecting: boolean
+): string | undefined {
+  if (reconnecting) return L('重启重连中…', 'Reconnecting…');
+  switch (phase) {
+    case 'resolving': return L('确认版本…', 'Checking…');
+    case 'installing': return L('正在安装…', 'Installing…');
+    case 'verifying': return L('正在校验…', 'Verifying…');
+    case 'restarting': return L('正在重启…', 'Restarting…');
+    default: return undefined;
+  }
+}
+
 export function SettingsMenu({ webDenied, larkConfig, onOpenSettings, onOpenLark, onShare }: {
   webDenied: boolean;
   larkConfig?: Pick<LarkConfig, 'bots' | 'listeningDisabled'>;
@@ -95,9 +113,11 @@ export function SettingsMenu({ webDenied, larkConfig, onOpenSettings, onOpenLark
   onOpenLark(): void;
   onShare(): void;
 }) {
+  const L = useBi();
   const locale = useLocale();
   const t = useT();
   const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
   const desktopUpdate = useDesktopUpdate();
   const selfUpdateClient = useSelfUpdateClientState();
   const update = useQuery({
@@ -111,6 +131,18 @@ export function SettingsMenu({ webDenied, larkConfig, onOpenSettings, onOpenLark
   const updateBadge = desktopUpdate.api
     ? resolveDesktopUpdateBadge(desktopUpdate.state, desktopUpdate.installing)
     : resolveServerUpdateBadge(update.data, selfUpdateClient);
+  const serverUpdateDisplay = !desktopUpdate.api
+    ? resolveUpdateDisplayState(update.data, selfUpdateClient, nowMs)
+    : undefined;
+  useInterval(() => {
+    setNowMs(Date.now());
+  }, !desktopUpdate.api && updateBadge === 'updating' ? 1_000 : undefined);
+  const sidebarStageLabel = !desktopUpdate.api && updateBadge === 'updating' && serverUpdateDisplay
+    ? compactSidebarUpdateStageLabel(L, serverUpdateDisplay.phase, serverUpdateDisplay.reconnecting)
+    : undefined;
+  const sidebarElapsedText = !desktopUpdate.api && updateBadge === 'updating' && serverUpdateDisplay && (serverUpdateDisplay.phase || serverUpdateDisplay.reconnecting)
+    ? formatUpdateElapsed(serverUpdateDisplay.elapsedMs)
+    : undefined;
   const currentVersion = desktopUpdate.api ? desktopUpdate.state?.currentVersion : update.data?.currentVersion;
   const latestVersion = desktopUpdate.api
     ? desktopUpdate.state?.latestVersion
@@ -124,13 +156,16 @@ export function SettingsMenu({ webDenied, larkConfig, onOpenSettings, onOpenLark
     : shortLatestVersion && updateBadge === 'available'
       ? `${settingsCenterTooltipLabel(updateBadge, locale)} · v${shortLatestVersion}`
       : settingsCenterTooltipLabel(updateBadge, locale);
-  const updateTriggerTooltip = updateBadge === 'updating'
+  const updateTriggerTooltipBase = updateBadge === 'updating'
     ? shortLatestVersion
       ? t('settings.menu.updateTooltipUpdating', { version: shortLatestVersion })
       : t('settings.menu.updateTooltipUpdatingNoVer')
     : shortLatestVersion
       ? t('settings.menu.updateTooltipAvailable', { version: shortLatestVersion })
       : t('settings.menu.updateTooltipAvailableNoVer');
+  const updateTriggerTooltip = updateBadge === 'updating' && sidebarStageLabel
+    ? `${sidebarStageLabel}${sidebarElapsedText ? ` (${sidebarElapsedText})` : ''} · ${L('点击查看进度与日志', 'Click to view progress & log')}`
+    : updateTriggerTooltipBase;
 
   return (
     <div
@@ -188,7 +223,9 @@ export function SettingsMenu({ webDenied, larkConfig, onOpenSettings, onOpenLark
                   <span aria-hidden="true" className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500 ui-status-pulse"/>
                 )}
                 <span data-testid="settings-update-label" className="whitespace-nowrap">
-                  {updateBadge === 'updating' ? t('settings.menu.updating') : t('settings.menu.updateAvailable')}
+                  {updateBadge === 'updating'
+                    ? (sidebarStageLabel ?? t('settings.menu.updating'))
+                    : t('settings.menu.updateAvailable')}
                 </span>
               </span>
               <span className="ui-settings-update-meta shrink-0 items-center gap-1">
@@ -198,6 +235,14 @@ export function SettingsMenu({ webDenied, larkConfig, onOpenSettings, onOpenLark
                     className="ui-settings-update-version font-mono text-[10px] font-normal opacity-80"
                   >
                     v{shortLatestVersion}
+                  </span>
+                )}
+                {updateBadge === 'updating' && sidebarElapsedText && (
+                  <span
+                    data-testid="settings-update-elapsed"
+                    className="ui-settings-update-version font-mono text-[10px] font-normal tabular-nums opacity-80"
+                  >
+                    {sidebarElapsedText}
                   </span>
                 )}
                 <ChevronRight size={12} aria-hidden="true" className="ui-settings-update-chevron shrink-0 opacity-75"/>

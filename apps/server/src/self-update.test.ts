@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import type { AutoUpdateWorkloadSnapshot, ConfigRepository } from '@agent-dock/agent-dock-shared';
 import { describeUpdateFailure, evaluateAutoInstallGate, registerSelfUpdateRoutes, SelfUpdateService } from './self-update.js';
+import { writeUpdateProgressFile } from './self-update-progress.js';
 import { compareVersions, distTagForVersion } from './update.js';
 
 const daemonEnv = (dir: string) => ({ HOME: dir, AGENTDOCK_DAEMONIZED: '1', AGENTDOCK_DAEMON_CWD: dir, AGENTDOCK_DAEMON_STARTED_AT: 'now' });
@@ -664,5 +665,206 @@ describe('SelfUpdateService optional auto-update policy & safety gates (#130)', 
     expect(patched.json().policy).toMatchObject({ autoCheck: true, autoInstall: true, idleMinutes: 10 });
 
     await app.close();
+  });
+});
+
+describe('SelfUpdateService progress, liveness & log redaction (#224)', () => {
+  it('exposes structured stage, startedAt, liveness, and sanitized logTail while keeping long active installs alive past 15m', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ad-update-progress-'));
+    const daemonDir = join(dir, '.agentdock', 'daemon');
+    const lockFile = join(dir, 'update.lock');
+    let clock = 1_700_000_000_000;
+    let pidLiving = true;
+    let exitListener: ((code: number | null) => void) | undefined;
+    const spawnUpdate = vi.fn((_args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; logFile: string }) => {
+      mkdirSync(dirname(options.logFile), { recursive: true });
+      writeFileSync(
+        options.logFile,
+        '[update] Installing @agent-dock/cli@0.4.62\nAuthorization: Bearer secret-bearer-999\nGET https://u:pw123@reg.test/pkg?t=v1.abcdef1234567890\n'
+      );
+      return {
+        pid: process.pid,
+        onExit: (listener: (code: number | null) => void) => { exitListener = listener; }
+      };
+    });
+
+    const service = new SelfUpdateService({
+      currentVersion: '0.4.61',
+      packageName: '@agent-dock/cli',
+      cliEntrypoint: '/g/cli.js',
+      env: daemonEnv(dir),
+      lockFile,
+      now: () => clock,
+      isPidAlive: () => pidLiving,
+      runNpm: async () => '"0.4.62"',
+      spawnUpdate
+    });
+
+    const started = await service.start({ source: 'manual' });
+    expect(started.updating).toBe(true);
+    expect(started.progress).toMatchObject({
+      phase: 'resolving',
+      targetVersion: '0.4.62',
+      startedAt: clock,
+      alive: true
+    });
+
+    // 模拟后台子进程进入 installing 阶段并在第 8 分钟、第 18 分钟持续心跳
+    clock += 8 * 60_000;
+    writeUpdateProgressFile(daemonDir, {
+      phase: 'installing',
+      fromVersion: '0.4.61',
+      targetVersion: '0.4.62',
+      pid: process.pid,
+      startedAt: 1_700_000_000_000,
+      updatedAt: clock
+    });
+
+    const at8m = await service.status(false, { includeLog: true });
+    expect(at8m.updating).toBe(true);
+    expect(at8m.progress?.phase).toBe('installing');
+    expect(at8m.progress?.startedAt).toBe(1_700_000_000_000);
+    expect(at8m.progress?.alive).toBe(true);
+    expect(at8m.progress?.logTail?.join('\n')).toContain('[update] Installing @agent-dock/cli@0.4.62');
+    expect(at8m.progress?.logTail?.join('\n')).not.toContain('secret-bearer-999');
+    expect(at8m.progress?.logTail?.join('\n')).not.toContain('pw123');
+    expect(at8m.progress?.logTail?.join('\n')).not.toContain('v1.abcdef1234567890');
+
+    // includeLog=false（会话分享访客）不暴露日志，但保留阶段与耗时起点
+    const guestView = await service.status(false, { includeLog: false });
+    expect(guestView.progress?.phase).toBe('installing');
+    expect(guestView.progress?.startedAt).toBe(1_700_000_000_000);
+    expect(guestView.progress?.logTail).toBeUndefined();
+
+    // 第 18 分钟（总耗时超过 15 分钟锁上限，但刚刚心跳且 PID 存活）依然保持 updating=true
+    clock += 10 * 60_000;
+    writeUpdateProgressFile(daemonDir, {
+      phase: 'installing',
+      fromVersion: '0.4.61',
+      targetVersion: '0.4.62',
+      pid: process.pid,
+      startedAt: 1_700_000_000_000,
+      updatedAt: clock - 10_000
+    });
+    const at18m = await service.status(false, { includeLog: true });
+    expect(at18m.updating).toBe(true);
+    expect(at18m.progress?.alive).toBe(true);
+
+    // 后台进程若非零退出：立即收敛为 updating=false，暴露脱敏报错与 lastLogTail
+    exitListener!(1);
+    const failed = await service.status(false, { includeLog: true });
+    expect(failed.updating).toBe(false);
+    expect(failed.lastError).toBeTruthy();
+    expect(failed.lastError).not.toContain('pw123');
+    expect(failed.lastError).not.toContain('v1.abcdef1234567890');
+    expect(failed.lastLogTail?.length).toBeGreaterThan(0);
+    expect(failed.lastLogTail?.join('\n')).not.toContain('secret-bearer-999');
+
+    // 若后台进程被外部强杀（PID 消失且未触发 onExit）：立即停止报告 updating=true
+    pidLiving = true;
+    const second = await service.start({ source: 'manual' });
+    expect(second.updating).toBe(true);
+    pidLiving = false;
+    const afterCrash = await service.status(false, { includeLog: true });
+    expect(afterCrash.updating).toBe(false);
+  });
+
+  it('ignores leftover handoff lock/progress once the newly restarted daemon already runs targetVersion', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ad-update-handoff-'));
+    const daemonDir = join(dir, '.agentdock', 'daemon');
+    const lockFile = join(dir, 'update.lock');
+    writeFileSync(lockFile, String(process.pid));
+    writeUpdateProgressFile(daemonDir, {
+      phase: 'restarting',
+      fromVersion: '0.4.61',
+      targetVersion: '0.4.62',
+      pid: process.pid,
+      startedAt: Date.now() - 30_000,
+      updatedAt: Date.now()
+    });
+    const newDaemon = new SelfUpdateService({
+      currentVersion: '0.4.62',
+      packageName: '@agent-dock/cli',
+      cliEntrypoint: '/g/cli.js',
+      env: daemonEnv(dir),
+      lockFile,
+      runNpm: async () => '"0.4.62"'
+    });
+    const status = await newDaemon.status(false, { includeLog: true });
+    expect(status.updating).toBe(false);
+    expect(status.progress).toBeUndefined();
+  });
+
+  it('enforces master-only access for logTail and /api/system/update/log when webAuthEnabled=true', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ad-update-auth-'));
+    const daemonDir = join(dir, '.agentdock', 'daemon');
+    const lockFile = join(dir, 'update.lock');
+    mkdirSync(daemonDir, { recursive: true });
+    writeFileSync(lockFile, String(process.pid));
+    writeFileSync(join(daemonDir, 'update.log'), 'npm http fetch 200 ok\nAuthorization: Bearer top-secret-token\n');
+    writeUpdateProgressFile(daemonDir, {
+      phase: 'installing',
+      fromVersion: '0.4.61',
+      targetVersion: '0.4.62',
+      pid: process.pid,
+      startedAt: Date.now() - 10_000,
+      updatedAt: Date.now()
+    });
+
+    const service = new SelfUpdateService({
+      currentVersion: '0.4.61',
+      packageName: '@agent-dock/cli',
+      cliEntrypoint: '/g/cli.js',
+      env: daemonEnv(dir),
+      lockFile,
+      runNpm: async () => '"0.4.62"'
+    });
+
+    const app = Fastify();
+    app.addHook('onRequest', async request => {
+      const role = request.headers['x-test-role'];
+      (request as unknown as { webClaim?: { kind: 'master' | 'session'; sessionId?: string; expiresAt: number } | null }).webClaim =
+        role === 'master'
+          ? { kind: 'master', expiresAt: Date.now() + 60_000 }
+          : { kind: 'session', sessionId: 'ses_1', expiresAt: Date.now() + 60_000 };
+    });
+    registerSelfUpdateRoutes(app, service, { webAuthEnabled: true });
+
+    const sessionStatus = await app.inject({ method: 'GET', url: '/api/system/update', headers: { 'x-test-role': 'session' } });
+    expect(sessionStatus.statusCode).toBe(200);
+    expect(sessionStatus.json().progress?.phase).toBe('installing');
+    expect(sessionStatus.json().progress?.logTail).toBeUndefined();
+
+    const masterStatus = await app.inject({ method: 'GET', url: '/api/system/update', headers: { 'x-test-role': 'master' } });
+    expect(masterStatus.statusCode).toBe(200);
+    expect(masterStatus.json().progress?.logTail).toEqual([
+      'npm http fetch 200 ok',
+      'Authorization: Bearer [REDACTED]'
+    ]);
+
+    const sessionLog = await app.inject({ method: 'GET', url: '/api/system/update/log', headers: { 'x-test-role': 'session' } });
+    expect(sessionLog.statusCode).toBe(403);
+
+    const masterLog = await app.inject({ method: 'GET', url: '/api/system/update/log?lines=10', headers: { 'x-test-role': 'master' } });
+    expect(masterLog.statusCode).toBe(200);
+    expect(masterLog.json()).toMatchObject({
+      updating: true,
+      phase: 'installing',
+      lines: ['npm http fetch 200 ok', 'Authorization: Bearer [REDACTED]']
+    });
+
+    await app.close();
+  });
+
+  it('redacts sensitive tokens in describeUpdateFailure output', () => {
+    const msg = describeUpdateFailure(
+      'npm error request to https://alice:pass123@reg.test/pkg?t=v1.abcdef1234567890 failed with Bearer secret-xyz',
+      '@agent-dock/cli',
+      'latest'
+    );
+    expect(msg).not.toContain('pass123');
+    expect(msg).not.toContain('v1.abcdef1234567890');
+    expect(msg).not.toContain('secret-xyz');
+    expect(msg).toContain('[REDACTED]');
   });
 });

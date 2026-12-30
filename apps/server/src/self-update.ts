@@ -2,7 +2,7 @@ import { spawn } from 'node:child_process';
 import { closeSync, mkdirSync, openSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import type { FastifyInstance } from 'fastify';
+import type { FastifyInstance, FastifyRequest } from 'fastify';
 import {
   AUTO_UPDATE_BACKOFF_SCHEDULE_MS,
   AUTO_UPDATE_CONFIG_KEY,
@@ -23,11 +23,26 @@ import {
   type AutoUpdateWindowEvaluation,
   type AutoUpdateWorkloadSnapshot,
   type ConfigRepository,
+  type SelfUpdateLogResponse,
+  type SelfUpdateProgress,
   type SelfUpdateRuntime,
   type SelfUpdateStatus
 } from '@agent-dock/agent-dock-shared';
-import { DAEMON_CWD_ENV, DAEMON_ENV_FLAG, DAEMON_STARTED_AT_ENV, isDaemonChild, pidAlive } from './daemon/daemon.js';
+import { DAEMON_CWD_ENV, DAEMON_DIR_ENV, DAEMON_ENV_FLAG, DAEMON_STARTED_AT_ENV, isDaemonChild, pidAlive } from './daemon/daemon.js';
+import {
+  clearUpdateProgressFile,
+  getUpdateLogMtimeMs,
+  readSanitizedUpdateLogTail,
+  readUpdateProgressFile,
+  sanitizeUpdateLogText,
+  UPDATE_LOG_DEFAULT_LINES,
+  UPDATE_LOG_FILENAME,
+  UPDATE_LOG_MAX_LINES,
+  writeUpdateProgressFile,
+  type PersistedUpdateProgress
+} from './self-update-progress.js';
 import { compareVersions, createRunNpmForAgentDockUpdate, distTagForVersion, runNpmForAgentDockUpdate } from './update.js';
+import type { VerifiedWebToken } from './web-access.js';
 
 export type { SelfUpdateRuntime, SelfUpdateStatus };
 
@@ -62,6 +77,8 @@ export interface SelfUpdateOptions {
   spawnUpdate?: (args: string[], options: { cwd: string; env: NodeJS.ProcessEnv; logFile: string }) => { pid?: number; onExit(listener: (code: number | null) => void): void };
   lockFile?: string;
   now?: () => number;
+  /** 可选 PID 存活探测注入（默认使用系统 pidAlive；单测可覆写以模拟存活或异常退出）。 */
+  isPidAlive?: (pid: number) => boolean;
   /** 忙/推迟状态下的下次再评估间隔（毫秒），默认 60 秒；单测可覆写。 */
   deferRetryIntervalMs?: number;
   /** 后台调度启动后的首次检查延迟（毫秒），默认 15 秒；单测可覆写。 */
@@ -268,6 +285,8 @@ export class SelfUpdateService {
   private checking?: Promise<void>;
   private updating = false;
   private updateStartedAt?: number;
+  private updatePid?: number;
+  private updateTargetVersion?: string;
   private lastError?: string;
   private policy: AutoUpdatePolicy = { ...DEFAULT_AUTO_UPDATE_POLICY, window: { ...DEFAULT_AUTO_UPDATE_POLICY.window } };
   private failureState: AutoUpdateFailureState = { consecutiveFailures: 0 };
@@ -293,6 +312,7 @@ export class SelfUpdateService {
   private readonly env: NodeJS.ProcessEnv;
   private readonly lockFile: string;
   private readonly now: () => number;
+  private readonly checkPidAlive: (pid: number) => boolean;
   private readonly log: SelfUpdateLog;
   private readonly deferRetryIntervalMs: number;
   private readonly initialCheckDelayMs: number;
@@ -301,12 +321,20 @@ export class SelfUpdateService {
     this.env = options.env ?? process.env;
     this.lockFile = options.lockFile ?? join(this.env.HOME ?? homedir(), '.agentdock', 'update.lock');
     this.now = options.now ?? Date.now;
+    this.checkPidAlive = options.isPidAlive ?? pidAlive;
     this.log = options.log ?? {
       info: message => console.info(message),
       warn: message => console.warn(message)
     };
     this.deferRetryIntervalMs = options.deferRetryIntervalMs ?? DEFAULT_DEFER_RETRY_MS;
     this.initialCheckDelayMs = options.initialCheckDelayMs ?? DEFAULT_INITIAL_CHECK_DELAY_MS;
+  }
+
+  private resolveUpdateDaemonDir(): string {
+    const pinnedDir = readEnvString(DAEMON_DIR_ENV, this.env);
+    if (pinnedDir) return pinnedDir;
+    const cwd = this.env[DAEMON_CWD_ENV] ?? process.cwd();
+    return join(cwd, '.agentdock', 'daemon');
   }
 
   /** 当前生效 dist-tag（策略显式指定优先，否则严格跟随当前安装版本所在通道）。 */
@@ -466,23 +494,41 @@ export class SelfUpdateService {
       : DEFAULT_CHECK_TTL_MS;
   }
 
-  async status(refresh = false): Promise<SelfUpdateStatus> {
+  async status(refresh = false, options: { includeLog?: boolean } = {}): Promise<SelfUpdateStatus> {
     const runtime = this.runtime;
     if (runtime === 'desktop') {
       // 桌面版的版本检查在 Electron 主进程里走 GitHub Releases；这里不碰 npm：
       // 打包运行时不含 npm，而且 npm 上的 CLI 版本也不是桌面安装包。
-      return this.buildStatusSnapshot();
+      return this.buildStatusSnapshot(false);
     }
     const age = this.cached ? this.now() - this.cached.checkedAt : Infinity;
     const ttl = this.checkTtlMs();
     if (refresh || age > ttl) {
       await (this.checking ??= this.check().finally(() => { this.checking = undefined; }));
     }
-    return this.buildStatusSnapshot();
+    return this.buildStatusSnapshot(options.includeLog === true);
+  }
+
+  /** 受控只读升级日志尾部（供管理端日志端点调用，严格受限于 daemonDir/update.log 并全量脱敏）。 */
+  readUpdateLog(options: { lines?: number } = {}): SelfUpdateLogResponse {
+    const daemonDir = this.resolveUpdateDaemonDir();
+    const persisted = readUpdateProgressFile(daemonDir);
+    const updating = this.runtime !== 'desktop' && (this.updateActive(daemonDir, persisted) || this.lockHeld(daemonDir, persisted));
+    const tailData = readSanitizedUpdateLogTail(daemonDir, {
+      maxLines: options.lines ?? UPDATE_LOG_DEFAULT_LINES
+    });
+    const updatedAt = Math.max(persisted?.updatedAt ?? 0, tailData.updatedAt ?? 0) || undefined;
+    return {
+      lines: tailData.lines,
+      truncated: tailData.truncated,
+      updating,
+      ...(updating && persisted?.phase ? { phase: persisted.phase } : {}),
+      ...(updatedAt ? { updatedAt } : {})
+    };
   }
 
   getPolicySnapshot(): Pick<SelfUpdateStatus, 'policy' | 'runtime' | 'canUpdate' | 'autoUpdate'> {
-    const snapshot = this.buildStatusSnapshot();
+    const snapshot = this.buildStatusSnapshot(false);
     return {
       policy: snapshot.policy,
       runtime: snapshot.runtime,
@@ -491,7 +537,7 @@ export class SelfUpdateService {
     };
   }
 
-  private buildStatusSnapshot(): SelfUpdateStatus {
+  private buildStatusSnapshot(includeLog = false): SelfUpdateStatus {
     const runtime = this.runtime;
     const nowMs = this.now();
     const windowEval = evaluateAutoUpdateWindow(nowMs, this.policy.window);
@@ -525,7 +571,44 @@ export class SelfUpdateService {
 
     const latestVersion = this.cached?.latestVersion;
     const updateAvailable = Boolean(latestVersion && compareVersions(latestVersion, this.options.currentVersion) > 0);
-    const updating = this.updateActive() || this.lockHeld();
+    const daemonDir = this.resolveUpdateDaemonDir();
+    const persisted = readUpdateProgressFile(daemonDir);
+    const activeByMemory = this.updateActive(daemonDir, persisted);
+    const activeByLock = this.lockHeld(daemonDir, persisted);
+    const updating = activeByMemory || activeByLock;
+
+    let progress: SelfUpdateProgress | undefined;
+    let lastLogTail: string[] | undefined;
+    let lastLogTruncated: boolean | undefined;
+
+    if (updating) {
+      const logTailData = includeLog ? readSanitizedUpdateLogTail(daemonDir) : undefined;
+      const logMtime = logTailData?.updatedAt ?? getUpdateLogMtimeMs(daemonDir);
+      const startedAt = persisted?.startedAt ?? this.updateStartedAt ?? this.readLockMtimeMs() ?? nowMs;
+      const updatedAt = Math.max(
+        startedAt,
+        persisted?.updatedAt ?? 0,
+        logMtime !== undefined && logMtime >= startedAt - 5_000 ? logMtime : 0
+      );
+      const targetVersion = persisted?.targetVersion ?? this.updateTargetVersion ?? (updateAvailable ? latestVersion : undefined);
+      const lockPid = this.readLockPid();
+      const trackedPid = this.updatePid ?? persisted?.pid ?? lockPid;
+      const alive = trackedPid !== undefined ? this.checkPidAlive(trackedPid) : activeByMemory;
+      progress = {
+        phase: persisted?.phase ?? 'resolving',
+        ...(targetVersion ? { targetVersion } : {}),
+        startedAt,
+        updatedAt,
+        alive,
+        ...(includeLog ? { logTail: logTailData?.lines ?? [], logTruncated: logTailData?.truncated ?? false } : {})
+      };
+    } else if (includeLog && this.lastError) {
+      const logTailData = readSanitizedUpdateLogTail(daemonDir);
+      if (logTailData.lines.length > 0) {
+        lastLogTail = logTailData.lines;
+        lastLogTruncated = logTailData.truncated;
+      }
+    }
 
     const autoUpdate: AutoUpdateRuntimeState = {
       schedulerActive: this.schedulerStarted && !this.closed && this.policy.autoCheck,
@@ -558,6 +641,8 @@ export class SelfUpdateService {
       updating,
       runtime,
       ...(this.lastError ? { lastError: this.lastError } : {}),
+      ...(progress ? { progress } : {}),
+      ...(lastLogTail ? { lastLogTail, lastLogTruncated: Boolean(lastLogTruncated) } : {}),
       ...(this.cached ? { checkedAt: this.cached.checkedAt } : {}),
       ...(this.cached?.checkError ? { checkError: this.cached.checkError } : {}),
       policy: this.getPolicy(),
@@ -861,10 +946,61 @@ export class SelfUpdateService {
     }
   }
 
-  /** 超过升级最长时限的「进行中」标记视为过期，避免子进程卡死时页面永远转圈。 */
-  private updateActive(): boolean {
-    if (!this.updating) return false;
-    return this.updateStartedAt !== undefined && this.now() - this.updateStartedAt < UPDATE_LOCK_MAX_AGE_MS;
+  private isProgressAlreadyInstalled(persisted?: PersistedUpdateProgress): boolean {
+    if (!persisted?.targetVersion) return false;
+    return compareVersions(this.options.currentVersion, persisted.targetVersion) >= 0;
+  }
+
+  private readLockPid(): number | undefined {
+    try {
+      const pid = Number(readFileSync(this.lockFile, 'utf8').trim());
+      return Number.isInteger(pid) && pid > 0 ? pid : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private readLockMtimeMs(): number | undefined {
+    try {
+      return Math.round(statSync(this.lockFile).mtimeMs);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private resolveLastActivityMs(
+    baselineMs: number,
+    daemonDir: string,
+    persisted?: PersistedUpdateProgress,
+    expectedPid?: number
+  ): number {
+    let lastActivity = baselineMs;
+    if (
+      persisted
+      && (expectedPid === undefined || persisted.pid === undefined || persisted.pid === expectedPid)
+      && persisted.updatedAt >= baselineMs - 5_000
+    ) {
+      lastActivity = Math.max(lastActivity, persisted.updatedAt);
+    }
+    const logMtime = getUpdateLogMtimeMs(daemonDir);
+    if (logMtime !== undefined && logMtime >= baselineMs - 5_000) {
+      lastActivity = Math.max(lastActivity, logMtime);
+    }
+    return lastActivity;
+  }
+
+  /**
+   * 判定本进程记录的升级是否仍在活跃进行：
+   * - 若已记录子进程 PID 且进程已退出，立即收敛为不活跃；
+   * - 若后台持续有心跳（update-progress.json updatedAt）或日志写入（update.log mtime），
+   *   即使总耗时超过 5 分钟甚至 15 分钟也保持活跃，绝不误判超时；
+   * - 仅当连续超过 UPDATE_LOCK_MAX_AGE_MS 毫无进展时才视为卡死过期。
+   */
+  private updateActive(daemonDir = this.resolveUpdateDaemonDir(), persisted = readUpdateProgressFile(daemonDir)): boolean {
+    if (!this.updating || this.updateStartedAt === undefined) return false;
+    if (this.updatePid !== undefined && !this.checkPidAlive(this.updatePid)) return false;
+    const lastActivity = this.resolveLastActivityMs(this.updateStartedAt, daemonDir, persisted, this.updatePid);
+    return this.now() - lastActivity < UPDATE_LOCK_MAX_AGE_MS;
   }
 
   private async check(): Promise<void> {
@@ -886,12 +1022,21 @@ export class SelfUpdateService {
    * 另一个 AgentDock 实例或上一次升级的子进程还在跑时，锁文件里的 pid 仍活着。
    *
    * 只看 pid 不够：升级成功时旧 daemon 被重启杀掉，走不到 onExit 删锁；之后这个 pid 被系统进程复用，
-   * 界面就永远停在「正在升级」。升级进程本身只是 npm install + restart，超过时限的锁一律当作过期。
+   * 界面就永远停在「正在升级」。因此结合最近进展心跳（update-progress.json / update.log mtime）
+   * 与当前版本判定：
+   * - 新版本已启动且目标版本已达成时不再误报升级中；
+   * - 进程活着且近期仍有心跳/日志活动时，即使总耗时较长也继续信任；
+   * - 长期无进展的陈旧锁一律视为过期。
    */
-  private lockHeld(): boolean {
+  private lockHeld(daemonDir = this.resolveUpdateDaemonDir(), persisted = readUpdateProgressFile(daemonDir)): boolean {
     try {
-      if (this.now() - statSync(this.lockFile).mtimeMs > UPDATE_LOCK_MAX_AGE_MS) return false;
-      return pidAlive(Number(readFileSync(this.lockFile, 'utf8').trim()));
+      const lockStat = statSync(this.lockFile);
+      const pid = Number(readFileSync(this.lockFile, 'utf8').trim());
+      if (!this.checkPidAlive(pid)) return false;
+      if (this.isProgressAlreadyInstalled(persisted)) return false;
+      const lastActivity = this.resolveLastActivityMs(lockStat.mtimeMs, daemonDir, persisted, pid);
+      if (this.now() - lastActivity > UPDATE_LOCK_MAX_AGE_MS) return false;
+      return true;
     } catch { return false; }
   }
 
@@ -975,16 +1120,24 @@ export class SelfUpdateService {
     const runtime = this.runtime;
     if (runtime === 'desktop') throw new RuntimeError('UPDATE_DESKTOP_MANAGED', '桌面版由应用内自动更新负责，请在侧边栏的更新入口升级', 409);
     if (runtime !== 'daemon') throw new RuntimeError('UPDATE_REQUIRES_DAEMON', '当前是前台运行（agent-dock serve），界面升级后无法自动拉起新版本；请先停止前台进程，再在终端执行 npm install -g 或改用 agent-dock start', 409);
-    if (!this.updateActive() && this.updating) { this.updating = false; this.updateStartedAt = undefined; }
+    if (!this.updateActive() && this.updating) {
+      this.updating = false;
+      this.updateStartedAt = undefined;
+      this.updatePid = undefined;
+      this.updateTargetVersion = undefined;
+    }
     if (this.updateActive() || this.lockHeld()) throw new RuntimeError('UPDATE_IN_PROGRESS', '已有升级在进行，稍等片刻', 409);
 
     // 必须在任何 await 之前同步占位：无论是两个并发 POST、还是手动与自动竞态，都绝不会穿透去拉起两个升级进程。
     this.updating = true;
     this.updateStartedAt = this.now();
+    this.updatePid = undefined;
+    this.updateTargetVersion = undefined;
     this.lastError = undefined;
 
     const cwd = this.env[DAEMON_CWD_ENV] ?? process.cwd();
-    const logFile = join(cwd, '.agentdock', 'daemon', 'update.log');
+    const daemonDir = this.resolveUpdateDaemonDir();
+    const logFile = join(daemonDir, UPDATE_LOG_FILENAME);
     // 子进程是一个普通的 CLI 调用，不能带 daemon 标记，否则它里面的 `daemon restart` 会把自己当成 daemon 本体。
     const env = { ...this.env };
     delete env[DAEMON_ENV_FLAG]; delete env[DAEMON_CWD_ENV]; delete env[DAEMON_STARTED_AT_ENV];
@@ -1047,10 +1200,23 @@ export class SelfUpdateService {
         throw new RuntimeError('UPDATE_IN_PROGRESS', '另一个实例已经在升级', 409);
       }
       const lockedPid = child.pid;
+      this.updatePid = lockedPid;
+      this.updateTargetVersion = targetVersion;
       this.lastAction = 'installing';
+      writeUpdateProgressFile(daemonDir, {
+        phase: 'resolving',
+        fromVersion: this.options.currentVersion,
+        targetVersion,
+        pid: lockedPid,
+        startedAt: this.updateStartedAt,
+        updatedAt: this.now()
+      });
       child.onExit(code => {
         this.updating = false;
         this.updateStartedAt = undefined;
+        this.updatePid = undefined;
+        this.updateTargetVersion = undefined;
+        clearUpdateProgressFile(daemonDir);
         try { if (readFileSync(this.lockFile, 'utf8').trim() === String(lockedPid)) rmSync(this.lockFile, { force: true }); } catch { /* 已被清理 */ }
         // 成功时当前进程已被重启杀掉，走不到这里；还活着说明安装或校验失败。
         if (code !== 0) {
@@ -1061,24 +1227,53 @@ export class SelfUpdateService {
     } catch (error) {
       this.updating = false;
       this.updateStartedAt = undefined;
+      this.updatePid = undefined;
+      this.updateTargetVersion = undefined;
       if (error instanceof RuntimeError) throw error;
       throw new RuntimeError('UPDATE_FAILED', error instanceof Error ? error.message : String(error), 500);
     }
-    return this.buildStatusSnapshot();
+    return this.buildStatusSnapshot(source === 'manual');
   }
 }
 
 /** 把 npm 的报错翻成可操作的提示；最常见的是全局目录当初用 sudo 装的，没有写权限。 */
 export function describeUpdateFailure(log: string, packageName: string, distTag: string, registry?: string) {
+  const sanitizedLog = sanitizeUpdateLogText(log);
   const registryFlag = registry ? ` --registry=${registry}` : '';
   const manual = `npm install -g ${packageName}@${distTag}${registryFlag} && agent-dock restart`;
-  if (/EACCES|permission denied/i.test(log)) return `没有 npm 全局目录的写权限，请在终端手动执行：${manual}`;
-  const last = log.split('\n').filter(line => line.trim()).at(-1);
+  if (/EACCES|permission denied/i.test(sanitizedLog)) return `没有 npm 全局目录的写权限，请在终端手动执行：${manual}`;
+  const last = sanitizedLog.split('\n').filter(line => line.trim()).at(-1);
   return `升级失败${last ? `：${last.slice(0, 300)}` : ''}。可在终端手动执行：${manual}`;
 }
 
-export function registerSelfUpdateRoutes(app: FastifyInstance, service: SelfUpdateService) {
-  app.get<{ Querystring: { refresh?: string } }>('/api/system/update', async request => service.status(request.query.refresh === '1'));
+export interface RegisterSelfUpdateRoutesOptions {
+  webAuthEnabled?: boolean;
+}
+
+function isMasterSelfUpdateRequest(request: FastifyRequest, webAuthEnabled: boolean): boolean {
+  if (!webAuthEnabled) return true;
+  return (request as unknown as { webClaim?: VerifiedWebToken | null }).webClaim?.kind === 'master';
+}
+
+export function registerSelfUpdateRoutes(
+  app: FastifyInstance,
+  service: SelfUpdateService,
+  options: RegisterSelfUpdateRoutesOptions = {}
+) {
+  const webAuthEnabled = options.webAuthEnabled === true;
+  app.get<{ Querystring: { refresh?: string } }>('/api/system/update', async request =>
+    service.status(request.query.refresh === '1', { includeLog: isMasterSelfUpdateRequest(request, webAuthEnabled) })
+  );
+  app.get<{ Querystring: { lines?: string } }>('/api/system/update/log', async request => {
+    if (!isMasterSelfUpdateRequest(request, webAuthEnabled)) {
+      throw new RuntimeError('FORBIDDEN', '仅控制台所有者可查看升级日志', 403);
+    }
+    const rawLines = request.query.lines;
+    const parsedLines = rawLines !== undefined && /^\d+$/.test(rawLines.trim())
+      ? Math.min(UPDATE_LOG_MAX_LINES, Math.max(1, Number(rawLines.trim())))
+      : UPDATE_LOG_DEFAULT_LINES;
+    return service.readUpdateLog({ lines: parsedLines });
+  });
   app.post('/api/system/update', async () => service.start({ source: 'manual' }));
   app.get('/api/system/update/policy', async () => service.getPolicySnapshot());
   app.put('/api/system/update/policy', async request => service.updatePolicy(request.body));
