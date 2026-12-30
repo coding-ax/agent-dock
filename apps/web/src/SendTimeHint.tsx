@@ -106,7 +106,7 @@ export const TimelineTurn = memo(function TimelineTurn({
   turnId: string;
   time?: { timestamp: string; align?: 'left' | 'right'; kind?: string };
   executionMeta?: TurnExecutionMeta;
-  /** 已收口历史轮次开启 CSS content-visibility: auto，离屏跳过布局与绘制。 */
+  /** 已收口历史轮次开启 CSS `contain: layout style`，隔离流式更新时的重排边界且不扭曲离屏高度。 */
   containOffscreen?: boolean;
   /** 合成异步通知/独立警告等无真实对话底栏的紧凑轮次，仅保留紧凑下间距。 */
   compact?: boolean;

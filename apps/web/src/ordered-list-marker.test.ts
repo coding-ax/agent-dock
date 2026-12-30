@@ -133,9 +133,13 @@ describe('Issue #199: Fira Code ordered-list marker anti-clipping', () => {
     const shareCss = readFileSync(join(sourceDir, 'TraceShareCard.css'), 'utf8');
     const richCss = readFileSync(join(sourceDir, 'rich-markdown', 'rich-markdown.css'), 'utf8');
 
-    it('preserves content-visibility: auto virtualization on .ui-timeline-turn-virtual', () => {
-      expect(indexCss).toMatch(/\.ui-timeline-turn-virtual\s*\{[^}]*content-visibility:\s*auto/);
-      expect(indexCss).toMatch(/\.ui-timeline-turn-virtual\s*\{[^}]*contain-intrinsic-size:\s*auto\s+240px/);
+    it('keeps scroll-safe layout/style containment on .ui-timeline-turn-virtual without content-visibility: auto (#222)', () => {
+      const ruleMatch = /\.ui-timeline-turn-virtual\s*\{([^}]*)\}/.exec(indexCss);
+      expect(ruleMatch).toBeTruthy();
+      const body = ruleMatch![1]!;
+      expect(body).toMatch(/contain:\s*layout\s+style/);
+      expect(body).not.toMatch(/content-visibility:\s*auto/);
+      expect(body).not.toMatch(/contain-intrinsic-size/);
     });
 
     it('gives ordered lists sufficient em-based padding-left across all 4 digit tiers for Fira Code markers', () => {

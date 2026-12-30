@@ -167,8 +167,11 @@ describe('SendTimeHint', () => {
     expect(ongoingHtml).not.toContain('mb-10');
 
     const css = readFileSync(new URL('./index.css', import.meta.url), 'utf8');
-    expect(css).toMatch(/\.ui-timeline-turn-virtual\s*\{[^}]*content-visibility:\s*auto/);
-    expect(css).toMatch(/\.ui-timeline-turn-virtual\s*\{[^}]*overflow-clip-margin:\s*36px/);
+    const virtualRule = /\.ui-timeline-turn-virtual\s*\{([^}]*)\}/.exec(css);
+    expect(virtualRule).toBeTruthy();
+    expect(virtualRule![1]).toMatch(/contain:\s*layout\s+style/);
+    expect(virtualRule![1]).not.toMatch(/content-visibility:\s*auto/);
+    expect(virtualRule![1]).not.toMatch(/contain:\s*[^;]*paint/);
     expect(css).toMatch(/\.ui-timeline-turn-body\s*>\s*:first-child[\s\S]*?margin-top:\s*0/);
     expect(css).toMatch(/\.ui-timeline-turn-body\s*>\s*:last-child[\s\S]*?margin-bottom:\s*0/);
   });
