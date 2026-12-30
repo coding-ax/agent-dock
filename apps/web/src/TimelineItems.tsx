@@ -1051,6 +1051,7 @@ export const TimelineItem = memo(function TimelineItem({
   enabledOutputPluginIds,
   askAnswersByQuestionId,
   pluginInteractionsByKey,
+  pluginViewerSpecsByKey,
   submittingAskId,
   submittingPluginKey,
   askSubmitErrors,
@@ -1091,6 +1092,7 @@ export const TimelineItem = memo(function TimelineItem({
   enabledOutputPluginIds?: ReadonlySet<string>;
   askAnswersByQuestionId?: ReadonlyMap<string, AskUserQuestionAnswerPayload>;
   pluginInteractionsByKey?: ReadonlyMap<string, unknown>;
+  pluginViewerSpecsByKey?: ReadonlyMap<string, unknown>;
   submittingAskId?: string;
   submittingPluginKey?: string;
   askSubmitErrors?: Readonly<Record<string, string>>;
@@ -1516,6 +1518,18 @@ export const TimelineItem = memo(function TimelineItem({
       if (plugin) {
         const instanceId = plugin.getInstanceId(split.spec);
         const instanceKey = outputPluginInstanceKey(plugin.id, instanceId);
+        const resolvedSpec = pluginViewerSpecsByKey?.get(instanceKey)
+          ?? (plugin.viewerData && plugin.hydrateSpecForViewer
+            ? plugin.hydrateSpecForViewer(split.spec, {
+                context: {
+                  channel: 'web',
+                  chatType: 'web',
+                  ...(sessionId ? { sessionId } : {}),
+                  locale
+                },
+                resolvedAt: ''
+              })
+            : split.spec);
         const answered = pluginInteractionsByKey?.get(instanceKey)
           ?? (plugin.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID ? askAnswersByQuestionId?.get(instanceId) : undefined);
         const isSubmitting = submittingPluginKey === instanceKey
@@ -1523,21 +1537,21 @@ export const TimelineItem = memo(function TimelineItem({
         const submitError = pluginSubmitErrors?.[instanceKey]
           ?? (plugin.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID ? askSubmitErrors?.[instanceId] : undefined);
         const onInteract = onInteractOutputPlugin
-          ? (input: unknown) => onInteractOutputPlugin(plugin, split.spec, input)
+          ? (input: unknown) => onInteractOutputPlugin(plugin, resolvedSpec, input)
           : (plugin.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID && (onSubmitAskAnswer || onSkipAskQuestion))
             ? (input: unknown) => {
                 const payload = input as { answers?: AskUserQuestionAnswerItem[]; skip?: boolean } | undefined;
-                if (payload?.skip && onSkipAskQuestion) return onSkipAskQuestion(split.spec as AskUserQuestionSpec);
-                if (payload?.answers && onSubmitAskAnswer) return onSubmitAskAnswer(split.spec as AskUserQuestionSpec, payload.answers);
+                if (payload?.skip && onSkipAskQuestion) return onSkipAskQuestion(resolvedSpec as AskUserQuestionSpec);
+                if (payload?.answers && onSubmitAskAnswer) return onSubmitAskAnswer(resolvedSpec as AskUserQuestionSpec, payload.answers);
               }
             : undefined;
         return <>
           {split.proseText && <AssistantMarkdown text={split.proseText} active={false} replay={settled} final={final} animateEnter={replay} assistantLabel={assistantLabel} sessionId={sessionId} paperId={turnPaperId} paperTitle={turnPaperTitle} paperPath={turnPaperPath} enableRichBlocks={enableRichBlocks} enableGenUi={enableGenUi} genUiFollowUpDisabled={askDisabled} genUiFollowUpDisabledReason={askDisabledReason} onGenUiFollowUp={onGenUiFollowUp}/>}
           {streaming && !final
-            ? defaultWebOutputPluginRendererRegistry.renderStreamingPlaceholder(plugin, plugin.getTitle?.(split.spec))
+            ? defaultWebOutputPluginRendererRegistry.renderStreamingPlaceholder(plugin, plugin.getTitle?.(resolvedSpec))
             : defaultWebOutputPluginRendererRegistry.renderCard({
                 plugin,
-                spec: split.spec,
+                spec: resolvedSpec,
                 answered,
                 disabled: askDisabled,
                 disabledReason: askDisabledReason,
@@ -1566,6 +1580,7 @@ export const TimelineItem = memo(function TimelineItem({
   && sameStringSet(prev.enabledOutputPluginIds, next.enabledOutputPluginIds)
   && prev.askAnswersByQuestionId === next.askAnswersByQuestionId
   && prev.pluginInteractionsByKey === next.pluginInteractionsByKey
+  && prev.pluginViewerSpecsByKey === next.pluginViewerSpecsByKey
   && prev.submittingAskId === next.submittingAskId
   && prev.submittingPluginKey === next.submittingPluginKey
   && prev.askSubmitErrors === next.askSubmitErrors

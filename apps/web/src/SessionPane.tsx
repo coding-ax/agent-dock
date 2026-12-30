@@ -702,6 +702,7 @@ interface MemoizedTimelineTurnProps {
   outputPluginRegistry: OutputPluginRegistry;
   enabledOutputPluginIds: ReadonlySet<string>;
   pluginInteractionsByKey: Map<string, unknown>;
+  pluginViewerSpecsByKey?: ReadonlyMap<string, unknown>;
   submittingPluginKey?: string;
   pluginSubmitErrors: Record<string, string>;
   resolvingHerderPermissionId?: string;
@@ -753,6 +754,7 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
   outputPluginRegistry,
   enabledOutputPluginIds,
   pluginInteractionsByKey,
+  pluginViewerSpecsByKey,
   submittingPluginKey,
   pluginSubmitErrors,
   resolvingHerderPermissionId,
@@ -987,6 +989,7 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
                       outputPluginRegistry={outputPluginRegistry}
                       enabledOutputPluginIds={enabledOutputPluginIds}
                       pluginInteractionsByKey={pluginInteractionsByKey}
+                      pluginViewerSpecsByKey={pluginViewerSpecsByKey}
                       submittingPluginKey={submittingPluginKey}
                       pluginSubmitErrors={pluginSubmitErrors}
                       askDisabled={askDisabled}
@@ -1070,6 +1073,7 @@ const MemoizedTimelineTurn = memo(function MemoizedTimelineTurn({
     && prev.outputPluginRegistry === next.outputPluginRegistry
     && prev.enabledOutputPluginIds === next.enabledOutputPluginIds
     && prev.pluginInteractionsByKey === next.pluginInteractionsByKey
+    && prev.pluginViewerSpecsByKey === next.pluginViewerSpecsByKey
     && prev.submittingPluginKey === next.submittingPluginKey
     && prev.pluginSubmitErrors === next.pluginSubmitErrors
     && prev.resolvingHerderPermissionId === next.resolvingHerderPermissionId
@@ -1758,6 +1762,30 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
     staleTime: 30_000,
     refetchOnWindowFocus: true
   });
+  const hasViewerDataPlugins = useMemo(
+    () => Boolean(outputPluginItems?.some(item => Boolean(item.viewerData))),
+    [outputPluginItems]
+  );
+  const completedTasksCount = useMemo(
+    () => (tasks.data ?? []).filter(task => task.status === 'completed').length,
+    [tasks.data]
+  );
+  const sessionPluginViewerData = useQuery({
+    queryKey: ['session-output-plugin-viewer-data', session.id, completedTasksCount],
+    queryFn: () => api.sessionOutputPluginViewerData(session.id),
+    enabled: !isRemoteNodeOffline && hasViewerDataPlugins,
+    staleTime: 30_000,
+    refetchOnWindowFocus: true
+  });
+  const pluginViewerSpecsByKey = useMemo(() => {
+    const items = sessionPluginViewerData.data?.items;
+    if (!items?.length) return undefined;
+    const map = new Map<string, unknown>();
+    for (const item of items) {
+      map.set(outputPluginInstanceKey(item.pluginId, item.instanceId), item.spec);
+    }
+    return map;
+  }, [sessionPluginViewerData.data?.items]);
   const upsertPersistedPluginInteraction = useCallback((record: PersistedPluginInteraction) => {
     const targetKey = outputPluginInstanceKey(record.pluginId, record.instanceId);
     qc.setQueryData<{ items: PersistedPluginInteraction[] }>(['session-output-plugin-interactions', session.id], current => {
@@ -5862,6 +5890,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
                 outputPluginRegistry={outputPluginRegistry}
                 enabledOutputPluginIds={enabledOutputPluginIds}
                 pluginInteractionsByKey={pluginInteractionsByKey}
+                pluginViewerSpecsByKey={pluginViewerSpecsByKey}
                 submittingPluginKey={submittingPluginKey}
                 pluginSubmitErrors={pluginSubmitErrors}
                 resolvingHerderPermissionId={resolvingHerderPermissionId}

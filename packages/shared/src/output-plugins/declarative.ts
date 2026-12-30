@@ -17,6 +17,9 @@ import {
   type OutputPluginStreamingSplit
 } from './types.js';
 import {
+  hydrateDeclarativeSpecForViewer
+} from './viewer-context.js';
+import {
   decodeXmlEntities,
   detectPendingStreamingXmlTag,
   extractTrailingXmlBlock,
@@ -86,6 +89,14 @@ export const declarativeOutputPluginInteractionSchema = z.object({
   title: z.string().trim().max(300).optional(),
   source: z.enum(outputPluginInteractionSources),
   actedBy: z.string().trim().max(200).optional(),
+  /** 服务端可信的实际点击操作者 ID（如飞书回调 operator.open_id）。 */
+  operatorId: z.string().trim().max(200).optional(),
+  /** 卡片原始提问者 ID（由服务端持久化的发卡上下文提供，用于区分转发/他人代点）。 */
+  requesterId: z.string().trim().max(200).optional(),
+  /** 卡片原始提问者显示名。 */
+  requesterName: z.string().trim().max(200).optional(),
+  /** 当实际点击操作者与原始提问者不同（如群内他人点击或转发后点击）时为 true。 */
+  actedOnBehalfOfDifferentRequester: z.boolean().optional(),
   responderName: z.string().trim().max(200).optional(),
   responderSessionId: z.string().trim().max(200).optional(),
   actedAt: z.string().min(1),
@@ -169,8 +180,14 @@ export function buildDefaultDeclarativeProtocolExample(manifest: DeclarativeOutp
 
 export function buildDefaultDeclarativePromptInstruction(manifest: DeclarativeOutputPluginManifest): string {
   const example = manifest.protocolExample?.trim() || buildDefaultDeclarativeProtocolExample(manifest);
+  const viewerFields = manifest.viewerData?.injectedFields?.length
+    ? manifest.viewerData.injectedFields.map(field => `「${field.label}」`).join('、')
+    : '';
+  const viewerNote = manifest.viewerData
+    ? `\n说明：${viewerFields ? `字段 ${viewerFields} 等` : '提问者身份与群统计等'}动态数据由服务端按当前提问者自动可信注入，无需也不得自行编造或猜测。`
+    : '';
   return `[AgentDock 交互插件协议：${manifest.name}]
-用途：${manifest.description}
+用途：${manifest.description}${viewerNote}
 仅在真正需要触发「${manifest.name}」卡片时，才在回复**最末尾**附带一个裸 \`<${manifest.tagName}>\` XML 块（不要放进 Markdown 代码块，也不要在正文中复述协议语法）：
 ${example}`;
 }
@@ -507,6 +524,12 @@ export function formatDeclarativeInteractionForAgent(
     ? payload.fields.map(field => `- ${field.label}：${field.displayValue || field.value}`).join('\n')
     : '';
 
+  const requesterName = payload.requesterName?.trim() || payload.requesterId?.trim();
+  const differentRequester = Boolean(
+    payload.actedOnBehalfOfDifferentRequester
+    || (payload.operatorId && payload.requesterId && payload.operatorId !== payload.requesterId)
+  );
+
   if (manifest.responseTemplate?.trim()) {
     return renderTemplate(manifest.responseTemplate.trim(), {
       pluginId: manifest.id,
@@ -515,6 +538,9 @@ export function formatDeclarativeInteractionForAgent(
       title: payload.title ?? manifest.name,
       source: sourceLabel,
       actedBy: responder ?? '',
+      operatorId: payload.operatorId ?? '',
+      requesterId: payload.requesterId ?? '',
+      requesterName: requesterName ?? '',
       actionValue: payload.actionValue ?? '',
       actionLabel: payload.actionLabel ?? payload.actionValue ?? '',
       fieldsSummary,
@@ -523,10 +549,13 @@ export function formatDeclarativeInteractionForAgent(
   }
 
   const titlePart = payload.title?.trim() ? `「${payload.title.trim()}」` : `「${manifest.name}」`;
+  const requesterNote = differentRequester && requesterName ? `，原提问者：${requesterName}` : '';
   const lines: string[] = [
     isAssistant
-      ? `主会话小猫${responder ? `（${responder}）` : ''}已在${titlePart}交互卡片中代用户完成操作（来源：${sourceLabel}${actorSuffix}）：`
-      : `用户已在${titlePart}交互卡片中完成操作（来源：${sourceLabel}${actorSuffix}）：`
+      ? `主会话小猫${responder ? `（${responder}）` : ''}已在${titlePart}交互卡片中代用户完成操作（来源：${sourceLabel}${actorSuffix}${requesterNote}）：`
+      : differentRequester && responder
+        ? `用户「${responder}」已在${titlePart}交互卡片中完成操作（原提问者：${requesterName ?? '未知'}，来源：${sourceLabel}${actorSuffix}）：`
+        : `用户已在${titlePart}交互卡片中完成操作（来源：${sourceLabel}${actorSuffix}${requesterNote}）：`
   ];
   if (payload.actionLabel || payload.actionValue) {
     const label = payload.actionLabel || payload.actionValue!;
@@ -673,6 +702,7 @@ export function createDeclarativeOutputPlugin(
     protocolExample,
     ...(interactionOrigin ? { interactionOrigin } : {}),
     declarative: manifest,
+    ...(manifest.viewerData ? { viewerData: manifest.viewerData } : {}),
     ...(options.sourcePath ? { sourcePath: options.sourcePath } : {}),
     promptInstruction,
     ...(manifest.disabledNotice ? { disabledNotice: manifest.disabledNotice } : {}),
@@ -680,6 +710,12 @@ export function createDeclarativeOutputPlugin(
     splitStreaming,
     getInstanceId: spec => spec.id,
     getTitle: spec => spec.title,
+    ...(manifest.viewerData
+      ? {
+          hydrateSpecForViewer: (spec: DeclarativeOutputPluginSpec, data) =>
+            hydrateDeclarativeSpecForViewer(manifest, spec, data)
+        }
+      : {}),
     ...(interactive
       ? {
           parseInteraction: (raw: string | null | undefined) => {

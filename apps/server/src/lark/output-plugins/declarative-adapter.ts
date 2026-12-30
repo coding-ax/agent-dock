@@ -363,6 +363,10 @@ export function createDeclarativeLarkAdapter(
       if (payload.note?.trim()) {
         lines.push(`> ${tShared(locale, 'lark.declarative.notePrefix', { text: escapeLarkInlineMd(truncatePlain(payload.note, 800)) })}`);
       }
+      if (payload.actedOnBehalfOfDifferentRequester && (payload.requesterName?.trim() || payload.requesterId?.trim())) {
+        const reqLabel = escapeLarkInlineMd(truncatePlain(payload.requesterName?.trim() || payload.requesterId!.trim(), 80));
+        lines.push(`<font color='grey'>${tShared(locale, 'lark.declarative.originalRequester', { name: reqLabel })}</font>`);
+      }
       elements.push({
         tag: 'markdown',
         content: (lines.join('\n') || tShared(locale, 'lark.declarative.confirmedFallback')).slice(0, 12_000),

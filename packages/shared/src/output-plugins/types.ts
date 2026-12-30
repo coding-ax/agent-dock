@@ -3,6 +3,11 @@ import {
   DEFAULT_ASK_USER_QUESTION_CONFIG,
   type AskUserQuestionPromptMode
 } from '../ask-user-question.js';
+import {
+  declarativeViewerDataConfigSchema,
+  type DeclarativeViewerDataConfig,
+  type OutputPluginResolvedViewerData
+} from './viewer-context.js';
 
 /** 首个内置纯 XML 交互插件（AskUserQuestion）的规范 ID。 */
 export const BUILTIN_ASK_USER_QUESTION_PLUGIN_ID = 'builtin:ask-user-question';
@@ -159,7 +164,8 @@ export const declarativeOutputPluginManifestSchema = z.object({
   responseTemplate: z.string().trim().min(1).max(2_000).optional(),
   supportedChannels: z.array(z.enum(outputPluginChannels)).max(outputPluginChannels.length).optional(),
   unsupportedChannels: z.array(z.enum(outputPluginChannels)).max(outputPluginChannels.length).optional(),
-  card: declarativePluginCardDefaultsSchema.optional()
+  card: declarativePluginCardDefaultsSchema.optional(),
+  viewerData: declarativeViewerDataConfigSchema.optional()
 });
 
 export type DeclarativeOutputPluginManifest = z.infer<typeof declarativeOutputPluginManifestSchema>;
@@ -192,6 +198,8 @@ export interface OutputPluginMetadata {
   protocolExample?: string;
   interactionOrigin?: string;
   declarative?: DeclarativeOutputPluginManifest;
+  /** 显式声明本插件卡片的服务端 viewer 数据注入契约（白名单数据源、可写字段与回调操作者策略）。 */
+  viewerData?: DeclarativeViewerDataConfig;
   sourcePath?: string;
 }
 
@@ -251,6 +259,11 @@ export interface OutputPluginDefinition<TSpec = unknown, TInteraction = unknown>
   extractSearchText?(spec: TSpec): string;
   /** 供时间线 Cmd+F 提取交互回显可见文本。 */
   extractInteractionSearchText?(payload: TInteraction): string;
+  /**
+   * 可选：基于服务端可信 viewer 上下文与受控只读数据源水合卡片 Spec（零 eval、纯函数、不修改入参）。
+   * 声明式插件根据 manifest.viewerData 自动挂载此契约；Web / Desktop / Lark 共用一致语义。
+   */
+  hydrateSpecForViewer?(spec: TSpec, data: OutputPluginResolvedViewerData): TSpec;
 }
 
 /** 全局默认开关配置（落库 `output_plugins.config`）。 */

@@ -119,6 +119,17 @@ export function runGroupMembers(options: GroupToolClientOptions = {}) {
   return new AgentGroupToolHttpClient(options).request('/members');
 }
 
+export function runGroupMemberStats(
+  cliOptions: Pick<AgentGroupCliOptions, 'sender' | 'limit'> = {},
+  options: GroupToolClientOptions = {}
+) {
+  const query = new URLSearchParams();
+  if (cliOptions.sender?.trim()) query.set('senderId', cliOptions.sender.trim());
+  if (cliOptions.limit) query.set('limit', cliOptions.limit);
+  const suffix = query.size ? `?${query}` : '';
+  return new AgentGroupToolHttpClient(options).request(`/member-stats${suffix}`);
+}
+
 export function runGroupBots(options: GroupToolClientOptions = {}) {
   return new AgentGroupToolHttpClient(options).request('/bots');
 }

@@ -11,8 +11,9 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import type { AgentConfig, AgentEvent, AskUserQuestionAnswerItem, AskUserQuestionAnswerPayload, AskUserQuestionSpec, ChannelReplyContext, ConfirmActionInteractionPayload, ConfirmActionSpec, ConfigRepository, ChannelMappingRepository, Locale, PermissionMode, ProjectRecord, RouteFallbackEntry, Session, SessionOrchestratorMode, TaskRecord, ToolRiskPolicy } from '@agent-dock/agent-dock-shared';
+import type { AgentConfig, AgentEvent, AskUserQuestionAnswerItem, AskUserQuestionAnswerPayload, AskUserQuestionSpec, ChannelReplyContext, ConfirmActionInteractionPayload, ConfirmActionSpec, ConfigRepository, ChannelMappingRepository, Locale, OutputPluginViewerContext, PermissionMode, ProjectRecord, RouteFallbackEntry, Session, SessionOrchestratorMode, TaskRecord, ToolRiskPolicy } from '@agent-dock/agent-dock-shared';
 import { ACP_IDLE_ASYNC_EVENT_SOURCE, isSessionOrchestratorActive, summarizeHerderBlockedPrompt, tShared } from '@agent-dock/agent-dock-shared';
+import type { ChatMemberStatsService } from '../chat-member-stats.js';
 import { degradeMarkdownForLark } from './output-plugins/gen-ui-degrade.js';
 import type { WatchCaseRoutingResolution } from '../assistant/service.js';
 import { classifyQuotaOrRateLimitError, formatRoutingTargetLabel, routingTargetKey } from '../assistant/routing-quota.js';
@@ -401,6 +402,10 @@ type LarkTask = {
   skipReaction?: boolean;
   /** 本轮卡片顶部 `@用户` 的飞书人类 open_id（`ou_*`；飞书发起轮次精确取具体发起人）。 */
   mentionOpenId?: string;
+  /** 本轮服务端可信的原始提问者飞书 open_id（`ou_*`，仅限人类用户，供插件卡片动态数据注入）。 */
+  requesterOpenId?: string;
+  /** 本轮服务端可信的原始提问者显示名（从飞书通讯录或统计缓存解析）。 */
+  requesterName?: string;
 };
 
 export interface LarkCardActionContext {
@@ -845,7 +850,13 @@ async function parsePrompt(
   const prompt = contextBlocks.length
     ? `${contextBlocks.join('\n\n')}\n\n==== 当前消息 ====\n${current}`
     : current;
-  return { prompt, rawText: text, resources: [...rootResources, ...quotedResources, ...parsed.resources] };
+  const resolvedDisplayName = senderName && senderName !== event.senderOpenId ? senderName : undefined;
+  return {
+    prompt,
+    rawText: text,
+    ...(resolvedDisplayName ? { senderName: resolvedDisplayName } : {}),
+    resources: [...rootResources, ...quotedResources, ...parsed.resources]
+  };
 }
 
 const resourceExtensions: Record<string, string> = {
@@ -2087,7 +2098,8 @@ export class LarkMessageCoordinator {
     private readonly reactionTriggerContext?: {
       getLegacyAvatarConfig?: () => LegacyAvatarReactionConfigLike | undefined;
       onConfigsUpdated?: (configs: StoredLarkConfig[]) => void | Promise<void>;
-    }
+    },
+    private readonly chatMemberStats?: ChatMemberStatsService
   ) {}
 
   private async runningTasksFor(sessionId?: string, sessionSource?: string): Promise<readonly LarkRunningTask[]> {
@@ -2259,9 +2271,72 @@ export class LarkMessageCoordinator {
     sourceBadge?: LarkCardSourceBadge;
     sessionSource?: string;
     mentionOpenId?: string;
+    requesterOpenId?: string;
+    requesterName?: string;
   }): Promise<PersistedLarkOutputPluginCard | undefined> {
     const runningTasks = await this.runningTasksFor(input.sessionId, input.sessionSource);
     const mentionOpenId = normalizeLarkMentionOpenId(input.mentionOpenId, { excludeOpenId: this.botOpenId });
+    const requesterOpenId = normalizeLarkMentionOpenId(input.requesterOpenId ?? mentionOpenId, { excludeOpenId: this.botOpenId });
+    let requesterName = input.requesterName?.trim() || undefined;
+    const plugin = this.resolvedPluginRegistry.get(input.pluginId);
+    if (plugin?.viewerData && requesterOpenId && !requesterName) {
+      if (this.chatMemberStats) {
+        const cached = await this.chatMemberStats.getMemberStats('lark', input.chatId, requesterOpenId).catch(() => undefined);
+        if (cached?.senderName?.trim()) requesterName = cached.senderName.trim();
+      }
+      if (!requesterName && typeof this.service.getUserName === 'function') {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const fetched = await Promise.race([
+          this.service.getUserName(requesterOpenId).catch(() => undefined),
+          new Promise<undefined>(resolve => {
+            timer = setTimeout(() => resolve(undefined), 600);
+            timer.unref?.();
+          })
+        ]).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
+        if (fetched?.trim() && fetched.trim() !== requesterOpenId) {
+          requesterName = fetched.trim();
+        }
+      }
+    }
+    const viewerContext: OutputPluginViewerContext = {
+      channel: 'lark',
+      appId: input.config.appId,
+      chatId: input.chatId,
+      chatType: input.chatType === 'p2p' ? 'p2p' : 'group',
+      ...(input.threadId?.trim() ? { threadId: input.threadId.trim() } : {}),
+      sessionId: input.sessionId,
+      ...(input.taskId?.trim() ? { taskId: input.taskId.trim() } : {}),
+      ...(requesterOpenId ? { requesterId: requesterOpenId } : {}),
+      ...(requesterName ? { requesterName } : {}),
+      locale: getActiveServerLocale()
+    };
+    const outputPluginsService = this.resolvedOutputPlugins;
+    const resolveViewerSpec = outputPluginsService
+      ? (pid: string, rawSpec: unknown, ctx: OutputPluginViewerContext) =>
+          outputPluginsService.resolveSpecForViewer(pid, rawSpec, ctx)
+      : plugin?.hydrateSpecForViewer && plugin.viewerData
+        ? async (_pid: string, rawSpec: unknown, ctx: OutputPluginViewerContext) => {
+            const memberStats = plugin.viewerData!.sources.includes('chat_member_stats') && this.chatMemberStats && ctx.chatId && ctx.requesterId
+              ? await this.chatMemberStats.getMemberStats('lark', ctx.chatId, ctx.requesterId, ctx.locale).catch(() => undefined)
+              : undefined;
+            const enrichedCtx: OutputPluginViewerContext = {
+              ...ctx,
+              ...(!ctx.requesterName && memberStats?.senderName ? { requesterName: memberStats.senderName } : {})
+            };
+            const data = {
+              context: enrichedCtx,
+              ...(memberStats ? { memberStats } : {}),
+              resolvedAt: now()
+            };
+            return {
+              spec: plugin.hydrateSpecForViewer!(rawSpec, data),
+              data,
+              hydrated: true
+            };
+          }
+        : undefined;
     return dispatchLarkOutputPluginCard({
       pluginRegistry: this.resolvedPluginRegistry,
       larkPluginAdapters: this.larkPluginAdapters,
@@ -2300,6 +2375,13 @@ export class LarkMessageCoordinator {
       spec: input.spec,
       ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
       ...(mentionOpenId ? { mentionOpenId } : {}),
+      ...(requesterOpenId ? { requesterOpenId } : {}),
+      ...(requesterName ? { requesterName } : {}),
+      viewerContext,
+      ...(resolveViewerSpec ? { resolveViewerSpec } : {}),
+      ...(outputPluginsService
+        ? { onViewerSnapshot: snapshot => outputPluginsService.saveViewerCardSnapshot(input.sessionId, snapshot) }
+        : {}),
       ...(runningTasks.length ? { runningTasks } : {})
     });
   }
@@ -3374,6 +3456,30 @@ export class LarkMessageCoordinator {
       this.log.info({ messageId: event.messageId, chatId: event.chatId, appId: config.appId, botOpenId: this.botOpenId, mentions: event.mentions }, '飞书消息含 @ 但未命中本机器人，跳过');
     }
     if (this.stopped || !shouldWake || this.handledMessages.has(event.messageId)) {
+      // 未唤醒机器人的普通人类群消息：仅当管理员显式开启 `trackPassiveMessages` 时幂等记录消息数（默认关闭，遵守隐私边界）。
+      if (
+        !this.stopped
+        && !shouldWake
+        && !this.handledMessages.has(event.messageId)
+        && this.chatMemberStats
+        && event.senderOpenId
+        && event.senderType !== 'app'
+        && event.senderType !== 'bot'
+      ) {
+        const passiveSenderId = normalizeLarkMentionOpenId(event.senderOpenId, { excludeOpenId: this.botOpenId });
+        if (passiveSenderId) {
+          const createTimeMs = parseLarkCreateTimeMs(event.createTime);
+          void this.chatMemberStats.recordInboundMessage({
+            channel: 'lark',
+            chatId: event.chatId,
+            messageId: event.messageId,
+            senderId: passiveSenderId,
+            senderType: 'user',
+            triggeredTurn: false,
+            ...(createTimeMs !== undefined ? { occurredAt: new Date(createTimeMs).toISOString() } : {})
+          }).catch(() => undefined);
+        }
+      }
       if (matchedWatch) {
         matchedWatch.releaseSlot();
       }
@@ -3681,6 +3787,35 @@ export class LarkMessageCoordinator {
         task.rawUserText = parsed.rawText;
       }
       task.resources = parsed.resources;
+      // 固化本轮服务端可信提问者身份，并幂等累加群成员交互统计（按 messageId 去重、按 chatId 隔离）。
+      const trustedRequesterOpenId = event.senderType !== 'app' && event.senderType !== 'bot'
+        ? normalizeLarkMentionOpenId(event.senderOpenId, { excludeOpenId: this.botOpenId })
+        : undefined;
+      const trustedRequesterName = task.watchTrigger?.senderName?.trim()
+        || task.regexTrigger?.senderName?.trim()
+        || parsed.senderName?.trim()
+        || undefined;
+      if (trustedRequesterOpenId) {
+        task.requesterOpenId = trustedRequesterOpenId;
+        if (trustedRequesterName && trustedRequesterName !== trustedRequesterOpenId) {
+          task.requesterName = trustedRequesterName;
+        }
+        if (this.chatMemberStats) {
+          const createTimeMs = parseLarkCreateTimeMs(event.createTime);
+          await this.chatMemberStats.recordInboundMessage({
+            channel: 'lark',
+            chatId: event.chatId,
+            messageId: event.messageId,
+            senderId: trustedRequesterOpenId,
+            ...(task.requesterName ? { senderName: task.requesterName } : {}),
+            senderType: 'user',
+            triggeredTurn: true,
+            ...(createTimeMs !== undefined ? { occurredAt: new Date(createTimeMs).toISOString() } : {})
+          }).catch(error => {
+            this.log.warn({ error, chatId: event.chatId, messageId: event.messageId, senderOpenId: trustedRequesterOpenId }, '写入群成员交互统计失败，不影响主对话流程');
+          });
+        }
+      }
       await this.runTurn(task);
       if (task.watchTrigger) {
         // Watch Case 首轮 429 自动热备（严格遵守「无工具调用副作用」与 maxFailovers 护栏）
@@ -3918,6 +4053,12 @@ export class LarkMessageCoordinator {
       triggerType
     });
 
+    const backfillRequesterOpenId = event.senderType !== 'app' && event.senderType !== 'bot'
+      ? normalizeLarkMentionOpenId(event.senderOpenId, { excludeOpenId: this.botOpenId })
+      : undefined;
+    const backfillRequesterName = input.senderName?.trim() && input.senderName.trim() !== backfillRequesterOpenId
+      ? input.senderName.trim()
+      : undefined;
     const taskId = triggerType === 'backfill' ? `${event.messageId}:bf:${Date.now().toString(36)}` : event.messageId;
     const task: LarkTask = {
       id: taskId,
@@ -3929,6 +4070,8 @@ export class LarkMessageCoordinator {
       state: 'queued',
       events: [],
       turn: 0,
+      ...(backfillRequesterOpenId ? { requesterOpenId: backfillRequesterOpenId } : {}),
+      ...(backfillRequesterName ? { requesterName: backfillRequesterName } : {}),
       ...(rule.replyMode === 'thread' ? { forceReplyInThread: true } : {}),
       regexTrigger: {
         ruleId: rule.id,
@@ -4982,6 +5125,16 @@ export class LarkMessageCoordinator {
       return { type: 'warning', content: tShared(locale, 'lark.plugin.warning.notAllowed') };
     }
 
+    // 卡片回调操作者策略守卫：若插件显式要求 `requester_only`，则转发或他人点击时温和拒绝且不锁卡。
+    const normalizedCallbackOperatorId = normalizeLarkMentionOpenId(operatorOpenId, { excludeOpenId: this.botOpenId });
+    if (
+      plugin.viewerData?.callbackOperatorPolicy === 'requester_only'
+      && record.requesterOpenId
+      && (!normalizedCallbackOperatorId || normalizedCallbackOperatorId !== record.requesterOpenId)
+    ) {
+      return { type: 'warning', content: tShared(locale, 'lark.plugin.warning.requesterOnly') };
+    }
+
     const parsedAction = adapter.parseAction(record.spec, action, value, context?.formValue, locale);
     if (!parsedAction.ok) {
       return { type: 'warning', content: parsedAction.error };
@@ -4996,6 +5149,10 @@ export class LarkMessageCoordinator {
       operatorOpenId,
       interaction: parsedAction.interaction,
       cardMessageId: context?.openMessageId?.trim() || record.messageId,
+      actionChatId: context?.openChatId?.trim() || record.chatId,
+      actionDedupKey: context?.callbackToken?.trim()
+        ? `card:${record.cardId}:${context.callbackToken.trim()}`
+        : `card:${record.cardId}:${normalizedCallbackOperatorId ?? 'anon'}:${action}`,
       immediateCardPatch: false,
       locale
     });
@@ -5049,6 +5206,8 @@ export class LarkMessageCoordinator {
       note?: string;
     };
     cardMessageId?: string;
+    actionChatId?: string;
+    actionDedupKey?: string;
     immediateCardPatch: boolean;
     locale: Locale;
   }): Promise<
@@ -5087,7 +5246,20 @@ export class LarkMessageCoordinator {
         turnTracker: this.turnTracker,
         cardMappings: this.cardMappings
       });
+      if (this.chatMemberStats) {
+        const statsChatId = input.actionChatId?.trim() || record.chatId;
+        const actionEventId = input.actionDedupKey?.trim() || `card:${record.cardId}:${normalizedOperatorOpenId}`;
+        await this.chatMemberStats.recordCardAction({
+          channel: 'lark',
+          chatId: statsChatId,
+          actionEventId,
+          operatorId: normalizedOperatorOpenId,
+          ...(actedBy && actedBy !== normalizedOperatorOpenId ? { operatorName: actedBy } : {})
+        }).catch(() => undefined);
+      }
     }
+    const requesterOpenId = normalizeLarkMentionOpenId(record.requesterOpenId, { excludeOpenId: this.botOpenId });
+    const requesterName = record.requesterName?.trim() || undefined;
     const answerMentionOpenId = normalizeLarkMentionOpenId(record.mentionOpenId ?? normalizedOperatorOpenId, { excludeOpenId: this.botOpenId });
 
     const buildAnsweredCardBundle = async (payload: unknown): Promise<{
@@ -5334,7 +5506,9 @@ export class LarkMessageCoordinator {
         clientMessageId: params.clientMessageId,
         taskDisplayName: displaySummary,
         skipReaction: true,
-        ...(normalizedOperatorOpenId ?? answerMentionOpenId ? { mentionOpenId: normalizedOperatorOpenId ?? answerMentionOpenId } : {})
+        ...(normalizedOperatorOpenId ?? answerMentionOpenId ? { mentionOpenId: normalizedOperatorOpenId ?? answerMentionOpenId } : {}),
+        ...(normalizedOperatorOpenId ? { requesterOpenId: normalizedOperatorOpenId } : {}),
+        ...(actedBy && actedBy !== normalizedOperatorOpenId ? { requesterName: actedBy } : {})
       };
 
       this.tasks.set(followUpTask.id, followUpTask);
@@ -5364,6 +5538,9 @@ export class LarkMessageCoordinator {
           ...(specTitle ? { title: specTitle } : {}),
           source: 'lark',
           actedBy,
+          ...(normalizedOperatorOpenId ? { operatorId: normalizedOperatorOpenId } : {}),
+          ...(requesterOpenId ? { requesterId: requesterOpenId } : {}),
+          ...(requesterName ? { requesterName } : {}),
           ...interaction,
           dispatchTurn: dispatchFollowUp
         });
@@ -5492,6 +5669,9 @@ export class LarkMessageCoordinator {
         };
       }
 
+      const fallbackDifferentRequester = Boolean(
+        normalizedOperatorOpenId && requesterOpenId && normalizedOperatorOpenId !== requesterOpenId
+      );
       const fallbackPayload = {
         version: 1 as const,
         pluginId: plugin.id,
@@ -5500,6 +5680,10 @@ export class LarkMessageCoordinator {
         ...(specTitle ? { title: specTitle } : {}),
         source: 'lark' as const,
         ...(actedBy ? { actedBy } : {}),
+        ...(normalizedOperatorOpenId ? { operatorId: normalizedOperatorOpenId } : {}),
+        ...(requesterOpenId ? { requesterId: requesterOpenId } : {}),
+        ...(requesterName ? { requesterName } : {}),
+        ...(fallbackDifferentRequester ? { actedOnBehalfOfDifferentRequester: true } : {}),
         actedAt: now(),
         ...(interaction.actionValue ? { actionValue: interaction.actionValue } : {}),
         ...(interaction.actionLabel ? { actionLabel: interaction.actionLabel } : {}),
@@ -7953,7 +8137,9 @@ export class LarkMessageCoordinator {
             pluginId: extractedPlugin.pluginId,
             spec: extractedPlugin.spec,
             sourceBadge: larkSourceBadge(),
-            ...mentionOpt()
+            ...mentionOpt(),
+            ...(task.requesterOpenId ? { requesterOpenId: task.requesterOpenId } : {}),
+            ...(task.requesterName ? { requesterName: task.requesterName } : {})
           }).catch(error => {
             this.log.warn({ error, sessionId, pluginId: extractedPlugin.pluginId }, '静默模式发送飞书交互插件卡片失败');
           });
@@ -8042,7 +8228,9 @@ export class LarkMessageCoordinator {
           pluginId: extractedPlugin.pluginId,
           spec: extractedPlugin.spec,
           sourceBadge: larkSourceBadge(),
-          ...mentionOpt()
+          ...mentionOpt(),
+          ...(task.requesterOpenId ? { requesterOpenId: task.requesterOpenId } : {}),
+          ...(task.requesterName ? { requesterName: task.requesterName } : {})
         }).catch(error => {
           this.log.warn({ error, sessionId, pluginId: extractedPlugin.pluginId }, '发送飞书交互插件卡片失败');
         });
@@ -8464,6 +8652,8 @@ export interface LarkLongConnectionListenerOptions {
     getLegacyAvatarConfig?: () => LegacyAvatarReactionConfigLike | undefined;
     onConfigsUpdated?: (configs: StoredLarkConfig[]) => void | Promise<void>;
   };
+  /** 可选群成员交互统计服务（Issue #221）：入站幂等计数与插件卡片动态数据注入。 */
+  chatMemberStats?: ChatMemberStatsService;
   env?: NodeJS.ProcessEnv;
   fetcher?: typeof globalThis.fetch;
   /** 覆盖飞书 OpenAPI 域名（Lark 国际版或私有网关）。 */
@@ -8577,7 +8767,8 @@ export class LarkLongConnectionListener implements LarkListener {
       this.options.resolveMainSession,
       this.options.watchRouting,
       this.options.projectContext,
-      this.options.reactionTriggerContext
+      this.options.reactionTriggerContext,
+      this.options.chatMemberStats
     ) : undefined;
     try { await coordinator?.startReconciliation(config); }
     catch (error) {

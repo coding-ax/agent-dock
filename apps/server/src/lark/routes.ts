@@ -36,6 +36,7 @@ import {
   type LarkUpdateInput
 } from './service.js';
 import { getActiveServerLocale } from '../locale-service.js';
+import type { ChatMemberStatsService } from '../chat-member-stats.js';
 import { sleep } from '../daemon/time.js';
 import { parseLarkMessageContent } from './message-content.js';
 import { isLarkOpenApiPermissionError, isLarkOperatorAllowed, type OperatorAccessInput } from './access-config.js';
@@ -264,6 +265,8 @@ export interface LarkRoutesOptions {
   watchService?: LarkWatchService;
   /** 可选项目总结看板服务：支持飞书 `/project summary` 及卡片刷新直接读取/刷新项目总结。 */
   projectSummaries?: ProjectSummaryService;
+  /** 可选群成员交互统计服务（Issue #221）：负责入站计数、只读查询、留存清理与隐私擦除。 */
+  chatMemberStats?: ChatMemberStatsService;
 }
 
 type ReactionChatInfo = { webChatId?: string; name?: string; type?: 'p2p' | 'group' | 'topic' | 'unknown' };
@@ -867,6 +870,7 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         await options.larkAvatar?.refreshReactionSourceStatus();
       }
     },
+    ...(options.chatMemberStats ? { chatMemberStats: options.chatMemberStats } : {}),
     env,
     fetcher,
     peerBotAuthorized: (appId, chatId, senderOpenId) => options.agentTools?.isConfiguredPeer(appId, chatId, senderOpenId) ?? Promise.resolve(false),
@@ -1735,7 +1739,8 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
         resolveRunningTasks,
         ...(options.assistant ? { assistant: options.assistant } : {}),
         outputPlugins: resolvedOutputPlugins,
-        larkPluginAdapters: resolvedPluginAdapters
+        larkPluginAdapters: resolvedPluginAdapters,
+        ...(options.chatMemberStats ? { chatMemberStats: options.chatMemberStats } : {})
       })
     : undefined;
   turnSyncService?.start();
@@ -2475,7 +2480,9 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
             watchService,
             resolveMainSession,
             undefined,
-            projectContext
+            projectContext,
+            undefined,
+            options.chatMemberStats
           );
           fallbackCoordinators.set(botConfig.appId, coordinator);
         }
@@ -2916,6 +2923,85 @@ export async function registerLarkRoutes(app: FastifyInstance, options: LarkRout
     }
     const removed = await projectBindings.unbind(appId, chatId);
     return { removed };
+  });
+
+  app.get<{ Querystring: { chatId?: string; senderId?: string; limit?: string; channel?: string } }>('/api/lark/member-stats', async (request, reply) => {
+    if (!options.chatMemberStats) {
+      return reply.code(503).send({ error: { code: 'CHAT_MEMBER_STATS_UNAVAILABLE', message: '群成员交互统计服务不可用' } });
+    }
+    const channel = request.query.channel?.trim() || 'lark';
+    const chatId = request.query.chatId?.trim();
+    const senderId = request.query.senderId?.trim() || undefined;
+    const rawLimit = request.query.limit !== undefined ? Number(request.query.limit) : undefined;
+    if (rawLimit !== undefined && (!Number.isInteger(rawLimit) || rawLimit < 1 || rawLimit > 200)) {
+      return reply.code(400).send({ error: { code: 'INVALID_LIMIT', message: 'limit 必须是 1-200 的整数' } });
+    }
+    const config = await options.chatMemberStats.getConfig();
+    if (!chatId) {
+      const chats = await options.chatMemberStats.listTrackedChats(channel, rawLimit ?? 100);
+      return {
+        channel,
+        enabled: config.enabled,
+        retentionDays: config.retentionDays,
+        config,
+        chats
+      };
+    }
+    const result = await options.chatMemberStats.listChatMemberStats(channel, chatId, {
+      ...(rawLimit !== undefined ? { limit: rawLimit } : {}),
+      ...(senderId ? { senderId } : {})
+    });
+    return { ...result, config };
+  });
+
+  app.get('/api/lark/member-stats/config', async (_request, reply) => {
+    if (!options.chatMemberStats) {
+      return reply.code(503).send({ error: { code: 'CHAT_MEMBER_STATS_UNAVAILABLE', message: '群成员交互统计服务不可用' } });
+    }
+    return { config: await options.chatMemberStats.getConfig() };
+  });
+
+  app.put('/api/lark/member-stats/config', async (request, reply) => {
+    if (!options.chatMemberStats) {
+      return reply.code(503).send({ error: { code: 'CHAT_MEMBER_STATS_UNAVAILABLE', message: '群成员交互统计服务不可用' } });
+    }
+    const saved = await options.chatMemberStats.saveConfig(request.body);
+    return { config: saved };
+  });
+
+  app.post<{ Body?: { retentionDays?: number; dedupRetentionDays?: number } }>('/api/lark/member-stats/prune', async (request, reply) => {
+    if (!options.chatMemberStats) {
+      return reply.code(503).send({ error: { code: 'CHAT_MEMBER_STATS_UNAVAILABLE', message: '群成员交互统计服务不可用' } });
+    }
+    const body = request.body ?? {};
+    const result = await options.chatMemberStats.pruneNow({
+      ...(typeof body.retentionDays === 'number' && Number.isInteger(body.retentionDays) && body.retentionDays >= 1
+        ? { retentionDays: body.retentionDays }
+        : {}),
+      ...(typeof body.dedupRetentionDays === 'number' && Number.isInteger(body.dedupRetentionDays) && body.dedupRetentionDays >= 1
+        ? { dedupRetentionDays: body.dedupRetentionDays }
+        : {})
+    });
+    return result;
+  });
+
+  app.delete<{
+    Querystring: { chatId?: string; senderId?: string; channel?: string };
+    Body?: { chatId?: string; senderId?: string; channel?: string };
+  }>('/api/lark/member-stats', async (request, reply) => {
+    if (!options.chatMemberStats) {
+      return reply.code(503).send({ error: { code: 'CHAT_MEMBER_STATS_UNAVAILABLE', message: '群成员交互统计服务不可用' } });
+    }
+    const channel = (request.body?.channel ?? request.query?.channel ?? 'lark').trim() || 'lark';
+    const chatId = (request.body?.chatId ?? request.query?.chatId ?? '').trim() || undefined;
+    const senderId = (request.body?.senderId ?? request.query?.senderId ?? '').trim() || undefined;
+    if (!chatId && !senderId) {
+      return reply.code(400).send({ error: { code: 'INVALID_REQUEST', message: '请提供 chatId 或 senderId 以指定要清理的范围' } });
+    }
+    if (senderId) {
+      return options.chatMemberStats.deleteMember(channel, senderId, chatId);
+    }
+    return options.chatMemberStats.clearChat(channel, chatId!);
   });
 
   app.post<{ Body: LarkUpdateRequest }>('/api/lark/update', async (request, reply) => {

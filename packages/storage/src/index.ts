@@ -6,6 +6,7 @@ import { basename, dirname } from 'node:path';
 import { configureWalDatabase, openDatabase, type NativeBindingFallback } from './native.js';
 import { createUsageRepository } from './usage.js';
 import { createBoardRepository } from './boards.js';
+import { createChatMemberStatsRepository } from './chat-member-stats.js';
 import { createTaskRecoveryRepository } from './task-recoveries.js';
 import { createSessionTurnsStore } from './session-turns.js';
 import {
@@ -1088,6 +1089,7 @@ export function createRepositories(filename: string, options: { nativeFallback?:
     usage: createUsageRepository(sqlite),
     boards: createBoardRepository(sqlite),
     taskRecoveries: createTaskRecoveryRepository(sqlite),
+    chatMemberStats: createChatMemberStatsRepository(sqlite),
     close() { firstPromptCache.clear(); sqlite.close(); }
   };
 }

@@ -2,12 +2,14 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { createRepositories } from '@agent-dock/agent-dock-storage';
 import {
   BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
   CONFIRM_ACTION_INTERACTION_ORIGIN,
   confirmActionOutputPlugin,
   createDeclarativeOutputPlugin,
   declarativePluginInteractionOrigin,
+  outputPluginInstanceKey,
   parseConfirmActionInteraction,
   parseDeclarativeInteraction,
   type AgentEvent,
@@ -17,10 +19,13 @@ import {
   type DeclarativeOutputPluginManifest,
   type Session
 } from '@agent-dock/agent-dock-shared';
+import { ChatMemberStatsService } from '../../chat-member-stats.js';
 import { OutputPluginService } from '../../output-plugins/service.js';
 import { defaultHighRiskPattern, saveLarkConfig, type StoredLarkConfig } from '../config.js';
 import { LarkMessageCoordinator, renderLarkCardElements, toLarkCardCallbackResponse, type LarkRuntime } from '../listener.js';
 import type { LarkCardService } from '../service.js';
+import { LarkTurnSyncService } from '../turn-sync.js';
+import { LarkTurnTracker } from '../turn-tracker.js';
 import {
   createDefaultLarkOutputPluginAdapterRegistry,
   LARK_CONFIRM_ACTION_COMMENT,
@@ -423,6 +428,438 @@ describe('Lark Output Plugins Adapter Registry & Coordinator integration', () =>
 
       coordinator.stop();
     } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('injects trusted per-requester member stats on Lark cards, isolates chats, enforces callbackOperatorPolicy, and attributes different operators cleanly', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdock-lark-viewer-'));
+    const repos = createRepositories(':memory:');
+    try {
+      const affinityAnyAllowedManifest: DeclarativeOutputPluginManifest = {
+        id: 'local:group-affinity',
+        name: '群友互动卡',
+        description: '按提问者身份注入好感度与群活跃排名。',
+        icon: 'sparkles',
+        tagName: 'agentdock-group-affinity',
+        version: '1.0.0',
+        defaultEnabled: true,
+        kind: 'action-card',
+        viewerData: {
+          sources: ['viewer_context', 'chat_member_stats'],
+          writableFields: ['title', 'fields'],
+          interpolateModelFields: true,
+          callbackOperatorPolicy: 'any_allowed',
+          titleTemplate: '{{spec.title}} · {{viewer.name}}',
+          injectedFields: [
+            {
+              name: 'affinity',
+              label: '当前好感度',
+              template: '{{member.affinityScore}}/100（交互 {{member.interactionCount}} 次 · 第 {{member.rank}}/{{member.chatMemberCount}} 名）',
+              position: 'replace'
+            }
+          ]
+        },
+        card: {
+          accentTone: 'violet',
+          allowNote: false,
+          actions: [{ value: 'checkin', label: '打卡签到', style: 'primary' }]
+        }
+      };
+
+      const requesterOnlyManifest: DeclarativeOutputPluginManifest = {
+        ...affinityAnyAllowedManifest,
+        id: 'local:requester-only-card',
+        name: '仅本人确认卡',
+        tagName: 'agentdock-requester-only',
+        viewerData: {
+          ...affinityAnyAllowedManifest.viewerData!,
+          callbackOperatorPolicy: 'requester_only'
+        }
+      };
+
+      writeFileSync(join(dir, 'group-affinity.json'), JSON.stringify(affinityAnyAllowedManifest, null, 2));
+      writeFileSync(join(dir, 'requester-only.json'), JSON.stringify(requesterOnlyManifest, null, 2));
+
+      await saveLarkConfig(repos.config, undefined, baseBotConfig);
+      const statsService = new ChatMemberStatsService({
+        repo: repos.chatMemberStats,
+        config: repos.config
+      });
+
+      // Pre-populate Alice with 5 interactions across 3 days in oc_chat_a, and 1 interaction in oc_chat_b.
+      for (let i = 1; i <= 5; i += 1) {
+        await statsService.recordInboundMessage({
+          chatId: 'oc_chat_a',
+          messageId: `om_alice_seed_${i}`,
+          senderId: 'ou_alice',
+          senderName: 'Alice',
+          triggeredTurn: true,
+          occurredAt: `2026-12-0${Math.min(i, 3)}T0${i}:00:00.000Z`
+        });
+      }
+      await statsService.recordInboundMessage({
+        chatId: 'oc_chat_b',
+        messageId: 'om_alice_chat_b_1',
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        triggeredTurn: true,
+        occurredAt: '2026-12-05T08:00:00.000Z'
+      });
+
+      const session: Session = {
+        id: 'ses_viewer_lark',
+        agentId: 'codex',
+        state: 'completed',
+        cwd: '/tmp',
+        source: 'lark',
+        sourceId: 'cli_test_bot:oc_chat_a:group',
+        runId: 'run_1',
+        createdAt: '2026-12-05T00:00:00.000Z',
+        updatedAt: '2026-12-05T00:00:00.000Z'
+      };
+      await repos.sessions.save(session);
+
+      const dispatched: Array<{ prompt: string; agentPrompt?: string; origin?: string }> = [];
+      let nextReplyText = '';
+      let taskCounter = 0;
+      const subscribers = new Map<string, Set<(event: AgentEvent) => void>>();
+      const emit = (sessionId: string, ev: AgentEvent) => {
+        for (const fn of subscribers.get(sessionId) ?? []) fn(ev);
+      };
+      const runtime: LarkRuntime = {
+        listAgents: vi.fn(async () => []),
+        start: vi.fn(async () => session),
+        getSession: vi.fn(async () => session),
+        send: vi.fn(async () => ({ id: 't_inbound', sessionId: session.id, prompt: '', status: 'completed', createdAt: '', updatedAt: '' })),
+        dispatch: vi.fn(async (sid, prompt, _mode, agentPrompt, _risk, origin) => {
+          taskCounter += 1;
+          const taskId = `task_${taskCounter}`;
+          if (origin?.startsWith('output-plugin:')) {
+            dispatched.push({ prompt, agentPrompt, origin });
+          } else if (nextReplyText) {
+            const replyText = nextReplyText;
+            nextReplyText = '';
+            queueMicrotask(() => {
+              emit(sid, {
+                id: `ev_run_${taskCounter}`,
+                sessionId: sid,
+                sequence: taskCounter * 10 + 1,
+                type: 'task',
+                timestamp: '2026-12-06T09:00:00.000Z',
+                data: { task: { id: taskId, status: 'running' } }
+              });
+              emit(sid, {
+                id: `ev_txt_${taskCounter}`,
+                sessionId: sid,
+                sequence: taskCounter * 10 + 2,
+                type: 'text',
+                timestamp: '2026-12-06T09:00:01.000Z',
+                data: { role: 'assistant', text: replyText }
+              });
+              emit(sid, {
+                id: `ev_done_${taskCounter}`,
+                sessionId: sid,
+                sequence: taskCounter * 10 + 3,
+                type: 'task',
+                timestamp: '2026-12-06T09:00:02.000Z',
+                data: { task: { id: taskId, status: 'completed' } }
+              });
+            });
+          }
+          return { id: taskId, sessionId: sid, prompt, status: 'queued', origin: origin ?? null, createdAt: '', updatedAt: '' };
+        }),
+        interrupt: vi.fn(async () => undefined),
+        subscribe: vi.fn((sessionId, fn) => {
+          const set = subscribers.get(sessionId) ?? new Set();
+          set.add(fn);
+          subscribers.set(sessionId, set);
+          return () => set.delete(fn);
+        })
+      };
+
+      const sentCards: Array<{ chatId?: string; card: Record<string, unknown> }> = [];
+      const userNames: Record<string, string> = {
+        ou_alice: 'Alice',
+        ou_bob: 'Bob'
+      };
+      const service = {
+        send: vi.fn(async () => ({ messageId: 'om_trace_1' })),
+        update: vi.fn(async () => ({ messageId: 'om_trace_1' })),
+        addReaction: vi.fn(async () => ({ reactionId: 'r_1' })),
+        deleteReaction: vi.fn(async () => undefined),
+        sendInteractiveCard: vi.fn(async (input: any) => {
+          sentCards.push({ chatId: input.chatId, card: input.card });
+          return { messageId: `om_card_${sentCards.length}` };
+        }),
+        replyInteractiveCard: vi.fn(async (input: any) => {
+          sentCards.push({ chatId: 'reply', card: input.card });
+          return { messageId: `om_card_${sentCards.length}` };
+        }),
+        updateInteractiveCard: vi.fn(async (input: any) => ({ messageId: input.messageId })),
+        getUserName: vi.fn(async (openId: string) => userNames[openId] ?? openId),
+        getChat: vi.fn(async () => ({ chatId: 'oc_chat_a', name: '测试群', userCount: 5 })),
+        listChats: vi.fn(async () => ({ items: [], hasMore: false })),
+        reply: vi.fn(async () => ({ messageId: 'om_reply_1', chatId: 'oc_chat_a' }))
+      } as unknown as LarkCardService;
+
+      const outputPlugins = new OutputPluginService({
+        config: repos.config,
+        channelMappings: repos.channelMappings,
+        runtime: runtime as any,
+        localPluginsDir: dir,
+        chatMemberStats: statsService
+      });
+
+      const coordinator = new LarkMessageCoordinator(
+        runtime,
+        service,
+        { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        () => 0,
+        'ou_bot',
+        undefined,
+        repos.channelMappings,
+        repos.config,
+        undefined,
+        outputPlugins,
+        undefined,
+        undefined,
+        15,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        statsService
+      );
+
+      // 1. Alice triggers inbound message in oc_chat_a -> count increments from 5 to 6 (deduped on replay!)
+      nextReplyText = `欢迎回来！\n\n<agentdock-group-affinity id="aff_alice_1" title="今日好感">\n  <field name="affinity" label="当前好感度">999/100（模型伪造）</field>\n</agentdock-group-affinity>`;
+      await coordinator.handle({
+        messageId: 'om_live_alice_6',
+        chatId: 'oc_chat_a',
+        chatType: 'group',
+        messageType: 'text',
+        content: JSON.stringify({ text: '@Bot 看看我的好感度' }),
+        senderOpenId: 'ou_alice',
+        mentions: [{ key: '@Bot', name: 'Bot', openId: 'ou_bot' }]
+      }, baseBotConfig);
+      await vi.waitFor(() => expect(sentCards.length).toBe(1));
+
+      // Replay the exact same messageId -> deduplicated, interaction count remains 6!
+      const replayRes = await statsService.recordInboundMessage({
+        chatId: 'oc_chat_a',
+        messageId: 'om_live_alice_6',
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        triggeredTurn: true
+      });
+      expect(replayRes.recorded).toBe(false);
+      expect(replayRes.deduplicated).toBe(true);
+      const aliceStat = await statsService.getMemberStats('lark', 'oc_chat_a', 'ou_alice');
+      expect(aliceStat?.interactionCount).toBe(6);
+
+      const aliceCardJson = JSON.stringify(sentCards[0]!.card);
+      expect(aliceCardJson).toContain('今日好感 · Alice');
+      expect(aliceCardJson).toContain('交互 6 次');
+      expect(aliceCardJson).not.toContain('模型伪造');
+
+      // Snapshot saved for Web consistency
+      const snapshots = await outputPlugins.listSessionViewerSnapshots(session.id);
+      expect(snapshots.items.some(s => outputPluginInstanceKey(s.pluginId, s.instanceId) === outputPluginInstanceKey('local:group-affinity', 'aff_alice_1'))).toBe(true);
+
+      // 2. Bob (brand-new in oc_chat_a) asks in the same group -> card shows Bob's own 1 interaction, NOT Alice's 6!
+      nextReplyText = `你好新朋友！\n\n<agentdock-group-affinity id="aff_bob_1" title="今日好感">\n  <field name="affinity" label="当前好感度">100/100（模型伪造）</field>\n</agentdock-group-affinity>`;
+      await coordinator.handle({
+        messageId: 'om_live_bob_1',
+        chatId: 'oc_chat_a',
+        chatType: 'group',
+        messageType: 'text',
+        content: JSON.stringify({ text: '@Bot 看看我的好感度' }),
+        senderOpenId: 'ou_bob',
+        mentions: [{ key: '@Bot', name: 'Bot', openId: 'ou_bot' }]
+      }, baseBotConfig);
+      await vi.waitFor(() => expect(sentCards.length).toBe(2));
+
+      const bobCardJson = JSON.stringify(sentCards[1]!.card);
+      expect(bobCardJson).toContain('今日好感 · Bob');
+      expect(bobCardJson).toContain('交互 1 次');
+      expect(bobCardJson).toContain('第 2/2 名');
+      expect(bobCardJson).not.toContain('交互 6 次');
+
+      // 3. Cross-chat isolation: push card for Alice in oc_chat_b shows only 1 interaction, NOT 6 from oc_chat_a.
+      const extractedB = outputPlugins.registry.parseTrailingOutput(
+        `<agentdock-group-affinity id="aff_alice_b" title="跨群测试"></agentdock-group-affinity>`
+      );
+      await coordinator.pushOutputPluginCard({
+        config: baseBotConfig,
+        sessionId: session.id,
+        chatId: 'oc_chat_b',
+        chatType: 'group',
+        requesterOpenId: 'ou_alice',
+        requesterName: 'Alice',
+        pluginId: extractedB!.pluginId,
+        spec: extractedB!.spec
+      });
+      const aliceChatBJson = JSON.stringify(sentCards[2]!.card);
+      expect(aliceChatBJson).toContain('跨群测试 · Alice');
+      expect(aliceChatBJson).toContain('交互 1 次');
+      expect(aliceChatBJson).not.toContain('交互 6 次');
+
+      // 4. Bob clicks Alice's `any_allowed` card -> card_action stat credited to Bob (NOT Alice!),
+      //    answered card + agent prompt explicitly distinguish operator Bob vs original requester Alice.
+      const aliceCardEntry = (await repos.channelMappings.list(LARK_OUTPUT_PLUGIN_CARD_CHANNEL))
+        .map(row => (row.extra ? JSON.parse(row.extra) as { cardId: string; instanceId?: string; spec?: { id?: string } } : undefined))
+        .find(rec => rec?.spec?.id === 'aff_alice_1');
+      expect(aliceCardEntry).toBeDefined();
+
+      const bobClickToast = await coordinator.handleAction(
+        {
+          action: LARK_OUTPUT_PLUGIN_ACTION_CLICK,
+          plugin_id: 'local:group-affinity',
+          card_id: aliceCardEntry!.cardId,
+          action_value: 'checkin'
+        },
+        'ou_bob',
+        { chatId: 'oc_chat_a' }
+      );
+      expect(bobClickToast.type).toBe('success');
+      const answeredCardJson = JSON.stringify(bobClickToast.card);
+      expect(answeredCardJson).toContain('Bob');
+      expect(answeredCardJson).toContain('原提问者：Alice');
+
+      // Stats credited to Bob (cardActionCount=1, interactionCount=2), Alice untouched at 6
+      const bobAfterClick = await statsService.getMemberStats('lark', 'oc_chat_a', 'ou_bob');
+      const aliceAfterClick = await statsService.getMemberStats('lark', 'oc_chat_a', 'ou_alice');
+      expect(bobAfterClick?.cardActionCount).toBe(1);
+      expect(bobAfterClick?.interactionCount).toBe(2);
+      expect(aliceAfterClick?.cardActionCount).toBe(0);
+      expect(aliceAfterClick?.interactionCount).toBe(6);
+
+      // Dispatched interaction distinguishes operator vs original requester
+      expect(dispatched).toHaveLength(1);
+      const interactionPayload = parseDeclarativeInteraction(dispatched[0]!.prompt);
+      expect(interactionPayload).toMatchObject({
+        actedBy: 'Bob',
+        operatorId: 'ou_bob',
+        requesterId: 'ou_alice',
+        requesterName: 'Alice',
+        actedOnBehalfOfDifferentRequester: true
+      });
+      expect(dispatched[0]!.agentPrompt).toContain('原提问者：Alice');
+
+      // 5. `callbackOperatorPolicy: 'requester_only'` blocks Bob from clicking Alice's card, accepts Alice.
+      const extractedReqOnly = outputPlugins.registry.parseTrailingOutput(
+        `<agentdock-requester-only id="req_only_1" title="本人审批"></agentdock-requester-only>`
+      );
+      const pushedReqOnly = await coordinator.pushOutputPluginCard({
+        config: baseBotConfig,
+        sessionId: session.id,
+        chatId: 'oc_chat_a',
+        chatType: 'group',
+        requesterOpenId: 'ou_alice',
+        requesterName: 'Alice',
+        pluginId: extractedReqOnly!.pluginId,
+        spec: extractedReqOnly!.spec
+      });
+      expect(pushedReqOnly).toBeDefined();
+
+      const rejectedToast = await coordinator.handleAction(
+        {
+          action: LARK_OUTPUT_PLUGIN_ACTION_CLICK,
+          plugin_id: 'local:requester-only-card',
+          card_id: pushedReqOnly!.cardId,
+          action_value: 'checkin'
+        },
+        'ou_bob',
+        { chatId: 'oc_chat_a' }
+      );
+      expect(rejectedToast.type).toBe('warning');
+      expect(dispatched).toHaveLength(1);
+
+      const acceptedToast = await coordinator.handleAction(
+        {
+          action: LARK_OUTPUT_PLUGIN_ACTION_CLICK,
+          plugin_id: 'local:requester-only-card',
+          card_id: pushedReqOnly!.cardId,
+          action_value: 'checkin'
+        },
+        'ou_alice',
+        { chatId: 'oc_chat_a' }
+      );
+      expect(acceptedToast.type).toBe('success');
+      expect(dispatched).toHaveLength(2);
+      const aliceOwnPayload = parseDeclarativeInteraction(dispatched[1]!.prompt);
+      expect(aliceOwnPayload?.actedOnBehalfOfDifferentRequester).toBeFalsy();
+
+      // 6. LarkTurnSyncService also hydrates viewer-aware trailing output plugin cards with chatMemberStats
+      const syncSentCards: Array<Record<string, unknown>> = [];
+      let turnEventListener: ((ev: any) => void) | undefined;
+      const syncSession: Session = {
+        id: 'ses_sync_viewer',
+        agentId: 'codex',
+        state: 'completed',
+        cwd: '/tmp',
+        source: 'lark',
+        sourceId: 'cli_test_bot:oc_chat_a:group:user:ou_alice',
+        runId: 'run_sync',
+        createdAt: '2026-12-06T00:00:00.000Z',
+        updatedAt: '2026-12-06T00:00:00.000Z'
+      };
+      await repos.sessions.save(syncSession);
+      const turnTracker = new LarkTurnTracker();
+      const syncService = new LarkTurnSyncService({
+        runtime: {
+          getSession: vi.fn(async () => syncSession),
+          getRecentEvents: vi.fn(async () => []),
+          subscribe: vi.fn(() => () => undefined),
+          onTurnEvent: vi.fn(cb => {
+            turnEventListener = cb;
+            return () => undefined;
+          })
+        },
+        configRepository: repos.config,
+        cardMappings: repos.channelMappings,
+        turnTracker,
+        resolveService: vi.fn(async () => ({
+          send: vi.fn(async () => ({ messageId: 'om_sync_trace' })),
+          update: vi.fn(async () => ({ messageId: 'om_sync_trace' })),
+          sendText: vi.fn(async () => ({ messageId: 'om_sync_txt' })),
+          sendInteractiveCard: vi.fn(async (input: any) => {
+            syncSentCards.push(input.card);
+            return { messageId: `om_sync_plugin_${syncSentCards.length}` };
+          }),
+          getUserName: vi.fn(async (id: string) => userNames[id] ?? id)
+        })),
+        log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        outputPlugins,
+        chatMemberStats: statsService
+      });
+      syncService.start();
+      try {
+        await turnEventListener?.({
+          kind: 'completed',
+          sessionId: syncSession.id,
+          taskId: 'task_sync_1',
+          prompt: '来自 Web 的测试问题',
+          summary: `请查看：\n\n<agentdock-group-affinity id="sync_aff_1" title="同步好感">\n  <field name="affinity" label="当前好感度">999/100（伪造）</field>\n</agentdock-group-affinity>`,
+          timestamp: '2026-12-06T10:00:00.000Z'
+        });
+        await vi.waitFor(() => expect(syncSentCards.length).toBe(1));
+        const syncCardJson = JSON.stringify(syncSentCards[0]);
+        expect(syncCardJson).toContain('同步好感 · Alice');
+        expect(syncCardJson).toContain('交互 7 次');
+        expect(syncCardJson).not.toContain('伪造');
+      } finally {
+        await syncService.close();
+      }
+
+      coordinator.stop();
+    } finally {
+      repos.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });

@@ -13,6 +13,7 @@ import { startLocalServer } from './service.js';
 import { runLarkSend, runLarkUpdate } from './lark/cli.js';
 import { runLarkMessageListen, runLarkMessageRead, runLarkMessageSend } from './lark/message-cli.js';
 import { runLarkWatchList, runLarkWatchTest } from './lark/watch/cli.js';
+import { runLarkMemberStats } from './lark/member-stats-cli.js';
 import {
   LarkAvatarCliError,
   runLarkAvatarChats, runLarkAvatarConfigSet, runLarkAvatarConfigShow, runLarkAvatarDiagnostics,
@@ -41,7 +42,7 @@ import {
   runNodeStatus, runNodeTest, runNodeTokenCreate, runNodeTokenList, runNodeTokenRevoke
 } from './nodes/cli.js';
 import { acpxPassThroughArgs, runAcpx } from './acpx.js';
-import { AgentGroupToolCliError, runGroupBots, runGroupMembers, runGroupMessage, runGroupMessages, runGroupPeers, runGroupReplyMode, runGroupSelf, runGroupSend, runGroupWait } from './lark/agent-tools-cli.js';
+import { AgentGroupToolCliError, runGroupBots, runGroupMembers, runGroupMemberStats, runGroupMessage, runGroupMessages, runGroupPeers, runGroupReplyMode, runGroupSelf, runGroupSend, runGroupWait } from './lark/agent-tools-cli.js';
 import { agentDockGroupToolsCommand } from './lark/agent-tools.js';
 import { daemonRestart, daemonStart, daemonStatus, daemonStop, type DaemonReadyInfo } from './daemon/command.js';
 import { formatAccessUrls, formatDaemonCommandResult, formatDaemonStatus } from './daemon/command-format.js';
@@ -330,6 +331,7 @@ async function main() {
     larkMessageListen: async options => { await runLarkMessageListen(options); },
     larkWatchList: async options => { process.stdout.write(await runLarkWatchList(options)); },
     larkWatchTest: async (ruleId, options) => { process.stdout.write(await runLarkWatchTest(ruleId, options)); },
+    larkMemberStats: async options => { process.stdout.write(await runLarkMemberStats(options)); },
     larkAvatarSend: async options => { process.stdout.write(await runLarkAvatarSend(options)); },
     larkAvatarDownloadImage: async options => { process.stdout.write(await runLarkAvatarDownloadImage(options)); },
     larkAvatarDiagnostics: async options => { process.stdout.write(await runLarkAvatarDiagnostics(options)); },
@@ -351,6 +353,7 @@ async function main() {
     groupSelf: async () => { output(await runGroupSelf()); },
     groupPeers: async () => { output(await runGroupPeers()); },
     groupMembers: async () => { output(await runGroupMembers()); },
+    groupMemberStats: async options => { output(await runGroupMemberStats(options)); },
     groupBots: async () => { output(await runGroupBots()); },
     groupMessages: async options => { output(await runGroupMessages(options)); },
     groupMessage: async messageId => { output(await runGroupMessage(messageId)); },

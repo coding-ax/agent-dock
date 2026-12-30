@@ -93,6 +93,14 @@ function PluginCatalogCard({
                   {L("本地扩展", "Local")}
                 </span>
               )}
+              {plugin.viewerData && (
+                <span
+                  data-testid={`plugin-viewer-data-badge-${plugin.id}`}
+                  className="inline-flex shrink-0 items-center rounded-full border border-sky-200 bg-sky-50 px-2 py-px text-[10.5px] font-medium text-sky-700 dark:border-sky-800/60 dark:bg-sky-950/40 dark:text-sky-300"
+                >
+                  {L("动态身份数据", "Viewer data")}
+                </span>
+              )}
               {!larkSupported && (
                 <span
                   data-testid={`plugin-channel-badge-${plugin.id}`}
@@ -144,6 +152,19 @@ function PluginCatalogCard({
               <span className="truncate font-mono text-[10.5px] text-zinc-400">{plugin.sourcePath}</span>
             )}
           </div>
+          {plugin.viewerData && (
+            <div className="text-[11.5px] text-zinc-500">
+              {L("服务端数据：", "Server data: ")}
+              {plugin.viewerData.sources
+                .map(source => source === 'chat_member_stats'
+                  ? L("群成员活跃统计", "Member activity stats")
+                  : L("当前提问者", "Current requester"))
+                .join(' · ')}
+              {plugin.viewerData.callbackOperatorPolicy === 'requester_only' && (
+                <span> · {L("仅原提问者可操作", "Requester-only actions")}</span>
+              )}
+            </div>
+          )}
           {plugin.protocolExample && (
             <div>
               <div className="flex items-center justify-between gap-2">

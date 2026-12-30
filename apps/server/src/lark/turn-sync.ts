@@ -22,12 +22,14 @@ import {
   type ConfigRepository,
   type Locale,
   type OutputPluginRegistry,
+  type OutputPluginViewerContext,
   type RuntimeTurnEvent,
   type RuntimeTurnStartedEvent,
   type Session,
   type TaskRecord
 } from '@agent-dock/agent-dock-shared';
 import { getActiveServerLocale } from '../locale-service.js';
+import type { ChatMemberStatsService } from '../chat-member-stats.js';
 import { taskDisplayTitle, type AssistantTask } from '../assistant/types.js';
 import { collectLarkSecrets, redactLarkCredentials } from './auth.js';
 import {
@@ -523,7 +525,7 @@ export interface LarkTurnSyncRuntime {
 }
 
 export type LarkTurnSyncCardPort = Pick<LarkCardService, 'send' | 'update' | 'sendText'>
-  & Partial<Pick<LarkCardService, 'reply' | 'replyText' | 'sendInteractiveCard' | 'replyInteractiveCard' | 'listChatMessages' | 'listChatMembers' | 'getMessage'>>;
+  & Partial<Pick<LarkCardService, 'reply' | 'replyText' | 'sendInteractiveCard' | 'replyInteractiveCard' | 'listChatMessages' | 'listChatMembers' | 'getMessage' | 'getUserName'>>;
 
 export interface LarkTurnSyncServiceOptions {
   runtime: LarkTurnSyncRuntime;
@@ -543,6 +545,7 @@ export interface LarkTurnSyncServiceOptions {
   };
   outputPlugins?: OutputPluginService;
   larkPluginAdapters?: LarkOutputPluginAdapterRegistry;
+  chatMemberStats?: ChatMemberStatsService;
   nowMs?: () => number;
   /** 停机收口在途流式卡片的超时上限（毫秒），防止飞书网络慢拖垮 daemon 退出。 */
   shutdownFinalizeTimeoutMs?: number;
@@ -1743,6 +1746,67 @@ export class LarkTurnSyncService {
     }
     const runningTasks = await this.runningTasksFor(input.turn.sessionId, input.turn.sessionSource);
     const mentionOpenId = await this.resolveMentionForTurn(input.turn, input.service);
+    const requesterOpenId = normalizeLarkMentionOpenId(input.turn.target.replyContext?.requesterOpenId ?? mentionOpenId);
+    let requesterName: string | undefined;
+    const plugin = this.pluginRegistry.get(input.pluginId);
+    if (plugin?.viewerData && requesterOpenId) {
+      if (this.options.chatMemberStats) {
+        const cached = await this.options.chatMemberStats.getMemberStats('lark', input.turn.target.chatId, requesterOpenId).catch(() => undefined);
+        if (cached?.senderName?.trim()) requesterName = cached.senderName.trim();
+      }
+      if (!requesterName && typeof input.service.getUserName === 'function') {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const fetched = await Promise.race([
+          input.service.getUserName(requesterOpenId).catch(() => undefined),
+          new Promise<undefined>(resolve => {
+            timer = setTimeout(() => resolve(undefined), 600);
+            timer.unref?.();
+          })
+        ]).finally(() => {
+          if (timer) clearTimeout(timer);
+        });
+        if (fetched?.trim() && fetched.trim() !== requesterOpenId) {
+          requesterName = fetched.trim();
+        }
+      }
+    }
+    const viewerContext: OutputPluginViewerContext = {
+      channel: 'lark',
+      appId: input.turn.target.appId,
+      chatId: input.turn.target.chatId,
+      chatType: input.turn.target.chatType,
+      ...(input.turn.target.threadId ? { threadId: input.turn.target.threadId } : {}),
+      sessionId: input.turn.sessionId,
+      taskId: input.turn.taskId,
+      ...(requesterOpenId ? { requesterId: requesterOpenId } : {}),
+      ...(requesterName ? { requesterName } : {}),
+      locale: getActiveServerLocale()
+    };
+    const outputPluginsService = this.options.outputPlugins;
+    const resolveViewerSpec = outputPluginsService
+      ? (pid: string, rawSpec: unknown, ctx: OutputPluginViewerContext) =>
+          outputPluginsService.resolveSpecForViewer(pid, rawSpec, ctx)
+      : plugin?.hydrateSpecForViewer && plugin.viewerData
+        ? async (_pid: string, rawSpec: unknown, ctx: OutputPluginViewerContext) => {
+            const memberStats = plugin.viewerData!.sources.includes('chat_member_stats') && this.options.chatMemberStats && ctx.chatId && ctx.requesterId
+              ? await this.options.chatMemberStats.getMemberStats('lark', ctx.chatId, ctx.requesterId, ctx.locale).catch(() => undefined)
+              : undefined;
+            const enrichedCtx: OutputPluginViewerContext = {
+              ...ctx,
+              ...(!ctx.requesterName && memberStats?.senderName ? { requesterName: memberStats.senderName } : {})
+            };
+            const data = {
+              context: enrichedCtx,
+              ...(memberStats ? { memberStats } : {}),
+              resolvedAt: new Date(this.nowMs()).toISOString()
+            };
+            return {
+              spec: plugin.hydrateSpecForViewer!(rawSpec, data),
+              data,
+              hydrated: true
+            };
+          }
+        : undefined;
     const dispatched = await dispatchLarkOutputPluginCard({
       pluginRegistry: this.pluginRegistry,
       larkPluginAdapters: this.larkPluginAdapters,
@@ -1766,6 +1830,15 @@ export class LarkTurnSyncService {
       spec: input.spec,
       sourceBadge: sourceBadgeOf(input.turn.source),
       ...(mentionOpenId ? { mentionOpenId } : {}),
+      ...(requesterOpenId ? { requesterOpenId } : {}),
+      ...(requesterName ? { requesterName } : {}),
+      viewerContext,
+      ...(resolveViewerSpec ? { resolveViewerSpec } : {}),
+      ...(outputPluginsService
+        ? {
+            onViewerSnapshot: snapshot => outputPluginsService.saveViewerCardSnapshot(input.turn.sessionId, snapshot)
+          }
+        : {}),
       ...(runningTasks.length ? { runningTasks } : {})
     });
     if (threadScoped && isValidLarkThreadId(dispatched?.threadId) && !isValidLarkThreadId(input.turn.target.threadId)) {

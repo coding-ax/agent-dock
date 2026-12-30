@@ -63,6 +63,8 @@ import type {
   LarkSuperagentSubtaskVisibility,
   ModelRouteRule,
   OutputPluginCatalogItem,
+  OutputPluginViewerCardSnapshot,
+  OutputPluginViewerContext,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
   RouteFallbackEntry,
@@ -236,6 +238,8 @@ export type {
   LarkSuperagentSubtaskVisibility,
   ModelRouteRule,
   OutputPluginCatalogItem,
+  OutputPluginViewerCardSnapshot,
+  OutputPluginViewerContext,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
   RouteFallbackEntry,
@@ -3007,6 +3011,11 @@ export const api = {
   reloadOutputPlugins: () => json<OutputPluginsCatalogSnapshot>('/api/output-plugins/reload', { method: 'POST' }),
   sessionOutputPluginInteractions: (sessionId: string) =>
     json<{ items: Array<{ pluginId: string; instanceId: string; payload: unknown }> }>(buildSessionApiUrl(sessionId, '/output-plugins/interactions')),
+  sessionOutputPluginViewerData: (sessionId: string) =>
+    json<{
+      context?: OutputPluginViewerContext;
+      items: OutputPluginViewerCardSnapshot[];
+    }>(buildSessionApiUrl(sessionId, '/output-plugins/viewer-data')),
   interactOutputPlugin: async (
     sessionId: string,
     pluginId: string,

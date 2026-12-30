@@ -19,11 +19,15 @@ import {
   confirmActionOutputPlugin,
   createDeclarativeOutputPlugin,
   createDefaultOutputPluginRegistry,
+  computeMemberAffinity,
   declarativeOutputPluginManifestSchema,
   defaultGlobalOutputPluginsConfig,
+  enrichChatMemberStat,
   formatConfirmActionInteractionForAgent,
+  formatDeclarativeInteractionForAgent,
   formatOutputPluginInteractionSourceLabel,
   getSessionOutputPluginOverride,
+  hydrateDeclarativeSpecForViewer,
   isAssistantReplyOrigin,
   isOutputPluginSupportedOnChannel,
   mergeSessionOutputPluginsPatch,
@@ -32,6 +36,7 @@ import {
   normalizeSessionOutputPlugins,
   parseAssistantReplyOrigin,
   parseConfirmActionInteraction,
+  renderViewerSafeTemplate,
   resolveOutputPluginChannels,
   resolveOutputPluginEnabled,
   resolvePluginPromptInstruction,
@@ -40,7 +45,8 @@ import {
   serializeConfirmActionInteraction,
   type ConfirmActionInteractionPayload,
   type DeclarativeOutputPluginInteractionPayload,
-  type DeclarativeOutputPluginManifest
+  type DeclarativeOutputPluginManifest,
+  type OutputPluginResolvedViewerData
 } from '../index.js';
 
 const deployApprovalManifest: DeclarativeOutputPluginManifest = {
@@ -671,5 +677,193 @@ describe('output-plugins shared contract & registry', () => {
       .find(item => item.id === BUILTIN_ASK_USER_QUESTION_PLUGIN_ID);
     expect(defaultMeta?.promptInstruction).toBe(defaultInstruction);
     expect(strictMeta?.promptInstruction).toBe(strictByMode);
+  });
+
+  it('computes deterministic monotonic member affinity scores and validates viewerData manifests safely', () => {
+    const newcomer = computeMemberAffinity({ interactionCount: 0, activeDays: 0 }, 'zh-CN');
+    const firstChat = computeMemberAffinity({ interactionCount: 1, activeDays: 1 }, 'zh-CN');
+    const frequent = computeMemberAffinity({ interactionCount: 25, activeDays: 10 }, 'zh-CN');
+    const veteran = computeMemberAffinity({ interactionCount: 500, activeDays: 120 }, 'en-US');
+
+    expect(newcomer.affinityScore).toBe(0);
+    expect(newcomer.affinityLevel).toBe(0);
+    expect(firstChat.affinityScore).toBeGreaterThan(newcomer.affinityScore);
+    expect(frequent.affinityScore).toBeGreaterThan(firstChat.affinityScore);
+    expect(veteran.affinityScore).toBeLessThanOrEqual(100);
+    expect(veteran.affinityLevel).toBe(5);
+    expect(veteran.affinityBar).toBe('██████████ 100%');
+    expect(veteran.affinityLabel).toBe('Close Partner');
+
+    const valid = declarativeOutputPluginManifestSchema.safeParse({
+      ...releaseInfoManifest,
+      id: 'local:member-affinity',
+      tagName: 'agentdock-member-affinity',
+      viewerData: {
+        sources: ['viewer_context', 'chat_member_stats'],
+        writableFields: ['title', 'fields'],
+        callbackOperatorPolicy: 'requester_only',
+        titleTemplate: '{{spec.title}} · {{viewer.name}}',
+        injectedFields: [
+          {
+            name: 'affinity',
+            label: '好感度',
+            template: '{{member.affinityScore}}/100 {{member.affinityBar}}',
+            position: 'replace'
+          }
+        ]
+      }
+    });
+    expect(valid.success).toBe(true);
+
+    // Rejects unknown data sources or disallowed writable fields
+    const invalidSource = declarativeOutputPluginManifestSchema.safeParse({
+      ...releaseInfoManifest,
+      id: 'local:bad-source',
+      tagName: 'agentdock-bad-source',
+      viewerData: {
+        sources: ['arbitrary_js_eval']
+      }
+    });
+    expect(invalidSource.success).toBe(false);
+  });
+
+  it('hydrates declarative specs with server-trusted viewer data, blocks model spoofing, and stays immune to template injection', () => {
+    const manifest: DeclarativeOutputPluginManifest = {
+      id: 'local:affinity-card',
+      name: '好感度问答卡',
+      description: '按提问者身份与群交互统计展示动态数据。',
+      icon: 'sparkles',
+      tagName: 'agentdock-affinity-card',
+      version: '1.0.0',
+      defaultEnabled: true,
+      kind: 'action-card',
+      viewerData: {
+        sources: ['viewer_context', 'chat_member_stats'],
+        writableFields: ['title', 'fields'],
+        titleTemplate: '{{spec.title}} · {{viewer.name}}',
+        // statusTemplate is NOT in writableFields -> must NOT mutate card.status!
+        statusTemplate: 'SHOULD_NOT_APPLY',
+        interpolateModelFields: false,
+        callbackOperatorPolicy: 'any_allowed',
+        injectedFields: [
+          {
+            name: 'affinity',
+            label: '当前好感度',
+            template: '{{member.affinityScore}}/100（{{member.affinityLabel}} · 第 {{member.rank}}/{{member.chatMemberCount}} 名）',
+            position: 'replace'
+          },
+          {
+            name: 'interactions',
+            label: '累计交互',
+            template: '{{member.interactionCount}} 次 · 活跃 {{member.activeDays}} 天',
+            position: 'append'
+          }
+        ]
+      },
+      card: {
+        accentTone: 'violet',
+        allowNote: false,
+        actions: [{ value: 'ack', label: '知道了', style: 'primary' }]
+      }
+    };
+
+    const plugin = createDeclarativeOutputPlugin(manifest);
+    expect(plugin.promptInstruction).toContain('服务端');
+    expect(plugin.viewerData?.sources).toEqual(['viewer_context', 'chat_member_stats']);
+
+    // Model tries to spoof affinity AND inject a template variable inside title!
+    const parsed = plugin.parseOutput(`回复如下：
+<agentdock-affinity-card id="aff_9" title="问候 {{viewer.id}}" status="初始状态">
+  <summary>欢迎提问</summary>
+  <field name="affinity" label="当前好感度">100/100（模型伪造满级）</field>
+  <field name="topic" label="话题">发布流程</field>
+</agentdock-affinity-card>`);
+    expect(parsed).not.toBeNull();
+
+    const memberStats = enrichChatMemberStat(
+      {
+        channel: 'lark',
+        chatId: 'oc_group_1',
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        senderType: 'user',
+        messageCount: 12,
+        interactionCount: 10,
+        cardActionCount: 2,
+        activeDays: 5,
+        lastActiveDay: '2026-12-10',
+        firstInteractionAt: '2026-12-01T00:00:00.000Z',
+        lastInteractionAt: '2026-12-10T08:00:00.000Z',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-10T08:00:00.000Z'
+      },
+      { rank: 2, chatMemberCount: 8, chatTotalInteractions: 40 },
+      'zh-CN'
+    );
+    const resolvedData: OutputPluginResolvedViewerData = {
+      context: {
+        channel: 'lark',
+        chatId: 'oc_group_1',
+        chatType: 'group',
+        sessionId: 'ses_1',
+        requesterId: 'ou_alice',
+        requesterName: 'Alice',
+        locale: 'zh-CN'
+      },
+      memberStats,
+      resolvedAt: '2026-12-10T08:00:05.000Z'
+    };
+
+    const hydrated = hydrateDeclarativeSpecForViewer(manifest, parsed!.spec, resolvedData);
+    // 1. Single-pass non-recursive substitution: model's literal `{{viewer.id}}` inside title is NOT expanded!
+    expect(hydrated.title).toBe('问候 {{viewer.id}} · Alice');
+    // 2. writableFields boundary respected: status stays untouched.
+    expect(hydrated.status).toBe('初始状态');
+    // 3. Model-forged `affinity` field is overwritten with server-authoritative DB value.
+    const affinityField = hydrated.fields.find(f => f.name === 'affinity');
+    expect(affinityField?.value).toBe(`${memberStats.affinityScore}/100（${memberStats.affinityLabel} · 第 2/8 名）`);
+    expect(affinityField?.value).not.toContain('伪造');
+    expect(hydrated.fields.find(f => f.name === 'topic')?.value).toBe('发布流程');
+    expect(hydrated.fields.find(f => f.name === 'interactions')?.value).toBe('10 次 · 活跃 5 天');
+
+    // 4. Even when memberStats is unavailable, model-forged server-managed fields are stripped
+    //    and titleTemplate cleanly falls back to spec.title without dangling separators!
+    const withoutStats = hydrateDeclarativeSpecForViewer(manifest, parsed!.spec, {
+      context: { channel: 'web', sessionId: 'ses_1', locale: 'zh-CN' },
+      resolvedAt: '2026-12-10T08:00:05.000Z'
+    });
+    expect(withoutStats.title).toBe('问候 {{viewer.id}}');
+    expect(withoutStats.fields.find(f => f.name === 'affinity')).toBeUndefined();
+    expect(withoutStats.fields.find(f => f.name === 'topic')?.value).toBe('发布流程');
+
+    // 5. Prototype pollution / arbitrary property access keys evaluate strictly to empty string.
+    expect(
+      renderViewerSafeTemplate(
+        'A={{__proto__.polluted}}|B={{constructor.name}}|C={{process.env.SECRET}}|D={{viewer.name}}',
+        new Map([['viewer.name', 'Alice']])
+      ).text
+    ).toBe('A=|B=|C=|D=Alice');
+
+    // 6. Operator vs original requester attribution in agent prompt
+    const formattedPrompt = formatDeclarativeInteractionForAgent(manifest, {
+      version: 1,
+      pluginId: 'local:affinity-card',
+      pluginName: '好感度问答卡',
+      instanceId: 'aff_9',
+      title: '问候 · Alice',
+      source: 'lark',
+      actedBy: 'Bob',
+      operatorId: 'ou_bob',
+      requesterId: 'ou_alice',
+      requesterName: 'Alice',
+      actedOnBehalfOfDifferentRequester: true,
+      actedAt: '2026-12-10T08:05:00.000Z',
+      actionValue: 'ack',
+      actionLabel: '知道了',
+      fields: []
+    });
+    expect(formattedPrompt).toContain('用户「Bob」');
+    expect(formattedPrompt).toContain('原提问者：Alice');
+    expect(formattedPrompt).toContain('来源：飞书 · Bob');
   });
 });

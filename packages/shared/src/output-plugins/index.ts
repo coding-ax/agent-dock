@@ -1,4 +1,5 @@
 export * from './xml-utils.js';
+export * from './viewer-context.js';
 export * from './types.js';
 export * from './declarative.js';
 export * from './ask-user-question-plugin.js';

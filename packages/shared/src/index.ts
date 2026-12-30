@@ -4,6 +4,7 @@ import safeRegex from 'safe-regex2';
 export * from './turn-outcome.js';
 export * from './acp-async.js';
 export * from './chat-name.js';
+export * from './chat-member-stats.js';
 export * from './session-title.js';
 export * from './lark-reaction-emoji.js';
 export * from './lark-allowlist.js';
@@ -34,6 +35,7 @@ export * from './env-registry.js';
 export * from './voice.js';
 export * from './keep-awake.js';
 import type { BoardRepository } from './boards.js';
+import type { ChatMemberStatsRepository } from './chat-member-stats.js';
 import type { ProjectMetaPatch, ProjectSummaryRecord } from './project-summary.js';
 import type { TaskRecoveryRepository } from './task-recovery.js';
 import { agentEnvRecordSchema } from './agent-env.js';
@@ -1139,6 +1141,7 @@ export interface RepositoryBundle {
   usage: UsageRepository;
   boards: BoardRepository;
   taskRecoveries: TaskRecoveryRepository;
+  chatMemberStats: ChatMemberStatsRepository;
   close(): void;
 }
 

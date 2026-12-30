@@ -967,4 +967,196 @@ describe('Web Output Plugins system', () => {
     expect(composerSource).toContain('resolveTopLeftPopoverPlacement');
     expect(composerSource).toContain("isPluginsDown ? 'bottom-start' : 'top-start'");
   });
+
+  it('renders viewer-aware declarative cards with server-hydrated stats, requester-vs-operator attribution, and center badge', () => {
+    const affinityManifest: DeclarativeOutputPluginManifest = {
+      id: 'local:affinity-greeting',
+      name: '群友互动卡',
+      description: '按提问者身份与群交互统计展示个性化好感度。',
+      icon: 'sparkles',
+      tagName: 'agentdock-affinity-greeting',
+      version: '1.0.0',
+      defaultEnabled: true,
+      kind: 'action-card',
+      viewerData: {
+        sources: ['viewer_context', 'chat_member_stats'],
+        writableFields: ['title', 'fields'],
+        interpolateModelFields: true,
+        callbackOperatorPolicy: 'any_allowed',
+        titleTemplate: '{{spec.title}} · {{viewer.name}}',
+        injectedFields: [
+          {
+            name: 'affinity',
+            label: '当前好感度',
+            template: '{{member.affinityScore}}/100（{{member.affinityLabel}}）',
+            position: 'replace'
+          }
+        ]
+      },
+      card: {
+        accentTone: 'violet',
+        allowNote: false,
+        actions: [{ value: 'checkin', label: '打卡签到', style: 'primary' }]
+      }
+    };
+
+    const affinityItem: OutputPluginCatalogItem = {
+      ...createDeclarativeOutputPlugin(affinityManifest),
+      promptInstruction: createDeclarativeOutputPlugin(affinityManifest).promptInstruction as string,
+      globalEnabled: true
+    };
+    const itemsWithAffinity = [...catalogItems, affinityItem];
+    const registry = buildClientOutputPluginRegistry(itemsWithAffinity);
+    const enabledIds = new Set(['local:affinity-greeting']);
+
+    // Model attempts to spoof the affinity field in raw XML; server-hydrated snapshot overrides it.
+    const event: TimelineEvent = {
+      id: 'a_affinity_1',
+      sequence: 10,
+      type: 'text',
+      timestamp: '2026-12-10T10:00:00.000Z',
+      data: {
+        role: 'assistant',
+        text: `你好呀！\n\n<agentdock-affinity-greeting id="aff_1" title="今日问候">\n  <summary>欢迎回到讨论群</summary>\n  <field name="affinity" label="当前好感度">999/100（伪造满级）</field>\n</agentdock-affinity-greeting>`
+      }
+    } as TimelineEvent;
+
+    const serverHydratedSpec = {
+      id: 'aff_1',
+      title: '今日问候 · Alice',
+      summary: '欢迎回到讨论群',
+      fields: [
+        { name: 'affinity', label: '当前好感度', type: 'text', required: false, value: '72/100（熟络）', options: [] }
+      ],
+      links: [],
+      actions: [{ value: 'checkin', label: '打卡签到', style: 'primary' }],
+      allowNote: false
+    };
+
+    const hydratedHtml = renderToStaticMarkup(
+      createElement(TooltipProvider, null, createElement(TimelineItem, {
+        event,
+        final: true,
+        replay: true,
+        sessionId: 'ses_1',
+        outputPluginRegistry: registry,
+        enabledOutputPluginIds: enabledIds,
+        pluginViewerSpecsByKey: new Map([
+          [outputPluginInstanceKey('local:affinity-greeting', 'aff_1'), serverHydratedSpec]
+        ])
+      }))
+    );
+    expect(hydratedHtml).toContain('今日问候 · Alice');
+    expect(hydratedHtml).toContain('72/100（熟络）');
+    expect(hydratedHtml).not.toContain('999/100');
+    expect(hydratedHtml).not.toContain('{{');
+
+    // Without server snapshot, safe client fallback strips spoofed field & raw placeholders.
+    const fallbackHtml = renderToStaticMarkup(
+      createElement(TooltipProvider, null, createElement(TimelineItem, {
+        event,
+        final: true,
+        replay: true,
+        sessionId: 'ses_1',
+        outputPluginRegistry: registry,
+        enabledOutputPluginIds: enabledIds
+      }))
+    );
+    expect(fallbackHtml).not.toContain('999/100');
+    expect(fallbackHtml).not.toContain('{{');
+
+    // Operator != original requester attribution on both answered card and echo card (zh-CN + en-US)
+    const crossOperatorPayload: DeclarativeOutputPluginInteractionPayload = {
+      version: 1,
+      pluginId: 'local:affinity-greeting',
+      pluginName: '群友互动卡',
+      instanceId: 'aff_1',
+      title: '今日问候 · Alice',
+      source: 'lark',
+      actedBy: 'Bob',
+      operatorId: 'ou_bob',
+      requesterId: 'ou_alice',
+      requesterName: 'Alice',
+      actedOnBehalfOfDifferentRequester: true,
+      actedAt: '2026-12-10T10:02:00.000Z',
+      actionValue: 'checkin',
+      actionLabel: '打卡签到',
+      fields: []
+    };
+    const answeredZh = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(TooltipProvider, null, createElement(TimelineItem, {
+          event,
+          final: true,
+          replay: true,
+          sessionId: 'ses_1',
+          outputPluginRegistry: registry,
+          enabledOutputPluginIds: enabledIds,
+          pluginViewerSpecsByKey: new Map([
+            [outputPluginInstanceKey('local:affinity-greeting', 'aff_1'), serverHydratedSpec]
+          ]),
+          pluginInteractionsByKey: new Map([
+            [outputPluginInstanceKey('local:affinity-greeting', 'aff_1'), crossOperatorPayload]
+          ])
+        }))
+      )
+    );
+    expect(answeredZh).toContain('飞书 · Bob');
+    expect(answeredZh).toContain('原提问者：Alice');
+
+    const echoEvent: TimelineEvent = {
+      id: 'u_affinity_echo',
+      sequence: 11,
+      type: 'text',
+      timestamp: '2026-12-10T10:02:00.000Z',
+      data: {
+        role: 'user',
+        origin: declarativePluginInteractionOrigin('local:affinity-greeting'),
+        text: JSON.stringify(crossOperatorPayload)
+      }
+    } as TimelineEvent;
+    const echoEn = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' },
+        createElement(TooltipProvider, null, createElement(TimelineItem, {
+          event: echoEvent,
+          sessionId: 'ses_1',
+          outputPluginRegistry: registry
+        }))
+      )
+    );
+    expect(echoEn).toContain('Lark · Bob');
+    expect(echoEn).toContain('Original requester: Alice');
+
+    // OutputPluginsCenterPanel renders viewer-data badge cleanly in both zh-CN and en-US
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const snap: OutputPluginsCatalogSnapshot = {
+      configured: true,
+      config: { plugins: { 'local:affinity-greeting': true } },
+      localDir: '/Users/demo/.agentdock/output-plugins',
+      localDirExists: true,
+      warnings: [],
+      plugins: itemsWithAffinity
+    };
+    qc.setQueryData(OUTPUT_PLUGINS_QUERY_KEY, snap);
+
+    const centerZh = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'zh-CN' },
+        createElement(QueryClientProvider, { client: qc },
+          createElement(TooltipProvider, null, createElement(OutputPluginsCenterPanel))
+        )
+      )
+    );
+    expect(centerZh).toContain('data-testid="plugin-viewer-data-badge-local:affinity-greeting"');
+    expect(centerZh).toContain('动态身份数据');
+
+    const centerEn = renderToStaticMarkup(
+      createElement(I18nProvider, { locale: 'en-US' },
+        createElement(QueryClientProvider, { client: qc },
+          createElement(TooltipProvider, null, createElement(OutputPluginsCenterPanel))
+        )
+      )
+    );
+    expect(centerEn).toContain('data-testid="plugin-viewer-data-badge-local:affinity-greeting"');
+    expect(centerEn).toContain('Viewer data');
+  });
 });

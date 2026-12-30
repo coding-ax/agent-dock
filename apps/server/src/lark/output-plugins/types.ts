@@ -1,4 +1,4 @@
-import type { Locale, OutputPluginDefinition } from '@agent-dock/agent-dock-shared';
+import type { Locale, OutputPluginDefinition, OutputPluginViewerContext } from '@agent-dock/agent-dock-shared';
 import type { LarkCardSourceBadge } from '../service.js';
 
 /** 持久化在 `channel_mappings` 中的通用飞书插件卡片记录。 */
@@ -24,6 +24,12 @@ export interface PersistedLarkOutputPluginCard<TSpec = unknown> {
   webBaseUrl?: string;
   /** 卡片关联的飞书人类 @提及目标 open_id（ou_*），供跨端锁定更新沿用。 */
   mentionOpenId?: string;
+  /** 卡片原始提问者飞书 open_id（ou_*，服务端入站可信记录，与回调实际点击操作者严格区分）。 */
+  requesterOpenId?: string;
+  /** 卡片原始提问者显示名（服务端可信解析）。 */
+  requesterName?: string;
+  /** 卡片发送时的服务端可信 viewer 上下文快照。 */
+  viewerContext?: OutputPluginViewerContext;
   createdAt: string;
 }
 
@@ -38,6 +44,8 @@ export interface LarkOutputPluginCardBuildInput<TSpec = unknown> {
   sourceBadge?: LarkCardSourceBadge;
   /** 可选：卡片顶部要精确 @ 的人类用户 open_id（ou_*）。 */
   mentionOpenId?: string;
+  /** 可选：服务端可信的当前提问者与渠道路由上下文。 */
+  viewerContext?: OutputPluginViewerContext;
   locale?: Locale;
 }
 

@@ -154,6 +154,7 @@ export class OutputPluginRegistry {
         ...(plugin.protocolExample ? { protocolExample: plugin.protocolExample } : {}),
         ...(plugin.interactionOrigin ? { interactionOrigin: plugin.interactionOrigin } : {}),
         ...(plugin.declarative ? { declarative: plugin.declarative } : {}),
+        ...(plugin.viewerData ? { viewerData: plugin.viewerData } : {}),
         ...(plugin.sourcePath ? { sourcePath: plugin.sourcePath } : {}),
         promptInstruction: resolvePluginPromptInstruction(plugin, context)
       };

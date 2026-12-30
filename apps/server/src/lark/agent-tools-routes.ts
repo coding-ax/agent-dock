@@ -57,6 +57,15 @@ export async function registerLarkAgentToolRoutes(app: FastifyInstance, service?
     catch (error) { return handleToolError(error, reply); }
   });
 
+  app.get<{ Querystring: { senderId?: string; limit?: string } }>('/api/lark/agent-tools/member-stats', async (request, reply) => {
+    try {
+      return await service.memberStats(tokenFrom(request.headers.authorization), {
+        ...(request.query.senderId ? { senderId: request.query.senderId } : {}),
+        ...(request.query.limit !== undefined ? { limit: numberFrom(request.query.limit) } : {})
+      });
+    } catch (error) { return handleToolError(error, reply); }
+  });
+
   app.get('/api/lark/agent-tools/bots', async (request, reply) => {
     try { return await service.bots(tokenFrom(request.headers.authorization)); }
     catch (error) { return handleToolError(error, reply); }
