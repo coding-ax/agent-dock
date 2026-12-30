@@ -111,10 +111,17 @@ describe('悬浮交互按钮防死区一致性守卫', () => {
     expect(h).toBeGreaterThanOrEqual(1.75);
     expect(h).toBeLessThanOrEqual(2.25);
 
-    // 离屏虚拟化容器的 overflow-clip-margin 必须完整容纳桥接层，不被 contain: paint 裁切
-    const clipMarginMatch = /\.ui-timeline-turn-virtual\s*\{[^}]*overflow-clip-margin:\s*([\d.]+)px/.exec(css);
-    expect(clipMarginMatch).toBeTruthy();
-    expect(Number(clipMarginMatch![1])).toBeGreaterThanOrEqual(h * 16);
+    // 历史轮次容器不得启用会裁切悬停桥接层的 paint containment（若未来重新开启 paint 裁切则必须配足 overflow-clip-margin）
+    const virtualTurnMatch = /\.ui-timeline-turn-virtual\s*\{([^}]*)\}/.exec(css);
+    expect(virtualTurnMatch).toBeTruthy();
+    const virtualTurnBody = virtualTurnMatch![1]!;
+    const hasPaintClip = /content-visibility:\s*auto/.test(virtualTurnBody)
+      || /contain:\s*[^;]*\b(?:paint|strict|content)\b/.test(virtualTurnBody);
+    if (hasPaintClip) {
+      const clipMarginMatch = /overflow-clip-margin:\s*([\d.]+)px/.exec(virtualTurnBody);
+      expect(clipMarginMatch).toBeTruthy();
+      expect(Number(clipMarginMatch![1])).toBeGreaterThanOrEqual(h * 16);
+    }
 
     // 底栏容器保持 z-10，确保朗读按钮 / 时间角标 / 执行元信息处于桥接层之上正常响应点击
     expect(sendTimeHint).toMatch(/className=\{`pointer-events-none absolute -bottom-7 [^`]*z-10/);

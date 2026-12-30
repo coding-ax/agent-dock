@@ -217,19 +217,18 @@ html[data-theme="dark"] .ui-user-bubble .ui-inline-code {
    触摸屏没有 hover，直接常驻成一行 11px 小字，不把信息锁在悬停里。 */
 .ui-send-time,
 .ui-turn-execution-meta { opacity: 1; }
-/* 已收口的历史轮次：离屏时跳过布局与绘制，记忆首次测量后的真实高度，显著降低超长对话滚动与重排开销。
-   设置 overflow-clip-margin 避免 contain: paint 裁切悬停底栏时间角标（-bottom-7 = 28px）与跳窗柔光高亮。 */
-@supports (content-visibility: auto) {
-  .ui-timeline-turn-virtual {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 240px;
-    overflow-clip-margin: 36px;
-  }
+/* 已收口的历史轮次：仅隔离内部 layout/style 失效边界，禁止启用 content-visibility: auto / contain: size。
+   对话时间线是「从底部向上回看」的逆序滚动场景，离屏未测量的历史轮次若用固定估算高度占位，
+   上滚进入邻近视口瞬间会从估算高度膨胀至真实高度，把正在阅读的内容整体顶走并伴随闪白（#222）；
+   同时不启用 contain: paint，避免裁切悬停底栏时间角标（-bottom-7）、悬停桥接层与有序列表 ::marker。
+   首屏与长会话 DOM 规模已由尾部分页与渐进窗口（INITIAL_VISIBLE_TURNS）控制。 */
+.ui-timeline-turn-virtual {
+  contain: layout style;
 }
-/* 统一收敛轮次容器首尾子元素的边界外边距：.ui-timeline-turn-virtual（content-visibility: auto）
+/* 统一收敛轮次容器首尾子元素的边界外边距：.ui-timeline-turn-virtual（contain: layout style）
    建立独立布局 containment 后会阻断相邻轮次间的 CSS margin 合并，若不归一化，轮内末元素 mb-6（24px）
    + 轮容器 mb-10（40px）+ 下一轮首元素 mt-4/mt-6（16/24px）会硬叠加至 80~88px。
-   清零首尾边界外边距后，无论是否开启 content-visibility: auto，轮间距均由 TimelineTurn 外层 mb-* 单一控制
+   清零首尾边界外边距后，无论是否开启 .ui-timeline-turn-virtual，轮间距均由 TimelineTurn 外层 mb-* 单一控制
    （正常终态轮 40px、紧凑通知轮 16px），轮内元素间距不变，且悬停时间角标（-bottom-7）始终距轮末内容 12px。 */
 .ui-timeline-turn-body > :first-child,
 .ui-timeline-turn-body > :first-child [data-search-item-key] > :first-child {

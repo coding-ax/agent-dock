@@ -55,6 +55,7 @@ import { elapsedText, resolveElapsed } from './elapsed';
 import { buildPrompt, commandsFromEvents, getModelReadiness, parsePromptToDraft, queuedImageThumbnailUrl, resolveActiveSteeringTaskId, type ComposerReference, type ContextStats } from './composer-utils';
 import { computeLiveStreamTps, latestTurnUsageEventTps } from './live-tps';
 import { useTimelineAutoScroll } from './useTimelineAutoScroll';
+import { captureTimelinePrependAnchor, compensateTimelinePrependAnchor, type TimelinePrependAnchorSnapshot } from './timeline-prepend-scroll-anchor';
 import { useHealOnFocus } from './useHealOnFocus';
 import { notifyEventSnapshotApplied, shouldEnableSessionEventStream, useBufferedEventStream } from './useBufferedEventStream';
 import { healBoundary, replaceEventTail } from './event-buffer';
@@ -1293,7 +1294,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
   const detachedPagingDirectionRef = useRef<'before' | 'after' | null>(null);
   const detachedEntryLiveSeqRef = useRef(0);
   const lastHandledJumpEpochRef = useRef(0);
-  const prependScrollAnchorRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
+  const prependScrollAnchorRef = useRef<TimelinePrependAnchorSnapshot | null>(null);
   const activeSessionIdRef = useRef(session.id);
   activeSessionIdRef.current = session.id;
   useEffect(() => {
@@ -1850,18 +1851,24 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
   }
   const visibleTurnsWindowRef = useRef(visibleTurnsWindow);
   visibleTurnsWindowRef.current = visibleTurnsWindow;
-  // 向上展开内存隐藏轮次或向服务端追加更早分页后，在绘制前同步补偿 scrollTop，保持当前阅读位置纹丝不动。
+  const firstVisibleTurnId = visibleTurnsWindow.visibleTurns[0]?.turnId;
+  // 向上展开内存隐藏轮次或向服务端追加更早分页后，在绘制前按视口锚点元素同步补偿 scrollTop，
+  // 保持当前阅读位置纹丝不动（兼容 Safari/WebKit 与 scrollTop===0，且与浏览器原生 scroll anchoring 零双重叠加）。
   useLayoutEffect(() => {
     const saved = prependScrollAnchorRef.current;
     if (!saved) return;
+    if (performance.now() - saved.capturedAt > 1_000) {
+      prependScrollAnchorRef.current = null;
+      return;
+    }
+    if (saved.previousFirstTurnId !== undefined && firstVisibleTurnId === saved.previousFirstTurnId) {
+      return;
+    }
     prependScrollAnchorRef.current = null;
     const container = timelineScroll.containerRef.current;
     if (!container) return;
-    const delta = container.scrollHeight - saved.scrollHeight;
-    if (delta > 0) {
-      container.scrollTop = saved.scrollTop + delta;
-    }
-  }, [visibleTurnsWindow.visibleTurns.length, visibleTurnsWindow.visibleTurns[0]?.turnId, timelineScroll.containerRef]);
+    compensateTimelinePrependAnchor(container, saved);
+  }, [visibleTurnsWindow.visibleTurns.length, firstVisibleTurnId, timelineScroll.containerRef]);
 
   const flashTurnInContainer = useMemoizedFn((turnId: string, options?: { center?: boolean }) => {
     const container = timelineScroll.containerRef.current;
@@ -1942,10 +1949,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
   const capturePrependScrollAnchor = useMemoizedFn(() => {
     const container = timelineScroll.containerRef.current;
     if (!container) return;
-    prependScrollAnchorRef.current = {
-      scrollHeight: container.scrollHeight,
-      scrollTop: container.scrollTop
-    };
+    prependScrollAnchorRef.current = captureTimelinePrependAnchor(container, {
+      previousFirstTurnId: visibleTurnsWindowRef.current.visibleTurns[0]?.turnId
+    });
   });
 
   const loadDetachedBefore = useMemoizedFn(async () => {
@@ -1963,7 +1969,9 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
         before: win.oldestSequence
       }, ctl.signal);
       if (ctl.signal.aborted || activeSessionIdRef.current !== sessionId) return;
-      capturePrependScrollAnchor();
+      if (page.events.length > 0) {
+        capturePrependScrollAnchor();
+      }
       setDetachedWindow(current => {
         if (!current || current.jumpEpoch !== win.jumpEpoch) return current;
         return {
@@ -2057,8 +2065,10 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
         unloadedTurns: page.hasMore ? Math.max(0, meta.unloadedTurns - fetchedTurns) : 0
       };
       rememberOlderHistory(sessionId, nextMeta);
+      if (page.events.length > 0) {
+        capturePrependScrollAnchor();
+      }
       setOlderHistory(nextMeta);
-      capturePrependScrollAnchor();
       anchoredFirstVisibleTurnIdRef.current = null;
       qc.setQueryData<DockEvent[]>(['events', sessionId], current => mergeOlderEventsPage(current ?? [], page.events));
       setVisibleTurnCount(current => Math.max(current, win.visibleTurns.length) + Math.max(OLDER_SERVER_PAGE_TURNS, fetchedTurns));
@@ -2196,11 +2206,11 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
             : 0
         };
         rememberOlderHistory(sessionId, meta);
-        setOlderHistory(meta);
         // 仅当当前没有本地隐藏轮且将真正前置插入可视 DOM 时捕获滚动锚点，防止阅读位置跳动（SF-8）。
-        if (!timelineScroll.isFollowing && visibleTurnsWindowRef.current.hiddenCount === 0) {
+        if (page.events.length > 0 && !timelineScroll.isFollowing && visibleTurnsWindowRef.current.hiddenCount === 0) {
           capturePrependScrollAnchor();
         }
+        setOlderHistory(meta);
         qc.setQueryData<DockEvent[]>(['events', sessionId], current => mergeOlderEventsPage(current ?? [], page.events));
         if (!page.events.length) break;
       }
@@ -5800,7 +5810,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
       )}
       <div className="relative flex min-h-0 flex-1 overflow-x-clip">
         <div className="flex min-w-0 flex-1 flex-col">
-      <div ref={timelineWrapperRef} className="relative min-h-0 flex-1"><div ref={timelineScroll.containerRef} onScroll={handleTimelineScroll} onPointerDown={isPhoneShell ? handleTimelinePointerDown : undefined} onPointerMove={isPhoneShell ? handleTimelinePointerMove : undefined} onPointerUp={isPhoneShell ? endTimelinePointer : undefined} onPointerCancel={isPhoneShell ? endTimelinePointer : undefined} onContextMenu={isPhoneShell ? event => { const target = event.target as Element | null; if (target && (target.closest('[data-assistant-output]') || target.closest('.ui-user-bubble')) && !target.closest('button, a, input, textarea, [data-confirm-card], [data-ask-card]')) { event.preventDefault(); event.stopPropagation(); triggerPhoneLongPress(target); } } : undefined} onClickCapture={event => { if (event.target instanceof Element && event.target.closest('[data-timeline-disclosure]')) timelineScroll.pauseFollowing(); }} className="absolute inset-0 overscroll-contain overflow-y-auto [overflow-anchor:none]"><div ref={timelineScroll.contentRef} data-enter-static={enteredWhileEventsLoading ? '' : undefined} className={`relative ${enteredWhileEventsLoading ? '' : 'ui-timeline-fade'} mx-auto w-full max-w-[760px] px-4 py-6 sm:px-6 sm:py-8 ${shareSelectMode ? 'pb-24 sm:pb-24' : ''} ${!events.isPending && !timeline.length ? 'flex min-h-full flex-col justify-center' : ''}`}>
+      <div ref={timelineWrapperRef} className="relative min-h-0 flex-1"><div ref={timelineScroll.containerRef} onScroll={handleTimelineScroll} onPointerDown={isPhoneShell ? handleTimelinePointerDown : undefined} onPointerMove={isPhoneShell ? handleTimelinePointerMove : undefined} onPointerUp={isPhoneShell ? endTimelinePointer : undefined} onPointerCancel={isPhoneShell ? endTimelinePointer : undefined} onContextMenu={isPhoneShell ? event => { const target = event.target as Element | null; if (target && (target.closest('[data-assistant-output]') || target.closest('.ui-user-bubble')) && !target.closest('button, a, input, textarea, [data-confirm-card], [data-ask-card]')) { event.preventDefault(); event.stopPropagation(); triggerPhoneLongPress(target); } } : undefined} onClickCapture={event => { if (event.target instanceof Element && event.target.closest('[data-timeline-disclosure]')) timelineScroll.pauseFollowing(); }} className="absolute inset-0 overscroll-contain overflow-y-auto"><div ref={timelineScroll.contentRef} data-enter-static={enteredWhileEventsLoading ? '' : undefined} className={`relative ${enteredWhileEventsLoading ? '' : 'ui-timeline-fade'} mx-auto w-full max-w-[760px] px-4 py-6 sm:px-6 sm:py-8 ${shareSelectMode ? 'pb-24 sm:pb-24' : ''} ${!events.isPending && !timeline.length ? 'flex min-h-full flex-col justify-center' : ''}`}>
         {shouldShowTimelineSkeleton(!isRemoteNodeOffline && events.isPending, timeline.length) ?<div className="space-y-5"><div className="h-4 w-3/4 ui-skeleton rounded bg-zinc-200"/><div className="h-4 w-1/2 ui-skeleton rounded bg-zinc-200"/><div className="h-20 ui-skeleton rounded-xl bg-zinc-100"/></div> : (timeline.length || (!isDetached && visibleRecoveryCards.length > 0)) ? <>{effectiveSystemPrompt?.trim() && !isDetached && <div data-search-item-key={SYSTEM_PROMPT_SEARCH_KEY} data-search-active={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'true' : undefined} className={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY ? 'ui-search-active-item' : undefined}><SystemPromptBubble prompt={effectiveSystemPrompt.trim()} forceOpen={activeSearchMatch?.itemKey === SYSTEM_PROMPT_SEARCH_KEY}/></div>}{((isDetached && detachedWindow.hasMoreBefore) || (!isDetached && (visibleTurnsWindow.hiddenCount > 0 || olderHistory.hasMore))) && (
           <div className="mb-5 flex justify-center" data-testid="timeline-load-older-bar">
             <button
@@ -5828,9 +5838,8 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
             const firstTaskId = turnFirstTaskIdByTurnId.get(turn.turnId);
             const isLastTurn = turn.turnId === lastTurnId;
             const isTurnSearchActive = activeSearchTurnId === turn.turnId;
-            // 仅对已终态且非最新轮、无搜索命中且无批注层的历史轮次开启 CSS content-visibility: auto，
-            // 确保流式输出、搜索高亮与批注定位完全零干扰；进出 shareSelectMode 保持该属性稳定，
-            // 避免切换时清空浏览器记忆的 contain-intrinsic-size: auto 引发离屏轮次反复折叠与重排跳动。
+            // 仅对已终态且非最新轮、无搜索命中且无批注层的历史轮次开启 CSS contain: layout style，
+            // 隔离末轮流式重排边界的同时保留真实布局高度与零跳变滚动锚定（#222）；进出 shareSelectMode 保持稳定。
             const containOffscreen = turn.terminal && !isLastTurn && !isTurnSearchActive && !hasAnyInlineAnnotations;
             return (
               <MemoizedTimelineTurn
