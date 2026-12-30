@@ -145,7 +145,59 @@ export function runGroupSend(content: string, cliOptions: AgentGroupCliOptions, 
       ...(cliOptions.replyTo ? { replyTo: cliOptions.replyTo } : {}),
       ...(cliOptions.inThread ? { inThread: true } : {}),
       ...(cliOptions.idempotencyKey ? { idempotencyKey: cliOptions.idempotencyKey } : {}),
-      ...(cliOptions.final || cliOptions.deliverable ? { final: true } : {})
+      ...(cliOptions.final || cliOptions.deliverable ? { final: true } : {}),
+      ...(cliOptions.sticker ? { sticker: cliOptions.sticker } : {}),
+      ...(cliOptions.context ? { contextText: cliOptions.context } : {})
+    })
+  });
+}
+
+export function runGroupReact(
+  messageId: string,
+  emoji: string,
+  cliOptions: AgentGroupCliOptions = {},
+  options: GroupToolClientOptions = {}
+) {
+  return new AgentGroupToolHttpClient(options).request('/react', {
+    method: 'POST',
+    body: JSON.stringify({
+      messageId,
+      emoji,
+      action: cliOptions.remove ? 'remove' : 'add',
+      ...(cliOptions.reactionId ? { reactionId: cliOptions.reactionId } : {}),
+      ...(cliOptions.context ? { contextText: cliOptions.context } : {})
+    })
+  });
+}
+
+export function runGroupStickers(
+  cliOptions: AgentGroupCliOptions = {},
+  options: GroupToolClientOptions = {}
+) {
+  const query = new URLSearchParams();
+  if (cliOptions.query) query.set('query', cliOptions.query);
+  if (cliOptions.tag?.length) query.set('tags', cliOptions.tag.join(','));
+  if (cliOptions.source) query.set('source', cliOptions.source);
+  if (cliOptions.limit) query.set('limit', cliOptions.limit);
+  const suffix = query.size ? `?${query}` : '';
+  return new AgentGroupToolHttpClient(options).request(`/stickers${suffix}`);
+}
+
+export function runGroupSticker(
+  target: string | undefined,
+  cliOptions: AgentGroupCliOptions = {},
+  options: GroupToolClientOptions = {}
+) {
+  return new AgentGroupToolHttpClient(options).request('/sticker', {
+    method: 'POST',
+    body: JSON.stringify({
+      ...(target ? { ref: target } : {}),
+      ...(cliOptions.fileKey ? { fileKey: cliOptions.fileKey } : {}),
+      ...(cliOptions.replyTo ? { replyTo: cliOptions.replyTo } : {}),
+      ...(cliOptions.inThread ? { inThread: true } : {}),
+      ...(cliOptions.idempotencyKey ? { idempotencyKey: cliOptions.idempotencyKey } : {}),
+      ...(cliOptions.final || cliOptions.deliverable ? { final: true } : {}),
+      ...(cliOptions.context ? { contextText: cliOptions.context } : {})
     })
   });
 }

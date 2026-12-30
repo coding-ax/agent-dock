@@ -1092,6 +1092,19 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
     keywords: ['群工具', '读群消息', '发群消息', 'qungongju', 'groupToolsEnabled', 'groupToolsAllowSend']
   },
   {
+    id: 'lark-bot-expressive',
+    kind: 'field',
+    titleBi: ['飞书主动表情回应、原生行内表情与表情包库', 'Lark Proactive Reactions, Inline Emotions & Sticker Library'],
+    descriptionBi: ['配置 Agent 主动贴表情、富文本原生行内表情编码、本地/原生表情包目录与冷却防刷护栏', 'Configure proactive group reactions, native inline emotions, local/native sticker library, and cooldown/context guardrails'],
+    breadcrumbBi: ['飞书机器人 › 第 2 步 › 主动表情与表情包库', 'Lark Bots › Step 2 › Reactions & Stickers'],
+    category: 'lark',
+    step: 2,
+    fieldAnchor: 'lark-expressive-config',
+    expandAdvancedGroup: 'lark-expressive-advanced',
+    inAdvanced: true,
+    keywords: ['表情包', '表情包库', '行内表情', '主动表情', '贴表情', '轻动作', 'biaoqingbao', 'hangneibiaoqing', 'sticker', 'stickers', 'stickerDir', 'expressive', 'inlineEmotions', 'proactiveReactions', 'lightAction', 'group react', 'group sticker']
+  },
+  {
     id: 'lark-bot-agent-model',
     kind: 'field',
     titleBi: ['飞书机器人默认执行 Agent、模型与推理强度', 'Lark Bot Default Agent, Model & Reasoning Effort'],

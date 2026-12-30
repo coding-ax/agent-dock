@@ -1,11 +1,42 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { isAbsolute, resolve } from 'node:path';
-import { AGENTDOCK_RUNTIME_ENV_KEYS, type ChannelReplyContext, type ConfigRepository, type Session, type SessionRepository } from '@agent-dock/agent-dock-shared';
+import {
+  AGENTDOCK_RUNTIME_ENV_KEYS,
+  DEFAULT_LARK_EXPRESSIVE_CONFIG,
+  encodeLarkTextWithEmotions,
+  fallbackLarkPostEmotions,
+  hasLarkInlineEmotions,
+  normalizeLarkExpressiveConfig,
+  postContentHasEmotionElements,
+  resolveLarkReactionEmojiInput,
+  type ChannelReplyContext,
+  type ConfigRepository,
+  type LarkExpressiveConfig,
+  type Session,
+  type SessionRepository
+} from '@agent-dock/agent-dock-shared';
 import { DESKTOP_CLI_COMMAND_ENV, isElectronExecutable, posixShellQuote, windowsCmdLiteralQuote } from '../desktop-bridge.js';
 import { parseLarkMessageContent } from './message-content.js';
 import { larkCredentialFingerprint, toLarkBotAuthInput } from './auth.js';
 import { readLarkConfig, readLarkConfigs, type StoredLarkConfig } from './config.js';
+import { LarkExpressiveGuard } from './expressive-policy.js';
+import {
+  deleteCachedStickerImageKey,
+  getCachedStickerImageKey,
+  isValidLarkStickerFileKey,
+  readObservedLarkStickers,
+  readValidatedLocalStickerBytes,
+  resolveStickerDirectory,
+  resolveStickerFromLibrary,
+  saveCachedStickerImageKey,
+  scanLocalStickerDirectory,
+  searchLarkStickers,
+  StickerLibraryError,
+  type LocalStickerAsset,
+  type ObservedNativeStickerAsset,
+  type StickerScanWarning
+} from './sticker-library.js';
 import {
   createLarkCardService,
   LarkServiceError,
@@ -14,7 +45,10 @@ import {
   type LarkChatMember,
   type LarkChatMessage,
   type LarkChatMessagesInput,
-  type LarkMessageResult
+  type LarkMessageReactionItem,
+  type LarkMessageReactionsResult,
+  type LarkMessageResult,
+  type LarkReactionResult
 } from './service.js';
 
 const groupToolPath = '/api/lark/agent-tools';
@@ -169,6 +203,7 @@ export async function loadOrCreateGroupToolsSigningSecret(configs: ConfigReposit
 
 export interface LarkGroupToolClient {
   getBotInfo(): Promise<LarkBotInfo>;
+  getChat?(chatId: string): Promise<{ chatId: string; name?: string; userCount?: number } | undefined>;
   listChatMembers(input: { chatId: string; memberTypes?: Array<'user' | 'bot'>; pageSize?: number; pageToken?: string }): Promise<{ items: LarkChatMember[]; hasMore: boolean; pageToken?: string; securityLimited: boolean }>;
   listChatMessages(input: LarkChatMessagesInput): Promise<{ items: LarkChatMessage[]; hasMore: boolean; pageToken?: string }>;
   getMessage(messageId: string): Promise<LarkChatMessage>;
@@ -180,6 +215,11 @@ export interface LarkGroupToolClient {
   uploadImage(bytes: Uint8Array, filename?: string): Promise<string>;
   sendImage(input: { chatId: string; imageKey: string; idempotencyKey?: string }): Promise<LarkMessageResult>;
   replyImage(input: { messageId: string; imageKey: string; replyInThread?: boolean; idempotencyKey?: string }): Promise<LarkMessageResult>;
+  sendSticker?(input: { chatId: string; fileKey: string; idempotencyKey?: string }): Promise<LarkMessageResult>;
+  replySticker?(input: { messageId: string; fileKey: string; replyInThread?: boolean; idempotencyKey?: string }): Promise<LarkMessageResult>;
+  addReaction?(messageId: string, emojiType: string): Promise<LarkReactionResult>;
+  listReactions?(messageId: string, options?: { reactionType?: string; pageSize?: number; pageToken?: string }): Promise<LarkMessageReactionsResult>;
+  deleteReaction?(messageId: string, reactionId: string): Promise<void>;
 }
 
 export interface LarkGroupSendNotification {
@@ -204,6 +244,9 @@ export interface LarkAgentToolsOptions {
   groupToolsCommand?: string;
   /** Agent 通过 group send 成功向群内发消息后的旁路通知（用于全轮次同步同轮去重与防自激循环）。 */
   onGroupSent?: (record: LarkGroupSendNotification) => void;
+  /** 可选覆盖护栏状态实例或时钟函数（便于单测确定性验证冷却、限频与去重窗口）。 */
+  expressiveGuard?: LarkExpressiveGuard;
+  now?: () => number;
 }
 
 type ToolContext = LarkAgentSessionBinding & { config: StoredLarkConfig; client: LarkGroupToolClient };
@@ -260,8 +303,19 @@ const operationScopes = {
   messages: ['im:message:readonly', 'im:chat:read'],
   message: ['im:message:readonly'],
   send: ['im:message'],
-  reply: ['im:message', 'im:message:readonly']
+  reply: ['im:message', 'im:message:readonly'],
+  react: ['im:message.reactions:write_only'],
+  reactList: ['im:message.reactions:read'],
+  sticker: ['im:message']
 } as const;
+
+export function isLarkEmotionPostRejection(error: unknown): boolean {
+  if (!(error instanceof LarkServiceError)) return false;
+  const upstreamCode = Number(error.details?.upstreamCode);
+  const message = error.message || '';
+  if (/emotion|emoji_type/i.test(message)) return true;
+  return upstreamCode === 230001 && /tag|post|content/i.test(message);
+}
 
 function isPermissionError(error: unknown) {
   if (!(error instanceof LarkServiceError)) return false;
@@ -353,9 +407,12 @@ export function resolveActiveLarkReplyContextWithMode(
 export class LarkAgentToolsService {
   private readonly clients = new Map<string, { fingerprint: string; client: LarkGroupToolClient }>();
   private readonly identities = new Map<string, { fingerprint: string; info: Promise<LarkBotInfo> }>();
+  private readonly chatNames = new Map<string, { name?: string; expiresAt: number }>();
   /** 会话级工具说明只在首轮或配置变化时注入；后续轮次只发一行提醒，避免每轮重复整段说明。 */
   private readonly injectedPrompts = new Map<string, string>();
   private readonly pollIntervalMs: number;
+  private readonly expressiveGuard: LarkExpressiveGuard;
+  private readonly now: () => number;
 
   constructor(
     private readonly capabilities: LarkAgentToolCapabilityRegistry,
@@ -363,6 +420,8 @@ export class LarkAgentToolsService {
     private readonly options: LarkAgentToolsOptions = {}
   ) {
     this.pollIntervalMs = Math.max(50, options.pollIntervalMs ?? 1_000);
+    this.now = options.now ?? (() => Date.now());
+    this.expressiveGuard = options.expressiveGuard ?? new LarkExpressiveGuard({ now: this.now });
   }
 
   private clientFor(config: StoredLarkConfig) {
@@ -411,11 +470,20 @@ export class LarkAgentToolsService {
       if (error instanceof LarkServiceError) throw groupLarkError('self', error);
       throw error;
     }
+    const expressive = normalizeLarkExpressiveConfig(context.config.expressive);
     return {
       sessionId: context.sessionId,
       chatId: context.chatId,
       bot: { appId: context.appId, name: context.config.name ?? bot.appName, openId: bot.openId, agentId: context.config.defaultAgentId },
-      policy: { canRead: true, canDiscoverPeers: true, canSend: context.config.groupToolsAllowSend }
+      policy: {
+        canRead: true,
+        canDiscoverPeers: true,
+        canSend: context.config.groupToolsAllowSend,
+        canReact: context.config.groupToolsAllowSend && expressive.proactiveReactionsEnabled,
+        canSendStickers: context.config.groupToolsAllowSend && expressive.stickersEnabled,
+        inlineEmotionsEnabled: expressive.inlineEmotionsEnabled,
+        lightActionProtocolEnabled: expressive.lightActionProtocolEnabled
+      }
     };
   }
 
@@ -509,7 +577,13 @@ export class LarkAgentToolsService {
     const config = await readLarkConfig(this.configs, binding.appId);
     const full = !config?.groupToolsEnabled
       ? larkCredentialSecretReminder
-      : larkGroupToolsPrompt(config.groupToolsAllowSend, this.options.groupToolsCommand, config.turnSync?.enabled !== false);
+      : larkGroupToolsPrompt(
+          config.groupToolsAllowSend,
+          this.options.groupToolsCommand,
+          config.turnSync?.enabled !== false,
+          process.platform,
+          normalizeLarkExpressiveConfig(config.expressive)
+        );
     if (this.injectedPrompts.get(session.id) === full) {
       const reminder = !config?.groupToolsEnabled
         ? larkCredentialSecretReminderShort
@@ -707,7 +781,113 @@ export class LarkAgentToolsService {
     }
   }
 
-  async send(token: string | undefined, input: { content?: string; to?: string; replyTo?: string; inThread?: boolean; idempotencyKey?: string; final?: boolean }) {
+  private async resolveChatNameBestEffort(context: ToolContext): Promise<string | undefined> {
+    if (!context.chatId.startsWith('oc_') || typeof context.client.getChat !== 'function') return undefined;
+    const key = `${context.appId}\0${context.chatId}`;
+    const cached = this.chatNames.get(key);
+    const nowMs = this.now();
+    if (cached && cached.expiresAt > nowMs) return cached.name;
+    try {
+      const chat = await context.client.getChat(context.chatId);
+      const name = chat?.name?.trim() || undefined;
+      this.chatNames.set(key, { name, expiresAt: nowMs + 5 * 60_000 });
+      if (this.chatNames.size > 500) this.chatNames.delete(this.chatNames.keys().next().value!);
+      return name;
+    } catch {
+      this.chatNames.set(key, { name: undefined, expiresAt: nowMs + 60_000 });
+      return undefined;
+    }
+  }
+
+  private async loadStickerInventory(config: StoredLarkConfig, expressive: LarkExpressiveConfig): Promise<{
+    localDir?: string;
+    local: LocalStickerAsset[];
+    native: ObservedNativeStickerAsset[];
+    warnings: StickerScanWarning[];
+    dedupedCount: number;
+  }> {
+    let localDir: string | undefined;
+    let local: LocalStickerAsset[] = [];
+    const warnings: StickerScanWarning[] = [];
+    let dedupedCount = 0;
+
+    if (expressive.stickerDir?.trim()) {
+      try {
+        localDir = await resolveStickerDirectory(expressive.stickerDir, config.workspace);
+        if (localDir) {
+          const scanned = await scanLocalStickerDirectory(localDir, {
+            maxBytes: expressive.maxStickerSizeMb * 1024 * 1024
+          });
+          local = scanned.items;
+          warnings.push(...scanned.warnings);
+          dedupedCount = scanned.dedupedCount;
+        }
+      } catch (error) {
+        if (error instanceof StickerLibraryError) {
+          warnings.push({ path: expressive.stickerDir, code: 'READ_ERROR', message: error.message });
+        } else {
+          throw error;
+        }
+      }
+    }
+
+    const native = await readObservedLarkStickers(this.configs, config.appId);
+    return { ...(localDir ? { localDir } : {}), local, native, warnings, dedupedCount };
+  }
+
+  private async deliverPostWithEmotionFallback(
+    context: ToolContext,
+    postContent: unknown,
+    options: { replyTo?: string; inThread?: boolean; idempotencyKey: string; hasEmotions: boolean }
+  ): Promise<{ result: LarkMessageResult; emotionFallbackUsed: boolean }> {
+    const sendOnce = (content: unknown) => (
+      options.replyTo
+        ? context.client.replyPost({
+            messageId: options.replyTo,
+            content,
+            ...(options.inThread ? { replyInThread: true } : {}),
+            idempotencyKey: options.idempotencyKey
+          })
+        : context.client.sendPost({
+            chatId: context.chatId,
+            content,
+            idempotencyKey: options.idempotencyKey
+          })
+    );
+
+    const action = options.replyTo ? 'reply' : 'send';
+    try {
+      const result = await this.authorized(context, action, () => sendOnce(postContent));
+      return { result, emotionFallbackUsed: false };
+    } catch (error) {
+      if (
+        options.hasEmotions
+        && postContentHasEmotionElements(postContent)
+        && error instanceof AgentGroupToolError
+        && error.code === 'GROUP_TOOL_LARK_ERROR'
+        && (
+          Number(error.details?.upstreamCode) === 230001
+          || /emotion|emoji_type/i.test(error.message)
+        )
+      ) {
+        const downgraded = fallbackLarkPostEmotions(postContent, 'unicode');
+        const result = await this.authorized(context, action, () => sendOnce(downgraded));
+        return { result, emotionFallbackUsed: true };
+      }
+      throw error;
+    }
+  }
+
+  async send(token: string | undefined, input: {
+    content?: string;
+    to?: string;
+    replyTo?: string;
+    inThread?: boolean;
+    idempotencyKey?: string;
+    final?: boolean;
+    sticker?: string;
+    contextText?: string;
+  }) {
     const context = await this.context(token);
     if (!context.config.groupToolsAllowSend) throw new AgentGroupToolError('GROUP_TOOL_SEND_DISABLED', '当前飞书机器人的群协作发送能力已被管理员关闭。', 403);
     const content = input.content?.trim();
@@ -725,6 +905,7 @@ export class LarkAgentToolsService {
       throw new AgentGroupToolError('INVALID_GROUP_REPLY_TARGET', 'replyTo 只能使用 om_* messageId，不能使用 omt_* threadId。', 400);
     }
 
+    const expressive = normalizeLarkExpressiveConfig(context.config.expressive);
     let text = content;
     let mentionTarget: { appId?: string; openId?: string; memberId?: string; name: string } | undefined;
     if (input.to?.trim()) {
@@ -771,8 +952,7 @@ export class LarkAgentToolsService {
       if (original.chatId !== context.chatId) throw new AgentGroupToolError('GROUP_REPLY_OUT_OF_SCOPE', 'replyTo 不属于当前飞书群，已拒绝跨群回复。', 403);
       replyTarget = original;
     }
-    const deliver = async (send: () => Promise<LarkMessageResult>, action: 'send' | 'reply') => {
-      const result = await this.authorized(context, action, send);
+    const recordDelivered = (result: LarkMessageResult) => {
       const threadId = result.threadId?.trim() || (input.inThread ? replyTarget?.threadId?.trim() : undefined) || undefined;
       const rootId = result.rootId?.trim() || (input.inThread ? (replyTarget?.rootId?.trim() || replyTo) : undefined) || undefined;
       this.options.onGroupSent?.({
@@ -780,7 +960,7 @@ export class LarkAgentToolsService {
         appId: context.appId,
         chatId: context.chatId,
         messageId: result.messageId,
-        timestamp: Date.now(),
+        timestamp: this.now(),
         ...(input.final === true ? { final: true } : {}),
         ...(replyTo ? { replyTo } : {}),
         ...(input.inThread ? { inThread: true } : {}),
@@ -789,9 +969,50 @@ export class LarkAgentToolsService {
       });
       return result;
     };
+    const deliver = async (send: () => Promise<LarkMessageResult>, action: 'send' | 'reply') => {
+      const result = await this.authorized(context, action, send);
+      return recordDelivered(result);
+    };
 
-    // 只要出现 at（--to 或内联）、或包含图片，一律走 post（image 也可内嵌于 post 的 img 元素）。
-    const needPost = Boolean(mentionUserId || atTags.length || imgTags.length);
+    const appendOptionalSticker = async (baseResult: LarkMessageResult & { emotionFallbackUsed?: boolean }) => {
+      const stickerRef = input.sticker?.trim();
+      if (!stickerRef) return baseResult;
+      const combinedContext = [input.contextText, content, replyTarget ? await renderMessageContent(replyTarget) : ''].filter(Boolean).join('\n');
+      try {
+        const sentSticker = await this.sendStickerForContext(context, expressive, {
+          ref: stickerRef,
+          ...(replyTo ? { replyTo } : {}),
+          ...(input.inThread ? { inThread: true } : {}),
+          contextText: combinedContext,
+          replyTarget
+        });
+        return {
+          ...baseResult,
+          sticker: {
+            sent: true,
+            messageId: sentSticker.messageId,
+            ...sentSticker.sticker
+          }
+        };
+      } catch (error) {
+        if (error instanceof AgentGroupToolError) {
+          return {
+            ...baseResult,
+            sticker: {
+              sent: false,
+              suppressed: true,
+              code: error.code,
+              reason: error.message
+            }
+          };
+        }
+        throw error;
+      }
+    };
+
+    const hasInlineEmotions = expressive.inlineEmotionsEnabled && hasLarkInlineEmotions(text);
+    // 只要出现 at（--to 或内联）、图片，或启用了原生行内表情且正文含已知 [emotion] 令牌，一律走 post。
+    const needPost = Boolean(mentionUserId || atTags.length || imgTags.length || hasInlineEmotions);
     if (needPost) {
       // 上传图片（并发）拿到 image_key；失败时给出可操作原因。
       let imageKeys: string[] = [];
@@ -806,10 +1027,21 @@ export class LarkAgentToolsService {
         const sendImage = () => replyTo
           ? context.client.replyImage({ messageId: replyTo, imageKey: imageKeys[0]!, ...(input.inThread ? { replyInThread: true } : {}), idempotencyKey })
           : context.client.sendImage({ chatId: context.chatId, imageKey: imageKeys[0]!, idempotencyKey });
-        return deliver(sendImage, replyTo ? 'reply' : 'send');
+        const sent = await deliver(sendImage, replyTo ? 'reply' : 'send');
+        return appendOptionalSticker(sent);
       }
-      // 组合成 post 元素：text 片段与 <at>/<img> 按原顺序交错。图片 image_key 依出现顺序取用。
+      // 组合成 post 元素：text 片段（含原生 emotion 编码）与 <at>/<img> 按原顺序交错。
       const elements: Array<Record<string, string>> = [];
+      const pushTextChunk = (chunk: string) => {
+        if (!chunk) return;
+        if (hasInlineEmotions) {
+          for (const el of encodeLarkTextWithEmotions(chunk)) {
+            elements.push(el);
+          }
+        } else {
+          elements.push({ tag: 'text', text: chunk });
+        }
+      };
       let cursor = 0;
       let imgUsed = 0;
       if (mentionUserId && !atTags.some(tag => tag.id === mentionUserId)) {
@@ -817,27 +1049,502 @@ export class LarkAgentToolsService {
       }
       for (const tag of inlineTags) {
         const before = text.slice(cursor, tag.index);
-        if (before) elements.push({ tag: 'text', text: before });
+        if (before) pushTextChunk(before);
         if (tag.kind === 'at') elements.push({ tag: 'at', user_id: tag.id, user_name: tag.name });
         else elements.push({ tag: 'img', image_key: imageKeys[imgUsed++]! });
         cursor = tag.index + tag.length;
       }
       const tail = text.slice(cursor);
-      if (tail || !elements.some(element => element.tag === 'text')) elements.push({ tag: 'text', text: tail });
+      if (tail) pushTextChunk(tail);
+      else if (!elements.some(element => element.tag === 'text' || element.tag === 'emotion')) {
+        elements.push({ tag: 'text', text: '' });
+      }
       const postContent = { zh_cn: { title: '', content: [elements] } };
-      const sendPost = () => replyTo
-        ? context.client.replyPost({ messageId: replyTo, content: postContent, ...(input.inThread ? { replyInThread: true } : {}), idempotencyKey })
-        : context.client.sendPost({ chatId: context.chatId, content: postContent, idempotencyKey });
-      return deliver(sendPost, replyTo ? 'reply' : 'send');
+      const { result, emotionFallbackUsed } = await this.deliverPostWithEmotionFallback(context, postContent, {
+        ...(replyTo ? { replyTo } : {}),
+        ...(input.inThread ? { inThread: true } : {}),
+        idempotencyKey,
+        hasEmotions: hasInlineEmotions
+      });
+      const delivered = recordDelivered(result);
+      return appendOptionalSticker(emotionFallbackUsed ? { ...delivered, emotionFallbackUsed: true } : delivered);
     }
 
-    // 到这里必然没有任何 mention 也没有图片，纯文本直接发送。
-    if (replyTo) {
-      return deliver(() => context.client.replyText({
-        messageId: replyTo, text, ...(input.inThread ? { replyInThread: true } : {}), idempotencyKey
-      }), 'reply');
+    // 到这里必然没有任何 mention、图片或行内表情，纯文本直接发送。
+    const sent = replyTo
+      ? await deliver(() => context.client.replyText({
+          messageId: replyTo, text, ...(input.inThread ? { replyInThread: true } : {}), idempotencyKey
+        }), 'reply')
+      : await deliver(() => context.client.sendText({ chatId: context.chatId, text, idempotencyKey }), 'send');
+    return appendOptionalSticker(sent);
+  }
+
+  async react(token: string | undefined, input: {
+    messageId?: string;
+    emoji?: string;
+    action?: 'add' | 'remove';
+    reactionId?: string;
+    contextText?: string;
+  }) {
+    const context = await this.context(token);
+    if (!context.config.groupToolsAllowSend) {
+      throw new AgentGroupToolError('GROUP_TOOL_SEND_DISABLED', '当前飞书机器人的群协作发送能力已被管理员关闭。', 403);
     }
-    return deliver(() => context.client.sendText({ chatId: context.chatId, text, idempotencyKey }), 'send');
+    const action = input.action ?? 'add';
+    if (action !== 'add' && action !== 'remove') {
+      throw new AgentGroupToolError('INVALID_REACTION_ACTION', 'action 必须是 add 或 remove。', 400);
+    }
+    const messageId = input.messageId?.trim();
+    if (!messageId) throw new AgentGroupToolError('GROUP_MESSAGE_ID_REQUIRED', 'messageId 不能为空。', 400);
+    if (!messageId.startsWith('om_')) {
+      throw new AgentGroupToolError('INVALID_GROUP_MESSAGE_ID', 'messageId 只能使用 om_* 消息 ID。', 400);
+    }
+    const normalizedEmoji = resolveLarkReactionEmojiInput(input.emoji);
+    if (!normalizedEmoji) {
+      throw new AgentGroupToolError(
+        'INVALID_REACTION_EMOJI',
+        `无效的飞书表情代码：${String(input.emoji ?? '')}。请传入飞书官方 emoji_type（如 THUMBSUP、OnIt、OK、DONE、FACEPALM、SMILE），或常见表情文案/Unicode（如 [赞]、[捂脸]、👍）。`,
+        400
+      );
+    }
+
+    const original = await this.authorized(context, 'reply', () => context.client.getMessage(messageId));
+    if (original.chatId && original.chatId !== context.chatId) {
+      throw new AgentGroupToolError('GROUP_REACTION_OUT_OF_SCOPE', '目标消息不属于当前飞书群，已拒绝跨群添加/移除表情。', 403);
+    }
+    const expressive = normalizeLarkExpressiveConfig(context.config.expressive);
+
+    if (action === 'remove') {
+      if (typeof context.client.deleteReaction !== 'function') {
+        throw new AgentGroupToolError('GROUP_TOOL_REACTION_UNSUPPORTED', '当前飞书客户端不支持删除表情回应。', 501);
+      }
+      if (!expressive.proactiveReactionsEnabled) {
+        throw new AgentGroupToolError('GROUP_REACTION_DISABLED', '当前飞书机器人的主动表情回应（group react）已被管理员关闭。', 403);
+      }
+      let reactionId = input.reactionId?.trim()
+        || this.expressiveGuard.findRecordedReactionId({
+          appId: context.appId,
+          chatId: context.chatId,
+          messageId,
+          emojiType: normalizedEmoji
+        });
+
+      if (!reactionId && typeof context.client.listReactions === 'function') {
+        let botOpenId: string | undefined;
+        try {
+          botOpenId = (await this.identityFor(context.config)).openId;
+        } catch { /* ignore */ }
+        const matchedItems: LarkMessageReactionItem[] = [];
+        let pageToken: string | undefined;
+        for (let page = 0; page < 5; page += 1) {
+          const listed = await this.authorized(context, 'reactList', () => context.client.listReactions!(messageId, {
+            reactionType: normalizedEmoji,
+            pageSize: 50,
+            ...(pageToken ? { pageToken } : {})
+          }));
+          matchedItems.push(...listed.items);
+          if (!listed.hasMore || !listed.pageToken) break;
+          pageToken = listed.pageToken;
+        }
+        const own = matchedItems.find(item => (
+          item.emojiType.toLowerCase() === normalizedEmoji.toLowerCase()
+          && (
+            item.operatorId === context.appId
+            || (botOpenId && item.operatorId === botOpenId)
+            || (item.operatorType === 'app' && !item.operatorId)
+          )
+        ));
+        reactionId = own?.reactionId;
+      }
+
+      if (!reactionId) {
+        this.expressiveGuard.clearReaction({ appId: context.appId, chatId: context.chatId, messageId, emojiType: normalizedEmoji });
+        return {
+          messageId,
+          chatId: context.chatId,
+          emojiType: normalizedEmoji,
+          action: 'remove' as const,
+          removed: false,
+          alreadyAbsent: true
+        };
+      }
+
+      await this.authorized(context, 'react', () => context.client.deleteReaction!(messageId, reactionId!));
+      this.expressiveGuard.clearReaction({ appId: context.appId, chatId: context.chatId, messageId, emojiType: normalizedEmoji });
+      return {
+        messageId,
+        chatId: context.chatId,
+        emojiType: normalizedEmoji,
+        action: 'remove' as const,
+        removed: true,
+        reactionId
+      };
+    }
+
+    if (typeof context.client.addReaction !== 'function') {
+      throw new AgentGroupToolError('GROUP_TOOL_REACTION_UNSUPPORTED', '当前飞书客户端不支持添加表情回应。', 501);
+    }
+
+    const [chatName, targetText] = await Promise.all([
+      this.resolveChatNameBestEffort(context),
+      renderMessageContent(original)
+    ]);
+    const combinedContext = [input.contextText, targetText].filter(Boolean).join('\n');
+    const guard = this.expressiveGuard.checkReaction({
+      appId: context.appId,
+      chatId: context.chatId,
+      ...(chatName ? { chatName } : {}),
+      messageId,
+      emojiType: normalizedEmoji,
+      contextText: combinedContext,
+      config: expressive
+    });
+    if (!guard.allowed) {
+      throw new AgentGroupToolError(guard.code, guard.message, guard.statusCode, {
+        ...(guard.retryAfterMs !== undefined ? { retryAfterMs: guard.retryAfterMs } : {})
+      });
+    }
+    if (guard.deduplicated) {
+      return {
+        messageId,
+        chatId: context.chatId,
+        emojiType: normalizedEmoji,
+        action: 'add' as const,
+        deduplicated: true,
+        ...(guard.reactionId ? { reactionId: guard.reactionId } : {})
+      };
+    }
+
+    const added = await this.authorized(context, 'react', () => context.client.addReaction!(messageId, normalizedEmoji));
+    this.expressiveGuard.recordReaction({
+      appId: context.appId,
+      chatId: context.chatId,
+      messageId,
+      emojiType: normalizedEmoji,
+      reactionId: added.reactionId,
+      dedupeWindowSeconds: expressive.dedupeWindowSeconds
+    });
+    return {
+      messageId: added.messageId,
+      chatId: context.chatId,
+      emojiType: added.emojiType,
+      reactionId: added.reactionId,
+      action: 'add' as const,
+      deduplicated: false
+    };
+  }
+
+  async stickers(token: string | undefined, input: {
+    query?: string;
+    tags?: string[];
+    source?: 'local' | 'native' | 'all';
+    limit?: number;
+  } = {}) {
+    const context = await this.context(token);
+    const expressive = normalizeLarkExpressiveConfig(context.config.expressive);
+    const source = input.source ?? 'all';
+    if (source !== 'local' && source !== 'native' && source !== 'all') {
+      throw new AgentGroupToolError('INVALID_STICKER_SOURCE', 'source 必须是 local、native 或 all。', 400);
+    }
+    const inventory = await this.loadStickerInventory(context.config, expressive);
+    const ranked = searchLarkStickers({
+      local: inventory.local,
+      native: inventory.native,
+      ...(input.query ? { query: input.query } : {}),
+      ...(input.tags?.length ? { tags: input.tags } : {}),
+      source,
+      limit: input.limit ?? 20
+    });
+    return {
+      chatId: context.chatId,
+      enabled: context.config.groupToolsAllowSend && expressive.stickersEnabled,
+      stickerDirConfigured: Boolean(expressive.stickerDir),
+      archiveObservedStickers: expressive.archiveObservedStickers,
+      dedupedCount: inventory.dedupedCount,
+      warnings: inventory.warnings,
+      items: ranked.map(({ asset, score }) => (
+        asset.source === 'local'
+          ? {
+              id: asset.id,
+              source: asset.source,
+              label: asset.label,
+              fileName: asset.fileName,
+              relativePath: asset.relativePath,
+              format: asset.format,
+              bytes: asset.bytes,
+              sha256: asset.sha256,
+              tags: asset.tags,
+              ...(asset.mood ? { mood: asset.mood } : {}),
+              ...(asset.intent ? { intent: asset.intent } : {}),
+              ...(asset.duplicatePaths?.length ? { duplicatePaths: asset.duplicatePaths } : {}),
+              matchScore: score
+            }
+          : {
+              id: asset.id,
+              source: asset.source,
+              label: asset.label,
+              fileKey: asset.fileKey,
+              tags: asset.tags,
+              seenCount: asset.seenCount,
+              lastSeenAt: asset.lastSeenAt,
+              matchScore: score
+            }
+      ))
+    };
+  }
+
+  private async sendStickerForContext(
+    context: ToolContext,
+    expressive: LarkExpressiveConfig,
+    input: {
+      ref?: string;
+      fileKey?: string;
+      replyTo?: string;
+      inThread?: boolean;
+      idempotencyKey?: string;
+      final?: boolean;
+      contextText?: string;
+      replyTarget?: LarkChatMessage;
+    }
+  ) {
+    const idempotencyKey = input.idempotencyKey?.trim() || `agentdock-stk-${randomUUID().slice(0, 24)}`;
+    if (idempotencyKey.length > 50) {
+      throw new AgentGroupToolError('INVALID_IDEMPOTENCY_KEY', 'idempotencyKey 不能超过 50 个字符。', 400);
+    }
+    const replyTo = input.replyTo?.trim();
+    if (input.inThread && !replyTo) {
+      throw new AgentGroupToolError('GROUP_THREAD_REPLY_TARGET_REQUIRED', '话题内回复必须同时传入 replyTo。', 400);
+    }
+    if (replyTo && !replyTo.startsWith('om_')) {
+      throw new AgentGroupToolError('INVALID_GROUP_REPLY_TARGET', 'replyTo 只能使用 om_* messageId。', 400);
+    }
+
+    let replyTarget = input.replyTarget;
+    if (replyTo && !replyTarget) {
+      const original = await this.authorized(context, 'reply', () => context.client.getMessage(replyTo));
+      if (original.chatId && original.chatId !== context.chatId) {
+        throw new AgentGroupToolError('GROUP_REPLY_OUT_OF_SCOPE', 'replyTo 不属于当前飞书群，已拒绝跨群发送表情包。', 403);
+      }
+      replyTarget = original;
+    }
+
+    const directFileKey = input.fileKey?.trim();
+    const ref = input.ref?.trim();
+    if (!directFileKey && !ref) {
+      throw new AgentGroupToolError('GROUP_STICKER_TARGET_REQUIRED', '请传入表情包 ID / 关键词，或 --file-key <file_key>。', 400);
+    }
+
+    const maxBytes = expressive.maxStickerSizeMb * 1024 * 1024;
+    let resolvedLocal: { asset: LocalStickerAsset; localDir: string } | undefined;
+    let resolvedNative: { fileKey: string; id: string; label: string } | undefined;
+
+    if (directFileKey) {
+      if (!isValidLarkStickerFileKey(directFileKey)) {
+        throw new AgentGroupToolError('INVALID_STICKER_FILE_KEY', `无效的飞书原生表情包 file_key：${directFileKey}`, 400);
+      }
+      resolvedNative = { fileKey: directFileKey, id: `native:${directFileKey}`, label: `原生表情包 ${directFileKey.slice(0, 12)}` };
+    } else {
+      const inventory = await this.loadStickerInventory(context.config, expressive);
+      const matched = resolveStickerFromLibrary({ local: inventory.local, native: inventory.native, ref: ref! });
+      if (!matched) {
+        throw new AgentGroupToolError(
+          'GROUP_STICKER_NOT_FOUND',
+          `未在表情包库中匹配到「${ref}」。请先调用 group stickers 查看可用表情包或检查机器人表情包目录配置。`,
+          404
+        );
+      }
+      if (matched.source === 'native') {
+        resolvedNative = { fileKey: matched.fileKey, id: matched.id, label: matched.label };
+      } else {
+        if (!inventory.localDir) {
+          throw new AgentGroupToolError('STICKER_DIR_NOT_FOUND', '本地表情包目录不可用。', 404);
+        }
+        resolvedLocal = { asset: matched, localDir: inventory.localDir };
+      }
+    }
+
+    const stickerDedupeKey = resolvedNative ? `native:${resolvedNative.fileKey}` : `local:${resolvedLocal!.asset.sha256}`;
+    const [chatName, replyText] = await Promise.all([
+      this.resolveChatNameBestEffort(context),
+      replyTarget ? renderMessageContent(replyTarget) : Promise.resolve('')
+    ]);
+    const combinedContext = [input.contextText, replyText].filter(Boolean).join('\n');
+    const guard = this.expressiveGuard.checkSticker({
+      appId: context.appId,
+      chatId: context.chatId,
+      ...(chatName ? { chatName } : {}),
+      stickerKey: stickerDedupeKey,
+      contextText: combinedContext,
+      config: expressive
+    });
+    if (!guard.allowed) {
+      throw new AgentGroupToolError(guard.code, guard.message, guard.statusCode, {
+        ...(guard.retryAfterMs !== undefined ? { retryAfterMs: guard.retryAfterMs } : {})
+      });
+    }
+
+    const deliverResult = (result: LarkMessageResult) => {
+      const threadId = result.threadId?.trim() || (input.inThread ? replyTarget?.threadId?.trim() : undefined) || undefined;
+      const rootId = result.rootId?.trim() || (input.inThread ? (replyTarget?.rootId?.trim() || replyTo) : undefined) || undefined;
+      this.options.onGroupSent?.({
+        sessionId: context.sessionId,
+        appId: context.appId,
+        chatId: context.chatId,
+        messageId: result.messageId,
+        timestamp: this.now(),
+        ...(input.final === true ? { final: true } : {}),
+        ...(replyTo ? { replyTo } : {}),
+        ...(input.inThread ? { inThread: true } : {}),
+        ...(threadId ? { threadId } : {}),
+        ...(rootId ? { rootId } : {})
+      });
+      this.expressiveGuard.recordSticker({
+        appId: context.appId,
+        chatId: context.chatId,
+        stickerKey: stickerDedupeKey,
+        messageId: result.messageId,
+        dedupeWindowSeconds: expressive.dedupeWindowSeconds
+      });
+      return result;
+    };
+
+    if (resolvedNative) {
+      if (replyTo && typeof context.client.replySticker !== 'function') {
+        throw new AgentGroupToolError('GROUP_TOOL_STICKER_UNSUPPORTED', '当前飞书客户端不支持回复原生表情包。', 501);
+      }
+      if (!replyTo && typeof context.client.sendSticker !== 'function') {
+        throw new AgentGroupToolError('GROUP_TOOL_STICKER_UNSUPPORTED', '当前飞书客户端不支持发送原生表情包。', 501);
+      }
+      const action = replyTo ? 'reply' : 'sticker';
+      const result = await this.authorized(context, action, () => (
+        replyTo
+          ? context.client.replySticker!({
+              messageId: replyTo,
+              fileKey: resolvedNative.fileKey,
+              ...(input.inThread ? { replyInThread: true } : {}),
+              idempotencyKey
+            })
+          : context.client.sendSticker!({
+              chatId: context.chatId,
+              fileKey: resolvedNative.fileKey,
+              idempotencyKey
+            })
+      ));
+      const delivered = deliverResult(result);
+      return {
+        ...delivered,
+        sticker: {
+          id: resolvedNative.id,
+          source: 'native' as const,
+          label: resolvedNative.label,
+          fileKey: resolvedNative.fileKey
+        }
+      };
+    }
+
+    let validated;
+    try {
+      validated = await readValidatedLocalStickerBytes(resolvedLocal!.asset, resolvedLocal!.localDir, maxBytes);
+    } catch (error) {
+      if (error instanceof StickerLibraryError) {
+        throw new AgentGroupToolError(error.code, error.message, error.statusCode);
+      }
+      throw error;
+    }
+
+    const action = replyTo ? 'reply' : 'send';
+    const cachedUpload = await getCachedStickerImageKey(this.configs, context.appId, validated.sha256);
+    let imageKey = cachedUpload?.imageKey;
+    let cacheHit = Boolean(imageKey);
+
+    const uploadFresh = async () => {
+      const uploadedKey = await this.authorized(context, action, () => context.client.uploadImage(validated.bytes, validated.fileName));
+      await saveCachedStickerImageKey(this.configs, context.appId, validated.sha256, {
+        imageKey: uploadedKey,
+        uploadedAt: new Date(this.now()).toISOString(),
+        bytes: validated.bytes.byteLength,
+        format: validated.format
+      }).catch(() => undefined);
+      return uploadedKey;
+    };
+
+    if (!imageKey) {
+      imageKey = await uploadFresh();
+      cacheHit = false;
+    }
+
+    const sendImageWithKey = (key: string) => this.authorized(context, action, () => (
+      replyTo
+        ? context.client.replyImage({
+            messageId: replyTo,
+            imageKey: key,
+            ...(input.inThread ? { replyInThread: true } : {}),
+            idempotencyKey
+          })
+        : context.client.sendImage({
+            chatId: context.chatId,
+            imageKey: key,
+            idempotencyKey
+          })
+    ));
+
+    let sentResult: LarkMessageResult;
+    try {
+      sentResult = await sendImageWithKey(imageKey);
+    } catch (error) {
+      // 若缓存的 image_key 过期或失效，自动清理缓存并重新上传一次。
+      if (cacheHit && error instanceof AgentGroupToolError && error.code === 'GROUP_TOOL_LARK_ERROR') {
+        await deleteCachedStickerImageKey(this.configs, context.appId, validated.sha256).catch(() => undefined);
+        imageKey = await uploadFresh();
+        cacheHit = false;
+        sentResult = await sendImageWithKey(imageKey);
+      } else {
+        throw error;
+      }
+    }
+
+    const delivered = deliverResult(sentResult);
+    return {
+      ...delivered,
+      sticker: {
+        id: resolvedLocal!.asset.id,
+        source: 'local' as const,
+        label: resolvedLocal!.asset.label,
+        format: validated.format,
+        sha256: validated.sha256,
+        imageKey,
+        cacheHit
+      }
+    };
+  }
+
+  async sendSticker(token: string | undefined, input: {
+    ref?: string;
+    query?: string;
+    fileKey?: string;
+    replyTo?: string;
+    inThread?: boolean;
+    idempotencyKey?: string;
+    final?: boolean;
+    contextText?: string;
+  }) {
+    const context = await this.context(token);
+    if (!context.config.groupToolsAllowSend) {
+      throw new AgentGroupToolError('GROUP_TOOL_SEND_DISABLED', '当前飞书机器人的群协作发送能力已被管理员关闭。', 403);
+    }
+    if (input.final !== undefined && typeof input.final !== 'boolean') {
+      throw new AgentGroupToolError('INVALID_GROUP_FINAL', 'final 必须是布尔值。', 400);
+    }
+    const expressive = normalizeLarkExpressiveConfig(context.config.expressive);
+    return this.sendStickerForContext(context, expressive, {
+      ref: input.ref ?? input.query,
+      fileKey: input.fileKey,
+      replyTo: input.replyTo,
+      inThread: input.inThread,
+      idempotencyKey: input.idempotencyKey,
+      final: input.final,
+      contextText: input.contextText
+    });
   }
 
   async replyMode(token: string | undefined, input: { mode?: AgentReplyMode }) {
@@ -883,16 +1590,31 @@ export const larkGroupToolsPrompt = (
   allowSend: boolean,
   command = 'agent-dock',
   turnSyncEnabled = false,
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  expressive: LarkExpressiveConfig = DEFAULT_LARK_EXPRESSIVE_CONFIG
 ) => {
   const q = (text: string) => (platform === 'win32' ? `"${text}"` : `'${text}'`);
+  const reactLine = allowSend && expressive.proactiveReactionsEnabled
+    ? `\n- ${command} group react <om_* message_id> <emoji> [--remove] [--reaction-id <id>]：对本群消息主动添加/移除表情回应（受限频、冷却、白名单与群禁用策略保护）。`
+    : '';
+  const stickerLines = allowSend && expressive.stickersEnabled
+    ? `\n- ${command} group stickers [--query <意图>] [--tag <标签>] [--source local|native|all]：检索本地表情包库与已归档的飞书原生 sticker。\n- ${command} group sticker <id或关键词> [--file-key <key>] [--reply-to <message_id> [--in-thread]] [--final]：发送单张表情包（本地资产走图片哈希去重上传，原生 file_key 走 msg_type=sticker）。`
+    : '';
+  const inlineEmotionNote = allowSend && expressive.inlineEmotionsEnabled
+    ? '\n- 原生行内表情：group send 正文中写入飞书标准方括号表情（如 [捂脸]、[赞]、[微笑]、[思考]、[撒花]）时，会自动编为飞书原生 post emotion 节点，平台不支持时自动降级为 Unicode；代码块与 Markdown 链接内的方括号不会被误改。'
+    : '';
+  const lightActionNote = allowSend && expressive.lightActionProtocolEnabled
+    ? `\n\n轻动作表达协议（已开启）：
+- 仅在轻松或日常互动语境下，可按需要选择：① 纯文本回复；② 仅用 ${command} group react 贴一个克制表情；③ 文本 + 最多 1 张表情包（可传 group send --sticker <关键词>）。
+- 告警/故障/评审/公告类正式群、或涉及报错/事故/资损等严肃上下文时，严禁发送表情包或玩梗表情，优先清晰准确的纯文本/卡片回复。`
+    : '';
   return `[AgentDock 飞书会话工具]
 ${allowSend ? '当前会话可读取和发送' : '当前会话可只读访问'}当前飞书会话的消息。必须使用以下当前服务绑定命令，不要改用 PATH 中的其他 agent-dock：
 - ${command} group self
 - ${command} group messages --limit 20 [--after <cursor>]
 - ${command} group message <om_* message_id>
 - ${command} group wait --after <cursor> [--timeout-ms 15000]
-${allowSend ? `- ${command} group send <内容> [--to <Agent/成员名称、appId 或 openId>] [--reply-to <message_id> [--in-thread]] [--idempotency-key <key>] [--final]` : '- 当前机器人配置为只读：不要调用 group send。'}
+${allowSend ? `- ${command} group send <内容> [--to <Agent/成员名称、appId 或 openId>] [--reply-to <message_id> [--in-thread]] [--idempotency-key <key>] [--final]${expressive.stickersEnabled ? ' [--sticker <id或关键词>]' : ''}` : '- 当前机器人配置为只读：不要调用 group send。'}${reactLine}${stickerLines}
 - ${command} group reply-mode --mode <thread|direct>：指定本次最终结果卡片的回复方式（thread=话题内回复，direct=群聊直接回复）；不指定时按消息上下文默认决定。
 - （仅群聊）${command} group peers / members / bots：发现群内可协作 Agent 与人类成员。
 
@@ -901,12 +1623,12 @@ ${allowSend ? `- ${command} group send <内容> [--to <Agent/成员名称、appI
 - ${allowSend ? `需要其他 Agent 协助时先调用 peers 或 bots；返回的机器人中，带 agentId 字段的是本 AgentDock 实例管理的可协作 Agent，不带 agentId 的是群内其他机器人。需要 @群内人类用户时先调用 members。再用 send --to 明确目标；名称重名时使用 openId（ou_ 开头），不要臆测。openId 是唯一能生效的 @ 目标：cli_ 开头的 appId 只能用于识别机器人，不能用于 @（飞书不接受 appId 作为 at 目标），传它会被拒绝并提示改用 openId。
 - 发送前先判断消息归属：延续某条提问、回答某个话题或补充该话题结论时，使用 send --reply-to <该消息的 om_* messageId> --in-thread；独立公告、新任务或不应归入原讨论的内容，使用 send 且不要传 --reply-to/--in-thread。不要因为“能回复”就机械回复，也不要把 omt_* threadId 当作 reply-to。
 - final 标记：只有承载**本轮最终回答**的那条消息才传 --final（别名 --deliverable）。进度、状态、排查中间结论、交接请求都不要传；系统只在同 chat + 同话题/回复作用域内看到 final 消息时才跳过后续自动同步，未标记的消息不会阻止最终回答送达。
-- send 支持图片：在内容里用 <img src="..."/>（也认 <image>）即可。src 可以是本地文件绝对路径、相对服务工作区的路径、http(s) 图片 URL，或 data:image/png;base64,... 数据 URI。条消息内可同时写文字与多张 <img>（自动混排）；如果整条内容只有一张 <img>，会单独作为一张图片消息发送。
+- send 支持图片：在内容里用 <img src="..."/>（也认 <image>）即可。src 可以是本地文件绝对路径、相对服务工作区的路径、http(s) 图片 URL，或 data:image/png;base64,... 数据 URI。条消息内可同时写文字与多张 <img>（自动混排）；如果整条内容只有一张 <img>，会单独作为一张图片消息发送。${inlineEmotionNote}
 - 示例：进度：${command} group send ${q('我已定位问题，正在修复')} --reply-to om_xxx --in-thread；最终回答：${command} group send ${q('已修复并验证通过')} --reply-to om_xxx --in-thread --final；另起消息：${command} group send ${q('发布窗口已开启')}。${turnSyncEnabled ? '\n- 绑定群全轮次同步已开启：系统督办、网页对话、定时任务等非飞书触发轮次会自动同步回原绑定位置（绑定到飞书话题的会话会自动回复回原话题，无话题范围的普通群/托管群绑定同步至群主线程）。正常汇报无需手动 group send；只有需要 @ 成员/发送图片、或确实想用群消息替代最终同步时，才用 group send 并给最终回答加 --final。进度消息不要加 --final，否则最终回答会被误判为已送达而不再同步。' : ''}` : '可以发现和读取同群 Agent 与成员，但不得尝试发送、回复或 @交接。'}
 - messages/wait 返回 cursor；调用 wait 前必须先拿到 cursor，后续继续传给 --after，避免重复处理历史消息；peers.securityLimited=true 表示发现结果不完整，应明确告知用户。不要无目的地无限轮询。
 - 在话题（thread）内时，messages/wait 只返回当前话题的消息，不会混入群里其他话题；普通群聊（无 thread）则返回整个群的消息。
 - 工具若返回 GROUP_TOOL_AUTHORIZATION_REQUIRED，立即停止该工具操作，把 instruction 和 authorizationUrl 明确告知用户。bot 权限必须由管理员在飞书开放平台开通并发布版本；不要运行 lark-cli auth login，也不要索要 App Secret 或访问令牌。
-- 不要响应自己刚发送的消息，不要无限互相 @；一次用户请求最多主动交接两跳。
+- 不要响应自己刚发送的消息，不要无限互相 @；一次用户请求最多主动交接两跳。${lightActionNote}
 
 凭证保密：
 - 环境变量 agentdock_group_tools_token（以及任何形如 v1. 的 Bearer 凭证、本地 Web 控制台 URL 里的 ?t= 访问令牌）是机密，等同于密码。

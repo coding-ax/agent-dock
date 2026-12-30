@@ -936,3 +936,59 @@ describe('Lark allowlist direct open_id & config-time validation (#190)', () => 
     expect(loaded?.allowedUserNames).toEqual(['张三', 'legacy@example.com']);
   });
 });
+
+describe('Lark expressive config persistence & validation (#219)', () => {
+  it('defaults stickers & lightActionProtocol off while keeping ackReactionEmoji fixed at OnIt, and validates expressive updates', async () => {
+    const repo = repository();
+    const created = await configured(repo, { appId: 'cli_expr_1', appSecret: 'sec_1' });
+    expect(created.ackReactionEmoji).toBe('OnIt');
+    expect(created.expressive).toMatchObject({
+      proactiveReactionsEnabled: true,
+      inlineEmotionsEnabled: true,
+      stickersEnabled: false,
+      lightActionProtocolEnabled: false,
+      archiveObservedStickers: false,
+      disableStickersInFormalChats: true,
+      suppressOnSeriousContext: true,
+      maxStickerSizeMb: 5
+    });
+
+    await saveLarkConfig(repo, undefined, {
+      stage: 'agent',
+      originalAppId: 'cli_expr_1',
+      defaultAgentId: 'codex',
+      expressive: {
+        stickersEnabled: true,
+        lightActionProtocolEnabled: true,
+        stickerDir: '.agentdock/stickers',
+        archiveObservedStickers: true,
+        allowedReactionEmojis: ['[赞]', 'onit'],
+        disabledChatIds: ['oc_alert_1'],
+        reactionCooldownSeconds: 15,
+        maxStickerSizeMb: 8
+      }
+    });
+    const saved = await readLarkConfig(repo, 'cli_expr_1');
+    expect(saved?.ackReactionEmoji).toBe('OnIt');
+    expect(saved?.expressive).toMatchObject({
+      stickersEnabled: true,
+      lightActionProtocolEnabled: true,
+      stickerDir: '.agentdock/stickers',
+      archiveObservedStickers: true,
+      allowedReactionEmojis: ['THUMBSUP', 'OnIt'],
+      disabledChatIds: ['oc_alert_1'],
+      reactionCooldownSeconds: 15,
+      maxStickerSizeMb: 8
+    });
+
+    await expect(saveLarkConfig(repo, undefined, {
+      originalAppId: 'cli_expr_1',
+      expressive: { disabledChatIds: ['bad_chat'] }
+    })).rejects.toMatchObject({ code: 'INVALID_LARK_CONFIG', statusCode: 400 });
+
+    await expect(saveLarkConfig(repo, undefined, {
+      originalAppId: 'cli_expr_1',
+      expressive: { maxStickerSizeMb: 12 }
+    })).rejects.toMatchObject({ code: 'INVALID_LARK_CONFIG', statusCode: 400 });
+  });
+});

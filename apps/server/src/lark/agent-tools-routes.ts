@@ -18,6 +18,34 @@ interface GroupSendBody {
   inThread?: boolean;
   idempotencyKey?: string;
   final?: boolean;
+  sticker?: string;
+  contextText?: string;
+}
+
+interface GroupReactBody {
+  messageId?: string;
+  emoji?: string;
+  action?: 'add' | 'remove';
+  reactionId?: string;
+  contextText?: string;
+}
+
+interface GroupStickersQuery {
+  query?: string;
+  tags?: string;
+  source?: 'local' | 'native' | 'all';
+  limit?: string;
+}
+
+interface GroupStickerSendBody {
+  ref?: string;
+  query?: string;
+  fileKey?: string;
+  replyTo?: string;
+  inThread?: boolean;
+  idempotencyKey?: string;
+  final?: boolean;
+  contextText?: string;
 }
 
 interface GroupReplyModeBody {
@@ -100,5 +128,29 @@ export async function registerLarkAgentToolRoutes(app: FastifyInstance, service?
         mode: request.body?.mode as 'thread' | 'direct' | undefined
       });
     } catch (error) { return handleToolError(error, reply); }
+  });
+
+  app.post<{ Body: GroupReactBody }>('/api/lark/agent-tools/react', async (request, reply) => {
+    try { return await service.react(tokenFrom(request.headers.authorization), request.body ?? {}); }
+    catch (error) { return handleToolError(error, reply); }
+  });
+
+  app.get<{ Querystring: GroupStickersQuery }>('/api/lark/agent-tools/stickers', async (request, reply) => {
+    try {
+      const tags = request.query.tags
+        ? request.query.tags.split(',').map(item => item.trim()).filter(Boolean)
+        : undefined;
+      return await service.stickers(tokenFrom(request.headers.authorization), {
+        ...(request.query.query ? { query: request.query.query } : {}),
+        ...(tags?.length ? { tags } : {}),
+        ...(request.query.source ? { source: request.query.source } : {}),
+        ...(request.query.limit !== undefined ? { limit: numberFrom(request.query.limit) } : {})
+      });
+    } catch (error) { return handleToolError(error, reply); }
+  });
+
+  app.post<{ Body: GroupStickerSendBody }>('/api/lark/agent-tools/sticker', async (request, reply) => {
+    try { return await service.sendSticker(tokenFrom(request.headers.authorization), request.body ?? {}); }
+    catch (error) { return handleToolError(error, reply); }
   });
 }

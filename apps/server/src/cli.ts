@@ -11,7 +11,13 @@ import { createCliProgram, environmentFromCli, startupFlagSourcesFromCli, type C
 import { packagedNativeFallback } from './native-compat.js';
 import { startLocalServer } from './service.js';
 import { runLarkSend, runLarkUpdate } from './lark/cli.js';
-import { runLarkMessageListen, runLarkMessageRead, runLarkMessageSend } from './lark/message-cli.js';
+import {
+  runLarkMessageListen,
+  runLarkMessageReact,
+  runLarkMessageRead,
+  runLarkMessageSend,
+  runLarkMessageSticker
+} from './lark/message-cli.js';
 import { runLarkWatchList, runLarkWatchTest } from './lark/watch/cli.js';
 import {
   LarkAvatarCliError,
@@ -41,7 +47,21 @@ import {
   runNodeStatus, runNodeTest, runNodeTokenCreate, runNodeTokenList, runNodeTokenRevoke
 } from './nodes/cli.js';
 import { acpxPassThroughArgs, runAcpx } from './acpx.js';
-import { AgentGroupToolCliError, runGroupBots, runGroupMembers, runGroupMessage, runGroupMessages, runGroupPeers, runGroupReplyMode, runGroupSelf, runGroupSend, runGroupWait } from './lark/agent-tools-cli.js';
+import {
+  AgentGroupToolCliError,
+  runGroupBots,
+  runGroupMembers,
+  runGroupMessage,
+  runGroupMessages,
+  runGroupPeers,
+  runGroupReact,
+  runGroupReplyMode,
+  runGroupSelf,
+  runGroupSend,
+  runGroupSticker,
+  runGroupStickers,
+  runGroupWait
+} from './lark/agent-tools-cli.js';
 import { agentDockGroupToolsCommand } from './lark/agent-tools.js';
 import { daemonRestart, daemonStart, daemonStatus, daemonStop, type DaemonReadyInfo } from './daemon/command.js';
 import { formatAccessUrls, formatDaemonCommandResult, formatDaemonStatus } from './daemon/command-format.js';
@@ -328,6 +348,8 @@ async function main() {
     larkMessageSend: async (text, options) => { process.stdout.write(await runLarkMessageSend(text, options)); },
     larkMessageRead: async options => { process.stdout.write(await runLarkMessageRead(options)); },
     larkMessageListen: async options => { await runLarkMessageListen(options); },
+    larkMessageReact: async (messageId, emoji, options) => { process.stdout.write(await runLarkMessageReact(messageId, emoji, options)); },
+    larkMessageSticker: async (fileKey, options) => { process.stdout.write(await runLarkMessageSticker(fileKey, options)); },
     larkWatchList: async options => { process.stdout.write(await runLarkWatchList(options)); },
     larkWatchTest: async (ruleId, options) => { process.stdout.write(await runLarkWatchTest(ruleId, options)); },
     larkAvatarSend: async options => { process.stdout.write(await runLarkAvatarSend(options)); },
@@ -355,6 +377,9 @@ async function main() {
     groupMessages: async options => { output(await runGroupMessages(options)); },
     groupMessage: async messageId => { output(await runGroupMessage(messageId)); },
     groupSend: async (content, options) => { output(await runGroupSend(content, options)); },
+    groupReact: async (messageId, emoji, options) => { output(await runGroupReact(messageId, emoji, options)); },
+    groupStickers: async options => { output(await runGroupStickers(options)); },
+    groupSticker: async (target, options) => { output(await runGroupSticker(target, options)); },
     groupWait: async options => { output(await runGroupWait(options)); },
     groupReplyMode: async mode => { output(await runGroupReplyMode(mode)); },
     sessionList: async options => { process.stdout.write(await runSessionList(options)); },

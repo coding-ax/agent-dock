@@ -13,8 +13,10 @@ import {
   redactLarkSecret,
   resolveLarkMessageBot,
   runLarkMessageListen,
+  runLarkMessageReact,
   runLarkMessageRead,
   runLarkMessageSend,
+  runLarkMessageSticker,
   type SignalSource
 } from './message-cli.js';
 import { LarkServiceError } from './service.js';
@@ -102,11 +104,21 @@ describe('Lark message formatting', () => {
     expect(post.text).toBe('标题\n\n正文');
   });
 
-  it('builds a post payload that preserves paragraph breaks', () => {
+  it('builds a post payload that preserves paragraph breaks and encodes native [emotion] tokens', () => {
     expect(buildLarkPostContent('第一段\n\n第二段\n继续')).toEqual({
       zh_cn: {
         title: '',
         content: [[{ tag: 'text', text: '第一段' }], [{ tag: 'text', text: '第二段\n继续' }]]
+      }
+    });
+    expect(buildLarkPostContent('辛苦了 [捂脸] `代码[赞]` [未知]')).toEqual({
+      zh_cn: {
+        title: '',
+        content: [[
+          { tag: 'text', text: '辛苦了 ' },
+          { tag: 'emotion', emoji_type: 'FACEPALM' },
+          { tag: 'text', text: ' `代码[赞]` [未知]' }
+        ]]
       }
     });
   });
@@ -195,6 +207,104 @@ describe('Lark message send/read', () => {
       ok: true, chatId: 'oc_1', count: 1, hasMore: false, messages: [{ messageId: 'om_2', text: '最近一条', sender: { name: '小王' } }]
     });
     expect(fetcher.mock.calls.some(call => String(call[0]).includes('end_time=1700000100'))).toBe(true);
+  });
+
+  it('falls back to Unicode text when Feishu rejects post emotion elements with 230001 (#219)', async () => {
+    let postAttempts = 0;
+    const payloads: unknown[] = [];
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      if (url.includes('/auth/v3/tenant_access_token')) return tokenResponse();
+      postAttempts += 1;
+      payloads.push(JSON.parse(String(init?.body)));
+      if (postAttempts === 1) {
+        return jsonResponse({ code: 230001, msg: 'message_content_emotion_tag emoji_type is invalid' });
+      }
+      return jsonResponse({ code: 0, data: { message_id: 'om_fallback', chat_id: 'oc_1' } });
+    });
+    const result = await runLarkMessageSend('收到 [捂脸]', { chat: 'oc_1', format: 'post', json: true }, {
+      configs: [storedBot()], fetcher: fetcher as typeof fetch
+    });
+    expect(JSON.parse(result)).toMatchObject({
+      ok: true, messageId: 'om_fallback', format: 'post', emotionFallbackUsed: true
+    });
+    expect(postAttempts).toBe(2);
+    const firstPost = JSON.parse((payloads[0] as { content: string }).content);
+    expect(firstPost.zh_cn.content[0]).toEqual([
+      { tag: 'text', text: '收到 ' },
+      { tag: 'emotion', emoji_type: 'FACEPALM' }
+    ]);
+    const secondPost = JSON.parse((payloads[1] as { content: string }).content);
+    expect(secondPost.zh_cn.content[0]).toEqual([{ tag: 'text', text: '收到 🤦' }]);
+  });
+
+  it('adds and removes message reactions via lark message react (#219)', async () => {
+    const fetcher = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.includes('/auth/v3/tenant_access_token')) return tokenResponse();
+      if (url.includes('/bot/v3/info')) return jsonResponse({ code: 0, bot: { open_id: 'ou_bot' } });
+      if (method === 'POST' && url.includes('/im/v1/messages/om_target/reactions')) {
+        return jsonResponse({ code: 0, data: { reaction_id: 'rx_added' } });
+      }
+      if (method === 'GET' && url.includes('/im/v1/messages/om_target/reactions')) {
+        return jsonResponse({
+          code: 0,
+          data: {
+            has_more: false,
+            items: [
+              { reaction_id: 'rx_user', operator: { operator_id: 'ou_1', operator_type: 'user' }, reaction_type: { emoji_type: 'THUMBSUP' } },
+              { reaction_id: 'rx_bot', operator: { operator_id: 'cli_a', operator_type: 'app' }, reaction_type: { emoji_type: 'THUMBSUP' } }
+            ]
+          }
+        });
+      }
+      if (method === 'DELETE' && url.includes('/im/v1/messages/om_target/reactions/rx_bot')) {
+        return jsonResponse({ code: 0, data: {} });
+      }
+      return jsonResponse({ code: 999, msg: `unexpected ${method} ${url}` }, 400);
+    });
+
+    const added = JSON.parse(await runLarkMessageReact('om_target', '赞', { json: true }, {
+      configs: [storedBot()], fetcher: fetcher as typeof fetch
+    }));
+    expect(added).toMatchObject({
+      ok: true, action: 'lark.message.react.add', messageId: 'om_target', emojiType: 'THUMBSUP', reactionId: 'rx_added'
+    });
+
+    const removed = JSON.parse(await runLarkMessageReact('om_target', '👍', { remove: true, json: true }, {
+      configs: [storedBot()], fetcher: fetcher as typeof fetch
+    }));
+    expect(removed).toMatchObject({
+      ok: true, action: 'lark.message.react.remove', messageId: 'om_target', emojiType: 'THUMBSUP', reactionId: 'rx_bot', removed: true
+    });
+  });
+
+  it('sends and replies native stickers by file_key via lark message sticker (#219)', async () => {
+    const fetcher = vi.fn(async (input: string | URL | Request) => {
+      const url = String(input);
+      if (url.includes('/auth/v3/tenant_access_token')) return tokenResponse();
+      if (url.includes('/im/v1/messages/om_parent/reply')) {
+        return jsonResponse({ code: 0, data: { message_id: 'om_stk_reply', chat_id: 'oc_1' } });
+      }
+      return jsonResponse({ code: 0, data: { message_id: 'om_stk_send', chat_id: 'oc_1' } });
+    });
+
+    const sent = JSON.parse(await runLarkMessageSticker('file_v3_native_1', { chat: 'oc_1', json: true }, {
+      configs: [storedBot()], fetcher: fetcher as typeof fetch
+    }));
+    expect(sent).toMatchObject({
+      ok: true, action: 'lark.message.sticker', chatId: 'oc_1', fileKey: 'file_v3_native_1', messageId: 'om_stk_send'
+    });
+
+    const replied = JSON.parse(await runLarkMessageSticker('file_v3_native_1', {
+      replyTo: 'om_parent', inThread: true, json: true
+    }, {
+      configs: [storedBot()], fetcher: fetcher as typeof fetch
+    }));
+    expect(replied).toMatchObject({
+      ok: true, action: 'lark.message.sticker', replyTo: 'om_parent', fileKey: 'file_v3_native_1', messageId: 'om_stk_reply'
+    });
   });
 });
 

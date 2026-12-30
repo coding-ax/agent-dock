@@ -1069,4 +1069,60 @@ describe('Lark card service', () => {
       { openId: 'ou_zw2', name: '张伟', memberType: 'user', chatNames: ['运维群'] }
     ]);
   });
+
+  it('supports listReactions, sendSticker, and replySticker with Feishu OpenAPI payloads (#219)', async () => {
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(response({ code: 0, tenant_access_token: 'token', expire: 7200 }))
+      .mockResolvedValueOnce(response({
+        code: 0,
+        data: {
+          has_more: false,
+          items: [{
+            reaction_id: 'rx_bot_1',
+            operator: { operator_id: 'cli_test', operator_type: 'app' },
+            action_time: '1700000000',
+            reaction_type: { emoji_type: 'THUMBSUP' }
+          }]
+        }
+      }))
+      .mockResolvedValueOnce(response({ code: 0, data: { message_id: 'om_stk_send', chat_id: 'oc_1' } }))
+      .mockResolvedValueOnce(response({ code: 0, data: { message_id: 'om_stk_reply', chat_id: 'oc_1', thread_id: 'omt_1' } }));
+    const service = createLarkCardService({ LARK_APP_ID: 'cli_test', LARK_APP_SECRET: 'secret_test' }, fetcher as typeof fetch);
+
+    const listed = await service.listReactions('om_target', { reactionType: 'THUMBSUP', pageSize: 20 });
+    expect(listed).toEqual({
+      items: [{
+        reactionId: 'rx_bot_1',
+        emojiType: 'THUMBSUP',
+        operatorId: 'cli_test',
+        operatorType: 'app',
+        actionTime: '1700000000'
+      }],
+      hasMore: false
+    });
+    expect(String(fetcher.mock.calls[1]?.[0])).toContain('/open-apis/im/v1/messages/om_target/reactions?reaction_type=THUMBSUP&page_size=20&user_id_type=open_id');
+
+    const sent = await service.sendSticker({ chatId: 'oc_1', fileKey: 'file_v3_stk', idempotencyKey: 'stk-1' });
+    expect(sent).toEqual({ messageId: 'om_stk_send', chatId: 'oc_1' });
+    expect(JSON.parse(String(fetcher.mock.calls[2]?.[1]?.body))).toEqual({
+      receive_id: 'oc_1',
+      msg_type: 'sticker',
+      content: JSON.stringify({ file_key: 'file_v3_stk' }),
+      uuid: 'stk-1'
+    });
+
+    const replied = await service.replySticker({ messageId: 'om_parent', fileKey: 'file_v3_stk', replyInThread: true, idempotencyKey: 'stk-2' });
+    expect(replied).toEqual({ messageId: 'om_stk_reply', chatId: 'oc_1', threadId: 'omt_1' });
+    expect(JSON.parse(String(fetcher.mock.calls[3]?.[1]?.body))).toEqual({
+      msg_type: 'sticker',
+      content: JSON.stringify({ file_key: 'file_v3_stk' }),
+      reply_in_thread: true,
+      uuid: 'stk-2'
+    });
+
+    await expect(service.replySticker({ messageId: 'omt_bad', fileKey: 'file_v3_stk' })).rejects.toMatchObject({
+      code: 'INVALID_MESSAGE_ID',
+      statusCode: 400
+    });
+  });
 });

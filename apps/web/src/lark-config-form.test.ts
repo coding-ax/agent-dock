@@ -3,6 +3,7 @@ import { defaultLarkGroupToolsAllowSend, defaultLarkGroupToolsEnabled } from '@a
 import type { LarkBotConfig } from './api';
 import {
   DEFAULT_LARK_AUTH_FORM,
+  DEFAULT_LARK_EXPRESSIVE,
   DEFAULT_LARK_SUPERAGENT,
   DEFAULT_LARK_TURN_SYNC,
   DEFAULT_NEW_LARK_BOT_FORM,
@@ -16,10 +17,12 @@ import {
   normalizeLarkAckEmojiForm,
   normalizeLarkBotReactionEmojiRulesForm,
   normalizeLarkBotReactionTriggerForm,
+  normalizeLarkExpressiveForm,
   normalizeLarkGroupMainReplyMode,
   normalizeLarkSuperagentForm,
   normalizeLarkTurnSyncForm,
   parseExecArgsLines,
+  parseExpressiveDisabledChatIdsText,
   resolveReasoningEffort,
   validateLarkBotReactionEmojiRules,
   withSavedOption,
@@ -364,5 +367,46 @@ describe('Lark authMode & ClientAssertion form contract', () => {
     expect(conflictEn.firstErrorFieldId).toBe('reaction-emoji-rule-emojis-r2');
     expect(CJK_RE.test(conflictEn.errorsById['r1']?.emojis ?? '')).toBe(false);
     expect(CJK_RE.test(conflictEn.errorsById['r2']?.emojis ?? '')).toBe(false);
+  });
+
+  it('defaults expressive config safely (stickers & light-action protocol off, ack emoji remains OnIt) (#219)', () => {
+    expect(DEFAULT_NEW_LARK_BOT_FORM.ackReactionEmoji).toBe('OnIt');
+    expect(DEFAULT_LARK_EXPRESSIVE).toMatchObject({
+      proactiveReactionsEnabled: true,
+      inlineEmotionsEnabled: true,
+      stickersEnabled: false,
+      lightActionProtocolEnabled: false,
+      archiveObservedStickers: false,
+      disableStickersInFormalChats: true,
+      suppressOnSeriousContext: true,
+      reactionCooldownSeconds: 10,
+      reactionMaxPer10Min: 12,
+      stickerCooldownSeconds: 60,
+      stickerMaxPer10Min: 3,
+      dedupeWindowSeconds: 300,
+      maxStickerSizeMb: 5
+    });
+    expect(DEFAULT_NEW_LARK_BOT_FORM.expressive).toEqual(DEFAULT_LARK_EXPRESSIVE);
+
+    expect(normalizeLarkExpressiveForm({
+      stickersEnabled: true,
+      stickerDir: '  ./stickers  ',
+      allowedReactionEmojis: ['👍', 'thumbsup', 'OnIt'],
+      disabledChatIds: ['oc_a', 'oc_a', '  oc_b  ']
+    })).toMatchObject({
+      stickersEnabled: true,
+      stickerDir: './stickers',
+      allowedReactionEmojis: ['THUMBSUP', 'OnIt'],
+      disabledChatIds: ['oc_a', 'oc_b']
+    });
+
+    expect(parseExpressiveDisabledChatIdsText('oc_1, oc_2\noc_1; oc_3')).toEqual({
+      chatIds: ['oc_1', 'oc_2', 'oc_3'],
+      invalid: []
+    });
+    expect(parseExpressiveDisabledChatIdsText('oc_1, bad_id')).toEqual({
+      chatIds: ['oc_1'],
+      invalid: ['bad_id']
+    });
   });
 });

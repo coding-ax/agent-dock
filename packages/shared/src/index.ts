@@ -6,6 +6,8 @@ export * from './acp-async.js';
 export * from './chat-name.js';
 export * from './session-title.js';
 export * from './lark-reaction-emoji.js';
+export * from './lark-inline-emotion.js';
+export * from './lark-expressive.js';
 export * from './lark-allowlist.js';
 export * from './fractional-index.js';
 export * from './boards.js';

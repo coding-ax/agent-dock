@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import {
   classifyLarkAllowlistEntry,
   DEFAULT_LARK_ACK_REACTION_EMOJI,
+  DEFAULT_LARK_EXPRESSIVE_CONFIG,
   DEFAULT_LARK_SUPERAGENT_CONFIG,
   defaultLarkGroupToolsAllowSend,
   defaultLarkGroupToolsEnabled,
@@ -11,12 +12,16 @@ import {
   isValidLarkOpenId,
   normalizeLarkAllowlistEntryKey,
   normalizeLarkAllowlistNameKey,
+  normalizeLarkExpressiveConfig,
   normalizeLarkReactionEmoji,
   normalizeLarkSuperagentConfig,
   validateHighRiskPattern,
+  validateLarkExpressiveConfigInput,
   type AgentRepository,
   type ConfigRepository,
   type LarkAllowlistTarget,
+  type LarkExpressiveConfig,
+  type LarkExpressiveConfigInput,
   type LarkSuperagentConfig,
   type LarkSuperagentConfigInput,
   type StartupFlagSource,
@@ -69,8 +74,12 @@ import {
 } from './reaction-trigger-config.js';
 
 export {
+  DEFAULT_LARK_EXPRESSIVE_CONFIG,
   DEFAULT_LARK_SUPERAGENT_CONFIG,
+  normalizeLarkExpressiveConfig,
   normalizeLarkSuperagentConfig,
+  type LarkExpressiveConfig,
+  type LarkExpressiveConfigInput,
   type LarkSuperagentConfig,
   type LarkSuperagentConfigInput,
   larkAuthModes,
@@ -314,6 +323,8 @@ export interface StoredLarkConfig {
   turnSync?: LarkTurnSyncConfig;
   /** 飞书机器人级 SuperAgent 编排适配与输出可见性配置（Issue #119）。 */
   superagent?: LarkSuperagentConfig;
+  /** 飞书出站表达能力（主动 reaction、原生行内表情、本地/原生表情包库、轻动作协议护栏，Issue #219）。 */
+  expressive?: LarkExpressiveConfig;
   /** 飞书消息表情回应确认配置（`im.message.reaction.created_v1`）。 */
   reactionConfirmation?: LarkReactionConfirmationConfig;
   /** 飞书机器人级表情触发任务配置（Issue #159，事实来源下沉至机器人维度）。 */
@@ -380,6 +391,7 @@ export interface SaveLarkConfigInput {
   queuedSteerFallbackToInterrupt?: boolean;
   turnSync?: LarkTurnSyncConfigInput;
   superagent?: LarkSuperagentConfigInput;
+  expressive?: LarkExpressiveConfigInput;
   reactionConfirmation?: LarkReactionConfirmationConfigInput;
   reactionTrigger?: LarkBotReactionTriggerConfigInput;
   allowedUsers?: LarkAllowedUser[];
@@ -454,6 +466,8 @@ export interface PublicLarkConfig {
   turnSync: LarkTurnSyncConfig;
   /** 飞书机器人级 SuperAgent 编排适配与输出可见性配置（Issue #119）。 */
   superagent: LarkSuperagentConfig;
+  /** 飞书出站表达能力（主动 reaction、原生行内表情、本地/原生表情包库、轻动作协议护栏，Issue #219）。 */
+  expressive: LarkExpressiveConfig;
   /** 飞书消息表情回应确认配置（`im.message.reaction.created_v1`）。 */
   reactionConfirmation: LarkReactionConfirmationConfig;
   /** 飞书机器人级表情触发任务配置（Issue #159）。 */
@@ -615,6 +629,7 @@ function normalizeStoredConfig(parsed: Partial<StoredLarkConfig>): StoredLarkCon
     queuedSteerFallbackToInterrupt: parsed.queuedSteerMode === 'mid-turn' && parsed.queuedSteerFallbackToInterrupt === true,
     turnSync: normalizeLarkTurnSyncConfig(parsed.turnSync),
     superagent: normalizeLarkSuperagentConfig(parsed.superagent),
+    expressive: normalizeLarkExpressiveConfig(parsed.expressive),
     reactionConfirmation: normalizeLarkReactionConfirmationConfig(parsed.reactionConfirmation),
     ...(parsed.reactionTrigger !== undefined
       ? { reactionTrigger: normalizeLarkBotReactionTriggerConfig(parsed.reactionTrigger) }
@@ -860,6 +875,7 @@ export const publicLarkConfig = (
     queuedSteerFallbackToInterrupt: config.queuedSteerMode === 'mid-turn' && config.queuedSteerFallbackToInterrupt === true,
     turnSync: normalizeLarkTurnSyncConfig(config.turnSync),
     superagent: normalizeLarkSuperagentConfig(config.superagent),
+    expressive: normalizeLarkExpressiveConfig(config.expressive),
     reactionConfirmation: normalizeLarkReactionConfirmationConfig(config.reactionConfirmation),
     reactionTrigger: effectiveReactionTrigger.config,
     reactionTriggerConfigured: config.reactionTrigger !== undefined,
@@ -1082,6 +1098,14 @@ async function saveLarkConfigAttempt(repository: ConfigRepository | undefined, a
     && (input.queuedSteerFallbackToInterrupt ?? current?.queuedSteerFallbackToInterrupt ?? defaultLarkQueuedSteerFallbackToInterrupt);
   const turnSync = normalizeLarkTurnSyncConfig(input.turnSync, normalizeLarkTurnSyncConfig(current?.turnSync));
   const superagent = normalizeLarkSuperagentConfig(input.superagent, normalizeLarkSuperagentConfig(current?.superagent));
+  const expressiveValidation = validateLarkExpressiveConfigInput(
+    input.expressive,
+    normalizeLarkExpressiveConfig(current?.expressive)
+  );
+  if (!expressiveValidation.ok) {
+    throw new LarkServiceError('INVALID_LARK_CONFIG', expressiveValidation.message, 400, { field: expressiveValidation.field });
+  }
+  const expressive = expressiveValidation.config;
   const reactionConfirmation = validateLarkReactionConfirmationConfigInput(
     input.reactionConfirmation,
     normalizeLarkReactionConfirmationConfig(current?.reactionConfirmation)
@@ -1173,6 +1197,7 @@ async function saveLarkConfigAttempt(repository: ConfigRepository | undefined, a
     queuedSteerFallbackToInterrupt,
     turnSync,
     superagent,
+    expressive,
     reactionConfirmation,
     ...(reactionTrigger !== undefined ? { reactionTrigger } : {}),
     ...(current?.reactionTriggerMigratedAt ? { reactionTriggerMigratedAt: current.reactionTriggerMigratedAt } : {}),

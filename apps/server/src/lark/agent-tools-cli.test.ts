@@ -1,5 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
-import { AgentGroupToolCliError, runGroupMembers, runGroupMessages, runGroupSend } from './agent-tools-cli.js';
+import {
+  AgentGroupToolCliError,
+  runGroupMembers,
+  runGroupMessages,
+  runGroupReact,
+  runGroupSend,
+  runGroupSticker,
+  runGroupStickers
+} from './agent-tools-cli.js';
 
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
@@ -71,5 +79,40 @@ describe('Agent group tool CLI client', () => {
     })).rejects.toMatchObject({ error: {
       code: 'GROUP_TOOL_AUTHORIZATION_REQUIRED', instruction: '开通权限并发布版本', requiredScopes: ['im:message:readonly']
     } });
+  });
+
+  it('invokes group react, stickers search, sticker send, and group send --sticker over scoped capability (#219)', async () => {
+    const fetcher = vi.fn(async () => response({ ok: true }));
+    const env = {
+      agentdock_group_tools_url: 'http://127.0.0.1:4310/api/lark/agent-tools',
+      agentdock_group_tools_token: 'scoped-tok'
+    };
+
+    await runGroupReact('om_1', '[赞]', { remove: true, reactionId: 'rx_1' }, { env, fetcher: fetcher as typeof fetch });
+    expect(fetcher).toHaveBeenLastCalledWith('http://127.0.0.1:4310/api/lark/agent-tools/react', expect.objectContaining({ method: 'POST' }));
+    expect(JSON.parse(String(fetcher.mock.lastCall?.[1]?.body))).toEqual({
+      messageId: 'om_1',
+      emoji: '[赞]',
+      action: 'remove',
+      reactionId: 'rx_1'
+    });
+
+    await runGroupStickers({ query: 'celebrate', tag: ['party', 'happy'], source: 'local', limit: '5' }, { env, fetcher: fetcher as typeof fetch });
+    expect(String(fetcher.mock.lastCall?.[0])).toBe('http://127.0.0.1:4310/api/lark/agent-tools/stickers?query=celebrate&tags=party%2Chappy&source=local&limit=5');
+
+    await runGroupSticker('party', { replyTo: 'om_1', inThread: true, final: true }, { env, fetcher: fetcher as typeof fetch });
+    expect(JSON.parse(String(fetcher.mock.lastCall?.[1]?.body))).toEqual({
+      ref: 'party',
+      replyTo: 'om_1',
+      inThread: true,
+      final: true
+    });
+
+    await runGroupSend('搞定啦 [赞]', { sticker: 'party', context: 'casual chat' }, { env, fetcher: fetcher as typeof fetch });
+    expect(JSON.parse(String(fetcher.mock.lastCall?.[1]?.body))).toEqual({
+      content: '搞定啦 [赞]',
+      sticker: 'party',
+      contextText: 'casual chat'
+    });
   });
 });

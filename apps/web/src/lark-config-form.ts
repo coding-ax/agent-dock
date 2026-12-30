@@ -1,5 +1,6 @@
 import {
   DEFAULT_LARK_ACK_REACTION_EMOJI,
+  DEFAULT_LARK_EXPRESSIVE_CONFIG,
   DEFAULT_LARK_SUPERAGENT_CONFIG,
   MAX_LARK_REACTION_EMOJI_RULES,
   MAX_LARK_REACTION_EMOJI_RULE_COMMAND_LENGTH,
@@ -12,6 +13,7 @@ import {
   detectExclusiveReactionEmojiConflicts,
   findLarkReactionEmoji,
   formatModelDisplayId,
+  normalizeLarkExpressiveConfig,
   normalizeLarkReactionEmoji,
   normalizeLarkSuperagentConfig,
   resolveLarkReactionTriggerEmojis,
@@ -27,6 +29,8 @@ import type {
   LarkBotReactionTriggerConfig,
   LarkBotReactionTriggerConfigInput,
   LarkClientAssertionConfigInput,
+  LarkExpressiveConfig,
+  LarkExpressiveConfigInput,
   LarkGroupMainReplyMode,
   LarkGroupSessionScope,
   LarkGroupToolsMigrationNotice,
@@ -56,6 +60,39 @@ export function normalizeLarkSuperagentForm(
   fallback: LarkSuperagentConfig = DEFAULT_LARK_SUPERAGENT
 ): LarkSuperagentConfig {
   return normalizeLarkSuperagentConfig(input, fallback);
+}
+
+export const DEFAULT_LARK_EXPRESSIVE: LarkExpressiveConfig = {
+  ...DEFAULT_LARK_EXPRESSIVE_CONFIG,
+  allowedReactionEmojis: [...DEFAULT_LARK_EXPRESSIVE_CONFIG.allowedReactionEmojis],
+  disabledChatIds: [...DEFAULT_LARK_EXPRESSIVE_CONFIG.disabledChatIds]
+};
+
+export function normalizeLarkExpressiveForm(
+  input?: LarkExpressiveConfigInput | null,
+  fallback: LarkExpressiveConfig = DEFAULT_LARK_EXPRESSIVE
+): LarkExpressiveConfig {
+  return normalizeLarkExpressiveConfig(input, fallback);
+}
+
+export function parseExpressiveDisabledChatIdsText(text: string): { chatIds: string[]; invalid: string[] } {
+  const parts = text
+    .split(/[\s,，、;\n]+/)
+    .map(item => item.trim())
+    .filter(Boolean);
+  const seen = new Set<string>();
+  const chatIds: string[] = [];
+  const invalid: string[] = [];
+  for (const part of parts) {
+    if (!/^oc_[A-Za-z0-9_-]+$/.test(part)) {
+      invalid.push(part);
+      continue;
+    }
+    if (seen.has(part)) continue;
+    seen.add(part);
+    chatIds.push(part);
+  }
+  return { chatIds, invalid };
 }
 
 export const DEFAULT_LARK_TURN_SYNC: LarkTurnSyncConfig = {
@@ -472,7 +509,8 @@ export const DEFAULT_NEW_LARK_BOT_FORM = {
   pushIntervalMs: 1_000,
   gateEnabled: false,
   turnSync: DEFAULT_LARK_TURN_SYNC,
-  superagent: DEFAULT_LARK_SUPERAGENT
+  superagent: DEFAULT_LARK_SUPERAGENT,
+  expressive: DEFAULT_LARK_EXPRESSIVE
 } as const;
 
 export function formatLarkGroupToolsMigrationNotice(
