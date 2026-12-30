@@ -81,6 +81,7 @@ import { createClientMessageId } from './client-message-id';
 import { mergePendingOptimisticMessages, shouldHoldTasksForEvents, shouldShowTimelineSkeleton, timelineTasksForRender } from './new-session-handoff';
 import { useToast } from './Toast';
 import { CompanionHeader, CompanionWelcome, useCompanionName, useIsAncestorMainSession, useMainSessionId } from './companion/CompanionHeader';
+import { ElderHandoverBanner } from './companion/ElderHandoverBanner';
 import { ElderHandoverPromptModal } from './companion/ElderHandoverPromptModal';
 import { useSessionAdoptState } from './companion/adopt-model';
 import { getNoteToneLabel, noteTone } from './companion/companion-model';
@@ -508,7 +509,9 @@ function MainSessionMoreMenu({
   const attention = info.counts.needsUser + info.counts.planned + info.pendingDrafts;
   const retireLabel = retire.progress
     ? (info.lifecycle?.handoff?.state === 'proposed' ? L("查看交接提议", "View Handover Proposal") : L("查看交接进度", "View Handover Progress"))
-    : L("提前退休并交接", "Retire & Hand Over Early");
+    : info.stage === 'elder'
+      ? L("退休并交接", "Retire & Hand Over")
+      : L("提前退休并交接", "Retire & Hand Over Early");
 
   const mainGroup: SessionMenuGroup = {
     items: [
@@ -5750,6 +5753,7 @@ export const SessionPane = memo(function SessionPane({ session, agent, pane, act
             : <SessionMenu groups={menuGroups.filter(group => group.items.length)} indicator={baseMenuIndicator} tooltip={baseMenuTooltip}/>}
         </div>
       </header>}
+      {isMain && !secondary && <ElderHandoverBanner />}
       {actionError && <div className="flex items-center border-b border-red-200 bg-red-50 px-4 py-2 text-xs text-red-700"><span className="min-w-0 truncate">{actionError}</span><button className="ml-2 shrink-0" onClick={() => setActionError(undefined)} aria-label={L("关闭错误提示", "Dismiss error")}><X size={13}/></button></div>}
       {showSshReconnectBanner && (
         <div

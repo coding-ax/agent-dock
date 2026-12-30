@@ -35,6 +35,8 @@ const files = [
   'UsageSourceBadge.tsx',
   'companion/CompanionHeader.tsx',
   'companion/CompanionCard.tsx',
+  'companion/LifecycleBadges.tsx',
+  'companion/ElderHandoverBanner.tsx',
   'companion/CompanionPetPicker.tsx',
   'companion/StickyDrawer.tsx',
   'companion/StickyNote.tsx',

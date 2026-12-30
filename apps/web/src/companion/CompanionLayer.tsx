@@ -91,10 +91,18 @@ function useLifecycleReactions() {
         void qc.invalidateQueries({ queryKey: ['assistant-notes-archive'] });
       }
       if (store.ceremony && event.kind !== 'aged' && event.kind !== 'maintenance_started' && event.kind !== 'maintenance_finished') continue;
+      if (
+        event.kind === 'aged'
+        && event.to === 'elder'
+        && (events.some(item => item.kind === 'handoff_proposed') || lifecycle.handoff?.state === 'proposed' || lifecycle.elderNag?.snoozed)
+      ) {
+        continue;
+      }
       const bubble = lifecycleBubble(event, info.name, lifecycle.cat?.lifeStage);
       const action = event.kind === 'handoff_proposed' ? { kind: 'handoff' as const, handoffId: event.handoffId }
-        : event.kind === 'handoff_done' || event.kind === 'handoff_rolled_back' || event.kind === 'maintenance_finished' ? { kind: 'main' as const }
-          : undefined;
+        : event.kind === 'aged' && event.to === 'elder' ? { kind: 'handoff' as const }
+          : event.kind === 'handoff_done' || event.kind === 'handoff_rolled_back' || event.kind === 'maintenance_finished' ? { kind: 'main' as const }
+            : undefined;
       store.say(bubble.text, bubble.tone, action);
       if (event.kind === 'aged' || event.kind === 'handoff_done') {
         const rect = anchorRect(KITTEN_ANCHORS);

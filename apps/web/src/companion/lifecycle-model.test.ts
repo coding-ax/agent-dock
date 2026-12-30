@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AssistantLifecycleLight, HandoffState, HandoffSummary, HandoffTransfer } from '../api';
 import {
-  agePercent, archiveSourceLabel, ceremonyPhase, ceremonySteps, diffLifecycle, earlyHandoffEntry, formatMetricValue, formatReason, formatThresholdInput, handoffFlagVisible,
+  agePercent, archiveSourceLabel, ceremonyPhase, ceremonySteps, diffLifecycle, earlyHandoffEntry, elderBannerState, formatMetricValue, formatReason, formatThresholdInput, handoffFlagVisible,
   handoffInvite, isCeremonyFinal, isCeremonyRunning, isLineageSource, isSystemRoundOrigin, LIFE_STAGES, lifecycleBubble, nextStage,
   openRetireCeremony, parseThresholdInput, proposeEarlyHandoff, retireEntry, stageBadge, stageChipPresentation, STAGE_FLOORS, stageCatLabel, systemRoundCopy, transferKindLabel, transferSummary
 } from './lifecycle-model';
@@ -60,8 +60,13 @@ describe('cat aging copy', () => {
     const peakOnly = stageChipPresentation(elderNoProposal, '主会话');
     expect(peakOnly.pendingProposal).toBe(false);
     expect(peakOnly.peakElderWithoutProposal).toBe(true);
+    expect(peakOnly.actionable).toBe(true);
+    expect(peakOnly.ceremonyHandoffId).toBeUndefined();
+    expect(peakOnly.actionHint).toBe('交接');
+    expect(peakOnly.ariaLabel).toContain('老年');
     expect(peakOnly.tooltip).toContain('历史峰值');
     expect(peakOnly.tooltip).toContain('暂无待处理交接提议');
+    expect(peakOnly.tooltip).toContain('点击打开交接仪式');
     expect(peakOnly.tooltip).toContain('450.0m');
     expect(peakOnly.tooltip).toContain('含系统 980');
 
@@ -78,8 +83,80 @@ describe('cat aging copy', () => {
     const pending = stageChipPresentation(elderWithProposal, '主会话');
     expect(pending.pendingProposal).toBe(true);
     expect(pending.peakElderWithoutProposal).toBe(false);
+    expect(pending.actionable).toBe(true);
+    expect(pending.ceremonyHandoffId).toBe('ahand_pending');
+    expect(pending.actionHint).toBeUndefined();
     expect(pending.tooltip).toContain('待确认交接提议');
     expect(pending.tooltip).toContain('4507.0m');
+
+    const userProposal = light({
+      cat: elderNoProposal.cat,
+      handoff: summary({ id: 'ahand_manual', state: 'proposed', trigger: 'user' })
+    });
+    expect(stageChipPresentation(userProposal, '主会话')).toMatchObject({
+      pendingProposal: true,
+      actionable: true,
+      ceremonyHandoffId: 'ahand_manual',
+      actionHint: '去交接'
+    });
+
+    const running = light({
+      cat: elderNoProposal.cat,
+      handoff: summary({ id: 'ahand_run', state: 'packing', trigger: 'user' })
+    });
+    expect(stageChipPresentation(running, '主会话')).toMatchObject({
+      runningHandoff: true,
+      actionable: true,
+      ceremonyHandoffId: 'ahand_run',
+      actionHint: '交接中'
+    });
+
+    const healthyAdult = stageChipPresentation(light(), '主会话');
+    expect(healthyAdult.actionable).toBe(false);
+    expect(healthyAdult.actionHint).toBeUndefined();
+  });
+
+  it('derives unified elder handover banner state with snooze and running-ceremony precedence', () => {
+    expect(elderBannerState(light()).visible).toBe(false);
+
+    const elderCat = { id: 'acat_elder', familyId: 'afam_1', generation: 2, name: '团子', lifeStage: 'elder' as const, peakAgeScore: 0.91, rounds: 180, adoptedAt: '2026-11-01T08:00:00.000Z' };
+    const elderNoProposal = light({ cat: elderCat });
+    expect(elderBannerState(elderNoProposal)).toMatchObject({
+      visible: true,
+      mode: 'elder',
+      catId: 'acat_elder',
+      canSnooze: true,
+      snoozeTurns: 10
+    });
+
+    const snoozed = light({
+      cat: elderCat,
+      elderNag: { active: true, shouldPrompt: false, snoozed: true, remainingSnoozeTurns: 7, windowTurns: 10, ownerTurns: 15, executingHandoff: false, reasons: [] }
+    });
+    expect(elderBannerState(snoozed).visible).toBe(false);
+
+    const proposed = light({
+      cat: elderCat,
+      handoff: summary({ id: 'ahand_prop', state: 'proposed', trigger: 'threshold' })
+    });
+    expect(elderBannerState(proposed)).toMatchObject({
+      visible: true,
+      mode: 'proposed',
+      handoffId: 'ahand_prop',
+      canSnooze: true
+    });
+
+    const running = light({
+      cat: elderCat,
+      handoff: summary({ id: 'ahand_exec', state: 'transferring', trigger: 'threshold' }),
+      elderNag: { active: true, shouldPrompt: false, snoozed: true, remainingSnoozeTurns: 7, windowTurns: 10, ownerTurns: 15, executingHandoff: true, reasons: [] }
+    });
+    expect(elderBannerState(running)).toMatchObject({
+      visible: true,
+      mode: 'running',
+      handoffId: 'ahand_exec',
+      canSnooze: false
+    });
   });
 
   it('gets more direct about handing off as the cat ages', () => {
@@ -189,6 +266,10 @@ describe('lifecycle reactions', () => {
     expect(lifecycleBubble({ kind: 'handoff_done', handoffId: 'h', outcome: 'partial' }, '豆豆').tone).toBe('alert');
     expect(lifecycleBubble({ kind: 'handoff_rolled_back', handoffId: 'h' }, '团子').text).toContain('旧主会话完好');
     expect(lifecycleBubble({ kind: 'aged', from: 'kitten', to: 'adult' }, '团子').text).toBe('团子长大了：现在是成年猫');
+    expect(lifecycleBubble({ kind: 'aged', from: 'senior', to: 'elder' }, '团子')).toEqual({
+      text: '团子已进入老年，点这里随时交接给下一代',
+      tone: 'alert'
+    });
   });
 });
 
