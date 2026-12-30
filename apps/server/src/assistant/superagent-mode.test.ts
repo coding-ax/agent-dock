@@ -402,6 +402,189 @@ describe('Session-level SuperAgent Orchestration', () => {
     }
   });
 
+  it('captures current avatar replyContext on appendTask and startPlannedTask without cross-group leaks (Must-Fix #1)', async () => {
+    const { repos, service, runtime } = createHarness();
+    await service.initialize();
+    await repos.sessions.save(makeSession('ses_main', { source: 'assistant-main' }));
+    await service.setMainSession('ses_main');
+    const app = Fastify();
+    registerAssistantRoutes(app, service);
+    const sourceFor = (chatId: string): LarkAvatarReplyContext => ({
+      channel: 'lark-avatar',
+      source: {
+        chatId, chatType: 'group', accountRef: 'account_fixture', messageId: `om_${chatId}`,
+        threadKey: `lark:${chatId}`, forwardMode: 'final_only', replyTarget: { rootId: `om_${chatId}`, quote: true }
+      }
+    });
+    const contextA = sourceFor('oc_group_a');
+    const contextB = sourceFor('oc_group_b');
+    try {
+      // 1) 群 A 创建事项 -> 群 B 续做（append）：replyContext 必须切换为群 B，督办绝不串发回群 A
+      runtime.getActiveAvatarDelivery.mockReturnValue({ kind: 'request', context: contextA });
+      const createdRes = await app.inject({
+        method: 'POST', url: '/api/assistant/tasks',
+        payload: { title: '群 A 原事项', doneWhen: ['验证通过'], from: 'ses_main' }
+      });
+      expect(createdRes.statusCode).toBe(200);
+      const taskA = createdRes.json<{ task: { id: string; sessionId: string } }>().task;
+      expect(service.getTask(taskA.id)?.replyContext).toEqual(contextA);
+
+      // Web 按钮（无 from）或 watch（fromWatch: true）在群 B 活跃时续做，不劫持并发群 B 来源
+      runtime.getActiveAvatarDelivery.mockReturnValue({ kind: 'request', context: contextB });
+      const webAppend = await app.inject({
+        method: 'POST', url: `/api/assistant/tasks/${taskA.id}/append`,
+        payload: { text: 'Web 人工补充' }
+      });
+      expect(webAppend.statusCode).toBe(200);
+      expect(service.getTask(taskA.id)?.replyContext).toEqual(contextA);
+
+      const watchAppend = await app.inject({
+        method: 'POST', url: `/api/assistant/tasks/${taskA.id}/append`,
+        payload: { text: 'Watch 触发补充', from: 'ses_main', fromWatch: true }
+      });
+      expect(watchAppend.statusCode).toBe(200);
+      expect(service.getTask(taskA.id)?.replyContext).toEqual(contextA);
+
+      // 群 B 替身轮次正式续做：replyContext 立即更新为群 B
+      const groupBAppend = await app.inject({
+        method: 'POST', url: `/api/assistant/tasks/${taskA.id}/append`,
+        payload: { text: '群 B 续做要求', from: 'ses_main' }
+      });
+      expect(groupBAppend.statusCode).toBe(200);
+      expect(service.getTask(taskA.id)?.replyContext).toEqual(contextB);
+
+      runtime.getActiveAvatarDelivery.mockReturnValue(undefined);
+      runtime.dispatch.mockClear();
+      await app.inject({
+        method: 'POST', url: '/api/assistant/report',
+        payload: { from: taskA.sessionId, kind: 'done', text: '群 B 续做结果' }
+      });
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(1);
+      expect(runtime.dispatch.mock.calls[0]?.[7]?.avatarDelivery).toEqual({ kind: 'review', context: contextB });
+
+      // 2) Web 建计划卡（replyContext 为空）-> 群 A 替身开工：必须补齐群 A 来源，不能丢来源误发绑定群
+      runtime.getActiveAvatarDelivery.mockReturnValue(undefined);
+      const webPlanRes = await app.inject({
+        method: 'POST', url: '/api/assistant/tasks',
+        payload: { title: 'Web 计划卡', doneWhen: ['完成'], plan: true }
+      });
+      expect(webPlanRes.statusCode).toBe(200);
+      const webPlan = webPlanRes.json<{ task: { id: string } }>().task;
+      expect(service.getTask(webPlan.id)?.replyContext).toBeUndefined();
+
+      runtime.getActiveAvatarDelivery.mockReturnValue({ kind: 'request', context: contextA });
+      const startFromGroupA = await app.inject({
+        method: 'POST', url: `/api/assistant/tasks/${webPlan.id}/start`,
+        payload: { from: 'ses_main' }
+      });
+      expect(startFromGroupA.statusCode).toBe(200);
+      expect(service.getTask(webPlan.id)?.replyContext).toEqual(contextA);
+
+      // 3) 群 A 建计划卡 -> 群 B 开工切换为群 B；群 A 建计划卡 -> Web 按钮开工保留群 A 来源
+      runtime.getActiveAvatarDelivery.mockReturnValue({ kind: 'request', context: contextA });
+      const planARes = await app.inject({
+        method: 'POST', url: '/api/assistant/tasks',
+        payload: { title: '群 A 计划卡 1', doneWhen: ['完成'], plan: true, from: 'ses_main' }
+      });
+      const planA2Res = await app.inject({
+        method: 'POST', url: '/api/assistant/tasks',
+        payload: { title: '群 A 计划卡 2', doneWhen: ['完成'], plan: true, from: 'ses_main' }
+      });
+      const planA1 = planARes.json<{ task: { id: string } }>().task;
+      const planA2 = planA2Res.json<{ task: { id: string } }>().task;
+
+      runtime.getActiveAvatarDelivery.mockReturnValue({ kind: 'request', context: contextB });
+      await app.inject({
+        method: 'POST', url: `/api/assistant/tasks/${planA1.id}/start`,
+        payload: { from: 'ses_main' }
+      });
+      expect(service.getTask(planA1.id)?.replyContext).toEqual(contextB);
+
+      // Web 无 from 点击开工时，即使群 B 恰好在运行，也保留计划卡原属的群 A 来源
+      await app.inject({
+        method: 'POST', url: `/api/assistant/tasks/${planA2.id}/start`,
+        payload: {}
+      });
+      expect(service.getTask(planA2.id)?.replyContext).toEqual(contextA);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it('routes failed, needs_you, and interrupted avatar signals to review delivery, keeps local retry forwardMode intact, and blocks notify in request turns (Must-Fix #3 & Should-Fix)', async () => {
+    const { repos, service, runtime, notify } = createHarness();
+    await service.initialize();
+    await repos.sessions.save(makeSession('ses_main', { source: 'assistant-main' }));
+    await service.setMainSession('ses_main');
+    const app = Fastify();
+    registerAssistantRoutes(app, service);
+    const contextA: LarkAvatarReplyContext = {
+      channel: 'lark-avatar',
+      source: {
+        chatId: 'oc_group_a', chatType: 'group', accountRef: 'account_fixture', messageId: 'om_group_a',
+        threadKey: 'lark:oc_group_a', forwardMode: 'final_only', replyTarget: { rootId: 'om_group_a', quote: true }
+      }
+    };
+    try {
+      // 请求轮本身也禁止调用 notify 越权外发
+      runtime.getActiveAvatarDelivery.mockReturnValue({ kind: 'request', context: contextA });
+      const blockedInRequest = await app.inject({
+        method: 'POST', url: '/api/assistant/notify',
+        payload: { from: 'ses_main', text: '请求轮越权通知', urgent: true }
+      });
+      expect(blockedInRequest.statusCode).toBe(403);
+      expect(notify).not.toHaveBeenCalled();
+
+      // 建三个来自群 A 的任务，分别触发 failed / needs_you(blocked) / interrupted
+      const createTask = async (title: string) => {
+        const res = await app.inject({
+          method: 'POST', url: '/api/assistant/tasks',
+          payload: { title, doneWhen: ['完成'], from: 'ses_main' }
+        });
+        expect(res.statusCode).toBe(200);
+        return res.json<{ task: { id: string; sessionId: string } }>().task;
+      };
+      const tFailed = await createTask('失败任务');
+      const tBlocked = await createTask('阻塞任务');
+      const tInterrupted = await createTask('被动中断任务');
+      const tUserStopped = await createTask('用户手动停止任务');
+
+      runtime.getActiveAvatarDelivery.mockReturnValue(undefined);
+      runtime.dispatch.mockClear();
+
+      await service.handleStatus({ sessionId: tFailed.sessionId, state: 'failed', error: '构建失败' });
+      await app.inject({
+        method: 'POST', url: '/api/assistant/report',
+        payload: { from: tBlocked.sessionId, kind: 'blocked', text: '需要确认发布策略' }
+      });
+      await service.handleStatus({ sessionId: tInterrupted.sessionId, state: 'interrupted', interruptIntent: 'agent_cancelled' });
+      await service.handleStatus({ sessionId: tUserStopped.sessionId, state: 'interrupted', interruptIntent: 'user' });
+      await service.flushNow();
+
+      const reviewBatch = runtime.dispatch.mock.calls.find(call => call[7]?.avatarDelivery?.kind === 'review');
+      const localBatch = runtime.dispatch.mock.calls.find(call => call[7]?.avatarDelivery?.kind === 'local');
+      expect(reviewBatch).toBeDefined();
+      expect(reviewBatch?.[3]).toContain('失败任务');
+      expect(reviewBatch?.[3]).toContain('阻塞任务');
+      expect(reviewBatch?.[3]).toContain('被动中断任务');
+      expect(reviewBatch?.[3]).toContain('由系统按原会话的配置自动回传飞书');
+      expect(reviewBatch?.[3]).toContain('不要输出 <agentdock-ask-user-question>');
+
+      // user_stopped 保留 local 语义，提示词明确告知不会自动回传飞书（与真实行为一致）
+      expect(localBatch).toBeDefined();
+      expect(localBatch?.[3]).toContain('用户手动停止任务');
+      expect(localBatch?.[3]).toContain('系统不会自动回传到飞书');
+
+      // 在 local 督办轮中重新派发重试任务时，绝不能把新任务的 forwardMode 永久改写为 'none'
+      runtime.getActiveAvatarDelivery.mockReturnValue({ kind: 'local', context: contextA });
+      const retryTask = await createTask('重试任务');
+      expect(service.getTask(retryTask.id)?.replyContext).toEqual(contextA);
+    } finally {
+      await app.close();
+    }
+  });
+
   it('runs the dynamic prompt state machine for ordinary sessions (off -> on -> off, and once auto-consumption)', async () => {
     const { repos, service, runtime } = createHarness();
     await service.initialize();

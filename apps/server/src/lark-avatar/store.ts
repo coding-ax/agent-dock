@@ -30,6 +30,9 @@ import {
   targetScopeFromUnknown
 } from './reaction-trigger.js';
 
+/** 督办自动回传记录的 idempotencyKey 前缀（只读追踪，不计入待发送草稿）。 */
+export const SUPERVISION_DRAFT_IDEMPOTENCY_PREFIX = 'avatar-supervision:';
+
 /**
  * 最近消息面板默认保留条数。
  * 可通过配置 `inboxMaxItems` 自定义（0 表示不限制）；未设置时兼容老默认值 60。
@@ -1088,7 +1091,7 @@ export class LarkAvatarStore {
     return {
       inbox: count('SELECT count(*) AS count FROM avatar_inbox'),
       action: count("SELECT count(*) AS count FROM avatar_inbox WHERE state = 'new' AND tier = 'action'"),
-      pendingDrafts: count("SELECT count(*) AS count FROM avatar_drafts WHERE state = 'pending'")
+      pendingDrafts: count(`SELECT count(*) AS count FROM avatar_drafts WHERE state = 'pending' AND idempotency_key NOT GLOB '${SUPERVISION_DRAFT_IDEMPOTENCY_PREFIX}*'`)
     };
   }
 }

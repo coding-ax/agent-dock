@@ -35,16 +35,17 @@ export function parseLarkAvatarReplyContext(value: unknown): LarkAvatarReplyCont
   if (!source) return missing;
   const { accountRef, chatId, chatType, messageId, threadKey, wakeCommandId, forwardMode } = source;
   const target = record(source.replyTarget);
-  if (!nonempty(accountRef) || !nonempty(chatId) || !nonempty(chatType) || !nonempty(messageId)
+  if (!nonempty(accountRef) || !nonempty(chatId) || (chatType !== undefined && typeof chatType !== 'string') || !nonempty(messageId)
     || !nonempty(threadKey) || (wakeCommandId !== undefined && !nonempty(wakeCommandId))
     || (forwardMode !== 'all' && forwardMode !== 'final_only' && forwardMode !== 'none') || !target) return missing;
+  const normalizedChatType = typeof chatType === 'string' && chatType.trim() ? chatType.trim() : 'unknown';
   const { rootId, quote, threadChat } = target;
   if ((rootId !== undefined && !nonempty(rootId)) || (quote !== undefined && typeof quote !== 'boolean')
     || (threadChat !== undefined && typeof threadChat !== 'boolean') || ((quote || threadChat) && !rootId)) return missing;
   return {
     channel: 'lark-avatar',
     source: {
-      accountRef, chatId, chatType, messageId, threadKey, forwardMode,
+      accountRef, chatId, chatType: normalizedChatType, messageId, threadKey, forwardMode,
       ...(wakeCommandId !== undefined ? { wakeCommandId } : {}),
       replyTarget: { ...(rootId ? { rootId } : {}), ...(quote ? { quote } : {}), ...(threadChat ? { threadChat } : {}) }
     }

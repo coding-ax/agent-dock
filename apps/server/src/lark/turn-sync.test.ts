@@ -348,6 +348,12 @@ describe('LarkTurnSyncService', () => {
       action: 'avatar_delivery_failed', reason: 'avatar_source_unavailable'
     });
     expect(deliverAvatarSupervision).toHaveBeenLastCalledWith({ taskId: 'task_missing', sessionId: 'ses_main', delivery: undefined, text: '', completed: true });
+    // Abnormal driver exit on an avatar supervision turn carries avatarOwned=true and must never fall back to a bot failure card.
+    deliverAvatarSupervision.mockImplementationOnce(async () => ({ state: 'failed', reason: 'avatar_turn_incomplete' }));
+    expect(await service.handleTurnEvent({ ...fields, taskId: 'task_crashed', id: 'evt_crashed', kind: 'failed', avatarOwned: true, error: 'Agent exited with code 1' })).toEqual({
+      action: 'avatar_delivery_failed', reason: 'avatar_turn_incomplete'
+    });
+    expect(deliverAvatarSupervision).toHaveBeenLastCalledWith({ taskId: 'task_crashed', sessionId: 'ses_main', delivery: undefined, text: '', completed: false });
     expect(cardService.send).not.toHaveBeenCalled();
     expect(cardService.update).not.toHaveBeenCalled();
     expect(cardService.sendText).not.toHaveBeenCalled();

@@ -6,11 +6,11 @@ import { openDatabase } from '@agent-dock/agent-dock-storage';
 import protobuf from 'protobufjs';
 import type { AgentEvent, LarkAvatarTurnDelivery } from '@agent-dock/agent-dock-shared';
 import type { LarkAvatarSupervisionDeliveryInput } from './types.js';
-import { LarkAvatarService, type LarkAvatarMainSession, type LarkAvatarRuntime } from './service.js';
+import { LarkAvatarService, stripAvatarInteractiveXml, type LarkAvatarMainSession, type LarkAvatarRuntime } from './service.js';
 import type { LarkAvatarCardBridge } from './card.js';
 import { LarkAvatarStore, MAX_INBOX_ITEMS } from './store.js';
 import { LarkProtocolError, type LarkProtocolClientHandlers, type LarkProtocolClientLike } from './protocol/client.js';
-import { encodePutMessageRequest, type LarkIncomingMessage } from './protocol/proto.js';
+import { encodePutMessageRequest, LARK_MESSAGE_STATUS_DELETED, type LarkIncomingMessage } from './protocol/proto.js';
 
 const stores: LarkAvatarStore[] = [];
 const services: LarkAvatarService[] = [];
@@ -385,6 +385,349 @@ describe('Lark avatar supervision delivery', () => {
     };
     await expect(service.deliverSupervisionReply(input)).resolves.toEqual({ state: 'failed', reason: 'avatar_identity_unavailable' });
     expect(fake.sent).toHaveLength(before);
+  });
+
+  it('allows same-account re-login during supervision lookup and delivers via the refreshed client (Must-Fix #2)', async () => {
+    const first = fakeClient();
+    const second = fakeClient();
+    let activeClient = first;
+    const service = createService({
+      clientFactory: () => activeClient.client,
+      fetcher: authFetcher(() => 42)
+    });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    const original = message({
+      messageId: 'om_same_account', fromId: '42', chatId: 'oc_group', chatType: 2,
+      content: '/ai review'
+    });
+    const rt = fakeRuntime();
+    const serviceWithRt = createService({
+      clientFactory: () => activeClient.client,
+      runtime: rt.runtime,
+      fetcher: authFetcher(() => 42)
+    });
+    await serviceWithRt.connectWithCookie('session=session-1; passport_web_did=device-1');
+    await serviceWithRt.ingestTestMessage(original);
+    const req = rt.dispatched[0]!.avatarDelivery;
+    if (req?.kind !== 'request' || !req.context.source) throw new Error('Missing avatar request source');
+    first.client.messagesByIds = async () => {
+      activeClient = second;
+      await serviceWithRt.connectWithCookie('session=session-refreshed; passport_web_did=device-1');
+      return [original];
+    };
+    const res = await serviceWithRt.deliverSupervisionReply({
+      taskId: 'task_relogin_same',
+      sessionId: rt.dispatched[0]!.sessionId,
+      delivery: { kind: 'review', context: req.context },
+      text: 'Same account refreshed ok.',
+      completed: true
+    });
+    expect(res).toEqual({ state: 'sent' });
+    expect(second.sent).toHaveLength(1);
+    expect(second.sent[0]?.text).toBe('Same account refreshed ok.');
+    expect(service.status().account?.userId).toBe('42');
+  });
+
+  it('verifies fixed accountRef before normal, streaming, and failure sends on concurrent adoptCredentials (Must-Fix #2)', async () => {
+    // 1) 同账号重登（userId=42 换新 cookie/client）放行并通过新 client 发送最终回复
+    const clientA1 = fakeClient();
+    const clientA2 = fakeClient();
+    let userId = 42;
+    let activeClient = clientA1;
+    const listeners = new Map<string, Set<(event: AgentEvent) => void>>();
+    let seq = 0;
+    const emit = (sessionId: string, type: AgentEvent['type'], data: unknown) => {
+      seq += 1;
+      const evt: AgentEvent = { id: `e_${seq}`, sessionId, sequence: seq, type, timestamp: new Date().toISOString(), data };
+      for (const fn of listeners.get(sessionId) ?? []) fn(evt);
+    };
+    const tasks: Array<{ sessionId: string; taskId: string }> = [];
+    let rejectNextDispatch = false;
+    const ctrlRuntime: LarkAvatarRuntime = {
+      async getSession(id) { return { id }; },
+      async start() { return { id: `ses_acct_${tasks.length + 1}` }; },
+      async dispatch(sessionId) {
+        if (rejectNextDispatch) {
+          rejectNextDispatch = false;
+          throw new Error('simulated runtime crash');
+        }
+        const taskId = `task_acct_${++seq}`;
+        tasks.push({ sessionId, taskId });
+        queueMicrotask(() => emit(sessionId, 'task', { task: { id: taskId, status: 'running' } }));
+        return { id: taskId, status: 'queued' };
+      },
+      subscribe(id, fn) {
+        const set = listeners.get(id) ?? new Set();
+        set.add(fn);
+        listeners.set(id, set);
+        return () => set.delete(fn);
+      },
+      async getTasks() { return []; }
+    };
+
+    const service = createService({
+      clientFactory: () => activeClient.client,
+      runtime: ctrlRuntime,
+      fetcher: authFetcher(() => userId)
+    });
+    await service.connectWithCookie('session=s-a1; passport_web_did=d1');
+    await service.saveConfig({ replyForwardMode: 'final_only' });
+
+    const turnSameAccount = service.ingestTestMessage(message({
+      messageId: 'om_same_turn', fromId: '42', chatId: 'oc_group', chatType: 2, content: '/ai same account relogin'
+    }));
+    await vi.waitFor(() => expect(tasks).toHaveLength(1));
+    // 同账号刷新登录 -> 切到 clientA2
+    activeClient = clientA2;
+    await service.connectWithCookie('session=s-a2; passport_web_did=d1');
+    emit(tasks[0]!.sessionId, 'task', { task: { id: tasks[0]!.taskId, status: 'completed', finalText: '同账号重登正常发出' } });
+    await turnSameAccount;
+    expect(clientA1.sent).toHaveLength(0);
+    expect(clientA2.sent).toHaveLength(1);
+    expect(clientA2.sent[0]?.text).toBe('同账号重登正常发出');
+
+    // 2) 跨账号切换（userId 42 -> 43）在 final_only 轮次中途发生：立即中止，绝不用新账号发旧账号回答，也不留待补发失败草稿
+    const clientB1 = fakeClient();
+    const turnCrossFinal = service.ingestTestMessage(message({
+      messageId: 'om_cross_final', fromId: '42', chatId: 'oc_group', chatType: 2, content: '/ai secret from 42'
+    }));
+    await vi.waitFor(() => expect(tasks).toHaveLength(2));
+    userId = 43;
+    activeClient = clientB1;
+    await service.connectWithCookie('session=s-b1; passport_web_did=d2');
+    emit(tasks[1]!.sessionId, 'task', { task: { id: tasks[1]!.taskId, status: 'completed', finalText: '绝不能由 43 发出的私密回复' } });
+    await turnCrossFinal;
+    expect(clientB1.sent).toHaveLength(0);
+    expect(service.drafts('failed')).toHaveLength(0);
+
+    // 3) 流式模式（replyForwardMode='all'）中途换号（43 -> 44）：首段由 43 发出，换号后次段与无正文兜底立即中止，44 零发送
+    const clientC1 = fakeClient();
+    await service.saveConfig({ replyForwardMode: 'all' });
+    const turnCrossStream = service.ingestTestMessage(message({
+      messageId: 'om_cross_stream', fromId: '43', chatId: 'oc_group', chatType: 2, content: '/ai stream from 43'
+    }));
+    await vi.waitFor(() => expect(tasks).toHaveLength(3));
+    emit(tasks[2]!.sessionId, 'text', { text: '第一段由43发出' });
+    emit(tasks[2]!.sessionId, 'tool_call', { id: 'tc_1', name: 'read', status: 'running' });
+    await vi.waitFor(() => expect(clientB1.sent).toHaveLength(1));
+    userId = 44;
+    activeClient = clientC1;
+    await service.connectWithCookie('session=s-c1; passport_web_did=d3');
+    emit(tasks[2]!.sessionId, 'text', { text: '第二段绝不能由44发出' });
+    emit(tasks[2]!.sessionId, 'task', { task: { id: tasks[2]!.taskId, status: 'completed', finalText: '完成' } });
+    await turnCrossStream;
+    expect(clientC1.sent).toHaveLength(0);
+
+    // 4) 失败提示路径：轮次启动前/期间跨账号切换（44 -> 45）且 dispatch 抛错，新账号绝不代发「Agent 执行失败」提示
+    const clientD1 = fakeClient();
+    rejectNextDispatch = true;
+    let switchDuringLookup = true;
+    const origLookup = clientC1.client.lookup!.bind(clientC1.client);
+    clientC1.client.lookup = async (chats, people) => {
+      const res = await origLookup(chats, people);
+      if (switchDuringLookup) {
+        switchDuringLookup = false;
+        userId = 45;
+        activeClient = clientD1;
+        await service.connectWithCookie('session=s-d1; passport_web_did=d4');
+      }
+      return res;
+    };
+    await service.ingestTestMessage(message({
+      messageId: 'om_cross_fail', fromId: '44', chatId: 'oc_group', chatType: 2, content: '/ai fail after switch'
+    }));
+    expect(clientD1.sent).toHaveLength(0);
+  });
+
+  it('strips bare interactive card XML before supervision delivery while preserving fenced code examples (Should-Fix)', async () => {
+    const { service, fake, input } = await setup();
+    const before = fake.sent.length;
+    const replyWithXml = [
+      '已完成排查，请直接回复选择方案 A 或方案 B。',
+      '',
+      '<agentdock-ask-user-question id="q1" title="方案选择">',
+      '  <question id="q1"><prompt>选哪个？</prompt><option value="a">A</option></question>',
+      '</agentdock-ask-user-question><ctrl46>'
+    ].join('\n');
+    await expect(service.deliverSupervisionReply({ ...input, text: replyWithXml })).resolves.toEqual({ state: 'sent' });
+    expect(fake.sent[before]?.text).toBe('已完成排查，请直接回复选择方案 A 或方案 B。');
+    expect(fake.sent[before]?.text).not.toContain('<agentdock-ask-user-question');
+
+    // 代码块里的 XML 示例必须完整保留，不得误剥离
+    const fenced = '协议示例：\n```xml\n<agentdock-confirm-action id="demo"><summary>ok</summary></agentdock-confirm-action>\n```';
+    expect(stripAvatarInteractiveXml(fenced)).toBe(fenced);
+
+    // 仅含裸确认卡 XML 无正文时安全跳过，绝不发出裸 XML
+    const onlyXml = '<agentdock-confirm-action id="c1" title="确认"><summary>删库</summary></agentdock-confirm-action>';
+    await expect(service.deliverSupervisionReply({ ...input, taskId: 'task_only_xml', text: onlyXml })).resolves.toEqual({
+      state: 'skipped', reason: 'avatar_not_for_reply'
+    });
+    expect(fake.sent).toHaveLength(before + 1);
+  });
+
+  it('classifies incomplete review supervision turns as failed instead of skipped, while keeping local/none turns skipped (Should-Fix)', async () => {
+    const { service, source, input } = await setup();
+    await expect(service.deliverSupervisionReply({ ...input, taskId: 'task_incomplete_review', completed: false })).resolves.toEqual({
+      state: 'failed', reason: 'avatar_turn_incomplete'
+    });
+    expect(service.drafts('failed').some(d => d.automatic && d.idempotencyKey === 'avatar-supervision:task_incomplete_review')).toBe(true);
+
+    await expect(service.deliverSupervisionReply({
+      ...input,
+      taskId: 'task_incomplete_local',
+      delivery: { kind: 'local', context: { channel: 'lark-avatar', source } },
+      completed: false
+    })).resolves.toEqual({ state: 'skipped', reason: 'avatar_not_for_reply' });
+  });
+
+  it('preserves a valid source when chatType is transiently missing and rejects recalled (DELETED) messages (Should-Fix)', async () => {
+    const fake = fakeClient();
+    fake.client.lookup = async () => ({ chats: new Map(), chatters: new Map() });
+    const { runtime, dispatched } = fakeRuntime();
+    const service = createService({ client: fake.client, runtime, fetcher: authFetcher(() => 42) });
+    await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+    const original = message({
+      messageId: 'om_no_chattype', fromId: '42', chatId: 'oc_transient', chatType: 0, content: '/ai transient chatType'
+    });
+    await service.ingestTestMessage(original);
+    const req = dispatched[0]!.avatarDelivery;
+    expect(req?.kind).toBe('request');
+    if (req?.kind !== 'request') throw new Error('Expected request delivery');
+    expect(req.context.source).not.toBeNull();
+    expect(req.context.source?.chatType).toBe('unknown');
+
+    // 1) 未撤回：正常送达
+    fake.client.messagesByIds = async () => [original];
+    await expect(service.deliverSupervisionReply({
+      taskId: 'task_transient_ok',
+      sessionId: dispatched[0]!.sessionId,
+      delivery: { kind: 'review', context: req.context },
+      text: 'Transient chatType ok.',
+      completed: true
+    })).resolves.toEqual({ state: 'sent' });
+
+    // 2) 原消息被撤回（Message.Status.DELETED = 2）：拒绝发送并返回 avatar_source_unavailable
+    fake.client.messagesByIds = async () => [{ ...original, status: LARK_MESSAGE_STATUS_DELETED }];
+    const before = fake.sent.length;
+    await expect(service.deliverSupervisionReply({
+      taskId: 'task_recalled_msg',
+      sessionId: dispatched[0]!.sessionId,
+      delivery: { kind: 'review', context: req.context },
+      text: 'Should not reply to recalled message.',
+      completed: true
+    })).resolves.toEqual({ state: 'failed', reason: 'avatar_source_unavailable' });
+    expect(fake.sent).toHaveLength(before);
+  });
+
+  it('delivers supervision replies accurately for p2p, ordinary group direct, ordinary group quote, and records multi-chunk partial failure without resending', async () => {
+    // 1) p2p 直发
+    {
+      const fake = fakeClient();
+      const { runtime, dispatched } = fakeRuntime();
+      const service = createService({ client: fake.client, runtime, fetcher: authFetcher(() => 42) });
+      await service.connectWithCookie('session=s-p2p; passport_web_did=d1');
+      await service.saveConfig({ replyMode: 'direct', replyForwardMode: 'final_only' });
+      const orig = message({ messageId: 'om_p2p_1', fromId: '42', chatId: 'oc_p2p', chatType: 1, content: '/ai p2p check' });
+      await service.ingestTestMessage(orig);
+      const req = dispatched[0]!.avatarDelivery;
+      if (req?.kind !== 'request' || !req.context.source) throw new Error('missing p2p source');
+      expect(req.context.source.chatType).toBe('p2p');
+      expect(req.context.source.replyTarget).toEqual({});
+      fake.client.messagesByIds = async () => [orig];
+      const before = fake.sent.length;
+      await expect(service.deliverSupervisionReply({
+        taskId: 'task_p2p', sessionId: dispatched[0]!.sessionId,
+        delivery: { kind: 'review', context: req.context }, text: 'P2P done.', completed: true
+      })).resolves.toEqual({ state: 'sent' });
+      expect(fake.sent[before]).toEqual({ chatId: 'oc_p2p', text: 'P2P done.', markdown: true });
+    }
+
+    // 2) 普通群直发（replyMode='direct'）
+    {
+      const fake = fakeClient();
+      const { runtime, dispatched } = fakeRuntime();
+      const service = createService({ client: fake.client, runtime, fetcher: authFetcher(() => 42) });
+      await service.connectWithCookie('session=s-grp-direct; passport_web_did=d1');
+      await service.saveConfig({ replyMode: 'direct', replyForwardMode: 'final_only' });
+      const orig = message({ messageId: 'om_grp_direct', fromId: '42', chatId: 'oc_grp_1', chatType: 2, position: 1, content: '/ai group direct' });
+      await service.ingestTestMessage(orig);
+      const req = dispatched[0]!.avatarDelivery;
+      if (req?.kind !== 'request' || !req.context.source) throw new Error('missing group direct source');
+      expect(req.context.source.chatType).toBe('group');
+      expect(req.context.source.replyTarget).toEqual({});
+      fake.client.messagesByIds = async () => [orig];
+      const before = fake.sent.length;
+      await expect(service.deliverSupervisionReply({
+        taskId: 'task_grp_direct', sessionId: dispatched[0]!.sessionId,
+        delivery: { kind: 'review', context: req.context }, text: 'Group direct done.', completed: true
+      })).resolves.toEqual({ state: 'sent' });
+      expect(fake.sent[before]).toEqual({ chatId: 'oc_grp_1', text: 'Group direct done.', markdown: true });
+    }
+
+    // 3) 普通群引用回复（replyMode='quote'）+ 多 chunk 部分失败（首段成功、次段失败或中途关闭监听）
+    {
+      const fake = fakeClient();
+      const { runtime, dispatched } = fakeRuntime();
+      const service = createService({ client: fake.client, runtime, fetcher: authFetcher(() => 42) });
+      await service.connectWithCookie('session=s-grp-quote; passport_web_did=d1');
+      await service.saveConfig({ replyMode: 'quote', replyForwardMode: 'final_only' });
+      const orig = message({ messageId: 'om_grp_quote', fromId: '42', chatId: 'oc_grp_2', chatType: 2, position: 2, content: '/ai group quote' });
+      await service.ingestTestMessage(orig);
+      const req = dispatched[0]!.avatarDelivery;
+      if (req?.kind !== 'request' || !req.context.source) throw new Error('missing group quote source');
+      expect(req.context.source.replyTarget).toEqual({ rootId: 'om_grp_quote', quote: true });
+      fake.client.messagesByIds = async () => [orig];
+
+      const beforeQuote = fake.sent.length;
+      await expect(service.deliverSupervisionReply({
+        taskId: 'task_grp_quote', sessionId: dispatched[0]!.sessionId,
+        delivery: { kind: 'review', context: req.context }, text: 'Group quote done.', completed: true
+      })).resolves.toEqual({ state: 'sent' });
+      expect(fake.sent[beforeQuote]).toEqual({
+        chatId: 'oc_grp_2', rootId: 'om_grp_quote', quote: true, text: 'Group quote done.', markdown: true
+      });
+
+      // 多 chunk 部分失败（> 3500 字分成两段；第一段发成功，第二段网关失败 -> 标记 failed 且重放不重复发第一段）
+      const longText = `${'第一段内容。'.repeat(500)}\n\n${'第二段内容。'.repeat(500)}`;
+      const origSendText = fake.client.sendText.bind(fake.client);
+      let chunkCalls = 0;
+      vi.spyOn(fake.client, 'sendText').mockImplementation(async payload => {
+        chunkCalls += 1;
+        if (chunkCalls === 2) throw new Error('second chunk network reset');
+        return origSendText(payload);
+      });
+      const beforeChunk = fake.sent.length;
+      await expect(service.deliverSupervisionReply({
+        taskId: 'task_multi_chunk_fail', sessionId: dispatched[0]!.sessionId,
+        delivery: { kind: 'review', context: req.context }, text: longText, completed: true
+      })).resolves.toEqual({ state: 'failed', reason: 'avatar_send_failed' });
+      expect(fake.sent).toHaveLength(beforeChunk + 1);
+      expect(service.drafts('sent').some(d => d.automatic && d.idempotencyKey === 'avatar-supervision:task_multi_chunk_fail:0')).toBe(true);
+      expect(service.drafts('failed').some(d => d.automatic && d.idempotencyKey === 'avatar-supervision:task_multi_chunk_fail')).toBe(true);
+      // 重放同一 taskId 绝不重复发送首段
+      await expect(service.deliverSupervisionReply({
+        taskId: 'task_multi_chunk_fail', sessionId: dispatched[0]!.sessionId,
+        delivery: { kind: 'review', context: req.context }, text: longText, completed: true
+      })).resolves.toEqual({ state: 'skipped', reason: 'avatar_already_claimed' });
+      expect(fake.sent).toHaveLength(beforeChunk + 1);
+
+      // 多 chunk 中途停用监听（首段已发，第二段 beforeSend 发现 listening=false）：仍判 failed 而非 skipped
+      vi.restoreAllMocks();
+      const origSendText2 = fake.client.sendText.bind(fake.client);
+      let calls2 = 0;
+      vi.spyOn(fake.client, 'sendText').mockImplementation(async payload => {
+        calls2 += 1;
+        const sent = await origSendText2(payload);
+        if (calls2 === 1) service.setListening(false);
+        return sent;
+      });
+      const beforePause = fake.sent.length;
+      await expect(service.deliverSupervisionReply({
+        taskId: 'task_multi_chunk_pause', sessionId: dispatched[0]!.sessionId,
+        delivery: { kind: 'review', context: req.context }, text: longText, completed: true
+      })).resolves.toEqual({ state: 'failed', reason: 'avatar_send_failed' });
+      expect(fake.sent).toHaveLength(beforePause + 1);
+    }
   });
 });
 

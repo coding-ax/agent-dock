@@ -75,6 +75,52 @@ describe('runtime lifecycle acceptance', () => {
     }
   });
 
+  it('preserves taskId and avatarOwned on abnormal driver exit even after activeTasks cleanup (Must-Fix #4)', async () => {
+    const gate = deferred();
+    const h = harness();
+    h.driver.send = vi.fn(async () => {
+      await gate.promise;
+      throw new Error('driver pipe broken');
+    });
+    await h.runtime.initialize([agent]);
+    const session = await h.runtime.start({ agentId: 'mock' });
+    const terminal: RuntimeTurnEvent[] = [];
+    h.runtime.onTurnEvent(event => terminal.push(event));
+    const avatarDelivery: LarkAvatarTurnDelivery = { kind: 'review', context: { channel: 'lark-avatar', source: null } };
+    try {
+      const avatar = await h.runtime.dispatch(session.id, '督办', 'queue', '验收结果', undefined, 'injected', 'fixture-exit-1', { avatarDelivery });
+      await vi.waitFor(() => expect(h.runtime.getActiveAvatarDelivery(session.id)).toEqual(avatarDelivery));
+      // 1) 驱动在 activeTask 存活期间直接触发异常退出，同时 send 抛错导致 activeTasks 很快被 finally 清理：
+      h.exit(1);
+      gate.resolve();
+      await vi.waitFor(() => expect(terminal.length).toBeGreaterThanOrEqual(2));
+      expect(terminal.every(evt => evt.kind === 'failed' && evt.taskId === avatar.id && evt.avatarOwned === true)).toBe(true);
+
+      // 2) 另一种竞态：driver.send() 先拒绝并清理完 activeTasks，随后同一 dying driver 才发出 exit(1)：
+      const session2 = await h.runtime.start({ agentId: 'mock' });
+      const terminal2: RuntimeTurnEvent[] = [];
+      h.runtime.onTurnEvent(event => { if (event.sessionId === session2.id) terminal2.push(event); });
+      const gate2 = deferred();
+      h.driver.send = vi.fn(async () => {
+        await gate2.promise;
+        throw new Error('EPIPE before exit');
+      });
+      const avatar2 = await h.runtime.dispatch(session2.id, '督办2', 'queue', '验收2', undefined, 'injected', 'fixture-exit-2', { avatarDelivery });
+      await vi.waitFor(() => expect(h.runtime.getActiveAvatarDelivery(session2.id)).toEqual(avatarDelivery));
+      gate2.resolve();
+      await vi.waitFor(() => expect(terminal2).toHaveLength(1));
+      await vi.waitFor(() => expect(h.runtime.getActiveAvatarDelivery(session2.id)).toBeUndefined());
+      // activeTasks 已被清理，随后迟到的 exit(1) 仍必须携带 taskId 与 avatarOwned=true，杜绝回退发机器人失败卡
+      h.exit(1);
+      await vi.waitFor(() => expect(terminal2).toHaveLength(2));
+      expect(terminal2.every(evt => evt.kind === 'failed' && evt.taskId === avatar2.id && evt.avatarOwned === true)).toBe(true);
+    } finally {
+      gate.resolve();
+      await h.runtime.shutdown();
+      h.repos.close();
+    }
+  });
+
   it('coalesces token-level thinking and text into one persisted event each without losing live or final text', async () => {
     const thinking = '思'.repeat(300);
     const answer = '答'.repeat(300);

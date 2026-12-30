@@ -369,7 +369,17 @@ function ConnectView({
 
 const isPendingDraft = (draft: LarkAvatarDraft) => !draft.automatic && (draft.state === 'pending' || draft.state === 'failed');
 
-function DraftBlock({
+export function formatAutomaticDraftStatus(
+  draft: Pick<LarkAvatarDraft, 'state' | 'lastError'>,
+  L: (zh: string, en: string) => string
+): string {
+  const status = draft.state === 'failed' ? L('投递失败', 'Delivery failed')
+    : draft.state === 'skipped' ? L('未发送', 'Not sent') : L('送达未确认', 'Delivery not confirmed');
+  const detail = draft.lastError?.trim().replace(/^(?:投递失败|未发送)(?:[：:]\s*|$)/, '');
+  return detail ? `${status} · ${detail}` : status;
+}
+
+export function DraftBlock({
   draft,
   body,
   onBody,
@@ -393,9 +403,7 @@ function DraftBlock({
   const L = useBi();
   const draftFlash = useAiFlash();
   if (draft.automatic && draft.state !== 'sent') {
-    const status = draft.state === 'failed' ? L('投递失败', 'Delivery failed')
-      : draft.state === 'skipped' ? L('未发送', 'Not sent') : L('送达未确认', 'Delivery not confirmed');
-    return <div className="mb-4 rounded-lg border border-zinc-200 px-3 py-2 text-xs text-zinc-600">{status}{draft.lastError ? ` · ${draft.lastError}` : ''}</div>;
+    return <div className="mb-4 rounded-lg border border-zinc-200 px-3 py-2 text-xs text-zinc-600">{formatAutomaticDraftStatus(draft, L)}</div>;
   }
   if (draft.state === 'sent') {
     const agentReply = Boolean(draft.itemId || draft.automatic);

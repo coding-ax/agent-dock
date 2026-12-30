@@ -36,6 +36,42 @@ describe('task request storage', () => {
         });
         const raw = new Database(filename);
         try {
+          // 瞬态缺失 chatType（空字符串）不应把合法来源降级为 source: null，归一化为 'unknown'
+          raw.prepare('UPDATE tasks SET avatar_delivery = ? WHERE id = ?').run(JSON.stringify({
+            kind: 'review',
+            context: {
+              channel: 'lark-avatar',
+              source: {
+                accountRef: 'account_fixture', chatId: 'oc_fixture', chatType: '', messageId: 'om_fixture',
+                threadKey: 'lark:oc_fixture', forwardMode: 'final_only', replyTarget: {}
+              }
+            }
+          }), 'task_avatar');
+          expect((await reopened.tasks.listBySession('ses_1')).find(row => row.id === 'task_avatar')?.avatarDelivery).toEqual({
+            kind: 'review',
+            context: {
+              channel: 'lark-avatar',
+              source: {
+                accountRef: 'account_fixture', chatId: 'oc_fixture', chatType: 'unknown', messageId: 'om_fixture',
+                threadKey: 'lark:oc_fixture', forwardMode: 'final_only', replyTarget: {}
+              }
+            }
+          });
+          // 非字符串 chatType 仍视为损坏来源，降级为 source: null
+          raw.prepare('UPDATE tasks SET avatar_delivery = ? WHERE id = ?').run(JSON.stringify({
+            kind: 'review',
+            context: {
+              channel: 'lark-avatar',
+              source: {
+                accountRef: 'account_fixture', chatId: 'oc_fixture', chatType: 123, messageId: 'om_fixture',
+                threadKey: 'lark:oc_fixture', forwardMode: 'final_only', replyTarget: {}
+              }
+            }
+          }), 'task_avatar');
+          expect((await reopened.tasks.listBySession('ses_1')).find(row => row.id === 'task_avatar')?.avatarDelivery).toEqual({
+            kind: 'review',
+            context: { channel: 'lark-avatar', source: null }
+          });
           raw.prepare('UPDATE tasks SET avatar_delivery = ? WHERE id = ?').run('{invalid json', 'task_avatar');
           expect((await reopened.tasks.listBySession('ses_1')).find(row => row.id === 'task_avatar')?.avatarDelivery).toEqual({ kind: 'invalid' });
         } finally {

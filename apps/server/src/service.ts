@@ -145,10 +145,8 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     env,
     groupToolsCommand: options.groupToolsCommand,
     onGroupSent: record => larkTurnTracker.recordGroupSend(record),
-    isAvatarSupervision: sessionId => {
-      const delivery = runtime.getActiveAvatarDelivery(sessionId);
-      return Boolean(delivery && delivery.kind !== 'request');
-    }
+    // 飞书替身所有轮次（请求轮与督办轮）均由替身原会话专属端口回传，禁止通过机器人 group send 串发到绑定群。
+    isAvatarSupervision: sessionId => Boolean(runtime.getActiveAvatarDelivery(sessionId))
   });
   let outputPlugins: OutputPluginService | undefined;
   let askUserQuestion: AskUserQuestionService | undefined;
@@ -194,8 +192,11 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     // 先串飞书工具提示，再串编排快照/动态 SuperAgent 提示，最后按开关注入所有启用的纯 XML 交互插件协议；均只影响实际发给 Agent 的文本，不改变时间线用户原话。
     sessionPrompt: async (session, prompt, origin, context) => {
       if (isStewardSession(session)) return prompt;
-      const withTools = runtime.getActiveAvatarDelivery(session.id) ? prompt : await agentTools.promptForSession(session, prompt);
+      const avatarDelivery = runtime.getActiveAvatarDelivery(session.id);
+      const withTools = avatarDelivery ? prompt : await agentTools.promptForSession(session, prompt);
       const withAssistant = assistant ? await assistant.composePrompt(session, withTools, origin, context) : withTools;
+      // 飞书替身轮次（请求轮/督办轮）不渲染交互卡片，屏蔽纯 XML 交互协议注入避免模型输出裸 XML。
+      if (avatarDelivery) return withAssistant;
       return outputPlugins ? outputPlugins.promptForSession(session, withAssistant, origin, { taskId: context?.taskId }) : withAssistant;
     }
   });
@@ -682,7 +683,16 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
         dispatch: async input => {
           const sessionId = assistant?.mainSessionId;
           if (!sessionId) throw new Error('还没有指定主会话');
-          return runtime.dispatch(sessionId, input.prompt, 'queue', input.agentPrompt, undefined, input.origin, input.clientMessageId);
+          return runtime.dispatch(
+            sessionId,
+            input.prompt,
+            'queue',
+            input.agentPrompt,
+            undefined,
+            input.origin,
+            input.clientMessageId,
+            ...(input.avatarDelivery ? [{ avatarDelivery: input.avatarDelivery }] as const : [])
+          );
         }
       }
     });

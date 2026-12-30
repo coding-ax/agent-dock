@@ -203,11 +203,14 @@ interface SessionPromptState {
   needsFullSnapshot?: boolean;
 }
 
+const AVATAR_REPLY_SIGNAL_KINDS = new Set<AssistantSignalKind>(['review', 'failed', 'needs_you', 'interrupted']);
+const isAvatarReplySignal = (kind?: AssistantSignalKind): boolean => Boolean(kind && AVATAR_REPLY_SIGNAL_KINDS.has(kind));
+
 function replyContextKey(ctx?: AssistantReplyContext, kind?: AssistantSignalKind): string {
   if (!ctx) return '';
   if (ctx.channel === 'lark-avatar') {
     const source = ctx.source;
-    return JSON.stringify([ctx.channel, kind === 'review' ? 'review' : 'local', source && [
+    return JSON.stringify([ctx.channel, isAvatarReplySignal(kind) ? 'review' : 'local', source && [
       source.accountRef, source.chatId, source.chatType, source.messageId, source.threadKey, source.replyTarget.rootId,
       source.replyTarget.quote, source.replyTarget.threadChat, source.forwardMode, source.wakeCommandId
     ]]);
@@ -2382,7 +2385,7 @@ export class AssistantService {
         const signals = group.signals;
         const taskIds = signals.map(s => s.taskId).filter((id): id is string => Boolean(id));
         const avatarDelivery: LarkAvatarTurnDelivery | undefined = group.replyContext?.channel === 'lark-avatar'
-          ? { kind: signals.every(signal => signal.kind === 'review') ? 'review' : 'local', context: group.replyContext }
+          ? { kind: signals.every(signal => isAvatarReplySignal(signal.kind)) ? 'review' : 'local', context: group.replyContext }
           : undefined;
         try {
           const tasks = await this.runtime.getTasks(ownerSessionId);
@@ -2419,13 +2422,21 @@ export class AssistantService {
           const { visible, full } = this.formatSignalsPayload(signals);
           // 每次督办批次带独立 clientMessageId：同窗口内两批不同事项若恰好有相同可见标题
           // （如「📋 督办 · 2 个事项有变化」），绝不能被 runtime 的 30s HTTP 重放去重吞掉。
+          const avatarSupervisionPromptNote = (() => {
+            if (!avatarDelivery) return '';
+            if (!avatarDelivery.context.source) {
+              return '\n\n这是飞书替身的督办轮，但原飞书会话来源已不可用，系统不会自动回传到飞书。请直接在本会话说明结果；不要输出 <agentdock-ask-user-question> / <agentdock-confirm-action> 等交互卡片 XML，也不要通过 group send 或 notify 转发到其他群。';
+            }
+            if (avatarDelivery.kind === 'review' && avatarDelivery.context.source.forwardMode !== 'none') {
+              return '\n\n这是飞书替身的督办轮。将面向用户的结果（完成验收、失败说明、中断情况或需拍板的问题）用纯文本/Markdown 直接写在本轮最终回复，由系统按原会话的配置自动回传飞书。不要输出 <agentdock-ask-user-question> / <agentdock-confirm-action> 等交互卡片 XML，也不要通过 group send 或 notify 转发本轮内容。';
+            }
+            return '\n\n这是飞书替身的本地督办轮（仅保留在 AgentDock 本地会话，系统不会自动回传到飞书）。请直接在本会话用纯文本/Markdown 汇报现状或结果；不要输出 <agentdock-ask-user-question> / <agentdock-confirm-action> 等交互卡片 XML，也不要通过 group send 或 notify 转发到机器人绑定群。';
+          })();
           const dispatched = await this.runtime.dispatch(
             ownerSessionId,
             visible,
             'queue',
-            avatarDelivery
-              ? `${full}\n\n这是飞书替身的督办轮。将面向用户的结果写在本轮最终回复，由系统按原会话的配置回传。不要通过 group send 或 notify 转发本轮内容。`
-              : full,
+            avatarDelivery ? `${full}${avatarSupervisionPromptNote}` : full,
             undefined,
             'injected',
             `assistant-signal:${randomUUID()}`,
@@ -3847,10 +3858,7 @@ export class AssistantService {
     const delivery = this.runtime.getActiveAvatarDelivery?.(sessionId);
     if (!delivery) return undefined;
     if (delivery.kind === 'invalid') return { channel: 'lark-avatar', source: null };
-    const { context } = delivery;
-    return delivery.kind === 'local' && context.source
-      ? { ...context, source: { ...context.source, forwardMode: 'none' } }
-      : context;
+    return delivery.context;
   }
 
   async startTask(input: StartTaskInput, options: { signal?: AbortSignal } = {}): Promise<AssistantTask> {
@@ -3948,7 +3956,19 @@ export class AssistantService {
 
   async startPlannedTask(
     id: string,
-    overrides: { profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string; nodeId?: string; from?: string; idempotencyKey?: string } = {},
+    overrides: {
+      profileId?: string;
+      agentId?: string;
+      cwd?: string;
+      inheritCwd?: boolean;
+      model?: string;
+      reasoningEffort?: string;
+      nodeId?: string;
+      from?: string;
+      fromWatch?: boolean;
+      replyContext?: AssistantReplyContext;
+      idempotencyKey?: string;
+    } = {},
     options: { signal?: AbortSignal } = {}
   ): Promise<AssistantTask> {
     const task = this.store.getTask(id);
@@ -3960,14 +3980,35 @@ export class AssistantService {
       throw new RuntimeError('INVALID_TASK_CWD', '不能同时指定 --cwd 和 --inherit-cwd，请二选一。', 400);
     }
     const ownerId = this.effectiveOwnerSessionId(task) ?? this.requireMain();
+    const callerFrom = overrides.from?.trim();
+    const fromWatch = overrides.fromWatch === true;
+    // 在任何 await 前同步捕获当前调用轮次的飞书替身来源上下文：
+    // - Web 建卡、替身群 A 开工：补齐替身来源，避免结果落入机器人绑定群；
+    // - 替身群 A 建卡、替身群 B 开工：更新为群 B，避免跨群串发；
+    // - 人工点 Web 按钮（无 from）或 watch 触发（fromWatch=true）：不劫持并发替身轮次，保留原计划卡来源。
+    const capturedAvatarReplyContext = overrides.replyContext?.channel === 'lark-avatar'
+      ? overrides.replyContext
+      : (callerFrom && callerFrom === ownerId && !fromWatch
+        ? this.captureAvatarReplyContext(ownerId)
+        : undefined);
+    const explicitReplyContext = overrides.replyContext ?? capturedAvatarReplyContext;
     const isMain = this.isMainSessionId(ownerId);
     const ownerSession = await this.repos.sessions.get(ownerId);
     const { nextDepth } = this.assertDispatchQuotaAndDepth(ownerId, ownerSession);
+    const applyPlannedReplyContext = () => {
+      if (explicitReplyContext) {
+        task.replyContext = explicitReplyContext;
+        return;
+      }
+      const activeBotReplyContext = fromWatch ? undefined : this.resolveActiveReplyContext?.(ownerId);
+      if (activeBotReplyContext && (!task.replyContext || (callerFrom && callerFrom === ownerId))) {
+        task.replyContext = activeBotReplyContext;
+      }
+    };
     const targetNodeHint = overrides.nodeId?.trim() || task.nodeId;
     const remoteTarget = resolveRemoteNodeTarget(this.nodes, targetNodeHint);
     if (remoteTarget) {
-      const activeReplyContext = this.resolveActiveReplyContext?.(ownerId);
-      if (activeReplyContext && !task.replyContext) task.replyContext = activeReplyContext;
+      applyPlannedReplyContext();
       return await this.startAndDispatchRemoteSideTask({
         target: remoteTarget,
         ownerId,
@@ -4069,10 +4110,7 @@ export class AssistantService {
 
     const mismatch = await this.inspectTaskCwdMismatch({ title: task.title, notes: task.notes, cwd: resolved.cwd });
     if (mismatch) this.log.warn(mismatch.message);
-    const activeReplyContext = this.resolveActiveReplyContext?.(ownerId);
-    if (activeReplyContext && !task.replyContext) {
-      task.replyContext = activeReplyContext;
-    }
+    applyPlannedReplyContext();
     return await this.startAndDispatchSideTask({
       resolved,
       ownerId,
@@ -4807,7 +4845,7 @@ export class AssistantService {
     id: string,
     text: string,
     mode: 'queue' | 'interrupt' = 'queue',
-    options: { stageTitle?: string | null; from?: string } = {}
+    options: { stageTitle?: string | null; from?: string; fromWatch?: boolean; replyContext?: AssistantReplyContext } = {}
   ): Promise<AssistantTask> {
     const request = text.trim();
     if (!request) throw new Error('追加要求不能为空');
@@ -4826,11 +4864,26 @@ export class AssistantService {
     const task = this.store.getTask(id);
     if (!task) throw new Error(`事项不存在：${id}`);
     if (task.plan) throw new Error('计划卡还没开工；先用 task start <计划ID> 开工，或把补充写进计划');
-    const { resumedPause } = await this.assertContinuationAllowed(task, request, options.from);
     const ownerId = this.effectiveOwnerSessionId(task) ?? this.requireMain();
+    const callerFrom = options.from?.trim();
+    const fromWatch = options.fromWatch === true;
+    // 在 await assertContinuationAllowed 前同步捕获当前调用轮次的替身来源，确保群 B 续做绝不沿用群 A replyContext 串发隐私。
+    const capturedAvatarReplyContext = options.replyContext?.channel === 'lark-avatar'
+      ? options.replyContext
+      : (callerFrom && callerFrom === ownerId && !fromWatch
+        ? this.captureAvatarReplyContext(ownerId)
+        : undefined);
+    const explicitReplyContext = options.replyContext ?? capturedAvatarReplyContext;
+    const { resumedPause } = await this.assertContinuationAllowed(task, request, options.from);
     const isMain = this.isMainSessionId(ownerId);
-    const activeReplyContext = this.resolveActiveReplyContext?.(ownerId);
-    if (activeReplyContext) task.replyContext = activeReplyContext;
+    if (explicitReplyContext) {
+      task.replyContext = explicitReplyContext;
+    } else if (!fromWatch) {
+      const activeBotReplyContext = this.resolveActiveReplyContext?.(ownerId);
+      if (activeBotReplyContext && (callerFrom === ownerId || task.replyContext?.channel !== 'lark-avatar')) {
+        task.replyContext = activeBotReplyContext;
+      }
+    }
     if (task.archivedAt) {
       this.store.unarchiveTasks([id], now());
       task.archivedAt = undefined;
@@ -5323,8 +5376,8 @@ export class AssistantService {
     const urgent = input.urgent === true;
     const callerId = input.sessionId?.trim();
     const delivery = callerId ? this.runtime.getActiveAvatarDelivery?.(callerId) : undefined;
-    if (delivery && delivery.kind !== 'request') {
-      throw new RuntimeError('NOTIFY_AVATAR_SUPERVISION', '飞书替身督办由原会话专属渠道回传，不能另发通知。', 403);
+    if (delivery) {
+      throw new RuntimeError('NOTIFY_AVATAR_SUPERVISION', '飞书替身轮次由原会话专属渠道回传，不能另发通知。', 403);
     }
     const sent = await this.sendNotification(text, ask, urgent, callerId || this.mainSessionIdValue);
     const id = this.store.addNotification(text, ask, urgent, sent ? 'sent' : 'failed');

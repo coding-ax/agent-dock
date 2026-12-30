@@ -11,8 +11,11 @@ import {
   decodeChattersResponse,
   decodeMessageContent,
   decodePacket,
+  decodePullMessagesByIdsResponse,
   decodePushMessages,
   extractMessageImages,
+  isDeletedLarkMessage,
+  LARK_MESSAGE_STATUS_DELETED,
   decodePutFileResponse,
   decodePutMessageResponse,
   decodePutTransmitMessageRequest,
@@ -570,5 +573,38 @@ describe('Lark protocol protobuf', () => {
     });
     expect(byId.get('om_stk_empty')?.images ?? []).toEqual([]);
     expect(extractMessageImages(10, Buffer.from('{"other":1}'))).toEqual([]);
+  });
+
+  it('decodes Message.Status.DELETED from PullMessagesByIds for recall detection', () => {
+    const response = encode('messages.PullMessagesByIdsResponse', {
+      messages: {
+        om_normal: {
+          id: 'om_normal',
+          type: 4,
+          status: 1,
+          fromId: '42',
+          chatId: 'oc_1',
+          chatType: 2,
+          createTime: 1767225600000,
+          content: encode('messages.TextContent', { text: '正常消息' })
+        },
+        om_deleted: {
+          id: 'om_deleted',
+          type: 4,
+          status: LARK_MESSAGE_STATUS_DELETED,
+          fromId: '42',
+          chatId: 'oc_1',
+          chatType: 2,
+          createTime: 1767225601000,
+          content: encode('messages.TextContent', { text: '已撤回消息' })
+        }
+      }
+    });
+    const decoded = decodePullMessagesByIdsResponse(response);
+    const byId = new Map(decoded.map(item => [item.messageId, item]));
+    expect(byId.get('om_normal')?.status).toBe(1);
+    expect(isDeletedLarkMessage(byId.get('om_normal'))).toBe(false);
+    expect(byId.get('om_deleted')?.status).toBe(LARK_MESSAGE_STATUS_DELETED);
+    expect(isDeletedLarkMessage(byId.get('om_deleted'))).toBe(true);
   });
 });

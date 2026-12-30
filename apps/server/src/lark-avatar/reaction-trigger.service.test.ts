@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LarkAvatarService, type LarkAvatarMainSession, type LarkAvatarRuntime, type LarkReactionPort } from './service.js';
 import { legacyReactionTriggerKey } from './reaction-trigger.js';
 import { LarkAvatarStore } from './store.js';
+import type { LarkAvatarTurnDelivery } from '@agent-dock/agent-dock-shared';
 import type { LarkAvatarConfig, LarkAvatarCredentials } from './types.js';
 import type { LarkProtocolClientHandlers, LarkProtocolClientLike } from './protocol/client.js';
 import type { LarkIncomingMessage } from './protocol/proto.js';
@@ -179,7 +180,7 @@ const harness = (input: {
     sourceId?: string;
     systemPrompt?: string;
   }> = [];
-  const dispatched: Array<{ sessionId: string; prompt: string; agentPrompt?: string; origin?: string; clientMessageId?: string }> = [];
+  const dispatched: Array<{ sessionId: string; prompt: string; agentPrompt?: string; origin?: string; clientMessageId?: string; avatarDelivery?: LarkAvatarTurnDelivery }> = [];
   const sessions: Array<{ id: string; source?: string; sourceId?: string }> = [];
   let sequence = 0;
   const runtime: LarkAvatarRuntime = {
@@ -191,19 +192,20 @@ const harness = (input: {
       sessions.push(session);
       return session;
     },
-    async dispatch(id, prompt, _mode, agentPrompt, _risk, origin, clientMessageId) {
+    async dispatch(id, prompt, _mode, agentPrompt, _risk, origin, clientMessageId, options) {
       dispatched.push({
         sessionId: id,
         prompt,
         ...(agentPrompt ? { agentPrompt } : {}),
         ...(origin ? { origin } : {}),
-        ...(clientMessageId ? { clientMessageId } : {})
+        ...(clientMessageId ? { clientMessageId } : {}),
+        ...(options?.avatarDelivery ? { avatarDelivery: options.avatarDelivery } : {})
       });
       return { id: `task_${++sequence}`, status: 'queued' };
     },
     async send() { return { finalText: input.sendReply ?? null }; }
   };
-  const mainDispatches: Array<{ prompt: string; agentPrompt: string; origin?: string; clientMessageId?: string }> = [];
+  const mainDispatches: Array<{ prompt: string; agentPrompt: string; origin?: string; clientMessageId?: string; avatarDelivery?: LarkAvatarTurnDelivery }> = [];
   const mainSession: LarkAvatarMainSession = {
     id: () => input.mainSessionId,
     async dispatch(request) {
@@ -1778,5 +1780,90 @@ describe('Lark avatar per-command exclusive reaction emoji routing', () => {
     expect(sentPrompts[2]?.sessionId).toBe('ses_1');
     expect(sentPrompts[2]?.prompt).toContain('【评审模板】检查鉴权边界');
     expect(store.pendingTriggerCounts()).toEqual({ queued: 0, running: 0 });
+  });
+
+  it('passes avatarDelivery in both dispatchReaction and dispatchWakeCommandReaction (main and independent routes)', async () => {
+    // 1) dispatchReaction -> main route
+    const hMain = harness({ config: { reactionTriggerRoute: 'main' }, mainSessionId: 'ses_main', withCredentials: true });
+    await expect(hMain.service.handleReaction(userReaction, port())).resolves.toMatchObject({ ok: true, action: 'trigger' });
+    expect(hMain.mainDispatches).toHaveLength(1);
+    expect(hMain.mainDispatches[0]?.avatarDelivery).toEqual({
+      kind: 'request',
+      context: { channel: 'lark-avatar', source: null }
+    });
+
+    // 2) dispatchReaction -> independent route
+    const hInd = harness({ config: { reactionTriggerRoute: 'independent' }, withCredentials: true });
+    await expect(hInd.service.handleReaction(userReaction, port())).resolves.toMatchObject({ ok: true, action: 'trigger' });
+    expect(hInd.dispatched).toHaveLength(1);
+    expect(hInd.dispatched[0]?.avatarDelivery).toEqual({
+      kind: 'request',
+      context: { channel: 'lark-avatar', source: null }
+    });
+
+    // 3) dispatchWakeCommandReaction -> main & independent routes (including verifiable self numeric web source)
+    const hWake = harness({
+      mainSessionId: 'ses_main',
+      withCredentials: true,
+      config: {
+        reactionTriggerEnabled: false,
+        wakeCommands: [
+          {
+            id: 'wake-main',
+            kind: 'prefix',
+            token: '/main-check',
+            enabled: true,
+            reactionEmojis: ['ROCKET'],
+            messageRoute: 'main',
+            replyForwardMode: 'final_only'
+          },
+          {
+            id: 'wake-ind',
+            kind: 'prefix',
+            token: '/ind-check',
+            enabled: true,
+            reactionEmojis: ['EYES'],
+            messageRoute: 'avatar',
+            replyForwardMode: 'final_only'
+          }
+        ]
+      }
+    });
+    const selfWebMessage = {
+      ...message,
+      messageId: '777888999',
+      chatId: '999888777',
+      webChatId: '999888777',
+      senderId: '42'
+    };
+    const webPort = port({
+      getMessage: vi.fn(async () => selfWebMessage),
+      listContext: vi.fn(async () => [selfWebMessage])
+    });
+    await expect(
+      hWake.service.handleReaction({ ...userReaction, messageId: '777888999', emojiType: 'ROCKET' }, webPort)
+    ).resolves.toMatchObject({ ok: true, action: 'trigger' });
+    expect(hWake.mainDispatches).toHaveLength(1);
+    expect(hWake.mainDispatches[0]?.avatarDelivery).toEqual({
+      kind: 'request',
+      context: {
+        channel: 'lark-avatar',
+        source: expect.objectContaining({
+          chatId: '999888777',
+          messageId: '777888999',
+          wakeCommandId: 'wake-main',
+          forwardMode: 'final_only'
+        })
+      }
+    });
+
+    await expect(
+      hWake.service.handleReaction({ ...userReaction, messageId: 'om_target', emojiType: 'EYES' }, port())
+    ).resolves.toMatchObject({ ok: true, action: 'trigger' });
+    expect(hWake.dispatched).toHaveLength(1);
+    expect(hWake.dispatched[0]?.avatarDelivery).toEqual({
+      kind: 'request',
+      context: { channel: 'lark-avatar', source: null }
+    });
   });
 });

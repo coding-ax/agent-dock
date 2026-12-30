@@ -68,12 +68,16 @@ export interface LarkMessageImage {
   urls?: string[];
 }
 
+export const LARK_MESSAGE_STATUS_DELETED = 2;
+
 export interface LarkIncomingMessage {
   messageId: string;
   type: number;
   fromId: string;
   chatId: string;
   chatType: number;
+  /** 飞书消息状态（proto Message.Status：1=NORMAL，2=DELETED/已撤回，3=MODIFIED）。 */
+  status?: number;
   createTime: number;
   content: string;
   /** 消息包含的图片附件元数据（独立图片 type=5 或富文本/文本内嵌图），按出现顺序去重。 */
@@ -293,8 +297,21 @@ export const decodeBatchCopyMessages = (payload: Buffer): { ids: string[]; messa
   return { ids, messages: last };
 };
 
+export const isDeletedLarkMessage = (message: Pick<LarkIncomingMessage, 'status' | 'raw'> | undefined | null): boolean => {
+  if (!message) return false;
+  if (message.status === LARK_MESSAGE_STATUS_DELETED) return true;
+  const rawStatus = message.raw?.status;
+  return rawStatus === LARK_MESSAGE_STATUS_DELETED || rawStatus === 'DELETED';
+};
+
 export const decodeMessage = (message: Record<string, unknown>, atMe: boolean): LarkIncomingMessage => {
   const messageType = Number(message.type ?? 0);
+  const rawStatus = message.status;
+  const status = rawStatus === 'DELETED'
+    ? LARK_MESSAGE_STATUS_DELETED
+    : (typeof rawStatus === 'number' && Number.isFinite(rawStatus)
+      ? rawStatus
+      : (typeof rawStatus === 'string' && /^\d+$/.test(rawStatus) ? Number(rawStatus) : 0));
   const contentBuffer = asBuffer(message.content);
   const images = extractMessageImages(messageType, contentBuffer);
   const atUserIds = [
@@ -307,6 +324,7 @@ export const decodeMessage = (message: Record<string, unknown>, atMe: boolean): 
     fromId: String(message.fromId ?? ''),
     chatId: String(message.chatId ?? message.channelId ?? ''),
     chatType: Number(message.chatType ?? 0),
+    ...(status ? { status } : {}),
     createTime: Number(message.createTime ?? 0),
     content: decodeMessageContent(messageType, contentBuffer),
     ...(images.length ? { images } : {}),
@@ -325,6 +343,7 @@ export const decodeMessage = (message: Record<string, unknown>, atMe: boolean): 
       chatId: message.chatId,
       channelId: message.channelId,
       chatType: message.chatType,
+      ...(rawStatus !== undefined ? { status: rawStatus } : {}),
       rootId: message.rootId,
       parentId: message.parentId,
       threadId: message.threadId,
