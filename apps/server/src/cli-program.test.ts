@@ -667,4 +667,55 @@ describe('AgentDock CLI', () => {
     expect(sessionList).toHaveBeenCalledWith(expect.objectContaining({ allNodes: true, node: 'worker-mac', json: true }));
     expect(sessionShow).toHaveBeenCalledWith('ses_remote_1', expect.objectContaining({ node: 'worker-mac', json: true }));
   });
+
+  it('parses group react/stickers/sticker, group send --sticker/--context, and lark message react/sticker (#219)', async () => {
+    const groupSend = vi.fn();
+    const groupReact = vi.fn();
+    const groupStickers = vi.fn();
+    const groupSticker = vi.fn();
+    const larkMessageReact = vi.fn();
+    const larkMessageSticker = vi.fn();
+
+    const handlers = {
+      groupSend, groupReact, groupStickers, groupSticker, larkMessageReact, larkMessageSticker
+    };
+
+    await createCliProgram('0.4.62', handlers).parseAsync([
+      'node', 'agent-dock', 'group', 'send', '收到 [捂脸]', '--sticker', 'celebrate', '--context', '轻松寒暄'
+    ]);
+    await createCliProgram('0.4.62', handlers).parseAsync([
+      'node', 'agent-dock', 'group', 'react', 'om_1', 'THUMBSUP', '--remove', '--reaction-id', 'rx_1', '--context', '收到'
+    ]);
+    await createCliProgram('0.4.62', handlers).parseAsync([
+      'node', 'agent-dock', 'group', 'stickers', '--query', '庆祝', '--tag', 'party', '--source', 'local', '--limit', '10'
+    ]);
+    await createCliProgram('0.4.62', handlers).parseAsync([
+      'node', 'agent-dock', 'group', 'sticker', 'ok_cat', '--reply-to', 'om_1', '--in-thread', '--context', '好的'
+    ]);
+    await createCliProgram('0.4.62', handlers).parseAsync([
+      'node', 'agent-dock', 'lark', 'message', 'react', 'om_2', '赞', '--remove', '--bot', '助手', '--json'
+    ]);
+    await createCliProgram('0.4.62', handlers).parseAsync([
+      'node', 'agent-dock', 'lark', 'message', 'sticker', 'file_v3_stk', '--reply-to', 'om_2', '--in-thread', '--app', 'cli_a', '--json'
+    ]);
+
+    expect(groupSend).toHaveBeenCalledWith('收到 [捂脸]', expect.objectContaining({
+      sticker: 'celebrate', context: '轻松寒暄'
+    }));
+    expect(groupReact).toHaveBeenCalledWith('om_1', 'THUMBSUP', expect.objectContaining({
+      remove: true, reactionId: 'rx_1', context: '收到'
+    }));
+    expect(groupStickers).toHaveBeenCalledWith(expect.objectContaining({
+      query: '庆祝', tag: ['party'], source: 'local', limit: '10'
+    }));
+    expect(groupSticker).toHaveBeenCalledWith('ok_cat', expect.objectContaining({
+      replyTo: 'om_1', inThread: true, context: '好的'
+    }));
+    expect(larkMessageReact).toHaveBeenCalledWith('om_2', '赞', expect.objectContaining({
+      remove: true, bot: '助手', json: true
+    }));
+    expect(larkMessageSticker).toHaveBeenCalledWith('file_v3_stk', expect.objectContaining({
+      replyTo: 'om_2', inThread: true, app: 'cli_a', json: true
+    }));
+  });
 });

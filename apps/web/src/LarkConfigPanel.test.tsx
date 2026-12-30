@@ -1061,4 +1061,55 @@ describe('LarkConfigPanel profile sync UI', () => {
     };
     expect(selectDefaultReactionTriggerBotAppId([blankBot, rulesOnlyBot])).toBe('cli_rules_only');
   });
+
+  it('renders proactive reactions, inline emotions, and opt-in sticker library controls in Step 2 with zero native selects, zero virtual defaults, and zero CJK leaks in en-US (#219)', () => {
+    vi.stubGlobal('document', { body: {} });
+    const queryClient = new QueryClient();
+    const renderExpressive = (locale: 'zh-CN' | 'en-US') =>
+      renderToStaticMarkup(
+        <QueryClientProvider client={queryClient}>
+          <I18nProvider locale={locale}>
+            <TooltipProvider>
+              <SettingsDeepLinkProvider
+                activeCategory="lark"
+                deepLink={{ category: 'lark', step: 2, expandAdvancedGroup: 'lark-expressive-advanced', fieldAnchor: 'lark-expressive-config', nonce: 5 }}
+                navigateDeep={() => undefined}
+              >
+                <LarkConfigPanel agents={agents} onClose={() => undefined} embedded/>
+              </SettingsDeepLinkProvider>
+            </TooltipProvider>
+          </I18nProvider>
+        </QueryClientProvider>
+      );
+
+    const zhHtml = renderExpressive('zh-CN');
+    expect(zhHtml).toContain('data-settings-disclosure="lark-expressive-advanced"');
+    expect(zhHtml).toContain('data-testid="lark-expressive-config-section"');
+    expect(zhHtml).toContain('data-testid="lark-expressive-proactive-reactions-switch"');
+    expect(zhHtml).toContain('data-testid="lark-expressive-inline-emotions-switch"');
+    expect(zhHtml).toContain('data-testid="lark-expressive-stickers-enabled-switch"');
+    expect(zhHtml).toContain('data-testid="lark-expressive-disabled-chats-input"');
+    expect(zhHtml).toContain('主动表情与表情包库');
+    expect(zhHtml).not.toContain('跟随默认');
+    expect(zhHtml).not.toContain('<select');
+
+    const enHtml = renderExpressive('en-US');
+    const secStart = enHtml.indexOf('data-testid="lark-expressive-config-section"');
+    const secEnd = enHtml.indexOf('data-settings-disclosure="lark-gate-advanced"', secStart);
+    expect(secStart).toBeGreaterThan(-1);
+    expect(secEnd).toBeGreaterThan(secStart);
+    const enSlice = enHtml.slice(secStart, secEnd);
+    expect(enSlice).toContain('Allow Proactive Reactions');
+    expect(enSlice).toContain('Encode Native Inline Emotions');
+    expect(enSlice).toContain('Enable Outbound Sticker Library');
+    expect(enSlice).not.toContain('Follow Default');
+    expect(enSlice).not.toContain('<select');
+    // Note: the description explicitly mentions example Chinese tokens [捂脸], [赞] for Feishu users; check all other copy has no leaked CJK
+    const withoutTokenExamples = enSlice.replaceAll('[捂脸]', '').replaceAll('[赞]', '');
+    expect(withoutTokenExamples).not.toMatch(/[\u4e00-\u9fff]/);
+
+    // Settings search indexes expressive & sticker keywords
+    expect(searchSettingsItems('表情包').some(item => item.id === 'lark-bot-expressive' && item.expandAdvancedGroup === 'lark-expressive-advanced')).toBe(true);
+    expect(searchSettingsItems('sticker').some(item => item.id === 'lark-bot-expressive' && item.step === 2)).toBe(true);
+  });
 });

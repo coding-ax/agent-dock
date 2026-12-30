@@ -13,7 +13,11 @@ import type {
 } from './assistant/cli.js';
 import type { SessionSuperagentCliOptions } from './session-cli.js';
 import type {
-  LarkMessageListenCliOptions, LarkMessageReadCliOptions, LarkMessageSendCliOptions
+  LarkMessageListenCliOptions,
+  LarkMessageReactCliOptions,
+  LarkMessageReadCliOptions,
+  LarkMessageSendCliOptions,
+  LarkMessageStickerCliOptions
 } from './lark/message-cli.js';
 import type {
   LarkWatchListCliOptions, LarkWatchTestCliOptions
@@ -100,6 +104,14 @@ export interface AgentGroupCliOptions {
   idempotencyKey?: string;
   final?: boolean;
   deliverable?: boolean;
+  sticker?: string;
+  context?: string;
+  remove?: boolean;
+  reactionId?: string;
+  query?: string;
+  tag?: string[];
+  source?: string;
+  fileKey?: string;
 }
 
 export interface UpdateCliOptions {
@@ -158,6 +170,8 @@ export interface CliHandlers {
   larkMessageSend?(text: string | undefined, options: LarkMessageSendCliOptions): void | Promise<void>;
   larkMessageRead?(options: LarkMessageReadCliOptions): void | Promise<void>;
   larkMessageListen?(options: LarkMessageListenCliOptions): void | Promise<void>;
+  larkMessageReact?(messageId: string, emoji: string, options: LarkMessageReactCliOptions): void | Promise<void>;
+  larkMessageSticker?(fileKey: string, options: LarkMessageStickerCliOptions): void | Promise<void>;
   larkWatchList?(options: LarkWatchListCliOptions): void | Promise<void>;
   larkWatchTest?(ruleId: string, options: LarkWatchTestCliOptions): void | Promise<void>;
   larkAvatarSend?(options: LarkAvatarSendCliOptions): void | Promise<void>;
@@ -172,6 +186,9 @@ export interface CliHandlers {
   groupMessages?(options: AgentGroupCliOptions): void | Promise<void>;
   groupMessage?(messageId: string): void | Promise<void>;
   groupSend?(content: string, options: AgentGroupCliOptions): void | Promise<void>;
+  groupReact?(messageId: string, emoji: string, options: AgentGroupCliOptions): void | Promise<void>;
+  groupStickers?(options: AgentGroupCliOptions): void | Promise<void>;
+  groupSticker?(target: string | undefined, options: AgentGroupCliOptions): void | Promise<void>;
   groupWait?(options: AgentGroupCliOptions): void | Promise<void>;
   groupReplyMode?(mode: string): void | Promise<void>;
   sessionList?(options: SessionCliOptions): void | Promise<void>;
@@ -607,6 +624,34 @@ Examples:
   $ agent-dock lark message listen --chat oc_xxx
   $ agent-dock lark message listen --bot "发布机器人" --once
   $ agent-dock lark message listen --chat oc_xxx --timeout 30 --json`);
+  larkMessage.command('react')
+    .description('Add or remove an emoji reaction on a Lark message as a configured bot')
+    .argument('<message-id>', 'Target om_* message ID')
+    .argument('<emoji>', 'Lark emoji_type (e.g. THUMBSUP, OnIt, FACEPALM) or alias (e.g. [赞], 👍)')
+    .option('--remove', 'Remove this bot reaction instead of adding')
+    .option('--reaction-id <id>', 'Optional reaction_id when removing (auto-discovered when omitted)')
+    .option('--app <appId>', 'Select a saved bot by app ID')
+    .option('--bot <name>', 'Select a saved bot by name or app ID')
+    .option('--base-url <url>', 'Lark OpenAPI base URL; defaults to LARK_OPEN_API_BASE_URL')
+    .option('--json', 'Print one JSON object')
+    .action((messageId, emoji, options) => handlers.larkMessageReact?.(messageId, emoji, options))
+    .addHelpText('after', `
+Examples:
+  $ agent-dock lark message react om_xxx THUMBSUP
+  $ agent-dock lark message react om_xxx "[捂脸]" --json
+  $ agent-dock lark message react om_xxx THUMBSUP --remove`);
+  larkMessage.command('sticker')
+    .description('Send or reply with a native Lark sticker by observed file_key (msg_type=sticker)')
+    .argument('<file-key>', 'Observed Lark sticker file_key')
+    .option('--chat <chatId>', 'Group chat ID (oc_xxx); defaults to LARK_CHAT_ID (omitted when using --reply-to)')
+    .option('--reply-to <message-id>', 'Reply to an om_* message ID instead of sending to --chat')
+    .option('--in-thread', 'Reply inside topic/thread; requires --reply-to')
+    .option('--idempotency-key <key>', 'Stable retry key (up to 50 characters)')
+    .option('--app <appId>', 'Select a saved bot by app ID')
+    .option('--bot <name>', 'Select a saved bot by name or app ID')
+    .option('--base-url <url>', 'Lark OpenAPI base URL; defaults to LARK_OPEN_API_BASE_URL')
+    .option('--json', 'Print one JSON object')
+    .action((fileKey, options) => handlers.larkMessageSticker?.(fileKey, options));
 
   const larkWatch = lark.command('watch')
     .description('飞书智能值守监听规则列表与历史试跑（区分评估样本与实际注入上下文窗口）');
@@ -654,6 +699,8 @@ Examples:
     .option('--idempotency-key <key>', 'Stable retry key (up to 50 characters)')
     .option('--final', 'Mark this message as the final answer for the current turn (progress messages must omit it)')
     .option('--deliverable', 'Alias of --final')
+    .option('--sticker <target>', 'Optionally follow with one guarded sticker by ID/tag/query (requires bot stickersEnabled)')
+    .option('--context <text>', 'Optional context text for expressive guardrails')
     .action((content, options) => handlers.groupSend?.(content, options))
     .addHelpText('after', `
 Examples:
@@ -677,6 +724,32 @@ Final delivery:
   Only add --final (or its alias --deliverable) to the message that contains this turn's final answer.
   A --final message in the bound chat/topic/thread suppresses the automatic sync to avoid duplicates.
   Progress/status messages must omit --final so the final answer still gets synced.`);
+  group.command('react')
+    .description('Proactively add or remove an emoji reaction on a message in this Lark group')
+    .argument('<message-id>', 'Target om_* message ID in this group')
+    .argument('<emoji>', 'Lark emoji_type (e.g. THUMBSUP, OK, FACEPALM) or alias (e.g. [赞], 👍)')
+    .option('--remove', 'Remove this bot reaction instead of adding')
+    .option('--reaction-id <id>', 'Optional reaction_id when removing')
+    .option('--context <text>', 'Optional context text for serious-context guardrails')
+    .action((messageId, emoji, options) => handlers.groupReact?.(messageId, emoji, options));
+  group.command('stickers')
+    .description('List or search configured local stickers and archived native Lark sticker file_keys')
+    .option('--query <intent>', 'Search query by intent, label, filename, or tag')
+    .option('--tag <tag>', 'Filter by tag (repeatable)', collect, [])
+    .option('--source <source>', 'Asset source: local, native, or all', 'all')
+    .option('--limit <count>', 'Maximum items to return (1-100)', '20')
+    .action(options => handlers.groupStickers?.(options));
+  group.command('sticker')
+    .description('Send one sticker (local GIF/PNG/WebP via hash-deduped image upload, or native file_key via msg_type=sticker)')
+    .argument('[target]', 'Sticker ID, filename, or intent query')
+    .option('--file-key <key>', 'Send a native Lark sticker directly by observed file_key')
+    .option('--reply-to <message-id>', 'Reply to a message in this group')
+    .option('--in-thread', 'Place the reply in the topic/thread; requires --reply-to')
+    .option('--idempotency-key <key>', 'Stable retry key (up to 50 characters)')
+    .option('--final', 'Mark this message as the final answer for the current turn')
+    .option('--deliverable', 'Alias of --final')
+    .option('--context <text>', 'Optional context text for serious-context guardrails')
+    .action((target, options) => handlers.groupSticker?.(target, options));
   group.command('wait')
     .description('Wait briefly for new messages after a cursor')
     .requiredOption('--after <cursor>', 'Cursor returned by messages or wait')

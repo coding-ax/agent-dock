@@ -507,4 +507,27 @@ describe('parseLarkMessageContent', () => {
       ]]
     }))).toBe(false);
   });
+
+  it('parses inbound sticker messages into explicit non-downloadable resource references instead of generic fallback (#219)', async () => {
+    const withKey = await parseLarkMessageContent('sticker', JSON.stringify({
+      file_key: 'file_v3_sticker_abc',
+      sticker_id: 'stk_101',
+      sticker_set_id: 'set_202'
+    }));
+    expect(withKey.text).toBe('[表情包 file_key: file_v3_sticker_abc]');
+    expect(withKey.text).not.toContain('暂不支持的飞书消息');
+    expect(withKey.resources).toEqual([{
+      key: 'file_v3_sticker_abc',
+      type: 'sticker',
+      label: '表情包',
+      downloadable: false,
+      stickerId: 'stk_101',
+      stickerSetId: 'set_202'
+    }]);
+
+    const withoutKey = await parseLarkMessageContent('sticker', JSON.stringify({}));
+    expect(withoutKey.text).toContain('file_key');
+    expect(withoutKey.text).not.toContain('暂不支持的飞书消息');
+    expect(withoutKey.resources).toEqual([]);
+  });
 });

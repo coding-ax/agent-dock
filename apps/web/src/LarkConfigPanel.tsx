@@ -19,6 +19,7 @@ import {
   Regex,
   Shield,
   SlidersHorizontal,
+  Smile,
   Sparkles,
   Trash2,
   Wrench,
@@ -26,8 +27,17 @@ import {
   Zap
 } from 'lucide-react';
 import { Input, InputNumber, Switch } from 'antd';
-import { defaultLarkTraceLimit, formatLarkListeningDisabledCopy, formatModelDisplayId, validateHighRiskPattern, validateLarkAllowlistEntries } from '@agent-dock/agent-dock-shared';
-import { api, type Agent, type LarkAllowedUser, type LarkAssertionProviderType, type LarkAuthMode, type LarkBotConfig, type LarkGroupMainReplyMode, type LarkGroupSessionScope, type LarkJwtAlgorithm, type LarkMainRouteFallback, type LarkQueuedSteerMode, type LarkReactionConfirmationConfig, type LarkSessionRoute, type LarkSuperagentConfig, type LarkTurnSyncConfig } from './api';
+import {
+  MAX_LARK_EXPRESSIVE_ALLOWED_EMOJIS,
+  MAX_LARK_STICKER_SIZE_MB,
+  MIN_LARK_STICKER_SIZE_MB,
+  defaultLarkTraceLimit,
+  formatLarkListeningDisabledCopy,
+  formatModelDisplayId,
+  validateHighRiskPattern,
+  validateLarkAllowlistEntries
+} from '@agent-dock/agent-dock-shared';
+import { api, type Agent, type LarkAllowedUser, type LarkAssertionProviderType, type LarkAuthMode, type LarkBotConfig, type LarkExpressiveConfig, type LarkGroupMainReplyMode, type LarkGroupSessionScope, type LarkJwtAlgorithm, type LarkMainRouteFallback, type LarkQueuedSteerMode, type LarkReactionConfirmationConfig, type LarkSessionRoute, type LarkSuperagentConfig, type LarkTurnSyncConfig } from './api';
 import { BotAvatar } from './AgentIcon';
 import { AiFieldHeader, AiTextAssistControl, useAiFlash } from './AiTextAssist';
 import { CompactSelect } from './CompactSelect';
@@ -35,7 +45,7 @@ import { ModelSelect, buildConcreteReasoningEffortState } from './ModelSelect';
 import { DeferredMount, DeferredSkeleton } from './DeferredMount';
 import { ExitGate } from './ExitGate';
 import { HoverTooltip } from './HoverTooltip';
-import { DEFAULT_LARK_AUTH_FORM, DEFAULT_LARK_REACTION_CONFIRMATION, DEFAULT_LARK_SUPERAGENT, DEFAULT_LARK_TURN_SYNC, DEFAULT_NEW_LARK_BOT_FORM, buildLarkAuthPayload, canSaveHardGate, canToggleHardGate, hasSavedAppSecret, hasSavedPrivateKeyPem, hydrateLarkAuthForm, isLarkAuthFormReady, normalizeLarkAckEmojiForm, normalizeLarkGroupMainReplyMode, normalizeLarkGroupSessionScope, normalizeLarkMainRouteFallback, normalizeLarkReactionConfirmationForm, normalizeLarkSessionRoute, normalizeLarkSuperagentForm, normalizeLarkTurnSyncForm, resolveBotReactionTriggerConfig, resolveReasoningEffort, type LarkAuthFormState } from './lark-config-form';
+import { DEFAULT_LARK_AUTH_FORM, DEFAULT_LARK_EXPRESSIVE, DEFAULT_LARK_REACTION_CONFIRMATION, DEFAULT_LARK_SUPERAGENT, DEFAULT_LARK_TURN_SYNC, DEFAULT_NEW_LARK_BOT_FORM, buildLarkAuthPayload, canSaveHardGate, canToggleHardGate, hasSavedAppSecret, hasSavedPrivateKeyPem, hydrateLarkAuthForm, isLarkAuthFormReady, normalizeLarkAckEmojiForm, normalizeLarkExpressiveForm, normalizeLarkGroupMainReplyMode, normalizeLarkGroupSessionScope, normalizeLarkMainRouteFallback, normalizeLarkReactionConfirmationForm, normalizeLarkSessionRoute, normalizeLarkSuperagentForm, normalizeLarkTurnSyncForm, parseExpressiveDisabledChatIdsText, resolveBotReactionTriggerConfig, resolveReasoningEffort, type LarkAuthFormState } from './lark-config-form';
 import { ReactionEmojiPicker } from './ReactionEmojiPicker';
 import { useCompanion } from './companion/useCompanion';
 import { LarkRegistrationDialog } from './LarkRegistrationDialog';
@@ -302,6 +312,8 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
   const [queuedSteerFallbackToInterrupt, setQueuedSteerFallbackToInterrupt] = useState<boolean>(DEFAULT_NEW_LARK_BOT_FORM.queuedSteerFallbackToInterrupt);
   const [turnSync, setTurnSync] = useState<LarkTurnSyncConfig>(DEFAULT_LARK_TURN_SYNC);
   const [superagent, setSuperagent] = useState<LarkSuperagentConfig>(DEFAULT_LARK_SUPERAGENT);
+  const [expressive, setExpressive] = useState<LarkExpressiveConfig>(DEFAULT_LARK_EXPRESSIVE);
+  const [expressiveDisabledChatsText, setExpressiveDisabledChatsText] = useState('');
 
   // 可控展开状态：供报错定位、跨步跳转与深链精准展开
   const [displayOpen, setDisplayOpen] = useState(() => deepLink?.expandAdvancedGroup === 'lark-display-advanced');
@@ -309,6 +321,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
   const [projectBindingsOpen, setProjectBindingsOpen] = useState(() => deepLink?.expandAdvancedGroup === 'lark-workspace-projects-advanced');
   const [superagentOpen, setSuperagentOpen] = useState(() => deepLink?.expandAdvancedGroup === 'lark-superagent-advanced');
   const [agentAdvOpen, setAgentAdvOpen] = useState(() => deepLink?.expandAdvancedGroup === 'lark-agent-advanced');
+  const [expressiveOpen, setExpressiveOpen] = useState(() => deepLink?.expandAdvancedGroup === 'lark-expressive-advanced');
   const [gateAdvOpen, setGateAdvOpen] = useState(() => deepLink?.expandAdvancedGroup === 'lark-gate-advanced');
 
   const [baselineSnapshot, setBaselineSnapshot] = useState<string | null>(null);
@@ -411,6 +424,8 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
       queuedSteerFallbackToInterrupt: boolean;
       turnSync: LarkTurnSyncConfig;
       superagent: LarkSuperagentConfig;
+      expressive: LarkExpressiveConfig;
+      expressiveDisabledChatsText: string;
     }) => JSON.stringify(s),
     []
   );
@@ -449,6 +464,8 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
     const nextQueuedSteerFallback = bot ? (bot.queuedSteerMode === 'mid-turn' && bot.queuedSteerFallbackToInterrupt === true) : DEFAULT_NEW_LARK_BOT_FORM.queuedSteerFallbackToInterrupt;
     const nextTurnSync = bot?.turnSync ? normalizeLarkTurnSyncForm(bot.turnSync) : DEFAULT_LARK_TURN_SYNC;
     const nextSuperagent = bot?.superagent ? normalizeLarkSuperagentForm(bot.superagent) : DEFAULT_LARK_SUPERAGENT;
+    const nextExpressive = bot?.expressive ? normalizeLarkExpressiveForm(bot.expressive) : DEFAULT_LARK_EXPRESSIVE;
+    const nextExpressiveDisabledChatsText = nextExpressive.disabledChatIds.join(', ');
     const nextPreInjectPrompt = bot?.preInjectPrompt ?? '';
     const nextGroupToolsEnabled = bot ? bot.groupToolsEnabled : DEFAULT_NEW_LARK_BOT_FORM.groupToolsEnabled;
     const nextGroupToolsAllowSend = bot ? bot.groupToolsAllowSend : DEFAULT_NEW_LARK_BOT_FORM.groupToolsAllowSend;
@@ -495,6 +512,8 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
     setQueuedSteerFallbackToInterrupt(nextQueuedSteerFallback);
     setTurnSync(nextTurnSync);
     setSuperagent(nextSuperagent);
+    setExpressive(nextExpressive);
+    setExpressiveDisabledChatsText(nextExpressiveDisabledChatsText);
     setPreInjectPrompt(nextPreInjectPrompt);
     setGroupToolsEnabled(nextGroupToolsEnabled);
     setGroupToolsAllowSend(nextGroupToolsAllowSend);
@@ -553,7 +572,9 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
       queuedSteerMode: nextQueuedSteerMode,
       queuedSteerFallbackToInterrupt: nextQueuedSteerFallback,
       turnSync: nextTurnSync,
-      superagent: nextSuperagent
+      superagent: nextSuperagent,
+      expressive: nextExpressive,
+      expressiveDisabledChatsText: nextExpressiveDisabledChatsText
     }));
   }, [agents, serializeForm]);
 
@@ -601,7 +622,9 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
       queuedSteerMode,
       queuedSteerFallbackToInterrupt,
       turnSync,
-      superagent
+      superagent,
+      expressive,
+      expressiveDisabledChatsText
     }),
     [
       serializeForm,
@@ -647,7 +670,9 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
       queuedSteerMode,
       queuedSteerFallbackToInterrupt,
       turnSync,
-      superagent
+      superagent,
+      expressive,
+      expressiveDisabledChatsText
     ]
   );
 
@@ -740,6 +765,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
       if (deepLink.expandAdvancedGroup === 'lark-workspace-projects-advanced') setProjectBindingsOpen(true);
       if (deepLink.expandAdvancedGroup === 'lark-superagent-advanced') setSuperagentOpen(true);
       if (deepLink.expandAdvancedGroup === 'lark-agent-advanced') setAgentAdvOpen(true);
+      if (deepLink.expandAdvancedGroup === 'lark-expressive-advanced') setExpressiveOpen(true);
       if (deepLink.expandAdvancedGroup === 'lark-gate-advanced') setGateAdvOpen(true);
     };
 
@@ -840,6 +866,12 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
         superagent
       });
       qc.setQueryData(['lark-config'], larkSaved);
+      const parsedExpressiveDisabledChats = parseExpressiveDisabledChatIdsText(expressiveDisabledChatsText);
+      const expressivePayload = {
+        ...expressive,
+        stickerDir: expressive.stickerDir?.trim() || null,
+        disabledChatIds: parsedExpressiveDisabledChats.chatIds
+      };
       try {
         return await api.saveLarkConfig({
           stage: 'agent',
@@ -850,6 +882,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
           preInjectPrompt,
           groupToolsEnabled,
           groupToolsAllowSend,
+          expressive: expressivePayload,
           groupSessionScope,
           groupMainReplyMode,
           sessionRoute,
@@ -944,6 +977,10 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
 
   const pickWorkspace = useMutation({ mutationFn: api.selectDirectory, onSuccess: result => setWorkspace(result.path) });
   const pickProjectRootDir = useMutation({ mutationFn: api.selectDirectory, onSuccess: result => setProjectRootDir(result.path) });
+  const pickStickerDir = useMutation({
+    mutationFn: api.selectDirectory,
+    onSuccess: result => setExpressive(prev => ({ ...prev, stickerDir: result.path }))
+  });
   const botProjectBindings = useQuery({
     queryKey: ['lark-project-bindings', 'bot', current?.appId ?? ''],
     queryFn: () => api.larkProjectBindings({ appId: current!.appId }),
@@ -991,8 +1028,12 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
     return list;
   }, [authReady, authForm.authMode, quietReply, pushIntervalValid, traceLimitValid, L]);
 
+  const expressiveDisabledChatsParsed = useMemo(
+    () => parseExpressiveDisabledChatIdsText(expressiveDisabledChatsText),
+    [expressiveDisabledChatsText]
+  );
   const step2Errors = useMemo(() => {
-    const list: Array<{ message: string; openGate?: boolean }> = [];
+    const list: Array<{ message: string; openGate?: boolean; openExpressive?: boolean }> = [];
     if (!defaultAgentId) {
       list.push({ message: L('请先选择默认执行 Agent', 'Select a default execution Agent') });
     }
@@ -1005,6 +1046,15 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
       list.push({ message: L('已限制指定互聊机器人，请至少添加 1 个机器人名称或 ID', 'Add at least 1 allowed peer bot name or ou_ ID') });
     } else if (!peerBotsAllowed && !allowedBotsValidation.valid) {
       list.push({ message: allowedBotsValidation.invalid[0]!.message });
+    }
+    if (expressiveDisabledChatsParsed.invalid.length > 0) {
+      list.push({
+        message: L(
+          `禁用群 ID 格式无效（需以 oc_ 开头）：${expressiveDisabledChatsParsed.invalid[0]}`,
+          `Invalid disabled chat ID (must start with oc_): ${expressiveDisabledChatsParsed.invalid[0]}`
+        ),
+        openExpressive: true
+      });
     }
     if (gateEnabled && !highRiskUsersValidation.valid) {
       list.push({ message: highRiskUsersValidation.invalid[0]!.message, openGate: true });
@@ -1019,7 +1069,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
       list.push({ message: L('开启硬门禁前需先保存默认 Agent 并配置 Hook', 'Save default Agent and configure Hook before enabling Hard Gate'), openGate: true });
     }
     return list;
-  }, [defaultAgentId, restrictUsers, allowedUserNames.length, allowedUsersValidation, peerBotsAllowed, allowedBotNames.length, allowedBotsValidation, gateEnabled, highRiskUsersValidation, highRiskPatternValidation.valid, legacyHighRiskNeedsMigration, hardGateReadyToSave, L]);
+  }, [defaultAgentId, restrictUsers, allowedUserNames.length, allowedUsersValidation, peerBotsAllowed, allowedBotNames.length, allowedBotsValidation, expressiveDisabledChatsParsed.invalid, gateEnabled, highRiskUsersValidation, highRiskPatternValidation.valid, legacyHighRiskNeedsMigration, hardGateReadyToSave, L]);
 
   const larkStageValid = step1Errors.length === 0;
   const agentStageValid = Boolean(step2Errors.length === 0 && agentCapabilitiesReady);
@@ -1077,6 +1127,12 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
         focusInvalidField({ fieldId: 'lark-allowed-bots-input' });
         return true;
       }
+      if (expressiveDisabledChatsParsed.invalid.length > 0) {
+        setStep(2);
+        setExpressiveOpen(true);
+        focusInvalidField({ fieldId: 'lark-expressive-disabled-chats' });
+        return true;
+      }
       if (legacyHighRiskNeedsMigration || (gateEnabled && !highRiskUsersValidation.valid)) {
         setStep(2);
         setGateAdvOpen(true);
@@ -1119,6 +1175,7 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
     traceLimitValid,
     advancesToAgentStep,
     defaultAgentId,
+    expressiveDisabledChatsParsed.invalid.length,
     step2Errors.length
   ]);
 
@@ -1147,7 +1204,11 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
         const first = step2Errors[0]!;
         return {
           reason: first.message,
-          actionLabel: first.openGate ? L('展开门禁详情', 'Show Gate details') : L('定位填写', 'Go to field'),
+          actionLabel: first.openGate
+            ? L('展开门禁详情', 'Show Gate details')
+            : first.openExpressive
+              ? L('展开表情与表情包设置', 'Show Expressive settings')
+              : L('定位填写', 'Go to field'),
           onAction: locateFirstInvalidField
         };
       }
@@ -1333,6 +1394,28 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
   }, [superagent]);
   const authDomainCustomizedCount = (authForm.authMode === 'client_assertion' ? 1 : 0) + (authForm.domain.trim() ? 1 : 0) + (authForm.oauthBaseUrl.trim() ? 1 : 0);
   const agentAdvCustomizedCount = (preInjectPrompt.trim() ? 1 : 0) + (groupToolsEnabled !== DEFAULT_NEW_LARK_BOT_FORM.groupToolsEnabled ? 1 : 0) + (groupToolsAllowSend !== DEFAULT_NEW_LARK_BOT_FORM.groupToolsAllowSend ? 1 : 0);
+  const expressiveCustomizedCount = useMemo(() => {
+    let n = 0;
+    if (expressive.proactiveReactionsEnabled !== DEFAULT_LARK_EXPRESSIVE.proactiveReactionsEnabled) n++;
+    if (expressive.inlineEmotionsEnabled !== DEFAULT_LARK_EXPRESSIVE.inlineEmotionsEnabled) n++;
+    if (expressive.stickersEnabled !== DEFAULT_LARK_EXPRESSIVE.stickersEnabled) n++;
+    if (expressive.lightActionProtocolEnabled !== DEFAULT_LARK_EXPRESSIVE.lightActionProtocolEnabled) n++;
+    if (expressive.stickerDir?.trim()) n++;
+    if (expressive.archiveObservedStickers !== DEFAULT_LARK_EXPRESSIVE.archiveObservedStickers) n++;
+    if (expressive.allowedReactionEmojis.length > 0) n++;
+    if (expressiveDisabledChatsText.trim()) n++;
+    if (expressive.disableStickersInFormalChats !== DEFAULT_LARK_EXPRESSIVE.disableStickersInFormalChats) n++;
+    if (expressive.suppressOnSeriousContext !== DEFAULT_LARK_EXPRESSIVE.suppressOnSeriousContext) n++;
+    if (
+      expressive.reactionCooldownSeconds !== DEFAULT_LARK_EXPRESSIVE.reactionCooldownSeconds
+      || expressive.reactionMaxPer10Min !== DEFAULT_LARK_EXPRESSIVE.reactionMaxPer10Min
+      || expressive.stickerCooldownSeconds !== DEFAULT_LARK_EXPRESSIVE.stickerCooldownSeconds
+      || expressive.stickerMaxPer10Min !== DEFAULT_LARK_EXPRESSIVE.stickerMaxPer10Min
+      || expressive.dedupeWindowSeconds !== DEFAULT_LARK_EXPRESSIVE.dedupeWindowSeconds
+      || expressive.maxStickerSizeMb !== DEFAULT_LARK_EXPRESSIVE.maxStickerSizeMb
+    ) n++;
+    return n;
+  }, [expressive, expressiveDisabledChatsText]);
   const gateAdvCustomizedCount = (gateEnabled ? 1 : 0) + (hardGateEnabled ? 1 : 0) + (highRiskPattern.trim() ? 1 : 0) + (highRiskAllowedUserNames.length > 0 ? 1 : 0);
 
   const selectedAgent = agents.find(agent => agent.id === defaultAgentId);
@@ -2800,6 +2883,277 @@ export function LarkConfigPanel({ agents, onClose, onOpenRegexTriggers, embedded
                       </Suspense>
                     </InlineErrorBoundary>
                     <p className="mt-1 text-[12px] leading-5 text-zinc-400">{L("每轮飞书对话都会在用户请求前隐式注入，不会在 Agent 聊天记录中重复显示为用户消息。", "Implicitly prepended to every Lark turn without duplicating in user chat history.")}</p>
+                  </div>
+                </div>
+              </SettingsDisclosureSection>
+
+              {/* Step 2 折叠高级区 #4：主动表情、行内表情与表情包库 */}
+              <SettingsDisclosureSection
+                groupId="lark-expressive-advanced"
+                icon={Smile}
+                title={L('主动表情与表情包库', 'Proactive Reactions & Stickers')}
+                description={L('配置主动表情回应、原生行内表情、本地/原生表情包库与防刷护栏。', 'Configure proactive reactions, native inline emotions, sticker library, and anti-spam guardrails.')}
+                open={expressiveOpen}
+                onOpenChange={setExpressiveOpen}
+                customizedCount={expressiveCustomizedCount}
+                summaryChips={[
+                  expressive.proactiveReactionsEnabled ? L('主动表情开', 'Reactions On') : L('主动表情关', 'Reactions Off'),
+                  expressive.inlineEmotionsEnabled ? L('行内表情开', 'Inline Emotions On') : L('行内表情关', 'Inline Emotions Off'),
+                  expressive.stickersEnabled ? L('表情包库开', 'Stickers On') : L('表情包库关', 'Stickers Off')
+                ]}
+              >
+                <div className="overflow-hidden rounded-xl border border-zinc-200 bg-white" data-settings-field="lark-expressive-config" data-testid="lark-expressive-config-section">
+                  <SettingRow
+                    inline
+                    title={L("允许 Agent 主动回应表情", "Allow Proactive Reactions")}
+                    description={L("开启后可通过群工具对消息添加或撤回表情回应，受下方白名单、冷却与限频约束。", "Allows adding or removing reactions via group tools, bounded by allowlist, cooldown, and rate limits.")}
+                  >
+                    <Switch
+                      className="shrink-0"
+                      size="small"
+                      data-testid="lark-expressive-proactive-reactions-switch"
+                      aria-label={L("允许 Agent 主动回应表情", "Allow Proactive Reactions")}
+                      checked={expressive.proactiveReactionsEnabled}
+                      onChange={checked => setExpressive(prev => ({ ...prev, proactiveReactionsEnabled: checked }))}
+                    />
+                  </SettingRow>
+
+                  <div className="border-t border-zinc-100">
+                    <SettingRow
+                      inline
+                      title={L("出站原生行内表情编码", "Encode Native Inline Emotions")}
+                      description={L("正文中出现 [捂脸]、[赞] 等飞书表情时转为原生富文本表情，不支持时自动回退 Emoji。", "Encodes [捂脸], [赞], and other known tokens as native Lark post emotions, falling back to Unicode if unsupported.")}
+                    >
+                      <Switch
+                        className="shrink-0"
+                        size="small"
+                        data-testid="lark-expressive-inline-emotions-switch"
+                        aria-label={L("出站原生行内表情编码", "Encode Native Inline Emotions")}
+                        checked={expressive.inlineEmotionsEnabled}
+                        onChange={checked => setExpressive(prev => ({ ...prev, inlineEmotionsEnabled: checked }))}
+                      />
+                    </SettingRow>
+                  </div>
+
+                  <div className="border-t border-zinc-100">
+                    <SettingRow
+                      inline
+                      title={L("启用表情包库与出站发送", "Enable Outbound Sticker Library")}
+                      description={L("默认关闭；开启后可按意图检索并发送本地 GIF/PNG/WebP 或已归档的飞书原生表情包。", "Off by default; enables intent search and sending local GIF/PNG/WebP assets or archived native stickers.")}
+                    >
+                      <Switch
+                        className="shrink-0"
+                        size="small"
+                        data-testid="lark-expressive-stickers-enabled-switch"
+                        aria-label={L("启用表情包库与出站发送", "Enable Outbound Sticker Library")}
+                        checked={expressive.stickersEnabled}
+                        onChange={checked => setExpressive(prev => ({ ...prev, stickersEnabled: checked }))}
+                      />
+                    </SettingRow>
+
+                    {expressive.stickersEnabled && (
+                      <div className="space-y-3 border-t border-zinc-100 px-4 py-3.5">
+                        <div data-settings-field="lark-expressive-sticker-dir">
+                          <span className="text-[12px] font-medium text-zinc-700">{L("本地表情包目录", "Local Sticker Directory")}</span>
+                          <div className="mt-1.5 flex items-center gap-2">
+                            <Input
+                              size="large"
+                              data-testid="lark-expressive-sticker-dir-input"
+                              value={expressive.stickerDir ?? ''}
+                              onChange={event => setExpressive(prev => ({ ...prev, stickerDir: event.target.value }))}
+                              placeholder={L(".agentdock/stickers 或本地绝对路径（支持 GIF / PNG / WebP）", ".agentdock/stickers or absolute path (GIF / PNG / WebP)")}
+                              className="font-mono text-[16px] sm:text-[12px]"
+                            />
+                            <button
+                              type="button"
+                              disabled={!capabilities.data?.directoryPicker || pickStickerDir.isPending}
+                              onClick={() => pickStickerDir.mutate()}
+                              className="flex h-11 shrink-0 items-center gap-1.5 rounded-xl border border-zinc-300 bg-white px-3 text-[12.5px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:cursor-not-allowed disabled:opacity-40 sm:h-10 sm:rounded-lg sm:text-[12px]"
+                            >
+                              <FolderOpen size={14} className="sm:h-[13px] sm:w-[13px]"/>
+                              {capabilities.data?.directoryPicker ? L("选择", "Browse") : L("仅支持 Mac", "macOS only")}
+                            </button>
+                          </div>
+                          <p className="mt-1 text-[12px] leading-5 text-zinc-400">{L("可选在目录中放置 stickers.json 标注标签；上传前会自动按文件内容哈希去重并校验体积。", "Optional stickers.json adds tags; uploads are hash-deduped and size-checked automatically.")}</p>
+                        </div>
+
+                        <div className="border-t border-zinc-100 pt-2">
+                          <SettingRow
+                            inline
+                            title={L("归档入站原生表情包", "Archive Observed Native Stickers")}
+                            description={L("收到飞书原生表情包时记录其标识供后续原生重发；飞书暂不支持下载表情包原图。", "Caches observed native sticker IDs from inbound chats for native resend; Lark does not allow downloading sticker binaries.")}
+                          >
+                            <Switch
+                              className="shrink-0"
+                              size="small"
+                              data-testid="lark-expressive-archive-observed-switch"
+                              aria-label={L("归档入站原生表情包", "Archive Observed Native Stickers")}
+                              checked={expressive.archiveObservedStickers}
+                              onChange={checked => setExpressive(prev => ({ ...prev, archiveObservedStickers: checked }))}
+                            />
+                          </SettingRow>
+                          <SettingRow
+                            inline
+                            title={L("启用轻动作回复协议", "Enable Light-Action Protocol")}
+                            description={L("自动回复默认关闭；开启后提示 Agent 可在轻松语境选择纯文本、仅贴表情或文本配 1 张表情包。", "Off by default; guides the Agent to choose text-only, reaction-only, or text + 1 sticker in casual chats.")}
+                          >
+                            <Switch
+                              className="shrink-0"
+                              size="small"
+                              data-testid="lark-expressive-light-action-switch"
+                              aria-label={L("启用轻动作回复协议", "Enable Light-Action Protocol")}
+                              checked={expressive.lightActionProtocolEnabled}
+                              onChange={checked => setExpressive(prev => ({ ...prev, lightActionProtocolEnabled: checked }))}
+                            />
+                          </SettingRow>
+                          <SettingRow
+                            inline
+                            title={L("告警、故障、评审与公告群禁用表情包", "Disable Stickers in Formal Chats")}
+                            description={L("群名命中告警、事故、值守、评审或公告关键词时自动拦截表情包。", "Automatically blocks stickers in alert, incident, on-call, review, or announcement chats.")}
+                          >
+                            <Switch
+                              className="shrink-0"
+                              size="small"
+                              data-testid="lark-expressive-formal-chats-switch"
+                              aria-label={L("告警、故障、评审与公告群禁用表情包", "Disable Stickers in Formal Chats")}
+                              checked={expressive.disableStickersInFormalChats}
+                              onChange={checked => setExpressive(prev => ({ ...prev, disableStickersInFormalChats: checked }))}
+                            />
+                          </SettingRow>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="border-t border-zinc-100">
+                    <SettingRow
+                      inline
+                      title={L("严重故障与报错语境抑制", "Suppress on Serious or Error Context")}
+                      description={L("消息涉及线上故障、资损、严重报错时自动拦截表情包与玩梗表情，仅放行克制确认表情。", "Suppresses stickers and playful reactions during outages or critical errors while keeping restrained acks.")}
+                    >
+                      <Switch
+                        className="shrink-0"
+                        size="small"
+                        data-testid="lark-expressive-serious-context-switch"
+                        aria-label={L("严重故障与报错语境抑制", "Suppress on Serious or Error Context")}
+                        checked={expressive.suppressOnSeriousContext}
+                        onChange={checked => setExpressive(prev => ({ ...prev, suppressOnSeriousContext: checked }))}
+                      />
+                    </SettingRow>
+                  </div>
+
+                  <div className="space-y-3 border-t border-zinc-100 px-4 py-3.5">
+                    <div>
+                      <span className="text-[12px] font-medium text-zinc-700">{L("允许的主动回应表情", "Allowed Proactive Reaction Emojis")} <span className="font-normal text-zinc-400">{L("留空表示不限制", "Empty allows all valid emojis")}</span></span>
+                      <div className="mt-1.5" data-testid="lark-expressive-allowed-emojis-field">
+                        <ReactionEmojiPicker
+                          multiple
+                          values={expressive.allowedReactionEmojis}
+                          max={MAX_LARK_EXPRESSIVE_ALLOWED_EMOJIS}
+                          onChange={codes => setExpressive(prev => ({ ...prev, allowedReactionEmojis: codes }))}
+                          triggerPlaceholder={L("选择允许的表情（可多选）", "Choose allowed emojis (multi-select)")}
+                          triggerManageLabel={L("管理允许的表情", "Manage allowed emojis")}
+                          testId="lark-expressive-allowed-emojis-picker"
+                          ariaLabel={L("允许的主动回应表情", "Allowed Proactive Reaction Emojis")}
+                        />
+                      </div>
+                    </div>
+
+                    <div data-validation-field="lark-expressive-disabled-chats">
+                      <span className="text-[12px] font-medium text-zinc-700">{L("禁用主动表情与表情包的群 ID", "Disabled Group Chat IDs")} <span className="font-normal text-zinc-400">{L("逗号分隔 oc_*", "Comma-separated oc_*")}</span></span>
+                      <Input
+                        size="large"
+                        data-testid="lark-expressive-disabled-chats-input"
+                        value={expressiveDisabledChatsText}
+                        status={expressiveDisabledChatsParsed.invalid.length > 0 ? 'error' : undefined}
+                        onChange={event => {
+                          const nextText = event.target.value;
+                          setExpressiveDisabledChatsText(nextText);
+                          const parsed = parseExpressiveDisabledChatIdsText(nextText);
+                          setExpressive(prev => ({ ...prev, disabledChatIds: parsed.chatIds }));
+                        }}
+                        placeholder={L("例如：oc_alert_prod, oc_release_announce", "e.g. oc_alert_prod, oc_release_announce")}
+                        className="mt-1.5 font-mono text-[16px] sm:text-[12px]"
+                      />
+                      {expressiveDisabledChatsParsed.invalid.length > 0 && (
+                        <InlineFieldError
+                          message={L(
+                            `以下群 ID 格式无效（必须以 oc_ 开头）：${expressiveDisabledChatsParsed.invalid.join('、')}`,
+                            `Invalid chat ID(s) (must start with oc_): ${expressiveDisabledChatsParsed.invalid.join(', ')}`
+                          )}
+                          testId="lark-expressive-disabled-chats-error"
+                        />
+                      )}
+                    </div>
+
+                    <div className="grid grid-cols-1 gap-3 border-t border-zinc-100 pt-3 sm:grid-cols-3">
+                      <label className="block">
+                        <span className="block text-[12px] font-medium text-zinc-700">{L("表情冷却（秒）", "Reaction Cooldown (s)")}</span>
+                        <InputNumber
+                          min={0}
+                          max={3600}
+                          precision={0}
+                          value={expressive.reactionCooldownSeconds}
+                          onChange={val => setExpressive(prev => ({ ...prev, reactionCooldownSeconds: typeof val === 'number' ? val : DEFAULT_LARK_EXPRESSIVE.reactionCooldownSeconds }))}
+                          className="mt-1.5 !w-full font-mono"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="block text-[12px] font-medium text-zinc-700">{L("表情 10 分钟上限", "Reactions / 10 min")}</span>
+                        <InputNumber
+                          min={1}
+                          max={100}
+                          precision={0}
+                          value={expressive.reactionMaxPer10Min}
+                          onChange={val => setExpressive(prev => ({ ...prev, reactionMaxPer10Min: typeof val === 'number' ? val : DEFAULT_LARK_EXPRESSIVE.reactionMaxPer10Min }))}
+                          className="mt-1.5 !w-full font-mono"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="block text-[12px] font-medium text-zinc-700">{L("短窗去重（秒）", "Dedupe Window (s)")}</span>
+                        <InputNumber
+                          min={0}
+                          max={3600}
+                          precision={0}
+                          value={expressive.dedupeWindowSeconds}
+                          onChange={val => setExpressive(prev => ({ ...prev, dedupeWindowSeconds: typeof val === 'number' ? val : DEFAULT_LARK_EXPRESSIVE.dedupeWindowSeconds }))}
+                          className="mt-1.5 !w-full font-mono"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="block text-[12px] font-medium text-zinc-700">{L("表情包冷却（秒）", "Sticker Cooldown (s)")}</span>
+                        <InputNumber
+                          min={0}
+                          max={3600}
+                          precision={0}
+                          value={expressive.stickerCooldownSeconds}
+                          onChange={val => setExpressive(prev => ({ ...prev, stickerCooldownSeconds: typeof val === 'number' ? val : DEFAULT_LARK_EXPRESSIVE.stickerCooldownSeconds }))}
+                          className="mt-1.5 !w-full font-mono"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="block text-[12px] font-medium text-zinc-700">{L("表情包 10 分钟上限", "Stickers / 10 min")}</span>
+                        <InputNumber
+                          min={1}
+                          max={50}
+                          precision={0}
+                          value={expressive.stickerMaxPer10Min}
+                          onChange={val => setExpressive(prev => ({ ...prev, stickerMaxPer10Min: typeof val === 'number' ? val : DEFAULT_LARK_EXPRESSIVE.stickerMaxPer10Min }))}
+                          className="mt-1.5 !w-full font-mono"
+                        />
+                      </label>
+                      <label className="block">
+                        <span className="block text-[12px] font-medium text-zinc-700">{L("表情包体积上限（MB）", "Max Sticker Size (MB)")}</span>
+                        <InputNumber
+                          min={MIN_LARK_STICKER_SIZE_MB}
+                          max={MAX_LARK_STICKER_SIZE_MB}
+                          precision={0}
+                          value={expressive.maxStickerSizeMb}
+                          onChange={val => setExpressive(prev => ({ ...prev, maxStickerSizeMb: typeof val === 'number' ? val : DEFAULT_LARK_EXPRESSIVE.maxStickerSizeMb }))}
+                          className="mt-1.5 !w-full font-mono"
+                        />
+                      </label>
+                    </div>
                   </div>
                 </div>
               </SettingsDisclosureSection>

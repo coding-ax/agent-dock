@@ -27,6 +27,7 @@ import {
   type StoredLarkConfig
 } from './config.js';
 import { isCard2DowngradedShell, parseLarkMessageContent, type LarkMessageResource } from './message-content.js';
+import { archiveObservedLarkSticker } from './sticker-library.js';
 import {
   boundLarkCardElements,
   buildInteractionSourceLarkBadge,
@@ -919,6 +920,10 @@ async function materializeLarkResources(messageId: string, prompt: string, resou
   const directory = join(tmpdir(), 'agent-dock', 'lark-resources', messageId.replace(/[^a-zA-Z0-9_-]/g, '_'));
   const notes: string[] = [];
   for (const resource of resources) {
+    if (resource.type === 'sticker' || resource.downloadable === false) {
+      notes.push(`- 飞书原生表情包（file_key: ${resource.key}）：飞书开放平台暂不支持通过机器人接口下载表情包原图，已保留该 file_key 引用（若机器人开启原生表情包归档，后续可通过表情包工具以原生 sticker 重发）。`);
+      continue;
+    }
     try {
       const downloaded = await service.downloadMessageResource(resource.messageId ?? messageId, resource.key, resource.type);
       await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -3178,6 +3183,27 @@ export class LarkMessageCoordinator {
     // 防自激循环：本机器人发出的任何消息（全轮次同步卡片/文本、group send 等）绝不可反向唤醒自己。
     if (this.botOpenId && event.senderOpenId && event.senderOpenId === this.botOpenId) return;
     if (this.turnTracker?.isOutboundMessage(event.messageId)) return;
+
+    // 入站原生 sticker 归档（opt-in）：仅当管理员开启 archiveObservedStickers 时记录 file_key 供原生重发。
+    if (event.messageType === 'sticker' && config.expressive?.archiveObservedStickers === true && this.configRepository) {
+      try {
+        const parsedSticker = JSON.parse(event.content) as Record<string, unknown>;
+        const fileKey = String(parsedSticker?.file_key ?? '').trim();
+        if (fileKey) {
+          const stickerId = String(parsedSticker?.sticker_id ?? '').trim() || undefined;
+          const stickerSetId = String(parsedSticker?.sticker_set_id ?? '').trim() || undefined;
+          await archiveObservedLarkSticker(this.configRepository, config.appId, {
+            fileKey,
+            chatId: event.chatId,
+            messageId: event.messageId,
+            ...(stickerId ? { stickerId } : {}),
+            ...(stickerSetId ? { stickerSetId } : {})
+          }).catch(error => {
+            this.log.warn({ error, appId: config.appId, messageId: event.messageId }, '归档入站飞书原生表情包 file_key 失败');
+          });
+        }
+      } catch { /* 非 JSON sticker 载荷忽略归档，不影响主流程 */ }
+    }
 
     // 唤醒判定以 open_id 为主（机器人被 @ 时飞书回调给的也是 open_id），
     // 并兼容极端情况下携带 app_id 的形态。@ 唤不醒时先看下面那条日志里的原始 mentions。

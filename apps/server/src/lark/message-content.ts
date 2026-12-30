@@ -1,4 +1,4 @@
-export type LarkResourceType = 'image' | 'file';
+export type LarkResourceType = 'image' | 'file' | 'sticker';
 
 export interface LarkMessageResource {
   /** 引用附件必须从原始消息下载，而非当前回复。 */
@@ -7,6 +7,10 @@ export interface LarkMessageResource {
   type: LarkResourceType;
   label: string;
   fileName?: string;
+  /** 飞书开放平台 `im/v1/messages/:id/resources/:key` 明确不支持下载 sticker 表情包原图；false 时跳过下载并保留 file_key 供原生重发。 */
+  downloadable?: boolean;
+  stickerId?: string;
+  stickerSetId?: string;
 }
 
 export interface ParsedLarkMessage {
@@ -215,6 +219,7 @@ export function isCard2DowngradedShell(contentOrParsed: string | Record<string, 
 }
 
 function resourceLabel(type: LarkResourceType, fileName?: string) {
+  if (type === 'sticker') return fileName?.trim() ? `表情包「${fileName.trim()}」` : '表情包';
   if (fileName?.trim()) return `${type === 'image' ? '图片' : '文件'}「${fileName.trim()}」`;
   return type === 'image' ? '图片' : '文件';
 }
@@ -360,6 +365,24 @@ export async function parseLarkMessageContent(
     if (tag === 'file' || tag === 'media' || tag === 'audio' || tag === 'video') {
       return addResource('file', node.file_key, node.file_name ?? node.name);
     }
+    if (tag === 'sticker') {
+      const fileKey = String(node.file_key ?? '').trim();
+      if (!fileKey) return '[表情包]';
+      if (!seenResources.has(`sticker:${fileKey}`)) {
+        seenResources.add(`sticker:${fileKey}`);
+        const stickerId = String(node.sticker_id ?? '').trim() || undefined;
+        const stickerSetId = String(node.sticker_set_id ?? '').trim() || undefined;
+        resources.push({
+          key: fileKey,
+          type: 'sticker',
+          label: '表情包',
+          downloadable: false,
+          ...(stickerId ? { stickerId } : {}),
+          ...(stickerSetId ? { stickerSetId } : {})
+        });
+      }
+      return `[表情包 file_key: ${fileKey}]`;
+    }
     if (tag === 'emotion') return String(node.emoji_type ?? node.text ?? '[表情]');
     return renderNode(
       node.children ?? node.elements ?? property?.children ?? property?.elements ?? node.content ?? node.text ?? property?.content ?? property?.text ?? ''
@@ -410,6 +433,26 @@ export async function parseLarkMessageContent(
   if (['file', 'audio', 'media', 'video'].includes(messageType)) {
     const marker = addResource('file', parsed?.file_key, parsed?.file_name ?? parsed?.name);
     return { text: marker || `收到一条飞书${messageType}消息，但消息中没有可读取的资源标识。`, resources };
+  }
+  if (messageType === 'sticker') {
+    const fileKey = String(parsed?.file_key ?? '').trim();
+    const stickerId = String(parsed?.sticker_id ?? '').trim() || undefined;
+    const stickerSetId = String(parsed?.sticker_set_id ?? '').trim() || undefined;
+    if (fileKey) {
+      if (!seenResources.has(`sticker:${fileKey}`)) {
+        seenResources.add(`sticker:${fileKey}`);
+        resources.push({
+          key: fileKey,
+          type: 'sticker',
+          label: '表情包',
+          downloadable: false,
+          ...(stickerId ? { stickerId } : {}),
+          ...(stickerSetId ? { stickerSetId } : {})
+        });
+      }
+      return { text: `[表情包 file_key: ${fileKey}]`, resources };
+    }
+    return { text: '收到一条飞书表情包消息，但消息中未包含可用的 file_key 标识（飞书开放平台暂不支持通过机器人接口下载表情包原图）。', resources };
   }
 
   if (messageType === 'merge_forward') {

@@ -1,10 +1,17 @@
 import { existsSync } from 'node:fs';
-import { readEnvString } from '@agent-dock/agent-dock-shared';
+import {
+  encodeLarkTextWithEmotions,
+  fallbackLarkPostEmotions,
+  postContentHasEmotionElements,
+  readEnvString,
+  resolveLarkReactionEmojiInput
+} from '@agent-dock/agent-dock-shared';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import { resolveDatabasePath } from '../session-cli.js';
 import { collectLarkSecrets, redactLarkCredentials, toLarkBotAuthInput } from './auth.js';
 import { readLarkConfigs, type StoredLarkConfig } from './config.js';
 import { parseLarkMessageContent } from './message-content.js';
+import { isValidLarkStickerFileKey } from './sticker-library.js';
 import {
   createLarkCardService,
   LarkServiceError,
@@ -43,6 +50,20 @@ export interface LarkMessageListenCliOptions extends LarkMessageBotOptions {
   chat?: string;
   timeout?: string;
   once?: boolean;
+  json?: boolean;
+}
+
+export interface LarkMessageReactCliOptions extends LarkMessageBotOptions {
+  remove?: boolean;
+  reactionId?: string;
+  json?: boolean;
+}
+
+export interface LarkMessageStickerCliOptions extends LarkMessageBotOptions {
+  chat?: string;
+  replyTo?: string;
+  inThread?: boolean;
+  idempotencyKey?: string;
   json?: boolean;
 }
 
@@ -188,7 +209,7 @@ export function redactLarkSecret(message: string, appSecret?: string, extraSecre
   return redactLarkCredentials(message, [appSecret, ...extraSecrets]);
 }
 
-export function larkMessageCliError(error: unknown, action: 'send' | 'read' | 'listen', bot: Pick<ResolvedLarkMessageBot, 'appId' | 'appSecret' | 'config'>): Error {
+export function larkMessageCliError(error: unknown, action: 'send' | 'read' | 'listen' | 'react', bot: Pick<ResolvedLarkMessageBot, 'appId' | 'appSecret' | 'config'>): Error {
   const raw = error instanceof Error ? error.message : String(error);
   let message = redactLarkSecret(raw, bot.appSecret, collectLarkSecrets(bot.config));
   const lower = raw.toLowerCase();
@@ -199,9 +220,11 @@ export function larkMessageCliError(error: unknown, action: 'send' | 'read' | 'l
   } else if (/permission|scope|99991672|230002|230013|forbidden/.test(lower)) {
     message += action === 'read'
       ? '\n请确认机器人已加入该群，并具备读取群消息的权限（im:message:readonly 或等价权限）。'
-      : action === 'send'
-        ? '\n请确认机器人已加入该群，并具备以机器人身份发消息的权限（im:message:send_as_bot）。'
-        : '\n请确认应用已开通接收飞书消息事件的长连接权限。';
+      : action === 'react'
+        ? '\n请确认机器人已加入消息所在会话，并具备表情回复读写权限（im:message.reactions:write_only / im:message.reactions:read）。'
+        : action === 'send'
+          ? '\n请确认机器人已加入该群，并具备以机器人身份发消息的权限（im:message:send_as_bot）。'
+          : '\n请确认应用已开通接收飞书消息事件的长连接权限。';
   }
   return new Error(message);
 }
@@ -230,12 +253,17 @@ export async function readMessageText(
   return text;
 }
 
-export function buildLarkPostContent(text: string) {
+export function buildLarkPostContent(text: string, options: { encodeEmotions?: boolean } = {}) {
+  const encodeEmotions = options.encodeEmotions !== false;
   const paragraphs = text.split(/\n{2,}/).map(paragraph => paragraph.trim()).filter(Boolean);
   return {
     zh_cn: {
       title: '',
-      content: paragraphs.map(paragraph => [{ tag: 'text', text: paragraph }])
+      content: paragraphs.map(paragraph => (
+        encodeEmotions
+          ? encodeLarkTextWithEmotions(paragraph)
+          : [{ tag: 'text', text: paragraph }]
+      ))
     }
   };
 }
@@ -258,10 +286,31 @@ export async function runLarkMessageSend(
       : { appId: bot.appId, appSecret: bot.appSecret, baseUrl: bot.baseUrl }
   );
   let result: LarkMessageResult;
+  let emotionFallbackUsed = false;
   try {
-    result = format === 'post'
-      ? await service.sendPost({ chatId, content: buildLarkPostContent(text), ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}) })
-      : await service.sendText({ chatId, text, ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}) });
+    if (format === 'post') {
+      const postContent = buildLarkPostContent(text);
+      try {
+        result = await service.sendPost({ chatId, content: postContent, ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}) });
+      } catch (error) {
+        if (
+          postContentHasEmotionElements(postContent)
+          && error instanceof LarkServiceError
+          && (Number(error.details?.upstreamCode) === 230001 || /emotion|emoji_type/i.test(error.message))
+        ) {
+          emotionFallbackUsed = true;
+          result = await service.sendPost({
+            chatId,
+            content: fallbackLarkPostEmotions(postContent, 'unicode'),
+            ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {})
+          });
+        } else {
+          throw error;
+        }
+      }
+    } else {
+      result = await service.sendText({ chatId, text, ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {}) });
+    }
   } catch (error) {
     throw larkMessageCliError(error, 'send', bot);
   }
@@ -272,10 +321,162 @@ export async function runLarkMessageSend(
     bot: bot.name,
     chatId: result.chatId ?? chatId,
     messageId: result.messageId,
-    format
+    format,
+    ...(emotionFallbackUsed ? { emotionFallbackUsed: true } : {})
   };
   if (options.json) return `${JSON.stringify(payload)}\n`;
   return `已通过 ${bot.name} (${bot.appId}) 发送到 ${payload.chatId}：${payload.messageId}\n`;
+}
+
+export async function runLarkMessageReact(
+  messageIdRaw: string,
+  emojiRaw: string,
+  options: LarkMessageReactCliOptions = {},
+  deps: LarkMessageCliDeps = {}
+): Promise<string> {
+  const bot = await resolveLarkMessageBot(options, deps);
+  const messageId = messageIdRaw?.trim();
+  if (!messageId || !messageId.startsWith('om_')) {
+    throw new Error(`消息 ID 必须以 om_ 开头，收到：${messageIdRaw ?? ''}`);
+  }
+  const emojiType = resolveLarkReactionEmojiInput(emojiRaw);
+  if (!emojiType) {
+    throw new Error(`无效的飞书表情代码：${emojiRaw ?? ''}。请传入飞书官方 emoji_type（如 THUMBSUP、OnIt、FACEPALM）或常见表情（如 [赞]、👍）。`);
+  }
+  const service = createLarkCardService(
+    envOf(deps),
+    deps.fetcher ?? globalThis.fetch,
+    bot.config
+      ? toLarkBotAuthInput(bot.config, options.baseUrl?.trim() || undefined)
+      : { appId: bot.appId, appSecret: bot.appSecret, baseUrl: bot.baseUrl }
+  );
+
+  try {
+    if (options.remove) {
+      let reactionId = options.reactionId?.trim();
+      if (!reactionId) {
+        let botOpenId: string | undefined;
+        try { botOpenId = (await service.getBotInfo()).openId; } catch { /* ignore */ }
+        let pageToken: string | undefined;
+        for (let page = 0; page < 5 && !reactionId; page += 1) {
+          const listed = await service.listReactions(messageId, {
+            reactionType: emojiType,
+            pageSize: 50,
+            ...(pageToken ? { pageToken } : {})
+          });
+          const own = listed.items.find(item => (
+            item.emojiType.toLowerCase() === emojiType.toLowerCase()
+            && (
+              item.operatorId === bot.appId
+              || (botOpenId && item.operatorId === botOpenId)
+              || (item.operatorType === 'app' && !item.operatorId)
+            )
+          ));
+          reactionId = own?.reactionId;
+          if (!listed.hasMore || !listed.pageToken) break;
+          pageToken = listed.pageToken;
+        }
+      }
+      if (!reactionId) {
+        const payload = {
+          ok: true,
+          action: 'lark.message.react.remove',
+          appId: bot.appId,
+          bot: bot.name,
+          messageId,
+          emojiType,
+          removed: false,
+          alreadyAbsent: true
+        };
+        if (options.json) return `${JSON.stringify(payload)}\n`;
+        return `消息 ${messageId} 上未找到当前机器人添加的 ${emojiType} 表情回应（无需移除）。\n`;
+      }
+      await service.deleteReaction(messageId, reactionId);
+      const payload = {
+        ok: true,
+        action: 'lark.message.react.remove',
+        appId: bot.appId,
+        bot: bot.name,
+        messageId,
+        emojiType,
+        reactionId,
+        removed: true
+      };
+      if (options.json) return `${JSON.stringify(payload)}\n`;
+      return `已通过 ${bot.name} (${bot.appId}) 移除消息 ${messageId} 上的 ${emojiType} 表情回应（${reactionId}）。\n`;
+    }
+
+    const added = await service.addReaction(messageId, emojiType);
+    const payload = {
+      ok: true,
+      action: 'lark.message.react.add',
+      appId: bot.appId,
+      bot: bot.name,
+      messageId: added.messageId,
+      emojiType: added.emojiType,
+      reactionId: added.reactionId
+    };
+    if (options.json) return `${JSON.stringify(payload)}\n`;
+    return `已通过 ${bot.name} (${bot.appId}) 给消息 ${added.messageId} 添加 ${added.emojiType} 表情回应（${added.reactionId}）。\n`;
+  } catch (error) {
+    throw larkMessageCliError(error, 'react', bot);
+  }
+}
+
+export async function runLarkMessageSticker(
+  fileKeyRaw: string,
+  options: LarkMessageStickerCliOptions = {},
+  deps: LarkMessageCliDeps = {}
+): Promise<string> {
+  const bot = await resolveLarkMessageBot(options, deps);
+  const fileKey = fileKeyRaw?.trim();
+  if (!isValidLarkStickerFileKey(fileKey)) {
+    throw new Error(`无效的飞书表情包 file_key：${fileKeyRaw ?? ''}`);
+  }
+  const replyTo = options.replyTo?.trim();
+  if (options.inThread && !replyTo) {
+    throw new Error('--in-thread 必须与 --reply-to <om_*> 同用。');
+  }
+  if (replyTo && !replyTo.startsWith('om_')) {
+    throw new Error(`--reply-to 必须以 om_ 开头，收到：${replyTo}`);
+  }
+  const chatId = replyTo ? undefined : requiredChatId(options, deps);
+  const service = createLarkCardService(
+    envOf(deps),
+    deps.fetcher ?? globalThis.fetch,
+    bot.config
+      ? toLarkBotAuthInput(bot.config, options.baseUrl?.trim() || undefined)
+      : { appId: bot.appId, appSecret: bot.appSecret, baseUrl: bot.baseUrl }
+  );
+  let result: LarkMessageResult;
+  try {
+    result = replyTo
+      ? await service.replySticker({
+          messageId: replyTo,
+          fileKey,
+          ...(options.inThread ? { replyInThread: true } : {}),
+          ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {})
+        })
+      : await service.sendSticker({
+          chatId: chatId!,
+          fileKey,
+          ...(options.idempotencyKey ? { idempotencyKey: options.idempotencyKey } : {})
+        });
+  } catch (error) {
+    throw larkMessageCliError(error, 'send', bot);
+  }
+  const payload = {
+    ok: true,
+    action: 'lark.message.sticker',
+    appId: bot.appId,
+    bot: bot.name,
+    chatId: result.chatId ?? chatId,
+    messageId: result.messageId,
+    fileKey,
+    ...(replyTo ? { replyTo } : {})
+  };
+  if (options.json) return `${JSON.stringify(payload)}\n`;
+  return `已通过 ${bot.name} (${bot.appId}) 发送原生表情包（${fileKey}）：${payload.messageId}\n`;
 }
 
 export function parseBeforeTime(value: string | undefined): number | undefined {

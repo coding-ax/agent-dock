@@ -11,16 +11,26 @@ describe('Agent group tool HTTP boundary', () => {
     const service = {
       self: vi.fn(), peers: vi.fn(), members: vi.fn(async () => ({ chatId: 'oc_group', members: [] })),
       messages: vi.fn(async () => ({ chatId: 'oc_group', messages: [] })),
-      wait: vi.fn(), send: vi.fn(async () => ({ messageId: 'om_sent' }))
+      wait: vi.fn(), send: vi.fn(async () => ({ messageId: 'om_sent' })),
+      react: vi.fn(async () => ({ messageId: 'om_1', emojiType: 'THUMBSUP', action: 'add', reactionId: 'rx_1' })),
+      stickers: vi.fn(async () => ({ chatId: 'oc_group', enabled: true, items: [] })),
+      sendSticker: vi.fn(async () => ({ messageId: 'om_stk', sticker: { id: 'stk_1', source: 'local' } }))
     };
     const app = Fastify(); apps.push(app); await registerLarkAgentToolRoutes(app, service as any);
     const messages = await app.inject({ method: 'GET', url: '/api/lark/agent-tools/messages?after=cursor&limit=7', headers: { authorization: 'Bearer scoped-token' } });
     const members = await app.inject({ method: 'GET', url: '/api/lark/agent-tools/members', headers: { authorization: 'Bearer scoped-token' } });
     const sent = await app.inject({ method: 'POST', url: '/api/lark/agent-tools/send', headers: { authorization: 'Bearer scoped-token' }, payload: { content: 'hello', to: 'cli_peer', replyTo: 'om_parent', inThread: true } });
+    const reacted = await app.inject({ method: 'POST', url: '/api/lark/agent-tools/react', headers: { authorization: 'Bearer scoped-token' }, payload: { messageId: 'om_1', emoji: 'THUMBSUP', action: 'add' } });
+    const stickers = await app.inject({ method: 'GET', url: '/api/lark/agent-tools/stickers?query=party&tags=happy,yay&source=local&limit=5', headers: { authorization: 'Bearer scoped-token' } });
+    const sentSticker = await app.inject({ method: 'POST', url: '/api/lark/agent-tools/sticker', headers: { authorization: 'Bearer scoped-token' }, payload: { ref: 'party', replyTo: 'om_parent', inThread: true } });
     expect(messages.statusCode).toBe(200); expect(members.statusCode).toBe(200); expect(sent.statusCode).toBe(200);
+    expect(reacted.statusCode).toBe(200); expect(stickers.statusCode).toBe(200); expect(sentSticker.statusCode).toBe(200);
     expect(service.members).toHaveBeenCalledWith('scoped-token');
     expect(service.messages).toHaveBeenCalledWith('scoped-token', { after: 'cursor', limit: 7 });
     expect(service.send).toHaveBeenCalledWith('scoped-token', { content: 'hello', to: 'cli_peer', replyTo: 'om_parent', inThread: true });
+    expect(service.react).toHaveBeenCalledWith('scoped-token', { messageId: 'om_1', emoji: 'THUMBSUP', action: 'add' });
+    expect(service.stickers).toHaveBeenCalledWith('scoped-token', { query: 'party', tags: ['happy', 'yay'], source: 'local', limit: 5 });
+    expect(service.sendSticker).toHaveBeenCalledWith('scoped-token', { ref: 'party', replyTo: 'om_parent', inThread: true });
   });
 
   it('returns structured authorization instructions without reducing them to HTTP 500', async () => {

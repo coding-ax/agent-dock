@@ -1,7 +1,11 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createRepositories } from '@agent-dock/agent-dock-storage';
 import type { Session } from '@agent-dock/agent-dock-shared';
 import { larkBotsConfigKey } from './config.js';
+import { archiveObservedLarkSticker } from './sticker-library.js';
 import {
   AgentGroupToolError,
   LarkAgentToolCapabilityRegistry,
@@ -42,6 +46,12 @@ function fakeClient(overrides: Partial<LarkGroupToolClient> = {}): LarkGroupTool
     uploadImage: vi.fn(async () => 'im_uploaded'),
     sendImage: vi.fn(async input => ({ messageId: 'om_img', chatId: input.chatId })),
     replyImage: vi.fn(async () => ({ messageId: 'om_img_reply', chatId: 'oc_group' })),
+    sendSticker: vi.fn(async input => ({ messageId: 'om_stk', chatId: input.chatId })),
+    replySticker: vi.fn(async () => ({ messageId: 'om_stk_reply', chatId: 'oc_group' })),
+    addReaction: vi.fn(async (messageId, emojiType) => ({ messageId, reactionId: 'rx_added', emojiType })),
+    listReactions: vi.fn(async () => ({ items: [], hasMore: false })),
+    deleteReaction: vi.fn(async () => undefined),
+    getChat: vi.fn(async chatId => ({ chatId, name: '团队日常群' })),
     ...overrides
   };
 }
@@ -488,5 +498,246 @@ describe('Agent group collaboration domain service', () => {
     await expect(tools.send(token, { content: '缺少目标', inThread: true })).rejects.toMatchObject({ code: 'GROUP_THREAD_REPLY_TARGET_REQUIRED' });
     await expect(tools.send(token, { content: '错误目标', replyTo: 'omt_topic', inThread: true })).rejects.toMatchObject({ code: 'INVALID_GROUP_REPLY_TARGET' });
     expect(current.getMessage).not.toHaveBeenCalledWith('omt_topic');
+  });
+
+  it('exposes proactive group react add/remove with scope check, allowlist, dedupe, cooldown, rate limit, and serious-context guard (#219)', async () => {
+    let clock = 1_000_000;
+    const current = fakeClient({
+      listReactions: vi.fn(async () => ({
+        items: [{ reactionId: 'rx_listed', emojiType: 'THUMBSUP', operatorId: 'cli_current', operatorType: 'app' }],
+        hasMore: false
+      }))
+    });
+    const { repos, tools, token } = await setup({ cli_current: current }, undefined, { now: () => clock });
+    await repos.config.set(larkBotsConfigKey, JSON.stringify([
+      {
+        appId: 'cli_current',
+        appSecret: 'secret-current',
+        name: 'Current Bot',
+        defaultAgentId: 'codex',
+        groupToolsEnabled: true,
+        groupToolsAllowSend: true,
+        expressive: {
+          allowedReactionEmojis: ['THUMBSUP', 'OnIt', 'PARTY'],
+          reactionCooldownSeconds: 10,
+          reactionMaxPer10Min: 2,
+          dedupeWindowSeconds: 60
+        }
+      }
+    ]));
+
+    // Normal add with Chinese bracket alias
+    const added = await tools.react(token, { messageId: 'om_msg_1', emoji: '[赞]' });
+    expect(added).toEqual({
+      messageId: 'om_msg_1',
+      chatId: 'oc_group',
+      emojiType: 'THUMBSUP',
+      reactionId: 'rx_added',
+      action: 'add',
+      deduplicated: false
+    });
+    expect(current.addReaction).toHaveBeenCalledWith('om_msg_1', 'THUMBSUP');
+
+    // Short-window dedupe returns idempotent result without second API call
+    const deduped = await tools.react(token, { messageId: 'om_msg_1', emoji: '👍' });
+    expect(deduped).toMatchObject({ deduplicated: true, reactionId: 'rx_added' });
+    expect(current.addReaction).toHaveBeenCalledTimes(1);
+
+    // Allowlist rejection
+    await expect(tools.react(token, { messageId: 'om_msg_2', emoji: 'HEART' }))
+      .rejects.toMatchObject({ code: 'GROUP_REACTION_EMOJI_NOT_ALLOWED', statusCode: 403 });
+
+    // Cooldown rejection on a different message
+    clock += 4_000;
+    await expect(tools.react(token, { messageId: 'om_msg_2', emoji: 'OnIt' }))
+      .rejects.toMatchObject({ code: 'GROUP_REACTION_COOLDOWN', statusCode: 429 });
+
+    // Serious context suppresses playful PARTY but allows restrained OnIt
+    clock += 8_000;
+    await expect(tools.react(token, { messageId: 'om_msg_2', emoji: 'PARTY', contextText: 'P0 线上故障：服务不可用' }))
+      .rejects.toMatchObject({ code: 'GROUP_REACTION_SERIOUS_CONTEXT_BLOCKED', statusCode: 403 });
+    await expect(tools.react(token, { messageId: 'om_msg_2', emoji: 'OnIt', contextText: 'P0 线上故障：服务不可用' }))
+      .resolves.toMatchObject({ emojiType: 'OnIt', action: 'add' });
+
+    // Remove cached reaction
+    const removed = await tools.react(token, { messageId: 'om_msg_1', emoji: 'THUMBSUP', action: 'remove' });
+    expect(removed).toEqual({
+      messageId: 'om_msg_1',
+      chatId: 'oc_group',
+      emojiType: 'THUMBSUP',
+      action: 'remove',
+      removed: true,
+      reactionId: 'rx_added'
+    });
+    expect(current.deleteReaction).toHaveBeenCalledWith('om_msg_1', 'rx_added');
+
+    // Remove uncached reaction resolves via listReactions
+    const removedListed = await tools.react(token, { messageId: 'om_other_in_group', emoji: 'THUMBSUP', action: 'remove' });
+    expect(removedListed).toMatchObject({ removed: true, reactionId: 'rx_listed' });
+    expect(current.deleteReaction).toHaveBeenCalledWith('om_other_in_group', 'rx_listed');
+
+    // Cross-chat reaction rejected
+    current.getMessage = vi.fn(async () => ({ ...message('om_foreign', '1000', 'hi'), chatId: 'oc_other_chat' }));
+    await expect(tools.react(token, { messageId: 'om_foreign', emoji: 'OnIt' }))
+      .rejects.toMatchObject({ code: 'GROUP_REACTION_OUT_OF_SCOPE', statusCode: 403 });
+  });
+
+  it('encodes native inline emotions in group send posts and falls back to Unicode when platform rejects emotion tag (#219)', async () => {
+    const current = fakeClient();
+    const { repos, tools, token } = await setup({ cli_current: current });
+
+    await tools.send(token, { content: '辛苦啦 [捂脸] [赞]，看 `[微笑]` 和 [TODO]', idempotencyKey: 'emo-1' });
+    expect(current.sendText).not.toHaveBeenCalled();
+    expect(current.sendPost).toHaveBeenCalledWith({
+      chatId: 'oc_group',
+      content: {
+        zh_cn: {
+          title: '',
+          content: [[
+            { tag: 'text', text: '辛苦啦 ' },
+            { tag: 'emotion', emoji_type: 'FACEPALM' },
+            { tag: 'text', text: ' ' },
+            { tag: 'emotion', emoji_type: 'THUMBSUP' },
+            { tag: 'text', text: '，看 `[微笑]` 和 [TODO]' }
+          ]]
+        }
+      },
+      idempotencyKey: 'emo-1'
+    });
+
+    // Platform rejects emotion tag with 230001 -> automatic Unicode fallback retry
+    const fallbackClient = fakeClient({
+      sendPost: vi.fn()
+        .mockRejectedValueOnce(new LarkServiceError('LARK_OPENAPI_ERROR', "message_content_emotion_tag's emoji_type is invalid", 502, { upstreamCode: 230001 }))
+        .mockResolvedValueOnce({ messageId: 'om_fallback_ok', chatId: 'oc_group' })
+    });
+    const second = await setup({ cli_current: fallbackClient });
+    const res = await second.tools.send(second.token, { content: '搞定啦 [捂脸]', idempotencyKey: 'emo-fb' });
+    expect(res).toEqual({ messageId: 'om_fallback_ok', chatId: 'oc_group', emotionFallbackUsed: true });
+    expect(fallbackClient.sendPost).toHaveBeenCalledTimes(2);
+    expect((fallbackClient.sendPost as ReturnType<typeof vi.fn>).mock.calls[1]?.[0]).toEqual({
+      chatId: 'oc_group',
+      content: { zh_cn: { title: '', content: [[{ tag: 'text', text: '搞定啦 🤦' }]] } },
+      idempotencyKey: 'emo-fb'
+    });
+
+    // Disabling inlineEmotionsEnabled keeps literal text send
+    await repos.config.set(larkBotsConfigKey, JSON.stringify([
+      {
+        appId: 'cli_current',
+        appSecret: 'secret-current',
+        name: 'Current Bot',
+        defaultAgentId: 'codex',
+        groupToolsEnabled: true,
+        groupToolsAllowSend: true,
+        expressive: { inlineEmotionsEnabled: false }
+      }
+    ]));
+    await tools.send(token, { content: '保持原样 [捂脸]', idempotencyKey: 'emo-off' });
+    expect(current.sendText).toHaveBeenCalledWith({
+      chatId: 'oc_group',
+      text: '保持原样 [捂脸]',
+      idempotencyKey: 'emo-off'
+    });
+  });
+
+  it('searches and sends local stickers with SHA-256 upload cache, resends archived native stickers, and enforces formal-chat guardrails (#219)', async () => {
+    const stickerDir = mkdtempSync(join(tmpdir(), 'agentdock-group-stickers-'));
+    try {
+      const gifBytes = Buffer.from('GIF89a\x01\x00\x01\x00\x00\x00\x00;', 'binary');
+      const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]);
+      writeFileSync(join(stickerDir, 'celebrate.gif'), gifBytes);
+      writeFileSync(join(stickerDir, 'celebrate-dup.gif'), gifBytes);
+      writeFileSync(join(stickerDir, 'ok_cat.png'), pngBytes);
+      writeFileSync(join(stickerDir, 'stickers.json'), JSON.stringify({
+        stickers: [{ file: 'celebrate.gif', id: 'stk-celebrate', label: '撒花', tags: ['celebrate', 'party'] }]
+      }));
+
+      let clock = 5_000_000;
+      const current = fakeClient();
+      const { repos, tools, token } = await setup({ cli_current: current }, undefined, { now: () => clock });
+      await repos.config.set(larkBotsConfigKey, JSON.stringify([
+        {
+          appId: 'cli_current',
+          appSecret: 'secret-current',
+          name: 'Current Bot',
+          defaultAgentId: 'codex',
+          groupToolsEnabled: true,
+          groupToolsAllowSend: true,
+          expressive: {
+            stickersEnabled: true,
+            lightActionProtocolEnabled: true,
+            stickerDir,
+            archiveObservedStickers: true,
+            stickerCooldownSeconds: 10,
+            dedupeWindowSeconds: 30
+          }
+        }
+      ]));
+      await archiveObservedLarkSticker(repos.config, 'cli_current', {
+        fileKey: 'file_v3_native_doge',
+        label: '狗头',
+        tags: ['doge', 'funny']
+      });
+
+      // 1. Search returns deduped local + archived native stickers
+      const listed = await tools.stickers(token, { query: '恭喜' });
+      expect(listed.enabled).toBe(true);
+      expect(listed.dedupedCount).toBe(1);
+      expect(listed.items[0]).toMatchObject({ id: 'stk-celebrate', source: 'local', label: '撒花' });
+
+      // 2. First local send uploads once and caches image_key
+      const firstSend = await tools.sendSticker(token, { ref: 'stk-celebrate' });
+      expect(firstSend).toMatchObject({
+        messageId: 'om_img',
+        sticker: { id: 'stk-celebrate', source: 'local', imageKey: 'im_uploaded', cacheHit: false }
+      });
+      expect(current.uploadImage).toHaveBeenCalledTimes(1);
+
+      // 3. Second local send after dedupe window reuses cached image_key (zero extra upload!)
+      clock += 40_000;
+      const secondSend = await tools.sendSticker(token, { ref: 'stk-celebrate' });
+      expect(secondSend).toMatchObject({
+        sticker: { id: 'stk-celebrate', imageKey: 'im_uploaded', cacheHit: true }
+      });
+      expect(current.uploadImage).toHaveBeenCalledTimes(1);
+
+      // 4. Native archived sticker sends via msg_type=sticker
+      clock += 20_000;
+      const nativeSend = await tools.sendSticker(token, { ref: 'doge', replyTo: 'om_msg_1', inThread: true });
+      expect(nativeSend).toMatchObject({
+        messageId: 'om_stk_reply',
+        sticker: { source: 'native', fileKey: 'file_v3_native_doge' }
+      });
+      expect(current.replySticker).toHaveBeenCalledWith(expect.objectContaining({
+        messageId: 'om_msg_1',
+        fileKey: 'file_v3_native_doge',
+        replyInThread: true
+      }));
+
+      // 5. Formal chat guardrail blocks sticker on group send --sticker without failing the main text message!
+      clock += 20_000;
+      current.getChat = vi.fn(async chatId => ({ chatId, name: '线上告警群' }));
+      // Force fresh service instance so chatName cache picks up the formal chat name
+      const formalSession = session();
+      const formalCaps = new LarkAgentToolCapabilityRegistry(repos.sessions, 'http://127.0.0.1:4310');
+      const formalToken = formalCaps.environmentFor(formalSession).agentdock_group_tools_token!;
+      const formalSvc = new LarkAgentToolsService(formalCaps, repos.config, { clientFactory: () => current, now: () => clock });
+      const textPlusBlockedSticker = await formalSvc.send(formalToken, {
+        content: '版本已完成检查',
+        sticker: 'ok_cat'
+      });
+      expect(textPlusBlockedSticker).toMatchObject({
+        messageId: 'om_sent',
+        sticker: { sent: false, suppressed: true, code: 'GROUP_STICKER_FORMAL_CHAT_BLOCKED' }
+      });
+
+      // 6. Prompt includes light-action protocol only when lightActionProtocolEnabled is opted in
+      const optedInPrompt = await tools.promptForSession(session(), '你好');
+      expect(optedInPrompt).toContain('轻动作表达协议');
+      expect(optedInPrompt).toContain('group sticker');
+    } finally {
+      rmSync(stickerDir, { recursive: true, force: true });
+    }
   });
 });

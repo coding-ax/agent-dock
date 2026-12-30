@@ -428,6 +428,31 @@ export interface LarkReplyInput extends LarkCardInput { messageId: string; reply
 export interface LarkUpdateInput extends LarkCardInput { messageId: string }
 export interface LarkMessageResult { messageId: string; chatId?: string; threadId?: string; rootId?: string }
 export interface LarkReactionResult { messageId: string; reactionId: string; emojiType: string }
+export interface LarkMessageReactionItem {
+  reactionId: string;
+  emojiType: string;
+  operatorId?: string;
+  operatorType?: 'app' | 'user' | string;
+  actionTime?: string;
+}
+export interface LarkMessageReactionsResult {
+  items: LarkMessageReactionItem[];
+  hasMore: boolean;
+  pageToken?: string;
+}
+export interface LarkSendStickerInput {
+  chatId?: string;
+  receiveId?: string;
+  receiveIdType?: LarkReceiveIdType;
+  fileKey: string;
+  idempotencyKey?: string;
+}
+export interface LarkReplyStickerInput {
+  messageId: string;
+  fileKey: string;
+  replyInThread?: boolean;
+  idempotencyKey?: string;
+}
 export interface LarkBotInfo { appName: string; openId: string; avatarUrl?: string; activateStatus?: number }
 export interface LarkIdentityResolutionCheck { verified: true; sampleOpenId: string; sampleName: string; sampleEmails: string[] }
 export interface LarkMessageResourceResult { data: Uint8Array; contentType?: string }
@@ -2221,6 +2246,55 @@ export class LarkCardService {
     };
   }
 
+  async sendSticker(input: LarkSendStickerInput): Promise<LarkMessageResult> {
+    if (input.chatId && input.receiveId) throw new LarkServiceError('CONFLICTING_RECIPIENTS', 'chatId and receiveId cannot be used together', 400);
+    const chatId = input.chatId?.trim();
+    if (chatId && !chatId.startsWith('oc_')) throw new LarkServiceError('INVALID_CHAT_ID', 'chatId must start with oc_', 400);
+    const receiveId = required(chatId ?? input.receiveId, 'chatId or receiveId');
+    const resolvedType = receiveIdType(chatId ? 'chat_id' : input.receiveIdType ?? 'open_id');
+    const fileKey = required(input.fileKey, 'fileKey');
+    const payload = await this.request(`/open-apis/im/v1/messages?receive_id_type=${encodeURIComponent(resolvedType)}`, {
+      body: {
+        receive_id: receiveId,
+        msg_type: 'sticker',
+        content: JSON.stringify({ file_key: fileKey }),
+        ...(input.idempotencyKey ? { uuid: input.idempotencyKey } : {})
+      }
+    });
+    const messageId = payload.data?.message_id;
+    if (!messageId) throw new LarkServiceError('INVALID_LARK_RESPONSE', 'Lark sticker send response did not include message_id', 502);
+    return {
+      messageId,
+      chatId: payload.data?.chat_id ?? chatId,
+      ...(payload.data?.thread_id ? { threadId: String(payload.data.thread_id) } : {}),
+      ...(payload.data?.root_id ? { rootId: String(payload.data.root_id) } : {})
+    };
+  }
+
+  async replySticker(input: LarkReplyStickerInput): Promise<LarkMessageResult> {
+    const messageId = required(input.messageId, 'messageId');
+    if (messageId.startsWith('omt_')) {
+      throw new LarkServiceError('INVALID_MESSAGE_ID', 'messageId must be an om_* message ID, not an omt_* thread ID', 400);
+    }
+    const fileKey = required(input.fileKey, 'fileKey');
+    const payload = await this.request(`/open-apis/im/v1/messages/${encodeURIComponent(messageId)}/reply`, {
+      body: {
+        msg_type: 'sticker',
+        content: JSON.stringify({ file_key: fileKey }),
+        ...(input.replyInThread ? { reply_in_thread: true } : {}),
+        ...(input.idempotencyKey ? { uuid: input.idempotencyKey } : {})
+      }
+    });
+    const replyId = payload.data?.message_id;
+    if (!replyId) throw new LarkServiceError('INVALID_LARK_RESPONSE', 'Lark sticker reply response did not include message_id', 502);
+    return {
+      messageId: replyId,
+      chatId: payload.data?.chat_id,
+      ...(payload.data?.thread_id ? { threadId: String(payload.data.thread_id) } : {}),
+      ...(payload.data?.root_id ? { rootId: String(payload.data.root_id) } : {})
+    };
+  }
+
   async addReaction(messageId: string, emojiType: string): Promise<LarkReactionResult> {
     const resolvedMessageId = required(messageId, 'messageId');
     const resolvedEmojiType = required(emojiType, 'emojiType');
@@ -2230,6 +2304,47 @@ export class LarkCardService {
     const reactionId = payload.data?.reaction_id;
     if (!reactionId) throw new LarkServiceError('INVALID_LARK_RESPONSE', 'Lark reaction response did not include reaction_id', 502);
     return { messageId: resolvedMessageId, reactionId, emojiType: resolvedEmojiType };
+  }
+
+  async listReactions(
+    messageId: string,
+    options: { reactionType?: string; pageSize?: number; pageToken?: string; userIdType?: 'open_id' | 'union_id' | 'user_id' } = {}
+  ): Promise<LarkMessageReactionsResult> {
+    const resolvedMessageId = required(messageId, 'messageId');
+    const query = new URLSearchParams();
+    if (options.reactionType?.trim()) query.set('reaction_type', options.reactionType.trim());
+    if (options.pageSize !== undefined) query.set('page_size', String(Math.min(50, Math.max(1, Math.floor(options.pageSize)))));
+    if (options.pageToken?.trim()) query.set('page_token', options.pageToken.trim());
+    query.set('user_id_type', options.userIdType ?? 'open_id');
+    const suffix = query.size ? `?${query}` : '';
+    const payload = await this.request(`/open-apis/im/v1/messages/${encodeURIComponent(resolvedMessageId)}/reactions${suffix}`, {
+      method: 'GET'
+    });
+    const rawItems = Array.isArray(payload.data?.items) ? payload.data.items : [];
+    const items: LarkMessageReactionItem[] = [];
+    for (const raw of rawItems) {
+      if (!raw || typeof raw !== 'object') continue;
+      const reactionId = String((raw as Record<string, any>).reaction_id ?? '').trim();
+      const emojiType = String((raw as Record<string, any>).reaction_type?.emoji_type ?? '').trim();
+      if (!reactionId || !emojiType) continue;
+      const operator = (raw as Record<string, any>).operator as Record<string, unknown> | undefined;
+      const operatorId = String(operator?.operator_id ?? '').trim() || undefined;
+      const operatorType = String(operator?.operator_type ?? '').trim() || undefined;
+      const actionTime = String((raw as Record<string, any>).action_time ?? '').trim() || undefined;
+      items.push({
+        reactionId,
+        emojiType,
+        ...(operatorId ? { operatorId } : {}),
+        ...(operatorType ? { operatorType } : {}),
+        ...(actionTime ? { actionTime } : {})
+      });
+    }
+    const pageToken = String(payload.data?.page_token ?? '').trim() || undefined;
+    return {
+      items,
+      hasMore: payload.data?.has_more === true,
+      ...(pageToken ? { pageToken } : {})
+    };
   }
 
   async deleteReaction(messageId: string, reactionId: string): Promise<void> {

@@ -7,6 +7,7 @@ import { eventsForRuntimeTask, formatLarkCardTaskName, isLarkMessageRateLimit, i
 import type { LarkListener, LarkLongConnectionListenerOptions } from './listener.js';
 import { setSessionReplyMode } from './agent-tools.js';
 import { createLarkRegexTriggerRule } from './regex-triggers.js';
+import { readObservedLarkStickers } from './sticker-library.js';
 import { LarkServiceError } from './service.js';
 import { setActiveServerLocaleForTest } from '../locale-service.js';
 
@@ -6266,5 +6267,105 @@ describe('Lark groupMainReplyMode: direct vs auto-new thread (#165)', () => {
     expect(runtime.setRiskPolicy).toHaveBeenCalledWith('ses_1', expect.objectContaining({ enabled: true, authorized: false }));
     expect(runtime.send.mock.calls[0]![2]).toContain('[AgentDock 安全策略 · 自动注入]');
     coord3.stop();
+  });
+
+  it('exposes inbound sticker file_key without calling downloadMessageResource and archives only when archiveObservedStickers is opted in (#219)', async () => {
+    const repoOptOut = await bindingRepository({});
+    const runtime = {
+      start: vi.fn(async () => session),
+      getSession: vi.fn(async () => session),
+      subscribe: vi.fn(() => vi.fn()),
+      send: vi.fn(async () => {}),
+      interrupt: vi.fn()
+    };
+    const service = {
+      getUserName: vi.fn(async () => '小明'),
+      downloadMessageResource: vi.fn(),
+      addReaction: vi.fn(async () => ({ reactionId: 'r_stk' })),
+      deleteReaction: vi.fn(async () => {}),
+      send: vi.fn(async () => ({ messageId: 'om_s' })),
+      reply: vi.fn(async () => ({ messageId: 'om_r' })),
+      update: vi.fn(async () => ({}))
+    };
+
+    const coordOptOut = new LarkMessageCoordinator(
+      runtime as any,
+      service as any,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      () => 0,
+      'ou_bot',
+      undefined,
+      undefined,
+      repoOptOut
+    );
+    await coordOptOut.handle({
+      messageId: 'om_sticker_in_1',
+      chatId: 'oc_p2p',
+      chatType: 'p2p',
+      messageType: 'sticker',
+      content: JSON.stringify({ file_key: 'file_v3_observed_1', sticker_id: 'stk_1' }),
+      senderOpenId: 'ou_user',
+      mentions: []
+    }, config);
+
+    await vi.waitFor(() => expect(runtime.send).toHaveBeenCalledTimes(1));
+    expect(service.downloadMessageResource).not.toHaveBeenCalled();
+    const dispatchedPrompt = (runtime.send.mock.calls[0] as any[])[1] as string;
+    expect(dispatchedPrompt).toContain('[表情包 file_key: file_v3_observed_1]');
+    expect(dispatchedPrompt).toContain('暂不支持通过机器人接口下载表情包原图');
+    // Default opt-out: archive remains empty
+    expect(await readObservedLarkStickers(repoOptOut, config.appId)).toEqual([]);
+    coordOptOut.stop();
+
+    // Opt-in archiveObservedStickers: records file_key for later native resend
+    const repoOptIn = await bindingRepository({});
+    const coordOptIn = new LarkMessageCoordinator(
+      runtime as any,
+      service as any,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      () => 0,
+      'ou_bot',
+      undefined,
+      undefined,
+      repoOptIn
+    );
+    await coordOptIn.handle({
+      messageId: 'om_sticker_in_2',
+      chatId: 'oc_group',
+      chatType: 'group',
+      messageType: 'sticker',
+      content: JSON.stringify({ file_key: 'file_v3_observed_2', sticker_id: 'stk_2', sticker_set_id: 'set_2' }),
+      senderOpenId: 'ou_user',
+      mentions: []
+    }, {
+      ...config,
+      expressive: {
+        proactiveReactionsEnabled: true,
+        inlineEmotionsEnabled: true,
+        stickersEnabled: true,
+        lightActionProtocolEnabled: false,
+        archiveObservedStickers: true,
+        allowedReactionEmojis: [],
+        disabledChatIds: [],
+        disableStickersInFormalChats: true,
+        suppressOnSeriousContext: true,
+        reactionCooldownSeconds: 10,
+        reactionMaxPer10Min: 12,
+        stickerCooldownSeconds: 60,
+        stickerMaxPer10Min: 3,
+        dedupeWindowSeconds: 300,
+        maxStickerSizeMb: 5
+      }
+    });
+    const archived = await readObservedLarkStickers(repoOptIn, config.appId);
+    expect(archived).toHaveLength(1);
+    expect(archived[0]).toMatchObject({
+      fileKey: 'file_v3_observed_2',
+      stickerId: 'stk_2',
+      stickerSetId: 'set_2',
+      lastChatId: 'oc_group',
+      lastMessageId: 'om_sticker_in_2'
+    });
+    coordOptIn.stop();
   });
 });
