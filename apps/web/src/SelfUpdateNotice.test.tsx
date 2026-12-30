@@ -23,7 +23,12 @@ vi.mock('./api', () => ({
 // SSR 不跑 effects，直接给组件一份当前测试状态。
 vi.mock('@tanstack/react-query', async importOriginal => ({
   ...(await importOriginal<typeof import('@tanstack/react-query')>()),
-  useQuery: () => ({ data: currentStatus, refetch: vi.fn(), isPending: false })
+  useQuery: (options?: { queryKey?: unknown[] }) => {
+    if (options?.queryKey?.[0] === 'task-recovery-config') {
+      return { data: { config: { mode: 'auto', windowMinutes: 15, maxAutoAttempts: 1, staggerSeconds: 3 } }, refetch: vi.fn(), isPending: false };
+    }
+    return { data: currentStatus, refetch: vi.fn(), isPending: false };
+  }
 }));
 // 服务端渲染不支持 portal，测试里把弹窗内容直接渲染在内联位置。
 vi.mock('react-dom', async importOriginal => ({

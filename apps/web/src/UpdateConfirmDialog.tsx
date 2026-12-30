@@ -24,6 +24,7 @@ import {
   useSelfUpdateClientState
 } from './self-update-progress';
 import { useModalFocusTrap } from './useModalFocusTrap';
+import { useUpdateRestartDescription } from './update-restart-copy';
 
 export type QuickUpdateConfirmDialogProps = {
   open: boolean;
@@ -176,6 +177,10 @@ function QuickUpdateConfirmPanel({
     : undefined;
   const shouldOpenReleasePage = desktopAction === 'open_release';
   const canRetryDesktopCheck = desktopAction === 'check';
+  const restartDescription = useUpdateRestartDescription(
+    isDesktop ? 'desktop' : 'service',
+    !isUpdatingNow && !isServerManualOnly
+  );
 
   useModalFocusTrap({
     panel: panelRef,
@@ -337,18 +342,12 @@ function QuickUpdateConfirmPanel({
                 'This macOS build does not support in-app installation yet. Download the new installer and replace the current app.'
               )
             : isDesktopDownloaded
-              ? L(
-                  '安装包已准备就绪。确认后将退出应用、完成安装并自动重新打开，进行中的任务会被中断。',
-                  'The update is downloaded. AgentDock will quit, install, and relaunch. Active tasks will be interrupted.'
-                )
+              ? restartDescription
               : L(
                   '将在后台下载安装包，下载完成后提示重启安装，不中断当前对话。',
                   'Downloads the update in the background and prompts to restart once ready.'
                 )
-        : L(
-            '将自动安装新版本并重启服务。正在运行的任务会被中断，完成后页面自动刷新。',
-            'Installs the new version and restarts the service. Active tasks will be interrupted and this page will auto-reload.'
-          );
+        : restartDescription;
 
   const confirmLabel = isSubmitting
     ? L('正在处理…', 'Working…')
