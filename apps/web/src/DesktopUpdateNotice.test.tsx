@@ -1,5 +1,6 @@
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { DesktopUpdateState } from './desktop-update';
 
@@ -44,11 +45,16 @@ const CJK_RE = /[\u4e00-\u9fff]/;
 
 function renderNotice(locale: 'zh-CN' | 'en-US' = 'zh-CN') {
   vi.stubGlobal('document', { body: {}, documentElement: { lang: locale } });
+  const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return renderToStaticMarkup(
     createElement(
-      I18nProvider,
-      { locale },
-      createElement(TooltipProvider, null, createElement(DesktopUpdateNotice))
+      QueryClientProvider,
+      { client: qc },
+      createElement(
+        I18nProvider,
+        { locale },
+        createElement(TooltipProvider, null, createElement(DesktopUpdateNotice))
+      )
     )
   );
 }

@@ -17,6 +17,7 @@ import {
 } from './desktop-update';
 import { shortVersion } from './self-update-progress';
 import { useBi, useLocale } from './i18n';
+import { useUpdateRestartDescription } from './update-restart-copy';
 
 const buttonClass = 'inline-flex h-8 shrink-0 items-center gap-1 rounded-md px-2 text-[12px] font-medium text-zinc-900 transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50 disabled:cursor-not-allowed disabled:text-zinc-400 sm:h-7';
 
@@ -35,6 +36,7 @@ export function DesktopUpdateNotice() {
   const data = desktop.state;
   const manualOnly = isDesktopManualInstallOnly(data);
   const canKeepConfirmOpen = shouldKeepDesktopInstallConfirmOpen(data);
+  const restartDescription = useUpdateRestartDescription('desktop', confirmOpen && canKeepConfirmOpen);
 
   // 当主进程状态离开 downloaded/installing（例如安装校验失败转为 error 或重置为 idle）时，
   // 立即收敛确认弹窗，杜绝弹窗停留引发二次点击报错。
@@ -227,7 +229,7 @@ export function DesktopUpdateNotice() {
       <ConfirmDialog
         open={dialogOpen}
         title={L(`重启并安装 ${target ? shortVersion(target) : '新版本'}？`, `Restart and install ${target ? shortVersion(target) : 'update'}?`)}
-        description={L("会退出 AgentDock、安装新版本并自动重新打开，正在执行的任务会被中断。", "AgentDock will quit, install the update, and relaunch. Active tasks will be interrupted.")}
+        description={restartDescription}
         confirmLabel={L("重启并安装", "Restart & Install")}
         busy={installingNow}
         onConfirm={() => void install()}

@@ -20,6 +20,7 @@ import {
   useSelfUpdateClientState
 } from './self-update-progress';
 import { useBi } from './i18n';
+import { useUpdateRestartDescription } from './update-restart-copy';
 
 let activeExternalWatchers = 0;
 
@@ -109,6 +110,7 @@ function ServerUpdateNotice({ enabled }: { enabled: boolean }) {
   // 服务端缓存 registry 结果 30 分钟，前端 5 分钟问一次基本都命中缓存，换来更短的发现延迟；
   // 会话 token 没权限时静默失败、不显示入口。
   const status = useQuery({ queryKey: SELF_UPDATE_QUERY_KEY, queryFn: () => api.selfUpdateStatus(), enabled, retry: false, refetchInterval: SELF_UPDATE_REFETCH_INTERVAL_MS, refetchOnWindowFocus: false });
+  const restartDescription = useUpdateRestartDescription('service', enabled && confirmOpen);
   // 手动检查跳过服务端缓存：刚发完版想马上升级时不必等缓存过期。
   const check = useMutation({
     mutationFn: () => api.selfUpdateStatus(true),
@@ -192,7 +194,7 @@ function ServerUpdateNotice({ enabled }: { enabled: boolean }) {
     <ConfirmDialog
       open={confirmOpen}
       title={L(`升级到 ${data.latestVersion ? shortVersion(data.latestVersion) : '新版本'}？`, `Update to ${data.latestVersion ? shortVersion(data.latestVersion) : 'new version'}?`)}
-      description={L("会安装新版本并重启 AgentDock 服务，正在执行的任务会被中断，页面会在升级完成后自动刷新。", "Installs the new version and restarts AgentDock. Active tasks will be interrupted and the page will auto-reload.")}
+      description={restartDescription}
       confirmLabel={L("升级并重启", "Update & Restart")}
       busy={start.isPending || updating}
       {...(start.error ? { error: start.error.message } : {})}

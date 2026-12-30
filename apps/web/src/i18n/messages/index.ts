@@ -648,7 +648,15 @@ export const webZhCN = {
   'errorBoundary.action.copied': '已复制诊断',
   'errorBoundary.details.toggle': '技术详情（已自动脱敏）',
   'errorBoundary.raw.show': '查看原文',
-  'errorBoundary.raw.hide': '收起原文'
+  'errorBoundary.raw.hide': '收起原文',
+
+  // Update / restart confirmation copy (aligned with task recovery mode)
+  'update.restartDesc.service.auto': '安装新版本并重启 AgentDock 服务，完成后页面自动刷新。重启时正在执行的任务会短暂中断，符合条件的普通任务会自动继续（可在「普通会话中断自动恢复」中调整，或开启「空闲时自动安装并重启」等空闲后再升级）。',
+  'update.restartDesc.service.confirm': '安装新版本并重启 AgentDock 服务，完成后页面自动刷新。重启时正在执行的任务会短暂中断；当前已设为「确认卡」模式，重启后符合条件的普通任务会发送确认卡，点击确认后再继续。',
+  'update.restartDesc.service.off': '安装新版本并重启 AgentDock 服务，完成后页面自动刷新。重启时正在执行的任务会中断；当前已关闭自动恢复，任务仅标记为中断、不会自动继续（可在「普通会话中断自动恢复」中开启）。',
+  'update.restartDesc.desktop.auto': '将退出 AgentDock、安装新版本并重新打开。重启时正在执行的任务会短暂中断，符合条件的普通任务会自动继续（可在「普通会话中断自动恢复」中调整）。',
+  'update.restartDesc.desktop.confirm': '将退出 AgentDock、安装新版本并重新打开。重启时正在执行的任务会短暂中断；当前已设为「确认卡」模式，重启后符合条件的普通任务会发送确认卡，点击确认后再继续。',
+  'update.restartDesc.desktop.off': '将退出 AgentDock、安装新版本并重新打开。重启时正在执行的任务会中断；当前已关闭自动恢复，任务不会自动继续（可在「普通会话中断自动恢复」中开启）。'
 } as const;
 
 export type WebMessageKey = keyof typeof webZhCN;
@@ -1301,7 +1309,15 @@ export const webEnUS: Readonly<Record<WebMessageKey, string>> = {
   'errorBoundary.action.copied': 'Copied',
   'errorBoundary.details.toggle': 'Technical details (sanitized)',
   'errorBoundary.raw.show': 'View raw text',
-  'errorBoundary.raw.hide': 'Hide raw text'
+  'errorBoundary.raw.hide': 'Hide raw text',
+
+  // Update / restart confirmation copy (aligned with task recovery mode)
+  'update.restartDesc.service.auto': 'Installs the new version and restarts AgentDock, then reloads this page. Active tasks pause briefly during the restart; eligible regular tasks auto-resume afterward (adjust in Interrupted Task Auto-Recovery settings, or enable Auto-Install & Safe Restart to wait until idle).',
+  'update.restartDesc.service.confirm': 'Installs the new version and restarts AgentDock, then reloads this page. Active tasks pause briefly during the restart; with Confirm Card enabled, eligible regular tasks send a confirmation card to resume afterward.',
+  'update.restartDesc.service.off': 'Installs the new version and restarts AgentDock, then reloads this page. Active tasks will be interrupted; auto-recovery is turned off, so tasks are only marked interrupted and will not resume automatically (turn it on in Interrupted Task Auto-Recovery settings).',
+  'update.restartDesc.desktop.auto': 'AgentDock will quit, install the update, and relaunch. Active tasks pause briefly during the restart; eligible regular tasks auto-resume afterward (adjust in Interrupted Task Auto-Recovery settings).',
+  'update.restartDesc.desktop.confirm': 'AgentDock will quit, install the update, and relaunch. Active tasks pause briefly during the restart; with Confirm Card enabled, eligible regular tasks send a confirmation card to resume afterward.',
+  'update.restartDesc.desktop.off': 'AgentDock will quit, install the update, and relaunch. Active tasks will be interrupted; auto-recovery is turned off, so tasks will not resume automatically (turn it on in Interrupted Task Auto-Recovery settings).'
 };
 
 export const webMessages: LocaleCatalog<WebMessageKey> = {
