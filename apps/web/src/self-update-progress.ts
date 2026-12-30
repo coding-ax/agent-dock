@@ -78,12 +78,27 @@ export function resolveServerUpdateBadge(
  *
  * 重启期间请求会失败（status 为空），这不是失败，继续等；版本号变了说明新服务已经起来；
  * 旧服务还活着、不再升级且留了 lastError，说明安装或校验阶段就失败了。
+ * 服务端明确上报 updating 时（含 npm install 长时间无输出）不做客户端超时，
+ * 否则慢网下会把仍在安装的升级误判成失败。
  */
 export function resolveUpdateProgress(fromVersion: string, status: SelfUpdateStatus | undefined, elapsedMs: number): UpdateProgress {
   if (status && status.currentVersion !== fromVersion) return { phase: 'done', version: status.currentVersion };
   if (status && !status.updating && status.lastError) return { phase: 'failed', message: status.lastError };
+  if (status?.updating) return { phase: 'pending' };
   if (elapsedMs > UPDATE_TIMEOUT_MS) return { phase: 'failed', message: bi("升级超时，请在终端执行 agent-dock status 查看服务状态", "Update timed out; run `agent-dock status` in your terminal to check service status") };
   return { phase: 'pending' };
+}
+
+/** 升级耗时展示：`mm:ss`，超过一小时显示 `h:mm:ss`。 */
+export function formatUpdateElapsed(ms: number): string {
+  const totalSeconds = Math.max(0, Math.floor(ms / 1000));
+  const hours = Math.floor(totalSeconds / 3600);
+  const minutes = Math.floor((totalSeconds % 3600) / 60);
+  const seconds = totalSeconds % 60;
+  const mmss = `${minutes}:${String(seconds).padStart(2, '0')}`;
+  return hours > 0
+    ? `${hours}:${String(minutes).padStart(2, '0')}:${String(seconds).padStart(2, '0')}`
+    : mmss;
 }
 
 /** 侧边栏放不下 `0.4.62-beta.20261014.1`：只留版本核心和通道名，完整版本号放进悬浮提示。 */

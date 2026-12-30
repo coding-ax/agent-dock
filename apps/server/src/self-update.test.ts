@@ -80,7 +80,14 @@ describe('SelfUpdateService', () => {
 
     expect(await service.start()).toMatchObject({ updating: true });
     const [args, options] = spawnUpdate.mock.calls[0]!;
-    expect(args).toEqual(['/g/cli.js', 'update', '--dist-tag', 'beta']);
+    expect(args).toEqual([
+      '/g/cli.js',
+      'update',
+      '--dist-tag',
+      'beta',
+      '--progress-file',
+      join(dir, '.agentdock', 'daemon', 'update-progress.json')
+    ]);
     expect(options.cwd).toBe(dir);
     expect(options.env.AGENTDOCK_DAEMONIZED).toBeUndefined();
     expect(options.env.AGENTDOCK_DAEMON_CWD).toBeUndefined();
@@ -96,6 +103,39 @@ describe('SelfUpdateService', () => {
     expect(status.updating).toBe(false);
     expect(status.lastError).toContain('npm install -g @agent-dock/cli@beta && agent-dock restart');
     expect(status.lastError).toContain('写权限');
+  });
+
+  it('exposes phase progress and log tail while updating and hides them afterwards', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ad-update-'));
+    let exit: ((code: number | null) => void) | undefined;
+    const spawnUpdate = vi.fn((_args: string[], _options: { cwd: string; env: NodeJS.ProcessEnv; logFile: string }) => ({
+      pid: process.pid,
+      onExit: (listener: (code: number | null) => void) => { exit = listener; }
+    }));
+    const service = new SelfUpdateService({
+      currentVersion: '0.4.60', packageName: '@agent-dock/cli', cliEntrypoint: '/g/cli.js',
+      env: daemonEnv(dir), lockFile: join(dir, 'update.lock'),
+      runNpm: async () => '"0.4.61"', spawnUpdate
+    });
+    await service.start();
+
+    const daemonDir = join(dir, '.agentdock', 'daemon');
+    mkdirSync(daemonDir, { recursive: true });
+    writeFileSync(join(daemonDir, 'update-progress.json'), JSON.stringify({
+      phase: 'installing', targetVersion: '0.4.61', startedAt: 1, updatedAt: 2
+    }));
+    writeFileSync(join(daemonDir, 'update.log'), 'npm install output line\n');
+
+    const during = await service.status();
+    expect(during.updating).toBe(true);
+    expect(during.updateProgress).toMatchObject({ phase: 'installing', targetVersion: '0.4.61' });
+    expect(during.logTail).toContain('npm install output line');
+
+    exit?.(0);
+    const after = await service.status();
+    expect(after.updating).toBe(false);
+    expect(after.updateProgress).toBeUndefined();
+    expect(after.logTail).toBeUndefined();
   });
 
   it('refuses to update in foreground mode or when already up to date', async () => {
@@ -576,7 +616,7 @@ describe('SelfUpdateService optional auto-update policy & safety gates (#130)', 
     await restored.runSchedulerTick();
     expect(runNpm).toHaveBeenCalledWith(['view', '@agent-dock/cli@beta', 'version', '--json', '--registry=https://bnpm.internal.example.com']);
     expect(spawnUpdate).toHaveBeenCalledWith(
-      ['/g/cli.js', 'update', '--dist-tag', 'beta', '--registry', 'https://bnpm.internal.example.com'],
+      ['/g/cli.js', 'update', '--dist-tag', 'beta', '--registry', 'https://bnpm.internal.example.com', '--progress-file', join(dir, '.agentdock', 'daemon', 'update-progress.json')],
       expect.any(Object)
     );
   });

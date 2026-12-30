@@ -1282,6 +1282,13 @@ export type SelfUpdateStatus = {
   updating: boolean;
   runtime?: 'daemon' | 'desktop' | 'foreground';
   lastError?: string;
+  updateProgress?: {
+    phase: 'resolving' | 'installing' | 'verifying' | 'restarting';
+    targetVersion?: string;
+    startedAt?: number;
+    updatedAt?: number;
+  };
+  logTail?: string;
   checkedAt?: number;
   checkError?: string;
   policy?: AutoUpdatePolicy;

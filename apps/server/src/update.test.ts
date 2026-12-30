@@ -1,3 +1,6 @@
+import { mkdtempSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import { extractNpmErrorReason, normalizeDistTag, resolveNpmCommand, updateAgentDock } from './update.js';
 
@@ -18,6 +21,40 @@ describe('AgentDock updater', () => {
     expect(runNpm).toHaveBeenNthCalledWith(3, ['list', '--global', '@agent-dock/cli', '--depth=0', '--json']);
     expect(runNpm).toHaveBeenNthCalledWith(4, ['root', '--global']);
     expect(restart).toHaveBeenCalledWith('/opt/npm/lib/node_modules/@agent-dock/cli/dist/cli.js');
+  });
+
+  it('writes phase progress to the progress file and keeps startedAt stable', async () => {
+    const progressFile = join(mkdtempSync(join(tmpdir(), 'ad-progress-')), 'update-progress.json');
+    const runNpm = vi.fn()
+      .mockResolvedValueOnce('"0.4.61"')
+      // npm install 阶段文件应已切到 installing，并带上目标版本。
+      .mockImplementationOnce(async () => {
+        const progress = JSON.parse(readFileSync(progressFile, 'utf8'));
+        expect(progress.phase).toBe('installing');
+        expect(progress.targetVersion).toBe('0.4.61');
+        return 'installed';
+      })
+      .mockResolvedValueOnce(JSON.stringify({ dependencies: { '@agent-dock/cli': { version: '0.4.61' } } }))
+      .mockResolvedValueOnce('/opt/npm/lib/node_modules\n');
+    const restart = vi.fn(async (_entrypoint: string) => {});
+
+    await updateAgentDock('0.4.60', { distTag: 'latest', progressFile }, { runNpm, restart });
+
+    const finalProgress = JSON.parse(readFileSync(progressFile, 'utf8'));
+    expect(finalProgress.phase).toBe('restarting');
+    expect(finalProgress.targetVersion).toBe('0.4.61');
+    expect(finalProgress.startedAt).toEqual(expect.any(Number));
+    expect(finalProgress.updatedAt).toBeGreaterThanOrEqual(finalProgress.startedAt);
+  });
+
+  it('does not require a progress file for manual CLI updates', async () => {
+    const runNpm = vi.fn()
+      .mockResolvedValueOnce('"0.1.23"')
+      .mockResolvedValueOnce('installed')
+      .mockResolvedValueOnce(JSON.stringify({ dependencies: { '@agent-dock/cli': { version: '0.1.23' } } }))
+      .mockResolvedValueOnce('/opt/npm/lib/node_modules\n');
+    const restart = vi.fn(async (_entrypoint: string) => {});
+    await expect(updateAgentDock('0.1.22', {}, { runNpm, restart })).resolves.toMatchObject({ restarted: true });
   });
 
   it('defaults to latest and never restarts when installation verification fails', async () => {

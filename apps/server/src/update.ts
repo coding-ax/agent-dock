@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { normalizeAutoUpdateRegistry, readEnvString } from '@agent-dock/agent-dock-shared';
+import { writeUpdateProgress } from './update-progress.js';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_PACKAGE_NAME = '@agent-dock/cli';
@@ -10,6 +11,8 @@ export interface AgentDockUpdateOptions {
   distTag?: string;
   /** 可选自定义 npm/bnpm registry URL；省略时完全跟随当前 npm / bnpm 环境配置。 */
   registry?: string;
+  /** 阶段进度文件路径；由 daemon 传入，手动执行 `agent-dock update` 时可省略。 */
+  progressFile?: string;
 }
 
 export interface AgentDockUpdateResult {
@@ -117,14 +120,25 @@ export async function updateAgentDock(
   const distTag = normalizeDistTag(options.distTag);
   const registry = normalizeAutoUpdateRegistry(options.registry);
   const registryArgs = registry ? [`--registry=${registry}`] : [];
+  // 进度文件写入失败不能阻断升级本身：界面最多少一层阶段提示，安装仍应继续。
+  const report = (phase: Parameters<typeof writeUpdateProgress>[1]['phase'], targetVersion?: string) => {
+    if (!options.progressFile) return;
+    try {
+      writeUpdateProgress(options.progressFile, { phase, ...(targetVersion ? { targetVersion } : {}) });
+    } catch { /* 忽略进度上报错误 */ }
+  };
+  report('resolving');
   const targetVersion = publishedVersion(await dependencies.runNpm(['view', `${packageName}@${distTag}`, 'version', '--json', ...registryArgs]));
+  report('installing', targetVersion);
   await dependencies.runNpm(['install', '--global', `${packageName}@${distTag}`, ...registryArgs]);
+  report('verifying', targetVersion);
   const version = installedVersion(await dependencies.runNpm(['list', '--global', packageName, '--depth=0', '--json']), packageName);
   if (version !== targetVersion) {
     throw new Error(`AgentDock update verification failed: ${distTag} resolved to ${targetVersion}, but npm installed ${version}. The service was not restarted.`);
   }
   const globalRoot = (await dependencies.runNpm(['root', '--global'])).trim();
   if (!globalRoot) throw new Error('npm did not report its global package directory. The service was not restarted.');
+  report('restarting', targetVersion);
   await dependencies.restart(resolve(globalRoot, packageName, 'dist/cli.js'));
   return {
     action: 'update',

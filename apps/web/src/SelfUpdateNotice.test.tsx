@@ -43,7 +43,7 @@ vi.mock('./AutostartToggle', () => ({ AutostartToggle: () => null }));
 vi.mock('./KeepAwakeToggle', () => ({ KeepAwakeToggle: () => null, KeepAwakeMenuButton: () => null }));
 vi.mock('./ThemeToggle', () => ({ ThemeSegmented: () => null, QuickThemeToggleButton: () => null }));
 
-import { SelfUpdateNotice } from './SelfUpdateNotice';
+import { SelfUpdateNotice, UpdateLogBlock } from './SelfUpdateNotice';
 import { SettingsMenu } from './SettingsMenu';
 import { TooltipProvider } from './HoverTooltip';
 import { resetSelfUpdateClientState, setSelfUpdateStarting, setSelfUpdateWatch } from './self-update-progress';
@@ -85,10 +85,36 @@ describe('SelfUpdateNotice', () => {
     setSelfUpdateWatch({ fromVersion: '0.3.9', targetVersion: '0.3.10', startedAt: Date.now() });
     const html = renderWithProviders(createElement(SelfUpdateNotice, { enabled: true }));
 
-    expect(html).toContain('正在升级，完成后自动刷新');
+    expect(html).toContain('data-testid="update-progress-banner"');
+    expect(html).toContain('正在升级 0.3.10');
+    expect(html).toContain('data-testid="update-stage-bar"');
+    expect(html).toContain('下载安装');
     expect(html).toContain('role="status"');
     expect(html).not.toContain('>升级</button>');
     expect(html).toContain('aria-label="检查更新" disabled=""');
+  });
+
+  it('renders server-reported stage, elapsed time, slow hint and log tail', () => {
+    const startedAt = Date.now() - 150_000;
+    currentStatus = {
+      ...currentStatus,
+      updating: true,
+      updateProgress: { phase: 'installing', targetVersion: '0.3.10', startedAt, updatedAt: Date.now() },
+      logTail: 'npm warn deprecated x'
+    };
+    const html = renderWithProviders(createElement(SelfUpdateNotice, { enabled: true }));
+
+    expect(html).toContain('正在升级 0.3.10');
+    expect(html).toMatch(/\d+:\d{2}/);
+    expect(html).toContain('安装耗时较长');
+    // 日志默认折叠，日志组件单独验证。
+    expect(html).not.toContain('npm warn deprecated x');
+
+    const logHtml = renderToStaticMarkup(
+      createElement(TooltipProvider, null, createElement(UpdateLogBlock, { logTail: 'npm error EACCES' }))
+    );
+    expect(logHtml).toContain('更新日志');
+    expect(logHtml).toContain('npm error EACCES');
   });
 });
 

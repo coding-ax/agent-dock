@@ -28,6 +28,13 @@ import {
 } from '@agent-dock/agent-dock-shared';
 import { DAEMON_CWD_ENV, DAEMON_ENV_FLAG, DAEMON_STARTED_AT_ENV, isDaemonChild, pidAlive } from './daemon/daemon.js';
 import { compareVersions, createRunNpmForAgentDockUpdate, distTagForVersion, runNpmForAgentDockUpdate } from './update.js';
+import {
+  readUpdateLogTail,
+  readUpdateProgress,
+  UPDATE_DAEMON_DIR,
+  UPDATE_LOG_FILE,
+  UPDATE_PROGRESS_FILE
+} from './update-progress.js';
 
 export type { SelfUpdateRuntime, SelfUpdateStatus };
 
@@ -526,6 +533,10 @@ export class SelfUpdateService {
     const latestVersion = this.cached?.latestVersion;
     const updateAvailable = Boolean(latestVersion && compareVersions(latestVersion, this.options.currentVersion) > 0);
     const updating = this.updateActive() || this.lockHeld();
+    const paths = this.updateFilePaths();
+    // 仅在确认升级进行中时附带阶段与日志；升级结束后旧文件不应对外暴露。
+    const updateProgress = updating ? readUpdateProgress(paths.progressFile) : undefined;
+    const logTail = updating ? readUpdateLogTail(paths.logFile) : undefined;
 
     const autoUpdate: AutoUpdateRuntimeState = {
       schedulerActive: this.schedulerStarted && !this.closed && this.policy.autoCheck,
@@ -558,6 +569,8 @@ export class SelfUpdateService {
       updating,
       runtime,
       ...(this.lastError ? { lastError: this.lastError } : {}),
+      ...(updateProgress ? { updateProgress } : {}),
+      ...(logTail ? { logTail } : {}),
       ...(this.cached ? { checkedAt: this.cached.checkedAt } : {}),
       ...(this.cached?.checkError ? { checkError: this.cached.checkError } : {}),
       policy: this.getPolicy(),
@@ -867,6 +880,17 @@ export class SelfUpdateService {
     return this.updateStartedAt !== undefined && this.now() - this.updateStartedAt < UPDATE_LOCK_MAX_AGE_MS;
   }
 
+  /** 升级子进程日志与阶段进度文件的位置（与升级进程的 cwd 一致）。 */
+  private updateFilePaths(): { cwd: string; logFile: string; progressFile: string } {
+    const cwd = this.env[DAEMON_CWD_ENV] ?? process.cwd();
+    const dir = join(cwd, UPDATE_DAEMON_DIR);
+    return {
+      cwd,
+      logFile: join(dir, UPDATE_LOG_FILE),
+      progressFile: join(dir, UPDATE_PROGRESS_FILE)
+    };
+  }
+
   private async check(): Promise<void> {
     const runNpm = this.options.runNpm ?? (this.options.env ? createRunNpmForAgentDockUpdate(this.env) : runNpmForAgentDockUpdate);
     const distTag = this.distTag;
@@ -983,8 +1007,7 @@ export class SelfUpdateService {
     this.updateStartedAt = this.now();
     this.lastError = undefined;
 
-    const cwd = this.env[DAEMON_CWD_ENV] ?? process.cwd();
-    const logFile = join(cwd, '.agentdock', 'daemon', 'update.log');
+    const { cwd, logFile, progressFile } = this.updateFilePaths();
     // 子进程是一个普通的 CLI 调用，不能带 daemon 标记，否则它里面的 `daemon restart` 会把自己当成 daemon 本体。
     const env = { ...this.env };
     delete env[DAEMON_ENV_FLAG]; delete env[DAEMON_CWD_ENV]; delete env[DAEMON_STARTED_AT_ENV];
@@ -1036,7 +1059,9 @@ export class SelfUpdateService {
         'update',
         '--dist-tag',
         distTag,
-        ...(registry ? ['--registry', registry] : [])
+        ...(registry ? ['--registry', registry] : []),
+        '--progress-file',
+        progressFile
       ];
       const child = (this.options.spawnUpdate ?? defaultSpawnUpdate)(spawnArgs, { cwd, env, logFile });
       if (!child.pid) throw new Error('无法启动升级进程');

@@ -1,9 +1,9 @@
 import { Spinner } from './Loaders';
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { useInterval } from 'ahooks';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { RefreshCw } from 'lucide-react';
+import { ChevronDown, RefreshCw } from 'lucide-react';
 import { api, type SelfUpdateStatus } from './api';
 import { ConfirmDialog } from './ui-controls';
 import { HoverTooltip } from './HoverTooltip';
@@ -11,6 +11,7 @@ import { useToast } from './Toast';
 import { DesktopUpdateNotice } from './DesktopUpdateNotice';
 import { desktopUpdateApi } from './desktop-update';
 import {
+  formatUpdateElapsed,
   resolveUpdateProgress,
   SELF_UPDATE_QUERY_KEY,
   SELF_UPDATE_REFETCH_INTERVAL_MS,
@@ -20,6 +21,72 @@ import {
   useSelfUpdateClientState
 } from './self-update-progress';
 import { useBi } from './i18n';
+
+const UPDATE_PHASE_ORDER = ['resolving', 'installing', 'verifying', 'restarting'] as const;
+type UpdatePhase = (typeof UPDATE_PHASE_ORDER)[number];
+const SLOW_HINT_MS = 2 * 60_000;
+
+/** 升级阶段步骤条：npm 没有可靠百分比，用分段进度表达「走到哪一步」。 */
+export function UpdateStageBar({ phase }: { phase?: UpdatePhase }) {
+  const L = useBi();
+  const labels: Record<UpdatePhase, string> = {
+    resolving: L('检查版本', 'Checking version'),
+    installing: L('下载安装', 'Installing'),
+    verifying: L('校验安装', 'Verifying'),
+    restarting: L('重启服务', 'Restarting')
+  };
+  const currentIndex = phase ? UPDATE_PHASE_ORDER.indexOf(phase) : -1;
+  return (
+    <div className="px-2.5 pb-2.5 pt-0.5" data-testid="update-stage-bar" aria-live="polite">
+      <div className="flex gap-1" aria-hidden="true">
+        {UPDATE_PHASE_ORDER.map((item, index) => (
+          <span
+            key={item}
+            className={`h-1 flex-1 rounded-full transition-colors duration-300 ${
+              index < currentIndex
+                ? 'bg-zinc-800 dark:bg-zinc-200'
+                : index === currentIndex
+                  ? 'animate-pulse bg-zinc-500 dark:bg-zinc-400'
+                  : 'bg-zinc-200 dark:bg-zinc-700'
+            }`}
+          />
+        ))}
+      </div>
+      <div className="mt-1.5 flex items-center justify-between gap-1 text-[10.5px] leading-4 text-zinc-400">
+        {UPDATE_PHASE_ORDER.map((item, index) => (
+          <span
+            key={item}
+            className={`truncate ${index === currentIndex ? 'font-medium text-zinc-700 dark:text-zinc-200' : ''}`}
+            title={labels[item]}
+          >
+            {labels[item]}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** 升级日志尾部：npm 非 TTY 输出可能稀疏，作为阶段条的辅助信息。 */
+export function UpdateLogBlock({ logTail }: { logTail?: string }) {
+  const L = useBi();
+  const bodyRef = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    const el = bodyRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [logTail]);
+  return (
+    <div className="border-t border-zinc-100 px-2.5 py-2 dark:border-zinc-800" data-testid="update-log-block">
+      <div className="mb-1 text-[11px] font-medium text-zinc-400">{L('更新日志', 'Update log')}</div>
+      <pre
+        ref={bodyRef}
+        className="max-h-32 overflow-auto whitespace-pre-wrap break-words rounded-md bg-zinc-50 p-2 font-mono text-[10.5px] leading-4 text-zinc-500 dark:bg-zinc-900/60 dark:text-zinc-400"
+      >
+        {logTail?.trim() || L('暂无输出；npm 安装阶段可能不会打印日志，请耐心等待。', 'No output yet; npm may stay silent during install. Please wait.')}
+      </pre>
+    </div>
+  );
+}
 
 let activeExternalWatchers = 0;
 
@@ -103,6 +170,8 @@ function ServerUpdateNotice({ enabled }: { enabled: boolean }) {
   const toast = useToast(8_000);
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [hintOpen, setHintOpen] = useState(false);
+  const [logOpen, setLogOpen] = useState(false);
+  const [now, setNow] = useState(() => Date.now());
   const client = useSelfUpdateClientState();
   const watch = client.watch;
   const qc = useQueryClient();
@@ -159,10 +228,16 @@ function ServerUpdateNotice({ enabled }: { enabled: boolean }) {
     window.setTimeout(() => window.location.reload(), 1_500);
   }, watch ? 2_000 : undefined);
 
+  // 升级中每秒刷新耗时；只在 watch 存在时跑，避免无意义定时器。
+  useInterval(() => setNow(Date.now()), watch ? 1_000 : undefined);
+
   const data = status.data;
   if (!data) return null;
   const updating = client.starting || Boolean(watch) || data.updating;
   const target = watch?.targetVersion ?? data.latestVersion;
+  const startedAt = data.updateProgress?.startedAt ?? watch?.startedAt;
+  const elapsedMs = startedAt ? Math.max(0, now - startedAt) : 0;
+  const phase = data.updateProgress?.phase;
   const showBanner = updating || (data.updateAvailable && data.latestVersion);
   // 前台进程没有被 supervisor 托管，界面没法重启它；不要只禁用按钮，把可执行的
   // 操作原样给出来，否则用户只看到一个灰按钮和一句无法照做的提示。
@@ -170,15 +245,43 @@ function ServerUpdateNotice({ enabled }: { enabled: boolean }) {
     ? L(`当前是前台运行的 AgentDock 进程，界面无法重启它。请先在终端按 Ctrl-C 停止，再执行 npm install -g @agent-dock/cli@${data.distTag}，然后重新启动；需要后台常驻可改用 agent-dock start。`, `AgentDock is running in the foreground and cannot self-restart. Press Ctrl-C in terminal, run npm install -g @agent-dock/cli@${data.distTag}, and start again (or use agent-dock start for background mode).`)
     : L(`桌面版请在 AgentDock 应用内升级；浏览器访问时请在运行服务的那台机器上执行 npm install -g @agent-dock/cli@${data.distTag} && agent-dock restart。`, `Update via the desktop app, or run npm install -g @agent-dock/cli@${data.distTag} && agent-dock restart on the host machine.`);
   return <>
-    {showBanner && <div className="mb-2 flex min-h-[44px] items-center gap-2 rounded-lg border border-zinc-200 bg-white/80 pl-2.5 pr-1 text-[12.5px] text-zinc-600 shadow-[0_1px_2px_rgba(24,24,27,.04)] sm:min-h-0 sm:h-9 sm:text-[12px]">
-      {updating ? <Spinner size={13} className="shrink-0 text-zinc-400"/> : <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"/>}
-      <HoverTooltip content={target ? L(`${data.distTag} 通道 ${target}`, `${data.distTag} channel ${target}`) : L("新版本", "New version")}>
-        <span className="min-w-0 flex-1 truncate">{updating ? L("正在升级，完成后自动刷新", "Updating — page will reload automatically") : <>{L("新版本", "New version")} <span className="font-mono text-zinc-800">{shortVersion(target!)}</span>  {L("可用", "available")}</>}</span>
-      </HoverTooltip>
-      {!updating && <HoverTooltip content={data.canUpdate ? L("安装新版本并重启服务", "Install update and restart service") : L("查看手动升级方式", "View manual update instructions")}>
-        <button type="button" onClick={() => { if (updating) return; if (!data.canUpdate) { setHintOpen(true); return; } start.reset(); setConfirmOpen(true); }} className="h-10 shrink-0 rounded-md px-3 text-[13px] font-medium text-zinc-900 transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50 sm:h-7 sm:px-2 sm:text-[12px]">{L("升级", "Update")}</button>
-      </HoverTooltip>}
-    </div>}
+    {showBanner && (updating ? (
+      <div className="mb-2 overflow-hidden rounded-lg border border-zinc-200 bg-white/80 shadow-[0_1px_2px_rgba(24,24,27,.04)] dark:border-zinc-800 dark:bg-zinc-900/70" data-testid="update-progress-banner">
+        <div className="flex min-h-[44px] items-center gap-2 pl-2.5 pr-1 sm:h-9">
+          <Spinner size={13} className="shrink-0 text-zinc-400"/>
+          <span className="min-w-0 flex-1 truncate text-[12.5px] text-zinc-600 dark:text-zinc-300 sm:text-[12px]">
+            {L("正在升级", "Updating")}{target ? ` ${shortVersion(target)}` : ''}
+            {startedAt ? <span className="ml-1.5 font-mono tabular-nums text-zinc-400">{formatUpdateElapsed(elapsedMs)}</span> : null}
+          </span>
+          <button
+            type="button"
+            aria-expanded={logOpen}
+            aria-label={logOpen ? L("收起更新日志", "Hide update log") : L("展开更新日志", "Show update log")}
+            onClick={() => setLogOpen(open => !open)}
+            className="grid h-8 w-8 shrink-0 place-items-center rounded-md text-zinc-400 transition-colors hover:bg-zinc-100 hover:text-zinc-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50 dark:hover:bg-zinc-800"
+          >
+            <ChevronDown size={15} className={`transition-transform duration-200 ${logOpen ? 'rotate-180' : ''}`}/>
+          </button>
+        </div>
+        <UpdateStageBar phase={phase}/>
+        {elapsedMs > SLOW_HINT_MS && !logOpen && (
+          <div className="px-2.5 pb-2 text-[11px] leading-4 text-zinc-400">
+            {L("安装耗时较长，仍在进行中；可展开日志查看实际输出。", "Taking longer than usual; still running — expand the log for output.")}
+          </div>
+        )}
+        {logOpen && <UpdateLogBlock logTail={data.logTail}/>}
+      </div>
+    ) : (
+      <div className="mb-2 flex min-h-[44px] items-center gap-2 rounded-lg border border-zinc-200 bg-white/80 pl-2.5 pr-1 text-[12.5px] text-zinc-600 shadow-[0_1px_2px_rgba(24,24,27,.04)] sm:min-h-0 sm:h-9 sm:text-[12px]">
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-emerald-500"/>
+        <HoverTooltip content={target ? L(`${data.distTag} 通道 ${target}`, `${data.distTag} channel ${target}`) : L("新版本", "New version")}>
+          <span className="min-w-0 flex-1 truncate">{L("新版本", "New version")} <span className="font-mono text-zinc-800">{shortVersion(target!)}</span>  {L("可用", "available")}</span>
+        </HoverTooltip>
+        <HoverTooltip content={data.canUpdate ? L("安装新版本并重启服务", "Install update and restart service") : L("查看手动升级方式", "View manual update instructions")}>
+          <button type="button" onClick={() => { if (updating) return; if (!data.canUpdate) { setHintOpen(true); return; } start.reset(); setConfirmOpen(true); }} className="h-10 shrink-0 rounded-md px-3 text-[13px] font-medium text-zinc-900 transition-colors hover:bg-zinc-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-zinc-400/50 sm:h-7 sm:px-2 sm:text-[12px]">{L("升级", "Update")}</button>
+        </HoverTooltip>
+      </div>
+    ))}
     <div className="flex min-h-[44px] items-center gap-2 text-[13px] sm:min-h-0 sm:h-8 sm:text-[12px]">
       <HoverTooltip content={data.currentVersion}><span className="min-w-0 flex-1 truncate">AgentDock <span className="font-mono">{shortVersion(data.currentVersion)}</span></span></HoverTooltip>
       {/* 有更新提示时也要保留手动检查：服务端缓存 30 分钟，刚发完版时横幅上的版本号

@@ -1318,6 +1318,7 @@ Changes take effect immediately; no restart needed.`);
     .description('Update the global AgentDock package and restart the background service, or manage auto-update policy')
     .option('--dist-tag <tag>', 'npm dist-tag to install (default: latest)', 'latest')
     .option('--registry <url>', 'Custom npm/bnpm registry URL (default: follow current npm environment)')
+    .option('--progress-file <path>', 'Write structured update phase progress to this JSON file (used by the web UI)')
     .action(options => handlers.update?.(options));
   updateCmd.command('status')
     .description('Show current version, update availability, and auto-update scheduler status')

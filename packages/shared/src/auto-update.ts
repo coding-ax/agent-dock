@@ -129,6 +129,19 @@ export interface AutoUpdateRuntimeState {
   workload?: AutoUpdateWorkloadSnapshot;
 }
 
+/** 在线升级的内部阶段；npm 非 TTY 下没有可靠百分比，用阶段表达进度。 */
+export type SelfUpdatePhase = 'resolving' | 'installing' | 'verifying' | 'restarting';
+
+export interface SelfUpdateProgress {
+  phase: SelfUpdatePhase;
+  /** 本次升级目标版本（解析 dist-tag 后写入）。 */
+  targetVersion?: string;
+  /** 升级子进程开始时间（epoch ms），由服务端持久化，刷新页面不重置。 */
+  startedAt: number;
+  /** 最近一次阶段上报时间（epoch ms）。 */
+  updatedAt: number;
+}
+
 export interface SelfUpdateStatus {
   currentVersion: string;
   distTag: string;
@@ -144,6 +157,10 @@ export interface SelfUpdateStatus {
   runtime: SelfUpdateRuntime;
   /** 上一次升级失败原因（安装失败时旧服务还活着，能报回来）。 */
   lastError?: string;
+  /** 升级子进程上报的阶段进度，仅在 updating 为 true 时可能存在。 */
+  updateProgress?: SelfUpdateProgress;
+  /** 升级日志尾部（已截断），供界面展示实际安装输出。 */
+  logTail?: string;
   checkedAt?: number;
   checkError?: string;
   /** 自动更新持久化策略（默认关闭）。 */

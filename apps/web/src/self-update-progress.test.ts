@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { SelfUpdateStatus } from './api';
 import {
+  formatUpdateElapsed,
   getSelfUpdateClientState,
   resetSelfUpdateClientState,
   resolveServerUpdateBadge,
@@ -32,8 +33,19 @@ describe('resolveUpdateProgress', () => {
     expect(resolveUpdateProgress('0.4.60', status({ updating: false, lastError: '没有写权限' }), 5_000)).toEqual({ phase: 'failed', message: '没有写权限' });
   });
 
-  it('gives up after the timeout', () => {
+  it('gives up after the timeout when the server is unreachable', () => {
     expect(resolveUpdateProgress('0.4.60', undefined, UPDATE_TIMEOUT_MS + 1).phase).toBe('failed');
+  });
+
+  it('keeps waiting past the client timeout while the server reports an update in progress', () => {
+    // 慢网下 npm install 可能超过 5 分钟，服务端仍标记 updating 时不能误报超时。
+    expect(resolveUpdateProgress('0.4.60', status({}), UPDATE_TIMEOUT_MS + 60_000)).toEqual({ phase: 'pending' });
+  });
+
+  it('formats elapsed time as mm:ss and h:mm:ss', () => {
+    expect(formatUpdateElapsed(0)).toBe('0:00');
+    expect(formatUpdateElapsed(65_000)).toBe('1:05');
+    expect(formatUpdateElapsed(3_725_000)).toBe('1:02:05');
   });
 });
 
