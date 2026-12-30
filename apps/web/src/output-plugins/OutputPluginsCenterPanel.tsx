@@ -98,7 +98,7 @@ function PluginCatalogCard({
               {plugin.viewerData && (
                 <span
                   data-testid={`plugin-viewer-data-badge-${plugin.id}`}
-                  className="inline-flex shrink-0 items-center rounded-full border border-sky-200 bg-sky-50 px-2 py-px text-[10.5px] font-medium text-sky-700 dark:border-sky-800/60 dark:bg-sky-950/40 dark:text-sky-300"
+                  className="inline-flex shrink-0 items-center rounded-full border border-sky-200 bg-sky-50 px-2 py-px text-[10.5px] font-medium text-sky-700 dark:text-sky-300"
                 >
                   {L("动态身份数据", "Viewer data")}
                 </span>
@@ -106,7 +106,7 @@ function PluginCatalogCard({
               {hasCardSlots && (
                 <span
                   data-testid={`plugin-card-slot-badge-${plugin.id}`}
-                  className="inline-flex shrink-0 items-center rounded-full border border-violet-200 bg-violet-50 px-2 py-px text-[10.5px] font-medium text-violet-700 dark:border-violet-800/60 dark:bg-violet-950/40 dark:text-violet-300"
+                  className="inline-flex shrink-0 items-center rounded-full border border-blue-200 bg-blue-50 px-2 py-px text-[10.5px] font-medium text-blue-700 dark:text-blue-300"
                 >
                   {L("卡片插槽", "Card slot")}
                 </span>
@@ -114,7 +114,7 @@ function PluginCatalogCard({
               {!larkSupported && (
                 <span
                   data-testid={`plugin-channel-badge-${plugin.id}`}
-                  className="inline-flex shrink-0 items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-px text-[10.5px] font-medium text-amber-800 dark:border-amber-800/60 dark:bg-amber-950/40 dark:text-amber-300"
+                  className="inline-flex shrink-0 items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-px text-[10.5px] font-medium text-amber-800 dark:text-amber-300"
                 >
                   {L("仅支持 Web / 桌面端 · 飞书通道不支持", "Web & Desktop only · Not supported in Feishu/Lark")}
                 </span>
