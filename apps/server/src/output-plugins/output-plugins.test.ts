@@ -1451,4 +1451,154 @@ describe('OutputPluginService & local declarative plugin loader', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('loads local card-slot plugins with zero LLM prompt injection and serves server-resolved cardSlots over /viewer-data', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'agentdock-outp-slots-'));
+    const repos = createRepositories(':memory:');
+    try {
+      writeFileSync(join(dir, 'affinity-slot.json'), JSON.stringify({
+        id: 'local:affinity-slot',
+        name: '群友互动插槽',
+        description: '在标准回复卡与交互卡中展示当前提问者好感度。',
+        icon: 'sparkles',
+        version: '1.0.0',
+        defaultEnabled: true,
+        kind: 'card-slot',
+        cardSlots: [
+          {
+            id: 'badge',
+            slot: 'header-extra',
+            hosts: ['standard-reply', 'confirm-action'],
+            priority: 10,
+            tone: 'violet',
+            display: 'badge',
+            template: '{{member.affinityLabel}} · {{member.affinityScore}}/100'
+          },
+          {
+            id: 'footer',
+            slot: 'footer',
+            hosts: ['standard-reply', 'confirm-action'],
+            priority: 20,
+            display: 'text',
+            template: '{{viewer.name}} 累计交互 {{member.interactionCount}} 次'
+          }
+        ]
+      }, null, 2));
+
+      const statsService = new ChatMemberStatsService({
+        repo: repos.chatMemberStats,
+        config: repos.config
+      });
+      await statsService.recordInboundMessage({
+        chatId: 'oc_slot_chat',
+        messageId: 'om_s1',
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        triggeredTurn: true,
+        occurredAt: '2026-12-10T08:00:00.000Z'
+      });
+
+      const baseSession = makeSession({
+        id: 'ses_slot_1',
+        source: 'lark',
+        sourceId: 'cli_bot:oc_slot_chat:group:user:ou_alice'
+      });
+      const runtime: any = {
+        getSession: vi.fn(async (id: string) => (id === baseSession.id ? baseSession : undefined)),
+        getTasks: vi.fn(async () => [])
+      };
+      const service = new OutputPluginService({
+        config: repos.config,
+        channelMappings: repos.channelMappings,
+        runtime,
+        localPluginsDir: dir,
+        chatMemberStats: statsService,
+        resolveSessionViewerContext: async sessionId => ({
+          channel: 'lark',
+          chatId: 'oc_slot_chat',
+          chatType: 'group',
+          sessionId,
+          requesterId: 'ou_alice',
+          requesterName: 'Alice',
+          locale: 'zh-CN'
+        })
+      });
+
+      // Zero LLM prompt token injection for card-slot plugins
+      const onlySlotSession = makeSession({
+        id: 'ses_slot_only',
+        outputPlugins: {
+          [BUILTIN_ASK_USER_QUESTION_PLUGIN_ID]: false,
+          [BUILTIN_CONFIRM_ACTION_PLUGIN_ID]: false,
+          'local:affinity-slot': true
+        }
+      });
+      expect(await service.initialSystemPromptForSession(onlySlotSession)).toBeUndefined();
+      expect(await service.promptForSession(onlySlotSession, '普通提问')).toBe('普通提问');
+
+      // /viewer-data returns server-resolved cardSlots ignoring spoofed query params
+      const app = Fastify();
+      registerOutputPluginRoutes(app, service);
+      const res = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${baseSession.id}/output-plugins/viewer-data?requesterId=ou_fake&chatId=oc_fake`
+      });
+      expect(res.statusCode).toBe(200);
+      const body = res.json() as {
+        cardSlots?: Record<string, { slots: Record<string, Array<{ items: Array<{ text: string }> }>> }>;
+      };
+      expect(body.cardSlots?.['standard-reply']?.slots['header-extra']?.[0]?.items[0]?.text).toContain('/100');
+      expect(body.cardSlots?.['standard-reply']?.slots.footer?.[0]?.items[0]?.text).toBe('Alice 累计交互 1 次');
+      expect(body.cardSlots?.['confirm-action']?.slots.footer?.[0]?.items[0]?.text).toBe('Alice 累计交互 1 次');
+
+      // Per-plugin sensitive context authorization (fail-closed mode + explicit grant/deny) & slotOwners pinning
+      await statsService.saveConfig({ requireExplicitPluginConsent: true });
+      const deniedRes = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${baseSession.id}/output-plugins/viewer-data`
+      });
+      expect(deniedRes.statusCode).toBe(200);
+      expect((deniedRes.json() as { cardSlots?: unknown }).cardSlots).toBeUndefined();
+
+      // Explicitly grant allowMemberStats + pin footer owner via PUT /api/output-plugins/config
+      const grantRes = await app.inject({
+        method: 'PUT',
+        url: '/api/output-plugins/config',
+        payload: {
+          plugins: { 'local:affinity-slot': true },
+          contextAccess: { 'local:affinity-slot': { allowMemberStats: true } },
+          slotOwners: { footer: 'local:affinity-slot' }
+        }
+      });
+      expect(grantRes.statusCode).toBe(200);
+      expect((grantRes.json() as { config: { slotOwners?: Record<string, string> } }).config.slotOwners?.footer)
+        .toBe('local:affinity-slot');
+
+      const grantedRes = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${baseSession.id}/output-plugins/viewer-data`
+      });
+      expect(grantedRes.statusCode).toBe(200);
+      expect((grantedRes.json() as { cardSlots?: Record<string, { slots: Record<string, Array<{ items: Array<{ text: string }> }>> }> })
+        .cardSlots?.['standard-reply']?.slots.footer?.[0]?.items[0]?.text).toBe('Alice 累计交互 1 次');
+
+      // Explicit deny revokes member stats even when requireExplicitPluginConsent is false
+      await statsService.saveConfig({ requireExplicitPluginConsent: false });
+      await service.saveGlobalConfig({
+        plugins: { 'local:affinity-slot': true },
+        contextAccess: { 'local:affinity-slot': { allowMemberStats: false } }
+      });
+      const revokedRes = await app.inject({
+        method: 'GET',
+        url: `/api/sessions/${baseSession.id}/output-plugins/viewer-data`
+      });
+      expect(revokedRes.statusCode).toBe(200);
+      expect((revokedRes.json() as { cardSlots?: unknown }).cardSlots).toBeUndefined();
+
+      await app.close();
+    } finally {
+      repos.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

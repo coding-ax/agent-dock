@@ -38,11 +38,12 @@ export const askUserQuestionWebRenderer: WebOutputPluginRenderer<
   AskUserQuestionAnswerPayload
 > = {
   pluginId: BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
-  renderCard({ spec, answered, disabled, disabledReason, submitting, error, onInteract }) {
+  renderCard({ spec, answered, cardSlots, disabled, disabledReason, submitting, error, onInteract }) {
     return (
       <AskUserQuestionCard
         spec={spec}
         answered={answered}
+        cardSlots={cardSlots}
         disabled={disabled}
         disabledReason={disabledReason}
         submitting={submitting}
@@ -71,11 +72,12 @@ export const confirmActionWebRenderer: WebOutputPluginRenderer<
   ConfirmActionInteractionPayload
 > = {
   pluginId: BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
-  renderCard({ spec, answered, disabled, disabledReason, submitting, error, onInteract }) {
+  renderCard({ spec, answered, cardSlots, disabled, disabledReason, submitting, error, onInteract }) {
     return (
       <ConfirmActionCard
         spec={spec}
         answered={answered}
+        cardSlots={cardSlots}
         disabled={disabled}
         disabledReason={disabledReason}
         submitting={submitting}
@@ -100,12 +102,13 @@ const declarativeFallbackWebRenderer: WebOutputPluginRenderer<
   DeclarativeOutputPluginInteractionPayload
 > = {
   pluginId: '__declarative__',
-  renderCard({ plugin, spec, answered, disabled, disabledReason, submitting, error, onInteract }) {
+  renderCard({ plugin, spec, answered, cardSlots, disabled, disabledReason, submitting, error, onInteract }) {
     return (
       <DeclarativeOutputPluginCard
         plugin={plugin}
         spec={spec}
         answered={answered}
+        cardSlots={cardSlots}
         disabled={disabled}
         disabledReason={disabledReason}
         submitting={submitting}

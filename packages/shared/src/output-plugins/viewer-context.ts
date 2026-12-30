@@ -9,6 +9,15 @@ import type { DeclarativeOutputPluginManifest, OutputPluginChannel } from './typ
  * - `viewer_context`：当前提问者/查看者与渠道运行时上下文（由服务端入站事件与会话绑定可信提供）；
  * - `chat_member_stats`：当前群聊内该成员的持久化交互统计与确定性好感度指标（严格按 channel + chatId 隔离）。
  */
+/**
+ * 运行时通道身份模式（显式区分官方机器人 OpenAPI、个人号通道与 Web/桌面端能力边界，不假设各端能力对等）：
+ * - `lark-bot`：飞书官方自建应用/机器人 OpenAPI 模式；
+ * - `lark-user`：预留给飞书个人号通道模式；
+ * - `web`：Web / Desktop 本地或托管会话。
+ */
+export const outputPluginIdentityModes = ['lark-bot', 'lark-user', 'web'] as const;
+export type OutputPluginIdentityMode = (typeof outputPluginIdentityModes)[number];
+
 export const outputPluginDataSources = ['viewer_context', 'chat_member_stats'] as const;
 export type OutputPluginDataSource = (typeof outputPluginDataSources)[number];
 
@@ -55,7 +64,9 @@ export const declarativeViewerDataConfigSchema = z.object({
   interpolateModelFields: z.boolean().default(true),
   /** 服务端权威注入的卡片字段列表（可覆盖模型同名字段防伪造）。 */
   injectedFields: z.array(declarativeViewerInjectedFieldSchema).max(12).default([]),
-  callbackOperatorPolicy: z.enum(outputPluginCallbackOperatorPolicies).default('any_allowed')
+  callbackOperatorPolicy: z.enum(outputPluginCallbackOperatorPolicies).default('any_allowed'),
+  /** 可选：显式声明该数据源注入适用的身份模式（省略时默认兼容当前全部受支持通道）。 */
+  identityModes: z.array(z.enum(outputPluginIdentityModes)).min(1).max(outputPluginIdentityModes.length).optional()
 });
 
 export type DeclarativeViewerDataConfig = z.infer<typeof declarativeViewerDataConfigSchema>;
@@ -63,6 +74,8 @@ export type DeclarativeViewerDataConfig = z.infer<typeof declarativeViewerDataCo
 /** 服务端构造/水合插件卡片时提供的可信运行时查看者/提问者上下文（绝不信任客户端或模型 XML 伪造）。 */
 export interface OutputPluginViewerContext {
   channel: OutputPluginChannel;
+  /** 通道身份模式（缺省按 channel 自动推导：`lark` -> `lark-bot`，其余 -> `web`）。 */
+  identityMode?: OutputPluginIdentityMode;
   appId?: string;
   chatId?: string;
   chatType?: 'group' | 'p2p' | 'web';
@@ -78,6 +91,14 @@ export interface OutputPluginViewerContext {
   /** 卡片交互回调时的实际点击操作者显示名。 */
   operatorName?: string;
   locale?: Locale;
+}
+
+/** 推导某次 viewer 上下文的生效通道身份模式（官方机器人 OpenAPI 与个人号/Web 严格区分）。 */
+export function resolveViewerIdentityMode(
+  context: Pick<OutputPluginViewerContext, 'channel' | 'identityMode'>
+): OutputPluginIdentityMode {
+  if (context.identityMode) return context.identityMode;
+  return context.channel === 'lark' ? 'lark-bot' : 'web';
 }
 
 /** 服务端解析出的只读 viewer 数据包，供 `OutputPluginDefinition.hydrateSpecForViewer` 使用。 */

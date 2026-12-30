@@ -28,7 +28,13 @@ export const chatMemberStatsConfigSchema = z.object({
    */
   trackPassiveMessages: z.boolean().default(false),
   /** 是否持久化群成员显示名称（关闭时仅保存脱敏 ID，用于最小化个人信息存储）。 */
-  storeDisplayName: z.boolean().default(true)
+  storeDisplayName: z.boolean().default(true),
+  /**
+   * 高敏上下文按插件显式授权开关（参照 OpenClaw `hooks.allowConversationAccess` 最小权限语义）：
+   * 默认 false（本机可信目录中的声明式插件可按白名单声明读取，也可在 `output_plugins.config.contextAccess` 单独拒绝某插件）；
+   * 开启 true 后改为默认拒绝（fail-closed），仅对显式授权 `allowMemberStats: true` 的插件开放群成员统计。
+   */
+  requireExplicitPluginConsent: z.boolean().default(false)
 });
 
 export type ChatMemberStatsConfig = z.infer<typeof chatMemberStatsConfigSchema>;
@@ -39,7 +45,8 @@ export const DEFAULT_CHAT_MEMBER_STATS_CONFIG: ChatMemberStatsConfig = {
   retentionDays: DEFAULT_CHAT_MEMBER_STATS_RETENTION_DAYS,
   dedupRetentionDays: DEFAULT_CHAT_MEMBER_STATS_DEDUP_RETENTION_DAYS,
   trackPassiveMessages: false,
-  storeDisplayName: true
+  storeDisplayName: true,
+  requireExplicitPluginConsent: false
 };
 
 export function normalizeChatMemberStatsConfig(raw: unknown): ChatMemberStatsConfig {
@@ -69,7 +76,10 @@ export function normalizeChatMemberStatsConfig(raw: unknown): ChatMemberStatsCon
       : DEFAULT_CHAT_MEMBER_STATS_CONFIG.trackPassiveMessages,
     storeDisplayName: typeof rec.storeDisplayName === 'boolean'
       ? rec.storeDisplayName
-      : DEFAULT_CHAT_MEMBER_STATS_CONFIG.storeDisplayName
+      : DEFAULT_CHAT_MEMBER_STATS_CONFIG.storeDisplayName,
+    requireExplicitPluginConsent: typeof rec.requireExplicitPluginConsent === 'boolean'
+      ? rec.requireExplicitPluginConsent
+      : DEFAULT_CHAT_MEMBER_STATS_CONFIG.requireExplicitPluginConsent
   };
 }
 

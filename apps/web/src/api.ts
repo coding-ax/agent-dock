@@ -31,6 +31,7 @@ import type {
   AutoUpdateSkipReason,
   AutoUpdateWindow,
   AutoUpdateWorkloadSnapshot,
+  CardSlotHostKind,
   ChannelReplyContext,
   CwdPolicyWarning,
   ConfirmActionDecision,
@@ -67,6 +68,7 @@ import type {
   OutputPluginViewerContext,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
+  ResolvedCardSlotsBundle,
   RouteFallbackEntry,
   RouteFallbackTarget,
   RoutingCircuitBreakerStatus,
@@ -206,6 +208,7 @@ export type {
   AssistantCwdPolicyState,
   AssistantRoutingPolicy,
   AssistantRoutingPolicyState,
+  CardSlotHostKind,
   ChannelReplyContext,
   CwdPolicyWarning,
   ConfirmActionDecision,
@@ -242,6 +245,7 @@ export type {
   OutputPluginViewerContext,
   OutputPluginsCatalogSnapshot,
   OutputPluginsGlobalConfig,
+  ResolvedCardSlotsBundle,
   RouteFallbackEntry,
   RouteFallbackTarget,
   RoutingCircuitBreakerStatus,
@@ -3015,6 +3019,7 @@ export const api = {
     json<{
       context?: OutputPluginViewerContext;
       items: OutputPluginViewerCardSnapshot[];
+      cardSlots?: Partial<Record<CardSlotHostKind, ResolvedCardSlotsBundle>>;
     }>(buildSessionApiUrl(sessionId, '/output-plugins/viewer-data')),
   interactOutputPlugin: async (
     sessionId: string,

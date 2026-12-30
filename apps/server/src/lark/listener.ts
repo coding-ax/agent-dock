@@ -11,8 +11,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
-import type { AgentConfig, AgentEvent, AskUserQuestionAnswerItem, AskUserQuestionAnswerPayload, AskUserQuestionSpec, ChannelReplyContext, ConfirmActionInteractionPayload, ConfirmActionSpec, ConfigRepository, ChannelMappingRepository, Locale, OutputPluginViewerContext, PermissionMode, ProjectRecord, RouteFallbackEntry, Session, SessionOrchestratorMode, TaskRecord, ToolRiskPolicy } from '@agent-dock/agent-dock-shared';
-import { ACP_IDLE_ASYNC_EVENT_SOURCE, isSessionOrchestratorActive, summarizeHerderBlockedPrompt, tShared } from '@agent-dock/agent-dock-shared';
+import type { AgentConfig, AgentEvent, AskUserQuestionAnswerItem, AskUserQuestionAnswerPayload, AskUserQuestionSpec, CardSlotHostKind, CardSlotLifecyclePhase, ChannelReplyContext, ConfirmActionInteractionPayload, ConfirmActionSpec, ConfigRepository, ChannelMappingRepository, Locale, OutputPluginViewerContext, PermissionMode, ProjectRecord, ResolvedCardSlotsBundle, RouteFallbackEntry, Session, SessionOrchestratorMode, TaskRecord, ToolRiskPolicy } from '@agent-dock/agent-dock-shared';
+import { ACP_IDLE_ASYNC_EVENT_SOURCE, cardSlotHostForOutputPlugin, hasCardSlotEntries, isSessionOrchestratorActive, resolveCardSlots, summarizeHerderBlockedPrompt, tShared } from '@agent-dock/agent-dock-shared';
 import type { ChatMemberStatsService } from '../chat-member-stats.js';
 import { degradeMarkdownForLark } from './output-plugins/gen-ui-degrade.js';
 import type { WatchCaseRoutingResolution } from '../assistant/service.js';
@@ -38,10 +38,12 @@ import {
   formatLarkFontLines,
   larkIdentityPermissionHelp,
   LarkServiceError,
+  resolveLarkCardSlotsSafely,
   resolveRunningTasksSafely,
   safeTruncateLarkMarkdown,
   updateInteractiveCardWithRetry,
   withLarkCardRunningTasks,
+  withLarkCardSlots,
   withLarkCardSourceBadge,
   type LarkCardActionButton,
   type LarkCardInput,
@@ -2110,6 +2112,61 @@ export class LarkMessageCoordinator {
     );
   }
 
+  private async resolveCardSlotsForLark(input: {
+    sessionId?: string;
+    enabledPluginIds?: ReadonlySet<string>;
+    host: CardSlotHostKind;
+    phase: CardSlotLifecyclePhase;
+    requesterContext: OutputPluginViewerContext;
+    operatorContext?: OutputPluginViewerContext;
+  }): Promise<ResolvedCardSlotsBundle | undefined> {
+    const slotPlugins = this.resolvedPluginRegistry.list().filter(plugin => Boolean(plugin.cardSlots?.length));
+    if (!slotPlugins.length) return undefined;
+    const outputPluginsService = this.resolvedOutputPlugins;
+    if (outputPluginsService) {
+      return resolveLarkCardSlotsSafely(() => outputPluginsService.resolveCardSlotsForViewer({
+        sessionId: input.sessionId,
+        enabledPluginIds: input.enabledPluginIds,
+        host: input.host,
+        phase: input.phase,
+        channel: 'lark',
+        requesterContext: input.requesterContext,
+        ...(input.operatorContext ? { operatorContext: input.operatorContext } : {})
+      }));
+    }
+    return resolveLarkCardSlotsSafely(async () => {
+      const enabledIds = input.enabledPluginIds ?? await this.resolveEnabledOutputPluginIds(input.sessionId);
+      const resolvedAt = now();
+      const buildData = async (ctx: OutputPluginViewerContext) => {
+        const senderId = ctx.requesterId?.trim() || ctx.operatorId?.trim();
+        const stats = this.chatMemberStats && ctx.chatId?.trim() && senderId
+          ? await this.chatMemberStats.getMemberStats('lark', ctx.chatId.trim(), senderId, ctx.locale).catch(() => undefined)
+          : undefined;
+        return {
+          context: {
+            ...ctx,
+            ...(!ctx.requesterName && stats?.senderName ? { requesterName: stats.senderName } : {})
+          },
+          ...(stats ? { memberStats: stats } : {}),
+          resolvedAt
+        };
+      };
+      const requesterData = await buildData(input.requesterContext);
+      const operatorData = input.operatorContext ? await buildData(input.operatorContext) : undefined;
+      const bundle = resolveCardSlots({
+        plugins: slotPlugins,
+        enabledPluginIds: enabledIds,
+        host: input.host,
+        phase: input.phase,
+        channel: 'lark',
+        requesterData,
+        ...(operatorData ? { operatorData } : {}),
+        resolvedAt
+      });
+      return hasCardSlotEntries(bundle) || bundle.errors?.length ? bundle : undefined;
+    });
+  }
+
   /**
    * 主会话交接迁移、回滚或存量自愈后同步刷新内存中的托管群路由缓存：
    * 更新该群所有 scope 的 `boundSessionId`，清掉残留普通 `sessionId` 与旧会话静态提示词签名，
@@ -2382,6 +2439,12 @@ export class LarkMessageCoordinator {
       ...(outputPluginsService
         ? { onViewerSnapshot: snapshot => outputPluginsService.saveViewerCardSnapshot(input.sessionId, snapshot) }
         : {}),
+      resolveCardSlots: slotReq => this.resolveCardSlotsForLark({
+        sessionId: input.sessionId,
+        host: slotReq.host,
+        phase: slotReq.phase,
+        requesterContext: slotReq.requesterContext
+      }),
       ...(runningTasks.length ? { runningTasks } : {})
     });
   }
@@ -5298,9 +5361,44 @@ export class LarkMessageCoordinator {
           { excludeOpenId: this.botOpenId }
         )
       );
-      const card = runningTasks.length
+      const withRunning = runningTasks.length
         ? withLarkCardRunningTasks(baseCard, runningTasks, { webBaseUrl, locale })
         : baseCard;
+      const answeredSlots = await this.resolveCardSlotsForLark({
+        sessionId: record.sessionId,
+        host: cardSlotHostForOutputPlugin(record.pluginId),
+        phase: 'answered',
+        requesterContext: {
+          channel: 'lark',
+          appId: record.appId,
+          chatId: record.chatId,
+          chatType: record.chatType === 'p2p' ? 'p2p' : 'group',
+          ...(record.threadId ? { threadId: record.threadId } : {}),
+          sessionId: record.sessionId,
+          ...(record.taskId ? { taskId: record.taskId } : {}),
+          ...(requesterOpenId ? { requesterId: requesterOpenId } : {}),
+          ...(requesterName ? { requesterName } : {}),
+          ...(normalizedOperatorOpenId ? { operatorId: normalizedOperatorOpenId } : {}),
+          ...(actedBy ? { operatorName: actedBy } : {}),
+          locale
+        },
+        ...(normalizedOperatorOpenId
+          ? {
+              operatorContext: {
+                channel: 'lark',
+                appId: record.appId,
+                chatId: input.actionChatId?.trim() || record.chatId,
+                chatType: record.chatType === 'p2p' ? 'p2p' : 'group',
+                sessionId: record.sessionId,
+                requesterId: normalizedOperatorOpenId,
+                ...(actedBy ? { requesterName: actedBy, operatorName: actedBy } : {}),
+                operatorId: normalizedOperatorOpenId,
+                locale
+              }
+            }
+          : {})
+      });
+      const card = answeredSlots ? withLarkCardSlots(withRunning, answeredSlots) : withRunning;
       const fallbackCard = adapter.buildAnsweredFallbackCard
         ? () => ensureLarkCardUpdateMulti(
             withLarkCardMention(
@@ -7711,6 +7809,33 @@ export class LarkMessageCoordinator {
         }).catch(() => undefined);
       }
     };
+    const resolveStandardReplyCardSlots = async (
+      cardState: LarkCardState | undefined,
+      activeEnabledIds?: ReadonlySet<string>
+    ): Promise<{ cardSlots?: ResolvedCardSlotsBundle }> => {
+      if (!cardState) return {};
+      const phase: CardSlotLifecyclePhase = cardState === 'steered' ? 'interrupted' : cardState;
+      const resolvedRequesterId = normalizeLarkMentionOpenId(task.requesterOpenId ?? event.senderOpenId, { excludeOpenId: this.botOpenId });
+      const bundle = await this.resolveCardSlotsForLark({
+        sessionId: task.sessionId,
+        ...(activeEnabledIds ? { enabledPluginIds: activeEnabledIds } : {}),
+        host: 'standard-reply',
+        phase,
+        requesterContext: {
+          channel: 'lark',
+          appId: config.appId,
+          chatId: event.chatId,
+          chatType: event.chatType === 'p2p' ? 'p2p' : 'group',
+          ...(event.threadId?.trim() ? { threadId: event.threadId.trim() } : {}),
+          sessionId: task.sessionId,
+          taskId: task.runtimeTaskId ?? task.id,
+          ...(resolvedRequesterId ? { requesterId: resolvedRequesterId } : {}),
+          ...(task.requesterName ? { requesterName: task.requesterName } : {}),
+          locale: getActiveServerLocale()
+        }
+      });
+      return bundle ? { cardSlots: bundle } : {};
+    };
     if (effectiveQuietReply || deferInitialCard) {
       // 静默模式不展示 trace 卡片；关闭「排队卡片」时延迟至真正进入 running（或终态）再首次建卡（#114）。
       task.lastSuccessfulElements = [];
@@ -7719,14 +7844,15 @@ export class LarkMessageCoordinator {
       const initialRunningTasks = await this.runningTasksFor(task.sessionId, session.source);
       const initialRunningTasksOpt = initialRunningTasks.length ? { runningTasks: initialRunningTasks } : {};
       const initialCardState = sessionAlreadyBusy ? 'queued' : 'running';
+      const initialCardSlotsOpt = await resolveStandardReplyCardSlots(initialCardState);
       const initialCardMarkdown = sessionAlreadyBusy
         ? tShared(getActiveServerLocale(), 'lark.card.queueingPlaceholder')
         : tShared(getActiveServerLocale(), 'lark.card.thinkingPlaceholder');
       const initialActionsOpt = sessionAlreadyBusy ? { actions: [] as LarkCardActionButton[] } : {};
       if (task.cardMessageId) {
-        await this.service.update({ messageId: task.cardMessageId, state: initialCardState, sourceBadge: larkSourceBadge(), ...cardMentionOpt(initialCardState), taskId: task.id, taskName: cardTaskName, markdown: initialCardMarkdown, sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...initialActionsOpt, ...initialRunningTasksOpt });
+        await this.service.update({ messageId: task.cardMessageId, state: initialCardState, sourceBadge: larkSourceBadge(), ...cardMentionOpt(initialCardState), taskId: task.id, taskName: cardTaskName, markdown: initialCardMarkdown, sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...initialActionsOpt, ...initialRunningTasksOpt, ...initialCardSlotsOpt });
       } else {
-        const card = await sendTaskCard(this.service, event, { state: initialCardState, sourceBadge: larkSourceBadge(), ...cardMentionOpt(initialCardState), taskId: task.id, taskName: cardTaskName, markdown: initialCardMarkdown, sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...initialActionsOpt, ...initialRunningTasksOpt, ...replyDeliveryOpt }, this.log);
+        const card = await sendTaskCard(this.service, event, { state: initialCardState, sourceBadge: larkSourceBadge(), ...cardMentionOpt(initialCardState), taskId: task.id, taskName: cardTaskName, markdown: initialCardMarkdown, sessionId: task.sessionId, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...initialActionsOpt, ...initialRunningTasksOpt, ...initialCardSlotsOpt, ...replyDeliveryOpt }, this.log);
         task.cardMessageId = card.messageId;
         recordSentThreadMetadata(card, initialReplyInThread);
       }
@@ -7757,8 +7883,11 @@ export class LarkMessageCoordinator {
           pendingUpdate = undefined;
           const liveRunningTasks = await this.runningTasksFor(pending.input.sessionId ?? task.sessionId, session.source);
           const runningTasksOpt = liveRunningTasks.length ? { runningTasks: liveRunningTasks } : {};
+          const cardSlotsOpt = pending.input.cardSlots
+            ? { cardSlots: pending.input.cardSlots }
+            : await resolveStandardReplyCardSlots(pending.input.state, enabledOutputPluginIds);
           const currentMessageId = pending.input.messageId || task.cardMessageId;
-          const updateInput = { ...pending.input, ...(currentMessageId ? { messageId: currentMessageId } : {}), ...runningTasksOpt };
+          const updateInput = { ...pending.input, ...(currentMessageId ? { messageId: currentMessageId } : {}), ...runningTasksOpt, ...cardSlotsOpt };
           let lastError: unknown;
           let delivered = false;
           let contentRejected = false;
@@ -7882,6 +8011,7 @@ export class LarkMessageCoordinator {
                 sessionId: task.sessionId,
                 ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}),
                 ...runningTasksOpt,
+                ...cardSlotsOpt,
                 elements: replacementElements,
                 ...(replacementActions ? { actions: replacementActions } : {}),
                 idempotencyKey: `comp_${pending.input.messageId}_${pending.input.state}`.slice(0, 50),
@@ -8171,6 +8301,7 @@ export class LarkMessageCoordinator {
         }
         const replyActions = this.sessionReopenActions(task, state);
         const replyRunningTasks = await this.runningTasksFor(task.sessionId, session.source);
+        const replyCardSlotsOpt = await resolveStandardReplyCardSlots(state, enabledOutputPluginIds);
         const replacement = await sendTaskCard(this.service, event, {
           state,
           sourceBadge: larkSourceBadge(),
@@ -8181,6 +8312,7 @@ export class LarkMessageCoordinator {
           sessionId: task.sessionId,
           ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}),
           ...(replyRunningTasks.length ? { runningTasks: replyRunningTasks } : {}),
+          ...replyCardSlotsOpt,
           elements: boundLarkCardElements(renderLarkCardElements(task.events, config, completed, false, {
             outputPluginRegistry: this.resolvedPluginRegistry,
             enabledOutputPluginIds,

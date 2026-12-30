@@ -18,12 +18,15 @@ import {
   askUserQuestionConfigSchema,
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
   BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
+  cardSlotHostKinds,
+  cardSlotNames,
   CONFIRM_ACTION_INTERACTION_ORIGIN,
   confirmActionDecisions,
   confirmActionRisks,
   createDefaultOutputPluginRegistry,
   declarativeInteractionFieldSchema,
   DEFAULT_ASK_USER_QUESTION_CONFIG,
+  hasCardSlotEntries,
   isAskUserQuestionSkipped,
   isOutputPluginSupportedOnChannel,
   isSessionOrchestratorActive,
@@ -31,21 +34,28 @@ import {
   normalizeOutputPluginId,
   now,
   OUTPUT_PLUGINS_CONFIG_KEY,
+  outputPluginContextAccessSchema,
   outputPluginsGlobalConfigSchema,
   parseAskUserQuestionAnswer,
   parseConfirmActionInteraction,
   parseDeclarativeInteraction,
   resolveAskUserQuestionPromptMode,
   resolveAskUserQuestionPromptModeFromEnv,
+  resolveCardSlots,
   resolveOutputPluginEnabled,
   resolvePluginChannelUnsupportedNotice,
   resolvePluginDisabledNotice,
   resolvePluginPromptInstruction,
+  resolveViewerIdentityMode,
   RuntimeError,
   type AgentEvent,
   type AskUserQuestionAnswerItem,
   type AskUserQuestionAnswerPayload,
   type AskUserQuestionPromptMode,
+  type CardSlotDefinition,
+  type CardSlotHostKind,
+  type CardSlotLifecyclePhase,
+  type CardSlotName,
   type ChannelMappingRepository,
   type ConfigRepository,
   type ConfirmActionDecision,
@@ -63,6 +73,7 @@ import {
   type OutputPluginResolvedViewerData,
   type OutputPluginsCatalogSnapshot,
   type OutputPluginsGlobalConfig,
+  type ResolvedCardSlotsBundle,
   type OutputPluginViewerCardSnapshot,
   type OutputPluginViewerContext,
   type ResolvedAskUserQuestionPromptMode,
@@ -127,7 +138,7 @@ export interface OutputPluginServiceOptions {
     context?: { taskId?: string }
   ) => OutputPluginChannel | undefined;
   /** 可选：群成员交互统计只读服务，用于服务端安全水合声明了 `chat_member_stats` 的插件卡片。 */
-  chatMemberStats?: Pick<ChatMemberStatsService, 'getMemberStats'>;
+  chatMemberStats?: Pick<ChatMemberStatsService, 'getMemberStats'> & Partial<Pick<ChatMemberStatsService, 'getConfig'>>;
   /** 可选：根据 sessionId 解析服务端可信的默认查看者上下文（用于 Web / 桌面端水合与飞书多端一致）。 */
   resolveSessionViewerContext?: (sessionId: string) => Promise<OutputPluginViewerContext | undefined>;
 }
@@ -196,7 +207,9 @@ export type OutputPluginInteractionListener = (event: {
 }) => void | Promise<void>;
 
 const saveGlobalConfigBodySchema = z.object({
-  plugins: z.record(z.string().trim().min(1).max(120), z.boolean())
+  plugins: z.record(z.string().trim().min(1).max(120), z.boolean()),
+  contextAccess: z.record(z.string().trim().min(1).max(160), outputPluginContextAccessSchema.nullable()).optional(),
+  slotOwners: z.partialRecord(z.enum(cardSlotNames), z.string().trim().max(160).nullable()).optional()
 });
 
 const webInteractBodySchema = z.object({
@@ -435,7 +448,11 @@ export class OutputPluginService {
     }
     return {
       configured: state.configured,
-      config: { plugins: effectivePluginsMap },
+      config: {
+        plugins: effectivePluginsMap,
+        ...(state.config.contextAccess ? { contextAccess: state.config.contextAccess } : {}),
+        ...(state.config.slotOwners ? { slotOwners: state.config.slotOwners } : {})
+      },
       localDir: this.localDir,
       localDirExists: this.localDirExists,
       warnings: [...this.loadWarnings],
@@ -467,7 +484,42 @@ export class OutputPluginService {
       merged[canonicalId] = value;
     }
 
-    const normalized: OutputPluginsGlobalConfig = { plugins: merged };
+    const mergedContextAccess: Record<string, { allowMemberStats?: boolean }> = {
+      ...(existing.config.contextAccess ?? {})
+    };
+    if (parsed.data.contextAccess) {
+      for (const [key, value] of Object.entries(parsed.data.contextAccess)) {
+        const canonicalId = normalizeOutputPluginId(key);
+        if (!canonicalId) continue;
+        if (value === null || value.allowMemberStats === undefined) {
+          delete mergedContextAccess[canonicalId];
+        } else {
+          mergedContextAccess[canonicalId] = { allowMemberStats: value.allowMemberStats };
+        }
+      }
+    }
+
+    const mergedSlotOwners: Partial<Record<CardSlotName, string>> = {
+      ...(existing.config.slotOwners ?? {})
+    };
+    if (parsed.data.slotOwners) {
+      for (const slot of cardSlotNames) {
+        if (!(slot in parsed.data.slotOwners)) continue;
+        const ownerRaw = parsed.data.slotOwners[slot];
+        if (!ownerRaw?.trim()) {
+          delete mergedSlotOwners[slot];
+        } else {
+          const normalizedOwner = normalizeOutputPluginId(ownerRaw);
+          if (normalizedOwner) mergedSlotOwners[slot] = normalizedOwner;
+        }
+      }
+    }
+
+    const normalized: OutputPluginsGlobalConfig = {
+      plugins: merged,
+      ...(Object.keys(mergedContextAccess).length > 0 ? { contextAccess: mergedContextAccess } : {}),
+      ...(Object.keys(mergedSlotOwners).length > 0 ? { slotOwners: mergedSlotOwners } : {})
+    };
     await this.options.config.set(OUTPUT_PLUGINS_CONFIG_KEY, JSON.stringify(normalized));
 
     // 向后兼容双写 `ask_user_question.config`，保证旧接口与旧读取方读到一致状态
@@ -624,6 +676,7 @@ export class OutputPluginService {
     let markedInteractive = false;
     const blocks: string[] = [];
     for (const plugin of plugins) {
+      if (plugin.syntaxKind === 'card-slot') continue;
       const enabled = resolveOutputPluginEnabled(plugin.id, {
         defaultEnabled: plugin.defaultEnabled,
         globalConfig: globalState.config,
@@ -677,6 +730,7 @@ export class OutputPluginService {
     let injectedFullInteractive = false;
 
     for (const plugin of plugins) {
+      if (plugin.syntaxKind === 'card-slot') continue;
       const enabled = resolveOutputPluginEnabled(plugin.id, {
         defaultEnabled: plugin.defaultEnabled,
         globalConfig: globalState.config,
@@ -802,6 +856,18 @@ export class OutputPluginService {
     };
   }
 
+  /** 按插件粒度判定是否授权访问高敏群成员统计（参照 OpenClaw 最小权限授信语义）。 */
+  private isMemberStatsAllowedForPlugin(
+    pluginId: string,
+    globalConfig: OutputPluginsGlobalConfig,
+    requireExplicitConsent: boolean
+  ): boolean {
+    const canonicalId = normalizeOutputPluginId(pluginId);
+    const explicit = globalConfig.contextAccess?.[canonicalId]?.allowMemberStats;
+    if (typeof explicit === 'boolean') return explicit;
+    return !requireExplicitConsent;
+  }
+
   /**
    * 按插件清单声明的受控数据源白名单，在服务端基于可信上下文与数据库水合卡片 Spec：
    * - 零 eval、零插件 JS 代码执行；
@@ -818,10 +884,22 @@ export class OutputPluginService {
     const locale = viewerContext.locale ?? getActiveServerLocale();
     const normalizedContext: OutputPluginViewerContext = {
       ...viewerContext,
+      identityMode: resolveViewerIdentityMode(viewerContext),
       locale
     };
     const resolvedAt = now();
     if (!plugin?.hydrateSpecForViewer || !plugin.viewerData) {
+      return {
+        spec,
+        data: { context: normalizedContext, resolvedAt },
+        hydrated: false
+      };
+    }
+
+    if (
+      plugin.viewerData.identityModes?.length
+      && !plugin.viewerData.identityModes.includes(normalizedContext.identityMode!)
+    ) {
       return {
         spec,
         data: { context: normalizedContext, resolvedAt },
@@ -836,13 +914,26 @@ export class OutputPluginService {
       && normalizedContext.chatId?.trim()
       && normalizedContext.requesterId?.trim()
     ) {
-      const statsChannel = normalizedContext.channel === 'lark' ? 'lark' : normalizedContext.channel;
-      memberStats = await this.options.chatMemberStats.getMemberStats(
-        statsChannel,
-        normalizedContext.chatId.trim(),
-        normalizedContext.requesterId.trim(),
-        locale
-      ).catch(() => undefined);
+      const [globalState, statsCfg] = await Promise.all([
+        this.globalState().catch(() => ({ configured: false, config: { plugins: {} } as OutputPluginsGlobalConfig })),
+        this.options.chatMemberStats.getConfig
+          ? this.options.chatMemberStats.getConfig().catch(() => ({ requireExplicitPluginConsent: false }))
+          : Promise.resolve({ requireExplicitPluginConsent: false })
+      ]);
+      const allowed = this.isMemberStatsAllowedForPlugin(
+        canonicalId,
+        globalState.config,
+        Boolean(statsCfg.requireExplicitPluginConsent)
+      );
+      if (allowed) {
+        const statsChannel = normalizedContext.channel === 'lark' ? 'lark' : normalizedContext.channel;
+        memberStats = await this.options.chatMemberStats.getMemberStats(
+          statsChannel,
+          normalizedContext.chatId.trim(),
+          normalizedContext.requesterId.trim(),
+          locale
+        ).catch(() => undefined);
+      }
     }
 
     const enrichedContext: OutputPluginViewerContext = {
@@ -862,6 +953,164 @@ export class OutputPluginService {
       data,
       hydrated: true
     };
+  }
+
+  /** 是否存在任意声明了命名卡片插槽的插件（用于热路径快速跳过，无插槽插件时零额外开销）。 */
+  hasCardSlotPlugins(): boolean {
+    return this.registry.list().some(plugin => Boolean(plugin.cardSlots?.length));
+  }
+
+  private async resolveViewerDataForSlotContext(
+    context: OutputPluginViewerContext,
+    needsMemberStats: boolean,
+    resolvedAt: string
+  ): Promise<OutputPluginResolvedViewerData> {
+    const locale = context.locale ?? getActiveServerLocale();
+    const normalizedContext: OutputPluginViewerContext = {
+      ...context,
+      locale
+    };
+    const statsSenderId = normalizedContext.requesterId?.trim() || normalizedContext.operatorId?.trim();
+    let memberStats: OutputPluginResolvedViewerData['memberStats'];
+    if (
+      needsMemberStats
+      && this.options.chatMemberStats
+      && normalizedContext.chatId?.trim()
+      && statsSenderId
+    ) {
+      const statsChannel = normalizedContext.channel === 'lark' ? 'lark' : normalizedContext.channel;
+      memberStats = await this.options.chatMemberStats.getMemberStats(
+        statsChannel,
+        normalizedContext.chatId.trim(),
+        statsSenderId,
+        locale
+      ).catch(() => undefined);
+    }
+    const enrichedContext: OutputPluginViewerContext = {
+      ...normalizedContext,
+      ...(!normalizedContext.requesterName && memberStats?.senderName
+        ? { requesterName: memberStats.senderName }
+        : {})
+    };
+    return {
+      context: enrichedContext,
+      ...(memberStats ? { memberStats } : {}),
+      resolvedAt
+    };
+  }
+
+  /**
+   * 服务端受控解析某宿主卡片的命名插槽内容（零 eval、故障隔离、预算裁决）：
+   * - 仅使用服务端可信的 `requesterContext` / `operatorContext` 与数据库统计，绝不信任客户端/模型伪造值；
+   * - 按需查询 `chat_member_stats`，仅在有匹配插槽插件启用时才访问数据库。
+   */
+  async resolveCardSlotsForViewer(input: {
+    sessionId?: string;
+    enabledPluginIds?: ReadonlySet<string>;
+    host: CardSlotHostKind;
+    phase: CardSlotLifecyclePhase;
+    channel: OutputPluginChannel;
+    requesterContext: OutputPluginViewerContext;
+    operatorContext?: OutputPluginViewerContext;
+    registryOverrides?: Partial<Record<CardSlotName, Partial<CardSlotDefinition>>>;
+  }): Promise<ResolvedCardSlotsBundle | undefined> {
+    const slotPlugins = this.registry.list().filter(plugin => Boolean(plugin.cardSlots?.length));
+    if (!slotPlugins.length) return undefined;
+
+    let enabledPluginIds = input.enabledPluginIds;
+    if (!enabledPluginIds) {
+      const session = input.sessionId && this.options.runtime
+        ? await this.options.runtime.getSession(input.sessionId).catch(() => undefined)
+        : undefined;
+      enabledPluginIds = await this.enabledPluginIdsForSession(session);
+    }
+
+    const matchingContributions = slotPlugins
+      .filter(plugin => enabledPluginIds!.has(plugin.id) && isOutputPluginSupportedOnChannel(plugin, input.channel))
+      .flatMap(plugin => (plugin.cardSlots ?? []).filter(
+        slot => slot.hosts.includes(input.host) && slot.phases.includes(input.phase)
+      ));
+    if (!matchingContributions.length) return undefined;
+
+    const [globalState, statsCfg] = await Promise.all([
+      this.globalState().catch(() => ({ configured: false, config: { plugins: {} } as OutputPluginsGlobalConfig })),
+      this.options.chatMemberStats?.getConfig
+        ? this.options.chatMemberStats.getConfig().catch(() => ({ requireExplicitPluginConsent: false }))
+        : Promise.resolve({ requireExplicitPluginConsent: false })
+    ]);
+    const requireExplicitConsent = Boolean(statsCfg.requireExplicitPluginConsent);
+    const allowMemberStatsForPlugin = (pluginId: string) => this.isMemberStatsAllowedForPlugin(
+      pluginId,
+      globalState.config,
+      requireExplicitConsent
+    );
+
+    const resolvedAt = now();
+    const normalizedRequesterContext: OutputPluginViewerContext = {
+      ...input.requesterContext,
+      identityMode: resolveViewerIdentityMode(input.requesterContext)
+    };
+    const anyAllowedPluginNeedsStats = slotPlugins.some(plugin =>
+      enabledPluginIds!.has(plugin.id)
+      && isOutputPluginSupportedOnChannel(plugin, input.channel)
+      && allowMemberStatsForPlugin(plugin.id)
+      && (plugin.cardSlots ?? []).some(
+        slot => slot.hosts.includes(input.host)
+          && slot.phases.includes(input.phase)
+          && slot.requiredSources.includes('chat_member_stats')
+      )
+    );
+    const requesterData = await this.resolveViewerDataForSlotContext(
+      normalizedRequesterContext,
+      anyAllowedPluginNeedsStats,
+      resolvedAt
+    );
+
+    let operatorData: OutputPluginResolvedViewerData | undefined;
+    const needsOperatorStats = matchingContributions.some(
+      slot => slot.viewerBinding === 'operator_or_requester'
+    );
+    if (needsOperatorStats && input.operatorContext) {
+      const normalizedOperatorContext: OutputPluginViewerContext = {
+        ...input.operatorContext,
+        identityMode: resolveViewerIdentityMode(input.operatorContext)
+      };
+      const operatorId = normalizedOperatorContext.requesterId?.trim() || normalizedOperatorContext.operatorId?.trim();
+      const requesterId = normalizedRequesterContext.requesterId?.trim();
+      if (operatorId && operatorId !== requesterId) {
+        const needsStats = anyAllowedPluginNeedsStats && matchingContributions.some(
+          slot => slot.viewerBinding === 'operator_or_requester' && slot.requiredSources.includes('chat_member_stats')
+        );
+        operatorData = await this.resolveViewerDataForSlotContext(
+          {
+            ...normalizedOperatorContext,
+            requesterId: operatorId,
+            ...(normalizedOperatorContext.operatorName && !normalizedOperatorContext.requesterName
+              ? { requesterName: normalizedOperatorContext.operatorName }
+              : {})
+          },
+          needsStats,
+          resolvedAt
+        );
+      } else {
+        operatorData = requesterData;
+      }
+    }
+
+    const bundle = resolveCardSlots({
+      plugins: slotPlugins,
+      enabledPluginIds,
+      host: input.host,
+      phase: input.phase,
+      channel: input.channel,
+      requesterData,
+      ...(operatorData ? { operatorData } : {}),
+      ...(input.registryOverrides ? { registryOverrides: input.registryOverrides } : {}),
+      ...(globalState.config.slotOwners ? { slotOwners: globalState.config.slotOwners } : {}),
+      allowMemberStatsForPlugin,
+      resolvedAt
+    });
+    return hasCardSlotEntries(bundle) || bundle.errors?.length ? bundle : undefined;
   }
 
   /** 持久化单张插件卡片的服务端水合快照，确保 Web / Desktop 与飞书看到同一份可信数据。 */
@@ -890,6 +1139,7 @@ export class OutputPluginService {
   async listSessionViewerSnapshots(sessionId: string): Promise<{
     context?: OutputPluginViewerContext;
     items: OutputPluginViewerCardSnapshot[];
+    cardSlots?: Partial<Record<CardSlotHostKind, ResolvedCardSlotsBundle>>;
   }> {
     const sid = sessionId.trim();
     if (!sid) return { items: [] };
@@ -911,23 +1161,26 @@ export class OutputPluginService {
       }
     }
 
-    const viewerPlugins = this.registry.list().filter(plugin => Boolean(plugin.viewerData && plugin.hydrateSpecForViewer));
+    const allPlugins = this.registry.list();
+    const viewerPlugins = allPlugins.filter(plugin => Boolean(plugin.viewerData && plugin.hydrateSpecForViewer));
+    const hasSlotPlugins = allPlugins.some(plugin => Boolean(plugin.cardSlots?.length));
     let resolvedContext: OutputPluginViewerContext | undefined;
-    if (viewerPlugins.length > 0) {
+    let sessionRecord: Session | undefined;
+    if (viewerPlugins.length > 0 || hasSlotPlugins) {
       resolvedContext = await this.options.resolveSessionViewerContext?.(sid).catch(() => undefined);
-      if (!resolvedContext && this.options.runtime) {
-        const session = await this.options.runtime.getSession(sid).catch(() => undefined);
-        if (session) {
-          resolvedContext = {
-            channel: session.source === 'lark' ? 'lark' : 'web',
-            chatType: session.source === 'lark' ? 'group' : 'web',
-            sessionId: sid,
-            locale: getActiveServerLocale()
-          };
-        }
+      if (this.options.runtime) {
+        sessionRecord = await this.options.runtime.getSession(sid).catch(() => undefined);
+      }
+      if (!resolvedContext && sessionRecord) {
+        resolvedContext = {
+          channel: sessionRecord.source === 'lark' ? 'lark' : 'web',
+          chatType: sessionRecord.source === 'lark' ? 'group' : 'web',
+          sessionId: sid,
+          locale: getActiveServerLocale()
+        };
       }
 
-      if (resolvedContext && this.options.runtime?.getTasks) {
+      if (viewerPlugins.length > 0 && resolvedContext && this.options.runtime?.getTasks) {
         const viewerPluginIds = new Set(viewerPlugins.map(plugin => plugin.id));
         const tasks = await this.options.runtime.getTasks(sid).catch(() => []);
         for (const task of tasks) {
@@ -955,9 +1208,33 @@ export class OutputPluginService {
       }
     }
 
+    let cardSlotsByHost: Partial<Record<CardSlotHostKind, ResolvedCardSlotsBundle>> | undefined;
+    if (hasSlotPlugins && resolvedContext) {
+      const enabledPluginIds = await this.enabledPluginIdsForSession(sessionRecord);
+      const collected: Partial<Record<CardSlotHostKind, ResolvedCardSlotsBundle>> = {};
+      for (const host of cardSlotHostKinds) {
+        const phase: CardSlotLifecyclePhase = host === 'standard-reply' ? 'completed' : 'pending';
+        const bundle = await this.resolveCardSlotsForViewer({
+          sessionId: sid,
+          enabledPluginIds,
+          host,
+          phase,
+          channel: 'web',
+          requesterContext: resolvedContext
+        }).catch(() => undefined);
+        if (bundle && hasCardSlotEntries(bundle)) {
+          collected[host] = bundle;
+        }
+      }
+      if (Object.keys(collected).length > 0) {
+        cardSlotsByHost = collected;
+      }
+    }
+
     return {
       ...(resolvedContext ? { context: resolvedContext } : {}),
-      items: [...byKey.values()]
+      items: [...byKey.values()],
+      ...(cardSlotsByHost ? { cardSlots: cardSlotsByHost } : {})
     };
   }
 

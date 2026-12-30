@@ -7,22 +7,27 @@ import {
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
   CONFIRM_ACTION_INTERACTION_ORIGIN,
   defaultOutputPluginRegistry,
+  hasCardSlotEntries,
   isAssistantReplyOrigin,
   OUTPUT_PLUGIN_INTERACTION_ORIGIN_PREFIX,
   parseAssistantReplyOrigin,
   pickFinalAssistantText,
   redactAsyncNoticeText,
+  resolveCardSlots,
   resolveOutputPluginEnabled,
   stripRecoveryVisiblePrefix,
   TASK_RECOVERY_ORIGIN,
   tShared,
   type AgentEvent,
+  type CardSlotHostKind,
+  type CardSlotLifecyclePhase,
   type ChannelMappingRepository,
   type ChannelReplyContext,
   type ConfigRepository,
   type Locale,
   type OutputPluginRegistry,
   type OutputPluginViewerContext,
+  type ResolvedCardSlotsBundle,
   type RuntimeTurnEvent,
   type RuntimeTurnStartedEvent,
   type Session,
@@ -61,6 +66,7 @@ import {
 import {
   boundLarkCardElements,
   LarkServiceError,
+  resolveLarkCardSlotsSafely,
   resolveRunningTasksSafely,
   type LarkCardInput,
   type LarkCardService,
@@ -1721,6 +1727,106 @@ export class LarkTurnSyncService {
     return enabled;
   }
 
+  private async resolveCardSlotsForSync(input: {
+    sessionId: string;
+    enabledPluginIds?: ReadonlySet<string>;
+    host: CardSlotHostKind;
+    phase: CardSlotLifecyclePhase;
+    requesterContext: OutputPluginViewerContext;
+  }): Promise<ResolvedCardSlotsBundle | undefined> {
+    const slotPlugins = this.pluginRegistry.list().filter(plugin => Boolean(plugin.cardSlots?.length));
+    if (!slotPlugins.length) return undefined;
+    if (this.options.outputPlugins) {
+      return resolveLarkCardSlotsSafely(() => this.options.outputPlugins!.resolveCardSlotsForViewer({
+        sessionId: input.sessionId,
+        enabledPluginIds: input.enabledPluginIds,
+        host: input.host,
+        phase: input.phase,
+        channel: 'lark',
+        requesterContext: input.requesterContext
+      }));
+    }
+    return resolveLarkCardSlotsSafely(async () => {
+      const enabledIds = input.enabledPluginIds ?? await this.resolveEnabledOutputPluginIds(input.sessionId);
+      const resolvedAt = new Date(this.nowMs()).toISOString();
+      const senderId = input.requesterContext.requesterId?.trim();
+      const memberStats = this.options.chatMemberStats && input.requesterContext.chatId?.trim() && senderId
+        ? await this.options.chatMemberStats.getMemberStats('lark', input.requesterContext.chatId.trim(), senderId, input.requesterContext.locale).catch(() => undefined)
+        : undefined;
+      const bundle = resolveCardSlots({
+        plugins: slotPlugins,
+        enabledPluginIds: enabledIds,
+        host: input.host,
+        phase: input.phase,
+        channel: 'lark',
+        requesterData: {
+          context: {
+            ...input.requesterContext,
+            ...(!input.requesterContext.requesterName && memberStats?.senderName
+              ? { requesterName: memberStats.senderName }
+              : {})
+          },
+          ...(memberStats ? { memberStats } : {}),
+          resolvedAt
+        },
+        resolvedAt
+      });
+      return hasCardSlotEntries(bundle) || bundle.errors?.length ? bundle : undefined;
+    });
+  }
+
+  private async buildStandardReplySlotsForTurn(
+    turn: ActiveSyncedTurn,
+    service: LarkTurnSyncCardPort,
+    phase: CardSlotLifecyclePhase,
+    mentionOpenId?: string,
+    enabledPluginIds?: ReadonlySet<string>
+  ): Promise<{ cardSlots?: ResolvedCardSlotsBundle }> {
+    if (!this.pluginRegistry.list().some(plugin => Boolean(plugin.cardSlots?.length))) {
+      return {};
+    }
+    const requesterOpenId = normalizeLarkMentionOpenId(turn.target.replyContext?.requesterOpenId ?? mentionOpenId);
+    let requesterName: string | undefined;
+    if (requesterOpenId && this.options.chatMemberStats) {
+      const cached = await this.options.chatMemberStats.getMemberStats('lark', turn.target.chatId, requesterOpenId).catch(() => undefined);
+      if (cached?.senderName?.trim()) requesterName = cached.senderName.trim();
+    }
+    if (requesterOpenId && !requesterName && typeof service.getUserName === 'function') {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const fetched = await Promise.race([
+        service.getUserName(requesterOpenId).catch(() => undefined),
+        new Promise<undefined>(resolve => {
+          timer = setTimeout(() => resolve(undefined), 400);
+          timer.unref?.();
+        })
+      ]).finally(() => {
+        if (timer) clearTimeout(timer);
+      });
+      if (fetched?.trim() && fetched.trim() !== requesterOpenId) {
+        requesterName = fetched.trim();
+      }
+    }
+    const bundle = await this.resolveCardSlotsForSync({
+      sessionId: turn.sessionId,
+      enabledPluginIds,
+      host: 'standard-reply',
+      phase,
+      requesterContext: {
+        channel: 'lark',
+        appId: turn.target.appId,
+        chatId: turn.target.chatId,
+        chatType: turn.target.chatType,
+        ...(turn.target.threadId ? { threadId: turn.target.threadId } : {}),
+        sessionId: turn.sessionId,
+        taskId: turn.taskId,
+        ...(requesterOpenId ? { requesterId: requesterOpenId } : {}),
+        ...(requesterName ? { requesterName } : {}),
+        locale: getActiveServerLocale()
+      }
+    });
+    return bundle ? { cardSlots: bundle } : {};
+  }
+
   private async pushTrailingOutputPluginCard(input: {
     service: LarkTurnSyncCardPort;
     turn: ActiveSyncedTurn;
@@ -1839,6 +1945,12 @@ export class LarkTurnSyncService {
             onViewerSnapshot: snapshot => outputPluginsService.saveViewerCardSnapshot(input.turn.sessionId, snapshot)
           }
         : {}),
+      resolveCardSlots: slotReq => this.resolveCardSlotsForSync({
+        sessionId: input.turn.sessionId,
+        host: slotReq.host,
+        phase: slotReq.phase,
+        requesterContext: slotReq.requesterContext
+      }),
       ...(runningTasks.length ? { runningTasks } : {})
     });
     if (threadScoped && isValidLarkThreadId(dispatched?.threadId) && !isValidLarkThreadId(input.turn.target.threadId)) {
@@ -1921,6 +2033,13 @@ export class LarkTurnSyncService {
       ? { mentionOpenId }
       : {};
 
+    const streamingCardSlotsOpt = await this.buildStandardReplySlotsForTurn(
+      turn,
+      service,
+      'running',
+      mentionOpenId,
+      turn.enabledOutputPluginIds
+    );
     if (!turn.cardMessageId) {
       // 发送前再次确认，避免异步解析期间刚好结束或调用了 group send。
       if (this.stopped || turn.settled || turn.settling || this.isGroupSentForTurn(turn)) return;
@@ -1944,6 +2063,7 @@ export class LarkTurnSyncService {
             sessionId: turn.sessionId,
             ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
             ...(runningTasks.length ? { runningTasks } : {}),
+            ...streamingCardSlotsOpt,
             elements
           },
           idempotencyKey: `tsync_${turn.taskId}`.slice(0, 50)
@@ -1976,6 +2096,7 @@ export class LarkTurnSyncService {
         elapsedSeconds,
         sessionId: turn.sessionId,
         ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
+        ...streamingCardSlotsOpt,
         elements
       }
     };
@@ -2691,6 +2812,13 @@ export class LarkTurnSyncService {
 
       const mentionOpenId = await this.resolveMentionForTurn(turn, service);
       const mentionOpt = mentionOpenId ? { mentionOpenId } : {};
+      const terminalCardSlotsOpt = await this.buildStandardReplySlotsForTurn(
+        turn,
+        service,
+        state,
+        mentionOpenId,
+        enabledOutputPluginIds
+      );
 
       let finalMessageId: string;
       if (turn.cardMessageId) {
@@ -2708,6 +2836,7 @@ export class LarkTurnSyncService {
             elapsedSeconds,
             sessionId: turn.sessionId,
             ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
+            ...terminalCardSlotsOpt,
             elements
           }
         };
@@ -2729,6 +2858,7 @@ export class LarkTurnSyncService {
             sessionId: turn.sessionId,
             ...(turn.botConfig.webBaseUrl ? { webBaseUrl: turn.botConfig.webBaseUrl } : {}),
             ...(terminalRunningTasks.length ? { runningTasks: terminalRunningTasks } : {}),
+            ...terminalCardSlotsOpt,
             elements
           },
           idempotencyKey: `tsync_${turn.taskId}_${state}`.slice(0, 50)

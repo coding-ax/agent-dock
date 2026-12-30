@@ -8,11 +8,14 @@ import {
   BUILTIN_CONFIRM_ACTION_PLUGIN_ID,
   BUILTIN_GEN_UI_PLUGIN_ID,
   BUILTIN_RICH_BLOCKS_PLUGIN_ID,
+  CARD_SLOT_REGISTRY,
+  cardSlotHostForOutputPlugin,
   CONFIRM_ACTION_INTERACTION_ORIGIN,
   CONFIRM_ACTION_XML_TAG,
   LEGACY_ASK_USER_QUESTION_PLUGIN_ALIAS,
   LEGACY_CONFIRM_ACTION_PLUGIN_ALIAS,
   LEGACY_RICH_BLOCKS_PLUGIN_ALIAS,
+  listCardSlotsForHost,
   OutputPluginRegistry,
   RICH_BLOCKS_TAG_NAME,
   askUserQuestionOutputPlugin,
@@ -27,6 +30,7 @@ import {
   formatDeclarativeInteractionForAgent,
   formatOutputPluginInteractionSourceLabel,
   getSessionOutputPluginOverride,
+  hasCardSlotEntries,
   hydrateDeclarativeSpecForViewer,
   isAssistantReplyOrigin,
   isOutputPluginSupportedOnChannel,
@@ -37,6 +41,7 @@ import {
   parseAssistantReplyOrigin,
   parseConfirmActionInteraction,
   renderViewerSafeTemplate,
+  resolveCardSlots,
   resolveOutputPluginChannels,
   resolveOutputPluginEnabled,
   resolvePluginPromptInstruction,
@@ -865,5 +870,286 @@ describe('output-plugins shared contract & registry', () => {
     expect(formattedPrompt).toContain('用户「Bob」');
     expect(formattedPrompt).toContain('原提问者：Alice');
     expect(formattedPrompt).toContain('来源：飞书 · Bob');
+  });
+
+  it('registers card-slot plugins without XML/prompt overhead and resolves slots with deterministic ordering, budgets, ownership, and fault isolation', () => {
+    expect(listCardSlotsForHost('standard-reply').map(s => s.slot)).toEqual(['header-extra', 'metrics', 'footer']);
+    expect(CARD_SLOT_REGISTRY['header-extra'].readOnly).toBe(true);
+    expect(cardSlotHostForOutputPlugin(BUILTIN_ASK_USER_QUESTION_PLUGIN_ID)).toBe('ask-user-question');
+    expect(cardSlotHostForOutputPlugin(BUILTIN_CONFIRM_ACTION_PLUGIN_ID)).toBe('confirm-action');
+    expect(cardSlotHostForOutputPlugin('local:custom')).toBe('declarative-card');
+
+    // Invalid card-slot without cardSlots rejected; standalone action-card without tagName still rejected (backward compatible!)
+    expect(declarativeOutputPluginManifestSchema.safeParse({
+      id: 'local:empty-slot',
+      name: '空插槽',
+      description: '缺少 cardSlots',
+      kind: 'card-slot'
+    }).success).toBe(false);
+    expect(declarativeOutputPluginManifestSchema.safeParse({
+      id: 'local:no-tag-action',
+      name: '无标签操作卡',
+      description: '缺少 tagName',
+      kind: 'action-card'
+    }).success).toBe(false);
+
+    const slotPluginB = createDeclarativeOutputPlugin({
+      id: 'local:slot-b',
+      name: '插槽插件 B',
+      description: '后置优先级插件',
+      icon: 'sparkles',
+      defaultEnabled: true,
+      kind: 'card-slot',
+      cardSlots: [
+        {
+          id: 'badge-low-prio',
+          slot: 'header-extra',
+          hosts: ['standard-reply', 'confirm-action'],
+          priority: 50,
+          display: 'badge',
+          tone: 'sky',
+          template: 'B:{{viewer.name}}'
+        },
+        {
+          id: 'footer-long',
+          slot: 'footer',
+          hosts: ['standard-reply'],
+          priority: 20,
+          display: 'text',
+          template: '超长注脚：{{viewer.name}} ' + 'A'.repeat(220)
+        }
+      ]
+    });
+
+    const slotPluginA = createDeclarativeOutputPlugin({
+      id: 'local:slot-a',
+      name: '插槽插件 A',
+      description: '高优先级好感度插件',
+      icon: 'sparkles',
+      defaultEnabled: true,
+      kind: 'card-slot',
+      cardSlots: [
+        {
+          id: 'badge-high-prio',
+          slot: 'header-extra',
+          hosts: ['standard-reply', 'confirm-action'],
+          priority: 10,
+          viewerBinding: 'requester',
+          display: 'badge',
+          tone: 'violet',
+          template: '{{member.affinityLabel}} {{member.affinityScore}}'
+        },
+        {
+          id: 'metrics-operator',
+          slot: 'metrics',
+          hosts: ['standard-reply', 'confirm-action'],
+          priority: 15,
+          viewerBinding: 'operator_or_requester',
+          display: 'metrics',
+          items: [
+            { label: '当前身份', template: '{{viewer.name}}' },
+            { label: '交互', template: '{{member.interactionCount}}次' }
+          ]
+        }
+      ]
+    });
+
+    const slotPluginC = createDeclarativeOutputPlugin({
+      id: 'local:slot-c',
+      name: '超额裁剪插件 C',
+      description: '验证数量预算裁剪',
+      icon: 'sparkles',
+      defaultEnabled: true,
+      kind: 'card-slot',
+      cardSlots: [
+        {
+          id: 'badge-third',
+          slot: 'header-extra',
+          hosts: ['standard-reply', 'confirm-action'],
+          priority: 90,
+          display: 'badge',
+          template: 'C:{{viewer.name}}'
+        }
+      ]
+    });
+
+    // Zero LLM prompt overhead and never triggers XML parser
+    expect(slotPluginA.syntaxKind).toBe('card-slot');
+    expect(slotPluginA.promptInstruction).toBe('');
+    expect(slotPluginA.capabilities.interactive).toBe(false);
+    const registry = createDefaultOutputPluginRegistry();
+    registry.register(slotPluginB);
+    registry.register(slotPluginA);
+    registry.register(slotPluginC);
+    expect(registry.parseTrailingOutput('<agentdock-slot>test</agentdock-slot>')).toBeNull();
+    expect(registry.listMetadata().find(m => m.id === 'local:slot-a')?.cardSlots).toHaveLength(2);
+
+    const aliceStats = enrichChatMemberStat(
+      {
+        channel: 'lark',
+        chatId: 'oc_1',
+        senderId: 'ou_alice',
+        senderName: 'Alice',
+        senderType: 'user',
+        messageCount: 15,
+        interactionCount: 12,
+        cardActionCount: 1,
+        activeDays: 6,
+        lastActiveDay: '2026-12-10',
+        firstInteractionAt: '2026-12-01T00:00:00.000Z',
+        lastInteractionAt: '2026-12-10T08:00:00.000Z',
+        createdAt: '2026-12-01T00:00:00.000Z',
+        updatedAt: '2026-12-10T08:00:00.000Z'
+      },
+      { rank: 1, chatMemberCount: 4, chatTotalInteractions: 20 },
+      'zh-CN'
+    );
+    const bobStats = enrichChatMemberStat(
+      {
+        channel: 'lark',
+        chatId: 'oc_1',
+        senderId: 'ou_bob',
+        senderName: 'Bob',
+        senderType: 'user',
+        messageCount: 2,
+        interactionCount: 2,
+        cardActionCount: 1,
+        activeDays: 1,
+        lastActiveDay: '2026-12-10',
+        firstInteractionAt: '2026-12-10T00:00:00.000Z',
+        lastInteractionAt: '2026-12-10T09:00:00.000Z',
+        createdAt: '2026-12-10T00:00:00.000Z',
+        updatedAt: '2026-12-10T09:00:00.000Z'
+      },
+      { rank: 2, chatMemberCount: 4, chatTotalInteractions: 20 },
+      'zh-CN'
+    );
+
+    const requesterData: OutputPluginResolvedViewerData = {
+      context: { channel: 'lark', chatId: 'oc_1', chatType: 'group', requesterId: 'ou_alice', requesterName: 'Alice', locale: 'zh-CN' },
+      memberStats: aliceStats,
+      resolvedAt: '2026-12-10T09:00:00.000Z'
+    };
+    const operatorData: OutputPluginResolvedViewerData = {
+      context: { channel: 'lark', chatId: 'oc_1', chatType: 'group', requesterId: 'ou_bob', requesterName: 'Bob', operatorId: 'ou_bob', operatorName: 'Bob', locale: 'zh-CN' },
+      memberStats: bobStats,
+      resolvedAt: '2026-12-10T09:00:00.000Z'
+    };
+
+    // Faulty plugin candidate throws synchronously — must be isolated cleanly!
+    const brokenPlugin = {
+      ...slotPluginA,
+      id: 'local:slot-broken',
+      name: '故障插件',
+      resolveCardSlotItems: () => {
+        throw new Error('simulated slot crash');
+      }
+    };
+
+    const resolved = resolveCardSlots({
+      plugins: [slotPluginB, brokenPlugin, slotPluginC, slotPluginA],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData,
+      operatorData
+    });
+
+    expect(hasCardSlotEntries(resolved)).toBe(true);
+    // 1. Fault isolated without affecting sibling plugins
+    expect(resolved.errors).toEqual(expect.arrayContaining([
+      expect.objectContaining({ pluginId: 'local:slot-broken', message: 'simulated slot crash' })
+    ]));
+    // 2. Deterministic ordering & maxEntries=2 budget on header-extra (A priority 10, B priority 50; C priority 90 truncated!)
+    expect(resolved.slots['header-extra']?.map(e => e.pluginId)).toEqual(['local:slot-a', 'local:slot-b']);
+    expect(resolved.truncated?.['header-extra']).toBe(1);
+    // 3. viewerBinding: requester keeps Alice on header-extra, operator_or_requester switches to Bob on metrics!
+    expect(resolved.slots['header-extra']?.[0]?.items[0]?.text).toBe(`${aliceStats.affinityLabel} ${aliceStats.affinityScore}`);
+    expect(resolved.slots.metrics?.[0]?.items).toEqual([
+      { label: '当前身份', text: 'Bob' },
+      { label: '交互', text: '2次' }
+    ]);
+    // 4. Hard character budget clamps overly long footer cleanly (<= maxCharsPerItem=160)
+    const footerText = resolved.slots.footer?.[0]?.items[0]?.text ?? '';
+    expect(footerText.length).toBeLessThanOrEqual(CARD_SLOT_REGISTRY.footer.maxCharsPerItem);
+    expect(footerText.endsWith('…')).toBe(true);
+
+    // 5. Exclusive ownership mode keeps only the single highest-priority owner
+    const exclusive = resolveCardSlots({
+      plugins: [slotPluginB, slotPluginA, slotPluginC],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData,
+      registryOverrides: {
+        'header-extra': { ownershipMode: 'exclusive' }
+      }
+    });
+    expect(exclusive.slots['header-extra']?.map(e => e.pluginId)).toEqual(['local:slot-a']);
+    expect(exclusive.truncated?.['header-extra']).toBe(2);
+
+    // 6. Explicit slotOwners pinning (OpenClaw plugins.slots.* style) overrides priority ordering cleanly
+    const pinned = resolveCardSlots({
+      plugins: [slotPluginB, slotPluginA, slotPluginC],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData,
+      slotOwners: { 'header-extra': 'local:slot-b' }
+    });
+    expect(pinned.slots['header-extra']?.map(e => e.pluginId)).toEqual(['local:slot-b']);
+    expect(pinned.truncated?.['header-extra']).toBe(2);
+
+    // 7. Per-plugin allowMemberStatsForPlugin denies chat_member_stats cleanly without leaking stats
+    const restricted = resolveCardSlots({
+      plugins: [slotPluginA, slotPluginB],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData,
+      allowMemberStatsForPlugin: id => id !== 'local:slot-a'
+    });
+    // slot-a's member.* items are stripped (zero stats leak!), while safe viewer_context items still render
+    expect(restricted.slots['header-extra']?.map(e => e.pluginId)).toEqual(['local:slot-b']);
+    expect(restricted.slots.metrics?.[0]?.items).toEqual([{ label: '当前身份', text: 'Alice' }]);
+
+    // 8. identityModes distinguishes official lark-bot vs personal lark-user vs web cleanly
+    const botOnlySlot = createDeclarativeOutputPlugin({
+      id: 'local:bot-only-slot',
+      name: '官方 Bot 专属插槽',
+      description: '仅在官方机器人通道渲染',
+      icon: 'sparkles',
+      defaultEnabled: true,
+      kind: 'card-slot',
+      cardSlots: [
+        {
+          id: 'bot-badge',
+          slot: 'header-extra',
+          hosts: ['standard-reply'],
+          identityModes: ['lark-bot'],
+          display: 'badge',
+          template: 'Bot:{{viewer.name}}'
+        }
+      ]
+    });
+    const onLarkBot = resolveCardSlots({
+      plugins: [botOnlySlot],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData
+    });
+    expect(onLarkBot.slots['header-extra']?.[0]?.items[0]?.text).toBe('Bot:Alice');
+    const onLarkUser = resolveCardSlots({
+      plugins: [botOnlySlot],
+      host: 'standard-reply',
+      phase: 'completed',
+      channel: 'lark',
+      requesterData: {
+        ...requesterData,
+        context: { ...requesterData.context, identityMode: 'lark-user' }
+      }
+    });
+    expect(onLarkUser.slots['header-extra']).toBeUndefined();
   });
 });

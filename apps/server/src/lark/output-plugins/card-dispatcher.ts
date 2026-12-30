@@ -1,17 +1,22 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   BUILTIN_ASK_USER_QUESTION_PLUGIN_ID,
+  cardSlotHostForOutputPlugin,
   normalizeOutputPluginId,
   now,
+  type CardSlotHostKind,
+  type CardSlotLifecyclePhase,
   type ChannelMappingRepository,
   type Locale,
   type OutputPluginRegistry,
   type OutputPluginResolvedViewerData,
   type OutputPluginViewerCardSnapshot,
-  type OutputPluginViewerContext
+  type OutputPluginViewerContext,
+  type ResolvedCardSlotsBundle
 } from '@agent-dock/agent-dock-shared';
 import { getActiveServerLocale } from '../../locale-service.js';
 import { LARK_ASK_CARD_CHANNEL } from '../ask-user-question-card.js';
+import { resolveLarkCardSlotsSafely, withLarkCardSlots } from '../card-slots.js';
 import {
   LarkServiceError,
   normalizeLarkMentionOpenId,
@@ -75,6 +80,12 @@ export interface DispatchLarkOutputPluginCardInput {
   ) => Promise<{ spec: unknown; data: OutputPluginResolvedViewerData; hydrated: boolean }>;
   /** 可选：水合快照落盘钩子（供 Web / Desktop 读取与飞书一致的服务端渲染结果）。 */
   onViewerSnapshot?: (snapshot: OutputPluginViewerCardSnapshot) => Promise<void> | void;
+  /** 可选：命名卡片插槽解析钩子（挂入 header-extra / metrics / footer，异常隔离绝不阻塞发卡）。 */
+  resolveCardSlots?: (input: {
+    host: CardSlotHostKind;
+    phase: CardSlotLifecyclePhase;
+    requesterContext: OutputPluginViewerContext;
+  }) => Promise<ResolvedCardSlotsBundle | undefined>;
   locale?: Locale;
   /** 可选：主会话当前时刻在途进行中的任务快照（仅主会话传入；轻巧附着在交互卡片底部，不破坏表单/按钮布局）。 */
   runningTasks?: readonly LarkRunningTask[];
@@ -254,12 +265,22 @@ export async function dispatchLarkOutputPluginCard(
       locale: effectiveLocale
     };
     const rawCard = withLarkCardMention(adapter.buildCard(cardBuildInput), mentionOpenId);
-    const card = input.runningTasks?.length
+    const withRunning = input.runningTasks?.length
       ? withLarkCardRunningTasks(rawCard, input.runningTasks, {
           webBaseUrl: input.webBaseUrl,
           locale: cardBuildInput.locale
         })
       : rawCard;
+    const resolvedSlots = await resolveLarkCardSlotsSafely(
+      input.resolveCardSlots
+        ? () => input.resolveCardSlots!({
+            host: cardSlotHostForOutputPlugin(canonicalId),
+            phase: 'pending',
+            requesterContext: finalViewerContext
+          })
+        : undefined
+    );
+    const card = resolvedSlots ? withLarkCardSlots(withRunning, resolvedSlots) : withRunning;
     const idempotencyKey = buildLarkOutputPluginCardIdempotencyKey(dedupKey);
 
     const deliverCard = (payloadCard: Record<string, unknown>, idemKey: string) => (

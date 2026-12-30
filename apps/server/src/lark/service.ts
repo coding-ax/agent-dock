@@ -8,7 +8,8 @@ import {
   normalizeLarkAllowlistNameKey,
   readEnvString,
   tShared,
-  type Locale
+  type Locale,
+  type ResolvedCardSlotsBundle
 } from '@agent-dock/agent-dock-shared';
 import { degradeMarkdownForLark } from './output-plugins/gen-ui-degrade.js';
 import { sleep } from '../daemon/time.js';
@@ -39,6 +40,15 @@ import {
   withLarkCardMention
 } from './mention.js';
 import {
+  buildLarkCardSlotElements,
+  LARK_CARD_SLOT_ELEMENT_IDS,
+  LARK_CARD_SLOT_FOOTER_ELEMENT_ID,
+  LARK_CARD_SLOT_HEADER_EXTRA_ELEMENT_ID,
+  LARK_CARD_SLOT_METRICS_ELEMENT_ID,
+  resolveLarkCardSlotsSafely,
+  withLarkCardSlots
+} from './card-slots.js';
+import {
   buildLarkRunningTasksElement,
   withLarkCardRunningTasks,
   createMainSessionRunningTasksProvider,
@@ -57,6 +67,13 @@ export {
   LARK_CARD_MENTION_ELEMENT_ID,
   normalizeLarkMentionOpenId,
   withLarkCardMention,
+  buildLarkCardSlotElements,
+  LARK_CARD_SLOT_ELEMENT_IDS,
+  LARK_CARD_SLOT_FOOTER_ELEMENT_ID,
+  LARK_CARD_SLOT_HEADER_EXTRA_ELEMENT_ID,
+  LARK_CARD_SLOT_METRICS_ELEMENT_ID,
+  resolveLarkCardSlotsSafely,
+  withLarkCardSlots,
   buildLarkRunningTasksElement,
   withLarkCardRunningTasks,
   createMainSessionRunningTasksProvider,
@@ -422,6 +439,8 @@ export interface LarkCardInput {
   locale?: Locale;
   /** 可选：主会话当前时刻在途进行中的任务快照（纯程序性附加；非主会话或空数组时不渲染）。 */
   runningTasks?: readonly LarkRunningTask[];
+  /** 可选：服务端解析好的命名插件插槽（header-extra / metrics / footer），异常隔离且超限时安全降级。 */
+  cardSlots?: ResolvedCardSlotsBundle;
 }
 export interface LarkSendInput extends LarkCardInput { receiveId?: string; receiveIdType?: LarkReceiveIdType; chatId?: string }
 export interface LarkReplyInput extends LarkCardInput { messageId: string; replyInThread?: boolean }
@@ -1059,31 +1078,34 @@ export function buildLarkCard(input: LarkCardInput = {}) {
     webBaseUrl: input.webBaseUrl,
     locale
   });
-  const assemble = (mainElements: Array<Record<string, unknown>>, includeRunningTasks = true) => ({
-    schema: '2.0',
-    config: {
-      update_multi: true,
-      width_mode: 'default',
-      streaming_mode: state === 'running',
-      style: { color: {
-        trace_success: { light_mode: 'rgba(92,184,119,1)', dark_mode: 'rgba(118,204,142,1)' },
-        trace_failure: { light_mode: 'rgba(208,180,92,1)', dark_mode: 'rgba(226,202,124,1)' },
-        trace_running: { light_mode: 'rgba(96,184,232,1)', dark_mode: 'rgba(124,202,248,1)' }
-      } },
-      summary: { content: summaryContent }
-    },
-    body: {
-      direction: 'vertical', vertical_spacing: '2px', padding: '8px 12px 10px 12px',
-      elements: [
-        ...arrange(mainElements),
-        ...(includeRunningTasks && runningTasksElement ? [runningTasksElement] : []),
-        {
-          tag: 'column_set', flex_mode: 'none', horizontal_spacing: '8px', margin: '6px 0px 0px 0px',
-          columns: footerColumns
-        }
-      ]
-    }
-  });
+  const assemble = (mainElements: Array<Record<string, unknown>>, includeRunningTasks = true, includeCardSlots = true) => {
+    const baseCard: Record<string, unknown> = {
+      schema: '2.0',
+      config: {
+        update_multi: true,
+        width_mode: 'default',
+        streaming_mode: state === 'running',
+        style: { color: {
+          trace_success: { light_mode: 'rgba(92,184,119,1)', dark_mode: 'rgba(118,204,142,1)' },
+          trace_failure: { light_mode: 'rgba(208,180,92,1)', dark_mode: 'rgba(226,202,124,1)' },
+          trace_running: { light_mode: 'rgba(96,184,232,1)', dark_mode: 'rgba(124,202,248,1)' }
+        } },
+        summary: { content: summaryContent }
+      },
+      body: {
+        direction: 'vertical', vertical_spacing: '2px', padding: '8px 12px 10px 12px',
+        elements: [
+          ...arrange(mainElements),
+          ...(includeRunningTasks && runningTasksElement ? [runningTasksElement] : []),
+          {
+            tag: 'column_set', flex_mode: 'none', horizontal_spacing: '8px', margin: '6px 0px 0px 0px',
+            columns: footerColumns
+          }
+        ]
+      }
+    };
+    return includeCardSlots && input.cardSlots ? withLarkCardSlots(baseCard, input.cardSlots) : baseCard;
+  };
   const withinLimits = (card: unknown) => cardBytes(card) <= larkCardSafeLimits.bytes && cardComponents(card) <= larkCardSafeLimits.components;
   const omissionNotice = (count: number) => ({
     tag: 'markdown', element_id: 'agentdock_omission',
@@ -1150,8 +1172,10 @@ export function buildLarkCard(input: LarkCardInput = {}) {
     { tag: 'markdown', element_id: 'final_output', content: safeTruncateLarkMarkdown(fallbackText, 3_999, '…'), text_align: 'left', text_size: 'normal_v2', margin: '0px' },
     { tag: 'markdown', content: `<font color='grey'>${tShared(locale, 'lark.card.omission.overflow')}</font>`, text_size: 'x-small', margin: '8px 0px 0px 0px' }
   ];
-  const fallbackCard = assemble(fallbackElements, true);
-  return withinLimits(fallbackCard) ? fallbackCard : assemble(fallbackElements, false);
+  const fallbackCard = assemble(fallbackElements, true, true);
+  if (withinLimits(fallbackCard)) return fallbackCard;
+  const fallbackNoSlots = assemble(fallbackElements, true, false);
+  return withinLimits(fallbackNoSlots) ? fallbackNoSlots : assemble(fallbackElements, false, false);
 }
 
 export const larkIdentityPermissionHelp = (error?: unknown, appId?: string) => {

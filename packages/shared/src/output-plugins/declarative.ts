@@ -10,6 +10,7 @@ import {
   type DeclarativeActionStyle,
   type DeclarativeFieldType,
   type DeclarativeOutputPluginManifest,
+  type DeclarativeOutputPluginManifestInput,
   type OutputPluginAccentTone,
   type OutputPluginDefinition,
   type OutputPluginParseResult,
@@ -159,7 +160,8 @@ function isSafeLinkHref(href: string): boolean {
 }
 
 export function buildDefaultDeclarativeProtocolExample(manifest: DeclarativeOutputPluginManifest): string {
-  const tag = manifest.tagName;
+  if (manifest.kind === 'card-slot') return '';
+  const tag = manifest.tagName ?? `agentdock-${manifest.id.replace(/[^a-z0-9-]/gi, '-').toLowerCase()}`;
   if (manifest.kind === 'action-card') {
     const actions = manifest.card?.actions?.length
       ? manifest.card.actions
@@ -179,6 +181,7 @@ export function buildDefaultDeclarativeProtocolExample(manifest: DeclarativeOutp
 }
 
 export function buildDefaultDeclarativePromptInstruction(manifest: DeclarativeOutputPluginManifest): string {
+  if (manifest.kind === 'card-slot') return '';
   const example = manifest.protocolExample?.trim() || buildDefaultDeclarativeProtocolExample(manifest);
   const viewerFields = manifest.viewerData?.injectedFields?.length
     ? manifest.viewerData.injectedFields.map(field => `「${field.label}」`).join('、')
@@ -614,19 +617,22 @@ export function parseDeclarativeInteraction(raw: string | null | undefined): Dec
  * Web/飞书双端自动渲染元数据、交互序列化与时间线搜索索引），无需手写任何业务代码。
  */
 export function createDeclarativeOutputPlugin(
-  rawManifest: DeclarativeOutputPluginManifest,
+  rawManifest: DeclarativeOutputPluginManifest | DeclarativeOutputPluginManifestInput,
   options: { source?: OutputPluginSource; sourcePath?: string } = {}
 ): OutputPluginDefinition<DeclarativeOutputPluginSpec, DeclarativeOutputPluginInteractionPayload> {
   const manifest = declarativeOutputPluginManifestSchema.parse(rawManifest);
-  const interactive = manifest.kind !== 'info-card';
-  const protocolExample = manifest.protocolExample?.trim() || buildDefaultDeclarativeProtocolExample(manifest);
-  const promptInstruction = manifest.promptInstruction?.trim() || buildDefaultDeclarativePromptInstruction(manifest);
+  const isCardSlot = manifest.kind === 'card-slot';
+  const interactive = !isCardSlot && manifest.kind !== 'info-card';
+  const effectiveTagName = manifest.tagName?.trim() || (isCardSlot ? `slot:${manifest.id}` : '');
+  const protocolExample = isCardSlot ? '' : (manifest.protocolExample?.trim() || buildDefaultDeclarativeProtocolExample(manifest));
+  const promptInstruction = isCardSlot ? '' : (manifest.promptInstruction?.trim() || buildDefaultDeclarativePromptInstruction(manifest));
   const interactionOrigin = interactive ? declarativePluginInteractionOrigin(manifest.id) : undefined;
 
   const parseOutput = (
     text: string | null | undefined,
     precomputedMasked?: string
   ): OutputPluginParseResult<DeclarativeOutputPluginSpec> | null => {
+    if (isCardSlot || !manifest.tagName) return null;
     const block = extractTrailingXmlBlock(text, manifest.tagName, precomputedMasked);
     if (!block) return null;
     const spec = parseDeclarativeSpec(manifest, block.rootAttrs, block.innerXml, block.rawXml);
@@ -647,7 +653,7 @@ export function createDeclarativeOutputPlugin(
     streaming: boolean,
     precomputedMasked?: string
   ): OutputPluginStreamingSplit<DeclarativeOutputPluginSpec> => {
-    if (!text) return { kind: 'none', proseText: '' };
+    if (!text || isCardSlot || !manifest.tagName) return { kind: 'none', proseText: text ?? '' };
     const extracted = parseOutput(text, precomputedMasked);
     if (extracted) {
       return {
@@ -674,7 +680,7 @@ export function createDeclarativeOutputPlugin(
   };
 
   const channels = resolveOutputPluginChannels({
-    capabilities: { web: true, lark: true, interactive, streamingPlaceholder: true },
+    capabilities: { web: true, lark: true, interactive, streamingPlaceholder: !isCardSlot },
     ...(manifest.supportedChannels ? { supportedChannels: manifest.supportedChannels } : {}),
     ...(manifest.unsupportedChannels ? { unsupportedChannels: manifest.unsupportedChannels } : {})
   });
@@ -686,7 +692,8 @@ export function createDeclarativeOutputPlugin(
     name: manifest.name,
     description: manifest.description,
     icon: manifest.icon,
-    tagName: manifest.tagName,
+    tagName: effectiveTagName,
+    ...(isCardSlot ? { syntaxKind: 'card-slot' as const } : {}),
     defaultEnabled: manifest.defaultEnabled,
     version: manifest.version,
     builtin: false,
@@ -695,14 +702,15 @@ export function createDeclarativeOutputPlugin(
       web: supportsWeb,
       lark: supportsLark,
       interactive,
-      streamingPlaceholder: true
+      streamingPlaceholder: !isCardSlot
     },
     supportedChannels: channels.supportedChannels,
     unsupportedChannels: channels.unsupportedChannels,
-    protocolExample,
+    ...(protocolExample ? { protocolExample } : {}),
     ...(interactionOrigin ? { interactionOrigin } : {}),
     declarative: manifest,
     ...(manifest.viewerData ? { viewerData: manifest.viewerData } : {}),
+    ...(manifest.cardSlots?.length ? { cardSlots: manifest.cardSlots } : {}),
     ...(options.sourcePath ? { sourcePath: options.sourcePath } : {}),
     promptInstruction,
     ...(manifest.disabledNotice ? { disabledNotice: manifest.disabledNotice } : {}),
