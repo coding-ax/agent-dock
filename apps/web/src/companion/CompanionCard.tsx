@@ -21,8 +21,9 @@ export function CompanionCard({ active }: { active: boolean }) {
   const info = useCompanion();
   const nav = useCompanionNav();
   const inviteDismissed = useCompanionStore(store => store.inviteDismissed);
+  const acknowledgedElderCatId = useCompanionStore(store => store.acknowledgedElderCatId);
   const anchor = useAnchor<HTMLSpanElement>('kitten-card');
-  const stageMeta = stageChipPresentation(info.lifecycle, L("主会话", "Main"));
+  const stageMeta = stageChipPresentation(info.lifecycle, L("主会话", "Main"), { acknowledgedCatId: acknowledgedElderCatId });
 
   const handleContextMenu = useContextMenuTrigger(
     useCallback((point, event) => {
@@ -73,7 +74,12 @@ export function CompanionCard({ active }: { active: boolean }) {
             label: handoverLabel,
             icon: Sunset,
             ...(handoverHint ? { hint: handoverHint } : {}),
-            onSelect: () => useCompanionStore.getState().openCeremony(stageMeta.ceremonyHandoffId)
+            onSelect: () => {
+              if (stageMeta.cue.kind === 'elder_new') {
+                useCompanionStore.getState().acknowledgeElderCue(stageMeta.cue.catId);
+              }
+              useCompanionStore.getState().openCeremony(stageMeta.ceremonyHandoffId);
+            }
           },
           {
             kind: 'item',
@@ -85,7 +91,7 @@ export function CompanionCard({ active }: { active: boolean }) {
           }
         ]
       };
-    }, [L, info.adopted, info.counts.open, info.name, info.stage, nav, stageMeta.ceremonyHandoffId, stageMeta.pendingProposal, stageMeta.runningHandoff]),
+    }, [L, info.adopted, info.counts.open, info.name, info.stage, nav, stageMeta.ceremonyHandoffId, stageMeta.cue.catId, stageMeta.cue.kind, stageMeta.pendingProposal, stageMeta.runningHandoff]),
     { disabled: !info.adopted }
   );
 
@@ -117,7 +123,7 @@ export function CompanionCard({ active }: { active: boolean }) {
   ].filter(Boolean).join('，');
   const open = info.counts.open;
   const syncInterrupted = Boolean(info.isError);
-  return <div role="button" tabIndex={0} onClick={() => nav.openMain()} onContextMenu={handleContextMenu} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); nav.openMain(); } }} data-active={active || undefined} data-sync-error={syncInterrupted || undefined} aria-label={L(`${info.name}（主会话）：${info.status}${syncInterrupted ? '，状态同步中断' : ''}`, `${info.name} (Main): ${info.status}${syncInterrupted ? ', sync paused' : ''}`)} className="ui-companion-card ui-cat-hover-host cursor-pointer">
+  return <div role="button" tabIndex={0} onClick={() => nav.openMain()} onContextMenu={handleContextMenu} onKeyDown={event => { if (event.key === 'Enter' || event.key === ' ') { event.preventDefault(); nav.openMain(); } }} data-active={active || undefined} data-sync-error={syncInterrupted || undefined} data-elder-cue={stageMeta.cue.kind !== 'none' ? stageMeta.cue.kind : undefined} aria-label={L(`${info.name}（主会话）：${info.status}${syncInterrupted ? '，状态同步中断' : ''}`, `${info.name} (Main): ${info.status}${syncInterrupted ? ', sync paused' : ''}`)} className="ui-companion-card ui-cat-hover-host cursor-pointer">
     <span ref={anchor} className="ui-companion-avatar"><Kitten variant="face" size={28} mood={info.mood} stage={info.stage} collar interactive={false}/></span>
     <span className="min-w-0 flex-1">
       <span className="flex min-w-0 items-center gap-1.5">
@@ -150,24 +156,38 @@ export function CompanionCard({ active }: { active: boolean }) {
 }
 
 /** 侧栏收起后的细条里的小猫按钮。 */
-export function CompanionStripButton() {
+export function CompanionStripButton({ acknowledgedCatId }: { acknowledgedCatId?: string }) {
   const L = useBi();
   const info = useCompanion();
   const nav = useCompanionNav();
   const inviteDismissed = useCompanionStore(store => store.inviteDismissed);
+  const storeAckCatId = useCompanionStore(store => store.acknowledgedElderCatId);
   if (!info.loaded || (!info.adopted && inviteDismissed)) return null;
   const attention = info.counts.needsUser + info.pendingDrafts;
   const syncInterrupted = Boolean(info.isError);
-  const stageMeta = stageChipPresentation(info.lifecycle);
+  const resolvedAckCatId = acknowledgedCatId !== undefined ? acknowledgedCatId : storeAckCatId;
+  const stageMeta = stageChipPresentation(info.lifecycle, undefined, { acknowledgedCatId: resolvedAckCatId });
   const handoverSuffix = stageMeta.pendingProposal
     ? L(" · 待确认交接", " · Handover pending")
     : stageMeta.peakElderWithoutProposal
-      ? L(" · 已进入老年，可交接", " · Elder stage, ready for handover")
+      ? (stageMeta.snoozed
+        ? L(" · 已进入老年（已暂缓）", " · Elder stage (snoozed)")
+        : L(" · 已进入老年，可交接", " · Elder stage, ready for handover"))
       : '';
   return <HoverTooltip content={info.adopted ? `${info.name} · ${info.status}${handoverSuffix}${syncInterrupted ? L("（同步中断）", " (Sync paused)") : ''}` : L("认领一只小猫", "Adopt Companion")} side="right">
-    <button type="button" data-sync-error={syncInterrupted || undefined} onClick={() => (info.adopted ? nav.openMain() : nav.goAdopt())} aria-label={info.adopted ? L(`打开主会话（${info.name}）${handoverSuffix}${syncInterrupted ? '，状态同步中断' : ''}`, `Open Main Session (${info.name})${handoverSuffix}${syncInterrupted ? ', sync paused' : ''}`) : L("认领一只小猫", "Adopt Companion")} className="ui-cat-hover-host relative grid h-9 w-9 place-items-center rounded-lg text-zinc-700 hover:bg-white">
+    <button type="button" data-sync-error={syncInterrupted || undefined} data-elder-cue={stageMeta.cue.kind !== 'none' ? stageMeta.cue.kind : undefined} onClick={() => (info.adopted ? nav.openMain() : nav.goAdopt())} aria-label={info.adopted ? L(`打开主会话（${info.name}）${handoverSuffix}${syncInterrupted ? '，状态同步中断' : ''}`, `Open Main Session (${info.name})${handoverSuffix}${syncInterrupted ? ', sync paused' : ''}`) : L("认领一只小猫", "Adopt Companion")} className="ui-cat-hover-host relative grid h-9 w-9 place-items-center rounded-lg text-zinc-700 hover:bg-white">
       <Kitten variant="face" size={24} mood={info.adopted ? info.mood : 'curious'} stage={info.adopted ? info.stage : undefined} collar={info.adopted} interactive={false}/>
-      {attention > 0 && <span className="absolute right-1 top-1 h-2 w-2 rounded-full border-2 border-rail bg-red-500"/>}
+      {attention > 0
+        ? <span className="absolute right-1 top-1 h-2 w-2 rounded-full border-2 border-rail bg-red-500"/>
+        : stageMeta.dotTone !== 'none' && (
+          <span
+            data-testid="companion-strip-elder-dot"
+            className="ui-elder-dot absolute right-1 top-1"
+            data-tone={stageMeta.dotTone}
+            data-pulse={stageMeta.dotPulse ? 'true' : undefined}
+            aria-hidden="true"
+          />
+        )}
     </button>
   </HoverTooltip>;
 }

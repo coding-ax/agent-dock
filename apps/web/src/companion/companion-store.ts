@@ -17,6 +17,7 @@ export type DrawerScope =
 
 const INVITE_KEY = 'agentdock:companion-invite-dismissed';
 const TARGET_KEY = 'agentdock:home-target';
+const ELDER_ACK_KEY = 'agentdock:elder-cue-ack-cat';
 
 function readStorage(key: string): string | null {
   try { return window.localStorage.getItem(key); } catch { return null; }
@@ -53,11 +54,15 @@ type CompanionUiStore = {
   celebrateNonce: number;
   /** 用户点过「先不了」：首页不再主动邀请，侧栏和右缘也不再探头（设置里仍可认领）。 */
   inviteDismissed: boolean;
+  /** 已阅读/已收起老年无提案态未读圆点的 catId（按代隔离；换代或触发待确认交接提议时自动失效）。 */
+  acknowledgedElderCatId?: string;
   homeTarget: HomeTarget;
   /** 交接仪式弹窗：带上要看的那一单；没有 id 时从「为什么要交接」开始。若来自老年每轮发起拦截，附带 onSkipTurn 以便跳过本轮继续发送草稿。 */
   ceremony?: { handoffId?: string; nonce: number; onSkipTurn?: () => void };
   openCeremony(handoffId?: string, options?: { onSkipTurn?: () => void }): void;
   closeCeremony(): void;
+  acknowledgeElderCue(catId?: string): void;
+  clearElderCueAck(): void;
   openDrawer(options?: { filter?: NoteFilter; highlight?: string; scope?: DrawerScope }): void;
   setDrawerScope(scope: DrawerScope): void;
   closeDrawer(): void;
@@ -90,6 +95,7 @@ export const useCompanionStore = create<CompanionUiStore>(set => ({
   adoptPending: false,
   celebrateNonce: 0,
   inviteDismissed: readStorage(INVITE_KEY) === '1',
+  acknowledgedElderCatId: readStorage(ELDER_ACK_KEY) || undefined,
   homeTarget: readStorage(TARGET_KEY) === 'companion' ? 'companion' : 'new',
   openCeremony: (handoffId, options) => set(state => ({
     ceremony: {
@@ -102,6 +108,15 @@ export const useCompanionStore = create<CompanionUiStore>(set => ({
     queue: []
   })),
   closeCeremony: () => set({ ceremony: undefined }),
+  acknowledgeElderCue: catId => {
+    if (!catId) return;
+    writeStorage(ELDER_ACK_KEY, catId);
+    set({ acknowledgedElderCatId: catId });
+  },
+  clearElderCueAck: () => {
+    writeStorage(ELDER_ACK_KEY, null);
+    set({ acknowledgedElderCatId: undefined });
+  },
   openDrawer: options => set(state => ({
     drawerOpen: true,
     drawerNonce: state.drawerOpen ? state.drawerNonce : state.drawerNonce + 1,

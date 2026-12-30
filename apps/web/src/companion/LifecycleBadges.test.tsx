@@ -8,7 +8,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { AssistantLifecycleLight, AssistantState, HandoffSummary, Session } from '../api';
 import { TooltipProvider } from '../HoverTooltip';
 import { I18nProvider, resetLocaleForTest } from '../i18n';
-import { CompanionCard } from './CompanionCard';
+import { CompanionCard, CompanionStripButton } from './CompanionCard';
 import { CompanionHeader } from './CompanionHeader';
 import { ElderHandoverBannerView } from './ElderHandoverBanner';
 import { HandoffFlag, StageChip } from './LifecycleBadges';
@@ -103,6 +103,7 @@ function render(element: ReactElement, locale: 'zh-CN' | 'en-US' = 'zh-CN', qc?:
 
 afterEach(() => {
   useCompanionStore.getState().closeCeremony();
+  useCompanionStore.getState().clearElderCueAck();
   resetLocaleForTest('zh-CN');
 });
 
@@ -130,7 +131,11 @@ describe('LifecycleBadges & Issue #226 elder handover discoverability', () => {
     expect(zhHtml).toContain('data-testid="elder-chip"');
     expect(zhHtml).toContain('data-stage="elder"');
     expect(zhHtml).toContain('data-actionable="true"');
+    expect(zhHtml).toContain('data-cue="elder_new"');
     expect(zhHtml).toContain('data-peak-only="true"');
+    expect(zhHtml).toContain('data-testid="elder-cue-dot"');
+    expect(zhHtml).toContain('data-tone="amber"');
+    expect(zhHtml).toContain('data-pulse="true"');
     expect(zhHtml).toContain('aria-label="已进入老年阶段：点击发起交接"');
     expect(zhHtml).toContain('老年');
     expect(zhHtml).toContain('交接');
@@ -158,9 +163,57 @@ describe('LifecycleBadges & Issue #226 elder handover discoverability', () => {
     });
     const chipHtml = render(createElement(StageChip, { lifecycle: thresholdProposed, compact: true }), 'zh-CN');
     expect(chipHtml).toContain('<button');
+    expect(chipHtml).toContain('data-cue="proposal_pending"');
     expect(chipHtml).toContain('data-handoff-pending="true"');
+    expect(chipHtml).toContain('data-tone="urgent"');
     expect(chipHtml).toContain('ui-stage-chip-dot');
     expect(chipHtml).not.toContain('ui-stage-chip-cta');
+
+    // Snoozed elder-no-proposal hides the unread dot while staying clickable in both zh-CN and en-US
+    const snoozedElder = makeLifecycle({
+      elderNag: {
+        active: true,
+        shouldPrompt: false,
+        snoozed: true,
+        remainingSnoozeTurns: 6,
+        windowTurns: 10,
+        ownerTurns: 184,
+        executingHandoff: false,
+        reasons: []
+      }
+    });
+    const snoozedZh = render(createElement(StageChip, { lifecycle: snoozedElder, compact: true }), 'zh-CN');
+    expect(snoozedZh).toContain('<button');
+    expect(snoozedZh).toContain('data-cue="elder_snoozed"');
+    expect(snoozedZh).toContain('data-elder-snoozed="true"');
+    expect(snoozedZh).not.toContain('data-testid="elder-cue-dot"');
+    expect(snoozedZh).toContain('已暂缓 6 轮');
+
+    const snoozedEn = render(createElement(StageChip, { lifecycle: snoozedElder, compact: true }), 'en-US');
+    expect(snoozedEn).toContain('snoozed 6 turn(s)');
+    expect(snoozedEn).not.toContain('data-testid="elder-cue-dot"');
+    expect(CJK_RE.test(snoozedEn), `Snoozed StageChip en-US leaked CJK: ${snoozedEn}`).toBe(false);
+
+    // Acknowledged elder-no-proposal hides dot while staying clickable
+    const ackedHtml = render(
+      createElement(StageChip, { lifecycle: makeLifecycle(), compact: true, acknowledgedCatId: 'acat_elder_226' }),
+      'zh-CN'
+    );
+    expect(ackedHtml).toContain('<button');
+    expect(ackedHtml).toContain('data-cue="elder_acknowledged"');
+    expect(ackedHtml).not.toContain('data-testid="elder-cue-dot"');
+
+    // Stronger proposal-pending cue is NEVER suppressed by snooze or elder ack
+    const proposedAndSnoozed = makeLifecycle({
+      elderNag: snoozedElder.elderNag,
+      handoff: makeHandoff({ id: 'ahand_urgent', state: 'proposed', trigger: 'threshold' })
+    });
+    const urgentHtml = render(
+      createElement(StageChip, { lifecycle: proposedAndSnoozed, compact: true, acknowledgedCatId: 'acat_elder_226' }),
+      'zh-CN'
+    );
+    expect(urgentHtml).toContain('data-cue="proposal_pending"');
+    expect(urgentHtml).toContain('data-tone="urgent"');
 
     const flagHtml = render(createElement(HandoffFlag, { lifecycle: thresholdProposed, name: '团子' }), 'zh-CN');
     expect(flagHtml).toContain('该交接了');
@@ -250,6 +303,25 @@ describe('LifecycleBadges & Issue #226 elder handover discoverability', () => {
     const cardSource = readFileSync(join(companionDir, 'CompanionCard.tsx'), 'utf8');
     expect(cardSource).toContain("testId: 'companion-card-menu-handover'");
     expect(cardSource).toContain('useContextMenuTrigger');
+
+    // Collapsed sidebar strip button shows amber dot for elder_new and hides dot when snoozed
+    const stripElder = render(createElement(CompanionStripButton), 'zh-CN', makeClient('团子'));
+    expect(stripElder).toContain('data-testid="companion-strip-elder-dot"');
+    expect(stripElder).toContain('data-tone="amber"');
+
+    useCompanionStore.getState().acknowledgeElderCue('acat_elder_226');
+    expect(useCompanionStore.getState().acknowledgedElderCatId).toBe('acat_elder_226');
+    const stripAcked = render(createElement(CompanionStripButton, { acknowledgedCatId: 'acat_elder_226' }), 'zh-CN', makeClient('团子'));
+    expect(stripAcked).not.toContain('data-testid="companion-strip-elder-dot"');
+    useCompanionStore.getState().clearElderCueAck();
+    expect(useCompanionStore.getState().acknowledgedElderCatId).toBeUndefined();
+
+    // Mobile session list promotes first-level elder handover pill and App phone shell mounts HandoffCeremony
+    const mobileSessionsSrc = readFileSync(join(companionDir, '..', 'mobile', 'MobileSessionsPage.tsx'), 'utf8');
+    expect(mobileSessionsSrc).toContain('data-testid="mobile-kitten-handover-btn"');
+    expect(mobileSessionsSrc).toContain('data-testid="mobile-elder-cue-dot"');
+    const appSrc = readFileSync(join(companionDir, '..', 'App.tsx'), 'utf8');
+    expect(appSrc).toContain('<HandoffCeremony/>');
   });
 
   it('renders ElderHandoverBanner cleanly for peak-elder, pending proposal, and running ceremony in zh-CN & en-US without native controls', () => {
@@ -340,14 +412,24 @@ describe('LifecycleBadges & Issue #226 elder handover discoverability', () => {
     expect(closedHtml).not.toContain('data-testid="elder-handover-banner"');
   });
 
-  it('provides keyboard focus-visible, dark-mode parity, mobile 44px touch targets, and reduced-motion rules in lifecycle.css', () => {
+  it('provides keyboard focus-visible, dark-mode parity, mobile 44px touch targets, GPU-only unread dot ping, and reduced-motion rules in lifecycle.css', () => {
     const css = readFileSync(join(companionDir, 'lifecycle.css'), 'utf8');
     expect(css).toContain('.ui-stage-chip-action:focus-visible');
     expect(css).toContain('html[data-theme="dark"] .ui-stage-chip-action');
+    expect(css).toContain('.ui-elder-dot[data-tone="amber"]');
+    expect(css).toContain('.ui-elder-dot[data-tone="urgent"]');
+    expect(css).toContain('html[data-theme="dark"] .ui-elder-dot[data-tone="amber"]');
+    expect(css).toContain('html[data-theme="dark"] .ui-elder-dot[data-tone="urgent"]');
+    expect(css).toContain('@keyframes ui-elder-dot-ping');
+    expect(css).toContain('.ui-mobile-elder-btn');
     expect(css).toContain('.ui-handoff-flag:focus-visible');
     expect(css).toContain('.ui-elder-banner');
     expect(css).toContain('html[data-theme="dark"] .ui-elder-banner');
     expect(css).toContain('min-height: 44px');
-    expect(css).toMatch(/@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.ui-stage-chip-action/);
+    const reduceStart = css.indexOf('@media (prefers-reduced-motion: reduce)');
+    expect(reduceStart).toBeGreaterThan(-1);
+    const reduceBlock = css.slice(reduceStart, reduceStart + 600);
+    expect(reduceBlock).toContain('.ui-elder-dot[data-pulse="true"]::after');
+    expect(reduceBlock).toContain('.ui-stage-chip-action');
   });
 });

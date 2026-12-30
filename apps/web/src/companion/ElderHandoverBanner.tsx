@@ -9,26 +9,6 @@ import { useCompanionStore } from './companion-store';
 import { elderBannerState, formatReason, type ElderBannerModel } from './lifecycle-model';
 import { useCompanion } from './useCompanion';
 
-const DISMISS_PREFIX = 'agentdock:elder-banner-dismissed:';
-
-function readDismissed(catId: string | undefined): boolean {
-  if (!catId || typeof window === 'undefined') return false;
-  try {
-    return window.sessionStorage.getItem(`${DISMISS_PREFIX}${catId}`) === '1';
-  } catch {
-    return false;
-  }
-}
-
-function writeDismissed(catId: string | undefined) {
-  if (!catId || typeof window === 'undefined') return;
-  try {
-    window.sessionStorage.setItem(`${DISMISS_PREFIX}${catId}`, '1');
-  } catch {
-    // 隐私模式等受限存储仅退回内存态
-  }
-}
-
 export interface ElderHandoverBannerViewProps {
   catName: string;
   model: ElderBannerModel;
@@ -44,7 +24,7 @@ export interface ElderHandoverBannerViewProps {
  * 主会话顶部轻量交接提示横幅（纯展示视图，便于单测与双语回归）：
  * - 进入老年（含历史峰值无提议态）、有待确认交接提议或交接进行中时单行自然浮现；
  * - 主 CTA 直接打开交接仪式确认页（绝不跳过确认直接归档）；
- * - 复用服务端 10 轮主人消息免打扰机制，并支持本次会话内轻收起（收起后仍可点徽标随时交接）。
+ * - 复用服务端 10 轮主人消息免打扰机制，并与全站未读圆点共享已读/收起态（绝不压制待确认提议的更强提示）。
  */
 export function ElderHandoverBannerView({
   catName,
@@ -82,6 +62,7 @@ export function ElderHandoverBannerView({
         aria-label={L('老年阶段交接入口', 'Elder stage handover banner')}
         data-testid="elder-handover-banner"
         data-mode={mode}
+        data-cue={model.cueKind}
         className="ui-elder-banner"
       >
         <div className="ui-elder-banner-lead flex min-w-0 flex-1 flex-wrap items-center gap-x-2 gap-y-1">
@@ -157,23 +138,24 @@ export function ElderHandoverBanner({ lifecycleOverride }: { lifecycleOverride?:
   const L = useBi();
   const qc = useQueryClient();
   const info = useCompanion();
+  const acknowledgedElderCatId = useCompanionStore(store => store.acknowledgedElderCatId);
   const lifecycle = lifecycleOverride ?? info.lifecycle;
-  const model = elderBannerState(lifecycle);
+  const model = elderBannerState(lifecycle, { acknowledgedCatId: acknowledgedElderCatId });
   const catId = model.catId;
-  const [dismissedCatId, setDismissedCatId] = useState<string | undefined>(() => (
-    catId && readDismissed(catId) ? catId : undefined
-  ));
+  // 待确认提议态支持本次会话临时折叠横幅条，但不压制侧栏/顶栏的橙红未读点与「该交接了」角标。
+  const [hiddenProposalId, setHiddenProposalId] = useState<string>();
   const [error, setError] = useState<string>();
 
   useEffect(() => {
-    setDismissedCatId(catId && readDismissed(catId) ? catId : undefined);
     setError(undefined);
-  }, [catId]);
+  }, [catId, model.handoffId]);
 
   const snooze = useMutation({
     mutationFn: () => api.assistantSnoozeElderNag({ turns: model.snoozeTurns }),
     onSuccess: result => {
       setError(undefined);
+      // 写入服务端 10 轮暂缓后清空本地永久已读，确保第 11 轮暂缓期满时重新浮现未读圆点与横幅。
+      useCompanionStore.getState().clearElderCueAck();
       if (result.elderNag) {
         qc.setQueryData<AssistantState>(['assistant-state'], current => current?.lifecycle ? {
           ...current,
@@ -188,8 +170,10 @@ export function ElderHandoverBanner({ lifecycleOverride }: { lifecycleOverride?:
     }
   });
 
-  const isDismissed = Boolean(catId && dismissedCatId === catId && model.mode !== 'running');
-  const open = model.visible && !isDismissed;
+  const proposalTemporarilyHidden = Boolean(
+    model.mode === 'proposed' && model.handoffId && hiddenProposalId === model.handoffId
+  );
+  const open = model.visible && !proposalTemporarilyHidden;
 
   if (!model.visible && !catId) return null;
 
@@ -200,12 +184,20 @@ export function ElderHandoverBanner({ lifecycleOverride }: { lifecycleOverride?:
       open={open}
       snoozing={snooze.isPending}
       error={error}
-      onOpenCeremony={() => useCompanionStore.getState().openCeremony(model.handoffId)}
+      onOpenCeremony={() => {
+        if (model.mode === 'elder' && catId) {
+          useCompanionStore.getState().acknowledgeElderCue(catId);
+        }
+        useCompanionStore.getState().openCeremony(model.handoffId);
+      }}
       onSnooze={model.canSnooze ? () => snooze.mutate() : undefined}
-      onDismiss={model.mode !== 'running' ? () => {
-        writeDismissed(catId);
-        setDismissedCatId(catId);
-      } : undefined}
+      onDismiss={model.mode === 'running' ? undefined : () => {
+        if (model.mode === 'proposed' && model.handoffId) {
+          setHiddenProposalId(model.handoffId);
+        } else if (catId) {
+          useCompanionStore.getState().acknowledgeElderCue(catId);
+        }
+      }}
     />
   );
 }

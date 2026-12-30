@@ -6,10 +6,20 @@ import { HandoffCeremony } from './HandoffCeremony';
 import { StickyDrawer } from './StickyDrawer';
 import { companionBubble, diffTasks, isMainBusy, noteTone, snapshotTasks, type TaskSnapshot } from './companion-model';
 import { anchorElement, anchorRect, bump, burst, flyNote } from './effects';
-import { diffLifecycle, lifecycleBubble } from './lifecycle-model';
+import { diffLifecycle, lifecycleBubble, shouldNotifyElderCrossing } from './lifecycle-model';
 import { useCompanion } from './useCompanion';
 import { useCompanionStore } from './companion-store';
 import { bi } from '../i18n';
+import { claimNotificationDelivery, desktopNotificationsApi, readLocalNotificationPrefs } from '../notifications-local';
+
+const ELDER_CROSSING_NOTIFIED_KEY = 'agentdock:elder-crossing-notified-cat';
+
+function readNotifiedElderCat(): string | undefined {
+  try { return window.localStorage.getItem(ELDER_CROSSING_NOTIFIED_KEY) || undefined; } catch { return undefined; }
+}
+function writeNotifiedElderCat(catId: string) {
+  try { window.localStorage.setItem(ELDER_CROSSING_NOTIFIED_KEY, catId); } catch { /* ignore */ }
+}
 
 /** 便签从哪只猫身上飞出来：当前看得见的那只（主会话头像 > 首页大猫 > 右缘 > 侧栏）。 */
 const KITTEN_ANCHORS = ['kitten-header', 'kitten-hero', 'kitten-edge', 'kitten-card'];
@@ -91,12 +101,44 @@ function useLifecycleReactions() {
         void qc.invalidateQueries({ queryKey: ['assistant-notes-archive'] });
       }
       if (store.ceremony && event.kind !== 'aged' && event.kind !== 'maintenance_started' && event.kind !== 'maintenance_finished') continue;
-      if (
-        event.kind === 'aged'
-        && event.to === 'elder'
-        && (events.some(item => item.kind === 'handoff_proposed') || lifecycle.handoff?.state === 'proposed' || lifecycle.elderNag?.snoozed)
-      ) {
-        continue;
+      if (event.kind === 'aged' && event.to === 'elder') {
+        const catId = lifecycle.cat?.id;
+        const canNotify = shouldNotifyElderCrossing({
+          lifecycle,
+          hasProposedEventInBatch: events.some(item => item.kind === 'handoff_proposed'),
+          acknowledgedCatId: store.acknowledgedElderCatId,
+          notifiedCatId: readNotifiedElderCat()
+        });
+        if (!canNotify) continue;
+        if (catId) {
+          writeNotifiedElderCat(catId);
+          // 可选 Web/桌面系统通知（仅在用户已开启系统通知且多标签去重成功时发一次，绝不擅自弹窗索要通知权限）。
+          const prefs = readLocalNotificationPrefs();
+          if (prefs.systemPopup && claimNotificationDelivery(`elder-crossing:${catId}`)) {
+            const title = bi(`「${info.name}」已进入老年`, `"${info.name}" reached Elder stage`);
+            const body = bi('可点击直接打开交接仪式，把工作平滑交给下一代。', 'Click to open the handover ceremony for a smooth transition.');
+            const desktop = desktopNotificationsApi();
+            if (desktop) {
+              void desktop.show({
+                id: `elder-crossing:${catId}`,
+                sessionId: info.mainId,
+                title,
+                body,
+                urgency: 'normal',
+                silent: !prefs.soundEnabled
+              }).catch(() => undefined);
+            } else if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+              try {
+                const notice = new Notification(title, { body, tag: `agentdock:elder-crossing:${catId}` });
+                notice.onclick = () => {
+                  window.focus();
+                  useCompanionStore.getState().openCeremony();
+                  notice.close();
+                };
+              } catch { /* ignore unsupported browser Notification constructor */ }
+            }
+          }
+        }
       }
       const bubble = lifecycleBubble(event, info.name, lifecycle.cat?.lifeStage);
       const action = event.kind === 'handoff_proposed' ? { kind: 'handoff' as const, handoffId: event.handoffId }

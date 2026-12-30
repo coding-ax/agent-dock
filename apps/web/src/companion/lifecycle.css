@@ -19,7 +19,11 @@
 .ui-stage-chip[data-stage="elder"] { background: rgb(237 233 254); color: rgb(91 33 182); }
 .ui-stage-chip[data-handoff-pending="true"] { box-shadow: inset 0 0 0 1px rgb(249 115 22 / .45); }
 .ui-stage-chip-dot { width: 5px; height: 5px; border-radius: 999px; background: rgb(234 88 12); flex-shrink: 0; }
+.ui-elder-dot { position: relative; display: inline-block; width: 6px; height: 6px; border-radius: 999px; flex-shrink: 0; }
+.ui-elder-dot[data-tone="amber"] { background: rgb(217 119 6); color: rgb(245 158 11 / .55); }
+.ui-elder-dot[data-tone="urgent"] { background: rgb(234 88 12); color: rgb(249 115 22 / .6); }
 .ui-stage-chip-action { border: 0; cursor: pointer; padding: 0 6.5px; box-shadow: inset 0 0 0 1px rgb(91 33 182 / .24); transition: background-color .15s ease, box-shadow .15s ease, transform .14s var(--ease-spring-snappy, ease-out); }
+.ui-stage-chip-action[data-cue="elder_new"] { box-shadow: inset 0 0 0 1px rgb(217 119 6 / .42); }
 .ui-stage-chip-action:hover { background: rgb(221 214 254); box-shadow: inset 0 0 0 1px rgb(91 33 182 / .45); }
 .ui-stage-chip-action:active { transform: scale(.96); }
 .ui-stage-chip-action:focus-visible { outline: 2px solid rgb(91 33 182 / .55); outline-offset: 2px; }
@@ -33,9 +37,26 @@ html[data-theme="dark"] .ui-stage-chip[data-stage="senior"] { background: rgb(49
 html[data-theme="dark"] .ui-stage-chip[data-stage="elder"] { background: rgb(76 29 149 / .5); color: rgb(221 214 254); }
 html[data-theme="dark"] .ui-stage-chip[data-handoff-pending="true"] { box-shadow: inset 0 0 0 1px rgb(251 146 60 / .55); }
 html[data-theme="dark"] .ui-stage-chip-dot { background: rgb(251 146 60); }
+html[data-theme="dark"] .ui-elder-dot[data-tone="amber"] { background: rgb(251 191 36); color: rgb(251 191 36 / .55); }
+html[data-theme="dark"] .ui-elder-dot[data-tone="urgent"] { background: rgb(251 146 60); color: rgb(251 146 60 / .6); }
 html[data-theme="dark"] .ui-stage-chip-action { box-shadow: inset 0 0 0 1px rgb(196 181 253 / .34); }
+html[data-theme="dark"] .ui-stage-chip-action[data-cue="elder_new"] { box-shadow: inset 0 0 0 1px rgb(251 191 36 / .48); }
 html[data-theme="dark"] .ui-stage-chip-action:hover { background: rgb(91 33 182 / .68); box-shadow: inset 0 0 0 1px rgb(221 214 254 / .55); }
 html[data-theme="dark"] .ui-stage-chip-action:focus-visible { outline-color: rgb(221 214 254 / .75); }
+
+.ui-mobile-elder-btn { display: inline-flex; align-items: center; gap: 5px; flex-shrink: 0; min-height: 36px; border-radius: 999px; border: 0; padding: 0 11px; font-size: 12px; font-weight: 600; background: rgb(237 233 254); color: rgb(91 33 182); box-shadow: inset 0 0 0 1px rgb(91 33 182 / .25); cursor: pointer; transition: background-color .15s ease, transform .14s var(--ease-spring-snappy, ease-out); }
+.ui-mobile-elder-btn[data-cue="elder_new"] { box-shadow: inset 0 0 0 1px rgb(217 119 6 / .45); }
+.ui-mobile-elder-btn[data-cue="proposal_pending"] { background: rgb(var(--orange-100)); color: rgb(194 65 12); box-shadow: inset 0 0 0 1px rgb(234 88 12 / .4); }
+.ui-mobile-elder-btn:active { transform: scale(.96); }
+.ui-mobile-elder-btn:focus-visible { outline: 2px solid rgb(91 33 182 / .55); outline-offset: 2px; }
+html[data-theme="dark"] .ui-mobile-elder-btn { background: rgb(76 29 149 / .55); color: rgb(221 214 254); box-shadow: inset 0 0 0 1px rgb(196 181 253 / .35); }
+html[data-theme="dark"] .ui-mobile-elder-btn[data-cue="elder_new"] { box-shadow: inset 0 0 0 1px rgb(251 191 36 / .48); }
+html[data-theme="dark"] .ui-mobile-elder-btn[data-cue="proposal_pending"] { background: rgb(var(--orange-100)); color: rgb(253 186 116); box-shadow: inset 0 0 0 1px rgb(251 146 60 / .45); }
+
+@media (prefers-reduced-motion: no-preference) {
+  .ui-elder-dot[data-pulse="true"]::after { content: ''; position: absolute; inset: -2px; border-radius: inherit; background: currentColor; pointer-events: none; animation: ui-elder-dot-ping 2.2s cubic-bezier(0, 0, .2, 1) infinite; }
+}
+@keyframes ui-elder-dot-ping { 0% { opacity: .65; transform: scale(1); } 75%, 100% { opacity: 0; transform: scale(2.3); } }
 
 :where(.ui-handoff-flag) { display: inline-flex; }
 .ui-handoff-flag { align-items: center; gap: 3px; flex-shrink: 0; border-radius: 999px; padding: 0 6px; font-size: 10.5px; font-weight: 600; line-height: 17px; background: rgb(var(--orange-100)); color: rgb(194 65 12); cursor: pointer; transition: background-color .15s ease, transform .14s var(--ease-spring-snappy, ease-out); }
@@ -114,8 +135,9 @@ html[data-theme="dark"] .ui-ceremony-paw[data-status="failed"] { color: rgb(248 
   .ui-ceremony-paw[data-status="active"] { animation: ui-ceremony-paw 1s ease-in-out infinite; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .ui-stage-chip-action, .ui-stage-chip-arrow, .ui-handoff-flag, .ui-elder-banner-cta { transition: none; }
-  .ui-stage-chip-action:active, .ui-stage-chip-action:hover .ui-stage-chip-arrow, .ui-handoff-flag:active, .ui-elder-banner-cta:active { transform: none; }
+  .ui-stage-chip-action, .ui-stage-chip-arrow, .ui-handoff-flag, .ui-elder-banner-cta, .ui-mobile-elder-btn { transition: none; }
+  .ui-stage-chip-action:active, .ui-stage-chip-action:hover .ui-stage-chip-arrow, .ui-handoff-flag:active, .ui-elder-banner-cta:active, .ui-mobile-elder-btn:active { transform: none; }
+  .ui-elder-dot[data-pulse="true"]::after { animation: none; display: none; }
   .ui-ceremony-cat[data-act="leave"] { opacity: .35; }
   .ui-ceremony-note[data-flying] { opacity: .8; left: 50%; }
 }

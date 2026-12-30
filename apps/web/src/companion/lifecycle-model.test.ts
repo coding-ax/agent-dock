@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { AssistantLifecycleLight, HandoffState, HandoffSummary, HandoffTransfer } from '../api';
 import {
-  agePercent, archiveSourceLabel, ceremonyPhase, ceremonySteps, diffLifecycle, earlyHandoffEntry, elderBannerState, formatMetricValue, formatReason, formatThresholdInput, handoffFlagVisible,
+  agePercent, archiveSourceLabel, ceremonyPhase, ceremonySteps, diffLifecycle, earlyHandoffEntry, elderBannerState, elderCueState, formatMetricValue, formatReason, formatThresholdInput, handoffFlagVisible,
   handoffInvite, isCeremonyFinal, isCeremonyRunning, isLineageSource, isSystemRoundOrigin, LIFE_STAGES, lifecycleBubble, nextStage,
-  openRetireCeremony, parseThresholdInput, proposeEarlyHandoff, retireEntry, stageBadge, stageChipPresentation, STAGE_FLOORS, stageCatLabel, systemRoundCopy, transferKindLabel, transferSummary
+  openRetireCeremony, parseThresholdInput, proposeEarlyHandoff, retireEntry, shouldNotifyElderCrossing, stageBadge, stageChipPresentation, STAGE_FLOORS, stageCatLabel, systemRoundCopy, transferKindLabel, transferSummary
 } from './lifecycle-model';
 
 const summary = (patch: Partial<HandoffSummary> & { id: string; state: HandoffState }): HandoffSummary => ({
@@ -61,6 +61,9 @@ describe('cat aging copy', () => {
     expect(peakOnly.pendingProposal).toBe(false);
     expect(peakOnly.peakElderWithoutProposal).toBe(true);
     expect(peakOnly.actionable).toBe(true);
+    expect(peakOnly.dotTone).toBe('amber');
+    expect(peakOnly.dotPulse).toBe(true);
+    expect(peakOnly.cue.kind).toBe('elder_new');
     expect(peakOnly.ceremonyHandoffId).toBeUndefined();
     expect(peakOnly.actionHint).toBe('交接');
     expect(peakOnly.ariaLabel).toContain('老年');
@@ -84,6 +87,8 @@ describe('cat aging copy', () => {
     expect(pending.pendingProposal).toBe(true);
     expect(pending.peakElderWithoutProposal).toBe(false);
     expect(pending.actionable).toBe(true);
+    expect(pending.dotTone).toBe('urgent');
+    expect(pending.cue.kind).toBe('proposal_pending');
     expect(pending.ceremonyHandoffId).toBe('ahand_pending');
     expect(pending.actionHint).toBeUndefined();
     expect(pending.tooltip).toContain('待确认交接提议');
@@ -96,6 +101,7 @@ describe('cat aging copy', () => {
     expect(stageChipPresentation(userProposal, '主会话')).toMatchObject({
       pendingProposal: true,
       actionable: true,
+      dotTone: 'urgent',
       ceremonyHandoffId: 'ahand_manual',
       actionHint: '去交接'
     });
@@ -107,49 +113,107 @@ describe('cat aging copy', () => {
     expect(stageChipPresentation(running, '主会话')).toMatchObject({
       runningHandoff: true,
       actionable: true,
+      dotTone: 'none',
       ceremonyHandoffId: 'ahand_run',
       actionHint: '交接中'
     });
 
     const healthyAdult = stageChipPresentation(light(), '主会话');
     expect(healthyAdult.actionable).toBe(false);
+    expect(healthyAdult.dotTone).toBe('none');
     expect(healthyAdult.actionHint).toBeUndefined();
   });
 
-  it('derives unified elder handover banner state with snooze and running-ceremony precedence', () => {
+  it('distinguishes elder_new, elder_acknowledged, elder_snoozed, and proposal_pending (snooze never suppresses proposal cues)', () => {
     expect(elderBannerState(light()).visible).toBe(false);
+    expect(elderCueState(light())).toMatchObject({ kind: 'none', dotTone: 'none', actionable: false });
 
     const elderCat = { id: 'acat_elder', familyId: 'afam_1', generation: 2, name: '团子', lifeStage: 'elder' as const, peakAgeScore: 0.91, rounds: 180, adoptedAt: '2026-11-01T08:00:00.000Z' };
     const elderNoProposal = light({ cat: elderCat });
+    expect(elderCueState(elderNoProposal)).toMatchObject({
+      kind: 'elder_new',
+      dotTone: 'amber',
+      dotPulse: true,
+      showBanner: true,
+      actionable: true
+    });
     expect(elderBannerState(elderNoProposal)).toMatchObject({
       visible: true,
       mode: 'elder',
+      cueKind: 'elder_new',
       catId: 'acat_elder',
       canSnooze: true,
       snoozeTurns: 10
     });
 
+    // Acknowledged for this catId clears unread dot & banner while keeping actionable entry; a new generation resets cleanly
+    expect(elderCueState(elderNoProposal, { acknowledgedCatId: 'acat_elder' })).toMatchObject({
+      kind: 'elder_acknowledged',
+      dotTone: 'none',
+      dotPulse: false,
+      showBanner: false,
+      actionable: true,
+      acknowledged: true
+    });
+    expect(elderCueState(elderNoProposal, { acknowledgedCatId: 'acat_prev_gen' })).toMatchObject({
+      kind: 'elder_new',
+      dotTone: 'amber'
+    });
+
+    // 10-turn snooze quiets elder-no-proposal dot & banner, documents remaining turns in tooltip, and keeps entry clickable
     const snoozed = light({
       cat: elderCat,
       elderNag: { active: true, shouldPrompt: false, snoozed: true, remainingSnoozeTurns: 7, windowTurns: 10, ownerTurns: 15, executingHandoff: false, reasons: [] }
     });
+    expect(elderCueState(snoozed)).toMatchObject({
+      kind: 'elder_snoozed',
+      dotTone: 'none',
+      showBanner: false,
+      snoozed: true,
+      remainingSnoozeTurns: 7,
+      actionable: true
+    });
     expect(elderBannerState(snoozed).visible).toBe(false);
+    const snoozedChip = stageChipPresentation(snoozed, '主会话');
+    expect(snoozedChip.actionable).toBe(true);
+    expect(snoozedChip.dotTone).toBe('none');
+    expect(snoozedChip.tooltip).toContain('剩余 7 轮');
 
-    const proposed = light({
+    // CRITICAL (#226): proposal_pending MUST NOT be suppressed by 10-turn snooze or elder ack
+    const proposedWhileSnoozed = light({
       cat: elderCat,
+      elderNag: snoozed.elderNag,
       handoff: summary({ id: 'ahand_prop', state: 'proposed', trigger: 'threshold' })
     });
-    expect(elderBannerState(proposed)).toMatchObject({
+    expect(elderCueState(proposedWhileSnoozed, { acknowledgedCatId: 'acat_elder' })).toMatchObject({
+      kind: 'proposal_pending',
+      dotTone: 'urgent',
+      dotPulse: true,
+      showBanner: true,
+      handoffId: 'ahand_prop'
+    });
+    expect(elderBannerState(proposedWhileSnoozed, { acknowledgedCatId: 'acat_elder' })).toMatchObject({
       visible: true,
       mode: 'proposed',
       handoffId: 'ahand_prop',
+      canSnooze: false
+    });
+
+    const proposedNotSnoozed = light({
+      cat: elderCat,
+      handoff: summary({ id: 'ahand_prop2', state: 'proposed', trigger: 'threshold' })
+    });
+    expect(elderBannerState(proposedNotSnoozed)).toMatchObject({
+      visible: true,
+      mode: 'proposed',
+      handoffId: 'ahand_prop2',
       canSnooze: true
     });
 
     const running = light({
       cat: elderCat,
       handoff: summary({ id: 'ahand_exec', state: 'transferring', trigger: 'threshold' }),
-      elderNag: { active: true, shouldPrompt: false, snoozed: true, remainingSnoozeTurns: 7, windowTurns: 10, ownerTurns: 15, executingHandoff: true, reasons: [] }
+      elderNag: snoozed.elderNag
     });
     expect(elderBannerState(running)).toMatchObject({
       visible: true,
@@ -157,6 +221,28 @@ describe('cat aging copy', () => {
       handoffId: 'ahand_exec',
       canSnooze: false
     });
+  });
+
+  it('deduplicates elder-crossing notifications against proposal, snooze, ack, and per-cat notified guard', () => {
+    const elderCat = { id: 'acat_elder_n1', familyId: 'afam_1', generation: 2, name: '团子', lifeStage: 'elder' as const, peakAgeScore: 0.85, rounds: 120, adoptedAt: '2026-11-01T08:00:00.000Z' };
+    const base = light({ cat: elderCat });
+
+    expect(shouldNotifyElderCrossing({ lifecycle: base })).toBe(true);
+    expect(shouldNotifyElderCrossing({ lifecycle: light() })).toBe(false);
+    expect(shouldNotifyElderCrossing({ lifecycle: base, hasProposedEventInBatch: true })).toBe(false);
+    expect(shouldNotifyElderCrossing({
+      lifecycle: light({ cat: elderCat, handoff: summary({ id: 'h1', state: 'proposed' }) })
+    })).toBe(false);
+    expect(shouldNotifyElderCrossing({
+      lifecycle: light({
+        cat: elderCat,
+        elderNag: { active: true, shouldPrompt: false, snoozed: true, remainingSnoozeTurns: 5, windowTurns: 10, ownerTurns: 10, executingHandoff: false, reasons: [] }
+      })
+    })).toBe(false);
+    expect(shouldNotifyElderCrossing({ lifecycle: base, acknowledgedCatId: 'acat_elder_n1' })).toBe(false);
+    expect(shouldNotifyElderCrossing({ lifecycle: base, notifiedCatId: 'acat_elder_n1' })).toBe(false);
+    // New generation catId is eligible again
+    expect(shouldNotifyElderCrossing({ lifecycle: base, notifiedCatId: 'acat_elder_prev' })).toBe(true);
   });
 
   it('gets more direct about handing off as the cat ages', () => {

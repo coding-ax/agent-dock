@@ -2,7 +2,9 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMemoizedFn } from 'ahooks';
 import { Archive, Bot, ChevronRight, Folder, MessageSquare, MessageSquarePlus, PawPrint, Pencil, Pin, Search, Settings, Share2, X } from 'lucide-react';
 import { isStewardSession } from '@agent-dock/agent-dock-shared';
-import type { Agent, LarkBotConfig, NodeDescriptor, Session } from '../api';
+import type { Agent, AssistantLifecycleLight, LarkBotConfig, NodeDescriptor, Session } from '../api';
+import { useCompanionStore } from '../companion/companion-store';
+import { elderCueState } from '../companion/lifecycle-model';
 import { useBi, useLocale } from '../i18n';
 import { AgentIcon } from '../AgentIcon';
 import { filterSessionsByNode, hasRemoteNodes, isRemoteNodeId, LOCAL_NODE_ID } from '../nodes/node-routing';
@@ -47,6 +49,7 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
   agents,
   mainSession,
   mainSessionId,
+  lifecycle,
   ancestorSessionIds,
   mainTaskSessionIds,
   larkBots,
@@ -73,6 +76,7 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
   agents: readonly Agent[];
   mainSession?: Session;
   mainSessionId?: string;
+  lifecycle?: AssistantLifecycleLight;
   ancestorSessionIds?: readonly string[];
   mainTaskSessionIds?: ReadonlySet<string>;
   larkBots?: readonly LarkBotConfig[];
@@ -413,17 +417,32 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
   }
 
   const mainBusy = Boolean(mainSession && busyStates.has(mainSession.state));
+  const acknowledgedElderCatId = useCompanionStore(store => store.acknowledgedElderCatId);
+  const elderCue = elderCueState(lifecycle, { acknowledgedCatId: acknowledgedElderCatId });
 
   const renderMainRow = (row: MobileSessionVirtualRow) => {
     switch (row.kind) {
-      case 'kitten-card':
+      case 'kitten-card': {
+        const handoverBtnLabel = elderCue.kind === 'running'
+          ? L('交接中', 'Running')
+          : elderCue.kind === 'proposal_pending'
+            ? L('待交接', 'Handover')
+            : L('交接', 'Handover');
         return (
           <div className="flex h-full items-end px-4 pb-1 pt-2.5">
-            <button
-              type="button"
+            <div
+              role="button"
+              tabIndex={0}
               data-testid="mobile-kitten-pinned-card"
+              data-elder-cue={elderCue.kind !== 'none' ? elderCue.kind : undefined}
               onClick={onOpenMain}
-              className="flex h-[68px] w-full items-center gap-3 rounded-2xl bg-zinc-100/90 px-3.5 py-2.5 text-left active:bg-zinc-200/70"
+              onKeyDown={event => {
+                if (event.key === 'Enter' || event.key === ' ') {
+                  event.preventDefault();
+                  onOpenMain();
+                }
+              }}
+              className="flex h-[68px] w-full cursor-pointer items-center gap-3 rounded-2xl bg-zinc-100/90 px-3.5 py-2.5 text-left active:bg-zinc-200/70"
             >
               <span className={`relative grid h-11 w-11 shrink-0 place-items-center rounded-full bg-canvas text-zinc-800 ${mainBusy ? 'ui-phone-breathe-ring' : ''}`}>
                 <MobileKittenIcon size={26}/>
@@ -451,10 +470,48 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
                   </span>
                 </span>
               </span>
-              <ChevronRight size={17} className="shrink-0 text-zinc-400"/>
-            </button>
+              {mainSessionId && elderCue.actionable ? (
+                <button
+                  type="button"
+                  data-testid="mobile-kitten-handover-btn"
+                  data-cue={elderCue.kind}
+                  aria-label={
+                    elderCue.kind === 'proposal_pending'
+                      ? L('待确认交接：打开交接仪式', 'Pending handover: open ceremony')
+                      : elderCue.kind === 'running'
+                        ? L('交接进行中：查看进度', 'Handover in progress: view progress')
+                        : L('已进入老年阶段：打开交接仪式', 'Elder stage: open handover ceremony')
+                  }
+                  onClick={event => {
+                    event.stopPropagation();
+                    if (elderCue.kind === 'elder_new') {
+                      useCompanionStore.getState().acknowledgeElderCue(elderCue.catId);
+                    }
+                    useCompanionStore.getState().openCeremony(elderCue.handoffId);
+                  }}
+                  onKeyDown={event => {
+                    if (event.key === 'Enter' || event.key === ' ') event.stopPropagation();
+                  }}
+                  className="ui-mobile-elder-btn"
+                >
+                  {elderCue.dotTone !== 'none' && (
+                    <span
+                      data-testid="mobile-elder-cue-dot"
+                      className="ui-elder-dot"
+                      data-tone={elderCue.dotTone}
+                      data-pulse={elderCue.dotPulse ? 'true' : undefined}
+                      aria-hidden="true"
+                    />
+                  )}
+                  <span>{handoverBtnLabel}</span>
+                </button>
+              ) : (
+                <ChevronRight size={17} className="shrink-0 text-zinc-400"/>
+              )}
+            </div>
           </div>
         );
+      }
       case 'pinned-header':
         return (
           <div className="flex h-full items-end gap-1 px-4 pb-1 text-[13px] font-medium text-amber-600">
