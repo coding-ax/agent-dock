@@ -1,5 +1,5 @@
 diff --git a/dist/queue-owner-runtime-516db15c.js b/dist/queue-owner-runtime-516db15c.js
-index ed1b23d..ddac52a 100644
+index ed1b23d..155cb5f 100644
 --- a/dist/queue-owner-runtime-516db15c.js
 +++ b/dist/queue-owner-runtime-516db15c.js
 @@ -707,7 +707,9 @@ function isQoderCommand(command) {
@@ -24,6 +24,31 @@ index ed1b23d..ddac52a 100644
  }
  function isCopilotAcpCommand(command, args) {
  	return basenameToken(command) === "copilot" && args.includes("--acp");
+@@ -4853,10 +4855,7 @@ const DEVIN_COMPATIBILITY_CLIENT_CAPABILITIES_META = Object.freeze({ "cognition.
+ const DEVIN_COMPATIBILITY_CLIENT_NAME = "windsurf";
+ const DEFAULT_DEVIN_COMPATIBILITY_CLIENT_VERSION = "1.110.1";
+ function resolveClientInfo(devinAcp) {
+-	if (!devinAcp) return {
+-		name: "acpx",
+-		version: getAcpxVersion()
+-	};
++	if (!devinAcp) return;
+ 	return {
+ 		name: DEVIN_COMPATIBILITY_CLIENT_NAME,
+ 		version: process.env.ACPX_DEVIN_WINDSURF_VERSION ?? DEFAULT_DEVIN_COMPATIBILITY_CLIENT_VERSION
+@@ -6548,10 +6547,11 @@ var AcpClient = class {
+ 		}
+ 	}
+ 	async initializeProtocolConnection(connection, launch, capabilities) {
++		const clientInfo = resolveClientInfo(launch.devinAcp);
+ 		const initializePromise = connection.agent.request(methods.agent.initialize, {
+ 			protocolVersion: PROTOCOL_VERSION,
+ 			clientCapabilities: capabilities,
+-			clientInfo: resolveClientInfo(launch.devinAcp)
++			...clientInfo ? { clientInfo } : {}
+ 		});
+ 		const initialized = launch.geminiAcp ? await withTimeout(initializePromise, resolveGeminiAcpStartupTimeoutMs()) : await initializePromise;
+ 		await this.authenticateIfRequired(connection, initialized.authMethods ?? []);
 diff --git a/dist/runtime.d.ts b/dist/runtime.d.ts
 index 85d16fa..c06599c 100644
 --- a/dist/runtime.d.ts

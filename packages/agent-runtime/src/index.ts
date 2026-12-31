@@ -8,7 +8,7 @@ import { readFile } from 'node:fs/promises';
 import { resolveProjectPath } from './project-path.js';
 import { ACP_ASYNC_UPDATE_ORIGIN, ACP_IDLE_ASYNC_EVENT_SOURCE, ACPX_SYNC_GUARD_MAX_RETRIES, agentConfigSchema, areEnvRecordsEqual, buildAcpxDeferredWaitCorrectionPrompt, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, detectDeferredAsyncTurn, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, findUnrecoveredStatusFailure, formatModelDisplayId, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, isAgentAuthErrorText, isDesktopIdeLauncherCommand, isExecutionEngineId, isSessionOrchestratorActive, isSessionOrchestratorMode, isValidAgentExtraModelId, makeId, MAX_ORCHESTRATION_MAX_DEPTH, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeAgentExtraModels, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, redactAsyncNoticeText, resolveAdvertisedModelValue, resolveClaudeSlotFromEnv, resolveEffectiveEngine, resolveEngineCapabilities, resolveUsageModelFromTurn, RuntimeError, stripLeadingIdleDiagnosticLines, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
 export type { AgentConfig };
-import { AcpModelSwitchError, AcpxAdapter, cancelRemoteSshSession, computeAgentRuntimeFingerprint, describeAcpError, SshRemoteHostLostError, SshSessionDetachedError, terminateRemoteSshSession, type AcpIdleAsyncToolSummary, type AcpIdleAsyncUpdateData, type AcpSetModelResult, type AcpSteerResult, type NormalizedDriverEvent, type SshDetachedTransportOptions } from '@agent-dock/agent-dock-acp-client';
+import { AcpModelSwitchError, AcpxAdapter, cancelRemoteSshSession, computeAgentRuntimeFingerprint, describeAcpError, extractAcpErrorDetails, redactAcpErrorText, sanitizeAcpErrorDetails, SshRemoteHostLostError, SshSessionDetachedError, terminateRemoteSshSession, type AcpIdleAsyncToolSummary, type AcpIdleAsyncUpdateData, type AcpSetModelResult, type AcpSteerResult, type NormalizedDriverEvent, type SshDetachedTransportOptions } from '@agent-dock/agent-dock-acp-client';
 import { HerdrSocketClient, resolveHerdrSocketPath } from '@agent-dock/agent-dock-herder-client';
 import { JsonlTransport, PipeTransport, probeAgent, PtyTransport, type ProbeMatrix } from '@agent-dock/agent-dock-transports';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -543,7 +543,7 @@ export class AgentDockRuntime {
     const range = await this.repos.events.turnRange(sessionId, taskId);
     return range ? this.repos.events.listRange(sessionId, { after: range.startSequence, before: range.endSequence }) : [];
   }
-  private async resolveTaskOutcome(session: Session, task: TaskRecord, afterSequence = this.turnAnchors.get(task.id)): Promise<{ status: 'completed' | 'failed' | 'interrupted'; stopReason?: string; message?: string; finalText?: string; authError?: boolean; turnEvents?: AgentEvent[] }> {
+  private async resolveTaskOutcome(session: Session, task: TaskRecord, afterSequence = this.turnAnchors.get(task.id)): Promise<{ status: 'completed' | 'failed' | 'interrupted'; stopReason?: string; message?: string; details?: unknown; finalText?: string; authError?: boolean; turnEvents?: AgentEvent[] }> {
     const stopReason = this.driverStopReasons.get(session.id);
     if (this.interruptedTurns.has(session.id) || stopReason === 'cancelled') return { status: 'interrupted', stopReason };
     if (AgentDockRuntime.isTruncatedStopReason(stopReason)) {
@@ -561,6 +561,7 @@ export class AgentDockRuntime {
         status: 'failed',
         stopReason,
         message: formatTurnStatusFailureMessage(statusFailure),
+        ...(statusFailure.detail ? { details: sanitizeAcpErrorDetails(statusFailure.detail) } : {}),
         finalText: ''
       };
     }
@@ -583,6 +584,18 @@ export class AgentDockRuntime {
     }
     return { status: 'completed', stopReason, finalText, turnEvents };
   }
+  private formatPersistedError(
+    error: unknown,
+    options: { engine?: ExecutionEngineId; prefix?: string } = {}
+  ): { message: string; details: unknown } {
+    const rawDetail = options.engine === 'herder'
+      ? redactAcpErrorText(error instanceof Error ? error.message : String(error))
+      : describeAcpError(error);
+    const message = options.prefix ? `${options.prefix}${rawDetail}` : rawDetail;
+    const details = extractAcpErrorDetails(error);
+    return { message, details };
+  }
+
   private onDriverEvent(session: Session) {
     return (event: RuntimeDriverEvent) => this.enqueueDriverEvent(session, event);
   }
@@ -2274,13 +2287,27 @@ export class AgentDockRuntime {
       await this.repos.sessions.save(latest);
       data = { ...data, fastMode: false };
     } else if (event.type === 'error') {
-      await this.repos.artifacts.saveError(session.id, data.message, data.detail);
+      const errorSource = data?.detail ?? data;
+      const extractedDetails = data?.details !== undefined
+        ? sanitizeAcpErrorDetails(data.details)
+        : (extractAcpErrorDetails(errorSource) ?? (data?.detail !== undefined ? sanitizeAcpErrorDetails(data.detail) : undefined));
+      const rawMessage = typeof data?.message === 'string' && data.message.trim() ? data.message.trim() : undefined;
+      const errorMessage = rawMessage && !/^internal(?:\s+server)?\s+error$/i.test(rawMessage)
+        ? redactAcpErrorText(rawMessage)
+        : describeAcpError(errorSource);
+      data = {
+        ...data,
+        message: errorMessage,
+        ...(data?.detail !== undefined ? { detail: sanitizeAcpErrorDetails(data.detail) } : {}),
+        ...(extractedDetails !== undefined ? { details: extractedDetails } : {})
+      };
+      await this.repos.artifacts.saveError(session.id, errorMessage, extractedDetails);
       // Error events emitted during a turn describe that task. runTask owns the
       // terminal task outcome and returns a reusable shared Session to idle.
       // Outside an active turn the same event is a driver-level hard failure.
       if (!this.activeTurns.has(session.id)) {
-        await this.saveState(session, 'failed', data.message);
-        await this.emitTurnEvent(session, { kind: 'failed', error: typeof data.message === 'string' ? data.message : 'Agent 运行异常' });
+        await this.saveState(session, 'failed', errorMessage);
+        await this.emitTurnEvent(session, { kind: 'failed', error: errorMessage || 'Agent 运行异常' });
       }
     }
     await this.emit(session.id, event.type, data, event.raw);
@@ -2579,16 +2606,16 @@ export class AgentDockRuntime {
             }
             // 若当前已有活跃/排队任务，由 runTask 统一落 error 事件与状态，避免重复写两条错误。
             if (!entry.aborted && !this.shuttingDown && !this.activeTurns.has(session.id) && !this.hasQueuedTasks(session.id)) {
-              const detail = session.engine === 'herder'
-                ? (error instanceof Error ? error.message : String(error))
-                : describeAcpError(error);
-              const message = `连接 Agent 失败：${detail}`;
-              await this.repos.artifacts.saveError(session.id, message).catch(() => undefined);
+              const { message, details } = this.formatPersistedError(error, {
+                engine: session.engine,
+                prefix: '连接 Agent 失败：'
+              });
+              await this.repos.artifacts.saveError(session.id, message, details).catch(() => undefined);
               const latest = (await this.repos.sessions.get(session.id)) ?? session;
               if (!latest.archivedAt && latest.state !== 'stopped' && latest.state !== 'interrupted') {
                 await this.saveState(latest, 'failed', message).catch(() => undefined);
               }
-              await this.emit(session.id, 'error', { message }).catch(() => undefined);
+              await this.emit(session.id, 'error', { message, ...(details !== undefined ? { details } : {}) }).catch(() => undefined);
             }
             throw error;
           }
@@ -2644,13 +2671,13 @@ export class AgentDockRuntime {
           }
           throw error;
         }
-        const message = error instanceof Error ? error.message : String(error);
+        const { message, details } = this.formatPersistedError(error, { engine: session.engine });
         this.hardInterrupts.add(session.id);
         try { await driver.stop({ discardSession: true }); } catch { /* Preserve the startup error. */ }
-        await this.repos.artifacts.saveError(session.id, message);
+        await this.repos.artifacts.saveError(session.id, message, details);
         session.archivedAt = now();
         await this.saveState(session, 'failed', message);
-        await this.emit(session.id, 'error', { message });
+        await this.emit(session.id, 'error', { message, ...(details !== undefined ? { details } : {}) });
         this.releaseSessionMemory(session.id);
         // 保留原始错误为 cause：ACP/JSON-RPC 的真因常在 error.data.details（如 Codex 的
         // "thread ... already has an active writer"），只有顶层 message 会退化成 "Internal error"。
@@ -2872,8 +2899,8 @@ export class AgentDockRuntime {
             this.recentFailedAvatarTaskByDriver.set(driver, { taskId: task.id, taskOrigin: task.origin ?? undefined, endedAt: Date.now() });
           }
           await this.saveTask(task, 'failed');
-          await this.repos.artifacts.saveError(id, failureMessage);
-          await this.emit(id, 'error', { message: failureMessage });
+          await this.repos.artifacts.saveError(id, failureMessage, outcome.details);
+          await this.emit(id, 'error', { message: failureMessage, ...(outcome.details !== undefined ? { details: outcome.details } : {}) });
           await this.recoverSessionAfterTask(latestSession, failureMessage);
           await this.emitTurnEvent(latestSession, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs, error: failureMessage, summary: outcome.finalText });
         } else {
@@ -2918,22 +2945,22 @@ export class AgentDockRuntime {
           }
           await this.emitTurnEvent(latestSession, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), interruptIntent: intent, durationMs }).catch(() => undefined);
         } else if (error instanceof SshRemoteHostLostError) {
-          const message = error.message;
+          const { message, details } = this.formatPersistedError(error, { engine: session.engine });
           await this.saveTask(task, 'interrupted').catch(() => undefined);
-          await this.repos.artifacts.saveError(id, message).catch(() => undefined);
-          await this.emit(id, 'error', { message }).catch(() => undefined);
+          await this.repos.artifacts.saveError(id, message, details).catch(() => undefined);
+          await this.emit(id, 'error', { message, ...(details !== undefined ? { details } : {}) }).catch(() => undefined);
           if (latestSession.state !== 'stopped') {
             await this.saveState(latestSession, 'interrupted', message, 'daemon_restart').catch(() => undefined);
           }
           await this.emitTurnEvent(latestSession, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), interruptIntent: 'daemon_restart', durationMs, error: message }).catch(() => undefined);
         } else {
-          const message = error instanceof Error ? error.message : String(error);
+          const { message, details } = this.formatPersistedError(error, { engine: session.engine });
           if (task.avatarDelivery && driver) {
             this.recentFailedAvatarTaskByDriver.set(driver, { taskId: task.id, taskOrigin: task.origin ?? undefined, endedAt: Date.now() });
           }
           await this.saveTask(task, 'failed').catch(() => undefined);
-          await this.repos.artifacts.saveError(id, message).catch(() => undefined);
-          await this.emit(id, 'error', { message }).catch(() => undefined);
+          await this.repos.artifacts.saveError(id, message, details).catch(() => undefined);
+          await this.emit(id, 'error', { message, ...(details !== undefined ? { details } : {}) }).catch(() => undefined);
           await this.recoverSessionAfterTask(latestSession, message).catch(() => undefined);
           await this.emitTurnEvent(latestSession, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs, error: message }).catch(() => undefined);
         }
@@ -3009,12 +3036,12 @@ export class AgentDockRuntime {
         }
         await this.saveTask(task, 'failed').catch(() => undefined);
         // 队列里的任务走 drainQueue，异常会被吞掉；不记一条 error，用户只能看到一个没有原因的失败。
-        const detail = session.engine === 'herder'
-          ? (error instanceof Error ? error.message : String(error))
-          : describeAcpError(error);
-        const message = `连接 Agent 失败：${detail}`;
-        await this.repos.artifacts.saveError(id, message).catch(() => undefined);
-        await this.emit(id, 'error', { message, taskId: task.id }).catch(() => undefined);
+        const { message, details } = this.formatPersistedError(error, {
+          engine: session.engine,
+          prefix: '连接 Agent 失败：'
+        });
+        await this.repos.artifacts.saveError(id, message, details).catch(() => undefined);
+        await this.emit(id, 'error', { message, taskId: task.id, ...(details !== undefined ? { details } : {}) }).catch(() => undefined);
         // 同步广播带 error 的 status（已有会话不强改 session.state，以免干扰 drainQueue 的 failRemainingQueue 行为；
         // 但 deferStart 首次启动失败时必须退出 starting，回到 idle 并清理后续排队任务，既不卡死在「启动中」也允许用户直接重试/换模型）。
         const wasStarting = session.state === 'starting';
@@ -3280,8 +3307,8 @@ export class AgentDockRuntime {
             this.recentFailedAvatarTaskByDriver.set(driver, { taskId: task.id, taskOrigin: task.origin ?? undefined, endedAt: Date.now() });
           }
           await this.saveTask(task, 'failed');
-          await this.repos.artifacts.saveError(id, failureMessage);
-          await this.emit(id, 'error', { message: failureMessage });
+          await this.repos.artifacts.saveError(id, failureMessage, outcome.details);
+          await this.emit(id, 'error', { message: failureMessage, ...(outcome.details !== undefined ? { details: outcome.details } : {}) });
           await this.recoverSessionAfterTask(session, failureMessage);
           await this.emitTurnEvent(session, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs, error: failureMessage, summary: outcome.finalText });
         } else {
@@ -3332,13 +3359,13 @@ export class AgentDockRuntime {
           }
           await this.emitTurnEvent(session, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), interruptIntent: intent, durationMs }).catch(() => undefined);
         } else {
-          const message = error instanceof Error ? error.message : String(error);
+          const { message, details } = this.formatPersistedError(error, { engine: session.engine });
           if (task.avatarDelivery) {
             this.recentFailedAvatarTaskByDriver.set(driver, { taskId: task.id, taskOrigin: task.origin ?? undefined, endedAt: Date.now() });
           }
           await this.saveTask(task, 'failed').catch(() => undefined);
-          await this.repos.artifacts.saveError(id, message).catch(() => undefined);
-          await this.emit(id, 'error', { message }).catch(() => undefined);
+          await this.repos.artifacts.saveError(id, message, details).catch(() => undefined);
+          await this.emit(id, 'error', { message, ...(details !== undefined ? { details } : {}) }).catch(() => undefined);
           await this.recoverSessionAfterTask(session, message).catch(() => undefined);
           await this.emitTurnEvent(session, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs, error: message }).catch(() => undefined);
           throw error;

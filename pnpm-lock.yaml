@@ -9,7 +9,7 @@ patchedDependencies:
     hash: ac92076a5ad52aac48ccfcfd27ef7ec098325daa83397a4edb3cb47654b0944d
     path: patches/@larksuiteoapi__node-sdk@1.71.1.patch
   acpx@0.27.4:
-    hash: c0cfce12b03b848885373348ffc390cdc52f919fcb956dcdece3e66ad435f1f6
+    hash: 258dfa1471e8ebc9704942f8d7d22e595d1ccf707135c66bf0753fcab2abbb29
     path: patches/acpx@0.27.4.patch
 
 importers:
@@ -85,7 +85,7 @@ importers:
         version: 1.3.1(@modelcontextprotocol/sdk@1.30.0(zod@4.6.7))(zod@4.6.7)
       acpx:
         specifier: 0.27.4
-        version: 0.27.4(patch_hash=c0cfce12b03b848885373348ffc390cdc52f919fcb956dcdece3e66ad435f1f6)
+        version: 0.27.4(patch_hash=258dfa1471e8ebc9704942f8d7d22e595d1ccf707135c66bf0753fcab2abbb29)
       better-sqlite3:
         specifier: 13.0.3
         version: 13.0.3
@@ -324,7 +324,7 @@ importers:
         version: 2.16.1(zod@4.6.7)
       acpx:
         specifier: 0.27.4
-        version: 0.27.4(patch_hash=c0cfce12b03b848885373348ffc390cdc52f919fcb956dcdece3e66ad435f1f6)
+        version: 0.27.4(patch_hash=258dfa1471e8ebc9704942f8d7d22e595d1ccf707135c66bf0753fcab2abbb29)
     devDependencies:
       typescript:
         specifier: 5.9.3
@@ -7671,7 +7671,7 @@ snapshots:
       mime-types: 3.0.2
       negotiator: 1.1.0
 
-  acpx@0.27.4(patch_hash=c0cfce12b03b848885373348ffc390cdc52f919fcb956dcdece3e66ad435f1f6):
+  acpx@0.27.4(patch_hash=258dfa1471e8ebc9704942f8d7d22e595d1ccf707135c66bf0753fcab2abbb29):
     dependencies:
       '@agentclientprotocol/sdk': 2.16.1(zod@4.6.7)
       '@openclaw/fs-safe': 0.29.1

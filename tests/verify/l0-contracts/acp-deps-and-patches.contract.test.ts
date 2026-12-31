@@ -199,6 +199,9 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       await claudeRt.shutdown();
     }
     const claudeOps = (await readFile(claudeLog, 'utf8')).trim().split('\n').map(l => JSON.parse(l));
+    const claudeInit = claudeOps.find((op: { method: string }) => op.method === 'initialize');
+    expect(claudeInit, 'expected initialize request in claude-acp probe').toBeDefined();
+    expect(Object.hasOwn(claudeInit?.params ?? {}, 'clientInfo')).toBe(false);
     const claudeNew = claudeOps.find((op: { method: string }) => op.method === 'session/new');
     expect(claudeNew?.params?._meta?.claudeCode?.options?.settingSources).toEqual(
       expect.arrayContaining(['project', 'local'])

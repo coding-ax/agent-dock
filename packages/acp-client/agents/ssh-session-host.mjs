@@ -205,13 +205,33 @@ function extractErrorMessage(err) {
   if (typeof err === 'string') return err;
   if (typeof err === 'object') {
     const data = err.data;
-    if (data && typeof data === 'object') {
+    if (data && typeof data === 'object' && !Array.isArray(data)) {
       if (typeof data.details === 'string' && data.details.trim()) return data.details.trim();
+      if (data.details !== undefined && data.details !== null) {
+        try {
+          const serialized = JSON.stringify(data.details);
+          if (serialized && serialized !== '{}' && serialized !== '[]') return serialized;
+        } catch { /* ignore */ }
+      }
       if (typeof data.message === 'string' && data.message.trim()) return data.message.trim();
+    } else if (typeof data === 'string' && data.trim()) {
+      return data.trim();
     }
     if (typeof err.message === 'string' && err.message.trim()) return err.message.trim();
   }
   return String(err);
+}
+
+function resolveSshAcpClientInfo(command, args) {
+  const token = String(command ?? '').replace(/\\/g, '/').split('/').pop()?.replace(/\.(cmd|exe|ps1|bat)$/i, '').toLowerCase();
+  const list = Array.isArray(args) ? args : [];
+  if (token === 'devin' && (list.includes('acp') || list.includes('--acp') || list.includes('--experimental-acp'))) {
+    return {
+      name: 'windsurf',
+      version: process.env.ACPX_DEVIN_WINDSURF_VERSION ?? '1.110.1'
+    };
+  }
+  return undefined;
 }
 
 function isMissingOrIncompatibleSessionError(err) {
@@ -863,11 +883,12 @@ async function runDaemon(sessionDir) {
       scheduleIdleTimerIfNeeded();
     });
 
+    const clientInfo = resolveSshAcpClientInfo(command, args);
     const initRes = await Promise.race([
       sendAcpRequest('initialize', {
         protocolVersion: PROTOCOL_VERSION,
         clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-        clientInfo: { name: 'agent-dock-ssh-host', version: '1.0.0' }
+        ...(clientInfo ? { clientInfo } : {})
       }, ACP_INIT_TIMEOUT_MS),
       spawnFailed
     ]);
@@ -1074,7 +1095,12 @@ async function runDaemon(sessionDir) {
         const finishEntry = appendEvent('turn_finished', {
           turnId,
           status,
-          ...(status === 'cancelled' ? { stopReason: 'cancelled' } : { error: errorMessage })
+          ...(status === 'cancelled'
+            ? { stopReason: 'cancelled' }
+            : {
+              error: errorMessage,
+              ...(err && typeof err === 'object' && err.data !== undefined ? { errorData: err.data } : {})
+            })
         }, turnId);
         state.turns[turnId] = {
           ...(state.turns[turnId] ?? { turnId, startedAt }),
@@ -1178,7 +1204,14 @@ async function runDaemon(sessionDir) {
       if (reqId !== undefined) writeToClient(socket, { type: 'ack', reqId, ok: true, data });
     };
     const replyErr = (error, code) => {
-      if (reqId !== undefined) writeToClient(socket, { type: 'ack', reqId, ok: false, error: extractErrorMessage(error), ...(code ? { code } : {}) });
+      if (reqId !== undefined) writeToClient(socket, {
+        type: 'ack',
+        reqId,
+        ok: false,
+        error: extractErrorMessage(error),
+        ...(error && typeof error === 'object' && error.data !== undefined ? { errorData: error.data } : {}),
+        ...(code ? { code } : {})
+      });
     };
 
     try {
