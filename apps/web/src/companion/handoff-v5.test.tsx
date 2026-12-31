@@ -13,10 +13,12 @@ import type { TimelineActivityGroup, TimelineEvent } from '../timeline';
 import {
   buildActorIdentity,
   compactOneLineSummary,
+  dedupeDispatchCallsByTask,
   extractDispatchCallsFromEvents,
   extractDispatchCallsFromGroups,
   formatDurationClock,
   markHandoffAnimationPlayed,
+  matchDispatchTask,
   parseDispatchToolEvent,
   resetPlayedHandoffAnimationsForTest,
   resolveDispatchCardState,
@@ -346,6 +348,277 @@ describe('v5 handoff-model pure logic & replay guardrails', () => {
     expect(codexActor.modelLabel).toBe('gpt-5.4');
     expect(gatewayActor.modelLabel).toBe('deepseek-v4.1-flash');
     expect(gatewayActor.model).toBe('workbuddy/deepseek-v4.1-flash');
+  });
+
+  it('detects non-zero shell exit codes even when tool status is completed and prevents failed retries from stealing the real task', () => {
+    const title = '排查刚才掉落的 Google 登录流程并核验授权码';
+    const failedEvent = makeEvent({
+      id: 'ev_fail_res',
+      type: 'tool_result',
+      timestamp: '2026-12-31T12:05:35.421Z',
+      data: {
+        id: 'call_fail_1',
+        status: 'completed',
+        input: {
+          CommandLine: `'/opt/node/bin/node' '/opt/@agent-dock/cli/dist/cli.js' task start --profile simple --title "${title}" --notes "x"`
+        },
+        output: 'Command exited with code 1.\n\nCommand output:\n至少用 --done-when 写一条验收标准'
+      }
+    });
+    const successEvent = makeEvent({
+      id: 'ev_ok_res',
+      type: 'tool_result',
+      timestamp: '2026-12-31T12:05:46.509Z',
+      data: {
+        id: 'call_ok_2',
+        status: 'completed',
+        input: {
+          CommandLine: `'/opt/node/bin/node' '/opt/@agent-dock/cli/dist/cli.js' task start --profile simple --title "${title}" --done-when "给出结论" --notes "x"`
+        },
+        output: `Command exited with code 0.\n\nCommand output:\natask_login_1  ${title}\n状态：running  返工：0 轮  会话：ses_login_1  调度：ses_main\nAgent：antigravity  模型：gemini-helium`
+      }
+    });
+    // Exit code 0 with "Command exited with code 1." quoted inside body text MUST NOT false-positive as failed.
+    const exitZeroWithQuotedError = makeEvent({
+      id: 'ev_ok_quoted',
+      type: 'tool_result',
+      timestamp: '2026-12-31T12:05:50.000Z',
+      data: {
+        id: 'call_ok_quoted',
+        status: 'completed',
+        input: {
+          CommandLine: `agent-dock task start --title "分析报错" --done-when "完成"`
+        },
+        output: 'Command exited with code 0.\n\nCommand output:\natask_quoted  分析报错\n说明：Command exited with code 1.'
+      }
+    });
+    const streamingEvent = makeEvent({
+      id: 'ev_streaming',
+      type: 'tool_call',
+      data: {
+        id: 'call_streaming',
+        status: 'running',
+        input: { CommandLine: 'agent-dock task start --title "进行中"' }
+      }
+    });
+
+    const parsedFail = parseDispatchToolEvent(failedEvent)!;
+    const parsedOk = parseDispatchToolEvent(successEvent)!;
+    const parsedQuoted = parseDispatchToolEvent(exitZeroWithQuotedError)!;
+    const parsedStreaming = parseDispatchToolEvent(streamingEvent)!;
+
+    expect(parsedFail.failed).toBe(true);
+    expect(parsedFail.taskId).toBeUndefined();
+    expect(parsedOk.failed).toBe(false);
+    expect(parsedOk.taskId).toBe('atask_login_1');
+    expect(parsedQuoted.failed).toBe(false);
+    expect(parsedStreaming.failed).toBe(false);
+
+    // Structured non-zero exitCode / isError on object output also marks failed.
+    const structuredFail = parseDispatchToolEvent(makeEvent({
+      id: 'ev_struct_fail',
+      type: 'tool_result',
+      data: {
+        id: 'call_struct_fail',
+        status: 'completed',
+        input: { CommandLine: 'agent-dock task start --title "结构化失败"' },
+        output: { stdout: 'error', exitCode: 2 }
+      }
+    }))!;
+    expect(structuredFail.failed).toBe(true);
+
+    // Same-command failed call + succeeded call with DIFFERENT toolCallIds MUST NOT merge and poison the succeeded call.
+    const sameCmdFail = makeEvent({
+      id: 'ev_same_cmd_fail',
+      type: 'tool_result',
+      timestamp: '2026-12-31T12:06:00.000Z',
+      data: {
+        id: 'call_retry_1',
+        status: 'completed',
+        input: { CommandLine: 'agent-dock task start --title "瞬时失败" --done-when "完成"' },
+        output: 'Command exited with code 1.\n\nCommand output:\nnetwork timeout'
+      }
+    });
+    const sameCmdOk = makeEvent({
+      id: 'ev_same_cmd_ok',
+      type: 'tool_result',
+      timestamp: '2026-12-31T12:06:05.000Z',
+      data: {
+        id: 'call_retry_2',
+        status: 'completed',
+        input: { CommandLine: 'agent-dock task start --title "瞬时失败" --done-when "完成"' },
+        output: 'Command exited with code 0.\n\nCommand output:\natask_retry_ok  瞬时失败\n会话：ses_retry_ok'
+      }
+    });
+    const retryExtracted = extractDispatchCallsFromEvents([sameCmdFail, sameCmdOk]);
+    expect(retryExtracted).toHaveLength(2);
+    expect(retryExtracted[0]!.failed).toBe(true);
+    expect(retryExtracted[1]!.failed).toBe(false);
+    expect(retryExtracted[1]!.taskId).toBe('atask_retry_ok');
+
+    // matchDispatchTask MUST NOT bind the failed call (or a terminal start with output lacking taskId) to the retry's real task.
+    const realTask = makeTask({
+      id: 'atask_login_1',
+      title,
+      sessionId: 'ses_login_1',
+      ownerSessionId: 'ses_main',
+      agentId: 'antigravity',
+      model: 'gemini-helium',
+      state: 'running'
+    });
+    expect(matchDispatchTask(parsedFail, [realTask], 'ses_main')).toBeUndefined();
+    expect(matchDispatchTask(parsedOk, [realTask], 'ses_main')?.id).toBe('atask_login_1');
+
+    const terminalNoIdWithOutput = parseDispatchToolEvent(makeEvent({
+      id: 'ev_term_no_id',
+      type: 'tool_result',
+      timestamp: '2026-12-31T12:05:36.000Z',
+      data: {
+        id: 'call_term_no_id',
+        status: 'completed',
+        input: { CommandLine: `agent-dock task start --title "${title}"` },
+        output: '至少用 --done-when 写一条验收标准'
+      }
+    }))!;
+    expect(matchDispatchTask(terminalNoIdWithOutput, [realTask], 'ses_main')).toBeUndefined();
+
+    // Secondary dedupe by resolved task.id collapses duplicate non-failed calls referencing the same task,
+    // while keeping distinct tasks separate.
+    const inFlightSameTitle = parseDispatchToolEvent(makeEvent({
+      id: 'ev_inflight',
+      type: 'tool_call',
+      timestamp: '2026-12-31T12:05:45.000Z',
+      data: {
+        id: 'call_inflight',
+        status: 'running',
+        input: { CommandLine: `agent-dock task start --title "${title}"` }
+      }
+    }))!;
+    const otherTaskCall = parseDispatchToolEvent(makeEvent({
+      id: 'ev_other',
+      type: 'tool_result',
+      timestamp: '2026-12-31T12:05:48.000Z',
+      data: {
+        id: 'call_other',
+        status: 'completed',
+        input: { CommandLine: 'agent-dock task start --title "另一件事" --done-when "ok"' },
+        output: 'atask_other_2  另一件事\n会话：ses_other_2'
+      }
+    }))!;
+    const otherTask = makeTask({ id: 'atask_other_2', title: '另一件事', sessionId: 'ses_other_2', ownerSessionId: 'ses_main' });
+    const deduped = dedupeDispatchCallsByTask([inFlightSameTitle, parsedOk, otherTaskCall], [realTask, otherTask], 'ses_main');
+    expect(deduped.map(call => call.toolCallId)).toEqual(['call_ok_2', 'call_other']);
+
+    // End-to-end ActivityPanel regression render with QueryClient:
+    // exactly 1 running card bound to atask_login_1; the failed attempt renders as failed (NOT running).
+    const qc = new QueryClient();
+    qc.setQueryData<AssistantState>(['assistant-state'], {
+      mainSessionId: 'ses_main',
+      mainSession: makeSession({ id: 'ses_main', agentId: 'antigravity', model: 'gemini-helium' }),
+      companion: { name: '小A同学', adoptedAt: '2026-12-01T00:00:00.000Z' },
+      tasks: [realTask],
+      watches: [],
+      drafts: []
+    });
+    qc.setQueryData<Session[]>(['sessions'], [
+      makeSession({ id: 'ses_main', agentId: 'antigravity', model: 'gemini-helium' }),
+      makeSession({ id: 'ses_login_1', agentId: 'antigravity', model: 'gemini-helium', state: 'thinking' })
+    ]);
+
+    const groups: TimelineActivityGroup[] = [
+      {
+        id: 'g_retry',
+        label: '派出便签',
+        labelTitle: '派出便签',
+        startedAt: '2026-12-31T12:05:33.000Z',
+        completedAt: '2026-12-31T12:05:46.509Z',
+        events: [failedEvent, successEvent]
+      }
+    ];
+    const renderHtml = (ongoing: boolean) => renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(
+          I18nProvider,
+          { locale: 'zh-CN' },
+          createElement(
+            TooltipProvider,
+            null,
+            createElement(ActivityPanel, {
+              groups,
+              ongoing,
+              replay: true,
+              sessionId: 'ses_main',
+              sessionAgentId: 'antigravity',
+              sessionModel: 'gemini-helium',
+              modelLabel: 'Google Antigravity',
+              startedAt: '2026-12-31T12:05:33.000Z',
+              completedAt: ongoing ? undefined : '2026-12-31T12:05:46.509Z'
+            })
+          )
+        )
+      )
+    );
+
+    for (const ongoing of [true, false]) {
+      const html = renderHtml(ongoing);
+      expect(html.match(/<article[^>]*data-handoff-card=""[^>]*data-state="running"/g) ?? []).toHaveLength(1);
+      expect(html.match(/<article[^>]*data-handoff-card=""[^>]*data-state="failed"/g) ?? []).toHaveLength(1);
+      expect(html.match(/执行中/g) ?? []).toHaveLength(1);
+    }
+
+    // Secondary dedupe inside ActivityPanel: an in-flight call + completed call for the same real task
+    // MUST collapse to exactly 1 rendered running card.
+    const dupGroups: TimelineActivityGroup[] = [
+      {
+        id: 'g_dup_live',
+        label: '派出便签',
+        labelTitle: '派出便签',
+        startedAt: '2026-12-31T12:05:40.000Z',
+        completedAt: '2026-12-31T12:05:46.509Z',
+        events: [
+          makeEvent({
+            id: 'ev_inflight_dup',
+            type: 'tool_call',
+            timestamp: '2026-12-31T12:05:45.000Z',
+            data: {
+              id: 'call_inflight_dup',
+              status: 'running',
+              input: { CommandLine: `agent-dock task start --title "${title}"` }
+            }
+          }),
+          successEvent
+        ]
+      }
+    ];
+    const dupHtml = renderToStaticMarkup(
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(
+          I18nProvider,
+          { locale: 'zh-CN' },
+          createElement(
+            TooltipProvider,
+            null,
+            createElement(ActivityPanel, {
+              groups: dupGroups,
+              ongoing: false,
+              replay: true,
+              sessionId: 'ses_main',
+              sessionAgentId: 'antigravity',
+              sessionModel: 'gemini-helium',
+              modelLabel: 'Google Antigravity',
+              startedAt: '2026-12-31T12:05:40.000Z',
+              completedAt: '2026-12-31T12:05:46.509Z'
+            })
+          )
+        )
+      )
+    );
+    expect(dupHtml.match(/<article[^>]*data-handoff-card=""/g) ?? []).toHaveLength(1);
+    expect(dupHtml.match(/<article[^>]*data-handoff-card=""[^>]*data-state="running"/g) ?? []).toHaveLength(1);
   });
 });
 

@@ -70,6 +70,7 @@ export interface ParsedDispatchCall {
 }
 
 const FAILED_TOOL_STATUSES = new Set(['failed', 'error', 'cancelled', 'canceled', 'rejected', 'aborted']);
+const NON_ZERO_EXIT_CODE_RE = /^(?:Command exited with code|Exited with (?:status|code)|Process exited with code)\s+(-?[1-9]\d*)(?:\s|\.|,|:|$)/i;
 const LIVE_CARD_STATES = new Set<HandoffCardState>(['dispatching', 'running', 'rework', 'needs', 'review']);
 const RUNNING_SESSION_STATES = new Set(['starting', 'thinking', 'running_tool', 'interrupting']);
 
@@ -404,6 +405,21 @@ function extractToolOutputText(output: unknown): string | undefined {
   return undefined;
 }
 
+function hasNonZeroExitCode(data: Record<string, unknown>, outputText: string | undefined): boolean {
+  const inspectRecord = (rec: Record<string, unknown>): boolean => {
+    const rawCode = rec.exitCode ?? rec.exit_code;
+    if (typeof rawCode === 'number' && Number.isFinite(rawCode) && rawCode !== 0) return true;
+    if (rec.isError === true || rec.is_error === true) return true;
+    return false;
+  };
+  if (inspectRecord(data)) return true;
+  if (data.output && typeof data.output === 'object' && inspectRecord(data.output as Record<string, unknown>)) {
+    return true;
+  }
+  if (!outputText) return false;
+  return NON_ZERO_EXIT_CODE_RE.test(outputText.trimStart());
+}
+
 function parseTaskFromOutput(outputText: string | undefined): {
   taskId?: string;
   title?: string;
@@ -505,7 +521,7 @@ export function parseDispatchToolEvent(event: TimelineEvent): ParsedDispatchCall
 
   const statusRaw = typeof event.data.status === 'string' ? event.data.status.trim().toLowerCase() : '';
   const terminal = isTerminalToolStatus(event.data.status) || event.type === 'tool_result';
-  const failed = FAILED_TOOL_STATUSES.has(statusRaw);
+  const failed = FAILED_TOOL_STATUSES.has(statusRaw) || hasNonZeroExitCode(event.data as Record<string, unknown>, outputText);
   const rawCallId = (typeof event.data.id === 'string' && event.data.id.trim())
     || (typeof event.data.toolCallId === 'string' && event.data.toolCallId.trim())
     || (typeof event.data.callId === 'string' && event.data.callId.trim())
@@ -549,6 +565,13 @@ export function extractDispatchCallsFromEvents(events: readonly TimelineEvent[])
   for (const event of events) {
     const parsed = parseDispatchToolEvent(event);
     if (!parsed) continue;
+    const canMatchByCommand = (candidate: ParsedDispatchCall): boolean => {
+      if (parsed.toolCallId && candidate.toolCallId && parsed.toolCallId !== candidate.toolCallId) return false;
+      if (parsed.taskId && candidate.taskId && parsed.taskId !== candidate.taskId) return false;
+      if (parsed.failed !== candidate.failed && (parsed.terminal && candidate.terminal)) return false;
+      return true;
+    };
+
     const candidateKeys = [
       parsed.toolCallId ? `call:${parsed.toolCallId}` : null,
       parsed.taskId ? `task:${parsed.action}:${parsed.taskId}` : null,
@@ -559,10 +582,10 @@ export function extractDispatchCallsFromEvents(events: readonly TimelineEvent[])
     let existingIdx: number | undefined;
     for (const key of candidateKeys) {
       const found = indexByKey.get(key);
-      if (found !== undefined) {
-        existingIdx = found;
-        break;
-      }
+      if (found === undefined) continue;
+      if (key.startsWith('cmd:') && !canMatchByCommand(calls[found]!)) continue;
+      existingIdx = found;
+      break;
     }
 
     if (existingIdx !== undefined) {
@@ -905,6 +928,10 @@ export function matchDispatchTask(
     const bySession = tasks.find(task => task.sessionId === dispatch.targetSessionId);
     if (bySession) return bySession;
   }
+  if (dispatch.failed) return undefined;
+  if ((dispatch.action === 'start' || dispatch.action === 'plan') && dispatch.terminal && dispatch.outputText) {
+    return undefined;
+  }
   if (!dispatch.title) return undefined;
   const normalizedTitle = dispatch.title.trim();
   const eventMs = Date.parse(dispatch.timestamp);
@@ -922,4 +949,62 @@ export function matchDispatchTask(
     }
   }
   return best;
+}
+
+/**
+ * 对同一批派发记录按最终解析出的真实任务 ID 做二次去重：
+ * - 两条同动作记录指向同一个 `task.id` 时，仅保留有效（非失败）、携带显式 ID 且更新的一条；
+ * - 未解析到 `task.id` 的记录（例如独立的失败调用或尚未落库的派发）保持原样，不互相误合并。
+ */
+export function dedupeDispatchCallsByTask(
+  calls: readonly ParsedDispatchCall[],
+  tasks: readonly AssistantTask[],
+  ownerSessionId?: string
+): ParsedDispatchCall[] {
+  if (calls.length <= 1) return [...calls];
+
+  const resolvedTaskIds = calls.map(call => matchDispatchTask(call, tasks, ownerSessionId)?.id ?? call.taskId);
+  const winnerIndexByKey = new Map<string, number>();
+
+  const score = (call: ParsedDispatchCall): number => {
+    let value = 0;
+    if (!call.failed) value += 100;
+    if (call.taskId) value += 20;
+    if (call.targetSessionId) value += 10;
+    if (call.terminal) value += 5;
+    return value;
+  };
+
+  for (let i = 0; i < calls.length; i++) {
+    const taskId = resolvedTaskIds[i];
+    if (!taskId) continue;
+    const call = calls[i]!;
+    const key = `${call.action}:${taskId}`;
+    const prevIdx = winnerIndexByKey.get(key);
+    if (prevIdx === undefined) {
+      winnerIndexByKey.set(key, i);
+      continue;
+    }
+    const prevCall = calls[prevIdx]!;
+    const prevScore = score(prevCall);
+    const currScore = score(call);
+    if (currScore > prevScore) {
+      winnerIndexByKey.set(key, i);
+      continue;
+    }
+    if (currScore === prevScore) {
+      const prevTs = Date.parse(prevCall.startedAt ?? prevCall.timestamp);
+      const currTs = Date.parse(call.startedAt ?? call.timestamp);
+      if (Number.isFinite(currTs) && (!Number.isFinite(prevTs) || currTs >= prevTs)) {
+        winnerIndexByKey.set(key, i);
+      }
+    }
+  }
+
+  return calls.filter((_, idx) => {
+    const taskId = resolvedTaskIds[idx];
+    if (!taskId) return true;
+    const key = `${calls[idx]!.action}:${taskId}`;
+    return winnerIndexByKey.get(key) === idx;
+  });
 }
