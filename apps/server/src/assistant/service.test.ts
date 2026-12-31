@@ -1438,4 +1438,271 @@ describe('AssistantService', () => {
     expect(fallbackCall[5]).toBe('injected');
     expect(String(fallbackCall[3])).toContain(taskC.id);
   });
+
+  it('delivers back-to-back matched watch wakeups within 2 minutes without dropping while keeping failure alerts and non-watch needs_you throttled (#232)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const t0 = Date.parse('2026-12-31T12:00:00.000Z');
+      vi.setSystemTime(t0);
+
+      const { repos, runtime, service } = harness();
+      await service.initialize();
+      const main = await mainSession(repos);
+      await service.setMainSession(main.id);
+
+      const dir = tempDir('agentdock-watch-232-');
+      const codeFile = join(dir, 'code');
+      const msgFile = join(dir, 'msg');
+
+      // 1. repeat watch（every=60s, cooldown=0s）：2 分钟内连续两次命中，两次唤醒都必须送达且与 fireCount 一致
+      writeFileSync(codeFile, '0');
+      writeFileSync(msgFile, 'event-1');
+      const repeatWatch = service.addWatch({
+        ownerSessionId: main.id,
+        name: '高频巡检',
+        command: `cat ${msgFile}; exit $(cat ${codeFile})`,
+        every: '60s',
+        timeout: '2s',
+        mode: 'repeat',
+        cooldown: '0s'
+      });
+
+      const first = await service.runWatchNow(repeatWatch.id);
+      expect(first.fireCount).toBe(1);
+      expect(first.state).toBe('active');
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(1);
+      expect(String(runtime.dispatch.mock.calls[0]![3])).toContain('watch：高频巡检');
+      expect(String(runtime.dispatch.mock.calls[0]![3])).toContain('event-1');
+
+      // +30s 未到 intervalSeconds=60s：scan() 严格遵守 watch 自身周期，不提前运行
+      vi.setSystemTime(t0 + 30_000);
+      await service.scan(t0 + 30_000);
+      expect(service.getWatch(repeatWatch.id)?.fireCount).toBe(1);
+
+      // +65s 已超过 every=60s、但仍在 2 分钟 needs_you 节流窗口内：必须触发并送达第二次唤醒
+      writeFileSync(msgFile, 'event-2');
+      vi.setSystemTime(t0 + 65_000);
+      await service.scan(t0 + 65_000);
+      await vi.waitFor(() => {
+        expect(service.getWatch(repeatWatch.id)?.fireCount).toBe(2);
+      });
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(2);
+      expect(String(runtime.dispatch.mock.calls[1]![3])).toContain('watch：高频巡检');
+      expect(String(runtime.dispatch.mock.calls[1]![3])).toContain('event-2');
+
+      // 2. 命中后 2 分钟内连续 3 次失败：前一次命中不能压制后续连续失败告警；
+      //    第 4 次连续失败在 2 分钟内必须被节流防刷屏；随后 2 分钟内恢复命中必须立刻送达！
+      writeFileSync(codeFile, '2');
+      writeFileSync(msgFile, 'boom');
+      vi.setSystemTime(t0 + 70_000);
+      expect((await service.runWatchNow(repeatWatch.id)).failCount).toBe(1);
+      expect((await service.runWatchNow(repeatWatch.id)).failCount).toBe(2);
+      expect((await service.runWatchNow(repeatWatch.id)).failCount).toBe(3);
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(3);
+      expect(String(runtime.dispatch.mock.calls[2]![3])).toContain('脚本连续 3 次失败');
+
+      // 第 4 次连续失败（+10s，仍在 2 分钟节流窗内）：保持节流不刷屏
+      vi.setSystemTime(t0 + 80_000);
+      expect((await service.runWatchNow(repeatWatch.id)).failCount).toBe(4);
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(3);
+
+      // 紧接着恢复并命中（+15s，仍在失败告警的 2 分钟节流窗内）：恢复唤醒必须立刻送达且清零 failCount
+      writeFileSync(codeFile, '0');
+      writeFileSync(msgFile, 'recovered');
+      vi.setSystemTime(t0 + 85_000);
+      const recovered = await service.runWatchNow(repeatWatch.id);
+      expect(recovered.failCount).toBe(0);
+      expect(recovered.fireCount).toBe(3);
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(4);
+      expect(String(runtime.dispatch.mock.calls[3]![3])).toContain('recovered');
+
+      // 超过失败告警 2 分钟节流窗后再次连续 3 次失败：允许再次告警
+      writeFileSync(codeFile, '2');
+      writeFileSync(msgFile, 'boom-again');
+      vi.setSystemTime(t0 + 70_000 + 125_000);
+      await service.runWatchNow(repeatWatch.id);
+      await service.runWatchNow(repeatWatch.id);
+      expect((await service.runWatchNow(repeatWatch.id)).failCount).toBe(3);
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(5);
+      expect(String(runtime.dispatch.mock.calls[4]![3])).toContain('boom-again');
+
+      // 3. 非 watch 的 needs_you 信号（如侧边任务 report blocked）仍严格按 2 分钟节流
+      const task = await service.startTask({ title: '非 watch 节流校验', doneWhen: ['完成'], agentId: 'claude', cwd: process.cwd() });
+      const dispatchesBeforeTaskNeedsYou = runtime.dispatch.mock.calls.length;
+      const tTask = t0 + 300_000;
+      vi.setSystemTime(tTask);
+      await service.reportTask(task.sessionId!, 'blocked', '首次阻塞');
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(dispatchesBeforeTaskNeedsYou + 1);
+      expect(String(runtime.dispatch.mock.calls.at(-1)![3])).toContain('首次阻塞');
+
+      vi.setSystemTime(tTask + 60_000);
+      await service.reportTask(task.sessionId!, 'blocked', '1 分钟内重复阻塞');
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(dispatchesBeforeTaskNeedsYou + 1);
+
+      vi.setSystemTime(tTask + 121_000);
+      await service.reportTask(task.sessionId!, 'blocked', '超过 2 分钟后阻塞');
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(dispatchesBeforeTaskNeedsYou + 2);
+      expect(String(runtime.dispatch.mock.calls.at(-1)![3])).toContain('超过 2 分钟后阻塞');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('preserves consecutive matched watch wakeups across flush-window dedupe, queued batch merge, cooldown/once semantics, and in-flight cancellation (#232)', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    try {
+      const t0 = Date.parse('2026-12-31T13:00:00.000Z');
+      vi.setSystemTime(t0);
+
+      const { repos, runtime, service } = harness();
+      const updateQueued = vi.fn(async () => undefined);
+      (runtime as Record<string, unknown>).updateQueued = updateQueued;
+      const queuedTasks: Array<{ id: string; sessionId: string; prompt: string; status: string; origin?: string; createdAt: string; updatedAt: string }> = [];
+      (runtime.getTasks as ReturnType<typeof vi.fn>).mockImplementation(async (sessionId: string) => (sessionId === 'ses_main' ? [...queuedTasks] : []));
+      runtime.dispatch.mockImplementation(async (id: string, prompt: string, _mode?: string, _full?: string, _risk?: unknown, origin?: string) => {
+        const record = {
+          id: `task_w_${runtime.dispatch.mock.calls.length}`,
+          sessionId: id,
+          prompt,
+          status: 'queued',
+          origin,
+          createdAt: now(),
+          updatedAt: now()
+        };
+        if (id === 'ses_main') queuedTasks.push(record);
+        return record;
+      });
+
+      await service.initialize();
+      const main = await mainSession(repos);
+      await service.setMainSession(main.id);
+
+      const dir = tempDir('agentdock-watch-232-edge-');
+      const msgFile = join(dir, 'msg');
+
+      // 1. 同一 15s 合并窗口内连续两次命中，且随后又在主会话 queued 排队时命中第三次：三次输出都完整保留
+      const fastWatch = service.addWatch({
+        ownerSessionId: main.id,
+        name: '队列保留',
+        command: `cat ${msgFile}`,
+        every: '5s',
+        timeout: '2s',
+        mode: 'repeat',
+        cooldown: '0s'
+      });
+      writeFileSync(msgFile, 'batch-1');
+      expect((await service.runWatchNow(fastWatch.id)).fireCount).toBe(1);
+      writeFileSync(msgFile, 'batch-2');
+      expect((await service.runWatchNow(fastWatch.id)).fireCount).toBe(2);
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(1);
+      expect(String(runtime.dispatch.mock.calls[0]![1])).toBe('📋 督办 · 2 个事项有变化');
+      expect(String(runtime.dispatch.mock.calls[0]![3])).toContain('batch-1');
+      expect(String(runtime.dispatch.mock.calls[0]![3])).toContain('batch-2');
+
+      writeFileSync(msgFile, 'batch-3');
+      expect((await service.runWatchNow(fastWatch.id)).fireCount).toBe(3);
+      await service.flushNow();
+      expect(updateQueued).toHaveBeenCalledTimes(1);
+      const mergedCall = updateQueued.mock.calls[0]! as unknown[];
+      expect(String(mergedCall[2])).toBe('📋 督办 · 3 个事项有变化');
+      expect(String(mergedCall[3])).toContain('batch-1');
+      expect(String(mergedCall[3])).toContain('batch-2');
+      expect(String(mergedCall[3])).toContain('batch-3');
+
+      // 2. cooldownSeconds 与 once 语义不回退
+      service.removeWatch(fastWatch.id);
+      queuedTasks.length = 0;
+      const cooldownWatch = service.addWatch({
+        ownerSessionId: main.id,
+        name: '带冷却',
+        command: 'echo cooled',
+        every: '10s',
+        timeout: '2s',
+        mode: 'repeat',
+        cooldown: '5m'
+      });
+      const onceWatch = service.addWatch({
+        ownerSessionId: main.id,
+        name: '一次性',
+        command: 'echo once-only',
+        every: '10s',
+        timeout: '2s',
+        mode: 'once',
+        cooldown: '0s'
+      });
+      await service.runWatchNow(cooldownWatch.id);
+      await service.runWatchNow(onceWatch.id);
+      await service.flushNow();
+      queuedTasks.length = 0;
+      expect(service.getWatch(cooldownWatch.id)?.fireCount).toBe(1);
+      expect(service.getWatch(onceWatch.id)).toMatchObject({ fireCount: 1, state: 'fired' });
+
+      // +60s：cooldown=5m 未到期，且 once 已 fired -> 均不应再次触发
+      vi.setSystemTime(t0 + 60_000);
+      await service.scan(t0 + 60_000);
+      expect(service.getWatch(cooldownWatch.id)?.fireCount).toBe(1);
+      expect(service.getWatch(onceWatch.id)?.fireCount).toBe(1);
+
+      // +305s：超过 cooldown=5m -> repeat watch 再次触发并送达，once watch 依然保持 fired/1
+      const dispatchesBeforeCooldownFire = runtime.dispatch.mock.calls.length;
+      vi.setSystemTime(t0 + 305_000);
+      await service.scan(t0 + 305_000);
+      await vi.waitFor(() => {
+        expect(service.getWatch(cooldownWatch.id)?.fireCount).toBe(2);
+      });
+      await service.flushNow();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(dispatchesBeforeCooldownFire + 1);
+      expect(String(runtime.dispatch.mock.calls.at(-1)![3])).toContain('cooled');
+      expect(service.getWatch(onceWatch.id)).toMatchObject({ fireCount: 1, state: 'fired' });
+
+      // 3. 执行中的定时 watch 若被 pause 或 remove，不推进 fireCount、不复活、不发幽灵唤醒
+      service.removeWatch(cooldownWatch.id);
+      service.removeWatch(onceWatch.id);
+      await service.flushNow();
+      queuedTasks.length = 0;
+      const dispatchesBeforeCancel = runtime.dispatch.mock.calls.length;
+      const pausedInFlight = service.addWatch({
+        ownerSessionId: main.id,
+        name: '执行中暂停',
+        command: 'sleep 0.15 && echo ghost-paused',
+        every: '5s',
+        timeout: '2s',
+        mode: 'repeat',
+        cooldown: '0s'
+      });
+      const removedInFlight = service.addWatch({
+        ownerSessionId: main.id,
+        name: '执行中删除',
+        command: 'sleep 0.15 && echo ghost-removed',
+        every: '5s',
+        timeout: '2s',
+        mode: 'repeat',
+        cooldown: '0s'
+      });
+      const tCancel = t0 + 400_000;
+      vi.setSystemTime(tCancel);
+      await service.scan(tCancel);
+      service.pauseWatch(pausedInFlight.id);
+      service.removeWatch(removedInFlight.id);
+      await vi.waitFor(() => {
+        expect(service.getActivitySnapshot().runningWatches).toBe(0);
+      });
+      await service.flushNow();
+      expect(service.getWatch(pausedInFlight.id)).toMatchObject({ state: 'paused', fireCount: 0 });
+      expect(service.getWatch(removedInFlight.id)).toBeUndefined();
+      expect(runtime.dispatch).toHaveBeenCalledTimes(dispatchesBeforeCancel);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });
