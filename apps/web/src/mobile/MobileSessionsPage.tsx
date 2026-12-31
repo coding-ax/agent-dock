@@ -361,6 +361,8 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
     );
   }, [handleSelectSession]);
 
+  const acknowledgedElderCatId = useCompanionStore(store => store.acknowledgedElderCatId);
+
   if (searchActive) {
     return (
       <section data-testid="mobile-session-search-page" className="flex h-full min-h-0 flex-col bg-canvas text-zinc-900">
@@ -417,7 +419,6 @@ export const MobileSessionsPage = memo(function MobileSessionsPage({
   }
 
   const mainBusy = Boolean(mainSession && busyStates.has(mainSession.state));
-  const acknowledgedElderCatId = useCompanionStore(store => store.acknowledgedElderCatId);
   const elderCue = elderCueState(lifecycle, { acknowledgedCatId: acknowledgedElderCatId });
 
   const renderMainRow = (row: MobileSessionVirtualRow) => {

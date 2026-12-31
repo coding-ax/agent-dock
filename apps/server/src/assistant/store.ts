@@ -1,5 +1,5 @@
 import { configureWalDatabase, openDatabase } from '@agent-dock/agent-dock-storage';
-import { makeId, now, parseLarkAvatarReplyContext } from '@agent-dock/agent-dock-shared';
+import { makeId, now, parseLarkAvatarReplyContext, type ChannelReplyContext } from '@agent-dock/agent-dock-shared';
 import type {
   AssistantReplyContext, AssistantTask, AssistantTaskOutcome, AssistantTaskState, DraftRecord, DraftState,
   TaskCheck, TaskReviewRecord, TaskSupersession, WatchMode, WatchRecord, WatchState
