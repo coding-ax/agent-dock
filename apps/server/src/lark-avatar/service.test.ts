@@ -4036,6 +4036,146 @@ describe('Lark avatar service', () => {
       return { runtime, sessions, started, dispatched };
     };
 
+    const createTopicRoutingScenario = async (
+      sessionScope?: 'chat' | 'thread' | 'message',
+      config: Parameters<LarkAvatarService['saveConfig']>[0] = {}
+    ) => {
+      const fake = fakeClient();
+      const ctrl = controllableRuntime();
+      const service = createService({ client: fake.client, runtime: ctrl.runtime });
+      await service.connectWithCookie('session=session-1; passport_web_did=device-1');
+      await service.saveConfig({
+        contextScope: 'anchor',
+        messageRoute: 'avatar',
+        replyMode: 'thread',
+        replyInTopic: true,
+        replyForwardMode: 'final_only',
+        replySignature: '',
+        wakeCommands: [{
+          id: 'mention-self',
+          kind: 'mention',
+          token: '@self',
+          enabled: true,
+          ...(sessionScope ? { sessionScope } : {})
+        }],
+        ...config
+      });
+      const sendAndComplete = async (input: Partial<LarkIncomingMessage>) => {
+        const turnIndex = ctrl.dispatched.length;
+        await fake.emit({
+          fromId: '42',
+          chatId: 'oc_chat',
+          chatType: 1,
+          atMe: true,
+          atUserIds: ['42'],
+          content: '@我 回答这条消息',
+          ...input
+        });
+        await vi.waitFor(() => expect(ctrl.dispatched).toHaveLength(turnIndex + 1));
+        const turn = ctrl.dispatched[turnIndex]!;
+        turn.complete(`答复 ${turnIndex + 1}`);
+        await vi.waitFor(() => expect(service.status().queue.active).toBe(0));
+        return turn;
+      };
+      return { fake, ctrl, service, sendAndComplete };
+    };
+
+    for (const chat of [
+      { chatId: 'oc_chat', chatType: 1, label: 'p2p' },
+      { chatId: 'oc_group', chatType: 2, label: 'group' }
+    ]) {
+      for (const sessionScope of [undefined, 'thread'] as const) {
+        it(`reuses the @self topic-root session for followups (${chat.label}, ${sessionScope ?? 'legacy'})`, async () => {
+          const { fake, ctrl, sendAndComplete } = await createTopicRoutingScenario(sessionScope);
+          const root = await sendAndComplete({
+            chatId: chat.chatId,
+            chatType: chat.chatType,
+            messageId: 'om_topic_root',
+            threadId: 'om_topic_root',
+            position: 10
+          });
+          const followup = await sendAndComplete({
+            chatId: chat.chatId,
+            chatType: chat.chatType,
+            messageId: 'om_topic_followup',
+            rootId: 'om_topic_root',
+            parentId: 'om_topic_root',
+            threadId: 'om_topic_root',
+            position: -3
+          });
+
+          expect(followup.sessionId).toBe(root.sessionId);
+          expect(ctrl.started).toHaveLength(1);
+          expect(ctrl.started[0]?.sourceId).toMatch(new RegExp(`^lark:${chat.chatId}:om_topic_root#`));
+          expect(fake.sent.map(item => item.rootId)).toEqual(['om_topic_root', 'om_topic_root']);
+        });
+      }
+    }
+
+    it('keeps separately opened @self topics isolated while reusing their own root sessions', async () => {
+      const { ctrl, sendAndComplete } = await createTopicRoutingScenario('thread');
+      const firstRoot = await sendAndComplete({
+        messageId: 'om_topic_one',
+        threadId: 'om_topic_one',
+        position: 10
+      });
+      const secondRoot = await sendAndComplete({
+        messageId: 'om_topic_two',
+        threadId: 'om_topic_two',
+        position: 11
+      });
+      const firstFollowup = await sendAndComplete({
+        messageId: 'om_topic_one_followup',
+        rootId: 'om_topic_one',
+        threadId: 'om_topic_one',
+        position: -3
+      });
+
+      expect(firstRoot.sessionId).not.toBe(secondRoot.sessionId);
+      expect(firstFollowup.sessionId).toBe(firstRoot.sessionId);
+      expect(ctrl.started).toHaveLength(2);
+    });
+
+    for (const sessionScope of ['chat', 'message'] as const) {
+      it(`preserves ${sessionScope}-scoped @self sessions when opening topics`, async () => {
+        const { ctrl, sendAndComplete } = await createTopicRoutingScenario(sessionScope);
+        const root = await sendAndComplete({
+          messageId: 'om_scoped_root',
+          threadId: 'om_scoped_root',
+          position: 10
+        });
+        const followup = await sendAndComplete({
+          messageId: 'om_scoped_followup',
+          rootId: 'om_scoped_root',
+          threadId: 'om_scoped_root',
+          position: -3
+        });
+        const nextRoot = await sendAndComplete({
+          messageId: 'om_scoped_next_root',
+          threadId: 'om_scoped_next_root',
+          position: 11
+        });
+
+        expect(new Set([root.sessionId, followup.sessionId, nextRoot.sessionId]).size)
+          .toBe(sessionScope === 'chat' ? 1 : 3);
+        expect(ctrl.started).toHaveLength(sessionScope === 'chat' ? 1 : 3);
+      });
+    }
+
+    for (const replyMode of ['direct', 'quote'] as const) {
+      it(`preserves main-stream source IDs for ${replyMode} @self replies`, async () => {
+        const { ctrl, sendAndComplete } = await createTopicRoutingScenario(undefined, { replyMode });
+        await sendAndComplete({
+          messageId: 'om_main_root',
+          threadId: 'om_main_root',
+          position: 10
+        });
+
+        expect(ctrl.started).toHaveLength(1);
+        expect(ctrl.started[0]?.sourceId).toMatch(/^lark:oc_chat#/);
+      });
+    }
+
     it('runs different wake commands (/cmd-a final_only, /cmd-b, @self main) in the same group concurrently without blocking', async () => {
       const fake = fakeClient();
       const ctrl = controllableRuntime();

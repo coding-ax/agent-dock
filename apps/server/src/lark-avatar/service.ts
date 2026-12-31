@@ -3330,9 +3330,13 @@ export class LarkAvatarService {
     const model = effective !== undefined ? effective.model : (resolvedConfig?.model || '');
     const reasoningEffort = effective !== undefined ? effective.reasoningEffort : (resolvedConfig?.reasoningEffort || '');
     const contextScope = effective?.contextScope ?? resolvedConfig?.contextScope ?? 'anchor';
+    const replyMode = effective?.replyMode ?? resolvedConfig?.replyMode;
+    const threadKey = item.threadKey === `lark:${item.chatId}` && replyMode === 'thread'
+      ? `${item.threadKey}:${item.messageId}`
+      : item.threadKey;
     return buildAvatarSessionSourceId({
       chatId: item.chatId,
-      threadKey: item.threadKey,
+      threadKey,
       messageId: item.messageId,
       agentId,
       cwd,
