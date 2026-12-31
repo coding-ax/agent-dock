@@ -111,6 +111,7 @@ interface RemoteTurnSnapshot {
   status: 'running' | 'completed' | 'cancelled' | 'failed';
   stopReason?: string;
   error?: string;
+  errorData?: unknown;
   startedAt?: string;
   finishedAt?: string;
   startSeq?: number;
@@ -736,7 +737,8 @@ export class SshDetachedAcpDriver {
         turnId,
         status,
         ...(typeof entry.data.stopReason === 'string' ? { stopReason: entry.data.stopReason } : {}),
-        ...(typeof entry.data.error === 'string' ? { error: entry.data.error } : {})
+        ...(typeof entry.data.error === 'string' ? { error: entry.data.error } : {}),
+        ...(entry.data.errorData !== undefined ? { errorData: entry.data.errorData } : {})
       };
       if (turnId) {
         this.turnTerminalOutcomes.set(turnId, snapshot);
@@ -759,7 +761,10 @@ export class SshDetachedAcpDriver {
     this.activeTurnWaiter = undefined;
     if (this.activeTurnId === turnId) this.activeTurnId = undefined;
     if (snapshot.status === 'failed') {
-      waiter.reject(new Error(snapshot.error || 'Remote ACP turn failed'));
+      const err = Object.assign(new Error(snapshot.error || 'Remote ACP turn failed'), {
+        ...(snapshot.errorData !== undefined ? { data: snapshot.errorData } : {})
+      });
+      waiter.reject(err);
       return;
     }
     this.options.onEvent({
@@ -827,7 +832,13 @@ export class SshDetachedAcpDriver {
             if (pending) {
               this.pendingAcks.delete(msg.reqId);
               if (msg.ok) pending.resolve(msg.data ?? {});
-              else pending.reject(new Error(msg.error || 'Remote SSH host request failed'));
+              else {
+                const err = Object.assign(new Error(msg.error || 'Remote SSH host request failed'), {
+                  ...(msg.code !== undefined ? { code: msg.code } : {}),
+                  ...(msg.errorData !== undefined ? { data: msg.errorData } : {})
+                });
+                pending.reject(err);
+              }
             }
             return;
           }

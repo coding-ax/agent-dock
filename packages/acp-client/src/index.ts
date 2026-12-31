@@ -27,8 +27,10 @@ import { readCodexThreadName } from './codex-thread-name.js';
 import { computeAgentRuntimeFingerprint } from './gateway-fingerprint.js';
 
 import { resolveAcpxAgentArgv } from './acpx-argv.js';
+import { describeAcpError, extractAcpErrorDetails, sanitizeAcpErrorDetails } from './acp-error.js';
 import { AcpIdleAsyncBridge, type AcpIdleAsyncFlushReason } from './idle-async-bridge.js';
 export { resolveAcpxAgentArgv };
+export * from './acp-error.js';
 export * from './external-sessions.js';
 export * from './ssh-agent.js';
 export * from './ssh-detached-driver.js';
@@ -270,7 +272,22 @@ export function normalizeAcpxEvent(input: unknown): NormalizedDriverEvent | unde
     return { type: 'status', data: { state: 'compaction', phase: 'summary', ...(compactionId ? { compactionId } : {}) } };
   }
   if (kind === 'available_commands_update') return { type: 'status', data: { state: 'commands', availableCommands: event.availableCommands ?? update.availableCommands ?? [] } };
-  if (kind === 'error') return { type: 'error', data: { message: event.message ?? event.error?.message ?? 'Agent error', detail: event } };
+  if (kind === 'error') {
+    const details = extractAcpErrorDetails(event);
+    const hasExplicitMessage = (typeof event.message === 'string' && event.message.trim().length > 0)
+      || (typeof event.error?.message === 'string' && event.error.message.trim().length > 0)
+      || (typeof event.acp?.message === 'string' && event.acp.message.trim().length > 0)
+      || details !== undefined;
+    const message = hasExplicitMessage ? describeAcpError(event) : 'Agent error';
+    return {
+      type: 'error',
+      data: {
+        message,
+        detail: sanitizeAcpErrorDetails(event),
+        ...(details !== undefined ? { details } : {})
+      }
+    };
+  }
   if (kind === 'done' || kind === 'completed' || kind === 'result' || event.result?.stopReason) return { type: 'completed', data: { stopReason: event.stopReason ?? event.result?.stopReason ?? 'end_turn' } };
   if (kind === 'status') return { type: 'status', data: { state: event.text ?? event.state ?? 'running', ...event } };
   return { type: 'raw_terminal', data: { text: JSON.stringify(input) }, raw: JSON.stringify(input) };
@@ -2279,7 +2296,8 @@ export class AcpxAdapter {
         const turnError = Object.assign(new Error(result.error.message), {
           ...(result.error.code ? { code: result.error.code } : {}),
           ...(result.error.detailCode ? { detailCode: result.error.detailCode } : {}),
-          ...(result.error.acp ? { acp: result.error.acp } : {})
+          ...(result.error.acp ? { acp: result.error.acp } : {}),
+          ...(result.error.acp?.data !== undefined ? { data: result.error.acp.data } : {})
         });
         throw turnError;
       }

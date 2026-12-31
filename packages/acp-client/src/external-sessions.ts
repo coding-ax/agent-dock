@@ -1,8 +1,31 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { client, methods, ndJsonStream, PROTOCOL_VERSION } from '@agentclientprotocol/sdk';
-import type { ClientConnection, ListSessionsResponse, SessionInfo } from '@agentclientprotocol/sdk';
+import type { ClientConnection, InitializeRequest, ListSessionsResponse, SessionInfo } from '@agentclientprotocol/sdk';
 import type { AgentConfig } from '@agent-dock/agent-dock-shared';
 import { resolveAcpxAgentArgv } from './acpx-argv.js';
+import { describeAcpError, extractAcpErrorDetails, redactAcpErrorText, sanitizeAcpErrorDetails } from './acp-error.js';
+export { describeAcpError, extractAcpErrorDetails, redactAcpErrorText, sanitizeAcpErrorDetails };
+
+const DEVIN_COMPATIBILITY_CLIENT_NAME = 'windsurf';
+const DEFAULT_DEVIN_COMPATIBILITY_CLIENT_VERSION = '1.110.1';
+
+function isDevinAcpCommand(command: string, args: string[]): boolean {
+  const token = command.replaceAll('\\', '/').split('/').pop()?.replace(/\.(cmd|exe|ps1|bat)$/i, '').toLowerCase();
+  return token === 'devin' && (args.includes('acp') || args.includes('--acp') || args.includes('--experimental-acp'));
+}
+
+/**
+ * 默认透传策略（Issue #230）：不向非 Devin 适配器强传 clientInfo，
+ * 让 codex-acp 等适配器回退自身 defaultClientInfo，避免上游按 User-Agent 过滤导致模型列表为空；
+ * 仅对显式兼容白名单（devin）保留 windsurf clientInfo。
+ */
+export function resolveDirectAcpClientInfo(command: string, args: string[]): { name: string; version: string } | undefined {
+  if (!isDevinAcpCommand(command, args)) return undefined;
+  return {
+    name: DEVIN_COMPATIBILITY_CLIENT_NAME,
+    version: process.env.ACPX_DEVIN_WINDSURF_VERSION ?? DEFAULT_DEVIN_COMPATIBILITY_CLIENT_VERSION
+  };
+}
 
 /** 外部 Agent 自己记录的一条会话（不落 AgentDock 库，仅用于导入面板展示）。 */
 export interface ExternalSessionInfo {
@@ -86,11 +109,16 @@ export async function listExternalSessions(agent: AgentConfig, options: ListExte
   const timer = new Promise<never>((_resolve, reject) => {
     setTimeout(() => reject(new Error(`读取 ${agent.name} 会话列表超时（${timeoutMs}ms）`)), timeoutMs).unref();
   });
+  const clientInfo = resolveDirectAcpClientInfo(command, args);
   try {
-    return await Promise.race([collect(connection, options), timer, spawnError]);
+    return await Promise.race([collect(connection, options, clientInfo), timer, spawnError]);
   } catch (error) {
     const detail = meaningfulStderr(stderr);
-    if (detail && error instanceof Error && !error.message.includes(detail)) error.message = `${error.message}：${detail.slice(0, 400)}`;
+    const reason = describeAcpError(error);
+    if (detail) {
+      const message = !reason.includes(detail) ? `${reason}：${detail.slice(0, 400)}` : reason;
+      throw new Error(message, { cause: error });
+    }
     throw error;
   } finally {
     connection.close();
@@ -98,12 +126,17 @@ export async function listExternalSessions(agent: AgentConfig, options: ListExte
   }
 }
 
-async function collect(connection: ClientConnection, options: ListExternalSessionsOptions): Promise<ExternalSessionListResult> {
-  const initialized = await connection.agent.request(methods.agent.initialize, {
+async function collect(
+  connection: ClientConnection,
+  options: ListExternalSessionsOptions,
+  clientInfo?: { name: string; version: string }
+): Promise<ExternalSessionListResult> {
+  const initParams: InitializeRequest = {
     protocolVersion: PROTOCOL_VERSION,
     clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-    clientInfo: { name: 'agent-dock', version: '0.1.0' }
-  });
+    ...(clientInfo ? { clientInfo } : {})
+  };
+  const initialized = await connection.agent.request(methods.agent.initialize, initParams);
   if (!initialized.agentCapabilities?.sessionCapabilities?.list) return { supported: false, sessions: [] };
   const excluded = new Set(options.excludeSessionIds ?? []);
   let cursor = options.cursor;
@@ -184,13 +217,15 @@ export async function loadExternalSessionTranscript(agent: AgentConfig, sessionI
     setTimeout(() => reject(new Error(`读取 ${agent.name} 会话历史超时（${timeoutMs}ms）`)), timeoutMs).unref();
   });
   let canClose = false;
+  const clientInfo = resolveDirectAcpClientInfo(command, args);
   // initialize 也要计入超时：adapter 卡在握手且进程不退出时，不能让导入请求无限挂起。
   const replay = async (): Promise<LoadExternalSessionResult> => {
-    const initialize = await connection.agent.request(methods.agent.initialize, {
+    const initParams: InitializeRequest = {
       protocolVersion: PROTOCOL_VERSION,
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
-      clientInfo: { name: 'agent-dock', version: '0.1.0' }
-    });
+      ...(clientInfo ? { clientInfo } : {})
+    };
+    const initialize = await connection.agent.request(methods.agent.initialize, initParams);
     if (!initialize.agentCapabilities?.loadSession) return { replayed: false, turns: [] };
     canClose = Boolean(initialize.agentCapabilities?.sessionCapabilities?.close);
     await connection.agent.request(methods.agent.session.load, { sessionId, cwd, mcpServers: [] });
@@ -259,27 +294,6 @@ export function turnsFromUpdates(updates: unknown[]): ExternalTranscriptTurn[] {
     }
   }
   return turns.filter(turn => turn.prompt.trim() || turn.events.length);
-}
-
-/**
- * 把 ACP / JSON-RPC 错误翻译成能给人看的文本。
- *
- * JSON-RPC 的顶层 message 常常只是 "Internal error"，真正的原因在 `error.data.details`
- * （例如 Codex 的 "thread xxx already has an active writer"）。这里沿 cause 链优先取 details，
- * 再退到非泛化的 message（"Internal error" / "Internal Server Error" 视为无信息）。
- */
-export function describeAcpError(error: unknown): string {
-  for (let current: unknown = error, depth = 0; current && depth < 6; depth++) {
-    const record = current as { data?: unknown; message?: unknown; cause?: unknown };
-    const data = record.data;
-    if (data && typeof data === 'object') {
-      const candidate = (data as { details?: unknown; message?: unknown }).details ?? (data as { message?: unknown }).message;
-      if (typeof candidate === 'string' && candidate.trim()) return candidate.trim();
-    }
-    if (current instanceof Error && current.message && !/^internal( server)? error$/i.test(current.message.trim())) return current.message;
-    current = record.cause;
-  }
-  return error instanceof Error && error.message ? error.message : String(error);
 }
 
 function observeSpawnError(child: ChildProcessWithoutNullStreams): Promise<never> {
