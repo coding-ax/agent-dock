@@ -356,6 +356,8 @@ export interface AssistantServiceOptions {
   fetchAgentUsage?: RoutingQuotaUsageFetcher;
   /** 可选：读取指定编排会话当前入站轮次的外部渠道回复上下文（如飞书 chatId/triggerMessageId/threadId）。 */
   resolveActiveReplyContext?: (sessionId: string) => ChannelReplyContext | undefined;
+  /** 可选：派发带 replyContext 的督办轮次前建立同步栅栏，消除 dispatch 返回前 onTurnStart 抢跑导致的 unbound 竞态。 */
+  beginSupervisionDispatch?: (sessionId: string) => () => void;
   /** 可选：督办轮次成功派发给 ownerSessionId 时的通知回调（供飞书异步回推将督办轮次绑定回原来源渠道）。 */
   onSupervisionDispatched?: (info: {
     ownerSessionId: string;
@@ -480,6 +482,7 @@ export class AssistantService {
   private readonly quotaSnapshots: RoutingQuotaSnapshotStore;
   private readonly circuitBreaker: RoutingCircuitBreaker;
   private readonly resolveActiveReplyContext?: AssistantServiceOptions['resolveActiveReplyContext'];
+  private readonly beginSupervisionDispatch?: AssistantServiceOptions['beginSupervisionDispatch'];
   private readonly onSupervisionDispatched?: AssistantServiceOptions['onSupervisionDispatched'];
   private readonly maxConcurrentTasksPerOwner: number;
   private readonly runtimeMode?: AssistantServiceOptions['runtimeMode'];
@@ -510,8 +513,8 @@ export class AssistantService {
   private mainSessionIdValue?: string;
   /** 按 ownerSessionId 分桶的待发督办信号，支持主会话与任意启用 SuperAgent 的普通会话并行督办。 */
   private readonly pendingSignals = new Map<string, AssistantSignal[]>();
-  /** 按 ownerSessionId 记录仍处于 queued 状态的督办注入批次，供下一次 flush 合并而不是覆盖。 */
-  private readonly queuedInjectedBatch = new Map<string, { sessionId: string; taskId: string; replyContextKey: string; signals: AssistantSignal[] }>();
+  /** 按 runtimeTaskId 记录仍处于 queued 状态的督办注入批次（严格按 replyContextKey 隔离，杜绝多群共享主会话下跨群合并串发）。 */
+  private readonly queuedInjectedBatches = new Map<string, { sessionId: string; taskId: string; replyContextKey: string; signals: AssistantSignal[] }>();
   /** 非主会话 SuperAgent 的动态提示词注入状态机（按 sessionId 隔离）。 */
   private readonly sessionPromptStates = new Map<string, SessionPromptState>();
   private readonly recentSignals = new Map<string, number>();
@@ -547,6 +550,7 @@ export class AssistantService {
     });
     this.circuitBreaker = options.circuitBreaker ?? new RoutingCircuitBreaker();
     this.resolveActiveReplyContext = options.resolveActiveReplyContext;
+    this.beginSupervisionDispatch = options.beginSupervisionDispatch;
     this.onSupervisionDispatched = options.onSupervisionDispatched;
     this.maxConcurrentTasksPerOwner = options.maxConcurrentTasksPerOwner ?? DEFAULT_MAX_CONCURRENT_TASKS_PER_OWNER;
     this.runtimeMode = options.runtimeMode;
@@ -2375,16 +2379,22 @@ export class AssistantService {
         const taskIds = signals.map(s => s.taskId).filter((id): id is string => Boolean(id));
         try {
           const tasks = await this.runtime.getTasks(ownerSessionId);
-          const queued = tasks.find(task => task.status === 'queued' && task.origin === 'injected');
-          const cachedBatch = this.queuedInjectedBatch.get(ownerSessionId);
-          if (queued && (!cachedBatch || cachedBatch.taskId !== queued.id || cachedBatch.replyContextKey === ctxKey)) {
-            const mergedSignals = dedupeSignalsByFingerprint(cachedBatch && cachedBatch.sessionId === ownerSessionId && cachedBatch.taskId === queued.id
-              ? [...cachedBatch.signals, ...signals]
-              : [...signals]);
+          const queuedInjectedTasks = tasks.filter(task => task.status === 'queued' && task.origin === 'injected');
+          const liveQueuedIds = new Set(queuedInjectedTasks.map(task => task.id));
+          for (const [cachedTaskId, batch] of this.queuedInjectedBatches) {
+            if (batch.sessionId === ownerSessionId && !liveQueuedIds.has(cachedTaskId)) {
+              this.queuedInjectedBatches.delete(cachedTaskId);
+            }
+          }
+          // 严格按 replyContextKey 精确匹配同来源的排队督办任务：绝不把群 B / Web 的信号合并进群 A 的排队督办或未知历史任务。
+          const queued = queuedInjectedTasks.find(task => this.queuedInjectedBatches.get(task.id)?.replyContextKey === ctxKey);
+          const cachedBatch = queued ? this.queuedInjectedBatches.get(queued.id) : undefined;
+          if (queued && cachedBatch) {
+            const mergedSignals = dedupeSignalsByFingerprint([...cachedBatch.signals, ...signals]);
             const { visible, full } = this.formatSignalsPayload(mergedSignals);
             try {
               await this.runtime.updateQueued(ownerSessionId, queued.id, visible, full);
-              this.queuedInjectedBatch.set(ownerSessionId, {
+              this.queuedInjectedBatches.set(queued.id, {
                 sessionId: ownerSessionId,
                 taskId: queued.id,
                 replyContextKey: ctxKey,
@@ -2400,38 +2410,43 @@ export class AssistantService {
             } catch (error) {
               // queued 督办任务可能在 getTasks 与 updateQueued 间隙刚被取出执行：回落到新派发，不能把本批信号丢掉。
               if (!(error instanceof RuntimeError && error.code === 'QUEUED_TASK_NOT_FOUND')) throw error;
-              if (cachedBatch?.taskId === queued.id) this.queuedInjectedBatch.delete(ownerSessionId);
+              this.queuedInjectedBatches.delete(queued.id);
             }
           }
           const { visible, full } = this.formatSignalsPayload(signals);
           // 每次督办批次带独立 clientMessageId：同窗口内两批不同事项若恰好有相同可见标题
           // （如「📋 督办 · 2 个事项有变化」），绝不能被 runtime 的 30s HTTP 重放去重吞掉。
-          const dispatched = await this.runtime.dispatch(
-            ownerSessionId,
-            visible,
-            'queue',
-            full,
-            undefined,
-            'injected',
-            `assistant-signal:${randomUUID()}`
-          );
-          if (dispatched?.status === 'queued') {
-            this.queuedInjectedBatch.set(ownerSessionId, {
-              sessionId: ownerSessionId,
-              taskId: dispatched.id,
-              replyContextKey: ctxKey,
-              signals: [...signals]
-            });
-          } else {
-            this.queuedInjectedBatch.delete(ownerSessionId);
-          }
-          if (dispatched?.id) {
-            this.onSupervisionDispatched?.({
+          const releaseSupervisionDispatch = group.replyContext
+            ? this.beginSupervisionDispatch?.(ownerSessionId)
+            : undefined;
+          try {
+            const dispatched = await this.runtime.dispatch(
               ownerSessionId,
-              runtimeTaskId: dispatched.id,
-              ...(group.replyContext ? { replyContext: group.replyContext } : {}),
-              taskIds
-            });
+              visible,
+              'queue',
+              full,
+              undefined,
+              'injected',
+              `assistant-signal:${randomUUID()}`
+            );
+            if (dispatched?.id && dispatched.status === 'queued') {
+              this.queuedInjectedBatches.set(dispatched.id, {
+                sessionId: ownerSessionId,
+                taskId: dispatched.id,
+                replyContextKey: ctxKey,
+                signals: [...signals]
+              });
+            }
+            if (dispatched?.id) {
+              this.onSupervisionDispatched?.({
+                ownerSessionId,
+                runtimeTaskId: dispatched.id,
+                ...(group.replyContext ? { replyContext: group.replyContext } : {}),
+                taskIds
+              });
+            }
+          } finally {
+            releaseSupervisionDispatch?.();
           }
         } catch (error) {
           this.log.warn(`督办注入失败（${ownerSessionId}）：${error instanceof Error ? error.message : String(error)}`);
@@ -3939,9 +3954,12 @@ export class AssistantService {
     const { nextDepth } = this.assertDispatchQuotaAndDepth(ownerId, ownerSession);
     const targetNodeHint = overrides.nodeId?.trim() || task.nodeId;
     const remoteTarget = resolveRemoteNodeTarget(this.nodes, targetNodeHint);
+    const callerFrom = overrides.from?.trim();
     if (remoteTarget) {
       const activeReplyContext = this.resolveActiveReplyContext?.(ownerId);
-      if (activeReplyContext && !task.replyContext) task.replyContext = activeReplyContext;
+      if (activeReplyContext && (!task.replyContext || (callerFrom && callerFrom === ownerId))) {
+        task.replyContext = activeReplyContext;
+      }
       return await this.startAndDispatchRemoteSideTask({
         target: remoteTarget,
         ownerId,
@@ -4044,7 +4062,7 @@ export class AssistantService {
     const mismatch = await this.inspectTaskCwdMismatch({ title: task.title, notes: task.notes, cwd: resolved.cwd });
     if (mismatch) this.log.warn(mismatch.message);
     const activeReplyContext = this.resolveActiveReplyContext?.(ownerId);
-    if (activeReplyContext && !task.replyContext) {
+    if (activeReplyContext && (!task.replyContext || (callerFrom && callerFrom === ownerId))) {
       task.replyContext = activeReplyContext;
     }
     return await this.startAndDispatchSideTask({
@@ -4139,6 +4157,8 @@ export class AssistantService {
       // await 结束后再同步复查一次 1:1 约束，确保不会落出重复绑定同一 sessionId 的便签。
       this.assertSessionNotAdopted(session.id);
 
+      const triggeredByMain = Boolean(input.from && input.from === mainId);
+      const replyContext = triggeredByMain ? this.resolveActiveReplyContext?.(mainId) : undefined;
       const task = this.store.createTask({
         title,
         notes,
@@ -4146,6 +4166,7 @@ export class AssistantService {
         ...(input.expectMinutes === undefined ? {} : { expectMinutes: input.expectMinutes }),
         state: initialState,
         ownerSessionId: mainId,
+        ...(replyContext ? { replyContext } : {}),
         sessionId: session.id,
         agentId: session.agentId,
         ...(session.cwd ? { cwd: session.cwd } : {}),
@@ -4168,7 +4189,6 @@ export class AssistantService {
       this.onTaskMutated?.(enriched);
       const pendingInteraction = await this.getPendingTaskInteraction(task.id).catch(() => undefined);
 
-      const triggeredByMain = Boolean(input.from && input.from === mainId);
       if (!triggeredByMain) {
         const detail = await this.buildAdoptedSignalDetail(session, task, busy, pendingInteraction);
         if (!this.stopped) {
@@ -4380,8 +4400,9 @@ export class AssistantService {
       if (remaining.length) this.pendingSignals.set(ownerId, remaining);
       else this.pendingSignals.delete(ownerId);
     }
-    for (const batch of this.queuedInjectedBatch.values()) {
+    for (const [taskId, batch] of this.queuedInjectedBatches.entries()) {
       batch.signals = batch.signals.filter(signal => signal.taskId !== task.id);
+      if (!batch.signals.length) this.queuedInjectedBatches.delete(taskId);
     }
     for (const fingerprint of [...this.recentSignals.keys()]) {
       if (fingerprint.endsWith(`:${task.id}`)) this.recentSignals.delete(fingerprint);
@@ -4615,6 +4636,8 @@ export class AssistantService {
     const task = this.store.getTask(taskId);
     if (!task) throw new RuntimeError('TASK_NOT_FOUND', `事项不存在：${taskId}`, 404);
     const ownerId = input.responderSessionId?.trim() || this.effectiveOwnerSessionId(task) || this.requireMain();
+    // 在任何 await 前同步捕获当前轮次的渠道上下文，避免异步提交期间轮次结束导致漏捕获。
+    const activeReplyContext = this.resolveActiveReplyContext?.(ownerId);
     if (task.plan) throw new RuntimeError('TASK_NOT_STARTED', '计划卡还没开工，没有可代答的侧边会话', 409);
     if (isUserStopped(task)) throw this.stoppedTaskError(task);
     const activePause = await this.resolveActiveUserPause(task);
@@ -4689,6 +4712,9 @@ export class AssistantService {
       task.closedTurnMarker = undefined;
       task.supersededBy = undefined;
       task.externalRef = undefined;
+      if (activeReplyContext && !task.replyContext) {
+        task.replyContext = activeReplyContext;
+      }
       this.store.saveTask(task);
       const enriched = this.enrichTask(task);
       this.onTaskMutated?.(enriched);
@@ -4758,6 +4784,9 @@ export class AssistantService {
     task.closedTurnMarker = undefined;
     task.supersededBy = undefined;
     task.externalRef = undefined;
+    if (activeReplyContext && !task.replyContext) {
+      task.replyContext = activeReplyContext;
+    }
     this.store.saveTask(task);
     const enriched = this.enrichTask(task);
     this.onTaskMutated?.(enriched);
@@ -5109,10 +5138,12 @@ export class AssistantService {
   addWatch(input: {
     ownerSessionId: string; name: string; command: string; cwd?: string;
     every: string; timeout?: string; mode?: 'once' | 'repeat'; cooldown?: string; expires?: string;
+    replyContext?: ChannelReplyContext;
   }): WatchRecord {
     const intervalSeconds = parseDurationSeconds(input.every, 60);
     const timeoutSeconds = parseDurationSeconds(input.timeout ?? '30s', 30);
     const cooldownSeconds = parseDurationSeconds(input.cooldown ?? '30m', 30 * 60);
+    const replyContext = input.replyContext ?? this.resolveActiveReplyContext?.(input.ownerSessionId);
     return this.store.createWatch({
       ownerSessionId: input.ownerSessionId,
       name: input.name,
@@ -5122,7 +5153,8 @@ export class AssistantService {
       timeoutSeconds: Math.max(1, timeoutSeconds),
       mode: input.mode ?? 'once',
       cooldownSeconds: Math.max(0, cooldownSeconds),
-      ...(input.expires ? { expiresAt: input.expires } : {})
+      ...(input.expires ? { expiresAt: input.expires } : {}),
+      ...(replyContext ? { replyContext } : {})
     });
   }
 
@@ -5179,14 +5211,20 @@ export class AssistantService {
         watch.failCount = 0;
         watch.fireCount += 1;
         if (watch.mode === 'once') watch.state = 'fired';
-        this.signal('needs_you', `watch：${watch.name}`, `条件满足${watch.lastOutput ? `：${watch.lastOutput}` : ''}`, undefined, undefined, { ownerSessionId: watch.ownerSessionId });
+        this.signal('needs_you', `watch：${watch.name}`, `条件满足${watch.lastOutput ? `：${watch.lastOutput}` : ''}`, undefined, undefined, {
+          ownerSessionId: watch.ownerSessionId,
+          ...(watch.replyContext ? { replyContext: watch.replyContext } : {})
+        });
       } else if (outcome.kind === 'miss') {
         // 正常 exit 1 表示条件尚未满足（静默未命中）：重置连续失败计数且不唤醒主会话。
         watch.failCount = 0;
       } else {
         watch.failCount += 1;
         if (watch.failCount >= 3) {
-          this.signal('needs_you', `watch：${watch.name}`, `脚本连续 ${watch.failCount} 次失败（${outcome.reason}）${watch.lastOutput ? `：${watch.lastOutput}` : ''}`, undefined, undefined, { ownerSessionId: watch.ownerSessionId });
+          this.signal('needs_you', `watch：${watch.name}`, `脚本连续 ${watch.failCount} 次失败（${outcome.reason}）${watch.lastOutput ? `：${watch.lastOutput}` : ''}`, undefined, undefined, {
+            ownerSessionId: watch.ownerSessionId,
+            ...(watch.replyContext ? { replyContext: watch.replyContext } : {})
+          });
         }
       }
       this.store.saveWatch(watch);

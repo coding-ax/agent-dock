@@ -24,7 +24,7 @@ import { buildApp } from './app.js';
 import { getCachedAgentModels, getVerifiedCachedAgentModelIds, invalidateAgentModelsCache } from './agent-models.js';
 import { createHandoverLookup, createLarkSessionBindingLookup } from './lark/handover-binding.js';
 import { getSessionReplyMode, LarkAgentToolCapabilityRegistry, LarkAgentToolsService, loadOrCreateGroupToolsSigningSecret, resolveActiveLarkReplyContextWithMode } from './lark/agent-tools.js';
-import { LarkTurnTracker } from './lark/turn-tracker.js';
+import { LARK_TURN_REPLY_CONTEXT_CHANNEL, LarkTurnTracker } from './lark/turn-tracker.js';
 import { toLarkBotAuthInput } from './lark/auth.js';
 import { readLarkConfigs } from './lark/config.js';
 import { createLarkCardService, createMainSessionRunningTasksProvider } from './lark/service.js';
@@ -190,10 +190,21 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     // 先串飞书工具提示，再串编排快照/动态 SuperAgent 提示，最后按开关注入所有启用的纯 XML 交互插件协议；均只影响实际发给 Agent 的文本，不改变时间线用户原话。
     sessionPrompt: async (session, prompt, origin, context) => {
       if (isStewardSession(session)) return prompt;
+      await larkTurnTracker.waitForPendingLarkDispatch(session.id);
+      await larkTurnTracker.waitForPendingSupervisionDispatch(session.id);
       const withTools = await agentTools.promptForSession(session, prompt);
       const withAssistant = assistant ? await assistant.composePrompt(session, withTools, origin, context) : withTools;
       return outputPlugins ? outputPlugins.promptForSession(session, withAssistant, origin, { taskId: context?.taskId }) : withAssistant;
     }
+  });
+  // 严格按轮次运行生命周期维护当前会话正在执行的 runtimeTaskId，确保共享主会话下
+  // 多群并发 / Web 轮次 / 异步督办轮次间的 replyContext 零串发且多跳任务家族稳定继承。
+  runtime.onTurnStart(event => {
+    larkTurnTracker.markTurnActive(event.sessionId, event.taskId);
+  });
+  runtime.onTurnEvent(event => {
+    if (event.kind === 'waiting_approval') return;
+    larkTurnTracker.clearTurnActive(event.sessionId, event.taskId);
   });
   outputPlugins = new OutputPluginService({
     config: repos.config,
@@ -203,7 +214,10 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
     askUserQuestionPromptMode: config.askUserQuestionPromptMode,
     resolveTurnChannel: (session, origin, context) => {
       if (session.source === 'lark' || origin === 'lark' || origin === 'emoji') return 'lark';
-      if (context?.taskId && larkTurnTracker.isLarkOwnedTask(context.taskId)) return 'lark';
+      if (context?.taskId) {
+        if (larkTurnTracker.isLarkOwnedTask(context.taskId)) return 'lark';
+        if (larkTurnTracker.getTurnReplyContext(context.taskId)?.replyContext.channel === 'lark') return 'lark';
+      }
       if (larkTurnTracker.isLarkSendActive(session.id)) return 'lark';
       if (larkTurnTracker.getActiveSessionReplyContext(session.id)?.channel === 'lark') return 'lark';
       return undefined;
@@ -357,9 +371,21 @@ export async function startLocalServer(options: StartLocalServerOptions = {}): P
         larkTurnTracker.getActiveSessionReplyContext(sessionId),
         getSessionReplyMode(sessionId)
       ),
+      beginSupervisionDispatch: sessionId => larkTurnTracker.beginSupervisionDispatch(sessionId),
       onSupervisionDispatched: info => {
-        if (info.replyContext) {
+        if (info.replyContext?.channel === 'lark') {
           larkTurnTracker.recordTurnReplyContext(info.runtimeTaskId, info.replyContext, info.taskIds);
+          void repos.channelMappings.save({
+            id: `${LARK_TURN_REPLY_CONTEXT_CHANNEL}:${info.runtimeTaskId}`,
+            channel: LARK_TURN_REPLY_CONTEXT_CHANNEL,
+            externalId: info.runtimeTaskId,
+            sessionId: info.ownerSessionId,
+            extra: JSON.stringify({
+              replyContext: info.replyContext,
+              ...(info.taskIds?.length ? { taskIds: info.taskIds } : {})
+            }),
+            createdAt: new Date().toISOString()
+          }).catch(() => undefined);
         }
       },
       notify: async input => {

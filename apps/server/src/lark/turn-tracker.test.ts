@@ -97,4 +97,64 @@ describe('LarkTurnTracker final delivery (#42)', () => {
       activeReplyTurns: 0
     });
   });
+
+  it('scopes getActiveSessionReplyContext strictly to the running turn and isolates Web/queued/supervision turns (#229)', async () => {
+    const tracker = new LarkTurnTracker();
+    tracker.recordTurnReplyContext('rt_a', {
+      channel: 'lark',
+      appId: 'cli_bot',
+      chatId: 'oc_group_a',
+      chatType: 'group',
+      triggerMessageId: 'om_a',
+      replyInThread: true,
+      rootTurnTaskId: 'rt_a'
+    });
+    tracker.recordTurnReplyContext('rt_b', {
+      channel: 'lark',
+      appId: 'cli_bot',
+      chatId: 'oc_group_b',
+      chatType: 'group',
+      triggerMessageId: 'om_b',
+      replyInThread: false,
+      rootTurnTaskId: 'rt_b'
+    });
+
+    // Running Group A turn -> resolves Group A and propagates threadId patch cleanly
+    tracker.markTurnActive('ses_main', 'rt_a');
+    tracker.updateTurnReplyContext('rt_a', { threadId: 'omt_a' }, 'ses_main');
+    expect(tracker.getActiveSessionReplyContext('ses_main')).toMatchObject({
+      chatId: 'oc_group_a',
+      threadId: 'omt_a',
+      rootTurnTaskId: 'rt_a'
+    });
+    expect(tracker.getActivitySnapshot().activeReplyTurns).toBe(1);
+
+    // Clearing another queued turn must NOT clear active rt_a
+    tracker.clearTurnActive('ses_main', 'rt_b');
+    expect(tracker.getActiveSessionTurn('ses_main')).toBe('rt_a');
+
+    // Web turn (no entry in turnReplyContexts) strictly returns undefined even if legacy context was set
+    tracker.setActiveSessionReplyContext('ses_main', {
+      channel: 'lark',
+      appId: 'cli_bot',
+      chatId: 'oc_group_a',
+      chatType: 'group',
+      rootTurnTaskId: 'rt_a'
+    });
+    tracker.markTurnActive('ses_main', 'rt_web');
+    expect(tracker.getActiveSessionReplyContext('ses_main')).toBeUndefined();
+
+    // Supervision dispatch barrier blocks waiters until released without marking task larkOwned
+    const releaseSup = tracker.beginSupervisionDispatch('ses_main');
+    expect(tracker.getActivitySnapshot().pendingDispatches).toBe(1);
+    let resumed = false;
+    const waitPromise = tracker.waitForPendingSupervisionDispatch('ses_main').then(() => { resumed = true; });
+    await Promise.resolve();
+    expect(resumed).toBe(false);
+    releaseSup();
+    await waitPromise;
+    expect(resumed).toBe(true);
+    expect(tracker.isLarkOwnedTask('rt_sup')).toBe(false);
+    expect(tracker.getActivitySnapshot().pendingDispatches).toBe(0);
+  });
 });

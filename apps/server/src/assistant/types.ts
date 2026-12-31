@@ -146,6 +146,8 @@ export interface WatchRecord {
   mode: WatchMode;
   cooldownSeconds: number;
   state: WatchState;
+  /** 可选外部渠道异步回复上下文（如在飞书 sessionRoute=main 轮次中创建的 watch，命中后精准回推至原群/私聊/话题）。 */
+  replyContext?: ChannelReplyContext;
   lastRunAt?: string;
   lastExitCode?: number;
   lastOutput?: string;

@@ -2,6 +2,9 @@ import { normalizeOutputPluginId, type ChannelReplyContext } from '@agent-dock/a
 
 export const larkSyncCardChannel = (appId: string) => `lark-sync-card:${appId}`;
 
+/** 持久化按 runtimeTaskId 索引的飞书回复上下文通道（防重启丢失 sessionRoute=main 异步督办路由）。 */
+export const LARK_TURN_REPLY_CONTEXT_CHANNEL = 'lark-turn-reply-context';
+
 export interface LarkGroupSendRecord {
   sessionId: string;
   appId: string;
@@ -139,6 +142,7 @@ function outputPluginCardDedupKeys(input: LarkOutputPluginCardDedupKey): string[
 export class LarkTurnTracker {
   private readonly larkOwnedTasks = new Set<string>();
   private readonly pendingDispatches = new Map<string, Set<Promise<void>>>();
+  private readonly pendingSupervisionDispatches = new Map<string, Set<Promise<void>>>();
   private readonly activeLarkSendSessions = new Map<string, number>();
   private readonly outboundMessageIds = new Set<string>();
   private readonly botMessages = new Map<string, LarkTrackedBotMessage>();
@@ -148,9 +152,11 @@ export class LarkTurnTracker {
   private readonly sentPluginCards = new Set<string>();
   private readonly sessionInitiators = new Map<string, string>();
   private readonly taskInitiators = new Map<string, string>();
-  /** 当前正在执行的飞书入站轮次回复上下文（按 sessionId 索引），供 AssistantService 派活时持久化到任务。 */
+  /** 当前正在执行的飞书入站轮次回复上下文（按 sessionId 索引），用于无 activeSessionTurns 的兼容路径。 */
   private readonly activeSessionReplyContexts = new Map<string, ChannelReplyContext>();
-  /** 异步督办轮次与来源渠道回复上下文映射（按 runtimeTaskId 索引），供 LarkTurnSyncService 精准回推。 */
+  /** 当前正在各会话上实际执行中的 runtimeTaskId（严格轮次级归属，彻底杜绝排队轮次覆盖运行中轮次或跨群/跨 Web 串发）。 */
+  private readonly activeSessionTurns = new Map<string, string>();
+  /** 飞书入站轮次与异步督办轮次的来源渠道回复上下文映射（按 runtimeTaskId 索引），供多跳任务家族与 LarkTurnSyncService 精准回推。 */
   private readonly turnReplyContexts = new Map<string, { replyContext: ChannelReplyContext; taskIds?: string[] }>();
 
   setActiveSessionReplyContext(sessionId: string | undefined, context: ChannelReplyContext): void {
@@ -166,18 +172,67 @@ export class LarkTurnTracker {
     }
   }
 
-  clearActiveSessionReplyContext(sessionId: string | undefined, rootTurnTaskId?: string): void {
+  clearActiveSessionReplyContext(sessionId: string | undefined, rootTurnTaskId?: string, triggerMessageId?: string): void {
     const sid = sessionId?.trim();
     if (!sid) return;
     const current = this.activeSessionReplyContexts.get(sid);
     if (!current) return;
-    if (rootTurnTaskId && current.rootTurnTaskId && current.rootTurnTaskId !== rootTurnTaskId) return;
+    if (rootTurnTaskId) {
+      if (current.rootTurnTaskId && current.rootTurnTaskId !== rootTurnTaskId) return;
+      if (!current.rootTurnTaskId && triggerMessageId && current.triggerMessageId !== triggerMessageId) return;
+    } else if (triggerMessageId) {
+      if (current.rootTurnTaskId || current.triggerMessageId !== triggerMessageId) return;
+    }
     this.activeSessionReplyContexts.delete(sid);
+  }
+
+  /**
+   * 标记某会话当前真正进入 running 的 runtimeTaskId：
+   * - 仅在轮次真正开始执行（onTurnStart / status=running）时调用，排队态绝不调用；
+   * - 保证共享主会话（sessionRoute=main）下并发多群 / Web / 督办轮次的 replyContext 严格按当前执行轮次隔离。
+   */
+  markTurnActive(sessionId: string | undefined, runtimeTaskId: string | undefined): void {
+    const sid = sessionId?.trim();
+    const tid = runtimeTaskId?.trim();
+    if (!sid || !tid) return;
+    if (this.activeSessionTurns.has(sid)) {
+      this.activeSessionTurns.delete(sid);
+    }
+    this.activeSessionTurns.set(sid, tid);
+    if (this.activeSessionTurns.size > MAX_TRACKED_SESSIONS) {
+      const oldest = this.activeSessionTurns.keys().next().value;
+      if (oldest) this.activeSessionTurns.delete(oldest);
+    }
+  }
+
+  clearTurnActive(sessionId: string | undefined, runtimeTaskId?: string): void {
+    const sid = sessionId?.trim();
+    if (!sid) return;
+    const current = this.activeSessionTurns.get(sid);
+    if (!current) return;
+    if (runtimeTaskId && current !== runtimeTaskId.trim()) return;
+    this.activeSessionTurns.delete(sid);
+  }
+
+  getActiveSessionTurn(sessionId: string | undefined): string | undefined {
+    const sid = sessionId?.trim();
+    return sid ? this.activeSessionTurns.get(sid) : undefined;
   }
 
   getActiveSessionReplyContext(sessionId: string | undefined): ChannelReplyContext | undefined {
     const sid = sessionId?.trim();
     if (!sid) return undefined;
+    const activeTaskId = this.activeSessionTurns.get(sid);
+    if (activeTaskId) {
+      // 严格按当前正在运行的 runtimeTaskId 解析来源回复上下文：
+      // - 若当前轮次自身带飞书 replyContext（飞书入站主轮、卡片续跑轮、飞书触发的督办轮），返回其精确上下文；
+      // - 若当前轮次是 Web / CLI / 定时任务 / 替身等非飞书轮次，严格返回 undefined，绝不借用排队或旧轮次的飞书上下文。
+      const byTask = this.turnReplyContexts.get(activeTaskId)?.replyContext;
+      if (byTask) return { ...byTask };
+      const legacy = this.activeSessionReplyContexts.get(sid);
+      if (legacy && legacy.rootTurnTaskId === activeTaskId) return { ...legacy };
+      return undefined;
+    }
     const ctx = this.activeSessionReplyContexts.get(sid);
     return ctx ? { ...ctx } : undefined;
   }
@@ -195,6 +250,30 @@ export class LarkTurnTracker {
     if (this.turnReplyContexts.size > MAX_OWNED_TASKS) {
       const oldest = this.turnReplyContexts.keys().next().value;
       if (oldest) this.turnReplyContexts.delete(oldest);
+    }
+  }
+
+  updateTurnReplyContext(
+    runtimeTaskId: string | undefined,
+    patch: Partial<ChannelReplyContext>,
+    sessionId?: string
+  ): void {
+    const tid = runtimeTaskId?.trim();
+    if (tid) {
+      const existing = this.turnReplyContexts.get(tid);
+      if (existing) {
+        this.turnReplyContexts.set(tid, {
+          ...existing,
+          replyContext: { ...existing.replyContext, ...patch }
+        });
+      }
+    }
+    const sid = sessionId?.trim();
+    if (sid) {
+      const current = this.activeSessionReplyContexts.get(sid);
+      if (current && (!tid || !current.rootTurnTaskId || current.rootTurnTaskId === tid)) {
+        this.activeSessionReplyContexts.set(sid, { ...current, ...patch });
+      }
     }
   }
 
@@ -272,6 +351,42 @@ export class LarkTurnTracker {
   async waitForPendingLarkDispatch(sessionId: string): Promise<void> {
     while (true) {
       const pending = this.pendingDispatches.get(sessionId);
+      if (!pending || pending.size === 0) return;
+      await Promise.all([...pending]);
+    }
+  }
+
+  /**
+   * 异步督办派发同步栅栏（与 beginLarkDispatch 独立，不将督办标为 larkOwned）：
+   * 消除「AssistantService.flushSignals 调用 runtime.dispatch 后、onSupervisionDispatched
+   * 写入 turnReplyContexts 之前，runtime 已抢先触发 onTurnStart」导致 sessionRoute=main
+   * 督办轮次被误判 unbound 的竞态窗口。
+   */
+  beginSupervisionDispatch(sessionId: string): () => void {
+    let release!: () => void;
+    const promise = new Promise<void>(resolve => { release = resolve; });
+    let set = this.pendingSupervisionDispatches.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.pendingSupervisionDispatches.set(sessionId, set);
+    }
+    set.add(promise);
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      release();
+      const current = this.pendingSupervisionDispatches.get(sessionId);
+      if (current) {
+        current.delete(promise);
+        if (current.size === 0) this.pendingSupervisionDispatches.delete(sessionId);
+      }
+    };
+  }
+
+  async waitForPendingSupervisionDispatch(sessionId: string): Promise<void> {
+    while (true) {
+      const pending = this.pendingSupervisionDispatches.get(sessionId);
       if (!pending || pending.size === 0) return;
       await Promise.all([...pending]);
     }
@@ -494,23 +609,29 @@ export class LarkTurnTracker {
   } {
     let pendingDispatches = 0;
     for (const pending of this.pendingDispatches.values()) pendingDispatches += pending.size;
+    for (const pending of this.pendingSupervisionDispatches.values()) pendingDispatches += pending.size;
     let activeLarkSends = 0;
     for (const count of this.activeLarkSendSessions.values()) activeLarkSends += count;
     let inFlightPluginCards = 0;
     for (const key of this.inFlightPluginCards) {
       if (key.startsWith('w:')) inFlightPluginCards += 1;
     }
+    const activeReplySessions = new Set<string>(this.activeSessionReplyContexts.keys());
+    for (const [sid, tid] of this.activeSessionTurns) {
+      if (this.turnReplyContexts.has(tid)) activeReplySessions.add(sid);
+    }
     return {
       pendingDispatches,
       activeLarkSends,
       inFlightPluginCards,
-      activeReplyTurns: this.activeSessionReplyContexts.size
+      activeReplyTurns: activeReplySessions.size
     };
   }
 
   clear(): void {
     this.larkOwnedTasks.clear();
     this.pendingDispatches.clear();
+    this.pendingSupervisionDispatches.clear();
     this.activeLarkSendSessions.clear();
     this.outboundMessageIds.clear();
     this.botMessages.clear();
@@ -521,6 +642,7 @@ export class LarkTurnTracker {
     this.sessionInitiators.clear();
     this.taskInitiators.clear();
     this.activeSessionReplyContexts.clear();
+    this.activeSessionTurns.clear();
     this.turnReplyContexts.clear();
   }
 }

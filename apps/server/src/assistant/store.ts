@@ -39,7 +39,7 @@ export const ASSISTANT_SCHEMA = `
     id TEXT PRIMARY KEY, owner_session_id TEXT NOT NULL, name TEXT NOT NULL,
     command TEXT NOT NULL, cwd TEXT, interval_seconds INTEGER NOT NULL,
     timeout_seconds INTEGER NOT NULL, mode TEXT NOT NULL, cooldown_seconds INTEGER NOT NULL,
-    state TEXT NOT NULL, last_run_at TEXT, last_exit_code INTEGER, last_output TEXT,
+    state TEXT NOT NULL, reply_context TEXT, last_run_at TEXT, last_exit_code INTEGER, last_output TEXT,
     fail_count INTEGER NOT NULL DEFAULT 0, fire_count INTEGER NOT NULL DEFAULT 0,
     expires_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
   );
@@ -242,23 +242,27 @@ const taskFromRow = (row: TaskRow): AssistantTask => {
 type WatchRow = {
   id: string; owner_session_id: string; name: string; command: string; cwd: string | null;
   interval_seconds: number; timeout_seconds: number; mode: string; cooldown_seconds: number;
-  state: string; last_run_at: string | null; last_exit_code: number | null; last_output: string | null;
+  state: string; reply_context?: string | null; last_run_at: string | null; last_exit_code: number | null; last_output: string | null;
   fail_count: number; fire_count: number; expires_at: string | null; created_at: string; updated_at: string;
 };
 
-const watchFromRow = (row: WatchRow): WatchRecord => ({
-  id: row.id, ownerSessionId: row.owner_session_id, name: row.name, command: row.command,
-  ...(row.cwd ? { cwd: row.cwd } : {}),
-  intervalSeconds: row.interval_seconds, timeoutSeconds: row.timeout_seconds,
-  mode: row.mode as WatchMode, cooldownSeconds: row.cooldown_seconds,
-  state: row.state as WatchState,
-  ...(row.last_run_at ? { lastRunAt: row.last_run_at } : {}),
-  ...(row.last_exit_code === null ? {} : { lastExitCode: row.last_exit_code }),
-  ...(row.last_output ? { lastOutput: row.last_output } : {}),
-  failCount: row.fail_count, fireCount: row.fire_count,
-  ...(row.expires_at ? { expiresAt: row.expires_at } : {}),
-  createdAt: row.created_at, updatedAt: row.updated_at
-});
+const watchFromRow = (row: WatchRow): WatchRecord => {
+  const replyContext = parseReplyContext(row.reply_context);
+  return {
+    id: row.id, ownerSessionId: row.owner_session_id, name: row.name, command: row.command,
+    ...(row.cwd ? { cwd: row.cwd } : {}),
+    intervalSeconds: row.interval_seconds, timeoutSeconds: row.timeout_seconds,
+    mode: row.mode as WatchMode, cooldownSeconds: row.cooldown_seconds,
+    state: row.state as WatchState,
+    ...(replyContext ? { replyContext } : {}),
+    ...(row.last_run_at ? { lastRunAt: row.last_run_at } : {}),
+    ...(row.last_exit_code === null ? {} : { lastExitCode: row.last_exit_code }),
+    ...(row.last_output ? { lastOutput: row.last_output } : {}),
+    failCount: row.fail_count, fireCount: row.fire_count,
+    ...(row.expires_at ? { expiresAt: row.expires_at } : {}),
+    createdAt: row.created_at, updatedAt: row.updated_at
+  };
+};
 
 type DraftRow = {
   id: string; task_id: string | null; channel: string; target: string; body: string;
@@ -350,6 +354,9 @@ export class AssistantStore {
     // 交接仪式可以在确认时换 Agent / 模型 / 思考深度：旧库补一列 JSON，历史记录按继承处理。
     const handoffColumns = new Set((this.sqlite.prepare('PRAGMA table_info(assistant_handoffs)').all() as Array<{ name: string }>).map(column => column.name));
     if (!handoffColumns.has('successor_config')) this.sqlite.exec('ALTER TABLE assistant_handoffs ADD COLUMN successor_config TEXT');
+    // Issue #229：watch 记住来源渠道回复上下文（如 sessionRoute=main 群/私聊触发创建的 watch，命中后精准回推至原聊天）。
+    const watchColumns = new Set((this.sqlite.prepare('PRAGMA table_info(assistant_watches)').all() as Array<{ name: string }>).map(column => column.name));
+    if (!watchColumns.has('reply_context')) this.sqlite.exec('ALTER TABLE assistant_watches ADD COLUMN reply_context TEXT');
   }
 
   /** SQLite 跨连接数据版本号：任意外部连接写入时递增，用于保证进程内只读缓存 100% 一致。 */
@@ -662,7 +669,7 @@ export class AssistantStore {
   createWatch(input: {
     ownerSessionId: string; name: string; command: string; cwd?: string;
     intervalSeconds: number; timeoutSeconds: number; mode: WatchMode;
-    cooldownSeconds: number; expiresAt?: string;
+    cooldownSeconds: number; expiresAt?: string; replyContext?: ChannelReplyContext;
   }): WatchRecord {
     const stamp = now();
     const watch: WatchRecord = {
@@ -670,6 +677,7 @@ export class AssistantStore {
       command: input.command, ...(input.cwd ? { cwd: input.cwd } : {}),
       intervalSeconds: input.intervalSeconds, timeoutSeconds: input.timeoutSeconds,
       mode: input.mode, cooldownSeconds: input.cooldownSeconds, state: 'active',
+      ...(input.replyContext ? { replyContext: { ...input.replyContext } } : {}),
       failCount: 0, fireCount: 0,
       ...(input.expiresAt ? { expiresAt: input.expiresAt } : {}),
       createdAt: stamp, updatedAt: stamp
@@ -690,21 +698,23 @@ export class AssistantStore {
     watch.updatedAt = now();
     this.sqlite.prepare(`INSERT INTO assistant_watches
       (id, owner_session_id, name, command, cwd, interval_seconds, timeout_seconds, mode,
-       cooldown_seconds, state, last_run_at, last_exit_code, last_output, fail_count, fire_count,
+       cooldown_seconds, state, reply_context, last_run_at, last_exit_code, last_output, fail_count, fire_count,
        expires_at, created_at, updated_at)
       VALUES (@id, @ownerSessionId, @name, @command, @cwd, @intervalSeconds, @timeoutSeconds, @mode,
-       @cooldownSeconds, @state, @lastRunAt, @lastExitCode, @lastOutput, @failCount, @fireCount,
+       @cooldownSeconds, @state, @replyContext, @lastRunAt, @lastExitCode, @lastOutput, @failCount, @fireCount,
        @expiresAt, @createdAt, @updatedAt)
       ON CONFLICT(id) DO UPDATE SET
         name = excluded.name, command = excluded.command, cwd = excluded.cwd,
         interval_seconds = excluded.interval_seconds, timeout_seconds = excluded.timeout_seconds,
         mode = excluded.mode, cooldown_seconds = excluded.cooldown_seconds, state = excluded.state,
+        reply_context = excluded.reply_context,
         last_run_at = excluded.last_run_at, last_exit_code = excluded.last_exit_code,
         last_output = excluded.last_output, fail_count = excluded.fail_count,
         fire_count = excluded.fire_count, expires_at = excluded.expires_at, updated_at = excluded.updated_at`).run({
       id: watch.id, ownerSessionId: watch.ownerSessionId, name: watch.name, command: watch.command,
       cwd: watch.cwd ?? null, intervalSeconds: watch.intervalSeconds, timeoutSeconds: watch.timeoutSeconds,
       mode: watch.mode, cooldownSeconds: watch.cooldownSeconds, state: watch.state,
+      replyContext: watch.replyContext ? JSON.stringify(watch.replyContext) : null,
       lastRunAt: watch.lastRunAt ?? null, lastExitCode: watch.lastExitCode ?? null,
       lastOutput: watch.lastOutput ?? null, failCount: watch.failCount, fireCount: watch.fireCount,
       expiresAt: watch.expiresAt ?? null, createdAt: watch.createdAt, updatedAt: watch.updatedAt

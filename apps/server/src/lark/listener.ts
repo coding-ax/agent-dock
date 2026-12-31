@@ -2639,11 +2639,12 @@ export class LarkMessageCoordinator {
       const events = state === 'steered' ? [] : eventsForRuntimeTask(sessionEvents, runtimeTask.id);
       if (state === 'completed' && hasUnresolvedToolCalls(events)) state = 'failed';
       const completed = state === 'completed';
-      const sessionRecord = (state === 'interrupted' || state === 'steered') && typeof this.runtime.getSession === 'function'
+      const sessionRecord = typeof this.runtime.getSession === 'function'
         ? await this.runtime.getSession(mapping.sessionId).catch(() => undefined)
         : undefined;
       const interruptedByRestart = state === 'interrupted'
         && isTaskInterruptedByDaemonRestart(sessionEvents, runtimeTask.id, sessionRecord);
+      const reconcileEnabledOutputPluginIds = await this.resolveEnabledOutputPluginIds(mapping.sessionId).catch(() => new Set<string>());
       const elapsedSeconds = Math.max(0, (Date.parse(runtimeTask.updatedAt) - persisted.started_at) / 1_000);
       let updated = false;
       let lastError: unknown;
@@ -2651,7 +2652,10 @@ export class LarkMessageCoordinator {
       const currentElements = state === 'steered'
         ? [{ tag: 'markdown', content: tShared(getActiveServerLocale(), 'lark.card.steeredDefault'), text_align: 'left', text_size: 'normal_v2', margin: '0px' }]
         : boundLarkCardElements(renderLarkCardElements(events, config, completed, false, {
-            ...(interruptedByRestart ? { interruptedByRestart: true } : {})
+            ...(interruptedByRestart ? { interruptedByRestart: true } : {}),
+            outputPluginRegistry: this.resolvedPluginRegistry,
+            enabledOutputPluginIds: reconcileEnabledOutputPluginIds,
+            larkPluginAdapters: this.larkPluginAdapters
           }));
       const reconcileSourceBadge = buildLarkOriginSourceBadge(undefined, persisted.badge_variant ?? 'default');
       const reconcileMentionOpenId = normalizeLarkMentionOpenId(persisted.mention_open_id, { excludeOpenId: this.botOpenId })
@@ -2745,7 +2749,10 @@ export class LarkMessageCoordinator {
             : contentRejected
               ? patchRejectedCardDelta(persisted.last_successful_elements, currentElements)
               : boundLarkCardElements(renderLarkCardElements(events, config, completed, true, {
-                  ...(interruptedByRestart ? { interruptedByRestart: true } : {})
+                  ...(interruptedByRestart ? { interruptedByRestart: true } : {}),
+                  outputPluginRegistry: this.resolvedPluginRegistry,
+                  enabledOutputPluginIds: reconcileEnabledOutputPluginIds,
+                  larkPluginAdapters: this.larkPluginAdapters
                 }));
           const replacement = await sendPersistedTaskCard(this.service, persisted, {
             state,
@@ -2806,6 +2813,37 @@ export class LarkMessageCoordinator {
           reconcile_attempts: undefined
         })
       });
+      if (completed && reconcileEnabledOutputPluginIds.size > 0) {
+        const rawFinalForPlugin = extractRawFinalText(events) || runtimeTask.finalText || '';
+        const reconciledPlugin = rawFinalForPlugin
+          ? this.resolvedPluginRegistry.parseTrailingOutput(rawFinalForPlugin, reconcileEnabledOutputPluginIds)
+          : null;
+        if (reconciledPlugin) {
+          const replyToId = persisted.reply_message_id?.trim()
+            || (persisted.root_message_id?.trim().startsWith('om_') ? persisted.root_message_id.trim() : undefined);
+          const replyInThread = Boolean(persisted.reply_in_thread);
+          const chatType = persisted.reply_message_id || persisted.thread_id || persisted.reply_in_thread !== undefined
+            ? 'group'
+            : 'p2p';
+          await this.pushOutputPluginCard({
+            config,
+            sessionId: mapping.sessionId,
+            sessionSource: sessionRecord?.source,
+            taskId: runtimeTask.id,
+            chatId: persisted.chat_id,
+            chatType,
+            ...(replyToId ? { replyToMessageId: replyToId } : {}),
+            replyInThread,
+            ...(replyInThread && persisted.thread_id ? { threadId: persisted.thread_id } : {}),
+            pluginId: reconciledPlugin.pluginId,
+            spec: reconciledPlugin.spec,
+            sourceBadge: reconcileSourceBadge,
+            ...reconcileMentionOpt
+          }).catch(error => {
+            this.log.warn({ error, sessionId: mapping.sessionId, taskId: runtimeTask.id, pluginId: reconciledPlugin.pluginId }, '飞书卡片终态对账补推交互插件卡片失败');
+          });
+        }
+      }
       this.log.info({ messageId: persisted.card_message_id, replacementMessageId: cardMessageId === persisted.card_message_id ? undefined : cardMessageId, state }, '飞书卡片终态对账完成');
     }
     return unresolved;
@@ -4915,6 +4953,36 @@ export class LarkMessageCoordinator {
     return { type: 'error', content: tShared(locale, 'lark.action.error.unsupported') };
   }
 
+  /**
+   * 卡片按钮与表情确认的会话级权限边界（Issue #104 / #229）：
+   * 当机器人配置 `sessionRoute === 'main'` 且未配置白名单时，入站消息仅放行飞书应用创建者进入共享主会话；
+   * 针对非托管群内发出的 `assistant-main` 交互卡片/回复消息，回调交互同样严格执行「仅应用创建者可操作」护栏，
+   * 防止多人大群中其他成员点击按钮或贴表情向主会话注入指令；已配置白名单或显式托管群维持原有规则不变。
+   */
+  private async isMainRouteCardOperatorAllowed(
+    config: StoredLarkConfig,
+    sessionId: string | undefined,
+    chatId: string,
+    operatorOpenId?: string,
+    operatorType?: string
+  ): Promise<boolean> {
+    if (config.sessionRoute !== 'main' || !sessionId) return true;
+    const accessRestricted = Boolean(
+      config.allowedUsers?.length
+      || config.allowedEmails?.length
+      || config.allowedUserNames?.length
+    );
+    if (accessRestricted) return true;
+    const session = await this.runtime.getSession(sessionId).catch(() => undefined);
+    if (session?.source !== 'assistant-main') return true;
+    if (await this.isHandoverBoundSession(config.appId, chatId, sessionId)) return true;
+    if (operatorType === 'app' || operatorType === 'bot') return false;
+    const cleanOperator = operatorOpenId?.trim();
+    if (!cleanOperator) return false;
+    const ownerOpenId = await this.resolveAppOwnerOpenId();
+    return Boolean(ownerOpenId && ownerOpenId === cleanOperator);
+  }
+
   private async handleOutputPluginAction(
     action: string,
     value: Record<string, unknown>,
@@ -4977,7 +5045,8 @@ export class LarkMessageCoordinator {
         ...(record.webBaseUrl ? { webBaseUrl: record.webBaseUrl } : {})
       } satisfies StoredLarkConfig);
 
-    const allowed = await this.isOperatorAllowed(botConfig, operatorOpenId, record.chatId);
+    const allowed = await this.isOperatorAllowed(botConfig, operatorOpenId, record.chatId)
+      && await this.isMainRouteCardOperatorAllowed(botConfig, record.sessionId, record.chatId, operatorOpenId, 'user');
     if (!allowed) {
       return { type: 'warning', content: tShared(locale, 'lark.plugin.warning.notAllowed') };
     }
@@ -5249,19 +5318,6 @@ export class LarkMessageCoordinator {
       clientMessageId: string;
       payload: unknown;
     }) => {
-      const groupKey = `${record.appId}:outp:${record.sessionId}`;
-      let group = this.groups.get(groupKey);
-      if (!group) {
-        group = { boundSessionId: record.sessionId, tail: Promise.resolve() };
-        this.groups.set(groupKey, group);
-      } else {
-        group.boundSessionId = record.sessionId;
-      }
-
-      const displaySummary = plugin.summarizeInteraction
-        ? plugin.summarizeInteraction(params.payload)
-        : tShared(locale, 'lark.plugin.respondedSummary', { name: plugin.name });
-
       const isHandoverTarget = (record.chatType || 'group') === 'group'
         && await this.isHandoverBoundSession(record.appId, record.chatId, record.sessionId);
       let resolvedThreadId = record.threadId?.trim() || undefined;
@@ -5298,6 +5354,21 @@ export class LarkMessageCoordinator {
           }
         }
       }
+
+      // 按 (appId, sessionId, chatId[, threadId]) 隔离交互回调分组队列与静态提示词缓存，
+      // 防止 sessionRoute=main 多群并发点击共享主会话卡片时互相冲刷当前群上下文。
+      const groupKey = `${record.appId}:outp:${record.sessionId}:${record.chatId}${resolvedThreadId ? `:${resolvedThreadId}` : ''}`;
+      let group = this.groups.get(groupKey);
+      if (!group) {
+        group = { boundSessionId: record.sessionId, tail: Promise.resolve() };
+        this.groups.set(groupKey, group);
+      } else {
+        group.boundSessionId = record.sessionId;
+      }
+
+      const displaySummary = plugin.summarizeInteraction
+        ? plugin.summarizeInteraction(params.payload)
+        : tShared(locale, 'lark.plugin.respondedSummary', { name: plugin.name });
 
       const syntheticEvent: LarkMessageEvent = {
         messageId: record.replyToMessageId || record.messageId || `outp-reply-${record.cardId}`,
@@ -5887,7 +5958,8 @@ export class LarkMessageCoordinator {
       const targetKind = pluginCard.pluginId === BUILTIN_CONFIRM_ACTION_PLUGIN_ID
         ? 'confirm_action_card' as const
         : 'ask_user_question_card' as const;
-      const allowed = await this.isReactionOperatorAllowed(config, event, pluginCard.chatId);
+      const allowed = await this.isReactionOperatorAllowed(config, event, pluginCard.chatId)
+        && await this.isMainRouteCardOperatorAllowed(config, pluginCard.sessionId, pluginCard.chatId, event.operatorId, event.operatorType);
       if (!allowed) {
         this.log.warn({ messageId: event.messageId, operatorId: event.operatorId, appId: config.appId, targetKind }, '飞书表情确认操作人未在机器人白名单中，已忽略');
         return { handled: true, outcome: 'ignored', reason: 'operator_not_allowed', targetKind, intent, emoji, messageId: event.messageId };
@@ -6099,7 +6171,8 @@ export class LarkMessageCoordinator {
       };
     }
 
-    const allowed = await this.isReactionOperatorAllowed(config, event, botTarget.chatId);
+    const allowed = await this.isReactionOperatorAllowed(config, event, botTarget.chatId)
+      && await this.isMainRouteCardOperatorAllowed(config, botTarget.sessionId, botTarget.chatId, event.operatorId, event.operatorType);
     if (!allowed) {
       this.log.warn({ messageId: event.messageId, operatorId: event.operatorId, appId: config.appId }, '飞书表情确认机器人消息操作人未授权，已忽略');
       return { handled: true, outcome: 'ignored', reason: 'operator_not_allowed', targetKind: 'bot_reply_message', intent, emoji, messageId: event.messageId };
@@ -6148,15 +6221,6 @@ export class LarkMessageCoordinator {
         });
       }
 
-      const groupKey = `${config.appId}:rconfirm:${botTarget.sessionId}`;
-      let group = this.groups.get(groupKey);
-      if (!group) {
-        group = { boundSessionId: botTarget.sessionId, tail: Promise.resolve() };
-        this.groups.set(groupKey, group);
-      } else {
-        group.boundSessionId = botTarget.sessionId;
-      }
-
       const isHandoverTarget = (botTarget.chatType || 'group') === 'group'
         && await this.isHandoverBoundSession(config.appId, botTarget.chatId, botTarget.sessionId);
       let botTargetThreadId = botTarget.threadId?.trim() || undefined;
@@ -6173,6 +6237,15 @@ export class LarkMessageCoordinator {
         });
         if (backfilled.threadId) botTargetThreadId = backfilled.threadId;
         if (!botTargetRootId && backfilled.rootId) botTargetRootId = backfilled.rootId;
+      }
+
+      const groupKey = `${config.appId}:rconfirm:${botTarget.sessionId}:${botTarget.chatId}${botTargetThreadId ? `:${botTargetThreadId}` : ''}`;
+      let group = this.groups.get(groupKey);
+      if (!group) {
+        group = { boundSessionId: botTarget.sessionId, tail: Promise.resolve() };
+        this.groups.set(groupKey, group);
+      } else {
+        group.boundSessionId = botTarget.sessionId;
       }
 
       const syntheticEvent: LarkMessageEvent = {
@@ -7457,6 +7530,22 @@ export class LarkMessageCoordinator {
       catch (error) { this.log.warn({ error, messageId: event.messageId, reactionId: toDelete }, '撤销飞书确认表情失败'); }
     };
     const initialReplyInThread = !forceMainThread && Boolean(task.forceReplyInThread || event.threadId?.trim());
+    let turnReplyContext: ChannelReplyContext = {
+      channel: 'lark',
+      appId: config.appId,
+      chatId: event.chatId,
+      chatType: event.chatType === 'p2p' ? 'p2p' : 'group',
+      triggerMessageId: event.messageId,
+      ...(initialReplyInThread && event.threadId?.trim() ? { threadId: event.threadId.trim() } : {}),
+      replyInThread: initialReplyInThread,
+      ...(!forceMainThread && event.chatType === 'group' && superagentCfg?.threadCollapse
+        ? { subtaskThreadCollapse: true }
+        : {}),
+      ...(task.mentionOpenId ? { requesterOpenId: task.mentionOpenId } : {}),
+      ...(superagentCfg?.deliveryFormat ? { deliveryFormat: superagentCfg.deliveryFormat } : {}),
+      ...(superagentCfg?.orchestratorReplyMode ? { orchestratorReplyMode: superagentCfg.orchestratorReplyMode } : {}),
+      ...(superagentCfg?.subtaskVisibility ? { subtaskVisibility: superagentCfg.subtaskVisibility } : {})
+    };
     const recordSentThreadMetadata = (sent: LarkMessageResult | undefined, inThread: boolean) => {
       if (!inThread || !sent) return;
       const sentThreadId = sent.threadId?.trim();
@@ -7469,13 +7558,20 @@ export class LarkMessageCoordinator {
       if (sentRootId && !event.rootId?.trim()) {
         event.rootId = sentRootId;
       }
-      if (updated && task.sessionId) {
-        const activeCtx = this.turnTracker?.getActiveSessionReplyContext(task.sessionId);
-        if (activeCtx && activeCtx.triggerMessageId === event.messageId && activeCtx.replyInThread && !activeCtx.threadId) {
-          this.turnTracker?.setActiveSessionReplyContext(task.sessionId, {
-            ...activeCtx,
-            threadId: sentThreadId!
-          });
+      if (updated && sentThreadId) {
+        if (turnReplyContext.replyInThread && !turnReplyContext.threadId) {
+          turnReplyContext = { ...turnReplyContext, threadId: sentThreadId };
+        }
+        if (task.runtimeTaskId) {
+          this.turnTracker?.updateTurnReplyContext(task.runtimeTaskId, { threadId: sentThreadId }, task.sessionId);
+        } else if (task.sessionId) {
+          const activeCtx = this.turnTracker?.getActiveSessionReplyContext(task.sessionId);
+          if (activeCtx && activeCtx.triggerMessageId === event.messageId && activeCtx.replyInThread && !activeCtx.threadId) {
+            this.turnTracker?.setActiveSessionReplyContext(task.sessionId, {
+              ...activeCtx,
+              threadId: sentThreadId
+            });
+          }
         }
       }
       if (
@@ -7687,7 +7783,11 @@ export class LarkMessageCoordinator {
                   ? patchRejectedCardDelta(task.lastSuccessfulElements, pending.input.elements as LarkCardElement[] | undefined)
                   : replacementActions
                     ? boundLarkCardElements(this.sessionReopenElements())
-                    : boundLarkCardElements(renderLarkCardElements(task.events, config, pending.completed, true));
+                    : boundLarkCardElements(renderLarkCardElements(task.events, config, pending.completed, true, {
+                        outputPluginRegistry: this.resolvedPluginRegistry,
+                        enabledOutputPluginIds,
+                        larkPluginAdapters: this.larkPluginAdapters
+                      }));
               const replacement = await sendTaskCard(this.service, event, {
                 state: pending.input.state,
                 sourceBadge: pending.input.sourceBadge ?? larkSourceBadge(),
@@ -7751,7 +7851,7 @@ export class LarkMessageCoordinator {
     };
     let enabledOutputPluginIds = await this.resolveEnabledOutputPluginIds(task.sessionId);
     const update = (state: 'queued' | 'running' | 'completed' | 'failed' | 'interrupted' | 'steered', completed = false) => {
-      if (config.quietReply) return Promise.resolve();
+      if (effectiveQuietReply) return Promise.resolve();
       if (timer) { clearTimeout(timer); timer = undefined; }
       const actions = state === 'steered' ? [] : this.sessionReopenActions(task, state);
       const activeLocale = getActiveServerLocale();
@@ -8156,6 +8256,7 @@ ${replyGuidance}
     if (this.runtime.dispatch) {
       task.state = 'queued';
       let runtimeTaskId: string | undefined;
+      let terminalTaskFinalText: string | undefined;
       let active = false;
       let settling = false;
       let settled = false;
@@ -8174,7 +8275,8 @@ ${replyGuidance}
         clearQueuedTimer();
         if (timer) clearTimeout(timer);
         unsubscribe();
-        this.turnTracker?.clearActiveSessionReplyContext(session.id, runtimeTaskId);
+        this.turnTracker?.clearTurnActive(session.id, runtimeTaskId);
+        this.turnTracker?.clearActiveSessionReplyContext(session.id, runtimeTaskId, event.messageId);
         task.requestUpdate = undefined;
         task.clearQueuedTimer = undefined;
         task.requestQueuedUpdate = undefined;
@@ -8206,6 +8308,30 @@ ${replyGuidance}
           }
           // 若轮次已变（用户点击了重试并启动了新一轮），本轮终态回调不得覆盖新状态。
           if (task.turn !== currentTurn) return;
+          if (runtimeTaskId && state === 'completed' && !extractRawFinalText(task.events).trim()) {
+            let fallbackFinalText = terminalTaskFinalText?.trim();
+            if (!fallbackFinalText && typeof this.runtime.getTasks === 'function') {
+              const tasks = await this.runtime.getTasks(session.id).catch(() => []);
+              const matched = tasks.find(item => item.id === runtimeTaskId);
+              if (typeof matched?.finalText === 'string' && matched.finalText.trim()) {
+                fallbackFinalText = matched.finalText.trim();
+              }
+            }
+            if (fallbackFinalText) {
+              const lastSeq = task.events.reduce((max, item) => Math.max(max, item.sequence), 0);
+              task.events = [
+                ...task.events,
+                {
+                  id: `lark-final-text-${runtimeTaskId}`,
+                  sessionId: session.id,
+                  sequence: lastSeq + 1,
+                  type: 'text',
+                  timestamp: now(),
+                  data: { role: 'assistant', text: fallbackFinalText, taskId: runtimeTaskId }
+                }
+              ];
+            }
+          }
           const hasUnrecoveredFailure = Boolean(findUnrecoveredStatusFailure(task.events));
           const resolvedState = state === 'completed' && (hasUnresolvedToolCalls(task.events) || hasUnrecoveredFailure) ? 'failed' : state;
           if (resolvedState !== state) {
@@ -8224,6 +8350,9 @@ ${replyGuidance}
         if (agentEvent.type === 'task') {
           const record = (agentEvent.data as any)?.task;
           if (!record || record.id !== runtimeTaskId) return;
+          if (typeof record.finalText === 'string' && record.finalText.trim()) {
+            terminalTaskFinalText = record.finalText;
+          }
           if (record.status === 'running') {
             clearQueuedTimer();
             active = true;
@@ -8231,6 +8360,10 @@ ${replyGuidance}
             task.state = 'running';
             task.queuedNotice = undefined;
             task.startedAt = Date.now();
+            if (runtimeTaskId) {
+              this.turnTracker?.markTurnActive(session.id, runtimeTaskId);
+              this.turnTracker?.setActiveSessionReplyContext(session.id, turnReplyContext);
+            }
             // 清除排队阶段竞态（如即将升格为 running 时点引导/取消）残留的瞬态错误提示，避免污染正式执行流。
             if (task.events.some(ev => ev.id.startsWith('lark-action-error-'))) {
               task.events = task.events.filter(ev => !ev.id.startsWith('lark-action-error-'));
@@ -8263,23 +8396,17 @@ ${replyGuidance}
       });
       const releaseLarkDispatch = this.turnTracker?.beginLarkDispatch(session.id);
       const contextInThread = !forceMainThread && Boolean(task.forceReplyInThread || event.threadId?.trim());
-      const replyContextBase: ChannelReplyContext = {
-        channel: 'lark',
-        appId: config.appId,
-        chatId: event.chatId,
-        chatType: event.chatType === 'p2p' ? 'p2p' : 'group',
-        triggerMessageId: event.messageId,
+      turnReplyContext = {
+        ...turnReplyContext,
         ...(contextInThread && event.threadId?.trim() ? { threadId: event.threadId.trim() } : {}),
-        replyInThread: contextInThread,
-        ...(!forceMainThread && event.chatType === 'group' && superagentCfg?.threadCollapse
-          ? { subtaskThreadCollapse: true }
-          : {}),
-        ...(task.mentionOpenId ? { requesterOpenId: task.mentionOpenId } : {}),
-        ...(superagentCfg?.deliveryFormat ? { deliveryFormat: superagentCfg.deliveryFormat } : {}),
-        ...(superagentCfg?.orchestratorReplyMode ? { orchestratorReplyMode: superagentCfg.orchestratorReplyMode } : {}),
-        ...(superagentCfg?.subtaskVisibility ? { subtaskVisibility: superagentCfg.subtaskVisibility } : {})
+        replyInThread: contextInThread
       };
-      this.turnTracker?.setActiveSessionReplyContext(session.id, replyContextBase);
+      // 仅当会话当前确实空闲时才预先写入临时活跃上下文（兼容同步读取 getActiveSessionReplyContext 的调用方）；
+      // 若会话正被其他群/Web 轮次占用，绝不覆盖正在执行轮次的来源上下文，防止跨群串发。
+      const preDispatchReplyContextSet = !sessionAlreadyBusy && !this.turnTracker?.getActiveSessionTurn(session.id);
+      if (preDispatchReplyContextSet) {
+        this.turnTracker?.setActiveSessionReplyContext(session.id, turnReplyContext);
+      }
       try {
         let runtimeTask: { id: string; status: string; queuedAhead?: number };
         try {
@@ -8287,10 +8414,17 @@ ${replyGuidance}
             ? await this.runtime.dispatch(session.id, prompt, 'queue', agentPrompt, riskPolicy, task.origin, task.clientMessageId)
             : await this.runtime.dispatch(session.id, prompt, 'queue', agentPrompt, riskPolicy);
           this.turnTracker?.markLarkOwnedTask(runtimeTask.id);
-          this.turnTracker?.setActiveSessionReplyContext(session.id, {
-            ...replyContextBase,
+          turnReplyContext = {
+            ...turnReplyContext,
             rootTurnTaskId: runtimeTask.id
-          });
+          };
+          this.turnTracker?.recordTurnReplyContext(runtimeTask.id, turnReplyContext);
+          if (runtimeTask.status === 'running') {
+            this.turnTracker?.markTurnActive(session.id, runtimeTask.id);
+            this.turnTracker?.setActiveSessionReplyContext(session.id, turnReplyContext);
+          } else if (preDispatchReplyContextSet) {
+            this.turnTracker?.clearActiveSessionReplyContext(session.id, undefined, event.messageId);
+          }
           if (task.mentionOpenId) {
             this.turnTracker?.recordTaskInitiator(runtimeTask.id, task.mentionOpenId);
           }
@@ -8387,6 +8521,10 @@ ${replyGuidance}
       scheduleHeartbeat();
     });
     const releaseLarkSend = this.turnTracker?.beginLarkSend(session.id);
+    const sendPreDispatchReplyContextSet = !this.turnTracker?.getActiveSessionTurn(session.id);
+    if (sendPreDispatchReplyContextSet) {
+      this.turnTracker?.setActiveSessionReplyContext(session.id, turnReplyContext);
+    }
     try {
       heartbeatActive = true;
       scheduleHeartbeat();
@@ -8429,6 +8567,9 @@ ${replyGuidance}
       }
     } finally {
       releaseLarkSend?.();
+      if (sendPreDispatchReplyContextSet) {
+        this.turnTracker?.clearActiveSessionReplyContext(session.id, undefined, event.messageId);
+      }
       heartbeatActive = false;
       if (timer) clearTimeout(timer);
       unsubscribe();

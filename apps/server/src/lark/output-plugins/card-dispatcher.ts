@@ -207,8 +207,20 @@ export async function dispatchLarkOutputPluginCard(
       : rawCard;
     const idempotencyKey = buildLarkOutputPluginCardIdempotencyKey(dedupKey);
 
-    const deliverCard = (payloadCard: Record<string, unknown>, idemKey: string) => (
-      canReply
+    const sendDirectCard = (payloadCard: Record<string, unknown>, idemKey: string) => (
+      input.service.sendInteractiveCard!({
+        ...(input.receiveIdType === 'open_id'
+          ? { receiveId: targetChatId, receiveIdType: 'open_id' as const }
+          : { chatId: targetChatId }),
+        card: payloadCard,
+        ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
+        ...(mentionOpenId ? { mentionOpenId } : {}),
+        idempotencyKey: idemKey
+      })
+    );
+
+    const deliverCard = (payloadCard: Record<string, unknown>, idemKey: string, viaReply: boolean) => (
+      viaReply
         ? input.service.replyInteractiveCard!({
             messageId: replyToMessageId!,
             card: payloadCard,
@@ -217,25 +229,37 @@ export async function dispatchLarkOutputPluginCard(
             replyInThread: Boolean(input.replyInThread),
             idempotencyKey: idemKey
           })
-        : input.service.sendInteractiveCard!({
-            ...(input.receiveIdType === 'open_id'
-              ? { receiveId: targetChatId, receiveIdType: 'open_id' as const }
-              : { chatId: targetChatId }),
-            card: payloadCard,
-            ...(input.sourceBadge ? { sourceBadge: input.sourceBadge } : {}),
-            ...(mentionOpenId ? { mentionOpenId } : {}),
-            idempotencyKey: idemKey
-          })
+        : sendDirectCard(payloadCard, idemKey)
     );
 
+    const canFallbackToDirectSend = canReply
+      && !input.requireReply
+      && !input.replyInThread
+      && typeof input.service.sendInteractiveCard === 'function';
+    let deliveredViaReply = canReply;
     let sent: LarkMessageResult;
     try {
-      sent = await deliverCard(card, idempotencyKey);
+      sent = await deliverCard(card, idempotencyKey, true && canReply);
     } catch (error) {
       if (isLarkInteractiveCardSchemaRejected(error) && adapter.buildFallbackCard) {
         const fallbackCard = withLarkCardMention(adapter.buildFallbackCard(cardBuildInput), mentionOpenId);
         const fallbackIdem = `${idempotencyKey.slice(0, 47)}-fb`;
-        sent = await deliverCard(fallbackCard, fallbackIdem);
+        sent = await deliverCard(fallbackCard, fallbackIdem, canReply);
+      } else if (canFallbackToDirectSend) {
+        // 非话题强约束场景下（普通群主流/私聊），若原触发消息不可回复（如已被撤回/删除），回退直发原聊天，避免交互卡丢失。
+        deliveredViaReply = false;
+        const directIdem = `${idempotencyKey.slice(0, 47)}-sd`;
+        try {
+          sent = await deliverCard(card, directIdem, false);
+        } catch (directError) {
+          if (isLarkInteractiveCardSchemaRejected(directError) && adapter.buildFallbackCard) {
+            const fallbackCard = withLarkCardMention(adapter.buildFallbackCard(cardBuildInput), mentionOpenId);
+            const fallbackIdem = `${idempotencyKey.slice(0, 45)}-sdfb`;
+            sent = await deliverCard(fallbackCard, fallbackIdem, false);
+          } else {
+            throw directError;
+          }
+        }
       } else {
         throw error;
       }
@@ -249,7 +273,7 @@ export async function dispatchLarkOutputPluginCard(
     }
     input.turnTracker?.markOutboundMessage(sent.messageId);
 
-    const deliveredInThread = canReply && Boolean(input.replyInThread);
+    const deliveredInThread = deliveredViaReply && Boolean(input.replyInThread);
     let resolvedThreadId = deliveredInThread
       ? (sent.threadId?.trim() || input.threadId?.trim() || undefined)
       : (input.replyInThread === false || input.forceMainThread
@@ -283,7 +307,7 @@ export async function dispatchLarkOutputPluginCard(
       ...(input.receiveIdType === 'open_id' ? { receiveId: targetChatId } : {}),
       chatType: input.chatType,
       messageId: sent.messageId,
-      ...(canReply && replyToMessageId ? { replyToMessageId } : {}),
+      ...(deliveredViaReply && replyToMessageId ? { replyToMessageId } : {}),
       ...(deliveredInThread ? { replyInThread: true } : {}),
       ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
       ...(resolvedRootId ? { rootId: resolvedRootId } : {}),
