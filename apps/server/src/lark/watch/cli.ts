@@ -1,5 +1,5 @@
 import { callDaemon, requireDaemon } from '../../session-cli.js';
-import { formatAgeDurationZh, type WatchRuleWithStats } from './rules.js';
+import { formatAgeDurationZh, resolveWatchReplyMode, type WatchRuleWithStats } from './rules.js';
 import type { WatchRuleTestResult } from './service.js';
 
 export interface LarkWatchListCliOptions {
@@ -33,8 +33,14 @@ export function formatWatchListOutput(rules: readonly WatchRuleWithStats[], llmC
     const windowLabel = rule.contextMaxAgeMinutes !== undefined
       ? `${rule.contextMessages}条/近${rule.contextMaxAgeMinutes}分`
       : `${rule.contextMessages}条/不限时间`;
+    const replyMode = resolveWatchReplyMode(rule);
+    const deliveryLabel = rule.reply === 'none'
+      ? 'none'
+      : rule.reply === 'quiet'
+        ? (rule.quietRecipientId ? `quiet->${rule.quietRecipientId}(降级:${replyMode})` : `quiet/${replyMode}`)
+        : `${rule.reply}/${replyMode}`;
     lines.push(
-      `  ${status} ${rule.id}  ${rule.name}  群=${rule.chatName || rule.chatId}  回复=${rule.reply}  上下文=${windowLabel}  命中=${rule.hitCount}`
+      `  ${status} ${rule.id}  ${rule.name}  群=${rule.chatName || rule.chatId}  回复=${deliveryLabel}  上下文=${windowLabel}  命中=${rule.hitCount}`
     );
   }
   return `${lines.join('\n')}\n`;

@@ -6368,4 +6368,544 @@ describe('Lark groupMainReplyMode: direct vs auto-new thread (#165)', () => {
     });
     coordOptIn.stop();
   });
+
+  it('delivers watch reply=quiet summaries to quietRecipientId (ou_/oc_/email) independently of global quietReply, with zero group card spam', async () => {
+    const makeEnv = (rulePatch: Record<string, unknown>, answer = '【摘要】支付接口 P99 飙升，建议检查新加坡节点。') => {
+      let listenerCb: ((event: AgentEvent) => void) | undefined;
+      const runtime = {
+        start: vi.fn(async () => session),
+        getSession: vi.fn(async () => session),
+        subscribe: vi.fn((_sid: string, cb: (event: AgentEvent) => void) => {
+          listenerCb = cb;
+          return vi.fn();
+        }),
+        send: vi.fn(async () => {
+          listenerCb?.(agentEvent(1, 'text', { text: answer }));
+          listenerCb?.(agentEvent(2, 'completed', {}));
+        }),
+        interrupt: vi.fn()
+      };
+      const service = {
+        getUserName: vi.fn(async () => '王珂'),
+        getChatName: vi.fn(async () => '线上值班群'),
+        addReaction: vi.fn(async () => ({ reactionId: 'r_q' })),
+        deleteReaction: vi.fn(async () => {}),
+        send: vi.fn(async () => ({ messageId: 'om_unexpected_card' })),
+        reply: vi.fn(async () => ({ messageId: 'om_unexpected_reply_card' })),
+        update: vi.fn(async () => ({ messageId: 'om_unexpected_update' })),
+        sendText: vi.fn(async (input: any) => ({ messageId: 'om_quiet_dm_1', chatId: input.chatId ?? 'oc_dm_chat' })),
+        replyText: vi.fn(async () => ({ messageId: 'om_quiet_group_reply_1', chatId: 'oc_watch_quiet' }))
+      };
+      const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const watchService = {
+        evaluateIncomingMessage: vi.fn(async (input: any) => ({
+          rule: {
+            id: 'watch_q1',
+            name: '关键词值班摘要',
+            botId: config.appId,
+            chatId: input.chatId,
+            chatName: '线上值班群',
+            reply: 'quiet',
+            replyMode: 'thread',
+            correlation: 'per_message',
+            ackEmoji: 'OnIt',
+            ...rulePatch
+          },
+          correlationKey: input.message.messageId,
+          prompt: '总结触发消息',
+          contextBody: '',
+          contextWindow: { injectedCount: 0, ambientInjectedCount: 0, oldestInjectedAgeSeconds: null, quotedParentExempt: false },
+          matchedSummary: '关键词命中: 线上',
+          releaseSlot: vi.fn()
+        })),
+        recordHit: vi.fn(async (hit: any) => ({ id: 'hit_1', triggeredAt: new Date().toISOString(), ...hit })),
+        updateHit: vi.fn(async () => undefined)
+      };
+      const coordinator = new LarkMessageCoordinator(
+        runtime as any,
+        service as any,
+        log,
+        () => 0,
+        'ou_bot',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        watchService as any
+      );
+      return { runtime, service, log, watchService, coordinator };
+    };
+
+    // 1) open_id recipient DM with bot global quietReply: false -> zero cards, DM sent to ou_oncall_owner
+    const dmEnv = makeEnv({ quietRecipientId: 'ou_oncall_owner', replyMode: 'thread' });
+    await dmEnv.coordinator.handle({
+      messageId: 'om_q_dm_1',
+      chatId: 'oc_watch_quiet',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '线上出现紧急阻塞' }),
+      senderOpenId: 'ou_reporter',
+      mentions: []
+    }, { ...config, quietReply: false });
+    await vi.waitFor(() => expect(dmEnv.watchService.recordHit).toHaveBeenCalledTimes(1));
+    expect(dmEnv.service.send).not.toHaveBeenCalled();
+    expect(dmEnv.service.reply).not.toHaveBeenCalled();
+    expect(dmEnv.service.update).not.toHaveBeenCalled();
+    expect(dmEnv.service.replyText).not.toHaveBeenCalled();
+    expect(dmEnv.service.sendText).toHaveBeenCalledTimes(1);
+    expect(dmEnv.service.sendText).toHaveBeenCalledWith({
+      receiveId: 'ou_oncall_owner',
+      receiveIdType: 'open_id',
+      text: expect.stringContaining('【智能值守 · 关键词值班摘要】')
+    });
+    expect(dmEnv.service.sendText.mock.calls[0]?.[0]?.text).toContain('支付接口 P99 飙升');
+    expect(dmEnv.log.info).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'lark_watch_quiet_recipient_delivered',
+        ruleId: 'watch_q1',
+        quietRecipientId: 'ou_oncall_owner',
+        receiveIdType: 'open_id'
+      }),
+      expect.any(String)
+    );
+    expect(dmEnv.watchService.recordHit).toHaveBeenCalledWith(expect.objectContaining({
+      replyPolicy: 'quiet',
+      replyMode: 'thread',
+      deliveryTarget: 'quiet_recipient',
+      quietRecipientId: 'ou_oncall_owner',
+      cardMessageId: 'om_quiet_dm_1',
+      status: 'triggered'
+    }));
+    // Prompt injected to Agent explicitly warns not to double-post in source group
+    expect(dmEnv.runtime.send.mock.calls[0]?.[2]).toContain('请勿调用 group send 往触发群重复发送摘要');
+    dmEnv.coordinator.stop();
+
+    // 2) Target group oc_* recipient -> sendText({ chatId: 'oc_oncall_room' })
+    const chatEnv = makeEnv({ quietRecipientId: 'oc_oncall_room', replyMode: 'direct' });
+    await chatEnv.coordinator.handle({
+      messageId: 'om_q_chat_1',
+      chatId: 'oc_watch_quiet',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '线上告警转发' }),
+      senderOpenId: 'ou_reporter',
+      mentions: []
+    }, { ...config, quietReply: false });
+    await vi.waitFor(() => expect(chatEnv.watchService.recordHit).toHaveBeenCalledTimes(1));
+    expect(chatEnv.service.sendText).toHaveBeenCalledWith({
+      chatId: 'oc_oncall_room',
+      text: expect.stringContaining('【智能值守 · 关键词值班摘要】')
+    });
+    chatEnv.coordinator.stop();
+
+    // 3) Email recipient -> sendText({ receiveId: 'oncall@example.com', receiveIdType: 'email' })
+    const emailEnv = makeEnv({ quietRecipientId: 'oncall@example.com', replyMode: 'quote' });
+    await emailEnv.coordinator.handle({
+      messageId: 'om_q_email_1',
+      chatId: 'oc_watch_quiet',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '线上异常' }),
+      senderOpenId: 'ou_reporter',
+      mentions: []
+    }, { ...config, quietReply: false });
+    await vi.waitFor(() => expect(emailEnv.watchService.recordHit).toHaveBeenCalledTimes(1));
+    expect(emailEnv.service.sendText).toHaveBeenCalledWith({
+      receiveId: 'oncall@example.com',
+      receiveIdType: 'email',
+      text: expect.stringContaining('支付接口 P99 飙升')
+    });
+    emailEnv.coordinator.stop();
+  });
+
+  it('degrades watch quietRecipientId failures clearly (permission error / legacy invalid ID / total failure) without silently swallowing', async () => {
+    const runDegradeCase = async (options: {
+      quietRecipientId: string;
+      replyMode: 'direct' | 'quote' | 'thread';
+      dmError?: Error;
+      fallbackError?: Error;
+    }) => {
+      let listenerCb: ((event: AgentEvent) => void) | undefined;
+      const runtime = {
+        start: vi.fn(async () => session),
+        getSession: vi.fn(async () => session),
+        subscribe: vi.fn((_sid: string, cb: (event: AgentEvent) => void) => {
+          listenerCb = cb;
+          return vi.fn();
+        }),
+        send: vi.fn(async () => {
+          listenerCb?.(agentEvent(1, 'text', { text: '紧急摘要：数据库连接池耗尽' }));
+          listenerCb?.(agentEvent(2, 'completed', {}));
+        }),
+        interrupt: vi.fn()
+      };
+      const service = {
+        getUserName: vi.fn(async () => '王珂'),
+        addReaction: vi.fn(async () => ({ reactionId: 'r_d' })),
+        deleteReaction: vi.fn(async () => {}),
+        send: vi.fn(async () => ({ messageId: 'om_card' })),
+        reply: vi.fn(async () => ({ messageId: 'om_reply' })),
+        update: vi.fn(async () => ({})),
+        sendText: vi.fn(async (input: any) => {
+          if (input.receiveId && options.dmError) throw options.dmError;
+          if (input.chatId && options.fallbackError) throw options.fallbackError;
+          return { messageId: input.receiveId ? 'om_dm' : 'om_fallback_direct', chatId: input.chatId ?? 'oc_dm' };
+        }),
+        replyText: vi.fn(async () => {
+          if (options.fallbackError) throw options.fallbackError;
+          return { messageId: 'om_fallback_reply', chatId: 'oc_grp' };
+        })
+      };
+      const log = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const watchService = {
+        evaluateIncomingMessage: vi.fn(async (input: any) => ({
+          rule: {
+            id: 'watch_deg',
+            name: '值班摘要',
+            botId: config.appId,
+            chatId: input.chatId,
+            reply: 'quiet',
+            replyMode: options.replyMode,
+            quietRecipientId: options.quietRecipientId,
+            correlation: 'per_message',
+            ackEmoji: 'OnIt'
+          },
+          correlationKey: input.message.messageId,
+          prompt: '总结',
+          contextBody: '',
+          contextWindow: { injectedCount: 0, ambientInjectedCount: 0, oldestInjectedAgeSeconds: null, quotedParentExempt: false },
+          matchedSummary: '关键词命中',
+          releaseSlot: vi.fn()
+        })),
+        recordHit: vi.fn(async (hit: any) => ({ id: 'hit_deg', triggeredAt: new Date().toISOString(), ...hit })),
+        updateHit: vi.fn(async () => undefined)
+      };
+      const coordinator = new LarkMessageCoordinator(
+        runtime as any,
+        service as any,
+        log,
+        () => 0,
+        'ou_bot',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        watchService as any
+      );
+      await coordinator.handle({
+        messageId: `om_deg_${options.replyMode}`,
+        chatId: 'oc_grp',
+        chatType: 'group',
+        messageType: 'text',
+        content: JSON.stringify({ text: '线上故障' }),
+        senderOpenId: 'ou_u1',
+        mentions: []
+      }, { ...config, quietReply: false });
+      await vi.waitFor(() => expect(watchService.recordHit).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      coordinator.stop();
+      return { service, log, watchService };
+    };
+
+    // 1) Permission error (99991672): fails fast (1 DM attempt), logs structured warn, degrades to in-group thread text
+    const permRes = await runDegradeCase({
+      quietRecipientId: 'ou_owner_perm',
+      replyMode: 'thread',
+      dmError: new LarkServiceError('LARK_OPENAPI_ERROR', 'no permission im:message:send_as_bot', 403, { upstreamCode: 99991672 })
+    });
+    expect(permRes.service.sendText).toHaveBeenCalledTimes(1); // no wasted retries on permanent permission error
+    expect(permRes.service.replyText).toHaveBeenCalledWith(expect.objectContaining({
+      messageId: 'om_deg_thread',
+      replyInThread: true,
+      text: expect.stringContaining('私信投递指定负责人失败，已降级群内回复')
+    }));
+    expect(permRes.service.replyText.mock.calls[0]?.[0]?.text).toContain('数据库连接池耗尽');
+    expect(permRes.log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'lark_watch_quiet_recipient_delivery_failed',
+        reasonCode: 'permission_denied',
+        upstreamCode: 99991672,
+        quietRecipientId: 'ou_owner_perm'
+      }),
+      expect.any(String)
+    );
+    expect(permRes.watchService.recordHit).toHaveBeenCalledWith(expect.objectContaining({
+      deliveryTarget: 'quiet_group_fallback',
+      deliveryDegraded: true,
+      deliveryDegradedReason: expect.stringContaining('缺少私信发送权限'),
+      status: 'triggered'
+    }));
+
+    // 2) Legacy invalid quietRecipientId: skips DM call, logs invalid-recipient warn, degrades to direct in-group quiet text
+    const invalidRes = await runDegradeCase({
+      quietRecipientId: 'cli_bad_bot_id',
+      replyMode: 'direct'
+    });
+    expect(invalidRes.service.replyText).not.toHaveBeenCalled();
+    expect(invalidRes.service.sendText).toHaveBeenCalledTimes(1);
+    expect(invalidRes.service.sendText).toHaveBeenCalledWith({
+      chatId: 'oc_grp',
+      text: expect.stringContaining('指定接收人无效，已降级群内回复')
+    });
+    expect(invalidRes.log.warn).toHaveBeenCalledWith(
+      expect.objectContaining({
+        event: 'lark_watch_quiet_recipient_invalid',
+        quietRecipientId: 'cli_bad_bot_id'
+      }),
+      expect.any(String)
+    );
+    expect(invalidRes.watchService.recordHit).toHaveBeenCalledWith(expect.objectContaining({
+      deliveryTarget: 'quiet_group_fallback',
+      deliveryDegraded: true,
+      replyMode: 'direct',
+      status: 'triggered'
+    }));
+
+    // 3) Total failure (both DM permission error AND fallback group reply fail): logs error & records failed hit (never swallowed)
+    const bothFailRes = await runDegradeCase({
+      quietRecipientId: 'ou_owner_down',
+      replyMode: 'quote',
+      dmError: new LarkServiceError('LARK_OPENAPI_ERROR', 'user unavailable', 400, { upstreamCode: 230013 }),
+      fallbackError: new Error('group send broken')
+    });
+    expect(bothFailRes.log.error).toHaveBeenCalled();
+    expect(bothFailRes.watchService.recordHit).toHaveBeenCalledWith(expect.objectContaining({
+      status: 'failed',
+      error: expect.stringContaining('group send broken')
+    }));
+  });
+
+  it('supports direct, quote, and thread replyMode placement for both normal watch replies and in-group quiet summaries (plus dispatch mode no-card guarantee)', async () => {
+    const runPlacement = async (options: {
+      reply: 'thread' | 'quiet';
+      replyMode?: 'direct' | 'quote' | 'thread';
+      eventThreadId?: string;
+      botGroupMainReplyMode?: 'direct' | 'thread';
+    }) => {
+      let listenerCb: ((event: AgentEvent) => void) | undefined;
+      const runtime = {
+        start: vi.fn(async () => session),
+        getSession: vi.fn(async () => session),
+        subscribe: vi.fn((_sid: string, cb: (event: AgentEvent) => void) => {
+          listenerCb = cb;
+          return vi.fn();
+        }),
+        send: vi.fn(async () => {
+          listenerCb?.(agentEvent(1, 'text', { text: '巡检结论：一切正常' }));
+          listenerCb?.(agentEvent(2, 'completed', {}));
+        }),
+        interrupt: vi.fn()
+      };
+      const service = {
+        getUserName: vi.fn(async () => 'Alice'),
+        addReaction: vi.fn(async () => ({ reactionId: 'r_p' })),
+        deleteReaction: vi.fn(async () => {}),
+        send: vi.fn(async () => ({ messageId: 'om_card_direct' })),
+        reply: vi.fn(async () => ({ messageId: 'om_card_reply' })),
+        update: vi.fn(async () => ({})),
+        sendText: vi.fn(async () => ({ messageId: 'om_text_direct' })),
+        replyText: vi.fn(async () => ({ messageId: 'om_text_reply' }))
+      };
+      const watchService = {
+        evaluateIncomingMessage: vi.fn(async (input: any) => ({
+          rule: {
+            id: 'watch_place',
+            name: '落位规则',
+            botId: config.appId,
+            chatId: input.chatId,
+            reply: options.reply,
+            ...(options.replyMode ? { replyMode: options.replyMode } : {}),
+            correlation: 'per_message',
+            ackEmoji: 'OnIt'
+          },
+          correlationKey: input.message.messageId,
+          prompt: '处理消息',
+          contextBody: '',
+          contextWindow: { injectedCount: 0, ambientInjectedCount: 0, oldestInjectedAgeSeconds: null, quotedParentExempt: false },
+          matchedSummary: '命中',
+          releaseSlot: vi.fn()
+        })),
+        recordHit: vi.fn(async (hit: any) => ({ id: 'hit_p', triggeredAt: new Date().toISOString(), ...hit })),
+        updateHit: vi.fn(async () => undefined)
+      };
+      const coordinator = new LarkMessageCoordinator(
+        runtime as any,
+        service as any,
+        { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        () => 0,
+        'ou_bot',
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        0,
+        undefined,
+        undefined,
+        undefined,
+        watchService as any
+      );
+      await coordinator.handle({
+        messageId: 'om_place_1',
+        chatId: 'oc_place_grp',
+        chatType: 'group',
+        messageType: 'text',
+        content: JSON.stringify({ text: '触发消息' }),
+        senderOpenId: 'ou_alice',
+        ...(options.eventThreadId ? { threadId: options.eventThreadId, rootId: 'om_root_0' } : {}),
+        mentions: []
+      }, {
+        ...config,
+        quietReply: false,
+        ...(options.botGroupMainReplyMode ? { groupMainReplyMode: options.botGroupMainReplyMode } : {})
+      });
+      await vi.waitFor(() => expect(watchService.recordHit).toHaveBeenCalledTimes(1), { timeout: 5_000 });
+      coordinator.stop();
+      return { service, watchService };
+    };
+
+    // Normal watch card: direct -> service.send to group main stream (even if trigger message was inside a thread!)
+    const cardDirect = await runPlacement({ reply: 'thread', replyMode: 'direct', eventThreadId: 'omt_old_thread' });
+    expect(cardDirect.service.send).toHaveBeenCalledWith(expect.objectContaining({ chatId: 'oc_place_grp' }));
+    expect(cardDirect.service.reply).not.toHaveBeenCalled();
+    expect(cardDirect.watchService.recordHit).toHaveBeenCalledWith(expect.objectContaining({ replyMode: 'direct', deliveryTarget: 'group_direct' }));
+
+    // Normal watch card: quote -> service.reply WITHOUT replyInThread (even when bot groupMainReplyMode='thread')
+    const cardQuote = await runPlacement({ reply: 'thread', replyMode: 'quote', botGroupMainReplyMode: 'thread' });
+    expect(cardQuote.service.send).not.toHaveBeenCalled();
+    expect(cardQuote.service.reply).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_place_1' }));
+    expect(cardQuote.service.reply.mock.calls[0]?.[0]).not.toHaveProperty('replyInThread');
+    expect(cardQuote.watchService.recordHit).toHaveBeenCalledWith(expect.objectContaining({ replyMode: 'quote', deliveryTarget: 'group_quote' }));
+
+    // Normal watch card: thread (and legacy reply='thread' without replyMode) -> service.reply WITH replyInThread: true
+    const cardLegacyThread = await runPlacement({ reply: 'thread' });
+    expect(cardLegacyThread.service.reply).toHaveBeenCalledWith(expect.objectContaining({ messageId: 'om_place_1', replyInThread: true }));
+    expect(cardLegacyThread.watchService.recordHit).toHaveBeenCalledWith(expect.objectContaining({ replyMode: 'thread', deliveryTarget: 'group_thread' }));
+
+    // In-group quiet summary (no quietRecipientId, bot global quietReply=false): direct / quote / thread + legacy quiet
+    const quietDirect = await runPlacement({ reply: 'quiet', replyMode: 'direct' });
+    expect(quietDirect.service.send).not.toHaveBeenCalled();
+    expect(quietDirect.service.reply).not.toHaveBeenCalled();
+    expect(quietDirect.service.replyText).not.toHaveBeenCalled();
+    expect(quietDirect.service.sendText).toHaveBeenCalledWith({ chatId: 'oc_place_grp', text: '巡检结论：一切正常' });
+
+    const quietLegacyQuote = await runPlacement({ reply: 'quiet' }); // legacy quiet without replyMode -> quote
+    expect(quietLegacyQuote.service.send).not.toHaveBeenCalled();
+    expect(quietLegacyQuote.service.reply).not.toHaveBeenCalled();
+    expect(quietLegacyQuote.service.sendText).not.toHaveBeenCalled();
+    expect(quietLegacyQuote.service.replyText).toHaveBeenCalledWith({ messageId: 'om_place_1', text: '巡检结论：一切正常' });
+
+    const quietThread = await runPlacement({ reply: 'quiet', replyMode: 'thread' });
+    expect(quietThread.service.send).not.toHaveBeenCalled();
+    expect(quietThread.service.reply).not.toHaveBeenCalled();
+    expect(quietThread.service.replyText).toHaveBeenCalledWith({ messageId: 'om_place_1', text: '巡检结论：一切正常', replyInThread: true });
+
+    // Async runtime.dispatch path with reply='quiet' & config.quietReply=false must NEVER emit a trace card on 'running' and must backfill hit via updateHit
+    let dispatchCb: ((event: AgentEvent) => void) | undefined;
+    const dispatchRuntime = {
+      start: vi.fn(async () => session),
+      getSession: vi.fn(async () => session),
+      subscribe: vi.fn((_sid: string, cb: (event: AgentEvent) => void) => {
+        dispatchCb = cb;
+        return vi.fn();
+      }),
+      send: vi.fn(async () => {}),
+      dispatch: vi.fn(async () => ({ id: 'rt_q1', status: 'queued' })),
+      interrupt: vi.fn()
+    };
+    const dispatchService = {
+      getUserName: vi.fn(async () => 'Alice'),
+      addReaction: vi.fn(async () => ({ reactionId: 'r_dp' })),
+      deleteReaction: vi.fn(async () => {}),
+      send: vi.fn(async () => ({ messageId: 'om_bad_card' })),
+      reply: vi.fn(async () => ({ messageId: 'om_bad_reply' })),
+      update: vi.fn(async () => ({})),
+      sendText: vi.fn(async () => ({ messageId: 'om_dm_async', chatId: 'oc_dm_async' })),
+      replyText: vi.fn(async () => ({ messageId: 'om_grp_async' }))
+    };
+    const dispatchWatchService = {
+      evaluateIncomingMessage: vi.fn(async (input: any) => ({
+        rule: {
+          id: 'watch_async_q',
+          name: '异步静默规则',
+          botId: config.appId,
+          chatId: input.chatId,
+          reply: 'quiet',
+          replyMode: 'thread',
+          quietRecipientId: 'ou_async_owner',
+          correlation: 'per_message',
+          ackEmoji: 'OnIt'
+        },
+        correlationKey: input.message.messageId,
+        prompt: '处理异步静默',
+        contextBody: '',
+        contextWindow: { injectedCount: 0, ambientInjectedCount: 0, oldestInjectedAgeSeconds: null, quotedParentExempt: false },
+        matchedSummary: '命中',
+        releaseSlot: vi.fn()
+      })),
+      recordHit: vi.fn(async (hit: any) => ({ id: 'hit_async_1', triggeredAt: new Date().toISOString(), ...hit })),
+      updateHit: vi.fn(async () => undefined)
+    };
+    const dispatchCoord = new LarkMessageCoordinator(
+      dispatchRuntime as any,
+      dispatchService as any,
+      { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+      () => 0,
+      'ou_bot',
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      0,
+      undefined,
+      undefined,
+      undefined,
+      dispatchWatchService as any
+    );
+    await dispatchCoord.handle({
+      messageId: 'om_async_1',
+      chatId: 'oc_async_grp',
+      chatType: 'group',
+      messageType: 'text',
+      content: JSON.stringify({ text: '异步静默触发' }),
+      senderOpenId: 'ou_alice',
+      mentions: []
+    }, { ...config, quietReply: false });
+    await vi.waitFor(() => expect(dispatchWatchService.recordHit).toHaveBeenCalledTimes(1));
+    dispatchCb?.(agentEvent(1, 'task', { task: { id: 'rt_q1', status: 'running' } }));
+    dispatchCb?.(agentEvent(2, 'text', { text: '异步摘要内容' }));
+    dispatchCb?.(agentEvent(3, 'task', { task: { id: 'rt_q1', status: 'completed' } }));
+    await vi.waitFor(() => expect(dispatchService.sendText).toHaveBeenCalledTimes(1));
+    expect(dispatchService.send).not.toHaveBeenCalled();
+    expect(dispatchService.reply).not.toHaveBeenCalled();
+    expect(dispatchService.update).not.toHaveBeenCalled();
+    expect(dispatchService.sendText).toHaveBeenCalledWith({
+      receiveId: 'ou_async_owner',
+      receiveIdType: 'open_id',
+      text: expect.stringContaining('异步摘要内容')
+    });
+    await vi.waitFor(() => expect(dispatchWatchService.updateHit).toHaveBeenCalledWith(
+      'hit_async_1',
+      expect.objectContaining({ deliveryTarget: 'quiet_recipient', cardMessageId: 'om_dm_async', status: 'triggered' })
+    ));
+    dispatchCoord.stop();
+  });
 });

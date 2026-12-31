@@ -14,11 +14,13 @@ import {
   Trash2,
   Wand2
 } from 'lucide-react';
+import { DEFAULT_LARK_ACK_REACTION_EMOJI } from '@agent-dock/agent-dock-shared';
 import {
   api,
   type LarkBotConfig,
   type WatchCorrelationMode,
   type WatchMsgType,
+  type WatchReplyMode,
   type WatchReplyPolicy,
   type WatchRuleSpec,
   type WatchRuleWithStats
@@ -38,8 +40,12 @@ import {
   extractEditableMatchFields,
   formatContextWindowBadge,
   formatWatchAgeSeconds,
+  formatWatchDeliveryTargetLabel,
+  resolveWatchReplyMode,
+  validateWatchQuietRecipientInput,
   WATCH_CONTEXT_AGE_PRESETS,
   WATCH_PROMPT_VARIABLES,
+  WATCH_REPLY_MODE_OPTIONS,
   type EditableWatchMatchFields
 } from './lark-watch-utils';
 
@@ -73,7 +79,8 @@ function buildBlankWatchSpec(bots: readonly LarkBotConfig[]): WatchRuleSpec {
       ]
     },
     reply: 'thread',
-    ackEmoji: 'EYES',
+    replyMode: 'thread',
+    ackEmoji: DEFAULT_LARK_ACK_REACTION_EMOJI,
     correlation: 'per_thread',
     promptTemplate: DEFAULT_WATCH_PROMPT_TEMPLATE,
     contextMessages: 5,
@@ -143,10 +150,14 @@ export function LarkWatchDialog({
 
   const hydrateAdvanced = (targetSpec: WatchRuleSpec, ruleId: string | null, tab?: WatchEditorTab) => {
     setEditingRuleId(ruleId);
-    setSpec(targetSpec);
+    setSpec({
+      ...targetSpec,
+      replyMode: resolveWatchReplyMode(targetSpec)
+    });
     setMatchFields(extractEditableMatchFields(targetSpec.match));
     setIgnoredSendersInput((targetSpec.ignoredSenderIds ?? []).join(', '));
     setSaveError(null);
+    setFieldError(null);
     setMode('advanced');
     if (tab) setAdvancedTab(tab);
   };
@@ -165,14 +176,18 @@ export function LarkWatchDialog({
         .split(/[,，、\n]+/)
         .map(s => s.trim())
         .filter(Boolean);
+      const trimmedQuietRecipient = spec.quietRecipientId?.trim() || undefined;
       const payload: WatchRuleSpec = {
         ...spec,
+        replyMode: resolveWatchReplyMode(spec),
+        quietRecipientId: trimmedQuietRecipient,
         ignoredSenderIds: ignoredSenderIds.length ? ignoredSenderIds : undefined
       };
       if (editingRuleId) {
         return api.updateLarkWatchRule(editingRuleId, {
           ...payload,
-          contextMaxAgeMinutes: payload.contextMaxAgeMinutes ?? null
+          contextMaxAgeMinutes: payload.contextMaxAgeMinutes ?? null,
+          quietRecipientId: trimmedQuietRecipient ?? null
         });
       }
       return api.createLarkWatchRule({ ...payload, source: payload.source ?? 'advanced' });
@@ -212,6 +227,15 @@ export function LarkWatchDialog({
       setAdvancedTab('match');
       setFieldError({ field: 'lark-watch-llm-question', message: L('已开启 LLM 精判，请填写判定问题', 'Enter the LLM classification question') });
       focusInvalidField({ fieldId: 'lark-watch-llm-question' });
+      return;
+    }
+    const quietRecipientErr = spec.reply === 'quiet' || Boolean(spec.quietRecipientId?.trim())
+      ? validateWatchQuietRecipientInput(spec.quietRecipientId, L)
+      : null;
+    if (quietRecipientErr) {
+      setAdvancedTab('delivery');
+      setFieldError({ field: 'lark-watch-quiet-recipient', message: quietRecipientErr });
+      focusInvalidField({ fieldId: 'lark-watch-quiet-recipient' });
       return;
     }
     if (spec.correlation === 'template' && !(spec.correlationTemplate ?? '').trim()) {
@@ -639,13 +663,18 @@ export function LarkWatchDialog({
                   <div className="space-y-1">
                     <span className="block text-[12px] font-medium text-zinc-700">{L('交付方式', 'Reply Policy')}</span>
                     <CustomSelect
+                      testId="lark-watch-delivery-reply-select"
                       ariaLabel={L('交付方式', 'Reply Policy')}
                       value={spec.reply}
-                      onChange={val => setSpec({ ...spec, reply: val as WatchReplyPolicy })}
+                      onChange={val => {
+                        const nextReply = val as WatchReplyPolicy;
+                        setSpec({ ...spec, reply: nextReply, replyMode: resolveWatchReplyMode(spec) });
+                        if (fieldError?.field === 'lark-watch-quiet-recipient') setFieldError(null);
+                      }}
                       options={[
-                        { value: 'thread', label: L('话题内答复（推荐）', 'Reply in thread') },
+                        { value: 'thread', label: L('群内回复（推荐）', 'Group reply (Recommended)') },
                         { value: 'quiet', label: L('安静文本 / 摘要', 'Quiet summary') },
-                        { value: 'none', label: L('只记录不回复', 'Record only (silent)') }
+                        { value: 'none', label: L('只记录不回复', 'Record only') }
                       ]}
                       className="h-10 w-full px-3 text-[12.5px] sm:h-9"
                     />
@@ -681,6 +710,88 @@ export function LarkWatchDialog({
                     />
                   </div>
                 </div>
+
+                {spec.reply !== 'none' && (() => {
+                  const activeReplyMode = resolveWatchReplyMode(spec);
+                  const activeModeOption = WATCH_REPLY_MODE_OPTIONS.find(item => item.value === activeReplyMode) ?? WATCH_REPLY_MODE_OPTIONS[2]!;
+                  const hasRecipient = spec.reply === 'quiet' && Boolean(spec.quietRecipientId?.trim());
+                  return (
+                    <div className="space-y-2 border-t border-zinc-100 pt-3" data-testid="lark-watch-reply-mode-section">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[12px] font-medium text-zinc-700">
+                          {L('回复位置', 'Reply Placement')}
+                        </span>
+                        <span className="text-[11px] text-zinc-500">
+                          {hasRecipient
+                            ? L('私信失败降级回群内时按此位置发送', 'Used if DM delivery falls back to the group')
+                            : L(activeModeOption.descZh, activeModeOption.descEn)}
+                        </span>
+                      </div>
+                      <div
+                        role="radiogroup"
+                        aria-label={L('回复位置', 'Reply Placement')}
+                        className="grid grid-cols-1 gap-1.5 sm:grid-cols-3"
+                      >
+                        {WATCH_REPLY_MODE_OPTIONS.map(modeOpt => {
+                          const active = activeReplyMode === modeOpt.value;
+                          return (
+                            <button
+                              key={modeOpt.value}
+                              type="button"
+                              role="radio"
+                              aria-checked={active}
+                              data-testid={`lark-watch-reply-mode-${modeOpt.value}`}
+                              onClick={() => setSpec({ ...spec, replyMode: modeOpt.value as WatchReplyMode })}
+                              className={`flex min-h-[44px] items-center justify-center rounded-lg border px-3 text-[12px] font-medium transition-colors sm:min-h-0 sm:h-8 ${
+                                active
+                                  ? 'border-zinc-900 bg-zinc-900 text-white'
+                                  : 'border-zinc-200 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50'
+                              }`}
+                            >
+                              {L(modeOpt.labelZh, modeOpt.labelEn)}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {spec.reply === 'quiet' && (
+                  <div className="space-y-1 border-t border-zinc-100 pt-3" data-validation-field="lark-watch-quiet-recipient">
+                    <label className="block space-y-1">
+                      <span className="text-[12px] font-medium text-zinc-700">
+                        {L('安静摘要接收人（可选）', 'Quiet Summary Recipient (Optional)')}
+                      </span>
+                      <input
+                        type="text"
+                        aria-invalid={fieldError?.field === 'lark-watch-quiet-recipient'}
+                        data-testid="lark-watch-quiet-recipient-input"
+                        value={spec.quietRecipientId ?? ''}
+                        onChange={e => {
+                          setSpec({ ...spec, quietRecipientId: e.target.value.trim() || undefined });
+                          if (fieldError?.field === 'lark-watch-quiet-recipient') setFieldError(null);
+                        }}
+                        placeholder={L('ou_xxxx / on_xxxx / oc_xxxx 或邮箱（留空则发群内）', 'ou_xxxx, on_xxxx, oc_xxxx, or email (blank = in-group)')}
+                        className={`h-10 w-full rounded-lg border bg-white px-3 font-mono text-[12px] text-zinc-900 outline-none sm:h-9 ${
+                          fieldError?.field === 'lark-watch-quiet-recipient'
+                            ? 'border-red-400 focus:border-red-500 ring-2 ring-red-500/15'
+                            : 'border-zinc-200 focus:border-zinc-400'
+                        }`}
+                      />
+                    </label>
+                    {fieldError?.field === 'lark-watch-quiet-recipient' ? (
+                      <InlineFieldError message={fieldError.message} testId="lark-watch-quiet-recipient-error"/>
+                    ) : (
+                      <p className="text-[11px] text-zinc-500">
+                        {L(
+                          '填写后将优先私信投递给指定负责人；留空或私信投递失败时自动降级回群内安静文本并记录原因。',
+                          'Sends summary via DM when filled; falls back to quiet in-group text with a logged reason if blank or undeliverable.'
+                        )}
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {spec.correlation === 'template' && (
                   <label className="block space-y-1" data-validation-field="lark-watch-correlation-template">
@@ -949,14 +1060,21 @@ export function LarkWatchDialog({
                     </p>
                   ) : (
                     <div className="max-h-[220px] space-y-1.5 overflow-y-auto">
-                      {(hitsQuery.data?.hits ?? []).map(hit => (
+                      {(hitsQuery.data?.hits ?? []).map(hit => {
+                        const deliveryLabel = formatWatchDeliveryTargetLabel(hit.deliveryTarget, hit.replyMode, L);
+                        return (
                         <div key={hit.id} className="rounded-lg border border-zinc-100 bg-zinc-50/50 px-3 py-2 text-[11.5px]">
                           <div className="flex flex-wrap items-center justify-between gap-1">
                             <span className="font-medium text-zinc-800">{hit.senderName || hit.senderId || L('群成员', 'Member')}</span>
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
                               <SettingsStatusPill tone={hit.status === 'triggered' ? 'ok' : hit.status === 'suppressed' ? 'warn' : hit.status === 'failed' ? 'error' : 'neutral'} size="xs">
                                 {hit.status}
                               </SettingsStatusPill>
+                              {deliveryLabel && (
+                                <SettingsStatusPill tone={hit.deliveryDegraded ? 'warn' : 'neutral'} size="xs">
+                                  {deliveryLabel}
+                                </SettingsStatusPill>
+                              )}
                               <span className="text-[10.5px] tabular-nums text-zinc-400">
                                 {L(`带入 ${hit.injectedContextCount} 条`, `${hit.injectedContextCount} ctx`)}
                                 {hit.oldestInjectedAgeSeconds !== null ? ` · ${formatWatchAgeSeconds(hit.oldestInjectedAgeSeconds, L)}` : ''}
@@ -964,8 +1082,12 @@ export function LarkWatchDialog({
                             </div>
                           </div>
                           <p className="mt-0.5 truncate text-zinc-600">{hit.messagePreview}</p>
+                          {hit.deliveryDegraded && hit.deliveryDegradedReason && (
+                            <p className="mt-0.5 text-[10.5px] text-amber-700">{hit.deliveryDegradedReason}</p>
+                          )}
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>

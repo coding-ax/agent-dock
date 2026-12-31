@@ -26,6 +26,7 @@ import {
   type LarkBotChatItem,
   type LarkBotConfig,
   type WatchDraftResponse,
+  type WatchReplyMode,
   type WatchReplyPolicy,
   type WatchRuleSpec,
   type WatchRuleTestResult,
@@ -42,7 +43,10 @@ import {
   computeWatchDraftDryRunFingerprint,
   FALLBACK_WATCH_TEMPLATES,
   formatContextWindowBadge,
-  summarizeWatchCondition
+  resolveWatchReplyMode,
+  summarizeWatchCondition,
+  validateWatchQuietRecipientInput,
+  WATCH_REPLY_MODE_OPTIONS
 } from './lark-watch-utils';
 
 export interface LarkWatchWizardProps {
@@ -100,6 +104,7 @@ export function LarkWatchWizard({
   const [savedRule, setSavedRule] = useState<WatchRuleWithStats | null>(null);
   const [saveError, setSaveError] = useState<string | null>(null);
   const [step1Error, setStep1Error] = useState<{ field: 'bot' | 'chat'; message: string } | null>(null);
+  const [quietRecipientError, setQuietRecipientError] = useState<string | null>(null);
 
   // 自动选择第一个可用机器人
   useEffect(() => {
@@ -192,7 +197,32 @@ export function LarkWatchWizard({
 
   const handleUpdateReply = (reply: WatchReplyPolicy) => {
     if (!draftSpec) return;
-    setDraftSpec({ ...draftSpec, reply });
+    setQuietRecipientError(null);
+    setDraftSpec({ ...draftSpec, reply, replyMode: resolveWatchReplyMode(draftSpec) });
+  };
+
+  const handleUpdateReplyMode = (replyMode: WatchReplyMode) => {
+    if (!draftSpec) return;
+    setDraftSpec({ ...draftSpec, replyMode });
+  };
+
+  const handleSaveWizardRule = (enabled: boolean) => {
+    if (!draftSpec) return;
+    const recipientErr = draftSpec.reply === 'quiet'
+      ? validateWatchQuietRecipientInput(draftSpec.quietRecipientId, L)
+      : null;
+    if (recipientErr) {
+      setQuietRecipientError(recipientErr);
+      focusInvalidField({ fieldId: 'lark-watch-wizard-quiet-recipient' });
+      return;
+    }
+    setQuietRecipientError(null);
+    const normalizedSpec: WatchRuleSpec = {
+      ...draftSpec,
+      replyMode: resolveWatchReplyMode(draftSpec),
+      quietRecipientId: draftSpec.quietRecipientId?.trim() || undefined
+    };
+    saveRuleMutation.mutate({ spec: normalizedSpec, enabled });
   };
 
   const handleTestCompleted = (result: WatchRuleTestResult) => {
@@ -217,21 +247,21 @@ export function LarkWatchWizard({
   }> = [
     {
       value: 'thread',
-      title: L('话题内答复', 'Reply in Thread'),
+      title: L('群内回复', 'Group Reply'),
       badge: L('推荐', 'Recommended'),
-      desc: L('在触发消息的话题内展开答复，不刷屏大群主消息流。', 'Replies inside the message thread to keep the main chat clean.'),
+      desc: L('在群内按所选回复位置给出完整答复（支持开话题、引用或直接发送）。', 'Post a full reply in the group using the chosen placement.'),
       icon: MessageSquareReply
     },
     {
       value: 'quiet',
       title: L('安静文本 / 摘要', 'Quiet Summary'),
-      desc: L('以克制精简文本同步摘要，可按需只发给值班负责人。', 'Sends a concise summary text, optionally to a specific owner.'),
+      desc: L('仅发精简纯文本，不发过程卡片；可指定负责人私信直达。', 'Concise plain text only, with optional DM delivery to an owner.'),
       icon: BellOff
     },
     {
       value: 'none',
       title: L('只记录不回复', 'Record Only'),
-      desc: L('纯感知建档，命中仅写入账本不发任何群消息。', 'Silent observation: logs hits without posting to the group.'),
+      desc: L('命中仅写入账本，不发任何消息。', 'Log matches silently without sending any message.'),
       icon: EyeOff
     }
   ];
@@ -797,19 +827,84 @@ export function LarkWatchWizard({
               })}
             </div>
 
+            {draftSpec.reply !== 'none' && (() => {
+              const activeReplyMode = resolveWatchReplyMode(draftSpec);
+              const activeModeOption = WATCH_REPLY_MODE_OPTIONS.find(item => item.value === activeReplyMode) ?? WATCH_REPLY_MODE_OPTIONS[2]!;
+              const hasRecipient = draftSpec.reply === 'quiet' && Boolean(draftSpec.quietRecipientId?.trim());
+              return (
+                <div className="space-y-2 border-t border-zinc-100 pt-3" data-testid="lark-watch-wizard-reply-mode">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[12px] font-medium text-zinc-700">
+                      {L('回复位置', 'Reply Placement')}
+                    </span>
+                    <span className="text-[11px] text-zinc-500">
+                      {hasRecipient
+                        ? L('私信失败降级回群内时按此位置发送', 'Used if DM delivery falls back to the group')
+                        : L(activeModeOption.descZh, activeModeOption.descEn)}
+                    </span>
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label={L('回复位置', 'Reply Placement')}
+                    className="grid grid-cols-1 gap-1.5 sm:grid-cols-3"
+                  >
+                    {WATCH_REPLY_MODE_OPTIONS.map(modeOpt => {
+                      const active = activeReplyMode === modeOpt.value;
+                      return (
+                        <button
+                          key={modeOpt.value}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          data-testid={`lark-watch-wizard-reply-mode-${modeOpt.value}`}
+                          onClick={() => handleUpdateReplyMode(modeOpt.value)}
+                          className={`flex min-h-[44px] items-center justify-center rounded-lg border px-3 text-[12px] font-medium transition-colors sm:min-h-0 sm:h-8 ${
+                            active
+                              ? 'border-zinc-900 bg-zinc-900 text-white'
+                              : 'border-zinc-200 bg-white text-zinc-700 hover:border-zinc-300 hover:bg-zinc-50'
+                          }`}
+                        >
+                          {L(modeOpt.labelZh, modeOpt.labelEn)}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              );
+            })()}
+
             {draftSpec.reply === 'quiet' && (
-              <label className="block space-y-1">
-                <span className="text-[11.5px] font-medium text-zinc-600">
-                  {L('可选：安静摘要接收人 ID（留空则在群内安静文本回复）', 'Optional quiet summary recipient ID (leave blank for quiet in-chat text)')}
-                </span>
-                <input
-                  type="text"
-                  value={draftSpec.quietRecipientId ?? ''}
-                  onChange={e => setDraftSpec({ ...draftSpec, quietRecipientId: e.target.value.trim() || undefined })}
-                  placeholder="ou_xxxxxxxxxxxxxxxx"
-                  className="h-10 w-full rounded-lg border border-zinc-200 bg-white px-3 font-mono text-[12px] text-zinc-900 outline-none focus:border-zinc-400 sm:h-8"
-                />
-              </label>
+              <div className="space-y-1" data-validation-field="lark-watch-wizard-quiet-recipient">
+                <label className="block space-y-1">
+                  <span className="text-[11.5px] font-medium text-zinc-700">
+                    {L('指定接收人（可选）', 'Quiet Summary Recipient (Optional)')}
+                  </span>
+                  <input
+                    type="text"
+                    value={draftSpec.quietRecipientId ?? ''}
+                    aria-invalid={Boolean(quietRecipientError)}
+                    data-testid="lark-watch-wizard-quiet-recipient-input"
+                    onChange={e => {
+                      setQuietRecipientError(null);
+                      setDraftSpec({ ...draftSpec, quietRecipientId: e.target.value.trim() || undefined });
+                    }}
+                    placeholder={L('ou_xxxx / on_xxxx / oc_xxxx 或邮箱（留空则发群内）', 'ou_xxxx, on_xxxx, oc_xxxx, or email (blank = in-group)')}
+                    className={`h-10 w-full rounded-lg border bg-white px-3 font-mono text-[12px] text-zinc-900 outline-none sm:h-8 ${
+                      quietRecipientError ? 'border-red-400 focus:border-red-500 ring-2 ring-red-500/15' : 'border-zinc-200 focus:border-zinc-400'
+                    }`}
+                  />
+                </label>
+                {quietRecipientError ? (
+                  <InlineFieldError message={quietRecipientError} testId="lark-watch-wizard-quiet-recipient-error"/>
+                ) : (
+                  <p className="text-[11px] text-zinc-500">
+                    {L(
+                      '填写后将优先私信投递摘要给负责人；留空或私信投递失败时自动降级回群内安静文本。',
+                      'Delivers the summary via DM when set; falls back to quiet in-group text if blank or undeliverable.'
+                    )}
+                  </p>
+                )}
+              </div>
             )}
 
             {saveError && (
@@ -903,7 +998,7 @@ export function LarkWatchWizard({
                     <button
                       type="button"
                       disabled={saveRuleMutation.isPending}
-                      onClick={() => saveRuleMutation.mutate({ spec: draftSpec, enabled: false })}
+                      onClick={() => handleSaveWizardRule(false)}
                       data-testid="lark-watch-save-disabled"
                       className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 text-[12.5px] font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 sm:min-h-0 sm:h-9"
                     >
@@ -912,7 +1007,7 @@ export function LarkWatchWizard({
                     <button
                       type="button"
                       disabled={!dryRunVerified || saveRuleMutation.isPending}
-                      onClick={() => saveRuleMutation.mutate({ spec: draftSpec, enabled: true })}
+                      onClick={() => handleSaveWizardRule(true)}
                       data-testid="lark-watch-confirm-enable"
                       className="ui-press inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-zinc-900 px-4 text-[13px] font-medium text-white transition-opacity hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-40 sm:min-h-0 sm:h-9 sm:text-[12.5px]"
                     >

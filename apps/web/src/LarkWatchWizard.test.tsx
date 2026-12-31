@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, expect, it } from 'vitest';
 import type { WatchRuleSpec, WatchRuleTestResult } from './api';
 import { TooltipProvider } from './HoverTooltip';
+import { I18nProvider } from './i18n';
 import { LarkWatchWizard } from './LarkWatchWizard';
 import { LarkWatchDialog } from './LarkWatchDialog';
 import {
@@ -13,6 +14,9 @@ import {
   DEFAULT_WATCH_PROMPT_TEMPLATE,
   extractEditableMatchFields,
   formatContextWindowBadge,
+  formatWatchDeliveryTargetLabel,
+  resolveWatchReplyMode,
+  validateWatchQuietRecipientInput,
   WATCH_CONTEXT_AGE_PRESETS
 } from './lark-watch-utils';
 import { searchSettingsItems } from './settings/settings-registry';
@@ -124,13 +128,17 @@ const sampleTestResult: WatchRuleTestResult = {
   ]
 };
 
-function renderWithProviders(node: ReturnType<typeof createElement>) {
+function renderWithProviders(node: ReturnType<typeof createElement>, locale: 'zh-CN' | 'en-US' = 'zh-CN') {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return renderToStaticMarkup(
     createElement(
-      QueryClientProvider,
-      { client: qc },
-      createElement(TooltipProvider, null, node)
+      I18nProvider,
+      { locale },
+      createElement(
+        QueryClientProvider,
+        { client: qc },
+        createElement(TooltipProvider, null, node)
+      )
     )
   );
 }
@@ -286,5 +294,117 @@ describe('LarkWatchWizard component & mandatory dry-run guard', () => {
     expect(searchSettingsItems('智能值守').some(i => i.id === 'lark-watch-wizard' && i.category === 'lark-regex')).toBe(true);
     expect(searchSettingsItems('时间窗').some(i => i.id === 'lark-watch-context-window' && i.category === 'lark-regex')).toBe(true);
     expect(searchSettingsItems('contextMaxAgeMinutes').some(i => i.id === 'lark-watch-context-window')).toBe(true);
+    expect(searchSettingsItems('quietRecipientId').some(i => i.id === 'lark-watch-advanced')).toBe(true);
+    expect(searchSettingsItems('回复位置').some(i => i.id === 'lark-watch-advanced')).toBe(true);
+  });
+
+  it('resolves replyMode with backward compatibility and validates quietRecipientId cleanly', () => {
+    const L = (zh: string) => zh;
+    expect(resolveWatchReplyMode({ reply: 'thread' })).toBe('thread');
+    expect(resolveWatchReplyMode({ reply: 'quiet' })).toBe('quote');
+    expect(resolveWatchReplyMode({ reply: 'thread', replyMode: 'direct' })).toBe('direct');
+    expect(resolveWatchReplyMode({ reply: 'quiet', replyMode: 'thread' })).toBe('thread');
+
+    expect(validateWatchQuietRecipientInput('', L)).toBeNull();
+    expect(validateWatchQuietRecipientInput('ou_owner_1', L)).toBeNull();
+    expect(validateWatchQuietRecipientInput('on_union_1', L)).toBeNull();
+    expect(validateWatchQuietRecipientInput('oc_oncall_1', L)).toBeNull();
+    expect(validateWatchQuietRecipientInput('oncall@example.com', L)).toBeNull();
+    expect(validateWatchQuietRecipientInput('cli_bot_1', L)).toBeTruthy();
+    expect(validateWatchQuietRecipientInput('invalid recipient', L)).toBeTruthy();
+
+    expect(formatWatchDeliveryTargetLabel('quiet_recipient', 'thread', L)).toBe('私信已投递');
+    expect(formatWatchDeliveryTargetLabel('quiet_group_fallback', 'quote', L)).toBe('私信失败 · 已降级群内');
+    expect(formatWatchDeliveryTargetLabel('group_direct', 'direct', L)).toBe('直接发送');
+  });
+
+  it('renders direct/quote/thread reply placement and quiet recipient input in Step 3 & Advanced Delivery tab with zero native controls and zero virtual default options', () => {
+    const quietDraft: WatchRuleSpec = {
+      ...sampleDraft,
+      reply: 'quiet',
+      replyMode: 'direct',
+      quietRecipientId: 'ou_oncall_owner'
+    };
+
+    // Wizard Step 3 with quiet + direct
+    const wizardHtml = renderWithProviders(
+      createElement(LarkWatchWizard, {
+        bots: [],
+        llmConfigured: false,
+        initialStep: 3,
+        initialDraft: quietDraft,
+        initialTestResult: sampleTestResult,
+        onOpenLarkSettings: noop,
+        onOpenAdvancedEdit: noop,
+        onSavedRule: noop
+      })
+    );
+    expect(wizardHtml).toContain('data-testid="lark-watch-wizard-reply-mode"');
+    expect(wizardHtml).toContain('data-testid="lark-watch-wizard-reply-mode-direct"');
+    expect(wizardHtml).toContain('data-testid="lark-watch-wizard-reply-mode-quote"');
+    expect(wizardHtml).toContain('data-testid="lark-watch-wizard-reply-mode-thread"');
+    expect(wizardHtml).toContain('data-testid="lark-watch-wizard-quiet-recipient-input"');
+    expect(wizardHtml).toContain('value="ou_oncall_owner"');
+    // Concrete active state on 'direct' radio (no virtual default option)
+    const directBtn = wizardHtml.match(/<button[^>]*data-testid="lark-watch-wizard-reply-mode-direct"[^>]*>/);
+    expect(directBtn?.[0]).toContain('aria-checked="true"');
+    expect(wizardHtml).not.toMatch(/<select(?:\s|>)/i);
+    expect(wizardHtml).not.toMatch(/<input[^>]*type="radio"/i);
+    expect(wizardHtml).not.toContain('跟随默认');
+
+    // Wizard Step 3 hides reply placement when reply === 'none'
+    const noneHtml = renderWithProviders(
+      createElement(LarkWatchWizard, {
+        bots: [],
+        llmConfigured: false,
+        initialStep: 3,
+        initialDraft: { ...sampleDraft, reply: 'none' },
+        initialTestResult: sampleTestResult,
+        onOpenLarkSettings: noop,
+        onOpenAdvancedEdit: noop,
+        onSavedRule: noop
+      })
+    );
+    expect(noneHtml).not.toContain('data-testid="lark-watch-wizard-reply-mode"');
+    expect(noneHtml).not.toContain('data-testid="lark-watch-wizard-quiet-recipient-input"');
+
+    // Advanced Delivery tab renders replyMode + quietRecipientId in both zh-CN and en-US (zero CJK leak in en-US)
+    const advZhHtml = renderWithProviders(
+      createElement(LarkWatchDialog, {
+        bots: [],
+        initialMode: 'advanced',
+        initialAdvancedTab: 'delivery',
+        initialSpec: { ...quietDraft, replyMode: undefined }, // legacy quiet without replyMode -> resolves concretely to 'quote'
+        onOpenLarkSettings: noop
+      }),
+      'zh-CN'
+    );
+    expect(advZhHtml).toContain('data-testid="lark-watch-reply-mode-direct"');
+    expect(advZhHtml).toContain('data-testid="lark-watch-reply-mode-quote"');
+    expect(advZhHtml).toContain('data-testid="lark-watch-reply-mode-thread"');
+    expect(advZhHtml).toContain('data-testid="lark-watch-quiet-recipient-input"');
+    const quoteBtn = advZhHtml.match(/<button[^>]*data-testid="lark-watch-reply-mode-quote"[^>]*>/);
+    expect(quoteBtn?.[0]).toContain('aria-checked="true"');
+    expect(advZhHtml).not.toMatch(/<select(?:\s|>)/i);
+
+    const advEnHtml = renderWithProviders(
+      createElement(LarkWatchDialog, {
+        bots: [],
+        initialMode: 'advanced',
+        initialAdvancedTab: 'delivery',
+        initialSpec: {
+          ...quietDraft,
+          name: 'On-call watch',
+          description: 'Alert summary',
+          chatName: 'SRE On-Call',
+          promptTemplate: 'Summarize {{text}}'
+        },
+        onOpenLarkSettings: noop
+      }),
+      'en-US'
+    );
+    expect(advEnHtml).toContain('Reply Placement');
+    expect(advEnHtml).toContain('Quiet Summary Recipient (Optional)');
+    expect(/[\u4e00-\u9fff]/.test(advEnHtml), `Advanced Delivery en-US leaked CJK: ${advEnHtml}`).toBe(false);
   });
 });

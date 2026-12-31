@@ -1428,12 +1428,12 @@ const RAW_SETTINGS_SEARCH_ITEMS: readonly RawSettingsSearchItem[] = [
   {
     id: 'lark-watch-advanced',
     kind: 'field',
-    titleBi: ['智能值守高级规则编辑器（卡片字段 / LLM 精判 / 限流护栏）', 'Smart Watch Advanced Editor (Card Field / LLM Judge / Guardrails)'],
-    descriptionBi: ['精细编辑匹配条件树、LLM 判定阈值、话题/静默/只记录交付策略与冷却/并发护栏', 'Fine-tune match condition trees, LLM judge threshold, thread/quiet/none delivery, and rate/concurrency guardrails'],
+    titleBi: ['智能值守高级规则编辑器（卡片字段 / 回复位置 / 静默私信）', 'Smart Watch Advanced Editor (Card Field / Placement / Quiet DM)'],
+    descriptionBi: ['精细编辑匹配条件树、LLM 判定阈值、直接/引用/话题回复位置、安静摘要接收人私信与冷却/并发护栏', 'Fine-tune match rules, LLM judge threshold, direct/quote/thread reply placement, quiet summary DM recipient, and rate guardrails'],
     breadcrumbBi: ['群消息自动触发 › 智能值守 › 高级编辑', 'Regex Triggers › Smart Watch › Advanced Edit'],
     category: 'lark-regex',
     fieldAnchor: 'lark-watch-advanced',
-    keywords: ['高级编辑', '卡片字段', 'LLM精判', '置信阈值', '冷却', '并发上限', '一键停用', 'cardField', 'WatchLlmJudge', 'cooldownSeconds', 'allowBots', 'advanced watch']
+    keywords: ['高级编辑', '卡片字段', 'LLM精判', '置信阈值', '冷却', '并发上限', '一键停用', '回复位置', '直接发送', '引用回复', '开话题回复', '安静摘要', '接收人', '私信投递', 'cardField', 'WatchLlmJudge', 'cooldownSeconds', 'allowBots', 'replyMode', 'quietRecipientId', 'direct', 'quote', 'thread', 'advanced watch']
   },
   {
     id: 'lark-regex',

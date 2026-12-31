@@ -13,12 +13,15 @@ import {
   LarkWatchService,
   larkWatchRulesConfigKey,
   parseAndValidateWizardLlmOutput,
+  parseWatchQuietRecipient,
   registerLarkWatchRoutes,
+  resolveWatchReplyMode,
   selectWatchContextWindow,
   specUsesLlm,
   splitLlm,
   validateRuleSpec,
   validateWatchPattern,
+  validateWatchQuietRecipient,
   WATCH_WIZARD_SAFE_DEFAULTS,
   WATCH_WIZARD_TEMPLATES,
   WatchLlmJudge,
@@ -719,5 +722,148 @@ describe('Watch dry-run test, Fastify routes, guardrails, and CLI output', () =>
     });
     expect(planAfterRelease).toBeDefined();
     planAfterRelease?.releaseSlot();
+  });
+
+  it('validates quietRecipientId & replyMode, preserves legacy rules, and supports clearing quietRecipientId via PATCH', async () => {
+    expect(parseWatchQuietRecipient(undefined)).toBeUndefined();
+    expect(parseWatchQuietRecipient('   ')).toBeUndefined();
+    expect(parseWatchQuietRecipient('ou_oncall_1')).toEqual({ receiveId: 'ou_oncall_1', receiveIdType: 'open_id' });
+    expect(parseWatchQuietRecipient('on_union_1')).toEqual({ receiveId: 'on_union_1', receiveIdType: 'union_id' });
+    expect(parseWatchQuietRecipient('oc_oncall_chat')).toEqual({ receiveId: 'oc_oncall_chat', receiveIdType: 'chat_id' });
+    expect(parseWatchQuietRecipient('oncall@example.com')).toEqual({ receiveId: 'oncall@example.com', receiveIdType: 'email' });
+    expect(parseWatchQuietRecipient('cli_bot_not_recipient')).toBeNull();
+    expect(parseWatchQuietRecipient('invalid user')).toBeNull();
+    expect(validateWatchQuietRecipient('cli_bot_not_recipient').valid).toBe(false);
+
+    // Backward-compatible replyMode resolution
+    expect(resolveWatchReplyMode({ reply: 'thread' })).toBe('thread');
+    expect(resolveWatchReplyMode({ reply: 'quiet' })).toBe('quote');
+    expect(resolveWatchReplyMode({ reply: 'thread', replyMode: 'direct' })).toBe('direct');
+    expect(resolveWatchReplyMode({ reply: 'thread', replyMode: 'quote' })).toBe('quote');
+    expect(resolveWatchReplyMode({ reply: 'quiet', replyMode: 'thread' })).toBe('thread');
+
+    // Wizard safe defaults: thread placement + concrete OnIt ack emoji
+    expect(WATCH_WIZARD_SAFE_DEFAULTS.replyMode).toBe('thread');
+    expect(WATCH_WIZARD_SAFE_DEFAULTS.ackEmoji).toBe('OnIt');
+
+    const draftWithQuote = buildTemplateWatchDraft({
+      botId: 'cli_1',
+      chatId: 'oc_1',
+      templateId: 'keyword_duty',
+      preferredReplyMode: 'quote',
+      llmConfigured: false
+    });
+    expect(draftWithQuote.spec.reply).toBe('quiet');
+    expect(draftWithQuote.spec.replyMode).toBe('quote');
+    expect(draftWithQuote.spec.ackEmoji).toBe('OnIt');
+
+    const llmDirectDraft = parseAndValidateWizardLlmOutput(
+      JSON.stringify({
+        name: '直发告警',
+        reply: 'thread',
+        replyMode: 'direct',
+        match: { type: 'keyword', keywords: ['P0'], mode: 'any' },
+        promptTemplate: '处理 {{text}}'
+      }),
+      { botId: 'cli_1', chatId: 'oc_1' }
+    );
+    expect(llmDirectDraft.spec.replyMode).toBe('direct');
+
+    const configRepo = createMemoryConfigRepo();
+    // Seed a legacy rule with missing replyMode and legacy unvalidated quietRecipientId -> must still load (never silently dropped)
+    await configRepo.set(larkWatchRulesConfigKey, JSON.stringify([{
+      id: 'watch_legacy_quiet',
+      name: '旧版静默规则',
+      enabled: true,
+      botId: 'cli_1',
+      chatId: 'oc_1',
+      match: { type: 'keyword', keywords: ['回滚'], mode: 'any' },
+      reply: 'quiet',
+      quietRecipientId: 'legacy_bad_id',
+      correlation: 'per_thread',
+      promptTemplate: '处理 {{text}}',
+      contextMessages: 5,
+      allowBots: false,
+      cooldownSeconds: 60,
+      maxNewCasesPerHour: 10,
+      maxTurnsPerCase: 5,
+      maxConcurrentWatchSessions: 5,
+      createdAt: '2026-10-01T00:00:00.000Z',
+      updatedAt: '2026-10-01T00:00:00.000Z'
+    }]));
+
+    const watchService = new LarkWatchService({ config: configRepo, now: () => BASE_TIME });
+    const loadedLegacy = await watchService.listRules();
+    expect(loadedLegacy).toHaveLength(1);
+    expect(loadedLegacy[0]?.id).toBe('watch_legacy_quiet');
+    expect(loadedLegacy[0]?.replyMode).toBeUndefined();
+    expect(resolveWatchReplyMode(loadedLegacy[0]!)).toBe('quote');
+
+    const app = Fastify();
+    registerLarkWatchRoutes(app, { watchService });
+
+    // Reject invalid quietRecipientId on create
+    const badRecipientRes = await app.inject({
+      method: 'POST',
+      url: '/api/lark/watch/rules',
+      payload: {
+        name: '非法接收人',
+        botId: 'cli_1',
+        chatId: 'oc_1',
+        match: { type: 'keyword', keywords: ['故障'] },
+        reply: 'quiet',
+        replyMode: 'direct',
+        quietRecipientId: 'cli_not_a_user'
+      }
+    });
+    expect(badRecipientRes.statusCode).toBe(400);
+
+    // Reject invalid replyMode on create
+    const badReplyModeRes = await app.inject({
+      method: 'POST',
+      url: '/api/lark/watch/rules',
+      payload: {
+        name: '非法回复位置',
+        botId: 'cli_1',
+        chatId: 'oc_1',
+        match: { type: 'keyword', keywords: ['故障'] },
+        reply: 'thread',
+        replyMode: 'popup'
+      }
+    });
+    expect(badReplyModeRes.statusCode).toBe(400);
+
+    // Create valid quiet rule with ou_ recipient & direct fallback placement, then clear quietRecipientId via PATCH null
+    const createOk = await app.inject({
+      method: 'POST',
+      url: '/api/lark/watch/rules',
+      payload: {
+        name: '值班负责人私信',
+        botId: 'cli_1',
+        chatId: 'oc_1',
+        match: { type: 'keyword', keywords: ['线上故障'] },
+        reply: 'quiet',
+        replyMode: 'direct',
+        quietRecipientId: 'ou_oncall_lead'
+      }
+    });
+    expect(createOk.statusCode).toBe(201);
+    const createdRule = createOk.json().rule;
+    expect(createdRule.replyMode).toBe('direct');
+    expect(createdRule.quietRecipientId).toBe('ou_oncall_lead');
+
+    const cliList = formatWatchListOutput(await watchService.listRules(), true);
+    expect(cliList).toContain('quiet->ou_oncall_lead(降级:direct)');
+
+    const clearRecipient = await app.inject({
+      method: 'PATCH',
+      url: `/api/lark/watch/rules/${createdRule.id}`,
+      payload: { quietRecipientId: null, replyMode: 'quote' }
+    });
+    expect(clearRecipient.statusCode).toBe(200);
+    expect(clearRecipient.json().rule.quietRecipientId).toBeUndefined();
+    expect(clearRecipient.json().rule.replyMode).toBe('quote');
+
+    await app.close();
   });
 });

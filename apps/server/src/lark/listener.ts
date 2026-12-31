@@ -113,8 +113,13 @@ import {
 import {
   extractCardFields,
   parseLarkCreateTimeMs,
+  parseWatchQuietRecipient,
+  resolveWatchReplyMode,
   type LarkWatchService,
-  type WatchIncomingDispatchPlan
+  type ResolvedWatchQuietRecipient,
+  type WatchHitDeliveryTarget,
+  type WatchIncomingDispatchPlan,
+  type WatchReplyMode
 } from './watch/index.js';
 import {
   executeFastModeCommand,
@@ -374,7 +379,18 @@ type LarkTask = {
   /** 正则 `every_match` 命中已有话题会话时需复用的既有会话 ID（避免把 `boundSessionId` 永久钉死在普通 `thread:*` 分组上）。 */
   regexExistingSessionId?: string;
   /** 命中飞书智能值守（Watch）规则时的派发上下文。 */
-  watchTrigger?: WatchIncomingDispatchPlan & { messagePreview: string; senderName?: string };
+  watchTrigger?: WatchIncomingDispatchPlan & { messagePreview: string; senderName?: string; chatName?: string };
+  /** 智能值守本轮实际投递结果（用于写入命中账本与异步 dispatch 终态回填）。 */
+  watchDelivery?: {
+    deliveryTarget: WatchHitDeliveryTarget;
+    replyMode: WatchReplyMode;
+    quietRecipientId?: string;
+    degraded?: boolean;
+    degradedReason?: string;
+    messageId?: string;
+  };
+  /** 异步 runtime.dispatch 路径下已写入的命中账本 ID，供终态回调回填真实投递结果。 */
+  watchHitId?: string;
   /** 值守 Case 会话的额度感知与 429 自动热备上下文（与侧边任务共用同一解析和熔断器）。 */
   watchFailover?: {
     resolved: WatchCaseRoutingResolution;
@@ -1035,15 +1051,349 @@ async function sendQuietFinalReply(
   return await service.sendText({ chatId: event.chatId, text: content });
 }
 
+const WATCH_QUIET_PERMISSION_UPSTREAM_CODES = new Set([99991672]);
+const WATCH_QUIET_UNAVAILABLE_UPSTREAM_CODES = new Set([230001, 230002, 230006, 230013, 230027, 41050, 99991663, 99991668]);
+
+function classifyWatchQuietRecipientFailure(error: unknown): {
+  code: 'permission_denied' | 'recipient_unavailable' | 'delivery_failed';
+  retryable: boolean;
+  reasonText: string;
+  upstreamCode?: number;
+  detail: string;
+} {
+  const upstreamCode = error instanceof LarkServiceError && error.details?.upstreamCode !== undefined
+    ? Number(error.details.upstreamCode)
+    : undefined;
+  const statusCode = error instanceof LarkServiceError ? error.statusCode : undefined;
+  const detail = error instanceof Error ? error.message : String(error);
+  if (
+    (upstreamCode !== undefined && WATCH_QUIET_PERMISSION_UPSTREAM_CODES.has(upstreamCode))
+    || statusCode === 403
+    || /permission|forbidden|im:message:send_as_bot/i.test(detail)
+  ) {
+    return {
+      code: 'permission_denied',
+      retryable: false,
+      reasonText: '机器人缺少私信发送权限或应用权限不足',
+      ...(upstreamCode !== undefined && Number.isFinite(upstreamCode) ? { upstreamCode } : {}),
+      detail
+    };
+  }
+  if (
+    (upstreamCode !== undefined && WATCH_QUIET_UNAVAILABLE_UPSTREAM_CODES.has(upstreamCode))
+    || statusCode === 400
+    || statusCode === 404
+    || /invalid.*receive_id|not in chat|availability|not found|INVALID_CHAT_ID|INVALID_RECEIVE_ID_TYPE/i.test(detail)
+  ) {
+    return {
+      code: 'recipient_unavailable',
+      retryable: false,
+      reasonText: '指定接收人不可达、ID 失效或不在机器人可用范围内',
+      ...(upstreamCode !== undefined && Number.isFinite(upstreamCode) ? { upstreamCode } : {}),
+      detail
+    };
+  }
+  return {
+    code: 'delivery_failed',
+    retryable: true,
+    reasonText: '私信投递失败',
+    ...(upstreamCode !== undefined && Number.isFinite(upstreamCode) ? { upstreamCode } : {}),
+    detail
+  };
+}
+
+function formatWatchQuietRecipientText(input: {
+  ruleName: string;
+  chatName?: string;
+  senderName?: string;
+  text: string;
+  sameChat: boolean;
+}): string {
+  const body = input.text.trim() || '（Agent 未返回最终输出）';
+  if (input.sameChat || body.startsWith('【智能值守')) return body;
+  const contextParts = [input.chatName?.trim(), input.senderName?.trim()].filter(Boolean);
+  const suffix = contextParts.length ? ` ${contextParts.join(' · ')}` : '';
+  return `【智能值守 · ${input.ruleName}】${suffix}\n${body}`;
+}
+
+interface WatchQuietDeliveryContext {
+  appId: string;
+  ruleId: string;
+  ruleName: string;
+  chatName?: string;
+  senderName?: string;
+  replyMode: WatchReplyMode;
+  quietRecipientId?: string;
+  forceReplyInThread?: boolean;
+  forceMainThread?: boolean;
+  replyInThreadOverride?: boolean;
+  forceDirectSend?: boolean;
+}
+
+interface WatchQuietDeliveryResult {
+  sent?: LarkMessageResult;
+  delivery: NonNullable<LarkTask['watchDelivery']>;
+  deliveredInGroup: boolean;
+  recipient?: ResolvedWatchQuietRecipient;
+}
+
+async function sendQuietFinalReplyWithRetry(
+  service: Pick<LarkCardService, 'sendText' | 'replyText'>,
+  event: LarkMessageEvent,
+  text: string,
+  log?: { warn: (...args: any[]) => void },
+  forceReplyInThread?: boolean,
+  forceMainThread?: boolean,
+  replyInThreadOverride?: boolean,
+  forceDirectSend?: boolean
+): Promise<LarkMessageResult | undefined> {
+  const maxAttempts = 3;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await sendQuietFinalReply(
+        service,
+        event,
+        text,
+        log,
+        forceReplyInThread,
+        forceMainThread,
+        replyInThreadOverride,
+        forceDirectSend
+      );
+    } catch (error) {
+      lastError = error;
+      if (attempt < maxAttempts) {
+        const delay = isLarkMessageRateLimit(error) ? larkRateLimitBackoffMs(attempt) : attempt * 500;
+        log?.warn({ error, attempt, chatId: event.chatId, messageId: event.messageId }, '发送静默终态回复失败，准备重试');
+        await new Promise(resolve => setTimeout(resolve, delay));
+      }
+    }
+  }
+  throw lastError;
+}
+
+/**
+ * 智能值守 `reply: "quiet"` 统一投递入口：
+ * - 填写了合法 `quietRecipientId`：优先通过机器人私信（或定向群 `oc_*`）发送精简摘要，零触发群刷屏；
+ * - 留空：按规则 `replyMode`（direct / quote / thread）在触发群内发送纯文本静默回复；
+ * - 接收人格式失效、缺少权限、不可达或重试耗尽：记录结构化告警日志并清晰降级回群内安静文本回复（绝不静默吞掉）；
+ * - 若降级群内回复仍失败，则向上抛错以便任务标记失败并写入命中账本。
+ */
+async function deliverWatchQuietFinalReply(
+  service: Pick<LarkCardService, 'sendText' | 'replyText'>,
+  event: LarkMessageEvent,
+  text: string,
+  ctx: WatchQuietDeliveryContext,
+  log?: { info: (...args: any[]) => void; warn: (...args: any[]) => void; error?: (...args: any[]) => void }
+): Promise<WatchQuietDeliveryResult> {
+  const content = text.trim() || '（Agent 未返回最终输出）';
+  const rawRecipient = ctx.quietRecipientId?.trim();
+
+  if (!rawRecipient) {
+    const sent = await sendQuietFinalReplyWithRetry(
+      service,
+      event,
+      content,
+      log,
+      ctx.forceReplyInThread,
+      ctx.forceMainThread,
+      ctx.replyInThreadOverride,
+      ctx.forceDirectSend
+    );
+    return {
+      sent,
+      delivery: {
+        deliveryTarget: 'quiet_group',
+        replyMode: ctx.replyMode,
+        ...(sent?.messageId ? { messageId: sent.messageId } : {})
+      },
+      deliveredInGroup: true
+    };
+  }
+
+  const parsedRecipient = parseWatchQuietRecipient(rawRecipient);
+  if (!parsedRecipient) {
+    const degradedReason = '接收人 ID 格式无效，已降级为群内安静文本回复';
+    log?.warn(
+      {
+        event: 'lark_watch_quiet_recipient_invalid',
+        appId: ctx.appId,
+        ruleId: ctx.ruleId,
+        ruleName: ctx.ruleName,
+        chatId: event.chatId,
+        messageId: event.messageId,
+        quietRecipientId: rawRecipient,
+        replyMode: ctx.replyMode
+      },
+      '飞书智能值守安静摘要接收人 ID 格式无效，降级为群内安静文本回复'
+    );
+    const fallbackText = `【值守摘要 · 指定接收人无效，已降级群内回复】\n${content}`;
+    const sent = await sendQuietFinalReplyWithRetry(
+      service,
+      event,
+      fallbackText,
+      log,
+      ctx.forceReplyInThread,
+      ctx.forceMainThread,
+      ctx.replyInThreadOverride,
+      ctx.forceDirectSend
+    );
+    return {
+      sent,
+      delivery: {
+        deliveryTarget: 'quiet_group_fallback',
+        replyMode: ctx.replyMode,
+        quietRecipientId: rawRecipient,
+        degraded: true,
+        degradedReason,
+        ...(sent?.messageId ? { messageId: sent.messageId } : {})
+      },
+      deliveredInGroup: true
+    };
+  }
+
+  const sameChat = parsedRecipient.receiveIdType === 'chat_id' && parsedRecipient.receiveId === event.chatId;
+  const dmText = formatWatchQuietRecipientText({
+    ruleName: ctx.ruleName,
+    chatName: ctx.chatName,
+    senderName: ctx.senderName,
+    text: content,
+    sameChat
+  });
+
+  const maxDmAttempts = 3;
+  let lastDmError: unknown;
+  let lastClassification: ReturnType<typeof classifyWatchQuietRecipientFailure> | undefined;
+  for (let attempt = 1; attempt <= maxDmAttempts; attempt++) {
+    try {
+      const sent = await service.sendText({
+        ...(parsedRecipient.receiveIdType === 'chat_id'
+          ? { chatId: parsedRecipient.receiveId }
+          : { receiveId: parsedRecipient.receiveId, receiveIdType: parsedRecipient.receiveIdType }),
+        text: dmText
+      });
+      log?.info(
+        {
+          event: 'lark_watch_quiet_recipient_delivered',
+          appId: ctx.appId,
+          ruleId: ctx.ruleId,
+          ruleName: ctx.ruleName,
+          chatId: event.chatId,
+          messageId: event.messageId,
+          quietRecipientId: parsedRecipient.receiveId,
+          receiveIdType: parsedRecipient.receiveIdType,
+          sentMessageId: sent.messageId
+        },
+        '飞书智能值守安静摘要已投递至指定接收人'
+      );
+      return {
+        sent,
+        delivery: {
+          deliveryTarget: 'quiet_recipient',
+          replyMode: ctx.replyMode,
+          quietRecipientId: parsedRecipient.receiveId,
+          degraded: false,
+          ...(sent.messageId ? { messageId: sent.messageId } : {})
+        },
+        deliveredInGroup: sameChat,
+        recipient: parsedRecipient
+      };
+    } catch (error) {
+      lastDmError = error;
+      lastClassification = classifyWatchQuietRecipientFailure(error);
+      if (!lastClassification.retryable || attempt >= maxDmAttempts) {
+        break;
+      }
+      const delay = isLarkMessageRateLimit(error) ? larkRateLimitBackoffMs(attempt) : attempt * 500;
+      log?.warn(
+        {
+          event: 'lark_watch_quiet_recipient_retry',
+          appId: ctx.appId,
+          ruleId: ctx.ruleId,
+          quietRecipientId: parsedRecipient.receiveId,
+          receiveIdType: parsedRecipient.receiveIdType,
+          attempt,
+          error
+        },
+        '飞书智能值守安静摘要私信投递失败，准备重试'
+      );
+      await new Promise(resolve => setTimeout(resolve, delay));
+    }
+  }
+
+  const failure = lastClassification ?? classifyWatchQuietRecipientFailure(lastDmError);
+  const degradedReason = `${failure.reasonText}（${failure.detail}）`;
+  log?.warn(
+    {
+      event: 'lark_watch_quiet_recipient_delivery_failed',
+      appId: ctx.appId,
+      ruleId: ctx.ruleId,
+      ruleName: ctx.ruleName,
+      chatId: event.chatId,
+      messageId: event.messageId,
+      quietRecipientId: parsedRecipient.receiveId,
+      receiveIdType: parsedRecipient.receiveIdType,
+      reasonCode: failure.code,
+      ...(failure.upstreamCode !== undefined ? { upstreamCode: failure.upstreamCode } : {}),
+      replyMode: ctx.replyMode,
+      error: lastDmError
+    },
+    '飞书智能值守安静摘要投递指定接收人失败，降级为群内安静文本回复'
+  );
+
+  const fallbackText = `【值守摘要 · 私信投递指定负责人失败，已降级群内回复】\n${content}`;
+  try {
+    const sent = await sendQuietFinalReplyWithRetry(
+      service,
+      event,
+      fallbackText,
+      log,
+      ctx.forceReplyInThread,
+      ctx.forceMainThread,
+      ctx.replyInThreadOverride,
+      ctx.forceDirectSend
+    );
+    return {
+      sent,
+      delivery: {
+        deliveryTarget: 'quiet_group_fallback',
+        replyMode: ctx.replyMode,
+        quietRecipientId: parsedRecipient.receiveId,
+        degraded: true,
+        degradedReason,
+        ...(sent?.messageId ? { messageId: sent.messageId } : {})
+      },
+      deliveredInGroup: true
+    };
+  } catch (fallbackError) {
+    log?.error?.(
+      {
+        event: 'lark_watch_quiet_fallback_failed',
+        appId: ctx.appId,
+        ruleId: ctx.ruleId,
+        chatId: event.chatId,
+        messageId: event.messageId,
+        quietRecipientId: parsedRecipient.receiveId,
+        dmError: lastDmError,
+        fallbackError
+      },
+      '飞书智能值守安静摘要私信失败且降级群内回复亦失败'
+    );
+    throw fallbackError;
+  }
+}
+
 /** 终态失败交付：静默模式下改为文本，否则发送失败卡片。返回 message_id（静默模式为空串）。 */
 async function deliverTaskFailure(
   service: Pick<LarkCardService, 'send' | 'reply' | 'sendText' | 'replyText'>,
   event: LarkMessageEvent,
   config: Pick<StoredLarkConfig, 'quietReply'>,
   input: Omit<Parameters<LarkCardService['send']>[0], 'chatId'> & { replyInThread?: boolean; forceMainThread?: boolean; forceDirectSend?: boolean },
-  log?: { warn: (...args: any[]) => void }
+  log?: { info: (...args: any[]) => void; warn: (...args: any[]) => void; error?: (...args: any[]) => void },
+  watchQuiet?: { ctx: WatchQuietDeliveryContext; onOutcome?: (outcome: NonNullable<LarkTask['watchDelivery']>) => void }
 ): Promise<{ messageId: string }> {
-  if (config.quietReply) {
+  if (config.quietReply || watchQuiet) {
     // markdown 转纯文本：去掉 <> 包裹的 HTML 标签与 markdown 强调符号。
     const markdown = typeof input.markdown === 'string' ? input.markdown : '';
     const text = markdown
@@ -1052,6 +1402,22 @@ async function deliverTaskFailure(
       .replace(/`/g, '')
       .replace(/\n{3,}/g, '\n\n')
       .trim() || '（AgentDock 处理失败）';
+    if (watchQuiet) {
+      const outcome = await deliverWatchQuietFinalReply(
+        service,
+        event,
+        text,
+        {
+          ...watchQuiet.ctx,
+          forceReplyInThread: input.replyInThread ?? watchQuiet.ctx.forceReplyInThread,
+          forceMainThread: input.forceMainThread ?? watchQuiet.ctx.forceMainThread,
+          forceDirectSend: input.forceDirectSend ?? watchQuiet.ctx.forceDirectSend
+        },
+        log
+      );
+      watchQuiet.onOutcome?.(outcome.delivery);
+      return { messageId: '' };
+    }
     await sendQuietFinalReply(service, event, text, log, input.replyInThread, input.forceMainThread, undefined, input.forceDirectSend);
     return { messageId: '' };
   }
@@ -2719,7 +3085,8 @@ export class LarkMessageCoordinator {
     if (!this.cardMappings || !task.sessionId || !task.cardMessageId || !task.startedAt) return;
     const cardTaskName = task.taskDisplayName ?? formatLarkCardTaskName(task.prompt, task.regexTrigger);
     const hasThread = Boolean(task.event.threadId?.trim());
-    const defaultForceMain = task.regexTrigger?.replyMode === 'main' || Boolean(task.handoverForceMainThread);
+    const watchReplyMode = task.watchTrigger ? resolveWatchReplyMode(task.watchTrigger.rule) : undefined;
+    const defaultForceMain = task.regexTrigger?.replyMode === 'main' || Boolean(task.handoverForceMainThread) || watchReplyMode === 'direct';
     const effectiveForceMain = task.replyMode === 'thread' ? false : defaultForceMain;
     const forceMainFromThread = effectiveForceMain && (hasThread || Boolean(task.forceSendInMainStream));
     const resolvedReplyInThread = task.replyMode
@@ -3503,6 +3870,8 @@ export class LarkMessageCoordinator {
                 oldestInjectedAgeSeconds: plan.contextWindow.oldestInjectedAgeSeconds,
                 quotedParentExempt: plan.contextWindow.quotedParentExempt,
                 replyPolicy: 'none',
+                replyMode: resolveWatchReplyMode(plan.rule),
+                deliveryTarget: 'recorded_only',
                 status: 'recorded_only'
               });
               plan.releaseSlot();
@@ -3512,10 +3881,18 @@ export class LarkMessageCoordinator {
               );
               return;
             }
-            matchedWatch = { ...plan, messagePreview: watchText.slice(0, 120), ...(senderName ? { senderName } : {}) };
+            matchedWatch = { ...plan, messagePreview: watchText.slice(0, 120), ...(senderName ? { senderName } : {}), ...(chatName ? { chatName } : {}) };
             shouldWake = true;
             this.log.info(
-              { messageId: event.messageId, chatId: event.chatId, appId: config.appId, ruleId: plan.rule.id, reply: plan.rule.reply },
+              {
+                messageId: event.messageId,
+                chatId: event.chatId,
+                appId: config.appId,
+                ruleId: plan.rule.id,
+                reply: plan.rule.reply,
+                replyMode: resolveWatchReplyMode(plan.rule),
+                ...(plan.rule.quietRecipientId ? { quietRecipientId: plan.rule.quietRecipientId } : {})
+              },
               '飞书群消息命中智能值守规则，自动唤起机器人'
             );
           }
@@ -3704,6 +4081,13 @@ export class LarkMessageCoordinator {
       }
     }
 
+    const watchReplyMode = matchedWatch ? resolveWatchReplyMode(matchedWatch.rule) : undefined;
+    const watchHasQuietRecipient = Boolean(matchedWatch?.rule.reply === 'quiet' && matchedWatch.rule.quietRecipientId?.trim());
+    const watchWillReplyInThread = Boolean(
+      matchedWatch
+      && !watchHasQuietRecipient
+      && (watchReplyMode === 'thread' || (watchReplyMode === 'quote' && Boolean(event.threadId?.trim())))
+    );
     const groupKey = isSideChat
       ? `side-chat:${event.chatId}:${existingSideThread ? existingSideThread.key : triggerRootId}`
       : (watchGroupKey ?? regexGroupKey ?? (resolvedHandover ? `${event.chatId}:handover` : (autoMainThreadGroupKey ?? mainGroupKey)));
@@ -3711,7 +4095,9 @@ export class LarkMessageCoordinator {
       && !continueRegexThread
       && event.chatType === 'group'
       && Boolean(this.configRepository)
-      && Boolean(event.threadId?.trim() || isSideChat || autoMainReplyThread || matchedWatch?.rule.reply === 'thread');
+      && (matchedWatch
+        ? watchWillReplyInThread
+        : Boolean(event.threadId?.trim() || isSideChat || autoMainReplyThread));
     const explicitThreadRootId = autoMainThreadRootId
       || (event.threadId?.trim() ? (event.rootId?.trim() || event.messageId) : event.messageId);
     const shareableExplicitGroupKey = !resolvedHandover
@@ -3781,7 +4167,8 @@ export class LarkMessageCoordinator {
       state: 'queued',
       events: [],
       turn: 0,
-      ...(isSideChat || matchedRegex?.rule.replyMode === 'thread' || matchedWatch?.rule.reply === 'thread' || Boolean(continueRegexThread) || autoMainReplyThread ? { forceReplyInThread: true } : {}),
+      ...(isSideChat || matchedRegex?.rule.replyMode === 'thread' || watchReplyMode === 'thread' || Boolean(continueRegexThread) || autoMainReplyThread ? { forceReplyInThread: true } : {}),
+      ...(watchReplyMode === 'direct' ? { forceSendInMainStream: true } : {}),
       ...(autoMainReplyThread ? { autoMainReplyThread: true } : {}),
       ...(autoMainThreadRootId ? { autoMainThreadRootId } : {}),
       ...(existingAutoMainThread?.sessionId ? { preferredSessionId: existingAutoMainThread.sessionId } : {}),
@@ -3953,14 +4340,24 @@ export class LarkMessageCoordinator {
           }
         }
         try {
-          await this.watchService?.recordHit({
+          const resolvedWatchMode = task.watchDelivery?.replyMode ?? resolveWatchReplyMode(task.watchTrigger.rule);
+          const fallbackDeliveryTarget: WatchHitDeliveryTarget = task.watchTrigger.rule.reply === 'quiet'
+            ? (task.watchTrigger.rule.quietRecipientId?.trim() ? 'quiet_recipient' : 'quiet_group')
+            : resolvedWatchMode === 'direct'
+              ? 'group_direct'
+              : resolvedWatchMode === 'thread'
+                ? 'group_thread'
+                : 'group_quote';
+          const deliveredMsgId = task.watchDelivery?.messageId ?? task.cardMessageId;
+          const recordedRecipient = task.watchDelivery?.quietRecipientId ?? task.watchTrigger.rule.quietRecipientId?.trim();
+          const recordedHit = await this.watchService?.recordHit({
             ruleId: task.watchTrigger.rule.id,
             ruleName: task.watchTrigger.rule.name,
             botId: config.appId,
             chatId: event.chatId,
             messageId: event.messageId,
             ...(task.sessionId ? { sessionId: task.sessionId } : {}),
-            ...(task.cardMessageId ? { cardMessageId: task.cardMessageId } : {}),
+            ...(deliveredMsgId ? { cardMessageId: deliveredMsgId } : {}),
             ...(event.senderOpenId ? { senderId: event.senderOpenId } : {}),
             ...(task.watchTrigger.senderName ? { senderName: task.watchTrigger.senderName } : {}),
             messagePreview: task.watchTrigger.messagePreview,
@@ -3972,9 +4369,15 @@ export class LarkMessageCoordinator {
             oldestInjectedAgeSeconds: task.watchTrigger.contextWindow.oldestInjectedAgeSeconds,
             quotedParentExempt: task.watchTrigger.contextWindow.quotedParentExempt,
             replyPolicy: task.watchTrigger.rule.reply,
+            replyMode: resolvedWatchMode,
+            deliveryTarget: task.watchDelivery?.deliveryTarget ?? fallbackDeliveryTarget,
+            ...(recordedRecipient ? { quietRecipientId: recordedRecipient } : {}),
+            ...(task.watchDelivery?.degraded ? { deliveryDegraded: true } : {}),
+            ...(task.watchDelivery?.degradedReason ? { deliveryDegradedReason: task.watchDelivery.degradedReason } : {}),
             status: task.state === 'failed' ? 'failed' : 'triggered',
             ...(task.failureReason ? { error: task.failureReason } : {})
           });
+          if (recordedHit?.id) task.watchHitId = recordedHit.id;
         } finally {
           task.watchTrigger.releaseSlot();
         }
@@ -6945,12 +7348,38 @@ export class LarkMessageCoordinator {
         ? '用户开启了侧边对话，但未输入具体问题。请简短说明侧边对话已就绪，用户可在本话题中继续提问。'
         : await this.buildEmptyMessageFallback(event, config);
     }
-    const forceMainThread = task.regexTrigger?.replyMode === 'main' || Boolean(task.handoverForceMainThread);
+    const watchReplyMode = task.watchTrigger ? resolveWatchReplyMode(task.watchTrigger.rule) : undefined;
+    const watchForceDirect = watchReplyMode === 'direct';
+    const watchQuietReply = task.watchTrigger?.rule.reply === 'quiet';
+    const watchQuietRecipientRaw = watchQuietReply ? task.watchTrigger?.rule.quietRecipientId?.trim() || undefined : undefined;
+    const forceMainThread = task.regexTrigger?.replyMode === 'main' || Boolean(task.handoverForceMainThread) || watchForceDirect;
     const replyDeliveryOpt = task.forceReplyInThread
       ? { replyInThread: true }
-      : forceMainThread
-        ? { replyInThread: false, forceMainThread: true, ...(task.forceSendInMainStream ? { forceDirectSend: true } : {}) }
-        : {};
+      : watchForceDirect
+        ? { forceMainThread: true, forceDirectSend: true }
+        : forceMainThread
+          ? { replyInThread: false, forceMainThread: true, ...(task.forceSendInMainStream ? { forceDirectSend: true } : {}) }
+          : {};
+    const effectiveFailureConfig = watchQuietReply ? { ...config, quietReply: true } : config;
+    const watchQuietFailureOpt = watchQuietReply && task.watchTrigger
+      ? {
+          ctx: {
+            appId: config.appId,
+            ruleId: task.watchTrigger.rule.id,
+            ruleName: task.watchTrigger.rule.name,
+            chatName: task.watchTrigger.chatName || task.watchTrigger.rule.chatName || event.chatId,
+            senderName: task.watchTrigger.senderName,
+            replyMode: watchReplyMode ?? 'quote',
+            ...(watchQuietRecipientRaw ? { quietRecipientId: watchQuietRecipientRaw } : {}),
+            forceReplyInThread: task.forceReplyInThread,
+            forceMainThread,
+            forceDirectSend: task.forceSendInMainStream
+          },
+          onOutcome: (outcome: NonNullable<LarkTask['watchDelivery']>) => {
+            task.watchDelivery = outcome;
+          }
+        }
+      : undefined;
     let prompt = task.prompt;
     let cardTaskName = task.taskDisplayName ?? formatLarkCardTaskName(prompt, task.regexTrigger);
     const larkSourceBadge = () => buildLarkOriginSourceBadge(undefined, this.larkOriginBadgeVariantForTask(task));
@@ -7043,9 +7472,9 @@ export class LarkMessageCoordinator {
           task.state = 'failed'; task.retryable = false; task.startedAt = Date.now();
           task.failureReason = error instanceof Error ? error.message : String(error);
           const failureCopy = formatLarkAllowlistFailureMessage(error, config.appId);
-          const card = await deliverTaskFailure(this.service, event, config, { state: 'failed', retryable: false, sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: failureCopy.title, markdown: failureCopy.markdown, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...replyDeliveryOpt }, this.log);
+          const card = await deliverTaskFailure(this.service, event, effectiveFailureConfig, { state: 'failed', retryable: false, sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: failureCopy.title, markdown: failureCopy.markdown, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...replyDeliveryOpt }, this.log, watchQuietFailureOpt);
           if (card.messageId) task.cardMessageId = card.messageId;
-          if (reactionId && !config.quietReply) await this.service.deleteReaction(event.messageId, reactionId).catch(() => undefined);
+          if (reactionId && !effectiveFailureConfig.quietReply) await this.service.deleteReaction(event.messageId, reactionId).catch(() => undefined);
           return;
         }
       }
@@ -7100,9 +7529,9 @@ export class LarkMessageCoordinator {
           } catch (error) {
             task.state = 'failed'; task.retryable = false; task.startedAt = Date.now();
             task.failureReason = error instanceof Error ? error.message : String(error);
-            const card = await deliverTaskFailure(this.service, event, config, { state: 'failed', retryable: false, sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: 'Agent 协作身份校验失败', markdown: `**无法验证发起交接的 Agent。**\n\n${error instanceof Error ? error.message : String(error)}`, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...replyDeliveryOpt }, this.log);
+            const card = await deliverTaskFailure(this.service, event, effectiveFailureConfig, { state: 'failed', retryable: false, sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: 'Agent 协作身份校验失败', markdown: `**无法验证发起交接的 Agent。**\n\n${error instanceof Error ? error.message : String(error)}`, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...replyDeliveryOpt }, this.log, watchQuietFailureOpt);
             if (card.messageId) task.cardMessageId = card.messageId;
-            if (reactionId && !config.quietReply) await this.service.deleteReaction(event.messageId, reactionId).catch(() => undefined);
+            if (reactionId && !effectiveFailureConfig.quietReply) await this.service.deleteReaction(event.messageId, reactionId).catch(() => undefined);
             return;
           }
         }
@@ -7155,9 +7584,9 @@ export class LarkMessageCoordinator {
             } else {
               task.state = 'failed'; task.retryable = false; task.startedAt = Date.now();
               task.failureReason = error instanceof Error ? error.message : String(error);
-              const card = await deliverTaskFailure(this.service, event, config, { state: 'failed', retryable: false, sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: '身份解析权限缺失', markdown: larkIdentityPermissionHelp(error, config.appId), ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...replyDeliveryOpt }, this.log);
+              const card = await deliverTaskFailure(this.service, event, effectiveFailureConfig, { state: 'failed', retryable: false, sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: '身份解析权限缺失', markdown: larkIdentityPermissionHelp(error, config.appId), ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...replyDeliveryOpt }, this.log, watchQuietFailureOpt);
               if (card.messageId) task.cardMessageId = card.messageId;
-              if (reactionId && !config.quietReply) await this.service.deleteReaction(event.messageId, reactionId).catch(() => undefined);
+              if (reactionId && !effectiveFailureConfig.quietReply) await this.service.deleteReaction(event.messageId, reactionId).catch(() => undefined);
               return;
             }
           }
@@ -7243,9 +7672,9 @@ export class LarkMessageCoordinator {
       }
       task.state = 'failed'; task.retryable = false; task.startedAt = Date.now();
       task.failureReason = '当前账号不在机器人白名单中';
-      const card = await deliverTaskFailure(this.service, event, config, { state: 'failed', retryable: false, sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: '访问被拒绝', markdown: '**当前账号不在机器人白名单中。**\n\n如需使用，请联系机器人管理员添加你。', ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...replyDeliveryOpt }, this.log);
+      const card = await deliverTaskFailure(this.service, event, effectiveFailureConfig, { state: 'failed', retryable: false, sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: '访问被拒绝', markdown: '**当前账号不在机器人白名单中。**\n\n如需使用，请联系机器人管理员添加你。', ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...replyDeliveryOpt }, this.log, watchQuietFailureOpt);
       if (card.messageId) task.cardMessageId = card.messageId;
-      if (reactionId && !config.quietReply) await this.service.deleteReaction(event.messageId, reactionId).catch(() => undefined);
+      if (reactionId && !effectiveFailureConfig.quietReply) await this.service.deleteReaction(event.messageId, reactionId).catch(() => undefined);
       return;
     }
 
@@ -7584,9 +8013,9 @@ export class LarkMessageCoordinator {
       task.state = 'failed'; task.startedAt = Date.now();
       task.failureReason = error instanceof Error ? error.message : String(error);
       const markdown = `**Agent 启动失败**\n\n${task.failureReason}`;
-      const card = await deliverTaskFailure(this.service, event, config, { state: 'failed', sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: cardTaskName, markdown, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...replyDeliveryOpt }, this.log);
+      const card = await deliverTaskFailure(this.service, event, effectiveFailureConfig, { state: 'failed', sourceBadge: larkSourceBadge(), ...mentionOpt(), taskId: task.id, taskName: cardTaskName, markdown, ...(config.webBaseUrl ? { webBaseUrl: config.webBaseUrl } : {}), ...replyDeliveryOpt }, this.log, watchQuietFailureOpt);
       if (card.messageId) task.cardMessageId = card.messageId;
-      if (reactionId && !config.quietReply) await this.service.deleteReaction(event.messageId, reactionId).catch(() => undefined);
+      if (reactionId && !effectiveFailureConfig.quietReply) await this.service.deleteReaction(event.messageId, reactionId).catch(() => undefined);
       return;
     }
     task.sessionId = session.id;
@@ -7622,7 +8051,7 @@ export class LarkMessageCoordinator {
       !task.continueRegexThread
       && event.chatType === 'group'
       && this.configRepository
-      && (task.explicitThreadClaim || event.threadId?.trim() || task.autoMainThreadRootId || task.sideChat || task.watchTrigger?.rule.reply === 'thread')
+      && (task.explicitThreadClaim || event.threadId?.trim() || task.autoMainThreadRootId || task.sideChat || Boolean(task.watchTrigger && !watchQuietRecipientRaw && watchReplyMode === 'thread'))
     ) {
       const explicitRootId = task.explicitThreadClaim?.rootMessageId
         || task.autoMainThreadRootId
@@ -7744,11 +8173,13 @@ export class LarkMessageCoordinator {
 
     const superagentCfg = config.superagent;
     const isOrchestratorSession = session.source === 'assistant-main' || isSessionOrchestratorActive(session);
-    const effectiveQuietReply = isOrchestratorSession && superagentCfg?.deliveryFormat === 'agent_text'
+    const effectiveQuietReply = watchQuietReply
       ? true
-      : isOrchestratorSession && superagentCfg?.deliveryFormat === 'card'
-        ? false
-        : config.quietReply;
+      : isOrchestratorSession && superagentCfg?.deliveryFormat === 'agent_text'
+        ? true
+        : isOrchestratorSession && superagentCfg?.deliveryFormat === 'card'
+          ? false
+          : config.quietReply;
     const showQueuedCard = config.showQueuedCard !== false;
     const deferInitialCard = !effectiveQuietReply && !showQueuedCard && Boolean(this.runtime.dispatch);
     const sessionAlreadyBusy = Boolean(this.runtime.dispatch)
@@ -8091,7 +8522,7 @@ export class LarkMessageCoordinator {
     };
     let enabledOutputPluginIds = await this.resolveEnabledOutputPluginIds(task.sessionId);
     const update = (state: 'queued' | 'running' | 'completed' | 'failed' | 'interrupted' | 'steered', completed = false) => {
-      if (config.quietReply) return Promise.resolve();
+      if (effectiveQuietReply) return Promise.resolve();
       if (timer) { clearTimeout(timer); timer = undefined; }
       const actions = state === 'steered' ? [] : this.sessionReopenActions(task, state);
       const activeLocale = getActiveServerLocale();
@@ -8134,6 +8565,7 @@ export class LarkMessageCoordinator {
     const finalizeCard = async (state: 'completed' | 'failed' | 'interrupted' | 'steered', completed: boolean) => {
       if (state === 'steered') {
         if (effectiveQuietReply) {
+          if (watchQuietRecipientRaw) return;
           await sendQuietFinalReply(
             this.service,
             event,
@@ -8176,13 +8608,14 @@ export class LarkMessageCoordinator {
           : Boolean(task.forceReplyInThread || event.threadId?.trim());
       const resolvedReplyInThread = agentReplyMode ? agentReplyMode === 'thread' : defaultReplyInThread;
       const effectiveForceMainThread = agentReplyMode === 'thread' ? false : forceMainThread;
+      const effectiveForceDirectSend = agentReplyMode ? false : Boolean(task.forceSendInMainStream);
       // 交互插件卡片调用 `replyInteractiveCard` 时：
-      // - 正则 main 规则保持直发群主消息流；
+      // - 正则 main 规则与智能值守 direct 规则保持直发群主消息流；
       // - 托管群中若触发消息位于话题内（含存量话题卡片回调/表情确认），跳过 `/reply` 改走 `sendInteractiveCard` 逃回群主消息流；
       // - 若触发消息本就在群主消息流，则 `replyInteractiveCard(..., replyInThread: false)` 直接在主消息流引用回复（与 sendTaskCard / sendQuietFinalReply 一致）。
       const pluginForceMainThread = agentReplyMode === 'thread'
         ? false
-        : task.regexTrigger?.replyMode === 'main'
+        : task.regexTrigger?.replyMode === 'main' || watchForceDirect
           ? true
           : Boolean(task.handoverForceMainThread && (event.threadId?.trim() || task.forceSendInMainStream));
       const resolvedThreadMeta = () => ({
@@ -8225,58 +8658,101 @@ export class LarkMessageCoordinator {
             : '';
         // 静默模式唯一的终态交付通道：必须保证最终回复送达，瞬态失败要重试。
         const reply = `${finalText}${suffix}`.trim();
+        let deliveredInGroup = true;
         if (reply.trim() || !extractedPlugin) {
-          const maxQuietReplyAttempts = 3;
-          let lastQuietError: unknown;
-          let sentQuiet: LarkMessageResult | undefined;
-          for (let attempt = 1; attempt <= maxQuietReplyAttempts; attempt++) {
-            try {
-              sentQuiet = await sendQuietFinalReply(
-                this.service,
-                event,
-                reply,
-                this.log,
-                task.forceReplyInThread,
-                effectiveForceMainThread,
-                agentReplyMode ? resolvedReplyInThread : undefined,
-                task.forceSendInMainStream
-              );
-              lastQuietError = undefined;
-              break;
-            } catch (error) {
-              lastQuietError = error;
-              if (attempt < maxQuietReplyAttempts) {
-                const delay = isLarkMessageRateLimit(error) ? larkRateLimitBackoffMs(attempt) : attempt * 500;
-                this.log.warn({ error, attempt, chatId: event.chatId, messageId: event.messageId }, '发送静默终态回复失败，准备重试');
-                await new Promise(resolve => setTimeout(resolve, delay));
+          if (watchQuietReply && task.watchTrigger) {
+            const outcome = await deliverWatchQuietFinalReply(
+              this.service,
+              event,
+              reply,
+              {
+                appId: config.appId,
+                ruleId: task.watchTrigger.rule.id,
+                ruleName: task.watchTrigger.rule.name,
+                chatName: task.watchTrigger.chatName || task.watchTrigger.rule.chatName || event.chatId,
+                senderName: task.watchTrigger.senderName,
+                replyMode: watchReplyMode ?? 'quote',
+                ...(watchQuietRecipientRaw ? { quietRecipientId: watchQuietRecipientRaw } : {}),
+                forceReplyInThread: task.forceReplyInThread,
+                forceMainThread: effectiveForceMainThread,
+                ...(agentReplyMode ? { replyInThreadOverride: resolvedReplyInThread } : {}),
+                forceDirectSend: effectiveForceDirectSend
+              },
+              this.log
+            );
+            task.watchDelivery = outcome.delivery;
+            deliveredInGroup = outcome.deliveredInGroup;
+            if (task.watchHitId) {
+              void this.watchService?.updateHit(task.watchHitId, {
+                replyMode: outcome.delivery.replyMode,
+                deliveryTarget: outcome.delivery.deliveryTarget,
+                ...(outcome.delivery.messageId ? { cardMessageId: outcome.delivery.messageId } : {}),
+                ...(outcome.delivery.quietRecipientId ? { quietRecipientId: outcome.delivery.quietRecipientId } : {}),
+                ...(outcome.delivery.degraded !== undefined ? { deliveryDegraded: outcome.delivery.degraded } : {}),
+                ...(outcome.delivery.degradedReason ? { deliveryDegradedReason: outcome.delivery.degradedReason } : {}),
+                status: state === 'failed' ? 'failed' : 'triggered'
+              }).catch(() => undefined);
+            }
+            if (outcome.deliveredInGroup) {
+              recordSentThreadMetadata(outcome.sent, resolvedReplyInThread);
+              const quietThreadMeta = resolvedThreadMeta();
+              if (completed && sessionId && outcome.sent?.messageId) {
+                this.turnTracker?.trackBotMessage({
+                  messageId: outcome.sent.messageId,
+                  appId: config.appId,
+                  sessionId,
+                  chatId: event.chatId,
+                  chatType: event.chatType,
+                  ...(quietThreadMeta.threadId ? { threadId: quietThreadMeta.threadId } : {}),
+                  ...(quietThreadMeta.rootId ? { rootId: quietThreadMeta.rootId } : {}),
+                  ...(!effectiveForceDirectSend ? { replyToMessageId: event.messageId } : {}),
+                  ...(resolvedReplyInThread ? { replyInThread: true } : {}),
+                  kind: 'quiet_reply',
+                  confirmable: true
+                });
               }
+            } else if (completed && sessionId && outcome.sent?.messageId) {
+              this.turnTracker?.trackBotMessage({
+                messageId: outcome.sent.messageId,
+                appId: config.appId,
+                sessionId,
+                chatId: outcome.sent.chatId ?? (outcome.recipient?.receiveIdType === 'chat_id' ? outcome.recipient.receiveId : event.chatId),
+                chatType: outcome.recipient?.receiveIdType === 'chat_id' ? 'group' : 'p2p',
+                kind: 'quiet_reply',
+                confirmable: true
+              });
+            }
+          } else {
+            const sentQuiet = await sendQuietFinalReplyWithRetry(
+              this.service,
+              event,
+              reply,
+              this.log,
+              task.forceReplyInThread,
+              effectiveForceMainThread,
+              agentReplyMode ? resolvedReplyInThread : undefined,
+              effectiveForceDirectSend
+            );
+            recordSentThreadMetadata(sentQuiet, resolvedReplyInThread);
+            const quietThreadMeta = resolvedThreadMeta();
+            if (completed && sessionId && sentQuiet?.messageId) {
+              this.turnTracker?.trackBotMessage({
+                messageId: sentQuiet.messageId,
+                appId: config.appId,
+                sessionId,
+                chatId: event.chatId,
+                chatType: event.chatType,
+                ...(quietThreadMeta.threadId ? { threadId: quietThreadMeta.threadId } : {}),
+                ...(quietThreadMeta.rootId ? { rootId: quietThreadMeta.rootId } : {}),
+                replyToMessageId: event.messageId,
+                ...(resolvedReplyInThread ? { replyInThread: true } : {}),
+                kind: 'quiet_reply',
+                confirmable: true
+              });
             }
           }
-          if (lastQuietError !== undefined) {
-            // 重试耗尽仍失败：静默模式没有卡片可补偿/对账，把失败显式抛出，交还给终态回调的
-            // 统一错误出口（带 taskId/runtimeTaskId 上下文），避免「最终回复未送达」被静默吞掉。
-            // 不在本级再打一条 error，否则同一失败会重复记录两条。
-            throw lastQuietError;
-          }
-          recordSentThreadMetadata(sentQuiet, resolvedReplyInThread);
-          const quietThreadMeta = resolvedThreadMeta();
-          if (completed && sessionId && sentQuiet?.messageId) {
-            this.turnTracker?.trackBotMessage({
-              messageId: sentQuiet.messageId,
-              appId: config.appId,
-              sessionId,
-              chatId: event.chatId,
-              chatType: event.chatType,
-              ...(quietThreadMeta.threadId ? { threadId: quietThreadMeta.threadId } : {}),
-              ...(quietThreadMeta.rootId ? { rootId: quietThreadMeta.rootId } : {}),
-              replyToMessageId: event.messageId,
-              ...(resolvedReplyInThread ? { replyInThread: true } : {}),
-              kind: 'quiet_reply',
-              confirmable: true
-            });
-          }
         }
-        if (extractedPlugin && sessionId) {
+        if (extractedPlugin && sessionId && deliveredInGroup) {
           const quietThreadMeta = resolvedThreadMeta();
           await this.pushOutputPluginCard({
             config,
@@ -8353,6 +8829,29 @@ export class LarkMessageCoordinator {
         await this.saveCardTask(task, state);
       } else {
         await update(state, completed);
+      }
+      if (task.watchTrigger) {
+        const finalWatchMode: WatchReplyMode = agentReplyMode === 'thread'
+          ? 'thread'
+          : (watchReplyMode ?? 'quote');
+        const finalTarget: WatchHitDeliveryTarget = finalWatchMode === 'direct'
+          ? 'group_direct'
+          : finalWatchMode === 'thread'
+            ? 'group_thread'
+            : 'group_quote';
+        task.watchDelivery = {
+          deliveryTarget: finalTarget,
+          replyMode: finalWatchMode,
+          ...(task.cardMessageId ? { messageId: task.cardMessageId } : {})
+        };
+        if (task.watchHitId) {
+          void this.watchService?.updateHit(task.watchHitId, {
+            replyMode: finalWatchMode,
+            deliveryTarget: finalTarget,
+            ...(task.cardMessageId ? { cardMessageId: task.cardMessageId } : {}),
+            status: state === 'failed' ? 'failed' : 'triggered'
+          }).catch(() => undefined);
+        }
       }
       const finalThreadMeta = resolvedThreadMeta();
       if (completed && sessionId && task.cardMessageId) {
@@ -8452,12 +8951,28 @@ export class LarkMessageCoordinator {
 - 该设置仅对当前任务的最终结果卡片生效；大多数情况下遵循默认行为即可。`);
     }
     if (effectiveQuietReply) {
-      staticInjected.push(`[AgentDock 静默回复模式 · 自动注入]
+      if (watchQuietReply && task.watchTrigger) {
+        if (watchQuietRecipientRaw) {
+          staticInjected.push(`[AgentDock 静默值守摘要 · 自动注入]
+- 当前智能值守规则「${task.watchTrigger.rule.name}」配置为「安静摘要并投递给指定接收人」：本次任务**不会在触发群展示过程卡片**，你的**最后一条文本回复会由服务自动私信/定向投递**给指定值守负责人。
+- 请把精简摘要直接写在最后一条文本回复中；请勿调用 group send 往触发群重复发送摘要，避免打扰大群。`);
+        } else {
+          const watchPlacementDesc = watchReplyMode === 'direct'
+            ? '直接发送到群主消息流'
+            : watchReplyMode === 'thread'
+              ? '在触发消息话题内回复'
+              : '在群主消息流引用原消息回复';
+          staticInjected.push(`[AgentDock 静默值守摘要 · 自动注入]
+- 当前智能值守规则「${task.watchTrigger.rule.name}」配置为「安静文本 / 摘要」：本次任务**不会展示过程卡片**，你的**最后一条文本回复会由服务自动以纯文本发送**回当前群（位置：${watchPlacementDesc}），无需用 group send 重复发送。`);
+        }
+      } else {
+        staticInjected.push(`[AgentDock 静默回复模式 · 自动注入]
 - 当前机器人开启了「静默回复」：本次任务**不会展示 trace 卡片**，你的**最后一条回复会由服务自动发送**到当前会话（无需、也请不要用 group send 重复发送最终答案）。
 - 请把这份自动发送的最终回复放在你的最后一条文本消息里，服务会在任务结束时把它发送到对应会话。
 - 如果你的最终回复需要 @ 某人，必须额外处理：最终自动发送的是纯文本，text 格式的 <at> 标签不会被解析（会原样显示），服务也不会替你 @ 任何人。
   - 需要 @ 时，请用 group send --to <对方 open_id> 单独发送一条消息（AgentDock 会自动以 post 格式提及对方），不要把 <at> 塞进最终回复里。
   - @ 的 user_id 必须是有效的 ou_ 开头 open_id；填 app_id 或留空只会显示成蓝色文字，不会通知任何人。对方 open_id 通过 group peers / group members 获取。`);
+      }
     }
     // 每条新消息必须带上当前 message_id / thread_id，这部分是真正的轮次级信息。
     const dynamicInjected: string[] = [];
@@ -8564,7 +9079,15 @@ ${replyGuidance}
           active = false;
           task.state = resolvedState;
           await finalizeCard(resolvedState, resolvedState === 'completed').finally(cleanup);
-        })().catch(error => this.log.error({ error, taskId: task.id, runtimeTaskId }, '生成飞书任务终态失败'));
+        })().catch(error => {
+          const message = error instanceof Error ? error.message : String(error);
+          task.state = 'failed';
+          task.failureReason = message;
+          if (task.watchHitId) {
+            void this.watchService?.updateHit(task.watchHitId, { status: 'failed', error: message }).catch(() => undefined);
+          }
+          this.log.error({ error, taskId: task.id, runtimeTaskId }, '生成飞书任务终态失败');
+        });
       };
       const receive = (agentEvent: AgentEvent) => {
         if (agentEvent.type === 'task') {
@@ -8666,7 +9189,7 @@ ${replyGuidance}
           await updateChain;
         }
         await this.saveCardTask(task, task.state === 'queued' && runtimeTask.status === 'queued' ? 'queued' : task.state);
-        if (runtimeTask.status === 'queued' && (runtimeTask.queuedAhead ?? 0) > 0 && task.state === 'queued' && showQueuedCard) {
+        if (runtimeTask.status === 'queued' && (runtimeTask.queuedAhead ?? 0) > 0 && task.state === 'queued' && showQueuedCard && !watchQuietReply) {
           const queuedAhead = runtimeTask.queuedAhead!;
           const queuedStartedAt = Date.now();
           if (effectiveQuietReply) {
@@ -8733,6 +9256,7 @@ ${replyGuidance}
       scheduleHeartbeat();
     });
     const releaseLarkSend = this.turnTracker?.beginLarkSend(session.id);
+    let finalizingTurn = false;
     try {
       heartbeatActive = true;
       scheduleHeartbeat();
@@ -8744,6 +9268,7 @@ ${replyGuidance}
       // 若轮次已变（用户在 send 期间点击了重试），本轮不得覆盖新状态。
       if (task.turn !== currentTurn) return;
       if (task.interruptRequested) {
+        finalizingTurn = true;
         await finalizeCard('interrupted', false);
         task.state = 'interrupted';
       } else {
@@ -8760,12 +9285,17 @@ ${replyGuidance}
         const unresolved = hasUnresolvedToolCalls(verdictEvents);
         const state: 'completed' | 'failed' = hasError || unresolved ? 'failed' : 'completed';
         task.events = verdictEvents;
+        finalizingTurn = true;
         await finalizeCard(state, state === 'completed');
         task.state = state;
       }
     } catch (error) {
       if (task.turn !== currentTurn) return;
-      if (task.interruptRequested) {
+      if (finalizingTurn) {
+        task.state = 'failed';
+        task.failureReason = error instanceof Error ? error.message : String(error);
+        this.log.error({ error, taskId: task.id, chatId: event.chatId }, '生成飞书任务终态失败');
+      } else if (task.interruptRequested) {
         await finalizeCard('interrupted', false);
         task.state = 'interrupted';
       } else {

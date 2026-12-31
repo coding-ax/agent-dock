@@ -1,6 +1,8 @@
 import type {
   WatchCondition,
+  WatchHitDeliveryTarget,
   WatchMsgType,
+  WatchReplyMode,
   WatchRuleSpec,
   WatchTestInputMessage,
   WatchWizardTemplateId,
@@ -8,6 +10,106 @@ import type {
 } from './api';
 
 export type BiFn = (zh: string, en: string) => string;
+
+const WATCH_QUIET_OPEN_ID_RE = /^ou_[A-Za-z0-9_-]+$/;
+const WATCH_QUIET_UNION_ID_RE = /^on_[A-Za-z0-9_-]+$/;
+const WATCH_QUIET_CHAT_ID_RE = /^oc_[A-Za-z0-9_-]+$/;
+const WATCH_QUIET_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+export interface WatchReplyModeOption {
+  value: WatchReplyMode;
+  labelZh: string;
+  labelEn: string;
+  descZh: string;
+  descEn: string;
+}
+
+export const WATCH_REPLY_MODE_OPTIONS: readonly WatchReplyModeOption[] = [
+  {
+    value: 'direct',
+    labelZh: '直接发送',
+    labelEn: 'Direct',
+    descZh: '直接发到群主消息流，不引用原消息、不开话题。',
+    descEn: 'Send directly to the group stream without quoting or starting a thread.'
+  },
+  {
+    value: 'quote',
+    labelZh: '引用回复',
+    labelEn: 'Quote',
+    descZh: '在群主消息流引用触发消息回复。',
+    descEn: 'Quote-reply the matched message in the group stream.'
+  },
+  {
+    value: 'thread',
+    labelZh: '开话题回复',
+    labelEn: 'Thread',
+    descZh: '在触发消息下开话题回复，不打断大群主消息流。',
+    descEn: 'Start or reply inside a thread under the matched message.'
+  }
+];
+
+/**
+ * 解析值守规则实际生效的回复位置（direct / quote / thread），兼容历史未存 replyMode 的规则：
+ * - 显式保存了 replyMode 时直接返回；
+ * - 旧规则缺省 replyMode 时：`reply === 'thread'` 保持 `'thread'`，其余保持 `'quote'`。
+ */
+export function resolveWatchReplyMode(
+  spec: Pick<WatchRuleSpec, 'reply' | 'replyMode'>
+): WatchReplyMode {
+  if (spec.replyMode === 'direct' || spec.replyMode === 'quote' || spec.replyMode === 'thread') {
+    return spec.replyMode;
+  }
+  return spec.reply === 'thread' ? 'thread' : 'quote';
+}
+
+export function formatWatchReplyModeLabel(mode: WatchReplyMode, L: BiFn): string {
+  const opt = WATCH_REPLY_MODE_OPTIONS.find(item => item.value === mode) ?? WATCH_REPLY_MODE_OPTIONS[2]!;
+  return L(opt.labelZh, opt.labelEn);
+}
+
+export function validateWatchQuietRecipientInput(raw: string | undefined, L: BiFn): string | null {
+  const trimmed = raw?.trim() ?? '';
+  if (!trimmed) return null;
+  if (
+    WATCH_QUIET_OPEN_ID_RE.test(trimmed)
+    || WATCH_QUIET_UNION_ID_RE.test(trimmed)
+    || WATCH_QUIET_CHAT_ID_RE.test(trimmed)
+    || WATCH_QUIET_EMAIL_RE.test(trimmed)
+  ) {
+    return null;
+  }
+  return L(
+    '请填写以 ou_ / on_ / oc_ 开头的飞书 ID，或有效邮箱地址',
+    'Enter a Lark ID starting with ou_, on_, or oc_, or a valid email address'
+  );
+}
+
+export function formatWatchDeliveryTargetLabel(
+  target: WatchHitDeliveryTarget | undefined,
+  replyMode: WatchReplyMode | undefined,
+  L: BiFn
+): string | null {
+  switch (target) {
+    case 'quiet_recipient':
+      return L('私信已投递', 'DM delivered');
+    case 'quiet_group':
+      return replyMode
+        ? L(`群内静默 · ${formatWatchReplyModeLabel(replyMode, L)}`, `Quiet · ${formatWatchReplyModeLabel(replyMode, L)}`)
+        : L('群内静默文本', 'Quiet in group');
+    case 'quiet_group_fallback':
+      return L('私信失败 · 已降级群内', 'DM failed · Group fallback');
+    case 'group_direct':
+      return L('直接发送', 'Direct');
+    case 'group_quote':
+      return L('引用回复', 'Quote');
+    case 'group_thread':
+      return L('开话题回复', 'Thread');
+    case 'recorded_only':
+      return L('仅记录', 'Recorded');
+    default:
+      return replyMode ? formatWatchReplyModeLabel(replyMode, L) : null;
+  }
+}
 
 export interface WatchContextAgePreset {
   id: string;
@@ -33,6 +135,7 @@ export const FALLBACK_WATCH_TEMPLATES: readonly WatchWizardTemplateMeta[] = [
     description: '优先匹配告警卡片字段（cardField）与 P0/P1/严重故障正则，汇总现象并在话题内给出处置建议。',
     descriptionEn: 'Matches alert card fields and P0/P1 incident regex first, summarizes impact and replies with triage steps in thread.',
     defaultReply: 'thread',
+    defaultReplyMode: 'thread',
     usesLlmWhenAvailable: false,
     examplePrompt: '监控告警出现 P0/P1、宕机或接口超时率飙升时，自动总结受影响服务并在话题内给出排查步骤',
     examplePromptEn: 'When P0/P1 alerts, outages, or latency spikes appear, summarize impact and suggest triage steps in thread',
@@ -48,6 +151,7 @@ export const FALLBACK_WATCH_TEMPLATES: readonly WatchWizardTemplateMeta[] = [
     description: '先用疑问词/报错关键词做廉价初筛，再由轻量分类器确认是否属于技术求助，避免闲聊误触发。',
     descriptionEn: 'Prefilters with error/question keywords before invoking lightweight LLM intent classification to avoid replying to casual chat.',
     defaultReply: 'thread',
+    defaultReplyMode: 'thread',
     usesLlmWhenAvailable: true,
     examplePrompt: '群里有人求助技术问题、贴报错日志或询问配置怎么改时，先给排查方向并在话题内回复',
     examplePromptEn: 'When someone asks for technical help or posts an error, provide actionable troubleshooting in thread'
@@ -61,6 +165,7 @@ export const FALLBACK_WATCH_TEMPLATES: readonly WatchWizardTemplateMeta[] = [
     description: '纯廉价关键词匹配（零模型判定成本），命中后默认以安静摘要方式同步，不刷屏打扰大群。',
     descriptionEn: 'Pure cheap keyword matching (zero LLM judge cost); sends a quiet summary without spamming the main group.',
     defaultReply: 'quiet',
+    defaultReplyMode: 'thread',
     usesLlmWhenAvailable: false,
     examplePrompt: '群里提到「线上」「故障」「回滚」「紧急」或「阻塞」时，安静整理一条精简摘要给值班负责人',
     examplePromptEn: 'When messages mention prod, outage, rollback, urgent, or blocker, send a concise quiet summary'
@@ -74,6 +179,7 @@ export const FALLBACK_WATCH_TEMPLATES: readonly WatchWizardTemplateMeta[] = [
     description: '匹配会议/评审/周会/通知/截止时间等线索，默认只记录不回复，按需可切安静摘要。',
     descriptionEn: 'Matches meeting, review, schedule, announcement, and deadline cues; records silently by default.',
     defaultReply: 'none',
+    defaultReplyMode: 'thread',
     usesLlmWhenAvailable: true,
     examplePrompt: '群里发出评审会、周会、同步会或重要公告截止时间时，提取时间、议题和负责人行动项建档留存',
     examplePromptEn: 'When meeting invites, reviews, or deadline announcements are posted, extract time, agenda, and owners silently'
