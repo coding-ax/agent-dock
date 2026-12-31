@@ -111,27 +111,215 @@ export function parseThresholdInput(raw: string): number | null {
 }
 
 /**
- * 区分「历史峰值阶段」与「当前存在待处理交接」的统一呈现模型（Issue #194）：
- * - 存在待确认交接提议时，徽章标记 `pendingProposal = true`，tooltip 明确提示有待确认交接及越线原因；
- * - 历史峰值已达老年但当前无待处理交接时，明确注明「历史峰值阶段（当前无待处理交接）」并展示当前核心指标。
+ * 老年 / 交接提醒语义状态（Issue #226）：
+ * - `running`：交接仪式正在执行中（不被暂缓/已读压制）；
+ * - `proposal_pending`：已有待确认交接提议（最高优先级强提示：橙红未读圆点 + 角标 + 横幅，
+ *   按产品决策：10 轮免打扰或老年已读态**绝不**压制待确认提议的更强提示）；
+ * - `elder_new`：已跨入老年阶段但尚无待确认提议，且未暂缓、未已读（醒目琥珀黄未读圆点 + 一级可点入口 + 顶部横幅）；
+ * - `elder_acknowledged`：已跨入老年无提议，用户已点击查看交接仪式或手动收起横幅（收起未读圆点与横幅，一级入口仍常驻可点）；
+ * - `elder_snoozed`：处于服务端持久化的 10 轮主人消息免打扰窗口内（无未读圆点与横幅，tooltip 标注剩余轮次，一级入口仍常驻可点）；
+ * - `none`：非老年且无待确认/进行中交接。
  */
-export function stageChipPresentation(
+export type ElderCueKind =
+  | 'none'
+  | 'elder_snoozed'
+  | 'elder_acknowledged'
+  | 'elder_new'
+  | 'proposal_pending'
+  | 'running';
+
+export type ElderDotTone = 'none' | 'amber' | 'urgent';
+
+export interface ElderCueState {
+  kind: ElderCueKind;
+  catId?: string;
+  handoffId?: string;
+  actionable: boolean;
+  dotTone: ElderDotTone;
+  dotPulse: boolean;
+  showBanner: boolean;
+  snoozed: boolean;
+  remainingSnoozeTurns: number;
+  acknowledged: boolean;
+}
+
+export function elderCueState(
   lifecycle: AssistantLifecycleLight | null | undefined,
-  role?: string
-): {
+  options: { acknowledgedCatId?: string } = {}
+): ElderCueState {
+  const cat = lifecycle?.cat;
+  if (!cat) {
+    return {
+      kind: 'none',
+      actionable: false,
+      dotTone: 'none',
+      dotPulse: false,
+      showBanner: false,
+      snoozed: false,
+      remainingSnoozeTurns: 0,
+      acknowledged: false
+    };
+  }
+  const handoff = lifecycle?.handoff;
+  const snoozed = Boolean(lifecycle?.elderNag?.snoozed);
+  const remainingSnoozeTurns = lifecycle?.elderNag?.remainingSnoozeTurns ?? 0;
+
+  // 1. 交接进行中：最高优先，不受暂缓/已读压制
+  if (handoff && isCeremonyRunning(handoff.state)) {
+    return {
+      kind: 'running',
+      catId: cat.id,
+      handoffId: handoff.id,
+      actionable: true,
+      dotTone: 'none',
+      dotPulse: false,
+      showBanner: true,
+      snoozed: false,
+      remainingSnoozeTurns: 0,
+      acknowledged: false
+    };
+  }
+
+  // 2. 待确认交接提议：强提示（橙红圆点），按 #226 决策绝不被 10 轮暂缓或老年已读压制
+  if (handoff?.state === 'proposed') {
+    return {
+      kind: 'proposal_pending',
+      catId: cat.id,
+      handoffId: handoff.id,
+      actionable: true,
+      dotTone: 'urgent',
+      dotPulse: true,
+      showBanner: true,
+      snoozed,
+      remainingSnoozeTurns,
+      acknowledged: false
+    };
+  }
+
+  // 3. 历史峰值已达老年但暂无交接提议：区分 10 轮暂缓 / 已阅 / 新跨入未读
+  if (cat.lifeStage === 'elder') {
+    if (snoozed) {
+      return {
+        kind: 'elder_snoozed',
+        catId: cat.id,
+        actionable: true,
+        dotTone: 'none',
+        dotPulse: false,
+        showBanner: false,
+        snoozed: true,
+        remainingSnoozeTurns,
+        acknowledged: false
+      };
+    }
+    if (options.acknowledgedCatId && options.acknowledgedCatId === cat.id) {
+      return {
+        kind: 'elder_acknowledged',
+        catId: cat.id,
+        actionable: true,
+        dotTone: 'none',
+        dotPulse: false,
+        showBanner: false,
+        snoozed: false,
+        remainingSnoozeTurns: 0,
+        acknowledged: true
+      };
+    }
+    return {
+      kind: 'elder_new',
+      catId: cat.id,
+      actionable: true,
+      dotTone: 'amber',
+      dotPulse: true,
+      showBanner: true,
+      snoozed: false,
+      remainingSnoozeTurns: 0,
+      acknowledged: false
+    };
+  }
+
+  return {
+    kind: 'none',
+    catId: cat.id,
+    actionable: false,
+    dotTone: 'none',
+    dotPulse: false,
+    showBanner: false,
+    snoozed: false,
+    remainingSnoozeTurns: 0,
+    acknowledged: false
+  };
+}
+
+/**
+ * 首次跨入老年阶段的去重提醒判定（气泡 / 可选桌面通知）：
+ * - 已有待确认交接提议时由提议态提醒接管，绝不重复推送；
+ * - 处于 10 轮免打扰、已读或本代已通知过时均跳过。
+ */
+export function shouldNotifyElderCrossing(input: {
+  lifecycle: AssistantLifecycleLight | null | undefined;
+  hasProposedEventInBatch?: boolean;
+  acknowledgedCatId?: string;
+  notifiedCatId?: string;
+}): boolean {
+  const cat = input.lifecycle?.cat;
+  if (!cat || cat.lifeStage !== 'elder') return false;
+  if (input.hasProposedEventInBatch) return false;
+  if (input.lifecycle?.handoff?.state === 'proposed') return false;
+  if (input.lifecycle?.handoff && isCeremonyRunning(input.lifecycle.handoff.state)) return false;
+  if (input.lifecycle?.elderNag?.snoozed) return false;
+  if (input.acknowledgedCatId && input.acknowledgedCatId === cat.id) return false;
+  if (input.notifiedCatId && input.notifiedCatId === cat.id) return false;
+  return true;
+}
+
+/**
+ * 区分「历史峰值阶段」「待确认交接提议」「交接进行中」「10 轮暂缓」的统一呈现模型（Issue #194 / #226）：
+ * - 存在待确认交接提议时，徽章标记 `pendingProposal = true` + 橙红未读圆点（不被暂缓压制）；
+ * - 交接仪式进行中时，徽章标记 `runningHandoff = true` 且可直接点击查看进度；
+ * - 历史峰值已达老年但当前无待处理交接时，未暂缓/未读态显示琥珀黄未读圆点，暂缓或已读态隐藏圆点但保持一级可点击直达交接仪式。
+ */
+export interface StageChipPresentation {
   pendingProposal: boolean;
   runningHandoff: boolean;
   peakElderWithoutProposal: boolean;
+  actionable: boolean;
+  cue: ElderCueState;
+  dotTone: ElderDotTone;
+  dotPulse: boolean;
+  snoozed: boolean;
+  acknowledged: boolean;
+  ceremonyHandoffId?: string;
+  actionHint?: string;
+  ariaLabel?: string;
   tooltip: string;
-} {
+}
+
+export function stageChipPresentation(
+  lifecycle: AssistantLifecycleLight | null | undefined,
+  role?: string,
+  options: { acknowledgedCatId?: string } = {}
+): StageChipPresentation {
   const cat = lifecycle?.cat;
+  const cue = elderCueState(lifecycle, options);
   if (!cat) {
-    return { pendingProposal: false, runningHandoff: false, peakElderWithoutProposal: false, tooltip: role ?? '' };
+    return {
+      pendingProposal: false,
+      runningHandoff: false,
+      peakElderWithoutProposal: false,
+      actionable: false,
+      cue,
+      dotTone: 'none',
+      dotPulse: false,
+      snoozed: false,
+      acknowledged: false,
+      tooltip: role ?? ''
+    };
   }
   const handoff = lifecycle?.handoff;
   const pendingProposal = handoff?.state === 'proposed';
   const runningHandoff = Boolean(handoff && isCeremonyRunning(handoff.state));
   const peakElderWithoutProposal = cat.lifeStage === 'elder' && !pendingProposal && !runningHandoff;
+  const flagVisible = handoffFlagVisible(handoff);
   const predecessor = cat.predecessor
     ? bi(`；前任是第 ${cat.predecessor.generation} 代${cat.predecessor.name}`, `; succeeded Gen ${cat.predecessor.generation} ${cat.predecessor.name}`)
     : '';
@@ -159,27 +347,51 @@ export function stageChipPresentation(
     ? bi(`当前指标：${metricParts.join(' · ')}`, `Metrics: ${metricParts.join(' · ')}`)
     : '';
 
-  if (pendingProposal) {
+  if (pendingProposal && handoff) {
     const reasons = handoff.reasons?.length
       ? handoff.reasons.slice(0, 3).map(formatReason).join('、')
       : '';
     const proposalLine = reasons
       ? bi(`当前存在待确认交接提议（${reasons}）`, `Pending handover proposal (${reasons})`)
       : bi('当前存在待确认交接提议', 'Pending handover proposal');
+    const actionLine = bi('点击打开交接仪式确认或暂缓', 'Click to review or confirm in handover ceremony');
     return {
       pendingProposal: true,
       runningHandoff: false,
       peakElderWithoutProposal: false,
-      tooltip: [head, proposalLine, metricLine].filter(Boolean).join('\n')
+      actionable: true,
+      cue,
+      dotTone: cue.dotTone,
+      dotPulse: cue.dotPulse,
+      snoozed: cue.snoozed,
+      acknowledged: false,
+      ceremonyHandoffId: handoff.id,
+      ...(!flagVisible ? { actionHint: bi('去交接', 'Handover') } : {}),
+      ariaLabel: bi('待确认交接：点击打开交接仪式', 'Pending handover: open handover ceremony'),
+      tooltip: [head, proposalLine, metricLine, actionLine].filter(Boolean).join('\n')
     };
   }
 
-  if (runningHandoff) {
+  if (runningHandoff && handoff) {
     return {
       pendingProposal: false,
       runningHandoff: true,
       peakElderWithoutProposal: false,
-      tooltip: [head, bi('交接仪式正在进行中', 'Handover ceremony in progress'), metricLine].filter(Boolean).join('\n')
+      actionable: true,
+      cue,
+      dotTone: 'none',
+      dotPulse: false,
+      snoozed: false,
+      acknowledged: false,
+      ceremonyHandoffId: handoff.id,
+      actionHint: bi('交接中', 'Handing over'),
+      ariaLabel: bi('交接进行中：点击查看进度', 'Handover in progress: view progress'),
+      tooltip: [
+        head,
+        bi('交接仪式正在进行中', 'Handover ceremony in progress'),
+        metricLine,
+        bi('点击查看当前交接进度', 'Click to view handover progress')
+      ].filter(Boolean).join('\n')
     };
   }
 
@@ -188,11 +400,34 @@ export function stageChipPresentation(
       '说明：阶段按历史峰值只升不降，当前暂无待处理交接提议。',
       'Note: Stage reflects historical peak (monotonic); no handover proposal is currently pending.'
     );
+    const snoozeLine = cue.snoozed
+      ? bi(
+          `提醒状态：已暂缓提醒（剩余 ${cue.remainingSnoozeTurns} 轮主人消息）。`,
+          `Reminder status: Snoozed (${cue.remainingSnoozeTurns} owner turn(s) remaining).`
+        )
+      : '';
+    const actionLine = cue.snoozed
+      ? bi('点击仍可随时打开交接仪式（确认后才会执行）', 'Click anytime to open handover ceremony (confirms before running)')
+      : bi('点击打开交接仪式（确认后才会执行）', 'Click to open handover ceremony (confirms before running)');
+    const ariaLabel = cue.snoozed
+      ? bi(
+          `已进入老年阶段（已暂缓 ${cue.remainingSnoozeTurns} 轮）：点击仍可发起交接`,
+          `Elder stage (snoozed ${cue.remainingSnoozeTurns} turn(s)): click to start handover`
+        )
+      : bi('已进入老年阶段：点击发起交接', 'Elder stage reached: click to start handover');
     return {
       pendingProposal: false,
       runningHandoff: false,
       peakElderWithoutProposal: true,
-      tooltip: [head, peakLine, metricLine].filter(Boolean).join('\n')
+      actionable: true,
+      cue,
+      dotTone: cue.dotTone,
+      dotPulse: cue.dotPulse,
+      snoozed: cue.snoozed,
+      acknowledged: cue.acknowledged,
+      actionHint: bi('交接', 'Handover'),
+      ariaLabel,
+      tooltip: [head, peakLine, snoozeLine, metricLine, actionLine].filter(Boolean).join('\n')
     };
   }
 
@@ -200,7 +435,94 @@ export function stageChipPresentation(
     pendingProposal: false,
     runningHandoff: false,
     peakElderWithoutProposal: false,
+    actionable: false,
+    cue,
+    dotTone: 'none',
+    dotPulse: false,
+    snoozed: false,
+    acknowledged: false,
     tooltip: [head, metricLine].filter(Boolean).join('\n')
+  };
+}
+
+export type ElderBannerMode = 'running' | 'proposed' | 'elder';
+
+export interface ElderBannerModel {
+  visible: boolean;
+  mode?: ElderBannerMode;
+  cueKind: ElderCueKind;
+  catId?: string;
+  handoffId?: string;
+  canSnooze: boolean;
+  snoozeTurns: number;
+  reasons: LifecycleReason[];
+}
+
+/**
+ * 主会话顶部轻量交接横幅状态（Issue #226）：
+ * - 交接进行中：展示进度直达条（无需免打扰）；
+ * - 待确认交接提议：始终展示（10 轮暂缓与老年已读绝不压制更强的提议态提示）；
+ * - 跨入老年无提议态：未暂缓且未读时展示，10 轮免打扰或点击收起/查看后静默收起（侧栏/顶栏徽标仍可随时点开）。
+ */
+export function elderBannerState(
+  lifecycle: AssistantLifecycleLight | null | undefined,
+  options: { acknowledgedCatId?: string } = {}
+): ElderBannerModel {
+  const snoozeTurns = lifecycle?.elderNag?.windowTurns ?? 10;
+  const cue = elderCueState(lifecycle, options);
+  const handoff = lifecycle?.handoff;
+
+  if (cue.kind === 'running') {
+    return {
+      visible: true,
+      mode: 'running',
+      cueKind: cue.kind,
+      catId: cue.catId,
+      handoffId: cue.handoffId,
+      canSnooze: false,
+      snoozeTurns,
+      reasons: []
+    };
+  }
+
+  if (cue.kind === 'proposal_pending' && handoff) {
+    const reasons = handoff.reasons?.length
+      ? handoff.reasons
+      : (lifecycle?.reasons ?? []).filter(reason => reason.level === 'handoff');
+    return {
+      visible: true,
+      mode: 'proposed',
+      cueKind: cue.kind,
+      catId: cue.catId,
+      handoffId: handoff.id,
+      canSnooze: lifecycle?.cat?.lifeStage === 'elder' && !cue.snoozed,
+      snoozeTurns,
+      reasons
+    };
+  }
+
+  if (cue.kind === 'elder_new') {
+    const reasons = lifecycle?.elderNag?.reasons?.length
+      ? lifecycle.elderNag.reasons
+      : (lifecycle?.reasons ?? []).filter(reason => reason.level === 'handoff');
+    return {
+      visible: true,
+      mode: 'elder',
+      cueKind: cue.kind,
+      catId: cue.catId,
+      canSnooze: true,
+      snoozeTurns,
+      reasons
+    };
+  }
+
+  return {
+    visible: false,
+    cueKind: cue.kind,
+    catId: cue.catId,
+    canSnooze: false,
+    snoozeTurns,
+    reasons: []
   };
 }
 
@@ -430,6 +752,13 @@ export function lifecycleBubble(event: LifecycleEvent, name: string, stage?: Lif
     case 'maintenance_finished': return { text: bi(`${name}收拾好了，摘要在主会话里`, `${name} finished tidying — summary in main session`), tone: 'success' };
     case 'handoff_done': return { text: event.outcome === 'succeeded' ? bi(`新猫${name}接班啦，喵！`, `New companion ${name} is on duty!`) : bi(`新猫${name}接班了，有几件事等你看看`, `${name} took over — a few items need your review`), tone: event.outcome === 'partial' ? 'alert' : 'success' };
     case 'handoff_rolled_back': return { text: bi('交接没成功，已经回滚，旧主会话完好', 'Handover failed and rolled back; previous main session is intact'), tone: 'alert' };
-    case 'aged': return { text: bi(`${name}长大了：现在是${stageCatLabel[event.to]}`, `${name} grew up: now ${stageCatLabel[event.to]}`), tone: 'info' };
+    case 'aged':
+      if (event.to === 'elder') {
+        return {
+          text: bi(`${name}已进入老年，点这里随时交接给下一代`, `${name} reached Elder stage — click to hand over`),
+          tone: 'alert'
+        };
+      }
+      return { text: bi(`${name}长大了：现在是${stageCatLabel[event.to]}`, `${name} grew up: now ${stageCatLabel[event.to]}`), tone: 'info' };
   }
 }

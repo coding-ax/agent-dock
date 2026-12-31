@@ -108,7 +108,7 @@ export function CompanionHeader({ agentId, agentName, agentSlot }: { agentId: st
           </HoverTooltip>}
         <span className="inline-flex shrink-0 max-sm:hidden">
           {info.lifecycle?.cat
-            ? <StageChip lifecycle={info.lifecycle} role={L("主会话", "Main")} compact/>
+            ? <StageChip lifecycle={info.lifecycle} role={L("主会话", "Main")} compact testId="companion-header-stage-chip"/>
             : <span className="rounded-full bg-zinc-100 px-1.5 text-[10.5px] font-medium leading-[17px] text-zinc-500">{L("主会话", "Main")}</span>}
         </span>
         <HandoffFlag lifecycle={info.lifecycle} name={info.name} className="max-sm:hidden"/>

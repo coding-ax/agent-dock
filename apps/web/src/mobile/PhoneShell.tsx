@@ -12,7 +12,7 @@ import {
   type StewardApplyProposalInput,
   type WorkstreamView
 } from '@agent-dock/agent-dock-shared';
-import type { Agent, LarkBotConfig, NodeDescriptor, NodeSelfIdentity, Session } from '../api';
+import type { Agent, AssistantLifecycleLight, LarkBotConfig, NodeDescriptor, NodeSelfIdentity, Session } from '../api';
 import type { SidebarListSectionKey, SidebarSectionCollapseState } from '../session-list-sections';
 import type { ComposerEditorHandle } from '../ComposerEditor';
 import { SessionPane } from '../SessionPane';
@@ -93,6 +93,7 @@ export interface PhoneShellProps {
   primarySession?: Session;
   mainSession?: Session;
   mainSessionId?: string;
+  lifecycle?: AssistantLifecycleLight;
   ancestorSessionIds?: readonly string[];
   mainTaskSessionIds?: ReadonlySet<string>;
   larkBots?: readonly LarkBotConfig[];
@@ -149,6 +150,7 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
     primarySession,
     mainSession,
     mainSessionId,
+    lifecycle,
     ancestorSessionIds,
     mainTaskSessionIds,
     larkBots,
@@ -801,6 +803,7 @@ export default memo(function PhoneShell(props: PhoneShellProps) {
             agents={agents}
             mainSession={mainSession}
             mainSessionId={mainSessionId}
+            lifecycle={lifecycle}
             ancestorSessionIds={ancestorSessionIds}
             mainTaskSessionIds={mainTaskSessionIds}
             larkBots={larkBots}

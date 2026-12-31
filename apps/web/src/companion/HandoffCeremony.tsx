@@ -213,7 +213,8 @@ function CeremonyDialog({ initialId, onSkipTurn }: { initialId?: string; onSkipT
       <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-5 pt-4">
         <CeremonyStage phase={phase} oldStage={oldStage} oldName={handoff?.fromCat?.name ?? info.name} newName={successorName} generation={generation}/>
         {phase === 'invite' && <InviteBody
-          speech={handoff ? handoffInvite(oldStage, info.name) : L(`${info.name}要把工作交给第 ${generation + 1} 代吗？`, `Hand over ${info.name}'s work to Generation ${generation + 1}?`)}
+          speech={handoff || oldStage === 'elder' ? handoffInvite(oldStage, info.name) : L(`${info.name}要把工作交给第 ${generation + 1} 代吗？`, `Hand over ${info.name}'s work to Generation ${generation + 1}?`)}
+          oldStage={oldStage}
           reasons={reasons}
           trigger={handoff?.trigger}
           note={handoff?.reason ?? undefined}
@@ -333,11 +334,11 @@ function CeremonyStage({ phase, oldStage, oldName, newName, generation }: { phas
 }
 
 function InviteBody({
-  speech, reasons, trigger, note, name, onName, currentName,
+  speech, oldStage, reasons, trigger, note, name, onName, currentName,
   agents, models, defaultModel, reasoningEfforts, defaultReasoningEffort, agentId, model, reasoningEffort, cwd, currentCwd, homeDirectory, customized, modelsLoading,
   onAgent, onModel, onReasoning, onCwd
 }: {
-  speech: string; reasons: LifecycleReason[]; trigger?: HandoffView['trigger']; note?: string; name: string; onName(value: string): void; currentName: string;
+  speech: string; oldStage: NonNullable<HandoffView['fromCat']>['lifeStage']; reasons: LifecycleReason[]; trigger?: HandoffView['trigger']; note?: string; name: string; onName(value: string): void; currentName: string;
   agents: Agent[]; models: AgentModel[]; defaultModel?: string; reasoningEfforts: AgentModel[]; defaultReasoningEffort?: string; agentId: string; model: string; reasoningEffort: string;
   cwd: string; currentCwd: string; homeDirectory?: string;
   customized: boolean; modelsLoading: boolean; onAgent(value: string): void; onModel(value: string): void; onReasoning(value: string): void; onCwd(value: string): void;
@@ -370,7 +371,11 @@ function InviteBody({
       {note && <p className="mt-0.5 text-[12.5px] text-zinc-600">「{note}」</p>}
       {reasons.length
         ? <ul className="mt-1 flex flex-wrap gap-1.5">{reasons.map(reason => <li key={reason.metric} className="rounded-full bg-orange-50 px-2 py-0.5 text-[12px] text-orange-700">{formatReason(reason)}</li>)}</ul>
-        : <p className="mt-0.5 text-[12.5px] text-zinc-500">{L("指标都还在正常范围，交接是你主动发起的。", "All metrics are healthy; this handover was initiated manually.")}</p>}
+        : <p className="mt-0.5 text-[12.5px] text-zinc-500">
+          {oldStage === 'elder'
+            ? L("历史峰值已达老年，当前指标已回落；你可以现在交接给下一代，或继续使用。", "Reached Elder stage at peak; current metrics have eased. You can hand over now or keep going.")
+            : L("指标都还在正常范围，交接是你主动发起的。", "All metrics are healthy; this handover was initiated manually.")}
+        </p>}
     </section>
     <section>
       <h3 className="text-[12px] font-semibold text-zinc-500">{L("交接会做什么", "What happens during handover")}</h3>

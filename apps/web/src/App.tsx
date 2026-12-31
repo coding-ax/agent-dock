@@ -121,6 +121,7 @@ import { useToast } from './Toast';
 import { formatLarkGroupToolsMigrationNotice } from './lark-config-form';
 import { CompanionLayer } from './companion/CompanionLayer';
 import { CompanionCard, CompanionStripButton } from './companion/CompanionCard';
+import { HandoffCeremony } from './companion/HandoffCeremony';
 import { indexTasksBySession, resolveSessionAdoptState } from './companion/adopt-model';
 import { HomeStage } from './companion/HomeStage';
 import { CompanionNavProvider, isAssistantStateLoaded, useAssistantState, type CompanionNav } from './companion/useCompanion';
@@ -2399,6 +2400,7 @@ export default function App() {
                     primarySession={primarySession}
                     mainSession={resolvedMainSession}
                     mainSessionId={mainSessionId}
+                    lifecycle={assistantState.data?.lifecycle ?? undefined}
                     ancestorSessionIds={ancestorSessionIds}
                     mainTaskSessionIds={mainTaskSessionIds}
                     larkBots={larkConfig.data?.bots}
@@ -2433,7 +2435,7 @@ export default function App() {
                     onNodeFilterChange={setNodeFilter}
                     defaultNodeId={hasRemote && nodeFilter !== 'all' ? nodeFilter : undefined}
                     onCreatedSession={session => { setMobileTabRoute(null); selectSession(session.id); }}
-                    dialogsSlot={sharedDialogs}
+                    dialogsSlot={<>{sharedDialogs}<HandoffCeremony/></>}
                   />
                 </Suspense>
               </SectionErrorBoundary>
