@@ -85,7 +85,7 @@ import {
 import { readAskUserQuestionConfig } from '../ask-user-question.js';
 import { readOutputPluginsGlobalConfig, type OutputPluginService } from '../output-plugins/service.js';
 import { normalizeLarkMentionOpenId, resolveLarkMentionOpenId, shouldMentionLarkCard } from './mention.js';
-import { isFinalGroupSend, larkSyncCardChannel, matchesGroupSendScope, type LarkGroupSendScope, type LarkTurnTracker } from './turn-tracker.js';
+import { isFinalGroupSend, LARK_TURN_REPLY_CONTEXT_CHANNEL, larkSyncCardChannel, matchesGroupSendScope, type LarkGroupSendScope, type LarkTurnTracker } from './turn-tracker.js';
 
 export { larkSyncCardChannel };
 
@@ -839,6 +839,7 @@ export class LarkTurnSyncService {
     this.stopped = false;
     if (typeof this.options.runtime.onTurnStart === 'function') {
       this.unsubscribeStart = this.options.runtime.onTurnStart(event => {
+        this.options.turnTracker.markTurnActive(event.sessionId, event.taskId);
         this.track(this.handleTurnStart(event).catch(error => {
           this.options.log.warn({ error, sessionId: event.sessionId, taskId: event.taskId }, '飞书绑定群全轮次同步启动跟踪失败');
         }));
@@ -846,6 +847,7 @@ export class LarkTurnSyncService {
     }
     this.unsubscribeTurn = this.options.runtime.onTurnEvent(event => {
       if (event.kind === 'waiting_approval') return;
+      this.options.turnTracker.clearTurnActive(event.sessionId, event.taskId);
       this.track(this.handleTurnEvent(event).catch(error => {
         this.options.log.warn({ error, sessionId: event.sessionId, taskId: event.taskId, kind: event.kind }, '飞书绑定群全轮次同步终态转发失败');
       }));
@@ -1263,6 +1265,48 @@ export class LarkTurnSyncService {
             reconcile_attempts: undefined
           })
         }).catch(() => undefined);
+        if (state === 'completed' && enabledOutputPluginIds.size > 0) {
+          const rawFinalForPlugin = pickFinalAssistantText(renderEvents) || redactSensitiveContent(runtimeTask?.finalText ?? '', secrets);
+          const reconcilePlugin = rawFinalForPlugin
+            ? this.pluginRegistry.parseTrailingOutput(rawFinalForPlugin, enabledOutputPluginIds)
+            : null;
+          if (reconcilePlugin) {
+            const reconcileThreadScoped = isThreadScopedTarget(reconcileTarget);
+            let reconcilePluginReplyTo: string | undefined;
+            if (reconcileThreadScoped) {
+              reconcilePluginReplyTo = await this.resolveReplyAnchor(service, reconcileTarget).catch(() => undefined);
+            }
+            if (!reconcileThreadScoped || reconcilePluginReplyTo) {
+              await dispatchLarkOutputPluginCard({
+                pluginRegistry: this.pluginRegistry,
+                larkPluginAdapters: this.larkPluginAdapters,
+                service,
+                turnTracker: this.options.turnTracker,
+                cardMappings: this.options.cardMappings,
+                appId: reconcileTarget.appId,
+                sessionId: mapping.sessionId,
+                taskId: persisted.task_id,
+                chatId: reconcileTarget.chatId,
+                receiveIdType: reconcileTarget.receiveIdType,
+                chatType: reconcileTarget.chatType,
+                ...(reconcileThreadScoped ? {
+                  replyToMessageId: reconcilePluginReplyTo,
+                  replyInThread: true,
+                  requireReply: true,
+                  ...(reconcileTarget.threadId ? { threadId: reconcileTarget.threadId } : {})
+                } : {}),
+                webBaseUrl: botConfig.webBaseUrl,
+                pluginId: reconcilePlugin.pluginId,
+                spec: reconcilePlugin.spec,
+                ...(persisted.source_badge ? { sourceBadge: persisted.source_badge } : {}),
+                ...reconcileMentionOpt,
+                ...reconcileRunningTasksOpt
+              }).catch(error => {
+                this.options.log.warn({ error, sessionId: mapping.sessionId, taskId: persisted.task_id, pluginId: reconcilePlugin.pluginId }, '飞书同步卡片重启对账补推交互插件卡片失败');
+              });
+            }
+          }
+        }
         this.markTerminalSynced(persisted.task_id);
         this.options.log.info(
           { messageId: persisted.card_message_id, replacementMessageId: cardMessageId === persisted.card_message_id ? undefined : cardMessageId, state, interruptedByRestart },
@@ -1299,6 +1343,9 @@ export class LarkTurnSyncService {
   private markTerminalSynced(taskId: string | undefined): void {
     if (!taskId) return;
     this.syncedTerminalTasks.add(taskId);
+    if (this.options.cardMappings?.delete) {
+      void this.options.cardMappings.delete(LARK_TURN_REPLY_CONTEXT_CHANNEL, taskId).catch(() => undefined);
+    }
     if (this.syncedTerminalTasks.size > MAX_SYNCED_TERMINAL_TASKS) {
       const oldest = this.syncedTerminalTasks.values().next().value;
       if (oldest) this.syncedTerminalTasks.delete(oldest);
@@ -1338,32 +1385,146 @@ export class LarkTurnSyncService {
     return { chatId: target.chatId };
   }
 
+  private parsePersistedTurnReplyContext(raw?: string | null): { replyContext: ChannelReplyContext; taskIds?: string[] } | undefined {
+    if (!raw) return undefined;
+    try {
+      const parsed = JSON.parse(raw) as { replyContext?: Record<string, unknown>; taskIds?: unknown };
+      const ctx = parsed?.replyContext;
+      if (!ctx || typeof ctx !== 'object' || Array.isArray(ctx)) return undefined;
+      if (ctx.channel !== 'lark') return undefined;
+      const appId = typeof ctx.appId === 'string' ? ctx.appId.trim() : '';
+      const chatId = typeof ctx.chatId === 'string' ? ctx.chatId.trim() : '';
+      if (!appId || !chatId) return undefined;
+      const replyContext: ChannelReplyContext = {
+        channel: 'lark',
+        appId,
+        chatId,
+        chatType: ctx.chatType === 'p2p' ? 'p2p' : 'group',
+        ...(typeof ctx.triggerMessageId === 'string' && ctx.triggerMessageId.trim() ? { triggerMessageId: ctx.triggerMessageId.trim() } : {}),
+        ...(typeof ctx.threadId === 'string' && ctx.threadId.trim() ? { threadId: ctx.threadId.trim() } : {}),
+        ...(typeof ctx.replyInThread === 'boolean' ? { replyInThread: ctx.replyInThread } : {}),
+        ...(typeof ctx.explicitReplyInThread === 'boolean' ? { explicitReplyInThread: ctx.explicitReplyInThread } : {}),
+        ...(typeof ctx.subtaskThreadCollapse === 'boolean' ? { subtaskThreadCollapse: ctx.subtaskThreadCollapse } : {}),
+        ...(typeof ctx.requesterOpenId === 'string' && ctx.requesterOpenId.trim() ? { requesterOpenId: ctx.requesterOpenId.trim() } : {}),
+        ...(typeof ctx.rootTurnTaskId === 'string' && ctx.rootTurnTaskId.trim() ? { rootTurnTaskId: ctx.rootTurnTaskId.trim() } : {}),
+        ...(ctx.deliveryFormat === 'inherit' || ctx.deliveryFormat === 'agent_text' || ctx.deliveryFormat === 'card'
+          ? { deliveryFormat: ctx.deliveryFormat } : {}),
+        ...(ctx.orchestratorReplyMode === 'all' || ctx.orchestratorReplyMode === 'final_only'
+          ? { orchestratorReplyMode: ctx.orchestratorReplyMode } : {}),
+        ...(ctx.subtaskVisibility === 'silent' || ctx.subtaskVisibility === 'milestones' || ctx.subtaskVisibility === 'verbose'
+          ? { subtaskVisibility: ctx.subtaskVisibility } : {})
+      };
+      const taskIds = Array.isArray(parsed.taskIds)
+        ? parsed.taskIds.filter((item): item is string => typeof item === 'string' && Boolean(item.trim())).map(item => item.trim())
+        : undefined;
+      return {
+        replyContext,
+        ...(taskIds?.length ? { taskIds } : {})
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
+  private replyContextRoutingKey(ctx: ChannelReplyContext): string {
+    return `${ctx.channel}:${ctx.appId}:${ctx.chatId}:${ctx.chatType}:${ctx.threadId ?? ''}:${ctx.triggerMessageId ?? ''}:${ctx.replyInThread ? '1' : '0'}:${ctx.explicitReplyInThread ? '1' : '0'}`;
+  }
+
+  /**
+   * 仅针对 injected 督办轮次的严格无歧义反查兜底（用于 daemon 重启后或历史排队督办缺失内存映射时）：
+   * 仅当提示词引用的全部 `atask_*` 事项均归属当前会话、均带有 `channel === 'lark'` 的 replyContext，
+   * 且全部指向同一精确来源群/私聊/话题时才恢复路由；只要混入无上下文/非飞书/跨群事项，一律 fail-closed 返回 undefined。
+   */
+  private inferUnambiguousSupervisionReplyContext(
+    sessionId: string,
+    turnHints?: { taskOrigin?: string; prompt?: string; sentPrompt?: string }
+  ): { replyContext: ChannelReplyContext; taskIds: string[] } | undefined {
+    if (!this.options.assistant || !turnHints) return undefined;
+    const isSupervision = turnHints.taskOrigin === 'injected'
+      || SUPERVISION_PREFIX_RE.test((turnHints.prompt ?? '').trim())
+      || (turnHints.sentPrompt ?? '').includes(SUPERVISION_SENT_MARKER);
+    if (!isSupervision) return undefined;
+    const combined = `${turnHints.prompt ?? ''}\n${turnHints.sentPrompt ?? ''}`;
+    const matches = combined.match(/\batask_[A-Za-z0-9_-]+\b/g);
+    if (!matches?.length) return undefined;
+    const referencedIds = [...new Set(matches)];
+    const allTasks = this.options.assistant.listTasks();
+    const byId = new Map(allTasks.map(item => [item.id, item]));
+    let unifiedContext: ChannelReplyContext | undefined;
+    let unifiedKey: string | undefined;
+    for (const refId of referencedIds) {
+      const task = byId.get(refId);
+      if (!task) return undefined;
+      const owner = task.ownerSessionId ?? this.options.assistant.mainSessionId;
+      if (owner !== sessionId) return undefined;
+      const ctx = task.replyContext;
+      if (!ctx || ctx.channel !== 'lark' || !ctx.appId?.trim() || !ctx.chatId?.trim()) return undefined;
+      const key = this.replyContextRoutingKey(ctx);
+      if (!unifiedKey) {
+        unifiedKey = key;
+        unifiedContext = ctx;
+      } else if (unifiedKey !== key) {
+        return undefined;
+      }
+    }
+    return unifiedContext ? { replyContext: { ...unifiedContext }, taskIds: referencedIds } : undefined;
+  }
+
   private async resolveTarget(
     sessionId: string,
     hint?: { sessionSource?: string; sessionSourceId?: string },
-    taskId?: string
+    taskId?: string,
+    turnHints?: { taskOrigin?: string; prompt?: string; sentPrompt?: string }
   ): Promise<ResolvedSyncTarget | undefined> {
-    // 1. 优先命中异步督办轮次绑定的持久化来源渠道上下文（支持任意 SuperAgent 会话与 Issue #104 跨群路由精确回推）。
-    //    托管群（kind === 'handover' 且命中同一 appId/chatId）默认强回群主消息流，仅显式 group reply-mode --mode thread（explicitReplyInThread）才放行进话题。
-    const trackedCtx = this.options.turnTracker.getTurnReplyContext(taskId);
-    if (trackedCtx?.replyContext) {
+    // 1. 优先命中异步督办轮次绑定的持久化来源渠道上下文（支持任意 SuperAgent 会话与 Issue #104/#229 跨群路由精确回推）。
+    //    仅当 baseBinding 与 ctx 命中同一 appId + chatId 时才继承托管群属性与 turnSync 覆写，绝不让默认绑定群串改或劫持其他来源群。
+    let trackedCtx = this.options.turnTracker.getTurnReplyContext(taskId);
+    if (trackedCtx && trackedCtx.replyContext?.channel !== 'lark') {
+      trackedCtx = undefined;
+    }
+    if (!trackedCtx && taskId && this.options.cardMappings) {
+      const persistedMapping = await this.options.cardMappings.get(LARK_TURN_REPLY_CONTEXT_CHANNEL, taskId).catch(() => undefined);
+      if (persistedMapping && persistedMapping.sessionId === sessionId) {
+        const parsed = this.parsePersistedTurnReplyContext(persistedMapping.extra);
+        if (parsed) {
+          trackedCtx = parsed;
+          this.options.turnTracker.recordTurnReplyContext(taskId, parsed.replyContext, parsed.taskIds);
+        }
+      }
+    }
+    if (!trackedCtx && turnHints) {
+      const inferred = this.inferUnambiguousSupervisionReplyContext(sessionId, turnHints);
+      if (inferred) {
+        trackedCtx = inferred;
+        if (taskId) {
+          this.options.turnTracker.recordTurnReplyContext(taskId, inferred.replyContext, inferred.taskIds);
+        }
+      }
+    }
+    if (trackedCtx?.replyContext?.channel === 'lark') {
       const ctx = trackedCtx.replyContext;
       const baseBinding = await this.bindingLookup(sessionId, hint).catch(() => undefined);
-      const isHandoverTarget = baseBinding?.kind === 'handover' && baseBinding.appId === ctx.appId && baseBinding.chatId === ctx.chatId;
-      const useThread = ctx.chatType === 'group'
-        && Boolean(ctx.replyInThread && (ctx.threadId || ctx.triggerMessageId))
+      const isSameTargetBinding = Boolean(
+        baseBinding && baseBinding.appId === ctx.appId && baseBinding.chatId === ctx.chatId
+      );
+      const isHandoverTarget = isSameTargetBinding && baseBinding?.kind === 'handover';
+      const useThread = Boolean(ctx.replyInThread && (ctx.threadId || ctx.triggerMessageId))
         && (!isHandoverTarget || Boolean(ctx.explicitReplyInThread));
       return {
         appId: ctx.appId,
         chatId: ctx.chatId,
         receiveIdType: 'chat_id',
         chatType: ctx.chatType,
-        kind: baseBinding?.kind ?? (ctx.chatType === 'p2p' ? 'lark-p2p' : 'lark-group'),
-        ...(ctx.requesterOpenId ? { ownerOpenId: ctx.requesterOpenId } : baseBinding?.ownerOpenId ? { ownerOpenId: baseBinding.ownerOpenId } : {}),
-        ...(baseBinding?.memberOpenIds?.length ? { memberOpenIds: baseBinding.memberOpenIds } : {}),
+        kind: isSameTargetBinding ? baseBinding!.kind : (ctx.chatType === 'p2p' ? 'lark-p2p' : 'lark-group'),
+        ...(ctx.requesterOpenId
+          ? { ownerOpenId: ctx.requesterOpenId }
+          : isSameTargetBinding && baseBinding?.ownerOpenId
+            ? { ownerOpenId: baseBinding.ownerOpenId }
+            : {}),
+        ...(isSameTargetBinding && baseBinding?.memberOpenIds?.length ? { memberOpenIds: baseBinding.memberOpenIds } : {}),
         ...(useThread && ctx.threadId ? { threadId: ctx.threadId } : {}),
         ...(useThread && ctx.triggerMessageId ? { replyMessageId: ctx.triggerMessageId } : {}),
-        ...(baseBinding?.turnSync ? { turnSyncOverride: baseBinding.turnSync } : {}),
+        ...(isSameTargetBinding && baseBinding?.turnSync ? { turnSyncOverride: baseBinding.turnSync } : {}),
         replyContext: ctx
       };
     }
@@ -1400,8 +1561,7 @@ export class LarkTurnSyncService {
           ? await this.bindingLookup(ownerSessionId).catch(() => undefined)
           : undefined;
         const isHandoverTarget = ownerBinding?.kind === 'handover' && ownerBinding.appId === ctx.appId && ownerBinding.chatId === ctx.chatId;
-        const useThread = ctx.chatType === 'group'
-          && Boolean((ctx.replyInThread || ctx.subtaskThreadCollapse) && (ctx.threadId || ctx.triggerMessageId))
+        const useThread = Boolean((ctx.replyInThread || (ctx.chatType === 'group' && ctx.subtaskThreadCollapse)) && (ctx.threadId || ctx.triggerMessageId))
           && (!isHandoverTarget || Boolean(ctx.explicitReplyInThread));
         return {
           appId: ctx.appId,
@@ -1518,8 +1678,7 @@ export class LarkTurnSyncService {
       ? await this.bindingLookup(ownerSessionId).catch(() => undefined)
       : undefined;
     const isHandoverTarget = ownerBinding?.kind === 'handover' && ownerBinding.appId === ctx.appId && ownerBinding.chatId === ctx.chatId;
-    const useThread = ctx.chatType === 'group'
-      && Boolean((ctx.replyInThread || ctx.subtaskThreadCollapse) && (ctx.threadId || ctx.triggerMessageId))
+    const useThread = Boolean((ctx.replyInThread || (ctx.chatType === 'group' && ctx.subtaskThreadCollapse)) && (ctx.threadId || ctx.triggerMessageId))
       && (!isHandoverTarget || Boolean(ctx.explicitReplyInThread));
     const target: SyncDeliveryTarget = {
       appId: ctx.appId,
@@ -2214,14 +2373,22 @@ export class LarkTurnSyncService {
     const startedAt = this.nowMs();
 
     await this.options.turnTracker.waitForPendingLarkDispatch(event.sessionId);
+    await this.options.turnTracker.waitForPendingSupervisionDispatch(event.sessionId);
     if (this.options.turnTracker.isLarkOwnedTask(event.taskId) || this.options.turnTracker.isLarkSendActive(event.sessionId)) {
       return { tracked: false, reason: 'lark_owned' };
     }
 
+    const startTaskRecord = !this.options.turnTracker.getTurnReplyContext(event.taskId) && event.taskOrigin === 'injected'
+      ? await this.lookupTaskRecord(event.sessionId, event.taskId)
+      : undefined;
     const target = await this.resolveTarget(event.sessionId, {
       sessionSource: event.sessionSource,
       sessionSourceId: event.sessionSourceId
-    }, event.taskId);
+    }, event.taskId, {
+      ...(event.taskOrigin ? { taskOrigin: event.taskOrigin } : {}),
+      prompt: event.prompt,
+      ...(startTaskRecord?.sentPrompt ? { sentPrompt: startTaskRecord.sentPrompt } : {})
+    });
     if (!target) return { tracked: false, reason: 'unbound' };
 
     const botConfig = await readLarkConfig(this.options.configRepository, target.appId);
@@ -2420,6 +2587,7 @@ export class LarkTurnSyncService {
       return { action: result.state === 'failed' ? 'avatar_delivery_failed' : 'skipped', reason: result.reason };
     }
     await this.options.turnTracker.waitForPendingLarkDispatch(event.sessionId);
+    await this.options.turnTracker.waitForPendingSupervisionDispatch(event.sessionId);
     if (this.options.turnTracker.isLarkOwnedTask(taskId) || this.options.turnTracker.isLarkSendActive(event.sessionId)) {
       const active = taskId ? this.activeTurns.get(taskId) : undefined;
       if (active) this.cleanupTurn(active);
@@ -2430,10 +2598,15 @@ export class LarkTurnSyncService {
 
     if (!turn) {
       // 未经历 onTurnStart（如重连失败、单测直发 onTurnEvent 或重启后终态）的兜底路径。
+      const fallbackOrigin = event.taskOrigin ?? taskRecord?.origin ?? undefined;
       const target = await this.resolveTarget(event.sessionId, {
         sessionSource: event.sessionSource,
         sessionSourceId: event.sessionSourceId
-      }, taskId);
+      }, taskId, {
+        ...(fallbackOrigin ? { taskOrigin: fallbackOrigin } : {}),
+        ...(taskRecord?.prompt ? { prompt: taskRecord.prompt } : {}),
+        ...(taskRecord?.sentPrompt ? { sentPrompt: taskRecord.sentPrompt } : {})
+      });
       if (!target) return { action: 'skipped', reason: 'unbound' };
 
       const botConfig = await readLarkConfig(this.options.configRepository, target.appId);
