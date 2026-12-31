@@ -10,6 +10,7 @@ import {
   extractCardFields,
   parseLarkCreateTimeMs,
   renderWatchPrompt,
+  resolveWatchReplyMode,
   selectWatchContextWindow,
   specUsesLlm,
   splitLlm,
@@ -17,6 +18,7 @@ import {
   type WatchContextCandidateMessage,
   type WatchContextWindowStats,
   type WatchEvaluationMessage,
+  type WatchReplyMode,
   type WatchRuleRecord,
   type WatchRuleSpec,
   type WatchRuleWithStats
@@ -26,6 +28,15 @@ export const larkWatchRulesConfigKey = 'lark.watch.rules';
 export const larkWatchHitsConfigKey = 'lark.watch.hits';
 export const LARK_WATCH_MAX_HITS_LEDGER = 2_000;
 export const LARK_WATCH_HIGH_HIT_RATE_THRESHOLD = 0.3;
+
+export type WatchHitDeliveryTarget =
+  | 'group_direct'
+  | 'group_quote'
+  | 'group_thread'
+  | 'quiet_recipient'
+  | 'quiet_group'
+  | 'quiet_group_fallback'
+  | 'recorded_only';
 
 export interface WatchRuleHit {
   id: string;
@@ -47,6 +58,11 @@ export interface WatchRuleHit {
   oldestInjectedAgeSeconds: number | null;
   quotedParentExempt: boolean;
   replyPolicy: WatchRuleSpec['reply'];
+  replyMode?: WatchReplyMode;
+  deliveryTarget?: WatchHitDeliveryTarget;
+  quietRecipientId?: string;
+  deliveryDegraded?: boolean;
+  deliveryDegradedReason?: string;
   status: 'triggered' | 'recorded_only' | 'suppressed' | 'failed';
   suppressReason?: string;
   error?: string;
@@ -206,7 +222,7 @@ export class LarkWatchService {
       for (const item of parsed) {
         if (!item || typeof item !== 'object') continue;
         const rec = item as Record<string, unknown>;
-        const checked = validateRuleSpec(rec);
+        const checked = validateRuleSpec(rec, { allowLegacyInvalidQuietRecipient: true });
         if (!checked.valid) continue;
         // 保留旧规则原样：若旧规则没有 contextMaxAgeMinutes，checked.spec.contextMaxAgeMinutes 为 undefined（不限时间）
         rules.push({
@@ -274,6 +290,29 @@ export class LarkWatchService {
     return entry;
   }
 
+  async updateHit(
+    id: string,
+    patch: Partial<Pick<WatchRuleHit, 'sessionId' | 'cardMessageId' | 'replyMode' | 'deliveryTarget' | 'quietRecipientId' | 'deliveryDegraded' | 'deliveryDegradedReason' | 'status' | 'error'>>
+  ): Promise<WatchRuleHit | undefined> {
+    if (!this.options.config || !id) return undefined;
+    const raw = await this.options.config.get(larkWatchHitsConfigKey);
+    if (!raw) return undefined;
+    let hits: WatchRuleHit[];
+    try {
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) return undefined;
+      hits = parsed as WatchRuleHit[];
+    } catch {
+      return undefined;
+    }
+    const index = hits.findIndex(item => item.id === id);
+    if (index < 0) return undefined;
+    const updated: WatchRuleHit = { ...hits[index]!, ...patch };
+    hits[index] = updated;
+    await this.options.config.set(larkWatchHitsConfigKey, JSON.stringify(hits));
+    return updated;
+  }
+
   async listRules(): Promise<WatchRuleWithStats[]> {
     const [rules, rawHits] = await Promise.all([
       this.readStoredRules(),
@@ -337,9 +376,12 @@ export class LarkWatchService {
     }
     const current = existing[index]!;
     const merged: Record<string, unknown> = { ...current, ...patch };
-    // 允许前端显式传 null 清除 contextMaxAgeMinutes（切回「不限时间」）
+    // 允许前端显式传 null 清除 contextMaxAgeMinutes（切回「不限时间」）与 quietRecipientId（切回群内安静回复）
     if (patch.contextMaxAgeMinutes === null || patch.contextMaxAgeMinutes === '') {
       delete merged.contextMaxAgeMinutes;
+    }
+    if (patch.quietRecipientId === null || patch.quietRecipientId === '') {
+      delete merged.quietRecipientId;
     }
     const checked = validateRuleSpec(merged);
     if (!checked.valid) {
@@ -886,6 +928,7 @@ export class LarkWatchService {
           oldestInjectedAgeSeconds: null,
           quotedParentExempt: false,
           replyPolicy: rule.reply,
+          replyMode: resolveWatchReplyMode(rule),
           status: 'suppressed',
           suppressReason: `处于冷却期（${rule.cooldownSeconds}s）`
         });
@@ -913,6 +956,7 @@ export class LarkWatchService {
           oldestInjectedAgeSeconds: null,
           quotedParentExempt: false,
           replyPolicy: rule.reply,
+          replyMode: resolveWatchReplyMode(rule),
           status: 'suppressed',
           suppressReason: `当前 Case 已达最大轮次上限（${rule.maxTurnsPerCase}）`
         });
@@ -939,6 +983,7 @@ export class LarkWatchService {
             oldestInjectedAgeSeconds: null,
             quotedParentExempt: false,
             replyPolicy: rule.reply,
+            replyMode: resolveWatchReplyMode(rule),
             status: 'suppressed',
             suppressReason: `达到每小时新 Case 上限（${rule.maxNewCasesPerHour}/小时）`
           });
@@ -966,6 +1011,7 @@ export class LarkWatchService {
           oldestInjectedAgeSeconds: null,
           quotedParentExempt: false,
           replyPolicy: rule.reply,
+          replyMode: resolveWatchReplyMode(rule),
           status: 'suppressed',
           suppressReason: `达到最大并发值守会话数上限（${rule.maxConcurrentWatchSessions}）`
         });

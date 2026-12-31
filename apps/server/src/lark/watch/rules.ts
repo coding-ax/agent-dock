@@ -36,6 +36,74 @@ export type WatchMsgType = (typeof WATCH_MSG_TYPES)[number];
 export const WATCH_REPLY_POLICIES = ['thread', 'quiet', 'none'] as const;
 export type WatchReplyPolicy = (typeof WATCH_REPLY_POLICIES)[number];
 
+export const WATCH_REPLY_MODES = ['direct', 'quote', 'thread'] as const;
+export type WatchReplyMode = (typeof WATCH_REPLY_MODES)[number];
+
+export type WatchQuietRecipientType = 'open_id' | 'union_id' | 'chat_id' | 'email';
+
+export interface ResolvedWatchQuietRecipient {
+  receiveId: string;
+  receiveIdType: WatchQuietRecipientType;
+}
+
+const WATCH_QUIET_OPEN_ID_PATTERN = /^ou_[A-Za-z0-9_-]+$/;
+const WATCH_QUIET_UNION_ID_PATTERN = /^on_[A-Za-z0-9_-]+$/;
+const WATCH_QUIET_CHAT_ID_PATTERN = /^oc_[A-Za-z0-9_-]+$/;
+const WATCH_QUIET_EMAIL_PATTERN = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+/**
+ * 解析并识别安静摘要接收人 ID 及其飞书 `receive_id_type`：
+ * - `ou_*` -> `open_id`（私信指定用户，推荐）
+ * - `on_*` -> `union_id`（私信指定用户）
+ * - `oc_*` -> `chat_id`（投递到指定值班群）
+ * - 有效邮箱 -> `email`（私信指定邮箱对应用户）
+ * 留空返回 `undefined`；格式非法返回 `null`（便于区分「未填」与「填错」）。
+ */
+export function parseWatchQuietRecipient(raw?: string | null): ResolvedWatchQuietRecipient | null | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  if (WATCH_QUIET_OPEN_ID_PATTERN.test(trimmed)) {
+    return { receiveId: trimmed, receiveIdType: 'open_id' };
+  }
+  if (WATCH_QUIET_UNION_ID_PATTERN.test(trimmed)) {
+    return { receiveId: trimmed, receiveIdType: 'union_id' };
+  }
+  if (WATCH_QUIET_CHAT_ID_PATTERN.test(trimmed)) {
+    return { receiveId: trimmed, receiveIdType: 'chat_id' };
+  }
+  if (WATCH_QUIET_EMAIL_PATTERN.test(trimmed)) {
+    return { receiveId: trimmed, receiveIdType: 'email' };
+  }
+  return null;
+}
+
+export function validateWatchQuietRecipient(
+  raw?: string | null
+): { valid: true; resolved?: ResolvedWatchQuietRecipient } | { valid: false; error: string } {
+  const parsed = parseWatchQuietRecipient(raw);
+  if (parsed === null) {
+    return {
+      valid: false,
+      error: '安静摘要接收人 ID 格式无效，请填写以 ou_ / on_ / oc_ 开头的飞书 ID 或有效邮箱'
+    };
+  }
+  return { valid: true, ...(parsed ? { resolved: parsed } : {}) };
+}
+
+/**
+ * 解析智能值守规则实际生效的群内回复位置（`direct | quote | thread`），保持 100% 向后兼容：
+ * - 规则显式配置了 `replyMode` 时按配置生效；
+ * - 旧规则未保存 `replyMode` 时：`reply === 'thread'` 保持 `'thread'`，其余（如历史 `'quiet'` 或 `'reply'`）保持 `'quote'`。
+ */
+export function resolveWatchReplyMode(
+  rule: Pick<WatchRuleSpec, 'reply' | 'replyMode'> | { reply?: string; replyMode?: unknown }
+): WatchReplyMode {
+  if (rule.replyMode === 'direct' || rule.replyMode === 'quote' || rule.replyMode === 'thread') {
+    return rule.replyMode;
+  }
+  return rule.reply === 'thread' ? 'thread' : 'quote';
+}
+
 export const WATCH_CORRELATION_MODES = [
   'per_message',
   'per_thread',
@@ -206,6 +274,8 @@ export const watchRuleSpecSchema = z.object({
   chatName: z.string().trim().max(200).optional(),
   match: watchConditionSchema,
   reply: z.enum(WATCH_REPLY_POLICIES).default('thread'),
+  /** 群内回复位置：direct（直接发送）/ quote（引用回复）/ thread（开话题回复）。缺省时兼容旧规则。 */
+  replyMode: z.enum(WATCH_REPLY_MODES).optional(),
   quietRecipientId: z.string().trim().max(128).optional(),
   ackEmoji: z.string().trim().max(64).optional(),
   correlation: z.enum(WATCH_CORRELATION_MODES).default('per_thread'),
@@ -403,10 +473,18 @@ export type ValidateWatchRuleSpecResult =
   | { valid: true; spec: WatchRuleSpec }
   | { valid: false; error: string; issues: string[] };
 
+export interface ValidateRuleSpecOptions {
+  /** 读取历史已落盘规则时允许放行旧版未校验的 quietRecipientId，避免静默丢弃规则（运行时再显式降级并记录告警）。 */
+  allowLegacyInvalidQuietRecipient?: boolean;
+}
+
 /**
- * 完整校验 WatchRuleSpec：zod schema + 条件树深度 + 全部正则/卡片字段 ReDoS 校验 + LLM 位置约束。
+ * 完整校验 WatchRuleSpec：zod schema + 条件树深度 + 全部正则/卡片字段 ReDoS 校验 + LLM 位置约束 + 安静摘要接收人校验。
  */
-export function validateRuleSpec(input: unknown): ValidateWatchRuleSpecResult {
+export function validateRuleSpec(
+  input: unknown,
+  options: ValidateRuleSpecOptions = {}
+): ValidateWatchRuleSpecResult {
   const parsed = watchRuleSpecSchema.safeParse(input);
   if (!parsed.success) {
     const issues = parsed.error.issues.map(issue => {
@@ -419,10 +497,23 @@ export function validateRuleSpec(input: unknown): ValidateWatchRuleSpecResult {
       issues
     };
   }
-  const spec = parsed.data;
+  const spec: WatchRuleSpec = {
+    ...parsed.data,
+    ...(parsed.data.quietRecipientId ? { quietRecipientId: parsed.data.quietRecipientId } : { quietRecipientId: undefined })
+  };
+  if (!spec.quietRecipientId) {
+    delete spec.quietRecipientId;
+  }
   const treeError = validateConditionTree(spec.match, 1, true);
   if (treeError) {
     return { valid: false, error: treeError, issues: [treeError] };
+  }
+  if (!options.allowLegacyInvalidQuietRecipient && spec.quietRecipientId) {
+    const recipientCheck = validateWatchQuietRecipient(spec.quietRecipientId);
+    if (!recipientCheck.valid) {
+      const issue = `quietRecipientId: ${recipientCheck.error}`;
+      return { valid: false, error: `监听规则校验失败：${issue}`, issues: [issue] };
+    }
   }
   if (spec.correlation === 'template' && !spec.correlationTemplate?.trim()) {
     const msg = 'correlation 为 template 时必须提供 correlationTemplate';

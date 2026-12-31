@@ -795,6 +795,15 @@ export type WatchMsgType =
   | 'merge_forward';
 
 export type WatchReplyPolicy = 'thread' | 'quiet' | 'none';
+export type WatchReplyMode = 'direct' | 'quote' | 'thread';
+export type WatchHitDeliveryTarget =
+  | 'group_direct'
+  | 'group_quote'
+  | 'group_thread'
+  | 'quiet_recipient'
+  | 'quiet_group'
+  | 'quiet_group_fallback'
+  | 'recorded_only';
 export type WatchCorrelationMode = 'per_message' | 'per_thread' | 'per_sender' | 'template' | 'fixed_session';
 export type WatchWizardTemplateId = 'alert_triage' | 'tech_help_duty' | 'keyword_duty' | 'meeting_notice_extract';
 
@@ -818,6 +827,7 @@ export type WatchRuleSpec = {
   chatName?: string;
   match: WatchCondition;
   reply: WatchReplyPolicy;
+  replyMode?: WatchReplyMode;
   quietRecipientId?: string;
   ackEmoji?: string;
   correlation: WatchCorrelationMode;
@@ -864,6 +874,11 @@ export type WatchRuleHit = {
   oldestInjectedAgeSeconds: number | null;
   quotedParentExempt: boolean;
   replyPolicy: WatchReplyPolicy;
+  replyMode?: WatchReplyMode;
+  deliveryTarget?: WatchHitDeliveryTarget;
+  quietRecipientId?: string;
+  deliveryDegraded?: boolean;
+  deliveryDegradedReason?: string;
   status: 'triggered' | 'recorded_only' | 'suppressed' | 'failed';
   suppressReason?: string;
   error?: string;
@@ -879,6 +894,7 @@ export type WatchWizardTemplateMeta = {
   description: string;
   descriptionEn: string;
   defaultReply: WatchReplyPolicy;
+  defaultReplyMode?: WatchReplyMode;
   usesLlmWhenAvailable: boolean;
   examplePrompt: string;
   examplePromptEn: string;
@@ -3205,12 +3221,12 @@ export const api = {
   backfillLarkRegexTrigger: (body: { ruleId?: string; ruleName?: string; botId: string; chatId: string; chatName?: string; pattern: string; flags?: string; replyMode: LarkRegexReplyMode; promptTemplate?: string; ignoreBotMessages?: boolean; ignoredSenderIds?: string[]; force?: boolean; messages: Array<{ messageId: string; text: string; senderId?: string; senderName?: string; senderType?: string; threadId?: string; rootId?: string; parentId?: string; msgType?: string; createTime?: string; createdAt?: string }> }) =>
     json<LarkRegexBackfillResponse>('/api/lark/regex-triggers/backfill', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   larkWatchTemplates: () => json<{ templates: WatchWizardTemplateMeta[]; defaults: WatchDraftGuardrailSummary; llmConfigured: boolean }>('/api/lark/watch/templates'),
-  generateLarkWatchDraft: (body: { botId: string; chatId: string; chatName?: string; templateId?: WatchWizardTemplateId; description?: string; preferredReply?: WatchReplyPolicy; sampleMessages?: string[]; templateOnly?: boolean }) =>
+  generateLarkWatchDraft: (body: { botId: string; chatId: string; chatName?: string; templateId?: WatchWizardTemplateId; description?: string; preferredReply?: WatchReplyPolicy; preferredReplyMode?: WatchReplyMode; sampleMessages?: string[]; templateOnly?: boolean }) =>
     json<WatchDraftResponse>('/api/lark/watch/draft', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), timeoutMs: 35_000 }),
   larkWatchRules: () => json<{ rules: WatchRuleWithStats[]; llmConfigured: boolean }>('/api/lark/watch/rules'),
   createLarkWatchRule: (body: WatchRuleSpec) =>
     json<{ rule: WatchRuleWithStats }>('/api/lark/watch/rules', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
-  updateLarkWatchRule: (id: string, body: Partial<Omit<WatchRuleSpec, 'contextMaxAgeMinutes'>> & { contextMaxAgeMinutes?: number | null }) =>
+  updateLarkWatchRule: (id: string, body: Partial<Omit<WatchRuleSpec, 'contextMaxAgeMinutes' | 'quietRecipientId'>> & { contextMaxAgeMinutes?: number | null; quietRecipientId?: string | null }) =>
     json<{ rule: WatchRuleWithStats }>(`/api/lark/watch/rules/${encodeURIComponent(id)}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
   setLarkWatchRuleEnabled: (id: string, enabled: boolean) =>
     json<{ rule: WatchRuleWithStats }>(`/api/lark/watch/rules/${encodeURIComponent(id)}/enabled`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled }) }),
