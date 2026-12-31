@@ -2,30 +2,24 @@
 
 All notable changes to AgentDock (`@agent-dock/cli` & Desktop) are documented in this file.
 
-## [0.4.62-beta.20261231.1] - 2026-12-31
-
-Integrates all 11 items for the `0.4.62` release candidate (combining the 6 items from `0.4.62-beta.20261230.1` — `#219`, `#221`, `#222`, `#223`, `#224`, `#227` — with the 5 additions and fixes below).
-
-### Added
-- **Actionable Elder Handover Entry, Unread Dot Semantics & Mobile Entry (#226)**: Made the elder lifecycle badge directly actionable, surfaced an inline main-session handover entry banner, added elder-crossing unread dot semantics with deduplication, and exposed handover entry on mobile session lists.
-- **Lark Watch Quiet Recipient Delivery & Reply Placement Controls (#228)**: Added quiet summary delivery to a configurable `quietRecipientId` (`ou_` / `oc_` / email) with zero group card spam and clear failure degradation, plus `direct` / `quote` / `thread` reply placement modes across normal watch replies and in-group quiet summaries.
-
-### Fixed
-- **Lark Avatar Supervision Routing, Account Checks & Exit Safety (PR #220 Hardened)**: Routed Lark Avatar supervision turns back to their originating avatar sessions with persisted `avatarDelivery`, account/ownership guards, crash/exit race protection (`avatarOwned`), and blocked `group send` / `group react` / `group sticker` / `notify` from leaking avatar turns to bot-bound groups.
-- **Main-Route Interactive Card Echo & Multi-Chat Isolation (#229)**: Fixed `sessionRoute=main` `AskUserQuestion` / `ConfirmAction` cards echoing reliably to the originating group, DM, or thread, added turn-scoped `replyContext` tracking with supervision dispatch barriers and persisted restart recovery, isolated cross-chat queued supervision batches, and enforced owner-only callback/reaction guardrails on shared main sessions without allowlists.
-- **ACP Default `clientInfo` Passthrough & JSON-RPC `error.data.details` Persistence (#230)**: Stopped forcing `clientInfo.name = "acpx"` for non-Devin ACP adapters (updating `patches/acpx@0.27.4.patch`, external session drivers, and SSH session host) while keeping Devin compatibility allowlists, and preserved structured JSON-RPC `error.data.details` across runtime persistence and UI error display.
-
-## [0.4.62-beta.20261230.1] - 2026-12-30
+## [0.4.62] - 2026-12-31
 
 ### Added
 - **Lark Proactive Reactions, Native Inline Emotions & Guarded Sticker Library (#219)**: Added agent-initiated message reactions (`group react` / `lark message react`), native Lark inline emotion encoding in post replies, a guarded local sticker library with search, send, and upload caching (`group stickers` / `group sticker` / `--sticker`), inbound sticker boundary handling, and expressive cooldown/rate guardrails while preserving the single `OnIt` default acknowledgement reaction.
-- **Viewer-Aware Plugin Dynamic Data, Chat Member Stats & Read-Only Card Slots (#221)**: Added SQLite-backed per-chat member interaction statistics and deterministic affinity metrics (`group member-stats` / `lark member-stats`), server-authoritative `viewerData` injection for declarative output plugins, and a dual-channel (`Web` + `Lark`) read-only `CARD_SLOT_REGISTRY` with per-plugin context access policies.
+- **Viewer-Aware Plugin Dynamic Data, Chat Member Stats & Read-Only Card Slots (#221)**: Added SQLite-backed per-chat member interaction statistics and deterministic affinity metrics (`group member-stats` / `lark member-stats`), server-authoritative `viewerData` injection for declarative output plugins, and a dual-channel (`Web` + `Lark`) read-only `CARD_SLOT_REGISTRY` with per-plugin context access policies and dark-mode theme token alignment.
 - **Live Self-Update Progress, Elapsed Timer & Sanitized Logs (#224)**: Added live phase indicators (`resolving` / `installing` / `verifying` / `restarting`), elapsed timer, collapsible sanitized update logs (`/api/system/update/log`), and fixed false >5m timeout errors during slower npm upgrades.
+- **Actionable Elder Handover Entry, Unread Dot Semantics & Mobile Entry (#226)**: Made the elder lifecycle badge directly actionable, surfaced an inline main-session handover entry banner, added elder-crossing unread dot semantics with deduplication, and exposed handover entry on mobile session lists.
 - **Resizable Sidebar Pinned Sessions Section (#227)**: Added drag and keyboard resizing with persisted height preferences for the pinned sessions area in the sidebar.
+- **Lark Watch Quiet Recipient Delivery & Reply Placement Controls (#228)**: Added quiet summary delivery to a configurable `quietRecipientId` (`ou_` / `oc_` / email) with zero group card spam and clear failure degradation, plus `direct` / `quote` / `thread` reply placement modes across normal watch replies and in-group quiet summaries.
 
 ### Fixed
+- **Lark Avatar Supervision Routing, Account Checks & Exit Safety (PR #220)**: Routed Lark Avatar supervision turns back to their originating avatar sessions with persisted `avatarDelivery`, account/ownership guards, crash/exit race protection (`avatarOwned`), and blocked `group send` / `group react` / `group sticker` / `notify` from leaking avatar turns to bot-bound groups.
 - **Long Conversation Upward Scroll Jumps & Flicker (#222)**: Stabilized timeline prepend scroll anchoring and layout sizing to eliminate upward scroll jumps and white flicker in long conversations.
 - **Update & Restart Confirmation Copy Accuracy (#223)**: Aligned Web, Desktop, and quick-update confirmation dialog copy with the actual automatic task recovery mode.
+- **Main-Route Interactive Card Echo & Multi-Chat Isolation (#229)**: Fixed `sessionRoute=main` `AskUserQuestion` / `ConfirmAction` cards echoing reliably to the originating group, DM, or thread, added turn-scoped `replyContext` tracking with supervision dispatch barriers and persisted restart recovery, isolated cross-chat queued supervision batches, and enforced owner-only callback/reaction guardrails on shared main sessions without allowlists.
+- **ACP Default `clientInfo` Passthrough & JSON-RPC `error.data.details` Persistence (#230)**: Stopped forcing `clientInfo.name = "acpx"` for non-Devin ACP adapters (updating `patches/acpx@0.27.4.patch`, external session drivers, and SSH session host) while keeping Devin compatibility allowlists, and preserved structured JSON-RPC `error.data.details` across runtime persistence and UI error display.
+- **Watch Matched Wakeup Signal Throttle Bypass (#232)**: Bypassed the generic 2-minute `needs_you` signal throttle for matched watch wakeups without polluting `recentSignals`, added per-fire fingerprints to prevent merge-window/batch suppression, isolated failure alert throttling per watch, and guarded against stale watch state races.
+- **Handoff Dispatch Non-Zero Exit Detection & Card Deduplication**: Detected non-zero shell exit codes on dispatch commands and deduplicated handoff dispatch cards across retry/activity stacks (`HandoffDispatchStack`).
 
 ## [0.4.61] - 2026-12-29
 
