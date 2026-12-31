@@ -529,7 +529,7 @@ export class AssistantService {
   /** 非主会话 SuperAgent 的动态提示词注入状态机（按 sessionId 隔离）。 */
   private readonly sessionPromptStates = new Map<string, SessionPromptState>();
   private readonly recentSignals = new Map<string, number>();
-  private readonly runningWatches = new Set<string>();
+  private readonly runningWatches = new Map<string, number>();
   private readonly adoptingSessions = new Set<string>();
   /** 正在执行 setMainSession 落库的候选主会话 ID，与 runtime.inFlightArchives 共同构成零缝隙同步互斥。 */
   private readonly switchingMainSessionIds = new Set<string>();
@@ -2301,18 +2301,26 @@ export class AssistantService {
     detail: string,
     taskId?: string,
     sessionId?: string,
-    options?: { ownerSessionId?: string; replyContext?: AssistantReplyContext }
-  ) {
+    options?: {
+      ownerSessionId?: string;
+      replyContext?: AssistantReplyContext;
+      bypassThrottle?: boolean;
+      fingerprint?: string;
+    }
+  ): boolean {
+    if (this.stopped) return false;
     const task = taskId ? this.store.getTask(taskId) : undefined;
     const ownerSessionId = options?.ownerSessionId?.trim()
       || (task ? this.effectiveOwnerSessionId(task) : undefined)
       || this.mainSessionIdValue;
-    if (!ownerSessionId) return;
+    if (!ownerSessionId) return false;
     const replyContext = options?.replyContext ?? task?.replyContext;
-    const fingerprint = `${kind}:${taskId ?? sessionId ?? title}`;
-    const last = this.recentSignals.get(fingerprint) ?? 0;
-    if (Date.now() - last < SIGNAL_THROTTLE_MS[kind]) return;
-    this.recentSignals.set(fingerprint, Date.now());
+    const fingerprint = options?.fingerprint ?? `${kind}:${taskId ?? sessionId ?? title}`;
+    if (!options?.bypassThrottle) {
+      const last = this.recentSignals.get(fingerprint) ?? 0;
+      if (Date.now() - last < SIGNAL_THROTTLE_MS[kind]) return false;
+      this.recentSignals.set(fingerprint, Date.now());
+    }
     const bucket = this.pendingSignals.get(ownerSessionId) ?? [];
     bucket.push({
       kind,
@@ -2325,9 +2333,11 @@ export class AssistantService {
       fingerprint
     });
     this.pendingSignals.set(ownerSessionId, bucket);
-    if (this.flushTimer) return;
-    this.flushTimer = setTimeout(() => { this.flushTimer = undefined; void this.flushSignals(); }, 15_000);
-    this.flushTimer.unref();
+    if (!this.flushTimer) {
+      this.flushTimer = setTimeout(() => { this.flushTimer = undefined; void this.flushSignals(); }, 15_000);
+      this.flushTimer.unref();
+    }
+    return true;
   }
 
   /** 测试和手动触发用：立刻把待发信号注入各对应编排会话，不等 15 秒合并窗口。 */
@@ -2955,7 +2965,7 @@ export class AssistantService {
     }
     await this.syncRemoteTasks();
     this.scanStaleWaitingTasks(nowMs);
-    await this.scanWatches();
+    await this.scanWatches(nowMs);
     // 后台非阻塞刷新额度快照缓存（30s 周期与 45s TTL 契合，绝不阻塞 scan 与派活）。
     void this.refreshRoutingQuotaSnapshots().catch(() => undefined);
     // 自动检测：先按 TTL 折叠超期已关闭便签，再按档位决定是否整理或提议交接；同一档只处理一次。
@@ -5254,61 +5264,82 @@ export class AssistantService {
 
   removeWatch(id: string) {
     this.store.deleteWatch(id);
+    this.recentSignals.delete(`needs_you:watch:${id}:fail`);
     return { deleted: true, id };
   }
 
   async runWatchNow(id: string) {
     const watch = this.store.getWatch(id);
     if (!watch) throw new Error(`watch 不存在：${id}`);
-    return this.runWatch(watch);
+    return this.runWatch(watch, { manual: true });
   }
 
-  private async scanWatches() {
+  private async scanWatches(nowMs = Date.now()) {
     for (const watch of this.store.listWatches()) {
       if (watch.state !== 'active' || this.runningWatches.has(watch.id)) continue;
-      if (watch.expiresAt && Date.parse(watch.expiresAt) <= Date.now()) {
+      if (watch.expiresAt && Date.parse(watch.expiresAt) <= nowMs) {
         watch.state = 'expired';
         this.store.saveWatch(watch);
         continue;
       }
       const interval = watch.fireCount > 0 ? Math.max(watch.intervalSeconds, watch.cooldownSeconds) : watch.intervalSeconds;
-      if (watch.lastRunAt && Date.now() - Date.parse(watch.lastRunAt) < interval * 1_000) continue;
+      if (watch.lastRunAt && nowMs - Date.parse(watch.lastRunAt) < interval * 1_000) continue;
       void this.runWatch(watch);
     }
   }
 
-  private async runWatch(watch: WatchRecord): Promise<WatchRecord> {
-    this.runningWatches.add(watch.id);
+  private async runWatch(watch: WatchRecord, options?: { manual?: boolean }): Promise<WatchRecord> {
+    this.runningWatches.set(watch.id, (this.runningWatches.get(watch.id) ?? 0) + 1);
     try {
       const result = await runWatchCommand(watch);
+      if (this.stopped) return watch;
+      const latest = this.store.getWatch(watch.id);
+      if (!latest) return watch;
+      // 定时巡检期间若 watch 已被暂停/过期/触发，则不再推进 fireCount 或发出唤醒；手动 runWatchNow 仍允许按需测试执行。
+      if (!options?.manual && latest.state !== 'active') return latest;
       const outcome = classifyWatchOutcome(result);
-      watch.lastRunAt = now();
-      watch.lastExitCode = result.exitCode ?? undefined;
-      watch.lastOutput = truncate(result.output, MAX_OUTPUT);
+      latest.lastRunAt = now();
+      latest.lastExitCode = result.exitCode ?? undefined;
+      latest.lastOutput = truncate(result.output, MAX_OUTPUT);
+      let matchedFireCount: number | undefined;
+      let failureAlert: { failCount: number; reason: string } | undefined;
       if (outcome.kind === 'matched') {
-        watch.failCount = 0;
-        watch.fireCount += 1;
-        if (watch.mode === 'once') watch.state = 'fired';
-        this.signal('needs_you', `watch：${watch.name}`, `条件满足${watch.lastOutput ? `：${watch.lastOutput}` : ''}`, undefined, undefined, {
-          ownerSessionId: watch.ownerSessionId,
-          ...(watch.replyContext ? { replyContext: watch.replyContext } : {})
-        });
+        latest.failCount = 0;
+        latest.fireCount += 1;
+        matchedFireCount = latest.fireCount;
+        if (latest.mode === 'once') latest.state = 'fired';
       } else if (outcome.kind === 'miss') {
         // 正常 exit 1 表示条件尚未满足（静默未命中）：重置连续失败计数且不唤醒主会话。
-        watch.failCount = 0;
+        latest.failCount = 0;
       } else {
-        watch.failCount += 1;
-        if (watch.failCount >= 3) {
-          this.signal('needs_you', `watch：${watch.name}`, `脚本连续 ${watch.failCount} 次失败（${outcome.reason}）${watch.lastOutput ? `：${watch.lastOutput}` : ''}`, undefined, undefined, {
-            ownerSessionId: watch.ownerSessionId,
-            ...(watch.replyContext ? { replyContext: watch.replyContext } : {})
-          });
+        latest.failCount += 1;
+        if (latest.failCount >= 3) {
+          failureAlert = { failCount: latest.failCount, reason: outcome.reason };
         }
       }
-      this.store.saveWatch(watch);
-      return watch;
+      this.store.saveWatch(latest);
+      if (matchedFireCount !== undefined) {
+        // watch 命中频率已由自身 intervalSeconds / cooldownSeconds / mode 约束，
+        // 绕过通用的 2 分钟 needs_you 节流且不污染 recentSignals，并用按次指纹防止合并窗口/排队批次误吞。
+        this.signal('needs_you', `watch：${latest.name}`, `条件满足${latest.lastOutput ? `：${latest.lastOutput}` : ''}`, undefined, undefined, {
+          ownerSessionId: latest.ownerSessionId,
+          ...(latest.replyContext ? { replyContext: latest.replyContext } : {}),
+          bypassThrottle: true,
+          fingerprint: `needs_you:watch:${latest.id}:match:${matchedFireCount}`
+        });
+      } else if (failureAlert) {
+        // 连续失败告警保持 2 分钟 needs_you 节流防刷屏，同时按 watch.id 与命中唤醒隔离指纹。
+        this.signal('needs_you', `watch：${latest.name}`, `脚本连续 ${failureAlert.failCount} 次失败（${failureAlert.reason}）${latest.lastOutput ? `：${latest.lastOutput}` : ''}`, undefined, undefined, {
+          ownerSessionId: latest.ownerSessionId,
+          ...(latest.replyContext ? { replyContext: latest.replyContext } : {}),
+          fingerprint: `needs_you:watch:${latest.id}:fail`
+        });
+      }
+      return latest;
     } finally {
-      this.runningWatches.delete(watch.id);
+      const remaining = (this.runningWatches.get(watch.id) ?? 1) - 1;
+      if (remaining > 0) this.runningWatches.set(watch.id, remaining);
+      else this.runningWatches.delete(watch.id);
     }
   }
 
