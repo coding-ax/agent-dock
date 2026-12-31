@@ -289,7 +289,8 @@ export async function runTaskStart(taskId: string | undefined, options: TaskStar
       ...(options.model ? { model: options.model } : {}),
       ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
       ...(nodeId ? { nodeId } : {}),
-      ...fromFields(options.from)
+      ...fromFields(options.from),
+      ...(process.env.agentdock_watch_id?.trim() ? { fromWatch: true } : {})
     }, { timeoutMs: timeouts.cliTaskStartTimeoutMs });
     return print(result, options.json);
   }
@@ -310,7 +311,8 @@ export async function runTaskStart(taskId: string | undefined, options: TaskStar
     ...(options.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
     ...(nodeId ? { nodeId } : {}),
     plan: isPlan,
-    ...fromFields(options.from)
+    ...fromFields(options.from),
+    ...(process.env.agentdock_watch_id?.trim() ? { fromWatch: true } : {})
   }, isPlan ? undefined : { timeoutMs: timeouts.cliTaskStartTimeoutMs });
   return print(result, options.json);
 }
@@ -414,7 +416,8 @@ export async function runTaskAppend(id: string, options: TaskAppendCliOptions): 
   const result = await callDaemon(daemon(), `/api/assistant/tasks/${encodeURIComponent(id)}/append`, 'POST', {
     text, mode,
     ...(options.stage !== undefined ? { stageTitle: options.stage } : {}),
-    ...fromFields(options.from)
+    ...fromFields(options.from),
+    ...(process.env.agentdock_watch_id?.trim() ? { fromWatch: true } : {})
   }, { timeoutMs: timeouts.cliTaskStartTimeoutMs });
   return print(result, options.json);
 }

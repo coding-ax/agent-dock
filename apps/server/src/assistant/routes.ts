@@ -358,9 +358,12 @@ export function registerAssistantRoutes(
     };
   });
 
-  app.post<{ Body: TaskBody & { from?: string } }>('/api/assistant/tasks', async (request, reply) => {
-    const { ownerId } = await assistant.resolveDispatchOwner(request.body?.from);
-    await assistant.lifecycle.assertNoSystemRound(request.body?.from, request.body?.plan === true ? '记计划卡' : '派活');
+  app.post<{ Body: TaskBody & { from?: string; fromWatch?: boolean } }>('/api/assistant/tasks', async (request, reply) => {
+    const from = request.body?.from?.trim();
+    // Human and watch creates do not belong to the turn that happens to be active.
+    const avatarReplyContext = from && request.body?.fromWatch !== true ? assistant.captureAvatarReplyContext(from) : undefined;
+    const { ownerId } = await assistant.resolveDispatchOwner(from);
+    await assistant.lifecycle.assertNoSystemRound(from, request.body?.plan === true ? '记计划卡' : '派活');
     const body = request.body ?? {};
     const title = body.title?.trim();
     if (!title) throw bad('title 必填');
@@ -383,7 +386,8 @@ export function registerAssistantRoutes(
       ...(body.reasoningEffort?.trim() ? { reasoningEffort: body.reasoningEffort.trim() } : {}),
       ...(targetNode ? { nodeId: targetNode } : {}),
       ...(idempotencyKey ? { idempotencyKey } : {}),
-      ownerSessionId: ownerId
+      ownerSessionId: ownerId,
+      ...(from === ownerId && avatarReplyContext ? { replyContext: avatarReplyContext } : {})
     };
     if (body.plan === true) {
       const task = assistant.planTask(input);
@@ -445,9 +449,12 @@ export function registerAssistantRoutes(
     return await assistant.releaseTask(request.params.id);
   });
 
-  app.post<{ Params: { id: string }; Body: { from?: string; profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string; nodeId?: string; node?: string; idempotencyKey?: string } }>('/api/assistant/tasks/:id/start', async (request, reply) => {
-    assistant.assertTaskOwnership(request.params.id, request.body?.from);
-    await assistant.lifecycle.assertNoSystemRound(request.body?.from, '让计划卡开工');
+  app.post<{ Params: { id: string }; Body: { from?: string; fromWatch?: boolean; profileId?: string; agentId?: string; cwd?: string; inheritCwd?: boolean; model?: string; reasoningEffort?: string; nodeId?: string; node?: string; idempotencyKey?: string } }>('/api/assistant/tasks/:id/start', async (request, reply) => {
+    const from = request.body?.from?.trim();
+    const avatarReplyContext = from && request.body?.fromWatch !== true ? assistant.captureAvatarReplyContext(from) : undefined;
+    const owned = assistant.assertTaskOwnership(request.params.id, from);
+    await assistant.lifecycle.assertNoSystemRound(from, '让计划卡开工');
+    const ownerId = assistant.effectiveOwnerSessionId(owned);
     const body = request.body ?? {};
     const targetNode = (body.nodeId ?? body.node)?.trim();
     const idempotencyKey = typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
@@ -463,7 +470,9 @@ export function registerAssistantRoutes(
         ...(body.model?.trim() ? { model: body.model.trim() } : {}),
         ...(body.reasoningEffort?.trim() ? { reasoningEffort: body.reasoningEffort.trim() } : {}),
         ...(targetNode ? { nodeId: targetNode } : {}),
-        ...(body.from?.trim() ? { from: body.from.trim() } : {}),
+        ...(from ? { from } : {}),
+        ...(body.fromWatch === true ? { fromWatch: true } : {}),
+        ...(from && from === ownerId && avatarReplyContext ? { replyContext: avatarReplyContext } : {}),
         ...(idempotencyKey ? { idempotencyKey } : {})
       }, { signal: disconnect.signal });
       const mismatch = !task.nodeId
@@ -489,8 +498,11 @@ export function registerAssistantRoutes(
     return { task: await assistant.reviewTask(request.params.id, verdict, request.body?.checks ?? [], request.body?.note, closure) };
   });
 
-  app.post<{ Params: { id: string }; Body: { text?: string; mode?: string; stageTitle?: string | null; stage?: string | null; from?: string } }>('/api/assistant/tasks/:id/append', async request => {
-    assistant.assertTaskOwnership(request.params.id, request.body?.from);
+  app.post<{ Params: { id: string }; Body: { text?: string; mode?: string; stageTitle?: string | null; stage?: string | null; from?: string; fromWatch?: boolean } }>('/api/assistant/tasks/:id/append', async request => {
+    const from = request.body?.from?.trim();
+    const avatarReplyContext = from && request.body?.fromWatch !== true ? assistant.captureAvatarReplyContext(from) : undefined;
+    const owned = assistant.assertTaskOwnership(request.params.id, from);
+    const ownerId = assistant.effectiveOwnerSessionId(owned);
     const text = request.body?.text?.trim();
     if (!text) throw bad('text 必填');
     const mode = request.body?.mode ?? 'queue';
@@ -499,7 +511,9 @@ export function registerAssistantRoutes(
     return {
       task: await assistant.appendTask(request.params.id, text, mode, {
         ...(stageTitle !== undefined ? { stageTitle } : {}),
-        ...(request.body?.from ? { from: request.body.from } : {})
+        ...(from ? { from } : {}),
+        ...(request.body?.fromWatch === true ? { fromWatch: true } : {}),
+        ...(from && from === ownerId && avatarReplyContext ? { replyContext: avatarReplyContext } : {})
       })
     };
   });

@@ -1,7 +1,7 @@
 import { configureWalDatabase, openDatabase } from '@agent-dock/agent-dock-storage';
-import { makeId, now } from '@agent-dock/agent-dock-shared';
+import { makeId, now, parseLarkAvatarReplyContext } from '@agent-dock/agent-dock-shared';
 import type {
-  AssistantTask, AssistantTaskOutcome, AssistantTaskState, ChannelReplyContext, DraftRecord, DraftState,
+  AssistantReplyContext, AssistantTask, AssistantTaskOutcome, AssistantTaskState, DraftRecord, DraftState,
   TaskCheck, TaskReviewRecord, TaskSupersession, WatchMode, WatchRecord, WatchState
 } from './types.js';
 import type {
@@ -154,12 +154,13 @@ const parseSupersession = (raw: string | null | undefined, fallbackTaskId?: stri
   return undefined;
 };
 
-const parseReplyContext = (raw: string | null | undefined): ChannelReplyContext | undefined => {
+const parseReplyContext = (raw: string | null | undefined): AssistantReplyContext | undefined => {
   if (!raw) return undefined;
   try {
     const parsed = JSON.parse(raw) as unknown;
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
     const rec = parsed as Record<string, unknown>;
+    if (rec.channel === 'lark-avatar') return parseLarkAvatarReplyContext(rec);
     if (rec.channel !== 'lark') return undefined;
     if (typeof rec.appId !== 'string' || !rec.appId.trim()) return undefined;
     if (typeof rec.chatId !== 'string' || !rec.chatId.trim()) return undefined;
@@ -479,7 +480,7 @@ export class AssistantStore {
   createTask(input: {
     id?: string;
     title: string; notes?: string; doneWhen?: string[]; expectMinutes?: number;
-    state?: AssistantTaskState; ownerSessionId?: string; replyContext?: ChannelReplyContext;
+    state?: AssistantTaskState; ownerSessionId?: string; replyContext?: AssistantReplyContext;
     sessionId?: string; nodeId?: string; nodeName?: string; agentId?: string; cwd?: string; inheritCwd?: boolean;
     model?: string; reasoningEffort?: string; routeId?: string; plan?: boolean; adopted?: boolean; adoptedAt?: string;
   }): AssistantTask {

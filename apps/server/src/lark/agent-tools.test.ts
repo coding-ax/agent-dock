@@ -108,6 +108,55 @@ describe('Agent group collaboration domain service', () => {
     await expect(tools.self(token)).rejects.toMatchObject({ code: 'GROUP_TOOL_SESSION_EXPIRED', statusCode: 401 });
   });
 
+  it('blocks group send, react, and sendSticker during avatar supervision without changing ordinary calls', async () => {
+    const current = fakeClient();
+    let isSupervision = true;
+    const { repos, tools, token } = await setup({ cli_current: current }, undefined, {
+      isAvatarSupervision: sessionId => sessionId === 'ses_lark' && isSupervision
+    });
+    await repos.config.set(larkBotsConfigKey, JSON.stringify([
+      {
+        appId: 'cli_current',
+        appSecret: 'secret-current',
+        name: 'Current Bot',
+        defaultAgentId: 'codex',
+        groupToolsEnabled: true,
+        groupToolsAllowSend: true,
+        expressive: {
+          proactiveReactionsEnabled: true,
+          stickersEnabled: true
+        }
+      }
+    ]));
+    await expect(tools.send(token, { content: 'review result', final: true })).rejects.toMatchObject({
+      code: 'GROUP_SEND_AVATAR_SUPERVISION', statusCode: 403
+    });
+    await expect(tools.react(token, { messageId: 'om_msg_1', emoji: 'THUMBSUP' })).rejects.toMatchObject({
+      code: 'GROUP_SEND_AVATAR_SUPERVISION', statusCode: 403
+    });
+    await expect(tools.react(token, { messageId: 'om_msg_1', emoji: 'THUMBSUP', action: 'remove' })).rejects.toMatchObject({
+      code: 'GROUP_SEND_AVATAR_SUPERVISION', statusCode: 403
+    });
+    await expect(tools.sendSticker(token, { fileKey: 'file_v3_native_doge' })).rejects.toMatchObject({
+      code: 'GROUP_SEND_AVATAR_SUPERVISION', statusCode: 403
+    });
+    expect(current.sendText).not.toHaveBeenCalled();
+    expect(current.sendPost).not.toHaveBeenCalled();
+    expect(current.addReaction).not.toHaveBeenCalled();
+    expect(current.deleteReaction).not.toHaveBeenCalled();
+    expect(current.sendSticker).not.toHaveBeenCalled();
+    expect(current.replySticker).not.toHaveBeenCalled();
+    expect(current.sendImage).not.toHaveBeenCalled();
+
+    isSupervision = false;
+    await tools.send(token, { content: 'ordinary result', final: true });
+    expect(current.sendText).toHaveBeenCalledOnce();
+    await tools.react(token, { messageId: 'om_msg_1', emoji: 'THUMBSUP' });
+    expect(current.addReaction).toHaveBeenCalledOnce();
+    await tools.sendSticker(token, { fileKey: 'file_v3_native_doge' });
+    expect(current.sendSticker).toHaveBeenCalledOnce();
+  });
+
   it('keeps the same scoped token across service restarts with a persisted signing secret', async () => {
     const repos = createRepositories(':memory:'); repositories.push(repos);
     const activeSession = session();

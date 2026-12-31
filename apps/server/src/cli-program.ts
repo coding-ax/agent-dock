@@ -566,7 +566,7 @@ Card callback boundary:
     .action(options => handlers.larkAvatarInboxCleanup?.(options));
 
   const larkAvatarDraft = larkAvatar.command('draft').description('管理 AI 飞书替身回复草稿');
-  larkAvatarDraft.command('list').description('列出草稿').option('--state <state>', 'pending / sent / failed / discarded').option('--json', '输出 JSON').action(options => handlers.larkAvatarDraftList?.(options));
+  larkAvatarDraft.command('list').description('列出草稿和自动回传记录').option('--state <state>', 'pending / sent / failed / discarded / skipped').option('--json', '输出 JSON').action(options => handlers.larkAvatarDraftList?.(options));
   larkAvatarDraft.command('create').description('创建草稿').requiredOption('--target <target>', '目标会话').option('--text <text>', '正文').option('--text-file <file>', '正文文件；- 表示 stdin').option('--item <id>', '关联收件箱项 ID').option('--thread-key <key>', '话题键').option('--reply-root <id>', '回复根消息 ID').option('--json', '输出 JSON').action(options => handlers.larkAvatarDraftCreate?.(options));
   larkAvatarDraft.command('update').description('修改草稿正文').argument('<draft-id>').option('--text <text>', '正文').option('--text-file <file>', '正文文件；- 表示 stdin').option('--json', '输出 JSON').action((id, options) => handlers.larkAvatarDraftUpdate?.(id, options));
   larkAvatarDraft.command('send').description('发送草稿').argument('<draft-id>').option('--text <text>', '可选覆盖正文').option('--text-file <file>', '正文文件；- 表示 stdin').option('--json', '输出 JSON').action((id, options) => handlers.larkAvatarDraftSend?.(id, options));

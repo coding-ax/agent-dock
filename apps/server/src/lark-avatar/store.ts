@@ -30,6 +30,9 @@ import {
   targetScopeFromUnknown
 } from './reaction-trigger.js';
 
+/** 督办自动回传记录的 idempotencyKey 前缀（只读追踪，不计入待发送草稿）。 */
+export const SUPERVISION_DRAFT_IDEMPOTENCY_PREFIX = 'avatar-supervision:';
+
 /**
  * 最近消息面板默认保留条数。
  * 可通过配置 `inboxMaxItems` 自定义（0 表示不限制）；未设置时兼容老默认值 60。
@@ -636,6 +639,14 @@ export class LarkAvatarStore {
     return row ? draftFromRow(row) : undefined;
   }
 
+  claimDraft(draft: LarkAvatarDraft): boolean {
+    return this.sqlite.transaction(() => {
+      if (this.draftByIdempotencyKey(draft.idempotencyKey)) return false;
+      this.saveDraft(draft);
+      return true;
+    }).immediate();
+  }
+
   draftByIdempotencyKey(key: string): LarkAvatarDraft | undefined {
     const row = this.sqlite.prepare('SELECT * FROM avatar_drafts WHERE idempotency_key = ?').get(key) as StateRow | undefined;
     return row ? draftFromRow(row) : undefined;
@@ -1080,7 +1091,7 @@ export class LarkAvatarStore {
     return {
       inbox: count('SELECT count(*) AS count FROM avatar_inbox'),
       action: count("SELECT count(*) AS count FROM avatar_inbox WHERE state = 'new' AND tier = 'action'"),
-      pendingDrafts: count("SELECT count(*) AS count FROM avatar_drafts WHERE state = 'pending'")
+      pendingDrafts: count(`SELECT count(*) AS count FROM avatar_drafts WHERE state = 'pending' AND idempotency_key NOT GLOB '${SUPERVISION_DRAFT_IDEMPOTENCY_PREFIX}*'`)
     };
   }
 }

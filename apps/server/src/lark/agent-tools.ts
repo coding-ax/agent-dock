@@ -250,6 +250,7 @@ export interface LarkAgentToolsOptions {
   now?: () => number;
   /** 可选群成员交互统计只读服务（严格按当前会话绑定的 chatId 隔离查询）。 */
   chatMemberStats?: Pick<ChatMemberStatsService, 'listChatMemberStats'>;
+  isAvatarSupervision?: (sessionId: string) => boolean;
 }
 
 type ToolContext = LarkAgentSessionBinding & { config: StoredLarkConfig; client: LarkGroupToolClient };
@@ -922,6 +923,9 @@ export class LarkAgentToolsService {
     contextText?: string;
   }) {
     const context = await this.context(token);
+    if (this.options.isAvatarSupervision?.(context.sessionId)) {
+      throw new AgentGroupToolError('GROUP_SEND_AVATAR_SUPERVISION', '这轮由飞书替身回原会话，不能发到机器人绑定群。', 403);
+    }
     if (!context.config.groupToolsAllowSend) throw new AgentGroupToolError('GROUP_TOOL_SEND_DISABLED', '当前飞书机器人的群协作发送能力已被管理员关闭。', 403);
     const content = input.content?.trim();
     if (!content) throw new AgentGroupToolError('INVALID_GROUP_MESSAGE', 'content 不能为空。', 400);
@@ -1120,6 +1124,9 @@ export class LarkAgentToolsService {
     contextText?: string;
   }) {
     const context = await this.context(token);
+    if (this.options.isAvatarSupervision?.(context.sessionId)) {
+      throw new AgentGroupToolError('GROUP_SEND_AVATAR_SUPERVISION', '这轮由飞书替身回原会话，不能发到机器人绑定群。', 403);
+    }
     if (!context.config.groupToolsAllowSend) {
       throw new AgentGroupToolError('GROUP_TOOL_SEND_DISABLED', '当前飞书机器人的群协作发送能力已被管理员关闭。', 403);
     }
@@ -1562,6 +1569,9 @@ export class LarkAgentToolsService {
     contextText?: string;
   }) {
     const context = await this.context(token);
+    if (this.options.isAvatarSupervision?.(context.sessionId)) {
+      throw new AgentGroupToolError('GROUP_SEND_AVATAR_SUPERVISION', '这轮由飞书替身回原会话，不能发到机器人绑定群。', 403);
+    }
     if (!context.config.groupToolsAllowSend) {
       throw new AgentGroupToolError('GROUP_TOOL_SEND_DISABLED', '当前飞书机器人的群协作发送能力已被管理员关闭。', 403);
     }

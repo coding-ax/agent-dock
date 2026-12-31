@@ -306,6 +306,32 @@ describe('Issue #138: three-tier timeout budget hierarchy and CLI timeout alignm
         { path: '/api/assistant/tasks/atask_1/answer', timeoutMs: TASK_START_CLI_TIMEOUT_MS }
       ]);
       expect(fetchSpy).toHaveBeenCalledTimes(6);
+
+      // Watch 环境下 task start <planId> 与 task append 必须携带 fromWatch: true，防止劫持并发替身来源
+      const savedWatchId = process.env.agentdock_watch_id;
+      process.env.agentdock_watch_id = 'watch_fixture_1';
+      const watchPayloads: Array<{ path: string; body: Record<string, unknown> }> = [];
+      fetchSpy.mockImplementation(async (input, init) => {
+        const url = new URL(String(input));
+        watchPayloads.push({
+          path: url.pathname,
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        });
+        return new Response(JSON.stringify({
+          task: { id: 'atask_1', title: 'demo', state: 'running', round: 0, doneWhen: ['ok'], plan: false }
+        }), { status: 200, headers: { 'content-type': 'application/json' } });
+      });
+      try {
+        await runTaskStart('atask_plan_1', { from: 'ses_main', json: true });
+        await runTaskAppend('atask_1', { text: 'watch 续做', from: 'ses_main', json: true });
+      } finally {
+        if (savedWatchId === undefined) delete process.env.agentdock_watch_id;
+        else process.env.agentdock_watch_id = savedWatchId;
+      }
+      expect(watchPayloads).toEqual([
+        expect.objectContaining({ path: '/api/assistant/tasks/atask_plan_1/start', body: expect.objectContaining({ from: 'ses_main', fromWatch: true }) }),
+        expect.objectContaining({ path: '/api/assistant/tasks/atask_1/append', body: expect.objectContaining({ from: 'ses_main', fromWatch: true }) })
+      ]);
     } finally {
       fetchSpy.mockRestore();
       timeoutSpy.mockRestore();
@@ -700,10 +726,27 @@ describe('Issue #138: slow cold-start cross-node dispatch, orphan cleanup, and r
     expect(hub.assistant.listTasks()).toHaveLength(1); // Only the untouched planned task
 
     // 4th attempt (retry planned task after fault clears) -> succeeds cleanly with exactly 1 remote session!
-    const started = await hub.assistant.startPlannedTask(planned.id);
+    // Also verify remote startPlannedTask captures the calling turn's avatar replyContext (Must-Fix #1).
+    const avatarContext = {
+      channel: 'lark-avatar' as const,
+      source: {
+        accountRef: 'account_remote_fixture',
+        chatId: 'oc_remote_group',
+        chatType: 'group',
+        messageId: 'om_remote_1',
+        threadKey: 'lark:oc_remote_group',
+        forwardMode: 'final_only' as const,
+        replyTarget: { rootId: 'om_remote_1', quote: true }
+      }
+    };
+    const avatarSpy = vi.spyOn(hub.runtime, 'getActiveAvatarDelivery').mockReturnValue({ kind: 'request', context: avatarContext });
+    const started = await hub.assistant.startPlannedTask(planned.id, { from: main.id });
+    avatarSpy.mockRestore();
     expect(started.plan).toBe(false);
     expect(started.state).toBe('running');
     expect(started.sessionId).toBeDefined();
+    expect(started.replyContext).toEqual(avatarContext);
+    expect(hub.assistant.getTask(planned.id)?.replyContext).toEqual(avatarContext);
     expect(await remote.repos.sessions.list()).toHaveLength(1);
     expect(remote.nodes.getRemoteTaskBinding(started.sessionId!)?.hubTaskId).toBe(planned.id);
   });

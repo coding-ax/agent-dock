@@ -1,3 +1,4 @@
+import type { LarkAvatarSupervisionDeliveryInput, LarkAvatarSupervisionDeliveryResult } from '../lark-avatar/types.js';
 import {
   ACP_ASYNC_UPDATE_ORIGIN,
   ACP_IDLE_ASYNC_EVENT_SOURCE,
@@ -539,6 +540,7 @@ export interface LarkTurnSyncServiceOptions {
   cardMappings: ChannelMappingRepository;
   turnTracker: LarkTurnTracker;
   resolveService: (appId: string) => Promise<LarkTurnSyncCardPort>;
+  deliverAvatarSupervision?: (input: LarkAvatarSupervisionDeliveryInput) => Promise<LarkAvatarSupervisionDeliveryResult>;
   log: SyncLog;
   getLineage?: () => HandoverCatLike[];
   /** 主会话在途进行中任务提供者：每次推卡/刷新时程序性附加（普通会话返回空数组，异常静默降级）。 */
@@ -723,6 +725,8 @@ export type LarkTurnSyncOutcome =
   | { action: 'synced_card'; messageId: string; category: LarkSyncTurnCategory; chatId: string; appId: string; chatType?: 'group' | 'p2p'; bindingKind?: LarkSessionBindingKind; threadId?: string }
   | { action: 'synced_text'; messageId: string; category: LarkSyncTurnCategory; chatId: string; appId: string; chatType?: 'group' | 'p2p'; bindingKind?: LarkSessionBindingKind; threadId?: string }
   | { action: 'finalized_deduped_card'; messageId: string; category: LarkSyncTurnCategory; chatId: string; appId: string; chatType?: 'group' | 'p2p'; bindingKind?: LarkSessionBindingKind; threadId?: string }
+  | { action: 'synced_avatar' }
+  | { action: 'avatar_delivery_failed'; reason: string }
   | { action: 'skipped'; reason: string };
 
 interface ResolvedSyncTarget extends SyncDeliveryTarget {
@@ -1390,7 +1394,7 @@ export class LarkTurnSyncService {
     if (this.options.assistant && (!hint?.sessionSource || hint.sessionSource === 'side-chat')) {
       const subtask = this.options.assistant.findTaskBySession(sessionId);
       const ctx = subtask?.replyContext;
-      if (subtask && ctx?.subtaskVisibility === 'verbose') {
+      if (subtask && ctx?.channel === 'lark' && ctx.subtaskVisibility === 'verbose') {
         const ownerSessionId = subtask.ownerSessionId ?? this.options.assistant.mainSessionId;
         const ownerBinding = ownerSessionId
           ? await this.bindingLookup(ownerSessionId).catch(() => undefined)
@@ -1466,6 +1470,7 @@ export class LarkTurnSyncService {
     const ownedTasks = this.options.assistant.listTasks().filter(task => {
       const owner = task.ownerSessionId ?? this.options.assistant?.mainSessionId;
       if (owner !== turn.sessionId) return false;
+      if (task.replyContext?.channel === 'lark-avatar') return false;
       if (rootId && task.replyContext?.rootTurnTaskId) {
         return task.replyContext.rootTurnTaskId === rootId;
       }
@@ -2204,6 +2209,7 @@ export class LarkTurnSyncService {
    */
   async handleTurnStart(event: RuntimeTurnStartedEvent): Promise<{ tracked: boolean; reason?: string }> {
     if (this.stopped) return { tracked: false, reason: 'stopped' };
+    if (event.avatarOwned) return { tracked: false, reason: 'avatar_owned' };
     if (this.activeTurns.has(event.taskId)) return { tracked: true };
     const startedAt = this.nowMs();
 
@@ -2258,8 +2264,11 @@ export class LarkTurnSyncService {
       unsubscribeEvents: () => {}
     };
 
+    if (this.stopped || this.settlingTerminalTasks.has(event.taskId) || this.syncedTerminalTasks.has(event.taskId)) {
+      return { tracked: false, reason: 'already_finished' };
+    }
     turn.unsubscribeEvents = this.options.runtime.subscribe(event.sessionId, agentEvent => {
-      if (turn.settled) return;
+      if (turn.settling || turn.settled) return;
       if (agentEvent.type === 'task') {
         const record = (agentEvent.data as Record<string, any> | undefined)?.task;
         if (record?.id && record.id !== turn.taskId) return;
@@ -2290,12 +2299,12 @@ export class LarkTurnSyncService {
           ? await this.options.runtime.getEvents(sessionId)
           : undefined;
       if (!persisted?.length) return fallback;
-      const scoped = eventsForRuntimeTask(persisted, taskId);
-      if (scoped.length) {
-        const seen = new Set(scoped.map(item => item.id));
-        const extra = fallback.filter(item => !seen.has(item.id));
-        return extra.length ? [...scoped, ...extra] : scoped;
-      }
+      // Merge by event ID before slicing; cached events outside the turn must not be re-added.
+      const merged = fallback.length
+        ? [...new Map([...fallback, ...persisted].map(item => [item.id, item])).values()].sort((left, right) => left.sequence - right.sequence)
+        : persisted;
+      const scoped = eventsForRuntimeTask(merged, taskId);
+      if (scoped.length) return scoped;
       // 空闲态 ACP 异步通知没有 user/task 锚点，精确按 source + taskId 捞回本条事件，绝不回退到历史轮次。
       const asyncScoped = persisted.filter(item =>
         item.type === 'text'
@@ -2374,7 +2383,12 @@ export class LarkTurnSyncService {
         }
       }
     }
-    if (taskId) this.settlingTerminalTasks.add(taskId);
+    if (taskId) {
+      this.settlingTerminalTasks.add(taskId);
+      const turn = this.activeTurns.get(taskId);
+      // Stop collecting before the first await. The next turn can start while the bot card settles.
+      if (turn) turn.settling = true;
+    }
     try {
       return await this.processTurnEvent(event);
     } finally {
@@ -2384,6 +2398,27 @@ export class LarkTurnSyncService {
 
   private async processTurnEvent(event: RuntimeTurnEvent): Promise<LarkTurnSyncOutcome> {
     const taskId = event.taskId;
+    const taskRecord = await this.lookupTaskRecord(event.sessionId, taskId);
+    // The event marker also prevents fallback when storage is temporarily unavailable.
+    if (event.avatarOwned || taskRecord?.avatarDelivery) {
+      const active = taskId ? this.activeTurns.get(taskId) : undefined;
+      if (active) this.cleanupTurn(active);
+      if (taskRecord?.avatarDelivery?.kind === 'request') return { action: 'skipped', reason: 'avatar_owned' };
+      if (!taskId || !this.options.deliverAvatarSupervision) {
+        this.options.log.warn({ sessionId: event.sessionId, taskId }, '飞书替身督办回传不可用，未发送到飞书');
+        return { action: 'avatar_delivery_failed', reason: 'avatar_delivery_unavailable' };
+      }
+      const result = await this.options.deliverAvatarSupervision({
+        taskId,
+        sessionId: event.sessionId,
+        delivery: taskRecord?.avatarDelivery,
+        text: redactSensitiveContent(taskRecord?.finalText ?? ''),
+        completed: event.kind === 'completed'
+      });
+      this.markTerminalSynced(taskId);
+      if (result.state === 'sent') return { action: 'synced_avatar' };
+      return { action: result.state === 'failed' ? 'avatar_delivery_failed' : 'skipped', reason: result.reason };
+    }
     await this.options.turnTracker.waitForPendingLarkDispatch(event.sessionId);
     if (this.options.turnTracker.isLarkOwnedTask(taskId) || this.options.turnTracker.isLarkSendActive(event.sessionId)) {
       const active = taskId ? this.activeTurns.get(taskId) : undefined;
@@ -2392,7 +2427,6 @@ export class LarkTurnSyncService {
     }
 
     let turn = taskId ? this.activeTurns.get(taskId) : undefined;
-    const taskRecord = await this.lookupTaskRecord(event.sessionId, taskId);
 
     if (!turn) {
       // 未经历 onTurnStart（如重连失败、单测直发 onTurnEvent 或重启后终态）的兜底路径。

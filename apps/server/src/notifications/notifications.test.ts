@@ -475,6 +475,20 @@ describe('notifications: REST API、离机判定与测试推送', () => {
       expect(sseReceived).toHaveLength(4);
       expect(sseReceived[2]!.kind).toBe('failed');
       expect(sseReceived[3]!.kind).toBe('completed');
+
+      await notifications.saveConfig({
+        ...DEFAULT_NOTIFICATION_CONFIG,
+        antiSpam: { ...DEFAULT_NOTIFICATION_CONFIG.antiSpam, coalesceWindowMs: 5_000 },
+        webhooks: [{ id: 'wh_fixture', name: 'Fixture', enabled: true, preset: 'generic', url: 'https://example.com/hook' }]
+      });
+      const remoteCount = deliveredBodies.length;
+      await notifications.handleTurnEvent(makeTurnEvent({
+        id: 'tevt_avatar', taskId: 'task_avatar', taskOrigin: 'injected', avatarOwned: true,
+        durationMs: 12_000, summary: '只回原话题的结果'
+      }));
+      await notifications.flushRemoteQueue();
+      expect(sseReceived.at(-1)?.summary).toBe('只回原话题的结果');
+      expect(deliveredBodies).toHaveLength(remoteCount);
       unsub();
     } finally {
       await notifications.close();

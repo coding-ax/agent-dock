@@ -1,6 +1,7 @@
-import type { ChannelReplyContext, TaskSupersession } from '@agent-dock/agent-dock-shared';
+import type { ChannelReplyContext, LarkAvatarReplyContext, TaskSupersession } from '@agent-dock/agent-dock-shared';
 
 export type { ChannelReplyContext, TaskSupersession };
+export type AssistantReplyContext = ChannelReplyContext | LarkAvatarReplyContext;
 
 export const assistantTaskStates = ['running', 'review', 'needs_user', 'closed'] as const;
 export type AssistantTaskState = (typeof assistantTaskStates)[number];
@@ -47,7 +48,7 @@ export interface AssistantTask {
   /** 调度/拥有该事项的编排会话 ID（缺省为当前主会话，向后兼容老数据）。 */
   ownerSessionId?: string;
   /** 可选外部渠道异步回复上下文（如飞书群/私聊触发消息与可见性策略），用于多轮督办回推。 */
-  replyContext?: ChannelReplyContext;
+  replyContext?: AssistantReplyContext;
   sessionId?: string;
   /** 跨节点派活目标节点 ID（缺省表示本机，与既有单机行为 100% 一致）。 */
   nodeId?: string;
@@ -181,7 +182,7 @@ export interface AssistantSignal {
   /** 调度/拥有该事项的编排会话 ID（缺省为当前主会话，向后兼容老数据）。 */
   ownerSessionId?: string;
   /** 可选外部渠道异步回复上下文（如飞书群/私聊触发消息与可见性策略），用于多轮督办回推。 */
-  replyContext?: ChannelReplyContext;
+  replyContext?: AssistantReplyContext;
   sessionId?: string;
   fingerprint: string;
 }

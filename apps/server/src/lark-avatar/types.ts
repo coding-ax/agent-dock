@@ -1,3 +1,4 @@
+import type { LarkAvatarTurnDelivery } from '@agent-dock/agent-dock-shared';
 import type {
   LarkReactionMultiBotMode,
   LarkReactionRoute,
@@ -14,7 +15,7 @@ export type InboxState = (typeof inboxStates)[number];
 export const pendingTriggerStates = ['queued', 'running', 'completed', 'failed', 'expired', 'interrupted'] as const;
 export type LarkAvatarPendingTriggerState = (typeof pendingTriggerStates)[number];
 
-export const draftStates = ['pending', 'sent', 'failed', 'discarded'] as const;
+export const draftStates = ['pending', 'sent', 'failed', 'discarded', 'skipped'] as const;
 export type DraftState = (typeof draftStates)[number];
 
 export const avatarStates = ['disconnected', 'connecting', 'connected', 'expired'] as const;
@@ -358,6 +359,18 @@ export interface LarkAvatarInboxItem {
   payload: JsonObject;
 }
 
+export interface LarkAvatarSupervisionDeliveryInput {
+  taskId: string;
+  sessionId: string;
+  delivery: LarkAvatarTurnDelivery | null | undefined;
+  text: string;
+  completed: boolean;
+}
+
+export type LarkAvatarSupervisionDeliveryResult =
+  | { state: 'sent' }
+  | { state: 'skipped' | 'failed'; reason: string };
+
 export interface LarkAvatarDraft {
   id: string;
   itemId?: string;
@@ -368,6 +381,8 @@ export interface LarkAvatarDraft {
   replyThreadChat?: boolean;
   body: string;
   state: DraftState;
+  /** Read-only record of automatic delivery, not a draft to resend. */
+  automatic?: true;
   sentMessageId?: string;
   idempotencyKey: string;
   attempts: number;

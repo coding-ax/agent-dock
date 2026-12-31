@@ -13,6 +13,7 @@ import {
   type Session,
   type TaskRecord
 } from '@agent-dock/agent-dock-shared';
+import type { LarkAvatarSupervisionDeliveryInput, LarkAvatarSupervisionDeliveryResult } from '../lark-avatar/types.js';
 import { saveLarkConfig, type SaveLarkConfigInput } from './config.js';
 import { LarkAgentToolCapabilityRegistry, LarkAgentToolsService, larkGroupToolsPrompt } from './agent-tools.js';
 import {
@@ -299,6 +300,101 @@ describe('turn sync classification & safety helpers', () => {
 });
 
 describe('LarkTurnSyncService', () => {
+  it('delivers avatar supervision through the avatar port without starting or sending a bot card', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos);
+    await bindHandover(repos, { sessionId: 'ses_main' });
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession({ id: 'ses_main', source: 'assistant-main' });
+    const cardService = fakeCardService();
+    const deliverAvatarSupervision = vi.fn(async (_input: LarkAvatarSupervisionDeliveryInput): Promise<LarkAvatarSupervisionDeliveryResult> => ({ state: 'sent' }));
+    const service = new LarkTurnSyncService({
+      runtime,
+      configRepository: repos.config,
+      cardMappings: repos.channelMappings,
+      turnTracker: new LarkTurnTracker(),
+      resolveService: async () => cardService,
+      deliverAvatarSupervision,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    });
+    cleanups.push(() => service.close());
+    const timestamp = new Date().toISOString();
+    const avatarDelivery = {
+      kind: 'review',
+      context: {
+        channel: 'lark-avatar',
+        source: {
+          accountRef: 'account_fixture', chatId: 'oc_avatar_fixture', chatType: 'group',
+          messageId: 'om_fixture', threadKey: 'lark:oc_avatar_fixture', forwardMode: 'final_only',
+          replyTarget: { rootId: 'om_fixture', quote: true }
+        }
+      }
+    } as const;
+    runtime.addTask({
+      id: 'task_avatar', sessionId: 'ses_main', origin: 'injected',
+      prompt: '📋 督办', finalText: '已验收。', status: 'completed',
+      createdAt: timestamp, updatedAt: timestamp, avatarDelivery
+    });
+    const fields = { taskId: 'task_avatar', sessionId: 'ses_main', agentId: 'claude', taskOrigin: 'injected', timestamp };
+    expect(await service.handleTurnStart({ ...fields, prompt: '📋 督办', avatarOwned: true })).toEqual({ tracked: false, reason: 'avatar_owned' });
+    // The durable record also works without an in-memory marker on the terminal event.
+    expect(await service.handleTurnEvent({ ...fields, id: 'evt_avatar', kind: 'completed' })).toEqual({ action: 'synced_avatar' });
+    expect(deliverAvatarSupervision).toHaveBeenCalledWith({ taskId: 'task_avatar', sessionId: 'ses_main', delivery: avatarDelivery, text: '已验收。', completed: true });
+    expect(await service.handleTurnEvent({ ...fields, id: 'evt_avatar_repeated', kind: 'completed' })).toEqual({ action: 'skipped', reason: 'already_synced' });
+    expect(deliverAvatarSupervision).toHaveBeenCalledOnce();
+    // A missing record must not be interpreted as an ordinary bound turn, either.
+    deliverAvatarSupervision.mockImplementationOnce(async () => ({ state: 'failed', reason: 'avatar_source_unavailable' }));
+    expect(await service.handleTurnEvent({ ...fields, taskId: 'task_missing', id: 'evt_missing', kind: 'completed', avatarOwned: true })).toEqual({
+      action: 'avatar_delivery_failed', reason: 'avatar_source_unavailable'
+    });
+    expect(deliverAvatarSupervision).toHaveBeenLastCalledWith({ taskId: 'task_missing', sessionId: 'ses_main', delivery: undefined, text: '', completed: true });
+    // Abnormal driver exit on an avatar supervision turn carries avatarOwned=true and must never fall back to a bot failure card.
+    deliverAvatarSupervision.mockImplementationOnce(async () => ({ state: 'failed', reason: 'avatar_turn_incomplete' }));
+    expect(await service.handleTurnEvent({ ...fields, taskId: 'task_crashed', id: 'evt_crashed', kind: 'failed', avatarOwned: true, error: 'Agent exited with code 1' })).toEqual({
+      action: 'avatar_delivery_failed', reason: 'avatar_turn_incomplete'
+    });
+    expect(deliverAvatarSupervision).toHaveBeenLastCalledWith({ taskId: 'task_crashed', sessionId: 'ses_main', delivery: undefined, text: '', completed: false });
+    expect(cardService.send).not.toHaveBeenCalled();
+    expect(cardService.update).not.toHaveBeenCalled();
+    expect(cardService.sendText).not.toHaveBeenCalled();
+  });
+
+  it('does not append the next avatar turn to a settling bot card in the same session', async () => {
+    const repos = createTestRepos();
+    await seedBot(repos);
+    await bindHandover(repos, { sessionId: 'ses_main' });
+    const runtime = new FakeSyncRuntime();
+    runtime.addSession({ id: 'ses_main', source: 'assistant-main' });
+    const cards = fakeCardService();
+    const service = new LarkTurnSyncService({
+      runtime, configRepository: repos.config, cardMappings: repos.channelMappings,
+      turnTracker: new LarkTurnTracker(), resolveService: async () => cards,
+      log: { info: vi.fn(), warn: vi.fn(), error: vi.fn() }
+    });
+    cleanups.push(() => service.close());
+    const fields = { sessionId: 'ses_main', agentId: 'claude', timestamp: new Date().toISOString() };
+    const push = (sequence: number, type: AgentEvent['type'], data: unknown) => {
+      runtime.pushSessionEvent(fields.sessionId, { ...fields, id: `evt_${sequence}`, sequence, type, data });
+    };
+    const botTask = { id: 'task_bot', sessionId: fields.sessionId, prompt: 'ordinary request', status: 'completed', createdAt: fields.timestamp, updatedAt: fields.timestamp };
+    runtime.addTask(botTask);
+    push(1, 'text', { role: 'user', taskId: botTask.id, text: botTask.prompt });
+    expect(await service.handleTurnStart({ ...fields, taskId: botTask.id, prompt: botTask.prompt })).toEqual({ tracked: true });
+    push(2, 'text', { text: 'ordinary result for the bot' });
+    push(3, 'task', { task: botTask });
+    let resume!: () => void;
+    const gate = new Promise<void>(resolve => { resume = resolve; });
+    const getTasks = runtime.getTasks.bind(runtime);
+    runtime.getTasks = async (id: string) => { await gate; return getTasks(id); };
+    const settled = service.handleTurnEvent({ ...fields, taskId: botTask.id, id: 'evt_done', kind: 'completed' });
+    push(4, 'text', { role: 'user', taskId: 'task_avatar', text: 'avatar review request' });
+    push(5, 'text', { text: 'fixture internal avatar result' });
+    resume();
+    expect(await settled).toMatchObject({ action: 'synced_card', chatId: 'oc_handover_group' });
+    expect(JSON.stringify(cards.send.mock.calls)).toContain('ordinary result for the bot');
+    expect(JSON.stringify(cards.send.mock.calls)).not.toContain('fixture internal avatar result');
+  });
+
   it('syncs supervision, web, and substantive schedule turns to bound handover group main thread, while skipping maintenance by default', async () => {
     const repos = createTestRepos();
     await seedBot(repos);

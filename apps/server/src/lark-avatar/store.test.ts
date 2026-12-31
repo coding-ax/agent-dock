@@ -10,7 +10,8 @@ import {
   LarkAvatarStore,
   MAX_DRAFT_ITEMS,
   MAX_INBOX_ITEMS,
-  MAX_PENDING_TRIGGERS
+  MAX_PENDING_TRIGGERS,
+  SUPERVISION_DRAFT_IDEMPOTENCY_PREFIX
 } from './store.js';
 import { legacyReactionTriggerKey, reactionTriggerKey } from './reaction-trigger.js';
 import type { LarkAvatarDraft, LarkAvatarInboxItem, LarkAvatarPendingTrigger, LarkAvatarReactionTrigger, LarkAvatarState } from './types.js';
@@ -1064,5 +1065,34 @@ describe('Lark avatar store', () => {
     } finally {
       reopened.close();
     }
+  });
+
+  it('excludes automatic supervision delivery claims from statusCounts().pendingDrafts', () => {
+    const store = new LarkAvatarStore(':memory:');
+    stores.push(store);
+    const stamp = '2026-01-01T00:00:00.000Z';
+    expect(store.claimDraft({
+      id: 'draft_auto_pending',
+      target: 'oc_chat',
+      body: '',
+      state: 'pending',
+      idempotencyKey: `${SUPERVISION_DRAFT_IDEMPOTENCY_PREFIX}task_1`,
+      attempts: 0,
+      createdAt: stamp,
+      updatedAt: stamp
+    })).toBe(true);
+    expect(store.statusCounts().pendingDrafts).toBe(0);
+
+    store.saveDraft({
+      id: 'draft_manual_pending',
+      target: 'oc_chat',
+      body: '人工待发草稿',
+      state: 'pending',
+      idempotencyKey: 'manual:1',
+      attempts: 0,
+      createdAt: stamp,
+      updatedAt: stamp
+    });
+    expect(store.statusCounts().pendingDrafts).toBe(1);
   });
 });

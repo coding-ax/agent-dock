@@ -2,10 +2,10 @@ import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { describe, expect, it } from 'vitest';
-import type { LarkAvatarConfigRecord, LarkAvatarStatus, LarkAvatarWakeCommand } from './api';
+import type { LarkAvatarConfigRecord, LarkAvatarDraft, LarkAvatarInboxItem, LarkAvatarStatus, LarkAvatarWakeCommand } from './api';
 import { TooltipProvider } from './HoverTooltip';
 import { I18nProvider } from './i18n';
-import { LarkAvatarPanel } from './LarkAvatarPanel';
+import { DraftBlock, LarkAvatarPanel } from './LarkAvatarPanel';
 import { LarkAvatarWakeCommandEditor } from './LarkAvatarWakeCommandEditor';
 import {
   createWakeCommandRule,
@@ -181,7 +181,8 @@ describe('LarkAvatarWakeCommandEditor component (#167 / #171)', () => {
 
 function renderAvatarSettingsPanel(
   locale: 'zh-CN' | 'en-US',
-  configOverrides: Partial<LarkAvatarConfigRecord['config']> = {}
+  configOverrides: Partial<LarkAvatarConfigRecord['config']> = {},
+  options: { subTab?: 'settings' | 'chats'; inbox?: LarkAvatarInboxItem[]; drafts?: LarkAvatarDraft[] } = {}
 ): string {
   const qc = new QueryClient({
     defaultOptions: { queries: { retry: false } }
@@ -263,8 +264,8 @@ function renderAvatarSettingsPanel(
   qc.setQueryData(['lark-config'], { configured: false, listeningDisabled: false, bots: [] });
   qc.setQueryData(['agents'], sampleAgents);
   qc.setQueryData(['system-capabilities'], { directoryPicker: true, workingDirectory: '/workspace/demo' });
-  qc.setQueryData(['lark-avatar-inbox'], []);
-  qc.setQueryData(['lark-avatar-drafts'], []);
+  qc.setQueryData(['lark-avatar-inbox'], options.inbox ?? []);
+  qc.setQueryData(['lark-avatar-drafts'], options.drafts ?? []);
   qc.setQueryData(['lark-avatar-chats'], []);
   qc.setQueryData(['assistant-state'], { adopted: false, mainSession: null, companion: null, tasks: [] });
 
@@ -282,7 +283,7 @@ function renderAvatarSettingsPanel(
             SettingsDeepLinkProvider,
             {
               activeCategory: 'lark-avatar',
-              deepLink: { category: 'lark-avatar', subTab: 'settings', fieldAnchor: 'emoji-reactions' },
+              deepLink: { category: 'lark-avatar', subTab: options.subTab ?? 'settings', fieldAnchor: 'emoji-reactions' },
               navigateDeep: () => undefined,
               children: createElement(LarkAvatarPanel)
             }
@@ -544,5 +545,67 @@ describe('LarkAvatarPanel per-command arrival ack emoji (read receipt)', () => {
     // Settings Center search finds matchMode keywords
     expect(searchSettingsItems('匹配方式', { locale: 'zh-CN' }).some(i => i.id === 'avatar-wake-commands')).toBe(true);
     expect(searchSettingsItems('matchMode', { locale: 'en-US' }).some(i => i.id === 'avatar-wake-commands')).toBe(true);
+  });
+
+  it('strips duplicated status prefix when rendering automatic supervision delivery failures and skips', () => {
+    const renderDraft = (draft: LarkAvatarDraft, locale: 'zh-CN' | 'en-US' = 'zh-CN') =>
+      renderToStaticMarkup(
+        createElement(
+          I18nProvider,
+          { locale },
+          createElement(DraftBlock, {
+            draft,
+            body: draft.body,
+            onBody: () => undefined,
+            onSend: () => undefined,
+            onDiscard: () => undefined,
+            sending: false,
+            discarding: false
+          })
+        )
+      );
+
+    const failedHtml = renderDraft({
+      id: 'draft_auto_fail',
+      target: 'oc_group',
+      threadKey: 'lark:oc_group',
+      body: '',
+      state: 'failed',
+      automatic: true,
+      attempts: 1,
+      lastError: '投递失败：原消息或话题已不可用。',
+      createdAt: '2026-01-01T00:00:00.000Z',
+      updatedAt: '2026-01-01T00:00:01.000Z'
+    });
+    expect(failedHtml).toContain('投递失败 · 原消息或话题已不可用。');
+    expect(failedHtml).not.toContain('投递失败 · 投递失败');
+
+    const skippedHtml = renderDraft({
+      id: 'draft_auto_skip',
+      target: 'oc_group',
+      threadKey: 'lark:oc_group',
+      body: '',
+      state: 'skipped',
+      automatic: true,
+      attempts: 0,
+      lastError: '未发送：已关闭分身回复。',
+      createdAt: '2026-01-01T00:00:02.000Z',
+      updatedAt: '2026-01-01T00:00:03.000Z'
+    });
+    expect(skippedHtml).toContain('未发送 · 已关闭分身回复。');
+    expect(skippedHtml).not.toContain('未发送 · 未发送');
+
+    const pendingHtml = renderDraft({
+      id: 'draft_auto_pending',
+      target: 'oc_group',
+      threadKey: 'lark:oc_group',
+      body: '',
+      state: 'pending',
+      automatic: true,
+      attempts: 0,
+      createdAt: '2026-01-01T00:00:04.000Z',
+      updatedAt: '2026-01-01T00:00:05.000Z'
+    });
+    expect(pendingHtml).toContain('送达未确认');
   });
 });

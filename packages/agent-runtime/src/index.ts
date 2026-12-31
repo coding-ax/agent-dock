@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import { createHash } from 'node:crypto';
+import type { RuntimeDispatchOptions } from '@agent-dock/agent-dock-shared';
 import type { AgentConfig, AgentEvent, DaemonRestartInterruptedCandidate, EngineCapabilities, EventTextTransformOptions, EventType, ExecutionEngineId, ExecutionEngineSettings, ImportedTurn, PermissionMode, PermissionRequestData, ProjectMetaPatch, ProjectRecord, RemoveProjectResult, RepositoryBundle, RuntimeActivityEvent, RuntimeTurnEvent, RuntimeTurnStartedEvent, Session, SessionEngineMeta, SessionFastModeStatus, SessionInterruptIntent, SessionOrchestratorMode, SessionTurnPreview, SessionTurnsIndex, SessionUsageDetail, StartSessionInput, SteerQueuedOptions, SteerQueuedOutcome, TaskRecord, TimelineEventsPage, TimelinePageOptions, ToolCallData, ToolRiskPolicy, TurnEventKind, TurnUsageRecord, UsageBreakdown, UsageBreakdownGroup, UsageInsights, UsageInsightsQuery, UsageQueryFilter, UsageSummary } from '@agent-dock/agent-dock-shared';
 import { basename } from 'node:path';
 import { homedir } from 'node:os';
@@ -382,6 +383,9 @@ export class AgentDockRuntime {
   }>();
   private readonly activeTurns = new Set<string>();
   private readonly activeTasks = new Map<string, TaskRecord>();
+  // 驱动异常退出竞态保护：若 driver.send() 先因管道断开报错导致 runTask 清理 activeTasks，
+  // 数毫秒后子进程 exit 回调才触发，凭此 WeakMap 仍可保住 avatarOwned 与 taskId，绝不回退发机器人失败卡。
+  private readonly recentFailedAvatarTaskByDriver = new WeakMap<AgentDriver, { taskId: string; taskOrigin?: string; endedAt: number }>();
   private readonly activeRiskPolicies = new Map<string, ToolRiskPolicy | undefined>();
   private readonly turnStartedAt = new Map<string, number>();
   private readonly interruptedTurns = new Set<string>();
@@ -1517,6 +1521,10 @@ export class AgentDockRuntime {
   /** 取一轮的事件，已合并连续分片（含正文），两端排他且带条数与字节预算。 */
   getTurnEvents(id: string, range: { after: number; before: number; limit: number; maxBytes?: number; transformText?: (text: string) => string }) { return this.repos.events.listCompactedRange(id, range); }
   getTasks(id: string) { return this.repos.tasks.listBySession(id); }
+  getActiveAvatarDelivery(id: string) {
+    const task = this.activeTasks.get(id);
+    return task?.status === 'running' ? task.avatarDelivery ?? undefined : undefined;
+  }
   /**
    * 取某一轮任务的最终输出文本：该 taskId 的 user prompt 之后、最后一次活动（思考 / 工具调用）
    * 之后的最后一条 assistant 文本；严格规则取不到时退化为该轮最后一条 assistant 文本。
@@ -1777,6 +1785,7 @@ export class AgentDockRuntime {
       ...(session.source ? { sessionSource: session.source } : {}),
       ...(session.sourceId ? { sessionSourceId: session.sourceId } : {}),
       ...(task.origin ? { taskOrigin: task.origin } : {}),
+      ...(task.avatarDelivery ? { avatarOwned: true as const } : {}),
       timestamp: now()
     };
     this.emitter.emit('turn_start', event);
@@ -1943,12 +1952,20 @@ export class AgentDockRuntime {
       kind: TurnEventKind;
       taskId?: string;
       taskOrigin?: string;
+      avatarOwned?: boolean;
       interruptIntent?: SessionInterruptIntent;
       durationMs?: number;
       summary?: string;
       error?: string;
     }
   ) {
+    // 同步捕获 activeTask 的 avatarOwned：不能等到 await titledSession 后再查 activeTasks，
+    // 避免并发异常退出或 finally 清理导致 avatarOwned 丢失并回退发机器人群卡/远程通知。
+    const activeTask = this.activeTasks.get(session.id);
+    const avatarOwned = Boolean(
+      input.avatarOwned
+      || (activeTask && activeTask.id === input.taskId && activeTask.avatarDelivery)
+    );
     let titled: Session = session;
     try {
       titled = await this.titledSession(session);
@@ -1963,6 +1980,7 @@ export class AgentDockRuntime {
       ...(session.source ? { sessionSource: session.source } : {}),
       ...(session.sourceId ? { sessionSourceId: session.sourceId } : {}),
       ...(input.taskOrigin ? { taskOrigin: input.taskOrigin } : {}),
+      ...(avatarOwned ? { avatarOwned: true as const } : {}),
       ...(input.interruptIntent ? { interruptIntent: input.interruptIntent } : {}),
       ...(input.durationMs !== undefined ? { durationMs: Math.max(0, Math.round(input.durationMs)) } : {}),
       ...(input.summary ? { summary: input.summary } : {}),
@@ -2200,6 +2218,7 @@ export class AgentDockRuntime {
             kind: 'waiting_approval',
             taskId: activeTask?.id,
             taskOrigin: activeTask?.origin ?? undefined,
+            ...(activeTask?.avatarDelivery ? { avatarOwned: true } : {}),
             summary: title
           });
         }
@@ -2270,12 +2289,28 @@ export class AgentDockRuntime {
   private createExitHandler(session: Session, getDriver: () => AgentDriver | undefined) {
     return (code: number | null) => {
       const driver = getDriver();
+      const activeTask = this.activeTasks.get(session.id);
+      const recentAvatarTask = !activeTask && driver
+        ? this.recentFailedAvatarTaskByDriver.get(driver)
+        : undefined;
+      const matchedRecentAvatar = recentAvatarTask && Date.now() - recentAvatarTask.endedAt <= 10_000
+        ? recentAvatarTask
+        : undefined;
+      const exitTaskId = activeTask?.id ?? matchedRecentAvatar?.taskId;
+      const exitTaskOrigin = activeTask?.origin ?? matchedRecentAvatar?.taskOrigin ?? undefined;
+      const exitAvatarOwned = Boolean(activeTask?.avatarDelivery || matchedRecentAvatar);
       if (code && driver && this.drivers.get(session.id) === driver) this.drivers.delete(session.id);
       if (code && session.state !== 'stopped' && !this.interruptedTurns.has(session.id) && !this.hardInterrupts.has(session.id)) {
         const exitMessage = `Agent exited with code ${code}`;
         void this.saveState(session, 'failed', exitMessage)
           .then(() => this.emit(session.id, 'error', { message: exitMessage }))
-          .then(() => this.emitTurnEvent(session, { kind: 'failed', error: exitMessage }))
+          .then(() => this.emitTurnEvent(session, {
+            kind: 'failed',
+            ...(exitTaskId ? { taskId: exitTaskId } : {}),
+            ...(exitTaskOrigin ? { taskOrigin: exitTaskOrigin } : {}),
+            ...(exitAvatarOwned ? { avatarOwned: true } : {}),
+            error: exitMessage
+          }))
           .then(() => { if (!this.activeTurns.has(session.id)) return this.failRemainingQueue(session.id); })
           .catch(() => undefined);
       }
@@ -2830,14 +2865,17 @@ export class AgentDockRuntime {
           const intent: SessionInterruptIntent = this.interruptedTurns.has(id) ? 'user' : 'agent_cancelled';
           await this.saveTask(task, 'interrupted');
           await this.saveState(latestSession, 'interrupted', undefined, intent);
-          await this.emitTurnEvent(latestSession, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, interruptIntent: intent, durationMs });
+          await this.emitTurnEvent(latestSession, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), interruptIntent: intent, durationMs });
         } else if (outcome.status === 'failed') {
           const failureMessage = outcome.message ?? 'Agent 未正常完成本轮任务';
+          if (task.avatarDelivery && driver) {
+            this.recentFailedAvatarTaskByDriver.set(driver, { taskId: task.id, taskOrigin: task.origin ?? undefined, endedAt: Date.now() });
+          }
           await this.saveTask(task, 'failed');
           await this.repos.artifacts.saveError(id, failureMessage);
           await this.emit(id, 'error', { message: failureMessage });
           await this.recoverSessionAfterTask(latestSession, failureMessage);
-          await this.emitTurnEvent(latestSession, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, durationMs, error: failureMessage, summary: outcome.finalText });
+          await this.emitTurnEvent(latestSession, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs, error: failureMessage, summary: outcome.finalText });
         } else {
           await this.saveTask(task, 'completed');
           await this.saveState(latestSession, 'completed');
@@ -2845,7 +2883,7 @@ export class AgentDockRuntime {
             stopReason: outcome.stopReason ?? 'end_turn',
             ...(task.origin ? { origin: task.origin } : {})
           });
-          await this.emitTurnEvent(latestSession, { kind: 'completed', taskId: task.id, taskOrigin: task.origin ?? undefined, durationMs, summary: outcome.finalText });
+          await this.emitTurnEvent(latestSession, { kind: 'completed', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs, summary: outcome.finalText });
         }
       } catch (error) {
         try { await this.flushDriverEvents(id); } catch { /* ignore */ }
@@ -2878,7 +2916,7 @@ export class AgentDockRuntime {
           if (!this.hardInterrupts.has(id) && latestSession.state !== 'stopped') {
             await this.saveState(latestSession, 'interrupted', undefined, intent).catch(() => undefined);
           }
-          await this.emitTurnEvent(latestSession, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, interruptIntent: intent, durationMs }).catch(() => undefined);
+          await this.emitTurnEvent(latestSession, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), interruptIntent: intent, durationMs }).catch(() => undefined);
         } else if (error instanceof SshRemoteHostLostError) {
           const message = error.message;
           await this.saveTask(task, 'interrupted').catch(() => undefined);
@@ -2887,14 +2925,17 @@ export class AgentDockRuntime {
           if (latestSession.state !== 'stopped') {
             await this.saveState(latestSession, 'interrupted', message, 'daemon_restart').catch(() => undefined);
           }
-          await this.emitTurnEvent(latestSession, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, interruptIntent: 'daemon_restart', durationMs, error: message }).catch(() => undefined);
+          await this.emitTurnEvent(latestSession, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), interruptIntent: 'daemon_restart', durationMs, error: message }).catch(() => undefined);
         } else {
           const message = error instanceof Error ? error.message : String(error);
+          if (task.avatarDelivery && driver) {
+            this.recentFailedAvatarTaskByDriver.set(driver, { taskId: task.id, taskOrigin: task.origin ?? undefined, endedAt: Date.now() });
+          }
           await this.saveTask(task, 'failed').catch(() => undefined);
           await this.repos.artifacts.saveError(id, message).catch(() => undefined);
           await this.emit(id, 'error', { message }).catch(() => undefined);
           await this.recoverSessionAfterTask(latestSession, message).catch(() => undefined);
-          await this.emitTurnEvent(latestSession, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, durationMs, error: message }).catch(() => undefined);
+          await this.emitTurnEvent(latestSession, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs, error: message }).catch(() => undefined);
         }
       } finally {
         await this.flushStream(id).catch(() => undefined);
@@ -2963,7 +3004,7 @@ export class AgentDockRuntime {
           if (latest.state === 'starting') {
             await this.saveState(latest, 'interrupted', undefined, 'user').catch(() => undefined);
           }
-          await this.emitTurnEvent(latest, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, durationMs }).catch(() => undefined);
+          await this.emitTurnEvent(latest, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs }).catch(() => undefined);
           throw error;
         }
         await this.saveTask(task, 'failed').catch(() => undefined);
@@ -2986,7 +3027,7 @@ export class AgentDockRuntime {
         await this.repos.sessions.save(session).catch(() => undefined);
         await this.emit(id, 'status', { state: session.state, error: message }).catch(() => undefined);
         this.emitter.emit('status', { sessionId: id, state: session.state, error: message, queued: this.hasQueuedTasks(id) });
-        await this.emitTurnEvent(session, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, durationMs, error: message }).catch(() => undefined);
+        await this.emitTurnEvent(session, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs, error: message }).catch(() => undefined);
         throw error;
       }
       try {
@@ -3231,15 +3272,18 @@ export class AgentDockRuntime {
             await this.emit(id, 'error', { message: restartMessage });
           }
           await this.saveState(session, 'interrupted', restartMessage, intent);
-          await this.emitTurnEvent(session, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, interruptIntent: intent, durationMs });
+          await this.emitTurnEvent(session, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), interruptIntent: intent, durationMs });
         }
         else if (outcome.status === 'failed') {
           const failureMessage = outcome.message ?? 'Agent 未正常完成本轮任务';
+          if (task.avatarDelivery) {
+            this.recentFailedAvatarTaskByDriver.set(driver, { taskId: task.id, taskOrigin: task.origin ?? undefined, endedAt: Date.now() });
+          }
           await this.saveTask(task, 'failed');
           await this.repos.artifacts.saveError(id, failureMessage);
           await this.emit(id, 'error', { message: failureMessage });
           await this.recoverSessionAfterTask(session, failureMessage);
-          await this.emitTurnEvent(session, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, durationMs, error: failureMessage, summary: outcome.finalText });
+          await this.emitTurnEvent(session, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs, error: failureMessage, summary: outcome.finalText });
         } else {
           this.pendingContextBridge.delete(id);
           this.recentlySwitchedSessions.delete(id);
@@ -3249,7 +3293,7 @@ export class AgentDockRuntime {
             stopReason: outcome.stopReason ?? 'end_turn',
             ...(task.origin ? { origin: task.origin } : {})
           });
-          await this.emitTurnEvent(session, { kind: 'completed', taskId: task.id, taskOrigin: task.origin ?? undefined, durationMs, summary: outcome.finalText });
+          await this.emitTurnEvent(session, { kind: 'completed', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs, summary: outcome.finalText });
         }
       } catch (error) {
         const durationMs = Date.now() - startedAt;
@@ -3286,14 +3330,17 @@ export class AgentDockRuntime {
           if (!this.hardInterrupts.has(id) && session.state !== 'stopped') {
             await this.saveState(session, 'interrupted', restartMessage, intent).catch(() => undefined);
           }
-          await this.emitTurnEvent(session, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, interruptIntent: intent, durationMs }).catch(() => undefined);
+          await this.emitTurnEvent(session, { kind: 'interrupted', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), interruptIntent: intent, durationMs }).catch(() => undefined);
         } else {
           const message = error instanceof Error ? error.message : String(error);
+          if (task.avatarDelivery) {
+            this.recentFailedAvatarTaskByDriver.set(driver, { taskId: task.id, taskOrigin: task.origin ?? undefined, endedAt: Date.now() });
+          }
           await this.saveTask(task, 'failed').catch(() => undefined);
           await this.repos.artifacts.saveError(id, message).catch(() => undefined);
           await this.emit(id, 'error', { message }).catch(() => undefined);
           await this.recoverSessionAfterTask(session, message).catch(() => undefined);
-          await this.emitTurnEvent(session, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, durationMs, error: message }).catch(() => undefined);
+          await this.emitTurnEvent(session, { kind: 'failed', taskId: task.id, taskOrigin: task.origin ?? undefined, ...(task.avatarDelivery ? { avatarOwned: true } : {}), durationMs, error: message }).catch(() => undefined);
           throw error;
         }
       }
@@ -3410,7 +3457,7 @@ export class AgentDockRuntime {
     return undefined;
   }
 
-  async dispatch(id: string, prompt: string, mode: 'queue' | 'interrupt' = 'queue', agentPrompt = prompt, riskPolicy?: ToolRiskPolicy, origin?: string, clientMessageId?: string) {
+  async dispatch(id: string, prompt: string, mode: 'queue' | 'interrupt' = 'queue', agentPrompt = prompt, riskPolicy?: ToolRiskPolicy, origin?: string, clientMessageId?: string, options?: RuntimeDispatchOptions) {
     const { session } = await this.active(id);
     if (['stopped', 'failed'].includes(session.state)) throw new RuntimeError('INVALID_STATE', `Cannot send while session is ${session.state}`, 409);
     const dedupeKey = sendDedupeKey(id, prompt, agentPrompt, clientMessageId);
@@ -3425,7 +3472,7 @@ export class AgentDockRuntime {
       }
       // 上一轮已被取消/失败/中断：这次是用户主动重发，要真的再跑一遍。
     }
-    const pending = this.enqueueTask(id, prompt, mode, agentPrompt, riskPolicy, origin).then(result => {
+    const pending = this.enqueueTask(id, prompt, mode, agentPrompt, riskPolicy, origin, options).then(result => {
       this.recentSends.set(dedupeKey, { at: Date.now(), task: result.task, queuedAhead: result.queuedAhead });
       return { ...result.task, queuedAhead: result.queuedAhead };
     });
@@ -3445,8 +3492,13 @@ export class AgentDockRuntime {
     for (const [key, entry] of this.recentSends) if (!entry.pending && entry.at < cutoff) this.recentSends.delete(key);
   }
 
-  private async enqueueTask(id: string, prompt: string, mode: 'queue' | 'interrupt', agentPrompt: string, riskPolicy: ToolRiskPolicy | undefined, origin: string | undefined) {
-    const task: TaskRecord = { id: makeId('task'), sessionId: id, prompt, status: 'queued', ...(origin ? { origin } : {}), createdAt: now(), updatedAt: now() };
+  private async enqueueTask(id: string, prompt: string, mode: 'queue' | 'interrupt', agentPrompt: string, riskPolicy: ToolRiskPolicy | undefined, origin: string | undefined, options?: RuntimeDispatchOptions) {
+    const task: TaskRecord = {
+      id: makeId('task'), sessionId: id, prompt, status: 'queued',
+      ...(origin ? { origin } : {}),
+      ...(options?.avatarDelivery ? { avatarDelivery: options.avatarDelivery } : {}),
+      createdAt: now(), updatedAt: now()
+    };
     // 先落库并写 task 事件（同一会话的 emit 已串行化，保持到达顺序），再入内存队列：
     // 1) 若落库/发事件失败，不会在内存队列留下幽灵任务；
     // 2) drainQueue 不会在 queued 事件尚未写完前抢跑并被反写回 queued。
@@ -3593,6 +3645,12 @@ export class AgentDockRuntime {
       this.queues.set(id, queue);
       this.scheduleQueue(id);
       return { ...task!, steerOutcome: 'promoted' };
+    }
+
+    // Do not splice another request into an avatar-owned turn or lose its own reply route.
+    if (queue[index]?.avatarDelivery || this.activeTasks.get(id)?.avatarDelivery) {
+      if (fallbackToInterrupt) return this.promoteQueuedTaskWithInterrupt(id, taskId, 'fallback_interrupt');
+      throw new RuntimeError('STEERING_REPLY_SCOPE', '飞书替身轮次不能合并到其他轮次，请独立发送。', 409);
     }
 
     // 工具风险策略守卫：排队任务与当前运行轮次的风控策略不一致时，严禁注入绕过权限门禁。

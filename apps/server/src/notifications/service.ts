@@ -281,7 +281,7 @@ export class NotificationService {
       : isAcpAsync
         ? `${event.sessionId}:acp-async:${decision.kind}:${event.summary ?? event.error ?? ''}`
         : `${event.sessionId}:${event.taskId ?? 'no-task'}:${decision.kind}`;
-    if (this.isDuplicate(fingerprint, cooldownMs)) {
+    if (this.isDuplicate(event.avatarOwned ? `avatar:${fingerprint}` : fingerprint, cooldownMs)) {
       return { dispatched: false, reason: 'cooldown_deduped' };
     }
 
@@ -310,8 +310,8 @@ export class NotificationService {
     // 1) SSE 立即广播给所有前端/桌面端（客户端自行按焦点状态决定弹窗/提示音/未读点）
     this.emitter.emit('notification', payload);
 
-    // 2) 远程/程序性通道入短窗合并队列（或立即发送）
-    this.enqueueRemote(payload, config);
+    // 分身轮由原会话专属的发送端口交付；只保留本地通知，避免另一条远程通道转发结果。
+    if (!event.avatarOwned) this.enqueueRemote(payload, config);
     return { dispatched: true };
   }
 
