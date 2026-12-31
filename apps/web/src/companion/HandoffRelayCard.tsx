@@ -29,6 +29,7 @@ import { useCompanionNav } from './useCompanion';
 import {
   buildActorIdentity,
   compactOneLineSummary,
+  dedupeDispatchCallsByTask,
   formatDurationClock,
   handoffPayloadTag,
   handoffStateLabel,
@@ -585,6 +586,108 @@ export const HandoffRelayCard = memo(function HandoffRelayCard({
     </article>
   );
 });
+
+const EMPTY_ASSISTANT_TASKS: readonly AssistantTask[] = [];
+
+export const HandoffDispatchStack = memo(function HandoffDispatchStack({
+  dispatches,
+  turnOngoing,
+  replay,
+  sessionId,
+  sessionAgentId,
+  sessionModel,
+  assistantLabel,
+  persistent = false
+}: {
+  dispatches: readonly ParsedDispatchCall[];
+  turnOngoing: boolean;
+  replay: boolean;
+  sessionId?: string;
+  sessionAgentId?: string;
+  sessionModel?: string;
+  assistantLabel?: string;
+  persistent?: boolean;
+}) {
+  const qc = useContext(QueryClientContext);
+  if (!qc) {
+    const deduped = dedupeDispatchCallsByTask(dispatches, EMPTY_ASSISTANT_TASKS, sessionId);
+    return (
+      <div className="ui-handoff-stack" data-persistent-handoffs={persistent ? '' : undefined}>
+        {deduped.map(call => (
+          <HandoffDispatchCard
+            key={call.toolCallId ?? call.taskId ?? call.eventId}
+            dispatch={call}
+            turnOngoing={turnOngoing}
+            replay={replay}
+            sessionId={sessionId}
+            sessionAgentId={sessionAgentId}
+            sessionModel={sessionModel}
+            assistantLabel={assistantLabel}
+          />
+        ))}
+      </div>
+    );
+  }
+  return (
+    <HandoffDispatchStackLive
+      dispatches={dispatches}
+      turnOngoing={turnOngoing}
+      replay={replay}
+      sessionId={sessionId}
+      sessionAgentId={sessionAgentId}
+      sessionModel={sessionModel}
+      assistantLabel={assistantLabel}
+      persistent={persistent}
+    />
+  );
+});
+
+function HandoffDispatchStackLive({
+  dispatches,
+  turnOngoing,
+  replay,
+  sessionId,
+  sessionAgentId,
+  sessionModel,
+  assistantLabel,
+  persistent
+}: {
+  dispatches: readonly ParsedDispatchCall[];
+  turnOngoing: boolean;
+  replay: boolean;
+  sessionId?: string;
+  sessionAgentId?: string;
+  sessionModel?: string;
+  assistantLabel?: string;
+  persistent?: boolean;
+}) {
+  const assistantData = useQuery<AssistantState>({
+    queryKey: ['assistant-state'],
+    queryFn: api.assistantState,
+    enabled: false
+  }).data;
+  const allTasks = assistantData?.tasks ?? EMPTY_ASSISTANT_TASKS;
+  const deduped = useMemo(
+    () => dedupeDispatchCallsByTask(dispatches, allTasks, sessionId),
+    [dispatches, allTasks, sessionId]
+  );
+  return (
+    <div className="ui-handoff-stack" data-persistent-handoffs={persistent ? '' : undefined}>
+      {deduped.map(call => (
+        <HandoffDispatchCard
+          key={call.toolCallId ?? call.taskId ?? call.eventId}
+          dispatch={call}
+          turnOngoing={turnOngoing}
+          replay={replay}
+          sessionId={sessionId}
+          sessionAgentId={sessionAgentId}
+          sessionModel={sessionModel}
+          assistantLabel={assistantLabel}
+        />
+      ))}
+    </div>
+  );
+}
 
 /**
  * 实时连线的派活交接卡：仅在 QueryClient 存在时订阅任务/会话缓存，

@@ -39,7 +39,7 @@ import { toolDetailView, type ToolDetailView } from './tool-detail';
 import { extractPrimaryToolPath, parseTimelineCandidatePath } from './timeline-path-context';
 import { SupervisionNotice } from './companion/SupervisionNotice';
 import { SystemRoundNotice } from './companion/LifecycleNotices';
-import { HandoffDispatchCard } from './companion/HandoffRelayCard';
+import { HandoffDispatchCard, HandoffDispatchStack } from './companion/HandoffRelayCard';
 import { extractDispatchCallsFromEvents, extractDispatchCallsFromGroups, parseDispatchToolEvent } from './companion/handoff-model';
 import { isSystemRoundOrigin } from './companion/lifecycle-model';
 import { TaskRecoveryNotice } from './TaskRecoveryTimeline';
@@ -463,20 +463,15 @@ function ActivitySteps({ steps, ongoing, replay, sessionId, sessionAgentId, sess
                   />
                 )}
                 <div className="pl-6">
-                  <div className="ui-handoff-stack">
-                    {dispatchCalls.map(call => (
-                      <HandoffDispatchCard
-                        key={call.toolCallId ?? call.taskId ?? call.eventId}
-                        dispatch={call}
-                        turnOngoing={ongoing}
-                        replay={replay}
-                        sessionId={sessionId}
-                        sessionAgentId={sessionAgentId}
-                        sessionModel={sessionModel}
-                        assistantLabel={modelLabel}
-                      />
-                    ))}
-                  </div>
+                  <HandoffDispatchStack
+                    dispatches={dispatchCalls}
+                    turnOngoing={ongoing}
+                    replay={replay}
+                    sessionId={sessionId}
+                    sessionAgentId={sessionAgentId}
+                    sessionModel={sessionModel}
+                    assistantLabel={modelLabel}
+                  />
                 </div>
               </div>
             );
@@ -566,20 +561,16 @@ export const ActivityPanel = memo(function ActivityPanel({ groups, ongoing, repl
         : L(`已处理 ${elapsed}`, `Done in ${elapsed}`);
   return <>
     {persistentDispatches.length > 0 && (
-      <div className="ui-handoff-stack" data-persistent-handoffs="">
-        {persistentDispatches.map(call => (
-          <HandoffDispatchCard
-            key={call.toolCallId ?? call.taskId ?? call.eventId}
-            dispatch={call}
-            turnOngoing={false}
-            replay={replay}
-            sessionId={sessionId}
-            sessionAgentId={sessionAgentId}
-            sessionModel={sessionModel}
-            assistantLabel={modelLabel}
-          />
-        ))}
-      </div>
+      <HandoffDispatchStack
+        dispatches={persistentDispatches}
+        turnOngoing={false}
+        replay={replay}
+        sessionId={sessionId}
+        sessionAgentId={sessionAgentId}
+        sessionModel={sessionModel}
+        assistantLabel={modelLabel}
+        persistent
+      />
     )}
     {steps.length > 0 && <div className="ui-timeline-item my-3">
       <button type="button" data-timeline-disclosure aria-expanded={open} onClick={() => setOpen(value => !value)} className="flex min-h-8 w-full items-center gap-2 py-1 text-left text-[13px] text-zinc-500 transition-colors hover:text-zinc-900">
