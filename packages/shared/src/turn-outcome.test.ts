@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { ACPX_SYNC_GUARD_MAX_RETRIES, agentWarningPrefix, antigravityAuthErrorPattern, buildAcpxDeferredWaitCorrectionPrompt, cleanUnmanagedBackgroundNoticeText, detectDeferredAsyncTurn, detectUnmanagedBackgroundToolCalls, extractAgentStreamErrorSuffix, extractTurnStatusFailure, extractUnmanagedBackgroundNotice, extractUnmanagedBackgroundNoticeData, findUnrecoveredStatusFailure, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, formatUnmanagedBackgroundNoticeBody, hasUnresolvedToolCalls, isAgentAuthErrorText, isAgentStreamErrorText, isAgentWarningText, isDeferredAsyncWaitText, isPersistentServiceCommand, isPersistentServiceUserRequest, isSystemNoticeTextEvent, isTurnActivity, isTurnStatusFailure, pickFinalAssistantEntry, pickFinalAssistantText, stripAgentStreamErrorSuffix, stripLegacyUnmanagedBackgroundNotice, unresolvedToolCallsAfterAnswer } from './turn-outcome.js';
+import { ACPX_SYNC_GUARD_MAX_RETRIES, agentWarningPrefix, antigravityAuthErrorPattern, buildAcpxDeferredWaitCorrectionPrompt, cleanUnmanagedBackgroundNoticeText, detectDeferredAsyncTurn, detectUnmanagedBackgroundToolCalls, extractAgentStreamErrorSuffix, extractAntigravityExecutorError, extractTurnStatusFailure, extractUnmanagedBackgroundNotice, extractUnmanagedBackgroundNoticeData, findUnrecoveredStatusFailure, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, formatUnmanagedBackgroundNoticeBody, hasUnresolvedToolCalls, isAgentAuthErrorText, isAgentStreamErrorText, isAgentWarningText, isAntigravityExecutorErrorText, isAntigravityUnknownModelKeyError, isDeferredAsyncWaitText, isPersistentServiceCommand, isPersistentServiceUserRequest, isSystemNoticeTextEvent, isTurnActivity, isTurnStatusFailure, pickFinalAssistantEntry, pickFinalAssistantText, stripAgentStreamErrorSuffix, stripLegacyUnmanagedBackgroundNotice, unresolvedToolCallsAfterAnswer } from './turn-outcome.js';
 
 const text = (value: string, role: 'user' | 'assistant' = 'assistant') => ({ type: 'text', data: { role, text: value } });
 const thinking = () => ({ type: 'thinking', data: { text: '…' } });
@@ -165,6 +165,24 @@ describe('Agent 401 认证错误识别', () => {
     expect(isAgentAuthErrorText('排查结果：日志里出现了 UNAUTHENTICATED (code 401)', antigravityAuthErrorPattern)).toBe(false);
     expect(isAgentAuthErrorText('UNAUTHENTICATED (code 401)')).toBe(false);
     expect(isAgentAuthErrorText('UNAUTHENTICATED (code 401)', '[invalid')).toBe(false);
+  });
+});
+
+describe('Antigravity executor 构造失败文本识别', () => {
+  it('精准匹配单行 ⚠ failed to construct executor 告警，排除正文引用与多行内容', () => {
+    const unknownKey = '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M556: model not found\n';
+    expect(isAntigravityExecutorErrorText(unknownKey)).toBe(true);
+    expect(extractAntigravityExecutorError(unknownKey)).toBe('unknown model key MODEL_PLACEHOLDER_M556: model not found');
+    expect(isAntigravityUnknownModelKeyError(extractAntigravityExecutorError(unknownKey))).toBe(true);
+
+    const missingModel = '\n⚠ failed to construct executor: plan model not specified; you must specify a valid model\n';
+    expect(isAntigravityExecutorErrorText(missingModel)).toBe(true);
+    expect(extractAntigravityExecutorError(missingModel)).toBe('plan model not specified; you must specify a valid model');
+    expect(isAntigravityUnknownModelKeyError(extractAntigravityExecutorError(missingModel))).toBe(false);
+
+    expect(isAntigravityExecutorErrorText('排查结论：日志中出现 ⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M556: model not found')).toBe(false);
+    expect(isAntigravityExecutorErrorText('⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M556: model not found\n下面是排查建议')).toBe(false);
+    expect(isAntigravityExecutorErrorText('\n⚠ There was a network issue connecting to the server, please try again.\n')).toBe(false);
   });
 });
 

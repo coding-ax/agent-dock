@@ -359,3 +359,199 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     }
   });
 });
+
+describe('Antigravity 空模型目录降级防护（不误清模型与思考深度）', () => {
+  it('首次启动降级仅返回 mode 时重试一次并保留原模型与思考深度，不触发 model_fallback', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-agy-degraded-retry-')); dirs.push(cwd);
+    const fixture = join(cwd, 'mock-agy-degraded-once.mjs');
+    const counterFile = join(cwd, 'spawn-count.txt');
+    await writeFile(fixture, `import { readFileSync, writeFileSync } from 'node:fs';
+import readline from 'node:readline';
+const counterFile = ${JSON.stringify(counterFile)};
+let count = 0;
+try { count = Number(readFileSync(counterFile, 'utf8')) || 0; } catch {}
+count += 1;
+writeFileSync(counterFile, String(count), 'utf8');
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+let currentModel = 'gemini-4-neon';
+let currentEffort = 'medium';
+const fullOptions = () => ([
+  { id: 'model', category: 'model', type: 'select', name: 'Model', currentValue: currentModel, options: [{ value: 'gemini-4-neon', name: 'Gemini Neon' }, { value: 'gemini-helium', name: 'Gemini Helium' }] },
+  { id: 'thought_level', category: 'thought_level', type: 'select', name: 'Thinking Level', currentValue: currentEffort, options: [{ value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
+  { id: 'mode', category: 'mode', type: 'select', name: 'Mode', currentValue: 'default', options: [{ value: 'default', name: 'Default' }, { value: 'auto', name: 'Auto' }] }
+]);
+const degradedOptions = () => ([
+  { id: 'mode', category: 'mode', type: 'select', name: 'Mode', currentValue: 'default', options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }] }
+]);
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params = {} } = JSON.parse(line);
+  if (method === 'initialize') {
+    return send({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, agentCapabilities: { loadSession: true }, authMethods: [] } });
+  }
+  if (method === 'session/new') {
+    return send({ jsonrpc: '2.0', id, result: { sessionId: 'agy-ses-' + count, configOptions: count === 1 ? degradedOptions() : fullOptions() } });
+  }
+  if (method === 'session/set_config_option') {
+    if (params.configId === 'model') currentModel = params.value;
+    if (params.configId === 'thought_level') currentEffort = params.value;
+    return send({ jsonrpc: '2.0', id, result: { configOptions: fullOptions() } });
+  }
+  if (method === 'session/prompt') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: currentModel + '/' + currentEffort } } } });
+    return send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  }
+});`, 'utf8');
+
+    const events: any[] = [];
+    const adapter = new AcpxAdapter(
+      {
+        id: 'antigravity',
+        name: 'Google Antigravity',
+        command: process.execPath,
+        args: [fixture],
+        protocol: 'acp',
+        cwd,
+        env: {},
+        model: 'gemini-helium',
+        reasoningEffort: 'high',
+        permissionMode: 'full-trust',
+        timeout: 15,
+        capabilities: { pause: false, resume: true },
+        builtin: true
+      },
+      { sessionKey: `agy-degraded-retry-${crypto.randomUUID()}`, onEvent: event => events.push(event) }
+    );
+    try {
+      await adapter.start();
+      await adapter.send('check');
+      expect(events.some(e => e.type === 'status' && e.data?.state === 'model_fallback')).toBe(false);
+      expect(events.some(e => e.type === 'status' && e.data?.state === 'reasoning_effort_fallback')).toBe(false);
+      expect(adapter.getCurrentModel()).toBe('gemini-helium');
+      expect(adapter.getCurrentReasoningEffort()).toBe('high');
+      expect(events.filter(e => e.type === 'text').map(e => e.data.text).join('')).toContain('gemini-helium/high');
+    } finally {
+      await adapter.stop({ discardSession: true });
+    }
+  });
+
+  it('连续两次降级仅返回 mode 时明确报错且绝不触发 model_fallback 洗空原模型', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-agy-degraded-always-')); dirs.push(cwd);
+    const fixture = join(cwd, 'mock-agy-degraded-always.mjs');
+    await writeFile(fixture, `import readline from 'node:readline';
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params = {} } = JSON.parse(line);
+  if (method === 'initialize') {
+    return send({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, agentCapabilities: { loadSession: true }, authMethods: [] } });
+  }
+  if (method === 'session/new') {
+    return send({ jsonrpc: '2.0', id, result: { sessionId: 'agy-degraded', configOptions: [{ id: 'mode', category: 'mode', type: 'select', name: 'Mode', currentValue: 'default', options: [{ value: 'default', name: 'Default' }] }] } });
+  }
+});`, 'utf8');
+
+    const events: any[] = [];
+    const adapter = new AcpxAdapter(
+      {
+        id: 'antigravity',
+        name: 'Google Antigravity',
+        command: process.execPath,
+        args: [fixture],
+        protocol: 'acp',
+        cwd,
+        env: {},
+        model: 'gemini-helium',
+        reasoningEffort: 'high',
+        permissionMode: 'full-trust',
+        timeout: 15,
+        capabilities: { pause: false, resume: true },
+        builtin: true
+      },
+      { sessionKey: `agy-degraded-always-${crypto.randomUUID()}`, onEvent: event => events.push(event) }
+    );
+    try {
+      await expect(adapter.start()).rejects.toThrow(/未能加载远端模型目录/);
+      expect(events.some(e => e.type === 'status' && e.data?.state === 'model_fallback')).toBe(false);
+      expect(adapter.getCurrentModel()).toBe('gemini-helium');
+      expect(adapter.getCurrentReasoningEffort()).toBe('high');
+    } finally {
+      await adapter.stop({ discardSession: true });
+    }
+  });
+
+  it('休眠 Antigravity 会话磁盘记录残缺（仅含 mode）时，唤醒不得误触发 reasoning_effort_fallback 洗空思考深度', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-agy-corrupt-record-')); dirs.push(cwd);
+    const fixture = join(cwd, 'mock-agy-resume.mjs');
+    await writeFile(fixture, `import readline from 'node:readline';
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+const fullOptions = [
+  { id: 'model', category: 'model', type: 'select', name: 'Model', currentValue: 'gemini-helium', options: [{ value: 'gemini-helium', name: 'Gemini Helium' }] },
+  { id: 'thought_level', category: 'thought_level', type: 'select', name: 'Thinking Level', currentValue: 'high', options: [{ value: 'high', name: 'High' }] },
+  { id: 'mode', category: 'mode', type: 'select', name: 'Mode', currentValue: 'default', options: [{ value: 'default', name: 'Default' }] }
+];
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params = {} } = JSON.parse(line);
+  if (method === 'initialize') {
+    return send({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } }, authMethods: [] } });
+  }
+  if (method === 'session/new') {
+    return send({ jsonrpc: '2.0', id, result: { sessionId: 'agy-persisted', configOptions: fullOptions } });
+  }
+  if (method === 'session/resume' || method === 'session/load') {
+    return send({ jsonrpc: '2.0', id, result: { configOptions: fullOptions } });
+  }
+  if (method === 'session/set_config_option') {
+    return send({ jsonrpc: '2.0', id, result: { configOptions: fullOptions } });
+  }
+  if (method === 'session/prompt') {
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'ok' } } } });
+    return send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  }
+});`, 'utf8');
+
+    const sessionKey = `agy-corrupt-${crypto.randomUUID()}`;
+    const agentConfig = {
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      command: process.execPath,
+      args: [fixture],
+      protocol: 'acp' as const,
+      cwd,
+      env: {},
+      model: 'gemini-helium',
+      reasoningEffort: 'high',
+      permissionMode: 'full-trust' as const,
+      timeout: 15,
+      capabilities: { pause: false, resume: true },
+      builtin: true
+    };
+    const first = new AcpxAdapter({ ...agentConfig }, { sessionKey, onEvent() {} });
+    await first.start();
+    await first.send('hi');
+    await first.stop();
+
+    // 模拟上次降级唤醒把持久化记录覆盖为仅含 mode 的残缺 config_options
+    const store = createRuntimeStore({ stateDir: join(cwd, '.agentdock', 'acpx') });
+    const record = await store.load(sessionKey);
+    expect(record).toBeTruthy();
+    record!.acpx = {
+      ...record!.acpx,
+      config_options: [{ id: 'mode', category: 'mode', type: 'select', name: 'Mode', currentValue: 'default', options: [{ value: 'default', name: 'Default' }] }] as any
+    };
+    delete (record!.acpx as any).current_model_id;
+    delete (record!.acpx as any).available_models;
+    delete (record!.acpx as any).desired_config_options;
+    await store.save(record!);
+
+    const wakeEvents: any[] = [];
+    const second = new AcpxAdapter({ ...agentConfig }, { sessionKey, onEvent: event => wakeEvents.push(event) });
+    try {
+      await second.start();
+      expect(wakeEvents.some(e => e.type === 'status' && e.data?.state === 'reasoning_effort_fallback')).toBe(false);
+      expect(second.getCurrentReasoningEffort()).toBe('high');
+      await second.send('after-recover');
+      expect(second.getConfigOptions()?.some(option => option.id === 'model')).toBe(true);
+    } finally {
+      await second.stop({ discardSession: true });
+    }
+  });
+});

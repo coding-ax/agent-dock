@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -950,4 +950,146 @@ describe('AgentDockRuntime never-brick model/gateway recovery', () => {
       repos.close();
     }
   });
+
+  it('recovers a dormant real-ACPX Antigravity session after degraded empty-catalog wake (MODEL_PLACEHOLDER_M556) without discarding native conversation', async () => {
+    const cwd = await mkdtemp(join(tmpdir(), 'agentdock-agy-m556-e2e-'));
+    tempDirs.push(cwd);
+    const fixture = join(cwd, 'mock-agy-m556.mjs');
+    const counterFile = join(cwd, 'spawn-count.txt');
+    const modeFile = join(cwd, 'scenario-mode.txt');
+    await writeFile(modeFile, 'executor-text', 'utf8');
+    await writeFile(fixture, `import { readFileSync, writeFileSync } from 'node:fs';
+import readline from 'node:readline';
+const counterFile = ${JSON.stringify(counterFile)};
+const modeFile = ${JSON.stringify(modeFile)};
+let spawn = 0;
+try { spawn = Number(readFileSync(counterFile, 'utf8')) || 0; } catch {}
+spawn += 1;
+writeFileSync(counterFile, String(spawn), 'utf8');
+const scenario = readFileSync(modeFile, 'utf8').trim();
+const degraded = spawn === 2;
+const send = msg => process.stdout.write(JSON.stringify(msg) + '\\n');
+let currentModel = 'gemini-helium';
+let currentEffort = 'high';
+const fullOptions = () => ([
+  { id: 'model', category: 'model', type: 'select', name: 'Model', currentValue: currentModel, options: [{ value: 'gemini-4-neon', name: 'Gemini Neon' }, { value: 'gemini-helium', name: 'Gemini Helium' }] },
+  { id: 'thought_level', category: 'thought_level', type: 'select', name: 'Thinking Level', currentValue: currentEffort, options: [{ value: 'medium', name: 'Medium' }, { value: 'high', name: 'High' }] },
+  { id: 'mode', category: 'mode', type: 'select', name: 'Mode', currentValue: 'default', options: [{ value: 'default', name: 'Default' }, { value: 'auto', name: 'Auto' }] }
+]);
+const degradedOptions = () => ([
+  { id: 'mode', category: 'mode', type: 'select', name: 'Mode', currentValue: 'default', options: [{ value: 'default', name: 'Default' }, { value: 'plan', name: 'Plan' }] }
+]);
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params = {} } = JSON.parse(line);
+  if (method === 'initialize') {
+    return send({ jsonrpc: '2.0', id, result: { protocolVersion: params.protocolVersion, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} } }, authMethods: [], agentInfo: { name: 'Antigravity ACP Server', version: '1.6.0' } } });
+  }
+  if (method === 'session/new') {
+    return send({ jsonrpc: '2.0', id, result: { sessionId: 'agy-conv-' + spawn, configOptions: fullOptions() } });
+  }
+  if (method === 'session/resume' || method === 'session/load') {
+    const res = { configOptions: degraded ? degradedOptions() : fullOptions() };
+    send({ jsonrpc: '2.0', id, result: res });
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'available_commands_update', availableCommands: degraded ? [{ name: 'usage', description: 'usage' }] : [{ name: 'goal', description: 'goal' }, { name: 'usage', description: 'usage' }] } } });
+    return;
+  }
+  if (method === 'session/set_config_option') {
+    if (degraded) {
+      return send({ jsonrpc: '2.0', id, error: { code: -32602, message: 'Invalid params: unknown config option ' + params.configId } });
+    }
+    if (params.configId === 'model') currentModel = params.value;
+    if (params.configId === 'thought_level') currentEffort = params.value;
+    return send({ jsonrpc: '2.0', id, result: { configOptions: fullOptions() } });
+  }
+  if (method === 'session/prompt') {
+    const text = degraded && scenario === 'executor-text'
+      ? '\\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M556: model not found\\n'
+      : 'recovered-on-' + params.sessionId + '-spawn-' + spawn;
+    send({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: params.sessionId, update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+    return send({ jsonrpc: '2.0', id, result: { stopReason: 'end_turn' } });
+  }
+});`, 'utf8');
+
+    const agyAgent: AgentConfig = {
+      id: 'antigravity',
+      name: 'Google Antigravity',
+      command: process.execPath,
+      args: [fixture],
+      protocol: 'acp',
+      cwd,
+      env: {},
+      permissionMode: 'full-trust',
+      timeout: 15,
+      capabilities: { pause: false, resume: true },
+      builtin: true
+    };
+
+    // 场景 A：无 desired_config_options，降级唤醒后 prompt 吐 ⚠ failed to construct executor -> 自动驱逐并重连保留原会话恢复
+    const reposA = createRepositories(':memory:');
+    await reposA.agents.save(agyAgent);
+    const rtA1 = new AgentDockRuntime(reposA, { probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }) });
+    let sidA = '';
+    try {
+      const s = await rtA1.start({ agentId: 'antigravity', cwd, model: 'gemini-helium' });
+      sidA = s.id;
+      const t1 = await rtA1.send(sidA, 'turn 1');
+      expect(t1.status).toBe('completed');
+      expect(t1.finalText).toBe('recovered-on-agy-conv-1-spawn-1');
+    } finally {
+      await rtA1.shutdown();
+    }
+
+    const rtA2 = new AgentDockRuntime(reposA, { probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }) });
+    try {
+      const events: any[] = [];
+      const unsub = rtA2.subscribe(sidA, e => events.push(e));
+      const t2 = await rtA2.send(sidA, 'turn 2');
+      unsub();
+      expect(t2.status).toBe('completed');
+      expect(t2.finalText).toBe('recovered-on-agy-conv-1-spawn-3');
+      expect(events.some(e => e.type === 'status' && e.data?.state === 'session_rebuilt')).toBe(false);
+      const recordAfter = JSON.parse(await readFile(join(cwd, '.agentdock', 'acpx', 'sessions', `${sidA}.json`), 'utf8'));
+      expect(recordAfter.acp_session_id).toBe('agy-conv-1');
+      expect(recordAfter.acpx?.config_options?.some((o: any) => o.id === 'model')).toBe(true);
+    } finally {
+      await rtA2.shutdown();
+      reposA.close();
+    }
+
+    // 场景 B：带 reasoningEffort=high，降级唤醒时重放 thought_level 抛 SessionConfigOptionReplayError -> 自动驱逐降级进程重连保留原会话恢复
+    await writeFile(counterFile, '0', 'utf8');
+    await writeFile(modeFile, 'config-replay', 'utf8');
+    const reposB = createRepositories(':memory:');
+    await reposB.agents.save(agyAgent);
+    const rtB1 = new AgentDockRuntime(reposB, { probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }) });
+    let sidB = '';
+    try {
+      const s = await rtB1.start({ agentId: 'antigravity', cwd, model: 'gemini-helium', reasoningEffort: 'high' });
+      sidB = s.id;
+      const t1 = await rtB1.send(sidB, 'turn 1');
+      expect(t1.status).toBe('completed');
+    } finally {
+      await rtB1.shutdown();
+    }
+
+    const rtB2 = new AgentDockRuntime(reposB, { probe: () => ({ protocol: 'acp', available: true, pause: false, resume: true }) });
+    try {
+      const events: any[] = [];
+      const unsub = rtB2.subscribe(sidB, e => events.push(e));
+      const t2 = await rtB2.send(sidB, 'turn 2');
+      unsub();
+      expect(t2.status).toBe('completed');
+      expect(t2.finalText).toBe('recovered-on-agy-conv-1-spawn-3');
+      expect(events.some(e => e.type === 'status' && e.data?.state === 'session_rebuilt')).toBe(false);
+      expect(events.some(e => e.type === 'status' && e.data?.state === 'reasoning_effort_fallback')).toBe(false);
+      const persisted = await rtB2.getSession(sidB);
+      expect(persisted?.model).toBe('gemini-helium');
+      expect(persisted?.reasoningEffort).toBe('high');
+      const recordAfter = JSON.parse(await readFile(join(cwd, '.agentdock', 'acpx', 'sessions', `${sidB}.json`), 'utf8'));
+      expect(recordAfter.acp_session_id).toBe('agy-conv-1');
+    } finally {
+      await rtB2.shutdown();
+      reposB.close();
+    }
+  }, 30_000);
 });

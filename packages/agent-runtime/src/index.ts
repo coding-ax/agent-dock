@@ -6,9 +6,9 @@ import { basename } from 'node:path';
 import { homedir } from 'node:os';
 import { readFile } from 'node:fs/promises';
 import { resolveProjectPath } from './project-path.js';
-import { ACP_ASYNC_UPDATE_ORIGIN, ACP_IDLE_ASYNC_EVENT_SOURCE, ACPX_SYNC_GUARD_MAX_RETRIES, agentConfigSchema, areEnvRecordsEqual, buildAcpxDeferredWaitCorrectionPrompt, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, detectDeferredAsyncTurn, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, findUnrecoveredStatusFailure, formatModelDisplayId, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, isAgentAuthErrorText, isDesktopIdeLauncherCommand, isExecutionEngineId, isSessionOrchestratorActive, isSessionOrchestratorMode, isValidAgentExtraModelId, makeId, MAX_ORCHESTRATION_MAX_DEPTH, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeAgentExtraModels, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, redactAsyncNoticeText, resolveAdvertisedModelValue, resolveClaudeSlotFromEnv, resolveEffectiveEngine, resolveEngineCapabilities, resolveUsageModelFromTurn, RuntimeError, stripLeadingIdleDiagnosticLines, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
+import { ACP_ASYNC_UPDATE_ORIGIN, ACP_IDLE_ASYNC_EVENT_SOURCE, ACPX_SYNC_GUARD_MAX_RETRIES, agentConfigSchema, areEnvRecordsEqual, buildAcpxDeferredWaitCorrectionPrompt, BUILTIN_ASK_USER_QUESTION_PLUGIN_ID, DEFAULT_EXECUTION_ENGINE, DEFAULT_EXECUTION_ENGINE_SETTINGS, detectDeferredAsyncTurn, diffUserEnvFromEffective, EXECUTION_ENGINE_CONFIG_KEY, extractAntigravityExecutorError, findUnrecoveredStatusFailure, formatModelDisplayId, formatTurnStatusFailureMessage, formatUnmanagedBackgroundNotice, isAgentAuthErrorText, isAntigravityUnknownModelKeyError, isDesktopIdeLauncherCommand, isExecutionEngineId, isSessionOrchestratorActive, isSessionOrchestratorMode, isValidAgentExtraModelId, makeId, MAX_ORCHESTRATION_MAX_DEPTH, mergeAgentEnv, mergeSessionOutputPluginsPatch, normalizeAgentExtraModels, normalizeExecutionEngineSettings, normalizeSessionOutputPlugins, now, pickFinalAssistantText, redactAsyncNoticeText, resolveAdvertisedModelValue, resolveClaudeSlotFromEnv, resolveEffectiveEngine, resolveEngineCapabilities, resolveUsageModelFromTurn, RuntimeError, stripLeadingIdleDiagnosticLines, TASK_RECOVERY_ORIGIN, unresolvedToolCallsAfterAnswer } from '@agent-dock/agent-dock-shared';
 export type { AgentConfig };
-import { AcpModelSwitchError, AcpxAdapter, cancelRemoteSshSession, computeAgentRuntimeFingerprint, describeAcpError, extractAcpErrorDetails, redactAcpErrorText, sanitizeAcpErrorDetails, SshRemoteHostLostError, SshSessionDetachedError, terminateRemoteSshSession, type AcpIdleAsyncToolSummary, type AcpIdleAsyncUpdateData, type AcpSetModelResult, type AcpSteerResult, type NormalizedDriverEvent, type SshDetachedTransportOptions } from '@agent-dock/agent-dock-acp-client';
+import { AcpModelSwitchError, AcpxAdapter, cancelRemoteSshSession, computeAgentRuntimeFingerprint, describeAcpError, extractAcpErrorDetails, isAntigravityAgent, redactAcpErrorText, sanitizeAcpErrorDetails, SshRemoteHostLostError, SshSessionDetachedError, terminateRemoteSshSession, type AcpIdleAsyncToolSummary, type AcpIdleAsyncUpdateData, type AcpSetModelResult, type AcpSteerResult, type NormalizedDriverEvent, type SshDetachedTransportOptions } from '@agent-dock/agent-dock-acp-client';
 import { HerdrSocketClient, resolveHerdrSocketPath } from '@agent-dock/agent-dock-herder-client';
 import { JsonlTransport, PipeTransport, probeAgent, PtyTransport, type ProbeMatrix } from '@agent-dock/agent-dock-transports';
 import { mkdir, writeFile } from 'node:fs/promises';
@@ -543,7 +543,7 @@ export class AgentDockRuntime {
     const range = await this.repos.events.turnRange(sessionId, taskId);
     return range ? this.repos.events.listRange(sessionId, { after: range.startSequence, before: range.endSequence }) : [];
   }
-  private async resolveTaskOutcome(session: Session, task: TaskRecord, afterSequence = this.turnAnchors.get(task.id)): Promise<{ status: 'completed' | 'failed' | 'interrupted'; stopReason?: string; message?: string; details?: unknown; finalText?: string; authError?: boolean; turnEvents?: AgentEvent[] }> {
+  private async resolveTaskOutcome(session: Session, task: TaskRecord, afterSequence = this.turnAnchors.get(task.id)): Promise<{ status: 'completed' | 'failed' | 'interrupted'; stopReason?: string; message?: string; details?: unknown; finalText?: string; authError?: boolean; executorInitError?: boolean; executorInitDetail?: string; turnEvents?: AgentEvent[] }> {
     const stopReason = this.driverStopReasons.get(session.id);
     if (this.interruptedTurns.has(session.id) || stopReason === 'cancelled') return { status: 'interrupted', stopReason };
     if (AgentDockRuntime.isTruncatedStopReason(stopReason)) {
@@ -581,6 +581,23 @@ export class AgentDockRuntime {
     const agent = await this.repos.agents.get(session.agentId);
     if (agent?.authErrorPattern && isAgentAuthErrorText(finalText, agent.authErrorPattern)) {
       return { status: 'failed', stopReason, message: `${agent.name} 认证已失效（401 UNAUTHENTICATED），请重新认证后重试`, authError: true, finalText };
+    }
+    const isAntigravitySession = session.agentId.toLowerCase() === 'antigravity'
+      || Boolean(agent && isAntigravityAgent(agent));
+    const hasTurnToolCalls = turnEvents.some(event => event.type === 'tool_call');
+    const executorInitDetail = isAntigravitySession && !hasTurnToolCalls
+      ? extractAntigravityExecutorError(finalText)
+      : undefined;
+    if (executorInitDetail) {
+      return {
+        status: 'failed',
+        stopReason,
+        message: `${agent?.name ?? 'Google Antigravity'} 底层执行器初始化失败（${executorInitDetail}）`,
+        executorInitError: true,
+        executorInitDetail,
+        finalText,
+        turnEvents
+      };
     }
     return { status: 'completed', stopReason, finalText, turnEvents };
   }
@@ -3122,7 +3139,7 @@ export class AgentDockRuntime {
         const isRebuildAborted = () => this.shuttingDown || this.interruptedTurns.has(id) || this.hardInterrupts.has(id);
         const canAttemptSessionRebuild = !isRebuildAborted()
           && this.driverStopReasons.get(id) !== 'cancelled'
-          && (Boolean(turnAttemptError) || (outcome.status === 'failed' && !outcome.authError));
+          && (Boolean(turnAttemptError) || (outcome.status === 'failed' && !outcome.authError && !outcome.executorInitError));
         if (canAttemptSessionRebuild) {
           const inspected = await this.inspectAttemptEvents(id, attemptStartSeq).catch(() => ({ hasToolCalls: true, lastError: undefined }));
           const candidateMsg = turnAttemptError
@@ -3199,6 +3216,59 @@ export class AgentDockRuntime {
           driver = await this.reconnect(session);
           if (riskPolicy) await this.applyRiskPolicy(session, driver, riskPolicy);
           outcome = await this.executeTurnAndResolve(id, session, task, driver, promptForAttempt, retryAfterSequence);
+        }
+        // Google Antigravity（agy acp）在启动或恢复会话拉取远端模型目录超时时，会静默降级为
+        // 空模型目录，随后在 prompt 时以 end_turn 吐出 `⚠ failed to construct executor: ...`，
+        // 且 acpx 会将该降级进程保活 15 分钟导致后续轮次连续失败。
+        // 阶段 1：先保留底层原生会话与模型配置，驱逐降级进程并重连重试一次；
+        // 阶段 2：若重试后仍失败，按新进程是否已拉取到完整模型目录分流处理：
+        // - 目录已完整却仍报 `unknown model key ...: model not found` -> 旧底层会话绑定了已下线模型键，触发底层会话重建 + 上下文衔接重试一次；
+        // - 目录仍缺失（网络/代理持续超时） -> 强制驱逐降级进程避免继续留驻，保留原会话与配置并给出清晰报错。
+        if (outcome.status === 'failed' && outcome.executorInitError && !isRebuildAborted()) {
+          const retryAfterSequence = this.sequences.get(id);
+          await this.evictDriver(id, driver);
+          const latestForRetry = (await this.repos.sessions.get(id)) ?? session;
+          driver = await this.reconnect(latestForRetry);
+          if (!isRebuildAborted()) {
+            if (riskPolicy) await this.applyRiskPolicy(latestForRetry, driver, riskPolicy);
+            outcome = await this.executeTurnAndResolve(id, latestForRetry, task, driver, promptForAttempt, retryAfterSequence);
+          }
+          if (outcome.status === 'failed' && outcome.executorInitError && !isRebuildAborted()) {
+            const liveOptions = driver.getConfigOptions?.();
+            const hasHealthyModelCatalog = Array.isArray(liveOptions)
+              && liveOptions.some(option => option?.id === 'model' || option?.category === 'model');
+            if (hasHealthyModelCatalog && isAntigravityUnknownModelKeyError(outcome.executorInitDetail)) {
+              this.resumeDisabledSessions.add(id);
+              await this.evictDriver(id, driver, { discardSession: true });
+              this.pendingContextBridge.add(id);
+              const rebuildNotice = '检测到原底层会话绑定的模型键在当前模型目录中已失效，已自动重建底层会话并衔接历史上下文，正在继续本轮请求。';
+              await this.emit(id, 'status', {
+                state: 'session_rebuilt',
+                model: latestForRetry.model ?? null,
+                message: rebuildNotice
+              });
+              driver = await this.reconnect(latestForRetry);
+              driver.consumeSessionRebuilt?.();
+              if (!isRebuildAborted()) {
+                if (riskPolicy) await this.applyRiskPolicy(latestForRetry, driver, riskPolicy);
+                const rebuildAfterSequence = this.sequences.get(id);
+                const rebuildPrompt = await this.buildPromptWithOptionalContextBridge(id, task.id, resolvedAgentPrompt);
+                task.sentPrompt = rebuildPrompt;
+                await this.repos.tasks.save(task);
+                outcome = await this.executeTurnAndResolve(id, latestForRetry, task, driver, rebuildPrompt, rebuildAfterSequence);
+              }
+              if (outcome.status === 'failed' && outcome.executorInitError) {
+                await this.evictDriver(id, driver);
+              }
+            } else {
+              await this.evictDriver(id, driver);
+              const detail = outcome.executorInitDetail ?? 'failed to construct executor';
+              outcome = {
+                ...outcome,
+                message: `Google Antigravity 底层进程未能加载远端模型目录（可能因网络或代理超时），自动重连重试仍失败，请检查网络连接后重试（${detail}）`
+              };
+            }
+          }
         }
         // ACPX 按轮次收口，end_turn 后不会把内置后台任务（含 Antigravity run_command(IsDaemon=true)）/
         // 内置 subAgent / 内置 schedule 的完成或失败事件异步同步到当前会话或推送飞书。

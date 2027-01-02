@@ -306,6 +306,29 @@ export function isAgentAuthErrorText(text: string, pattern?: string): boolean {
   catch { return false; }
 }
 
+/**
+ * Google Antigravity（`agy acp`）在启动或恢复会话拉取远端模型目录超时/失败时，会静默降级为
+ * 空模型目录（仅通告 `mode` 与 `usage`），随后在 `session/prompt` 阶段把 Go 侧执行器构造失败
+ * 包装成单行普通文本（如 `⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M556: model not found`
+ * 或 `⚠ failed to construct executor: plan model not specified; you must specify a valid model`）并以
+ * `stopReason=end_turn` 结束。仅匹配整段去空白后严格为单行告警的输出，避免误伤引用该文案的正常正文。
+ */
+const antigravityExecutorErrorPattern = /^\s*⚠\s*failed to construct executor:\s*([^\r\n]+?)\s*$/i;
+
+export function extractAntigravityExecutorError(text: string): string | undefined {
+  const match = antigravityExecutorErrorPattern.exec(text);
+  return match?.[1]?.trim() || undefined;
+}
+
+export function isAntigravityExecutorErrorText(text: string): boolean {
+  return Boolean(extractAntigravityExecutorError(text));
+}
+
+export function isAntigravityUnknownModelKeyError(detail: string | undefined): boolean {
+  if (!detail) return false;
+  return /\bunknown model key\b[^\r\n]*\bmodel not found\b/i.test(detail);
+}
+
 /** 提取正文末尾附带的内部流错误后缀（如 `\n\nError: RetriableError: ...`），未匹配返回 undefined。 */
 export function extractAgentStreamErrorSuffix(text: string): string | undefined {
   const match = agentStreamErrorSuffix.exec(text);

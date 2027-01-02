@@ -999,6 +999,150 @@ describe('runtime lifecycle acceptance', () => {
     await h.runtime.shutdown(); h.repos.close();
   });
 
+  it('evicts degraded Antigravity driver and retries once without discarding conversation on executor init error', async () => {
+    let sends = 0;
+    const stopCalls: Array<{ discardSession?: boolean } | undefined> = [];
+    const h = harness({
+      onSend: emit => {
+        sends += 1;
+        emit({
+          type: 'text',
+          data: {
+            text: sends === 1
+              ? '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M556: model not found\n'
+              : 'recovered reply'
+          }
+        });
+      }
+    });
+    h.driver.stop = vi.fn(async (opts?: { discardSession?: boolean }) => { stopCalls.push(opts); });
+    h.driver.getConfigOptions = vi.fn(() => sends === 1
+      ? [{ id: 'mode', category: 'mode', currentValue: 'default', options: [{ value: 'default' }] }]
+      : [{ id: 'model', category: 'model', currentValue: 'gemini-helium', options: [{ value: 'gemini-helium' }] }]
+    );
+    await h.runtime.initialize([{ ...agent, id: 'antigravity', name: 'Google Antigravity' }]);
+    const session = await h.runtime.start({ agentId: 'antigravity', model: 'gemini-helium', reasoningEffort: 'high' });
+    const events: any[] = [];
+    const unsub = h.runtime.subscribe(session.id, e => events.push(e));
+    const task = await h.runtime.send(session.id, 'hello');
+    unsub();
+
+    expect(task.status).toBe('completed');
+    expect(task.finalText).toBe('recovered reply');
+    expect(h.driver.send).toHaveBeenCalledTimes(2);
+    expect(stopCalls).toEqual([undefined]);
+    expect(events.some(e => e.type === 'status' && e.data?.state === 'session_rebuilt')).toBe(false);
+    const updated = await h.runtime.getSession(session.id);
+    expect(updated?.model).toBe('gemini-helium');
+    expect(updated?.reasoningEffort).toBe('high');
+    await h.runtime.shutdown(); h.repos.close();
+  });
+
+  it('marks task failed and evicts degraded Antigravity driver when remote catalog remains unavailable after retry', async () => {
+    const stopCalls: Array<{ discardSession?: boolean } | undefined> = [];
+    const h = harness({
+      onSend: emit => emit({
+        type: 'text',
+        data: { text: '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M556: model not found\n' }
+      })
+    });
+    h.driver.stop = vi.fn(async (opts?: { discardSession?: boolean }) => { stopCalls.push(opts); });
+    // 始终只通告 mode（无 model 选项）表示远端目录未加载成功
+    h.driver.getConfigOptions = vi.fn(() => [
+      { id: 'mode', category: 'mode', currentValue: 'default', options: [{ value: 'default' }] }
+    ]);
+    await h.runtime.initialize([{ ...agent, id: 'antigravity', name: 'Google Antigravity' }]);
+    const session = await h.runtime.start({ agentId: 'antigravity', model: 'gemini-helium', reasoningEffort: 'high' });
+    const events: any[] = [];
+    const unsub = h.runtime.subscribe(session.id, e => events.push(e));
+    const task = await h.runtime.send(session.id, 'hello');
+    unsub();
+
+    expect(task.status).toBe('failed');
+    expect(h.driver.send).toHaveBeenCalledTimes(2);
+    // 第 1 次驱逐重试 + 第 2 次失败后必须强制驱逐降级进程，绝不能被 acpx 保留 15 分钟
+    expect(stopCalls).toEqual([undefined, undefined]);
+    expect(events.some(e => e.type === 'status' && e.data?.state === 'session_rebuilt')).toBe(false);
+    const updated = await h.runtime.getSession(session.id);
+    expect(updated?.state).toBe('idle');
+    expect(updated?.error).toContain('未能加载远端模型目录');
+    expect(updated?.model).toBe('gemini-helium');
+    expect(updated?.reasoningEffort).toBe('high');
+    await h.runtime.shutdown(); h.repos.close();
+  });
+
+  it('rebuilds underlying Antigravity session with context bridge when healthy catalog still hits unknown model key', async () => {
+    let sends = 0;
+    const stopCalls: Array<{ discardSession?: boolean } | undefined> = [];
+    const h = harness({
+      onSend: emit => {
+        sends += 1;
+        if (sends === 1) {
+          emit({ type: 'text', data: { text: '记住了暗号 NOVA-556' } });
+          return;
+        }
+        if (sends <= 3) {
+          emit({
+            type: 'text',
+            data: { text: '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M999: model not found\n' }
+          });
+          return;
+        }
+        emit({ type: 'text', data: { text: '已在新底层会话衔接恢复' } });
+      }
+    });
+    h.driver.stop = vi.fn(async (opts?: { discardSession?: boolean }) => { stopCalls.push(opts); });
+    // 重连后目录包含完整 model 选项，说明不是网络降级而是旧底层会话绑定的模型键确已下线
+    h.driver.getConfigOptions = vi.fn(() => [
+      { id: 'model', category: 'model', currentValue: 'gemini-helium', options: [{ value: 'gemini-helium' }] }
+    ]);
+    await h.runtime.initialize([{ ...agent, id: 'antigravity', name: 'Google Antigravity' }]);
+    const session = await h.runtime.start({ agentId: 'antigravity', model: 'gemini-helium', reasoningEffort: 'high' });
+    const first = await h.runtime.send(session.id, '记住暗号 NOVA-556');
+    expect(first.status).toBe('completed');
+
+    const events: any[] = [];
+    const unsub = h.runtime.subscribe(session.id, e => events.push(e));
+    const second = await h.runtime.send(session.id, '继续');
+    unsub();
+
+    expect(second.status).toBe('completed');
+    expect(second.finalText).toBe('已在新底层会话衔接恢复');
+    expect(stopCalls).toEqual([undefined, { discardSession: true }]);
+    expect(events.some(e => e.type === 'status' && e.data?.state === 'session_rebuilt')).toBe(true);
+    expect(vi.mocked(h.driver.send).mock.calls.at(-1)?.[0]).toContain('NOVA-556');
+    expect(second.sentPrompt).toContain('NOVA-556');
+    await h.runtime.shutdown(); h.repos.close();
+  });
+
+  it('does not misclassify executor error text for non-Antigravity agents or normal replies quoting it', async () => {
+    const hMock = harness({
+      onSend: emit => emit({
+        type: 'text',
+        data: { text: '\n⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M556: model not found\n' }
+      })
+    });
+    await hMock.runtime.initialize([agent]);
+    const mockSession = await hMock.runtime.start({ agentId: 'mock' });
+    const mockTask = await hMock.runtime.send(mockSession.id, 'hello');
+    expect(mockTask.status).toBe('completed');
+    expect(hMock.driver.send).toHaveBeenCalledOnce();
+    await hMock.runtime.shutdown(); hMock.repos.close();
+
+    const hAgyQuote = harness({
+      onSend: emit => emit({
+        type: 'text',
+        data: { text: '排查结论：历史日志曾出现 `⚠ failed to construct executor: unknown model key MODEL_PLACEHOLDER_M556: model not found`。' }
+      })
+    });
+    await hAgyQuote.runtime.initialize([{ ...agent, id: 'antigravity', name: 'Google Antigravity' }]);
+    const agySession = await hAgyQuote.runtime.start({ agentId: 'antigravity' });
+    const agyTask = await hAgyQuote.runtime.send(agySession.id, '汇报原因');
+    expect(agyTask.status).toBe('completed');
+    expect(hAgyQuote.driver.send).toHaveBeenCalledOnce();
+    await hAgyQuote.runtime.shutdown(); hAgyQuote.repos.close();
+  });
+
   // acpx 会 prune 掉已 close 的 ACP session 记录文件，此后 driver.stop() 抛
   // "ACP session not found"。空闲清理里若不吞掉它，异常会经 setInterval 的 void promise
   // 变成 unhandledRejection，直接打挂整个 daemon 进程（线上已复现多次重启）。
