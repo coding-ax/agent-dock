@@ -2,6 +2,11 @@
 
 All notable changes to AgentDock (`@agent-dock/cli` & Desktop) are documented in this file.
 
+## [0.4.63] - 2027-01-02
+
+### Fixed
+- **Antigravity Executor Init Failure Recovery & Session Config Preservation**: Detected degraded `agy acp` turns that terminate with `⚠ failed to construct executor: ...` when remote model catalog loading times out, prevented `model_fallback` and `reasoningEffort` validation from wiping valid persisted session configs on incomplete catalogs, evicted degraded processes and reconnected once while preserving the underlying session, and automatically rebuilt the native session with context bridging when a healthy catalog reports an obsolete `unknown model key ...: model not found`.
+
 ## [0.4.62] - 2026-12-31
 
 ### Added
