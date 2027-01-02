@@ -301,6 +301,34 @@ export function isClaudeAgent(agent: Pick<AgentConfig, 'id' | 'command' | 'args'
     || agent.id === 'claude-code'
     || [agent.command, ...agent.args].some(arg => /claude-(?:agent|code)-acp|claude-acp/i.test(arg));
 }
+export function isAntigravityAgent(agent: Pick<AgentConfig, 'id' | 'command' | 'args'>): boolean {
+  if (agent.id.toLowerCase() === 'antigravity') return true;
+  const base = agent.command
+    .split(/[\\/]/)
+    .pop()
+    ?.replace(/\.(exe|cmd|bat|mjs|cjs|js)$/i, '')
+    .toLowerCase();
+  return base === 'agy' || base === 'antigravity';
+}
+function isMissingModelSupportError(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    if (typeof current === 'object' && current !== null) {
+      if ((current as { reason?: unknown }).reason === 'missing-capability') return true;
+    }
+    const message = current instanceof Error ? current.message : typeof current === 'string' ? current : undefined;
+    if (message && /did not advertise model support/i.test(message)) return true;
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return false;
+}
+function isAntigravityConfigReplayError(error: unknown): boolean {
+  for (let current: unknown = error, depth = 0; current && depth < 5; depth++) {
+    const message = current instanceof Error ? current.message : typeof current === 'string' ? current : undefined;
+    if (message && /failed to replay saved session config option\s+(?:thought_level|model)\b/i.test(message)) return true;
+    current = current instanceof Error ? current.cause : undefined;
+  }
+  return false;
+}
 export function buildAcpxSessionOptions(agent: AgentConfig) {
   return {
     ...(agent.model ? { model: agent.model } : {}),
@@ -1580,6 +1608,11 @@ export class AcpxAdapter {
     const requested = this.agent.reasoningEffort;
     const options = await this.loadConfigOptions(true);
     const reasoning = options.find(option => option.category === 'thought_level' || option.id === 'reasoning_effort' || option.id === 'effort');
+    // Google Antigravity（agy acp）在远端模型目录拉取超时/失败时会降级为仅含 `mode` 的残缺 configOptions；
+    // 此时若没有通告 `model` 选项，说明目录尚未加载完整，绝不能把持久化的 reasoningEffort 误判为「不支持」并清库。
+    if (!reasoning && isAntigravityAgent(this.agent) && !findModelConfigOption(options)) {
+      return;
+    }
     const unsupported = !reasoning || typeof reasoning.id !== 'string'
       ? `Agent ${this.agent.id} 不支持配置思考深度`
       : (Array.isArray(reasoning.options) && !reasoning.options.some((option: any) => option?.value === requested))
@@ -1681,6 +1714,9 @@ export class AcpxAdapter {
   }
   private canRecoverUnadvertisedModel(error: unknown, phase: 'start' | 'send'): boolean {
     if (!this.isUnadvertisedModelError(error)) return false;
+    // Antigravity 正常总是通告 model 选项；若报 `did not advertise model support`，说明底层 agy acp 启动期
+    // 未拉到远端模型目录，绝不能走 model_fallback 把用户原本合法的模型配置洗成 null。
+    if (isAntigravityAgent(this.agent) && isMissingModelSupportError(error)) return false;
     // 休眠会话重放已落盘的旧模型，或已有历史持久化记录在网关切换后重新唤醒时，
     // 无论何种 Agent（含 Codex）都必须自愈解卡；
     // 仅在全新建 Codex 会话显式传入不支持的 --model 时仍按既有约定直接报错。
@@ -1769,6 +1805,25 @@ export class AcpxAdapter {
   private async ensureSessionWithModelRecovery() {
     try { this.handle = await this.runtime.ensureSession(this.sessionInput()); }
     catch (error) {
+      // Google Antigravity 在上游网络抖动/超时时会以空模型目录启动并让 acpx 抛 `did not advertise model support`；
+      // 保留用户原本的模型配置，驱逐降级进程后重试一次，仍失败则明确报错而不是把 session.model 洗空。
+      if (isAntigravityAgent(this.agent) && isMissingModelSupportError(error)) {
+        const discardDegraded = !this.hadExistingRecordOnStart;
+        await this.stop({ discardSession: discardDegraded }).catch(() => undefined);
+        try {
+          this.handle = await this.runtime.ensureSession(this.sessionInput());
+          return;
+        } catch (retryError) {
+          if (isMissingModelSupportError(retryError)) {
+            await this.stop({ discardSession: discardDegraded }).catch(() => undefined);
+            throw new Error(
+              'Google Antigravity 启动时未能加载远端模型目录（可能因网络或代理超时），已保留当前模型配置，请检查 Google AI 网络连通性后重试。',
+              { cause: retryError }
+            );
+          }
+          error = retryError;
+        }
+      }
       // 配置或历史会话里存了一个该 Agent / 网关不再支持的模型（含 403 模型不可用）时，
       // acpx 会直接拒绝建会话或重放，用户会被锁死在无法发送也改不了配置的状态。
       if (!this.canRecoverUnadvertisedModel(error, 'start')) throw error;
@@ -2157,6 +2212,21 @@ export class AcpxAdapter {
     this.reportedTitle = title;
     this.options.onEvent({ type: 'session_title', data: { title } });
   }
+  private async syncConfigOptionsFromRecord(): Promise<void> {
+    let record: any;
+    try { record = await this.sessionStore.load(this.sessionKey); }
+    catch { return; }
+    const recordAcpx = record?.acpx as {
+      current_model_id?: unknown;
+      config_options?: Array<Record<string, unknown>>;
+    } | undefined;
+    if (typeof recordAcpx?.current_model_id === 'string' && recordAcpx.current_model_id.trim()) {
+      this.detectedModelId = recordAcpx.current_model_id.trim();
+    }
+    if (Array.isArray(recordAcpx?.config_options) && recordAcpx.config_options.length > 0) {
+      this.cachedConfigOptions = recordAcpx.config_options;
+    }
+  }
   private async reportTurnUsage(
     prevKeys: Set<string>,
     prevCostUsd: number,
@@ -2302,6 +2372,8 @@ export class AcpxAdapter {
         throw turnError;
       }
       const finishedAt = Date.now();
+      // 同步落盘后的最新 configOptions（即使本轮 0 token，如 Antigravity 降级吐 executor 警告，也刷新缓存供上层准确判断目录健康度）。
+      await this.syncConfigOptionsFromRecord();
       // 先报标题与本轮真实消耗，再报 completed：确保轮次收尾前库里已有最新元数据与统计。
       await this.reportAgentTitle();
       await this.reportTurnUsage(prevUsageKeys, prevCostUsd, requestId, timing.finish(streamEndedAt, finishedAt));
@@ -2316,11 +2388,27 @@ export class AcpxAdapter {
   async send(prompt: string) {
     let recoveredModel = false;
     let recoveredMissingSession = false;
+    let retriedAntigravityDegradedReplay = false;
     while (true) {
       try {
         await this.sendTurn(prompt);
         return;
       } catch (error) {
+        if (isAntigravityAgent(this.agent) && isAntigravityConfigReplayError(error)) {
+          if (!retriedAntigravityDegradedReplay) {
+            retriedAntigravityDegradedReplay = true;
+            await this.stop().catch(() => undefined);
+            continue;
+          }
+          await this.syncConfigOptionsFromRecord();
+          if (!findModelConfigOption(this.cachedConfigOptions ?? [])) {
+            await this.stop().catch(() => undefined);
+            throw new Error(
+              'Google Antigravity 底层进程未能加载远端模型目录（可能因网络或代理超时），已保留当前会话与模型配置，请检查 Google AI 网络连通性后重试。',
+              { cause: error }
+            );
+          }
+        }
         if (!recoveredModel && this.canRecoverUnadvertisedModel(error, 'send')) {
           recoveredModel = true;
           await this.stop().catch(() => undefined);
